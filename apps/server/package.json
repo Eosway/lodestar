@@ -11,6 +11,8 @@
     "check:pi": "node fixtures/pi-surface/check.mjs",
     "smoke": "tsdown && node dist/smoke.js",
     "smoke:agent": "tsdown && node dist/smoke-agent.js",
+    "start": "node dist/main.js",
+    "test": "vitest run",
     "sweep": "rimraf dist node_modules/.tmp"
   },
   "dependencies": {
@@ -23,6 +25,7 @@
   "devDependencies": {
     "@types/node": "catalog:",
     "tsdown": "catalog:",
-    "typescript": "catalog:"
+    "typescript": "catalog:",
+    "vitest": "catalog:"
   }
 }

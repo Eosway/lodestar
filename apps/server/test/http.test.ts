@@ -1,0 +1,106 @@
+import { once } from 'node:events'
+import type { AddressInfo } from 'node:net'
+
+import type { SseEnvelope } from '@eosway/lodestar-spec'
+import { afterEach, describe, expect, it } from 'vitest'
+
+import { createHttpServer } from '../src/http.js'
+import { RunHub } from '../src/run-hub.js'
+
+const servers: Array<{ close: () => void }> = []
+
+async function startServer(): Promise<string> {
+  const hub = new RunHub()
+  const server = createHttpServer({
+    hub,
+    heartbeatMs: 60000,
+    createTask: () => async (_input, emit) => {
+      const base = { v: 1 as const, runId: 'r', at: new Date().toISOString() }
+      emit({ ...base, seq: 1, type: 'run.start', payload: {} } as SseEnvelope)
+      emit({ ...base, seq: 2, type: 'message.delta', payload: { text: '你好' } } as SseEnvelope)
+      emit({ ...base, seq: 3, type: 'run.end', payload: { status: 'completed' } } as SseEnvelope)
+    },
+  })
+
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  servers.push({ close: () => server.close() })
+
+  return `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+}
+
+function parseFrames(text: string): SseEnvelope[] {
+  return text
+    .split('\n\n')
+    .filter((chunk) => chunk.startsWith('data: '))
+    .map((chunk) => JSON.parse(chunk.slice('data: '.length)) as SseEnvelope)
+}
+
+afterEach(() => {
+  for (const server of servers.splice(0)) server.close()
+})
+
+describe('POST /runs', () => {
+  it('接受输入并返回 runId', async () => {
+    const base = await startServer()
+    const response = await fetch(`${base}/runs`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ input: '查一下一号泵站今天的报警' }),
+    })
+
+    expect(response.status).toBe(202)
+    const body = (await response.json()) as { runId: string }
+    expect(typeof body.runId).toBe('string')
+    expect(body.runId.length).toBeGreaterThan(0)
+  })
+
+  it('拒绝空输入', async () => {
+    const base = await startServer()
+    const response = await fetch(`${base}/runs`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ input: '   ' }),
+    })
+
+    expect(response.status).toBe(400)
+  })
+})
+
+describe('GET /runs/:id/events', () => {
+  it('补发已完成 run 的全部事件', async () => {
+    const base = await startServer()
+    const created = await fetch(`${base}/runs`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ input: '你好' }),
+    })
+    const { runId } = (await created.json()) as { runId: string }
+
+    // 等 run 跑完，验证补发路径
+    await new Promise((resolve) => setTimeout(resolve, 20))
+
+    const events = await fetch(`${base}/runs/${runId}/events`)
+    expect(events.headers.get('content-type')).toContain('text/event-stream')
+
+    const reader = events.body!.getReader()
+    const decoder = new TextDecoder()
+    let text = ''
+    for (;;) {
+      const { value, done } = await reader.read()
+      if (done) break
+      text += decoder.decode(value, { stream: true })
+    }
+    reader.cancel()
+
+    const envelopes = parseFrames(text)
+    expect(envelopes.map((item) => item.type)).toEqual(['run.start', 'message.delta', 'run.end'])
+    expect(envelopes[1].payload).toEqual({ text: '你好' })
+  })
+
+  it('未知 run 返回 404', async () => {
+    const base = await startServer()
+    const response = await fetch(`${base}/runs/not-exist/events`)
+    expect(response.status).toBe(404)
+  })
+})

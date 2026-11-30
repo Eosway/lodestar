@@ -1,0 +1,53 @@
+import type { StreamFn } from '@earendil-works/pi-agent-core'
+import type { Api, Model } from '@earendil-works/pi-ai'
+import type { AuditSink, Actor, RuntimeContext, RuntimeTask, ToolRegistry, Transport } from '@eosway/lodestar-runtime'
+import type { SseEnvelope } from '@eosway/lodestar-spec'
+import { EventTranslator, createAgent } from '@eosway/lodestar-runtime'
+
+import type { RunTask } from './run-hub.js'
+
+export interface AgentRunnerOptions {
+  readonly registry: ToolRegistry
+  readonly transport: Transport
+  readonly audit: AuditSink
+  readonly actor: Actor & { readonly token?: string }
+  readonly task: Omit<RuntimeTask, 'id'>
+  readonly model: Model<Api>
+  readonly streamFn: StreamFn
+  readonly systemPrompt: string
+}
+
+/**
+ * 把一个 runId 变成可执行的任务：
+ *   run.start → pi 循环（翻译成产品事件）→ run.end
+ *
+ * run 边界在这里定义，所以不交给 pi 的 agent_start / agent_end。
+ */
+export function createAgentRunner(options: AgentRunnerOptions): (runId: string) => RunTask {
+  return (runId) => async (input: string, emit: (envelope: SseEnvelope) => void) => {
+    const translator = new EventTranslator({ runId, taskId: runId, registry: options.registry })
+
+    const ctx: RuntimeContext = {
+      registry: options.registry,
+      transport: options.transport,
+      audit: options.audit,
+      actor: options.actor,
+      task: { id: runId, status: options.task.status, granularity: options.task.granularity },
+    }
+
+    const agent = createAgent({ streamFn: options.streamFn, model: options.model, systemPrompt: options.systemPrompt, ctx })
+    agent.subscribe((event) => {
+      for (const envelope of translator.translate(event)) emit(envelope)
+    })
+
+    emit(translator.emit('run.start', { conversationId: runId }))
+
+    try {
+      await agent.prompt(input)
+      emit(translator.emit('run.end', { status: 'completed' }))
+    } catch (error) {
+      emit(translator.emit('error', { code: 'INTERNAL', message: error instanceof Error ? error.message : String(error), retryable: false }))
+      emit(translator.emit('run.end', { status: 'failed' }))
+    }
+  }
+}
