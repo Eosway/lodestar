@@ -11,7 +11,7 @@ const client = createLodestarClient({
   baseUrl: '/api/lodestar',
   headers: () => ({
     Authorization: `Bearer ${token}`,
-    'X-Lodestar-User': `v1;id=${userId};u=${userName}`,
+    'X-Lodestar-User': `v1;id=${encodeURIComponent(userId)};u=${encodeURIComponent(userName)}`,
     'X-Lodestar-Permissions': permissions.join(','),
   }),
 })
@@ -26,7 +26,9 @@ const list = await client.listRuns({ status: 'Completed', limit: 20 })
 
 await client.subscribeEvents(runId, {
   lastEventId,
+  reconnect: { maxAttempts: 3 },
   onEvent(event) {
+    lastEventId = String(event.seq)
     console.log(event.type, event.payload)
   },
   onEnd() {},

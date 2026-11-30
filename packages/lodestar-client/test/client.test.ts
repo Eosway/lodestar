@@ -38,11 +38,12 @@ describe('LodestarClient', () => {
       fetch: fetchMock as unknown as typeof fetch,
     })
 
-    await expect(client.createRun('查报警')).resolves.toEqual({ runId: 'run-1' })
+    await expect(client.createRun('查报警', { idempotencyKey: 'idem-1' })).resolves.toEqual({ runId: 'run-1' })
     await expect(client.getRun('run-1')).resolves.toMatchObject({ run: { id: 'run-1' } })
     await expect(client.listRuns({ status: 'Completed', limit: 10 })).resolves.toEqual({ items: [] })
 
     expect(headersOf(fetchMock.mock.calls[0][1]).get('authorization')).toBe('Bearer token')
+    expect(headersOf(fetchMock.mock.calls[0][1]).get('idempotency-key')).toBe('idem-1')
     expect(String(fetchMock.mock.calls[2][0])).toContain('/runs?status=Completed&limit=10')
   })
 
@@ -79,6 +80,71 @@ describe('LodestarClient', () => {
 
     expect(events.map((event) => event.seq)).toEqual([6, 7])
     expect(headersOf(fetchMock.mock.calls[0][1]).get('last-event-id')).toBe('5')
+  })
+
+  it('EOF 未收到 run.end 时判 stream error', async () => {
+    const encoder = new TextEncoder()
+    const body = new ReadableStream({
+      start(controller) {
+        controller.enqueue(
+          encoder.encode(`data: ${JSON.stringify({ v: 1, seq: 1, runId: 'run-1', type: 'message.delta', at: 'x', payload: { text: '半截' } })}\n\n`)
+        )
+        controller.close()
+      },
+    })
+    const client = createLodestarClient({
+      baseUrl: 'https://example.test',
+      fetch: vi.fn(async () => new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } })) as unknown as typeof fetch,
+    })
+
+    await expect(client.subscribeEvents('run-1', { onEvent: () => {} })).rejects.toMatchObject({ code: 'STREAM_ERROR' })
+  })
+
+  it('可重试断流会携带 Last-Event-ID 重连', async () => {
+    const encoder = new TextEncoder()
+    const first = new ReadableStream({
+      start(controller) {
+        controller.enqueue(
+          encoder.encode(`data: ${JSON.stringify({ v: 1, seq: 1, runId: 'run-1', type: 'message.delta', at: 'x', payload: { text: '你' } })}\n\n`)
+        )
+        controller.enqueue(
+          encoder.encode(`data: ${JSON.stringify({ v: 1, seq: 2, runId: 'run-1', type: 'message.delta', at: 'x', payload: { text: '好' } })}\n\n`)
+        )
+        controller.close()
+      },
+    })
+    const second = new ReadableStream({
+      start(controller) {
+        controller.enqueue(
+          encoder.encode(`data: ${JSON.stringify({ v: 1, seq: 3, runId: 'run-1', type: 'run.end', at: 'x', payload: { status: 'completed' } })}\n\n`)
+        )
+        controller.close()
+      },
+    })
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(new Response(first, { status: 200, headers: { 'content-type': 'text/event-stream' } }))
+      .mockResolvedValueOnce(new Response(second, { status: 200, headers: { 'content-type': 'text/event-stream' } }))
+    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock as unknown as typeof fetch })
+    const events: SseEnvelope[] = []
+    const onEnd = vi.fn()
+
+    await client.subscribeEvents('run-1', { reconnect: { maxAttempts: 1, initialDelayMs: 1, maxDelayMs: 1 }, onEvent: (event) => events.push(event), onEnd })
+
+    expect(events.map((event) => event.seq)).toEqual([1, 2, 3])
+    expect(headersOf(fetchMock.mock.calls[1][1]).get('last-event-id')).toBe('2')
+    expect(onEnd).toHaveBeenCalledOnce()
+  })
+
+  it('DOMException abort 映射为 ABORTED', async () => {
+    const client = createLodestarClient({
+      baseUrl: 'https://example.test',
+      fetch: vi.fn(async () => {
+        throw new DOMException('aborted', 'AbortError')
+      }) as unknown as typeof fetch,
+    })
+
+    await expect(client.getRun('run-1')).rejects.toMatchObject({ code: 'ABORTED' })
   })
 
   it('把网络异常映射为 NETWORK_ERROR', async () => {

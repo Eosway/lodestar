@@ -2,14 +2,25 @@ import { createParser } from 'eventsource-parser'
 import type { SseEnvelope } from '@eosway/lodestar-spec'
 
 import { LodestarError, errorForStatus } from './errors.js'
-import type { CreateRunResponse, LodestarClientOptions, RunDetail, RunListFilter, RunListResponse, SubscribeEventsOptions } from './types.js'
+import type {
+  CreateRunOptions,
+  CreateRunResponse,
+  LodestarClientOptions,
+  ReconnectOptions,
+  RequestOptions,
+  RunDetail,
+  RunListFilter,
+  RunListResponse,
+  SubscribeEventsOptions,
+} from './types.js'
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
-function isAbort(error: unknown): boolean {
-  return error instanceof Error && error.name === 'AbortError'
+function isAbort(error: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted === true) return true
+  return typeof error === 'object' && error !== null && (error as { name?: unknown }).name === 'AbortError'
 }
 
 function responseMessage(status: number, details: unknown): string {
@@ -31,6 +42,32 @@ async function readError(response: Response): Promise<LodestarError> {
   return errorForStatus(response.status, responseMessage(response.status, details), details)
 }
 
+function requestSignal(options: RequestOptions): AbortSignal | undefined {
+  if (!options.signal && options.timeoutMs === undefined) return undefined
+  if (options.signal && options.timeoutMs === undefined) return options.signal
+  const timeout = AbortSignal.timeout(options.timeoutMs ?? 30000)
+  return options.signal ? AbortSignal.any([options.signal, timeout]) : timeout
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+function reconnectConfig(value: SubscribeEventsOptions['reconnect']): Required<ReconnectOptions> | undefined {
+  if (!value) return undefined
+  if (value === true) return { maxAttempts: 3, initialDelayMs: 300, maxDelayMs: 3000 }
+  return {
+    maxAttempts: value.maxAttempts ?? 3,
+    initialDelayMs: value.initialDelayMs ?? 300,
+    maxDelayMs: value.maxDelayMs ?? 3000,
+  }
+}
+
+function initialSeq(value: string | number | undefined): number {
+  const parsed = Number(value ?? 0)
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : 0
+}
+
 export class LodestarClient {
   readonly #baseUrl: string
   readonly #headers: LodestarClientOptions['headers']
@@ -42,99 +79,144 @@ export class LodestarClient {
     this.#fetch = options.fetch ?? fetch
   }
 
-  async createRun(input: string): Promise<CreateRunResponse> {
-    return this.#request<CreateRunResponse>('/runs', {
-      method: 'POST',
-      body: JSON.stringify({ input }),
-    })
+  async createRun(input: string, options: CreateRunOptions = {}): Promise<CreateRunResponse> {
+    const headers: Record<string, string> = {}
+    if (options.idempotencyKey) headers['idempotency-key'] = options.idempotencyKey
+    return this.#request<CreateRunResponse>('/runs', { method: 'POST', body: JSON.stringify({ input }), headers }, options)
   }
 
-  async getRun(runId: string): Promise<RunDetail> {
-    return this.#request<RunDetail>(`/runs/${encodeURIComponent(runId)}`)
+  async getRun(runId: string, options: RequestOptions = {}): Promise<RunDetail> {
+    return this.#request<RunDetail>(`/runs/${encodeURIComponent(runId)}`, {}, options)
   }
 
-  async listRuns(filter: RunListFilter = {}): Promise<RunListResponse> {
+  async listRuns(filter: RunListFilter = {}, options: RequestOptions = {}): Promise<RunListResponse> {
     const query = new URLSearchParams()
     if (filter.status !== undefined) query.set('status', filter.status)
     if (filter.limit !== undefined) query.set('limit', String(filter.limit))
-    const suffix = query.size > 0 ? `?${query.toString()}` : ''
-    return this.#request<RunListResponse>(`/runs${suffix}`)
+    const search = query.toString()
+    return this.#request<RunListResponse>(`/runs${search.length > 0 ? `?${search}` : ''}`, {}, options)
   }
 
   async subscribeEvents(runId: string, options: SubscribeEventsOptions): Promise<void> {
-    const headers = new Headers(await this.#headers?.())
-    headers.set('accept', 'text/event-stream')
-    if (options.lastEventId !== undefined) headers.set('last-event-id', String(options.lastEventId))
+    const reconnect = reconnectConfig(options.reconnect)
+    let lastSeq = initialSeq(options.lastEventId)
+    let attempt = 0
 
-    let response: Response
-    try {
-      response = await this.#fetch(`${this.#baseUrl}/runs/${encodeURIComponent(runId)}/events`, {
-        method: 'GET',
-        headers,
-        signal: options.signal,
-      })
-    } catch (error) {
-      if (isAbort(error)) throw new LodestarError('ABORTED', 'SSE 订阅已取消', { cause: error })
-      throw new LodestarError('NETWORK_ERROR', `SSE 连接失败：${errorMessage(error)}`, { cause: error })
-    }
+    for (;;) {
+      const headers = new Headers(await this.#headers?.())
+      headers.set('accept', 'text/event-stream')
+      if (lastSeq > 0) headers.set('last-event-id', String(lastSeq))
 
-    if (!response.ok) throw await readError(response)
-    if (!response.body) throw new LodestarError('STREAM_ERROR', 'SSE 响应没有可读流')
-
-    let parseError: LodestarError | undefined
-    const parser = createParser({
-      onEvent(message) {
-        if (message.event === 'ping' || message.data.length === 0) return
-
-        let envelope: SseEnvelope
-        try {
-          envelope = JSON.parse(message.data) as SseEnvelope
-        } catch (error) {
-          parseError = new LodestarError('STREAM_ERROR', 'SSE 事件不是合法 JSON', { cause: error })
-          return
+      let response: Response
+      try {
+        response = await this.#fetch(`${this.#baseUrl}/runs/${encodeURIComponent(runId)}/events`, {
+          method: 'GET',
+          headers,
+          signal: options.signal,
+        })
+      } catch (error) {
+        if (isAbort(error, options.signal)) throw new LodestarError('ABORTED', 'SSE 订阅已取消', { cause: error })
+        if (reconnect && attempt < reconnect.maxAttempts) {
+          await delay(Math.min(reconnect.initialDelayMs * 2 ** attempt, reconnect.maxDelayMs))
+          attempt += 1
+          continue
         }
-        options.onEvent(envelope)
-      },
-      onError(error) {
-        parseError = new LodestarError('STREAM_ERROR', `SSE 解析失败：${error.message}`, { cause: error })
-      },
-    })
-
-    const reader = response.body.getReader()
-    const decoder = new TextDecoder()
-    try {
-      for (;;) {
-        const { value, done } = await reader.read()
-        if (done) break
-        parser.feed(decoder.decode(value, { stream: true }))
+        throw new LodestarError('NETWORK_ERROR', `SSE 连接失败：${errorMessage(error)}`, { cause: error })
       }
-      parser.feed(decoder.decode())
-      if (parseError) throw parseError
-      options.onEnd?.()
-    } catch (error) {
-      if (isAbort(error)) throw new LodestarError('ABORTED', 'SSE 订阅已取消', { cause: error })
-      if (error instanceof LodestarError) throw error
-      throw new LodestarError('STREAM_ERROR', `SSE 读取失败：${errorMessage(error)}`, { cause: error })
-    } finally {
-      reader.releaseLock()
+
+      if (!response.ok) {
+        const error = await readError(response)
+        if (reconnect && error.retryable && attempt < reconnect.maxAttempts) {
+          await delay(Math.min(reconnect.initialDelayMs * 2 ** attempt, reconnect.maxDelayMs))
+          attempt += 1
+          continue
+        }
+        throw error
+      }
+      if (!response.body) throw new LodestarError('STREAM_ERROR', 'SSE 响应没有可读流')
+
+      let parseError: LodestarError | undefined
+      let terminalSeen = false
+      const parser = createParser({
+        onEvent(message) {
+          if (message.event === 'ping' || message.data.length === 0) return
+
+          let envelope: SseEnvelope
+          try {
+            envelope = JSON.parse(message.data) as SseEnvelope
+          } catch (error) {
+            parseError = new LodestarError('STREAM_ERROR', 'SSE 事件不是合法 JSON', { cause: error })
+            return
+          }
+          if (!Number.isSafeInteger(envelope.seq) || envelope.seq <= lastSeq) return
+          lastSeq = envelope.seq
+          if (envelope.type === 'run.end') terminalSeen = true
+          options.onEvent(envelope)
+        },
+        onError(error) {
+          parseError = new LodestarError('STREAM_ERROR', `SSE 解析失败：${error.message}`, { cause: error })
+        },
+      })
+
+      const reader = response.body.getReader()
+      const decoder = new TextDecoder()
+      let done = false
+      try {
+        while (!done && !terminalSeen) {
+          const chunk = await reader.read()
+          if (chunk.done) {
+            done = true
+            break
+          }
+          parser.feed(decoder.decode(chunk.value, { stream: true }))
+          if (parseError) throw parseError
+        }
+        if (done) parser.feed(decoder.decode())
+        if (parseError) throw parseError
+      } catch (error) {
+        if (isAbort(error, options.signal)) throw new LodestarError('ABORTED', 'SSE 订阅已取消', { cause: error })
+        if (error instanceof LodestarError) throw error
+        throw new LodestarError('STREAM_ERROR', `SSE 读取失败：${errorMessage(error)}`, { cause: error, retryable: true })
+      } finally {
+        if (!done) await reader.cancel().catch(() => {})
+        reader.releaseLock()
+      }
+
+      if (terminalSeen) {
+        options.onEnd?.()
+        return
+      }
+
+      const streamError = new LodestarError('STREAM_ERROR', '事件流在 run.end 前结束', { retryable: true })
+      if (!reconnect || attempt >= reconnect.maxAttempts) throw streamError
+      await delay(Math.min(reconnect.initialDelayMs * 2 ** attempt, reconnect.maxDelayMs))
+      attempt += 1
     }
   }
 
-  async #request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  async #request<T>(path: string, init: RequestInit = {}, options: RequestOptions = {}): Promise<T> {
     const headers = new Headers(await this.#headers?.())
+    for (const [key, value] of new Headers(init.headers)) headers.set(key, value)
     headers.set('accept', 'application/json')
     if (init.body !== undefined && !headers.has('content-type')) headers.set('content-type', 'application/json')
 
     let response: Response
     try {
-      response = await this.#fetch(`${this.#baseUrl}${path}`, { ...init, headers })
+      response = await this.#fetch(`${this.#baseUrl}${path}`, { ...init, headers, signal: requestSignal(options) })
     } catch (error) {
-      if (isAbort(error)) throw new LodestarError('ABORTED', '请求已取消', { cause: error })
+      if (isAbort(error, options.signal)) throw new LodestarError('ABORTED', '请求已取消', { cause: error })
       throw new LodestarError('NETWORK_ERROR', `请求失败：${errorMessage(error)}`, { cause: error })
     }
 
     if (!response.ok) throw await readError(response)
-    return (await response.json()) as T
+
+    const text = await response.text()
+    if (text.length === 0) return undefined as T
+    try {
+      return JSON.parse(text) as T
+    } catch (error) {
+      throw new LodestarError('HTTP_ERROR', 'Lodestar 响应不是合法 JSON', { status: response.status, details: text, cause: error })
+    }
   }
 }
 

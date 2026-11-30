@@ -43,10 +43,25 @@ export interface CreateRunResponse {
 
 export type HeaderProvider = () => HeadersInit | Promise<HeadersInit>
 
+export interface RequestOptions {
+  readonly signal?: AbortSignal
+  readonly timeoutMs?: number
+}
+
+export interface CreateRunOptions extends RequestOptions {
+  readonly idempotencyKey?: string
+}
+
 export interface LodestarClientOptions {
   readonly baseUrl: string
   readonly headers?: HeaderProvider
   readonly fetch?: typeof fetch
+}
+
+export interface ReconnectOptions {
+  readonly maxAttempts?: number
+  readonly initialDelayMs?: number
+  readonly maxDelayMs?: number
 }
 
 export interface SubscribeEventsOptions {
@@ -54,4 +69,6 @@ export interface SubscribeEventsOptions {
   readonly lastEventId?: string | number
   readonly onEvent: (event: SseEnvelope) => void
   readonly onEnd?: () => void
+  /** 默认关闭；开启后在可重试错误/提前 EOF 时携带 Last-Event-ID 重连。 */
+  readonly reconnect?: boolean | ReconnectOptions
 }
