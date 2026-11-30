@@ -20,6 +20,11 @@ export class RunStoreAuditSink implements AuditSink {
       argsHash: event.inputHash,
       ok: event.ok,
       code: event.code,
+      actorId: event.actorId,
+      actorName: event.actorName,
+      riskLevel: event.riskLevel,
+      reason: event.reason,
+      httpStatus: event.httpStatus,
       elapsedMs: event.elapsedMs,
       createdAt: event.at,
     })

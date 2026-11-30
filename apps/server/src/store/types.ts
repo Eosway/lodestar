@@ -30,6 +30,11 @@ export interface ToolInvocationRecord {
   readonly argsHash: string
   readonly ok: boolean
   readonly code?: ErrorCode
+  readonly actorId?: string
+  readonly actorName?: string
+  readonly riskLevel?: string
+  readonly reason?: string
+  readonly httpStatus?: number
   readonly elapsedMs: number
   readonly createdAt: string
 }

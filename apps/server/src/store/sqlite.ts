@@ -33,6 +33,11 @@ interface InvocationRow {
   readonly args_hash: string
   readonly ok: number
   readonly code: string | null
+  readonly actor_id: string | null
+  readonly actor_name: string | null
+  readonly risk_level: string | null
+  readonly reason: string | null
+  readonly http_status: number | null
   readonly elapsed_ms: number
   readonly created_at: string
 }
@@ -69,6 +74,11 @@ function mapInvocation(row: InvocationRow): ToolInvocationRecord {
     argsHash: row.args_hash,
     ok: row.ok === 1,
     code: (row.code as ErrorCode | null) ?? undefined,
+    actorId: row.actor_id ?? undefined,
+    actorName: row.actor_name ?? undefined,
+    riskLevel: row.risk_level ?? undefined,
+    reason: row.reason ?? undefined,
+    httpStatus: row.http_status === null ? undefined : Number(row.http_status),
     elapsedMs: Number(row.elapsed_ms),
     createdAt: row.created_at,
   }
@@ -125,11 +135,31 @@ export class SqliteRunStore implements RunStore {
         args_hash TEXT NOT NULL,
         ok INTEGER NOT NULL,
         code TEXT,
+        actor_id TEXT,
+        actor_name TEXT,
+        risk_level TEXT,
+        reason TEXT,
+        http_status INTEGER,
         elapsed_ms INTEGER NOT NULL,
         created_at TEXT NOT NULL,
         FOREIGN KEY (run_id) REFERENCES runs(id) ON DELETE CASCADE
       );
     `)
+    this.#ensureInvocationColumns()
+  }
+
+  #ensureInvocationColumns(): void {
+    const columns = new Set((this.#db.prepare('PRAGMA table_info(tool_invocations)').all() as unknown as Array<{ name: string }>).map((column) => column.name))
+    const additions: Array<[string, string]> = [
+      ['actor_id', 'TEXT'],
+      ['actor_name', 'TEXT'],
+      ['risk_level', 'TEXT'],
+      ['reason', 'TEXT'],
+      ['http_status', 'INTEGER'],
+    ]
+    for (const [name, type] of additions) {
+      if (!columns.has(name)) this.#db.exec(`ALTER TABLE tool_invocations ADD COLUMN ${name} ${type}`)
+    }
   }
 
   async create(run: RunRecord): Promise<void> {
@@ -193,10 +223,24 @@ export class SqliteRunStore implements RunStore {
   async appendToolInvocation(record: ToolInvocationRecord): Promise<void> {
     this.#db
       .prepare(
-        `INSERT INTO tool_invocations (id, run_id, tool, args_hash, ok, code, elapsed_ms, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO tool_invocations (id, run_id, tool, args_hash, ok, code, actor_id, actor_name, risk_level, reason, http_status, elapsed_ms, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
-      .run(record.id, record.runId, record.tool, record.argsHash, record.ok ? 1 : 0, record.code ?? null, record.elapsedMs, record.createdAt)
+      .run(
+        record.id,
+        record.runId,
+        record.tool,
+        record.argsHash,
+        record.ok ? 1 : 0,
+        record.code ?? null,
+        record.actorId ?? null,
+        record.actorName ?? null,
+        record.riskLevel ?? null,
+        record.reason ?? null,
+        record.httpStatus ?? null,
+        record.elapsedMs,
+        record.createdAt
+      )
   }
 
   async toolInvocations(runId: string): Promise<readonly ToolInvocationRecord[]> {
