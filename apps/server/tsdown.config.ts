@@ -1,7 +1,7 @@
 import { defineConfig } from 'tsdown'
 
 export default defineConfig({
-  entry: ['src/index.ts', 'src/smoke.ts'],
+  entry: ['src/index.ts', 'src/smoke.ts', 'src/smoke-agent.ts'],
   clean: true,
   dts: false,
   format: 'esm',

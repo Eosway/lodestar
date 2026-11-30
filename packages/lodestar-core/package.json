@@ -24,7 +24,7 @@
   "sideEffects": false,
   "scripts": {
     "build": "tsdown",
-    "typecheck": "tsc -b",
+    "typecheck": "tsc -b --force",
     "test": "vitest run",
     "sweep": "rimraf dist node_modules/.tmp"
   },

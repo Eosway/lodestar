@@ -20,7 +20,7 @@
     "sweep": "pnpm -r --if-present sweep",
     "format": "prettier --write --experimental-cli .",
     "lint": "eslint . --fix --cache",
-    "typecheck": "tsc -b",
+    "typecheck": "tsc -b --force",
     "check:pi": "pnpm -r --if-present run check:pi",
     "prepare": "husky"
   },

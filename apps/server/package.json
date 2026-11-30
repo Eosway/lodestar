@@ -7,14 +7,16 @@
   "license": "Apache-2.0",
   "scripts": {
     "build": "tsdown",
-    "typecheck": "tsc -b",
+    "typecheck": "tsc -b --force",
     "check:pi": "node fixtures/pi-surface/check.mjs",
     "smoke": "tsdown && node dist/smoke.js",
+    "smoke:agent": "tsdown && node dist/smoke-agent.js",
     "sweep": "rimraf dist node_modules/.tmp"
   },
   "dependencies": {
     "@earendil-works/pi-agent-core": "1.7.0",
     "@earendil-works/pi-ai": "1.7.0",
+    "@eosway/lodestar-capset": "workspace:*",
     "@eosway/lodestar-runtime": "workspace:*",
     "@eosway/lodestar-spec": "workspace:*"
   },
