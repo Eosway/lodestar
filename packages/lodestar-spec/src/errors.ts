@@ -1,0 +1,54 @@
+/**
+ * 统一错误码与 HTTP 映射。
+ */
+
+export const ERROR_CODES = [
+  'INVALID_ARGUMENT',
+  'NOT_FOUND',
+  'PERMISSION_DENIED',
+  'CONFLICT',
+  'PRECONDITION_FAILED',
+  'RATE_LIMITED',
+  'TIMEOUT',
+  'UPSTREAM_UNAVAILABLE',
+  'CONFIRMATION_REQUIRED',
+  'CONFIRMATION_EXPIRED',
+  'IDEMPOTENCY_CONFLICT',
+  'STREAM_GAP',
+  'INTERNAL',
+] as const
+
+export type ErrorCode = (typeof ERROR_CODES)[number]
+
+export const ERROR_HTTP_STATUS: Record<ErrorCode, number> = {
+  INVALID_ARGUMENT: 400,
+  NOT_FOUND: 404,
+  PERMISSION_DENIED: 403,
+  CONFLICT: 409,
+  PRECONDITION_FAILED: 412,
+  RATE_LIMITED: 429,
+  TIMEOUT: 504,
+  UPSTREAM_UNAVAILABLE: 502,
+  CONFIRMATION_REQUIRED: 409,
+  CONFIRMATION_EXPIRED: 409,
+  IDEMPOTENCY_CONFLICT: 409,
+  STREAM_GAP: 409,
+  INTERNAL: 500,
+}
+
+/** 可重试错误：读操作可直接重试，写操作默认不重试。 */
+export const RETRYABLE_ERROR_CODES = ['CONFLICT', 'RATE_LIMITED', 'TIMEOUT', 'UPSTREAM_UNAVAILABLE'] as const
+
+export type RetryableErrorCode = (typeof RETRYABLE_ERROR_CODES)[number]
+
+export function isRetryable(code: ErrorCode): boolean {
+  return (RETRYABLE_ERROR_CODES as readonly string[]).includes(code)
+}
+
+/** 结构化错误体，与成功信封互斥。 */
+export interface ErrorBody {
+  code: ErrorCode
+  message: string
+  retryable: boolean
+  details?: Record<string, unknown>
+}
