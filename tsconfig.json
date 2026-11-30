@@ -35,6 +35,7 @@
     { "path": "./packages/lodestar-core" },
     { "path": "./packages/lodestar-capset" },
     { "path": "./packages/lodestar-client" },
+    { "path": "./packages/lodestar-vue" },
     { "path": "./packages/lodestar-runtime" },
     { "path": "./apps/server" }
   ]

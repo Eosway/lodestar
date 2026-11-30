@@ -1,0 +1,48 @@
+{
+  "name": "@eosway/lodestar-vue",
+  "version": "0.0.0",
+  "description": "Vue 3 headless 绑定：useLodestarRun 与输入、消息流、工具卡小组件。",
+  "type": "module",
+  "license": "Apache-2.0",
+  "homepage": "https://github.com/eosway/lodestar",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/eosway/lodestar.git",
+    "directory": "packages/lodestar-vue"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "sideEffects": false,
+  "scripts": {
+    "build": "tsdown",
+    "typecheck": "tsc -b --force",
+    "test": "vitest run",
+    "test:unit": "vitest run",
+    "sweep": "rimraf dist node_modules/.tmp"
+  },
+  "dependencies": {
+    "@eosway/lodestar-client": "workspace:*",
+    "@eosway/lodestar-spec": "workspace:*"
+  },
+  "peerDependencies": {
+    "vue": "^3.5.0"
+  },
+  "devDependencies": {
+    "@types/node": "catalog:",
+    "@vue/test-utils": "^2.6.0",
+    "happy-dom": "^21.0.4",
+    "tsdown": "catalog:",
+    "typescript": "catalog:",
+    "vitest": "catalog:",
+    "vue": "^3.5.46"
+  }
+}
