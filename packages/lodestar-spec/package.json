@@ -16,7 +16,8 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
-    }
+    },
+    "./schemas/*": "./dist/schemas/*"
   },
   "files": [
     "dist"
@@ -29,6 +30,8 @@
     "sweep": "rimraf dist node_modules/.tmp"
   },
   "devDependencies": {
+    "@types/node": "catalog:",
+    "ajv": "^8.20.0",
     "tsdown": "catalog:",
     "typescript": "catalog:",
     "vitest": "catalog:"

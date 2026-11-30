@@ -1,0 +1,54 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://eosway.dev/lodestar/schemas/binding.schema.json",
+  "title": "Lodestar Tool Binding",
+  "description": "工具到接口的映射。只允许参数映射、成功判定与核验断言，不允许条件分支。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["tool", "request"],
+  "properties": {
+    "tool": { "type": "string", "pattern": "^[a-z][a-zA-Z0-9]*\\.[a-z][a-zA-Z0-9]*$" },
+    "request": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "method", "path"],
+      "properties": {
+        "type": { "const": "http" },
+        "method": { "enum": ["GET", "POST", "PUT", "PATCH", "DELETE"] },
+        "path": { "type": "string", "pattern": "^/" },
+        "headers": { "type": "object", "additionalProperties": { "type": "string" } },
+        "query": { "type": "object" },
+        "body": { "type": "object" },
+        "successWhen": { "$ref": "#/$defs/assertion" },
+        "extract": { "type": "object" }
+      }
+    },
+    "verify": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tool", "args", "expect"],
+      "properties": {
+        "tool": { "type": "string" },
+        "args": { "type": "object" },
+        "expect": { "$ref": "#/$defs/assertion" }
+      }
+    }
+  },
+  "$defs": {
+    "assertion": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path"],
+      "properties": {
+        "path": { "type": "string", "pattern": "^\\$\\." },
+        "equals": {},
+        "allEquals": {},
+        "in": { "type": "array" },
+        "notEmpty": { "type": "boolean" },
+        "empty": { "type": "boolean" },
+        "gte": { "type": "number" },
+        "lte": { "type": "number" }
+      }
+    }
+  }
+}

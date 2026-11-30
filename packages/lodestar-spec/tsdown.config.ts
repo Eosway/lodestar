@@ -7,4 +7,5 @@ export default defineConfig({
   format: 'esm',
   platform: 'neutral',
   fixedExtension: false,
+  copy: [{ from: 'src/schemas', to: 'dist' }],
 })

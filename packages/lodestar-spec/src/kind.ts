@@ -83,3 +83,18 @@ export type ApprovalDecision = (typeof APPROVAL_DECISIONS)[number]
 export const CONFIRMATION_STRATEGIES = ['single', 'dual', 'stepUp'] as const
 
 export type ConfirmationStrategy = (typeof CONFIRMATION_STRATEGIES)[number]
+
+/** 可逆性：不可从形态推导。 */
+export const REVERSIBILITIES = ['reversible', 'compensatable', 'irreversible'] as const
+
+export type Reversibility = (typeof REVERSIBILITIES)[number]
+
+/** 审计级别。 */
+export const AUDIT_LEVELS = ['none', 'basic', 'full'] as const
+
+export type AuditLevel = (typeof AUDIT_LEVELS)[number]
+
+/** 绑定层允许的 HTTP 方法。 */
+export const HTTP_METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'] as const
+
+export type HttpMethod = (typeof HTTP_METHODS)[number]

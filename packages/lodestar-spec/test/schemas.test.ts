@@ -1,0 +1,197 @@
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+
+import Ajv2020 from 'ajv/dist/2020.js'
+import { describe, expect, it } from 'vitest'
+
+import * as spec from '../src/index.js'
+
+const schemaDir = join(import.meta.dirname, '..', 'src', 'schemas')
+
+const load = (file: string): Record<string, unknown> => JSON.parse(readFileSync(join(schemaDir, file), 'utf8')) as Record<string, unknown>
+
+const toolSchema = load('tool.schema.json')
+const bindingSchema = load('binding.schema.json')
+const packSchema = load('capset.schema.json')
+
+/** 按路径取出枚举数组，路径断开时直接失败，避免静默通过。 */
+function enumAt(root: unknown, ...path: string[]): unknown[] {
+  let node: unknown = root
+  for (const key of path) {
+    if (typeof node !== 'object' || node === null) throw new Error(`schema path broken at: ${key}`)
+    node = (node as Record<string, unknown>)[key]
+  }
+  if (!Array.isArray(node)) throw new Error(`not an enum array: ${path.join('.')}`)
+  return node
+}
+
+describe('schema 文件结构', () => {
+  it('三份 schema 均声明 draft 2020-12', () => {
+    for (const schema of [toolSchema, bindingSchema, packSchema]) {
+      expect(schema.$schema).toBe('https://json-schema.org/draft/2020-12/schema')
+    }
+  })
+})
+
+describe('schema 枚举与 TS 常量一致', () => {
+  it('tool.kind', () => {
+    expect(enumAt(toolSchema, 'properties', 'kind', 'enum')).toEqual([...spec.TOOL_KINDS])
+  })
+
+  it('tool.granularity', () => {
+    expect(enumAt(toolSchema, 'properties', 'granularity', 'enum')).toEqual([...spec.GRANULARITIES])
+  })
+
+  it('tool.riskLevel', () => {
+    expect(enumAt(toolSchema, 'properties', 'riskLevel', 'enum')).toEqual([...spec.RISK_LEVELS])
+  })
+
+  it('tool.executionPlane', () => {
+    expect(enumAt(toolSchema, 'properties', 'executionPlane', 'enum')).toEqual([...spec.EXECUTION_PLANES])
+  })
+
+  it('tool.reversibility', () => {
+    expect(enumAt(toolSchema, 'properties', 'reversibility', 'enum')).toEqual([...spec.REVERSIBILITIES])
+  })
+
+  it('tool.confirmation.strategy', () => {
+    expect(enumAt(toolSchema, '$defs', 'confirmation', 'properties', 'strategy', 'enum')).toEqual([...spec.CONFIRMATION_STRATEGIES])
+  })
+
+  it('tool.audit.level', () => {
+    expect(enumAt(toolSchema, '$defs', 'audit', 'properties', 'level', 'enum')).toEqual([...spec.AUDIT_LEVELS])
+  })
+
+  it('binding.request.method', () => {
+    expect(enumAt(bindingSchema, 'properties', 'request', 'properties', 'method', 'enum')).toEqual([...spec.HTTP_METHODS])
+  })
+
+  it('capset.sources.method', () => {
+    expect(enumAt(packSchema, '$defs', 'source', 'properties', 'method', 'enum')).toEqual([...spec.HTTP_METHODS])
+  })
+})
+
+const ajv = new Ajv2020({ allErrors: true, strict: false })
+
+const baseTool = {
+  name: 'alarm.query',
+  version: '1.0.0',
+  title: '查询报警',
+  description: '按条件查询报警，只读。',
+  kind: 'business.query',
+  granularity: 'C1',
+  domain: 'alarm',
+  riskLevel: 'R0',
+  executionPlane: 'backend',
+  reversibility: 'reversible',
+  permissions: ['alarm:read'],
+  inputSchema: { type: 'object' },
+  outputSchema: { type: 'object' },
+  timeoutMs: 10000,
+  retry: { maxAttempts: 0 },
+  audit: { level: 'basic' },
+}
+
+describe('tool schema 条件规则', () => {
+  const validate = ajv.compile(toolSchema)
+
+  const withBase = (patch: Record<string, unknown>) => ({ ...baseTool, ...patch })
+
+  it('合法只读工具通过', () => {
+    expect(validate(baseTool)).toBe(true)
+  })
+
+  it('写类形态不得搭配 C1', () => {
+    expect(validate(withBase({ kind: 'business.command' }))).toBe(false)
+  })
+
+  it('写类形态必须声明幂等与 full 审计', () => {
+    const valid = withBase({
+      kind: 'business.command',
+      granularity: 'C2',
+      riskLevel: 'R2',
+      confirmation: { required: true, strategy: 'single' },
+      idempotency: { required: true },
+      audit: { level: 'full' },
+    })
+    expect(validate(valid)).toBe(true)
+
+    const withoutIdempotency = { ...valid } as Record<string, unknown>
+    delete withoutIdempotency.idempotency
+    expect(validate(withoutIdempotency)).toBe(false)
+  })
+
+  it('R2 起必须要求确认', () => {
+    expect(
+      validate(
+        withBase({
+          kind: 'business.command',
+          granularity: 'C2',
+          riskLevel: 'R2',
+          idempotency: { required: true },
+          audit: { level: 'full' },
+        })
+      )
+    ).toBe(false)
+  })
+
+  it('knowledge.retrieve 必须声明 evidencePolicy', () => {
+    expect(validate(withBase({ kind: 'knowledge.retrieve', granularity: 'C2' }))).toBe(false)
+    expect(validate(withBase({ kind: 'knowledge.retrieve', granularity: 'C2', evidencePolicy: { required: true } }))).toBe(true)
+  })
+
+  it('ui.navigate 必须在前端执行且为 R0', () => {
+    expect(validate(withBase({ kind: 'ui.navigate', executionPlane: 'backend' }))).toBe(false)
+    expect(validate(withBase({ kind: 'ui.navigate', executionPlane: 'frontend' }))).toBe(true)
+  })
+
+  it('device.command 必须走设备网关且不可逆', () => {
+    const base = {
+      kind: 'device.command',
+      granularity: 'C2',
+      riskLevel: 'R2',
+      executionPlane: 'backend',
+      reversibility: 'irreversible',
+      confirmation: { required: true, strategy: 'dual' },
+      idempotency: { required: true },
+      audit: { level: 'full' },
+    }
+    expect(validate(withBase(base))).toBe(false)
+    expect(validate(withBase({ ...base, executionPlane: 'device_gateway' }))).toBe(true)
+  })
+})
+
+describe('binding schema', () => {
+  const validate = ajv.compile(bindingSchema)
+
+  it('最小绑定通过', () => {
+    expect(validate({ tool: 'alarm.query', request: { type: 'http', method: 'GET', path: '/api/alert/data/list' } })).toBe(true)
+  })
+
+  it('缺少 path 的绑定被拒', () => {
+    expect(validate({ tool: 'alarm.query', request: { type: 'http', method: 'GET' } })).toBe(false)
+  })
+
+  it('相对路径被拒', () => {
+    expect(validate({ tool: 'alarm.query', request: { type: 'http', method: 'GET', path: 'api/list' } })).toBe(false)
+  })
+})
+
+describe('capset schema', () => {
+  const validate = ajv.compile(packSchema)
+
+  it('最小 capset 通过', () => {
+    expect(
+      validate({
+        name: 'water-alarm',
+        version: '1.0.0',
+        requiresKernel: '^1.0.0',
+        capabilities: { supported: ['alarm.query'] },
+      })
+    ).toBe(true)
+  })
+
+  it('缺少 capabilities 被拒', () => {
+    expect(validate({ name: 'water-alarm', version: '1.0.0', requiresKernel: '^1.0.0' })).toBe(false)
+  })
+})

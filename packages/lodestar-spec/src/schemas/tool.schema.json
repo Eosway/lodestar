@@ -1,0 +1,178 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://eosway.dev/lodestar/schemas/tool.schema.json",
+  "title": "Lodestar Tool Contract",
+  "description": "工具语义契约。不得包含接口地址与客户字段名。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "name",
+    "version",
+    "title",
+    "description",
+    "kind",
+    "granularity",
+    "domain",
+    "riskLevel",
+    "executionPlane",
+    "reversibility",
+    "permissions",
+    "inputSchema",
+    "outputSchema",
+    "timeoutMs",
+    "retry",
+    "audit"
+  ],
+  "properties": {
+    "name": {
+      "type": "string",
+      "pattern": "^[a-z][a-zA-Z0-9]*\\.[a-z][a-zA-Z0-9]*$",
+      "description": "domain.verb，全局唯一"
+    },
+    "version": { "type": "string", "pattern": "^\\d+\\.\\d+\\.\\d+$" },
+    "title": { "type": "string", "minLength": 1, "maxLength": 40 },
+    "description": { "type": "string", "minLength": 1, "maxLength": 400 },
+    "kind": {
+      "enum": ["business.query", "business.command", "device.command", "knowledge.retrieve", "ui.navigate", "external.notify"]
+    },
+    "granularity": { "enum": ["C1", "C2", "C3"] },
+    "domain": { "type": "string", "pattern": "^[a-z][a-zA-Z0-9]*$" },
+    "riskLevel": { "enum": ["R0", "R1", "R2", "R3", "R4"] },
+    "executionPlane": { "enum": ["backend", "device_gateway", "frontend"] },
+    "reversibility": { "enum": ["reversible", "compensatable", "irreversible"] },
+    "permissions": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 },
+      "minItems": 1,
+      "uniqueItems": true
+    },
+    "resourceScope": { "type": "object" },
+    "inputSchema": { "type": "object" },
+    "outputSchema": { "type": "object" },
+    "semantics": { "$ref": "#/$defs/semantics" },
+    "confirmation": { "$ref": "#/$defs/confirmation" },
+    "idempotency": { "$ref": "#/$defs/idempotency" },
+    "compensation": { "$ref": "#/$defs/compensation" },
+    "evidencePolicy": { "$ref": "#/$defs/evidencePolicy" },
+    "timeoutMs": { "type": "integer", "minimum": 1000, "maximum": 600000 },
+    "retry": { "$ref": "#/$defs/retry" },
+    "audit": { "$ref": "#/$defs/audit" },
+    "ui": { "type": "object" }
+  },
+  "allOf": [
+    {
+      "if": { "required": ["kind"], "properties": { "kind": { "enum": ["business.command", "device.command", "external.notify"] } } },
+      "then": {
+        "required": ["idempotency", "audit"],
+        "properties": {
+          "audit": { "required": ["level"], "properties": { "level": { "const": "full" } } }
+        }
+      }
+    },
+    {
+      "if": { "required": ["kind"], "properties": { "kind": { "enum": ["business.command", "device.command", "external.notify"] } } },
+      "then": { "properties": { "granularity": { "not": { "const": "C1" } } } }
+    },
+    {
+      "if": { "required": ["riskLevel"], "properties": { "riskLevel": { "enum": ["R2", "R3", "R4"] } } },
+      "then": {
+        "required": ["confirmation"],
+        "properties": { "confirmation": { "required": ["required"], "properties": { "required": { "const": true } } } }
+      }
+    },
+    {
+      "if": { "required": ["kind"], "properties": { "kind": { "const": "knowledge.retrieve" } } },
+      "then": { "required": ["evidencePolicy"] }
+    },
+    {
+      "if": { "required": ["kind"], "properties": { "kind": { "const": "ui.navigate" } } },
+      "then": {
+        "properties": {
+          "executionPlane": { "const": "frontend" },
+          "riskLevel": { "const": "R0" }
+        }
+      }
+    },
+    {
+      "if": { "required": ["kind"], "properties": { "kind": { "const": "device.command" } } },
+      "then": {
+        "properties": {
+          "executionPlane": { "const": "device_gateway" },
+          "reversibility": { "const": "irreversible" }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "semantics": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["effect"],
+      "properties": {
+        "effect": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "requires": { "type": "array", "items": { "type": "string" } },
+        "postcondition": { "type": "string", "maxLength": 200 }
+      }
+    },
+    "confirmation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["required"],
+      "properties": {
+        "required": { "type": "boolean" },
+        "strategy": { "enum": ["single", "dual", "stepUp"] },
+        "ttlSeconds": { "type": "integer", "minimum": 30, "maximum": 3600 },
+        "summaryTemplate": { "type": "string", "maxLength": 200 },
+        "secondApprovalAbove": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "idempotency": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["required"],
+      "properties": {
+        "required": { "type": "boolean" },
+        "ttlSeconds": { "type": "integer", "minimum": 60, "maximum": 604800 },
+        "keyFrom": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "compensation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tool"],
+      "properties": {
+        "tool": { "type": "string" },
+        "availableForSeconds": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "evidencePolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["required"],
+      "properties": {
+        "required": { "type": "boolean" },
+        "includeVersion": { "type": "boolean" },
+        "includeEffectiveDate": { "type": "boolean" }
+      }
+    },
+    "retry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["maxAttempts"],
+      "properties": {
+        "maxAttempts": { "type": "integer", "minimum": 0, "maximum": 5 },
+        "retryableCodes": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "audit": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["level"],
+      "properties": {
+        "level": { "enum": ["none", "basic", "full"] },
+        "logInput": { "type": "boolean" },
+        "logOutput": { "enum": [false, "summary", true] }
+      }
+    }
+  }
+}
