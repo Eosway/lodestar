@@ -42,4 +42,3 @@ SSE 使用 `fetch` + `ReadableStream`，不使用原生 `EventSource`，因此�
 - 不解析 JWT；
 - 不解释业务权限；
 - 不负责业务页面。
-  ', 'utf8'
