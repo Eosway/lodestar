@@ -4,7 +4,8 @@ import { dirname, join } from 'node:path'
 
 import { afterEach, describe, expect, it } from 'vitest'
 
-import { CapsetLoadError, loadCapset } from '../src/index.js'
+import { CapsetLoadError } from '../src/index.js'
+import { loadCapset } from '../src/node/index.js'
 import { schemas } from './support/schemas.js'
 
 const queryTool = {

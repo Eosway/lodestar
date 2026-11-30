@@ -1,7 +1,7 @@
 import { readFile, readdir } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 
-import { CapsetLoadError, compileCapset, type CompiledCapset, type CapsetFiles, type CapsetIssue, type SchemaSet } from './compile-capset.js'
+import { CapsetLoadError, compileCapset, type CompiledCapset, type CapsetFiles, type CapsetIssue, type SchemaSet } from '../boot/compile-capset.js'
 
 export interface LoadCapsetOptions {
   /** 能力集目录，必须包含 `capset.json`；`tools/` 与 `bindings/` 可选。 */
@@ -52,7 +52,7 @@ async function readJsonDirectory(root: string, name: 'tools' | 'bindings', issue
 /**
  * 从磁盘读取一个包，校验后编译为注册表。
  *
- * 这是 boot 层唯一读取包文件的位置；`compileCapset` 只处理已解析对象。
+ * 这是 Node 适配层唯一读取包文件的位置；`compileCapset` 只处理已解析对象。
  */
 export async function loadCapset(options: LoadCapsetOptions): Promise<CompiledCapset> {
   const root = resolve(options.dir)

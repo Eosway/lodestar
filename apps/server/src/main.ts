@@ -1,4 +1,5 @@
-import { MemoryAuditSink, CapsetLoadError, createFetchTransport, loadCapset } from '@eosway/lodestar-runtime'
+import { MemoryAuditSink, CapsetLoadError, createFetchTransport } from '@eosway/lodestar-runtime'
+import { loadCapset } from '@eosway/lodestar-runtime/node'
 
 import { createAgentRunner } from './agent-runner.js'
 import { optionalNumber, required } from './env.js'
