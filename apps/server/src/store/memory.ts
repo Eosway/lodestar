@@ -1,0 +1,80 @@
+import type { RunEventRecord, RunFilter, RunRecord, RunStore, ToolInvocationRecord } from './types.js'
+
+function copyRun(run: RunRecord): RunRecord {
+  return { ...run }
+}
+
+function copyEvent(event: RunEventRecord): RunEventRecord {
+  return { ...event }
+}
+
+function copyInvocation(record: ToolInvocationRecord): ToolInvocationRecord {
+  return { ...record }
+}
+
+/** 内存实现：用于单测与本地运行；进程退出即丢。 */
+export class MemoryRunStore implements RunStore {
+  readonly #runs = new Map<string, RunRecord>()
+  readonly #events = new Map<string, RunEventRecord[]>()
+  readonly #invocations = new Map<string, ToolInvocationRecord[]>()
+
+  async create(run: RunRecord): Promise<void> {
+    if (this.#runs.has(run.id)) throw new Error(`run 已存在：${run.id}`)
+    this.#runs.set(run.id, copyRun(run))
+    this.#events.set(run.id, [])
+    this.#invocations.set(run.id, [])
+  }
+
+  async get(runId: string): Promise<RunRecord | undefined> {
+    const run = this.#runs.get(runId)
+    return run ? copyRun(run) : undefined
+  }
+
+  async list(filter: RunFilter = {}): Promise<readonly RunRecord[]> {
+    const limit = filter.limit ?? 50
+    return [...this.#runs.values()]
+      .filter((run) => (filter.ownerId === undefined || run.ownerId === filter.ownerId) && (filter.status === undefined || run.status === filter.status))
+      .sort((left, right) => (left.createdAt < right.createdAt ? 1 : left.createdAt > right.createdAt ? -1 : 0))
+      .slice(0, Math.max(0, limit))
+      .map(copyRun)
+  }
+
+  async updateStatus(
+    runId: string,
+    status: RunRecord['status'],
+    patch: Partial<Pick<RunRecord, 'startedAt' | 'endedAt' | 'errorCode'>> = {}
+  ): Promise<RunRecord> {
+    const current = this.#runs.get(runId)
+    if (!current) throw new Error(`run 不存在：${runId}`)
+
+    const next = { ...current, ...patch, status }
+    this.#runs.set(runId, next)
+    return copyRun(next)
+  }
+
+  async appendEvent(event: RunEventRecord): Promise<void> {
+    const events = this.#events.get(event.runId)
+    if (!events) throw new Error(`run 不存在：${event.runId}`)
+    if (events.some((item) => item.seq === event.seq)) throw new Error(`事件 seq 重复：${event.runId}#${event.seq}`)
+    events.push(copyEvent(event))
+  }
+
+  async events(runId: string, afterSeq = 0): Promise<readonly RunEventRecord[]> {
+    return (this.#events.get(runId) ?? [])
+      .filter((event) => event.seq > afterSeq)
+      .sort((left, right) => left.seq - right.seq)
+      .map(copyEvent)
+  }
+
+  async appendToolInvocation(record: ToolInvocationRecord): Promise<void> {
+    const invocations = this.#invocations.get(record.runId)
+    if (!invocations) throw new Error(`run 不存在：${record.runId}`)
+    invocations.push(copyInvocation(record))
+  }
+
+  async toolInvocations(runId: string): Promise<readonly ToolInvocationRecord[]> {
+    return (this.#invocations.get(runId) ?? [])
+      .sort((left, right) => (left.createdAt < right.createdAt ? -1 : left.createdAt > right.createdAt ? 1 : 0))
+      .map(copyInvocation)
+  }
+}
