@@ -3,12 +3,13 @@
 本目录由 `@eosway/lodestar-runtime` 自行管理，记录本包对 `@earendil-works/pi-*` 的全部使用。
 
 - `pi-surface.json` —— 机器清单：符号、落点、状态、上游导出快照
-- `check.mjs` —— 校验脚本：边界、落点、禁止符号、导出 diff
+- `ledger.ts` —— 纯契约检查：边界、落点、禁止符号、导出 diff
+- `test/contract/pi-surface.test.ts` —— vitest contract project 入口
 
 运行方式：
 
 ```bash
-pnpm --filter @eosway/lodestar-runtime run check:pi
+pnpm --filter @eosway/lodestar-runtime run test:contract
 ```
 
 ## 1. 边界契约
@@ -71,7 +72,7 @@ pnpm --filter @eosway/lodestar-runtime run check:pi
 | `src/loop/tool-adapter.ts` | `AgentTool`                         |
 | `test/loop.test.ts`        | 测试替身，仅构造假对象              |
 
-除上述文件外，本包任何位置 import `@earendil-works/*` 都会被校验脚本拒绝。
+除上述文件外，本包任何位置 import `@earendil-works/*` 都会被 contract test 拒绝。
 
 ## 7. 上游升级流程
 
@@ -80,14 +81,14 @@ pnpm --filter @eosway/lodestar-runtime run check:pi
 # 2. 重新安装
 pnpm install
 
-# 3. 跑台账校验
-pnpm --filter @eosway/lodestar-runtime run check:pi
+# 3. 跑契约测试
+pnpm --filter @eosway/lodestar-runtime run test:contract
 
 # 4. 跑测试
 pnpm --filter @eosway/lodestar-runtime run test
 ```
 
-校验输出分两类：
+契约测试失败时报告 problems；`新增运行时导出` 只作为 notes，不导致失败：
 
 | 输出              | 含义             | 处理                                                         |
 | ----------------- | ---------------- | ------------------------------------------------------------ |
@@ -117,6 +118,6 @@ pnpm --filter @eosway/lodestar-runtime run test
 1. 在 `symbols` 里加一条，状态先写 `planned`；
 2. 实现后改为 `used`，补 `usedAt`；
 3. 如果引入新的落点文件，加进 `boundary.allowedFiles`；
-4. 跑 `check:pi`。
+4. 跑 `test:contract`。
 
 顺序不能反：**先登记，后使用**。

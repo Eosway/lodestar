@@ -30,7 +30,7 @@
 
 ```bash
 pnpm install
-pnpm --filter @eosway/lodestar-server run check:pi
+pnpm --filter @eosway/lodestar-server run test:contract
 ```
 
 校验项与引擎侧一致：越界引用、禁止符号、落点缺失、上游导出移除、版本漂移。
@@ -41,4 +41,4 @@ pnpm --filter @eosway/lodestar-server run check:pi
 
 ## 先登记，后使用
 
-新增 pi 用法时：先在 `pi-surface.json` 的 `symbols` 里登记，再写代码。`check:pi` 会验证登记与落点是否一致。
+新增 pi 用法时：先在 `pi-surface.json` 的 `symbols` 里登记，再写代码。`test:contract` 会验证登记与落点是否一致。

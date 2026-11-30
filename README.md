@@ -32,6 +32,8 @@ Lodestar 定位是治理与翻译层，而非业务底座：业务规则、数�
 ```bash
 pnpm run build
 pnpm run test
+pnpm run test:unit
+pnpm run test:contract
 pnpm run sweep
 pnpm run format
 pnpm run lint

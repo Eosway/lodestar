@@ -19,10 +19,13 @@
     "test": "pnpm -r --if-present test",
     "sweep": "pnpm -r --if-present sweep",
     "format": "prettier --write --experimental-cli .",
-    "lint": "eslint . --fix --cache",
+    "lint": "eslint . --cache",
     "typecheck": "tsc -b --force",
-    "check:pi": "pnpm -r --if-present run check:pi",
-    "prepare": "husky"
+    "prepare": "husky",
+    "test:unit": "pnpm -r --if-present run test:unit",
+    "test:contract": "pnpm -r --if-present run test:contract",
+    "lint:fix": "eslint . --fix --cache",
+    "format:check": "prettier --check ."
   },
   "devDependencies": {
     "@commitlint/cli": "^21.2.3",

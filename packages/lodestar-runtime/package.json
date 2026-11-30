@@ -30,8 +30,9 @@
     "build": "tsdown",
     "typecheck": "tsc -b --force",
     "test": "vitest run",
-    "check:pi": "node fixtures/pi-surface/check.mjs",
-    "sweep": "rimraf dist node_modules/.tmp"
+    "sweep": "rimraf dist node_modules/.tmp",
+    "test:unit": "vitest run --project unit",
+    "test:contract": "vitest run --project contract"
   },
   "dependencies": {
     "@earendil-works/pi-agent-core": "1.7.0",

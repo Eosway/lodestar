@@ -7,14 +7,29 @@ on:
     branches: ['main']
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   ci-test:
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     strategy:
-      matrix:
-        node-version: [24]
-        os: [ubuntu-latest, windows-latest]
       fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            node: 22
+          - os: ubuntu-latest
+            node: 24
+          - os: windows-latest
+            node: 24
+          - os: macos-latest
+            node: 24
 
     steps:
       - name: Checkout
@@ -26,18 +41,48 @@ jobs:
       - name: Setup node
         uses: actions/setup-node@v6
         with:
-          node-version: ${{ matrix.node-version }}
+          node-version: ${{ matrix.node }}
           registry-url: https://registry.npmjs.org/
           cache: 'pnpm'
 
       - name: Install dependencies
         run: pnpm ci
 
+      - name: Build packages
+        run: pnpm run build
+
       - name: Run type check
         run: pnpm run typecheck
 
-      - name: Run test
-        run: pnpm run test
+      - name: Run unit tests
+        run: pnpm run test:unit
 
-      - name: Run build
-        run: pnpm run build
+      - name: Run lint
+        run: pnpm run lint
+
+      - name: Check formatting
+        run: pnpm run format:check
+
+  contract-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+
+      - name: Setup node 24
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org/
+          cache: 'pnpm'
+
+      - name: Install dependencies
+        run: pnpm ci
+
+      - name: Run dependency contract tests
+        run: pnpm run test:contract

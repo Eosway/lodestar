@@ -26,7 +26,8 @@
     "build": "tsdown",
     "typecheck": "tsc -b --force",
     "test": "vitest run",
-    "sweep": "rimraf dist node_modules/.tmp"
+    "sweep": "rimraf dist node_modules/.tmp",
+    "test:unit": "vitest run"
   },
   "dependencies": {
     "@eosway/lodestar-core": "workspace:*",
