@@ -1,0 +1,91 @@
+import type { AuditLevel, ConfirmationStrategy, ExecutionPlane, Granularity, Reversibility, RiskLevel, ToolKind } from '@eosway/lodestar-spec'
+
+/** 工具语义：给模型看的能力说明。 */
+export interface ToolSemantics {
+  readonly effect: string
+  readonly requires?: readonly string[]
+  readonly postcondition?: string
+}
+
+export interface ConfirmationPolicy {
+  readonly required: boolean
+  readonly strategy?: ConfirmationStrategy
+  readonly ttlSeconds?: number
+  readonly summaryTemplate?: string
+  readonly secondApprovalAbove?: number
+}
+
+export interface IdempotencyPolicy {
+  readonly required: boolean
+  readonly ttlSeconds?: number
+  readonly keyFrom?: readonly string[]
+}
+
+export interface CompensationPolicy {
+  readonly tool: string
+  readonly availableForSeconds?: number
+}
+
+export interface EvidencePolicy {
+  readonly required: boolean
+  readonly includeVersion?: boolean
+  readonly includeEffectiveDate?: boolean
+}
+
+export interface RetryPolicy {
+  readonly maxAttempts: number
+  readonly retryableCodes?: readonly string[]
+}
+
+export interface AuditPolicy {
+  readonly level: AuditLevel
+  readonly logInput?: boolean
+  readonly logOutput?: false | 'summary' | true
+}
+
+interface ToolBase {
+  readonly name: string
+  readonly version: string
+  readonly title: string
+  readonly description: string
+  readonly domain: string
+  readonly riskLevel: RiskLevel
+  readonly executionPlane: ExecutionPlane
+  readonly reversibility: Reversibility
+  readonly permissions: readonly string[]
+  readonly inputSchema: Record<string, unknown>
+  readonly outputSchema: Record<string, unknown>
+  readonly semantics?: ToolSemantics
+  readonly confirmation?: ConfirmationPolicy
+  readonly compensation?: CompensationPolicy
+  readonly evidencePolicy?: EvidencePolicy
+  readonly timeoutMs: number
+  readonly retry: RetryPolicy
+  readonly audit: AuditPolicy
+  readonly ui?: Record<string, unknown>
+}
+
+/** 只读形态：不要求幂等与确认。 */
+export interface ReadTool extends ToolBase {
+  readonly kind: Extract<ToolKind, 'business.query' | 'knowledge.retrieve' | 'ui.navigate'>
+  readonly granularity: Granularity
+}
+
+/**
+ * 写形态：C1 在类型层面被排除，且必须声明幂等与 full 审计。
+ *
+ * 风险等级与确认策略的联动（R2 起必须确认）由启动期 Schema 校验保证。
+ */
+export interface WriteTool extends ToolBase {
+  readonly kind: Extract<ToolKind, 'business.command' | 'device.command' | 'external.notify'>
+  readonly granularity: Exclude<Granularity, 'C1'>
+  readonly idempotency: IdempotencyPolicy
+  readonly audit: AuditPolicy & { readonly level: 'full' }
+}
+
+export type ToolManifest = ReadTool | WriteTool
+
+/** 声明一个工具；返回原对象，仅用于类型收窄。 */
+export function defineTool<T extends ToolManifest>(tool: T): T {
+  return tool
+}

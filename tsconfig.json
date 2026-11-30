@@ -30,5 +30,5 @@
 
   /* Workspace package graph */
   "files": [],
-  "references": [{ "path": "./packages/lodestar-spec" }, { "path": "./packages/lodestar-core" }]
+  "references": [{ "path": "./packages/lodestar-spec" }, { "path": "./packages/lodestar-core" }, { "path": "./packages/lodestar-capset" }]
 }

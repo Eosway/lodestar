@@ -1,0 +1,41 @@
+{
+  "name": "@eosway/lodestar-capset",
+  "version": "0.0.0",
+  "description": "编写能力集的开发套件：工具、绑定与清单的类型定义和 define 助手。",
+  "type": "module",
+  "license": "Apache-2.0",
+  "homepage": "https://github.com/eosway/lodestar",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/eosway/lodestar.git",
+    "directory": "packages/lodestar-capset"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "sideEffects": false,
+  "scripts": {
+    "build": "tsdown",
+    "typecheck": "tsc -b",
+    "test": "vitest run",
+    "sweep": "rimraf dist node_modules/.tmp"
+  },
+  "dependencies": {
+    "@eosway/lodestar-core": "workspace:*",
+    "@eosway/lodestar-spec": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "catalog:",
+    "tsdown": "catalog:",
+    "typescript": "catalog:",
+    "vitest": "catalog:"
+  }
+}
