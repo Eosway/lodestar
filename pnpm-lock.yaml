@@ -246,6 +246,31 @@ importers:
         specifier: ^8.74.0
         version: 8.74.0(eslint@10.16.0(jiti@2.7.0))(typescript@6.0.3)
 
+  apps/server:
+    dependencies:
+      '@earendil-works/pi-agent-core':
+        specifier: 1.7.0
+        version: 1.7.0(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.1)
+      '@earendil-works/pi-ai':
+        specifier: 1.7.0
+        version: 1.7.0(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.1)
+      '@eosway/lodestar-runtime':
+        specifier: workspace:*
+        version: link:../../packages/lodestar-runtime
+      '@eosway/lodestar-spec':
+        specifier: workspace:*
+        version: link:../../packages/lodestar-spec
+    devDependencies:
+      '@types/node':
+        specifier: 'catalog:'
+        version: 24.19.4
+      tsdown:
+        specifier: 'catalog:'
+        version: 0.23.7(typescript@6.0.3)
+      typescript:
+        specifier: 'catalog:'
+        version: 6.0.3
+
   packages/lodestar-core:
     dependencies:
       '@eosway/lodestar-spec':

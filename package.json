@@ -21,6 +21,7 @@
     "format": "prettier --write --experimental-cli .",
     "lint": "eslint . --fix --cache",
     "typecheck": "tsc -b",
+    "check:pi": "pnpm -r --if-present run check:pi",
     "prepare": "husky"
   },
   "devDependencies": {
