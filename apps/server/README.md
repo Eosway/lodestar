@@ -79,7 +79,7 @@ X-Lodestar-Permissions: alarm:read,alarm:rule:write
 - `u` 是可读用户名，只用于展示，不参与授权；
 - `id`、`u` 的值使用 URL 编码的 UTF-8；
 - `X-Lodestar-Permissions` 是逗号分隔的权限字符串，缺失表示无权限；
-- `Authorization` 必须是 Bearer，Lodestar 不验签，只把 token 原样透传给 Java 业务接口；
+- `Authorization` 必须是完整 Header 值（例如 `Bearer <JWT>`）；Lodestar 不验签、不拆分、不补前缀，原样转发给 Java；
 - 可信网关必须保证身份头与 Bearer token 属于同一用户；
 - 其他用户订阅同一个 run 返回 `404`。
 
@@ -90,7 +90,7 @@ $env:IDENTITY_MODE="dev"
 $env:ACTOR_ID="dev-user"
 $env:ACTOR_NAME="开发用户"
 $env:ACTOR_PERMISSIONS="alarm:read"
-$env:BACKEND_TOKEN="dev-backend-token"
+$env:BACKEND_AUTHORIZATION="Bearer dev-backend-token"
 ```
 
 生产环境禁止 `IDENTITY_MODE=dev`。这组 Header 不是认证机制，只适用于 Lodestar 位于可信网关之后、且不直接暴露公网的部署形态。

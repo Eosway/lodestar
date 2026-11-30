@@ -17,7 +17,7 @@ export interface RuntimeContext {
   readonly registry: ToolRegistry
   readonly transport: Transport
   readonly audit: AuditSink
-  readonly actor: Actor & { readonly token?: string }
+  readonly actor: Actor
   readonly task: RuntimeTask
   readonly scope?: ScopeCheck
   readonly now?: () => number
@@ -137,7 +137,7 @@ export async function runTool(ctx: RuntimeContext, call: ToolCall): Promise<Tool
 
   const mapping: MappingContext = {
     args: call.args,
-    actor: { id: ctx.actor.id, token: ctx.actor.token },
+    actor: { id: ctx.actor.id },
     task: { id: ctx.task.id },
   }
 

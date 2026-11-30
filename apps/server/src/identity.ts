@@ -29,8 +29,8 @@ export class IdentityError extends Error {
 
 export interface RequestIdentity {
   readonly actor: Actor
-  /** 下游 Java 接口使用的 Bearer token；Lodestar 不验签，只透传。 */
-  readonly accessToken?: string
+  /** 完整 Authorization Header 值；Lodestar 不解析、不改写，只原样透传。 */
+  readonly authorization?: string
 }
 
 export interface IdentityResolver {
@@ -85,22 +85,15 @@ function parseUser(raw: string): { id: string; name: string } {
   return { id, name }
 }
 
-function parseAccessToken(request: IncomingMessage): string {
+function parseAuthorization(request: IncomingMessage): string {
   const raw = readHeader(request, AUTHORIZATION_HEADER)
-  if (raw === undefined || raw.trim().length === 0) {
-    throw new IdentityError('missing_credential', '缺少 Authorization: Bearer 凭证')
+  if (raw === undefined || raw.length === 0) {
+    throw new IdentityError('missing_credential', '缺少 Authorization 请求头')
   }
-
-  const parts = raw.trim().split(/\s+/)
-  if (parts.length !== 2 || parts[0].toLowerCase() !== 'bearer') {
-    throw new IdentityError('invalid_identity', 'Authorization 必须是 Bearer 方案')
+  if (raw.length > CREDENTIAL_LIMIT) {
+    throw new IdentityError('invalid_identity', 'Authorization 超过长度限制')
   }
-
-  const token = parts[1]
-  if (token.length === 0 || token.length > CREDENTIAL_LIMIT) {
-    throw new IdentityError('invalid_identity', 'Bearer token 长度非法')
-  }
-  return token
+  return raw
 }
 
 function parsePermissions(raw: string | undefined): string[] {
@@ -141,7 +134,7 @@ export function createHeaderIdentityResolver(): IdentityResolver {
           name: user.name,
           permissions: parsePermissions(readHeader(request, PERMISSIONS_HEADER)),
         },
-        accessToken: parseAccessToken(request),
+        authorization: parseAuthorization(request),
       }
     },
   }
@@ -151,7 +144,7 @@ export interface DevIdentityOptions {
   readonly id: string
   readonly name?: string
   readonly permissions: readonly string[]
-  readonly accessToken?: string
+  readonly authorization?: string
 }
 
 /** 仅用于本地开发；生产环境不得启用。 */
@@ -159,7 +152,7 @@ export function createDevIdentityResolver(options: DevIdentityOptions): Identity
   return {
     resolve: () => ({
       actor: { id: options.id, name: options.name ?? options.id, permissions: [...options.permissions] },
-      accessToken: options.accessToken,
+      authorization: options.authorization,
     }),
   }
 }

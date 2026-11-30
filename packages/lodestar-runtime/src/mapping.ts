@@ -2,7 +2,7 @@ import { resolvePath } from '@eosway/lodestar-core'
 
 export interface MappingContext {
   readonly args: Record<string, unknown>
-  readonly actor?: { readonly id: string; readonly token?: string }
+  readonly actor?: { readonly id: string }
   readonly task?: { readonly id: string }
 }
 
@@ -13,8 +13,6 @@ function readContext(context: MappingContext, key: string): unknown {
   switch (key) {
     case 'actor.id':
       return context.actor?.id
-    case 'actor.token':
-      return context.actor?.token
     case 'task.id':
       return context.task?.id
     default:

@@ -35,7 +35,7 @@ async function startServer(): Promise<string> {
         ...base,
         seq: 1,
         type: 'run.start',
-        payload: { actor: { id: identity.actor.id, name: identity.actor.name }, hasToken: Boolean(identity.accessToken) },
+        payload: { actor: { id: identity.actor.id, name: identity.actor.name }, hasToken: Boolean(identity.authorization) },
       } as SseEnvelope)
       emit({ ...base, seq: 2, type: 'message.delta', payload: { text: '你好' } } as SseEnvelope)
       emit({ ...base, seq: 3, type: 'run.end', payload: { status: 'completed' } } as SseEnvelope)

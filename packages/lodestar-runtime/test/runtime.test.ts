@@ -61,7 +61,6 @@ const closeBinding: Binding = {
     type: 'http',
     method: 'POST',
     path: '/api/alert/data/close',
-    headers: { Authorization: '{{ctx.actor.token}}' },
     body: { ids: '$.items[*].alarmId', handleResult: '$.handleResult' },
     successWhen: { path: '$.code', equals: 0 },
   },
@@ -121,7 +120,7 @@ function buildContext(audit: MemoryAuditSink): RuntimeContext {
     registry: buildRegistry(),
     transport,
     audit,
-    actor: { id: 'u1', name: '张三', permissions: ['alarm:read', 'alarm:close', 'alarm:dispatch'], token: 'tk-1' },
+    actor: { id: 'u1', name: '张三', permissions: ['alarm:read', 'alarm:close', 'alarm:dispatch'] },
     task: { id: 'task-1', status: 'Running', granularity: 'C3' },
     now: () => 1000,
   }
@@ -182,7 +181,7 @@ describe('runTool', () => {
     if (!result.ok) expect(result.reason).toBe('SUCCESS_ASSERTION_FAILED')
   })
 
-  it('写操作携带 token 与映射参数，核验通过', async () => {
+  it('写操作映射参数并核验通过', async () => {
     const audit = new MemoryAuditSink()
     const result = await runTool(buildContext(audit), {
       tool: 'alarm.close',
@@ -192,7 +191,6 @@ describe('runTool', () => {
     expect(result.ok).toBe(true)
 
     const closeCall = calls.find((call) => call.path === '/api/alert/data/close')
-    expect(closeCall?.headers?.Authorization).toBe('tk-1')
     expect(closeCall?.body).toEqual({ ids: ['A001', 'A002'], handleResult: 'fixed' })
 
     const verifyCall = calls.find((call) => call.path === '/api/alert/data/list')

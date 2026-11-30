@@ -3,8 +3,8 @@ import type { Transport, TransportRequest, TransportResponse } from './transport
 export interface FetchTransportOptions {
   /** 后端基地址，例如 http://127.0.0.1:8080 */
   readonly baseUrl: string
-  /** 每次请求解析令牌，支持刷新 */
-  readonly token?: () => string | undefined | Promise<string | undefined>
+  /** 每次请求解析完整 Authorization Header 值；原样转发，不补 Bearer。 */
+  readonly authorization?: () => string | undefined | Promise<string | undefined>
   readonly timeoutMs?: number
   readonly headers?: Record<string, string>
 }
@@ -37,12 +37,14 @@ export function createFetchTransport(options: FetchTransportOptions): Transport 
 
   return {
     async request(request: TransportRequest): Promise<TransportResponse> {
-      const headers: Record<string, string> = { accept: 'application/json', ...options.headers, ...request.headers }
-      const token = await options.token?.()
-      if (token) headers.authorization = token
+      const headers = new Headers({ accept: 'application/json' })
+      for (const [key, value] of Object.entries({ ...options.headers, ...request.headers })) headers.set(key, value)
+
+      const authorization = await options.authorization?.()
+      if (authorization) headers.set('authorization', authorization)
 
       const body = request.body === undefined ? undefined : JSON.stringify(request.body)
-      if (body !== undefined) headers['content-type'] = 'application/json'
+      if (body !== undefined) headers.set('content-type', 'application/json')
 
       const response = await fetch(buildUrl(options.baseUrl, request), {
         method: request.method,

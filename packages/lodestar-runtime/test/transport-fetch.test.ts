@@ -7,20 +7,20 @@ afterEach(() => {
 })
 
 describe('createFetchTransport', () => {
-  it('合并绑定 Header，并让透传 token 覆盖 Authorization', async () => {
+  it('合并绑定 Header，并原样覆盖 Authorization', async () => {
     const fetchMock = vi.fn(async () => new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } }))
     vi.stubGlobal('fetch', fetchMock)
 
-    const transport = createFetchTransport({ baseUrl: 'https://example.test', token: () => 'Bearer user-token' })
+    const transport = createFetchTransport({ baseUrl: 'https://example.test', authorization: () => 'Bearer user-token' })
     await transport.request({
       method: 'GET',
       path: '/api/alarm',
-      headers: { 'x-trace-id': 'trace-1', authorization: 'Bearer stale-token' },
+      headers: { 'x-trace-id': 'trace-1', Authorization: 'Bearer stale-token' },
     })
 
     const init = fetchMock.mock.calls[0][1] as RequestInit
-    const headers = init.headers as Record<string, string>
-    expect(headers['x-trace-id']).toBe('trace-1')
-    expect(headers.authorization).toBe('Bearer user-token')
+    const headers = new Headers(init.headers)
+    expect(headers.get('x-trace-id')).toBe('trace-1')
+    expect(headers.get('authorization')).toBe('Bearer user-token')
   })
 })

@@ -50,7 +50,7 @@ const registry = new ToolRegistry().register(demoTool)
 
 const ctx: RuntimeContext = {
   registry,
-  transport: createFetchTransport({ baseUrl: `http://127.0.0.1:${port}`, token: () => 'demo-token' }),
+  transport: createFetchTransport({ baseUrl: `http://127.0.0.1:${port}`, authorization: () => 'Bearer demo-token' }),
   audit,
   actor: { id: 'u1', permissions: ['alarm:read'] },
   task: { id: 'task-1', status: 'Running', granularity: 'C2' },

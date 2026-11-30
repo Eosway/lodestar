@@ -38,7 +38,7 @@ describe('createHeaderIdentityResolver', () => {
         name: 'zhangsan',
         permissions: ['alarm:read', 'alarm:rule:write'],
       },
-      accessToken: 'abc.def.ghi',
+      authorization: 'Bearer abc.def.ghi',
     })
   })
 
@@ -56,8 +56,9 @@ describe('createHeaderIdentityResolver', () => {
     expect(errorOf(() => resolver.resolve(request({ 'x-lodestar-user': 'v1;id=10086;u=zhangsan' }, null))).code).toBe('missing_credential')
   })
 
-  it('Authorization 不是 Bearer 时报 invalid_identity', () => {
-    expect(errorOf(() => resolver.resolve(request({ 'x-lodestar-user': 'v1;id=10086;u=zhangsan' }, 'Basic abc'))).code).toBe('invalid_identity')
+  it('Authorization 原样保留，不改写 scheme', () => {
+    const identity = resolver.resolve(request({ 'x-lodestar-user': 'v1;id=10086;u=zhangsan' }, 'Basic abc'))
+    expect(identity.authorization).toBe('Basic abc')
   })
 
   it('缺少 u 时报 missing_identity', () => {
@@ -89,12 +90,12 @@ describe('createDevIdentityResolver', () => {
       id: 'dev-user',
       name: '开发用户',
       permissions: ['alarm:read'],
-      accessToken: 'dev-token',
+      authorization: 'Bearer dev-token',
     }).resolve(request({}))
 
     expect(identity).toEqual({
       actor: { id: 'dev-user', name: '开发用户', permissions: ['alarm:read'] },
-      accessToken: 'dev-token',
+      authorization: 'Bearer dev-token',
     })
   })
 })

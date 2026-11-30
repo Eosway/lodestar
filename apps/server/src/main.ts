@@ -15,7 +15,7 @@ import { SqliteRunStore } from './store/index.js'
 const logger = pino({
   level: process.env.LOG_LEVEL ?? 'info',
   redact: {
-    paths: ['req.headers.authorization', 'authorization', '*.token', '*.accessToken'],
+    paths: ['req.headers.authorization', 'authorization', '*.token', '*.accessToken', '*.authorization'],
     censor: '[redacted]',
   },
 })
@@ -60,13 +60,13 @@ const identity =
         id: process.env.ACTOR_ID ?? 'dev-user',
         name: process.env.ACTOR_NAME,
         permissions: (process.env.ACTOR_PERMISSIONS ?? 'alarm:read').split(',').map((item) => item.trim()),
-        accessToken: process.env.BACKEND_TOKEN,
+        authorization: process.env.BACKEND_AUTHORIZATION,
       })
     : createHeaderIdentityResolver()
 
 const run = createAgentRunner({
   registry: capset.registry,
-  createTransport: (identity) => createFetchTransport({ baseUrl: backendBaseUrl, token: () => identity.accessToken }),
+  createTransport: (identity) => createFetchTransport({ baseUrl: backendBaseUrl, authorization: () => identity.authorization }),
   audit: new RunStoreAuditSink(store),
   task: { status: 'Running', granularity: 'C2' },
   model: service.model,
