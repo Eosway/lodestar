@@ -11,3 +11,5 @@ export * from './stream/frame.js'
 
 // 引擎公开契约里出现的类型，从这里透出，避免调用方再依赖 core
 export type { Actor, ScopeCheck } from '@eosway/lodestar-core'
+export * from './boot/compile-capset.js'
+export * from './boot/load-capset.js'

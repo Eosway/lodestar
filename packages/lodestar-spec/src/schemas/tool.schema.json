@@ -24,6 +24,7 @@
     "audit"
   ],
   "properties": {
+    "$schema": { "type": "string", "description": "编辑器校验用，运行期忽略" },
     "name": {
       "type": "string",
       "pattern": "^[a-z][a-zA-Z0-9]*\\.[a-z][a-zA-Z0-9]*$",
@@ -65,6 +66,7 @@
       "then": {
         "required": ["idempotency", "audit"],
         "properties": {
+          "$schema": { "type": "string", "description": "编辑器校验用，运行期忽略" },
           "audit": { "required": ["level"], "properties": { "level": { "const": "full" } } }
         }
       }
@@ -88,6 +90,7 @@
       "if": { "required": ["kind"], "properties": { "kind": { "const": "ui.navigate" } } },
       "then": {
         "properties": {
+          "$schema": { "type": "string", "description": "编辑器校验用，运行期忽略" },
           "executionPlane": { "const": "frontend" },
           "riskLevel": { "const": "R0" }
         }
@@ -97,6 +100,7 @@
       "if": { "required": ["kind"], "properties": { "kind": { "const": "device.command" } } },
       "then": {
         "properties": {
+          "$schema": { "type": "string", "description": "编辑器校验用，运行期忽略" },
           "executionPlane": { "const": "device_gateway" },
           "reversibility": { "const": "irreversible" }
         }
@@ -109,6 +113,7 @@
       "additionalProperties": false,
       "required": ["effect"],
       "properties": {
+        "$schema": { "type": "string", "description": "编辑器校验用，运行期忽略" },
         "effect": { "type": "string", "minLength": 1, "maxLength": 200 },
         "requires": { "type": "array", "items": { "type": "string" } },
         "postcondition": { "type": "string", "maxLength": 200 }
@@ -119,6 +124,7 @@
       "additionalProperties": false,
       "required": ["required"],
       "properties": {
+        "$schema": { "type": "string", "description": "编辑器校验用，运行期忽略" },
         "required": { "type": "boolean" },
         "strategy": { "enum": ["single", "dual", "stepUp"] },
         "ttlSeconds": { "type": "integer", "minimum": 30, "maximum": 3600 },
@@ -131,6 +137,7 @@
       "additionalProperties": false,
       "required": ["required"],
       "properties": {
+        "$schema": { "type": "string", "description": "编辑器校验用，运行期忽略" },
         "required": { "type": "boolean" },
         "ttlSeconds": { "type": "integer", "minimum": 60, "maximum": 604800 },
         "keyFrom": { "type": "array", "items": { "type": "string" } }
@@ -141,6 +148,7 @@
       "additionalProperties": false,
       "required": ["tool"],
       "properties": {
+        "$schema": { "type": "string", "description": "编辑器校验用，运行期忽略" },
         "tool": { "type": "string" },
         "availableForSeconds": { "type": "integer", "minimum": 0 }
       }
@@ -150,6 +158,7 @@
       "additionalProperties": false,
       "required": ["required"],
       "properties": {
+        "$schema": { "type": "string", "description": "编辑器校验用，运行期忽略" },
         "required": { "type": "boolean" },
         "includeVersion": { "type": "boolean" },
         "includeEffectiveDate": { "type": "boolean" }
@@ -160,6 +169,7 @@
       "additionalProperties": false,
       "required": ["maxAttempts"],
       "properties": {
+        "$schema": { "type": "string", "description": "编辑器校验用，运行期忽略" },
         "maxAttempts": { "type": "integer", "minimum": 0, "maximum": 5 },
         "retryableCodes": { "type": "array", "items": { "type": "string" } }
       }
@@ -169,6 +179,7 @@
       "additionalProperties": false,
       "required": ["level"],
       "properties": {
+        "$schema": { "type": "string", "description": "编辑器校验用，运行期忽略" },
         "level": { "enum": ["none", "basic", "full"] },
         "logInput": { "type": "boolean" },
         "logOutput": { "enum": [false, "summary", true] }

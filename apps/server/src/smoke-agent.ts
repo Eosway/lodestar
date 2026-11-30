@@ -2,48 +2,11 @@ import { once } from 'node:events'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 
-import type { Binding, ToolManifest } from '@eosway/lodestar-capset'
 import { MemoryAuditSink, ToolRegistry, createAgent, createFetchTransport, type RuntimeContext } from '@eosway/lodestar-runtime'
 
 import { optionalNumber, required } from './env.js'
 import { createModelService } from './model.js'
-
-const manifest = {
-  name: 'alarm.query',
-  version: '1.0.0',
-  title: '查询报警',
-  description: '按泵站与状态查询报警记录，返回总数与明细。',
-  domain: 'alarm',
-  kind: 'business.query',
-  granularity: 'C1',
-  riskLevel: 'R0',
-  executionPlane: 'backend',
-  reversibility: 'reversible',
-  permissions: ['alarm:read'],
-  inputSchema: {
-    type: 'object',
-    additionalProperties: false,
-    properties: {
-      station: { type: 'string', description: '泵站名称，例如「一号泵站」' },
-      state: { type: 'string', enum: ['unprocessed', 'processed'], description: '报警状态' },
-    },
-    required: ['station'],
-  },
-  outputSchema: { type: 'object' },
-  timeoutMs: 10000,
-  retry: { maxAttempts: 0 },
-  audit: { level: 'basic' },
-} as unknown as ToolManifest
-
-const binding: Binding = {
-  tool: 'alarm.query',
-  request: {
-    type: 'http',
-    method: 'GET',
-    path: '/api/alert/data/list',
-    query: { station: '$.station', state: '$.state' },
-  },
-}
+import { demoTool } from './tools/demo.js'
 
 const backend = createServer((request, response) => {
   const url = new URL(request.url ?? '/', 'http://127.0.0.1')
@@ -83,7 +46,7 @@ const service = createModelService({
 })
 
 const audit = new MemoryAuditSink()
-const registry = new ToolRegistry().register({ manifest, binding })
+const registry = new ToolRegistry().register(demoTool)
 
 const ctx: RuntimeContext = {
   registry,

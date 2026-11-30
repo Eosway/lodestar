@@ -38,3 +38,24 @@ pnpm --filter @eosway/lodestar-server run smoke
 | 引擎（`@eosway/lodestar-runtime`） | 只接收 `StreamFn`，不关心模型来源            |
 
 pi 的使用登记见 `fixtures/pi-surface/`。
+
+## 启动服务
+
+除模型参数外，还需要能力集目录和业务后端地址：
+
+```powershell
+$env:CAPSET_DIR="D:\path\to\water-alarm-capset"
+$env:BACKEND_BASE_URL="https://your-backend"
+$env:PORT="8080"
+pnpm --filter @eosway/lodestar-server run start
+```
+
+能力集目录结构：
+
+```text
+capset.json
+tools/*.json
+bindings/*.json
+```
+
+`capset.json` 的 `capabilities` 是唯一暴露清单：未声明的工具、声明支持但没有工具、缺少同名绑定都会让启动直接失败，并打印文件名与 JSON 路径。

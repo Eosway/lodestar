@@ -34,7 +34,8 @@
     "@earendil-works/pi-ai": "1.7.0",
     "@eosway/lodestar-core": "workspace:*",
     "@eosway/lodestar-capset": "workspace:*",
-    "@eosway/lodestar-spec": "workspace:*"
+    "@eosway/lodestar-spec": "workspace:*",
+    "ajv": "^8.20.0"
   },
   "devDependencies": {
     "@types/node": "catalog:",

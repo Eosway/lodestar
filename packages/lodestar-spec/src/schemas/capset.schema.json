@@ -6,6 +6,7 @@
   "additionalProperties": false,
   "required": ["name", "version", "requiresKernel", "capabilities"],
   "properties": {
+    "$schema": { "type": "string", "description": "编辑器校验用，运行期忽略" },
     "name": { "type": "string", "pattern": "^[a-z][a-z0-9-]*$" },
     "version": { "type": "string", "pattern": "^\\d+\\.\\d+\\.\\d+$" },
     "instance": { "type": "string" },
@@ -20,6 +21,7 @@
       "additionalProperties": false,
       "required": ["supported"],
       "properties": {
+        "$schema": { "type": "string", "description": "编辑器校验用，运行期忽略" },
         "supported": { "type": "array", "items": { "type": "string" }, "uniqueItems": true },
         "degraded": { "type": "array", "items": { "$ref": "#/$defs/degraded" } },
         "missing": { "type": "array", "items": { "$ref": "#/$defs/missing" } }
@@ -32,6 +34,7 @@
       "additionalProperties": false,
       "required": ["method", "path"],
       "properties": {
+        "$schema": { "type": "string", "description": "编辑器校验用，运行期忽略" },
         "method": { "enum": ["GET", "POST", "PUT", "PATCH", "DELETE"] },
         "path": { "type": "string", "pattern": "^/" }
       }
@@ -41,6 +44,7 @@
       "additionalProperties": false,
       "required": ["tool", "reason"],
       "properties": {
+        "$schema": { "type": "string", "description": "编辑器校验用，运行期忽略" },
         "tool": { "type": "string" },
         "reason": { "type": "string" },
         "limit": { "type": "string" }
@@ -51,6 +55,7 @@
       "additionalProperties": false,
       "required": ["tool", "reason", "resolution"],
       "properties": {
+        "$schema": { "type": "string", "description": "编辑器校验用，运行期忽略" },
         "tool": { "type": "string" },
         "reason": { "type": "string" },
         "resolution": { "enum": ["not_exposed", "degraded", "planned"] },

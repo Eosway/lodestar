@@ -7,12 +7,14 @@
   "additionalProperties": false,
   "required": ["tool", "request"],
   "properties": {
+    "$schema": { "type": "string", "description": "编辑器校验用，运行期忽略" },
     "tool": { "type": "string", "pattern": "^[a-z][a-zA-Z0-9]*\\.[a-z][a-zA-Z0-9]*$" },
     "request": {
       "type": "object",
       "additionalProperties": false,
       "required": ["type", "method", "path"],
       "properties": {
+        "$schema": { "type": "string", "description": "编辑器校验用，运行期忽略" },
         "type": { "const": "http" },
         "method": { "enum": ["GET", "POST", "PUT", "PATCH", "DELETE"] },
         "path": { "type": "string", "pattern": "^/" },
@@ -28,6 +30,7 @@
       "additionalProperties": false,
       "required": ["tool", "args", "expect"],
       "properties": {
+        "$schema": { "type": "string", "description": "编辑器校验用，运行期忽略" },
         "tool": { "type": "string" },
         "args": { "type": "object" },
         "expect": { "$ref": "#/$defs/assertion" }
@@ -40,6 +43,7 @@
       "additionalProperties": false,
       "required": ["path"],
       "properties": {
+        "$schema": { "type": "string", "description": "编辑器校验用，运行期忽略" },
         "path": { "type": "string", "pattern": "^\\$\\." },
         "equals": {},
         "allEquals": {},
