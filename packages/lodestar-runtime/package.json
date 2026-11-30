@@ -26,6 +26,7 @@
     "build": "tsdown",
     "typecheck": "tsc -b",
     "test": "vitest run",
+    "check:pi": "node fixtures/pi-surface/check.mjs",
     "sweep": "rimraf dist node_modules/.tmp"
   },
   "dependencies": {
