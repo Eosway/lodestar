@@ -2,7 +2,7 @@ import type { LodestarClient } from '@eosway/lodestar-client'
 import type { SseEnvelope, UiNavigatePayload } from '@eosway/lodestar-spec'
 import type { Ref, ShallowRef } from 'vue'
 
-export type LodestarRunStatus = 'idle' | 'creating' | 'streaming' | 'completed' | 'failed' | 'stopped'
+export type LodestarRunStatus = 'idle' | 'creating' | 'streaming' | 'completed' | 'failed' | 'stopped' | 'cancelled' | 'expired'
 
 export interface LodestarMessage {
   readonly id: string
@@ -13,9 +13,10 @@ export interface LodestarMessage {
 
 export interface LodestarToolState {
   readonly id: string
+  readonly toolCallId?: string
   readonly name: string
   readonly kind?: string
-  status: 'running' | 'ok' | 'error'
+  status: 'running' | 'ok' | 'error' | 'cancelled'
   readonly argsSummary?: Record<string, unknown>
   elapsedMs?: number
   resultSummary?: string

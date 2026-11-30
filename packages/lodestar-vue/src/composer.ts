@@ -6,6 +6,7 @@ export const LodestarComposer = defineComponent({
     disabled: { type: Boolean, default: false },
     loading: { type: Boolean, default: false },
     placeholder: { type: String, default: '描述你要完成的业务任务' },
+    label: { type: String, default: '业务任务' },
   },
   emits: ['submit'],
   setup(props, { emit }) {
@@ -32,11 +33,13 @@ export const LodestarComposer = defineComponent({
             class: 'lodestar-composer-input',
             value: text.value,
             placeholder: props.placeholder,
+            'aria-label': props.label,
             disabled: props.disabled || props.loading,
             onInput: (event: Event) => {
               text.value = (event.target as HTMLTextAreaElement).value
             },
             onKeydown: (event: KeyboardEvent) => {
+              if (event.isComposing || event.keyCode === 229) return
               if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
                 event.preventDefault()
                 submit()
