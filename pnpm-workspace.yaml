@@ -1,0 +1,13 @@
+packages:
+  - packages/*
+  - apps/*
+  # 排除资产仓库（submodule）：capsets 不能解析内核依赖，admin 只消费已发布的 SDK
+  - '!apps/admin'
+  # capsets/* 本就不在匹配范围内，无需显式排除
+
+catalog:
+  '@types/node': ^24.19.0
+  'typescript': ~6.0.3
+  'tsdown': ^0.23.7
+  'vite': ^8.4.0
+  'vitest': ^5.1.2

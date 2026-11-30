@@ -2,6 +2,7 @@ node_modules
 .DS_Store
 dist
 .cache
+.eslintcache
 
 .local
 # local env files
