@@ -37,7 +37,7 @@ export function createFetchTransport(options: FetchTransportOptions): Transport 
 
   return {
     async request(request: TransportRequest): Promise<TransportResponse> {
-      const headers: Record<string, string> = { accept: 'application/json', ...options.headers }
+      const headers: Record<string, string> = { accept: 'application/json', ...options.headers, ...request.headers }
       const token = await options.token?.()
       if (token) headers.authorization = token
 

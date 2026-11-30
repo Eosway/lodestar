@@ -11,11 +11,13 @@ import { RunHub } from '../src/run-hub.js'
 const servers: Array<{ close: () => void }> = []
 
 const alice = {
+  authorization: 'Bearer alice-token',
   'x-lodestar-user': 'v1;id=u1;u=alice',
   'x-lodestar-permissions': 'alarm:read',
 }
 
 const bob = {
+  authorization: 'Bearer bob-token',
   'x-lodestar-user': 'v1;id=u2;u=bob',
   'x-lodestar-permissions': 'alarm:read',
 }
@@ -26,9 +28,14 @@ async function startServer(): Promise<string> {
     hub,
     identity: createHeaderIdentityResolver(),
     heartbeatMs: 60000,
-    createTask: (_runId, actor) => async (_input, emit) => {
+    createTask: (_runId, identity) => async (_input, emit) => {
       const base = { v: 1 as const, runId: 'r', at: new Date().toISOString() }
-      emit({ ...base, seq: 1, type: 'run.start', payload: { actor: { id: actor.id, name: actor.name } } } as SseEnvelope)
+      emit({
+        ...base,
+        seq: 1,
+        type: 'run.start',
+        payload: { actor: { id: identity.actor.id, name: identity.actor.name }, hasToken: Boolean(identity.accessToken) },
+      } as SseEnvelope)
       emit({ ...base, seq: 2, type: 'message.delta', payload: { text: '你好' } } as SseEnvelope)
       emit({ ...base, seq: 3, type: 'run.end', payload: { status: 'completed' } } as SseEnvelope)
     },
@@ -88,6 +95,17 @@ describe('POST /runs', () => {
     expect(response.status).toBe(401)
   })
 
+  it('缺少 Bearer 凭证返回 401', async () => {
+    const base = await startServer()
+    const response = await fetch(`${base}/runs`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-lodestar-user': 'v1;id=u1;u=alice' },
+      body: JSON.stringify({ input: '你好' }),
+    })
+
+    expect(response.status).toBe(401)
+  })
+
   it('拒绝空输入', async () => {
     const base = await startServer()
     const response = await fetch(`${base}/runs`, {
@@ -123,7 +141,7 @@ describe('GET /runs/:id/events', () => {
 
     const envelopes = parseFrames(text)
     expect(envelopes.map((item) => item.type)).toEqual(['run.start', 'message.delta', 'run.end'])
-    expect(envelopes[0].payload).toEqual({ actor: { id: 'u1', name: 'alice' } })
+    expect(envelopes[0].payload).toEqual({ actor: { id: 'u1', name: 'alice' }, hasToken: true })
     expect(envelopes[1].payload).toEqual({ text: '你好' })
   })
 

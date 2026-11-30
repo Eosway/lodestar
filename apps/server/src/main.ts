@@ -8,6 +8,8 @@ import { createModelService } from './model.js'
 import { RunHub } from './run-hub.js'
 import { loadSchemas } from './schemas.js'
 
+const backendBaseUrl = required('BACKEND_BASE_URL')
+
 const service = createModelService({
   baseUrl: required('MODEL_BASE_URL'),
   apiKey: required('MODEL_API_KEY'),
@@ -45,12 +47,13 @@ const identity =
         id: process.env.ACTOR_ID ?? 'dev-user',
         name: process.env.ACTOR_NAME,
         permissions: (process.env.ACTOR_PERMISSIONS ?? 'alarm:read').split(',').map((item) => item.trim()),
+        accessToken: process.env.BACKEND_TOKEN,
       })
     : createHeaderIdentityResolver()
 
 const run = createAgentRunner({
   registry: capset.registry,
-  transport: createFetchTransport({ baseUrl: required('BACKEND_BASE_URL'), token: () => process.env.BACKEND_TOKEN }),
+  createTransport: (identity) => createFetchTransport({ baseUrl: backendBaseUrl, token: () => identity.accessToken }),
   audit: new MemoryAuditSink(),
   task: { status: 'Running', granularity: 'C2' },
   model: service.model,

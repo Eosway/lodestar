@@ -4,6 +4,7 @@ import type { Actor } from '@eosway/lodestar-runtime'
 
 export const USER_HEADER = 'x-lodestar-user'
 export const PERMISSIONS_HEADER = 'x-lodestar-permissions'
+export const AUTHORIZATION_HEADER = 'authorization'
 
 const USER_HEADER_LIMIT = 1024
 const PERMISSIONS_HEADER_LIMIT = 2048
@@ -12,8 +13,9 @@ const NAME_LIMIT = 128
 const PERMISSION_LIMIT = 128
 const PERMISSION_COUNT_LIMIT = 200
 const PERMISSION_PATTERN = /^[A-Za-z0-9:_./-]+$/
+const CREDENTIAL_LIMIT = 8192
 
-export type IdentityErrorCode = 'missing_identity' | 'invalid_identity'
+export type IdentityErrorCode = 'missing_identity' | 'missing_credential' | 'invalid_identity'
 
 export class IdentityError extends Error {
   readonly code: IdentityErrorCode
@@ -25,8 +27,14 @@ export class IdentityError extends Error {
   }
 }
 
+export interface RequestIdentity {
+  readonly actor: Actor
+  /** 下游 Java 接口使用的 Bearer token；Lodestar 不验签，只透传。 */
+  readonly accessToken?: string
+}
+
 export interface IdentityResolver {
-  resolve(request: IncomingMessage): Actor
+  resolve(request: IncomingMessage): RequestIdentity
 }
 
 function readHeader(request: IncomingMessage, name: string): string | undefined {
@@ -77,6 +85,24 @@ function parseUser(raw: string): { id: string; name: string } {
   return { id, name }
 }
 
+function parseAccessToken(request: IncomingMessage): string {
+  const raw = readHeader(request, AUTHORIZATION_HEADER)
+  if (raw === undefined || raw.trim().length === 0) {
+    throw new IdentityError('missing_credential', '缺少 Authorization: Bearer 凭证')
+  }
+
+  const parts = raw.trim().split(/\s+/)
+  if (parts.length !== 2 || parts[0].toLowerCase() !== 'bearer') {
+    throw new IdentityError('invalid_identity', 'Authorization 必须是 Bearer 方案')
+  }
+
+  const token = parts[1]
+  if (token.length === 0 || token.length > CREDENTIAL_LIMIT) {
+    throw new IdentityError('invalid_identity', 'Bearer token 长度非法')
+  }
+  return token
+}
+
 function parsePermissions(raw: string | undefined): string[] {
   if (raw === undefined || raw.trim().length === 0) return []
   if (raw.length > PERMISSIONS_HEADER_LIMIT) throw new IdentityError('invalid_identity', 'X-Lodestar-Permissions 超过长度限制')
@@ -110,9 +136,12 @@ export function createHeaderIdentityResolver(): IdentityResolver {
 
       const user = parseUser(rawUser)
       return {
-        id: user.id,
-        name: user.name,
-        permissions: parsePermissions(readHeader(request, PERMISSIONS_HEADER)),
+        actor: {
+          id: user.id,
+          name: user.name,
+          permissions: parsePermissions(readHeader(request, PERMISSIONS_HEADER)),
+        },
+        accessToken: parseAccessToken(request),
       }
     },
   }
@@ -122,11 +151,15 @@ export interface DevIdentityOptions {
   readonly id: string
   readonly name?: string
   readonly permissions: readonly string[]
+  readonly accessToken?: string
 }
 
 /** 仅用于本地开发；生产环境不得启用。 */
 export function createDevIdentityResolver(options: DevIdentityOptions): IdentityResolver {
   return {
-    resolve: () => ({ id: options.id, name: options.name ?? options.id, permissions: [...options.permissions] }),
+    resolve: () => ({
+      actor: { id: options.id, name: options.name ?? options.id, permissions: [...options.permissions] },
+      accessToken: options.accessToken,
+    }),
   }
 }

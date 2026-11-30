@@ -1,14 +1,15 @@
 import type { StreamFn } from '@earendil-works/pi-agent-core'
 import type { Api, Model } from '@earendil-works/pi-ai'
-import type { AuditSink, Actor, RuntimeContext, RuntimeTask, ToolRegistry, Transport } from '@eosway/lodestar-runtime'
+import type { AuditSink, RuntimeContext, RuntimeTask, ToolRegistry, Transport } from '@eosway/lodestar-runtime'
 import type { SseEnvelope } from '@eosway/lodestar-spec'
 import { EventTranslator, createAgent } from '@eosway/lodestar-runtime'
 
+import type { RequestIdentity } from './identity.js'
 import type { RunTask } from './run-hub.js'
 
 export interface AgentRunnerOptions {
   readonly registry: ToolRegistry
-  readonly transport: Transport
+  readonly createTransport: (identity: RequestIdentity) => Transport
   readonly audit: AuditSink
   readonly task: Omit<RuntimeTask, 'id'>
   readonly model: Model<Api>
@@ -22,15 +23,15 @@ export interface AgentRunnerOptions {
  *
  * run 边界在这里定义，所以不交给 pi 的 agent_start / agent_end。
  */
-export function createAgentRunner(options: AgentRunnerOptions): (runId: string, actor: Actor) => RunTask {
-  return (runId, actor) => async (input: string, emit: (envelope: SseEnvelope) => void) => {
+export function createAgentRunner(options: AgentRunnerOptions): (runId: string, identity: RequestIdentity) => RunTask {
+  return (runId, identity) => async (input: string, emit: (envelope: SseEnvelope) => void) => {
     const translator = new EventTranslator({ runId, taskId: runId, registry: options.registry })
 
     const ctx: RuntimeContext = {
       registry: options.registry,
-      transport: options.transport,
+      transport: options.createTransport(identity),
       audit: options.audit,
-      actor,
+      actor: identity.actor,
       task: { id: runId, status: options.task.status, granularity: options.task.granularity },
     }
 
@@ -39,7 +40,7 @@ export function createAgentRunner(options: AgentRunnerOptions): (runId: string, 
       for (const envelope of translator.translate(event)) emit(envelope)
     })
 
-    emit(translator.emit('run.start', { conversationId: runId, actor: { id: actor.id, name: actor.name } }))
+    emit(translator.emit('run.start', { conversationId: runId, actor: { id: identity.actor.id, name: identity.actor.name } }))
 
     try {
       await agent.prompt(input)

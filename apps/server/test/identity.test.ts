@@ -4,8 +4,8 @@ import { describe, expect, it } from 'vitest'
 
 import { IdentityError, createDevIdentityResolver, createHeaderIdentityResolver } from '../src/index.js'
 
-function request(headers: Record<string, string | string[]>): IncomingMessage {
-  return { headers } as IncomingMessage
+function request(headers: Record<string, string | string[]>, authorization: string | null = 'Bearer token-1'): IncomingMessage {
+  return { headers: authorization === null ? headers : { ...headers, authorization } } as IncomingMessage
 }
 
 const resolver = createHeaderIdentityResolver()
@@ -21,29 +21,43 @@ function errorOf(run: () => unknown): IdentityError {
 }
 
 describe('createHeaderIdentityResolver', () => {
-  it('解析用户与权限', () => {
-    const actor = resolver.resolve(
-      request({
-        'x-lodestar-user': 'v1;id=10086;u=zhangsan',
-        'x-lodestar-permissions': 'alarm:read, alarm:rule:write,alarm:read',
-      })
+  it('解析用户、权限与下游 Bearer', () => {
+    const identity = resolver.resolve(
+      request(
+        {
+          'x-lodestar-user': 'v1;id=10086;u=zhangsan',
+          'x-lodestar-permissions': 'alarm:read, alarm:rule:write,alarm:read',
+        },
+        'Bearer abc.def.ghi'
+      )
     )
 
-    expect(actor).toEqual({
-      id: '10086',
-      name: 'zhangsan',
-      permissions: ['alarm:read', 'alarm:rule:write'],
+    expect(identity).toEqual({
+      actor: {
+        id: '10086',
+        name: 'zhangsan',
+        permissions: ['alarm:read', 'alarm:rule:write'],
+      },
+      accessToken: 'abc.def.ghi',
     })
   })
 
   it('URL 解码用户名', () => {
-    const actor = resolver.resolve(request({ 'x-lodestar-user': 'v1;id=10086;u=%E5%BC%A0%E4%B8%89' }))
+    const identity = resolver.resolve(request({ 'x-lodestar-user': 'v1;id=10086;u=%E5%BC%A0%E4%B8%89' }))
 
-    expect(actor.name).toBe('张三')
+    expect(identity.actor.name).toBe('张三')
   })
 
   it('缺少用户头时报 missing_identity', () => {
     expect(errorOf(() => resolver.resolve(request({}))).code).toBe('missing_identity')
+  })
+
+  it('缺少 Bearer 时报 missing_credential', () => {
+    expect(errorOf(() => resolver.resolve(request({ 'x-lodestar-user': 'v1;id=10086;u=zhangsan' }, null))).code).toBe('missing_credential')
+  })
+
+  it('Authorization 不是 Bearer 时报 invalid_identity', () => {
+    expect(errorOf(() => resolver.resolve(request({ 'x-lodestar-user': 'v1;id=10086;u=zhangsan' }, 'Basic abc'))).code).toBe('invalid_identity')
   })
 
   it('缺少 u 时报 missing_identity', () => {
@@ -70,9 +84,17 @@ describe('createHeaderIdentityResolver', () => {
 })
 
 describe('createDevIdentityResolver', () => {
-  it('返回固定开发身份', () => {
-    const actor = createDevIdentityResolver({ id: 'dev-user', name: '开发用户', permissions: ['alarm:read'] }).resolve(request({}))
+  it('返回固定开发身份与可选下游凭证', () => {
+    const identity = createDevIdentityResolver({
+      id: 'dev-user',
+      name: '开发用户',
+      permissions: ['alarm:read'],
+      accessToken: 'dev-token',
+    }).resolve(request({}))
 
-    expect(actor).toEqual({ id: 'dev-user', name: '开发用户', permissions: ['alarm:read'] })
+    expect(identity).toEqual({
+      actor: { id: 'dev-user', name: '开发用户', permissions: ['alarm:read'] },
+      accessToken: 'dev-token',
+    })
   })
 })

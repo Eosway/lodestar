@@ -65,6 +65,7 @@ bindings/*.json
 默认 `IDENTITY_MODE=header`。调用 `POST /runs` 和 `GET /runs/:id/events` 都必须携带同一组身份头：
 
 ```http
+Authorization: Bearer <管理端 JWT>
 X-Lodestar-User: v1;id=10086;u=zhangsan
 X-Lodestar-Permissions: alarm:read,alarm:rule:write
 ```
@@ -76,6 +77,8 @@ X-Lodestar-Permissions: alarm:read,alarm:rule:write
 - `u` 是可读用户名，只用于展示，不参与授权；
 - `id`、`u` 的值使用 URL 编码的 UTF-8；
 - `X-Lodestar-Permissions` 是逗号分隔的权限字符串，缺失表示无权限；
+- `Authorization` 必须是 Bearer，Lodestar 不验签，只把 token 原样透传给 Java 业务接口；
+- 可信网关必须保证身份头与 Bearer token 属于同一用户；
 - 其他用户订阅同一个 run 返回 `404`。
 
 本地没有可信网关注入身份时，可显式启用开发身份：
@@ -85,6 +88,7 @@ $env:IDENTITY_MODE="dev"
 $env:ACTOR_ID="dev-user"
 $env:ACTOR_NAME="开发用户"
 $env:ACTOR_PERMISSIONS="alarm:read"
+$env:BACKEND_TOKEN="dev-backend-token"
 ```
 
 生产环境禁止 `IDENTITY_MODE=dev`。这组 Header 不是认证机制，只适用于 Lodestar 位于可信网关之后、且不直接暴露公网的部署形态。
