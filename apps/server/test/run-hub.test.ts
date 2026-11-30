@@ -38,6 +38,33 @@ describe('RunHub persistence', () => {
     expect((await store.events('run-1')).map((event) => event.seq)).toEqual([1, 2])
   })
 
+  it('从 RunStore 补发不在本进程的已完成 run', async () => {
+    const store = new MemoryRunStore()
+    await store.create({
+      id: 'run-1',
+      ownerId: 'u1',
+      ownerName: 'alice',
+      status: 'Completed',
+      input: '查报警',
+      createdAt: '2026-11-30T00:00:00.000Z',
+      endedAt: '2026-11-30T00:00:01.000Z',
+    })
+    await store.appendEvent({ runId: 'run-1', seq: 1, type: 'run.start', at: '2026-11-30T00:00:00.000Z', payload: {} })
+    await store.appendEvent({ runId: 'run-1', seq: 2, type: 'run.end', at: '2026-11-30T00:00:01.000Z', payload: { status: 'completed' } })
+
+    const hub = new RunHub({ store })
+    const subscription = await hub.subscribe(
+      'run-1',
+      'u1',
+      () => {},
+      () => {},
+      1
+    )
+
+    expect(subscription?.done).toBe(true)
+    expect(subscription?.replay.map((event) => event.seq)).toEqual([2])
+  })
+
   it('任务抛错时写入失败状态和错误事件', async () => {
     const store = new MemoryRunStore()
     const hub = new RunHub({ store })

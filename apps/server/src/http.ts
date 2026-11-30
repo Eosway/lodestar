@@ -53,14 +53,18 @@ export function createHttpServer(options: HttpOptions): FastifyInstance {
     if (!identity) return
 
     const { runId } = request.params as { runId: string }
-    const subscription = options.hub.subscribe(
+    const lastEventId = request.headers['last-event-id']
+    const afterSeq = typeof lastEventId === 'string' && /^\d+$/.test(lastEventId) ? Number(lastEventId) : 0
+    const heartbeat = { timer: undefined as NodeJS.Timeout | undefined }
+    const subscription = await options.hub.subscribe(
       runId,
       identity.actor.id,
       (envelope) => reply.raw.write(toSseFrame(envelope)),
       () => {
-        clearInterval(heartbeat)
+        if (heartbeat.timer) clearInterval(heartbeat.timer)
         reply.raw.end()
-      }
+      },
+      afterSeq
     )
 
     if (!subscription) {
@@ -76,11 +80,15 @@ export function createHttpServer(options: HttpOptions): FastifyInstance {
     })
     reply.raw.flushHeaders()
 
-    const heartbeat = setInterval(() => reply.raw.write(SSE_HEARTBEAT), heartbeatMs)
     for (const envelope of subscription.replay) reply.raw.write(toSseFrame(envelope))
+    if (subscription.done) {
+      reply.raw.end()
+      return
+    }
 
+    heartbeat.timer = setInterval(() => reply.raw.write(SSE_HEARTBEAT), heartbeatMs)
     request.raw.on('close', () => {
-      clearInterval(heartbeat)
+      if (heartbeat) clearInterval(heartbeat)
       subscription.unsubscribe()
     })
   })

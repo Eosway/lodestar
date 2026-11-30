@@ -145,6 +145,16 @@ describe('GET /runs/:id/events', () => {
     expect(envelopes[1].payload).toEqual({ text: '你好' })
   })
 
+  it('Last-Event-ID 只补发之后的事件', async () => {
+    const base = await startServer()
+    const runId = await createRun(base)
+    await new Promise((resolve) => setTimeout(resolve, 20))
+
+    const events = await fetch(`${base}/runs/${runId}/events`, { headers: { ...alice, 'last-event-id': '1' } })
+    const text = await events.text()
+    expect(parseFrames(text).map((item) => item.type)).toEqual(['message.delta', 'run.end'])
+  })
+
   it('其他用户不能订阅该 run', async () => {
     const base = await startServer()
     const runId = await createRun(base, alice)

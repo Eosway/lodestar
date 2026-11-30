@@ -1,7 +1,7 @@
-import type { SseEnvelope, TaskStatus } from '@eosway/lodestar-spec'
+import { isTerminal, type SseEnvelope, type TaskStatus } from '@eosway/lodestar-spec'
 
 import { assertRunTransition } from './run-state.js'
-import type { RunStore } from './store/index.js'
+import type { RunEventRecord, RunStore } from './store/index.js'
 
 export type RunTask = (input: string, emit: (envelope: SseEnvelope) => void) => Promise<void>
 
@@ -28,6 +28,17 @@ export interface RunSubscription {
 
 export interface RunHubOptions {
   readonly store: RunStore
+}
+
+function toEnvelope(record: RunEventRecord): SseEnvelope {
+  return {
+    v: 1,
+    seq: record.seq,
+    runId: record.runId,
+    type: record.type,
+    at: record.at,
+    payload: record.payload,
+  }
 }
 
 /** 内存订阅 + 持久化 run 记录。 */
@@ -74,14 +85,20 @@ export class RunHub {
     return true
   }
 
-  subscribe(runId: string, viewerId: string, onEvent: (event: SseEnvelope) => void, onEnd: () => void): RunSubscription | undefined {
+  async subscribe(
+    runId: string,
+    viewerId: string,
+    onEvent: (event: SseEnvelope) => void,
+    onEnd: () => void,
+    afterSeq = 0
+  ): Promise<RunSubscription | undefined> {
+    const run = await this.#store.get(runId)
+    if (!run || run.ownerId !== viewerId) return undefined
+
     const state = this.#runs.get(runId)
-    if (!state || state.owner.id !== viewerId) return undefined
+    const replay = state ? state.events.filter((event) => event.seq > afterSeq) : (await this.#store.events(runId, afterSeq)).map(toEnvelope)
 
-    const replay = [...state.events]
-
-    if (state.done) {
-      queueMicrotask(onEnd)
+    if (!state || state.done || isTerminal(run.status)) {
       return { replay, done: true, unsubscribe: () => {} }
     }
 
