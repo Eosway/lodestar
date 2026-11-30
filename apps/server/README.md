@@ -4,7 +4,7 @@
 
 ## 模型连通性测试
 
-只需三个参数：接口地址、密钥、模型名称。
+必需三个参数：接口地址、密钥、模型名称。
 
 ```powershell
 $env:MODEL_BASE_URL="https://your-gateway/v1"
@@ -13,9 +13,18 @@ $env:MODEL_ID="your-model"
 pnpm --filter @eosway/lodestar-server run smoke
 ```
 
-可选 `MODEL_PROMPT` 指定提问，默认「用一句话介绍你自己」。
+可选参数：
 
-输出包含：模型 id、实际地址、流式回答、`stopReason` 与 `usage`。
+| 变量                                               | 用途                                                 | 默认                |
+| -------------------------------------------------- | ---------------------------------------------------- | ------------------- |
+| `MODEL_PROMPT`                                     | 提问内容                                             | 用一句话介绍你自己  |
+| `MODEL_REASONING`                                  | 模型是否支持推理，`true` 时 pi 的 thinkingLevel 生效 | 关                  |
+| `MODEL_CONTEXT_WINDOW`                             | 上下文窗口                                           | 128000              |
+| `MODEL_MAX_TOKENS`                                 | 最大输出 token                                       | 8192                |
+| `MODEL_COST_INPUT` / `MODEL_COST_OUTPUT`           | 每百万 token 单价                                    | 0（成本统计不可用） |
+| `MODEL_COST_CACHE_READ` / `MODEL_COST_CACHE_WRITE` | 缓存读写单价                                         | 0                   |
+
+单价不给时 `usage.cost.total` 恒为 0，成本治理无法生效。
 
 ## 契约
 

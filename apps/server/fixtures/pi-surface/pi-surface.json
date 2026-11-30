@@ -187,6 +187,16 @@
       "usedAt": ["src/smoke.ts"],
       "impact": "签名变更会影响冒烟脚本",
       "replaceable": "低"
+    },
+    {
+      "package": "@earendil-works/pi-ai",
+      "symbol": "ModelCost",
+      "kind": "type",
+      "status": "used",
+      "purpose": "每百万 token 单价",
+      "usedAt": ["src/model.ts", "src/smoke.ts"],
+      "impact": "字段变更会影响成本配置",
+      "replaceable": "低"
     }
   ]
 }
