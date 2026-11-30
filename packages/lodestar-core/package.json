@@ -1,0 +1,40 @@
+{
+  "name": "@eosway/lodestar-core",
+  "version": "0.0.0",
+  "description": "纯规则层：授权与组合判定、断言求值、审计模型，不持有状态。",
+  "type": "module",
+  "license": "Apache-2.0",
+  "homepage": "https://github.com/eosway/lodestar",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/eosway/lodestar.git",
+    "directory": "packages/lodestar-core"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "sideEffects": false,
+  "scripts": {
+    "build": "tsdown",
+    "typecheck": "tsc -b",
+    "test": "vitest run",
+    "sweep": "rimraf dist node_modules/.tmp"
+  },
+  "dependencies": {
+    "@eosway/lodestar-spec": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "catalog:",
+    "tsdown": "catalog:",
+    "typescript": "catalog:",
+    "vitest": "catalog:"
+  }
+}
