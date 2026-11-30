@@ -50,7 +50,11 @@ export function createFetchTransport(options: FetchTransportOptions): Transport 
         method: request.method,
         headers,
         body,
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: request.signal
+          ? request.timeoutMs === undefined
+            ? request.signal
+            : AbortSignal.any([request.signal, AbortSignal.timeout(request.timeoutMs)])
+          : AbortSignal.timeout(request.timeoutMs ?? timeoutMs),
       })
 
       const text = await response.text()

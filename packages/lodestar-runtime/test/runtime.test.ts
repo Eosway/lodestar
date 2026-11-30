@@ -97,13 +97,14 @@ function buildRegistry(): ToolRegistry {
 }
 
 let closedStatus = 'closed'
+let closeStatus = 200
 let calls: TransportRequest[] = []
 
 const transport: Transport = {
   async request(request) {
     calls.push(request)
     if (request.path === '/api/alert/data/close') {
-      return { status: 200, data: { code: 0, data: { ids: ['A001', 'A002'] } } }
+      return { status: closeStatus, data: { code: 0, data: { ids: ['A001', 'A002'] } } }
     }
     if (request.path === '/api/alert/data/list') {
       return { status: 200, data: { code: 0, data: { items: [{ status: closedStatus }, { status: closedStatus }] } } }
@@ -128,6 +129,7 @@ function buildContext(audit: MemoryAuditSink): RuntimeContext {
 
 beforeEach(() => {
   closedStatus = 'closed'
+  closeStatus = 200
   calls = []
 })
 
@@ -175,7 +177,12 @@ describe('runTool', () => {
 
   it('successWhen 不满足时失败', async () => {
     const audit = new MemoryAuditSink()
-    const result = await runTool(buildContext(audit), { tool: 'alarm.dispatch', args: { items: [{ alarmId: 'A001' }] } })
+    const result = await runTool(buildContext(audit), {
+      tool: 'alarm.dispatch',
+      args: { items: [{ alarmId: 'A001' }] },
+      confirmationToken: 'confirm-1',
+      idempotencyKey: 'idem-1',
+    })
 
     expect(result.ok).toBe(false)
     if (!result.ok) expect(result.reason).toBe('SUCCESS_ASSERTION_FAILED')
@@ -186,6 +193,8 @@ describe('runTool', () => {
     const result = await runTool(buildContext(audit), {
       tool: 'alarm.close',
       args: { items: [{ alarmId: 'A001' }, { alarmId: 'A002' }], handleResult: 'fixed' },
+      confirmationToken: 'confirm-1',
+      idempotencyKey: 'idem-1',
     })
 
     expect(result.ok).toBe(true)
@@ -197,12 +206,57 @@ describe('runTool', () => {
     expect(verifyCall?.query).toEqual({ ids: ['A001', 'A002'] })
   })
 
+  it('写工具缺少确认凭据时拒绝且不调用 transport', async () => {
+    const audit = new MemoryAuditSink()
+    const before = calls.length
+    const result = await runTool(buildContext(audit), {
+      tool: 'alarm.close',
+      args: { items: [{ alarmId: 'A001' }], handleResult: 'fixed' },
+      idempotencyKey: 'idem-1',
+    })
+
+    expect(result.ok).toBe(false)
+    if (!result.ok) expect(result.code).toBe('CONFIRMATION_REQUIRED')
+    expect(calls.length).toBe(before)
+  })
+
+  it('写工具缺少幂等键时拒绝且不调用 transport', async () => {
+    const audit = new MemoryAuditSink()
+    const before = calls.length
+    const result = await runTool(buildContext(audit), {
+      tool: 'alarm.close',
+      args: { items: [{ alarmId: 'A001' }], handleResult: 'fixed' },
+      confirmationToken: 'confirm-1',
+    })
+
+    expect(result.ok).toBe(false)
+    if (!result.ok) expect(result.reason).toBe('IDEMPOTENCY_KEY_REQUIRED')
+    expect(calls.length).toBe(before)
+  })
+
+  it('非 2xx 响应判失败且审计记录 HTTP 状态', async () => {
+    closeStatus = 500
+    const audit = new MemoryAuditSink()
+    const result = await runTool(buildContext(audit), {
+      tool: 'alarm.close',
+      args: { items: [{ alarmId: 'A001' }], handleResult: 'fixed' },
+      confirmationToken: 'confirm-1',
+      idempotencyKey: 'idem-1',
+    })
+
+    expect(result.ok).toBe(false)
+    if (!result.ok) expect(result.code).toBe('UPSTREAM_UNAVAILABLE')
+    expect(audit.all()[0].httpStatus).toBe(500)
+  })
+
   it('核验不通过时判定失败', async () => {
     const audit = new MemoryAuditSink()
     closedStatus = 'open'
     const result = await runTool(buildContext(audit), {
       tool: 'alarm.close',
       args: { items: [{ alarmId: 'A001' }], handleResult: 'fixed' },
+      confirmationToken: 'confirm-1',
+      idempotencyKey: 'idem-1',
     })
 
     expect(result.ok).toBe(false)

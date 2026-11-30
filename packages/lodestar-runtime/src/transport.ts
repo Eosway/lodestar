@@ -6,6 +6,8 @@ export interface TransportRequest {
   readonly headers?: Record<string, string>
   readonly query?: Record<string, unknown>
   readonly body?: Record<string, unknown>
+  readonly timeoutMs?: number
+  readonly signal?: AbortSignal
 }
 
 export interface TransportResponse {

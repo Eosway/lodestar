@@ -43,7 +43,7 @@ export interface MessageDeltaPayload {
 export interface ToolStartPayload {
   toolCallId?: string
   toolName: string
-  kind: ToolKind
+  kind?: ToolKind
   argsSummary?: Record<string, unknown>
 }
 

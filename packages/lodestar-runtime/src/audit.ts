@@ -11,6 +11,9 @@ export interface AuditEvent {
   readonly riskLevel: RiskLevel
   readonly ok: boolean
   readonly code?: ErrorCode
+  readonly reason?: string
+  readonly details?: Record<string, unknown>
+  readonly httpStatus?: number
   readonly inputHash: string
   readonly elapsedMs: number
 }

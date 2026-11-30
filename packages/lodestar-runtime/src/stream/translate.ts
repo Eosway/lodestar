@@ -1,6 +1,7 @@
 import type { AgentEvent } from '@earendil-works/pi-agent-core'
 import { SSE_PROTOCOL_VERSION, type SseEnvelope, type SseEventType } from '@eosway/lodestar-spec'
 
+import { hashInput } from '../audit.js'
 import type { ToolRegistry } from '../registry.js'
 
 export interface TranslateOptions {
@@ -79,11 +80,26 @@ export class EventTranslator {
 
       case 'tool_execution_start': {
         const kind = this.#registry?.get(event.toolName)?.manifest.kind
-        return [this.emit('tool.start', { toolName: event.toolName, ...(kind ? { kind } : {}), argsSummary: event.args })]
+        const args = event.args as Record<string, unknown>
+        return [
+          this.emit('tool.start', {
+            toolCallId: event.toolCallId,
+            toolName: event.toolName,
+            ...(kind ? { kind } : {}),
+            argsSummary: { hash: hashInput(args), keys: Object.keys(args).slice(0, 8) },
+          }),
+        ]
       }
 
       case 'tool_execution_end':
-        return [this.emit('tool.end', { toolName: event.toolName, ok: !event.isError, elapsedMs: event.durationMs })]
+        return [
+          this.emit('tool.end', {
+            toolCallId: event.toolCallId,
+            toolName: event.toolName,
+            ok: !event.isError,
+            elapsedMs: event.durationMs,
+          }),
+        ]
 
       default:
         return []

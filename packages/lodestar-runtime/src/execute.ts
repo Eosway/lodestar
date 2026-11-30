@@ -1,6 +1,6 @@
 import { authorize, compose, evaluateAssertion, type Actor, type ScopeCheck } from '@eosway/lodestar-core'
 import type { Binding } from '@eosway/lodestar-capset'
-import type { ErrorCode, Granularity, TaskStatus } from '@eosway/lodestar-spec'
+import { isWriteKind, type ErrorCode, type Granularity, type TaskStatus } from '@eosway/lodestar-spec'
 
 import { hashInput, type AuditSink } from './audit.js'
 import { applyMapping, type MappingContext } from './mapping.js'
@@ -20,12 +20,19 @@ export interface RuntimeContext {
   readonly actor: Actor
   readonly task: RuntimeTask
   readonly scope?: ScopeCheck
+  /** 补偿状态下允许调用的工具白名单。 */
+  readonly compensationTools?: readonly string[]
+  readonly signal?: AbortSignal
   readonly now?: () => number
 }
 
 export interface ToolCall {
   readonly tool: string
   readonly args: Record<string, unknown>
+  /** 已获得的确认凭据；R2 起写工具必须提供。 */
+  readonly confirmationToken?: string
+  /** 调用级幂等键；写工具必须提供并会透传给下游。 */
+  readonly idempotencyKey?: string
 }
 
 export type ToolRunResult =
@@ -35,22 +42,56 @@ export type ToolRunResult =
 let auditSequence = 0
 
 function nextAuditId(): string {
+  const crypto = (globalThis as { crypto?: { randomUUID?: () => string } }).crypto
+  if (crypto?.randomUUID) return `audit-${crypto.randomUUID()}`
+
   auditSequence += 1
-  return `audit-${auditSequence.toString(36).padStart(4, '0')}`
+  return `audit-${Date.now().toString(36)}-${auditSequence.toString(36)}`
 }
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
-function buildRequest(binding: Binding, mapping: MappingContext): TransportRequest {
+function transportErrorCode(error: unknown): ErrorCode {
+  const name = (error as { name?: unknown } | undefined)?.name
+  return name === 'TimeoutError' || name === 'AbortError' ? 'TIMEOUT' : 'UPSTREAM_UNAVAILABLE'
+}
+
+function httpErrorCode(status: number): ErrorCode {
+  if (status === 429) return 'RATE_LIMITED'
+  if (status === 401 || status === 403) return 'PERMISSION_DENIED'
+  if (status === 404) return 'NOT_FOUND'
+  if (status === 409) return 'CONFLICT'
+  if (status >= 400 && status < 500) return 'PRECONDITION_FAILED'
+  return 'UPSTREAM_UNAVAILABLE'
+}
+
+function safeAssertion(data: unknown, assertion: Parameters<typeof evaluateAssertion>[1]): boolean {
+  try {
+    return evaluateAssertion(data, assertion)
+  } catch {
+    return false
+  }
+}
+
+function buildRequest(
+  binding: Binding,
+  mapping: MappingContext,
+  options: { readonly timeoutMs?: number; readonly signal?: AbortSignal; readonly idempotencyKey?: string } = {}
+): TransportRequest {
   const { request } = binding
+  const mappedHeaders = applyMapping(request.headers, mapping) as Record<string, string> | undefined
+  const headers = options.idempotencyKey ? { ...(mappedHeaders ?? {}), 'idempotency-key': options.idempotencyKey } : mappedHeaders
+
   return {
     method: request.method,
     path: request.path,
-    headers: applyMapping(request.headers, mapping) as Record<string, string> | undefined,
+    headers,
     query: applyMapping(request.query, mapping),
     body: applyMapping(request.body, mapping),
+    timeoutMs: options.timeoutMs,
+    signal: options.signal,
   }
 }
 
@@ -61,7 +102,8 @@ async function recordFailure(
   tool: RegisteredTool | undefined,
   code: ErrorCode,
   reason: string,
-  details?: Record<string, unknown>
+  details?: Record<string, unknown>,
+  httpStatus?: number
 ): Promise<ToolRunResult> {
   const elapsedMs = (ctx.now ?? Date.now)() - started
   const auditId = nextAuditId()
@@ -76,6 +118,9 @@ async function recordFailure(
     riskLevel: tool?.manifest.riskLevel ?? 'R0',
     ok: false,
     code,
+    reason,
+    details,
+    httpStatus,
     inputHash: hashInput(call.args),
     elapsedMs,
   })
@@ -96,26 +141,82 @@ async function verify(ctx: RuntimeContext, tool: RegisteredTool, mapping: Mappin
 
   const target = ctx.registry.get(spec.tool)
   if (!target) return { ok: false, code: 'NOT_FOUND', reason: 'VERIFY_TOOL_NOT_FOUND', details: { tool: spec.tool } }
+  if (isWriteKind(target.manifest.kind)) {
+    return { ok: false, code: 'PRECONDITION_FAILED', reason: 'VERIFY_TOOL_MUST_BE_READONLY', details: { tool: spec.tool } }
+  }
+  if (target.binding.verify) {
+    return { ok: false, code: 'PRECONDITION_FAILED', reason: 'VERIFY_TOOL_MUST_BE_SIMPLE', details: { tool: spec.tool } }
+  }
+
+  const authorization = authorize({ actor: ctx.actor, tool: target.manifest, scope: ctx.scope })
+  if (!authorization.ok) return authorization
+
+  const composition = compose(
+    {
+      status: ctx.task.status,
+      granularity: ctx.task.granularity,
+      compensationTools: ctx.compensationTools,
+    },
+    { name: target.manifest.name, kind: target.manifest.kind, granularity: target.manifest.granularity }
+  )
+  if (!composition.ok) return composition
 
   const verifyArgs = applyMapping(spec.args, mapping) ?? {}
   const verifyMapping: MappingContext = { ...mapping, args: verifyArgs }
-
+  const clock = ctx.now ?? Date.now
+  const started = clock()
   let response: TransportResponse
   try {
-    response = await ctx.transport.request(buildRequest(target.binding, verifyMapping))
+    response = await ctx.transport.request(buildRequest(target.binding, verifyMapping, { timeoutMs: target.manifest.timeoutMs, signal: ctx.signal }))
   } catch (error) {
-    return { ok: false, code: 'UPSTREAM_UNAVAILABLE', reason: 'VERIFY_TRANSPORT_ERROR', details: { message: errorMessage(error) } }
+    const code = transportErrorCode(error)
+    await ctx.audit.write({
+      id: nextAuditId(),
+      at: new Date().toISOString(),
+      actorId: ctx.actor.id,
+      actorName: ctx.actor.name,
+      taskId: ctx.task.id,
+      tool: target.manifest.name,
+      riskLevel: target.manifest.riskLevel,
+      ok: false,
+      code,
+      reason: 'VERIFY_TRANSPORT_ERROR',
+      details: { message: errorMessage(error) },
+      inputHash: hashInput(verifyArgs),
+      elapsedMs: clock() - started,
+    })
+    return { ok: false, code, reason: 'VERIFY_TRANSPORT_ERROR', details: { message: errorMessage(error) } }
   }
 
-  if (!evaluateAssertion(response.data, spec.expect)) {
-    return { ok: false, code: 'PRECONDITION_FAILED', reason: 'VERIFY_ASSERTION_FAILED', details: { tool: spec.tool } }
-  }
+  const httpOk = response.status >= 200 && response.status < 300
+  const assertionOk = httpOk && safeAssertion(response.data, spec.expect)
+  const code = httpOk ? (assertionOk ? undefined : 'PRECONDITION_FAILED') : httpErrorCode(response.status)
+  const reason = httpOk ? (assertionOk ? undefined : 'VERIFY_ASSERTION_FAILED') : `VERIFY_HTTP_STATUS_${response.status}`
 
+  await ctx.audit.write({
+    id: nextAuditId(),
+    at: new Date().toISOString(),
+    actorId: ctx.actor.id,
+    actorName: ctx.actor.name,
+    taskId: ctx.task.id,
+    tool: target.manifest.name,
+    riskLevel: target.manifest.riskLevel,
+    ok: httpOk && assertionOk,
+    code,
+    reason,
+    details: { expected: spec.expect },
+    httpStatus: response.status,
+    inputHash: hashInput(verifyArgs),
+    elapsedMs: clock() - started,
+  })
+
+  if (!httpOk) return { ok: false, code, reason, details: { status: response.status } }
+  if (!assertionOk) return { ok: false, code: 'PRECONDITION_FAILED', reason: 'VERIFY_ASSERTION_FAILED', details: { tool: spec.tool } }
   return { ok: true }
 }
 
 /**
- * 单步执行：解析工具 → 授权 → 组合 → 执行 → 核验 → 审计。
+ * 单步执行：解析工具 → 授权 → 组合 → 确认/幂等 → 执行 → 核验 → 审计。
  *
  * 选工具这一环由调用方（模型或规则）负责，运行时只接收已确定的调用。
  */
@@ -126,36 +227,93 @@ export async function runTool(ctx: RuntimeContext, call: ToolCall): Promise<Tool
   const tool = ctx.registry.get(call.tool)
   if (!tool) return recordFailure(ctx, call, started, undefined, 'NOT_FOUND', 'TOOL_NOT_FOUND')
 
+  if (tool.manifest.executionPlane !== 'backend') {
+    return recordFailure(ctx, call, started, tool, 'PRECONDITION_FAILED', 'EXECUTION_PLANE_NOT_SUPPORTED', {
+      plane: tool.manifest.executionPlane,
+    })
+  }
+
   const authorization = authorize({ actor: ctx.actor, tool: tool.manifest, scope: ctx.scope })
   if (!authorization.ok) return recordFailure(ctx, call, started, tool, authorization.code, authorization.reason, authorization.details)
 
   const composition = compose(
-    { status: ctx.task.status, granularity: ctx.task.granularity },
+    {
+      status: ctx.task.status,
+      granularity: ctx.task.granularity,
+      compensationTools: ctx.compensationTools,
+    },
     { name: tool.manifest.name, kind: tool.manifest.kind, granularity: tool.manifest.granularity }
   )
   if (!composition.ok) return recordFailure(ctx, call, started, tool, composition.code, composition.reason, composition.details)
+
+  if (tool.manifest.confirmation?.required === true && !call.confirmationToken) {
+    return recordFailure(ctx, call, started, tool, 'CONFIRMATION_REQUIRED', 'CONFIRMATION_TOKEN_REQUIRED', { tool: tool.manifest.name })
+  }
+
+  const idempotency = 'idempotency' in tool.manifest ? tool.manifest.idempotency : undefined
+  if (idempotency?.required === true && !call.idempotencyKey) {
+    return recordFailure(ctx, call, started, tool, 'INVALID_ARGUMENT', 'IDEMPOTENCY_KEY_REQUIRED', { tool: tool.manifest.name })
+  }
 
   const mapping: MappingContext = {
     args: call.args,
     actor: { id: ctx.actor.id },
     task: { id: ctx.task.id },
   }
+  const request = buildRequest(tool.binding, mapping, {
+    timeoutMs: tool.manifest.timeoutMs,
+    signal: ctx.signal,
+    idempotencyKey: call.idempotencyKey,
+  })
 
-  let response: TransportResponse
-  try {
-    response = await ctx.transport.request(buildRequest(tool.binding, mapping))
-  } catch (error) {
-    return recordFailure(ctx, call, started, tool, 'UPSTREAM_UNAVAILABLE', 'TRANSPORT_ERROR', { message: errorMessage(error) })
+  const maxAttempts = Math.max(1, tool.manifest.retry.maxAttempts + 1)
+  const canRetry = !isWriteKind(tool.manifest.kind) || Boolean(call.idempotencyKey)
+  let response: TransportResponse | undefined
+  let lastError: unknown
+
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    try {
+      response = await ctx.transport.request(request)
+      if ((response.status === 429 || response.status >= 500) && canRetry && attempt < maxAttempts - 1) {
+        response = undefined
+        continue
+      }
+      break
+    } catch (error) {
+      lastError = error
+      if (!canRetry || attempt === maxAttempts - 1) break
+    }
+  }
+
+  if (!response) {
+    const code = lastError === undefined ? 'UPSTREAM_UNAVAILABLE' : transportErrorCode(lastError)
+    return recordFailure(ctx, call, started, tool, code, lastError === undefined ? 'UPSTREAM_RETRY_EXHAUSTED' : 'TRANSPORT_ERROR', {
+      message: lastError === undefined ? 'upstream retry exhausted' : errorMessage(lastError),
+    })
+  }
+
+  if (response.status < 200 || response.status >= 300) {
+    const code = httpErrorCode(response.status)
+    return recordFailure(ctx, call, started, tool, code, `HTTP_STATUS_${response.status}`, { status: response.status }, response.status)
   }
 
   const successWhen = tool.binding.request.successWhen
-  if (successWhen && !evaluateAssertion(response.data, successWhen)) {
-    return recordFailure(ctx, call, started, tool, 'PRECONDITION_FAILED', 'SUCCESS_ASSERTION_FAILED')
+  if (successWhen && !safeAssertion(response.data, successWhen)) {
+    return recordFailure(ctx, call, started, tool, 'PRECONDITION_FAILED', 'SUCCESS_ASSERTION_FAILED', undefined, response.status)
   }
 
   const verification = await verify(ctx, tool, mapping)
   if (!verification.ok) {
-    return recordFailure(ctx, call, started, tool, verification.code ?? 'PRECONDITION_FAILED', verification.reason ?? 'VERIFY_FAILED', verification.details)
+    return recordFailure(
+      ctx,
+      call,
+      started,
+      tool,
+      verification.code ?? 'PRECONDITION_FAILED',
+      verification.reason ?? 'VERIFY_FAILED',
+      verification.details,
+      response.status
+    )
   }
 
   const elapsedMs = clock() - started
@@ -170,6 +328,7 @@ export async function runTool(ctx: RuntimeContext, call: ToolCall): Promise<Tool
     tool: tool.manifest.name,
     riskLevel: tool.manifest.riskLevel,
     ok: true,
+    httpStatus: response.status,
     inputHash: hashInput(call.args),
     elapsedMs,
   })

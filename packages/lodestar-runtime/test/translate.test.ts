@@ -35,9 +35,9 @@ const textDelta = asEvent({ type: 'message_update', assistantMessageEvent: { typ
 const thinkingDelta = asEvent({ type: 'message_update', assistantMessageEvent: { type: 'thinking_delta', delta: '嗯' } })
 const assistantEnd = asEvent({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: '完成' }] } })
 const userEnd = asEvent({ type: 'message_end', message: { role: 'user', content: '提问' } })
-const toolStart = asEvent({ type: 'tool_execution_start', toolName: 'alarm.query', args: { station: '一号泵站' } })
-const toolEndOk = asEvent({ type: 'tool_execution_end', toolName: 'alarm.query', isError: false, durationMs: 12 })
-const toolEndFail = asEvent({ type: 'tool_execution_end', toolName: 'alarm.query', isError: true, durationMs: 30 })
+const toolStart = asEvent({ type: 'tool_execution_start', toolCallId: 'call-1', toolName: 'alarm.query', args: { station: '一号泵站' } })
+const toolEndOk = asEvent({ type: 'tool_execution_end', toolCallId: 'call-1', toolName: 'alarm.query', isError: false, durationMs: 12 })
+const toolEndFail = asEvent({ type: 'tool_execution_end', toolCallId: 'call-1', toolName: 'alarm.query', isError: true, durationMs: 30 })
 
 const fixedNow = () => new Date('2026-11-30T10:00:00+08:00')
 
@@ -78,7 +78,13 @@ describe('EventTranslator', () => {
     const [envelope] = translator.translate(toolStart)
 
     expect(envelope.type).toBe('tool.start')
-    expect(envelope.payload).toMatchObject({ toolName: 'alarm.query', kind: 'business.query' })
+    expect(envelope.payload).toMatchObject({
+      toolCallId: 'call-1',
+      toolName: 'alarm.query',
+      kind: 'business.query',
+      argsSummary: { keys: ['station'] },
+    })
+    expect(JSON.stringify(envelope.payload)).not.toContain('一号泵站')
   })
 
   it('tool.end 区分成功与失败', () => {

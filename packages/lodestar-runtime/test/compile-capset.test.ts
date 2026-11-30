@@ -36,7 +36,10 @@ const closeTool = {
 }
 
 const queryBinding = { tool: 'alarm.query', request: { type: 'http', method: 'GET', path: '/api/alert/data/list' } }
-const closeBinding = { tool: 'alarm.close', request: { type: 'http', method: 'POST', path: '/api/alert/data/close' } }
+const closeBinding = {
+  tool: 'alarm.close',
+  request: { type: 'http', method: 'POST', path: '/api/alert/data/close', successWhen: { path: '$.code', equals: 0 } },
+}
 
 const manifest = {
   name: 'water-alarm',
@@ -115,6 +118,39 @@ describe('compileCapset', () => {
     const bindings = { 'a.json': queryBinding, 'b.json': queryBinding }
 
     expect(() => compileCapset(files({ bindings }), schemas)).toThrow(CapsetLoadError)
+  })
+
+  it('只读工具不能绑定 PUT/PATCH/DELETE', () => {
+    const badBinding = { ...queryBinding, request: { ...queryBinding.request, method: 'DELETE' } }
+
+    expect(() => compileCapset(files({ bindings: { 'alarm.query.json': badBinding } }), schemas)).toThrow(CapsetLoadError)
+  })
+
+  it('写类工具不能使用 GET', () => {
+    const closeManifest = { ...manifest, capabilities: { supported: ['alarm.close'] } }
+    const badBinding = { ...closeBinding, request: { ...closeBinding.request, method: 'GET' } }
+
+    expect(() =>
+      compileCapset(files({ manifest: closeManifest, tools: { 'alarm.close.json': closeTool }, bindings: { 'alarm.close.json': badBinding } }), schemas)
+    ).toThrow(CapsetLoadError)
+  })
+
+  it('写类工具必须有 successWhen 或 verify', () => {
+    const closeManifest = { ...manifest, capabilities: { supported: ['alarm.close'] } }
+    const badBinding = { ...closeBinding, request: { type: 'http', method: 'POST', path: '/api/alert/data/close' } }
+
+    expect(() =>
+      compileCapset(files({ manifest: closeManifest, tools: { 'alarm.close.json': closeTool }, bindings: { 'alarm.close.json': badBinding } }), schemas)
+    ).toThrow(CapsetLoadError)
+  })
+
+  it('verify.tool 必须存在且为只读工具', () => {
+    const badBinding = {
+      ...queryBinding,
+      verify: { tool: 'ghost.query', args: {}, expect: { path: '$.ok', equals: true } },
+    }
+
+    expect(() => compileCapset(files({ bindings: { 'alarm.query.json': badBinding } }), schemas)).toThrow(CapsetLoadError)
   })
 
   it('capset.json 缺 capabilities 时被拒', () => {

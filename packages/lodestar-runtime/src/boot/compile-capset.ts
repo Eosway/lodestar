@@ -1,5 +1,6 @@
 import Ajv2020 from 'ajv/dist/2020.js'
 import type { Binding, CapsetManifest, ToolManifest } from '@eosway/lodestar-capset'
+import { isWriteKind } from '@eosway/lodestar-spec'
 
 import { ToolRegistry } from '../registry.js'
 
@@ -154,6 +155,42 @@ export function compileCapset(files: CapsetFiles, schemas: SchemaSet): CompiledC
   for (const name of bindings.keys()) {
     if (!tools.has(name) && !missing.has(name)) {
       issues.push({ file: bindingFiles.get(name) ?? `bindings/${name}.json`, path: '/tool', message: `绑定的工具不存在：${name}` })
+    }
+  }
+
+  for (const [name, tool] of tools) {
+    const binding = bindings.get(name)
+    if (!binding) continue
+
+    const method = binding.request.method
+    if (isWriteKind(tool.kind) && method === 'GET') {
+      issues.push({ file: bindingFiles.get(name) ?? `bindings/${name}.json`, path: '/request/method', message: `写类工具不能使用 GET：${name}` })
+    }
+    if (!isWriteKind(tool.kind) && ['PUT', 'PATCH', 'DELETE'].includes(method)) {
+      issues.push({ file: bindingFiles.get(name) ?? `bindings/${name}.json`, path: '/request/method', message: `只读工具不能使用 ${method}：${name}` })
+    }
+    if (isWriteKind(tool.kind) && binding.request.successWhen === undefined && binding.verify === undefined) {
+      issues.push({ file: bindingFiles.get(name) ?? `bindings/${name}.json`, path: '/request', message: `写类工具必须声明 successWhen 或 verify：${name}` })
+    }
+
+    const verifyTool = binding.verify?.tool
+    if (verifyTool !== undefined) {
+      const target = tools.get(verifyTool)
+      if (!target) {
+        issues.push({ file: bindingFiles.get(name) ?? `bindings/${name}.json`, path: '/verify/tool', message: `核验工具不存在：${verifyTool}` })
+      } else if (isWriteKind(target.kind)) {
+        issues.push({ file: bindingFiles.get(name) ?? `bindings/${name}.json`, path: '/verify/tool', message: `核验工具必须是只读工具：${verifyTool}` })
+      }
+    }
+
+    if (!tool.name.startsWith(`${tool.domain}.`)) {
+      issues.push({ file: toolFiles.get(name) ?? `tools/${name}.json`, path: '/name', message: `工具名必须以 domain 开头：${tool.name}` })
+    }
+  }
+
+  for (const entry of manifest.capabilities.degraded ?? []) {
+    if (!tools.has(entry.tool)) {
+      issues.push({ file: 'capset.json', path: '/capabilities/degraded', message: `degraded 工具不存在：${entry.tool}` })
     }
   }
 
