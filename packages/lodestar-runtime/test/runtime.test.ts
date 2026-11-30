@@ -1,0 +1,236 @@
+import { describe, expect, it, beforeEach } from 'vitest'
+
+import type { Binding, ToolManifest } from '@eosway/lodestar-capset'
+
+import { MemoryAuditSink, ToolRegistry, mapValue, runTool, type RuntimeContext, type Transport, type TransportRequest } from '../src/index.js'
+
+const queryManifest = {
+  name: 'alarm.query',
+  version: '1.0.0',
+  title: '查询报警',
+  description: '按条件查询报警。',
+  domain: 'alarm',
+  kind: 'business.query',
+  granularity: 'C1',
+  riskLevel: 'R0',
+  executionPlane: 'backend',
+  reversibility: 'reversible',
+  permissions: ['alarm:read'],
+  inputSchema: { type: 'object' },
+  outputSchema: { type: 'object' },
+  timeoutMs: 10000,
+  retry: { maxAttempts: 0 },
+  audit: { level: 'basic' },
+} as unknown as ToolManifest
+
+const closeManifest = {
+  name: 'alarm.close',
+  version: '1.0.0',
+  title: '关闭报警',
+  description: '把指定报警置为已处置。',
+  domain: 'alarm',
+  kind: 'business.command',
+  granularity: 'C2',
+  riskLevel: 'R2',
+  executionPlane: 'backend',
+  reversibility: 'compensatable',
+  permissions: ['alarm:read', 'alarm:close'],
+  inputSchema: { type: 'object' },
+  outputSchema: { type: 'object' },
+  semantics: { effect: '关闭报警' },
+  confirmation: { required: true, strategy: 'single' },
+  idempotency: { required: true },
+  timeoutMs: 15000,
+  retry: { maxAttempts: 0 },
+  audit: { level: 'full' },
+} as unknown as ToolManifest
+
+const queryBinding: Binding = {
+  tool: 'alarm.query',
+  request: {
+    type: 'http',
+    method: 'GET',
+    path: '/api/alert/data/list',
+    query: { ids: '$.alarmIds' },
+  },
+}
+
+const closeBinding: Binding = {
+  tool: 'alarm.close',
+  request: {
+    type: 'http',
+    method: 'POST',
+    path: '/api/alert/data/close',
+    headers: { Authorization: '{{ctx.actor.token}}' },
+    body: { ids: '$.items[*].alarmId', handleResult: '$.handleResult' },
+    successWhen: { path: '$.code', equals: 0 },
+  },
+  verify: {
+    tool: 'alarm.query',
+    args: { alarmIds: '$.items[*].alarmId' },
+    expect: { path: '$.data.items[*].status', allEquals: 'closed' },
+  },
+}
+
+const dispatchManifest = {
+  ...closeManifest,
+  name: 'alarm.dispatch',
+  title: '报警派单',
+  permissions: ['alarm:read', 'alarm:dispatch'],
+} as unknown as ToolManifest
+
+const dispatchBinding: Binding = {
+  tool: 'alarm.dispatch',
+  request: {
+    type: 'http',
+    method: 'POST',
+    path: '/api/alert/dispatch',
+    body: { ids: '$.items[*].alarmId' },
+    successWhen: { path: '$.code', equals: 0 },
+  },
+}
+
+function buildRegistry(): ToolRegistry {
+  return new ToolRegistry()
+    .register({ manifest: queryManifest, binding: queryBinding })
+    .register({ manifest: closeManifest, binding: closeBinding })
+    .register({ manifest: dispatchManifest, binding: dispatchBinding })
+}
+
+let closedStatus = 'closed'
+let calls: TransportRequest[] = []
+
+const transport: Transport = {
+  async request(request) {
+    calls.push(request)
+    if (request.path === '/api/alert/data/close') {
+      return { status: 200, data: { code: 0, data: { ids: ['A001', 'A002'] } } }
+    }
+    if (request.path === '/api/alert/data/list') {
+      return { status: 200, data: { code: 0, data: { items: [{ status: closedStatus }, { status: closedStatus }] } } }
+    }
+    if (request.path === '/api/alert/dispatch') {
+      return { status: 200, data: { code: 500, msg: 'dispatch failed' } }
+    }
+    return { status: 404, data: { code: 404 } }
+  },
+}
+
+function buildContext(audit: MemoryAuditSink): RuntimeContext {
+  return {
+    registry: buildRegistry(),
+    transport,
+    audit,
+    actor: { id: 'u1', permissions: ['alarm:read', 'alarm:close', 'alarm:dispatch'], token: 'tk-1' },
+    task: { id: 'task-1', status: 'Running', granularity: 'C3' },
+    now: () => 1000,
+  }
+}
+
+beforeEach(() => {
+  closedStatus = 'closed'
+  calls = []
+})
+
+describe('runTool', () => {
+  it('查询成功并写入审计', async () => {
+    const audit = new MemoryAuditSink()
+    const result = await runTool(buildContext(audit), { tool: 'alarm.query', args: { alarmIds: ['A001'] } })
+
+    expect(result.ok).toBe(true)
+    expect(audit.all()).toHaveLength(1)
+    expect(audit.all()[0].ok).toBe(true)
+  })
+
+  it('工具不存在时返回 NOT_FOUND 并留痕', async () => {
+    const audit = new MemoryAuditSink()
+    const result = await runTool(buildContext(audit), { tool: 'alarm.nope', args: {} })
+
+    expect(result.ok).toBe(false)
+    if (!result.ok) expect(result.code).toBe('NOT_FOUND')
+    expect(audit.all()).toHaveLength(1)
+    expect(audit.all()[0].ok).toBe(false)
+  })
+
+  it('权限不足时拒绝', async () => {
+    const audit = new MemoryAuditSink()
+    const context = { ...buildContext(audit), actor: { id: 'u2', permissions: ['alarm:read'] } }
+    const result = await runTool(context, { tool: 'alarm.close', args: { items: [{ alarmId: 'A001' }], handleResult: 'fixed' } })
+
+    expect(result.ok).toBe(false)
+    if (!result.ok) expect(result.code).toBe('PERMISSION_DENIED')
+  })
+
+  it('状态不允许时拒绝', async () => {
+    const audit = new MemoryAuditSink()
+    const context = { ...buildContext(audit), task: { id: 'task-1', status: 'Queued' as const, granularity: 'C3' as const } }
+    const result = await runTool(context, { tool: 'alarm.query', args: { alarmIds: [] } })
+
+    expect(result.ok).toBe(false)
+    if (!result.ok) {
+      expect(result.code).toBe('PRECONDITION_FAILED')
+      expect(result.reason).toBe('STATE_NOT_ALLOWED')
+    }
+  })
+
+  it('successWhen 不满足时失败', async () => {
+    const audit = new MemoryAuditSink()
+    const result = await runTool(buildContext(audit), { tool: 'alarm.dispatch', args: { items: [{ alarmId: 'A001' }] } })
+
+    expect(result.ok).toBe(false)
+    if (!result.ok) expect(result.reason).toBe('SUCCESS_ASSERTION_FAILED')
+  })
+
+  it('写操作携带 token 与映射参数，核验通过', async () => {
+    const audit = new MemoryAuditSink()
+    const result = await runTool(buildContext(audit), {
+      tool: 'alarm.close',
+      args: { items: [{ alarmId: 'A001' }, { alarmId: 'A002' }], handleResult: 'fixed' },
+    })
+
+    expect(result.ok).toBe(true)
+
+    const closeCall = calls.find((call) => call.path === '/api/alert/data/close')
+    expect(closeCall?.headers?.Authorization).toBe('tk-1')
+    expect(closeCall?.body).toEqual({ ids: ['A001', 'A002'], handleResult: 'fixed' })
+
+    const verifyCall = calls.find((call) => call.path === '/api/alert/data/list')
+    expect(verifyCall?.query).toEqual({ ids: ['A001', 'A002'] })
+  })
+
+  it('核验不通过时判定失败', async () => {
+    const audit = new MemoryAuditSink()
+    closedStatus = 'open'
+    const result = await runTool(buildContext(audit), {
+      tool: 'alarm.close',
+      args: { items: [{ alarmId: 'A001' }], handleResult: 'fixed' },
+    })
+
+    expect(result.ok).toBe(false)
+    if (!result.ok) {
+      expect(result.code).toBe('PRECONDITION_FAILED')
+      expect(result.reason).toBe('VERIFY_ASSERTION_FAILED')
+    }
+  })
+})
+
+describe('mapValue', () => {
+  const context = { args: { code: 'X1', items: [{ id: 'A' }, { id: 'B' }] }, actor: { id: 'u1' } }
+
+  it('字面量原样返回', () => {
+    expect(mapValue('literal', context)).toBe('literal')
+    expect(mapValue(42, context)).toBe(42)
+  })
+
+  it('取单值', () => {
+    expect(mapValue('$.code', context)).toBe('X1')
+  })
+
+  it('展开数组', () => {
+    expect(mapValue('$.items[*].id', context)).toEqual(['A', 'B'])
+  })
+
+  it('读取上下文变量', () => {
+    expect(mapValue('{{ctx.actor.id}}', context)).toBe('u1')
+  })
+})

@@ -1,0 +1,42 @@
+{
+  "name": "@eosway/lodestar-runtime",
+  "version": "0.0.0",
+  "description": "有状态执行引擎：工具解析、治理链、执行、核验与审计。",
+  "type": "module",
+  "license": "Apache-2.0",
+  "homepage": "https://github.com/eosway/lodestar",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/eosway/lodestar.git",
+    "directory": "packages/lodestar-runtime"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "sideEffects": false,
+  "scripts": {
+    "build": "tsdown",
+    "typecheck": "tsc -b",
+    "test": "vitest run",
+    "sweep": "rimraf dist node_modules/.tmp"
+  },
+  "dependencies": {
+    "@eosway/lodestar-core": "workspace:*",
+    "@eosway/lodestar-capset": "workspace:*",
+    "@eosway/lodestar-spec": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "catalog:",
+    "tsdown": "catalog:",
+    "typescript": "catalog:",
+    "vitest": "catalog:"
+  }
+}
