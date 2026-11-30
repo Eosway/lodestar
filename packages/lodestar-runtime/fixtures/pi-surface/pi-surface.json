@@ -113,9 +113,9 @@
     }
   },
   "boundary": {
-    "allowedFiles": ["src/loop/create-agent.ts", "src/loop/tool-adapter.ts"],
+    "allowedFiles": ["src/loop/create-agent.ts", "src/loop/tool-adapter.ts", "src/stream/translate.ts"],
     "note": "pi 只允许出现在 allowedFiles（生产）与 allowedTestFiles（测试替身）；其他包一律不得 import @earendil-works/*。",
-    "allowedTestFiles": ["test/loop.test.ts"]
+    "allowedTestFiles": ["test/loop.test.ts", "test/translate.test.ts"]
   },
   "symbols": [
     {
@@ -192,9 +192,9 @@
       "package": "@earendil-works/pi-agent-core",
       "symbol": "AgentEvent",
       "kind": "type",
-      "status": "planned",
+      "status": "used",
       "purpose": "循环事件，转换为运行时事件",
-      "usedAt": [],
+      "usedAt": ["src/stream/translate.ts"],
       "impact": "用于把 pi 事件映射为 SSE 事件",
       "replaceable": "中"
     },
