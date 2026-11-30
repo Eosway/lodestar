@@ -1,4 +1,3 @@
-import { once } from 'node:events'
 import type { AddressInfo } from 'node:net'
 
 import type { SseEnvelope } from '@eosway/lodestar-spec'
@@ -8,7 +7,7 @@ import { createHttpServer } from '../src/http.js'
 import { createHeaderIdentityResolver } from '../src/identity.js'
 import { RunHub } from '../src/run-hub.js'
 
-const servers: Array<{ close: () => void }> = []
+const servers: Array<{ close: () => Promise<void> }> = []
 
 const alice = {
   authorization: 'Bearer alice-token',
@@ -24,10 +23,11 @@ const bob = {
 
 async function startServer(): Promise<string> {
   const hub = new RunHub()
-  const server = createHttpServer({
+  const app = createHttpServer({
     hub,
     identity: createHeaderIdentityResolver(),
     heartbeatMs: 60000,
+    logger: false,
     createTask: (_runId, identity) => async (_input, emit) => {
       const base = { v: 1 as const, runId: 'r', at: new Date().toISOString() }
       emit({
@@ -41,11 +41,10 @@ async function startServer(): Promise<string> {
     },
   })
 
-  server.listen(0, '127.0.0.1')
-  await once(server, 'listening')
-  servers.push({ close: () => server.close() })
+  await app.listen({ port: 0, host: '127.0.0.1' })
+  servers.push({ close: () => app.close() })
 
-  return `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+  return `http://127.0.0.1:${(app.server.address() as AddressInfo).port}`
 }
 
 function parseFrames(text: string): SseEnvelope[] {
@@ -65,8 +64,8 @@ async function createRun(base: string, headers: Record<string, string> = alice):
   return body.runId
 }
 
-afterEach(() => {
-  for (const server of servers.splice(0)) server.close()
+afterEach(async () => {
+  for (const server of servers.splice(0)) await server.close()
 })
 
 describe('POST /runs', () => {

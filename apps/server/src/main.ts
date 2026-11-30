@@ -1,5 +1,6 @@
 import { MemoryAuditSink, CapsetLoadError, createFetchTransport } from '@eosway/lodestar-runtime'
 import { loadCapset } from '@eosway/lodestar-runtime/node'
+import { pino } from 'pino'
 
 import { createAgentRunner } from './agent-runner.js'
 import { optionalNumber, required } from './env.js'
@@ -8,6 +9,14 @@ import { createDevIdentityResolver, createHeaderIdentityResolver } from './ident
 import { createModelService } from './model.js'
 import { RunHub } from './run-hub.js'
 import { loadSchemas } from './schemas.js'
+
+const logger = pino({
+  level: process.env.LOG_LEVEL ?? 'info',
+  redact: {
+    paths: ['req.headers.authorization', 'authorization', '*.token', '*.accessToken'],
+    censor: '[redacted]',
+  },
+})
 
 const backendBaseUrl = required('BACKEND_BASE_URL')
 
@@ -23,22 +32,21 @@ const service = createModelService({
 const capset = await loadCapset({ dir: required('CAPSET_DIR'), schemas: loadSchemas() }).catch((error: unknown) => {
   if (!(error instanceof CapsetLoadError)) throw error
 
-  console.error(`包加载失败：${error.message}`)
-  for (const issue of error.issues) console.error(`  ${issue.file}${issue.path} ${issue.message}`)
+  logger.error({ err: error, issues: error.issues }, '包加载失败')
   process.exit(1)
 })
 
 for (const diagnostic of capset.diagnostics) {
-  console.warn(`[capset] ${diagnostic.kind}: ${diagnostic.tool}（${diagnostic.reason}）`)
+  logger.warn({ kind: diagnostic.kind, tool: diagnostic.tool, reason: diagnostic.reason }, 'capset capability')
 }
 
 const identityMode = process.env.IDENTITY_MODE ?? 'header'
 if (identityMode !== 'header' && identityMode !== 'dev') {
-  console.error(`IDENTITY_MODE 只能是 header 或 dev：${identityMode}`)
+  logger.error({ identityMode }, 'IDENTITY_MODE 只能是 header 或 dev')
   process.exit(1)
 }
 if (identityMode === 'dev' && process.env.NODE_ENV === 'production') {
-  console.error('生产环境禁止使用 IDENTITY_MODE=dev')
+  logger.error('生产环境禁止使用 IDENTITY_MODE=dev')
   process.exit(1)
 }
 
@@ -65,8 +73,14 @@ const run = createAgentRunner({
 const hub = new RunHub()
 const port = Number(process.env.PORT ?? 8080)
 
-createHttpServer({ hub, identity, createTask: run }).listen(port, () => {
-  console.log(`lodestar-server listening on http://127.0.0.1:${port}`)
-  console.log(`identity: ${identityMode}`)
-  console.log(`capset: ${capset.manifest.name}@${capset.manifest.version}，已注册 ${capset.registry.names().length} 个工具`)
-})
+const app = createHttpServer({ hub, identity, createTask: run, logger })
+const address = await app.listen({ port, host: process.env.HOST ?? '0.0.0.0' })
+app.log.info(
+  {
+    address,
+    identityMode,
+    capset: `${capset.manifest.name}@${capset.manifest.version}`,
+    tools: capset.registry.names().length,
+  },
+  'lodestar-server listening'
+)

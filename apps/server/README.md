@@ -47,6 +47,8 @@ pi 的使用登记见 `fixtures/pi-surface/`。
 $env:CAPSET_DIR="D:\path\to\water-alarm-capset"
 $env:BACKEND_BASE_URL="https://your-backend"
 $env:PORT="8080"
+$env:HOST="0.0.0.0"
+$env:LOG_LEVEL="info"
 pnpm --filter @eosway/lodestar-server run start
 ```
 
@@ -94,3 +96,14 @@ $env:BACKEND_TOKEN="dev-backend-token"
 生产环境禁止 `IDENTITY_MODE=dev`。这组 Header 不是认证机制，只适用于 Lodestar 位于可信网关之后、且不直接暴露公网的部署形态。
 
 浏览器原生 `EventSource` 不能设置自定义 Header，前端订阅事件时应使用 `fetch` 流式读取。
+
+## HTTP 与日志
+
+服务使用 Fastify，日志使用 Fastify 内置的 pino。
+
+- 默认输出 JSON 结构化日志；
+- `LOG_LEVEL` 控制级别，默认 `info`；
+- `HOST` 控制监听地址，默认 `0.0.0.0`；
+- `Authorization`、`token`、`accessToken` 在日志中脱敏；
+- SSE 仍使用现有帧协议，通过 `reply.raw` 输出；
+- `POST /runs` 与 `GET /runs/:id/events` 的行为保持不变。
