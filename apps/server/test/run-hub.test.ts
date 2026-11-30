@@ -36,6 +36,7 @@ describe('RunHub persistence', () => {
     expect(run.startedAt).toBeTypeOf('string')
     expect(run.endedAt).toBeTypeOf('string')
     expect((await store.events('run-1')).map((event) => event.seq)).toEqual([1, 2])
+    expect(hub.has('run-1')).toBe(false)
   })
 
   it('从 RunStore 补发不在本进程的已完成 run', async () => {
@@ -53,13 +54,7 @@ describe('RunHub persistence', () => {
     await store.appendEvent({ runId: 'run-1', seq: 2, type: 'run.end', at: '2026-11-30T00:00:01.000Z', payload: { status: 'completed' } })
 
     const hub = new RunHub({ store })
-    const subscription = await hub.subscribe(
-      'run-1',
-      'u1',
-      () => {},
-      () => {},
-      1
-    )
+    const subscription = await hub.subscribe('run-1', 'u1', 1)
 
     expect(subscription?.done).toBe(true)
     expect(subscription?.replay.map((event) => event.seq)).toEqual([2])
@@ -76,5 +71,39 @@ describe('RunHub persistence', () => {
     const run = await waitForStatus(store, 'run-1', 'Failed')
     expect(run.errorCode).toBe('INTERNAL')
     expect((await store.events('run-1')).map((event) => event.type)).toEqual(['error', 'run.end'])
+  })
+
+  it('事件写入失败也落 Failed，且不产生未处理异常', async () => {
+    class FailingStore extends MemoryRunStore {
+      override async appendEvent(): Promise<void> {
+        throw new Error('disk full')
+      }
+    }
+
+    const store = new FailingStore()
+    const hub = new RunHub({ store })
+
+    await hub.start('run-1', '查报警', owner, async (_input, emit) => {
+      emit(envelope(1, 'run.start', {}))
+      emit(envelope(2, 'run.end', { status: 'completed' }))
+    })
+
+    expect((await waitForStatus(store, 'run-1', 'Failed')).errorCode).toBe('INTERNAL')
+  })
+
+  it('启动对账把遗留非终态 run 收敛为 Failed', async () => {
+    const store = new MemoryRunStore()
+    await store.create({
+      id: 'run-1',
+      ownerId: 'u1',
+      status: 'Running',
+      input: '查报警',
+      createdAt: '2026-11-30T00:00:00.000Z',
+    })
+
+    const hub = new RunHub({ store })
+    await hub.reconcile()
+
+    expect((await store.get('run-1'))?.status).toBe('Failed')
   })
 })

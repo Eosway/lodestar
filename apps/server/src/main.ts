@@ -54,6 +54,12 @@ if (identityMode === 'dev' && process.env.NODE_ENV === 'production') {
   process.exit(1)
 }
 
+const host = process.env.HOST ?? '127.0.0.1'
+if (identityMode === 'header' && !['127.0.0.1', 'localhost', '::1'].includes(host) && process.env.TRUSTED_GATEWAY !== 'true') {
+  logger.error({ host }, 'header 身份模式绑定非回环地址必须显式设置 TRUSTED_GATEWAY=true')
+  process.exit(1)
+}
+
 const identity =
   identityMode === 'dev'
     ? createDevIdentityResolver({
@@ -75,10 +81,11 @@ const run = createAgentRunner({
 })
 
 const hub = new RunHub({ store })
+await hub.reconcile()
 const port = Number(process.env.PORT ?? 8080)
 
 const app = createHttpServer({ hub, identity, createTask: run, logger })
-const address = await app.listen({ port, host: process.env.HOST ?? '0.0.0.0' })
+const address = await app.listen({ port, host })
 app.log.info(
   {
     address,
@@ -86,13 +93,18 @@ app.log.info(
     capset: `${capset.manifest.name}@${capset.manifest.version}`,
     tools: capset.registry.names().length,
     databasePath,
+    host,
   },
   'lodestar-server listening'
 )
 
+let shuttingDown = false
 async function shutdown(signal: string): Promise<void> {
+  if (shuttingDown) return
+  shuttingDown = true
   logger.info({ signal }, 'lodestar-server shutting down')
   await app.close()
+  await hub.shutdown()
   store.close()
 }
 

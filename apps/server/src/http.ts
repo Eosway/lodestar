@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import type { IncomingMessage } from 'node:http'
+import type { IncomingMessage, ServerResponse } from 'node:http'
 
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyServerOptions } from 'fastify'
 import { SSE_HEARTBEAT, toSseFrame } from '@eosway/lodestar-runtime'
@@ -29,7 +29,14 @@ function requireIdentity(options: HttpOptions, request: IncomingMessage, reply: 
 
 export function createHttpServer(options: HttpOptions): FastifyInstance {
   const heartbeatMs = options.heartbeatMs ?? 15000
+  const maxInputLength = 2000
+  const sseClients = new Set<ServerResponse>()
   const app = Fastify({ logger: options.logger ?? true })
+
+  app.addHook('onClose', async () => {
+    for (const client of sseClients) client.end()
+    sseClients.clear()
+  })
 
   app.setNotFoundHandler((_request, reply) => reply.code(404).send({ error: 'not_found' }))
 
@@ -41,6 +48,9 @@ export function createHttpServer(options: HttpOptions): FastifyInstance {
     const input = body?.input
     if (typeof input !== 'string' || input.trim().length === 0) {
       return reply.code(400).send({ error: 'invalid_input', message: 'body.input 必须是非空字符串' })
+    }
+    if (input.length > maxInputLength) {
+      return reply.code(413).send({ error: 'input_too_large', message: `body.input 不能超过 ${maxInputLength} 个字符` })
     }
 
     const runId = randomUUID()
@@ -91,18 +101,9 @@ export function createHttpServer(options: HttpOptions): FastifyInstance {
 
     const { runId } = request.params as { runId: string }
     const lastEventId = request.headers['last-event-id']
-    const afterSeq = typeof lastEventId === 'string' && /^\d+$/.test(lastEventId) ? Number(lastEventId) : 0
-    const heartbeat = { timer: undefined as NodeJS.Timeout | undefined }
-    const subscription = await options.hub.subscribe(
-      runId,
-      identity.actor.id,
-      (envelope) => reply.raw.write(toSseFrame(envelope)),
-      () => {
-        if (heartbeat.timer) clearInterval(heartbeat.timer)
-        reply.raw.end()
-      },
-      afterSeq
-    )
+    const parsedLastEventId = typeof lastEventId === 'string' && /^\d+$/.test(lastEventId) ? Number(lastEventId) : 0
+    const afterSeq = Number.isSafeInteger(parsedLastEventId) ? parsedLastEventId : 0
+    const subscription = await options.hub.subscribe(runId, identity.actor.id, afterSeq)
 
     if (!subscription) {
       return reply.code(404).send({ error: 'run_not_found' })
@@ -123,11 +124,27 @@ export function createHttpServer(options: HttpOptions): FastifyInstance {
       return
     }
 
-    heartbeat.timer = setInterval(() => reply.raw.write(SSE_HEARTBEAT), heartbeatMs)
-    request.raw.on('close', () => {
+    const heartbeat = { timer: undefined as NodeJS.Timeout | undefined }
+    let ended = false
+    const cleanup = (): void => {
       if (heartbeat.timer) clearInterval(heartbeat.timer)
+      heartbeat.timer = undefined
+      sseClients.delete(reply.raw)
       subscription.unsubscribe()
-    })
+    }
+    const end = (): void => {
+      if (ended) return
+      ended = true
+      cleanup()
+      reply.raw.end()
+    }
+
+    sseClients.add(reply.raw)
+    request.raw.on('close', cleanup)
+    subscription.attach((envelope) => reply.raw.write(toSseFrame(envelope)), end)
+    if (ended) return
+
+    heartbeat.timer = setInterval(() => reply.raw.write(SSE_HEARTBEAT), heartbeatMs)
   })
 
   return app
