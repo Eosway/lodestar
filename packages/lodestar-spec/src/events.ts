@@ -1,4 +1,6 @@
 import type { ErrorCode } from './errors.js'
+import type { ToolKind } from './kind.js'
+import type { TaskStatus } from './status.js'
 
 /**
  * SSE 事件协议。
@@ -39,12 +41,14 @@ export interface MessageDeltaPayload {
 }
 
 export interface ToolStartPayload {
+  toolCallId?: string
   toolName: string
-  kind: string
+  kind: ToolKind
   argsSummary?: Record<string, unknown>
 }
 
 export interface ToolEndPayload {
+  toolCallId?: string
   toolName: string
   ok: boolean
   elapsedMs?: number
@@ -52,7 +56,7 @@ export interface ToolEndPayload {
 }
 
 export interface TaskUpdatePayload {
-  status: string
+  status: TaskStatus
   statusReason?: string
   progress?: {
     total: number
@@ -82,7 +86,33 @@ export interface ErrorPayload {
   retryable: boolean
 }
 
+export const RUN_END_STATUSES = ['completed', 'failed', 'cancelled', 'expired'] as const
+
+export type RunEndStatus = (typeof RUN_END_STATUSES)[number]
+
+export interface RunStartPayload {
+  conversationId: string
+  actor?: { id: string; name?: string }
+}
+
 export interface RunEndPayload {
-  status: string
+  status: RunEndStatus
   answer?: string
 }
+
+export interface SsePayloadMap {
+  'run.start': RunStartPayload
+  'message.delta': MessageDeltaPayload
+  'message.end': MessageDeltaPayload
+  'tool.start': ToolStartPayload
+  'tool.end': ToolEndPayload
+  'task.update': TaskUpdatePayload
+  'approval.required': ApprovalRequiredPayload
+  'ui.navigate': UiNavigatePayload
+  error: ErrorPayload
+  'run.end': RunEndPayload
+}
+
+export type LodestarEvent = {
+  [K in keyof SsePayloadMap]: SseEnvelope<SsePayloadMap[K]> & { type: K }
+}[keyof SsePayloadMap]

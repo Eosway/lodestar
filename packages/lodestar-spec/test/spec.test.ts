@@ -1,3 +1,6 @@
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+
 import { describe, expect, it } from 'vitest'
 
 import * as spec from '../src/index.js'
@@ -34,6 +37,11 @@ describe('状态—形态矩阵', () => {
     for (const status of spec.TASK_STATUSES) {
       expect(spec.POLICY_CLASS_OF[status]).toBeTruthy()
     }
+  })
+
+  it('与受控 108 格真值表一致', () => {
+    const fixture = JSON.parse(readFileSync(join(import.meta.dirname, 'fixtures', 'state-tool-matrix.json'), 'utf8')) as unknown
+    expect(spec.STATE_TOOL_MATRIX).toEqual(fixture)
   })
 
   it('终态不允许任何工具', () => {
@@ -109,5 +117,15 @@ describe('错误码', () => {
   it('HTTP 映射', () => {
     expect(spec.ERROR_HTTP_STATUS.PERMISSION_DENIED).toBe(403)
     expect(spec.ERROR_HTTP_STATUS.CONFLICT).toBe(409)
+  })
+
+  it('错误体从码表推导 retryable', () => {
+    expect(spec.errorBody('TIMEOUT', 'timeout')).toEqual({ code: 'TIMEOUT', message: 'timeout', retryable: true })
+    expect(spec.errorBody('INVALID_ARGUMENT', 'bad', { field: 'input' })).toEqual({
+      code: 'INVALID_ARGUMENT',
+      message: 'bad',
+      retryable: false,
+      details: { field: 'input' },
+    })
   })
 })

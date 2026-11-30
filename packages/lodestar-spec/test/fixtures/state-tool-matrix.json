@@ -1,0 +1,146 @@
+{
+  "Draft": {
+    "business.query": "allow",
+    "business.command": "deny",
+    "device.command": "deny",
+    "knowledge.retrieve": "allow",
+    "ui.navigate": "allow",
+    "external.notify": "deny"
+  },
+  "Created": {
+    "business.query": "deny",
+    "business.command": "deny",
+    "device.command": "deny",
+    "knowledge.retrieve": "deny",
+    "ui.navigate": "deny",
+    "external.notify": "deny"
+  },
+  "Planning": {
+    "business.query": "allow",
+    "business.command": "deny",
+    "device.command": "deny",
+    "knowledge.retrieve": "allow",
+    "ui.navigate": "allow",
+    "external.notify": "deny"
+  },
+  "AwaitingInput": {
+    "business.query": "allow",
+    "business.command": "deny",
+    "device.command": "deny",
+    "knowledge.retrieve": "allow",
+    "ui.navigate": "allow",
+    "external.notify": "deny"
+  },
+  "AwaitingConfirmation": {
+    "business.query": "allow",
+    "business.command": "deny",
+    "device.command": "deny",
+    "knowledge.retrieve": "allow",
+    "ui.navigate": "allow",
+    "external.notify": "deny"
+  },
+  "AwaitingApproval": {
+    "business.query": "allow",
+    "business.command": "deny",
+    "device.command": "deny",
+    "knowledge.retrieve": "allow",
+    "ui.navigate": "allow",
+    "external.notify": "deny"
+  },
+  "Queued": {
+    "business.query": "deny",
+    "business.command": "deny",
+    "device.command": "deny",
+    "knowledge.retrieve": "deny",
+    "ui.navigate": "deny",
+    "external.notify": "deny"
+  },
+  "Running": {
+    "business.query": "allow",
+    "business.command": "allow",
+    "device.command": "allow",
+    "knowledge.retrieve": "allow",
+    "ui.navigate": "allow",
+    "external.notify": "allow"
+  },
+  "AwaitingExternalAction": {
+    "business.query": "allow",
+    "business.command": "deny",
+    "device.command": "deny",
+    "knowledge.retrieve": "allow",
+    "ui.navigate": "allow",
+    "external.notify": "deny"
+  },
+  "Verifying": {
+    "business.query": "allow",
+    "business.command": "deny",
+    "device.command": "deny",
+    "knowledge.retrieve": "allow",
+    "ui.navigate": "allow",
+    "external.notify": "deny"
+  },
+  "PartiallyCompleted": {
+    "business.query": "allow",
+    "business.command": "deny",
+    "device.command": "deny",
+    "knowledge.retrieve": "allow",
+    "ui.navigate": "allow",
+    "external.notify": "deny"
+  },
+  "Compensating": {
+    "business.query": "allow",
+    "business.command": "conditional",
+    "device.command": "conditional",
+    "knowledge.retrieve": "allow",
+    "ui.navigate": "allow",
+    "external.notify": "conditional"
+  },
+  "Paused": {
+    "business.query": "allow",
+    "business.command": "deny",
+    "device.command": "deny",
+    "knowledge.retrieve": "allow",
+    "ui.navigate": "allow",
+    "external.notify": "deny"
+  },
+  "NeedsManualIntervention": {
+    "business.query": "allow",
+    "business.command": "deny",
+    "device.command": "deny",
+    "knowledge.retrieve": "allow",
+    "ui.navigate": "allow",
+    "external.notify": "deny"
+  },
+  "Completed": {
+    "business.query": "deny",
+    "business.command": "deny",
+    "device.command": "deny",
+    "knowledge.retrieve": "deny",
+    "ui.navigate": "deny",
+    "external.notify": "deny"
+  },
+  "Failed": {
+    "business.query": "deny",
+    "business.command": "deny",
+    "device.command": "deny",
+    "knowledge.retrieve": "deny",
+    "ui.navigate": "deny",
+    "external.notify": "deny"
+  },
+  "Cancelled": {
+    "business.query": "deny",
+    "business.command": "deny",
+    "device.command": "deny",
+    "knowledge.retrieve": "deny",
+    "ui.navigate": "deny",
+    "external.notify": "deny"
+  },
+  "Expired": {
+    "business.query": "deny",
+    "business.command": "deny",
+    "device.command": "deny",
+    "knowledge.retrieve": "deny",
+    "ui.navigate": "deny",
+    "external.notify": "deny"
+  }
+}

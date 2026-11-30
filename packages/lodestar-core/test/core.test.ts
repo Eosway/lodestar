@@ -69,6 +69,23 @@ describe('compose', () => {
     expect(decision.ok).toBe(false)
     if (!decision.ok) expect(decision.reason).toBe('C1_WRITE_FORBIDDEN')
   })
+
+  it('Compensating 只允许补偿清单内写工具', () => {
+    const withoutList = compose({ status: 'Compensating', granularity: 'C3' }, closeC2)
+    expect(withoutList.ok).toBe(false)
+    if (!withoutList.ok) expect(withoutList.reason).toBe('COMPENSATION_TOOL_REQUIRED')
+
+    expect(compose({ status: 'Compensating', granularity: 'C3', compensationTools: ['alarm.close'] }, closeC2).ok).toBe(true)
+  })
+
+  it('未知枚举结构化拒绝', () => {
+    const unknownStatus = compose({ status: 'Bogus' as never, granularity: 'C3' }, queryTool)
+    expect(unknownStatus.ok).toBe(false)
+    if (!unknownStatus.ok) expect(unknownStatus.reason).toBe('INVALID_COMPOSITION_INPUT')
+
+    const unknownKind = compose(plan, { name: 'x.y', kind: 'command' as never, granularity: 'C2' })
+    expect(unknownKind.ok).toBe(false)
+  })
 })
 
 describe('resolvePath', () => {
@@ -81,8 +98,14 @@ describe('resolvePath', () => {
     expect(resolvePath(data, '$.items[*].status')).toEqual(['closed', 'open'])
   })
 
-  it('路径断开时返回空数组', () => {
-    expect(resolvePath({ a: 1 }, '$.a.b.c')).toEqual([])
+  it('路径断开时保留 undefined 哨兵', () => {
+    expect(resolvePath({ a: 1 }, '$.a.b.c')).toEqual([undefined])
+  })
+
+  it('拒绝非受支持路径和原型链属性', () => {
+    expect(() => resolvePath({}, '$foo')).toThrow('invalid assertion path')
+    expect(() => resolvePath({}, '$.a..b')).toThrow('invalid assertion path')
+    expect(resolvePath({}, '$.constructor')).toEqual([undefined])
   })
 })
 
@@ -120,5 +143,19 @@ describe('evaluateAssertion', () => {
     expect(evaluateAssertion(closedAll, { path: '$.total', gte: 10 })).toBe(true)
     expect(evaluateAssertion(closedAll, { path: '$.total', lte: 10 })).toBe(false)
     expect(evaluateAssertion({ total: 'x' }, { path: '$.total', gte: 10 })).toBe(false)
+  })
+
+  it('多个条件是 AND，不是第一个条件短路', () => {
+    expect(evaluateAssertion({ total: 12 }, { path: '$.total', gte: 10, lte: 10 })).toBe(false)
+    expect(evaluateAssertion({ total: 10 }, { path: '$.total', gte: 10, lte: 10 })).toBe(true)
+    expect(evaluateAssertion({ code: 9 }, { path: '$.code', equals: 9, in: [0, 1] })).toBe(false)
+  })
+
+  it('无效或缺失运算符 fail-closed', () => {
+    expect(evaluateAssertion({ items: [] }, { path: '$.items', empty: false })).toBe(false)
+    expect(evaluateAssertion({ items: [1] }, { path: '$.items', empty: false })).toBe(true)
+    expect(evaluateAssertion({ total: 1 }, { path: '$.total', gte: '10' as never })).toBe(false)
+    expect(evaluateAssertion({ code: 1 }, { path: '$.code' })).toBe(true)
+    expect(evaluateAssertion({}, { path: '$.code' })).toBe(false)
   })
 })

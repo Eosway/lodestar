@@ -11,6 +11,7 @@ export interface Assertion {
 }
 
 const EXPAND = '[*]'
+const PATH_PATTERN = /^\$(?:\.[A-Za-z_][A-Za-z0-9_]*(?:\[\*\])?)*$/
 
 /**
  * 解析数据路径，返回命中值的扁平数组。
@@ -18,14 +19,11 @@ const EXPAND = '[*]'
  * 只支持两种形态：`$.a.b` 与 `$.items[*].status`。
  */
 export function resolvePath(data: unknown, path: string): unknown[] {
-  if (!path.startsWith('$')) {
+  if (!PATH_PATTERN.test(path)) {
     throw new Error(`invalid assertion path: ${path}`)
   }
 
-  const tokens = path
-    .slice(1)
-    .split('.')
-    .filter((token) => token.length > 0)
+  const tokens = path === '$' ? [] : path.slice(1).split('.')
   let current: unknown[] = [data]
 
   for (const token of tokens) {
@@ -43,11 +41,15 @@ export function resolvePath(data: unknown, path: string): unknown[] {
         continue
       }
 
-      if (typeof node !== 'object' || node === null) continue
-      const value = (node as Record<string, unknown>)[key]
+      if (typeof node !== 'object' || node === null) {
+        next.push(undefined)
+        continue
+      }
+      const value = Object.prototype.hasOwnProperty.call(node, key) ? (node as Record<string, unknown>)[key] : undefined
 
       if (expand) {
         if (Array.isArray(value)) next.push(...value)
+        else next.push(undefined)
         continue
       }
 
@@ -67,6 +69,8 @@ function deepEqual(left: unknown, right: unknown): boolean {
   if (Array.isArray(left) && Array.isArray(right)) {
     return left.length === right.length && left.every((value, index) => deepEqual(value, right[index]))
   }
+
+  if (Array.isArray(left) !== Array.isArray(right)) return false
 
   if (typeof left === 'object' && left !== null && typeof right === 'object' && right !== null) {
     const a = left as Record<string, unknown>
@@ -91,28 +95,50 @@ export function evaluateAssertion(data: unknown, assertion: Assertion): boolean 
   const values = resolvePath(data, assertion.path)
   const has = (key: keyof Assertion) => Object.prototype.hasOwnProperty.call(assertion, key)
 
-  // empty / notEmpty 判断的是「命中集合是否为空」，路径无命中也算空。
-  if (assertion.empty === true) return values.length === 0 || values.every(isEmptyValue)
-  if (assertion.notEmpty === true) return values.some((value) => !isEmptyValue(value))
-  if (values.length === 0) return false
+  let checked = false
 
-  if (has('equals')) return values.every((value) => deepEqual(value, assertion.equals))
-  if (has('allEquals')) return values.every((value) => deepEqual(value, assertion.allEquals))
+  if (has('empty')) {
+    checked = true
+    if (typeof assertion.empty !== 'boolean') return false
+    const empty = values.length === 0 || values.every(isEmptyValue)
+    if (assertion.empty !== empty) return false
+  }
 
-  if (Array.isArray(assertion.in)) {
+  if (has('notEmpty')) {
+    checked = true
+    if (typeof assertion.notEmpty !== 'boolean') return false
+    const notEmpty = values.length > 0 && values.some((value) => !isEmptyValue(value))
+    if (assertion.notEmpty !== notEmpty) return false
+  }
+
+  if (has('equals')) {
+    checked = true
+    if (values.length === 0 || !values.every((value) => deepEqual(value, assertion.equals))) return false
+  }
+
+  if (has('allEquals')) {
+    checked = true
+    if (values.length === 0 || !values.every((value) => deepEqual(value, assertion.allEquals))) return false
+  }
+
+  if (has('in')) {
+    checked = true
+    if (!Array.isArray(assertion.in) || values.length === 0) return false
     const allowed = assertion.in
-    return values.every((value) => allowed.some((candidate) => deepEqual(value, candidate)))
+    if (!values.every((value) => allowed.some((candidate) => deepEqual(value, candidate)))) return false
   }
 
-  if (typeof assertion.gte === 'number') {
-    const bound = assertion.gte
-    return values.every((value) => typeof value === 'number' && value >= bound)
+  if (has('gte')) {
+    checked = true
+    if (typeof assertion.gte !== 'number' || values.length === 0) return false
+    if (!values.every((value) => typeof value === 'number' && value >= assertion.gte!)) return false
   }
 
-  if (typeof assertion.lte === 'number') {
-    const bound = assertion.lte
-    return values.every((value) => typeof value === 'number' && value <= bound)
+  if (has('lte')) {
+    checked = true
+    if (typeof assertion.lte !== 'number' || values.length === 0) return false
+    if (!values.every((value) => typeof value === 'number' && value <= assertion.lte!)) return false
   }
 
-  return true
+  return checked ? true : values.some((value) => value !== undefined)
 }

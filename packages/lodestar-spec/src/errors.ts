@@ -52,3 +52,7 @@ export interface ErrorBody {
   retryable: boolean
   details?: Record<string, unknown>
 }
+
+export function errorBody(code: ErrorCode, message: string, details?: Record<string, unknown>): ErrorBody {
+  return details === undefined ? { code, message, retryable: isRetryable(code) } : { code, message, retryable: isRetryable(code), details }
+}

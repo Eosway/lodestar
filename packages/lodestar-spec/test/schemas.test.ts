@@ -121,6 +121,19 @@ describe('tool schema 条件规则', () => {
     expect(validate(withoutIdempotency)).toBe(false)
   })
 
+  it('写类工具必须 idempotency.required=true', () => {
+    const valid = withBase({
+      kind: 'business.command',
+      granularity: 'C2',
+      riskLevel: 'R2',
+      confirmation: { required: true, strategy: 'single' },
+      idempotency: { required: true },
+      audit: { level: 'full' },
+    })
+    expect(validate(valid)).toBe(true)
+    expect(validate({ ...valid, idempotency: { required: false } })).toBe(false)
+  })
+
   it('R2 起必须要求确认', () => {
     expect(
       validate(

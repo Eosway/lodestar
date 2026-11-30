@@ -79,7 +79,7 @@ export interface ReadTool extends ToolBase {
 export interface WriteTool extends ToolBase {
   readonly kind: Extract<ToolKind, 'business.command' | 'device.command' | 'external.notify'>
   readonly granularity: Exclude<Granularity, 'C1'>
-  readonly idempotency: IdempotencyPolicy
+  readonly idempotency: IdempotencyPolicy & { readonly required: true }
   readonly audit: AuditPolicy & { readonly level: 'full' }
 }
 

@@ -67,6 +67,7 @@
         "required": ["idempotency", "audit"],
         "properties": {
           "$schema": { "type": "string", "description": "编辑器校验用，运行期忽略" },
+          "idempotency": { "required": ["required"], "properties": { "required": { "const": true } } },
           "audit": { "required": ["level"], "properties": { "level": { "const": "full" } } }
         }
       }

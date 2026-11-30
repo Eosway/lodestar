@@ -1,6 +1,14 @@
 import { isWriteKind, TOOL_KINDS, type ToolKind } from './kind.js'
 import { POLICY_CLASS_OF, TASK_STATUSES, type PolicyClass, type TaskStatus } from './status.js'
 
+export function isTaskStatus(value: unknown): value is TaskStatus {
+  return typeof value === 'string' && (TASK_STATUSES as readonly string[]).includes(value)
+}
+
+export function isToolKind(value: unknown): value is ToolKind {
+  return typeof value === 'string' && (TOOL_KINDS as readonly string[]).includes(value)
+}
+
 /**
  * 状态—形态策略矩阵。
  *
@@ -22,6 +30,7 @@ const ALLOWED_BY_CLASS: Record<PolicyClass, readonly ToolKind[]> = {
 }
 
 export function policyFor(status: TaskStatus, kind: ToolKind): ToolPolicy {
+  if (!isTaskStatus(status) || !isToolKind(kind)) return 'deny'
   const policyClass = POLICY_CLASS_OF[status]
   if (!ALLOWED_BY_CLASS[policyClass].includes(kind)) return 'deny'
   return policyClass === 'COMPENSATING' && isWriteKind(kind) ? 'conditional' : 'allow'
@@ -38,5 +47,5 @@ function buildMatrix(): Record<TaskStatus, Record<ToolKind, ToolPolicy>> {
 export const STATE_TOOL_MATRIX: Record<TaskStatus, Record<ToolKind, ToolPolicy>> = buildMatrix()
 
 export function canInvoke(status: TaskStatus, kind: ToolKind): boolean {
-  return STATE_TOOL_MATRIX[status][kind] !== 'deny'
+  return policyFor(status, kind) !== 'deny'
 }
