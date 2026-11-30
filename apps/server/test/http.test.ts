@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { createHttpServer } from '../src/http.js'
 import { createHeaderIdentityResolver } from '../src/identity.js'
 import { RunHub } from '../src/run-hub.js'
+import { MemoryRunStore } from '../src/store/index.js'
 
 const servers: Array<{ close: () => Promise<void> }> = []
 
@@ -22,14 +23,14 @@ const bob = {
 }
 
 async function startServer(): Promise<string> {
-  const hub = new RunHub()
+  const hub = new RunHub({ store: new MemoryRunStore() })
   const app = createHttpServer({
     hub,
     identity: createHeaderIdentityResolver(),
     heartbeatMs: 60000,
     logger: false,
-    createTask: (_runId, identity) => async (_input, emit) => {
-      const base = { v: 1 as const, runId: 'r', at: new Date().toISOString() }
+    createTask: (runId, identity) => async (_input, emit) => {
+      const base = { v: 1 as const, runId, at: new Date().toISOString() }
       emit({
         ...base,
         seq: 1,

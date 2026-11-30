@@ -1,4 +1,7 @@
-import type { SseEnvelope } from '@eosway/lodestar-spec'
+import type { SseEnvelope, TaskStatus } from '@eosway/lodestar-spec'
+
+import { assertRunTransition } from './run-state.js'
+import type { RunStore } from './store/index.js'
 
 export type RunTask = (input: string, emit: (envelope: SseEnvelope) => void) => Promise<void>
 
@@ -13,6 +16,7 @@ interface RunState {
   readonly events: SseEnvelope[]
   readonly listeners: Set<(event: SseEnvelope) => void>
   readonly endListeners: Set<() => void>
+  eventWrites: Promise<void>
   done: boolean
 }
 
@@ -22,20 +26,38 @@ export interface RunSubscription {
   unsubscribe(): void
 }
 
-/**
- * 内存 run 仓：保存已发出的事件，供后连接的客户端补发。
- *
- * 暂不落库；崩溃即丢。等任务系统落地后替换。
- */
+export interface RunHubOptions {
+  readonly store: RunStore
+}
+
+/** 内存订阅 + 持久化 run 记录。 */
 export class RunHub {
   readonly #runs = new Map<string, RunState>()
+  readonly #store: RunStore
+
+  constructor(options: RunHubOptions) {
+    this.#store = options.store
+  }
+
+  get store(): RunStore {
+    return this.#store
+  }
 
   has(runId: string): boolean {
     return this.#runs.has(runId)
   }
 
-  start(runId: string, input: string, owner: RunOwner, task: RunTask): boolean {
+  async start(runId: string, input: string, owner: RunOwner, task: RunTask): Promise<boolean> {
     if (this.#runs.has(runId)) return false
+
+    await this.#store.create({
+      id: runId,
+      ownerId: owner.id,
+      ownerName: owner.name,
+      status: 'Created',
+      input,
+      createdAt: new Date().toISOString(),
+    })
 
     const state: RunState = {
       id: runId,
@@ -43,6 +65,7 @@ export class RunHub {
       events: [],
       listeners: new Set(),
       endListeners: new Set(),
+      eventWrites: Promise.resolve(),
       done: false,
     }
     this.#runs.set(runId, state)
@@ -75,15 +98,42 @@ export class RunHub {
     }
   }
 
+  async #transition(runId: string, to: TaskStatus, patch: Parameters<RunStore['updateStatus']>[2] = {}): Promise<void> {
+    const run = await this.#store.get(runId)
+    if (!run) throw new Error(`run 不存在：${runId}`)
+    assertRunTransition(run.status, to)
+    await this.#store.updateStatus(runId, to, patch)
+  }
+
   async #run(state: RunState, input: string, task: RunTask): Promise<void> {
-    const emit = (envelope: SseEnvelope) => {
+    let failed = false
+
+    const emit = (envelope: SseEnvelope): void => {
       state.events.push(envelope)
+      state.eventWrites = state.eventWrites.then(() =>
+        this.#store.appendEvent({
+          runId: envelope.runId,
+          seq: envelope.seq,
+          type: envelope.type,
+          at: envelope.at,
+          payload: envelope.payload,
+        })
+      )
+
+      if (envelope.type === 'run.end') {
+        const status = (envelope.payload as { status?: unknown } | undefined)?.status
+        if (status === 'failed') failed = true
+      }
+
       for (const listener of state.listeners) listener(envelope)
     }
 
     try {
+      await this.#transition(state.id, 'Planning')
+      await this.#transition(state.id, 'Running', { startedAt: new Date().toISOString() })
       await task(input, emit)
     } catch (error) {
+      failed = true
       emit({
         v: 1,
         seq: state.events.length + 1,
@@ -92,11 +142,22 @@ export class RunHub {
         at: new Date().toISOString(),
         payload: { code: 'INTERNAL', message: error instanceof Error ? error.message : String(error), retryable: false },
       })
+      emit({ v: 1, seq: state.events.length + 1, runId: state.id, type: 'run.end', at: new Date().toISOString(), payload: { status: 'failed' } })
     } finally {
-      state.done = true
-      for (const listener of state.endListeners) listener()
-      state.listeners.clear()
-      state.endListeners.clear()
+      try {
+        await state.eventWrites
+        if (failed) {
+          await this.#transition(state.id, 'Failed', { endedAt: new Date().toISOString(), errorCode: 'INTERNAL' })
+        } else {
+          await this.#transition(state.id, 'Verifying')
+          await this.#transition(state.id, 'Completed', { endedAt: new Date().toISOString() })
+        }
+      } finally {
+        state.done = true
+        for (const listener of state.endListeners) listener()
+        state.listeners.clear()
+        state.endListeners.clear()
+      }
     }
   }
 }

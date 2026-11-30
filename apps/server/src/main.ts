@@ -1,4 +1,4 @@
-import { MemoryAuditSink, CapsetLoadError, createFetchTransport } from '@eosway/lodestar-runtime'
+import { CapsetLoadError, createFetchTransport } from '@eosway/lodestar-runtime'
 import { loadCapset } from '@eosway/lodestar-runtime/node'
 import { pino } from 'pino'
 
@@ -9,6 +9,8 @@ import { createDevIdentityResolver, createHeaderIdentityResolver } from './ident
 import { createModelService } from './model.js'
 import { RunHub } from './run-hub.js'
 import { loadSchemas } from './schemas.js'
+import { RunStoreAuditSink } from './store-audit.js'
+import { SqliteRunStore } from './store/index.js'
 
 const logger = pino({
   level: process.env.LOG_LEVEL ?? 'info',
@@ -19,6 +21,8 @@ const logger = pino({
 })
 
 const backendBaseUrl = required('BACKEND_BASE_URL')
+const databasePath = process.env.LODESTAR_DB_PATH ?? '.data/lodestar.db'
+const store = new SqliteRunStore(databasePath)
 
 const service = createModelService({
   baseUrl: required('MODEL_BASE_URL'),
@@ -63,14 +67,14 @@ const identity =
 const run = createAgentRunner({
   registry: capset.registry,
   createTransport: (identity) => createFetchTransport({ baseUrl: backendBaseUrl, token: () => identity.accessToken }),
-  audit: new MemoryAuditSink(),
+  audit: new RunStoreAuditSink(store),
   task: { status: 'Running', granularity: 'C2' },
   model: service.model,
   streamFn: service.streamFn,
   systemPrompt: '你是航标，一个受治理的业务执行助手。需要业务数据时必须调用工具，不要编造数字。',
 })
 
-const hub = new RunHub()
+const hub = new RunHub({ store })
 const port = Number(process.env.PORT ?? 8080)
 
 const app = createHttpServer({ hub, identity, createTask: run, logger })
@@ -81,6 +85,16 @@ app.log.info(
     identityMode,
     capset: `${capset.manifest.name}@${capset.manifest.version}`,
     tools: capset.registry.names().length,
+    databasePath,
   },
   'lodestar-server listening'
 )
+
+async function shutdown(signal: string): Promise<void> {
+  logger.info({ signal }, 'lodestar-server shutting down')
+  await app.close()
+  store.close()
+}
+
+process.once('SIGINT', () => void shutdown('SIGINT'))
+process.once('SIGTERM', () => void shutdown('SIGTERM'))

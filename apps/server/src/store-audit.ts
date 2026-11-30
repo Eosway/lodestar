@@ -1,0 +1,27 @@
+import type { AuditEvent, AuditSink } from '@eosway/lodestar-runtime'
+
+import type { RunStore } from './store/index.js'
+
+/** 把 runTool 的审计事件写入 RunStore 的工具调用表。 */
+export class RunStoreAuditSink implements AuditSink {
+  readonly #store: RunStore
+
+  constructor(store: RunStore) {
+    this.#store = store
+  }
+
+  async write(event: AuditEvent): Promise<void> {
+    if (!event.taskId) return
+
+    await this.#store.appendToolInvocation({
+      id: event.id,
+      runId: event.taskId,
+      tool: event.tool,
+      argsHash: event.inputHash,
+      ok: event.ok,
+      code: event.code,
+      elapsedMs: event.elapsedMs,
+      createdAt: event.at,
+    })
+  }
+}

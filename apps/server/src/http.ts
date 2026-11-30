@@ -44,7 +44,7 @@ export function createHttpServer(options: HttpOptions): FastifyInstance {
 
     const runId = randomUUID()
     const { actor } = identity
-    options.hub.start(runId, input, { id: actor.id, name: actor.name }, options.createTask(runId, identity))
+    await options.hub.start(runId, input, { id: actor.id, name: actor.name }, options.createTask(runId, identity))
     return reply.code(202).send({ runId })
   })
 
