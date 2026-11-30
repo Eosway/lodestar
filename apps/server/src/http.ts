@@ -3,6 +3,7 @@ import type { IncomingMessage } from 'node:http'
 
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyServerOptions } from 'fastify'
 import { SSE_HEARTBEAT, toSseFrame } from '@eosway/lodestar-runtime'
+import { TASK_STATUSES, type TaskStatus } from '@eosway/lodestar-spec'
 
 import { IdentityError, type IdentityResolver, type RequestIdentity } from './identity.js'
 import type { RunHub, RunTask } from './run-hub.js'
@@ -48,6 +49,42 @@ export function createHttpServer(options: HttpOptions): FastifyInstance {
     return reply.code(202).send({ runId })
   })
 
+  app.get('/runs', async (request, reply) => {
+    const identity = requireIdentity(options, request.raw, reply)
+    if (!identity) return
+
+    const query = request.query as { status?: string; limit?: string }
+    if (query.status !== undefined && !(TASK_STATUSES as readonly string[]).includes(query.status)) {
+      return reply.code(400).send({ error: 'invalid_status', message: 'status 不是合法任务状态' })
+    }
+
+    const limit = query.limit === undefined ? 50 : Number(query.limit)
+    if (!Number.isInteger(limit) || limit < 1 || limit > 200) {
+      return reply.code(400).send({ error: 'invalid_limit', message: 'limit 必须是 1-200 的整数' })
+    }
+
+    const items = await options.hub.store.list({
+      ownerId: identity.actor.id,
+      status: query.status as TaskStatus | undefined,
+      limit,
+    })
+    return { items }
+  })
+
+  app.get('/runs/:runId', async (request, reply) => {
+    const identity = requireIdentity(options, request.raw, reply)
+    if (!identity) return
+
+    const { runId } = request.params as { runId: string }
+    const run = await options.hub.store.get(runId)
+    if (!run || run.ownerId !== identity.actor.id) return reply.code(404).send({ error: 'run_not_found' })
+
+    return {
+      run,
+      invocations: await options.hub.store.toolInvocations(runId),
+    }
+  })
+
   app.get('/runs/:runId/events', async (request, reply) => {
     const identity = requireIdentity(options, request.raw, reply)
     if (!identity) return
@@ -88,7 +125,7 @@ export function createHttpServer(options: HttpOptions): FastifyInstance {
 
     heartbeat.timer = setInterval(() => reply.raw.write(SSE_HEARTBEAT), heartbeatMs)
     request.raw.on('close', () => {
-      if (heartbeat) clearInterval(heartbeat)
+      if (heartbeat.timer) clearInterval(heartbeat.timer)
       subscription.unsubscribe()
     })
   })

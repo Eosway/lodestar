@@ -118,6 +118,57 @@ describe('POST /runs', () => {
   })
 })
 
+describe('GET /runs', () => {
+  it('只返回当前用户的 run，并支持状态过滤', async () => {
+    const base = await startServer()
+    const aliceRun = await createRun(base, alice)
+    const bobRun = await createRun(base, bob)
+    await new Promise((resolve) => setTimeout(resolve, 20))
+
+    const response = await fetch(`${base}/runs?limit=10`, { headers: alice })
+    expect(response.status).toBe(200)
+    const body = (await response.json()) as { items: Array<{ id: string }> }
+    const ids = body.items.map((item) => item.id)
+    expect(ids).toContain(aliceRun)
+    expect(ids).not.toContain(bobRun)
+
+    const completed = await fetch(`${base}/runs?status=Completed`, { headers: alice })
+    expect(((await completed.json()) as { items: unknown[] }).items).toHaveLength(1)
+
+    const failed = await fetch(`${base}/runs?status=Failed`, { headers: alice })
+    expect(((await failed.json()) as { items: unknown[] }).items).toHaveLength(0)
+  })
+
+  it('拒绝非法 status 与 limit', async () => {
+    const base = await startServer()
+
+    expect((await fetch(`${base}/runs?status=Nope`, { headers: alice })).status).toBe(400)
+    expect((await fetch(`${base}/runs?limit=0`, { headers: alice })).status).toBe(400)
+  })
+})
+
+describe('GET /runs/:id', () => {
+  it('返回 owner 的 run 与工具调用摘要', async () => {
+    const base = await startServer()
+    const runId = await createRun(base, alice)
+    await new Promise((resolve) => setTimeout(resolve, 20))
+
+    const response = await fetch(`${base}/runs/${runId}`, { headers: alice })
+    expect(response.status).toBe(200)
+    const body = (await response.json()) as { run: { id: string; status: string; ownerId: string }; invocations: unknown[] }
+    expect(body.run).toMatchObject({ id: runId, status: 'Completed', ownerId: 'u1' })
+    expect(body.invocations).toEqual([])
+  })
+
+  it('其他用户读取 run 返回 404', async () => {
+    const base = await startServer()
+    const runId = await createRun(base, alice)
+
+    const response = await fetch(`${base}/runs/${runId}`, { headers: bob })
+    expect(response.status).toBe(404)
+  })
+})
+
 describe('GET /runs/:id/events', () => {
   it('补发已完成 run 的全部事件', async () => {
     const base = await startServer()
