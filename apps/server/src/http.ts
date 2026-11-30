@@ -1,13 +1,15 @@
 import { randomUUID } from 'node:crypto'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 
-import { SSE_HEARTBEAT, toSseFrame } from '@eosway/lodestar-runtime'
+import { SSE_HEARTBEAT, toSseFrame, type Actor } from '@eosway/lodestar-runtime'
 
+import { IdentityError, type IdentityResolver } from './identity.js'
 import type { RunHub, RunTask } from './run-hub.js'
 
 export interface HttpOptions {
   readonly hub: RunHub
-  readonly createTask: (runId: string) => RunTask
+  readonly identity: IdentityResolver
+  readonly createTask: (runId: string, actor: Actor) => RunTask
   readonly heartbeatMs?: number
 }
 
@@ -28,6 +30,21 @@ function sendJson(response: ServerResponse, status: number, body: unknown): void
   response.end(JSON.stringify(body))
 }
 
+function requireIdentity(options: HttpOptions, request: IncomingMessage, response: ServerResponse): Actor | undefined {
+  try {
+    return options.identity.resolve(request)
+  } catch (error) {
+    if (!(error instanceof IdentityError)) throw error
+
+    response.writeHead(401, {
+      'content-type': 'application/json; charset=utf-8',
+      'www-authenticate': 'Lodestar',
+    })
+    response.end(JSON.stringify({ error: error.code, message: error.message }))
+    return undefined
+  }
+}
+
 export function createHttpServer(options: HttpOptions): Server {
   const heartbeatMs = options.heartbeatMs ?? 15000
 
@@ -35,6 +52,9 @@ export function createHttpServer(options: HttpOptions): Server {
     const url = new URL(request.url ?? '/', 'http://127.0.0.1')
 
     if (request.method === 'POST' && url.pathname === '/runs') {
+      const actor = requireIdentity(options, request, response)
+      if (!actor) return
+
       const body = await readJson(request)
       const input = (body as { input?: unknown } | undefined)?.input
 
@@ -44,16 +64,20 @@ export function createHttpServer(options: HttpOptions): Server {
       }
 
       const runId = randomUUID()
-      options.hub.start(runId, input, options.createTask(runId))
+      options.hub.start(runId, input, { id: actor.id, name: actor.name }, options.createTask(runId, actor))
       sendJson(response, 202, { runId })
       return
     }
 
     const match = /^\/runs\/([^/]+)\/events$/.exec(url.pathname)
     if (request.method === 'GET' && match) {
+      const actor = requireIdentity(options, request, response)
+      if (!actor) return
+
       const runId = decodeURIComponent(match[1])
       const subscription = options.hub.subscribe(
         runId,
+        actor.id,
         (envelope) => response.write(toSseFrame(envelope)),
         () => {
           clearInterval(heartbeat)

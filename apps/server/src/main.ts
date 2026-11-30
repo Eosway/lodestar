@@ -3,6 +3,7 @@ import { MemoryAuditSink, CapsetLoadError, createFetchTransport, loadCapset } fr
 import { createAgentRunner } from './agent-runner.js'
 import { optionalNumber, required } from './env.js'
 import { createHttpServer } from './http.js'
+import { createDevIdentityResolver, createHeaderIdentityResolver } from './identity.js'
 import { createModelService } from './model.js'
 import { RunHub } from './run-hub.js'
 import { loadSchemas } from './schemas.js'
@@ -28,13 +29,29 @@ for (const diagnostic of capset.diagnostics) {
   console.warn(`[capset] ${diagnostic.kind}: ${diagnostic.tool}（${diagnostic.reason}）`)
 }
 
-const permissions = (process.env.ACTOR_PERMISSIONS ?? 'alarm:read').split(',').map((item) => item.trim())
+const identityMode = process.env.IDENTITY_MODE ?? 'header'
+if (identityMode !== 'header' && identityMode !== 'dev') {
+  console.error(`IDENTITY_MODE 只能是 header 或 dev：${identityMode}`)
+  process.exit(1)
+}
+if (identityMode === 'dev' && process.env.NODE_ENV === 'production') {
+  console.error('生产环境禁止使用 IDENTITY_MODE=dev')
+  process.exit(1)
+}
+
+const identity =
+  identityMode === 'dev'
+    ? createDevIdentityResolver({
+        id: process.env.ACTOR_ID ?? 'dev-user',
+        name: process.env.ACTOR_NAME,
+        permissions: (process.env.ACTOR_PERMISSIONS ?? 'alarm:read').split(',').map((item) => item.trim()),
+      })
+    : createHeaderIdentityResolver()
 
 const run = createAgentRunner({
   registry: capset.registry,
   transport: createFetchTransport({ baseUrl: required('BACKEND_BASE_URL'), token: () => process.env.BACKEND_TOKEN }),
   audit: new MemoryAuditSink(),
-  actor: { id: process.env.ACTOR_ID ?? 'dev-user', permissions },
   task: { status: 'Running', granularity: 'C2' },
   model: service.model,
   streamFn: service.streamFn,
@@ -44,7 +61,8 @@ const run = createAgentRunner({
 const hub = new RunHub()
 const port = Number(process.env.PORT ?? 8080)
 
-createHttpServer({ hub, createTask: run }).listen(port, () => {
+createHttpServer({ hub, identity, createTask: run }).listen(port, () => {
   console.log(`lodestar-server listening on http://127.0.0.1:${port}`)
+  console.log(`identity: ${identityMode}`)
   console.log(`capset: ${capset.manifest.name}@${capset.manifest.version}，已注册 ${capset.registry.names().length} 个工具`)
 })

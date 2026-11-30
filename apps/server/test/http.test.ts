@@ -5,18 +5,30 @@ import type { SseEnvelope } from '@eosway/lodestar-spec'
 import { afterEach, describe, expect, it } from 'vitest'
 
 import { createHttpServer } from '../src/http.js'
+import { createHeaderIdentityResolver } from '../src/identity.js'
 import { RunHub } from '../src/run-hub.js'
 
 const servers: Array<{ close: () => void }> = []
+
+const alice = {
+  'x-lodestar-user': 'v1;id=u1;u=alice',
+  'x-lodestar-permissions': 'alarm:read',
+}
+
+const bob = {
+  'x-lodestar-user': 'v1;id=u2;u=bob',
+  'x-lodestar-permissions': 'alarm:read',
+}
 
 async function startServer(): Promise<string> {
   const hub = new RunHub()
   const server = createHttpServer({
     hub,
+    identity: createHeaderIdentityResolver(),
     heartbeatMs: 60000,
-    createTask: () => async (_input, emit) => {
+    createTask: (_runId, actor) => async (_input, emit) => {
       const base = { v: 1 as const, runId: 'r', at: new Date().toISOString() }
-      emit({ ...base, seq: 1, type: 'run.start', payload: {} } as SseEnvelope)
+      emit({ ...base, seq: 1, type: 'run.start', payload: { actor: { id: actor.id, name: actor.name } } } as SseEnvelope)
       emit({ ...base, seq: 2, type: 'message.delta', payload: { text: '你好' } } as SseEnvelope)
       emit({ ...base, seq: 3, type: 'run.end', payload: { status: 'completed' } } as SseEnvelope)
     },
@@ -36,6 +48,16 @@ function parseFrames(text: string): SseEnvelope[] {
     .map((chunk) => JSON.parse(chunk.slice('data: '.length)) as SseEnvelope)
 }
 
+async function createRun(base: string, headers: Record<string, string> = alice): Promise<string> {
+  const response = await fetch(`${base}/runs`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', ...headers },
+    body: JSON.stringify({ input: '你好' }),
+  })
+  const body = (await response.json()) as { runId: string }
+  return body.runId
+}
+
 afterEach(() => {
   for (const server of servers.splice(0)) server.close()
 })
@@ -45,7 +67,7 @@ describe('POST /runs', () => {
     const base = await startServer()
     const response = await fetch(`${base}/runs`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', ...alice },
       body: JSON.stringify({ input: '查一下一号泵站今天的报警' }),
     })
 
@@ -55,11 +77,22 @@ describe('POST /runs', () => {
     expect(body.runId.length).toBeGreaterThan(0)
   })
 
-  it('拒绝空输入', async () => {
+  it('缺少身份头返回 401', async () => {
     const base = await startServer()
     const response = await fetch(`${base}/runs`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ input: '你好' }),
+    })
+
+    expect(response.status).toBe(401)
+  })
+
+  it('拒绝空输入', async () => {
+    const base = await startServer()
+    const response = await fetch(`${base}/runs`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...alice },
       body: JSON.stringify({ input: '   ' }),
     })
 
@@ -70,17 +103,12 @@ describe('POST /runs', () => {
 describe('GET /runs/:id/events', () => {
   it('补发已完成 run 的全部事件', async () => {
     const base = await startServer()
-    const created = await fetch(`${base}/runs`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ input: '你好' }),
-    })
-    const { runId } = (await created.json()) as { runId: string }
+    const runId = await createRun(base)
 
     // 等 run 跑完，验证补发路径
     await new Promise((resolve) => setTimeout(resolve, 20))
 
-    const events = await fetch(`${base}/runs/${runId}/events`)
+    const events = await fetch(`${base}/runs/${runId}/events`, { headers: alice })
     expect(events.headers.get('content-type')).toContain('text/event-stream')
 
     const reader = events.body!.getReader()
@@ -95,12 +123,27 @@ describe('GET /runs/:id/events', () => {
 
     const envelopes = parseFrames(text)
     expect(envelopes.map((item) => item.type)).toEqual(['run.start', 'message.delta', 'run.end'])
+    expect(envelopes[0].payload).toEqual({ actor: { id: 'u1', name: 'alice' } })
     expect(envelopes[1].payload).toEqual({ text: '你好' })
+  })
+
+  it('其他用户不能订阅该 run', async () => {
+    const base = await startServer()
+    const runId = await createRun(base, alice)
+
+    const response = await fetch(`${base}/runs/${runId}/events`, { headers: bob })
+    expect(response.status).toBe(404)
   })
 
   it('未知 run 返回 404', async () => {
     const base = await startServer()
-    const response = await fetch(`${base}/runs/not-exist/events`)
+    const response = await fetch(`${base}/runs/not-exist/events`, { headers: alice })
     expect(response.status).toBe(404)
+  })
+
+  it('缺少身份头返回 401', async () => {
+    const base = await startServer()
+    const response = await fetch(`${base}/runs/not-exist/events`)
+    expect(response.status).toBe(401)
   })
 })

@@ -10,7 +10,6 @@ export interface AgentRunnerOptions {
   readonly registry: ToolRegistry
   readonly transport: Transport
   readonly audit: AuditSink
-  readonly actor: Actor & { readonly token?: string }
   readonly task: Omit<RuntimeTask, 'id'>
   readonly model: Model<Api>
   readonly streamFn: StreamFn
@@ -23,15 +22,15 @@ export interface AgentRunnerOptions {
  *
  * run 边界在这里定义，所以不交给 pi 的 agent_start / agent_end。
  */
-export function createAgentRunner(options: AgentRunnerOptions): (runId: string) => RunTask {
-  return (runId) => async (input: string, emit: (envelope: SseEnvelope) => void) => {
+export function createAgentRunner(options: AgentRunnerOptions): (runId: string, actor: Actor) => RunTask {
+  return (runId, actor) => async (input: string, emit: (envelope: SseEnvelope) => void) => {
     const translator = new EventTranslator({ runId, taskId: runId, registry: options.registry })
 
     const ctx: RuntimeContext = {
       registry: options.registry,
       transport: options.transport,
       audit: options.audit,
-      actor: options.actor,
+      actor,
       task: { id: runId, status: options.task.status, granularity: options.task.granularity },
     }
 
@@ -40,7 +39,7 @@ export function createAgentRunner(options: AgentRunnerOptions): (runId: string) 
       for (const envelope of translator.translate(event)) emit(envelope)
     })
 
-    emit(translator.emit('run.start', { conversationId: runId }))
+    emit(translator.emit('run.start', { conversationId: runId, actor: { id: actor.id, name: actor.name } }))
 
     try {
       await agent.prompt(input)

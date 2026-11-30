@@ -5,6 +5,7 @@ export interface AuditEvent {
   readonly id: string
   readonly at: string
   readonly actorId: string
+  readonly actorName?: string
   readonly taskId?: string
   readonly tool: string
   readonly riskLevel: RiskLevel

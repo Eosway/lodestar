@@ -121,7 +121,7 @@ function buildContext(audit: MemoryAuditSink): RuntimeContext {
     registry: buildRegistry(),
     transport,
     audit,
-    actor: { id: 'u1', permissions: ['alarm:read', 'alarm:close', 'alarm:dispatch'], token: 'tk-1' },
+    actor: { id: 'u1', name: '张三', permissions: ['alarm:read', 'alarm:close', 'alarm:dispatch'], token: 'tk-1' },
     task: { id: 'task-1', status: 'Running', granularity: 'C3' },
     now: () => 1000,
   }
@@ -140,6 +140,7 @@ describe('runTool', () => {
     expect(result.ok).toBe(true)
     expect(audit.all()).toHaveLength(1)
     expect(audit.all()[0].ok).toBe(true)
+    expect(audit.all()[0].actorName).toBe('张三')
   })
 
   it('工具不存在时返回 NOT_FOUND 并留痕', async () => {

@@ -2,8 +2,14 @@ import type { SseEnvelope } from '@eosway/lodestar-spec'
 
 export type RunTask = (input: string, emit: (envelope: SseEnvelope) => void) => Promise<void>
 
+export interface RunOwner {
+  readonly id: string
+  readonly name?: string
+}
+
 interface RunState {
   readonly id: string
+  readonly owner: RunOwner
   readonly events: SseEnvelope[]
   readonly listeners: Set<(event: SseEnvelope) => void>
   readonly endListeners: Set<() => void>
@@ -28,11 +34,12 @@ export class RunHub {
     return this.#runs.has(runId)
   }
 
-  start(runId: string, input: string, task: RunTask): boolean {
+  start(runId: string, input: string, owner: RunOwner, task: RunTask): boolean {
     if (this.#runs.has(runId)) return false
 
     const state: RunState = {
       id: runId,
+      owner,
       events: [],
       listeners: new Set(),
       endListeners: new Set(),
@@ -44,9 +51,9 @@ export class RunHub {
     return true
   }
 
-  subscribe(runId: string, onEvent: (event: SseEnvelope) => void, onEnd: () => void): RunSubscription | undefined {
+  subscribe(runId: string, viewerId: string, onEvent: (event: SseEnvelope) => void, onEnd: () => void): RunSubscription | undefined {
     const state = this.#runs.get(runId)
-    if (!state) return undefined
+    if (!state || state.owner.id !== viewerId) return undefined
 
     const replay = [...state.events]
 

@@ -5,6 +5,8 @@ import { deny, type Decision } from './decision.js'
 /** 调用主体：始终是真实用户，不是 Agent 自己的服务身份。 */
 export interface Actor {
   readonly id: string
+  /** 展示名，仅用于审计与界面，不参与授权。 */
+  readonly name?: string
   readonly permissions: readonly string[]
   /** 是否已获得 R4 强授权 */
   readonly allowR4?: boolean

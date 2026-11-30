@@ -59,3 +59,34 @@ bindings/*.json
 ```
 
 `capset.json` 的 `capabilities` 是唯一暴露清单：未声明的工具、声明支持但没有工具、缺少同名绑定都会让启动直接失败，并打印文件名与 JSON 路径。
+
+## 身份头
+
+默认 `IDENTITY_MODE=header`。调用 `POST /runs` 和 `GET /runs/:id/events` 都必须携带同一组身份头：
+
+```http
+X-Lodestar-User: v1;id=10086;u=zhangsan
+X-Lodestar-Permissions: alarm:read,alarm:rule:write
+```
+
+规则：
+
+- `v1` 必须在第一位；
+- `id` 是稳定用户标识，用于 run 归属与审计；
+- `u` 是可读用户名，只用于展示，不参与授权；
+- `id`、`u` 的值使用 URL 编码的 UTF-8；
+- `X-Lodestar-Permissions` 是逗号分隔的权限字符串，缺失表示无权限；
+- 其他用户订阅同一个 run 返回 `404`。
+
+本地没有可信网关注入身份时，可显式启用开发身份：
+
+```powershell
+$env:IDENTITY_MODE="dev"
+$env:ACTOR_ID="dev-user"
+$env:ACTOR_NAME="开发用户"
+$env:ACTOR_PERMISSIONS="alarm:read"
+```
+
+生产环境禁止 `IDENTITY_MODE=dev`。这组 Header 不是认证机制，只适用于 Lodestar 位于可信网关之后、且不直接暴露公网的部署形态。
+
+浏览器原生 `EventSource` 不能设置自定义 Header，前端订阅事件时应使用 `fetch` 流式读取。
