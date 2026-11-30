@@ -1,0 +1,57 @@
+import type { ErrorCode, SseEnvelope, TaskStatus } from '@eosway/lodestar-spec'
+
+export interface RunSummary {
+  readonly id: string
+  readonly ownerId: string
+  readonly ownerName?: string
+  readonly status: TaskStatus
+  readonly input: string
+  readonly createdAt: string
+  readonly startedAt?: string
+  readonly endedAt?: string
+  readonly errorCode?: ErrorCode
+}
+
+export interface ToolInvocationSummary {
+  readonly id: string
+  readonly runId: string
+  readonly tool: string
+  readonly argsHash: string
+  readonly ok: boolean
+  readonly code?: ErrorCode
+  readonly elapsedMs: number
+  readonly createdAt: string
+}
+
+export interface RunDetail {
+  readonly run: RunSummary
+  readonly invocations: readonly ToolInvocationSummary[]
+}
+
+export interface RunListFilter {
+  readonly status?: TaskStatus
+  readonly limit?: number
+}
+
+export interface RunListResponse {
+  readonly items: readonly RunSummary[]
+}
+
+export interface CreateRunResponse {
+  readonly runId: string
+}
+
+export type HeaderProvider = () => HeadersInit | Promise<HeadersInit>
+
+export interface LodestarClientOptions {
+  readonly baseUrl: string
+  readonly headers?: HeaderProvider
+  readonly fetch?: typeof fetch
+}
+
+export interface SubscribeEventsOptions {
+  readonly signal?: AbortSignal
+  readonly lastEventId?: string | number
+  readonly onEvent: (event: SseEnvelope) => void
+  readonly onEnd?: () => void
+}
