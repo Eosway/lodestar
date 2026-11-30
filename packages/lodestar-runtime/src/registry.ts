@@ -29,7 +29,11 @@ export class ToolRegistry {
     return [...this.#tools.keys()]
   }
 
+  values(): RegisteredTool[] {
+    return [...this.#tools.values()]
+  }
+
   manifests(): ToolManifest[] {
-    return [...this.#tools.values()].map((tool) => tool.manifest)
+    return this.values().map((tool) => tool.manifest)
   }
 }
