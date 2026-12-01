@@ -99,6 +99,7 @@ function buildRegistry(): ToolRegistry {
 let closedStatus = 'closed'
 let closeStatus = 200
 let listStatus = 200
+let listEmpty = false
 let calls: TransportRequest[] = []
 
 const transport: Transport = {
@@ -108,7 +109,8 @@ const transport: Transport = {
       return { status: closeStatus, data: { code: 0, data: { ids: ['A001', 'A002'] } } }
     }
     if (request.path === '/api/alert/data/list') {
-      return { status: listStatus, data: { code: 0, data: { items: [{ status: closedStatus }, { status: closedStatus }] } } }
+      const items = listEmpty ? [] : [{ status: closedStatus }, { status: closedStatus }]
+      return { status: listStatus, data: { code: 0, data: { items } } }
     }
     if (request.path === '/api/alert/dispatch') {
       return { status: 200, data: { code: 500, msg: 'dispatch failed' } }
@@ -132,6 +134,7 @@ beforeEach(() => {
   closedStatus = 'closed'
   closeStatus = 200
   listStatus = 200
+  listEmpty = false
   calls = []
 })
 
@@ -163,6 +166,25 @@ describe('runTool', () => {
 
     expect(result.ok).toBe(false)
     if (!result.ok) expect(result.code).toBe('PERMISSION_DENIED')
+  })
+
+  it('空权限时拒绝所有工具且不发起出站请求', async () => {
+    const audit = new MemoryAuditSink()
+    const context = { ...buildContext(audit), actor: { id: 'u3', permissions: [] } }
+    const result = await runTool(context, { tool: 'alarm.query', args: { alarmIds: [] } })
+
+    expect(result.ok).toBe(false)
+    if (!result.ok) expect(result.code).toBe('PERMISSION_DENIED')
+    expect(calls).toHaveLength(0)
+  })
+
+  it('空结果仍视为成功', async () => {
+    listEmpty = true
+    const audit = new MemoryAuditSink()
+    const result = await runTool(buildContext(audit), { tool: 'alarm.query', args: { alarmIds: [] } })
+
+    expect(result.ok).toBe(true)
+    expect(audit.all()[0].ok).toBe(true)
   })
 
   it('上游 401 归类为 UPSTREAM_UNAUTHORIZED', async () => {
