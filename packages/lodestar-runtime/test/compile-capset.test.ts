@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { CapsetLoadError, compileCapset, type CapsetFiles } from '../src/index.js'
+import { CapsetLoadError, compileCapset, compileIndex, type CapsetFiles, type CompiledLeaf } from '../src/index.js'
 import { schemas } from './support/schemas.js'
 
 const queryTool = {
@@ -157,5 +157,113 @@ describe('compileCapset', () => {
     const bad = { name: 'x', version: '1.0.0', requiresKernel: '^1.0.0' }
 
     expect(() => compileCapset(files({ manifest: bad }), schemas)).toThrow(CapsetLoadError)
+  })
+})
+
+const pumpTool = { ...queryTool, name: 'pump.query', domain: 'pump', permissions: ['pump:read'] }
+const pumpBinding = { tool: 'pump.query', request: { type: 'http', method: 'GET', path: '/api/pump/list' } }
+const pumpManifest = { name: 'water-pump', version: '0.2.0', requiresKernel: '>=0.0.0', capabilities: { supported: ['pump.query'] } }
+
+const indexFiles = (members: readonly unknown[], patch: Partial<CapsetFiles> = {}): CapsetFiles => ({
+  manifest: { name: 'water', version: '1.0.0', requiresKernel: '>=0.0.0', members },
+  tools: {},
+  bindings: {},
+  ...patch,
+})
+
+function memberOf(alarm: CompiledLeaf, pump: CompiledLeaf) {
+  return [
+    { dir: 'alarm', compiled: alarm },
+    { dir: 'pump', compiled: pump },
+  ]
+}
+
+describe('compileIndex', () => {
+  const alarm = () => compileCapset(files(), schemas)
+  const pump = () => compileCapset({ manifest: pumpManifest, tools: { 'pump.query.json': pumpTool }, bindings: { 'pump.query.json': pumpBinding } }, schemas)
+
+  it('合并成员后是扁平注册表，并记录来源', () => {
+    const index = compileIndex(indexFiles([{ dir: 'alarm' }, { dir: 'pump' }]), memberOf(alarm(), pump()), schemas)
+
+    expect(index.kind).toBe('index')
+    expect(index.registry.names()).toEqual(['alarm.query', 'pump.query'])
+    expect(index.members.map((member) => [member.dir, member.manifest.name, member.toolCount])).toEqual([
+      ['alarm', 'water-alarm', 1],
+      ['pump', 'water-pump', 1],
+    ])
+
+    const provenance = index.registry.get('pump.query')?.provenance
+    expect(provenance).toEqual({ capset: 'water-pump', version: '0.2.0', dir: 'pump' })
+  })
+
+  it('成员之间工具重名时报错并指出双方成员', () => {
+    const duplicated = compileCapset(
+      {
+        manifest: { ...pumpManifest, capabilities: { supported: ['alarm.query'] }, name: 'water-other' },
+        tools: { 'alarm.query.json': queryTool },
+        bindings: { 'alarm.query.json': queryBinding },
+      },
+      schemas
+    )
+
+    try {
+      compileIndex(
+        indexFiles([{ dir: 'alarm' }, { dir: 'other' }]),
+        [
+          { dir: 'alarm', compiled: alarm() },
+          { dir: 'other', compiled: duplicated },
+        ],
+        schemas
+      )
+      throw new Error('预期失败')
+    } catch (error) {
+      const issues = (error as CapsetLoadError).issues
+      expect(issues).toHaveLength(1)
+      expect(issues[0]).toEqual(expect.objectContaining({ source: 'other' }))
+      expect(issues[0].message).toContain('alarm 与 other')
+    }
+  })
+
+  it('成员包名重复时报错', () => {
+    const twin = compileCapset(
+      {
+        manifest: { ...manifest, name: 'water-alarm', capabilities: { supported: ['alarm.query'] } },
+        tools: { 'alarm.query.json': queryTool },
+        bindings: { 'alarm.query.json': queryBinding },
+      },
+      schemas
+    )
+
+    expect(() =>
+      compileIndex(
+        indexFiles([{ dir: 'alarm' }, { dir: 'twin' }]),
+        [
+          { dir: 'alarm', compiled: alarm() },
+          { dir: 'twin', compiled: twin },
+        ],
+        schemas
+      )
+    ).toThrow(CapsetLoadError)
+  })
+
+  it('装配清单目录不允许带 tools/', () => {
+    expect(() => compileIndex(indexFiles([{ dir: 'alarm' }], { tools: { 'x.json': queryTool } }), [{ dir: 'alarm', compiled: alarm() }], schemas)).toThrow(
+      CapsetLoadError
+    )
+  })
+
+  it('optional 成员缺失降级为诊断，不阻断', () => {
+    const index = compileIndex(indexFiles([{ dir: 'alarm' }, { dir: 'pump', optional: true }]), [{ dir: 'alarm', compiled: alarm() }], schemas, [
+      { dir: 'pump', reason: '读取失败：ENOENT' },
+    ])
+
+    expect(index.registry.names()).toEqual(['alarm.query'])
+    expect(index.diagnostics).toEqual([{ kind: 'member-missing', source: 'pump', reason: '读取失败：ENOENT' }])
+  })
+
+  it('成员不能再次声明 members', () => {
+    const nested = { ...manifest, members: [{ dir: 'alarm' }] }
+
+    expect(() => compileCapset(files({ manifest: nested }), schemas)).toThrow(CapsetLoadError)
   })
 })

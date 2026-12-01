@@ -1,5 +1,5 @@
 import Ajv2020 from 'ajv/dist/2020.js'
-import type { Binding, CapsetManifest, ToolManifest } from '@eosway/lodestar-capset'
+import { isIndexManifest, type AssetManifest, type Binding, type CapsetManifest, type IndexManifest, type ToolManifest } from '@eosway/lodestar-capset'
 import { isWriteKind } from '@eosway/lodestar-spec'
 
 import { ToolRegistry } from '../registry.js'
@@ -19,6 +19,8 @@ export interface CapsetFiles {
 }
 
 export interface CapsetIssue {
+  /** 出错成员目录；根清单自身的问题不设置。 */
+  readonly source?: string
   readonly file: string
   readonly path: string
   readonly message: string
@@ -35,15 +37,47 @@ export class CapsetLoadError extends Error {
 }
 
 export interface CapsetDiagnostic {
-  readonly kind: 'degraded' | 'missing'
-  readonly tool: string
+  readonly kind: 'degraded' | 'missing' | 'member-missing'
+  readonly source?: string
+  readonly tool?: string
   readonly reason: string
 }
 
-export interface CompiledCapset {
-  readonly manifest: CapsetManifest
+export interface CompiledMember {
+  readonly dir: string
+  readonly manifest: AssetManifest
+  readonly toolCount: number
+}
+
+/** 单包编译产物。 */
+export interface CompiledLeaf {
+  readonly kind: 'leaf'
+  readonly manifest: AssetManifest
   readonly registry: ToolRegistry
   readonly diagnostics: readonly CapsetDiagnostic[]
+}
+
+/** 组合编译产物：成员已展开成扁平注册表。 */
+export interface CompiledIndex {
+  readonly kind: 'index'
+  readonly manifest: IndexManifest
+  readonly registry: ToolRegistry
+  readonly diagnostics: readonly CapsetDiagnostic[]
+  readonly members: readonly CompiledMember[]
+}
+
+export type CompiledCapset = CompiledLeaf | CompiledIndex
+
+/** 已成功读取的成员。 */
+export interface MemberCompileInput {
+  readonly dir: string
+  readonly compiled: CompiledLeaf
+}
+
+/** 读取失败的成员：optional 成员缺失走这里，降级为诊断。 */
+export interface MissingMember {
+  readonly dir: string
+  readonly reason: string
 }
 
 interface JsonError {
@@ -51,8 +85,29 @@ interface JsonError {
   readonly message?: string
 }
 
-function issuesOf(validate: { errors?: JsonError[] | null }, file: string): CapsetIssue[] {
-  return (validate.errors ?? []).map((error) => ({
+interface Validators {
+  readonly capset: (value: unknown) => boolean
+  readonly tool: (value: unknown) => boolean
+  readonly binding: (value: unknown) => boolean
+  readonly errorsOf: (kind: 'capset' | 'tool' | 'binding') => readonly JsonError[] | null | undefined
+}
+
+function createValidators(schemas: SchemaSet): Validators {
+  const ajv = new Ajv2020({ allErrors: true, strict: false })
+  const capset = ajv.compile(schemas.capset)
+  const tool = ajv.compile(schemas.tool)
+  const binding = ajv.compile(schemas.binding)
+
+  return {
+    capset: (value) => capset(value),
+    tool: (value) => tool(value),
+    binding: (value) => binding(value),
+    errorsOf: (kind) => (kind === 'capset' ? capset.errors : kind === 'tool' ? tool.errors : binding.errors),
+  }
+}
+
+function issuesOf(validators: Validators, kind: 'capset' | 'tool' | 'binding', file: string): CapsetIssue[] {
+  return (validators.errorsOf(kind) ?? []).map((error) => ({
     file,
     path: error.instancePath && error.instancePath.length > 0 ? error.instancePath : '/',
     message: error.message ?? 'invalid',
@@ -60,27 +115,39 @@ function issuesOf(validate: { errors?: JsonError[] | null }, file: string): Caps
 }
 
 /**
- * 校验并编译一个包。
+ * 只校验清单形态，不编译。
+ *
+ * 加载器在读取成员目录前必须先走这一步，确保 `members[].dir` 已通过目录名约束。
+ */
+export function validateManifest(value: unknown, schemas: SchemaSet): CapsetManifest {
+  const validators = createValidators(schemas)
+
+  if (!validators.capset(value)) throw new CapsetLoadError(issuesOf(validators, 'capset', 'capset.json'))
+  return value as CapsetManifest
+}
+
+/**
+ * 校验并编译一个资产清单。
  *
  * 顺序固定：manifest → tools → bindings → 交叉校验 → 按 capabilities 过滤。
  * 任何一步有问题都抛 `CapsetLoadError`，不返回半成品。
  */
-export function compileCapset(files: CapsetFiles, schemas: SchemaSet): CompiledCapset {
-  const ajv = new Ajv2020({ allErrors: true, strict: false })
-  const validateCapset = ajv.compile(schemas.capset)
-  const validateTool = ajv.compile(schemas.tool)
-  const validateBinding = ajv.compile(schemas.binding)
-
+export function compileCapset(files: CapsetFiles, schemas: SchemaSet): CompiledLeaf {
+  const validators = createValidators(schemas)
   const issues: CapsetIssue[] = []
   const diagnostics: CapsetDiagnostic[] = []
 
-  if (!validateCapset(files.manifest)) {
-    issues.push(...issuesOf(validateCapset, 'capset.json'))
+  if (!validators.capset(files.manifest)) {
+    issues.push(...issuesOf(validators, 'capset', 'capset.json'))
   }
 
   if (issues.length > 0) throw new CapsetLoadError(issues)
 
-  const manifest = files.manifest as CapsetManifest
+  if (isIndexManifest(files.manifest)) {
+    throw new CapsetLoadError([{ file: 'capset.json', path: '/members', message: '装配清单不能作为资产编译，成员目录不允许声明 members' }])
+  }
+
+  const manifest = files.manifest as AssetManifest
   const missing = new Set((manifest.capabilities.missing ?? []).map((entry) => entry.tool))
 
   for (const entry of manifest.capabilities.degraded ?? []) {
@@ -90,8 +157,8 @@ export function compileCapset(files: CapsetFiles, schemas: SchemaSet): CompiledC
   const tools = new Map<string, ToolManifest>()
   const toolFiles = new Map<string, string>()
   for (const [file, raw] of Object.entries(files.tools)) {
-    if (!validateTool(raw)) {
-      issues.push(...issuesOf(validateTool, `tools/${file}`))
+    if (!validators.tool(raw)) {
+      issues.push(...issuesOf(validators, 'tool', `tools/${file}`))
       continue
     }
 
@@ -113,8 +180,8 @@ export function compileCapset(files: CapsetFiles, schemas: SchemaSet): CompiledC
   const bindings = new Map<string, Binding>()
   const bindingFiles = new Map<string, string>()
   for (const [file, raw] of Object.entries(files.bindings)) {
-    if (!validateBinding(raw)) {
-      issues.push(...issuesOf(validateBinding, `bindings/${file}`))
+    if (!validators.binding(raw)) {
+      issues.push(...issuesOf(validators, 'binding', `bindings/${file}`))
       continue
     }
     const tool = (raw as Binding).tool
@@ -199,5 +266,113 @@ export function compileCapset(files: CapsetFiles, schemas: SchemaSet): CompiledC
   const registry = new ToolRegistry()
   for (const [name, tool] of tools) registry.register({ manifest: tool, binding: bindings.get(name)! })
 
-  return { manifest, registry, diagnostics }
+  return { kind: 'leaf', manifest, registry, diagnostics }
+}
+
+/**
+ * 校验并编译一份装配清单。
+ *
+ * 成员已在加载阶段展开成 `CompiledLeaf`；这里只做合并与冲突检测，
+ * 产物是扁平注册表，运行期不感知成员层级。
+ */
+export function compileIndex(
+  files: CapsetFiles,
+  members: readonly MemberCompileInput[],
+  schemas: SchemaSet,
+  missingMembers: readonly MissingMember[] = []
+): CompiledIndex {
+  const validators = createValidators(schemas)
+  const issues: CapsetIssue[] = []
+
+  if (!validators.capset(files.manifest)) {
+    issues.push(...issuesOf(validators, 'capset', 'capset.json'))
+  }
+  if (issues.length > 0) throw new CapsetLoadError(issues)
+
+  if (!isIndexManifest(files.manifest)) {
+    throw new CapsetLoadError([{ file: 'capset.json', path: '/members', message: '装配清单必须声明 members' }])
+  }
+  const manifest = files.manifest
+
+  if (Object.keys(files.tools).length > 0) {
+    issues.push({ file: 'capset.json', path: '/', message: '装配清单目录不允许包含 tools/' })
+  }
+  if (Object.keys(files.bindings).length > 0) {
+    issues.push({ file: 'capset.json', path: '/', message: '装配清单目录不允许包含 bindings/' })
+  }
+
+  const byDir = new Map<string, CompiledLeaf>()
+  for (const input of members) byDir.set(input.dir, input.compiled)
+
+  const missingByDir = new Map<string, string>()
+  for (const entry of missingMembers) missingByDir.set(entry.dir, entry.reason)
+
+  const registry = new ToolRegistry()
+  const mergedMembers: CompiledMember[] = []
+  const diagnostics: CapsetDiagnostic[] = []
+  const seenDirs = new Set<string>()
+  const memberNameOwners = new Map<string, string>()
+  const toolOwners = new Map<string, string>()
+
+  for (const ref of manifest.members) {
+    if (seenDirs.has(ref.dir)) {
+      issues.push({ file: 'capset.json', path: '/members', message: `成员目录重复：${ref.dir}` })
+      continue
+    }
+    seenDirs.add(ref.dir)
+
+    const missingReason = missingByDir.get(ref.dir)
+    if (missingReason !== undefined) {
+      diagnostics.push({ kind: 'member-missing', source: ref.dir, reason: missingReason })
+      continue
+    }
+
+    const compiled = byDir.get(ref.dir)
+    if (compiled === undefined) {
+      issues.push({ source: ref.dir, file: 'capset.json', path: '/members', message: `成员未装载：${ref.dir}` })
+      continue
+    }
+
+    const nameOwner = memberNameOwners.get(compiled.manifest.name)
+    if (nameOwner !== undefined) {
+      issues.push({
+        source: ref.dir,
+        file: 'capset.json',
+        path: '/name',
+        message: `成员包名重复：${compiled.manifest.name}（${nameOwner} 与 ${ref.dir}）`,
+      })
+      continue
+    }
+    memberNameOwners.set(compiled.manifest.name, ref.dir)
+
+    for (const tool of compiled.registry.values()) {
+      const toolName = tool.manifest.name
+      const owner = toolOwners.get(toolName)
+      if (owner !== undefined) {
+        issues.push({
+          source: ref.dir,
+          file: 'tools/',
+          path: '/name',
+          message: `工具名冲突：${toolName}（成员 ${owner} 与 ${ref.dir}）`,
+        })
+        continue
+      }
+      toolOwners.set(toolName, ref.dir)
+      registry.register({
+        manifest: tool.manifest,
+        binding: tool.binding,
+        provenance: { capset: compiled.manifest.name, version: compiled.manifest.version, dir: ref.dir },
+      })
+    }
+
+    for (const diagnostic of compiled.diagnostics) {
+      diagnostics.push({ ...diagnostic, source: ref.dir })
+    }
+
+    mergedMembers.push({ dir: ref.dir, manifest: compiled.manifest, toolCount: compiled.registry.names().length })
+  }
+
+  if (issues.length > 0) throw new CapsetLoadError(issues)
+
+  return { kind: 'index', manifest, registry, diagnostics, members: mergedMembers }
 }

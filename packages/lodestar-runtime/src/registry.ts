@@ -1,8 +1,16 @@
 import type { Binding, ToolManifest } from '@eosway/lodestar-capset'
 
+/** 工具来源：组合加载时记录它来自哪个成员，单包加载时不设置。 */
+export interface ToolProvenance {
+  readonly capset: string
+  readonly version: string
+  readonly dir: string
+}
+
 export interface RegisteredTool {
   readonly manifest: ToolManifest
   readonly binding: Binding
+  readonly provenance?: ToolProvenance
 }
 
 /** 工具注册表：启动期登记，运行期只读。 */

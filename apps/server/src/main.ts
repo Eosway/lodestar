@@ -41,7 +41,17 @@ const capset = await loadCapset({ dir: required('CAPSET_DIR'), schemas: loadSche
 })
 
 for (const diagnostic of capset.diagnostics) {
-  logger.warn({ kind: diagnostic.kind, tool: diagnostic.tool, reason: diagnostic.reason }, 'capset capability')
+  logger.warn({ kind: diagnostic.kind, source: diagnostic.source, tool: diagnostic.tool, reason: diagnostic.reason }, 'capset diagnostic')
+}
+
+if (capset.kind === 'index') {
+  logger.info(
+    { capset: `${capset.manifest.name}@${capset.manifest.version}`, members: capset.members.length, tools: capset.registry.names().length },
+    'capset composed'
+  )
+  for (const member of capset.members) {
+    logger.info({ dir: member.dir, member: `${member.manifest.name}@${member.manifest.version}`, tools: member.toolCount }, 'capset member loaded')
+  }
 }
 
 const identityMode = process.env.IDENTITY_MODE ?? 'header'

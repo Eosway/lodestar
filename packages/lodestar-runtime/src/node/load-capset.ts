@@ -1,7 +1,21 @@
 import { readFile, readdir } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 
-import { CapsetLoadError, compileCapset, type CompiledCapset, type CapsetFiles, type CapsetIssue, type SchemaSet } from '../boot/compile-capset.js'
+import { isIndexManifest, type IndexManifest } from '@eosway/lodestar-capset'
+
+import {
+  CapsetLoadError,
+  compileCapset,
+  compileIndex,
+  validateManifest,
+  type CompiledCapset,
+  type CompiledLeaf,
+  type CapsetFiles,
+  type CapsetIssue,
+  type MemberCompileInput,
+  type MissingMember,
+  type SchemaSet,
+} from '../boot/compile-capset.js'
 
 export interface LoadCapsetOptions {
   /** 能力集目录，必须包含 `capset.json`；`tools/` 与 `bindings/` 可选。 */
@@ -49,22 +63,86 @@ async function readJsonDirectory(root: string, name: 'tools' | 'bindings', issue
   return files
 }
 
+/** 读取一个成员目录并编译；失败信息统一标记成员来源。 */
+async function loadMember(root: string, dir: string, schemas: SchemaSet): Promise<CompiledLeaf> {
+  const issues: CapsetIssue[] = []
+  const memberRoot = join(root, dir)
+
+  const manifest = await readJsonFile(join(memberRoot, 'capset.json'), `${dir}/capset.json`, issues)
+  if (issues.length > 0) throw new CapsetLoadError(issues.map((issue) => ({ ...issue, source: dir })))
+
+  const tools = await readJsonDirectory(memberRoot, 'tools', issues)
+  const bindings = await readJsonDirectory(memberRoot, 'bindings', issues)
+  if (issues.length > 0) throw new CapsetLoadError(issues.map((issue) => ({ ...issue, source: dir })))
+
+  const files: CapsetFiles = { manifest, tools, bindings }
+
+  try {
+    return compileCapset(files, schemas)
+  } catch (error) {
+    if (!(error instanceof CapsetLoadError)) throw error
+    throw new CapsetLoadError(error.issues.map((issue) => ({ ...issue, source: dir })))
+  }
+}
+
+/**
+ * 展开装配清单的成员。
+ *
+ * 成员失败分两种：`optional` 成员降级为诊断，其余成员的问题累积后一次性抛出，
+ * 这样一次启动就能看到所有成员的错误。
+ */
+async function loadIndex(root: string, manifest: IndexManifest, schemas: SchemaSet): Promise<CompiledCapset> {
+  const issues: CapsetIssue[] = []
+  const files: CapsetFiles = {
+    manifest,
+    tools: await readJsonDirectory(root, 'tools', issues),
+    bindings: await readJsonDirectory(root, 'bindings', issues),
+  }
+  if (issues.length > 0) throw new CapsetLoadError(issues)
+
+  const loaded: MemberCompileInput[] = []
+  const missing: MissingMember[] = []
+
+  for (const ref of manifest.members) {
+    try {
+      loaded.push({ dir: ref.dir, compiled: await loadMember(root, ref.dir, schemas) })
+    } catch (error) {
+      if (!(error instanceof CapsetLoadError)) throw error
+
+      if (ref.optional === true) {
+        missing.push({ dir: ref.dir, reason: error.message })
+        continue
+      }
+      issues.push(...error.issues)
+    }
+  }
+
+  if (issues.length > 0) throw new CapsetLoadError(issues)
+
+  return compileIndex(files, loaded, schemas, missing)
+}
+
 /**
  * 从磁盘读取一个包，校验后编译为注册表。
  *
- * 这是 Node 适配层唯一读取包文件的位置；`compileCapset` 只处理已解析对象。
+ * 清单带 `members` 时按装配清单展开成员，产物仍是扁平注册表；
+ * 否则按单包编译，行为与组合加载上线前一致。
+ *
+ * 这是 Node 适配层唯一读取包文件的位置；`compileCapset` / `compileIndex` 只处理已解析对象。
  */
 export async function loadCapset(options: LoadCapsetOptions): Promise<CompiledCapset> {
   const root = resolve(options.dir)
   const issues: CapsetIssue[] = []
 
-  const manifest = await readJsonFile(join(root, 'capset.json'), 'capset.json', issues)
+  const raw = await readJsonFile(join(root, 'capset.json'), 'capset.json', issues)
   if (issues.length > 0) throw new CapsetLoadError(issues)
+
+  const manifest = validateManifest(raw, options.schemas)
+  if (isIndexManifest(manifest)) return loadIndex(root, manifest, options.schemas)
 
   const tools = await readJsonDirectory(root, 'tools', issues)
   const bindings = await readJsonDirectory(root, 'bindings', issues)
   if (issues.length > 0) throw new CapsetLoadError(issues)
 
-  const files: CapsetFiles = { manifest, tools, bindings }
-  return compileCapset(files, options.schemas)
+  return compileCapset({ manifest, tools, bindings }, options.schemas)
 }

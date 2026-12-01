@@ -103,3 +103,83 @@ describe('loadCapset', () => {
 afterEach(async () => {
   for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true })
 })
+
+const pumpTool = { ...queryTool, name: 'pump.query', domain: 'pump', permissions: ['pump:read'] }
+const pumpBinding = { tool: 'pump.query', request: { type: 'http', method: 'GET', path: '/api/pump/list' } }
+
+const indexManifest = (members: readonly unknown[]) => ({
+  name: 'water',
+  version: '1.0.0',
+  requiresKernel: '>=0.0.0',
+  members,
+})
+
+const memberFiles = (dir: string, name: string) => ({
+  [`${dir}/capset.json`]: { ...manifest, name, capabilities: { supported: ['alarm.query'] } },
+  [`${dir}/tools/alarm.query.json`]: queryTool,
+  [`${dir}/bindings/alarm.query.json`]: queryBinding,
+})
+
+describe('loadCapset 装配清单', () => {
+  it('展开成员后得到扁平注册表', async () => {
+    const dir = await packDir({
+      'capset.json': indexManifest([{ dir: 'alarm' }, { dir: 'pump' }]),
+      ...memberFiles('alarm', 'water-alarm'),
+      'pump/capset.json': { ...manifest, name: 'water-pump', capabilities: { supported: ['pump.query'] } },
+      'pump/tools/pump.query.json': pumpTool,
+      'pump/bindings/pump.query.json': pumpBinding,
+    })
+
+    const capset = await loadCapset({ dir, schemas })
+
+    expect(capset.kind).toBe('index')
+    expect(capset.registry.names()).toEqual(['alarm.query', 'pump.query'])
+    expect(capset.registry.get('pump.query')?.provenance).toEqual({ capset: 'water-pump', version: '1.0.0', dir: 'pump' })
+  })
+
+  it('必需成员缺失时报错并标注成员目录', async () => {
+    const dir = await packDir({
+      'capset.json': indexManifest([{ dir: 'alarm' }, { dir: 'pump' }]),
+      ...memberFiles('alarm', 'water-alarm'),
+    })
+
+    const issues = await issuesOf(dir)
+
+    expect(issues).toEqual([expect.objectContaining({ source: 'pump', file: 'pump/capset.json' })])
+  })
+
+  it('optional 成员缺失时降级为诊断', async () => {
+    const dir = await packDir({
+      'capset.json': indexManifest([{ dir: 'alarm' }, { dir: 'pump', optional: true }]),
+      ...memberFiles('alarm', 'water-alarm'),
+    })
+
+    const capset = await loadCapset({ dir, schemas })
+
+    expect(capset.registry.names()).toEqual(['alarm.query'])
+    expect(capset.diagnostics).toEqual([expect.objectContaining({ kind: 'member-missing', source: 'pump' })])
+  })
+
+  it('成员不允许再次声明 members', async () => {
+    const dir = await packDir({
+      'capset.json': indexManifest([{ dir: 'alarm' }]),
+      'alarm/capset.json': indexManifest([{ dir: 'pump' }]),
+    })
+
+    const issues = await issuesOf(dir)
+
+    expect(issues).toEqual([expect.objectContaining({ source: 'alarm' })])
+  })
+
+  it('装配目录带 tools/ 时报错', async () => {
+    const dir = await packDir({
+      'capset.json': indexManifest([{ dir: 'alarm' }]),
+      ...memberFiles('alarm', 'water-alarm'),
+      'tools/alarm.query.json': queryTool,
+    })
+
+    const issues = await issuesOf(dir)
+
+    expect(issues).toEqual([expect.objectContaining({ file: 'capset.json' })])
+  })
+})
