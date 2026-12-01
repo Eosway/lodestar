@@ -13,6 +13,14 @@ export interface RuntimeTask {
   readonly granularity: Granularity
 }
 
+/** 每次 run 一个计数器；runTool 每次调用递增一次。 */
+export interface StepCounter {
+  next(): number
+}
+
+/** 第一阶段没有步骤规划，目的统一记为 unknown。 */
+const DEFAULT_STEP_PURPOSE = 'unknown'
+
 export interface RuntimeContext {
   readonly registry: ToolRegistry
   readonly transport: Transport
@@ -24,6 +32,7 @@ export interface RuntimeContext {
   readonly compensationTools?: readonly string[]
   readonly signal?: AbortSignal
   readonly now?: () => number
+  readonly steps?: StepCounter
 }
 
 export interface ToolCall {
@@ -99,6 +108,7 @@ async function recordFailure(
   ctx: RuntimeContext,
   call: ToolCall,
   started: number,
+  stepIndex: number,
   tool: RegisteredTool | undefined,
   code: ErrorCode,
   reason: string,
@@ -123,6 +133,10 @@ async function recordFailure(
     httpStatus,
     inputHash: hashInput(call.args),
     elapsedMs,
+    stepIndex,
+    purpose: DEFAULT_STEP_PURPOSE,
+    capset: tool?.provenance?.capset,
+    capsetVersion: tool?.provenance?.version,
   })
 
   return details ? { ok: false, code, reason, details, elapsedMs } : { ok: false, code, reason, elapsedMs }
@@ -135,7 +149,7 @@ interface VerificationOutcome {
   readonly details?: Record<string, unknown>
 }
 
-async function verify(ctx: RuntimeContext, tool: RegisteredTool, mapping: MappingContext): Promise<VerificationOutcome> {
+async function verify(ctx: RuntimeContext, tool: RegisteredTool, mapping: MappingContext, stepIndex: number): Promise<VerificationOutcome> {
   const spec = tool.binding.verify
   if (!spec) return { ok: true }
 
@@ -184,6 +198,10 @@ async function verify(ctx: RuntimeContext, tool: RegisteredTool, mapping: Mappin
       details: { message: errorMessage(error) },
       inputHash: hashInput(verifyArgs),
       elapsedMs: clock() - started,
+      stepIndex,
+      purpose: DEFAULT_STEP_PURPOSE,
+      capset: target.provenance?.capset,
+      capsetVersion: target.provenance?.version,
     })
     return { ok: false, code, reason: 'VERIFY_TRANSPORT_ERROR', details: { message: errorMessage(error) } }
   }
@@ -208,6 +226,10 @@ async function verify(ctx: RuntimeContext, tool: RegisteredTool, mapping: Mappin
     httpStatus: response.status,
     inputHash: hashInput(verifyArgs),
     elapsedMs: clock() - started,
+    stepIndex,
+    purpose: DEFAULT_STEP_PURPOSE,
+    capset: target.provenance?.capset,
+    capsetVersion: target.provenance?.version,
   })
 
   if (!httpOk) return { ok: false, code, reason, details: { status: response.status } }
@@ -223,18 +245,26 @@ async function verify(ctx: RuntimeContext, tool: RegisteredTool, mapping: Mappin
 export async function runTool(ctx: RuntimeContext, call: ToolCall): Promise<ToolRunResult> {
   const clock = ctx.now ?? Date.now
   const started = clock()
+  const stepIndex = ctx.steps?.next() ?? 0
+  const fail = (
+    tool: RegisteredTool | undefined,
+    code: ErrorCode,
+    reason: string,
+    details?: Record<string, unknown>,
+    httpStatus?: number
+  ): Promise<ToolRunResult> => recordFailure(ctx, call, started, stepIndex, tool, code, reason, details, httpStatus)
 
   const tool = ctx.registry.get(call.tool)
-  if (!tool) return recordFailure(ctx, call, started, undefined, 'NOT_FOUND', 'TOOL_NOT_FOUND')
+  if (!tool) return fail(undefined, 'NOT_FOUND', 'TOOL_NOT_FOUND')
 
   if (tool.manifest.executionPlane !== 'backend') {
-    return recordFailure(ctx, call, started, tool, 'PRECONDITION_FAILED', 'EXECUTION_PLANE_NOT_SUPPORTED', {
+    return fail(tool, 'PRECONDITION_FAILED', 'EXECUTION_PLANE_NOT_SUPPORTED', {
       plane: tool.manifest.executionPlane,
     })
   }
 
   const authorization = authorize({ actor: ctx.actor, tool: tool.manifest, scope: ctx.scope })
-  if (!authorization.ok) return recordFailure(ctx, call, started, tool, authorization.code, authorization.reason, authorization.details)
+  if (!authorization.ok) return fail(tool, authorization.code, authorization.reason, authorization.details)
 
   const composition = compose(
     {
@@ -244,15 +274,15 @@ export async function runTool(ctx: RuntimeContext, call: ToolCall): Promise<Tool
     },
     { name: tool.manifest.name, kind: tool.manifest.kind, granularity: tool.manifest.granularity }
   )
-  if (!composition.ok) return recordFailure(ctx, call, started, tool, composition.code, composition.reason, composition.details)
+  if (!composition.ok) return fail(tool, composition.code, composition.reason, composition.details)
 
   if (tool.manifest.confirmation?.required === true && !call.confirmationToken) {
-    return recordFailure(ctx, call, started, tool, 'CONFIRMATION_REQUIRED', 'CONFIRMATION_TOKEN_REQUIRED', { tool: tool.manifest.name })
+    return fail(tool, 'CONFIRMATION_REQUIRED', 'CONFIRMATION_TOKEN_REQUIRED', { tool: tool.manifest.name })
   }
 
   const idempotency = 'idempotency' in tool.manifest ? tool.manifest.idempotency : undefined
   if (idempotency?.required === true && !call.idempotencyKey) {
-    return recordFailure(ctx, call, started, tool, 'INVALID_ARGUMENT', 'IDEMPOTENCY_KEY_REQUIRED', { tool: tool.manifest.name })
+    return fail(tool, 'INVALID_ARGUMENT', 'IDEMPOTENCY_KEY_REQUIRED', { tool: tool.manifest.name })
   }
 
   const mapping: MappingContext = {
@@ -287,33 +317,24 @@ export async function runTool(ctx: RuntimeContext, call: ToolCall): Promise<Tool
 
   if (!response) {
     const code = lastError === undefined ? 'UPSTREAM_UNAVAILABLE' : transportErrorCode(lastError)
-    return recordFailure(ctx, call, started, tool, code, lastError === undefined ? 'UPSTREAM_RETRY_EXHAUSTED' : 'TRANSPORT_ERROR', {
+    return fail(tool, code, lastError === undefined ? 'UPSTREAM_RETRY_EXHAUSTED' : 'TRANSPORT_ERROR', {
       message: lastError === undefined ? 'upstream retry exhausted' : errorMessage(lastError),
     })
   }
 
   if (response.status < 200 || response.status >= 300) {
     const code = httpErrorCode(response.status)
-    return recordFailure(ctx, call, started, tool, code, `HTTP_STATUS_${response.status}`, { status: response.status }, response.status)
+    return fail(tool, code, `HTTP_STATUS_${response.status}`, { status: response.status }, response.status)
   }
 
   const successWhen = tool.binding.request.successWhen
   if (successWhen && !safeAssertion(response.data, successWhen)) {
-    return recordFailure(ctx, call, started, tool, 'PRECONDITION_FAILED', 'SUCCESS_ASSERTION_FAILED', undefined, response.status)
+    return fail(tool, 'PRECONDITION_FAILED', 'SUCCESS_ASSERTION_FAILED', undefined, response.status)
   }
 
-  const verification = await verify(ctx, tool, mapping)
+  const verification = await verify(ctx, tool, mapping, stepIndex)
   if (!verification.ok) {
-    return recordFailure(
-      ctx,
-      call,
-      started,
-      tool,
-      verification.code ?? 'PRECONDITION_FAILED',
-      verification.reason ?? 'VERIFY_FAILED',
-      verification.details,
-      response.status
-    )
+    return fail(tool, verification.code ?? 'PRECONDITION_FAILED', verification.reason ?? 'VERIFY_FAILED', verification.details, response.status)
   }
 
   const elapsedMs = clock() - started
@@ -331,6 +352,10 @@ export async function runTool(ctx: RuntimeContext, call: ToolCall): Promise<Tool
     httpStatus: response.status,
     inputHash: hashInput(call.args),
     elapsedMs,
+    stepIndex,
+    purpose: DEFAULT_STEP_PURPOSE,
+    capset: tool.provenance?.capset,
+    capsetVersion: tool.provenance?.version,
   })
 
   return { ok: true, tool: tool.manifest.name, data: response.data, elapsedMs, auditId }

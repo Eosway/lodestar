@@ -3,6 +3,8 @@ import type { ErrorCode, SseEventType, TaskStatus } from '@eosway/lodestar-spec'
 /** 一次 run 的最小持久化记录。 */
 export interface RunRecord {
   readonly id: string
+  /** 任务标识；第一阶段与 id 相同，独立保留以便后续 Task 1:N Run。 */
+  readonly taskId: string
   readonly ownerId: string
   readonly ownerName?: string
   readonly status: TaskStatus
@@ -26,6 +28,14 @@ export interface RunEventRecord {
 export interface ToolInvocationRecord {
   readonly id: string
   readonly runId: string
+  readonly taskId?: string
+  /** run 内的调用序号，从 1 开始。 */
+  readonly stepIndex: number
+  /** 步骤目的；第一阶段固定为 unknown。 */
+  readonly purpose?: string
+  /** 工具来源能力集与版本。 */
+  readonly capset?: string
+  readonly capsetVersion?: string
   readonly tool: string
   readonly argsHash: string
   readonly ok: boolean

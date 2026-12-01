@@ -20,6 +20,7 @@ afterEach(async () => {
 
 const run = {
   id: 'run-1',
+  taskId: 'task-1',
   ownerId: 'u1',
   ownerName: 'alice',
   status: 'Created' as const,
@@ -52,6 +53,11 @@ describe('SqliteRunStore', () => {
     await first.appendToolInvocation({
       id: 'audit-1',
       runId: 'run-1',
+      taskId: 'task-1',
+      stepIndex: 1,
+      purpose: 'unknown',
+      capset: 'water-alarm',
+      capsetVersion: '0.1.0',
       tool: 'alarm.query',
       argsHash: 'abcd',
       ok: true,

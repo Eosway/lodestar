@@ -149,6 +149,26 @@ describe('runTool', () => {
     expect(audit.all()[0].actorName).toBe('张三')
   })
 
+  it('stepIndex 按调用递增，并带上工具来源', async () => {
+    const audit = new MemoryAuditSink()
+    let step = 0
+    const ctx: RuntimeContext = {
+      ...buildContext(audit),
+      steps: { next: () => (step += 1) },
+      registry: new ToolRegistry().register({
+        manifest: queryManifest,
+        binding: queryBinding,
+        provenance: { capset: 'water-alarm', version: '0.1.0', dir: 'alarm' },
+      }),
+    }
+
+    await runTool(ctx, { tool: 'alarm.query', args: { alarmIds: ['A001'] } })
+    await runTool(ctx, { tool: 'alarm.query', args: { alarmIds: ['A002'] } })
+
+    expect(audit.all().map((event) => event.stepIndex)).toEqual([1, 2])
+    expect(audit.all()[0]).toEqual(expect.objectContaining({ purpose: 'unknown', capset: 'water-alarm', capsetVersion: '0.1.0' }))
+  })
+
   it('工具不存在时返回 NOT_FOUND 并留痕', async () => {
     const audit = new MemoryAuditSink()
     const result = await runTool(buildContext(audit), { tool: 'alarm.nope', args: {} })

@@ -16,6 +16,13 @@ export interface AuditEvent {
   readonly httpStatus?: number
   readonly inputHash: string
   readonly elapsedMs: number
+  /** 本次 run 内的调用序号，从 1 开始；0 表示未提供计数器。 */
+  readonly stepIndex: number
+  /** 步骤目的；第一阶段固定为 unknown。 */
+  readonly purpose?: string
+  /** 工具来源能力集与版本，仅组合加载时存在。 */
+  readonly capset?: string
+  readonly capsetVersion?: string
 }
 
 export interface AuditSink {

@@ -32,7 +32,9 @@ export function createAgentRunner(options: AgentRunnerOptions): (runId: string, 
   return (runId, identity) => async (input: string, emit: (envelope: SseEnvelope) => void) => {
     const translator = new EventTranslator({ runId, taskId: runId, registry: options.registry })
 
+    let step = 0
     const ctx: RuntimeContext = {
+      steps: { next: () => (step += 1) },
       registry: options.registry,
       transport: options.createTransport(identity),
       audit: options.audit,

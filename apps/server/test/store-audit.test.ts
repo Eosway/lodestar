@@ -28,12 +28,19 @@ describe('RunStoreAuditSink', () => {
       ok: true,
       inputHash: 'abcd',
       elapsedMs: 12,
+      stepIndex: 1,
+      purpose: 'unknown',
     })
 
     expect(await store.toolInvocations('run-1')).toEqual([
       {
         id: 'audit-1',
         runId: 'run-1',
+        taskId: 'run-1',
+        stepIndex: 1,
+        purpose: 'unknown',
+        capset: undefined,
+        capsetVersion: undefined,
         tool: 'alarm.query',
         argsHash: 'abcd',
         ok: true,

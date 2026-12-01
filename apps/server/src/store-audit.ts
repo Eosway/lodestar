@@ -16,6 +16,11 @@ export class RunStoreAuditSink implements AuditSink {
     await this.#store.appendToolInvocation({
       id: event.id,
       runId: event.taskId,
+      taskId: event.taskId,
+      stepIndex: event.stepIndex,
+      purpose: event.purpose,
+      capset: event.capset,
+      capsetVersion: event.capsetVersion,
       tool: event.tool,
       argsHash: event.inputHash,
       ok: event.ok,

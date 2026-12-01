@@ -66,6 +66,7 @@ export class RunHub {
 
     await this.#store.create({
       id: runId,
+      taskId: runId,
       ownerId: owner.id,
       ownerName: owner.name,
       status: 'Created',

@@ -8,6 +8,7 @@ import type { RunEventRecord, RunFilter, RunRecord, RunStore, ToolInvocationReco
 
 interface RunRow {
   readonly id: string
+  readonly task_id: string | null
   readonly owner_id: string
   readonly owner_name: string | null
   readonly status: string
@@ -29,6 +30,11 @@ interface EventRow {
 interface InvocationRow {
   readonly id: string
   readonly run_id: string
+  readonly task_id: string | null
+  readonly step_index: number | null
+  readonly purpose: string | null
+  readonly capset: string | null
+  readonly capset_version: string | null
   readonly tool: string
   readonly args_hash: string
   readonly ok: number
@@ -45,6 +51,7 @@ interface InvocationRow {
 function mapRun(row: RunRow): RunRecord {
   return {
     id: row.id,
+    taskId: row.task_id ?? row.id,
     ownerId: row.owner_id,
     ownerName: row.owner_name ?? undefined,
     status: row.status as TaskStatus,
@@ -70,6 +77,11 @@ function mapInvocation(row: InvocationRow): ToolInvocationRecord {
   return {
     id: row.id,
     runId: row.run_id,
+    taskId: row.task_id ?? undefined,
+    stepIndex: row.step_index === null ? 0 : Number(row.step_index),
+    purpose: row.purpose ?? undefined,
+    capset: row.capset ?? undefined,
+    capsetVersion: row.capset_version ?? undefined,
     tool: row.tool,
     argsHash: row.args_hash,
     ok: row.ok === 1,
@@ -105,6 +117,7 @@ export class SqliteRunStore implements RunStore {
     this.#db.exec(`
       CREATE TABLE IF NOT EXISTS runs (
         id TEXT PRIMARY KEY,
+        task_id TEXT,
         owner_id TEXT NOT NULL,
         owner_name TEXT,
         status TEXT NOT NULL,
@@ -145,7 +158,13 @@ export class SqliteRunStore implements RunStore {
         FOREIGN KEY (run_id) REFERENCES runs(id) ON DELETE CASCADE
       );
     `)
+    this.#ensureRunColumns()
     this.#ensureInvocationColumns()
+  }
+
+  #ensureRunColumns(): void {
+    const columns = new Set((this.#db.prepare('PRAGMA table_info(runs)').all() as unknown as Array<{ name: string }>).map((column) => column.name))
+    if (!columns.has('task_id')) this.#db.exec('ALTER TABLE runs ADD COLUMN task_id TEXT')
   }
 
   #ensureInvocationColumns(): void {
@@ -156,6 +175,11 @@ export class SqliteRunStore implements RunStore {
       ['risk_level', 'TEXT'],
       ['reason', 'TEXT'],
       ['http_status', 'INTEGER'],
+      ['task_id', 'TEXT'],
+      ['step_index', 'INTEGER'],
+      ['purpose', 'TEXT'],
+      ['capset', 'TEXT'],
+      ['capset_version', 'TEXT'],
     ]
     for (const [name, type] of additions) {
       if (!columns.has(name)) this.#db.exec(`ALTER TABLE tool_invocations ADD COLUMN ${name} ${type}`)
@@ -165,10 +189,21 @@ export class SqliteRunStore implements RunStore {
   async create(run: RunRecord): Promise<void> {
     this.#db
       .prepare(
-        `INSERT INTO runs (id, owner_id, owner_name, status, input, created_at, started_at, ended_at, error_code)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO runs (id, task_id, owner_id, owner_name, status, input, created_at, started_at, ended_at, error_code)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
-      .run(run.id, run.ownerId, run.ownerName ?? null, run.status, run.input, run.createdAt, run.startedAt ?? null, run.endedAt ?? null, run.errorCode ?? null)
+      .run(
+        run.id,
+        run.taskId,
+        run.ownerId,
+        run.ownerName ?? null,
+        run.status,
+        run.input,
+        run.createdAt,
+        run.startedAt ?? null,
+        run.endedAt ?? null,
+        run.errorCode ?? null
+      )
   }
 
   async get(runId: string): Promise<RunRecord | undefined> {
@@ -223,12 +258,17 @@ export class SqliteRunStore implements RunStore {
   async appendToolInvocation(record: ToolInvocationRecord): Promise<void> {
     this.#db
       .prepare(
-        `INSERT INTO tool_invocations (id, run_id, tool, args_hash, ok, code, actor_id, actor_name, risk_level, reason, http_status, elapsed_ms, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO tool_invocations (id, run_id, task_id, step_index, purpose, capset, capset_version, tool, args_hash, ok, code, actor_id, actor_name, risk_level, reason, http_status, elapsed_ms, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         record.id,
         record.runId,
+        record.taskId ?? null,
+        record.stepIndex,
+        record.purpose ?? null,
+        record.capset ?? null,
+        record.capsetVersion ?? null,
         record.tool,
         record.argsHash,
         record.ok ? 1 : 0,

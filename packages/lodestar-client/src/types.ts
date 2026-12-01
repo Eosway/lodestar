@@ -2,6 +2,7 @@ import type { ErrorCode, SseEnvelope, TaskStatus } from '@eosway/lodestar-spec'
 
 export interface RunSummary {
   readonly id: string
+  readonly taskId?: string
   readonly ownerId: string
   readonly ownerName?: string
   readonly status: TaskStatus
@@ -15,6 +16,11 @@ export interface RunSummary {
 export interface ToolInvocationSummary {
   readonly id: string
   readonly runId: string
+  readonly taskId?: string
+  readonly stepIndex?: number
+  readonly purpose?: string
+  readonly capset?: string
+  readonly capsetVersion?: string
   readonly tool: string
   readonly argsHash: string
   readonly ok: boolean
