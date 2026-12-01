@@ -48,9 +48,6 @@ jobs:
       - name: Install dependencies
         run: pnpm ci
 
-      - name: Build packages
-        run: pnpm run build
-
       - name: Run type check
         run: pnpm run typecheck
 
@@ -62,6 +59,9 @@ jobs:
 
       - name: Check formatting
         run: pnpm run format:check
+
+      - name: Build packages
+        run: pnpm run build
 
   contract-test:
     runs-on: ubuntu-latest

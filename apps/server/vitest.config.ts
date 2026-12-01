@@ -1,9 +1,24 @@
+import { fileURLToPath } from 'node:url'
+
 import { defineConfig } from 'vitest/config'
+
+const src = (path: string): string => fileURLToPath(new URL(path, import.meta.url))
+
+/** 将 workspace 依赖解析到源码；子路径别名需排在裸包名之前。 */
+const alias = {
+  '@eosway/lodestar-runtime/node': src('../../packages/lodestar-runtime/src/node/index.ts'),
+  '@eosway/lodestar-runtime': src('../../packages/lodestar-runtime/src/index.ts'),
+  '@eosway/lodestar-spec': src('../../packages/lodestar-spec/src/index.ts'),
+  '@eosway/lodestar-core': src('../../packages/lodestar-core/src/index.ts'),
+  '@eosway/lodestar-capset': src('../../packages/lodestar-capset/src/index.ts'),
+  '@eosway/lodestar-client': src('../../packages/lodestar-client/src/index.ts'),
+}
 
 export default defineConfig({
   test: {
     projects: [
       {
+        resolve: { alias },
         test: {
           name: 'unit',
           environment: 'node',
@@ -11,6 +26,7 @@ export default defineConfig({
         },
       },
       {
+        resolve: { alias },
         test: {
           name: 'contract',
           environment: 'node',
