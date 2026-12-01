@@ -7,6 +7,11 @@ import { EventTranslator, createAgent } from '@eosway/lodestar-runtime'
 import type { RequestIdentity } from './identity.js'
 import type { RunTask } from './run-hub.js'
 
+/** 有工具调用且全部失败时，任务没有产出可验证的业务结果。 */
+export function resolveRunStatus(attempted: number, succeeded: number): 'completed' | 'failed' {
+  return attempted > 0 && succeeded === 0 ? 'failed' : 'completed'
+}
+
 export interface AgentRunnerOptions {
   readonly registry: ToolRegistry
   readonly createTransport: (identity: RequestIdentity) => Transport
@@ -35,16 +40,25 @@ export function createAgentRunner(options: AgentRunnerOptions): (runId: string, 
       task: { id: runId, status: options.task.status, granularity: options.task.granularity },
     }
 
+    let attempted = 0
+    let succeeded = 0
+
     const agent = createAgent({ streamFn: options.streamFn, model: options.model, systemPrompt: options.systemPrompt, ctx })
     agent.subscribe((event) => {
-      for (const envelope of translator.translate(event)) emit(envelope)
+      for (const envelope of translator.translate(event)) {
+        if (envelope.type === 'tool.end') {
+          attempted += 1
+          if ((envelope.payload as { ok?: boolean }).ok === true) succeeded += 1
+        }
+        emit(envelope)
+      }
     })
 
     emit(translator.emit('run.start', { conversationId: runId, actor: { id: identity.actor.id, name: identity.actor.name } }))
 
     try {
       await agent.prompt(input)
-      emit(translator.emit('run.end', { status: 'completed' }))
+      emit(translator.emit('run.end', { status: resolveRunStatus(attempted, succeeded) }))
     } catch (error) {
       emit(translator.emit('error', { code: 'INTERNAL', message: error instanceof Error ? error.message : String(error), retryable: false }))
       emit(translator.emit('run.end', { status: 'failed' }))
