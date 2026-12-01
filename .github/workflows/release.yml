@@ -97,14 +97,31 @@ jobs:
         run: node scripts/validate-release.mjs --tag "${{ github.ref_name }}" --artifacts "${RUNNER_TEMP}/lodestar-release"
 
       - name: Publish package
-        run: pnpm --filter ./packages/${{ steps.package.outputs.dir }} publish --access public --no-git-checks
+        shell: bash
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -Eeuo pipefail
+          version="${{ steps.package.outputs.version }}"
+          # 构建元数据不参与 dist-tag 判定，例如 1.0.0-rc.1+build.5
+          base_version="${version%%+*}"
+          dist_tag="latest"
+          if [[ "${base_version}" == *-* ]]; then
+            # rc.1 -> rc，beta.2 -> beta，alpha -> alpha
+            dist_tag="${base_version#*-}"
+            dist_tag="${dist_tag%%.*}"
+            if [[ ! "${dist_tag}" =~ ^[a-z][a-z0-9-]*$ ]]; then
+              echo "::error::Cannot derive a dist-tag from version '${version}'."
+              exit 1
+            fi
+          fi
+          echo "publishing ${{ steps.package.outputs.name }}@${version} with dist-tag '${dist_tag}'"
+          pnpm --filter "./packages/${{ steps.package.outputs.dir }}" publish --access public --no-git-checks --tag "${dist_tag}"
 
       - name: Create release for tag
         uses: softprops/action-gh-release@v3
         with:
           name: ${{ steps.package.outputs.name }} v${{ steps.package.outputs.version }}
-          prerelease: ${{ contains(github.ref_name, 'alpha') || contains(github.ref_name, 'beta') || contains(github.ref_name, 'rc') }}
+          prerelease: ${{ contains(steps.package.outputs.version, '-') }}
           body: |
             Please refer to [CHANGELOG.md](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/packages/${{ steps.package.outputs.dir }}/CHANGELOG.md) for details.
