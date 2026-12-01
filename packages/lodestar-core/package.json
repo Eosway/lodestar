@@ -1,7 +1,7 @@
 {
   "name": "@eosway/lodestar-core",
   "version": "0.0.0",
-  "description": "纯规则层：授权与组合判定、断言求值、审计模型，不持有状态。",
+  "description": "Stateless rule layer for Lodestar: authorization, composition checks, assertion evaluation and audit models.",
   "type": "module",
   "license": "Apache-2.0",
   "homepage": "https://github.com/eosway/lodestar",

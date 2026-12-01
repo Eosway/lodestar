@@ -1,7 +1,7 @@
 {
   "name": "@eosway/lodestar-capset",
   "version": "0.0.0",
-  "description": "编写能力集的开发套件：工具、绑定与清单的类型定义和 define 助手。",
+  "description": "Authoring kit for Lodestar capsets: types and define helpers for tools, bindings and capset manifests.",
   "type": "module",
   "license": "Apache-2.0",
   "homepage": "https://github.com/eosway/lodestar",

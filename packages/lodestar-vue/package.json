@@ -1,7 +1,7 @@
 {
   "name": "@eosway/lodestar-vue",
   "version": "0.0.0",
-  "description": "Vue 3 headless 绑定：useLodestarRun 与输入、消息流、工具卡小组件。",
+  "description": "Headless Vue 3 bindings for Lodestar: useLodestarRun plus input, message stream and tool card components.",
   "type": "module",
   "license": "Apache-2.0",
   "homepage": "https://github.com/eosway/lodestar",

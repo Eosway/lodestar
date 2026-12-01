@@ -1,7 +1,7 @@
 {
   "name": "@eosway/lodestar-client",
   "version": "0.0.0",
-  "description": "框架无关的 Lodestar 协议客户端：创建任务、订阅 SSE、查询任务。",
+  "description": "Framework-agnostic client for the Lodestar protocol: create runs, subscribe to SSE events and query runs.",
   "type": "module",
   "license": "Apache-2.0",
   "homepage": "https://github.com/eosway/lodestar",

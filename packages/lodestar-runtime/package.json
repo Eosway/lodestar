@@ -1,7 +1,7 @@
 {
   "name": "@eosway/lodestar-runtime",
   "version": "0.0.0",
-  "description": "有状态执行引擎：工具解析、治理链、执行、核验与审计。",
+  "description": "Stateful execution engine for Lodestar: tool resolution, governance chain, execution, verification and audit.",
   "type": "module",
   "license": "Apache-2.0",
   "homepage": "https://github.com/eosway/lodestar",
