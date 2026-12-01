@@ -1,4 +1,4 @@
-import { isTerminal, type SseEnvelope, type TaskStatus } from '@eosway/lodestar-spec'
+import { isTerminal, type ErrorCode, type SseEnvelope, type TaskStatus } from '@eosway/lodestar-spec'
 
 import { assertRunTransition } from './run-state.js'
 import type { RunEventRecord, RunStore } from './store/index.js'
@@ -153,6 +153,20 @@ export class RunHub {
     await this.#store.updateStatus(runId, to, patch)
   }
 
+  /** 失败终态优先采用最后一次工具调用的错误码，取不到再退回 INTERNAL。 */
+  async #failureCode(runId: string): Promise<ErrorCode> {
+    try {
+      const invocations = await this.#store.toolInvocations(runId)
+      for (let index = invocations.length - 1; index >= 0; index -= 1) {
+        const invocation = invocations[index]
+        if (!invocation.ok && invocation.code) return invocation.code
+      }
+    } catch {
+      // 读不到调用记录时退回 INTERNAL
+    }
+    return 'INTERNAL'
+  }
+
   async #run(state: RunState, input: string, task: RunTask): Promise<void> {
     let failed = false
 
@@ -208,7 +222,7 @@ export class RunHub {
 
         try {
           if (failed) {
-            await this.#transition(state.id, 'Failed', { endedAt: new Date().toISOString(), errorCode: 'INTERNAL' })
+            await this.#transition(state.id, 'Failed', { endedAt: new Date().toISOString(), errorCode: await this.#failureCode(state.id) })
           } else {
             await this.#transition(state.id, 'Verifying')
             await this.#transition(state.id, 'Completed', { endedAt: new Date().toISOString() })

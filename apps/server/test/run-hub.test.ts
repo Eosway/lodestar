@@ -39,6 +39,41 @@ describe('RunHub persistence', () => {
     expect(hub.has('run-1')).toBe(false)
   })
 
+  it('失败时采用最后一次失败工具调用的错误码', async () => {
+    const store = new MemoryRunStore()
+    const hub = new RunHub({ store })
+
+    await hub.start('run-1', '查报警', owner, async (_input, emit) => {
+      await store.appendToolInvocation({
+        id: 'audit-1',
+        runId: 'run-1',
+        tool: 'alarm.search',
+        argsHash: 'hash',
+        ok: false,
+        code: 'UPSTREAM_UNAUTHORIZED',
+        elapsedMs: 10,
+        createdAt: new Date().toISOString(),
+      })
+      emit(envelope(1, 'run.start', { conversationId: 'run-1' }))
+      emit(envelope(2, 'run.end', { status: 'failed' }))
+    })
+
+    const run = await waitForStatus(store, 'run-1', 'Failed')
+    expect(run.errorCode).toBe('UPSTREAM_UNAUTHORIZED')
+  })
+
+  it('没有工具调用记录时错误码退回 INTERNAL', async () => {
+    const store = new MemoryRunStore()
+    const hub = new RunHub({ store })
+
+    await hub.start('run-1', '查报警', owner, async () => {
+      throw new Error('boom')
+    })
+
+    const run = await waitForStatus(store, 'run-1', 'Failed')
+    expect(run.errorCode).toBe('INTERNAL')
+  })
+
   it('从 RunStore 补发不在本进程的已完成 run', async () => {
     const store = new MemoryRunStore()
     await store.create({
