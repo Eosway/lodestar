@@ -1,0 +1,23 @@
+# Changelog
+
+## 0.1.0-rc.1 (2026-12-01)
+
+### Features
+
+- add authorization, composition and assertion rules ([35a98be](https://github.com/eosway/lodestar/commit/35a98be0042454c77e85b0f0699aa800518b082f))
+- gate and validate package publishing ([58054ad](https://github.com/eosway/lodestar/commit/58054ad9cc0321129813231bdd7a179a879dd917))
+- add fetch transport and end-to-end agent smoke ([c977fb5](https://github.com/eosway/lodestar/commit/c977fb5ea934994a9e432b3f0687102ef4543076))
+- parse identity headers and enforce run ownership ([1db20c6](https://github.com/eosway/lodestar/commit/1db20c64d74dcd42afed004cb9a4577eb944dfdb))
+
+### Bug Fixes
+
+- fail closed assertions and composition ([ded8f72](https://github.com/eosway/lodestar/commit/ded8f72eaff4417527b5f75cab355bb9af25b8cc))
+
+### Miscellaneous Chores
+
+- add workspace package skeleton and docs ([f91069e](https://github.com/eosway/lodestar/commit/f91069eedb559feeafd423588d14d8a5d634c5a6))
+- publish English descriptions ([1f9bc3c](https://github.com/eosway/lodestar/commit/1f9bc3c28d892258dda54a1bbcebe8955767c225))
+
+### Tests
+
+- move ledger checks into vitest contract project ([7f8a170](https://github.com/eosway/lodestar/commit/7f8a170dab0d984aeb8034766e5d5cf1a9516581))
