@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.1.0-rc.2](https://github.com/eosway/lodestar/compare/lodestar-spec@0.1.0-rc.1...lodestar-spec@0.1.0-rc.2) (2026-12-01)
+
+### Build
+
+- republish with type declarations emitted by tsdown
+
 ## 0.1.0-rc.1 (2026-12-01)
 
 ### Features

@@ -1,5 +1,7 @@
 # Changelog
 
+## [0.1.0-rc.2](https://github.com/eosway/lodestar/compare/lodestar-capset@0.1.0-rc.1...lodestar-capset@0.1.0-rc.2) (2026-12-01)
+
 ## 0.1.0-rc.1 (2026-12-01)
 
 ### Features

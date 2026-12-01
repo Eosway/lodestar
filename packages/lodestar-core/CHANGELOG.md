@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.1.0-rc.2](https://github.com/eosway/lodestar/compare/lodestar-core@0.1.0-rc.1...lodestar-core@0.1.0-rc.2) (2026-12-01)
+
+### Tests
+
+- resolve workspace packages from source ([5ca2602](https://github.com/eosway/lodestar/commit/5ca26028b5c6df77a9361aad6e0a150dc753b23a))
+
 ## 0.1.0-rc.1 (2026-12-01)
 
 ### Features
