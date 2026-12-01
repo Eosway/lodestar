@@ -66,11 +66,8 @@ jobs:
           echo "name=${package_name}" >> "${GITHUB_OUTPUT}"
           echo "version=${version}" >> "${GITHUB_OUTPUT}"
 
-      - name: Run lint
-        run: pnpm run lint
-
-      - name: Check formatting
-        run: pnpm run format:check
+      - name: Build packages
+        run: pnpm run build
 
       - name: Run type check
         run: pnpm run typecheck
@@ -81,8 +78,11 @@ jobs:
       - name: Run contract tests
         run: pnpm run test:contract
 
-      - name: Build packages
-        run: pnpm run build
+      - name: Run lint
+        run: pnpm run lint
+
+      - name: Check formatting
+        run: pnpm run format:check
 
       - name: Pack release artifact
         shell: bash
