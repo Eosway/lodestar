@@ -193,18 +193,55 @@ describe('binding schema', () => {
 describe('capset schema', () => {
   const validate = ajv.compile(packSchema)
 
-  it('最小 capset 通过', () => {
-    expect(
-      validate({
-        name: 'water-alarm',
-        version: '1.0.0',
-        requiresKernel: '^1.0.0',
-        capabilities: { supported: ['alarm.query'] },
-      })
-    ).toBe(true)
+  const asset = (patch: Record<string, unknown> = {}) => ({
+    name: 'water-alarm',
+    version: '1.0.0',
+    requiresKernel: '>=0.0.0',
+    capabilities: { supported: ['alarm.query'] },
+    ...patch,
   })
 
-  it('缺少 capabilities 被拒', () => {
-    expect(validate({ name: 'water-alarm', version: '1.0.0', requiresKernel: '^1.0.0' })).toBe(false)
+  const index = (patch: Record<string, unknown> = {}) => ({
+    name: 'water',
+    version: '1.0.0',
+    requiresKernel: '>=0.0.0',
+    members: [{ dir: 'alarm' }],
+    ...patch,
+  })
+
+  it('最小资产清单通过', () => {
+    expect(validate(asset())).toBe(true)
+  })
+
+  it('资产清单缺少 capabilities 被拒', () => {
+    expect(validate({ name: 'water-alarm', version: '1.0.0', requiresKernel: '>=0.0.0' })).toBe(false)
+  })
+
+  it('装配清单只列成员时通过', () => {
+    expect(validate(index())).toBe(true)
+    expect(validate(index({ members: [{ dir: 'alarm' }, { dir: 'pump', optional: true }] }))).toBe(true)
+  })
+
+  it('装配清单不能同时声明 capabilities 或 sources', () => {
+    expect(validate(index({ capabilities: { supported: [] } }))).toBe(false)
+    expect(validate(index({ sources: { list: { method: 'GET', path: '/api/list' } } }))).toBe(false)
+  })
+
+  it('资产清单不能声明 members', () => {
+    expect(validate(asset({ members: [{ dir: 'alarm' }] }))).toBe(false)
+  })
+
+  it('装配清单至少需要一个成员', () => {
+    expect(validate(index({ members: [] }))).toBe(false)
+  })
+
+  it('成员目录必须是安全的小写目录名', () => {
+    expect(validate(index({ members: [{ dir: '../alarm' }] }))).toBe(false)
+    expect(validate(index({ members: [{ dir: 'a/b' }] }))).toBe(false)
+    expect(validate(index({ members: [{ dir: 'Alarm' }] }))).toBe(false)
+  })
+
+  it('装配清单禁止未知字段', () => {
+    expect(validate(index({ tools: [] }))).toBe(false)
   })
 })
