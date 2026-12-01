@@ -11,6 +11,7 @@ permissions:
 jobs:
   release-package:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
 
     steps:
       - name: Checkout
@@ -39,7 +40,7 @@ jobs:
           package_json="packages/${package_dir}/package.json"
 
           if [[ "${package_dir}" == "${tag}" || -z "${package_dir}" || -z "${version}" ]]; then
-            echo "::error::Tag must use the format <package-directory>@<version>, for example one-chart@0.1.0."
+            echo "::error::Tag must use the format <package-directory>@<version>, for example lodestar-spec@0.1.0."
             exit 1
           fi
 
@@ -65,8 +66,35 @@ jobs:
           echo "name=${package_name}" >> "${GITHUB_OUTPUT}"
           echo "version=${version}" >> "${GITHUB_OUTPUT}"
 
-      - name: Build package
-        run: pnpm --filter ./packages/${{ steps.package.outputs.dir }}... run build
+      - name: Run lint
+        run: pnpm run lint
+
+      - name: Check formatting
+        run: pnpm run format:check
+
+      - name: Run type check
+        run: pnpm run typecheck
+
+      - name: Run unit tests
+        run: pnpm run test:unit
+
+      - name: Run contract tests
+        run: pnpm run test:contract
+
+      - name: Build packages
+        run: pnpm run build
+
+      - name: Pack release artifact
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          artifact_dir="${RUNNER_TEMP}/lodestar-release"
+          rm -rf "${artifact_dir}"
+          mkdir -p "${artifact_dir}"
+          pnpm --filter "./packages/${{ steps.package.outputs.dir }}" pack --pack-destination "${artifact_dir}"
+
+      - name: Validate release artifact
+        run: node scripts/validate-release.mjs --tag "${{ github.ref_name }}" --artifacts "${RUNNER_TEMP}/lodestar-release"
 
       - name: Publish package
         run: pnpm --filter ./packages/${{ steps.package.outputs.dir }} publish --access public --no-git-checks

@@ -28,6 +28,7 @@
   "sideEffects": false,
   "scripts": {
     "build": "tsdown",
+    "release": "commit-and-tag-version --path . -t lodestar-runtime@",
     "typecheck": "tsc -b --force",
     "test": "vitest run",
     "sweep": "rimraf dist node_modules/.tmp",
