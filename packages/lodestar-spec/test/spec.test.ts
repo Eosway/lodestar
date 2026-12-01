@@ -13,7 +13,7 @@ describe('枚举契约', () => {
     expect(spec.GRANULARITIES).toHaveLength(3)
     expect(spec.RISK_LEVELS).toHaveLength(5)
     expect(spec.EXECUTION_PLANES).toHaveLength(3)
-    expect(spec.ERROR_CODES).toHaveLength(13)
+    expect(spec.ERROR_CODES).toHaveLength(14)
     expect(spec.SSE_EVENT_TYPES).toHaveLength(10)
   })
 })
@@ -111,11 +111,13 @@ describe('错误码', () => {
     expect(spec.isRetryable('TIMEOUT')).toBe(true)
     expect(spec.isRetryable('RATE_LIMITED')).toBe(true)
     expect(spec.isRetryable('PERMISSION_DENIED')).toBe(false)
+    expect(spec.isRetryable('UPSTREAM_UNAUTHORIZED')).toBe(false)
     expect(spec.isRetryable('INVALID_ARGUMENT')).toBe(false)
   })
 
   it('HTTP 映射', () => {
     expect(spec.ERROR_HTTP_STATUS.PERMISSION_DENIED).toBe(403)
+    expect(spec.ERROR_HTTP_STATUS.UPSTREAM_UNAUTHORIZED).toBe(502)
     expect(spec.ERROR_HTTP_STATUS.CONFLICT).toBe(409)
   })
 

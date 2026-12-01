@@ -60,7 +60,7 @@ function transportErrorCode(error: unknown): ErrorCode {
 
 function httpErrorCode(status: number): ErrorCode {
   if (status === 429) return 'RATE_LIMITED'
-  if (status === 401 || status === 403) return 'PERMISSION_DENIED'
+  if (status === 401 || status === 403) return 'UPSTREAM_UNAUTHORIZED'
   if (status === 404) return 'NOT_FOUND'
   if (status === 409) return 'CONFLICT'
   if (status >= 400 && status < 500) return 'PRECONDITION_FAILED'

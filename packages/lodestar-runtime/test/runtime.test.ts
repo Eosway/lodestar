@@ -98,6 +98,7 @@ function buildRegistry(): ToolRegistry {
 
 let closedStatus = 'closed'
 let closeStatus = 200
+let listStatus = 200
 let calls: TransportRequest[] = []
 
 const transport: Transport = {
@@ -107,7 +108,7 @@ const transport: Transport = {
       return { status: closeStatus, data: { code: 0, data: { ids: ['A001', 'A002'] } } }
     }
     if (request.path === '/api/alert/data/list') {
-      return { status: 200, data: { code: 0, data: { items: [{ status: closedStatus }, { status: closedStatus }] } } }
+      return { status: listStatus, data: { code: 0, data: { items: [{ status: closedStatus }, { status: closedStatus }] } } }
     }
     if (request.path === '/api/alert/dispatch') {
       return { status: 200, data: { code: 500, msg: 'dispatch failed' } }
@@ -130,6 +131,7 @@ function buildContext(audit: MemoryAuditSink): RuntimeContext {
 beforeEach(() => {
   closedStatus = 'closed'
   closeStatus = 200
+  listStatus = 200
   calls = []
 })
 
@@ -161,6 +163,16 @@ describe('runTool', () => {
 
     expect(result.ok).toBe(false)
     if (!result.ok) expect(result.code).toBe('PERMISSION_DENIED')
+  })
+
+  it('上游 401 归类为 UPSTREAM_UNAUTHORIZED', async () => {
+    listStatus = 401
+    const audit = new MemoryAuditSink()
+    const result = await runTool(buildContext(audit), { tool: 'alarm.query', args: { alarmIds: [] } })
+
+    expect(result.ok).toBe(false)
+    if (!result.ok) expect(result.code).toBe('UPSTREAM_UNAUTHORIZED')
+    expect(audit.all()[0].httpStatus).toBe(401)
   })
 
   it('状态不允许时拒绝', async () => {
