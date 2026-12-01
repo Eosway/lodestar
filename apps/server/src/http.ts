@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 
-import Fastify, { type FastifyInstance, type FastifyReply, type FastifyServerOptions } from 'fastify'
+import Fastify, { type FastifyBaseLogger, type FastifyInstance, type FastifyReply } from 'fastify'
 import { SSE_HEARTBEAT, toSseFrame } from '@eosway/lodestar-runtime'
 import { TASK_STATUSES, type TaskStatus } from '@eosway/lodestar-spec'
 
@@ -13,7 +13,7 @@ export interface HttpOptions {
   readonly identity: IdentityResolver
   readonly createTask: (runId: string, identity: RequestIdentity) => RunTask
   readonly heartbeatMs?: number
-  readonly logger?: FastifyServerOptions['logger']
+  readonly logger?: boolean | FastifyBaseLogger
 }
 
 function requireIdentity(options: HttpOptions, request: IncomingMessage, reply: FastifyReply): RequestIdentity | undefined {
@@ -31,7 +31,7 @@ export function createHttpServer(options: HttpOptions): FastifyInstance {
   const heartbeatMs = options.heartbeatMs ?? 15000
   const maxInputLength = 2000
   const sseClients = new Set<ServerResponse>()
-  const app = Fastify({ logger: options.logger ?? true })
+  const app = typeof options.logger === 'object' ? Fastify({ loggerInstance: options.logger }) : Fastify({ logger: options.logger ?? true })
 
   app.addHook('onClose', async () => {
     for (const client of sseClients) client.end()

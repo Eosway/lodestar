@@ -1,6 +1,7 @@
 import type { AddressInfo } from 'node:net'
 
 import type { SseEnvelope } from '@eosway/lodestar-spec'
+import pino from 'pino'
 import { afterEach, describe, expect, it } from 'vitest'
 
 import { createHttpServer } from '../src/http.js'
@@ -224,5 +225,20 @@ describe('GET /runs/:id/events', () => {
     const base = await startServer()
     const response = await fetch(`${base}/runs/not-exist/events`)
     expect(response.status).toBe(401)
+  })
+})
+
+describe('createHttpServer logger', () => {
+  it('接受 pino 实例作为 logger', async () => {
+    const hub = new RunHub({ store: new MemoryRunStore() })
+    const app = createHttpServer({
+      hub,
+      identity: createHeaderIdentityResolver(),
+      logger: pino({ level: 'silent' }),
+      createTask: () => async () => {},
+    })
+
+    await app.listen({ port: 0, host: '127.0.0.1' })
+    await app.close()
   })
 })
