@@ -149,6 +149,27 @@ describe('runTool', () => {
     expect(audit.all()[0].actorName).toBe('张三')
   })
 
+  it('超过工具调用上限后拒绝执行并给出 STEP_LIMIT', async () => {
+    const audit = new MemoryAuditSink()
+    let step = 0
+    const ctx: RuntimeContext = {
+      ...buildContext(audit),
+      steps: { next: () => (step += 1) },
+      maxToolCalls: 2,
+    }
+
+    const first = await runTool(ctx, { tool: 'alarm.query', args: { alarmIds: ['A001'] } })
+    const second = await runTool(ctx, { tool: 'alarm.query', args: { alarmIds: ['A002'] } })
+    const third = await runTool(ctx, { tool: 'alarm.query', args: { alarmIds: ['A003'] } })
+
+    expect(first.ok).toBe(true)
+    expect(second.ok).toBe(true)
+    expect(third).toEqual(expect.objectContaining({ ok: false, code: 'STEP_LIMIT', reason: 'TOOL_CALL_LIMIT_EXCEEDED' }))
+    expect(audit.all().map((event) => event.stepIndex)).toEqual([1, 2, 3])
+    expect(audit.all()[2].ok).toBe(false)
+    expect(calls).toHaveLength(2)
+  })
+
   it('stepIndex 按调用递增，并带上工具来源', async () => {
     const audit = new MemoryAuditSink()
     let step = 0

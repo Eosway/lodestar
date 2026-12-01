@@ -16,6 +16,7 @@ export const ERROR_CODES = [
   'CONFIRMATION_EXPIRED',
   'IDEMPOTENCY_CONFLICT',
   'STREAM_GAP',
+  'STEP_LIMIT',
   'INTERNAL',
 ] as const
 
@@ -35,6 +36,7 @@ export const ERROR_HTTP_STATUS: Record<ErrorCode, number> = {
   CONFIRMATION_EXPIRED: 409,
   IDEMPOTENCY_CONFLICT: 409,
   STREAM_GAP: 409,
+  STEP_LIMIT: 429,
   INTERNAL: 500,
 }
 

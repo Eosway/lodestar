@@ -33,6 +33,8 @@ export interface RuntimeContext {
   readonly signal?: AbortSignal
   readonly now?: () => number
   readonly steps?: StepCounter
+  /** 单次 run 允许的工具调用次数上限；未设置表示不限制。 */
+  readonly maxToolCalls?: number
 }
 
 export interface ToolCall {
@@ -253,6 +255,10 @@ export async function runTool(ctx: RuntimeContext, call: ToolCall): Promise<Tool
     details?: Record<string, unknown>,
     httpStatus?: number
   ): Promise<ToolRunResult> => recordFailure(ctx, call, started, stepIndex, tool, code, reason, details, httpStatus)
+
+  if (stepIndex > 0 && ctx.maxToolCalls !== undefined && stepIndex > ctx.maxToolCalls) {
+    return fail(undefined, 'STEP_LIMIT', 'TOOL_CALL_LIMIT_EXCEEDED', { max: ctx.maxToolCalls, stepIndex })
+  }
 
   const tool = ctx.registry.get(call.tool)
   if (!tool) return fail(undefined, 'NOT_FOUND', 'TOOL_NOT_FOUND')

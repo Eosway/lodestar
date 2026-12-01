@@ -20,6 +20,8 @@ export interface AgentRunnerOptions {
   readonly model: Model<Api>
   readonly streamFn: StreamFn
   readonly systemPrompt: string
+  /** 单次 run 的工具调用上限；缺省由调用方决定。 */
+  readonly maxToolCalls?: number
 }
 
 /**
@@ -35,6 +37,7 @@ export function createAgentRunner(options: AgentRunnerOptions): (runId: string, 
     let step = 0
     const ctx: RuntimeContext = {
       steps: { next: () => (step += 1) },
+      maxToolCalls: options.maxToolCalls,
       registry: options.registry,
       transport: options.createTransport(identity),
       audit: options.audit,

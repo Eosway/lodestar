@@ -88,6 +88,7 @@ const run = createAgentRunner({
   model: service.model,
   streamFn: service.streamFn,
   systemPrompt: '你是航标，一个受治理的业务执行助手。需要业务数据时必须调用工具，不要编造数字。',
+  maxToolCalls: optionalNumber('LODESTAR_MAX_TOOL_CALLS') ?? 8,
 })
 
 const hub = new RunHub({ store })
