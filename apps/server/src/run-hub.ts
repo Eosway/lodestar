@@ -3,7 +3,14 @@ import { isTerminal, type ErrorCode, type SseEnvelope, type TaskStatus } from '@
 import { assertRunTransition } from './run-state.js'
 import type { RunEventRecord, RunStore } from './store/index.js'
 
-export type RunTask = (input: string, emit: (envelope: SseEnvelope) => void) => Promise<void>
+export type RunTask = (input: string, emit: (envelope: SseEnvelope) => void, signal: AbortSignal) => Promise<void>
+
+export interface RunStartOptions {
+  /** 墙钟上限；缺省或非正数表示不限制。 */
+  readonly timeoutMs?: number
+}
+
+export type CancelOutcome = 'accepted' | 'not_found' | 'finished'
 
 export interface RunOwner {
   readonly id: string
@@ -16,6 +23,8 @@ interface RunState {
   readonly events: SseEnvelope[]
   readonly listeners: Set<(event: SseEnvelope) => void>
   readonly endListeners: Set<() => void>
+  readonly controller: AbortController
+  stopReason?: 'cancelled' | 'timeout'
   eventWrites: Promise<void>
   writeError?: unknown
   finished: Promise<void>
@@ -61,7 +70,7 @@ export class RunHub {
     return this.#runs.has(runId)
   }
 
-  async start(runId: string, input: string, owner: RunOwner, task: RunTask): Promise<boolean> {
+  async start(runId: string, input: string, owner: RunOwner, task: RunTask, options: RunStartOptions = {}): Promise<boolean> {
     if (this.#runs.has(runId)) return false
 
     await this.#store.create({
@@ -77,6 +86,7 @@ export class RunHub {
     const state: RunState = {
       id: runId,
       owner,
+      controller: new AbortController(),
       events: [],
       listeners: new Set(),
       endListeners: new Set(),
@@ -86,7 +96,7 @@ export class RunHub {
     }
     this.#runs.set(runId, state)
 
-    state.finished = this.#run(state, input, task)
+    state.finished = this.#run(state, input, task, options)
     void state.finished.catch(() => {})
     return true
   }
@@ -168,7 +178,22 @@ export class RunHub {
     return 'INTERNAL'
   }
 
-  async #run(state: RunState, input: string, task: RunTask): Promise<void> {
+  /** 请求取消；只对仍在执行的 run 生效。 */
+  async cancel(runId: string, viewerId: string): Promise<CancelOutcome> {
+    const run = await this.#store.get(runId)
+    if (!run || run.ownerId !== viewerId) return 'not_found'
+
+    const state = this.#runs.get(runId)
+    if (!state || state.done || isTerminal(run.status)) return 'finished'
+
+    if (state.stopReason === undefined) {
+      state.stopReason = 'cancelled'
+      state.controller.abort('cancelled')
+    }
+    return 'accepted'
+  }
+
+  async #run(state: RunState, input: string, task: RunTask, options: RunStartOptions): Promise<void> {
     let failed = false
 
     const emit = (envelope: SseEnvelope): void => {
@@ -201,10 +226,19 @@ export class RunHub {
       }
     }
 
+    const timeoutMs = options.timeoutMs ?? 0
+    const timer =
+      timeoutMs > 0
+        ? setTimeout(() => {
+            state.stopReason ??= 'timeout'
+            state.controller.abort('timeout')
+          }, timeoutMs)
+        : undefined
+
     try {
       await this.#transition(state.id, 'Planning')
       await this.#transition(state.id, 'Running', { startedAt: new Date().toISOString() })
-      await task(input, emit)
+      await task(input, emit, state.controller.signal)
     } catch (error) {
       failed = true
       emit({
@@ -217,12 +251,18 @@ export class RunHub {
       })
       emit({ v: 1, seq: state.events.length + 1, runId: state.id, type: 'run.end', at: new Date().toISOString(), payload: { status: 'failed' } })
     } finally {
+      if (timer !== undefined) clearTimeout(timer)
+
       try {
         await state.eventWrites
         if (state.writeError) failed = true
 
         try {
-          if (failed) {
+          if (state.stopReason === 'cancelled') {
+            await this.#transition(state.id, 'Cancelled', { endedAt: new Date().toISOString() })
+          } else if (state.stopReason === 'timeout') {
+            await this.#transition(state.id, 'Failed', { endedAt: new Date().toISOString(), errorCode: 'TIMEOUT' })
+          } else if (failed) {
             await this.#transition(state.id, 'Failed', { endedAt: new Date().toISOString(), errorCode: await this.#failureCode(state.id) })
           } else {
             await this.#transition(state.id, 'Verifying')

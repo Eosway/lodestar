@@ -13,6 +13,8 @@ export interface HttpOptions {
   readonly identity: IdentityResolver
   readonly createTask: (runId: string, identity: RequestIdentity) => RunTask
   readonly heartbeatMs?: number
+  /** run 墙钟上限；缺省不限制。 */
+  readonly runTimeoutMs?: number
   readonly logger?: boolean | FastifyBaseLogger
 }
 
@@ -55,8 +57,22 @@ export function createHttpServer(options: HttpOptions): FastifyInstance {
 
     const runId = randomUUID()
     const { actor } = identity
-    await options.hub.start(runId, input, { id: actor.id, name: actor.name }, options.createTask(runId, identity))
+    await options.hub.start(runId, input, { id: actor.id, name: actor.name }, options.createTask(runId, identity), {
+      timeoutMs: options.runTimeoutMs,
+    })
     return reply.code(202).send({ runId })
+  })
+
+  app.post('/runs/:runId/cancel', async (request, reply) => {
+    const identity = requireIdentity(options, request.raw, reply)
+    if (!identity) return
+
+    const { runId } = request.params as { runId: string }
+    const outcome = await options.hub.cancel(runId, identity.actor.id)
+    if (outcome === 'not_found') return reply.code(404).send({ error: 'run_not_found' })
+    if (outcome === 'finished') return reply.code(409).send({ error: 'run_finished' })
+
+    return reply.code(202).send({ runId, status: 'cancelling' })
   })
 
   app.get('/runs', async (request, reply) => {

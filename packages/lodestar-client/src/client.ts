@@ -85,6 +85,17 @@ export class LodestarClient {
     return this.#request<CreateRunResponse>('/runs', { method: 'POST', body: JSON.stringify({ input }), headers }, options)
   }
 
+  /** 请求服务端取消运行；已结束时静默返回。 */
+  async cancelRun(runId: string, options: RequestOptions = {}): Promise<void> {
+    try {
+      await this.#request<unknown>(`/runs/${encodeURIComponent(runId)}/cancel`, { method: 'POST' }, options)
+    } catch (error) {
+      // 409 表示 run 已结束，取消是幂等的，不算失败。
+      if ((error as { status?: unknown }).status === 409) return
+      throw error
+    }
+  }
+
   async getRun(runId: string, options: RequestOptions = {}): Promise<RunDetail> {
     return this.#request<RunDetail>(`/runs/${encodeURIComponent(runId)}`, {}, options)
   }

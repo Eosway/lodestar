@@ -31,7 +31,7 @@ export interface AgentRunnerOptions {
  * run 边界在这里定义，所以不交给 pi 的 agent_start / agent_end。
  */
 export function createAgentRunner(options: AgentRunnerOptions): (runId: string, identity: RequestIdentity) => RunTask {
-  return (runId, identity) => async (input: string, emit: (envelope: SseEnvelope) => void) => {
+  return (runId, identity) => async (input: string, emit: (envelope: SseEnvelope) => void, signal: AbortSignal) => {
     const translator = new EventTranslator({ runId, taskId: runId, registry: options.registry })
 
     let step = 0
@@ -43,12 +43,16 @@ export function createAgentRunner(options: AgentRunnerOptions): (runId: string, 
       audit: options.audit,
       actor: identity.actor,
       task: { id: runId, status: options.task.status, granularity: options.task.granularity },
+      signal,
     }
 
     let attempted = 0
     let succeeded = 0
 
     const agent = createAgent({ streamFn: options.streamFn, model: options.model, systemPrompt: options.systemPrompt, ctx })
+    const onAbort = (): void => agent.abort()
+    if (signal.aborted) onAbort()
+    else signal.addEventListener('abort', onAbort, { once: true })
     agent.subscribe((event) => {
       for (const envelope of translator.translate(event)) {
         if (envelope.type === 'tool.end') {
@@ -65,8 +69,18 @@ export function createAgentRunner(options: AgentRunnerOptions): (runId: string, 
       await agent.prompt(input)
       emit(translator.emit('run.end', { status: resolveRunStatus(attempted, succeeded) }))
     } catch (error) {
-      emit(translator.emit('error', { code: 'INTERNAL', message: error instanceof Error ? error.message : String(error), retryable: false }))
-      emit(translator.emit('run.end', { status: 'failed' }))
+      const reason = signal.reason as unknown
+      if (reason === 'cancelled') {
+        emit(translator.emit('run.end', { status: 'cancelled' }))
+      } else if (reason === 'timeout') {
+        emit(translator.emit('error', { code: 'TIMEOUT', message: '运行超时，已终止', retryable: false }))
+        emit(translator.emit('run.end', { status: 'failed' }))
+      } else {
+        emit(translator.emit('error', { code: 'INTERNAL', message: error instanceof Error ? error.message : String(error), retryable: false }))
+        emit(translator.emit('run.end', { status: 'failed' }))
+      }
+    } finally {
+      signal.removeEventListener('abort', onAbort)
     }
   }
 }

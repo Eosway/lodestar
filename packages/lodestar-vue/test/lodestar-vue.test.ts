@@ -68,8 +68,10 @@ it('创建期间 stop 阻止旧 run 继续订阅', async () => {
 
 it('stop 收口 streaming 消息与 running 工具', async () => {
   let release: () => void = () => {}
+  const cancelRun = vi.fn(async () => {})
   const client = {
     createRun: vi.fn(async () => ({ runId: 'run-1' })),
+    cancelRun,
     subscribeEvents: vi.fn(async (_runId: string, options: { onEvent: (event: SseEnvelope) => void }) => {
       options.onEvent(envelope(1, 'message.delta', { text: '处理中' }))
       options.onEvent(envelope(2, 'tool.start', { toolCallId: 'call-1', toolName: 'alarm.query', kind: 'business.query' }))
@@ -88,6 +90,7 @@ it('stop 收口 streaming 消息与 running 工具', async () => {
   expect(run.status.value).toBe('stopped')
   expect(run.messages.value[1]?.streaming).toBe(false)
   expect(run.tools.value[0]?.status).toBe('cancelled')
+  expect(cancelRun).toHaveBeenCalledWith('run-1')
 
   release()
   await pending

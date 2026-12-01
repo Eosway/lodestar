@@ -126,6 +126,68 @@ describe('RunHub persistence', () => {
     expect((await waitForStatus(store, 'run-1', 'Failed')).errorCode).toBe('INTERNAL')
   })
 
+  it('取消运行中的 run 落到 Cancelled', async () => {
+    const store = new MemoryRunStore()
+    const hub = new RunHub({ store })
+
+    await hub.start(
+      'run-1',
+      '查报警',
+      owner,
+      (_input, emit, signal) =>
+        new Promise<void>((resolve) => {
+          emit(envelope(1, 'run.start', { conversationId: 'run-1' }))
+          signal.addEventListener(
+            'abort',
+            () => {
+              emit(envelope(2, 'run.end', { status: 'cancelled' }))
+              resolve()
+            },
+            { once: true }
+          )
+        })
+    )
+
+    await waitForStatus(store, 'run-1', 'Running')
+    expect(await hub.cancel('run-1', 'u1')).toBe('accepted')
+
+    const run = await waitForStatus(store, 'run-1', 'Cancelled')
+    expect(run.status).toBe('Cancelled')
+    expect((await store.events('run-1')).map((event) => event.type)).toEqual(['run.start', 'run.end'])
+  })
+
+  it('他人不能取消，已结束的 run 返回 finished', async () => {
+    const store = new MemoryRunStore()
+    const hub = new RunHub({ store })
+
+    await hub.start('run-1', '查报警', owner, (_input, emit) => {
+      emit(envelope(1, 'run.end', { status: 'completed' }))
+      return Promise.resolve()
+    })
+    await waitForStatus(store, 'run-1', 'Completed')
+
+    expect(await hub.cancel('run-1', 'u2')).toBe('not_found')
+    expect(await hub.cancel('run-1', 'u1')).toBe('finished')
+  })
+
+  it('超过墙钟上限后落到 Failed 且错误码为 TIMEOUT', async () => {
+    const store = new MemoryRunStore()
+    const hub = new RunHub({ store })
+
+    await hub.start(
+      'run-1',
+      '查报警',
+      owner,
+      (_input, _emit, signal) => new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve(), { once: true })),
+      {
+        timeoutMs: 20,
+      }
+    )
+
+    const run = await waitForStatus(store, 'run-1', 'Failed')
+    expect(run.errorCode).toBe('TIMEOUT')
+  })
+
   it('启动对账把遗留非终态 run 收敛为 Failed', async () => {
     const store = new MemoryRunStore()
     await store.create({

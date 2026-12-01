@@ -95,7 +95,7 @@ const hub = new RunHub({ store })
 await hub.reconcile()
 const port = Number(process.env.PORT ?? 8080)
 
-const app = createHttpServer({ hub, identity, createTask: run, logger })
+const app = createHttpServer({ hub, identity, createTask: run, logger, runTimeoutMs: optionalNumber('LODESTAR_RUN_TIMEOUT_MS') ?? 60000 })
 const address = await app.listen({ port, host })
 app.log.info(
   {

@@ -157,7 +157,10 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
 
   function stop(): void {
     const wasActive = status.value === 'creating' || status.value === 'streaming'
+    const activeRunId = runId.value
     abortActive()
+    // 本地断流只停止订阅；服务端还需要显式取消，否则 run 会继续执行并计费。
+    if (wasActive && activeRunId !== undefined) void client.cancelRun(activeRunId).catch(() => {})
     if (wasActive) finalize('stopped')
   }
 

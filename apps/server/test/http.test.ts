@@ -242,3 +242,41 @@ describe('createHttpServer logger', () => {
     await app.close()
   })
 })
+
+describe('取消 run', () => {
+  it('本人返回 202 并落到 Cancelled，他人返回 404', async () => {
+    const hub = new RunHub({ store: new MemoryRunStore() })
+    const app = createHttpServer({
+      hub,
+      identity: createHeaderIdentityResolver(),
+      heartbeatMs: 60000,
+      logger: false,
+      createTask: (runId) => async (_input, emit, signal) => {
+        const at = new Date().toISOString()
+        emit({ v: 1, runId, seq: 1, at, type: 'run.start', payload: {} } as SseEnvelope)
+        await new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve(), { once: true }))
+        emit({ v: 1, runId, seq: 2, at: new Date().toISOString(), type: 'run.end', payload: { status: 'cancelled' } } as SseEnvelope)
+      },
+    })
+
+    await app.listen({ port: 0, host: '127.0.0.1' })
+    servers.push({ close: () => app.close() })
+    const base = `http://127.0.0.1:${(app.server.address() as AddressInfo).port}`
+
+    const runId = await createRun(base, alice)
+
+    expect((await fetch(`${base}/runs/${runId}/cancel`, { method: 'POST', headers: bob })).status).toBe(404)
+    expect((await fetch(`${base}/runs/${runId}/cancel`, { method: 'POST', headers: alice })).status).toBe(202)
+    expect((await fetch(`${base}/runs/not-exist/cancel`, { method: 'POST', headers: alice })).status).toBe(404)
+
+    const deadline = Date.now() + 1000
+    let status = ''
+    while (Date.now() < deadline) {
+      const detail = (await (await fetch(`${base}/runs/${runId}`, { headers: alice })).json()) as { run: { status: string } }
+      status = detail.run.status
+      if (status === 'Cancelled') break
+      await new Promise((resolve) => setTimeout(resolve, 5))
+    }
+    expect(status).toBe('Cancelled')
+  })
+})
