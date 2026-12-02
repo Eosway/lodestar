@@ -2,7 +2,7 @@ import type { SseEnvelope } from '@eosway/lodestar-spec'
 import { describe, expect, it } from 'vitest'
 
 import { RunHub } from '../src/run-hub.js'
-import { MemoryRunStore, type RunRecord } from '../src/store/index.js'
+import { MemoryRunStore, StoreBusyError, type RunEventRecord, type RunRecord } from '../src/store/index.js'
 
 const owner = { id: 'u1', name: 'alice' }
 
@@ -227,5 +227,217 @@ describe('RunHub persistence', () => {
     await hub.reconcile()
 
     expect((await store.get('run-1'))?.status).toBe('Failed')
+  })
+
+  it('run.end 已发出、收口尚未开始时取消返回 finished，事件流不被改写', async () => {
+    class GatedAppendStore extends MemoryRunStore {
+      #release: (() => void) | undefined
+      readonly gate = new Promise<void>((resolve) => {
+        this.#release = resolve
+      })
+
+      release(): void {
+        this.#release?.()
+      }
+
+      override async appendEvent(event: RunEventRecord): Promise<void> {
+        await this.gate
+        return super.appendEvent(event)
+      }
+    }
+
+    const store = new GatedAppendStore()
+    const hub = new RunHub({ store })
+    let emitted: () => void = () => {}
+    const emittedOnce = new Promise<void>((resolve) => {
+      emitted = resolve
+    })
+
+    await hub.start('run-1', '查报警', owner, (_input, emit) => {
+      emit(envelope(1, 'run.start', { conversationId: 'run-1' }))
+      emit(envelope(2, 'run.end', { status: 'completed' }))
+      emitted()
+      return Promise.resolve()
+    })
+    await emittedOnce
+
+    // 事件写入被闸门挡住：run.end 已发出，收口还卡在等待 eventWrites，finalizing 未置。
+    expect(hub.status('run-1')).toBe('Running')
+    expect(await hub.cancel('run-1', 'u1')).toBe('finished')
+
+    store.release()
+    expect((await waitForStatus(store, 'run-1', 'Completed')).status).toBe('Completed')
+    const events = await store.events('run-1')
+    expect(events.map((event) => event.type)).toEqual(['run.start', 'run.end'])
+    expect((events.at(-1)?.payload as { status: string }).status).toBe('completed')
+  })
+
+  it('未发 run.end、收口写入进行中时取消返回 finished（finalizing 判据）', async () => {
+    class GatedFinalizeStore extends MemoryRunStore {
+      readonly finalizes: string[] = []
+      #release: (() => void) | undefined
+      readonly gate = new Promise<void>((resolve) => {
+        this.#release = resolve
+      })
+
+      release(): void {
+        this.#release?.()
+      }
+
+      override async finalize(
+        runId: string,
+        status: RunRecord['status'],
+        patch: Partial<Pick<RunRecord, 'startedAt' | 'endedAt' | 'errorCode'>> = {}
+      ): Promise<boolean> {
+        this.finalizes.push(status)
+        await this.gate
+        return super.finalize(runId, status, patch)
+      }
+    }
+
+    const store = new GatedFinalizeStore()
+    const hub = new RunHub({ store })
+
+    await hub.start('run-1', '查报警', owner, (_input, emit) => {
+      emit(envelope(1, 'run.start', { conversationId: 'run-1' }))
+      return Promise.resolve()
+    })
+
+    const deadline = Date.now() + 1000
+    while (Date.now() < deadline && store.finalizes.length === 0) {
+      await new Promise((resolve) => setTimeout(resolve, 5))
+    }
+    expect(store.finalizes).toEqual(['Completed'])
+    expect((await store.get('run-1'))?.status).toBe('Verifying')
+
+    expect(await hub.cancel('run-1', 'u1')).toBe('finished')
+    store.release()
+
+    expect((await waitForStatus(store, 'run-1', 'Completed')).status).toBe('Completed')
+    expect(store.finalizes).toEqual(['Completed'])
+  })
+
+  it('取消后收口只写一次终态（abort 时发出的 run.end 不被改写）', async () => {
+    class CountingStore extends MemoryRunStore {
+      readonly finalizes: string[] = []
+
+      override async finalize(
+        runId: string,
+        status: RunRecord['status'],
+        patch: Partial<Pick<RunRecord, 'startedAt' | 'endedAt' | 'errorCode'>> = {}
+      ): Promise<boolean> {
+        this.finalizes.push(status)
+        return super.finalize(runId, status, patch)
+      }
+    }
+
+    const store = new CountingStore()
+    const hub = new RunHub({ store })
+
+    await hub.start(
+      'run-1',
+      '查报警',
+      owner,
+      (_input, emit, signal) =>
+        new Promise<void>((resolve) => {
+          emit(envelope(1, 'run.start', { conversationId: 'run-1' }))
+          signal.addEventListener(
+            'abort',
+            () => {
+              emit(envelope(2, 'run.end', { status: 'cancelled' }))
+              resolve()
+            },
+            { once: true }
+          )
+        })
+    )
+
+    await waitForStatus(store, 'run-1', 'Running')
+    expect(await hub.cancel('run-1', 'u1')).toBe('accepted')
+    // run.end{status:'cancelled'} 已在 abort 时同步发出，重复取消视为已结束。
+    expect(await hub.cancel('run-1', 'u1')).toBe('finished')
+
+    expect((await waitForStatus(store, 'run-1', 'Cancelled')).status).toBe('Cancelled')
+    expect(store.finalizes).toEqual(['Cancelled'])
+  })
+
+  it('终态写入撞锁时记日志（含 runId / 目标终态 / STORE_BUSY）并以 Failed 兜底', async () => {
+    class BusyOnceStore extends MemoryRunStore {
+      #tripped = false
+
+      override async finalize(
+        runId: string,
+        status: RunRecord['status'],
+        patch: Partial<Pick<RunRecord, 'startedAt' | 'endedAt' | 'errorCode'>> = {}
+      ): Promise<boolean> {
+        if (!this.#tripped) {
+          this.#tripped = true
+          throw new StoreBusyError('finalize', new Error('database is locked'))
+        }
+        return super.finalize(runId, status, patch)
+      }
+    }
+
+    const logs: Array<{ context: Record<string, unknown>; message: string }> = []
+    const store = new BusyOnceStore()
+    const hub = new RunHub({
+      store,
+      logger: {
+        error: (context, message) => {
+          logs.push({ context, message })
+        },
+      },
+    })
+
+    await hub.start('run-1', '查报警', owner, (_input, emit) => {
+      emit(envelope(1, 'run.start', { conversationId: 'run-1' }))
+      emit(envelope(2, 'run.end', { status: 'completed' }))
+      return Promise.resolve()
+    })
+
+    const run = await waitForStatus(store, 'run-1', 'Failed')
+    expect(run.errorCode).toBe('INTERNAL')
+    expect(logs).toHaveLength(1)
+    expect(logs[0]?.context).toMatchObject({ runId: 'run-1', target: 'Completed', errorType: 'STORE_BUSY' })
+    expect(logs[0]?.context.err).toBeInstanceOf(StoreBusyError)
+  })
+
+  it('终态写入抛普通错误时同样兜底 Failed，错误类型标为 OTHER', async () => {
+    class BrokenOnceStore extends MemoryRunStore {
+      #tripped = false
+
+      override async finalize(
+        runId: string,
+        status: RunRecord['status'],
+        patch: Partial<Pick<RunRecord, 'startedAt' | 'endedAt' | 'errorCode'>> = {}
+      ): Promise<boolean> {
+        if (!this.#tripped) {
+          this.#tripped = true
+          throw new Error('disk full')
+        }
+        return super.finalize(runId, status, patch)
+      }
+    }
+
+    const logs: Array<{ context: Record<string, unknown>; message: string }> = []
+    const store = new BrokenOnceStore()
+    const hub = new RunHub({
+      store,
+      logger: {
+        error: (context, message) => {
+          logs.push({ context, message })
+        },
+      },
+    })
+
+    await hub.start('run-1', '查报警', owner, (_input, emit) => {
+      emit(envelope(1, 'run.start', { conversationId: 'run-1' }))
+      emit(envelope(2, 'run.end', { status: 'completed' }))
+      return Promise.resolve()
+    })
+
+    const run = await waitForStatus(store, 'run-1', 'Failed')
+    expect(run.errorCode).toBe('INTERNAL')
+    expect(logs[0]?.context).toMatchObject({ runId: 'run-1', target: 'Completed', errorType: 'OTHER' })
   })
 })

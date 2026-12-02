@@ -1,7 +1,7 @@
 import { isTerminal, type ErrorCode, type SseEnvelope, type TaskStatus } from '@eosway/lodestar-spec'
 
 import { assertRunTransition } from './run-state.js'
-import type { RunEventRecord, RunStore } from './store/index.js'
+import { StoreBusyError, type RunEventRecord, type RunStore } from './store/index.js'
 
 export type RunTask = (input: string, emit: (envelope: SseEnvelope) => void, signal: AbortSignal) => Promise<void>
 
@@ -13,6 +13,9 @@ export interface RunStartOptions {
 }
 
 export type CancelOutcome = 'accepted' | 'not_found' | 'finished'
+
+/** run.end 载荷里的终态；它只是即时视图，库里的 runs.status 才是权威终态。 */
+type RunEndStatus = 'completed' | 'failed' | 'cancelled'
 
 export interface RunOwner {
   readonly id: string
@@ -28,6 +31,12 @@ interface RunState {
   readonly controller: AbortController
   status: TaskStatus
   stopReason?: 'cancelled' | 'timeout'
+  /** 已发出的 run.end 终态（即时视图）；取消不得改写它。 */
+  runEndStatus?: RunEndStatus
+  /** 收口只执行一次。 */
+  finalizing?: Promise<void>
+  /** 本次收口要写的目标终态，供写入失败时定位与兜底。 */
+  terminalTarget?: TaskStatus
   eventWrites: Promise<void>
   writeError?: unknown
   finished: Promise<void>
@@ -41,8 +50,17 @@ export interface RunSubscription {
   unsubscribe(): void
 }
 
+/**
+ * 只依赖 `error(context, message)` 形状（pino 的 logger 直接满足），便于单测注入。
+ */
+export interface RunHubLogger {
+  error(context: Record<string, unknown>, message: string): void
+}
+
 export interface RunHubOptions {
   readonly store: RunStore
+  /** 终态写入失败等异常的上报出口；缺省不记录。 */
+  readonly logger?: RunHubLogger
 }
 
 function toEnvelope(record: RunEventRecord): SseEnvelope {
@@ -60,9 +78,11 @@ function toEnvelope(record: RunEventRecord): SseEnvelope {
 export class RunHub {
   readonly #runs = new Map<string, RunState>()
   readonly #store: RunStore
+  readonly #logger: RunHubLogger | undefined
 
   constructor(options: RunHubOptions) {
     this.#store = options.store
+    this.#logger = options.logger
   }
 
   get store(): RunStore {
@@ -191,13 +211,14 @@ export class RunHub {
     return 'INTERNAL'
   }
 
-  /** 请求取消；只对仍在执行的 run 生效。 */
+  /** 请求取消；只对仍在执行且尚未发出终态的 run 生效。 */
   async cancel(runId: string, viewerId: string): Promise<CancelOutcome> {
     const run = await this.#store.get(runId)
     if (!run || run.ownerId !== viewerId) return 'not_found'
 
     const state = this.#runs.get(runId)
-    if (!state || state.done || isTerminal(run.status)) return 'finished'
+    // 收口已开始或 run.end 已发出时，取消不得再改写终态。
+    if (!state || state.done || state.finalizing !== undefined || state.runEndStatus !== undefined || isTerminal(run.status)) return 'finished'
 
     if (state.stopReason === undefined) {
       state.stopReason = 'cancelled'
@@ -227,6 +248,7 @@ export class RunHub {
 
       if (envelope.type === 'run.end') {
         const status = (envelope.payload as { status?: unknown } | undefined)?.status
+        if (status === 'completed' || status === 'failed' || status === 'cancelled') state.runEndStatus ??= status
         if (status === 'failed') failed = true
       }
 
@@ -269,21 +291,7 @@ export class RunHub {
       try {
         await state.eventWrites
         if (state.writeError) failed = true
-
-        try {
-          if (state.stopReason === 'cancelled') {
-            await this.#transition(state.id, 'Cancelled', { endedAt: new Date().toISOString() })
-          } else if (state.stopReason === 'timeout') {
-            await this.#transition(state.id, 'Failed', { endedAt: new Date().toISOString(), errorCode: 'TIMEOUT' })
-          } else if (failed) {
-            await this.#transition(state.id, 'Failed', { endedAt: new Date().toISOString(), errorCode: await this.#failureCode(state.id) })
-          } else {
-            await this.#transition(state.id, 'Verifying')
-            await this.#transition(state.id, 'Completed', { endedAt: new Date().toISOString() })
-          }
-        } catch {
-          // 状态迁移失败也要结束订阅；具体错误由持久化状态与调用方处理。
-        }
+        await this.#settle(state, failed)
       } finally {
         state.done = true
         for (const listener of [...state.endListeners]) {
@@ -297,6 +305,73 @@ export class RunHub {
         state.endListeners.clear()
         this.#runs.delete(state.id)
       }
+    }
+  }
+
+  /**
+   * 终态只写一次；判断依据是已发出的 run.end（即时视图）与取消标记，
+   * 写不进库时以库为准：兜底写 Failed 并留痕，绝不让 run 停在 Verifying。
+   */
+  async #settle(state: RunState, failed: boolean): Promise<void> {
+    if (state.finalizing === undefined) state.finalizing = this.#finalizeRun(state, failed)
+
+    try {
+      await state.finalizing
+    } catch (error) {
+      await this.#recoverTerminalWrite(state, error)
+    }
+  }
+
+  async #finalizeRun(state: RunState, failed: boolean): Promise<void> {
+    const endedAt = new Date().toISOString()
+    const end = state.runEndStatus
+
+    // 事件没写进库时不能宣称 Completed：库是权威终态，落 Failed 才留下证据。
+    if (state.writeError !== undefined) {
+      await this.#finish(state, 'Failed', { endedAt, errorCode: 'INTERNAL' })
+      return
+    }
+    if (end === 'cancelled' || (end === undefined && state.stopReason === 'cancelled')) {
+      await this.#finish(state, 'Cancelled', { endedAt })
+      return
+    }
+    if (state.stopReason === 'timeout') {
+      await this.#finish(state, 'Failed', { endedAt, errorCode: 'TIMEOUT' })
+      return
+    }
+    if (end === 'failed' || failed) {
+      await this.#finish(state, 'Failed', { endedAt, errorCode: await this.#failureCode(state.id) })
+      return
+    }
+
+    await this.#transition(state.id, 'Verifying')
+    await this.#finish(state, 'Completed', { endedAt })
+  }
+
+  /** 落终态；存储侧条件更新命中 0 行说明已有终态，以库里的为准。 */
+  async #finish(state: RunState, status: TaskStatus, patch: { endedAt: string; errorCode?: ErrorCode }): Promise<void> {
+    state.terminalTarget = status
+    const written = await this.#store.finalize(state.id, status, patch)
+    const saved = written ? status : (await this.#store.get(state.id))?.status
+    if (saved !== undefined) state.status = saved
+  }
+
+  /**
+   * 终态写失败的兜底：先留痕，再写一次 Failed/INTERNAL。
+   * 兜底也可能失败（锁还在），此时内存视图标 Failed，重启后由 reconcile 收敛。
+   */
+  async #recoverTerminalWrite(state: RunState, error: unknown): Promise<void> {
+    const target = state.terminalTarget ?? 'Failed'
+    const busy = error instanceof StoreBusyError
+    this.#logger?.error({ err: error, runId: state.id, target, errorType: busy ? 'STORE_BUSY' : 'OTHER' }, '终态写入失败，以 Failed/INTERNAL 兜底')
+
+    try {
+      const written = await this.#store.finalize(state.id, 'Failed', { endedAt: new Date().toISOString(), errorCode: 'INTERNAL' })
+      const saved = written ? 'Failed' : (await this.#store.get(state.id))?.status
+      if (saved !== undefined) state.status = saved
+    } catch (fallbackError) {
+      this.#logger?.error({ err: fallbackError, runId: state.id, target: 'Failed' }, '兜底终态写入仍失败')
+      state.status = 'Failed'
     }
   }
 }

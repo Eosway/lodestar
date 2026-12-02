@@ -71,6 +71,12 @@ export interface RunStore {
   list(filter?: RunFilter): Promise<readonly RunRecord[]>
   findByIdempotencyKey(ownerId: string, key: string): Promise<RunRecord | undefined>
   updateStatus(runId: string, status: TaskStatus, patch?: Partial<Pick<RunRecord, 'startedAt' | 'endedAt' | 'errorCode'>>): Promise<RunRecord>
+  /**
+   * 写终态：仅当当前状态不是终态时生效，返回是否真的写入。
+   * 判定与写入在同一条语句（或同一段同步代码）内完成，保证终态只写一次。
+   * patch 里未传的字段保持库里原值；run 不存在时抛错而不是静默返回 false。
+   */
+  finalize(runId: string, status: TaskStatus, patch?: Partial<Pick<RunRecord, 'startedAt' | 'endedAt' | 'errorCode'>>): Promise<boolean>
   appendEvent(event: RunEventRecord): Promise<void>
   events(runId: string, afterSeq?: number, limit?: number): Promise<readonly RunEventRecord[]>
   appendToolInvocation(record: ToolInvocationRecord): Promise<void>

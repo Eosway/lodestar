@@ -57,4 +57,13 @@ describe('MemoryRunStore', () => {
 
     expect(await store.toolInvocations('run-1')).toHaveLength(1)
   })
+
+  it('终态只写一次，第二次 finalize 不生效', async () => {
+    const store = new MemoryRunStore()
+    await store.create(run)
+
+    expect(await store.finalize('run-1', 'Completed', { endedAt: run.createdAt })).toBe(true)
+    expect(await store.finalize('run-1', 'Cancelled', { endedAt: run.createdAt })).toBe(false)
+    expect((await store.get('run-1'))?.status).toBe('Completed')
+  })
 })

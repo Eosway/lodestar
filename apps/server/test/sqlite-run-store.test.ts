@@ -1,10 +1,11 @@
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 
 import { afterEach, describe, expect, it } from 'vitest'
 
-import { SqliteRunStore } from '../src/store/index.js'
+import { SqliteRunStore, StoreBusyError } from '../src/store/index.js'
 
 const dirs: string[] = []
 
@@ -132,6 +133,91 @@ describe('SqliteRunStore', () => {
     await store.appendEvent({ runId: 'run-1', seq: 1, type: 'run.start', at: run.createdAt, payload: {} })
 
     await expect(store.appendEvent({ runId: 'run-1', seq: 1, type: 'run.start', at: run.createdAt, payload: {} })).rejects.toThrow()
+    store.close()
+  })
+
+  it('连接建立时设置 busy_timeout，可按构造参数覆盖', async () => {
+    const fallback = new SqliteRunStore(await databasePath())
+    expect(fallback.busyTimeoutMs).toBe(5000)
+    fallback.close()
+
+    const custom = new SqliteRunStore(await databasePath(), { busyTimeoutMs: 250 })
+    expect(custom.busyTimeoutMs).toBe(250)
+    custom.close()
+  })
+
+  it('写锁被占时按 busy_timeout 等待后抛可判别的 StoreBusyError', async () => {
+    const path = await databasePath()
+    const store = new SqliteRunStore(path, { busyTimeoutMs: 150 })
+    await store.create(run)
+
+    const blocker = new DatabaseSync(path)
+    blocker.exec('BEGIN IMMEDIATE')
+    const startedAt = Date.now()
+    let failure: unknown
+    try {
+      await store.appendEvent({ runId: 'run-1', seq: 1, type: 'run.start', at: run.createdAt, payload: {} })
+    } catch (error) {
+      failure = error
+    } finally {
+      const waited = Date.now() - startedAt
+      blocker.exec('COMMIT')
+      blocker.close()
+      expect(waited).toBeGreaterThanOrEqual(100)
+      expect(waited).toBeLessThan(5000)
+    }
+
+    expect(failure).toBeInstanceOf(StoreBusyError)
+    expect((failure as StoreBusyError).code).toBe('STORE_BUSY')
+    expect((failure as StoreBusyError).operation).toBe('appendEvent')
+    expect(await store.events('run-1')).toEqual([])
+
+    // 锁释放后同一连接仍可写入，说明超时没有把连接留在半开事务里。
+    await store.appendEvent({ runId: 'run-1', seq: 1, type: 'run.start', at: run.createdAt, payload: {} })
+    expect((await store.events('run-1')).map((event) => event.seq)).toEqual([1])
+    store.close()
+  })
+
+  it('create / updateStatus / prune 撞锁也抛可判别的 StoreBusyError', async () => {
+    const path = await databasePath()
+    const store = new SqliteRunStore(path, { busyTimeoutMs: 30 })
+    await store.create(run)
+    await store.create({ ...run, id: 'run-2', taskId: 'run-2' })
+
+    const blocker = new DatabaseSync(path)
+    blocker.exec('BEGIN IMMEDIATE')
+    const failures: unknown[] = []
+    try {
+      await store.create({ ...run, id: 'run-3', taskId: 'run-3' }).catch((error: unknown) => failures.push(error))
+      await store.updateStatus('run-1', 'Running').catch((error: unknown) => failures.push(error))
+      await store.prune('2099-01-01T00:00:00.000Z').catch((error: unknown) => failures.push(error))
+    } finally {
+      blocker.exec('COMMIT')
+      blocker.close()
+    }
+
+    expect(failures).toHaveLength(3)
+    expect(failures.map((error) => (error as StoreBusyError).operation)).toEqual(['create', 'updateStatus', 'prune'])
+    for (const error of failures) {
+      expect(error).toBeInstanceOf(StoreBusyError)
+      expect((error as StoreBusyError).code).toBe('STORE_BUSY')
+    }
+
+    // 锁释放后写路径恢复，说明失败没有留下半开状态。
+    expect((await store.get('run-1'))?.status).toBe('Created')
+    store.close()
+  })
+
+  it('终态只写一次：第二次 finalize 不生效', async () => {
+    const store = new SqliteRunStore(await databasePath())
+    await store.create(run)
+
+    expect(await store.finalize('run-1', 'Completed', { endedAt: run.createdAt })).toBe(true)
+    expect(await store.finalize('run-1', 'Cancelled', { endedAt: run.createdAt })).toBe(false)
+
+    const saved = await store.get('run-1')
+    expect(saved?.status).toBe('Completed')
+    expect(saved?.errorCode).toBeUndefined()
     store.close()
   })
 })

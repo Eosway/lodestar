@@ -2,8 +2,9 @@ import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 
-import type { ErrorCode, SseEventType, TaskStatus } from '@eosway/lodestar-spec'
+import { TERMINAL_STATUSES, type ErrorCode, type SseEventType, type TaskStatus } from '@eosway/lodestar-spec'
 
+import { StoreBusyError } from './errors.js'
 import type { InvocationFilter, RunEventRecord, RunFilter, RunRecord, RunStore, ToolInvocationRecord } from './types.js'
 
 interface RunRow {
@@ -119,6 +120,25 @@ function ensureParent(path: string): void {
   mkdirSync(dirname(path), { recursive: true })
 }
 
+const DEFAULT_BUSY_TIMEOUT_MS = 5000
+const SQLITE_BUSY = 5
+const SQLITE_LOCKED = 6
+
+export interface SqliteRunStoreOptions {
+  /** 写锁等待上限（毫秒）；缺省 5000，0 表示立刻失败。 */
+  readonly busyTimeoutMs?: number
+}
+
+function isBusyError(error: unknown): boolean {
+  const errcode = (error as { errcode?: unknown }).errcode
+  return errcode === SQLITE_BUSY || errcode === SQLITE_LOCKED
+}
+
+/** 锁等待超时换成可判别错误；其他错误原样抛出，不改既有语义。 */
+function toStoreError(operation: string, error: unknown): unknown {
+  return isBusyError(error) ? new StoreBusyError(operation, error) : error
+}
+
 /**
  * SQLite RunStore：单机第一阶段实现。
  *
@@ -127,9 +147,11 @@ function ensureParent(path: string): void {
 export class SqliteRunStore implements RunStore {
   readonly #db: DatabaseSync
 
-  constructor(path: string) {
+  constructor(path: string, options: SqliteRunStoreOptions = {}) {
     ensureParent(path)
     this.#db = new DatabaseSync(path)
+    const busyTimeoutMs = Math.max(0, Math.trunc(options.busyTimeoutMs ?? DEFAULT_BUSY_TIMEOUT_MS))
+    this.#db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs}`)
     this.#db.exec('PRAGMA foreign_keys = ON')
     this.#db.exec('PRAGMA journal_mode = WAL')
     this.#db.exec(`
@@ -183,6 +205,26 @@ export class SqliteRunStore implements RunStore {
     this.#ensureInvocationColumns()
   }
 
+  /** 当前连接实际生效的写锁等待上限，读自 `PRAGMA busy_timeout`。 */
+  get busyTimeoutMs(): number {
+    const row = this.#db.prepare('PRAGMA busy_timeout').get() as unknown as { timeout: number }
+    return Number(row.timeout)
+  }
+
+  /**
+   * 所有写路径的唯一入口：同步执行单条语句，并把锁等待超时归一成 `StoreBusyError`。
+   *
+   * 单条语句本身原子，所以这里不开事务；本方法不提供跨语句原子性，
+   * 需要「多条写入要么全落要么全不落」时应另加显式事务方法，而不是依赖调用顺序。
+   */
+  #write(operation: string, write: () => void): void {
+    try {
+      write()
+    } catch (error) {
+      throw toStoreError(operation, error)
+    }
+  }
+
   #ensureRunColumns(): void {
     const columns = new Set((this.#db.prepare('PRAGMA table_info(runs)').all() as unknown as Array<{ name: string }>).map((column) => column.name))
     if (!columns.has('task_id')) this.#db.exec('ALTER TABLE runs ADD COLUMN task_id TEXT')
@@ -213,24 +255,26 @@ export class SqliteRunStore implements RunStore {
   }
 
   async create(run: RunRecord): Promise<void> {
-    this.#db
-      .prepare(
-        `INSERT INTO runs (id, task_id, owner_id, owner_name, status, input, created_at, started_at, ended_at, error_code, idempotency_key)
+    this.#write('create', () => {
+      this.#db
+        .prepare(
+          `INSERT INTO runs (id, task_id, owner_id, owner_name, status, input, created_at, started_at, ended_at, error_code, idempotency_key)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(
-        run.id,
-        run.taskId,
-        run.ownerId,
-        run.ownerName ?? null,
-        run.status,
-        run.input,
-        run.createdAt,
-        run.startedAt ?? null,
-        run.endedAt ?? null,
-        run.errorCode ?? null,
-        run.idempotencyKey ?? null
-      )
+        )
+        .run(
+          run.id,
+          run.taskId,
+          run.ownerId,
+          run.ownerName ?? null,
+          run.status,
+          run.input,
+          run.createdAt,
+          run.startedAt ?? null,
+          run.endedAt ?? null,
+          run.errorCode ?? null,
+          run.idempotencyKey ?? null
+        )
+    })
   }
 
   async get(runId: string): Promise<RunRecord | undefined> {
@@ -269,17 +313,45 @@ export class SqliteRunStore implements RunStore {
     if (!current) throw new Error(`run 不存在：${runId}`)
 
     const next: RunRecord = { ...current, ...patch, status }
-    this.#db
-      .prepare('UPDATE runs SET status = ?, started_at = ?, ended_at = ?, error_code = ? WHERE id = ?')
-      .run(next.status, next.startedAt ?? null, next.endedAt ?? null, next.errorCode ?? null, runId)
+    this.#write('updateStatus', () => {
+      this.#db
+        .prepare('UPDATE runs SET status = ?, started_at = ?, ended_at = ?, error_code = ? WHERE id = ?')
+        .run(next.status, next.startedAt ?? null, next.endedAt ?? null, next.errorCode ?? null, runId)
+    })
 
     return next
   }
 
+  /**
+   * 判定与写入是同一条 UPDATE：`NOT IN (终态)` 命中 0 行即已写过终态。
+   * 未传的 patch 字段保持原值（与内存实现一致）；run 不存在时抛错。
+   */
+  async finalize(runId: string, status: TaskStatus, patch: Partial<Pick<RunRecord, 'startedAt' | 'endedAt' | 'errorCode'>> = {}): Promise<boolean> {
+    const terminalSlots = TERMINAL_STATUSES.map(() => '?').join(', ')
+    let changes = 0
+    this.#write('finalize', () => {
+      changes = Number(
+        this.#db
+          .prepare(
+            `UPDATE runs SET status = ?, started_at = COALESCE(?, started_at), ended_at = COALESCE(?, ended_at), error_code = COALESCE(?, error_code)
+           WHERE id = ? AND status NOT IN (${terminalSlots})`
+          )
+          .run(status, patch.startedAt ?? null, patch.endedAt ?? null, patch.errorCode ?? null, runId, ...TERMINAL_STATUSES).changes
+      )
+    })
+
+    if (changes > 0) return true
+    const exists = this.#db.prepare('SELECT 1 AS hit FROM runs WHERE id = ?').get(runId)
+    if (exists === undefined) throw new Error(`run 不存在：${runId}`)
+    return false
+  }
+
   async appendEvent(event: RunEventRecord): Promise<void> {
-    this.#db
-      .prepare('INSERT INTO run_events (run_id, seq, type, at, payload) VALUES (?, ?, ?, ?, ?)')
-      .run(event.runId, event.seq, event.type, event.at, JSON.stringify(event.payload))
+    this.#write('appendEvent', () => {
+      this.#db
+        .prepare('INSERT INTO run_events (run_id, seq, type, at, payload) VALUES (?, ?, ?, ?, ?)')
+        .run(event.runId, event.seq, event.type, event.at, JSON.stringify(event.payload))
+    })
   }
 
   async events(runId: string, afterSeq = 0, limit?: number): Promise<readonly RunEventRecord[]> {
@@ -293,31 +365,33 @@ export class SqliteRunStore implements RunStore {
   }
 
   async appendToolInvocation(record: ToolInvocationRecord): Promise<void> {
-    this.#db
-      .prepare(
-        `INSERT INTO tool_invocations (id, run_id, task_id, step_index, purpose, capset, capset_version, tool, args_hash, ok, code, actor_id, actor_name, risk_level, reason, http_status, elapsed_ms, created_at)
+    this.#write('appendToolInvocation', () => {
+      this.#db
+        .prepare(
+          `INSERT INTO tool_invocations (id, run_id, task_id, step_index, purpose, capset, capset_version, tool, args_hash, ok, code, actor_id, actor_name, risk_level, reason, http_status, elapsed_ms, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(
-        record.id,
-        record.runId,
-        record.taskId ?? null,
-        record.stepIndex,
-        record.purpose ?? null,
-        record.capset ?? null,
-        record.capsetVersion ?? null,
-        record.tool,
-        record.argsHash,
-        record.ok ? 1 : 0,
-        record.code ?? null,
-        record.actorId ?? null,
-        record.actorName ?? null,
-        record.riskLevel ?? null,
-        record.reason ?? null,
-        record.httpStatus ?? null,
-        record.elapsedMs,
-        record.createdAt
-      )
+        )
+        .run(
+          record.id,
+          record.runId,
+          record.taskId ?? null,
+          record.stepIndex,
+          record.purpose ?? null,
+          record.capset ?? null,
+          record.capsetVersion ?? null,
+          record.tool,
+          record.argsHash,
+          record.ok ? 1 : 0,
+          record.code ?? null,
+          record.actorId ?? null,
+          record.actorName ?? null,
+          record.riskLevel ?? null,
+          record.reason ?? null,
+          record.httpStatus ?? null,
+          record.elapsedMs,
+          record.createdAt
+        )
+    })
   }
 
   async toolInvocations(runId: string, filter: InvocationFilter = {}): Promise<readonly ToolInvocationRecord[]> {
@@ -347,8 +421,11 @@ export class SqliteRunStore implements RunStore {
   }
 
   async prune(before: string): Promise<number> {
-    const result = this.#db.prepare('DELETE FROM runs WHERE created_at < ?').run(before)
-    return Number(result.changes)
+    let removed = 0
+    this.#write('prune', () => {
+      removed = Number(this.#db.prepare('DELETE FROM runs WHERE created_at < ?').run(before).changes)
+    })
+    return removed
   }
 
   close(): void {

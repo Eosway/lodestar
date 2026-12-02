@@ -89,7 +89,7 @@ const identity =
       })
     : createHeaderIdentityResolver()
 
-const hub = new RunHub({ store })
+const hub = new RunHub({ store, logger })
 await hub.reconcile()
 
 const scopePolicy = process.env.LODESTAR_SCOPE_POLICY === 'enforce' ? 'enforce' : 'ignore'

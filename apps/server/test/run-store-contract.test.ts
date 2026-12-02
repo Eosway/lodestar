@@ -1,0 +1,71 @@
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+import { afterEach, describe, expect, it } from 'vitest'
+
+import { MemoryRunStore, SqliteRunStore, type RunStore } from '../src/store/index.js'
+
+interface StoreHandle {
+  readonly store: RunStore
+  close(): void
+}
+
+const tempDirs: string[] = []
+
+async function sqliteHandle(): Promise<StoreHandle> {
+  const dir = await mkdtemp(join(tmpdir(), 'lodestar-contract-'))
+  tempDirs.push(dir)
+  const store = new SqliteRunStore(join(dir, 'runs.db'))
+  return { store, close: () => store.close() }
+}
+
+/** 同一组断言跑两个实现：语义分裂会立刻暴露。 */
+const implementations: ReadonlyArray<readonly [string, () => Promise<StoreHandle>]> = [
+  ['MemoryRunStore', () => Promise.resolve({ store: new MemoryRunStore(), close: () => {} })],
+  ['SqliteRunStore', sqliteHandle],
+]
+
+const base = {
+  id: 'run-1',
+  taskId: 'run-1',
+  ownerId: 'u1',
+  ownerName: 'alice',
+  input: '查报警',
+  createdAt: '2026-11-30T00:00:00.000Z',
+}
+
+afterEach(async () => {
+  for (const dir of tempDirs.splice(0)) await rm(dir, { recursive: true, force: true })
+})
+
+describe.each(implementations)('%s 的 finalize 契约', (_name, make) => {
+  it('未传的 patch 字段保持原值，不被清空', async () => {
+    const { store, close } = await make()
+    try {
+      await store.create({ ...base, status: 'Running', endedAt: 'KEEP', errorCode: 'UPSTREAM_UNAUTHORIZED' })
+
+      expect(await store.finalize('run-1', 'Completed', {})).toBe(true)
+
+      const saved = await store.get('run-1')
+      expect(saved?.status).toBe('Completed')
+      expect(saved?.endedAt).toBe('KEEP')
+      expect(saved?.errorCode).toBe('UPSTREAM_UNAUTHORIZED')
+    } finally {
+      close()
+    }
+  })
+
+  it('已写终态返回 false，run 不存在时抛错', async () => {
+    const { store, close } = await make()
+    try {
+      await store.create({ ...base, status: 'Running' })
+
+      expect(await store.finalize('run-1', 'Completed', { endedAt: base.createdAt })).toBe(true)
+      expect(await store.finalize('run-1', 'Cancelled', { endedAt: base.createdAt })).toBe(false)
+      await expect(store.finalize('missing', 'Failed', {})).rejects.toThrow('run 不存在')
+    } finally {
+      close()
+    }
+  })
+})
