@@ -76,11 +76,15 @@ export interface RunStore {
   list(filter?: RunFilter): Promise<readonly RunRecord[]>
   findByIdempotencyKey(ownerId: string, key: string): Promise<RunRecord | undefined>
   /**
-   * 迁移到非终态：已终态的 run 不可回退（判定与写入必须原子，不得先读后全量覆盖）。
+   * 改状态：已终态的 run 不可回退（判定与写入必须原子，不得先读后全量覆盖）。
+   * 目标状态本身可以是终态，但写终态应优先走 `finalize`（「终态只写一次」的唯一入口）。
    * 命中 0 行时两种原因要分开：run 不存在抛 `run 不存在：<id>`，已是终态抛 `RunAlreadyTerminalError`。
    * patch 里未传的字段保持库里原值。
+   *
+   * 返回 `void`：写入成功即完成，本方法不再回读。需要结果就自己再 `get` 一次——
+   * 回读失败若被塞进写入路径，就成了「写成功却报写失败」，会把成功的 run 收口成 Failed。
    */
-  updateStatus(runId: string, status: TaskStatus, patch?: Partial<Pick<RunRecord, 'startedAt' | 'endedAt' | 'errorCode'>>): Promise<RunRecord>
+  updateStatus(runId: string, status: TaskStatus, patch?: Partial<Pick<RunRecord, 'startedAt' | 'endedAt' | 'errorCode'>>): Promise<void>
   /**
    * 写终态：仅当当前状态不是终态时生效，返回是否真的写入。
    * 判定与写入在同一条语句（或同一段同步代码）内完成，保证终态只写一次。

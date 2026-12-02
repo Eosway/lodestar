@@ -159,8 +159,9 @@ function toStoreError(operation: string, error: unknown): unknown {
  * 单条语句本身原子，所以这里不开事务；本方法不提供跨语句原子性，
  * 需要「多条写入要么全落要么全不落」时应另加显式事务方法，而不是依赖调用顺序。
  *
- * 回调返回 Promise 时直接报错：调用方会以为写已完成，实际语句还没跑完，
- * 锁等待与「先写后读」的顺序保证都会失效。
+ * 回调返回 Promise 或 thenable 时直接报错：调用方会以为写已完成，实际语句还没跑完，
+ * 锁等待与「先写后读」的顺序保证都会失效。判定按结构来（看 `then` 是不是函数），
+ * 不按 `instanceof Promise`——后者漏掉 thenable 与跨 realm 的 PromiseLike。
  */
 export function runWrite(operation: string, write: () => void): void {
   let pending: unknown
@@ -169,7 +170,11 @@ export function runWrite(operation: string, write: () => void): void {
   } catch (error) {
     throw toStoreError(operation, error)
   }
-  if (pending instanceof Promise) throw new Error(`写回调必须是同步的：${operation} 返回了 Promise`)
+  if (isThenable(pending)) throw new Error(`写回调必须是同步的：${operation} 返回了 Promise 或 thenable`)
+}
+
+function isThenable(value: unknown): boolean {
+  return typeof (value as { then?: unknown } | null | undefined)?.then === 'function'
 }
 
 /**
@@ -343,8 +348,11 @@ export class SqliteRunStore implements RunStore {
    *
    * 命中 0 行时区分两种原因：run 不存在抛 `run 不存在：<id>`（与 `finalize` 一致），
    * run 已终态抛 `RunAlreadyTerminalError`（业务上的正常拒绝）。未传的 patch 字段保持库里原值。
+   *
+   * 写入成功即返回，不回读：回读失败若从这里抛出去，调用方（`#transition`）会把它当成
+   * 「迁移失败」，进而把已经成功的 run 收口成 Failed。需要结果就自己再 `get`。
    */
-  async updateStatus(runId: string, status: TaskStatus, patch: Partial<Pick<RunRecord, 'startedAt' | 'endedAt' | 'errorCode'>> = {}): Promise<RunRecord> {
+  async updateStatus(runId: string, status: TaskStatus, patch: Partial<Pick<RunRecord, 'startedAt' | 'endedAt' | 'errorCode'>> = {}): Promise<void> {
     const terminalSlots = TERMINAL_STATUSES.map(() => '?').join(', ')
     let changes = 0
     this.#write('updateStatus', () => {
@@ -362,10 +370,6 @@ export class SqliteRunStore implements RunStore {
       if (!this.#exists(runId)) throw new Error(`run 不存在：${runId}`)
       throw new RunAlreadyTerminalError(runId)
     }
-
-    const updated = await this.get(runId)
-    if (!updated) throw new Error(`run 不存在：${runId}`)
-    return updated
   }
 
   /**

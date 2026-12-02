@@ -229,6 +229,35 @@ describe('RunHub persistence', () => {
     expect((await store.get('run-1'))?.status).toBe('Failed')
   })
 
+  it('reconcile 走 finalize：列表与写入之间已被别人收口时视为已收敛，不抛 RunAlreadyTerminalError', async () => {
+    class StaleListStore extends MemoryRunStore {
+      updateStatusCalls = 0
+
+      /** 列表时刻还是非终态，等真正写终态时这里已经是 Completed。 */
+      override async list(): Promise<readonly RunRecord[]> {
+        return [{ id: 'run-1', taskId: 'run-1', ownerId: 'u1', status: 'Running', input: '查报警', createdAt: '2026-11-30T00:00:00.000Z' }]
+      }
+
+      override async updateStatus(
+        runId: string,
+        status: RunRecord['status'],
+        patch: Partial<Pick<RunRecord, 'startedAt' | 'endedAt' | 'errorCode'>> = {}
+      ): Promise<void> {
+        this.updateStatusCalls += 1
+        await super.updateStatus(runId, status, patch)
+      }
+    }
+
+    const store = new StaleListStore()
+    await store.create({ id: 'run-1', taskId: 'run-1', ownerId: 'u1', status: 'Running', input: '查报警', createdAt: '2026-11-30T00:00:00.000Z' })
+    expect(await store.finalize('run-1', 'Completed', { endedAt: '2026-11-30T00:00:01.000Z' })).toBe(true)
+
+    // finalize 命中 0 行说明「已有终态」，这是已收敛，不是错误。
+    await expect(new RunHub({ store }).reconcile()).resolves.toBeUndefined()
+    expect((await store.get('run-1'))?.status).toBe('Completed')
+    expect(store.updateStatusCalls).toBe(0)
+  })
+
   it('run.end 已发出、收口尚未开始时取消返回 finished，事件流不被改写', async () => {
     class GatedAppendStore extends MemoryRunStore {
       #release: (() => void) | undefined
@@ -454,9 +483,9 @@ describe('RunHub persistence', () => {
         runId: string,
         status: RunRecord['status'],
         patch: Partial<Pick<RunRecord, 'startedAt' | 'endedAt' | 'errorCode'>> = {}
-      ): Promise<RunRecord> {
+      ): Promise<void> {
         if (status === 'Verifying') throw new StoreBusyError('updateStatus', new Error('database is locked'))
-        return super.updateStatus(runId, status, patch)
+        await super.updateStatus(runId, status, patch)
       }
     }
 
@@ -481,6 +510,56 @@ describe('RunHub persistence', () => {
     expect(run.errorCode).toBe('INTERNAL')
     expect(logs).toHaveLength(1)
     expect(logs[0]?.context).toMatchObject({ runId: 'run-1', target: 'Completed', errorType: 'STORE_BUSY' })
+  })
+
+  it('迁移到 Verifying 成功后的读库失败，不会把成功的 run 收口成 Failed', async () => {
+    class ReadBackBrokenStore extends MemoryRunStore {
+      #broken = false
+
+      override async updateStatus(
+        runId: string,
+        status: RunRecord['status'],
+        patch: Partial<Pick<RunRecord, 'startedAt' | 'endedAt' | 'errorCode'>> = {}
+      ): Promise<void> {
+        // 先让读库坏掉，再写状态：这样「写成功后回读」若真的存在，会立刻撞上失败。
+        if (status === 'Verifying') this.#broken = true
+        await super.updateStatus(runId, status, patch)
+      }
+
+      override async get(runId: string): Promise<RunRecord | undefined> {
+        if (this.#broken) throw new Error('read-back failed')
+        return super.get(runId)
+      }
+
+      /** 绕过上面的失败注入，供用例断言库里的权威值。 */
+      snapshot(runId: string): Promise<RunRecord | undefined> {
+        return MemoryRunStore.prototype.get.call(this, runId)
+      }
+    }
+
+    const logs: Array<{ context: Record<string, unknown>; message: string }> = []
+    const store = new ReadBackBrokenStore()
+    const hub = new RunHub({
+      store,
+      logger: {
+        error: (context, message) => {
+          logs.push({ context, message })
+        },
+      },
+    })
+
+    await hub.start('run-1', '查报警', owner, (_input, emit) => {
+      emit(envelope(1, 'run.start', { conversationId: 'run-1' }))
+      emit(envelope(2, 'run.end', { status: 'completed' }))
+      return Promise.resolve()
+    })
+    await hub.shutdown(2000)
+
+    // 写完不回读：读库失败不会让「写成功」被降级成「写失败」，更不会兜底改判 Failed。
+    const saved = await store.snapshot('run-1')
+    expect(saved?.status).toBe('Completed')
+    expect(saved?.errorCode).toBeUndefined()
+    expect(logs).toEqual([])
   })
 
   it('终态写入抛普通错误时同样兜底 Failed，错误类型标为 OTHER', async () => {

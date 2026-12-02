@@ -207,12 +207,17 @@ export class RunHub {
     }
   }
 
-  /** 启动时对账：本进程无法恢复的非终态 run 收敛为 Failed。 */
+  /**
+   * 启动时对账：本进程无法恢复的非终态 run 收敛为 Failed。
+   *
+   * 写终态一律走 `finalize`（终态写入的唯一入口）：返回 `false` 说明列表与写入之间有
+   * 别人先写了终态，这属于「已收敛」，不是错误。
+   */
   async reconcile(): Promise<void> {
     const runs = await this.#store.list({ limit: 200 })
     for (const run of runs) {
       if (!isTerminal(run.status)) {
-        await this.#store.updateStatus(run.id, 'Failed', { endedAt: new Date().toISOString(), errorCode: 'INTERNAL' })
+        await this.#store.finalize(run.id, 'Failed', { endedAt: new Date().toISOString(), errorCode: 'INTERNAL' })
       }
     }
   }

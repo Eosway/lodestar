@@ -72,9 +72,11 @@ describe('SqliteRunStore', () => {
       expect((await store.list({ ownerId: 'u1' })).map((item) => item.id)).toEqual(['run-1'])
       expect((await store.list({ status: 'Running' })).map((item) => item.id)).toEqual(['run-2'])
 
-      const next = await store.updateStatus('run-1', 'Running', { startedAt: '2026-11-30T00:00:01.000Z' })
-      expect(next.status).toBe('Running')
-      expect((await store.get('run-1'))?.startedAt).toBe('2026-11-30T00:00:01.000Z')
+      await store.updateStatus('run-1', 'Running', { startedAt: '2026-11-30T00:00:01.000Z' })
+      // `updateStatus` 不回读（见 `RunStore.updateStatus` 契约），需要结果就自己再读一次。
+      const updated = await store.get('run-1')
+      expect(updated?.status).toBe('Running')
+      expect(updated?.startedAt).toBe('2026-11-30T00:00:01.000Z')
     })
   })
 
@@ -334,10 +336,37 @@ describe('SqliteRunStore', () => {
     )
   })
 
-  it('写入口拒绝异步回调：返回 Promise 的 write 直接报错', () => {
+  it('写入口拒绝异步回调：返回 Promise 或 thenable 的 write 直接报错', () => {
     // TS 允许把 `() => Promise<void>` 赋给 `() => void`，事务/顺序保证会在运行时悄悄失效。
     expect(() => runWrite('create', (() => Promise.resolve()) as () => void)).toThrow('写回调必须是同步的')
+    // 判定按结构看 `then`，不按 `instanceof Promise`：跨 realm 的 PromiseLike 与自造 deferred 都要拦住。
+    expect(() => runWrite('create', (() => ({ then: () => {} })) as () => void)).toThrow('写回调必须是同步的')
     expect(() => runWrite('create', () => {})).not.toThrow()
+  })
+
+  it('updateStatus 写入后不回读：调用方不取返回值时不再多读一次', async () => {
+    const handle = await openStore()
+    class CountingStore extends SqliteRunStore {
+      getCalls = 0
+
+      override async get(runId: string) {
+        this.getCalls += 1
+        return super.get(runId)
+      }
+    }
+
+    const store = new CountingStore(handle.path)
+    try {
+      await store.create(run)
+      await store.updateStatus('run-1', 'Running')
+
+      // 回读若留在写入路径里，一次写入就会多读一次库；读失败还会被上层当成迁移失败。
+      expect(store.getCalls).toBe(0)
+      expect((await store.get('run-1'))?.status).toBe('Running')
+    } finally {
+      store.close()
+      handle.close()
+    }
   })
 
   it('终态只写一次：第二次 finalize 不生效', async () => {

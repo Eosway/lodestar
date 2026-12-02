@@ -73,12 +73,14 @@ describe.each(implementations)('%s 的 updateStatus 契约', (_name, make) => {
     try {
       await store.create({ ...base, status: 'Created' })
 
-      const updated = await store.updateStatus('run-1', 'Running', { startedAt: '2026-11-30T00:00:01.000Z' })
-      expect(updated.status).toBe('Running')
-      expect(updated.startedAt).toBe('2026-11-30T00:00:01.000Z')
+      // `updateStatus` 返回 void：写入成功后由用例自己再读一次来断言结果。
+      await store.updateStatus('run-1', 'Running', { startedAt: '2026-11-30T00:00:01.000Z' })
+      const updated = await store.get('run-1')
+      expect(updated?.status).toBe('Running')
+      expect(updated?.startedAt).toBe('2026-11-30T00:00:01.000Z')
 
-      const verified = await store.updateStatus('run-1', 'Verifying')
-      expect(verified.startedAt).toBe('2026-11-30T00:00:01.000Z')
+      await store.updateStatus('run-1', 'Verifying')
+      expect((await store.get('run-1'))?.startedAt).toBe('2026-11-30T00:00:01.000Z')
     } finally {
       close()
     }

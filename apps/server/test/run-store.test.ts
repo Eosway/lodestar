@@ -26,10 +26,12 @@ describe('MemoryRunStore', () => {
     const store = new MemoryRunStore()
     await store.create(run)
 
-    const next = await store.updateStatus('run-1', 'Running', { startedAt: '2026-11-30T00:00:01.000Z' })
+    await store.updateStatus('run-1', 'Running', { startedAt: '2026-11-30T00:00:01.000Z' })
 
-    expect(next.status).toBe('Running')
-    expect(next.startedAt).toBe('2026-11-30T00:00:01.000Z')
+    // `updateStatus` 不回读（见 `RunStore.updateStatus` 契约），需要结果就自己再读一次。
+    const next = await store.get('run-1')
+    expect(next?.status).toBe('Running')
+    expect(next?.startedAt).toBe('2026-11-30T00:00:01.000Z')
   })
 
   it('事件按 seq 过滤且拒绝重复 seq', async () => {

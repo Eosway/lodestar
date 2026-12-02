@@ -52,19 +52,13 @@ export class MemoryRunStore implements RunStore {
     return run ? copyRun(run) : undefined
   }
 
-  /** 与 sqlite 实现同一契约：终态不可回退，run 不存在抛错、已终态抛 `RunAlreadyTerminalError`。 */
-  async updateStatus(
-    runId: string,
-    status: RunRecord['status'],
-    patch: Partial<Pick<RunRecord, 'startedAt' | 'endedAt' | 'errorCode'>> = {}
-  ): Promise<RunRecord> {
+  /** 与 sqlite 实现同一契约：终态不可回退，run 不存在抛错、已终态抛 `RunAlreadyTerminalError`；返回 void，不回读。 */
+  async updateStatus(runId: string, status: RunRecord['status'], patch: Partial<Pick<RunRecord, 'startedAt' | 'endedAt' | 'errorCode'>> = {}): Promise<void> {
     const current = this.#runs.get(runId)
     if (!current) throw new Error(`run 不存在：${runId}`)
     if (isTerminal(current.status)) throw new RunAlreadyTerminalError(runId)
 
-    const next = { ...current, ...patch, status }
-    this.#runs.set(runId, next)
-    return copyRun(next)
+    this.#runs.set(runId, { ...current, ...patch, status })
   }
 
   /** 判定与写入之间没有 await，内存实现里天然原子。 */
