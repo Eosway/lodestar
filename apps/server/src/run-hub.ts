@@ -24,6 +24,7 @@ interface RunState {
   readonly listeners: Set<(event: SseEnvelope) => void>
   readonly endListeners: Set<() => void>
   readonly controller: AbortController
+  status: TaskStatus
   stopReason?: 'cancelled' | 'timeout'
   eventWrites: Promise<void>
   writeError?: unknown
@@ -70,6 +71,11 @@ export class RunHub {
     return this.#runs.has(runId)
   }
 
+  /** 当前内存中的任务状态；run 不在本进程时返回 undefined。 */
+  status(runId: string): TaskStatus | undefined {
+    return this.#runs.get(runId)?.status
+  }
+
   async start(runId: string, input: string, owner: RunOwner, task: RunTask, options: RunStartOptions = {}): Promise<boolean> {
     if (this.#runs.has(runId)) return false
 
@@ -87,6 +93,7 @@ export class RunHub {
       id: runId,
       owner,
       controller: new AbortController(),
+      status: 'Created',
       events: [],
       listeners: new Set(),
       endListeners: new Set(),
@@ -162,6 +169,9 @@ export class RunHub {
     if (!run) throw new Error(`run 不存在：${runId}`)
     assertRunTransition(run.status, to)
     await this.#store.updateStatus(runId, to, patch)
+
+    const state = this.#runs.get(runId)
+    if (state !== undefined) state.status = to
   }
 
   /** 失败终态优先采用最后一次工具调用的错误码，取不到再退回 INTERNAL。 */

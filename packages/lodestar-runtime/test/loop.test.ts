@@ -102,6 +102,13 @@ describe('toAgentTool', () => {
     expect(result.details).toMatchObject({ truncated: true })
   })
 
+  it('写工具在循环里拿不到确认令牌，返回 CONFIRMATION_REQUIRED', async () => {
+    const ctx = buildContext(['alarm:read', 'alarm:close'])
+    const closeTool = ctx.registry.get('alarm.close')!
+
+    await expect(toAgentTool(closeTool, ctx).execute('call-close', {})).rejects.toThrow('CONFIRMATION_REQUIRED')
+  })
+
   it('入参校验失败时把具体字段带给模型', async () => {
     const base = buildContext(['alarm:read'])
     const ctx: RuntimeContext = {

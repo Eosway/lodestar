@@ -1,5 +1,6 @@
 import { CapsetLoadError, createFetchTransport } from '@eosway/lodestar-runtime'
 import { loadCapset } from '@eosway/lodestar-runtime/node'
+import { isWriteKind } from '@eosway/lodestar-spec'
 import { pino } from 'pino'
 
 import { createAgentRunner } from './agent-runner.js'
@@ -39,6 +40,14 @@ const capset = await loadCapset({ dir: required('CAPSET_DIR'), schemas: loadSche
   logger.error({ err: error, issues: error.issues }, '包加载失败')
   process.exit(1)
 })
+
+const writeTools = capset.registry.values().filter((tool) => isWriteKind(tool.manifest.kind))
+if (writeTools.length > 0) {
+  logger.warn(
+    { dimension: 'confirmation', tools: writeTools.map((tool) => tool.manifest.name) },
+    '确认令牌未接入：agent 循环不提供 confirmationToken，写工具调用会返回 CONFIRMATION_REQUIRED'
+  )
+}
 
 for (const diagnostic of capset.diagnostics) {
   logger.warn({ kind: diagnostic.kind, source: diagnostic.source, tool: diagnostic.tool, reason: diagnostic.reason }, 'capset diagnostic')
@@ -80,6 +89,14 @@ const identity =
       })
     : createHeaderIdentityResolver()
 
+const hub = new RunHub({ store })
+await hub.reconcile()
+
+const scopePolicy = process.env.LODESTAR_SCOPE_POLICY === 'enforce' ? 'enforce' : 'ignore'
+if (scopePolicy === 'ignore') {
+  logger.warn({ dimension: 'scope' }, '资源范围维度未启用：授权目前等价于「权限 ∩ 风险等级」')
+}
+
 const run = createAgentRunner({
   registry: capset.registry,
   createTransport: (identity) => createFetchTransport({ baseUrl: backendBaseUrl, authorization: () => identity.authorization }),
@@ -89,10 +106,9 @@ const run = createAgentRunner({
   streamFn: service.streamFn,
   systemPrompt: '你是航标，一个受治理的业务执行助手。需要业务数据时必须调用工具，不要编造数字。',
   maxToolCalls: optionalNumber('LODESTAR_MAX_TOOL_CALLS') ?? 8,
+  readStatus: (runId) => hub.status(runId),
+  scopePolicy,
 })
-
-const hub = new RunHub({ store })
-await hub.reconcile()
 const port = Number(process.env.PORT ?? 8080)
 
 const app = createHttpServer({ hub, identity, createTask: run, logger, runTimeoutMs: optionalNumber('LODESTAR_RUN_TIMEOUT_MS') ?? 60000 })

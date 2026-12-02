@@ -1,7 +1,7 @@
 import type { StreamFn } from '@earendil-works/pi-agent-core'
 import type { Api, Model } from '@earendil-works/pi-ai'
-import type { AuditSink, RuntimeContext, RuntimeTask, ToolRegistry, Transport } from '@eosway/lodestar-runtime'
-import type { SseEnvelope } from '@eosway/lodestar-spec'
+import type { AuditSink, RuntimeContext, RuntimeTask, ScopeCheck, ToolRegistry, Transport } from '@eosway/lodestar-runtime'
+import type { SseEnvelope, TaskStatus } from '@eosway/lodestar-spec'
 import { EventTranslator, createAgent } from '@eosway/lodestar-runtime'
 
 import type { RequestIdentity } from './identity.js'
@@ -22,6 +22,11 @@ export interface AgentRunnerOptions {
   readonly systemPrompt: string
   /** 单次 run 的工具调用上限；缺省由调用方决定。 */
   readonly maxToolCalls?: number
+  /** 读取 run 的实时状态；缺省时沿用静态 status。 */
+  readonly readStatus?: (runId: string) => TaskStatus | undefined
+  /** 资源范围策略：`enforce` 要求提供 scope，`ignore` 表示本阶段不做范围判定。 */
+  readonly scopePolicy?: 'enforce' | 'ignore'
+  readonly scope?: ScopeCheck
 }
 
 /**
@@ -31,6 +36,10 @@ export interface AgentRunnerOptions {
  * run 边界在这里定义，所以不交给 pi 的 agent_start / agent_end。
  */
 export function createAgentRunner(options: AgentRunnerOptions): (runId: string, identity: RequestIdentity) => RunTask {
+  if (options.scopePolicy === 'enforce' && options.scope === undefined) {
+    throw new Error('scopePolicy=enforce 时必须提供 scope')
+  }
+
   return (runId, identity) => async (input: string, emit: (envelope: SseEnvelope) => void, signal: AbortSignal) => {
     const translator = new EventTranslator({ runId, taskId: runId, registry: options.registry })
 
@@ -38,6 +47,8 @@ export function createAgentRunner(options: AgentRunnerOptions): (runId: string, 
     const ctx: RuntimeContext = {
       steps: { next: () => (step += 1) },
       maxToolCalls: options.maxToolCalls,
+      statusProvider: () => options.readStatus?.(runId) ?? options.task.status,
+      scope: options.scope,
       registry: options.registry,
       transport: options.createTransport(identity),
       audit: options.audit,

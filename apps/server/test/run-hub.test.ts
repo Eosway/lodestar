@@ -126,6 +126,31 @@ describe('RunHub persistence', () => {
     expect((await waitForStatus(store, 'run-1', 'Failed')).errorCode).toBe('INTERNAL')
   })
 
+  it('暴露运行中的实时状态，结束后清空', async () => {
+    const store = new MemoryRunStore()
+    const hub = new RunHub({ store })
+    let seen: string | undefined
+
+    await hub.start('run-1', '查报警', owner, async (_input, emit) => {
+      seen = hub.status('run-1')
+      emit(envelope(1, 'run.end', { status: 'completed' }))
+    })
+
+    const started = Date.now() + 1000
+    while (Date.now() < started && seen === undefined) {
+      await new Promise((resolve) => setTimeout(resolve, 5))
+    }
+    expect(seen).toBe('Running')
+
+    await waitForStatus(store, 'run-1', 'Completed')
+
+    const deadline = Date.now() + 1000
+    while (Date.now() < deadline && hub.status('run-1') !== undefined) {
+      await new Promise((resolve) => setTimeout(resolve, 5))
+    }
+    expect(hub.status('run-1')).toBeUndefined()
+  })
+
   it('取消运行中的 run 落到 Cancelled', async () => {
     const store = new MemoryRunStore()
     const hub = new RunHub({ store })

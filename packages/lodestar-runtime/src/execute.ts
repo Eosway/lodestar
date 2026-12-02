@@ -33,6 +33,8 @@ export interface RuntimeContext {
   readonly signal?: AbortSignal
   readonly now?: () => number
   readonly steps?: StepCounter
+  /** 读取任务的实时状态；缺省时使用 `task.status`。 */
+  readonly statusProvider?: () => TaskStatus
   /** 单次 run 允许的工具调用次数上限；未设置表示不限制。 */
   readonly maxToolCalls?: number
 }
@@ -169,7 +171,7 @@ async function verify(ctx: RuntimeContext, tool: RegisteredTool, mapping: Mappin
 
   const composition = compose(
     {
-      status: ctx.task.status,
+      status: ctx.statusProvider?.() ?? ctx.task.status,
       granularity: ctx.task.granularity,
       compensationTools: ctx.compensationTools,
     },
@@ -274,7 +276,7 @@ export async function runTool(ctx: RuntimeContext, call: ToolCall): Promise<Tool
 
   const composition = compose(
     {
-      status: ctx.task.status,
+      status: ctx.statusProvider?.() ?? ctx.task.status,
       granularity: ctx.task.granularity,
       compensationTools: ctx.compensationTools,
     },

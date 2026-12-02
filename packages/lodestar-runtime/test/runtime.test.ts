@@ -170,6 +170,20 @@ describe('runTool', () => {
     expect(calls).toHaveLength(2)
   })
 
+  it('statusProvider 决定组合判定使用的状态', async () => {
+    const running = await runTool(
+      { ...buildContext(new MemoryAuditSink()), statusProvider: () => 'Running' },
+      { tool: 'alarm.query', args: { alarmIds: ['A001'] } }
+    )
+    const queued = await runTool(
+      { ...buildContext(new MemoryAuditSink()), statusProvider: () => 'Queued' },
+      { tool: 'alarm.query', args: { alarmIds: ['A001'] } }
+    )
+
+    expect(running.ok).toBe(true)
+    expect(queued.ok).toBe(false)
+  })
+
   it('入参不符合 inputSchema 时本地拒绝且不出站', async () => {
     const audit = new MemoryAuditSink()
     const ctx: RuntimeContext = {
