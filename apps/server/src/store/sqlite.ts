@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite'
 
 import { TERMINAL_STATUSES, type ErrorCode, type SseEventType, type TaskStatus } from '@eosway/lodestar-spec'
 
-import { StoreBusyError } from './errors.js'
+import { RunAlreadyTerminalError, StoreBusyError } from './errors.js'
 import type { InvocationFilter, InvocationPage, RunEventRecord, RunFilter, RunRecord, RunStore, ToolInvocationRecord } from './types.js'
 
 interface RunRow {
@@ -154,6 +154,25 @@ function toStoreError(operation: string, error: unknown): unknown {
 }
 
 /**
+ * 所有写路径的唯一入口：同步执行单条语句，并把锁等待超时归一成 `StoreBusyError`。
+ *
+ * 单条语句本身原子，所以这里不开事务；本方法不提供跨语句原子性，
+ * 需要「多条写入要么全落要么全不落」时应另加显式事务方法，而不是依赖调用顺序。
+ *
+ * 回调返回 Promise 时直接报错：调用方会以为写已完成，实际语句还没跑完，
+ * 锁等待与「先写后读」的顺序保证都会失效。
+ */
+export function runWrite(operation: string, write: () => void): void {
+  let pending: unknown
+  try {
+    pending = (write as () => unknown)()
+  } catch (error) {
+    throw toStoreError(operation, error)
+  }
+  if (pending instanceof Promise) throw new Error(`写回调必须是同步的：${operation} 返回了 Promise`)
+}
+
+/**
  * SQLite RunStore：单机第一阶段实现。
  *
  * 使用 node:sqlite，不引入原生扩展依赖；接口保持异步，后续可换 PostgreSQL/MySQL。
@@ -229,17 +248,11 @@ export class SqliteRunStore implements RunStore {
   }
 
   /**
-   * 所有写路径的唯一入口：同步执行单条语句，并把锁等待超时归一成 `StoreBusyError`。
-   *
-   * 单条语句本身原子，所以这里不开事务；本方法不提供跨语句原子性，
-   * 需要「多条写入要么全落要么全不落」时应另加显式事务方法，而不是依赖调用顺序。
+   * 所有写路径的统一执行入口，见模块级 `runWrite`：同步执行单条语句、
+   * 把锁等待超时归一成 `StoreBusyError`、拒绝异步回调。
    */
   #write(operation: string, write: () => void): void {
-    try {
-      write()
-    } catch (error) {
-      throw toStoreError(operation, error)
-    }
+    runWrite(operation, write)
   }
 
   #ensureRunColumns(): void {
@@ -325,18 +338,34 @@ export class SqliteRunStore implements RunStore {
     return row ? mapRun(row) : undefined
   }
 
+  /**
+   * 判定与写入是同一条 UPDATE：`NOT IN (终态)` 保证已终态的 run 不会被回退成非终态。
+   *
+   * 命中 0 行时区分两种原因：run 不存在抛 `run 不存在：<id>`（与 `finalize` 一致），
+   * run 已终态抛 `RunAlreadyTerminalError`（业务上的正常拒绝）。未传的 patch 字段保持库里原值。
+   */
   async updateStatus(runId: string, status: TaskStatus, patch: Partial<Pick<RunRecord, 'startedAt' | 'endedAt' | 'errorCode'>> = {}): Promise<RunRecord> {
-    const current = await this.get(runId)
-    if (!current) throw new Error(`run 不存在：${runId}`)
-
-    const next: RunRecord = { ...current, ...patch, status }
+    const terminalSlots = TERMINAL_STATUSES.map(() => '?').join(', ')
+    let changes = 0
     this.#write('updateStatus', () => {
-      this.#db
-        .prepare('UPDATE runs SET status = ?, started_at = ?, ended_at = ?, error_code = ? WHERE id = ?')
-        .run(next.status, next.startedAt ?? null, next.endedAt ?? null, next.errorCode ?? null, runId)
+      changes = Number(
+        this.#db
+          .prepare(
+            `UPDATE runs SET status = ?, started_at = COALESCE(?, started_at), ended_at = COALESCE(?, ended_at), error_code = COALESCE(?, error_code)
+           WHERE id = ? AND status NOT IN (${terminalSlots})`
+          )
+          .run(status, patch.startedAt ?? null, patch.endedAt ?? null, patch.errorCode ?? null, runId, ...TERMINAL_STATUSES).changes
+      )
     })
 
-    return next
+    if (changes === 0) {
+      if (!this.#exists(runId)) throw new Error(`run 不存在：${runId}`)
+      throw new RunAlreadyTerminalError(runId)
+    }
+
+    const updated = await this.get(runId)
+    if (!updated) throw new Error(`run 不存在：${runId}`)
+    return updated
   }
 
   /**
@@ -358,9 +387,12 @@ export class SqliteRunStore implements RunStore {
     })
 
     if (changes > 0) return true
-    const exists = this.#db.prepare('SELECT 1 AS hit FROM runs WHERE id = ?').get(runId)
-    if (exists === undefined) throw new Error(`run 不存在：${runId}`)
+    if (!this.#exists(runId)) throw new Error(`run 不存在：${runId}`)
     return false
+  }
+
+  #exists(runId: string): boolean {
+    return this.#db.prepare('SELECT 1 AS hit FROM runs WHERE id = ?').get(runId) !== undefined
   }
 
   async appendEvent(event: RunEventRecord): Promise<void> {

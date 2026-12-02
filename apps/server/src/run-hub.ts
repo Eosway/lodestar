@@ -381,21 +381,26 @@ export class RunHub {
       return
     }
 
+    // 先登记待写目标：即使下面的 Verifying 迁移就失败，上报的目标也是 Completed，而不是兜底值。
+    state.terminalTarget = 'Completed'
     await this.#transition(state.id, 'Verifying')
     await this.#finish(state, 'Completed', { endedAt })
   }
 
-  /** 落终态；存储侧条件更新命中 0 行说明已有终态，以库里的为准。 */
+  /**
+   * 落终态；返回 false 说明库里已有终态（别的写入者先落），此时以库为准。
+   *
+   * 写成功后不再回读：库里已经有这次写入的终态，多余的读只会引入一种新的失败模式
+   * （「读回失败」被上报告成「写入失败」），与 decision 24 的可判别性承诺相冲突。
+   */
   async #finish(state: RunState, status: TaskStatus, patch: { endedAt: string; errorCode?: ErrorCode }): Promise<void> {
     state.terminalTarget = status
-    const written = await this.#store.finalize(state.id, status, patch)
-    const saved = written ? status : (await this.#store.get(state.id))?.status
-    if (saved !== undefined) state.status = saved
+    if (await this.#store.finalize(state.id, status, patch)) state.status = status
   }
 
   /**
    * 终态写失败的兜底：先留痕，再写一次 Failed/INTERNAL。
-   * 兜底也可能失败（锁还在），此时内存视图标 Failed，重启后由 reconcile 收敛。
+   * 兜底也可能失败（锁还在），此时库里仍停在非终态，由重启后的 reconcile 收敛。
    */
   async #recoverTerminalWrite(state: RunState, error: unknown): Promise<void> {
     const target = state.terminalTarget ?? 'Failed'
@@ -403,12 +408,11 @@ export class RunHub {
     this.#logger?.error({ err: error, runId: state.id, target, errorType: busy ? 'STORE_BUSY' : 'OTHER' }, '终态写入失败，以 Failed/INTERNAL 兜底')
 
     try {
-      const written = await this.#store.finalize(state.id, 'Failed', { endedAt: new Date().toISOString(), errorCode: 'INTERNAL' })
-      const saved = written ? 'Failed' : (await this.#store.get(state.id))?.status
-      if (saved !== undefined) state.status = saved
+      if (await this.#store.finalize(state.id, 'Failed', { endedAt: new Date().toISOString(), errorCode: 'INTERNAL' })) state.status = 'Failed'
     } catch (fallbackError) {
+      // 兜底也失败时不再写内存视图：库里没有终态，内存里写个 Failed 只会骗过读它的人，
+      // 真正的收敛交给重启后的 reconcile。
       this.#logger?.error({ err: fallbackError, runId: state.id, target: 'Failed' }, '兜底终态写入仍失败')
-      state.status = 'Failed'
     }
   }
 }

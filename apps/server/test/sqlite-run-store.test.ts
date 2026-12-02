@@ -5,7 +5,7 @@ import { DatabaseSync } from 'node:sqlite'
 
 import { afterEach, describe, expect, it } from 'vitest'
 
-import { SqliteRunStore, StoreBusyError } from '../src/store/index.js'
+import { runWrite, SqliteRunStore, StoreBusyError } from '../src/store/index.js'
 
 const dirs: string[] = []
 
@@ -255,6 +255,41 @@ describe('SqliteRunStore', () => {
     // 锁释放后写路径恢复，说明失败没有留下半开状态。
     expect((await store.get('run-1'))?.status).toBe('Created')
     store.close()
+  })
+
+  it('appendToolInvocation 撞锁也抛可判别的 StoreBusyError', async () => {
+    const path = await databasePath()
+    const store = new SqliteRunStore(path, { busyTimeoutMs: 30 })
+    await store.create(run)
+
+    const blocker = new DatabaseSync(path)
+    blocker.exec('BEGIN IMMEDIATE')
+    const failure = await store
+      .appendToolInvocation({
+        id: 'audit-1',
+        runId: 'run-1',
+        stepIndex: 1,
+        tool: 'alarm.search',
+        argsHash: 'h',
+        ok: true,
+        elapsedMs: 1,
+        createdAt: run.createdAt,
+      })
+      .catch((error: unknown) => error)
+    blocker.exec('COMMIT')
+    blocker.close()
+
+    expect(failure).toBeInstanceOf(StoreBusyError)
+    expect((failure as StoreBusyError).code).toBe('STORE_BUSY')
+    expect((failure as StoreBusyError).operation).toBe('appendToolInvocation')
+    expect(await store.toolInvocations('run-1')).toEqual([])
+    store.close()
+  })
+
+  it('写入口拒绝异步回调：返回 Promise 的 write 直接报错', () => {
+    // TS 允许把 `() => Promise<void>` 赋给 `() => void`，事务/顺序保证会在运行时悄悄失效。
+    expect(() => runWrite('create', (() => Promise.resolve()) as () => void)).toThrow('写回调必须是同步的')
+    expect(() => runWrite('create', () => {})).not.toThrow()
   })
 
   it('终态只写一次：第二次 finalize 不生效', async () => {

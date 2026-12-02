@@ -402,6 +402,87 @@ describe('RunHub persistence', () => {
     expect(logs[0]?.context.err).toBeInstanceOf(StoreBusyError)
   })
 
+  it('finalize 命中 0 行（库里已有终态）时不再回读，也不记成写入失败', async () => {
+    // 模拟「别的写入者已经落了终态」，且此后一切读取都失败：
+    // 若 #finish 还去回读，这个失败会被升级成「终态写入失败」并触发多余的兜底写。
+    class ReadBackBrokenStore extends MemoryRunStore {
+      readonly finalizeCalls: string[] = []
+      #blockReadBack = false
+
+      override async finalize(
+        _runId: string,
+        status: RunRecord['status'],
+        _patch: Partial<Pick<RunRecord, 'startedAt' | 'endedAt' | 'errorCode'>> = {}
+      ): Promise<boolean> {
+        this.finalizeCalls.push(status)
+        this.#blockReadBack = true
+        return false
+      }
+
+      override async get(runId: string): Promise<RunRecord | undefined> {
+        if (this.#blockReadBack) throw new Error('read-back failed')
+        return super.get(runId)
+      }
+    }
+
+    const logs: Array<{ context: Record<string, unknown>; message: string }> = []
+    const store = new ReadBackBrokenStore()
+    const hub = new RunHub({
+      store,
+      logger: {
+        error: (context, message) => {
+          logs.push({ context, message })
+        },
+      },
+    })
+
+    await hub.start('run-1', '查报警', owner, (_input, emit) => {
+      emit(envelope(1, 'run.start', { conversationId: 'run-1' }))
+      emit(envelope(2, 'run.end', { status: 'completed' }))
+      return Promise.resolve()
+    })
+    await hub.shutdown(2000)
+
+    // 只写一次终态：没有回读，也就没有兜底写；日志里不能出现「写入失败」。
+    expect(store.finalizeCalls).toEqual(['Completed'])
+    expect(logs).toEqual([])
+  })
+
+  it('Verifying 迁移就失败时，上报的目标终态是 Completed 而不是兜底值', async () => {
+    class VerifyingBusyStore extends MemoryRunStore {
+      override async updateStatus(
+        runId: string,
+        status: RunRecord['status'],
+        patch: Partial<Pick<RunRecord, 'startedAt' | 'endedAt' | 'errorCode'>> = {}
+      ): Promise<RunRecord> {
+        if (status === 'Verifying') throw new StoreBusyError('updateStatus', new Error('database is locked'))
+        return super.updateStatus(runId, status, patch)
+      }
+    }
+
+    const logs: Array<{ context: Record<string, unknown>; message: string }> = []
+    const store = new VerifyingBusyStore()
+    const hub = new RunHub({
+      store,
+      logger: {
+        error: (context, message) => {
+          logs.push({ context, message })
+        },
+      },
+    })
+
+    await hub.start('run-1', '查报警', owner, (_input, emit) => {
+      emit(envelope(1, 'run.start', { conversationId: 'run-1' }))
+      emit(envelope(2, 'run.end', { status: 'completed' }))
+      return Promise.resolve()
+    })
+
+    const run = await waitForStatus(store, 'run-1', 'Failed')
+    expect(run.errorCode).toBe('INTERNAL')
+    expect(logs).toHaveLength(1)
+    expect(logs[0]?.context).toMatchObject({ runId: 'run-1', target: 'Completed', errorType: 'STORE_BUSY' })
+  })
+
   it('终态写入抛普通错误时同样兜底 Failed，错误类型标为 OTHER', async () => {
     class BrokenOnceStore extends MemoryRunStore {
       #tripped = false

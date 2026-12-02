@@ -13,3 +13,20 @@ export class StoreBusyError extends Error {
     this.operation = operation
   }
 }
+
+/**
+ * 存储层可判别错误：对已终态的 run 做状态迁移。
+ *
+ * `updateStatus` 命中 0 行且 run 存在即此错：这是业务上的正常拒绝，
+ * 与「run 不存在」（抛普通 Error）和「存储繁忙」（`StoreBusyError`）分开，调用方无需匹配字符串。
+ */
+export class RunAlreadyTerminalError extends Error {
+  readonly code = 'RUN_ALREADY_TERMINAL'
+  readonly runId: string
+
+  constructor(runId: string) {
+    super(`run 已是终态，不能再改状态：${runId}`)
+    this.name = 'RunAlreadyTerminalError'
+    this.runId = runId
+  }
+}

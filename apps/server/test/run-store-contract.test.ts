@@ -4,7 +4,7 @@ import { join } from 'node:path'
 
 import { afterEach, describe, expect, it } from 'vitest'
 
-import { MemoryRunStore, SqliteRunStore, type RunStore } from '../src/store/index.js'
+import { MemoryRunStore, RunAlreadyTerminalError, SqliteRunStore, type RunStore } from '../src/store/index.js'
 
 interface StoreHandle {
   readonly store: RunStore
@@ -37,6 +37,52 @@ const base = {
 
 afterEach(async () => {
   for (const dir of tempDirs.splice(0)) await rm(dir, { recursive: true, force: true })
+})
+
+describe.each(implementations)('%s 的 updateStatus 契约', (_name, make) => {
+  it('已终态的 run 不能被回退：抛可判别的 RunAlreadyTerminalError，库里状态不动', async () => {
+    const { store, close } = await make()
+    try {
+      await store.create({ ...base, status: 'Running' })
+      expect(await store.finalize('run-1', 'Completed', { endedAt: 'KEEP', errorCode: 'UPSTREAM_UNAUTHORIZED' })).toBe(true)
+
+      const failure = await store.updateStatus('run-1', 'Running').catch((error: unknown) => error)
+      expect(failure).toBeInstanceOf(RunAlreadyTerminalError)
+      expect((failure as RunAlreadyTerminalError).code).toBe('RUN_ALREADY_TERMINAL')
+
+      const saved = await store.get('run-1')
+      expect(saved?.status).toBe('Completed')
+      expect(saved?.endedAt).toBe('KEEP')
+      expect(saved?.errorCode).toBe('UPSTREAM_UNAUTHORIZED')
+    } finally {
+      close()
+    }
+  })
+
+  it('run 不存在时抛 run 不存在，与「已是终态」区分开', async () => {
+    const { store, close } = await make()
+    try {
+      await expect(store.updateStatus('missing', 'Running')).rejects.toThrow('run 不存在')
+    } finally {
+      close()
+    }
+  })
+
+  it('非终态之间照常迁移，未传的 patch 字段保持原值', async () => {
+    const { store, close } = await make()
+    try {
+      await store.create({ ...base, status: 'Created' })
+
+      const updated = await store.updateStatus('run-1', 'Running', { startedAt: '2026-11-30T00:00:01.000Z' })
+      expect(updated.status).toBe('Running')
+      expect(updated.startedAt).toBe('2026-11-30T00:00:01.000Z')
+
+      const verified = await store.updateStatus('run-1', 'Verifying')
+      expect(verified.startedAt).toBe('2026-11-30T00:00:01.000Z')
+    } finally {
+      close()
+    }
+  })
 })
 
 describe.each(implementations)('%s 的 finalize 契约', (_name, make) => {

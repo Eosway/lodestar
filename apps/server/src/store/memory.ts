@@ -1,5 +1,6 @@
 import { isTerminal } from '@eosway/lodestar-spec'
 
+import { RunAlreadyTerminalError } from './errors.js'
 import type { InvocationFilter, InvocationPage, RunEventRecord, RunFilter, RunRecord, RunStore, ToolInvocationRecord } from './types.js'
 
 function copyRun(run: RunRecord): RunRecord {
@@ -51,6 +52,7 @@ export class MemoryRunStore implements RunStore {
     return run ? copyRun(run) : undefined
   }
 
+  /** 与 sqlite 实现同一契约：终态不可回退，run 不存在抛错、已终态抛 `RunAlreadyTerminalError`。 */
   async updateStatus(
     runId: string,
     status: RunRecord['status'],
@@ -58,6 +60,7 @@ export class MemoryRunStore implements RunStore {
   ): Promise<RunRecord> {
     const current = this.#runs.get(runId)
     if (!current) throw new Error(`run 不存在：${runId}`)
+    if (isTerminal(current.status)) throw new RunAlreadyTerminalError(runId)
 
     const next = { ...current, ...patch, status }
     this.#runs.set(runId, next)

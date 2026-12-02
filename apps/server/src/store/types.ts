@@ -75,6 +75,11 @@ export interface RunStore {
   get(runId: string): Promise<RunRecord | undefined>
   list(filter?: RunFilter): Promise<readonly RunRecord[]>
   findByIdempotencyKey(ownerId: string, key: string): Promise<RunRecord | undefined>
+  /**
+   * 迁移到非终态：已终态的 run 不可回退（判定与写入必须原子，不得先读后全量覆盖）。
+   * 命中 0 行时两种原因要分开：run 不存在抛 `run 不存在：<id>`，已是终态抛 `RunAlreadyTerminalError`。
+   * patch 里未传的字段保持库里原值。
+   */
   updateStatus(runId: string, status: TaskStatus, patch?: Partial<Pick<RunRecord, 'startedAt' | 'endedAt' | 'errorCode'>>): Promise<RunRecord>
   /**
    * 写终态：仅当当前状态不是终态时生效，返回是否真的写入。
