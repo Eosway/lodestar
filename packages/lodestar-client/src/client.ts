@@ -112,7 +112,12 @@ export class LodestarClient {
     return this.#request<RunListResponse>(`/runs${search.length > 0 ? `?${search}` : ''}`, {}, options)
   }
 
-  /** 分页读取已持久化的事件；`nextAfter` 为 null 表示已到末尾。 */
+  /**
+   * 分页读取事件历史。
+   *
+   * 是否还有更多：`nextAfter === null && isTerminal(status)` 才是没有更多；
+   * `nextAfter === null` 且 status 非终态时，后续事件仍会产生。
+   */
   async getRunEvents(runId: string, query: EventQuery = {}, options: RequestOptions = {}): Promise<EventPage> {
     const search = new URLSearchParams()
     if (query.after !== undefined) search.set('after', String(query.after))

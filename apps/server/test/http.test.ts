@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { createHttpServer } from '../src/http.js'
 import { createHeaderIdentityResolver } from '../src/identity.js'
 import { RunHub } from '../src/run-hub.js'
-import { MemoryRunStore } from '../src/store/index.js'
+import { MemoryRunStore, type RunEventRecord } from '../src/store/index.js'
 
 const servers: Array<{ close: () => Promise<void> }> = []
 
@@ -276,8 +276,9 @@ describe('事件历史与审计查询', () => {
     await waitForEvents(base, runId, 3)
 
     const first = (await (await fetch(`${base}/runs/${runId}/events/history?limit=2`, { headers: alice })).json()) as {
-      items: Array<{ seq: number }>
+      items: Array<{ seq: number } & Record<string, unknown>>
       nextAfter: number | null
+      status: string
     }
     expect(first.items.map((item) => item.seq)).toEqual([1, 2])
     expect(first.nextAfter).toBe(2)
@@ -288,6 +289,118 @@ describe('事件历史与审计查询', () => {
     }
     expect(second.items.map((item) => item.seq)).toEqual([3])
     expect(second.nextAfter).toBeNull()
+    // 历史记录与 SSE 帧形状不同：没有协议版本 v（见 client 的 RunEventItem）。
+    expect(Object.keys(first.items[0] ?? {}).sort()).toEqual(['at', 'payload', 'runId', 'seq', 'type'])
+    expect((first.items[0] as { v?: unknown }).v).toBeUndefined()
+    expect(first.status).toBe('Completed')
+  })
+
+  it('活跃 run 的历史不落后于已发出的 SSE 事件，且给出权威 status', async () => {
+    class BlockedWriteStore extends MemoryRunStore {
+      #release: (() => void) | undefined
+      readonly gate = new Promise<void>((resolve) => {
+        this.#release = resolve
+      })
+
+      release(): void {
+        this.#release?.()
+      }
+
+      override async appendEvent(event: RunEventRecord): Promise<void> {
+        await this.gate
+        return super.appendEvent(event)
+      }
+    }
+
+    const store = new BlockedWriteStore()
+    const app = createHttpServer({
+      hub: new RunHub({ store }),
+      identity: createHeaderIdentityResolver(),
+      heartbeatMs: 60000,
+      logger: false,
+      createTask: (runId) => async (_input, emit, signal) => {
+        const at = new Date().toISOString()
+        emit({ v: 1, runId, seq: 1, at, type: 'run.start', payload: { conversationId: runId } })
+        emit({ v: 1, runId, seq: 2, at, type: 'message.delta', payload: { text: '你好' } })
+        await new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve(), { once: true }))
+      },
+    })
+    await app.listen({ port: 0, host: '127.0.0.1' })
+    servers.push({ close: () => app.close() })
+    const base = `http://127.0.0.1:${(app.server.address() as AddressInfo).port}`
+
+    const runId = await createRun(base)
+
+    // 落库被闸门挡住：库里的 run_events 还是空的，但 SSE 已经发出了两条。
+    const page = (await (await fetch(`${base}/runs/${runId}/events/history?limit=100`, { headers: alice })).json()) as {
+      items: Array<Record<string, unknown> & { seq: number }>
+      nextAfter: number | null
+      status: string
+    }
+    expect(await store.events(runId)).toEqual([])
+    expect(page.items.map((item) => item.seq)).toEqual([1, 2])
+    expect(Object.keys(page.items[0] ?? {}).sort()).toEqual(['at', 'payload', 'runId', 'seq', 'type'])
+    expect(page.nextAfter).toBeNull()
+    expect(page.status).toBe('Running')
+
+    // after 超过缓冲区最大 seq：空页 + nextAfter null + 非终态 status，不是 404。
+    const beyond = (await (await fetch(`${base}/runs/${runId}/events/history?after=99`, { headers: alice })).json()) as {
+      items: unknown[]
+      nextAfter: number | null
+      status: string
+    }
+    expect(beyond).toMatchObject({ items: [], nextAfter: null, status: 'Running' })
+
+    store.release()
+    expect((await fetch(`${base}/runs/${runId}/cancel`, { method: 'POST', headers: alice })).status).toBe(202)
+    const deadline = Date.now() + 1000
+    while (Date.now() < deadline) {
+      const detail = (await (await fetch(`${base}/runs/${runId}`, { headers: alice })).json()) as { run: { status: string } }
+      if (detail.run.status === 'Cancelled') break
+      await new Promise((resolve) => setTimeout(resolve, 5))
+    }
+  })
+
+  it('不在本进程的 run 由库供给历史，形状与内存路径一致', async () => {
+    const store = new MemoryRunStore()
+    await store.create({
+      id: 'run-1',
+      taskId: 'run-1',
+      ownerId: 'u1',
+      ownerName: 'alice',
+      status: 'Completed',
+      input: '查报警',
+      createdAt: '2026-11-30T00:00:00.000Z',
+      endedAt: '2026-11-30T00:00:03.000Z',
+    })
+    for (const [seq, type] of [
+      [1, 'run.start'],
+      [2, 'message.delta'],
+      [3, 'run.end'],
+    ] as const) {
+      await store.appendEvent({ runId: 'run-1', seq, type, at: '2026-11-30T00:00:00.000Z', payload: {} })
+    }
+
+    const app = createHttpServer({
+      hub: new RunHub({ store }),
+      identity: createHeaderIdentityResolver(),
+      heartbeatMs: 60000,
+      logger: false,
+      createTask: () => async () => {},
+    })
+    await app.listen({ port: 0, host: '127.0.0.1' })
+    servers.push({ close: () => app.close() })
+    const base = `http://127.0.0.1:${(app.server.address() as AddressInfo).port}`
+
+    const page = (await (await fetch(`${base}/runs/run-1/events/history?limit=100`, { headers: alice })).json()) as {
+      items: Array<Record<string, unknown> & { seq: number }>
+      nextAfter: number | null
+      status: string
+    }
+    expect(page.items.map((item) => item.seq)).toEqual([1, 2, 3])
+    expect(Object.keys(page.items[0] ?? {}).sort()).toEqual(['at', 'payload', 'runId', 'seq', 'type'])
+    expect(page.nextAfter).toBeNull()
+    expect(page.status).toBe('Completed')
   })
 
   it('审计查询按工具与结果过滤并返回总数', async () => {
@@ -307,6 +420,60 @@ describe('事件历史与审计查询', () => {
 
     const denied = await fetch(`${base}/runs/${runId}/invocations`, { headers: bob })
     expect(denied.status).toBe(404)
+  })
+
+  it('审计分页的 total 与 items 同快照：两次查询的实现会被并发插入撕开', async () => {
+    class InterleavingStore extends MemoryRunStore {
+      /** 模拟「查 items 与查 count 之间别人插了一条」——只有在分两次查时才会被触发。 */
+      override async countInvocations(runId: string, filter: Parameters<MemoryRunStore['countInvocations']>[1]): Promise<number> {
+        await this.appendToolInvocation({
+          id: 'late',
+          runId,
+          stepIndex: 9,
+          tool: 'alarm.search',
+          argsHash: 'h',
+          ok: true,
+          elapsedMs: 1,
+          createdAt: '2026-11-30T00:00:09.000Z',
+        })
+        return super.countInvocations(runId, filter)
+      }
+    }
+
+    const store = new InterleavingStore()
+    await store.create({
+      id: 'run-1',
+      taskId: 'run-1',
+      ownerId: 'u1',
+      ownerName: 'alice',
+      status: 'Completed',
+      input: '查报警',
+      createdAt: '2026-11-30T00:00:00.000Z',
+    })
+    for (const [id, createdAt] of [
+      ['a', '2026-11-30T00:00:01.000Z'],
+      ['b', '2026-11-30T00:00:02.000Z'],
+    ] as const) {
+      await store.appendToolInvocation({ id, runId: 'run-1', stepIndex: 1, tool: 'alarm.search', argsHash: 'h', ok: true, elapsedMs: 1, createdAt })
+    }
+
+    const app = createHttpServer({
+      hub: new RunHub({ store }),
+      identity: createHeaderIdentityResolver(),
+      heartbeatMs: 60000,
+      logger: false,
+      createTask: () => async () => {},
+    })
+    await app.listen({ port: 0, host: '127.0.0.1' })
+    servers.push({ close: () => app.close() })
+    const base = `http://127.0.0.1:${(app.server.address() as AddressInfo).port}`
+
+    const page = (await (await fetch(`${base}/runs/run-1/invocations?limit=10`, { headers: alice })).json()) as {
+      items: Array<{ id: string }>
+      total: number
+    }
+    expect(page.items.map((item) => item.id)).toEqual(['a', 'b'])
+    expect(page.total).toBe(page.items.length)
   })
 })
 

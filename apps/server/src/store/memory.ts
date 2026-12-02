@@ -1,6 +1,6 @@
 import { isTerminal } from '@eosway/lodestar-spec'
 
-import type { InvocationFilter, RunEventRecord, RunFilter, RunRecord, RunStore, ToolInvocationRecord } from './types.js'
+import type { InvocationFilter, InvocationPage, RunEventRecord, RunFilter, RunRecord, RunStore, ToolInvocationRecord } from './types.js'
 
 function copyRun(run: RunRecord): RunRecord {
   return { ...run }
@@ -97,9 +97,7 @@ export class MemoryRunStore implements RunStore {
   }
 
   async toolInvocations(runId: string, filter: InvocationFilter = {}): Promise<readonly ToolInvocationRecord[]> {
-    const items = (this.#invocations.get(runId) ?? [])
-      .filter((record) => (filter.tool === undefined || record.tool === filter.tool) && (filter.ok === undefined || record.ok === filter.ok))
-      .sort((left, right) => (left.createdAt < right.createdAt ? -1 : left.createdAt > right.createdAt ? 1 : 0))
+    const items = this.#matching(runId, filter)
 
     const offset = Math.max(0, filter.offset ?? 0)
     const sliced = filter.limit === undefined ? items.slice(offset) : items.slice(offset, offset + Math.max(0, filter.limit))
@@ -107,9 +105,22 @@ export class MemoryRunStore implements RunStore {
   }
 
   async countInvocations(runId: string, filter: Pick<InvocationFilter, 'tool' | 'ok'> = {}): Promise<number> {
-    return (this.#invocations.get(runId) ?? []).filter(
-      (record) => (filter.tool === undefined || record.tool === filter.tool) && (filter.ok === undefined || record.ok === filter.ok)
-    ).length
+    return this.#matching(runId, filter).length
+  }
+
+  /** 一次同步遍历算完 `items` 与 `total`，中间没有 await，不存在并发插队的窗口。 */
+  async invocationsPage(runId: string, filter: InvocationFilter = {}): Promise<InvocationPage> {
+    const items = this.#matching(runId, filter)
+
+    const offset = Math.max(0, filter.offset ?? 0)
+    const sliced = filter.limit === undefined ? items.slice(offset) : items.slice(offset, offset + Math.max(0, filter.limit))
+    return { items: sliced.map(copyInvocation), total: items.length }
+  }
+
+  #matching(runId: string, filter: Pick<InvocationFilter, 'tool' | 'ok'>): ToolInvocationRecord[] {
+    return (this.#invocations.get(runId) ?? [])
+      .filter((record) => (filter.tool === undefined || record.tool === filter.tool) && (filter.ok === undefined || record.ok === filter.ok))
+      .sort((left, right) => (left.createdAt < right.createdAt ? -1 : left.createdAt > right.createdAt ? 1 : 0))
   }
 
   async prune(before: string): Promise<number> {

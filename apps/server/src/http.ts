@@ -162,10 +162,11 @@ export function createHttpServer(options: HttpOptions): FastifyInstance {
     if (after === undefined) return reply.code(400).send({ error: 'invalid_after', message: 'after 必须是非负整数' })
     if (limit === undefined) return reply.code(400).send({ error: 'invalid_limit', message: 'limit 必须是 1-500 的整数' })
 
-    const items = await options.hub.store.events(runId, after, limit)
+    // 活跃 run 读内存缓冲（已发出即已可见），否则读库；判据收在 hub.readHistory 里。
+    const items = options.hub.readHistory(runId, after, limit) ?? (await options.hub.store.events(runId, after, limit))
     const last = items.at(-1)
 
-    return { items, nextAfter: items.length === limit && last !== undefined ? last.seq : null }
+    return { items, nextAfter: items.length === limit && last !== undefined ? last.seq : null, status: run.status }
   })
 
   app.get('/runs/:runId/invocations', async (request, reply) => {
@@ -188,10 +189,8 @@ export function createHttpServer(options: HttpOptions): FastifyInstance {
     if (offset === undefined) return reply.code(400).send({ error: 'invalid_offset', message: 'offset 必须是非负整数' })
 
     const filter = { tool: query.tool, ok: query.ok === undefined ? undefined : query.ok === 'true' }
-    const items = await options.hub.store.toolInvocations(runId, { ...filter, limit, offset })
-    const total = await options.hub.store.countInvocations(runId, filter)
-
-    return { items, total }
+    // items 与 total 走同一条语句的同一快照，不再分两次查询。
+    return options.hub.store.invocationsPage(runId, { ...filter, limit, offset })
   })
 
   app.get('/runs/:runId/events', async (request, reply) => {

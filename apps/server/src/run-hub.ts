@@ -74,6 +74,22 @@ function toEnvelope(record: RunEventRecord): SseEnvelope {
   }
 }
 
+/**
+ * `toEnvelope` 的逆：把内存缓冲里的 SSE 帧压回持久化记录形状。
+ *
+ * 逐字段显式搬运、不用对象展开，避免 `v` 混进历史端点；历史与 SSE 两条路径
+ * 因此拿到同一种记录形状（`RunEventRecord` 由 `SseEnvelope` 派生）。
+ */
+function toRecord(envelope: SseEnvelope): RunEventRecord {
+  return {
+    runId: envelope.runId,
+    seq: envelope.seq,
+    type: envelope.type,
+    at: envelope.at,
+    payload: envelope.payload,
+  }
+}
+
 /** 内存订阅 + 持久化 run 记录。 */
 export class RunHub {
   readonly #runs = new Map<string, RunState>()
@@ -96,6 +112,27 @@ export class RunHub {
   /** 当前内存中的任务状态；run 不在本进程时返回 undefined。 */
   status(runId: string): TaskStatus | undefined {
     return this.#runs.get(runId)?.status
+  }
+
+  /**
+   * 读本进程内存里的历史事件；返回 `undefined` 表示该 run 不在本进程，调用方应读库。
+   *
+   * 「读内存还是读库」这个判据**只**在这里，调用方不要自己查 `has()`：
+   * 内存缓冲是库的超集（`emit` 先入缓冲再排队落库），且 run 从 `#runs` 消失发生在
+   * `eventWrites` 与终态写入之后，所以读内存既不会漏事件，也不会与库交接出空隙。
+   *
+   * 多实例部署时别的进程的活跃 run 会走读库那条路，此时存在落库滞后；第一阶段单实例。
+   */
+  readHistory(runId: string, afterSeq = 0, limit?: number): readonly RunEventRecord[] | undefined {
+    const state = this.#runs.get(runId)
+    if (state === undefined) return undefined
+
+    const items = state.events
+      .filter((event) => event.seq > afterSeq)
+      .sort((left, right) => left.seq - right.seq)
+      .map(toRecord)
+
+    return limit === undefined ? items : items.slice(0, Math.max(0, limit))
   }
 
   async start(runId: string, input: string, owner: RunOwner, task: RunTask, options: RunStartOptions = {}): Promise<boolean> {

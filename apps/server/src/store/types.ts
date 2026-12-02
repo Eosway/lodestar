@@ -1,4 +1,4 @@
-import type { ErrorCode, SseEventType, TaskStatus } from '@eosway/lodestar-spec'
+import type { ErrorCode, SseEnvelope, TaskStatus } from '@eosway/lodestar-spec'
 
 /** 一次 run 的最小持久化记录。 */
 export interface RunRecord {
@@ -17,14 +17,13 @@ export interface RunRecord {
   readonly idempotencyKey?: string
 }
 
-/** 已持久化的 SSE 事件；v 字段由协议版本统一补齐。 */
-export interface RunEventRecord {
-  readonly runId: string
-  readonly seq: number
-  readonly type: SseEventType
-  readonly at: string
-  readonly payload: unknown
-}
+/**
+ * 已持久化的 SSE 事件。
+ *
+ * 从 `SseEnvelope` 派生而不是另写一份字段表：与线上形状的差别**只有**协议版本 `v`
+ * 与 SSE 帧可选的 `taskId`。这样「历史记录」与「SSE 帧」不可能各改各的而后悄悄漂移。
+ */
+export type RunEventRecord = Omit<SseEnvelope, 'v' | 'taskId'>
 
 /** 工具调用记录；一次失败重试会产生多条。 */
 export interface ToolInvocationRecord {
@@ -65,6 +64,12 @@ export interface InvocationFilter {
   readonly offset?: number
 }
 
+/** 审计分页：`total` 是本页同一快照下的匹配总数，不会出现「本页 3 条、总数 4 条」。 */
+export interface InvocationPage {
+  readonly items: readonly ToolInvocationRecord[]
+  readonly total: number
+}
+
 export interface RunStore {
   create(run: RunRecord): Promise<void>
   get(runId: string): Promise<RunRecord | undefined>
@@ -80,8 +85,15 @@ export interface RunStore {
   appendEvent(event: RunEventRecord): Promise<void>
   events(runId: string, afterSeq?: number, limit?: number): Promise<readonly RunEventRecord[]>
   appendToolInvocation(record: ToolInvocationRecord): Promise<void>
+  /** 不分页的原始列表，仅供内部（错误码回溯、详情端点）使用。 */
   toolInvocations(runId: string, filter?: InvocationFilter): Promise<readonly ToolInvocationRecord[]>
+  /** 不分页的匹配条数；与 `toolInvocations` 是两次独立查询，分页端点请用 `invocationsPage`。 */
   countInvocations(runId: string, filter?: Pick<InvocationFilter, 'tool' | 'ok'>): Promise<number>
+  /**
+   * 审计分页：`items` 与 `total` 必须来自同一快照。
+   * 实现不得用「先查 items 再查 count」拼出来，否则并发写入时两者会对不上。
+   */
+  invocationsPage(runId: string, filter?: InvocationFilter): Promise<InvocationPage>
   /** 删除创建时间早于 `before` 的 run 及其事件、调用记录，返回删除的 run 数。 */
   prune(before: string): Promise<number>
 }

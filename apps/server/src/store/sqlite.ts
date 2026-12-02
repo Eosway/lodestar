@@ -5,7 +5,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { TERMINAL_STATUSES, type ErrorCode, type SseEventType, type TaskStatus } from '@eosway/lodestar-spec'
 
 import { StoreBusyError } from './errors.js'
-import type { InvocationFilter, RunEventRecord, RunFilter, RunRecord, RunStore, ToolInvocationRecord } from './types.js'
+import type { InvocationFilter, InvocationPage, RunEventRecord, RunFilter, RunRecord, RunStore, ToolInvocationRecord } from './types.js'
 
 interface RunRow {
   readonly id: string
@@ -115,6 +115,20 @@ function invocationWhere(runId: string, filter: Pick<InvocationFilter, 'tool' | 
   return { where: `WHERE ${clauses.join(' AND ')}`, params }
 }
 
+/**
+ * `LIMIT/OFFSET` 片段。
+ *
+ * SQLite 不接受「只有 OFFSET 没有 LIMIT」，因此只有 offset 时补 `LIMIT -1`（不限条数）；
+ * 两个都缺省时不生成子句，让查询保持最短。
+ */
+function pagingClause(filter: InvocationFilter): { sql: string; params: number[] } {
+  const offset = Math.max(0, filter.offset ?? 0)
+  if (filter.limit === undefined && offset === 0) return { sql: '', params: [] }
+
+  const limit = filter.limit === undefined ? -1 : Math.max(0, filter.limit)
+  return { sql: 'LIMIT ? OFFSET ?', params: [limit, offset] }
+}
+
 function ensureParent(path: string): void {
   if (path === ':memory:') return
   mkdirSync(dirname(path), { recursive: true })
@@ -200,6 +214,9 @@ export class SqliteRunStore implements RunStore {
         created_at TEXT NOT NULL,
         FOREIGN KEY (run_id) REFERENCES runs(id) ON DELETE CASCADE
       );
+
+      -- 审计分页固定按 run_id 过滤、按 (created_at, id) 排序；索引末尾带 id 让排序也走索引。
+      CREATE INDEX IF NOT EXISTS idx_invocations_run_created ON tool_invocations(run_id, created_at, id);
     `)
     this.#ensureRunColumns()
     this.#ensureInvocationColumns()
@@ -396,21 +413,11 @@ export class SqliteRunStore implements RunStore {
 
   async toolInvocations(runId: string, filter: InvocationFilter = {}): Promise<readonly ToolInvocationRecord[]> {
     const { where, params } = invocationWhere(runId, filter)
-    const paging: string[] = []
-    const pagingParams: number[] = []
-
-    if (filter.limit !== undefined) {
-      paging.push('LIMIT ?')
-      pagingParams.push(Math.max(0, filter.limit))
-    }
-    if (filter.offset !== undefined && filter.offset > 0) {
-      paging.push('OFFSET ?')
-      pagingParams.push(filter.offset)
-    }
+    const paging = pagingClause(filter)
 
     const rows = this.#db
-      .prepare(`SELECT * FROM tool_invocations ${where} ORDER BY created_at ASC, id ASC ${paging.join(' ')}`)
-      .all(...params, ...pagingParams) as unknown as InvocationRow[]
+      .prepare(`SELECT * FROM tool_invocations ${where} ORDER BY created_at ASC, id ASC ${paging.sql}`)
+      .all(...params, ...paging.params) as unknown as InvocationRow[]
     return rows.map(mapInvocation)
   }
 
@@ -418,6 +425,21 @@ export class SqliteRunStore implements RunStore {
     const { where, params } = invocationWhere(runId, filter)
     const row = this.#db.prepare(`SELECT COUNT(*) AS n FROM tool_invocations ${where}`).get(...params) as unknown as { n: number }
     return Number(row.n)
+  }
+
+  /**
+   * `COUNT(*) OVER ()` 与 `LIMIT/OFFSET` 在同一条语句里求值，窗口在 LIMIT 之前算完，
+   * 因此 `total` 与本页 `items` 必然来自同一快照，不需要再包一层只读事务。
+   */
+  async invocationsPage(runId: string, filter: InvocationFilter = {}): Promise<InvocationPage> {
+    const { where, params } = invocationWhere(runId, filter)
+    const paging = pagingClause(filter)
+
+    const rows = this.#db
+      .prepare(`SELECT *, COUNT(*) OVER () AS total FROM tool_invocations ${where} ORDER BY created_at ASC, id ASC ${paging.sql}`)
+      .all(...params, ...paging.params) as unknown as Array<InvocationRow & { total: number }>
+
+    return { items: rows.map(mapInvocation), total: rows.length === 0 ? 0 : Number(rows[0]?.total) }
   }
 
   async prune(before: string): Promise<number> {

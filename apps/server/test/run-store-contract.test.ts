@@ -68,4 +68,34 @@ describe.each(implementations)('%s 的 finalize 契约', (_name, make) => {
       close()
     }
   })
+
+  it('审计分页的 total 与 items 同快照：total 是不分页时的条数', async () => {
+    const { store, close } = await make()
+    try {
+      await store.create({ ...base, status: 'Completed' })
+      for (const [id, ok, createdAt] of [
+        ['a', true, '2026-11-30T00:00:01.000Z'],
+        ['b', false, '2026-11-30T00:00:02.000Z'],
+        ['c', true, '2026-11-30T00:00:03.000Z'],
+      ] as const) {
+        await store.appendToolInvocation({ id, runId: 'run-1', stepIndex: 1, tool: 'alarm.search', argsHash: 'h', ok, elapsedMs: 1, createdAt })
+      }
+
+      const all = await store.invocationsPage('run-1')
+      expect(all.items.map((item) => item.id)).toEqual(['a', 'b', 'c'])
+      expect(all.total).toBe(3)
+
+      const paged = await store.invocationsPage('run-1', { limit: 2 })
+      expect(paged.items.map((item) => item.id)).toEqual(['a', 'b'])
+      expect(paged.total).toBe(all.items.length)
+
+      const filtered = await store.invocationsPage('run-1', { ok: true, offset: 1 })
+      expect(filtered.items.map((item) => item.id)).toEqual(['c'])
+      expect(filtered.total).toBe(2)
+
+      expect(await store.invocationsPage('run-1', { tool: 'none' })).toEqual({ items: [], total: 0 })
+    } finally {
+      close()
+    }
+  })
 })

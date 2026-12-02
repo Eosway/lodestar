@@ -17,14 +17,23 @@ describe('LodestarClient 事件与审计分页', () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input)
       urls.push(url)
-      if (url.includes('/events/history')) return json({ items: [], nextAfter: null })
+      if (url.includes('/events/history'))
+        return json({
+          items: [{ runId: 'run-1', seq: 6, type: 'message.delta', at: '2026-11-30T00:00:06.000Z', payload: { text: '你好' } }],
+          nextAfter: null,
+          status: 'Completed',
+        })
       if (url.includes('/invocations')) return json({ items: [], total: 0 })
       return json({ error: 'not_found' }, 404)
     })
 
     const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock as unknown as typeof fetch })
 
-    await expect(client.getRunEvents('run-1', { after: 5, limit: 20 })).resolves.toEqual({ items: [], nextAfter: null })
+    const page = await client.getRunEvents('run-1', { after: 5, limit: 20 })
+    expect(page.status).toBe('Completed')
+    expect(page.items.map((item) => item.seq)).toEqual([6])
+    // 历史记录没有协议版本 v：类型与真实响应一致。
+    expect(Object.keys(page.items[0] ?? {}).sort()).toEqual(['at', 'payload', 'runId', 'seq', 'type'])
     await expect(client.getRunInvocations('run-1', { tool: 'alarm.search', ok: false, limit: 10, offset: 20 })).resolves.toEqual({
       items: [],
       total: 0,

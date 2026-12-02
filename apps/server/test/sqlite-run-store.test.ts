@@ -100,6 +100,55 @@ describe('SqliteRunStore', () => {
     store.close()
   })
 
+  it('审计分页的 total 与 items 来自同一快照：limit 小于总数时 total 仍是全量', async () => {
+    const store = new SqliteRunStore(await databasePath())
+    await store.create(run)
+    for (const [id, ok, createdAt] of [
+      ['a', true, '2026-11-30T00:00:01.000Z'],
+      ['b', false, '2026-11-30T00:00:02.000Z'],
+      ['c', true, '2026-11-30T00:00:03.000Z'],
+    ] as const) {
+      await store.appendToolInvocation({ id, runId: 'run-1', stepIndex: 1, tool: 'alarm.search', argsHash: 'h', ok, elapsedMs: 1, createdAt })
+    }
+
+    const all = await store.invocationsPage('run-1')
+    expect(all.items.map((item) => item.id)).toEqual(['a', 'b', 'c'])
+    expect(all.total).toBe(3)
+
+    const paged = await store.invocationsPage('run-1', { limit: 2 })
+    expect(paged.items.map((item) => item.id)).toEqual(['a', 'b'])
+    expect(paged.total).toBe(all.items.length)
+
+    const filtered = await store.invocationsPage('run-1', { ok: true, limit: 1 })
+    expect(filtered.items.map((item) => item.id)).toEqual(['a'])
+    expect(filtered.total).toBe(2)
+
+    const empty = await store.invocationsPage('run-1', { tool: 'none' })
+    expect(empty).toEqual({ items: [], total: 0 })
+
+    store.close()
+  })
+
+  it('审计查询走 (run_id, created_at, id) 索引，不扫全表', async () => {
+    const path = await databasePath()
+    const store = new SqliteRunStore(path)
+    await store.create(run)
+
+    const probe = new DatabaseSync(path)
+    try {
+      const plan = probe
+        .prepare('EXPLAIN QUERY PLAN SELECT *, COUNT(*) OVER () AS total FROM tool_invocations WHERE run_id = ? ORDER BY created_at ASC, id ASC LIMIT ?')
+        .all('run-1', 10) as unknown as Array<{ detail: string }>
+      const detail = plan.map((row) => row.detail).join(' | ')
+
+      expect(detail).toContain('idx_invocations_run_created')
+      expect(detail).not.toContain('SCAN tool_invocations')
+    } finally {
+      probe.close()
+      store.close()
+    }
+  })
+
   it('幂等键按 owner 唯一并可回查', async () => {
     const store = new SqliteRunStore(await databasePath())
     await store.create({ ...run, id: 'run-1', taskId: 'run-1', idempotencyKey: 'idem-1' })

@@ -39,9 +39,24 @@ export interface EventQuery {
   readonly limit?: number
 }
 
+/**
+ * 历史事件（`GET /runs/:runId/events/history` 的 `items`）。
+ *
+ * 字段与 SSE 帧同源（都从 spec 的 `SseEnvelope` 派生），但历史记录**没有**协议版本 `v`，
+ * 也没有 SSE 帧里可选的 `taskId`：服务端返回的是持久化记录，`v` 只在实时流上补齐。
+ */
+export type RunEventItem = Pick<SseEnvelope, 'runId' | 'seq' | 'type' | 'at' | 'payload'>
+
 export interface EventPage {
-  readonly items: readonly SseEnvelope[]
+  readonly items: readonly RunEventItem[]
   readonly nextAfter: number | null
+  /**
+   * run 的权威状态（库里 `runs.status`）。
+   *
+   * `nextAfter === null && isTerminal(status)` → 不会再有新事件；
+   * `nextAfter === null && !isTerminal(status)` → 当前页已到最新，后续事件仍会产生。
+   */
+  readonly status: TaskStatus
 }
 
 export interface InvocationQuery {
