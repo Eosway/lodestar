@@ -102,6 +102,20 @@ describe('toAgentTool', () => {
     expect(result.details).toMatchObject({ truncated: true })
   })
 
+  it('入参校验失败时把具体字段带给模型', async () => {
+    const base = buildContext(['alarm:read'])
+    const ctx: RuntimeContext = {
+      ...base,
+      registry: new ToolRegistry().register({
+        manifest: queryManifest,
+        binding: queryBinding,
+        validateInput: () => ({ ok: false as const, errors: ['/pageSize must be <= 20'] }),
+      }),
+    }
+
+    await expect(toAgentTool(ctx.registry.values()[0], ctx).execute('call-guard', {})).rejects.toThrow('/pageSize must be <= 20')
+  })
+
   it('被治理拒绝时抛错，交给 pi 作为工具错误处理', async () => {
     const ctx = buildContext(['alarm:read'])
     const closeTool = ctx.registry.get('alarm.close')

@@ -338,16 +338,22 @@ export async function runTool(ctx: RuntimeContext, call: ToolCall): Promise<Tool
     return fail(tool, code, `HTTP_STATUS_${response.status}`, { status: response.status }, response.status)
   }
 
-  const successWhen = tool.binding.request.successWhen
-  if (successWhen && !safeAssertion(response.data, successWhen)) {
-    return fail(tool, 'PRECONDITION_FAILED', 'SUCCESS_ASSERTION_FAILED', undefined, response.status)
-  }
+  let data: unknown
+  try {
+    const successWhen = tool.binding.request.successWhen
+    if (successWhen && !safeAssertion(response.data, successWhen)) {
+      return fail(tool, 'PRECONDITION_FAILED', 'SUCCESS_ASSERTION_FAILED', undefined, response.status)
+    }
 
-  const data = applyExtract(tool.binding.request.extract, response.data)
+    data = applyExtract(tool.binding.request.extract, response.data)
 
-  const verification = await verify(ctx, tool, mapping, stepIndex)
-  if (!verification.ok) {
-    return fail(tool, verification.code ?? 'PRECONDITION_FAILED', verification.reason ?? 'VERIFY_FAILED', verification.details, response.status)
+    const verification = await verify(ctx, tool, mapping, stepIndex)
+    if (!verification.ok) {
+      return fail(tool, verification.code ?? 'PRECONDITION_FAILED', verification.reason ?? 'VERIFY_FAILED', verification.details, response.status)
+    }
+  } catch (error) {
+    // 出站已经发生，必须留下失败审计，不能把异常直接抛给上层。
+    return fail(tool, 'INTERNAL', 'RESPONSE_PROCESSING_FAILED', { message: errorMessage(error) }, response.status)
   }
 
   const elapsedMs = clock() - started

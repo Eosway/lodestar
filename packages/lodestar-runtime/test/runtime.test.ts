@@ -207,6 +207,41 @@ describe('runTool', () => {
     expect(result.ok ? result.data : undefined).toEqual({ items: [{ status: 'closed' }, { status: 'closed' }] })
   })
 
+  it('extract 的 [*] 走数组语义', async () => {
+    const audit = new MemoryAuditSink()
+    const binding: Binding = {
+      tool: 'alarm.query',
+      request: { type: 'http', method: 'GET', path: '/api/alert/data/list', extract: { states: '$.data.items[*].status' } },
+    }
+    const ctx: RuntimeContext = {
+      ...buildContext(audit),
+      registry: new ToolRegistry().register({ manifest: queryManifest, binding }),
+    }
+
+    const result = await runTool(ctx, { tool: 'alarm.query', args: { alarmIds: ['A001'] } })
+
+    expect(result.ok ? result.data : undefined).toEqual({ states: ['closed', 'closed'] })
+  })
+
+  it('extract 未命中时失败并留下审计，而不是返回空对象', async () => {
+    const audit = new MemoryAuditSink()
+    const binding: Binding = {
+      tool: 'alarm.query',
+      request: { type: 'http', method: 'GET', path: '/api/alert/data/list', extract: { items: '$.data.nope' } },
+    }
+    const ctx: RuntimeContext = {
+      ...buildContext(audit),
+      registry: new ToolRegistry().register({ manifest: queryManifest, binding }),
+    }
+
+    const result = await runTool(ctx, { tool: 'alarm.query', args: { alarmIds: ['A001'] } })
+
+    expect(result).toEqual(expect.objectContaining({ ok: false, code: 'INTERNAL', reason: 'RESPONSE_PROCESSING_FAILED' }))
+    expect(audit.all()).toHaveLength(1)
+    expect(audit.all()[0].ok).toBe(false)
+    expect(audit.all()[0].code).toBe('INTERNAL')
+  })
+
   it('未声明 extract 时返回完整响应体', async () => {
     const audit = new MemoryAuditSink()
     const result = await runTool(buildContext(audit), { tool: 'alarm.query', args: { alarmIds: ['A001'] } })

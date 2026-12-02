@@ -5,6 +5,14 @@ import type { RegisteredTool } from '../registry.js'
 
 import { clampToolResult } from './tool-result.js'
 
+/** 把失败详情带进工具错误，模型才能按字段纠正重试。 */
+function describeFailure(code: string, reason: string, details?: Record<string, unknown>): string {
+  const errors = details?.errors
+  if (!Array.isArray(errors) || errors.length === 0) return `${code}: ${reason}`
+
+  return `${code}: ${reason} — ${errors.map((item) => String(item)).join('; ')}`
+}
+
 /**
  * 把一个已注册工具包装成 pi 的 AgentTool。
  *
@@ -20,7 +28,7 @@ export function toAgentTool(tool: RegisteredTool, ctx: RuntimeContext): AgentToo
       const result = await runTool(ctx, { tool: tool.manifest.name, args: params as Record<string, unknown> })
 
       if (!result.ok) {
-        throw new Error(`${result.code}: ${result.reason}`)
+        throw new Error(describeFailure(result.code, result.reason, result.details))
       }
 
       const clamped = clampToolResult(result.data)

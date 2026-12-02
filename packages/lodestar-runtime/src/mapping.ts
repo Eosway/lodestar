@@ -48,17 +48,40 @@ export function applyMapping(template: Record<string, unknown> | undefined, cont
   return result
 }
 
+/** 投影规则未取到值时抛出，由调用方转成可观测的失败。 */
+export class ExtractMissError extends Error {
+  readonly key: string
+  readonly expression: string
+
+  constructor(key: string, expression: string) {
+    super(`extract 未命中：${key} <- ${expression}`)
+    this.name = 'ExtractMissError'
+    this.key = key
+    this.expression = expression
+  }
+}
+
 /**
  * 按绑定声明的投影规则从响应体取值。
  *
- * 每条规则是一个 `$.a.b` 形式的路径；未声明 `extract` 时原样返回响应体。
+ * 带 `[*]` 的路径返回数组，否则取单值；取不到值抛 `ExtractMissError`，
+ * 不做静默丢弃。未声明 `extract` 时原样返回响应体。
  */
 export function applyExtract(extract: Record<string, string> | undefined, data: unknown): unknown {
   if (extract === undefined) return data
 
   const output: Record<string, unknown> = {}
   for (const [key, expression] of Object.entries(extract)) {
-    output[key] = expression.startsWith('$') ? resolvePath(data, expression)[0] : expression
+    if (!expression.startsWith('$')) {
+      output[key] = expression
+      continue
+    }
+
+    const matched = resolvePath(data, expression)
+    const value = expression.includes('[*]') ? matched : matched[0]
+    if (value === undefined) throw new ExtractMissError(key, expression)
+
+    output[key] = value
   }
   return output
 }
