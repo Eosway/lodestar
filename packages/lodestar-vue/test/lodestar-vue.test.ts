@@ -1,13 +1,25 @@
-import type { LodestarClient } from '@eosway/lodestar-client'
-import type { SseEnvelope } from '@eosway/lodestar-spec'
-import { mount } from '@vue/test-utils'
+import { LodestarError, type LodestarClient, type RunDetail } from '@eosway/lodestar-client'
+import type { ErrorCode, SseEnvelope, TaskStatus } from '@eosway/lodestar-spec'
+import { flushPromises, mount } from '@vue/test-utils'
 import { describe, expect, it, vi } from 'vitest'
 import { effectScope } from 'vue'
 
-import { LodestarComposer, LodestarMessageList, LodestarToolCard, useLodestarRun } from '../src/index.js'
+import { LodestarComposer, LodestarMessageList, LodestarToolCard, useLodestarRun, type LodestarProvisionalTerminal } from '../src/index.js'
 
 function envelope(seq: number, type: SseEnvelope['type'], payload: unknown): SseEnvelope {
   return { v: 1, seq, runId: 'run-1', type, at: '2026-11-30T00:00:00.000Z', payload }
+}
+
+/** 权威读取的返回值；只填断言用得到的字段。 */
+function runDetail(status: TaskStatus, errorCode?: ErrorCode): RunDetail {
+  return { run: { id: 'run-1', ownerId: 'user-1', status, input: '查报警', createdAt: '2026-11-30T00:00:00.000Z', errorCode }, invocations: [] }
+}
+
+/** 断言终态已校正，并返回可读 `status` 的窄化结果。 */
+function expectAuthoritative(terminal: unknown) {
+  const narrowed = terminal as { authoritative: boolean; status?: string; recordedStatus?: string }
+  expect(narrowed.authoritative).toBe(true)
+  return narrowed as { authoritative: true; status: string; recordedStatus: string }
 }
 
 describe('useLodestarRun', () => {
@@ -23,6 +35,7 @@ describe('useLodestarRun', () => {
     ]
     const client = {
       createRun: vi.fn(async () => ({ runId: 'run-1' })),
+      getRun: vi.fn(async () => runDetail('Completed')),
       subscribeEvents: vi.fn(async (_runId: string, options: { onEvent: (event: SseEnvelope) => void }) => {
         for (const event of events) options.onEvent(event)
       }),
@@ -31,6 +44,7 @@ describe('useLodestarRun', () => {
     const scope = effectScope()
     const run = scope.run(() => useLodestarRun(client, { onNavigate }))!
     await run.start('查报警')
+    await flushPromises()
 
     expect(run.status.value).toBe('completed')
     expect(run.messages.value.map((message) => message.text)).toEqual(['查报警', '你好'])
@@ -108,6 +122,7 @@ it('EOF 未收到 run.end 判失败', async () => {
   const scope = effectScope()
   const run = scope.run(() => useLodestarRun(client))!
   await run.start('查报警')
+  await flushPromises()
 
   expect(run.status.value).toBe('failed')
   expect(run.error.value?.code).toBe('STREAM_ERROR')
@@ -125,6 +140,7 @@ it('run.end 映射 cancelled，并按 toolCallId 匹配并行工具', async () =
   ]
   const client = {
     createRun: vi.fn(async () => ({ runId: 'run-1' })),
+    getRun: vi.fn(async () => runDetail('Cancelled')),
     subscribeEvents: vi.fn(async (_runId: string, options: { onEvent: (event: SseEnvelope) => void }) => {
       for (const event of events) options.onEvent(event)
     }),
@@ -133,6 +149,7 @@ it('run.end 映射 cancelled，并按 toolCallId 匹配并行工具', async () =
   const scope = effectScope()
   const run = scope.run(() => useLodestarRun(client))!
   await run.start('查报警')
+  await flushPromises()
 
   expect(run.status.value).toBe('cancelled')
   expect(run.tools.value.map((tool) => [tool.toolCallId, tool.status])).toEqual([
@@ -141,6 +158,231 @@ it('run.end 映射 cancelled，并按 toolCallId 匹配并行工具', async () =
   ])
   scope.stop()
 })
+describe('终态校正：事件是视图，库是权威', () => {
+  it('实时 run.end 后读库校正，库值覆盖事件值', async () => {
+    const onDivergence = vi.fn()
+    const getRun = vi.fn(async () => runDetail('Failed', 'INTERNAL'))
+    const client = {
+      createRun: vi.fn(async () => ({ runId: 'run-1' })),
+      getRun,
+      subscribeEvents: vi.fn(async (_runId: string, options: { onEvent: (event: SseEnvelope) => void }) => {
+        options.onEvent(envelope(1, 'message.delta', { text: '答' }))
+        options.onEvent(envelope(2, 'run.end', { status: 'completed' }))
+      }),
+    } as unknown as LodestarClient
+
+    const scope = effectScope()
+    const run = scope.run(() => useLodestarRun(client, { onDivergence }))!
+    await run.start('查报警')
+    await flushPromises()
+
+    expect(getRun).toHaveBeenCalledTimes(1)
+    expect(getRun).toHaveBeenCalledWith('run-1', { timeoutMs: 5000 })
+    expect(run.status.value).toBe('failed')
+    const terminal = expectAuthoritative(run.terminal.value)
+    expect(terminal.status).toBe('failed')
+    expect(terminal.recordedStatus).toBe('Failed')
+    expect(onDivergence).toHaveBeenCalledWith({ runId: 'run-1', eventStatus: 'completed', recordStatus: 'Failed' })
+    expect(run.error.value?.code).toBe('INTERNAL')
+    scope.stop()
+  })
+
+  it('重连补发的 run.end 再次校正，失败过一次也能收敛到库值', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const getRun = vi.fn().mockRejectedValueOnce(new LodestarError('NETWORK_ERROR', '网络断了')).mockResolvedValueOnce(runDetail('Failed'))
+    const client = {
+      createRun: vi.fn(async () => ({ runId: 'run-1' })),
+      getRun,
+      subscribeEvents: vi.fn(async (_runId: string, options: { onEvent: (event: SseEnvelope) => void }) => {
+        options.onEvent(envelope(1, 'message.delta', { text: '答' }))
+        options.onEvent(envelope(2, 'run.end', { status: 'completed' }))
+        await new Promise((resolve) => setTimeout(resolve, 0))
+        // 重连后 run-hub 补发同一条已落库的 run.end
+        options.onEvent(envelope(2, 'run.end', { status: 'completed' }))
+      }),
+    } as unknown as LodestarClient
+
+    const scope = effectScope()
+    const run = scope.run(() => useLodestarRun(client))!
+    await run.start('查报警')
+    await flushPromises()
+
+    expect(getRun).toHaveBeenCalledTimes(2)
+    expect(run.status.value).toBe('failed')
+    expect(expectAuthoritative(run.terminal.value).status).toBe('failed')
+    warn.mockRestore()
+    scope.stop()
+  })
+
+  it('读库失败时保留事件视图并标记非权威，reconcile() 可再校正', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const getRun = vi.fn().mockRejectedValueOnce(new LodestarError('UPSTREAM_UNAVAILABLE', '上游 503')).mockResolvedValueOnce(runDetail('Failed'))
+    const client = {
+      createRun: vi.fn(async () => ({ runId: 'run-1' })),
+      getRun,
+      subscribeEvents: vi.fn(async (_runId: string, options: { onEvent: (event: SseEnvelope) => void }) => {
+        options.onEvent(envelope(1, 'run.end', { status: 'completed' }))
+      }),
+    } as unknown as LodestarClient
+
+    const scope = effectScope()
+    const run = scope.run(() => useLodestarRun(client))!
+    await run.start('查报警')
+    await flushPromises()
+
+    // 事件视图保留，但不得当成事实
+    expect(run.status.value).toBe('completed')
+    const provisional = run.terminal.value as LodestarProvisionalTerminal
+    expect(provisional).toMatchObject({ authoritative: false, source: 'event', provisionalStatus: 'completed', reason: 'record-unavailable' })
+    expect(provisional.readError?.code).toBe('UPSTREAM_UNAVAILABLE')
+
+    await run.reconcile()
+    expect(getRun).toHaveBeenCalledTimes(2)
+    expect(run.status.value).toBe('failed')
+    expect(expectAuthoritative(run.terminal.value).status).toBe('failed')
+    warn.mockRestore()
+    scope.stop()
+  })
+
+  it('库与事件一致时校正不改变终态，也不报 divergence', async () => {
+    const onDivergence = vi.fn()
+    const client = {
+      createRun: vi.fn(async () => ({ runId: 'run-1' })),
+      getRun: vi.fn(async () => runDetail('Completed')),
+      subscribeEvents: vi.fn(async (_runId: string, options: { onEvent: (event: SseEnvelope) => void }) => {
+        options.onEvent(envelope(1, 'run.end', { status: 'completed' }))
+      }),
+    } as unknown as LodestarClient
+
+    const scope = effectScope()
+    const run = scope.run(() => useLodestarRun(client, { onDivergence }))!
+    await run.start('查报警')
+    await flushPromises()
+
+    expect(run.status.value).toBe('completed')
+    const terminal = expectAuthoritative(run.terminal.value)
+    expect(terminal.status).toBe('completed')
+    expect(terminal.recordedStatus).toBe('Completed')
+    expect(run.terminal.value).toMatchObject({ source: 'record' })
+    expect((run.terminal.value as { divergence?: unknown }).divergence).toBeUndefined()
+    expect(onDivergence).not.toHaveBeenCalled()
+    scope.stop()
+  })
+
+  it('库里仍是 Running 时不宣称 completed，也不给 failed', async () => {
+    const onDivergence = vi.fn()
+    const client = {
+      createRun: vi.fn(async () => ({ runId: 'run-1' })),
+      getRun: vi.fn(async () => runDetail('Running')),
+      subscribeEvents: vi.fn(async (_runId: string, options: { onEvent: (event: SseEnvelope) => void }) => {
+        options.onEvent(envelope(1, 'run.end', { status: 'completed' }))
+      }),
+    } as unknown as LodestarClient
+
+    const scope = effectScope()
+    const run = scope.run(() => useLodestarRun(client, { onDivergence }))!
+    await run.start('查报警')
+    await flushPromises()
+
+    expect(run.status.value).toBe('completed')
+    const provisional = run.terminal.value as LodestarProvisionalTerminal
+    expect(provisional).toMatchObject({ authoritative: false, source: 'event', provisionalStatus: 'completed', reason: 'record-pending' })
+    expect(onDivergence).toHaveBeenCalledWith({ runId: 'run-1', eventStatus: 'completed', recordStatus: 'Running' })
+    scope.stop()
+  })
+
+  it('onDivergence 抛错不影响终态收敛', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const onDivergence = vi.fn(() => {
+      throw new Error('回调炸了')
+    })
+    const client = {
+      createRun: vi.fn(async () => ({ runId: 'run-1' })),
+      getRun: vi.fn(async () => runDetail('Failed')),
+      subscribeEvents: vi.fn(async (_runId: string, options: { onEvent: (event: SseEnvelope) => void }) => {
+        options.onEvent(envelope(1, 'run.end', { status: 'completed' }))
+      }),
+    } as unknown as LodestarClient
+
+    const scope = effectScope()
+    const run = scope.run(() => useLodestarRun(client, { onDivergence }))!
+    await run.start('查报警')
+    await flushPromises()
+
+    expect(run.status.value).toBe('failed')
+    expect(expectAuthoritative(run.terminal.value).status).toBe('failed')
+    expect(warn).toHaveBeenCalled()
+    warn.mockRestore()
+    scope.stop()
+  })
+
+  it('权威记录为 Completed 时清掉事件流里的旧 error，并留下 divergence', async () => {
+    const onDivergence = vi.fn()
+    const seen: (string | undefined)[] = []
+    const holder: { run?: ReturnType<typeof useLodestarRun> } = {}
+    const client = {
+      createRun: vi.fn(async () => ({ runId: 'run-1' })),
+      getRun: vi.fn(async () => runDetail('Completed')),
+      subscribeEvents: vi.fn(async (_runId: string, options: { onEvent: (event: SseEnvelope) => void }) => {
+        options.onEvent(envelope(1, 'error', { code: 'STEP_LIMIT', message: '步数超限', retryable: false }))
+        options.onEvent(envelope(2, 'run.end', { status: 'failed' }))
+      }),
+    } as unknown as LodestarClient
+
+    const scope = effectScope()
+    const run = scope.run(() =>
+      useLodestarRun(client, {
+        onDivergence,
+        onEvent: (event) => {
+          if (event.type === 'run.end') seen.push(holder.run?.error.value?.code)
+        },
+      })
+    )!
+    holder.run = run
+    await run.start('查报警')
+    await flushPromises()
+
+    // 收口时错误确实还在，被库的 Completed 校正后才清掉
+    expect(seen).toEqual(['STEP_LIMIT'])
+    expect(run.status.value).toBe('completed')
+    expect(run.error.value).toBeUndefined()
+    expect(onDivergence).toHaveBeenCalledWith({ runId: 'run-1', eventStatus: 'failed', recordStatus: 'Completed' })
+    expect(expectAuthoritative(run.terminal.value).status).toBe('completed')
+    scope.stop()
+  })
+
+  it('start() 不等校正请求：读库挂住也不阻塞收口', async () => {
+    let releaseGetRun: (detail: RunDetail) => void = () => {}
+    const getRun = vi.fn(
+      () =>
+        new Promise<RunDetail>((resolve) => {
+          releaseGetRun = resolve
+        })
+    )
+    const client = {
+      createRun: vi.fn(async () => ({ runId: 'run-1' })),
+      getRun,
+      subscribeEvents: vi.fn(async (_runId: string, options: { onEvent: (event: SseEnvelope) => void }) => {
+        options.onEvent(envelope(1, 'run.end', { status: 'completed' }))
+      }),
+    } as unknown as LodestarClient
+
+    const scope = effectScope()
+    const run = scope.run(() => useLodestarRun(client))!
+    // 若 start() 在等这次 GET，这里会一直挂到 vitest 超时
+    await run.start('查报警')
+
+    expect(run.status.value).toBe('completed')
+    expect(run.terminal.value).toMatchObject({ authoritative: false, reason: 'read-in-flight' })
+
+    releaseGetRun(runDetail('Failed'))
+    await flushPromises()
+    expect(run.status.value).toBe('failed')
+    expect(expectAuthoritative(run.terminal.value).status).toBe('failed')
+    scope.stop()
+  })
+})
+
 describe('Lodestar components', () => {
   it('Composer 提交非空输入后清空', async () => {
     const wrapper = mount(LodestarComposer)

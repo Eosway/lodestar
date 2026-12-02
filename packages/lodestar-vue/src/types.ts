@@ -1,8 +1,52 @@
 import type { LodestarClient } from '@eosway/lodestar-client'
-import type { SseEnvelope, UiNavigatePayload } from '@eosway/lodestar-spec'
+import type { SseEnvelope, TaskStatus, TerminalStatus, UiNavigatePayload } from '@eosway/lodestar-spec'
 import type { Ref, ShallowRef } from 'vue'
 
 export type LodestarRunStatus = 'idle' | 'creating' | 'streaming' | 'completed' | 'failed' | 'stopped' | 'cancelled' | 'expired'
+
+/** 事件流能给出的终态，与 spec 的 `RUN_END_STATUSES` 同值。 */
+export type LodestarTerminalStatus = 'completed' | 'failed' | 'cancelled' | 'expired'
+
+/** 终态尚未经权威读取确认的原因。 */
+export type LodestarTerminalUnverifiedReason =
+  /** 收口后立刻发起的 `GET /runs/:runId` 还没有返回。 */
+  | 'read-in-flight'
+  /** 校正请求本身失败（网络、5xx、超时）：事件视图保留，但不知道库里的真相。 */
+  | 'record-unavailable'
+  /** 库里 `runs.status` 还不是终态：终态写入尚未落地。 */
+  | 'record-pending'
+
+/** 事件诉求与库记录不一致的可观测信号。 */
+export interface LodestarTerminalDivergence {
+  readonly runId: string
+  readonly eventStatus: LodestarTerminalStatus
+  readonly recordStatus: TaskStatus
+}
+
+/** 已由库记录确认的终态：唯一可以作为事实使用的终态形态。 */
+export interface LodestarAuthoritativeTerminal {
+  readonly authoritative: true
+  readonly source: 'record'
+  readonly status: LodestarTerminalStatus
+  readonly recordedStatus: TerminalStatus
+  /** 仅当事件终态与库记录不同时存在。 */
+  readonly divergence?: LodestarTerminalDivergence
+}
+
+/**
+ * 仅来自事件流的终态。故意不叫 `status`：类型层面逼调用方先窄化 `authoritative`，
+ * 否则连渲染都读不出字段，避免把未校正的终态当成事实。
+ */
+export interface LodestarProvisionalTerminal {
+  readonly authoritative: false
+  readonly source: 'event'
+  readonly provisionalStatus: LodestarTerminalStatus
+  readonly reason: LodestarTerminalUnverifiedReason
+  /** 仅 `reason === 'record-unavailable'` 时有值。 */
+  readonly readError?: LodestarUiError
+}
+
+export type LodestarTerminal = LodestarAuthoritativeTerminal | LodestarProvisionalTerminal
 
 export interface LodestarMessage {
   readonly id: string
@@ -30,6 +74,8 @@ export interface LodestarUiError {
 export interface UseLodestarRunOptions {
   readonly onNavigate?: (payload: UiNavigatePayload) => void
   readonly onEvent?: (event: SseEnvelope) => void
+  /** 事件终态与库记录不一致时回调；缺省落一条 `console.warn`。回调抛错不影响终态收敛。 */
+  readonly onDivergence?: (divergence: LodestarTerminalDivergence) => void
 }
 
 export type UseLodestarRun = (
@@ -37,6 +83,8 @@ export type UseLodestarRun = (
   options?: UseLodestarRunOptions
 ) => {
   readonly status: Ref<LodestarRunStatus>
+  /** 收口后的终态与它的权威性；非终态时为 `undefined`。 */
+  readonly terminal: ShallowRef<LodestarTerminal | undefined>
   readonly runId: Ref<string | undefined>
   readonly lastEventId: Ref<string | undefined>
   readonly messages: Ref<LodestarMessage[]>
@@ -45,4 +93,6 @@ export type UseLodestarRun = (
   readonly start: (input: string) => Promise<void>
   readonly stop: () => void
   readonly reset: () => void
+  /** 主动再校正一次终态；校正失败过或 UI 提供「刷新状态」时用。 */
+  readonly reconcile: () => Promise<LodestarTerminal | undefined>
 }
