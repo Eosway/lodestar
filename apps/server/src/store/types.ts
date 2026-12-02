@@ -55,13 +55,24 @@ export interface RunFilter {
   readonly limit?: number
 }
 
+/** 审计查询条件；`ok` 与 `tool` 服务端过滤，`limit/offset` 用于分页。 */
+export interface InvocationFilter {
+  readonly tool?: string
+  readonly ok?: boolean
+  readonly limit?: number
+  readonly offset?: number
+}
+
 export interface RunStore {
   create(run: RunRecord): Promise<void>
   get(runId: string): Promise<RunRecord | undefined>
   list(filter?: RunFilter): Promise<readonly RunRecord[]>
   updateStatus(runId: string, status: TaskStatus, patch?: Partial<Pick<RunRecord, 'startedAt' | 'endedAt' | 'errorCode'>>): Promise<RunRecord>
   appendEvent(event: RunEventRecord): Promise<void>
-  events(runId: string, afterSeq?: number): Promise<readonly RunEventRecord[]>
+  events(runId: string, afterSeq?: number, limit?: number): Promise<readonly RunEventRecord[]>
   appendToolInvocation(record: ToolInvocationRecord): Promise<void>
-  toolInvocations(runId: string): Promise<readonly ToolInvocationRecord[]>
+  toolInvocations(runId: string, filter?: InvocationFilter): Promise<readonly ToolInvocationRecord[]>
+  countInvocations(runId: string, filter?: Pick<InvocationFilter, 'tool' | 'ok'>): Promise<number>
+  /** 删除创建时间早于 `before` 的 run 及其事件、调用记录，返回删除的 run 数。 */
+  prune(before: string): Promise<number>
 }

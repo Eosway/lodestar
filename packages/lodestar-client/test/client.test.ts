@@ -11,6 +11,30 @@ function headersOf(init?: RequestInit): Headers {
   return new Headers(init?.headers)
 }
 
+describe('LodestarClient 事件与审计分页', () => {
+  it('拼接分页参数并解析响应', async () => {
+    const urls: string[] = []
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      urls.push(url)
+      if (url.includes('/events/history')) return json({ items: [], nextAfter: null })
+      if (url.includes('/invocations')) return json({ items: [], total: 0 })
+      return json({ error: 'not_found' }, 404)
+    })
+
+    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock as unknown as typeof fetch })
+
+    await expect(client.getRunEvents('run-1', { after: 5, limit: 20 })).resolves.toEqual({ items: [], nextAfter: null })
+    await expect(client.getRunInvocations('run-1', { tool: 'alarm.search', ok: false, limit: 10, offset: 20 })).resolves.toEqual({
+      items: [],
+      total: 0,
+    })
+
+    expect(urls[0]).toBe('https://example.test/runs/run-1/events/history?after=5&limit=20')
+    expect(urls[1]).toBe('https://example.test/runs/run-1/invocations?tool=alarm.search&ok=false&limit=10&offset=20')
+  })
+})
+
 describe('LodestarClient', () => {
   it('创建、查询与列出 run，并携带身份 Header', async () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {

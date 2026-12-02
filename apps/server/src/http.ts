@@ -18,6 +18,13 @@ export interface HttpOptions {
   readonly logger?: boolean | FastifyBaseLogger
 }
 
+/** 解析有界整数；非法值返回 undefined，由调用方回 400。 */
+function boundedInt(value: unknown, min: number, max: number): number | undefined {
+  if (value === undefined) return undefined
+  const parsed = Number(value)
+  return Number.isInteger(parsed) && parsed >= min && parsed <= max ? parsed : undefined
+}
+
 function requireIdentity(options: HttpOptions, request: IncomingMessage, reply: FastifyReply): RequestIdentity | undefined {
   try {
     return options.identity.resolve(request)
@@ -109,6 +116,53 @@ export function createHttpServer(options: HttpOptions): FastifyInstance {
       run,
       invocations: await options.hub.store.toolInvocations(runId),
     }
+  })
+
+  app.get('/runs/:runId/events/history', async (request, reply) => {
+    const identity = requireIdentity(options, request.raw, reply)
+    if (!identity) return
+
+    const { runId } = request.params as { runId: string }
+    const run = await options.hub.store.get(runId)
+    if (!run || run.ownerId !== identity.actor.id) return reply.code(404).send({ error: 'run_not_found' })
+
+    const query = request.query as { after?: string; limit?: string }
+    const after = query.after === undefined ? 0 : boundedInt(query.after, 0, Number.MAX_SAFE_INTEGER)
+    const limit = query.limit === undefined ? 100 : boundedInt(query.limit, 1, 500)
+
+    if (after === undefined) return reply.code(400).send({ error: 'invalid_after', message: 'after 必须是非负整数' })
+    if (limit === undefined) return reply.code(400).send({ error: 'invalid_limit', message: 'limit 必须是 1-500 的整数' })
+
+    const items = await options.hub.store.events(runId, after, limit)
+    const last = items.at(-1)
+
+    return { items, nextAfter: items.length === limit && last !== undefined ? last.seq : null }
+  })
+
+  app.get('/runs/:runId/invocations', async (request, reply) => {
+    const identity = requireIdentity(options, request.raw, reply)
+    if (!identity) return
+
+    const { runId } = request.params as { runId: string }
+    const run = await options.hub.store.get(runId)
+    if (!run || run.ownerId !== identity.actor.id) return reply.code(404).send({ error: 'run_not_found' })
+
+    const query = request.query as { tool?: string; ok?: string; limit?: string; offset?: string }
+    if (query.ok !== undefined && query.ok !== 'true' && query.ok !== 'false') {
+      return reply.code(400).send({ error: 'invalid_ok', message: 'ok 只能是 true 或 false' })
+    }
+
+    const limit = query.limit === undefined ? 50 : boundedInt(query.limit, 1, 500)
+    const offset = query.offset === undefined ? 0 : boundedInt(query.offset, 0, Number.MAX_SAFE_INTEGER)
+
+    if (limit === undefined) return reply.code(400).send({ error: 'invalid_limit', message: 'limit 必须是 1-500 的整数' })
+    if (offset === undefined) return reply.code(400).send({ error: 'invalid_offset', message: 'offset 必须是非负整数' })
+
+    const filter = { tool: query.tool, ok: query.ok === undefined ? undefined : query.ok === 'true' }
+    const items = await options.hub.store.toolInvocations(runId, { ...filter, limit, offset })
+    const total = await options.hub.store.countInvocations(runId, filter)
+
+    return { items, total }
   })
 
   app.get('/runs/:runId/events', async (request, reply) => {

@@ -34,6 +34,28 @@ export interface RunDetail {
   readonly invocations: readonly ToolInvocationSummary[]
 }
 
+export interface EventQuery {
+  readonly after?: number
+  readonly limit?: number
+}
+
+export interface EventPage {
+  readonly items: readonly SseEnvelope[]
+  readonly nextAfter: number | null
+}
+
+export interface InvocationQuery {
+  readonly tool?: string
+  readonly ok?: boolean
+  readonly limit?: number
+  readonly offset?: number
+}
+
+export interface InvocationPage {
+  readonly items: readonly ToolInvocationSummary[]
+  readonly total: number
+}
+
 export interface RunListFilter {
   readonly status?: TaskStatus
   readonly limit?: number

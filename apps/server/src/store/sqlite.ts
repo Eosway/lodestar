@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite'
 
 import type { ErrorCode, SseEventType, TaskStatus } from '@eosway/lodestar-spec'
 
-import type { RunEventRecord, RunFilter, RunRecord, RunStore, ToolInvocationRecord } from './types.js'
+import type { InvocationFilter, RunEventRecord, RunFilter, RunRecord, RunStore, ToolInvocationRecord } from './types.js'
 
 interface RunRow {
   readonly id: string
@@ -94,6 +94,22 @@ function mapInvocation(row: InvocationRow): ToolInvocationRecord {
     elapsedMs: Number(row.elapsed_ms),
     createdAt: row.created_at,
   }
+}
+
+function invocationWhere(runId: string, filter: Pick<InvocationFilter, 'tool' | 'ok'>): { where: string; params: Array<string | number> } {
+  const clauses = ['run_id = ?']
+  const params: Array<string | number> = [runId]
+
+  if (filter.tool !== undefined) {
+    clauses.push('tool = ?')
+    params.push(filter.tool)
+  }
+  if (filter.ok !== undefined) {
+    clauses.push('ok = ?')
+    params.push(filter.ok ? 1 : 0)
+  }
+
+  return { where: `WHERE ${clauses.join(' AND ')}`, params }
 }
 
 function ensureParent(path: string): void {
@@ -250,8 +266,13 @@ export class SqliteRunStore implements RunStore {
       .run(event.runId, event.seq, event.type, event.at, JSON.stringify(event.payload))
   }
 
-  async events(runId: string, afterSeq = 0): Promise<readonly RunEventRecord[]> {
-    const rows = this.#db.prepare('SELECT * FROM run_events WHERE run_id = ? AND seq > ? ORDER BY seq ASC').all(runId, afterSeq) as unknown as EventRow[]
+  async events(runId: string, afterSeq = 0, limit?: number): Promise<readonly RunEventRecord[]> {
+    const statement =
+      limit === undefined
+        ? this.#db.prepare('SELECT * FROM run_events WHERE run_id = ? AND seq > ? ORDER BY seq ASC')
+        : this.#db.prepare('SELECT * FROM run_events WHERE run_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?')
+
+    const rows = (limit === undefined ? statement.all(runId, afterSeq) : statement.all(runId, afterSeq, Math.max(0, limit))) as unknown as EventRow[]
     return rows.map(mapEvent)
   }
 
@@ -283,9 +304,35 @@ export class SqliteRunStore implements RunStore {
       )
   }
 
-  async toolInvocations(runId: string): Promise<readonly ToolInvocationRecord[]> {
-    const rows = this.#db.prepare('SELECT * FROM tool_invocations WHERE run_id = ? ORDER BY created_at ASC').all(runId) as unknown as InvocationRow[]
+  async toolInvocations(runId: string, filter: InvocationFilter = {}): Promise<readonly ToolInvocationRecord[]> {
+    const { where, params } = invocationWhere(runId, filter)
+    const paging: string[] = []
+    const pagingParams: number[] = []
+
+    if (filter.limit !== undefined) {
+      paging.push('LIMIT ?')
+      pagingParams.push(Math.max(0, filter.limit))
+    }
+    if (filter.offset !== undefined && filter.offset > 0) {
+      paging.push('OFFSET ?')
+      pagingParams.push(filter.offset)
+    }
+
+    const rows = this.#db
+      .prepare(`SELECT * FROM tool_invocations ${where} ORDER BY created_at ASC, id ASC ${paging.join(' ')}`)
+      .all(...params, ...pagingParams) as unknown as InvocationRow[]
     return rows.map(mapInvocation)
+  }
+
+  async countInvocations(runId: string, filter: Pick<InvocationFilter, 'tool' | 'ok'> = {}): Promise<number> {
+    const { where, params } = invocationWhere(runId, filter)
+    const row = this.#db.prepare(`SELECT COUNT(*) AS n FROM tool_invocations ${where}`).get(...params) as unknown as { n: number }
+    return Number(row.n)
+  }
+
+  async prune(before: string): Promise<number> {
+    const result = this.#db.prepare('DELETE FROM runs WHERE created_at < ?').run(before)
+    return Number(result.changes)
   }
 
   close(): void {

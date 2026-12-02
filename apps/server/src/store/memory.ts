@@ -1,4 +1,4 @@
-import type { RunEventRecord, RunFilter, RunRecord, RunStore, ToolInvocationRecord } from './types.js'
+import type { InvocationFilter, RunEventRecord, RunFilter, RunRecord, RunStore, ToolInvocationRecord } from './types.js'
 
 function copyRun(run: RunRecord): RunRecord {
   return { ...run }
@@ -59,11 +59,13 @@ export class MemoryRunStore implements RunStore {
     events.push(copyEvent(event))
   }
 
-  async events(runId: string, afterSeq = 0): Promise<readonly RunEventRecord[]> {
-    return (this.#events.get(runId) ?? [])
+  async events(runId: string, afterSeq = 0, limit?: number): Promise<readonly RunEventRecord[]> {
+    const events = (this.#events.get(runId) ?? [])
       .filter((event) => event.seq > afterSeq)
       .sort((left, right) => left.seq - right.seq)
       .map(copyEvent)
+
+    return limit === undefined ? events : events.slice(0, Math.max(0, limit))
   }
 
   async appendToolInvocation(record: ToolInvocationRecord): Promise<void> {
@@ -72,9 +74,31 @@ export class MemoryRunStore implements RunStore {
     invocations.push(copyInvocation(record))
   }
 
-  async toolInvocations(runId: string): Promise<readonly ToolInvocationRecord[]> {
-    return (this.#invocations.get(runId) ?? [])
+  async toolInvocations(runId: string, filter: InvocationFilter = {}): Promise<readonly ToolInvocationRecord[]> {
+    const items = (this.#invocations.get(runId) ?? [])
+      .filter((record) => (filter.tool === undefined || record.tool === filter.tool) && (filter.ok === undefined || record.ok === filter.ok))
       .sort((left, right) => (left.createdAt < right.createdAt ? -1 : left.createdAt > right.createdAt ? 1 : 0))
-      .map(copyInvocation)
+
+    const offset = Math.max(0, filter.offset ?? 0)
+    const sliced = filter.limit === undefined ? items.slice(offset) : items.slice(offset, offset + Math.max(0, filter.limit))
+    return sliced.map(copyInvocation)
+  }
+
+  async countInvocations(runId: string, filter: Pick<InvocationFilter, 'tool' | 'ok'> = {}): Promise<number> {
+    return (this.#invocations.get(runId) ?? []).filter(
+      (record) => (filter.tool === undefined || record.tool === filter.tool) && (filter.ok === undefined || record.ok === filter.ok)
+    ).length
+  }
+
+  async prune(before: string): Promise<number> {
+    let removed = 0
+    for (const [id, run] of [...this.#runs]) {
+      if (run.createdAt >= before) continue
+      this.#runs.delete(id)
+      this.#events.delete(id)
+      this.#invocations.delete(id)
+      removed += 1
+    }
+    return removed
   }
 }

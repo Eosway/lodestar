@@ -72,6 +72,47 @@ describe('SqliteRunStore', () => {
     second.close()
   })
 
+  it('事件分页与工具调用过滤', async () => {
+    const store = new SqliteRunStore(await databasePath())
+    await store.create(run)
+
+    for (let seq = 1; seq <= 3; seq += 1) {
+      await store.appendEvent({ runId: 'run-1', seq, type: 'message.delta', at: run.createdAt, payload: { seq } })
+    }
+
+    const invocations = [
+      { id: 'a', tool: 'alarm.search', ok: true, createdAt: '2026-11-30T00:00:01.000Z' },
+      { id: 'b', tool: 'pipe.searchHistory', ok: false, createdAt: '2026-11-30T00:00:02.000Z' },
+      { id: 'c', tool: 'alarm.search', ok: true, createdAt: '2026-11-30T00:00:03.000Z' },
+    ]
+    for (const item of invocations) {
+      await store.appendToolInvocation({ ...item, runId: 'run-1', stepIndex: 1, argsHash: 'h', elapsedMs: 1 })
+    }
+
+    expect((await store.events('run-1', 0, 2)).map((event) => event.seq)).toEqual([1, 2])
+    expect((await store.events('run-1', 2, 2)).map((event) => event.seq)).toEqual([3])
+    expect((await store.toolInvocations('run-1', { ok: true })).map((item) => item.id)).toEqual(['a', 'c'])
+    expect(await store.countInvocations('run-1', { ok: true })).toBe(2)
+    expect((await store.toolInvocations('run-1', { limit: 1, offset: 1 })).map((item) => item.id)).toEqual(['b'])
+    expect((await store.toolInvocations('run-1', { tool: 'alarm.search' })).map((item) => item.id)).toEqual(['a', 'c'])
+
+    store.close()
+  })
+
+  it('prune 删除截止时间之前的 run 与子记录', async () => {
+    const store = new SqliteRunStore(await databasePath())
+    await store.create({ ...run, id: 'old', taskId: 'old', createdAt: '2026-01-01T00:00:00.000Z' })
+    await store.create({ ...run, id: 'new', taskId: 'new', createdAt: '2026-12-01T00:00:00.000Z' })
+    await store.appendEvent({ runId: 'old', seq: 1, type: 'run.start', at: '2026-01-01T00:00:00.000Z', payload: {} })
+
+    expect(await store.prune('2026-06-01T00:00:00.000Z')).toBe(1)
+    expect(await store.get('old')).toBeUndefined()
+    expect(await store.events('old')).toEqual([])
+    expect(await store.get('new')).toBeDefined()
+
+    store.close()
+  })
+
   it('拒绝重复事件 seq', async () => {
     const store = new SqliteRunStore(await databasePath())
     await store.create(run)

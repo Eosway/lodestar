@@ -66,6 +66,17 @@ async function createRun(base: string, headers: Record<string, string> = alice):
   return body.runId
 }
 
+async function waitForEvents(base: string, runId: string, expected: number): Promise<void> {
+  const deadline = Date.now() + 1000
+  while (Date.now() < deadline) {
+    const response = await fetch(`${base}/runs/${runId}/events/history?limit=100`, { headers: alice })
+    const body = (await response.json()) as { items: unknown[] }
+    if (body.items.length >= expected) return
+    await new Promise((resolve) => setTimeout(resolve, 5))
+  }
+  throw new Error('事件未在预期时间内落库')
+}
+
 afterEach(async () => {
   for (const server of servers.splice(0)) await server.close()
 })
@@ -225,6 +236,47 @@ describe('GET /runs/:id/events', () => {
     const base = await startServer()
     const response = await fetch(`${base}/runs/not-exist/events`)
     expect(response.status).toBe(401)
+  })
+})
+
+describe('事件历史与审计查询', () => {
+  it('事件历史支持增量分页', async () => {
+    const base = await startServer()
+    const runId = await createRun(base)
+    await waitForEvents(base, runId, 3)
+
+    const first = (await (await fetch(`${base}/runs/${runId}/events/history?limit=2`, { headers: alice })).json()) as {
+      items: Array<{ seq: number }>
+      nextAfter: number | null
+    }
+    expect(first.items.map((item) => item.seq)).toEqual([1, 2])
+    expect(first.nextAfter).toBe(2)
+
+    const second = (await (await fetch(`${base}/runs/${runId}/events/history?after=2&limit=2`, { headers: alice })).json()) as {
+      items: Array<{ seq: number }>
+      nextAfter: number | null
+    }
+    expect(second.items.map((item) => item.seq)).toEqual([3])
+    expect(second.nextAfter).toBeNull()
+  })
+
+  it('审计查询按工具与结果过滤并返回总数', async () => {
+    const base = await startServer()
+    const runId = await createRun(base)
+    await waitForEvents(base, runId, 3)
+
+    const page = (await (await fetch(`${base}/runs/${runId}/invocations?ok=true&limit=10`, { headers: alice })).json()) as {
+      items: unknown[]
+      total: number
+    }
+    expect(page.items).toEqual([])
+    expect(page.total).toBe(0)
+
+    const invalid = await fetch(`${base}/runs/${runId}/invocations?ok=maybe`, { headers: alice })
+    expect(invalid.status).toBe(400)
+
+    const denied = await fetch(`${base}/runs/${runId}/invocations`, { headers: bob })
+    expect(denied.status).toBe(404)
   })
 })
 

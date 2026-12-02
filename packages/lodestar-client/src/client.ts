@@ -5,6 +5,10 @@ import { LodestarError, errorForStatus } from './errors.js'
 import type {
   CreateRunOptions,
   CreateRunResponse,
+  EventPage,
+  EventQuery,
+  InvocationPage,
+  InvocationQuery,
   LodestarClientOptions,
   ReconnectOptions,
   RequestOptions,
@@ -106,6 +110,28 @@ export class LodestarClient {
     if (filter.limit !== undefined) query.set('limit', String(filter.limit))
     const search = query.toString()
     return this.#request<RunListResponse>(`/runs${search.length > 0 ? `?${search}` : ''}`, {}, options)
+  }
+
+  /** 分页读取已持久化的事件；`nextAfter` 为 null 表示已到末尾。 */
+  async getRunEvents(runId: string, query: EventQuery = {}, options: RequestOptions = {}): Promise<EventPage> {
+    const search = new URLSearchParams()
+    if (query.after !== undefined) search.set('after', String(query.after))
+    if (query.limit !== undefined) search.set('limit', String(query.limit))
+
+    const suffix = search.toString()
+    return this.#request<EventPage>(`/runs/${encodeURIComponent(runId)}/events/history${suffix.length > 0 ? `?${suffix}` : ''}`, {}, options)
+  }
+
+  /** 审计查询：按工具与结果筛选某次 run 的工具调用。 */
+  async getRunInvocations(runId: string, query: InvocationQuery = {}, options: RequestOptions = {}): Promise<InvocationPage> {
+    const search = new URLSearchParams()
+    if (query.tool !== undefined) search.set('tool', query.tool)
+    if (query.ok !== undefined) search.set('ok', String(query.ok))
+    if (query.limit !== undefined) search.set('limit', String(query.limit))
+    if (query.offset !== undefined) search.set('offset', String(query.offset))
+
+    const suffix = search.toString()
+    return this.#request<InvocationPage>(`/runs/${encodeURIComponent(runId)}/invocations${suffix.length > 0 ? `?${suffix}` : ''}`, {}, options)
   }
 
   async subscribeEvents(runId: string, options: SubscribeEventsOptions): Promise<void> {
