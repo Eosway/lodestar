@@ -170,6 +170,30 @@ describe('runTool', () => {
     expect(calls).toHaveLength(2)
   })
 
+  it('按 binding.request.extract 投影响应体', async () => {
+    const audit = new MemoryAuditSink()
+    const binding: Binding = {
+      tool: 'alarm.query',
+      request: { type: 'http', method: 'GET', path: '/api/alert/data/list', extract: { items: '$.data.items' } },
+    }
+    const ctx: RuntimeContext = {
+      ...buildContext(audit),
+      registry: new ToolRegistry().register({ manifest: queryManifest, binding }),
+    }
+
+    const result = await runTool(ctx, { tool: 'alarm.query', args: { alarmIds: ['A001'] } })
+
+    expect(result.ok).toBe(true)
+    expect(result.ok ? result.data : undefined).toEqual({ items: [{ status: 'closed' }, { status: 'closed' }] })
+  })
+
+  it('未声明 extract 时返回完整响应体', async () => {
+    const audit = new MemoryAuditSink()
+    const result = await runTool(buildContext(audit), { tool: 'alarm.query', args: { alarmIds: ['A001'] } })
+
+    expect(result.ok ? result.data : undefined).toEqual({ code: 0, data: { items: [{ status: 'closed' }, { status: 'closed' }] } })
+  })
+
   it('stepIndex 按调用递增，并带上工具来源', async () => {
     const audit = new MemoryAuditSink()
     let step = 0

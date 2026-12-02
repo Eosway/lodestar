@@ -3,10 +3,12 @@ import type { AgentTool } from '@earendil-works/pi-agent-core'
 import { runTool, type RuntimeContext } from '../execute.js'
 import type { RegisteredTool } from '../registry.js'
 
+import { clampToolResult } from './tool-result.js'
+
 /**
  * 把一个已注册工具包装成 pi 的 AgentTool。
  *
- * 适配器只做转调：治理全部留在 runTool，pi 侧不承载任何策略。
+ * 适配器只做转调与上下文预算：治理全部留在 runTool，pi 侧不承载任何策略。
  */
 export function toAgentTool(tool: RegisteredTool, ctx: RuntimeContext): AgentTool {
   return {
@@ -21,9 +23,11 @@ export function toAgentTool(tool: RegisteredTool, ctx: RuntimeContext): AgentToo
         throw new Error(`${result.code}: ${result.reason}`)
       }
 
+      const clamped = clampToolResult(result.data)
+
       return {
-        content: [{ type: 'text', text: JSON.stringify(result.data) }],
-        details: { auditId: result.auditId, elapsedMs: result.elapsedMs },
+        content: [{ type: 'text', text: JSON.stringify(clamped.value) }],
+        details: { auditId: result.auditId, elapsedMs: result.elapsedMs, truncated: clamped.truncated },
       }
     },
   }

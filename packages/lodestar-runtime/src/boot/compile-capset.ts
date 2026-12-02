@@ -80,6 +80,9 @@ export interface MissingMember {
   readonly reason: string
 }
 
+/** extract 只接受 $.a.b 或 $.a[*].b 形式的路径。 */
+const EXTRACT_PATH = /^\$(\.[A-Za-z0-9_]+(\[\*\])?)+$/
+
 interface JsonError {
   readonly instancePath?: string
   readonly message?: string
@@ -238,6 +241,13 @@ export function compileCapset(files: CapsetFiles, schemas: SchemaSet): CompiledL
     }
     if (isWriteKind(tool.kind) && binding.request.successWhen === undefined && binding.verify === undefined) {
       issues.push({ file: bindingFiles.get(name) ?? `bindings/${name}.json`, path: '/request', message: `写类工具必须声明 successWhen 或 verify：${name}` })
+    }
+
+    const extractFile = bindingFiles.get(name) ?? `bindings/${name}.json`
+    for (const [key, expression] of Object.entries(binding.request.extract ?? {})) {
+      if (typeof expression !== 'string' || !EXTRACT_PATH.test(expression)) {
+        issues.push({ file: extractFile, path: `/request/extract/${key}`, message: `extract 路径非法：${String(expression)}` })
+      }
     }
 
     const verifyTool = binding.verify?.tool

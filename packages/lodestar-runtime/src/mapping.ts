@@ -47,3 +47,18 @@ export function applyMapping(template: Record<string, unknown> | undefined, cont
   }
   return result
 }
+
+/**
+ * 按绑定声明的投影规则从响应体取值。
+ *
+ * 每条规则是一个 `$.a.b` 形式的路径；未声明 `extract` 时原样返回响应体。
+ */
+export function applyExtract(extract: Record<string, string> | undefined, data: unknown): unknown {
+  if (extract === undefined) return data
+
+  const output: Record<string, unknown> = {}
+  for (const [key, expression] of Object.entries(extract)) {
+    output[key] = expression.startsWith('$') ? resolvePath(data, expression)[0] : expression
+  }
+  return output
+}

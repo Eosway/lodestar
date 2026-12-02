@@ -153,6 +153,14 @@ describe('compileCapset', () => {
     expect(() => compileCapset(files({ bindings: { 'alarm.query.json': badBinding } }), schemas)).toThrow(CapsetLoadError)
   })
 
+  it('extract 路径必须是 $.a.b 形式', () => {
+    const bad = { ...queryBinding, request: { ...queryBinding.request, extract: { items: 'result.list' } } }
+    const good = { ...queryBinding, request: { ...queryBinding.request, extract: { items: '$.result.list' } } }
+
+    expect(() => compileCapset(files({ bindings: { 'alarm.query.json': bad } }), schemas)).toThrow(CapsetLoadError)
+    expect(compileCapset(files({ bindings: { 'alarm.query.json': good } }), schemas).registry.names()).toEqual(['alarm.query'])
+  })
+
   it('capset.json 缺 capabilities 时被拒', () => {
     const bad = { name: 'x', version: '1.0.0', requiresKernel: '^1.0.0' }
 

@@ -3,7 +3,7 @@ import type { Binding } from '@eosway/lodestar-capset'
 import { isWriteKind, type ErrorCode, type Granularity, type TaskStatus } from '@eosway/lodestar-spec'
 
 import { hashInput, type AuditSink } from './audit.js'
-import { applyMapping, type MappingContext } from './mapping.js'
+import { applyExtract, applyMapping, type MappingContext } from './mapping.js'
 import type { RegisteredTool, ToolRegistry } from './registry.js'
 import type { Transport, TransportRequest, TransportResponse } from './transport.js'
 
@@ -338,6 +338,8 @@ export async function runTool(ctx: RuntimeContext, call: ToolCall): Promise<Tool
     return fail(tool, 'PRECONDITION_FAILED', 'SUCCESS_ASSERTION_FAILED', undefined, response.status)
   }
 
+  const data = applyExtract(tool.binding.request.extract, response.data)
+
   const verification = await verify(ctx, tool, mapping, stepIndex)
   if (!verification.ok) {
     return fail(tool, verification.code ?? 'PRECONDITION_FAILED', verification.reason ?? 'VERIFY_FAILED', verification.details, response.status)
@@ -364,5 +366,5 @@ export async function runTool(ctx: RuntimeContext, call: ToolCall): Promise<Tool
     capsetVersion: tool.provenance?.version,
   })
 
-  return { ok: true, tool: tool.manifest.name, data: response.data, elapsedMs, auditId }
+  return { ok: true, tool: tool.manifest.name, data, elapsedMs, auditId }
 }

@@ -77,6 +77,31 @@ describe('toAgentTool', () => {
     expect(result.details).toMatchObject({ auditId: expect.any(String), elapsedMs: expect.any(Number) })
   })
 
+  it('结果超出预算时返回带标注的截断内容', async () => {
+    const rows = Array.from({ length: 500 }, (_, index) => ({ id: index }))
+    const ctx = buildContext(['alarm:read'])
+    ctx.registry.get('alarm.query')!
+
+    const bulkCtx: RuntimeContext = {
+      ...ctx,
+      transport: {
+        async request() {
+          return { status: 200, data: { code: 0, data: { list: rows } } }
+        },
+      },
+    }
+    const tool = toAgentTool(bulkCtx.registry.values()[0], bulkCtx)
+
+    const result = await tool.execute('call-bulk', {})
+    const text = (result.content[0] as { text: string }).text
+    const parsed = JSON.parse(text) as { truncated?: boolean; fields?: unknown[]; data?: { list: unknown[] } }
+
+    expect(parsed.truncated).toBe(true)
+    expect(parsed.fields).toEqual([{ field: 'data.list', total: 500, shown: 20 }])
+    expect(parsed.data?.list).toHaveLength(20)
+    expect(result.details).toMatchObject({ truncated: true })
+  })
+
   it('被治理拒绝时抛错，交给 pi 作为工具错误处理', async () => {
     const ctx = buildContext(['alarm:read'])
     const closeTool = ctx.registry.get('alarm.close')
