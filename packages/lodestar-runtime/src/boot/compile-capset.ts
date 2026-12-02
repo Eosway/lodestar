@@ -1,5 +1,6 @@
 import Ajv2020 from 'ajv/dist/2020.js'
 import { isIndexManifest, type AssetManifest, type Binding, type CapsetManifest, type IndexManifest, type ToolManifest } from '@eosway/lodestar-capset'
+import { resolvePath } from '@eosway/lodestar-core'
 import { isWriteKind } from '@eosway/lodestar-spec'
 
 import { ToolRegistry, type InputValidator } from '../registry.js'
@@ -81,7 +82,6 @@ export interface MissingMember {
 }
 
 /** extract 只接受 $.a.b 或 $.a[*].b 形式的路径。 */
-const EXTRACT_PATH = /^\$(\.[A-Za-z0-9_]+(\[\*\])?)+$/
 
 interface JsonError {
   readonly instancePath?: string
@@ -117,6 +117,23 @@ function issuesOf(validators: Validators, kind: 'capset' | 'tool' | 'binding', f
     path: error.instancePath && error.instancePath.length > 0 ? error.instancePath : '/',
     message: error.message ?? 'invalid',
   }))
+}
+
+/**
+ * 校验 extract 表达式：必须以 `$` 开头，且能被 core 的路径解析器接受。
+ *
+ * 直接复用 `resolvePath`，保证编译期与运行期只有一套语法。
+ */
+function extractPathProblem(expression: unknown): string | undefined {
+  if (typeof expression !== 'string') return '必须是字符串'
+  if (!expression.startsWith('$')) return '必须以 $ 开头'
+
+  try {
+    resolvePath({}, expression)
+    return undefined
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error)
+  }
 }
 
 /** 按工具自己的 inputSchema 编译入参校验器，启动期一次完成。 */
@@ -276,8 +293,9 @@ export function compileCapset(files: CapsetFiles, schemas: SchemaSet): CompiledL
 
     const extractFile = bindingFiles.get(name) ?? `bindings/${name}.json`
     for (const [key, expression] of Object.entries(binding.request.extract ?? {})) {
-      if (typeof expression !== 'string' || !EXTRACT_PATH.test(expression)) {
-        issues.push({ file: extractFile, path: `/request/extract/${key}`, message: `extract 路径非法：${String(expression)}` })
+      const problem = extractPathProblem(expression)
+      if (problem !== undefined) {
+        issues.push({ file: extractFile, path: `/request/extract/${key}`, message: `extract 表达式非法：${String(expression)}（${problem}）` })
       }
     }
 

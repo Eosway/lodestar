@@ -172,12 +172,15 @@ describe('compileCapset', () => {
     expect(() => compileCapset(files({ tools: { 'alarm.query.json': broken } }), schemas)).toThrow(CapsetLoadError)
   })
 
-  it('extract 路径必须是 $.a.b 形式', () => {
-    const bad = { ...queryBinding, request: { ...queryBinding.request, extract: { items: 'result.list' } } }
-    const good = { ...queryBinding, request: { ...queryBinding.request, extract: { items: '$.result.list' } } }
+  it('extract 表达式复用 core 的路径语法', () => {
+    const build = (extract: Record<string, string>) => ({ ...queryBinding, request: { ...queryBinding.request, extract } })
 
-    expect(() => compileCapset(files({ bindings: { 'alarm.query.json': bad } }), schemas)).toThrow(CapsetLoadError)
-    expect(compileCapset(files({ bindings: { 'alarm.query.json': good } }), schemas).registry.names()).toEqual(['alarm.query'])
+    expect(() => compileCapset(files({ bindings: { 'alarm.query.json': build({ items: 'result.list' }) } }), schemas)).toThrow(CapsetLoadError)
+    expect(() => compileCapset(files({ bindings: { 'alarm.query.json': build({ items: '$.1abc' }) } }), schemas)).toThrow(CapsetLoadError)
+    expect(() => compileCapset(files({ bindings: { 'alarm.query.json': build({ items: '$.a[' }) } }), schemas)).toThrow(CapsetLoadError)
+
+    const ok = compileCapset(files({ bindings: { 'alarm.query.json': build({ items: '$.result.list', ids: '$.items[*].id' }) } }), schemas)
+    expect(ok.registry.names()).toEqual(['alarm.query'])
   })
 
   it('capset.json 缺 capabilities 时被拒', () => {
