@@ -282,6 +282,11 @@ export async function runTool(ctx: RuntimeContext, call: ToolCall): Promise<Tool
   )
   if (!composition.ok) return fail(tool, composition.code, composition.reason, composition.details)
 
+  const inputCheck = tool.validateInput?.(call.args)
+  if (inputCheck !== undefined && !inputCheck.ok) {
+    return fail(tool, 'INVALID_ARGUMENT', 'INPUT_SCHEMA_VIOLATION', { errors: inputCheck.errors })
+  }
+
   if (tool.manifest.confirmation?.required === true && !call.confirmationToken) {
     return fail(tool, 'CONFIRMATION_REQUIRED', 'CONFIRMATION_TOKEN_REQUIRED', { tool: tool.manifest.name })
   }

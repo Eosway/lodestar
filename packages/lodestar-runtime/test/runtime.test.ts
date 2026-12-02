@@ -170,6 +170,26 @@ describe('runTool', () => {
     expect(calls).toHaveLength(2)
   })
 
+  it('入参不符合 inputSchema 时本地拒绝且不出站', async () => {
+    const audit = new MemoryAuditSink()
+    const ctx: RuntimeContext = {
+      ...buildContext(audit),
+      registry: new ToolRegistry().register({
+        manifest: queryManifest,
+        binding: queryBinding,
+        validateInput: (value) => {
+          const args = value as { alarmIds?: unknown }
+          return Array.isArray(args.alarmIds) ? { ok: true } : { ok: false, errors: ['/alarmIds 必须是数组'] }
+        },
+      }),
+    }
+
+    const result = await runTool(ctx, { tool: 'alarm.query', args: {} })
+
+    expect(result).toEqual(expect.objectContaining({ ok: false, code: 'INVALID_ARGUMENT', reason: 'INPUT_SCHEMA_VIOLATION' }))
+    expect(calls).toHaveLength(0)
+  })
+
   it('按 binding.request.extract 投影响应体', async () => {
     const audit = new MemoryAuditSink()
     const binding: Binding = {

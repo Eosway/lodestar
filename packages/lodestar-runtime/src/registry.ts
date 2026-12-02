@@ -7,10 +7,17 @@ export interface ToolProvenance {
   readonly dir: string
 }
 
+/** 入参校验结果；`errors` 用于回填到错误详情。 */
+export type InputCheck = { readonly ok: true } | { readonly ok: false; readonly errors: readonly string[] }
+
+/** 启动期按工具 inputSchema 编译出的校验器。 */
+export type InputValidator = (value: unknown) => InputCheck
+
 export interface RegisteredTool {
   readonly manifest: ToolManifest
   readonly binding: Binding
   readonly provenance?: ToolProvenance
+  readonly validateInput?: InputValidator
 }
 
 /** 工具注册表：启动期登记，运行期只读。 */

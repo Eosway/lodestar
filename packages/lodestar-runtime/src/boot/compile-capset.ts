@@ -2,7 +2,7 @@ import Ajv2020 from 'ajv/dist/2020.js'
 import { isIndexManifest, type AssetManifest, type Binding, type CapsetManifest, type IndexManifest, type ToolManifest } from '@eosway/lodestar-capset'
 import { isWriteKind } from '@eosway/lodestar-spec'
 
-import { ToolRegistry } from '../registry.js'
+import { ToolRegistry, type InputValidator } from '../registry.js'
 
 /** 三份契约 Schema，由调用方加载后传入，boot 本身不读文件。 */
 export interface SchemaSet {
@@ -89,6 +89,7 @@ interface JsonError {
 }
 
 interface Validators {
+  readonly ajv: Ajv2020
   readonly capset: (value: unknown) => boolean
   readonly tool: (value: unknown) => boolean
   readonly binding: (value: unknown) => boolean
@@ -102,6 +103,7 @@ function createValidators(schemas: SchemaSet): Validators {
   const binding = ajv.compile(schemas.binding)
 
   return {
+    ajv,
     capset: (value) => capset(value),
     tool: (value) => tool(value),
     binding: (value) => binding(value),
@@ -115,6 +117,24 @@ function issuesOf(validators: Validators, kind: 'capset' | 'tool' | 'binding', f
     path: error.instancePath && error.instancePath.length > 0 ? error.instancePath : '/',
     message: error.message ?? 'invalid',
   }))
+}
+
+/** 按工具自己的 inputSchema 编译入参校验器，启动期一次完成。 */
+function compileInput(ajv: Ajv2020, tool: ToolManifest): InputValidator {
+  const validate = ajv.compile(tool.inputSchema)
+
+  return (value) => {
+    if (validate(value)) return { ok: true }
+
+    return {
+      ok: false,
+      errors: (validate.errors ?? []).map((error) => {
+        const where = error.instancePath.length > 0 ? error.instancePath : '/'
+        const extra = (error.params as { additionalProperty?: string } | undefined)?.additionalProperty
+        return extra === undefined ? `${where} ${error.message ?? 'invalid'}` : `${where} 不允许未知字段 ${extra}`
+      }),
+    }
+  }
 }
 
 /**
@@ -159,6 +179,7 @@ export function compileCapset(files: CapsetFiles, schemas: SchemaSet): CompiledL
 
   const tools = new Map<string, ToolManifest>()
   const toolFiles = new Map<string, string>()
+  const inputs = new Map<string, InputValidator>()
   for (const [file, raw] of Object.entries(files.tools)) {
     if (!validators.tool(raw)) {
       issues.push(...issuesOf(validators, 'tool', `tools/${file}`))
@@ -178,6 +199,16 @@ export function compileCapset(files: CapsetFiles, schemas: SchemaSet): CompiledL
     }
     tools.set(tool.name, tool)
     toolFiles.set(tool.name, `tools/${file}`)
+
+    try {
+      inputs.set(tool.name, compileInput(validators.ajv, tool))
+    } catch (error) {
+      issues.push({
+        file: `tools/${file}`,
+        path: '/inputSchema',
+        message: `inputSchema 无法编译：${error instanceof Error ? error.message : String(error)}`,
+      })
+    }
   }
 
   const bindings = new Map<string, Binding>()
@@ -274,7 +305,7 @@ export function compileCapset(files: CapsetFiles, schemas: SchemaSet): CompiledL
   if (issues.length > 0) throw new CapsetLoadError(issues)
 
   const registry = new ToolRegistry()
-  for (const [name, tool] of tools) registry.register({ manifest: tool, binding: bindings.get(name)! })
+  for (const [name, tool] of tools) registry.register({ manifest: tool, binding: bindings.get(name)!, validateInput: inputs.get(name) })
 
   return { kind: 'leaf', manifest, registry, diagnostics }
 }
@@ -372,6 +403,7 @@ export function compileIndex(
         manifest: tool.manifest,
         binding: tool.binding,
         provenance: { capset: compiled.manifest.name, version: compiled.manifest.version, dir: ref.dir },
+        validateInput: tool.validateInput,
       })
     }
 

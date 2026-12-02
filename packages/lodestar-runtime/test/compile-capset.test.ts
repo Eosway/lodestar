@@ -153,6 +153,25 @@ describe('compileCapset', () => {
     expect(() => compileCapset(files({ bindings: { 'alarm.query.json': badBinding } }), schemas)).toThrow(CapsetLoadError)
   })
 
+  it('按 inputSchema 生成入参校验器', () => {
+    const constrained = {
+      ...queryTool,
+      inputSchema: { type: 'object', required: ['station'], properties: { station: { type: 'string' } } },
+    }
+
+    const capset = compileCapset(files({ tools: { 'alarm.query.json': constrained } }), schemas)
+    const validate = capset.registry.get('alarm.query')?.validateInput
+
+    expect(validate?.({ station: 'phase-1' })).toEqual({ ok: true })
+    expect(validate?.({})).toMatchObject({ ok: false })
+  })
+
+  it('inputSchema 无法编译时启动失败', () => {
+    const broken = { ...queryTool, inputSchema: { type: 'nonsense' } }
+
+    expect(() => compileCapset(files({ tools: { 'alarm.query.json': broken } }), schemas)).toThrow(CapsetLoadError)
+  })
+
   it('extract 路径必须是 $.a.b 形式', () => {
     const bad = { ...queryBinding, request: { ...queryBinding.request, extract: { items: 'result.list' } } }
     const good = { ...queryBinding, request: { ...queryBinding.request, extract: { items: '$.result.list' } } }
