@@ -17,6 +17,7 @@ interface RunRow {
   readonly started_at: string | null
   readonly ended_at: string | null
   readonly error_code: string | null
+  readonly idempotency_key: string | null
 }
 
 interface EventRow {
@@ -60,6 +61,7 @@ function mapRun(row: RunRow): RunRecord {
     startedAt: row.started_at ?? undefined,
     endedAt: row.ended_at ?? undefined,
     errorCode: (row.error_code as ErrorCode | null) ?? undefined,
+    idempotencyKey: row.idempotency_key ?? undefined,
   }
 }
 
@@ -141,11 +143,14 @@ export class SqliteRunStore implements RunStore {
         created_at TEXT NOT NULL,
         started_at TEXT,
         ended_at TEXT,
-        error_code TEXT
+        error_code TEXT,
+        idempotency_key TEXT
       );
 
       CREATE INDEX IF NOT EXISTS idx_runs_owner_created ON runs(owner_id, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_runs_status_created ON runs(status, created_at DESC);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_runs_idempotency ON runs(owner_id, idempotency_key)
+        WHERE idempotency_key IS NOT NULL;
 
       CREATE TABLE IF NOT EXISTS run_events (
         run_id TEXT NOT NULL,
@@ -181,6 +186,11 @@ export class SqliteRunStore implements RunStore {
   #ensureRunColumns(): void {
     const columns = new Set((this.#db.prepare('PRAGMA table_info(runs)').all() as unknown as Array<{ name: string }>).map((column) => column.name))
     if (!columns.has('task_id')) this.#db.exec('ALTER TABLE runs ADD COLUMN task_id TEXT')
+    if (!columns.has('idempotency_key')) {
+      this.#db.exec('ALTER TABLE runs ADD COLUMN idempotency_key TEXT')
+      this.#db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_runs_idempotency ON runs(owner_id, idempotency_key)
+        WHERE idempotency_key IS NOT NULL`)
+    }
   }
 
   #ensureInvocationColumns(): void {
@@ -205,8 +215,8 @@ export class SqliteRunStore implements RunStore {
   async create(run: RunRecord): Promise<void> {
     this.#db
       .prepare(
-        `INSERT INTO runs (id, task_id, owner_id, owner_name, status, input, created_at, started_at, ended_at, error_code)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO runs (id, task_id, owner_id, owner_name, status, input, created_at, started_at, ended_at, error_code, idempotency_key)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         run.id,
@@ -218,7 +228,8 @@ export class SqliteRunStore implements RunStore {
         run.createdAt,
         run.startedAt ?? null,
         run.endedAt ?? null,
-        run.errorCode ?? null
+        run.errorCode ?? null,
+        run.idempotencyKey ?? null
       )
   }
 
@@ -246,6 +257,11 @@ export class SqliteRunStore implements RunStore {
     const rows = this.#db.prepare(`SELECT * FROM runs ${where} ORDER BY created_at DESC LIMIT ?`).all(...params) as unknown as RunRow[]
 
     return rows.map(mapRun)
+  }
+
+  async findByIdempotencyKey(ownerId: string, key: string): Promise<RunRecord | undefined> {
+    const row = this.#db.prepare('SELECT * FROM runs WHERE owner_id = ? AND idempotency_key = ?').get(ownerId, key) as unknown as RunRow | undefined
+    return row ? mapRun(row) : undefined
   }
 
   async updateStatus(runId: string, status: TaskStatus, patch: Partial<Pick<RunRecord, 'startedAt' | 'endedAt' | 'errorCode'>> = {}): Promise<RunRecord> {

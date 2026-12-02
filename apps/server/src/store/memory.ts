@@ -17,10 +17,12 @@ export class MemoryRunStore implements RunStore {
   readonly #runs = new Map<string, RunRecord>()
   readonly #events = new Map<string, RunEventRecord[]>()
   readonly #invocations = new Map<string, ToolInvocationRecord[]>()
+  readonly #idempotency = new Map<string, string>()
 
   async create(run: RunRecord): Promise<void> {
     if (this.#runs.has(run.id)) throw new Error(`run 已存在：${run.id}`)
     this.#runs.set(run.id, copyRun(run))
+    if (run.idempotencyKey !== undefined) this.#idempotency.set(`${run.ownerId}\u0000${run.idempotencyKey}`, run.id)
     this.#events.set(run.id, [])
     this.#invocations.set(run.id, [])
   }
@@ -37,6 +39,14 @@ export class MemoryRunStore implements RunStore {
       .sort((left, right) => (left.createdAt < right.createdAt ? 1 : left.createdAt > right.createdAt ? -1 : 0))
       .slice(0, Math.max(0, limit))
       .map(copyRun)
+  }
+
+  async findByIdempotencyKey(ownerId: string, key: string): Promise<RunRecord | undefined> {
+    const runId = this.#idempotency.get(`${ownerId}\u0000${key}`)
+    if (runId === undefined) return undefined
+
+    const run = this.#runs.get(runId)
+    return run ? copyRun(run) : undefined
   }
 
   async updateStatus(
@@ -95,6 +105,7 @@ export class MemoryRunStore implements RunStore {
     for (const [id, run] of [...this.#runs]) {
       if (run.createdAt >= before) continue
       this.#runs.delete(id)
+      if (run.idempotencyKey !== undefined) this.#idempotency.delete(`${run.ownerId}\u0000${run.idempotencyKey}`)
       this.#events.delete(id)
       this.#invocations.delete(id)
       removed += 1

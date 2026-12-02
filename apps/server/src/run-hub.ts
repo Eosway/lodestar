@@ -8,6 +8,8 @@ export type RunTask = (input: string, emit: (envelope: SseEnvelope) => void, sig
 export interface RunStartOptions {
   /** 墙钟上限；缺省或非正数表示不限制。 */
   readonly timeoutMs?: number
+  /** 提交层幂等键；同 owner 下唯一。 */
+  readonly idempotencyKey?: string
 }
 
 export type CancelOutcome = 'accepted' | 'not_found' | 'finished'
@@ -87,6 +89,7 @@ export class RunHub {
       status: 'Created',
       input,
       createdAt: new Date().toISOString(),
+      idempotencyKey: options.idempotencyKey,
     })
 
     const state: RunState = {

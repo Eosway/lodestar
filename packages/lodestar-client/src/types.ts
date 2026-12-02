@@ -67,6 +67,8 @@ export interface RunListResponse {
 
 export interface CreateRunResponse {
   readonly runId: string
+  /** 命中提交层幂等键时返回 true，此时 runId 是已有任务。 */
+  readonly replayed?: boolean
 }
 
 export type HeaderProvider = () => HeadersInit | Promise<HeadersInit>

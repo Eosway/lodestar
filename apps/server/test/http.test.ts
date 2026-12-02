@@ -239,6 +239,36 @@ describe('GET /runs/:id/events', () => {
   })
 })
 
+describe('提交层幂等', () => {
+  it('相同 idempotency-key 返回同一个 runId', async () => {
+    const base = await startServer()
+    const post = () =>
+      fetch(`${base}/runs`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'idempotency-key': 'idem-1', ...alice },
+        body: JSON.stringify({ input: '查报警' }),
+      })
+
+    const first = (await (await post()).json()) as { runId: string; replayed?: boolean }
+    const second = (await (await post()).json()) as { runId: string; replayed?: boolean }
+
+    expect(second.runId).toBe(first.runId)
+    expect(first.replayed).toBeUndefined()
+    expect(second.replayed).toBe(true)
+  })
+
+  it('超长 idempotency-key 返回 400', async () => {
+    const base = await startServer()
+    const response = await fetch(`${base}/runs`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'idempotency-key': 'x'.repeat(201), ...alice },
+      body: JSON.stringify({ input: '查报警' }),
+    })
+
+    expect(response.status).toBe(400)
+  })
+})
+
 describe('事件历史与审计查询', () => {
   it('事件历史支持增量分页', async () => {
     const base = await startServer()

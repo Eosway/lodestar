@@ -99,6 +99,19 @@ describe('SqliteRunStore', () => {
     store.close()
   })
 
+  it('幂等键按 owner 唯一并可回查', async () => {
+    const store = new SqliteRunStore(await databasePath())
+    await store.create({ ...run, id: 'run-1', taskId: 'run-1', idempotencyKey: 'idem-1' })
+
+    expect((await store.findByIdempotencyKey('u1', 'idem-1'))?.id).toBe('run-1')
+    expect(await store.findByIdempotencyKey('u2', 'idem-1')).toBeUndefined()
+    expect(await store.findByIdempotencyKey('u1', 'other')).toBeUndefined()
+
+    await expect(store.create({ ...run, id: 'run-2', taskId: 'run-2', idempotencyKey: 'idem-1' })).rejects.toThrow()
+
+    store.close()
+  })
+
   it('prune 删除截止时间之前的 run 与子记录', async () => {
     const store = new SqliteRunStore(await databasePath())
     await store.create({ ...run, id: 'old', taskId: 'old', createdAt: '2026-01-01T00:00:00.000Z' })

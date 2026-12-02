@@ -18,6 +18,14 @@ export interface HttpOptions {
   readonly logger?: boolean | FastifyBaseLogger
 }
 
+/** 读取提交层幂等键：缺省返回 undefined，值不合法返回 null。 */
+function readIdempotencyKey(value: string | string[] | undefined): string | undefined | null {
+  if (value === undefined) return undefined
+  if (Array.isArray(value)) return null
+  if (value.length === 0 || value.length > 200) return null
+  return value
+}
+
 /** 解析有界整数；非法值返回 undefined，由调用方回 400。 */
 function boundedInt(value: unknown, min: number, max: number): number | undefined {
   if (value === undefined) return undefined
@@ -62,11 +70,32 @@ export function createHttpServer(options: HttpOptions): FastifyInstance {
       return reply.code(413).send({ error: 'input_too_large', message: `body.input 不能超过 ${maxInputLength} 个字符` })
     }
 
-    const runId = randomUUID()
+    const idempotencyKey = readIdempotencyKey(request.headers['idempotency-key'])
+    if (idempotencyKey === null) {
+      return reply.code(400).send({ error: 'invalid_idempotency_key', message: 'idempotency-key 必须是不超过 200 字符的字符串' })
+    }
+
     const { actor } = identity
-    await options.hub.start(runId, input, { id: actor.id, name: actor.name }, options.createTask(runId, identity), {
-      timeoutMs: options.runTimeoutMs,
-    })
+    if (idempotencyKey !== undefined) {
+      const existing = await options.hub.store.findByIdempotencyKey(actor.id, idempotencyKey)
+      if (existing !== undefined) return reply.code(202).send({ runId: existing.id, replayed: true })
+    }
+
+    const runId = randomUUID()
+    try {
+      await options.hub.start(runId, input, { id: actor.id, name: actor.name }, options.createTask(runId, identity), {
+        timeoutMs: options.runTimeoutMs,
+        idempotencyKey,
+      })
+    } catch (error) {
+      // 并发提交同一键时唯一索引会拒绝，回读已有 run 即可。
+      if (idempotencyKey !== undefined) {
+        const existing = await options.hub.store.findByIdempotencyKey(actor.id, idempotencyKey)
+        if (existing !== undefined) return reply.code(202).send({ runId: existing.id, replayed: true })
+      }
+      throw error
+    }
+
     return reply.code(202).send({ runId })
   })
 

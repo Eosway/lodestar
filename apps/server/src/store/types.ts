@@ -13,6 +13,8 @@ export interface RunRecord {
   readonly startedAt?: string
   readonly endedAt?: string
   readonly errorCode?: ErrorCode
+  /** 提交层幂等键；同 owner 下唯一。 */
+  readonly idempotencyKey?: string
 }
 
 /** 已持久化的 SSE 事件；v 字段由协议版本统一补齐。 */
@@ -67,6 +69,7 @@ export interface RunStore {
   create(run: RunRecord): Promise<void>
   get(runId: string): Promise<RunRecord | undefined>
   list(filter?: RunFilter): Promise<readonly RunRecord[]>
+  findByIdempotencyKey(ownerId: string, key: string): Promise<RunRecord | undefined>
   updateStatus(runId: string, status: TaskStatus, patch?: Partial<Pick<RunRecord, 'startedAt' | 'endedAt' | 'errorCode'>>): Promise<RunRecord>
   appendEvent(event: RunEventRecord): Promise<void>
   events(runId: string, afterSeq?: number, limit?: number): Promise<readonly RunEventRecord[]>
