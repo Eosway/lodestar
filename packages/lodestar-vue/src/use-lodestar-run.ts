@@ -26,6 +26,13 @@ import type {
 /** 终态校正的看门狗：一次即可，超时按「读不到权威记录」处理，不重试。 */
 const RECONCILE_TIMEOUT_MS = 5000
 
+/** 竞态重试的退避间隔：只重试一次，200–400ms 区间取值，不做轮询。 */
+const RECONCILE_RETRY_DELAY_MS = 300
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
 /** 库里的终态到 UI 终态的映射；用 `Record<TerminalStatus, …>` 让新终态在编译期报缺。 */
 const UI_TERMINAL_OF: Record<TerminalStatus, LodestarTerminalStatus> = {
   Completed: 'completed',
@@ -110,40 +117,55 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
   }
 
   /**
-   * 用库记录校正事件终态。一次请求、不重试；失败与「库里还没落终态」都只降级为非权威态，
-   * 由重连补发的 `run.end` 或调用方 `reconcile()` 再次校正。
+   * 读一次权威记录；失败即把终态降级为未权威（`record-unavailable`），返回 `undefined`。
+   * 与校正主流程分开，是因为竞态重试要读第二次，而失败的处置完全相同。
+   */
+  async function readRecord(myGeneration: number, targetRunId: string, eventStatus: LodestarTerminalStatus): Promise<RunDetail | undefined> {
+    try {
+      return await client.getRun(targetRunId, { timeoutMs: RECONCILE_TIMEOUT_MS })
+    } catch (caught) {
+      if (myGeneration !== generation) return undefined
+      markProvisional(eventStatus, 'record-unavailable', uiError(caught))
+      return undefined
+    }
+  }
+
+  /**
+   * 用库记录校正事件终态。库里还是非终态属**正常竞态**（终态写入略晚于 `run.end`），
+   * 只做一次退避重试（`RECONCILE_RETRY_DELAY_MS`），仍非终态才降级为 `record-pending` 并停在 `Verifying`；
+   * 全程不做轮询——收敛是服务端 `reconcile` 的职责，客户端只负责别撒谎。
    */
   async function reconcileTerminal(myGeneration: number, targetRunId: string, eventStatus: LodestarTerminalStatus): Promise<void> {
-    let detail: RunDetail
-    try {
-      detail = await client.getRun(targetRunId, { timeoutMs: RECONCILE_TIMEOUT_MS })
-    } catch (caught) {
+    const first = await readRecord(myGeneration, targetRunId, eventStatus)
+    if (myGeneration !== generation || first === undefined) return
+
+    let record = first
+    if (!isTerminal(record.run.status)) {
+      await delay(RECONCILE_RETRY_DELAY_MS)
       if (myGeneration !== generation) return
-      markProvisional(eventStatus, 'record-unavailable', uiError(caught))
-      return
-    }
-    if (myGeneration !== generation) return
-
-    const recordStatus = detail.run.status
-    if (!isTerminal(recordStatus)) {
-      // 库里既不是成功也不是失败：终态写入还没落地。此时宣称任何一侧都是编造。
-      reportDivergence({ runId: targetRunId, eventStatus, recordStatus })
-      markProvisional(eventStatus, 'record-pending')
-      return
+      const retried = await readRecord(myGeneration, targetRunId, eventStatus)
+      if (myGeneration !== generation || retried === undefined) return
+      record = retried
+      if (!isTerminal(record.run.status)) {
+        // 读早了，不是矛盾：不报 divergence，终态仍未确认，`status` 留在 `Verifying`。
+        markProvisional(eventStatus, 'record-pending')
+        return
+      }
     }
 
+    const recordStatus = record.run.status
     const settled = UI_TERMINAL_OF[recordStatus]
     const divergence = settled === eventStatus ? undefined : { runId: targetRunId, eventStatus, recordStatus }
     if (divergence) reportDivergence(divergence)
-    terminal.value = { authoritative: true, source: 'record', status: settled, recordedStatus: recordStatus, divergence }
-
+    // 不变式：先落 status，再落 terminal，保证观察到 authoritative 时两者已一致。
     if (settled !== status.value) finalize(settled)
+    terminal.value = { authoritative: true, source: 'record', status: settled, recordedStatus: recordStatus, divergence }
     // 错误同样以库为准：库说 Completed 时事件流里那条 error 就是过期信息，必须清掉；
     // 其余终态优先用库的 errorCode，库里没给则保留事件流已有的错误（此时它确实是真错）。
     if (settled === 'completed') {
       error.value = undefined
-    } else if (detail.run.errorCode !== undefined) {
-      error.value = { code: detail.run.errorCode, message: `终态以服务端记录为准（事件流报告 ${eventStatus}）` }
+    } else if (record.run.errorCode !== undefined) {
+      error.value = { code: record.run.errorCode, message: `终态以服务端记录为准（事件流报告 ${eventStatus}）` }
     }
   }
 
@@ -221,11 +243,12 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
           messages.value.push({ id: `assistant-${event.seq}`, role: 'assistant', text: payload.answer })
         }
         eventTerminal = payload.status
-        // 展示不等校正：先用事件视图收口，权威性由随后的读取补齐。
+        // 展示不等校正：先给事件视图，权威性由随后的读取补齐。
         if (terminal.value?.authoritative !== true) markProvisional(payload.status, 'read-in-flight')
-        finalize(
-          payload.status === 'completed' ? 'completed' : payload.status === 'failed' ? 'failed' : payload.status === 'cancelled' ? 'cancelled' : 'expired'
-        )
+        // 事件流只说「结束了」，不说「成功还是失败」：status 落 Verifying（服务端 #finalizeRun 的真实相位），
+        // 终态一律由权威校正 finalize（decision 26）。收口消息流但不动 status。
+        status.value = 'verifying'
+        for (const message of messages.value) message.streaming = false
         if (reconcileInFlight === undefined && terminal.value?.authoritative !== true) startReconcile(myGeneration, expectedRunId, payload.status)
         return
       }
@@ -307,7 +330,9 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
 
 /**
  * 仅用于渲染：取终态的展示值，不区分权威性。
- * 任何「据此行动」（关面板、上报成功、通知用户）的判断都必须先窄化 `terminal.authoritative`。
+ *
+ * 硬性禁止用它判断「是否已确认」——它把权威与未权威压成同一个字符串，正是那个信息的销毁点。
+ * 任何据此行动的判断（关面板、上报成功、通知用户、写业务状态）都必须先窄化 `terminal.authoritative`。
  */
 export function terminalStatusOf(terminal: LodestarTerminal | undefined): LodestarTerminalStatus | undefined {
   if (terminal === undefined) return undefined

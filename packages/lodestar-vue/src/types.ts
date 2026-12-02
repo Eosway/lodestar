@@ -2,7 +2,15 @@ import type { LodestarClient } from '@eosway/lodestar-client'
 import type { SseEnvelope, TaskStatus, TerminalStatus, UiNavigatePayload } from '@eosway/lodestar-spec'
 import type { Ref, ShallowRef } from 'vue'
 
-export type LodestarRunStatus = 'idle' | 'creating' | 'streaming' | 'completed' | 'failed' | 'stopped' | 'cancelled' | 'expired'
+/**
+ * 运行状态。
+ *
+ * **不变式**：`status` 只表示「已经过权威确认的状态」——`completed | failed | cancelled | expired`
+ * 这四个终态只会由权威校正写入。`run.end` 到达时先落 `verifying`（服务端 `#finalizeRun` 的真实相位），
+ * 校正未确认就停在 `verifying`，不会为了「看起来结束」而提前宣布终态。
+ * 要判断「终态是否已确认」，唯一依据是 `terminal.authoritative`。
+ */
+export type LodestarRunStatus = 'idle' | 'creating' | 'streaming' | 'verifying' | 'completed' | 'failed' | 'stopped' | 'cancelled' | 'expired'
 
 /** 事件流能给出的终态，与 spec 的 `RUN_END_STATUSES` 同值。 */
 export type LodestarTerminalStatus = 'completed' | 'failed' | 'cancelled' | 'expired'
@@ -82,8 +90,9 @@ export type UseLodestarRun = (
   client: LodestarClient,
   options?: UseLodestarRunOptions
 ) => {
+  /** 已确认的状态投影：见 `LodestarRunStatus` 的不变式。是否已确认请读 `terminal.authoritative`。 */
   readonly status: Ref<LodestarRunStatus>
-  /** 收口后的终态与它的权威性；非终态时为 `undefined`。 */
+  /** 承载「终态是否已确认」；非终态（含 `verifying`）或未校正完成时为未权威分支。 */
   readonly terminal: ShallowRef<LodestarTerminal | undefined>
   readonly runId: Ref<string | undefined>
   readonly lastEventId: Ref<string | undefined>

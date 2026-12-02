@@ -2,7 +2,7 @@ import { LodestarError, type LodestarClient, type RunDetail } from '@eosway/lode
 import type { ErrorCode, SseEnvelope, TaskStatus } from '@eosway/lodestar-spec'
 import { flushPromises, mount } from '@vue/test-utils'
 import { describe, expect, it, vi } from 'vitest'
-import { effectScope } from 'vue'
+import { effectScope, watch } from 'vue'
 
 import { LodestarComposer, LodestarMessageList, LodestarToolCard, useLodestarRun, type LodestarProvisionalTerminal } from '../src/index.js'
 
@@ -15,10 +15,14 @@ function runDetail(status: TaskStatus, errorCode?: ErrorCode): RunDetail {
   return { run: { id: 'run-1', ownerId: 'user-1', status, input: '查报警', createdAt: '2026-11-30T00:00:00.000Z', errorCode }, invocations: [] }
 }
 
-/** 断言终态已校正，并返回可读 `status` 的窄化结果。 */
-function expectAuthoritative(terminal: unknown) {
+/**
+ * 断言终态已校正，并顺带钉住 decision 26 的不变式：
+ * `authoritative === true` 时 `status` 必须等于 `terminal.status`。
+ */
+function expectAuthoritative(terminal: unknown, currentStatus?: string) {
   const narrowed = terminal as { authoritative: boolean; status?: string; recordedStatus?: string }
   expect(narrowed.authoritative).toBe(true)
+  if (currentStatus !== undefined) expect(currentStatus).toBe(narrowed.status)
   return narrowed as { authoritative: true; status: string; recordedStatus: string }
 }
 
@@ -179,7 +183,7 @@ describe('终态校正：事件是视图，库是权威', () => {
     expect(getRun).toHaveBeenCalledTimes(1)
     expect(getRun).toHaveBeenCalledWith('run-1', { timeoutMs: 5000 })
     expect(run.status.value).toBe('failed')
-    const terminal = expectAuthoritative(run.terminal.value)
+    const terminal = expectAuthoritative(run.terminal.value, run.status.value)
     expect(terminal.status).toBe('failed')
     expect(terminal.recordedStatus).toBe('Failed')
     expect(onDivergence).toHaveBeenCalledWith({ runId: 'run-1', eventStatus: 'completed', recordStatus: 'Failed' })
@@ -209,7 +213,7 @@ describe('终态校正：事件是视图，库是权威', () => {
 
     expect(getRun).toHaveBeenCalledTimes(2)
     expect(run.status.value).toBe('failed')
-    expect(expectAuthoritative(run.terminal.value).status).toBe('failed')
+    expect(expectAuthoritative(run.terminal.value, run.status.value).status).toBe('failed')
     warn.mockRestore()
     scope.stop()
   })
@@ -230,8 +234,8 @@ describe('终态校正：事件是视图，库是权威', () => {
     await run.start('查报警')
     await flushPromises()
 
-    // 事件视图保留，但不得当成事实
-    expect(run.status.value).toBe('completed')
+    // 事件视图保留，但不得当成事实：status 停在 Verifying，终态未被确认
+    expect(run.status.value).toBe('verifying')
     const provisional = run.terminal.value as LodestarProvisionalTerminal
     expect(provisional).toMatchObject({ authoritative: false, source: 'event', provisionalStatus: 'completed', reason: 'record-unavailable' })
     expect(provisional.readError?.code).toBe('UPSTREAM_UNAVAILABLE')
@@ -239,7 +243,7 @@ describe('终态校正：事件是视图，库是权威', () => {
     await run.reconcile()
     expect(getRun).toHaveBeenCalledTimes(2)
     expect(run.status.value).toBe('failed')
-    expect(expectAuthoritative(run.terminal.value).status).toBe('failed')
+    expect(expectAuthoritative(run.terminal.value, run.status.value).status).toBe('failed')
     warn.mockRestore()
     scope.stop()
   })
@@ -260,7 +264,7 @@ describe('终态校正：事件是视图，库是权威', () => {
     await flushPromises()
 
     expect(run.status.value).toBe('completed')
-    const terminal = expectAuthoritative(run.terminal.value)
+    const terminal = expectAuthoritative(run.terminal.value, run.status.value)
     expect(terminal.status).toBe('completed')
     expect(terminal.recordedStatus).toBe('Completed')
     expect(run.terminal.value).toMatchObject({ source: 'record' })
@@ -269,11 +273,12 @@ describe('终态校正：事件是视图，库是权威', () => {
     scope.stop()
   })
 
-  it('库里仍是 Running 时不宣称 completed，也不给 failed', async () => {
+  it('首读未见终态时退避重试一次，第二次读到终态即校正，且不报 divergence', async () => {
     const onDivergence = vi.fn()
+    const getRun = vi.fn().mockResolvedValueOnce(runDetail('Running')).mockResolvedValueOnce(runDetail('Completed'))
     const client = {
       createRun: vi.fn(async () => ({ runId: 'run-1' })),
-      getRun: vi.fn(async () => runDetail('Running')),
+      getRun,
       subscribeEvents: vi.fn(async (_runId: string, options: { onEvent: (event: SseEnvelope) => void }) => {
         options.onEvent(envelope(1, 'run.end', { status: 'completed' }))
       }),
@@ -284,10 +289,49 @@ describe('终态校正：事件是视图，库是权威', () => {
     await run.start('查报警')
     await flushPromises()
 
+    // 第一次读到的还是 Running：此时不能宣称任何终态
+    expect(run.status.value).toBe('verifying')
+    await vi.waitFor(() => expect(getRun).toHaveBeenCalledTimes(2))
+    await flushPromises()
+
     expect(run.status.value).toBe('completed')
+    expect(expectAuthoritative(run.terminal.value, run.status.value).recordedStatus).toBe('Completed')
+    // 竞态下的「读早了」不是矛盾，不该惊动调用方
+    expect(onDivergence).not.toHaveBeenCalled()
+    scope.stop()
+  })
+
+  it('退避重试后仍非终态则停在 Verifying、标记 record-pending，并停止重试', async () => {
+    const onDivergence = vi.fn()
+    const getRun = vi.fn(async () => runDetail('Running'))
+    const client = {
+      createRun: vi.fn(async () => ({ runId: 'run-1' })),
+      getRun,
+      subscribeEvents: vi.fn(async (_runId: string, options: { onEvent: (event: SseEnvelope) => void }) => {
+        options.onEvent(envelope(1, 'run.end', { status: 'completed' }))
+      }),
+    } as unknown as LodestarClient
+
+    const scope = effectScope()
+    const run = scope.run(() => useLodestarRun(client, { onDivergence }))!
+    await run.start('查报警')
+    await flushPromises()
+
+    expect(run.status.value).toBe('verifying')
+    await vi.waitFor(() => expect(getRun).toHaveBeenCalledTimes(2))
+    await flushPromises()
+
+    // 只重试一次：绝不轮询
+    expect(getRun).toHaveBeenCalledTimes(2)
+    expect(run.status.value).toBe('verifying')
     const provisional = run.terminal.value as LodestarProvisionalTerminal
-    expect(provisional).toMatchObject({ authoritative: false, source: 'event', provisionalStatus: 'completed', reason: 'record-pending' })
-    expect(onDivergence).toHaveBeenCalledWith({ runId: 'run-1', eventStatus: 'completed', recordStatus: 'Running' })
+    expect(provisional).toMatchObject({
+      authoritative: false,
+      source: 'event',
+      provisionalStatus: 'completed',
+      reason: 'record-pending',
+    })
+    expect(onDivergence).not.toHaveBeenCalled()
     scope.stop()
   })
 
@@ -310,7 +354,7 @@ describe('终态校正：事件是视图，库是权威', () => {
     await flushPromises()
 
     expect(run.status.value).toBe('failed')
-    expect(expectAuthoritative(run.terminal.value).status).toBe('failed')
+    expect(expectAuthoritative(run.terminal.value, run.status.value).status).toBe('failed')
     expect(warn).toHaveBeenCalled()
     warn.mockRestore()
     scope.stop()
@@ -347,7 +391,7 @@ describe('终态校正：事件是视图，库是权威', () => {
     expect(run.status.value).toBe('completed')
     expect(run.error.value).toBeUndefined()
     expect(onDivergence).toHaveBeenCalledWith({ runId: 'run-1', eventStatus: 'failed', recordStatus: 'Completed' })
-    expect(expectAuthoritative(run.terminal.value).status).toBe('completed')
+    expect(expectAuthoritative(run.terminal.value, run.status.value).status).toBe('completed')
     scope.stop()
   })
 
@@ -368,17 +412,76 @@ describe('终态校正：事件是视图，库是权威', () => {
     } as unknown as LodestarClient
 
     const scope = effectScope()
-    const run = scope.run(() => useLodestarRun(client))!
+    const run = scope.run(() => useLodestarRun(client, { onDivergence: () => {} }))!
     // 若 start() 在等这次 GET，这里会一直挂到 vitest 超时
     await run.start('查报警')
 
-    expect(run.status.value).toBe('completed')
+    expect(run.status.value).toBe('verifying')
     expect(run.terminal.value).toMatchObject({ authoritative: false, reason: 'read-in-flight' })
 
     releaseGetRun(runDetail('Failed'))
     await flushPromises()
     expect(run.status.value).toBe('failed')
-    expect(expectAuthoritative(run.terminal.value).status).toBe('failed')
+    expect(expectAuthoritative(run.terminal.value, run.status.value).status).toBe('failed')
+    scope.stop()
+  })
+
+  it('不变式：terminal 权威的每一刻，status 都等于 terminal.status', async () => {
+    const violations: string[] = []
+    const client = {
+      createRun: vi.fn(async () => ({ runId: 'run-1' })),
+      getRun: vi.fn(async () => runDetail('Failed', 'INTERNAL')),
+      subscribeEvents: vi.fn(async (_runId: string, options: { onEvent: (event: SseEnvelope) => void }) => {
+        options.onEvent(envelope(1, 'message.delta', { text: '答' }))
+        options.onEvent(envelope(2, 'run.end', { status: 'completed' }))
+      }),
+    } as unknown as LodestarClient
+
+    const scope = effectScope()
+    const run = scope.run(() => useLodestarRun(client, { onDivergence: () => {} }))!
+    // sync 采样：终态与 status 的每一次变化都要过一遍不变式，而不是只看最终态
+    const stopWatch = watch(
+      () => [run.terminal.value, run.status.value] as const,
+      ([terminal, current]) => {
+        const narrowed = terminal as { authoritative?: boolean; status?: string } | undefined
+        if (narrowed?.authoritative === true && narrowed.status !== current) violations.push(`${narrowed.status ?? '?'} != ${current}`)
+      },
+      { flush: 'sync', immediate: true }
+    )
+
+    await run.start('查报警')
+    await flushPromises()
+
+    expect(violations).toEqual([])
+    expect(expectAuthoritative(run.terminal.value, run.status.value).status).toBe('failed')
+    stopWatch()
+    scope.stop()
+  })
+
+  it('连续两次 start：第二轮重新校正，不继承上一轮的权威态', async () => {
+    const onDivergence = vi.fn()
+    const getRun = vi.fn().mockResolvedValueOnce(runDetail('Completed')).mockResolvedValueOnce(runDetail('Failed', 'INTERNAL'))
+    const client = {
+      createRun: vi.fn(async () => ({ runId: 'run-1' })),
+      getRun,
+      subscribeEvents: vi.fn(async (_runId: string, options: { onEvent: (event: SseEnvelope) => void }) => {
+        options.onEvent(envelope(1, 'run.end', { status: 'completed' }))
+      }),
+    } as unknown as LodestarClient
+
+    const scope = effectScope()
+    const run = scope.run(() => useLodestarRun(client, { onDivergence }))!
+    await run.start('第一次')
+    await flushPromises()
+    expect(run.status.value).toBe('completed')
+
+    await run.start('第二次')
+    await flushPromises()
+
+    // 第二轮若跳过校正，status 会停在 verifying —— 这正是 L3 所述症状
+    expect(getRun).toHaveBeenCalledTimes(2)
+    expect(run.status.value).toBe('failed')
+    expect(expectAuthoritative(run.terminal.value, run.status.value).recordedStatus).toBe('Failed')
     scope.stop()
   })
 })

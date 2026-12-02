@@ -40,15 +40,19 @@ const { status, messages, tools, start } = useLodestarRun(client, {
 
 ## 终态校正：事件是视图，库是权威
 
-收到 `run.end`（实时收到与重连补发都算）后 `useLodestarRun` 先按事件收口，再异步调用一次 `GET /runs/:runId` 校正，展示不等这次请求：
+收到 `run.end`（实时收到与重连补发都算）后 `useLodestarRun` **不立即宣布终态**：`status` 落 `verifying`（服务端 `#finalizeRun` 的真实相位），展示收口但权威性待定，随后异步调用一次 `GET /runs/:runId` 校正，展示不等这次请求。
 
-- 库里有终态时以库为准，`terminal.authoritative === true`，`terminal.status` 可以当事实用；
-- 读库失败或库里还没落终态（例如仍是 `Running`）时，保留事件视图并给出 `terminal.authoritative === false`：`provisionalStatus` 只能用于渲染，`reason` 说明是 `read-in-flight` / `record-unavailable` / `record-pending`；
-- 事件终态与库记录不一致时回调 `onDivergence({ runId, eventStatus, recordStatus })`，缺省落一条 `console.warn`，回调抛错不影响收敛；
-- 校正只做一次、不重试；`reconcile()` 供上层再校正（重连补发的 `run.end` 会自动走同一条路径）。
-- 校正**不阻塞** `start()`：`start()` 的语义是「提交并开始跟踪」，`run.end` 一到就按事件收口，校正结果落在 `terminal` 上。`await run.start()` 返回时 `terminal` 可能还是 `read-in-flight`；需要确定结果就 `await run.reconcile()`。
+**不变式**：`status` 只表示「已经过权威确认的状态」。
 
-`terminal` 是判别联合：`authoritative: true` 才有 `status`，未校正时只有 `provisionalStatus`。任何「据此行动」（关面板、上报成功、通知用户）的判断都必须先窄化 `authoritative`；仅渲染可用 `terminalStatusOf(terminal)`。
+- `completed | failed | cancelled | expired` 这四个终态只会由校正写入；`run.end` 本身不会让 `status` 变成终态——事件流只说「结束了」，不说「成功还是失败」；
+- 校正前 `status === 'verifying'` 且 `terminal.authoritative === false`；校正成功后才 `status === terminal.status`，即 `terminal.authoritative === true` 时恒有 `status === terminal.status`；
+- 库里有终态时以库为准，`terminal.status` 可以当事实用；
+- 读库失败时 `reason: 'record-unavailable'`，`status` 停在 `verifying`；库里还是非终态（例如仍是 `Running`）时先做**一次**退避重试（300ms），仍非终态才 `reason: 'record-pending'`，`status` 继续停在 `verifying`。**只重试一次，绝不轮询**——收敛是服务端 `reconcile` 的职责，客户端只负责别撒谎；
+- 非终态响应属**正常竞态**（终态写入略晚于 `run.end`），不回调 `onDivergence`；只有「库里已落终态且与事件终态不同」才回调 `onDivergence({ runId, eventStatus, recordStatus })`，缺省落一条 `console.warn`，回调抛错不影响收敛；
+- `reconcile()` 供上层再校正（重连补发的 `run.end` 会自动走同一条路径）；
+- 校正**不阻塞** `start()`：`start()` 的语义是「提交并开始跟踪」，`run.end` 一到就收口事件，校正结果落在 `terminal` 上。`await run.start()` 返回时 `terminal` 可能还是 `read-in-flight`、`status` 是 `verifying`；需要确定结果就 `await run.reconcile()`。
+
+`terminal` 是判别联合：`authoritative: true` 才有 `status`，未校正时只有 `provisionalStatus`。任何「据此行动」（关面板、上报成功、通知用户）的判断都必须先窄化 `authoritative`；仅渲染可用 `terminalStatusOf(terminal)`——**它不区分权威性，禁止用于判断「是否已确认」**。
 
 ```ts
 const run = useLodestarRun(client, {
