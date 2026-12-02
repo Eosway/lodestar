@@ -5,14 +5,47 @@ import { DatabaseSync } from 'node:sqlite'
 
 import { afterEach, describe, expect, it } from 'vitest'
 
-import { runWrite, SqliteRunStore, StoreBusyError } from '../src/store/index.js'
+import { runWrite, SqliteRunStore, StoreBusyError, type SqliteRunStoreOptions } from '../src/store/index.js'
 
 const dirs: string[] = []
 
-async function databasePath(): Promise<string> {
+/** 临时库句柄：`close()` 幂等，用例中途关过库，收尾再关一次也不会抛。 */
+interface TempStore {
+  readonly path: string
+  readonly store: SqliteRunStore
+  close(): void
+}
+
+async function openStore(options: SqliteRunStoreOptions = {}): Promise<TempStore> {
   const dir = await mkdtemp(join(tmpdir(), 'lodestar-sqlite-'))
   dirs.push(dir)
-  return join(dir, 'runs.db')
+  const path = join(dir, 'runs.db')
+  const store = new SqliteRunStore(path, options)
+  const close = store.close.bind(store)
+  let closed = false
+
+  return {
+    path,
+    store,
+    close() {
+      if (closed) return
+      closed = true
+      close()
+    },
+  }
+}
+
+/**
+ * 建库 → 跑 → 关连接。连接必须在删临时目录之前关掉：Windows 上未释放的句柄会让
+ * `afterEach` 的 `rm` 抛 EBUSY，从而把用例的真实断言失败掩盖成清理异常。
+ */
+async function withStore(fn: (handle: TempStore) => Promise<void>, options: SqliteRunStoreOptions = {}): Promise<void> {
+  const handle = await openStore(options)
+  try {
+    await fn(handle)
+  } finally {
+    handle.close()
+  }
 }
 
 afterEach(async () => {
@@ -31,259 +64,274 @@ const run = {
 
 describe('SqliteRunStore', () => {
   it('创建、过滤与更新状态', async () => {
-    const store = new SqliteRunStore(await databasePath())
-    await store.create(run)
-    await store.create({ ...run, id: 'run-2', ownerId: 'u2', status: 'Running' })
+    await withStore(async ({ store }) => {
+      await store.create(run)
+      await store.create({ ...run, id: 'run-2', ownerId: 'u2', status: 'Running' })
 
-    expect(await store.get('run-1')).toEqual(run)
-    expect((await store.list({ ownerId: 'u1' })).map((item) => item.id)).toEqual(['run-1'])
-    expect((await store.list({ status: 'Running' })).map((item) => item.id)).toEqual(['run-2'])
+      expect(await store.get('run-1')).toEqual(run)
+      expect((await store.list({ ownerId: 'u1' })).map((item) => item.id)).toEqual(['run-1'])
+      expect((await store.list({ status: 'Running' })).map((item) => item.id)).toEqual(['run-2'])
 
-    const next = await store.updateStatus('run-1', 'Running', { startedAt: '2026-11-30T00:00:01.000Z' })
-    expect(next.status).toBe('Running')
-    expect((await store.get('run-1'))?.startedAt).toBe('2026-11-30T00:00:01.000Z')
-
-    store.close()
+      const next = await store.updateStatus('run-1', 'Running', { startedAt: '2026-11-30T00:00:01.000Z' })
+      expect(next.status).toBe('Running')
+      expect((await store.get('run-1'))?.startedAt).toBe('2026-11-30T00:00:01.000Z')
+    })
   })
 
   it('关闭后重新打开仍能读取事件与工具调用', async () => {
-    const path = await databasePath()
-    const first = new SqliteRunStore(path)
-    await first.create(run)
-    await first.appendEvent({ runId: 'run-1', seq: 1, type: 'run.start', at: run.createdAt, payload: { actor: 'u1' } })
-    await first.appendToolInvocation({
-      id: 'audit-1',
-      runId: 'run-1',
-      taskId: 'task-1',
-      stepIndex: 1,
-      purpose: 'unknown',
-      capset: 'water-alarm',
-      capsetVersion: '0.1.0',
-      tool: 'alarm.query',
-      argsHash: 'abcd',
-      ok: true,
-      elapsedMs: 12,
-      createdAt: run.createdAt,
-    })
-    first.close()
+    const first = await openStore()
+    try {
+      await first.store.create(run)
+      await first.store.appendEvent({ runId: 'run-1', seq: 1, type: 'run.start', at: run.createdAt, payload: { actor: 'u1' } })
+      await first.store.appendToolInvocation({
+        id: 'audit-1',
+        runId: 'run-1',
+        taskId: 'task-1',
+        stepIndex: 1,
+        purpose: 'unknown',
+        capset: 'water-alarm',
+        capsetVersion: '0.1.0',
+        tool: 'alarm.query',
+        argsHash: 'abcd',
+        ok: true,
+        elapsedMs: 12,
+        createdAt: run.createdAt,
+      })
+    } finally {
+      first.close()
+    }
 
-    const second = new SqliteRunStore(path)
-    expect((await second.events('run-1')).map((event) => event.seq)).toEqual([1])
-    expect(await second.toolInvocations('run-1')).toHaveLength(1)
-    second.close()
+    const second = new SqliteRunStore(first.path)
+    try {
+      expect((await second.events('run-1')).map((event) => event.seq)).toEqual([1])
+      expect(await second.toolInvocations('run-1')).toHaveLength(1)
+    } finally {
+      second.close()
+    }
   })
 
   it('事件分页与工具调用过滤', async () => {
-    const store = new SqliteRunStore(await databasePath())
-    await store.create(run)
+    await withStore(async ({ store }) => {
+      await store.create(run)
 
-    for (let seq = 1; seq <= 3; seq += 1) {
-      await store.appendEvent({ runId: 'run-1', seq, type: 'message.delta', at: run.createdAt, payload: { seq } })
-    }
+      for (let seq = 1; seq <= 3; seq += 1) {
+        await store.appendEvent({ runId: 'run-1', seq, type: 'message.delta', at: run.createdAt, payload: { seq } })
+      }
 
-    const invocations = [
-      { id: 'a', tool: 'alarm.search', ok: true, createdAt: '2026-11-30T00:00:01.000Z' },
-      { id: 'b', tool: 'pipe.searchHistory', ok: false, createdAt: '2026-11-30T00:00:02.000Z' },
-      { id: 'c', tool: 'alarm.search', ok: true, createdAt: '2026-11-30T00:00:03.000Z' },
-    ]
-    for (const item of invocations) {
-      await store.appendToolInvocation({ ...item, runId: 'run-1', stepIndex: 1, argsHash: 'h', elapsedMs: 1 })
-    }
+      const invocations = [
+        { id: 'a', tool: 'alarm.search', ok: true, createdAt: '2026-11-30T00:00:01.000Z' },
+        { id: 'b', tool: 'pipe.searchHistory', ok: false, createdAt: '2026-11-30T00:00:02.000Z' },
+        { id: 'c', tool: 'alarm.search', ok: true, createdAt: '2026-11-30T00:00:03.000Z' },
+      ]
+      for (const item of invocations) {
+        await store.appendToolInvocation({ ...item, runId: 'run-1', stepIndex: 1, argsHash: 'h', elapsedMs: 1 })
+      }
 
-    expect((await store.events('run-1', 0, 2)).map((event) => event.seq)).toEqual([1, 2])
-    expect((await store.events('run-1', 2, 2)).map((event) => event.seq)).toEqual([3])
-    expect((await store.toolInvocations('run-1', { ok: true })).map((item) => item.id)).toEqual(['a', 'c'])
-    expect(await store.countInvocations('run-1', { ok: true })).toBe(2)
-    expect((await store.toolInvocations('run-1', { limit: 1, offset: 1 })).map((item) => item.id)).toEqual(['b'])
-    expect((await store.toolInvocations('run-1', { tool: 'alarm.search' })).map((item) => item.id)).toEqual(['a', 'c'])
-
-    store.close()
+      expect((await store.events('run-1', 0, 2)).map((event) => event.seq)).toEqual([1, 2])
+      expect((await store.events('run-1', 2, 2)).map((event) => event.seq)).toEqual([3])
+      expect((await store.toolInvocations('run-1', { ok: true })).map((item) => item.id)).toEqual(['a', 'c'])
+      expect(await store.countInvocations('run-1', { ok: true })).toBe(2)
+      expect((await store.toolInvocations('run-1', { limit: 1, offset: 1 })).map((item) => item.id)).toEqual(['b'])
+      expect((await store.toolInvocations('run-1', { tool: 'alarm.search' })).map((item) => item.id)).toEqual(['a', 'c'])
+    })
   })
 
   it('审计分页的 total 与 items 来自同一快照：limit 小于总数时 total 仍是全量', async () => {
-    const store = new SqliteRunStore(await databasePath())
-    await store.create(run)
-    for (const [id, ok, createdAt] of [
-      ['a', true, '2026-11-30T00:00:01.000Z'],
-      ['b', false, '2026-11-30T00:00:02.000Z'],
-      ['c', true, '2026-11-30T00:00:03.000Z'],
-    ] as const) {
-      await store.appendToolInvocation({ id, runId: 'run-1', stepIndex: 1, tool: 'alarm.search', argsHash: 'h', ok, elapsedMs: 1, createdAt })
-    }
+    await withStore(async ({ store }) => {
+      await store.create(run)
+      for (const [id, ok, createdAt] of [
+        ['a', true, '2026-11-30T00:00:01.000Z'],
+        ['b', false, '2026-11-30T00:00:02.000Z'],
+        ['c', true, '2026-11-30T00:00:03.000Z'],
+      ] as const) {
+        await store.appendToolInvocation({ id, runId: 'run-1', stepIndex: 1, tool: 'alarm.search', argsHash: 'h', ok, elapsedMs: 1, createdAt })
+      }
 
-    const all = await store.invocationsPage('run-1')
-    expect(all.items.map((item) => item.id)).toEqual(['a', 'b', 'c'])
-    expect(all.total).toBe(3)
+      const all = await store.invocationsPage('run-1')
+      expect(all.items.map((item) => item.id)).toEqual(['a', 'b', 'c'])
+      expect(all.total).toBe(3)
 
-    const paged = await store.invocationsPage('run-1', { limit: 2 })
-    expect(paged.items.map((item) => item.id)).toEqual(['a', 'b'])
-    expect(paged.total).toBe(all.items.length)
+      const paged = await store.invocationsPage('run-1', { limit: 2 })
+      expect(paged.items.map((item) => item.id)).toEqual(['a', 'b'])
+      expect(paged.total).toBe(all.items.length)
 
-    const filtered = await store.invocationsPage('run-1', { ok: true, limit: 1 })
-    expect(filtered.items.map((item) => item.id)).toEqual(['a'])
-    expect(filtered.total).toBe(2)
+      const filtered = await store.invocationsPage('run-1', { ok: true, limit: 1 })
+      expect(filtered.items.map((item) => item.id)).toEqual(['a'])
+      expect(filtered.total).toBe(2)
 
-    const empty = await store.invocationsPage('run-1', { tool: 'none' })
-    expect(empty).toEqual({ items: [], total: 0 })
-
-    store.close()
+      const empty = await store.invocationsPage('run-1', { tool: 'none' })
+      expect(empty).toEqual({ items: [], total: 0 })
+    })
   })
 
   it('审计查询走 (run_id, created_at, id) 索引，不扫全表', async () => {
-    const path = await databasePath()
-    const store = new SqliteRunStore(path)
-    await store.create(run)
+    await withStore(async ({ store, path }) => {
+      await store.create(run)
 
-    const probe = new DatabaseSync(path)
-    try {
-      const plan = probe
-        .prepare('EXPLAIN QUERY PLAN SELECT *, COUNT(*) OVER () AS total FROM tool_invocations WHERE run_id = ? ORDER BY created_at ASC, id ASC LIMIT ?')
-        .all('run-1', 10) as unknown as Array<{ detail: string }>
-      const detail = plan.map((row) => row.detail).join(' | ')
+      const probe = new DatabaseSync(path)
+      try {
+        const plan = probe
+          .prepare('EXPLAIN QUERY PLAN SELECT *, COUNT(*) OVER () AS total FROM tool_invocations WHERE run_id = ? ORDER BY created_at ASC, id ASC LIMIT ?')
+          .all('run-1', 10) as unknown as Array<{ detail: string }>
+        const detail = plan.map((row) => row.detail).join(' | ')
 
-      expect(detail).toContain('idx_invocations_run_created')
-      expect(detail).not.toContain('SCAN tool_invocations')
-    } finally {
-      probe.close()
-      store.close()
-    }
+        expect(detail).toContain('idx_invocations_run_created')
+        expect(detail).not.toContain('SCAN tool_invocations')
+      } finally {
+        probe.close()
+      }
+    })
   })
 
   it('幂等键按 owner 唯一并可回查', async () => {
-    const store = new SqliteRunStore(await databasePath())
-    await store.create({ ...run, id: 'run-1', taskId: 'run-1', idempotencyKey: 'idem-1' })
+    await withStore(async ({ store }) => {
+      await store.create({ ...run, id: 'run-1', taskId: 'run-1', idempotencyKey: 'idem-1' })
 
-    expect((await store.findByIdempotencyKey('u1', 'idem-1'))?.id).toBe('run-1')
-    expect(await store.findByIdempotencyKey('u2', 'idem-1')).toBeUndefined()
-    expect(await store.findByIdempotencyKey('u1', 'other')).toBeUndefined()
+      expect((await store.findByIdempotencyKey('u1', 'idem-1'))?.id).toBe('run-1')
+      expect(await store.findByIdempotencyKey('u2', 'idem-1')).toBeUndefined()
+      expect(await store.findByIdempotencyKey('u1', 'other')).toBeUndefined()
 
-    await expect(store.create({ ...run, id: 'run-2', taskId: 'run-2', idempotencyKey: 'idem-1' })).rejects.toThrow()
-
-    store.close()
+      await expect(store.create({ ...run, id: 'run-2', taskId: 'run-2', idempotencyKey: 'idem-1' })).rejects.toThrow()
+    })
   })
 
   it('prune 删除截止时间之前的 run 与子记录', async () => {
-    const store = new SqliteRunStore(await databasePath())
-    await store.create({ ...run, id: 'old', taskId: 'old', createdAt: '2026-01-01T00:00:00.000Z' })
-    await store.create({ ...run, id: 'new', taskId: 'new', createdAt: '2026-12-01T00:00:00.000Z' })
-    await store.appendEvent({ runId: 'old', seq: 1, type: 'run.start', at: '2026-01-01T00:00:00.000Z', payload: {} })
+    await withStore(async ({ store }) => {
+      await store.create({ ...run, id: 'old', taskId: 'old', createdAt: '2026-01-01T00:00:00.000Z' })
+      await store.create({ ...run, id: 'new', taskId: 'new', createdAt: '2026-12-01T00:00:00.000Z' })
+      await store.appendEvent({ runId: 'old', seq: 1, type: 'run.start', at: '2026-01-01T00:00:00.000Z', payload: {} })
 
-    expect(await store.prune('2026-06-01T00:00:00.000Z')).toBe(1)
-    expect(await store.get('old')).toBeUndefined()
-    expect(await store.events('old')).toEqual([])
-    expect(await store.get('new')).toBeDefined()
-
-    store.close()
+      expect(await store.prune('2026-06-01T00:00:00.000Z')).toBe(1)
+      expect(await store.get('old')).toBeUndefined()
+      expect(await store.events('old')).toEqual([])
+      expect(await store.get('new')).toBeDefined()
+    })
   })
 
   it('拒绝重复事件 seq', async () => {
-    const store = new SqliteRunStore(await databasePath())
-    await store.create(run)
-    await store.appendEvent({ runId: 'run-1', seq: 1, type: 'run.start', at: run.createdAt, payload: {} })
+    await withStore(async ({ store }) => {
+      await store.create(run)
+      await store.appendEvent({ runId: 'run-1', seq: 1, type: 'run.start', at: run.createdAt, payload: {} })
 
-    await expect(store.appendEvent({ runId: 'run-1', seq: 1, type: 'run.start', at: run.createdAt, payload: {} })).rejects.toThrow()
-    store.close()
+      await expect(store.appendEvent({ runId: 'run-1', seq: 1, type: 'run.start', at: run.createdAt, payload: {} })).rejects.toThrow()
+    })
   })
 
   it('连接建立时设置 busy_timeout，可按构造参数覆盖', async () => {
-    const fallback = new SqliteRunStore(await databasePath())
-    expect(fallback.busyTimeoutMs).toBe(5000)
-    fallback.close()
+    const fallback = await openStore()
+    try {
+      expect(fallback.store.busyTimeoutMs).toBe(5000)
+    } finally {
+      fallback.close()
+    }
 
-    const custom = new SqliteRunStore(await databasePath(), { busyTimeoutMs: 250 })
-    expect(custom.busyTimeoutMs).toBe(250)
-    custom.close()
+    const custom = await openStore({ busyTimeoutMs: 250 })
+    try {
+      expect(custom.store.busyTimeoutMs).toBe(250)
+    } finally {
+      custom.close()
+    }
   })
 
   it('写锁被占时按 busy_timeout 等待后抛可判别的 StoreBusyError', async () => {
-    const path = await databasePath()
-    const store = new SqliteRunStore(path, { busyTimeoutMs: 150 })
-    await store.create(run)
+    await withStore(
+      async ({ store, path }) => {
+        await store.create(run)
 
-    const blocker = new DatabaseSync(path)
-    blocker.exec('BEGIN IMMEDIATE')
-    const startedAt = Date.now()
-    let failure: unknown
-    try {
-      await store.appendEvent({ runId: 'run-1', seq: 1, type: 'run.start', at: run.createdAt, payload: {} })
-    } catch (error) {
-      failure = error
-    } finally {
-      const waited = Date.now() - startedAt
-      blocker.exec('COMMIT')
-      blocker.close()
-      expect(waited).toBeGreaterThanOrEqual(100)
-      expect(waited).toBeLessThan(5000)
-    }
+        const blocker = new DatabaseSync(path)
+        blocker.exec('BEGIN IMMEDIATE')
+        const startedAt = Date.now()
+        let failure: unknown
+        try {
+          await store.appendEvent({ runId: 'run-1', seq: 1, type: 'run.start', at: run.createdAt, payload: {} })
+        } catch (error) {
+          failure = error
+        } finally {
+          const waited = Date.now() - startedAt
+          blocker.exec('COMMIT')
+          blocker.close()
+          expect(waited).toBeGreaterThanOrEqual(100)
+          expect(waited).toBeLessThan(5000)
+        }
 
-    expect(failure).toBeInstanceOf(StoreBusyError)
-    expect((failure as StoreBusyError).code).toBe('STORE_BUSY')
-    expect((failure as StoreBusyError).operation).toBe('appendEvent')
-    expect(await store.events('run-1')).toEqual([])
+        expect(failure).toBeInstanceOf(StoreBusyError)
+        expect((failure as StoreBusyError).code).toBe('STORE_BUSY')
+        expect((failure as StoreBusyError).operation).toBe('appendEvent')
+        expect(await store.events('run-1')).toEqual([])
 
-    // 锁释放后同一连接仍可写入，说明超时没有把连接留在半开事务里。
-    await store.appendEvent({ runId: 'run-1', seq: 1, type: 'run.start', at: run.createdAt, payload: {} })
-    expect((await store.events('run-1')).map((event) => event.seq)).toEqual([1])
-    store.close()
+        // 锁释放后同一连接仍可写入，说明超时没有把连接留在半开事务里。
+        await store.appendEvent({ runId: 'run-1', seq: 1, type: 'run.start', at: run.createdAt, payload: {} })
+        expect((await store.events('run-1')).map((event) => event.seq)).toEqual([1])
+      },
+      { busyTimeoutMs: 150 }
+    )
   })
 
   it('create / updateStatus / prune 撞锁也抛可判别的 StoreBusyError', async () => {
-    const path = await databasePath()
-    const store = new SqliteRunStore(path, { busyTimeoutMs: 30 })
-    await store.create(run)
-    await store.create({ ...run, id: 'run-2', taskId: 'run-2' })
+    await withStore(
+      async ({ store, path }) => {
+        await store.create(run)
+        await store.create({ ...run, id: 'run-2', taskId: 'run-2' })
 
-    const blocker = new DatabaseSync(path)
-    blocker.exec('BEGIN IMMEDIATE')
-    const failures: unknown[] = []
-    try {
-      await store.create({ ...run, id: 'run-3', taskId: 'run-3' }).catch((error: unknown) => failures.push(error))
-      await store.updateStatus('run-1', 'Running').catch((error: unknown) => failures.push(error))
-      await store.prune('2099-01-01T00:00:00.000Z').catch((error: unknown) => failures.push(error))
-    } finally {
-      blocker.exec('COMMIT')
-      blocker.close()
-    }
+        const blocker = new DatabaseSync(path)
+        blocker.exec('BEGIN IMMEDIATE')
+        const failures: unknown[] = []
+        try {
+          await store.create({ ...run, id: 'run-3', taskId: 'run-3' }).catch((error: unknown) => failures.push(error))
+          await store.updateStatus('run-1', 'Running').catch((error: unknown) => failures.push(error))
+          await store.prune('2099-01-01T00:00:00.000Z').catch((error: unknown) => failures.push(error))
+        } finally {
+          blocker.exec('COMMIT')
+          blocker.close()
+        }
 
-    expect(failures).toHaveLength(3)
-    expect(failures.map((error) => (error as StoreBusyError).operation)).toEqual(['create', 'updateStatus', 'prune'])
-    for (const error of failures) {
-      expect(error).toBeInstanceOf(StoreBusyError)
-      expect((error as StoreBusyError).code).toBe('STORE_BUSY')
-    }
+        expect(failures).toHaveLength(3)
+        expect(failures.map((error) => (error as StoreBusyError).operation)).toEqual(['create', 'updateStatus', 'prune'])
+        for (const error of failures) {
+          expect(error).toBeInstanceOf(StoreBusyError)
+          expect((error as StoreBusyError).code).toBe('STORE_BUSY')
+        }
 
-    // 锁释放后写路径恢复，说明失败没有留下半开状态。
-    expect((await store.get('run-1'))?.status).toBe('Created')
-    store.close()
+        // 锁释放后写路径恢复，说明失败没有留下半开状态。
+        expect((await store.get('run-1'))?.status).toBe('Created')
+      },
+      { busyTimeoutMs: 30 }
+    )
   })
 
   it('appendToolInvocation 撞锁也抛可判别的 StoreBusyError', async () => {
-    const path = await databasePath()
-    const store = new SqliteRunStore(path, { busyTimeoutMs: 30 })
-    await store.create(run)
+    await withStore(
+      async ({ store, path }) => {
+        await store.create(run)
 
-    const blocker = new DatabaseSync(path)
-    blocker.exec('BEGIN IMMEDIATE')
-    const failure = await store
-      .appendToolInvocation({
-        id: 'audit-1',
-        runId: 'run-1',
-        stepIndex: 1,
-        tool: 'alarm.search',
-        argsHash: 'h',
-        ok: true,
-        elapsedMs: 1,
-        createdAt: run.createdAt,
-      })
-      .catch((error: unknown) => error)
-    blocker.exec('COMMIT')
-    blocker.close()
+        const blocker = new DatabaseSync(path)
+        let failure: unknown
+        try {
+          blocker.exec('BEGIN IMMEDIATE')
+          failure = await store
+            .appendToolInvocation({
+              id: 'audit-1',
+              runId: 'run-1',
+              stepIndex: 1,
+              tool: 'alarm.search',
+              argsHash: 'h',
+              ok: true,
+              elapsedMs: 1,
+              createdAt: run.createdAt,
+            })
+            .catch((error: unknown) => error)
+        } finally {
+          blocker.exec('COMMIT')
+          blocker.close()
+        }
 
-    expect(failure).toBeInstanceOf(StoreBusyError)
-    expect((failure as StoreBusyError).code).toBe('STORE_BUSY')
-    expect((failure as StoreBusyError).operation).toBe('appendToolInvocation')
-    expect(await store.toolInvocations('run-1')).toEqual([])
-    store.close()
+        expect(failure).toBeInstanceOf(StoreBusyError)
+        expect((failure as StoreBusyError).code).toBe('STORE_BUSY')
+        expect((failure as StoreBusyError).operation).toBe('appendToolInvocation')
+        expect(await store.toolInvocations('run-1')).toEqual([])
+      },
+      { busyTimeoutMs: 30 }
+    )
   })
 
   it('写入口拒绝异步回调：返回 Promise 的 write 直接报错', () => {
@@ -293,15 +341,15 @@ describe('SqliteRunStore', () => {
   })
 
   it('终态只写一次：第二次 finalize 不生效', async () => {
-    const store = new SqliteRunStore(await databasePath())
-    await store.create(run)
+    await withStore(async ({ store }) => {
+      await store.create(run)
 
-    expect(await store.finalize('run-1', 'Completed', { endedAt: run.createdAt })).toBe(true)
-    expect(await store.finalize('run-1', 'Cancelled', { endedAt: run.createdAt })).toBe(false)
+      expect(await store.finalize('run-1', 'Completed', { endedAt: run.createdAt })).toBe(true)
+      expect(await store.finalize('run-1', 'Cancelled', { endedAt: run.createdAt })).toBe(false)
 
-    const saved = await store.get('run-1')
-    expect(saved?.status).toBe('Completed')
-    expect(saved?.errorCode).toBeUndefined()
-    store.close()
+      const saved = await store.get('run-1')
+      expect(saved?.status).toBe('Completed')
+      expect(saved?.errorCode).toBeUndefined()
+    })
   })
 })
