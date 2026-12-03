@@ -229,6 +229,27 @@ describe('RunHub persistence', () => {
     expect((await store.get('run-1'))?.status).toBe('Failed')
   })
 
+  it('启动对账也收口已归档的非终态 run', async () => {
+    const store = new MemoryRunStore()
+    await store.create({
+      id: 'run-1',
+      ownerId: 'u1',
+      status: 'Running',
+      input: '查报警',
+      createdAt: '2026-01-01T00:00:00.000Z',
+    })
+    // 被 `--include-active` 归档：列表里已经看不到它，但状态还停在 Running。
+    expect(await store.prune('2026-06-01T00:00:00.000Z', { includeActive: true })).toEqual({ archivedRuns: 1, deletedEvents: 0 })
+    expect((await store.get('run-1'))?.archivedAt).toBeTypeOf('string')
+    expect(await store.list({ limit: 200 })).toEqual([])
+
+    await new RunHub({ store }).reconcile()
+
+    const saved = await store.get('run-1')
+    expect(saved?.status).toBe('Failed')
+    expect(saved?.errorCode).toBe('INTERNAL')
+  })
+
   it('reconcile 走 finalize：列表与写入之间已被别人收口时视为已收敛，不抛 RunAlreadyTerminalError', async () => {
     class StaleListStore extends MemoryRunStore {
       updateStatusCalls = 0

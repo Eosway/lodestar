@@ -131,13 +131,16 @@ export function createHeaderIdentityResolver(): IdentityResolver {
       }
 
       const user = parseUser(rawUser)
+      // 顺序是「身份 → 凭证 → 权限」：先确认来路可验证，再看它被授予了什么。
+      // 两者都缺时报 missing_credential，而不是先抱怨缺权限——后者会让「网关没注入凭证」被当成权限问题排查。
+      const authorization = parseAuthorization(request)
       return {
         actor: {
           id: user.id,
           name: user.name,
           permissions: parsePermissions(readHeader(request, PERMISSIONS_HEADER)),
         },
-        authorization: parseAuthorization(request),
+        authorization,
       }
     },
   }

@@ -60,6 +60,7 @@ export class MemoryRunStore implements RunStore {
       .map(copyRun)
   }
 
+  /** 幂等键随归档行保留是刻意的（与 sqlite 同契约）：同键重试应 replay 回同一个 run，而不是新建一个重跑副作用。 */
   async findByIdempotencyKey(ownerId: string, key: string): Promise<RunRecord | undefined> {
     const runId = this.#idempotency.get(`${ownerId}\u0000${key}`)
     if (runId === undefined) return undefined
@@ -136,7 +137,12 @@ export class MemoryRunStore implements RunStore {
       .sort((left, right) => (left.createdAt < right.createdAt ? -1 : left.createdAt > right.createdAt ? 1 : 0))
   }
 
-  /** 与 sqlite 实现同一语义：只标记归档、只删事件，`tool_invocations` 与 run 行都留着。 */
+  /**
+   * 与 sqlite 实现同一语义：只标记归档、只删事件，`tool_invocations` 与 run 行都留着。
+   *
+   * 删事件的判据是「早于截止时间 + 与归档候选集相同的状态闸」，**不看 `archivedAt`**：
+   * 上次被归档却没删掉事件（中断）的 run 要被补删，但默认模式绝不碰非终态 run 的事件。
+   */
   async prune(before: string, options: PruneOptions = {}): Promise<PruneResult> {
     const archivedAt = new Date().toISOString()
     let archivedRuns = 0
@@ -150,11 +156,10 @@ export class MemoryRunStore implements RunStore {
       archivedRuns += 1
     }
 
-    // 与 sqlite 一致：清掉所有「已归档且早于截止时间」的 run 的事件，顺带补删上次中断的残留。
-    for (const [id, run] of [...this.#runs]) {
-      if (run.archivedAt === undefined || run.createdAt >= before) continue
+    for (const id of this.#eventCandidates(before, options)) {
       deletedEvents += (this.#events.get(id) ?? []).length
-      this.#events.delete(id)
+      // 保留空数组而不是删键：sqlite 里 run 行还在就仍能写事件，`appendEvent` 不该因为「清理过」而失败。
+      this.#events.set(id, [])
     }
 
     return { archivedRuns, deletedEvents }
@@ -164,21 +169,35 @@ export class MemoryRunStore implements RunStore {
     const byStatus: Partial<Record<RunRecord['status'], number>> = {}
     const activeRuns: Array<{ id: string; status: RunRecord['status'] }> = []
     let runs = 0
-    let events = 0
 
-    for (const [id, run] of this.#runs) {
+    for (const run of this.#runs.values()) {
       if (run.createdAt >= before || run.archivedAt !== undefined) continue
       if (!isTerminal(run.status)) {
         if (options.includeActive !== true) continue
-        activeRuns.push({ id, status: run.status })
+        activeRuns.push({ id: run.id, status: run.status })
       }
 
       runs += 1
-      events += (this.#events.get(id) ?? []).length
       byStatus[run.status] = (byStatus[run.status] ?? 0) + 1
     }
 
+    // 事件计数与 `prune` 的删除判据同源（见 `#eventCandidates`），所以 dry-run 报数 = 实删数。
+    let events = 0
+    for (const id of this.#eventCandidates(before, options)) events += (this.#events.get(id) ?? []).length
+
     activeRuns.sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0))
     return { runs, events, byStatus, activeRuns }
+  }
+
+  /** 与 sqlite 的 `pruneEventScope` 同义：早于截止时间，默认再限终态；不看是否已归档。 */
+  #eventCandidates(before: string, options: PruneOptions): string[] {
+    const ids: string[] = []
+    for (const [id, run] of this.#runs) {
+      if (run.createdAt >= before) continue
+      if (options.includeActive !== true && !isTerminal(run.status)) continue
+      if ((this.#events.get(id) ?? []).length === 0) continue
+      ids.push(id)
+    }
+    return ids
   }
 }

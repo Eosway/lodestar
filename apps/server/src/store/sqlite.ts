@@ -147,12 +147,29 @@ function terminalSlots(): string {
 }
 
 /**
- * `prune` 与 `prunePlan` 共用的候选集判据：早于截止时间、尚未归档，默认再限终态。
+ * `prune` 与 `prunePlan` 共用的归档候选集判据：早于截止时间、尚未归档，默认再限终态。
  *
- * 两边共用同一个构造函数，保证「dry-run 说会动多少」与「实际动多少」不会各算一套。
+ * 两边共用同一个构造函数，保证「dry-run 说会归档多少」与「实际归档多少」不会各算一套。
  */
 function pruneScope(before: string, options: PruneOptions): { sql: string; params: Array<string | number> } {
   const clauses = ['created_at < ?', 'archived_at IS NULL']
+  const params: Array<string | number> = [before]
+  if (options.includeActive !== true) {
+    clauses.push(`status IN (${terminalSlots()})`)
+    params.push(...TERMINAL_STATUSES)
+  }
+  return { sql: clauses.join(' AND '), params }
+}
+
+/**
+ * 事件候选集判据：早于截止时间，默认再限终态。
+ *
+ * 与 `pruneScope` 的差别是**不看 `archived_at`**：上一次被归档、但当时第二步没有跑完的 run，
+ * 它的事件仍要被这次清掉（自愈）；反过来，状态闸必须与归档候选集完全一致，否则默认模式会
+ * 删掉非终态 run 的事件——那等于把 decision 27 的第二道闸一次放开、此后永久有效。
+ */
+function pruneEventScope(before: string, options: PruneOptions): { sql: string; params: Array<string | number> } {
+  const clauses = ['created_at < ?']
   const params: Array<string | number> = [before]
   if (options.includeActive !== true) {
     clauses.push(`status IN (${terminalSlots()})`)
@@ -375,6 +392,11 @@ export class SqliteRunStore implements RunStore {
     return rows.map(mapRun)
   }
 
+  /**
+   * 幂等键随归档行一起保留，这是刻意的：归档后同键重试应当 replay 回同一个 run，
+   * 而不是因为「行没了」新建一个 run、把副作用再跑一遍。所以 `prune` 不清
+   * `idempotency_key`，唯一索引 `idx_runs_idempotency` 也不动。
+   */
   async findByIdempotencyKey(ownerId: string, key: string): Promise<RunRecord | undefined> {
     const row = this.#db.prepare('SELECT * FROM runs WHERE owner_id = ? AND idempotency_key = ?').get(ownerId, key) as unknown as RunRow | undefined
     return row ? mapRun(row) : undefined
@@ -516,31 +538,54 @@ export class SqliteRunStore implements RunStore {
   }
 
   /**
-   * 逻辑删除：先给早于 `before` 的 run 打 `archived_at`，再删掉这些 run 的事件。
+   * 逻辑删除：先给早于 `before` 的 run 打 `archived_at`，再删掉候选 run 的事件。
    *
-   * 两步共用「已归档且早于截止时间」判据，所以第二步既覆盖本次新归档的记录，也顺手清掉
-   * 上一次中断留下的残事件——重复执行是幂等的。`runs` 行与 `tool_invocations` 都不删：
-   * 详情与审计仍可读，外键也不会级联。
+   * 两步在同一 `BEGIN IMMEDIATE` 事务里：中断要么落在「什么都没做」，要么落在「都做完」，
+   * 不会留下「`archived_at` 已写、事件还在」的中间态（decision 27 §2）。异常原样抛出，
+   * 锁等待超时仍由 `#write` 归一成 `StoreBusyError`。
+   *
+   * 注意两条语句的判据**不同源**：`UPDATE` 用 `pruneScope`（未归档 + 状态闸），
+   * `DELETE` 用 `pruneEventScope`（状态闸 + 不看是否已归档，用来补删上次中断的残事件）。
+   * `runs` 行与 `tool_invocations` 都不删：详情与审计仍可读，外键也不会级联。
    */
   async prune(before: string, options: PruneOptions = {}): Promise<PruneResult> {
     const archivedAt = new Date().toISOString()
     const scope = pruneScope(before, options)
+    const eventScope = pruneEventScope(before, options)
     let archivedRuns = 0
     let deletedEvents = 0
 
     this.#write('prune', () => {
-      archivedRuns = Number(this.#db.prepare(`UPDATE runs SET archived_at = ? WHERE ${scope.sql}`).run(archivedAt, ...scope.params).changes)
-      deletedEvents = Number(
-        this.#db.prepare('DELETE FROM run_events WHERE run_id IN (SELECT id FROM runs WHERE archived_at IS NOT NULL AND created_at < ?)').run(before).changes
-      )
+      this.#db.exec('BEGIN IMMEDIATE')
+      try {
+        archivedRuns = Number(this.#db.prepare(`UPDATE runs SET archived_at = ? WHERE ${scope.sql}`).run(archivedAt, ...scope.params).changes)
+        deletedEvents = Number(
+          this.#db.prepare(`DELETE FROM run_events WHERE run_id IN (SELECT id FROM runs WHERE ${eventScope.sql})`).run(...eventScope.params).changes
+        )
+        this.#db.exec('COMMIT')
+      } catch (error) {
+        try {
+          this.#db.exec('ROLLBACK')
+        } catch {
+          // 事务可能已经被 SQLite 自行回滚；这里只保证原始错误不被掩盖。
+        }
+        throw error
+      }
     })
 
     return { archivedRuns, deletedEvents }
   }
 
-  /** 与 `prune` 同一判据的只读计数；不写库，供 dry-run 先看影响面。 */
+  /**
+   * 与 `prune` 同一判据的只读计数；不写库，供 dry-run 先看影响面。
+   *
+   * `runs` / `byStatus` / `activeRuns` 描述「将被归档的 run」，用 `pruneScope`；
+   * `events` 描述「将被删事件所属的 run」，用 `pruneEventScope`——两者不同源是有意的，
+   * 自愈场景下「待删的残事件」不属于本次归档候选集。
+   */
   async prunePlan(before: string, options: PruneOptions = {}): Promise<PrunePlan> {
     const scope = pruneScope(before, options)
+    const eventScope = pruneEventScope(before, options)
     const rows = this.#db.prepare(`SELECT status, COUNT(*) AS n FROM runs WHERE ${scope.sql} GROUP BY status`).all(...scope.params) as unknown as Array<{
       status: string
       n: number
@@ -554,8 +599,8 @@ export class SqliteRunStore implements RunStore {
     }
 
     const counted = this.#db
-      .prepare(`SELECT COUNT(*) AS n FROM run_events WHERE run_id IN (SELECT id FROM runs WHERE ${scope.sql})`)
-      .get(...scope.params) as unknown as {
+      .prepare(`SELECT COUNT(*) AS n FROM run_events WHERE run_id IN (SELECT id FROM runs WHERE ${eventScope.sql})`)
+      .get(...eventScope.params) as unknown as {
       n: number
     }
 

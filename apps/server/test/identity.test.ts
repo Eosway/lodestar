@@ -72,6 +72,13 @@ describe('createHeaderIdentityResolver', () => {
     )
   })
 
+  it('凭证与权限头同时缺失时先报 missing_credential', () => {
+    // 顺序是「身份 → 凭证 → 权限」：先确认来路可验证，再看它被授予了什么。
+    const error = errorOf(() => resolver.resolve(request({ 'x-lodestar-user': 'v1;id=10086;u=zhangsan' }, null)))
+
+    expect(error.code).toBe('missing_credential')
+  })
+
   it('Authorization 原样保留，不改写 scheme', () => {
     const identity = resolver.resolve(request({ 'x-lodestar-user': 'v1;id=10086;u=zhangsan', 'x-lodestar-permissions': 'alarm:read' }, 'Basic abc'))
     expect(identity.authorization).toBe('Basic abc')

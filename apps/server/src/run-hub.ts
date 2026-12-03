@@ -214,7 +214,9 @@ export class RunHub {
    * 别人先写了终态，这属于「已收敛」，不是错误。
    */
   async reconcile(): Promise<void> {
-    const runs = await this.#store.list({ limit: 200 })
+    // 必须带上 `includeArchived`：被 `--include-active` 归档的非终态 run 在列表里已经不可见，
+    // 但它的状态仍是 Running/Verifying——不在这里收口，它会永久停在中间态。
+    const runs = await this.#store.list({ limit: 200, includeArchived: true })
     for (const run of runs) {
       if (!isTerminal(run.status)) {
         await this.#store.finalize(run.id, 'Failed', { endedAt: new Date().toISOString(), errorCode: 'INTERNAL' })

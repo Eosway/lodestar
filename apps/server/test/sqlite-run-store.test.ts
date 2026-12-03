@@ -224,6 +224,30 @@ describe('SqliteRunStore', () => {
     }
   })
 
+  it('prune 第二步失败时整体回滚，不留「已归档、事件未删」的中间态', async () => {
+    await withStore(async ({ store, path }) => {
+      await store.create({ ...run, id: 'old', taskId: 'old', status: 'Completed', createdAt: '2026-01-01T00:00:00.000Z' })
+      await store.appendEvent({ runId: 'old', seq: 1, type: 'run.start', at: '2026-01-01T00:00:00.000Z', payload: {} })
+
+      // 把事件表改名，让 prune 的第二条语句必然失败（UPDATE 已经执行过）。
+      const saboteur = new DatabaseSync(path)
+      try {
+        saboteur.exec('ALTER TABLE run_events RENAME TO run_events_gone')
+        await expect(store.prune('2026-06-01T00:00:00.000Z')).rejects.toThrow('run_events')
+
+        // 回滚生效：archived_at 必须仍为空，否则就是「归档了但事件没删」。
+        expect((await store.get('old'))?.archivedAt).toBeUndefined()
+        expect((await store.list({ ownerId: 'u1' })).map((item) => item.id)).toEqual(['old'])
+      } finally {
+        saboteur.exec('ALTER TABLE run_events_gone RENAME TO run_events')
+        saboteur.close()
+      }
+
+      // 恢复后照常能跑完。
+      expect(await store.prune('2026-06-01T00:00:00.000Z')).toEqual({ archivedRuns: 1, deletedEvents: 1 })
+    })
+  })
+
   it('拒绝重复事件 seq', async () => {
     await withStore(async ({ store }) => {
       await store.create(run)

@@ -236,4 +236,35 @@ describe.each(implementations)('%s 的 prune 契约', (_name, make) => {
       close()
     }
   })
+
+  it('默认 prune 不碰非终态 run 的事件，且 dry-run 报数等于实删数', async () => {
+    const { store, close } = await make()
+    try {
+      await seedPruneFixtures(store)
+
+      // 先来一次 include-active 清理：`running` 被归档，此时它是非终态。
+      expect(await store.prune('2026-06-01T00:00:00.000Z', { includeActive: true })).toEqual({ archivedRuns: 3, deletedEvents: 4 })
+      expect((await store.get('running'))?.archivedAt).toBeTypeOf('string')
+
+      // 归档之后 hub 仍会写事件（`appendEvent` 不看 `archivedAt`）；`done` 又被补了两条残事件。
+      await store.appendEvent({ runId: 'running', seq: 2, type: 'message.delta', at: '2026-01-01T00:00:01.000Z', payload: {} })
+      await store.appendEvent({ runId: 'running', seq: 3, type: 'message.delta', at: '2026-01-01T00:00:02.000Z', payload: {} })
+      await store.appendEvent({ runId: 'done', seq: 3, type: 'message.delta', at: '2026-01-01T00:00:01.000Z', payload: {} })
+      await store.appendEvent({ runId: 'done', seq: 4, type: 'message.delta', at: '2026-01-01T00:00:02.000Z', payload: {} })
+
+      // 默认 dry-run：非终态 run 的事件不计入，所以只看见 `done` 的 2 条残事件。
+      const plan = await store.prunePlan('2026-06-01T00:00:00.000Z')
+      expect(plan.runs).toBe(0)
+      expect(plan.events).toBe(2)
+
+      const result = await store.prune('2026-06-01T00:00:00.000Z')
+      expect(result).toEqual({ archivedRuns: 0, deletedEvents: plan.events })
+
+      // `done` 的残事件被补删，`running` 的 2 条事件原样留着。
+      expect(await store.events('done')).toEqual([])
+      expect((await store.events('running')).map((event) => event.seq)).toEqual([2, 3])
+    } finally {
+      close()
+    }
+  })
 })
