@@ -49,10 +49,14 @@ export class LodestarError extends Error {
 function bodyCode(details: unknown): LodestarErrorCode | undefined {
   if (typeof details !== 'object' || details === null) return undefined
   const body = details as { code?: unknown; error?: unknown }
-  const candidate = typeof body.code === 'string' ? body.code : typeof body.error === 'string' ? body.error : undefined
-  if (candidate === undefined) return undefined
-  if ((ERROR_CODES as readonly string[]).includes(candidate)) return candidate as ErrorCode
-  if ((WIRE_ERROR_CODES as readonly string[]).includes(candidate)) return candidate as WireErrorCode
+  // 逐个试「第一个能识别的」，而不是「有 `code` 就用 `code`」：
+  // 否则未知的 `code` 会把已知的 `error`（例如 404 的 `run_archived`）吞掉，
+  // 退化成按状态码猜一个错误码。
+  for (const candidate of [body.code, body.error]) {
+    if (typeof candidate !== 'string') continue
+    if ((ERROR_CODES as readonly string[]).includes(candidate)) return candidate as ErrorCode
+    if ((WIRE_ERROR_CODES as readonly string[]).includes(candidate)) return candidate as WireErrorCode
+  }
   return undefined
 }
 

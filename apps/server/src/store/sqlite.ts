@@ -571,10 +571,29 @@ export class SqliteRunStore implements RunStore {
       } catch (error) {
         try {
           this.#db.exec('ROLLBACK')
-        } catch {
-          // 刻意吞掉二次错误：SQLite 在多数错误下已经自行回滚，这里只是兜底，再用 ROLLBACK 的
-          // 异常覆盖原始错误会丢掉真正的原因。若真走到「ROLLBACK 失败且事务仍开着」，说明连接
-          // 状态已经不可信——那是需要人工介入的异常，不该由这一层悄悄修好。
+        } catch (rollbackError) {
+          // SQLite 在多数错误下已经自行回滚，这里只是兜底，所以不让 ROLLBACK 的异常覆盖原始错误。
+          // 但也不静默丢弃：把它挂到即将抛出的原始错误上（不改抛出类型，`StoreBusyError` 等语义不变），
+          // 排查时能看到「回滚也失败了」这一事实。真走到「ROLLBACK 失败且事务仍开着」说明连接状态
+          // 已不可信，属需要人工介入的异常。
+          //
+          // `rollbackError` 取 message 且可枚举：pino / JSON.stringify 只吃可枚举属性，
+          // 挂原始对象会让这条信息在日志里消失。需要堆栈时读非枚举的 `rollbackErrorCause`。
+          //
+          // 已知限制：pino 不展开 `StoreBusyError.cause`，所以将来这条错误若经由
+          // `runHubLogger.error({ err: error })` 输出，`rollbackError` 仍会丢。今天 `prune` 只走 CLI，暂不可达。
+          //
+          // 用打桩 `DatabaseSync.prototype.exec` 可覆盖这条路径，当前仓库里没有用例。
+          if (error !== null && typeof error === 'object') {
+            const message = rollbackError instanceof Error ? rollbackError.message : String(rollbackError)
+            try {
+              Object.defineProperty(error, 'rollbackError', { value: message, configurable: true, enumerable: true })
+              Object.defineProperty(error, 'rollbackErrorCause', { value: rollbackError, configurable: true, enumerable: false })
+            } catch {
+              // 附加信息尽力而为：原始错误若被 freeze（今天不可达，`node:sqlite` 抛的是普通 Error），
+              // defineProperty 会抛 TypeError——那会把真正的原始错误顶掉，比丢一条附加信息严重得多。
+            }
+          }
         }
         throw error
       }

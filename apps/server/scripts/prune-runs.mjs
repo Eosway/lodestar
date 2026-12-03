@@ -43,14 +43,18 @@ async function main() {
   try {
     const plan = await store.prunePlan(cutoff, { includeActive })
 
-    if (plan.runs === 0) {
-      write('没有符合条件、尚未归档的 run，未做任何修改。')
+    // 两个数都要为 0 才算「无事可做」：归档谓词与删事件谓词不同源，`runs=0` 而 `events>0`
+    // （上次中断留下的残事件）是正常可达的状态，早退会把它当成「无影响」直接放过。
+    if (plan.runs === 0 && plan.events === 0) {
+      write('没有符合条件的 run，也没有待清理的事件，未做任何修改。')
       return 0
     }
 
-    write('将受影响的 run（按状态）：')
-    for (const [status, count] of Object.entries(plan.byStatus).sort((left, right) => (left[0] < right[0] ? -1 : 1))) {
-      write(`  ${status}: ${count}`)
+    if (plan.runs > 0) {
+      write('将受影响的 run（按状态）：')
+      for (const [status, count] of Object.entries(plan.byStatus).sort((left, right) => (left[0] < right[0] ? -1 : 1))) {
+        write(`  ${status}: ${count}`)
+      }
     }
     write(`将归档 run：${plan.runs} 个`)
     write(`将删除事件：${plan.events} 条（tool_invocations 与 run 详情保留）`)

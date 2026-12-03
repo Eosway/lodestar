@@ -253,6 +253,26 @@ describe('归档与路由级错误码', () => {
     await expect(client.getRunEvents('run-1')).rejects.toMatchObject({ code: 'run_archived', status: 404 })
   })
 
+  it('未知的 code 不会吞掉已知的 error：取 [code, error] 里第一个能识别的', async () => {
+    const client = createLodestarClient({
+      baseUrl: 'https://example.test',
+      fetch: vi.fn(async () => json({ code: 'SOMETHING_ELSE', error: 'run_archived' }, 404)) as unknown as typeof fetch,
+    })
+
+    // 把 errors.ts 的 bodyCode 改回「有 `code` 就用 `code`」→ 未知 code 被当成候选、识别失败后不再看 `error`，退化成 NOT_FOUND，此断言红。
+    await expect(client.getRunEvents('run-1')).rejects.toMatchObject({ code: 'run_archived', status: 404 })
+  })
+
+  it('两个候选都合法时取 `code`：任务级错误体优先于路由级', async () => {
+    const client = createLodestarClient({
+      baseUrl: 'https://example.test',
+      fetch: vi.fn(async () => json({ code: 'INTERNAL', error: 'run_archived' }, 500)) as unknown as typeof fetch,
+    })
+
+    // 把 errors.ts 的遍历顺序换成 [body.error, body.code]，或改成「最后命中的赢」→ 取到 run_archived，此断言红。
+    await expect(client.getRunEvents('run-1')).rejects.toMatchObject({ code: 'INTERNAL', status: 500 })
+  })
+
   it('missing_permissions 401 被解析成可判别的错误码，不退化成 UNAUTHENTICATED', async () => {
     const client = createLodestarClient({
       baseUrl: 'https://example.test',

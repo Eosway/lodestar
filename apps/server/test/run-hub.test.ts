@@ -328,9 +328,85 @@ describe('RunHub persistence', () => {
       }).reconcile()
     ).resolves.toBeUndefined()
 
-    expect(store.listCalls).toBe(100)
+    // 100 轮各 list 一次，轮数用尽后再 list 一次看「实际还剩谁」。
+    expect(store.listCalls).toBe(101)
     expect(logs).toHaveLength(1)
-    expect(logs[0]?.context).toMatchObject({ rounds: 100 })
+    // 告警要能指向「查哪几条」：带最后一轮之后的真实余量与 id 采样。
+    expect(logs[0]?.context).toMatchObject({ rounds: 100, remainingAtLeast: 1, sample: ['stuck'] })
+  })
+
+  it('轮数用尽但已经收尽时不告警：余量取的是 finalize 之后的结果', async () => {
+    class DripStore extends MemoryRunStore {
+      listCalls = 0
+
+      /** 前 100 轮每轮只给一条（各轮不同），第 101 轮（收尾复查）取空。 */
+      override async list(): Promise<readonly RunRecord[]> {
+        this.listCalls += 1
+        if (this.listCalls > 100) return []
+        return [
+          {
+            id: `drip-${this.listCalls}`,
+            ownerId: 'u1',
+            status: 'Running',
+            input: '查报警',
+            createdAt: '2026-11-30T00:00:00.000Z',
+          },
+        ]
+      }
+
+      /** 批次是合成的、库里没有对应行，收口直接报成功（本用例只关心告警判据）。 */
+      override async finalize(): Promise<boolean> {
+        return true
+      }
+    }
+
+    const store = new DripStore()
+    const logs: Array<{ context: Record<string, unknown>; message: string }> = []
+
+    await new RunHub({
+      store,
+      logger: {
+        error: () => {},
+        warn: (context, message) => {
+          logs.push({ context, message })
+        },
+      },
+    }).reconcile()
+
+    expect(store.listCalls).toBe(101)
+    // 删掉 reconcile 里 `if (left.length === 0) return` 这行 → 全部收口了仍然告警，logs.length 变 1，此断言红。
+    expect(logs).toHaveLength(0)
+  })
+
+  it('部分收口时 remainingAtLeast 报的是后一半真实条数，采样 id 都属于后一半', async () => {
+    class HalfStore extends MemoryRunStore {
+      /** 只有 run-0…run-99 会真的写终态，后一半永远「写成功但没生效」。 */
+      override async finalize(runId: string, status: RunRecord['status'], patch: Parameters<MemoryRunStore['finalize']>[2] = {}): Promise<boolean> {
+        if (Number(runId.split('-')[1]) < 100) return super.finalize(runId, status, patch)
+        return true
+      }
+    }
+
+    const store = new HalfStore()
+    for (let index = 0; index < 200; index += 1) {
+      await store.create({ id: `run-${index}`, ownerId: 'u1', status: 'Running', input: '查报警', createdAt: '2026-11-30T00:00:00.000Z' })
+    }
+
+    const logs: Array<{ context: Record<string, unknown>; message: string }> = []
+    await new RunHub({
+      store,
+      logger: {
+        error: () => {},
+        warn: (context, message) => {
+          logs.push({ context, message })
+        },
+      },
+    }).reconcile()
+
+    expect(logs).toHaveLength(1)
+    // 直接拿最后一批（收口前取的 100 条）当余量也对不上：这里断言的是「后一半」这个真实余量。
+    expect(logs[0]?.context).toMatchObject({ rounds: 100, remainingAtLeast: 100 })
+    expect(logs[0]?.context.sample).toEqual(['run-100', 'run-101', 'run-102', 'run-103', 'run-104'])
   })
 
   it('reconcile 走 finalize：列表与写入之间已被别人收口时视为已收敛，不抛 RunAlreadyTerminalError', async () => {
