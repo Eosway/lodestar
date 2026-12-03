@@ -1,10 +1,11 @@
 import { mkdtemp, rm } from 'node:fs/promises'
-import type { AddressInfo } from 'node:net'
+import { createServer, type AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 
 import type { SseEnvelope } from '@eosway/lodestar-spec'
+import type { FastifyInstance } from 'fastify'
 import pino from 'pino'
 import { afterEach, describe, expect, it } from 'vitest'
 
@@ -28,6 +29,69 @@ const bob = {
   'x-lodestar-permissions': 'alarm:read',
 }
 
+/**
+ * fetch 出于安全禁用的端口（WHATWG URL Standard 的 bad port 表）。
+ *
+ * `app.listen({ port: 0 })` 拿的是内核分配的临时端口。这个文件里大量用 `fetch`
+ * 打自己起的服务，一旦抽到表内的端口，每个请求都会抛 `TypeError: fetch failed`
+ * （cause 是 `bad port`）——失败与被测代码无关，纯粹是随机端口抽签抽到了禁用号。
+ */
+const FETCH_BLOCKED_PORTS = new Set([
+  1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69, 77, 79, 87, 95, 101, 102, 103, 104, 109, 110, 111, 113, 115, 117, 119, 123, 135, 137,
+  139, 143, 161, 179, 389, 427, 465, 512, 513, 514, 515, 526, 530, 531, 532, 540, 548, 554, 556, 563, 587, 601, 636, 989, 990, 993, 995, 1719, 1720, 1723, 2049,
+  3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080,
+])
+
+/** 先探一个临时端口再关掉：只有先知道端口号，才能在真正 `listen` 之前剔除禁用号。 */
+async function probeEphemeralPort(): Promise<number> {
+  const probe = createServer()
+  await new Promise<void>((resolve, reject) => {
+    probe.once('error', reject)
+    probe.listen(0, '127.0.0.1', () => resolve())
+  })
+  const port = (probe.address() as AddressInfo).port
+  await new Promise<void>((resolve, reject) => probe.close((error) => (error ? reject(error) : resolve())))
+  return port
+}
+
+/**
+ * 让服务监听一个 `fetch` 能访问的端口，返回 base URL。
+ *
+ * 探针与真正监听之间还有一个极小的抢占窗口，撞上就换端口重试；连续失败照常抛出，
+ * 不把错误降级成「测试通过」。耗尽时的报错要带上每次尝试的端口和原因——否则分不清
+ * 「禁用表过期了」与「这台机器端口真紧张」，两种情况要做的处理完全相反。
+ */
+async function listenFetchable(app: FastifyInstance): Promise<string> {
+  const attempts: string[] = []
+  for (let attempt = 1; attempt <= 5; attempt += 1) {
+    const port = await probeEphemeralPort()
+    if (FETCH_BLOCKED_PORTS.has(port)) {
+      attempts.push(`#${attempt} ${port} 在 fetch 禁用表内，未尝试监听`)
+      continue
+    }
+    try {
+      await app.listen({ port, host: '127.0.0.1' })
+      return `http://127.0.0.1:${port}`
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (code !== 'EADDRINUSE') {
+        attempts.push(`#${attempt} ${port} 监听失败（${code ?? String(error)}）`)
+        throw new Error(`监听端口失败，且不是端口占用：${attempts.join('；')}`, { cause: error })
+      }
+      attempts.push(`#${attempt} ${port} 已被占用（EADDRINUSE）`)
+    }
+  }
+  throw new Error(`连续 5 次都没拿到 fetch 可访问且可监听的端口；每次尝试：${attempts.join('；')}`)
+}
+
+/** 只实现 `listen` 的最小替身：用来把「端口耗尽」这条路径跑成确定性用例。 */
+function alwaysBusyApp(code: string): FastifyInstance {
+  return {
+    listen: async () => {
+      throw Object.assign(new Error(`listen ${code}`), { code })
+    },
+  } as unknown as FastifyInstance
+}
 async function startServer(): Promise<string> {
   const hub = new RunHub({ store: new MemoryRunStore() })
   const app = createHttpServer({
@@ -48,10 +112,9 @@ async function startServer(): Promise<string> {
     },
   })
 
-  await app.listen({ port: 0, host: '127.0.0.1' })
   servers.push({ close: () => app.close() })
 
-  return `http://127.0.0.1:${(app.server.address() as AddressInfo).port}`
+  return await listenFetchable(app)
 }
 
 async function startServerWithStore(store: MemoryRunStore): Promise<string> {
@@ -62,9 +125,8 @@ async function startServerWithStore(store: MemoryRunStore): Promise<string> {
     logger: false,
     createTask: () => async () => {},
   })
-  await app.listen({ port: 0, host: '127.0.0.1' })
   servers.push({ close: () => app.close() })
-  return `http://127.0.0.1:${(app.server.address() as AddressInfo).port}`
+  return await listenFetchable(app)
 }
 
 function parseFrames(text: string): SseEnvelope[] {
@@ -344,9 +406,8 @@ describe('事件历史与审计查询', () => {
         await new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve(), { once: true }))
       },
     })
-    await app.listen({ port: 0, host: '127.0.0.1' })
     servers.push({ close: () => app.close() })
-    const base = `http://127.0.0.1:${(app.server.address() as AddressInfo).port}`
+    const base = await listenFetchable(app)
 
     const runId = await createRun(base)
 
@@ -407,9 +468,8 @@ describe('事件历史与审计查询', () => {
       logger: false,
       createTask: () => async () => {},
     })
-    await app.listen({ port: 0, host: '127.0.0.1' })
     servers.push({ close: () => app.close() })
-    const base = `http://127.0.0.1:${(app.server.address() as AddressInfo).port}`
+    const base = await listenFetchable(app)
 
     const page = (await (await fetch(`${base}/runs/run-1/events/history?limit=100`, { headers: alice })).json()) as {
       items: Array<Record<string, unknown> & { seq: number }>
@@ -483,9 +543,8 @@ describe('事件历史与审计查询', () => {
       logger: false,
       createTask: () => async () => {},
     })
-    await app.listen({ port: 0, host: '127.0.0.1' })
     servers.push({ close: () => app.close() })
-    const base = `http://127.0.0.1:${(app.server.address() as AddressInfo).port}`
+    const base = await listenFetchable(app)
 
     const page = (await (await fetch(`${base}/runs/run-1/invocations?limit=10`, { headers: alice })).json()) as {
       items: Array<{ id: string }>
@@ -527,9 +586,8 @@ describe('取消 run', () => {
       },
     })
 
-    await app.listen({ port: 0, host: '127.0.0.1' })
     servers.push({ close: () => app.close() })
-    const base = `http://127.0.0.1:${(app.server.address() as AddressInfo).port}`
+    const base = await listenFetchable(app)
 
     const runId = await createRun(base, alice)
 
@@ -669,7 +727,7 @@ describe('审计载荷的读取容错', () => {
         ok: true,
         elapsedMs: 1,
         createdAt: '2026-11-30T00:00:01.000Z',
-        inputPayload: { ok: 1 },
+        inputPayload: { value: { ok: 1 }, truncated: false },
       })
 
       // 手工制造脏数据：一行坏 JSON、一行空串
@@ -684,9 +742,8 @@ describe('审计载荷的读取容错', () => {
         logger: false,
         createTask: () => async () => {},
       })
-      await app.listen({ port: 0, host: '127.0.0.1' })
       servers.push({ close: () => app.close() })
-      const base = `http://127.0.0.1:${(app.server.address() as AddressInfo).port}`
+      const base = await listenFetchable(app)
 
       const detail = await fetch(`${base}/runs/run-bad`, { headers: alice })
       expect(detail.status).toBe(200)
@@ -703,5 +760,26 @@ describe('审计载荷的读取容错', () => {
     } finally {
       store.close()
     }
+  })
+})
+describe('端口探针的失败诊断', () => {
+  it('端口一直被占用时，报错逐条列出每次尝试的端口与原因', async () => {
+    const error = await listenFetchable(alwaysBusyApp('EADDRINUSE')).catch((caught: unknown) => caught)
+
+    expect(error).toBeInstanceOf(Error)
+    const message = (error as Error).message
+    expect(message).toContain('连续 5 次都没拿到 fetch 可访问且可监听的端口')
+    // 每次尝试都留一条记录（无论命中禁用表还是撞上占用），5 次就是 5 条
+    expect(message.match(/#\d+\s/g) ?? []).toHaveLength(5)
+    expect(message).toMatch(/#\d+ \d+ /)
+  })
+
+  it('非端口占用的监听错误立刻抛出，并保留原始错误为 cause', async () => {
+    const error = await listenFetchable(alwaysBusyApp('EACCES')).catch((caught: unknown) => caught)
+
+    expect(error).toBeInstanceOf(Error)
+    expect((error as Error).message).toContain('监听端口失败，且不是端口占用')
+    expect((error as Error).message).toContain('EACCES')
+    expect((error as Error).cause).toBeInstanceOf(Error)
   })
 })

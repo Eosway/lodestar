@@ -1,0 +1,14 @@
+{
+  "extends": "../../tsconfig.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "tsBuildInfoFile": "./node_modules/.tmp/tsconfig.test.tsbuildinfo",
+    "types": ["node"],
+    "paths": {
+      "@eosway/lodestar-spec": ["../lodestar-spec/src/index.ts"],
+      "@eosway/lodestar-core": ["../lodestar-core/src/index.ts"]
+    }
+  },
+  "include": ["test/**/*.ts", "vitest.config.ts", "tsdown.config.ts"],
+  "exclude": ["dist"]
+}

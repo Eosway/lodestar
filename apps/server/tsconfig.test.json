@@ -1,0 +1,15 @@
+{
+  "extends": "../../tsconfig.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "tsBuildInfoFile": "./node_modules/.tmp/tsconfig.test.tsbuildinfo",
+    "types": ["node"],
+    "paths": {
+      "@eosway/lodestar-spec": ["../../packages/lodestar-spec/src/index.ts"],
+      "@eosway/lodestar-capset": ["../../packages/lodestar-capset/src/index.ts"],
+      "@eosway/lodestar-runtime": ["../../packages/lodestar-runtime/src/index.ts"]
+    }
+  },
+  "include": ["test/**/*.ts", "fixtures/**/*.ts", "vitest.config.ts", "tsdown.config.ts"],
+  "exclude": ["dist"]
+}

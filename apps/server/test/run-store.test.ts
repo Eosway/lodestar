@@ -4,6 +4,7 @@ import { MemoryRunStore } from '../src/store/index.js'
 
 const run = {
   id: 'run-1',
+  taskId: 'run-1',
   ownerId: 'u1',
   ownerName: 'alice',
   status: 'Created' as const,
@@ -50,6 +51,7 @@ describe('MemoryRunStore', () => {
     await store.appendToolInvocation({
       id: 'audit-1',
       runId: 'run-1',
+      stepIndex: 1,
       tool: 'alarm.query',
       argsHash: 'abcd',
       ok: true,

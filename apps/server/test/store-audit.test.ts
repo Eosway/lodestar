@@ -7,6 +7,7 @@ import { MemoryRunStore } from '../src/store/index.js'
 
 const run = {
   id: 'run-1',
+  taskId: 'run-1',
   ownerId: 'u1',
   status: 'Running' as const,
   input: '查报警',
@@ -80,7 +81,7 @@ const sampledManifest = {
 
 const sampledBinding: Binding = {
   tool: 'alarm.audited',
-  request: { type: 'http', method: 'POST', path: '/api/audited', headers: { 'x-api-key': '$.apiKey' }, body: '$.payload' },
+  request: { type: 'http', method: 'POST', path: '/api/audited', headers: { 'x-api-key': '$.apiKey' }, body: { payload: '$.payload' } },
 }
 
 describe('RunStoreAuditSink 的载荷落库', () => {

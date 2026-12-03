@@ -116,7 +116,7 @@ describe('LodestarClient', () => {
         controller.close()
       },
     })
-    const fetchMock = vi.fn(async () => new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } }))
+    const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } }))
     const client = createLodestarClient({
       baseUrl: 'https://example.test',
       headers: () => ({ authorization: 'Bearer token' }),

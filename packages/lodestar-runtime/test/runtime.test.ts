@@ -487,7 +487,7 @@ function samplerContext(
 
   const binding: Binding = {
     tool: name,
-    request: { type: 'http', method: 'POST', path: '/api/sample', headers: { 'x-api-key': '$.apiKey' }, body: '$.payload', ...requestExtra },
+    request: { type: 'http', method: 'POST', path: '/api/sample', headers: { 'x-api-key': '$.apiKey' }, body: { payload: '$.payload' }, ...requestExtra },
   }
 
   return {

@@ -47,6 +47,7 @@ describe('RunHub persistence', () => {
       await store.appendToolInvocation({
         id: 'audit-1',
         runId: 'run-1',
+        stepIndex: 1,
         tool: 'alarm.search',
         argsHash: 'hash',
         ok: false,
@@ -78,6 +79,8 @@ describe('RunHub persistence', () => {
     const store = new MemoryRunStore()
     await store.create({
       id: 'run-1',
+
+      taskId: 'run-1',
       ownerId: 'u1',
       ownerName: 'alice',
       status: 'Completed',
@@ -217,6 +220,8 @@ describe('RunHub persistence', () => {
     const store = new MemoryRunStore()
     await store.create({
       id: 'run-1',
+
+      taskId: 'run-1',
       ownerId: 'u1',
       status: 'Running',
       input: '查报警',
@@ -233,6 +238,8 @@ describe('RunHub persistence', () => {
     const store = new MemoryRunStore()
     await store.create({
       id: 'run-1',
+
+      taskId: 'run-1',
       ownerId: 'u1',
       status: 'Running',
       input: '查报警',
@@ -253,10 +260,11 @@ describe('RunHub persistence', () => {
   it('reconcile 取尽非终态 run：窗口外的老 run 也会被收口', async () => {
     const store = new MemoryRunStore()
     // 最早卡住的那条：位次远在「最新 200 条」之外。
-    await store.create({ id: 'stuck', ownerId: 'u1', status: 'Running', input: '查报警', createdAt: '2020-01-01T00:00:00.000Z' })
+    await store.create({ id: 'stuck', taskId: 'stuck', ownerId: 'u1', status: 'Running', input: '查报警', createdAt: '2020-01-01T00:00:00.000Z' })
     for (let index = 0; index < 250; index += 1) {
       await store.create({
         id: `done-${index}`,
+        taskId: `done-${index}`,
         ownerId: 'u1',
         status: 'Completed',
         input: '查报警',
@@ -285,7 +293,7 @@ describe('RunHub persistence', () => {
 
     const store = new CountingStore()
     for (const id of ['a', 'b', 'c']) {
-      await store.create({ id, ownerId: 'u1', status: 'Running', input: '查报警', createdAt: '2026-11-30T00:00:00.000Z' })
+      await store.create({ id, taskId: id, ownerId: 'u1', status: 'Running', input: '查报警', createdAt: '2026-11-30T00:00:00.000Z' })
     }
 
     const hub = new RunHub({ store })
@@ -313,7 +321,7 @@ describe('RunHub persistence', () => {
     }
 
     const store = new StubbornStore()
-    await store.create({ id: 'stuck', ownerId: 'u1', status: 'Running', input: '查报警', createdAt: '2026-11-30T00:00:00.000Z' })
+    await store.create({ id: 'stuck', taskId: 'stuck', ownerId: 'u1', status: 'Running', input: '查报警', createdAt: '2026-11-30T00:00:00.000Z' })
     const logs: Array<{ context: Record<string, unknown>; message: string }> = []
 
     await expect(
@@ -346,6 +354,7 @@ describe('RunHub persistence', () => {
         return [
           {
             id: `drip-${this.listCalls}`,
+            taskId: `drip-${this.listCalls}`,
             ownerId: 'u1',
             status: 'Running',
             input: '查报警',
@@ -389,7 +398,14 @@ describe('RunHub persistence', () => {
 
     const store = new HalfStore()
     for (let index = 0; index < 200; index += 1) {
-      await store.create({ id: `run-${index}`, ownerId: 'u1', status: 'Running', input: '查报警', createdAt: '2026-11-30T00:00:00.000Z' })
+      await store.create({
+        id: `run-${index}`,
+        taskId: `run-${index}`,
+        ownerId: 'u1',
+        status: 'Running',
+        input: '查报警',
+        createdAt: '2026-11-30T00:00:00.000Z',
+      })
     }
 
     const logs: Array<{ context: Record<string, unknown>; message: string }> = []

@@ -8,7 +8,9 @@ afterEach(() => {
 
 describe('createFetchTransport', () => {
   it('合并绑定 Header，并原样覆盖 Authorization', async () => {
-    const fetchMock = vi.fn(async () => new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } }))
+    const fetchMock = vi.fn(
+      async (_url: string, _init?: RequestInit) => new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } })
+    )
     vi.stubGlobal('fetch', fetchMock)
 
     const transport = createFetchTransport({ baseUrl: 'https://example.test', authorization: () => 'Bearer user-token' })
