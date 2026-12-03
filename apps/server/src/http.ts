@@ -115,9 +115,12 @@ export function createHttpServer(options: HttpOptions): FastifyInstance {
     const identity = requireIdentity(options, request.raw, reply)
     if (!identity) return
 
-    const query = request.query as { status?: string; limit?: string }
+    const query = request.query as { status?: string; limit?: string; includeArchived?: string }
     if (query.status !== undefined && !(TASK_STATUSES as readonly string[]).includes(query.status)) {
       return reply.code(400).send({ error: 'invalid_status', message: 'status 不是合法任务状态' })
+    }
+    if (query.includeArchived !== undefined && query.includeArchived !== 'true' && query.includeArchived !== 'false') {
+      return reply.code(400).send({ error: 'invalid_include_archived', message: 'includeArchived 只能是 true 或 false' })
     }
 
     const limit = query.limit === undefined ? 50 : Number(query.limit)
@@ -129,6 +132,7 @@ export function createHttpServer(options: HttpOptions): FastifyInstance {
       ownerId: identity.actor.id,
       status: query.status as TaskStatus | undefined,
       limit,
+      includeArchived: query.includeArchived === 'true',
     })
     return { items }
   })
@@ -141,8 +145,10 @@ export function createHttpServer(options: HttpOptions): FastifyInstance {
     const run = await options.hub.store.get(runId)
     if (!run || run.ownerId !== identity.actor.id) return reply.code(404).send({ error: 'run_not_found' })
 
+    // 归档只清事件，run 行仍可读：客户端据此把「上下文已清理」与「run 不存在」分开处理。
     return {
       run,
+      archived: run.archivedAt !== undefined,
       invocations: await options.hub.store.toolInvocations(runId),
     }
   })
@@ -154,6 +160,8 @@ export function createHttpServer(options: HttpOptions): FastifyInstance {
     const { runId } = request.params as { runId: string }
     const run = await options.hub.store.get(runId)
     if (!run || run.ownerId !== identity.actor.id) return reply.code(404).send({ error: 'run_not_found' })
+    // 归档即逻辑删除：run 行还在（详情可读），但事件已在清理时删掉，补发只会给出空流。
+    if (run.archivedAt !== undefined) return reply.code(404).send({ error: 'run_archived' })
 
     const query = request.query as { after?: string; limit?: string }
     const after = query.after === undefined ? 0 : boundedInt(query.after, 0, Number.MAX_SAFE_INTEGER)
@@ -198,6 +206,11 @@ export function createHttpServer(options: HttpOptions): FastifyInstance {
     if (!identity) return
 
     const { runId } = request.params as { runId: string }
+    // 先判归属与归档再升级成 SSE：404 要比「已 hijack 的流」好处理得多。
+    const run = await options.hub.store.get(runId)
+    if (!run || run.ownerId !== identity.actor.id) return reply.code(404).send({ error: 'run_not_found' })
+    if (run.archivedAt !== undefined) return reply.code(404).send({ error: 'run_archived' })
+
     const lastEventId = request.headers['last-event-id']
     const parsedLastEventId = typeof lastEventId === 'string' && /^\d+$/.test(lastEventId) ? Number(lastEventId) : 0
     const afterSeq = Number.isSafeInteger(parsedLastEventId) ? parsedLastEventId : 0

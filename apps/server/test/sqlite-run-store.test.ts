@@ -197,17 +197,31 @@ describe('SqliteRunStore', () => {
     })
   })
 
-  it('prune 删除截止时间之前的 run 与子记录', async () => {
-    await withStore(async ({ store }) => {
-      await store.create({ ...run, id: 'old', taskId: 'old', createdAt: '2026-01-01T00:00:00.000Z' })
-      await store.create({ ...run, id: 'new', taskId: 'new', createdAt: '2026-12-01T00:00:00.000Z' })
-      await store.appendEvent({ runId: 'old', seq: 1, type: 'run.start', at: '2026-01-01T00:00:00.000Z', payload: {} })
+  it('老库缺 archived_at 列时自动补列，数据与行都不丢', async () => {
+    const handle = await openStore()
+    try {
+      await handle.store.create({ ...run, id: 'old', taskId: 'old', status: 'Completed', createdAt: '2026-01-01T00:00:00.000Z' })
+      await handle.store.create({ ...run, id: 'active', taskId: 'active', status: 'Running', createdAt: '2026-01-01T00:00:00.000Z' })
+    } finally {
+      handle.close()
+    }
 
-      expect(await store.prune('2026-06-01T00:00:00.000Z')).toBe(1)
-      expect(await store.get('old')).toBeUndefined()
-      expect(await store.events('old')).toEqual([])
-      expect(await store.get('new')).toBeDefined()
-    })
+    // 模拟修复前的老库：删掉新增列，行数据保留。
+    const legacy = new DatabaseSync(handle.path)
+    try {
+      legacy.exec('ALTER TABLE runs DROP COLUMN archived_at')
+    } finally {
+      legacy.close()
+    }
+
+    const reopened = new SqliteRunStore(handle.path)
+    try {
+      expect(await reopened.prune('2026-06-01T00:00:00.000Z')).toEqual({ archivedRuns: 1, deletedEvents: 0 })
+      expect((await reopened.get('old'))?.archivedAt).toBeTypeOf('string')
+      expect((await reopened.get('active'))?.archivedAt).toBeUndefined()
+    } finally {
+      reopened.close()
+    }
   })
 
   it('拒绝重复事件 seq', async () => {

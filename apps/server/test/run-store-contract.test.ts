@@ -147,3 +147,93 @@ describe.each(implementations)('%s 的 finalize 契约', (_name, make) => {
     }
   })
 })
+
+/** 归档候选集：两个终态各一条（含事件）、一条更晚的终态、一条非终态。 */
+async function seedPruneFixtures(store: RunStore): Promise<void> {
+  await store.create({ ...base, id: 'done', taskId: 'done', status: 'Completed', createdAt: '2026-01-01T00:00:00.000Z' })
+  await store.create({ ...base, id: 'failed', taskId: 'failed', status: 'Failed', createdAt: '2026-02-01T00:00:00.000Z' })
+  await store.create({ ...base, id: 'running', taskId: 'running', status: 'Running', createdAt: '2026-01-01T00:00:00.000Z' })
+  await store.create({ ...base, id: 'fresh', taskId: 'fresh', status: 'Completed', createdAt: '2026-12-01T00:00:00.000Z' })
+
+  for (const [id, count] of [
+    ['done', 2],
+    ['failed', 1],
+    ['running', 1],
+    ['fresh', 1],
+  ] as const) {
+    for (let seq = 1; seq <= count; seq += 1) {
+      await store.appendEvent({ runId: id, seq, type: 'run.start', at: '2026-01-01T00:00:00.000Z', payload: {} })
+    }
+  }
+
+  await store.appendToolInvocation({
+    id: 'inv-done',
+    runId: 'done',
+    stepIndex: 1,
+    tool: 'alarm.search',
+    argsHash: 'h',
+    ok: true,
+    elapsedMs: 1,
+    createdAt: '2026-01-01T00:00:01.000Z',
+  })
+}
+
+describe.each(implementations)('%s 的 prune 契约', (_name, make) => {
+  it('prunePlan 只统计终态且未归档的 run 与它们的事件', async () => {
+    const { store, close } = await make()
+    try {
+      await seedPruneFixtures(store)
+
+      expect(await store.prunePlan('2026-06-01T00:00:00.000Z')).toEqual({
+        runs: 2,
+        events: 3,
+        byStatus: { Completed: 1, Failed: 1 },
+        activeRuns: [],
+      })
+    } finally {
+      close()
+    }
+  })
+
+  it('默认 prune 只归档终态：run 行与调用记录保留，事件清空', async () => {
+    const { store, close } = await make()
+    try {
+      await seedPruneFixtures(store)
+
+      expect(await store.prune('2026-06-01T00:00:00.000Z')).toEqual({ archivedRuns: 2, deletedEvents: 3 })
+
+      expect((await store.get('done'))?.archivedAt).toBeTypeOf('string')
+      expect((await store.get('fresh'))?.archivedAt).toBeUndefined()
+      // 非终态 run 默认不动：它可能还在跑。
+      expect((await store.get('running'))?.archivedAt).toBeUndefined()
+
+      expect(await store.events('done')).toEqual([])
+      expect(await store.countInvocations('done')).toBe(1)
+      expect((await store.list({ ownerId: 'u1' })).map((item) => item.id).sort()).toEqual(['fresh', 'running'])
+      expect((await store.list({ ownerId: 'u1', includeArchived: true })).map((item) => item.id).sort()).toEqual(['done', 'failed', 'fresh', 'running'])
+
+      // 幂等：已经归档的不再进候选集。
+      expect(await store.prune('2026-06-01T00:00:00.000Z')).toEqual({ archivedRuns: 0, deletedEvents: 0 })
+    } finally {
+      close()
+    }
+  })
+
+  it('includeActive 才归档非终态 run，且计划里点名列出它们', async () => {
+    const { store, close } = await make()
+    try {
+      await seedPruneFixtures(store)
+
+      const plan = await store.prunePlan('2026-06-01T00:00:00.000Z', { includeActive: true })
+      expect(plan.runs).toBe(3)
+      expect(plan.events).toBe(4)
+      expect(plan.byStatus).toEqual({ Completed: 1, Failed: 1, Running: 1 })
+      expect(plan.activeRuns).toEqual([{ id: 'running', status: 'Running' }])
+
+      expect(await store.prune('2026-06-01T00:00:00.000Z', { includeActive: true })).toEqual({ archivedRuns: 3, deletedEvents: 4 })
+      expect((await store.get('running'))?.archivedAt).toBeTypeOf('string')
+    } finally {
+      close()
+    }
+  })
+})

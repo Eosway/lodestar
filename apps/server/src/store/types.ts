@@ -15,6 +15,8 @@ export interface RunRecord {
   readonly errorCode?: ErrorCode
   /** 提交层幂等键；同 owner 下唯一。 */
   readonly idempotencyKey?: string
+  /** 归档时间；有值即已逻辑删除。行仍在（详情与审计可读），但事件已清理、列表默认不展示。 */
+  readonly archivedAt?: string
 }
 
 /**
@@ -54,6 +56,29 @@ export interface RunFilter {
   readonly ownerId?: string
   readonly status?: TaskStatus
   readonly limit?: number
+  /** 为真才把已归档的 run 一起列出来；缺省只看未归档。 */
+  readonly includeArchived?: boolean
+}
+
+/** 清理选项。 */
+export interface PruneOptions {
+  /** 为真才连非终态 run 一起归档：会丢掉仍在执行的 run 的上下文，脚本必须二次确认。 */
+  readonly includeActive?: boolean
+}
+
+/** 清理结果；`tool_invocations` 不在其中，审计记录一律保留。 */
+export interface PruneResult {
+  readonly archivedRuns: number
+  readonly deletedEvents: number
+}
+
+/** dry-run 计划：与 `prune` 同一判据的只读估算，不写库。 */
+export interface PrunePlan {
+  readonly runs: number
+  readonly events: number
+  readonly byStatus: Partial<Record<TaskStatus, number>>
+  /** `includeActive` 会放行的非终态 run；未传该选项时为空数组。 */
+  readonly activeRuns: readonly { readonly id: string; readonly status: TaskStatus }[]
 }
 
 /** 审计查询条件；`ok` 与 `tool` 服务端过滤，`limit/offset` 用于分页。 */
@@ -103,6 +128,14 @@ export interface RunStore {
    * 实现不得用「先查 items 再查 count」拼出来，否则并发写入时两者会对不上。
    */
   invocationsPage(runId: string, filter?: InvocationFilter): Promise<InvocationPage>
-  /** 删除创建时间早于 `before` 的 run 及其事件、调用记录，返回删除的 run 数。 */
-  prune(before: string): Promise<number>
+  /**
+   * 逻辑删除：给创建时间早于 `before` 的 run 打 `archived_at`，并删掉这些 run 的事件。
+   *
+   * - 只标记，不删 `runs` 行，也不删 `tool_invocations`：审计是这条记录的持续价值，删了就无法回溯；
+   * - 默认只归档 `TERMINAL_STATUSES`，非终态 run 要显式传 `includeActive`；
+   * - 已归档的 run 不在候选集里，重复调用是幂等的（第二次 `archivedRuns` 为 0）。
+   */
+  prune(before: string, options?: PruneOptions): Promise<PruneResult>
+  /** 与 `prune` 同一判据的只读计数，供 dry-run 先看影响面。 */
+  prunePlan(before: string, options?: PruneOptions): Promise<PrunePlan>
 }

@@ -49,6 +49,19 @@ async function startServer(): Promise<string> {
   return `http://127.0.0.1:${(app.server.address() as AddressInfo).port}`
 }
 
+async function startServerWithStore(store: MemoryRunStore): Promise<string> {
+  const app = createHttpServer({
+    hub: new RunHub({ store }),
+    identity: createHeaderIdentityResolver(),
+    heartbeatMs: 60000,
+    logger: false,
+    createTask: () => async () => {},
+  })
+  await app.listen({ port: 0, host: '127.0.0.1' })
+  servers.push({ close: () => app.close() })
+  return `http://127.0.0.1:${(app.server.address() as AddressInfo).port}`
+}
+
 function parseFrames(text: string): SseEnvelope[] {
   return text
     .split('\n\n')
@@ -527,5 +540,101 @@ describe('取消 run', () => {
       await new Promise((resolve) => setTimeout(resolve, 5))
     }
     expect(status).toBe('Cancelled')
+  })
+})
+
+describe('归档后的读取语义', () => {
+  async function seedArchivedRun(): Promise<string> {
+    const store = new MemoryRunStore()
+    await store.create({
+      id: 'run-old',
+      taskId: 'run-old',
+      ownerId: 'u1',
+      ownerName: 'alice',
+      status: 'Completed',
+      input: '查报警',
+      createdAt: '2026-01-01T00:00:00.000Z',
+    })
+    await store.create({
+      id: 'run-new',
+      taskId: 'run-new',
+      ownerId: 'u1',
+      ownerName: 'alice',
+      status: 'Completed',
+      input: '查报警',
+      createdAt: '2026-12-01T00:00:00.000Z',
+    })
+    await store.appendEvent({ runId: 'run-old', seq: 1, type: 'run.start', at: '2026-01-01T00:00:00.000Z', payload: {} })
+    await store.appendToolInvocation({
+      id: 'inv-old',
+      runId: 'run-old',
+      stepIndex: 1,
+      tool: 'alarm.search',
+      argsHash: 'h',
+      ok: true,
+      elapsedMs: 1,
+      createdAt: '2026-01-01T00:00:01.000Z',
+    })
+    expect(await store.prune('2026-06-01T00:00:00.000Z')).toEqual({ archivedRuns: 1, deletedEvents: 1 })
+
+    return startServerWithStore(store)
+  }
+
+  it('列表默认不返回归档 run，includeArchived=true 才返回', async () => {
+    const base = await seedArchivedRun()
+
+    const hidden = (await (await fetch(`${base}/runs?limit=10`, { headers: alice })).json()) as { items: Array<{ id: string }> }
+    expect(hidden.items.map((item) => item.id)).toEqual(['run-new'])
+
+    const shown = (await (await fetch(`${base}/runs?limit=10&includeArchived=true`, { headers: alice })).json()) as {
+      items: Array<{ id: string }>
+    }
+    expect(shown.items.map((item) => item.id).sort()).toEqual(['run-new', 'run-old'])
+
+    expect((await fetch(`${base}/runs?includeArchived=maybe`, { headers: alice })).status).toBe(400)
+  })
+
+  it('详情仍 200 并标记 archived，事件端点 404 run_archived，审计仍可读', async () => {
+    const base = await seedArchivedRun()
+
+    const detail = await fetch(`${base}/runs/run-old`, { headers: alice })
+    expect(detail.status).toBe(200)
+    const body = (await detail.json()) as { archived: boolean; run: { id: string }; invocations: Array<{ id: string }> }
+    expect(body.archived).toBe(true)
+    expect(body.run.id).toBe('run-old')
+    expect(body.invocations.map((item) => item.id)).toEqual(['inv-old'])
+
+    const live = (await (await fetch(`${base}/runs/run-new`, { headers: alice })).json()) as { archived: boolean }
+    expect(live.archived).toBe(false)
+
+    const history = await fetch(`${base}/runs/run-old/events/history`, { headers: alice })
+    expect(history.status).toBe(404)
+    expect(await history.json()).toEqual({ error: 'run_archived' })
+
+    const stream = await fetch(`${base}/runs/run-old/events`, { headers: alice })
+    expect(stream.status).toBe(404)
+    expect(await stream.json()).toEqual({ error: 'run_archived' })
+
+    // 与「run 不存在」区分开
+    const missing = await fetch(`${base}/runs/nope/events/history`, { headers: alice })
+    expect(await missing.json()).toEqual({ error: 'run_not_found' })
+
+    const audit = await fetch(`${base}/runs/run-old/invocations?limit=10`, { headers: alice })
+    expect(audit.status).toBe(200)
+    expect(((await audit.json()) as { total: number }).total).toBe(1)
+  })
+})
+
+describe('权限头必需', () => {
+  it('缺少权限头返回 401 missing_permissions，不当成零权限', async () => {
+    const base = await startServer()
+    const response = await fetch(`${base}/runs`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: 'Bearer alice-token', 'x-lodestar-user': 'v1;id=u1;u=alice' },
+      body: JSON.stringify({ input: '你好' }),
+    })
+
+    expect(response.status).toBe(401)
+    expect(((await response.json()) as { error: string }).error).toBe('missing_permissions')
   })
 })

@@ -78,7 +78,7 @@ X-Lodestar-Permissions: alarm:read,alarm:rule:write
 - `id` 是稳定用户标识，用于 run 归属与审计；
 - `u` 是可读用户名，只用于展示，不参与授权；
 - `id`、`u` 的值使用 URL 编码的 UTF-8；
-- `X-Lodestar-Permissions` 是逗号分隔的权限字符串，缺失表示无权限；
+- `X-Lodestar-Permissions` 是逗号分隔的权限字符串，**必需**：缺头或空值返回 `401 missing_permissions`，不会降级成「无权限」（网关漏发头与用户确实没权限必须能区分）；
 - `Authorization` 必须是完整 Header 值（例如 `Bearer <JWT>`）；Lodestar 不验签、不拆分、不补前缀，原样转发给 Java；
 - 可信网关必须保证身份头与 Bearer token 属于同一用户；
 - 其他用户订阅同一个 run 返回 `404`。

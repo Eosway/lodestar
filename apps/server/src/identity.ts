@@ -15,7 +15,7 @@ const PERMISSION_COUNT_LIMIT = 200
 const PERMISSION_PATTERN = /^[A-Za-z0-9:_./-]+$/
 const CREDENTIAL_LIMIT = 8192
 
-export type IdentityErrorCode = 'missing_identity' | 'missing_credential' | 'invalid_identity'
+export type IdentityErrorCode = 'missing_identity' | 'missing_credential' | 'missing_permissions' | 'invalid_identity'
 
 export class IdentityError extends Error {
   readonly code: IdentityErrorCode
@@ -97,7 +97,10 @@ function parseAuthorization(request: IncomingMessage): string {
 }
 
 function parsePermissions(raw: string | undefined): string[] {
-  if (raw === undefined || raw.trim().length === 0) return []
+  // 缺失 ≠ 无权限：前者说明网关没按约定注入身份头，必须报错；否则「少发一个头」会被静默降级成零权限。
+  if (raw === undefined || raw.trim().length === 0) {
+    throw new IdentityError('missing_permissions', `缺少 ${PERMISSIONS_HEADER} 请求头`)
+  }
   if (raw.length > PERMISSIONS_HEADER_LIMIT) throw new IdentityError('invalid_identity', 'X-Lodestar-Permissions 超过长度限制')
 
   const permissions = [

@@ -1,7 +1,18 @@
 import { isTerminal } from '@eosway/lodestar-spec'
 
 import { RunAlreadyTerminalError } from './errors.js'
-import type { InvocationFilter, InvocationPage, RunEventRecord, RunFilter, RunRecord, RunStore, ToolInvocationRecord } from './types.js'
+import type {
+  InvocationFilter,
+  InvocationPage,
+  PruneOptions,
+  PrunePlan,
+  PruneResult,
+  RunEventRecord,
+  RunFilter,
+  RunRecord,
+  RunStore,
+  ToolInvocationRecord,
+} from './types.js'
 
 function copyRun(run: RunRecord): RunRecord {
   return { ...run }
@@ -38,7 +49,12 @@ export class MemoryRunStore implements RunStore {
   async list(filter: RunFilter = {}): Promise<readonly RunRecord[]> {
     const limit = filter.limit ?? 50
     return [...this.#runs.values()]
-      .filter((run) => (filter.ownerId === undefined || run.ownerId === filter.ownerId) && (filter.status === undefined || run.status === filter.status))
+      .filter(
+        (run) =>
+          (filter.ownerId === undefined || run.ownerId === filter.ownerId) &&
+          (filter.status === undefined || run.status === filter.status) &&
+          (filter.includeArchived === true || run.archivedAt === undefined)
+      )
       .sort((left, right) => (left.createdAt < right.createdAt ? 1 : left.createdAt > right.createdAt ? -1 : 0))
       .slice(0, Math.max(0, limit))
       .map(copyRun)
@@ -120,16 +136,49 @@ export class MemoryRunStore implements RunStore {
       .sort((left, right) => (left.createdAt < right.createdAt ? -1 : left.createdAt > right.createdAt ? 1 : 0))
   }
 
-  async prune(before: string): Promise<number> {
-    let removed = 0
+  /** 与 sqlite 实现同一语义：只标记归档、只删事件，`tool_invocations` 与 run 行都留着。 */
+  async prune(before: string, options: PruneOptions = {}): Promise<PruneResult> {
+    const archivedAt = new Date().toISOString()
+    let archivedRuns = 0
+    let deletedEvents = 0
+
     for (const [id, run] of [...this.#runs]) {
-      if (run.createdAt >= before) continue
-      this.#runs.delete(id)
-      if (run.idempotencyKey !== undefined) this.#idempotency.delete(`${run.ownerId}\u0000${run.idempotencyKey}`)
-      this.#events.delete(id)
-      this.#invocations.delete(id)
-      removed += 1
+      if (run.createdAt >= before || run.archivedAt !== undefined) continue
+      if (options.includeActive !== true && !isTerminal(run.status)) continue
+
+      this.#runs.set(id, { ...run, archivedAt })
+      archivedRuns += 1
     }
-    return removed
+
+    // 与 sqlite 一致：清掉所有「已归档且早于截止时间」的 run 的事件，顺带补删上次中断的残留。
+    for (const [id, run] of [...this.#runs]) {
+      if (run.archivedAt === undefined || run.createdAt >= before) continue
+      deletedEvents += (this.#events.get(id) ?? []).length
+      this.#events.delete(id)
+    }
+
+    return { archivedRuns, deletedEvents }
+  }
+
+  async prunePlan(before: string, options: PruneOptions = {}): Promise<PrunePlan> {
+    const byStatus: Partial<Record<RunRecord['status'], number>> = {}
+    const activeRuns: Array<{ id: string; status: RunRecord['status'] }> = []
+    let runs = 0
+    let events = 0
+
+    for (const [id, run] of this.#runs) {
+      if (run.createdAt >= before || run.archivedAt !== undefined) continue
+      if (!isTerminal(run.status)) {
+        if (options.includeActive !== true) continue
+        activeRuns.push({ id, status: run.status })
+      }
+
+      runs += 1
+      events += (this.#events.get(id) ?? []).length
+      byStatus[run.status] = (byStatus[run.status] ?? 0) + 1
+    }
+
+    activeRuns.sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0))
+    return { runs, events, byStatus, activeRuns }
   }
 }

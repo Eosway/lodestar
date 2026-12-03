@@ -5,7 +5,18 @@ import { DatabaseSync } from 'node:sqlite'
 import { TERMINAL_STATUSES, type ErrorCode, type SseEventType, type TaskStatus } from '@eosway/lodestar-spec'
 
 import { RunAlreadyTerminalError, StoreBusyError } from './errors.js'
-import type { InvocationFilter, InvocationPage, RunEventRecord, RunFilter, RunRecord, RunStore, ToolInvocationRecord } from './types.js'
+import type {
+  InvocationFilter,
+  InvocationPage,
+  PruneOptions,
+  PrunePlan,
+  PruneResult,
+  RunEventRecord,
+  RunFilter,
+  RunRecord,
+  RunStore,
+  ToolInvocationRecord,
+} from './types.js'
 
 interface RunRow {
   readonly id: string
@@ -19,6 +30,7 @@ interface RunRow {
   readonly ended_at: string | null
   readonly error_code: string | null
   readonly idempotency_key: string | null
+  readonly archived_at: string | null
 }
 
 interface EventRow {
@@ -63,6 +75,7 @@ function mapRun(row: RunRow): RunRecord {
     endedAt: row.ended_at ?? undefined,
     errorCode: (row.error_code as ErrorCode | null) ?? undefined,
     idempotencyKey: row.idempotency_key ?? undefined,
+    archivedAt: row.archived_at ?? undefined,
   }
 }
 
@@ -127,6 +140,25 @@ function pagingClause(filter: InvocationFilter): { sql: string; params: number[]
 
   const limit = filter.limit === undefined ? -1 : Math.max(0, filter.limit)
   return { sql: 'LIMIT ? OFFSET ?', params: [limit, offset] }
+}
+
+function terminalSlots(): string {
+  return TERMINAL_STATUSES.map(() => '?').join(', ')
+}
+
+/**
+ * `prune` 与 `prunePlan` 共用的候选集判据：早于截止时间、尚未归档，默认再限终态。
+ *
+ * 两边共用同一个构造函数，保证「dry-run 说会动多少」与「实际动多少」不会各算一套。
+ */
+function pruneScope(before: string, options: PruneOptions): { sql: string; params: Array<string | number> } {
+  const clauses = ['created_at < ?', 'archived_at IS NULL']
+  const params: Array<string | number> = [before]
+  if (options.includeActive !== true) {
+    clauses.push(`status IN (${terminalSlots()})`)
+    params.push(...TERMINAL_STATUSES)
+  }
+  return { sql: clauses.join(' AND '), params }
 }
 
 function ensureParent(path: string): void {
@@ -204,7 +236,8 @@ export class SqliteRunStore implements RunStore {
         started_at TEXT,
         ended_at TEXT,
         error_code TEXT,
-        idempotency_key TEXT
+        idempotency_key TEXT,
+        archived_at TEXT
       );
 
       CREATE INDEX IF NOT EXISTS idx_runs_owner_created ON runs(owner_id, created_at DESC);
@@ -263,6 +296,8 @@ export class SqliteRunStore implements RunStore {
   #ensureRunColumns(): void {
     const columns = new Set((this.#db.prepare('PRAGMA table_info(runs)').all() as unknown as Array<{ name: string }>).map((column) => column.name))
     if (!columns.has('task_id')) this.#db.exec('ALTER TABLE runs ADD COLUMN task_id TEXT')
+    // 只补列，不重建表：老库里的行与索引都保持原样，`NULL` 即「未归档」。
+    if (!columns.has('archived_at')) this.#db.exec('ALTER TABLE runs ADD COLUMN archived_at TEXT')
     if (!columns.has('idempotency_key')) {
       this.#db.exec('ALTER TABLE runs ADD COLUMN idempotency_key TEXT')
       this.#db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_runs_idempotency ON runs(owner_id, idempotency_key)
@@ -329,6 +364,8 @@ export class SqliteRunStore implements RunStore {
       clauses.push('status = ?')
       params.push(filter.status)
     }
+    // 归档即逻辑删除：默认不出现在列表里，`includeArchived` 才一起查。
+    if (filter.includeArchived !== true) clauses.push('archived_at IS NULL')
 
     const limit = Math.max(0, Math.min(filter.limit ?? 50, 200))
     params.push(limit)
@@ -478,12 +515,66 @@ export class SqliteRunStore implements RunStore {
     return { items: rows.map(mapInvocation), total: rows.length === 0 ? 0 : Number(rows[0]?.total) }
   }
 
-  async prune(before: string): Promise<number> {
-    let removed = 0
+  /**
+   * 逻辑删除：先给早于 `before` 的 run 打 `archived_at`，再删掉这些 run 的事件。
+   *
+   * 两步共用「已归档且早于截止时间」判据，所以第二步既覆盖本次新归档的记录，也顺手清掉
+   * 上一次中断留下的残事件——重复执行是幂等的。`runs` 行与 `tool_invocations` 都不删：
+   * 详情与审计仍可读，外键也不会级联。
+   */
+  async prune(before: string, options: PruneOptions = {}): Promise<PruneResult> {
+    const archivedAt = new Date().toISOString()
+    const scope = pruneScope(before, options)
+    let archivedRuns = 0
+    let deletedEvents = 0
+
     this.#write('prune', () => {
-      removed = Number(this.#db.prepare('DELETE FROM runs WHERE created_at < ?').run(before).changes)
+      archivedRuns = Number(this.#db.prepare(`UPDATE runs SET archived_at = ? WHERE ${scope.sql}`).run(archivedAt, ...scope.params).changes)
+      deletedEvents = Number(
+        this.#db.prepare('DELETE FROM run_events WHERE run_id IN (SELECT id FROM runs WHERE archived_at IS NOT NULL AND created_at < ?)').run(before).changes
+      )
     })
-    return removed
+
+    return { archivedRuns, deletedEvents }
+  }
+
+  /** 与 `prune` 同一判据的只读计数；不写库，供 dry-run 先看影响面。 */
+  async prunePlan(before: string, options: PruneOptions = {}): Promise<PrunePlan> {
+    const scope = pruneScope(before, options)
+    const rows = this.#db.prepare(`SELECT status, COUNT(*) AS n FROM runs WHERE ${scope.sql} GROUP BY status`).all(...scope.params) as unknown as Array<{
+      status: string
+      n: number
+    }>
+
+    const byStatus: Partial<Record<TaskStatus, number>> = {}
+    let runs = 0
+    for (const row of rows) {
+      byStatus[row.status as TaskStatus] = Number(row.n)
+      runs += Number(row.n)
+    }
+
+    const counted = this.#db
+      .prepare(`SELECT COUNT(*) AS n FROM run_events WHERE run_id IN (SELECT id FROM runs WHERE ${scope.sql})`)
+      .get(...scope.params) as unknown as {
+      n: number
+    }
+
+    const activeRuns =
+      options.includeActive === true
+        ? (this.#db
+            .prepare(
+              `SELECT id, status FROM runs WHERE created_at < ? AND archived_at IS NULL AND status NOT IN (${terminalSlots()})
+               ORDER BY created_at ASC`
+            )
+            .all(before, ...TERMINAL_STATUSES) as unknown as Array<{ id: string; status: string }>)
+        : []
+
+    return {
+      runs,
+      events: Number(counted.n),
+      byStatus,
+      activeRuns: activeRuns.map((row) => ({ id: row.id, status: row.status as TaskStatus })),
+    }
   }
 
   close(): void {
