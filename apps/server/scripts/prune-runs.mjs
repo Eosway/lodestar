@@ -4,6 +4,9 @@
  *
  * 归档是逻辑删除——`runs` 行与 `tool_invocations` 都保留（详情与审计仍可读），只清 `run_events`。
  * 非终态 run 默认不碰；确实要一并归档时必须同时给 `--include-active` 与 `--confirm-active`。
+ *
+ * 注意 `--include-active` 的代价：仍在执行的 run 的事件也会被清掉，之后 hub 继续写会从新的
+ * seq 累积，审计会出现断档。这是显式选择的结果，不做拦截。
  */
 import path from 'node:path'
 import process from 'node:process'
@@ -55,6 +58,7 @@ async function main() {
     if (plan.activeRuns.length > 0) {
       write('其中仍在执行的 run（归档会丢掉它们的上下文）：')
       for (const run of plan.activeRuns) write(`  ${run.id}  ${run.status}`)
+      write('注意：这些 run 的事件会被清掉，之后继续写入会从新的 seq 累积，审计将出现断档。')
       if (!confirmActive) {
         process.stderr.write('存在非终态 run：确认要一并归档，请追加 --confirm-active（与 --include-active 一起用）。未做任何修改。\n')
         return 2

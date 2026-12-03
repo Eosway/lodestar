@@ -51,10 +51,18 @@ export interface RunSubscription {
 }
 
 /**
- * 只依赖 `error(context, message)` 形状（pino 的 logger 直接满足），便于单测注入。
+ * `reconcile` 的翻页安全上限：正常情况下每轮都会把上轮取到的非终态 run 收口掉，
+ * 一轮或多轮后即取空；只有 `finalize` 静默失效（写了不落库）时才会一直取到同一批，
+ * 这时宁可留下未收口的 run 并告警，也不要卡死在启动路径上。
+ */
+const RECONCILE_MAX_ROUNDS = 100
+
+/**
+ * 只依赖 `error(context, message)` / `warn(context, message)` 形状（pino 的 logger 直接满足），便于单测注入。
  */
 export interface RunHubLogger {
   error(context: Record<string, unknown>, message: string): void
+  warn(context: Record<string, unknown>, message: string): void
 }
 
 export interface RunHubOptions {
@@ -212,16 +220,22 @@ export class RunHub {
    *
    * 写终态一律走 `finalize`（终态写入的唯一入口）：返回 `false` 说明列表与写入之间有
    * 别人先写了终态，这属于「已收敛」，不是错误。
+   *
+   * 用 `nonTerminal` 过滤而不是「最新 200 条」：归档只打标记、行只增不减，
+   * 靠时间窗口翻页永远够不到最早卡住的那条 run。过滤后每轮取到的都是「还没收口的」，
+   * 收口后自然掉出集合，循环必然收敛；安全上限只用来防 `finalize` 失效导致的死循环。
    */
   async reconcile(): Promise<void> {
-    // 必须带上 `includeArchived`：被 `--include-active` 归档的非终态 run 在列表里已经不可见，
-    // 但它的状态仍是 Running/Verifying——不在这里收口，它会永久停在中间态。
-    const runs = await this.#store.list({ limit: 200, includeArchived: true })
-    for (const run of runs) {
-      if (!isTerminal(run.status)) {
+    for (let round = 0; round < RECONCILE_MAX_ROUNDS; round += 1) {
+      const runs = await this.#store.list({ limit: 200, includeArchived: true, nonTerminal: true })
+      if (runs.length === 0) return
+
+      for (const run of runs) {
         await this.#store.finalize(run.id, 'Failed', { endedAt: new Date().toISOString(), errorCode: 'INTERNAL' })
       }
     }
+
+    this.#logger?.warn({ rounds: RECONCILE_MAX_ROUNDS }, 'reconcile 达到安全上限仍未取尽非终态 run：可能有 finalize 未生效的 run，需要人工介入')
   }
 
   /** 等待活跃 run 结束；超时后交由调用方决定是否强制退出。 */

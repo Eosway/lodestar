@@ -383,6 +383,11 @@ export class SqliteRunStore implements RunStore {
     }
     // 归档即逻辑删除：默认不出现在列表里，`includeArchived` 才一起查。
     if (filter.includeArchived !== true) clauses.push('archived_at IS NULL')
+    // 供 reconcile 取尽「还没收口的 run」：不能靠「最新 N 条」的窗口，归档后行只增不减。
+    if (filter.nonTerminal === true) {
+      clauses.push(`status NOT IN (${terminalSlots()})`)
+      params.push(...TERMINAL_STATUSES)
+    }
 
     const limit = Math.max(0, Math.min(filter.limit ?? 50, 200))
     params.push(limit)
@@ -567,7 +572,9 @@ export class SqliteRunStore implements RunStore {
         try {
           this.#db.exec('ROLLBACK')
         } catch {
-          // 事务可能已经被 SQLite 自行回滚；这里只保证原始错误不被掩盖。
+          // 刻意吞掉二次错误：SQLite 在多数错误下已经自行回滚，这里只是兜底，再用 ROLLBACK 的
+          // 异常覆盖原始错误会丢掉真正的原因。若真走到「ROLLBACK 失败且事务仍开着」，说明连接
+          // 状态已经不可信——那是需要人工介入的异常，不该由这一层悄悄修好。
         }
         throw error
       }

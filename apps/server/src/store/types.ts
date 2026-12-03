@@ -58,6 +58,13 @@ export interface RunFilter {
   readonly limit?: number
   /** 为真才把已归档的 run 一起列出来；缺省只看未归档。 */
   readonly includeArchived?: boolean
+  /**
+   * 只列尚未收口的 run（`status` 不在终态集合里）。
+   *
+   * 专供 `reconcile` 这类「找出还没写终态的 run」的场景：归档只打标记、行只增不减，
+   * 靠「最新 N 条」的窗口翻页永远够不到最早卡住的那条。
+   */
+  readonly nonTerminal?: boolean
 }
 
 /** 清理选项。 */

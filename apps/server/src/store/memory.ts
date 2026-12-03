@@ -53,6 +53,7 @@ export class MemoryRunStore implements RunStore {
         (run) =>
           (filter.ownerId === undefined || run.ownerId === filter.ownerId) &&
           (filter.status === undefined || run.status === filter.status) &&
+          (filter.nonTerminal !== true || !isTerminal(run.status)) &&
           (filter.includeArchived === true || run.archivedAt === undefined)
       )
       .sort((left, right) => (left.createdAt < right.createdAt ? 1 : left.createdAt > right.createdAt ? -1 : 0))

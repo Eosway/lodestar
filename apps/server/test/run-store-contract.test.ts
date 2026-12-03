@@ -267,4 +267,19 @@ describe.each(implementations)('%s 的 prune 契约', (_name, make) => {
       close()
     }
   })
+
+  it('nonTerminal 只列还没收口的 run，已归档的也算在内', async () => {
+    const { store, close } = await make()
+    try {
+      await seedPruneFixtures(store)
+      expect((await store.list({ nonTerminal: true, includeArchived: true })).map((item) => item.id)).toEqual(['running'])
+
+      // 归档后默认列表看不到它，但 reconcile 要的正是「已归档且没收口」这一批。
+      expect(await store.prune('2026-06-01T00:00:00.000Z', { includeActive: true })).toEqual({ archivedRuns: 3, deletedEvents: 4 })
+      expect(await store.list({ nonTerminal: true })).toEqual([])
+      expect((await store.list({ nonTerminal: true, includeArchived: true })).map((item) => item.id)).toEqual(['running'])
+    } finally {
+      close()
+    }
+  })
 })

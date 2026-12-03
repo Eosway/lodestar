@@ -250,6 +250,89 @@ describe('RunHub persistence', () => {
     expect(saved?.errorCode).toBe('INTERNAL')
   })
 
+  it('reconcile 取尽非终态 run：窗口外的老 run 也会被收口', async () => {
+    const store = new MemoryRunStore()
+    // 最早卡住的那条：位次远在「最新 200 条」之外。
+    await store.create({ id: 'stuck', ownerId: 'u1', status: 'Running', input: '查报警', createdAt: '2020-01-01T00:00:00.000Z' })
+    for (let index = 0; index < 250; index += 1) {
+      await store.create({
+        id: `done-${index}`,
+        ownerId: 'u1',
+        status: 'Completed',
+        input: '查报警',
+        createdAt: new Date(Date.UTC(2026, 0, 1) + index * 60_000).toISOString(),
+      })
+    }
+
+    // 前置：按「最新 200 条」的口径它确实不可见——这正是旧实现对账漏掉它的原因。
+    const window = await store.list({ limit: 200, includeArchived: true })
+    expect(window.map((run) => run.id)).not.toContain('stuck')
+
+    await new RunHub({ store }).reconcile()
+
+    expect((await store.get('stuck'))?.status).toBe('Failed')
+  })
+
+  it('reconcile 收口完一轮后不再发多余写', async () => {
+    class CountingStore extends MemoryRunStore {
+      finalizeCalls: string[] = []
+
+      override async finalize(runId: string, status: RunRecord['status'], patch: Parameters<MemoryRunStore['finalize']>[2] = {}): Promise<boolean> {
+        this.finalizeCalls.push(runId)
+        return super.finalize(runId, status, patch)
+      }
+    }
+
+    const store = new CountingStore()
+    for (const id of ['a', 'b', 'c']) {
+      await store.create({ id, ownerId: 'u1', status: 'Running', input: '查报警', createdAt: '2026-11-30T00:00:00.000Z' })
+    }
+
+    const hub = new RunHub({ store })
+    await hub.reconcile()
+    expect(store.finalizeCalls.sort()).toEqual(['a', 'b', 'c'])
+
+    await hub.reconcile()
+    expect(store.finalizeCalls.sort()).toEqual(['a', 'b', 'c'])
+  })
+
+  it('finalize 一直不生效时按上限停下并告警，不死循环', async () => {
+    class StubbornStore extends MemoryRunStore {
+      listCalls = 0
+
+      override async list(filter: Parameters<MemoryRunStore['list']>[0] = {}): Promise<readonly RunRecord[]> {
+        this.listCalls += 1
+        if (this.listCalls > 105) throw new Error('reconcile 没有在安全上限前停下')
+        return super.list(filter)
+      }
+
+      /** 静默失效：报告写成功，实际一行没写。 */
+      override async finalize(): Promise<boolean> {
+        return true
+      }
+    }
+
+    const store = new StubbornStore()
+    await store.create({ id: 'stuck', ownerId: 'u1', status: 'Running', input: '查报警', createdAt: '2026-11-30T00:00:00.000Z' })
+    const logs: Array<{ context: Record<string, unknown>; message: string }> = []
+
+    await expect(
+      new RunHub({
+        store,
+        logger: {
+          error: () => {},
+          warn: (context, message) => {
+            logs.push({ context, message })
+          },
+        },
+      }).reconcile()
+    ).resolves.toBeUndefined()
+
+    expect(store.listCalls).toBe(100)
+    expect(logs).toHaveLength(1)
+    expect(logs[0]?.context).toMatchObject({ rounds: 100 })
+  })
+
   it('reconcile 走 finalize：列表与写入之间已被别人收口时视为已收敛，不抛 RunAlreadyTerminalError', async () => {
     class StaleListStore extends MemoryRunStore {
       updateStatusCalls = 0
@@ -436,6 +519,9 @@ describe('RunHub persistence', () => {
         error: (context, message) => {
           logs.push({ context, message })
         },
+        warn: (context, message) => {
+          logs.push({ context, message })
+        },
       },
     })
 
@@ -483,6 +569,9 @@ describe('RunHub persistence', () => {
         error: (context, message) => {
           logs.push({ context, message })
         },
+        warn: (context, message) => {
+          logs.push({ context, message })
+        },
       },
     })
 
@@ -516,6 +605,9 @@ describe('RunHub persistence', () => {
       store,
       logger: {
         error: (context, message) => {
+          logs.push({ context, message })
+        },
+        warn: (context, message) => {
           logs.push({ context, message })
         },
       },
@@ -566,6 +658,9 @@ describe('RunHub persistence', () => {
         error: (context, message) => {
           logs.push({ context, message })
         },
+        warn: (context, message) => {
+          logs.push({ context, message })
+        },
       },
     })
 
@@ -606,6 +701,9 @@ describe('RunHub persistence', () => {
       store,
       logger: {
         error: (context, message) => {
+          logs.push({ context, message })
+        },
+        warn: (context, message) => {
           logs.push({ context, message })
         },
       },
