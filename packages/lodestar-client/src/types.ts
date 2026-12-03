@@ -11,6 +11,14 @@ export interface RunSummary {
   readonly startedAt?: string
   readonly endedAt?: string
   readonly errorCode?: ErrorCode
+  /**
+   * 归档时间（ISO 字符串）。
+   *
+   * **未归档时服务端会省略该键**：库里是 `archived_at TEXT` 且映射成 `string | undefined`，
+   * JSON 序列化把 `undefined` 整个丢掉，所以线上拿到的对象里根本没有 `archivedAt`（不是 `null`）。
+   * 判归档请写 `archivedAt !== undefined`，不要写 `=== null`。
+   */
+  readonly archivedAt?: string
 }
 
 export interface ToolInvocationSummary {
@@ -31,6 +39,15 @@ export interface ToolInvocationSummary {
 
 export interface RunDetail {
   readonly run: RunSummary
+  /**
+   * 该 run 已归档：`runs.archived_at` 有值，事件已被清理。
+   *
+   * 服务端 `GET /runs/:runId` 对归档 run **仍返回 200**（刻意保留，供客户端校正终态），但
+   * `GET /runs/:runId/events`（含 `/events/history`）会返回 404 `run_archived`。
+   *
+   * 必填：该端点**总是**返回这个布尔（`archived: run.archivedAt !== undefined`），标可选等于撒谎。
+   */
+  readonly archived: boolean
   readonly invocations: readonly ToolInvocationSummary[]
 }
 
@@ -74,6 +91,11 @@ export interface InvocationPage {
 export interface RunListFilter {
   readonly status?: TaskStatus
   readonly limit?: number
+  /**
+   * 是否连已归档的 run 一起列出。服务端默认**不含**归档行；不传与传 `false` 等价（向后兼容）。
+   * 线上参数是 `?includeArchived=true|false`。
+   */
+  readonly includeArchived?: boolean
 }
 
 export interface RunListResponse {

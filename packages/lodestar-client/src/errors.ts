@@ -1,6 +1,23 @@
 import { ERROR_CODES, isRetryable, type ErrorCode } from '@eosway/lodestar-spec'
 
-export type LodestarErrorCode = ErrorCode | 'UNAUTHENTICATED' | 'NETWORK_ERROR' | 'STREAM_ERROR' | 'ABORTED' | 'HTTP_ERROR'
+/**
+ * 服务端**路由级**错误码（含身份头校验的错误码）。
+ *
+ * 这些码不在 spec 的 `ERROR_CODES` 里（那是任务错误码，配套 `ERROR_HTTP_STATUS` / `ErrorBody` 语义），
+ * 线上来自 `apps/server/src/http.ts` 的 `reply.send({ error: '…' })`：`run_archived` 是归档 run 的事件端点 404，
+ * 其余四个是 `identity.ts` 的身份头校验 401。
+ *
+ * 客户端必须能判别它们，否则 `run_archived` 会退化成 `NOT_FOUND`、`missing_permissions` 会退化成
+ * `UNAUTHENTICATED`——调用方就分不清「run 不存在」与「事件已被归档清理」、「凭证无效」与「网关漏发权限头」。
+ *
+ * 为什么不塞进 spec：spec 是跨包共享的公开契约，往里加码要配套 HTTP 映射与 `ErrorBody` 语义；
+ * 而这几个都是单端点、单状态码的路由错误，不是任务生命周期错误。它们只在 client 侧判别，不进公开错误码表。
+ */
+export const WIRE_ERROR_CODES = ['run_archived', 'missing_identity', 'missing_credential', 'missing_permissions', 'invalid_identity'] as const
+
+export type WireErrorCode = (typeof WIRE_ERROR_CODES)[number]
+
+export type LodestarErrorCode = ErrorCode | WireErrorCode | 'UNAUTHENTICATED' | 'NETWORK_ERROR' | 'STREAM_ERROR' | 'ABORTED' | 'HTTP_ERROR'
 
 export interface LodestarErrorOptions {
   readonly status?: number
@@ -25,10 +42,18 @@ export class LodestarError extends Error {
   }
 }
 
-function bodyCode(details: unknown): ErrorCode | undefined {
-  if (typeof details !== 'object' || details === null || !('code' in details)) return undefined
-  const code = (details as { code?: unknown }).code
-  return typeof code === 'string' && (ERROR_CODES as readonly string[]).includes(code) ? (code as ErrorCode) : undefined
+/**
+ * 从错误体里取错误码，两种线上一并认：
+ * 任务级错误体用 `code`（spec `ErrorBody`），路由级错误体用 `error`（`apps/server/src/http.ts`）。
+ */
+function bodyCode(details: unknown): LodestarErrorCode | undefined {
+  if (typeof details !== 'object' || details === null) return undefined
+  const body = details as { code?: unknown; error?: unknown }
+  const candidate = typeof body.code === 'string' ? body.code : typeof body.error === 'string' ? body.error : undefined
+  if (candidate === undefined) return undefined
+  if ((ERROR_CODES as readonly string[]).includes(candidate)) return candidate as ErrorCode
+  if ((WIRE_ERROR_CODES as readonly string[]).includes(candidate)) return candidate as WireErrorCode
+  return undefined
 }
 
 function bodyRetryable(details: unknown): boolean | undefined {

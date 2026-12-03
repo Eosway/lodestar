@@ -58,6 +58,8 @@ describe('LodestarClient', () => {
             input: '查报警',
             createdAt: '2026-11-30T00:00:00.000Z',
           },
+          // 详情端点总会带 archived（apps/server/src/http.ts:151）；未归档时 run 上没有 archivedAt。
+          archived: false,
           invocations: [],
         })
       }
@@ -190,5 +192,88 @@ describe('LodestarClient', () => {
 
     await expect(client.createRun('查报警')).rejects.toBeInstanceOf(LodestarError)
     await expect(client.createRun('查报警')).rejects.toMatchObject({ code: 'NETWORK_ERROR' })
+  })
+})
+
+describe('归档与路由级错误码', () => {
+  it('listRuns 透传 includeArchived，不传时不带该参数', async () => {
+    const urls: string[] = []
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      urls.push(String(input))
+      return json({ items: [] })
+    })
+    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock as unknown as typeof fetch })
+
+    await client.listRuns({ includeArchived: true })
+    await client.listRuns({ includeArchived: false })
+    await client.listRuns()
+
+    // 删掉 client.ts:111 `query.set('includeArchived', …)` 则 urls[0]/urls[1] 都不会带参数，前两条断言即红。
+    expect(urls[0]).toBe('https://example.test/runs?includeArchived=true')
+    expect(urls[1]).toBe('https://example.test/runs?includeArchived=false')
+    // 不传时行为不变（向后兼容）：不能凭空补成 true 或 false。
+    expect(urls[2]).toBe('https://example.test/runs')
+  })
+
+  it('已归档 run 的详情照常解析，archived 为 true 且 run.archivedAt 是 ISO 串', async () => {
+    const client = createLodestarClient({
+      baseUrl: 'https://example.test',
+      // 与 apps/server/src/http.ts:149 的真实响应同形：`{ run, archived, invocations }`，归档时间在 run 上。
+      fetch: vi.fn(async () =>
+        json({
+          run: {
+            id: 'run-1',
+            ownerId: 'u1',
+            status: 'Completed',
+            input: '查报警',
+            createdAt: '2026-11-30T00:00:00.000Z',
+            archivedAt: '2026-12-01T00:00:00.000Z',
+          },
+          archived: true,
+          invocations: [],
+        })
+      ) as unknown as typeof fetch,
+    })
+
+    const detail = await client.getRun('run-1')
+    // 钉住「解析路径不丢字段」：服务端顶层给 archived，归档时间只在 run 上。
+    // （注意：本仓 test 目录不进 tsc 图——见 packages/lodestar-vue/tsconfig.json 的 include 只有 src——
+    //   所以这不是类型层守，是运行时守。）
+    expect(detail.archived).toBe(true)
+    expect(detail.run.archivedAt).toBe('2026-12-01T00:00:00.000Z')
+  })
+
+  it('run_archived 404 被解析成可判别的错误码，不退化成 NOT_FOUND', async () => {
+    const client = createLodestarClient({
+      baseUrl: 'https://example.test',
+      fetch: vi.fn(async () => json({ error: 'run_archived' }, 404)) as unknown as typeof fetch,
+    })
+
+    // 删掉 errors.ts 里 WIRE_ERROR_CODES 的 'run_archived'（或 bodyCode 读 `body.error` 那半句）→ 退化成 NOT_FOUND，此断言红。
+    await expect(client.getRunEvents('run-1')).rejects.toMatchObject({ code: 'run_archived', status: 404 })
+  })
+
+  it('missing_permissions 401 被解析成可判别的错误码，不退化成 UNAUTHENTICATED', async () => {
+    const client = createLodestarClient({
+      baseUrl: 'https://example.test',
+      fetch: vi.fn(async () => json({ error: 'missing_permissions', message: '缺少 X-Lodestar-Permissions 请求头' }, 401)) as unknown as typeof fetch,
+    })
+
+    // 删掉 WIRE_ERROR_CODES 的 'missing_permissions' → 落到 status 兜底的 UNAUTHENTICATED，此断言红。
+    await expect(client.listRuns()).rejects.toMatchObject({ code: 'missing_permissions', status: 401 })
+  })
+
+  it('四个身份头错误码各自可判别，不合并成一个 UNAUTHENTICATED', async () => {
+    // 与 apps/server/src/identity.ts:18 的 IdentityErrorCode 一一对应（http.ts:42 原样回 { error: code }）。
+    const identityCodes = ['missing_identity', 'missing_credential', 'missing_permissions', 'invalid_identity'] as const
+
+    for (const code of identityCodes) {
+      const client = createLodestarClient({
+        baseUrl: 'https://example.test',
+        fetch: vi.fn(async () => json({ error: code, message: code }, 401)) as unknown as typeof fetch,
+      })
+      // 从 WIRE_ERROR_CODES 删掉任一身份码 → 该 code 退化成 UNAUTHENTICATED，此处红。
+      await expect(client.listRuns()).rejects.toMatchObject({ code, status: 401 })
+    }
   })
 })

@@ -108,6 +108,7 @@ export class LodestarClient {
     const query = new URLSearchParams()
     if (filter.status !== undefined) query.set('status', filter.status)
     if (filter.limit !== undefined) query.set('limit', String(filter.limit))
+    if (filter.includeArchived !== undefined) query.set('includeArchived', String(filter.includeArchived))
     const search = query.toString()
     return this.#request<RunListResponse>(`/runs${search.length > 0 ? `?${search}` : ''}`, {}, options)
   }

@@ -12,7 +12,11 @@ function envelope(seq: number, type: SseEnvelope['type'], payload: unknown): Sse
 
 /** 权威读取的返回值；只填断言用得到的字段。 */
 function runDetail(status: TaskStatus, errorCode?: ErrorCode): RunDetail {
-  return { run: { id: 'run-1', ownerId: 'user-1', status, input: '查报警', createdAt: '2026-11-30T00:00:00.000Z', errorCode }, invocations: [] }
+  return {
+    run: { id: 'run-1', ownerId: 'user-1', status, input: '查报警', createdAt: '2026-11-30T00:00:00.000Z', errorCode },
+    archived: false,
+    invocations: [],
+  }
 }
 
 /**
