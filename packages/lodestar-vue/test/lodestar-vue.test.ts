@@ -37,7 +37,7 @@ describe('useLodestarRun', () => {
       envelope(1, 'message.delta', { text: '你' }),
       envelope(2, 'message.delta', { text: '好' }),
       envelope(3, 'tool.start', { toolCallId: 'call-1', toolName: 'alarm.query', kind: 'business.query' }),
-      envelope(4, 'tool.end', { toolCallId: 'call-1', toolName: 'alarm.query', ok: true, elapsedMs: 12, resultSummary: '3 条' }),
+      envelope(4, 'tool.end', { toolCallId: 'call-1', toolName: 'alarm.query', ok: true, elapsedMs: 12 }),
       envelope(5, 'ui.navigate', { route: 'alarm-detail', params: { id: 'A1' } }),
       envelope(6, 'run.end', { status: 'completed' }),
     ]
@@ -56,7 +56,7 @@ describe('useLodestarRun', () => {
 
     expect(run.status.value).toBe('completed')
     expect(run.messages.value.map((message) => message.text)).toEqual(['查报警', '你好'])
-    expect(run.tools.value).toMatchObject([{ name: 'alarm.query', status: 'ok', elapsedMs: 12, resultSummary: '3 条' }])
+    expect(run.tools.value).toMatchObject([{ name: 'alarm.query', status: 'ok', elapsedMs: 12 }])
     expect(run.lastEventId.value).toBe('6')
     expect(onNavigate).toHaveBeenCalledWith({ route: 'alarm-detail', params: { id: 'A1' } })
     scope.stop()

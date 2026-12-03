@@ -224,7 +224,6 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
         if (!tool) return
         tool.status = payload.ok ? 'ok' : 'error'
         tool.elapsedMs = payload.elapsedMs
-        tool.resultSummary = payload.resultSummary
         return
       }
       case 'ui.navigate': {

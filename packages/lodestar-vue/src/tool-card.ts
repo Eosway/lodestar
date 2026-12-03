@@ -15,7 +15,6 @@ export const LodestarToolCard = defineComponent({
           h('span', { class: 'lodestar-tool-card-status' }, props.tool.status),
         ]),
         props.tool.elapsedMs === undefined ? null : h('div', { class: 'lodestar-tool-card-elapsed' }, `${props.tool.elapsedMs}ms`),
-        props.tool.resultSummary ? h('div', { class: 'lodestar-tool-card-result' }, props.tool.resultSummary) : null,
       ])
   },
 })

@@ -56,7 +56,6 @@ export interface ToolEndPayload {
   code?: ErrorCode
   /** 仅失败时出现：短原因，与审计记录里的 `reason` 同源。 */
   reason?: string
-  resultSummary?: string
 }
 
 export interface TaskUpdatePayload {

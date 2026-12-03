@@ -71,7 +71,6 @@ export interface LodestarToolState {
   status: 'running' | 'ok' | 'error' | 'cancelled'
   readonly argsSummary?: Record<string, unknown>
   elapsedMs?: number
-  resultSummary?: string
 }
 
 export interface LodestarUiError {
