@@ -15,7 +15,9 @@ export default defineConfig([
       },
     },
   },
-  globalIgnores(['**/dist', '**/node_modules', 'docs/.vitepress/cache/**']),
+  // `.local` 是本机的私有工作区（笔记、e2e 脚本、证据），不进仓库也不该进 lint：
+  // 它里面的临时脚本只要有一条不合 prettier，全仓 lint 就永远红。
+  globalIgnores(['**/dist', '**/node_modules', 'docs/.vitepress/cache/**', '.local/**']),
   pluginJs.configs.recommended,
   tsEslint.configs.recommended,
   eslintPluginPrettierRecommended,
