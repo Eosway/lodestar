@@ -2,7 +2,7 @@ import type { StreamFn } from '@earendil-works/pi-agent-core'
 import type { Api, Model } from '@earendil-works/pi-ai'
 import { MemoryAuditSink, ToolRegistry, type Transport } from '@eosway/lodestar-runtime'
 import type { SseEnvelope } from '@eosway/lodestar-spec'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 
 import { createAgentRunner, resolveRunStatus, resolveTerminalOutcome, type AgentRunnerOptions } from '../src/agent-runner.js'
 import type { RequestIdentity } from '../src/identity.js'
@@ -114,6 +114,17 @@ describe('agent runner 的终态', () => {
 
     expect(events.map((event) => event.type)).toEqual(['run.start', 'run.end'])
     expect(events.at(-1)?.payload).toEqual({ status: 'cancelled' })
+  })
+
+  it('正常收口的取消不刷日志：只有「中止后又抛错」那一支才留痕', async () => {
+    const controller = new AbortController()
+    controller.abort('cancelled')
+    const warn = vi.fn()
+
+    const events = await collect(controller.signal, buildRunner({ logger: { error: vi.fn(), warn } }))
+
+    expect(events.map((event) => event.type)).toEqual(['run.start', 'run.end'])
+    expect(warn).not.toHaveBeenCalled()
   })
 
   it('超时时先发 error{TIMEOUT} 再发 run.end{failed}', async () => {

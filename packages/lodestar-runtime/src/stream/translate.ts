@@ -39,8 +39,15 @@ function firstText(result: unknown): string | undefined {
  * 拼好的 `CODE: reason — details` 文本，可判别信息只剩这一段。所以这里按
  * `ERROR_CODES` 校验首个 `: ` 之前的内容：只有真正登记过的码才算数，模型正文里
  * 出现冒号不会被误判成错误码。
+ *
+ * `reason` 取到 ` — ` 之前：那段 details 是给模型纠错用的，事件流里不放，
+ * 要完整内容去审计表（`tool_invocations.reason`/`details`）。空原因时不带 `reason` 键，
+ * 免得读方拿到一个「有值但没内容」的字段。
+ *
+ * @internal 仅供 `EventTranslator` 与同包测试使用；不是对外契约，随时可能随 pi 的事件
+ * 形态一起改。
  */
-export function toolFailureDetail(result: unknown): { code: ErrorCode; reason: string } | undefined {
+export function toolFailureDetail(result: unknown): { code: ErrorCode; reason?: string } | undefined {
   const text = firstText(result)
   if (text === undefined) return undefined
 
@@ -54,6 +61,8 @@ export function toolFailureDetail(result: unknown): { code: ErrorCode; reason: s
     .slice(separator + 2)
     .split(' — ')[0]!
     .trim()
+  if (reason.length === 0) return { code: code as ErrorCode }
+
   return { code: code as ErrorCode, reason: reason.length > MAX_REASON_LENGTH ? `${reason.slice(0, MAX_REASON_LENGTH)}…` : reason }
 }
 

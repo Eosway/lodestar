@@ -2,7 +2,16 @@ import { describe, expect, it, beforeEach } from 'vitest'
 
 import type { Binding, ToolManifest } from '@eosway/lodestar-capset'
 
-import { MemoryAuditSink, ToolRegistry, mapValue, runTool, type RuntimeContext, type Transport, type TransportRequest } from '../src/index.js'
+import {
+  MemoryAuditSink,
+  ToolRegistry,
+  mapValue,
+  runTool,
+  type RuntimeContext,
+  type ToolProvenance,
+  type Transport,
+  type TransportRequest,
+} from '../src/index.js'
 
 const queryManifest = {
   name: 'alarm.query',
@@ -461,21 +470,28 @@ function samplerContext(
   audit: MemoryAuditSink,
   policy: Record<string, unknown>,
   transportImpl: Transport,
-  requestExtra: Record<string, unknown> = {}
+  requestExtra: Record<string, unknown> = {},
+  registered: {
+    name?: string
+    manifestExtra?: Record<string, unknown>
+    provenance?: ToolProvenance
+  } = {}
 ): RuntimeContext {
+  const name = registered.name ?? 'alarm.sample'
   const manifest = {
     ...queryManifest,
-    name: 'alarm.sample',
+    name,
     audit: policy,
+    ...registered.manifestExtra,
   } as unknown as ToolManifest
 
   const binding: Binding = {
-    tool: 'alarm.sample',
+    tool: name,
     request: { type: 'http', method: 'POST', path: '/api/sample', headers: { 'x-api-key': '$.apiKey' }, body: '$.payload', ...requestExtra },
   }
 
   return {
-    registry: new ToolRegistry().register({ manifest, binding }),
+    registry: new ToolRegistry().register({ manifest, binding, provenance: registered.provenance }),
     transport: transportImpl,
     audit,
     actor: { id: 'u1', name: '张三', permissions: ['alarm:read'] },
@@ -644,7 +660,45 @@ describe('runTool 的审计载荷采样', () => {
     expect(event.output?.truncated).toBe(false)
   })
 
-  it('被步数闸门拦下的调用也落脱敏入参：看得到它原本想传什么', async () => {
+  it('被步数闸门拦下的调用记真实归属（R2），结果仍记为未执行', async () => {
+    const audit = new MemoryAuditSink()
+    let step = 0
+    const ctx: RuntimeContext = {
+      ...samplerContext(
+        audit,
+        { logInput: true },
+        sampleTransport([]),
+        {},
+        {
+          name: 'alarm.high',
+          manifestExtra: { riskLevel: 'R2' },
+          provenance: { capset: 'capset-water', version: '1.2.0', dir: '/capsets/capset-water' },
+        }
+      ),
+      steps: { next: () => (step += 1) },
+      maxToolCalls: 0,
+    }
+
+    const result = await runTool(ctx, { tool: 'alarm.high', args: { apiKey: 'sk-live-gated', payload: { alarmId: 'A001' } } })
+
+    expect(result).toEqual(expect.objectContaining({ ok: false, code: 'STEP_LIMIT', reason: 'TOOL_CALL_LIMIT_EXCEEDED' }))
+    const [event] = audit.all()
+    // 归属看「它想调什么」：名字、风险等级、能力集都取真实句柄，不能因为没执行就降级成 R0
+    expect(event.tool).toBe('alarm.high')
+    expect(event.riskLevel).toBe('R2')
+    expect(event.capset).toBe('capset-water')
+    expect(event.capsetVersion).toBe('1.2.0')
+    // 结果看「发生了什么」：一步都没走，所以没有 HTTP 状态、没有输出
+    expect(event.code).toBe('STEP_LIMIT')
+    expect(event.httpStatus).toBeUndefined()
+    expect(event.output).toBeUndefined()
+    expect(event.details).toEqual({ max: 0, stepIndex: 1 })
+    // 采样仍按 manifest 的 logInput：看得到它原本想传什么
+    expect(event.input).toEqual({ value: { apiKey: '***', payload: { alarmId: 'A001' } }, truncated: false })
+    expect(JSON.stringify(audit.all())).not.toContain('sk-live-gated')
+  })
+
+  it('被闸门拦下且工具名不在注册表时，句柄派生列留空、名字进 details', async () => {
     const audit = new MemoryAuditSink()
     let step = 0
     const ctx: RuntimeContext = {
@@ -653,15 +707,13 @@ describe('runTool 的审计载荷采样', () => {
       maxToolCalls: 0,
     }
 
-    const result = await runTool(ctx, { tool: 'alarm.sample', args: { apiKey: 'sk-live-gated', payload: { alarmId: 'A001' } } })
+    await runTool(ctx, { tool: 'alarm.ghost', args: { alarmId: 'A001' } })
 
-    expect(result).toEqual(expect.objectContaining({ ok: false, code: 'STEP_LIMIT', reason: 'TOOL_CALL_LIMIT_EXCEEDED' }))
     const [event] = audit.all()
-    expect(event.code).toBe('STEP_LIMIT')
-    expect(event.input).toEqual({ value: { apiKey: '***', payload: { alarmId: 'A001' } }, truncated: false })
-    expect(JSON.stringify(event)).not.toContain('sk-live-gated')
-    // 闸门挡下的调用没走到授权与组合，riskLevel 与 capset 归属保持缺省
+    expect(event.tool).toBe('alarm.ghost')
     expect(event.riskLevel).toBe('R0')
     expect(event.capset).toBeUndefined()
+    expect(event.details).toEqual({ max: 0, stepIndex: 1, blockedTool: 'alarm.ghost' })
+    expect(event.input).toBeUndefined()
   })
 })

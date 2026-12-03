@@ -108,6 +108,7 @@ const run = createAgentRunner({
   maxToolCalls: optionalNumber('LODESTAR_MAX_TOOL_CALLS') ?? 8,
   readStatus: (runId) => hub.status(runId),
   scopePolicy,
+  logger,
 })
 const port = Number(process.env.PORT ?? 8080)
 

@@ -5,7 +5,7 @@ import type { SseEnvelope, TaskStatus } from '@eosway/lodestar-spec'
 import { EventTranslator, createAgent } from '@eosway/lodestar-runtime'
 
 import type { RequestIdentity } from './identity.js'
-import type { RunTask } from './run-hub.js'
+import type { RunHubLogger, RunTask } from './run-hub.js'
 
 /** 有工具调用且全部失败时，任务没有产出可验证的业务结果。 */
 export function resolveRunStatus(attempted: number, succeeded: number): 'completed' | 'failed' {
@@ -67,6 +67,8 @@ export interface AgentRunnerOptions {
   /** 资源范围策略：`enforce` 要求提供 scope，`ignore` 表示本阶段不做范围判定。 */
   readonly scopePolicy?: 'enforce' | 'ignore'
   readonly scope?: ScopeCheck
+  /** 异常留痕出口；缺省不记录。形状与 `RunHub` 共用，避免出现第二种日志约定。 */
+  readonly logger?: RunHubLogger
 }
 
 /**
@@ -129,6 +131,15 @@ export function createAgentRunner(options: AgentRunnerOptions): (runId: string, 
       await agent.prompt(input)
       emitTerminal()
     } catch (error) {
+      // 中止后 `prompt()` 再抛错：终态仍由中止原因决定（`cancelled`/`timeout`），
+      // 但这条异常不能静默丢弃——否则「取消时到底发生了什么」在日志里没有痕迹。
+      // 正常收口的 cancelled 不刷日志，只有这一支留痕。
+      if (signal.aborted) {
+        options.logger?.warn(
+          { runId, reason: signal.reason, error: error instanceof Error ? error.message : String(error) },
+          '运行被中止后 agent 循环抛错，终态按中止原因收口'
+        )
+      }
       emitTerminal(error)
     } finally {
       signal.removeEventListener('abort', onAbort)

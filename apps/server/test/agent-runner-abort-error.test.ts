@@ -1,0 +1,89 @@
+import type { StreamFn } from '@earendil-works/pi-agent-core'
+import type { Api, Model } from '@earendil-works/pi-ai'
+import type { SseEnvelope } from '@eosway/lodestar-spec'
+import { describe, expect, it, vi } from 'vitest'
+
+import { createAgentRunner } from '../src/agent-runner.js'
+import type { RequestIdentity } from '../src/identity.js'
+import type { RunHubLogger } from '../src/run-hub.js'
+
+/**
+ * 把 `createAgent` 换成一个「中止后 `prompt()` 直接抛错」的桩。
+ *
+ * pi 的真实形态是 abort 之后 `prompt()` 正常 resolve（异常被收进失败消息），本包另一个
+ * 用例钉的就是那条路径。这里要钉的是 review/11 的 L5：真出现抛出时，异常不能静默丢弃。
+ */
+vi.mock('@eosway/lodestar-runtime', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@eosway/lodestar-runtime')>()
+  return {
+    ...actual,
+    createAgent: () => ({
+      subscribe: () => undefined,
+      abort: () => undefined,
+      prompt: async (): Promise<void> => {
+        throw new Error('pi 内部异常：stream 已销毁')
+      },
+    }),
+  }
+})
+
+const { MemoryAuditSink, ToolRegistry } = await import('@eosway/lodestar-runtime')
+
+const identity: RequestIdentity = { actor: { id: 'u1', name: 'alice', permissions: [] } }
+
+const fakeModel = { id: 'fake-model', provider: 'fake', api: 'openai-completions' } as unknown as Model<Api>
+
+describe('中止后 prompt 抛错', () => {
+  it('终态仍按中止原因收口成 cancelled，且日志恰好留一条痕迹', async () => {
+    const events: SseEnvelope[] = []
+    const warn = vi.fn()
+    const error = vi.fn()
+    const logger: RunHubLogger = { error, warn }
+
+    const runner = createAgentRunner({
+      registry: new ToolRegistry(),
+      createTransport: () => ({ request: async () => ({ status: 200, data: {} }) }),
+      audit: new MemoryAuditSink(),
+      task: { status: 'Running', granularity: 'C2' },
+      model: fakeModel,
+      streamFn: (() => undefined) as unknown as StreamFn,
+      systemPrompt: '你是航标',
+      logger,
+    })
+
+    const controller = new AbortController()
+    controller.abort('cancelled')
+
+    await runner('run-1', identity)('查报警', (envelope) => events.push(envelope), controller.signal)
+
+    // 中止原因优先：不因为抛了异常就变成 failed，也没有 error 事件
+    expect(events.map((event) => event.type)).toEqual(['run.start', 'run.end'])
+    expect(events.at(-1)?.payload).toEqual({ status: 'cancelled' })
+    // 但异常本身要有痕迹，否则「取消时到底发生了什么」在日志里空着
+    expect(warn).toHaveBeenCalledTimes(1)
+    expect(warn.mock.calls[0]?.[0]).toMatchObject({ runId: 'run-1', reason: 'cancelled', error: 'pi 内部异常：stream 已销毁' })
+    expect(error).not.toHaveBeenCalled()
+  })
+
+  it('没中止就抛错时走异常路径，不属于中止留痕，不刷日志', async () => {
+    const events: SseEnvelope[] = []
+    const warn = vi.fn()
+
+    const runner = createAgentRunner({
+      registry: new ToolRegistry(),
+      createTransport: () => ({ request: async () => ({ status: 200, data: {} }) }),
+      audit: new MemoryAuditSink(),
+      task: { status: 'Running', granularity: 'C2' },
+      model: fakeModel,
+      streamFn: (() => undefined) as unknown as StreamFn,
+      systemPrompt: '你是航标',
+      logger: { error: vi.fn(), warn },
+    })
+
+    await runner('run-1', identity)('查报警', (envelope) => events.push(envelope), new AbortController().signal)
+
+    expect(events.map((event) => event.type)).toEqual(['run.start', 'error', 'run.end'])
+    expect(events.at(-1)?.payload).toEqual({ status: 'failed' })
+    expect(warn).not.toHaveBeenCalled()
+  })
+})

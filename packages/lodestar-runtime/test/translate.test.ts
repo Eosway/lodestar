@@ -108,8 +108,42 @@ describe('EventTranslator', () => {
     )[0]
 
     expect(failed.payload).toMatchObject({ ok: false, code: 'OUTPUT_INVALID', reason: 'UPSTREAM_ENVELOPE_MISSING' })
-    expect(translator.translate(toolEndOk)[0].payload).not.toHaveProperty('code')
-    expect(translator.translate(toolEndOk)[0].payload).not.toHaveProperty('reason')
+
+    // 成功的 tool.end 即使 result 文本长成「CODE: reason」也不能被当成失败码：
+    // 判据只有 `isError`，不看正文里像不像错误。
+    const succeeded = translator.translate(
+      asEvent({
+        type: 'tool_execution_end',
+        toolCallId: 'call-2',
+        toolName: 'alarm.query',
+        isError: false,
+        durationMs: 8,
+        result: { content: [{ type: 'text', text: 'OUTPUT_INVALID: 后端返回体里恰好有这句' }] },
+      })
+    )[0]
+
+    expect(succeeded.payload).toMatchObject({ ok: true })
+    expect(succeeded.payload).not.toHaveProperty('code')
+    expect(succeeded.payload).not.toHaveProperty('reason')
+  })
+
+  it('reason 为空时省略该键，紧跟在后的 details 不进事件流', () => {
+    const translator = new EventTranslator({ runId: 'run-1', now: fixedNow })
+    const [envelope] = translator.translate(
+      asEvent({
+        type: 'tool_execution_end',
+        toolCallId: 'call-1',
+        toolName: 'alarm.query',
+        isError: true,
+        durationMs: 30,
+        result: { content: [{ type: 'text', text: 'RATE_LIMITED:  — {"retryAfterMs":1000}' }] },
+      })
+    )
+
+    expect(envelope.payload).toMatchObject({ ok: false, code: 'RATE_LIMITED' })
+    expect(envelope.payload).not.toHaveProperty('reason')
+    // details 是给模型纠错用的定位信息，不进事件流（要看去审计表）
+    expect(JSON.stringify(envelope.payload)).not.toContain('retryAfterMs')
   })
 
   it('message 开头不是已登记的码时不伪造错误码', () => {
