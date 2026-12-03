@@ -35,6 +35,10 @@ export interface ToolInvocationSummary {
   readonly code?: ErrorCode
   readonly elapsedMs: number
   readonly createdAt: string
+  /** 脱敏后的工具入参；只有工具声明了 `audit.logInput: true` 才有。`truncated` 表示已退化成 JSON 字符串。 */
+  readonly inputPayload?: { readonly value: unknown; readonly truncated: boolean }
+  /** 输出载荷：`summary` 是 `{ keys, bytes }`，`full` 是脱敏值；只有声明了 `audit.logOutput` 才有。 */
+  readonly outputPayload?: { readonly mode: 'summary' | 'full'; readonly value: unknown; readonly truncated: boolean }
 }
 
 export interface RunDetail {

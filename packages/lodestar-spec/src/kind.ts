@@ -89,11 +89,6 @@ export const REVERSIBILITIES = ['reversible', 'compensatable', 'irreversible'] a
 
 export type Reversibility = (typeof REVERSIBILITIES)[number]
 
-/** 审计级别。 */
-export const AUDIT_LEVELS = ['none', 'basic', 'full'] as const
-
-export type AuditLevel = (typeof AUDIT_LEVELS)[number]
-
 /** 绑定层允许的 HTTP 方法。 */
 export const HTTP_METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'] as const
 

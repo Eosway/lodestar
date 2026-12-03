@@ -18,7 +18,7 @@ const queryTool = defineTool({
   outputSchema: { type: 'object' },
   timeoutMs: 10000,
   retry: { maxAttempts: 0 },
-  audit: { level: 'basic' },
+  audit: {},
 })
 
 const closeTool = defineTool({
@@ -44,7 +44,7 @@ const closeTool = defineTool({
   idempotency: { required: true, ttlSeconds: 86400 },
   timeoutMs: 15000,
   retry: { maxAttempts: 0 },
-  audit: { level: 'full' },
+  audit: { logInput: true, logOutput: true },
 })
 
 describe('defineTool', () => {
@@ -53,10 +53,11 @@ describe('defineTool', () => {
     expect(defineTool(input)).toBe(input)
   })
 
-  it('写工具带上幂等与 full 审计', () => {
+  it('写工具带上幂等与全量审计', () => {
     expect(closeTool.granularity).toBe('C2')
     expect(closeTool.idempotency.required).toBe(true)
-    expect(closeTool.audit.level).toBe('full')
+    expect(closeTool.audit.logInput).toBe(true)
+    expect(closeTool.audit.logOutput).toBe(true)
   })
 })
 

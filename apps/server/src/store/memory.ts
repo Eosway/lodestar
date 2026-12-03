@@ -23,7 +23,23 @@ function copyEvent(event: RunEventRecord): RunEventRecord {
 }
 
 function copyInvocation(record: ToolInvocationRecord): ToolInvocationRecord {
-  return { ...record }
+  // 载荷走 JSON 往返而不是浅拷贝：与 sqlite 的「写 TEXT、读 JSON」对齐，
+  // 否则两个实现会在 `undefined` 属性、数组空位这些细节上各说各话。
+  return {
+    ...record,
+    inputPayload: clonePayload(record.inputPayload),
+    outputPayload: clonePayload(record.outputPayload),
+  }
+}
+
+/** 与 sqlite 的序列化语义对齐；不可序列化的值（函数等）退化为原引用，审计写入不该因此失败。 */
+function clonePayload<T>(value: T | undefined): T | undefined {
+  if (value === undefined) return undefined
+  try {
+    return JSON.parse(JSON.stringify(value)) as T
+  } catch {
+    return value
+  }
 }
 
 /** 内存实现：用于单测与本地运行；进程退出即丢。 */

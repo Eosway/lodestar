@@ -32,6 +32,8 @@ export class RunStoreAuditSink implements AuditSink {
       httpStatus: event.httpStatus,
       elapsedMs: event.elapsedMs,
       createdAt: event.at,
+      inputPayload: event.input,
+      outputPayload: event.output,
     })
   }
 }

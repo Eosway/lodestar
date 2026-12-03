@@ -1,0 +1,181 @@
+import { describe, expect, it } from 'vitest'
+
+import { REDACT_MAX_BYTES, redact, summarizeOutput } from '../src/index.js'
+
+describe('redact 敏感键', () => {
+  it('键名切词后命中敏感词时整值替换，不看原值类型', () => {
+    const result = redact({
+      token: 'sk-live-1',
+      access_token: 'sk-live-2',
+      password: 123456,
+      x_api_key: { nested: 'deep' },
+      Authorization: 'Bearer abc',
+      cookie: ['a=1', 'b=2'],
+      sessionId: 'sess-1',
+      credential: null,
+      signature: 'sig-1',
+      // 不敏感的键保持原样
+      alarmIds: ['A001'],
+    })
+
+    expect(result.value).toEqual({
+      token: '***',
+      access_token: '***',
+      password: '***',
+      x_api_key: '***',
+      Authorization: '***',
+      cookie: '***',
+      sessionId: '***',
+      credential: '***',
+      signature: '***',
+      alarmIds: ['A001'],
+    })
+    expect(result.truncated).toBe(false)
+  })
+
+  it('嵌套对象与数组逐元素处理', () => {
+    const result = redact({
+      outer: { inner: { secret: 'x', keep: 'ok' } },
+      list: [{ token: 't1' }, 'plain'],
+    })
+
+    expect(result.value).toEqual({
+      outer: { inner: { secret: '***', keep: 'ok' } },
+      list: [{ token: '***' }, 'plain'],
+    })
+  })
+})
+
+describe('redact 文本打码', () => {
+  it('手机号保留前 3 后 4', () => {
+    expect(redact({ note: '联系 13812345678 尽快' }).value).toEqual({ note: '联系 138****5678 尽快' })
+  })
+
+  it('身份证保留前 6 后 2，大小写 x 都认', () => {
+    expect(redact('11010119900307123X').value).toBe('110101********3X')
+    expect(redact('110101199003071234').value).toBe('110101********34')
+  })
+
+  it('Bearer 之后的 token 整段打码，邮箱与长数字不动', () => {
+    const result = redact({
+      note: '用 Bearer sk-live-abcdef 调一下',
+      contact: 'ops@example.com',
+      deviceId: '8601234567890123',
+    })
+
+    expect(result.value).toEqual({
+      note: '用 Bearer *** 调一下',
+      // 邮箱与长数字故意不打码：设备编号这类纯数字长 ID 被误伤的代价更高
+      contact: 'ops@example.com',
+      deviceId: '8601234567890123',
+    })
+  })
+
+  it('只处理字符串值，不做跨字段猜测', () => {
+    // 数字不是字符串：不动（避免把普通数字误当地址/号码）
+    expect(redact({ phoneNumber: 13812345678 }).value).toEqual({ phoneNumber: 13812345678 })
+  })
+})
+
+describe('redact 边界', () => {
+  it('null / undefined / Date 原样', () => {
+    const at = new Date('2026-01-01T00:00:00.000Z')
+    expect(redact(null)).toEqual({ value: null, truncated: false })
+    expect(redact(undefined)).toEqual({ value: undefined, truncated: false })
+    expect((redact({ at }).value as { at: Date }).at).toBe(at)
+  })
+
+  it('环引用不炸，打印成占位符', () => {
+    const cyclic: Record<string, unknown> = { name: 'a' }
+    cyclic.self = cyclic
+
+    expect(redact(cyclic).value).toEqual({ name: 'a', self: '[循环引用]' })
+  })
+
+  it('超过上限时截断成字符串，结尾带标记且不超预算', () => {
+    const result = redact({ blob: 'x'.repeat(REDACT_MAX_BYTES * 2) })
+
+    expect(result.truncated).toBe(true)
+    expect(typeof result.value).toBe('string')
+    expect((result.value as string).endsWith('…（截断）')).toBe(true)
+    // 截断按 UTF-8 字节算，且把标记的字节也算进预算
+    expect(Buffer.byteLength(result.value as string, 'utf8')).toBeLessThanOrEqual(REDACT_MAX_BYTES)
+  })
+
+  it('恰好在上限内的值不截断', () => {
+    const payload = { blob: 'x'.repeat(1000) }
+    const result = redact(payload)
+
+    expect(result.truncated).toBe(false)
+    expect(result.value).toEqual(payload)
+  })
+})
+
+describe('summarizeOutput', () => {
+  it('只给顶层键与字节数', () => {
+    const data = { code: 0, data: { items: [{ status: 'closed' }] } }
+    const summary = summarizeOutput(data)
+
+    expect(summary.keys).toEqual(['code', 'data'])
+    expect(summary.bytes).toBe(Buffer.byteLength(JSON.stringify(data), 'utf8'))
+    // 值一律不保留
+    expect(JSON.stringify(summary)).not.toContain('closed')
+  })
+
+  it('数组与非对象给空键列表', () => {
+    expect(summarizeOutput([1, 2, 3]).keys).toEqual([])
+    expect(summarizeOutput('text').keys).toEqual([])
+    expect(summarizeOutput(null).keys).toEqual([])
+  })
+})
+
+describe('redact 键名切词', () => {
+  it('业务字段里的 sign/assign 片段不误伤', () => {
+    const result = redact({
+      designId: 'D-1',
+      assignee: 'alice',
+      assignment: { id: 'AS-1' },
+      signalName: 'over-temp',
+      signatureless: 'plain',
+    })
+
+    expect(result.value).toEqual({
+      designId: 'D-1',
+      assignee: 'alice',
+      assignment: { id: 'AS-1' },
+      signalName: 'over-temp',
+      signatureless: 'plain',
+    })
+  })
+
+  it('camelCase 与分隔符切出的词照样命中', () => {
+    const result = redact({
+      accessToken: 't1',
+      refresh_token: 't2',
+      'x-api-key': 'k1',
+      privateKey: 'pk-1',
+      userPwd: 'p1',
+      signature: 's1',
+      ticket: 'T-1',
+      passphrase: 'pp',
+    })
+
+    expect(result.value).toEqual({
+      accessToken: '***',
+      refresh_token: '***',
+      'x-api-key': '***',
+      privateKey: '***',
+      userPwd: '***',
+      signature: '***',
+      ticket: '***',
+      passphrase: '***',
+    })
+  })
+
+  it('相邻词组合不越过词边界：apikey 命中，apix 不命中', () => {
+    expect(redact({ apikey: 'k' }).value).toEqual({ apikey: '***' })
+    expect(redact({ apiKeyHash: 'h' }).value).toEqual({ apiKeyHash: '***' })
+    expect(redact({ apix: 'keep' }).value).toEqual({ apix: 'keep' })
+    expect(redact({ private: 'keep', key: '***' }).value).toEqual({ private: 'keep', key: '***' })
+  })
+})

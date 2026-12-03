@@ -20,7 +20,7 @@ const queryManifest = {
   outputSchema: { type: 'object' },
   timeoutMs: 10000,
   retry: { maxAttempts: 0 },
-  audit: { level: 'basic' },
+  audit: {},
 } as unknown as ToolManifest
 
 const closeManifest = {
@@ -42,7 +42,7 @@ const closeManifest = {
   idempotency: { required: true },
   timeoutMs: 15000,
   retry: { maxAttempts: 0 },
-  audit: { level: 'full' },
+  audit: { logInput: true, logOutput: true },
 } as unknown as ToolManifest
 
 const queryBinding: Binding = {
@@ -453,5 +453,194 @@ describe('mapValue', () => {
 
   it('读取上下文变量', () => {
     expect(mapValue('{{ctx.actor.id}}', context)).toBe('u1')
+  })
+})
+
+/** 审计载荷采样的专用夹具：一个只读工具 + 一个会被 header/body 校验的传输层。 */
+function samplerContext(
+  audit: MemoryAuditSink,
+  policy: Record<string, unknown>,
+  transportImpl: Transport,
+  requestExtra: Record<string, unknown> = {}
+): RuntimeContext {
+  const manifest = {
+    ...queryManifest,
+    name: 'alarm.sample',
+    audit: policy,
+  } as unknown as ToolManifest
+
+  const binding: Binding = {
+    tool: 'alarm.sample',
+    request: { type: 'http', method: 'POST', path: '/api/sample', headers: { 'x-api-key': '$.apiKey' }, body: '$.payload', ...requestExtra },
+  }
+
+  return {
+    registry: new ToolRegistry().register({ manifest, binding }),
+    transport: transportImpl,
+    audit,
+    actor: { id: 'u1', name: '张三', permissions: ['alarm:read'] },
+    task: { id: 'task-1', status: 'Running', granularity: 'C3' },
+    now: () => 1000,
+  }
+}
+
+const sampleResponse = { code: 0, data: { items: [{ status: 'closed' }] }, token: 'resp-secret-1' }
+
+function sampleTransport(sink: TransportRequest[]): Transport {
+  return {
+    async request(request) {
+      sink.push(request)
+      return { status: 200, data: sampleResponse }
+    },
+  }
+}
+
+describe('runTool 的审计载荷采样', () => {
+  it('logInput 缺省时不落 input，也不落 output（读工具 audit:{} 行为不变）', async () => {
+    const audit = new MemoryAuditSink()
+    await runTool(samplerContext(audit, {}, sampleTransport([])), { tool: 'alarm.sample', args: { apiKey: 'k', payload: { a: 1 } } })
+
+    const [event] = audit.all()
+    expect('input' in event).toBe(false)
+    expect('output' in event).toBe(false)
+  })
+
+  it('logInput: true 落脱敏入参，原文秘密不出现在事件里', async () => {
+    const audit = new MemoryAuditSink()
+    const result = await runTool(samplerContext(audit, { logInput: true }, sampleTransport([])), {
+      tool: 'alarm.sample',
+      args: {
+        apiKey: 'sk-live-args',
+        payload: { account: 'alice', access_token: 'sk-live-nested', phone: '13812345678' },
+      },
+    })
+
+    expect(result.ok).toBe(true)
+    const [event] = audit.all()
+    expect(event.input).toEqual({
+      value: { apiKey: '***', payload: { account: 'alice', access_token: '***', phone: '138****5678' } },
+      truncated: false,
+    })
+
+    const serialized = JSON.stringify(event)
+    expect(serialized).not.toContain('sk-live-args')
+    expect(serialized).not.toContain('sk-live-nested')
+  })
+
+  it("logOutput: 'summary' 只落顶层键与字节数，不保留值", async () => {
+    const audit = new MemoryAuditSink()
+    await runTool(samplerContext(audit, { logOutput: 'summary' }, sampleTransport([])), { tool: 'alarm.sample', args: { payload: {} } })
+
+    const [event] = audit.all()
+    expect(event.output).toEqual({
+      mode: 'summary',
+      value: { keys: ['code', 'data', 'token'], bytes: Buffer.byteLength(JSON.stringify(sampleResponse), 'utf8') },
+      truncated: false,
+    })
+    expect(JSON.stringify(event.output)).not.toContain('closed')
+  })
+
+  it('logOutput: true 落脱敏后的原始响应体（extract 之前）', async () => {
+    const audit = new MemoryAuditSink()
+    const result = await runTool(samplerContext(audit, { logOutput: true }, sampleTransport([])), { tool: 'alarm.sample', args: { payload: {} } })
+
+    expect(result.ok).toBe(true)
+    const [event] = audit.all()
+    expect(event.output).toEqual({
+      mode: 'full',
+      value: { code: 0, data: { items: [{ status: 'closed' }] }, token: '***' },
+      truncated: false,
+    })
+    // 落的是 extract 之前的响应体：extract 之后的 data 不进审计
+    expect(JSON.stringify(event.output)).not.toContain('resp-secret-1')
+  })
+
+  it('出站请求带凭据，但入参采样只看模型给的 args', async () => {
+    const calls: TransportRequest[] = []
+    const audit = new MemoryAuditSink()
+    await runTool(samplerContext(audit, { logInput: true }, sampleTransport(calls)), {
+      tool: 'alarm.sample',
+      args: { apiKey: 'sk-live-header', payload: { a: 1 } },
+    })
+
+    // 出站确实带了凭据（证明「没落」不是因为没发）
+    expect(calls[0]?.headers).toEqual({ 'x-api-key': 'sk-live-header' })
+    expect(JSON.stringify(audit.all()[0])).not.toContain('sk-live-header')
+  })
+
+  it('脱敏失败时仍然写审计，reason 追加 redact_failed', async () => {
+    const audit = new MemoryAuditSink()
+    const hostile = {
+      toJSON: () => {
+        throw new Error('boom')
+      },
+    }
+    const result = await runTool(samplerContext(audit, { logInput: true }, sampleTransport([])), { tool: 'alarm.sample', args: { payload: hostile } })
+
+    expect(result.ok).toBe(true)
+    expect(audit.all()).toHaveLength(1)
+    const [event] = audit.all()
+    expect(event.reason).toBe('redact_failed')
+    expect('input' in event).toBe(false)
+    expect(event.inputHash).toMatch(/^[0-9a-f]{8}$/)
+  })
+
+  it('successWhen 不成立时也落输出载荷：看得到后端回了什么', async () => {
+    const audit = new MemoryAuditSink()
+    const backendError = { code: 10086, error: 'alarm not found', requestId: 'req-1' }
+    const transport: Transport = {
+      async request() {
+        return { status: 200, data: backendError }
+      },
+    }
+
+    const result = await runTool(samplerContext(audit, { logOutput: true }, transport, { successWhen: { path: '$.code', equals: 0 } }), {
+      tool: 'alarm.sample',
+      args: { payload: { alarmId: 'A001' } },
+    })
+
+    expect(result.ok).toBe(false)
+    const [event] = audit.all()
+    expect(event.ok).toBe(false)
+    expect(event.code).toBe('PRECONDITION_FAILED')
+    expect(event.output).toEqual({ mode: 'full', value: backendError, truncated: false })
+    expect(JSON.stringify(event.output)).toContain('alarm not found')
+  })
+
+  it('HTTP 4xx 时也落输出载荷，并按 summary 收窄', async () => {
+    const audit = new MemoryAuditSink()
+    const transport: Transport = {
+      async request() {
+        return { status: 502, data: { message: 'upstream gone', trace: 'x'.repeat(32) } }
+      },
+    }
+
+    await runTool(samplerContext(audit, { logOutput: 'summary' }, transport), { tool: 'alarm.sample', args: { payload: {} } })
+
+    const [event] = audit.all()
+    expect(event.ok).toBe(false)
+    expect(event.httpStatus).toBe(502)
+    expect(event.output).toEqual({
+      mode: 'summary',
+      value: { keys: ['message', 'trace'], bytes: Buffer.byteLength(JSON.stringify({ message: 'upstream gone', trace: 'x'.repeat(32) }), 'utf8') },
+      truncated: false,
+    })
+    expect(JSON.stringify(event.output)).not.toContain('upstream gone')
+  })
+
+  it('载荷超限时 truncated 为 true，value 退化成带截断后缀的字符串', async () => {
+    const audit = new MemoryAuditSink()
+
+    await runTool(samplerContext(audit, { logInput: true, logOutput: true }, sampleTransport([])), {
+      tool: 'alarm.sample',
+      args: { payload: { blob: 'y'.repeat(9000) } },
+    })
+
+    const [event] = audit.all()
+    expect(event.input?.truncated).toBe(true)
+    expect(typeof event.input?.value).toBe('string')
+    expect(String(event.input?.value)).toMatch(/…（截断）$/)
+    // 输出侧同一套规则：响应体本身不大，没被截断
+    expect(event.output?.truncated).toBe(false)
   })
 })

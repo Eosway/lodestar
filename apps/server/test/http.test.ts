@@ -1,4 +1,8 @@
+import { mkdtemp, rm } from 'node:fs/promises'
 import type { AddressInfo } from 'node:net'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 
 import type { SseEnvelope } from '@eosway/lodestar-spec'
 import pino from 'pino'
@@ -7,9 +11,10 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { createHttpServer } from '../src/http.js'
 import { createHeaderIdentityResolver } from '../src/identity.js'
 import { RunHub } from '../src/run-hub.js'
-import { MemoryRunStore, type RunEventRecord } from '../src/store/index.js'
+import { MemoryRunStore, SqliteRunStore, type RunEventRecord } from '../src/store/index.js'
 
 const servers: Array<{ close: () => Promise<void> }> = []
+const tempDirs: string[] = []
 
 const alice = {
   authorization: 'Bearer alice-token',
@@ -92,6 +97,7 @@ async function waitForEvents(base: string, runId: string, expected: number): Pro
 
 afterEach(async () => {
   for (const server of servers.splice(0)) await server.close()
+  for (const dir of tempDirs.splice(0)) await rm(dir, { recursive: true, force: true })
 })
 
 describe('POST /runs', () => {
@@ -636,5 +642,66 @@ describe('权限头必需', () => {
 
     expect(response.status).toBe(401)
     expect(((await response.json()) as { error: string }).error).toBe('missing_permissions')
+  })
+})
+
+describe('审计载荷的读取容错', () => {
+  it('库里是坏 JSON 时 /runs/:id 与 /runs/:runId/invocations 仍 200', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'lodestar-http-'))
+    tempDirs.push(dir)
+    const store = new SqliteRunStore(join(dir, 'runs.db'))
+    try {
+      await store.create({
+        id: 'run-bad',
+        taskId: 'run-bad',
+        ownerId: 'u1',
+        ownerName: 'alice',
+        status: 'Completed',
+        input: '查报警',
+        createdAt: '2026-11-30T00:00:00.000Z',
+      })
+      await store.appendToolInvocation({
+        id: 'audit-bad',
+        runId: 'run-bad',
+        stepIndex: 1,
+        tool: 'alarm.query',
+        argsHash: 'abcd',
+        ok: true,
+        elapsedMs: 1,
+        createdAt: '2026-11-30T00:00:01.000Z',
+        inputPayload: { ok: 1 },
+      })
+
+      // 手工制造脏数据：一行坏 JSON、一行空串
+      const raw = new DatabaseSync(join(dir, 'runs.db'))
+      raw.exec("UPDATE tool_invocations SET input_payload = '{bad', output_payload = 'not json' WHERE id = 'audit-bad'")
+      raw.close()
+
+      const app = createHttpServer({
+        hub: new RunHub({ store }),
+        identity: createHeaderIdentityResolver(),
+        heartbeatMs: 60000,
+        logger: false,
+        createTask: () => async () => {},
+      })
+      await app.listen({ port: 0, host: '127.0.0.1' })
+      servers.push({ close: () => app.close() })
+      const base = `http://127.0.0.1:${(app.server.address() as AddressInfo).port}`
+
+      const detail = await fetch(`${base}/runs/run-bad`, { headers: alice })
+      expect(detail.status).toBe(200)
+      const detailBody = (await detail.json()) as { invocations: Array<{ inputPayload?: unknown; outputPayload?: unknown }> }
+      expect(detailBody.invocations).toHaveLength(1)
+      expect(detailBody.invocations[0]?.inputPayload).toBeUndefined()
+      expect(detailBody.invocations[0]?.outputPayload).toBeUndefined()
+
+      const page = await fetch(`${base}/runs/run-bad/invocations`, { headers: alice })
+      expect(page.status).toBe(200)
+      const pageBody = (await page.json()) as { total: number; items: Array<{ inputPayload?: unknown }> }
+      expect(pageBody.total).toBe(1)
+      expect(pageBody.items[0]?.inputPayload).toBeUndefined()
+    } finally {
+      store.close()
+    }
   })
 })

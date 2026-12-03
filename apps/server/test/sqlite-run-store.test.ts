@@ -420,3 +420,99 @@ describe('SqliteRunStore', () => {
     })
   })
 })
+
+describe('sqlite 审计载荷', () => {
+  it('input_payload / output_payload 写入后读回相等', async () => {
+    await withStore(async ({ store }) => {
+      await store.create(run)
+      const inputPayload = { value: { payload: { account: 'alice', access_token: '***', phone: '138****5678' } }, truncated: false }
+      const outputPayload = { mode: 'summary' as const, value: { keys: ['code', 'data'], bytes: 42 }, truncated: false }
+
+      await store.appendToolInvocation({
+        id: 'audit-1',
+        runId: 'run-1',
+        taskId: 'task-1',
+        stepIndex: 1,
+        tool: 'alarm.query',
+        argsHash: 'abcd',
+        ok: true,
+        elapsedMs: 12,
+        createdAt: run.createdAt,
+        inputPayload,
+        outputPayload,
+      })
+
+      const [row] = await store.toolInvocations('run-1')
+      expect(row?.inputPayload).toEqual(inputPayload)
+      expect(row?.outputPayload).toEqual(outputPayload)
+      // 分页那条 SELECT（带 COUNT(*) OVER ()）也必须带出载荷
+      const page = await store.invocationsPage('run-1')
+      expect(page.items[0]?.inputPayload).toEqual(inputPayload)
+      expect(page.items[0]?.outputPayload).toEqual(outputPayload)
+    })
+  })
+
+  it('库里是坏 JSON 或空串时降级为 undefined，不抛错', async () => {
+    await withStore(async ({ store, path }) => {
+      await store.create(run)
+      for (const id of ['bad', 'empty', 'badout']) {
+        await store.appendToolInvocation({
+          id,
+          runId: 'run-1',
+          stepIndex: 1,
+          tool: 'alarm.query',
+          argsHash: 'abcd',
+          ok: true,
+          elapsedMs: 1,
+          createdAt: run.createdAt,
+        })
+      }
+
+      // 模拟脏数据：手工把列改坏（写入路径本身不会产生这种值）
+      const raw = new DatabaseSync(path)
+      raw.exec("UPDATE tool_invocations SET input_payload = '{bad' WHERE id = 'bad'")
+      raw.exec("UPDATE tool_invocations SET input_payload = '' WHERE id = 'empty'")
+      raw.exec('UPDATE tool_invocations SET output_payload = \'{"mode":"weird"}\' WHERE id = \'badout\'')
+      raw.close()
+
+      const rows = await store.toolInvocations('run-1')
+      expect(rows.map((row) => row.inputPayload)).toEqual([undefined, undefined, undefined])
+      // 形状对不上的输出载荷同样当没有
+      expect(rows.find((row) => row.id === 'badout')?.outputPayload).toBeUndefined()
+      expect(rows).toHaveLength(3)
+    })
+  })
+
+  it('truncated 是列里的真实字段：老行缺字段按 false，显式 true 读回仍 true', async () => {
+    await withStore(async ({ store, path }) => {
+      await store.create(run)
+      for (const id of ['legacy', 'cut']) {
+        await store.appendToolInvocation({
+          id,
+          runId: 'run-1',
+          stepIndex: 1,
+          tool: 'alarm.query',
+          argsHash: 'abcd',
+          ok: true,
+          elapsedMs: 1,
+          createdAt: run.createdAt,
+        })
+      }
+
+      // 模拟老版本写下的行：载荷有 value，但没有 truncated 字段
+      const raw = new DatabaseSync(path)
+      raw.exec(`UPDATE tool_invocations SET input_payload = '{"value":{"a":1}}' WHERE id = 'legacy'`)
+      raw.exec(`UPDATE tool_invocations SET input_payload = '{"value":"{\\"a\\":1}…（截断）","truncated":true}' WHERE id = 'cut'`)
+      raw.close()
+
+      const rows = await store.toolInvocations('run-1')
+      const legacy = rows.find((row) => row.id === 'legacy')?.inputPayload
+      const cut = rows.find((row) => row.id === 'cut')?.inputPayload
+
+      // 缺字段按未截断处理，而不是把整条载荷丢掉
+      expect(legacy).toEqual({ value: { a: 1 }, truncated: false })
+      expect(cut?.truncated).toBe(true)
+      expect(String(cut?.value)).toMatch(/…（截断）$/)
+    })
+  })
+})

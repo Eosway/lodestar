@@ -19,7 +19,7 @@ const queryTool = {
   outputSchema: { type: 'object' },
   timeoutMs: 10000,
   retry: { maxAttempts: 0 },
-  audit: { level: 'basic' },
+  audit: {},
 }
 
 const closeTool = {
@@ -30,7 +30,7 @@ const closeTool = {
   riskLevel: 'R2',
   reversibility: 'compensatable',
   permissions: ['alarm:read', 'alarm:close'],
-  audit: { level: 'full' },
+  audit: { logInput: true, logOutput: true },
   idempotency: { required: true },
   confirmation: { required: true, strategy: 'single' },
 }

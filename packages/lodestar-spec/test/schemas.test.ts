@@ -58,8 +58,8 @@ describe('schema 枚举与 TS 常量一致', () => {
     expect(enumAt(toolSchema, '$defs', 'confirmation', 'properties', 'strategy', 'enum')).toEqual([...spec.CONFIRMATION_STRATEGIES])
   })
 
-  it('tool.audit.level', () => {
-    expect(enumAt(toolSchema, '$defs', 'audit', 'properties', 'level', 'enum')).toEqual([...spec.AUDIT_LEVELS])
+  it('tool.audit.logOutput', () => {
+    expect(enumAt(toolSchema, '$defs', 'audit', 'properties', 'logOutput', 'enum')).toEqual([false, 'summary', true])
   })
 
   it('binding.request.method', () => {
@@ -89,7 +89,7 @@ const baseTool = {
   outputSchema: { type: 'object' },
   timeoutMs: 10000,
   retry: { maxAttempts: 0 },
-  audit: { level: 'basic' },
+  audit: {},
 }
 
 describe('tool schema 条件规则', () => {
@@ -101,18 +101,42 @@ describe('tool schema 条件规则', () => {
     expect(validate(baseTool)).toBe(true)
   })
 
+  it('只读工具的 audit 可以留空，且审计不再有 level 字段', () => {
+    expect(validate(withBase({ audit: {} }))).toBe(true)
+
+    // 决策 29：审计只有一个维度（记录粒度），没有「档位」；$schema 只是编辑器提示，不进 required。
+    const auditDef = (toolSchema as { $defs: Record<string, { properties: Record<string, unknown>; required?: string[] }> }).$defs.audit
+    expect(Object.keys(auditDef.properties)).toEqual(['$schema', 'logInput', 'logOutput'])
+    expect(auditDef.required).toBeUndefined()
+  })
+
+  it('写类形态必须显式全量审计：缺字段或写成非 true 都被拒', () => {
+    const writeBase = {
+      kind: 'business.command',
+      granularity: 'C2',
+      riskLevel: 'R2',
+      confirmation: { required: true, strategy: 'single' },
+      idempotency: { required: true },
+    }
+
+    expect(validate(withBase({ ...writeBase, audit: { logInput: true, logOutput: true } }))).toBe(true)
+    expect(validate(withBase({ ...writeBase, audit: {} }))).toBe(false)
+    expect(validate(withBase({ ...writeBase, audit: { logInput: true } }))).toBe(false)
+    expect(validate(withBase({ ...writeBase, audit: { logInput: true, logOutput: 'summary' } }))).toBe(false)
+  })
+
   it('写类形态不得搭配 C1', () => {
     expect(validate(withBase({ kind: 'business.command' }))).toBe(false)
   })
 
-  it('写类形态必须声明幂等与 full 审计', () => {
+  it('写类形态必须声明幂等与全量审计', () => {
     const valid = withBase({
       kind: 'business.command',
       granularity: 'C2',
       riskLevel: 'R2',
       confirmation: { required: true, strategy: 'single' },
       idempotency: { required: true },
-      audit: { level: 'full' },
+      audit: { logInput: true, logOutput: true },
     })
     expect(validate(valid)).toBe(true)
 
@@ -128,7 +152,7 @@ describe('tool schema 条件规则', () => {
       riskLevel: 'R2',
       confirmation: { required: true, strategy: 'single' },
       idempotency: { required: true },
-      audit: { level: 'full' },
+      audit: { logInput: true, logOutput: true },
     })
     expect(validate(valid)).toBe(true)
     expect(validate({ ...valid, idempotency: { required: false } })).toBe(false)
@@ -142,7 +166,7 @@ describe('tool schema 条件规则', () => {
           granularity: 'C2',
           riskLevel: 'R2',
           idempotency: { required: true },
-          audit: { level: 'full' },
+          audit: { logInput: true, logOutput: true },
         })
       )
     ).toBe(false)
@@ -167,7 +191,7 @@ describe('tool schema 条件规则', () => {
       reversibility: 'irreversible',
       confirmation: { required: true, strategy: 'dual' },
       idempotency: { required: true },
-      audit: { level: 'full' },
+      audit: { logInput: true, logOutput: true },
     }
     expect(validate(withBase(base))).toBe(false)
     expect(validate(withBase({ ...base, executionPlane: 'device_gateway' }))).toBe(true)

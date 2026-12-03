@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'vitest'
+import { runTool, ToolRegistry, type RuntimeContext, type Transport, type TransportRequest } from '@eosway/lodestar-runtime'
+import type { Binding, ToolManifest } from '@eosway/lodestar-capset'
 
 import { RunStoreAuditSink } from '../src/store-audit.js'
 import { MemoryRunStore } from '../src/store/index.js'
@@ -54,5 +56,70 @@ describe('RunStoreAuditSink', () => {
         createdAt: '2026-11-30T00:00:01.000Z',
       },
     ])
+  })
+})
+
+const sampledManifest = {
+  name: 'alarm.audited',
+  version: '1.0.0',
+  title: '带审计载荷的查询',
+  description: '带审计载荷的查询。',
+  domain: 'alarm',
+  kind: 'business.query',
+  granularity: 'C1',
+  riskLevel: 'R0',
+  executionPlane: 'backend',
+  reversibility: 'reversible',
+  permissions: ['alarm:read'],
+  inputSchema: { type: 'object' },
+  outputSchema: { type: 'object' },
+  timeoutMs: 10000,
+  retry: { maxAttempts: 0 },
+  audit: { logInput: true, logOutput: true },
+} as unknown as ToolManifest
+
+const sampledBinding: Binding = {
+  tool: 'alarm.audited',
+  request: { type: 'http', method: 'POST', path: '/api/audited', headers: { 'x-api-key': '$.apiKey' }, body: '$.payload' },
+}
+
+describe('RunStoreAuditSink 的载荷落库', () => {
+  it('出站请求里的 token 既不进事件、也不进库；入参与输出都按脱敏后的值落', async () => {
+    const calls: TransportRequest[] = []
+    const transport: Transport = {
+      async request(request) {
+        calls.push(request)
+        return { status: 200, data: { code: 0, data: { items: [{ status: 'closed' }] }, token: 'sk-live-response' } }
+      },
+    }
+
+    const store = new MemoryRunStore()
+    await store.create(run)
+    const context: RuntimeContext = {
+      registry: new ToolRegistry().register({ manifest: sampledManifest, binding: sampledBinding }),
+      transport,
+      audit: new RunStoreAuditSink(store),
+      actor: { id: 'u1', name: 'alice', permissions: ['alarm:read'] },
+      task: { id: 'run-1', status: 'Running', granularity: 'C1' },
+      now: () => 1000,
+    }
+
+    await runTool(context, { tool: 'alarm.audited', args: { apiKey: 'sk-live-outbound', payload: { account: 'alice', access_token: 'sk-live-input' } } })
+
+    // 出站确实带上了凭据：所以「库里搜不到」不是因为没发出去
+    expect(calls[0]?.headers).toEqual({ 'x-api-key': 'sk-live-outbound' })
+
+    const rows = await store.toolInvocations('run-1')
+    expect(rows).toHaveLength(1)
+    const [row] = rows
+    expect(row?.inputPayload).toEqual({ value: { apiKey: '***', payload: { account: 'alice', access_token: '***' } }, truncated: false })
+    expect(row?.outputPayload).toEqual({ mode: 'full', value: { code: 0, data: { items: [{ status: 'closed' }] }, token: '***' }, truncated: false })
+
+    const persisted = JSON.stringify(rows)
+    for (const secret of ['sk-live-outbound', 'sk-live-input', 'sk-live-response']) {
+      expect(persisted).not.toContain(secret)
+    }
+    // 哈希照落，且与入参一一对应
+    expect(row?.argsHash).toMatch(/^[0-9a-f]{8}$/)
   })
 })

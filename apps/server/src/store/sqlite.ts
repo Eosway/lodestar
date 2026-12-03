@@ -60,6 +60,8 @@ interface InvocationRow {
   readonly http_status: number | null
   readonly elapsed_ms: number
   readonly created_at: string
+  readonly input_payload: string | null
+  readonly output_payload: string | null
 }
 
 function mapRun(row: RunRow): RunRecord {
@@ -109,7 +111,45 @@ function mapInvocation(row: InvocationRow): ToolInvocationRecord {
     httpStatus: row.http_status === null ? undefined : Number(row.http_status),
     elapsedMs: Number(row.elapsed_ms),
     createdAt: row.created_at,
+    inputPayload: parseInputPayload(row.input_payload),
+    outputPayload: parseOutputPayload(row.output_payload),
   }
+}
+
+/**
+ * `TEXT` 列里的 JSON 反序列化：坏 JSON、空串、`NULL` 一律降级为 `undefined`。
+ *
+ * 审计读取不能因为一行脏数据就整页 500——写入路径由我们控制，但库可能被手工改过或老版本写过。
+ */
+function parseJsonColumn(raw: string | null): unknown {
+  if (raw === null || raw === '') return undefined
+  try {
+    return JSON.parse(raw) as unknown
+  } catch {
+    return undefined
+  }
+}
+
+/** 载荷的形状校验：`{ value, truncated? }` 对不上就当没有，别把半截数据喂给调用方。 */
+function parseInputPayload(raw: string | null): ToolInvocationRecord['inputPayload'] {
+  const parsed = parseJsonColumn(raw)
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined
+  if (!('value' in parsed)) return undefined
+
+  const candidate = parsed as { value: unknown; truncated?: unknown }
+  // 老行没有 `truncated`：按未截断处理，而不是丢掉整条载荷。
+  return { value: candidate.value, truncated: candidate.truncated === true }
+}
+
+/** 输出载荷多一层 `mode` 校验：`{ mode, value, truncated? }` 对不上就当没有。 */
+function parseOutputPayload(raw: string | null): ToolInvocationRecord['outputPayload'] {
+  const parsed = parseJsonColumn(raw)
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined
+
+  const candidate = parsed as { mode?: unknown; value?: unknown; truncated?: unknown }
+  if (candidate.mode !== 'summary' && candidate.mode !== 'full') return undefined
+  if (!('value' in candidate)) return undefined
+  return { mode: candidate.mode, value: candidate.value, truncated: candidate.truncated === true }
 }
 
 function invocationWhere(runId: string, filter: Pick<InvocationFilter, 'tool' | 'ok'>): { where: string; params: Array<string | number> } {
@@ -286,6 +326,8 @@ export class SqliteRunStore implements RunStore {
         http_status INTEGER,
         elapsed_ms INTEGER NOT NULL,
         created_at TEXT NOT NULL,
+        input_payload TEXT,
+        output_payload TEXT,
         FOREIGN KEY (run_id) REFERENCES runs(id) ON DELETE CASCADE
       );
 
@@ -335,6 +377,9 @@ export class SqliteRunStore implements RunStore {
       ['purpose', 'TEXT'],
       ['capset', 'TEXT'],
       ['capset_version', 'TEXT'],
+      // 审计载荷：TEXT 存 JSON。老库补列时历史行为 NULL，读回即 undefined。
+      ['input_payload', 'TEXT'],
+      ['output_payload', 'TEXT'],
     ]
     for (const [name, type] of additions) {
       if (!columns.has(name)) this.#db.exec(`ALTER TABLE tool_invocations ADD COLUMN ${name} ${type}`)
@@ -485,8 +530,8 @@ export class SqliteRunStore implements RunStore {
     this.#write('appendToolInvocation', () => {
       this.#db
         .prepare(
-          `INSERT INTO tool_invocations (id, run_id, task_id, step_index, purpose, capset, capset_version, tool, args_hash, ok, code, actor_id, actor_name, risk_level, reason, http_status, elapsed_ms, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          `INSERT INTO tool_invocations (id, run_id, task_id, step_index, purpose, capset, capset_version, tool, args_hash, ok, code, actor_id, actor_name, risk_level, reason, http_status, elapsed_ms, created_at, input_payload, output_payload)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           record.id,
@@ -506,7 +551,9 @@ export class SqliteRunStore implements RunStore {
           record.reason ?? null,
           record.httpStatus ?? null,
           record.elapsedMs,
-          record.createdAt
+          record.createdAt,
+          record.inputPayload === undefined ? null : JSON.stringify(record.inputPayload),
+          record.outputPayload === undefined ? null : JSON.stringify(record.outputPayload)
         )
     })
   }

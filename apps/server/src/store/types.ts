@@ -50,6 +50,15 @@ export interface ToolInvocationRecord {
   readonly httpStatus?: number
   readonly elapsedMs: number
   readonly createdAt: string
+  /**
+   * `audit.logInput: true` 时落下的**脱敏后**入参；缺省为 `undefined`（该工具不记入参，或该行是老数据）。
+   *
+   * 存储层是 TEXT 列（JSON 文本），读回时坏 JSON / 空串一律降级为 `undefined`：一行脏数据不该让整页 500。
+   * `truncated` 缺失（老行）按 `false` 处理。
+   */
+  readonly inputPayload?: { readonly value: unknown; readonly truncated: boolean }
+  /** `audit.logOutput !== false` 时落下的输出：`summary` 给 `{ keys, bytes }`，`full` 给脱敏值。 */
+  readonly outputPayload?: { readonly mode: 'summary' | 'full'; readonly value: unknown; readonly truncated: boolean }
 }
 
 export interface RunFilter {

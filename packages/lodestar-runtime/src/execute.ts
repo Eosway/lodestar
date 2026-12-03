@@ -4,6 +4,7 @@ import { isWriteKind, type ErrorCode, type Granularity, type TaskStatus } from '
 
 import { hashInput, type AuditSink } from './audit.js'
 import { applyExtract, applyMapping, type MappingContext } from './mapping.js'
+import { redact, summarizeOutput } from './redact.js'
 import type { RegisteredTool, ToolRegistry } from './registry.js'
 import type { Transport, TransportRequest, TransportResponse } from './transport.js'
 
@@ -88,6 +89,52 @@ function safeAssertion(data: unknown, assertion: Parameters<typeof evaluateAsser
   }
 }
 
+interface InputSample {
+  readonly input?: { readonly value: unknown; readonly truncated: boolean }
+  readonly redactFailed: boolean
+}
+
+/**
+ * 入参采样：只按 manifest 的 `audit.logInput` 决定，采的是模型给出的 `call.args`
+ * （与 `inputHash` 同一对象，哈希与载荷永远对得上）。
+ *
+ * 脱敏自己就是「可能抛错」的一步（敌意 `toJSON`、`BigInt`），所以这里兜住：
+ * 失败退化成「只落哈希」，由调用方把 `redact_failed` 追加进 `reason`。
+ */
+function sampleInput(tool: RegisteredTool | undefined, args: unknown): InputSample {
+  if (tool?.manifest.audit?.logInput !== true) return { redactFailed: false }
+  try {
+    const redacted = redact(args)
+    return { input: { value: redacted.value, truncated: redacted.truncated }, redactFailed: false }
+  } catch {
+    return { redactFailed: true }
+  }
+}
+
+interface OutputSample {
+  readonly output?: { readonly mode: 'summary' | 'full'; readonly value: unknown; readonly truncated: boolean }
+  readonly redactFailed: boolean
+}
+
+/** 输出采样：`false`/缺省不落、`'summary'` 只落键与字节、`true` 落脱敏值。成功与失败路径共用。 */
+function sampleOutput(tool: RegisteredTool | undefined, data: unknown): OutputSample {
+  const mode = tool?.manifest.audit?.logOutput
+  if (mode === undefined || mode === false) return { redactFailed: false }
+  if (mode === 'summary') return { output: { mode: 'summary', value: summarizeOutput(data), truncated: false }, redactFailed: false }
+  try {
+    const redacted = redact(data)
+    return { output: { mode: 'full', value: redacted.value, truncated: redacted.truncated }, redactFailed: false }
+  } catch {
+    return { redactFailed: true }
+  }
+}
+
+/** 脱敏失败只追加到 `reason`：审计不能因为这个失败而缺失，也不为此新造 ErrorCode。 */
+function withRedactFlag(reason: string | undefined, failed: boolean): string | undefined {
+  if (!failed) return reason
+  return reason === undefined ? 'redact_failed' : `${reason}:redact_failed`
+}
+
 function buildRequest(
   binding: Binding,
   mapping: MappingContext,
@@ -117,10 +164,15 @@ async function recordFailure(
   code: ErrorCode,
   reason: string,
   details?: Record<string, unknown>,
-  httpStatus?: number
+  httpStatus?: number,
+  responseData?: unknown
 ): Promise<ToolRunResult> {
   const elapsedMs = (ctx.now ?? Date.now)() - started
   const auditId = nextAuditId()
+  const input = sampleInput(tool, call.args)
+  // 失败也要留下「后端回了什么」：4xx/5xx、成功断言不成立时最需要的正是这段。
+  // 传输层没有 response（超时、连接失败）时 `responseData` 是 undefined，就不落。
+  const output = responseData === undefined ? { redactFailed: false } : sampleOutput(tool, responseData)
 
   await ctx.audit.write({
     id: auditId,
@@ -132,13 +184,15 @@ async function recordFailure(
     riskLevel: tool?.manifest.riskLevel ?? 'R0',
     ok: false,
     code,
-    reason,
+    reason: withRedactFlag(reason, input.redactFailed || output.redactFailed),
     details,
     httpStatus,
     inputHash: hashInput(call.args),
     elapsedMs,
     stepIndex,
     purpose: DEFAULT_STEP_PURPOSE,
+    ...(input.input === undefined ? {} : { input: input.input }),
+    ...(output.output === undefined ? {} : { output: output.output }),
     capset: tool?.provenance?.capset,
     capsetVersion: tool?.provenance?.version,
   })
@@ -255,8 +309,9 @@ export async function runTool(ctx: RuntimeContext, call: ToolCall): Promise<Tool
     code: ErrorCode,
     reason: string,
     details?: Record<string, unknown>,
-    httpStatus?: number
-  ): Promise<ToolRunResult> => recordFailure(ctx, call, started, stepIndex, tool, code, reason, details, httpStatus)
+    httpStatus?: number,
+    responseData?: unknown
+  ): Promise<ToolRunResult> => recordFailure(ctx, call, started, stepIndex, tool, code, reason, details, httpStatus, responseData)
 
   if (stepIndex > 0 && ctx.maxToolCalls !== undefined && stepIndex > ctx.maxToolCalls) {
     return fail(undefined, 'STEP_LIMIT', 'TOOL_CALL_LIMIT_EXCEEDED', { max: ctx.maxToolCalls, stepIndex })
@@ -337,29 +392,41 @@ export async function runTool(ctx: RuntimeContext, call: ToolCall): Promise<Tool
 
   if (response.status < 200 || response.status >= 300) {
     const code = httpErrorCode(response.status)
-    return fail(tool, code, `HTTP_STATUS_${response.status}`, { status: response.status }, response.status)
+    return fail(tool, code, `HTTP_STATUS_${response.status}`, { status: response.status }, response.status, response.data)
   }
 
   let data: unknown
+  // 审计采样点：成功判定之后、extract 之前的原始响应体（不含响应头）。
+  let rawOutput: unknown
   try {
     const successWhen = tool.binding.request.successWhen
     if (successWhen && !safeAssertion(response.data, successWhen)) {
-      return fail(tool, 'PRECONDITION_FAILED', 'SUCCESS_ASSERTION_FAILED', undefined, response.status)
+      return fail(tool, 'PRECONDITION_FAILED', 'SUCCESS_ASSERTION_FAILED', undefined, response.status, response.data)
     }
 
+    rawOutput = response.data
     data = applyExtract(tool.binding.request.extract, response.data)
 
     const verification = await verify(ctx, tool, mapping, stepIndex)
     if (!verification.ok) {
-      return fail(tool, verification.code ?? 'PRECONDITION_FAILED', verification.reason ?? 'VERIFY_FAILED', verification.details, response.status)
+      return fail(
+        tool,
+        verification.code ?? 'PRECONDITION_FAILED',
+        verification.reason ?? 'VERIFY_FAILED',
+        verification.details,
+        response.status,
+        response.data
+      )
     }
   } catch (error) {
     // 出站已经发生，必须留下失败审计，不能把异常直接抛给上层。
-    return fail(tool, 'INTERNAL', 'RESPONSE_PROCESSING_FAILED', { message: errorMessage(error) }, response.status)
+    return fail(tool, 'INTERNAL', 'RESPONSE_PROCESSING_FAILED', { message: errorMessage(error) }, response.status, response.data)
   }
 
   const elapsedMs = clock() - started
   const auditId = nextAuditId()
+  const input = sampleInput(tool, call.args)
+  const output = sampleOutput(tool, rawOutput)
 
   await ctx.audit.write({
     id: auditId,
@@ -370,11 +437,14 @@ export async function runTool(ctx: RuntimeContext, call: ToolCall): Promise<Tool
     tool: tool.manifest.name,
     riskLevel: tool.manifest.riskLevel,
     ok: true,
+    reason: withRedactFlag(undefined, input.redactFailed || output.redactFailed),
     httpStatus: response.status,
     inputHash: hashInput(call.args),
     elapsedMs,
     stepIndex,
     purpose: DEFAULT_STEP_PURPOSE,
+    ...(input.input === undefined ? {} : { input: input.input }),
+    ...(output.output === undefined ? {} : { output: output.output }),
     capset: tool.provenance?.capset,
     capsetVersion: tool.provenance?.version,
   })

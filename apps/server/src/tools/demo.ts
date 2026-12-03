@@ -26,7 +26,7 @@ export const demoTool = {
     outputSchema: { type: 'object' },
     timeoutMs: 10000,
     retry: { maxAttempts: 0 },
-    audit: { level: 'basic' },
+    audit: {},
   } as unknown as ToolManifest,
   binding: {
     tool: 'alarm.query',

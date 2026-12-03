@@ -1,4 +1,4 @@
-import type { AuditLevel, ConfirmationStrategy, ExecutionPlane, Granularity, Reversibility, RiskLevel, ToolKind } from '@eosway/lodestar-spec'
+import type { ConfirmationStrategy, ExecutionPlane, Granularity, Reversibility, RiskLevel, ToolKind } from '@eosway/lodestar-spec'
 
 /** 工具语义：给模型看的能力说明。 */
 export interface ToolSemantics {
@@ -37,9 +37,14 @@ export interface RetryPolicy {
   readonly retryableCodes?: readonly string[]
 }
 
+/**
+ * 审计策略：只表达「记到什么粒度」，不表达「要不要记」——审计不可关闭。
+ * 缺省（两个字段都省略）等价于 `logInput: false` / `logOutput: false`，即只落哈希与元数据。
+ */
 export interface AuditPolicy {
-  readonly level: AuditLevel
+  /** 为 `true` 时追加脱敏后的入参（不是原文）；入参哈希始终照落。 */
   readonly logInput?: boolean
+  /** `'summary'` 落输出的键列表与字节数，`true` 落脱敏后的输出。 */
   readonly logOutput?: false | 'summary' | true
 }
 
@@ -72,7 +77,7 @@ export interface ReadTool extends ToolBase {
 }
 
 /**
- * 写形态：C1 在类型层面被排除，且必须声明幂等与 full 审计。
+ * 写形态：C1 在类型层面被排除，且必须声明幂等与全量审计（入参与输出都要落）。
  *
  * 风险等级与确认策略的联动（R2 起必须确认）由启动期 Schema 校验保证。
  */
@@ -80,7 +85,7 @@ export interface WriteTool extends ToolBase {
   readonly kind: Extract<ToolKind, 'business.command' | 'device.command' | 'external.notify'>
   readonly granularity: Exclude<Granularity, 'C1'>
   readonly idempotency: IdempotencyPolicy & { readonly required: true }
-  readonly audit: AuditPolicy & { readonly level: 'full' }
+  readonly audit: AuditPolicy & { readonly logInput: true; readonly logOutput: true }
 }
 
 export type ToolManifest = ReadTool | WriteTool

@@ -283,3 +283,48 @@ describe.each(implementations)('%s 的 prune 契约', (_name, make) => {
     }
   })
 })
+
+describe.each(implementations)('%s 的审计载荷契约', (_name, make) => {
+  it('入参与输出载荷往返后形状一致，未声明的载荷保持 undefined', async () => {
+    const { store, close } = await make()
+    try {
+      await store.create({ ...base, status: 'Completed' })
+
+      const inputPayload = { value: { payload: { account: 'alice', access_token: '***' } }, truncated: false }
+      const outputPayload = { mode: 'summary' as const, value: { keys: ['code', 'data'], bytes: 42 }, truncated: false }
+
+      await store.appendToolInvocation({
+        id: 'audit-with',
+        runId: 'run-1',
+        stepIndex: 1,
+        tool: 'alarm.query',
+        argsHash: 'abcd',
+        ok: true,
+        elapsedMs: 1,
+        createdAt: base.createdAt,
+        inputPayload,
+        outputPayload,
+      })
+      await store.appendToolInvocation({
+        id: 'audit-without',
+        runId: 'run-1',
+        stepIndex: 2,
+        tool: 'alarm.query',
+        argsHash: 'ef01',
+        ok: true,
+        elapsedMs: 1,
+        createdAt: '2026-11-30T00:00:02.000Z',
+      })
+
+      const rows = await store.toolInvocations('run-1')
+      expect(rows.map((row) => row.inputPayload)).toEqual([inputPayload, undefined])
+      expect(rows.map((row) => row.outputPayload)).toEqual([outputPayload, undefined])
+
+      const page = await store.invocationsPage('run-1')
+      expect(page.items.map((row) => row.inputPayload)).toEqual([inputPayload, undefined])
+      expect(page.total).toBe(2)
+    } finally {
+      close()
+    }
+  })
+})

@@ -1,0 +1,174 @@
+/** 脱敏后的占位符：命中敏感键时整值替换，不看原值类型。 */
+const MASK = '***'
+
+/** 序列化后的体积上限（字节）；超过即截断并标记。 */
+export const REDACT_MAX_BYTES = 8192
+
+/**
+ * 敏感词表：键名**切词后逐词等值**比对（不做裸子串匹配）。
+ *
+ * 为什么不再用子串：`sign` 会命中 `designId`、`assignee`、`signalName`，把真实业务字段
+ * 打成 `***`——那是静默丢审计信息，比漏盖更糟。
+ */
+const SENSITIVE_WORDS = new Set([
+  'token',
+  'tokens',
+  'password',
+  'passwd',
+  'pwd',
+  'pass',
+  'passphrase',
+  'secret',
+  'secrets',
+  'authorization',
+  'auth',
+  'cookie',
+  'session',
+  'apikey',
+  'credential',
+  'credentials',
+  'privatekey',
+  'ticket',
+  'sign',
+  'signature',
+])
+
+/**
+ * 相邻词组合：`x-api-key` 切成 `x`+`api`+`key`、`privateKey` 切成 `private`+`key`，
+ * 单看任一词都不在词表里，必须按「相邻两词」命中。
+ */
+const SENSITIVE_PAIRS: ReadonlyArray<readonly [string, string]> = [
+  ['api', 'key'],
+  ['private', 'key'],
+]
+
+/** 手机号：保留前 3 后 4。 */
+const PHONE_PATTERN = /(?<!\d)1[3-9]\d{9}(?!\d)/g
+
+/** 身份证：18 位，保留前 6 后 2。 */
+const ID_CARD_PATTERN = /(?<!\d)\d{17}[\dXx](?![\dXx])/g
+
+/** `Bearer <token>`：整段换成 `Bearer ***`。 */
+const BEARER_PATTERN = /(Bearer)\s+[A-Za-z0-9\-._~+/]+=*/gi
+
+const TRUNCATED_SUFFIX = '…（截断）'
+
+export interface RedactResult {
+  /** 脱敏后的值；触发截断时是一个以 `…（截断）` 结尾的 JSON 字符串。 */
+  readonly value: unknown
+  readonly truncated: boolean
+}
+
+/**
+ * 键名切词：先按 `_`/`-`/`.`/空白切段，再按 camelCase 边界切词，最后统一小写。
+ *
+ * `designId` → `design` + `id`；`x-api-key` → `x` + `api` + `key`；`APIKey` → `api` + `key`。
+ */
+function splitKey(key: string): string[] {
+  return key
+    .split(/[_\-.\s]+/)
+    .flatMap((segment) => segment.split(/(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])/))
+    .filter((word) => word.length > 0)
+    .map((word) => word.toLowerCase())
+}
+
+function isSensitiveKey(key: string): boolean {
+  const words = splitKey(key)
+  if (words.some((word) => SENSITIVE_WORDS.has(word))) return true
+
+  return words.some((word, index) => {
+    const pair = SENSITIVE_PAIRS.find(([first]) => first === word)
+    return pair !== undefined && words[index + 1] === pair[1]
+  })
+}
+
+/**
+ * 值级打码：手机号、身份证、`Bearer <token>`。
+ *
+ * **故意不盖**邮箱、银行卡、16–19 位长数字：设备编号/资产编码这类纯数字长 ID 会被一刀切打掉，
+ * 丢的信息比盖住的多。要盖这些得靠字段级标注，不是靠通用正则猜。
+ */
+function maskText(text: string): string {
+  return text
+    .replace(PHONE_PATTERN, (match) => `${match.slice(0, 3)}****${match.slice(7)}`)
+    .replace(ID_CARD_PATTERN, (match) => `${match.slice(0, 6)}********${match.slice(16)}`)
+    .replace(BEARER_PATTERN, (_match, scheme: string) => `${scheme} ***`)
+}
+
+/**
+ * 递归脱敏：敏感键整值替换、字符串里的手机号/身份证打码。
+ *
+ * 只处理 JSON 能表达的结构；`Date`、函数、`undefined` 等原样保留（交给序列化定夺）。
+ * 环引用打印成 `[循环引用]`，避免无限递归。
+ */
+function walk(value: unknown, seen: WeakSet<object>): unknown {
+  if (typeof value === 'string') return maskText(value)
+  if (value === null || typeof value !== 'object') return value
+  if (value instanceof Date) return value
+
+  if (seen.has(value)) return '[循环引用]'
+  seen.add(value)
+
+  if (Array.isArray(value)) return value.map((item) => walk(item, seen))
+
+  const result: Record<string, unknown> = {}
+  for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+    result[key] = isSensitiveKey(key) ? MASK : walk(item, seen)
+  }
+  return result
+}
+
+function byteLength(text: string): number {
+  return Buffer.byteLength(text, 'utf8')
+}
+
+/**
+ * 按字节截断：逐字符累加，保证不把多字节字符切一半。
+ *
+ * 预算里预留 `…（截断）` 的长度，截断后的字符串整体不超过 `REDACT_MAX_BYTES`。
+ */
+function truncateToBytes(text: string, maxBytes: number): string {
+  const budget = maxBytes - byteLength(TRUNCATED_SUFFIX)
+  if (budget <= 0) return TRUNCATED_SUFFIX
+
+  let bytes = 0
+  let end = 0
+  for (const char of text) {
+    const size = byteLength(char)
+    if (bytes + size > budget) break
+    bytes += size
+    end += char.length
+  }
+  return text.slice(0, end) + TRUNCATED_SUFFIX
+}
+
+/**
+ * 审计载荷脱敏。
+ *
+ * 纯函数、无 I/O；正常输入不抛错。唯一会抛的路径是 `JSON.stringify`——若入参里带着会抛异常的
+ * `toJSON`（或 `BigInt`），序列化本身就会失败。**调用方必须自己 try/catch**：审计不能因为
+ * 脱敏失败而缺失（见 `execute.ts` 的 `redact_failed` 退化）。
+ */
+export function redact(value: unknown): RedactResult {
+  const redacted = walk(value, new WeakSet())
+
+  const text = JSON.stringify(redacted)
+  const serialized = text === undefined ? 'null' : text
+  if (byteLength(serialized) <= REDACT_MAX_BYTES) return { value: redacted, truncated: false }
+
+  return { value: truncateToBytes(serialized, REDACT_MAX_BYTES), truncated: true }
+}
+
+/**
+ * `logOutput: 'summary'` 的载荷：只给顶层键名与字节数，不保留任何值。
+ *
+ * 数组与非对象给空键列表——`Object.keys([])` 会是 `['0','1',…]`，那是下标不是业务字段。
+ */
+export function summarizeOutput(value: unknown): { keys: string[]; bytes: number } {
+  const text = JSON.stringify(value)
+  const bytes = text === undefined ? 0 : byteLength(text)
+  const keys =
+    value !== null && typeof value === 'object' && !Array.isArray(value) && !(value instanceof Date) ? Object.keys(value as Record<string, unknown>) : []
+
+  return { keys, bytes }
+}

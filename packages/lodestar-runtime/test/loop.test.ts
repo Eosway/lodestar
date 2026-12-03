@@ -22,7 +22,7 @@ const queryManifest = {
   outputSchema: { type: 'object' },
   timeoutMs: 10000,
   retry: { maxAttempts: 0 },
-  audit: { level: 'basic' },
+  audit: {},
 } as unknown as ToolManifest
 
 const closeManifest = {
@@ -36,7 +36,7 @@ const closeManifest = {
   permissions: ['alarm:read', 'alarm:close'],
   idempotency: { required: true },
   confirmation: { required: true },
-  audit: { level: 'full' },
+  audit: { logInput: true, logOutput: true },
 } as unknown as ToolManifest
 
 const queryBinding: Binding = {

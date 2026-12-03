@@ -68,7 +68,10 @@
         "properties": {
           "$schema": { "type": "string", "description": "编辑器校验用，运行期忽略" },
           "idempotency": { "required": ["required"], "properties": { "required": { "const": true } } },
-          "audit": { "required": ["level"], "properties": { "level": { "const": "full" } } }
+          "audit": {
+            "required": ["logInput", "logOutput"],
+            "properties": { "logInput": { "const": true }, "logOutput": { "const": true } }
+          }
         }
       }
     },
@@ -178,10 +181,8 @@
     "audit": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["level"],
       "properties": {
         "$schema": { "type": "string", "description": "编辑器校验用，运行期忽略" },
-        "level": { "enum": ["none", "basic", "full"] },
         "logInput": { "type": "boolean" },
         "logOutput": { "enum": [false, "summary", true] }
       }

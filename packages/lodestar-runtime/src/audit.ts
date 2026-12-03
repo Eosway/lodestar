@@ -18,6 +18,20 @@ export interface AuditEvent {
   readonly elapsedMs: number
   /** 本次 run 内的调用序号，从 1 开始；0 表示未提供计数器。 */
   readonly stepIndex: number
+  /**
+   * `logInput: true` 时落**脱敏后**的工具入参；`false` / 缺省时不存在。
+   *
+   * 采的是模型给出的入参（与 `inputHash` 同一对象），不是 compose 之后的出站请求。
+   * `truncated` 表示 `value` 已因超过 `REDACT_MAX_BYTES` 退化成字符串，消费方不必靠后缀猜。
+   */
+  readonly input?: { readonly value: unknown; readonly truncated: boolean }
+  /**
+   * `logOutput !== false` 时落输出：`summary` 只给顶层键与字节数，`full` 给脱敏后的值。
+   *
+   * 采的是成功判定之后、`extract` 之前的原始响应体，不含响应头；失败路径（4xx/5xx、
+   * 成功断言不成立）同样采——审计里最需要看的就是那时后端回了什么。
+   */
+  readonly output?: { readonly mode: 'summary' | 'full'; readonly value: unknown; readonly truncated: boolean }
   /** 步骤目的；第一阶段固定为 unknown。 */
   readonly purpose?: string
   /** 工具来源能力集与版本，仅组合加载时存在。 */
