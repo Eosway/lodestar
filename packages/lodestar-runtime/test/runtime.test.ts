@@ -643,4 +643,25 @@ describe('runTool 的审计载荷采样', () => {
     // 输出侧同一套规则：响应体本身不大，没被截断
     expect(event.output?.truncated).toBe(false)
   })
+
+  it('被步数闸门拦下的调用也落脱敏入参：看得到它原本想传什么', async () => {
+    const audit = new MemoryAuditSink()
+    let step = 0
+    const ctx: RuntimeContext = {
+      ...samplerContext(audit, { logInput: true }, sampleTransport([])),
+      steps: { next: () => (step += 1) },
+      maxToolCalls: 0,
+    }
+
+    const result = await runTool(ctx, { tool: 'alarm.sample', args: { apiKey: 'sk-live-gated', payload: { alarmId: 'A001' } } })
+
+    expect(result).toEqual(expect.objectContaining({ ok: false, code: 'STEP_LIMIT', reason: 'TOOL_CALL_LIMIT_EXCEEDED' }))
+    const [event] = audit.all()
+    expect(event.code).toBe('STEP_LIMIT')
+    expect(event.input).toEqual({ value: { apiKey: '***', payload: { alarmId: 'A001' } }, truncated: false })
+    expect(JSON.stringify(event)).not.toContain('sk-live-gated')
+    // 闸门挡下的调用没走到授权与组合，riskLevel 与 capset 归属保持缺省
+    expect(event.riskLevel).toBe('R0')
+    expect(event.capset).toBeUndefined()
+  })
 })

@@ -1,5 +1,5 @@
 import type { AgentEvent } from '@earendil-works/pi-agent-core'
-import { SSE_PROTOCOL_VERSION, type SseEnvelope, type SseEventType } from '@eosway/lodestar-spec'
+import { ERROR_CODES, SSE_PROTOCOL_VERSION, type ErrorCode, type SseEnvelope, type SseEventType } from '@eosway/lodestar-spec'
 
 import { hashInput } from '../audit.js'
 import type { ToolRegistry } from '../registry.js'
@@ -12,6 +12,11 @@ export interface TranslateOptions {
   readonly now?: () => Date
 }
 
+const KNOWN_CODES: ReadonlySet<string> = new Set(ERROR_CODES)
+
+/** `tool.end.reason` 只用于在事件流里定位问题，不需要还原成完整审计文本。 */
+const MAX_REASON_LENGTH = 200
+
 interface TextBlock {
   readonly type: 'text'
   readonly text: string
@@ -19,6 +24,37 @@ interface TextBlock {
 
 function isTextBlock(value: unknown): value is TextBlock {
   return typeof value === 'object' && value !== null && (value as { type?: string }).type === 'text' && typeof (value as { text?: unknown }).text === 'string'
+}
+
+function firstText(result: unknown): string | undefined {
+  const content = (result as { content?: unknown } | null | undefined)?.content
+  if (!Array.isArray(content)) return undefined
+  return content.filter(isTextBlock)[0]?.text
+}
+
+/**
+ * 从工具错误里取出「错误码 + 短原因」。
+ *
+ * 适配器把 `!ok` 的工具结果抛成 `Error` 交给 pi，pi 的 `tool_execution_end` 只带回
+ * 拼好的 `CODE: reason — details` 文本，可判别信息只剩这一段。所以这里按
+ * `ERROR_CODES` 校验首个 `: ` 之前的内容：只有真正登记过的码才算数，模型正文里
+ * 出现冒号不会被误判成错误码。
+ */
+export function toolFailureDetail(result: unknown): { code: ErrorCode; reason: string } | undefined {
+  const text = firstText(result)
+  if (text === undefined) return undefined
+
+  const separator = text.indexOf(': ')
+  if (separator <= 0) return undefined
+
+  const code = text.slice(0, separator)
+  if (!KNOWN_CODES.has(code)) return undefined
+
+  const reason = text
+    .slice(separator + 2)
+    .split(' — ')[0]!
+    .trim()
+  return { code: code as ErrorCode, reason: reason.length > MAX_REASON_LENGTH ? `${reason.slice(0, MAX_REASON_LENGTH)}…` : reason }
 }
 
 /** 只取 assistant 消息里的文本块；用户消息与工具结果返回 undefined。 */
@@ -91,15 +127,20 @@ export class EventTranslator {
         ]
       }
 
-      case 'tool_execution_end':
+      case 'tool_execution_end': {
+        const ok = !event.isError
+        // 失败时补 `code`/`reason`，让人不必回查审计表就能在事件流里定位问题；成功事件保持瘦。
+        const failure = ok ? undefined : toolFailureDetail(event.result)
         return [
           this.emit('tool.end', {
             toolCallId: event.toolCallId,
             toolName: event.toolName,
-            ok: !event.isError,
+            ok,
             elapsedMs: event.durationMs,
+            ...(failure === undefined ? {} : failure),
           }),
         ]
+      }
 
       default:
         return []

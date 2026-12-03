@@ -82,6 +82,19 @@ describe('LodestarClient', () => {
     expect(String(fetchMock.mock.calls[2][0])).toContain('/runs?status=Completed&limit=10')
   })
 
+  it('cancelRun 恒发 JSON 空对象：声明了 content-type 却没 body 会被服务端判成非法 JSON', async () => {
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => json({}, 202))
+
+    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock as unknown as typeof fetch })
+    await client.cancelRun('run-1')
+
+    const init = fetchMock.mock.calls[0]?.[1]
+    expect(String(fetchMock.mock.calls[0]?.[0])).toBe('https://example.test/runs/run-1/cancel')
+    expect(init?.method).toBe('POST')
+    expect(init?.body).toBe('{}')
+    expect(headersOf(init).get('content-type')).toBe('application/json')
+  })
+
   it('把 HTTP 404 映射为 LodestarError', async () => {
     const client = createLodestarClient({
       baseUrl: 'https://example.test',

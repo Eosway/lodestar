@@ -94,6 +94,40 @@ describe('EventTranslator', () => {
     expect(translator.translate(toolEndFail)[0].payload).toMatchObject({ ok: false, elapsedMs: 30 })
   })
 
+  it('tool.end 失败时补 code 与 reason，成功时不带', () => {
+    const translator = new EventTranslator({ runId: 'run-1', now: fixedNow })
+    const failed = translator.translate(
+      asEvent({
+        type: 'tool_execution_end',
+        toolCallId: 'call-1',
+        toolName: 'alarm.query',
+        isError: true,
+        durationMs: 30,
+        result: { content: [{ type: 'text', text: "OUTPUT_INVALID: UPSTREAM_ENVELOPE_MISSING — must have required property 'code'" }], details: {} },
+      })
+    )[0]
+
+    expect(failed.payload).toMatchObject({ ok: false, code: 'OUTPUT_INVALID', reason: 'UPSTREAM_ENVELOPE_MISSING' })
+    expect(translator.translate(toolEndOk)[0].payload).not.toHaveProperty('code')
+    expect(translator.translate(toolEndOk)[0].payload).not.toHaveProperty('reason')
+  })
+
+  it('message 开头不是已登记的码时不伪造错误码', () => {
+    const translator = new EventTranslator({ runId: 'run-1', now: fixedNow })
+    const failed = translator.translate(
+      asEvent({
+        type: 'tool_execution_end',
+        toolCallId: 'call-1',
+        toolName: 'alarm.query',
+        isError: true,
+        result: { content: [{ type: 'text', text: '额度不足: 请充值后再试' }] },
+      })
+    )[0]
+
+    expect(failed.payload).toMatchObject({ ok: false })
+    expect(failed.payload).not.toHaveProperty('code')
+  })
+
   it('未登记的工具不伪造 kind', () => {
     const translator = new EventTranslator({ runId: 'run-1', registry, now: fixedNow })
     const [envelope] = translator.translate(asEvent({ type: 'tool_execution_start', toolName: 'unknown.tool', args: {} }))

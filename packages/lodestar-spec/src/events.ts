@@ -52,6 +52,10 @@ export interface ToolEndPayload {
   toolName: string
   ok: boolean
   elapsedMs?: number
+  /** 仅失败时出现：失败码，省掉回查审计表那一步。 */
+  code?: ErrorCode
+  /** 仅失败时出现：短原因，与审计记录里的 `reason` 同源。 */
+  reason?: string
   resultSummary?: string
 }
 

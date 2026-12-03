@@ -12,6 +12,46 @@ export function resolveRunStatus(attempted: number, succeeded: number): 'complet
   return attempted > 0 && succeeded === 0 ? 'failed' : 'completed'
 }
 
+/** `run.end` 的终态；`error` 有值时要先发一条 `error` 事件再发 `run.end`。 */
+export interface TerminalOutcome {
+  readonly status: 'completed' | 'failed' | 'cancelled'
+  readonly error?: { readonly code: 'TIMEOUT' | 'INTERNAL'; readonly message: string }
+}
+
+export interface TerminalInput {
+  readonly aborted: boolean
+  readonly reason?: unknown
+  readonly attempted: number
+  readonly succeeded: number
+  /** `agent.prompt()` 抛出来的错误；正常 resolve 时为 undefined。 */
+  readonly error?: unknown
+}
+
+function abortMessage(reason: unknown): string {
+  return typeof reason === 'string' && reason.length > 0 ? `运行被中止：${reason}` : '运行被中止'
+}
+
+/**
+ * 决定一个 run 的终态：**中止原因优先于调用统计**（decision 31）。
+ *
+ * `agent.abort()` 之后 `agent.prompt()` 是正常 resolve 的，只看调用统计会把取消与
+ * 超时都记成 `completed`——一个说成功的即时视图比没有视图更糟。正常路径与异常路径
+ * 共用这一个判断，避免两条路径再次分叉。
+ */
+export function resolveTerminalOutcome(input: TerminalInput): TerminalOutcome {
+  if (input.aborted) {
+    if (input.reason === 'cancelled') return { status: 'cancelled' }
+    if (input.reason === 'timeout') return { status: 'failed', error: { code: 'TIMEOUT', message: '运行超时，已终止' } }
+    return { status: 'failed', error: { code: 'INTERNAL', message: abortMessage(input.reason) } }
+  }
+
+  if (input.error !== undefined) {
+    return { status: 'failed', error: { code: 'INTERNAL', message: input.error instanceof Error ? input.error.message : String(input.error) } }
+  }
+
+  return { status: resolveRunStatus(input.attempted, input.succeeded) }
+}
+
 export interface AgentRunnerOptions {
   readonly registry: ToolRegistry
   readonly createTransport: (identity: RequestIdentity) => Transport
@@ -76,20 +116,20 @@ export function createAgentRunner(options: AgentRunnerOptions): (runId: string, 
 
     emit(translator.emit('run.start', { conversationId: runId, actor: { id: identity.actor.id, name: identity.actor.name } }))
 
+    // 终态只在收口处算一次：正常 resolve 与抛错走同一条路径，免得两处各写一遍再分叉。
+    const emitTerminal = (error?: unknown): void => {
+      const outcome = resolveTerminalOutcome({ aborted: signal.aborted, reason: signal.reason, attempted, succeeded, error })
+      if (outcome.error !== undefined) {
+        emit(translator.emit('error', { code: outcome.error.code, message: outcome.error.message, retryable: false }))
+      }
+      emit(translator.emit('run.end', { status: outcome.status }))
+    }
+
     try {
       await agent.prompt(input)
-      emit(translator.emit('run.end', { status: resolveRunStatus(attempted, succeeded) }))
+      emitTerminal()
     } catch (error) {
-      const reason = signal.reason as unknown
-      if (reason === 'cancelled') {
-        emit(translator.emit('run.end', { status: 'cancelled' }))
-      } else if (reason === 'timeout') {
-        emit(translator.emit('error', { code: 'TIMEOUT', message: '运行超时，已终止', retryable: false }))
-        emit(translator.emit('run.end', { status: 'failed' }))
-      } else {
-        emit(translator.emit('error', { code: 'INTERNAL', message: error instanceof Error ? error.message : String(error), retryable: false }))
-        emit(translator.emit('run.end', { status: 'failed' }))
-      }
+      emitTerminal(error)
     } finally {
       signal.removeEventListener('abort', onAbort)
     }

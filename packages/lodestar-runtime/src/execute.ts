@@ -112,6 +112,9 @@ interface InputSample {
  * 入参采样：只按 manifest 的 `audit.logInput` 决定，采的是模型给出的 `call.args`
  * （与 `inputHash` 同一对象，哈希与载荷永远对得上）。
  *
+ * 硬闸门（步数上限）在解析工具之前就返回了，所以那条路径用一个「只供采样」的
+ * 工具句柄调这里同一份判断：要不要采由 manifest 决定，这里不重复写第二套规则。
+ *
  * 脱敏自己就是「可能抛错」的一步（敌意 `toJSON`、`BigInt`），所以这里兜住：
  * 失败退化成「只落哈希」，由调用方把 `redact_failed` 追加进 `reason`。
  */
@@ -179,11 +182,13 @@ async function recordFailure(
   reason: string,
   details?: Record<string, unknown>,
   httpStatus?: number,
-  responseData?: unknown
+  responseData?: unknown,
+  /** 只决定「要不要采入参样本」；`tool` 为空（硬闸门挡下的调用）时才需要它。 */
+  sampleTool?: RegisteredTool
 ): Promise<ToolRunResult> {
   const elapsedMs = (ctx.now ?? Date.now)() - started
   const auditId = nextAuditId()
-  const input = sampleInput(tool, call.args)
+  const input = sampleInput(sampleTool ?? tool, call.args)
   // 失败也要留下「后端回了什么」：4xx/5xx、成功断言不成立时最需要的正是这段。
   // 传输层没有 response（超时、连接失败）时 `responseData` 是 undefined，就不落。
   const output = responseData === undefined ? { redactFailed: false } : sampleOutput(tool, responseData)
@@ -324,11 +329,14 @@ export async function runTool(ctx: RuntimeContext, call: ToolCall): Promise<Tool
     reason: string,
     details?: Record<string, unknown>,
     httpStatus?: number,
-    responseData?: unknown
-  ): Promise<ToolRunResult> => recordFailure(ctx, call, started, stepIndex, tool, code, reason, details, httpStatus, responseData)
+    responseData?: unknown,
+    sampleTool?: RegisteredTool
+  ): Promise<ToolRunResult> => recordFailure(ctx, call, started, stepIndex, tool, code, reason, details, httpStatus, responseData, sampleTool)
 
   if (stepIndex > 0 && ctx.maxToolCalls !== undefined && stepIndex > ctx.maxToolCalls) {
-    return fail(undefined, 'STEP_LIMIT', 'TOOL_CALL_LIMIT_EXCEEDED', { max: ctx.maxToolCalls, stepIndex })
+    // 闸门挡下的调用没有走授权与组合，所以 `tool` 仍留空（riskLevel/capset 归属不变），
+    // 只把该工具的句柄当采样来源：排查「模型反复调工具被拦」时，最需要的正是它原本想传什么。
+    return fail(undefined, 'STEP_LIMIT', 'TOOL_CALL_LIMIT_EXCEEDED', { max: ctx.maxToolCalls, stepIndex }, undefined, undefined, ctx.registry.get(call.tool))
   }
 
   const tool = ctx.registry.get(call.tool)

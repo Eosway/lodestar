@@ -92,7 +92,8 @@ export class LodestarClient {
   /** 请求服务端取消运行；已结束时静默返回。 */
   async cancelRun(runId: string, options: RequestOptions = {}): Promise<void> {
     try {
-      await this.#request<unknown>(`/runs/${encodeURIComponent(runId)}/cancel`, { method: 'POST' }, options)
+      // 恒发 `{}`：服务端按 JSON 解析请求体，声明了 application/json 却给空 body 会被判成非法 JSON。
+      await this.#request<unknown>(`/runs/${encodeURIComponent(runId)}/cancel`, { method: 'POST', body: JSON.stringify({}) }, options)
     } catch (error) {
       // 409 表示 run 已结束，取消是幂等的，不算失败。
       if ((error as { status?: unknown }).status === 409) return

@@ -107,3 +107,4 @@ $env:BACKEND_AUTHORIZATION="Bearer dev-backend-token"
 - `Authorization`、`token`、`accessToken` 在日志中脱敏；
 - SSE 仍使用现有帧协议，通过 `reply.raw` 输出；
 - `POST /runs` 与 `GET /runs/:id/events` 的行为保持不变。
+- `POST /runs/:id/cancel` 需要 JSON 请求体（内容为空对象 `{}` 即可）。带 `Content-Type: application/json` 却发送空 body 会被 Fastify 判成非法 JSON 而返回 `400`，与取消本身无关。
