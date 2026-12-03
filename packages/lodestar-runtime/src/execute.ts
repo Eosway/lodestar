@@ -1,6 +1,6 @@
 import { authorize, compose, evaluateAssertion, type Actor, type ScopeCheck } from '@eosway/lodestar-core'
-import type { Binding } from '@eosway/lodestar-capset'
-import { isWriteKind, type ErrorCode, type Granularity, type TaskStatus } from '@eosway/lodestar-spec'
+import type { Binding, ToolManifest } from '@eosway/lodestar-capset'
+import { ERROR_HTTP_STATUS, isWriteKind, type ErrorCode, type Granularity, type TaskStatus } from '@eosway/lodestar-spec'
 
 import { hashInput, type AuditSink } from './audit.js'
 import { applyExtract, applyMapping, type MappingContext } from './mapping.js'
@@ -79,6 +79,20 @@ function httpErrorCode(status: number): ErrorCode {
   if (status === 409) return 'CONFLICT'
   if (status >= 400 && status < 500) return 'PRECONDITION_FAILED'
   return 'UPSTREAM_UNAVAILABLE'
+}
+
+/**
+ * 未声明 `retryableCodes` 时的默认可重试面。
+ *
+ * 必须与历史硬编码的「429 / ≥500」完全等价：`httpErrorCode` 把 429 归到 `RATE_LIMITED`、把 5xx 归到
+ * `UPSTREAM_UNAVAILABLE`，所以这两个码就是那两档，不是顺手扩大的集合。
+ */
+const DEFAULT_RETRYABLE_CODES: ReadonlySet<ErrorCode> = new Set(['RATE_LIMITED', 'UPSTREAM_UNAVAILABLE'])
+
+/** 声明即**替换**默认，不是并集：收紧（只想重试 503）必须表达得出来。 */
+function retryableCodesOf(manifest: ToolManifest): ReadonlySet<ErrorCode> {
+  const declared = manifest.retry.retryableCodes
+  return declared === undefined ? DEFAULT_RETRYABLE_CODES : new Set(declared)
 }
 
 function safeAssertion(data: unknown, assertion: Parameters<typeof evaluateAssertion>[1]): boolean {
@@ -366,13 +380,16 @@ export async function runTool(ctx: RuntimeContext, call: ToolCall): Promise<Tool
 
   const maxAttempts = Math.max(1, tool.manifest.retry.maxAttempts + 1)
   const canRetry = !isWriteKind(tool.manifest.kind) || Boolean(call.idempotencyKey)
+  const retryable = retryableCodesOf(tool.manifest)
   let response: TransportResponse | undefined
   let lastError: unknown
 
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     try {
       response = await ctx.transport.request(request)
-      if ((response.status === 429 || response.status >= 500) && canRetry && attempt < maxAttempts - 1) {
+      // `status >= 400` 是前置条件：`httpErrorCode` 对 3xx 也给 `UPSTREAM_UNAVAILABLE`，
+      // 不加这道判断会顺手把重定向也变成可重试，等于扩大默认面。
+      if (response.status >= 400 && canRetry && attempt < maxAttempts - 1 && retryable.has(httpErrorCode(response.status))) {
         response = undefined
         continue
       }
@@ -405,6 +422,22 @@ export async function runTool(ctx: RuntimeContext, call: ToolCall): Promise<Tool
     }
 
     rawOutput = response.data
+
+    // 校验的是**上游原始响应体**（信封），不是投影后的值：`outputSchema` 在真实能力包里描述的是
+    // `error` / `errMsg` / `result` 这层信封，投影形状由 binding 的 `extract` 决定、错了由
+    // `ExtractMissError` 兜。失败响应不会走到这里（`successWhen` 不成立在上面就返回了）。
+    const outputCheck = tool.validateOutput?.(response.data)
+    if (outputCheck !== undefined && !outputCheck.ok) {
+      return fail(
+        tool,
+        'OUTPUT_INVALID',
+        'OUTPUT_SCHEMA_VIOLATION',
+        { schema: 'outputSchema', error: outputCheck.error, upstreamStatus: response.status },
+        ERROR_HTTP_STATUS.OUTPUT_INVALID,
+        response.data
+      )
+    }
+
     data = applyExtract(tool.binding.request.extract, response.data)
 
     const verification = await verify(ctx, tool, mapping, stepIndex)

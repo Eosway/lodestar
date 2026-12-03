@@ -66,6 +66,11 @@ describe('schema 枚举与 TS 常量一致', () => {
     expect(enumAt(bindingSchema, 'properties', 'request', 'properties', 'method', 'enum')).toEqual([...spec.HTTP_METHODS])
   })
 
+  it('tool.retry.retryableCodes 与 ERROR_CODES 完全一致', () => {
+    // 手写枚举无法引用 TS 常量，所以用这条用例钉死：加码漏改 schema 时这里红。
+    expect(enumAt(toolSchema, '$defs', 'retry', 'properties', 'retryableCodes', 'items', 'enum')).toEqual([...spec.ERROR_CODES])
+  })
+
   it('capset.sources.method', () => {
     expect(enumAt(packSchema, '$defs', 'source', 'properties', 'method', 'enum')).toEqual([...spec.HTTP_METHODS])
   })
@@ -156,6 +161,13 @@ describe('tool schema 条件规则', () => {
     })
     expect(validate(valid)).toBe(true)
     expect(validate({ ...valid, idempotency: { required: false } })).toBe(false)
+  })
+
+  it('retryableCodes 只接受 ERROR_CODES 里的码', () => {
+    expect(validate(withBase({ retry: { maxAttempts: 2, retryableCodes: ['RATE_LIMITED', 'CONFLICT'] } }))).toBe(true)
+    // 拼错的码名在装载期就被拒，不留到运行期静默不生效
+    expect(validate(withBase({ retry: { maxAttempts: 2, retryableCodes: ['RATE_LIMIT'] } }))).toBe(false)
+    expect(validate(withBase({ retry: { maxAttempts: 2, retryableCodes: [503] } }))).toBe(false)
   })
 
   it('R2 起必须要求确认', () => {

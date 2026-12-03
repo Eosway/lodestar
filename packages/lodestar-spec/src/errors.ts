@@ -17,6 +17,7 @@ export const ERROR_CODES = [
   'IDEMPOTENCY_CONFLICT',
   'STREAM_GAP',
   'STEP_LIMIT',
+  'OUTPUT_INVALID',
   'INTERNAL',
 ] as const
 
@@ -37,6 +38,8 @@ export const ERROR_HTTP_STATUS: Record<ErrorCode, number> = {
   IDEMPOTENCY_CONFLICT: 409,
   STREAM_GAP: 409,
   STEP_LIMIT: 429,
+  /** 上游返回了成功响应，但交出去的工具输出不符合它自己声明的 `outputSchema`。 */
+  OUTPUT_INVALID: 502,
   INTERNAL: 500,
 }
 

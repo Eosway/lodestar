@@ -13,11 +13,23 @@ export type InputCheck = { readonly ok: true } | { readonly ok: false; readonly 
 /** 启动期按工具 inputSchema 编译出的校验器。 */
 export type InputValidator = (value: unknown) => InputCheck
 
+/** 输出校验结果：不通过时只带第一条可定位信息，不整段回填载荷。 */
+export type OutputCheck = { readonly ok: true } | { readonly ok: false; readonly error: string }
+
+/** 启动期按工具 outputSchema 编译出的校验器；校验的是上游原始响应体（信封），不是 `extract` 的投影值。 */
+export type OutputValidator = (value: unknown) => OutputCheck
+
 export interface RegisteredTool {
   readonly manifest: ToolManifest
   readonly binding: Binding
   readonly provenance?: ToolProvenance
   readonly validateInput?: InputValidator
+  /**
+   * 编译产物挂在注册项上，一次编译、每次调用复用。
+   *
+   * 缺省表示没编译过（例如测试里手工构造的注册项）：这时不校验，而不是运行期现编译。
+   */
+  readonly validateOutput?: OutputValidator
 }
 
 /** 工具注册表：启动期登记，运行期只读。 */

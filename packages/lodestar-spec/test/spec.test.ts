@@ -13,7 +13,7 @@ describe('枚举契约', () => {
     expect(spec.GRANULARITIES).toHaveLength(3)
     expect(spec.RISK_LEVELS).toHaveLength(5)
     expect(spec.EXECUTION_PLANES).toHaveLength(3)
-    expect(spec.ERROR_CODES).toHaveLength(15)
+    expect(spec.ERROR_CODES).toHaveLength(16)
     expect(spec.SSE_EVENT_TYPES).toHaveLength(10)
   })
 })
@@ -119,6 +119,12 @@ describe('错误码', () => {
     expect(spec.ERROR_HTTP_STATUS.PERMISSION_DENIED).toBe(403)
     expect(spec.ERROR_HTTP_STATUS.UPSTREAM_UNAUTHORIZED).toBe(502)
     expect(spec.ERROR_HTTP_STATUS.CONFLICT).toBe(409)
+    expect(spec.ERROR_HTTP_STATUS.OUTPUT_INVALID).toBe(502)
+  })
+
+  it('OUTPUT_INVALID 不可重试：输出不合契约不是重试能解决的', () => {
+    expect(spec.isRetryable('OUTPUT_INVALID')).toBe(false)
+    expect(spec.RETRYABLE_ERROR_CODES).not.toContain('OUTPUT_INVALID')
   })
 
   it('错误体从码表推导 retryable', () => {

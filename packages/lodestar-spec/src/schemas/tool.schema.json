@@ -175,7 +175,30 @@
       "properties": {
         "$schema": { "type": "string", "description": "编辑器校验用，运行期忽略" },
         "maxAttempts": { "type": "integer", "minimum": 0, "maximum": 5 },
-        "retryableCodes": { "type": "array", "items": { "type": "string" } }
+        "retryableCodes": {
+          "type": "array",
+          "description": "可重试的错误码（ErrorCode 子集）。声明即替换默认 ['RATE_LIMITED','UPSTREAM_UNAVAILABLE']，不是追加。",
+          "items": {
+            "enum": [
+              "INVALID_ARGUMENT",
+              "NOT_FOUND",
+              "PERMISSION_DENIED",
+              "UPSTREAM_UNAUTHORIZED",
+              "CONFLICT",
+              "PRECONDITION_FAILED",
+              "RATE_LIMITED",
+              "TIMEOUT",
+              "UPSTREAM_UNAVAILABLE",
+              "CONFIRMATION_REQUIRED",
+              "CONFIRMATION_EXPIRED",
+              "IDEMPOTENCY_CONFLICT",
+              "STREAM_GAP",
+              "STEP_LIMIT",
+              "OUTPUT_INVALID",
+              "INTERNAL"
+            ]
+          }
+        }
       }
     },
     "audit": {

@@ -46,6 +46,8 @@ const service = createModelService({
 })
 
 const audit = new MemoryAuditSink()
+// 手工注册的注册项没有编译过的 `validateOutput`：按约定「缺省即不校验」，这里是有意的（冒烟只跑 demo 工具，
+// 它的 outputSchema 是 `{}`，校验也不会拦任何东西）。契约检查走 `compileCapset` 那条装载路径。
 const registry = new ToolRegistry().register(demoTool)
 
 const ctx: RuntimeContext = {

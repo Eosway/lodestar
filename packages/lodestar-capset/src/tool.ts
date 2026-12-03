@@ -1,4 +1,4 @@
-import type { ConfirmationStrategy, ExecutionPlane, Granularity, Reversibility, RiskLevel, ToolKind } from '@eosway/lodestar-spec'
+import type { ConfirmationStrategy, ErrorCode, ExecutionPlane, Granularity, Reversibility, RiskLevel, ToolKind } from '@eosway/lodestar-spec'
 
 /** 工具语义：给模型看的能力说明。 */
 export interface ToolSemantics {
@@ -33,8 +33,13 @@ export interface EvidencePolicy {
 }
 
 export interface RetryPolicy {
+  /** 额外重试次数：总尝试 = maxAttempts + 1。 */
   readonly maxAttempts: number
-  readonly retryableCodes?: readonly string[]
+  /**
+   * 可重试的错误码（ErrorCode 子集）。**声明即替换默认** ['RATE_LIMITED','UPSTREAM_UNAVAILABLE']，
+   * 不是追加——「只想重试 503、不想重试 429」这种收紧必须表达得出来。
+   */
+  readonly retryableCodes?: readonly ErrorCode[]
 }
 
 /**

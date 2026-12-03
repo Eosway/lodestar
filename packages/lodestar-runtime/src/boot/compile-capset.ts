@@ -3,7 +3,7 @@ import { isIndexManifest, type AssetManifest, type Binding, type CapsetManifest,
 import { resolvePath } from '@eosway/lodestar-core'
 import { isWriteKind } from '@eosway/lodestar-spec'
 
-import { ToolRegistry, type InputValidator } from '../registry.js'
+import { ToolRegistry, type InputValidator, type OutputValidator } from '../registry.js'
 
 /** 三份契约 Schema，由调用方加载后传入，boot 本身不读文件。 */
 export interface SchemaSet {
@@ -155,6 +155,25 @@ function compileInput(ajv: Ajv2020, tool: ToolManifest): InputValidator {
 }
 
 /**
+ * 按工具自己的 outputSchema 编译出参校验器，启动期一次完成。
+ *
+ * {} 天然接受一切，不需要为「没声明」造特例。
+ */
+function compileOutput(ajv: Ajv2020, tool: ToolManifest): OutputValidator {
+  const validate = ajv.compile(tool.outputSchema)
+
+  return (value) => {
+    if (validate(value)) return { ok: true }
+
+    const [first] = validate.errors ?? []
+    if (first === undefined) return { ok: false, error: '输出不符合 outputSchema' }
+
+    const where = first.instancePath.length > 0 ? first.instancePath : '/'
+    return { ok: false, error: `outputSchema ${where} ${first.message ?? 'invalid'}` }
+  }
+}
+
+/**
  * 只校验清单形态，不编译。
  *
  * 加载器在读取成员目录前必须先走这一步，确保 `members[].dir` 已通过目录名约束。
@@ -197,6 +216,7 @@ export function compileCapset(files: CapsetFiles, schemas: SchemaSet): CompiledL
   const tools = new Map<string, ToolManifest>()
   const toolFiles = new Map<string, string>()
   const inputs = new Map<string, InputValidator>()
+  const outputs = new Map<string, OutputValidator>()
   for (const [file, raw] of Object.entries(files.tools)) {
     if (!validators.tool(raw)) {
       issues.push(...issuesOf(validators, 'tool', `tools/${file}`))
@@ -224,6 +244,16 @@ export function compileCapset(files: CapsetFiles, schemas: SchemaSet): CompiledL
         file: `tools/${file}`,
         path: '/inputSchema',
         message: `inputSchema 无法编译：${error instanceof Error ? error.message : String(error)}`,
+      })
+    }
+
+    try {
+      outputs.set(tool.name, compileOutput(validators.ajv, tool))
+    } catch (error) {
+      issues.push({
+        file: `tools/${file}`,
+        path: '/outputSchema',
+        message: `outputSchema 无法编译：${error instanceof Error ? error.message : String(error)}`,
       })
     }
   }
@@ -323,7 +353,8 @@ export function compileCapset(files: CapsetFiles, schemas: SchemaSet): CompiledL
   if (issues.length > 0) throw new CapsetLoadError(issues)
 
   const registry = new ToolRegistry()
-  for (const [name, tool] of tools) registry.register({ manifest: tool, binding: bindings.get(name)!, validateInput: inputs.get(name) })
+  for (const [name, tool] of tools)
+    registry.register({ manifest: tool, binding: bindings.get(name)!, validateInput: inputs.get(name), validateOutput: outputs.get(name) })
 
   return { kind: 'leaf', manifest, registry, diagnostics }
 }
@@ -422,6 +453,7 @@ export function compileIndex(
         binding: tool.binding,
         provenance: { capset: compiled.manifest.name, version: compiled.manifest.version, dir: ref.dir },
         validateInput: tool.validateInput,
+        validateOutput: tool.validateOutput,
       })
     }
 

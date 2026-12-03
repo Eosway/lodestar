@@ -172,6 +172,34 @@ describe('compileCapset', () => {
     expect(() => compileCapset(files({ tools: { 'alarm.query.json': broken } }), schemas)).toThrow(CapsetLoadError)
   })
 
+  it('按 outputSchema 生成出参校验器，编译一次挂到注册项上', () => {
+    const constrained = {
+      ...queryTool,
+      outputSchema: { type: 'object', required: ['items'], properties: { items: { type: 'array' } } },
+    }
+
+    const capset = compileCapset(files({ tools: { 'alarm.query.json': constrained } }), schemas)
+    const validate = capset.registry.get('alarm.query')?.validateOutput
+
+    expect(validate?.({ items: [] })).toEqual({ ok: true })
+    expect(validate?.({})).toEqual({ ok: false, error: "outputSchema / must have required property 'items'" })
+    // 同一个函数对象就是缓存下来的编译产物：不是每次调用现编译
+    expect(capset.registry.get('alarm.query')?.validateOutput).toBe(validate)
+  })
+
+  it('outputSchema 无法编译时启动失败，错误指向 /outputSchema', () => {
+    const broken = { ...queryTool, outputSchema: { type: 'object', required: 'items' } }
+
+    try {
+      compileCapset(files({ tools: { 'alarm.query.json': broken } }), schemas)
+      throw new Error('本应装载失败')
+    } catch (error) {
+      expect(error).toBeInstanceOf(CapsetLoadError)
+      const issue = (error as CapsetLoadError).issues.find((entry) => entry.path === '/outputSchema')
+      expect(issue?.message).toContain('outputSchema 无法编译')
+    }
+  })
+
   it('extract 表达式复用 core 的路径语法', () => {
     const build = (extract: Record<string, string>) => ({ ...queryBinding, request: { ...queryBinding.request, extract } })
 
