@@ -1,4 +1,4 @@
-import { authorize, compose, evaluateAssertion, type Actor, type ScopeCheck } from '@eosway/lodestar-core'
+import { authorize, compose, evaluateAssertion, type Actor } from '@eosway/lodestar-core'
 import type { Binding, ToolManifest } from '@eosway/lodestar-capset'
 import { ERROR_HTTP_STATUS, isWriteKind, type ErrorCode, type Granularity, type TaskStatus } from '@eosway/lodestar-spec'
 
@@ -28,7 +28,6 @@ export interface RuntimeContext {
   readonly audit: AuditSink
   readonly actor: Actor
   readonly task: RuntimeTask
-  readonly scope?: ScopeCheck
   /** 补偿状态下允许调用的工具白名单。 */
   readonly compensationTools?: readonly string[]
   readonly signal?: AbortSignal
@@ -237,7 +236,7 @@ async function verify(ctx: RuntimeContext, tool: RegisteredTool, mapping: Mappin
     return { ok: false, code: 'PRECONDITION_FAILED', reason: 'VERIFY_TOOL_MUST_BE_SIMPLE', details: { tool: spec.tool } }
   }
 
-  const authorization = authorize({ actor: ctx.actor, tool: target.manifest, scope: ctx.scope })
+  const authorization = authorize({ actor: ctx.actor, tool: target.manifest })
   if (!authorization.ok) return authorization
 
   const composition = compose(
@@ -351,7 +350,7 @@ export async function runTool(ctx: RuntimeContext, call: ToolCall): Promise<Tool
     })
   }
 
-  const authorization = authorize({ actor: ctx.actor, tool: tool.manifest, scope: ctx.scope })
+  const authorization = authorize({ actor: ctx.actor, tool: tool.manifest })
   if (!authorization.ok) return fail(tool, authorization.code, authorization.reason, authorization.details)
 
   const composition = compose(

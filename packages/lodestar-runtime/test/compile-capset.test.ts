@@ -216,6 +216,107 @@ describe('compileCapset', () => {
 
     expect(() => compileCapset(files({ manifest: bad }), schemas)).toThrow(CapsetLoadError)
   })
+
+  describe('dataScope 装载期准入', () => {
+    const scoped = (patch: Record<string, unknown> = {}) => ({ ...manifest, ...patch })
+
+    // binding 用的路径是 /api/alert/data/list；这里把它声明成 actor，隔离出「端点没表态」这一种缺陷。
+    const covered = { accountAlarms: { method: 'GET', path: '/api/alert/data/list', dataScope: 'actor' } }
+
+    const undeclaredManifest = scoped({
+      sources: {
+        ...covered,
+        pipeHistory: { method: 'GET', path: '/api/pipeHistory' },
+        deviceTypes: { method: 'GET', path: '/api/dict/types', dataScope: 'global' },
+      },
+    })
+
+    it('off 策略下未声明也能装载，只在盘点里点名', () => {
+      const capset = compileCapset(files({ manifest: undeclaredManifest }), schemas)
+
+      expect(capset.dataScopes.endpoints.map((endpoint) => endpoint.name)).toEqual(['accountAlarms', 'pipeHistory', 'deviceTypes'])
+      expect(capset.dataScopes.undeclared.map((endpoint) => endpoint.name)).toEqual(['pipeHistory'])
+      expect(capset.dataScopes.global.map((endpoint) => endpoint.name)).toEqual(['deviceTypes'])
+      expect(capset.dataScopes.unsourced).toEqual([])
+    })
+
+    it('require 策略下未声明拒绝装载，并点名是哪个 source', () => {
+      const attempt = () => compileCapset(files({ manifest: undeclaredManifest }), schemas, { dataScopePolicy: 'require' })
+
+      expect(attempt).toThrow(CapsetLoadError)
+      try {
+        attempt()
+      } catch (error) {
+        const failure = error as CapsetLoadError
+        expect(failure.message).toContain('pipeHistory')
+        expect(failure.issues).toEqual([{ file: 'capset.json', path: '/sources/pipeHistory/dataScope', message: expect.stringContaining('pipeHistory') }])
+        expect(failure.dataScopes?.undeclared.map((endpoint) => endpoint.name)).toEqual(['pipeHistory'])
+      }
+    })
+
+    it('require 策略下 actor 与 global 都放行', () => {
+      const declared = scoped({
+        sources: {
+          ...covered,
+          dictTypes: { method: 'GET', path: '/api/dict/types', dataScope: 'global' },
+        },
+      })
+
+      const capset = compileCapset(files({ manifest: declared }), schemas, { dataScopePolicy: 'require' })
+
+      expect(capset.dataScopes.undeclared).toEqual([])
+      expect(capset.dataScopes.global.map((endpoint) => endpoint.name)).toEqual(['dictTypes'])
+    })
+
+    it('require 策略下出站路径没有 source 声明也拒绝装载，问题指向 binding', () => {
+      const attempt = () => compileCapset(files({ manifest }), schemas, { dataScopePolicy: 'require' })
+
+      expect(attempt).toThrow(CapsetLoadError)
+      try {
+        attempt()
+      } catch (error) {
+        const failure = error as CapsetLoadError
+        expect(failure.message).toContain('alarm.query')
+        expect(failure.issues).toEqual([
+          {
+            file: 'capset.json',
+            path: '/bindings/alarm.query/request/path',
+            message: '工具 alarm.query 的出站路径 /api/alert/data/list 未在 sources 中声明（或该 source 缺 dataScope）',
+          },
+        ])
+      }
+    })
+
+    it('off 策略下交叉缺失不拦，但计入盘点', () => {
+      const capset = compileCapset(files({ manifest }), schemas)
+
+      expect(capset.dataScopes.unsourced).toEqual([{ tool: 'alarm.query', path: '/api/alert/data/list' }])
+    })
+
+    it('同一路径被多个 binding 引用时只报一条', () => {
+      const second = { ...queryTool, name: 'alarm.list' }
+      const secondBinding = { tool: 'alarm.list', request: { type: 'http', method: 'GET', path: '/api/alert/data/list' } }
+
+      const failure = (() => {
+        try {
+          compileCapset(
+            files({
+              manifest: { ...manifest, sources: { dicts: { method: 'GET', path: '/api/dict/types', dataScope: 'global' } } },
+              tools: { 'alarm.query.json': queryTool, 'alarm.list.json': second },
+              bindings: { 'alarm.query.json': queryBinding, 'alarm.list.json': secondBinding },
+            }),
+            schemas,
+            { dataScopePolicy: 'require' }
+          )
+        } catch (error) {
+          return error as CapsetLoadError
+        }
+        throw new Error('预期 require 拦下装载')
+      })()
+
+      expect(failure.issues.filter((issue) => issue.path.includes('/request/path'))).toHaveLength(1)
+    })
+  })
 })
 
 const pumpTool = { ...queryTool, name: 'pump.query', domain: 'pump', permissions: ['pump:read'] }
@@ -317,6 +418,27 @@ describe('compileIndex', () => {
 
     expect(index.registry.names()).toEqual(['alarm.query'])
     expect(index.diagnostics).toEqual([{ kind: 'member-missing', source: 'pump', reason: '读取失败：ENOENT' }])
+  })
+
+  it('成员端点合并成一份盘点，标签带成员目录', () => {
+    const alarmWithSource = compileCapset(
+      files({ manifest: { ...manifest, sources: { list: { method: 'GET', path: '/api/list', dataScope: 'global' } } } }),
+      schemas
+    )
+    const index = compileIndex(indexFiles([{ dir: 'alarm' }, { dir: 'pump' }]), memberOf(alarmWithSource, pump()), schemas)
+
+    expect(index.dataScopes.global).toEqual([{ name: 'list', path: '/api/list', member: 'alarm', dataScope: 'global' }])
+    expect(index.dataScopes.undeclared).toEqual([])
+  })
+
+  it('require 策略下任一成员缺声明，整包都装不起来', () => {
+    const alarmWithSource = compileCapset(files({ manifest: { ...manifest, sources: { list: { method: 'GET', path: '/api/list' } } } }), schemas)
+
+    expect(() =>
+      compileIndex(indexFiles([{ dir: 'alarm' }, { dir: 'pump' }]), memberOf(alarmWithSource, pump()), schemas, [], {
+        dataScopePolicy: 'require',
+      })
+    ).toThrow(CapsetLoadError)
   })
 
   it('成员不能再次声明 members', () => {

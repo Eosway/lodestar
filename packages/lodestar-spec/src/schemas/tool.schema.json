@@ -47,7 +47,6 @@
       "minItems": 1,
       "uniqueItems": true
     },
-    "resourceScope": { "type": "object" },
     "inputSchema": { "type": "object" },
     "outputSchema": { "type": "object" },
     "semantics": { "$ref": "#/$defs/semantics" },

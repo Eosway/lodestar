@@ -22,12 +22,6 @@ describe('authorize', () => {
     if (!decision.ok) expect(decision.reason).toBe('MISSING_PERMISSION')
   })
 
-  it('资源范围不通过时拒绝', () => {
-    const decision = authorize({ actor, tool: closeTool, scope: { ok: false, reason: 'OUT_OF_REGION' } })
-    expect(decision.ok).toBe(false)
-    if (!decision.ok) expect(decision.reason).toBe('OUT_OF_REGION')
-  })
-
   it('R4 未强授权时拒绝', () => {
     const decision = authorize({ actor, tool: { ...closeTool, riskLevel: 'R4' } })
     expect(decision.ok).toBe(false)

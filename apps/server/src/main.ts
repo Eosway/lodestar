@@ -8,6 +8,7 @@ import { optionalNumber, required } from './env.js'
 import { createHttpServer } from './http.js'
 import { createDevIdentityResolver, createHeaderIdentityResolver } from './identity.js'
 import { createModelService } from './model.js'
+import { parseScopePolicy, scopeLog } from './scope-policy.js'
 import { RunHub } from './run-hub.js'
 import { loadSchemas } from './schemas.js'
 import { RunStoreAuditSink } from './store-audit.js'
@@ -34,8 +35,21 @@ const service = createModelService({
   maxTokens: optionalNumber('MODEL_MAX_TOKENS'),
 })
 
-const capset = await loadCapset({ dir: required('CAPSET_DIR'), schemas: loadSchemas() }).catch((error: unknown) => {
+const scopePolicy = parseScopePolicy(process.env.LODESTAR_SCOPE_POLICY)
+if (scopePolicy === undefined) {
+  logger.error({ policy: process.env.LODESTAR_SCOPE_POLICY }, 'LODESTAR_SCOPE_POLICY 只能是 require 或 off')
+  process.exit(1)
+}
+
+const capset = await loadCapset({ dir: required('CAPSET_DIR'), schemas: loadSchemas(), dataScopePolicy: scopePolicy }).catch((error: unknown) => {
   if (!(error instanceof CapsetLoadError)) throw error
+
+  // 装载失败也要先把范围盘点打出来：require 拦下的正是「哪些端点没表态」，
+  // 只留一句「共 N 处问题」等于让人去翻文件。
+  if (error.dataScopes !== undefined) {
+    const entry = scopeLog(error.dataScopes)
+    logger[entry.level](entry.fields, entry.message)
+  }
 
   logger.error({ err: error, issues: error.issues }, '包加载失败')
   process.exit(1)
@@ -92,10 +106,8 @@ const identity =
 const hub = new RunHub({ store, logger })
 await hub.reconcile()
 
-const scopePolicy = process.env.LODESTAR_SCOPE_POLICY === 'enforce' ? 'enforce' : 'ignore'
-if (scopePolicy === 'ignore') {
-  logger.warn({ dimension: 'scope' }, '资源范围维度未启用：授权目前等价于「权限 ∩ 风险等级」')
-}
+const scopeEntry = scopeLog(capset.dataScopes)
+logger[scopeEntry.level](scopeEntry.fields, scopeEntry.message)
 
 const run = createAgentRunner({
   registry: capset.registry,
@@ -107,7 +119,6 @@ const run = createAgentRunner({
   systemPrompt: '你是航标，一个受治理的业务执行助手。需要业务数据时必须调用工具，不要编造数字。',
   maxToolCalls: optionalNumber('LODESTAR_MAX_TOOL_CALLS') ?? 8,
   readStatus: (runId) => hub.status(runId),
-  scopePolicy,
   logger,
 })
 const port = Number(process.env.PORT ?? 8080)

@@ -12,12 +12,6 @@ export interface Actor {
   readonly allowR4?: boolean
 }
 
-/** 资源范围检查结果，由调用方根据业务数据解析后传入。 */
-export interface ScopeCheck {
-  readonly ok: boolean
-  readonly reason?: string
-}
-
 export interface ToolAuthzRef {
   readonly name: string
   readonly permissions: readonly string[]
@@ -27,22 +21,18 @@ export interface ToolAuthzRef {
 export interface AuthorizationInput {
   readonly actor: Actor
   readonly tool: ToolAuthzRef
-  readonly scope?: ScopeCheck
 }
 
 /**
- * 授权判定：功能权限 ∩ 资源范围 ∩ 风险策略。
+ * 授权判定：功能权限 ∩ 风险策略。
  *
- * 只回答「能不能碰这个资源」，不判断「这个计划允不允许这样组合」——后者由 compose 负责。
+ * 只回答「这个身份能不能调这个工具」，不判断「这个计划允不允许这样组合」——后者由 compose 负责。
+ * 结果集是否按调用者收窄由业务后端自己判定（见 decision-log/34），这里不做范围比对。
  */
 export function authorize(input: AuthorizationInput): Decision {
   const missing = input.tool.permissions.filter((permission) => !input.actor.permissions.includes(permission))
   if (missing.length > 0) {
     return deny('PERMISSION_DENIED', 'MISSING_PERMISSION', { missing })
-  }
-
-  if (input.scope && !input.scope.ok) {
-    return deny('PERMISSION_DENIED', input.scope.reason ?? 'OUT_OF_SCOPE')
   }
 
   if (input.tool.riskLevel === 'R4' && input.actor.allowR4 !== true) {

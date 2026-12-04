@@ -74,6 +74,11 @@ describe('schema 枚举与 TS 常量一致', () => {
   it('capset.sources.method', () => {
     expect(enumAt(packSchema, '$defs', 'source', 'properties', 'method', 'enum')).toEqual([...spec.HTTP_METHODS])
   })
+
+  it('capset.sources.dataScope', () => {
+    // 决策 34：端点只表态「结果由谁收窄」，值域只有两个；不描述过滤实现。
+    expect(enumAt(packSchema, '$defs', 'source', 'properties', 'dataScope', 'enum')).toEqual(['actor', 'global'])
+  })
 })
 
 const ajv = new Ajv2020({ allErrors: true, strict: false })
@@ -128,6 +133,13 @@ describe('tool schema 条件规则', () => {
     expect(validate(withBase({ ...writeBase, audit: {} }))).toBe(false)
     expect(validate(withBase({ ...writeBase, audit: { logInput: true } }))).toBe(false)
     expect(validate(withBase({ ...writeBase, audit: { logInput: true, logOutput: 'summary' } }))).toBe(false)
+  })
+
+  it('工具契约不再声明 resourceScope', () => {
+    // 决策 34：range 的本地判定已删除，剩一个零约束零读者的字段就是下一个 audit.level。
+    const properties = (toolSchema as { properties: Record<string, unknown> }).properties
+    expect(properties).not.toHaveProperty('resourceScope')
+    expect(validate(withBase({ resourceScope: { from: 'input.deviceId' } }))).toBe(false)
   })
 
   it('写类形态不得搭配 C1', () => {
@@ -247,6 +259,16 @@ describe('capset schema', () => {
 
   it('最小资产清单通过', () => {
     expect(validate(asset())).toBe(true)
+  })
+
+  it('端点可以声明 dataScope，不声明也仍然通过', () => {
+    expect(validate(asset({ sources: { list: { method: 'GET', path: '/api/list', dataScope: 'actor' } } }))).toBe(true)
+    expect(validate(asset({ sources: { list: { method: 'GET', path: '/api/list', dataScope: 'global' } } }))).toBe(true)
+    expect(validate(asset({ sources: { list: { method: 'GET', path: '/api/list' } } }))).toBe(true)
+  })
+
+  it('端点 dataScope 只接受 actor 与 global', () => {
+    expect(validate(asset({ sources: { list: { method: 'GET', path: '/api/list', dataScope: 'tenant' } } }))).toBe(false)
   })
 
   it('资产清单缺少 capabilities 被拒', () => {

@@ -66,6 +66,17 @@ async function issuesOf(dir: string): Promise<readonly { file: string }[]> {
   throw new Error('预期 loadCapset 失败')
 }
 
+/** 以 require 装载并取回失败对象：失败也要带出盘点，供启动日志使用。 */
+async function requireFailure(dir: string): Promise<CapsetLoadError> {
+  try {
+    await loadCapset({ dir, schemas, dataScopePolicy: 'require' })
+  } catch (error) {
+    if (error instanceof CapsetLoadError) return error
+    throw error
+  }
+  throw new Error('预期 loadCapset 失败')
+}
+
 describe('loadCapset', () => {
   it('读取目录并编译出注册表', async () => {
     const dir = await packDir(validFiles)
@@ -181,5 +192,43 @@ describe('loadCapset 装配清单', () => {
     const issues = await issuesOf(dir)
 
     expect(issues).toEqual([expect.objectContaining({ file: 'capset.json' })])
+  })
+
+  it('dataScopePolicy 透传到装载：缺声明时 require 失败、off 放行', async () => {
+    const scoped = {
+      ...manifest,
+      sources: {
+        accountAlarms: { method: 'GET', path: '/api/alert/data/list', dataScope: 'actor' },
+        pipeHistory: { method: 'GET', path: '/api/pipeHistory' },
+        deviceTypes: { method: 'GET', path: '/api/dict/types', dataScope: 'global' },
+      },
+    }
+    const dir = await packDir({
+      'capset.json': scoped,
+      'tools/alarm.query.json': queryTool,
+      'bindings/alarm.query.json': queryBinding,
+    })
+
+    // 失败也要把盘点带出来，启动日志才能先列「哪些端点没表态」再退出。
+    const failure = await requireFailure(dir)
+    expect(failure.message).toContain('pipeHistory')
+    expect(failure.dataScopes?.undeclared.map((endpoint) => endpoint.name)).toEqual(['pipeHistory'])
+
+    const capset = await loadCapset({ dir, schemas, dataScopePolicy: 'off' })
+    expect(capset.dataScopes.undeclared.map((endpoint) => endpoint.name)).toEqual(['pipeHistory'])
+  })
+
+  it('装配层面缺声明时，失败信息保留成员来源与盘点', async () => {
+    const dir = await packDir({
+      'capset.json': indexManifest([{ dir: 'alarm' }]),
+      'alarm/capset.json': { ...manifest, sources: { pipeHistory: { method: 'GET', path: '/api/pipeHistory' } } },
+      'alarm/tools/alarm.query.json': queryTool,
+      'alarm/bindings/alarm.query.json': queryBinding,
+    })
+
+    const failure = await requireFailure(dir)
+
+    expect(failure.issues.every((issue) => issue.source === 'alarm')).toBe(true)
+    expect(failure.dataScopes?.undeclared.map((endpoint) => endpoint.name)).toEqual(['pipeHistory'])
   })
 })

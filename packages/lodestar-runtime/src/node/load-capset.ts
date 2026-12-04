@@ -12,6 +12,8 @@ import {
   type CompiledLeaf,
   type CapsetFiles,
   type CapsetIssue,
+  type DataScopePolicy,
+  type DataScopeReport,
   type MemberCompileInput,
   type MissingMember,
   type SchemaSet,
@@ -21,6 +23,8 @@ export interface LoadCapsetOptions {
   /** 能力集目录，必须包含 `capset.json`；`tools/` 与 `bindings/` 可选。 */
   readonly dir: string
   readonly schemas: SchemaSet
+  /** 数据范围表决策略；缺省 off，只统计不拦。 */
+  readonly dataScopePolicy?: DataScopePolicy
 }
 
 function messageOf(error: unknown): string {
@@ -64,7 +68,7 @@ async function readJsonDirectory(root: string, name: 'tools' | 'bindings', issue
 }
 
 /** 读取一个成员目录并编译；失败信息统一标记成员来源。 */
-async function loadMember(root: string, dir: string, schemas: SchemaSet): Promise<CompiledLeaf> {
+async function loadMember(root: string, dir: string, schemas: SchemaSet, policy: DataScopePolicy): Promise<CompiledLeaf> {
   const issues: CapsetIssue[] = []
   const memberRoot = join(root, dir)
 
@@ -78,10 +82,19 @@ async function loadMember(root: string, dir: string, schemas: SchemaSet): Promis
   const files: CapsetFiles = { manifest, tools, bindings }
 
   try {
-    return compileCapset(files, schemas)
+    return compileCapset(files, schemas, { dataScopePolicy: policy })
   } catch (error) {
     if (!(error instanceof CapsetLoadError)) throw error
-    throw new CapsetLoadError(error.issues.map((issue) => ({ ...issue, source: dir })))
+
+    // 补成员来源不丢信息：摘要里的名字（reason）与盘点结果都要跟着走，
+    // 否则启动日志只能看到「共 N 处问题」，看不到是哪个端点。
+    throw new CapsetLoadError(
+      error.issues.map((issue) => ({ ...issue, source: dir })),
+      {
+        reason: error.reason,
+        dataScopes: error.dataScopes,
+      }
+    )
   }
 }
 
@@ -91,7 +104,7 @@ async function loadMember(root: string, dir: string, schemas: SchemaSet): Promis
  * 成员失败分两种：`optional` 成员降级为诊断，其余成员的问题累积后一次性抛出，
  * 这样一次启动就能看到所有成员的错误。
  */
-async function loadIndex(root: string, manifest: IndexManifest, schemas: SchemaSet): Promise<CompiledCapset> {
+async function loadIndex(root: string, manifest: IndexManifest, schemas: SchemaSet, policy: DataScopePolicy): Promise<CompiledCapset> {
   const issues: CapsetIssue[] = []
   const files: CapsetFiles = {
     manifest,
@@ -102,10 +115,12 @@ async function loadIndex(root: string, manifest: IndexManifest, schemas: SchemaS
 
   const loaded: MemberCompileInput[] = []
   const missing: MissingMember[] = []
+  let reason: string | undefined
+  let dataScopes: DataScopeReport | undefined
 
   for (const ref of manifest.members) {
     try {
-      loaded.push({ dir: ref.dir, compiled: await loadMember(root, ref.dir, schemas) })
+      loaded.push({ dir: ref.dir, compiled: await loadMember(root, ref.dir, schemas, policy) })
     } catch (error) {
       if (!(error instanceof CapsetLoadError)) throw error
 
@@ -114,12 +129,14 @@ async function loadIndex(root: string, manifest: IndexManifest, schemas: SchemaS
         continue
       }
       issues.push(...error.issues)
+      reason ??= error.reason
+      dataScopes ??= error.dataScopes
     }
   }
 
-  if (issues.length > 0) throw new CapsetLoadError(issues)
+  if (issues.length > 0) throw new CapsetLoadError(issues, { reason, dataScopes })
 
-  return compileIndex(files, loaded, schemas, missing)
+  return compileIndex(files, loaded, schemas, missing, { dataScopePolicy: policy })
 }
 
 /**
@@ -132,17 +149,18 @@ async function loadIndex(root: string, manifest: IndexManifest, schemas: SchemaS
  */
 export async function loadCapset(options: LoadCapsetOptions): Promise<CompiledCapset> {
   const root = resolve(options.dir)
+  const policy = options.dataScopePolicy ?? 'off'
   const issues: CapsetIssue[] = []
 
   const raw = await readJsonFile(join(root, 'capset.json'), 'capset.json', issues)
   if (issues.length > 0) throw new CapsetLoadError(issues)
 
   const manifest = validateManifest(raw, options.schemas)
-  if (isIndexManifest(manifest)) return loadIndex(root, manifest, options.schemas)
+  if (isIndexManifest(manifest)) return loadIndex(root, manifest, options.schemas, policy)
 
   const tools = await readJsonDirectory(root, 'tools', issues)
   const bindings = await readJsonDirectory(root, 'bindings', issues)
   if (issues.length > 0) throw new CapsetLoadError(issues)
 
-  return compileCapset({ manifest, tools, bindings }, options.schemas)
+  return compileCapset({ manifest, tools, bindings }, options.schemas, { dataScopePolicy: policy })
 }

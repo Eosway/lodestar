@@ -1,9 +1,18 @@
 import type { HttpMethod } from '@eosway/lodestar-spec'
 
+/**
+ * 端点响应的数据范围：`actor` 按调用者收窄，`global` 与调用者无关。
+ *
+ * 这是**声明**，不是判定：收窄仍由业务后端按登录态完成，Lodestar 只在装载期要求表态。
+ */
+export type DataScope = 'actor' | 'global'
+
 /** resolver 可用的数据源白名单。 */
 export interface CapsetSource {
   readonly method: HttpMethod
   readonly path: string
+  /** 未声明时由 `LODESTAR_SCOPE_POLICY` 决定是否放行；声明后运行期不比对。 */
+  readonly dataScope?: DataScope
 }
 
 export interface DegradedCapability {

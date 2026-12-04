@@ -1,6 +1,6 @@
 import type { StreamFn } from '@earendil-works/pi-agent-core'
 import type { Api, Model } from '@earendil-works/pi-ai'
-import type { AuditSink, RuntimeContext, RuntimeTask, ScopeCheck, ToolRegistry, Transport } from '@eosway/lodestar-runtime'
+import type { AuditSink, RuntimeContext, RuntimeTask, ToolRegistry, Transport } from '@eosway/lodestar-runtime'
 import type { SseEnvelope, TaskStatus } from '@eosway/lodestar-spec'
 import { EventTranslator, createAgent } from '@eosway/lodestar-runtime'
 
@@ -64,9 +64,6 @@ export interface AgentRunnerOptions {
   readonly maxToolCalls?: number
   /** 读取 run 的实时状态；缺省时沿用静态 status。 */
   readonly readStatus?: (runId: string) => TaskStatus | undefined
-  /** 资源范围策略：`enforce` 要求提供 scope，`ignore` 表示本阶段不做范围判定。 */
-  readonly scopePolicy?: 'enforce' | 'ignore'
-  readonly scope?: ScopeCheck
   /** 异常留痕出口；缺省不记录。形状与 `RunHub` 共用，避免出现第二种日志约定。 */
   readonly logger?: RunHubLogger
 }
@@ -78,10 +75,6 @@ export interface AgentRunnerOptions {
  * run 边界在这里定义，所以不交给 pi 的 agent_start / agent_end。
  */
 export function createAgentRunner(options: AgentRunnerOptions): (runId: string, identity: RequestIdentity) => RunTask {
-  if (options.scopePolicy === 'enforce' && options.scope === undefined) {
-    throw new Error('scopePolicy=enforce 时必须提供 scope')
-  }
-
   return (runId, identity) => async (input: string, emit: (envelope: SseEnvelope) => void, signal: AbortSignal) => {
     const translator = new EventTranslator({ runId, taskId: runId, registry: options.registry })
 
@@ -90,7 +83,6 @@ export function createAgentRunner(options: AgentRunnerOptions): (runId: string, 
       steps: { next: () => (step += 1) },
       maxToolCalls: options.maxToolCalls,
       statusProvider: () => options.readStatus?.(runId) ?? options.task.status,
-      scope: options.scope,
       registry: options.registry,
       transport: options.createTransport(identity),
       audit: options.audit,

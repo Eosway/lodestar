@@ -1,5 +1,13 @@
 import Ajv2020 from 'ajv/dist/2020.js'
-import { isIndexManifest, type AssetManifest, type Binding, type CapsetManifest, type IndexManifest, type ToolManifest } from '@eosway/lodestar-capset'
+import {
+  isIndexManifest,
+  type AssetManifest,
+  type Binding,
+  type CapsetManifest,
+  type CapsetSource,
+  type IndexManifest,
+  type ToolManifest,
+} from '@eosway/lodestar-capset'
 import { resolvePath } from '@eosway/lodestar-core'
 import { isWriteKind } from '@eosway/lodestar-spec'
 
@@ -27,14 +35,173 @@ export interface CapsetIssue {
   readonly message: string
 }
 
+export interface CapsetLoadErrorOptions {
+  /** 覆盖默认的「共 N 处问题」摘要：需要直接在 message 里点出问题对象时使用。 */
+  readonly reason?: string
+  /** 装载期盘点结果；失败路径也要打「哪些端点没表态」，所以跟着错误一起走。 */
+  readonly dataScopes?: DataScopeReport
+}
+
 export class CapsetLoadError extends Error {
   readonly issues: readonly CapsetIssue[]
+  /** 本次失败涉及的盘点；重新包装（补成员前缀）时原样带过去。 */
+  readonly dataScopes?: DataScopeReport
+  /** 摘要里点名的对象；重新包装时保留，避免 message 丢掉具体名字。 */
+  readonly reason?: string
 
-  constructor(issues: readonly CapsetIssue[]) {
-    super(`capset 校验失败，共 ${issues.length} 处问题`)
+  constructor(issues: readonly CapsetIssue[], options: CapsetLoadErrorOptions = {}) {
+    super(options.reason === undefined ? `capset 校验失败，共 ${issues.length} 处问题` : `capset 校验失败：${options.reason}`)
     this.name = 'CapsetLoadError'
     this.issues = issues
+    this.reason = options.reason
+    this.dataScopes = options.dataScopes
   }
+}
+
+/** 数据范围表决策略：`require` 要求每个端点都表态，`off` 只统计不拦。 */
+export type DataScopePolicy = 'require' | 'off'
+
+/** 一个已声明端点的范围表态；没有 `dataScope` 即「没表态」。 */
+export interface DataScopeEndpoint {
+  readonly name: string
+  readonly path: string
+  /** 装配清单下的成员目录；单包编译时不设置。 */
+  readonly member?: string
+  readonly dataScope?: 'actor' | 'global'
+}
+
+/** binding 真出站、却没有 `sources` 声明的路径（同一路径只记一次）。 */
+export interface UncoveredBinding {
+  readonly tool: string
+  readonly path: string
+  /** 装配清单下的成员目录；单包编译时不设置。 */
+  readonly member?: string
+}
+
+/**
+ * 装载期的数据范围盘点，两种策略共用。
+ *
+ * `require` 用 `undeclared` 与 `unsourced` 决定拦不拦；启动日志用 `global` 把
+ * 「用户数据端点被标成 global」摆到明面上。
+ */
+export interface DataScopeReport {
+  readonly endpoints: readonly DataScopeEndpoint[]
+  readonly undeclared: readonly DataScopeEndpoint[]
+  readonly global: readonly DataScopeEndpoint[]
+  /** 出站路径没有任何 source 声明；按 path 去重。 */
+  readonly unsourced: readonly UncoveredBinding[]
+}
+
+/** 编译选项：只影响装载期闸门，不影响运行期。 */
+export interface CompileCapsetOptions {
+  /** 缺省 `off`，保持既有行为。 */
+  readonly dataScopePolicy?: DataScopePolicy
+}
+
+function endpointOf(name: string, source: CapsetSource, member: string | undefined): DataScopeEndpoint {
+  return {
+    name,
+    path: source.path,
+    ...(member === undefined ? {} : { member }),
+    ...(source.dataScope === undefined ? {} : { dataScope: source.dataScope }),
+  }
+}
+
+/**
+ * 从 binding 原料里抽「工具 → 出站路径」，按 path 去重。
+ *
+ * 这里按未校验对象取字段：形状错误由编译循环的 schema 校验负责报，
+ * 盘点不做第二套校验，字段缺失就跳过。
+ */
+function bindingPaths(bindings: Readonly<Record<string, unknown>>): readonly { tool: string; path: string }[] {
+  const seen = new Map<string, { tool: string; path: string }>()
+  for (const raw of Object.values(bindings)) {
+    if (typeof raw !== 'object' || raw === null) continue
+
+    const tool = (raw as { tool?: unknown }).tool
+    const request = (raw as { request?: unknown }).request
+    if (typeof tool !== 'string' || typeof request !== 'object' || request === null) continue
+
+    const path = (request as { path?: unknown }).path
+    if (typeof path !== 'string' || seen.has(path)) continue
+
+    seen.set(path, { tool, path })
+  }
+  return [...seen.values()]
+}
+
+function uncoveredOf(manifest: AssetManifest, member: string | undefined, bindings: Readonly<Record<string, unknown>>): readonly UncoveredBinding[] {
+  const declared = new Set(Object.values(manifest.sources ?? {}).map((source) => source.path))
+
+  return bindingPaths(bindings)
+    .filter((binding) => !declared.has(binding.path))
+    .map((binding) => (member === undefined ? binding : { ...binding, member }))
+}
+
+function reportOf(endpoints: readonly DataScopeEndpoint[], unsourced: readonly UncoveredBinding[] = []): DataScopeReport {
+  return {
+    endpoints,
+    undeclared: endpoints.filter((endpoint) => endpoint.dataScope === undefined),
+    global: endpoints.filter((endpoint) => endpoint.dataScope === 'global'),
+    unsourced,
+  }
+}
+
+/**
+ * 盘点一份资产清单声明的端点，并核对 binding 的出站路径有没有声明。
+ *
+ * `member` 用于在装配层面区分同名单；`bindings` 传原始 binding 记录（文件 → 内容）。
+ */
+export function dataScopeReport(manifest: AssetManifest, member?: string, bindings: Readonly<Record<string, unknown>> = {}): DataScopeReport {
+  const endpoints = Object.entries(manifest.sources ?? {}).map(([name, source]) => endpointOf(name, source, member))
+  return reportOf(endpoints, uncoveredOf(manifest, member, bindings))
+}
+
+/** 装配层的合并盘点：成员报告拼成一份，并补上成员目录。 */
+function mergeDataScopes(members: readonly MemberCompileInput[]): DataScopeReport {
+  const endpoints = members.flatMap((input) => input.compiled.dataScopes.endpoints.map((endpoint) => ({ ...endpoint, member: input.dir })))
+  const unsourced = members.flatMap((input) => input.compiled.dataScopes.unsourced.map((binding) => ({ ...binding, member: input.dir })))
+  return reportOf(endpoints, unsourced)
+}
+
+function endpointLabel(endpoint: DataScopeEndpoint): string {
+  return endpoint.member === undefined ? endpoint.name : `${endpoint.member}:${endpoint.name}`
+}
+
+function bindingLabel(binding: UncoveredBinding): string {
+  const tool = binding.member === undefined ? binding.tool : `${binding.member}:${binding.tool}`
+  return `${tool} → ${binding.path}`
+}
+
+/**
+ * 按策略放行或拦下装载。
+ *
+ * 两类缺陷：声明了但没表态（`undeclared`）、真出站的路径根本没声明（`unsourced`）。
+ * 只校验「有没有表态」，不校验「表态成什么」：`actor` 与 `global` 都放行。
+ */
+function assertDataScopePolicy(report: DataScopeReport, policy: DataScopePolicy): void {
+  if (policy !== 'require') return
+  if (report.undeclared.length === 0 && report.unsourced.length === 0) return
+
+  const issues: CapsetIssue[] = [
+    ...report.undeclared.map((endpoint) => ({
+      file: 'capset.json',
+      path: `/sources/${endpoint.name}/dataScope`,
+      message: `端点源 ${endpoint.name} 缺少 dataScope 声明，require 策略下必须写明 actor 或 global`,
+    })),
+    ...report.unsourced.map((binding) => ({
+      file: 'capset.json',
+      path: `/bindings/${binding.tool}/request/path`,
+      message: `工具 ${binding.tool} 的出站路径 ${binding.path} 未在 sources 中声明（或该 source 缺 dataScope）`,
+    })),
+  ]
+
+  const reasons = [
+    ...(report.undeclared.length === 0 ? [] : [`端点源 ${report.undeclared.map(endpointLabel).join('、')} 缺少 dataScope 声明`]),
+    ...(report.unsourced.length === 0 ? [] : [`绑定 ${report.unsourced.map(bindingLabel).join('、')} 的出站路径未在 sources 中声明`]),
+  ]
+
+  throw new CapsetLoadError(issues, { reason: reasons.join('；'), dataScopes: report })
 }
 
 export interface CapsetDiagnostic {
@@ -56,6 +223,8 @@ export interface CompiledLeaf {
   readonly manifest: AssetManifest
   readonly registry: ToolRegistry
   readonly diagnostics: readonly CapsetDiagnostic[]
+  /** 端点数据范围盘点；`require` 下在这里拦装载，`off` 下供启动日志统计。 */
+  readonly dataScopes: DataScopeReport
 }
 
 /** 组合编译产物：成员已展开成扁平注册表。 */
@@ -65,6 +234,8 @@ export interface CompiledIndex {
   readonly registry: ToolRegistry
   readonly diagnostics: readonly CapsetDiagnostic[]
   readonly members: readonly CompiledMember[]
+  /** 成员端点合并后的数据范围盘点。 */
+  readonly dataScopes: DataScopeReport
 }
 
 export type CompiledCapset = CompiledLeaf | CompiledIndex
@@ -191,7 +362,7 @@ export function validateManifest(value: unknown, schemas: SchemaSet): CapsetMani
  * 顺序固定：manifest → tools → bindings → 交叉校验 → 按 capabilities 过滤。
  * 任何一步有问题都抛 `CapsetLoadError`，不返回半成品。
  */
-export function compileCapset(files: CapsetFiles, schemas: SchemaSet): CompiledLeaf {
+export function compileCapset(files: CapsetFiles, schemas: SchemaSet, options: CompileCapsetOptions = {}): CompiledLeaf {
   const validators = createValidators(schemas)
   const issues: CapsetIssue[] = []
   const diagnostics: CapsetDiagnostic[] = []
@@ -207,6 +378,9 @@ export function compileCapset(files: CapsetFiles, schemas: SchemaSet): CompiledL
   }
 
   const manifest = files.manifest as AssetManifest
+  const dataScopes = dataScopeReport(manifest, undefined, files.bindings)
+  assertDataScopePolicy(dataScopes, options.dataScopePolicy ?? 'off')
+
   const missing = new Set((manifest.capabilities.missing ?? []).map((entry) => entry.tool))
 
   for (const entry of manifest.capabilities.degraded ?? []) {
@@ -356,7 +530,7 @@ export function compileCapset(files: CapsetFiles, schemas: SchemaSet): CompiledL
   for (const [name, tool] of tools)
     registry.register({ manifest: tool, binding: bindings.get(name)!, validateInput: inputs.get(name), validateOutput: outputs.get(name) })
 
-  return { kind: 'leaf', manifest, registry, diagnostics }
+  return { kind: 'leaf', manifest, registry, diagnostics, dataScopes }
 }
 
 /**
@@ -369,7 +543,8 @@ export function compileIndex(
   files: CapsetFiles,
   members: readonly MemberCompileInput[],
   schemas: SchemaSet,
-  missingMembers: readonly MissingMember[] = []
+  missingMembers: readonly MissingMember[] = [],
+  options: CompileCapsetOptions = {}
 ): CompiledIndex {
   const validators = createValidators(schemas)
   const issues: CapsetIssue[] = []
@@ -396,6 +571,9 @@ export function compileIndex(
 
   const missingByDir = new Map<string, string>()
   for (const entry of missingMembers) missingByDir.set(entry.dir, entry.reason)
+
+  const dataScopes = mergeDataScopes(members)
+  assertDataScopePolicy(dataScopes, options.dataScopePolicy ?? 'off')
 
   const registry = new ToolRegistry()
   const mergedMembers: CompiledMember[] = []
@@ -466,5 +644,5 @@ export function compileIndex(
 
   if (issues.length > 0) throw new CapsetLoadError(issues)
 
-  return { kind: 'index', manifest, registry, diagnostics, members: mergedMembers }
+  return { kind: 'index', manifest, registry, diagnostics, members: mergedMembers, dataScopes }
 }
