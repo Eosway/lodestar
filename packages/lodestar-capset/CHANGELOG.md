@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.1.0-rc.3](https://github.com/eosway/lodestar/compare/lodestar-capset@0.1.0-rc.2...lodestar-capset@0.1.0-rc.3) (2026-12-04)
+
+### ⚠ BREAKING CHANGES
+
+- Write tools must declare `audit` as `{ "logInput": true, "logOutput": true }`; read tools may declare `{ "logInput": true }`.
+
+### Features
+
+- verify confirmation tokens instead of checking presence ([8fbd5a5](https://github.com/eosway/lodestar/commit/8fbd5a59c9baaa3f99ed1a3bf1427ef7f6445a83))
+- gate endpoint data scope at load time ([c71a8e2](https://github.com/eosway/lodestar/commit/c71a8e2193638333eb13e57b9afadefb71b049a1))
+- validate tool output and honour retryable codes ([d3d149e](https://github.com/eosway/lodestar/commit/d3d149e7d0c810a59992cf91afa13797969f6f56))
+- keep log granularity and record redacted payloads ([e4c7d1b](https://github.com/eosway/lodestar/commit/e4c7d1bed1f8d00430fc0f0fc228fbb3d9cca2f7))
+
+### Tests
+
+- gate the test trees and harden the harness ([2c9818a](https://github.com/eosway/lodestar/commit/2c9818a8060b10eb7247b540d2de9e7428b713b6))
+
 ## [0.1.0-rc.2](https://github.com/eosway/lodestar/compare/lodestar-capset@0.1.0-rc.1...lodestar-capset@0.1.0-rc.2) (2026-12-01)
 
 ## 0.1.0-rc.1 (2026-12-01)

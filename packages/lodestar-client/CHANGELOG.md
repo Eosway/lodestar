@@ -1,5 +1,30 @@
 # Changelog
 
+## [0.1.0-rc.3](https://github.com/eosway/lodestar/compare/lodestar-client@0.1.0-rc.2...lodestar-client@0.1.0-rc.3) (2026-12-04)
+
+### ⚠ BREAKING CHANGES
+
+- `EventPage.items` is typed as `RunEventRecord`, not `SseEnvelope`: history records carry no `v`.
+- `RunDetail.archived` is required and `RunSummary.archivedAt` appears only for archived runs.
+
+### Features
+
+- answer an in-session confirmation from the client side ([69df265](https://github.com/eosway/lodestar/commit/69df265ee60e065f6df81db17c9906d12edb2c38))
+- keep log granularity and record redacted payloads ([e4c7d1b](https://github.com/eosway/lodestar/commit/e4c7d1bed1f8d00430fc0f0fc228fbb3d9cca2f7))
+- carry archive state and route-level error codes ([57c773f](https://github.com/eosway/lodestar/commit/57c773f2fce48753950931b0ea32fb4cc1d4e673))
+- make POST /runs idempotent on Idempotency-Key ([98c1331](https://github.com/eosway/lodestar/commit/98c133115f97e9f90ae893322ebe086c60160d55))
+- paginate events and query invocations ([5fe9d8b](https://github.com/eosway/lodestar/commit/5fe9d8b920c6192674fd66c684bbc812541eb449))
+
+### Bug Fixes
+
+- report aborted runs truthfully and detail tool failures ([f3d6f7b](https://github.com/eosway/lodestar/commit/f3d6f7b16fc7888f4c1a2a09c81c1a337ef29a54))
+- report what reconcile and prune actually left behind ([881b6bf](https://github.com/eosway/lodestar/commit/881b6bf568f866ab2c8314b4aa2f5ac18e5f76e1))
+- serve run history from the live buffer and page invocations atomically ([720342f](https://github.com/eosway/lodestar/commit/720342f966b6cbd0acdbe272e75077edb1fba09e))
+
+### Tests
+
+- gate the test trees and harden the harness ([2c9818a](https://github.com/eosway/lodestar/commit/2c9818a8060b10eb7247b540d2de9e7428b713b6))
+
 ## [0.1.0-rc.2](https://github.com/eosway/lodestar/compare/lodestar-client@0.1.0-rc.1...lodestar-client@0.1.0-rc.2) (2026-12-01)
 
 ### Tests

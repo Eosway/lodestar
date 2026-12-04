@@ -1,5 +1,35 @@
 # Changelog
 
+## [0.1.0-rc.3](https://github.com/eosway/lodestar/compare/lodestar-runtime@0.1.0-rc.2...lodestar-runtime@0.1.0-rc.3) (2026-12-04)
+
+### ⚠ BREAKING CHANGES
+
+- `ScopeCheck` is no longer re-exported; `RuntimeContext` gains an optional `confirmation` gate.
+- Tool output is validated against `outputSchema` (`OUTPUT_INVALID`, 502) and `retry.retryableCodes` is honoured.
+
+### Features
+
+- let the tool gate wait for an in-session confirmation ([8694d59](https://github.com/eosway/lodestar/commit/8694d59797942cdc36de3f65570ace31c9b08108))
+- verify confirmation tokens instead of checking presence ([8fbd5a5](https://github.com/eosway/lodestar/commit/8fbd5a59c9baaa3f99ed1a3bf1427ef7f6445a83))
+- gate endpoint data scope at load time ([c71a8e2](https://github.com/eosway/lodestar/commit/c71a8e2193638333eb13e57b9afadefb71b049a1))
+- validate tool output and honour retryable codes ([d3d149e](https://github.com/eosway/lodestar/commit/d3d149e7d0c810a59992cf91afa13797969f6f56))
+- keep log granularity and record redacted payloads ([e4c7d1b](https://github.com/eosway/lodestar/commit/e4c7d1bed1f8d00430fc0f0fc228fbb3d9cca2f7))
+- feed live status into the runtime and announce inert gates ([1e78e54](https://github.com/eosway/lodestar/commit/1e78e54a70955bf2923213eac43ad68c39cca014))
+- validate tool arguments against inputSchema ([4705c58](https://github.com/eosway/lodestar/commit/4705c58a2e4efb0f35a1ce14c14e3fdb0217fb60))
+- project and clamp tool results ([8473289](https://github.com/eosway/lodestar/commit/8473289f3f909e7f2f56835415fbc6c7c3c46413))
+
+### Bug Fixes
+
+- attribute blocked calls to the tool they targeted ([ec13ef6](https://github.com/eosway/lodestar/commit/ec13ef6a555d52e4bd28d12de1c915d143957b0e))
+- report aborted runs truthfully and detail tool failures ([f3d6f7b](https://github.com/eosway/lodestar/commit/f3d6f7b16fc7888f4c1a2a09c81c1a337ef29a54))
+- validate extract expressions with the core path parser ([fa0ff5b](https://github.com/eosway/lodestar/commit/fa0ff5b2c85af336dd8a810802098720ad90ad2b))
+- stop swallowing extract misses and tool errors ([26d5913](https://github.com/eosway/lodestar/commit/26d5913b7f1cb8534cd01ea89433fbcd0b745e24))
+
+### Tests
+
+- pin the confirmation expiry arithmetic ([8420860](https://github.com/eosway/lodestar/commit/84208604345fd2c61a52c03466b02800060abaa7))
+- gate the test trees and harden the harness ([2c9818a](https://github.com/eosway/lodestar/commit/2c9818a8060b10eb7247b540d2de9e7428b713b6))
+
 ## [0.1.0-rc.2](https://github.com/eosway/lodestar/compare/lodestar-runtime@0.1.0-rc.1...lodestar-runtime@0.1.0-rc.2) (2026-12-01)
 
 ### Tests

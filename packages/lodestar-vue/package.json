@@ -1,6 +1,6 @@
 {
   "name": "@eosway/lodestar-vue",
-  "version": "0.1.0-rc.2",
+  "version": "0.1.0-rc.3",
   "description": "Headless Vue 3 bindings for Lodestar: useLodestarRun plus input, message stream and tool card components.",
   "type": "module",
   "license": "Apache-2.0",

@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.1.0-rc.3](https://github.com/eosway/lodestar/compare/lodestar-core@0.1.0-rc.2...lodestar-core@0.1.0-rc.3) (2026-12-04)
+
+### ⚠ BREAKING CHANGES
+
+- `ScopeCheck` and the `scope` input of `authorize()` are gone: authorisation is permissions ∩ risk, and row visibility belongs to the business backend.
+
+### Features
+
+- gate endpoint data scope at load time ([c71a8e2](https://github.com/eosway/lodestar/commit/c71a8e2193638333eb13e57b9afadefb71b049a1))
+
+### Tests
+
+- gate the test trees and harden the harness ([2c9818a](https://github.com/eosway/lodestar/commit/2c9818a8060b10eb7247b540d2de9e7428b713b6))
+
 ## [0.1.0-rc.2](https://github.com/eosway/lodestar/compare/lodestar-core@0.1.0-rc.1...lodestar-core@0.1.0-rc.2) (2026-12-01)
 
 ### Tests

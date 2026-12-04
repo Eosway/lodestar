@@ -1,6 +1,6 @@
 {
   "name": "@eosway/lodestar-spec",
-  "version": "0.1.0-rc.2",
+  "version": "0.1.0-rc.3",
   "description": "Zero-dependency contract layer for Lodestar: JSON Schemas, TypeScript types, SSE events, error codes and task states.",
   "type": "module",
   "license": "Apache-2.0",

@@ -1,5 +1,38 @@
 # Changelog
 
+## [0.1.0-rc.3](https://github.com/eosway/lodestar/compare/lodestar-spec@0.1.0-rc.2...lodestar-spec@0.1.0-rc.3) (2026-12-04)
+
+### ⚠ BREAKING CHANGES
+
+- `audit.level` is gone: declare `logInput`/`logOutput` instead, and write kinds must set both to `true`.
+- `resourceScope` is gone: every source now declares `dataScope` (`actor` or `global`), and the server refuses to load a capset whose binding path has no source.
+- `tool.end.resultSummary` is gone: nothing ever produced it.
+- `confirmation.strategy` and `secondApprovalAbove` are gone.
+- `retryableCodes` is now a closed list of the 19 error codes, and declaring it replaces the default set rather than extending it.
+- New error codes: `OUTPUT_INVALID`, `CONFIRMATION_INVALID`, `CONFIRMATION_REJECTED`, `CONFIRMATION_CANCELLED`. New events: `confirmation.required`, `confirmation.expired`.
+
+### Features
+
+- pause a run for an in-session confirmation and mint the token ([46663df](https://github.com/eosway/lodestar/commit/46663df637d3d83f744f5800b1a125da0a26d5cc))
+- let the tool gate wait for an in-session confirmation ([8694d59](https://github.com/eosway/lodestar/commit/8694d59797942cdc36de3f65570ace31c9b08108))
+- verify confirmation tokens instead of checking presence ([8fbd5a5](https://github.com/eosway/lodestar/commit/8fbd5a59c9baaa3f99ed1a3bf1427ef7f6445a83))
+- gate endpoint data scope at load time ([c71a8e2](https://github.com/eosway/lodestar/commit/c71a8e2193638333eb13e57b9afadefb71b049a1))
+- validate tool output and honour retryable codes ([d3d149e](https://github.com/eosway/lodestar/commit/d3d149e7d0c810a59992cf91afa13797969f6f56))
+- keep log granularity and record redacted payloads ([e4c7d1b](https://github.com/eosway/lodestar/commit/e4c7d1bed1f8d00430fc0f0fc228fbb3d9cca2f7))
+
+### Bug Fixes
+
+- report expired confirmations and keep their redacted args ([6cc0267](https://github.com/eosway/lodestar/commit/6cc0267a4a2b15d1ad00a1f0dee215691e91d7bd))
+- report aborted runs truthfully and detail tool failures ([f3d6f7b](https://github.com/eosway/lodestar/commit/f3d6f7b16fc7888f4c1a2a09c81c1a337ef29a54))
+
+### Code Refactoring
+
+- drop the unproduced tool.end resultSummary field ([ebf2a2e](https://github.com/eosway/lodestar/commit/ebf2a2edd2f9a1bee56c320164de0c31a59d33db))
+
+### Tests
+
+- gate the test trees and harden the harness ([2c9818a](https://github.com/eosway/lodestar/commit/2c9818a8060b10eb7247b540d2de9e7428b713b6))
+
 ## [0.1.0-rc.2](https://github.com/eosway/lodestar/compare/lodestar-spec@0.1.0-rc.1...lodestar-spec@0.1.0-rc.2) (2026-12-01)
 
 ### Build
