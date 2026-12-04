@@ -18,6 +18,9 @@ export interface HttpOptions {
   readonly logger?: boolean | FastifyBaseLogger
 }
 
+/** 提意见退回的正文上限：够说清理由，又不会把事件流撑成聊天记录。 */
+const MAX_CONFIRMATION_COMMENT = 500
+
 /** 读取提交层幂等键：缺省返回 undefined，值不合法返回 null。 */
 function readIdempotencyKey(value: string | string[] | undefined): string | undefined | null {
   if (value === undefined) return undefined
@@ -109,6 +112,40 @@ export function createHttpServer(options: HttpOptions): FastifyInstance {
     if (outcome === 'finished') return reply.code(409).send({ error: 'run_finished' })
 
     return reply.code(202).send({ runId, status: 'cancelling' })
+  })
+
+  app.post('/runs/:runId/confirmations/:confirmationId', async (request, reply) => {
+    const identity = requireIdentity(options, request.raw, reply)
+    if (!identity) return
+
+    const { runId, confirmationId } = request.params as { runId: string; confirmationId: string }
+    const body = request.body as { decision?: unknown; comment?: unknown } | undefined
+    const decision = body?.decision
+    if (decision !== 'confirm' && decision !== 'comment' && decision !== 'cancel') {
+      return reply.code(400).send({ error: 'invalid_decision', message: 'body.decision 只能是 confirm、comment 或 cancel' })
+    }
+
+    const comment = body?.comment
+    if (comment !== undefined && (typeof comment !== 'string' || comment.length > MAX_CONFIRMATION_COMMENT)) {
+      return reply.code(400).send({ error: 'invalid_comment', message: `body.comment 必须是不超过 ${MAX_CONFIRMATION_COMMENT} 字符的字符串` })
+    }
+    // 提意见退回没有意见就没有信息量：客户端要把「退回」与「取消」分开，就必须带上理由。
+    if (decision === 'comment' && (typeof comment !== 'string' || comment.trim().length === 0)) {
+      return reply.code(400).send({ error: 'invalid_comment', message: 'decision 为 comment 时 body.comment 必须是非空字符串' })
+    }
+
+    const result = await options.hub.decideConfirmation(runId, confirmationId, decision, identity.actor.id, comment)
+    switch (result.outcome) {
+      case 'confirmation_not_found':
+        return reply.code(404).send({ error: 'confirmation_not_found' })
+      case 'already_decided':
+        // 带上当时的结论：客户端据此把「已经确认过」与「已经过期」分开显示，而不是含糊地报错。
+        return reply.code(409).send({ error: 'confirmation_already_decided', decision: result.decision })
+      case 'unavailable':
+        return reply.code(503).send({ error: 'confirmation_unavailable', message: '服务端没有可用的确认密钥，无法签发令牌' })
+      case 'accepted':
+        return reply.code(202).send({ confirmationId, decision: result.decision, expiresAt: result.expiresAt })
+    }
   })
 
   app.get('/runs', async (request, reply) => {

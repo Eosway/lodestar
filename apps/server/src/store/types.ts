@@ -111,6 +111,37 @@ export interface InvocationPage {
   readonly total: number
 }
 
+/** 人工确认的最终裁决。`expired` 只能由服务端在超时时写入。 */
+export const CONFIRMATION_DECISIONS = ['confirm', 'comment', 'cancel', 'expired'] as const
+
+export type ConfirmationDecisionKind = (typeof CONFIRMATION_DECISIONS)[number]
+
+/**
+ * 一次「等待确认」的持久化记录。
+ *
+ * 落库不是为了回放（令牌本身无状态、可自证），而是为了让「谁在等、等多久、结果如何」
+ * 能在重启后仍然可查：进程如果在等待期间挂掉，这行就是那条悬空的证据。
+ */
+export interface ConfirmationRecord {
+  readonly id: string
+  readonly runId: string
+  /** run 内的调用序号；与审计记录、令牌绑定用的是同一个数。 */
+  readonly stepIndex: number
+  readonly tool: string
+  readonly argsHash: string
+  readonly actorId: string
+  readonly riskLevel: string
+  /** 给人看的一句话；`summaryTemplate` 渲染结果或 `tool` 加参数摘要。 */
+  readonly summary?: string
+  readonly requestedAt: string
+  readonly expiresAt: string
+  readonly decidedAt?: string
+  readonly decision?: ConfirmationDecisionKind
+  readonly comment?: string
+  /** 令牌被真正拿去做那次调用时打的时间；只用于事后判断「确认过但没用上」。 */
+  readonly consumedAt?: string
+}
+
 export interface RunStore {
   create(run: RunRecord): Promise<void>
   get(runId: string): Promise<RunRecord | undefined>
@@ -154,4 +185,26 @@ export interface RunStore {
   prune(before: string, options?: PruneOptions): Promise<PruneResult>
   /** 与 `prune` 同一判据的只读计数，供 dry-run 先看影响面。 */
   prunePlan(before: string, options?: PruneOptions): Promise<PrunePlan>
+  /** 记一条等待确认；`id` 是主键，重复写入应抛错而不是覆盖已有裁决。 */
+  createConfirmation(record: ConfirmationRecord): Promise<void>
+  /**
+   * 按 id 取**仍在等待**的那行；已裁决（含超时）或不存在都返回 `undefined`。
+   */
+  pendingConfirmationById(confirmationId: string): Promise<ConfirmationRecord | undefined>
+  /** 列出某个 run 里还没裁决的确认，按请求时间升序。 */
+  listPendingConfirmations(runId: string): Promise<readonly ConfirmationRecord[]>
+  /**
+   * 写裁决：仅当该行尚未裁决时生效（判定与写入同一条语句）。
+   *
+   * 返回写入后的行与是否真的写入：`applied=false` 且 `record` 有值＝别人先裁决了，
+   * 调用方据此回 409 并告诉用户「已经确认过/已过期」，而不是把它当成成功。
+   */
+  decideConfirmation(
+    confirmationId: string,
+    decision: ConfirmationDecisionKind,
+    decidedAt: string,
+    comment?: string
+  ): Promise<{ readonly applied: boolean; readonly record?: ConfirmationRecord }>
+  /** 标记令牌已被使用；同一确认只应该被消费一次，重复消费返回 `false`。 */
+  consumeConfirmation(confirmationId: string, consumedAt: string): Promise<boolean>
 }

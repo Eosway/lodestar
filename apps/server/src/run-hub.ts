@@ -1,7 +1,10 @@
-import { isTerminal, type ErrorCode, type SseEnvelope, type TaskStatus } from '@eosway/lodestar-spec'
+import { randomUUID } from 'node:crypto'
+
+import { isTerminal, type ErrorCode, type RiskLevel, type SseEnvelope, type TaskStatus } from '@eosway/lodestar-spec'
+import type { ConfirmationBinding, ConfirmationDecision } from '@eosway/lodestar-runtime'
 
 import { assertRunTransition } from './run-state.js'
-import { StoreBusyError, type RunEventRecord, type RunStore } from './store/index.js'
+import { StoreBusyError, type ConfirmationRecord, type RunEventRecord, type RunStore } from './store/index.js'
 
 export type RunTask = (input: string, emit: (envelope: SseEnvelope) => void, signal: AbortSignal) => Promise<void>
 
@@ -29,6 +32,8 @@ interface RunState {
   readonly listeners: Set<(event: SseEnvelope) => void>
   readonly endListeners: Set<() => void>
   readonly controller: AbortController
+  /** 仍在等人确认的调用；run 结束或被取消时必须把它们全部结掉，否则那次调用永远等下去。 */
+  readonly pending: Map<string, PendingConfirmation>
   status: TaskStatus
   stopReason?: 'cancelled' | 'timeout'
   /** 已发出的 run.end 终态（即时视图）；取消不得改写它。 */
@@ -66,6 +71,15 @@ const RECONCILE_PAGE_SIZE = 200
 /** 达上限告警里带多少个 run id 做样本（够定位，又不至于把日志灌满）。 */
 const RECONCILE_SAMPLE_SIZE = 5
 
+/** 确认等待的缺省时长；调用方给了 `expiresAt` 就按它算。 */
+const DEFAULT_CONFIRMATION_TTL_MS = 120_000
+
+/** 摘要在事件里给人看：工具名 + 前两个参数键名，参数值一律不进来（那是 `args` 的活）。 */
+function defaultSummary(request: ConfirmationRequestView): string {
+  const keys = Object.keys(request.args).slice(0, 2)
+  return keys.length === 0 ? `调用 ${request.tool}` : `调用 ${request.tool}（${keys.join('、')}）`
+}
+
 /**
  * 只依赖 `error(context, message)` / `warn(context, message)` 形状（pino 的 logger 直接满足），便于单测注入。
  */
@@ -78,6 +92,77 @@ export interface RunHubOptions {
   readonly store: RunStore
   /** 终态写入失败等异常的上报出口；缺省不记录。 */
   readonly logger?: RunHubLogger
+  /** 会话内确认的装配；缺省时没人接 gate，`confirmation.required` 也就发不出去。 */
+  readonly confirmations?: ConfirmationWiring
+}
+
+/**
+ * 确认会话需要的两件外部能力。
+ *
+ * 铸牌与脱敏都不属于 Hub 的职责：Hub 只管「谁在等、等到什么时候、结果写哪儿」，
+ * 令牌格式留在 runtime（`signConfirmation`）、脱敏留在 `redact()`。这样 Hub 的单测
+ * 不需要密钥，也不会因为验签规则变化而连带改测试。
+ */
+export interface ConfirmationWiring {
+  /** 等多久算超时；缺省 120 秒。调用方给的 `expiresAt` 优先。 */
+  readonly ttlMs?: number
+  /** 铸牌；`ttlMinutes` 是令牌 `exp` 的口径（分钟），与验签侧一致。 */
+  readonly mint: (binding: ConfirmationBinding, ttlMinutes: number) => string
+  /** 入参脱敏；缺省原样透出（只该在测试里这么用）。 */
+  readonly redactArgs?: (args: Record<string, unknown>) => unknown
+  /** 给人看的一句话；收到的入参**已脱敏**。返回 `undefined` 时退回「工具名 + 参数键名」。 */
+  readonly summarize?: (input: ConfirmationRequestView & { readonly argsRedacted: unknown }) => string | undefined
+}
+
+/** `beginConfirmation` 收下的材料：与 runtime 的 `ConfirmationRequest` 同源。 */
+export interface ConfirmationRequestView {
+  readonly runId: string
+  readonly stepIndex: number
+  readonly tool: string
+  readonly riskLevel: RiskLevel
+  readonly args: Record<string, unknown>
+  readonly argsHash: string
+  readonly actorId: string
+}
+
+/** 已经开始等待的那次确认：事件里要用的字段与 `wait` 一起交回给调用方。 */
+export interface ConfirmationSession {
+  readonly confirmationId: string
+  readonly stepIndex: number
+  readonly tool: string
+  readonly riskLevel: RiskLevel
+  readonly argsRedacted: unknown
+  readonly summary: string
+  readonly expiresAt: string
+  readonly wait: Promise<ConfirmationDecision>
+}
+
+/**
+ * 裁决结果。`already_decided` 同时覆盖「已确认/已退回/已取消」与「已过期」——
+ * 对外不区分「你的 run 不存在」与「这条确认不是你的」（也不区分确认是否属于别的 run），
+ * 以免泄露别人有这条记录。
+ */
+export type DecideOutcome = 'accepted' | 'confirmation_not_found' | 'already_decided' | 'unavailable'
+
+export interface DecideResult {
+  readonly outcome: DecideOutcome
+  /** 已经裁决过时带回当时的结论，端点据此告诉用户「已确认/已过期」，而不是含糊的 409。 */
+  readonly decision?: ConfirmationRecord['decision']
+  readonly expiresAt?: string
+}
+
+interface PendingConfirmation {
+  readonly id: string
+  readonly runId: string
+  readonly stepIndex: number
+  readonly tool: string
+  readonly argsHash: string
+  readonly actorId: string
+  readonly riskLevel: string
+  readonly expiresAt: string
+  readonly ttlMinutes: number
+  readonly settle: (decision: ConfirmationDecision) => void
+  timer?: ReturnType<typeof setTimeout>
 }
 
 function toEnvelope(record: RunEventRecord): SseEnvelope {
@@ -112,10 +197,12 @@ export class RunHub {
   readonly #runs = new Map<string, RunState>()
   readonly #store: RunStore
   readonly #logger: RunHubLogger | undefined
+  readonly #confirmations: ConfirmationWiring | undefined
 
   constructor(options: RunHubOptions) {
     this.#store = options.store
     this.#logger = options.logger
+    this.#confirmations = options.confirmations
   }
 
   get store(): RunStore {
@@ -174,6 +261,7 @@ export class RunHub {
       events: [],
       listeners: new Set(),
       endListeners: new Set(),
+      pending: new Map(),
       eventWrites: Promise.resolve(),
       finished: Promise.resolve(),
       done: false,
@@ -267,6 +355,231 @@ export class RunHub {
     )
   }
 
+  /**
+   * 开始等一次确认：进入 `AwaitingConfirmation`、落一条记录、发事件所需字段一并交回。
+   *
+   * 返回 `undefined` 表示这次等待没能开始（run 已中止或已不在执行态）——调用方应把它
+   * 当成「取消」，而不是抛错：用户点了取消之后，运行时不该再为一次确认去打扰人。
+   */
+  async beginConfirmation(request: ConfirmationRequestView & { readonly expiresAt?: string }): Promise<ConfirmationSession | undefined> {
+    const state = this.#runs.get(request.runId)
+    if (state === undefined) throw new Error(`run 不在本进程：${request.runId}`)
+    if (state.controller.signal.aborted || state.done) return undefined
+
+    const now = Date.now()
+    const ttlMs = Math.max(0, this.#confirmations?.ttlMs ?? DEFAULT_CONFIRMATION_TTL_MS)
+    const expiresAt = request.expiresAt ?? new Date(now + ttlMs).toISOString()
+    // 令牌的 exp 是分钟口径（与 `verifyConfirmation` 的 `Math.floor(now/60000)` 一致），
+    // 至少取 1 分钟：0 会让刚铸出来的牌立刻被判过期。
+    const ttlMinutes = Math.max(1, Math.ceil((Date.parse(expiresAt) - now) / 60_000))
+
+    try {
+      await this.#transition(request.runId, 'AwaitingConfirmation')
+    } catch (error) {
+      this.#logger?.warn({ err: error, runId: request.runId, stepIndex: request.stepIndex }, '确认请求无法进入等待：状态迁移失败')
+      return undefined
+    }
+
+    const confirmationId = randomUUID()
+    const argsRedacted = this.#confirmations?.redactArgs?.(request.args) ?? request.args
+    // 摘要必须用**脱敏后**的入参来渲染：模板里要是写了 `{{token}}`，渲染原文等于把敏感值送进事件流。
+    const summary = this.#confirmations?.summarize?.({ ...request, argsRedacted }) ?? defaultSummary(request)
+    const requestedAt = new Date().toISOString()
+
+    let settle: ((decision: ConfirmationDecision) => void) | undefined
+    const wait = new Promise<ConfirmationDecision>((resolve) => {
+      settle = resolve
+    })
+
+    const pending: PendingConfirmation = {
+      id: confirmationId,
+      runId: request.runId,
+      stepIndex: request.stepIndex,
+      tool: request.tool,
+      argsHash: request.argsHash,
+      actorId: request.actorId,
+      riskLevel: request.riskLevel,
+      expiresAt,
+      ttlMinutes,
+      // `settle` 在 Promise 构造里同步赋值，这里用非空断言是安全的。
+      settle: (decision) => settle?.(decision),
+    }
+    state.pending.set(confirmationId, pending)
+
+    try {
+      await this.#store.createConfirmation({
+        id: confirmationId,
+        runId: request.runId,
+        stepIndex: request.stepIndex,
+        tool: request.tool,
+        argsHash: request.argsHash,
+        actorId: request.actorId,
+        riskLevel: request.riskLevel,
+        summary,
+        requestedAt,
+        expiresAt,
+      })
+    } catch (error) {
+      state.pending.delete(confirmationId)
+      await this.#resumeAfterConfirmation(state)
+      throw error
+    }
+
+    const timer = setTimeout(
+      () => {
+        void this.#expirePending(request.runId, confirmationId)
+      },
+      Math.max(0, Date.parse(expiresAt) - Date.now())
+    )
+    // 定时器不该把进程留住：测试与 CLI 里一次两分钟的等待不该变成退出阻塞。
+    timer.unref?.()
+    pending.timer = timer
+
+    return { confirmationId, stepIndex: request.stepIndex, tool: request.tool, riskLevel: request.riskLevel, argsRedacted, summary, expiresAt, wait }
+  }
+
+  /**
+   * 人的答复：确认 / 提意见退回 / 取消。
+   *
+   * 取消**不在这里收口**：只把 `{kind:'cancelled'}` 交回 runtime，终态由既有取消路径写，
+   * 否则两条路径会撞上「终态只写一次」的条件 UPDATE。
+   */
+  async decideConfirmation(
+    runId: string,
+    confirmationId: string,
+    decision: 'confirm' | 'comment' | 'cancel',
+    viewerId: string,
+    comment?: string
+  ): Promise<DecideResult> {
+    const run = await this.#store.get(runId)
+    // 不区分「run 不存在」「不是你的 run」「确认不属于这个 run」：一律 404 同一种文案。
+    if (!run || run.ownerId !== viewerId) return { outcome: 'confirmation_not_found' }
+
+    const state = this.#runs.get(runId)
+    const pending = state?.pending.get(confirmationId)
+    if (state === undefined || pending === undefined) {
+      // 本进程没有等待者，但记录可能还在库里：查库区分「已经裁决过」与「查无此确认」。
+      // 这个探针本身是条件 UPDATE，对已裁决的行不改任何东西；对「库里有、进程里没人等」的
+      // 遗留行（重启前留下的），按超时结掉才是诚实的——它已经不可能被交付了。
+      const probe = await this.#store.decideConfirmation(confirmationId, 'expired', new Date().toISOString())
+      if (!probe.applied) {
+        if (probe.record === undefined || probe.record.runId !== runId) return { outcome: 'confirmation_not_found' }
+        return { outcome: 'already_decided', decision: probe.record.decision }
+      }
+      return { outcome: 'already_decided', decision: 'expired' }
+    }
+    if (this.#confirmations === undefined) return { outcome: 'unavailable' }
+
+    // 已经过了有效期就不要再接受「确认」：令牌铸出来的 exp 只会更早，交付过去必然验不过。
+    // 先把它结掉，并如实回报「已过期」，而不是让用户以为点了确认就生效。
+    if (Date.parse(pending.expiresAt) <= Date.now()) {
+      await this.#expirePending(runId, confirmationId)
+      return { outcome: 'already_decided', decision: 'expired' }
+    }
+
+    // 先铸牌再写裁决：铸牌失败（密钥没配好）时记录仍是「在等」，修好配置还能重试一次，
+    // 而不是留下一条「已确认但没人能验」的死记录。
+    let minted: string | undefined
+    if (decision === 'confirm') {
+      try {
+        minted = this.#confirmations.mint(
+          { runId: pending.runId, stepIndex: pending.stepIndex, toolName: pending.tool, argsHash: pending.argsHash, actorId: pending.actorId },
+          pending.ttlMinutes
+        )
+      } catch (error) {
+        this.#logger?.error({ err: error, runId, confirmationId }, '确认令牌铸牌失败：密钥不可用')
+        return { outcome: 'unavailable' }
+      }
+    }
+
+    const nowIso = new Date().toISOString()
+    const kind = decision === 'confirm' ? 'confirm' : decision === 'comment' ? 'comment' : 'cancel'
+    const applied = await this.#store.decideConfirmation(confirmationId, kind, nowIso, comment)
+    // 并发裁决：库里先写进去的那次说了算，本次不再铸牌、不再交付。
+    if (!applied.applied) return { outcome: 'already_decided', decision: applied.record?.decision }
+
+    this.#releasePending(state, confirmationId)
+    await this.#resumeAfterConfirmation(state)
+
+    if (minted !== undefined) {
+      // 令牌交回调用方的时刻即视为「用过」：记录 hereby 只用于事后判断，
+      // 真正的验签在 runtime，重复交付由裁决的条件 UPDATE 拦住。
+      try {
+        await this.#store.consumeConfirmation(confirmationId, nowIso)
+      } catch (error) {
+        this.#logger?.warn({ err: error, runId, confirmationId }, '确认记录标记已使用失败')
+      }
+      pending.settle({ kind: 'token', token: minted })
+    } else if (decision === 'comment') {
+      pending.settle({ kind: 'rejected', comment })
+    } else {
+      pending.settle({ kind: 'cancelled' })
+      // 先让 runtime 拿到「取消」，再由既有取消路径收口；顺序反了会先 abort 再结 Promise，
+      // 效果一样但更难解释，这里保持因果顺序。
+      void this.cancel(runId, viewerId)
+    }
+
+    return { outcome: 'accepted', decision: kind, expiresAt: pending.expiresAt }
+  }
+
+  /** 超时：写 `expired` 记录并让 runtime 拿到 `expired`，由它把这次调用判成失败。 */
+  async #expirePending(runId: string, confirmationId: string): Promise<void> {
+    const state = this.#runs.get(runId)
+    const pending = state?.pending.get(confirmationId)
+    if (state === undefined || pending === undefined) return
+
+    try {
+      const result = await this.#store.decideConfirmation(confirmationId, 'expired', new Date().toISOString())
+      // 人在最后一刻确认了：以库里的结论为准，这次超时什么都不做。
+      if (!result.applied) return
+    } catch (error) {
+      this.#logger?.warn({ err: error, runId, confirmationId }, '确认超时写入失败，仍按超时结束这次等待')
+    }
+
+    this.#releasePending(state, confirmationId)
+    await this.#resumeAfterConfirmation(state)
+    pending.settle({ kind: 'expired' })
+  }
+
+  /**
+   * run 被取消或超时时把还在等的确认全部结掉。
+   *
+   * 这是「悬空 Promise」的唯一出口：任务正卡在 gate 的 `await` 上，abort 不会替它落地；
+   * 不结它，那次调用永远等下去，循环不结束、SSE 也不收尾，收口更等不到。
+   * 两个中止入口（`cancel()` 与超时定时器）都主动调它——不留「收口时再兜一次」的分支，
+   * 因为那条分支没有任何用例能咬住，只会变成下一个人以为存在的保证。
+   */
+  async #clearPending(state: RunState, decision: ConfirmationDecision, reason: 'cancelled' | 'expired'): Promise<void> {
+    if (state.pending.size === 0) return
+
+    const kind = reason === 'expired' ? 'expired' : 'cancel'
+    for (const [id, pending] of [...state.pending]) {
+      this.#releasePending(state, id)
+      try {
+        await this.#store.decideConfirmation(id, kind, new Date().toISOString())
+      } catch (error) {
+        this.#logger?.warn({ err: error, runId: state.id, confirmationId: id }, '确认记录随 run 收口时写入失败')
+      }
+      pending.settle(decision)
+    }
+  }
+
+  #releasePending(state: RunState, confirmationId: string): void {
+    const pending = state.pending.get(confirmationId)
+    if (pending?.timer !== undefined) clearTimeout(pending.timer)
+    state.pending.delete(confirmationId)
+  }
+
+  /** 等待结束后回到 Running；run 已经不在执行态时静默跳过（收口路径会处理终态）。 */
+  async #resumeAfterConfirmation(state: RunState): Promise<void> {
+    if (state.status !== 'AwaitingConfirmation' || state.done) return
+    try {
+      await this.#transition(state.id, 'Running')
+    } catch (error) {
+      this.#logger?.warn({ err: error, runId: state.id }, '确认结束后回到 Running 失败')
+    }
+  }
+
   /** 等待活跃 run 结束；超时后交由调用方决定是否强制退出。 */
   async shutdown(timeoutMs = 5000): Promise<void> {
     const active = [...this.#runs.values()].map((state) => state.finished)
@@ -311,6 +624,9 @@ export class RunHub {
       state.stopReason = 'cancelled'
       state.controller.abort('cancelled')
     }
+    // 正在等人确认的那次调用必须在这里结掉：abort 不会自动让 gate 的 Promise 落地，
+    // 不结它，任务就永远停在那次 `await` 上，收口也永远等不到。
+    await this.#clearPending(state, { kind: 'cancelled' }, 'cancelled')
     return 'accepted'
   }
 
@@ -354,6 +670,9 @@ export class RunHub {
         ? setTimeout(() => {
             state.stopReason ??= 'timeout'
             state.controller.abort('timeout')
+            // 与取消同理：任务正卡在确认的 `await` 上，abort 不会替它落地。
+            // 这里必须主动结掉，否则收口永远等不到那个已经中止的任务。
+            void this.#clearPending(state, { kind: 'expired' }, 'expired')
           }, timeoutMs)
         : undefined
 

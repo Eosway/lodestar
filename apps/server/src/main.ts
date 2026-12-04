@@ -1,9 +1,9 @@
-import { CapsetLoadError, confirmationSecretProblem, createFetchTransport } from '@eosway/lodestar-runtime'
+import { CapsetLoadError, confirmationSecretProblem, createFetchTransport, redact, signConfirmation } from '@eosway/lodestar-runtime'
 import { loadCapset } from '@eosway/lodestar-runtime/node'
 import { isWriteKind } from '@eosway/lodestar-spec'
 import { pino } from 'pino'
 
-import { createAgentRunner } from './agent-runner.js'
+import { createAgentRunner, renderSummary } from './agent-runner.js'
 import { optionalNumber, required } from './env.js'
 import { createHttpServer } from './http.js'
 import { createDevIdentityResolver, createHeaderIdentityResolver } from './identity.js'
@@ -115,7 +115,21 @@ const identity =
       })
     : createHeaderIdentityResolver()
 
-const hub = new RunHub({ store, logger })
+const hub = new RunHub({
+  store,
+  logger,
+  // 铸牌与会话记账分开放：Hub 知道「谁在等」，runtime 知道「令牌长什么样」。
+  confirmations:
+    confirmationSecret === undefined
+      ? undefined
+      : {
+          mint: (binding, ttlMinutes) => signConfirmation({ ...binding, exp: Math.floor(Date.now() / 60_000) + ttlMinutes }, confirmationSecret),
+          redactArgs: (args) => redact(args).value,
+          // 模板由 capset 给、渲染在这里：Hub 只拿到一句现成的话，不关心模板语法。
+          // 传进去的入参已经是脱敏后的，模板里写 `{{token}}` 也不会漏原文。
+          summarize: (input) => renderSummary(capset.registry.get(input.tool)?.manifest.confirmation?.summaryTemplate, input.argsRedacted),
+        },
+})
 await hub.reconcile()
 
 const scopeEntry = scopeLog(capset.dataScopes)
@@ -131,6 +145,8 @@ const run = createAgentRunner({
   systemPrompt: '你是航标，一个受治理的业务执行助手。需要业务数据时必须调用工具，不要编造数字。',
   maxToolCalls: optionalNumber('LODESTAR_MAX_TOOL_CALLS') ?? 8,
   confirmationSecret,
+  // 同一把密钥既用来验也用来铸：铸牌在 Hub、验签在 runtime，口径由 `signConfirmation` 统一。
+  confirmations: confirmationSecret === undefined ? undefined : hub,
   readStatus: (runId) => hub.status(runId),
   logger,
 })

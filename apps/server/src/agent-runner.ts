@@ -1,11 +1,90 @@
 import type { StreamFn } from '@earendil-works/pi-agent-core'
 import type { Api, Model } from '@earendil-works/pi-ai'
-import type { AuditSink, RuntimeContext, RuntimeTask, ToolRegistry, Transport } from '@eosway/lodestar-runtime'
-import type { SseEnvelope, TaskStatus } from '@eosway/lodestar-spec'
+import type { AuditSink, ConfirmationGate, RuntimeContext, RuntimeTask, ToolRegistry, Transport } from '@eosway/lodestar-runtime'
+import type { SseEnvelope, TaskStatus, ConfirmationRequiredPayload } from '@eosway/lodestar-spec'
 import { EventTranslator, createAgent } from '@eosway/lodestar-runtime'
 
+import type { ConfirmationRequestView, ConfirmationSession } from './run-hub.js'
 import type { RequestIdentity } from './identity.js'
 import type { RunHubLogger, RunTask } from './run-hub.js'
+
+/** 谁在等、等到什么时候——由 RunHub 记账；runner 只负责把材料递过去、把事件发出去。 */
+export interface ConfirmationSessions {
+  beginConfirmation(request: ConfirmationRequestView & { readonly expiresAt?: string }): Promise<ConfirmationSession | undefined>
+}
+
+/** 事件出口的最小形状：`EventTranslator` 直接满足，测试可以给个假的。 */
+export interface ConfirmationEventSink {
+  emit(type: 'confirmation.required', payload: ConfirmationRequiredPayload): SseEnvelope
+}
+
+/**
+ * 渲染 `confirmation.summaryTemplate`：支持 `{{参数名}}`（点号取嵌套字段）。
+ *
+ * 解析不到的占位符**原样保留**：宁可让人看见「模板没填好」，也不要静默渲染成空串——
+ * 后者会让一句「确认关闭 {{alarmId}}」变成「确认关闭」，看起来像数据丢了。
+ */
+export function renderSummary(template: string | undefined, args: unknown): string | undefined {
+  if (template === undefined) return undefined
+  const text = template.trim()
+  if (text.length === 0) return undefined
+
+  return text.replace(/\{\{\s*([\w.]+)\s*\}\}/g, (placeholder: string, path: string) => {
+    const value = path
+      .split('.')
+      .reduce<unknown>((current, key) => (typeof current === 'object' && current !== null ? (current as Record<string, unknown>)[key] : undefined), args)
+    if (value === undefined || value === null) return placeholder
+    return typeof value === 'object' ? JSON.stringify(value) : String(value)
+  })
+}
+
+/**
+ * 把「请人确认」接到事件流与记账方上。
+ *
+ * 事件里的 `stepIndex`/工具/摘要全部取自 `session`（与落表同一份），
+ * 不在这里重新计算：弹出的号与令牌绑定的号必须是同一个，否则下一轮循环推进后
+ * 令牌立刻失效，用户会看到二次弹窗。
+ */
+export function createConfirmationGate(options: {
+  readonly runId: string
+  readonly sessions: ConfirmationSessions
+  readonly sink: ConfirmationEventSink
+  readonly emit: (envelope: SseEnvelope) => void
+  readonly signal: AbortSignal
+}): ConfirmationGate {
+  return {
+    async request(request) {
+      // 已经中止的 run 不该再打扰人：直接按取消交回去，让既有取消路径收口。
+      if (options.signal.aborted) return { kind: 'cancelled' }
+
+      const session = await options.sessions.beginConfirmation({
+        runId: options.runId,
+        stepIndex: request.stepIndex,
+        tool: request.tool,
+        riskLevel: request.riskLevel,
+        args: request.args,
+        argsHash: request.argsHash,
+        actorId: request.actorId,
+        expiresAt: request.expiresAt,
+      })
+      // 没能进入等待（状态已不允许）也按取消处理：这次调用不会再被放行。
+      if (session === undefined) return { kind: 'cancelled' }
+
+      options.emit(
+        options.sink.emit('confirmation.required', {
+          confirmationId: session.confirmationId,
+          stepIndex: session.stepIndex,
+          tool: session.tool,
+          riskLevel: session.riskLevel,
+          argsRedacted: session.argsRedacted,
+          summary: session.summary,
+          expiresAt: session.expiresAt,
+        })
+      )
+      return session.wait
+    },
+  }
+}
 
 /** 有工具调用且全部失败时，任务没有产出可验证的业务结果。 */
 export function resolveRunStatus(attempted: number, succeeded: number): 'completed' | 'failed' {
@@ -66,6 +145,8 @@ export interface AgentRunnerOptions {
   readonly confirmationSecret?: string
   /** 读取 run 的实时状态；缺省时沿用静态 status。 */
   readonly readStatus?: (runId: string) => TaskStatus | undefined
+  /** 会话内确认的记账方；缺省时 gate 不接，缺令牌的写调用照旧立刻报 `CONFIRMATION_REQUIRED`。 */
+  readonly confirmations?: ConfirmationSessions
   /** 异常留痕出口；缺省不记录。形状与 `RunHub` 共用，避免出现第二种日志约定。 */
   readonly logger?: RunHubLogger
 }
@@ -81,10 +162,15 @@ export function createAgentRunner(options: AgentRunnerOptions): (runId: string, 
     const translator = new EventTranslator({ runId, taskId: runId, registry: options.registry })
 
     let step = 0
+
+    const gate: ConfirmationGate | undefined =
+      options.confirmations === undefined ? undefined : createConfirmationGate({ runId, sessions: options.confirmations, sink: translator, emit, signal })
+
     const ctx: RuntimeContext = {
       steps: { next: () => (step += 1) },
       maxToolCalls: options.maxToolCalls,
       confirmationSecret: options.confirmationSecret,
+      confirmation: gate,
       statusProvider: () => options.readStatus?.(runId) ?? options.task.status,
       registry: options.registry,
       transport: options.createTransport(identity),

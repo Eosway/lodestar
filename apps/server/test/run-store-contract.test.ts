@@ -328,3 +328,105 @@ describe.each(implementations)('%s 的审计载荷契约', (_name, make) => {
     }
   })
 })
+
+describe.each(implementations)('%s 的确认记录契约', (_name, make) => {
+  const record = (id: string, requestedAt: string) => ({
+    id,
+    runId: 'run-1',
+    stepIndex: 1,
+    tool: 'alarm.close',
+    argsHash: 'aa01',
+    actorId: 'u1',
+    riskLevel: 'R2',
+    summary: '关闭报警',
+    requestedAt,
+    expiresAt: '2026-11-30T00:02:00.000Z',
+  })
+
+  it('新建后取得到；裁决之后不再是「在等」', async () => {
+    const { store, close } = await make()
+    try {
+      await store.create({ ...base, status: 'Running' })
+      await store.createConfirmation(record('c-1', '2026-11-30T00:00:01.000Z'))
+
+      expect((await store.pendingConfirmationById('c-1'))?.stepIndex).toBe(1)
+      expect(await store.listPendingConfirmations('run-1')).toHaveLength(1)
+
+      const first = await store.decideConfirmation('c-1', 'confirm', '2026-11-30T00:00:05.000Z')
+      expect(first.applied).toBe(true)
+      expect(first.record?.decision).toBe('confirm')
+
+      expect(await store.pendingConfirmationById('c-1')).toBeUndefined()
+      expect(await store.listPendingConfirmations('run-1')).toEqual([])
+    } finally {
+      close()
+    }
+  })
+
+  it('同一确认只裁决一次：第二次返回 applied=false，并带回第一次的结论与意见', async () => {
+    const { store, close } = await make()
+    try {
+      await store.create({ ...base, status: 'Running' })
+      await store.createConfirmation(record('c-1', '2026-11-30T00:00:01.000Z'))
+      await store.decideConfirmation('c-1', 'comment', '2026-11-30T00:00:05.000Z', '要同时派单')
+
+      const second = await store.decideConfirmation('c-1', 'cancel', '2026-11-30T00:00:06.000Z')
+      expect(second.applied).toBe(false)
+      expect(second.record?.decision).toBe('comment')
+      expect(second.record?.comment).toBe('要同时派单')
+      expect(second.record?.decidedAt).toBe('2026-11-30T00:00:05.000Z')
+    } finally {
+      close()
+    }
+  })
+
+  it('不存在的确认：裁决返回空记录，而不是静默成功', async () => {
+    const { store, close } = await make()
+    try {
+      await store.create({ ...base, status: 'Running' })
+      const result = await store.decideConfirmation('missing', 'confirm', '2026-11-30T00:00:05.000Z')
+      expect(result.applied).toBe(false)
+      expect(result.record).toBeUndefined()
+    } finally {
+      close()
+    }
+  })
+
+  it('列表只列未裁决的，并按请求时间升序', async () => {
+    const { store, close } = await make()
+    try {
+      await store.create({ ...base, status: 'Running' })
+      await store.createConfirmation(record('c-2', '2026-11-30T00:00:03.000Z'))
+      await store.createConfirmation(record('c-1', '2026-11-30T00:00:01.000Z'))
+      await store.decideConfirmation('c-2', 'cancel', '2026-11-30T00:00:04.000Z')
+
+      const pending = await store.listPendingConfirmations('run-1')
+      expect(pending.map((item) => item.id)).toEqual(['c-1'])
+    } finally {
+      close()
+    }
+  })
+
+  it('令牌只能被消费一次', async () => {
+    const { store, close } = await make()
+    try {
+      await store.create({ ...base, status: 'Running' })
+      await store.createConfirmation(record('c-1', '2026-11-30T00:00:01.000Z'))
+      await store.decideConfirmation('c-1', 'confirm', '2026-11-30T00:00:05.000Z')
+
+      expect(await store.consumeConfirmation('c-1', '2026-11-30T00:00:06.000Z')).toBe(true)
+      expect(await store.consumeConfirmation('c-1', '2026-11-30T00:00:07.000Z')).toBe(false)
+    } finally {
+      close()
+    }
+  })
+
+  it('run 不存在时不能挂确认：两个实现都抛错', async () => {
+    const { store, close } = await make()
+    try {
+      await expect(store.createConfirmation(record('c-1', '2026-11-30T00:00:01.000Z'))).rejects.toThrow()
+    } finally {
+      close()
+    }
+  })
+})

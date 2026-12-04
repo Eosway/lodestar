@@ -2,6 +2,8 @@ import { isTerminal } from '@eosway/lodestar-spec'
 
 import { RunAlreadyTerminalError } from './errors.js'
 import type {
+  ConfirmationDecisionKind,
+  ConfirmationRecord,
   InvocationFilter,
   InvocationPage,
   PruneOptions,
@@ -48,6 +50,7 @@ export class MemoryRunStore implements RunStore {
   readonly #events = new Map<string, RunEventRecord[]>()
   readonly #invocations = new Map<string, ToolInvocationRecord[]>()
   readonly #idempotency = new Map<string, string>()
+  readonly #confirmations = new Map<string, ConfirmationRecord>()
 
   async create(run: RunRecord): Promise<void> {
     if (this.#runs.has(run.id)) throw new Error(`run 已存在：${run.id}`)
@@ -110,6 +113,46 @@ export class MemoryRunStore implements RunStore {
     if (!events) throw new Error(`run 不存在：${event.runId}`)
     if (events.some((item) => item.seq === event.seq)) throw new Error(`事件 seq 重复：${event.runId}#${event.seq}`)
     events.push(copyEvent(event))
+  }
+
+  async createConfirmation(record: ConfirmationRecord): Promise<void> {
+    if (this.#runs.get(record.runId) === undefined) throw new Error(`run 不存在：${record.runId}`)
+    if (this.#confirmations.has(record.id)) throw new Error(`确认记录重复：${record.id}`)
+    this.#confirmations.set(record.id, { ...record })
+  }
+
+  async pendingConfirmationById(confirmationId: string): Promise<ConfirmationRecord | undefined> {
+    const record = this.#confirmations.get(confirmationId)
+    return record === undefined || record.decision !== undefined ? undefined : { ...record }
+  }
+
+  async listPendingConfirmations(runId: string): Promise<readonly ConfirmationRecord[]> {
+    return [...this.#confirmations.values()]
+      .filter((record) => record.runId === runId && record.decision === undefined)
+      .sort((left, right) => left.requestedAt.localeCompare(right.requestedAt))
+      .map((record) => ({ ...record }))
+  }
+
+  async decideConfirmation(
+    confirmationId: string,
+    decision: ConfirmationDecisionKind,
+    decidedAt: string,
+    comment?: string
+  ): Promise<{ readonly applied: boolean; readonly record?: ConfirmationRecord }> {
+    const current = this.#confirmations.get(confirmationId)
+    if (current === undefined) return { applied: false, record: undefined }
+    if (current.decision !== undefined) return { applied: false, record: { ...current } }
+
+    const next: ConfirmationRecord = { ...current, decision, decidedAt, comment }
+    this.#confirmations.set(confirmationId, next)
+    return { applied: true, record: { ...next } }
+  }
+
+  async consumeConfirmation(confirmationId: string, consumedAt: string): Promise<boolean> {
+    const current = this.#confirmations.get(confirmationId)
+    if (current === undefined || current.consumedAt !== undefined) return false
+    this.#confirmations.set(confirmationId, { ...current, consumedAt })
+    return true
   }
 
   async events(runId: string, afterSeq = 0, limit?: number): Promise<readonly RunEventRecord[]> {

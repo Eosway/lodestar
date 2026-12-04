@@ -6,6 +6,8 @@ import { TERMINAL_STATUSES, type ErrorCode, type SseEventType, type TaskStatus }
 
 import { RunAlreadyTerminalError, StoreBusyError } from './errors.js'
 import type {
+  ConfirmationDecisionKind,
+  ConfirmationRecord,
   InvocationFilter,
   InvocationPage,
   PruneOptions,
@@ -64,6 +66,23 @@ interface InvocationRow {
   readonly output_payload: string | null
 }
 
+interface ConfirmationRow {
+  readonly confirmation_id: string
+  readonly run_id: string
+  readonly step_index: number
+  readonly tool: string
+  readonly args_hash: string
+  readonly actor_id: string
+  readonly risk_level: string
+  readonly summary: string | null
+  readonly requested_at: string
+  readonly expires_at: string
+  readonly decided_at: string | null
+  readonly decision: string | null
+  readonly comment: string | null
+  readonly consumed_at: string | null
+}
+
 function mapRun(row: RunRow): RunRecord {
   return {
     id: row.id,
@@ -88,6 +107,25 @@ function mapEvent(row: EventRow): RunEventRecord {
     type: row.type as SseEventType,
     at: row.at,
     payload: JSON.parse(row.payload) as unknown,
+  }
+}
+
+function mapConfirmation(row: ConfirmationRow): ConfirmationRecord {
+  return {
+    id: row.confirmation_id,
+    runId: row.run_id,
+    stepIndex: Number(row.step_index),
+    tool: row.tool,
+    argsHash: row.args_hash,
+    actorId: row.actor_id,
+    riskLevel: row.risk_level,
+    summary: row.summary ?? undefined,
+    requestedAt: row.requested_at,
+    expiresAt: row.expires_at,
+    decidedAt: row.decided_at ?? undefined,
+    decision: (row.decision as ConfirmationDecisionKind | null) ?? undefined,
+    comment: row.comment ?? undefined,
+    consumedAt: row.consumed_at ?? undefined,
   }
 }
 
@@ -333,6 +371,28 @@ export class SqliteRunStore implements RunStore {
 
       -- 审计分页固定按 run_id 过滤、按 (created_at, id) 排序；索引末尾带 id 让排序也走索引。
       CREATE INDEX IF NOT EXISTS idx_invocations_run_created ON tool_invocations(run_id, created_at, id);
+
+      -- 等待确认的请求：裁决列全为 NULL 即「仍在等」，条件 UPDATE 靠它保证只裁决一次。
+      CREATE TABLE IF NOT EXISTS confirmations (
+        confirmation_id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL,
+        step_index INTEGER NOT NULL,
+        tool TEXT NOT NULL,
+        args_hash TEXT NOT NULL,
+        actor_id TEXT NOT NULL,
+        risk_level TEXT NOT NULL,
+        summary TEXT,
+        requested_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        decided_at TEXT,
+        decision TEXT,
+        comment TEXT,
+        consumed_at TEXT,
+        FOREIGN KEY (run_id) REFERENCES runs(id) ON DELETE CASCADE
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_confirmations_run_pending ON confirmations(run_id, requested_at)
+        WHERE decision IS NULL;
     `)
     this.#ensureRunColumns()
     this.#ensureInvocationColumns()
@@ -506,6 +566,76 @@ export class SqliteRunStore implements RunStore {
 
   #exists(runId: string): boolean {
     return this.#db.prepare('SELECT 1 AS hit FROM runs WHERE id = ?').get(runId) !== undefined
+  }
+
+  async createConfirmation(record: ConfirmationRecord): Promise<void> {
+    this.#write('createConfirmation', () => {
+      this.#db
+        .prepare(
+          `INSERT INTO confirmations (confirmation_id, run_id, step_index, tool, args_hash, actor_id, risk_level, summary, requested_at, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          record.id,
+          record.runId,
+          record.stepIndex,
+          record.tool,
+          record.argsHash,
+          record.actorId,
+          record.riskLevel,
+          record.summary ?? null,
+          record.requestedAt,
+          record.expiresAt
+        )
+    })
+  }
+
+  async pendingConfirmationById(confirmationId: string): Promise<ConfirmationRecord | undefined> {
+    const row = this.#db.prepare('SELECT * FROM confirmations WHERE confirmation_id = ? AND decision IS NULL').get(confirmationId) as
+      ConfirmationRow | undefined
+    return row ? mapConfirmation(row) : undefined
+  }
+
+  async listPendingConfirmations(runId: string): Promise<readonly ConfirmationRecord[]> {
+    const rows = this.#db
+      .prepare('SELECT * FROM confirmations WHERE run_id = ? AND decision IS NULL ORDER BY requested_at ASC')
+      .all(runId) as unknown as ConfirmationRow[]
+    return rows.map(mapConfirmation)
+  }
+
+  /**
+   * 判定与写入同一条 UPDATE：`decision IS NULL` 命中 0 行即别人先裁决了。
+   *
+   * 命中 0 行时回读一次，把「已经确认过/已超时」的那行交给调用方，端点据此回 409 并说明原因；
+   * 行不存在则 `record` 为 `undefined`（404）。
+   */
+  async decideConfirmation(
+    confirmationId: string,
+    decision: ConfirmationDecisionKind,
+    decidedAt: string,
+    comment?: string
+  ): Promise<{ readonly applied: boolean; readonly record?: ConfirmationRecord }> {
+    let changes = 0
+    this.#write('decideConfirmation', () => {
+      changes = Number(
+        this.#db
+          .prepare('UPDATE confirmations SET decision = ?, decided_at = ?, comment = ? WHERE confirmation_id = ? AND decision IS NULL')
+          .run(decision, decidedAt, comment ?? null, confirmationId).changes
+      )
+    })
+
+    const row = this.#db.prepare('SELECT * FROM confirmations WHERE confirmation_id = ?').get(confirmationId) as unknown as ConfirmationRow | undefined
+    return { applied: changes > 0, record: row ? mapConfirmation(row) : undefined }
+  }
+
+  async consumeConfirmation(confirmationId: string, consumedAt: string): Promise<boolean> {
+    let changes = 0
+    this.#write('consumeConfirmation', () => {
+      changes = Number(
+        this.#db.prepare('UPDATE confirmations SET consumed_at = ? WHERE confirmation_id = ? AND consumed_at IS NULL').run(consumedAt, confirmationId).changes
+      )
+    })
+    return changes > 0
   }
 
   async appendEvent(event: RunEventRecord): Promise<void> {

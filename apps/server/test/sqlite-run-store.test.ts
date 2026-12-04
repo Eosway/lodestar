@@ -516,3 +516,41 @@ describe('sqlite 审计载荷', () => {
     })
   })
 })
+
+describe('confirmations 表', () => {
+  it('老库没有这张表时，连接建立就补齐，已有 run 不受影响', async () => {
+    const handle = await openStore()
+    try {
+      await handle.store.create({ ...run, status: 'Running' })
+    } finally {
+      handle.close()
+    }
+
+    // 模拟本轮改动之前的库：整张表不存在。
+    const legacy = new DatabaseSync(handle.path)
+    try {
+      legacy.exec('DROP TABLE confirmations')
+    } finally {
+      legacy.close()
+    }
+
+    const reopened = new SqliteRunStore(handle.path)
+    try {
+      await reopened.createConfirmation({
+        id: 'c-1',
+        runId: run.id,
+        stepIndex: 1,
+        tool: 'alarm.close',
+        argsHash: 'aa01',
+        actorId: 'u1',
+        riskLevel: 'R2',
+        requestedAt: '2026-01-01T00:00:01.000Z',
+        expiresAt: '2026-01-01T00:02:00.000Z',
+      })
+      expect((await reopened.pendingConfirmationById('c-1'))?.tool).toBe('alarm.close')
+      expect((await reopened.get(run.id))?.status).toBe('Running')
+    } finally {
+      reopened.close()
+    }
+  })
+})

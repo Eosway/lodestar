@@ -1,0 +1,575 @@
+import { randomUUID } from 'node:crypto'
+
+import type { Binding, ToolManifest } from '@eosway/lodestar-capset'
+import type { SseEnvelope } from '@eosway/lodestar-spec'
+import type { FastifyInstance } from 'fastify'
+import { describe, expect, it, vi } from 'vitest'
+
+import {
+  MemoryAuditSink,
+  ToolRegistry,
+  hashInput,
+  redact,
+  runTool,
+  signConfirmation,
+  type ConfirmationDecision,
+  type ConfirmationGate,
+  type RuntimeContext,
+  type ToolRunResult,
+  type Transport,
+  type TransportRequest,
+} from '@eosway/lodestar-runtime'
+
+import { createConfirmationGate, renderSummary, type ConfirmationSessions } from '../src/agent-runner.js'
+import { createHttpServer } from '../src/http.js'
+import { createHeaderIdentityResolver } from '../src/identity.js'
+import { RunHub } from '../src/run-hub.js'
+import { MemoryRunStore } from '../src/store/index.js'
+
+const SECRET = 'confirmation-test-secret'
+const RUN_ID = 'run-1'
+
+const alice = {
+  authorization: 'Bearer alice-token',
+  'x-lodestar-user': 'v1;id=u1;u=alice',
+  'x-lodestar-permissions': 'alarm:close',
+}
+
+const bob = {
+  authorization: 'Bearer bob-token',
+  'x-lodestar-user': 'v1;id=u2;u=bob',
+  'x-lodestar-permissions': 'alarm:close',
+}
+
+const closeManifest = {
+  name: 'alarm.close',
+  version: '1.0.0',
+  title: '关闭报警',
+  description: '把指定报警置为已处置。',
+  domain: 'alarm',
+  kind: 'business.command',
+  granularity: 'C2',
+  riskLevel: 'R2',
+  executionPlane: 'backend',
+  reversibility: 'compensatable',
+  permissions: ['alarm:close'],
+  inputSchema: { type: 'object' },
+  outputSchema: { type: 'object' },
+  semantics: { effect: '关闭报警' },
+  confirmation: { required: true, ttlSeconds: 120 },
+  idempotency: { required: true },
+  timeoutMs: 15000,
+  retry: { maxAttempts: 0 },
+  audit: { logInput: true, logOutput: true },
+} as unknown as ToolManifest
+
+const closeBinding: Binding = {
+  tool: 'alarm.close',
+  request: {
+    type: 'http',
+    method: 'POST',
+    path: '/api/alert/data/close',
+    body: { ids: '$.items[*].alarmId', handleResult: '$.handleResult' },
+    successWhen: { path: '$.code', equals: 0 },
+  },
+}
+
+/** `token` 是故意放进参数里的敏感值：确认事件里必须是脱敏后的样子。 */
+const ARGS = { items: [{ alarmId: 'A001' }], handleResult: 'fixed', token: 'sk-live-confirmation' }
+
+interface Harness {
+  readonly hub: RunHub
+  readonly store: MemoryRunStore
+  readonly app: FastifyInstance
+  readonly requests: TransportRequest[]
+  readonly results: ToolRunResult[]
+  readonly decisions: ConfirmationDecision[]
+  /** 铸牌时收到的绑定与有效期口径：用来钉住「令牌绑的是哪一轮、过期按什么单位算」。 */
+  readonly minted: Array<{ readonly stepIndex: number; readonly ttlMinutes: number }>
+  start(options?: { readonly timeoutMs?: number }): Promise<boolean>
+}
+
+/**
+ * 尽量贴近生产的装配：Hub 负责记账与铸牌、任务侧走真实的 `runTool`；
+ * 铸牌用 `signConfirmation`、脱敏用 `redact()`，与 `main.ts` 同源。
+ */
+function createHarness(options: { readonly ttlMs?: number; readonly summaryTemplate?: string } = {}): Harness {
+  const store = new MemoryRunStore()
+  const requests: TransportRequest[] = []
+  const results: ToolRunResult[] = []
+  const decisions: ConfirmationDecision[] = []
+  const minted: Array<{ stepIndex: number; ttlMinutes: number }> = []
+  const manifest =
+    options.summaryTemplate === undefined
+      ? closeManifest
+      : ({ ...closeManifest, confirmation: { required: true, ttlSeconds: 120, summaryTemplate: options.summaryTemplate } } as unknown as ToolManifest)
+
+  const hub = new RunHub({
+    store,
+    confirmations: {
+      ttlMs: options.ttlMs,
+      mint: (binding, ttlMinutes) => {
+        minted.push({ stepIndex: binding.stepIndex, ttlMinutes })
+        return signConfirmation({ ...binding, exp: Math.floor(Date.now() / 60_000) + ttlMinutes }, SECRET)
+      },
+      redactArgs: (args) => redact(args).value,
+      // 与 `main.ts` 同源：模板来自 capset，渲染在这里，喂进去的是脱敏后的入参。
+      summarize: (input) => renderSummary(manifest.confirmation?.summaryTemplate, input.argsRedacted),
+    },
+  })
+
+  const transport: Transport = {
+    async request(request) {
+      requests.push(request)
+      return { status: 200, data: { code: 0, data: { ids: ['A001'] } } }
+    },
+  }
+
+  const task = buildTask({ hub, transport, requests, results, decisions, manifest })
+  const app = createHttpServer({ hub, identity: createHeaderIdentityResolver(), heartbeatMs: 60_000, logger: false, createTask: () => task })
+
+  return {
+    hub,
+    store,
+    app,
+    requests,
+    results,
+    decisions,
+    minted,
+    start: (startOptions) => hub.start(RUN_ID, '关闭报警', { id: 'u1', name: 'alice' }, task, startOptions ?? {}),
+  }
+}
+
+function buildTask(input: {
+  readonly hub: RunHub
+  readonly transport: Transport
+  readonly requests: TransportRequest[]
+  readonly results: ToolRunResult[]
+  readonly decisions: ConfirmationDecision[]
+  readonly manifest: ToolManifest
+}) {
+  return async (_prompt: string, emit: (envelope: SseEnvelope) => void, signal: AbortSignal): Promise<void> => {
+    let seq = 0
+    const send = (type: SseEnvelope['type'], payload: unknown): void => {
+      seq += 1
+      emit({ v: 1, seq, runId: RUN_ID, type, at: new Date().toISOString(), payload } as SseEnvelope)
+    }
+
+    send('run.start', { conversationId: RUN_ID, actor: { id: 'u1', name: 'alice' } })
+
+    const gate: ConfirmationGate = {
+      async request(request) {
+        const session = await input.hub.beginConfirmation({
+          runId: RUN_ID,
+          stepIndex: request.stepIndex,
+          tool: request.tool,
+          riskLevel: request.riskLevel,
+          args: request.args,
+          argsHash: request.argsHash,
+          actorId: request.actorId,
+          expiresAt: request.expiresAt,
+        })
+        if (session === undefined) return { kind: 'cancelled' }
+
+        send('confirmation.required', {
+          confirmationId: session.confirmationId,
+          stepIndex: session.stepIndex,
+          tool: session.tool,
+          riskLevel: session.riskLevel,
+          argsRedacted: session.argsRedacted,
+          summary: session.summary,
+          expiresAt: session.expiresAt,
+        })
+        const decision = await session.wait
+        input.decisions.push(decision)
+        return decision
+      },
+    }
+
+    let step = 0
+    const ctx: RuntimeContext = {
+      steps: { next: () => (step += 1) },
+      registry: new ToolRegistry().register({ manifest: input.manifest, binding: closeBinding }),
+      transport: input.transport,
+      audit: new MemoryAuditSink(),
+      actor: { id: 'u1', name: 'alice', permissions: ['alarm:close'] },
+      task: { id: RUN_ID, status: 'Running', granularity: 'C3' },
+      confirmationSecret: SECRET,
+      confirmation: gate,
+      signal,
+    }
+
+    const result = await runTool(ctx, { tool: 'alarm.close', args: ARGS, idempotencyKey: 'idem-1' })
+    input.results.push(result)
+    // 终态按「中止原因优先」定（与 `resolveTerminalOutcome` 同口径）：
+    // 用户取消是 cancelled，超时是 failed；取消时那次调用必然失败，但不改变取消这个事实。
+    const status = signal.aborted ? (signal.reason === 'timeout' ? 'failed' : 'cancelled') : result.ok ? 'completed' : 'failed'
+    send('run.end', { status })
+  }
+}
+
+async function waitFor<T>(read: () => T | undefined, missing: string, timeoutMs = 2000): Promise<T> {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    const value = read()
+    if (value !== undefined) return value
+    if (Date.now() > deadline) throw new Error(`等待超时：${missing}`)
+    await new Promise((resolve) => setTimeout(resolve, 5))
+  }
+}
+
+interface RequiredPayload {
+  readonly confirmationId: string
+  readonly stepIndex: number
+  readonly tool: string
+  readonly riskLevel: string
+  readonly argsRedacted: unknown
+  readonly summary: string
+  readonly expiresAt: string
+}
+
+/** 等到 `confirmation.required` 出现，返回它的载荷。 */
+async function waitForConfirmation(hub: RunHub): Promise<RequiredPayload> {
+  const event = await waitFor(() => hub.readHistory(RUN_ID)?.find((item) => item.type === 'confirmation.required'), `${RUN_ID} 的 confirmation.required`)
+  return event.payload as RequiredPayload
+}
+
+function decide(app: FastifyInstance, confirmationId: string, payload: Record<string, unknown>, headers = alice) {
+  return app.inject({ method: 'POST', url: `/runs/${RUN_ID}/confirmations/${confirmationId}`, headers, payload })
+}
+
+describe('会话内确认：铸牌后端到端可用', () => {
+  it('确认后铸出可验的令牌，工具真的出站，run 收口为 Completed', async () => {
+    const harness = createHarness()
+    await harness.start()
+
+    const payload = await waitForConfirmation(harness.hub)
+    // 三处同一个 stepIndex：事件、落表、令牌绑定（runTool 里 `steps.next()` 给的是 1）。
+    expect(payload.stepIndex).toBe(1)
+    expect(payload.tool).toBe('alarm.close')
+    expect(payload.riskLevel).toBe('R2')
+    // 事件里的入参是脱敏后的样子：原文 token 不该出现在事件里。
+    expect(payload.argsRedacted).toMatchObject({ token: '***' })
+    expect(JSON.stringify(payload.argsRedacted)).not.toContain('sk-live-confirmation')
+    expect(payload.summary).toContain('alarm.close')
+
+    const pending = await harness.store.pendingConfirmationById(payload.confirmationId)
+    expect(pending?.stepIndex).toBe(1)
+    expect(pending?.expiresAt).toBe(payload.expiresAt)
+
+    const response = await decide(harness.app, payload.confirmationId, { decision: 'confirm' })
+    expect(response.statusCode).toBe(202)
+    expect(response.json()).toMatchObject({ confirmationId: payload.confirmationId, decision: 'confirm' })
+
+    await harness.hub.shutdown(2000)
+
+    expect(harness.results).toHaveLength(1)
+    expect(harness.results[0].ok).toBe(true)
+    expect(harness.requests).toHaveLength(1)
+    // 铸牌时绑的就是这一轮（stepIndex 1），有效期口径是分钟（ttlSeconds 120 → 2 分钟）。
+    // 写成秒口径（120）会让令牌活 120 分钟，虽然不报错，但那是另一个约定。
+    expect(harness.minted).toEqual([{ stepIndex: 1, ttlMinutes: 2 }])
+    expect((await harness.store.get(RUN_ID))?.status).toBe('Completed')
+  })
+
+  it('提意见退回：工具不出站，该次调用以 CONFIRMATION_REJECTED 失败，理由留在记录里', async () => {
+    const harness = createHarness()
+    await harness.start()
+
+    const payload = await waitForConfirmation(harness.hub)
+    const response = await decide(harness.app, payload.confirmationId, { decision: 'comment', comment: '要同时派单' })
+    expect(response.statusCode).toBe(202)
+
+    await harness.hub.shutdown(2000)
+
+    expect(harness.requests).toHaveLength(0)
+    expect(harness.results[0].ok).toBe(false)
+    if (!harness.results[0].ok) {
+      expect(harness.results[0].code).toBe('CONFIRMATION_REJECTED')
+      expect(harness.results[0].reason).toBe('CONFIRMATION_REJECTED_BY_ACTOR')
+    }
+    expect((await harness.store.get(RUN_ID))?.status).toBe('Failed')
+
+    // 再裁决一次拿回当时的结论与意见：同一确认只能裁决一次。
+    const again = await harness.store.decideConfirmation(payload.confirmationId, 'confirm', new Date().toISOString())
+    expect(again.applied).toBe(false)
+    expect(again.record?.decision).toBe('comment')
+    expect(again.record?.comment).toBe('要同时派单')
+  })
+
+  it('capset 给了 summaryTemplate 就用它渲染，且喂进去的是脱敏后的入参', async () => {
+    const harness = createHarness({ summaryTemplate: '确认关闭 {{items.0.alarmId}}，令 `{{token}}` 作废（{{missingKey}}）' })
+    await harness.start()
+
+    const payload = await waitForConfirmation(harness.hub)
+    expect(payload.summary).toBe('确认关闭 A001，令 `***` 作废（{{missingKey}}）')
+
+    const response = await decide(harness.app, payload.confirmationId, { decision: 'cancel' })
+    expect(response.statusCode).toBe(202)
+    await harness.hub.shutdown(2000)
+  })
+
+  it('renderSummary：空模板不产出摘要，未命中的占位符原样保留', () => {
+    expect(renderSummary(undefined, { a: 1 })).toBeUndefined()
+    expect(renderSummary('   ', { a: 1 })).toBeUndefined()
+    expect(renderSummary('关闭 {{a}} / {{nope}}', { a: 1 })).toBe('关闭 1 / {{nope}}')
+    // 对象值走 JSON：不展开成 `[object Object]`，排查时还能看出结构。
+    expect(renderSummary('{{a}}', { a: { b: 2 } })).toBe('{"b":2}')
+  })
+})
+
+describe('会话内确认：人与时间', () => {
+  it('超时：记录落 expired，运行时拿到 expired 而不是一直等', async () => {
+    const store = new MemoryRunStore()
+    const hub = new RunHub({
+      store,
+      confirmations: { ttlMs: 20, mint: (binding, ttlMinutes) => signConfirmation({ ...binding, exp: Math.floor(Date.now() / 60_000) + ttlMinutes }, SECRET) },
+    })
+
+    let captured = ''
+    const decision = await new Promise<ConfirmationDecision>((resolve, reject) => {
+      const task = async (): Promise<void> => {
+        const session = await hub.beginConfirmation({
+          runId: RUN_ID,
+          stepIndex: 1,
+          tool: 'alarm.close',
+          riskLevel: 'R2',
+          args: ARGS,
+          argsHash: hashInput(ARGS),
+          actorId: 'u1',
+        })
+        if (session === undefined) {
+          reject(new Error('没能进入等待'))
+          return
+        }
+        captured = session.confirmationId
+        resolve(await session.wait)
+      }
+      void hub.start(RUN_ID, '关闭报警', { id: 'u1' }, task).catch(reject)
+    })
+
+    expect(decision).toEqual({ kind: 'expired' })
+    // 记录里的结论也必须落成 expired，而不是一条永远「还在等」的行。
+    const again = await store.decideConfirmation(captured, 'confirm', new Date().toISOString())
+    expect(again.applied).toBe(false)
+    expect(again.record?.decision).toBe('expired')
+  })
+
+  it('过了有效期再来确认：不铸牌，按「已过期」回绝而不是发一张验不过的令牌', async () => {
+    const store = new MemoryRunStore()
+    const minted: string[] = []
+    const hub = new RunHub({
+      store,
+      confirmations: {
+        ttlMs: 60_000,
+        mint: (binding, ttlMinutes) => {
+          minted.push(`${binding.toolName}@${binding.stepIndex}`)
+          return signConfirmation({ ...binding, exp: Math.floor(Date.now() / 60_000) + ttlMinutes }, SECRET)
+        },
+      },
+    })
+
+    let captured = ''
+    let expiresAt = ''
+    let decision: ConfirmationDecision | undefined
+    const task = async (): Promise<void> => {
+      const session = await hub.beginConfirmation({
+        runId: RUN_ID,
+        stepIndex: 1,
+        tool: 'alarm.close',
+        riskLevel: 'R2',
+        args: ARGS,
+        argsHash: hashInput(ARGS),
+        actorId: 'u1',
+      })
+      if (session === undefined) return
+      captured = session.confirmationId
+      expiresAt = session.expiresAt
+      decision = await session.wait
+    }
+    void hub.start(RUN_ID, '关闭报警', { id: 'u1' }, task)
+    await waitFor(() => (captured === '' ? undefined : captured), 'confirmationId')
+
+    // 只把墙上的时钟推过 expiresAt，不推定时器：这正是「超时回调还没轮到、人已经点了确认」的窗口。
+    vi.useFakeTimers({ toFake: ['Date'] })
+    try {
+      vi.setSystemTime(new Date(Date.parse(expiresAt) + 1_000))
+      const result = await hub.decideConfirmation(RUN_ID, captured, 'confirm', 'u1')
+      expect(result).toEqual({ outcome: 'already_decided', decision: 'expired' })
+      expect(minted).toEqual([])
+    } finally {
+      vi.useRealTimers()
+    }
+
+    await hub.shutdown(2000)
+    // 运行时拿到的是「过期」而不是「确认了」：否则它会拿一张铸不出来的令牌去出站。
+    expect(decision).toEqual({ kind: 'expired' })
+    const record = await store.pendingConfirmationById(captured)
+    expect(record).toBeUndefined()
+  })
+
+  it('同一确认被裁决两次：第二次不改结论，并带回第一次的结果', async () => {
+    const harness = createHarness()
+    await harness.start()
+
+    const payload = await waitForConfirmation(harness.hub)
+    expect((await decide(harness.app, payload.confirmationId, { decision: 'confirm' })).statusCode).toBe(202)
+
+    const second = await decide(harness.app, payload.confirmationId, { decision: 'cancel' })
+    expect(second.statusCode).toBe(409)
+    expect(second.json()).toEqual({ error: 'confirmation_already_decided', decision: 'confirm' })
+
+    await harness.hub.shutdown(2000)
+  })
+
+  it('别人的 run、不存在的确认、非法 decision 各有各的错', async () => {
+    const harness = createHarness()
+    await harness.start()
+    const payload = await waitForConfirmation(harness.hub)
+
+    // 别人的 run 与「查无此确认」返回同一个 404：两者都是「你看不到这个东西」，
+    // 分开报会把「这个 confirmationId 存在」这件事漏给不该知道的人。
+    const foreign = await decide(harness.app, payload.confirmationId, { decision: 'confirm' }, bob)
+    expect(foreign.statusCode).toBe(404)
+    expect(foreign.json()).toEqual({ error: 'confirmation_not_found' })
+
+    const missing = await decide(harness.app, `missing-${randomUUID()}`, { decision: 'confirm' })
+    expect(missing.statusCode).toBe(404)
+    expect(missing.json()).toEqual({ error: 'confirmation_not_found' })
+
+    const invalid = await decide(harness.app, payload.confirmationId, { decision: 'approve' })
+    expect(invalid.statusCode).toBe(400)
+    expect(invalid.json()).toMatchObject({ error: 'invalid_decision' })
+
+    // 提意见却没有意见：它必须与「取消」能分开，所以正文要求非空。
+    const emptyComment = await decide(harness.app, payload.confirmationId, { decision: 'comment', comment: '  ' })
+    expect(emptyComment.statusCode).toBe(400)
+    expect(emptyComment.json()).toMatchObject({ error: 'invalid_comment' })
+
+    await decide(harness.app, payload.confirmationId, { decision: 'cancel' })
+    await harness.hub.shutdown(2000)
+  })
+})
+
+describe('会话内确认：取消与悬空 Promise', () => {
+  it('等待期间被取消：gate 的 Promise 必须落地，run 收口为 Cancelled', async () => {
+    const harness = createHarness()
+    await harness.start()
+    await waitForConfirmation(harness.hub)
+
+    const response = await harness.app.inject({ method: 'POST', url: `/runs/${RUN_ID}/cancel`, headers: alice })
+    expect(response.statusCode).toBe(202)
+
+    // 这一行如果挂住，就是「悬空 Promise」：那次调用永远等不到结论，run 也收不了尾。
+    await harness.hub.shutdown(2000)
+
+    expect(harness.results).toHaveLength(1)
+    expect(harness.results[0].ok).toBe(false)
+    if (!harness.results[0].ok) expect(harness.results[0].code).toBe('CONFIRMATION_CANCELLED')
+    expect((await harness.store.get(RUN_ID))?.status).toBe('Cancelled')
+  })
+
+  it('run 超时：等待中的确认按 expired 结掉，run 收口 Failed + TIMEOUT', async () => {
+    const harness = createHarness({ ttlMs: 60_000 })
+    await harness.start({ timeoutMs: 40 })
+    await waitForConfirmation(harness.hub)
+
+    // 同样是悬空 Promise 的入口：超时中止不会自己去结 gate 的 Promise，收口路径必须代劳。
+    await harness.hub.shutdown(2000)
+
+    expect(harness.decisions).toEqual([{ kind: 'expired' }])
+    const saved = await harness.store.get(RUN_ID)
+    expect(saved?.status).toBe('Failed')
+    expect(saved?.errorCode).toBe('TIMEOUT')
+  })
+
+  it('run 结束后仍能从历史端点读到 confirmation.required，字段与记录一致', async () => {
+    const harness = createHarness()
+    await harness.start()
+    const payload = await waitForConfirmation(harness.hub)
+    await decide(harness.app, payload.confirmationId, { decision: 'confirm' })
+    await harness.hub.shutdown(2000)
+
+    const history = await harness.app.inject({ method: 'GET', url: `/runs/${RUN_ID}/events/history`, headers: alice })
+    expect(history.statusCode).toBe(200)
+    const items = history.json().items as Array<{ type: string; payload: { confirmationId?: string; stepIndex?: number } }>
+    const event = items.find((item) => item.type === 'confirmation.required')
+    expect(event?.payload).toMatchObject({ confirmationId: payload.confirmationId, stepIndex: payload.stepIndex })
+  })
+})
+
+describe('createConfirmationGate：事件与记账用同一份 session', () => {
+  const request = {
+    runId: RUN_ID,
+    stepIndex: 7,
+    tool: 'alarm.close',
+    riskLevel: 'R2' as const,
+    args: ARGS,
+    argsHash: hashInput(ARGS),
+    actorId: 'u1',
+  }
+
+  function session() {
+    const decision: ConfirmationDecision = { kind: 'token', token: 'signed' }
+    return {
+      confirmationId: 'conf-1',
+      // 故意与请求里的 7 不同：事件必须取 session 的号，不能拿请求里的重算。
+      stepIndex: 8,
+      tool: 'alarm.close',
+      riskLevel: 'R2' as const,
+      argsRedacted: { token: '***' },
+      summary: '调用 alarm.close',
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      wait: Promise.resolve(decision),
+    }
+  }
+
+  const sink = {
+    emit: (type: 'confirmation.required', payload: unknown) => ({ v: 1 as const, seq: 9, runId: RUN_ID, type, at: new Date().toISOString(), payload }),
+  }
+
+  it('发出的事件字段就是 session 的字段，返回的决策就是 session 的决策', async () => {
+    const emitted: Array<{ type: string; payload: Record<string, unknown> }> = []
+    const gate = createConfirmationGate({
+      runId: RUN_ID,
+      sessions: { beginConfirmation: async () => session() } as unknown as ConfirmationSessions,
+      sink: sink as never,
+      emit: (envelope) => emitted.push({ type: envelope.type, payload: envelope.payload as Record<string, unknown> }),
+      signal: new AbortController().signal,
+    })
+
+    await expect(gate.request(request)).resolves.toEqual({ kind: 'token', token: 'signed' })
+    expect(emitted).toHaveLength(1)
+    expect(emitted[0].type).toBe('confirmation.required')
+    expect(emitted[0].payload).toMatchObject({ confirmationId: 'conf-1', stepIndex: 8, tool: 'alarm.close', riskLevel: 'R2' })
+    // 事件里的入参用 session 那份（已脱敏），不是请求里的原文。
+    expect(JSON.stringify(emitted[0].payload)).not.toContain('sk-live-confirmation')
+  })
+
+  it('run 已中止时不再打扰人；没能进入等待时按取消交回', async () => {
+    const aborted = new AbortController()
+    aborted.abort('cancelled')
+
+    const gate = createConfirmationGate({
+      runId: RUN_ID,
+      sessions: {
+        beginConfirmation: async () => {
+          throw new Error('不该被调用')
+        },
+      },
+      sink: sink as never,
+      emit: () => {},
+      signal: aborted.signal,
+    })
+    await expect(gate.request(request)).resolves.toEqual({ kind: 'cancelled' })
+
+    const notStarted = createConfirmationGate({
+      runId: RUN_ID,
+      sessions: { beginConfirmation: async () => undefined },
+      sink: sink as never,
+      emit: () => {},
+      signal: new AbortController().signal,
+    })
+    await expect(notStarted.request(request)).resolves.toEqual({ kind: 'cancelled' })
+  })
+})

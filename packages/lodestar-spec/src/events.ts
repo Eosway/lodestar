@@ -1,5 +1,5 @@
 import type { ErrorCode } from './errors.js'
-import type { ToolKind } from './kind.js'
+import type { RiskLevel, ToolKind } from './kind.js'
 import type { TaskStatus } from './status.js'
 
 /**
@@ -19,6 +19,7 @@ export const SSE_EVENT_TYPES = [
   'tool.end',
   'task.update',
   'approval.required',
+  'confirmation.required',
   'ui.navigate',
   'error',
   'run.end',
@@ -77,6 +78,22 @@ export interface ApprovalRequiredPayload {
   expiresAt: string
 }
 
+/**
+ * 等待确认的请求。客户端据此弹窗，并把 `confirmationId` 回传给确认端点。
+ *
+ * `stepIndex` 与审计记录同源；令牌绑定它，所以弹出与回传必须是同一轮的号。
+ */
+export interface ConfirmationRequiredPayload {
+  confirmationId: string
+  stepIndex: number
+  tool: string
+  riskLevel: RiskLevel
+  /** 已脱敏的入参快照，与审计记录里的 `inputPayload` 走同一套 redact；原文不出现在事件流里。 */
+  argsRedacted: unknown
+  summary: string
+  expiresAt: string
+}
+
 /** 页面跳转指令；由前端执行，运行时只下发。 */
 export interface UiNavigatePayload {
   route: string
@@ -111,6 +128,7 @@ export interface SsePayloadMap {
   'tool.end': ToolEndPayload
   'task.update': TaskUpdatePayload
   'approval.required': ApprovalRequiredPayload
+  'confirmation.required': ConfirmationRequiredPayload
   'ui.navigate': UiNavigatePayload
   error: ErrorPayload
   'run.end': RunEndPayload
