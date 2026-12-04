@@ -81,6 +81,7 @@ interface ConfirmationRow {
   readonly decision: string | null
   readonly comment: string | null
   readonly consumed_at: string | null
+  readonly args_redacted: string | null
 }
 
 function mapRun(row: RunRow): RunRecord {
@@ -126,6 +127,8 @@ function mapConfirmation(row: ConfirmationRow): ConfirmationRecord {
     decision: (row.decision as ConfirmationDecisionKind | null) ?? undefined,
     comment: row.comment ?? undefined,
     consumedAt: row.consumed_at ?? undefined,
+    // 与 `input_payload` 同口径：坏 JSON / NULL 一律降级为 `undefined`，读记录不能因为一行脏数据就抛。
+    argsRedacted: parseJsonColumn(row.args_redacted ?? null),
   }
 }
 
@@ -388,6 +391,9 @@ export class SqliteRunStore implements RunStore {
         decision TEXT,
         comment TEXT,
         consumed_at TEXT,
+        -- 发起这次确认时的入参快照，已脱敏（与审计的 input_payload 同口径）：
+        -- 崩溃或长时间等待后仍能回答「模型当时想写什么」。
+        args_redacted TEXT,
         FOREIGN KEY (run_id) REFERENCES runs(id) ON DELETE CASCADE
       );
 
@@ -396,6 +402,7 @@ export class SqliteRunStore implements RunStore {
     `)
     this.#ensureRunColumns()
     this.#ensureInvocationColumns()
+    this.#ensureConfirmationColumns()
   }
 
   /** 当前连接实际生效的写锁等待上限，读自 `PRAGMA busy_timeout`。 */
@@ -444,6 +451,12 @@ export class SqliteRunStore implements RunStore {
     for (const [name, type] of additions) {
       if (!columns.has(name)) this.#db.exec(`ALTER TABLE tool_invocations ADD COLUMN ${name} ${type}`)
     }
+  }
+
+  /** 老库补 `args_redacted`：只加列不回填，幂等、重复执行不报错。 */
+  #ensureConfirmationColumns(): void {
+    const columns = new Set((this.#db.prepare('PRAGMA table_info(confirmations)').all() as unknown as Array<{ name: string }>).map((column) => column.name))
+    if (!columns.has('args_redacted')) this.#db.exec('ALTER TABLE confirmations ADD COLUMN args_redacted TEXT')
   }
 
   async create(run: RunRecord): Promise<void> {
@@ -572,8 +585,8 @@ export class SqliteRunStore implements RunStore {
     this.#write('createConfirmation', () => {
       this.#db
         .prepare(
-          `INSERT INTO confirmations (confirmation_id, run_id, step_index, tool, args_hash, actor_id, risk_level, summary, requested_at, expires_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          `INSERT INTO confirmations (confirmation_id, run_id, step_index, tool, args_hash, actor_id, risk_level, summary, requested_at, expires_at, args_redacted)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           record.id,
@@ -585,7 +598,9 @@ export class SqliteRunStore implements RunStore {
           record.riskLevel,
           record.summary ?? null,
           record.requestedAt,
-          record.expiresAt
+          record.expiresAt,
+          // 传进来时已经是脱敏后的值（Hub 侧只脱敏一次）；这里只做序列化。
+          record.argsRedacted === undefined ? null : JSON.stringify(record.argsRedacted)
         )
     })
   }

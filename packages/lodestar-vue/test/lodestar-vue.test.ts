@@ -1,7 +1,7 @@
 import { LodestarError, type LodestarClient, type RunDetail } from '@eosway/lodestar-client'
 import type { ErrorCode, SseEnvelope, TaskStatus } from '@eosway/lodestar-spec'
 import { flushPromises, mount } from '@vue/test-utils'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { effectScope, watch } from 'vue'
 
 import { LodestarComposer, LodestarMessageList, LodestarToolCard, useLodestarRun, type LodestarProvisionalTerminal } from '../src/index.js'
@@ -521,56 +521,67 @@ describe('Lodestar components', () => {
   })
 })
 
-describe('确认：事件落状态、三个动作、409 静默收敛', () => {
-  /** 服务端给的载荷长这样；`argsRedacted` 已经脱敏过，客户端不许再动它。 */
-  const CONFIRMATION = {
-    confirmationId: 'cf-1',
+/** 服务端给的确认载荷长这样；`argsRedacted` 已经脱敏过，客户端不许再动它。 */
+function confirmationAt(expiresAt: string, confirmationId = 'cf-1'): Record<string, unknown> {
+  return {
+    confirmationId,
     stepIndex: 2,
     tool: 'pipe.valve.close',
     riskLevel: 'R2',
     argsRedacted: { pipeId: 'P-9', valve: 'V-3', operator: '***' },
     summary: '关闭 P-9 的 3 号阀门',
-    expiresAt: '2026-12-04T00:10:00.000Z',
+    expiresAt,
   }
+}
 
-  function makeClient(
-    config: {
-      events?: SseEnvelope[]
-      /** 模拟真实流：发完事件后挂着不结束，避免走「run.end 前断流」的兜底失败。 */
-      hold?: boolean
-      confirmRun?: (runId: string, confirmationId: string, input: Record<string, unknown>) => Promise<unknown>
-    } = {}
-  ) {
-    const spied = {
-      createRun: vi.fn(async () => ({ runId: 'run-1' })),
-      getRun: vi.fn(async () => runDetail('Completed')),
-      subscribeEvents: vi.fn(async (_runId: string, subscribe: { onEvent: (event: SseEnvelope) => void }) => {
-        for (const event of config.events ?? []) subscribe.onEvent(event)
-        if (config.hold === true) await new Promise<void>(() => {})
-      }),
-      confirmRun: vi.fn(
-        config.confirmRun ??
-          (async (_runId: string, _confirmationId: string, input: Record<string, unknown>) => ({
-            confirmationId: 'cf-1',
-            decision: input.decision,
-            expiresAt: CONFIRMATION.expiresAt,
-          }))
-      ),
-      cancelRun: vi.fn(async () => ({ runId: 'run-1', status: 'cancelling' })),
-    }
-    return { client: spied as unknown as LodestarClient, spied }
+const CONFIRMATION = confirmationAt('2026-12-04T00:10:00.000Z')
+
+function makeClient(
+  config: {
+    events?: SseEnvelope[]
+    /** 模拟真实流：发完事件后挂着不结束，避免走「run.end 前断流」的兜底失败。 */
+    hold?: boolean
+    confirmRun?: (runId: string, confirmationId: string, input: Record<string, unknown>) => Promise<unknown>
+  } = {}
+) {
+  let sink: ((event: SseEnvelope) => void) | undefined
+  const spied = {
+    createRun: vi.fn(async () => ({ runId: 'run-1' })),
+    getRun: vi.fn(async () => runDetail('Completed')),
+    subscribeEvents: vi.fn(async (_runId: string, subscribe: { onEvent: (event: SseEnvelope) => void }) => {
+      sink = subscribe.onEvent
+      for (const event of config.events ?? []) subscribe.onEvent(event)
+      if (config.hold === true) await new Promise<void>(() => {})
+    }),
+    confirmRun: vi.fn(
+      config.confirmRun ??
+        (async (_runId: string, _confirmationId: string, input: Record<string, unknown>) => ({
+          confirmationId: 'cf-1',
+          decision: input.decision,
+          expiresAt: CONFIRMATION.expiresAt,
+        }))
+    ),
+    cancelRun: vi.fn(async () => ({ runId: 'run-1', status: 'cancelling' })),
   }
-
-  /** 起一条流、只带一条 `confirmation.required`，并等它落进状态。 */
-  async function started(client: LodestarClient, hold = false) {
-    const scope = effectScope()
-    const run = scope.run(() => useLodestarRun(client))!
-    if (hold) void run.start('关阀门')
-    else await run.start('关阀门')
-    await flushPromises()
-    return { run, scope }
+  /** 在流已经打开之后补发一条事件（倒计时/过期这类「中途才到」的用例要用）。 */
+  function emit(event: SseEnvelope): void {
+    if (sink === undefined) throw new Error('事件流还没打开，不能补发事件')
+    sink(event)
   }
+  return { client: spied as unknown as LodestarClient, spied, emit }
+}
 
+/** 起一条流并等首帧事件落进状态。 */
+async function started(client: LodestarClient, hold = false) {
+  const scope = effectScope()
+  const run = scope.run(() => useLodestarRun(client))!
+  if (hold) void run.start('关阀门')
+  else await run.start('关阀门')
+  await flushPromises()
+  return { run, scope }
+}
+
+describe('确认：事件落状态、三个动作、409 静默收敛', () => {
   it('confirmation.required 原样落进 pendingConfirmation，不脱敏、不拼摘要', async () => {
     const { client } = makeClient({ events: [envelope(1, 'confirmation.required', CONFIRMATION)] })
     const { run, scope } = await started(client)
@@ -670,5 +681,175 @@ describe('确认：事件落状态、三个动作、409 静默收敛', () => {
       expect(run.pendingConfirmation.value, `收到 ${event.type} 后应清空`).toBeNull()
       scope.stop()
     }
+  })
+})
+
+describe('确认倒计时：只显示，不判断', () => {
+  const START = new Date('2026-12-04T00:00:00.000Z')
+  const after = (ms: number) => new Date(START.getTime() + ms).toISOString()
+
+  beforeEach(() => {
+    vi.useFakeTimers()
+    vi.setSystemTime(START)
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('按 expiresAt 递减；到 0 停在 0，且不清挂起项、不写结论、不调接口', async () => {
+    const { client, spied } = makeClient({ events: [envelope(1, 'confirmation.required', confirmationAt(after(3000)))] })
+    const { run, scope } = await started(client)
+
+    expect(run.confirmationRemainingMs.value).toBe(3000)
+
+    vi.advanceTimersByTime(1000)
+    expect(run.confirmationRemainingMs.value).toBe(2000)
+
+    vi.advanceTimersByTime(5000)
+    expect(run.confirmationRemainingMs.value).toBe(0)
+    // 到 0 只是「显示成 0」：收弹窗是服务端 confirmation.expired 的事
+    expect(run.pendingConfirmation.value).not.toBeNull()
+    expect(run.confirmationResult.value).toBeUndefined()
+    expect(spied.confirmRun).not.toHaveBeenCalled()
+    // 到 0 即停表，不留悬空 interval
+    expect(vi.getTimerCount()).toBe(0)
+    scope.stop()
+  })
+
+  it('剩余不足一个 tick 时也钳到 0 并停表（不显示负数）', async () => {
+    const { client } = makeClient({ events: [envelope(1, 'confirmation.required', confirmationAt(after(500)))] })
+    const { run, scope } = await started(client)
+
+    expect(run.confirmationRemainingMs.value).toBe(500)
+
+    vi.advanceTimersByTime(1000)
+    // 第一个 tick 就落在到期之后：仍显示 0，而不是 -500
+    expect(run.confirmationRemainingMs.value).toBe(0)
+    expect(vi.getTimerCount()).toBe(0)
+    expect(run.pendingConfirmation.value).not.toBeNull()
+    scope.stop()
+  })
+
+  it('新一轮 confirmation.required 重开计时：按新 expiresAt 重算且只留一条 interval', async () => {
+    const { client, emit } = makeClient({ events: [envelope(1, 'confirmation.required', confirmationAt(after(3000), 'cf-1'))], hold: true })
+    const { run, scope } = await started(client, true)
+
+    vi.advanceTimersByTime(1000)
+    expect(run.confirmationRemainingMs.value).toBe(2000)
+
+    emit(envelope(2, 'confirmation.required', confirmationAt(after(10_000), 'cf-2')))
+
+    expect(run.pendingConfirmation.value?.confirmationId).toBe('cf-2')
+    // 从新记录的 expiresAt 重算（此刻已过 1s，故是 9s），而不是接着上一轮的余量 2s 走
+    expect(run.confirmationRemainingMs.value).toBe(9000)
+    expect(vi.getTimerCount()).toBe(1)
+
+    vi.advanceTimersByTime(1000)
+    expect(run.confirmationRemainingMs.value).toBe(8000)
+    scope.stop()
+  })
+
+  it('stop() 收掉倒计时与挂起项，不留 interval', async () => {
+    const { client } = makeClient({ events: [envelope(1, 'confirmation.required', confirmationAt(after(30_000)))], hold: true })
+    const { run } = await started(client, true)
+
+    expect(vi.getTimerCount()).toBe(1)
+    run.stop()
+
+    expect(vi.getTimerCount()).toBe(0)
+    expect(run.pendingConfirmation.value).toBeNull()
+    expect(run.confirmationRemainingMs.value).toBeNull()
+  })
+
+  it('run.end 收掉倒计时，不留 interval', async () => {
+    const { client, emit } = makeClient({ events: [envelope(1, 'confirmation.required', confirmationAt(after(30_000)))], hold: true })
+    const { run, scope } = await started(client, true)
+
+    emit(envelope(2, 'run.end', { status: 'completed' }))
+    await flushPromises()
+
+    expect(vi.getTimerCount()).toBe(0)
+    expect(run.pendingConfirmation.value).toBeNull()
+    expect(run.confirmationRemainingMs.value).toBeNull()
+    scope.stop()
+  })
+
+  it('组件卸载（scope 销毁）不留 interval', async () => {
+    const { client } = makeClient({ events: [envelope(1, 'confirmation.required', confirmationAt(after(30_000)))], hold: true })
+    const { scope } = await started(client, true)
+
+    expect(vi.getTimerCount()).toBe(1)
+    scope.stop()
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('expiresAt 非法时给 null 且不开表，弹窗照旧挂着', async () => {
+    const { client } = makeClient({ events: [envelope(1, 'confirmation.required', confirmationAt('不是时间'))] })
+    const { run, scope } = await started(client)
+
+    expect(run.confirmationRemainingMs.value).toBeNull()
+    expect(vi.getTimerCount()).toBe(0)
+    expect(run.pendingConfirmation.value?.confirmationId).toBe('cf-1')
+    scope.stop()
+  })
+})
+
+describe('确认过期事件：只按 id 收当前这一轮', () => {
+  const START = new Date('2026-12-04T00:00:00.000Z')
+  const after = (ms: number) => new Date(START.getTime() + ms).toISOString()
+
+  beforeEach(() => {
+    vi.useFakeTimers()
+    vi.setSystemTime(START)
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('id 匹配 → 收弹窗、停表、结论来源为 expired（用户什么都没点）', async () => {
+    const { client, emit } = makeClient({ events: [envelope(1, 'confirmation.required', confirmationAt(after(30_000)))], hold: true })
+    const { run, scope } = await started(client, true)
+
+    expect(vi.getTimerCount()).toBe(1)
+    emit(envelope(2, 'confirmation.expired', { confirmationId: 'cf-1', stepIndex: 2, tool: 'pipe.valve.close' }))
+
+    expect(run.pendingConfirmation.value).toBeNull()
+    expect(run.confirmationRemainingMs.value).toBeNull()
+    expect(vi.getTimerCount()).toBe(0)
+    expect(run.confirmationResult.value).toEqual({ confirmationId: 'cf-1', decision: 'expired', origin: 'expired' })
+    // 与 409 already-decided 是两条来源不同的路：这里用户没点过任何按钮
+    expect(run.error.value).toBeUndefined()
+    scope.stop()
+  })
+
+  it('幂等：同一 id 连来两次，第二次什么都不做', async () => {
+    const { client, emit } = makeClient({ events: [envelope(1, 'confirmation.required', confirmationAt(after(30_000)))], hold: true })
+    const { run, scope } = await started(client, true)
+
+    emit(envelope(2, 'confirmation.expired', { confirmationId: 'cf-1', stepIndex: 2, tool: 'pipe.valve.close' }))
+    const first = run.confirmationResult.value
+
+    emit(envelope(3, 'confirmation.expired', { confirmationId: 'cf-1', stepIndex: 2, tool: 'pipe.valve.close' }))
+
+    // 第二次收到时 pendingConfirmation 已是 null：既不重写结论，也不报错
+    expect(run.confirmationResult.value).toBe(first)
+    expect(run.pendingConfirmation.value).toBeNull()
+    expect(run.error.value).toBeUndefined()
+    scope.stop()
+  })
+
+  it('id 不匹配 → 一律静默丢弃，当前弹窗与倒计时原样保留', async () => {
+    const { client, emit } = makeClient({ events: [envelope(1, 'confirmation.required', confirmationAt(after(30_000), 'cf-1'))], hold: true })
+    const { run, scope } = await started(client, true)
+
+    emit(envelope(2, 'confirmation.expired', { confirmationId: 'cf-old', stepIndex: 1, tool: 'pipe.valve.open' }))
+
+    expect(run.pendingConfirmation.value?.confirmationId).toBe('cf-1')
+    expect(run.confirmationResult.value).toBeUndefined()
+    expect(vi.getTimerCount()).toBe(1)
+    expect(run.confirmationRemainingMs.value).toBe(30_000)
+    scope.stop()
   })
 })

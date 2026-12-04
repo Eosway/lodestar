@@ -429,4 +429,32 @@ describe.each(implementations)('%s 的确认记录契约', (_name, make) => {
       close()
     }
   })
+
+  it('脱敏入参随记录落库并原样读回，两个实现同口径', async () => {
+    const { store, close } = await make()
+    const argsRedacted = { items: [{ alarmId: 'A001' }], token: '***', nested: { deep: [1, 'two', null] } }
+    try {
+      await store.create({ ...base, status: 'Running' })
+      await store.createConfirmation({ ...record('c-1', '2026-11-30T00:00:01.000Z'), argsRedacted })
+
+      expect((await store.pendingConfirmationById('c-1'))?.argsRedacted).toEqual(argsRedacted)
+      // 裁决后仍能读回来：崩溃恢复靠的是这条记录，不是内存里的 pending。
+      await store.decideConfirmation('c-1', 'expired', '2026-11-30T00:00:09.000Z')
+      const after = await store.decideConfirmation('c-1', 'confirm', '2026-11-30T00:00:10.000Z')
+      expect(after.record?.argsRedacted).toEqual(argsRedacted)
+    } finally {
+      close()
+    }
+  })
+
+  it('没给脱敏入参时读回 undefined，不伪造空对象', async () => {
+    const { store, close } = await make()
+    try {
+      await store.create({ ...base, status: 'Running' })
+      await store.createConfirmation(record('c-1', '2026-11-30T00:00:01.000Z'))
+      expect((await store.pendingConfirmationById('c-1'))?.argsRedacted).toBeUndefined()
+    } finally {
+      close()
+    }
+  })
 })

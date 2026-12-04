@@ -553,4 +553,77 @@ describe('confirmations 表', () => {
       reopened.close()
     }
   })
+
+  it('脱敏入参往返：写入后原样读回，读回的不是字符串', async () => {
+    await withStore(async ({ store }) => {
+      await store.create({ ...run, status: 'Running' })
+      await store.createConfirmation({
+        id: 'c-1',
+        runId: run.id,
+        stepIndex: 2,
+        tool: 'alarm.close',
+        argsHash: 'aa01',
+        actorId: 'u1',
+        riskLevel: 'R2',
+        requestedAt: '2026-01-01T00:00:01.000Z',
+        expiresAt: '2026-01-01T00:02:00.000Z',
+        argsRedacted: { items: [{ alarmId: 'A001' }], token: '***', n: 1, ok: true },
+      })
+
+      const read = await store.pendingConfirmationById('c-1')
+      expect(read?.argsRedacted).toEqual({ items: [{ alarmId: 'A001' }], token: '***', n: 1, ok: true })
+    })
+  })
+
+  it('老库没有 args_redacted 列时自动补列，且补上的列可写可读', async () => {
+    const handle = await openStore()
+    try {
+      await handle.store.create({ ...run, status: 'Running' })
+      await handle.store.createConfirmation({
+        id: 'c-old',
+        runId: run.id,
+        stepIndex: 1,
+        tool: 'alarm.close',
+        argsHash: 'aa01',
+        actorId: 'u1',
+        riskLevel: 'R2',
+        requestedAt: '2026-01-01T00:00:01.000Z',
+        expiresAt: '2026-01-01T00:02:00.000Z',
+      })
+    } finally {
+      handle.close()
+    }
+
+    // 模拟本轮改动之前的库：表在，但没有这一列。
+    const legacy = new DatabaseSync(handle.path)
+    try {
+      legacy.exec('ALTER TABLE confirmations DROP COLUMN args_redacted')
+      const columns = (legacy.prepare('PRAGMA table_info(confirmations)').all() as unknown as Array<{ name: string }>).map((column) => column.name)
+      expect(columns).not.toContain('args_redacted')
+    } finally {
+      legacy.close()
+    }
+
+    const reopened = new SqliteRunStore(handle.path)
+    try {
+      // 旧行照旧可读，`argsRedacted` 为 undefined（没有回填，也不伪造空对象）。
+      expect((await reopened.pendingConfirmationById('c-old'))?.argsRedacted).toBeUndefined()
+
+      await reopened.createConfirmation({
+        id: 'c-new',
+        runId: run.id,
+        stepIndex: 2,
+        tool: 'alarm.close',
+        argsHash: 'aa02',
+        actorId: 'u1',
+        riskLevel: 'R2',
+        requestedAt: '2026-01-01T00:00:02.000Z',
+        expiresAt: '2026-01-01T00:03:00.000Z',
+        argsRedacted: { token: '***' },
+      })
+      expect((await reopened.pendingConfirmationById('c-new'))?.argsRedacted).toEqual({ token: '***' })
+    } finally {
+      reopened.close()
+    }
+  })
 })

@@ -25,6 +25,9 @@ export interface RunOwner {
   readonly name?: string
 }
 
+/** 事件的草稿：`seq` 由 `#run` 里的 emit 唯一分配，调用方不该也知道怎么编号。 */
+type RunEventDraft = Omit<SseEnvelope, 'seq'>
+
 interface RunState {
   readonly id: string
   readonly owner: RunOwner
@@ -44,6 +47,8 @@ interface RunState {
   terminalTarget?: TaskStatus
   eventWrites: Promise<void>
   writeError?: unknown
+  /** `#run` 里那唯一的 emit 闭包：让类方法（如 `#expirePending`）也能发事件，而不是另开一条通道。 */
+  emit?: (draft: RunEventDraft) => void
   finished: Promise<void>
   done: boolean
 }
@@ -108,8 +113,8 @@ export interface ConfirmationWiring {
   readonly ttlMs?: number
   /** 铸牌；`ttlMinutes` 是令牌 `exp` 的口径（分钟），与验签侧一致。 */
   readonly mint: (binding: ConfirmationBinding, ttlMinutes: number) => string
-  /** 入参脱敏；缺省原样透出（只该在测试里这么用）。 */
-  readonly redactArgs?: (args: Record<string, unknown>) => unknown
+  /** 入参脱敏。**必填**：没有脱敏器就不该进入等待——rgs_redacted 与事件载荷共用它的结果。 */
+  readonly redactArgs: (args: Record<string, unknown>) => unknown
   /** 给人看的一句话；收到的入参**已脱敏**。返回 `undefined` 时退回「工具名 + 参数键名」。 */
   readonly summarize?: (input: ConfirmationRequestView & { readonly argsRedacted: unknown }) => string | undefined
 }
@@ -366,8 +371,16 @@ export class RunHub {
     if (state === undefined) throw new Error(`run 不在本进程：${request.runId}`)
     if (state.controller.signal.aborted || state.done) return undefined
 
+    // 没有接缝就不进入等待：脱敏器与铸牌都从这里来，缺了它们只能先把原始入参
+    // 透进事件与 `args_redacted`——那等于在「redacted」的列名下写原文。
+    const wiring = this.#confirmations
+    if (wiring === undefined) {
+      this.#logger?.warn({ runId: request.runId, stepIndex: request.stepIndex }, '确认接缝未配置：不进入等待，按取消处理')
+      return undefined
+    }
+
     const now = Date.now()
-    const ttlMs = Math.max(0, this.#confirmations?.ttlMs ?? DEFAULT_CONFIRMATION_TTL_MS)
+    const ttlMs = Math.max(0, wiring.ttlMs ?? DEFAULT_CONFIRMATION_TTL_MS)
     const expiresAt = request.expiresAt ?? new Date(now + ttlMs).toISOString()
     // 令牌的 exp 是分钟口径（与 `verifyConfirmation` 的 `Math.floor(now/60000)` 一致），
     // 至少取 1 分钟：0 会让刚铸出来的牌立刻被判过期。
@@ -381,9 +394,9 @@ export class RunHub {
     }
 
     const confirmationId = randomUUID()
-    const argsRedacted = this.#confirmations?.redactArgs?.(request.args) ?? request.args
+    const argsRedacted = wiring.redactArgs(request.args)
     // 摘要必须用**脱敏后**的入参来渲染：模板里要是写了 `{{token}}`，渲染原文等于把敏感值送进事件流。
-    const summary = this.#confirmations?.summarize?.({ ...request, argsRedacted }) ?? defaultSummary(request)
+    const summary = wiring.summarize?.({ ...request, argsRedacted }) ?? defaultSummary(request)
     const requestedAt = new Date().toISOString()
 
     let settle: ((decision: ConfirmationDecision) => void) | undefined
@@ -418,6 +431,9 @@ export class RunHub {
         summary,
         requestedAt,
         expiresAt,
+        // 已经算好的脱敏值直接落库：这里再脱敏一次会把 `***` 变成 `***`（看起来一样）或
+        // 把 `{ token: '***' }` 的键名再遮一遍，两种都是错。脱敏只在 `argsRedacted` 那一处做。
+        argsRedacted,
       })
     } catch (error) {
       state.pending.delete(confirmationId)
@@ -526,15 +542,31 @@ export class RunHub {
   async #expirePending(runId: string, confirmationId: string): Promise<void> {
     const state = this.#runs.get(runId)
     const pending = state?.pending.get(confirmationId)
-    if (state === undefined || pending === undefined) return
+    if (state === undefined || pending === undefined) {
+      return
+    }
 
     try {
       const result = await this.#store.decideConfirmation(confirmationId, 'expired', new Date().toISOString())
       // 人在最后一刻确认了：以库里的结论为准，这次超时什么都不做。
       if (!result.applied) return
     } catch (error) {
+      // 写不进去也照样结束这次等待：不结，那条调用会永远停在 wait 上。
+      // 代价是库里留一条永远 decision IS NULL 的行（挂在随后收口的 run 上），
+      // 而它也是唯一能让下面这行事件发两次的路径——正常路径靠上面的条件 UPDATE 仲裁。
       this.#logger?.warn({ err: error, runId, confirmationId }, '确认超时写入失败，仍按超时结束这次等待')
     }
+
+    // 先让事件流说话，再让那次调用以 `CONFIRMATION_EXPIRED` 失败返回：
+    // 前端据此收起弹窗，而不是等用户点一下才「迟到地」知道过期。
+    // 只在单条确认到期时发；run 级超时与取消由 `run.end` 表达，不在这里重复说一遍。
+    state.emit?.({
+      v: 1,
+      runId,
+      type: 'confirmation.expired',
+      at: new Date().toISOString(),
+      payload: { confirmationId, stepIndex: pending.stepIndex, tool: pending.tool },
+    })
 
     this.#releasePending(state, confirmationId)
     await this.#resumeAfterConfirmation(state)
@@ -633,7 +665,11 @@ export class RunHub {
   async #run(state: RunState, input: string, task: RunTask, options: RunStartOptions): Promise<void> {
     let failed = false
 
-    const emit = (envelope: SseEnvelope): void => {
+    // 序号只在这里分配：任务侧（`EventTranslator`）也有一份自己的计数，两处各发会撞，
+    // 而 `run_events` 的主键是 `(run_id, seq)`——撞号会让 appendEvent 抛约束错，
+    // 整条 run 被当成「事件落库失败」收成 Failed。调用方因此只交草稿，不带 seq。
+    const emit = (draft: RunEventDraft): void => {
+      const envelope: SseEnvelope = { ...draft, seq: state.events.length + 1 }
       state.events.push(envelope)
       state.eventWrites = state.eventWrites.then(async () => {
         try {
@@ -664,6 +700,8 @@ export class RunHub {
       }
     }
 
+    state.emit = emit
+
     const timeoutMs = options.timeoutMs ?? 0
     const timer =
       timeoutMs > 0
@@ -684,13 +722,12 @@ export class RunHub {
       failed = true
       emit({
         v: 1,
-        seq: state.events.length + 1,
         runId: state.id,
         type: 'error',
         at: new Date().toISOString(),
         payload: { code: 'INTERNAL', message: error instanceof Error ? error.message : String(error), retryable: false },
       })
-      emit({ v: 1, seq: state.events.length + 1, runId: state.id, type: 'run.end', at: new Date().toISOString(), payload: { status: 'failed' } })
+      emit({ v: 1, runId: state.id, type: 'run.end', at: new Date().toISOString(), payload: { status: 'failed' } })
     } finally {
       if (timer !== undefined) clearTimeout(timer)
 

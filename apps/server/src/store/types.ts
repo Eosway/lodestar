@@ -133,6 +133,13 @@ export interface ConfirmationRecord {
   readonly riskLevel: string
   /** 给人看的一句话；`summaryTemplate` 渲染结果或 `tool` 加参数摘要。 */
   readonly summary?: string
+  /**
+   * 发起这次确认时的入参快照，**已脱敏**（与审计 `inputPayload` 同口径）。
+   *
+   * 留着它是为了在进程崩溃或长时间等待后仍能回答「模型当时想写什么」——
+   * 等待期间那次调用还没有 `tool_invocations` 行（行是返回后才写的）。
+   */
+  readonly argsRedacted?: unknown
   readonly requestedAt: string
   readonly expiresAt: string
   readonly decidedAt?: string

@@ -8,6 +8,7 @@ import {
 } from '@eosway/lodestar-client'
 import {
   isTerminal,
+  type ConfirmationExpiredPayload,
   type MessageDeltaPayload,
   type RunEndPayload,
   type SseEnvelope,
@@ -36,6 +37,9 @@ const RECONCILE_TIMEOUT_MS = 5000
 
 /** 竞态重试的退避间隔：只重试一次，200–400ms 区间取值，不做轮询。 */
 const RECONCILE_RETRY_DELAY_MS = 300
+
+/** 确认倒计时的刷新间隔：界面显示到秒，1s 足够；不引入定时库。 */
+const CONFIRMATION_TICK_MS = 1000
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
@@ -80,6 +84,12 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
   /** 待确认请求：原样承载事件载荷，不在本包脱敏或拼摘要。 */
   const pendingConfirmation = shallowRef<ConfirmationRequest | null>(null)
   const confirmationResult = shallowRef<LodestarConfirmationResult>()
+  /**
+   * 剩余毫秒，**纯展示**：到 0 就停在 0，不清挂起项、不写结论、不调接口。
+   * `expiresAt` 缺失或解析失败时为 `null`（界面自行决定不显示倒计时）。
+   */
+  const confirmationRemainingMs = shallowRef<number | null>(null)
+  let confirmationTimer: ReturnType<typeof setInterval> | undefined
   let controller: AbortController | undefined
   let generation = 0
   let sawRunEnd = false
@@ -97,6 +107,7 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
     terminal.value = undefined
     pendingConfirmation.value = null
     confirmationResult.value = undefined
+    stopConfirmationTimer()
     eventTerminal = undefined
     reconcileInFlight = undefined
     sawRunEnd = false
@@ -200,6 +211,41 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
     return tracked
   }
 
+  function stopConfirmationTimer(): void {
+    if (confirmationTimer === undefined) return
+    clearInterval(confirmationTimer)
+    confirmationTimer = undefined
+  }
+
+  /** 解析 `expiresAt`；缺失或非法返回 `null`——不抛错，界面自行决定不显示倒计时。 */
+  function parseExpiry(expiresAt: unknown): number | null {
+    if (typeof expiresAt !== 'string') return null
+    const at = Date.parse(expiresAt)
+    return Number.isFinite(at) ? at : null
+  }
+
+  /** 重算剩余毫秒；到 0 停表但**不动任何状态**：收弹窗是服务端 `confirmation.expired` 的事。 */
+  function refreshRemaining(expiresAtMs: number): void {
+    const remaining = Math.max(0, expiresAtMs - Date.now())
+    confirmationRemainingMs.value = remaining
+    if (remaining === 0) stopConfirmationTimer()
+  }
+
+  /** 每收到一条 `confirmation.required` 就重开计时：先停旧表，避免上一轮的 interval 留着继续写值。 */
+  function startConfirmationTimer(expiresAt: unknown): void {
+    stopConfirmationTimer()
+    const expiresAtMs = parseExpiry(expiresAt)
+    if (expiresAtMs === null) {
+      confirmationRemainingMs.value = null
+      return
+    }
+    refreshRemaining(expiresAtMs)
+    if (confirmationRemainingMs.value === 0) return
+    confirmationTimer = setInterval(() => refreshRemaining(expiresAtMs), CONFIRMATION_TICK_MS)
+    // Node 的 interval 会把进程吊住；浏览器里是 number，没有 unref，故只在存在时调用。
+    ;(confirmationTimer as unknown as { unref?: () => void }).unref?.()
+  }
+
   /**
    * 清掉待确认项。
    *
@@ -208,6 +254,8 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
    */
   function clearPendingConfirmation(): void {
     pendingConfirmation.value = null
+    stopConfirmationTimer()
+    confirmationRemainingMs.value = null
   }
 
   function handleEvent(event: SseEnvelope, myGeneration: number, expectedRunId: string): void {
@@ -263,9 +311,19 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
       }
       case 'confirmation.required': {
         // 原样落状态：脱敏与摘要都在服务端做过，这里再加工一遍只会让弹窗与审计记录对不上。
-        pendingConfirmation.value = event.payload as ConfirmationRequest
-        // 新的一轮确认，上一轮的结论不再代表当前弹窗。
+        const confirmation = event.payload as ConfirmationRequest
+        pendingConfirmation.value = confirmation
+        // 新的一轮确认，上一轮的结论不再代表当前弹窗；倒计时随之重开。
         confirmationResult.value = undefined
+        startConfirmationTimer(confirmation.expiresAt)
+        return
+      }
+      case 'confirmation.expired': {
+        const payload = event.payload as ConfirmationExpiredPayload
+        // 只认当前这一轮：上一轮残留的过期通知不该收掉刚弹出来的新弹窗。
+        if (pendingConfirmation.value?.confirmationId !== payload.confirmationId) return
+        clearPendingConfirmation()
+        confirmationResult.value = { confirmationId: payload.confirmationId, decision: 'expired', origin: 'expired' }
         return
       }
       case 'ui.navigate': {
@@ -411,6 +469,8 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
     const wasActive = status.value === 'creating' || status.value === 'streaming'
     const activeRunId = runId.value
     abortActive()
+    // 不再跟踪这个 run：待确认项与倒计时一并收掉，避免弹窗挂在一个已经停掉的流上。
+    clearPendingConfirmation()
     // 本地断流只停止订阅；服务端还需要显式取消，否则 run 会继续执行并计费。
     if (wasActive && activeRunId !== undefined) void client.cancelRun(activeRunId).catch(() => {})
     if (wasActive) finalize('stopped')
@@ -424,6 +484,7 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
 
   onScopeDispose(() => {
     abortActive()
+    stopConfirmationTimer()
   })
 
   return {
@@ -436,6 +497,7 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
     error,
     pendingConfirmation,
     confirmationResult,
+    confirmationRemainingMs,
     start,
     stop,
     reset,

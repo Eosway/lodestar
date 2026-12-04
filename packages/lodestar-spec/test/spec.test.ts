@@ -14,7 +14,7 @@ describe('枚举契约', () => {
     expect(spec.RISK_LEVELS).toHaveLength(5)
     expect(spec.EXECUTION_PLANES).toHaveLength(3)
     expect(spec.ERROR_CODES).toHaveLength(19)
-    expect(spec.SSE_EVENT_TYPES).toHaveLength(11)
+    expect(spec.SSE_EVENT_TYPES).toHaveLength(12)
   })
 })
 

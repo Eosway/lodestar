@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 
 import type { Binding, ToolManifest } from '@eosway/lodestar-capset'
-import type { SseEnvelope } from '@eosway/lodestar-spec'
+import type { ConfirmationExpiredPayload, SseEnvelope } from '@eosway/lodestar-spec'
 import type { FastifyInstance } from 'fastify'
 import { describe, expect, it, vi } from 'vitest'
 
@@ -167,7 +167,9 @@ function buildTask(input: {
           args: request.args,
           argsHash: request.argsHash,
           actorId: request.actorId,
-          expiresAt: request.expiresAt,
+          // 不转发 `request.expiresAt`：那是 runtime 按 `ttlSeconds`（120 秒）算的提示值，
+          // 转发过来会让「等待多久」由 capset 决定，harness 里的 `ttlMs` 就失效了。
+          // 提示值优先这件事另有用例单独钉（见「gate 给的 expiresAt 优先」）。
         })
         if (session === undefined) return { kind: 'cancelled' }
 
@@ -256,6 +258,9 @@ describe('会话内确认：铸牌后端到端可用', () => {
     const pending = await harness.store.pendingConfirmationById(payload.confirmationId)
     expect(pending?.stepIndex).toBe(1)
     expect(pending?.expiresAt).toBe(payload.expiresAt)
+    // 落表的入参也是脱敏后的那一份：崩溃后靠它复原「模型想写什么」，原文不进库。
+    expect(pending?.argsRedacted).toMatchObject({ token: '***', items: [{ alarmId: 'A001' }] })
+    expect(JSON.stringify(pending?.argsRedacted)).not.toContain('sk-live-confirmation')
 
     const response = await decide(harness.app, payload.confirmationId, { decision: 'confirm' })
     expect(response.statusCode).toBe(202)
@@ -323,7 +328,11 @@ describe('会话内确认：人与时间', () => {
     const store = new MemoryRunStore()
     const hub = new RunHub({
       store,
-      confirmations: { ttlMs: 20, mint: (binding, ttlMinutes) => signConfirmation({ ...binding, exp: Math.floor(Date.now() / 60_000) + ttlMinutes }, SECRET) },
+      confirmations: {
+        ttlMs: 20,
+        mint: (binding, ttlMinutes) => signConfirmation({ ...binding, exp: Math.floor(Date.now() / 60_000) + ttlMinutes }, SECRET),
+        redactArgs: (args) => redact(args).value,
+      },
     })
 
     let captured = ''
@@ -355,6 +364,147 @@ describe('会话内确认：人与时间', () => {
     expect(again.record?.decision).toBe('expired')
   })
 
+  it('没有确认接缝时不进入等待：不落记录、不迁移状态，按取消交回', async () => {
+    // 接缝缺失时若照旧进入等待，脱敏器与铸牌都不在，`args_redacted` 只能落原文——
+    // 列名叫 redacted 而内容是原文，比不支持确认更糟。
+    const store = new MemoryRunStore()
+    const hub = new RunHub({ store })
+
+    let outcome: unknown = 'unset'
+    // `start` 只负责登记并把 run 跑起来（`state.finished` 才是那次执行），所以这里等收口。
+    await hub.start(RUN_ID, '关闭报警', { id: 'u1' }, async (): Promise<void> => {
+      outcome = await hub.beginConfirmation({
+        runId: RUN_ID,
+        stepIndex: 1,
+        tool: 'alarm.close',
+        riskLevel: 'R2',
+        args: ARGS,
+        argsHash: hashInput(ARGS),
+        actorId: 'u1',
+      })
+    })
+    await hub.shutdown(2000)
+
+    expect(outcome).toBeUndefined()
+    // 没有记录，也就没有「永远在等」的行。
+    expect(await store.listPendingConfirmations(RUN_ID)).toHaveLength(0)
+    const run = await store.get(RUN_ID)
+    expect(run?.status).not.toBe('AwaitingConfirmation')
+  })
+  it('单条确认到期发 confirmation.expired：载荷与落表记录一致，且早于那次调用的失败结果', async () => {
+    const harness = createHarness({ ttlMs: 30 })
+    await harness.start()
+
+    // 在事件到达的那一刻数一下「结果已经落地了没有」：这条事件的意义是「先让事件流说话」，
+    // 等到调用失败返回再发，弹窗就只能在用户下一次操作时才知道过期。
+    const observed: Array<{ payload: ConfirmationExpiredPayload; resultsSoFar: number }> = []
+    const subscription = await harness.hub.subscribe(RUN_ID, 'u1')
+    expect(subscription).toBeDefined()
+    subscription?.attach(
+      (event) => {
+        if (event.type === 'confirmation.expired') observed.push({ payload: event.payload as ConfirmationExpiredPayload, resultsSoFar: harness.results.length })
+      },
+      () => {}
+    )
+
+    await harness.hub.shutdown(2000)
+    subscription?.unsubscribe()
+
+    expect(observed).toHaveLength(1)
+    const { payload } = observed[0]
+    expect(observed[0].resultsSoFar).toBe(0)
+    expect(payload.stepIndex).toBe(1)
+    expect(payload.tool).toBe('alarm.close')
+
+    // 载荷里的三个字段必须与落表记录同源，而不是重新算一遍。
+    const readBack = await harness.store.decideConfirmation(payload.confirmationId, 'confirm', new Date().toISOString())
+    expect(readBack.applied).toBe(false)
+    expect(readBack.record?.decision).toBe('expired')
+    expect(readBack.record?.stepIndex).toBe(payload.stepIndex)
+    expect(readBack.record?.tool).toBe(payload.tool)
+
+    // 事件先说话，调用随后以 CONFIRMATION_EXPIRED 失败返回。
+    expect(harness.results[0].ok).toBe(false)
+    if (!harness.results[0].ok) expect(harness.results[0].code).toBe('CONFIRMATION_EXPIRED')
+
+    // 落库顺序也要对：过期事件必须排在 run.end 之前，否则前端可能在收弹窗时读不到它。
+    const types = (await harness.store.events(RUN_ID)).map((event) => event.type)
+    expect(types.indexOf('confirmation.expired')).toBeGreaterThanOrEqual(0)
+    expect(types.indexOf('confirmation.expired')).toBeLessThan(types.indexOf('run.end'))
+  })
+
+  it('取消 run 不发 confirmation.expired：这件事由 run.end 表达', async () => {
+    const harness = createHarness({ ttlMs: 60_000 })
+    await harness.start()
+    await waitForConfirmation(harness.hub)
+
+    expect(await harness.hub.cancel(RUN_ID, 'u1')).toBe('accepted')
+    await harness.hub.shutdown(2000)
+
+    const events = await harness.store.events(RUN_ID)
+    expect(events.map((event) => event.type)).toContain('confirmation.required')
+    expect(events.map((event) => event.type)).not.toContain('confirmation.expired')
+    // 挂起的那次调用必须被结掉，否则循环不结束。
+    expect(harness.decisions).toEqual([{ kind: 'cancelled' }])
+  })
+
+  it('run 级超时也不发 confirmation.expired', async () => {
+    const harness = createHarness({ ttlMs: 60_000 })
+    await harness.start({ timeoutMs: 40 })
+    await waitForConfirmation(harness.hub)
+    await harness.hub.shutdown(2000)
+
+    const events = await harness.store.events(RUN_ID)
+    expect(events.map((event) => event.type)).not.toContain('confirmation.expired')
+    expect(harness.decisions).toEqual([{ kind: 'expired' }])
+    expect((await harness.store.get(RUN_ID))?.status).toBe('Failed')
+  })
+
+  it('gate 给的 expiresAt 优先于缺省 TTL：等待多久由调用方说了算', async () => {
+    const store = new MemoryRunStore()
+    const minted: Array<{ stepIndex: number; ttlMinutes: number }> = []
+    const hub = new RunHub({
+      store,
+      confirmations: {
+        ttlMs: 60_000,
+        mint: (binding, ttlMinutes) => {
+          minted.push({ stepIndex: binding.stepIndex, ttlMinutes })
+          return signConfirmation({ ...binding, exp: Math.floor(Date.now() / 60_000) + ttlMinutes }, SECRET)
+        },
+        redactArgs: (args) => redact(args).value,
+      },
+    })
+
+    let release: () => void = () => {}
+    const parked = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    await hub.start(RUN_ID, '关闭报警', { id: 'u1' }, async () => {
+      await parked
+    })
+
+    // 提示值是 +90 秒：按缺省 TTL（60 秒）算会得到 1 分钟，按提示值算是 2 分钟。
+    const hint = new Date(Date.now() + 90_000).toISOString()
+    const session = await hub.beginConfirmation({
+      runId: RUN_ID,
+      stepIndex: 1,
+      tool: 'alarm.close',
+      riskLevel: 'R2',
+      args: ARGS,
+      argsHash: hashInput(ARGS),
+      actorId: 'u1',
+      expiresAt: hint,
+    })
+    expect(session?.expiresAt).toBe(hint)
+
+    const confirmationId = session?.confirmationId ?? ''
+    expect((await hub.decideConfirmation(RUN_ID, confirmationId, 'confirm', 'u1')).outcome).toBe('accepted')
+    expect(minted).toEqual([{ stepIndex: 1, ttlMinutes: 2 }])
+
+    release()
+    await hub.shutdown(2000)
+  })
+
   it('过了有效期再来确认：不铸牌，按「已过期」回绝而不是发一张验不过的令牌', async () => {
     const store = new MemoryRunStore()
     const minted: string[] = []
@@ -366,6 +516,7 @@ describe('会话内确认：人与时间', () => {
           minted.push(`${binding.toolName}@${binding.stepIndex}`)
           return signConfirmation({ ...binding, exp: Math.floor(Date.now() / 60_000) + ttlMinutes }, SECRET)
         },
+        redactArgs: (args) => redact(args).value,
       },
     })
 

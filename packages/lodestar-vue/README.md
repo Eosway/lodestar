@@ -92,6 +92,14 @@ await run.cancel() // 取消整个 run（复用既有取消语义）
 - 待确认项在收到下一次 `tool.start` / `tool.end` / `run.end` 时自动清空——判定「这一轮确认已经过去」只看事件流，不看本地是否提交过。
 - 等待期间 status 仍是 streaming：confirmation.required 是独立事件，不改变 run 的流式状态。判断「正在等用户确认」请用 pendingConfirmation !== null，不要去 status 里找。
 
+### 倒计时：只显示，不判断
+
+`confirmationRemainingMs` 是 `expiresAt - Date.now()` 的**展示值**，每 1s 重算、最小钳到 0，`expiresAt` 缺失或非法时为 `null`（界面自行决定不显示倒计时）。
+
+**到 0 就停在 0**：本包不清空 `pendingConfirmation`、不写 `confirmationResult`、不调接口。过期判定是服务端的事——若由前端自己算，等于给同一事实造第二个真相源（decision 24：事件流是即时真相、库是终态权威），而前端时钟还可能与服务端不一致。收弹窗只由服务端的 `confirmation.expired` 事件触发。
+
+定时器随 `pendingConfirmation` 的每一次变化重开或停掉：新一轮 `confirmation.required` 先停旧表再按新 `expiresAt` 重算；`tool.start` / `tool.end` / `run.end` / `stop()` / `reset()` / 组件卸载都会 `clearInterval`，不留悬空 interval。
+
 ## 范围
 
 - `LodestarComposer`：输入与提交

@@ -87,8 +87,11 @@ export interface LodestarUiError {
 export interface LodestarConfirmationResult {
   readonly confirmationId: string
   readonly decision?: ConfirmationOutcome
-  /** `submitted`：本次提交生效；`already-decided`：服务端早有结论（409），以它为准，本次不算失败。 */
-  readonly origin: 'submitted' | 'already-decided'
+  /**
+   * `submitted`：本次提交生效；`already-decided`：服务端早有结论（409），以它为准，本次不算失败；
+   * `expired`：收到服务端 `confirmation.expired`，这次等待到期了（不是用户的选择）。
+   */
+  readonly origin: 'submitted' | 'already-decided' | 'expired'
 }
 
 export interface UseLodestarRunOptions {
@@ -121,6 +124,15 @@ export type UseLodestarRun = (
   readonly pendingConfirmation: ShallowRef<ConfirmationRequest | null>
   /** 最近一次确认动作的结局；新一轮 `confirmation.required` 到来时清空。 */
   readonly confirmationResult: ShallowRef<LodestarConfirmationResult | undefined>
+  /**
+   * 待确认的剩余毫秒，**仅用于展示**。
+   *
+   * 到 0 就停在 0：本包不用本地时钟判定过期，也不在到 0 时清空 `pendingConfirmation`、不写
+   * `confirmationResult`、不调接口——收弹窗只由服务端的 `confirmation.expired` 事件触发
+   * （事件流是即时真相，库是终态权威；前端自算等于给同一事实造第二个真相源）。
+   * `expiresAt` 缺失或解析失败时为 `null`。
+   */
+  readonly confirmationRemainingMs: ShallowRef<number | null>
   readonly start: (input: string) => Promise<void>
   readonly stop: () => void
   readonly reset: () => void

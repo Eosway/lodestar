@@ -20,6 +20,7 @@ export const SSE_EVENT_TYPES = [
   'task.update',
   'approval.required',
   'confirmation.required',
+  'confirmation.expired',
   'ui.navigate',
   'error',
   'run.end',
@@ -94,6 +95,18 @@ export interface ConfirmationRequiredPayload {
   expiresAt: string
 }
 
+/**
+ * 单条确认到期的通知。客户端据此收起弹窗——**不要**由前端按本地时钟判定过期，
+ * 那会给同一事实造第二个真相源，而前端时钟还可能与服务端不一致。
+ *
+ * run 级超时与取消不发这个事件：它们由 `run.end` 表达，再说一遍等于同一件事说两遍。
+ */
+export interface ConfirmationExpiredPayload {
+  confirmationId: string
+  stepIndex: number
+  tool: string
+}
+
 /** 页面跳转指令；由前端执行，运行时只下发。 */
 export interface UiNavigatePayload {
   route: string
@@ -129,6 +142,7 @@ export interface SsePayloadMap {
   'task.update': TaskUpdatePayload
   'approval.required': ApprovalRequiredPayload
   'confirmation.required': ConfirmationRequiredPayload
+  'confirmation.expired': ConfirmationExpiredPayload
   'ui.navigate': UiNavigatePayload
   error: ErrorPayload
   'run.end': RunEndPayload
