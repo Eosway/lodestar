@@ -319,6 +319,72 @@ describe('compileCapset', () => {
   })
 })
 
+describe('path 占位与 pathParams 的对称性', () => {
+  const deviceTool = { ...queryTool, name: 'device.get', domain: 'device', title: '查询设备', permissions: ['device:read'] }
+  const deviceFiles = (request: Record<string, unknown>): CapsetFiles => ({
+    manifest: { ...manifest, capabilities: { supported: ['device.get'] } },
+    tools: { 'device.get.json': deviceTool },
+    bindings: { 'device.get.json': { tool: 'device.get', request: { type: 'http', method: 'GET', path: '/api/device/{deviceId}', ...request } } },
+  })
+
+  it('占位与 pathParams 一一对应时正常装载', () => {
+    const capset = compileCapset(deviceFiles({ pathParams: { deviceId: '$.deviceId' } }), schemas)
+
+    expect(capset.registry.names()).toEqual(['device.get'])
+  })
+
+  it('path 里的占位没有给值时报错，问题指向 pathParams', () => {
+    const attempt = () => compileCapset(deviceFiles({}), schemas)
+
+    expect(attempt).toThrow(CapsetLoadError)
+    try {
+      attempt()
+    } catch (error) {
+      expect((error as CapsetLoadError).issues).toEqual([
+        {
+          file: 'bindings/device.get.json',
+          path: '/bindings/device.get/request/pathParams',
+          message: '路径占位 {deviceId} 没有在 pathParams 中给值：device.get',
+        },
+      ])
+    }
+  })
+
+  it('pathParams 里有 path 不存在的键时报错', () => {
+    const attempt = () => compileCapset(deviceFiles({ pathParams: { deviceId: '$.deviceId', deviceName: '$.name' } }), schemas)
+
+    expect(attempt).toThrow(CapsetLoadError)
+    try {
+      attempt()
+    } catch (error) {
+      expect((error as CapsetLoadError).issues).toEqual([
+        {
+          file: 'bindings/device.get.json',
+          path: '/bindings/device.get/request/pathParams',
+          message: 'pathParams 里的 deviceName 不是路径占位：device.get',
+        },
+      ])
+    }
+  })
+
+  it('占位校验与 dataScope 策略无关：off 策略下照样报错', () => {
+    expect(() => compileCapset(deviceFiles({ pathParams: { wrong: '$.x' } }), schemas, { dataScopePolicy: 'off' })).toThrow(CapsetLoadError)
+  })
+
+  it('pathParams 的值必须是与 query 同一套表达式', () => {
+    const attempt = () => compileCapset(deviceFiles({ pathParams: { deviceId: 'deviceId' } }), schemas)
+
+    expect(attempt).toThrow(CapsetLoadError)
+    try {
+      attempt()
+    } catch (error) {
+      const issues = (error as CapsetLoadError).issues
+      expect(issues[0].file).toBe('bindings/device.get.json')
+      expect(issues[0].path).toContain('/request/pathParams')
+    }
+  })
+})
+
 const pumpTool = { ...queryTool, name: 'pump.query', domain: 'pump', permissions: ['pump:read'] }
 const pumpBinding = { tool: 'pump.query', request: { type: 'http', method: 'GET', path: '/api/pump/list' } }
 const pumpManifest = { name: 'water-pump', version: '0.2.0', requiresKernel: '>=0.0.0', capabilities: { supported: ['pump.query'] } }

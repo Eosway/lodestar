@@ -8,6 +8,8 @@ export interface HttpRequestSpec {
   readonly type: 'http'
   readonly method: HttpMethod
   readonly path: string
+  /** 路径占位的取值：键必须是 `path` 里出现的占位名。 */
+  readonly pathParams?: Record<string, MappingValue>
   readonly headers?: Record<string, string>
   readonly query?: Record<string, MappingValue>
   readonly body?: Record<string, MappingValue>

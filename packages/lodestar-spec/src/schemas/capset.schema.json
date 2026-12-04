@@ -76,7 +76,11 @@
       "properties": {
         "$schema": { "type": "string", "description": "编辑器校验用，运行期忽略" },
         "method": { "enum": ["GET", "POST", "PUT", "PATCH", "DELETE"] },
-        "path": { "type": "string", "pattern": "^/" },
+        "path": {
+          "type": "string",
+          "pattern": "^/",
+          "description": "端点路径。可含 `{name}` 占位；占位的值由 binding 的 `pathParams` 提供，source 与 binding 必须声明同一个模板串。"
+        },
         "dataScope": {
           "enum": ["actor", "global"],
           "description": "端点响应的收窄由谁决定：actor=按调用者收窄，不同账号看到不同数据；global=与调用者无关，所有人相同（字典、枚举、单位换算）。装载期声明，运行期不比对。"

@@ -17,7 +17,16 @@
         "$schema": { "type": "string", "description": "编辑器校验用，运行期忽略" },
         "type": { "const": "http" },
         "method": { "enum": ["GET", "POST", "PUT", "PATCH", "DELETE"] },
-        "path": { "type": "string", "pattern": "^/" },
+        "path": {
+          "type": "string",
+          "pattern": "^/",
+          "description": "出站路径。可含 `{name}` 占位（如 `/api/device/{deviceId}`），占位必须由 `pathParams` 提供值；缺值即失败，不允许多拼出一段。"
+        },
+        "pathParams": {
+          "type": "object",
+          "additionalProperties": { "type": "string", "pattern": "^(\\$\\..*|\\{\\{ctx\\.[a-zA-Z0-9_.]+\\}\\})$" },
+          "description": "路径占位的取值：键必须是 path 里出现的占位名，值是与 query/body 同一套表达式。"
+        },
         "headers": { "type": "object", "additionalProperties": { "type": "string" } },
         "query": { "type": "object" },
         "body": { "type": "object" },

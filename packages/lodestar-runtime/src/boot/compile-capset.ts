@@ -12,6 +12,7 @@ import { resolvePath } from '@eosway/lodestar-core'
 import { isWriteKind } from '@eosway/lodestar-spec'
 
 import { ToolRegistry, type InputValidator, type OutputValidator } from '../registry.js'
+import { placeholdersOf } from '../path-template.js'
 
 /** 三份契约 Schema，由调用方加载后传入，boot 本身不读文件。 */
 export interface SchemaSet {
@@ -128,6 +129,38 @@ function bindingPaths(bindings: Readonly<Record<string, unknown>>): readonly { t
     seen.set(path, { tool, path })
   }
   return [...seen.values()]
+}
+
+/**
+ * 占位与 `pathParams` 必须双向对齐：少写值会让出站路径缺段，多写值说明模板串本身写错了。
+ * 这是结构性错误，与 dataScope 策略无关，任何策略下都报。
+ */
+function pathParamIssues(binding: Binding, file: string): CapsetIssue[] {
+  const used = placeholdersOf(binding.request.path)
+  const declared = Object.keys(binding.request.pathParams ?? {})
+  const issues: CapsetIssue[] = []
+
+  for (const name of used) {
+    if (!declared.includes(name)) {
+      issues.push({
+        file,
+        path: `/bindings/${binding.tool}/request/pathParams`,
+        message: `路径占位 {${name}} 没有在 pathParams 中给值：${binding.tool}`,
+      })
+    }
+  }
+
+  for (const name of declared) {
+    if (!used.includes(name)) {
+      issues.push({
+        file,
+        path: `/bindings/${binding.tool}/request/pathParams`,
+        message: `pathParams 里的 ${name} 不是路径占位：${binding.tool}`,
+      })
+    }
+  }
+
+  return issues
 }
 
 function uncoveredOf(manifest: AssetManifest, member: string | undefined, bindings: Readonly<Record<string, unknown>>): readonly UncoveredBinding[] {
@@ -496,6 +529,7 @@ export function compileCapset(files: CapsetFiles, schemas: SchemaSet, options: C
     }
 
     const extractFile = bindingFiles.get(name) ?? `bindings/${name}.json`
+    issues.push(...pathParamIssues(binding, extractFile))
     for (const [key, expression] of Object.entries(binding.request.extract ?? {})) {
       const problem = extractPathProblem(expression)
       if (problem !== undefined) {

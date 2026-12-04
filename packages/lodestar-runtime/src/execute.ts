@@ -5,6 +5,7 @@ import { ERROR_HTTP_STATUS, isWriteKind, type ErrorCode, type Granularity, type 
 import { hashInput, type AuditSink } from './audit.js'
 import { verifyConfirmation } from './confirmation.js'
 import { applyExtract, applyMapping, type MappingContext } from './mapping.js'
+import { fillPath, PathParamMissError } from './path-template.js'
 import { redact, summarizeOutput } from './redact.js'
 import type { RegisteredTool, ToolRegistry } from './registry.js'
 import type { Transport, TransportRequest, TransportResponse } from './transport.js'
@@ -201,10 +202,12 @@ function buildRequest(
   const { request } = binding
   const mappedHeaders = applyMapping(request.headers, mapping) as Record<string, string> | undefined
   const headers = options.idempotencyKey ? { ...(mappedHeaders ?? {}), 'idempotency-key': options.idempotencyKey } : mappedHeaders
+  // 占位缺值时 `fillPath` 抛错：宁可整次调用失败，也不能拼出缺段的路径打到别的资源上。
+  const pathParams = applyMapping(request.pathParams, mapping) ?? {}
 
   return {
     method: request.method,
-    path: request.path,
+    path: fillPath(request.path, pathParams),
     headers,
     query: applyMapping(request.query, mapping),
     body: applyMapping(request.body, mapping),
@@ -299,7 +302,11 @@ async function verify(ctx: RuntimeContext, tool: RegisteredTool, mapping: Mappin
   try {
     response = await ctx.transport.request(buildRequest(target.binding, verifyMapping, { timeoutMs: target.manifest.timeoutMs, signal: ctx.signal }))
   } catch (error) {
-    const code = transportErrorCode(error)
+    // 核验路径出站前的占位缺值同样是参数问题，不能被说成上游不可用。
+    const missed = error instanceof PathParamMissError
+    const code = missed ? 'INVALID_ARGUMENT' : transportErrorCode(error)
+    const reason = missed ? 'PATH_PARAM_MISSING' : 'VERIFY_TRANSPORT_ERROR'
+    const details = missed ? { missing: error.param } : { message: errorMessage(error) }
     await ctx.audit.write({
       id: nextAuditId(),
       at: new Date().toISOString(),
@@ -310,8 +317,8 @@ async function verify(ctx: RuntimeContext, tool: RegisteredTool, mapping: Mappin
       riskLevel: target.manifest.riskLevel,
       ok: false,
       code,
-      reason: 'VERIFY_TRANSPORT_ERROR',
-      details: { message: errorMessage(error) },
+      reason,
+      details,
       inputHash: hashInput(verifyArgs),
       elapsedMs: clock() - started,
       stepIndex,
@@ -319,7 +326,7 @@ async function verify(ctx: RuntimeContext, tool: RegisteredTool, mapping: Mappin
       capset: target.provenance?.capset,
       capsetVersion: target.provenance?.version,
     })
-    return { ok: false, code, reason: 'VERIFY_TRANSPORT_ERROR', details: { message: errorMessage(error) } }
+    return { ok: false, code, reason, details }
   }
 
   const httpOk = response.status >= 200 && response.status < 300
@@ -492,11 +499,20 @@ export async function runTool(ctx: RuntimeContext, call: ToolCall): Promise<Tool
     actor: { id: ctx.actor.id },
     task: { id: ctx.task.id },
   }
-  const request = buildRequest(tool.binding, mapping, {
-    timeoutMs: tool.manifest.timeoutMs,
-    signal: ctx.signal,
-    idempotencyKey: call.idempotencyKey,
-  })
+  let request: TransportRequest
+  try {
+    request = buildRequest(tool.binding, mapping, {
+      timeoutMs: tool.manifest.timeoutMs,
+      signal: ctx.signal,
+      idempotencyKey: call.idempotencyKey,
+    })
+  } catch (error) {
+    // 占位缺值在这里就失败：一次出站都不发，避免打到别的资源上。
+    if (error instanceof PathParamMissError) {
+      return fail(tool, 'INVALID_ARGUMENT', 'PATH_PARAM_MISSING', { missing: error.param })
+    }
+    throw error
+  }
 
   const maxAttempts = Math.max(1, tool.manifest.retry.maxAttempts + 1)
   const canRetry = !isWriteKind(tool.manifest.kind) || Boolean(call.idempotencyKey)
