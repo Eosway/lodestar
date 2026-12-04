@@ -1,4 +1,5 @@
 import type { AgentTool } from '@earendil-works/pi-agent-core'
+import { isWriteKind } from '@eosway/lodestar-spec'
 
 import { runTool, type RuntimeContext } from '../execute.js'
 import type { RegisteredTool } from '../registry.js'
@@ -14,6 +15,20 @@ function describeFailure(code: string, reason: string, details?: Record<string, 
 }
 
 /**
+ * 每个 ctx 的工具调用序号。
+ *
+ * 幂等键由循环侧合成：模型既不该也不能提供它。同一个 ctx 里第 n 次调用得到 `run:<taskId>:<n>`，
+ * 既能让后端把重放认成同一次调用，也不会因为跨 run 复用而串号。
+ */
+const callCounters = new WeakMap<RuntimeContext, number>()
+
+function nextIdempotencyKey(ctx: RuntimeContext): string {
+  const seq = (callCounters.get(ctx) ?? 0) + 1
+  callCounters.set(ctx, seq)
+  return `run:${ctx.task.id}:${seq}`
+}
+
+/**
  * 把一个已注册工具包装成 pi 的 AgentTool。
  *
  * 适配器只做转调与上下文预算：治理全部留在 runTool，pi 侧不承载任何策略。
@@ -25,7 +40,12 @@ export function toAgentTool(tool: RegisteredTool, ctx: RuntimeContext): AgentToo
     description: tool.manifest.description,
     parameters: tool.manifest.inputSchema,
     execute: async (_toolCallId, params) => {
-      const result = await runTool(ctx, { tool: tool.manifest.name, args: params as Record<string, unknown> })
+      const result = await runTool(ctx, {
+        tool: tool.manifest.name,
+        args: params as Record<string, unknown>,
+        // 只给写类带键：读请求不需要标识，也不该凭空多一个出站头。
+        ...(isWriteKind(tool.manifest.kind) ? { idempotencyKey: nextIdempotencyKey(ctx) } : {}),
+      })
 
       if (!result.ok) {
         throw new Error(describeFailure(result.code, result.reason, result.details))

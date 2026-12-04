@@ -242,4 +242,49 @@ describe('retry.retryableCodes 生效', () => {
     expect(result).toMatchObject({ ok: false, code: 'RATE_LIMITED' })
     expect(calls).toHaveLength(1)
   })
+
+  it.each([
+    [429, 'RATE_LIMITED'],
+    [503, 'UPSTREAM_UNAVAILABLE'],
+  ])('写类即使给了键、manifest 写 maxAttempts: 3，%i 下也只发一次请求', async (status, code) => {
+    // 「有键就能重试」是漏洞：后端不认这个键，重试就是真的重复写。
+    const manifest = {
+      ...queryTool,
+      name: 'alarm.close',
+      kind: 'business.command',
+      granularity: 'C2',
+      riskLevel: 'R2',
+      reversibility: 'compensatable',
+      confirmation: { required: false },
+      idempotency: { required: true },
+      semantics: { effect: '关闭报警' },
+      audit: { logInput: true, logOutput: true },
+      retry: { maxAttempts: 3, retryableCodes: ['RATE_LIMITED', 'UPSTREAM_UNAVAILABLE'] },
+    } as unknown as ToolManifest
+    const writeBinding: Binding = {
+      tool: 'alarm.close',
+      request: { type: 'http', method: 'POST', path: '/api/alert/data/close' },
+    }
+
+    const calls: TransportRequest[] = []
+    const ctx: RuntimeContext = {
+      registry: new ToolRegistry().register({ manifest, binding: writeBinding }),
+      transport: {
+        async request(request) {
+          calls.push(request)
+          return { status, data: { code: status } }
+        },
+      },
+      audit: new MemoryAuditSink(),
+      actor: { id: 'u1', name: '张三', permissions: ['alarm:read', 'alarm:close'] },
+      task: { id: 'task-1', status: 'Running', granularity: 'C3' },
+      now: () => 1000,
+      confirmationSecret: 'test-confirmation-secret',
+    }
+
+    const result = await runTool(ctx, { tool: 'alarm.close', args: { alarmIds: ['A001'] }, idempotencyKey: 'run:task-1:1' })
+
+    expect(result).toMatchObject({ ok: false, code })
+    expect(calls).toHaveLength(1)
+  })
 })

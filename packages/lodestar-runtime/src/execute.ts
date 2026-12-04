@@ -514,8 +514,11 @@ export async function runTool(ctx: RuntimeContext, call: ToolCall): Promise<Tool
     throw error
   }
 
-  const maxAttempts = Math.max(1, tool.manifest.retry.maxAttempts + 1)
-  const canRetry = !isWriteKind(tool.manifest.kind) || Boolean(call.idempotencyKey)
+  // 幂等键是调用标识，不是重复写的许可：后端不认这个键，重试就是真的重复写。
+  // 所以写类恒发一次，manifest 声明多少都不放宽；读类才按 retry 配置重试。
+  const write = isWriteKind(tool.manifest.kind)
+  const maxAttempts = write ? 1 : Math.max(1, tool.manifest.retry.maxAttempts + 1)
+  const canRetry = !write
   const retryable = retryableCodesOf(tool.manifest)
   let response: TransportResponse | undefined
   let lastError: unknown

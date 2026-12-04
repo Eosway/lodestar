@@ -4,7 +4,7 @@ import { describe, expect, it } from 'vitest'
 
 import type { Binding, ToolManifest } from '@eosway/lodestar-capset'
 
-import { MemoryAuditSink, ToolRegistry, createAgent, toAgentTool, type RuntimeContext, type Transport } from '../src/index.js'
+import { MemoryAuditSink, ToolRegistry, createAgent, runTool, toAgentTool, type RuntimeContext, type Transport, type TransportRequest } from '../src/index.js'
 
 const queryManifest = {
   name: 'alarm.query',
@@ -129,6 +129,72 @@ describe('toAgentTool', () => {
     const tool = toAgentTool(closeTool!, ctx)
 
     await expect(tool.execute('call-2', {})).rejects.toThrow('PERMISSION_DENIED')
+  })
+})
+
+describe('toAgentTool 合成幂等键', () => {
+  // 不需要确认的写工具：确认令牌不在本卡范围，这里只隔离幂等键这一条链。
+  const dispatchManifest = { ...closeManifest, name: 'alarm.dispatch', confirmation: undefined } as unknown as ToolManifest
+  const dispatchBinding: Binding = {
+    tool: 'alarm.dispatch',
+    request: { type: 'http', method: 'POST', path: '/api/alert/dispatch' },
+  }
+
+  function buildWriteContext(taskId = 'task-9'): { ctx: RuntimeContext; calls: TransportRequest[] } {
+    const calls: TransportRequest[] = []
+    const ctx: RuntimeContext = {
+      registry: new ToolRegistry().register({ manifest: dispatchManifest, binding: dispatchBinding }),
+      transport: {
+        async request(request) {
+          calls.push(request)
+          return { status: 200, data: { code: 0 } }
+        },
+      },
+      audit: new MemoryAuditSink(),
+      actor: { id: 'u1', permissions: ['alarm:read', 'alarm:close', 'alarm:dispatch'] },
+      task: { id: taskId, status: 'Running', granularity: 'C3' },
+    }
+    return { ctx, calls }
+  }
+
+  it('写工具在循环里自动带上合成的键，并作为 idempotency-key 头透传', async () => {
+    const { ctx, calls } = buildWriteContext()
+    const tool = toAgentTool(ctx.registry.get('alarm.dispatch')!, ctx)
+
+    await tool.execute('call-1', {})
+
+    expect(calls).toHaveLength(1)
+    expect(calls[0].headers).toMatchObject({ 'idempotency-key': 'run:task-9:1' })
+  })
+
+  it('同一 ctx 内连续两次调用拿到不同的键，序号递增', async () => {
+    const { ctx, calls } = buildWriteContext()
+    const tool = toAgentTool(ctx.registry.get('alarm.dispatch')!, ctx)
+
+    await tool.execute('call-1', {})
+    await tool.execute('call-2', {})
+
+    expect(calls.map((call) => call.headers?.['idempotency-key'])).toEqual(['run:task-9:1', 'run:task-9:2'])
+  })
+
+  it('键随 task 走：另一个 ctx 从 1 重新计数', async () => {
+    const first = buildWriteContext('task-a')
+    const second = buildWriteContext('task-b')
+
+    await toAgentTool(first.ctx.registry.get('alarm.dispatch')!, first.ctx).execute('call-1', {})
+    await toAgentTool(second.ctx.registry.get('alarm.dispatch')!, second.ctx).execute('call-1', {})
+
+    expect(first.calls[0].headers?.['idempotency-key']).toBe('run:task-a:1')
+    expect(second.calls[0].headers?.['idempotency-key']).toBe('run:task-b:1')
+  })
+
+  it('直接调 runTool 不给键仍被拒：契约没放宽，只是循环自己满足了它', async () => {
+    const { ctx, calls } = buildWriteContext()
+
+    const result = await runTool(ctx, { tool: 'alarm.dispatch', args: {} })
+
+    expect(result).toMatchObject({ ok: false, code: 'INVALID_ARGUMENT', reason: 'IDEMPOTENCY_KEY_REQUIRED' })
+    expect(calls).toHaveLength(0)
   })
 })
 
