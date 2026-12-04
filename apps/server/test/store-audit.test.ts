@@ -109,6 +109,9 @@ describe('RunStoreAuditSink 的载荷落库', () => {
 
     // 出站确实带上了凭据：所以「库里搜不到」不是因为没发出去
     expect(calls[0]?.headers).toEqual({ 'x-api-key': 'sk-live-outbound' })
+    // 出站 body 是映射后的真实形状（不是原始入参、也不是脱敏值）——
+    // 脱敏只作用于审计载荷，出站请求照旧带原值，这条边界不能靠读代码相信。
+    expect(calls[0]?.body).toEqual({ payload: { account: 'alice', access_token: 'sk-live-input' } })
 
     const rows = await store.toolInvocations('run-1')
     expect(rows).toHaveLength(1)
