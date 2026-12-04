@@ -42,10 +42,13 @@ pnpm run typecheck
 
 ## 文档
 
-| 位置                                                     | 内容               |
-| -------------------------------------------------------- | ------------------ |
-| [`docs/product/overview.md`](./docs/product/overview.md) | 产品定位与能力边界 |
-| [`docs/design/`](./docs/design/README.md)                | 架构与契约设计     |
+| 位置                                                                   | 内容                   |
+| ---------------------------------------------------------------------- | ---------------------- |
+| [`docs/README.md`](./docs/README.md)                                   | 文档导航               |
+| [`docs/product/overview.md`](./docs/product/overview.md)               | 产品定位与适用边界     |
+| [`docs/product/capabilities.md`](./docs/product/capabilities.md)       | 能做到什么、做不到什么 |
+| [`docs/product/getting-started.md`](./docs/product/getting-started.md) | 接入前置条件与典型交互 |
+| [`docs/product/governance.md`](./docs/product/governance.md)           | 使用中的治理体验       |
 
 ## License
 
