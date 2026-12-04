@@ -13,7 +13,7 @@ describe('枚举契约', () => {
     expect(spec.GRANULARITIES).toHaveLength(3)
     expect(spec.RISK_LEVELS).toHaveLength(5)
     expect(spec.EXECUTION_PLANES).toHaveLength(3)
-    expect(spec.ERROR_CODES).toHaveLength(17)
+    expect(spec.ERROR_CODES).toHaveLength(19)
     expect(spec.SSE_EVENT_TYPES).toHaveLength(10)
   })
 })
@@ -76,6 +76,19 @@ describe('状态迁移', () => {
     expect(spec.canTransition('AwaitingConfirmation', 'Completed')).toBe(false)
   })
 
+  it('确认闸门的两条边：Running 进得去、AwaitingConfirmation 出得来', () => {
+    // decision 36：确认发生在会话内，run 从 Running 进入等待，用户答复后回到同一个 run。
+    expect(spec.canTransition('Running', 'AwaitingConfirmation')).toBe(true)
+    expect(spec.canTransition('AwaitingConfirmation', 'Running')).toBe(true)
+  })
+
+  it('确认闸门不改变「确认不可能一步到终态」', () => {
+    // 只增两条边：确认本身不是终态迁移，Completed/Failed 仍不得从 AwaitingConfirmation 直达。
+    expect(spec.canTransition('AwaitingConfirmation', 'Completed')).toBe(false)
+    expect(spec.canTransition('AwaitingConfirmation', 'Failed')).toBe(false)
+    expect(spec.canTransition('Verifying', 'AwaitingConfirmation')).toBe(false)
+  })
+
   it('终态没有任何出边', () => {
     for (const status of spec.TERMINAL_STATUSES) {
       expect(spec.TASK_TRANSITIONS[status]).toEqual([])
@@ -125,6 +138,16 @@ describe('错误码', () => {
   it('OUTPUT_INVALID 不可重试：输出不合契约不是重试能解决的', () => {
     expect(spec.isRetryable('OUTPUT_INVALID')).toBe(false)
     expect(spec.RETRYABLE_ERROR_CODES).not.toContain('OUTPUT_INVALID')
+  })
+
+  it('确认被拒/被取消映射 409，且都不可重试', () => {
+    // decision 36：重试同一个被拒绝的确认没有意义，模型该带着意见重新规划。
+    expect(spec.ERROR_HTTP_STATUS.CONFIRMATION_REJECTED).toBe(409)
+    expect(spec.ERROR_HTTP_STATUS.CONFIRMATION_CANCELLED).toBe(409)
+    expect(spec.isRetryable('CONFIRMATION_REJECTED')).toBe(false)
+    expect(spec.isRetryable('CONFIRMATION_CANCELLED')).toBe(false)
+    expect(spec.RETRYABLE_ERROR_CODES).not.toContain('CONFIRMATION_REJECTED')
+    expect(spec.RETRYABLE_ERROR_CODES).not.toContain('CONFIRMATION_CANCELLED')
   })
 
   it('错误体从码表推导 retryable', () => {

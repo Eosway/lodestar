@@ -16,6 +16,10 @@ export const ERROR_CODES = [
   'CONFIRMATION_EXPIRED',
   /** 令牌验签失败或与本次调用绑定的字段不符：被篡改、贴错调用、或用了别的密钥。 */
   'CONFIRMATION_INVALID',
+  /** 审批人「提意见」：不铸牌，该次调用失败回给模型重新规划。 */
+  'CONFIRMATION_REJECTED',
+  /** 审批人取消：该次调用终止。run 的取消由服务端按既有取消语义处理。 */
+  'CONFIRMATION_CANCELLED',
   'IDEMPOTENCY_CONFLICT',
   'STREAM_GAP',
   'STEP_LIMIT',
@@ -38,6 +42,8 @@ export const ERROR_HTTP_STATUS: Record<ErrorCode, number> = {
   CONFIRMATION_REQUIRED: 409,
   CONFIRMATION_EXPIRED: 409,
   CONFIRMATION_INVALID: 409,
+  CONFIRMATION_REJECTED: 409,
+  CONFIRMATION_CANCELLED: 409,
   IDEMPOTENCY_CONFLICT: 409,
   STREAM_GAP: 409,
   STEP_LIMIT: 429,

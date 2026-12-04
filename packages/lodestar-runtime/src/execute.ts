@@ -1,6 +1,6 @@
 import { authorize, compose, evaluateAssertion, type Actor } from '@eosway/lodestar-core'
 import type { Binding, ToolManifest } from '@eosway/lodestar-capset'
-import { ERROR_HTTP_STATUS, isWriteKind, type ErrorCode, type Granularity, type TaskStatus } from '@eosway/lodestar-spec'
+import { ERROR_HTTP_STATUS, isWriteKind, type ErrorCode, type Granularity, type RiskLevel, type TaskStatus } from '@eosway/lodestar-spec'
 
 import { hashInput, type AuditSink } from './audit.js'
 import { verifyConfirmation } from './confirmation.js'
@@ -43,6 +43,42 @@ export interface RuntimeContext {
    * 不静默放行——见 `decision-log/35`。
    */
   readonly confirmationSecret?: string
+  /**
+   * 确认接缝。未提供时「需确认且无令牌」仍然立刻返回 `CONFIRMATION_REQUIRED`（向后兼容）；
+   * 提供后该情形改为把请求交给 gate，等它带回令牌或人的结论。
+   */
+  readonly confirmation?: ConfirmationGate
+}
+
+/** 交给上层去请人确认的那一份材料（decision 36：确认发生在会话内）。 */
+export interface ConfirmationRequest {
+  readonly runId: string
+  /** 调用序号：令牌与确认记录都绑它，一次确认只对一次调用有效。 */
+  readonly stepIndex: number
+  readonly tool: string
+  readonly riskLevel: RiskLevel
+  /**
+   * 模型给出的**原始**入参。脱敏不在这里做：runtime 只负责把东西递过去，
+   * 「给人看什么样」属于呈现层（服务端 gate 用 `redact()`）。
+   */
+  readonly args: Record<string, unknown>
+  /** 与审计同源的入参指纹；服务端据此校验「确认的还是不是这一份参数」。 */
+  readonly argsHash: string
+  readonly actorId: string
+  /** 给界面倒计时的提示（由 manifest 的 `confirmation.ttlSeconds` 推来）；真正的过期以服务端记录与令牌 `exp` 为准。 */
+  readonly expiresAt?: string
+}
+
+/** 上层请人确认后的答复。只有 `token` 能让调用继续。 */
+export type ConfirmationDecision =
+  | { readonly kind: 'token'; readonly token: string }
+  | { readonly kind: 'rejected'; readonly comment?: string }
+  | { readonly kind: 'cancelled' }
+  | { readonly kind: 'expired' }
+
+/** 确认接缝：实现方负责发事件、等人答复、铸牌；runtime 只等一个决定。 */
+export interface ConfirmationGate {
+  request(input: ConfirmationRequest): Promise<ConfirmationDecision>
 }
 
 export interface ToolCall {
@@ -375,8 +411,49 @@ export async function runTool(ctx: RuntimeContext, call: ToolCall): Promise<Tool
   }
 
   if (tool.manifest.confirmation?.required === true) {
-    if (!call.confirmationToken) {
-      return fail(tool, 'CONFIRMATION_REQUIRED', 'CONFIRMATION_TOKEN_REQUIRED', { tool: tool.manifest.name })
+    let token = call.confirmationToken
+    if (token === undefined) {
+      // 没有令牌且没有 gate：保持旧行为，立刻失败。已有部署与用例都走这条，不受影响。
+      if (ctx.confirmation === undefined) {
+        return fail(tool, 'CONFIRMATION_REQUIRED', 'CONFIRMATION_TOKEN_REQUIRED', { tool: tool.manifest.name })
+      }
+
+      // 有 gate：把「等人」这件事交给上层。runtime 不铸牌、不脱敏——只把这次调用的要素递过去，
+      // 让服务端拿着它去请人确认，并决定签不签牌。
+      const argsHash = hashInput(call.args)
+      const ttlSeconds = tool.manifest.confirmation.ttlSeconds
+      let decision: ConfirmationDecision
+      try {
+        decision = await ctx.confirmation.request({
+          runId: ctx.task.id,
+          stepIndex,
+          tool: tool.manifest.name,
+          riskLevel: tool.manifest.riskLevel,
+          args: call.args,
+          argsHash,
+          actorId: ctx.actor.id,
+          // 只是给界面的提示：真正的过期以服务端记录与令牌 `exp` 为准。
+          ...(ttlSeconds === undefined ? {} : { expiresAt: new Date((ctx.now?.() ?? Date.now()) + ttlSeconds * 1000).toISOString() }),
+        })
+      } catch (error) {
+        // gate 自己坏了，不能当成「人拒绝了」：那是两件不同的事，混起来会让人以为用户点过取消。
+        return fail(tool, 'INTERNAL', 'CONFIRMATION_GATE_FAILED', { tool: tool.manifest.name, reason: errorMessage(error) })
+      }
+
+      switch (decision.kind) {
+        case 'token':
+          token = decision.token
+          break
+        case 'rejected':
+          return fail(tool, 'CONFIRMATION_REJECTED', 'CONFIRMATION_REJECTED_BY_ACTOR', {
+            tool: tool.manifest.name,
+            ...(decision.comment === undefined || decision.comment.length === 0 ? {} : { comment: decision.comment }),
+          })
+        case 'cancelled':
+          return fail(tool, 'CONFIRMATION_CANCELLED', 'CONFIRMATION_CANCELLED_BY_ACTOR', { tool: tool.manifest.name })
+        case 'expired':
+          return fail(tool, 'CONFIRMATION_EXPIRED', 'CONFIRMATION_WAIT_EXPIRED', { tool: tool.manifest.name })
+      }
     }
 
     // 缺密钥不是「跳过验签」：调用方明明给了令牌却无法验证，只能按失败处理。
@@ -387,7 +464,7 @@ export async function runTool(ctx: RuntimeContext, call: ToolCall): Promise<Tool
     }
 
     const verdict = verifyConfirmation(
-      call.confirmationToken,
+      token,
       {
         runId: ctx.task.id,
         stepIndex,
