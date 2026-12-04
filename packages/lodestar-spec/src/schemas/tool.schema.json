@@ -129,10 +129,8 @@
       "properties": {
         "$schema": { "type": "string", "description": "编辑器校验用，运行期忽略" },
         "required": { "type": "boolean" },
-        "strategy": { "enum": ["single", "dual", "stepUp"] },
         "ttlSeconds": { "type": "integer", "minimum": 30, "maximum": 3600 },
-        "summaryTemplate": { "type": "string", "maxLength": 200 },
-        "secondApprovalAbove": { "type": "integer", "minimum": 1 }
+        "summaryTemplate": { "type": "string", "maxLength": 200 }
       }
     },
     "idempotency": {
@@ -190,6 +188,7 @@
               "UPSTREAM_UNAVAILABLE",
               "CONFIRMATION_REQUIRED",
               "CONFIRMATION_EXPIRED",
+              "CONFIRMATION_INVALID",
               "IDEMPOTENCY_CONFLICT",
               "STREAM_GAP",
               "STEP_LIMIT",

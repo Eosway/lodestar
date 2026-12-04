@@ -40,7 +40,7 @@ const closeTool = defineTool({
     requires: ['handleResult'],
     postcondition: '所有目标报警状态为 closed',
   },
-  confirmation: { required: true, strategy: 'single', ttlSeconds: 300 },
+  confirmation: { required: true, ttlSeconds: 300 },
   idempotency: { required: true, ttlSeconds: 86400 },
   timeoutMs: 15000,
   retry: { maxAttempts: 0 },

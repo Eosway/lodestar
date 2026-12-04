@@ -5,8 +5,10 @@ import type { Binding, ToolManifest } from '@eosway/lodestar-capset'
 import {
   MemoryAuditSink,
   ToolRegistry,
+  hashInput,
   mapValue,
   runTool,
+  signConfirmation,
   type RuntimeContext,
   type ToolProvenance,
   type Transport,
@@ -47,7 +49,7 @@ const closeManifest = {
   inputSchema: { type: 'object' },
   outputSchema: { type: 'object' },
   semantics: { effect: '关闭报警' },
-  confirmation: { required: true, strategy: 'single' },
+  confirmation: { required: true },
   idempotency: { required: true },
   timeoutMs: 15000,
   retry: { maxAttempts: 0 },
@@ -128,6 +130,31 @@ const transport: Transport = {
   },
 }
 
+const CONFIRMATION_SECRET = 'test-confirmation-secret'
+
+/**
+ * 铸一枚与 `buildContext` 匹配的令牌：`stepIndex` 为 0（`buildContext` 没有 steps 计数器，
+ * `runTool` 里的 `ctx.steps?.next() ?? 0` 恒为 0），`exp` 取 60 分钟，而 `now` 固定 1000ms（第 0 分钟）。
+ */
+function signedToken(
+  args: Record<string, unknown>,
+  toolName = 'alarm.close',
+  overrides: Partial<{ runId: string; stepIndex: number; actorId: string; exp: number }> = {}
+): string {
+  return signConfirmation(
+    {
+      runId: 'task-1',
+      stepIndex: 0,
+      toolName,
+      argsHash: hashInput(args),
+      actorId: 'u1',
+      exp: 60,
+      ...overrides,
+    },
+    CONFIRMATION_SECRET
+  )
+}
+
 function buildContext(audit: MemoryAuditSink): RuntimeContext {
   return {
     registry: buildRegistry(),
@@ -136,6 +163,7 @@ function buildContext(audit: MemoryAuditSink): RuntimeContext {
     actor: { id: 'u1', name: '张三', permissions: ['alarm:read', 'alarm:close', 'alarm:dispatch'] },
     task: { id: 'task-1', status: 'Running', granularity: 'C3' },
     now: () => 1000,
+    confirmationSecret: CONFIRMATION_SECRET,
   }
 }
 
@@ -357,7 +385,7 @@ describe('runTool', () => {
     const result = await runTool(buildContext(audit), {
       tool: 'alarm.dispatch',
       args: { items: [{ alarmId: 'A001' }] },
-      confirmationToken: 'confirm-1',
+      confirmationToken: signedToken({ items: [{ alarmId: 'A001' }] }, 'alarm.dispatch'),
       idempotencyKey: 'idem-1',
     })
 
@@ -370,7 +398,7 @@ describe('runTool', () => {
     const result = await runTool(buildContext(audit), {
       tool: 'alarm.close',
       args: { items: [{ alarmId: 'A001' }, { alarmId: 'A002' }], handleResult: 'fixed' },
-      confirmationToken: 'confirm-1',
+      confirmationToken: signedToken({ items: [{ alarmId: 'A001' }, { alarmId: 'A002' }], handleResult: 'fixed' }),
       idempotencyKey: 'idem-1',
     })
 
@@ -397,13 +425,101 @@ describe('runTool', () => {
     expect(calls.length).toBe(before)
   })
 
+  it('确认令牌有效时放行到下游', async () => {
+    const audit = new MemoryAuditSink()
+    const args = { items: [{ alarmId: 'A001' }], handleResult: 'fixed' }
+    const result = await runTool(buildContext(audit), {
+      tool: 'alarm.close',
+      args,
+      confirmationToken: signedToken(args),
+      idempotencyKey: 'idem-1',
+    })
+
+    expect(result.ok).toBe(true)
+    expect(calls.some((call) => call.path === '/api/alert/data/close')).toBe(true)
+  })
+
+  it('令牌绑定的参数被改过时判 CONFIRMATION_INVALID，且不调用 transport', async () => {
+    const audit = new MemoryAuditSink()
+    const before = calls.length
+    const approved = { items: [{ alarmId: 'A001' }], handleResult: 'fixed' }
+    const result = await runTool(buildContext(audit), {
+      tool: 'alarm.close',
+      // 人批的是 A001，模型改成 A002：令牌里的 argsHash 与这一份对不上。
+      args: { items: [{ alarmId: 'A002' }], handleResult: 'fixed' },
+      confirmationToken: signedToken(approved),
+      idempotencyKey: 'idem-1',
+    })
+
+    expect(result.ok).toBe(false)
+    if (!result.ok) {
+      expect(result.code).toBe('CONFIRMATION_INVALID')
+      expect(result.reason).toBe('CONFIRMATION_TOKEN_ARGS')
+    }
+    expect(calls.length).toBe(before)
+  })
+
+  it('令牌过期判 CONFIRMATION_EXPIRED，且不调用 transport', async () => {
+    const audit = new MemoryAuditSink()
+    const before = calls.length
+    const args = { items: [{ alarmId: 'A001' }], handleResult: 'fixed' }
+    const result = await runTool(buildContext(audit), {
+      tool: 'alarm.close',
+      args,
+      // now 固定在第 0 分钟，exp 也取 0 —— 「到了过期时刻即失效」。
+      confirmationToken: signedToken(args, 'alarm.close', { exp: 0 }),
+      idempotencyKey: 'idem-1',
+    })
+
+    expect(result.ok).toBe(false)
+    if (!result.ok) expect(result.code).toBe('CONFIRMATION_EXPIRED')
+    expect(calls.length).toBe(before)
+  })
+
+  it('替别人签的令牌判 CONFIRMATION_INVALID', async () => {
+    const audit = new MemoryAuditSink()
+    const args = { items: [{ alarmId: 'A001' }], handleResult: 'fixed' }
+    const result = await runTool(buildContext(audit), {
+      tool: 'alarm.close',
+      args,
+      confirmationToken: signedToken(args, 'alarm.close', { actorId: 'u2' }),
+      idempotencyKey: 'idem-1',
+    })
+
+    expect(result.ok).toBe(false)
+    if (!result.ok) {
+      expect(result.code).toBe('CONFIRMATION_INVALID')
+      expect(result.reason).toBe('CONFIRMATION_TOKEN_BINDING')
+    }
+  })
+
+  it('缺密钥时不静默放行：有令牌也按 CONFIRMATION_INVALID 拒绝', async () => {
+    const audit = new MemoryAuditSink()
+    const before = calls.length
+    const args = { items: [{ alarmId: 'A001' }], handleResult: 'fixed' }
+    const context = { ...buildContext(audit), confirmationSecret: undefined }
+    const result = await runTool(context, {
+      tool: 'alarm.close',
+      args,
+      confirmationToken: signedToken(args),
+      idempotencyKey: 'idem-1',
+    })
+
+    expect(result.ok).toBe(false)
+    if (!result.ok) {
+      expect(result.code).toBe('CONFIRMATION_INVALID')
+      expect(result.reason).toBe('CONFIRMATION_SECRET_MISSING')
+    }
+    expect(calls.length).toBe(before)
+  })
+
   it('写工具缺少幂等键时拒绝且不调用 transport', async () => {
     const audit = new MemoryAuditSink()
     const before = calls.length
     const result = await runTool(buildContext(audit), {
       tool: 'alarm.close',
       args: { items: [{ alarmId: 'A001' }], handleResult: 'fixed' },
-      confirmationToken: 'confirm-1',
+      confirmationToken: signedToken({ items: [{ alarmId: 'A001' }], handleResult: 'fixed' }),
     })
 
     expect(result.ok).toBe(false)
@@ -417,7 +533,7 @@ describe('runTool', () => {
     const result = await runTool(buildContext(audit), {
       tool: 'alarm.close',
       args: { items: [{ alarmId: 'A001' }], handleResult: 'fixed' },
-      confirmationToken: 'confirm-1',
+      confirmationToken: signedToken({ items: [{ alarmId: 'A001' }], handleResult: 'fixed' }),
       idempotencyKey: 'idem-1',
     })
 
@@ -432,7 +548,7 @@ describe('runTool', () => {
     const result = await runTool(buildContext(audit), {
       tool: 'alarm.close',
       args: { items: [{ alarmId: 'A001' }], handleResult: 'fixed' },
-      confirmationToken: 'confirm-1',
+      confirmationToken: signedToken({ items: [{ alarmId: 'A001' }], handleResult: 'fixed' }),
       idempotencyKey: 'idem-1',
     })
 
@@ -497,6 +613,7 @@ function samplerContext(
     actor: { id: 'u1', name: '张三', permissions: ['alarm:read'] },
     task: { id: 'task-1', status: 'Running', granularity: 'C3' },
     now: () => 1000,
+    confirmationSecret: CONFIRMATION_SECRET,
   }
 }
 

@@ -80,10 +80,6 @@ export const APPROVAL_DECISIONS = ['approved', 'rejected', 'expired'] as const
 
 export type ApprovalDecision = (typeof APPROVAL_DECISIONS)[number]
 
-export const CONFIRMATION_STRATEGIES = ['single', 'dual', 'stepUp'] as const
-
-export type ConfirmationStrategy = (typeof CONFIRMATION_STRATEGIES)[number]
-
 /** 可逆性：不可从形态推导。 */
 export const REVERSIBILITIES = ['reversible', 'compensatable', 'irreversible'] as const
 

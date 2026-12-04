@@ -54,8 +54,18 @@ describe('schema 枚举与 TS 常量一致', () => {
     expect(enumAt(toolSchema, 'properties', 'reversibility', 'enum')).toEqual([...spec.REVERSIBILITIES])
   })
 
-  it('tool.confirmation.strategy', () => {
-    expect(enumAt(toolSchema, '$defs', 'confirmation', 'properties', 'strategy', 'enum')).toEqual([...spec.CONFIRMATION_STRATEGIES])
+  it('tool.confirmation 只剩 required / ttlSeconds / summaryTemplate', () => {
+    // 决策 35：只有一档策略时枚举没有信息量；审批链字段（dual / secondApprovalAbove）不在本契约内。
+    const def = (toolSchema as { $defs: Record<string, { properties: Record<string, unknown>; required?: string[] }> }).$defs.confirmation
+    expect(Object.keys(def.properties)).toEqual(['$schema', 'required', 'ttlSeconds', 'summaryTemplate'])
+    expect(def.required).toEqual(['required'])
+  })
+
+  it('tool.confirmation 拒绝已删除的审批链字段', () => {
+    const validate = ajv.compile(toolSchema)
+    // `additionalProperties: false` 是这里的实际防线：外部 capset 若还写着 strategy，装载会被拒。
+    expect(validate({ ...baseTool, confirmation: { required: true, strategy: 'single' } })).toBe(false)
+    expect(validate({ ...baseTool, confirmation: { required: true, secondApprovalAbove: 10 } })).toBe(false)
   })
 
   it('tool.audit.logOutput', () => {
@@ -125,7 +135,7 @@ describe('tool schema 条件规则', () => {
       kind: 'business.command',
       granularity: 'C2',
       riskLevel: 'R2',
-      confirmation: { required: true, strategy: 'single' },
+      confirmation: { required: true },
       idempotency: { required: true },
     }
 
@@ -151,7 +161,7 @@ describe('tool schema 条件规则', () => {
       kind: 'business.command',
       granularity: 'C2',
       riskLevel: 'R2',
-      confirmation: { required: true, strategy: 'single' },
+      confirmation: { required: true },
       idempotency: { required: true },
       audit: { logInput: true, logOutput: true },
     })
@@ -167,7 +177,7 @@ describe('tool schema 条件规则', () => {
       kind: 'business.command',
       granularity: 'C2',
       riskLevel: 'R2',
-      confirmation: { required: true, strategy: 'single' },
+      confirmation: { required: true },
       idempotency: { required: true },
       audit: { logInput: true, logOutput: true },
     })
@@ -213,7 +223,7 @@ describe('tool schema 条件规则', () => {
       riskLevel: 'R2',
       executionPlane: 'backend',
       reversibility: 'irreversible',
-      confirmation: { required: true, strategy: 'dual' },
+      confirmation: { required: true },
       idempotency: { required: true },
       audit: { logInput: true, logOutput: true },
     }

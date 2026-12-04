@@ -3,6 +3,7 @@ import type { Binding, ToolManifest } from '@eosway/lodestar-capset'
 import { ERROR_HTTP_STATUS, isWriteKind, type ErrorCode, type Granularity, type TaskStatus } from '@eosway/lodestar-spec'
 
 import { hashInput, type AuditSink } from './audit.js'
+import { verifyConfirmation } from './confirmation.js'
 import { applyExtract, applyMapping, type MappingContext } from './mapping.js'
 import { redact, summarizeOutput } from './redact.js'
 import type { RegisteredTool, ToolRegistry } from './registry.js'
@@ -37,6 +38,11 @@ export interface RuntimeContext {
   readonly statusProvider?: () => TaskStatus
   /** 单次 run 允许的工具调用次数上限；未设置表示不限制。 */
   readonly maxToolCalls?: number
+  /**
+   * 确认令牌的 HMAC 密钥。未配置时写工具的令牌一律按验签失败处理（`CONFIRMATION_INVALID`），
+   * 不静默放行——见 `decision-log/35`。
+   */
+  readonly confirmationSecret?: string
 }
 
 export interface ToolCall {
@@ -368,8 +374,35 @@ export async function runTool(ctx: RuntimeContext, call: ToolCall): Promise<Tool
     return fail(tool, 'INVALID_ARGUMENT', 'INPUT_SCHEMA_VIOLATION', { errors: inputCheck.errors })
   }
 
-  if (tool.manifest.confirmation?.required === true && !call.confirmationToken) {
-    return fail(tool, 'CONFIRMATION_REQUIRED', 'CONFIRMATION_TOKEN_REQUIRED', { tool: tool.manifest.name })
+  if (tool.manifest.confirmation?.required === true) {
+    if (!call.confirmationToken) {
+      return fail(tool, 'CONFIRMATION_REQUIRED', 'CONFIRMATION_TOKEN_REQUIRED', { tool: tool.manifest.name })
+    }
+
+    // 缺密钥不是「跳过验签」：调用方明明给了令牌却无法验证，只能按失败处理。
+    // 取 CONFIRMATION_INVALID 而不是 CONFIRMATION_REQUIRED —— 后者会说「请提供令牌」，
+    // 而调用方已经提供了；真实原因是服务端没配密钥，属于配置问题，不该让模型反复重试同一件事。
+    if (ctx.confirmationSecret === undefined) {
+      return fail(tool, 'CONFIRMATION_INVALID', 'CONFIRMATION_SECRET_MISSING', { tool: tool.manifest.name })
+    }
+
+    const verdict = verifyConfirmation(
+      call.confirmationToken,
+      {
+        runId: ctx.task.id,
+        stepIndex,
+        toolName: tool.manifest.name,
+        argsHash: hashInput(call.args),
+        actorId: ctx.actor.id,
+      },
+      ctx.confirmationSecret,
+      Math.floor((ctx.now?.() ?? Date.now()) / 60_000)
+    )
+    if (!verdict.ok) {
+      return verdict.kind === 'expired'
+        ? fail(tool, 'CONFIRMATION_EXPIRED', 'CONFIRMATION_TOKEN_EXPIRED', { tool: tool.manifest.name, exp: verdict.exp })
+        : fail(tool, 'CONFIRMATION_INVALID', `CONFIRMATION_TOKEN_${verdict.reason}`, { tool: tool.manifest.name })
+    }
   }
 
   const idempotency = 'idempotency' in tool.manifest ? tool.manifest.idempotency : undefined

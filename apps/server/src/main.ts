@@ -1,4 +1,4 @@
-import { CapsetLoadError, createFetchTransport } from '@eosway/lodestar-runtime'
+import { CapsetLoadError, confirmationSecretProblem, createFetchTransport } from '@eosway/lodestar-runtime'
 import { loadCapset } from '@eosway/lodestar-runtime/node'
 import { isWriteKind } from '@eosway/lodestar-spec'
 import { pino } from 'pino'
@@ -55,12 +55,24 @@ const capset = await loadCapset({ dir: required('CAPSET_DIR'), schemas: loadSche
   process.exit(1)
 })
 
+const confirmationSecret = process.env.LODESTAR_CONFIRMATION_SECRET
+const secretProblem = confirmationSecretProblem(confirmationSecret)
+
 const writeTools = capset.registry.values().filter((tool) => isWriteKind(tool.manifest.kind))
 if (writeTools.length > 0) {
+  // 验签已就绪，铸牌未接入：目前没有任何入口能产出可信令牌，所以写工具调用必然停在
+  // CONFIRMATION_REQUIRED（无令牌）或 CONFIRMATION_INVALID（有令牌但验不过/缺密钥）。
   logger.warn(
-    { dimension: 'confirmation', tools: writeTools.map((tool) => tool.manifest.name) },
-    '确认令牌未接入：agent 循环不提供 confirmationToken，写工具调用会返回 CONFIRMATION_REQUIRED'
+    {
+      dimension: 'confirmation',
+      tools: writeTools.map((tool) => tool.manifest.name),
+      secret: secretProblem === undefined ? 'configured' : 'missing-or-invalid',
+      secretProblem,
+    },
+    '确认令牌验签已就绪，铸牌尚未接入：写工具调用拿不到可信令牌，会被闸门拦下'
   )
+} else if (secretProblem !== undefined) {
+  logger.info({ dimension: 'confirmation', secretProblem }, '当前 capset 没有写工具，确认令牌验签未被使用')
 }
 
 for (const diagnostic of capset.diagnostics) {
@@ -118,6 +130,7 @@ const run = createAgentRunner({
   streamFn: service.streamFn,
   systemPrompt: '你是航标，一个受治理的业务执行助手。需要业务数据时必须调用工具，不要编造数字。',
   maxToolCalls: optionalNumber('LODESTAR_MAX_TOOL_CALLS') ?? 8,
+  confirmationSecret,
   readStatus: (runId) => hub.status(runId),
   logger,
 })

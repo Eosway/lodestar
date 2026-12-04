@@ -62,6 +62,8 @@ export interface AgentRunnerOptions {
   readonly systemPrompt: string
   /** 单次 run 的工具调用上限；缺省由调用方决定。 */
   readonly maxToolCalls?: number
+  /** 确认令牌的 HMAC 密钥；未配置时写工具的令牌一律验签失败（不静默放行）。 */
+  readonly confirmationSecret?: string
   /** 读取 run 的实时状态；缺省时沿用静态 status。 */
   readonly readStatus?: (runId: string) => TaskStatus | undefined
   /** 异常留痕出口；缺省不记录。形状与 `RunHub` 共用，避免出现第二种日志约定。 */
@@ -82,6 +84,7 @@ export function createAgentRunner(options: AgentRunnerOptions): (runId: string, 
     const ctx: RuntimeContext = {
       steps: { next: () => (step += 1) },
       maxToolCalls: options.maxToolCalls,
+      confirmationSecret: options.confirmationSecret,
       statusProvider: () => options.readStatus?.(runId) ?? options.task.status,
       registry: options.registry,
       transport: options.createTransport(identity),

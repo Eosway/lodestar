@@ -6,7 +6,9 @@ import {
   MemoryAuditSink,
   ToolRegistry,
   compileCapset,
+  hashInput,
   runTool,
+  signConfirmation,
   type CapsetFiles,
   type RuntimeContext,
   type Transport,
@@ -201,7 +203,7 @@ describe('retry.retryableCodes 生效', () => {
       granularity: 'C2',
       riskLevel: 'R2',
       reversibility: 'compensatable',
-      confirmation: { required: true, strategy: 'single' },
+      confirmation: { required: true },
       idempotency: { required: false },
       semantics: { effect: '关闭报警' },
       audit: { logInput: true, logOutput: true },
@@ -226,13 +228,16 @@ describe('retry.retryableCodes 生效', () => {
       actor: { id: 'u1', name: '张三', permissions: ['alarm:read', 'alarm:close'] },
       task: { id: 'task-1', status: 'Running', granularity: 'C3' },
       now: () => 1000,
+      confirmationSecret: 'test-confirmation-secret',
     }
 
-    const result = await runTool(ctx, {
-      tool: 'alarm.close',
-      args: { alarmIds: ['A001'] },
-      confirmationToken: 'confirm-1',
-    })
+    // 令牌必须真的能验过，否则这条用例会停在闸门上，测不到重试。
+    const args = { alarmIds: ['A001'] }
+    const token = signConfirmation(
+      { runId: 'task-1', stepIndex: 0, toolName: 'alarm.close', argsHash: hashInput(args), actorId: 'u1', exp: 60 },
+      'test-confirmation-secret'
+    )
+    const result = await runTool(ctx, { tool: 'alarm.close', args, confirmationToken: token })
 
     expect(result).toMatchObject({ ok: false, code: 'RATE_LIMITED' })
     expect(calls).toHaveLength(1)

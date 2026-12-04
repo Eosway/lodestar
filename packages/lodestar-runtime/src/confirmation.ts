@@ -1,0 +1,160 @@
+import { createHmac, timingSafeEqual } from 'node:crypto'
+
+/**
+ * 确认令牌：把一次「人批准过的调用」钉死到这次调用的参数上（decision 35）。
+ *
+ * 本轮只有验签，没有铸令牌：没有审批界面就没有可信的铸牌入口，自己铸给自己签等于没有确认。
+ * `signConfirmation` 存在是为了让铸牌那一侧将来只调这一个函数，也为了让验签有对照物可测。
+ *
+ * 令牌本身是 `base64url(载荷 JSON).base64url(HMAC-SHA256)`。把载荷放进令牌不是为了保密
+ * （它本来就不含敏感内容），而是因为 `exp` 必须能由验签方从令牌里读到——否则「过期」无从判断。
+ */
+
+/** 令牌绑定到这一次调用：这五个字段任何一项变了，令牌即失效。 */
+export interface ConfirmationBinding {
+  readonly runId: string
+  readonly stepIndex: number
+  readonly toolName: string
+  /** 模型给出的入参指纹，复用审计的 `hashInput`（稳定序列化 + FNV-1a）。 */
+  readonly argsHash: string
+  readonly actorId: string
+}
+
+/** 载荷 = 绑定的五个字段 + 过期时刻。 */
+export interface ConfirmationPayload extends ConfirmationBinding {
+  /** 分钟级 Unix 时间：`now < exp` 视为有效，等于 `exp` 即过期。 */
+  readonly exp: number
+}
+
+/** 验签失败的原因，只用于排查，不进对外错误码（对外一律 `CONFIRMATION_INVALID`）。 */
+export type ConfirmationInvalidReason = 'MALFORMED' | 'SIGNATURE' | 'BINDING' | 'ARGS'
+
+export type ConfirmationVerdict =
+  | { readonly ok: true; readonly payload: ConfirmationPayload }
+  | { readonly ok: false; readonly kind: 'expired'; readonly exp: number }
+  | { readonly ok: false; readonly kind: 'invalid'; readonly reason: ConfirmationInvalidReason }
+
+/** 令牌载荷上限：超过这个长度的串根本不该走到 HMAC 与解析。 */
+const MAX_TOKEN_LENGTH = 2048
+
+/** 密钥上限（字节）。超长密钥并不更安全，只会让「配错了」更难看出来。 */
+const MAX_SECRET_BYTES = 64
+
+/**
+ * 启动期校验密钥是否可用：返回 `undefined` 表示可用，否则返回给人看的问题描述。
+ *
+ * 未配置不是「不启用验签」，而是「验签无法执行」：调用方给了令牌却验不了，
+ * 只能按失败处理（见 `execute.ts` 闸门）。静默放行等于把确认环节删掉。
+ */
+export function confirmationSecretProblem(secret: string | undefined): string | undefined {
+  if (secret === undefined || secret.trim().length === 0) {
+    return '未配置：写工具的确认令牌一律按验签失败处理（CONFIRMATION_INVALID），铸牌功能尚未接入'
+  }
+
+  const bytes = Buffer.byteLength(secret, 'utf8')
+  if (bytes > MAX_SECRET_BYTES) return `长度 ${bytes} 字节，超过上限 ${MAX_SECRET_BYTES} 字节`
+
+  return undefined
+}
+
+/** 载荷的规范化原文：字段顺序固定，避免「同样内容、不同键序」签出不同结果。 */
+function canonical(payload: ConfirmationPayload): string {
+  return JSON.stringify({
+    v: 1,
+    runId: payload.runId,
+    stepIndex: payload.stepIndex,
+    toolName: payload.toolName,
+    argsHash: payload.argsHash,
+    actorId: payload.actorId,
+    exp: payload.exp,
+  })
+}
+
+function mac(text: string, secret: string): Buffer {
+  return createHmac('sha256', secret).update(text, 'utf8').digest()
+}
+
+/** 铸一枚令牌。纯函数：不读时钟，`exp` 由调用方算好传进来。 */
+export function signConfirmation(payload: ConfirmationPayload, secret: string): string {
+  const text = canonical(payload)
+  return `${Buffer.from(text, 'utf8').toString('base64url')}.${mac(text, secret).toString('base64url')}`
+}
+
+function parsePayload(token: string): ConfirmationPayload | undefined {
+  const parts = token.split('.')
+  if (parts.length !== 2) return undefined
+
+  const [encoded, signature] = parts
+  if (encoded.length === 0 || signature.length === 0) return undefined
+
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8'))
+  } catch {
+    return undefined
+  }
+
+  if (typeof parsed !== 'object' || parsed === null) return undefined
+  const value = parsed as Record<string, unknown>
+  if (value.v !== 1) return undefined
+  if (typeof value.runId !== 'string' || value.runId.length === 0) return undefined
+  if (typeof value.stepIndex !== 'number' || !Number.isInteger(value.stepIndex)) return undefined
+  if (typeof value.toolName !== 'string' || value.toolName.length === 0) return undefined
+  if (typeof value.argsHash !== 'string' || value.argsHash.length === 0) return undefined
+  if (typeof value.actorId !== 'string' || value.actorId.length === 0) return undefined
+  if (typeof value.exp !== 'number' || !Number.isInteger(value.exp)) return undefined
+
+  // 只回填认得的字段：多出来的键不参与后续比较，也不回传给调用方。
+  return {
+    runId: value.runId,
+    stepIndex: value.stepIndex,
+    toolName: value.toolName,
+    argsHash: value.argsHash,
+    actorId: value.actorId,
+    exp: value.exp,
+  }
+}
+
+function sameSignature(left: Buffer, right: Buffer): boolean {
+  // `timingSafeEqual` 对长度不等会抛错，先比长度不泄露内容、只泄露长度。
+  if (left.length !== right.length) return false
+  return timingSafeEqual(left, right)
+}
+
+/**
+ * 验签。校验顺序与 decision 35 一致：存在性（调用方判）→ 验签 → `exp` → 绑定字段 → `argsHash`。
+ *
+ * 纯函数：不读时钟，`nowMinutes` 由调用方给（测试里因此不需要假时钟）。
+ */
+export function verifyConfirmation(
+  token: string,
+  binding: ConfirmationBinding,
+  secret: string,
+  nowMinutes: number = Math.floor(Date.now() / 60_000)
+): ConfirmationVerdict {
+  if (token.length === 0 || token.length > MAX_TOKEN_LENGTH) return { ok: false, kind: 'invalid', reason: 'MALFORMED' }
+
+  const payload = parsePayload(token)
+  if (payload === undefined) return { ok: false, kind: 'invalid', reason: 'MALFORMED' }
+
+  const expected = mac(canonical(payload), secret)
+  const provided = Buffer.from(token.split('.')[1], 'base64url')
+  if (!sameSignature(expected, provided)) return { ok: false, kind: 'invalid', reason: 'SIGNATURE' }
+
+  // 先验签再看时间：过期的令牌如果签名不对，应当报「不匹配」而不是「过期」——
+  // 前者说明有人动过令牌，后者只说明人批得早。
+  if (nowMinutes >= payload.exp) return { ok: false, kind: 'expired', exp: payload.exp }
+
+  if (
+    payload.runId !== binding.runId ||
+    payload.stepIndex !== binding.stepIndex ||
+    payload.toolName !== binding.toolName ||
+    payload.actorId !== binding.actorId
+  ) {
+    return { ok: false, kind: 'invalid', reason: 'BINDING' }
+  }
+
+  if (payload.argsHash !== binding.argsHash) return { ok: false, kind: 'invalid', reason: 'ARGS' }
+
+  return { ok: true, payload }
+}

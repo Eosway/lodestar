@@ -32,7 +32,7 @@ const closeTool = {
   permissions: ['alarm:read', 'alarm:close'],
   audit: { logInput: true, logOutput: true },
   idempotency: { required: true },
-  confirmation: { required: true, strategy: 'single' },
+  confirmation: { required: true },
 }
 
 const queryBinding = { tool: 'alarm.query', request: { type: 'http', method: 'GET', path: '/api/alert/data/list' } }

@@ -1,4 +1,4 @@
-import type { ConfirmationStrategy, ErrorCode, ExecutionPlane, Granularity, Reversibility, RiskLevel, ToolKind } from '@eosway/lodestar-spec'
+import type { ErrorCode, ExecutionPlane, Granularity, Reversibility, RiskLevel, ToolKind } from '@eosway/lodestar-spec'
 
 /** 工具语义：给模型看的能力说明。 */
 export interface ToolSemantics {
@@ -7,12 +7,15 @@ export interface ToolSemantics {
   readonly postcondition?: string
 }
 
+/**
+ * 确认策略：只有一档。`required` 是闸门开关，`ttlSeconds` 与 `summaryTemplate` 供铸令牌与展示摘要时用。
+ *
+ * 双人复核与「改动超过 N 条要第二个人批」属于审批链，不在本契约内（decision 35）。
+ */
 export interface ConfirmationPolicy {
   readonly required: boolean
-  readonly strategy?: ConfirmationStrategy
   readonly ttlSeconds?: number
   readonly summaryTemplate?: string
-  readonly secondApprovalAbove?: number
 }
 
 export interface IdempotencyPolicy {
