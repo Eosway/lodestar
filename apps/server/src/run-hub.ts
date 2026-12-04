@@ -47,6 +47,17 @@ interface RunState {
   terminalTarget?: TaskStatus
   eventWrites: Promise<void>
   writeError?: unknown
+  /**
+   * 墙钟剩余预算（毫秒）；`undefined` 表示不限时。
+   *
+   * 等待人工确认期间暂停并扣减：人看卡片的时间不该算进 run 的执行预算，
+   * 否则闸门会在用户还没看完时就把这次调用判成超时。
+   */
+  budgetMs?: number
+  /** 本段墙钟的截止时刻；暂停后清空。 */
+  deadline?: number
+  /** 当前墙钟定时器；暂停后清空。 */
+  timer?: ReturnType<typeof setTimeout>
   /** `#run` 里那唯一的 emit 闭包：让类方法（如 `#expirePending`）也能发事件，而不是另开一条通道。 */
   emit?: (draft: RunEventDraft) => void
   finished: Promise<void>
@@ -270,10 +281,11 @@ export class RunHub {
       eventWrites: Promise.resolve(),
       finished: Promise.resolve(),
       done: false,
+      budgetMs: options.timeoutMs !== undefined && options.timeoutMs > 0 ? options.timeoutMs : undefined,
     }
     this.#runs.set(runId, state)
 
-    state.finished = this.#run(state, input, task, options)
+    state.finished = this.#run(state, input, task)
     void state.finished.catch(() => {})
     return true
   }
@@ -418,6 +430,8 @@ export class RunHub {
       settle: (decision) => settle?.(decision),
     }
     state.pending.set(confirmationId, pending)
+    // 人在看卡片：墙钟停在这里，等待结束后按剩余预算恢复。
+    this.#pauseTimeout(state)
 
     try {
       await this.#store.createConfirmation({
@@ -436,7 +450,8 @@ export class RunHub {
         argsRedacted,
       })
     } catch (error) {
-      state.pending.delete(confirmationId)
+      // 落表失败等于这张卡没发出去：按「没人等」结掉，顺带按剩余预算恢复墙钟。
+      this.#releasePending(state, confirmationId)
       await this.#resumeAfterConfirmation(state)
       throw error
     }
@@ -600,6 +615,54 @@ export class RunHub {
     const pending = state.pending.get(confirmationId)
     if (pending?.timer !== undefined) clearTimeout(pending.timer)
     state.pending.delete(confirmationId)
+
+    // 最后一张卡结掉才恢复墙钟：等待是暂停，不是取消。`#resumeTimeout` 自己会挡住
+    // 收口与中止路径（`#clearPending` 也会走到这里），所以这里不写条件分支。
+    if (state.pending.size === 0) this.#resumeTimeout(state)
+  }
+
+  /**
+   * 武装墙钟：从当前剩余预算起算。
+   *
+   * 预算只在两种情况下变化：启动时按 `timeoutMs` 设定、等待确认时暂停扣减。
+   */
+  #armTimeout(state: RunState): void {
+    if (state.budgetMs === undefined || state.timer !== undefined) return
+
+    state.deadline = Date.now() + state.budgetMs
+    const timer = setTimeout(() => {
+      state.timer = undefined
+      state.deadline = undefined
+      state.stopReason ??= 'timeout'
+      state.controller.abort('timeout')
+      // 与取消同理：任务正卡在确认的 `await` 上，abort 不会替它落地。
+      // 这里必须主动结掉，否则收口永远等不到那个已经中止的任务。
+      void this.#clearPending(state, { kind: 'expired' }, 'expired')
+    }, state.budgetMs)
+    // 定时器不该把进程留住：测试与 CLI 里一次两分钟的等待不该变成退出阻塞。
+    timer.unref?.()
+    state.timer = timer
+  }
+
+  /** 暂停墙钟：把剩余预算扣到 `budgetMs`，未武装（或已暂停）时什么也不做。 */
+  #pauseTimeout(state: RunState): void {
+    if (state.timer === undefined) return
+
+    clearTimeout(state.timer)
+    state.timer = undefined
+    if (state.deadline !== undefined) state.budgetMs = Math.max(0, state.deadline - Date.now())
+    state.deadline = undefined
+  }
+
+  /**
+   * 恢复墙钟：按剩余预算重新起算。
+   *
+   * 收口与中止路径**不许**恢复——给已经结束的 run 重新武装定时器，只会在 `done` 之后再补一次
+   * 超时 abort 与第二次终态。判据写在这里而不是靠调用方「记得别调」。
+   */
+  #resumeTimeout(state: RunState): void {
+    if (state.done || state.controller.signal.aborted) return
+    this.#armTimeout(state)
   }
 
   /** 等待结束后回到 Running；run 已经不在执行态时静默跳过（收口路径会处理终态）。 */
@@ -662,7 +725,7 @@ export class RunHub {
     return 'accepted'
   }
 
-  async #run(state: RunState, input: string, task: RunTask, options: RunStartOptions): Promise<void> {
+  async #run(state: RunState, input: string, task: RunTask): Promise<void> {
     let failed = false
 
     // 序号只在这里分配：任务侧（`EventTranslator`）也有一份自己的计数，两处各发会撞，
@@ -702,17 +765,8 @@ export class RunHub {
 
     state.emit = emit
 
-    const timeoutMs = options.timeoutMs ?? 0
-    const timer =
-      timeoutMs > 0
-        ? setTimeout(() => {
-            state.stopReason ??= 'timeout'
-            state.controller.abort('timeout')
-            // 与取消同理：任务正卡在确认的 `await` 上，abort 不会替它落地。
-            // 这里必须主动结掉，否则收口永远等不到那个已经中止的任务。
-            void this.#clearPending(state, { kind: 'expired' }, 'expired')
-          }, timeoutMs)
-        : undefined
+    // 墙钟从预算起算；等待人工确认时会被 `#pauseTimeout` 扣到剩余值，恢复时接着用。
+    this.#armTimeout(state)
 
     try {
       await this.#transition(state.id, 'Planning')
@@ -729,7 +783,9 @@ export class RunHub {
       })
       emit({ v: 1, runId: state.id, type: 'run.end', at: new Date().toISOString(), payload: { status: 'failed' } })
     } finally {
-      if (timer !== undefined) clearTimeout(timer)
+      if (state.timer !== undefined) clearTimeout(state.timer)
+      state.timer = undefined
+      state.deadline = undefined
 
       try {
         await state.eventWrites

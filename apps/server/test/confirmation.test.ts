@@ -465,16 +465,26 @@ describe('会话内确认：人与时间', () => {
     expect(harness.decisions).toEqual([{ kind: 'cancelled' }])
   })
 
-  it('run 级超时也不发 confirmation.expired', async () => {
+  it('run 级超时在等待期间被暂停：到点不发 error{TIMEOUT}，确认后正常收口', async () => {
     const harness = createHarness({ ttlMs: 60_000 })
     await harness.start({ timeoutMs: 40 })
-    await waitForConfirmation(harness.hub)
-    await harness.hub.shutdown(2000)
+    const payload = await waitForConfirmation(harness.hub)
+
+    // 等过原截止时间：暂停语义下这段时间不计入 run 的墙钟，run 不该被 abort。
+    await new Promise((resolve) => setTimeout(resolve, 150))
 
     const events = await harness.store.events(RUN_ID)
     expect(events.map((event) => event.type)).not.toContain('confirmation.expired')
-    expect(harness.decisions).toEqual([{ kind: 'expired' }])
-    expect((await harness.store.get(RUN_ID))?.status).toBe('Failed')
+    expect(events.filter((event) => event.type === 'error')).toEqual([])
+    expect(harness.decisions).toEqual([])
+    expect((await harness.store.get(RUN_ID))?.status).toBe('AwaitingConfirmation')
+
+    await decide(harness.app, payload.confirmationId, { decision: 'confirm' })
+    await harness.hub.shutdown(2000)
+
+    const saved = await harness.store.get(RUN_ID)
+    expect(saved?.status).toBe('Completed')
+    expect(saved?.errorCode).toBeUndefined()
   })
 
   it('gate 给的 expiresAt 优先于缺省 TTL：等待多久由调用方说了算', async () => {
@@ -637,18 +647,24 @@ describe('会话内确认：取消与悬空 Promise', () => {
     expect((await harness.store.get(RUN_ID))?.status).toBe('Cancelled')
   })
 
-  it('run 超时：等待中的确认按 expired 结掉，run 收口 Failed + TIMEOUT', async () => {
+  it('等待中的确认不会被 run 超时结掉：收口权只在裁决、取消与单卡到期', async () => {
     const harness = createHarness({ ttlMs: 60_000 })
     await harness.start({ timeoutMs: 40 })
     await waitForConfirmation(harness.hub)
 
-    // 同样是悬空 Promise 的入口：超时中止不会自己去结 gate 的 Promise，收口路径必须代劳。
+    // 旧语义下这里会等来「超时结掉确认 + Failed/TIMEOUT」；现在等待暂停墙钟，两种都不该发生。
     await harness.hub.shutdown(2000)
 
-    expect(harness.decisions).toEqual([{ kind: 'expired' }])
+    expect(harness.decisions).toEqual([])
     const saved = await harness.store.get(RUN_ID)
-    expect(saved?.status).toBe('Failed')
-    expect(saved?.errorCode).toBe('TIMEOUT')
+    expect(saved?.status).toBe('AwaitingConfirmation')
+    expect(saved?.errorCode).toBeUndefined()
+
+    // 悬空 Promise 的出口仍在：取消必须让那次调用落地并收口。
+    await harness.hub.cancel(RUN_ID, 'u1')
+    await harness.hub.shutdown(2000)
+    expect(harness.decisions).toEqual([{ kind: 'cancelled' }])
+    expect((await harness.store.get(RUN_ID))?.status).toBe('Cancelled')
   })
 
   it('run 结束后仍能从历史端点读到 confirmation.required，字段与记录一致', async () => {

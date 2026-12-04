@@ -119,6 +119,12 @@ $env:BACKEND_AUTHORIZATION="Bearer dev-backend-token"
 
 当前只接了验签，没有铸令牌的入口：没有审批界面时，任何令牌都不可信，所以写工具调用会停在 `CONFIRMATION_REQUIRED`（无令牌）或 `CONFIRMATION_INVALID`（令牌验不过/缺密钥）。铸牌端点在写侧解冻后一并接入。
 
+## 墙钟预算
+
+每次 run 的执行时长上限（`LODESTAR_RUN_TIMEOUT_MS`，缺省 60000，不接受请求级覆盖）由墙钟计时，但**等待人工确认的时间不计入**：从确认卡片发出到人给出结论，墙钟暂停；结论落地后按剩余预算继续计时。超时仍会取消 run 并落 `Failed`/`TIMEOUT`，只是不会在人还没看完卡片时抢先掐断。
+
+不设总等待上限：单张卡片的有效期（`confirmation.ttlSeconds`，缺省 120 秒）与 agent 的步数上限共同兜底。
+
 ## HTTP 与日志
 
 服务使用 Fastify，日志使用 Fastify 内置的 pino。
