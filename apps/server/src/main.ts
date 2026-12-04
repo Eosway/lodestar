@@ -1,4 +1,4 @@
-import { CapsetLoadError, confirmationSecretProblem, createFetchTransport, redact, signConfirmation } from '@eosway/lodestar-runtime'
+import { CapsetLoadError, confirmationExpiry, confirmationSecretProblem, createFetchTransport, redact, signConfirmation } from '@eosway/lodestar-runtime'
 import { loadCapset } from '@eosway/lodestar-runtime/node'
 import { isWriteKind } from '@eosway/lodestar-spec'
 import { pino } from 'pino'
@@ -123,7 +123,8 @@ const hub = new RunHub({
     confirmationSecret === undefined
       ? undefined
       : {
-          mint: (binding, ttlMinutes) => signConfirmation({ ...binding, exp: Math.floor(Date.now() / 60_000) + ttlMinutes }, confirmationSecret),
+          // confirmationExpiry 与验签侧共用一套分钟口径：手写 floor(now/60_000)+ttl 会在分钟末尾少给一整分钟。
+          mint: (binding, ttlMinutes) => signConfirmation({ ...binding, exp: confirmationExpiry(Date.now(), ttlMinutes) }, confirmationSecret),
           redactArgs: (args) => redact(args).value,
           // 模板由 capset 给、渲染在这里：Hub 只拿到一句现成的话，不关心模板语法。
           // 传进去的入参已经是脱敏后的，模板里写 `{{token}}` 也不会漏原文。

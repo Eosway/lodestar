@@ -74,6 +74,16 @@ function mac(text: string, secret: string): Buffer {
   return createHmac('sha256', secret).update(text, 'utf8').digest()
 }
 
+/**
+ * 铸牌时刻的 `exp`：分钟级 Unix 时间，保证令牌**至少在 `ttlMinutes` 内**仍然有效。
+ *
+ * 不能写成 `Math.floor(now / 60_000) + ttlMinutes`：那样会丢掉当前分钟里已经走过的余量。
+ * 在 `xx:xx:59.9` 铸一枚 1 分钟的牌，`floor` 得到的 `exp` 只比当前分钟大 1，令牌活 0.1 秒就过期。
+ * 向上取整到「now + ttl 之后的那一分钟」，多出来的余量最多不到一分钟，方向是可用的那一侧。
+ */
+export function confirmationExpiry(nowMs: number, ttlMinutes: number): number {
+  return Math.ceil((nowMs + ttlMinutes * 60_000) / 60_000)
+}
 /** 铸一枚令牌。纯函数：不读时钟，`exp` 由调用方算好传进来。 */
 export function signConfirmation(payload: ConfirmationPayload, secret: string): string {
   const text = canonical(payload)

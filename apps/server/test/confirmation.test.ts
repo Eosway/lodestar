@@ -8,6 +8,7 @@ import { describe, expect, it, vi } from 'vitest'
 import {
   MemoryAuditSink,
   ToolRegistry,
+  confirmationExpiry,
   hashInput,
   redact,
   runTool,
@@ -110,7 +111,7 @@ function createHarness(options: { readonly ttlMs?: number; readonly summaryTempl
       ttlMs: options.ttlMs,
       mint: (binding, ttlMinutes) => {
         minted.push({ stepIndex: binding.stepIndex, ttlMinutes })
-        return signConfirmation({ ...binding, exp: Math.floor(Date.now() / 60_000) + ttlMinutes }, SECRET)
+        return signConfirmation({ ...binding, exp: confirmationExpiry(Date.now(), ttlMinutes) }, SECRET)
       },
       redactArgs: (args) => redact(args).value,
       // 与 `main.ts` 同源：模板来自 capset，渲染在这里，喂进去的是脱敏后的入参。
@@ -277,6 +278,22 @@ describe('会话内确认：铸牌后端到端可用', () => {
     expect((await harness.store.get(RUN_ID))?.status).toBe('Completed')
   })
 
+  it('不足一分钟的窗口也至少铸 1 分钟的牌：0 分钟会让令牌一出生就过期', async () => {
+    // `ttlSeconds` 给 30 秒时，`ceil(30_000 / 60_000)` 是 1；若下界写成 0，令牌的 `exp`
+    // 就等于当前分钟，验签当场判过期——用户点了确认却什么也没发生。
+    const harness = createHarness({ ttlMs: 30_000 })
+    await harness.start()
+
+    const payload = await waitForConfirmation(harness.hub)
+    const response = await decide(harness.app, payload.confirmationId, { decision: 'confirm' })
+    expect(response.statusCode).toBe(202)
+
+    await harness.hub.shutdown(2000)
+
+    expect(harness.minted).toEqual([{ stepIndex: 1, ttlMinutes: 1 }])
+    // 铸出来的牌当下必须验得过，否则「确认」等于没确认。
+    expect(harness.results[0].ok).toBe(true)
+  })
   it('提意见退回：工具不出站，该次调用以 CONFIRMATION_REJECTED 失败，理由留在记录里', async () => {
     const harness = createHarness()
     await harness.start()
@@ -330,7 +347,7 @@ describe('会话内确认：人与时间', () => {
       store,
       confirmations: {
         ttlMs: 20,
-        mint: (binding, ttlMinutes) => signConfirmation({ ...binding, exp: Math.floor(Date.now() / 60_000) + ttlMinutes }, SECRET),
+        mint: (binding, ttlMinutes) => signConfirmation({ ...binding, exp: confirmationExpiry(Date.now(), ttlMinutes) }, SECRET),
         redactArgs: (args) => redact(args).value,
       },
     })
@@ -469,7 +486,7 @@ describe('会话内确认：人与时间', () => {
         ttlMs: 60_000,
         mint: (binding, ttlMinutes) => {
           minted.push({ stepIndex: binding.stepIndex, ttlMinutes })
-          return signConfirmation({ ...binding, exp: Math.floor(Date.now() / 60_000) + ttlMinutes }, SECRET)
+          return signConfirmation({ ...binding, exp: confirmationExpiry(Date.now(), ttlMinutes) }, SECRET)
         },
         redactArgs: (args) => redact(args).value,
       },
@@ -514,7 +531,7 @@ describe('会话内确认：人与时间', () => {
         ttlMs: 60_000,
         mint: (binding, ttlMinutes) => {
           minted.push(`${binding.toolName}@${binding.stepIndex}`)
-          return signConfirmation({ ...binding, exp: Math.floor(Date.now() / 60_000) + ttlMinutes }, SECRET)
+          return signConfirmation({ ...binding, exp: confirmationExpiry(Date.now(), ttlMinutes) }, SECRET)
         },
         redactArgs: (args) => redact(args).value,
       },

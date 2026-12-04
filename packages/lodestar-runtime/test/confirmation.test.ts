@@ -1,6 +1,13 @@
 import { describe, expect, it } from 'vitest'
 
-import { confirmationSecretProblem, signConfirmation, verifyConfirmation, type ConfirmationBinding, type ConfirmationPayload } from '../src/confirmation.js'
+import {
+  confirmationExpiry,
+  confirmationSecretProblem,
+  signConfirmation,
+  verifyConfirmation,
+  type ConfirmationBinding,
+  type ConfirmationPayload,
+} from '../src/confirmation.js'
 
 const SECRET = 'unit-test-secret'
 
@@ -137,5 +144,49 @@ describe('confirmationSecretProblem', () => {
 
   it('按字节算而不是按字符算：32 个中文字符是 96 字节', () => {
     expect(confirmationSecretProblem('密'.repeat(32))).toContain('超过上限 64 字节')
+  })
+})
+
+describe('confirmationExpiry：铸牌时刻的 exp', () => {
+  // 令牌的有效期判据是 `nowMinutes < exp`（分钟级）。铸牌若按 `floor(now/60_000) + ttl`
+  // 算，在分钟末尾铸出的牌只剩「当前分钟剩下的那点时间」，可能一出生就过期。
+  const MINUTE = 60_000
+
+  it('分钟末尾铸牌不会一出生就过期：59.9 秒处铸的 1 分钟牌，10 毫秒后仍验得过', () => {
+    const now = 10 * MINUTE + 59_900
+    const exp = confirmationExpiry(now, 1)
+    const token = signConfirmation({ ...payload, exp }, SECRET)
+
+    const atMint = verifyConfirmation(token, binding, SECRET, Math.floor(now / MINUTE))
+    expect(atMint.ok).toBe(true)
+    // 老公式在这里会红：`floor(now/MINUTE) + 1` 只到下一分钟，100ms 后就越界。
+    const justAfter = verifyConfirmation(token, binding, SECRET, Math.floor((now + 100) / MINUTE))
+    expect(justAfter.ok).toBe(true)
+  })
+
+  it('至少在 ttlMinutes 内有效：到期前 1 毫秒仍验得过，超出整整一分钟后必过期', () => {
+    for (const ttlMinutes of [1, 2, 3]) {
+      for (const offset of [0, 1, 30_000, 59_999]) {
+        const now = 7 * MINUTE + offset
+        const exp = confirmationExpiry(now, ttlMinutes)
+        const token = signConfirmation({ ...payload, exp }, SECRET)
+
+        const lastMoment = verifyConfirmation(token, binding, SECRET, Math.floor((now + ttlMinutes * MINUTE - 1) / MINUTE))
+        expect(lastMoment.ok).toBe(true)
+
+        const tooLate = verifyConfirmation(token, binding, SECRET, Math.floor((now + ttlMinutes * MINUTE + MINUTE) / MINUTE))
+        expect(tooLate).toMatchObject({ ok: false, kind: 'expired' })
+      }
+    }
+  })
+
+  it('不会白送超过一分钟：exp 最多比「now + ttl」所在的那一分钟大 1', () => {
+    for (const offset of [0, 1, 30_000, 59_999]) {
+      const now = 3 * MINUTE + offset
+      const exp = confirmationExpiry(now, 2)
+
+      expect(exp).toBeLessThanOrEqual(Math.floor((now + 2 * MINUTE) / MINUTE) + 1)
+      expect(exp).toBeGreaterThanOrEqual(Math.ceil((now + 2 * MINUTE) / MINUTE))
+    }
   })
 })
