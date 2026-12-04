@@ -1,4 +1,4 @@
-import type { LodestarClient } from '@eosway/lodestar-client'
+import type { ConfirmationOutcome, ConfirmationRequest, LodestarClient } from '@eosway/lodestar-client'
 import type { SseEnvelope, TaskStatus, TerminalStatus, UiNavigatePayload } from '@eosway/lodestar-spec'
 import type { Ref, ShallowRef } from 'vue'
 
@@ -78,6 +78,19 @@ export interface LodestarUiError {
   readonly message: string
 }
 
+/**
+ * 一次确认动作的结局。
+ *
+ * `decision` 是**服务端记录**的结论：成功时是本次提交的值，409 时是服务端早就有的那个——
+ * 可能是 `expired`，UI 必须能与「已经确认过」分开显示。服务端在个别竞态下拿不到结论，故可缺省。
+ */
+export interface LodestarConfirmationResult {
+  readonly confirmationId: string
+  readonly decision?: ConfirmationOutcome
+  /** `submitted`：本次提交生效；`already-decided`：服务端早有结论（409），以它为准，本次不算失败。 */
+  readonly origin: 'submitted' | 'already-decided'
+}
+
 export interface UseLodestarRunOptions {
   readonly onNavigate?: (payload: UiNavigatePayload) => void
   readonly onEvent?: (event: SseEnvelope) => void
@@ -98,9 +111,29 @@ export type UseLodestarRun = (
   readonly messages: Ref<LodestarMessage[]>
   readonly tools: Ref<LodestarToolState[]>
   readonly error: ShallowRef<LodestarUiError | undefined>
+  /**
+   * 当前待确认的请求；没有则为 `null`。
+   *
+   * 原样承载 `confirmation.required` 的载荷：`argsRedacted` / `summary` 服务端给什么就是什么，
+   * 本包不做二次脱敏、不拼摘要（脱敏在服务端 `redact()`，两边各做一套必然对不上）。
+   * 收到下一次 `tool.start` / `tool.end` / `run.end` 时清空。
+   */
+  readonly pendingConfirmation: ShallowRef<ConfirmationRequest | null>
+  /** 最近一次确认动作的结局；新一轮 `confirmation.required` 到来时清空。 */
+  readonly confirmationResult: ShallowRef<LodestarConfirmationResult | undefined>
   readonly start: (input: string) => Promise<void>
   readonly stop: () => void
   readonly reset: () => void
   /** 主动再校正一次终态；校正失败过或 UI 提供「刷新状态」时用。 */
   readonly reconcile: () => Promise<LodestarTerminal | undefined>
+  /**
+   * 确认这次工具调用（`decision: 'confirm'`）。
+   *
+   * 不带意见参数：wire 契约只让 `comment` 决策上行意见，要说明理由请走 `reject`。
+   */
+  readonly confirm: () => Promise<LodestarConfirmationResult | undefined>
+  /** 提意见退回（`decision: 'comment'`）：该次调用失败返回给模型，run 继续重新规划。理由必填。 */
+  readonly reject: (comment: string) => Promise<LodestarConfirmationResult | undefined>
+  /** 取消整个 run（`decision: 'cancel'`，复用既有取消语义）。 */
+  readonly cancel: () => Promise<LodestarConfirmationResult | undefined>
 }

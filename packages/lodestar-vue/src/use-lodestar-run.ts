@@ -1,4 +1,11 @@
-import { LodestarError, type LodestarClient, type RunDetail } from '@eosway/lodestar-client'
+import {
+  LodestarError,
+  type ConfirmationDecision,
+  type ConfirmationOutcome,
+  type ConfirmationRequest,
+  type LodestarClient,
+  type RunDetail,
+} from '@eosway/lodestar-client'
 import {
   isTerminal,
   type MessageDeltaPayload,
@@ -12,6 +19,7 @@ import {
 import { onScopeDispose, ref, shallowRef } from 'vue'
 
 import type {
+  LodestarConfirmationResult,
   LodestarMessage,
   LodestarRunStatus,
   LodestarTerminal,
@@ -51,6 +59,16 @@ function warnDefault(message: string): void {
   console.warn(`[lodestar-vue] ${message}`)
 }
 
+/** 服务端可能记录下来的四种结论；409 的 body 里带的 `decision` 只会是其中之一。 */
+const CONFIRMATION_OUTCOMES: readonly ConfirmationOutcome[] = ['confirm', 'comment', 'cancel', 'expired']
+
+/** 从 409 的 body 里取服务端既有结论；拿不到就返回 `undefined`（服务端个别竞态确实不给）。 */
+function outcomeOf(details: unknown): ConfirmationOutcome | undefined {
+  if (typeof details !== 'object' || details === null) return undefined
+  const decision = (details as { decision?: unknown }).decision
+  return typeof decision === 'string' && (CONFIRMATION_OUTCOMES as readonly string[]).includes(decision) ? (decision as ConfirmationOutcome) : undefined
+}
+
 export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOptions = {}) {
   const status = ref<LodestarRunStatus>('idle')
   const terminal = shallowRef<LodestarTerminal>()
@@ -59,6 +77,9 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
   const messages = ref<LodestarMessage[]>([])
   const tools = ref<LodestarToolState[]>([])
   const error = shallowRef<LodestarUiError>()
+  /** 待确认请求：原样承载事件载荷，不在本包脱敏或拼摘要。 */
+  const pendingConfirmation = shallowRef<ConfirmationRequest | null>(null)
+  const confirmationResult = shallowRef<LodestarConfirmationResult>()
   let controller: AbortController | undefined
   let generation = 0
   let sawRunEnd = false
@@ -74,6 +95,8 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
     tools.value = []
     error.value = undefined
     terminal.value = undefined
+    pendingConfirmation.value = null
+    confirmationResult.value = undefined
     eventTerminal = undefined
     reconcileInFlight = undefined
     sawRunEnd = false
@@ -177,6 +200,16 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
     return tracked
   }
 
+  /**
+   * 清掉待确认项。
+   *
+   * 判定「这一轮确认已经过去」只靠事件流，不看本地是否提交过：用户可能在别的标签页确认、
+   * 也可能提交失败后服务端照样推进。留着不清会让弹窗在结论已定后还挂着。
+   */
+  function clearPendingConfirmation(): void {
+    pendingConfirmation.value = null
+  }
+
   function handleEvent(event: SseEnvelope, myGeneration: number, expectedRunId: string): void {
     if (myGeneration !== generation || event.runId !== expectedRunId) return
 
@@ -205,6 +238,7 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
         return
       }
       case 'tool.start': {
+        clearPendingConfirmation()
         const payload = event.payload as ToolStartPayload
         tools.value.push({
           id: payload.toolCallId ?? `tool-${event.seq}`,
@@ -217,6 +251,7 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
         return
       }
       case 'tool.end': {
+        clearPendingConfirmation()
         const payload = event.payload as ToolEndPayload
         const tool = payload.toolCallId
           ? tools.value.find((item) => item.toolCallId === payload.toolCallId)
@@ -224,6 +259,13 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
         if (!tool) return
         tool.status = payload.ok ? 'ok' : 'error'
         tool.elapsedMs = payload.elapsedMs
+        return
+      }
+      case 'confirmation.required': {
+        // 原样落状态：脱敏与摘要都在服务端做过，这里再加工一遍只会让弹窗与审计记录对不上。
+        pendingConfirmation.value = event.payload as ConfirmationRequest
+        // 新的一轮确认，上一轮的结论不再代表当前弹窗。
+        confirmationResult.value = undefined
         return
       }
       case 'ui.navigate': {
@@ -236,6 +278,7 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
         return
       }
       case 'run.end': {
+        clearPendingConfirmation()
         const payload = event.payload as RunEndPayload
         sawRunEnd = true
         if (payload.answer && !messages.value.some((message) => message.role === 'assistant' && message.text.length > 0)) {
@@ -305,6 +348,65 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
     return terminal.value
   }
 
+  /**
+   * 提交一次确认动作。
+   *
+   * 409 `confirmation_already_decided` 不是错误：用户连点两次、或在另一个标签页已经决过，都是常态。
+   * 这里静默收敛到服务端结论（写进 `confirmationResult`），不写 `error`、不抛——否则界面会连弹两次错误。
+   * 404 则说明这条确认已经不存在，弹窗没有意义：关掉它并把原因报出来。
+   */
+  async function submitConfirmation(decision: ConfirmationDecision, comment?: string): Promise<LodestarConfirmationResult | undefined> {
+    const target = pendingConfirmation.value
+    const activeRunId = runId.value
+    if (target === null || activeRunId === undefined) return undefined
+
+    const myGeneration = generation
+    try {
+      const response = await client.confirmRun(activeRunId, target.confirmationId, comment === undefined ? { decision } : { decision, comment })
+      if (myGeneration !== generation) return undefined
+
+      const result: LodestarConfirmationResult = { confirmationId: target.confirmationId, decision: response.decision, origin: 'submitted' }
+      confirmationResult.value = result
+      if (pendingConfirmation.value?.confirmationId === target.confirmationId) clearPendingConfirmation()
+      error.value = undefined
+      return result
+    } catch (caught) {
+      if (myGeneration !== generation) return undefined
+
+      if (caught instanceof LodestarError && caught.code === 'confirmation_already_decided') {
+        // 以服务端既有结论为准：不铸牌、不报错，`decision` 可能是 `expired`，交给 UI 分开显示。
+        const result: LodestarConfirmationResult = {
+          confirmationId: target.confirmationId,
+          decision: outcomeOf(caught.details),
+          origin: 'already-decided',
+        }
+        confirmationResult.value = result
+        if (pendingConfirmation.value?.confirmationId === target.confirmationId) clearPendingConfirmation()
+        return result
+      }
+
+      if (caught instanceof LodestarError && caught.code === 'confirmation_not_found') {
+        if (pendingConfirmation.value?.confirmationId === target.confirmationId) clearPendingConfirmation()
+      }
+      error.value = uiError(caught)
+      return undefined
+    }
+  }
+
+  // 确认不带意见：wire 契约只让 `comment` 决策上行意见，留个用不上的参数等于给调用方一个谎。
+  const confirm = () => submitConfirmation('confirm')
+
+  const reject = async (comment: string): Promise<LodestarConfirmationResult | undefined> => {
+    // 空理由等于没说「为什么不行」，服务端也会 400 invalid_comment；这里先拦住，省一次注定失败的往返。
+    if (comment.trim().length === 0) {
+      error.value = { code: 'invalid_comment', message: '提意见需要填写理由' }
+      return undefined
+    }
+    return submitConfirmation('comment', comment)
+  }
+
+  const cancel = () => submitConfirmation('cancel')
+
   function stop(): void {
     const wasActive = status.value === 'creating' || status.value === 'streaming'
     const activeRunId = runId.value
@@ -324,7 +426,24 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
     abortActive()
   })
 
-  return { status, terminal, runId, lastEventId, messages, tools, error, start, stop, reset, reconcile }
+  return {
+    status,
+    terminal,
+    runId,
+    lastEventId,
+    messages,
+    tools,
+    error,
+    pendingConfirmation,
+    confirmationResult,
+    start,
+    stop,
+    reset,
+    reconcile,
+    confirm,
+    reject,
+    cancel,
+  }
 }
 
 /**

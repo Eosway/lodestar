@@ -3,6 +3,9 @@ import type { SseEnvelope } from '@eosway/lodestar-spec'
 
 import { LodestarError, errorForStatus } from './errors.js'
 import type {
+  ConfirmRunInput,
+  ConfirmRunResponse,
+  ConfirmationDecision,
   CreateRunOptions,
   CreateRunResponse,
   EventPage,
@@ -103,6 +106,25 @@ export class LodestarClient {
 
   async getRun(runId: string, options: RequestOptions = {}): Promise<RunDetail> {
     return this.#request<RunDetail>(`/runs/${encodeURIComponent(runId)}`, {}, options)
+  }
+
+  /**
+   * 回传一次确认（确认 / 提意见退回 / 取消）。
+   *
+   * 端点成功是 202，body 里带服务端记录的 `decision` 与 `expiresAt`。
+   * 409 `confirmation_already_decided` 不是异常语义而是「已经有人决过了」：它照样抛 `LodestarError`，
+   * 但 `code` 可判别、`details.decision` 带着当时的结论（可能是 `expired`），由调用方静默收敛。
+   *
+   * 恒发 JSON body；`comment` 只在 `decision === 'comment'` 时上行——服务端对这唯一一种决策要求它非空。
+   */
+  async confirmRun(runId: string, confirmationId: string, input: ConfirmRunInput, options: RequestOptions = {}): Promise<ConfirmRunResponse> {
+    const body: { decision: ConfirmationDecision; comment?: string } = { decision: input.decision }
+    if (input.decision === 'comment' && input.comment !== undefined) body.comment = input.comment
+    return this.#request<ConfirmRunResponse>(
+      `/runs/${encodeURIComponent(runId)}/confirmations/${encodeURIComponent(confirmationId)}`,
+      { method: 'POST', body: JSON.stringify(body) },
+      options
+    )
   }
 
   async listRuns(filter: RunListFilter = {}, options: RequestOptions = {}): Promise<RunListResponse> {

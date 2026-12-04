@@ -520,3 +520,155 @@ describe('Lodestar components', () => {
     expect(listWrapper.text()).toContain('alarm.query')
   })
 })
+
+describe('确认：事件落状态、三个动作、409 静默收敛', () => {
+  /** 服务端给的载荷长这样；`argsRedacted` 已经脱敏过，客户端不许再动它。 */
+  const CONFIRMATION = {
+    confirmationId: 'cf-1',
+    stepIndex: 2,
+    tool: 'pipe.valve.close',
+    riskLevel: 'R2',
+    argsRedacted: { pipeId: 'P-9', valve: 'V-3', operator: '***' },
+    summary: '关闭 P-9 的 3 号阀门',
+    expiresAt: '2026-12-04T00:10:00.000Z',
+  }
+
+  function makeClient(
+    config: {
+      events?: SseEnvelope[]
+      /** 模拟真实流：发完事件后挂着不结束，避免走「run.end 前断流」的兜底失败。 */
+      hold?: boolean
+      confirmRun?: (runId: string, confirmationId: string, input: Record<string, unknown>) => Promise<unknown>
+    } = {}
+  ) {
+    const spied = {
+      createRun: vi.fn(async () => ({ runId: 'run-1' })),
+      getRun: vi.fn(async () => runDetail('Completed')),
+      subscribeEvents: vi.fn(async (_runId: string, subscribe: { onEvent: (event: SseEnvelope) => void }) => {
+        for (const event of config.events ?? []) subscribe.onEvent(event)
+        if (config.hold === true) await new Promise<void>(() => {})
+      }),
+      confirmRun: vi.fn(
+        config.confirmRun ??
+          (async (_runId: string, _confirmationId: string, input: Record<string, unknown>) => ({
+            confirmationId: 'cf-1',
+            decision: input.decision,
+            expiresAt: CONFIRMATION.expiresAt,
+          }))
+      ),
+      cancelRun: vi.fn(async () => ({ runId: 'run-1', status: 'cancelling' })),
+    }
+    return { client: spied as unknown as LodestarClient, spied }
+  }
+
+  /** 起一条流、只带一条 `confirmation.required`，并等它落进状态。 */
+  async function started(client: LodestarClient, hold = false) {
+    const scope = effectScope()
+    const run = scope.run(() => useLodestarRun(client))!
+    if (hold) void run.start('关阀门')
+    else await run.start('关阀门')
+    await flushPromises()
+    return { run, scope }
+  }
+
+  it('confirmation.required 原样落进 pendingConfirmation，不脱敏、不拼摘要', async () => {
+    const { client } = makeClient({ events: [envelope(1, 'confirmation.required', CONFIRMATION)] })
+    const { run, scope } = await started(client)
+
+    expect(run.pendingConfirmation.value).toEqual(CONFIRMATION)
+    // 同一引用：证明本包没有复制/改写 argsRedacted（服务端 redact() 是唯一脱敏点）
+    expect(run.pendingConfirmation.value?.argsRedacted).toBe(CONFIRMATION.argsRedacted)
+    scope.stop()
+  })
+
+  it('三个动作各发对 body：confirm 不带意见，reject 带理由，cancel 只发决策', async () => {
+    async function bodyOf(action: (runner: ReturnType<typeof useLodestarRun>) => Promise<unknown>): Promise<unknown> {
+      const { client, spied } = makeClient({ events: [envelope(1, 'confirmation.required', CONFIRMATION)] })
+      const { run, scope } = await started(client)
+      await action(run)
+      const call = spied.confirmRun.mock.calls[0]
+      expect(call?.[0]).toBe('run-1')
+      expect(call?.[1]).toBe('cf-1')
+      scope.stop()
+      return call?.[2]
+    }
+
+    expect(await bodyOf((run) => run.confirm())).toEqual({ decision: 'confirm' })
+    expect(await bodyOf((run) => run.reject('参数不对，改小一点'))).toEqual({ decision: 'comment', comment: '参数不对，改小一点' })
+    expect(await bodyOf((run) => run.cancel())).toEqual({ decision: 'cancel' })
+  })
+
+  it('提交成功后清空挂起项并记下服务端结论', async () => {
+    const { client } = makeClient({ events: [envelope(1, 'confirmation.required', CONFIRMATION)] })
+    const { run, scope } = await started(client)
+
+    const result = await run.confirm()
+
+    expect(result).toEqual({ confirmationId: 'cf-1', decision: 'confirm', origin: 'submitted' })
+    expect(run.confirmationResult.value).toEqual(result)
+    expect(run.pendingConfirmation.value).toBeNull()
+    expect(run.error.value).toBeUndefined()
+    scope.stop()
+  })
+
+  it('409 已决不抛、不写 error，并把服务端的 expired 结论留在 result 里', async () => {
+    const { client } = makeClient({
+      events: [envelope(1, 'confirmation.required', CONFIRMATION)],
+      hold: true,
+      confirmRun: async () => {
+        throw new LodestarError('confirmation_already_decided', '已经决过了', {
+          status: 409,
+          details: { error: 'confirmation_already_decided', decision: 'expired' },
+        })
+      },
+    })
+    const { run, scope } = await started(client, true)
+
+    const result = await run.confirm()
+
+    expect(result).toEqual({ confirmationId: 'cf-1', decision: 'expired', origin: 'already-decided' })
+    // 「已过期」必须是可读出的结论，而不是又弹一次错误：这是 409 与真错误的分界
+    expect(run.error.value).toBeUndefined()
+    expect(run.pendingConfirmation.value).toBeNull()
+    scope.stop()
+  })
+
+  it('连点两次：第二次是空操作，不会把同一确认发两遍', async () => {
+    const { client, spied } = makeClient({ events: [envelope(1, 'confirmation.required', CONFIRMATION)] })
+    const { run, scope } = await started(client)
+
+    await run.confirm()
+    await run.confirm()
+
+    expect(spied.confirmRun).toHaveBeenCalledTimes(1)
+    expect(run.error.value).toBeUndefined()
+    scope.stop()
+  })
+
+  it('提意见缺理由时本地拦住，不发请求', async () => {
+    const { client, spied } = makeClient({ events: [envelope(1, 'confirmation.required', CONFIRMATION)] })
+    const { run, scope } = await started(client)
+
+    const result = await run.reject('   ')
+
+    expect(result).toBeUndefined()
+    expect(spied.confirmRun).not.toHaveBeenCalled()
+    expect(run.error.value?.code).toBe('invalid_comment')
+    expect(run.pendingConfirmation.value).not.toBeNull()
+    scope.stop()
+  })
+
+  it('下一次工具事件或终态清空挂起项', async () => {
+    for (const event of [
+      envelope(2, 'tool.start', { toolCallId: 'call-1', toolName: 'pipe.valve.close', kind: 'business.write' }),
+      envelope(2, 'tool.end', { toolCallId: 'call-1', toolName: 'pipe.valve.close', ok: true, elapsedMs: 40 }),
+      envelope(2, 'run.end', { status: 'completed' }),
+    ]) {
+      const { client } = makeClient({ events: [envelope(1, 'confirmation.required', CONFIRMATION), event] })
+      const { run, scope } = await started(client)
+
+      expect(run.pendingConfirmation.value, `收到 ${event.type} 后应清空`).toBeNull()
+      scope.stop()
+    }
+  })
+})

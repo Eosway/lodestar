@@ -208,6 +208,78 @@ describe('LodestarClient', () => {
   })
 })
 
+describe('确认端点', () => {
+  it('POST 到确认路径，恒发 JSON body，comment 只随 comment 决策上行', async () => {
+    const calls: { url: string; init?: RequestInit }[] = []
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      calls.push({ url: String(input), init })
+      return json({ confirmationId: 'cf-1', decision: 'confirm', expiresAt: '2026-12-04T00:10:00.000Z' }, 202)
+    })
+    const client = createLodestarClient({
+      baseUrl: 'https://example.test/',
+      headers: () => ({ authorization: 'Bearer t' }),
+      fetch: fetchMock as unknown as typeof fetch,
+    })
+
+    await expect(client.confirmRun('run-1', 'cf-1', { decision: 'confirm' })).resolves.toEqual({
+      confirmationId: 'cf-1',
+      decision: 'confirm',
+      expiresAt: '2026-12-04T00:10:00.000Z',
+    })
+    await client.confirmRun('run 1', 'cf/1', { decision: 'comment', comment: '参数不对，改小一点' })
+    await client.confirmRun('run-1', 'cf-1', { decision: 'cancel' })
+    // 非 comment 决策即便带了意见也不上行（wire 契约只给 comment 决策带 comment 字段）。
+    await client.confirmRun('run-1', 'cf-1', { decision: 'confirm', comment: '顺便说一句' })
+
+    expect(calls[0].url).toBe('https://example.test/runs/run-1/confirmations/cf-1')
+    expect(calls[0].init?.method).toBe('POST')
+    expect(headersOf(calls[0].init).get('content-type')).toBe('application/json')
+    expect(headersOf(calls[0].init).get('authorization')).toBe('Bearer t')
+    // 路径段要转义，不能让 runId/confirmationId 里的斜杠、空格改变路由
+    expect(calls[1].url).toBe('https://example.test/runs/run%201/confirmations/cf%2F1')
+    expect(calls.map((call) => JSON.parse(String(call.init?.body)))).toEqual([
+      { decision: 'confirm' },
+      { decision: 'comment', comment: '参数不对，改小一点' },
+      { decision: 'cancel' },
+      { decision: 'confirm' },
+    ])
+  })
+
+  it('4xx 解析成可判别的确认码，409 把服务端既有结论留在 details 里', async () => {
+    const cases = [
+      { status: 404, body: { error: 'confirmation_not_found' }, code: 'confirmation_not_found' },
+      { status: 409, body: { error: 'confirmation_already_decided', decision: 'expired' }, code: 'confirmation_already_decided' },
+      { status: 503, body: { error: 'confirmation_unavailable', message: '服务端没有可用的确认密钥' }, code: 'confirmation_unavailable' },
+      { status: 400, body: { error: 'invalid_decision', message: 'body.decision 只能是 confirm、comment 或 cancel' }, code: 'invalid_decision' },
+      { status: 400, body: { error: 'invalid_comment', message: 'decision 为 comment 时 body.comment 必须是非空字符串' }, code: 'invalid_comment' },
+    ] as const
+
+    for (const item of cases) {
+      const client = createLodestarClient({
+        baseUrl: 'https://example.test',
+        fetch: vi.fn(async () => json(item.body, item.status)) as unknown as typeof fetch,
+      })
+      // 从 WIRE_ERROR_CODES 删掉任一确认码 → 落到 status 兜底（404→NOT_FOUND、409→CONFLICT），此处红。
+      const caught = await client.confirmRun('run-1', 'cf-1', { decision: 'confirm' }).catch((error: unknown) => error)
+      expect(caught).toBeInstanceOf(LodestarError)
+      expect(caught).toMatchObject({ code: item.code, status: item.status })
+    }
+
+    // 409 的 decision 必须原样留着：UI 要能区分「已经确认过」与「已经过期」，不能压成一个 CONFLICT。
+    const conflictCaught: unknown = await createLodestarClient({
+      baseUrl: 'https://example.test',
+      fetch: vi.fn(async () => json({ error: 'confirmation_already_decided', decision: 'expired' }, 409)) as unknown as typeof fetch,
+    })
+      .confirmRun('run-1', 'cf-1', { decision: 'confirm' })
+      .catch((error: unknown) => error)
+    expect(conflictCaught).toBeInstanceOf(LodestarError)
+    const conflict = conflictCaught as LodestarError
+    expect(conflict.code).toBe('confirmation_already_decided')
+    expect(conflict.retryable).toBe(false)
+    expect(conflict.details).toMatchObject({ decision: 'expired' })
+  })
+})
+
 describe('归档与路由级错误码', () => {
   it('listRuns 透传 includeArchived，不传时不带该参数', async () => {
     const urls: string[] = []

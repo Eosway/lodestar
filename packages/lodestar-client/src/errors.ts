@@ -1,19 +1,37 @@
 import { ERROR_CODES, isRetryable, type ErrorCode } from '@eosway/lodestar-spec'
 
 /**
- * 服务端**路由级**错误码（含身份头校验的错误码）。
+ * 服务端**路由级**错误码（含身份头校验与确认端点的错误码）。
  *
  * 这些码不在 spec 的 `ERROR_CODES` 里（那是任务错误码，配套 `ERROR_HTTP_STATUS` / `ErrorBody` 语义），
- * 线上来自 `apps/server/src/http.ts` 的 `reply.send({ error: '…' })`：`run_archived` 是归档 run 的事件端点 404，
- * 其余四个是 `identity.ts` 的身份头校验 401。
+ * 线上来自 `apps/server/src/http.ts` 的 `reply.send({ error: '…' })`：
+ *
+ * - `run_archived`：归档 run 的事件端点 404；
+ * - `missing_*` / `invalid_identity`：`identity.ts` 的身份头校验 401；
+ * - `confirmation_*` / `invalid_decision` / `invalid_comment`：确认端点的 404 / 409 / 503 / 400。
  *
  * 客户端必须能判别它们，否则 `run_archived` 会退化成 `NOT_FOUND`、`missing_permissions` 会退化成
- * `UNAUTHENTICATED`——调用方就分不清「run 不存在」与「事件已被归档清理」、「凭证无效」与「网关漏发权限头」。
+ * `UNAUTHENTICATED`、`confirmation_already_decided` 会退化成 `CONFLICT`——调用方就分不清
+ * 「run 不存在」与「事件已被归档清理」、「凭证无效」与「网关漏发权限头」、「已经确认过」与「提交撞车」。
+ *
+ * 注意 `confirmation_already_decided` 的 409 body 还带 `decision`（可能是 `expired`），
+ * 该字段原样留在 `LodestarError.details` 里，UI 据此把「已确认」与「已过期」分开显示。
  *
  * 为什么不塞进 spec：spec 是跨包共享的公开契约，往里加码要配套 HTTP 映射与 `ErrorBody` 语义；
- * 而这几个都是单端点、单状态码的路由错误，不是任务生命周期错误。它们只在 client 侧判别，不进公开错误码表。
+ * 而这些都是单端点、单状态码的路由错误，不是任务生命周期错误。它们只在 client 侧判别，不进公开错误码表。
  */
-export const WIRE_ERROR_CODES = ['run_archived', 'missing_identity', 'missing_credential', 'missing_permissions', 'invalid_identity'] as const
+export const WIRE_ERROR_CODES = [
+  'run_archived',
+  'missing_identity',
+  'missing_credential',
+  'missing_permissions',
+  'invalid_identity',
+  'confirmation_not_found',
+  'confirmation_already_decided',
+  'confirmation_unavailable',
+  'invalid_decision',
+  'invalid_comment',
+] as const
 
 export type WireErrorCode = (typeof WIRE_ERROR_CODES)[number]
 

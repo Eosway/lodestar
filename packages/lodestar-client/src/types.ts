@@ -1,4 +1,4 @@
-import type { ErrorCode, SseEnvelope, TaskStatus } from '@eosway/lodestar-spec'
+import type { ConfirmationRequiredPayload, ErrorCode, SseEnvelope, TaskStatus } from '@eosway/lodestar-spec'
 
 export interface RunSummary {
   readonly id: string
@@ -110,6 +110,39 @@ export interface CreateRunResponse {
   readonly runId: string
   /** 命中提交层幂等键时返回 true，此时 runId 是已有任务。 */
   readonly replayed?: boolean
+}
+
+/**
+ * 待确认请求。
+ *
+ * 直接复用 spec 的 `ConfirmationRequiredPayload`（即 `confirmation.required` 事件的载荷），不复制字段：
+ * 事件与确认端点共用同一个 `confirmationId`，两处各抄一份迟早会漂移成「弹窗显示 A、提交 B」。
+ * `argsRedacted` 是服务端 `redact()` 的产物，类型上只能是 `unknown`——客户端不得二次脱敏或拼装。
+ */
+export type ConfirmationRequest = ConfirmationRequiredPayload
+
+/** 人的三个选择，与端点 `body.decision` 同值。 */
+export type ConfirmationDecision = 'confirm' | 'comment' | 'cancel'
+
+/**
+ * 服务端记录下来的结论：三个选择之一，或等待超时。
+ *
+ * 409 `confirmation_already_decided` 的 body 会带 `decision`，可能是 `expired`——
+ * UI 必须能把「已经确认过」与「已经过期」分开显示，所以这里不把它们合并成一个布尔。
+ */
+export type ConfirmationOutcome = ConfirmationDecision | 'expired'
+
+export interface ConfirmRunInput {
+  readonly decision: ConfirmationDecision
+  /** 仅 `decision === 'comment'` 时上行（服务端要求它非空且 ≤500 字符）；其余决策即便传了也不发。 */
+  readonly comment?: string
+}
+
+export interface ConfirmRunResponse {
+  readonly confirmationId: string
+  readonly decision: ConfirmationDecision
+  /** 令牌/等待的到期时刻，ISO 字符串；倒计时只用它，客户端不自行推算 TTL。 */
+  readonly expiresAt: string
 }
 
 export type HeaderProvider = () => HeadersInit | Promise<HeadersInit>

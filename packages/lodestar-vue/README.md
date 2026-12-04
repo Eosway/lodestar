@@ -70,6 +70,28 @@ if (terminal?.authoritative === true && terminal.status === 'failed') {
 }
 ```
 
+## 会话内确认：三个动作，服务端说了算
+
+需确认的工具调用会让 run 停在 `AwaitingConfirmation` 并发一条 `confirmation.required`。`useLodestarRun` 把它原样落到 `pendingConfirmation`（`null` 表示当前没有待确认项），并由你决定弹窗长什么样。
+
+**原样承载**：`argsRedacted` 与 `summary` 是服务端 `redact()` 与模板渲染的产物，本包不二次脱敏、不重新拼摘要——两边各做一套必然与审计记录对不上。`expiresAt` 只用于倒计时展示，客户端**不自行判断 TTL**（过期了服务端会拒绝，并以 409 告知）。
+
+```ts
+const run = useLodestarRun(client)
+
+// 弹窗里：run.pendingConfirmation.value → { tool, riskLevel, argsRedacted, summary, expiresAt, … }
+await run.confirm() // 确认：服务端铸牌，工具出站
+await run.reject('参数不对，改为关 2 号阀') // 提意见退回：该次调用失败回给模型，run 继续重新规划
+await run.cancel() // 取消整个 run（复用既有取消语义）
+```
+
+结论落在 `confirmationResult` 上：`{ confirmationId, decision, origin }`，`decision` 是**服务端记录**的结论（可能是 `expired`），`origin` 区分「本次提交生效」与「服务端早已决过」。
+
+- **409 `confirmation_already_decided` 不是错误**：连点两次、或在另一个标签页已经决过，都是常态。本包静默收敛到服务端结论，不写 `error`、不抛；界面应据此收起弹窗，而不是再弹一次错误。
+- 404 `confirmation_not_found` 表示这条确认已经不存在（run 被清理、不属于你），弹窗照关，原因写进 `error`。
+- 待确认项在收到下一次 `tool.start` / `tool.end` / `run.end` 时自动清空——判定「这一轮确认已经过去」只看事件流，不看本地是否提交过。
+- 等待期间 status 仍是 streaming：confirmation.required 是独立事件，不改变 run 的流式状态。判断「正在等用户确认」请用 pendingConfirmation !== null，不要去 status 里找。
+
 ## 范围
 
 - `LodestarComposer`：输入与提交
