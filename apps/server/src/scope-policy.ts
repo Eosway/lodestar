@@ -8,10 +8,10 @@ import type { DataScopeEndpoint, DataScopeReport, UncoveredBinding } from '@eosw
  */
 export type ScopePolicy = 'require' | 'off'
 
-/** 解析环境变量：未设置或空串即 `off`；非法取值返回 `undefined`，由调用方决定退出。 */
+/** 解析环境变量：未设置或空串即 `require`；非法取值返回 `undefined`，由调用方决定退出。 */
 export function parseScopePolicy(raw: string | undefined): ScopePolicy | undefined {
   const value = raw?.trim().toLowerCase() ?? ''
-  if (value === '') return 'off'
+  if (value === '') return 'require'
   return value === 'require' || value === 'off' ? value : undefined
 }
 

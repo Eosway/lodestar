@@ -13,10 +13,10 @@ function report(endpoints: readonly DataScopeEndpoint[], unsourced: readonly Unc
 }
 
 describe('parseScopePolicy', () => {
-  it('缺省与空串都按 off 处理', () => {
-    expect(parseScopePolicy(undefined)).toBe('off')
-    expect(parseScopePolicy('')).toBe('off')
-    expect(parseScopePolicy('   ')).toBe('off')
+  it('缺省与空串都按 require 处理', () => {
+    expect(parseScopePolicy(undefined)).toBe('require')
+    expect(parseScopePolicy('')).toBe('require')
+    expect(parseScopePolicy('   ')).toBe('require')
   })
 
   it('只接受 require 与 off，大小写与空白不影响', () => {
