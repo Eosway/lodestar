@@ -35,16 +35,39 @@ export function logLevelErrorMessage(raw: string | undefined): string {
 }
 
 /** 会携带凭据的键名。按名等值匹配，不做子串猜测（`designId` 这类不该被误伤）。 */
-export const SENSITIVE_LOG_KEYS = ['authorization', 'token', 'accessToken', 'password', 'secret', 'cookie'] as const
+export const SENSITIVE_LOG_KEYS = ['authorization', 'token', 'accessToken', 'password', 'secret', 'cookie', 'apiKey'] as const
 
-/** 键名自身带连字符的头部，fast-redact 里必须用括号表示法。 */
-const BRACKET_LOG_KEYS = ['set-cookie'] as const
+/** 键名自身带连字符、又不是「词 + 后缀」形态的头部：只能按完整键名精确覆盖。 */
+export const EXACT_LOG_KEYS = ['x-api-key'] as const
+
+/** 同样带连字符的响应头；`set-cookie` 的根层也要覆盖（有服务端会把会话写进顶层字段）。 */
+export const BRACKET_LOG_KEYS = ['set-cookie'] as const
 
 /**
- * 覆盖深度：根键算第 1 层。4 层正好到 `err.request.headers.authorization`
- * （pi 抛出的错误对象常挂 `request.headers`，这是本仓最真实的泄漏面）。
+ * 覆盖深度：根键算第 1 层。
+ *
+ * 实测事实（别把假设写成事实）：本仓锁定的 pi 只抛 `ModelsError{code,cause?}` 与
+ * `PiMessagesResponseError{code?,diagnosticDetails}`，而后者的 `diagnosticDetails` 是
+ * `{version,provider,model,url,status,statusText,error?,body?,timestampMs}` —— **没有 headers**，
+ * `url`/`body` 都是**字符串**（`?api-key=...` 会整串落盘，paths 打不进字符串内部）。
+ * 所以第 4 层的存在理由不是「pi 常挂 request.headers」（那是上一版的错误说法），而是
+ * **留给宿主自行传入的形状**（例如 `{ err: { request: { headers } } }`），并且对
+ * `diagnosticDetails.url/body` 走另一条「整串盖」的路径（见 `STRING_LOG_PATHS`）。
  */
 export const REDACT_MAX_DEPTH = 4
+
+/** 字符串型敏感字段：paths 打不进字符串内部，只能整串盖。 */
+const STRING_LOG_FIELDS = ['diagnosticDetails.url', 'diagnosticDetails.body'] as const
+
+/**
+ * 关键名的大小写形态。fast-redact 的等值匹配**大小写敏感**：只写 `authorization` 时，
+ * `Authorization` 与 `AUTHORIZATION` 都是原文——而审计侧 `redact()` 小写化后会把它们打成 `***`，
+ * 「审计干净、日志原文」比两边都漏更误导人。所以三种形态一起生成。
+ */
+export function keyCaseForms(key: string): readonly string[] {
+  const capitalized = `${key.slice(0, 1).toUpperCase()}${key.slice(1)}`
+  return [...new Set([key, capitalized, key.toUpperCase()])]
+}
 
 function dottedPath(key: string, depth: number): string {
   const prefix = Array.from({ length: depth - 1 }, () => '*').join('.')
@@ -52,13 +75,13 @@ function dottedPath(key: string, depth: number): string {
 }
 
 function bracketedPath(key: string, depth: number): string {
-  // 根层一般不会是裸的 `set-cookie`，最少要一层容器（`response`/`headers`）。
   const prefix = Array.from({ length: depth - 1 }, () => '*').join('.')
+  // 根层的括号路径（`["set-cookie"]`）fast-redact 支持，实测有效；不要因为「罕见」就漏掉。
   return prefix === '' ? `["${key}"]` : `${prefix}["${key}"]`
 }
 
 /**
- * 日志打码面：`敏感键名 × 深度` 的梯子，不是手写清单。
+ * 日志打码面：`敏感键名 × 大小写形态 × 深度` 的梯子，不是手写清单。
  *
  * 为什么不逐条手写：fast-redact 的 `*` 匹配**一整段**，于是
  * `*.*.authorization` 已经把 `args.headers.authorization`、`err.headers.authorization`
@@ -75,8 +98,18 @@ function bracketedPath(key: string, depth: number): string {
  * 已由第 2～3 层的 `*` 覆盖。
  */
 export const REDACT_PATHS: readonly string[] = [
-  ...Array.from({ length: REDACT_MAX_DEPTH }, (_, index) => index + 1).flatMap((depth) => SENSITIVE_LOG_KEYS.map((key) => dottedPath(key, depth))),
-  ...Array.from({ length: REDACT_MAX_DEPTH - 1 }, (_, index) => index + 2).flatMap((depth) => BRACKET_LOG_KEYS.map((key) => bracketedPath(key, depth))),
+  ...Array.from({ length: REDACT_MAX_DEPTH }, (_, index) => index + 1).flatMap((depth) =>
+    SENSITIVE_LOG_KEYS.flatMap((key) => keyCaseForms(key).map((form) => dottedPath(form, depth)))
+  ),
+  ...Array.from({ length: REDACT_MAX_DEPTH }, (_, index) => index + 1).flatMap((depth) =>
+    EXACT_LOG_KEYS.flatMap((key) => keyCaseForms(key).map((form) => bracketedPath(form, depth)))
+  ),
+  ...Array.from({ length: REDACT_MAX_DEPTH }, (_, index) => index + 1).flatMap((depth) =>
+    BRACKET_LOG_KEYS.flatMap((key) => keyCaseForms(key).map((form) => bracketedPath(form, depth)))
+  ),
+  // 字符串字段：整串盖掉。`url` 的 query 可能带 `?api-key=`，`body` 可能回显请求；
+  // 排障需要的 `status`/`statusText`/`error`/`timestampMs` 是同级字段，**不**受影响。
+  ...Array.from({ length: REDACT_MAX_DEPTH }, (_, index) => index + 1).flatMap((depth) => STRING_LOG_FIELDS.map((field) => dottedPath(field, depth))),
 ]
 
 export interface LoggerOptions {

@@ -157,7 +157,11 @@ $env:BACKEND_AUTHORIZATION="Bearer dev-backend-token"
 - 默认输出 JSON 结构化日志；
 - `LOG_LEVEL` 控制级别，默认 `info`；
 - `HOST` 控制监听地址，默认 `127.0.0.1`；header 模式绑定非回环地址必须显式设置 `TRUSTED_GATEWAY=true`；
-- `Authorization`、`token`、`accessToken` 在日志中脱敏；
+- 日志打码按「敏感键名 × 大小写形态 × 深度」生成（`src/logging.ts` 的 `REDACT_PATHS`）：`authorization`/`token`/`accessToken`/`password`/`secret`/`cookie`/`apiKey` 覆盖 1–4 层，首字母大写与全大写同样覆盖（fast-redact 等值匹配**大小写敏感**，只写小写会让 `Authorization` 原文落盘，而审计侧 `redact()` 会把它打成 `***` —— 同一份数据两个通道给相反答案最误导人）；`x-api-key`、`set-cookie` 这类带连字符的键按完整键名覆盖（含根层）；
+- `err` 必须用 `err` 键（`{ err }`）而不是 `{ error }`：pino 只对 `err` 套错误序列化器，用普通键会把 `message`/`stack` 丢掉、而错误对象上的自定义属性反而明文输出；
+- 字符串型敏感字段（`diagnosticDetails.url`、`diagnosticDetails.body`）**整串**打码：paths 打不进字符串内部，而 `url` 的 query 可能带 `?api-key=`。排障用的 `status`/`statusText`/`error`/`timestampMs` 是同级字段，不受影响；
+- 本仓锁定的 pi 只抛 `ModelsError{code,cause?}` 与 `PiMessagesResponseError{code?,diagnosticDetails}`，**`diagnosticDetails` 没有 `headers`**；第 4 层深度是留给宿主自行传入的形状（如 `{ err: { request: { headers } } }`），不是「pi 一定会带 headers」；
+- 启动失败（非法配置等）走 **stderr**（fd 2）并只打一行，便于只收 stderr 的部署看见；
 - SSE 仍使用现有帧协议，通过 `reply.raw` 输出；
 - `POST /runs` 与 `GET /runs/:id/events` 的行为保持不变。
 - `POST /runs/:id/cancel` 需要 JSON 请求体（内容为空对象 `{}` 即可）。带 `Content-Type: application/json` 却发送空 body 会被 Fastify 判成非法 JSON 而返回 `400`，与取消本身无关。
