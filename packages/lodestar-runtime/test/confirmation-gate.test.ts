@@ -71,7 +71,12 @@ interface GateCall {
   readonly input: ConfirmationRequest
 }
 
-function buildContext(decision: ConfirmationDecision | Error, recorded: GateCall[] = [], audit = new MemoryAuditSink()): RuntimeContext {
+function buildContext(
+  decision: ConfirmationDecision | Error,
+  recorded: GateCall[] = [],
+  audit = new MemoryAuditSink(),
+  options: { readonly manifest?: ToolManifest; readonly now?: () => number } = {}
+): RuntimeContext {
   const gate: ConfirmationGate = {
     async request(input) {
       recorded.push({ input })
@@ -81,12 +86,12 @@ function buildContext(decision: ConfirmationDecision | Error, recorded: GateCall
   }
 
   return {
-    registry: new ToolRegistry().register({ manifest: closeManifest, binding: closeBinding }),
+    registry: new ToolRegistry().register({ manifest: options.manifest ?? closeManifest, binding: closeBinding }),
     transport,
     audit,
     actor: { id: 'u1', name: '张三', permissions: ['alarm:close'] },
     task: { id: 'task-1', status: 'Running', granularity: 'C3' },
-    now: () => 1000,
+    now: options.now ?? (() => 1000),
     confirmationSecret: SECRET,
     confirmation: gate,
   }
@@ -286,5 +291,25 @@ describe('确认闸门：无令牌时把等待交给 gate', () => {
     expect(result.ok).toBe(true)
     expect(recorded).toHaveLength(0)
     expect(requests).toHaveLength(1)
+  })
+
+  it('manifest 没写 ttlSeconds 时，expiresAt 按运行期默认 120 秒算', async () => {
+    // 「没写 ttlSeconds 时按 120 秒」过去只靠注释活着：把常量改成 60 秒，原来的用例全绿。
+    // 用固定时钟把这条钉死：expiresAt 必须恰好是 now + 120 秒，不多不少。
+    requests = []
+    const recorded: GateCall[] = []
+    const nowMs = 1_700_000_000_000
+    const withoutTtl = { ...closeManifest, confirmation: { required: true } } as unknown as ToolManifest
+    // 令牌的 `exp` 跟着固定时钟走，否则它会相对真实时间早已过期，runTool 直接失败。
+    const token = signConfirmation(
+      { runId: 'task-1', stepIndex: 0, toolName: 'alarm.close', argsHash: confirmationArgsDigest(ARGS), actorId: 'u1', exp: Math.floor(nowMs / 60_000) + 120 },
+      SECRET
+    )
+
+    const result = await runTool(buildContext({ kind: 'token', token }, recorded, undefined, { manifest: withoutTtl, now: () => nowMs }), call)
+
+    expect(result.ok).toBe(true)
+    expect(recorded).toHaveLength(1)
+    expect(recorded[0]?.input.expiresAt).toBe(new Date(nowMs + 120_000).toISOString())
   })
 })
