@@ -770,6 +770,75 @@ describe('RunHub persistence', () => {
     expect(logs).toEqual([])
   })
 
+  it('迁移到 Verifying 之前读库失败，不会把成功的 run 收口成 Failed', async () => {
+    // 评审探针：写前那次读失败时，旧实现会跳过写入、直接兜底 Failed/INTERNAL，
+    // 报「终态写入失败」——但写入路径根本没被调用。读失败要单独标成 readError。
+    class ReadBeforeWriteBrokenStore extends MemoryRunStore {
+      readonly finalizeCalls: string[] = []
+      #broken = false
+
+      override async updateStatus(
+        runId: string,
+        status: RunRecord['status'],
+        patch: Partial<Pick<RunRecord, 'startedAt' | 'endedAt' | 'errorCode'>> = {}
+      ): Promise<void> {
+        // Running 之后才让读坏掉：Planning/Running 的读照常，Verifying 的写前读会抛。
+        if (status === 'Running') this.#broken = true
+        await super.updateStatus(runId, status, patch)
+      }
+
+      override async get(runId: string): Promise<RunRecord | undefined> {
+        if (this.#broken) throw new Error('read before write failed')
+        return super.get(runId)
+      }
+
+      override async finalize(
+        runId: string,
+        status: RunRecord['status'],
+        patch: Partial<Pick<RunRecord, 'startedAt' | 'endedAt' | 'errorCode'>> = {}
+      ): Promise<boolean> {
+        this.finalizeCalls.push(status)
+        return super.finalize(runId, status, patch)
+      }
+
+      /** 绕过上面的失败注入，供用例断言库里的权威值。 */
+      snapshot(runId: string): Promise<RunRecord | undefined> {
+        return MemoryRunStore.prototype.get.call(this, runId)
+      }
+    }
+
+    const logs: Array<{ context: Record<string, unknown>; message: string }> = []
+    const store = new ReadBeforeWriteBrokenStore()
+    const hub = new RunHub({
+      store,
+      logger: {
+        error: (context, message) => {
+          logs.push({ context, message })
+        },
+        warn: (context, message) => {
+          logs.push({ context, message })
+        },
+      },
+    })
+
+    await hub.start('run-1', '查报警', owner, (_input, emit) => {
+      emit(envelope(1, 'run.start', { conversationId: 'run-1' }))
+      emit(envelope(2, 'run.end', { status: 'completed' }))
+      return Promise.resolve()
+    })
+    await hub.shutdown(2000)
+
+    // 读失败不推出「写不进去」：终态照写，run 仍是 Completed，只有一次写入、没有兜底。
+    const saved = await store.snapshot('run-1')
+    expect(saved?.status).toBe('Completed')
+    expect(saved?.errorCode).toBeUndefined()
+    expect(store.finalizeCalls).toEqual(['Completed'])
+    // 日志要说清是读失败，不能再叫「终态写入失败」。
+    expect(logs).toHaveLength(1)
+    expect(logs[0]?.context).toMatchObject({ runId: 'run-1', to: 'Verifying', failure: 'readError' })
+    expect(logs[0]?.message).toContain('读取失败')
+  })
+
   it('终态写入抛普通错误时同样兜底 Failed，错误类型标为 OTHER', async () => {
     class BrokenOnceStore extends MemoryRunStore {
       #tripped = false
@@ -809,6 +878,6 @@ describe('RunHub persistence', () => {
 
     const run = await waitForStatus(store, 'run-1', 'Failed')
     expect(run.errorCode).toBe('INTERNAL')
-    expect(logs[0]?.context).toMatchObject({ runId: 'run-1', target: 'Completed', errorType: 'OTHER' })
+    expect(logs[0]?.context).toMatchObject({ runId: 'run-1', target: 'Completed', failure: 'writeError', errorType: 'OTHER' })
   })
 })

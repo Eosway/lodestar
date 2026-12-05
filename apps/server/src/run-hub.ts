@@ -4,7 +4,7 @@ import { isTerminal, type ErrorCode, type RiskLevel, type SseEnvelope, type Task
 import type { ConfirmationBinding, ConfirmationDecision } from '@eosway/lodestar-runtime'
 
 import { assertRunTransition } from './run-state.js'
-import { StoreBusyError, type ConfirmationRecord, type RunEventRecord, type RunStore } from './store/index.js'
+import { StoreBusyError, type ConfirmationRecord, type RunEventRecord, type RunRecord, type RunStore } from './store/index.js'
 
 export type RunTask = (input: string, emit: (envelope: SseEnvelope) => void, signal: AbortSignal) => Promise<void>
 
@@ -710,10 +710,27 @@ export class RunHub {
     await Promise.race([Promise.allSettled(active).then(() => undefined), new Promise<void>((resolve) => setTimeout(resolve, timeoutMs))])
   }
 
+  /**
+   * 状态迁移。写前那次读只用于程序性校验（存在性、状态机合法性），
+   * 条件 UPDATE 本身不依赖读的结果，所以**读失败不等于写失败**：
+   * 读失败降级成一条提示日志，继续做写入，让写入自己的失败成为判据。
+   * （与 review/5 的 A2r 同源：把读失败当成写失败，会把成功的 run 判成 Failed。）
+   */
   async #transition(runId: string, to: TaskStatus, patch: Parameters<RunStore['updateStatus']>[2] = {}): Promise<void> {
-    const run = await this.#store.get(runId)
-    if (!run) throw new Error(`run 不存在：${runId}`)
-    assertRunTransition(run.status, to)
+    let current: RunRecord | undefined
+    let readFailed = false
+    try {
+      current = await this.#store.get(runId)
+    } catch (error) {
+      readFailed = true
+      this.#logger?.warn({ err: error, runId, to, failure: 'readError' }, '状态迁移前读取失败，按条件更新继续：读失败不代表状态没写进去')
+    }
+
+    if (!readFailed) {
+      if (current === undefined) throw new Error(`run 不存在：${runId}`)
+      assertRunTransition(current.status, to)
+    }
+
     await this.#store.updateStatus(runId, to, patch)
 
     const state = this.#runs.get(runId)
@@ -890,12 +907,20 @@ export class RunHub {
 
   /**
    * 终态写失败的兜底：先留痕，再写一次 Failed/INTERNAL。
+   *
+   * 只在这里说明「终态没写进去」——调用点只有写入抛错这一条路，读失败已在
+   * `#transition` 里降级掉，不会再被误报成写入失败。日志里 `failure: 'writeError'`
+   * 与读失败的 `failure: 'readError'` 成对，方便按字段筛。
+   *
    * 兜底也可能失败（锁还在），此时库里仍停在非终态，由重启后的 reconcile 收敛。
    */
   async #recoverTerminalWrite(state: RunState, error: unknown): Promise<void> {
     const target = state.terminalTarget ?? 'Failed'
     const busy = error instanceof StoreBusyError
-    this.#logger?.error({ err: error, runId: state.id, target, errorType: busy ? 'STORE_BUSY' : 'OTHER' }, '终态写入失败，以 Failed/INTERNAL 兜底')
+    this.#logger?.error(
+      { err: error, runId: state.id, target, failure: 'writeError', errorType: busy ? 'STORE_BUSY' : 'OTHER' },
+      '终态写入失败，以 Failed/INTERNAL 兜底'
+    )
 
     try {
       if (await this.#store.finalize(state.id, 'Failed', { endedAt: new Date().toISOString(), errorCode: 'INTERNAL' })) state.status = 'Failed'
