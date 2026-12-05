@@ -35,7 +35,7 @@ function expectAuthoritative(terminal: unknown, currentStatus?: string) {
 }
 
 describe('useLodestarRun', () => {
-  it('创建 run 并合并消息、工具与导航事件', async () => {
+  it('creates a run and merges message, tool, and navigation events', async () => {
     const onNavigate = vi.fn()
     const events = [
       envelope(1, 'message.delta', { text: '你' }),
@@ -67,7 +67,7 @@ describe('useLodestarRun', () => {
   })
 })
 
-it('创建期间 stop：中止在飞的请求、状态回到 idle，迟到的 run 被取消且不再订阅', async () => {
+it('stopping during creation aborts the in-flight request, returns to idle, and cancels the late run without subscribing', async () => {
   let resolveCreate: (value: { runId: string }) => void = () => {}
   let seenSignal: AbortSignal | undefined
   const subscribeEvents = vi.fn(async () => {})
@@ -106,7 +106,7 @@ it('创建期间 stop：中止在飞的请求、状态回到 idle，迟到的 ru
   scope.stop()
 })
 
-it('创建阶段中止且没拿到 runId：提交键留住，同文本重发复用同一个键', async () => {
+it('aborting during creation without a runId keeps the submission key, so the same text reuses it', async () => {
   const keys: (string | undefined)[] = []
   const createRun = vi.fn(async (_text: string, options: { idempotencyKey?: string; signal?: AbortSignal }) => {
     keys.push(options.idempotencyKey)
@@ -144,7 +144,7 @@ it('创建阶段中止且没拿到 runId：提交键留住，同文本重发复�
   scope.stop()
 })
 
-it('中止且没有 runId：探测到还在跑的 run 就取消它，只查一次', async () => {
+it('after an abort without a runId, a discovered live run is cancelled, and the lookup happens once', async () => {
   const keys: (string | undefined)[] = []
   const createRun = vi.fn(async (_text: string, options: { idempotencyKey?: string; signal?: AbortSignal }) => {
     keys.push(options.idempotencyKey)
@@ -175,7 +175,7 @@ it('中止且没有 runId：探测到还在跑的 run 就取消它，只查一�
   scope.stop()
 })
 
-it('中止后探测到已终态：记下 runId 供界面显示，不取消', async () => {
+it('after an abort, a discovered terminal run records its runId for display and is not cancelled', async () => {
   const createRun = vi.fn(async (_text: string, options: { signal?: AbortSignal }) => {
     await new Promise<void>((resolve) => options.signal?.addEventListener('abort', () => resolve(), { once: true }))
     throw new LodestarError('ABORTED', '请求已取消')
@@ -199,7 +199,7 @@ it('中止后探测到已终态：记下 runId 供界面显示，不取消', asy
   scope.stop()
 })
 
-it('中止但已经有 runId：不再探测（停止走既有的 cancelRun 路径）', async () => {
+it('an abort with a known runId skips the lookup, since stop already goes through cancelRun', async () => {
   let release: () => void = () => {}
   const findRunByIdempotencyKey = vi.fn(async () => undefined)
   const cancelRun = vi.fn(async () => {})
@@ -229,7 +229,7 @@ it('中止但已经有 runId：不再探测（停止走既有的 cancelRun 路�
   scope.stop()
 })
 
-it('探测回来时这一轮已作废：旧 run 只被取消，不覆写本代的 runId 与 recoveredRunId', async () => {
+it('a lookup returning after the round was invalidated only cancels the old run and never overwrites this generation runId or recoveredRunId', async () => {
   const keys: (string | undefined)[] = []
   const createRun = vi.fn(async (_text: string, options: { idempotencyKey?: string; signal?: AbortSignal }) => {
     keys.push(options.idempotencyKey)
@@ -278,7 +278,7 @@ it('探测回来时这一轮已作废：旧 run 只被取消，不覆写本代�
   scope.stop()
 })
 
-it('快速重发已填上 runId 时，旧一轮的探测仍要发：守卫看本代是否落地，不看共享的 runId', async () => {
+it('when a quick resubmit already filled runId the old round still probes, because the guard checks whether this generation settled rather than the shared runId', async () => {
   const keys: (string | undefined)[] = []
   const createRun = vi.fn(async (_text: string, options: { idempotencyKey?: string; signal?: AbortSignal }) => {
     keys.push(options.idempotencyKey)
@@ -316,7 +316,7 @@ it('快速重发已填上 runId 时，旧一轮的探测仍要发：守卫看本
   scope.stop()
 })
 
-it('正常创建不受影响：不断言取消、状态进入 streaming', async () => {
+it('a normal creation is unaffected: no cancel is issued and the status reaches streaming', async () => {
   const cancelRun = vi.fn(async () => {})
   const client = {
     createRun: vi.fn(async () => ({ runId: 'run-1' })),
@@ -336,7 +336,7 @@ it('正常创建不受影响：不断言取消、状态进入 streaming', async 
   scope.stop()
 })
 
-it('stop 收口 streaming 消息与 running 工具', async () => {
+it('stop settles streaming messages and running tools', async () => {
   let release: () => void = () => {}
   const cancelRun = vi.fn(async () => {})
   const client = {
@@ -367,7 +367,7 @@ it('stop 收口 streaming 消息与 running 工具', async () => {
   scope.stop()
 })
 
-it('EOF 未收到 run.end 不宣布失败，落 verifying 并问库一次', async () => {
+it('an EOF without run.end does not declare failure: it lands in verifying and asks the store once', async () => {
   const getRun = vi.fn().mockResolvedValueOnce(runDetail('Running')).mockResolvedValueOnce(runDetail('Running')).mockResolvedValue(runDetail('Completed'))
   const client = {
     createRun: vi.fn(async () => ({ runId: 'run-1' })),
@@ -404,7 +404,7 @@ it('EOF 未收到 run.end 不宣布失败，落 verifying 并问库一次', asyn
   scope.stop()
 })
 
-it('EOF 后校正到 Completed：成功收口，且残留工具卡不是红叉', async () => {
+it('an EOF corrected to Completed settles as success with no red cross on leftover tool cards', async () => {
   const client = {
     createRun: vi.fn(async () => ({ runId: 'run-1' })),
     getRun: vi.fn(async () => runDetail('Completed')),
@@ -428,7 +428,7 @@ it('EOF 后校正到 Completed：成功收口，且残留工具卡不是红叉',
   scope.stop()
 })
 
-it('订阅抛错且库仍非终态：停在 verifying，不退回 failed', async () => {
+it('a subscription error with a non-terminal store stays in verifying instead of falling back to failed', async () => {
   const client = {
     createRun: vi.fn(async () => ({ runId: 'run-1' })),
     getRun: vi.fn(async () => runDetail('Running')),
@@ -448,7 +448,7 @@ it('订阅抛错且库仍非终态：停在 verifying，不退回 failed', async
   scope.stop()
 })
 
-it('run.end 映射 cancelled，并按 toolCallId 匹配并行工具', async () => {
+it('run.end maps to cancelled and matches parallel tools by toolCallId', async () => {
   const events = [
     envelope(1, 'tool.start', { toolCallId: 'call-a', toolName: 'alarm.query', kind: 'business.query' }),
     envelope(2, 'tool.start', { toolCallId: 'call-b', toolName: 'alarm.query', kind: 'business.query' }),
@@ -476,8 +476,8 @@ it('run.end 映射 cancelled，并按 toolCallId 匹配并行工具', async () =
   ])
   scope.stop()
 })
-describe('终态校正：事件是视图，库是权威', () => {
-  it('实时 run.end 后读库校正，库值覆盖事件值', async () => {
+describe('terminal correction: events are the view, the store is authoritative', () => {
+  it('a store read after a live run.end overrides the event value', async () => {
     const onDivergence = vi.fn()
     const getRun = vi.fn(async () => runDetail('Failed', 'INTERNAL'))
     const client = {
@@ -505,7 +505,7 @@ describe('终态校正：事件是视图，库是权威', () => {
     scope.stop()
   })
 
-  it('重连补发的 run.end 再次校正，失败过一次也能收敛到库值', async () => {
+  it('a replayed run.end corrects again, converging on the store value after one failure', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
     const getRun = vi.fn().mockRejectedValueOnce(new LodestarError('NETWORK_ERROR', '网络断了')).mockResolvedValueOnce(runDetail('Failed'))
     const client = {
@@ -532,7 +532,7 @@ describe('终态校正：事件是视图，库是权威', () => {
     scope.stop()
   })
 
-  it('读库失败时保留事件视图并标记非权威，reconcile() 可再校正', async () => {
+  it('a failed store read keeps the event view, marks it non-authoritative, and reconcile() corrects later', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
     const getRun = vi.fn().mockRejectedValueOnce(new LodestarError('UPSTREAM_UNAVAILABLE', '上游 503')).mockResolvedValueOnce(runDetail('Failed'))
     const client = {
@@ -562,7 +562,7 @@ describe('终态校正：事件是视图，库是权威', () => {
     scope.stop()
   })
 
-  it('库与事件一致时校正不改变终态，也不报 divergence', async () => {
+  it('a correction with store and event in agreement changes nothing and reports no divergence', async () => {
     const onDivergence = vi.fn()
     const client = {
       createRun: vi.fn(async () => ({ runId: 'run-1' })),
@@ -587,7 +587,7 @@ describe('终态校正：事件是视图，库是权威', () => {
     scope.stop()
   })
 
-  it('首读未见终态时退避重试一次，第二次读到终态即校正，且不报 divergence', async () => {
+  it('when the first read shows no terminal state it retries once after a backoff, correcting on the second read without reporting divergence', async () => {
     const onDivergence = vi.fn()
     const getRun = vi.fn().mockResolvedValueOnce(runDetail('Running')).mockResolvedValueOnce(runDetail('Completed'))
     const client = {
@@ -615,7 +615,7 @@ describe('终态校正：事件是视图，库是权威', () => {
     scope.stop()
   })
 
-  it('退避重试后仍非终态则停在 Verifying、标记 record-pending，并停止重试', async () => {
+  it('a retry that is still non-terminal stays in Verifying, marks record-pending, and stops retrying', async () => {
     const onDivergence = vi.fn()
     const getRun = vi.fn(async () => runDetail('Running'))
     const client = {
@@ -649,7 +649,7 @@ describe('终态校正：事件是视图，库是权威', () => {
     scope.stop()
   })
 
-  it('onDivergence 抛错不影响终态收敛', async () => {
+  it('an onDivergence throw does not stop the terminal state from converging', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
     const onDivergence = vi.fn(() => {
       throw new Error('回调炸了')
@@ -674,7 +674,7 @@ describe('终态校正：事件是视图，库是权威', () => {
     scope.stop()
   })
 
-  it('权威记录为 Completed 时清掉事件流里的旧 error，并留下 divergence', async () => {
+  it('an authoritative Completed clears the stale error from the event stream and records a divergence', async () => {
     const onDivergence = vi.fn()
     const seen: (string | undefined)[] = []
     const holder: { run?: ReturnType<typeof useLodestarRun> } = {}
@@ -709,7 +709,7 @@ describe('终态校正：事件是视图，库是权威', () => {
     scope.stop()
   })
 
-  it('start() 不等校正请求：读库挂住也不阻塞收口', async () => {
+  it('start() does not wait for the correction request, so a hanging store read blocks no settlement', async () => {
     let releaseGetRun: (detail: RunDetail) => void = () => {}
     const getRun = vi.fn(
       () =>
@@ -740,7 +740,7 @@ describe('终态校正：事件是视图，库是权威', () => {
     scope.stop()
   })
 
-  it('不变式：terminal 权威的每一刻，status 都等于 terminal.status', async () => {
+  it('invariant: whenever the terminal record is authoritative, status equals terminal.status', async () => {
     const violations: string[] = []
     const client = {
       createRun: vi.fn(async () => ({ runId: 'run-1' })),
@@ -772,7 +772,7 @@ describe('终态校正：事件是视图，库是权威', () => {
     scope.stop()
   })
 
-  it('连续两次 start：第二轮重新校正，不继承上一轮的权威态', async () => {
+  it('two starts in a row: the second corrects afresh instead of inheriting the previous authority', async () => {
     const onDivergence = vi.fn()
     const getRun = vi.fn().mockResolvedValueOnce(runDetail('Completed')).mockResolvedValueOnce(runDetail('Failed', 'INTERNAL'))
     const client = {
@@ -800,7 +800,7 @@ describe('终态校正：事件是视图，库是权威', () => {
   })
 })
 
-describe('提交键与无响应重试', () => {
+describe('submission keys and no-response retries', () => {
   afterEach(() => {
     vi.useRealTimers()
   })
@@ -812,7 +812,7 @@ describe('提交键与无响应重试', () => {
       options.onEvent(envelope(1, 'run.end', { status: 'completed' }))
     })
 
-  it('没拿到响应时用同一个键重试一次，第二次只用剩余预算', async () => {
+  it('a missing response retries once with the same key, and the second attempt gets only the remaining budget', async () => {
     // 真实失败也要耗时：burn 5ms，让「第二次用剩余预算」这条断言有意义（否则两次取到同一个毫秒）。
     const createRun = vi
       .fn()
@@ -840,7 +840,7 @@ describe('提交键与无响应重试', () => {
     scope.stop()
   })
 
-  it('每条用户消息一个键：两次 start 的键不同', async () => {
+  it('each user message gets its own key, so two starts differ', async () => {
     const createRun = vi.fn(async () => ({ runId: 'run-1' }))
     const client = { createRun, subscribeEvents: subscriber() } as unknown as LodestarClient
 
@@ -856,7 +856,7 @@ describe('提交键与无响应重试', () => {
     scope.stop()
   })
 
-  it('这一轮已中止时不再重试', async () => {
+  it('an aborted round does not retry', async () => {
     const holder: { run?: ReturnType<typeof useLodestarRun> } = {}
     const createRun = vi.fn(async () => {
       holder.run?.stop()
@@ -875,7 +875,7 @@ describe('提交键与无响应重试', () => {
     scope.stop()
   })
 
-  it('有 HTTP 状态的错误不重试', async () => {
+  it('an error carrying an HTTP status does not retry', async () => {
     const createRun = vi.fn(async () => {
       throw new LodestarError('INVALID_ARGUMENT', '入参不合法')
     })
@@ -891,7 +891,7 @@ describe('提交键与无响应重试', () => {
     scope.stop()
   })
 
-  it('预算耗尽后不再重试', async () => {
+  it('an exhausted budget stops retrying', async () => {
     vi.useFakeTimers()
     vi.setSystemTime(new Date('2026-12-05T00:00:00.000Z'))
     const createRun = vi.fn(async () => {
@@ -910,7 +910,7 @@ describe('提交键与无响应重试', () => {
     scope.stop()
   })
 
-  it('剩余预算不足 500ms 时不重试（必然超时的第二次请求只是多一条失败）', async () => {
+  it('under 500ms of remaining budget there is no retry, since a doomed second request only adds a failure', async () => {
     vi.useFakeTimers()
     vi.setSystemTime(new Date('2026-12-05T00:00:00.000Z'))
     const createRun = vi.fn(async () => {
@@ -930,7 +930,7 @@ describe('提交键与无响应重试', () => {
     scope.stop()
   })
 
-  it('剩余预算刚好够 500ms 时仍然重试', async () => {
+  it('exactly 500ms of remaining budget still retries', async () => {
     vi.useFakeTimers()
     vi.setSystemTime(new Date('2026-12-05T00:00:00.000Z'))
     const createRun = vi
@@ -951,7 +951,7 @@ describe('提交键与无响应重试', () => {
     scope.stop()
   })
 
-  it('无响应失败后用完全相同的文本再发，复用同一个提交键', async () => {
+  it('resending the exact same text after a no-response failure reuses the submission key', async () => {
     const createRun = vi.fn().mockRejectedValueOnce(networkError()).mockRejectedValueOnce(networkError()).mockResolvedValueOnce({ runId: 'run-1' })
     const findRunByIdempotencyKey = vi.fn(async () => undefined)
     const client = { createRun, findRunByIdempotencyKey, subscribeEvents: subscriber() } as unknown as LodestarClient
@@ -975,7 +975,7 @@ describe('提交键与无响应重试', () => {
     scope.stop()
   })
 
-  it('换成不同的文本就换新键，绝不把旧 run 当新提交返回', async () => {
+  it('different text gets a new key, never the old run passed off as a new submission', async () => {
     const createRun = vi.fn().mockRejectedValueOnce(networkError()).mockRejectedValueOnce(networkError()).mockResolvedValueOnce({ runId: 'run-1' })
     const client = { createRun, subscribeEvents: subscriber() } as unknown as LodestarClient
 
@@ -994,7 +994,7 @@ describe('提交键与无响应重试', () => {
     scope.stop()
   })
 
-  it('复用键在拿到 runId 后作废：再来一次同文本也是新提交', async () => {
+  it('the reused key expires once a runId arrives, so the same text again is a new submission', async () => {
     const createRun = vi
       .fn()
       .mockRejectedValueOnce(networkError())
@@ -1028,7 +1028,7 @@ describe('提交键与无响应重试', () => {
 })
 
 describe('Lodestar components', () => {
-  it('Composer 提交非空输入后清空', async () => {
+  it('Composer clears after submitting non-empty input', async () => {
     const wrapper = mount(LodestarComposer)
     await wrapper.find('textarea').setValue('查报警')
     await wrapper.find('form').trigger('submit')
@@ -1037,7 +1037,7 @@ describe('Lodestar components', () => {
     expect((wrapper.find('textarea').element as HTMLTextAreaElement).value).toBe('')
   })
 
-  it('ToolCard 与 MessageList 渲染无样式结构', () => {
+  it('ToolCard and MessageList render an unstyled structure', () => {
     const tool = { id: 'tool-1', name: 'alarm.query', status: 'ok' as const, elapsedMs: 12 }
     const toolWrapper = mount(LodestarToolCard, { props: { tool } })
     expect(toolWrapper.text()).toContain('alarm.query')
@@ -1123,8 +1123,8 @@ async function started(client: LodestarClient, hold = false) {
   return { run, scope }
 }
 
-describe('确认：事件落状态、三个动作、409 静默收敛', () => {
-  it('confirmation.required 原样落进 pendingConfirmation，不脱敏、不拼摘要', async () => {
+describe('confirmation: events land in state, the three actions, and 409 settling quietly', () => {
+  it('confirmation.required lands in pendingConfirmation as-is, unredacted and without a built summary', async () => {
     const { client } = makeClient({ events: [envelope(1, 'confirmation.required', CONFIRMATION)], hold: true })
     const { run, scope } = await started(client, true)
 
@@ -1134,7 +1134,7 @@ describe('确认：事件落状态、三个动作、409 静默收敛', () => {
     scope.stop()
   })
 
-  it('三个动作各发对 body：confirm 不带意见，reject 带理由，cancel 只发决策', async () => {
+  it('each of the three actions sends the right body: confirm without a comment, reject with a reason, cancel with the decision alone', async () => {
     async function bodyOf(action: (runner: ReturnType<typeof useLodestarRun>) => Promise<unknown>): Promise<unknown> {
       const { client, spied } = makeClient({ events: [envelope(1, 'confirmation.required', CONFIRMATION)], hold: true })
       const { run, scope } = await started(client, true)
@@ -1151,7 +1151,7 @@ describe('确认：事件落状态、三个动作、409 静默收敛', () => {
     expect(await bodyOf((run) => run.cancel())).toEqual({ decision: 'cancel' })
   })
 
-  it('提交成功后清空挂起项并记下服务端结论', async () => {
+  it('a successful submit clears the pending card and records the server verdict', async () => {
     const { client } = makeClient({ events: [envelope(1, 'confirmation.required', CONFIRMATION)], hold: true })
     const { run, scope } = await started(client, true)
 
@@ -1164,7 +1164,7 @@ describe('确认：事件落状态、三个动作、409 静默收敛', () => {
     scope.stop()
   })
 
-  it('409 已决不抛、不写 error，并把服务端的 expired 结论留在 result 里', async () => {
+  it('a 409 already-decided neither throws nor writes error, and keeps the server expired verdict in result', async () => {
     const { client } = makeClient({
       events: [envelope(1, 'confirmation.required', CONFIRMATION)],
       hold: true,
@@ -1186,7 +1186,7 @@ describe('确认：事件落状态、三个动作、409 静默收敛', () => {
     scope.stop()
   })
 
-  it('连点两次：第二次是空操作，不会把同一确认发两遍', async () => {
+  it('double clicking: the second click is a no-op, so one confirmation is never posted twice', async () => {
     const { client, spied } = makeClient({ events: [envelope(1, 'confirmation.required', CONFIRMATION)], hold: true })
     const { run, scope } = await started(client, true)
 
@@ -1198,7 +1198,7 @@ describe('确认：事件落状态、三个动作、409 静默收敛', () => {
     scope.stop()
   })
 
-  it('提意见缺理由时本地拦住，不发请求', async () => {
+  it('a comment without a reason is blocked locally and sends no request', async () => {
     const { client, spied } = makeClient({ events: [envelope(1, 'confirmation.required', CONFIRMATION)], hold: true })
     const { run, scope } = await started(client, true)
 
@@ -1211,7 +1211,7 @@ describe('确认：事件落状态、三个动作、409 静默收敛', () => {
     scope.stop()
   })
 
-  it('下一次工具事件或终态清空挂起项', async () => {
+  it('the next tool event or terminal state clears the pending card', async () => {
     for (const event of [
       envelope(2, 'tool.start', { toolCallId: 'call-1', toolName: 'pipe.valve.close', kind: 'business.write' }),
       envelope(2, 'tool.end', { toolCallId: 'call-1', toolName: 'pipe.valve.close', ok: true, elapsedMs: 40 }),
@@ -1226,7 +1226,7 @@ describe('确认：事件落状态、三个动作、409 静默收敛', () => {
   })
 })
 
-describe('确认倒计时：只显示，不判断', () => {
+describe('confirmation countdown: display only, no judging', () => {
   const START = new Date('2026-12-04T00:00:00.000Z')
   const after = (ms: number) => new Date(START.getTime() + ms).toISOString()
 
@@ -1239,7 +1239,7 @@ describe('确认倒计时：只显示，不判断', () => {
     vi.useRealTimers()
   })
 
-  it('按 expiresAt 递减；到 0 停在 0，且不清挂起项、不写结论、不调接口', async () => {
+  it('counts down to expiresAt, stops at zero, and neither clears the card, writes a verdict, nor calls the API', async () => {
     const { client, spied } = makeClient({ events: [envelope(1, 'confirmation.required', confirmationAt(after(3000)))], hold: true })
     const { run, scope } = await started(client, true)
 
@@ -1259,7 +1259,7 @@ describe('确认倒计时：只显示，不判断', () => {
     scope.stop()
   })
 
-  it('剩余不足一个 tick 时也钳到 0 并停表（不显示负数）', async () => {
+  it('with less than one tick left it clamps to zero and stops, never showing a negative', async () => {
     const { client } = makeClient({ events: [envelope(1, 'confirmation.required', confirmationAt(after(500)))], hold: true })
     const { run, scope } = await started(client, true)
 
@@ -1273,7 +1273,7 @@ describe('确认倒计时：只显示，不判断', () => {
     scope.stop()
   })
 
-  it('新一轮 confirmation.required 重开计时：按新 expiresAt 重算且只留一条 interval', async () => {
+  it('a new confirmation.required restarts the timer from the new expiresAt and keeps one interval', async () => {
     const { client, emit } = makeClient({ events: [envelope(1, 'confirmation.required', confirmationAt(after(3000), 'cf-1'))], hold: true })
     const { run, scope } = await started(client, true)
 
@@ -1292,7 +1292,7 @@ describe('确认倒计时：只显示，不判断', () => {
     scope.stop()
   })
 
-  it('stop() 收掉倒计时与挂起项，不留 interval', async () => {
+  it('stop() clears the countdown and the card, leaving no interval', async () => {
     const { client } = makeClient({ events: [envelope(1, 'confirmation.required', confirmationAt(after(30_000)))], hold: true })
     const { run } = await started(client, true)
 
@@ -1304,7 +1304,7 @@ describe('确认倒计时：只显示，不判断', () => {
     expect(run.confirmationRemainingMs.value).toBeNull()
   })
 
-  it('run.end 收掉倒计时，不留 interval', async () => {
+  it('run.end clears the countdown, leaving no interval', async () => {
     const { client, emit } = makeClient({ events: [envelope(1, 'confirmation.required', confirmationAt(after(30_000)))], hold: true })
     const { run, scope } = await started(client, true)
 
@@ -1317,7 +1317,7 @@ describe('确认倒计时：只显示，不判断', () => {
     scope.stop()
   })
 
-  it('组件卸载（scope 销毁）不留 interval', async () => {
+  it('unmounting the component through scope disposal leaves no interval', async () => {
     const { client } = makeClient({ events: [envelope(1, 'confirmation.required', confirmationAt(after(30_000)))], hold: true })
     const { scope } = await started(client, true)
 
@@ -1326,7 +1326,7 @@ describe('确认倒计时：只显示，不判断', () => {
     expect(vi.getTimerCount()).toBe(0)
   })
 
-  it('expiresAt 非法时给 null 且不开表，弹窗照旧挂着', async () => {
+  it('an illegal expiresAt yields null without starting a timer, and the dialog stays up', async () => {
     const { client } = makeClient({ events: [envelope(1, 'confirmation.required', confirmationAt('不是时间'))], hold: true })
     const { run, scope } = await started(client, true)
 
@@ -1337,7 +1337,7 @@ describe('确认倒计时：只显示，不判断', () => {
   })
 })
 
-describe('确认过期事件：只按 id 收当前这一轮', () => {
+describe('confirmation expiry events: only the current round is closed, matched by id', () => {
   const START = new Date('2026-12-04T00:00:00.000Z')
   const after = (ms: number) => new Date(START.getTime() + ms).toISOString()
 
@@ -1350,7 +1350,7 @@ describe('确认过期事件：只按 id 收当前这一轮', () => {
     vi.useRealTimers()
   })
 
-  it('id 匹配 → 收弹窗、停表、结论来源为 expired（用户什么都没点）', async () => {
+  it('a matching id closes the dialog, stops the timer, and records expired as the verdict source with no user action', async () => {
     const { client, emit } = makeClient({ events: [envelope(1, 'confirmation.required', confirmationAt(after(30_000)))], hold: true })
     const { run, scope } = await started(client, true)
 
@@ -1366,7 +1366,7 @@ describe('确认过期事件：只按 id 收当前这一轮', () => {
     scope.stop()
   })
 
-  it('幂等：同一 id 连来两次，第二次什么都不做', async () => {
+  it('idempotent: the same id twice does nothing the second time', async () => {
     const { client, emit } = makeClient({ events: [envelope(1, 'confirmation.required', confirmationAt(after(30_000)))], hold: true })
     const { run, scope } = await started(client, true)
 
@@ -1382,7 +1382,7 @@ describe('确认过期事件：只按 id 收当前这一轮', () => {
     scope.stop()
   })
 
-  it('id 不匹配 → 一律静默丢弃，当前弹窗与倒计时原样保留', async () => {
+  it('an unknown id is dropped silently, leaving the current dialog and countdown untouched', async () => {
     const { client, emit } = makeClient({ events: [envelope(1, 'confirmation.required', confirmationAt(after(30_000), 'cf-1'))], hold: true })
     const { run, scope } = await started(client, true)
 
@@ -1396,8 +1396,8 @@ describe('确认过期事件：只按 id 收当前这一轮', () => {
   })
 })
 
-describe('确认弹窗的收口：一轮结束就收起、点击互斥、不背旧错误', () => {
-  it('订阅被中止收口到 stopped 时收起弹窗', async () => {
+describe('closing the confirmation dialog: the round ends, clicks are mutually exclusive, stale errors are not inherited', () => {
+  it('a subscription closed as stopped takes the dialog down', async () => {
     const client = {
       createRun: vi.fn(async () => ({ runId: 'run-1' })),
       getRun: vi.fn(async () => runDetail('Cancelled')),
@@ -1419,7 +1419,7 @@ describe('确认弹窗的收口：一轮结束就收起、点击互斥、不背�
     scope.stop()
   })
 
-  it('流在确认等待中断掉：卡片仍在、仍可提交，提交成功后补一次校正', async () => {
+  it('a stream that drops during the wait keeps the card submittable, and a successful submit triggers one correction', async () => {
     const getRun = vi.fn().mockResolvedValueOnce(runDetail('Running')).mockResolvedValueOnce(runDetail('Running')).mockResolvedValue(runDetail('Completed'))
     const confirmRun = vi.fn(async (_runId: string, confirmationId: string, input: Record<string, unknown>) => ({
       confirmationId,
@@ -1463,7 +1463,7 @@ describe('确认弹窗的收口：一轮结束就收起、点击互斥、不背�
     scope.stop()
   })
 
-  it('同一张卡连点两次：只发一条 POST，两次拿到同一份结论', async () => {
+  it('double clicking one card posts once and both clicks get the same verdict', async () => {
     let release: (() => void) | undefined
     const gate = new Promise<void>((resolve) => {
       release = resolve
@@ -1491,7 +1491,7 @@ describe('确认弹窗的收口：一轮结束就收起、点击互斥、不背�
     scope.stop()
   })
 
-  it('新卡到达时清掉上一轮遗留的错误，同一张卡自己的报错要留着', async () => {
+  it('a new card clears the previous round error, while a card keeps its own error', async () => {
     const { client, emit } = makeClient({ events: [envelope(1, 'error', { code: 'STREAM_ERROR', message: '事件流中断' })], hold: true })
     const { run, scope } = await started(client, true)
 
@@ -1511,10 +1511,10 @@ describe('确认弹窗的收口：一轮结束就收起、点击互斥、不背�
     scope.stop()
   })
 })
-describe('装上就够：从 vue 的公开面拿到 client', () => {
+describe('one package is enough: the client comes from the vue public surface', () => {
   // 用户面承诺：`@eosway/lodestar-vue` 一个包同时给出 client 的构造面与身份头编码。
   // 若 vue 不再转出 `@eosway/lodestar-client/contract`，这条会先红在导入解析上。
-  it('从 @eosway/lodestar-vue 拿到 createLodestarClient，能造 client 并跑一次 createRun', async () => {
+  it('@eosway/lodestar-vue exposes createLodestarClient to build a client and run one createRun', async () => {
     const calls: { url: string; method?: string; headers: Headers; body?: string }[] = []
     const client = createLodestarClient({
       baseUrl: '/api/lodestar/',

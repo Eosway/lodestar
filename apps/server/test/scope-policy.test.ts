@@ -21,19 +21,19 @@ function report(endpoints: readonly DataScopeEndpoint[], unsourced: readonly Unc
 }
 
 describe('parseScopePolicy', () => {
-  it('缺省与空串都按 require 处理', () => {
+  it('an unset value and an empty string both mean require', () => {
     expect(parseScopePolicy(undefined)).toBe('require')
     expect(parseScopePolicy('')).toBe('require')
     expect(parseScopePolicy('   ')).toBe('require')
   })
 
-  it('只接受 require 与 off，大小写与空白不影响', () => {
+  it('only require and off are accepted, ignoring case and whitespace', () => {
     expect(parseScopePolicy('require')).toBe('require')
     expect(parseScopePolicy(' REQUIRE ')).toBe('require')
     expect(parseScopePolicy('off')).toBe('off')
   })
 
-  it('非法取值返回 undefined，由调用方退出', () => {
+  it('an illegal value returns undefined for the caller to exit on', () => {
     // 旧的 enforce/ignore 不再合法：一个抛错的策略不可能真跑过。
     expect(parseScopePolicy('enforce')).toBeUndefined()
     expect(parseScopePolicy('ignore')).toBeUndefined()
@@ -42,7 +42,7 @@ describe('parseScopePolicy', () => {
 })
 
 describe('scopeLog', () => {
-  it('有未声明端点时用 warn，并点出数量', () => {
+  it('an undeclared endpoint logs a warning that names the count', () => {
     const entry = scopeLog(report([endpoint('pipeHistory'), endpoint('deviceTypes', 'global')]))
 
     expect(entry.level).toBe('warn')
@@ -51,7 +51,7 @@ describe('scopeLog', () => {
     expect(entry.message).toContain('业务后端')
   })
 
-  it('出站端点没被任何 source 覆盖：单独计数、单独表述，不混进「未声明端点」', () => {
+  it('a binding path covered by no source is counted and worded separately, never folded into undeclared endpoints', () => {
     const entry = scopeLog(
       report([endpoint('dictTypes', 'global')], [binding(['alarm.query'], '/api/alert/data/list'), binding(['pipe.history'], '/api/pipeHistory')])
     )
@@ -65,7 +65,7 @@ describe('scopeLog', () => {
     expect(entry.message).not.toContain('个端点未声明 dataScope')
   })
 
-  it('两类缺陷同时存在时分开表述，各报各的数', () => {
+  it('both defects are reported and counted separately when they coexist', () => {
     const entry = scopeLog(report([endpoint('pipeHistory')], [binding(['alarm.query'], '/api/alert/data/list', 'POST')]))
 
     expect(entry.fields.undeclared).toBe(1)
@@ -75,13 +75,13 @@ describe('scopeLog', () => {
     expect(entry.fields.unsourced).toEqual(['alarm.query → POST /api/alert/data/list'])
   })
 
-  it('同一端点被多个工具引用时，日志里列出全部工具', () => {
+  it('one endpoint used by several tools lists all of them in the log', () => {
     const entry = scopeLog(report([], [binding(['alarm.query', 'alarm.list'], '/api/alert/data/list')]))
 
     expect(entry.fields.unsourced).toEqual(['alarm.query、alarm.list → GET /api/alert/data/list'])
   })
 
-  it('全部声明时降为 info，并列出所有 global 端点', () => {
+  it('with everything declared the level drops to info and all global endpoints are listed', () => {
     const entry = scopeLog(report([endpoint('accountAlarms', 'actor'), endpoint('dictTypes', 'global')]))
 
     expect(entry.level).toBe('info')
@@ -89,13 +89,13 @@ describe('scopeLog', () => {
     expect(entry.message).toContain('已全部声明')
   })
 
-  it('装配层的端点在日志里带成员目录，避免同名单互相盖住', () => {
+  it('index-layer endpoints carry the member directory so identically named entries do not hide each other', () => {
     const entry = scopeLog(report([endpoint('dictTypes', 'global', 'alarm'), endpoint('dictTypes', 'global', 'pump')]))
 
     expect(entry.fields.global).toEqual(['alarm:dictTypes', 'pump:dictTypes'])
   })
 
-  it('没有端点时不报未声明，仍是 info', () => {
+  it('with no endpoints nothing is reported as undeclared and the level stays info', () => {
     const entry = scopeLog(report([]))
 
     expect(entry.level).toBe('info')

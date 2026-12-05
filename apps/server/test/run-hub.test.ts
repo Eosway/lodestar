@@ -21,7 +21,7 @@ async function waitForStatus(store: MemoryRunStore, runId: string, status: RunRe
 }
 
 describe('RunHub persistence', () => {
-  it('持久化 run、事件并完成状态迁移', async () => {
+  it('persists the run and its events through the status transitions', async () => {
     const store = new MemoryRunStore()
     const hub = new RunHub({ store })
 
@@ -39,7 +39,7 @@ describe('RunHub persistence', () => {
     expect(hub.has('run-1')).toBe(false)
   })
 
-  it('失败时采用最后一次失败工具调用的错误码', async () => {
+  it('on failure it adopts the error code of the last failed tool call', async () => {
     const store = new MemoryRunStore()
     const hub = new RunHub({ store })
 
@@ -63,7 +63,7 @@ describe('RunHub persistence', () => {
     expect(run.errorCode).toBe('UPSTREAM_UNAUTHORIZED')
   })
 
-  it('没有工具调用记录时错误码退回 INTERNAL', async () => {
+  it('without tool invocation records the error code falls back to INTERNAL', async () => {
     const store = new MemoryRunStore()
     const hub = new RunHub({ store })
 
@@ -75,7 +75,7 @@ describe('RunHub persistence', () => {
     expect(run.errorCode).toBe('INTERNAL')
   })
 
-  it('从 RunStore 补发不在本进程的已完成 run', async () => {
+  it('replays a finished run that lives in the store rather than this process', async () => {
     const store = new MemoryRunStore()
     await store.create({
       id: 'run-1',
@@ -98,7 +98,7 @@ describe('RunHub persistence', () => {
     expect(subscription?.replay.map((event) => event.seq)).toEqual([2])
   })
 
-  it('任务抛错时写入失败状态和错误事件', async () => {
+  it('a task that throws writes a failed status and an error event', async () => {
     const store = new MemoryRunStore()
     const hub = new RunHub({ store })
 
@@ -111,7 +111,7 @@ describe('RunHub persistence', () => {
     expect((await store.events('run-1')).map((event) => event.type)).toEqual(['error', 'run.end'])
   })
 
-  it('事件写入失败也落 Failed，且不产生未处理异常', async () => {
+  it('a failed event write still lands Failed without leaving an unhandled rejection', async () => {
     class FailingStore extends MemoryRunStore {
       override async appendEvent(): Promise<void> {
         throw new Error('disk full')
@@ -129,7 +129,7 @@ describe('RunHub persistence', () => {
     expect((await waitForStatus(store, 'run-1', 'Failed')).errorCode).toBe('INTERNAL')
   })
 
-  it('暴露运行中的实时状态，结束后清空', async () => {
+  it('exposes the live status while running and clears it when done', async () => {
     const store = new MemoryRunStore()
     const hub = new RunHub({ store })
     let seen: string | undefined
@@ -154,7 +154,7 @@ describe('RunHub persistence', () => {
     expect(hub.status('run-1')).toBeUndefined()
   })
 
-  it('取消运行中的 run 落到 Cancelled', async () => {
+  it('cancelling a running run settles as Cancelled', async () => {
     const store = new MemoryRunStore()
     const hub = new RunHub({ store })
 
@@ -184,7 +184,7 @@ describe('RunHub persistence', () => {
     expect((await store.events('run-1')).map((event) => event.type)).toEqual(['run.start', 'run.end'])
   })
 
-  it('他人不能取消，已结束的 run 返回 finished', async () => {
+  it('another user cannot cancel, and a finished run returns finished', async () => {
     const store = new MemoryRunStore()
     const hub = new RunHub({ store })
 
@@ -198,7 +198,7 @@ describe('RunHub persistence', () => {
     expect(await hub.cancel('run-1', 'u1')).toBe('finished')
   })
 
-  it('超过墙钟上限后落到 Failed 且错误码为 TIMEOUT', async () => {
+  it('exceeding the wall clock settles as Failed with TIMEOUT', async () => {
     const store = new MemoryRunStore()
     const hub = new RunHub({ store })
 
@@ -216,7 +216,7 @@ describe('RunHub persistence', () => {
     expect(run.errorCode).toBe('TIMEOUT')
   })
 
-  it('启动对账把遗留非终态 run 收敛为 Failed', async () => {
+  it('the startup reconcile settles leftover non-terminal runs as Failed', async () => {
     const store = new MemoryRunStore()
     await store.create({
       id: 'run-1',
@@ -234,7 +234,7 @@ describe('RunHub persistence', () => {
     expect((await store.get('run-1'))?.status).toBe('Failed')
   })
 
-  it('启动对账也收口已归档的非终态 run', async () => {
+  it('the startup reconcile also settles archived non-terminal runs', async () => {
     const store = new MemoryRunStore()
     await store.create({
       id: 'run-1',
@@ -257,7 +257,7 @@ describe('RunHub persistence', () => {
     expect(saved?.errorCode).toBe('INTERNAL')
   })
 
-  it('reconcile 取尽非终态 run：窗口外的老 run 也会被收口', async () => {
+  it('reconcile drains non-terminal runs, including older ones outside the first window', async () => {
     const store = new MemoryRunStore()
     // 最早卡住的那条：位次远在「最新 200 条」之外。
     await store.create({ id: 'stuck', taskId: 'stuck', ownerId: 'u1', status: 'Running', input: '查报警', createdAt: '2020-01-01T00:00:00.000Z' })
@@ -281,7 +281,7 @@ describe('RunHub persistence', () => {
     expect((await store.get('stuck'))?.status).toBe('Failed')
   })
 
-  it('reconcile 收口完一轮后不再发多余写', async () => {
+  it('once a round settles everything reconcile issues no extra writes', async () => {
     class CountingStore extends MemoryRunStore {
       finalizeCalls: string[] = []
 
@@ -304,7 +304,7 @@ describe('RunHub persistence', () => {
     expect(store.finalizeCalls.sort()).toEqual(['a', 'b', 'c'])
   })
 
-  it('finalize 一直不生效时按上限停下并告警，不死循环', async () => {
+  it('a finalize that never takes effect stops at the cap with a warning instead of looping forever', async () => {
     class StubbornStore extends MemoryRunStore {
       listCalls = 0
 
@@ -346,7 +346,7 @@ describe('RunHub persistence', () => {
     expect(logs[0]?.context).toMatchObject({ rounds: 100, remainingAtLeast: 1, sample: ['stuck'] })
   })
 
-  it('收尾复查同样排除在飞的 run：余量与采样只算真正的残留', async () => {
+  it('the closing check excludes in-flight runs too, so the remainder and the sample cover real leftovers only', async () => {
     /** 撒谎的库：报告写成功、实际一行没写，于是每轮都收不尽，必然跑到收尾复查。 */
     class LyingStore extends MemoryRunStore {
       override async finalize(): Promise<boolean> {
@@ -395,7 +395,7 @@ describe('RunHub persistence', () => {
     await new Promise((resolve) => setTimeout(resolve, 200))
   })
 
-  it('轮数用尽但已经收尽时不告警：余量取的是 finalize 之后的结果', async () => {
+  it('exhausting the rounds after a full drain raises no warning, since the remainder is read after finalize', async () => {
     class DripStore extends MemoryRunStore {
       listCalls = 0
 
@@ -439,7 +439,7 @@ describe('RunHub persistence', () => {
     expect(logs).toHaveLength(0)
   })
 
-  it('部分收口时 remainingAtLeast 报的是后一半真实条数，采样 id 都属于后一半', async () => {
+  it('with a partial drain remainingAtLeast reports the real count of the second half and every sampled id belongs to it', async () => {
     class HalfStore extends MemoryRunStore {
       /** 只有 run-0…run-99 会真的写终态，后一半永远「写成功但没生效」。 */
       override async finalize(runId: string, status: RunRecord['status'], patch: Parameters<MemoryRunStore['finalize']>[2] = {}): Promise<boolean> {
@@ -477,7 +477,7 @@ describe('RunHub persistence', () => {
     expect(logs[0]?.context.sample).toEqual(['run-100', 'run-101', 'run-102', 'run-103', 'run-104'])
   })
 
-  it('reconcile 走 finalize：列表与写入之间已被别人收口时视为已收敛，不抛 RunAlreadyTerminalError', async () => {
+  it('reconcile goes through finalize, so a run settled by someone else between list and write counts as converged instead of throwing RunAlreadyTerminalError', async () => {
     class StaleListStore extends MemoryRunStore {
       updateStatusCalls = 0
 
@@ -507,7 +507,7 @@ describe('RunHub persistence', () => {
     expect(store.updateStatusCalls).toBe(0)
   })
 
-  it('对账不收本进程在跑的 run：库里与 hub 都还是 Running，run.end 一条都不落', async () => {
+  it('reconcile leaves runs of this process alone: both the store and the hub stay Running and no run.end lands', async () => {
     const store = new MemoryRunStore()
     const hub = new RunHub({ store })
 
@@ -543,7 +543,7 @@ describe('RunHub persistence', () => {
     expect((await store.events('run-1')).map((event) => event.type)).toEqual(['run.start', 'run.end'])
   })
 
-  it('run.end 已发出、收口尚未开始时取消返回 finished，事件流不被改写', async () => {
+  it('a cancel after run.end but before settling returns finished and leaves the event stream untouched', async () => {
     class GatedAppendStore extends MemoryRunStore {
       #release: (() => void) | undefined
       readonly gate = new Promise<void>((resolve) => {
@@ -586,7 +586,7 @@ describe('RunHub persistence', () => {
     expect((events.at(-1)?.payload as { status: string }).status).toBe('completed')
   })
 
-  it('未发 run.end、收口写入进行中时取消返回 finished（finalizing 判据）', async () => {
+  it('a cancel while the terminal write is in flight, with run.end not yet sent, returns finished', async () => {
     class GatedFinalizeStore extends MemoryRunStore {
       readonly finalizes: string[] = []
       #release: (() => void) | undefined
@@ -631,7 +631,7 @@ describe('RunHub persistence', () => {
     expect(store.finalizes).toEqual(['Completed'])
   })
 
-  it('取消后收口只写一次终态（abort 时发出的 run.end 不被改写）', async () => {
+  it('settling after a cancel writes one terminal state and the run.end sent at abort is not rewritten', async () => {
     class CountingStore extends MemoryRunStore {
       readonly finalizes: string[] = []
 
@@ -675,7 +675,7 @@ describe('RunHub persistence', () => {
     expect(store.finalizes).toEqual(['Cancelled'])
   })
 
-  it('终态写入撞锁时记日志（含 runId / 目标终态 / STORE_BUSY）并以 Failed 兜底', async () => {
+  it('a locked terminal write logs the runId, target status, and STORE_BUSY and falls back to Failed', async () => {
     class BusyOnceStore extends MemoryRunStore {
       #tripped = false
 
@@ -719,7 +719,7 @@ describe('RunHub persistence', () => {
     expect(logs[0]?.context.err).toBeInstanceOf(StoreBusyError)
   })
 
-  it('finalize 命中 0 行（库里已有终态）时不再回读，也不记成写入失败', async () => {
+  it('a finalize that hits zero rows, because the store already holds a terminal state, neither reads back nor logs a write failure', async () => {
     // 模拟「别的写入者已经落了终态」，且此后一切读取都失败：
     // 若 #finish 还去回读，这个失败会被升级成「终态写入失败」并触发多余的兜底写。
     class ReadBackBrokenStore extends MemoryRunStore {
@@ -768,7 +768,7 @@ describe('RunHub persistence', () => {
     expect(logs).toEqual([])
   })
 
-  it('Verifying 迁移就失败时，上报的目标终态是 Completed 而不是兜底值', async () => {
+  it('when the Verifying transition itself fails the reported target is Completed rather than the fallback', async () => {
     class VerifyingBusyStore extends MemoryRunStore {
       override async updateStatus(
         runId: string,
@@ -806,7 +806,7 @@ describe('RunHub persistence', () => {
     expect(logs[0]?.context).toMatchObject({ runId: 'run-1', target: 'Completed', errorType: 'STORE_BUSY' })
   })
 
-  it('迁移到 Verifying 成功后的读库失败，不会把成功的 run 收口成 Failed', async () => {
+  it('a read failure after a successful Verifying transition does not settle a successful run as Failed', async () => {
     class ReadBackBrokenStore extends MemoryRunStore {
       #broken = false
 
@@ -859,7 +859,7 @@ describe('RunHub persistence', () => {
     expect(logs).toEqual([])
   })
 
-  it('迁移到 Verifying 之前读库失败，不会把成功的 run 收口成 Failed', async () => {
+  it('a read failure before the Verifying transition does not settle a successful run as Failed', async () => {
     // 评审探针：写前那次读失败时，旧实现会跳过写入、直接兜底 Failed/INTERNAL，
     // 报「终态写入失败」——但写入路径根本没被调用。读失败要单独标成 readError。
     class ReadBeforeWriteBrokenStore extends MemoryRunStore {
@@ -928,7 +928,7 @@ describe('RunHub persistence', () => {
     expect(logs[0]?.message).toContain('读取失败')
   })
 
-  it('终态写入抛普通错误时同样兜底 Failed，错误类型标为 OTHER', async () => {
+  it('a terminal write that throws a plain error also falls back to Failed, labelled OTHER', async () => {
     class BrokenOnceStore extends MemoryRunStore {
       #tripped = false
 

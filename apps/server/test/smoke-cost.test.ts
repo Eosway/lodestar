@@ -5,8 +5,8 @@ import { readCost, readCostNumber } from '../src/smoke-cost.js'
 
 const BASE = { baseUrl: 'http://127.0.0.1:1/v1', apiKey: 'k', modelId: 'm' }
 
-describe('成本配置的数值解析（smoke 专用）', () => {
-  it('空白按「未配置」：返回 undefined，不是 0', () => {
+describe('numeric parsing of the cost settings, used by smoke only', () => {
+  it('a blank value means unset: undefined rather than 0', () => {
     // 这条是本卡的核心：`Number(' ')` 是 0，而 0 在这里会被读成「免费」。
     expect(readCostNumber({ MODEL_COST_INPUT: ' ' }, 'MODEL_COST_INPUT')).toBeUndefined()
     expect(readCostNumber({ MODEL_COST_INPUT: '\t\n' }, 'MODEL_COST_INPUT')).toBeUndefined()
@@ -16,7 +16,7 @@ describe('成本配置的数值解析（smoke 专用）', () => {
     expect(readCost({ MODEL_COST_INPUT: ' ', MODEL_COST_OUTPUT: ' ' })).toBeUndefined()
   })
 
-  it('传给 pi 的是 `cost: undefined`；0 是 pi 的缺省，不是我们声明的', () => {
+  it('the model service receives cost: undefined, and 0 is a default rather than a declaration of ours', () => {
     const cost = readCost({ MODEL_COST_INPUT: ' ', MODEL_COST_OUTPUT: '' })
     expect(cost).toBeUndefined()
 
@@ -26,7 +26,7 @@ describe('成本配置的数值解析（smoke 专用）', () => {
     expect(service.model.cost).toEqual({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 })
   })
 
-  it('允许小数，未配的那项按 0 补齐', () => {
+  it('decimals are allowed and an unset entry is filled with 0', () => {
     expect(readCost({ MODEL_COST_INPUT: '0.0005', MODEL_COST_OUTPUT: '1.25' })).toEqual({
       input: 0.0005,
       output: 1.25,
@@ -37,7 +37,7 @@ describe('成本配置的数值解析（smoke 专用）', () => {
     expect(readCost({ MODEL_COST_CACHE_READ: '0.1' })).toBeUndefined()
   })
 
-  it('显式 0 与未配置都能表达：0 就是 0，空白是未配置', () => {
+  it('an explicit 0 and an unset entry are both expressible: 0 is 0, blank is unset', () => {
     expect(readCost({ MODEL_COST_INPUT: '0' })).toEqual({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 })
     expect(readCost({ MODEL_COST_INPUT: '' })).toBeUndefined()
   })

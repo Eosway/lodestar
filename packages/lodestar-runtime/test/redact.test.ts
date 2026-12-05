@@ -2,8 +2,8 @@ import { describe, expect, it } from 'vitest'
 
 import { REDACT_MAX_BYTES, SUMMARY_MAX_KEYS, redact, summarizeOutput } from '../src/index.js'
 
-describe('redact 敏感键', () => {
-  it('键名切词后命中敏感词时整值替换，不看原值类型', () => {
+describe('redact sensitive keys', () => {
+  it('a key whose split words hit a sensitive word masks the whole value regardless of its type', () => {
     const result = redact({
       token: 'sk-live-1',
       access_token: 'sk-live-2',
@@ -33,7 +33,7 @@ describe('redact 敏感键', () => {
     expect(result.truncated).toBe(false)
   })
 
-  it('嵌套对象与数组逐元素处理', () => {
+  it('walks nested objects and arrays element by element', () => {
     const result = redact({
       outer: { inner: { secret: 'x', keep: 'ok' } },
       list: [{ token: 't1' }, 'plain'],
@@ -46,17 +46,17 @@ describe('redact 敏感键', () => {
   })
 })
 
-describe('redact 文本打码', () => {
-  it('手机号保留前 3 后 4', () => {
+describe('redact text masking', () => {
+  it('keeps the first 3 and last 4 digits of a phone number', () => {
     expect(redact({ note: '联系 13812345678 尽快' }).value).toEqual({ note: '联系 138****5678 尽快' })
   })
 
-  it('身份证保留前 6 后 2，大小写 x 都认', () => {
+  it('keeps the first 6 and last 2 digits of an ID number, accepting both cases of x', () => {
     expect(redact('11010119900307123X').value).toBe('110101********3X')
     expect(redact('110101199003071234').value).toBe('110101********34')
   })
 
-  it('Bearer 之后的 token 整段打码，邮箱与长数字不动', () => {
+  it('masks the whole token after Bearer, leaving emails and long numbers alone', () => {
     const result = redact({
       note: '用 Bearer sk-live-abcdef 调一下',
       contact: 'ops@example.com',
@@ -71,7 +71,7 @@ describe('redact 文本打码', () => {
     })
   })
 
-  it('散文里的 basic/bearer 不被打码：不是凭据形状，也没有凭据语境', () => {
+  it('basic/bearer in prose stays unmasked: neither credential shape nor credential context', () => {
     const result = redact({
       plan: 'this is a basic plan',
       prose: 'bearer of good news',
@@ -90,7 +90,7 @@ describe('redact 文本打码', () => {
     })
   })
 
-  it('短的凭据段也打码：形状或语境任一成立即可', () => {
+  it('short credential segments are masked too: shape or context is enough', () => {
     const result = redact({
       // 形状：base64 的 `=` 填充
       padded: 'Basic YQ==',
@@ -109,7 +109,7 @@ describe('redact 文本打码', () => {
     })
   })
 
-  it('纯小写长串与 JSON 头语境里的短凭据同样打码', () => {
+  it('an all-lowercase long string and a short credential in a JSON header context are both masked', () => {
     const result = redact({
       // 十六进制 / base32 密钥是纯小写，靠「长度 ≥ 16」兜住
       hex: 'Bearer abcdefabcdefabcdef',
@@ -129,7 +129,7 @@ describe('redact 文本打码', () => {
     })
   })
 
-  it('Basic 之后的 base64 同样整段打码', () => {
+  it('the base64 after Basic is masked as a whole too', () => {
     const result = redact({
       note: 'Authorization: Basic dXNlcjpwYXNz 之后还有正文',
       // 键名不能带 auth/credential 之类词，否则会先被键级规则整个打成 ***，测不到值级规则
@@ -145,12 +145,12 @@ describe('redact 文本打码', () => {
     })
   })
 
-  it('只处理字符串值，不做跨字段猜测', () => {
+  it('only string values are handled, with no guessing across fields', () => {
     // 数字不是字符串：不动（避免把普通数字误当地址/号码）
     expect(redact({ phoneNumber: 13812345678 }).value).toEqual({ phoneNumber: 13812345678 })
   })
 
-  it('语境判据要有界：散文里的 authorization 不算，超出窗口的也不算', () => {
+  it('the context test is bounded: authorization in prose does not count, nor does one outside the window', () => {
     const far = `Authorization: Basic abc123 ${'x'.repeat(80)} Bearer abc`
     const result = redact({
       // 提到了 authorization，但没有分隔符——不是请求头，只是散文
@@ -178,22 +178,22 @@ describe('redact 文本打码', () => {
   })
 })
 
-describe('redact 边界', () => {
-  it('null / undefined / Date 原样', () => {
+describe('redact boundaries', () => {
+  it('null / undefined / Date pass through unchanged', () => {
     const at = new Date('2026-01-01T00:00:00.000Z')
     expect(redact(null)).toEqual({ value: null, truncated: false })
     expect(redact(undefined)).toEqual({ value: undefined, truncated: false })
     expect((redact({ at }).value as { at: Date }).at).toBe(at)
   })
 
-  it('环引用不炸，打印成占位符', () => {
+  it('a cycle does not blow up and prints as a placeholder', () => {
     const cyclic: Record<string, unknown> = { name: 'a' }
     cyclic.self = cyclic
 
     expect(redact(cyclic).value).toEqual({ name: 'a', self: '[循环引用]' })
   })
 
-  it('超过上限时截断成字符串，结尾带标记且不超预算', () => {
+  it('over the limit the value becomes a string with a suffix marker and stays within budget', () => {
     const result = redact({ blob: 'x'.repeat(REDACT_MAX_BYTES * 2) })
 
     expect(result.truncated).toBe(true)
@@ -203,7 +203,7 @@ describe('redact 边界', () => {
     expect(Buffer.byteLength(result.value as string, 'utf8')).toBeLessThanOrEqual(REDACT_MAX_BYTES)
   })
 
-  it('恰好在上限内的值不截断', () => {
+  it('a value exactly at the limit is not truncated', () => {
     const payload = { blob: 'x'.repeat(1000) }
     const result = redact(payload)
 
@@ -213,7 +213,7 @@ describe('redact 边界', () => {
 })
 
 describe('summarizeOutput', () => {
-  it('只给顶层键与字节数', () => {
+  it('gives only top-level keys and the byte count', () => {
     const data = { code: 0, data: { items: [{ status: 'closed' }] } }
     const summary = summarizeOutput(data)
 
@@ -223,13 +223,13 @@ describe('summarizeOutput', () => {
     expect(JSON.stringify(summary)).not.toContain('closed')
   })
 
-  it('数组与非对象给空键列表', () => {
+  it('arrays and non-objects yield an empty key list', () => {
     expect(summarizeOutput([1, 2, 3]).keys).toEqual([])
     expect(summarizeOutput('text').keys).toEqual([])
     expect(summarizeOutput(null).keys).toEqual([])
   })
 
-  it('键名有硬上限：宽表只留前 32 个，并明确标记被截过', () => {
+  it('key names have a hard cap: a wide table keeps only the first 32 and marks the truncation', () => {
     const wide = Object.fromEntries(Array.from({ length: 300 }, (_, index) => [`col${index}`, index]))
     const summary = summarizeOutput(wide)
 
@@ -244,14 +244,14 @@ describe('summarizeOutput', () => {
     expect(exact.keysTruncated).toBe(false)
   })
 
-  it('键名截断不影响 bytes：它记的是原文体积，不是留下的键名体积', () => {
+  it('truncating keys does not change bytes: it records the original payload size, not the kept key names', () => {
     const wide = Object.fromEntries(Array.from({ length: 300 }, (_, index) => [`col${index}`, index]))
     expect(summarizeOutput(wide).bytes).toBe(Buffer.byteLength(JSON.stringify(wide), 'utf8'))
   })
 })
 
-describe('redact 键名切词', () => {
-  it('业务字段里的 sign/assign 片段不误伤', () => {
+describe('redact key splitting', () => {
+  it('sign/assign fragments in business fields are not caught', () => {
     const result = redact({
       designId: 'D-1',
       assignee: 'alice',
@@ -269,7 +269,7 @@ describe('redact 键名切词', () => {
     })
   })
 
-  it('camelCase 与分隔符切出的词照样命中', () => {
+  it('words split out by camelCase and separators still match', () => {
     const result = redact({
       accessToken: 't1',
       refresh_token: 't2',
@@ -293,14 +293,14 @@ describe('redact 键名切词', () => {
     })
   })
 
-  it('相邻词组合不越过词边界：apikey 命中，apix 不命中', () => {
+  it('adjacent word pairs never cross word boundaries: apikey matches, apix does not', () => {
     expect(redact({ apikey: 'k' }).value).toEqual({ apikey: '***' })
     expect(redact({ apiKeyHash: 'h' }).value).toEqual({ apiKeyHash: '***' })
     expect(redact({ apix: 'keep' }).value).toEqual({ apix: 'keep' })
     expect(redact({ private: 'keep', key: '***' }).value).toEqual({ private: 'keep', key: '***' })
   })
 
-  it('中文键按子串命中，英文缩写不被连带', () => {
+  it('CJK keys match as substrings while English abbreviations are left alone', () => {
     const result = redact({
       登录密码: 'p1',
       用户口令: 'p2',
@@ -326,8 +326,8 @@ describe('redact 键名切词', () => {
   })
 })
 
-describe('量词否决：描述数量的键不是凭据', () => {
-  it('数量与上限字段原样保留，数值既不是星号也不是别的脱敏符', () => {
+describe('quantifier veto: a key describing a quantity is not a secret', () => {
+  it('count and limit fields stay untouched: the number is neither an asterisk nor another mask', () => {
     const result = redact({
       maxTokens: 1024,
       max_tokens: 7,
@@ -358,7 +358,7 @@ describe('量词否决：描述数量的键不是凭据', () => {
     expect(result.truncated).toBe(false)
   })
 
-  it('业务键仍原样保留：`*Key` 不是凭据，把它盖掉等于丢排障信息', () => {
+  it('business keys stay untouched: a Key suffix alone is not a secret, and masking it throws away debugging information', () => {
     const result = redact({
       idempotencyKey: 'run:task-1:1',
       partitionKey: 'p-1',
@@ -378,7 +378,7 @@ describe('量词否决：描述数量的键不是凭据', () => {
     })
   })
 
-  it('量词只否决它所在的那个键，同一对象里别的凭据照盖', () => {
+  it('a quantifier vetoes only its own key, while other secrets in the same object are still masked', () => {
     const result = redact({ maxTokens: 1024, accessToken: 't-1', sessionId: 's-1', apiKeyHash: 'h-1' })
 
     expect(result.value).toEqual({
@@ -389,13 +389,13 @@ describe('量词否决：描述数量的键不是凭据', () => {
     })
   })
 
-  it('量词按词等值比较，不做子串：`account` 不等于 `count`', () => {
+  it('quantifiers compare whole words, not substrings: account is not count', () => {
     // accountToken 切出 ['account','token']，没有量词词，所以照旧打码。
     expect(redact({ accountToken: 't-1' }).value).toEqual({ accountToken: '***' })
     expect(redact({ countable: 'keep' }).value).toEqual({ countable: 'keep' })
   })
 
-  it('该盖的一个都不丢：R4 里靠「任一词命中」的键仍全部打码', () => {
+  it('nothing that should be masked is dropped: keys matched by any word are still masked', () => {
     const result = redact({
       apikey: 'k',
       privatekey: 'pk',

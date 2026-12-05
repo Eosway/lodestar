@@ -5,8 +5,8 @@ import { describe, expect, it } from 'vitest'
 
 import * as spec from '../src/index.js'
 
-describe('枚举契约', () => {
-  it('数量与设计基线一致', () => {
+describe('enum contract', () => {
+  it('counts match the design baseline', () => {
     expect(spec.TASK_STATUSES).toHaveLength(18)
     expect(spec.TOOL_KINDS).toHaveLength(6)
     expect(spec.POLICY_CLASSES).toHaveLength(5)
@@ -18,8 +18,8 @@ describe('枚举契约', () => {
   })
 })
 
-describe('状态—形态矩阵', () => {
-  it('覆盖 18 × 6，分布为 allow 39 / deny 66 / conditional 3', () => {
+describe('state to tool-kind matrix', () => {
+  it('covers 18 × 6 cells, split into allow 39 / deny 66 / conditional 3', () => {
     const rows = Object.keys(spec.STATE_TOOL_MATRIX)
     expect(rows).toHaveLength(18)
 
@@ -33,18 +33,18 @@ describe('状态—形态矩阵', () => {
     expect(tally).toEqual({ allow: 39, deny: 66, conditional: 3 })
   })
 
-  it('每个状态都有策略类', () => {
+  it('every status has a policy class', () => {
     for (const status of spec.TASK_STATUSES) {
       expect(spec.POLICY_CLASS_OF[status]).toBeTruthy()
     }
   })
 
-  it('与受控 108 格真值表一致', () => {
+  it('matches the checked-in 108-cell truth table', () => {
     const fixture = JSON.parse(readFileSync(join(import.meta.dirname, 'fixtures', 'state-tool-matrix.json'), 'utf8')) as unknown
     expect(spec.STATE_TOOL_MATRIX).toEqual(fixture)
   })
 
-  it('终态不允许任何工具', () => {
+  it('terminal states allow no tool', () => {
     expect(spec.TERMINAL_STATUSES).toHaveLength(4)
     for (const status of spec.TERMINAL_STATUSES) {
       for (const kind of spec.TOOL_KINDS) {
@@ -53,7 +53,7 @@ describe('状态—形态矩阵', () => {
     }
   })
 
-  it('关键状态判定', () => {
+  it('key state decisions', () => {
     expect(spec.policyFor('Running', 'business.command')).toBe('allow')
     expect(spec.policyFor('Queued', 'business.query')).toBe('deny')
     expect(spec.policyFor('Verifying', 'business.command')).toBe('deny')
@@ -63,41 +63,41 @@ describe('状态—形态矩阵', () => {
   })
 })
 
-describe('状态迁移', () => {
-  it('允许的迁移', () => {
+describe('state transitions', () => {
+  it('allowed transitions', () => {
     expect(spec.canTransition('Running', 'Verifying')).toBe(true)
     expect(spec.canTransition('AwaitingApproval', 'Queued')).toBe(true)
     expect(spec.canTransition('PartiallyCompleted', 'Running')).toBe(true)
   })
 
-  it('禁止的迁移', () => {
+  it('forbidden transitions', () => {
     expect(spec.canTransition('Completed', 'Running')).toBe(false)
     expect(spec.canTransition('Queued', 'Planning')).toBe(false)
     expect(spec.canTransition('AwaitingConfirmation', 'Completed')).toBe(false)
   })
 
-  it('确认闸门的两条边：Running 进得去、AwaitingConfirmation 出得来', () => {
+  it('the confirmation gate adds two edges: into AwaitingConfirmation and back out', () => {
     // decision 36：确认发生在会话内，run 从 Running 进入等待，用户答复后回到同一个 run。
     expect(spec.canTransition('Running', 'AwaitingConfirmation')).toBe(true)
     expect(spec.canTransition('AwaitingConfirmation', 'Running')).toBe(true)
   })
 
-  it('确认闸门不改变「确认不可能一步到终态」', () => {
+  it('the confirmation gate still forbids reaching a terminal state in one step', () => {
     // 只增两条边：确认本身不是终态迁移，Completed/Failed 仍不得从 AwaitingConfirmation 直达。
     expect(spec.canTransition('AwaitingConfirmation', 'Completed')).toBe(false)
     expect(spec.canTransition('AwaitingConfirmation', 'Failed')).toBe(false)
     expect(spec.canTransition('Verifying', 'AwaitingConfirmation')).toBe(false)
   })
 
-  it('终态没有任何出边', () => {
+  it('terminal states have no outgoing edges', () => {
     for (const status of spec.TERMINAL_STATUSES) {
       expect(spec.TASK_TRANSITIONS[status]).toEqual([])
     }
   })
 })
 
-describe('形态派生', () => {
-  it('写类形态', () => {
+describe('kind derivations', () => {
+  it('write kinds', () => {
     expect(spec.isWriteKind('business.command')).toBe(true)
     expect(spec.isWriteKind('device.command')).toBe(true)
     expect(spec.isWriteKind('external.notify')).toBe(true)
@@ -105,22 +105,22 @@ describe('形态派生', () => {
     expect(spec.isWriteKind('ui.navigate')).toBe(false)
   })
 
-  it('语义通道', () => {
+  it('semantic channel', () => {
     expect(spec.channelOf('business.query')).toBe('query')
     expect(spec.channelOf('knowledge.retrieve')).toBe('knowledge')
     expect(spec.channelOf('device.command')).toBe('action')
     expect(spec.channelOf('ui.navigate')).toBe('action')
   })
 
-  it('执行平面', () => {
+  it('execution plane', () => {
     expect(spec.DEFAULT_EXECUTION_PLANE['ui.navigate']).toBe('frontend')
     expect(spec.DEFAULT_EXECUTION_PLANE['device.command']).toBe('device_gateway')
     expect(spec.DEFAULT_EXECUTION_PLANE['business.query']).toBe('backend')
   })
 })
 
-describe('错误码', () => {
-  it('可重试判定', () => {
+describe('error codes', () => {
+  it('retryability', () => {
     expect(spec.isRetryable('TIMEOUT')).toBe(true)
     expect(spec.isRetryable('RATE_LIMITED')).toBe(true)
     expect(spec.isRetryable('PERMISSION_DENIED')).toBe(false)
@@ -128,19 +128,19 @@ describe('错误码', () => {
     expect(spec.isRetryable('INVALID_ARGUMENT')).toBe(false)
   })
 
-  it('HTTP 映射', () => {
+  it('HTTP status mapping', () => {
     expect(spec.ERROR_HTTP_STATUS.PERMISSION_DENIED).toBe(403)
     expect(spec.ERROR_HTTP_STATUS.UPSTREAM_UNAUTHORIZED).toBe(502)
     expect(spec.ERROR_HTTP_STATUS.CONFLICT).toBe(409)
     expect(spec.ERROR_HTTP_STATUS.OUTPUT_INVALID).toBe(502)
   })
 
-  it('OUTPUT_INVALID 不可重试：输出不合契约不是重试能解决的', () => {
+  it('OUTPUT_INVALID is not retryable: a contract violation is not fixed by retrying', () => {
     expect(spec.isRetryable('OUTPUT_INVALID')).toBe(false)
     expect(spec.RETRYABLE_ERROR_CODES).not.toContain('OUTPUT_INVALID')
   })
 
-  it('确认被拒/被取消映射 409，且都不可重试', () => {
+  it('confirmation rejected and cancelled map to 409 and are not retryable', () => {
     // decision 36：重试同一个被拒绝的确认没有意义，模型该带着意见重新规划。
     expect(spec.ERROR_HTTP_STATUS.CONFIRMATION_REJECTED).toBe(409)
     expect(spec.ERROR_HTTP_STATUS.CONFIRMATION_CANCELLED).toBe(409)
@@ -150,7 +150,7 @@ describe('错误码', () => {
     expect(spec.RETRYABLE_ERROR_CODES).not.toContain('CONFIRMATION_CANCELLED')
   })
 
-  it('错误体从码表推导 retryable', () => {
+  it('the error body derives retryable from the code table', () => {
     expect(spec.errorBody('TIMEOUT', 'timeout')).toEqual({ code: 'TIMEOUT', message: 'timeout', retryable: true })
     expect(spec.errorBody('INVALID_ARGUMENT', 'bad', { field: 'input' })).toEqual({
       code: 'INVALID_ARGUMENT',

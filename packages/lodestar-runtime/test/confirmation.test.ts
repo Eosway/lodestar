@@ -36,25 +36,25 @@ const binding: ConfirmationBinding = {
 }
 
 describe('signConfirmation / verifyConfirmation', () => {
-  it('同一份载荷与密钥验得过，且回读的载荷与原载荷一致', () => {
+  it('verifies with the same payload and secret, and reads the payload back unchanged', () => {
     const verdict = verifyConfirmation(signConfirmation(payload, SECRET), binding, SECRET, 99)
 
     expect(verdict.ok).toBe(true)
     if (verdict.ok) expect(verdict.payload).toEqual(payload)
   })
 
-  it('令牌形状固定为 base64url.载荷 + base64url.签名 两段', () => {
+  it('the token shape is fixed: base64url payload and base64url signature, two segments', () => {
     const parts = signConfirmation(payload, SECRET).split('.')
 
     expect(parts).toHaveLength(2)
     for (const part of parts) expect(part).toMatch(/^[A-Za-z0-9_-]+$/)
   })
 
-  it('同样载荷每次签出同一令牌（纯函数，不掺时钟与随机数）', () => {
+  it('the same payload always signs to the same token: pure function, no clock and no randomness', () => {
     expect(signConfirmation(payload, SECRET)).toBe(signConfirmation(payload, SECRET))
   })
 
-  it('argsHash 改一个字节即失败', () => {
+  it('changing a single byte of argsHash fails verification', () => {
     const token = signConfirmation(payload, SECRET)
     const verdict = verifyConfirmation(token, { ...binding, argsHash: 'deadbeee' }, SECRET, 99)
 
@@ -62,7 +62,7 @@ describe('signConfirmation / verifyConfirmation', () => {
     if (!verdict.ok && verdict.kind === 'invalid') expect(verdict.reason).toBe('ARGS')
   })
 
-  it('过期失败，且与「不匹配」可区分', () => {
+  it('an expired token fails, distinguishably from a mismatch', () => {
     const token = signConfirmation(payload, SECRET)
     const verdict = verifyConfirmation(token, binding, SECRET, 100)
 
@@ -73,18 +73,18 @@ describe('signConfirmation / verifyConfirmation', () => {
     }
   })
 
-  it('过期前一分钟仍然有效', () => {
+  it('still valid one minute before expiry', () => {
     expect(verifyConfirmation(signConfirmation(payload, SECRET), binding, SECRET, 99).ok).toBe(true)
   })
 
-  it('别人 actorId 的令牌失败', () => {
+  it('a token for another actorId fails', () => {
     const verdict = verifyConfirmation(signConfirmation(payload, SECRET), { ...binding, actorId: 'u2' }, SECRET, 99)
 
     expect(verdict.ok).toBe(false)
     if (!verdict.ok && verdict.kind === 'invalid') expect(verdict.reason).toBe('BINDING')
   })
 
-  it('runId / stepIndex / toolName 任一不符都算不匹配', () => {
+  it('any mismatch in runId / stepIndex / toolName counts as a binding mismatch', () => {
     const token = signConfirmation(payload, SECRET)
 
     for (const patch of [{ runId: 'run-2' }, { stepIndex: 4 }, { toolName: 'alarm.dispatch' }] as const) {
@@ -94,7 +94,7 @@ describe('signConfirmation / verifyConfirmation', () => {
     }
   })
 
-  it('错误密钥失败，并归到签名不符（不是过期）', () => {
+  it('a wrong secret fails and is classified as a signature mismatch, not an expiry', () => {
     // 密钥不对时连「令牌是否过期」都不该采信：先判签名。
     const token = signConfirmation({ ...payload, exp: 0 }, SECRET)
     const verdict = verifyConfirmation(token, binding, 'another-secret', 999)
@@ -106,7 +106,7 @@ describe('signConfirmation / verifyConfirmation', () => {
     }
   })
 
-  it('改过载荷的令牌失败', () => {
+  it('a token whose payload was altered fails', () => {
     const [encoded, signature] = signConfirmation(payload, SECRET).split('.')
     const forged = Buffer.from(JSON.stringify({ v: 1, ...payload, exp: 9_999 }), 'utf8').toString('base64url')
 
@@ -118,7 +118,7 @@ describe('signConfirmation / verifyConfirmation', () => {
     expect(verifyConfirmation(`${encoded}.${signature}`, binding, SECRET, 99).ok).toBe(true)
   })
 
-  it('形状不对的令牌一律 MALFORMED', () => {
+  it('a token with the wrong shape is always MALFORMED', () => {
     for (const token of ['', 'no-dot', 'a.b.c', 'onlypayload.', '.onlysignature', 'eyJ2IjoyfQ.AAAA']) {
       const verdict = verifyConfirmation(token, binding, SECRET, 0)
       expect(verdict.ok).toBe(false)
@@ -126,7 +126,7 @@ describe('signConfirmation / verifyConfirmation', () => {
     }
   })
 
-  it('超长令牌直接拒，不做 HMAC', () => {
+  it('an over-long token is rejected without running HMAC', () => {
     const verdict = verifyConfirmation('a'.repeat(2049), binding, SECRET, 0)
 
     expect(verdict.ok).toBe(false)
@@ -135,26 +135,26 @@ describe('signConfirmation / verifyConfirmation', () => {
 })
 
 describe('confirmationSecretProblem', () => {
-  it('未配置或空白视为问题，且文案说明不会静默放行', () => {
+  it('an unset or blank secret is a problem, and the message says it will never pass silently', () => {
     expect(confirmationSecretProblem(undefined)).toContain('一律按验签失败处理')
     expect(confirmationSecretProblem('   ')).toContain('一律按验签失败处理')
     expect(confirmationSecretProblem('')).toContain('一律按验签失败处理')
   })
 
-  it('正常长度的密钥没有问题', () => {
+  it('a secret of normal length is fine', () => {
     expect(confirmationSecretProblem(SECRET)).toBeUndefined()
     expect(confirmationSecretProblem('x'.repeat(64))).toBeUndefined()
   })
 
-  it('超过 64 字节报长度问题', () => {
+  it('a secret over 64 bytes reports a length problem', () => {
     expect(confirmationSecretProblem('x'.repeat(65))).toContain('超过上限 64 字节')
   })
 
-  it('按字节算而不是按字符算：32 个中文字符是 96 字节', () => {
+  it('counts bytes rather than characters: 32 CJK characters are 96 bytes', () => {
     expect(confirmationSecretProblem('密'.repeat(32))).toContain('超过上限 64 字节')
   })
 
-  it('启动日志的状态分类只有两种：配了 / 没配；超长与否不在这一层判断', () => {
+  it('the startup log has only two states, configured or not; length is not judged at that layer', () => {
     expect(CONFIRMATION_SECRET_MAX_BYTES).toBe(64)
     expect(confirmationSecretState(undefined)).toBe('missing-or-invalid')
     expect(confirmationSecretState('   ')).toBe('missing-or-invalid')
@@ -166,32 +166,32 @@ describe('confirmationSecretProblem', () => {
     expect(confirmationSecretState('密'.repeat(32))).toBe('configured')
   })
 
-  it('空密钥归一化：空串与纯空白等同未配置，两侧 trim 后是同一把钥匙', () => {
+  it('blank secrets normalize: an empty string and pure whitespace both mean unset, and trimming makes both sides the same key', () => {
     expect(normalizeConfirmationSecret('')).toBeUndefined()
     expect(normalizeConfirmationSecret('   ')).toBeUndefined()
     expect(normalizeConfirmationSecret(undefined)).toBeUndefined()
     expect(normalizeConfirmationSecret(' abc ')).toBe('abc')
   })
 
-  it('空密钥既不签也不验：不会悄悄铸出一枚人人可铸的令牌', () => {
+  it('a blank secret neither signs nor verifies: it never mints a token anyone could mint', () => {
     expect(() => signConfirmation(payload, '')).toThrow('确认密钥为空')
     expect(() => signConfirmation(payload, '   ')).toThrow('确认密钥为空')
     expect(() => verifyConfirmation(signConfirmation(payload, SECRET), binding, '', 99)).toThrow('确认密钥为空')
   })
 
-  it('带空格的密钥签出的牌，用去掉空格的那把也能验过', () => {
+  it('a token signed with a padded secret verifies with the trimmed one', () => {
     const token = signConfirmation(payload, '  spaced-secret  ')
 
     expect(verifyConfirmation(token, binding, 'spaced-secret', 99).ok).toBe(true)
   })
 })
 
-describe('confirmationExpiry：铸牌时刻的 exp', () => {
+describe('confirmationExpiry: exp at the moment of minting', () => {
   // 令牌的有效期判据是 `nowMinutes < exp`（分钟级）。铸牌若按 `floor(now/60_000) + ttl`
   // 算，在分钟末尾铸出的牌只剩「当前分钟剩下的那点时间」，可能一出生就过期。
   const MINUTE = 60_000
 
-  it('分钟末尾铸牌不会一出生就过期：59.9 秒处铸的 1 分钟牌，10 毫秒后仍验得过', () => {
+  it('a token minted at the end of a minute is not born expired: a 1-minute token minted at 59.9s still verifies 10ms later', () => {
     const now = 10 * MINUTE + 59_900
     const exp = confirmationExpiry(now, 1)
     const token = signConfirmation({ ...payload, exp }, SECRET)
@@ -203,7 +203,7 @@ describe('confirmationExpiry：铸牌时刻的 exp', () => {
     expect(justAfter.ok).toBe(true)
   })
 
-  it('至少在 ttlMinutes 内有效：到期前 1 毫秒仍验得过，超出整整一分钟后必过期', () => {
+  it('valid for at least ttlMinutes: it verifies 1ms before expiry and is expired a full minute after', () => {
     for (const ttlMinutes of [1, 2, 3]) {
       for (const offset of [0, 1, 30_000, 59_999]) {
         const now = 7 * MINUTE + offset
@@ -219,7 +219,7 @@ describe('confirmationExpiry：铸牌时刻的 exp', () => {
     }
   })
 
-  it('不会白送超过一分钟：exp 最多比「now + ttl」所在的那一分钟大 1', () => {
+  it('never gives away more than a minute: exp exceeds the minute holding now + ttl by at most one', () => {
     for (const offset of [0, 1, 30_000, 59_999]) {
       const now = 3 * MINUTE + offset
       const exp = confirmationExpiry(now, 2)
@@ -230,24 +230,24 @@ describe('confirmationExpiry：铸牌时刻的 exp', () => {
   })
 })
 
-describe('confirmationArgsDigest：令牌绑定的参数摘要', () => {
+describe('confirmationArgsDigest: the argument digest a token binds to', () => {
   // 补评在 42,497 个样本、约 1 秒内撞出的这一对（审计指纹均为 7468d7ae）。
   const minted = { items: [{ alarmId: 'A001' }], handleResult: 'fixed', note: 'cwyo6jtyw4j' }
   const smuggled = { items: [{ alarmId: 'A001' }], handleResult: 'fixed', note: '4m3e13rs76m' }
 
-  it('键序不影响摘要，数组顺序影响摘要，undefined 值等同于不存在', () => {
+  it('key order does not change the digest, array order does, and an undefined value counts as absent', () => {
     expect(confirmationArgsDigest({ a: 1, b: { c: 2, d: [3, 4] } })).toBe(confirmationArgsDigest({ b: { d: [3, 4], c: 2 }, a: 1 }))
     expect(confirmationArgsDigest([1, 2])).not.toBe(confirmationArgsDigest([2, 1]))
     expect(confirmationArgsDigest({ a: undefined, b: 1 })).toBe(confirmationArgsDigest({ b: 1 }))
   })
 
-  it('H1 回归：审计指纹撞成同一字节的一对参数，确认摘要必须不同', () => {
+  it('H1 regression: two argument sets whose audit fingerprints collide must still digest differently', () => {
     // decision 44 的 H1：FNV-1a 32 位在模型可控入参上约 1 秒就能撞出一对。
     expect(hashInput(minted)).toBe(hashInput(smuggled))
     expect(confirmationArgsDigest(minted)).not.toBe(confirmationArgsDigest(smuggled))
   })
 
-  it('H1 回归：用 A 铸的牌不能拿去调用 B——即使两者的审计指纹相同', () => {
+  it('H1 regression: a token minted for A cannot authorize B even when both audit fingerprints match', () => {
     const digest = (args: unknown): ConfirmationBinding => ({
       runId: 'run-1',
       stepIndex: 3,
@@ -266,8 +266,8 @@ describe('confirmationArgsDigest：令牌绑定的参数摘要', () => {
   })
 })
 
-describe('verifyConfirmation：结构守卫必须真的拦住', () => {
-  it('长度上限：结构完全合法但超过 2048 字符的令牌仍按 MALFORMED 拒绝', () => {
+describe('verifyConfirmation: the structural guards must actually block', () => {
+  it('length limit: a structurally valid token over 2048 characters is still rejected as MALFORMED', () => {
     const longActor = 'u'.repeat(1500)
     const token = signConfirmation({ ...payload, actorId: longActor }, SECRET)
 
@@ -279,7 +279,7 @@ describe('verifyConfirmation：结构守卫必须真的拦住', () => {
     })
   })
 
-  it('载荷版本不是 1 时按 MALFORMED 拒绝（签名本身是对的）', () => {
+  it('a payload version other than 1 is rejected as MALFORMED even though the signature is valid', () => {
     const text = JSON.stringify({
       v: 2,
       runId: 'run-1',

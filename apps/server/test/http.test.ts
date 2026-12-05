@@ -163,7 +163,7 @@ afterEach(async () => {
 })
 
 describe('POST /runs', () => {
-  it('接受输入并返回 runId', async () => {
+  it('accepts input and returns a runId', async () => {
     const base = await startServer()
     const response = await fetch(`${base}/runs`, {
       method: 'POST',
@@ -177,7 +177,7 @@ describe('POST /runs', () => {
     expect(body.runId.length).toBeGreaterThan(0)
   })
 
-  it('缺少身份头返回 401', async () => {
+  it('a missing identity header returns 401', async () => {
     const base = await startServer()
     const response = await fetch(`${base}/runs`, {
       method: 'POST',
@@ -188,7 +188,7 @@ describe('POST /runs', () => {
     expect(response.status).toBe(401)
   })
 
-  it('缺少 Bearer 凭证返回 401', async () => {
+  it('a missing Bearer credential returns 401', async () => {
     const base = await startServer()
     const response = await fetch(`${base}/runs`, {
       method: 'POST',
@@ -199,7 +199,7 @@ describe('POST /runs', () => {
     expect(response.status).toBe(401)
   })
 
-  it('拒绝空输入', async () => {
+  it('rejects empty input', async () => {
     const base = await startServer()
     const response = await fetch(`${base}/runs`, {
       method: 'POST',
@@ -212,7 +212,7 @@ describe('POST /runs', () => {
 })
 
 describe('GET /runs', () => {
-  it('只返回当前用户的 run，并支持状态过滤', async () => {
+  it('returns only the caller runs and supports status filtering', async () => {
     const base = await startServer()
     const aliceRun = await createRun(base, alice)
     const bobRun = await createRun(base, bob)
@@ -232,7 +232,7 @@ describe('GET /runs', () => {
     expect(((await failed.json()) as { items: unknown[] }).items).toHaveLength(0)
   })
 
-  it('拒绝非法 status 与 limit', async () => {
+  it('rejects an illegal status and limit', async () => {
     const base = await startServer()
 
     expect((await fetch(`${base}/runs?status=Nope`, { headers: alice })).status).toBe(400)
@@ -241,7 +241,7 @@ describe('GET /runs', () => {
 })
 
 describe('GET /runs/:id', () => {
-  it('返回 owner 的 run 与工具调用摘要', async () => {
+  it('returns the owner run with its tool invocation summaries', async () => {
     const base = await startServer()
     const runId = await createRun(base, alice)
     await new Promise((resolve) => setTimeout(resolve, 20))
@@ -253,7 +253,7 @@ describe('GET /runs/:id', () => {
     expect(body.invocations).toEqual([])
   })
 
-  it('其他用户读取 run 返回 404', async () => {
+  it('another user reading the run gets 404', async () => {
     const base = await startServer()
     const runId = await createRun(base, alice)
 
@@ -263,7 +263,7 @@ describe('GET /runs/:id', () => {
 })
 
 describe('GET /runs/:id/events', () => {
-  it('补发已完成 run 的全部事件', async () => {
+  it('replays every event of a finished run', async () => {
     const base = await startServer()
     const runId = await createRun(base)
 
@@ -289,7 +289,7 @@ describe('GET /runs/:id/events', () => {
     expect(envelopes[1].payload).toEqual({ text: '你好' })
   })
 
-  it('Last-Event-ID 只补发之后的事件', async () => {
+  it('Last-Event-ID replays only the events after it', async () => {
     const base = await startServer()
     const runId = await createRun(base)
     await new Promise((resolve) => setTimeout(resolve, 20))
@@ -299,7 +299,7 @@ describe('GET /runs/:id/events', () => {
     expect(parseFrames(text).map((item) => item.type)).toEqual(['message.delta', 'run.end'])
   })
 
-  it('其他用户不能订阅该 run', async () => {
+  it('another user cannot subscribe to the run', async () => {
     const base = await startServer()
     const runId = await createRun(base, alice)
 
@@ -307,21 +307,21 @@ describe('GET /runs/:id/events', () => {
     expect(response.status).toBe(404)
   })
 
-  it('未知 run 返回 404', async () => {
+  it('an unknown run returns 404', async () => {
     const base = await startServer()
     const response = await fetch(`${base}/runs/not-exist/events`, { headers: alice })
     expect(response.status).toBe(404)
   })
 
-  it('缺少身份头返回 401', async () => {
+  it('a missing identity header returns 401', async () => {
     const base = await startServer()
     const response = await fetch(`${base}/runs/not-exist/events`)
     expect(response.status).toBe(401)
   })
 })
 
-describe('提交层幂等', () => {
-  it('相同 idempotency-key 返回同一个 runId', async () => {
+describe('submission-level idempotency', () => {
+  it('the same idempotency-key returns the same runId', async () => {
     const base = await startServer()
     const post = () =>
       fetch(`${base}/runs`, {
@@ -338,7 +338,7 @@ describe('提交层幂等', () => {
     expect(second.replayed).toBe(true)
   })
 
-  it('超长 idempotency-key 返回 400', async () => {
+  it('an over-long idempotency-key returns 400', async () => {
     const base = await startServer()
     const response = await fetch(`${base}/runs`, {
       method: 'POST',
@@ -374,7 +374,7 @@ describe('GET /runs/by-idempotency-key/:key', () => {
     return ((await response.json()) as { runId: string }).runId
   }
 
-  it('按提交键查回 runId 与状态', async () => {
+  it('looks up the runId and status by submission key', async () => {
     const store = new MemoryRunStore()
     const base = await startServerWithStore(store, emittingTask)
     const runId = await seed(base, 'probe-key')
@@ -385,7 +385,7 @@ describe('GET /runs/by-idempotency-key/:key', () => {
     await expect(response.json()).resolves.toEqual({ runId, status: 'Completed' })
   })
 
-  it('未命中返回 404 run_not_found', async () => {
+  it('a miss returns 404 run_not_found', async () => {
     const base = await startServerWithStore(new MemoryRunStore())
     const response = await fetch(`${base}/runs/by-idempotency-key/nothing-here`, { headers: alice })
 
@@ -393,7 +393,7 @@ describe('GET /runs/by-idempotency-key/:key', () => {
     await expect(response.json()).resolves.toEqual({ error: 'run_not_found' })
   })
 
-  it('别人的 run 一律当未命中：知道键也探不到', async () => {
+  it('another user run counts as a miss, so knowing the key reveals nothing', async () => {
     const base = await startServerWithStore(new MemoryRunStore())
     const runId = await seed(base, 'alice-only')
 
@@ -407,7 +407,7 @@ describe('GET /runs/by-idempotency-key/:key', () => {
     await expect(asBob.json()).resolves.toEqual({ error: 'run_not_found' })
   })
 
-  it('存储层若越过 owner 返回了别人的 run，端点自己也要挡住', async () => {
+  it('the endpoint blocks another user run even when the store returns it past the owner check', async () => {
     // 上面那条用例靠的是存储层的 `WHERE owner_id = ?`，所以它咬不住端点里的 owner 判据：
     // 把 `found.ownerId !== identity.actor.id` 删掉，那条用例仍然全绿（已实测）。
     // 这里让存储层故意越过 owner 返回 bob 的 run，检验端点自身的不变式。
@@ -424,7 +424,7 @@ describe('GET /runs/by-idempotency-key/:key', () => {
     await expect(response.json()).resolves.toEqual({ error: 'run_not_found' })
   })
 
-  it('只读：查一次不改状态、不写事件', async () => {
+  it('read-only: a lookup changes no status and writes no event', async () => {
     const store = new MemoryRunStore()
     const base = await startServerWithStore(store, emittingTask)
     const runId = await seed(base, 'read-only-key')
@@ -441,7 +441,7 @@ describe('GET /runs/by-idempotency-key/:key', () => {
     expect((await store.toolInvocations(runId)).length).toBe(invocationsBefore)
   })
 
-  it('键里有需要转义的字符时，按原样查得回', async () => {
+  it('a key containing characters that need escaping is looked up verbatim', async () => {
     const base = await startServerWithStore(new MemoryRunStore())
     const runId = await seed(base, 'a/b c')
 
@@ -452,8 +452,8 @@ describe('GET /runs/by-idempotency-key/:key', () => {
   })
 })
 
-describe('事件历史与审计查询', () => {
-  it('事件历史支持增量分页', async () => {
+describe('event history and audit queries', () => {
+  it('event history supports incremental paging', async () => {
     const base = await startServer()
     const runId = await createRun(base)
     await waitForEvents(base, runId, 3)
@@ -478,7 +478,7 @@ describe('事件历史与审计查询', () => {
     expect(first.status).toBe('Completed')
   })
 
-  it('活跃 run 的历史不落后于已发出的 SSE 事件，且给出权威 status', async () => {
+  it('a live run history does not lag the SSE events already sent and reports the authoritative status', async () => {
     class BlockedWriteStore extends MemoryRunStore {
       #release: (() => void) | undefined
       readonly gate = new Promise<void>((resolve) => {
@@ -543,7 +543,7 @@ describe('事件历史与审计查询', () => {
     }
   })
 
-  it('不在本进程的 run 由库供给历史，形状与内存路径一致', async () => {
+  it('a run outside this process is served from the store with the same shape as the in-memory path', async () => {
     const store = new MemoryRunStore()
     await store.create({
       id: 'run-1',
@@ -584,7 +584,7 @@ describe('事件历史与审计查询', () => {
     expect(page.status).toBe('Completed')
   })
 
-  it('审计查询按工具与结果过滤并返回总数', async () => {
+  it('audit queries filter by tool and result and return the total', async () => {
     const base = await startServer()
     const runId = await createRun(base)
     await waitForEvents(base, runId, 3)
@@ -603,7 +603,7 @@ describe('事件历史与审计查询', () => {
     expect(denied.status).toBe(404)
   })
 
-  it('审计分页的 total 与 items 同快照：两次查询的实现会被并发插入撕开', async () => {
+  it('audit paging returns total and items from one snapshot, since two queries would be torn by concurrent inserts', async () => {
     class InterleavingStore extends MemoryRunStore {
       /** 模拟「查 items 与查 count 之间别人插了一条」——只有在分两次查时才会被触发。 */
       override async countInvocations(runId: string, filter: Parameters<MemoryRunStore['countInvocations']>[1]): Promise<number> {
@@ -658,7 +658,7 @@ describe('事件历史与审计查询', () => {
 })
 
 describe('createHttpServer logger', () => {
-  it('接受 pino 实例作为 logger', async () => {
+  it('accepts a pino instance as the logger', async () => {
     const hub = new RunHub({ store: new MemoryRunStore() })
     const app = createHttpServer({
       hub,
@@ -672,8 +672,8 @@ describe('createHttpServer logger', () => {
   })
 })
 
-describe('取消 run', () => {
-  it('本人返回 202 并落到 Cancelled，他人返回 404', async () => {
+describe('cancelling a run', () => {
+  it('the owner gets 202 and the run settles as Cancelled while another user gets 404', async () => {
     const hub = new RunHub({ store: new MemoryRunStore() })
     const app = createHttpServer({
       hub,
@@ -709,7 +709,7 @@ describe('取消 run', () => {
   })
 })
 
-describe('归档后的读取语义', () => {
+describe('read semantics after archiving', () => {
   async function seedArchivedRun(): Promise<string> {
     const store = new MemoryRunStore()
     await store.create({
@@ -746,7 +746,7 @@ describe('归档后的读取语义', () => {
     return startServerWithStore(store)
   }
 
-  it('列表默认不返回归档 run，includeArchived=true 才返回', async () => {
+  it('the list hides archived runs unless includeArchived=true', async () => {
     const base = await seedArchivedRun()
 
     const hidden = (await (await fetch(`${base}/runs?limit=10`, { headers: alice })).json()) as { items: Array<{ id: string }> }
@@ -760,7 +760,7 @@ describe('归档后的读取语义', () => {
     expect((await fetch(`${base}/runs?includeArchived=maybe`, { headers: alice })).status).toBe(400)
   })
 
-  it('详情仍 200 并标记 archived，事件端点 404 run_archived，审计仍可读', async () => {
+  it('the detail stays 200 and reports archived, the event endpoints return 404 run_archived, and the audit stays readable', async () => {
     const base = await seedArchivedRun()
 
     const detail = await fetch(`${base}/runs/run-old`, { headers: alice })
@@ -791,8 +791,8 @@ describe('归档后的读取语义', () => {
   })
 })
 
-describe('权限头必需', () => {
-  it('缺少权限头返回 401 missing_permissions，不当成零权限', async () => {
+describe('the permissions header is required', () => {
+  it('a missing permissions header returns 401 missing_permissions instead of zero permissions', async () => {
     const base = await startServer()
     const response = await fetch(`${base}/runs`, {
       method: 'POST',
@@ -805,8 +805,8 @@ describe('权限头必需', () => {
   })
 })
 
-describe('审计载荷的读取容错', () => {
-  it('库里是坏 JSON 时 /runs/:id 与 /runs/:runId/invocations 仍 200', async () => {
+describe('tolerant reads of audit payloads', () => {
+  it('malformed JSON in the store still leaves /runs/:id and /runs/:runId/invocations at 200', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'lodestar-http-'))
     tempDirs.push(dir)
     const store = new SqliteRunStore(join(dir, 'runs.db'))
@@ -864,8 +864,8 @@ describe('审计载荷的读取容错', () => {
     }
   })
 })
-describe('端口探针的失败诊断', () => {
-  it('端口一直被占用时，报错逐条列出每次尝试的端口与原因', async () => {
+describe('failure diagnostics of the port probe', () => {
+  it('when the port stays busy the error lists every attempted port with its reason', async () => {
     const error = await listenFetchable(alwaysBusyApp('EADDRINUSE')).catch((caught: unknown) => caught)
 
     expect(error).toBeInstanceOf(Error)
@@ -876,7 +876,7 @@ describe('端口探针的失败诊断', () => {
     expect(message).toMatch(/#\d+ \d+ /)
   })
 
-  it('非端口占用的监听错误立刻抛出，并保留原始错误为 cause', async () => {
+  it('a listen error unrelated to the port is thrown at once with the original error as its cause', async () => {
     const error = await listenFetchable(alwaysBusyApp('EACCES')).catch((caught: unknown) => caught)
 
     expect(error).toBeInstanceOf(Error)

@@ -69,8 +69,8 @@ beforeEach(() => {
   calls = []
 })
 
-describe('runTool 路径占位', () => {
-  it('占位按入参填好并做 URL 编码后再出站', async () => {
+describe('runTool path placeholders', () => {
+  it('placeholders are filled from the input and URL-encoded before the request goes out', async () => {
     const result = await runTool(buildContext(new MemoryAuditSink()), { tool: 'device.get', args: { deviceId: 'a/b' } })
 
     expect(result.ok).toBe(true)
@@ -78,14 +78,14 @@ describe('runTool 路径占位', () => {
     expect(calls[0].path).toBe('/api/device/a%2Fb')
   })
 
-  it('占位值可以来自 ctx 表达式', async () => {
+  it('a placeholder value can come from a ctx expression', async () => {
     const result = await runTool(buildContext(new MemoryAuditSink()), { tool: 'device.mine', args: {} })
 
     expect(result.ok).toBe(true)
     expect(calls[0].path).toBe('/api/user/u1/devices')
   })
 
-  it('占位缺值时失败且一次出站都不发', async () => {
+  it('a missing placeholder value fails without sending a single request', async () => {
     const audit = new MemoryAuditSink()
     const result = await runTool(buildContext(audit), { tool: 'device.get', args: {} })
 
@@ -103,7 +103,7 @@ describe('runTool 路径占位', () => {
     expect(event.httpStatus).toBeUndefined()
   })
 
-  it('占位值是空串时同样失败，不会拼出 /api/device/', async () => {
+  it('an empty placeholder value fails too and never produces /api/device/', async () => {
     const result = await runTool(buildContext(new MemoryAuditSink()), { tool: 'device.get', args: { deviceId: '' } })
 
     expect(result).toMatchObject({ ok: false, code: 'INVALID_ARGUMENT', reason: 'PATH_PARAM_MISSING', details: { missing: 'deviceId' } })
@@ -122,7 +122,7 @@ describe('runTool 路径占位', () => {
    * WHATWG 只对**完整**点段做归一，所以这两组逃不出去，也就不该被拒——按「值里含 `..` 就拒」会把
    * `a..b` 这类合法设备号一起误拒。
    */
-  it('占位值不允许改变出站路径的形状：编码进同一段的值照常出站，再解析也与声明同形', async () => {
+  it('a placeholder may not reshape the outbound path: an encoded value stays in one segment and parses back to the declared shape', async () => {
     for (const value of ['%2E%2E', 'a/../b']) {
       const result = await runTool(buildContext(new MemoryAuditSink()), { tool: 'device.get', args: { deviceId: value } })
 
@@ -178,8 +178,8 @@ function buildVerifyContext(audit: MemoryAuditSink): RuntimeContext {
   }
 }
 
-describe('核验侧的路径占位缺值', () => {
-  it('记成 PRECONDITION_FAILED / VERIFY_PATH_PARAM_MISSING，而不是可重试的参数错误', async () => {
+describe('a missing path placeholder on the verify side', () => {
+  it('reported as PRECONDITION_FAILED / VERIFY_PATH_PARAM_MISSING rather than a retryable argument error', async () => {
     const audit = new MemoryAuditSink()
     const result = await runTool(buildVerifyContext(audit), { tool: 'device.close', args: { deviceId: 'D001' } })
 

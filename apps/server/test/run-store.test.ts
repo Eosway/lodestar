@@ -13,7 +13,7 @@ const run = {
 }
 
 describe('MemoryRunStore', () => {
-  it('创建、读取并按 owner/status 过滤', async () => {
+  it('creates, reads, and filters by owner/status', async () => {
     const store = new MemoryRunStore()
     await store.create(run)
     await store.create({ ...run, id: 'run-2', ownerId: 'u2', status: 'Running' })
@@ -23,7 +23,7 @@ describe('MemoryRunStore', () => {
     expect((await store.list({ status: 'Running' })).map((item) => item.id)).toEqual(['run-2'])
   })
 
-  it('更新状态并保留 patch 字段', async () => {
+  it('updates the status and keeps patch fields', async () => {
     const store = new MemoryRunStore()
     await store.create(run)
 
@@ -35,7 +35,7 @@ describe('MemoryRunStore', () => {
     expect(next?.startedAt).toBe('2026-11-30T00:00:01.000Z')
   })
 
-  it('事件按 seq 过滤且拒绝重复 seq', async () => {
+  it('filters events by seq and rejects a duplicate seq', async () => {
     const store = new MemoryRunStore()
     await store.create(run)
     await store.appendEvent({ runId: 'run-1', seq: 1, type: 'run.start', at: run.createdAt, payload: {} })
@@ -45,7 +45,7 @@ describe('MemoryRunStore', () => {
     await expect(store.appendEvent({ runId: 'run-1', seq: 2, type: 'run.end', at: run.createdAt, payload: {} })).rejects.toThrow('事件 seq 重复')
   })
 
-  it('保存工具调用记录', async () => {
+  it('persists tool invocation records', async () => {
     const store = new MemoryRunStore()
     await store.create(run)
     await store.appendToolInvocation({
@@ -62,7 +62,7 @@ describe('MemoryRunStore', () => {
     expect(await store.toolInvocations('run-1')).toHaveLength(1)
   })
 
-  it('终态只写一次，第二次 finalize 不生效', async () => {
+  it('a terminal state is written once and a second finalize has no effect', async () => {
     const store = new MemoryRunStore()
     await store.create(run)
 

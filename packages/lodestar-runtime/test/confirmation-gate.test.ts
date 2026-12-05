@@ -121,8 +121,8 @@ function hangingContext(template: ToolManifest, signal: AbortSignal, seen: Confi
 
 const call = { tool: 'alarm.close', args: ARGS, idempotencyKey: 'idem-1' }
 
-describe('确认闸门：无令牌时把等待交给 gate', () => {
-  it('没有 gate 时保持旧行为：直接 CONFIRMATION_REQUIRED', async () => {
+describe('confirmation gate: hand the wait to the gate when there is no token', () => {
+  it('without a gate the old behavior holds: CONFIRMATION_REQUIRED', async () => {
     requests = []
     const ctx = { ...buildContext({ kind: 'expired' }), confirmation: undefined }
     const result = await runTool(ctx, call)
@@ -135,7 +135,7 @@ describe('确认闸门：无令牌时把等待交给 gate', () => {
     expect(requests).toHaveLength(0)
   })
 
-  it('gate 带回有效令牌时照常执行，并且递过去的要素完整', async () => {
+  it('executes normally when the gate returns a valid token, having passed every element it needs', async () => {
     requests = []
     const recorded: GateCall[] = []
     const result = await runTool(buildContext({ kind: 'token', token: validToken() }, recorded), call)
@@ -157,7 +157,7 @@ describe('确认闸门：无令牌时把等待交给 gate', () => {
     expect(recorded[0].input.expiresAt).toBe(new Date(1000 + 120_000).toISOString())
   })
 
-  it('gate 带回的令牌验不过时仍然是 CONFIRMATION_INVALID', async () => {
+  it('a token from the gate that fails verification is still CONFIRMATION_INVALID', async () => {
     requests = []
     const result = await runTool(buildContext({ kind: 'token', token: 'forged.token' }), call)
 
@@ -169,7 +169,7 @@ describe('确认闸门：无令牌时把等待交给 gate', () => {
     expect(requests).toHaveLength(0)
   })
 
-  it('gate 带回为别人签的令牌时也是 CONFIRMATION_INVALID', async () => {
+  it('a token the gate returns for someone else is CONFIRMATION_INVALID too', async () => {
     requests = []
     const token = signConfirmation(
       { runId: 'task-1', stepIndex: 0, toolName: 'alarm.close', argsHash: confirmationArgsDigest(ARGS), actorId: 'u2', exp: 60 },
@@ -182,7 +182,7 @@ describe('确认闸门：无令牌时把等待交给 gate', () => {
     expect(requests).toHaveLength(0)
   })
 
-  it('人「提意见」：该次调用以 CONFIRMATION_REJECTED 失败，意见进 details', async () => {
+  it('a comment decision fails the call with CONFIRMATION_REJECTED and puts the comment in details', async () => {
     requests = []
     const result = await runTool(buildContext({ kind: 'rejected', comment: '只关 A001 不行，要同时派单' }), call)
 
@@ -195,7 +195,7 @@ describe('确认闸门：无令牌时把等待交给 gate', () => {
     expect(requests).toHaveLength(0)
   })
 
-  it('提意见但没写内容时不额外塞空 comment', async () => {
+  it('a comment decision without text does not add an empty comment', async () => {
     requests = []
     const result = await runTool(buildContext({ kind: 'rejected', comment: '' }), call)
 
@@ -203,7 +203,7 @@ describe('确认闸门：无令牌时把等待交给 gate', () => {
     if (!result.ok) expect(result.details).toEqual({ tool: 'alarm.close' })
   })
 
-  it('人取消：该次调用以 CONFIRMATION_CANCELLED 失败', async () => {
+  it('a cancel decision fails the call with CONFIRMATION_CANCELLED', async () => {
     requests = []
     const result = await runTool(buildContext({ kind: 'cancelled' }), call)
 
@@ -215,7 +215,7 @@ describe('确认闸门：无令牌时把等待交给 gate', () => {
     expect(requests).toHaveLength(0)
   })
 
-  it('等超时：CONFIRMATION_EXPIRED，且与令牌过期用不同的 reason', async () => {
+  it('waiting out the clock yields CONFIRMATION_EXPIRED with a reason distinct from an expired token', async () => {
     requests = []
     const result = await runTool(buildContext({ kind: 'expired' }), call)
 
@@ -227,7 +227,7 @@ describe('确认闸门：无令牌时把等待交给 gate', () => {
     expect(requests).toHaveLength(0)
   })
 
-  it('gate 自己抛错：按 INTERNAL 失败，且只回固定短码，内部串不进结果与审计', async () => {
+  it('a gate that throws fails as INTERNAL with a fixed short code, and the internal message reaches neither the result nor the audit', async () => {
     requests = []
     const audit = new MemoryAuditSink()
     const result = await runTool(buildContext(new Error('SQLITE_BUSY: /var/data/lodestar.db is locked'), [], audit), call)
@@ -244,7 +244,7 @@ describe('确认闸门：无令牌时把等待交给 gate', () => {
     expect(requests).toHaveLength(0)
   })
 
-  it('gate 不理 signal 也能被取消：abort 之后 runTool 不再挂住', async () => {
+  it('cancel works even when the gate ignores the signal: after abort runTool no longer hangs', async () => {
     requests = []
     const controller = new AbortController()
     const seen: ConfirmationRequest[] = []
@@ -267,7 +267,7 @@ describe('确认闸门：无令牌时把等待交给 gate', () => {
     expect(requests).toHaveLength(0)
   })
 
-  it('gate 永不答复时，到 expiresAt 按 expired 收口（不会永久挂住）', async () => {
+  it('a gate that never answers settles as expired at expiresAt instead of hanging forever', async () => {
     requests = []
     const seen: ConfirmationRequest[] = []
     // 资产不写 ttlSeconds 时走运行期默认 120 秒；这里给一个极短值，让用例不必真等两分钟。
@@ -283,7 +283,7 @@ describe('确认闸门：无令牌时把等待交给 gate', () => {
     expect(requests).toHaveLength(0)
   })
 
-  it('调用方自己带了令牌时不打扰 gate', async () => {
+  it('a caller that already holds a token does not bother the gate', async () => {
     requests = []
     const recorded: GateCall[] = []
     const result = await runTool(buildContext({ kind: 'cancelled' }, recorded), { ...call, confirmationToken: validToken() })
@@ -293,7 +293,7 @@ describe('确认闸门：无令牌时把等待交给 gate', () => {
     expect(requests).toHaveLength(1)
   })
 
-  it('manifest 没写 ttlSeconds 时，expiresAt 按运行期默认 120 秒算', async () => {
+  it('without ttlSeconds in the manifest, expiresAt uses the runtime default of 120 seconds', async () => {
     // 「没写 ttlSeconds 时按 120 秒」过去只靠注释活着：把常量改成 60 秒，原来的用例全绿。
     // 用固定时钟把这条钉死：expiresAt 必须恰好是 now + 120 秒，不多不少。
     requests = []

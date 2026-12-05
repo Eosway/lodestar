@@ -7,7 +7,7 @@ import { checkPiSurface } from '../../fixtures/pi-surface/ledger.js'
 const packageRoot = fileURLToPath(new URL('../..', import.meta.url))
 
 describe('pi third-party dependency contract', () => {
-  it('ledger、源码边界与已安装依赖一致', async () => {
+  it('the ledger, source boundaries, and installed dependency agree', async () => {
     const result = await checkPiSurface({ packageRoot })
 
     expect(result.problems, result.problems.join('\n')).toEqual([])

@@ -46,8 +46,8 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
-describe('createModelService：尾斜杠归一（断言落点是实际请求 URL）', () => {
-  it('baseUrl 带不带结尾斜杠，打到上游的 URL 完全相同，且路径里没有 //', async () => {
+describe('createModelService: trailing slash normalization, asserted on the actual request URL', () => {
+  it('with or without a trailing slash the upstream URL is identical and the path contains no double slash', async () => {
     const withSlash = captureFetch()
     const first = createModelService({ ...baseConfig, baseUrl: 'https://model.test/v1/' })
     await drain(first.streamFn(first.model, context, {}))
@@ -66,7 +66,7 @@ describe('createModelService：尾斜杠归一（断言落点是实际请求 URL
     expect(withSlash.requests[0]?.url).not.toContain('/v1//')
   })
 
-  it('多个结尾斜杠也归一：`https://model.test/v1///` 与单斜杠同址', async () => {
+  it('several trailing slashes normalize too: https://model.test/v1/// resolves to the same URL as one', async () => {
     const many = captureFetch()
     const service = createModelService({ ...baseConfig, baseUrl: 'https://model.test/v1///' })
     await drain(service.streamFn(service.model, context, {}))
@@ -75,8 +75,8 @@ describe('createModelService：尾斜杠归一（断言落点是实际请求 URL
   })
 })
 
-describe('createModelService：四类默认值', () => {
-  it('contextWindow 缺省 128000、maxTokens 缺省 8192、reasoning 缺省 false、cost 全 0', () => {
+describe('createModelService: four default values', () => {
+  it('contextWindow defaults to 128000, maxTokens to 8192, reasoning to false, and cost to all zeros', () => {
     const { model } = createModelService(baseConfig)
 
     expect(model.contextWindow).toBe(128000)
@@ -85,7 +85,7 @@ describe('createModelService：四类默认值', () => {
     expect(model.cost).toEqual({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 })
   })
 
-  it('显式配置不被默认值覆盖（默认值是兜底，不是常量）', () => {
+  it('explicit settings are not overridden: defaults are a fallback, not constants', () => {
     const { model } = createModelService({
       ...baseConfig,
       contextWindow: 32_000,
@@ -101,8 +101,8 @@ describe('createModelService：四类默认值', () => {
   })
 })
 
-describe('createModelService：streamFn 可调用', () => {
-  it('拿到 streamFn 调一次不抛，返回可迭代的流，并且真的发出了请求', async () => {
+describe('createModelService: streamFn is callable', () => {
+  it('one call to streamFn does not throw, returns an iterable stream, and really issues the request', async () => {
     const { requests } = captureFetch()
     const { model, streamFn } = createModelService(baseConfig)
 

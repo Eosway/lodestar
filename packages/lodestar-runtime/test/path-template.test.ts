@@ -3,20 +3,20 @@ import { describe, expect, it } from 'vitest'
 import { fillPath, PathParamMissError, placeholdersOf } from '../src/index.js'
 
 describe('placeholdersOf', () => {
-  it('按出现顺序返回占位名', () => {
+  it('returns placeholder names in order of appearance', () => {
     expect(placeholdersOf('/api/device/{deviceId}')).toEqual(['deviceId'])
     expect(placeholdersOf('/api/{kind}/{id}/detail/{zone}')).toEqual(['kind', 'id', 'zone'])
   })
 
-  it('重复占位只算一次', () => {
+  it('a repeated placeholder counts once', () => {
     expect(placeholdersOf('/api/{id}/history/{id}')).toEqual(['id'])
   })
 
-  it('没有占位时返回空数组', () => {
+  it('returns an empty array when there is no placeholder', () => {
     expect(placeholdersOf('/api/alert/data/list')).toEqual([])
   })
 
-  it('忽略不合法的写法', () => {
+  it('ignores malformed placeholders', () => {
     expect(placeholdersOf('/api/{}')).toEqual([])
     expect(placeholdersOf('/api/{1}')).toEqual([])
     expect(placeholdersOf('/api/{a-b}')).toEqual([])
@@ -25,21 +25,21 @@ describe('placeholdersOf', () => {
 })
 
 describe('fillPath', () => {
-  it('逐占位替换，并对值做 URL 编码', () => {
+  it('replaces each placeholder and URL-encodes the value', () => {
     expect(fillPath('/api/device/{deviceId}', { deviceId: 'a/b' })).toBe('/api/device/a%2Fb')
     expect(fillPath('/api/{zone}/{id}', { zone: '水厂', id: 'A001' })).toBe(`/api/${encodeURIComponent('水厂')}/A001`)
   })
 
-  it('数字与 boolean 都允许', () => {
+  it('accepts both numbers and booleans', () => {
     expect(fillPath('/api/{page}/{flag}', { page: 3, flag: true })).toBe('/api/3/true')
     expect(fillPath('/api/{flag}', { flag: false })).toBe('/api/false')
   })
 
-  it('多给的键不影响拼接', () => {
+  it('extra keys do not affect the result', () => {
     expect(fillPath('/api/{id}', { id: 'A001', other: 'x' })).toBe('/api/A001')
   })
 
-  it('没有占位时原样返回', () => {
+  it('returns the path unchanged when there is no placeholder', () => {
     expect(fillPath('/api/alert/data/list', {})).toBe('/api/alert/data/list')
   })
 
@@ -63,7 +63,7 @@ describe('fillPath', () => {
     }
   })
 
-  it('缺键等同于缺值', () => {
+  it('a missing key counts as a missing value', () => {
     expect(() => fillPath('/api/{a}/{b}', { a: 'A001' })).toThrow(PathParamMissError)
   })
 })

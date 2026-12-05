@@ -25,15 +25,15 @@ function enumAt(root: unknown, ...path: string[]): unknown[] {
   return node
 }
 
-describe('schema 文件结构', () => {
-  it('三份 schema 均声明 draft 2020-12', () => {
+describe('schema file structure', () => {
+  it('all three schemas declare draft 2020-12', () => {
     for (const schema of [toolSchema, bindingSchema, packSchema]) {
       expect(schema.$schema).toBe('https://json-schema.org/draft/2020-12/schema')
     }
   })
 })
 
-describe('schema 枚举与 TS 常量一致', () => {
+describe('schema enums match the TS constants', () => {
   it('tool.kind', () => {
     expect(enumAt(toolSchema, 'properties', 'kind', 'enum')).toEqual([...spec.TOOL_KINDS])
   })
@@ -54,14 +54,14 @@ describe('schema 枚举与 TS 常量一致', () => {
     expect(enumAt(toolSchema, 'properties', 'reversibility', 'enum')).toEqual([...spec.REVERSIBILITIES])
   })
 
-  it('tool.confirmation 只剩 required / ttlSeconds / summaryTemplate', () => {
+  it('tool.confirmation keeps only required / ttlSeconds / summaryTemplate', () => {
     // 决策 35：只有一档策略时枚举没有信息量；审批链字段（dual / secondApprovalAbove）不在本契约内。
     const def = (toolSchema as { $defs: Record<string, { properties: Record<string, unknown>; required?: string[] }> }).$defs.confirmation
     expect(Object.keys(def.properties)).toEqual(['$schema', 'required', 'ttlSeconds', 'summaryTemplate'])
     expect(def.required).toEqual(['required'])
   })
 
-  it('tool.confirmation 拒绝已删除的审批链字段', () => {
+  it('tool.confirmation rejects the removed approval-chain fields', () => {
     const validate = ajv.compile(toolSchema)
     // `additionalProperties: false` 是这里的实际防线：外部 capset 若还写着 strategy，装载会被拒。
     expect(validate({ ...baseTool, confirmation: { required: true, strategy: 'single' } })).toBe(false)
@@ -76,7 +76,7 @@ describe('schema 枚举与 TS 常量一致', () => {
     expect(enumAt(bindingSchema, 'properties', 'request', 'properties', 'method', 'enum')).toEqual([...spec.HTTP_METHODS])
   })
 
-  it('tool.retry.retryableCodes 与 ERROR_CODES 完全一致', () => {
+  it('tool.retry.retryableCodes matches ERROR_CODES exactly', () => {
     // 手写枚举无法引用 TS 常量，所以用这条用例钉死：加码漏改 schema 时这里红。
     expect(enumAt(toolSchema, '$defs', 'retry', 'properties', 'retryableCodes', 'items', 'enum')).toEqual([...spec.ERROR_CODES])
   })
@@ -112,16 +112,16 @@ const baseTool = {
   audit: { logInput: false },
 }
 
-describe('tool schema 条件规则', () => {
+describe('tool schema conditional rules', () => {
   const validate = ajv.compile(toolSchema)
 
   const withBase = (patch: Record<string, unknown>) => ({ ...baseTool, ...patch })
 
-  it('合法只读工具通过', () => {
+  it('a valid read-only tool passes', () => {
     expect(validate(baseTool)).toBe(true)
   })
 
-  it('只读工具也必须表态 logInput：缺字段被拒，false 合法，且审计没有 level 字段', () => {
+  it('read tools must still declare logInput: a missing field is rejected, false is legal, and audit has no level field', () => {
     // 决策 45：闸门校验「有没有表态」，不校验「表态成什么」——`false` 是有人选的「不记」。
     expect(validate(withBase({ audit: { logInput: false } }))).toBe(true)
     expect(validate(withBase({ audit: { logInput: true } }))).toBe(true)
@@ -134,7 +134,7 @@ describe('tool schema 条件规则', () => {
     expect(auditDef.required).toBeUndefined()
   })
 
-  it('写类形态必须显式全量审计：缺字段或写成非 true 都被拒', () => {
+  it('write kinds must opt into full audit: a missing field or any non-true value is rejected', () => {
     const writeBase = {
       kind: 'business.command',
       granularity: 'C2',
@@ -153,18 +153,18 @@ describe('tool schema 条件规则', () => {
     expect(validate(withBase({ ...writeBase, audit: { logInput: false, logOutput: true } }))).toBe(false)
   })
 
-  it('工具契约不再声明 resourceScope', () => {
+  it('the tool contract no longer declares resourceScope', () => {
     // 决策 34：range 的本地判定已删除，剩一个零约束零读者的字段就是下一个 audit.level。
     const properties = (toolSchema as { properties: Record<string, unknown> }).properties
     expect(properties).not.toHaveProperty('resourceScope')
     expect(validate(withBase({ resourceScope: { from: 'input.deviceId' } }))).toBe(false)
   })
 
-  it('写类形态不得搭配 C1', () => {
+  it('write kinds cannot use C1 granularity', () => {
     expect(validate(withBase({ kind: 'business.command' }))).toBe(false)
   })
 
-  it('写类形态必须声明幂等与全量审计', () => {
+  it('write kinds must declare idempotency and full audit', () => {
     const valid = withBase({
       kind: 'business.command',
       granularity: 'C2',
@@ -180,7 +180,7 @@ describe('tool schema 条件规则', () => {
     expect(validate(withoutIdempotency)).toBe(false)
   })
 
-  it('写类工具必须 idempotency.required=true', () => {
+  it('write tools must set idempotency.required=true', () => {
     const valid = withBase({
       kind: 'business.command',
       granularity: 'C2',
@@ -193,14 +193,14 @@ describe('tool schema 条件规则', () => {
     expect(validate({ ...valid, idempotency: { required: false } })).toBe(false)
   })
 
-  it('retryableCodes 只接受 ERROR_CODES 里的码', () => {
+  it('retryableCodes only accepts codes from ERROR_CODES', () => {
     expect(validate(withBase({ retry: { maxAttempts: 2, retryableCodes: ['RATE_LIMITED', 'CONFLICT'] } }))).toBe(true)
     // 拼错的码名在装载期就被拒，不留到运行期静默不生效
     expect(validate(withBase({ retry: { maxAttempts: 2, retryableCodes: ['RATE_LIMIT'] } }))).toBe(false)
     expect(validate(withBase({ retry: { maxAttempts: 2, retryableCodes: [503] } }))).toBe(false)
   })
 
-  it('R2 起必须要求确认', () => {
+  it('R2 and above must require confirmation', () => {
     expect(
       validate(
         withBase({
@@ -214,17 +214,17 @@ describe('tool schema 条件规则', () => {
     ).toBe(false)
   })
 
-  it('knowledge.retrieve 必须声明 evidencePolicy', () => {
+  it('knowledge.retrieve must declare evidencePolicy', () => {
     expect(validate(withBase({ kind: 'knowledge.retrieve', granularity: 'C2' }))).toBe(false)
     expect(validate(withBase({ kind: 'knowledge.retrieve', granularity: 'C2', evidencePolicy: { required: true } }))).toBe(true)
   })
 
-  it('ui.navigate 必须在前端执行且为 R0', () => {
+  it('ui.navigate must run on the frontend plane as R0', () => {
     expect(validate(withBase({ kind: 'ui.navigate', executionPlane: 'backend' }))).toBe(false)
     expect(validate(withBase({ kind: 'ui.navigate', executionPlane: 'frontend' }))).toBe(true)
   })
 
-  it('device.command 必须走设备网关且不可逆', () => {
+  it('device.command must go through the device gateway and be irreversible', () => {
     const base = {
       kind: 'device.command',
       granularity: 'C2',
@@ -243,15 +243,15 @@ describe('tool schema 条件规则', () => {
 describe('binding schema', () => {
   const validate = ajv.compile(bindingSchema)
 
-  it('最小绑定通过', () => {
+  it('a minimal binding passes', () => {
     expect(validate({ tool: 'alarm.query', request: { type: 'http', method: 'GET', path: '/api/alert/data/list' } })).toBe(true)
   })
 
-  it('缺少 path 的绑定被拒', () => {
+  it('a binding without a path is rejected', () => {
     expect(validate({ tool: 'alarm.query', request: { type: 'http', method: 'GET' } })).toBe(false)
   })
 
-  it('相对路径被拒', () => {
+  it('a relative path is rejected', () => {
     expect(validate({ tool: 'alarm.query', request: { type: 'http', method: 'GET', path: 'api/list' } })).toBe(false)
   })
 })
@@ -275,49 +275,49 @@ describe('capset schema', () => {
     ...patch,
   })
 
-  it('最小资产清单通过', () => {
+  it('a minimal asset manifest passes', () => {
     expect(validate(asset())).toBe(true)
   })
 
-  it('端点可以声明 dataScope，不声明也仍然通过', () => {
+  it('a source may declare dataScope, and still passes without one', () => {
     expect(validate(asset({ sources: { list: { method: 'GET', path: '/api/list', dataScope: 'actor' } } }))).toBe(true)
     expect(validate(asset({ sources: { list: { method: 'GET', path: '/api/list', dataScope: 'global' } } }))).toBe(true)
     expect(validate(asset({ sources: { list: { method: 'GET', path: '/api/list' } } }))).toBe(true)
   })
 
-  it('端点 dataScope 只接受 actor 与 global', () => {
+  it('source dataScope only accepts actor and global', () => {
     expect(validate(asset({ sources: { list: { method: 'GET', path: '/api/list', dataScope: 'tenant' } } }))).toBe(false)
   })
 
-  it('资产清单缺少 capabilities 被拒', () => {
+  it('an asset manifest without capabilities is rejected', () => {
     expect(validate({ name: 'water-alarm', version: '1.0.0', requiresKernel: '>=0.0.0' })).toBe(false)
   })
 
-  it('装配清单只列成员时通过', () => {
+  it('an index manifest that only lists members passes', () => {
     expect(validate(index())).toBe(true)
     expect(validate(index({ members: [{ dir: 'alarm' }, { dir: 'pump', optional: true }] }))).toBe(true)
   })
 
-  it('装配清单不能同时声明 capabilities 或 sources', () => {
+  it('an index manifest cannot also declare capabilities or sources', () => {
     expect(validate(index({ capabilities: { supported: [] } }))).toBe(false)
     expect(validate(index({ sources: { list: { method: 'GET', path: '/api/list' } } }))).toBe(false)
   })
 
-  it('资产清单不能声明 members', () => {
+  it('an asset manifest cannot declare members', () => {
     expect(validate(asset({ members: [{ dir: 'alarm' }] }))).toBe(false)
   })
 
-  it('装配清单至少需要一个成员', () => {
+  it('an index manifest needs at least one member', () => {
     expect(validate(index({ members: [] }))).toBe(false)
   })
 
-  it('成员目录必须是安全的小写目录名', () => {
+  it('a member dir must be a safe lowercase directory name', () => {
     expect(validate(index({ members: [{ dir: '../alarm' }] }))).toBe(false)
     expect(validate(index({ members: [{ dir: 'a/b' }] }))).toBe(false)
     expect(validate(index({ members: [{ dir: 'Alarm' }] }))).toBe(false)
   })
 
-  it('装配清单禁止未知字段', () => {
+  it('an index manifest rejects unknown fields', () => {
     expect(validate(index({ tools: [] }))).toBe(false)
   })
 })

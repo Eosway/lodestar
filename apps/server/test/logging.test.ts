@@ -128,8 +128,8 @@ function nest(key: string, depth: number, value: string): Record<string, unknown
 
 const PLAINTEXT = 'plain-credential-value'
 
-describe('日志脱敏：敏感键名 × 形态族（拆词 × 分隔符 × 大小写）× 深度', () => {
-  it('词表与测试里的期望一致（新增键必须同时补用例与形态矩阵）', () => {
+describe('log redaction: sensitive keys × form family (word splitting × separators × case) × depth', () => {
+  it('the word list matches the test expectations, so a new key must extend both the cases and the form matrix', () => {
     expect([...SENSITIVE_LOG_KEYS]).toStrictEqual(FAMILIES.map((family) => family.key))
     expect([...EXACT_LOG_KEYS]).toStrictEqual(['x-api-key'])
     expect([...BRACKET_LOG_KEYS]).toStrictEqual(['set-cookie'])
@@ -150,7 +150,7 @@ describe('日志脱敏：敏感键名 × 形态族（拆词 × 分隔符 × 大�
     }
   })
 
-  it('报告点名的分隔符写法确实在梯子里：access_token / ACCESS_TOKEN / access-token / api_key / Set-Cookie / X-Api-Key', () => {
+  it('the separator spellings named in the report are in the ladder: access_token / ACCESS_TOKEN / access-token / api_key / Set-Cookie / X-Api-Key', () => {
     const produced = new Set([...FAMILIES.flatMap((family) => keyCaseForms(family.key)), ...BRACKET_FAMILIES.flatMap((family) => keyCaseForms(family.key))])
     for (const form of ['access_token', 'ACCESS_TOKEN', 'access-token', 'api_key', 'API_KEY', 'x_api_key', 'Set-Cookie', 'X-Api-Key', 'set_cookie']) {
       expect(produced.has(form), `缺 ${form}`).toBe(true)
@@ -183,7 +183,7 @@ describe('日志脱敏：敏感键名 × 形态族（拆词 × 分隔符 × 大�
     expect(line).toContain(REDACT_CENSOR)
   })
 
-  it('根层 set-cookie 也覆盖（不是「罕见所以漏掉」）', () => {
+  it('a top-level set-cookie is covered too, not dropped for being rare', () => {
     const { logger, lines } = capture()
     logger.info({ 'set-cookie': PLAINTEXT }, '根层')
     const line = last(lines())
@@ -192,7 +192,7 @@ describe('日志脱敏：敏感键名 × 形态族（拆词 × 分隔符 × 大�
   })
 })
 
-describe('日志脱敏：diagnosticDetails 的字符串字段在任何深度都整串盖', () => {
+describe('log redaction: the diagnosticDetails string fields are masked whole at any depth', () => {
   /** 第 depth 层命中 `diagnosticDetails.url`：depth 1 → `{ diagnosticDetails }`，depth 2 → `{ lv1: { diagnosticDetails } }`。 */
   function detailsAt(depth: number): Record<string, unknown> {
     const details = {
@@ -220,7 +220,7 @@ describe('日志脱敏：diagnosticDetails 的字符串字段在任何深度都�
     expect(line).toContain('"timestampMs":1700000000000')
   })
 
-  it('根层真实可达形状：pi 的 diagnosticDetails 不在 err 下面时也覆盖', () => {
+  it('the reachable root shape is covered when diagnosticDetails sits outside err', () => {
     const { logger, lines } = capture()
     logger.error({ err: new Error('upstream 401'), ...detailsAt(1) }, '模型调用失败')
 
@@ -231,8 +231,8 @@ describe('日志脱敏：diagnosticDetails 的字符串字段在任何深度都�
   })
 })
 
-describe('日志脱敏：凭据不落盘，错误原因仍在', () => {
-  it('Error 上的自定义属性里的凭据被打码，而 message 与 stack 仍在（不能用「全盖」换「不漏」）', () => {
+describe('log redaction: credentials stay out while the error reason stays in', () => {
+  it('credentials in custom Error properties are masked while message and stack survive, so nothing is traded away', () => {
     // 同一条用例钉两个方向：① 不许出现明文凭据；② 不许把错误本身吃掉。
     // 只测 ① 会鼓励「把所有字段都盖掉」，只测 ② 挡不住泄漏。
     const { logger, lines } = capture()
@@ -256,7 +256,7 @@ describe('日志脱敏：凭据不落盘，错误原因仍在', () => {
     expect(line).toContain('"runId":"run-1"')
   })
 
-  it('args.headers.authorization 打码后，args 的其它键与 headers 的其它头仍在', () => {
+  it('masking args.headers.authorization keeps the other args keys and the other headers', () => {
     const { logger, lines } = capture()
 
     logger.info(
@@ -280,7 +280,7 @@ describe('日志脱敏：凭据不落盘，错误原因仍在', () => {
     expect(line).toContain('"tool":"alarm.query"')
   })
 
-  it('宿主自行传入的深层形状也覆盖：err.request.headers.authorization / err.response.headers.authorization（pi 本身不带 headers）', () => {
+  it('host-supplied deep shapes are covered too: err.request.headers.authorization and err.response.headers.authorization, since pi itself carries no headers', () => {
     const { logger, lines } = capture()
 
     const error = Object.assign(new Error('upstream says 502'), {
@@ -294,7 +294,7 @@ describe('日志脱敏：凭据不落盘，错误原因仍在', () => {
     expect(line).toContain('upstream says 502')
   })
 
-  it('默认级别是行为断言：不传 level 时 debug 不出现、info 出现（把默认改成 debug 会红）', () => {
+  it('the default level is asserted by behavior: without level, debug stays out and info appears', () => {
     const { logger, lines } = capture()
 
     logger.debug({ token: 'debug-token' }, 'debug 级')
@@ -308,14 +308,14 @@ describe('日志脱敏：凭据不落盘，错误原因仍在', () => {
     expect(DEFAULT_LOG_LEVEL).toBe('info')
   })
 
-  it('level 可注入：显式 debug 时 debug 行确实出现', () => {
+  it('level can be injected: an explicit debug makes debug lines appear', () => {
     const { logger, lines } = capture('debug')
     logger.debug({ token: 'debug-token' }, 'debug 级')
     expect(lines()).toHaveLength(1)
     expect(logger.level).toBe('debug')
   })
 
-  it('报告点名的原始形状都被盖：headers.Authorization / apiKey / api_key / x-api-key / Set-Cookie', () => {
+  it('the raw shapes named in the report are all masked: headers.Authorization / apiKey / api_key / x-api-key / Set-Cookie', () => {
     const { logger, lines } = capture()
 
     logger.info(

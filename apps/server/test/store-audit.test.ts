@@ -15,7 +15,7 @@ const run = {
 }
 
 describe('RunStoreAuditSink', () => {
-  it('把审计事件写入工具调用表', async () => {
+  it('writes audit events into the tool invocation table', async () => {
     const store = new MemoryRunStore()
     await store.create(run)
     const sink = new RunStoreAuditSink(store)
@@ -84,8 +84,8 @@ const sampledBinding: Binding = {
   request: { type: 'http', method: 'POST', path: '/api/audited', headers: { 'x-api-key': '$.apiKey' }, body: { payload: '$.payload' } },
 }
 
-describe('RunStoreAuditSink 的载荷落库', () => {
-  it('出站请求里的 token 既不进事件、也不进库；入参与输出都按脱敏后的值落', async () => {
+describe('payloads persisted by RunStoreAuditSink', () => {
+  it('the outbound token reaches neither the event nor the store, and input and output are persisted redacted', async () => {
     const calls: TransportRequest[] = []
     const transport: Transport = {
       async request(request) {

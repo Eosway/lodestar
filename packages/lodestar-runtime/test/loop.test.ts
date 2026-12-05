@@ -68,7 +68,7 @@ function buildContext(permissions: string[]): RuntimeContext {
 }
 
 describe('toAgentTool', () => {
-  it('执行成功时返回结构化内容与细节', async () => {
+  it('returns structured content and details on success', async () => {
     const ctx = buildContext(['alarm:read'])
     const tool = toAgentTool(ctx.registry.values()[0], ctx)
 
@@ -77,7 +77,7 @@ describe('toAgentTool', () => {
     expect(result.details).toMatchObject({ auditId: expect.any(String), elapsedMs: expect.any(Number) })
   })
 
-  it('结果超出预算时返回带标注的截断内容', async () => {
+  it('returns annotated truncated content when the result exceeds the budget', async () => {
     const rows = Array.from({ length: 500 }, (_, index) => ({ id: index }))
     const ctx = buildContext(['alarm:read'])
     ctx.registry.get('alarm.query')!
@@ -102,14 +102,14 @@ describe('toAgentTool', () => {
     expect(result.details).toMatchObject({ truncated: true })
   })
 
-  it('写工具在循环里拿不到确认令牌，返回 CONFIRMATION_REQUIRED', async () => {
+  it('a write tool in the loop without a confirmation token returns CONFIRMATION_REQUIRED', async () => {
     const ctx = buildContext(['alarm:read', 'alarm:close'])
     const closeTool = ctx.registry.get('alarm.close')!
 
     await expect(toAgentTool(closeTool, ctx).execute('call-close', {})).rejects.toThrow('CONFIRMATION_REQUIRED')
   })
 
-  it('入参校验失败时把具体字段带给模型', async () => {
+  it('carries the offending field back to the model when input validation fails', async () => {
     const base = buildContext(['alarm:read'])
     const ctx: RuntimeContext = {
       ...base,
@@ -123,7 +123,7 @@ describe('toAgentTool', () => {
     await expect(toAgentTool(ctx.registry.values()[0], ctx).execute('call-guard', {})).rejects.toThrow('/pageSize must be <= 20')
   })
 
-  it('被治理拒绝时抛错，交给 pi 作为工具错误处理', async () => {
+  it('throws when governance denies it and lets pi handle it as a tool error', async () => {
     const ctx = buildContext(['alarm:read'])
     const closeTool = ctx.registry.get('alarm.close')
     const tool = toAgentTool(closeTool!, ctx)
@@ -132,7 +132,7 @@ describe('toAgentTool', () => {
   })
 })
 
-describe('toAgentTool 合成幂等键', () => {
+describe('toAgentTool synthesized idempotency keys', () => {
   // 不需要确认的写工具：确认令牌不在本卡范围，这里只隔离幂等键这一条链。
   const dispatchManifest = { ...closeManifest, name: 'alarm.dispatch', confirmation: undefined } as unknown as ToolManifest
   const dispatchBinding: Binding = {
@@ -157,7 +157,7 @@ describe('toAgentTool 合成幂等键', () => {
     return { ctx, calls }
   }
 
-  it('写工具在循环里自动带上合成的键，并作为 idempotency-key 头透传', async () => {
+  it('write tools in the loop carry the synthesized key through as the idempotency-key header', async () => {
     const { ctx, calls } = buildWriteContext()
     const tool = toAgentTool(ctx.registry.get('alarm.dispatch')!, ctx)
 
@@ -167,7 +167,7 @@ describe('toAgentTool 合成幂等键', () => {
     expect(calls[0].headers).toMatchObject({ 'idempotency-key': 'run:task-9:1' })
   })
 
-  it('同一 ctx 内连续两次调用拿到不同的键，序号递增', async () => {
+  it('two calls in the same ctx get different keys with an increasing sequence', async () => {
     const { ctx, calls } = buildWriteContext()
     const tool = toAgentTool(ctx.registry.get('alarm.dispatch')!, ctx)
 
@@ -177,7 +177,7 @@ describe('toAgentTool 合成幂等键', () => {
     expect(calls.map((call) => call.headers?.['idempotency-key'])).toEqual(['run:task-9:1', 'run:task-9:2'])
   })
 
-  it('键随 task 走：另一个 ctx 从 1 重新计数', async () => {
+  it('keys follow the task: another ctx counts from 1 again', async () => {
     const first = buildWriteContext('task-a')
     const second = buildWriteContext('task-b')
 
@@ -188,7 +188,7 @@ describe('toAgentTool 合成幂等键', () => {
     expect(second.calls[0].headers?.['idempotency-key']).toBe('run:task-b:1')
   })
 
-  it('读类不带键：读请求不该凭空多一个出站头', async () => {
+  it('read kinds carry no key: a read request should not grow an outbound header', async () => {
     const calls: TransportRequest[] = []
     const ctx: RuntimeContext = {
       registry: new ToolRegistry().register({ manifest: queryManifest, binding: queryBinding }),
@@ -210,7 +210,7 @@ describe('toAgentTool 合成幂等键', () => {
     expect(calls[0]?.headers?.['idempotency-key']).toBeUndefined()
   })
 
-  it('直接调 runTool 不给键仍被拒：契约没放宽，只是循环自己满足了它', async () => {
+  it('calling runTool directly without a key is still rejected: the contract did not loosen, the loop just satisfies it', async () => {
     const { ctx, calls } = buildWriteContext()
 
     const result = await runTool(ctx, { tool: 'alarm.dispatch', args: {} })
@@ -227,7 +227,7 @@ describe('createAgent', () => {
 
   const fakeModel = { id: 'fake-model', provider: 'fake', api: 'openai-completions' } as unknown as Model<Api>
 
-  it('把注册表中的工具全部挂到 Agent 上', () => {
+  it('attaches every registry tool to the agent', () => {
     const ctx = buildContext(['alarm:read'])
     const agent = createAgent({ streamFn: fakeStream, model: fakeModel, systemPrompt: '你是航标', ctx })
 
@@ -235,7 +235,7 @@ describe('createAgent', () => {
     expect(names).toEqual(['alarm.query', 'alarm.close'])
   })
 
-  it('系统提示写入状态', () => {
+  it('writes the system prompt into state', () => {
     const ctx = buildContext(['alarm:read'])
     const agent = createAgent({ streamFn: fakeStream, model: fakeModel, systemPrompt: '你是航标', ctx })
 

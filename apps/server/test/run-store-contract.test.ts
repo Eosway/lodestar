@@ -40,7 +40,7 @@ afterEach(async () => {
 })
 
 describe.each(implementations)('%s 的 updateStatus 契约', (_name, make) => {
-  it('已终态的 run 不能被回退：抛可判别的 RunAlreadyTerminalError，库里状态不动', async () => {
+  it('a terminal run cannot roll back: it throws a distinguishable RunAlreadyTerminalError and the stored status is untouched', async () => {
     const { store, close } = await make()
     try {
       await store.create({ ...base, status: 'Running' })
@@ -59,7 +59,7 @@ describe.each(implementations)('%s 的 updateStatus 契约', (_name, make) => {
     }
   })
 
-  it('run 不存在时抛 run 不存在，与「已是终态」区分开', async () => {
+  it('a missing run throws run-not-found, distinguishably from already-terminal', async () => {
     const { store, close } = await make()
     try {
       await expect(store.updateStatus('missing', 'Running')).rejects.toThrow('run 不存在')
@@ -68,7 +68,7 @@ describe.each(implementations)('%s 的 updateStatus 契约', (_name, make) => {
     }
   })
 
-  it('非终态之间照常迁移，未传的 patch 字段保持原值', async () => {
+  it('non-terminal transitions work as before and omitted patch fields keep their values', async () => {
     const { store, close } = await make()
     try {
       await store.create({ ...base, status: 'Created' })
@@ -88,7 +88,7 @@ describe.each(implementations)('%s 的 updateStatus 契约', (_name, make) => {
 })
 
 describe.each(implementations)('%s 的 finalize 契约', (_name, make) => {
-  it('未传的 patch 字段保持原值，不被清空', async () => {
+  it('omitted patch fields keep their values instead of being cleared', async () => {
     const { store, close } = await make()
     try {
       await store.create({ ...base, status: 'Running', endedAt: 'KEEP', errorCode: 'UPSTREAM_UNAUTHORIZED' })
@@ -104,7 +104,7 @@ describe.each(implementations)('%s 的 finalize 契约', (_name, make) => {
     }
   })
 
-  it('已写终态返回 false，run 不存在时抛错', async () => {
+  it('an already-written terminal state returns false while a missing run throws', async () => {
     const { store, close } = await make()
     try {
       await store.create({ ...base, status: 'Running' })
@@ -117,7 +117,7 @@ describe.each(implementations)('%s 的 finalize 契约', (_name, make) => {
     }
   })
 
-  it('审计分页的 total 与 items 同快照：total 是不分页时的条数', async () => {
+  it('audit paging returns total and items from one snapshot, where total is the unpaged count', async () => {
     const { store, close } = await make()
     try {
       await store.create({ ...base, status: 'Completed' })
@@ -179,7 +179,7 @@ async function seedPruneFixtures(store: RunStore): Promise<void> {
 }
 
 describe.each(implementations)('%s 的 prune 契约', (_name, make) => {
-  it('prunePlan 只统计终态且未归档的 run 与它们的事件', async () => {
+  it('prunePlan counts only terminal, unarchived runs and their events', async () => {
     const { store, close } = await make()
     try {
       await seedPruneFixtures(store)
@@ -195,7 +195,7 @@ describe.each(implementations)('%s 的 prune 契约', (_name, make) => {
     }
   })
 
-  it('默认 prune 只归档终态：run 行与调用记录保留，事件清空', async () => {
+  it('the default prune archives only terminal runs, keeping the run row and invocation records while clearing events', async () => {
     const { store, close } = await make()
     try {
       await seedPruneFixtures(store)
@@ -219,7 +219,7 @@ describe.each(implementations)('%s 的 prune 契约', (_name, make) => {
     }
   })
 
-  it('includeActive 才归档非终态 run，且计划里点名列出它们', async () => {
+  it('includeActive archives non-terminal runs too, and the plan lists them by id', async () => {
     const { store, close } = await make()
     try {
       await seedPruneFixtures(store)
@@ -237,7 +237,7 @@ describe.each(implementations)('%s 的 prune 契约', (_name, make) => {
     }
   })
 
-  it('默认 prune 不碰非终态 run 的事件，且 dry-run 报数等于实删数', async () => {
+  it('the default prune leaves non-terminal run events alone, and the dry run count equals the real deletion count', async () => {
     const { store, close } = await make()
     try {
       await seedPruneFixtures(store)
@@ -268,7 +268,7 @@ describe.each(implementations)('%s 的 prune 契约', (_name, make) => {
     }
   })
 
-  it('nonTerminal 只列还没收口的 run，已归档的也算在内', async () => {
+  it('nonTerminal lists only runs not yet settled, archived ones included', async () => {
     const { store, close } = await make()
     try {
       await seedPruneFixtures(store)
@@ -283,7 +283,7 @@ describe.each(implementations)('%s 的 prune 契约', (_name, make) => {
     }
   })
 
-  it('excludeIds 在查询里就排除掉：被排除的 run 不占分页窗口', async () => {
+  it('excludeIds filters in the query, so excluded runs do not consume the page window', async () => {
     const { store, close } = await make()
     try {
       // 三条非终态，按创建时间从新到旧排：newest、middle、oldest。
@@ -306,7 +306,7 @@ describe.each(implementations)('%s 的 prune 契约', (_name, make) => {
 })
 
 describe.each(implementations)('%s 的审计载荷契约', (_name, make) => {
-  it('入参与输出载荷往返后形状一致，未声明的载荷保持 undefined', async () => {
+  it('input and output payloads round-trip unchanged and an undeclared payload stays undefined', async () => {
     const { store, close } = await make()
     try {
       await store.create({ ...base, status: 'Completed' })
@@ -351,7 +351,7 @@ describe.each(implementations)('%s 的审计载荷契约', (_name, make) => {
 })
 
 describe.each(implementations)('%s 的审计次序契约', (_name, make) => {
-  it('同一毫秒的两行按 id 定序，limit=1 逐页取出的条目本身一致', async () => {
+  it('two rows in the same millisecond order by id, so paging with limit=1 yields the same entries', async () => {
     const { store, close } = await make()
     try {
       await store.create({ ...base, status: 'Completed' })
@@ -401,7 +401,7 @@ describe.each(implementations)('%s 的确认记录契约', (_name, make) => {
     expiresAt: '2026-11-30T00:02:00.000Z',
   })
 
-  it('新建后取得到；裁决之后不再是「在等」', async () => {
+  it('a new record is readable and stops being pending once decided', async () => {
     const { store, close } = await make()
     try {
       await store.create({ ...base, status: 'Running' })
@@ -421,7 +421,7 @@ describe.each(implementations)('%s 的确认记录契约', (_name, make) => {
     }
   })
 
-  it('同一确认只裁决一次：第二次返回 applied=false，并带回第一次的结论与意见', async () => {
+  it('a confirmation is decided once: the second attempt returns applied=false with the first decision and comment', async () => {
     const { store, close } = await make()
     try {
       await store.create({ ...base, status: 'Running' })
@@ -438,7 +438,7 @@ describe.each(implementations)('%s 的确认记录契约', (_name, make) => {
     }
   })
 
-  it('不存在的确认：裁决返回空记录，而不是静默成功', async () => {
+  it('an unknown confirmation returns an empty record instead of silently succeeding', async () => {
     const { store, close } = await make()
     try {
       await store.create({ ...base, status: 'Running' })
@@ -450,7 +450,7 @@ describe.each(implementations)('%s 的确认记录契约', (_name, make) => {
     }
   })
 
-  it('列表只列未裁决的，并按请求时间升序', async () => {
+  it('the list holds only undecided records, oldest request first', async () => {
     const { store, close } = await make()
     try {
       await store.create({ ...base, status: 'Running' })
@@ -465,7 +465,7 @@ describe.each(implementations)('%s 的确认记录契约', (_name, make) => {
     }
   })
 
-  it('令牌只能被消费一次', async () => {
+  it('a token can be consumed once', async () => {
     const { store, close } = await make()
     try {
       await store.create({ ...base, status: 'Running' })
@@ -479,7 +479,7 @@ describe.each(implementations)('%s 的确认记录契约', (_name, make) => {
     }
   })
 
-  it('run 不存在时不能挂确认：两个实现都抛错', async () => {
+  it('a confirmation cannot be attached to a missing run: both implementations throw', async () => {
     const { store, close } = await make()
     try {
       await expect(store.createConfirmation(record('c-1', '2026-11-30T00:00:01.000Z'))).rejects.toThrow()
@@ -488,7 +488,7 @@ describe.each(implementations)('%s 的确认记录契约', (_name, make) => {
     }
   })
 
-  it('脱敏入参随记录落库并原样读回，两个实现同口径', async () => {
+  it('the redacted args persist with the record and read back unchanged in both implementations', async () => {
     const { store, close } = await make()
     const argsRedacted = { items: [{ alarmId: 'A001' }], token: '***', nested: { deep: [1, 'two', null] } }
     try {
@@ -505,7 +505,7 @@ describe.each(implementations)('%s 的确认记录契约', (_name, make) => {
     }
   })
 
-  it('没给脱敏入参时读回 undefined，不伪造空对象', async () => {
+  it('without redacted args the read-back is undefined, never a fabricated empty object', async () => {
     const { store, close } = await make()
     try {
       await store.create({ ...base, status: 'Running' })

@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest'
 import { RunTransitionError, assertRunTransition } from '../src/run-state.js'
 
 describe('run state machine', () => {
-  it('允许单步主路径', () => {
+  it('allows the single-step main path', () => {
     expect(() => assertRunTransition('Created', 'Planning')).not.toThrow()
     expect(() => assertRunTransition('Planning', 'Running')).not.toThrow()
     expect(() => assertRunTransition('Running', 'Verifying')).not.toThrow()
@@ -12,11 +12,11 @@ describe('run state machine', () => {
     expect(() => assertRunTransition('Running', 'Failed')).not.toThrow()
   })
 
-  it('拒绝跳过规划阶段', () => {
+  it('rejects skipping the planning stage', () => {
     expect(() => assertRunTransition('Created', 'Completed')).toThrow(RunTransitionError)
   })
 
-  it('终态不可回退', () => {
+  it('a terminal state cannot roll back', () => {
     expect(() => assertRunTransition('Completed', 'Running')).toThrow(RunTransitionError)
     expect(() => assertRunTransition('Failed', 'Running')).toThrow(RunTransitionError)
   })

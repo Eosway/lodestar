@@ -90,8 +90,8 @@ async function waitForConfirmation(hub: RunHub): Promise<string> {
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
 
-describe('确认等待期间的墙钟预算', () => {
-  it('A 等待人工确认时暂停墙钟：原截止时间已过也不会被掐断', async () => {
+describe('the wall clock budget while a confirmation is pending', () => {
+  it('case A: the clock pauses while waiting for a human, so passing the original deadline does not cut the run', async () => {
     const store = new MemoryRunStore()
     const hub = createHub(store)
 
@@ -116,7 +116,7 @@ describe('确认等待期间的墙钟预算', () => {
     expect((await store.get(RUN_ID))?.status).toBe('Completed')
   })
 
-  it('B 等待结束后按剩余预算恢复：不是从零重新计时', async () => {
+  it('case B: after the wait the remaining budget resumes instead of restarting from zero', async () => {
     const store = new MemoryRunStore()
     const hub = createHub(store)
     const decisions: ConfirmationDecision[] = []
@@ -156,7 +156,7 @@ describe('确认等待期间的墙钟预算', () => {
     expect(done?.errorCode).toBe('TIMEOUT')
   })
 
-  it('C 等待期间取消仍然立刻结束，不被暂停机制吞掉', async () => {
+  it('case C: a cancel during the wait still ends the run immediately and is not swallowed by the pause', async () => {
     const store = new MemoryRunStore()
     const hub = createHub(store)
     const decisions: ConfirmationDecision[] = []
@@ -193,7 +193,7 @@ describe('确认等待期间的墙钟预算', () => {
     expect((await store.events(RUN_ID)).filter((event) => event.type === 'error')).toEqual([])
   })
 
-  it('D 暂停期间的 run.end 只发一次、库里终态唯一', async () => {
+  it('case D: run.end is emitted once during the pause and the store holds exactly one terminal state', async () => {
     const store = new MemoryRunStore()
     const hub = createHub(store)
 

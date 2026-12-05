@@ -30,8 +30,8 @@ function capturingLogger(): DbLockLogger & { warnings: Array<{ fields: Record<st
   }
 }
 
-describe('库锁：启动即抢占，抢不到就拒绝', () => {
-  it('同一个库第二次抢占失败：消息点名占用者 pid 与锁文件；释放后可以再抢', () => {
+describe('database lock: claim at startup and refuse when the claim fails', () => {
+  it('a second claim on the same database fails, naming the holder pid and lock file, and succeeds after release', () => {
     const dir = tempDir()
     const dbPath = join(dir, 'runs.db')
     const first = acquireDatabaseLock(dbPath)
@@ -56,7 +56,7 @@ describe('库锁：启动即抢占，抢不到就拒绝', () => {
     again.release()
   })
 
-  it('陈旧锁（pid 已不在）→ 接管，并留一条 warn', () => {
+  it('a stale lock whose pid is gone is taken over with a single warning', () => {
     const dir = tempDir()
     const dbPath = join(dir, 'runs.db')
     const lockPath = lockPathFor(dbPath)
@@ -74,7 +74,7 @@ describe('库锁：启动即抢占，抢不到就拒绝', () => {
     lock.release()
   })
 
-  it('锁文件读不懂 → 拒绝启动，且不删它（可能是共享盘上另一台机器的）', () => {
+  it('an unreadable lock file refuses startup and is left in place, since it may belong to another machine on a shared disk', () => {
     const dir = tempDir()
     const dbPath = join(dir, 'runs.db')
     const lockPath = lockPathFor(dbPath)
@@ -85,7 +85,7 @@ describe('库锁：启动即抢占，抢不到就拒绝', () => {
     expect(existsSync(lockPath)).toBe(true)
   })
 
-  it('异主机的锁 → 拒绝启动，绝不自动接管', () => {
+  it('a lock from another host refuses startup and is never taken over', () => {
     const dir = tempDir()
     const dbPath = join(dir, 'runs.db')
     const lockPath = lockPathFor(dbPath)
@@ -97,7 +97,7 @@ describe('库锁：启动即抢占，抢不到就拒绝', () => {
     expect(JSON.parse(readFileSync(lockPath, 'utf8'))).toMatchObject({ pid: 42, hostname: 'other-box' })
   })
 
-  it('两个不同的库各抢各的锁，互不串台', () => {
+  it('two different databases claim their own locks without interfering', () => {
     const dir = tempDir()
     const a = acquireDatabaseLock(join(dir, 'a.db'))
     const b = acquireDatabaseLock(join(dir, 'b.db'))
@@ -110,7 +110,7 @@ describe('库锁：启动即抢占，抢不到就拒绝', () => {
     b.release()
   })
 
-  it('只删自己创的锁：后一个持有者的锁不能被前任的 release 删掉', () => {
+  it('only the lock we created is removed, so a later holder keeps its lock when an earlier holder releases', () => {
     const dir = tempDir()
     const dbPath = join(dir, 'runs.db')
     const lockPath = lockPathFor(dbPath)
@@ -127,7 +127,7 @@ describe('库锁：启动即抢占，抢不到就拒绝', () => {
     expect(existsSync(lockPath)).toBe(false)
   })
 
-  it('锁文件被人删掉又被另一个实例重建：我们 release 时不能删别人的锁', () => {
+  it('when the lock file was deleted and rebuilt by another instance, our release leaves the new lock alone', () => {
     const dir = tempDir()
     const dbPath = join(dir, 'runs.db')
     const lockPath = lockPathFor(dbPath)
@@ -148,7 +148,7 @@ describe('库锁：启动即抢占，抢不到就拒绝', () => {
     expect(logger.warnings.at(-1)?.fields).toMatchObject({ pid: theirs.pid, lockPath })
   })
 
-  it('读不懂的锁被释放时保留（与 acquire「读不懂就拒绝」同一口径）', () => {
+  it('releasing an unreadable lock keeps the file, matching the acquire rule that refuses to read it', () => {
     const dir = tempDir()
     const dbPath = join(dir, 'runs.db')
     const lockPath = lockPathFor(dbPath)
@@ -166,7 +166,7 @@ describe('库锁：启动即抢占，抢不到就拒绝', () => {
     expect(logger.warnings.at(-1)?.message).toContain('保留不删')
   })
 
-  it('抢锁失败时不动持锁者的锁文件（拒绝不是清理）', () => {
+  it('a failed claim leaves the holder lock file untouched: refusing is not cleaning up', () => {
     const dir = tempDir()
     const dbPath = join(dir, 'runs.db')
     const lockPath = lockPathFor(dbPath)
@@ -181,7 +181,7 @@ describe('库锁：启动即抢占，抢不到就拒绝', () => {
     first.release()
   })
 
-  it('陈旧锁接管是原子的：接管后没有 .stale 残留，锁内容是本进程', () => {
+  it('stale takeover is atomic: no .stale file remains and the lock names this process', () => {
     const dir = tempDir()
     const dbPath = join(dir, 'runs.db')
     const lockPath = lockPathFor(dbPath)
@@ -198,7 +198,7 @@ describe('库锁：启动即抢占，抢不到就拒绝', () => {
     lock.release()
   })
 
-  it('接管时发现锁已被别人换成新的：放回原位并拒绝，不覆盖也不删', () => {
+  it('when takeover finds the lock replaced by someone else it restores the file and refuses, without overwriting or deleting', () => {
     const dir = tempDir()
     const dbPath = join(dir, 'runs.db')
     const lockPath = lockPathFor(dbPath)
@@ -221,7 +221,7 @@ describe('库锁：启动即抢占，抢不到就拒绝', () => {
     expect(logger.warnings.map((entry) => entry.message).join('\n')).toContain('放回原位')
   })
 
-  it('SqliteRunStore 默认抢锁：第二个实例开同一个库被拒绝，第一个 close 后才能再开', () => {
+  it('SqliteRunStore claims the lock by default: a second instance is refused until the first closes', () => {
     const dir = tempDir()
     const dbPath = join(dir, 'runs.db')
     const first = new SqliteRunStore(dbPath)
@@ -233,7 +233,7 @@ describe('库锁：启动即抢占，抢不到就拒绝', () => {
     again.close()
   })
 
-  it('显式 `lock: false` 不参与：内存装配与部分测试要能并排开同一个库', () => {
+  it('an explicit lock: false opts out so in-memory wiring and some tests can open the same database side by side', () => {
     const dir = tempDir()
     const dbPath = join(dir, 'runs.db')
     const first = new SqliteRunStore(dbPath, { lock: false })

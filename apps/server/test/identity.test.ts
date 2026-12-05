@@ -21,7 +21,7 @@ function errorOf(run: () => unknown): IdentityError {
 }
 
 describe('createHeaderIdentityResolver', () => {
-  it('解析用户、权限与下游 Bearer', () => {
+  it('parses the user, the permissions, and the downstream Bearer', () => {
     const identity = resolver.resolve(
       request(
         {
@@ -42,73 +42,73 @@ describe('createHeaderIdentityResolver', () => {
     })
   })
 
-  it('URL 解码用户名', () => {
+  it('URL-decodes the user name', () => {
     const identity = resolver.resolve(request({ 'x-lodestar-user': 'v1;id=10086;u=%E5%BC%A0%E4%B8%89', 'x-lodestar-permissions': 'alarm:read' }))
 
     expect(identity.actor.name).toBe('张三')
   })
 
-  it('缺少权限头时报 missing_permissions，而不是当成零权限', () => {
+  it('a missing permissions header reports missing_permissions instead of zero permissions', () => {
     expect(errorOf(() => resolver.resolve(request({ 'x-lodestar-user': 'v1;id=10086;u=zhangsan' }))).code).toBe('missing_permissions')
     expect(errorOf(() => resolver.resolve(request({ 'x-lodestar-user': 'v1;id=10086;u=zhangsan', 'x-lodestar-permissions': '   ' }))).code).toBe(
       'missing_permissions'
     )
   })
 
-  it('权限头存在但权限不足时照常解析，交由 run 内的工具授权拒绝', () => {
+  it('a present but insufficient permissions header still parses, leaving the run-time tool authorization to deny', () => {
     const identity = resolver.resolve(request({ 'x-lodestar-user': 'v1;id=10086;u=zhangsan', 'x-lodestar-permissions': 'alarm:read' }))
 
     expect(identity.actor.permissions).toEqual(['alarm:read'])
     expect(identity.actor.permissions).not.toContain('alarm:rule:write')
   })
 
-  it('缺少用户头时报 missing_identity', () => {
+  it('a missing user header reports missing_identity', () => {
     expect(errorOf(() => resolver.resolve(request({}))).code).toBe('missing_identity')
   })
 
-  it('缺少 Bearer 时报 missing_credential', () => {
+  it('a missing Bearer reports missing_credential', () => {
     expect(errorOf(() => resolver.resolve(request({ 'x-lodestar-user': 'v1;id=10086;u=zhangsan', 'x-lodestar-permissions': 'alarm:read' }, null))).code).toBe(
       'missing_credential'
     )
   })
 
-  it('凭证与权限头同时缺失时先报 missing_credential', () => {
+  it('when both the credential and the permissions header are missing, missing_credential comes first', () => {
     // 顺序是「身份 → 凭证 → 权限」：先确认来路可验证，再看它被授予了什么。
     const error = errorOf(() => resolver.resolve(request({ 'x-lodestar-user': 'v1;id=10086;u=zhangsan' }, null)))
 
     expect(error.code).toBe('missing_credential')
   })
 
-  it('Authorization 原样保留，不改写 scheme', () => {
+  it('Authorization is preserved verbatim without rewriting the scheme', () => {
     const identity = resolver.resolve(request({ 'x-lodestar-user': 'v1;id=10086;u=zhangsan', 'x-lodestar-permissions': 'alarm:read' }, 'Basic abc'))
     expect(identity.authorization).toBe('Basic abc')
   })
 
-  it('缺少 u 时报 missing_identity', () => {
+  it('a missing u field reports missing_identity', () => {
     expect(errorOf(() => resolver.resolve(request({ 'x-lodestar-user': 'v1;id=10086' }))).code).toBe('missing_identity')
   })
 
-  it('版本错误时报 invalid_identity', () => {
+  it('a wrong version reports invalid_identity', () => {
     expect(errorOf(() => resolver.resolve(request({ 'x-lodestar-user': 'v2;id=10086;u=zhangsan' }))).code).toBe('invalid_identity')
   })
 
-  it('重复字段时报 invalid_identity', () => {
+  it('a duplicated field reports invalid_identity', () => {
     expect(errorOf(() => resolver.resolve(request({ 'x-lodestar-user': 'v1;id=10086;id=10087;u=zhangsan' }))).code).toBe('invalid_identity')
   })
 
-  it('权限格式非法时报 invalid_identity', () => {
+  it('a malformed permission reports invalid_identity', () => {
     expect(errorOf(() => resolver.resolve(request({ 'x-lodestar-user': 'v1;id=10086;u=zhangsan', 'x-lodestar-permissions': 'alarm read' }))).code).toBe(
       'invalid_identity'
     )
   })
 
-  it('重复的用户头被拒绝', () => {
+  it('a duplicated user header is rejected', () => {
     expect(errorOf(() => resolver.resolve(request({ 'x-lodestar-user': ['v1;id=1;u=a', 'v1;id=2;u=b'] }))).code).toBe('invalid_identity')
   })
 })
 
 describe('createDevIdentityResolver', () => {
-  it('返回固定开发身份与可选下游凭证', () => {
+  it('returns the fixed dev identity and an optional downstream credential', () => {
     const identity = createDevIdentityResolver({
       id: 'dev-user',
       name: '开发用户',

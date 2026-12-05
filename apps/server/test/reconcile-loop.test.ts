@@ -72,8 +72,8 @@ function report(overrides: Partial<ReconcileReport> = {}): ReconcileReport {
   return { settled: 0, remainingAtLeast: 0, rounds: 1, ...overrides }
 }
 
-describe('周期对账：不叠加、不另立语义、不拖住进程', () => {
-  it('到点跑一轮，日志写清收口几条/还剩几条；stop() 后不再排下一轮', async () => {
+describe('periodic reconcile: no stacking, no separate semantics, no holding the process', () => {
+  it('one round per tick with a log of how many settled and how many remain, and no next round after stop()', async () => {
     const logger = new FakeLogger()
     const scheduler = new FakeScheduler()
     const calls: number[] = []
@@ -109,7 +109,7 @@ describe('周期对账：不叠加、不另立语义、不拖住进程', () => {
     expect(logger.entries.filter((entry) => entry.message === '周期对账完成')).toHaveLength(1)
   })
 
-  it('上一轮还没跑完时下一个 tick 直接跳过，并留下 skipped 痕迹', async () => {
+  it('a tick that arrives before the previous round finishes is skipped and leaves a skipped trace', async () => {
     const logger = new FakeLogger()
     const scheduler = new FakeScheduler()
     let release: ((value: ReconcileReport) => void) | undefined
@@ -145,7 +145,7 @@ describe('周期对账：不叠加、不另立语义、不拖住进程', () => {
     loop.stop()
   })
 
-  it('intervalMs=0 不排定时器：保留「只跑启动那一次」的旧行为', () => {
+  it('intervalMs=0 schedules no timer, keeping the startup-only behavior', () => {
     const logger = new FakeLogger()
     const scheduler = new FakeScheduler()
     const loop = startReconcileLoop({
@@ -161,7 +161,7 @@ describe('周期对账：不叠加、不另立语义、不拖住进程', () => {
     expect(scheduler.cleared).toEqual([])
   })
 
-  it('连续跳过达到阈值后升级为 error，并带出首次跳过时间与已卡时长；结算后计数清零', async () => {
+  it('consecutive skips past the threshold escalate to error with the first skip time and how long it has been stuck, and the counter resets after a round settles', async () => {
     const logger = new FakeLogger()
     const scheduler = new FakeScheduler()
     let release: ((value: ReconcileReport) => void) | undefined
@@ -216,7 +216,7 @@ describe('周期对账：不叠加、不另立语义、不拖住进程', () => {
     loop.stop()
   })
 
-  it('周期极短时连续跳过不升级：10ms × 3 次只有 30ms，那是「正常在跑」不是「卡住」', async () => {
+  it('with a tiny interval, consecutive skips do not escalate: 10ms × 3 is only 30ms, which is running normally rather than stuck', async () => {
     const logger = new FakeLogger()
     const scheduler = new FakeScheduler()
     let release: ((value: ReconcileReport) => void) | undefined
@@ -247,7 +247,7 @@ describe('周期对账：不叠加、不另立语义、不拖住进程', () => {
     loop.stop()
   })
 
-  it('同步抛错不钉住 inFlight：不冒泡、有日志，下一次 tick 照常执行', async () => {
+  it('a synchronous throw does not pin inFlight: it does not bubble, it is logged, and the next tick runs as usual', async () => {
     const logger = new FakeLogger()
     const scheduler = new FakeScheduler()
     let calls = 0
@@ -277,7 +277,7 @@ describe('周期对账：不叠加、不另立语义、不拖住进程', () => {
     loop.stop()
   })
 
-  it('一轮失败不冒泡成未处理拒绝，下一轮照常再试', async () => {
+  it('a failing round does not bubble as an unhandled rejection and the next round retries', async () => {
     const logger = new FakeLogger()
     const scheduler = new FakeScheduler()
     let calls = 0

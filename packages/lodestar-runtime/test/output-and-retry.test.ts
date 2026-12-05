@@ -86,10 +86,10 @@ function harness(tool: Record<string, unknown>, binding: Record<string, unknown>
 
 const call = { tool: 'alarm.query', args: { alarmIds: ['A001'] } }
 
-describe('outputSchema 生效：校验上游原始响应体', () => {
+describe('outputSchema takes effect: it validates the upstream raw response body', () => {
   const binding = { tool: 'alarm.query', request: { type: 'http', method: 'GET', path: '/api/alert/data/list' } }
 
-  it('符合声明的输出直接成功', async () => {
+  it('an output matching the declaration succeeds', async () => {
     const tool = {
       ...queryTool,
       outputSchema: { type: 'object', required: ['code'], properties: { code: { type: 'number' } } },
@@ -102,7 +102,7 @@ describe('outputSchema 生效：校验上游原始响应体', () => {
     expect(h.audit.all()[0].ok).toBe(true)
   })
 
-  it('不符合声明时失败为 OUTPUT_INVALID（502），审计照落', async () => {
+  it('a mismatch fails as OUTPUT_INVALID (502) and the audit row is still written', async () => {
     const tool = { ...queryTool, outputSchema: { type: 'object', required: ['items'] } }
     const h = harness(tool, binding, () => ({ status: 200, data: { code: 0 } }))
 
@@ -119,7 +119,7 @@ describe('outputSchema 生效：校验上游原始响应体', () => {
     expect(events[0]).toMatchObject({ ok: false, code: 'OUTPUT_INVALID', httpStatus: 502 })
   })
 
-  it('校验上游原始响应体：原始响应不符合则失败，投影不符合也不管', async () => {
+  it('validates the raw body: a non-conforming raw response fails, and a non-conforming projection is irrelevant', async () => {
     const tool = { ...queryTool, outputSchema: { type: 'object', required: ['code'] } }
 
     // 没有 extract：原始响应体缺 required 的 code → 失败
@@ -135,7 +135,7 @@ describe('outputSchema 生效：校验上游原始响应体', () => {
     expect((await runTool(extracted.ctx, call)).ok).toBe(true)
   })
 
-  it('失败响应不被 outputSchema 校验：错误码仍是上游原码', async () => {
+  it('failed responses skip outputSchema: the error code stays the upstream one', async () => {
     const tool = { ...queryTool, outputSchema: { type: 'object', required: ['code'] } }
     const withSuccessWhen = {
       ...binding,
@@ -149,10 +149,10 @@ describe('outputSchema 生效：校验上游原始响应体', () => {
   })
 })
 
-describe('retry.retryableCodes 生效', () => {
+describe('retry.retryableCodes takes effect', () => {
   const binding = { tool: 'alarm.query', request: { type: 'http', method: 'GET', path: '/api/alert/data/list' } }
 
-  it('声明 CONFLICT 后 409 会重试（今天的硬编码不会）', async () => {
+  it('declaring CONFLICT retries 409, which the hardcoded defaults would not', async () => {
     const tool = { ...queryTool, retry: { maxAttempts: 1, retryableCodes: ['CONFLICT'] } }
     const h = harness(tool, binding, (attempt) => (attempt === 1 ? { status: 409, data: { code: 409 } } : { status: 200, data: { code: 0 } }))
 
@@ -162,7 +162,7 @@ describe('retry.retryableCodes 生效', () => {
     expect(h.calls).toHaveLength(2)
   })
 
-  it('声明即替换默认：只声明 RATE_LIMITED 时 503 不再重试', async () => {
+  it('declaring replaces the defaults: with only RATE_LIMITED declared, 503 is not retried', async () => {
     const tool = { ...queryTool, retry: { maxAttempts: 2, retryableCodes: ['RATE_LIMITED'] } }
     const h = harness(tool, binding, () => ({ status: 503, data: { code: 503 } }))
 
@@ -172,7 +172,7 @@ describe('retry.retryableCodes 生效', () => {
     expect(h.calls).toHaveLength(1)
   })
 
-  it('未声明时 429 仍重试（默认面与今天等价）', async () => {
+  it('without a declaration 429 is still retried, matching the previous default surface', async () => {
     const tool = { ...queryTool, retry: { maxAttempts: 1 } }
     const h = harness(tool, binding, (attempt) => (attempt === 1 ? { status: 429, data: { code: 429 } } : { status: 200, data: { code: 0 } }))
 
@@ -182,7 +182,7 @@ describe('retry.retryableCodes 生效', () => {
     expect(h.calls).toHaveLength(2)
   })
 
-  it('未声明时 409 不重试：默认面只有 429 与 5xx，不是整张可重试码表', async () => {
+  it('without a declaration 409 is not retried: the default surface is 429 and 5xx, not the whole retryable table', async () => {
     // `RETRYABLE_ERROR_CODES` 里也有 CONFLICT，但「HTTP 层面默认可重试」只有 429/≥500 两档。
     const tool = { ...queryTool, retry: { maxAttempts: 2 } }
     const h = harness(tool, binding, () => ({ status: 409, data: { code: 409 } }))
@@ -193,7 +193,7 @@ describe('retry.retryableCodes 生效', () => {
     expect(h.calls).toHaveLength(1)
   })
 
-  it('canRetry 闸优先：写类形态没有幂等键，即使 429 可重试也不重试', async () => {
+  it('the canRetry gate wins: a write kind has no idempotency key, so even a retryable 429 is not retried', async () => {
     // 手搭注册项：合法清单里写类必须 `idempotency.required: true`，于是调用缺键会在发请求前就被拒，
     // 这条闸在 schema 合法路径上走不到。这里直接验证闸的数学，不假装清单能表达它。
     const manifest = {

@@ -33,14 +33,14 @@ function registryWithBoth(): ToolRegistry {
     .register(tool('device.remove', 'device.command'))
 }
 
-describe('LODESTAR_WRITE_TOOLS 解析', () => {
-  it('未设置或空串按 off：写侧默认关闭是 decision 18 的基线', () => {
+describe('parsing LODESTAR_WRITE_TOOLS', () => {
+  it('unset or empty means off, since decision 18 makes write tools off by default', () => {
     expect(parseWriteTools(undefined)).toBe('off')
     expect(parseWriteTools('')).toBe('off')
     expect(parseWriteTools('   ')).toBe('off')
   })
 
-  it('取值大小写与空白不敏感，其余一律非法', () => {
+  it('values are case- and whitespace-insensitive and anything else is illegal', () => {
     expect(parseWriteTools('on')).toBe('on')
     expect(parseWriteTools(' ON ')).toBe('on')
     expect(parseWriteTools('off')).toBe('off')
@@ -48,7 +48,7 @@ describe('LODESTAR_WRITE_TOOLS 解析', () => {
     expect(parseWriteTools('true')).toBeUndefined()
   })
 
-  it('非法值启动即失败，且报错里带允许值', () => {
+  it('an illegal value fails at startup and the error names the allowed values', () => {
     const exit = vi.spyOn(process, 'exit').mockImplementation(((code?: number) => {
       throw new Error(`exit:${String(code)}`)
     }) as never)
@@ -70,7 +70,7 @@ describe('LODESTAR_WRITE_TOOLS 解析', () => {
     }
   })
 
-  it('合法值原样通过，不退出', () => {
+  it('a legal value passes through without exiting', () => {
     const exit = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never)
     const previous = process.env.LODESTAR_WRITE_TOOLS
     try {
@@ -86,8 +86,8 @@ describe('LODESTAR_WRITE_TOOLS 解析', () => {
   })
 })
 
-describe('写类工具的装载期扣下', () => {
-  it('off：写类不在交给模型的注册表里，读类仍在，且记进 withheld 并指明是环境开关', () => {
+describe('write tools withheld at load time', () => {
+  it('with off, write kinds are absent from the registry the model sees, read kinds remain, and each is recorded in withheld with the environment switch as the reason', () => {
     const loaded = registryWithBoth()
     const { registry, withheld } = applyWriteToolSwitch(loaded, 'off')
 
@@ -103,7 +103,7 @@ describe('写类工具的装载期扣下', () => {
     expect(loaded.names()).toEqual(['alarm.query', 'device.add', 'device.remove'])
   })
 
-  it('on：原样返回同一个注册表，写类在场，没有 withheld', () => {
+  it('with on, the same registry is returned with write kinds present and nothing withheld', () => {
     const loaded = registryWithBoth()
     const { registry, withheld } = applyWriteToolSwitch(loaded, 'on')
 
@@ -135,8 +135,8 @@ function compiled(registry: ToolRegistry, diagnostics = DIAGNOSTICS): CompiledCa
   } as unknown as CompiledCapset
 }
 
-describe('wireWriteTools：注册表、写类清单、能力面同源', () => {
-  it('off：交给模型的不是装载结果本身，能力面也只列过滤后的工具', () => {
+describe('wireWriteTools: registry, write-tool list, and capability view share one source', () => {
+  it('with off the model does not receive the loaded registry itself and the capability view lists only the filtered tools', () => {
     const capset = compiled(registryWithBoth())
     const wired = wireWriteTools(capset, 'off')
 
@@ -149,7 +149,7 @@ describe('wireWriteTools：注册表、写类清单、能力面同源', () => {
     expect(wired.capabilities.writeTools).toBe('off')
   })
 
-  it('off：能力面的 diagnostics 同时带 missing 与 degraded，不把降级滤掉', () => {
+  it('with off the capability diagnostics carry both missing and degraded without filtering the degradation out', () => {
     const wired = wireWriteTools(compiled(registryWithBoth()), 'off')
 
     expect(wired.capabilities.diagnostics).toEqual([
@@ -158,7 +158,7 @@ describe('wireWriteTools：注册表、写类清单、能力面同源', () => {
     ])
   })
 
-  it('on：原样交回同一个注册表，写类在场且能力面照实列出', () => {
+  it('with on the same registry comes back with write kinds present and the capability view reports them', () => {
     const capset = compiled(registryWithBoth())
     const wired = wireWriteTools(capset, 'on')
 
@@ -181,8 +181,8 @@ function capabilitiesApp(options: { readonly withCapabilities: boolean }) {
   })
 }
 
-describe('GET /capabilities：把「被开关扣下」与「资产诊断」分开', () => {
-  it('off 时写类只出现在 withheld，可用集里没有它；诊断里 missing 与 degraded 都在', async () => {
+describe('GET /capabilities separates withheld-by-switch from asset diagnostics', () => {
+  it('with off a write kind appears only in withheld and never in the available set, while diagnostics keep both missing and degraded', async () => {
     const app = capabilitiesApp({ withCapabilities: true })
     try {
       const response = await app.inject({ method: 'GET', url: '/capabilities', headers: alice })
@@ -210,7 +210,7 @@ describe('GET /capabilities：把「被开关扣下」与「资产诊断」分�
     }
   })
 
-  it('没有装配能力面时回 404，不拿空清单冒充「没有工具」', async () => {
+  it('without a capability view wired it returns 404 instead of passing an empty list off as no tools', async () => {
     const app = capabilitiesApp({ withCapabilities: false })
     try {
       const response = await app.inject({ method: 'GET', url: '/capabilities', headers: alice })
@@ -221,7 +221,7 @@ describe('GET /capabilities：把「被开关扣下」与「资产诊断」分�
     }
   })
 
-  it('未认证时 401：能力面不是公开端点', async () => {
+  it('an unauthenticated call gets 401: the capability view is not a public endpoint', async () => {
     const app = capabilitiesApp({ withCapabilities: true })
     try {
       const response = await app.inject({ method: 'GET', url: '/capabilities' })

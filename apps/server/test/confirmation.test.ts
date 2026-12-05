@@ -264,8 +264,8 @@ function decide(app: FastifyInstance, confirmationId: string, payload: Record<st
   return app.inject({ method: 'POST', url: `/runs/${RUN_ID}/confirmations/${confirmationId}`, headers, payload })
 }
 
-describe('会话内确认：铸牌后端到端可用', () => {
-  it('确认后铸出可验的令牌，工具真的出站，run 收口为 Completed', async () => {
+describe('in-session confirmation: minting end to end', () => {
+  it('confirming mints a verifiable token, the tool really goes outbound, and the run settles as Completed', async () => {
     const harness = createHarness()
     await harness.start()
 
@@ -301,7 +301,7 @@ describe('会话内确认：铸牌后端到端可用', () => {
     expect((await harness.store.get(RUN_ID))?.status).toBe('Completed')
   })
 
-  it('不足一分钟的窗口也至少铸 1 分钟的牌：0 分钟会让令牌一出生就过期', async () => {
+  it('a window under a minute still mints a one-minute token, since zero minutes would be born expired', async () => {
     // `ttlSeconds` 给 30 秒时，`ceil(30_000 / 60_000)` 是 1；若下界写成 0，令牌的 `exp`
     // 就等于当前分钟，验签当场判过期——用户点了确认却什么也没发生。
     const harness = createHarness({ ttlMs: 30_000 })
@@ -317,7 +317,7 @@ describe('会话内确认：铸牌后端到端可用', () => {
     // 铸出来的牌当下必须验得过，否则「确认」等于没确认。
     expect(harness.results[0].ok).toBe(true)
   })
-  it('大 ttl（3600 秒）按分钟口径铸牌：exp 不早于 now + ttl，也不超出 ttl 一分钟以上', async () => {
+  it('a large ttl of 3600 seconds mints in minutes: exp is not before now plus ttl and not more than a minute past it', async () => {
     // 只断言「exp > now」抓不到把秒当成分这类错误（3600 秒会成为 3600 分钟的活期）；
     // 上下界一起钉：下界保证令牌至少活满 ttl，上界保证余量不超过一分钟（向上取整的量级）。
     // `ttlSeconds` 的契约上限是 3600，换算成分钟口径就是 60。
@@ -338,7 +338,7 @@ describe('会话内确认：铸牌后端到端可用', () => {
     expect(harness.results[0].ok).toBe(true)
   })
 
-  it('提意见退回：工具不出站，该次调用以 CONFIRMATION_REJECTED 失败，理由留在记录里', async () => {
+  it('a comment rejection keeps the tool off the wire, fails the call with CONFIRMATION_REJECTED, and keeps the reason on the record', async () => {
     const harness = createHarness()
     await harness.start()
 
@@ -363,7 +363,7 @@ describe('会话内确认：铸牌后端到端可用', () => {
     expect(again.record?.comment).toBe('要同时派单')
   })
 
-  it('capset 给了 summaryTemplate 就用它渲染，且喂进去的是脱敏后的入参', async () => {
+  it('a capset summaryTemplate renders the summary and receives the redacted args', async () => {
     const harness = createHarness({ summaryTemplate: '确认关闭 {{items.0.alarmId}}，令 `{{token}}` 作废（{{missingKey}}）' })
     await harness.start()
 
@@ -375,7 +375,7 @@ describe('会话内确认：铸牌后端到端可用', () => {
     await harness.hub.shutdown(2000)
   })
 
-  it('renderSummary：空模板不产出摘要，未命中的占位符原样保留', () => {
+  it('renderSummary: an empty template yields no summary and unmatched placeholders stay as written', () => {
     expect(renderSummary(undefined, { a: 1 })).toBeUndefined()
     expect(renderSummary('   ', { a: 1 })).toBeUndefined()
     expect(renderSummary('关闭 {{a}} / {{nope}}', { a: 1 })).toBe('关闭 1 / {{nope}}')
@@ -384,8 +384,8 @@ describe('会话内确认：铸牌后端到端可用', () => {
   })
 })
 
-describe('会话内确认：人与时间', () => {
-  it('超时：记录落 expired，运行时拿到 expired 而不是一直等', async () => {
+describe('in-session confirmation: people and time', () => {
+  it('a timeout records expired and the runtime receives expired instead of waiting forever', async () => {
     const store = new MemoryRunStore()
     const hub = new RunHub({
       store,
@@ -425,7 +425,7 @@ describe('会话内确认：人与时间', () => {
     expect(again.record?.decision).toBe('expired')
   })
 
-  it('没有确认接缝时不进入等待：不落记录、不迁移状态，按取消交回', async () => {
+  it('without a confirmation gate there is no wait: no record, no transition, and the call returns as cancelled', async () => {
     // 接缝缺失时若照旧进入等待，脱敏器与铸牌都不在，`args_redacted` 只能落原文——
     // 列名叫 redacted 而内容是原文，比不支持确认更糟。
     const store = new MemoryRunStore()
@@ -452,7 +452,7 @@ describe('会话内确认：人与时间', () => {
     const run = await store.get(RUN_ID)
     expect(run?.status).not.toBe('AwaitingConfirmation')
   })
-  it('单条确认到期发 confirmation.expired：载荷与落表记录一致，且早于那次调用的失败结果', async () => {
+  it('a confirmation expiring emits confirmation.expired with the stored fields, before that call fails', async () => {
     const harness = createHarness({ ttlMs: 30 })
     await harness.start()
 
@@ -494,7 +494,7 @@ describe('会话内确认：人与时间', () => {
     expect(types.indexOf('confirmation.expired')).toBeLessThan(types.indexOf('run.end'))
   })
 
-  it('取消 run 不发 confirmation.expired：这件事由 run.end 表达', async () => {
+  it('cancelling a run does not emit confirmation.expired, since run.end says it', async () => {
     const harness = createHarness({ ttlMs: 60_000 })
     await harness.start()
     await waitForConfirmation(harness.hub)
@@ -509,7 +509,7 @@ describe('会话内确认：人与时间', () => {
     expect(harness.decisions).toEqual([{ kind: 'cancelled' }])
   })
 
-  it('run 级超时在等待期间被暂停：到点不发 error{TIMEOUT}，确认后正常收口', async () => {
+  it('the run timeout is paused during the wait: no error{TIMEOUT} on expiry, and the run settles after confirming', async () => {
     const harness = createHarness({ ttlMs: 60_000 })
     await harness.start({ timeoutMs: 40 })
     const payload = await waitForConfirmation(harness.hub)
@@ -531,7 +531,7 @@ describe('会话内确认：人与时间', () => {
     expect(saved?.errorCode).toBeUndefined()
   })
 
-  it('gate 给的 expiresAt 优先于缺省 TTL：等待多久由调用方说了算', async () => {
+  it('the expiresAt from the gate wins over the default TTL, so the caller decides how long to wait', async () => {
     const store = new MemoryRunStore()
     const minted: Array<{ stepIndex: number; ttlMinutes: number }> = []
     const hub = new RunHub({
@@ -576,7 +576,7 @@ describe('会话内确认：人与时间', () => {
     await hub.shutdown(2000)
   })
 
-  it('过了有效期再来确认：不铸牌，按「已过期」回绝而不是发一张验不过的令牌', async () => {
+  it('confirming after expiry mints nothing and refuses as expired instead of handing out a token that cannot verify', async () => {
     const store = new MemoryRunStore()
     const minted: string[] = []
     const hub = new RunHub({
@@ -630,7 +630,7 @@ describe('会话内确认：人与时间', () => {
     expect(record).toBeUndefined()
   })
 
-  it('同一确认被裁决两次：第二次不改结论，并带回第一次的结果', async () => {
+  it('deciding twice keeps the first verdict and returns it unchanged', async () => {
     const harness = createHarness()
     await harness.start()
 
@@ -644,7 +644,7 @@ describe('会话内确认：人与时间', () => {
     await harness.hub.shutdown(2000)
   })
 
-  it('别人的 run、不存在的确认、非法 decision 各有各的错', async () => {
+  it('a run owned by someone else, an unknown confirmation, and an illegal decision each fail distinctly', async () => {
     const harness = createHarness()
     await harness.start()
     const payload = await waitForConfirmation(harness.hub)
@@ -673,8 +673,8 @@ describe('会话内确认：人与时间', () => {
   })
 })
 
-describe('会话内确认：取消与悬空 Promise', () => {
-  it('等待期间被取消：gate 的 Promise 必须落地，run 收口为 Cancelled', async () => {
+describe('in-session confirmation: cancellation and dangling promises', () => {
+  it('cancelling during the wait settles the gate promise and closes the run as Cancelled', async () => {
     const harness = createHarness()
     await harness.start()
     await waitForConfirmation(harness.hub)
@@ -691,7 +691,7 @@ describe('会话内确认：取消与悬空 Promise', () => {
     expect((await harness.store.get(RUN_ID))?.status).toBe('Cancelled')
   })
 
-  it('等待中的确认不会被 run 超时结掉：收口权只在裁决、取消与单卡到期', async () => {
+  it('a waiting confirmation is not closed by the run timeout: only a decision, a cancel, or card expiry may close it', async () => {
     const harness = createHarness({ ttlMs: 60_000 })
     await harness.start({ timeoutMs: 40 })
     await waitForConfirmation(harness.hub)
@@ -711,7 +711,7 @@ describe('会话内确认：取消与悬空 Promise', () => {
     expect((await harness.store.get(RUN_ID))?.status).toBe('Cancelled')
   })
 
-  it('run 结束后仍能从历史端点读到 confirmation.required，字段与记录一致', async () => {
+  it('confirmation.required stays readable from the history endpoint after the run ends, matching the record', async () => {
     const harness = createHarness()
     await harness.start()
     const payload = await waitForConfirmation(harness.hub)
@@ -726,7 +726,7 @@ describe('会话内确认：取消与悬空 Promise', () => {
   })
 })
 
-describe('createConfirmationGate：事件与记账用同一份 session', () => {
+describe('createConfirmationGate uses one session for both events and bookkeeping', () => {
   const request = {
     runId: RUN_ID,
     stepIndex: 7,
@@ -760,7 +760,7 @@ describe('createConfirmationGate：事件与记账用同一份 session', () => {
     emit: (type: 'confirmation.required', payload: unknown) => ({ v: 1 as const, seq: 9, runId: RUN_ID, type, at: new Date().toISOString(), payload }),
   }
 
-  it('发出的事件字段就是 session 的字段，返回的决策就是 session 的决策', async () => {
+  it('emitted event fields come from the session, and the returned decision is the session decision', async () => {
     const emitted: Array<{ type: string; payload: Record<string, unknown> }> = []
     const gate = createConfirmationGate({
       runId: RUN_ID,
@@ -778,7 +778,7 @@ describe('createConfirmationGate：事件与记账用同一份 session', () => {
     expect(JSON.stringify(emitted[0].payload)).not.toContain('sk-live-confirmation')
   })
 
-  it('run 已中止时不再打扰人；没能进入等待时按取消交回', async () => {
+  it('an aborted run stops bothering people, and a call that never reached the wait returns as cancelled', async () => {
     const aborted = new AbortController()
     aborted.abort('cancelled')
 
@@ -805,7 +805,7 @@ describe('createConfirmationGate：事件与记账用同一份 session', () => {
     await expect(notStarted.request(request)).resolves.toEqual({ kind: 'cancelled' })
   })
 
-  it('等待期间 run 被中止时，gate 立刻以取消结算，而不是等 ttl', async () => {
+  it('aborting the run during the wait settles the gate as cancelled right away instead of waiting for the ttl', async () => {
     // 生产实现必须响应 `signal`（S2 的契约）：只靠 runtime 侧兜底等于把等待交给超时，
     // 用户点了取消却要等 120 秒才看到结果。
     const controller = new AbortController()
@@ -944,8 +944,8 @@ class FlakyDecisionStore extends MemoryRunStore {
   }
 }
 
-describe('会话内确认：写入口径（归属、写失败、并发）', () => {
-  it('拿别人 run 的确认 id 打到自己的 run 上：404，且那条记录仍「在等」', async () => {
+describe('in-session confirmation: write semantics for ownership, write failures, and concurrency', () => {
+  it('posting a confirmation id that belongs to another run to your own run returns 404 and leaves that record pending', async () => {
     const store = new MemoryRunStore()
     const minted: Array<{ stepIndex: number; ttlMinutes: number }> = []
     const decisionsA: ConfirmationDecision[] = []
@@ -982,7 +982,7 @@ describe('会话内确认：写入口径（归属、写失败、并发）', () =
     await hubB.shutdown(2000)
   })
 
-  it('铸牌成功但写裁决撞锁：回 503 而不是 500，且这次不再铸第二枚', async () => {
+  it('a minted token with a locked decision write returns 503 rather than 500 and mints no second token', async () => {
     const store = new FlakyDecisionStore()
     store.failDecisions = 1
     const harness = createHarness({ store })
@@ -1003,7 +1003,7 @@ describe('会话内确认：写入口径（归属、写失败、并发）', () =
     await harness.hub.shutdown(2000)
   })
 
-  it('并发 begin：一个 run 只挂一张待决卡', async () => {
+  it('concurrent begins attach one pending card per run', async () => {
     const store = new MemoryRunStore()
     const minted: Array<{ stepIndex: number; ttlMinutes: number }> = []
     const hub = buildHub(store, minted)

@@ -7,7 +7,7 @@ afterEach(() => {
 })
 
 describe('createFetchTransport', () => {
-  it('合并绑定 Header，并原样覆盖 Authorization', async () => {
+  it('merges binding headers and overrides Authorization as given', async () => {
     const fetchMock = vi.fn(
       async (_url: string, _init?: RequestInit) => new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } })
     )

@@ -11,8 +11,8 @@ function headersOf(init?: RequestInit): Headers {
   return new Headers(init?.headers)
 }
 
-describe('LodestarClient 事件与审计分页', () => {
-  it('拼接分页参数并解析响应', async () => {
+describe('LodestarClient event and audit paging', () => {
+  it('builds the paging query and parses the response', async () => {
     const urls: string[] = []
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input)
@@ -45,7 +45,7 @@ describe('LodestarClient 事件与审计分页', () => {
 })
 
 describe('LodestarClient', () => {
-  it('创建、查询与列出 run，并携带身份 Header', async () => {
+  it('creates, gets, and lists runs while carrying the identity header', async () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input)
       if (url.endsWith('/runs') && init?.method === 'POST') return json({ runId: 'run-1' }, 202)
@@ -82,7 +82,7 @@ describe('LodestarClient', () => {
     expect(String(fetchMock.mock.calls[2][0])).toContain('/runs?status=Completed&limit=10')
   })
 
-  it('cancelRun 恒发 JSON 空对象：声明了 content-type 却没 body 会被服务端判成非法 JSON', async () => {
+  it('cancelRun always sends an empty JSON object, since a content-type without a body reads as illegal JSON server-side', async () => {
     const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => json({}, 202))
 
     const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock as unknown as typeof fetch })
@@ -95,7 +95,7 @@ describe('LodestarClient', () => {
     expect(headersOf(init).get('content-type')).toBe('application/json')
   })
 
-  it('把 HTTP 404 映射为 LodestarError', async () => {
+  it('maps an HTTP 404 to a LodestarError', async () => {
     const client = createLodestarClient({
       baseUrl: 'https://example.test',
       fetch: vi.fn(async () => json({ message: 'run_not_found' }, 404)) as unknown as typeof fetch,
@@ -104,7 +104,7 @@ describe('LodestarClient', () => {
     await expect(client.getRun('missing')).rejects.toMatchObject({ code: 'NOT_FOUND', status: 404 })
   })
 
-  it('findRunByIdempotencyKey 打对路径并把键转义', async () => {
+  it('findRunByIdempotencyKey hits the right path and escapes the key', async () => {
     const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => json({ runId: 'run-1', status: 'Running' }))
 
     const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock as unknown as typeof fetch })
@@ -115,7 +115,7 @@ describe('LodestarClient', () => {
     expect(found).toEqual({ runId: 'run-1', status: 'Running' })
   })
 
-  it('findRunByIdempotencyKey 命中 404 时返回 undefined 而不是抛错', async () => {
+  it('findRunByIdempotencyKey returns undefined on a 404 instead of throwing', async () => {
     const client = createLodestarClient({
       baseUrl: 'https://example.test',
       fetch: vi.fn(async () => json({ message: 'run_not_found' }, 404)) as unknown as typeof fetch,
@@ -125,7 +125,7 @@ describe('LodestarClient', () => {
     await expect(client.findRunByIdempotencyKey('unknown-key')).resolves.toBeUndefined()
   })
 
-  it('findRunByIdempotencyKey 的其他失败照常抛出', async () => {
+  it('findRunByIdempotencyKey still throws on other failures', async () => {
     const client = createLodestarClient({
       baseUrl: 'https://example.test',
       fetch: vi.fn(async () => json({ message: 'boom' }, 500)) as unknown as typeof fetch,
@@ -134,7 +134,7 @@ describe('LodestarClient', () => {
     await expect(client.findRunByIdempotencyKey('key-1')).rejects.toMatchObject({ code: 'UPSTREAM_UNAVAILABLE' })
   })
 
-  it('解析 SSE，忽略心跳，并发送 Last-Event-ID', async () => {
+  it('parses SSE, skips heartbeats, and sends Last-Event-ID', async () => {
     const encoder = new TextEncoder()
     const first = { v: 1, seq: 6, runId: 'run-1', type: 'message.delta', at: '2026-11-30T00:00:00.000Z', payload: { text: '你' } }
     const second = { v: 1, seq: 7, runId: 'run-1', type: 'run.end', at: '2026-11-30T00:00:01.000Z', payload: { status: 'completed' } }
@@ -160,7 +160,7 @@ describe('LodestarClient', () => {
     expect(headersOf(fetchMock.mock.calls[0][1]).get('last-event-id')).toBe('5')
   })
 
-  it('EOF 未收到 run.end 时判 stream error', async () => {
+  it('an EOF without run.end counts as a stream error', async () => {
     const encoder = new TextEncoder()
     const body = new ReadableStream({
       start(controller) {
@@ -178,7 +178,7 @@ describe('LodestarClient', () => {
     await expect(client.subscribeEvents('run-1', { onEvent: () => {} })).rejects.toMatchObject({ code: 'STREAM_ERROR' })
   })
 
-  it('可重试断流会携带 Last-Event-ID 重连', async () => {
+  it('a retryable stream break reconnects with Last-Event-ID', async () => {
     const encoder = new TextEncoder()
     const first = new ReadableStream({
       start(controller) {
@@ -214,7 +214,7 @@ describe('LodestarClient', () => {
     expect(onEnd).toHaveBeenCalledOnce()
   })
 
-  it('DOMException abort 映射为 ABORTED', async () => {
+  it('a DOMException abort maps to ABORTED', async () => {
     const client = createLodestarClient({
       baseUrl: 'https://example.test',
       fetch: vi.fn(async () => {
@@ -225,7 +225,7 @@ describe('LodestarClient', () => {
     await expect(client.getRun('run-1')).rejects.toMatchObject({ code: 'ABORTED' })
   })
 
-  it('创建请求接 signal：中止时抛 ABORTED，不归成网络错误', async () => {
+  it('the create request honours the signal: an abort throws ABORTED rather than a network error', async () => {
     const controller = new AbortController()
     const seen: (AbortSignal | null | undefined)[] = []
     const client = createLodestarClient({
@@ -245,7 +245,7 @@ describe('LodestarClient', () => {
     expect(seen[0]?.aborted).toBe(true)
   })
 
-  it('把网络异常映射为 NETWORK_ERROR', async () => {
+  it('maps a network failure to NETWORK_ERROR', async () => {
     const client = createLodestarClient({
       baseUrl: 'https://example.test',
       fetch: vi.fn(async () => {
@@ -258,8 +258,8 @@ describe('LodestarClient', () => {
   })
 })
 
-describe('确认端点', () => {
-  it('POST 到确认路径，恒发 JSON body，comment 只随 comment 决策上行', async () => {
+describe('confirmation endpoints', () => {
+  it('posts to the confirmation path with a JSON body, sending a comment only with the comment decision', async () => {
     const calls: { url: string; init?: RequestInit }[] = []
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       calls.push({ url: String(input), init })
@@ -295,7 +295,7 @@ describe('确认端点', () => {
     ])
   })
 
-  it('4xx 解析成可判别的确认码，409 把服务端既有结论留在 details 里', async () => {
+  it('a 4xx parses into a distinguishable confirmation code, and a 409 keeps the server verdict in details', async () => {
     const cases = [
       { status: 404, body: { error: 'confirmation_not_found' }, code: 'confirmation_not_found' },
       { status: 409, body: { error: 'confirmation_already_decided', decision: 'expired' }, code: 'confirmation_already_decided' },
@@ -330,8 +330,8 @@ describe('确认端点', () => {
   })
 })
 
-describe('归档与路由级错误码', () => {
-  it('listRuns 透传 includeArchived，不传时不带该参数', async () => {
+describe('archiving and route-level error codes', () => {
+  it('listRuns forwards includeArchived and omits it when unset', async () => {
     const urls: string[] = []
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       urls.push(String(input))
@@ -350,7 +350,7 @@ describe('归档与路由级错误码', () => {
     expect(urls[2]).toBe('https://example.test/runs')
   })
 
-  it('已归档 run 的详情照常解析，archived 为 true 且 run.archivedAt 是 ISO 串', async () => {
+  it('an archived run still parses, with archived true and run.archivedAt as an ISO string', async () => {
     const client = createLodestarClient({
       baseUrl: 'https://example.test',
       // 与 apps/server/src/http.ts:149 的真实响应同形：`{ run, archived, invocations }`，归档时间在 run 上。
@@ -378,7 +378,7 @@ describe('归档与路由级错误码', () => {
     expect(detail.run.archivedAt).toBe('2026-12-01T00:00:00.000Z')
   })
 
-  it('run_archived 404 被解析成可判别的错误码，不退化成 NOT_FOUND', async () => {
+  it('a run_archived 404 parses into its own code instead of degrading to NOT_FOUND', async () => {
     const client = createLodestarClient({
       baseUrl: 'https://example.test',
       fetch: vi.fn(async () => json({ error: 'run_archived' }, 404)) as unknown as typeof fetch,
@@ -388,7 +388,7 @@ describe('归档与路由级错误码', () => {
     await expect(client.getRunEvents('run-1')).rejects.toMatchObject({ code: 'run_archived', status: 404 })
   })
 
-  it('未知的 code 不会吞掉已知的 error：取 [code, error] 里第一个能识别的', async () => {
+  it('an unknown code does not swallow a known error: the first recognizable value of code and error wins', async () => {
     const client = createLodestarClient({
       baseUrl: 'https://example.test',
       fetch: vi.fn(async () => json({ code: 'SOMETHING_ELSE', error: 'run_archived' }, 404)) as unknown as typeof fetch,
@@ -398,7 +398,7 @@ describe('归档与路由级错误码', () => {
     await expect(client.getRunEvents('run-1')).rejects.toMatchObject({ code: 'run_archived', status: 404 })
   })
 
-  it('两个候选都合法时取 `code`：任务级错误体优先于路由级', async () => {
+  it('when both candidates are valid code wins, so the task-level body outranks the route-level one', async () => {
     const client = createLodestarClient({
       baseUrl: 'https://example.test',
       fetch: vi.fn(async () => json({ code: 'INTERNAL', error: 'run_archived' }, 500)) as unknown as typeof fetch,
@@ -408,7 +408,7 @@ describe('归档与路由级错误码', () => {
     await expect(client.getRunEvents('run-1')).rejects.toMatchObject({ code: 'INTERNAL', status: 500 })
   })
 
-  it('missing_permissions 401 被解析成可判别的错误码，不退化成 UNAUTHENTICATED', async () => {
+  it('a missing_permissions 401 parses into its own code instead of degrading to UNAUTHENTICATED', async () => {
     const client = createLodestarClient({
       baseUrl: 'https://example.test',
       fetch: vi.fn(async () => json({ error: 'missing_permissions', message: '缺少 X-Lodestar-Permissions 请求头' }, 401)) as unknown as typeof fetch,
@@ -418,7 +418,7 @@ describe('归档与路由级错误码', () => {
     await expect(client.listRuns()).rejects.toMatchObject({ code: 'missing_permissions', status: 401 })
   })
 
-  it('四个身份头错误码各自可判别，不合并成一个 UNAUTHENTICATED', async () => {
+  it('the four identity header codes stay distinguishable instead of collapsing into UNAUTHENTICATED', async () => {
     // 与 apps/server/src/identity.ts:18 的 IdentityErrorCode 一一对应（http.ts:42 原样回 { error: code }）。
     const identityCodes = ['missing_identity', 'missing_credential', 'missing_permissions', 'invalid_identity'] as const
 

@@ -56,7 +56,7 @@ const files = (patch: Partial<CapsetFiles> = {}): CapsetFiles => ({
 })
 
 describe('compileCapset', () => {
-  it('合法包编译出注册表', () => {
+  it('compiles a valid capset into a registry', () => {
     const capset = compileCapset(files(), schemas)
 
     expect(capset.manifest.name).toBe('water-alarm')
@@ -64,7 +64,7 @@ describe('compileCapset', () => {
     expect(capset.diagnostics).toEqual([])
   })
 
-  it('C1 写工具被 Schema 拒绝，错误指向具体文件', () => {
+  it('rejects a C1 write tool in the schema and points at the offending file', () => {
     const bad = { ...closeTool, granularity: 'C1' }
 
     expect(() => compileCapset(files({ tools: { 'alarm.close.json': bad }, bindings: { 'alarm.close.json': closeBinding } }), schemas)).toThrow(CapsetLoadError)
@@ -78,17 +78,17 @@ describe('compileCapset', () => {
     }
   })
 
-  it('缺少同名绑定时报错', () => {
+  it('fails when a tool has no binding of the same name', () => {
     expect(() => compileCapset(files({ bindings: {} }), schemas)).toThrow(CapsetLoadError)
   })
 
-  it('绑定指向不存在的工具时报错', () => {
+  it('fails when a binding points at a tool that does not exist', () => {
     expect(() =>
       compileCapset(files({ bindings: { 'ghost.json': { tool: 'ghost.tool', request: { type: 'http', method: 'GET', path: '/x' } } } }), schemas)
     ).toThrow(CapsetLoadError)
   })
 
-  it('capabilities.missing 的工具不注册，也不要求绑定', () => {
+  it('tools listed under capabilities.missing are not registered and need no binding', () => {
     const capset = compileCapset(
       files({
         manifest: {
@@ -108,25 +108,25 @@ describe('compileCapset', () => {
     expect(capset.diagnostics).toEqual([{ kind: 'missing', tool: 'alarm.close', reason: '无专用关闭接口' }])
   })
 
-  it('未在 capabilities 声明的工具被拒', () => {
+  it('rejects a tool that is not declared under capabilities', () => {
     const badManifest = { ...manifest, capabilities: { supported: [] } }
 
     expect(() => compileCapset(files({ manifest: badManifest }), schemas)).toThrow(CapsetLoadError)
   })
 
-  it('同名绑定出现在两个文件时被拒', () => {
+  it('rejects the same binding name appearing in two files', () => {
     const bindings = { 'a.json': queryBinding, 'b.json': queryBinding }
 
     expect(() => compileCapset(files({ bindings }), schemas)).toThrow(CapsetLoadError)
   })
 
-  it('只读工具不能绑定 PUT/PATCH/DELETE', () => {
+  it('read tools cannot bind PUT/PATCH/DELETE', () => {
     const badBinding = { ...queryBinding, request: { ...queryBinding.request, method: 'DELETE' } }
 
     expect(() => compileCapset(files({ bindings: { 'alarm.query.json': badBinding } }), schemas)).toThrow(CapsetLoadError)
   })
 
-  it('写类工具不能使用 GET', () => {
+  it('write kinds cannot use GET', () => {
     const closeManifest = { ...manifest, capabilities: { supported: ['alarm.close'] } }
     const badBinding = { ...closeBinding, request: { ...closeBinding.request, method: 'GET' } }
 
@@ -135,7 +135,7 @@ describe('compileCapset', () => {
     ).toThrow(CapsetLoadError)
   })
 
-  it('写类工具缺 verify 时装载失败，successWhen 不能顶替', () => {
+  it('loading fails when a write tool has no verify, and successWhen does not substitute', () => {
     const closeManifest = { ...manifest, capabilities: { supported: ['alarm.close'] } }
     // closeBinding 自带 successWhen：旧规则下能过，新规则必须拦下——「回 0 就当成功」不是后置核验。
     const attempt = () =>
@@ -155,14 +155,14 @@ describe('compileCapset', () => {
     }
   })
 
-  it('只读工具缺 verify 不受约束', () => {
+  it('read tools are not required to declare verify', () => {
     // queryBinding 没有 verify：写类才必需，读类不误伤。
     const capset = compileCapset(files(), schemas)
 
     expect(capset.registry.names()).toEqual(['alarm.query'])
   })
 
-  it('只读工具上声明 verify 时目标同样要过校验（成员内看不到就挂起）', () => {
+  it('a verify declared on a read tool is validated the same way, and deferred when its target is not visible in the member', () => {
     const badBinding = {
       ...queryBinding,
       verify: { tool: 'ghost.query', args: {}, expect: { path: '$.ok', equals: true } },
@@ -172,7 +172,7 @@ describe('compileCapset', () => {
     expect(capset.pendingVerifies).toEqual([{ tool: 'alarm.query', target: 'ghost.query', file: 'bindings/alarm.query.json' }])
   })
 
-  it('按 inputSchema 生成入参校验器', () => {
+  it('builds an input validator from inputSchema', () => {
     const constrained = {
       ...queryTool,
       inputSchema: { type: 'object', required: ['station'], properties: { station: { type: 'string' } } },
@@ -185,13 +185,13 @@ describe('compileCapset', () => {
     expect(validate?.({})).toMatchObject({ ok: false })
   })
 
-  it('inputSchema 无法编译时启动失败', () => {
+  it('startup fails when inputSchema cannot be compiled', () => {
     const broken = { ...queryTool, inputSchema: { type: 'nonsense' } }
 
     expect(() => compileCapset(files({ tools: { 'alarm.query.json': broken } }), schemas)).toThrow(CapsetLoadError)
   })
 
-  it('按 outputSchema 生成出参校验器，编译一次挂到注册项上', () => {
+  it('builds an output validator from outputSchema and attaches it to the registry entry once', () => {
     const constrained = {
       ...queryTool,
       outputSchema: { type: 'object', required: ['items'], properties: { items: { type: 'array' } } },
@@ -206,7 +206,7 @@ describe('compileCapset', () => {
     expect(capset.registry.get('alarm.query')?.validateOutput).toBe(validate)
   })
 
-  it('outputSchema 无法编译时启动失败，错误指向 /outputSchema', () => {
+  it('startup fails when outputSchema cannot be compiled, pointing at /outputSchema', () => {
     const broken = { ...queryTool, outputSchema: { type: 'object', required: 'items' } }
 
     try {
@@ -219,7 +219,7 @@ describe('compileCapset', () => {
     }
   })
 
-  it('extract 表达式复用 core 的路径语法', () => {
+  it('extract expressions reuse the core path syntax', () => {
     const build = (extract: Record<string, string>) => ({ ...queryBinding, request: { ...queryBinding.request, extract } })
 
     expect(() => compileCapset(files({ bindings: { 'alarm.query.json': build({ items: 'result.list' }) } }), schemas)).toThrow(CapsetLoadError)
@@ -230,13 +230,13 @@ describe('compileCapset', () => {
     expect(ok.registry.names()).toEqual(['alarm.query'])
   })
 
-  it('capset.json 缺 capabilities 时被拒', () => {
+  it('capset.json without capabilities is rejected', () => {
     const bad = { name: 'x', version: '1.0.0', requiresKernel: '^1.0.0' }
 
     expect(() => compileCapset(files({ manifest: bad }), schemas)).toThrow(CapsetLoadError)
   })
 
-  describe('dataScope 装载期准入', () => {
+  describe('dataScope admission at load time', () => {
     const scoped = (patch: Record<string, unknown> = {}) => ({ ...manifest, ...patch })
 
     // binding 用的路径是 /api/alert/data/list；这里把它声明成 actor，隔离出「端点没表态」这一种缺陷。
@@ -250,7 +250,7 @@ describe('compileCapset', () => {
       },
     })
 
-    it('off 策略下未声明也能装载，只在盘点里点名', () => {
+    it('under the off policy an undeclared endpoint still loads and is only named in the inventory', () => {
       const capset = compileCapset(files({ manifest: undeclaredManifest }), schemas)
 
       expect(capset.dataScopes.endpoints.map((endpoint) => endpoint.name)).toEqual(['accountAlarms', 'pipeHistory', 'deviceTypes'])
@@ -259,7 +259,7 @@ describe('compileCapset', () => {
       expect(capset.dataScopes.unsourced).toEqual([])
     })
 
-    it('require 策略下未声明拒绝装载，并点名是哪个 source', () => {
+    it('under require an undeclared endpoint blocks the load and names the source', () => {
       const attempt = () => compileCapset(files({ manifest: undeclaredManifest }), schemas, { dataScopePolicy: 'require' })
 
       expect(attempt).toThrow(CapsetLoadError)
@@ -273,7 +273,7 @@ describe('compileCapset', () => {
       }
     })
 
-    it('require 策略下 actor 与 global 都放行', () => {
+    it('under require both actor and global are accepted', () => {
       const declared = scoped({
         sources: {
           ...covered,
@@ -287,7 +287,7 @@ describe('compileCapset', () => {
       expect(capset.dataScopes.global.map((endpoint) => endpoint.name)).toEqual(['dictTypes'])
     })
 
-    it('require 策略下出站路径没有 source 声明也拒绝装载，问题指向 binding', () => {
+    it('under require a binding path with no declared source blocks the load and the issue points at the binding', () => {
       const attempt = () => compileCapset(files({ manifest }), schemas, { dataScopePolicy: 'require' })
 
       expect(attempt).toThrow(CapsetLoadError)
@@ -306,13 +306,13 @@ describe('compileCapset', () => {
       }
     })
 
-    it('off 策略下交叉缺失不拦，但计入盘点', () => {
+    it('under off a cross-miss is not blocked but is counted in the inventory', () => {
       const capset = compileCapset(files({ manifest }), schemas)
 
       expect(capset.dataScopes.unsourced).toEqual([{ tools: ['alarm.query'], method: 'GET', path: '/api/alert/data/list' }])
     })
 
-    it('同一路径被多个工具引用时只报一条，但点名全部工具', () => {
+    it('one path used by several tools yields a single issue naming all of them', () => {
       const second = { ...queryTool, name: 'alarm.list' }
       const secondBinding = { tool: 'alarm.list', request: { type: 'http', method: 'GET', path: '/api/alert/data/list' } }
 
@@ -340,7 +340,7 @@ describe('compileCapset', () => {
       expect(failure.dataScopes?.unsourced).toEqual([{ tools: ['alarm.query', 'alarm.list'], method: 'GET', path: '/api/alert/data/list' }])
     })
 
-    it('声明了 GET 不能覆盖同路径的 POST：写端点不许搭读端点的便车', () => {
+    it('declaring GET does not cover POST on the same path: a write endpoint cannot ride on a read endpoint', () => {
       const attempt = () =>
         compileCapset(
           files({
@@ -367,7 +367,7 @@ describe('compileCapset', () => {
       }
     })
 
-    it('同一路径的 GET 与 POST 都声明后才放行', () => {
+    it('both GET and POST must be declared on the same path before it passes', () => {
       const both = {
         accountAlarms: { method: 'GET', path: '/api/alert/data/list', dataScope: 'actor' },
         accountAlarmsWrite: { method: 'POST', path: '/api/alert/data/list', dataScope: 'actor' },
@@ -385,7 +385,7 @@ describe('compileCapset', () => {
       expect(capset.dataScopes.unsourced).toEqual([])
     })
 
-    it('占位名不一致时报「模板串必须逐字一致」，而不是让人去建 source', () => {
+    it('a placeholder name mismatch reports that templates must match verbatim instead of asking for a new source', () => {
       const templates = {
         manifest: {
           ...manifest,
@@ -421,7 +421,7 @@ describe('compileCapset', () => {
   })
 })
 
-describe('path 占位与 pathParams 的对称性', () => {
+describe('symmetry between path placeholders and pathParams', () => {
   const deviceTool = { ...queryTool, name: 'device.get', domain: 'device', title: '查询设备', permissions: ['device:read'] }
   const deviceFiles = (request: Record<string, unknown>): CapsetFiles => ({
     manifest: { ...manifest, capabilities: { supported: ['device.get'] } },
@@ -429,13 +429,13 @@ describe('path 占位与 pathParams 的对称性', () => {
     bindings: { 'device.get.json': { tool: 'device.get', request: { type: 'http', method: 'GET', path: '/api/device/{deviceId}', ...request } } },
   })
 
-  it('占位与 pathParams 一一对应时正常装载', () => {
+  it('loads normally when placeholders and pathParams match one to one', () => {
     const capset = compileCapset(deviceFiles({ pathParams: { deviceId: '$.deviceId' } }), schemas)
 
     expect(capset.registry.names()).toEqual(['device.get'])
   })
 
-  it('path 里的占位没有给值时报错，问题指向 pathParams', () => {
+  it('fails when a placeholder in path has no value, pointing at pathParams', () => {
     const attempt = () => compileCapset(deviceFiles({}), schemas)
 
     expect(attempt).toThrow(CapsetLoadError)
@@ -452,7 +452,7 @@ describe('path 占位与 pathParams 的对称性', () => {
     }
   })
 
-  it('pathParams 里有 path 不存在的键时报错', () => {
+  it('fails when pathParams has a key that path does not use', () => {
     const attempt = () => compileCapset(deviceFiles({ pathParams: { deviceId: '$.deviceId', deviceName: '$.name' } }), schemas)
 
     expect(attempt).toThrow(CapsetLoadError)
@@ -469,11 +469,11 @@ describe('path 占位与 pathParams 的对称性', () => {
     }
   })
 
-  it('占位校验与 dataScope 策略无关：off 策略下照样报错', () => {
+  it('placeholder validation is independent of the dataScope policy: it still fails under off', () => {
     expect(() => compileCapset(deviceFiles({ pathParams: { wrong: '$.x' } }), schemas, { dataScopePolicy: 'off' })).toThrow(CapsetLoadError)
   })
 
-  it('pathParams 的值必须是与 query 同一套表达式', () => {
+  it('pathParams values must use the same expression syntax as query', () => {
     const attempt = () => compileCapset(deviceFiles({ pathParams: { deviceId: 'deviceId' } }), schemas)
 
     expect(attempt).toThrow(CapsetLoadError)
@@ -487,14 +487,14 @@ describe('path 占位与 pathParams 的对称性', () => {
   })
 })
 
-describe('读类工具的审计表态', () => {
+describe('audit declarations for read tools', () => {
   const readWith = (audit: unknown): CapsetFiles => ({
     manifest,
     tools: { 'alarm.query.json': { ...queryTool, audit } },
     bindings: { 'alarm.query.json': queryBinding },
   })
 
-  it('audit 缺 logInput 时装载失败，问题指向 /audit/logInput', () => {
+  it('loading fails when audit omits logInput, pointing at /audit/logInput', () => {
     const attempt = () => compileCapset(readWith({}), schemas)
 
     expect(attempt).toThrow(CapsetLoadError)
@@ -511,18 +511,18 @@ describe('读类工具的审计表态', () => {
     }
   })
 
-  it('logInput: false 是合法表态：闸门管有没有表态，不管表态成什么', () => {
+  it('logInput: false is a valid declaration: the gate checks that a decision was made, not what it says', () => {
     const capset = compileCapset(readWith({ logInput: false }), schemas)
 
     expect(capset.registry.names()).toEqual(['alarm.query'])
   })
 
-  it('logInput 不是布尔值时仍被拒（表态必须是真表态）', () => {
+  it('a non-boolean logInput is still rejected: the declaration must be real', () => {
     expect(() => compileCapset(readWith({ logInput: 'yes' }), schemas)).toThrow(CapsetLoadError)
   })
 })
 
-describe('写类工具的后置核验目标', () => {
+describe('post-write verify targets for write tools', () => {
   const ackTool = { ...closeTool, name: 'alarm.ack', title: '确认报警', permissions: ['alarm:read', 'alarm:ack'] }
   const verifyTo = (tool: string) => ({ tool, args: { ids: '$.ids' }, expect: { path: '$.ok', equals: true } })
   const writeManifest = { ...manifest, capabilities: { supported: ['alarm.query', 'alarm.close', 'alarm.ack'] } }
@@ -537,13 +537,13 @@ describe('写类工具的后置核验目标', () => {
     },
   })
 
-  it('核验目标指向只读工具时正常装载', () => {
+  it('loads normally when the verify target is a read tool', () => {
     const capset = compileCapset(writeFiles('alarm.query'), schemas)
 
     expect(capset.registry.names()).toEqual(['alarm.query', 'alarm.close', 'alarm.ack'])
   })
 
-  it('核验目标不能是写类工具', () => {
+  it('the verify target cannot be a write tool', () => {
     const attempt = () => compileCapset(writeFiles('alarm.ack'), schemas)
 
     expect(attempt).toThrow(CapsetLoadError)
@@ -560,7 +560,7 @@ describe('写类工具的后置核验目标', () => {
     }
   })
 
-  it('成员里找不到的核验目标先挂起，留给装配层按合并 registry 判', () => {
+  it('a verify target missing from the member is deferred to the index layer, which checks the merged registry', () => {
     // 单包编译时没有兄弟成员，「找不到」不等于「不存在」，所以这里不报错、只记录。
     const capset = compileCapset(writeFiles('ghost.query'), schemas)
 
@@ -590,7 +590,7 @@ describe('compileIndex', () => {
   const alarm = () => compileCapset(files(), schemas)
   const pump = () => compileCapset({ manifest: pumpManifest, tools: { 'pump.query.json': pumpTool }, bindings: { 'pump.query.json': pumpBinding } }, schemas)
 
-  it('合并成员后是扁平注册表，并记录来源', () => {
+  it('merging members yields a flat registry that records where each tool came from', () => {
     const index = compileIndex(indexFiles([{ dir: 'alarm' }, { dir: 'pump' }]), memberOf(alarm(), pump()), schemas)
 
     expect(index.kind).toBe('index')
@@ -604,7 +604,7 @@ describe('compileIndex', () => {
     expect(provenance).toEqual({ capset: 'water-pump', version: '0.2.0', dir: 'pump' })
   })
 
-  it('成员之间工具重名时报错并指出双方成员', () => {
+  it('a tool name collision between members fails and names both members', () => {
     const duplicated = compileCapset(
       {
         manifest: { ...pumpManifest, capabilities: { supported: ['alarm.query'] }, name: 'water-other' },
@@ -632,7 +632,7 @@ describe('compileIndex', () => {
     }
   })
 
-  it('成员包名重复时报错', () => {
+  it('duplicate member directory names fail', () => {
     const twin = compileCapset(
       {
         manifest: { ...manifest, name: 'water-alarm', capabilities: { supported: ['alarm.query'] } },
@@ -654,13 +654,13 @@ describe('compileIndex', () => {
     ).toThrow(CapsetLoadError)
   })
 
-  it('装配清单目录不允许带 tools/', () => {
+  it('an index directory must not contain tools/', () => {
     expect(() => compileIndex(indexFiles([{ dir: 'alarm' }], { tools: { 'x.json': queryTool } }), [{ dir: 'alarm', compiled: alarm() }], schemas)).toThrow(
       CapsetLoadError
     )
   })
 
-  it('optional 成员缺失降级为诊断，不阻断', () => {
+  it('a missing optional member degrades to a diagnostic instead of blocking', () => {
     const index = compileIndex(indexFiles([{ dir: 'alarm' }, { dir: 'pump', optional: true }]), [{ dir: 'alarm', compiled: alarm() }], schemas, [
       { dir: 'pump', reason: '读取失败：ENOENT' },
     ])
@@ -669,7 +669,7 @@ describe('compileIndex', () => {
     expect(index.diagnostics).toEqual([{ kind: 'member-missing', source: 'pump', reason: '读取失败：ENOENT' }])
   })
 
-  it('成员端点合并成一份盘点，标签带成员目录', () => {
+  it('member endpoints merge into one inventory whose labels carry the member directory', () => {
     const alarmWithSource = compileCapset(
       files({ manifest: { ...manifest, sources: { list: { method: 'GET', path: '/api/list', dataScope: 'global' } } } }),
       schemas
@@ -680,7 +680,7 @@ describe('compileIndex', () => {
     expect(index.dataScopes.undeclared).toEqual([])
   })
 
-  it('require 策略下任一成员缺声明，整包都装不起来', () => {
+  it('under require any member with an undeclared endpoint blocks the whole index', () => {
     const alarmWithSource = compileCapset(files({ manifest: { ...manifest, sources: { list: { method: 'GET', path: '/api/list' } } } }), schemas)
 
     expect(() =>
@@ -690,13 +690,13 @@ describe('compileIndex', () => {
     ).toThrow(CapsetLoadError)
   })
 
-  it('成员不能再次声明 members', () => {
+  it('a member cannot declare members again', () => {
     const nested = { ...manifest, members: [{ dir: 'alarm' }] }
 
     expect(() => compileCapset(files({ manifest: nested }), schemas)).toThrow(CapsetLoadError)
   })
 
-  describe('跨成员的核验目标', () => {
+  describe('verify targets across members', () => {
     const verifyTo = (tool: string) => ({ tool, args: {}, expect: { path: '$.ok', equals: true } })
     const readerTool = { ...queryTool, name: 'lookup.read', domain: 'lookup', permissions: ['lookup:read'] }
     const syncTool = { ...closeTool, name: 'data.sync', domain: 'data', permissions: ['data:read', 'data:sync'] }
@@ -735,13 +735,13 @@ describe('compileIndex', () => {
         schemas
       )
 
-    it('目标在兄弟成员里时按合并后的 registry 通过', () => {
+    it('a verify target in a sibling member passes against the merged registry', () => {
       const index = indexOf('lookup.read')
 
       expect(index.registry.get('alarm.close')?.binding.verify?.tool).toBe('lookup.read')
     })
 
-    it('合并后仍然找不到才失败，问题带成员来源', () => {
+    it('it fails only when the merged registry still lacks the target, and the issue carries the member origin', () => {
       expect(() => indexOf('ghost.read')).toThrow(CapsetLoadError)
       try {
         indexOf('ghost.read')
@@ -757,7 +757,7 @@ describe('compileIndex', () => {
       }
     })
 
-    it('跨成员指向写类工具同样被拒', () => {
+    it('a cross-member target that is a write tool is rejected too', () => {
       expect(() => indexOf('data.sync')).toThrow(CapsetLoadError)
       try {
         indexOf('data.sync')
@@ -773,7 +773,7 @@ describe('compileIndex', () => {
       }
     })
 
-    it('目标可能住在缺席的 optional 成员里时，文案点明它事实上是必需的', () => {
+    it('when the target may live in an absent optional member, the message states that the member is effectively required', () => {
       const attempt = () =>
         compileIndex(indexFiles([{ dir: 'alarm' }, { dir: 'pump', optional: true }]), [{ dir: 'alarm', compiled: writerMember('pump.read') }], schemas, [
           { dir: 'pump', reason: '读取失败：ENOENT' },

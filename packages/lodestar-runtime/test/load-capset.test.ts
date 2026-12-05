@@ -99,7 +99,7 @@ async function requireFailure(dir: string): Promise<CapsetLoadError> {
 }
 
 describe('loadCapset', () => {
-  it('读取目录并编译出注册表', async () => {
+  it('reads a directory and compiles a registry', async () => {
     const dir = await packDir(validFiles)
     const capset = await loadCapset({ dir, schemas })
 
@@ -107,20 +107,20 @@ describe('loadCapset', () => {
     expect(capset.registry.names()).toEqual(['alarm.query'])
   })
 
-  it('JSON 损坏时错误指向具体文件', async () => {
+  it('a broken JSON file is reported against that file', async () => {
     const dir = await packDir({ ...validFiles, 'tools/alarm.query.json': '{oops' })
     const issues = await issuesOf(dir)
 
     expect(issues).toEqual([expect.objectContaining({ file: 'tools/alarm.query.json' })])
   })
 
-  it('缺少 capset.json 时直接失败', async () => {
+  it('fails outright when capset.json is missing', async () => {
     const dir = await packDir({ 'tools/alarm.query.json': queryTool })
 
     await expect(loadCapset({ dir, schemas })).rejects.toBeInstanceOf(CapsetLoadError)
   })
 
-  it('声明支持的能力没有工具时报错', async () => {
+  it('fails when a declared capability has no tool', async () => {
     const dir = await packDir({
       'capset.json': { ...manifest, capabilities: { supported: ['alarm.missing'] } },
       'tools/alarm.query.json': queryTool,
@@ -131,7 +131,7 @@ describe('loadCapset', () => {
     expect(issues.some((issue) => issue.file === 'capset.json')).toBe(true)
   })
 
-  it('单包装载时核验目标不在本集内，装载即失败', async () => {
+  it('a standalone load fails when the verify target is not in this capset', async () => {
     // 单包没有兄弟成员接手跨成员核验目标：留到运行期才报，就等于「写已经出站、模型还重试」。
     const dir = await packDir({
       'capset.json': { ...manifest, capabilities: { supported: ['alarm.query', 'alarm.close'] } },
@@ -152,7 +152,7 @@ describe('loadCapset', () => {
     ])
   })
 
-  it('单包装载时核验目标在本集内则照常装载', async () => {
+  it('a standalone load proceeds when the verify target is in this capset', async () => {
     const dir = await packDir({
       'capset.json': { ...manifest, capabilities: { supported: ['alarm.query', 'alarm.close'] } },
       'tools/alarm.query.json': queryTool,
@@ -189,8 +189,8 @@ const memberFiles = (dir: string, name: string) => ({
   [`${dir}/bindings/alarm.query.json`]: queryBinding,
 })
 
-describe('loadCapset 装配清单', () => {
-  it('展开成员后得到扁平注册表', async () => {
+describe('loadCapset with an index manifest', () => {
+  it('expanding members yields a flat registry', async () => {
     const dir = await packDir({
       'capset.json': indexManifest([{ dir: 'alarm' }, { dir: 'pump' }]),
       ...memberFiles('alarm', 'water-alarm'),
@@ -206,7 +206,7 @@ describe('loadCapset 装配清单', () => {
     expect(capset.registry.get('pump.query')?.provenance).toEqual({ capset: 'water-pump', version: '1.0.0', dir: 'pump' })
   })
 
-  it('必需成员缺失时报错并标注成员目录', async () => {
+  it('a missing required member fails and names the member directory', async () => {
     const dir = await packDir({
       'capset.json': indexManifest([{ dir: 'alarm' }, { dir: 'pump' }]),
       ...memberFiles('alarm', 'water-alarm'),
@@ -217,7 +217,7 @@ describe('loadCapset 装配清单', () => {
     expect(issues).toEqual([expect.objectContaining({ source: 'pump', file: 'pump/capset.json' })])
   })
 
-  it('optional 成员缺失时降级为诊断', async () => {
+  it('a missing optional member degrades to a diagnostic', async () => {
     const dir = await packDir({
       'capset.json': indexManifest([{ dir: 'alarm' }, { dir: 'pump', optional: true }]),
       ...memberFiles('alarm', 'water-alarm'),
@@ -229,7 +229,7 @@ describe('loadCapset 装配清单', () => {
     expect(capset.diagnostics).toEqual([expect.objectContaining({ kind: 'member-missing', source: 'pump' })])
   })
 
-  it('成员不允许再次声明 members', async () => {
+  it('a member may not declare members again', async () => {
     const dir = await packDir({
       'capset.json': indexManifest([{ dir: 'alarm' }]),
       'alarm/capset.json': indexManifest([{ dir: 'pump' }]),
@@ -240,7 +240,7 @@ describe('loadCapset 装配清单', () => {
     expect(issues).toEqual([expect.objectContaining({ source: 'alarm' })])
   })
 
-  it('装配目录带 tools/ 时报错', async () => {
+  it('an index directory containing tools/ fails', async () => {
     const dir = await packDir({
       'capset.json': indexManifest([{ dir: 'alarm' }]),
       ...memberFiles('alarm', 'water-alarm'),
@@ -252,7 +252,7 @@ describe('loadCapset 装配清单', () => {
     expect(issues).toEqual([expect.objectContaining({ file: 'capset.json' })])
   })
 
-  it('dataScopePolicy 透传到装载：缺声明时 require 失败、off 放行', async () => {
+  it('dataScopePolicy reaches loading: a missing declaration fails under require and passes under off', async () => {
     const scoped = {
       ...manifest,
       sources: {
@@ -276,7 +276,7 @@ describe('loadCapset 装配清单', () => {
     expect(capset.dataScopes.undeclared.map((endpoint) => endpoint.name)).toEqual(['pipeHistory'])
   })
 
-  it('装配层面缺声明时，失败信息保留成员来源与盘点', async () => {
+  it('when the index layer hits a missing declaration, the failure keeps the member origin and the inventory', async () => {
     const dir = await packDir({
       'capset.json': indexManifest([{ dir: 'alarm' }]),
       'alarm/capset.json': { ...manifest, sources: { pipeHistory: { method: 'GET', path: '/api/pipeHistory' } } },

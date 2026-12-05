@@ -65,7 +65,7 @@ const run = {
 }
 
 describe('SqliteRunStore', () => {
-  it('创建、过滤与更新状态', async () => {
+  it('creates, filters, and updates status', async () => {
     await withStore(async ({ store }) => {
       await store.create(run)
       await store.create({ ...run, id: 'run-2', ownerId: 'u2', status: 'Running' })
@@ -82,7 +82,7 @@ describe('SqliteRunStore', () => {
     })
   })
 
-  it('关闭后重新打开仍能读取事件与工具调用', async () => {
+  it('reopens and still reads events and tool invocations', async () => {
     const first = await openStore()
     try {
       await first.store.create(run)
@@ -114,7 +114,7 @@ describe('SqliteRunStore', () => {
     }
   })
 
-  it('事件分页与工具调用过滤', async () => {
+  it('pages events and filters tool invocations', async () => {
     await withStore(async ({ store }) => {
       await store.create(run)
 
@@ -140,7 +140,7 @@ describe('SqliteRunStore', () => {
     })
   })
 
-  it('审计分页的 total 与 items 来自同一快照：limit 小于总数时 total 仍是全量', async () => {
+  it('audit paging takes total and items from one snapshot, so a limit below the total still reports the full count', async () => {
     await withStore(async ({ store }) => {
       await store.create(run)
       for (const [id, ok, createdAt] of [
@@ -224,7 +224,7 @@ describe('SqliteRunStore', () => {
     })
   })
 
-  it('幂等键按 owner 唯一并可回查', async () => {
+  it('idempotency keys are unique per owner and can be looked up', async () => {
     await withStore(async ({ store }) => {
       await store.create({ ...run, id: 'run-1', taskId: 'run-1', idempotencyKey: 'idem-1' })
 
@@ -236,7 +236,7 @@ describe('SqliteRunStore', () => {
     })
   })
 
-  it('老库缺 archived_at 列时自动补列，数据与行都不丢', async () => {
+  it('an old database missing archived_at gains the column without losing rows or data', async () => {
     const handle = await openStore()
     try {
       await handle.store.create({ ...run, id: 'old', taskId: 'old', status: 'Completed', createdAt: '2026-01-01T00:00:00.000Z' })
@@ -263,7 +263,7 @@ describe('SqliteRunStore', () => {
     }
   })
 
-  it('构造期初始化失败也还锁：建索引抛错后锁消失，第二次构造能成功', async () => {
+  it('a failed construction releases its lock, so a second construction succeeds after an index failure', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'lodestar-sqlite-'))
     dirs.push(dir)
     const path = join(dir, 'runs.db')
@@ -298,7 +298,7 @@ describe('SqliteRunStore', () => {
     }
   })
 
-  it('prune 第二步失败时整体回滚，不留「已归档、事件未删」的中间态', async () => {
+  it('a failure in the second prune step rolls back, leaving no archived-with-events state', async () => {
     await withStore(async ({ store, path }) => {
       await store.create({ ...run, id: 'old', taskId: 'old', status: 'Completed', createdAt: '2026-01-01T00:00:00.000Z' })
       await store.appendEvent({ runId: 'old', seq: 1, type: 'run.start', at: '2026-01-01T00:00:00.000Z', payload: {} })
@@ -322,7 +322,7 @@ describe('SqliteRunStore', () => {
     })
   })
 
-  it('拒绝重复事件 seq', async () => {
+  it('rejects a duplicate event seq', async () => {
     await withStore(async ({ store }) => {
       await store.create(run)
       await store.appendEvent({ runId: 'run-1', seq: 1, type: 'run.start', at: run.createdAt, payload: {} })
@@ -331,7 +331,7 @@ describe('SqliteRunStore', () => {
     })
   })
 
-  it('连接建立时设置 busy_timeout，可按构造参数覆盖', async () => {
+  it('sets busy_timeout on connect, overridable by option', async () => {
     const fallback = await openStore()
     try {
       expect(fallback.store.busyTimeoutMs).toBe(5000)
@@ -347,7 +347,7 @@ describe('SqliteRunStore', () => {
     }
   })
 
-  it('写锁被占时按 busy_timeout 等待后抛可判别的 StoreBusyError', async () => {
+  it('waits per busy_timeout on a held write lock and then throws a distinguishable StoreBusyError', async () => {
     await withStore(
       async ({ store, path }) => {
         await store.create(run)
@@ -381,7 +381,7 @@ describe('SqliteRunStore', () => {
     )
   })
 
-  it('create / updateStatus / prune 撞锁也抛可判别的 StoreBusyError', async () => {
+  it('create, updateStatus, and prune also throw a distinguishable StoreBusyError on a held lock', async () => {
     await withStore(
       async ({ store, path }) => {
         await store.create(run)
@@ -413,7 +413,7 @@ describe('SqliteRunStore', () => {
     )
   })
 
-  it('appendToolInvocation 撞锁也抛可判别的 StoreBusyError', async () => {
+  it('appendToolInvocation also throws a distinguishable StoreBusyError on a held lock', async () => {
     await withStore(
       async ({ store, path }) => {
         await store.create(run)
@@ -448,7 +448,7 @@ describe('SqliteRunStore', () => {
     )
   })
 
-  it('写入口拒绝异步回调：返回 Promise 或 thenable 的 write 直接报错', () => {
+  it('the write path rejects async callbacks: a write returning a Promise or thenable fails loudly', () => {
     // TS 允许把 `() => Promise<void>` 赋给 `() => void`，事务/顺序保证会在运行时悄悄失效。
     expect(() => runWrite('create', (() => Promise.resolve()) as () => void)).toThrow('写回调必须是同步的')
     // 判定按结构看 `then`，不按 `instanceof Promise`：跨 realm 的 PromiseLike 与自造 deferred 都要拦住。
@@ -456,7 +456,7 @@ describe('SqliteRunStore', () => {
     expect(() => runWrite('create', () => {})).not.toThrow()
   })
 
-  it('updateStatus 写入后不回读：调用方不取返回值时不再多读一次', async () => {
+  it('updateStatus does not read back after writing, so a caller ignoring the result triggers no extra read', async () => {
     const handle = await openStore()
     // 同一路径同时开两个 store 会被库锁拒绝（那正是 task-123 的行为）：先关掉再开第二个。
     const { path } = handle
@@ -484,7 +484,7 @@ describe('SqliteRunStore', () => {
     }
   })
 
-  it('终态只写一次：第二次 finalize 不生效', async () => {
+  it('a terminal state is written once: the second finalize has no effect', async () => {
     await withStore(async ({ store }) => {
       await store.create(run)
 
@@ -498,8 +498,8 @@ describe('SqliteRunStore', () => {
   })
 })
 
-describe('sqlite 审计载荷', () => {
-  it('input_payload / output_payload 写入后读回相等', async () => {
+describe('sqlite audit payloads', () => {
+  it('input_payload and output_payload read back unchanged after writing', async () => {
     await withStore(async ({ store }) => {
       await store.create(run)
       const inputPayload = { value: { payload: { account: 'alice', access_token: '***', phone: '138****5678' } }, truncated: false }
@@ -529,7 +529,7 @@ describe('sqlite 审计载荷', () => {
     })
   })
 
-  it('库里是坏 JSON 或空串时降级为 undefined，不抛错', async () => {
+  it('broken JSON or an empty string degrades to undefined instead of throwing', async () => {
     await withStore(async ({ store, path }) => {
       await store.create(run)
       for (const id of ['bad', 'empty', 'badout']) {
@@ -560,7 +560,7 @@ describe('sqlite 审计载荷', () => {
     })
   })
 
-  it('载荷形状校验有牙：删掉 value / mode 检查时，半截数据会被当成合法载荷读回', async () => {
+  it('payload shape checks bite: without the value or mode check a half payload reads back as valid', async () => {
     // review 19 的 L4：原有用例只覆盖「坏 JSON」，删掉 `parseInputPayload` 的 value 检查
     // 与 `parseOutputPayload` 的 mode 检查后全绿——这两道守卫是「库被手工改过」时唯一的防线。
     await withStore(async ({ store, path }) => {
@@ -591,7 +591,7 @@ describe('sqlite 审计载荷', () => {
     })
   })
 
-  it('truncated 是列里的真实字段：老行缺字段按 false，显式 true 读回仍 true', async () => {
+  it('truncated is a real column: an old row lacking it reads false, and an explicit true reads back as true', async () => {
     await withStore(async ({ store, path }) => {
       await store.create(run)
       for (const id of ['legacy', 'cut']) {
@@ -625,8 +625,8 @@ describe('sqlite 审计载荷', () => {
   })
 })
 
-describe('confirmations 表', () => {
-  it('老库没有这张表时，连接建立就补齐，已有 run 不受影响', async () => {
+describe('the confirmations table', () => {
+  it('an old database without the table gets it on connect, leaving existing runs untouched', async () => {
     const handle = await openStore()
     try {
       await handle.store.create({ ...run, status: 'Running' })
@@ -662,7 +662,7 @@ describe('confirmations 表', () => {
     }
   })
 
-  it('脱敏入参往返：写入后原样读回，读回的不是字符串', async () => {
+  it('redacted args round-trip as data, not as a string', async () => {
     await withStore(async ({ store }) => {
       await store.create({ ...run, status: 'Running' })
       await store.createConfirmation({
@@ -683,7 +683,7 @@ describe('confirmations 表', () => {
     })
   })
 
-  it('老库没有 args_redacted 列时自动补列，且补上的列可写可读', async () => {
+  it('an old database without args_redacted gains the column, which then reads and writes', async () => {
     const handle = await openStore()
     try {
       await handle.store.create({ ...run, status: 'Running' })

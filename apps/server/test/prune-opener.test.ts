@@ -48,8 +48,8 @@ function scaffold(): { root: string; script: string } {
   return { root, script: join(root, 'scripts', 'prune-runs.mjs') }
 }
 
-describe('prune 脚本的生产装配（createSqliteStoreOpener）', () => {
-  it('要锁、把锁 warn 接到 stderr、再把拒绝翻成退出码 3', () => {
+describe('the production wiring of the prune script (createSqliteStoreOpener)', () => {
+  it('requests the lock, routes its warning to stderr, and turns the refusal into exit code 3', () => {
     const { root, script } = scaffold()
 
     const result = spawnSync(process.execPath, [script, '--db', 'x.db'], { cwd: root, encoding: 'utf8' })
@@ -63,7 +63,7 @@ describe('prune 脚本的生产装配（createSqliteStoreOpener）', () => {
     expect(readdirSync(root).filter((name) => name.endsWith('.lock'))).toEqual([])
   })
 
-  it('脚本带着真实的 `${db}.lock` 路径去问锁（不是自己编一个）', () => {
+  it('the script asks with the real database lock path instead of inventing one', () => {
     const { root, script } = scaffold()
 
     const result = spawnSync(process.execPath, [script, '--db', 'somewhere/runs.db'], { cwd: root, encoding: 'utf8' })

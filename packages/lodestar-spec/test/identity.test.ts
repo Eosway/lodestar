@@ -31,8 +31,8 @@ function encodingErrorOf(run: () => unknown): IdentityEncodingError {
   throw new Error('预期抛出 IdentityEncodingError，但没有抛')
 }
 
-describe('身份头编解码', () => {
-  it('编码后再解析回到同一身份（含中文名与分隔符）', () => {
+describe('identity header codec', () => {
+  it('round-trips through encode and parse, including a CJK name and separators', () => {
     // id 里带 `;` 是关键：不编码的话 `v1;id=u;10086;…` 会被拆成「缺 = 的段」直接解析失败。
     const user = { id: 'u;10086', name: '张三 / 值班员' }
     const header = formatIdentityHeader(user)
@@ -41,14 +41,14 @@ describe('身份头编解码', () => {
     expect(parseIdentityHeader(header)).toEqual(user)
   })
 
-  it('单字段超 128 时报 name/id 字段', () => {
+  it('reports the offending field when a single value exceeds 128', () => {
     const error = encodingErrorOf(() => formatIdentityHeader({ id: '10086', name: '字'.repeat(129) }))
     expect(error.field).toBe('name')
     expect(error.limit).toBe(128)
     expect(error.actual).toBe(129)
   })
 
-  it('编码后整头超过 1024 时报 header 字段，而不是截断', () => {
+  it('reports the header field instead of truncating when the encoded header exceeds 1024', () => {
     // id 与 name 各自都在 128 字符以内，但编码后相加超过 1024：只有按编码后长度判才拦得住。
     const name = '张'.repeat(113) // 113 * 9 = 1017
     const error = encodingErrorOf(() => formatIdentityHeader({ id: '10086', name }))
@@ -57,12 +57,12 @@ describe('身份头编解码', () => {
     expect(error.actual).toBeGreaterThan(USER_HEADER_LIMIT)
   })
 
-  it('id 或 name 为空时抛错，不生成 ``v1;id=;u=`` 这种头', () => {
+  it('throws on an empty id or name instead of emitting a broken v1 header', () => {
     expect(encodingErrorOf(() => formatIdentityHeader({ id: '', name: '张三' })).field).toBe('id')
     expect(encodingErrorOf(() => formatIdentityHeader({ id: '10086', name: '' })).field).toBe('name')
   })
 
-  it('解析非法段、缺字段、重复字段、空值都报 invalid_identity / missing_identity', () => {
+  it('parsing reports invalid_identity / missing_identity for bad segments, missing fields, duplicates, and empty values', () => {
     expect(formatErrorOf(() => parseIdentityHeader('v2;id=10086;u=zhangsan')).code).toBe('invalid_identity')
     expect(formatErrorOf(() => parseIdentityHeader('v1;id=10086')).code).toBe('missing_identity')
     expect(formatErrorOf(() => parseIdentityHeader('v1;id=10086;id=10087;u=zhangsan')).code).toBe('invalid_identity')
@@ -71,25 +71,25 @@ describe('身份头编解码', () => {
   })
 })
 
-describe('权限头编解码', () => {
-  it('空列表编码成空串（解析端会按 missing_permissions 拒绝，这是既有语义）', () => {
+describe('permissions header codec', () => {
+  it('encodes an empty list as an empty string, which the parser rejects as missing_permissions', () => {
     expect(formatPermissionsHeader([])).toBe('')
     expect(formatErrorOf(() => parsePermissionsHeader(formatPermissionsHeader([]))).code).toBe('missing_permissions')
   })
 
-  it('编码与解析同一套归一化：去空白、去空项、去重且保序', () => {
+  it('encode and parse share one normalization: trim, drop empties, dedupe, keep order', () => {
     const header = formatPermissionsHeader([' alarm:read ', 'pipe:read', 'alarm:read', ''])
     expect(header).toBe('alarm:read,pipe:read')
     expect(parsePermissionsHeader(header)).toEqual(['alarm:read', 'pipe:read'])
   })
 
-  it('权限串不做 URL 编码：含非法字符时直接抛错，而不是编成 %3A 让解析端看不懂', () => {
+  it('permissions are not URL-encoded: illegal characters throw instead of becoming %3A', () => {
     expect(formatPermissionsHeader(['alarm:read', 'pipe:read'])).toBe('alarm:read,pipe:read')
     expect(encodingErrorOf(() => formatPermissionsHeader(['alarm read'])).field).toBe('permissions')
     expect(encodingErrorOf(() => formatPermissionsHeader(['权限:读'])).field).toBe('permissions')
   })
 
-  it('单条超 128 与整头超 2048 分别报错，且都是抛错不截断', () => {
+  it('reports the entry limit at 128 and the header limit at 2048, throwing instead of truncating', () => {
     const tooLong = 'a'.repeat(129)
     expect(encodingErrorOf(() => formatPermissionsHeader([tooLong])).limit).toBe(128)
 
@@ -99,7 +99,7 @@ describe('权限头编解码', () => {
     expect(error.actual).toBeGreaterThan(PERMISSIONS_HEADER_LIMIT)
   })
 
-  it('条目数超过 200 时报错', () => {
+  it('throws when the entry count exceeds 200', () => {
     const many = Array.from({ length: 201 }, (_, index) => `p${index}:read`)
     const error = encodingErrorOf(() => formatPermissionsHeader(many))
     expect(error.field).toBe('permissions')

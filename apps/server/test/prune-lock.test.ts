@@ -59,8 +59,8 @@ function fakeStore(overrides: Partial<PruneStore> = {}): SpiedStore {
   } as SpiedStore
 }
 
-describe('prune 脚本遇到库锁', () => {
-  it('同机进程持锁：返回 3 且不读计划、不清理（库没被打开过）', async () => {
+describe('the prune script meets the database lock', () => {
+  it('a live holder on this host yields exit 3 without reading the plan or cleaning, and the database is never opened', async () => {
     const { stdout, stderr } = capture()
     const store = fakeStore()
     const code = await main({
@@ -91,7 +91,7 @@ describe('prune 脚本遇到库锁', () => {
     expect(stdout.text).toContain('dry-run 也抢占库锁')
   })
 
-  it('不是库锁错误：原样抛出，交给上层留堆栈', async () => {
+  it('an error that is not a lock failure is rethrown for the caller to keep the stack', async () => {
     await expect(
       main({
         argv: ['node', 'prune-runs.mjs'],
@@ -104,7 +104,7 @@ describe('prune 脚本遇到库锁', () => {
     ).rejects.toThrow('磁盘满了')
   })
 
-  it('dry-run（默认）：读计划但不清理，结束时关库释放锁', async () => {
+  it('the default dry run reads the plan without cleaning and closes the store to release the lock', async () => {
     const { stdout, stderr } = capture()
     const store = fakeStore()
     const code = await main({ argv: ['node', 'prune-runs.mjs'], env: {}, layout, stdout, stderr, openStore: () => store })
@@ -117,7 +117,7 @@ describe('prune 脚本遇到库锁', () => {
     expect(stderr.text).toBe('')
   })
 
-  it('`--yes`：真的清理，且 close 仍在 finally 里执行', async () => {
+  it('with --yes it really cleans and close still runs in finally', async () => {
     const { stdout } = capture()
     const store = fakeStore()
     const code = await main({
@@ -134,7 +134,7 @@ describe('prune 脚本遇到库锁', () => {
     expect(stdout.text).toContain('已归档 2 个 run')
   })
 
-  it('停服也不是借口：清理失败时 close 仍会跑（锁不会漏）', async () => {
+  it('stopping the service is no excuse: close still runs when cleaning fails, so the lock never leaks', async () => {
     const store = fakeStore({
       prune: vi.fn(async () => {
         throw new Error('提交失败')
@@ -148,7 +148,7 @@ describe('prune 脚本遇到库锁', () => {
     expect(store.close).toHaveBeenCalledTimes(1)
   })
 
-  it('真的有人持锁时：真实 SqliteRunStore 被拒 → 3、一行、计划不打印、库里什么都没变；释放后 exit 0', async () => {
+  it('with a real holder the real SqliteRunStore is refused: exit 3, one line, no plan, the database unchanged, and exit 0 after release', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'lodestar-prune-lock-'))
     dirs.push(dir)
     const dbPath = join(dir, 'runs.db')
@@ -228,7 +228,7 @@ describe('prune 脚本遇到库锁', () => {
     expect(existsSync(lockPathFor(dbPath))).toBe(false)
   })
 
-  it('判据本身：DATABASE_LOCKED → 3 + 一行；其他错误 → undefined', () => {
+  it('the classifier itself: DATABASE_LOCKED yields exit 3 and one line, anything else yields undefined', () => {
     expect(describeLockFailure({ code: 'DATABASE_LOCKED', pid: 7, lockPath: '/x/runs.db.lock' })).toEqual({
       exitCode: 3,
       message: '服务或另一个进程正在写这个库（进程 7）：先停服再清理。锁文件 /x/runs.db.lock',

@@ -163,15 +163,15 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
-describe('compose：配置解析（非法配置必须死在开库之前）', () => {
-  it('默认值：写侧关闭、数据范围 off、身份按请求头', () => {
+describe('compose: settings parsing, where an illegal setting must die before the store opens', () => {
+  it('defaults: write tools off, data scope off, identity from request headers', () => {
     const settings = readSettings(env()).settings
     expect(settings.writeToolsMode).toBe('off')
     expect(settings.scopePolicy).toBe('off')
     expect(settings.identityMode).toBe('header')
   })
 
-  it('显式配置覆盖默认值：墙钟与步数上限都必须从 env 生效', () => {
+  it('explicit settings override the defaults: the wall clock and step limit must both come from env', () => {
     const settings = readSettings(env({ LODESTAR_RUN_TIMEOUT_MS: '1234', LODESTAR_MAX_TOOL_CALLS: '3' })).settings
     expect(settings.runTimeoutMs).toBe(1234)
     expect(settings.maxToolCalls).toBe(3)
@@ -188,7 +188,7 @@ describe('compose：配置解析（非法配置必须死在开库之前）', () 
     expect(() => readSettings(env(overrides as EnvSource)).settings).toThrow(EnvError)
   })
 
-  it('非法配置的时间点在建库之前：bootstrap 失败且不留下已建表的空库', async () => {
+  it('an illegal setting fails before the store is created: bootstrap fails and leaves no database with tables', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'lodestar-compose-'))
     try {
       const logger = new FakeLogger()
@@ -206,18 +206,18 @@ describe('compose：配置解析（非法配置必须死在开库之前）', () 
   })
 })
 
-describe('compose：必填变量缺失死在解析期（表驱动，防「新增必填项又漏一条」）', () => {
+describe('compose: a missing required variable dies at parse time, table-driven so a new required variable cannot be forgotten', () => {
   /**
    * 测试表故意与实现里的常量分开写：两处必须同集合。
    * 若只改 `REQUIRED_ENV_VARS` 不改这里，下面第一条断言就会红——那正是要的提醒。
    */
   const EXPECTED_REQUIRED: readonly string[] = ['BACKEND_BASE_URL', 'CAPSET_DIR', 'MODEL_BASE_URL', 'MODEL_API_KEY', 'MODEL_ID']
 
-  it('测试表与导出的必填清单同集合', () => {
+  it('the test table and the exported required list hold the same set', () => {
     expect([...REQUIRED_ENV_VARS].sort()).toEqual([...EXPECTED_REQUIRED].sort())
   })
 
-  it('compose.ts 里没有绕过清单的 readRequired 直读', () => {
+  it('compose.ts never calls readRequired directly, bypassing the list', () => {
     // 单点定义的价值在于「新加一个必填变量只改一处」：一旦有人写死 `readRequired(env, 'X')`，
     // 那个 X 也不会进清单，这条断言负责把这种绕道挡住。
     const source = readFileSync(new URL('../src/compose.ts', import.meta.url), 'utf8')
@@ -244,31 +244,31 @@ describe('compose：必填变量缺失死在解析期（表驱动，防「新增
   })
 })
 
-describe('compose：确认密钥长度在启动层就受管（与库共用同一条边界）', () => {
-  it('边界与库侧是同一个常量：64', () => {
+describe('compose: the confirmation secret length is enforced at startup, sharing one boundary with the library', () => {
+  it('the boundary is the same constant the library uses: 64', () => {
     expect(CONFIRMATION_SECRET_MAX_BYTES).toBe(64)
     expect(settingsFrom(env({ LODESTAR_CONFIRMATION_SECRET: 'x'.repeat(CONFIRMATION_SECRET_MAX_BYTES) })).confirmationSecretState).toBe('configured')
   })
 
-  it('超出上限一个字节就抛 EnvError，文案带上限与变量名', () => {
+  it('one byte over the limit throws EnvError naming the limit and the variable', () => {
     const tooLong = 'x'.repeat(CONFIRMATION_SECRET_MAX_BYTES + 1)
     expect(() => settingsFrom(env({ LODESTAR_CONFIRMATION_SECRET: tooLong }))).toThrow(EnvError)
     expect(() => settingsFrom(env({ LODESTAR_CONFIRMATION_SECRET: tooLong }))).toThrow('LODESTAR_CONFIRMATION_SECRET')
     expect(() => settingsFrom(env({ LODESTAR_CONFIRMATION_SECRET: tooLong }))).toThrow(String(CONFIRMATION_SECRET_MAX_BYTES))
   })
 
-  it('按字节算而不是按字符算：32 个中文字符是 96 字节', () => {
+  it('counts bytes rather than characters: 32 CJK characters are 96 bytes', () => {
     expect(() => settingsFrom(env({ LODESTAR_CONFIRMATION_SECRET: '密'.repeat(32) }))).toThrow(EnvError)
     expect(() => settingsFrom(env({ LODESTAR_CONFIRMATION_SECRET: '密'.repeat(32) }))).toThrow('96 字节')
   })
 })
 
-describe('compose：启动日志不再对密钥状态说谎（三态，只写分类）', () => {
+describe('compose: the startup log no longer lies about the secret state, writing only one of three classes', () => {
   function confirmationLog(logger: FakeLogger): { readonly level: string; readonly fields: Record<string, unknown> | undefined } | undefined {
     return logger.entries.find((entry) => entry.message.includes('确认令牌验签已就绪') || entry.message.includes('确认令牌验签未被使用'))
   }
 
-  it('密钥已配置：日志报 configured，且不出现密钥本身', async () => {
+  it('a configured secret logs configured and never the secret itself', async () => {
     const logger = new FakeLogger()
     await compose({
       settings: settingsFrom(env({ LODESTAR_WRITE_TOOLS: 'on', LODESTAR_CONFIRMATION_SECRET: 'sk-confirmation-secret' })),
@@ -282,7 +282,7 @@ describe('compose：启动日志不再对密钥状态说谎（三态，只写分
     expect(JSON.stringify(entry)).not.toContain('sk-confirmation-secret')
   })
 
-  it('密钥未配置：日志报 missing-or-invalid（不是 configured）', async () => {
+  it('an unset secret logs missing-or-invalid rather than configured', async () => {
     const logger = new FakeLogger()
     await compose({
       settings: settingsFrom(env({ LODESTAR_WRITE_TOOLS: 'on' })),
@@ -294,7 +294,7 @@ describe('compose：启动日志不再对密钥状态说谎（三态，只写分
     expect(confirmationLog(logger)?.fields?.secret).toBe('missing-or-invalid')
   })
 
-  it('密钥超长（注入 settings，绕过解析期）：日志只写分类，不写长度', async () => {
+  it('an over-long secret injected past parsing logs only the class, never the length', async () => {
     const logger = new FakeLogger()
     const base = settingsFrom(env({ LODESTAR_WRITE_TOOLS: 'on' }))
     await compose({
@@ -312,8 +312,8 @@ describe('compose：启动日志不再对密钥状态说谎（三态，只写分
   })
 })
 
-describe('compose：身份解析器选择（A）', () => {
-  it('header 模式：没有身份头就 401，有头才解析出 actor', async () => {
+describe('compose: identity resolver selection (A)', () => {
+  it('header mode: no identity header means 401, and the header yields the actor', async () => {
     const composed = await compose({ settings: settingsFrom(env()), capset: fakeCapset(), store: new MemoryRunStore(), logger: asLogger(new FakeLogger()) })
 
     expect(() => composed.identity.resolve(emptyRequest())).toThrow(IdentityError)
@@ -328,12 +328,12 @@ describe('compose：身份解析器选择（A）', () => {
     expect(identity.authorization).toBe('Bearer alice')
   })
 
-  it('header 模式不认自报的 x-actor-id：那正是 dev 解析器的行为，混用等于任意身份', async () => {
+  it('header mode ignores a self-reported x-actor-id, which is dev resolver behavior and would allow any identity', async () => {
     const composed = await compose({ settings: settingsFrom(env()), capset: fakeCapset(), store: new MemoryRunStore(), logger: asLogger(new FakeLogger()) })
     expect(() => composed.identity.resolve(emptyRequest({ 'x-actor-id': 'someone' }))).toThrow(IdentityError)
   })
 
-  it('dev 模式：不带头也解析成配置里的 actor，请求头伪造无效', async () => {
+  it('dev mode: no header still yields the configured actor, so forging headers has no effect', async () => {
     const composed = await compose({
       settings: settingsFrom(env({ IDENTITY_MODE: 'dev', ACTOR_ID: 'dev-act', ACTOR_PERMISSIONS: 'alarm:read' })),
       capset: fakeCapset(),
@@ -344,15 +344,15 @@ describe('compose：身份解析器选择（A）', () => {
     expect(composed.identity.resolve(emptyRequest()).actor.id).toBe('dev-act')
   })
 
-  it('dev + 生产环境：解析期就拒绝，不静默降级成 dev 身份', () => {
+  it('dev with a production environment is refused at parse time instead of silently degrading to the dev identity', () => {
     // 拒绝发生在 `readSettings`（解析边界）而不是 `compose`：`compose` 现在只吃已解析的 settings，
     // 它连「生产环境」这个概念都看不到——这正是「装配不该读 env」的意思。
     expect(() => settingsFrom(env({ IDENTITY_MODE: 'dev', NODE_ENV: 'production' }))).toThrow('生产环境禁止使用 IDENTITY_MODE=dev')
   })
 })
 
-describe('compose：出站凭据来源（B）', () => {
-  it('两个身份各建一个 transport，Authorization 分别等于各自的值；没有就为空', async () => {
+describe('compose: where outbound credentials come from (B)', () => {
+  it('each identity gets its own transport with its own Authorization, empty when absent', async () => {
     const sent: Array<Record<string, string>> = []
     vi.stubGlobal(
       'fetch',
@@ -379,8 +379,8 @@ describe('compose：出站凭据来源（B）', () => {
   })
 })
 
-describe('compose：审计 sink 不可关闭（C）', () => {
-  it('runner 拿到的 sink 就是写进注入 store 的那个：跑一次调用后库里有行', async () => {
+describe('compose: the audit sink cannot be switched off (C)', () => {
+  it('the runner receives the sink that writes into the injected store, so one call leaves a row', async () => {
     const store = new MemoryRunStore()
     await store.create({ id: 'run-1', taskId: 'run-1', ownerId: 'u1', status: 'Running', input: '查询报警', createdAt: '2026-06-01T00:00:00.000Z' })
     const composed = await compose({ settings: settingsFrom(env()), capset: fakeCapset(), store, logger: asLogger(new FakeLogger()) })
@@ -405,8 +405,8 @@ describe('compose：审计 sink 不可关闭（C）', () => {
   })
 })
 
-describe('compose：启动即收口（D）', () => {
-  it('上一个进程留下的非终态 run 在 compose 返回时就已收口，不等到第一次请求', async () => {
+describe('compose: settle at startup (D)', () => {
+  it('a non-terminal run left by the previous process is settled before compose returns, without waiting for a request', async () => {
     const store = new MemoryRunStore()
     await store.create({
       id: 'stuck',
@@ -426,8 +426,8 @@ describe('compose：启动即收口（D）', () => {
   })
 })
 
-describe('compose：确认装配只算一次（E）', () => {
-  it('没有密钥时 hub 与 runner 同时没有确认装配', async () => {
+describe('compose: confirmation wiring is computed once (E)', () => {
+  it('without a secret neither the hub nor the runner has confirmation wiring', async () => {
     const composed = await compose({ settings: settingsFrom(env()), capset: fakeCapset(), store: new MemoryRunStore(), logger: asLogger(new FakeLogger()) })
     expect(composed.confirmationSecret).toBeUndefined()
     expect(composed.confirmations).toBeUndefined()
@@ -435,7 +435,7 @@ describe('compose：确认装配只算一次（E）', () => {
     expect(composed.runnerOptions.confirmationSecret).toBeUndefined()
   })
 
-  it('有密钥时铸牌装配是同一个实例，hub 与 runner 都拿着它', async () => {
+  it('with a secret the minting wiring is one instance shared by the hub and the runner', async () => {
     const composed = await compose({
       settings: settingsFrom(env({ LODESTAR_CONFIRMATION_SECRET: 'x'.repeat(32) })),
       capset: fakeCapset(),
@@ -448,7 +448,7 @@ describe('compose：确认装配只算一次（E）', () => {
     expect(typeof composed.confirmations?.mint).toBe('function')
   })
 
-  it('密钥为空白串时按未配置处理：空密钥等于公开密钥', async () => {
+  it('a blank secret counts as unset: an empty secret is a public secret', async () => {
     const composed = await compose({
       settings: settingsFrom(env({ LODESTAR_CONFIRMATION_SECRET: '   ' })),
       capset: fakeCapset(),
@@ -459,8 +459,8 @@ describe('compose：确认装配只算一次（E）', () => {
   })
 })
 
-describe('compose：日志口径与能力面（F / L3）', () => {
-  it('写侧关闭时，启动日志里的工具数取自过滤后的注册表，不是装载结果', async () => {
+describe('compose: log wording and the capability view (F / L3)', () => {
+  it('with write tools off, the startup tool count comes from the filtered registry rather than the loaded one', async () => {
     const logger = new FakeLogger()
     const capset = fakeCapset({ degraded: true })
     const composed = await compose({
@@ -476,7 +476,7 @@ describe('compose：日志口径与能力面（F / L3）', () => {
     expect(logger.find('capset composed')?.fields?.tools).toBe(1)
   })
 
-  it('能力面同时交出去被扣下的工具与降级诊断：两者不能混，也不能只报缺失', async () => {
+  it('the capability view carries both withheld tools and degradation diagnostics, never mixed and never reduced to missing only', async () => {
     const composed = await compose({
       settings: settingsFrom(env()),
       capset: fakeCapset({ degraded: true }),
@@ -489,20 +489,20 @@ describe('compose：日志口径与能力面（F / L3）', () => {
   })
 })
 
-describe('compose：兜底上限（G / H）', () => {
-  it('没配墙钟上限时是 60 秒，不是「不限制」', async () => {
+describe('compose: fallback limits (G / H)', () => {
+  it('without a configured wall clock the limit is 60 seconds, not unlimited', async () => {
     const composed = await compose({ settings: settingsFrom(env()), capset: fakeCapset(), store: new MemoryRunStore(), logger: asLogger(new FakeLogger()) })
     expect(composed.runTimeoutMs).toBe(60000)
     expect(composed.settings.runTimeoutMs).toBe(60000)
   })
 
-  it('没配步数上限时是 8，不是「不限制」', async () => {
+  it('without a configured step limit the cap is 8, not unlimited', async () => {
     const composed = await compose({ settings: settingsFrom(env()), capset: fakeCapset(), store: new MemoryRunStore(), logger: asLogger(new FakeLogger()) })
     expect(composed.maxToolCalls).toBe(8)
     expect(composed.runnerOptions.maxToolCalls).toBe(8)
   })
 
-  it('env 给了值就按 env 走，默认值不覆盖显式配置', async () => {
+  it('an env value wins and the default never overrides it', async () => {
     const composed = await compose({
       settings: settingsFrom(env({ LODESTAR_RUN_TIMEOUT_MS: '9000', LODESTAR_MAX_TOOL_CALLS: '2' })),
       capset: fakeCapset(),
@@ -515,8 +515,8 @@ describe('compose：兜底上限（G / H）', () => {
   })
 })
 
-describe('compose：数值配置的边界（空白≠缺省，非法早于开库）', () => {
-  it('PORT 空白按未配置回退 8080，并留下一条 warn（回退不危险，静默才危险）', () => {
+describe('compose: numeric setting boundaries, where blank is not absent and illegality comes before the store opens', () => {
+  it('a blank PORT falls back to 8080 with one warning: falling back is safe, silence is not', () => {
     const parsed = readSettings(env({ PORT: '' }))
     expect(parsed.settings.port).toBe(8080)
     expect(parsed.warnings).toHaveLength(1)
@@ -524,7 +524,7 @@ describe('compose：数值配置的边界（空白≠缺省，非法早于开库
     expect(parsed.warnings[0]).toContain('8080')
   })
 
-  it('纯空白与空串同义；三个数值变量各留一条 warn', () => {
+  it('pure whitespace equals an empty string, and each of the three numeric variables leaves one warning', () => {
     const parsed = readSettings(env({ PORT: '   ', LODESTAR_RUN_TIMEOUT_MS: ' ', LODESTAR_MAX_TOOL_CALLS: '\t' }))
     expect(parsed.settings.port).toBe(8080)
     expect(parsed.settings.runTimeoutMs).toBe(60000)
@@ -532,7 +532,7 @@ describe('compose：数值配置的边界（空白≠缺省，非法早于开库
     expect(parsed.warnings).toHaveLength(3)
   })
 
-  it('未设置时一条 warning 都没有：缺省是设计允许的，不该被当成问题报出来', () => {
+  it('an unset variable leaves no warning: being absent is allowed by design', () => {
     const parsed = readSettings(env())
     expect(parsed.warnings).toEqual([])
     expect(parsed.settings.port).toBe(8080)
@@ -540,7 +540,7 @@ describe('compose：数值配置的边界（空白≠缺省，非法早于开库
     expect(parsed.settings.maxToolCalls).toBe(8)
   })
 
-  it('LOG_LEVEL 空白按未配置回退 info；合法值原样保留', () => {
+  it('a blank LOG_LEVEL falls back to info while a legal value is kept as given', () => {
     expect(readSettings(env({ LOG_LEVEL: '  ' })).settings.logLevel).toBe('info')
     expect(readSettings(env({ LOG_LEVEL: ' DEBUG ' })).settings.logLevel).toBe('debug')
   })
@@ -564,12 +564,12 @@ describe('compose：数值配置的边界（空白≠缺省，非法早于开库
   })
 })
 
-describe('compose：空白不是缺省（DB_PATH / HOST 没有临时值可回退）', () => {
-  it('LODESTAR_DB_PATH 未设置时用默认路径', () => {
+describe('compose: blank is not absent, since DB_PATH and HOST have no temporary value to fall back to', () => {
+  it('an unset LODESTAR_DB_PATH uses the default path', () => {
     expect(readSettings(env()).settings.databasePath).toBe('.data/lodestar.db')
   })
 
-  it('LODESTAR_DB_PATH 设置成相对路径时原样保留（不做绝对化，那是启动边界之外的事）', () => {
+  it('a relative LODESTAR_DB_PATH is kept as given, since making it absolute is outside this boundary', () => {
     expect(readSettings(env({ LODESTAR_DB_PATH: ' .data/custom.db ' })).settings.databasePath).toBe('.data/custom.db')
   })
 
@@ -592,20 +592,20 @@ describe('compose：空白不是缺省（DB_PATH / HOST 没有临时值可回退
     expect(run).toThrow('HOST')
   })
 
-  it('HOST 合法值会被 trim：` 127.0.0.1 ` 与 `127.0.0.1` 同义', () => {
+  it('a legal HOST is trimmed, so a padded 127.0.0.1 equals the bare one', () => {
     expect(readSettings(env({ HOST: ' 127.0.0.1 ' })).settings.host).toBe('127.0.0.1')
   })
 })
 
-describe('compose：模型数值配置（与 PORT 同一套整数解析）', () => {
-  it('空白按未配置处理，且不留 warning：这两个量没有默认值，undefined 就是它们的缺省形态', () => {
+describe('compose: model numeric settings parsed like PORT', () => {
+  it('a blank value means unset with no warning: these two have no default, and undefined is their absent form', () => {
     const parsed = readSettings(env({ MODEL_CONTEXT_WINDOW: ' ', MODEL_MAX_TOKENS: '' }))
     expect(parsed.settings.model.contextWindow).toBeUndefined()
     expect(parsed.settings.model.maxTokens).toBeUndefined()
     expect(parsed.warnings).toEqual([])
   })
 
-  it('合法正整数原样进 settings', () => {
+  it('a legal positive integer reaches settings unchanged', () => {
     const model = readSettings(env({ MODEL_CONTEXT_WINDOW: '128000', MODEL_MAX_TOKENS: '4096' })).settings.model
     expect(model.contextWindow).toBe(128000)
     expect(model.maxTokens).toBe(4096)
@@ -628,27 +628,27 @@ describe('compose：模型数值配置（与 PORT 同一套整数解析）', () 
   })
 })
 
-describe('compose：dev 身份的权限归一化（行为变化：旧实现保留空串）', () => {
-  it('ACTOR_PERMISSIONS 为空串时是空数组，不是 [""]：空串当权限会把「没配」伪装成「配了一个不存在的权限」', () => {
+describe('compose: dev identity permission normalization, a behavior change from keeping the empty string', () => {
+  it('an empty ACTOR_PERMISSIONS yields an empty array rather than one empty string, which would disguise an unset list as a bogus permission', () => {
     const parsed = readSettings(env({ IDENTITY_MODE: 'dev', ACTOR_PERMISSIONS: '' }))
     expect(parsed.settings.devIdentity.permissions).toEqual([])
   })
 
-  it('空项与首尾空白被丢弃：`a, ,b, ` → `["a","b"]`', () => {
+  it('empty entries and surrounding whitespace are dropped, so a padded list becomes just its real permissions', () => {
     const parsed = readSettings(env({ IDENTITY_MODE: 'dev', ACTOR_PERMISSIONS: 'a, ,b, ' }))
     expect(parsed.settings.devIdentity.permissions).toEqual(['a', 'b'])
   })
 
-  it('未设置时有默认权限：dev 身份不配也能跑通读类工具', () => {
+  it('an unset value has default permissions so the dev identity can run read tools', () => {
     expect(readSettings(env({ IDENTITY_MODE: 'dev' })).settings.devIdentity.permissions).toEqual(['alarm:read'])
   })
 })
-describe('启动边界：非法值不建库、空白回退要留痕、失败走 stderr、半成品要回收', () => {
+describe('startup boundary: an illegal value creates no store, a blank fallback leaves a trace, failures go to stderr, and partial work is released', () => {
   function tempDir(): string {
     return mkdtempSync(join(tmpdir(), 'lodestar-bootstrap-'))
   }
 
-  it('PORT=abc：早于建库失败，目录里一个文件都没有', async () => {
+  it('PORT=abc fails before the store exists, leaving the directory empty', async () => {
     const dir = tempDir()
     try {
       await expect(
@@ -663,7 +663,7 @@ describe('启动边界：非法值不建库、空白回退要留痕、失败走 
     }
   })
 
-  it('空白 PORT 启动成功：端口回退 8080，warning 与 listening 都从注入的 logger 出去', async () => {
+  it('a blank PORT still starts: the port falls back to 8080 and both the warning and the listening line go through the injected logger', async () => {
     const dir = tempDir()
     try {
       const logger = new FakeLogger()
@@ -694,7 +694,7 @@ describe('启动边界：非法值不建库、空白回退要留痕、失败走 
     }
   })
 
-  it('启动行给数据库的绝对路径、原样配置值与 cwd：相对路径那条日志等于没说', async () => {
+  it('the startup line gives the absolute database path, the configured value, and the cwd, since a relative path alone says nothing', async () => {
     // 配置值必须是真·相对路径。曾经用 `relative(process.cwd(), tempDir())` 制造相对性：
     // 仓库在 D: 而 `%TEMP%` 在 C:，跨盘符时 `path.relative` 直接返回绝对路径，
     // 于是 `absolute` 与 `configured` 相等，这条用例把 `databasePath` 改成 `configured` 也全绿。
@@ -733,7 +733,7 @@ describe('启动边界：非法值不建库、空白回退要留痕、失败走 
     }
   })
 
-  it('数据库位置的三段描述：解析用同一个函数，绝对路径与配置值都要出现', () => {
+  it('the three-part database description comes from one resolver and shows both the absolute path and the configured value', () => {
     // cwd 取绝对路径：`resolve()` 对相对 cwd 会再按当前目录展开，那样测的是两次解析而不是一次。
     const cwd = join(tmpdir(), 'app', 'server')
     const location = databaseLocation('.data/x.db', cwd)
@@ -746,7 +746,7 @@ describe('启动边界：非法值不建库、空白回退要留痕、失败走 
     expect(databaseBanner(location)).toEqual([`数据库：${join(cwd, '.data/x.db')}`, '配置值：.data/x.db', `cwd：${cwd}`])
   })
 
-  it('listen 失败后库已关闭：文件能删掉，重新打开也不会 EBUSY', async () => {
+  it('after a failed listen the store is closed: the file can be deleted and reopened without EBUSY', async () => {
     const dir = tempDir()
     const databasePath = join(dir, 'runs.db')
     try {
@@ -769,7 +769,7 @@ describe('启动边界：非法值不建库、空白回退要留痕、失败走 
     }
   })
 
-  it('关停时 app.close 抛错：hub 与库仍然关掉，错误照旧抛出（否则 shuttingDown 已置位，句柄永远不放）', async () => {
+  it('when app.close throws during shutdown the hub and store still close while the error is rethrown, since otherwise the flags stay set and the handles never release', async () => {
     const dir = tempDir()
     const databasePath = join(dir, 'runs.db')
     try {
@@ -807,7 +807,7 @@ describe('启动边界：非法值不建库、空白回退要留痕、失败走 
     }
   })
 
-  it('回收本身失败也不许盖掉原始错误：装载失败就是装载失败', async () => {
+  it('a failing release must not mask the original error: a load failure stays a load failure', async () => {
     const closed: string[] = []
     const brokenStore = {
       close(): void {
@@ -830,7 +830,7 @@ describe('启动边界：非法值不建库、空白回退要留痕、失败走 
     expect(closed).toEqual(['store'])
   })
 
-  it('启动失败默认走 stderr（不是 stdout）：只收 stderr 的部署也看得见', () => {
+  it('a startup failure goes to stderr by default so deployments that collect only stderr still see it', () => {
     const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true)
     const stdoutSpy = vi.spyOn(process.stdout, 'write').mockImplementation(() => true)
 
@@ -857,7 +857,7 @@ describe('启动边界：非法值不建库、空白回退要留痕、失败走 
   })
 })
 
-describe('dev 身份绑定非回环地址：必须显式 opt-in', () => {
+describe('a dev identity on a non-loopback address requires an explicit opt-in', () => {
   const tempDir = (): string => mkdtempSync(join(tmpdir(), 'lodestar-dev-loopback-'))
   it.each([
     ['127.0.0.1', true],
@@ -878,14 +878,14 @@ describe('dev 身份绑定非回环地址：必须显式 opt-in', () => {
     expect(isLoopbackHost(host)).toBe(expected)
   })
 
-  it('dev + 回环地址：不需要 opt-in，也不该刷警告', () => {
+  it('dev on a loopback address needs no opt-in and raises no warning', () => {
     const parsed = readSettings(env({ IDENTITY_MODE: 'dev', HOST: '127.0.0.1', ACTOR_ID: 'dev-act' }))
 
     expect(parsed.settings.host).toBe('127.0.0.1')
     expect(parsed.warnings.filter((warning) => warning.includes('dev 身份对网络公开'))).toEqual([])
   })
 
-  it('dev + 0.0.0.0 且没有 opt-in：启动前就失败，文案点明变量名与后果', () => {
+  it('dev on 0.0.0.0 without an opt-in fails before startup, naming the variable and the consequence', () => {
     const run = (): unknown => readSettings(env({ IDENTITY_MODE: 'dev', HOST: '0.0.0.0', ACTOR_ID: 'dev-act' }))
 
     expect(run).toThrow(EnvError)
@@ -893,11 +893,11 @@ describe('dev 身份绑定非回环地址：必须显式 opt-in', () => {
     expect(run).toThrow(/任何能连上来的客户端/)
   })
 
-  it('dev + :: （IPv6 不限地址）同样要 opt-in', () => {
+  it('dev on the IPv6 wildcard address requires an opt-in too', () => {
     expect(() => readSettings(env({ IDENTITY_MODE: 'dev', HOST: '::', ACTOR_ID: 'dev-act' }))).toThrow(/LODESTAR_DEV_ALLOW_PUBLIC/)
   })
 
-  it('dev + 0.0.0.0 + opt-in：放行，并把「对网络公开」写进 warning', () => {
+  it('dev on 0.0.0.0 with an opt-in passes and records the network exposure in a warning', () => {
     const parsed = readSettings(env({ IDENTITY_MODE: 'dev', HOST: '0.0.0.0', ACTOR_ID: 'dev-act', LODESTAR_DEV_ALLOW_PUBLIC: ' TRUE ' }))
 
     expect(parsed.settings.host).toBe('0.0.0.0')
@@ -906,14 +906,14 @@ describe('dev 身份绑定非回环地址：必须显式 opt-in', () => {
     expect(warning).toContain('0.0.0.0')
   })
 
-  it('opt-in 是非法值时失败，而不是被当成「开了」或「没开」', () => {
+  it('an illegal opt-in value fails instead of counting as on or off', () => {
     const run = (): unknown => readSettings(env({ IDENTITY_MODE: 'dev', HOST: '0.0.0.0', ACTOR_ID: 'dev-act', LODESTAR_DEV_ALLOW_PUBLIC: 'nonsense' }))
 
     expect(run).toThrow(EnvError)
     expect(run).toThrow(/LODESTAR_DEV_ALLOW_PUBLIC 只能是 1 或 true/)
   })
 
-  it('header + 回环段内的其它地址：同样放行（原实现只认三个字符串，是漏）', () => {
+  it('header mode with another address in the loopback range passes, which the earlier three-string check missed', () => {
     // 行为变化点：`127.0.0.2` 属 `127.0.0.0/8`，对外不可达，按回环处理。
     // 原实现用 `LOOPBACK_HOSTS.includes(host)` 只认 `127.0.0.1`/`localhost`/`::1`，
     // 于是这类地址被当成非回环、要求 TRUSTED_GATEWAY——判错方向（把本机地址当公网）。
@@ -922,11 +922,11 @@ describe('dev 身份绑定非回环地址：必须显式 opt-in', () => {
     expect(parsed.settings.host).toBe('127.0.0.2')
   })
 
-  it('header + 真正的外部地址：仍然要求 TRUSTED_GATEWAY', () => {
+  it('header mode with a real external address still requires TRUSTED_GATEWAY', () => {
     expect(() => readSettings(env({ HOST: '10.0.0.5' }))).toThrow(/TRUSTED_GATEWAY=true/)
   })
 
-  it('header + 0.0.0.0：仍走 TRUSTED_GATEWAY 那条既有规则，没被新守卫误拦', () => {
+  it('header mode with 0.0.0.0 still follows the existing TRUSTED_GATEWAY rule and is not caught by the new guard', () => {
     const run = (): unknown => readSettings(env({ HOST: '0.0.0.0' }))
 
     expect(run).toThrow(/TRUSTED_GATEWAY=true/)
@@ -934,7 +934,7 @@ describe('dev 身份绑定非回环地址：必须显式 opt-in', () => {
     expect(readSettings(env({ HOST: '0.0.0.0', TRUSTED_GATEWAY: 'true' })).settings.host).toBe('0.0.0.0')
   })
 
-  it('启动日志把 dev 公开这件事真的打了出来（warn 级，不是 warning 数组里躺着）', async () => {
+  it('the startup log really emits the dev exposure at warn level rather than parking it in a warnings array', async () => {
     const dir = tempDir()
     try {
       const logger = new FakeLogger()
@@ -992,10 +992,10 @@ async function flush(): Promise<void> {
   for (let i = 0; i < 5; i += 1) await new Promise((resolve) => setTimeout(resolve, 0))
 }
 
-describe('compose：周期对账（孤儿 run 的真正口子在服务端）', () => {
+describe('compose: periodic reconcile, where orphan runs really accumulate', () => {
   const tempDir = (): string => mkdtempSync(join(tmpdir(), 'lodestar-reconcile-loop-'))
 
-  it('默认关（`0`）：只有启动那一次对账，与周期化之前的行为一致', () => {
+  it('off by default (0): only the startup reconcile, matching the behavior before the timer', () => {
     // 默认关的理由不是保守，是**进程之间识别不了彼此**：周期对账会把另一个实例正在执行的
     // run 收成 Failed。启动那次本来也有这个风险，但只发生一瞬间；周期化会变成每轮都可能。
     // 开启周期等于声明「这个库只有一个实例在写」。
@@ -1012,7 +1012,7 @@ describe('compose：周期对账（孤儿 run 的真正口子在服务端）', (
     expect(run).toThrow(/LODESTAR_RECONCILE_INTERVAL_MS/)
   })
 
-  it('超过 Node 定时器上限的间隔死在解析期：不靠 Node 把它钳成 1ms', () => {
+  it('an interval above the Node timer limit fails at parse time instead of being clamped to 1ms', () => {
     // `setInterval` 收到超过 2^31-1 的延迟会静默钳成 1ms（只在 stderr 一条 TimeoutOverflowWarning）：
     // 运维想写「一小时」写成 `3600000000`，得到的是「每毫秒对账一次」。误用要在解析期被拒绝。
     const tooLong = (): unknown => readSettings(env({ LODESTAR_RECONCILE_INTERVAL_MS: '2147483648' }))
@@ -1023,7 +1023,7 @@ describe('compose：周期对账（孤儿 run 的真正口子在服务端）', (
     expect(settingsFrom(env({ LODESTAR_RECONCILE_INTERVAL_MS: '2147483647' })).reconcileIntervalMs).toBe(2_147_483_647)
   })
 
-  it('周期到点就把「创建阶段被中止」留下的孤儿 run 收口，日志写清收口几条', async () => {
+  it('a tick settles the orphan left by an aborted creation and logs how many it settled', async () => {
     const store = new MemoryRunStore()
     const scheduler = new FakeScheduler()
     const logger = new FakeLogger()
@@ -1058,7 +1058,7 @@ describe('compose：周期对账（孤儿 run 的真正口子在服务端）', (
     composed.reconcileLoop.stop()
   })
 
-  it('装配中途抛错时定时器还没排上：不会留下一个没人停的周期对账', async () => {
+  it('a failure mid-wiring happens before the timer exists, so no unreferenced reconcile loop is left behind', async () => {
     const store = new MemoryRunStore()
     const scheduler = new FakeScheduler()
     const logger = new FakeLogger()
@@ -1076,7 +1076,7 @@ describe('compose：周期对账（孤儿 run 的真正口子在服务端）', (
     expect(scheduler.cleared).toEqual([])
   })
 
-  it('intervalMs=0 不排定时器：compose 只做启动那一次收口', async () => {
+  it('intervalMs=0 schedules no timer, so compose only settles once at startup', async () => {
     const scheduler = new FakeScheduler()
     const composed = await compose({
       settings: settingsFrom(env({ LODESTAR_RECONCILE_INTERVAL_MS: '0' })),
@@ -1090,7 +1090,7 @@ describe('compose：周期对账（孤儿 run 的真正口子在服务端）', (
     expect(composed.reconcileLoop.running).toBe(false)
   })
 
-  it('close() 先停周期对账：关库之后再 tick 不会碰已关闭的句柄', async () => {
+  it('close() stops the reconcile loop first, so no tick touches a closed handle', async () => {
     const dir = tempDir()
     try {
       const scheduler = new FakeScheduler()

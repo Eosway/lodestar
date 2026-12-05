@@ -12,23 +12,23 @@ const closeTool: ToolAuthzRef = {
 }
 
 describe('authorize', () => {
-  it('权限齐全时放行', () => {
+  it('allows when the actor holds every permission', () => {
     expect(authorize({ actor, tool: closeTool }).ok).toBe(true)
   })
 
-  it('缺少功能权限时拒绝', () => {
+  it('denies when a required permission is missing', () => {
     const decision = authorize({ actor, tool: { ...closeTool, permissions: ['alarm:admin'] } })
     expect(decision.ok).toBe(false)
     if (!decision.ok) expect(decision.reason).toBe('MISSING_PERMISSION')
   })
 
-  it('R4 未强授权时拒绝', () => {
+  it('denies R4 without strong authorization', () => {
     const decision = authorize({ actor, tool: { ...closeTool, riskLevel: 'R4' } })
     expect(decision.ok).toBe(false)
     if (!decision.ok) expect(decision.reason).toBe('R4_REQUIRES_STRONG_AUTH')
   })
 
-  it('R4 已强授权时放行', () => {
+  it('allows R4 with strong authorization', () => {
     expect(authorize({ actor: { ...actor, allowR4: true }, tool: { ...closeTool, riskLevel: 'R4' } }).ok).toBe(true)
   })
 })
@@ -38,33 +38,33 @@ describe('compose', () => {
   const queryTool = { name: 'alarm.query', kind: 'business.query', granularity: 'C1' } as const
   const closeC2 = { name: 'alarm.close', kind: 'business.command', granularity: 'C2' } as const
 
-  it('Running 下允许只读查询', () => {
+  it('allows a read-only query while Running', () => {
     expect(compose(plan, queryTool).ok).toBe(true)
   })
 
-  it('Running 下允许 C2 写', () => {
+  it('allows a C2 write while Running', () => {
     expect(compose(plan, closeC2).ok).toBe(true)
   })
 
-  it('Queued 冻结，任何工具都拒绝', () => {
+  it('Queued is frozen: every tool is denied', () => {
     const decision = compose({ status: 'Queued', granularity: 'C3' }, queryTool)
     expect(decision.ok).toBe(false)
     if (!decision.ok) expect(decision.reason).toBe('STATE_NOT_ALLOWED')
   })
 
-  it('Verifying 不允许写', () => {
+  it('Verifying denies writes', () => {
     const decision = compose({ status: 'Verifying', granularity: 'C3' }, closeC2)
     expect(decision.ok).toBe(false)
     if (!decision.ok) expect(decision.reason).toBe('STATE_NOT_ALLOWED')
   })
 
-  it('C1 写被无条件拒绝', () => {
+  it('a C1 write is denied unconditionally', () => {
     const decision = compose({ status: 'Running', granularity: 'C3' }, { name: 'alarm.update', kind: 'business.command', granularity: 'C1' })
     expect(decision.ok).toBe(false)
     if (!decision.ok) expect(decision.reason).toBe('C1_WRITE_FORBIDDEN')
   })
 
-  it('Compensating 只允许补偿清单内写工具', () => {
+  it('Compensating only allows write tools on the compensation list', () => {
     const withoutList = compose({ status: 'Compensating', granularity: 'C3' }, closeC2)
     expect(withoutList.ok).toBe(false)
     if (!withoutList.ok) expect(withoutList.reason).toBe('COMPENSATION_TOOL_REQUIRED')
@@ -72,7 +72,7 @@ describe('compose', () => {
     expect(compose({ status: 'Compensating', granularity: 'C3', compensationTools: ['alarm.close'] }, closeC2).ok).toBe(true)
   })
 
-  it('未知枚举结构化拒绝', () => {
+  it('unknown enum values are rejected in a structured way', () => {
     const unknownStatus = compose({ status: 'Bogus' as never, granularity: 'C3' }, queryTool)
     expect(unknownStatus.ok).toBe(false)
     if (!unknownStatus.ok) expect(unknownStatus.reason).toBe('INVALID_COMPOSITION_INPUT')
@@ -83,20 +83,20 @@ describe('compose', () => {
 })
 
 describe('resolvePath', () => {
-  it('取单值', () => {
+  it('reads a single value', () => {
     expect(resolvePath({ code: 0 }, '$.code')).toEqual([0])
   })
 
-  it('展开数组', () => {
+  it('expands arrays', () => {
     const data = { items: [{ status: 'closed' }, { status: 'open' }] }
     expect(resolvePath(data, '$.items[*].status')).toEqual(['closed', 'open'])
   })
 
-  it('路径断开时保留 undefined 哨兵', () => {
+  it('keeps an undefined sentinel when the path breaks', () => {
     expect(resolvePath({ a: 1 }, '$.a.b.c')).toEqual([undefined])
   })
 
-  it('拒绝非受支持路径和原型链属性', () => {
+  it('rejects unsupported paths and prototype properties', () => {
     expect(() => resolvePath({}, '$foo')).toThrow('invalid assertion path')
     expect(() => resolvePath({}, '$.a..b')).toThrow('invalid assertion path')
     expect(resolvePath({}, '$.constructor')).toEqual([undefined])
@@ -106,24 +106,24 @@ describe('resolvePath', () => {
 describe('evaluateAssertion', () => {
   const closedAll = { items: [{ status: 'closed' }, { status: 'closed' }], total: 12 }
 
-  it('equals 命中', () => {
+  it('equals matches', () => {
     expect(evaluateAssertion({ code: 0 }, { path: '$.code', equals: 0 })).toBe(true)
   })
 
-  it('equals 未命中', () => {
+  it('equals misses', () => {
     expect(evaluateAssertion({ code: 1 }, { path: '$.code', equals: 0 })).toBe(false)
   })
 
-  it('allEquals 全部命中', () => {
+  it('allEquals matches every element', () => {
     expect(evaluateAssertion(closedAll, { path: '$.items[*].status', allEquals: 'closed' })).toBe(true)
   })
 
-  it('allEquals 有一个不满足即失败', () => {
+  it('allEquals fails when one element misses', () => {
     const data = { items: [{ status: 'closed' }, { status: 'open' }] }
     expect(evaluateAssertion(data, { path: '$.items[*].status', allEquals: 'closed' })).toBe(false)
   })
 
-  it('in 命中枚举', () => {
+  it('in matches an enum member', () => {
     expect(evaluateAssertion({ code: 2 }, { path: '$.code', in: [0, 1, 2] })).toBe(true)
   })
 
@@ -133,19 +133,19 @@ describe('evaluateAssertion', () => {
     expect(evaluateAssertion({ items: [] }, { path: '$.items', notEmpty: true })).toBe(false)
   })
 
-  it('gte / lte 比较数值', () => {
+  it('gte / lte compare numbers', () => {
     expect(evaluateAssertion(closedAll, { path: '$.total', gte: 10 })).toBe(true)
     expect(evaluateAssertion(closedAll, { path: '$.total', lte: 10 })).toBe(false)
     expect(evaluateAssertion({ total: 'x' }, { path: '$.total', gte: 10 })).toBe(false)
   })
 
-  it('多个条件是 AND，不是第一个条件短路', () => {
+  it('multiple conditions are ANDed, with no short-circuit on the first', () => {
     expect(evaluateAssertion({ total: 12 }, { path: '$.total', gte: 10, lte: 10 })).toBe(false)
     expect(evaluateAssertion({ total: 10 }, { path: '$.total', gte: 10, lte: 10 })).toBe(true)
     expect(evaluateAssertion({ code: 9 }, { path: '$.code', equals: 9, in: [0, 1] })).toBe(false)
   })
 
-  it('无效或缺失运算符 fail-closed', () => {
+  it('an invalid or missing operator fails closed', () => {
     expect(evaluateAssertion({ items: [] }, { path: '$.items', empty: false })).toBe(false)
     expect(evaluateAssertion({ items: [1] }, { path: '$.items', empty: false })).toBe(true)
     expect(evaluateAssertion({ total: 1 }, { path: '$.total', gte: '10' as never })).toBe(false)

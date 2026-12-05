@@ -12,19 +12,19 @@ import { describe, expect, it } from 'vitest'
  */
 const SCRIPT = readFileSync(join(process.cwd(), 'scripts', 'prune-runs.mjs'), 'utf8')
 
-describe('prune 脚本的数据库解析', () => {
-  it('默认值取启动同一个常量，不再写死第二份', () => {
+describe('database resolution in the prune script', () => {
+  it('the default comes from the same constant the server uses instead of a second hardcoded copy', () => {
     expect(SCRIPT).toContain('DEFAULT_DATABASE_PATH')
     expect(SCRIPT).not.toContain("'.data/lodestar.db'")
   })
 
-  it('绝对路径由 databaseLocation 算，脚本里不再自己拼', () => {
+  it('the absolute path comes from databaseLocation instead of being assembled in the script', () => {
     expect(SCRIPT).toContain('databaseLocation(')
     expect(SCRIPT).not.toContain('path.resolve(')
     expect(SCRIPT).not.toContain("from 'node:path'")
   })
 
-  it('打数据库三行（绝对路径 / 配置值 / cwd）', () => {
+  it('prints the three database lines: absolute path, configured value, and cwd', () => {
     expect(SCRIPT).toContain('databaseBanner(')
   })
 })

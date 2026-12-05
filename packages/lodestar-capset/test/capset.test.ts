@@ -48,12 +48,12 @@ const closeTool = defineTool({
 })
 
 describe('defineTool', () => {
-  it('返回原对象引用', () => {
+  it('returns the same object reference', () => {
     const input = { ...queryTool }
     expect(defineTool(input)).toBe(input)
   })
 
-  it('写工具带上幂等与全量审计', () => {
+  it('write tools carry idempotency and full audit', () => {
     expect(closeTool.granularity).toBe('C2')
     expect(closeTool.idempotency.required).toBe(true)
     expect(closeTool.audit.logInput).toBe(true)
@@ -62,7 +62,7 @@ describe('defineTool', () => {
 })
 
 describe('defineBinding', () => {
-  it('返回原对象引用', () => {
+  it('returns the same object reference', () => {
     const binding = {
       tool: 'alarm.query',
       request: { type: 'http', method: 'GET', path: '/api/alert/data/list' },
@@ -70,7 +70,7 @@ describe('defineBinding', () => {
     expect(defineBinding(binding)).toBe(binding)
   })
 
-  it('可通过结构断言描述核验', () => {
+  it('a verify can be described by structural assertion', () => {
     const binding = defineBinding({
       tool: 'alarm.close',
       request: {
@@ -91,7 +91,7 @@ describe('defineBinding', () => {
 })
 
 describe('defineCapset', () => {
-  it('返回原对象引用', () => {
+  it('returns the same object reference', () => {
     const capset = {
       name: 'water-alarm',
       version: '1.0.0',

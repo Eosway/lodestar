@@ -33,8 +33,8 @@ const identity: RequestIdentity = { actor: { id: 'u1', name: 'alice', permission
 
 const fakeModel = { id: 'fake-model', provider: 'fake', api: 'openai-completions' } as unknown as Model<Api>
 
-describe('中止后 prompt 抛错', () => {
-  it('终态仍按中止原因收口成 cancelled，且日志恰好留一条痕迹', async () => {
+describe('a prompt that throws after abort', () => {
+  it('still settles as cancelled on the abort reason, and exactly one log line records it', async () => {
     const events: SseEnvelope[] = []
     const warn = vi.fn()
     const error = vi.fn()
@@ -69,7 +69,7 @@ describe('中止后 prompt 抛错', () => {
     expect(error).not.toHaveBeenCalled()
   })
 
-  it('没中止就抛错时走异常路径，不属于中止留痕，不刷日志', async () => {
+  it('a throw without abort takes the failure path and logs nothing', async () => {
     const events: SseEnvelope[] = []
     const warn = vi.fn()
 

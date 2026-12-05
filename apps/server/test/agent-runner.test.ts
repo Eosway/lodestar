@@ -10,34 +10,34 @@ import { RunHub, type RunTask } from '../src/run-hub.js'
 import { MemoryRunStore, type RunRecord } from '../src/store/index.js'
 
 describe('resolveRunStatus', () => {
-  it('没有工具调用时视为完成', () => {
+  it('counts as done when no tool was called', () => {
     expect(resolveRunStatus(0, 0)).toBe('completed')
   })
 
-  it('工具调用全部失败时判为失败', () => {
+  it('counts as failed when every tool call failed', () => {
     expect(resolveRunStatus(1, 0)).toBe('failed')
     expect(resolveRunStatus(3, 0)).toBe('failed')
   })
 
-  it('有任意一次成功后视为完成', () => {
+  it('counts as done after any successful call', () => {
     expect(resolveRunStatus(2, 1)).toBe('completed')
     expect(resolveRunStatus(3, 3)).toBe('completed')
   })
 })
 
 describe('resolveTerminalOutcome', () => {
-  it('中止原因优先于调用统计：取消即使有过成功调用也是 cancelled', () => {
+  it('the abort reason outranks call statistics: a cancel stays cancelled even after successful calls', () => {
     expect(resolveTerminalOutcome({ aborted: true, reason: 'cancelled', attempted: 2, succeeded: 2 })).toEqual({ status: 'cancelled' })
   })
 
-  it('超时判为失败并附 TIMEOUT', () => {
+  it('a timeout fails with TIMEOUT', () => {
     expect(resolveTerminalOutcome({ aborted: true, reason: 'timeout', attempted: 1, succeeded: 1 })).toEqual({
       status: 'failed',
       error: { code: 'TIMEOUT', message: '运行超时，已终止' },
     })
   })
 
-  it('其它中止原因判为失败', () => {
+  it('any other abort reason fails', () => {
     expect(resolveTerminalOutcome({ aborted: true, reason: 'shutdown', attempted: 0, succeeded: 0 })).toEqual({
       status: 'failed',
       error: { code: 'INTERNAL', message: '运行被中止：shutdown' },
@@ -48,19 +48,19 @@ describe('resolveTerminalOutcome', () => {
     })
   })
 
-  it('中止同时有异常时仍按中止原因收口', () => {
+  it('an abort that also carries an error still settles on the abort reason', () => {
     expect(resolveTerminalOutcome({ aborted: true, reason: 'cancelled', attempted: 0, succeeded: 0, error: new Error('boom') })).toEqual({
       status: 'cancelled',
     })
   })
 
-  it('未中止时沿用调用统计', () => {
+  it('without abort the call statistics decide', () => {
     expect(resolveTerminalOutcome({ aborted: false, attempted: 0, succeeded: 0 })).toEqual({ status: 'completed' })
     expect(resolveTerminalOutcome({ aborted: false, attempted: 1, succeeded: 0 })).toEqual({ status: 'failed' })
     expect(resolveTerminalOutcome({ aborted: false, attempted: 2, succeeded: 1 })).toEqual({ status: 'completed' })
   })
 
-  it('未中止但有异常时判为失败并带上错误信息', () => {
+  it('without abort but with an error it fails and carries the message', () => {
     expect(resolveTerminalOutcome({ aborted: false, attempted: 0, succeeded: 0, error: new Error('boom') })).toEqual({
       status: 'failed',
       error: { code: 'INTERNAL', message: 'boom' },
@@ -105,8 +105,8 @@ async function collect(signal: AbortSignal, runner = buildRunner()): Promise<Sse
   return events
 }
 
-describe('agent runner 的终态', () => {
-  it('取消时即使 prompt 正常 resolve 也收口成 cancelled', async () => {
+describe('agent runner terminal states', () => {
+  it('a cancel settles as cancelled even when the prompt resolves normally', async () => {
     const controller = new AbortController()
     controller.abort('cancelled')
 
@@ -116,7 +116,7 @@ describe('agent runner 的终态', () => {
     expect(events.at(-1)?.payload).toEqual({ status: 'cancelled' })
   })
 
-  it('正常收口的取消不刷日志：只有「中止后又抛错」那一支才留痕', async () => {
+  it('a cancel that settles cleanly logs nothing; only abort followed by a throw leaves a trace', async () => {
     const controller = new AbortController()
     controller.abort('cancelled')
     const warn = vi.fn()
@@ -127,7 +127,7 @@ describe('agent runner 的终态', () => {
     expect(warn).not.toHaveBeenCalled()
   })
 
-  it('超时时先发 error{TIMEOUT} 再发 run.end{failed}', async () => {
+  it('a timeout emits error{TIMEOUT} before run.end{failed}', async () => {
     const controller = new AbortController()
     controller.abort('timeout')
 
@@ -138,7 +138,7 @@ describe('agent runner 的终态', () => {
     expect(events[2]?.payload).toEqual({ status: 'failed' })
   })
 
-  it('其它中止原因收口成 failed', async () => {
+  it('any other abort reason settles as failed', async () => {
     const controller = new AbortController()
     controller.abort('shutdown')
 
@@ -160,8 +160,8 @@ async function waitForStatus(store: MemoryRunStore, runId: string, status: RunRe
   throw new Error(`等待状态超时：${status}`)
 }
 
-describe('被中止的 run 在 hub 里的终态', () => {
-  it('取消后库里落 Cancelled，事件流不再宣称 completed', async () => {
+describe('the terminal state of an aborted run inside the hub', () => {
+  it('after a cancel the store holds Cancelled and the event stream no longer claims completed', async () => {
     const store = new MemoryRunStore()
     const hub = new RunHub({ store })
     const runner = buildRunner()
@@ -179,7 +179,7 @@ describe('被中止的 run 在 hub 里的终态', () => {
     expect((await store.events('run-1')).filter((event) => event.type === 'run.end').map((event) => event.payload)).toEqual([{ status: 'cancelled' }])
   })
 
-  it('超时后库里落 Failed + TIMEOUT，run.end 不再宣称 completed', async () => {
+  it('after a timeout the store holds Failed + TIMEOUT and run.end no longer claims completed', async () => {
     const store = new MemoryRunStore()
     const hub = new RunHub({ store })
     const runner = buildRunner()

@@ -176,7 +176,7 @@ beforeEach(() => {
 })
 
 describe('runTool', () => {
-  it('查询成功并写入审计', async () => {
+  it('a query succeeds and writes the audit row', async () => {
     const audit = new MemoryAuditSink()
     const result = await runTool(buildContext(audit), { tool: 'alarm.query', args: { alarmIds: ['A001'] } })
 
@@ -186,7 +186,7 @@ describe('runTool', () => {
     expect(audit.all()[0].actorName).toBe('张三')
   })
 
-  it('超过工具调用上限后拒绝执行并给出 STEP_LIMIT', async () => {
+  it('past the tool-call limit it refuses and returns STEP_LIMIT', async () => {
     const audit = new MemoryAuditSink()
     let step = 0
     const ctx: RuntimeContext = {
@@ -207,7 +207,7 @@ describe('runTool', () => {
     expect(calls).toHaveLength(2)
   })
 
-  it('statusProvider 决定组合判定使用的状态', async () => {
+  it('statusProvider decides the status the compose decision uses', async () => {
     const running = await runTool(
       { ...buildContext(new MemoryAuditSink()), statusProvider: () => 'Running' },
       { tool: 'alarm.query', args: { alarmIds: ['A001'] } }
@@ -221,7 +221,7 @@ describe('runTool', () => {
     expect(queued.ok).toBe(false)
   })
 
-  it('入参不符合 inputSchema 时本地拒绝且不出站', async () => {
+  it('input that violates inputSchema is rejected locally with no outbound request', async () => {
     const audit = new MemoryAuditSink()
     const ctx: RuntimeContext = {
       ...buildContext(audit),
@@ -241,7 +241,7 @@ describe('runTool', () => {
     expect(calls).toHaveLength(0)
   })
 
-  it('按 binding.request.extract 投影响应体', async () => {
+  it('projects the response body through binding.request.extract', async () => {
     const audit = new MemoryAuditSink()
     const binding: Binding = {
       tool: 'alarm.query',
@@ -258,7 +258,7 @@ describe('runTool', () => {
     expect(result.ok ? result.data : undefined).toEqual({ items: [{ status: 'closed' }, { status: 'closed' }] })
   })
 
-  it('extract 的 [*] 走数组语义', async () => {
+  it('[*] in extract follows array semantics', async () => {
     const audit = new MemoryAuditSink()
     const binding: Binding = {
       tool: 'alarm.query',
@@ -274,7 +274,7 @@ describe('runTool', () => {
     expect(result.ok ? result.data : undefined).toEqual({ states: ['closed', 'closed'] })
   })
 
-  it('extract 未命中时失败并留下审计，而不是返回空对象', async () => {
+  it('an extract miss fails and leaves an audit row instead of returning an empty object', async () => {
     const audit = new MemoryAuditSink()
     const binding: Binding = {
       tool: 'alarm.query',
@@ -293,14 +293,14 @@ describe('runTool', () => {
     expect(audit.all()[0].code).toBe('INTERNAL')
   })
 
-  it('未声明 extract 时返回完整响应体', async () => {
+  it('without extract the full response body is returned', async () => {
     const audit = new MemoryAuditSink()
     const result = await runTool(buildContext(audit), { tool: 'alarm.query', args: { alarmIds: ['A001'] } })
 
     expect(result.ok ? result.data : undefined).toEqual({ code: 0, data: { items: [{ status: 'closed' }, { status: 'closed' }] } })
   })
 
-  it('stepIndex 按调用递增，并带上工具来源', async () => {
+  it('stepIndex increases per call and carries the tool origin', async () => {
     const audit = new MemoryAuditSink()
     let step = 0
     const ctx: RuntimeContext = {
@@ -320,7 +320,7 @@ describe('runTool', () => {
     expect(audit.all()[0]).toEqual(expect.objectContaining({ purpose: 'unknown', capset: 'water-alarm', capsetVersion: '0.1.0' }))
   })
 
-  it('工具不存在时返回 NOT_FOUND 并留痕', async () => {
+  it('an unknown tool returns NOT_FOUND and leaves a trace', async () => {
     const audit = new MemoryAuditSink()
     const result = await runTool(buildContext(audit), { tool: 'alarm.nope', args: {} })
 
@@ -330,7 +330,7 @@ describe('runTool', () => {
     expect(audit.all()[0].ok).toBe(false)
   })
 
-  it('权限不足时拒绝', async () => {
+  it('denies when permissions are insufficient', async () => {
     const audit = new MemoryAuditSink()
     const context = { ...buildContext(audit), actor: { id: 'u2', permissions: ['alarm:read'] } }
     const result = await runTool(context, { tool: 'alarm.close', args: { items: [{ alarmId: 'A001' }], handleResult: 'fixed' } })
@@ -339,7 +339,7 @@ describe('runTool', () => {
     if (!result.ok) expect(result.code).toBe('PERMISSION_DENIED')
   })
 
-  it('空权限时拒绝所有工具且不发起出站请求', async () => {
+  it('with no permissions every tool is denied and no outbound request is made', async () => {
     const audit = new MemoryAuditSink()
     const context = { ...buildContext(audit), actor: { id: 'u3', permissions: [] } }
     const result = await runTool(context, { tool: 'alarm.query', args: { alarmIds: [] } })
@@ -349,7 +349,7 @@ describe('runTool', () => {
     expect(calls).toHaveLength(0)
   })
 
-  it('空结果仍视为成功', async () => {
+  it('an empty result still counts as success', async () => {
     listEmpty = true
     const audit = new MemoryAuditSink()
     const result = await runTool(buildContext(audit), { tool: 'alarm.query', args: { alarmIds: [] } })
@@ -358,7 +358,7 @@ describe('runTool', () => {
     expect(audit.all()[0].ok).toBe(true)
   })
 
-  it('上游 401 归类为 UPSTREAM_UNAUTHORIZED', async () => {
+  it('an upstream 401 maps to UPSTREAM_UNAUTHORIZED', async () => {
     listStatus = 401
     const audit = new MemoryAuditSink()
     const result = await runTool(buildContext(audit), { tool: 'alarm.query', args: { alarmIds: [] } })
@@ -368,7 +368,7 @@ describe('runTool', () => {
     expect(audit.all()[0].httpStatus).toBe(401)
   })
 
-  it('状态不允许时拒绝', async () => {
+  it('denies when the state does not allow the call', async () => {
     const audit = new MemoryAuditSink()
     const context = { ...buildContext(audit), task: { id: 'task-1', status: 'Queued' as const, granularity: 'C3' as const } }
     const result = await runTool(context, { tool: 'alarm.query', args: { alarmIds: [] } })
@@ -380,7 +380,7 @@ describe('runTool', () => {
     }
   })
 
-  it('successWhen 不满足时失败', async () => {
+  it('fails when successWhen does not hold', async () => {
     const audit = new MemoryAuditSink()
     const result = await runTool(buildContext(audit), {
       tool: 'alarm.dispatch',
@@ -393,7 +393,7 @@ describe('runTool', () => {
     if (!result.ok) expect(result.reason).toBe('SUCCESS_ASSERTION_FAILED')
   })
 
-  it('写操作映射参数并核验通过', async () => {
+  it('a write maps its arguments and passes verify', async () => {
     const audit = new MemoryAuditSink()
     const result = await runTool(buildContext(audit), {
       tool: 'alarm.close',
@@ -411,7 +411,7 @@ describe('runTool', () => {
     expect(verifyCall?.query).toEqual({ ids: ['A001', 'A002'] })
   })
 
-  it('写工具缺少确认凭据时拒绝且不调用 transport', async () => {
+  it('a write without a confirmation token is rejected and transport is never called', async () => {
     const audit = new MemoryAuditSink()
     const before = calls.length
     const result = await runTool(buildContext(audit), {
@@ -425,7 +425,7 @@ describe('runTool', () => {
     expect(calls.length).toBe(before)
   })
 
-  it('确认令牌有效时放行到下游', async () => {
+  it('a valid confirmation token lets the call through', async () => {
     const audit = new MemoryAuditSink()
     const args = { items: [{ alarmId: 'A001' }], handleResult: 'fixed' }
     const result = await runTool(buildContext(audit), {
@@ -439,7 +439,7 @@ describe('runTool', () => {
     expect(calls.some((call) => call.path === '/api/alert/data/close')).toBe(true)
   })
 
-  it('令牌绑定的参数被改过时判 CONFIRMATION_INVALID，且不调用 transport', async () => {
+  it('arguments changed after binding yield CONFIRMATION_INVALID without calling transport', async () => {
     const audit = new MemoryAuditSink()
     const before = calls.length
     const approved = { items: [{ alarmId: 'A001' }], handleResult: 'fixed' }
@@ -459,7 +459,7 @@ describe('runTool', () => {
     expect(calls.length).toBe(before)
   })
 
-  it('令牌过期判 CONFIRMATION_EXPIRED，且不调用 transport', async () => {
+  it('an expired token yields CONFIRMATION_EXPIRED without calling transport', async () => {
     const audit = new MemoryAuditSink()
     const before = calls.length
     const args = { items: [{ alarmId: 'A001' }], handleResult: 'fixed' }
@@ -476,7 +476,7 @@ describe('runTool', () => {
     expect(calls.length).toBe(before)
   })
 
-  it('替别人签的令牌判 CONFIRMATION_INVALID', async () => {
+  it('a token signed for someone else yields CONFIRMATION_INVALID', async () => {
     const audit = new MemoryAuditSink()
     const args = { items: [{ alarmId: 'A001' }], handleResult: 'fixed' }
     const result = await runTool(buildContext(audit), {
@@ -493,7 +493,7 @@ describe('runTool', () => {
     }
   })
 
-  it('缺密钥时不静默放行：有令牌也按 CONFIRMATION_INVALID 拒绝', async () => {
+  it('a missing secret never passes silently: even a token is rejected as CONFIRMATION_INVALID', async () => {
     const audit = new MemoryAuditSink()
     const before = calls.length
     const args = { items: [{ alarmId: 'A001' }], handleResult: 'fixed' }
@@ -513,7 +513,7 @@ describe('runTool', () => {
     expect(calls.length).toBe(before)
   })
 
-  it('写工具缺少幂等键时拒绝且不调用 transport', async () => {
+  it('a write without an idempotency key is rejected and transport is never called', async () => {
     const audit = new MemoryAuditSink()
     const before = calls.length
     const result = await runTool(buildContext(audit), {
@@ -527,7 +527,7 @@ describe('runTool', () => {
     expect(calls.length).toBe(before)
   })
 
-  it('非 2xx 响应判失败且审计记录 HTTP 状态', async () => {
+  it('a non-2xx response fails and the audit records the HTTP status', async () => {
     closeStatus = 500
     const audit = new MemoryAuditSink()
     const result = await runTool(buildContext(audit), {
@@ -542,7 +542,7 @@ describe('runTool', () => {
     expect(audit.all()[0].httpStatus).toBe(500)
   })
 
-  it('核验不通过时判定失败', async () => {
+  it('a failed verify makes the call fail', async () => {
     const audit = new MemoryAuditSink()
     closedStatus = 'open'
     const result = await runTool(buildContext(audit), {
@@ -563,20 +563,20 @@ describe('runTool', () => {
 describe('mapValue', () => {
   const context = { args: { code: 'X1', items: [{ id: 'A' }, { id: 'B' }] }, actor: { id: 'u1' } }
 
-  it('字面量原样返回', () => {
+  it('a literal passes through unchanged', () => {
     expect(mapValue('literal', context)).toBe('literal')
     expect(mapValue(42, context)).toBe(42)
   })
 
-  it('取单值', () => {
+  it('reads a single value', () => {
     expect(mapValue('$.code', context)).toBe('X1')
   })
 
-  it('展开数组', () => {
+  it('expands arrays', () => {
     expect(mapValue('$.items[*].id', context)).toEqual(['A', 'B'])
   })
 
-  it('读取上下文变量', () => {
+  it('reads a ctx variable', () => {
     expect(mapValue('{{ctx.actor.id}}', context)).toBe('u1')
   })
 })
@@ -628,8 +628,8 @@ function sampleTransport(sink: TransportRequest[]): Transport {
   }
 }
 
-describe('runTool 的审计载荷采样', () => {
-  it('运行期缺省不记：绕过装载期闸门直接注册空 audit 时，也只落哈希', async () => {
+describe('audit payload sampling in runTool', () => {
+  it('the runtime default records nothing: registering an empty audit past the load gate still stores only the hash', async () => {
     // 装载期已要求读工具显式写 `logInput`（schema，`false` 合法）；这里测的是运行期兜底：
     // 手工 register 一份 `audit: {}` 的 manifest 时，采样仍然是「不记」，不因为缺字段就默认全记。
     const audit = new MemoryAuditSink()
@@ -640,7 +640,7 @@ describe('runTool 的审计载荷采样', () => {
     expect('output' in event).toBe(false)
   })
 
-  it('logInput: true 落脱敏入参，原文秘密不出现在事件里', async () => {
+  it('logInput: true stores the redacted input, and the raw secret never reaches the event', async () => {
     const audit = new MemoryAuditSink()
     const result = await runTool(samplerContext(audit, { logInput: true }, sampleTransport([])), {
       tool: 'alarm.sample',
@@ -662,7 +662,7 @@ describe('runTool 的审计载荷采样', () => {
     expect(serialized).not.toContain('sk-live-nested')
   })
 
-  it("logOutput: 'summary' 只落顶层键与字节数，不保留值", async () => {
+  it("logOutput: 'summary' stores only top-level keys and the byte count, keeping no values", async () => {
     const audit = new MemoryAuditSink()
     await runTool(samplerContext(audit, { logOutput: 'summary' }, sampleTransport([])), { tool: 'alarm.sample', args: { payload: {} } })
 
@@ -705,7 +705,7 @@ describe('runTool 的审计载荷采样', () => {
     expect(event.inputHash).toMatch(/^[0-9a-f]{8}$/)
   })
 
-  it('logOutput: true 落脱敏后的原始响应体（extract 之前）', async () => {
+  it('logOutput: true stores the redacted raw response body before extract', async () => {
     const audit = new MemoryAuditSink()
     const result = await runTool(samplerContext(audit, { logOutput: true }, sampleTransport([])), { tool: 'alarm.sample', args: { payload: {} } })
 
@@ -720,7 +720,7 @@ describe('runTool 的审计载荷采样', () => {
     expect(JSON.stringify(event.output)).not.toContain('resp-secret-1')
   })
 
-  it('出站请求带凭据，但入参采样只看模型给的 args', async () => {
+  it('the outbound request carries credentials while input sampling looks only at the args the model gave', async () => {
     const calls: TransportRequest[] = []
     const audit = new MemoryAuditSink()
     await runTool(samplerContext(audit, { logInput: true }, sampleTransport(calls)), {
@@ -733,7 +733,7 @@ describe('runTool 的审计载荷采样', () => {
     expect(JSON.stringify(audit.all()[0])).not.toContain('sk-live-header')
   })
 
-  it('脱敏失败时仍然写审计，reason 追加 redact_failed', async () => {
+  it('redaction failure still writes the audit row and appends redact_failed to reason', async () => {
     const audit = new MemoryAuditSink()
     const hostile = {
       toJSON: () => {
@@ -750,7 +750,7 @@ describe('runTool 的审计载荷采样', () => {
     expect(event.inputHash).toMatch(/^[0-9a-f]{8}$/)
   })
 
-  it('successWhen 不成立时也落输出载荷：看得到后端回了什么', async () => {
+  it('output is sampled even when successWhen fails, so the backend reply is visible', async () => {
     const audit = new MemoryAuditSink()
     const backendError = { code: 10086, error: 'alarm not found', requestId: 'req-1' }
     const transport: Transport = {
@@ -772,7 +772,7 @@ describe('runTool 的审计载荷采样', () => {
     expect(JSON.stringify(event.output)).toContain('alarm not found')
   })
 
-  it('HTTP 4xx 时也落输出载荷，并按 summary 收窄', async () => {
+  it('an HTTP 4xx also samples output, narrowed by summary', async () => {
     const audit = new MemoryAuditSink()
     const transport: Transport = {
       async request() {
@@ -797,7 +797,7 @@ describe('runTool 的审计载荷采样', () => {
     expect(JSON.stringify(event.output)).not.toContain('upstream gone')
   })
 
-  it('载荷超限时 truncated 为 true，value 退化成带截断后缀的字符串', async () => {
+  it('an over-limit payload sets truncated and degrades value to a string with the truncation suffix', async () => {
     const audit = new MemoryAuditSink()
 
     await runTool(samplerContext(audit, { logInput: true, logOutput: true }, sampleTransport([])), {
@@ -813,7 +813,7 @@ describe('runTool 的审计载荷采样', () => {
     expect(event.output?.truncated).toBe(false)
   })
 
-  it('被步数闸门拦下的调用记真实归属（R2），结果仍记为未执行', async () => {
+  it('a call blocked by the step gate keeps its real attribution (R2) while the result still records no execution', async () => {
     const audit = new MemoryAuditSink()
     let step = 0
     const ctx: RuntimeContext = {
@@ -851,7 +851,7 @@ describe('runTool 的审计载荷采样', () => {
     expect(JSON.stringify(audit.all())).not.toContain('sk-live-gated')
   })
 
-  it('被闸门拦下且工具名不在注册表时，句柄派生列留空、名字进 details', async () => {
+  it('when the gate blocks an unknown tool name, handle-derived columns stay empty and the name goes into details', async () => {
     const audit = new MemoryAuditSink()
     let step = 0
     const ctx: RuntimeContext = {
