@@ -669,10 +669,40 @@ describe('runTool 的审计载荷采样', () => {
     const [event] = audit.all()
     expect(event.output).toEqual({
       mode: 'summary',
-      value: { keys: ['code', 'data', 'token'], bytes: Buffer.byteLength(JSON.stringify(sampleResponse), 'utf8') },
+      // `keysTruncated` 是「键名有没有被上限截过」的显式标记，不靠长度去猜。
+      value: { keys: ['code', 'data', 'token'], bytes: Buffer.byteLength(JSON.stringify(sampleResponse), 'utf8'), keysTruncated: false },
       truncated: false,
     })
     expect(JSON.stringify(event.output)).not.toContain('closed')
+  })
+
+  it.each([
+    [
+      '环引用',
+      (): unknown => {
+        const circular: Record<string, unknown> = { code: 0 }
+        circular.self = circular
+        return circular
+      },
+    ],
+    ['BigInt', (): unknown => ({ code: 0, big: 1n })],
+  ])("logOutput: 'summary' 的摘要在算不出来时（%s）也落审计：只丢载荷，不整条消失", async (_label, makeData) => {
+    const audit = new MemoryAuditSink()
+    const transport: Transport = {
+      async request() {
+        return { status: 200, data: makeData() }
+      },
+    }
+
+    const result = await runTool(samplerContext(audit, { logOutput: 'summary' }, transport), { tool: 'alarm.sample', args: { payload: {} } })
+
+    // 调用本身成功；审计行仍在，只是没有 output（退化成「只落哈希」）。
+    expect(result.ok).toBe(true)
+    expect(audit.all()).toHaveLength(1)
+    const [event] = audit.all()
+    expect(event.reason).toBe('redact_failed')
+    expect('output' in event).toBe(false)
+    expect(event.inputHash).toMatch(/^[0-9a-f]{8}$/)
   })
 
   it('logOutput: true 落脱敏后的原始响应体（extract 之前）', async () => {
@@ -757,7 +787,11 @@ describe('runTool 的审计载荷采样', () => {
     expect(event.httpStatus).toBe(502)
     expect(event.output).toEqual({
       mode: 'summary',
-      value: { keys: ['message', 'trace'], bytes: Buffer.byteLength(JSON.stringify({ message: 'upstream gone', trace: 'x'.repeat(32) }), 'utf8') },
+      value: {
+        keys: ['message', 'trace'],
+        bytes: Buffer.byteLength(JSON.stringify({ message: 'upstream gone', trace: 'x'.repeat(32) }), 'utf8'),
+        keysTruncated: false,
+      },
       truncated: false,
     })
     expect(JSON.stringify(event.output)).not.toContain('upstream gone')

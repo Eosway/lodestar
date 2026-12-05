@@ -147,6 +147,10 @@ describe('tool schema 条件规则', () => {
     expect(validate(withBase({ ...writeBase, audit: {} }))).toBe(false)
     expect(validate(withBase({ ...writeBase, audit: { logInput: true } }))).toBe(false)
     expect(validate(withBase({ ...writeBase, audit: { logInput: true, logOutput: 'summary' } }))).toBe(false)
+    // `false` 是 `$defs.audit` 的合法值，也是文档示例里最常被顺手抄进写类的写法：
+    // 只钉「缺字段/非法枚举」挡不住，必须单独钉住这个「值本身合法但对写类不合法」的格子。
+    expect(validate(withBase({ ...writeBase, audit: { logInput: true, logOutput: false } }))).toBe(false)
+    expect(validate(withBase({ ...writeBase, audit: { logInput: false, logOutput: true } }))).toBe(false)
   })
 
   it('工具契约不再声明 resourceScope', () => {

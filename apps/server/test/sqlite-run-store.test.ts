@@ -520,6 +520,37 @@ describe('sqlite 审计载荷', () => {
     })
   })
 
+  it('载荷形状校验有牙：删掉 value / mode 检查时，半截数据会被当成合法载荷读回', async () => {
+    // review 19 的 L4：原有用例只覆盖「坏 JSON」，删掉 `parseInputPayload` 的 value 检查
+    // 与 `parseOutputPayload` 的 mode 检查后全绿——这两道守卫是「库被手工改过」时唯一的防线。
+    await withStore(async ({ store, path }) => {
+      await store.create(run)
+      for (const id of ['no-value', 'bad-mode']) {
+        await store.appendToolInvocation({
+          id,
+          runId: 'run-1',
+          stepIndex: 1,
+          tool: 'alarm.query',
+          argsHash: 'abcd',
+          ok: true,
+          elapsedMs: 1,
+          createdAt: run.createdAt,
+        })
+      }
+
+      const raw = new DatabaseSync(path)
+      // 入参载荷缺 `value`：形状必须是 `{ value, truncated? }`，缺了就不该被当成合法载荷。
+      raw.exec(`UPDATE tool_invocations SET input_payload = '{"truncated":false}' WHERE id = 'no-value'`)
+      // 输出载荷的 `mode` 既不是 summary 也不是 full：有 value 也不收。
+      raw.exec(`UPDATE tool_invocations SET output_payload = '{"mode":"weird","value":1}' WHERE id = 'bad-mode'`)
+      raw.close()
+
+      const rows = await store.toolInvocations('run-1')
+      expect(rows.find((row) => row.id === 'no-value')?.inputPayload).toBeUndefined()
+      expect(rows.find((row) => row.id === 'bad-mode')?.outputPayload).toBeUndefined()
+    })
+  })
+
   it('truncated 是列里的真实字段：老行缺字段按 false，显式 true 读回仍 true', async () => {
     await withStore(async ({ store, path }) => {
       await store.create(run)

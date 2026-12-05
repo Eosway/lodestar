@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { REDACT_MAX_BYTES, redact, summarizeOutput } from '../src/index.js'
+import { REDACT_MAX_BYTES, SUMMARY_MAX_KEYS, redact, summarizeOutput } from '../src/index.js'
 
 describe('redact 敏感键', () => {
   it('键名切词后命中敏感词时整值替换，不看原值类型', () => {
@@ -227,6 +227,26 @@ describe('summarizeOutput', () => {
     expect(summarizeOutput([1, 2, 3]).keys).toEqual([])
     expect(summarizeOutput('text').keys).toEqual([])
     expect(summarizeOutput(null).keys).toEqual([])
+  })
+
+  it('键名有硬上限：宽表只留前 32 个，并明确标记被截过', () => {
+    const wide = Object.fromEntries(Array.from({ length: 300 }, (_, index) => [`col${index}`, index]))
+    const summary = summarizeOutput(wide)
+
+    expect(summary.keys).toHaveLength(SUMMARY_MAX_KEYS)
+    expect(summary.keys[0]).toBe('col0')
+    expect(summary.keys.at(-1)).toBe('col31')
+    // 只靠长度猜不出「正好 32 个」与「超过 32 个」，所以必须有这个标记。
+    expect(summary.keysTruncated).toBe(true)
+
+    const exact = summarizeOutput(Object.fromEntries(Array.from({ length: SUMMARY_MAX_KEYS }, (_, index) => [`col${index}`, index])))
+    expect(exact.keys).toHaveLength(SUMMARY_MAX_KEYS)
+    expect(exact.keysTruncated).toBe(false)
+  })
+
+  it('键名截断不影响 bytes：它记的是原文体积，不是留下的键名体积', () => {
+    const wide = Object.fromEntries(Array.from({ length: 300 }, (_, index) => [`col${index}`, index]))
+    expect(summarizeOutput(wide).bytes).toBe(Buffer.byteLength(JSON.stringify(wide), 'utf8'))
   })
 })
 

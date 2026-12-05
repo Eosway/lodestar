@@ -37,7 +37,11 @@ export interface ToolInvocationSummary {
   readonly createdAt: string
   /** 脱敏后的工具入参；只有工具声明了 `audit.logInput: true` 才有。`truncated` 表示已退化成 JSON 字符串。 */
   readonly inputPayload?: { readonly value: unknown; readonly truncated: boolean }
-  /** 输出载荷：`summary` 是 `{ keys, bytes }`，`full` 是脱敏值；只有声明了 `audit.logOutput` 才有。 */
+  /**
+   * 输出载荷：`summary` 是 `{ keys, bytes, keysTruncated }`，`full` 是脱敏值；只有声明了
+   * `audit.logOutput` 才有。`keys` 最多 32 个、`keysTruncated` 表示被截过、`bytes` 恒为原文体积。
+   * 新写入的行总是带 `keysTruncated`；本字段引入之前落库的老行没有它，按「未截断」读。
+   */
   readonly outputPayload?: { readonly mode: 'summary' | 'full'; readonly value: unknown; readonly truncated: boolean }
 }
 

@@ -248,7 +248,16 @@ interface OutputSample {
 function sampleOutput(tool: RegisteredTool | undefined, data: unknown): OutputSample {
   const mode = tool?.manifest.audit?.logOutput
   if (mode === undefined || mode === false) return { redactFailed: false }
-  if (mode === 'summary') return { output: { mode: 'summary', value: summarizeOutput(data), truncated: false }, redactFailed: false }
+  if (mode === 'summary') {
+    // `summarizeOutput` 内部要 `JSON.stringify`，环引用与 `BigInt` 都会抛（review 19 的 L2 有探针）。
+    // 与 `'full'` 及 `sampleInput` 同一降级口径：审计不能因为「摘要算不出来」整条消失，
+    // 失败退化成「只落哈希」，由调用方把 `redact_failed` 追加进 `reason`。
+    try {
+      return { output: { mode: 'summary', value: summarizeOutput(data), truncated: false }, redactFailed: false }
+    } catch {
+      return { redactFailed: true }
+    }
+  }
   try {
     const redacted = redact(data)
     return { output: { mode: 'full', value: redacted.value, truncated: redacted.truncated }, redactFailed: false }

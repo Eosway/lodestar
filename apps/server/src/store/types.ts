@@ -57,7 +57,7 @@ export interface ToolInvocationRecord {
    * `truncated` 缺失（老行）按 `false` 处理。
    */
   readonly inputPayload?: { readonly value: unknown; readonly truncated: boolean }
-  /** `audit.logOutput !== false` 时落下的输出：`summary` 给 `{ keys, bytes }`，`full` 给脱敏值。 */
+  /** `audit.logOutput !== false` 时落下的输出：`summary` 给 `{ keys, bytes, keysTruncated }`，`full` 给脱敏值。 */
   readonly outputPayload?: { readonly mode: 'summary' | 'full'; readonly value: unknown; readonly truncated: boolean }
 }
 

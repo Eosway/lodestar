@@ -5,6 +5,14 @@ const MASK = '***'
 export const REDACT_MAX_BYTES = 8192
 
 /**
+ * `logOutput: 'summary'` 最多落多少个键名。
+ *
+ * 与 `REDACT_MAX_BYTES` 是同一类防御（控制单行体积），但作用对象不同：那个管「值有多大」，
+ * 这个管「键有多少」。32 个键足够回答「这条返回了什么形状」，又不会把宽表后端变成键名清单。
+ */
+export const SUMMARY_MAX_KEYS = 32
+
+/**
  * 敏感词表：键名**切词后逐词等值**比对（不做裸子串匹配）。
  *
  * 为什么不再用子串：`sign` 会命中 `designId`、`assignee`、`signalName`，把真实业务字段
@@ -247,12 +255,16 @@ export function redact(value: unknown): RedactResult {
  * `logOutput: 'summary'` 的载荷：只给顶层键名与字节数，不保留任何值。
  *
  * 数组与非对象给空键列表——`Object.keys([])` 会是 `['0','1',…]`，那是下标不是业务字段。
+ *
+ * `keys` 有硬上限（`SUMMARY_MAX_KEYS`）：宽表后端（review 19 实测 300 键 → 3081 字节）会让
+ * 「摘要」退化成键名清单，行体积失控。截断时 `keysTruncated` 为 `true`——**不靠 `keys.length === 上限`
+ * 猜**：正好 32 个键与「超过 32 个」在只看长度时无法区分。
  */
-export function summarizeOutput(value: unknown): { keys: string[]; bytes: number } {
+export function summarizeOutput(value: unknown): { keys: string[]; bytes: number; keysTruncated: boolean } {
   const text = JSON.stringify(value)
   const bytes = text === undefined ? 0 : byteLength(text)
-  const keys =
+  const all =
     value !== null && typeof value === 'object' && !Array.isArray(value) && !(value instanceof Date) ? Object.keys(value as Record<string, unknown>) : []
 
-  return { keys, bytes }
+  return { keys: all.slice(0, SUMMARY_MAX_KEYS), bytes, keysTruncated: all.length > SUMMARY_MAX_KEYS }
 }
