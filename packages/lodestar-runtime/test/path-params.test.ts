@@ -109,4 +109,94 @@ describe('runTool 路径占位', () => {
     expect(result).toMatchObject({ ok: false, code: 'INVALID_ARGUMENT', reason: 'PATH_PARAM_MISSING', details: { missing: 'deviceId' } })
     expect(calls).toHaveLength(0)
   })
+
+  it.each(['..', '.'])('占位值是点段 %j 时在出站前失败：URL 解析会把点段归一，路径就分叉了', async (value) => {
+    const result = await runTool(buildContext(new MemoryAuditSink()), { tool: 'device.get', args: { deviceId: value } })
+
+    expect(result).toMatchObject({ ok: false, code: 'INVALID_ARGUMENT', reason: 'PATH_PARAM_MISSING', details: { missing: 'deviceId' } })
+    expect(calls).toHaveLength(0)
+  })
+
+  /**
+   * 判据是「占位值不允许改变出站路径的形状」，不是「编码后不逃逸」：`/` 编码成 `%2F` 之后不再是分隔符，
+   * WHATWG 只对**完整**点段做归一，所以这两组逃不出去，也就不该被拒——按「值里含 `..` 就拒」会把
+   * `a..b` 这类合法设备号一起误拒。
+   */
+  it('占位值不允许改变出站路径的形状：编码进同一段的值照常出站，再解析也与声明同形', async () => {
+    for (const value of ['%2E%2E', 'a/../b']) {
+      const result = await runTool(buildContext(new MemoryAuditSink()), { tool: 'device.get', args: { deviceId: value } })
+
+      expect(result.ok).toBe(true)
+    }
+
+    expect(calls.map((call) => call.path)).toEqual(['/api/device/%252E%252E', '/api/device/a%2F..%2Fb'])
+    // 归一发生在 URL 解析阶段：拼好的路径再过一遍 `URL`，pathname 必须与声明模板同形。
+    expect(calls.map((call) => new URL(`http://h.test${call.path}`).pathname)).toEqual(['/api/device/%252E%252E', '/api/device/a%2F..%2Fb'])
+  })
+})
+
+const checkManifest = { ...getManifest, name: 'device.check', title: '核对设备' } as unknown as ToolManifest
+
+const closeManifest = {
+  ...getManifest,
+  name: 'device.close',
+  title: '关闭设备',
+  kind: 'business.command',
+  granularity: 'C2',
+  riskLevel: 'R2',
+  reversibility: 'compensatable',
+  permissions: ['device:write'],
+  semantics: { effect: '关闭设备' },
+} as unknown as ToolManifest
+
+const checkBinding: Binding = {
+  tool: 'device.check',
+  request: { type: 'http', method: 'GET', path: '/api/device/{deviceId}', pathParams: { deviceId: '$.deviceId' } },
+}
+
+/** `verify.args` 不供 `deviceId`：缺值出在核验侧，而主调用已经出站成功。 */
+const closeBinding: Binding = {
+  tool: 'device.close',
+  request: {
+    type: 'http',
+    method: 'POST',
+    path: '/api/device/close',
+    body: { deviceId: '$.deviceId' },
+    successWhen: { path: '$.code', equals: 0 },
+  },
+  verify: { tool: 'device.check', args: {}, expect: { path: '$.code', equals: 0 } },
+}
+
+function buildVerifyContext(audit: MemoryAuditSink): RuntimeContext {
+  return {
+    registry: new ToolRegistry().register({ manifest: checkManifest, binding: checkBinding }).register({ manifest: closeManifest, binding: closeBinding }),
+    transport,
+    audit,
+    actor: { id: 'u1', name: '张三', permissions: ['device:read', 'device:write'] },
+    task: { id: 'task-1', status: 'Running', granularity: 'C3' },
+    now: () => 1000,
+  }
+}
+
+describe('核验侧的路径占位缺值', () => {
+  it('记成 PRECONDITION_FAILED / VERIFY_PATH_PARAM_MISSING，而不是可重试的参数错误', async () => {
+    const audit = new MemoryAuditSink()
+    const result = await runTool(buildVerifyContext(audit), { tool: 'device.close', args: { deviceId: 'D001' } })
+
+    expect(result).toMatchObject({
+      ok: false,
+      code: 'PRECONDITION_FAILED',
+      reason: 'VERIFY_PATH_PARAM_MISSING',
+      details: { missing: 'deviceId' },
+    })
+    // 主调用出站一次，核验侧在出站前就失败。
+    expect(calls.map((call) => call.path)).toEqual(['/api/device/close'])
+
+    const rows = audit.all()
+    const verifyRow = rows.find((row) => row.tool === 'device.check')
+    expect(verifyRow).toMatchObject({ ok: false, code: 'PRECONDITION_FAILED', reason: 'VERIFY_PATH_PARAM_MISSING', details: { missing: 'deviceId' } })
+    expect(verifyRow?.httpStatus).toBeUndefined()
+    // 调用方那行也带着同一个结论：读码就知道是核验阶段，不是「改参数重试」。
+    expect(rows.at(-1)).toMatchObject({ tool: 'device.close', code: 'PRECONDITION_FAILED', reason: 'VERIFY_PATH_PARAM_MISSING' })
+  })
 })

@@ -307,9 +307,12 @@ async function verify(ctx: RuntimeContext, tool: RegisteredTool, mapping: Mappin
     response = await ctx.transport.request(buildRequest(target.binding, verifyMapping, { timeoutMs: target.manifest.timeoutMs, signal: ctx.signal }))
   } catch (error) {
     // 核验路径出站前的占位缺值同样是参数问题，不能被说成上游不可用。
+    // 但不能记成调用方的 `INVALID_ARGUMENT`：主调用已经出站成功，写类工具会被当成「改参数重试」
+    // 再发一次同样的写。判 `PRECONDITION_FAILED`，并用 `VERIFY_` 前缀与主调用侧的
+    // `PATH_PARAM_MISSING` 区分开——两条审计行只有阶段不同，码相同会让读者以为是同一件事。
     const missed = error instanceof PathParamMissError
-    const code = missed ? 'INVALID_ARGUMENT' : transportErrorCode(error)
-    const reason = missed ? 'PATH_PARAM_MISSING' : 'VERIFY_TRANSPORT_ERROR'
+    const code = missed ? 'PRECONDITION_FAILED' : transportErrorCode(error)
+    const reason = missed ? 'VERIFY_PATH_PARAM_MISSING' : 'VERIFY_TRANSPORT_ERROR'
     const details = missed ? { missing: error.param } : { message: errorMessage(error) }
     await ctx.audit.write({
       id: nextAuditId(),
