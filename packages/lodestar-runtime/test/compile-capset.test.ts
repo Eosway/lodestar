@@ -19,7 +19,7 @@ const queryTool = {
   outputSchema: { type: 'object' },
   timeoutMs: 10000,
   retry: { maxAttempts: 0 },
-  audit: {},
+  audit: { logInput: false },
 }
 
 const closeTool = {
@@ -484,6 +484,41 @@ describe('path 占位与 pathParams 的对称性', () => {
       expect(issues[0].file).toBe('bindings/device.get.json')
       expect(issues[0].path).toContain('/request/pathParams')
     }
+  })
+})
+
+describe('读类工具的审计表态', () => {
+  const readWith = (audit: unknown): CapsetFiles => ({
+    manifest,
+    tools: { 'alarm.query.json': { ...queryTool, audit } },
+    bindings: { 'alarm.query.json': queryBinding },
+  })
+
+  it('audit 缺 logInput 时装载失败，问题指向 /audit/logInput', () => {
+    const attempt = () => compileCapset(readWith({}), schemas)
+
+    expect(attempt).toThrow(CapsetLoadError)
+    try {
+      attempt()
+    } catch (error) {
+      // 决策 45：`{}` 等于没表态，必须失败；路径要落到缺的那个键上，不是笼统指到 /audit。
+      // 工具校验不过会被排除出注册表，后面还会连带报「绑定/能力找不到工具」，这里只钉审计那一条。
+      expect((error as CapsetLoadError).issues).toContainEqual({
+        file: 'tools/alarm.query.json',
+        path: '/audit/logInput',
+        message: "must have required property 'logInput'",
+      })
+    }
+  })
+
+  it('logInput: false 是合法表态：闸门管有没有表态，不管表态成什么', () => {
+    const capset = compileCapset(readWith({ logInput: false }), schemas)
+
+    expect(capset.registry.names()).toEqual(['alarm.query'])
+  })
+
+  it('logInput 不是布尔值时仍被拒（表态必须是真表态）', () => {
+    expect(() => compileCapset(readWith({ logInput: 'yes' }), schemas)).toThrow(CapsetLoadError)
   })
 })
 

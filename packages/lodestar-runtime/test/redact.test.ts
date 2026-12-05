@@ -71,6 +71,22 @@ describe('redact 文本打码', () => {
     })
   })
 
+  it('Basic 之后的 base64 同样整段打码', () => {
+    const result = redact({
+      note: 'Authorization: Basic dXNlcjpwYXNz 之后还有正文',
+      // 键名不能带 auth/credential 之类词，否则会先被键级规则整个打成 ***，测不到值级规则
+      probe: 'Basic YWRtaW46c2VjcmV0',
+      // 只认两种 scheme：别的 scheme 与它后面的占位不能被打成 ***（否则会丢审计信息）
+      digest: 'Digest username="u"',
+    })
+
+    expect(result.value).toEqual({
+      note: 'Authorization: Basic *** 之后还有正文',
+      probe: 'Basic ***',
+      digest: 'Digest username="u"',
+    })
+  })
+
   it('只处理字符串值，不做跨字段猜测', () => {
     // 数字不是字符串：不动（避免把普通数字误当地址/号码）
     expect(redact({ phoneNumber: 13812345678 }).value).toEqual({ phoneNumber: 13812345678 })
@@ -177,5 +193,30 @@ describe('redact 键名切词', () => {
     expect(redact({ apiKeyHash: 'h' }).value).toEqual({ apiKeyHash: '***' })
     expect(redact({ apix: 'keep' }).value).toEqual({ apix: 'keep' })
     expect(redact({ private: 'keep', key: '***' }).value).toEqual({ private: 'keep', key: '***' })
+  })
+
+  it('中文键按子串命中，英文缩写不被连带', () => {
+    const result = redact({
+      登录密码: 'p1',
+      用户口令: 'p2',
+      接口密钥: 'k1',
+      accessToken凭证: 'c1',
+      会话令牌: 't1',
+      // 英文侧仍按词等值判定：这些都不是敏感键
+      secretary: 'keep',
+      签名人: 'keep',
+      设备编号: '8601234567890123',
+    })
+
+    expect(result.value).toEqual({
+      登录密码: '***',
+      用户口令: '***',
+      接口密钥: '***',
+      accessToken凭证: '***',
+      会话令牌: '***',
+      secretary: 'keep',
+      签名人: 'keep',
+      设备编号: '8601234567890123',
+    })
   })
 })

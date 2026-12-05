@@ -21,7 +21,7 @@ const manifest = {
   outputSchema: { type: 'object' },
   timeoutMs: 10000,
   retry: { maxAttempts: 0 },
-  audit: {},
+  audit: { logInput: false },
 } as unknown as ToolManifest
 
 const binding: Binding = { tool: 'alarm.query', request: { type: 'http', method: 'GET', path: '/api/alert/data/list' } }

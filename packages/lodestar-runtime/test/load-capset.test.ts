@@ -24,7 +24,7 @@ const queryTool = {
   outputSchema: { type: 'object' },
   timeoutMs: 10000,
   retry: { maxAttempts: 0 },
-  audit: {},
+  audit: { logInput: false },
 }
 
 const queryBinding = { tool: 'alarm.query', request: { type: 'http', method: 'GET', path: '/api/alert/data/list' } }

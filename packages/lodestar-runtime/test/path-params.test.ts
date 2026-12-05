@@ -20,7 +20,7 @@ const getManifest = {
   outputSchema: { type: 'object' },
   timeoutMs: 10000,
   retry: { maxAttempts: 0 },
-  audit: {},
+  audit: { logInput: false },
 } as unknown as ToolManifest
 
 const getBinding: Binding = {

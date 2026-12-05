@@ -109,7 +109,7 @@ const baseTool = {
   outputSchema: { type: 'object' },
   timeoutMs: 10000,
   retry: { maxAttempts: 0 },
-  audit: {},
+  audit: { logInput: false },
 }
 
 describe('tool schema 条件规则', () => {
@@ -121,8 +121,12 @@ describe('tool schema 条件规则', () => {
     expect(validate(baseTool)).toBe(true)
   })
 
-  it('只读工具的 audit 可以留空，且审计不再有 level 字段', () => {
-    expect(validate(withBase({ audit: {} }))).toBe(true)
+  it('只读工具也必须表态 logInput：缺字段被拒，false 合法，且审计没有 level 字段', () => {
+    // 决策 45：闸门校验「有没有表态」，不校验「表态成什么」——`false` 是有人选的「不记」。
+    expect(validate(withBase({ audit: { logInput: false } }))).toBe(true)
+    expect(validate(withBase({ audit: { logInput: true } }))).toBe(true)
+    expect(validate(withBase({ audit: {} }))).toBe(false)
+    expect(validate(withBase({ audit: { logOutput: 'summary' } }))).toBe(false)
 
     // 决策 29：审计只有一个维度（记录粒度），没有「档位」；$schema 只是编辑器提示，不进 required。
     const auditDef = (toolSchema as { $defs: Record<string, { properties: Record<string, unknown>; required?: string[] }> }).$defs.audit

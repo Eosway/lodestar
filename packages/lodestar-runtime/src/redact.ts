@@ -42,14 +42,22 @@ const SENSITIVE_PAIRS: ReadonlyArray<readonly [string, string]> = [
   ['private', 'key'],
 ]
 
+/**
+ * 中文敏感词：中文没有 camelCase 与分隔符可切，直接按**子串**比对。
+ *
+ * 不会误伤英文：这些词全是汉字，`secretary`、`designId` 里不可能出现。
+ * 副作用是 `notoken` 这类「中文键里嵌了英文词」的键不走这条（英文侧按词等值判定，见下）。
+ */
+const SENSITIVE_CHINESE_PARTS = ['密码', '口令', '密钥', '秘钥', '私钥', '凭据', '凭证', '令牌']
+
 /** 手机号：保留前 3 后 4。 */
 const PHONE_PATTERN = /(?<!\d)1[3-9]\d{9}(?!\d)/g
 
 /** 身份证：18 位，保留前 6 后 2。 */
 const ID_CARD_PATTERN = /(?<!\d)\d{17}[\dXx](?![\dXx])/g
 
-/** `Bearer <token>`：整段换成 `Bearer ***`。 */
-const BEARER_PATTERN = /(Bearer)\s+[A-Za-z0-9\-._~+/]+=*/gi
+/** `Bearer <token>` / `Basic <base64>`：整段换成 `<scheme> ***`。 */
+const CREDENTIAL_PATTERN = /(Bearer|Basic)\s+[A-Za-z0-9\-._~+/]+=*/gi
 
 const TRUNCATED_SUFFIX = '…（截断）'
 
@@ -73,6 +81,8 @@ function splitKey(key: string): string[] {
 }
 
 function isSensitiveKey(key: string): boolean {
+  if (SENSITIVE_CHINESE_PARTS.some((part) => key.includes(part))) return true
+
   const words = splitKey(key)
   if (words.some((word) => SENSITIVE_WORDS.has(word))) return true
 
@@ -83,7 +93,7 @@ function isSensitiveKey(key: string): boolean {
 }
 
 /**
- * 值级打码：手机号、身份证、`Bearer <token>`。
+ * 值级打码：手机号、身份证、`Bearer <token>`、`Basic <base64>`。
  *
  * **故意不盖**邮箱、银行卡、16–19 位长数字：设备编号/资产编码这类纯数字长 ID 会被一刀切打掉，
  * 丢的信息比盖住的多。要盖这些得靠字段级标注，不是靠通用正则猜。
@@ -92,7 +102,7 @@ function maskText(text: string): string {
   return text
     .replace(PHONE_PATTERN, (match) => `${match.slice(0, 3)}****${match.slice(7)}`)
     .replace(ID_CARD_PATTERN, (match) => `${match.slice(0, 6)}********${match.slice(16)}`)
-    .replace(BEARER_PATTERN, (_match, scheme: string) => `${scheme} ***`)
+    .replace(CREDENTIAL_PATTERN, (_match, scheme: string) => `${scheme} ***`)
 }
 
 /**

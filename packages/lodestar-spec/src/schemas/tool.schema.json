@@ -79,6 +79,19 @@
       "then": { "properties": { "granularity": { "not": { "const": "C1" } } } }
     },
     {
+      "if": { "required": ["kind"], "properties": { "kind": { "enum": ["business.command", "device.command", "external.notify"] } } },
+      "else": {
+        "required": ["audit"],
+        "properties": {
+          "$schema": { "type": "string", "description": "编辑器校验用，运行期忽略" },
+          "audit": {
+            "required": ["logInput"],
+            "description": "读类也必须显式表态：logInput 必须出现（false 合法），缺字段即装载失败。默认值是「不记」，而「不记」必须是有人选的，不是没人管的结果。"
+          }
+        }
+      }
+    },
+    {
       "if": { "required": ["riskLevel"], "properties": { "riskLevel": { "enum": ["R2", "R3", "R4"] } } },
       "then": {
         "required": ["confirmation"],
@@ -204,6 +217,7 @@
     "audit": {
       "type": "object",
       "additionalProperties": false,
+      "description": "记录粒度必须表态：logInput 必须出现（false 表示刻意不记入参），写类另要求 logOutput 为 true。缺字段即装载失败——默认是「不记」，而「不记」得是有人选的。",
       "properties": {
         "$schema": { "type": "string", "description": "编辑器校验用，运行期忽略" },
         "logInput": { "type": "boolean" },

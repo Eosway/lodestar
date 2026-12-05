@@ -406,6 +406,9 @@ export interface MissingMember {
 interface JsonError {
   readonly instancePath?: string
   readonly message?: string
+  /** ajv 只对部分关键字给：`required` 时 `params.missingProperty` 就是缺的那个键名。 */
+  readonly keyword?: string
+  readonly params?: Record<string, unknown>
 }
 
 interface Validators {
@@ -431,12 +434,22 @@ function createValidators(schemas: SchemaSet): Validators {
   }
 }
 
+/**
+ * 把 ajv 错误转成 issue。
+ *
+ * `required` 类错误的 `instancePath` 只指到对象本身（`/audit`），缺的是哪个键只在 message 里，
+ * 调用方按路径定位不到具体字段，所以这里把缺失键名接到 path 上（`/audit/logInput`）。
+ */
 function issuesOf(validators: Validators, kind: 'capset' | 'tool' | 'binding', file: string): CapsetIssue[] {
-  return (validators.errorsOf(kind) ?? []).map((error) => ({
-    file,
-    path: error.instancePath && error.instancePath.length > 0 ? error.instancePath : '/',
-    message: error.message ?? 'invalid',
-  }))
+  return (validators.errorsOf(kind) ?? []).map((error) => {
+    const where = error.instancePath ?? ''
+    // `required` 类错误的 instancePath 只指到对象本身（`/audit`），缺的是哪个键只在 params 里，
+    // 调用方按路径定位不到具体字段，所以把缺失键名接到 path 上（`/audit/logInput`）。
+    const missing = error.keyword === 'required' ? (error.params as Record<string, unknown>).missingProperty : undefined
+    const path = typeof missing === 'string' && missing.length > 0 ? `${where}/${missing}` : where.length > 0 ? where : '/'
+
+    return { file, path, message: error.message ?? 'invalid' }
+  })
 }
 
 /**

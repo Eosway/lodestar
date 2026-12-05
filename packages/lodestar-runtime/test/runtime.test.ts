@@ -31,7 +31,7 @@ const queryManifest = {
   outputSchema: { type: 'object' },
   timeoutMs: 10000,
   retry: { maxAttempts: 0 },
-  audit: {},
+  audit: { logInput: false },
 } as unknown as ToolManifest
 
 const closeManifest = {
@@ -629,7 +629,9 @@ function sampleTransport(sink: TransportRequest[]): Transport {
 }
 
 describe('runTool 的审计载荷采样', () => {
-  it('logInput 缺省时不落 input，也不落 output（读工具 audit:{} 行为不变）', async () => {
+  it('运行期缺省不记：绕过装载期闸门直接注册空 audit 时，也只落哈希', async () => {
+    // 装载期已要求读工具显式写 `logInput`（schema，`false` 合法）；这里测的是运行期兜底：
+    // 手工 register 一份 `audit: {}` 的 manifest 时，采样仍然是「不记」，不因为缺字段就默认全记。
     const audit = new MemoryAuditSink()
     await runTool(samplerContext(audit, {}, sampleTransport([])), { tool: 'alarm.sample', args: { apiKey: 'k', payload: { a: 1 } } })
 
