@@ -654,5 +654,22 @@ describe('compileIndex', () => {
         ])
       }
     })
+
+    it('目标可能住在缺席的 optional 成员里时，文案点明它事实上是必需的', () => {
+      const attempt = () =>
+        compileIndex(indexFiles([{ dir: 'alarm' }, { dir: 'pump', optional: true }]), [{ dir: 'alarm', compiled: writerMember('pump.read') }], schemas, [
+          { dir: 'pump', reason: '读取失败：ENOENT' },
+        ])
+
+      expect(attempt).toThrow(CapsetLoadError)
+      try {
+        attempt()
+      } catch (error) {
+        const [issue] = (error as CapsetLoadError).issues
+        expect(issue.message).toContain('pump.read')
+        expect(issue.message).toContain('pump')
+        expect(issue.message).toContain('因为核验依赖，它事实上是必需的')
+      }
+    })
   })
 })

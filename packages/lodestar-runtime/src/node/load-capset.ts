@@ -16,6 +16,7 @@ import {
   type DataScopeReport,
   type MemberCompileInput,
   type MissingMember,
+  type PendingVerify,
   type SchemaSet,
 } from '../boot/compile-capset.js'
 
@@ -140,10 +141,24 @@ async function loadIndex(root: string, manifest: IndexManifest, schemas: SchemaS
 }
 
 /**
+ * 单包装载是终局：没有兄弟成员会来接这些核验目标。
+ *
+ * 留到运行期才发现，意味着写请求已经出站、模型还可能重试同一个写——那是重复写，不是报错。
+ * 所以这里必须启动即失败，且失败文案写出「谁依赖它」与「它指向谁」。
+ */
+function standaloneVerifyIssues(pendingVerifies: readonly PendingVerify[]): CapsetIssue[] {
+  return pendingVerifies.map((pending) => ({
+    file: pending.file,
+    path: `/bindings/${pending.tool}/verify/tool`,
+    message: `核验目标不在本能力集内：${pending.tool} 的 verify.tool 指向 ${pending.target}`,
+  }))
+}
+
+/**
  * 从磁盘读取一个包，校验后编译为注册表。
  *
  * 清单带 `members` 时按装配清单展开成员，产物仍是扁平注册表；
- * 否则按单包编译，行为与组合加载上线前一致。
+ * 否则按单包编译，且单包产物必须自洽——跨成员核验目标无人接手，装载直接失败。
  *
  * 这是 Node 适配层唯一读取包文件的位置；`compileCapset` / `compileIndex` 只处理已解析对象。
  */
@@ -162,5 +177,7 @@ export async function loadCapset(options: LoadCapsetOptions): Promise<CompiledCa
   const bindings = await readJsonDirectory(root, 'bindings', issues)
   if (issues.length > 0) throw new CapsetLoadError(issues)
 
-  return compileCapset({ manifest, tools, bindings }, options.schemas, { dataScopePolicy: policy })
+  const compiled = compileCapset({ manifest, tools, bindings }, options.schemas, { dataScopePolicy: policy })
+  if (compiled.pendingVerifies.length > 0) throw new CapsetLoadError(standaloneVerifyIssues(compiled.pendingVerifies))
+  return compiled
 }

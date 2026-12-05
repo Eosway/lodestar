@@ -294,7 +294,10 @@ export interface CompiledLeaf {
   readonly diagnostics: readonly CapsetDiagnostic[]
   /** 端点数据范围盘点；`require` 下在这里拦装载，`off` 下供启动日志统计。 */
   readonly dataScopes: DataScopeReport
-  /** 本包判不了的核验目标；`compileIndex` 按合并 registry 接着判。 */
+  /**
+   * 本包判不了的核验目标；`compileIndex` 按合并 registry 接着判。
+   * 单包装载（没有兄弟成员会接手）时，调用方必须在装载期就判它失败——见 `loadCapset`。
+   */
   readonly pendingVerifies: readonly PendingVerify[]
 }
 
@@ -706,6 +709,9 @@ export function compileIndex(
   }
 
   // 成员各自编译时看不见兄弟工具，核验目标到这里按合并后的 registry 一次性定性。
+  // 缺席的 optional 成员里可能就住着这个目标：那它其实不是可选的，文案要把这层说清楚，
+  // 否则「核验工具不存在」会让人去改 verify，而真正该做的是把成员补上。
+  const absentOptionals = missingMembers.map((entry) => entry.dir)
   for (const input of members) {
     for (const pending of input.compiled.pendingVerifies) {
       const target = registry.get(pending.target)
@@ -714,7 +720,10 @@ export function compileIndex(
           source: input.dir,
           file: pending.file,
           path: `/bindings/${pending.tool}/verify/tool`,
-          message: `核验工具不存在：${pending.target}`,
+          message:
+            absentOptionals.length === 0
+              ? `核验工具不存在：${pending.target}`
+              : `核验工具不存在：${pending.target}；缺席的可选成员 ${absentOptionals.join('、')} 若包含该核验目标，则因为核验依赖，它事实上是必需的`,
         })
         continue
       }

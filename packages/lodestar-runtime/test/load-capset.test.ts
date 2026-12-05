@@ -29,6 +29,27 @@ const queryTool = {
 
 const queryBinding = { tool: 'alarm.query', request: { type: 'http', method: 'GET', path: '/api/alert/data/list' } }
 
+const writeTool = {
+  ...queryTool,
+  name: 'alarm.close',
+  title: '关闭报警',
+  description: '关闭指定报警。',
+  kind: 'business.command',
+  granularity: 'C2',
+  riskLevel: 'R2',
+  reversibility: 'compensatable',
+  permissions: ['alarm:read', 'alarm:close'],
+  audit: { logInput: true, logOutput: true },
+  idempotency: { required: true },
+  confirmation: { required: true },
+}
+
+const writeBinding = (target: string) => ({
+  tool: 'alarm.close',
+  request: { type: 'http', method: 'POST', path: '/api/alert/data/close' },
+  verify: { tool: target, args: { ids: '$.ids' }, expect: { path: '$.ok', equals: true } },
+})
+
 const manifest = {
   name: 'water-alarm',
   version: '1.0.0',
@@ -108,6 +129,43 @@ describe('loadCapset', () => {
     const issues = await issuesOf(dir)
 
     expect(issues.some((issue) => issue.file === 'capset.json')).toBe(true)
+  })
+
+  it('单包装载时核验目标不在本集内，装载即失败', async () => {
+    // 单包没有兄弟成员接手跨成员核验目标：留到运行期才报，就等于「写已经出站、模型还重试」。
+    const dir = await packDir({
+      'capset.json': { ...manifest, capabilities: { supported: ['alarm.query', 'alarm.close'] } },
+      'tools/alarm.query.json': queryTool,
+      'tools/alarm.close.json': writeTool,
+      'bindings/alarm.query.json': queryBinding,
+      'bindings/alarm.close.json': writeBinding('pump.read'),
+    })
+
+    const issues = await issuesOf(dir)
+
+    expect(issues).toEqual([
+      {
+        file: 'bindings/alarm.close.json',
+        path: '/bindings/alarm.close/verify/tool',
+        message: '核验目标不在本能力集内：alarm.close 的 verify.tool 指向 pump.read',
+      },
+    ])
+  })
+
+  it('单包装载时核验目标在本集内则照常装载', async () => {
+    const dir = await packDir({
+      'capset.json': { ...manifest, capabilities: { supported: ['alarm.query', 'alarm.close'] } },
+      'tools/alarm.query.json': queryTool,
+      'tools/alarm.close.json': writeTool,
+      'bindings/alarm.query.json': queryBinding,
+      'bindings/alarm.close.json': writeBinding('alarm.query'),
+    })
+
+    const capset = await loadCapset({ dir, schemas })
+    if (capset.kind !== 'leaf') throw new Error(`预期单包产物，实际是 ${capset.kind}`)
+
+    expect(capset.pendingVerifies).toEqual([])
+    expect(capset.registry.names()).toEqual(['alarm.close', 'alarm.query'])
   })
 })
 
