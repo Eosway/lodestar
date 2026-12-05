@@ -42,8 +42,13 @@ export type ConfirmationVerdict =
 /** 令牌载荷上限：超过这个长度的串根本不该走到 HMAC 与解析。 */
 const MAX_TOKEN_LENGTH = 2048
 
-/** 密钥上限（字节）。超长密钥并不更安全，只会让「配错了」更难看出来。 */
-const MAX_SECRET_BYTES = 64
+/**
+ * 密钥上限（字节）。超长密钥并不更安全，只会让「配错了」更难看出来。
+ *
+ * **单点定义**：库侧（`confirmationSecretProblem`）与启动侧（`apps/server` 的 `readSettings`）共用这一个值；
+ * 两处各有用例断言同一条边界 64，改这里必须两处同时绿。
+ */
+export const CONFIRMATION_SECRET_MAX_BYTES = 64
 
 /**
  * 把参数递归按 key 排序后序列化。
@@ -108,9 +113,24 @@ export function confirmationSecretProblem(secret: string | undefined): string | 
   }
 
   const bytes = Buffer.byteLength(normalized, 'utf8')
-  if (bytes > MAX_SECRET_BYTES) return `长度 ${bytes} 字节，超过上限 ${MAX_SECRET_BYTES} 字节`
+  if (bytes > CONFIRMATION_SECRET_MAX_BYTES) return `长度 ${bytes} 字节，超过上限 ${CONFIRMATION_SECRET_MAX_BYTES} 字节`
 
   return undefined
+}
+
+/** 启动日志用的密钥状态分类：只说状态，不带密钥本身、也不带字节数。 */
+export type ConfirmationSecretState = 'configured' | 'missing-or-invalid' | 'too-long'
+
+/**
+ * 把密钥归类成启动日志能写的那三种状态。
+ *
+ * 日志里写 `secretProblem` 原文会带出字节数（`长度 65 字节…`），那已经是「密钥有多长」的信息；
+ * 运维只需要知道「配没配、是不是超了」，分类足够，且不会随日志外泄。
+ */
+export function confirmationSecretState(secret: string | undefined): ConfirmationSecretState {
+  const normalized = normalizeConfirmationSecret(secret)
+  if (normalized === undefined) return 'missing-or-invalid'
+  return Buffer.byteLength(normalized, 'utf8') > CONFIRMATION_SECRET_MAX_BYTES ? 'too-long' : 'configured'
 }
 
 /** 载荷的规范化原文：字段顺序固定，避免「同样内容、不同键序」签出不同结果。 */

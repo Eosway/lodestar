@@ -7,6 +7,8 @@ import {
   confirmationArgsDigest,
   confirmationExpiry,
   confirmationSecretProblem,
+  confirmationSecretState,
+  CONFIRMATION_SECRET_MAX_BYTES,
   normalizeConfirmationSecret,
   signConfirmation,
   verifyConfirmation,
@@ -150,6 +152,16 @@ describe('confirmationSecretProblem', () => {
 
   it('按字节算而不是按字符算：32 个中文字符是 96 字节', () => {
     expect(confirmationSecretProblem('密'.repeat(32))).toContain('超过上限 64 字节')
+  })
+
+  it('启动日志的状态分类与同一条 64 字节边界一致', () => {
+    expect(CONFIRMATION_SECRET_MAX_BYTES).toBe(64)
+    expect(confirmationSecretState(undefined)).toBe('missing-or-invalid')
+    expect(confirmationSecretState('   ')).toBe('missing-or-invalid')
+    expect(confirmationSecretState(SECRET)).toBe('configured')
+    expect(confirmationSecretState('x'.repeat(CONFIRMATION_SECRET_MAX_BYTES))).toBe('configured')
+    expect(confirmationSecretState('x'.repeat(CONFIRMATION_SECRET_MAX_BYTES + 1))).toBe('too-long')
+    expect(confirmationSecretState('密'.repeat(32))).toBe('too-long')
   })
 
   it('空密钥归一化：空串与纯空白等同未配置，两侧 trim 后是同一把钥匙', () => {

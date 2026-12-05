@@ -3,11 +3,13 @@ import { isIP } from 'node:net'
 import {
   CapsetLoadError,
   confirmationExpiry,
-  confirmationSecretProblem,
+  confirmationSecretState,
+  CONFIRMATION_SECRET_MAX_BYTES,
   createFetchTransport,
   normalizeConfirmationSecret,
   redact,
   signConfirmation,
+  type ConfirmationSecretState,
   type RegisteredTool,
   type ToolRegistry,
   type Transport,
@@ -68,7 +70,8 @@ export interface ServerSettings {
   readonly scopePolicy: ScopePolicy
   readonly writeToolsMode: WriteToolsMode
   readonly confirmationSecret?: string
-  readonly confirmationSecretProblem?: string
+  /** 启动日志能写的那三种状态（`configured`/`missing-or-invalid`/`too-long`）：只说分类，不泄露密钥与长度。 */
+  readonly confirmationSecretState: ConfirmationSecretState
   readonly runTimeoutMs: number
   readonly maxToolCalls: number
   readonly logLevel: string
@@ -85,6 +88,24 @@ export interface ServerSettings {
 export interface ParsedSettings {
   readonly settings: ServerSettings
   readonly warnings: readonly string[]
+}
+
+/**
+ * 必填环境变量清单：`readSettings` 按这份表逐个校验，缺一个就在解析期失败。
+ *
+ * **必须有单点定义**：漏一个必填项的真实后果是「先建库、再在别处炸」或者「服务照常起来、第一次调用才失败」，
+ * 两种都不会在日志里留下与配置有关的线索。新增必填项请只改这里——
+ * `compose.test.ts` 里有一条用例断言「测试表与这份常量同集合」，改了不同步就会红。
+ */
+export const REQUIRED_ENV_VARS = ['BACKEND_BASE_URL', 'CAPSET_DIR', 'MODEL_BASE_URL', 'MODEL_API_KEY', 'MODEL_ID'] as const
+
+export type RequiredEnvVar = (typeof REQUIRED_ENV_VARS)[number]
+
+/** 逐个读必填变量：缺任何一个都抛 `EnvError`，文案点名变量（运维只看这一行）。 */
+function readRequiredAll(env: EnvSource): Record<RequiredEnvVar, string> {
+  const values = {} as Record<RequiredEnvVar, string>
+  for (const name of REQUIRED_ENV_VARS) values[name] = readRequired(env, name)
+  return values
 }
 
 /**
@@ -143,8 +164,9 @@ function readDevAllowPublic(env: EnvSource): boolean {
 export function readSettings(env: EnvSource): ParsedSettings {
   const warnings: string[] = []
 
-  const backendBaseUrl = readRequired(env, 'BACKEND_BASE_URL')
-  const capsetDir = readRequired(env, 'CAPSET_DIR')
+  const required = readRequiredAll(env)
+  const backendBaseUrl = required.BACKEND_BASE_URL
+  const capsetDir = required.CAPSET_DIR
 
   const scopePolicy = parseScopePolicy(env.LODESTAR_SCOPE_POLICY)
   if (scopePolicy === undefined) {
@@ -202,6 +224,19 @@ export function readSettings(env: EnvSource): ParsedSettings {
   // 空串（引用未定义变量就是空串）与纯空白等同「未配置」：空密钥等于公开密钥，模型可以自己铸牌。
   const confirmationSecret = normalizeConfirmationSecret(env.LODESTAR_CONFIRMATION_SECRET)
 
+  // 超长密钥的后果是「验签一直失败、日志里只有一条验签失败」——配错的方向看不出来，
+  // 所以长度在解析期就拦下（库侧还会再查一次，那是库的自我保护，两处断言同一条边界）。
+  if (confirmationSecret !== undefined) {
+    const bytes = Buffer.byteLength(confirmationSecret, 'utf8')
+    if (bytes > CONFIRMATION_SECRET_MAX_BYTES) {
+      throw new EnvError(`环境变量 LODESTAR_CONFIRMATION_SECRET 长度 ${bytes} 字节，超过上限 ${CONFIRMATION_SECRET_MAX_BYTES} 字节`, {
+        variable: 'LODESTAR_CONFIRMATION_SECRET',
+        limit: CONFIRMATION_SECRET_MAX_BYTES,
+        bytes,
+      })
+    }
+  }
+
   // dev 身份的四个字段在这里归一化：`compose` 只消费 `settings`，不再回头读 env。
   const permissions = (env.ACTOR_PERMISSIONS ?? 'alarm:read')
     .split(',')
@@ -219,20 +254,21 @@ export function readSettings(env: EnvSource): ParsedSettings {
       scopePolicy,
       writeToolsMode,
       confirmationSecret,
-      confirmationSecretProblem: confirmationSecretProblem(confirmationSecret),
+      confirmationSecretState: confirmationSecretState(confirmationSecret),
       runTimeoutMs,
       maxToolCalls,
       logLevel,
       devIdentity: {
-        id: env.ACTOR_ID ?? 'dev-user',
+        // 未设置才用默认；显式写成空白等于「配了一个没有名字的身份」，属于配置错误。
+        id: identityMode === 'dev' ? readNonBlank(env, 'ACTOR_ID', 'dev-user') : (env.ACTOR_ID ?? 'dev-user'),
         name: env.ACTOR_NAME,
         permissions,
         authorization: env.BACKEND_AUTHORIZATION,
       },
       model: {
-        baseUrl: readRequired(env, 'MODEL_BASE_URL'),
-        apiKey: readRequired(env, 'MODEL_API_KEY'),
-        modelId: readRequired(env, 'MODEL_ID'),
+        baseUrl: required.MODEL_BASE_URL,
+        apiKey: required.MODEL_API_KEY,
+        modelId: required.MODEL_ID,
         reasoning: env.MODEL_REASONING === 'true',
         contextWindow: readOptionalBoundedInteger(env, 'MODEL_CONTEXT_WINDOW'),
         maxTokens: readOptionalBoundedInteger(env, 'MODEL_MAX_TOKENS'),
@@ -300,7 +336,9 @@ export async function compose(input: ComposeInput): Promise<Composed> {
     )
   }
 
-  const secretProblem = settings.confirmationSecretProblem
+  // 密钥状态只写分类：`secretProblem` 原文带字节数，等于把「密钥多长」写进日志，
+  // 而运维要判断的只是「配没配、是不是超了」。
+  const secretState = settings.confirmationSecretState
   if (writeTools.length > 0) {
     // 验签已就绪，铸牌未接入：目前没有入口能产出可信令牌，写工具调用必然停在
     // CONFIRMATION_REQUIRED（无令牌）或 CONFIRMATION_INVALID（有令牌但验不过/缺密钥）。
@@ -308,16 +346,15 @@ export async function compose(input: ComposeInput): Promise<Composed> {
       {
         dimension: 'confirmation',
         tools: writeTools.map((tool) => tool.manifest.name),
-        secret: secretProblem === undefined ? 'configured' : 'missing-or-invalid',
-        secretProblem,
+        secret: secretState,
       },
       '确认令牌验签已就绪，铸牌尚未接入：写工具调用拿不到可信令牌，会被闸门拦下'
     )
   } else if (withheld.length > 0) {
     // 与「capset 本来就没有写工具」区分开：这里的写工具是被开关拿掉的，不是不存在。
     logger.info({ dimension: 'confirmation', withheld: withheld.map((entry) => entry.tool) }, '写侧关闭：写工具未进入注册表，确认令牌验签不会参与')
-  } else if (secretProblem !== undefined) {
-    logger.info({ dimension: 'confirmation', secretProblem }, '当前 capset 没有写工具，确认令牌验签未被使用')
+  } else if (secretState !== 'configured') {
+    logger.info({ dimension: 'confirmation', secret: secretState }, '当前 capset 没有写工具，确认令牌验签未被使用')
   }
 
   for (const diagnostic of capset.diagnostics) {

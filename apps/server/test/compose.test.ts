@@ -1,10 +1,10 @@
-import { mkdtempSync, readdirSync, rmSync } from 'node:fs'
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import type { IncomingMessage } from 'node:http'
 
 import type { Binding, ToolManifest } from '@eosway/lodestar-capset'
-import { ToolRegistry, runTool, type RuntimeContext, type Transport } from '@eosway/lodestar-runtime'
+import { CONFIRMATION_SECRET_MAX_BYTES, ToolRegistry, runTool, type RuntimeContext, type Transport } from '@eosway/lodestar-runtime'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import {
@@ -13,6 +13,7 @@ import {
   bootstrap,
   isLoopbackHost,
   reportStartupFailure,
+  REQUIRED_ENV_VARS,
   type LoadedCapset,
   type ServerLogger,
   type ServerSettings,
@@ -201,6 +202,112 @@ describe('compose：配置解析（非法配置必须死在开库之前）', () 
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
+  })
+})
+
+describe('compose：必填变量缺失死在解析期（表驱动，防「新增必填项又漏一条」）', () => {
+  /**
+   * 测试表故意与实现里的常量分开写：两处必须同集合。
+   * 若只改 `REQUIRED_ENV_VARS` 不改这里，下面第一条断言就会红——那正是要的提醒。
+   */
+  const EXPECTED_REQUIRED: readonly string[] = ['BACKEND_BASE_URL', 'CAPSET_DIR', 'MODEL_BASE_URL', 'MODEL_API_KEY', 'MODEL_ID']
+
+  it('测试表与导出的必填清单同集合', () => {
+    expect([...REQUIRED_ENV_VARS].sort()).toEqual([...EXPECTED_REQUIRED].sort())
+  })
+
+  it('compose.ts 里没有绕过清单的 readRequired 直读', () => {
+    // 单点定义的价值在于「新加一个必填变量只改一处」：一旦有人写死 `readRequired(env, 'X')`，
+    // 那个 X 也不会进清单，这条断言负责把这种绕道挡住。
+    const source = readFileSync(new URL('../src/compose.ts', import.meta.url), 'utf8')
+    const literals = [...source.matchAll(/readRequired\(env,\s*'([A-Z_]+)'\)/g)].map((match) => match[1])
+    expect(literals).toEqual([])
+  })
+
+  it.each(REQUIRED_ENV_VARS)('%s 缺失时抛 EnvError，文案点名变量', (name) => {
+    const source: Record<string, string | undefined> = { ...env() }
+    delete source[name]
+
+    expect(() => readSettings(source)).toThrow(EnvError)
+    // 运维只看这一行：文案里没有变量名，等于让人去猜。
+    expect(() => readSettings(source)).toThrow(name)
+  })
+
+  it.each([
+    ['HOST 空白', { HOST: '   ' }, 'HOST'],
+    ['IDENTITY_MODE 空白', { IDENTITY_MODE: '' }, 'IDENTITY_MODE'],
+    ['dev 模式 ACTOR_ID 空白', { IDENTITY_MODE: 'dev', ACTOR_ID: '   ' }, 'ACTOR_ID'],
+  ])('%s 时抛 EnvError，文案点名变量', (_label, overrides, name) => {
+    expect(() => readSettings(env(overrides as EnvSource))).toThrow(EnvError)
+    expect(() => readSettings(env(overrides as EnvSource))).toThrow(name)
+  })
+})
+
+describe('compose：确认密钥长度在启动层就受管（与库共用同一条边界）', () => {
+  it('边界与库侧是同一个常量：64', () => {
+    expect(CONFIRMATION_SECRET_MAX_BYTES).toBe(64)
+    expect(settingsFrom(env({ LODESTAR_CONFIRMATION_SECRET: 'x'.repeat(CONFIRMATION_SECRET_MAX_BYTES) })).confirmationSecretState).toBe('configured')
+  })
+
+  it('超出上限一个字节就抛 EnvError，文案带上限与变量名', () => {
+    const tooLong = 'x'.repeat(CONFIRMATION_SECRET_MAX_BYTES + 1)
+    expect(() => settingsFrom(env({ LODESTAR_CONFIRMATION_SECRET: tooLong }))).toThrow(EnvError)
+    expect(() => settingsFrom(env({ LODESTAR_CONFIRMATION_SECRET: tooLong }))).toThrow('LODESTAR_CONFIRMATION_SECRET')
+    expect(() => settingsFrom(env({ LODESTAR_CONFIRMATION_SECRET: tooLong }))).toThrow(String(CONFIRMATION_SECRET_MAX_BYTES))
+  })
+
+  it('按字节算而不是按字符算：32 个中文字符是 96 字节', () => {
+    expect(() => settingsFrom(env({ LODESTAR_CONFIRMATION_SECRET: '密'.repeat(32) }))).toThrow(EnvError)
+    expect(() => settingsFrom(env({ LODESTAR_CONFIRMATION_SECRET: '密'.repeat(32) }))).toThrow('96 字节')
+  })
+})
+
+describe('compose：启动日志不再对密钥状态说谎（三态，只写分类）', () => {
+  function confirmationLog(logger: FakeLogger): { readonly level: string; readonly fields: Record<string, unknown> | undefined } | undefined {
+    return logger.entries.find((entry) => entry.message.includes('确认令牌验签已就绪') || entry.message.includes('确认令牌验签未被使用'))
+  }
+
+  it('密钥已配置：日志报 configured，且不出现密钥本身', async () => {
+    const logger = new FakeLogger()
+    await compose({
+      settings: settingsFrom(env({ LODESTAR_WRITE_TOOLS: 'on', LODESTAR_CONFIRMATION_SECRET: 'sk-confirmation-secret' })),
+      capset: fakeCapset(),
+      store: new MemoryRunStore(),
+      logger: asLogger(logger),
+    })
+
+    const entry = confirmationLog(logger)
+    expect(entry?.fields?.secret).toBe('configured')
+    expect(JSON.stringify(entry)).not.toContain('sk-confirmation-secret')
+  })
+
+  it('密钥未配置：日志报 missing-or-invalid（不是 configured）', async () => {
+    const logger = new FakeLogger()
+    await compose({
+      settings: settingsFrom(env({ LODESTAR_WRITE_TOOLS: 'on' })),
+      capset: fakeCapset(),
+      store: new MemoryRunStore(),
+      logger: asLogger(logger),
+    })
+
+    expect(confirmationLog(logger)?.fields?.secret).toBe('missing-or-invalid')
+  })
+
+  it('密钥超长（注入 settings，绕过解析期）：日志报 too-long，且不带字节数', async () => {
+    const logger = new FakeLogger()
+    const base = settingsFrom(env({ LODESTAR_WRITE_TOOLS: 'on' }))
+    await compose({
+      settings: { ...base, confirmationSecret: 'x'.repeat(CONFIRMATION_SECRET_MAX_BYTES + 1), confirmationSecretState: 'too-long' },
+      capset: fakeCapset(),
+      store: new MemoryRunStore(),
+      logger: asLogger(logger),
+    })
+
+    const entry = confirmationLog(logger)
+    expect(entry?.fields?.secret).toBe('too-long')
+    // 「只写分类」：长度也是密钥信息，不写。
+    expect(JSON.stringify(entry)).not.toContain(String(CONFIRMATION_SECRET_MAX_BYTES + 1))
+    expect(JSON.stringify(entry)).not.toContain('xxxx')
   })
 })
 
