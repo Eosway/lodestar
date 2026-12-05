@@ -1,15 +1,5 @@
 import type { ErrorCode } from '@eosway/lodestar-spec'
 
-let auditSequence = 0
-
-export function nextAuditId(): string {
-  const crypto = (globalThis as { crypto?: { randomUUID?: () => string } }).crypto
-  if (crypto?.randomUUID) return `audit-${crypto.randomUUID()}`
-
-  auditSequence += 1
-  return `audit-${Date.now().toString(36)}-${auditSequence.toString(36)}`
-}
-
 export function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }

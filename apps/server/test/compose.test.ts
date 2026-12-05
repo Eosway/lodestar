@@ -217,11 +217,16 @@ describe('compose: a missing required variable dies at parse time, table-driven 
     expect([...REQUIRED_ENV_VARS].sort()).toEqual([...EXPECTED_REQUIRED].sort())
   })
 
-  it('compose.ts never calls readRequired directly, bypassing the list', () => {
+  it('the assembly never calls readRequired directly, bypassing the list', () => {
     // 单点定义的价值在于「新加一个必填变量只改一处」：一旦有人写死 `readRequired(env, 'X')`，
     // 那个 X 也不会进清单，这条断言负责把这种绕道挡住。
-    const source = readFileSync(new URL('../src/assembly/settings.ts', import.meta.url), 'utf8')
-    const literals = [...source.matchAll(/readRequired\(env,\s*'([A-Z_]+)'\)/g)].map((match) => match[1])
+    // 扫整个 `assembly/` 目录而不是某一个文件：拆文件之后「没人守的新文件」就是这道闸的漏洞。
+    const dir = new URL('../src/assembly/', import.meta.url)
+    const sources = readdirSync(dir)
+      .filter((name) => name.endsWith('.ts'))
+      .map((name) => readFileSync(new URL(name, dir), 'utf8'))
+    expect(sources.length).toBeGreaterThan(1)
+    const literals = sources.flatMap((source) => [...source.matchAll(/readRequired\(env,\s*'([A-Z_]+)'\)/g)].map((match) => match[1]))
     expect(literals).toEqual([])
   })
 
@@ -694,6 +699,29 @@ describe('startup boundary: an illegal value creates no store, a blank fallback 
     }
   })
 
+  it('the startup line names the identity mode, so a deployment can tell from its own logs which resolver is live', async () => {
+    const dir = tempDir()
+    try {
+      const logger = new FakeLogger()
+      const started = await bootstrap(env({ IDENTITY_MODE: 'dev', CAPSET_DIR: dir, LODESTAR_DB_PATH: join(dir, 'runs.db') }), {
+        logger: asLogger(logger),
+        signals: false,
+        loadCapset: async () => fakeCapset(),
+        listen: async () => 'http://127.0.0.1:8080',
+      })
+
+      const listening = logger.find('lodestar-server listening')
+      // 判别力前提：这条配置与默认值不同，否则「字段名改坏」也会因为值巧合而看不出来。
+      expect(started.composed.settings.identityMode).toBe('dev')
+      expect(listening?.fields).toHaveProperty('identityMode')
+      expect(listening?.fields?.identityMode).toBe(started.composed.settings.identityMode)
+
+      await started.close()
+    } finally {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+    }
+  })
+
   it('the startup line gives the absolute database path, the configured value, and the cwd, since a relative path alone says nothing', async () => {
     // 配置值必须是真·相对路径。曾经用 `relative(process.cwd(), tempDir())` 制造相对性：
     // 仓库在 D: 而 `%TEMP%` 在 C:，跨盘符时 `path.relative` 直接返回绝对路径，
@@ -835,14 +863,19 @@ describe('startup boundary: an illegal value creates no store, a blank fallback 
     const stdoutSpy = vi.spyOn(process.stdout, 'write').mockImplementation(() => true)
 
     class ExitSignal extends Error {}
+    // stub 必须接住 code：断言对象是进程真正会拿到的退出码，而不是我们自己塞进字符串里的那个数字。
+    let exitCode: number | undefined
     try {
       expect(() =>
         reportStartupFailure(new EnvError('环境变量 PORT 必须是 1..65535 的整数：abc', { variable: 'PORT' }), {
-          exit: () => {
-            throw new ExitSignal('exit 1')
+          exit: (code: number) => {
+            exitCode = code
+            throw new ExitSignal(`exit ${code}`)
           },
         })
       ).toThrow('exit 1')
+
+      expect(exitCode).toBe(1)
 
       const written = stderrSpy.mock.calls.map((call) => String(call[0])).join('')
       expect(written).toContain('PORT')

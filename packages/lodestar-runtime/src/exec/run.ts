@@ -16,7 +16,8 @@ import {
   type ToolCall,
   type ToolRunResult,
 } from './contracts.js'
-import { errorMessage, httpErrorCode, nextAuditId, transportErrorCode } from './errors.js'
+import { nextAuditId } from './audit-id.js'
+import { errorMessage, httpErrorCode, transportErrorCode } from './errors.js'
 import { recordFailure } from './record.js'
 import { buildRequest } from './request.js'
 import { retryableCodesOf } from './retry.js'

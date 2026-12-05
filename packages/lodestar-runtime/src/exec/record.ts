@@ -3,7 +3,7 @@ import type { ErrorCode } from '@eosway/lodestar-spec'
 import { hashInput } from '../audit.js'
 import type { RegisteredTool } from '../registry.js'
 import { DEFAULT_STEP_PURPOSE, type RuntimeContext, type ToolCall, type ToolRunResult } from './contracts.js'
-import { nextAuditId } from './errors.js'
+import { nextAuditId } from './audit-id.js'
 import { sampleInput, sampleOutput, withRedactFlag } from './samples.js'
 
 export async function recordFailure(
