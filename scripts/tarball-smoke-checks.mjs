@@ -1,0 +1,155 @@
+/**
+ * 在「只有六个 tarball」的干净目录里跑的断言。
+ *
+ * 由 `scripts/tarball-smoke.mjs` 复制到临时工程后执行：只许 import 包名，不许 import 仓库里的相对
+ * 路径——测的就是「发布出去的东西自己能不能用」。
+ */
+import assert from 'node:assert/strict'
+
+const results = []
+const check = async (name, run) => {
+  try {
+    await run()
+    results.push(`ok   ${name}`)
+  } catch (error) {
+    results.push(`FAIL ${name}\n     ${error instanceof Error ? error.message : String(error)}`)
+    throw error
+  }
+}
+
+const spec = await import('@eosway/lodestar-spec')
+const core = await import('@eosway/lodestar-core')
+const capset = await import('@eosway/lodestar-capset')
+const client = await import('@eosway/lodestar-client')
+const contract = await import('@eosway/lodestar-client/contract')
+const vue = await import('@eosway/lodestar-vue')
+const runtime = await import('@eosway/lodestar-runtime')
+
+await check('spec: 19 个错误码，含确认相关的四个', () => {
+  assert.equal(spec.ERROR_CODES.length, 19)
+  for (const code of ['CONFIRMATION_REQUIRED', 'CONFIRMATION_INVALID', 'CONFIRMATION_REJECTED', 'CONFIRMATION_CANCELLED']) {
+    assert.ok(spec.ERROR_CODES.includes(code), `缺少错误码 ${code}`)
+  }
+})
+
+await check('spec: 发布的 tool schema 里审计只剩 logInput/logOutput（audit.level 已删）', async () => {
+  const schema = await import('@eosway/lodestar-spec/schemas/tool.schema.json', { with: { type: 'json' } })
+  const audit = (schema.default ?? schema).$defs?.audit
+  assert.ok(audit, 'tool.schema.json 里没有 $defs.audit')
+  assert.deepEqual(Object.keys(audit.properties).sort(), ['$schema', 'logInput', 'logOutput'])
+  assert.equal(audit.required, undefined, '$defs.audit 不应有 required：读类不强制表态')
+})
+
+await check('core: 治理两段式可调用', () => {
+  assert.equal(typeof core.authorize, 'function')
+  assert.equal(typeof core.compose, 'function')
+})
+
+await check('capset: 定义工具的三件套存在', () => {
+  for (const name of ['defineTool', 'defineBinding', 'defineCapset']) {
+    assert.equal(typeof capset[name], 'function', `${name} 不是函数`)
+  }
+})
+
+await check('client: 主入口与 /contract 子路径都解析得开', () => {
+  assert.equal(typeof client.createLodestarClient, 'function')
+  // `/contract` 是给封装层的第二入口：能解析本身就是 rc.3 那次
+  // `ERR_PACKAGE_PATH_NOT_EXPORTED` 的回归判据，再核一个运行时符号与一个类型转出。
+  assert.equal(typeof contract.createLodestarClient, 'function')
+  assert.ok(Array.isArray(contract.WIRE_ERROR_CODES), '/contract 没带上 WIRE_ERROR_CODES')
+  assert.equal(typeof contract.formatIdentityHeader, 'function', '/contract 没转出 spec 的身份头编解码')
+})
+
+await check('vue: 能在 Node 里加载（vue peer 已解析）', () => {
+  assert.equal(typeof vue.useLodestarRun, 'function')
+  assert.equal(typeof vue.terminalStatusOf, 'function')
+})
+
+await check('runtime: 一次只读调用走完治理链并落审计', async () => {
+  const calls = []
+  const transport = {
+    async request(request) {
+      calls.push(request)
+      return { status: 200, data: { code: 0, data: { items: [{ status: 'closed' }, { status: 'closed' }] } } }
+    },
+  }
+
+  const manifest = {
+    name: 'smoke.query',
+    version: '1.0.0',
+    title: '冒烟查询',
+    description: '发布包冒烟测试用的只读查询。',
+    domain: 'smoke',
+    kind: 'business.query',
+    granularity: 'C1',
+    riskLevel: 'R0',
+    executionPlane: 'backend',
+    reversibility: 'reversible',
+    permissions: ['smoke:read'],
+    inputSchema: { type: 'object' },
+    outputSchema: { type: 'object' },
+    timeoutMs: 5000,
+    retry: { maxAttempts: 0 },
+    audit: { logInput: false },
+  }
+
+  const binding = {
+    tool: 'smoke.query',
+    request: {
+      type: 'http',
+      method: 'GET',
+      path: '/api/smoke',
+      successWhen: { path: '$.code', equals: 0 },
+    },
+  }
+
+  const registry = new runtime.ToolRegistry().register({ manifest, binding })
+  const audit = new runtime.MemoryAuditSink()
+
+  const result = await runtime.runTool(
+    {
+      registry,
+      transport,
+      audit,
+      actor: { id: 'u-smoke', name: '冒烟', permissions: ['smoke:read'] },
+      task: { id: 'task-smoke', status: 'Running', granularity: 'C3' },
+      now: () => 1_700_000_000_000,
+    },
+    { tool: 'smoke.query', args: {} }
+  )
+
+  assert.equal(result.ok, true, `调用失败：${result.reason ?? result.code ?? '原因未知'}`)
+  assert.equal(calls.length, 1, '出站请求数不是 1')
+  assert.equal(audit.all().length, 1, '审计行数不是 1')
+  assert.equal(audit.all()[0].ok, true)
+  assert.equal(audit.all()[0].tool, 'smoke.query')
+})
+
+await check('runtime: 未登记的工具被拒且没有出站', async () => {
+  const calls = []
+  const registry = new runtime.ToolRegistry()
+  const audit = new runtime.MemoryAuditSink()
+  const result = await runtime.runTool(
+    {
+      registry,
+      transport: {
+        async request(request) {
+          calls.push(request)
+          return { status: 200, data: {} }
+        },
+      },
+      audit,
+      actor: { id: 'u-smoke', permissions: [] },
+      task: { id: 'task-smoke', status: 'Running', granularity: 'C3' },
+    },
+    { tool: 'smoke.absent', args: {} }
+  )
+
+  assert.equal(result.ok, false)
+  assert.equal(result.code, 'NOT_FOUND')
+  assert.equal(calls.length, 0, '被拒的调用仍然出站了')
+  assert.equal(audit.all().length, 1, '被拒的调用也应该留审计')
+})
+
+process.stdout.write(`${results.join('\n')}\n`)
+process.stdout.write(`\ntarball smoke: ${results.length} 组断言全部通过\n`)

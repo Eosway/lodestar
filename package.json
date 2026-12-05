@@ -25,7 +25,8 @@
     "test:unit": "pnpm -r --if-present run test:unit",
     "test:contract": "pnpm -r --if-present run test:contract",
     "lint:fix": "eslint . --fix --cache",
-    "format:check": "prettier --check ."
+    "format:check": "prettier --check .",
+    "test:tarball": "node scripts/tarball-smoke.mjs"
   },
   "devDependencies": {
     "@commitlint/cli": "^21.2.3",

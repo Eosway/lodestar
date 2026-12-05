@@ -84,6 +84,11 @@ jobs:
       - name: Build packages
         run: pnpm run build
 
+      # 发布前必须证明「打出来的包自己能用」：仓库内测试全走源码别名，看不见 files/exports/
+      # workspace 协议这类只在安装后才爆的问题。装的是本地 tarball，不依赖 registry 上已有新版本。
+      - name: Smoke the packed tarballs
+        run: pnpm run test:tarball
+
       - name: Pack release artifact
         shell: bash
         run: |
