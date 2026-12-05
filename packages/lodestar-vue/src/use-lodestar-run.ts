@@ -5,7 +5,7 @@ import {
   type ConfirmationRequest,
   type LodestarClient,
   type RunDetail,
-} from '@eosway/lodestar-client'
+} from '@eosway/lodestar-client/contract'
 import {
   isTerminal,
   type ConfirmationExpiredPayload,

@@ -5,17 +5,22 @@
 ## 使用
 
 ```ts
-import { createLodestarClient } from '@eosway/lodestar-client'
+import { createLodestarClient, formatIdentityHeader, formatPermissionsHeader } from '@eosway/lodestar-client'
 
 const client = createLodestarClient({
   baseUrl: '/api/lodestar',
   headers: () => ({
-    Authorization: `Bearer ${token}`,
-    'X-Lodestar-User': `v1;id=${encodeURIComponent(userId)};u=${encodeURIComponent(userName)}`,
-    'X-Lodestar-Permissions': permissions.join(','),
+    // 业务系统的登录态原样作 Authorization：不假设 JWT，也不加 `Bearer`。
+    authorization: token,
+    'x-lodestar-user': formatIdentityHeader({ id: userId, name: userName }),
+    'x-lodestar-permissions': formatPermissionsHeader(permissions),
   }),
 })
 ```
+
+两个身份头一律用 spec 的 formatter 编码，不要手拼模板串：编码、长度上限、去重归一都在里面，手拼迟早和服务端解析漂移。
+
+上层封装包（如 `@eosway/lodestar-vue`）请从 `@eosway/lodestar-client/contract` 取这些构造面与类型面——那是专门留给封装层的稳定入口，`index.ts` 的导出面与它并列、互不影响。
 
 ## API
 

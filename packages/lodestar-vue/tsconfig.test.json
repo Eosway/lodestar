@@ -7,6 +7,7 @@
     "types": ["node"],
     "paths": {
       "@eosway/lodestar-spec": ["../lodestar-spec/src/index.ts"],
+      "@eosway/lodestar-client/contract": ["../lodestar-client/src/contract.ts"],
       "@eosway/lodestar-client": ["../lodestar-client/src/index.ts"],
       "@eosway/lodestar-vue": ["../lodestar-vue/src/index.ts"]
     }

@@ -1,9 +1,10 @@
-import { LodestarError, type LodestarClient, type RunDetail } from '@eosway/lodestar-client'
+import { LodestarError, type LodestarClient, type RunDetail } from '@eosway/lodestar-client/contract'
 import type { ErrorCode, SseEnvelope, TaskStatus } from '@eosway/lodestar-spec'
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { effectScope, watch } from 'vue'
 
+import { createLodestarClient, formatIdentityHeader } from '@eosway/lodestar-vue'
 import { LodestarComposer, LodestarMessageList, LodestarToolCard, useLodestarRun, type LodestarProvisionalTerminal } from '../src/index.js'
 
 function envelope(seq: number, type: SseEnvelope['type'], payload: unknown): SseEnvelope {
@@ -1260,5 +1261,40 @@ describe('确认弹窗的收口：一轮结束就收起、点击互斥、不背�
     // 同一张卡重发不是「新一轮」：它的报错要留着，否则用户看不到刚才为什么被拦。
     expect(run.error.value?.code).toBe('invalid_comment')
     scope.stop()
+  })
+})
+describe('装上就够：从 vue 的公开面拿到 client', () => {
+  // 用户面承诺：`@eosway/lodestar-vue` 一个包同时给出 client 的构造面与身份头编码。
+  // 若 vue 不再转出 `@eosway/lodestar-client/contract`，这条会先红在导入解析上。
+  it('从 @eosway/lodestar-vue 拿到 createLodestarClient，能造 client 并跑一次 createRun', async () => {
+    const calls: { url: string; method?: string; headers: Headers; body?: string }[] = []
+    const client = createLodestarClient({
+      baseUrl: '/api/lodestar/',
+      headers: () => ({
+        authorization: 'raw-token',
+        'x-lodestar-user': formatIdentityHeader({ id: 'u-1', name: '张工' }),
+      }),
+      fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+        calls.push({
+          url: String(input),
+          method: init?.method,
+          headers: new Headers(init?.headers),
+          body: typeof init?.body === 'string' ? init.body : undefined,
+        })
+        return { ok: true, status: 202, text: async () => JSON.stringify({ runId: 'run-public' }) } as Response
+      }) as typeof fetch,
+    })
+
+    const created = await client.createRun('查一下一号泵站今天的报警')
+
+    expect(created.runId).toBe('run-public')
+    expect(calls).toHaveLength(1)
+    expect(calls[0]?.url).toBe('/api/lodestar/runs')
+    expect(calls[0]?.method).toBe('POST')
+    expect(calls[0]?.body).toBe(JSON.stringify({ input: '查一下一号泵站今天的报警' }))
+    // 身份头原样上行，不加工成 `Bearer`；中文名按 `encodeURIComponent` 编码。
+    expect(calls[0]?.headers.get('authorization')).toBe('raw-token')
+    expect(calls[0]?.headers.get('x-lodestar-user')).toBe('v1;id=u-1;u=%E5%BC%A0%E5%B7%A5')
+    expect(calls[0]?.headers.get('content-type')).toBe('application/json')
   })
 })

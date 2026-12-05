@@ -1,4 +1,4 @@
-import type { ConfirmationOutcome, ConfirmationRequest, LodestarClient } from '@eosway/lodestar-client'
+import type { ConfirmationOutcome, ConfirmationRequest, LodestarClient } from '@eosway/lodestar-client/contract'
 import type { SseEnvelope, TaskStatus, TerminalStatus, UiNavigatePayload } from '@eosway/lodestar-spec'
 import type { Ref, ShallowRef } from 'vue'
 

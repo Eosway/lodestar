@@ -4,17 +4,26 @@ Vue 3 headless 绑定：`useLodestarRun` 组合函数，以及输入、消息流
 
 ## 使用
 
+装 `@eosway/lodestar-vue` 就同时得到 `@eosway/lodestar-client` 的对外面（构造函数、请求/响应类型、错误类型与身份头编码），**不需要再装 client**：client 的稳定面经 `@eosway/lodestar-client/contract` 从这里一并转出。
+
 ```vue
 <script setup lang="ts">
-import { createLodestarClient } from '@eosway/lodestar-client'
-import { LodestarComposer, LodestarMessageList, useLodestarRun } from '@eosway/lodestar-vue'
+import {
+  LodestarComposer,
+  LodestarMessageList,
+  createLodestarClient,
+  formatIdentityHeader,
+  formatPermissionsHeader,
+  useLodestarRun,
+} from '@eosway/lodestar-vue'
 
 const client = createLodestarClient({
   baseUrl: '/api/lodestar',
   headers: () => ({
-    Authorization: `Bearer ${token}`,
-    'X-Lodestar-User': `v1;id=${userId};u=${userName}`,
-    'X-Lodestar-Permissions': permissions.join(','),
+    // 业务系统的登录态原样作 Authorization：不假设 JWT，也不加 `Bearer`。
+    authorization: token,
+    'x-lodestar-user': formatIdentityHeader({ id: userId, name: userName }),
+    'x-lodestar-permissions': formatPermissionsHeader(permissions),
   }),
 })
 
