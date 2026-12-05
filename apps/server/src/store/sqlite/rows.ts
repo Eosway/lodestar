@@ -1,0 +1,176 @@
+import type { ErrorCode, SseEventType, TaskStatus } from '@eosway/lodestar-spec'
+
+import type { ConfirmationDecisionKind, ConfirmationRecord, RunEventRecord, RunRecord, ToolInvocationRecord } from '../types.js'
+
+export interface RunRow {
+  readonly id: string
+  readonly task_id: string | null
+  readonly owner_id: string
+  readonly owner_name: string | null
+  readonly status: string
+  readonly input: string
+  readonly created_at: string
+  readonly started_at: string | null
+  readonly ended_at: string | null
+  readonly error_code: string | null
+  readonly idempotency_key: string | null
+  readonly archived_at: string | null
+}
+
+export interface EventRow {
+  readonly run_id: string
+  readonly seq: number
+  readonly type: string
+  readonly at: string
+  readonly payload: string
+}
+
+export interface InvocationRow {
+  readonly id: string
+  readonly run_id: string
+  readonly task_id: string | null
+  readonly step_index: number | null
+  readonly purpose: string | null
+  readonly capset: string | null
+  readonly capset_version: string | null
+  readonly tool: string
+  readonly args_hash: string
+  readonly ok: number
+  readonly code: string | null
+  readonly actor_id: string | null
+  readonly actor_name: string | null
+  readonly risk_level: string | null
+  readonly reason: string | null
+  readonly http_status: number | null
+  readonly elapsed_ms: number
+  readonly created_at: string
+  readonly input_payload: string | null
+  readonly output_payload: string | null
+}
+
+export interface ConfirmationRow {
+  readonly confirmation_id: string
+  readonly run_id: string
+  readonly step_index: number
+  readonly tool: string
+  readonly args_hash: string
+  readonly actor_id: string
+  readonly risk_level: string
+  readonly summary: string | null
+  readonly requested_at: string
+  readonly expires_at: string
+  readonly decided_at: string | null
+  readonly decision: string | null
+  readonly comment: string | null
+  readonly consumed_at: string | null
+  readonly args_redacted: string | null
+}
+
+export function mapRun(row: RunRow): RunRecord {
+  return {
+    id: row.id,
+    taskId: row.task_id ?? row.id,
+    ownerId: row.owner_id,
+    ownerName: row.owner_name ?? undefined,
+    status: row.status as TaskStatus,
+    input: row.input,
+    createdAt: row.created_at,
+    startedAt: row.started_at ?? undefined,
+    endedAt: row.ended_at ?? undefined,
+    errorCode: (row.error_code as ErrorCode | null) ?? undefined,
+    idempotencyKey: row.idempotency_key ?? undefined,
+    archivedAt: row.archived_at ?? undefined,
+  }
+}
+
+export function mapEvent(row: EventRow): RunEventRecord {
+  return {
+    runId: row.run_id,
+    seq: Number(row.seq),
+    type: row.type as SseEventType,
+    at: row.at,
+    payload: JSON.parse(row.payload) as unknown,
+  }
+}
+
+export function mapConfirmation(row: ConfirmationRow): ConfirmationRecord {
+  return {
+    id: row.confirmation_id,
+    runId: row.run_id,
+    stepIndex: Number(row.step_index),
+    tool: row.tool,
+    argsHash: row.args_hash,
+    actorId: row.actor_id,
+    riskLevel: row.risk_level,
+    summary: row.summary ?? undefined,
+    requestedAt: row.requested_at,
+    expiresAt: row.expires_at,
+    decidedAt: row.decided_at ?? undefined,
+    decision: (row.decision as ConfirmationDecisionKind | null) ?? undefined,
+    comment: row.comment ?? undefined,
+    consumedAt: row.consumed_at ?? undefined,
+    // 与 `input_payload` 同口径：坏 JSON / NULL 一律降级为 `undefined`，读记录不能因为一行脏数据就抛。
+    argsRedacted: parseJsonColumn(row.args_redacted ?? null),
+  }
+}
+
+export function mapInvocation(row: InvocationRow): ToolInvocationRecord {
+  return {
+    id: row.id,
+    runId: row.run_id,
+    taskId: row.task_id ?? undefined,
+    stepIndex: row.step_index === null ? 0 : Number(row.step_index),
+    purpose: row.purpose ?? undefined,
+    capset: row.capset ?? undefined,
+    capsetVersion: row.capset_version ?? undefined,
+    tool: row.tool,
+    argsHash: row.args_hash,
+    ok: row.ok === 1,
+    code: (row.code as ErrorCode | null) ?? undefined,
+    actorId: row.actor_id ?? undefined,
+    actorName: row.actor_name ?? undefined,
+    riskLevel: row.risk_level ?? undefined,
+    reason: row.reason ?? undefined,
+    httpStatus: row.http_status === null ? undefined : Number(row.http_status),
+    elapsedMs: Number(row.elapsed_ms),
+    createdAt: row.created_at,
+    inputPayload: parseInputPayload(row.input_payload),
+    outputPayload: parseOutputPayload(row.output_payload),
+  }
+}
+
+/**
+ * `TEXT` 列里的 JSON 反序列化：坏 JSON、空串、`NULL` 一律降级为 `undefined`。
+ *
+ * 审计读取不能因为一行脏数据就整页 500——写入路径由我们控制，但库可能被手工改过或老版本写过。
+ */
+function parseJsonColumn(raw: string | null): unknown {
+  if (raw === null || raw === '') return undefined
+  try {
+    return JSON.parse(raw) as unknown
+  } catch {
+    return undefined
+  }
+}
+
+/** 载荷的形状校验：`{ value, truncated? }` 对不上就当没有，别把半截数据喂给调用方。 */
+function parseInputPayload(raw: string | null): ToolInvocationRecord['inputPayload'] {
+  const parsed = parseJsonColumn(raw)
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined
+  if (!('value' in parsed)) return undefined
+
+  const candidate = parsed as { value: unknown; truncated?: unknown }
+  // 老行没有 `truncated`：按未截断处理，而不是丢掉整条载荷。
+  return { value: candidate.value, truncated: candidate.truncated === true }
+}
+
+/** 输出载荷多一层 `mode` 校验：`{ mode, value, truncated? }` 对不上就当没有。 */
+function parseOutputPayload(raw: string | null): ToolInvocationRecord['outputPayload'] {
+  const parsed = parseJsonColumn(raw)
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined
+
+  const candidate = parsed as { mode?: unknown; value?: unknown; truncated?: unknown }
+  if (candidate.mode !== 'summary' && candidate.mode !== 'full') return undefined
+  if (!('value' in candidate)) return undefined
+  return { mode: candidate.mode, value: candidate.value, truncated: candidate.truncated === true }
+}

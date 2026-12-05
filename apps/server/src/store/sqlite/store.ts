@@ -1,0 +1,429 @@
+import { mkdirSync } from 'node:fs'
+import { dirname } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+
+import { TERMINAL_STATUSES, type TaskStatus } from '@eosway/lodestar-spec'
+
+import { acquireDatabaseLock, type DbLock, type DbLockLogger } from '../../db-lock.js'
+import { RunAlreadyTerminalError } from '../errors.js'
+import type {
+  ConfirmationDecisionKind,
+  ConfirmationRecord,
+  InvocationFilter,
+  InvocationPage,
+  PruneOptions,
+  PrunePlan,
+  PruneResult,
+  RunEventRecord,
+  RunFilter,
+  RunRecord,
+  RunStore,
+  ToolInvocationRecord,
+} from '../types.js'
+import { planPrune, pruneRuns } from './prune.js'
+import { invocationWhere, pagingClause, terminalSlots } from './queries.js'
+import { mapConfirmation, mapEvent, mapInvocation, mapRun, type ConfirmationRow, type EventRow, type InvocationRow, type RunRow } from './rows.js'
+import { DEFAULT_BUSY_TIMEOUT_MS, initSchema, toStoreError } from './schema.js'
+
+export interface SqliteRunStoreOptions {
+  /** 写锁等待上限（毫秒）；缺省 5000，0 表示立刻失败。 */
+  readonly busyTimeoutMs?: number
+  /**
+   * 库锁：缺省开启（`${databasePath}.lock`），传 `false` 关掉。
+   *
+   * 传 logger 才能看到「接管陈旧锁」那句 warn；不传就是静默接管（测试装配常见）。
+   * 内存装配（`MemoryRunStore`）不参与——它没有「同一个库」可争。
+   */
+  readonly lock?: false | DbLockLogger
+}
+
+function ensureParent(path: string): void {
+  if (path === ':memory:') return
+  mkdirSync(dirname(path), { recursive: true })
+}
+
+/**
+ * 所有写路径的唯一入口：同步执行单条语句，并把锁等待超时归一成 `StoreBusyError`。
+ *
+ * 单条语句本身原子，所以这里不开事务；本方法不提供跨语句原子性，
+ * 需要「多条写入要么全落要么全不落」时应另加显式事务方法，而不是依赖调用顺序。
+ *
+ * 回调返回 Promise 或 thenable 时直接报错：调用方会以为写已完成，实际语句还没跑完，
+ * 锁等待与「先写后读」的顺序保证都会失效。判定按结构来（看 `then` 是不是函数），
+ * 不按 `instanceof Promise`——后者漏掉 thenable 与跨 realm 的 PromiseLike。
+ */
+export function runWrite(operation: string, write: () => void): void {
+  let pending: unknown
+  try {
+    pending = (write as () => unknown)()
+  } catch (error) {
+    throw toStoreError(operation, error)
+  }
+  if (isThenable(pending)) throw new Error(`写回调必须是同步的：${operation} 返回了 Promise 或 thenable`)
+}
+
+function isThenable(value: unknown): boolean {
+  return typeof (value as { then?: unknown } | null | undefined)?.then === 'function'
+}
+
+/**
+ * SQLite RunStore：单机第一阶段实现。
+ *
+ * 使用 node:sqlite，不引入原生扩展依赖；接口保持异步，后续可换 PostgreSQL/MySQL。
+ */
+export class SqliteRunStore implements RunStore {
+  readonly #db: DatabaseSync
+  readonly #lock: DbLock | undefined
+
+  constructor(path: string, options: SqliteRunStoreOptions = {}) {
+    ensureParent(path)
+    // 先抢锁再开库：抢不到就什么都不留下（连一次建表都不该发生）。
+    this.#lock = options.lock === false ? undefined : acquireDatabaseLock(path, { logger: options.lock === undefined ? undefined : options.lock })
+    try {
+      this.#db = new DatabaseSync(path)
+    } catch (error) {
+      // 开库失败要把刚抢到的锁还回去，否则这份库会被一把没人持有的锁挡住。
+      this.#lock?.release()
+      throw error
+    }
+    const busyTimeoutMs = Math.max(0, Math.trunc(options.busyTimeoutMs ?? DEFAULT_BUSY_TIMEOUT_MS))
+    try {
+      initSchema(this.#db, busyTimeoutMs)
+    } catch (error) {
+      // 初始化（PRAGMA / 建表 / 补列）失败也要还锁：否则这把锁挡住的下一个进程就是**自己**的第二次启动。
+      // 收尾本身再失败也不能顶掉原始错误——那个才是要报给运维的原因；次生错误挂在非枚举字段上。
+      const swallow = (secondary: unknown): void => {
+        Object.defineProperty(error, 'cleanupError', { value: secondary, configurable: true, enumerable: false, writable: true })
+      }
+      try {
+        this.#db.close()
+      } catch (closeError) {
+        swallow(closeError)
+      }
+      try {
+        this.#lock?.release()
+      } catch (releaseError) {
+        swallow(releaseError)
+      }
+      throw error
+    }
+  }
+
+  /** 当前连接实际生效的写锁等待上限，读自 `PRAGMA busy_timeout`。 */
+  get busyTimeoutMs(): number {
+    const row = this.#db.prepare('PRAGMA busy_timeout').get() as unknown as { timeout: number }
+    return Number(row.timeout)
+  }
+
+  /**
+   * 所有写路径的统一执行入口，见模块级 `runWrite`：同步执行单条语句、
+   * 把锁等待超时归一成 `StoreBusyError`、拒绝异步回调。
+   */
+  #write(operation: string, write: () => void): void {
+    runWrite(operation, write)
+  }
+
+  async create(run: RunRecord): Promise<void> {
+    this.#write('create', () => {
+      this.#db
+        .prepare(
+          `INSERT INTO runs (id, task_id, owner_id, owner_name, status, input, created_at, started_at, ended_at, error_code, idempotency_key)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          run.id,
+          run.taskId,
+          run.ownerId,
+          run.ownerName ?? null,
+          run.status,
+          run.input,
+          run.createdAt,
+          run.startedAt ?? null,
+          run.endedAt ?? null,
+          run.errorCode ?? null,
+          run.idempotencyKey ?? null
+        )
+    })
+  }
+
+  async get(runId: string): Promise<RunRecord | undefined> {
+    const row = this.#db.prepare('SELECT * FROM runs WHERE id = ?').get(runId) as RunRow | undefined
+    return row ? mapRun(row) : undefined
+  }
+
+  async list(filter: RunFilter = {}): Promise<readonly RunRecord[]> {
+    const clauses: string[] = []
+    const params: Array<string | number> = []
+
+    if (filter.ownerId !== undefined) {
+      clauses.push('owner_id = ?')
+      params.push(filter.ownerId)
+    }
+    if (filter.status !== undefined) {
+      clauses.push('status = ?')
+      params.push(filter.status)
+    }
+    // 归档即逻辑删除：默认不出现在列表里，`includeArchived` 才一起查。
+    if (filter.includeArchived !== true) clauses.push('archived_at IS NULL')
+    // 供 reconcile 取尽「还没收口的 run」：不能靠「最新 N 条」的窗口，归档后行只增不减。
+    if (filter.nonTerminal === true) {
+      clauses.push(`status NOT IN (${terminalSlots()})`)
+      params.push(...TERMINAL_STATUSES)
+    }
+    // 排除本进程在跑的 run：必须进 WHERE，不能取回后再跳过（跳过的行仍占分页窗口）。
+    if (filter.excludeIds !== undefined && filter.excludeIds.length > 0) {
+      clauses.push(`id NOT IN (${filter.excludeIds.map(() => '?').join(', ')})`)
+      params.push(...filter.excludeIds)
+    }
+
+    const limit = Math.max(0, Math.min(filter.limit ?? 50, 200))
+    params.push(limit)
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : ''
+    const rows = this.#db.prepare(`SELECT * FROM runs ${where} ORDER BY created_at DESC LIMIT ?`).all(...params) as unknown as RunRow[]
+
+    return rows.map(mapRun)
+  }
+
+  /**
+   * 幂等键随归档行一起保留，这是刻意的：归档后同键重试应当 replay 回同一个 run，
+   * 而不是因为「行没了」新建一个 run、把副作用再跑一遍。所以 `prune` 不清
+   * `idempotency_key`，唯一索引 `idx_runs_idempotency` 也不动。
+   */
+  async findByIdempotencyKey(ownerId: string, key: string): Promise<RunRecord | undefined> {
+    const row = this.#db.prepare('SELECT * FROM runs WHERE owner_id = ? AND idempotency_key = ?').get(ownerId, key) as unknown as RunRow | undefined
+    return row ? mapRun(row) : undefined
+  }
+
+  /**
+   * 判定与写入是同一条 UPDATE：`NOT IN (终态)` 保证已终态的 run 不会被回退成非终态。
+   *
+   * 命中 0 行时区分两种原因：run 不存在抛 `run 不存在：<id>`（与 `finalize` 一致），
+   * run 已终态抛 `RunAlreadyTerminalError`（业务上的正常拒绝）。未传的 patch 字段保持库里原值。
+   *
+   * 写入成功即返回，不回读：回读失败若从这里抛出去，调用方（`#transition`）会把它当成
+   * 「迁移失败」，进而把已经成功的 run 收口成 Failed。需要结果就自己再 `get`。
+   */
+  async updateStatus(runId: string, status: TaskStatus, patch: Partial<Pick<RunRecord, 'startedAt' | 'endedAt' | 'errorCode'>> = {}): Promise<void> {
+    const terminalSlots = TERMINAL_STATUSES.map(() => '?').join(', ')
+    let changes = 0
+    this.#write('updateStatus', () => {
+      changes = Number(
+        this.#db
+          .prepare(
+            `UPDATE runs SET status = ?, started_at = COALESCE(?, started_at), ended_at = COALESCE(?, ended_at), error_code = COALESCE(?, error_code)
+           WHERE id = ? AND status NOT IN (${terminalSlots})`
+          )
+          .run(status, patch.startedAt ?? null, patch.endedAt ?? null, patch.errorCode ?? null, runId, ...TERMINAL_STATUSES).changes
+      )
+    })
+
+    if (changes === 0) {
+      if (!this.#exists(runId)) throw new Error(`run 不存在：${runId}`)
+      throw new RunAlreadyTerminalError(runId)
+    }
+  }
+
+  /**
+   * 判定与写入是同一条 UPDATE：`NOT IN (终态)` 命中 0 行即已写过终态。
+   * 未传的 patch 字段保持原值（与内存实现一致）；run 不存在时抛错。
+   */
+  async finalize(runId: string, status: TaskStatus, patch: Partial<Pick<RunRecord, 'startedAt' | 'endedAt' | 'errorCode'>> = {}): Promise<boolean> {
+    const terminalSlots = TERMINAL_STATUSES.map(() => '?').join(', ')
+    let changes = 0
+    this.#write('finalize', () => {
+      changes = Number(
+        this.#db
+          .prepare(
+            `UPDATE runs SET status = ?, started_at = COALESCE(?, started_at), ended_at = COALESCE(?, ended_at), error_code = COALESCE(?, error_code)
+           WHERE id = ? AND status NOT IN (${terminalSlots})`
+          )
+          .run(status, patch.startedAt ?? null, patch.endedAt ?? null, patch.errorCode ?? null, runId, ...TERMINAL_STATUSES).changes
+      )
+    })
+
+    if (changes > 0) return true
+    if (!this.#exists(runId)) throw new Error(`run 不存在：${runId}`)
+    return false
+  }
+
+  #exists(runId: string): boolean {
+    return this.#db.prepare('SELECT 1 AS hit FROM runs WHERE id = ?').get(runId) !== undefined
+  }
+
+  async createConfirmation(record: ConfirmationRecord): Promise<void> {
+    this.#write('createConfirmation', () => {
+      this.#db
+        .prepare(
+          `INSERT INTO confirmations (confirmation_id, run_id, step_index, tool, args_hash, actor_id, risk_level, summary, requested_at, expires_at, args_redacted)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          record.id,
+          record.runId,
+          record.stepIndex,
+          record.tool,
+          record.argsHash,
+          record.actorId,
+          record.riskLevel,
+          record.summary ?? null,
+          record.requestedAt,
+          record.expiresAt,
+          // 传进来时已经是脱敏后的值（Hub 侧只脱敏一次）；这里只做序列化。
+          record.argsRedacted === undefined ? null : JSON.stringify(record.argsRedacted)
+        )
+    })
+  }
+
+  async pendingConfirmationById(confirmationId: string): Promise<ConfirmationRecord | undefined> {
+    const row = this.#db.prepare('SELECT * FROM confirmations WHERE confirmation_id = ? AND decision IS NULL').get(confirmationId) as
+      ConfirmationRow | undefined
+    return row ? mapConfirmation(row) : undefined
+  }
+
+  async listPendingConfirmations(runId: string): Promise<readonly ConfirmationRecord[]> {
+    const rows = this.#db
+      .prepare('SELECT * FROM confirmations WHERE run_id = ? AND decision IS NULL ORDER BY requested_at ASC')
+      .all(runId) as unknown as ConfirmationRow[]
+    return rows.map(mapConfirmation)
+  }
+
+  /**
+   * 判定与写入同一条 UPDATE：`decision IS NULL` 命中 0 行即别人先裁决了。
+   *
+   * 命中 0 行时回读一次，把「已经确认过/已超时」的那行交给调用方，端点据此回 409 并说明原因；
+   * 行不存在则 `record` 为 `undefined`（404）。
+   */
+  async decideConfirmation(
+    confirmationId: string,
+    decision: ConfirmationDecisionKind,
+    decidedAt: string,
+    comment?: string
+  ): Promise<{ readonly applied: boolean; readonly record?: ConfirmationRecord }> {
+    let changes = 0
+    this.#write('decideConfirmation', () => {
+      changes = Number(
+        this.#db
+          .prepare('UPDATE confirmations SET decision = ?, decided_at = ?, comment = ? WHERE confirmation_id = ? AND decision IS NULL')
+          .run(decision, decidedAt, comment ?? null, confirmationId).changes
+      )
+    })
+
+    const row = this.#db.prepare('SELECT * FROM confirmations WHERE confirmation_id = ?').get(confirmationId) as unknown as ConfirmationRow | undefined
+    return { applied: changes > 0, record: row ? mapConfirmation(row) : undefined }
+  }
+
+  async consumeConfirmation(confirmationId: string, consumedAt: string): Promise<boolean> {
+    let changes = 0
+    this.#write('consumeConfirmation', () => {
+      changes = Number(
+        this.#db.prepare('UPDATE confirmations SET consumed_at = ? WHERE confirmation_id = ? AND consumed_at IS NULL').run(consumedAt, confirmationId).changes
+      )
+    })
+    return changes > 0
+  }
+
+  async appendEvent(event: RunEventRecord): Promise<void> {
+    this.#write('appendEvent', () => {
+      this.#db
+        .prepare('INSERT INTO run_events (run_id, seq, type, at, payload) VALUES (?, ?, ?, ?, ?)')
+        .run(event.runId, event.seq, event.type, event.at, JSON.stringify(event.payload))
+    })
+  }
+
+  async events(runId: string, afterSeq = 0, limit?: number): Promise<readonly RunEventRecord[]> {
+    const statement =
+      limit === undefined
+        ? this.#db.prepare('SELECT * FROM run_events WHERE run_id = ? AND seq > ? ORDER BY seq ASC')
+        : this.#db.prepare('SELECT * FROM run_events WHERE run_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?')
+
+    const rows = (limit === undefined ? statement.all(runId, afterSeq) : statement.all(runId, afterSeq, Math.max(0, limit))) as unknown as EventRow[]
+    return rows.map(mapEvent)
+  }
+
+  async appendToolInvocation(record: ToolInvocationRecord): Promise<void> {
+    this.#write('appendToolInvocation', () => {
+      this.#db
+        .prepare(
+          `INSERT INTO tool_invocations (id, run_id, task_id, step_index, purpose, capset, capset_version, tool, args_hash, ok, code, actor_id, actor_name, risk_level, reason, http_status, elapsed_ms, created_at, input_payload, output_payload)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          record.id,
+          record.runId,
+          record.taskId ?? null,
+          record.stepIndex,
+          record.purpose ?? null,
+          record.capset ?? null,
+          record.capsetVersion ?? null,
+          record.tool,
+          record.argsHash,
+          record.ok ? 1 : 0,
+          record.code ?? null,
+          record.actorId ?? null,
+          record.actorName ?? null,
+          record.riskLevel ?? null,
+          record.reason ?? null,
+          record.httpStatus ?? null,
+          record.elapsedMs,
+          record.createdAt,
+          record.inputPayload === undefined ? null : JSON.stringify(record.inputPayload),
+          record.outputPayload === undefined ? null : JSON.stringify(record.outputPayload)
+        )
+    })
+  }
+
+  async toolInvocations(runId: string, filter: InvocationFilter = {}): Promise<readonly ToolInvocationRecord[]> {
+    const { where, params } = invocationWhere(runId, filter)
+    const paging = pagingClause(filter)
+
+    const rows = this.#db
+      .prepare(`SELECT * FROM tool_invocations ${where} ORDER BY created_at ASC, id ASC ${paging.sql}`)
+      .all(...params, ...paging.params) as unknown as InvocationRow[]
+    return rows.map(mapInvocation)
+  }
+
+  async countInvocations(runId: string, filter: Pick<InvocationFilter, 'tool' | 'ok'> = {}): Promise<number> {
+    const { where, params } = invocationWhere(runId, filter)
+    const row = this.#db.prepare(`SELECT COUNT(*) AS n FROM tool_invocations ${where}`).get(...params) as unknown as { n: number }
+    return Number(row.n)
+  }
+
+  /**
+   * `total` 用标量子查询，与本页 `items` 在同一条语句里求值，因此来自同一快照。
+   *
+   * 不能写成 `COUNT(*) OVER ()`：窗口只在有行时才有值，`offset` 越界那一页会读出
+   * `total: 0`，翻过末页后界面显示「共 0 条」。窗口版还会让每页物化整个 run 的匹配行再排序
+   * （`USE TEMP B-TREE FOR ORDER BY`），标量子查询只按 `run_id` 走一次索引。
+   */
+  async invocationsPage(runId: string, filter: InvocationFilter = {}): Promise<InvocationPage> {
+    const { where, params } = invocationWhere(runId, filter)
+    const paging = pagingClause(filter)
+
+    const rows = this.#db
+      .prepare(
+        `SELECT *, (SELECT COUNT(*) FROM tool_invocations ${where}) AS total FROM tool_invocations ${where} ORDER BY created_at ASC, id ASC ${paging.sql}`
+      )
+      .all(...params, ...params, ...paging.params) as unknown as Array<InvocationRow & { total: number }>
+
+    return { items: rows.map(mapInvocation), total: rows.length === 0 ? await this.countInvocations(runId, filter) : Number(rows[0]?.total) }
+  }
+
+  /** 归档清理；判据与事务都在 `prune.ts`，这里只交出连接、时钟与写入口。 */
+  async prune(before: string, options: PruneOptions = {}): Promise<PruneResult> {
+    return pruneRuns({ db: this.#db, now: new Date().toISOString(), runWrite: (operation, write) => this.#write(operation, write) }, before, options)
+  }
+
+  /** 与 `prune` 同一判据的只读计数，见 `prune.ts`。 */
+  async prunePlan(before: string, options: PruneOptions = {}): Promise<PrunePlan> {
+    return planPrune(this.#db, before, options)
+  }
+
+  close(): void {
+    try {
+      this.#db.close()
+    } finally {
+      // 库关没关成功，锁都要还：留着它就等于宣布「这个库永远有人在写」。
+      this.#lock?.release()
+    }
+  }
+}
