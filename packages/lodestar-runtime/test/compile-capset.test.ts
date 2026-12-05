@@ -300,7 +300,7 @@ describe('compileCapset', () => {
           {
             file: 'capset.json',
             path: '/bindings/alarm.query/request/path',
-            message: '工具 alarm.query 的出站路径 /api/alert/data/list 未在 sources 中声明（或该 source 缺 dataScope）',
+            message: '工具 alarm.query 的出站路径 GET /api/alert/data/list 未在 sources 中声明（或该 source 缺 dataScope）',
           },
         ])
       }
@@ -309,10 +309,10 @@ describe('compileCapset', () => {
     it('off 策略下交叉缺失不拦，但计入盘点', () => {
       const capset = compileCapset(files({ manifest }), schemas)
 
-      expect(capset.dataScopes.unsourced).toEqual([{ tool: 'alarm.query', path: '/api/alert/data/list' }])
+      expect(capset.dataScopes.unsourced).toEqual([{ tools: ['alarm.query'], method: 'GET', path: '/api/alert/data/list' }])
     })
 
-    it('同一路径被多个 binding 引用时只报一条', () => {
+    it('同一路径被多个工具引用时只报一条，但点名全部工具', () => {
       const second = { ...queryTool, name: 'alarm.list' }
       const secondBinding = { tool: 'alarm.list', request: { type: 'http', method: 'GET', path: '/api/alert/data/list' } }
 
@@ -333,7 +333,90 @@ describe('compileCapset', () => {
         throw new Error('预期 require 拦下装载')
       })()
 
-      expect(failure.issues.filter((issue) => issue.path.includes('/request/path'))).toHaveLength(1)
+      const pathIssues = failure.issues.filter((issue) => issue.path.includes('/request/path'))
+      expect(pathIssues).toHaveLength(1)
+      // 只点名第一个工具会让人以为第二个工具已经声明过了。
+      expect(pathIssues[0].message).toContain('alarm.query、alarm.list')
+      expect(failure.dataScopes?.unsourced).toEqual([{ tools: ['alarm.query', 'alarm.list'], method: 'GET', path: '/api/alert/data/list' }])
+    })
+
+    it('声明了 GET 不能覆盖同路径的 POST：写端点不许搭读端点的便车', () => {
+      const attempt = () =>
+        compileCapset(
+          files({
+            manifest: { ...manifest, sources: covered },
+            bindings: { 'alarm.query.json': { ...queryBinding, request: { ...queryBinding.request, method: 'POST' } } },
+          }),
+          schemas,
+          { dataScopePolicy: 'require' }
+        )
+
+      expect(attempt).toThrow(CapsetLoadError)
+      try {
+        attempt()
+      } catch (error) {
+        const failure = error as CapsetLoadError
+        expect(failure.issues).toEqual([
+          {
+            file: 'capset.json',
+            path: '/bindings/alarm.query/request/path',
+            message: '工具 alarm.query 的出站路径 POST /api/alert/data/list 未在 sources 中声明（或该 source 缺 dataScope）',
+          },
+        ])
+        expect(failure.dataScopes?.unsourced).toEqual([{ tools: ['alarm.query'], method: 'POST', path: '/api/alert/data/list' }])
+      }
+    })
+
+    it('同一路径的 GET 与 POST 都声明后才放行', () => {
+      const both = {
+        accountAlarms: { method: 'GET', path: '/api/alert/data/list', dataScope: 'actor' },
+        accountAlarmsWrite: { method: 'POST', path: '/api/alert/data/list', dataScope: 'actor' },
+      }
+
+      const capset = compileCapset(
+        files({
+          manifest: { ...manifest, sources: both },
+          bindings: { 'alarm.query.json': { ...queryBinding, request: { ...queryBinding.request, method: 'POST' } } },
+        }),
+        schemas,
+        { dataScopePolicy: 'require' }
+      )
+
+      expect(capset.dataScopes.unsourced).toEqual([])
+    })
+
+    it('占位名不一致时报「模板串必须逐字一致」，而不是让人去建 source', () => {
+      const templates = {
+        manifest: {
+          ...manifest,
+          sources: {
+            deviceTypes: { method: 'GET', path: '/api/dict/types', dataScope: 'global' },
+            device: { method: 'GET', path: '/api/device/{id}', dataScope: 'actor' },
+          },
+        },
+        tools: { 'device.get.json': { ...queryTool, name: 'device.get', domain: 'device', title: '查询设备', permissions: ['device:read'] } },
+        bindings: {
+          'device.get.json': {
+            tool: 'device.get',
+            request: { type: 'http', method: 'GET', path: '/api/device/{deviceId}', pathParams: { deviceId: '$.deviceId' as const } },
+          },
+        },
+      }
+
+      let failure: CapsetLoadError | undefined
+      try {
+        compileCapset(templates, schemas, { dataScopePolicy: 'require' })
+      } catch (error) {
+        failure = error as CapsetLoadError
+      }
+
+      expect(failure?.issues).toEqual([
+        {
+          file: 'capset.json',
+          path: '/bindings/device.get/request/path',
+          message: '工具 device.get 的出站路径 GET /api/device/{deviceId} 与 sources 里的 device GET /api/device/{id} 只差占位名，模板串必须逐字一致',
+        },
+      ])
     })
   })
 })
@@ -558,7 +641,7 @@ describe('compileIndex', () => {
     )
     const index = compileIndex(indexFiles([{ dir: 'alarm' }, { dir: 'pump' }]), memberOf(alarmWithSource, pump()), schemas)
 
-    expect(index.dataScopes.global).toEqual([{ name: 'list', path: '/api/list', member: 'alarm', dataScope: 'global' }])
+    expect(index.dataScopes.global).toEqual([{ name: 'list', method: 'GET', path: '/api/list', member: 'alarm', dataScope: 'global' }])
     expect(index.dataScopes.undeclared).toEqual([])
   })
 

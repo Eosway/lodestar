@@ -19,9 +19,11 @@ export interface ScopeLog {
   readonly level: 'warn' | 'info'
   readonly fields: {
     readonly dimension: 'dataScope'
-    /** 未表态的端点数 + 没有对应 source 的出站路径数。 */
+    /** 声明了但没表态的端点数（不含出站路径那类缺陷）。 */
     readonly undeclared: number
-    /** 真出站却没有声明的路径，格式「工具 → 路径」。 */
+    /** 真出站却没有声明的端点数（按「方法 + 路径」计）。 */
+    readonly unsourcedCount: number
+    /** 真出站却没有声明的端点，格式「工具 → 方法 路径」。 */
     readonly unsourced: readonly string[]
     readonly global: readonly string[]
   }
@@ -33,29 +35,37 @@ function labelOf(endpoint: DataScopeEndpoint): string {
 }
 
 function bindingLabel(binding: UncoveredBinding): string {
-  const tool = binding.member === undefined ? binding.tool : `${binding.member}:${binding.tool}`
-  return `${tool} → ${binding.path}`
+  const prefix = binding.member === undefined ? '' : `${binding.member}:`
+  const tools = binding.tools.map((tool) => `${prefix}${tool}`).join('、')
+  return `${tools} → ${binding.method} ${binding.path}`
 }
 
 /**
  * 启动日志文案：把「几个端点没表态」与「哪些端点被标成 global」一次说清。
  *
- * 两类缺陷合起来算「未声明」：声明了但没表态、以及真出站的路径根本没声明。
- * 有未声明时用 `warn`，因为此时 `require` 一打开就装不起来；全部声明则降为 `info`。
+ * 两类缺陷分开计数、分开表述：端点没表态是「能补的声明」，出站端点没被任何 source 覆盖
+ * 是「声明清单缺了一项」，混成一个「N 个端点未声明」会让人找错地方。
+ * 有任何一类时用 `warn`，因为此时 `require` 一打开就装不起来；全部齐备则降为 `info`。
  */
 export function scopeLog(report: DataScopeReport): ScopeLog {
   const unsourced = report.unsourced.map(bindingLabel)
-  const undeclared = report.undeclared.length + unsourced.length
+  const undeclared = report.undeclared.length
   const globals = report.global.map(labelOf)
+  const clean = undeclared === 0 && unsourced.length === 0
 
-  const message =
-    undeclared === 0
-      ? `端点数据范围已全部声明：global ${globals.length} 个（收窄由业务后端按登录态判定，本进程不比对）`
-      : `${undeclared} 个端点未声明 dataScope，每开 LODESTAR_SCOPE_POLICY=require 都会装载失败（收窄由业务后端按登录态判定，本进程不比对）`
+  const message = clean
+    ? `端点数据范围已全部声明：global ${globals.length} 个（收窄由业务后端按登录态判定，本进程不比对）`
+    : [
+        undeclared === 0 ? undefined : `${undeclared} 个端点未声明 dataScope`,
+        unsourced.length === 0 ? undefined : `${unsourced.length} 个出站端点没有被任何 source 覆盖`,
+        '每开 LODESTAR_SCOPE_POLICY=require 都会装载失败（收窄由业务后端按登录态判定，本进程不比对）',
+      ]
+        .filter((part) => part !== undefined)
+        .join('；')
 
   return {
-    level: undeclared === 0 ? 'info' : 'warn',
-    fields: { dimension: 'dataScope', undeclared, unsourced, global: globals },
+    level: clean ? 'info' : 'warn',
+    fields: { dimension: 'dataScope', undeclared, unsourcedCount: unsourced.length, unsourced, global: globals },
     message,
   }
 }

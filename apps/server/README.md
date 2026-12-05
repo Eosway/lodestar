@@ -103,11 +103,15 @@ $env:BACKEND_AUTHORIZATION="Bearer dev-backend-token"
 
 | 变量                    | 取值               | 默认      | 含义                                                                                                                                        |
 | ----------------------- | ------------------ | --------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| `LODESTAR_SCOPE_POLICY` | `require` \| `off` | `require` | `require` 下任一已声明的 `sources` 缺 `dataScope`、或 binding 的出站路径没有对应 `sources` 声明，装载即失败；`off` 只统计并在启动日志里告警 |
+| `LODESTAR_SCOPE_POLICY` | `require` \| `off` | `require` | `require` 下任一已声明的 `sources` 缺 `dataScope`、或 binding 的出站端点没有对应 `sources` 声明，装载即失败；`off` 只统计并在启动日志里告警 |
 
 `dataScope` 只有两个合法值：`actor`（结果按调用者收窄）、`global`（与调用者无关）。闸门校验的是「有没有表态」，不是「表态成什么」。
 
+覆盖判定按「方法 + 路径」逐字比对：同一路径上 `GET` 的表态**不能**覆盖 `POST`，写端点必须自己声明；`/api/device/{id}` 与 `/api/device/{deviceId}` 是两份不同的模板串，占位名不一致会直接装载失败（错误文案会指出只差占位名）。启动日志把「端点没表态」与「出站端点没被任何 source 覆盖」分开计数。
+
 旧取值 `enforce` / `ignore` 已移除：现在传入任何非 `require|off` 的值都会在启动时报错退出。启动日志在两种模式下都会统计未声明数量并列出全部 `global` 端点。
+
+旧资产里的 `resourceScope` 已从契约中删除：留着它的能力集会装载失败（`additionalProperties: false`），把这个键删掉即可——工具用哪个入参过滤是后端自己的事，不是这里要声明的。
 
 ## 确认令牌
 
