@@ -1,5 +1,44 @@
 # Changelog
 
+## [0.1.0-rc.4](https://github.com/eosway/lodestar/compare/lodestar-runtime@0.1.0-rc.3...lodestar-runtime@0.1.0-rc.4) (2026-12-05)
+
+### ⚠ BREAKING CHANGES
+
+- `toolFailureDetail` is no longer exported: it is an implementation detail of the event translator.
+- Write calls are never retried, whatever `retry.maxAttempts` says. A retried write is a second write, and the loop no longer takes the caller's word for it.
+
+### Features
+
+- support path placeholders in binding paths ([e9aa74f](https://github.com/eosway/lodestar/commit/e9aa74f6823a02eacf055b77535ebb6d624e5f85))
+- synthesize loop idempotency keys and never retry writes ([c54bebf](https://github.com/eosway/lodestar/commit/c54bebf881f06e731351591a36e5f34918092d19))
+- require a post-write verify for write tools at load time ([260491d](https://github.com/eosway/lodestar/commit/260491d7d77d75227dc89f1e267f347ddededb97))
+- require an explicit audit decision from read tools ([a943e99](https://github.com/eosway/lodestar/commit/a943e998d89a8858cd75c5d9cdf7cf890c8c6a4c))
+- give the confirmation gate a deadline and an abort signal ([83641c8](https://github.com/eosway/lodestar/commit/83641c8708c2db2cad864446333008674871a778))
+
+### Bug Fixes
+
+- fail the load when a standalone capset cannot reach its verify target ([0508b18](https://github.com/eosway/lodestar/commit/0508b18517a88905b33a4cc88ecd384e30d91db7))
+- bind confirmation tokens to a cryptographic digest of the arguments ([c46323a](https://github.com/eosway/lodestar/commit/c46323a321d0b92891aca5997a6558755f0d1ee1))
+- judge data scope coverage per method and path ([026b120](https://github.com/eosway/lodestar/commit/026b120911d022a0075d89a9ea200d5077a195c7))
+- keep a path placeholder from reshaping the outbound path ([369744a](https://github.com/eosway/lodestar/commit/369744aa3e4227fd04648510bcbb1884ccb8ebf8))
+- stop filing calls to unknown tools under R0 ([7966fee](https://github.com/eosway/lodestar/commit/7966fee5e398176cc51fd50e39ef728565ece05a))
+- only mask a credential, not a word that follows a scheme name ([6206c28](https://github.com/eosway/lodestar/commit/6206c28da71a1f15906b196e06db0c5beb1b3f2e))
+- judge a credential by its shape or its context, not its length ([dc18f94](https://github.com/eosway/lodestar/commit/dc18f94972c5d75b6a2edea5b98c36c25170c12a))
+- treat a long run, or a string that mentions authorization, as credentials ([a2e4f72](https://github.com/eosway/lodestar/commit/a2e4f72fe31b6b15189299afcf789f64c2726674))
+- keep masking and the plan assertion honest ([7ba2b9c](https://github.com/eosway/lodestar/commit/7ba2b9cb479e8e35c31a2f1aea0a57175243f394))
+- stop treating a counted thing as a secret ([d349461](https://github.com/eosway/lodestar/commit/d34946157ac320ec37ddedbce826e3c0349e3db2))
+- refuse a blank required setting and report the secret honestly ([4c9471e](https://github.com/eosway/lodestar/commit/4c9471e857915d5a137da3dd42a79f0dbed78992))
+- keep the audit row when a summary cannot be computed ([5cc6393](https://github.com/eosway/lodestar/commit/5cc63933094988a02e1de162a563225dc41bbbba))
+- judge an async result by the turn that asked, not by now ([49a4847](https://github.com/eosway/lodestar/commit/49a484778bc34aa7e0b6738ef7dbd36817cea037))
+
+### Refactors
+
+- keep the pi failure parser out of the public surface ([b6c3f74](https://github.com/eosway/lodestar/commit/b6c3f747eb95a21a1cdbb2b54dde6d448048e9bb))
+
+### Tests
+
+- pin the read tools that must not carry an idempotency key ([d07d6e8](https://github.com/eosway/lodestar/commit/d07d6e878b756621a3e40b6deb839581dcf9271a))
+
 ## [0.1.0-rc.3](https://github.com/eosway/lodestar/compare/lodestar-runtime@0.1.0-rc.2...lodestar-runtime@0.1.0-rc.3) (2026-12-04)
 
 ### ⚠ BREAKING CHANGES

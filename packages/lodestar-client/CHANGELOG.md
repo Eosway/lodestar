@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.0-rc.4](https://github.com/eosway/lodestar/compare/lodestar-client@0.1.0-rc.3...lodestar-client@0.1.0-rc.4) (2026-12-05)
+
+### Features
+
+- publish a contract entry so one package is enough ([df5fdb7](https://github.com/eosway/lodestar/commit/df5fdb722f5f31ed59f56428aa20554145564ce7))
+- let stop reach a run the client can no longer name ([86a807c](https://github.com/eosway/lodestar/commit/86a807cf9c092fc071823725992c5b1c7443eb16))
+
 ## [0.1.0-rc.3](https://github.com/eosway/lodestar/compare/lodestar-client@0.1.0-rc.2...lodestar-client@0.1.0-rc.3) (2026-12-04)
 
 ### ⚠ BREAKING CHANGES

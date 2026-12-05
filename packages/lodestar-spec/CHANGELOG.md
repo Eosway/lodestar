@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.1.0-rc.4](https://github.com/eosway/lodestar/compare/lodestar-spec@0.1.0-rc.3...lodestar-spec@0.1.0-rc.4) (2026-12-05)
+
+### ⚠ BREAKING CHANGES
+
+- Read tools must now declare `audit.logInput` explicitly. A tool that leaves `audit` out, or omits `logInput`, fails to load — the default is "do not record", and "do not record" now has to be chosen.
+
+### Features
+
+- support path placeholders in binding paths ([e9aa74f](https://github.com/eosway/lodestar/commit/e9aa74f6823a02eacf055b77535ebb6d624e5f85))
+- own the identity header codec in one place ([9b76d97](https://github.com/eosway/lodestar/commit/9b76d975339700d516ae29d5a6a72ca84bb593fe))
+- require an explicit audit decision from read tools ([a943e99](https://github.com/eosway/lodestar/commit/a943e998d89a8858cd75c5d9cdf7cf890c8c6a4c))
+
 ## [0.1.0-rc.3](https://github.com/eosway/lodestar/compare/lodestar-spec@0.1.0-rc.2...lodestar-spec@0.1.0-rc.3) (2026-12-04)
 
 ### ⚠ BREAKING CHANGES

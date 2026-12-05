@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.1.0-rc.4](https://github.com/eosway/lodestar/compare/lodestar-vue@0.1.0-rc.3...lodestar-vue@0.1.0-rc.4) (2026-12-05)
+
+### ⚠ BREAKING CHANGES
+
+- `ToolCard.status` gains `'unknown'`: the run completed, but the card never saw `tool.end`. Exhaustive switches over the old four values need a fifth branch.
+
+### Features
+
+- send one idempotency key per message and retry once without a response ([1503278](https://github.com/eosway/lodestar/commit/1503278e5b34ce64d6fda6293c33001871d2861f))
+- publish a contract entry so one package is enough ([df5fdb7](https://github.com/eosway/lodestar/commit/df5fdb722f5f31ed59f56428aa20554145564ce7))
+- let stop reach a run the client can no longer name ([86a807c](https://github.com/eosway/lodestar/commit/86a807cf9c092fc071823725992c5b1c7443eb16))
+
+### Bug Fixes
+
+- reuse the submission key when the same message comes back ([0a4a2cb](https://github.com/eosway/lodestar/commit/0a4a2cb2873bde7987a1bbe5752687919150615b))
+- keep a lost stream from announcing a failure ([1d45ec9](https://github.com/eosway/lodestar/commit/1d45ec954d3f0eb23d57d105378ecd0f65ebd5e8))
+- keep a confirmation answerable after the stream dies ([df683e9](https://github.com/eosway/lodestar/commit/df683e906f311baab98da6b83dbbb662b2a2d363))
+- let stop reach a run that is still being created ([96d1521](https://github.com/eosway/lodestar/commit/96d1521c6dde7f8e32330ca28aacf738b79737e3))
+- judge an async result by the turn that asked, not by now ([49a4847](https://github.com/eosway/lodestar/commit/49a484778bc34aa7e0b6738ef7dbd36817cea037))
+
 ## [0.1.0-rc.3](https://github.com/eosway/lodestar/compare/lodestar-vue@0.1.0-rc.2...lodestar-vue@0.1.0-rc.3) (2026-12-04)
 
 ### ⚠ BREAKING CHANGES

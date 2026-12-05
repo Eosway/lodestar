@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.1.0-rc.4](https://github.com/eosway/lodestar/compare/lodestar-core@0.1.0-rc.3...lodestar-core@0.1.0-rc.4) (2026-12-05)
+
+_No public changes since `0.1.0-rc.3`._
+
 ## [0.1.0-rc.3](https://github.com/eosway/lodestar/compare/lodestar-core@0.1.0-rc.2...lodestar-core@0.1.0-rc.3) (2026-12-04)
 
 ### ⚠ BREAKING CHANGES

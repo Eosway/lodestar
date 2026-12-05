@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.1.0-rc.4](https://github.com/eosway/lodestar/compare/lodestar-capset@0.1.0-rc.3...lodestar-capset@0.1.0-rc.4) (2026-12-05)
+
+### Features
+
+- support path placeholders in binding paths ([e9aa74f](https://github.com/eosway/lodestar/commit/e9aa74f6823a02eacf055b77535ebb6d624e5f85))
+
 ## [0.1.0-rc.3](https://github.com/eosway/lodestar/compare/lodestar-capset@0.1.0-rc.2...lodestar-capset@0.1.0-rc.3) (2026-12-04)
 
 ### ⚠ BREAKING CHANGES
