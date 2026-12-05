@@ -71,7 +71,7 @@ interface GateCall {
   readonly input: ConfirmationRequest
 }
 
-function buildContext(decision: ConfirmationDecision | Error, recorded: GateCall[] = []): RuntimeContext {
+function buildContext(decision: ConfirmationDecision | Error, recorded: GateCall[] = [], audit = new MemoryAuditSink()): RuntimeContext {
   const gate: ConfirmationGate = {
     async request(input) {
       recorded.push({ input })
@@ -83,12 +83,34 @@ function buildContext(decision: ConfirmationDecision | Error, recorded: GateCall
   return {
     registry: new ToolRegistry().register({ manifest: closeManifest, binding: closeBinding }),
     transport,
-    audit: new MemoryAuditSink(),
+    audit,
     actor: { id: 'u1', name: '张三', permissions: ['alarm:close'] },
     task: { id: 'task-1', status: 'Running', granularity: 'C3' },
     now: () => 1000,
     confirmationSecret: SECRET,
     confirmation: gate,
+  }
+}
+
+/** 一个永远不答复的 gate：用来验证「runtime 不会因为它永久挂住」。 */
+function hangingContext(template: ToolManifest, signal: AbortSignal, seen: ConfirmationRequest[]): RuntimeContext {
+  return {
+    registry: new ToolRegistry().register({ manifest: template, binding: closeBinding }),
+    transport,
+    audit: new MemoryAuditSink(),
+    actor: { id: 'u1', name: '张三', permissions: ['alarm:close'] },
+    task: { id: 'task-1', status: 'Running', granularity: 'C3' },
+    now: () => 1000,
+    confirmationSecret: SECRET,
+    signal,
+    confirmation: {
+      request(input) {
+        seen.push(input)
+        return new Promise<ConfirmationDecision>(() => {
+          // 故意永不 resolve：gate 不理 signal、也不按时答复。
+        })
+      },
+    },
   }
 }
 
@@ -200,16 +222,59 @@ describe('确认闸门：无令牌时把等待交给 gate', () => {
     expect(requests).toHaveLength(0)
   })
 
-  it('gate 自己抛错：按 INTERNAL 失败并带出原因，不冒充「人拒绝了」', async () => {
+  it('gate 自己抛错：按 INTERNAL 失败，且只回固定短码，内部串不进结果与审计', async () => {
     requests = []
-    const result = await runTool(buildContext(new Error('确认通道断开')), call)
+    const audit = new MemoryAuditSink()
+    const result = await runTool(buildContext(new Error('SQLITE_BUSY: /var/data/lodestar.db is locked'), [], audit), call)
 
     expect(result.ok).toBe(false)
     if (!result.ok) {
       expect(result.code).toBe('INTERNAL')
       expect(result.reason).toBe('CONFIRMATION_GATE_FAILED')
-      expect(result.details).toEqual({ tool: 'alarm.close', reason: '确认通道断开' })
+      expect(result.details).toEqual({ tool: 'alarm.close', reason: 'GATE_FAILED' })
     }
+    // 内部串会流进事件、审计与模型上下文：它一个字符都不能出现在对外结果里。
+    expect(JSON.stringify(result)).not.toContain('SQLITE_BUSY')
+    expect(JSON.stringify(audit.all())).not.toContain('SQLITE_BUSY')
+    expect(requests).toHaveLength(0)
+  })
+
+  it('gate 不理 signal 也能被取消：abort 之后 runTool 不再挂住', async () => {
+    requests = []
+    const controller = new AbortController()
+    const seen: ConfirmationRequest[] = []
+    const pending = runTool(hangingContext(closeManifest, controller.signal, seen), call)
+
+    // 等 gate 真的收到请求，再取消——测的是「等待中」被中止，不是「还没开始」。
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    expect(seen).toHaveLength(1)
+    expect(seen[0].signal).toBe(controller.signal)
+    expect(typeof seen[0].expiresAt).toBe('string')
+
+    controller.abort()
+    const result = await pending
+
+    expect(result.ok).toBe(false)
+    if (!result.ok) {
+      expect(result.code).toBe('CONFIRMATION_CANCELLED')
+      expect(result.reason).toBe('CONFIRMATION_CANCELLED_BY_ACTOR')
+    }
+    expect(requests).toHaveLength(0)
+  })
+
+  it('gate 永不答复时，到 expiresAt 按 expired 收口（不会永久挂住）', async () => {
+    requests = []
+    const seen: ConfirmationRequest[] = []
+    // 资产不写 ttlSeconds 时走运行期默认 120 秒；这里给一个极短值，让用例不必真等两分钟。
+    const fastExpiry = { ...closeManifest, confirmation: { required: true, ttlSeconds: 0.02 } } as unknown as ToolManifest
+    const result = await runTool(hangingContext(fastExpiry, new AbortController().signal, seen), call)
+
+    expect(result.ok).toBe(false)
+    if (!result.ok) {
+      expect(result.code).toBe('CONFIRMATION_EXPIRED')
+      expect(result.reason).toBe('CONFIRMATION_WAIT_EXPIRED')
+    }
+    expect(seen).toHaveLength(1)
     expect(requests).toHaveLength(0)
   })
 

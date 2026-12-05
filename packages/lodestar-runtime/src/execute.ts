@@ -70,8 +70,16 @@ export interface ConfirmationRequest {
   /** 与审计同源的入参指纹；服务端据此校验「确认的还是不是这一份参数」。 */
   readonly argsHash: string
   readonly actorId: string
-  /** 给界面倒计时的提示（由 manifest 的 `confirmation.ttlSeconds` 推来）；真正的过期以服务端记录与令牌 `exp` 为准。 */
-  readonly expiresAt?: string
+  /**
+   * 取消信号：与这次 runtime 调用同源。gate **必须**在它中止时尽快给出答复（通常直接返回 `cancelled`），
+   * 而不是继续挂着等一个不会来的答案。
+   */
+  readonly signal: AbortSignal
+  /**
+   * 这次等待的截止时刻（由 manifest 的 `confirmation.ttlSeconds` 推来，缺省按运行期默认 120 秒）。
+   * 它既是给界面的倒计时提示，也是 runtime 侧兜底的锚：到点还没答复就按 `expired` 收口。
+   */
+  readonly expiresAt: string
 }
 
 /** 上层请人确认后的答复。只有 `token` 能让调用继续。 */
@@ -81,9 +89,66 @@ export type ConfirmationDecision =
   | { readonly kind: 'cancelled' }
   | { readonly kind: 'expired' }
 
-/** 确认接缝：实现方负责发事件、等人答复、铸牌；runtime 只等一个决定。 */
+/**
+ * 确认接缝：实现方负责发事件、等人答复、铸牌；runtime 只等一个决定。
+ *
+ * 实现方的义务（两条至少做到一条）：在 `expiresAt` 之前 resolve，或响应 `input.signal`。
+ * runtime 侧还有一层兜底（中止即 `cancelled`、到点即 `expired`），但那是防线不是许可——
+ * 靠兜底收口意味着界面上那张卡永远没人来关。
+ */
 export interface ConfirmationGate {
   request(input: ConfirmationRequest): Promise<ConfirmationDecision>
+}
+
+/**
+ * 确认等待的上限（毫秒）：资产没写 `confirmation.ttlSeconds` 时用它。
+ *
+ * 与服务端 `DEFAULT_CONFIRMATION_TTL_MS`（`apps/server/src/run-hub.ts`）保持一致——
+ * 改一处就要改两处，否则同一件事会有两个「默认 120 秒」慢慢漂开。
+ */
+const DEFAULT_CONFIRMATION_WAIT_MS = 120_000
+
+/**
+ * 等 gate 给答复，但**不无限等**。
+ *
+ * 三条收口：gate 自己 resolve/reject；`signal` 中止 → `cancelled`；到 `deadline` → `expired`。
+ * 后两条是给「不理 signal、也不按时回复」的实现兜底——没有它们，第三方 gate 能让 run 永久卡死。
+ */
+function awaitConfirmation(
+  gate: ConfirmationGate,
+  input: ConfirmationRequest,
+  signal: AbortSignal,
+  deadline: number,
+  clock: () => number
+): Promise<ConfirmationDecision> {
+  if (signal.aborted) return Promise.resolve({ kind: 'cancelled' })
+
+  // 同步抛错直接上抛给调用方，由它转成 CONFIRMATION_GATE_FAILED；这里只处理异步结果。
+  const pending = gate.request(input)
+
+  return new Promise<ConfirmationDecision>((resolve, reject) => {
+    let settled = false
+
+    const finish = (apply: () => void): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      signal.removeEventListener('abort', onAbort)
+      apply()
+    }
+
+    const onAbort = (): void => finish(() => resolve({ kind: 'cancelled' }))
+    const timer = setTimeout(() => finish(() => resolve({ kind: 'expired' })), Math.max(0, deadline - clock()))
+    ;(timer as { unref?: () => void }).unref?.()
+
+    signal.addEventListener('abort', onAbort, { once: true })
+
+    // 两个分支都挂上：输掉 race 之后 gate 的 rejection 不会变成未处理的 rejection。
+    void pending.then(
+      (decision) => finish(() => resolve(decision)),
+      (error: unknown) => finish(() => reject(error instanceof Error ? error : new Error(String(error))))
+    )
+  })
 }
 
 export interface ToolCall {
@@ -437,23 +502,34 @@ export async function runTool(ctx: RuntimeContext, call: ToolCall): Promise<Tool
 
       // 有 gate：把「等人」这件事交给上层。runtime 不铸牌、不脱敏——只把这次调用的要素递过去，
       // 让服务端拿着它去请人确认，并决定签不签牌。
-      const ttlSeconds = tool.manifest.confirmation.ttlSeconds
+      const clock = ctx.now ?? Date.now
+      const ttlMs = (tool.manifest.confirmation.ttlSeconds ?? DEFAULT_CONFIRMATION_WAIT_MS / 1000) * 1000
+      const deadline = clock() + ttlMs
+      const signal = ctx.signal ?? new AbortController().signal
       let decision: ConfirmationDecision
       try {
-        decision = await ctx.confirmation.request({
-          runId: ctx.task.id,
-          stepIndex,
-          tool: tool.manifest.name,
-          riskLevel: tool.manifest.riskLevel,
-          args: call.args,
-          argsHash: argsDigest,
-          actorId: ctx.actor.id,
-          // 只是给界面的提示：真正的过期以服务端记录与令牌 `exp` 为准。
-          ...(ttlSeconds === undefined ? {} : { expiresAt: new Date((ctx.now?.() ?? Date.now()) + ttlSeconds * 1000).toISOString() }),
-        })
-      } catch (error) {
+        decision = await awaitConfirmation(
+          ctx.confirmation,
+          {
+            runId: ctx.task.id,
+            stepIndex,
+            tool: tool.manifest.name,
+            riskLevel: tool.manifest.riskLevel,
+            args: call.args,
+            argsHash: argsDigest,
+            actorId: ctx.actor.id,
+            signal,
+            expiresAt: new Date(deadline).toISOString(),
+          },
+          signal,
+          deadline,
+          clock
+        )
+      } catch {
         // gate 自己坏了，不能当成「人拒绝了」：那是两件不同的事，混起来会让人以为用户点过取消。
-        return fail(tool, 'INTERNAL', 'CONFIRMATION_GATE_FAILED', { tool: tool.manifest.name, reason: errorMessage(error) })
+        // 内部串（例如 `SQLITE_BUSY: /var/data/lodestar.db is locked`）不进结果——它会流进事件、
+        // 审计与模型上下文，只回一个固定短码，原串由实现方自己记到服务端日志。
+        return fail(tool, 'INTERNAL', 'CONFIRMATION_GATE_FAILED', { tool: tool.manifest.name, reason: 'GATE_FAILED' })
       }
 
       switch (decision.kind) {

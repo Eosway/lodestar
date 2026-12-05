@@ -691,6 +691,10 @@ describe('createConfirmationGate：事件与记账用同一份 session', () => {
     args: ARGS,
     argsHash: confirmationArgsDigest(ARGS),
     actorId: 'u1',
+    // runtime 的契约要求这两项：等待有边界（`signal` 可中止、`expiresAt` 是截止）。
+    // 门本身不读 `expiresAt`（过期由服务端记录决定），这里给一个不会被触发的值即可。
+    signal: new AbortController().signal,
+    expiresAt: new Date(Date.now() + 120_000).toISOString(),
   }
 
   function session() {
