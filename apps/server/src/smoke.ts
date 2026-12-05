@@ -1,20 +1,8 @@
-import { normalizeContext, type Context, type ModelCost } from '@earendil-works/pi-ai'
+import { normalizeContext, type Context } from '@earendil-works/pi-ai'
 
-import { optionalNumber, optionalPositiveInteger, required } from './env.js'
+import { optionalPositiveInteger, required } from './env.js'
 import { createModelService } from './model.js'
-
-function readCost(): ModelCost | undefined {
-  const input = optionalNumber('MODEL_COST_INPUT')
-  const output = optionalNumber('MODEL_COST_OUTPUT')
-  if (input === undefined && output === undefined) return undefined
-
-  return {
-    input: input ?? 0,
-    output: output ?? 0,
-    cacheRead: optionalNumber('MODEL_COST_CACHE_READ') ?? 0,
-    cacheWrite: optionalNumber('MODEL_COST_CACHE_WRITE') ?? 0,
-  }
-}
+import { readCost } from './smoke-cost.js'
 
 const reasoning = process.env.MODEL_REASONING === 'true'
 const service = createModelService({
@@ -24,7 +12,7 @@ const service = createModelService({
   reasoning,
   contextWindow: optionalPositiveInteger('MODEL_CONTEXT_WINDOW'),
   maxTokens: optionalPositiveInteger('MODEL_MAX_TOKENS'),
-  cost: readCost(),
+  cost: readCost(process.env),
 })
 
 const prompt = process.env.MODEL_PROMPT ?? '用一句话介绍你自己'

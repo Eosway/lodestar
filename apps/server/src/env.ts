@@ -21,22 +21,6 @@ export function readRequired(env: EnvSource, name: string): string {
 }
 
 /**
- * 读一个可为小数的可选数值。**只用于成本这类允许小数的量**（`MODEL_COST_INPUT=0.0005`）。
- *
- * 令牌上限、上下文窗口这类「必须是正整数」的量走 {@link readOptionalBoundedInteger}：
- * 同一个文件里两套数值解析是病根，`Number(' ')` 是 0、`Number('1e3')` 是 1000，
- * 而 `contextWindow <= 0` 在 pi 里意味着「不限制」——越界配置反而关掉了压缩。
- */
-export function readOptionalNumber(env: EnvSource, name: string): number | undefined {
-  const raw = env[name]
-  if (!raw) return undefined
-
-  const value = Number(raw)
-  if (!Number.isFinite(value)) throw new EnvError(`环境变量 ${name} 不是数字：${raw}`, { variable: name, value: raw })
-  return value
-}
-
-/**
  * 读一个可选的正整数：**未设置或空白 → `undefined`**（静默，与 `PORT` 那类「回退默认值并 warn」不同：
  * 这些量没有默认值，回退的是「不设置」本身），**非空且非法 → `EnvError`**。
  *
@@ -146,15 +130,6 @@ export function readBoundedInteger(env: EnvSource, name: string, fallback: numbe
 export function required(name: string): string {
   try {
     return readRequired(process.env, name)
-  } catch (error) {
-    console.error(error instanceof Error ? error.message : String(error))
-    process.exit(1)
-  }
-}
-
-export function optionalNumber(name: string): number | undefined {
-  try {
-    return readOptionalNumber(process.env, name)
   } catch (error) {
     console.error(error instanceof Error ? error.message : String(error))
     process.exit(1)
