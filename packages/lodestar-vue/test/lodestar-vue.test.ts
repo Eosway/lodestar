@@ -869,8 +869,8 @@ async function started(client: LodestarClient, hold = false) {
 
 describe('确认：事件落状态、三个动作、409 静默收敛', () => {
   it('confirmation.required 原样落进 pendingConfirmation，不脱敏、不拼摘要', async () => {
-    const { client } = makeClient({ events: [envelope(1, 'confirmation.required', CONFIRMATION)] })
-    const { run, scope } = await started(client)
+    const { client } = makeClient({ events: [envelope(1, 'confirmation.required', CONFIRMATION)], hold: true })
+    const { run, scope } = await started(client, true)
 
     expect(run.pendingConfirmation.value).toEqual(CONFIRMATION)
     // 同一引用：证明本包没有复制/改写 argsRedacted（服务端 redact() 是唯一脱敏点）
@@ -880,8 +880,8 @@ describe('确认：事件落状态、三个动作、409 静默收敛', () => {
 
   it('三个动作各发对 body：confirm 不带意见，reject 带理由，cancel 只发决策', async () => {
     async function bodyOf(action: (runner: ReturnType<typeof useLodestarRun>) => Promise<unknown>): Promise<unknown> {
-      const { client, spied } = makeClient({ events: [envelope(1, 'confirmation.required', CONFIRMATION)] })
-      const { run, scope } = await started(client)
+      const { client, spied } = makeClient({ events: [envelope(1, 'confirmation.required', CONFIRMATION)], hold: true })
+      const { run, scope } = await started(client, true)
       await action(run)
       const call = spied.confirmRun.mock.calls[0]
       expect(call?.[0]).toBe('run-1')
@@ -896,8 +896,8 @@ describe('确认：事件落状态、三个动作、409 静默收敛', () => {
   })
 
   it('提交成功后清空挂起项并记下服务端结论', async () => {
-    const { client } = makeClient({ events: [envelope(1, 'confirmation.required', CONFIRMATION)] })
-    const { run, scope } = await started(client)
+    const { client } = makeClient({ events: [envelope(1, 'confirmation.required', CONFIRMATION)], hold: true })
+    const { run, scope } = await started(client, true)
 
     const result = await run.confirm()
 
@@ -931,8 +931,8 @@ describe('确认：事件落状态、三个动作、409 静默收敛', () => {
   })
 
   it('连点两次：第二次是空操作，不会把同一确认发两遍', async () => {
-    const { client, spied } = makeClient({ events: [envelope(1, 'confirmation.required', CONFIRMATION)] })
-    const { run, scope } = await started(client)
+    const { client, spied } = makeClient({ events: [envelope(1, 'confirmation.required', CONFIRMATION)], hold: true })
+    const { run, scope } = await started(client, true)
 
     await run.confirm()
     await run.confirm()
@@ -943,8 +943,8 @@ describe('确认：事件落状态、三个动作、409 静默收敛', () => {
   })
 
   it('提意见缺理由时本地拦住，不发请求', async () => {
-    const { client, spied } = makeClient({ events: [envelope(1, 'confirmation.required', CONFIRMATION)] })
-    const { run, scope } = await started(client)
+    const { client, spied } = makeClient({ events: [envelope(1, 'confirmation.required', CONFIRMATION)], hold: true })
+    const { run, scope } = await started(client, true)
 
     const result = await run.reject('   ')
 
@@ -984,8 +984,8 @@ describe('确认倒计时：只显示，不判断', () => {
   })
 
   it('按 expiresAt 递减；到 0 停在 0，且不清挂起项、不写结论、不调接口', async () => {
-    const { client, spied } = makeClient({ events: [envelope(1, 'confirmation.required', confirmationAt(after(3000)))] })
-    const { run, scope } = await started(client)
+    const { client, spied } = makeClient({ events: [envelope(1, 'confirmation.required', confirmationAt(after(3000)))], hold: true })
+    const { run, scope } = await started(client, true)
 
     expect(run.confirmationRemainingMs.value).toBe(3000)
 
@@ -1004,8 +1004,8 @@ describe('确认倒计时：只显示，不判断', () => {
   })
 
   it('剩余不足一个 tick 时也钳到 0 并停表（不显示负数）', async () => {
-    const { client } = makeClient({ events: [envelope(1, 'confirmation.required', confirmationAt(after(500)))] })
-    const { run, scope } = await started(client)
+    const { client } = makeClient({ events: [envelope(1, 'confirmation.required', confirmationAt(after(500)))], hold: true })
+    const { run, scope } = await started(client, true)
 
     expect(run.confirmationRemainingMs.value).toBe(500)
 
@@ -1071,8 +1071,8 @@ describe('确认倒计时：只显示，不判断', () => {
   })
 
   it('expiresAt 非法时给 null 且不开表，弹窗照旧挂着', async () => {
-    const { client } = makeClient({ events: [envelope(1, 'confirmation.required', confirmationAt('不是时间'))] })
-    const { run, scope } = await started(client)
+    const { client } = makeClient({ events: [envelope(1, 'confirmation.required', confirmationAt('不是时间'))], hold: true })
+    const { run, scope } = await started(client, true)
 
     expect(run.confirmationRemainingMs.value).toBeNull()
     expect(vi.getTimerCount()).toBe(0)
@@ -1136,6 +1136,120 @@ describe('确认过期事件：只按 id 收当前这一轮', () => {
     expect(run.confirmationResult.value).toBeUndefined()
     expect(vi.getTimerCount()).toBe(1)
     expect(run.confirmationRemainingMs.value).toBe(30_000)
+    scope.stop()
+  })
+})
+
+describe('确认弹窗的收口：一轮结束就收起、点击互斥、不背旧错误', () => {
+  it('订阅被中止收口到 stopped 时收起弹窗', async () => {
+    const client = {
+      createRun: vi.fn(async () => ({ runId: 'run-1' })),
+      getRun: vi.fn(async () => runDetail('Cancelled')),
+      subscribeEvents: vi.fn(async (_runId: string, subscribe: { onEvent: (event: SseEnvelope) => void }) => {
+        subscribe.onEvent(envelope(1, 'confirmation.required', CONFIRMATION))
+        throw new LodestarError('ABORTED', '请求已中止')
+      }),
+    } as unknown as LodestarClient
+
+    const scope = effectScope()
+    const run = scope.run(() => useLodestarRun(client))!
+    await run.start('关阀门')
+    await flushPromises()
+
+    // 中止走的不是 stop()：这条路径同样没人能再采用那个确认，弹窗必须收起。
+    expect(run.status.value).toBe('stopped')
+    expect(run.pendingConfirmation.value).toBeNull()
+    expect(run.confirmationRemainingMs.value).toBeNull()
+    scope.stop()
+  })
+
+  it('流在确认等待中断掉：卡片仍在、仍可提交，提交成功后补一次校正', async () => {
+    const getRun = vi.fn().mockResolvedValueOnce(runDetail('Running')).mockResolvedValueOnce(runDetail('Running')).mockResolvedValue(runDetail('Completed'))
+    const confirmRun = vi.fn(async (_runId: string, confirmationId: string, input: Record<string, unknown>) => ({
+      confirmationId,
+      decision: input.decision,
+      expiresAt: CONFIRMATION.expiresAt,
+    }))
+    const client = {
+      createRun: vi.fn(async () => ({ runId: 'run-1' })),
+      getRun,
+      confirmRun,
+      subscribeEvents: vi.fn(async (_runId: string, subscribe: { onEvent: (event: SseEnvelope) => void }) => {
+        subscribe.onEvent(envelope(1, 'confirmation.required', CONFIRMATION))
+      }),
+    } as unknown as LodestarClient
+
+    const scope = effectScope()
+    const run = scope.run(() => useLodestarRun(client))!
+    await run.start('关阀门')
+    await flushPromises()
+
+    // 流断了只影响「读」：结论待确认，但确认走的是 POST 另一条通道，卡片必须留着等人点。
+    expect(run.status.value).toBe('verifying')
+    expect(run.pendingConfirmation.value?.confirmationId).toBe('cf-1')
+
+    // 退避重试跑完（首读 + 重试都是 Running）：卡片依旧在。
+    await new Promise((resolve) => setTimeout(resolve, RECONCILE_RETRY_WAIT_MS))
+    expect(getRun).toHaveBeenCalledTimes(2)
+    expect(run.status.value).toBe('verifying')
+    expect(run.pendingConfirmation.value?.confirmationId).toBe('cf-1')
+
+    const result = await run.confirm()
+    await flushPromises()
+
+    expect(result).toEqual({ confirmationId: 'cf-1', decision: 'confirm', origin: 'submitted' })
+    expect(run.pendingConfirmation.value).toBeNull()
+    // 提交被接受后要再问一次库：否则没有事件可等，界面永远停在 verifying。
+    expect(getRun).toHaveBeenCalledTimes(3)
+    expect(run.status.value).toBe('completed')
+    scope.stop()
+  })
+
+  it('同一张卡连点两次：只发一条 POST，两次拿到同一份结论', async () => {
+    let release: (() => void) | undefined
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const confirmRun = vi.fn(async (_runId: string, _confirmationId: string, input: Record<string, unknown>) => {
+      await gate
+      return { confirmationId: 'cf-1', decision: input.decision, expiresAt: CONFIRMATION.expiresAt }
+    })
+    const { client } = makeClient({ events: [envelope(1, 'confirmation.required', CONFIRMATION)], hold: true, confirmRun })
+    const { run, scope } = await started(client, true)
+
+    const first = run.confirm()
+    const second = run.confirm()
+    // 第二次不许再发请求：后到的那条会拿到 409，把第一次的 origin 从 submitted 改写成 already-decided。
+    // 互斥按 confirmationId 做，在飞期间点 `cancel()` 同样会被忽略（返回在飞的那个 promise）——在飞通常
+    // 只有几十毫秒，为「改主意」另开一条通道不值得；真要支持，那时再加，别偷偷合并进这条路径。
+    expect(confirmRun).toHaveBeenCalledTimes(1)
+    release?.()
+    const [firstResult, secondResult] = await Promise.all([first, second])
+
+    expect(firstResult).toEqual({ confirmationId: 'cf-1', decision: 'confirm', origin: 'submitted' })
+    expect(secondResult).toEqual(firstResult)
+    expect(run.confirmationResult.value).toEqual(firstResult)
+    expect(run.error.value).toBeUndefined()
+    scope.stop()
+  })
+
+  it('新卡到达时清掉上一轮遗留的错误，同一张卡自己的报错要留着', async () => {
+    const { client, emit } = makeClient({ events: [envelope(1, 'error', { code: 'STREAM_ERROR', message: '事件流中断' })], hold: true })
+    const { run, scope } = await started(client, true)
+
+    expect(run.error.value?.code).toBe('STREAM_ERROR')
+    emit(envelope(2, 'confirmation.required', CONFIRMATION))
+
+    // 「出错了」和「请确认」不该同时挂着：旧错误属于上一轮，清掉。
+    expect(run.error.value).toBeUndefined()
+    expect(run.pendingConfirmation.value?.confirmationId).toBe('cf-1')
+
+    await run.reject('   ')
+    expect(run.error.value?.code).toBe('invalid_comment')
+    emit(envelope(3, 'confirmation.required', CONFIRMATION))
+
+    // 同一张卡重发不是「新一轮」：它的报错要留着，否则用户看不到刚才为什么被拦。
+    expect(run.error.value?.code).toBe('invalid_comment')
     scope.stop()
   })
 })

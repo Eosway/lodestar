@@ -123,6 +123,21 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
    */
   const confirmationRemainingMs = shallowRef<number | null>(null)
   let confirmationTimer: ReturnType<typeof setInterval> | undefined
+  /**
+   * 同一 `confirmationId` 的在飞提交。
+   *
+   * 连点两次必须是**一次** POST：第二次请求到得晚，服务端会回 409 `confirmation_already_decided`，
+   * 于是第一次真实结果被改写成 `already-decided`——自己抹掉自己的结论。
+   * 后续调用直接复用这个 promise，不再发请求。
+   */
+  let confirmationInFlight: { confirmationId: string; promise: Promise<LodestarConfirmationResult | undefined> } | undefined
+  /**
+   * 当前 `error` 归属哪条确认（提交/校验失败才有）。
+   *
+   * `confirmation.required` 到达时只清「不属于这张新卡」的旧错误：上一轮的 `STREAM_ERROR` 该消失，
+   * 而当前卡自己的报错不该被同一张卡的重发抹掉。
+   */
+  let errorConfirmationId: string | undefined
   let controller: AbortController | undefined
   let generation = 0
   let sawRunEnd = false
@@ -157,6 +172,8 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
     pendingConfirmation.value = null
     confirmationResult.value = undefined
     stopConfirmationTimer()
+    confirmationInFlight = undefined
+    errorConfirmationId = undefined
     eventTerminal = undefined
     reconcileInFlight = undefined
     sawRunEnd = false
@@ -165,6 +182,9 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
 
   function finalize(next: LodestarRunStatus, failure?: LodestarUiError): void {
     if (failure && !error.value) error.value = failure
+    // 走到终态/停止，那条待确认请求都不可能再被采用：收掉它，别让弹窗挂在一轮已经结束的会话上。
+    // 判据是「不可能再被采用」，不是「过期了」——过期判定仍然是服务端的事。
+    clearPendingConfirmation()
     for (const message of messages.value) message.streaming = false
     for (const tool of tools.value) {
       if (tool.status !== 'running') continue
@@ -275,6 +295,11 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
    * 本地不再有事件可读，但**这一轮的结论只能由库给**（decision 26）：这里只落 `verifying`
    * ——spec 既有相位，含义是「连接中断，任务状态待确认」——再发一次校正，绝不自己宣布 failed。
    * `error` 照旧保留，消费方据此区分「为什么在确认」（`STREAM_ERROR` / 网络错误）。
+   *
+   * **不动待确认项**：确认的提交是 `POST /runs/:id/confirmations/:cid`，和 SSE 是两条独立通道。
+   * 流断了，服务端那张卡还在 `pending` 里等，POST 照样能成功、run 照样往下走；清掉它等于把一个
+   * 本来还能用的动作抹掉。它是否还有效由 POST 回来自证（202 收到 / 409 已裁决 / 404 找不到），
+   * 不需要客户端先猜。
    */
   function markStreamLost(myGeneration: number, failure: LodestarUiError): void {
     if (myGeneration !== generation) return
@@ -397,6 +422,12 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
       case 'confirmation.required': {
         // 原样落状态：脱敏与摘要都在服务端做过，这里再加工一遍只会让弹窗与审计记录对不上。
         const confirmation = event.payload as ConfirmationRequest
+        // 上一轮遗留的错误（如断流留下的 STREAM_ERROR）不该和一张新卡并存：界面会同时说
+        // 「出错了」和「请确认」。只清不属于这张卡的——当前卡自己的报错要留着。
+        if (error.value !== undefined && errorConfirmationId !== confirmation.confirmationId) {
+          error.value = undefined
+          errorConfirmationId = undefined
+        }
         pendingConfirmation.value = confirmation
         // 新的一轮确认，上一轮的结论不再代表当前弹窗；倒计时随之重开。
         confirmationResult.value = undefined
@@ -418,6 +449,8 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
       case 'error': {
         const payload = event.payload as { code?: string; message?: string }
         error.value = { code: payload.code, message: payload.message ?? '任务执行失败' }
+        // 流里的错误不属于任何一条确认：下一张卡到达时应当把它清掉。
+        errorConfirmationId = undefined
         return
       }
       case 'run.end': {
@@ -543,15 +576,36 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
     const activeRunId = runId.value
     if (target === null || activeRunId === undefined) return undefined
 
+    // 同一张卡只允许一条在飞请求：连点两次的第二次请求会拿到 409，把第一次的真实结果改写成
+    // `already-decided`。复用同一个 promise，重复点击既不重复发请求，也拿到同一份结论。
+    if (confirmationInFlight?.confirmationId === target.confirmationId) return confirmationInFlight.promise
+
+    const promise = sendConfirmation(activeRunId, target.confirmationId, decision, comment).finally(() => {
+      if (confirmationInFlight?.promise === promise) confirmationInFlight = undefined
+    })
+    confirmationInFlight = { confirmationId: target.confirmationId, promise }
+    return promise
+  }
+
+  async function sendConfirmation(
+    activeRunId: string,
+    confirmationId: string,
+    decision: ConfirmationDecision,
+    comment?: string
+  ): Promise<LodestarConfirmationResult | undefined> {
     const myGeneration = generation
     try {
-      const response = await client.confirmRun(activeRunId, target.confirmationId, comment === undefined ? { decision } : { decision, comment })
+      const response = await client.confirmRun(activeRunId, confirmationId, comment === undefined ? { decision } : { decision, comment })
       if (myGeneration !== generation) return undefined
 
-      const result: LodestarConfirmationResult = { confirmationId: target.confirmationId, decision: response.decision, origin: 'submitted' }
+      const result: LodestarConfirmationResult = { confirmationId, decision: response.decision, origin: 'submitted' }
       confirmationResult.value = result
-      if (pendingConfirmation.value?.confirmationId === target.confirmationId) clearPendingConfirmation()
+      if (pendingConfirmation.value?.confirmationId === confirmationId) clearPendingConfirmation()
       error.value = undefined
+      errorConfirmationId = undefined
+      // 流已经断了：这一轮的终态没有事件可等，POST 被接受不等于 run 已经成功。
+      // 不补这一次校正，用户点了确认、服务端也收了，界面却永远停在 `verifying`。
+      if (streamLost && reconcileInFlight === undefined) void startReconcile(myGeneration, activeRunId, eventTerminal)
       return result
     } catch (caught) {
       if (myGeneration !== generation) return undefined
@@ -559,18 +613,20 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
       if (caught instanceof LodestarError && caught.code === 'confirmation_already_decided') {
         // 以服务端既有结论为准：不铸牌、不报错，`decision` 可能是 `expired`，交给 UI 分开显示。
         const result: LodestarConfirmationResult = {
-          confirmationId: target.confirmationId,
+          confirmationId,
           decision: outcomeOf(caught.details),
           origin: 'already-decided',
         }
         confirmationResult.value = result
-        if (pendingConfirmation.value?.confirmationId === target.confirmationId) clearPendingConfirmation()
+        if (pendingConfirmation.value?.confirmationId === confirmationId) clearPendingConfirmation()
         return result
       }
 
       if (caught instanceof LodestarError && caught.code === 'confirmation_not_found') {
-        if (pendingConfirmation.value?.confirmationId === target.confirmationId) clearPendingConfirmation()
+        if (pendingConfirmation.value?.confirmationId === confirmationId) clearPendingConfirmation()
       }
+      // 这条报错属于这张卡：同一张卡重发时要留着，换了一张卡才算过期。
+      errorConfirmationId = confirmationId
       error.value = uiError(caught)
       return undefined
     }
@@ -582,6 +638,7 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
   const reject = async (comment: string): Promise<LodestarConfirmationResult | undefined> => {
     // 空理由等于没说「为什么不行」，服务端也会 400 invalid_comment；这里先拦住，省一次注定失败的往返。
     if (comment.trim().length === 0) {
+      errorConfirmationId = pendingConfirmation.value?.confirmationId
       error.value = { code: 'invalid_comment', message: '提意见需要填写理由' }
       return undefined
     }
