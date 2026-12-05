@@ -123,7 +123,7 @@ it('stop 收口 streaming 消息与 running 工具', async () => {
 })
 
 it('EOF 未收到 run.end 不宣布失败，落 verifying 并问库一次', async () => {
-  const getRun = vi.fn(async () => runDetail('Running'))
+  const getRun = vi.fn().mockResolvedValueOnce(runDetail('Running')).mockResolvedValueOnce(runDetail('Running')).mockResolvedValue(runDetail('Completed'))
   const client = {
     createRun: vi.fn(async () => ({ runId: 'run-1' })),
     getRun,
@@ -149,6 +149,13 @@ it('EOF 未收到 run.end 不宣布失败，落 verifying 并问库一次', asyn
   expect(getRun).toHaveBeenCalledTimes(2)
   expect(run.status.value).toBe('verifying')
   expect(run.terminal.value).toBeUndefined()
+
+  // 没有 run.end 时 `reconcile()` 也必须能再踢一次：它唯一的进入条件就是「连接已断」，
+  // 判据坏了（`streamLost` 不置位）这一支就永远出不去，界面会一直停在 verifying。
+  await run.reconcile()
+  expect(getRun).toHaveBeenCalledTimes(3)
+  expect(run.status.value).toBe('completed')
+  expect(expectAuthoritative(run.terminal.value, run.status.value).status).toBe('completed')
   scope.stop()
 })
 
@@ -1185,6 +1192,8 @@ describe('确认弹窗的收口：一轮结束就收起、点击互斥、不背�
     await flushPromises()
 
     // 流断了只影响「读」：结论待确认，但确认走的是 POST 另一条通道，卡片必须留着等人点。
+    // 清掉它等于把一个**本来还能用**的动作抹掉——服务端那张卡还在 pending 里等，POST 照样能成功、
+    // run 照样往下跑，于是「可恢复的等待」被我们自己变成了「必然超时」。
     expect(run.status.value).toBe('verifying')
     expect(run.pendingConfirmation.value?.confirmationId).toBe('cf-1')
 
