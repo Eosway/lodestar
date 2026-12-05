@@ -244,10 +244,9 @@ export function createAgentRunner(options: AgentRunnerOptions): (runId: string, 
       // 但这条异常不能静默丢弃——否则「取消时到底发生了什么」在日志里没有痕迹。
       // 正常收口的 cancelled 不刷日志，只有这一支留痕。
       if (signal.aborted) {
-        options.logger?.warn(
-          { runId, reason: signal.reason, error: error instanceof Error ? error.message : String(error) },
-          '运行被中止后 agent 循环抛错，终态按中止原因收口'
-        )
+        // 以 `err`（不是 `error`）记录：pino 的 err 序列化器只认这个键，
+        // 用普通键会被深度递归展开——自定义属性原样落盘，同时 type/message/stack 反而丢掉。
+        options.logger?.warn({ runId, reason: signal.reason, err: error }, '运行被中止后 agent 循环抛错，终态按中止原因收口')
       }
       emitTerminal(error)
     } finally {

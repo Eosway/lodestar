@@ -59,9 +59,13 @@ describe('中止后 prompt 抛错', () => {
     // 中止原因优先：不因为抛了异常就变成 failed，也没有 error 事件
     expect(events.map((event) => event.type)).toEqual(['run.start', 'run.end'])
     expect(events.at(-1)?.payload).toEqual({ status: 'cancelled' })
-    // 但异常本身要有痕迹，否则「取消时到底发生了什么」在日志里空着
+    // 但异常本身要有痕迹，否则「取消时到底发生了什么」在日志里空着。
+    // 键必须是 `err`：pino 只对这个键套错误序列化器（type/message/stack）。
     expect(warn).toHaveBeenCalledTimes(1)
-    expect(warn.mock.calls[0]?.[0]).toMatchObject({ runId: 'run-1', reason: 'cancelled', error: 'pi 内部异常：stream 已销毁' })
+    const logged = warn.mock.calls[0]?.[0] as { err?: unknown } | undefined
+    expect(warn.mock.calls[0]?.[0]).toMatchObject({ runId: 'run-1', reason: 'cancelled' })
+    expect(logged?.err).toBeInstanceOf(Error)
+    expect(logged?.err).toMatchObject({ message: 'pi 内部异常：stream 已销毁' })
     expect(error).not.toHaveBeenCalled()
   })
 

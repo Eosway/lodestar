@@ -1,4 +1,3 @@
-import { pino } from 'pino'
 import {
   CapsetLoadError,
   confirmationExpiry,
@@ -12,7 +11,7 @@ import {
   type Transport,
 } from '@eosway/lodestar-runtime'
 import { loadCapset as loadCapsetFromDisk } from '@eosway/lodestar-runtime/node'
-import type { FastifyBaseLogger, FastifyInstance } from 'fastify'
+import type { FastifyInstance } from 'fastify'
 
 /** 装载产物的类型从装载函数本身取：装配与装卸载必须共用同一份定义，不从第二个入口再声明一次。 */
 export type LoadedCapset = Awaited<ReturnType<typeof loadCapsetFromDisk>>
@@ -21,16 +20,16 @@ import { createAgentRunner, renderSummary, type AgentRunnerOptions } from './age
 import { EnvError, readOptionalNumber, readRequired, readWriteTools, type EnvSource, type WriteToolsMode } from './env.js'
 import { createHttpServer, type CapabilitiesView } from './http.js'
 import { createDevIdentityResolver, createHeaderIdentityResolver, type IdentityResolver, type RequestIdentity } from './identity.js'
+import { createLogger, type ServerLogger } from './logging.js'
 import { createModelService, type ModelConfig } from './model.js'
 import { parseScopePolicy, scopeLog, type ScopePolicy } from './scope-policy.js'
-import { RunHub, type ConfirmationWiring, type RunHubLogger, type RunTask } from './run-hub.js'
+import { RunHub, type ConfirmationWiring, type RunTask } from './run-hub.js'
 import { loadSchemas } from './schemas.js'
 import { RunStoreAuditSink } from './store-audit.js'
 import { SqliteRunStore, type RunStore } from './store/index.js'
 import { wireWriteTools, type WithheldTool } from './write-tools.js'
 
-/** 装配需要的日志能力：pino 的实例天然满足；测试塞一个实现同接口的假对象即可。 */
-export type ServerLogger = FastifyBaseLogger & RunHubLogger
+export type { ServerLogger }
 
 export type IdentityMode = 'header' | 'dev'
 
@@ -318,17 +317,6 @@ export interface Bootstrapped {
   readonly close: () => Promise<void>
 }
 
-/** 生产用日志：pino + 头级脱敏。测试与 `main.ts` 都从这里取，避免两套约定。 */
-export function createServerLogger(env: EnvSource): ServerLogger {
-  return pino({
-    level: env.LOG_LEVEL ?? 'info',
-    redact: {
-      paths: ['req.headers.authorization', 'authorization', '*.token', '*.accessToken', '*.authorization'],
-      censor: '[redacted]',
-    },
-  })
-}
-
 /**
  * 启动边界：读配置 → 建库 → 装载 capset → `compose` → listen → 信号。
  *
@@ -336,7 +324,7 @@ export function createServerLogger(env: EnvSource): ServerLogger {
  * 退出码与最终文案由 `main.ts` 决定，本函数不调用 `process.exit`。
  */
 export async function bootstrap(env: EnvSource, deps: BootstrapDeps = {}): Promise<Bootstrapped> {
-  const logger = deps.logger ?? createServerLogger(env)
+  const logger = deps.logger ?? createLogger({ level: env.LOG_LEVEL })
   const settings = readSettings(env)
 
   const store = new SqliteRunStore(settings.databasePath)
