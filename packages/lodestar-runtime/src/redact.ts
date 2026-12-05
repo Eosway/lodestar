@@ -70,12 +70,18 @@ const ID_CARD_PATTERN = /(?<!\d)\d{17}[\dXx](?![\dXx])/g
  * 都不成立就原样保留：`a basic plan`、`bearer of good news`、`Basic authentication`。
  */
 const CREDENTIAL_PATTERN = /(Bearer|Basic)\s+([A-Za-z0-9\-._~+/]{2,}=*)/gi
-const CREDENTIAL_CONTEXT = /(?:(?:proxy-)?authorization|headers?)\s*[:="']?\s*$/i
+const CREDENTIAL_CONTEXT = /(?:(?:proxy-)?authorization["']?\s*[:=]\s*["']?|headers?\s*[:=]\s*["']?)$/i
 const CREDENTIAL_SHAPE = /[0-9A-Z_+/=-]/
 
 function maskCredential(match: string, scheme: string, credential: string, offset: number, whole: string): string {
-  const before = whole.slice(Math.max(0, offset - 24), offset)
-  return CREDENTIAL_CONTEXT.test(before) || CREDENTIAL_SHAPE.test(credential) ? `${scheme} ***` : match
+  const before = whole.slice(Math.max(0, offset - 64), offset)
+  // 长串即使纯小写也算凭据：十六进制 / base32 密钥就是这种形状。
+  const long = credential.length >= 16
+  // 同一段文本里出现过 authorization 之后，后面每一处 scheme 都按凭据处理：
+  // `Authorization: Basic abc Bearer def` 的第二个凭据离关键字很远，靠「紧邻」判不出来。
+  const authAt = whole.search(/(?:proxy-)?authorization/i)
+  const contextual = CREDENTIAL_CONTEXT.test(before) || (authAt !== -1 && offset > authAt)
+  return contextual || long || CREDENTIAL_SHAPE.test(credential) ? `${scheme} ***` : match
 }
 
 const TRUNCATED_SUFFIX = '…（截断）'

@@ -109,6 +109,26 @@ describe('redact 文本打码', () => {
     })
   })
 
+  it('纯小写长串与 JSON 头语境里的短凭据同样打码', () => {
+    const result = redact({
+      // 十六进制 / base32 密钥是纯小写，靠「长度 ≥ 16」兜住
+      hex: 'Bearer abcdefabcdefabcdef',
+      base32: 'Bearer aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      // 语境判据要穿过 JSON 的两个分隔符
+      json: 'headers: { authorization: "Bearer abc" }',
+      quoted: '"authorization": "Bearer abc"',
+      second: 'Authorization: Basic abc Bearer def',
+    })
+
+    expect(result.value).toEqual({
+      hex: 'Bearer ***',
+      base32: 'Bearer ***',
+      json: 'headers: { authorization: "Bearer ***" }',
+      quoted: '"authorization": "Bearer ***"',
+      second: 'Authorization: Basic *** Bearer ***',
+    })
+  })
+
   it('Basic 之后的 base64 同样整段打码', () => {
     const result = redact({
       note: 'Authorization: Basic dXNlcjpwYXNz 之后还有正文',
