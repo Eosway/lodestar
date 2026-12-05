@@ -76,6 +76,14 @@ bindings/*.json
 
 `MODEL_CONTEXT_WINDOW` / `MODEL_MAX_TOKENS` 走与端口同一套整数解析：`0`、负数、`1e3`、`0x10`、`0b101` 一律拒绝。原因不是洁癖——pi 把 `contextWindow <= 0` 解释成「不限制」（上下文压缩永不触发），`maxTokens: 0` 会原样变成 `max_tokens: 0`。
 
+### 周期对账默认关（`LODESTAR_RECONCILE_INTERVAL_MS`）
+
+启动时会把库里所有非终态 run 收口成 `Failed`/`INTERNAL`（上一个进程崩溃遗留的）。周期对账把同一动作按间隔重复，用于收口「创建阶段被中止、客户端连 runId 都没拿到」的孤儿 run。
+
+**默认 `0`＝只跑启动那一次**。默认关的理由不是保守：进程之间没有标识，周期对账会把**另一个实例正在执行**的 run 收成 `Failed`。启动那次本来也有这个风险，但只发生一瞬间，周期化会变成每轮都可能。开启它等于声明「这个 SQLite 只有一个实例在写」。
+
+设置后：`unref()` 的定时器，一轮没跑完时下一个 tick 跳过并记 `skipped`；`close()` 最先停它；非法值（`abc`/`-1`/`1e3`）在解析期 `EnvError` 并点名变量。
+
 ### dev 身份只能绑回环地址
 
 `IDENTITY_MODE=dev` 的解析器**不看请求头**：谁能连上来，谁就是 `ACTOR_ID` 及其全部权限。所以 `HOST` 非回环时必须显式 opt-in，否则启动直接失败：

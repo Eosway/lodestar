@@ -334,7 +334,10 @@ describe('RunHub persistence', () => {
           },
         },
       }).reconcile()
-    ).resolves.toBeUndefined()
+      // 上限用尽时的报告：每轮那条 `finalize` 都「报告成功」（这个替身就是撒谎的），
+      // 所以 settled 是 100——它记的是「库说写成功了」的次数，不是最终库里真有几条终态；
+      // 收尾复查仍然看到 1 条非终态，余量按下限口径报 1。
+    ).resolves.toMatchObject({ settled: 100, remainingAtLeast: 1, rounds: 100 })
 
     // 100 轮各 list 一次，轮数用尽后再 list 一次看「实际还剩谁」。
     expect(store.listCalls).toBe(101)
@@ -449,7 +452,8 @@ describe('RunHub persistence', () => {
     expect(await store.finalize('run-1', 'Completed', { endedAt: '2026-11-30T00:00:01.000Z' })).toBe(true)
 
     // finalize 命中 0 行说明「已有终态」，这是已收敛，不是错误。
-    await expect(new RunHub({ store }).reconcile()).resolves.toBeUndefined()
+    // 列表是陈旧的（永远回同一条），所以会跑满上限：报告说「收口 0 条、至少还剩 1 条」。
+    await expect(new RunHub({ store }).reconcile()).resolves.toMatchObject({ settled: 0, remainingAtLeast: 1 })
     expect((await store.get('run-1'))?.status).toBe('Completed')
     expect(store.updateStatusCalls).toBe(0)
   })

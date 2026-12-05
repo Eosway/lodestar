@@ -87,6 +87,21 @@ const RECONCILE_PAGE_SIZE = 200
 /** 达上限告警里带多少个 run id 做样本（够定位，又不至于把日志灌满）。 */
 const RECONCILE_SAMPLE_SIZE = 5
 
+/**
+ * 一次 `reconcile`（一次「取尽」）的产物：收口了多少条、还剩多少条。
+ *
+ * `remainingAtLeast` 与告警字段同名同义：受 `RECONCILE_PAGE_SIZE` 限制，`> 0` 时只说「至少这么多」，
+ * 是下限而不是精确值；`0` 表示这一次确实取空了。
+ */
+export interface ReconcileReport {
+  /** 按 `finalize` 的回报记为「已收口」的 run 数（库谎报时这个数也会跟着谎报——它记的不是事后普查）。 */
+  readonly settled: number
+  /** 收口后仍为非终态的条数（下限口径，见上）。 */
+  readonly remainingAtLeast: number
+  /** 本次分页跑了几轮：正常收尽时是实际轮数，达到安全上限时等于 `RECONCILE_MAX_ROUNDS`。 */
+  readonly rounds: number
+}
+
 /** 确认等待的缺省时长；调用方给了 `expiresAt` 就按它算。 */
 const DEFAULT_CONFIRMATION_TTL_MS = 120_000
 
@@ -343,13 +358,16 @@ export class RunHub {
    * 每轮都会拿回同一批（已收口但仍在窗口里的）run，于是跑满上限后安全降级——
    * 收不了口，但不会死循环，且会留下带 run id 采样的告警供人工处理。
    */
-  async reconcile(): Promise<void> {
+  async reconcile(): Promise<ReconcileReport> {
+    let settled = 0
+
     for (let round = 0; round < RECONCILE_MAX_ROUNDS; round += 1) {
       const runs = await this.#store.list({ limit: RECONCILE_PAGE_SIZE, includeArchived: true, nonTerminal: true })
-      if (runs.length === 0) return
+      if (runs.length === 0) return { settled, remainingAtLeast: 0, rounds: round }
 
       for (const run of runs) {
-        await this.#store.finalize(run.id, 'Failed', { endedAt: new Date().toISOString(), errorCode: 'INTERNAL' })
+        const written = await this.#store.finalize(run.id, 'Failed', { endedAt: new Date().toISOString(), errorCode: 'INTERNAL' })
+        if (written) settled += 1
       }
     }
 
@@ -357,7 +375,7 @@ export class RunHub {
     // 余量会把刚收口的 run 也报进去（全部收口了照样告警，采样全指向已收口 run）。
     // 这里必须重新查库，告警才能指向真正需要人工介入的那几条。
     const left = await this.#store.list({ limit: RECONCILE_PAGE_SIZE, includeArchived: true, nonTerminal: true })
-    if (left.length === 0) return
+    if (left.length === 0) return { settled, remainingAtLeast: 0, rounds: RECONCILE_MAX_ROUNDS }
 
     this.#logger?.warn(
       {
@@ -370,6 +388,8 @@ export class RunHub {
       },
       'reconcile 达到安全上限仍未取尽非终态 run：可能有 finalize 未生效的 run，需要人工介入'
     )
+
+    return { settled, remainingAtLeast: left.length, rounds: RECONCILE_MAX_ROUNDS }
   }
 
   /**

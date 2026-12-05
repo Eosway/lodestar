@@ -1,0 +1,193 @@
+import { describe, expect, it } from 'vitest'
+
+import { startReconcileLoop, type ReconcileScheduler } from '../src/reconcile-loop.js'
+import type { ServerLogger } from '../src/logging.js'
+import type { ReconcileReport } from '../src/run-hub.js'
+
+/** 假日志：周期对账的价值全在「这轮发生了什么」这几行里，所以要能断言字段。 */
+class FakeLogger {
+  readonly entries: Array<{ readonly level: string; readonly fields: Record<string, unknown> | undefined; readonly message: string }> = []
+
+  record(level: string, first: unknown, second?: unknown): void {
+    const fields = typeof first === 'object' && first !== null ? (first as Record<string, unknown>) : undefined
+    const message = typeof first === 'string' ? first : typeof second === 'string' ? second : ''
+    this.entries.push({ level, fields, message })
+  }
+
+  trace(first: unknown, second?: unknown): void {
+    this.record('trace', first, second)
+  }
+  debug(first: unknown, second?: unknown): void {
+    this.record('debug', first, second)
+  }
+  info(first: unknown, second?: unknown): void {
+    this.record('info', first, second)
+  }
+  warn(first: unknown, second?: unknown): void {
+    this.record('warn', first, second)
+  }
+  error(first: unknown, second?: unknown): void {
+    this.record('error', first, second)
+  }
+  fatal(first: unknown, second?: unknown): void {
+    this.record('fatal', first, second)
+  }
+  silent(): void {}
+  child(): FakeLogger {
+    return new FakeLogger()
+  }
+
+  find(message: string): { readonly level: string; readonly fields: Record<string, unknown> | undefined } | undefined {
+    return this.entries.find((entry) => entry.message === message)
+  }
+}
+
+/** 假定时器：不推进真实时钟，tick 由测试手动触发。 */
+class FakeScheduler implements ReconcileScheduler {
+  readonly handlers: Array<() => void> = []
+  readonly intervals: number[] = []
+  readonly cleared: Array<ReturnType<typeof setInterval>> = []
+
+  setInterval(handler: () => void, intervalMs: number): ReturnType<typeof setInterval> {
+    this.handlers.push(handler)
+    this.intervals.push(intervalMs)
+    return this.handlers.length as unknown as ReturnType<typeof setInterval>
+  }
+
+  clearInterval(handle: ReturnType<typeof setInterval>): void {
+    this.cleared.push(handle)
+  }
+
+  fire(index = 0): void {
+    this.handlers[index]?.()
+  }
+}
+
+/** 让 `reconcile()` 的 Promise 链跑完：一轮里有多层 await，单个 tick 不够。 */
+async function flush(): Promise<void> {
+  for (let i = 0; i < 5; i += 1) await new Promise((resolve) => setTimeout(resolve, 0))
+}
+
+function report(overrides: Partial<ReconcileReport> = {}): ReconcileReport {
+  return { settled: 0, remainingAtLeast: 0, rounds: 1, ...overrides }
+}
+
+describe('周期对账：不叠加、不另立语义、不拖住进程', () => {
+  it('到点跑一轮，日志写清收口几条/还剩几条；stop() 后不再排下一轮', async () => {
+    const logger = new FakeLogger()
+    const scheduler = new FakeScheduler()
+    const calls: number[] = []
+    let index = 0
+    const loop = startReconcileLoop({
+      reconcile: async () => {
+        index += 1
+        calls.push(index)
+        return report({ settled: 2, rounds: 1 })
+      },
+      intervalMs: 50,
+      logger: logger as unknown as ServerLogger,
+      scheduler,
+    })
+
+    expect(scheduler.intervals).toEqual([50])
+    scheduler.fire()
+    await flush()
+
+    expect(calls).toHaveLength(1)
+    const done = logger.find('周期对账完成')
+    expect(done?.level).toBe('info')
+    // 字段名与启动告警同一口径：`remainingAtLeast` 是下限，不是精确值。
+    expect(done?.fields).toMatchObject({ dimension: 'reconcile', trigger: 'interval', settled: 2, remainingAtLeast: 0 })
+
+    loop.stop()
+    expect(scheduler.cleared).toHaveLength(1)
+
+    // 停掉之后再 tick：既不再跑，也不再打日志（关闭链路里库已经关了，跑一轮只会拿到坏句柄）。
+    scheduler.fire()
+    await flush()
+    expect(calls).toHaveLength(1)
+    expect(logger.entries.filter((entry) => entry.message === '周期对账完成')).toHaveLength(1)
+  })
+
+  it('上一轮还没跑完时下一个 tick 直接跳过，并留下 skipped 痕迹', async () => {
+    const logger = new FakeLogger()
+    const scheduler = new FakeScheduler()
+    let release: ((value: ReconcileReport) => void) | undefined
+    let calls = 0
+    const loop = startReconcileLoop({
+      reconcile: () => {
+        calls += 1
+        return new Promise<ReconcileReport>((resolve) => {
+          release = resolve
+        })
+      },
+      intervalMs: 10,
+      logger: logger as unknown as ServerLogger,
+      scheduler,
+    })
+
+    scheduler.fire()
+    await flush()
+    expect(loop.running).toBe(true)
+
+    // 第二轮不排队、不并发：直接跳过。
+    scheduler.fire()
+    await flush()
+    expect(calls).toBe(1)
+
+    const skipped = logger.find('上一轮对账还没跑完，这一轮跳过')
+    expect(skipped?.level).toBe('warn')
+    expect(skipped?.fields).toMatchObject({ dimension: 'reconcile', skipped: true, intervalMs: 10 })
+
+    release?.(report())
+    await flush()
+    expect(loop.running).toBe(false)
+    loop.stop()
+  })
+
+  it('intervalMs=0 不排定时器：保留「只跑启动那一次」的旧行为', () => {
+    const logger = new FakeLogger()
+    const scheduler = new FakeScheduler()
+    const loop = startReconcileLoop({
+      reconcile: async () => report(),
+      intervalMs: 0,
+      logger: logger as unknown as ServerLogger,
+      scheduler,
+    })
+
+    expect(scheduler.intervals).toEqual([])
+    expect(loop.running).toBe(false)
+    loop.stop()
+    expect(scheduler.cleared).toEqual([])
+  })
+
+  it('一轮失败不冒泡成未处理拒绝，下一轮照常再试', async () => {
+    const logger = new FakeLogger()
+    const scheduler = new FakeScheduler()
+    let calls = 0
+    const loop = startReconcileLoop({
+      reconcile: async () => {
+        calls += 1
+        if (calls === 1) throw new Error('库暂时锁住了')
+        return report({ settled: 1 })
+      },
+      intervalMs: 10,
+      logger: logger as unknown as ServerLogger,
+      scheduler,
+    })
+
+    scheduler.fire()
+    await flush()
+    expect(calls).toBe(1)
+    expect(loop.running).toBe(false)
+    const failed = logger.find('周期对账失败，等下一个周期再试')
+    expect(failed?.level).toBe('warn')
+
+    scheduler.fire()
+    await flush()
+    expect(calls).toBe(2)
+    expect(logger.find('周期对账完成')?.fields).toMatchObject({ settled: 1 })
+
+    loop.stop()
+  })
+})

@@ -39,6 +39,7 @@ import { createLogger, DEFAULT_LOG_LEVEL, logLevelErrorMessage, parseLogLevel, t
 import { createModelService, type ModelConfig } from './model.js'
 import { parseScopePolicy, scopeLog, type ScopePolicy } from './scope-policy.js'
 import { RunHub, type ConfirmationWiring, type RunTask } from './run-hub.js'
+import { startReconcileLoop, type ReconcileLoop, type ReconcileScheduler } from './reconcile-loop.js'
 import { loadSchemas } from './schemas.js'
 import { RunStoreAuditSink } from './store-audit.js'
 import { SqliteRunStore, type RunStore } from './store/index.js'
@@ -74,6 +75,8 @@ export interface ServerSettings {
   readonly confirmationSecretState: ConfirmationSecretState
   readonly runTimeoutMs: number
   readonly maxToolCalls: number
+  /** 周期对账的间隔（毫秒）：`0` = 只跑启动那一次，与改造前行为一致。 */
+  readonly reconcileIntervalMs: number
   readonly logLevel: string
   readonly devIdentity: DevIdentitySettings
   readonly model: ModelConfig
@@ -215,6 +218,8 @@ export function readSettings(env: EnvSource): ParsedSettings {
   // 墙钟与步数上限：负数/0 都只会变成「永不超时」「一个工具都不许调」这类静默故障。
   const runTimeoutMs = readBoundedInteger(env, 'LODESTAR_RUN_TIMEOUT_MS', 60_000, { min: 1 }, warnings)
   const maxToolCalls = readBoundedInteger(env, 'LODESTAR_MAX_TOOL_CALLS', 8, { min: 1 }, warnings)
+  // 周期对账：`0` 是「只跑启动那一次」的显式写法（保留旧行为），不是「非法」。
+  const reconcileIntervalMs = readBoundedInteger(env, 'LODESTAR_RECONCILE_INTERVAL_MS', 0, { min: 0 }, warnings)
 
   const logLevel = parseLogLevel(env.LOG_LEVEL)
   if (logLevel === undefined) {
@@ -257,6 +262,7 @@ export function readSettings(env: EnvSource): ParsedSettings {
       confirmationSecretState: confirmationSecretState(confirmationSecret),
       runTimeoutMs,
       maxToolCalls,
+      reconcileIntervalMs,
       logLevel,
       devIdentity: {
         // 未设置才用默认；显式写成空白等于「配了一个没有名字的身份」，属于配置错误。
@@ -284,6 +290,8 @@ export interface ComposeInput {
   readonly capset: LoadedCapset
   readonly store: RunStore
   readonly logger: ServerLogger
+  /** 注入定时器：周期对账的用例不该等真实时钟。 */
+  readonly scheduler?: ReconcileScheduler
 }
 
 /** 装配产物：全部依赖都在这里，测试不需要起端口也不需要模型。 */
@@ -309,6 +317,8 @@ export interface Composed {
   readonly capabilities: CapabilitiesView
   readonly runTimeoutMs: number
   readonly maxToolCalls: number
+  /** 周期对账句柄：关停链路里要 `stop()`，否则定时器会在库关掉之后继续 tick。 */
+  readonly reconcileLoop: ReconcileLoop
 }
 
 /**
@@ -403,7 +413,21 @@ export async function compose(input: ComposeInput): Promise<Composed> {
 
   const hub = new RunHub({ store, logger, confirmations })
   // 启动即收口：上一个进程留下的非终态 run 必须在这里收掉，不能指望「第一次请求时再说」。
-  await hub.reconcile()
+  const startupReconcile = await hub.reconcile()
+  logger.info(
+    { dimension: 'reconcile', trigger: 'startup', settled: startupReconcile.settled, remainingAtLeast: startupReconcile.remainingAtLeast },
+    '启动对账完成'
+  )
+  // 之后按周期继续收：孤儿 run 不只在重启后出现，客户端在「创建阶段被中止」也会留下它。
+  const reconcileLoop = startReconcileLoop({
+    reconcile: () => hub.reconcile(),
+    intervalMs: settings.reconcileIntervalMs,
+    logger,
+    ...(input.scheduler === undefined ? {} : { scheduler: input.scheduler }),
+  })
+  if (settings.reconcileIntervalMs > 0) {
+    logger.info({ dimension: 'reconcile', intervalMs: settings.reconcileIntervalMs }, '周期对账已启用')
+  }
 
   const scopeEntry = scopeLog(capset.dataScopes)
   logger[scopeEntry.level](scopeEntry.fields, scopeEntry.message)
@@ -464,6 +488,7 @@ export async function compose(input: ComposeInput): Promise<Composed> {
     capabilities: wire.capabilities,
     runTimeoutMs: settings.runTimeoutMs,
     maxToolCalls: settings.maxToolCalls,
+    reconcileLoop,
   }
 }
 
@@ -479,6 +504,8 @@ export interface BootstrapDeps {
   readonly openStore?: (databasePath: string) => SqliteRunStore
   /** 测试里关掉信号注册：`process.once` 会挂住句柄。 */
   readonly signals?: boolean
+  /** 注入定时器：周期对账的用例不该等真实时钟。 */
+  readonly scheduler?: ReconcileScheduler
 }
 
 export interface Bootstrapped {
@@ -505,6 +532,7 @@ export async function bootstrap(env: EnvSource, deps: BootstrapDeps = {}): Promi
 
   let store: SqliteRunStore | undefined
   let app: FastifyInstance | undefined
+  let started: Composed | undefined
   try {
     const openStore = deps.openStore ?? ((databasePath: string) => new SqliteRunStore(databasePath))
     store = openStore(settings.databasePath)
@@ -528,11 +556,12 @@ export async function bootstrap(env: EnvSource, deps: BootstrapDeps = {}): Promi
       throw error
     })
 
-    const composed = await compose({ settings, capset, store: opened, logger })
-    app = composed.app
+    const built = await compose({ settings, capset, store: opened, logger, ...(deps.scheduler === undefined ? {} : { scheduler: deps.scheduler }) })
+    started = built
+    app = built.app
 
     const listen: ListenFn = deps.listen ?? ((server, options) => server.listen(options))
-    const address = await listen(composed.app, { port: settings.port, host: settings.host })
+    const address = await listen(built.app, { port: settings.port, host: settings.host })
 
     // 用注入的 logger（而不是 `app.log`）：启动行是「这次启动发生了什么」，
     // 与请求无关；走注入 logger 才能被测试与运维的同一个采集口看到。
@@ -542,7 +571,7 @@ export async function bootstrap(env: EnvSource, deps: BootstrapDeps = {}): Promi
         address,
         identityMode: settings.identityMode,
         capset: `${capset.manifest.name}@${capset.manifest.version}`,
-        tools: composed.registry.names().length,
+        tools: built.registry.names().length,
         // 绝对路径 + 原样配置值 + cwd：相对路径那条日志等于没说（同一台机器上两条启动命令就是两个库）。
         databasePath: location.absolute,
         configuredDatabasePath: location.configured,
@@ -561,13 +590,20 @@ export async function bootstrap(env: EnvSource, deps: BootstrapDeps = {}): Promi
       // 而 `shuttingDown` 已置位，再调一次会直接 return——等于永远关不掉（Windows 上表现为 db 文件 EPERM）。
       // 只保留第一个错误往外抛：后续失败的「关闭也失败了」不该盖掉真正的起因。
       let failure: unknown
+      // 先停周期对账：库马上要关，定时器再 tick 一次只会拿到已关闭的句柄。
+      // `stop()` 幂等且不等待在飞的一轮（那一轮会自己失败并被丢弃），所以可以放在最前面。
       try {
-        await composed.app.close()
+        built.reconcileLoop.stop()
       } catch (error) {
         failure = error
       }
       try {
-        await composed.hub.shutdown()
+        await built.app.close()
+      } catch (error) {
+        failure = error
+      }
+      try {
+        await built.hub.shutdown()
       } catch (error) {
         failure ??= error
       }
@@ -588,11 +624,17 @@ export async function bootstrap(env: EnvSource, deps: BootstrapDeps = {}): Promi
       }
     }
 
-    return { composed, address, close }
+    return { composed: built, address, close }
   } catch (error) {
     // 半成品回收：`compose` / `listen` 抛错时，已建的库与已 listen 的 app 必须关掉，
     // 否则 Windows 上会留下锁住的 db 句柄（测试里见过 EBUSY）。
     // 回收失败只吞掉——原始错误才是要报出去的那条，不能被「关闭也失败了」盖掉。
+    // 周期对账必须先停：`compose` 已经起来了但 listen 失败时，定时器还在这条库上 tick。
+    try {
+      started?.reconcileLoop.stop()
+    } catch {
+      // 停不掉的定时器没有补救动作，原始错误优先。
+    }
     if (app !== undefined) await app.close().catch(() => {})
     await releaseQuietly(store)
     throw error

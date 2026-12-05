@@ -20,6 +20,7 @@ import {
 } from '../src/compose.js'
 import { databaseBanner, databaseLocation, EnvError, type EnvSource } from '../src/env.js'
 import { IdentityError } from '../src/identity.js'
+import type { ReconcileScheduler } from '../src/reconcile-loop.js'
 import { MemoryRunStore, type SqliteRunStore } from '../src/store/index.js'
 
 /**
@@ -959,6 +960,128 @@ describe('dev 身份绑定非回环地址：必须显式 opt-in', () => {
       expect(warned?.fields).toEqual({ dimension: 'settings' })
 
       await started.close()
+    } finally {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+    }
+  })
+})
+
+/** 假定时器：周期对账的用例不等真实时钟。 */
+class FakeScheduler implements ReconcileScheduler {
+  readonly handlers: Array<() => void> = []
+  readonly intervals: number[] = []
+  readonly cleared: Array<ReturnType<typeof setInterval>> = []
+
+  setInterval(handler: () => void, intervalMs: number): ReturnType<typeof setInterval> {
+    this.handlers.push(handler)
+    this.intervals.push(intervalMs)
+    return this.handlers.length as unknown as ReturnType<typeof setInterval>
+  }
+
+  clearInterval(handle: ReturnType<typeof setInterval>): void {
+    this.cleared.push(handle)
+  }
+
+  fire(index = 0): void {
+    this.handlers[index]?.()
+  }
+}
+
+/** 让一轮 `reconcile()` 的 Promise 链跑完（内部有多层 await）。 */
+async function flush(): Promise<void> {
+  for (let i = 0; i < 5; i += 1) await new Promise((resolve) => setTimeout(resolve, 0))
+}
+
+describe('compose：周期对账（孤儿 run 的真正口子在服务端）', () => {
+  const tempDir = (): string => mkdtempSync(join(tmpdir(), 'lodestar-reconcile-loop-'))
+
+  it('默认关（`0`）：只有启动那一次对账，与周期化之前的行为一致', () => {
+    // 默认关的理由不是保守，是**进程之间识别不了彼此**：周期对账会把另一个实例正在执行的
+    // run 收成 Failed。启动那次本来也有这个风险，但只发生一瞬间；周期化会变成每轮都可能。
+    // 开启周期等于声明「这个库只有一个实例在写」。
+    expect(settingsFrom(env()).reconcileIntervalMs).toBe(0)
+    expect(settingsFrom(env({ LODESTAR_RECONCILE_INTERVAL_MS: '0' })).reconcileIntervalMs).toBe(0)
+    // 显式开启必须真的生效，否则「默认关」会掩盖「这个开关是坏的」。
+    expect(settingsFrom(env({ LODESTAR_RECONCILE_INTERVAL_MS: '60000' })).reconcileIntervalMs).toBe(60_000)
+  })
+
+  it.each(['abc', '-1', '1e3'])('非法值 %s 死在解析期：文案点名变量，不是静默回退', (raw) => {
+    const run = (): unknown => readSettings(env({ LODESTAR_RECONCILE_INTERVAL_MS: raw }))
+
+    expect(run).toThrow(EnvError)
+    expect(run).toThrow(/LODESTAR_RECONCILE_INTERVAL_MS/)
+  })
+
+  it('周期到点就把「创建阶段被中止」留下的孤儿 run 收口，日志写清收口几条', async () => {
+    const store = new MemoryRunStore()
+    const scheduler = new FakeScheduler()
+    const logger = new FakeLogger()
+
+    const composed = await compose({
+      settings: settingsFrom(env({ LODESTAR_RECONCILE_INTERVAL_MS: '50' })),
+      capset: fakeCapset(),
+      store,
+      logger: asLogger(logger),
+      scheduler,
+    })
+
+    expect(scheduler.intervals).toEqual([50])
+    // 启动那一次已经跑过：这里补一条「上一个进程/客户端中止后留下」的孤儿。
+    await store.create({
+      id: 'orphan',
+      taskId: 'orphan',
+      ownerId: 'u1',
+      status: 'Running',
+      input: '创建响应没回到客户端的那次提交',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      startedAt: '2026-01-01T00:00:00.000Z',
+    })
+
+    scheduler.fire()
+    await flush()
+
+    expect((await store.get('orphan'))?.status).toBe('Failed')
+    const done = logger.find('周期对账完成')
+    expect(done?.fields).toMatchObject({ dimension: 'reconcile', trigger: 'interval', settled: 1, remainingAtLeast: 0 })
+
+    composed.reconcileLoop.stop()
+  })
+
+  it('intervalMs=0 不排定时器：compose 只做启动那一次收口', async () => {
+    const scheduler = new FakeScheduler()
+    const composed = await compose({
+      settings: settingsFrom(env({ LODESTAR_RECONCILE_INTERVAL_MS: '0' })),
+      capset: fakeCapset(),
+      store: new MemoryRunStore(),
+      logger: asLogger(new FakeLogger()),
+      scheduler,
+    })
+
+    expect(scheduler.intervals).toEqual([])
+    expect(composed.reconcileLoop.running).toBe(false)
+  })
+
+  it('close() 先停周期对账：关库之后再 tick 不会碰已关闭的句柄', async () => {
+    const dir = tempDir()
+    try {
+      const scheduler = new FakeScheduler()
+      const logger = new FakeLogger()
+      const started = await bootstrap(env({ CAPSET_DIR: dir, LODESTAR_DB_PATH: join(dir, 'runs.db'), LODESTAR_RECONCILE_INTERVAL_MS: '50' }), {
+        logger: asLogger(logger),
+        signals: false,
+        loadCapset: async () => fakeCapset(),
+        listen: async () => 'http://127.0.0.1:8080',
+        scheduler,
+      })
+
+      expect(scheduler.intervals).toEqual([50])
+      await started.close()
+      expect(scheduler.cleared).toHaveLength(1)
+
+      // 停掉之后即使定时器还握着旧的 handler，也不该再跑一轮、更不该打「完成」。
+      scheduler.fire()
+      await flush()
+      expect(logger.entries.filter((entry) => entry.message === '周期对账完成')).toHaveLength(0)
     } finally {
       rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
     }
