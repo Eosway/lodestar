@@ -142,7 +142,9 @@ export function createHttpServer(options: HttpOptions): FastifyInstance {
         // 带上当时的结论：客户端据此把「已经确认过」与「已经过期」分开显示，而不是含糊地报错。
         return reply.code(409).send({ error: 'confirmation_already_decided', decision: result.decision })
       case 'unavailable':
-        return reply.code(503).send({ error: 'confirmation_unavailable', message: '服务端没有可用的确认密钥，无法签发令牌' })
+        // 两种原因共用：密钥不可用（铸不出牌）、写裁决失败（撞锁）。共同点是「本次没完成、
+        // 记录仍在等、可以重试」，所以用同一个 503，而不是让写失败变成 500。
+        return reply.code(503).send({ error: 'confirmation_unavailable', message: '确认未能完成，记录仍在等待，可以重试' })
       case 'accepted':
         return reply.code(202).send({ confirmationId, decision: result.decision, expiresAt: result.expiresAt })
     }

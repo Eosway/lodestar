@@ -94,8 +94,8 @@ interface Harness {
  * 尽量贴近生产的装配：Hub 负责记账与铸牌、任务侧走真实的 `runTool`；
  * 铸牌用 `signConfirmation`、脱敏用 `redact()`，与 `main.ts` 同源。
  */
-function createHarness(options: { readonly ttlMs?: number; readonly summaryTemplate?: string } = {}): Harness {
-  const store = new MemoryRunStore()
+function createHarness(options: { readonly ttlMs?: number; readonly summaryTemplate?: string; readonly store?: MemoryRunStore } = {}): Harness {
+  const store = options.store ?? new MemoryRunStore()
   const requests: TransportRequest[] = []
   const results: ToolRunResult[] = []
   const decisions: ConfirmationDecision[] = []
@@ -755,5 +755,196 @@ describe('createConfirmationGate：事件与记账用同一份 session', () => {
       signal: new AbortController().signal,
     })
     await expect(notStarted.request(request)).resolves.toEqual({ kind: 'cancelled' })
+  })
+})
+
+/** 与生产同源的铸牌/脱敏装配，只把 store 与 runId 交给调用方。 */
+function buildHub(store: MemoryRunStore, minted: Array<{ stepIndex: number; ttlMinutes: number }>): RunHub {
+  return new RunHub({
+    store,
+    confirmations: {
+      mint: (binding, ttlMinutes) => {
+        minted.push({ stepIndex: binding.stepIndex, ttlMinutes })
+        return signConfirmation({ ...binding, exp: confirmationExpiry(Date.now(), ttlMinutes) }, SECRET)
+      },
+      redactArgs: (args) => redact(args).value,
+      summarize: (input) => renderSummary(undefined, input.argsRedacted),
+    },
+  })
+}
+
+/** 一个只发 run.start、然后一直等到被中止的任务：给「直接调 beginConfirmation」的用例留出 run 状态。 */
+function idleTask(runId: string, actorId: string) {
+  return async (_prompt: string, emit: (envelope: SseEnvelope) => void, signal: AbortSignal): Promise<void> => {
+    emit({
+      v: 1,
+      seq: 1,
+      runId,
+      type: 'run.start',
+      at: new Date().toISOString(),
+      payload: { conversationId: runId, actor: { id: actorId, name: actorId } },
+    } as SseEnvelope)
+    await new Promise<void>((resolve) => {
+      if (signal.aborted) {
+        resolve()
+        return
+      }
+      signal.addEventListener('abort', () => resolve(), { once: true })
+    })
+    emit({ v: 1, seq: 2, runId, type: 'run.end', at: new Date().toISOString(), payload: { status: 'cancelled' } } as SseEnvelope)
+  }
+}
+
+/** 一张卡片后收口的任务：用来在同一个 store 上造出「两个 run 各有一张待决卡」。 */
+function cardTask(runId: string, actorId: string, hub: RunHub, awaited: ConfirmationDecision[]) {
+  return async (_prompt: string, emit: (envelope: SseEnvelope) => void, signal: AbortSignal): Promise<void> => {
+    let seq = 0
+    const send = (type: SseEnvelope['type'], payload: unknown): void => {
+      seq += 1
+      emit({ v: 1, seq, runId, type, at: new Date().toISOString(), payload } as SseEnvelope)
+    }
+    send('run.start', { conversationId: runId, actor: { id: actorId, name: actorId } })
+
+    const session = await hub.beginConfirmation({
+      runId,
+      stepIndex: 1,
+      tool: 'alarm.close',
+      riskLevel: 'R2',
+      args: ARGS,
+      argsHash: confirmationArgsDigest(ARGS),
+      actorId,
+    })
+    if (session === undefined) {
+      send('run.end', { status: 'cancelled' })
+      return
+    }
+    const decision = await session.wait
+    awaited.push(decision)
+    send('run.end', { status: decision.kind === 'token' ? 'completed' : 'failed' })
+    void signal
+  }
+}
+
+/**
+ * 等到 Hub 真正把 run 跑起来：`start()` 返回时 `#run` 才刚被排上（状态还是 Created），
+ * 紧接着 `beginConfirmation` 会撞上状态机。判据用「不再是 Created」而不是「就是 Running」，
+ * 因为卡片可能在两次轮询之间就已把状态推进到 AwaitingConfirmation。
+ */
+async function untilStarted(store: MemoryRunStore, runId: string): Promise<void> {
+  const deadline = Date.now() + 2000
+  for (;;) {
+    if ((await store.get(runId))?.status !== 'Created') return
+    if (Date.now() > deadline) throw new Error(`等待超时：${runId} 没有启动`)
+    await new Promise((resolve) => setTimeout(resolve, 5))
+  }
+}
+
+/** 等到某个 run 落下一张待决确认卡，返回那条记录。 */
+async function untilPending(store: MemoryRunStore, runId: string): Promise<{ id: string; runId: string; decision?: string }> {
+  const deadline = Date.now() + 2000
+  for (;;) {
+    const [record] = await store.listPendingConfirmations(runId)
+    if (record !== undefined) return record
+    if (Date.now() > deadline) throw new Error(`等待超时：${runId} 没有待决确认`)
+    await new Promise((resolve) => setTimeout(resolve, 5))
+  }
+}
+
+class FlakyDecisionStore extends MemoryRunStore {
+  /** 接下来多少次 `decideConfirmation` 直接抛错（模拟撞锁）。 */
+  failDecisions = 0
+
+  override async decideConfirmation(...args: Parameters<MemoryRunStore['decideConfirmation']>) {
+    if (this.failDecisions > 0) {
+      this.failDecisions -= 1
+      throw new Error('SQLITE_BUSY: database is locked')
+    }
+    return super.decideConfirmation(...args)
+  }
+}
+
+describe('会话内确认：写入口径（归属、写失败、并发）', () => {
+  it('拿别人 run 的确认 id 打到自己的 run 上：404，且那条记录仍「在等」', async () => {
+    const store = new MemoryRunStore()
+    const minted: Array<{ stepIndex: number; ttlMinutes: number }> = []
+    const decisionsA: ConfirmationDecision[] = []
+    const decisionsB: ConfirmationDecision[] = []
+    const hubA = buildHub(store, minted)
+    const hubB = buildHub(store, minted)
+
+    await hubA.start('run-a', 'alice', { id: 'u1', name: 'alice' }, cardTask('run-a', 'u1', hubA, decisionsA))
+    await hubB.start('run-b', 'bob', { id: 'u2', name: 'bob' }, cardTask('run-b', 'u2', hubB, decisionsB))
+    // start() 只把 #run 排上，任务真正开跑前状态还是 Created。
+    await untilStarted(store, 'run-a')
+    await untilStarted(store, 'run-b')
+
+    const cardB = await untilPending(store, 'run-b')
+    const confirmationIdB = cardB.id
+
+    // u1 用自己的 run-a 路径 + run-b 的确认 id：归属不符，与「查无此确认」同一个 404。
+    const foreign = await hubA.decideConfirmation('run-a', confirmationIdB, 'confirm', 'u1')
+    expect(foreign).toEqual({ outcome: 'confirmation_not_found' })
+
+    // 关键断言：对方那条记录没有被改成 expired——否则 run-b 的定时器到点会以为「别人已裁决」
+    // 直接 return，那条 run 就卡在 AwaitingConfirmation 直到人工取消。
+    const recordB = await store.pendingConfirmationById(confirmationIdB)
+    expect(recordB?.runId).toBe('run-b')
+    expect(recordB?.decision).toBeUndefined()
+    expect((await store.listPendingConfirmations('run-b')).map((record) => record.id)).toEqual([confirmationIdB])
+    expect(decisionsB).toEqual([])
+
+    // run-b 的卡片还能正常裁决，证明它没被那次跨 run 探针毁掉。
+    expect(await hubB.decideConfirmation('run-b', confirmationIdB, 'confirm', 'u2')).toMatchObject({ outcome: 'accepted' })
+
+    await hubA.cancel('run-a', 'u1')
+    await hubA.shutdown(2000)
+    await hubB.shutdown(2000)
+  })
+
+  it('铸牌成功但写裁决撞锁：回 503 而不是 500，且这次不再铸第二枚', async () => {
+    const store = new FlakyDecisionStore()
+    store.failDecisions = 1
+    const harness = createHarness({ store })
+    await harness.start()
+    const payload = await waitForConfirmation(harness.hub)
+
+    const failed = await decide(harness.app, payload.confirmationId, { decision: 'confirm' })
+    expect(failed.statusCode).toBe(503)
+    expect(failed.json()).toMatchObject({ error: 'confirmation_unavailable' })
+    // 这次调用只铸了一枚：写库失败后没有重试铸牌，也没有把令牌交出去。
+    expect(harness.minted).toHaveLength(1)
+    expect((await store.pendingConfirmationById(payload.confirmationId))?.decision).toBeUndefined()
+
+    // 记录仍在等，所以「修好之后重试」是真的能过——503 说的是「稍后重试」，不是「作废」。
+    const retry = await decide(harness.app, payload.confirmationId, { decision: 'confirm' })
+    expect(retry.statusCode).toBe(202)
+    expect(harness.minted).toHaveLength(2)
+    await harness.hub.shutdown(2000)
+  })
+
+  it('并发 begin：一个 run 只挂一张待决卡', async () => {
+    const store = new MemoryRunStore()
+    const minted: Array<{ stepIndex: number; ttlMinutes: number }> = []
+    const hub = buildHub(store, minted)
+    await hub.start('run-1', 'alice', { id: 'u1', name: 'alice' }, idleTask('run-1', 'u1'))
+    await untilStarted(store, 'run-1')
+
+    const request = {
+      runId: 'run-1',
+      stepIndex: 1,
+      tool: 'alarm.close',
+      riskLevel: 'R2' as const,
+      args: ARGS,
+      argsHash: confirmationArgsDigest(ARGS),
+      actorId: 'u1',
+    }
+    const [first, second] = await Promise.all([hub.beginConfirmation(request), hub.beginConfirmation(request)])
+
+    expect([first, second].filter((session) => session !== undefined)).toHaveLength(1)
+    expect(await store.listPendingConfirmations('run-1')).toHaveLength(1)
+
+    const session = first ?? second
+    await hub.decideConfirmation('run-1', session!.confirmationId, 'cancel', 'u1')
+    await hub.shutdown(2000)
   })
 })

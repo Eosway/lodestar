@@ -398,12 +398,24 @@ export class RunHub {
     // 至少取 1 分钟：0 会让刚铸出来的牌立刻被判过期。
     const ttlMinutes = Math.max(1, Math.ceil((Date.parse(expiresAt) - now) / 60_000))
 
+    // 一个 run 同时只能有一张待决卡片。并发的第二次 `begin` 与第一次之间只隔着一个 `await`，
+    // 光靠 `#transition` 的读-判-写挡不住（与 decision 24 同类的竞态）。不共享第一张卡：
+    // 卡片绑定的是具体 stepIndex 与入参，借给另一次调用等于让一次批准覆盖两次调用。
+    if (state.pending.size > 0) {
+      this.#logger?.warn({ runId: request.runId, stepIndex: request.stepIndex }, 'run 已有待决确认：不再挂第二张卡，按取消处理')
+      return undefined
+    }
+
     try {
       await this.#transition(request.runId, 'AwaitingConfirmation')
     } catch (error) {
       this.#logger?.warn({ err: error, runId: request.runId, stepIndex: request.stepIndex }, '确认请求无法进入等待：状态迁移失败')
       return undefined
     }
+
+    // 上面那次检查与这里之间隔着一次 `await`：并发的第二次 `begin` 可能在同一处通过检查后
+    // 一起走到这里。`state.pending.set` 在下面同步发生，所以这道检查能保证只有一张卡。
+    if (state.pending.size > 0) return undefined
 
     const confirmationId = randomUUID()
     const argsRedacted = wiring.redactArgs(request.args)
@@ -490,8 +502,16 @@ export class RunHub {
     const pending = state?.pending.get(confirmationId)
     if (state === undefined || pending === undefined) {
       // 本进程没有等待者，但记录可能还在库里：查库区分「已经裁决过」与「查无此确认」。
-      // 这个探针本身是条件 UPDATE，对已裁决的行不改任何东西；对「库里有、进程里没人等」的
-      // 遗留行（重启前留下的），按超时结掉才是诚实的——它已经不可能被交付了。
+      //
+      // 先比归属、再谈写入：这个分支以前直接 `decideConfirmation(id,'expired')`，于是拿别人 run 的
+      // confirmationId 打自己的路径，就能把别人的确认改成 expired——而且对方进程里的等待者还以为
+      // 「别人已裁决」，定时器到点直接 return，那条 run 会卡在 AwaitingConfirmation 直到人工取消。
+      // `pendingConfirmationById` 只读不写，归属不符与「查无此确认」返回同一个 404，不泄露归属。
+      const pendingRecord = await this.#store.pendingConfirmationById(confirmationId)
+      if (pendingRecord !== undefined && pendingRecord.runId !== runId) return { outcome: 'confirmation_not_found' }
+
+      // 走到这里只剩两种情况：记录确属本 run 且没人等（重启前留下的遗留行，按超时结掉才诚实），
+      // 或者记录已经不在「在等」集合里。后者的条件 UPDATE 不会改任何东西，靠回读区分结论。
       const probe = await this.#store.decideConfirmation(confirmationId, 'expired', new Date().toISOString())
       if (!probe.applied) {
         if (probe.record === undefined || probe.record.runId !== runId) return { outcome: 'confirmation_not_found' }
@@ -525,7 +545,15 @@ export class RunHub {
 
     const nowIso = new Date().toISOString()
     const kind = decision === 'confirm' ? 'confirm' : decision === 'comment' ? 'comment' : 'cancel'
-    const applied = await this.#store.decideConfirmation(confirmationId, kind, nowIso, comment)
+    let applied: Awaited<ReturnType<RunStore['decideConfirmation']>>
+    try {
+      applied = await this.#store.decideConfirmation(confirmationId, kind, nowIso, comment)
+    } catch (error) {
+      // 撞锁等写入失败：记录仍是「在等」，这次不交付令牌（第一枚从未出门，不是可利用漏洞），
+      // 也不能报 500——那是「服务器出错」，而事实是「这次没写进去，可以再试一次」。
+      this.#logger?.error({ err: error, runId, confirmationId }, '确认裁决写入失败：本次未交付，记录仍在等待')
+      return { outcome: 'unavailable' }
+    }
     // 并发裁决：库里先写进去的那次说了算，本次不再铸牌、不再交付。
     if (!applied.applied) return { outcome: 'already_decided', decision: applied.record?.decision }
 
