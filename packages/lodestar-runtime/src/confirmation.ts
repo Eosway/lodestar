@@ -119,18 +119,20 @@ export function confirmationSecretProblem(secret: string | undefined): string | 
 }
 
 /** 启动日志用的密钥状态分类：只说状态，不带密钥本身、也不带字节数。 */
-export type ConfirmationSecretState = 'configured' | 'missing-or-invalid' | 'too-long'
+export type ConfirmationSecretState = 'configured' | 'missing-or-invalid'
 
 /**
- * 把密钥归类成启动日志能写的那三种状态。
+ * 把密钥归类成启动日志能写的那两种状态。
  *
  * 日志里写 `secretProblem` 原文会带出字节数（`长度 65 字节…`），那已经是「密钥有多长」的信息；
- * 运维只需要知道「配没配、是不是超了」，分类足够，且不会随日志外泄。
+ * 运维只需要知道「配没配」，分类足够，且不会随日志外泄。
+ *
+ * 这里**没有** `too-long`：超长密钥在解析期（`apps/server/src/compose.ts` 的 `readSettings`）
+ * 就抛 `EnvError` 了，启动根本走不到打日志这一步。留一个真实路径上不可达的分支，
+ * 会让人以为那条路被验证过。
  */
 export function confirmationSecretState(secret: string | undefined): ConfirmationSecretState {
-  const normalized = normalizeConfirmationSecret(secret)
-  if (normalized === undefined) return 'missing-or-invalid'
-  return Buffer.byteLength(normalized, 'utf8') > CONFIRMATION_SECRET_MAX_BYTES ? 'too-long' : 'configured'
+  return normalizeConfirmationSecret(secret) === undefined ? 'missing-or-invalid' : 'configured'
 }
 
 /** 载荷的规范化原文：字段顺序固定，避免「同样内容、不同键序」签出不同结果。 */

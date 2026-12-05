@@ -346,6 +346,55 @@ describe('RunHub persistence', () => {
     expect(logs[0]?.context).toMatchObject({ rounds: 100, remainingAtLeast: 1, sample: ['stuck'] })
   })
 
+  it('收尾复查同样排除在飞的 run：余量与采样只算真正的残留', async () => {
+    /** 撒谎的库：报告写成功、实际一行没写，于是每轮都收不尽，必然跑到收尾复查。 */
+    class LyingStore extends MemoryRunStore {
+      override async finalize(): Promise<boolean> {
+        return true
+      }
+    }
+
+    const store = new LyingStore()
+    await store.create({ id: 'stuck', taskId: 'stuck', ownerId: 'u1', status: 'Running', input: '查报警', createdAt: '2026-11-30T00:00:00.000Z' })
+    const logs: Array<{ context: Record<string, unknown>; message: string }> = []
+
+    const hub = new RunHub({
+      store,
+      logger: {
+        error: () => {},
+        warn: (context, message) => {
+          logs.push({ context, message })
+        },
+      },
+    })
+
+    // 本进程还有一条在飞的 run：它不属于「残留」，不该出现在余量里。
+    await hub.start('live', '查报警', owner, async (_input, emit, signal) => {
+      emit(envelope(1, 'run.start', { conversationId: 'live' }))
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 150)
+        signal.addEventListener(
+          'abort',
+          () => {
+            clearTimeout(timer)
+            resolve()
+          },
+          { once: true }
+        )
+      })
+    })
+    await waitForStatus(store, 'live', 'Running')
+
+    const report = await hub.reconcile()
+    expect(report).toMatchObject({ rounds: 100, remainingAtLeast: 1 })
+    // 收尾复查若退回「不排除在飞 run」，这里会变成 2 条、采样里多出 `live`。
+    expect(logs[0]?.context).toMatchObject({ remainingAtLeast: 1, sample: ['stuck'] })
+
+    // 让在飞的 run 跑完再结束：这条用例的库是撒谎的（finalize 恒说成功但库里不动），
+    // 所以不能拿库里的状态当收口判据——只等任务自己结束，别把悬挂的定时器留给下一个用例。
+    await new Promise((resolve) => setTimeout(resolve, 200))
+  })
+
   it('轮数用尽但已经收尽时不告警：余量取的是 finalize 之后的结果', async () => {
     class DripStore extends MemoryRunStore {
       listCalls = 0

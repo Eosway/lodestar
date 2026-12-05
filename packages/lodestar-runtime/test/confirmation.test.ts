@@ -154,14 +154,16 @@ describe('confirmationSecretProblem', () => {
     expect(confirmationSecretProblem('密'.repeat(32))).toContain('超过上限 64 字节')
   })
 
-  it('启动日志的状态分类与同一条 64 字节边界一致', () => {
+  it('启动日志的状态分类只有两种：配了 / 没配；超长与否不在这一层判断', () => {
     expect(CONFIRMATION_SECRET_MAX_BYTES).toBe(64)
     expect(confirmationSecretState(undefined)).toBe('missing-or-invalid')
     expect(confirmationSecretState('   ')).toBe('missing-or-invalid')
     expect(confirmationSecretState(SECRET)).toBe('configured')
     expect(confirmationSecretState('x'.repeat(CONFIRMATION_SECRET_MAX_BYTES))).toBe('configured')
-    expect(confirmationSecretState('x'.repeat(CONFIRMATION_SECRET_MAX_BYTES + 1))).toBe('too-long')
-    expect(confirmationSecretState('密'.repeat(32))).toBe('too-long')
+    // 超长是解析期的事（`readSettings` 直接抛 `EnvError`），到不了打日志这一步：
+    // 这里如实返回「配了」，不伪造一个真实路径不可达的分类。
+    expect(confirmationSecretState('x'.repeat(CONFIRMATION_SECRET_MAX_BYTES + 1))).toBe('configured')
+    expect(confirmationSecretState('密'.repeat(32))).toBe('configured')
   })
 
   it('空密钥归一化：空串与纯空白等同未配置，两侧 trim 后是同一把钥匙', () => {

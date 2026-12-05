@@ -71,7 +71,7 @@ export interface ServerSettings {
   readonly scopePolicy: ScopePolicy
   readonly writeToolsMode: WriteToolsMode
   readonly confirmationSecret?: string
-  /** 启动日志能写的那三种状态（`configured`/`missing-or-invalid`/`too-long`）：只说分类，不泄露密钥与长度。 */
+  /** 启动日志能写的那两种状态（`configured`/`missing-or-invalid`）：只说分类，不泄露密钥与长度。 */
   readonly confirmationSecretState: ConfirmationSecretState
   readonly runTimeoutMs: number
   readonly maxToolCalls: number
@@ -135,6 +135,14 @@ export function isLoopbackHost(host: string): boolean {
 
 /** dev 身份对网络公开所需的显式 opt-in：空白/未设置一律视为「没有 opt-in」。 */
 const DEV_ALLOW_PUBLIC = 'LODESTAR_DEV_ALLOW_PUBLIC'
+
+/**
+ * `setInterval` 能吃下的最大延迟（2^31-1 毫秒）。
+ *
+ * 超过它 Node 会把延迟**静默钳成 1ms**，只在 stderr 留一条 `TimeoutOverflowWarning`：
+ * 运维写「一小时」写成 `3600000000`，得到的是每毫秒对账一次。按「误用该被拒绝」在解析期挡掉。
+ */
+const MAX_TIMER_DELAY_MS = 2_147_483_647
 
 /**
  * 解析 opt-in 开关：`1`/`true`（大小写与首尾空白不敏感）为真，`0`/`false`/空为假，
@@ -219,7 +227,9 @@ export function readSettings(env: EnvSource): ParsedSettings {
   const runTimeoutMs = readBoundedInteger(env, 'LODESTAR_RUN_TIMEOUT_MS', 60_000, { min: 1 }, warnings)
   const maxToolCalls = readBoundedInteger(env, 'LODESTAR_MAX_TOOL_CALLS', 8, { min: 1 }, warnings)
   // 周期对账：`0` 是「只跑启动那一次」的显式写法（保留旧行为），不是「非法」。
-  const reconcileIntervalMs = readBoundedInteger(env, 'LODESTAR_RECONCILE_INTERVAL_MS', 0, { min: 0 }, warnings)
+  // 上界取 Node 定时器的最大延迟：`setInterval` 超过 2^31-1 会被**静默钳成 1ms**
+  // （只在 stderr 留一条 `TimeoutOverflowWarning`），那是「误用被兜住」，宁可解析期拒绝。
+  const reconcileIntervalMs = readBoundedInteger(env, 'LODESTAR_RECONCILE_INTERVAL_MS', 0, { min: 0, max: MAX_TIMER_DELAY_MS }, warnings)
 
   const logLevel = parseLogLevel(env.LOG_LEVEL)
   if (logLevel === undefined) {

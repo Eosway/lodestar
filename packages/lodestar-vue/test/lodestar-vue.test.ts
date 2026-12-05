@@ -229,6 +229,93 @@ it('中止但已经有 runId：不再探测（停止走既有的 cancelRun 路�
   scope.stop()
 })
 
+it('探测回来时这一轮已作废：旧 run 只被取消，不覆写本代的 runId 与 recoveredRunId', async () => {
+  const keys: (string | undefined)[] = []
+  const createRun = vi.fn(async (_text: string, options: { idempotencyKey?: string; signal?: AbortSignal }) => {
+    keys.push(options.idempotencyKey)
+    if (keys.length === 1) {
+      await new Promise<void>((resolve) => options.signal?.addEventListener('abort', () => resolve(), { once: true }))
+      throw new LodestarError('ABORTED', '请求已取消')
+    }
+    return { runId: 'run-new' }
+  })
+  // 探测挂住，直到测试放行：要制造的正是「探测在飞时用户又发了一句」。
+  let releaseProbe: ((value: { runId: string; status: TaskStatus } | undefined) => void) | undefined
+  const findRunByIdempotencyKey = vi.fn(
+    () =>
+      new Promise<{ runId: string; status: TaskStatus } | undefined>((resolve) => {
+        releaseProbe = resolve
+      })
+  )
+  const cancelRun = vi.fn(async (_runId: string) => {})
+  const client = {
+    createRun,
+    findRunByIdempotencyKey,
+    cancelRun,
+    subscribeEvents: vi.fn(async () => {}),
+  } as unknown as LodestarClient
+
+  const scope = effectScope()
+  const run = scope.run(() => useLodestarRun(client))!
+  const first = run.start('查报警')
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  run.stop()
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  expect(findRunByIdempotencyKey).toHaveBeenCalledTimes(1)
+
+  // 5 秒内重发同一句：新一轮先拿到自己的 runId。
+  await run.start('查报警')
+  expect(run.runId.value).toBe('run-new')
+
+  // 探测这才回来，说旧 run 还在跑。
+  releaseProbe?.({ runId: 'run-old', status: 'Running' })
+  await first
+
+  // 旧 run 只按 id 收拾：本代的 runId 不被覆写，recoveredRunId 也不该指向它。
+  expect(run.runId.value).toBe('run-new')
+  expect(run.recoveredRunId.value).toBeUndefined()
+  expect(cancelRun.mock.calls.map((call) => call[0])).toContain('run-old')
+  scope.stop()
+})
+
+it('快速重发已填上 runId 时，旧一轮的探测仍要发：守卫看本代是否落地，不看共享的 runId', async () => {
+  const keys: (string | undefined)[] = []
+  const createRun = vi.fn(async (_text: string, options: { idempotencyKey?: string; signal?: AbortSignal }) => {
+    keys.push(options.idempotencyKey)
+    if (keys.length === 1) {
+      // 第一发像真实网络那样「晚一点才失败」：这期间用户已经重发了一轮。
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      throw new LodestarError('ABORTED', '请求已取消')
+    }
+    return { runId: 'run-new' }
+  })
+  const findRunByIdempotencyKey = vi.fn(async () => ({ runId: 'run-old', status: 'Running' as TaskStatus }))
+  const cancelRun = vi.fn(async (_runId: string) => {})
+  const client = {
+    createRun,
+    findRunByIdempotencyKey,
+    cancelRun,
+    subscribeEvents: vi.fn(async () => {}),
+  } as unknown as LodestarClient
+
+  const scope = effectScope()
+  const run = scope.run(() => useLodestarRun(client))!
+  const first = run.start('查报警')
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  run.stop()
+  // 立刻重发：这一轮会在旧一轮失败之前把共享的 `runId` 填成 `run-new`。
+  await run.start('查报警')
+  expect(run.runId.value).toBe('run-new')
+
+  await first
+  // 旧一轮的守卫必须仍然成立，否则那条旧 run 一次都不查、停止也就失去了落点。
+  expect(findRunByIdempotencyKey).toHaveBeenCalledTimes(1)
+  expect(cancelRun.mock.calls.map((call) => call[0])).toContain('run-old')
+  // 探测属于旧一轮：不得把本代的 runId 改掉。
+  expect(run.runId.value).toBe('run-new')
+  scope.stop()
+})
+
 it('正常创建不受影响：不断言取消、状态进入 streaming', async () => {
   const cancelRun = vi.fn(async () => {})
   const client = {

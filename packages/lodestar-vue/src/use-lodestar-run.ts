@@ -148,6 +148,14 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
   let errorConfirmationId: string | undefined
   let controller: AbortController | undefined
   let generation = 0
+  /**
+   * 已经发起过几轮 `start()`。
+   *
+   * 与 `generation` 的区别：`generation` 在**中止**时也会前进（`abortActive()` 就做这件事），
+   * 所以「`myGeneration !== generation`」只说明「这一轮被中止了」，分不出「用户又发了下一句」。
+   * 探测回来时要判的正是后者：新的一轮已经开始，本代不得再写 `runId`/`recoveredRunId`。
+   */
+  let latestStart = 0
   let sawRunEnd = false
   /** 事件流给出的终态；校正与再校正都以它为「事件视图」。连接断掉时它可能始终缺位。 */
   let eventTerminal: LodestarTerminalStatus | undefined
@@ -181,7 +189,7 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
    */
   const recoveredRunId = ref<string>()
 
-  async function recoverAfterAbort(key: string): Promise<boolean> {
+  async function recoverAfterAbort(key: string, myStart: number): Promise<boolean> {
     let found: IdempotencyLookup | undefined
     try {
       // 不传这一轮已中止的 signal（传了立刻失败）；给一个小的独立预算，探测不许拖住收口。
@@ -191,6 +199,17 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
       return false
     }
     if (found === undefined) return false
+
+    // 探测是异步的：回来时用户可能已经又发了一句（新一轮先填上了 `runId`）。
+    // 这时只能「按 id 收拾旧 run」，绝不能写本代状态——`runId`/`recoveredRunId` 属于新的一轮，
+    // 被旧值覆写会让界面短暂展示旧 run，并把 `recoveredRunId` 粘在一条与新提交无关的记录上。
+    if (myStart !== latestStart) {
+      if (!isTerminal(found.status)) {
+        await client.cancelRun(found.runId, { timeoutMs: ABORT_RECOVERY_BUDGET_MS }).catch(() => {})
+      }
+      // 结果已知（服务端确实有这条 run），键的使命结束；但这条旧 run 不归本代显示。
+      return true
+    }
 
     runId.value = found.runId
     // 已经结束的任务不取消：停止只该停「还在跑的」。把一条已完成的任务取消掉才是真错。
@@ -526,6 +545,8 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
     if (replayKey === undefined) replayableSubmission = undefined
 
     const myGeneration = abortActive()
+    latestStart += 1
+    const myStart = latestStart
     resetState()
     status.value = 'creating'
     messages.value.push({ id: `user-${Date.now()}`, role: 'user', text })
@@ -536,6 +557,13 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
     const idempotencyKey = replayKey ?? newIdempotencyKey()
     const startedAt = Date.now()
     const remainingBudget = (): number => CREATE_RUN_BUDGET_MS - (Date.now() - startedAt)
+    /**
+     * 本代是否已经拿到自己的 runId。
+     *
+     * 判它而不是 `runId.value`：`runId` 是共享状态，快速重发时新的一轮会先把它填上，
+     * 于是这一支读到的「有 runId」其实是别人的——探测就不会发，停止也失去落点。
+     */
+    let established = false
 
     try {
       let created: Awaited<ReturnType<LodestarClient['createRun']>>
@@ -560,6 +588,7 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
 
       // 拿到 runId 说明这一轮已经落地：键的使命结束，别让它跨轮继续生效。
       replayableSubmission = undefined
+      established = true
       runId.value = created.runId
       status.value = 'streaming'
       await client.subscribeEvents(created.runId, {
@@ -578,11 +607,13 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
       // 所以键要留住：用户重发同一句时服务端按 (actor, key) 把既有的 run 还回来，
       // 他才能看见并取消它。这是「不留下无人认领的 run」的最后一道兜底。
       if (myGeneration !== generation) {
-        // 中止且手上没有 runId：请求可能已经在服务端落地（run 与 POST 请求解耦）。
+        // 中止且本代没有自己的 runId：请求可能已经在服务端落地（run 与 POST 请求解耦）。
         // 查一次（唯一调用点）：命中就取消或记下它，没命中才把键留在槽位里等重发。
         // `replayableSubmission` 的语义是「可能已到达服务端的提交」——查清了就不再是「可能」。
-        if (runId.value === undefined) {
-          const found = await recoverAfterAbort(idempotencyKey)
+        // 判 `established` 而不是 `runId.value`：快速重发时新的一轮会先填上 `runId`，
+        // 拿它当判据会让这一支永远跳过探测，旧 run 就此无人认领。
+        if (!established) {
+          const found = await recoverAfterAbort(idempotencyKey, myStart)
           if (!found) replayableSubmission = { text, key: idempotencyKey }
         }
         return
@@ -591,15 +622,15 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
         finalize('stopped')
         return
       }
-      // 订阅期出错：请求已经落地（有 runId），断的是「读」这一侧，结论仍然只能问库。
-      // 只有「还没拿到 runId」时才可能连可读对象都没有，那一支保持原样。
-      if (runId.value !== undefined) {
+      // 订阅期出错：本代已经落地（有自己的 runId），断的是「读」这一侧，结论仍然只能问库。
+      // 判 `established` 而不是 `runId.value`：快速重发时后者可能已经是新的一轮的 id。
+      if (established) {
         markStreamLost(myGeneration, uiError(caught))
         return
       }
-      // 没拿到响应、也还没有 runId：请求可能已经到达服务端。留住这一轮的 {text, key}，
+      // 没拿到响应、本代也没有 runId：请求可能已经到达服务端。留住这一轮的 {text, key}，
       // 用户重发同一句时复用它，服务端按 (actor, key) 去重，把既有的那个 run 还回来。
-      if (withoutResponse(caught) && runId.value === undefined) replayableSubmission = { text, key: idempotencyKey }
+      if (withoutResponse(caught)) replayableSubmission = { text, key: idempotencyKey }
       finalize('failed', uiError(caught))
     }
   }

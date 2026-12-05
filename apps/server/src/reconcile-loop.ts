@@ -39,6 +39,15 @@ const DEFAULT_SCHEDULER: ReconcileScheduler = {
 const SKIP_ESCALATION_THRESHOLD = 3
 
 /**
+ * 升级还要求「已经卡了这么久」：次数是不够的判据。
+ *
+ * 周期配成 10ms 时，一次**健康但慢**的 100ms 轮次也会连续跳过 3 次、累计 30ms——
+ * 按次数升级就会在「什么都没卡住」的时候喊「需要人工介入」。告警一旦这样喊，
+ * 「没人知道」只是换成了「没人看」。所以再加一条绝对时间下限。
+ */
+const SKIP_ESCALATION_MIN_STALL_MS = 1_000
+
+/**
  * 把 `reconcile` 从「启动一次」变成周期性。
  *
  * 为什么在服务端做：客户端在「POST 已到达、响应没回来」时中止，本地连 runId 都没有，
@@ -86,8 +95,11 @@ export function startReconcileLoop(options: ReconcileLoopOptions): ReconcileLoop
         firstSkippedAt,
         // 真实值优先：`runningSince` 是本轮起跑时间；缺失时退化成「跳过次数 × 周期」。
         runningForMs: runningSince === undefined ? consecutiveSkips * intervalMs : Math.max(0, now.getTime() - Date.parse(runningSince)),
+        // 估算的「已卡时长」：周期 × 跳过次数。周期极短时它才是能反映时间的那一列。
+        stalledForMs: consecutiveSkips * intervalMs,
       }
-      if (consecutiveSkips >= SKIP_ESCALATION_THRESHOLD) {
+      // 次数与时长都要过线：10ms 周期下连跳 3 次只有 30ms，那不是「卡住」，是「正常在跑」。
+      if (consecutiveSkips >= SKIP_ESCALATION_THRESHOLD && details.stalledForMs >= SKIP_ESCALATION_MIN_STALL_MS) {
         logger.error(details, '周期对账连续跳过：上一轮已卡住多个周期，需要人工介入')
       } else {
         // 跳过也要留痕：否则「周期在跑，但一条都没收口」会被读成「没有孤儿」。

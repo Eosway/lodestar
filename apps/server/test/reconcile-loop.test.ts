@@ -173,7 +173,7 @@ describe('周期对账：不叠加、不另立语义、不拖住进程', () => {
           release = resolve
         })
       },
-      intervalMs: 10,
+      intervalMs: 400,
       logger: logger as unknown as ServerLogger,
       scheduler,
     })
@@ -195,7 +195,7 @@ describe('周期对账：不叠加、不另立语义、不拖住进程', () => {
     await flush()
     const escalated = logger.find('周期对账连续跳过：上一轮已卡住多个周期，需要人工介入')
     expect(escalated?.level).toBe('error')
-    expect(escalated?.fields).toMatchObject({ dimension: 'reconcile', intervalMs: 10, skipped: true, consecutiveSkips: 3 })
+    expect(escalated?.fields).toMatchObject({ dimension: 'reconcile', intervalMs: 400, skipped: true, consecutiveSkips: 3 })
     expect(escalated?.fields?.firstSkippedAt).toBeTypeOf('string')
     expect(escalated?.fields?.runningForMs).toBeGreaterThanOrEqual(0)
 
@@ -213,6 +213,37 @@ describe('周期对账：不叠加、不另立语义、不拖住进程', () => {
     expect(afterReset?.level).toBe('warn')
     expect(afterReset?.fields).toMatchObject({ consecutiveSkips: 1 })
 
+    loop.stop()
+  })
+
+  it('周期极短时连续跳过不升级：10ms × 3 次只有 30ms，那是「正常在跑」不是「卡住」', async () => {
+    const logger = new FakeLogger()
+    const scheduler = new FakeScheduler()
+    let release: ((value: ReconcileReport) => void) | undefined
+    const loop = startReconcileLoop({
+      reconcile: () =>
+        new Promise<ReconcileReport>((resolve) => {
+          release = resolve
+        }),
+      intervalMs: 10,
+      logger: logger as unknown as ServerLogger,
+      scheduler,
+    })
+
+    scheduler.fire()
+    await flush()
+    // 连跳 5 次，累计 50ms：次数早已过线，但时长离 1 秒还远。
+    for (let index = 0; index < 5; index += 1) {
+      scheduler.fire()
+      await flush()
+    }
+    expect(logger.entries.filter((entry) => entry.level === 'error')).toEqual([])
+    const last = logger.entries.filter((entry) => entry.message === '上一轮对账还没跑完，这一轮跳过').at(-1)
+    expect(last?.level).toBe('warn')
+    expect(last?.fields).toMatchObject({ consecutiveSkips: 5, stalledForMs: 50 })
+
+    release?.(report())
+    await flush()
     loop.stop()
   })
 

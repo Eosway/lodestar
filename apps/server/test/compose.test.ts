@@ -294,18 +294,18 @@ describe('compose：启动日志不再对密钥状态说谎（三态，只写分
     expect(confirmationLog(logger)?.fields?.secret).toBe('missing-or-invalid')
   })
 
-  it('密钥超长（注入 settings，绕过解析期）：日志报 too-long，且不带字节数', async () => {
+  it('密钥超长（注入 settings，绕过解析期）：日志只写分类，不写长度', async () => {
     const logger = new FakeLogger()
     const base = settingsFrom(env({ LODESTAR_WRITE_TOOLS: 'on' }))
     await compose({
-      settings: { ...base, confirmationSecret: 'x'.repeat(CONFIRMATION_SECRET_MAX_BYTES + 1), confirmationSecretState: 'too-long' },
+      settings: { ...base, confirmationSecret: 'x'.repeat(CONFIRMATION_SECRET_MAX_BYTES + 1), confirmationSecretState: 'configured' },
       capset: fakeCapset(),
       store: new MemoryRunStore(),
       logger: asLogger(logger),
     })
 
     const entry = confirmationLog(logger)
-    expect(entry?.fields?.secret).toBe('too-long')
+    expect(entry?.fields?.secret).toBe('configured')
     // 「只写分类」：长度也是密钥信息，不写。
     expect(JSON.stringify(entry)).not.toContain(String(CONFIRMATION_SECRET_MAX_BYTES + 1))
     expect(JSON.stringify(entry)).not.toContain('xxxx')
@@ -1010,6 +1010,17 @@ describe('compose：周期对账（孤儿 run 的真正口子在服务端）', (
 
     expect(run).toThrow(EnvError)
     expect(run).toThrow(/LODESTAR_RECONCILE_INTERVAL_MS/)
+  })
+
+  it('超过 Node 定时器上限的间隔死在解析期：不靠 Node 把它钳成 1ms', () => {
+    // `setInterval` 收到超过 2^31-1 的延迟会静默钳成 1ms（只在 stderr 一条 TimeoutOverflowWarning）：
+    // 运维想写「一小时」写成 `3600000000`，得到的是「每毫秒对账一次」。误用要在解析期被拒绝。
+    const tooLong = (): unknown => readSettings(env({ LODESTAR_RECONCILE_INTERVAL_MS: '2147483648' }))
+
+    expect(tooLong).toThrow(EnvError)
+    expect(tooLong).toThrow(/LODESTAR_RECONCILE_INTERVAL_MS/)
+    // 上限本身仍然可用：拒绝的是「超出」，不是「很大」。
+    expect(settingsFrom(env({ LODESTAR_RECONCILE_INTERVAL_MS: '2147483647' })).reconcileIntervalMs).toBe(2_147_483_647)
   })
 
   it('周期到点就把「创建阶段被中止」留下的孤儿 run 收口，日志写清收口几条', async () => {
