@@ -329,6 +329,43 @@ describe.each(implementations)('%s 的审计载荷契约', (_name, make) => {
   })
 })
 
+describe.each(implementations)('%s 的审计次序契约', (_name, make) => {
+  it('同一毫秒的两行按 id 定序，limit=1 逐页取出的条目本身一致', async () => {
+    const { store, close } = await make()
+    try {
+      await store.create({ ...base, status: 'Completed' })
+
+      // 故意先插 audit-b 再插 audit-a，两行 createdAt 完全相同：
+      // 只按 createdAt 排序时，内存实现的稳定排序会保持插入序（b 在前），
+      // sqlite 按 (created_at, id) 排（a 在前）——差的不只是边界，而是返回的条目本身。
+      for (const id of ['audit-b', 'audit-a']) {
+        await store.appendToolInvocation({
+          id,
+          runId: 'run-1',
+          stepIndex: 1,
+          tool: 'alarm.query',
+          argsHash: 'aaaa',
+          ok: true,
+          elapsedMs: 1,
+          createdAt: base.createdAt,
+        })
+      }
+
+      const first = await store.invocationsPage('run-1', { limit: 1 })
+      const second = await store.invocationsPage('run-1', { limit: 1, offset: 1 })
+
+      expect(first.items.map((item) => item.id)).toEqual(['audit-a'])
+      expect(second.items.map((item) => item.id)).toEqual(['audit-b'])
+      expect(first.total).toBe(2)
+      expect(second.total).toBe(2)
+      // 不分页的读法必须与分页拼出来的次序一致，否则「翻页」会重排。
+      expect((await store.toolInvocations('run-1')).map((item) => item.id)).toEqual(['audit-a', 'audit-b'])
+    } finally {
+      close()
+    }
+  })
+})
+
 describe.each(implementations)('%s 的确认记录契约', (_name, make) => {
   const record = (id: string, requestedAt: string) => ({
     id,

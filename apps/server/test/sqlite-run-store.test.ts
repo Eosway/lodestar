@@ -5,7 +5,7 @@ import { DatabaseSync } from 'node:sqlite'
 
 import { afterEach, describe, expect, it } from 'vitest'
 
-import { runWrite, SqliteRunStore, StoreBusyError, type SqliteRunStoreOptions } from '../src/store/index.js'
+import { runWrite, SqliteRunStore, StoreBusyError, type InvocationFilter, type SqliteRunStoreOptions } from '../src/store/index.js'
 
 const dirs: string[] = []
 
@@ -171,17 +171,43 @@ describe('SqliteRunStore', () => {
     })
   })
 
-  it('审计查询走 (run_id, created_at, id) 索引，不扫全表', async () => {
+  // 带过滤与不带过滤是两条不同的查询计划：只钉无过滤路径时，带 `tool`/`ok` 的过滤
+  // 一旦退回「先全取再排序」，`TEMP B-TREE` 会重新出现而用例照样全绿。
+  //
+  // 断言的对象是**实现真正发出去的那条 SQL**（从 `prepare` 上截获），不是用例里手抄的一份：
+  // 手抄的那份再怎么参数化，也不会因为实现改坏而变红。
+  const planCases: ReadonlyArray<readonly [string, InvocationFilter]> = [
+    ['无过滤', {}],
+    ['带 tool 与 ok 过滤', { tool: 'alarm.search', ok: false }],
+  ]
+  it.each(planCases)('审计查询走 (run_id, created_at, id) 索引，不扫全表（%s）', async (_label, filter) => {
     await withStore(async ({ store, path }) => {
       await store.create(run)
 
+      const captured: string[] = []
+      const proto = DatabaseSync.prototype as unknown as { prepare: (sql: string) => unknown }
+      const original = proto.prepare
+      proto.prepare = function (this: unknown, sql: string) {
+        if (sql.includes('FROM tool_invocations') && sql.includes('AS total')) captured.push(sql)
+        return original.call(this, sql)
+      }
+      try {
+        await store.invocationsPage('run-1', filter)
+      } finally {
+        proto.prepare = original
+      }
+
+      expect(captured).toHaveLength(1)
+      const sql = captured[0]!
+
+      // `invocationWhere` 的参数顺序：run_id，然后 tool、ok；子查询与本页各要一份。
+      const params: Array<string | number> = ['run-1']
+      if (filter.tool !== undefined) params.push(filter.tool)
+      if (filter.ok !== undefined) params.push(filter.ok ? 1 : 0)
+
       const probe = new DatabaseSync(path)
       try {
-        const plan = probe
-          .prepare(
-            'EXPLAIN QUERY PLAN SELECT *, (SELECT COUNT(*) FROM tool_invocations WHERE run_id = ?) AS total FROM tool_invocations WHERE run_id = ? ORDER BY created_at ASC, id ASC LIMIT ?'
-          )
-          .all('run-1', 'run-1', 10) as unknown as Array<{ detail: string }>
+        const plan = probe.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params, ...params) as unknown as Array<{ detail: string }>
         const detail = plan.map((row) => row.detail).join(' | ')
 
         expect(detail).toContain('idx_invocations_run_created')

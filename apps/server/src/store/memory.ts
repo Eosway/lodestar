@@ -192,9 +192,16 @@ export class MemoryRunStore implements RunStore {
   }
 
   #matching(runId: string, filter: Pick<InvocationFilter, 'tool' | 'ok'>): ToolInvocationRecord[] {
-    return (this.#invocations.get(runId) ?? [])
-      .filter((record) => (filter.tool === undefined || record.tool === filter.tool) && (filter.ok === undefined || record.ok === filter.ok))
-      .sort((left, right) => (left.createdAt < right.createdAt ? -1 : left.createdAt > right.createdAt ? 1 : 0))
+    return (
+      (this.#invocations.get(runId) ?? [])
+        .filter((record) => (filter.tool === undefined || record.tool === filter.tool) && (filter.ok === undefined || record.ok === filter.ok))
+        // `id` 是次级键，和 sqlite 的 `ORDER BY created_at ASC, id ASC` 对齐：同毫秒的两行
+        // 若只按 `createdAt` 比，`limit=1` 时两个实现返回的**条目本身**就会不同（不只是边界）。
+        .sort((left, right) => {
+          if (left.createdAt !== right.createdAt) return left.createdAt < right.createdAt ? -1 : 1
+          return left.id < right.id ? -1 : left.id > right.id ? 1 : 0
+        })
+    )
   }
 
   /**
