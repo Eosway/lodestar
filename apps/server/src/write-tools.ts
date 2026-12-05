@@ -2,7 +2,7 @@ import { ToolRegistry, type CompiledCapset, type RegisteredTool } from '@eosway/
 import { isWriteKind } from '@eosway/lodestar-spec'
 
 import type { WriteToolsMode } from './env.js'
-import type { CapabilitiesView } from './http.js'
+import type { CapabilitiesView } from './capabilities.js'
 
 /** 被开关扣下的工具。`reason` 与资产声明缺失（`capabilities.diagnostics`）刻意分开，两者不能混。 */
 export interface WithheldTool {

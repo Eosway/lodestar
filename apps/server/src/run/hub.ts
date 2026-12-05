@@ -1,0 +1,351 @@
+import { isTerminal, type ErrorCode, type TaskStatus } from '@eosway/lodestar-spec'
+import type { ConfirmationDecision } from '@eosway/lodestar-runtime'
+
+import { assertRunTransition } from '../run-state.js'
+import { StoreBusyError, type RunEventRecord, type RunRecord, type RunStore } from '../store/index.js'
+import type {
+  CancelOutcome,
+  ConfirmationRequestView,
+  ConfirmationSession,
+  DecideResult,
+  RunHubContext,
+  RunHubOptions,
+  RunOwner,
+  RunStartOptions,
+  RunState,
+  RunSubscription,
+  RunTask,
+} from './contracts.js'
+import { beginConfirmation as beginConfirmationIn, clearPending as clearPendingIn, decideConfirmation as decideConfirmationIn } from './confirmations.js'
+import { createEmit, readHistory as readHistoryIn, subscribe as subscribeIn } from './events.js'
+import { type ReconcileReport, reconcile as reconcileIn } from './reconcile.js'
+import { armTimeout, resumeTimeout as resumeTimeoutIn } from './wallclock.js'
+
+export type {
+  CancelOutcome,
+  ConfirmationRequestView,
+  ConfirmationSession,
+  DecideResult,
+  RunHubLogger,
+  RunHubOptions,
+  RunOwner,
+  RunStartOptions,
+  RunSubscription,
+  RunTask,
+} from './contracts.js'
+export type { ReconcileReport } from './reconcile.js'
+
+/** 内存订阅 + 持久化 run 记录。 */
+export class RunHub {
+  readonly #runs = new Map<string, RunState>()
+  readonly #store: RunStore
+  readonly #logger: RunHubContext['logger']
+  readonly #confirmations: RunHubContext['confirmations']
+  readonly #ctx: RunHubContext
+
+  constructor(options: RunHubOptions) {
+    this.#store = options.store
+    this.#logger = options.logger
+    this.#confirmations = options.confirmations
+
+    // 子模块拿的是同一份状态（`runs` 是同一个 Map）与三个转发回调，
+    // 这样私有实现不必为了跨模块调用而变成公开方法。
+    this.#ctx = {
+      store: this.#store,
+      logger: this.#logger,
+      confirmations: this.#confirmations,
+      runs: this.#runs,
+      transition: (runId, to, patch) => this.#transition(runId, to, patch),
+      resumeTimeout: (state) => resumeTimeoutIn(this.#ctx, state),
+      clearPending: (state, decision, reason) => this.#clearPending(state, decision, reason),
+    }
+  }
+
+  get store(): RunStore {
+    return this.#store
+  }
+
+  has(runId: string): boolean {
+    return this.#runs.has(runId)
+  }
+
+  /** 当前内存中的任务状态；run 不在本进程时返回 undefined。 */
+  status(runId: string): TaskStatus | undefined {
+    return this.#runs.get(runId)?.status
+  }
+
+  readHistory(runId: string, afterSeq = 0, limit?: number): readonly RunEventRecord[] | undefined {
+    return readHistoryIn(this.#runs, runId, afterSeq, limit)
+  }
+
+  async start(runId: string, input: string, owner: RunOwner, task: RunTask, options: RunStartOptions = {}): Promise<boolean> {
+    if (this.#runs.has(runId)) return false
+
+    await this.#store.create({
+      id: runId,
+      taskId: runId,
+      ownerId: owner.id,
+      ownerName: owner.name,
+      status: 'Created',
+      input,
+      createdAt: new Date().toISOString(),
+      idempotencyKey: options.idempotencyKey,
+    })
+
+    const state: RunState = {
+      id: runId,
+      owner,
+      controller: new AbortController(),
+      status: 'Created',
+      events: [],
+      listeners: new Set(),
+      endListeners: new Set(),
+      pending: new Map(),
+      eventWrites: Promise.resolve(),
+      finished: Promise.resolve(),
+      done: false,
+      budgetMs: options.timeoutMs !== undefined && options.timeoutMs > 0 ? options.timeoutMs : undefined,
+    }
+
+    this.#runs.set(runId, state)
+
+    state.finished = this.#run(state, input, task)
+    void state.finished.catch(() => {})
+    return true
+  }
+
+  async subscribe(runId: string, viewerId: string, afterSeq = 0): Promise<RunSubscription | undefined> {
+    return subscribeIn(this.#ctx, runId, viewerId, afterSeq)
+  }
+
+  async reconcile(): Promise<ReconcileReport> {
+    return reconcileIn(this.#ctx)
+  }
+
+  async beginConfirmation(request: ConfirmationRequestView & { readonly expiresAt?: string }): Promise<ConfirmationSession | undefined> {
+    return beginConfirmationIn(this.#ctx, request)
+  }
+
+  async decideConfirmation(
+    runId: string,
+    confirmationId: string,
+    decision: 'confirm' | 'comment' | 'cancel',
+    viewerId: string,
+    comment?: string
+  ): Promise<DecideResult> {
+    return decideConfirmationIn(this.#ctx, {
+      runId,
+      confirmationId,
+      decision,
+      viewerId,
+      comment,
+      cancelRun: (id, owner) => this.cancel(id, owner),
+    })
+  }
+
+  /** 等待活跃 run 结束；超时后交由调用方决定是否强制退出。 */
+  async shutdown(timeoutMs = 5000): Promise<void> {
+    const active = [...this.#runs.values()].map((state) => state.finished)
+    if (active.length === 0) return
+    await Promise.race([Promise.allSettled(active).then(() => undefined), new Promise<void>((resolve) => setTimeout(resolve, timeoutMs))])
+  }
+
+  /**
+   * 状态迁移。写前那次读只用于程序性校验（存在性、状态机合法性），
+   * 条件 UPDATE 本身不依赖读的结果，所以**读失败不等于写失败**：
+   * 读失败降级成一条提示日志，继续做写入，让写入自己的失败成为判据。
+   * （与 review/5 的 A2r 同源：把读失败当成写失败，会把成功的 run 判成 Failed。）
+   */
+  async #transition(runId: string, to: TaskStatus, patch: Parameters<RunStore['updateStatus']>[2] = {}): Promise<void> {
+    let current: RunRecord | undefined
+    let readFailed = false
+    try {
+      current = await this.#store.get(runId)
+    } catch (error) {
+      readFailed = true
+      this.#logger?.warn({ err: error, runId, to, failure: 'readError' }, '状态迁移前读取失败，按条件更新继续：读失败不代表状态没写进去')
+    }
+
+    if (!readFailed) {
+      if (current === undefined) throw new Error(`run 不存在：${runId}`)
+      assertRunTransition(current.status, to)
+    }
+
+    await this.#store.updateStatus(runId, to, patch)
+
+    const state = this.#runs.get(runId)
+    if (state !== undefined) state.status = to
+  }
+
+  /** 失败终态优先采用最后一次工具调用的错误码，取不到再退回 INTERNAL。 */
+  async #failureCode(runId: string): Promise<ErrorCode> {
+    try {
+      const invocations = await this.#store.toolInvocations(runId)
+      for (let index = invocations.length - 1; index >= 0; index -= 1) {
+        const invocation = invocations[index]
+        if (!invocation.ok && invocation.code) return invocation.code
+      }
+    } catch {
+      // 读不到调用记录时退回 INTERNAL
+    }
+    return 'INTERNAL'
+  }
+
+  /** 请求取消；只对仍在执行且尚未发出终态的 run 生效。 */
+  async cancel(runId: string, viewerId: string): Promise<CancelOutcome> {
+    const run = await this.#store.get(runId)
+    if (!run || run.ownerId !== viewerId) return 'not_found'
+
+    const state = this.#runs.get(runId)
+    // 收口已开始或 run.end 已发出时，取消不得再改写终态。
+    if (!state || state.done || state.finalizing !== undefined || state.runEndStatus !== undefined || isTerminal(run.status)) return 'finished'
+
+    if (state.stopReason === undefined) {
+      state.stopReason = 'cancelled'
+      state.controller.abort('cancelled')
+    }
+    // 正在等人确认的那次调用必须在这里结掉：abort 不会自动让 gate 的 Promise 落地，
+    // 不结它，任务就永远停在那次 `await` 上，收口也永远等不到。
+    await this.#clearPending(state, { kind: 'cancelled' }, 'cancelled')
+    return 'accepted'
+  }
+
+  /** 结掉等待中的确认：转发给 `confirmations.ts`，同时给墙钟定时器一个入口。 */
+  async #clearPending(state: RunState, decision: ConfirmationDecision, reason: 'cancelled' | 'expired'): Promise<void> {
+    return clearPendingIn(this.#ctx, state, decision, reason)
+  }
+
+  async #run(state: RunState, input: string, task: RunTask): Promise<void> {
+    let failed = false
+
+    const emit = createEmit({
+      store: this.#store,
+      state,
+      onFailed: () => {
+        failed = true
+      },
+    })
+
+    state.emit = emit
+
+    // 墙钟从预算起算；等待人工确认时会被 `#pauseTimeout` 扣到剩余值，恢复时接着用。
+    armTimeout(this.#ctx, state)
+
+    try {
+      await this.#transition(state.id, 'Planning')
+      await this.#transition(state.id, 'Running', { startedAt: new Date().toISOString() })
+      await task(input, emit, state.controller.signal)
+    } catch (error) {
+      failed = true
+      emit({
+        v: 1,
+        runId: state.id,
+        type: 'error',
+        at: new Date().toISOString(),
+        payload: { code: 'INTERNAL', message: error instanceof Error ? error.message : String(error), retryable: false },
+      })
+      emit({ v: 1, runId: state.id, type: 'run.end', at: new Date().toISOString(), payload: { status: 'failed' } })
+    } finally {
+      if (state.timer !== undefined) clearTimeout(state.timer)
+      state.timer = undefined
+      state.deadline = undefined
+
+      try {
+        await state.eventWrites
+        if (state.writeError) failed = true
+        await this.#settle(state, failed)
+      } finally {
+        state.done = true
+        for (const listener of [...state.endListeners]) {
+          try {
+            listener()
+          } catch {
+            // 单个连接异常不能阻断其他订阅者。
+          }
+        }
+        state.listeners.clear()
+        state.endListeners.clear()
+        this.#runs.delete(state.id)
+      }
+    }
+  }
+
+  /**
+   * 终态只写一次；判断依据是已发出的 run.end（即时视图）与取消标记，
+   * 写不进库时以库为准：兜底写 Failed 并留痕，绝不让 run 停在 Verifying。
+   */
+  async #settle(state: RunState, failed: boolean): Promise<void> {
+    if (state.finalizing === undefined) state.finalizing = this.#finalizeRun(state, failed)
+
+    try {
+      await state.finalizing
+    } catch (error) {
+      await this.#recoverTerminalWrite(state, error)
+    }
+  }
+
+  async #finalizeRun(state: RunState, failed: boolean): Promise<void> {
+    const endedAt = new Date().toISOString()
+    const end = state.runEndStatus
+
+    // 事件没写进库时不能宣称 Completed：库是权威终态，落 Failed 才留下证据。
+    if (state.writeError !== undefined) {
+      await this.#finish(state, 'Failed', { endedAt, errorCode: 'INTERNAL' })
+      return
+    }
+    if (end === 'cancelled' || (end === undefined && state.stopReason === 'cancelled')) {
+      await this.#finish(state, 'Cancelled', { endedAt })
+      return
+    }
+    if (state.stopReason === 'timeout') {
+      await this.#finish(state, 'Failed', { endedAt, errorCode: 'TIMEOUT' })
+      return
+    }
+    if (end === 'failed' || failed) {
+      await this.#finish(state, 'Failed', { endedAt, errorCode: await this.#failureCode(state.id) })
+      return
+    }
+
+    // 先登记待写目标：即使下面的 Verifying 迁移就失败，上报的目标也是 Completed，而不是兜底值。
+    state.terminalTarget = 'Completed'
+    await this.#transition(state.id, 'Verifying')
+    await this.#finish(state, 'Completed', { endedAt })
+  }
+
+  /**
+   * 落终态；返回 false 说明库里已有终态（别的写入者先落），此时以库为准。
+   *
+   * 写成功后不再回读：库里已经有这次写入的终态，多余的读只会引入一种新的失败模式
+   * （「读回失败」被上报告成「写入失败」），与 decision 24 的可判别性承诺相冲突。
+   */
+  async #finish(state: RunState, status: TaskStatus, patch: { endedAt: string; errorCode?: ErrorCode }): Promise<void> {
+    state.terminalTarget = status
+    if (await this.#store.finalize(state.id, status, patch)) state.status = status
+  }
+
+  /**
+   * 终态写失败的兜底：先留痕，再写一次 Failed/INTERNAL。
+   *
+   * 只在这里说明「终态没写进去」——调用点只有写入抛错这一条路，读失败已在
+   * `#transition` 里降级掉，不会再被误报成写入失败。日志里 `failure: 'writeError'`
+   * 与读失败的 `failure: 'readError'` 成对，方便按字段筛。
+   *
+   * 兜底也可能失败（锁还在），此时库里仍停在非终态，由重启后的 reconcile 收敛。
+   */
+  async #recoverTerminalWrite(state: RunState, error: unknown): Promise<void> {
+    const target = state.terminalTarget ?? 'Failed'
+    const busy = error instanceof StoreBusyError
+    this.#logger?.error(
+      { err: error, runId: state.id, target, failure: 'writeError', errorType: busy ? 'STORE_BUSY' : 'OTHER' },
+      '终态写入失败，以 Failed/INTERNAL 兜底'
+    )
+
+    try {
+      if (await this.#store.finalize(state.id, 'Failed', { endedAt: new Date().toISOString(), errorCode: 'INTERNAL' })) state.status = 'Failed'
+    } catch (fallbackError) {
+      // 兜底也失败时不再写内存视图：库里没有终态，内存里写个 Failed 只会骗过读它的人，
+      // 真正的收敛交给重启后的 reconcile。
+      this.#logger?.error({ err: fallbackError, runId: state.id, target: 'Failed' }, '兜底终态写入仍失败')
+    }
+  }
+}

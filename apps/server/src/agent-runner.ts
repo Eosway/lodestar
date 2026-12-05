@@ -4,9 +4,9 @@ import type { AuditSink, ConfirmationDecision, ConfirmationGate, RuntimeContext,
 import type { SseEnvelope, TaskStatus, ConfirmationRequiredPayload } from '@eosway/lodestar-spec'
 import { EventTranslator, createAgent } from '@eosway/lodestar-runtime'
 
-import type { ConfirmationRequestView, ConfirmationSession } from './run-hub.js'
+import type { ConfirmationRequestView, ConfirmationSession } from './run/index.js'
 import type { RequestIdentity } from './identity.js'
-import type { RunHubLogger, RunTask } from './run-hub.js'
+import type { RunHubLogger, RunTask } from './run/index.js'
 
 /** 谁在等、等到什么时候——由 RunHub 记账；runner 只负责把材料递过去、把事件发出去。 */
 export interface ConfirmationSessions {

@@ -1,5 +1,5 @@
 import type { ServerLogger } from './logging.js'
-import type { ReconcileReport } from './run-hub.js'
+import type { ReconcileReport } from './run/index.js'
 
 /** 定时器的最上位：只剩两个入口，测试可以整组替换成假实现。 */
 export interface ReconcileScheduler {

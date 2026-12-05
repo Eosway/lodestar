@@ -1,0 +1,171 @@
+import type { RiskLevel, SseEnvelope, TaskStatus } from '@eosway/lodestar-spec'
+import type { ConfirmationBinding, ConfirmationDecision } from '@eosway/lodestar-runtime'
+
+import type { ConfirmationRecord, RunEventRecord, RunRecord, RunStore } from '../store/index.js'
+import type { RunHubLogger } from '../logging.js'
+
+export type RunTask = (input: string, emit: (envelope: SseEnvelope) => void, signal: AbortSignal) => Promise<void>
+
+export interface RunStartOptions {
+  /** 墙钟上限；缺省或非正数表示不限制。 */
+  readonly timeoutMs?: number
+  /** 提交层幂等键；同 owner 下唯一。 */
+  readonly idempotencyKey?: string
+}
+
+export type CancelOutcome = 'accepted' | 'not_found' | 'finished'
+
+/** run.end 载荷里的终态；它只是即时视图，库里的 runs.status 才是权威终态。 */
+export type RunEndStatus = 'completed' | 'failed' | 'cancelled'
+
+export interface RunOwner {
+  readonly id: string
+  readonly name?: string
+}
+
+/** 事件的草稿：`seq` 由 `#run` 里的 emit 唯一分配，调用方不该也知道怎么编号。 */
+export type RunEventDraft = Omit<SseEnvelope, 'seq'>
+
+export interface RunState {
+  readonly id: string
+  readonly owner: RunOwner
+  readonly events: SseEnvelope[]
+  readonly listeners: Set<(event: SseEnvelope) => void>
+  readonly endListeners: Set<() => void>
+  readonly controller: AbortController
+  /** 仍在等人确认的调用；run 结束或被取消时必须把它们全部结掉，否则那次调用永远等下去。 */
+  readonly pending: Map<string, PendingConfirmation>
+  status: TaskStatus
+  stopReason?: 'cancelled' | 'timeout'
+  /** 已发出的 run.end 终态（即时视图）；取消不得改写它。 */
+  runEndStatus?: RunEndStatus
+  /** 收口只执行一次。 */
+  finalizing?: Promise<void>
+  /** 本次收口要写的目标终态，供写入失败时定位与兜底。 */
+  terminalTarget?: TaskStatus
+  eventWrites: Promise<void>
+  writeError?: unknown
+  /**
+   * 墙钟剩余预算（毫秒）；`undefined` 表示不限时。
+   *
+   * 等待人工确认期间暂停并扣减：人看卡片的时间不该算进 run 的执行预算，
+   * 否则闸门会在用户还没看完时就把这次调用判成超时。
+   */
+  budgetMs?: number
+  /** 本段墙钟的截止时刻；暂停后清空。 */
+  deadline?: number
+  /** 当前墙钟定时器；暂停后清空。 */
+  timer?: ReturnType<typeof setTimeout>
+  /** `#run` 里那唯一的 emit 闭包：让类方法（如 `#expirePending`）也能发事件，而不是另开一条通道。 */
+  emit?: (draft: RunEventDraft) => void
+  finished: Promise<void>
+  done: boolean
+}
+
+export interface RunSubscription {
+  readonly replay: readonly SseEnvelope[]
+  readonly done: boolean
+  attach(onEvent: (event: SseEnvelope) => void, onEnd: () => void): void
+  unsubscribe(): void
+}
+
+export interface PendingConfirmation {
+  readonly id: string
+  readonly runId: string
+  readonly stepIndex: number
+  readonly tool: string
+  readonly argsHash: string
+  readonly actorId: string
+  readonly riskLevel: string
+  readonly expiresAt: string
+  readonly ttlMinutes: number
+  readonly settle: (decision: ConfirmationDecision) => void
+  timer?: ReturnType<typeof setTimeout>
+}
+
+/**
+ * 日志能力本身定义在 `logging.ts`（基础设施侧）；这里只做转出，方便模块内一次 import 拿到。
+ */
+export type { RunHubLogger }
+
+/**
+ * 确认会话需要的两件外部能力。
+ *
+ * 铸牌与脱敏都不属于 Hub 的职责：Hub 只管「谁在等、等到什么时候、结果写哪儿」，
+ * 令牌格式留在 runtime（`signConfirmation`）、脱敏留在 `redact()`。这样 Hub 的单测
+ * 不需要密钥，也不会因为验签规则变化而连带改测试。
+ */
+export interface ConfirmationWiring {
+  /** 等多久算超时；缺省 120 秒。调用方给的 `expiresAt` 优先。 */
+  readonly ttlMs?: number
+  /** 铸牌；`ttlMinutes` 是令牌 `exp` 的口径（分钟），与验签侧一致。 */
+  readonly mint: (binding: ConfirmationBinding, ttlMinutes: number) => string
+  /** 入参脱敏。**必填**：没有脱敏器就不该进入等待——rgs_redacted 与事件载荷共用它的结果。 */
+  readonly redactArgs: (args: Record<string, unknown>) => unknown
+  /** 给人看的一句话；收到的入参**已脱敏**。返回 `undefined` 时退回「工具名 + 参数键名」。 */
+  readonly summarize?: (input: ConfirmationRequestView & { readonly argsRedacted: unknown }) => string | undefined
+}
+
+export interface RunHubOptions {
+  readonly store: RunStore
+  /** 终态写入失败等异常的上报出口；缺省不记录。 */
+  readonly logger?: RunHubLogger
+  /** 会话内确认的装配；缺省时没人接 gate，`confirmation.required` 也就发不出去。 */
+  readonly confirmations?: ConfirmationWiring
+}
+
+/** `beginConfirmation` 收下的材料：与 runtime 的 `ConfirmationRequest` 同源。 */
+export interface ConfirmationRequestView {
+  readonly runId: string
+  readonly stepIndex: number
+  readonly tool: string
+  readonly riskLevel: RiskLevel
+  readonly args: Record<string, unknown>
+  readonly argsHash: string
+  readonly actorId: string
+}
+
+/** 已经开始等待的那次确认：事件里要用的字段与 `wait` 一起交回给调用方。 */
+export interface ConfirmationSession {
+  readonly confirmationId: string
+  readonly stepIndex: number
+  readonly tool: string
+  readonly riskLevel: RiskLevel
+  readonly argsRedacted: unknown
+  readonly summary: string
+  readonly expiresAt: string
+  readonly wait: Promise<ConfirmationDecision>
+}
+
+/**
+ * 裁决结果。`already_decided` 同时覆盖「已确认/已退回/已取消」与「已过期」——
+ * 对外不区分「你的 run 不存在」与「这条确认不是你的」（也不区分确认是否属于别的 run），
+ * 以免泄露别人有这条记录。
+ */
+export type DecideOutcome = 'accepted' | 'confirmation_not_found' | 'already_decided' | 'unavailable'
+
+export interface DecideResult {
+  readonly outcome: DecideOutcome
+  /** 已经裁决过时带回当时的结论，端点据此告诉用户「已确认/已过期」，而不是含糊的 409。 */
+  readonly decision?: ConfirmationRecord['decision']
+  readonly expiresAt?: string
+}
+
+/**
+ * 拆分后各子模块拿到的句柄：它们不是类的私有字段，而是 Hub 构造时交出的同一份可变状态
+ * （`runs` 是同一个 Map）加三个转发回调。这样子模块能互相调用，类里不必把私有实现变成公开方法。
+ */
+export interface RunHubContext {
+  readonly store: RunStore
+  readonly logger: RunHubLogger | undefined
+  readonly confirmations: ConfirmationWiring | undefined
+  readonly runs: Map<string, RunState>
+  /** 状态迁移。 */
+  transition(runId: string, to: TaskStatus, patch?: Parameters<RunStore['updateStatus']>[2]): Promise<void>
+  /** 墙钟恢复。 */
+  resumeTimeout(state: RunState): void
+  /** 结掉该 run 正在等的确认。 */
+  clearPending(state: RunState, decision: ConfirmationDecision, reason: 'cancelled' | 'expired'): Promise<void>
+}
+
+export type { RunEventRecord, RunRecord }

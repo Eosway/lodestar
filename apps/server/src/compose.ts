@@ -33,13 +33,14 @@ import {
   type EnvSource,
   type WriteToolsMode,
 } from './env.js'
-import { createHttpServer, type CapabilitiesView } from './http.js'
+import type { CapabilitiesView } from './capabilities.js'
+import { createHttpServer } from './http.js'
 import { createDevIdentityResolver, createHeaderIdentityResolver, type IdentityResolver, type RequestIdentity } from './identity.js'
 import { DatabaseLockedError } from './db-lock.js'
 import { createLogger, DEFAULT_LOG_LEVEL, logLevelErrorMessage, parseLogLevel, type ServerLogger } from './logging.js'
 import { createModelService, type ModelConfig } from './model.js'
 import { parseScopePolicy, scopeLog, type ScopePolicy } from './scope-policy.js'
-import { RunHub, type ConfirmationWiring, type RunTask } from './run-hub.js'
+import { RunHub, type ConfirmationWiring, type RunTask } from './run/index.js'
 import { startReconcileLoop, type ReconcileLoop, type ReconcileScheduler } from './reconcile-loop.js'
 import { loadSchemas } from './schemas.js'
 import { RunStoreAuditSink } from './store-audit.js'

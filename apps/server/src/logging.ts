@@ -3,7 +3,17 @@ import type { Writable } from 'node:stream'
 import type { FastifyBaseLogger } from 'fastify'
 import { pino } from 'pino'
 
-import type { RunHubLogger } from './run-hub.js'
+/**
+ * 领域需要的日志能力只依赖 `error(context, message)` / `warn(context, message)` 形状
+ * （pino 的 logger 直接满足），便于单测注入。
+ *
+ * 定义放在基础设施侧而不是领域侧：领域可以向日志要求「一个能 error/warn 的东西」，
+ * 反过来让 logging 认识 RunHub 就是把依赖方向接反了。
+ */
+export interface RunHubLogger {
+  error(context: Record<string, unknown>, message: string): void
+  warn(context: Record<string, unknown>, message: string): void
+}
 
 /** 装配需要的日志能力：pino 的实例天然满足；测试塞一个实现同接口的假对象即可。 */
 export type ServerLogger = FastifyBaseLogger & RunHubLogger

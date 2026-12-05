@@ -1,0 +1,156 @@
+import { isTerminal } from '@eosway/lodestar-spec'
+import type { SseEnvelope } from '@eosway/lodestar-spec'
+
+import type { RunEventRecord, RunStore } from '../store/index.js'
+import type { RunEventDraft, RunHubContext, RunState, RunSubscription } from './contracts.js'
+
+/** 序列化：库里的事件记录 → SSE 帧。 */
+export function toEnvelope(record: RunEventRecord): SseEnvelope {
+  return {
+    v: 1,
+    seq: record.seq,
+    runId: record.runId,
+    type: record.type,
+    at: record.at,
+    payload: record.payload,
+  }
+}
+
+/**
+ * `toEnvelope` 的逆：把内存缓冲里的 SSE 帧压回持久化记录形状。
+ *
+ * 逐字段显式搬运、不用对象展开，避免 `v` 混进历史端点；历史与 SSE 两条路径
+ * 因此拿到同一种记录形状（`RunEventRecord` 由 `SseEnvelope` 派生）。
+ */
+export function toRecord(envelope: SseEnvelope): RunEventRecord {
+  return {
+    runId: envelope.runId,
+    seq: envelope.seq,
+    type: envelope.type,
+    at: envelope.at,
+    payload: envelope.payload,
+  }
+}
+
+/**
+ * 把一帧排队落库：保持 `eventWrites` 串行，写失败只记进 `state.writeError`。
+ *
+ * 与 `state.events.push` 分开放：那一处 push 与 `seq` 分配必须留在同一个函数里，
+ * 否则「序号唯一分配」就散了（`run_events` 主键是 `(run_id, seq)`）。
+ */
+export function queueEventWrite(store: RunStore, state: RunState, envelope: SseEnvelope): void {
+  state.eventWrites = state.eventWrites.then(async () => {
+    try {
+      await store.appendEvent({
+        runId: envelope.runId,
+        seq: envelope.seq,
+        type: envelope.type,
+        at: envelope.at,
+        payload: envelope.payload,
+      })
+    } catch (error) {
+      state.writeError = error
+    }
+  })
+}
+
+/** 广播给当前订阅者；单个连接异常只把自己摘掉，不阻断其他人。 */
+export function broadcast(state: RunState, envelope: SseEnvelope): void {
+  for (const listener of [...state.listeners]) {
+    try {
+      listener(envelope)
+    } catch {
+      state.listeners.delete(listener)
+    }
+  }
+}
+
+/**
+ * 读本进程内存里的历史事件；返回 `undefined` 表示该 run 不在本进程，调用方应读库。
+ *
+ * 「读内存还是读库」这个判据**只**在这里，调用方不要自己查 `has()`：
+ * 内存缓冲是库的超集（`emit` 先入缓冲再排队落库），且 run 从 `#runs` 消失发生在
+ * `eventWrites` 与终态写入之后，所以读内存既不会漏事件，也不会与库交接出空隙。
+ *
+ * 多实例部署时别的进程的活跃 run 会走读库那条路，此时存在落库滞后；第一阶段单实例。
+ */
+export function readHistory(runs: ReadonlyMap<string, RunState>, runId: string, afterSeq = 0, limit?: number): readonly RunEventRecord[] | undefined {
+  const state = runs.get(runId)
+  if (state === undefined) return undefined
+
+  const items = state.events
+    .filter((event) => event.seq > afterSeq)
+    .sort((left, right) => left.seq - right.seq)
+    .map(toRecord)
+
+  return limit === undefined ? items : items.slice(0, Math.max(0, limit))
+}
+
+/** 订阅一个 run：内存里在飞的先回放再挂监听，已结束或不在本进程的直接读库回放。 */
+export async function subscribe(ctx: RunHubContext, runId: string, viewerId: string, afterSeq = 0): Promise<RunSubscription | undefined> {
+  const run = await ctx.store.get(runId)
+  if (!run || run.ownerId !== viewerId) return undefined
+
+  const state = ctx.runs.get(runId)
+  const replay = state ? state.events.filter((event) => event.seq > afterSeq) : (await ctx.store.events(runId, afterSeq)).map(toEnvelope)
+
+  if (!state || state.done || isTerminal(run.status)) {
+    return { replay, done: true, attach: () => {}, unsubscribe: () => {} }
+  }
+
+  let attached = false
+  let onEventRef: ((event: SseEnvelope) => void) | undefined
+  let onEndRef: (() => void) | undefined
+
+  return {
+    replay,
+    done: false,
+    attach(onEvent, onEnd) {
+      if (attached) return
+      attached = true
+      onEventRef = onEvent
+      onEndRef = onEnd
+      state.listeners.add(onEvent)
+      state.endListeners.add(onEnd)
+
+      const lastSeq = replay.at(-1)?.seq ?? afterSeq
+      for (const event of state.events) {
+        if (event.seq > lastSeq) onEvent(event)
+      }
+      if (state.done) onEnd()
+    },
+    unsubscribe() {
+      if (onEventRef) state.listeners.delete(onEventRef)
+      if (onEndRef) state.endListeners.delete(onEndRef)
+    },
+  }
+}
+
+/**
+ * `#run` 里那唯一的 emit 闭包。
+ *
+ * **不变式**：`seq` 在这里分配，`state.events.push` 紧跟其后，全文只有这一处 push。
+ * 任务侧（`EventTranslator`）也有一份自己的计数，两处各发会撞，而 `run_events` 的主键
+ * 是 `(run_id, seq)`——撞号会让 `appendEvent` 抛约束错，整条 run 被当成「事件落库失败」
+ * 收成 Failed。调用方因此只交草稿，不带 seq。
+ *
+ * `onFailed` 是把 `#run` 的局部标记（`failed`）交回来的唯一通道：`run.end{failed}` 到达时
+ * 要让它知道「这次运行失败了」，而那是个闭包内局部变量，不能随函数搬走。
+ */
+export function createEmit(deps: { store: RunStore; state: RunState; onFailed: () => void }): (draft: RunEventDraft) => void {
+  const { store, state, onFailed } = deps
+
+  return (draft: RunEventDraft): void => {
+    const envelope: SseEnvelope = { ...draft, seq: state.events.length + 1 }
+    state.events.push(envelope)
+    queueEventWrite(store, state, envelope)
+
+    if (envelope.type === 'run.end') {
+      const status = (envelope.payload as { status?: unknown } | undefined)?.status
+      if (status === 'completed' || status === 'failed' || status === 'cancelled') state.runEndStatus ??= status
+      if (status === 'failed') onFailed()
+    }
+
+    broadcast(state, envelope)
+  }
+}
