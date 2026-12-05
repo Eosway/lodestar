@@ -11,6 +11,10 @@ import type { RegisteredTool, ToolRegistry } from './registry.js'
 import type { Transport, TransportRequest, TransportResponse } from './transport.js'
 
 export interface RuntimeTask {
+  /**
+   * 必须在一个 run 内唯一：循环侧合成的幂等键是 `run:<id>:<n>`，撞 id 就会撞键。
+   * 服务端传的是 runId，别改成会话级或用户级 id。
+   */
   readonly id: string
   readonly status: TaskStatus
   readonly granularity: Granularity

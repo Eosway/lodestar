@@ -188,6 +188,28 @@ describe('toAgentTool 合成幂等键', () => {
     expect(second.calls[0].headers?.['idempotency-key']).toBe('run:task-b:1')
   })
 
+  it('读类不带键：读请求不该凭空多一个出站头', async () => {
+    const calls: TransportRequest[] = []
+    const ctx: RuntimeContext = {
+      registry: new ToolRegistry().register({ manifest: queryManifest, binding: queryBinding }),
+      transport: {
+        async request(request) {
+          calls.push(request)
+          return { status: 200, data: { code: 0 } }
+        },
+      },
+      audit: new MemoryAuditSink(),
+      actor: { id: 'u1', permissions: ['alarm:read'] },
+      task: { id: 'task-9', status: 'Running', granularity: 'C1' },
+    }
+
+    await toAgentTool(ctx.registry.get('alarm.query')!, ctx).execute('call-1', {})
+
+    expect(calls).toHaveLength(1)
+    // 合成键只为写类存在；读请求带上它等于凭空多一个出站头，还会占掉一个序号。
+    expect(calls[0]?.headers?.['idempotency-key']).toBeUndefined()
+  })
+
   it('直接调 runTool 不给键仍被拒：契约没放宽，只是循环自己满足了它', async () => {
     const { ctx, calls } = buildWriteContext()
 
