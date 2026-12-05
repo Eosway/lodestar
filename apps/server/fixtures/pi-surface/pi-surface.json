@@ -1,11 +1,11 @@
 {
   "version": 1,
-  "updatedAt": "2026-11-30",
+  "updatedAt": "2026-12-06",
   "owner": "@eosway/lodestar-server",
   "purpose": "登记服务外壳对 @earendil-works/pi-* 的使用。引擎侧台账见 @eosway/lodestar-runtime。",
   "packages": {
     "@earendil-works/pi-agent-core": {
-      "version": "1.7.0",
+      "version": "1.8.0",
       "role": "仅类型：StreamFn",
       "knownRuntimeExports": [
         "Agent",
@@ -20,7 +20,7 @@
       ]
     },
     "@earendil-works/pi-ai": {
-      "version": "1.7.0",
+      "version": "1.8.0",
       "role": "模型实现：provider、Model 构造",
       "knownRuntimeExports": [
         "AI_TELEMETRY_SCHEMA",

@@ -32,8 +32,8 @@ pnpm --filter @eosway/lodestar-runtime run test:contract
 
 | 包                              | 版本  | 角色               | 写法     |
 | ------------------------------- | ----- | ------------------ | -------- |
-| `@earendil-works/pi-agent-core` | 1.7.0 | 多轮循环与工具调用 | 精确版本 |
-| `@earendil-works/pi-ai`         | 1.7.0 | 模型接入与流式输出 | 精确版本 |
+| `@earendil-works/pi-agent-core` | 1.8.0 | 多轮循环与工具调用 | 精确版本 |
+| `@earendil-works/pi-ai`         | 1.8.0 | 模型接入与流式输出 | 精确版本 |
 
 两个包都标注为实验性、迭代快，因此不使用 `^`。
 

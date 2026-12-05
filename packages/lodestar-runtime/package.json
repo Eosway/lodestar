@@ -36,8 +36,8 @@
     "test:contract": "vitest run --project contract"
   },
   "dependencies": {
-    "@earendil-works/pi-agent-core": "1.7.0",
-    "@earendil-works/pi-ai": "1.7.0",
+    "@earendil-works/pi-agent-core": "1.8.0",
+    "@earendil-works/pi-ai": "1.8.0",
     "@eosway/lodestar-core": "workspace:*",
     "@eosway/lodestar-capset": "workspace:*",
     "@eosway/lodestar-spec": "workspace:*",
