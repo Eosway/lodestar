@@ -207,6 +207,32 @@ export function createHttpServer(options: HttpOptions): FastifyInstance {
     return { items }
   })
 
+  /**
+   * 按提交键找回 runId：只读，只回答「我说过这句话吗」。
+   *
+   * 存在的**唯一**原因是「响应丢失时的停止」：`createRun` 被 abort 时响应不可达，客户端丢了 runId，
+   * 而服务端的 run 在 202 发出之前就已经开始跑了（`hub.start` 与请求生命周期解耦）。
+   * 没有这个查询，用户按下的停止就没有落点。
+   *
+   * 刻意不做成通用发现接口：按 actor 限定（知道 key 也探不到别人的 run，一律当未命中），
+   * 不写状态、不写事件、不留审计行。
+   */
+  app.get('/runs/by-idempotency-key/:key', async (request, reply) => {
+    const identity = requireIdentity(options, request.raw, reply)
+    if (!identity) return
+
+    const key = readIdempotencyKey((request.params as { key?: string }).key)
+    if (key === undefined || key === null) {
+      return reply.code(400).send({ error: 'invalid_idempotency_key', message: 'idempotency-key 必须是不超过 200 字符的字符串' })
+    }
+
+    const found = await options.hub.store.findByIdempotencyKey(identity.actor.id, key)
+    // 存储层已按 owner 过滤；这里再判一次，是让「不能探别人的 run」成为端点自身的不变式。
+    if (found === undefined || found.ownerId !== identity.actor.id) return reply.code(404).send({ error: 'run_not_found' })
+
+    return { runId: found.id, status: found.status }
+  })
+
   app.get('/runs/:runId', async (request, reply) => {
     const identity = requireIdentity(options, request.raw, reply)
     if (!identity) return

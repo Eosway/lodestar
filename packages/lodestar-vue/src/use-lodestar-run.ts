@@ -3,6 +3,7 @@ import {
   type ConfirmationDecision,
   type ConfirmationOutcome,
   type ConfirmationRequest,
+  type IdempotencyLookup,
   type LodestarClient,
   type RunDetail,
 } from '@eosway/lodestar-client/contract'
@@ -50,6 +51,13 @@ const CREATE_RUN_BUDGET_MS = 20_000
  * 一个注定超时的重试不会让它更可能成功，只会多留一条失败记录、多占一次连接。
  */
 const CREATE_RUN_RETRY_FLOOR_MS = 500
+
+/**
+ * 中止后那次「这条提交落地了吗」的探测预算。
+ *
+ * 它只发一次、必须快速失败：探测是收尾的附加动作，不许把 stop() 变成一次等待。
+ */
+const ABORT_RECOVERY_BUDGET_MS = 5_000
 
 /**
  * 一次提交一个键，本轮的至多一次重试复用同一个。
@@ -164,8 +172,40 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
    */
   let replayableSubmission: { text: string; key: string } | undefined
 
+  /**
+   * 中止后找回的那条 run（`decision 46`）。
+   *
+   * 只在中止且手上没有 `runId` 时出现：说明这次提交其实已经在服务端落地。
+   * 命中终态时它是唯一的痕迹——这条 run 已经跑完，界面据此告诉用户「它其实完成了」，
+   * 而不是让一句被停止的任务悄悄变成幽灵记录。
+   */
+  const recoveredRunId = ref<string>()
+
+  async function recoverAfterAbort(key: string): Promise<boolean> {
+    let found: IdempotencyLookup | undefined
+    try {
+      // 不传这一轮已中止的 signal（传了立刻失败）；给一个小的独立预算，探测不许拖住收口。
+      found = await client.findRunByIdempotencyKey(key, { timeoutMs: ABORT_RECOVERY_BUDGET_MS })
+    } catch {
+      // 探测本身失败（网络断）：保持既有行为，键仍留在槽位里，重发同一句还能按 key 重放回来。
+      return false
+    }
+    if (found === undefined) return false
+
+    runId.value = found.runId
+    // 已经结束的任务不取消：停止只该停「还在跑的」。把一条已完成的任务取消掉才是真错。
+    if (isTerminal(found.status)) {
+      recoveredRunId.value = found.runId
+      return true
+    }
+    // 409（刚好在探测与取消之间跑完）由 client 视为已结束，不冒到 `error` 上。
+    await client.cancelRun(found.runId, { timeoutMs: ABORT_RECOVERY_BUDGET_MS }).catch(() => {})
+    return true
+  }
+
   function resetState(): void {
     runId.value = undefined
+    recoveredRunId.value = undefined
     lastEventId.value = undefined
     messages.value = []
     tools.value = []
@@ -538,7 +578,13 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
       // 所以键要留住：用户重发同一句时服务端按 (actor, key) 把既有的 run 还回来，
       // 他才能看见并取消它。这是「不留下无人认领的 run」的最后一道兜底。
       if (myGeneration !== generation) {
-        if (runId.value === undefined) replayableSubmission = { text, key: idempotencyKey }
+        // 中止且手上没有 runId：请求可能已经在服务端落地（run 与 POST 请求解耦）。
+        // 查一次（唯一调用点）：命中就取消或记下它，没命中才把键留在槽位里等重发。
+        // `replayableSubmission` 的语义是「可能已到达服务端的提交」——查清了就不再是「可能」。
+        if (runId.value === undefined) {
+          const found = await recoverAfterAbort(idempotencyKey)
+          if (!found) replayableSubmission = { text, key: idempotencyKey }
+        }
         return
       }
       if (caught instanceof LodestarError && caught.code === 'ABORTED') {
@@ -692,6 +738,7 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
     status,
     terminal,
     runId,
+    recoveredRunId,
     lastEventId,
     messages,
     tools,

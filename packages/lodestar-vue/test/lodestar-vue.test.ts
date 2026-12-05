@@ -79,7 +79,8 @@ it('创建期间 stop：中止在飞的请求、状态回到 idle，迟到的 ru
         resolveCreate = resolve
       })
   )
-  const client = { createRun, cancelRun, subscribeEvents } as unknown as LodestarClient
+  const findRunByIdempotencyKey = vi.fn(async () => undefined)
+  const client = { createRun, cancelRun, subscribeEvents, findRunByIdempotencyKey } as unknown as LodestarClient
 
   const scope = effectScope()
   const run = scope.run(() => useLodestarRun(client))!
@@ -116,7 +117,13 @@ it('创建阶段中止且没拿到 runId：提交键留住，同文本重发复�
     }
     return { runId: 'run-1' }
   })
-  const client = { createRun, cancelRun: vi.fn(async () => {}), subscribeEvents: vi.fn(async () => {}) } as unknown as LodestarClient
+  const findRunByIdempotencyKey = vi.fn(async () => undefined)
+  const client = {
+    createRun,
+    cancelRun: vi.fn(async () => {}),
+    subscribeEvents: vi.fn(async () => {}),
+    findRunByIdempotencyKey,
+  } as unknown as LodestarClient
 
   const scope = effectScope()
   const run = scope.run(() => useLodestarRun(client))!
@@ -132,6 +139,93 @@ it('创建阶段中止且没拿到 runId：提交键留住，同文本重发复�
   // 同文本重发复用同一个键：服务端按 (actor, key) 把既有的 run 还回来，用户才看得见它。
   expect(keys).toEqual([keys[0], keys[0]])
   expect(run.runId.value).toBe('run-1')
+  // 第一次探测查不到（服务端没有这条）：键必须留住，重发才有意义。
+  expect(findRunByIdempotencyKey).toHaveBeenCalledTimes(1)
+  scope.stop()
+})
+
+it('中止且没有 runId：探测到还在跑的 run 就取消它，只查一次', async () => {
+  const keys: (string | undefined)[] = []
+  const createRun = vi.fn(async (_text: string, options: { idempotencyKey?: string; signal?: AbortSignal }) => {
+    keys.push(options.idempotencyKey)
+    await new Promise<void>((resolve) => options.signal?.addEventListener('abort', () => resolve(), { once: true }))
+    throw new LodestarError('ABORTED', '请求已取消')
+  })
+  const findRunByIdempotencyKey = vi.fn(async () => ({ runId: 'run-9', status: 'Running' as TaskStatus }))
+  const cancelRun = vi.fn(async (_runId: string) => {})
+  const subscribeEvents = vi.fn(async () => {})
+  const client = { createRun, findRunByIdempotencyKey, cancelRun, subscribeEvents } as unknown as LodestarClient
+
+  const scope = effectScope()
+  const run = scope.run(() => useLodestarRun(client))!
+  const pending = run.start('查报警')
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  run.stop()
+  await pending
+
+  // 探测用的正是这一轮的提交键：键是唯一能把「这次提交」和「服务端的 run」对上的凭据。
+  expect(findRunByIdempotencyKey).toHaveBeenCalledTimes(1)
+  expect(findRunByIdempotencyKey).toHaveBeenCalledWith(keys[0], expect.objectContaining({ timeoutMs: expect.any(Number) }))
+  expect(cancelRun).toHaveBeenCalledTimes(1)
+  expect(cancelRun.mock.calls[0]?.[0]).toBe('run-9')
+  expect(run.runId.value).toBe('run-9')
+  // 停止是明确意图：不写 error。
+  expect(run.error.value).toBeUndefined()
+  expect(subscribeEvents).not.toHaveBeenCalled()
+  scope.stop()
+})
+
+it('中止后探测到已终态：记下 runId 供界面显示，不取消', async () => {
+  const createRun = vi.fn(async (_text: string, options: { signal?: AbortSignal }) => {
+    await new Promise<void>((resolve) => options.signal?.addEventListener('abort', () => resolve(), { once: true }))
+    throw new LodestarError('ABORTED', '请求已取消')
+  })
+  const findRunByIdempotencyKey = vi.fn(async () => ({ runId: 'run-8', status: 'Completed' as TaskStatus }))
+  const cancelRun = vi.fn(async () => {})
+  const client = { createRun, findRunByIdempotencyKey, cancelRun, subscribeEvents: vi.fn(async () => {}) } as unknown as LodestarClient
+
+  const scope = effectScope()
+  const run = scope.run(() => useLodestarRun(client))!
+  const pending = run.start('查报警')
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  run.stop()
+  await pending
+
+  // 把一条已经完成的任务取消掉才是真错：只记下它，让界面说「这条其实已经完成了」。
+  expect(cancelRun).not.toHaveBeenCalled()
+  expect(run.runId.value).toBe('run-8')
+  expect(run.recoveredRunId.value).toBe('run-8')
+  expect(run.error.value).toBeUndefined()
+  scope.stop()
+})
+
+it('中止但已经有 runId：不再探测（停止走既有的 cancelRun 路径）', async () => {
+  let release: () => void = () => {}
+  const findRunByIdempotencyKey = vi.fn(async () => undefined)
+  const cancelRun = vi.fn(async () => {})
+  const client = {
+    createRun: vi.fn(async () => ({ runId: 'run-1' })),
+    findRunByIdempotencyKey,
+    cancelRun,
+    subscribeEvents: vi.fn(async () => {
+      await new Promise<void>((resolve) => {
+        release = resolve
+      })
+    }),
+  } as unknown as LodestarClient
+
+  const scope = effectScope()
+  const run = scope.run(() => useLodestarRun(client))!
+  const pending = run.start('查报警')
+  await new Promise((resolve) => setTimeout(resolve, 0))
+
+  run.stop()
+  expect(cancelRun).toHaveBeenCalledWith('run-1')
+  // 手上已有 runId：探测是多余的请求，一条也不该发。
+  expect(findRunByIdempotencyKey).not.toHaveBeenCalled()
+
+  release()
+  await pending
   scope.stop()
 })
 
@@ -772,13 +866,16 @@ describe('提交键与无响应重试', () => {
 
   it('无响应失败后用完全相同的文本再发，复用同一个提交键', async () => {
     const createRun = vi.fn().mockRejectedValueOnce(networkError()).mockRejectedValueOnce(networkError()).mockResolvedValueOnce({ runId: 'run-1' })
-    const client = { createRun, subscribeEvents: subscriber() } as unknown as LodestarClient
+    const findRunByIdempotencyKey = vi.fn(async () => undefined)
+    const client = { createRun, findRunByIdempotencyKey, subscribeEvents: subscriber() } as unknown as LodestarClient
 
     const scope = effectScope()
     const run = scope.run(() => useLodestarRun(client))!
     await run.start('查报警')
     await flushPromises()
     expect(run.runId.value).toBeUndefined()
+    // 探测只属于「用户中止」：无响应失败时没有中止，不该替用户做这个决定。
+    expect(findRunByIdempotencyKey).not.toHaveBeenCalled()
 
     // 用户把同一句重打一遍：键必须与上一轮一致，服务端才会把既有的 run 还回来而不是新建。
     await run.start('查报警')

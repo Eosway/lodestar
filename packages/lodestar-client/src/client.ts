@@ -10,6 +10,7 @@ import type {
   CreateRunResponse,
   EventPage,
   EventQuery,
+  IdempotencyLookup,
   InvocationPage,
   InvocationQuery,
   LodestarClientOptions,
@@ -106,6 +107,22 @@ export class LodestarClient {
 
   async getRun(runId: string, options: RequestOptions = {}): Promise<RunDetail> {
     return this.#request<RunDetail>(`/runs/${encodeURIComponent(runId)}`, {}, options)
+  }
+
+  /**
+   * 按提交键找回 runId：只读，只回答「我说过这句话吗」。
+   *
+   * 唯一用途是 `createRun` 被 abort、客户端没拿到 runId 时，找回服务端可能已经建出来的那条 run，
+   * 让「停止」还有落点。未命中（含别人的 run）返回 `undefined`，不抛异常——
+   * 「没提交过」是正常答案，不是错误。
+   */
+  async findRunByIdempotencyKey(key: string, options: RequestOptions = {}): Promise<IdempotencyLookup | undefined> {
+    try {
+      return await this.#request<IdempotencyLookup>(`/runs/by-idempotency-key/${encodeURIComponent(key)}`, {}, options)
+    } catch (error) {
+      if ((error as { status?: unknown }).status === 404) return undefined
+      throw error
+    }
   }
 
   /**

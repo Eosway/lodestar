@@ -104,6 +104,36 @@ describe('LodestarClient', () => {
     await expect(client.getRun('missing')).rejects.toMatchObject({ code: 'NOT_FOUND', status: 404 })
   })
 
+  it('findRunByIdempotencyKey 打对路径并把键转义', async () => {
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => json({ runId: 'run-1', status: 'Running' }))
+
+    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock as unknown as typeof fetch })
+    const found = await client.findRunByIdempotencyKey('a/b c')
+
+    expect(String(fetchMock.mock.calls[0]?.[0])).toBe('https://example.test/runs/by-idempotency-key/a%2Fb%20c')
+    expect(fetchMock.mock.calls[0]?.[1]?.method).toBeUndefined()
+    expect(found).toEqual({ runId: 'run-1', status: 'Running' })
+  })
+
+  it('findRunByIdempotencyKey 命中 404 时返回 undefined 而不是抛错', async () => {
+    const client = createLodestarClient({
+      baseUrl: 'https://example.test',
+      fetch: vi.fn(async () => json({ message: 'run_not_found' }, 404)) as unknown as typeof fetch,
+    })
+
+    // 「没提交过」是正常答案：调用方据此决定什么都不做。
+    await expect(client.findRunByIdempotencyKey('unknown-key')).resolves.toBeUndefined()
+  })
+
+  it('findRunByIdempotencyKey 的其他失败照常抛出', async () => {
+    const client = createLodestarClient({
+      baseUrl: 'https://example.test',
+      fetch: vi.fn(async () => json({ message: 'boom' }, 500)) as unknown as typeof fetch,
+    })
+
+    await expect(client.findRunByIdempotencyKey('key-1')).rejects.toMatchObject({ code: 'UPSTREAM_UNAVAILABLE' })
+  })
+
   it('解析 SSE，忽略心跳，并发送 Last-Event-ID', async () => {
     const encoder = new TextEncoder()
     const first = { v: 1, seq: 6, runId: 'run-1', type: 'message.delta', at: '2026-11-30T00:00:00.000Z', payload: { text: '你' } }

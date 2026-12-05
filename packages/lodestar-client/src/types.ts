@@ -117,6 +117,17 @@ export interface CreateRunResponse {
 }
 
 /**
+ * 按提交键查回一条 run 的结果。
+ *
+ * 只含「哪条 run、它现在什么状态」——足以让丢了 runId 的客户端决定「还要不要停」，
+ * 不足以当发现接口用（服务端按 actor 限定，别人的 run 一律当未命中）。
+ */
+export interface IdempotencyLookup {
+  readonly runId: string
+  readonly status: TaskStatus
+}
+
+/**
  * 待确认请求。
  *
  * 直接复用 spec 的 `ConfirmationRequiredPayload`（即 `confirmation.required` 事件的载荷），不复制字段：

@@ -34,6 +34,7 @@ export type {
   EventPage,
   EventQuery,
   HeaderProvider,
+  IdempotencyLookup,
   InvocationPage,
   InvocationQuery,
   LodestarClientOptions,

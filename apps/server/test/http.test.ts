@@ -117,13 +117,13 @@ async function startServer(): Promise<string> {
   return await listenFetchable(app)
 }
 
-async function startServerWithStore(store: MemoryRunStore): Promise<string> {
+async function startServerWithStore(store: MemoryRunStore, createTask?: Parameters<typeof createHttpServer>[0]['createTask']): Promise<string> {
   const app = createHttpServer({
     hub: new RunHub({ store }),
     identity: createHeaderIdentityResolver(),
     heartbeatMs: 60000,
     logger: false,
-    createTask: () => async () => {},
+    createTask: createTask ?? (() => async () => {}),
   })
   servers.push({ close: () => app.close() })
   return await listenFetchable(app)
@@ -347,6 +347,108 @@ describe('提交层幂等', () => {
     })
 
     expect(response.status).toBe(400)
+  })
+})
+
+describe('GET /runs/by-idempotency-key/:key', () => {
+  /** 发一对 run.start / run.end 的任务：`waitForEvents` 与状态断言都要有事件可等。 */
+  const emittingTask: Parameters<typeof createHttpServer>[0]['createTask'] = (runId) => async (_input, emit) => {
+    const at = new Date().toISOString()
+    emit({ v: 1, runId, type: 'run.start', at, payload: { conversationId: 'conv-1' } } as SseEnvelope)
+    emit({ v: 1, runId, type: 'run.end', at, payload: { status: 'completed' } } as SseEnvelope)
+  }
+
+  /** 等到 run 收口。 */
+  async function settled(base: string, runId: string): Promise<void> {
+    await waitForEvents(base, runId, 2)
+    await new Promise((resolve) => setTimeout(resolve, 20))
+  }
+
+  /** 用同一个 store 建一条带键的 run，返回它的 runId。 */
+  async function seed(base: string, key: string, headers = alice): Promise<string> {
+    const response = await fetch(`${base}/runs`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'idempotency-key': key, ...headers },
+      body: JSON.stringify({ input: '查报警' }),
+    })
+    return ((await response.json()) as { runId: string }).runId
+  }
+
+  it('按提交键查回 runId 与状态', async () => {
+    const store = new MemoryRunStore()
+    const base = await startServerWithStore(store, emittingTask)
+    const runId = await seed(base, 'probe-key')
+    await settled(base, runId)
+
+    const response = await fetch(`${base}/runs/by-idempotency-key/probe-key`, { headers: alice })
+    expect(response.status).toBe(200)
+    await expect(response.json()).resolves.toEqual({ runId, status: 'Completed' })
+  })
+
+  it('未命中返回 404 run_not_found', async () => {
+    const base = await startServerWithStore(new MemoryRunStore())
+    const response = await fetch(`${base}/runs/by-idempotency-key/nothing-here`, { headers: alice })
+
+    expect(response.status).toBe(404)
+    await expect(response.json()).resolves.toEqual({ error: 'run_not_found' })
+  })
+
+  it('别人的 run 一律当未命中：知道键也探不到', async () => {
+    const base = await startServerWithStore(new MemoryRunStore())
+    const runId = await seed(base, 'alice-only')
+
+    const asAlice = await fetch(`${base}/runs/by-idempotency-key/alice-only`, { headers: alice })
+    const asBob = await fetch(`${base}/runs/by-idempotency-key/alice-only`, { headers: bob })
+
+    expect(asAlice.status).toBe(200)
+    expect(((await asAlice.json()) as { runId: string }).runId).toBe(runId)
+    // 同一个键、不同 actor：不是 403，而是和「没有这条记录」完全一样——连存在性都不泄漏。
+    expect(asBob.status).toBe(404)
+    await expect(asBob.json()).resolves.toEqual({ error: 'run_not_found' })
+  })
+
+  it('存储层若越过 owner 返回了别人的 run，端点自己也要挡住', async () => {
+    // 上面那条用例靠的是存储层的 `WHERE owner_id = ?`，所以它咬不住端点里的 owner 判据：
+    // 把 `found.ownerId !== identity.actor.id` 删掉，那条用例仍然全绿（已实测）。
+    // 这里让存储层故意越过 owner 返回 bob 的 run，检验端点自身的不变式。
+    const store = new MemoryRunStore()
+    const base = await startServerWithStore(store, emittingTask)
+    const bobRun = await store.get(await seed(base, 'bob-key', bob))
+
+    store.findByIdempotencyKey = async () => bobRun
+
+    const response = await fetch(`${base}/runs/by-idempotency-key/bob-key`, { headers: alice })
+
+    expect(bobRun?.ownerId).toBe('u2')
+    expect(response.status).toBe(404)
+    await expect(response.json()).resolves.toEqual({ error: 'run_not_found' })
+  })
+
+  it('只读：查一次不改状态、不写事件', async () => {
+    const store = new MemoryRunStore()
+    const base = await startServerWithStore(store, emittingTask)
+    const runId = await seed(base, 'read-only-key')
+    await settled(base, runId)
+
+    const before = await store.get(runId)
+    const eventsBefore = (await store.events(runId, 0)).length
+    const invocationsBefore = (await store.toolInvocations(runId)).length
+
+    await fetch(`${base}/runs/by-idempotency-key/read-only-key`, { headers: alice })
+
+    expect(await store.get(runId)).toEqual(before)
+    expect((await store.events(runId, 0)).length).toBe(eventsBefore)
+    expect((await store.toolInvocations(runId)).length).toBe(invocationsBefore)
+  })
+
+  it('键里有需要转义的字符时，按原样查得回', async () => {
+    const base = await startServerWithStore(new MemoryRunStore())
+    const runId = await seed(base, 'a/b c')
+
+    const response = await fetch(`${base}/runs/by-idempotency-key/${encodeURIComponent('a/b c')}`, { headers: alice })
+
+    expect(response.status).toBe(200)
+    expect(((await response.json()) as { runId: string }).runId).toBe(runId)
   })
 })
 
