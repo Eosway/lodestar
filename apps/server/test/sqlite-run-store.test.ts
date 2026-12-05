@@ -163,6 +163,11 @@ describe('SqliteRunStore', () => {
 
       const empty = await store.invocationsPage('run-1', { tool: 'none' })
       expect(empty).toEqual({ items: [], total: 0 })
+
+      // 翻过末页：本页没有行，但 total 仍是全量——窗口函数版本在这里会读出 0，界面显示「共 0 条」。
+      const past = await store.invocationsPage('run-1', { limit: 2, offset: 5 })
+      expect(past.items).toEqual([])
+      expect(past.total).toBe(3)
     })
   })
 
@@ -173,12 +178,16 @@ describe('SqliteRunStore', () => {
       const probe = new DatabaseSync(path)
       try {
         const plan = probe
-          .prepare('EXPLAIN QUERY PLAN SELECT *, COUNT(*) OVER () AS total FROM tool_invocations WHERE run_id = ? ORDER BY created_at ASC, id ASC LIMIT ?')
-          .all('run-1', 10) as unknown as Array<{ detail: string }>
+          .prepare(
+            'EXPLAIN QUERY PLAN SELECT *, (SELECT COUNT(*) FROM tool_invocations WHERE run_id = ?) AS total FROM tool_invocations WHERE run_id = ? ORDER BY created_at ASC, id ASC LIMIT ?'
+          )
+          .all('run-1', 'run-1', 10) as unknown as Array<{ detail: string }>
         const detail = plan.map((row) => row.detail).join(' | ')
 
         expect(detail).toContain('idx_invocations_run_created')
         expect(detail).not.toContain('SCAN tool_invocations')
+        // 标量子查询不物化本页：窗口函数版本会为每页把整个 run 的匹配行排一遍。
+        expect(detail).not.toContain('TEMP B-TREE')
       } finally {
         probe.close()
       }

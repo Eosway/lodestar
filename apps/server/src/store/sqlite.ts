@@ -720,18 +720,23 @@ export class SqliteRunStore implements RunStore {
   }
 
   /**
-   * `COUNT(*) OVER ()` 与 `LIMIT/OFFSET` 在同一条语句里求值，窗口在 LIMIT 之前算完，
-   * 因此 `total` 与本页 `items` 必然来自同一快照，不需要再包一层只读事务。
+   * `total` 用标量子查询，与本页 `items` 在同一条语句里求值，因此来自同一快照。
+   *
+   * 不能写成 `COUNT(*) OVER ()`：窗口只在有行时才有值，`offset` 越界那一页会读出
+   * `total: 0`，翻过末页后界面显示「共 0 条」。窗口版还会让每页物化整个 run 的匹配行再排序
+   * （`USE TEMP B-TREE FOR ORDER BY`），标量子查询只按 `run_id` 走一次索引。
    */
   async invocationsPage(runId: string, filter: InvocationFilter = {}): Promise<InvocationPage> {
     const { where, params } = invocationWhere(runId, filter)
     const paging = pagingClause(filter)
 
     const rows = this.#db
-      .prepare(`SELECT *, COUNT(*) OVER () AS total FROM tool_invocations ${where} ORDER BY created_at ASC, id ASC ${paging.sql}`)
-      .all(...params, ...paging.params) as unknown as Array<InvocationRow & { total: number }>
+      .prepare(
+        `SELECT *, (SELECT COUNT(*) FROM tool_invocations ${where}) AS total FROM tool_invocations ${where} ORDER BY created_at ASC, id ASC ${paging.sql}`
+      )
+      .all(...params, ...params, ...paging.params) as unknown as Array<InvocationRow & { total: number }>
 
-    return { items: rows.map(mapInvocation), total: rows.length === 0 ? 0 : Number(rows[0]?.total) }
+    return { items: rows.map(mapInvocation), total: rows.length === 0 ? await this.countInvocations(runId, filter) : Number(rows[0]?.total) }
   }
 
   /**
