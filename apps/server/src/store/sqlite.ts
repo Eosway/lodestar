@@ -506,6 +506,11 @@ export class SqliteRunStore implements RunStore {
       clauses.push(`status NOT IN (${terminalSlots()})`)
       params.push(...TERMINAL_STATUSES)
     }
+    // 排除本进程在跑的 run：必须进 WHERE，不能取回后再跳过（跳过的行仍占分页窗口）。
+    if (filter.excludeIds !== undefined && filter.excludeIds.length > 0) {
+      clauses.push(`id NOT IN (${filter.excludeIds.map(() => '?').join(', ')})`)
+      params.push(...filter.excludeIds)
+    }
 
     const limit = Math.max(0, Math.min(filter.limit ?? 50, 200))
     params.push(limit)

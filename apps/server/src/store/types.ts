@@ -74,6 +74,16 @@ export interface RunFilter {
    * 靠「最新 N 条」的窗口翻页永远够不到最早卡住的那条。
    */
   readonly nonTerminal?: boolean
+  /**
+   * 排除这些 run id。
+   *
+   * `reconcile` 用它把**本进程正在跑**的 run 排除在「没收口的孤儿」之外：
+   * 进程内的 run 有自己的 `AbortController` 与 `run.end` 收口路径，被对账判死会得到
+   * 「库里 Failed、内存 Running、一条 run.end 都没有」的三方不一致。
+   * 排除必须发生在查询里而不是取回后 `continue`——被跳过的行仍占着 `nonTerminal` 页，
+   * 会跑满分页上限并打一条假告警。
+   */
+  readonly excludeIds?: readonly string[]
 }
 
 /** 清理选项。 */

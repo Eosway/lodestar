@@ -282,6 +282,27 @@ describe.each(implementations)('%s 的 prune 契约', (_name, make) => {
       close()
     }
   })
+
+  it('excludeIds 在查询里就排除掉：被排除的 run 不占分页窗口', async () => {
+    const { store, close } = await make()
+    try {
+      // 三条非终态，按创建时间从新到旧排：newest、middle、oldest。
+      await store.create({ ...base, id: 'newest', taskId: 'newest', status: 'Running', createdAt: '2026-11-30T00:00:03.000Z' })
+      await store.create({ ...base, id: 'middle', taskId: 'middle', status: 'Running', createdAt: '2026-11-30T00:00:02.000Z' })
+      await store.create({ ...base, id: 'oldest', taskId: 'oldest', status: 'Running', createdAt: '2026-11-30T00:00:01.000Z' })
+
+      expect((await store.list({ nonTerminal: true })).map((item) => item.id)).toEqual(['newest', 'middle', 'oldest'])
+
+      // 排除走 WHERE：limit=1 时拿到的是「排除之后的第一条」，而不是「第一条被跳过、这页空着」。
+      expect((await store.list({ nonTerminal: true, excludeIds: ['newest', 'middle'], limit: 1 })).map((item) => item.id)).toEqual(['oldest'])
+      // 排除空数组 = 不排除（与缺省同义），免得调用方为「这一轮没有在飞的 run」写特例。
+      expect((await store.list({ nonTerminal: true, excludeIds: [] })).map((item) => item.id)).toEqual(['newest', 'middle', 'oldest'])
+      // 全排除就是空列表：这是 reconcile「只剩自己在跑」时的正常返回。
+      expect(await store.list({ nonTerminal: true, excludeIds: ['newest', 'middle', 'oldest'] })).toEqual([])
+    } finally {
+      close()
+    }
+  })
 })
 
 describe.each(implementations)('%s 的审计载荷契约', (_name, make) => {

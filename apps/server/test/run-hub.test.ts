@@ -458,6 +458,42 @@ describe('RunHub persistence', () => {
     expect(store.updateStatusCalls).toBe(0)
   })
 
+  it('对账不收本进程在跑的 run：库里与 hub 都还是 Running，run.end 一条都不落', async () => {
+    const store = new MemoryRunStore()
+    const hub = new RunHub({ store })
+
+    await hub.start('run-1', '查报警', owner, async (_input, emit, signal) => {
+      emit(envelope(1, 'run.start', { conversationId: 'run-1' }))
+      // 跑到一半被对账撞上：真实 run 要跑几十秒，这里只需要一个能被撞到的窗口。
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 150)
+        signal.addEventListener(
+          'abort',
+          () => {
+            clearTimeout(timer)
+            resolve()
+          },
+          { once: true }
+        )
+      })
+      emit(envelope(2, 'run.end', { status: 'completed' }))
+    })
+
+    await waitForStatus(store, 'run-1', 'Running')
+
+    // 这一轮对账正撞在本进程自己的 run 上：它有 AbortController、有自己的收口路径，不是孤儿。
+    const during = await hub.reconcile()
+    expect(during).toMatchObject({ settled: 0, remainingAtLeast: 0 })
+    expect(hub.status('run-1')).toBe('Running')
+    expect((await store.get('run-1'))?.status).toBe('Running')
+    // 被误判的特征正是「库里 Failed、内存 Running、run.end 一条都没有」。
+    expect((await store.events('run-1')).map((event) => event.type)).toEqual(['run.start'])
+
+    // 跑完照样正常收口：排除只影响「谁来收」，不改变这条 run 自己的结局。
+    await waitForStatus(store, 'run-1', 'Completed')
+    expect((await store.events('run-1')).map((event) => event.type)).toEqual(['run.start', 'run.end'])
+  })
+
   it('run.end 已发出、收口尚未开始时取消返回 finished，事件流不被改写', async () => {
     class GatedAppendStore extends MemoryRunStore {
       #release: (() => void) | undefined

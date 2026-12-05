@@ -31,6 +31,14 @@ const DEFAULT_SCHEDULER: ReconcileScheduler = {
 }
 
 /**
+ * 连续跳过多少次就把日志升到 `error`。
+ *
+ * 一轮正常是毫秒级（list + N 次 finalize，`node:sqlite` 全同步）。连续跳过 3 次意味着
+ * 上一轮已经卡了 3 个周期——`warn` 在这时会被当成常态噪声滤掉，需要一条能触发告警的。
+ */
+const SKIP_ESCALATION_THRESHOLD = 3
+
+/**
  * 把 `reconcile` 从「启动一次」变成周期性。
  *
  * 为什么在服务端做：客户端在「POST 已到达、响应没回来」时中止，本地连 runId 都没有，
@@ -51,20 +59,53 @@ export function startReconcileLoop(options: ReconcileLoopOptions): ReconcileLoop
   const scheduler = options.scheduler ?? DEFAULT_SCHEDULER
   let stopped = false
   let inFlight = false
+  /** 连续跳过次数：一轮正常是毫秒级，连续跳过说明上一轮真的卡住了。 */
+  let consecutiveSkips = 0
+  /** 本轮 `startedAt`（ISO）：告警要说清「卡了多久」，而不是只报次数。 */
+  let runningSince: string | undefined
+  /** 第一次跳过的时间（ISO）：连续跳过的起点，升级成 `error` 时要一起带出。 */
+  let firstSkippedAt: string | undefined
+
+  const clearSkipState = (): void => {
+    consecutiveSkips = 0
+    runningSince = undefined
+    firstSkippedAt = undefined
+  }
 
   const tick = (): void => {
     if (stopped) return
     if (inFlight) {
-      // 跳过也要留痕：否则「周期在跑，但一条都没收口」会被读成「没有孤儿」。
-      logger.warn({ dimension: 'reconcile', intervalMs, skipped: true }, '上一轮对账还没跑完，这一轮跳过')
+      consecutiveSkips += 1
+      const now = new Date()
+      firstSkippedAt ??= now.toISOString()
+      const details = {
+        dimension: 'reconcile',
+        intervalMs,
+        skipped: true,
+        consecutiveSkips,
+        firstSkippedAt,
+        // 真实值优先：`runningSince` 是本轮起跑时间；缺失时退化成「跳过次数 × 周期」。
+        runningForMs: runningSince === undefined ? consecutiveSkips * intervalMs : Math.max(0, now.getTime() - Date.parse(runningSince)),
+      }
+      if (consecutiveSkips >= SKIP_ESCALATION_THRESHOLD) {
+        logger.error(details, '周期对账连续跳过：上一轮已卡住多个周期，需要人工介入')
+      } else {
+        // 跳过也要留痕：否则「周期在跑，但一条都没收口」会被读成「没有孤儿」。
+        logger.warn(details, '上一轮对账还没跑完，这一轮跳过')
+      }
       return
     }
 
+    // 同步抛错（例如 `reconcile` 不是 async 或参数炸了）不许逃出 `tick`：
+    // 逃出去会让 `inFlight` 永久为真、后续 tick 全部走「跳过」分支且零日志。
+    // 统一走 Promise 链，`finally` 一定把闸门放开。
     inFlight = true
-    void options
-      .reconcile()
+    runningSince = new Date().toISOString()
+    void Promise.resolve()
+      .then(() => options.reconcile())
       .then((report) => {
         if (stopped) return
+        clearSkipState()
         logger.info(
           {
             dimension: 'reconcile',
@@ -79,6 +120,8 @@ export function startReconcileLoop(options: ReconcileLoopOptions): ReconcileLoop
       })
       .catch((error: unknown) => {
         if (stopped) return
+        // 这一轮确实跑了，只是失败了：跳过计数从头算，失败本身由 `warn` 留痕。
+        clearSkipState()
         // 周期对账失败不该杀掉进程：下一轮再试，且下一轮不会因为这次失败而叠加。
         logger.warn({ err: error, dimension: 'reconcile', trigger: 'interval' }, '周期对账失败，等下一个周期再试')
       })
@@ -98,6 +141,7 @@ export function startReconcileLoop(options: ReconcileLoopOptions): ReconcileLoop
     stop() {
       if (stopped) return
       stopped = true
+      clearSkipState()
       scheduler.clearInterval(handle)
     },
   }

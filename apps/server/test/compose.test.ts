@@ -1047,6 +1047,24 @@ describe('compose：周期对账（孤儿 run 的真正口子在服务端）', (
     composed.reconcileLoop.stop()
   })
 
+  it('装配中途抛错时定时器还没排上：不会留下一个没人停的周期对账', async () => {
+    const store = new MemoryRunStore()
+    const scheduler = new FakeScheduler()
+    const logger = new FakeLogger()
+    const settings = settingsFrom(env({ LODESTAR_RECONCILE_INTERVAL_MS: '50' }))
+
+    // `createModelService` 在 `baseUrl` 不是字符串时会抛（`.replace` 拿到 undefined）：
+    // 用它当「装配后期失败」的确定性入口，比注入一个会抛的 store 更贴近真实故障。
+    const broken = { ...settings, model: { ...settings.model, baseUrl: undefined as unknown as string } }
+
+    await expect(compose({ settings: broken, capset: fakeCapset(), store, logger: asLogger(logger), scheduler })).rejects.toThrow(TypeError)
+
+    // 定时器是在装配的最后一步才排的：中途失败意味着它根本没排上，
+    // 所以 `bootstrap` 拿不到 `Composed` 也不会漏掉一个在跑的定时器。
+    expect(scheduler.intervals).toEqual([])
+    expect(scheduler.cleared).toEqual([])
+  })
+
   it('intervalMs=0 不排定时器：compose 只做启动那一次收口', async () => {
     const scheduler = new FakeScheduler()
     const composed = await compose({

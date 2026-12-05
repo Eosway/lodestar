@@ -161,6 +161,91 @@ describe('周期对账：不叠加、不另立语义、不拖住进程', () => {
     expect(scheduler.cleared).toEqual([])
   })
 
+  it('连续跳过达到阈值后升级为 error，并带出首次跳过时间与已卡时长；结算后计数清零', async () => {
+    const logger = new FakeLogger()
+    const scheduler = new FakeScheduler()
+    let release: ((value: ReconcileReport) => void) | undefined
+    let calls = 0
+    const loop = startReconcileLoop({
+      reconcile: () => {
+        calls += 1
+        return new Promise<ReconcileReport>((resolve) => {
+          release = resolve
+        })
+      },
+      intervalMs: 10,
+      logger: logger as unknown as ServerLogger,
+      scheduler,
+    })
+
+    scheduler.fire()
+    await flush()
+    expect(calls).toBe(1)
+
+    // 前两次跳过还只是 warn：偶发一次说明不了「卡住」。
+    for (let index = 0; index < 2; index += 1) {
+      scheduler.fire()
+      await flush()
+    }
+    expect(logger.entries.filter((entry) => entry.level === 'error')).toEqual([])
+    expect(logger.entries.filter((entry) => entry.level === 'warn')).toHaveLength(2)
+
+    // 第三次跳过：上一轮已经卡了三个周期，warn 会被当噪声滤掉，要能触发告警。
+    scheduler.fire()
+    await flush()
+    const escalated = logger.find('周期对账连续跳过：上一轮已卡住多个周期，需要人工介入')
+    expect(escalated?.level).toBe('error')
+    expect(escalated?.fields).toMatchObject({ dimension: 'reconcile', intervalMs: 10, skipped: true, consecutiveSkips: 3 })
+    expect(escalated?.fields?.firstSkippedAt).toBeTypeOf('string')
+    expect(escalated?.fields?.runningForMs).toBeGreaterThanOrEqual(0)
+
+    // 结算成功：计数从头算，下一次卡住要重新数三轮才会升级。
+    release?.(report({ settled: 1 }))
+    await flush()
+    expect(loop.running).toBe(false)
+
+    // 结算成功：计数从头算。先起一轮新的（它不会结算），再补一次 tick 才是「第一次跳过」。
+    scheduler.fire()
+    await flush()
+    scheduler.fire()
+    await flush()
+    const afterReset = logger.entries.filter((entry) => entry.message === '上一轮对账还没跑完，这一轮跳过').at(-1)
+    expect(afterReset?.level).toBe('warn')
+    expect(afterReset?.fields).toMatchObject({ consecutiveSkips: 1 })
+
+    loop.stop()
+  })
+
+  it('同步抛错不钉住 inFlight：不冒泡、有日志，下一次 tick 照常执行', async () => {
+    const logger = new FakeLogger()
+    const scheduler = new FakeScheduler()
+    let calls = 0
+    const loop = startReconcileLoop({
+      reconcile: () => {
+        calls += 1
+        // 同步抛：不是 async 函数，异常直接从这里抛出（而不是变成 rejected promise）。
+        if (calls === 1) throw new Error('同步炸了')
+        return Promise.resolve(report({ settled: 1 }))
+      },
+      intervalMs: 10,
+      logger: logger as unknown as ServerLogger,
+      scheduler,
+    })
+
+    // tick 本身不许把异常抛给定时器；否则进程拿它没办法，还留下一个永久 inFlight。
+    expect(() => scheduler.fire()).not.toThrow()
+    await flush()
+    expect(loop.running).toBe(false)
+    expect(logger.find('周期对账失败，等下一个周期再试')?.level).toBe('warn')
+
+    scheduler.fire()
+    await flush()
+    expect(calls).toBe(2)
+    expect(logger.find('周期对账完成')?.fields).toMatchObject({ settled: 1 })
+
+    loop.stop()
+  })
+
   it('一轮失败不冒泡成未处理拒绝，下一轮照常再试', async () => {
     const logger = new FakeLogger()
     const scheduler = new FakeScheduler()

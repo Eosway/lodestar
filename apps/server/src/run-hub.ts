@@ -4,7 +4,7 @@ import { isTerminal, type ErrorCode, type RiskLevel, type SseEnvelope, type Task
 import type { ConfirmationBinding, ConfirmationDecision } from '@eosway/lodestar-runtime'
 
 import { assertRunTransition } from './run-state.js'
-import { StoreBusyError, type ConfirmationRecord, type RunEventRecord, type RunRecord, type RunStore } from './store/index.js'
+import { StoreBusyError, type ConfirmationRecord, type RunEventRecord, type RunFilter, type RunRecord, type RunStore } from './store/index.js'
 
 export type RunTask = (input: string, emit: (envelope: SseEnvelope) => void, signal: AbortSignal) => Promise<void>
 
@@ -357,12 +357,16 @@ export class RunHub {
    * 隐式契约：这里依赖 `RunStore` 实现支持 `RunFilter.nonTerminal`。第三方实现若忽略该过滤，
    * 每轮都会拿回同一批（已收口但仍在窗口里的）run，于是跑满上限后安全降级——
    * 收不了口，但不会死循环，且会留下带 run id 采样的告警供人工处理。
+   *
+   * 只收「本进程管不到」的 run：`#runs` 里在飞的 run 有自己的 `AbortController` 与收口路径，
+   * 对账把它们判死会让库里 Failed、内存 Running、一条 `run.end` 都不落。排除走查询过滤
+   * （`excludeIds`），不是取回后跳过——后者仍占 `nonTerminal` 页，会跑满上限并打假告警。
    */
   async reconcile(): Promise<ReconcileReport> {
     let settled = 0
 
     for (let round = 0; round < RECONCILE_MAX_ROUNDS; round += 1) {
-      const runs = await this.#store.list({ limit: RECONCILE_PAGE_SIZE, includeArchived: true, nonTerminal: true })
+      const runs = await this.#store.list(this.#reconcileFilter())
       if (runs.length === 0) return { settled, remainingAtLeast: 0, rounds: round }
 
       for (const run of runs) {
@@ -374,7 +378,7 @@ export class RunHub {
     // 轮数用尽后再看一次「实际还剩谁」：每轮取批次都在 finalize 之前，直接拿最后一批当
     // 余量会把刚收口的 run 也报进去（全部收口了照样告警，采样全指向已收口 run）。
     // 这里必须重新查库，告警才能指向真正需要人工介入的那几条。
-    const left = await this.#store.list({ limit: RECONCILE_PAGE_SIZE, includeArchived: true, nonTerminal: true })
+    const left = await this.#store.list(this.#reconcileFilter())
     if (left.length === 0) return { settled, remainingAtLeast: 0, rounds: RECONCILE_MAX_ROUNDS }
 
     this.#logger?.warn(
@@ -390,6 +394,22 @@ export class RunHub {
     )
 
     return { settled, remainingAtLeast: left.length, rounds: RECONCILE_MAX_ROUNDS }
+  }
+
+  /**
+   * 对账的取数条件：非终态、含归档、排除本进程在飞的 run。
+   *
+   * 排除列表每轮现取（不是开头取一次）：轮间可能有 run 起跑或收口，取快照会让
+   * 「刚刚启动的 run」漏出排除名单、被当成孤儿判死。整段同步执行，两次取之间没有
+   * 让出点，所以同一个 tick 内「取名单」与「查库」之间不会插入新的 run。
+   */
+  #reconcileFilter(): RunFilter {
+    return {
+      limit: RECONCILE_PAGE_SIZE,
+      includeArchived: true,
+      nonTerminal: true,
+      excludeIds: [...this.#runs.keys()],
+    }
   }
 
   /**

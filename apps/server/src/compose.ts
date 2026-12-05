@@ -419,15 +419,8 @@ export async function compose(input: ComposeInput): Promise<Composed> {
     '启动对账完成'
   )
   // 之后按周期继续收：孤儿 run 不只在重启后出现，客户端在「创建阶段被中止」也会留下它。
-  const reconcileLoop = startReconcileLoop({
-    reconcile: () => hub.reconcile(),
-    intervalMs: settings.reconcileIntervalMs,
-    logger,
-    ...(input.scheduler === undefined ? {} : { scheduler: input.scheduler }),
-  })
-  if (settings.reconcileIntervalMs > 0) {
-    logger.info({ dimension: 'reconcile', intervalMs: settings.reconcileIntervalMs }, '周期对账已启用')
-  }
+  // 定时器放在装配的**最后**（`createHttpServer` 之后）：排上之后的任何一步抛错，
+  // 都会把它留成一个没人停的定时器——而 `bootstrap` 那时候还拿不到 `Composed`。
 
   const scopeEntry = scopeLog(capset.dataScopes)
   logger[scopeEntry.level](scopeEntry.fields, scopeEntry.message)
@@ -468,6 +461,18 @@ export async function compose(input: ComposeInput): Promise<Composed> {
     // 能力面在 `wireWriteTools` 里装配：工具清单取过滤后的注册表，诊断含 missing 与 degraded。
     capabilities: wire.capabilities,
   })
+
+  // 装配的最后一步：从这里到 `return` 之间没有任何可能抛错的调用，所以「定时器已排上
+  // 却没人停」这个窗口在结构上不存在（`compose` 抛错时定时器一定还没排）。
+  const reconcileLoop = startReconcileLoop({
+    reconcile: () => hub.reconcile(),
+    intervalMs: settings.reconcileIntervalMs,
+    logger,
+    ...(input.scheduler === undefined ? {} : { scheduler: input.scheduler }),
+  })
+  if (settings.reconcileIntervalMs > 0) {
+    logger.info({ dimension: 'reconcile', intervalMs: settings.reconcileIntervalMs }, '周期对账已启用')
+  }
 
   return {
     settings,
