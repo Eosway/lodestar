@@ -169,7 +169,7 @@ $env:BACKEND_AUTHORIZATION="Bearer dev-backend-token"
 - 默认输出 JSON 结构化日志；
 - `LOG_LEVEL` 控制级别，默认 `info`；
 - `HOST` 控制监听地址，默认 `127.0.0.1`；header 模式绑定非回环地址必须显式设置 `TRUSTED_GATEWAY=true`；
-- 日志打码按「敏感键名 × 大小写形态 × 深度」生成（`src/logging.ts` 的 `REDACT_PATHS`）：`authorization`/`token`/`accessToken`/`password`/`secret`/`cookie`/`apiKey` 覆盖 1–4 层，首字母大写与全大写同样覆盖（fast-redact 等值匹配**大小写敏感**，只写小写会让 `Authorization` 原文落盘，而审计侧 `redact()` 会把它打成 `***` —— 同一份数据两个通道给相反答案最误导人）；`x-api-key`、`set-cookie` 这类带连字符的键按完整键名覆盖（含根层）；
+- 日志打码按「敏感键名 × 形态族 × 深度」生成（`src/logging.ts` 的 `REDACT_PATHS`）：先按驼峰与连字符把键名拆词，再拼出无分隔符 / 下划线 / 连字符 × 小写 / 逐词大写 / 全大写的所有等值写法，最后按 1–4 层铺开。fast-redact 的等值匹配既**大小写敏感**也**分隔符敏感**——只写 `accessToken` 会让 `access_token`、`Access_Token`、`Set-Cookie` 原文落盘，而审计侧 `redact()` 会盖掉它们，同一份数据两个通道给相反答案最误导人；刻意**不**覆盖混合大小写（`aUTHORIZATION`）与子串匹配（`designId` 不该被误伤）；
 - `err` 必须用 `err` 键（`{ err }`）而不是 `{ error }`：pino 只对 `err` 套错误序列化器，用普通键会把 `message`/`stack` 丢掉、而错误对象上的自定义属性反而明文输出；
 - 字符串型敏感字段（`diagnosticDetails.url`、`diagnosticDetails.body`）**整串**打码：paths 打不进字符串内部，而 `url` 的 query 可能带 `?api-key=`。排障用的 `status`/`statusText`/`error`/`timestampMs` 是同级字段，不受影响；
 - 本仓锁定的 pi 只抛 `ModelsError{code,cause?}` 与 `PiMessagesResponseError{code?,diagnosticDetails}`，**`diagnosticDetails` 没有 `headers`**；第 4 层深度是留给宿主自行传入的形状（如 `{ err: { request: { headers } } }`），不是「pi 一定会带 headers」；

@@ -60,13 +60,53 @@ export const REDACT_MAX_DEPTH = 4
 const STRING_LOG_FIELDS = ['diagnosticDetails.url', 'diagnosticDetails.body'] as const
 
 /**
- * 关键名的大小写形态。fast-redact 的等值匹配**大小写敏感**：只写 `authorization` 时，
- * `Authorization` 与 `AUTHORIZATION` 都是原文——而审计侧 `redact()` 小写化后会把它们打成 `***`，
- * 「审计干净、日志原文」比两边都漏更误导人。所以三种形态一起生成。
+ * 关键名的形态族：**先拆词，再拼分隔符，最后做大小写**。
+ *
+ * 只有大小写一维时，`accessToken` 的变体全是无分隔符的，于是 `access_token`（OAuth 常规写名）、
+ * `api_key`（配置常规写名）、`Set-Cookie` / `X-Api-Key`（HTTP 头的规范逐词写法）全部裸奔——
+ * 而审计侧 `redact()` 会小写化、去分隔符后把它们盖掉，又是「一份数据两个答案」。
+ *
+ * 拆词不写死映射：`accessToken` 从驼峰边界拆、`x-api-key` 从连字符拆，
+ * 新增一个键只要给出键名，形态自动派生（写死 `access`+`token` 那种人工映射会让新键退回手写）。
+ *
+ * 覆盖的形态：
+ * - 无分隔符：`accessToken` / `AccessToken` / `ACCESSTOKEN`
+ * - 下划线：`access_token` / `ACCESS_TOKEN` / `Access_Token`
+ * - 连字符：`access-token` / `ACCESS-TOKEN` / `Access-Token`
+ * - 原样：键本身就是其中之一时（`x-api-key`）单独保留
+ *
+ * 刻意**不**覆盖混合大小写（`aUTHORIZATION`、`AuthoriZation`）：那是刻意构造，
+ * 而分隔符是真实命名习惯——两件事分开记，别再并成一句「只能子串匹配」。
  */
+export function splitKeyWords(key: string): readonly string[] {
+  return key
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+    .split(/[^A-Za-z0-9]+/)
+    .map((word) => word.toLowerCase())
+    .filter((word) => word.length > 0)
+}
+
+function capitalize(word: string): string {
+  return `${word.slice(0, 1).toUpperCase()}${word.slice(1)}`
+}
+
+/** 形态族：同一逻辑键的所有等值写法，全部走 fast-redact 的等值匹配（不用子串、不用不敏感）。 */
 export function keyCaseForms(key: string): readonly string[] {
-  const capitalized = `${key.slice(0, 1).toUpperCase()}${key.slice(1)}`
-  return [...new Set([key, capitalized, key.toUpperCase()])]
+  const words = splitKeyWords(key)
+  if (words.length === 0) return [key]
+
+  const camel = words.map((word, index) => (index === 0 ? word : capitalize(word))).join('')
+  const pascal = words.map(capitalize).join('')
+  const upper = words.join('').toUpperCase()
+  const snake = words.join('_').toLowerCase()
+  const snakeUpper = words.join('_').toUpperCase()
+  const snakeTitle = words.map(capitalize).join('_')
+  const kebab = words.join('-').toLowerCase()
+  const kebabUpper = words.join('-').toUpperCase()
+  const kebabTitle = words.map(capitalize).join('-')
+
+  return [...new Set([key, camel, pascal, upper, snake, snakeUpper, snakeTitle, kebab, kebabUpper, kebabTitle])]
 }
 
 function dottedPath(key: string, depth: number): string {
@@ -81,7 +121,7 @@ function bracketedPath(key: string, depth: number): string {
 }
 
 /**
- * 日志打码面：`敏感键名 × 大小写形态 × 深度` 的梯子，不是手写清单。
+ * 日志打码面：`敏感键名 × 形态族（拆词 × 分隔符 × 大小写）× 深度` 的梯子，不是手写清单。
  *
  * 为什么不逐条手写：fast-redact 的 `*` 匹配**一整段**，于是
  * `*.*.authorization` 已经把 `args.headers.authorization`、`err.headers.authorization`
