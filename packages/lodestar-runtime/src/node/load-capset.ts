@@ -18,7 +18,7 @@ import {
   type MissingMember,
   type PendingVerify,
   type SchemaSet,
-} from '../boot/compile-capset.js'
+} from '../boot/capset/index.js'
 
 export interface LoadCapsetOptions {
   /** 能力集目录，必须包含 `capset.json`；`tools/` 与 `bindings/` 可选。 */
