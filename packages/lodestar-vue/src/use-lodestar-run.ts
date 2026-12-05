@@ -45,7 +45,16 @@ const CONFIRMATION_TICK_MS = 1000
 const CREATE_RUN_BUDGET_MS = 20_000
 
 /**
- * 一次提交一个键，重试复用同一个。
+ * 重试门槛：剩余预算低于此值就不再发第二次。
+ *
+ * 一个注定超时的重试不会让它更可能成功，只会多留一条失败记录、多占一次连接。
+ */
+const CREATE_RUN_RETRY_FLOOR_MS = 500
+
+/**
+ * 一次提交一个键，本轮的至多一次重试复用同一个。
+ *
+ * 跨轮复用另有规则（见 `replayableSubmission`）：只有「上一轮没拿到响应」且「文本完全相同」才复用。
  *
  * `crypto.randomUUID` 只在安全上下文（https / localhost）里存在；非安全上下文退化成
  * 时间戳 + 随机串，仍满足「同一轮内唯一、跨轮不同」的用途——服务端只拿它做去重，不验强度。
@@ -121,6 +130,14 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
   let eventTerminal: LodestarTerminalStatus | undefined
   /** 在飞的校正请求；同一时刻最多一个，避免补发把请求叠起来。 */
   let reconcileInFlight: Promise<void> | undefined
+  /**
+   * 上一次「请求可能已到达服务端、但本地始终没拿到结果」的提交。
+   *
+   * 服务端按 `(actor, idempotency-key)` 去重、**不比对 body**，所以丢掉键的代价是同一个句子变成第二个 run
+   * （第一次可能已经写了）；反过来，文本不同却复用键，会把旧 run 当成新提交返回。故复用条件是：
+   * 「上一轮无响应失败」且「文本完全相同」。清空时机：拿到 runId、主动中止、下一次文本不同。
+   */
+  let replayableSubmission: { text: string; key: string } | undefined
 
   function resetState(): void {
     runId.value = undefined
@@ -385,6 +402,10 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
     const text = input.trim()
     if (text.length === 0) return
 
+    // 文本不同就作废：留着一个别的句子的键，下次比对必然失败，只会白白带着它跨轮。
+    const replayKey = replayableSubmission?.text === text ? replayableSubmission.key : undefined
+    if (replayKey === undefined) replayableSubmission = undefined
+
     const myGeneration = abortActive()
     resetState()
     status.value = 'creating'
@@ -393,7 +414,7 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
     const signal = controller.signal
 
     // 同步生成：`sending` 的守卫靠 `status === 'creating'`，这里不能插入 await。
-    const idempotencyKey = newIdempotencyKey()
+    const idempotencyKey = replayKey ?? newIdempotencyKey()
     const startedAt = Date.now()
     const remainingBudget = (): number => CREATE_RUN_BUDGET_MS - (Date.now() - startedAt)
 
@@ -406,11 +427,13 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
         // 一轮作废的唯一入口是 `abortActive()`，它必定 abort 这个 signal（generation 同步前进），
         // 所以这里只判 signal：判据只留一个，删掉它就必须有用例变红。
         const remaining = remainingBudget()
-        if (!withoutResponse(caught) || signal.aborted || remaining <= 0) throw caught
+        if (!withoutResponse(caught) || signal.aborted || remaining < CREATE_RUN_RETRY_FLOOR_MS) throw caught
         created = await client.createRun(text, { idempotencyKey, timeoutMs: remaining })
       }
       if (myGeneration !== generation) return
 
+      // 拿到 runId 说明这一轮已经落地：键的使命结束，别让它跨轮继续生效。
+      replayableSubmission = undefined
       runId.value = created.runId
       status.value = 'streaming'
       await client.subscribeEvents(created.runId, {
@@ -423,11 +446,17 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
       // 校正自行发射、结果落在 terminal 上：start() 的语义是「提交并开始跟踪」，
       // 不为一网络请求延长它的生命周期；需要确定结果的调用方走 reconcile()。
     } catch (caught) {
+      // 这一轮已被中止时不做收尾，也不记提交键：中止是用户的明确意图。
+      // （F3 要补的正是「中止发生在拿到 runId 之前」这一支——那时请求可能已经落地，键要留住。
+      //   落点就在这里：把下面这行 return 换成「先记 replayableSubmission 再 return」。）
       if (myGeneration !== generation) return
       if (caught instanceof LodestarError && caught.code === 'ABORTED') {
         finalize('stopped')
         return
       }
+      // 没拿到响应、也还没有 runId：请求可能已经到达服务端。留住这一轮的 {text, key}，
+      // 用户重发同一句时复用它，服务端按 (actor, key) 去重，把既有的那个 run 还回来。
+      if (withoutResponse(caught) && runId.value === undefined) replayableSubmission = { text, key: idempotencyKey }
       finalize('failed', uiError(caught))
     }
   }
@@ -508,6 +537,8 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
   function stop(): void {
     const wasActive = status.value === 'creating' || status.value === 'streaming'
     const activeRunId = runId.value
+    // 主动中止是明确意图：这一轮不再重发，提交键随之作废。
+    replayableSubmission = undefined
     abortActive()
     // 不再跟踪这个 run：待确认项与倒计时一并收掉，避免弹窗挂在一个已经停掉的流上。
     clearPendingConfirmation()
@@ -517,6 +548,7 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
   }
 
   function reset(): void {
+    replayableSubmission = undefined
     abortActive()
     resetState()
     status.value = 'idle'

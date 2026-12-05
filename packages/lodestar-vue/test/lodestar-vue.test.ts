@@ -598,6 +598,119 @@ describe('提交键与无响应重试', () => {
     expect(run.status.value).toBe('failed')
     scope.stop()
   })
+
+  it('剩余预算不足 500ms 时不重试（必然超时的第二次请求只是多一条失败）', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-05T00:00:00.000Z'))
+    const createRun = vi.fn(async () => {
+      // 烧掉 19.6s，只剩 400ms：够不上重试门槛。
+      vi.setSystemTime(Date.now() + 19_600)
+      throw networkError()
+    })
+    const client = { createRun, subscribeEvents: subscriber() } as unknown as LodestarClient
+
+    const scope = effectScope()
+    const run = scope.run(() => useLodestarRun(client))!
+    await run.start('查报警')
+    await flushPromises()
+
+    expect(createRun).toHaveBeenCalledTimes(1)
+    expect(run.status.value).toBe('failed')
+    scope.stop()
+  })
+
+  it('剩余预算刚好够 500ms 时仍然重试', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-05T00:00:00.000Z'))
+    const createRun = vi
+      .fn()
+      .mockImplementationOnce(async () => {
+        vi.setSystemTime(Date.now() + 19_400)
+        throw networkError()
+      })
+      .mockResolvedValueOnce({ runId: 'run-1' })
+    const client = { createRun, subscribeEvents: subscriber() } as unknown as LodestarClient
+
+    const scope = effectScope()
+    const run = scope.run(() => useLodestarRun(client))!
+    await run.start('查报警')
+    await flushPromises()
+
+    expect(createRun).toHaveBeenCalledTimes(2)
+    scope.stop()
+  })
+
+  it('无响应失败后用完全相同的文本再发，复用同一个提交键', async () => {
+    const createRun = vi.fn().mockRejectedValueOnce(networkError()).mockRejectedValueOnce(networkError()).mockResolvedValueOnce({ runId: 'run-1' })
+    const client = { createRun, subscribeEvents: subscriber() } as unknown as LodestarClient
+
+    const scope = effectScope()
+    const run = scope.run(() => useLodestarRun(client))!
+    await run.start('查报警')
+    await flushPromises()
+    expect(run.runId.value).toBeUndefined()
+
+    // 用户把同一句重打一遍：键必须与上一轮一致，服务端才会把既有的 run 还回来而不是新建。
+    await run.start('查报警')
+    await flushPromises()
+
+    const calls = createRun.mock.calls as unknown as [string, { idempotencyKey: string }][]
+    expect(calls).toHaveLength(3)
+    expect(calls[0][1].idempotencyKey).toBe(calls[2][1].idempotencyKey)
+    expect(run.runId.value).toBe('run-1')
+    scope.stop()
+  })
+
+  it('换成不同的文本就换新键，绝不把旧 run 当新提交返回', async () => {
+    const createRun = vi.fn().mockRejectedValueOnce(networkError()).mockRejectedValueOnce(networkError()).mockResolvedValueOnce({ runId: 'run-1' })
+    const client = { createRun, subscribeEvents: subscriber() } as unknown as LodestarClient
+
+    const scope = effectScope()
+    const run = scope.run(() => useLodestarRun(client))!
+    await run.start('查报警')
+    await flushPromises()
+
+    await run.start('查设备')
+    await flushPromises()
+
+    const calls = createRun.mock.calls as unknown as [string, { idempotencyKey: string }][]
+    expect(calls).toHaveLength(3)
+    expect(calls[0][1].idempotencyKey).not.toBe(calls[2][1].idempotencyKey)
+    expect(calls[2][0]).toBe('查设备')
+    scope.stop()
+  })
+
+  it('复用键在拿到 runId 后作废：再来一次同文本也是新提交', async () => {
+    const createRun = vi
+      .fn()
+      .mockRejectedValueOnce(networkError())
+      .mockRejectedValueOnce(networkError())
+      .mockResolvedValueOnce({ runId: 'run-1' })
+      .mockResolvedValueOnce({ runId: 'run-2' })
+    const client = { createRun, subscribeEvents: subscriber() } as unknown as LodestarClient
+
+    const scope = effectScope()
+    const run = scope.run(() => useLodestarRun(client))!
+    // 第一轮：两次都无响应，键被留住。
+    await run.start('查报警')
+    await flushPromises()
+    // 第二轮：同文本重发，复用那个键并成功拿到 runId。
+    await run.start('查报警')
+    await flushPromises()
+    expect(run.runId.value).toBe('run-1')
+    // 第三轮：同一个句子再来一次——键已随成功作废，这必须是新提交，不能又被去重回 run-1。
+    await run.start('查报警')
+    await flushPromises()
+
+    const calls = createRun.mock.calls as unknown as [string, { idempotencyKey: string }][]
+    expect(calls).toHaveLength(4)
+    const [firstKey, retriedKey, reusedKey, freshKey] = calls.map((call) => call[1].idempotencyKey)
+    expect(retriedKey).toBe(firstKey)
+    expect(reusedKey).toBe(firstKey)
+    expect(freshKey).not.toBe(firstKey)
+    expect(run.runId.value).toBe('run-2')
+    scope.stop()
+  })
 })
 
 describe('Lodestar components', () => {
