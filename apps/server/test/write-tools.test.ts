@@ -5,7 +5,7 @@ import type { Binding, ToolManifest } from '@eosway/lodestar-capset'
 import { parseWriteTools, writeToolsMode } from '../src/env.js'
 import { createHttpServer } from '../src/http.js'
 import { createHeaderIdentityResolver } from '../src/identity.js'
-import { RunHub } from '../src/run-hub.js'
+import { RunHub } from '../src/run/index.js'
 import { MemoryRunStore } from '../src/store/index.js'
 import { applyWriteToolSwitch, wireWriteTools } from '../src/write-tools.js'
 

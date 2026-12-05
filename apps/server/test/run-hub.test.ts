@@ -1,7 +1,7 @@
 import type { SseEnvelope } from '@eosway/lodestar-spec'
 import { describe, expect, it } from 'vitest'
 
-import { RunHub } from '../src/run-hub.js'
+import { RunHub } from '../src/run/index.js'
 import { MemoryRunStore, StoreBusyError, type RunEventRecord, type RunRecord } from '../src/store/index.js'
 
 const owner = { id: 'u1', name: 'alice' }

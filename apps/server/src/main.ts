@@ -1,7 +1,7 @@
-import { bootstrap, reportStartupFailure } from './compose.js'
+import { bootstrap, reportStartupFailure } from './assembly/index.js'
 
 /**
- * 进程入口只剩「起」与「报错」：装配在 `compose.ts`，停机与信号在 `bootstrap()` 里。
+ * 进程入口只剩「起」与「报错」：装配在 `assembly/compose.ts`，停机与信号在 `assembly/bootstrap.ts` 里。
  *
  * 这个文件不直接 `new` 任何组件、也不自己造 logger：
  * `bootstrap` 用「尽力解析」的 `LOG_LEVEL` 造日志（非法值不影响报错能力），

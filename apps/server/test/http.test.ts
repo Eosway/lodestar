@@ -11,7 +11,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 
 import { createHttpServer } from '../src/http.js'
 import { createHeaderIdentityResolver } from '../src/identity.js'
-import { RunHub } from '../src/run-hub.js'
+import { RunHub } from '../src/run/index.js'
 import { MemoryRunStore, SqliteRunStore, type RunEventRecord } from '../src/store/index.js'
 
 const servers: Array<{ close: () => Promise<void> }> = []

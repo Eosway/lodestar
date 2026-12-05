@@ -1,0 +1,263 @@
+import { isIP } from 'node:net'
+
+import { confirmationSecretState, CONFIRMATION_SECRET_MAX_BYTES, normalizeConfirmationSecret, type ConfirmationSecretState } from '@eosway/lodestar-runtime'
+
+import {
+  DEFAULT_DATABASE_PATH,
+  EnvError,
+  readBoundedInteger,
+  readNonBlank,
+  readOptionalBoundedInteger,
+  readRequired,
+  readWriteTools,
+  type EnvSource,
+  type WriteToolsMode,
+} from '../env.js'
+import { logLevelErrorMessage, parseLogLevel } from '../logging.js'
+import type { ModelConfig } from '../model.js'
+import { parseScopePolicy, type ScopePolicy } from '../scope-policy.js'
+
+export type IdentityMode = 'header' | 'dev'
+
+/** dev 身份模式下的固定身份：四个字段都在 `readSettings` 里归一化，`compose` 只消费。 */
+export interface DevIdentitySettings {
+  readonly id: string
+  readonly name?: string
+  /** 已按 `,` 切分并 trim 过；空串与空白项已被丢弃。 */
+  readonly permissions: readonly string[]
+  readonly authorization?: string
+}
+
+/** 从注入的 env 解析出来的全部配置。解析会失败（抛 `EnvError`），装配本身不会。 */
+export interface ServerSettings {
+  readonly backendBaseUrl: string
+  readonly capsetDir: string
+  readonly databasePath: string
+  readonly host: string
+  readonly port: number
+  readonly identityMode: IdentityMode
+  readonly scopePolicy: ScopePolicy
+  readonly writeToolsMode: WriteToolsMode
+  readonly confirmationSecret?: string
+  /** 启动日志能写的那两种状态（`configured`/`missing-or-invalid`）：只说分类，不泄露密钥与长度。 */
+  readonly confirmationSecretState: ConfirmationSecretState
+  readonly runTimeoutMs: number
+  readonly maxToolCalls: number
+  /** 周期对账的间隔（毫秒）：`0` = 只跑启动那一次，与改造前行为一致。 */
+  readonly reconcileIntervalMs: number
+  readonly logLevel: string
+  readonly devIdentity: DevIdentitySettings
+  readonly model: ModelConfig
+}
+
+/**
+ * `readSettings` 的两段产物：`settings` 是配置，`warnings` 是「按未配置处理」的记录。
+ *
+ * `warnings` 不挂在 `ServerSettings` 上：配置对象只描述配置，表现层（打几条日志、什么级别）
+ * 由启动边界决定。两者分开后，`compose` 只需要 `settings`，不会顺手把日志也打了。
+ */
+export interface ParsedSettings {
+  readonly settings: ServerSettings
+  readonly warnings: readonly string[]
+}
+
+/**
+ * 必填环境变量清单：`readSettings` 按这份表逐个校验，缺一个就在解析期失败。
+ *
+ * **必须有单点定义**：漏一个必填项的真实后果是「先建库、再在别处炸」或者「服务照常起来、第一次调用才失败」，
+ * 两种都不会在日志里留下与配置有关的线索。新增必填项请只改这里——
+ * `compose.test.ts` 里有一条用例断言「测试表与这份常量同集合」，改了不同步就会红。
+ */
+export const REQUIRED_ENV_VARS = ['BACKEND_BASE_URL', 'CAPSET_DIR', 'MODEL_BASE_URL', 'MODEL_API_KEY', 'MODEL_ID'] as const
+
+export type RequiredEnvVar = (typeof REQUIRED_ENV_VARS)[number]
+
+/** 逐个读必填变量：缺任何一个都抛 `EnvError`，文案点名变量（运维只看这一行）。 */
+function readRequiredAll(env: EnvSource): Record<RequiredEnvVar, string> {
+  const values = {} as Record<RequiredEnvVar, string>
+  for (const name of REQUIRED_ENV_VARS) values[name] = readRequired(env, name)
+  return values
+}
+
+/**
+ * 监听地址是不是回环。
+ *
+ * **不做字符串前缀匹配**：`127.0.0.1.evil.com` 以 `127.0.0.1` 开头却不是回环，`0.0.0.0` 也不是
+ * 「本机」而是所有网卡。判据分三层：
+ *
+ * - IP 字面量（`node:net` 的 `isIP`）：IPv4 首段 `127` 即 `127.0.0.0/8`；IPv6 只有 `::1`；
+ * - `localhost`（大小写不敏感）；
+ * - `[::1]` 这种带方括号的写法按等价的 `::1` 处理（它是 URL 里的 IPv6 字面量形式）。
+ *
+ * 其它一律**不是**回环，包括 `::`（IPv6 不限地址的等价物）、空串与任何主机名。
+ * 主机名**不做 DNS 解析**：解析会引入网络依赖与超时，而这是启动期的纯配置判定。
+ */
+export function isLoopbackHost(host: string): boolean {
+  const name = host.trim()
+  const bare = name.startsWith('[') && name.endsWith(']') ? name.slice(1, -1) : name
+  const family = isIP(bare)
+  if (family === 4) return bare.split('.')[0] === '127'
+  if (family === 6) return bare === '::1' || bare === '0:0:0:0:0:0:0:1'
+  return bare.toLowerCase() === 'localhost'
+}
+
+/** dev 身份对网络公开所需的显式 opt-in：空白/未设置一律视为「没有 opt-in」。 */
+const DEV_ALLOW_PUBLIC = 'LODESTAR_DEV_ALLOW_PUBLIC'
+
+/**
+ * `setInterval` 能吃下的最大延迟（2^31-1 毫秒）。
+ *
+ * 超过它 Node 会把延迟**静默钳成 1ms**，只在 stderr 留一条 `TimeoutOverflowWarning`：
+ * 运维写「一小时」写成 `3600000000`，得到的是每毫秒对账一次。按「误用该被拒绝」在解析期挡掉。
+ */
+const MAX_TIMER_DELAY_MS = 2_147_483_647
+
+/**
+ * 解析 opt-in 开关：`1`/`true`（大小写与首尾空白不敏感）为真，`0`/`false`/空为假，
+ * 其它取值直接失败——猜错了就是「以为开了、其实没开」或反过来，比报错更糟。
+ */
+function readDevAllowPublic(env: EnvSource): boolean {
+  const raw = env[DEV_ALLOW_PUBLIC]
+  if (raw === undefined) return false
+  const value = raw.trim().toLowerCase()
+  if (value === '' || value === '0' || value === 'false') return false
+  if (value === '1' || value === 'true') return true
+  throw new EnvError(`${DEV_ALLOW_PUBLIC} 只能是 1 或 true（留空或设为 0/false 表示不开启）`, {
+    variable: DEV_ALLOW_PUBLIC,
+    value: raw,
+  })
+}
+
+/**
+ * 纯配置解析：只读传入的 env，不做任何 I/O，也不退出进程。
+ *
+ * 这是「非法配置必须死在开库之前」的落点：`new SqliteRunStore(path)` 一构造就建表落盘，
+ * 校验晚于它就会留下一个建好表的空库。启动边界先调它，再建库。
+ *
+ * 空白与缺省是两件事（decision 35 的既有约定：空密钥等于公开密钥）：
+ * - 未设置 → 用默认值，不吭声；
+ * - 空白（`PORT=` 这种引用未定义变量的常见形态）→ 用默认值，但**必须**留一条 warning，
+ *   因为「运维以为配了值、实际没配」正是这类变量最危险的地方；
+ * - 非空且非法 → `EnvError`，一行文案点名变量与允许范围。
+ */
+export function readSettings(env: EnvSource): ParsedSettings {
+  const warnings: string[] = []
+
+  const required = readRequiredAll(env)
+  const backendBaseUrl = required.BACKEND_BASE_URL
+  const capsetDir = required.CAPSET_DIR
+
+  const scopePolicy = parseScopePolicy(env.LODESTAR_SCOPE_POLICY)
+  if (scopePolicy === undefined) {
+    throw new EnvError('LODESTAR_SCOPE_POLICY 只能是 require 或 off', {
+      variable: 'LODESTAR_SCOPE_POLICY',
+      policy: env.LODESTAR_SCOPE_POLICY,
+    })
+  }
+
+  const writeToolsMode = readWriteTools(env)
+
+  const identityMode = env.IDENTITY_MODE ?? 'header'
+  if (identityMode !== 'header' && identityMode !== 'dev') {
+    throw new EnvError('IDENTITY_MODE 只能是 header 或 dev', { variable: 'IDENTITY_MODE', identityMode })
+  }
+  if (identityMode === 'dev' && env.NODE_ENV === 'production') {
+    throw new EnvError('生产环境禁止使用 IDENTITY_MODE=dev', { variable: 'IDENTITY_MODE', nodeEnv: env.NODE_ENV })
+  }
+
+  // 监听地址：空白没有合理含义——`HOST=' '` 会一路过校验、建库、装 capset，最后在 listen 才炸，
+  // 而那正是本文件要消灭的「非法配置晚于副作用」形态。dev 与 header 两种模式都按硬失败处理。
+  const host = readNonBlank(env, 'HOST', '127.0.0.1')
+  if (identityMode === 'header' && !isLoopbackHost(host) && env.TRUSTED_GATEWAY !== 'true') {
+    throw new EnvError('header 身份模式绑定非回环地址必须显式设置 TRUSTED_GATEWAY=true', { host, variable: 'HOST' })
+  }
+
+  // dev 身份**不看请求头**：谁能连上来，谁就是配置里的那个 actor（连同它的权限）。
+  // 所以绑非回环地址等于「把这张固定身份发给整个网络」，必须显式 opt-in。
+  // 这条与上面 header 分支的守卫是两件事，不合并：header 模式绑非回环是在要求真实身份头，
+  // dev 模式绑非回环是在免鉴权；将来改一条规则不该波及另一条。
+  if (identityMode === 'dev' && !isLoopbackHost(host)) {
+    if (!readDevAllowPublic(env)) {
+      throw new EnvError(
+        `dev 身份模式绑定非回环地址 ${host} 会把配置里的 actor 直接交给任何能连上来的客户端（dev 解析器不看请求头，连上即是该 actor 及其全部权限）；` +
+          `默认不公开是因为它通常只是本地调试用，容器里 NODE_ENV 常常不设，拦不住；` +
+          `确实要在网络上用 dev 身份，请显式设置 ${DEV_ALLOW_PUBLIC}=1`,
+        { variable: 'HOST', host, identityMode, optIn: DEV_ALLOW_PUBLIC }
+      )
+    }
+    warnings.push(`dev 身份对网络公开（HOST=${host}，${DEV_ALLOW_PUBLIC}=1）：任何能连上来的客户端都会成为配置里的 actor 及其全部权限`)
+  }
+
+  // 端口是唯一能「静默改变服务对外形态」的配置：`Number('')` 是 0，Node 会分配随机端口，
+  // 日志照打 listening，运维以为在 8080。所以它必须是整数且落在 1..65535。
+  const port = readBoundedInteger(env, 'PORT', 8080, { min: 1, max: 65535 }, warnings)
+  // 墙钟与步数上限：负数/0 都只会变成「永不超时」「一个工具都不许调」这类静默故障。
+  const runTimeoutMs = readBoundedInteger(env, 'LODESTAR_RUN_TIMEOUT_MS', 60_000, { min: 1 }, warnings)
+  const maxToolCalls = readBoundedInteger(env, 'LODESTAR_MAX_TOOL_CALLS', 8, { min: 1 }, warnings)
+  // 周期对账：`0` 是「只跑启动那一次」的显式写法（保留旧行为），不是「非法」。
+  // 上界取 Node 定时器的最大延迟：`setInterval` 超过 2^31-1 会被**静默钳成 1ms**
+  // （只在 stderr 留一条 `TimeoutOverflowWarning`），那是「误用被兜住」，宁可解析期拒绝。
+  const reconcileIntervalMs = readBoundedInteger(env, 'LODESTAR_RECONCILE_INTERVAL_MS', 0, { min: 0, max: MAX_TIMER_DELAY_MS }, warnings)
+
+  const logLevel = parseLogLevel(env.LOG_LEVEL)
+  if (logLevel === undefined) {
+    throw new EnvError(logLevelErrorMessage(env.LOG_LEVEL), { variable: 'LOG_LEVEL', value: env.LOG_LEVEL })
+  }
+
+  // 空串（引用未定义变量就是空串）与纯空白等同「未配置」：空密钥等于公开密钥，模型可以自己铸牌。
+  const confirmationSecret = normalizeConfirmationSecret(env.LODESTAR_CONFIRMATION_SECRET)
+
+  // 超长密钥的后果是「验签一直失败、日志里只有一条验签失败」——配错的方向看不出来，
+  // 所以长度在解析期就拦下（库侧还会再查一次，那是库的自我保护，两处断言同一条边界）。
+  if (confirmationSecret !== undefined) {
+    const bytes = Buffer.byteLength(confirmationSecret, 'utf8')
+    if (bytes > CONFIRMATION_SECRET_MAX_BYTES) {
+      throw new EnvError(`环境变量 LODESTAR_CONFIRMATION_SECRET 长度 ${bytes} 字节，超过上限 ${CONFIRMATION_SECRET_MAX_BYTES} 字节`, {
+        variable: 'LODESTAR_CONFIRMATION_SECRET',
+        limit: CONFIRMATION_SECRET_MAX_BYTES,
+        bytes,
+      })
+    }
+  }
+
+  // dev 身份的四个字段在这里归一化：`compose` 只消费 `settings`，不再回头读 env。
+  const permissions = (env.ACTOR_PERMISSIONS ?? 'alarm:read')
+    .split(',')
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0)
+
+  return {
+    settings: {
+      backendBaseUrl,
+      capsetDir,
+      databasePath: readNonBlank(env, 'LODESTAR_DB_PATH', DEFAULT_DATABASE_PATH),
+      host,
+      port,
+      identityMode,
+      scopePolicy,
+      writeToolsMode,
+      confirmationSecret,
+      confirmationSecretState: confirmationSecretState(confirmationSecret),
+      runTimeoutMs,
+      maxToolCalls,
+      reconcileIntervalMs,
+      logLevel,
+      devIdentity: {
+        // 未设置才用默认；显式写成空白等于「配了一个没有名字的身份」，属于配置错误。
+        id: identityMode === 'dev' ? readNonBlank(env, 'ACTOR_ID', 'dev-user') : (env.ACTOR_ID ?? 'dev-user'),
+        name: env.ACTOR_NAME,
+        permissions,
+        authorization: env.BACKEND_AUTHORIZATION,
+      },
+      model: {
+        baseUrl: required.MODEL_BASE_URL,
+        apiKey: required.MODEL_API_KEY,
+        modelId: required.MODEL_ID,
+        reasoning: env.MODEL_REASONING === 'true',
+        contextWindow: readOptionalBoundedInteger(env, 'MODEL_CONTEXT_WINDOW'),
+        maxTokens: readOptionalBoundedInteger(env, 'MODEL_MAX_TOKENS'),
+      },
+    },
+    warnings,
+  }
+}

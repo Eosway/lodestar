@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest'
 
 import { confirmationArgsDigest, confirmationExpiry, redact, signConfirmation, type ConfirmationDecision } from '@eosway/lodestar-runtime'
 
-import { RunHub } from '../src/run-hub.js'
+import { RunHub } from '../src/run/index.js'
 import { MemoryRunStore } from '../src/store/index.js'
 
 const SECRET = 'confirmation-test-secret'

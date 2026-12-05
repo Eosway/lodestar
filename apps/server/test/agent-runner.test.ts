@@ -6,7 +6,7 @@ import { describe, expect, it, vi } from 'vitest'
 
 import { createAgentRunner, resolveRunStatus, resolveTerminalOutcome, type AgentRunnerOptions } from '../src/agent-runner.js'
 import type { RequestIdentity } from '../src/identity.js'
-import { RunHub, type RunTask } from '../src/run-hub.js'
+import { RunHub, type RunTask } from '../src/run/index.js'
 import { MemoryRunStore, type RunRecord } from '../src/store/index.js'
 
 describe('resolveRunStatus', () => {

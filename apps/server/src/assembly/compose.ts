@@ -1,0 +1,244 @@
+import {
+  confirmationExpiry,
+  createFetchTransport,
+  redact,
+  signConfirmation,
+  type RegisteredTool,
+  type ToolRegistry,
+  type Transport,
+} from '@eosway/lodestar-runtime'
+import { loadCapset as loadCapsetFromDisk } from '@eosway/lodestar-runtime/node'
+import type { FastifyInstance } from 'fastify'
+
+/** 装载产物的类型从装载函数本身取：装配与装卸载必须共用同一份定义，不从第二个入口再声明一次。 */
+export type LoadedCapset = Awaited<ReturnType<typeof loadCapsetFromDisk>>
+
+import { createAgentRunner, renderSummary, type AgentRunnerOptions } from '../agent-runner.js'
+import type { CapabilitiesView } from '../capabilities.js'
+import type { WriteToolsMode } from '../env.js'
+import { createHttpServer } from '../http.js'
+import { createDevIdentityResolver, createHeaderIdentityResolver, type IdentityResolver, type RequestIdentity } from '../identity.js'
+import type { ServerLogger } from '../logging.js'
+import { createModelService } from '../model.js'
+import { startReconcileLoop, type ReconcileLoop, type ReconcileScheduler } from '../reconcile-loop.js'
+import { RunHub, type ConfirmationWiring, type RunTask } from '../run/index.js'
+import { scopeLog } from '../scope-policy.js'
+import type { RunStore } from '../store/index.js'
+import { RunStoreAuditSink } from '../store-audit.js'
+import { wireWriteTools, type WithheldTool } from '../write-tools.js'
+import type { ServerSettings } from './settings.js'
+
+export type { ServerLogger }
+
+export interface ComposeInput {
+  /** 已解析的配置。`compose` 不读 env、不重解析——否则「空白回退」这类 warning 会被算两次。 */
+  readonly settings: ServerSettings
+  readonly capset: LoadedCapset
+  readonly store: RunStore
+  readonly logger: ServerLogger
+  /** 注入定时器：周期对账的用例不该等真实时钟。 */
+  readonly scheduler?: ReconcileScheduler
+}
+
+/** 装配产物：全部依赖都在这里，测试不需要起端口也不需要模型。 */
+export interface Composed {
+  readonly settings: ServerSettings
+  readonly store: RunStore
+  readonly hub: RunHub
+  readonly run: (runId: string, identity: RequestIdentity) => RunTask
+  /** runner 实际拿到的配置：断言「审计 sink / 注册表 / 确认会话」接线用的就是它。 */
+  readonly runnerOptions: AgentRunnerOptions
+  /** 已装配、未 listen 的服务。 */
+  readonly app: FastifyInstance
+  readonly registry: ToolRegistry
+  readonly withheld: readonly WithheldTool[]
+  readonly writeTools: readonly RegisteredTool[]
+  readonly writeToolsMode: WriteToolsMode
+  readonly identity: IdentityResolver
+  readonly createTransport: (identity: RequestIdentity) => Transport
+  readonly audit: RunStoreAuditSink
+  readonly confirmationSecret?: string
+  /** 确认装配，只算一次：hub 与 runner 看到的必须是同一个（或者同为 undefined）。 */
+  readonly confirmations?: ConfirmationWiring
+  readonly capabilities: CapabilitiesView
+  readonly runTimeoutMs: number
+  readonly maxToolCalls: number
+  /** 周期对账句柄：关停链路里要 `stop()`，否则定时器会在库关掉之后继续 tick。 */
+  readonly reconcileLoop: ReconcileLoop
+}
+
+/**
+ * 纯装配：注入 capset、store、logger 与 env，产出全部运行期组件。
+ *
+ * 不读 `process.env`、不建库、不 listen、不注册信号——这样测试才能造出
+ * 「含写工具 / 含 degraded 诊断 / 预置非终态 run」的夹具，并直接断言接线。
+ */
+export async function compose(input: ComposeInput): Promise<Composed> {
+  const { settings, capset, store, logger } = input
+
+  // 扣下发生在注册表交给模型之前：注册表、写类清单、能力面三处都取自 `wire`，这是唯一入口。
+  const wire = wireWriteTools(capset, settings.writeToolsMode)
+  const { registry, withheld, writeTools } = wire
+
+  if (settings.writeToolsMode === 'off') {
+    logger.info(
+      { dimension: 'writeTools', mode: 'off', withheld: withheld.map((entry) => entry.tool) },
+      withheld.length === 0 ? '写侧：关闭（本 capset 没有写类工具）' : `写侧：关闭（已从注册表扣下 ${withheld.length} 个写类工具，模型看不到）`
+    )
+  } else {
+    logger.warn(
+      { dimension: 'writeTools', mode: 'on', tools: writeTools.map((tool) => tool.manifest.name) },
+      '写侧：开启（写类工具可用，能否落地仍取决于确认闸门与权限头）'
+    )
+  }
+
+  // 密钥状态只写分类：`secretProblem` 原文带字节数，等于把「密钥多长」写进日志，
+  // 而运维要判断的只是「配没配、是不是超了」。
+  const secretState = settings.confirmationSecretState
+  if (writeTools.length > 0) {
+    // 验签已就绪，铸牌未接入：目前没有入口能产出可信令牌，写工具调用必然停在
+    // CONFIRMATION_REQUIRED（无令牌）或 CONFIRMATION_INVALID（有令牌但验不过/缺密钥）。
+    logger.warn(
+      {
+        dimension: 'confirmation',
+        tools: writeTools.map((tool) => tool.manifest.name),
+        secret: secretState,
+      },
+      '确认令牌验签已就绪，铸牌尚未接入：写工具调用拿不到可信令牌，会被闸门拦下'
+    )
+  } else if (withheld.length > 0) {
+    // 与「capset 本来就没有写工具」区分开：这里的写工具是被开关拿掉的，不是不存在。
+    logger.info({ dimension: 'confirmation', withheld: withheld.map((entry) => entry.tool) }, '写侧关闭：写工具未进入注册表，确认令牌验签不会参与')
+  } else if (secretState !== 'configured') {
+    logger.info({ dimension: 'confirmation', secret: secretState }, '当前 capset 没有写工具，确认令牌验签未被使用')
+  }
+
+  for (const diagnostic of capset.diagnostics) {
+    logger.warn({ kind: diagnostic.kind, source: diagnostic.source, tool: diagnostic.tool, reason: diagnostic.reason }, 'capset diagnostic')
+  }
+
+  if (capset.kind === 'index') {
+    logger.info(
+      {
+        capset: `${capset.manifest.name}@${capset.manifest.version}`,
+        members: capset.members.length,
+        tools: registry.names().length,
+      },
+      'capset composed'
+    )
+    for (const member of capset.members) {
+      logger.info({ dir: member.dir, member: `${member.manifest.name}@${member.manifest.version}`, tools: member.toolCount }, 'capset member loaded')
+    }
+  }
+
+  const identity: IdentityResolver =
+    settings.identityMode === 'dev'
+      ? createDevIdentityResolver({
+          id: settings.devIdentity.id,
+          name: settings.devIdentity.name,
+          permissions: [...settings.devIdentity.permissions],
+          authorization: settings.devIdentity.authorization,
+        })
+      : createHeaderIdentityResolver()
+
+  // 铸牌与会话记账分开放：Hub 知道「谁在等」，runtime 知道「令牌长什么样」。
+  // 只在这里算一次：`confirmationSecret` 为 undefined 时两边必须同时缺席。
+  const secret = settings.confirmationSecret
+  const confirmations: ConfirmationWiring | undefined =
+    secret === undefined
+      ? undefined
+      : {
+          // confirmationExpiry 与验签侧共用一套分钟口径：手写 floor(now/60_000)+ttl 会在分钟末尾少给一整分钟。
+          mint: (binding, ttlMinutes) => signConfirmation({ ...binding, exp: confirmationExpiry(Date.now(), ttlMinutes) }, secret),
+          redactArgs: (args) => redact(args).value,
+          // 模板由 capset 给、渲染在这里：Hub 只拿到一句现成的话，不关心模板语法。
+          // 传进去的入参已经是脱敏后的，模板里写 `{{token}}` 也不会漏原文。
+          // 用扣下写工具之后的注册表：被开关拿掉的工具本来就调不到，摘要也不需要它的模板。
+          summarize: (view) => renderSummary(registry.get(view.tool)?.manifest.confirmation?.summaryTemplate, view.argsRedacted),
+        }
+
+  const hub = new RunHub({ store, logger, confirmations })
+  // 启动即收口：上一个进程留下的非终态 run 必须在这里收掉，不能指望「第一次请求时再说」。
+  const startupReconcile = await hub.reconcile()
+  logger.info(
+    { dimension: 'reconcile', trigger: 'startup', settled: startupReconcile.settled, remainingAtLeast: startupReconcile.remainingAtLeast },
+    '启动对账完成'
+  )
+  // 之后按周期继续收：孤儿 run 不只在重启后出现，客户端在「创建阶段被中止」也会留下它。
+  // 定时器放在装配的**最后**（`createHttpServer` 之后）：排上之后的任何一步抛错，
+  // 都会把它留成一个没人停的定时器——而 `bootstrap` 那时候还拿不到 `Composed`。
+
+  const scopeEntry = scopeLog(capset.dataScopes)
+  logger[scopeEntry.level](scopeEntry.fields, scopeEntry.message)
+
+  const createTransport = (requestIdentity: RequestIdentity): Transport =>
+    createFetchTransport({ baseUrl: settings.backendBaseUrl, authorization: () => requestIdentity.authorization })
+
+  const service = createModelService(settings.model)
+  const audit = new RunStoreAuditSink(store)
+
+  const runnerOptions: AgentRunnerOptions = {
+    // 扣下写工具之后的注册表：runner 用它生成 system prompt 与工具清单，写类工具的
+    // 名字与描述都不会出现在模型眼前（这正是「扣下要发生在交给模型之前」的落点）。
+    registry,
+    createTransport,
+    audit,
+    task: { status: 'Running', granularity: 'C2' },
+    model: service.model,
+    streamFn: service.streamFn,
+    systemPrompt: '你是航标，一个受治理的业务执行助手。需要业务数据时必须调用工具，不要编造数字。',
+    maxToolCalls: settings.maxToolCalls,
+    // 同一把密钥既用来验也用来铸：铸牌在 Hub、验签在 runtime，口径由 `signConfirmation` 统一。
+    confirmationSecret: secret,
+    confirmations: confirmations === undefined ? undefined : hub,
+    readStatus: (runId) => hub.status(runId),
+    logger,
+  }
+
+  const run = createAgentRunner(runnerOptions)
+
+  const app = createHttpServer({
+    hub,
+    identity,
+    createTask: run,
+    logger,
+    runTimeoutMs: settings.runTimeoutMs,
+    // 运维要能看出「这些工具是被开关扣下的」，而不是只看到工具少了。
+    // 能力面在 `wireWriteTools` 里装配：工具清单取过滤后的注册表，诊断含 missing 与 degraded。
+    capabilities: wire.capabilities,
+  })
+
+  // 装配的最后一步：从这里到 `return` 之间没有任何可能抛错的调用，所以「定时器已排上
+  // 却没人停」这个窗口在结构上不存在（`compose` 抛错时定时器一定还没排）。
+  const reconcileLoop = startReconcileLoop({
+    reconcile: () => hub.reconcile(),
+    intervalMs: settings.reconcileIntervalMs,
+    logger,
+    ...(input.scheduler === undefined ? {} : { scheduler: input.scheduler }),
+  })
+  if (settings.reconcileIntervalMs > 0) {
+    logger.info({ dimension: 'reconcile', intervalMs: settings.reconcileIntervalMs }, '周期对账已启用')
+  }
+
+  return {
+    settings,
+    store,
+    hub,
+    run,
+    runnerOptions,
+    app,
+    registry,
+    withheld,
+    writeTools,
+    writeToolsMode: settings.writeToolsMode,
+    identity,
+    createTransport,
+    audit,
+    confirmationSecret: secret,
+    confirmations,
+    capabilities: wire.capabilities,
+    runTimeoutMs: settings.runTimeoutMs,
+    maxToolCalls: settings.maxToolCalls,
+    reconcileLoop,
+  }
+}

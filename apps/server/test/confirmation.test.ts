@@ -24,7 +24,7 @@ import {
 import { createConfirmationGate, renderSummary, type ConfirmationSessions } from '../src/agent-runner.js'
 import { createHttpServer } from '../src/http.js'
 import { createHeaderIdentityResolver } from '../src/identity.js'
-import { RunHub } from '../src/run-hub.js'
+import { RunHub } from '../src/run/index.js'
 import { MemoryRunStore } from '../src/store/index.js'
 
 const SECRET = 'confirmation-test-secret'

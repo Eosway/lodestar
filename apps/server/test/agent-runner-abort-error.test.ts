@@ -5,7 +5,7 @@ import { describe, expect, it, vi } from 'vitest'
 
 import { createAgentRunner } from '../src/agent-runner.js'
 import type { RequestIdentity } from '../src/identity.js'
-import type { RunHubLogger } from '../src/run-hub.js'
+import type { RunHubLogger } from '../src/run/index.js'
 
 /**
  * 把 `createAgent` 换成一个「中止后 `prompt()` 直接抛错」的桩。

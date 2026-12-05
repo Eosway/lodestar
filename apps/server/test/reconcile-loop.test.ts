@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 
 import { startReconcileLoop, type ReconcileScheduler } from '../src/reconcile-loop.js'
 import type { ServerLogger } from '../src/logging.js'
-import type { ReconcileReport } from '../src/run-hub.js'
+import type { ReconcileReport } from '../src/run/index.js'
 
 /** 假日志：周期对账的价值全在「这轮发生了什么」这几行里，所以要能断言字段。 */
 class FakeLogger {

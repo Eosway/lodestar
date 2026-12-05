@@ -17,7 +17,7 @@ import {
   type LoadedCapset,
   type ServerLogger,
   type ServerSettings,
-} from '../src/compose.js'
+} from '../src/assembly/index.js'
 import { databaseBanner, databaseLocation, EnvError, type EnvSource } from '../src/env.js'
 import { IdentityError } from '../src/identity.js'
 import type { ReconcileScheduler } from '../src/reconcile-loop.js'
@@ -220,7 +220,7 @@ describe('compose: a missing required variable dies at parse time, table-driven 
   it('compose.ts never calls readRequired directly, bypassing the list', () => {
     // 单点定义的价值在于「新加一个必填变量只改一处」：一旦有人写死 `readRequired(env, 'X')`，
     // 那个 X 也不会进清单，这条断言负责把这种绕道挡住。
-    const source = readFileSync(new URL('../src/compose.ts', import.meta.url), 'utf8')
+    const source = readFileSync(new URL('../src/assembly/settings.ts', import.meta.url), 'utf8')
     const literals = [...source.matchAll(/readRequired\(env,\s*'([A-Z_]+)'\)/g)].map((match) => match[1])
     expect(literals).toEqual([])
   })
