@@ -3,7 +3,7 @@ import { ToolRegistry, type CompiledCapset } from '@eosway/lodestar-runtime'
 import type { Binding, ToolManifest } from '@eosway/lodestar-capset'
 
 import { parseWriteTools, writeToolsMode } from '../src/env.js'
-import { createHttpServer } from '../src/http.js'
+import { createHttpServer } from '../src/http/index.js'
 import { createHeaderIdentityResolver } from '../src/identity.js'
 import { RunHub } from '../src/run/index.js'
 import { MemoryRunStore } from '../src/store/index.js'

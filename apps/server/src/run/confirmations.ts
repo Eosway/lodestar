@@ -245,7 +245,7 @@ export async function decideConfirmation(
 }
 
 /** 超时：写 `expired` 记录并让 runtime 拿到 `expired`，由它把这次调用判成失败。 */
-export async function expirePending(ctx: RunHubContext, runId: string, confirmationId: string): Promise<void> {
+async function expirePending(ctx: RunHubContext, runId: string, confirmationId: string): Promise<void> {
   const state = ctx.runs.get(runId)
   const pending = state?.pending.get(confirmationId)
   if (state === undefined || pending === undefined) {
@@ -302,7 +302,7 @@ export async function clearPending(ctx: RunHubContext, state: RunState, decision
   }
 }
 
-export function releasePending(ctx: RunHubContext, state: RunState, confirmationId: string): void {
+function releasePending(ctx: RunHubContext, state: RunState, confirmationId: string): void {
   const pending = state.pending.get(confirmationId)
   if (pending?.timer !== undefined) clearTimeout(pending.timer)
   state.pending.delete(confirmationId)
@@ -313,7 +313,7 @@ export function releasePending(ctx: RunHubContext, state: RunState, confirmation
 }
 
 /** 等待结束后回到 Running；run 已经不在执行态时静默跳过（收口路径会处理终态）。 */
-export async function resumeAfterConfirmation(ctx: RunHubContext, state: RunState): Promise<void> {
+async function resumeAfterConfirmation(ctx: RunHubContext, state: RunState): Promise<void> {
   if (state.status !== 'AwaitingConfirmation' || state.done) return
   try {
     await ctx.transition(state.id, 'Running')

@@ -387,6 +387,38 @@ describe.each(implementations)('%s 的审计次序契约', (_name, make) => {
   })
 })
 
+describe.each(implementations)('%s 的幂等键契约', (_name, make) => {
+  it('two runs with the same owner and key cannot both be created: the second create rejects', async () => {
+    const { store, close } = await make()
+    try {
+      await store.create({ ...base, status: 'Created', idempotencyKey: 'key-1' })
+      // 唯一性是 `(ownerId, idempotencyKey)`，不是 `idempotencyKey` 本身：换个人用同一个键应当允许。
+      await expect(store.create({ ...base, id: 'run-2', taskId: 'run-2', status: 'Created', idempotencyKey: 'key-1' })).rejects.toThrow()
+
+      await store.create({ ...base, id: 'run-3', taskId: 'run-3', ownerId: 'u2', ownerName: 'bob', status: 'Created', idempotencyKey: 'key-1' })
+      expect((await store.findByIdempotencyKey('u1', 'key-1'))?.id).toBe('run-1')
+      expect((await store.findByIdempotencyKey('u2', 'key-1'))?.id).toBe('run-3')
+    } finally {
+      close()
+    }
+  })
+
+  it('a rejected second create leaves the first run intact', async () => {
+    const { store, close } = await make()
+    try {
+      await store.create({ ...base, status: 'Created', idempotencyKey: 'key-1' })
+      await expect(store.create({ ...base, id: 'run-2', taskId: 'run-2', status: 'Created', idempotencyKey: 'key-1' })).rejects.toThrow()
+
+      // 撞键那次不能把已有 run 的状态或归属改掉。
+      expect(await store.get('run-1')).toMatchObject({ id: 'run-1', ownerId: 'u1', status: 'Created' })
+      expect(await store.get('run-2')).toBeUndefined()
+      expect((await store.findByIdempotencyKey('u1', 'key-1'))?.id).toBe('run-1')
+    } finally {
+      close()
+    }
+  })
+})
+
 describe.each(implementations)('%s 的确认记录契约', (_name, make) => {
   const record = (id: string, requestedAt: string) => ({
     id,

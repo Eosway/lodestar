@@ -54,8 +54,14 @@ export class MemoryRunStore implements RunStore {
 
   async create(run: RunRecord): Promise<void> {
     if (this.#runs.has(run.id)) throw new Error(`run 已存在：${run.id}`)
+    if (run.idempotencyKey !== undefined) {
+      // 与 sqlite 的 `idx_runs_idempotency` 对齐：`(ownerId, idempotencyKey)` 唯一。
+      // 内存实现曾经更宽松，导致 `POST /runs` 的「撞唯一键后回读」分支只有 SQLite 能走到。
+      const key = `${run.ownerId}\u0000${run.idempotencyKey}`
+      if (this.#idempotency.has(key)) throw new Error(`幂等键已被占用：${run.ownerId}/${run.idempotencyKey}`)
+      this.#idempotency.set(key, run.id)
+    }
     this.#runs.set(run.id, copyRun(run))
-    if (run.idempotencyKey !== undefined) this.#idempotency.set(`${run.ownerId}\u0000${run.idempotencyKey}`, run.id)
     this.#events.set(run.id, [])
     this.#invocations.set(run.id, [])
   }

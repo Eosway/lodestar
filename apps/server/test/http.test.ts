@@ -9,7 +9,7 @@ import type { FastifyInstance } from 'fastify'
 import pino from 'pino'
 import { afterEach, describe, expect, it } from 'vitest'
 
-import { createHttpServer } from '../src/http.js'
+import { createHttpServer } from '../src/http/index.js'
 import { createHeaderIdentityResolver } from '../src/identity.js'
 import { RunHub } from '../src/run/index.js'
 import { MemoryRunStore, SqliteRunStore, type RunEventRecord } from '../src/store/index.js'
@@ -127,6 +127,88 @@ async function startServerWithStore(store: MemoryRunStore, createTask?: Paramete
   })
   servers.push({ close: () => app.close() })
   return await listenFetchable(app)
+}
+
+/**
+ * 一个「真的会停在确认上」的服务：hub 装配了最小 wiring（铸牌只回一个桩串），
+ * 任务发出 `run.start` 之后就 `beginConfirmation` 并等裁决——不经模型、不联网、不靠时序。
+ *
+ * 这条路径存在，是为了让 HTTP 层能拿到一条**有真实确认 id 且仍在等待**的记录：
+ * 只有这种记录，才能把「别人裁决」与「记录不存在」区分开。
+ *
+ * 它**不覆盖**什么（要测这些请去 `confirmation.test.ts`）：
+ * - 真令牌与验签（`signConfirmation`/`verifyConfirmation`）：这里 `mint` 是常量桩；
+ * - `confirmationArgsDigest` 的规范化（`argsHash: 'args-hash-1'` 是编造值，桩 `mint` 忽略参数）；
+ * - 生产 ttl 与过期（这里走 hub 默认 120 秒，没有加速）。
+ * 特别注意：常量 `mint` 意味着「两张卡的令牌不同」这类断言在这里会**假绿**。
+ */
+/**
+ * 第一次 `create` 慢 25ms 的 store：用来把「撞唯一键 → 回读」那条分支从概率变成必然。
+ * 见 `并发提交同一个键 > reads back the winner …`。
+ */
+class RacingStore extends MemoryRunStore {
+  #delayed = false
+
+  override async create(run: Parameters<MemoryRunStore['create']>[0]): Promise<void> {
+    if (!this.#delayed) {
+      this.#delayed = true
+      await new Promise((resolve) => setTimeout(resolve, 25))
+    }
+    return super.create(run)
+  }
+}
+async function startServerWithConfirmations(): Promise<{ base: string; hub: RunHub; store: MemoryRunStore; mintedCount: () => number }> {
+  const store = new MemoryRunStore()
+  let minted = 0
+  const hub = new RunHub({
+    store,
+    confirmations: {
+      // 计数器让「拒绝别人时没铸牌」可测：铸牌是裁决的副作用，不该由被拒的那次发生。
+      mint: () => {
+        minted += 1
+        return 'stub-confirmation-token'
+      },
+      redactArgs: (args) => args,
+    },
+  })
+  const app = createHttpServer({
+    hub,
+    identity: createHeaderIdentityResolver(),
+    heartbeatMs: 60000,
+    logger: false,
+    createTask: (runId, identity) => async (_input, emit) => {
+      const base = { v: 1 as const, runId, at: new Date().toISOString() }
+      emit({
+        ...base,
+        seq: 1,
+        type: 'run.start',
+        payload: { actor: { id: identity.actor.id, name: identity.actor.name }, hasToken: Boolean(identity.authorization) },
+      } as SseEnvelope)
+      const session = await hub.beginConfirmation({
+        runId,
+        stepIndex: 1,
+        tool: 'alarm.close',
+        riskLevel: 'R2',
+        args: { items: [] },
+        argsHash: 'args-hash-1',
+        actorId: identity.actor.id,
+      })
+      await session?.wait
+    },
+  })
+
+  servers.push({ close: () => app.close() })
+  return { base: await listenFetchable(app), hub, store, mintedCount: () => minted }
+}
+
+async function waitForPending(store: MemoryRunStore, runId: string): Promise<{ id: string }> {
+  const deadline = Date.now() + 1000
+  while (Date.now() < deadline) {
+    const [pending] = await store.listPendingConfirmations(runId)
+    if (pending !== undefined) return pending
+    await new Promise((resolve) => setTimeout(resolve, 5))
+  }
+  throw new Error('确认记录未在预期时间内落库')
 }
 
 function parseFrames(text: string): SseEnvelope[] {
@@ -883,5 +965,276 @@ describe('failure diagnostics of the port probe', () => {
     expect((error as Error).message).toContain('监听端口失败，且不是端口占用')
     expect((error as Error).message).toContain('EACCES')
     expect((error as Error).cause).toBeInstanceOf(Error)
+  })
+})
+
+/**
+ * run 级路由一张表：路径、要带的东西、以及「不是自己的 run」时该端点自己给出的错误码。
+ *
+ * 除 confirmations 之外的五条走 `requireOwnedRun`，别人的 run 一律 404 `run_not_found`。
+ *
+ * 两行特殊，各有理由（`apps/server/src/http/guard.ts` 头部注释列了全部五处判据）：
+ * - `cancel` 经 `hub.cancel` 判归属，判完立刻要用 hub 内存里的 controller 去中止（判据与动作同处）；
+ * - `confirmations` 按**确认记录**判归属（先按 id 查记录再比 owner），所以错误码是
+ *   `confirmation_not_found`——同样是 404，但属于那张记录，不属于 run。
+ *   这一行的 `confirmationId` 是编造的，只能撞「记录不存在」，**测不到归属**；
+ *   归属由下面 `确认裁决的归属判据` 那条用例用「真的在等」的记录来钉。
+ *
+ * `events`（SSE）行有两道闸：`requireOwnedRun` 与 `hub.subscribe` 内部各自都会回 404。
+ * 删任何一处，另一处顶上，所以**这一行不能用来证明 guard 存在**——只有两处同时缺失才会红。
+ * 这是已知的、写下来的性质：保留双闸（404 在 hijack 之前比已升级的流好处理），
+ * 但不要拿这一行的绿去推断「SSE 路由的守卫是必要的」。
+ */
+const runRoutes: ReadonlyArray<readonly [string, (runId: string) => string, () => RequestInit, string]> = [
+  ['cancel', (runId) => `${runId}/cancel`, () => ({ method: 'POST' }), 'run_not_found'],
+  [
+    'confirmations',
+    (runId) => `${runId}/confirmations/7d1c0f52-0000-4000-8000-000000000000`,
+    () => ({ method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ decision: 'confirm' }) }),
+    'confirmation_not_found',
+  ],
+  ['detail', (runId) => runId, () => ({}), 'run_not_found'],
+  ['events', (runId) => `${runId}/events`, () => ({}), 'run_not_found'],
+  ['history', (runId) => `${runId}/events/history`, () => ({}), 'run_not_found'],
+  ['invocations', (runId) => `${runId}/invocations`, () => ({}), 'run_not_found'],
+]
+
+describe('run 级路由的归属判据', () => {
+  it('answers 404 for every run-level route when the run belongs to someone else', async () => {
+    const base = await startServer()
+    const runId = await createRun(base)
+
+    // 循环体内只收集：断言写在循环外面，一行坏掉会打出整张表。
+    // 断言写在循环里时，第一行失败就中止，后面的行从未被执行过——那是「表很绿」而不是「表没有洞」。
+    const observed: Array<{ route: string; status: number; error: string | undefined }> = []
+    for (const [route, path, init] of runRoutes) {
+      const response = await fetch(`${base}/runs/${path(runId)}`, {
+        ...init(),
+        headers: { ...(init().headers as Record<string, string> | undefined), ...bob },
+      })
+      const body = (await response.json()) as { error?: string }
+      observed.push({ route, status: response.status, error: body.error })
+    }
+
+    expect(observed).toEqual(runRoutes.map(([route, , , foreignError]) => ({ route, status: 404, error: foreignError })))
+  })
+
+  it('still serves every run-level route to the run owner', async () => {
+    const base = await startServer()
+    const runId = await createRun(base)
+
+    const statuses: Record<string, number> = {}
+    for (const [route, path, init] of runRoutes) {
+      const response = await fetch(`${base}/runs/${path(runId)}`, {
+        ...init(),
+        headers: { ...(init().headers as Record<string, string> | undefined), ...alice },
+      })
+      await response.body?.cancel()
+      statuses[route] = response.status
+    }
+
+    // 按路由名键控，不用下标：表的顺序变了也不该让断言跟着错位。
+    // cancel 可能是 202（还在跑）或 409（已经结束）——两者都说明它穿过了归属闸门。
+    const normalized = Object.fromEntries(Object.entries(statuses).map(([route, status]) => [route, status === 202 || status === 409 ? 'accepted' : status]))
+    expect(normalized).toEqual({
+      cancel: 'accepted',
+      confirmations: 404,
+      detail: 200,
+      events: 200,
+      history: 200,
+      invocations: 200,
+    })
+  })
+})
+
+describe('事件历史的越权读取', () => {
+  it('lets only the owner read a run event history', async () => {
+    const base = await startServer()
+    const runId = await createRun(base)
+    await waitForEvents(base, runId, 3)
+
+    const foreign = await fetch(`${base}/runs/${runId}/events/history`, { headers: bob })
+    const foreignBody = (await foreign.json()) as { error?: string }
+    const own = await fetch(`${base}/runs/${runId}/events/history`, { headers: alice })
+    const ownBody = (await own.json()) as { items: unknown[] }
+
+    // 一条断言同时钉住两侧：别人的 run 拿不到，自己的 run 拿得到且非空。
+    expect({ foreign: { status: foreign.status, error: foreignBody.error }, own: { status: own.status, items: ownBody.items.length > 0 } }).toEqual({
+      foreign: { status: 404, error: 'run_not_found' },
+      own: { status: 200, items: true },
+    })
+  })
+})
+
+describe('确认裁决的归属判据', () => {
+  it('refuses another actor and leaves the record pending, then lets the owner decide', async () => {
+    const { base, hub, store, mintedCount } = await startServerWithConfirmations()
+    const runId = await createRun(base)
+    const pending = await waitForPending(store, runId)
+
+    const decide = async (headers: Record<string, string>): Promise<{ status: number; body: { error?: string; decision?: string } }> => {
+      const response = await fetch(`${base}/runs/${runId}/confirmations/${pending.id}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...headers },
+        body: JSON.stringify({ decision: 'confirm' }),
+      })
+      return { status: response.status, body: (await response.json()) as { error?: string; decision?: string } }
+    }
+
+    const foreign = await decide(bob)
+    // 记录是否还在等 + run 是否还停在等 + 有没有替 bob 铸牌：三处都证明 bob 那次没有副作用。
+    const afterForeign = {
+      pending: (await store.pendingConfirmationById(pending.id)) !== undefined,
+      runStatus: hub.status(runId),
+      minted: mintedCount(),
+    }
+
+    const own = await decide(alice)
+    const afterOwn = (await store.pendingConfirmationById(pending.id)) !== undefined
+
+    expect({
+      foreign: { status: foreign.status, error: foreign.body.error, ...afterForeign },
+      own: { status: own.status, decision: own.body.decision, pendingAfterOwn: afterOwn, minted: mintedCount() },
+    }).toEqual({
+      foreign: { status: 404, error: 'confirmation_not_found', pending: true, runStatus: 'AwaitingConfirmation', minted: 0 },
+      own: { status: 202, decision: 'confirm', pendingAfterOwn: false, minted: 1 },
+    })
+  })
+
+  it('does not hand a decided confirmation to another run id', async () => {
+    const { base, store } = await startServerWithConfirmations()
+    const runA = await createRun(base)
+    const cardA = await waitForPending(store, runA)
+    const decided = await fetch(`${base}/runs/${runA}/confirmations/${cardA.id}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...alice },
+      body: JSON.stringify({ decision: 'confirm' }),
+    })
+
+    // 同一张卡（已裁决）换个 runId 再打一次：结论属于 runA，不该从 runB 的路径泄出去。
+    const runB = await createRun(base)
+    const cross = await fetch(`${base}/runs/${runB}/confirmations/${cardA.id}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...alice },
+      body: JSON.stringify({ decision: 'confirm' }),
+    })
+    const crossBody = (await cross.json()) as { error?: string; decision?: string }
+
+    expect({ decided: decided.status, cross: { status: cross.status, body: crossBody } }).toEqual({
+      decided: 202,
+      cross: { status: 404, body: { error: 'confirmation_not_found' } },
+    })
+  })
+})
+
+describe('并发提交同一个键', () => {
+  it('answers the same run to two concurrent submissions with the same key', async () => {
+    const base = await startServer()
+    const submit = async (): Promise<{ status: number; body: { runId: string; replayed?: boolean } }> => {
+      const response = await fetch(`${base}/runs`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'idempotency-key': 'concurrent-key', ...alice },
+        body: JSON.stringify({ input: '你好' }),
+      })
+      return { status: response.status, body: (await response.json()) as { runId: string; replayed?: boolean } }
+    }
+
+    // 两个请求同时到：一个建、一个撞唯一键后回读。撞键那条走的就是 `routes-runs.ts` 的并发回读分支。
+    const [first, second] = await Promise.all([submit(), submit()])
+
+    expect({
+      statuses: [first.status, second.status],
+      sameRun: first.body.runId === second.body.runId,
+      replayed: [first.body, second.body].filter((body) => body.replayed === true).length >= 1,
+    }).toEqual({ statuses: [202, 202], sameRun: true, replayed: true })
+  })
+
+  it('reads back the winner when the loser of the race hits the unique key', async () => {
+    // 真并发不一定稳定落在「撞键」那条分支上（两个请求的顺序取决于事件循环）。
+    // 这个 store 把**第一次** create 推迟 25ms：两个请求的「按键查重」都会先放行，
+    // 先放行的那条被推迟、后到的先建成功，被推迟的那条回来时必然撞唯一键 —— 分支就确定了。
+    const store = new RacingStore()
+    const base = await startServerWithStore(store, () => async () => {})
+    const submit = async (): Promise<{ status: number; body: { runId: string; replayed?: boolean } }> => {
+      const response = await fetch(`${base}/runs`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'idempotency-key': 'raced-key', ...alice },
+        body: JSON.stringify({ input: '你好' }),
+      })
+      return { status: response.status, body: (await response.json()) as { runId: string; replayed?: boolean } }
+    }
+
+    const [first, second] = await Promise.all([submit(), submit()])
+    const runs = await store.list({ ownerId: 'u1' })
+
+    expect({
+      statuses: [first.status, second.status],
+      sameRun: first.body.runId === second.body.runId,
+      replayed: [first.body, second.body].filter((body) => body.replayed === true).length,
+      stored: runs.length,
+    }).toEqual({ statuses: [202, 202], sameRun: true, replayed: 1, stored: 1 })
+  })
+})
+describe('身份闸门的四种失败', () => {
+  const missing: ReadonlyArray<readonly [string, Record<string, string>, string]> = [
+    ['missing_identity', { authorization: 'Bearer alice-token', 'x-lodestar-permissions': 'alarm:read' }, 'missing_identity'],
+    ['missing_credential', { 'x-lodestar-user': 'v1;id=u1;u=alice', 'x-lodestar-permissions': 'alarm:read' }, 'missing_credential'],
+    ['missing_permissions', { authorization: 'Bearer alice-token', 'x-lodestar-user': 'v1;id=u1;u=alice' }, 'missing_permissions'],
+    // 非法身份走的是「凭证超长」那条：`fetch` 发不出重复请求头，数组头那条分支只能单测。
+    [
+      'invalid_identity',
+      { authorization: `Bearer ${'x'.repeat(8192)}`, 'x-lodestar-user': 'v1;id=u1;u=alice', 'x-lodestar-permissions': 'alarm:read' },
+      'invalid_identity',
+    ],
+  ]
+  // 每个调了 `requireIdentity` 的端点都来一遍。少一个，那一处的 `if (!identity) return`
+  // 就能整行删掉而不红（此后缺头会走 `undefined.actor` → 500）。
+  const targets: ReadonlyArray<readonly [string, (base: string, runId: string) => string, () => RequestInit]> = [
+    [
+      'POST /runs',
+      (base) => `${base}/runs`,
+      () => ({ method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ input: '你好' }) }),
+    ],
+    ['GET /runs', (base) => `${base}/runs`, () => ({})],
+    ['GET /runs/:runId', (base, runId) => `${base}/runs/${runId}`, () => ({})],
+    ['POST /runs/:runId/cancel', (base, runId) => `${base}/runs/${runId}/cancel`, () => ({ method: 'POST' })],
+    [
+      'POST /runs/:runId/confirmations/:confirmationId',
+      (base, runId) => `${base}/runs/${runId}/confirmations/00000000-0000-4000-8000-000000000000`,
+      () => ({ method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ decision: 'confirm' }) }),
+    ],
+    ['GET /runs/by-idempotency-key/:key', (base) => `${base}/runs/by-idempotency-key/some-key`, () => ({})],
+    ['GET /runs/:runId/events/history', (base, runId) => `${base}/runs/${runId}/events/history`, () => ({})],
+    ['GET /runs/:runId/invocations', (base, runId) => `${base}/runs/${runId}/invocations`, () => ({})],
+    ['GET /runs/:runId/events', (base, runId) => `${base}/runs/${runId}/events`, () => ({})],
+    ['GET /capabilities', (base) => `${base}/capabilities`, () => ({})],
+  ]
+
+  it('reports the same four codes on every route that requires identity', async () => {
+    const base = await startServer()
+    const runId = await createRun(base)
+
+    // 同样只收集，断言在双循环之外：40 行一次打全。
+    const observed: Array<{ target: string; status: number; code: string | undefined; hint: string | undefined }> = []
+    for (const [target, url, init] of targets) {
+      for (const [label, headers] of missing) {
+        const response = await fetch(url(base, runId), {
+          ...init(),
+          headers: { ...(init().headers as Record<string, string> | undefined), ...headers },
+        })
+        const body = (await response.json()) as { error?: string }
+        observed.push({
+          target: `${target}/${label}`,
+          status: response.status,
+          code: body.error,
+          hint: response.headers.get('www-authenticate') ?? undefined,
+        })
+      }
+    }
+
+    // 十个端点 × 四种缺失走的是同一个守卫：401、错误码、www-authenticate 一个都不能分叉。
+    expect(observed).toEqual(
+      targets.flatMap(([target]) => missing.map(([label, , code]) => ({ target: `${target}/${label}`, status: 401, code, hint: 'Lodestar' })))
+    )
   })
 })
