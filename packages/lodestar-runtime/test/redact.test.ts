@@ -305,3 +305,101 @@ describe('redact 键名切词', () => {
     })
   })
 })
+
+describe('量词否决：描述数量的键不是凭据', () => {
+  it('数量与上限字段原样保留，数值既不是星号也不是别的脱敏符', () => {
+    const result = redact({
+      maxTokens: 1024,
+      max_tokens: 7,
+      tokenCount: 5,
+      totalTokens: 12,
+      tokenUsage: 3,
+      maxTokenCount: 9,
+      token_limit: 2048,
+      requestSize: 12345,
+    })
+
+    expect(result.value).toEqual({
+      maxTokens: 1024,
+      max_tokens: 7,
+      tokenCount: 5,
+      totalTokens: 12,
+      tokenUsage: 3,
+      maxTokenCount: 9,
+      token_limit: 2048,
+      requestSize: 12345,
+    })
+
+    // 单独钉 maxTokens：只断言「不是 `***`」的话，将来换成别的脱敏符会空过。
+    const kept = (result.value as { maxTokens: unknown }).maxTokens
+    expect(kept).toBe(1024)
+    expect(kept).not.toBe('***')
+    expect(kept).not.toBe('[redacted]')
+    expect(result.truncated).toBe(false)
+  })
+
+  it('业务键仍原样保留：`*Key` 不是凭据，把它盖掉等于丢排障信息', () => {
+    const result = redact({
+      idempotencyKey: 'run:task-1:1',
+      partitionKey: 'p-1',
+      cacheKey: 'c-1',
+      deviceKey: 'dev-9',
+      publicKey: 'pub-1',
+      keyCount: 3,
+    })
+
+    expect(result.value).toEqual({
+      idempotencyKey: 'run:task-1:1',
+      partitionKey: 'p-1',
+      cacheKey: 'c-1',
+      deviceKey: 'dev-9',
+      publicKey: 'pub-1',
+      keyCount: 3,
+    })
+  })
+
+  it('量词只否决它所在的那个键，同一对象里别的凭据照盖', () => {
+    const result = redact({ maxTokens: 1024, accessToken: 't-1', sessionId: 's-1', apiKeyHash: 'h-1' })
+
+    expect(result.value).toEqual({
+      maxTokens: 1024,
+      accessToken: '***',
+      sessionId: '***',
+      apiKeyHash: '***',
+    })
+  })
+
+  it('量词按词等值比较，不做子串：`account` 不等于 `count`', () => {
+    // accountToken 切出 ['account','token']，没有量词词，所以照旧打码。
+    expect(redact({ accountToken: 't-1' }).value).toEqual({ accountToken: '***' })
+    expect(redact({ countable: 'keep' }).value).toEqual({ countable: 'keep' })
+  })
+
+  it('该盖的一个都不丢：R4 里靠「任一词命中」的键仍全部打码', () => {
+    const result = redact({
+      apikey: 'k',
+      privatekey: 'pk',
+      sessionId: 's',
+      session_id: 's',
+      apiKeyHash: 'h',
+      sign: 'sig',
+      auth: 'a',
+      'x-auth': 'a',
+      credentials: 'c',
+      ticket: 'T-1',
+    })
+
+    expect(result.value).toEqual({
+      apikey: '***',
+      privatekey: '***',
+      sessionId: '***',
+      session_id: '***',
+      apiKeyHash: '***',
+      sign: '***',
+      auth: '***',
+      'x-auth': '***',
+      credentials: '***',
+      ticket: '***',
+    })
+  })
+})

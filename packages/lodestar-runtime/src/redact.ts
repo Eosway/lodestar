@@ -9,6 +9,8 @@ export const REDACT_MAX_BYTES = 8192
  *
  * 为什么不再用子串：`sign` 会命中 `designId`、`assignee`、`signalName`，把真实业务字段
  * 打成 `***`——那是静默丢审计信息，比漏盖更糟。
+ *
+ * 命中本表仍不是终点：整键若带量词会被 `QUANTIFIER_WORDS` 否决（见下）。
  */
 const SENSITIVE_WORDS = new Set([
   'token',
@@ -133,10 +135,29 @@ function splitKey(key: string): string[] {
     .map((word) => word.toLowerCase())
 }
 
+/**
+ * 量词：键里出现即说明它在描述**数量或配置**，不是在描述凭据本身。
+ *
+ * 否决是**整键**的，不是只否掉命中的那个词：`maxTokens` 里 `tokens` 仍然命中 `SENSITIVE_WORDS`，
+ * 但整键返回不敏感——一个「令牌上限」不是令牌，排障时连配置值都读不到才是灾难。
+ *
+ * 按词**等值**比较，不做子串：`accountToken` 切出 `['account', 'token']`，`account` 不等于 `count`，
+ * 所以它照旧打码。
+ *
+ * 已知代价：`token_limit`、`totalTokens`、`tokenUsage`、`maxTokenCount` 会一并解盖。这些都是量或配置；
+ * 宁可在「值本身就是凭据、却偏偏取名叫 limit/count」这种不存在的命名上漏，也不新盖 `*Key`——
+ * `idempotencyKey`、`partitionKey` 正是排障要看的字段，把它们打成 `***` 是拿一个缺陷换另一个。
+ */
+const QUANTIFIER_WORDS = new Set(['max', 'min', 'count', 'total', 'length', 'size', 'limit', 'usage', 'num', 'number'])
+
 function isSensitiveKey(key: string): boolean {
+  const words = splitKey(key)
+
+  // 量词否决优先级最高，且整键生效。
+  if (words.some((word) => QUANTIFIER_WORDS.has(word))) return false
+
   if (SENSITIVE_CHINESE_PARTS.some((part) => key.includes(part))) return true
 
-  const words = splitKey(key)
   if (words.some((word) => SENSITIVE_WORDS.has(word))) return true
 
   return words.some((word, index) => {
