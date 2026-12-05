@@ -490,6 +490,116 @@ describe('终态校正：事件是视图，库是权威', () => {
   })
 })
 
+describe('提交键与无响应重试', () => {
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  const networkError = () => new LodestarError('NETWORK_ERROR', '请求失败：fetch failed')
+
+  const subscriber = () =>
+    vi.fn(async (_runId: string, options: { onEvent: (event: SseEnvelope) => void }) => {
+      options.onEvent(envelope(1, 'run.end', { status: 'completed' }))
+    })
+
+  it('没拿到响应时用同一个键重试一次，第二次只用剩余预算', async () => {
+    // 真实失败也要耗时：burn 5ms，让「第二次用剩余预算」这条断言有意义（否则两次取到同一个毫秒）。
+    const createRun = vi
+      .fn()
+      .mockImplementationOnce(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 5))
+        throw networkError()
+      })
+      .mockResolvedValueOnce({ runId: 'run-1' })
+    const client = { createRun, subscribeEvents: subscriber() } as unknown as LodestarClient
+
+    const scope = effectScope()
+    const run = scope.run(() => useLodestarRun(client))!
+    await run.start('查报警')
+    await flushPromises()
+
+    expect(createRun).toHaveBeenCalledTimes(2)
+    const [first, second] = createRun.mock.calls as unknown as [string, { idempotencyKey: string; timeoutMs: number }][]
+    expect(second[0]).toBe(first[0])
+    expect(second[1].idempotencyKey).toBe(first[1].idempotencyKey)
+    expect(first[1].timeoutMs).toBeLessThanOrEqual(20_000)
+    expect(second[1].timeoutMs).toBeGreaterThan(0)
+    expect(second[1].timeoutMs).toBeLessThan(20_000)
+    // 重试成功后按正常路径继续：拿到 runId 并开始订阅（终态校正另有用例覆盖）。
+    expect(run.runId.value).toBe('run-1')
+    scope.stop()
+  })
+
+  it('每条用户消息一个键：两次 start 的键不同', async () => {
+    const createRun = vi.fn(async () => ({ runId: 'run-1' }))
+    const client = { createRun, subscribeEvents: subscriber() } as unknown as LodestarClient
+
+    const scope = effectScope()
+    const run = scope.run(() => useLodestarRun(client))!
+    await run.start('第一次')
+    await run.start('第二次')
+    await flushPromises()
+
+    const keys = (createRun.mock.calls as unknown as [string, { idempotencyKey: string }][]).map((call) => call[1].idempotencyKey as string)
+    expect(keys).toHaveLength(2)
+    expect(keys[0]).not.toBe(keys[1])
+    scope.stop()
+  })
+
+  it('这一轮已中止时不再重试', async () => {
+    const holder: { run?: ReturnType<typeof useLodestarRun> } = {}
+    const createRun = vi.fn(async () => {
+      holder.run?.stop()
+      throw networkError()
+    })
+    const client = { createRun, cancelRun: vi.fn(async () => {}), subscribeEvents: subscriber() } as unknown as LodestarClient
+
+    const scope = effectScope()
+    holder.run = scope.run(() => useLodestarRun(client))!
+    await holder.run.start('查报警')
+    await flushPromises()
+
+    expect(createRun).toHaveBeenCalledTimes(1)
+    expect(holder.run.status.value).toBe('stopped')
+    scope.stop()
+  })
+
+  it('有 HTTP 状态的错误不重试', async () => {
+    const createRun = vi.fn(async () => {
+      throw new LodestarError('INVALID_ARGUMENT', '入参不合法')
+    })
+    const client = { createRun, subscribeEvents: subscriber() } as unknown as LodestarClient
+
+    const scope = effectScope()
+    const run = scope.run(() => useLodestarRun(client))!
+    await run.start('查报警')
+    await flushPromises()
+
+    expect(createRun).toHaveBeenCalledTimes(1)
+    expect(run.error.value?.code).toBe('INVALID_ARGUMENT')
+    scope.stop()
+  })
+
+  it('预算耗尽后不再重试', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-05T00:00:00.000Z'))
+    const createRun = vi.fn(async () => {
+      vi.setSystemTime(Date.now() + 20_001)
+      throw networkError()
+    })
+    const client = { createRun, subscribeEvents: subscriber() } as unknown as LodestarClient
+
+    const scope = effectScope()
+    const run = scope.run(() => useLodestarRun(client))!
+    await run.start('查报警')
+    await flushPromises()
+
+    expect(createRun).toHaveBeenCalledTimes(1)
+    expect(run.status.value).toBe('failed')
+    scope.stop()
+  })
+})
+
 describe('Lodestar components', () => {
   it('Composer 提交非空输入后清空', async () => {
     const wrapper = mount(LodestarComposer)

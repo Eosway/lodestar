@@ -41,6 +41,30 @@ const RECONCILE_RETRY_DELAY_MS = 300
 /** 确认倒计时的刷新间隔：界面显示到秒，1s 足够；不引入定时库。 */
 const CONFIRMATION_TICK_MS = 1000
 
+/** 提交一次 run 的总预算：首发 + 至多一次重试合计，重试用剩下的量。 */
+const CREATE_RUN_BUDGET_MS = 20_000
+
+/**
+ * 一次提交一个键，重试复用同一个。
+ *
+ * `crypto.randomUUID` 只在安全上下文（https / localhost）里存在；非安全上下文退化成
+ * 时间戳 + 随机串，仍满足「同一轮内唯一、跨轮不同」的用途——服务端只拿它做去重，不验强度。
+ */
+function newIdempotencyKey(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') return crypto.randomUUID()
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`
+}
+
+/**
+ * 只有「没拿到任何 HTTP 响应」才值得重试。
+ *
+ * 请求可能已经到达服务端（写进去了、响应丢了），用同一个提交键重放由服务端去重；
+ * 有 HTTP 状态码的错误（4xx/5xx）说明服务端已经表态，重试只会把同一个拒绝再演一遍。
+ */
+function withoutResponse(caught: unknown): boolean {
+  return caught instanceof LodestarError && caught.code === 'NETWORK_ERROR'
+}
+
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
@@ -366,15 +390,31 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
     status.value = 'creating'
     messages.value.push({ id: `user-${Date.now()}`, role: 'user', text })
     controller = new AbortController()
+    const signal = controller.signal
+
+    // 同步生成：`sending` 的守卫靠 `status === 'creating'`，这里不能插入 await。
+    const idempotencyKey = newIdempotencyKey()
+    const startedAt = Date.now()
+    const remainingBudget = (): number => CREATE_RUN_BUDGET_MS - (Date.now() - startedAt)
 
     try {
-      const created = await client.createRun(text)
+      let created: Awaited<ReturnType<LodestarClient['createRun']>>
+      try {
+        created = await client.createRun(text, { idempotencyKey, timeoutMs: remainingBudget() })
+      } catch (caught) {
+        // 只在「没有任何 HTTP 响应」且这一轮还活着、预算还有剩时重试一次，键不变。
+        // 一轮作废的唯一入口是 `abortActive()`，它必定 abort 这个 signal（generation 同步前进），
+        // 所以这里只判 signal：判据只留一个，删掉它就必须有用例变红。
+        const remaining = remainingBudget()
+        if (!withoutResponse(caught) || signal.aborted || remaining <= 0) throw caught
+        created = await client.createRun(text, { idempotencyKey, timeoutMs: remaining })
+      }
       if (myGeneration !== generation) return
 
       runId.value = created.runId
       status.value = 'streaming'
       await client.subscribeEvents(created.runId, {
-        signal: controller.signal,
+        signal,
         onEvent: (event) => handleEvent(event, myGeneration, created.runId),
       })
 
