@@ -7,41 +7,74 @@
  *
  * 注意 `--include-active` 的代价：仍在执行的 run 的事件也会被清掉，之后 hub 继续写会从新的
  * seq 累积，审计会出现断档。这是显式选择的结果，不做拦截。
+ *
+ * 库锁：打开库时会先抢 `<db>.lock`（与 `apps/server/src/db-lock.ts` 同一判据）。服务在跑时抢不到
+ * → 以非零码退出，不自动接管活着的锁。**dry-run 也抢锁**：它读的是同一份数据，读到一半被写会给出
+ * 错的计划数——所以「只想看看」不是绕过排他的理由。
+ *
+ * 结构说明：`main()` 是纯逻辑（参数、注入的 `openStore` 与 `layout`、两个输出流）。这样「抢不到锁
+ * 怎么退」能被测试真的调用——CI 里 `pnpm test` 跑在 `pnpm build` 之前，直接 spawn 这个脚本会因为
+ * 缺少 `dist/` 而失败。所有对 `dist/` 的依赖都在直接执行的那一支里动态 import。
  */
 import process from 'node:process'
+import { pathToFileURL } from 'node:url'
 
-import { databaseBanner, databaseLocation, DEFAULT_DATABASE_PATH, SqliteRunStore } from '../dist/index.js'
+import { describeLockFailure } from './prune-lock.mjs'
 
-function readArg(name) {
-  const index = process.argv.indexOf(name)
-  return index >= 0 ? process.argv[index + 1] : undefined
-}
+/**
+ * @param {{
+ *   argv: readonly string[],
+ *   env: Record<string, string | undefined>,
+ *   openStore: (databasePath: string) => { prunePlan: Function, prune: Function, close: Function },
+ *   layout: {
+ *     defaultPath: string,
+ *     location: (configured: string) => { absolute: string, configured: string, cwd: string },
+ *     banner: (location: { absolute: string, configured: string, cwd: string }) => readonly string[],
+ *   },
+ *   stdout?: { write(chunk: string): unknown },
+ *   stderr?: { write(chunk: string): unknown },
+ * }} options
+ */
+export async function main({ argv, env, openStore, layout, stdout = process.stdout, stderr = process.stderr }) {
+  const readArg = (name) => {
+    const index = argv.indexOf(name)
+    return index >= 0 ? argv[index + 1] : undefined
+  }
 
-// 与启动同一条解析：默认值取 DEFAULT_DATABASE_PATH，绝对路径由 databaseLocation 算（同一个函数）。
-// 这里**必须**把绝对路径打出来：清理脚本静默按 cwd 找库时，清错库比跑错库严重。
-const databasePath = readArg('--db') ?? process.env.LODESTAR_DB_PATH ?? DEFAULT_DATABASE_PATH
-const days = Number(readArg('--days') ?? 30)
-const apply = process.argv.includes('--yes')
-const includeActive = process.argv.includes('--include-active')
-const confirmActive = process.argv.includes('--confirm-active')
+  // 与启动同一条解析：默认值取启动的常量，绝对路径由同一个函数算（都在 `layout` 里注入）。
+  // 这里**必须**把绝对路径打出来：清理脚本静默按 cwd 找库时，清错库比跑错库严重。
+  const databasePath = readArg('--db') ?? env.LODESTAR_DB_PATH ?? layout.defaultPath
+  const days = Number(readArg('--days') ?? 30)
+  const apply = argv.includes('--yes')
+  const includeActive = argv.includes('--include-active')
+  const confirmActive = argv.includes('--confirm-active')
 
-function write(line) {
-  process.stdout.write(`${line}\n`)
-}
+  const write = (line) => {
+    stdout.write(`${line}\n`)
+  }
 
-async function main() {
   if (!Number.isInteger(days) || days < 1) {
-    process.stderr.write('--days 必须是正整数\n')
+    stderr.write('--days 必须是正整数\n')
     return 1
   }
 
   const cutoff = new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString()
-  const location = databaseLocation(databasePath)
-  for (const line of databaseBanner(location)) write(line)
+  for (const line of layout.banner(layout.location(databasePath))) write(line)
   write(`截止时间：${cutoff}`)
   write(`范围：${includeActive ? '终态 + 非终态（--include-active）' : '仅终态 run（默认）'}`)
+  if (!apply) write('说明：dry-run 也抢占库锁——读计划时同样排他，否则读到一半被写会给出错的计划数。')
 
-  const store = new SqliteRunStore(databasePath)
+  let store
+  try {
+    // 抢锁发生在 `new DatabaseSync` 之前：抢不到时连库都不会被打开，更不会改动任何行。
+    store = openStore(databasePath)
+  } catch (error) {
+    const failure = describeLockFailure(error)
+    if (failure === undefined) throw error
+    stderr.write(`${failure.message}\n`)
+    return failure.exitCode
+  }
+
   try {
     const plan = await store.prunePlan(cutoff, { includeActive })
 
@@ -66,7 +99,7 @@ async function main() {
       for (const run of plan.activeRuns) write(`  ${run.id}  ${run.status}`)
       write('注意：这些 run 的事件会被清掉，之后继续写入会从新的 seq 累积，审计将出现断档。')
       if (!confirmActive) {
-        process.stderr.write('存在非终态 run：确认要一并归档，请追加 --confirm-active（与 --include-active 一起用）。未做任何修改。\n')
+        stderr.write('存在非终态 run：确认要一并归档，请追加 --confirm-active（与 --include-active 一起用）。未做任何修改。\n')
         return 2
       }
     }
@@ -80,8 +113,39 @@ async function main() {
     write(`已归档 ${result.archivedRuns} 个 run，删除 ${result.deletedEvents} 条事件。`)
     return 0
   } finally {
+    // close() 同时释放库锁（task-123），所以释放只需要这一个出口。
     store.close()
   }
 }
 
-process.exitCode = await main()
+/**
+ * 生产装配：真库 + 库锁，陈旧锁被接管时把 warn 打到 stderr。
+ * `dist/` 在这里动态 import：只有真的执行命令时才需要构建产物。
+ */
+export async function createSqliteStoreOpener(stderr) {
+  const { SqliteRunStore } = await import('../dist/index.js')
+  return (databasePath) =>
+    new SqliteRunStore(databasePath, {
+      lock: {
+        warn(_fields, message) {
+          stderr.write(`警告：${message}\n`)
+        },
+      },
+    })
+}
+
+// 只在被直接执行时跑：`process.argv[1]` 是本文件。被测试 import 时不动 `process.exitCode`。
+if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const dist = await import('../dist/index.js')
+  const layout = {
+    defaultPath: dist.DEFAULT_DATABASE_PATH,
+    location: (configured) => dist.databaseLocation(configured),
+    banner: (location) => dist.databaseBanner(location),
+  }
+  process.exitCode = await main({
+    argv: process.argv,
+    env: process.env,
+    layout,
+    openStore: await createSqliteStoreOpener(process.stderr),
+  })
+}

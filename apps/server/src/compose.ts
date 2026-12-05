@@ -35,6 +35,7 @@ import {
 } from './env.js'
 import { createHttpServer, type CapabilitiesView } from './http.js'
 import { createDevIdentityResolver, createHeaderIdentityResolver, type IdentityResolver, type RequestIdentity } from './identity.js'
+import { DatabaseLockedError } from './db-lock.js'
 import { createLogger, DEFAULT_LOG_LEVEL, logLevelErrorMessage, parseLogLevel, type ServerLogger } from './logging.js'
 import { createModelService, type ModelConfig } from './model.js'
 import { parseScopePolicy, scopeLog, type ScopePolicy } from './scope-policy.js'
@@ -549,7 +550,7 @@ export async function bootstrap(env: EnvSource, deps: BootstrapDeps = {}): Promi
   let app: FastifyInstance | undefined
   let started: Composed | undefined
   try {
-    const openStore = deps.openStore ?? ((databasePath: string) => new SqliteRunStore(databasePath))
+    const openStore = deps.openStore ?? ((databasePath: string) => new SqliteRunStore(databasePath, { lock: logger }))
     store = openStore(settings.databasePath)
     const opened = store
 
@@ -683,6 +684,8 @@ export interface StartupFailureDeps {
 export function reportStartupFailure(error: unknown, deps: StartupFailureDeps = {}): never {
   const logger = createLogger({ level: 'error', destination: deps.destination ?? process.stderr })
   if (error instanceof EnvError) logger.error(error.fields ?? {}, error.message)
+  // 库被占用不是配置错，但同样是「启动就该失败」：文案要直接出现在 stderr 首行，不能埋进 err 对象里。
+  else if (error instanceof DatabaseLockedError) logger.error({ lockPath: error.lockPath, pid: error.pid, holder: error.holder }, error.message)
   else logger.error({ err: error }, '启动失败')
 
   const exit: (code: number) => never = deps.exit ?? ((code: number) => process.exit(code))

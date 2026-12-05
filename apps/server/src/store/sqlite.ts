@@ -4,6 +4,7 @@ import { DatabaseSync } from 'node:sqlite'
 
 import { TERMINAL_STATUSES, type ErrorCode, type SseEventType, type TaskStatus } from '@eosway/lodestar-spec'
 
+import { acquireDatabaseLock, type DbLock, type DbLockLogger } from '../db-lock.js'
 import { RunAlreadyTerminalError, StoreBusyError } from './errors.js'
 import type {
   ConfirmationDecisionKind,
@@ -271,6 +272,13 @@ const SQLITE_LOCKED = 6
 export interface SqliteRunStoreOptions {
   /** 写锁等待上限（毫秒）；缺省 5000，0 表示立刻失败。 */
   readonly busyTimeoutMs?: number
+  /**
+   * 库锁：缺省开启（`${databasePath}.lock`），传 `false` 关掉。
+   *
+   * 传 logger 才能看到「接管陈旧锁」那句 warn；不传就是静默接管（测试装配常见）。
+   * 内存装配（`MemoryRunStore`）不参与——它没有「同一个库」可争。
+   */
+  readonly lock?: false | DbLockLogger
 }
 
 function isBusyError(error: unknown): boolean {
@@ -314,11 +322,44 @@ function isThenable(value: unknown): boolean {
  */
 export class SqliteRunStore implements RunStore {
   readonly #db: DatabaseSync
+  readonly #lock: DbLock | undefined
 
   constructor(path: string, options: SqliteRunStoreOptions = {}) {
     ensureParent(path)
-    this.#db = new DatabaseSync(path)
+    // 先抢锁再开库：抢不到就什么都不留下（连一次建表都不该发生）。
+    this.#lock = options.lock === false ? undefined : acquireDatabaseLock(path, { logger: options.lock === undefined ? undefined : options.lock })
+    try {
+      this.#db = new DatabaseSync(path)
+    } catch (error) {
+      // 开库失败要把刚抢到的锁还回去，否则这份库会被一把没人持有的锁挡住。
+      this.#lock?.release()
+      throw error
+    }
     const busyTimeoutMs = Math.max(0, Math.trunc(options.busyTimeoutMs ?? DEFAULT_BUSY_TIMEOUT_MS))
+    try {
+      this.#initSchema(busyTimeoutMs)
+    } catch (error) {
+      // 初始化（PRAGMA / 建表 / 补列）失败也要还锁：否则这把锁挡住的下一个进程就是**自己**的第二次启动。
+      // 收尾本身再失败也不能顶掉原始错误——那个才是要报给运维的原因；次生错误挂在非枚举字段上。
+      const swallow = (secondary: unknown): void => {
+        Object.defineProperty(error, 'cleanupError', { value: secondary, configurable: true, enumerable: false, writable: true })
+      }
+      try {
+        this.#db.close()
+      } catch (closeError) {
+        swallow(closeError)
+      }
+      try {
+        this.#lock?.release()
+      } catch (releaseError) {
+        swallow(releaseError)
+      }
+      throw error
+    }
+  }
+
+  /** PRAGMA 与迁移：失败时由构造函数还锁并原样抛出。 */
+  #initSchema(busyTimeoutMs: number): void {
     this.#db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs}`)
     this.#db.exec('PRAGMA foreign_keys = ON')
     this.#db.exec('PRAGMA journal_mode = WAL')
@@ -851,6 +892,11 @@ export class SqliteRunStore implements RunStore {
   }
 
   close(): void {
-    this.#db.close()
+    try {
+      this.#db.close()
+    } finally {
+      // 库关没关成功，锁都要还：留着它就等于宣布「这个库永远有人在写」。
+      this.#lock?.release()
+    }
   }
 }

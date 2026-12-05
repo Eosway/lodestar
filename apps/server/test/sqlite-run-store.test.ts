@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -5,6 +6,7 @@ import { DatabaseSync } from 'node:sqlite'
 
 import { afterEach, describe, expect, it } from 'vitest'
 
+import { lockPathFor } from '../src/db-lock.js'
 import { runWrite, SqliteRunStore, StoreBusyError, type InvocationFilter, type SqliteRunStoreOptions } from '../src/store/index.js'
 
 const dirs: string[] = []
@@ -261,6 +263,41 @@ describe('SqliteRunStore', () => {
     }
   })
 
+  it('构造期初始化失败也还锁：建索引抛错后锁消失，第二次构造能成功', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'lodestar-sqlite-'))
+    dirs.push(dir)
+    const path = join(dir, 'runs.db')
+
+    // 造一个「开库成功、初始化失败」的库：把 `runs` 做成视图，`CREATE INDEX ... ON runs` 会说
+    // 「views may not be indexed」。这正是 R26 探针指出的窗口——`new DatabaseSync` 过了，PRAGMA/迁移没过。
+    const broken = new DatabaseSync(path)
+    try {
+      broken.exec('CREATE VIEW runs AS SELECT 1 AS id')
+    } finally {
+      broken.close()
+    }
+
+    // 不匹配 SQLite 的具体措辞：那是版本的实现细节，不是我们的契约。
+    expect(() => new SqliteRunStore(path)).toThrow()
+
+    // 锁必须被还回去：否则挡住的是自己的下一次启动。
+    expect(existsSync(lockPathFor(path))).toBe(false)
+
+    // 修好这个库后再构造：若上个失败路径漏了锁，这里会被「已被进程 N 占用」挡住。
+    const repair = new DatabaseSync(path)
+    try {
+      repair.exec('DROP VIEW runs')
+    } finally {
+      repair.close()
+    }
+    const reopened = new SqliteRunStore(path)
+    try {
+      expect(await reopened.get('nope')).toBeUndefined()
+    } finally {
+      reopened.close()
+    }
+  })
+
   it('prune 第二步失败时整体回滚，不留「已归档、事件未删」的中间态', async () => {
     await withStore(async ({ store, path }) => {
       await store.create({ ...run, id: 'old', taskId: 'old', status: 'Completed', createdAt: '2026-01-01T00:00:00.000Z' })
@@ -421,6 +458,10 @@ describe('SqliteRunStore', () => {
 
   it('updateStatus 写入后不回读：调用方不取返回值时不再多读一次', async () => {
     const handle = await openStore()
+    // 同一路径同时开两个 store 会被库锁拒绝（那正是 task-123 的行为）：先关掉再开第二个。
+    const { path } = handle
+    handle.close()
+
     class CountingStore extends SqliteRunStore {
       getCalls = 0
 
@@ -430,7 +471,7 @@ describe('SqliteRunStore', () => {
       }
     }
 
-    const store = new CountingStore(handle.path)
+    const store = new CountingStore(path)
     try {
       await store.create(run)
       await store.updateStatus('run-1', 'Running')
@@ -440,7 +481,6 @@ describe('SqliteRunStore', () => {
       expect((await store.get('run-1'))?.status).toBe('Running')
     } finally {
       store.close()
-      handle.close()
     }
   })
 
