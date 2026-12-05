@@ -135,22 +135,41 @@ describe('compileCapset', () => {
     ).toThrow(CapsetLoadError)
   })
 
-  it('写类工具必须有 successWhen 或 verify', () => {
+  it('写类工具缺 verify 时装载失败，successWhen 不能顶替', () => {
     const closeManifest = { ...manifest, capabilities: { supported: ['alarm.close'] } }
-    const badBinding = { ...closeBinding, request: { type: 'http', method: 'POST', path: '/api/alert/data/close' } }
+    // closeBinding 自带 successWhen：旧规则下能过，新规则必须拦下——「回 0 就当成功」不是后置核验。
+    const attempt = () =>
+      compileCapset(files({ manifest: closeManifest, tools: { 'alarm.close.json': closeTool }, bindings: { 'alarm.close.json': closeBinding } }), schemas)
 
-    expect(() =>
-      compileCapset(files({ manifest: closeManifest, tools: { 'alarm.close.json': closeTool }, bindings: { 'alarm.close.json': badBinding } }), schemas)
-    ).toThrow(CapsetLoadError)
+    expect(attempt).toThrow(CapsetLoadError)
+    try {
+      attempt()
+    } catch (error) {
+      expect((error as CapsetLoadError).issues).toEqual([
+        {
+          file: 'bindings/alarm.close.json',
+          path: '/bindings/alarm.close/verify',
+          message: '写类工具必须声明后置核验 verify：alarm.close',
+        },
+      ])
+    }
   })
 
-  it('verify.tool 必须存在且为只读工具', () => {
+  it('只读工具缺 verify 不受约束', () => {
+    // queryBinding 没有 verify：写类才必需，读类不误伤。
+    const capset = compileCapset(files(), schemas)
+
+    expect(capset.registry.names()).toEqual(['alarm.query'])
+  })
+
+  it('只读工具上声明 verify 时目标同样要过校验（成员内看不到就挂起）', () => {
     const badBinding = {
       ...queryBinding,
       verify: { tool: 'ghost.query', args: {}, expect: { path: '$.ok', equals: true } },
     }
+    const capset = compileCapset(files({ bindings: { 'alarm.query.json': badBinding } }), schemas)
 
-    expect(() => compileCapset(files({ bindings: { 'alarm.query.json': badBinding } }), schemas)).toThrow(CapsetLoadError)
+    expect(capset.pendingVerifies).toEqual([{ tool: 'alarm.query', target: 'ghost.query', file: 'bindings/alarm.query.json' }])
   })
 
   it('按 inputSchema 生成入参校验器', () => {
@@ -385,6 +404,52 @@ describe('path 占位与 pathParams 的对称性', () => {
   })
 })
 
+describe('写类工具的后置核验目标', () => {
+  const ackTool = { ...closeTool, name: 'alarm.ack', title: '确认报警', permissions: ['alarm:read', 'alarm:ack'] }
+  const verifyTo = (tool: string) => ({ tool, args: { ids: '$.ids' }, expect: { path: '$.ok', equals: true } })
+  const writeManifest = { ...manifest, capabilities: { supported: ['alarm.query', 'alarm.close', 'alarm.ack'] } }
+  /** 两个写类工具都声明了 verify，只把 `alarm.close` 的目标换掉，问题因此能唯一归属。 */
+  const writeFiles = (target: string): CapsetFiles => ({
+    manifest: writeManifest,
+    tools: { 'alarm.query.json': queryTool, 'alarm.close.json': closeTool, 'alarm.ack.json': ackTool },
+    bindings: {
+      'alarm.query.json': queryBinding,
+      'alarm.close.json': { ...closeBinding, verify: verifyTo(target) },
+      'alarm.ack.json': { tool: 'alarm.ack', request: { type: 'http', method: 'POST', path: '/api/alert/data/ack' }, verify: verifyTo('alarm.query') },
+    },
+  })
+
+  it('核验目标指向只读工具时正常装载', () => {
+    const capset = compileCapset(writeFiles('alarm.query'), schemas)
+
+    expect(capset.registry.names()).toEqual(['alarm.query', 'alarm.close', 'alarm.ack'])
+  })
+
+  it('核验目标不能是写类工具', () => {
+    const attempt = () => compileCapset(writeFiles('alarm.ack'), schemas)
+
+    expect(attempt).toThrow(CapsetLoadError)
+    try {
+      attempt()
+    } catch (error) {
+      expect((error as CapsetLoadError).issues).toEqual([
+        {
+          file: 'bindings/alarm.close.json',
+          path: '/bindings/alarm.close/verify/tool',
+          message: '核验工具必须是只读工具：alarm.ack',
+        },
+      ])
+    }
+  })
+
+  it('成员里找不到的核验目标先挂起，留给装配层按合并 registry 判', () => {
+    // 单包编译时没有兄弟成员，「找不到」不等于「不存在」，所以这里不报错、只记录。
+    const capset = compileCapset(writeFiles('ghost.query'), schemas)
+
+    expect(capset.pendingVerifies).toEqual([{ tool: 'alarm.close', target: 'ghost.query', file: 'bindings/alarm.close.json' }])
+  })
+})
+
 const pumpTool = { ...queryTool, name: 'pump.query', domain: 'pump', permissions: ['pump:read'] }
 const pumpBinding = { tool: 'pump.query', request: { type: 'http', method: 'GET', path: '/api/pump/list' } }
 const pumpManifest = { name: 'water-pump', version: '0.2.0', requiresKernel: '>=0.0.0', capabilities: { supported: ['pump.query'] } }
@@ -511,5 +576,83 @@ describe('compileIndex', () => {
     const nested = { ...manifest, members: [{ dir: 'alarm' }] }
 
     expect(() => compileCapset(files({ manifest: nested }), schemas)).toThrow(CapsetLoadError)
+  })
+
+  describe('跨成员的核验目标', () => {
+    const verifyTo = (tool: string) => ({ tool, args: {}, expect: { path: '$.ok', equals: true } })
+    const readerTool = { ...queryTool, name: 'lookup.read', domain: 'lookup', permissions: ['lookup:read'] }
+    const syncTool = { ...closeTool, name: 'data.sync', domain: 'data', permissions: ['data:read', 'data:sync'] }
+
+    /** `alarm` 成员的写工具把核验指向另一个成员里的工具。 */
+    const writerMember = (target: string) =>
+      compileCapset(
+        {
+          manifest: { ...manifest, capabilities: { supported: ['alarm.close'] } },
+          tools: { 'alarm.close.json': closeTool },
+          bindings: { 'alarm.close.json': { ...closeBinding, verify: verifyTo(target) } },
+        },
+        schemas
+      )
+
+    const dataMember = () =>
+      compileCapset(
+        {
+          manifest: { ...manifest, name: 'water-data', capabilities: { supported: ['data.sync', 'lookup.read'] } },
+          tools: { 'data.sync.json': syncTool, 'lookup.read.json': readerTool },
+          bindings: {
+            'data.sync.json': { tool: 'data.sync', request: { type: 'http', method: 'POST', path: '/api/data/sync' }, verify: verifyTo('lookup.read') },
+            'lookup.read.json': { tool: 'lookup.read', request: { type: 'http', method: 'GET', path: '/api/lookup' } },
+          },
+        },
+        schemas
+      )
+
+    const indexOf = (target: string) =>
+      compileIndex(
+        indexFiles([{ dir: 'alarm' }, { dir: 'data' }]),
+        [
+          { dir: 'alarm', compiled: writerMember(target) },
+          { dir: 'data', compiled: dataMember() },
+        ],
+        schemas
+      )
+
+    it('目标在兄弟成员里时按合并后的 registry 通过', () => {
+      const index = indexOf('lookup.read')
+
+      expect(index.registry.get('alarm.close')?.binding.verify?.tool).toBe('lookup.read')
+    })
+
+    it('合并后仍然找不到才失败，问题带成员来源', () => {
+      expect(() => indexOf('ghost.read')).toThrow(CapsetLoadError)
+      try {
+        indexOf('ghost.read')
+      } catch (error) {
+        expect((error as CapsetLoadError).issues).toEqual([
+          {
+            source: 'alarm',
+            file: 'bindings/alarm.close.json',
+            path: '/bindings/alarm.close/verify/tool',
+            message: '核验工具不存在：ghost.read',
+          },
+        ])
+      }
+    })
+
+    it('跨成员指向写类工具同样被拒', () => {
+      expect(() => indexOf('data.sync')).toThrow(CapsetLoadError)
+      try {
+        indexOf('data.sync')
+      } catch (error) {
+        expect((error as CapsetLoadError).issues).toEqual([
+          {
+            source: 'alarm',
+            file: 'bindings/alarm.close.json',
+            path: '/bindings/alarm.close/verify/tool',
+            message: '核验工具必须是只读工具：data.sync',
+          },
+        ])
+      }
+    })
   })
 })

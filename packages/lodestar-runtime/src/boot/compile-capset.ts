@@ -99,6 +99,14 @@ export interface CompileCapsetOptions {
   readonly dataScopePolicy?: DataScopePolicy
 }
 
+/** 成员里判不了、要等合并 registry 才能定性的核验目标（跨成员引用）。 */
+export interface PendingVerify {
+  readonly tool: string
+  readonly target: string
+  /** binding 文件，报问题时指回原文件。 */
+  readonly file: string
+}
+
 function endpointOf(name: string, source: CapsetSource, member: string | undefined): DataScopeEndpoint {
   return {
     name,
@@ -161,6 +169,34 @@ function pathParamIssues(binding: Binding, file: string): CapsetIssue[] {
   }
 
   return issues
+}
+
+/**
+ * 写类工具必须有后置核验：`verify` 回答「写完之后凭什么认为它生效了」，没有它只能靠后端口头保证。
+ *
+ * 目标必须是只读工具。目标**在不在**这里不下结论：成员是各自编译的，兄弟成员的工具这时还看不见，
+ * 缺的那一半交给 `compileIndex` 按合并后的 registry 判（见 `pendingVerifies`）。
+ */
+function verifyIssues(
+  tool: ToolManifest,
+  binding: Binding,
+  file: string,
+  tools: ReadonlyMap<string, ToolManifest>
+): { readonly issues: CapsetIssue[]; readonly pending?: PendingVerify } {
+  const verify = binding.verify
+  if (verify === undefined) {
+    if (!isWriteKind(tool.kind)) return { issues: [] }
+    return { issues: [{ file, path: `/bindings/${tool.name}/verify`, message: `写类工具必须声明后置核验 verify：${tool.name}` }] }
+  }
+
+  const target = tools.get(verify.tool)
+  if (!target) {
+    return { issues: [], pending: { tool: tool.name, target: verify.tool, file } }
+  }
+  if (isWriteKind(target.kind)) {
+    return { issues: [{ file, path: `/bindings/${tool.name}/verify/tool`, message: `核验工具必须是只读工具：${verify.tool}` }] }
+  }
+  return { issues: [] }
 }
 
 function uncoveredOf(manifest: AssetManifest, member: string | undefined, bindings: Readonly<Record<string, unknown>>): readonly UncoveredBinding[] {
@@ -258,6 +294,8 @@ export interface CompiledLeaf {
   readonly diagnostics: readonly CapsetDiagnostic[]
   /** 端点数据范围盘点；`require` 下在这里拦装载，`off` 下供启动日志统计。 */
   readonly dataScopes: DataScopeReport
+  /** 本包判不了的核验目标；`compileIndex` 按合并 registry 接着判。 */
+  readonly pendingVerifies: readonly PendingVerify[]
 }
 
 /** 组合编译产物：成员已展开成扁平注册表。 */
@@ -399,6 +437,7 @@ export function compileCapset(files: CapsetFiles, schemas: SchemaSet, options: C
   const validators = createValidators(schemas)
   const issues: CapsetIssue[] = []
   const diagnostics: CapsetDiagnostic[] = []
+  const pendingVerifies: PendingVerify[] = []
 
   if (!validators.capset(files.manifest)) {
     issues.push(...issuesOf(validators, 'capset', 'capset.json'))
@@ -524,26 +563,16 @@ export function compileCapset(files: CapsetFiles, schemas: SchemaSet, options: C
     if (!isWriteKind(tool.kind) && ['PUT', 'PATCH', 'DELETE'].includes(method)) {
       issues.push({ file: bindingFiles.get(name) ?? `bindings/${name}.json`, path: '/request/method', message: `只读工具不能使用 ${method}：${name}` })
     }
-    if (isWriteKind(tool.kind) && binding.request.successWhen === undefined && binding.verify === undefined) {
-      issues.push({ file: bindingFiles.get(name) ?? `bindings/${name}.json`, path: '/request', message: `写类工具必须声明 successWhen 或 verify：${name}` })
-    }
 
     const extractFile = bindingFiles.get(name) ?? `bindings/${name}.json`
+    const verifyCheck = verifyIssues(tool, binding, extractFile, tools)
+    issues.push(...verifyCheck.issues)
+    if (verifyCheck.pending !== undefined) pendingVerifies.push(verifyCheck.pending)
     issues.push(...pathParamIssues(binding, extractFile))
     for (const [key, expression] of Object.entries(binding.request.extract ?? {})) {
       const problem = extractPathProblem(expression)
       if (problem !== undefined) {
         issues.push({ file: extractFile, path: `/request/extract/${key}`, message: `extract 表达式非法：${String(expression)}（${problem}）` })
-      }
-    }
-
-    const verifyTool = binding.verify?.tool
-    if (verifyTool !== undefined) {
-      const target = tools.get(verifyTool)
-      if (!target) {
-        issues.push({ file: bindingFiles.get(name) ?? `bindings/${name}.json`, path: '/verify/tool', message: `核验工具不存在：${verifyTool}` })
-      } else if (isWriteKind(target.kind)) {
-        issues.push({ file: bindingFiles.get(name) ?? `bindings/${name}.json`, path: '/verify/tool', message: `核验工具必须是只读工具：${verifyTool}` })
       }
     }
 
@@ -564,7 +593,7 @@ export function compileCapset(files: CapsetFiles, schemas: SchemaSet, options: C
   for (const [name, tool] of tools)
     registry.register({ manifest: tool, binding: bindings.get(name)!, validateInput: inputs.get(name), validateOutput: outputs.get(name) })
 
-  return { kind: 'leaf', manifest, registry, diagnostics, dataScopes }
+  return { kind: 'leaf', manifest, registry, diagnostics, dataScopes, pendingVerifies }
 }
 
 /**
@@ -674,6 +703,30 @@ export function compileIndex(
     }
 
     mergedMembers.push({ dir: ref.dir, manifest: compiled.manifest, toolCount: compiled.registry.names().length })
+  }
+
+  // 成员各自编译时看不见兄弟工具，核验目标到这里按合并后的 registry 一次性定性。
+  for (const input of members) {
+    for (const pending of input.compiled.pendingVerifies) {
+      const target = registry.get(pending.target)
+      if (target === undefined) {
+        issues.push({
+          source: input.dir,
+          file: pending.file,
+          path: `/bindings/${pending.tool}/verify/tool`,
+          message: `核验工具不存在：${pending.target}`,
+        })
+        continue
+      }
+      if (isWriteKind(target.manifest.kind)) {
+        issues.push({
+          source: input.dir,
+          file: pending.file,
+          path: `/bindings/${pending.tool}/verify/tool`,
+          message: `核验工具必须是只读工具：${pending.target}`,
+        })
+      }
+    }
   }
 
   if (issues.length > 0) throw new CapsetLoadError(issues)
