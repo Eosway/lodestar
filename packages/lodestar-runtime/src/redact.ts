@@ -56,8 +56,15 @@ const PHONE_PATTERN = /(?<!\d)1[3-9]\d{9}(?!\d)/g
 /** 身份证：18 位，保留前 6 后 2。 */
 const ID_CARD_PATTERN = /(?<!\d)\d{17}[\dXx](?![\dXx])/g
 
-/** `Bearer <token>` / `Basic <base64>`：整段换成 `<scheme> ***`。 */
-const CREDENTIAL_PATTERN = /(Bearer|Basic)\s+[A-Za-z0-9\-._~+/]+=*/gi
+/**
+ * `Bearer <token>` / `Basic <base64>`：整段换成 `<scheme> ***`。
+ *
+ * 凭据段至少 8 个字符：真实凭据（token、`user:pass` 的 base64）都远长于此，
+ * 而英文散文里的 `a basic plan`、`bearer of good news` 只有 4 个字母，两害相权取
+ * 「少打几个字」而不是「把业务字段打残」——审计载荷被打成 `basic ***` 之后没人
+ * 能还原它本来是什么。
+ */
+const CREDENTIAL_PATTERN = /(Bearer|Basic)\s+[A-Za-z0-9\-._~+/]{8,}=*/gi
 
 const TRUNCATED_SUFFIX = '…（截断）'
 

@@ -71,6 +71,21 @@ describe('redact 文本打码', () => {
     })
   })
 
+  it('散文里的 basic/bearer 不被打码：凭据段不足 8 个字符', () => {
+    const result = redact({
+      plan: 'this is a basic plan',
+      prose: 'bearer of good news',
+      // 同一段话里真有凭据时，只有凭据被打掉
+      mixed: 'we use a basic plan with Basic dXNlcjpwYXNz',
+    })
+
+    expect(result.value).toEqual({
+      plan: 'this is a basic plan',
+      prose: 'bearer of good news',
+      mixed: 'we use a basic plan with Basic ***',
+    })
+  })
+
   it('Basic 之后的 base64 同样整段打码', () => {
     const result = redact({
       note: 'Authorization: Basic dXNlcjpwYXNz 之后还有正文',
