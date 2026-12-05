@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process'
-import { cpSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -70,5 +70,28 @@ describe('the production wiring of the prune script (createSqliteStoreOpener)', 
 
     expect(result.status).toBe(3)
     expect(result.stderr).toContain('锁文件 somewhere/runs.db.lock')
+  })
+
+  /**
+   * 直接执行的判据不能要求「argv[1] 与 import.meta.url 字面相等」：Node 把模块 URL 解析成真实路径，
+   * 而 argv[1] 是调用方写的字符串。macOS 的 `/var` → `/private/var` 符号链接让两者在 CI 上必然不等，
+   * 脚本于是以 0 退出、什么都不做（现象：`expected +0 to be 3`）。这条用例从**符号链接目录**里调用，
+   * 让「argv[1] 不是真实路径」成为常态，而不依赖某台机器的 /tmp 恰好是链接。
+   */
+  it('still recognises itself when invoked through a symlinked path', () => {
+    const { root, script } = scaffold()
+    const linkRoot = mkdtempSync(join(tmpdir(), 'lodestar-opener-link-'))
+    dirs.push(linkRoot)
+    const linked = join(linkRoot, 'via-link')
+    symlinkSync(root, linked, process.platform === 'win32' ? 'junction' : 'dir')
+
+    const result = spawnSync(process.execPath, [join(linked, 'scripts', 'prune-runs.mjs'), '--db', 'x.db'], {
+      cwd: linked,
+      encoding: 'utf8',
+    })
+
+    expect(result.status).toBe(3)
+    expect(result.stderr).toContain('服务或另一个进程正在写这个库（进程 999）')
+    void script
   })
 })

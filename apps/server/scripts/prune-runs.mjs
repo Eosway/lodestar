@@ -16,8 +16,9 @@
  * 怎么退」能被测试真的调用——CI 里 `pnpm test` 跑在 `pnpm build` 之前，直接 spawn 这个脚本会因为
  * 缺少 `dist/` 而失败。所有对 `dist/` 的依赖都在直接执行的那一支里动态 import。
  */
+import { realpathSync } from 'node:fs'
 import process from 'node:process'
-import { pathToFileURL } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 import { describeLockFailure } from './prune-lock.mjs'
 
@@ -134,8 +135,25 @@ export async function createSqliteStoreOpener(stderr) {
     })
 }
 
-// 只在被直接执行时跑：`process.argv[1]` 是本文件。被测试 import 时不动 `process.exitCode`。
-if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href) {
+/**
+ * 只在被直接执行时跑；被 import 时不动 `process.exitCode`。
+ *
+ * 不能直接比较 `import.meta.url === pathToFileURL(process.argv[1]).href`：Node 把 ESM 模块 URL
+ * **解析成真实路径**，而 `process.argv[1]` 是调用方写的那个字符串。macOS 上 `os.tmpdir()` 给的
+ * `/var/folders/...` 是 `/private/var/...` 的符号链接，两者不相等，脚本于是什么都不做、以 0 退出——
+ * 这正是 macOS CI 上那两条用例拿到 `expected +0 to be 3` 的原因。所以两边都过 `realpathSync`。
+ */
+function invokedDirectly() {
+  if (process.argv[1] === undefined) return false
+  try {
+    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))
+  } catch {
+    // 任何一边取不到真实路径（文件被删除、权限异常）时退回字面比较，宁可漏跑也不误跑。
+    return import.meta.url === pathToFileURL(process.argv[1]).href
+  }
+}
+
+if (invokedDirectly()) {
   const dist = await import('../dist/index.js')
   const layout = {
     defaultPath: dist.DEFAULT_DATABASE_PATH,
