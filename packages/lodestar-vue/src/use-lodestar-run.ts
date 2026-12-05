@@ -126,8 +126,16 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
   let controller: AbortController | undefined
   let generation = 0
   let sawRunEnd = false
-  /** 事件流给出的终态；校正与再校正都以它为「事件视图」。 */
+  /** 事件流给出的终态；校正与再校正都以它为「事件视图」。连接断掉时它可能始终缺位。 */
   let eventTerminal: LodestarTerminalStatus | undefined
+  /**
+   * 事件流提前断了（没收到 `run.end`，或订阅抛错）。
+   *
+   * 它只表示「本地不再有事件可读」，不是结论：结论仍然只能由权威校正给。
+   * 存在的意义是给 `reconcile()` 一个显式的进入条件——否则没有 `run.end` 时
+   * `eventTerminal` 一直缺位，校正永远发不出去。
+   */
+  let streamLost = false
   /** 在飞的校正请求；同一时刻最多一个，避免补发把请求叠起来。 */
   let reconcileInFlight: Promise<void> | undefined
   /**
@@ -152,6 +160,7 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
     eventTerminal = undefined
     reconcileInFlight = undefined
     sawRunEnd = false
+    streamLost = false
   }
 
   function finalize(next: LodestarRunStatus, failure?: LodestarUiError): void {
@@ -159,7 +168,9 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
     for (const message of messages.value) message.streaming = false
     for (const tool of tools.value) {
       if (tool.status !== 'running') continue
-      tool.status = next === 'completed' ? 'error' : 'cancelled'
+      // 成功的 run 里还挂着 `running` 的工具卡＝这一轮没等到它的结局，不是失败：
+      // 「状态未知」画成红叉会让一次成功收口看起来像出事了。
+      tool.status = next === 'completed' ? 'unknown' : 'cancelled'
     }
     status.value = next
     controller = undefined
@@ -194,13 +205,16 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
   /**
    * 读一次权威记录；失败即把终态降级为未权威（`record-unavailable`），返回 `undefined`。
    * 与校正主流程分开，是因为竞态重试要读第二次，而失败的处置完全相同。
+   *
+   * `eventStatus` 缺位（连接断掉、从未收到 `run.end`）时没有「事件视图」可降级：
+   * 此时 `terminal` 保持 `undefined`，界面只说「状态待确认」，不猜。
    */
-  async function readRecord(myGeneration: number, targetRunId: string, eventStatus: LodestarTerminalStatus): Promise<RunDetail | undefined> {
+  async function readRecord(myGeneration: number, targetRunId: string, eventStatus: LodestarTerminalStatus | undefined): Promise<RunDetail | undefined> {
     try {
       return await client.getRun(targetRunId, { timeoutMs: RECONCILE_TIMEOUT_MS })
     } catch (caught) {
       if (myGeneration !== generation) return undefined
-      markProvisional(eventStatus, 'record-unavailable', uiError(caught))
+      if (eventStatus !== undefined) markProvisional(eventStatus, 'record-unavailable', uiError(caught))
       return undefined
     }
   }
@@ -209,8 +223,10 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
    * 用库记录校正事件终态。库里还是非终态属**正常竞态**（终态写入略晚于 `run.end`），
    * 只做一次退避重试（`RECONCILE_RETRY_DELAY_MS`），仍非终态才降级为 `record-pending` 并停在 `Verifying`；
    * 全程不做轮询——收敛是服务端 `reconcile` 的职责，客户端只负责别撒谎。
+   *
+   * `eventStatus` 缺位时没有可对照的事件视图：不报 divergence，也不 `markProvisional`。
    */
-  async function reconcileTerminal(myGeneration: number, targetRunId: string, eventStatus: LodestarTerminalStatus): Promise<void> {
+  async function reconcileTerminal(myGeneration: number, targetRunId: string, eventStatus: LodestarTerminalStatus | undefined): Promise<void> {
     const first = await readRecord(myGeneration, targetRunId, eventStatus)
     if (myGeneration !== generation || first === undefined) return
 
@@ -223,14 +239,15 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
       record = retried
       if (!isTerminal(record.run.status)) {
         // 读早了，不是矛盾：不报 divergence，终态仍未确认，`status` 留在 `Verifying`。
-        markProvisional(eventStatus, 'record-pending')
+        if (eventStatus !== undefined) markProvisional(eventStatus, 'record-pending')
         return
       }
     }
 
     const recordStatus = record.run.status
     const settled = UI_TERMINAL_OF[recordStatus]
-    const divergence = settled === eventStatus ? undefined : { runId: targetRunId, eventStatus, recordStatus }
+    // 没有事件视图时不存在「不一致」：连接断了，只说明本地没读到，不是两种说法的对撞。
+    const divergence = eventStatus === undefined || settled === eventStatus ? undefined : { runId: targetRunId, eventStatus, recordStatus }
     if (divergence) reportDivergence(divergence)
     // 不变式：先落 status，再落 terminal，保证观察到 authoritative 时两者已一致。
     if (settled !== status.value) finalize(settled)
@@ -240,16 +257,43 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
     if (settled === 'completed') {
       error.value = undefined
     } else if (record.run.errorCode !== undefined) {
-      error.value = { code: record.run.errorCode, message: `终态以服务端记录为准（事件流报告 ${eventStatus}）` }
+      error.value = { code: record.run.errorCode, message: `终态以服务端记录为准（事件流报告 ${eventStatus ?? '未收口'}）` }
     }
   }
 
-  function startReconcile(myGeneration: number, targetRunId: string, eventStatus: LodestarTerminalStatus): Promise<void> {
+  function startReconcile(myGeneration: number, targetRunId: string, eventStatus: LodestarTerminalStatus | undefined): Promise<void> {
     const tracked = reconcileTerminal(myGeneration, targetRunId, eventStatus).finally(() => {
       if (reconcileInFlight === tracked) reconcileInFlight = undefined
     })
     reconcileInFlight = tracked
     return tracked
+  }
+
+  /**
+   * 事件流提前断了（没收到 `run.end`，或订阅抛错）。
+   *
+   * 本地不再有事件可读，但**这一轮的结论只能由库给**（decision 26）：这里只落 `verifying`
+   * ——spec 既有相位，含义是「连接中断，任务状态待确认」——再发一次校正，绝不自己宣布 failed。
+   * `error` 照旧保留，消费方据此区分「为什么在确认」（`STREAM_ERROR` / 网络错误）。
+   */
+  function markStreamLost(myGeneration: number, failure: LodestarUiError): void {
+    if (myGeneration !== generation) return
+    // 已经有权威结论时，连接断掉不改变它。
+    if (terminal.value?.authoritative === true) return
+
+    const targetRunId = runId.value
+    if (targetRunId === undefined) {
+      // 连 runId 都没有：库里没有可读的对象，这才允许直接下结论。
+      finalize('failed', failure)
+      return
+    }
+
+    streamLost = true
+    if (!error.value) error.value = failure
+    for (const message of messages.value) message.streaming = false
+    status.value = 'verifying'
+    controller = undefined
+    if (reconcileInFlight === undefined) startReconcile(myGeneration, targetRunId, eventTerminal)
   }
 
   function stopConfirmationTimer(): void {
@@ -442,7 +486,8 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
       })
 
       if (myGeneration !== generation) return
-      if (!sawRunEnd) finalize('failed', { code: 'STREAM_ERROR', message: '事件流在 run.end 前结束' })
+      // 流在 run.end 前结束：本地只是读不到事件了，这一轮到底成没成要问库。
+      if (!sawRunEnd) markStreamLost(myGeneration, { code: 'STREAM_ERROR', message: '事件流在 run.end 前结束' })
       // 校正自行发射、结果落在 terminal 上：start() 的语义是「提交并开始跟踪」，
       // 不为一网络请求延长它的生命周期；需要确定结果的调用方走 reconcile()。
     } catch (caught) {
@@ -454,6 +499,12 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
         finalize('stopped')
         return
       }
+      // 订阅期出错：请求已经落地（有 runId），断的是「读」这一侧，结论仍然只能问库。
+      // 只有「还没拿到 runId」时才可能连可读对象都没有，那一支保持原样。
+      if (runId.value !== undefined) {
+        markStreamLost(myGeneration, uiError(caught))
+        return
+      }
       // 没拿到响应、也还没有 runId：请求可能已经到达服务端。留住这一轮的 {text, key}，
       // 用户重发同一句时复用它，服务端按 (actor, key) 去重，把既有的那个 run 还回来。
       if (withoutResponse(caught) && runId.value === undefined) replayableSubmission = { text, key: idempotencyKey }
@@ -461,17 +512,22 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
     }
   }
 
-  /** 主动再校正：重连补发同一条 `run.end` 走的是同一条路径，这里供 UI 手动重试。 */
+  /**
+   * 主动再校正：重连补发同一条 `run.end` 走的是同一条路径，这里供 UI 手动重试。
+   *
+   * 进入条件是「已收口 **或** 连接已断」：正常流式过程中不去打扰服务端，但连接断掉时
+   * 已经没有 `eventTerminal` 可等，再不给一条路就等于把这一轮永远留在 `verifying`。
+   */
   async function reconcile(): Promise<LodestarTerminal | undefined> {
     const targetRunId = runId.value
-    const eventStatus = eventTerminal
-    if (targetRunId === undefined || eventStatus === undefined) return terminal.value
+    if (targetRunId === undefined) return terminal.value
+    if (eventTerminal === undefined && !streamLost) return terminal.value
     if (reconcileInFlight !== undefined) {
       await reconcileInFlight
       return terminal.value
     }
     if (terminal.value?.authoritative === true) return terminal.value
-    await startReconcile(generation, targetRunId, eventStatus)
+    await startReconcile(generation, targetRunId, eventTerminal)
     return terminal.value
   }
 

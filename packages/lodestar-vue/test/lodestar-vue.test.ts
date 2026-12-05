@@ -19,6 +19,9 @@ function runDetail(status: TaskStatus, errorCode?: ErrorCode): RunDetail {
   }
 }
 
+/** 退避重试是 300ms（`RECONCILE_RETRY_DELAY_MS`）：等过它才能断言「读了几次/仍非终态」。 */
+const RECONCILE_RETRY_WAIT_MS = 400
+
 /**
  * 断言终态已校正，并顺带钉住 decision 26 的不变式：
  * `authoritative === true` 时 `status` 必须等于 `terminal.status`。
@@ -119,9 +122,11 @@ it('stop 收口 streaming 消息与 running 工具', async () => {
   scope.stop()
 })
 
-it('EOF 未收到 run.end 判失败', async () => {
+it('EOF 未收到 run.end 不宣布失败，落 verifying 并问库一次', async () => {
+  const getRun = vi.fn(async () => runDetail('Running'))
   const client = {
     createRun: vi.fn(async () => ({ runId: 'run-1' })),
+    getRun,
     subscribeEvents: vi.fn(async (_runId: string, options: { onEvent: (event: SseEnvelope) => void }) => {
       options.onEvent(envelope(1, 'message.delta', { text: '半截' }))
     }),
@@ -132,9 +137,62 @@ it('EOF 未收到 run.end 判失败', async () => {
   await run.start('查报警')
   await flushPromises()
 
-  expect(run.status.value).toBe('failed')
+  // 事件流断了只说明「本地读不到」：不能替服务端宣布失败（它可能已经 Completed）。
+  expect(run.status.value).toBe('verifying')
+  expect(run.terminal.value).toBeUndefined()
   expect(run.error.value?.code).toBe('STREAM_ERROR')
   expect(run.messages.value[1]?.streaming).toBe(false)
+  expect(getRun).toHaveBeenCalledTimes(1)
+
+  // 库里还是 Running：退避重试一次仍非终态，就停在 verifying —— 不退回 failed，也不编一个终态。
+  await new Promise((resolve) => setTimeout(resolve, RECONCILE_RETRY_WAIT_MS))
+  expect(getRun).toHaveBeenCalledTimes(2)
+  expect(run.status.value).toBe('verifying')
+  expect(run.terminal.value).toBeUndefined()
+  scope.stop()
+})
+
+it('EOF 后校正到 Completed：成功收口，且残留工具卡不是红叉', async () => {
+  const client = {
+    createRun: vi.fn(async () => ({ runId: 'run-1' })),
+    getRun: vi.fn(async () => runDetail('Completed')),
+    subscribeEvents: vi.fn(async (_runId: string, options: { onEvent: (event: SseEnvelope) => void }) => {
+      options.onEvent(envelope(1, 'tool.start', { toolCallId: 'call-a', toolName: 'alarm.query', kind: 'business.query' }))
+      options.onEvent(envelope(2, 'message.delta', { text: '半截' }))
+    }),
+  } as unknown as LodestarClient
+
+  const scope = effectScope()
+  const run = scope.run(() => useLodestarRun(client))!
+  await run.start('查报警')
+  await flushPromises()
+
+  expect(run.status.value).toBe('completed')
+  expect(expectAuthoritative(run.terminal.value, run.status.value).status).toBe('completed')
+  // 连接中断留下的那条 error 是过期信息：库说成功就必须清掉。
+  expect(run.error.value).toBeUndefined()
+  // 没等到 tool.end 的卡＝状态未知，不许画成失败。
+  expect(run.tools.value[0]?.status).toBe('unknown')
+  scope.stop()
+})
+
+it('订阅抛错且库仍非终态：停在 verifying，不退回 failed', async () => {
+  const client = {
+    createRun: vi.fn(async () => ({ runId: 'run-1' })),
+    getRun: vi.fn(async () => runDetail('Running')),
+    subscribeEvents: vi.fn(async () => {
+      throw new LodestarError('NETWORK_ERROR', '可重试的网络错误', { retryable: true })
+    }),
+  } as unknown as LodestarClient
+
+  const scope = effectScope()
+  const run = scope.run(() => useLodestarRun(client))!
+  await run.start('查报警')
+  await flushPromises()
+
+  expect(run.status.value).toBe('verifying')
+  expect(run.terminal.value).toBeUndefined()
+  expect(run.error.value?.code).toBe('NETWORK_ERROR')
   scope.stop()
 })
 
@@ -741,6 +799,11 @@ describe('Lodestar components', () => {
     expect(listWrapper.text()).toContain('查报警')
     expect(listWrapper.text()).toContain('共 3 条')
     expect(listWrapper.text()).toContain('alarm.query')
+
+    // 状态未知不是失败：文案要中性，`data-status` 也不能被写成 error。
+    const unknownWrapper = mount(LodestarToolCard, { props: { tool: { ...tool, status: 'unknown' as const } } })
+    expect(unknownWrapper.text()).toContain('状态未知')
+    expect(unknownWrapper.attributes('data-status')).toBe('unknown')
   })
 })
 

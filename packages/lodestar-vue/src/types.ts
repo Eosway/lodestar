@@ -8,6 +8,8 @@ import type { Ref, ShallowRef } from 'vue'
  * **不变式**：`status` 只表示「已经过权威确认的状态」——`completed | failed | cancelled | expired`
  * 这四个终态只会由权威校正写入。`run.end` 到达时先落 `verifying`（服务端 `#finalizeRun` 的真实相位），
  * 校正未确认就停在 `verifying`，不会为了「看起来结束」而提前宣布终态。
+ * 连接提前断掉（没收到 `run.end`、订阅抛错）同样落 `verifying` 并发一次校正：读不到事件
+ * 不等于失败，那一轮的结论一样只能由库给。
  * 要判断「终态是否已确认」，唯一依据是 `terminal.authoritative`。
  */
 export type LodestarRunStatus = 'idle' | 'creating' | 'streaming' | 'verifying' | 'completed' | 'failed' | 'stopped' | 'cancelled' | 'expired'
@@ -68,7 +70,12 @@ export interface LodestarToolState {
   readonly toolCallId?: string
   readonly name: string
   readonly kind?: string
-  status: 'running' | 'ok' | 'error' | 'cancelled'
+  /**
+   * 工具卡的结局。`unknown` 只由本包在「run 已 Completed、但这张卡没等到 `tool.end`」时写上：
+   * 那一刻我们确实不知道它成没成，画成 `error` 会让一次成功收口看起来像出事了。
+   * 它是显示层的中性值，不进 spec / SSE 契约。
+   */
+  status: 'running' | 'ok' | 'error' | 'cancelled' | 'unknown'
   readonly argsSummary?: Record<string, unknown>
   elapsedMs?: number
 }

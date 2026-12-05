@@ -49,6 +49,7 @@ const { status, messages, tools, start } = useLodestarRun(client, {
 - 库里有终态时以库为准，`terminal.status` 可以当事实用；
 - 读库失败时 `reason: 'record-unavailable'`，`status` 停在 `verifying`；库里还是非终态（例如仍是 `Running`）时先做**一次**退避重试（300ms），仍非终态才 `reason: 'record-pending'`，`status` 继续停在 `verifying`。**只重试一次，绝不轮询**——收敛是服务端 `reconcile` 的职责，客户端只负责别撒谎；
 - 非终态响应属**正常竞态**（终态写入略晚于 `run.end`），不回调 `onDivergence`；只有「库里已落终态且与事件终态不同」才回调 `onDivergence({ runId, eventStatus, recordStatus })`，缺省落一条 `console.warn`，回调抛错不影响收敛；
+- **连接断了也走校正**：事件流在 `run.end` 之前结束（`STREAM_ERROR`）或订阅抛错时，`status` 同样落 `verifying`、保留 `error`，并发起一次校正——此时没有事件终态可比对，因此不判 divergence、不写 `provisionalStatus`。拿不到终态就停在 `verifying`，**不退回 `failed`**：连不上不等于任务失败，宣布失败本身就是撒谎。只有连 `runId` 都还没有（提交阶段就失败）才落 `failed`；
 - `reconcile()` 供上层再校正（重连补发的 `run.end` 会自动走同一条路径）；
 - 校正**不阻塞** `start()`：`start()` 的语义是「提交并开始跟踪」，`run.end` 一到就收口事件，校正结果落在 `terminal` 上。`await run.start()` 返回时 `terminal` 可能还是 `read-in-flight`、`status` 是 `verifying`；需要确定结果就 `await run.reconcile()`。
 
