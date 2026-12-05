@@ -17,10 +17,10 @@ import type { FastifyInstance } from 'fastify'
 export type LoadedCapset = Awaited<ReturnType<typeof loadCapsetFromDisk>>
 
 import { createAgentRunner, renderSummary, type AgentRunnerOptions } from './agent-runner.js'
-import { EnvError, readOptionalNumber, readRequired, readWriteTools, type EnvSource, type WriteToolsMode } from './env.js'
+import { EnvError, readBoundedInteger, readOptionalNumber, readRequired, readWriteTools, type EnvSource, type WriteToolsMode } from './env.js'
 import { createHttpServer, type CapabilitiesView } from './http.js'
 import { createDevIdentityResolver, createHeaderIdentityResolver, type IdentityResolver, type RequestIdentity } from './identity.js'
-import { createLogger, type ServerLogger } from './logging.js'
+import { createLogger, DEFAULT_LOG_LEVEL, logLevelErrorMessage, parseLogLevel, type ServerLogger } from './logging.js'
 import { createModelService, type ModelConfig } from './model.js'
 import { parseScopePolicy, scopeLog, type ScopePolicy } from './scope-policy.js'
 import { RunHub, type ConfirmationWiring, type RunTask } from './run-hub.js'
@@ -31,7 +31,18 @@ import { wireWriteTools, type WithheldTool } from './write-tools.js'
 
 export type { ServerLogger }
 
+import type { Writable } from 'node:stream'
+
 export type IdentityMode = 'header' | 'dev'
+
+/** dev 身份模式下的固定身份：四个字段都在 `readSettings` 里归一化，`compose` 只消费。 */
+export interface DevIdentitySettings {
+  readonly id: string
+  readonly name?: string
+  /** 已按 `,` 切分并 trim 过；空串与空白项已被丢弃。 */
+  readonly permissions: readonly string[]
+  readonly authorization?: string
+}
 
 /** 从注入的 env 解析出来的全部配置。解析会失败（抛 `EnvError`），装配本身不会。 */
 export interface ServerSettings {
@@ -47,7 +58,20 @@ export interface ServerSettings {
   readonly confirmationSecretProblem?: string
   readonly runTimeoutMs: number
   readonly maxToolCalls: number
+  readonly logLevel: string
+  readonly devIdentity: DevIdentitySettings
   readonly model: ModelConfig
+}
+
+/**
+ * `readSettings` 的两段产物：`settings` 是配置，`warnings` 是「按未配置处理」的记录。
+ *
+ * `warnings` 不挂在 `ServerSettings` 上：配置对象只描述配置，表现层（打几条日志、什么级别）
+ * 由启动边界决定。两者分开后，`compose` 只需要 `settings`，不会顺手把日志也打了。
+ */
+export interface ParsedSettings {
+  readonly settings: ServerSettings
+  readonly warnings: readonly string[]
 }
 
 const LOOPBACK_HOSTS = ['127.0.0.1', 'localhost', '::1']
@@ -57,8 +81,16 @@ const LOOPBACK_HOSTS = ['127.0.0.1', 'localhost', '::1']
  *
  * 这是「非法配置必须死在开库之前」的落点：`new SqliteRunStore(path)` 一构造就建表落盘，
  * 校验晚于它就会留下一个建好表的空库。启动边界先调它，再建库。
+ *
+ * 空白与缺省是两件事（decision 35 的既有约定：空密钥等于公开密钥）：
+ * - 未设置 → 用默认值，不吭声；
+ * - 空白（`PORT=` 这种引用未定义变量的常见形态）→ 用默认值，但**必须**留一条 warning，
+ *   因为「运维以为配了值、实际没配」正是这类变量最危险的地方；
+ * - 非空且非法 → `EnvError`，一行文案点名变量与允许范围。
  */
-export function readSettings(env: EnvSource): ServerSettings {
+export function readSettings(env: EnvSource): ParsedSettings {
+  const warnings: string[] = []
+
   const backendBaseUrl = readRequired(env, 'BACKEND_BASE_URL')
   const capsetDir = readRequired(env, 'CAPSET_DIR')
 
@@ -85,36 +117,64 @@ export function readSettings(env: EnvSource): ServerSettings {
     throw new EnvError('header 身份模式绑定非回环地址必须显式设置 TRUSTED_GATEWAY=true', { host, variable: 'HOST' })
   }
 
+  // 端口是唯一能「静默改变服务对外形态」的配置：`Number('')` 是 0，Node 会分配随机端口，
+  // 日志照打 listening，运维以为在 8080。所以它必须是整数且落在 1..65535。
+  const port = readBoundedInteger(env, 'PORT', 8080, { min: 1, max: 65535 }, warnings)
+  // 墙钟与步数上限：负数/0 都只会变成「永不超时」「一个工具都不许调」这类静默故障。
+  const runTimeoutMs = readBoundedInteger(env, 'LODESTAR_RUN_TIMEOUT_MS', 60_000, { min: 1 }, warnings)
+  const maxToolCalls = readBoundedInteger(env, 'LODESTAR_MAX_TOOL_CALLS', 8, { min: 1 }, warnings)
+
+  const logLevel = parseLogLevel(env.LOG_LEVEL)
+  if (logLevel === undefined) {
+    throw new EnvError(logLevelErrorMessage(env.LOG_LEVEL), { variable: 'LOG_LEVEL', value: env.LOG_LEVEL })
+  }
+
   // 空串（引用未定义变量就是空串）与纯空白等同「未配置」：空密钥等于公开密钥，模型可以自己铸牌。
   const confirmationSecret = normalizeConfirmationSecret(env.LODESTAR_CONFIRMATION_SECRET)
 
+  // dev 身份的四个字段在这里归一化：`compose` 只消费 `settings`，不再回头读 env。
+  const permissions = (env.ACTOR_PERMISSIONS ?? 'alarm:read')
+    .split(',')
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0)
+
   return {
-    backendBaseUrl,
-    capsetDir,
-    databasePath: env.LODESTAR_DB_PATH ?? '.data/lodestar.db',
-    host,
-    port: Number(env.PORT ?? 8080),
-    identityMode,
-    scopePolicy,
-    writeToolsMode,
-    confirmationSecret,
-    confirmationSecretProblem: confirmationSecretProblem(confirmationSecret),
-    runTimeoutMs: readOptionalNumber(env, 'LODESTAR_RUN_TIMEOUT_MS') ?? 60000,
-    maxToolCalls: readOptionalNumber(env, 'LODESTAR_MAX_TOOL_CALLS') ?? 8,
-    model: {
-      baseUrl: readRequired(env, 'MODEL_BASE_URL'),
-      apiKey: readRequired(env, 'MODEL_API_KEY'),
-      modelId: readRequired(env, 'MODEL_ID'),
-      reasoning: env.MODEL_REASONING === 'true',
-      contextWindow: readOptionalNumber(env, 'MODEL_CONTEXT_WINDOW'),
-      maxTokens: readOptionalNumber(env, 'MODEL_MAX_TOKENS'),
+    settings: {
+      backendBaseUrl,
+      capsetDir,
+      databasePath: env.LODESTAR_DB_PATH ?? '.data/lodestar.db',
+      host,
+      port,
+      identityMode,
+      scopePolicy,
+      writeToolsMode,
+      confirmationSecret,
+      confirmationSecretProblem: confirmationSecretProblem(confirmationSecret),
+      runTimeoutMs,
+      maxToolCalls,
+      logLevel,
+      devIdentity: {
+        id: env.ACTOR_ID ?? 'dev-user',
+        name: env.ACTOR_NAME,
+        permissions,
+        authorization: env.BACKEND_AUTHORIZATION,
+      },
+      model: {
+        baseUrl: readRequired(env, 'MODEL_BASE_URL'),
+        apiKey: readRequired(env, 'MODEL_API_KEY'),
+        modelId: readRequired(env, 'MODEL_ID'),
+        reasoning: env.MODEL_REASONING === 'true',
+        contextWindow: readOptionalNumber(env, 'MODEL_CONTEXT_WINDOW'),
+        maxTokens: readOptionalNumber(env, 'MODEL_MAX_TOKENS'),
+      },
     },
+    warnings,
   }
 }
 
 export interface ComposeInput {
-  /** 配置来源。`compose` 只读它，不读 `process.env`。 */
-  readonly env: EnvSource
+  /** 已解析的配置。`compose` 不读 env、不重解析——否则「空白回退」这类 warning 会被算两次。 */
+  readonly settings: ServerSettings
   readonly capset: LoadedCapset
   readonly store: RunStore
   readonly logger: ServerLogger
@@ -152,8 +212,7 @@ export interface Composed {
  * 「含写工具 / 含 degraded 诊断 / 预置非终态 run」的夹具，并直接断言接线。
  */
 export async function compose(input: ComposeInput): Promise<Composed> {
-  const { env, capset, store, logger } = input
-  const settings = readSettings(env)
+  const { settings, capset, store, logger } = input
 
   // 扣下发生在注册表交给模型之前：注册表、写类清单、能力面三处都取自 `wire`，这是唯一入口。
   const wire = wireWriteTools(capset, settings.writeToolsMode)
@@ -212,10 +271,10 @@ export async function compose(input: ComposeInput): Promise<Composed> {
   const identity: IdentityResolver =
     settings.identityMode === 'dev'
       ? createDevIdentityResolver({
-          id: env.ACTOR_ID ?? 'dev-user',
-          name: env.ACTOR_NAME,
-          permissions: (env.ACTOR_PERMISSIONS ?? 'alarm:read').split(',').map((item) => item.trim()),
-          authorization: env.BACKEND_AUTHORIZATION,
+          id: settings.devIdentity.id,
+          name: settings.devIdentity.name,
+          permissions: [...settings.devIdentity.permissions],
+          authorization: settings.devIdentity.authorization,
         })
       : createHeaderIdentityResolver()
 
@@ -307,6 +366,10 @@ export type ListenFn = (app: FastifyInstance, options: { readonly port: number; 
 export interface BootstrapDeps {
   readonly logger?: ServerLogger
   readonly listen?: ListenFn
+  /** 注入装载结果：启动链路的测试不该依赖磁盘上的 capset 夹具。 */
+  readonly loadCapset?: (settings: ServerSettings) => Promise<LoadedCapset>
+  /** 注入库工厂：用来断言「半成品回收失败不许盖掉原始错误」。 */
+  readonly openStore?: (databasePath: string) => SqliteRunStore
   /** 测试里关掉信号注册：`process.once` 会挂住句柄。 */
   readonly signals?: boolean
 }
@@ -324,70 +387,118 @@ export interface Bootstrapped {
  * 退出码与最终文案由 `main.ts` 决定，本函数不调用 `process.exit`。
  */
 export async function bootstrap(env: EnvSource, deps: BootstrapDeps = {}): Promise<Bootstrapped> {
-  const logger = deps.logger ?? createLogger({ level: env.LOG_LEVEL })
-  const settings = readSettings(env)
+  // 日志级别先按「尽力解析」拿到：配置非法的报错要靠这个 logger 打出来，
+  // 而严格校验在 `readSettings` 里（那时才允许抛 `EnvError`）。
+  const logger = deps.logger ?? createLogger({ level: parseLogLevel(env.LOG_LEVEL) ?? DEFAULT_LOG_LEVEL })
+  const parsed = readSettings(env)
+  const { settings } = parsed
 
-  const store = new SqliteRunStore(settings.databasePath)
+  // 空白按「未配置」回退：回退本身不危险，静默才危险，所以每条都留一行 warn。
+  for (const warning of parsed.warnings) logger.warn({ dimension: 'settings' }, warning)
 
-  const capset = await loadCapsetFromDisk({
-    dir: settings.capsetDir,
-    schemas: loadSchemas(),
-    dataScopePolicy: settings.scopePolicy,
-  }).catch((error: unknown) => {
-    if (!(error instanceof CapsetLoadError)) throw error
+  let store: SqliteRunStore | undefined
+  let app: FastifyInstance | undefined
+  try {
+    const openStore = deps.openStore ?? ((databasePath: string) => new SqliteRunStore(databasePath))
+    store = openStore(settings.databasePath)
+    const opened = store
 
-    // 装载失败也要先把范围盘点打出来：require 拦下的正是「哪些端点没表态」，
-    // 只留一句「共 N 处问题」等于让人去翻文件。
-    if (error.dataScopes !== undefined) {
-      const entry = scopeLog(error.dataScopes)
-      logger[entry.level](entry.fields, entry.message)
+    const load =
+      deps.loadCapset ??
+      ((loaded: ServerSettings) => loadCapsetFromDisk({ dir: loaded.capsetDir, schemas: loadSchemas(), dataScopePolicy: loaded.scopePolicy }))
+
+    const capset = await load(settings).catch((error: unknown) => {
+      if (!(error instanceof CapsetLoadError)) throw error
+
+      // 装载失败也要先把范围盘点打出来：require 拦下的正是「哪些端点没表态」，
+      // 只留一句「共 N 处问题」等于让人去翻文件。
+      if (error.dataScopes !== undefined) {
+        const entry = scopeLog(error.dataScopes)
+        logger[entry.level](entry.fields, entry.message)
+      }
+
+      logger.error({ err: error, issues: error.issues }, '包加载失败')
+      throw error
+    })
+
+    const composed = await compose({ settings, capset, store: opened, logger })
+    app = composed.app
+
+    const listen: ListenFn = deps.listen ?? ((server, options) => server.listen(options))
+    const address = await listen(composed.app, { port: settings.port, host: settings.host })
+
+    // 用注入的 logger（而不是 `app.log`）：启动行是「这次启动发生了什么」，
+    // 与请求无关；走注入 logger 才能被测试与运维的同一个采集口看到。
+    logger.info(
+      {
+        address,
+        identityMode: settings.identityMode,
+        capset: `${capset.manifest.name}@${capset.manifest.version}`,
+        tools: composed.registry.names().length,
+        databasePath: settings.databasePath,
+        host: settings.host,
+      },
+      'lodestar-server listening'
+    )
+
+    let shuttingDown = false
+    const close = async (): Promise<void> => {
+      if (shuttingDown) return
+      shuttingDown = true
+      await composed.app.close()
+      await composed.hub.shutdown()
+      opened.close()
     }
 
-    logger.error({ err: error, issues: error.issues }, '包加载失败')
+    if (deps.signals !== false) {
+      for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+        process.once(signal, () => {
+          logger.info({ signal }, 'lodestar-server shutting down')
+          void close()
+        })
+      }
+    }
+
+    return { composed, address, close }
+  } catch (error) {
+    // 半成品回收：`compose` / `listen` 抛错时，已建的库与已 listen 的 app 必须关掉，
+    // 否则 Windows 上会留下锁住的 db 句柄（测试里见过 EBUSY）。
+    // 回收失败只吞掉——原始错误才是要报出去的那条，不能被「关闭也失败了」盖掉。
+    if (app !== undefined) await app.close().catch(() => {})
+    await releaseQuietly(store)
     throw error
-  })
-
-  const composed = await compose({ env, capset, store, logger })
-
-  const listen: ListenFn = deps.listen ?? ((app, options) => app.listen(options))
-  const address = await listen(composed.app, { port: settings.port, host: settings.host })
-
-  composed.app.log.info(
-    {
-      address,
-      identityMode: settings.identityMode,
-      capset: `${capset.manifest.name}@${capset.manifest.version}`,
-      tools: composed.registry.names().length,
-      databasePath: settings.databasePath,
-      host: settings.host,
-    },
-    'lodestar-server listening'
-  )
-
-  let shuttingDown = false
-  const close = async (): Promise<void> => {
-    if (shuttingDown) return
-    shuttingDown = true
-    await composed.app.close()
-    await composed.hub.shutdown()
-    store.close()
   }
-
-  if (deps.signals !== false) {
-    for (const signal of ['SIGINT', 'SIGTERM'] as const) {
-      process.once(signal, () => {
-        logger.info({ signal }, 'lodestar-server shutting down')
-        void close()
-      })
-    }
-  }
-
-  return { composed, address, close }
 }
 
-/** 启动失败的出口：进程退出码只有 1 与 0，文案里必须点名是哪个变量。 */
-export function reportStartupFailure(logger: ServerLogger, error: unknown): never {
+/** 尽力关掉已开的库：失败不抛，调用方正在往外抛原始错误。 */
+async function releaseQuietly(store: SqliteRunStore | undefined): Promise<void> {
+  if (store === undefined) return
+  try {
+    store.close()
+  } catch {
+    // 库句柄已经坏了（例如构造中途失败）：没有可补救的动作，也不该覆盖原始错误。
+  }
+}
+
+export interface StartupFailureDeps {
+  /** 启动失败的输出通道。默认 fd 2：只收 stderr 的部署也必须看得见。 */
+  readonly destination?: Writable
+  /** 退出函数；测试注入以免真的结束进程。 */
+  readonly exit?: (code: number) => never
+}
+
+/**
+ * 启动失败的出口：进程退出码只有 1 与 0，文案里必须点名是哪个变量。
+ *
+ * 走 stderr（fd 2）而不是默认 stdout：`logger.error` 的级别不会改变流向，
+ * 而启动失败属于错误路径，不该依赖读者知道去哪个流里找。
+ * `EnvError` 只打一行（字段 + 文案），不打堆栈——配置错没有堆栈可看。
+ */
+export function reportStartupFailure(error: unknown, deps: StartupFailureDeps = {}): never {
+  const logger = createLogger({ level: 'error', destination: deps.destination ?? process.stderr })
   if (error instanceof EnvError) logger.error(error.fields ?? {}, error.message)
   else logger.error({ err: error }, '启动失败')
-  process.exit(1)
+
+  const exit: (code: number) => never = deps.exit ?? ((code: number) => process.exit(code))
+  exit(1)
 }

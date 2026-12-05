@@ -7,10 +7,10 @@ import type { Binding, ToolManifest } from '@eosway/lodestar-capset'
 import { ToolRegistry, runTool, type RuntimeContext, type Transport } from '@eosway/lodestar-runtime'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { compose, readSettings, bootstrap, type LoadedCapset, type ServerLogger } from '../src/compose.js'
+import { compose, readSettings, bootstrap, reportStartupFailure, type LoadedCapset, type ServerLogger, type ServerSettings } from '../src/compose.js'
 import { EnvError, type EnvSource } from '../src/env.js'
 import { IdentityError } from '../src/identity.js'
-import { MemoryRunStore } from '../src/store/index.js'
+import { MemoryRunStore, type SqliteRunStore } from '../src/store/index.js'
 
 /**
  * 假日志：`compose()` 把「工具数」「写侧开关」都写在启动日志里，这些都是可断言的装配产物。
@@ -130,6 +130,11 @@ function env(overrides: EnvSource = {}): EnvSource {
   return { ...baseEnv, ...overrides }
 }
 
+/** compose 只吃已解析的 settings：测试里统一从这里取，避免每处手写 .settings。 */
+function settingsFrom(overrides: EnvSource = {}): ServerSettings {
+  return readSettings(env(overrides)).settings
+}
+
 function emptyRequest(headers: Record<string, string> = {}): IncomingMessage {
   return { headers } as unknown as IncomingMessage
 }
@@ -149,14 +154,14 @@ afterEach(() => {
 
 describe('compose：配置解析（非法配置必须死在开库之前）', () => {
   it('默认值：写侧关闭、数据范围 off、身份按请求头', () => {
-    const settings = readSettings(env())
+    const settings = readSettings(env()).settings
     expect(settings.writeToolsMode).toBe('off')
     expect(settings.scopePolicy).toBe('off')
     expect(settings.identityMode).toBe('header')
   })
 
   it('显式配置覆盖默认值：墙钟与步数上限都必须从 env 生效', () => {
-    const settings = readSettings(env({ LODESTAR_RUN_TIMEOUT_MS: '1234', LODESTAR_MAX_TOOL_CALLS: '3' }))
+    const settings = readSettings(env({ LODESTAR_RUN_TIMEOUT_MS: '1234', LODESTAR_MAX_TOOL_CALLS: '3' })).settings
     expect(settings.runTimeoutMs).toBe(1234)
     expect(settings.maxToolCalls).toBe(3)
   })
@@ -168,8 +173,8 @@ describe('compose：配置解析（非法配置必须死在开库之前）', () 
     ['生产环境禁用 dev 身份', { IDENTITY_MODE: 'dev', NODE_ENV: 'production' }, '生产环境禁止'],
     ['header 身份绑定非回环地址', { HOST: '0.0.0.0' }, 'TRUSTED_GATEWAY'],
   ])('%s 时抛 EnvError', (_label, overrides, expected) => {
-    expect(() => readSettings(env(overrides as EnvSource))).toThrow(expected)
-    expect(() => readSettings(env(overrides as EnvSource))).toThrow(EnvError)
+    expect(() => readSettings(env(overrides as EnvSource)).settings).toThrow(expected)
+    expect(() => readSettings(env(overrides as EnvSource)).settings).toThrow(EnvError)
   })
 
   it('非法配置的时间点在建库之前：bootstrap 失败且不留下已建表的空库', async () => {
@@ -192,7 +197,7 @@ describe('compose：配置解析（非法配置必须死在开库之前）', () 
 
 describe('compose：身份解析器选择（A）', () => {
   it('header 模式：没有身份头就 401，有头才解析出 actor', async () => {
-    const composed = await compose({ env: env(), capset: fakeCapset(), store: new MemoryRunStore(), logger: asLogger(new FakeLogger()) })
+    const composed = await compose({ settings: settingsFrom(env()), capset: fakeCapset(), store: new MemoryRunStore(), logger: asLogger(new FakeLogger()) })
 
     expect(() => composed.identity.resolve(emptyRequest())).toThrow(IdentityError)
     const identity = composed.identity.resolve(
@@ -207,13 +212,13 @@ describe('compose：身份解析器选择（A）', () => {
   })
 
   it('header 模式不认自报的 x-actor-id：那正是 dev 解析器的行为，混用等于任意身份', async () => {
-    const composed = await compose({ env: env(), capset: fakeCapset(), store: new MemoryRunStore(), logger: asLogger(new FakeLogger()) })
+    const composed = await compose({ settings: settingsFrom(env()), capset: fakeCapset(), store: new MemoryRunStore(), logger: asLogger(new FakeLogger()) })
     expect(() => composed.identity.resolve(emptyRequest({ 'x-actor-id': 'someone' }))).toThrow(IdentityError)
   })
 
   it('dev 模式：不带头也解析成配置里的 actor，请求头伪造无效', async () => {
     const composed = await compose({
-      env: env({ IDENTITY_MODE: 'dev', ACTOR_ID: 'dev-act', ACTOR_PERMISSIONS: 'alarm:read' }),
+      settings: settingsFrom(env({ IDENTITY_MODE: 'dev', ACTOR_ID: 'dev-act', ACTOR_PERMISSIONS: 'alarm:read' })),
       capset: fakeCapset(),
       store: new MemoryRunStore(),
       logger: asLogger(new FakeLogger()),
@@ -222,15 +227,10 @@ describe('compose：身份解析器选择（A）', () => {
     expect(composed.identity.resolve(emptyRequest()).actor.id).toBe('dev-act')
   })
 
-  it('dev + 生产环境：装载期就拒绝，不静默降级成 dev 身份', async () => {
-    await expect(
-      compose({
-        env: env({ IDENTITY_MODE: 'dev', NODE_ENV: 'production' }),
-        capset: fakeCapset(),
-        store: new MemoryRunStore(),
-        logger: asLogger(new FakeLogger()),
-      })
-    ).rejects.toThrow('生产环境禁止使用 IDENTITY_MODE=dev')
+  it('dev + 生产环境：解析期就拒绝，不静默降级成 dev 身份', () => {
+    // 拒绝发生在 `readSettings`（解析边界）而不是 `compose`：`compose` 现在只吃已解析的 settings，
+    // 它连「生产环境」这个概念都看不到——这正是「装配不该读 env」的意思。
+    expect(() => settingsFrom(env({ IDENTITY_MODE: 'dev', NODE_ENV: 'production' }))).toThrow('生产环境禁止使用 IDENTITY_MODE=dev')
   })
 })
 
@@ -245,7 +245,7 @@ describe('compose：出站凭据来源（B）', () => {
       })
     )
 
-    const composed = await compose({ env: env(), capset: fakeCapset(), store: new MemoryRunStore(), logger: asLogger(new FakeLogger()) })
+    const composed = await compose({ settings: settingsFrom(env()), capset: fakeCapset(), store: new MemoryRunStore(), logger: asLogger(new FakeLogger()) })
 
     const alice = composed.createTransport({ actor: { id: 'u1', name: 'alice', permissions: [] }, authorization: 'Bearer alice' })
     const bob = composed.createTransport({ actor: { id: 'u2', name: 'bob', permissions: [] }, authorization: 'Bearer bob' })
@@ -266,7 +266,7 @@ describe('compose：审计 sink 不可关闭（C）', () => {
   it('runner 拿到的 sink 就是写进注入 store 的那个：跑一次调用后库里有行', async () => {
     const store = new MemoryRunStore()
     await store.create({ id: 'run-1', taskId: 'run-1', ownerId: 'u1', status: 'Running', input: '查询报警', createdAt: '2026-06-01T00:00:00.000Z' })
-    const composed = await compose({ env: env(), capset: fakeCapset(), store, logger: asLogger(new FakeLogger()) })
+    const composed = await compose({ settings: settingsFrom(env()), capset: fakeCapset(), store, logger: asLogger(new FakeLogger()) })
 
     expect(composed.runnerOptions.audit).toBe(composed.audit)
 
@@ -301,7 +301,7 @@ describe('compose：启动即收口（D）', () => {
       startedAt: '2026-01-01T00:00:00.000Z',
     })
 
-    const composed = await compose({ env: env(), capset: fakeCapset(), store, logger: asLogger(new FakeLogger()) })
+    const composed = await compose({ settings: settingsFrom(env()), capset: fakeCapset(), store, logger: asLogger(new FakeLogger()) })
 
     const settled = await composed.store.get('stuck')
     expect(settled?.status).toBe('Failed')
@@ -311,7 +311,7 @@ describe('compose：启动即收口（D）', () => {
 
 describe('compose：确认装配只算一次（E）', () => {
   it('没有密钥时 hub 与 runner 同时没有确认装配', async () => {
-    const composed = await compose({ env: env(), capset: fakeCapset(), store: new MemoryRunStore(), logger: asLogger(new FakeLogger()) })
+    const composed = await compose({ settings: settingsFrom(env()), capset: fakeCapset(), store: new MemoryRunStore(), logger: asLogger(new FakeLogger()) })
     expect(composed.confirmationSecret).toBeUndefined()
     expect(composed.confirmations).toBeUndefined()
     expect(composed.runnerOptions.confirmations).toBeUndefined()
@@ -320,7 +320,7 @@ describe('compose：确认装配只算一次（E）', () => {
 
   it('有密钥时铸牌装配是同一个实例，hub 与 runner 都拿着它', async () => {
     const composed = await compose({
-      env: env({ LODESTAR_CONFIRMATION_SECRET: 'x'.repeat(32) }),
+      settings: settingsFrom(env({ LODESTAR_CONFIRMATION_SECRET: 'x'.repeat(32) })),
       capset: fakeCapset(),
       store: new MemoryRunStore(),
       logger: asLogger(new FakeLogger()),
@@ -333,7 +333,7 @@ describe('compose：确认装配只算一次（E）', () => {
 
   it('密钥为空白串时按未配置处理：空密钥等于公开密钥', async () => {
     const composed = await compose({
-      env: env({ LODESTAR_CONFIRMATION_SECRET: '   ' }),
+      settings: settingsFrom(env({ LODESTAR_CONFIRMATION_SECRET: '   ' })),
       capset: fakeCapset(),
       store: new MemoryRunStore(),
       logger: asLogger(new FakeLogger()),
@@ -346,7 +346,12 @@ describe('compose：日志口径与能力面（F / L3）', () => {
   it('写侧关闭时，启动日志里的工具数取自过滤后的注册表，不是装载结果', async () => {
     const logger = new FakeLogger()
     const capset = fakeCapset({ degraded: true })
-    const composed = await compose({ env: env({ LODESTAR_WRITE_TOOLS: 'off' }), capset, store: new MemoryRunStore(), logger: asLogger(logger) })
+    const composed = await compose({
+      settings: settingsFrom(env({ LODESTAR_WRITE_TOOLS: 'off' })),
+      capset,
+      store: new MemoryRunStore(),
+      logger: asLogger(logger),
+    })
 
     // 装载结果里有 2 个工具（1 读 1 写），交给模型与日志的只有 1 个。
     expect(capset.registry.names()).toHaveLength(2)
@@ -355,7 +360,12 @@ describe('compose：日志口径与能力面（F / L3）', () => {
   })
 
   it('能力面同时交出去被扣下的工具与降级诊断：两者不能混，也不能只报缺失', async () => {
-    const composed = await compose({ env: env(), capset: fakeCapset({ degraded: true }), store: new MemoryRunStore(), logger: asLogger(new FakeLogger()) })
+    const composed = await compose({
+      settings: settingsFrom(env()),
+      capset: fakeCapset({ degraded: true }),
+      store: new MemoryRunStore(),
+      logger: asLogger(new FakeLogger()),
+    })
     expect(composed.capabilities.tools).toEqual(['alarm.query'])
     expect(composed.capabilities.withheld.map((entry) => entry.tool)).toEqual(['device.add'])
     expect(composed.capabilities.diagnostics).toEqual([{ kind: 'degraded', tool: 'alarm.query', reason: '上游只回 50 条' }])
@@ -364,20 +374,20 @@ describe('compose：日志口径与能力面（F / L3）', () => {
 
 describe('compose：兜底上限（G / H）', () => {
   it('没配墙钟上限时是 60 秒，不是「不限制」', async () => {
-    const composed = await compose({ env: env(), capset: fakeCapset(), store: new MemoryRunStore(), logger: asLogger(new FakeLogger()) })
+    const composed = await compose({ settings: settingsFrom(env()), capset: fakeCapset(), store: new MemoryRunStore(), logger: asLogger(new FakeLogger()) })
     expect(composed.runTimeoutMs).toBe(60000)
     expect(composed.settings.runTimeoutMs).toBe(60000)
   })
 
   it('没配步数上限时是 8，不是「不限制」', async () => {
-    const composed = await compose({ env: env(), capset: fakeCapset(), store: new MemoryRunStore(), logger: asLogger(new FakeLogger()) })
+    const composed = await compose({ settings: settingsFrom(env()), capset: fakeCapset(), store: new MemoryRunStore(), logger: asLogger(new FakeLogger()) })
     expect(composed.maxToolCalls).toBe(8)
     expect(composed.runnerOptions.maxToolCalls).toBe(8)
   })
 
   it('env 给了值就按 env 走，默认值不覆盖显式配置', async () => {
     const composed = await compose({
-      env: env({ LODESTAR_RUN_TIMEOUT_MS: '9000', LODESTAR_MAX_TOOL_CALLS: '2' }),
+      settings: settingsFrom(env({ LODESTAR_RUN_TIMEOUT_MS: '9000', LODESTAR_MAX_TOOL_CALLS: '2' })),
       capset: fakeCapset(),
       store: new MemoryRunStore(),
       logger: asLogger(new FakeLogger()),
@@ -385,5 +395,176 @@ describe('compose：兜底上限（G / H）', () => {
     expect(composed.runTimeoutMs).toBe(9000)
     expect(composed.maxToolCalls).toBe(2)
     expect(composed.runnerOptions.maxToolCalls).toBe(2)
+  })
+})
+
+describe('compose：数值配置的边界（空白≠缺省，非法早于开库）', () => {
+  it('PORT 空白按未配置回退 8080，并留下一条 warn（回退不危险，静默才危险）', () => {
+    const parsed = readSettings(env({ PORT: '' }))
+    expect(parsed.settings.port).toBe(8080)
+    expect(parsed.warnings).toHaveLength(1)
+    expect(parsed.warnings[0]).toContain('PORT')
+    expect(parsed.warnings[0]).toContain('8080')
+  })
+
+  it('纯空白与空串同义；三个数值变量各留一条 warn', () => {
+    const parsed = readSettings(env({ PORT: '   ', LODESTAR_RUN_TIMEOUT_MS: ' ', LODESTAR_MAX_TOOL_CALLS: '\t' }))
+    expect(parsed.settings.port).toBe(8080)
+    expect(parsed.settings.runTimeoutMs).toBe(60000)
+    expect(parsed.settings.maxToolCalls).toBe(8)
+    expect(parsed.warnings).toHaveLength(3)
+  })
+
+  it('未设置时一条 warning 都没有：缺省是设计允许的，不该被当成问题报出来', () => {
+    const parsed = readSettings(env())
+    expect(parsed.warnings).toEqual([])
+    expect(parsed.settings.port).toBe(8080)
+    expect(parsed.settings.runTimeoutMs).toBe(60000)
+    expect(parsed.settings.maxToolCalls).toBe(8)
+  })
+
+  it('LOG_LEVEL 空白按未配置回退 info；合法值原样保留', () => {
+    expect(readSettings(env({ LOG_LEVEL: '  ' })).settings.logLevel).toBe('info')
+    expect(readSettings(env({ LOG_LEVEL: ' DEBUG ' })).settings.logLevel).toBe('debug')
+  })
+
+  it.each([
+    ['PORT 非数字', { PORT: 'abc' }, 'PORT'],
+    ['PORT 为 0（Node 会分配随机端口）', { PORT: '0' }, 'PORT'],
+    ['PORT 超范围', { PORT: '70000' }, 'PORT'],
+    ['PORT 非整数', { PORT: '80.5' }, 'PORT'],
+    ['PORT 十六进制', { PORT: '0x1f90' }, 'PORT'],
+    ['墙钟为负', { LODESTAR_RUN_TIMEOUT_MS: '-5' }, 'LODESTAR_RUN_TIMEOUT_MS'],
+    ['墙钟为 0', { LODESTAR_RUN_TIMEOUT_MS: '0' }, 'LODESTAR_RUN_TIMEOUT_MS'],
+    ['步数上限为 0', { LODESTAR_MAX_TOOL_CALLS: '0' }, 'LODESTAR_MAX_TOOL_CALLS'],
+    ['步数上限为负', { LODESTAR_MAX_TOOL_CALLS: '-1' }, 'LODESTAR_MAX_TOOL_CALLS'],
+    ['日志级别非法', { LOG_LEVEL: 'nonsense' }, 'LOG_LEVEL'],
+  ])('%s 时抛 EnvError，文案点名变量', (_label, overrides, expected) => {
+    expect(() => readSettings(env(overrides as EnvSource))).toThrow(expected)
+    expect(() => readSettings(env(overrides as EnvSource))).toThrow(EnvError)
+  })
+})
+
+describe('启动边界：非法值不建库、空白回退要留痕、失败走 stderr、半成品要回收', () => {
+  function tempDir(): string {
+    return mkdtempSync(join(tmpdir(), 'lodestar-bootstrap-'))
+  }
+
+  it('PORT=abc：早于建库失败，目录里一个文件都没有', async () => {
+    const dir = tempDir()
+    try {
+      await expect(
+        bootstrap(env({ PORT: 'abc', LODESTAR_DB_PATH: join(dir, 'runs.db') }), {
+          logger: asLogger(new FakeLogger()),
+          signals: false,
+        })
+      ).rejects.toThrow('PORT')
+      expect(readdirSync(dir)).toEqual([])
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('空白 PORT 启动成功：端口回退 8080，warning 与 listening 都从注入的 logger 出去', async () => {
+    const dir = tempDir()
+    try {
+      const logger = new FakeLogger()
+      const started = await bootstrap(env({ PORT: '   ', CAPSET_DIR: dir, LODESTAR_DB_PATH: join(dir, 'runs.db') }), {
+        logger: asLogger(logger),
+        signals: false,
+        loadCapset: async () => fakeCapset(),
+        listen: async () => 'http://127.0.0.1:8080',
+      })
+
+      expect(started.composed.settings.port).toBe(8080)
+      const warning = logger.entries.find((entry) => entry.level === 'warn' && entry.message.includes('PORT'))
+      expect(warning).toBeDefined()
+      expect(warning?.message).toContain('8080')
+
+      // listening 走注入 logger（而不是 app.log）：运维的采集口与测试看到的是同一条。
+      const listening = logger.find('lodestar-server listening')
+      expect(listening).toBeDefined()
+      // 写侧默认 off：注册表里只剩读工具（1 个），写工具在 withheld 里。
+      expect(listening?.fields?.tools).toBe(1)
+      expect(listening?.fields?.address).toBe('http://127.0.0.1:8080')
+
+      await started.close()
+    } finally {
+      // Windows 上库文件的删除依赖 close() 真的关掉句柄；断言先失败时也要尽量清理，
+      // 否则 EPERM 会盖掉真正的断言错误（这条弯路本身踩过一次）。
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+    }
+  })
+
+  it('listen 失败后库已关闭：文件能删掉，重新打开也不会 EBUSY', async () => {
+    const dir = tempDir()
+    const databasePath = join(dir, 'runs.db')
+    try {
+      const failure = new Error('listen 失败：端口被占用')
+      await expect(
+        bootstrap(env({ CAPSET_DIR: dir, LODESTAR_DB_PATH: databasePath }), {
+          logger: asLogger(new FakeLogger()),
+          signals: false,
+          loadCapset: async () => fakeCapset(),
+          listen: async () => {
+            throw failure
+          },
+        })
+      ).rejects.toThrow('listen 失败')
+
+      expect(readdirSync(dir)).toContain('runs.db')
+      expect(() => rmSync(databasePath, { maxRetries: 0 })).not.toThrow()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('回收本身失败也不许盖掉原始错误：装载失败就是装载失败', async () => {
+    const closed: string[] = []
+    const brokenStore = {
+      close(): void {
+        closed.push('store')
+        throw new Error('关闭失败：句柄已坏')
+      },
+    } as unknown as SqliteRunStore
+
+    await expect(
+      bootstrap(env({ CAPSET_DIR: '/tmp/none', LODESTAR_DB_PATH: '/tmp/none.db' }), {
+        logger: asLogger(new FakeLogger()),
+        signals: false,
+        openStore: () => brokenStore,
+        loadCapset: async () => {
+          throw new Error('capset 装载失败')
+        },
+      })
+    ).rejects.toThrow('capset 装载失败')
+
+    expect(closed).toEqual(['store'])
+  })
+
+  it('启动失败默认走 stderr（不是 stdout）：只收 stderr 的部署也看得见', () => {
+    const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true)
+    const stdoutSpy = vi.spyOn(process.stdout, 'write').mockImplementation(() => true)
+
+    class ExitSignal extends Error {}
+    try {
+      expect(() =>
+        reportStartupFailure(new EnvError('环境变量 PORT 必须是 1..65535 的整数：abc', { variable: 'PORT' }), {
+          exit: () => {
+            throw new ExitSignal('exit 1')
+          },
+        })
+      ).toThrow('exit 1')
+
+      const written = stderrSpy.mock.calls.map((call) => String(call[0])).join('')
+      expect(written).toContain('PORT')
+      expect(written).toContain('1..65535')
+      expect(stdoutSpy).not.toHaveBeenCalled()
+      // 一行：没有堆栈（配置错误没有堆栈可看）
+      expect(written.trimEnd().split('\n')).toHaveLength(1)
+    } finally {
+      stderrSpy.mockRestore()
+      stdoutSpy.mockRestore()
+    }
   })
 })

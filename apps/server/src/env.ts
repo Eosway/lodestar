@@ -27,6 +27,40 @@ export function readOptionalNumber(env: EnvSource, name: string): number | undef
   return value
 }
 
+export interface BoundedIntegerRange {
+  readonly min: number
+  readonly max?: number
+}
+
+/**
+ * 读一个有上下界的整数（端口、墙钟、步数上限）。三种输入三种下场：
+ *
+ * - **未设置** → 默认值，不吭声（缺省是设计允许的）；
+ * - **空白**（`PORT=` 这种引用未定义变量的常见形态）→ 默认值 + 一条 warning。
+ *   空白与缺省是两件事：运维写了这个变量就说明他以为配了值（decision 35 的既有约定：
+ *   空密钥等于公开密钥，同一个 `.env` 不能有两套规则）；
+ * - **非空且非法**（`abc` / `0` / `-5` / `70000`）→ `EnvError`，早于开库。
+ */
+export function readBoundedInteger(env: EnvSource, name: string, fallback: number, range: BoundedIntegerRange, warnings: string[]): number {
+  const raw = env[name]
+  if (raw === undefined) return fallback
+
+  const text = raw.trim()
+  if (text === '') {
+    warnings.push(`环境变量 ${name} 为空，按未配置处理，回退到 ${fallback}`)
+    return fallback
+  }
+
+  const allowed = range.max === undefined ? `不小于 ${range.min} 的整数` : `${range.min}..${range.max} 的整数`
+  // 先按字面量卡一遍：`Number('0x10')`、`Number('1e3')`、`Number(' 12 ')` 都能过 `Number`，
+  // 但「端口写成十六进制/科学计数」几乎一定是配置事故，宁可拒绝。
+  const value = /^\d+$/.test(text) ? Number(text) : Number.NaN
+  if (!Number.isSafeInteger(value) || value < range.min || (range.max !== undefined && value > range.max)) {
+    throw new EnvError(`环境变量 ${name} 必须是${allowed}：${raw}`, { variable: name, value: raw, allowed })
+  }
+  return value
+}
+
 export function required(name: string): string {
   try {
     return readRequired(process.env, name)
