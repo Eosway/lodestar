@@ -24,6 +24,8 @@ pnpm --filter @eosway/lodestar-server run smoke
 | `MODEL_COST_INPUT` / `MODEL_COST_OUTPUT`           | 每百万 token 单价                                    | 0（成本统计不可用） |
 | `MODEL_COST_CACHE_READ` / `MODEL_COST_CACHE_WRITE` | 缓存读写单价                                         | 0                   |
 
+> 成本四项目前**只有 `scripts/smoke*.ts` 读**：服务端装配不带 `cost`，运行期恒按 0 计，runs 与事件里也不落成本。空白视为「未配置」（`undefined`），不视为 0。
+
 单价不给时 `usage.cost.total` 恒为 0，成本治理无法生效。
 
 ## 契约

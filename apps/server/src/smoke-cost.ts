@@ -43,7 +43,10 @@ export function readCostNumber(env: EnvSource, name: string): number | undefined
  *
  * 注意下游的可见形状：`createModelService` 在 `cost` 缺省时回落 `ZERO_COST`，
  * 所以 `service.model.cost` 的数值与「显式写 0」相同。差别在**语义**——我们不替部署方
- * 声明「这个模型免费」，将来任何按 `cost` 做计费判断的代码都还能分清「没配」与「配了 0」。
+ * 声明「这个模型免费」。但要看清边界：这个区分**今天没有任何观察者**——`compose.ts` 的
+ * model 配置不带 cost 字段，生产恒为 `undefined`，runs 表、事件与 `/capabilities` 都不落成本。
+ * 所以本函数只在 smoke 脚本里产生真实效果；`readCost()` 的「未配置」语义将来若要被
+ * 计费代码用到，得先把 cost 接进装配（那一步没做）。
  */
 export function readCost(env: EnvSource): CostTable | undefined {
   const input = readCostNumber(env, 'MODEL_COST_INPUT')
