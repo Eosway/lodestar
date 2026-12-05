@@ -1,7 +1,7 @@
 import { normalizeContext, type Context } from '@earendil-works/pi-ai'
 
-import { optionalPositiveInteger, required } from './env.js'
-import { createModelService } from './model.js'
+import { optionalPositiveInteger, required } from '../env.js'
+import { createModelService } from '../model.js'
 import { readCost } from './smoke-cost.js'
 
 const reasoning = process.env.MODEL_REASONING === 'true'

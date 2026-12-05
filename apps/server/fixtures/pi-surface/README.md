@@ -15,10 +15,10 @@
 
 ## 允许的落点
 
-| 文件           | 允许的 pi 用法                                               |
-| -------------- | ------------------------------------------------------------ |
-| `src/model.ts` | `createModels`、`openaiProvider`、`Model`、`Api`、`StreamFn` |
-| `src/smoke.ts` | `Context`（仅用于连通性测试）                                |
+| 文件               | 允许的 pi 用法                                               |
+| ------------------ | ------------------------------------------------------------ |
+| `src/model.ts`     | `createModels`、`openaiProvider`、`Model`、`Api`、`StreamFn` |
+| `src/dev/smoke.ts` | `Context`（仅用于连通性测试）                                |
 
 ## 模型装配的边界
 

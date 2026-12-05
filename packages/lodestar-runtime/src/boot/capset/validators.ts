@@ -1,6 +1,7 @@
 import Ajv2020 from 'ajv/dist/2020.js'
 import type { ToolManifest } from '@eosway/lodestar-capset'
 import { resolvePath } from '@eosway/lodestar-core'
+import { describeError } from '@eosway/lodestar-spec'
 
 import type { InputValidator, OutputValidator } from '../../registry.js'
 import type { CapsetIssue, SchemaSet } from './contracts.js'
@@ -68,7 +69,7 @@ export function extractPathProblem(expression: unknown): string | undefined {
     resolvePath({}, expression)
     return undefined
   } catch (error) {
-    return error instanceof Error ? error.message : String(error)
+    return describeError(error)
   }
 }
 

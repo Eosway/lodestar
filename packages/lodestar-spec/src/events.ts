@@ -124,6 +124,12 @@ export const RUN_END_STATUSES = ['completed', 'failed', 'cancelled', 'expired'] 
 export type RunEndStatus = (typeof RUN_END_STATUSES)[number]
 
 export interface RunStartPayload {
+  /**
+   * 现在恒等于 `runId`（`apps/server/src/agent-runner.ts:228` 就是这么发的）——一问一 run，没有会话实体。
+   *
+   * 多轮对话落地时这个字段必须重新定义（会话 id ≠ run id），届时 `run.start` 的消费方要一起改；
+   * 不要提前按「它已经是会话 id」来写代码。
+   */
   conversationId: string
   actor?: { id: string; name?: string }
 }

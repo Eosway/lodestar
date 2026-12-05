@@ -2,6 +2,7 @@ import { readFile, readdir } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 
 import { isIndexManifest, type IndexManifest } from '@eosway/lodestar-capset'
+import { describeError } from '@eosway/lodestar-spec'
 
 import {
   CapsetLoadError,
@@ -28,23 +29,19 @@ export interface LoadCapsetOptions {
   readonly dataScopePolicy?: DataScopePolicy
 }
 
-function messageOf(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
-}
-
 async function readJsonFile(path: string, display: string, issues: CapsetIssue[]): Promise<unknown | undefined> {
   let text: string
   try {
     text = await readFile(path, 'utf8')
   } catch (error) {
-    issues.push({ file: display, path: '/', message: `读取失败：${messageOf(error)}` })
+    issues.push({ file: display, path: '/', message: `读取失败：${describeError(error)}` })
     return undefined
   }
 
   try {
     return JSON.parse(text) as unknown
   } catch (error) {
-    issues.push({ file: display, path: '/', message: `JSON 解析失败：${messageOf(error)}` })
+    issues.push({ file: display, path: '/', message: `JSON 解析失败：${describeError(error)}` })
     return undefined
   }
 }
@@ -56,7 +53,7 @@ async function readJsonDirectory(root: string, name: 'tools' | 'bindings', issue
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return {}
 
-    issues.push({ file: `${name}/`, path: '/', message: `目录读取失败：${messageOf(error)}` })
+    issues.push({ file: `${name}/`, path: '/', message: `目录读取失败：${describeError(error)}` })
     return {}
   }
 

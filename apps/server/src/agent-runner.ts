@@ -1,7 +1,7 @@
 import type { StreamFn } from '@earendil-works/pi-agent-core'
 import type { Api, Model } from '@earendil-works/pi-ai'
 import type { AuditSink, ConfirmationDecision, ConfirmationGate, RuntimeContext, RuntimeTask, ToolRegistry, Transport } from '@eosway/lodestar-runtime'
-import type { SseEnvelope, TaskStatus, ConfirmationRequiredPayload } from '@eosway/lodestar-spec'
+import { describeError, type SseEnvelope, type TaskStatus, type ConfirmationRequiredPayload } from '@eosway/lodestar-spec'
 import { EventTranslator, createAgent } from '@eosway/lodestar-runtime'
 
 import type { ConfirmationRequestView, ConfirmationSession } from './run/index.js'
@@ -153,7 +153,7 @@ export function resolveTerminalOutcome(input: TerminalInput): TerminalOutcome {
   }
 
   if (input.error !== undefined) {
-    return { status: 'failed', error: { code: 'INTERNAL', message: input.error instanceof Error ? input.error.message : String(input.error) } }
+    return { status: 'failed', error: { code: 'INTERNAL', message: describeError(input.error) } }
   }
 
   return { status: resolveRunStatus(input.attempted, input.succeeded) }

@@ -4,10 +4,6 @@ import type { ErrorCode } from '@eosway/lodestar-spec'
 export type Decision =
   { readonly ok: true } | { readonly ok: false; readonly code: ErrorCode; readonly reason: string; readonly details?: Record<string, unknown> }
 
-export function allow(): Decision {
-  return { ok: true }
-}
-
 export function deny(code: ErrorCode, reason: string, details?: Record<string, unknown>): Decision {
   return details ? { ok: false, code, reason, details } : { ok: false, code, reason }
 }

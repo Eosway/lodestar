@@ -1,5 +1,5 @@
 import { createParser } from 'eventsource-parser'
-import type { SseEnvelope } from '@eosway/lodestar-spec'
+import { describeError, type SseEnvelope } from '@eosway/lodestar-spec'
 
 import { LodestarError, errorForStatus } from './errors.js'
 import type {
@@ -21,10 +21,6 @@ import type {
   RunListResponse,
   SubscribeEventsOptions,
 } from './types.js'
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
-}
 
 function isAbort(error: unknown, signal?: AbortSignal): boolean {
   if (signal?.aborted === true) return true
@@ -204,7 +200,7 @@ export class LodestarClient {
           attempt += 1
           continue
         }
-        throw new LodestarError('NETWORK_ERROR', `SSE 连接失败：${errorMessage(error)}`, { cause: error })
+        throw new LodestarError('NETWORK_ERROR', `SSE 连接失败：${describeError(error)}`, { cause: error })
       }
 
       if (!response.ok) {
@@ -259,7 +255,7 @@ export class LodestarClient {
       } catch (error) {
         if (isAbort(error, options.signal)) throw new LodestarError('ABORTED', 'SSE 订阅已取消', { cause: error })
         if (error instanceof LodestarError) throw error
-        throw new LodestarError('STREAM_ERROR', `SSE 读取失败：${errorMessage(error)}`, { cause: error, retryable: true })
+        throw new LodestarError('STREAM_ERROR', `SSE 读取失败：${describeError(error)}`, { cause: error, retryable: true })
       } finally {
         if (!done) await reader.cancel().catch(() => {})
         reader.releaseLock()
@@ -288,7 +284,7 @@ export class LodestarClient {
       response = await this.#fetch(`${this.#baseUrl}${path}`, { ...init, headers, signal: requestSignal(options) })
     } catch (error) {
       if (isAbort(error, options.signal)) throw new LodestarError('ABORTED', '请求已取消', { cause: error })
-      throw new LodestarError('NETWORK_ERROR', `请求失败：${errorMessage(error)}`, { cause: error })
+      throw new LodestarError('NETWORK_ERROR', `请求失败：${describeError(error)}`, { cause: error })
     }
 
     if (!response.ok) throw await readError(response)

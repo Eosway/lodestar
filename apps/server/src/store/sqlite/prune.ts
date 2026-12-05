@@ -1,6 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite'
 
-import { TERMINAL_STATUSES, type TaskStatus } from '@eosway/lodestar-spec'
+import { describeError, TERMINAL_STATUSES, type TaskStatus } from '@eosway/lodestar-spec'
 
 import type { PruneOptions, PrunePlan, PruneResult } from '../types.js'
 import { pruneEventScope, pruneScope, terminalSlots } from './queries.js'
@@ -56,7 +56,7 @@ export function pruneRuns(deps: PruneDeps, before: string, options: PruneOptions
         //
         // 用打桩 `DatabaseSync.prototype.exec` 可覆盖这条路径，当前仓库里没有用例。
         if (error !== null && typeof error === 'object') {
-          const message = rollbackError instanceof Error ? rollbackError.message : String(rollbackError)
+          const message = describeError(rollbackError)
           try {
             Object.defineProperty(error, 'rollbackError', { value: message, configurable: true, enumerable: true })
             Object.defineProperty(error, 'rollbackErrorCause', { value: rollbackError, configurable: true, enumerable: false })

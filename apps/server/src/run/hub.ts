@@ -1,7 +1,7 @@
-import { isTerminal, type ErrorCode, type TaskStatus } from '@eosway/lodestar-spec'
+import { describeError, isTerminal, type ErrorCode, type TaskStatus } from '@eosway/lodestar-spec'
 import type { ConfirmationDecision } from '@eosway/lodestar-runtime'
 
-import { assertRunTransition } from '../run-state.js'
+import { assertRunTransition } from './transitions.js'
 import { StoreBusyError, type RunEventRecord, type RunRecord, type RunStore } from '../store/index.js'
 import type {
   CancelOutcome,
@@ -242,7 +242,7 @@ export class RunHub {
         runId: state.id,
         type: 'error',
         at: new Date().toISOString(),
-        payload: { code: 'INTERNAL', message: error instanceof Error ? error.message : String(error), retryable: false },
+        payload: { code: 'INTERNAL', message: describeError(error), retryable: false },
       })
       emit({ v: 1, runId: state.id, type: 'run.end', at: new Date().toISOString(), payload: { status: 'failed' } })
     } finally {

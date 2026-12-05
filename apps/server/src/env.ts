@@ -1,5 +1,7 @@
 import { resolve } from 'node:path'
 
+import { describeError } from '@eosway/lodestar-spec'
+
 /** 环境变量来源：`compose` 只看这个对象，不直接读 `process.env`，装配才能在测试里注入。 */
 export type EnvSource = Readonly<Record<string, string | undefined>>
 
@@ -131,7 +133,7 @@ export function required(name: string): string {
   try {
     return readRequired(process.env, name)
   } catch (error) {
-    console.error(error instanceof Error ? error.message : String(error))
+    console.error(describeError(error))
     process.exit(1)
   }
 }
@@ -141,7 +143,7 @@ export function optionalPositiveInteger(name: string): number | undefined {
   try {
     return readOptionalBoundedInteger(process.env, name)
   } catch (error) {
-    console.error(error instanceof Error ? error.message : String(error))
+    console.error(describeError(error))
     process.exit(1)
   }
 }

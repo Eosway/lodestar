@@ -1,5 +1,5 @@
 import { isIndexManifest, type AssetManifest, type Binding, type CapsetManifest, type ToolManifest } from '@eosway/lodestar-capset'
-import { isWriteKind } from '@eosway/lodestar-spec'
+import { describeError, isWriteKind } from '@eosway/lodestar-spec'
 
 import { ToolRegistry, type InputValidator, type OutputValidator } from '../../registry.js'
 import { assertDataScopePolicy, dataScopeReport, mergeDataScopes, pathParamIssues, verifyIssues } from './datascope.js'
@@ -93,7 +93,7 @@ export function compileCapset(files: CapsetFiles, schemas: SchemaSet, options: C
       issues.push({
         file: `tools/${file}`,
         path: '/inputSchema',
-        message: `inputSchema 无法编译：${error instanceof Error ? error.message : String(error)}`,
+        message: `inputSchema 无法编译：${describeError(error)}`,
       })
     }
 
@@ -103,7 +103,7 @@ export function compileCapset(files: CapsetFiles, schemas: SchemaSet, options: C
       issues.push({
         file: `tools/${file}`,
         path: '/outputSchema',
-        message: `outputSchema 无法编译：${error instanceof Error ? error.message : String(error)}`,
+        message: `outputSchema 无法编译：${describeError(error)}`,
       })
     }
   }

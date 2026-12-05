@@ -1,5 +1,5 @@
 import { ToolRegistry, type CompiledCapset, type RegisteredTool } from '@eosway/lodestar-runtime'
-import { isWriteKind } from '@eosway/lodestar-spec'
+import { isWriteKind, type ToolKind } from '@eosway/lodestar-spec'
 
 import type { WriteToolsMode } from './env.js'
 import type { CapabilitiesView } from './capabilities.js'
@@ -7,7 +7,7 @@ import type { CapabilitiesView } from './capabilities.js'
 /** 被开关扣下的工具。`reason` 与资产声明缺失（`capabilities.diagnostics`）刻意分开，两者不能混。 */
 export interface WithheldTool {
   readonly tool: string
-  readonly kind: string
+  readonly kind: ToolKind
   readonly reason: 'WRITE_TOOLS_DISABLED'
 }
 
@@ -70,12 +70,9 @@ export function wireWriteTools(capset: CompiledCapset, mode: WriteToolsMode): Wi
       withheld,
       // 缺失与降级一起交出去：`degraded` 是「可用但受接口限制」，运维排查超时/条数上限
       // 靠的就是它；只报 `missing` 会让人以为没降级。
-      diagnostics: capset.diagnostics.map((diagnostic) => ({
-        kind: diagnostic.kind,
-        tool: diagnostic.tool,
-        reason: diagnostic.reason,
-        source: diagnostic.source,
-      })),
+      // 直接交 `capset.diagnostics`：`CapsetDiagnostic`（kind/source/tool/reason）与
+      // `CapabilitiesView.diagnostics` 同形，逐字段重抄只会多一处会忘记同步的映射。
+      diagnostics: capset.diagnostics,
     },
   }
 }

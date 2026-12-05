@@ -114,8 +114,8 @@
     }
   },
   "boundary": {
-    "allowedFiles": ["src/model.ts", "src/smoke.ts", "src/agent-runner.ts"],
-    "note": "pi 实现只允许出现在 src/model.ts；src/smoke.ts 仅用于本地连通性测试。"
+    "allowedFiles": ["src/model.ts", "src/dev/smoke.ts", "src/agent-runner.ts"],
+    "note": "pi 实现只允许出现在 src/model.ts；src/dev/smoke.ts 仅用于本地连通性测试。"
   },
   "symbols": [
     {
@@ -164,7 +164,7 @@
       "kind": "type",
       "status": "used",
       "purpose": "对话上下文",
-      "usedAt": ["src/smoke.ts"],
+      "usedAt": ["src/dev/smoke.ts"],
       "impact": "结构变更会影响冒烟脚本",
       "replaceable": "低"
     },
@@ -184,7 +184,7 @@
       "kind": "function",
       "status": "used",
       "purpose": "把 Context 规范化为 TranscriptContext",
-      "usedAt": ["src/smoke.ts"],
+      "usedAt": ["src/dev/smoke.ts"],
       "impact": "签名变更会影响冒烟脚本",
       "replaceable": "低"
     },

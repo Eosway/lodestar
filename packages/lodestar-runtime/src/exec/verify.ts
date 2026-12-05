@@ -1,5 +1,5 @@
 import { authorize, compose } from '@eosway/lodestar-core'
-import { isWriteKind, type ErrorCode } from '@eosway/lodestar-spec'
+import { describeError, isWriteKind, type ErrorCode } from '@eosway/lodestar-spec'
 
 import { hashInput } from '../audit.js'
 import { applyMapping, type MappingContext } from '../mapping.js'
@@ -8,7 +8,7 @@ import type { RegisteredTool } from '../registry.js'
 import type { TransportResponse } from '../transport.js'
 import { DEFAULT_STEP_PURPOSE, type RuntimeContext } from './contracts.js'
 import { nextAuditId } from './audit-id.js'
-import { errorMessage, httpErrorCode, transportErrorCode } from './errors.js'
+import { httpErrorCode, transportErrorCode } from './errors.js'
 import { buildRequest } from './request.js'
 import { safeAssertion } from './samples.js'
 
@@ -60,7 +60,7 @@ export async function verify(ctx: RuntimeContext, tool: RegisteredTool, mapping:
     const missed = error instanceof PathParamMissError
     const code = missed ? 'PRECONDITION_FAILED' : transportErrorCode(error)
     const reason = missed ? 'VERIFY_PATH_PARAM_MISSING' : 'VERIFY_TRANSPORT_ERROR'
-    const details = missed ? { missing: error.param } : { message: errorMessage(error) }
+    const details = missed ? { missing: error.param } : { message: describeError(error) }
     await ctx.audit.write({
       id: nextAuditId(),
       at: new Date().toISOString(),

@@ -111,6 +111,21 @@ describe('RunHub persistence', () => {
     expect((await store.events('run-1')).map((event) => event.type)).toEqual(['error', 'run.end'])
   })
 
+  it('the error event carries the plain error message: no String() prefix, no redaction', async () => {
+    const store = new MemoryRunStore()
+    const hub = new RunHub({ store })
+    const message = 'upstream said no: Authorization: Bearer abc123, password=hunter2'
+
+    await hub.start('run-1', '查报警', owner, async () => {
+      throw new Error(message)
+    })
+
+    await waitForStatus(store, 'run-1', 'Failed')
+    const errorEvent = (await store.events('run-1')).find((event) => event.type === 'error')
+    // 断言字面量而不是再调一次 describeError：两侧都跟着实现变，就锁不住「处处不变」。
+    expect(errorEvent?.payload).toEqual({ code: 'INTERNAL', message, retryable: false })
+  })
+
   it('a failed event write still lands Failed without leaving an unhandled rejection', async () => {
     class FailingStore extends MemoryRunStore {
       override async appendEvent(): Promise<void> {

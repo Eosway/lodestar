@@ -72,3 +72,13 @@ export interface ErrorBody {
 export function errorBody(code: ErrorCode, message: string, details?: Record<string, unknown>): ErrorBody {
   return details === undefined ? { code, message, retryable: isRetryable(code) } : { code, message, retryable: isRetryable(code), details }
 }
+
+/**
+ * 取错误的可读信息：Error 取 message，其它 String()。
+ *
+ * 不要在这里加堆栈或 cause，也不要加前缀或脱敏——同一个错误会在启动日志、`run.end` 载荷、
+ * 校验 issue 里出现，出口之间的差别由调用方自己处理；在这里加一层，三个出口就会长得不一样。
+ */
+export function describeError(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}

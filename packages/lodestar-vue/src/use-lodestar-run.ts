@@ -7,6 +7,7 @@ import {
   type RunDetail,
 } from '@eosway/lodestar-client/contract'
 import {
+  describeError,
   isTerminal,
   type ConfirmationExpiredPayload,
   type MessageDeltaPayload,
@@ -209,7 +210,7 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
       try {
         options.onDivergence(divergence)
       } catch (caught) {
-        warnDefault(`onDivergence 抛错，已忽略：${caught instanceof Error ? caught.message : String(caught)}`)
+        warnDefault(`onDivergence 抛错，已忽略：${describeError(caught)}`)
       }
       return
     }

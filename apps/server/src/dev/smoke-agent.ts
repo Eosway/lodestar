@@ -4,9 +4,9 @@ import type { AddressInfo } from 'node:net'
 
 import { MemoryAuditSink, ToolRegistry, createAgent, createFetchTransport, type RuntimeContext } from '@eosway/lodestar-runtime'
 
-import { optionalPositiveInteger, required } from './env.js'
-import { createModelService } from './model.js'
-import { demoTool } from './tools/demo.js'
+import { optionalPositiveInteger, required } from '../env.js'
+import { createModelService } from '../model.js'
+import { demoTool } from './demo-tool.js'
 
 const backend = createServer((request, response) => {
   const url = new URL(request.url ?? '/', 'http://127.0.0.1')

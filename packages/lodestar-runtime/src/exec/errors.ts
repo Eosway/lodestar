@@ -1,9 +1,5 @@
 import type { ErrorCode } from '@eosway/lodestar-spec'
 
-export function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
-}
-
 export function transportErrorCode(error: unknown): ErrorCode {
   const name = (error as { name?: unknown } | undefined)?.name
   return name === 'TimeoutError' || name === 'AbortError' ? 'TIMEOUT' : 'UPSTREAM_UNAVAILABLE'

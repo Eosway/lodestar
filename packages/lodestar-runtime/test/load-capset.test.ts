@@ -4,7 +4,7 @@ import { dirname, join } from 'node:path'
 
 import { afterEach, describe, expect, it } from 'vitest'
 
-import { CapsetLoadError } from '../src/index.js'
+import { CapsetLoadError, type CapsetIssue } from '../src/index.js'
 import { loadCapset } from '../src/node/index.js'
 import { schemas } from './support/schemas.js'
 
@@ -77,7 +77,7 @@ const validFiles = {
   'bindings/alarm.query.json': queryBinding,
 }
 
-async function issuesOf(dir: string): Promise<readonly { file: string }[]> {
+async function issuesOf(dir: string): Promise<readonly CapsetIssue[]> {
   try {
     await loadCapset({ dir, schemas })
   } catch (error) {
@@ -112,6 +112,16 @@ describe('loadCapset', () => {
     const issues = await issuesOf(dir)
 
     expect(issues).toEqual([expect.objectContaining({ file: 'tools/alarm.query.json' })])
+  })
+
+  it('a parse failure says so in its message, so a reader can tell it from a read failure', async () => {
+    const dir = await packDir({ ...validFiles, 'tools/alarm.query.json': '{oops' })
+    const issues = await issuesOf(dir)
+
+    expect(issues).toHaveLength(1)
+    // 前缀 + 非空原因：只断言前缀会漏掉「前缀在、原因被吞成空串」这种改法。
+    expect(issues[0].message.startsWith('JSON 解析失败：')).toBe(true)
+    expect(issues[0].message.length).toBeGreaterThan('JSON 解析失败：'.length)
   })
 
   it('fails outright when capset.json is missing', async () => {

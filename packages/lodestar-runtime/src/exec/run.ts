@@ -1,5 +1,5 @@
 import { authorize, compose } from '@eosway/lodestar-core'
-import { ERROR_HTTP_STATUS, isWriteKind, type ErrorCode } from '@eosway/lodestar-spec'
+import { describeError, ERROR_HTTP_STATUS, isWriteKind, type ErrorCode } from '@eosway/lodestar-spec'
 
 import { hashInput } from '../audit.js'
 import { confirmationArgsDigest, normalizeConfirmationSecret, verifyConfirmation } from '../confirmation.js'
@@ -17,7 +17,7 @@ import {
   type ToolRunResult,
 } from './contracts.js'
 import { nextAuditId } from './audit-id.js'
-import { errorMessage, httpErrorCode, transportErrorCode } from './errors.js'
+import { httpErrorCode, transportErrorCode } from './errors.js'
 import { recordFailure } from './record.js'
 import { buildRequest } from './request.js'
 import { retryableCodesOf } from './retry.js'
@@ -220,7 +220,7 @@ export async function runTool(ctx: RuntimeContext, call: ToolCall): Promise<Tool
   if (!response) {
     const code = lastError === undefined ? 'UPSTREAM_UNAVAILABLE' : transportErrorCode(lastError)
     return fail(tool, code, lastError === undefined ? 'UPSTREAM_RETRY_EXHAUSTED' : 'TRANSPORT_ERROR', {
-      message: lastError === undefined ? 'upstream retry exhausted' : errorMessage(lastError),
+      message: lastError === undefined ? 'upstream retry exhausted' : describeError(lastError),
     })
   }
 
@@ -270,7 +270,7 @@ export async function runTool(ctx: RuntimeContext, call: ToolCall): Promise<Tool
     }
   } catch (error) {
     // 出站已经发生，必须留下失败审计，不能把异常直接抛给上层。
-    return fail(tool, 'INTERNAL', 'RESPONSE_PROCESSING_FAILED', { message: errorMessage(error) }, response.status, response.data)
+    return fail(tool, 'INTERNAL', 'RESPONSE_PROCESSING_FAILED', { message: describeError(error) }, response.status, response.data)
   }
 
   const elapsedMs = clock() - started

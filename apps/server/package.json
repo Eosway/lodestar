@@ -8,8 +8,8 @@
   "scripts": {
     "build": "tsdown",
     "typecheck": "tsc -b --force",
-    "smoke": "tsdown && node dist/smoke.js",
-    "smoke:agent": "tsdown && node dist/smoke-agent.js",
+    "smoke": "tsdown && node dist/dev/smoke.js",
+    "smoke:agent": "tsdown && node dist/dev/smoke-agent.js",
     "start": "node dist/main.js",
     "test": "vitest run",
     "prune": "node scripts/prune-runs.mjs",

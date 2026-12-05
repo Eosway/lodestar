@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { RunTransitionError, assertRunTransition } from '../src/run-state.js'
+import { RunTransitionError, assertRunTransition } from '../src/run/transitions.js'
 
 describe('run state machine', () => {
   it('allows the single-step main path', () => {

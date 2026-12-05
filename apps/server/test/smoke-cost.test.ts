@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
 import { createModelService } from '../src/model.js'
-import { readCost, readCostNumber } from '../src/smoke-cost.js'
+import { readCost, readCostNumber } from '../src/dev/smoke-cost.js'
 
 const BASE = { baseUrl: 'http://127.0.0.1:1/v1', apiKey: 'k', modelId: 'm' }
 
