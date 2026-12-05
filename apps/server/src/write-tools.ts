@@ -1,9 +1,10 @@
-import { ToolRegistry } from '@eosway/lodestar-runtime'
+import { ToolRegistry, type CompiledCapset, type RegisteredTool } from '@eosway/lodestar-runtime'
 import { isWriteKind } from '@eosway/lodestar-spec'
 
 import type { WriteToolsMode } from './env.js'
+import type { CapabilitiesView } from './http.js'
 
-/** 被开关扣下的工具。`reason` 与资产声明缺失（`capabilities.missing`）刻意分开，两者不能混。 */
+/** 被开关扣下的工具。`reason` 与资产声明缺失（`capabilities.diagnostics`）刻意分开，两者不能混。 */
 export interface WithheldTool {
   readonly tool: string
   readonly kind: string
@@ -14,6 +15,20 @@ export interface WriteToolSwitchResult {
   /** 交给模型的那个注册表：`off` 时写类工具已经不在里面。 */
   readonly registry: ToolRegistry
   readonly withheld: readonly WithheldTool[]
+}
+
+/**
+ * 装配写侧开关的**全部**产物，让 `main.ts` 只剩「把结果交出去」。
+ *
+ * 抽出来的原因不是美观：`off` 的全部保证都挂在「交给模型的是过滤后的注册表」这一件事上，
+ * 而它原本是 `main.ts` 里一行没人测得到的选择（拿 `capset.registry` 还是 `wire.registry`）。
+ * 现在注册表、写类清单、能力面三处同源地从这里出，`main.ts` 不再自己挑注册表。
+ */
+export interface WiringResult extends WriteToolSwitchResult {
+  /** 开关之后模型仍能看到的写类工具（`on` 时非空，`off` 时恒空）。 */
+  readonly writeTools: readonly RegisteredTool[]
+  /** `GET /capabilities` 的响应体，工具清单与诊断都取自已装配的结果。 */
+  readonly capabilities: CapabilitiesView
 }
 
 /**
@@ -39,4 +54,28 @@ export function applyWriteToolSwitch(registry: ToolRegistry, mode: WriteToolsMod
   }
 
   return { registry: filtered, withheld }
+}
+
+/** 开关 + 能力面一次装配。`main.ts` 只调用这个，不再直接引用 `capset.registry`。 */
+export function wireWriteTools(capset: CompiledCapset, mode: WriteToolsMode): WiringResult {
+  const { registry, withheld } = applyWriteToolSwitch(capset.registry, mode)
+  return {
+    registry,
+    withheld,
+    writeTools: registry.values().filter((tool) => isWriteKind(tool.manifest.kind)),
+    capabilities: {
+      capset: `${capset.manifest.name}@${capset.manifest.version}`,
+      writeTools: mode,
+      tools: registry.names(),
+      withheld,
+      // 缺失与降级一起交出去：`degraded` 是「可用但受接口限制」，运维排查超时/条数上限
+      // 靠的就是它；只报 `missing` 会让人以为没降级。
+      diagnostics: capset.diagnostics.map((diagnostic) => ({
+        kind: diagnostic.kind,
+        tool: diagnostic.tool,
+        reason: diagnostic.reason,
+        source: diagnostic.source,
+      })),
+    },
+  }
 }

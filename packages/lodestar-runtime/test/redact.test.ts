@@ -155,9 +155,13 @@ describe('redact 文本打码', () => {
     const result = redact({
       // 提到了 authorization，但没有分隔符——不是请求头，只是散文
       model: 'the authorization model allows Bearer of good news',
-      // 词边界：reauthorization / authorizations 里的子串不算关键字
+      // 下面两条钉的是「分隔符判断」，**不是**词边界：这两个子串即使去掉 \b 也匹配不上，
+      // 因为它们后面紧跟的是 `,`/` of`，不满足 `authorization\s*[:=]`。
       re: 'reauthorization, then Bearer abc',
       plural: 'Authorizations of users: Bearer abc',
+      // 真正的词边界判据：`preauthorization:` 带分隔符，只有去掉 \b 才会被当成语境
+      // （去掉后 64 字符窗口内命中，`Bearer abc` 会被打成 `***`）。
+      prefixed: 'preauthorization: zzzzzzzzzz Bearer abc',
       // 真请求头之后 80 字符外的 scheme 不再算语境（形状也不成立：纯小写短串）
       far,
     })
@@ -166,6 +170,8 @@ describe('redact 文本打码', () => {
       model: 'the authorization model allows Bearer of good news',
       re: 'reauthorization, then Bearer abc',
       plural: 'Authorizations of users: Bearer abc',
+      // 词边界守住了：`preauthorization` 里的子串不算关键字，短小写凭据没有形状也没有语境
+      prefixed: 'preauthorization: zzzzzzzzzz Bearer abc',
       // 头里那个凭据按「语境」打码；窗口外那个纯小写短串既无形状也无语境，原样留下
       far: `Authorization: Basic *** ${'x'.repeat(80)} Bearer abc`,
     })

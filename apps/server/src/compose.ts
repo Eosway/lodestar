@@ -1,0 +1,405 @@
+import { pino } from 'pino'
+import {
+  CapsetLoadError,
+  confirmationExpiry,
+  confirmationSecretProblem,
+  createFetchTransport,
+  normalizeConfirmationSecret,
+  redact,
+  signConfirmation,
+  type RegisteredTool,
+  type ToolRegistry,
+  type Transport,
+} from '@eosway/lodestar-runtime'
+import { loadCapset as loadCapsetFromDisk } from '@eosway/lodestar-runtime/node'
+import type { FastifyBaseLogger, FastifyInstance } from 'fastify'
+
+/** 装载产物的类型从装载函数本身取：装配与装卸载必须共用同一份定义，不从第二个入口再声明一次。 */
+export type LoadedCapset = Awaited<ReturnType<typeof loadCapsetFromDisk>>
+
+import { createAgentRunner, renderSummary, type AgentRunnerOptions } from './agent-runner.js'
+import { EnvError, readOptionalNumber, readRequired, readWriteTools, type EnvSource, type WriteToolsMode } from './env.js'
+import { createHttpServer, type CapabilitiesView } from './http.js'
+import { createDevIdentityResolver, createHeaderIdentityResolver, type IdentityResolver, type RequestIdentity } from './identity.js'
+import { createModelService, type ModelConfig } from './model.js'
+import { parseScopePolicy, scopeLog, type ScopePolicy } from './scope-policy.js'
+import { RunHub, type ConfirmationWiring, type RunHubLogger, type RunTask } from './run-hub.js'
+import { loadSchemas } from './schemas.js'
+import { RunStoreAuditSink } from './store-audit.js'
+import { SqliteRunStore, type RunStore } from './store/index.js'
+import { wireWriteTools, type WithheldTool } from './write-tools.js'
+
+/** 装配需要的日志能力：pino 的实例天然满足；测试塞一个实现同接口的假对象即可。 */
+export type ServerLogger = FastifyBaseLogger & RunHubLogger
+
+export type IdentityMode = 'header' | 'dev'
+
+/** 从注入的 env 解析出来的全部配置。解析会失败（抛 `EnvError`），装配本身不会。 */
+export interface ServerSettings {
+  readonly backendBaseUrl: string
+  readonly capsetDir: string
+  readonly databasePath: string
+  readonly host: string
+  readonly port: number
+  readonly identityMode: IdentityMode
+  readonly scopePolicy: ScopePolicy
+  readonly writeToolsMode: WriteToolsMode
+  readonly confirmationSecret?: string
+  readonly confirmationSecretProblem?: string
+  readonly runTimeoutMs: number
+  readonly maxToolCalls: number
+  readonly model: ModelConfig
+}
+
+const LOOPBACK_HOSTS = ['127.0.0.1', 'localhost', '::1']
+
+/**
+ * 纯配置解析：只读传入的 env，不做任何 I/O，也不退出进程。
+ *
+ * 这是「非法配置必须死在开库之前」的落点：`new SqliteRunStore(path)` 一构造就建表落盘，
+ * 校验晚于它就会留下一个建好表的空库。启动边界先调它，再建库。
+ */
+export function readSettings(env: EnvSource): ServerSettings {
+  const backendBaseUrl = readRequired(env, 'BACKEND_BASE_URL')
+  const capsetDir = readRequired(env, 'CAPSET_DIR')
+
+  const scopePolicy = parseScopePolicy(env.LODESTAR_SCOPE_POLICY)
+  if (scopePolicy === undefined) {
+    throw new EnvError('LODESTAR_SCOPE_POLICY 只能是 require 或 off', {
+      variable: 'LODESTAR_SCOPE_POLICY',
+      policy: env.LODESTAR_SCOPE_POLICY,
+    })
+  }
+
+  const writeToolsMode = readWriteTools(env)
+
+  const identityMode = env.IDENTITY_MODE ?? 'header'
+  if (identityMode !== 'header' && identityMode !== 'dev') {
+    throw new EnvError('IDENTITY_MODE 只能是 header 或 dev', { variable: 'IDENTITY_MODE', identityMode })
+  }
+  if (identityMode === 'dev' && env.NODE_ENV === 'production') {
+    throw new EnvError('生产环境禁止使用 IDENTITY_MODE=dev', { variable: 'IDENTITY_MODE', nodeEnv: env.NODE_ENV })
+  }
+
+  const host = env.HOST ?? '127.0.0.1'
+  if (identityMode === 'header' && !LOOPBACK_HOSTS.includes(host) && env.TRUSTED_GATEWAY !== 'true') {
+    throw new EnvError('header 身份模式绑定非回环地址必须显式设置 TRUSTED_GATEWAY=true', { host, variable: 'HOST' })
+  }
+
+  // 空串（引用未定义变量就是空串）与纯空白等同「未配置」：空密钥等于公开密钥，模型可以自己铸牌。
+  const confirmationSecret = normalizeConfirmationSecret(env.LODESTAR_CONFIRMATION_SECRET)
+
+  return {
+    backendBaseUrl,
+    capsetDir,
+    databasePath: env.LODESTAR_DB_PATH ?? '.data/lodestar.db',
+    host,
+    port: Number(env.PORT ?? 8080),
+    identityMode,
+    scopePolicy,
+    writeToolsMode,
+    confirmationSecret,
+    confirmationSecretProblem: confirmationSecretProblem(confirmationSecret),
+    runTimeoutMs: readOptionalNumber(env, 'LODESTAR_RUN_TIMEOUT_MS') ?? 60000,
+    maxToolCalls: readOptionalNumber(env, 'LODESTAR_MAX_TOOL_CALLS') ?? 8,
+    model: {
+      baseUrl: readRequired(env, 'MODEL_BASE_URL'),
+      apiKey: readRequired(env, 'MODEL_API_KEY'),
+      modelId: readRequired(env, 'MODEL_ID'),
+      reasoning: env.MODEL_REASONING === 'true',
+      contextWindow: readOptionalNumber(env, 'MODEL_CONTEXT_WINDOW'),
+      maxTokens: readOptionalNumber(env, 'MODEL_MAX_TOKENS'),
+    },
+  }
+}
+
+export interface ComposeInput {
+  /** 配置来源。`compose` 只读它，不读 `process.env`。 */
+  readonly env: EnvSource
+  readonly capset: LoadedCapset
+  readonly store: RunStore
+  readonly logger: ServerLogger
+}
+
+/** 装配产物：全部依赖都在这里，测试不需要起端口也不需要模型。 */
+export interface Composed {
+  readonly settings: ServerSettings
+  readonly store: RunStore
+  readonly hub: RunHub
+  readonly run: (runId: string, identity: RequestIdentity) => RunTask
+  /** runner 实际拿到的配置：断言「审计 sink / 注册表 / 确认会话」接线用的就是它。 */
+  readonly runnerOptions: AgentRunnerOptions
+  /** 已装配、未 listen 的服务。 */
+  readonly app: FastifyInstance
+  readonly registry: ToolRegistry
+  readonly withheld: readonly WithheldTool[]
+  readonly writeTools: readonly RegisteredTool[]
+  readonly writeToolsMode: WriteToolsMode
+  readonly identity: IdentityResolver
+  readonly createTransport: (identity: RequestIdentity) => Transport
+  readonly audit: RunStoreAuditSink
+  readonly confirmationSecret?: string
+  /** 确认装配，只算一次：hub 与 runner 看到的必须是同一个（或者同为 undefined）。 */
+  readonly confirmations?: ConfirmationWiring
+  readonly capabilities: CapabilitiesView
+  readonly runTimeoutMs: number
+  readonly maxToolCalls: number
+}
+
+/**
+ * 纯装配：注入 capset、store、logger 与 env，产出全部运行期组件。
+ *
+ * 不读 `process.env`、不建库、不 listen、不注册信号——这样测试才能造出
+ * 「含写工具 / 含 degraded 诊断 / 预置非终态 run」的夹具，并直接断言接线。
+ */
+export async function compose(input: ComposeInput): Promise<Composed> {
+  const { env, capset, store, logger } = input
+  const settings = readSettings(env)
+
+  // 扣下发生在注册表交给模型之前：注册表、写类清单、能力面三处都取自 `wire`，这是唯一入口。
+  const wire = wireWriteTools(capset, settings.writeToolsMode)
+  const { registry, withheld, writeTools } = wire
+
+  if (settings.writeToolsMode === 'off') {
+    logger.info(
+      { dimension: 'writeTools', mode: 'off', withheld: withheld.map((entry) => entry.tool) },
+      withheld.length === 0 ? '写侧：关闭（本 capset 没有写类工具）' : `写侧：关闭（已从注册表扣下 ${withheld.length} 个写类工具，模型看不到）`
+    )
+  } else {
+    logger.warn(
+      { dimension: 'writeTools', mode: 'on', tools: writeTools.map((tool) => tool.manifest.name) },
+      '写侧：开启（写类工具可用，能否落地仍取决于确认闸门与权限头）'
+    )
+  }
+
+  const secretProblem = settings.confirmationSecretProblem
+  if (writeTools.length > 0) {
+    // 验签已就绪，铸牌未接入：目前没有入口能产出可信令牌，写工具调用必然停在
+    // CONFIRMATION_REQUIRED（无令牌）或 CONFIRMATION_INVALID（有令牌但验不过/缺密钥）。
+    logger.warn(
+      {
+        dimension: 'confirmation',
+        tools: writeTools.map((tool) => tool.manifest.name),
+        secret: secretProblem === undefined ? 'configured' : 'missing-or-invalid',
+        secretProblem,
+      },
+      '确认令牌验签已就绪，铸牌尚未接入：写工具调用拿不到可信令牌，会被闸门拦下'
+    )
+  } else if (withheld.length > 0) {
+    // 与「capset 本来就没有写工具」区分开：这里的写工具是被开关拿掉的，不是不存在。
+    logger.info({ dimension: 'confirmation', withheld: withheld.map((entry) => entry.tool) }, '写侧关闭：写工具未进入注册表，确认令牌验签不会参与')
+  } else if (secretProblem !== undefined) {
+    logger.info({ dimension: 'confirmation', secretProblem }, '当前 capset 没有写工具，确认令牌验签未被使用')
+  }
+
+  for (const diagnostic of capset.diagnostics) {
+    logger.warn({ kind: diagnostic.kind, source: diagnostic.source, tool: diagnostic.tool, reason: diagnostic.reason }, 'capset diagnostic')
+  }
+
+  if (capset.kind === 'index') {
+    logger.info(
+      {
+        capset: `${capset.manifest.name}@${capset.manifest.version}`,
+        members: capset.members.length,
+        tools: registry.names().length,
+      },
+      'capset composed'
+    )
+    for (const member of capset.members) {
+      logger.info({ dir: member.dir, member: `${member.manifest.name}@${member.manifest.version}`, tools: member.toolCount }, 'capset member loaded')
+    }
+  }
+
+  const identity: IdentityResolver =
+    settings.identityMode === 'dev'
+      ? createDevIdentityResolver({
+          id: env.ACTOR_ID ?? 'dev-user',
+          name: env.ACTOR_NAME,
+          permissions: (env.ACTOR_PERMISSIONS ?? 'alarm:read').split(',').map((item) => item.trim()),
+          authorization: env.BACKEND_AUTHORIZATION,
+        })
+      : createHeaderIdentityResolver()
+
+  // 铸牌与会话记账分开放：Hub 知道「谁在等」，runtime 知道「令牌长什么样」。
+  // 只在这里算一次：`confirmationSecret` 为 undefined 时两边必须同时缺席。
+  const secret = settings.confirmationSecret
+  const confirmations: ConfirmationWiring | undefined =
+    secret === undefined
+      ? undefined
+      : {
+          // confirmationExpiry 与验签侧共用一套分钟口径：手写 floor(now/60_000)+ttl 会在分钟末尾少给一整分钟。
+          mint: (binding, ttlMinutes) => signConfirmation({ ...binding, exp: confirmationExpiry(Date.now(), ttlMinutes) }, secret),
+          redactArgs: (args) => redact(args).value,
+          // 模板由 capset 给、渲染在这里：Hub 只拿到一句现成的话，不关心模板语法。
+          // 传进去的入参已经是脱敏后的，模板里写 `{{token}}` 也不会漏原文。
+          // 用扣下写工具之后的注册表：被开关拿掉的工具本来就调不到，摘要也不需要它的模板。
+          summarize: (view) => renderSummary(registry.get(view.tool)?.manifest.confirmation?.summaryTemplate, view.argsRedacted),
+        }
+
+  const hub = new RunHub({ store, logger, confirmations })
+  // 启动即收口：上一个进程留下的非终态 run 必须在这里收掉，不能指望「第一次请求时再说」。
+  await hub.reconcile()
+
+  const scopeEntry = scopeLog(capset.dataScopes)
+  logger[scopeEntry.level](scopeEntry.fields, scopeEntry.message)
+
+  const createTransport = (requestIdentity: RequestIdentity): Transport =>
+    createFetchTransport({ baseUrl: settings.backendBaseUrl, authorization: () => requestIdentity.authorization })
+
+  const service = createModelService(settings.model)
+  const audit = new RunStoreAuditSink(store)
+
+  const runnerOptions: AgentRunnerOptions = {
+    // 扣下写工具之后的注册表：runner 用它生成 system prompt 与工具清单，写类工具的
+    // 名字与描述都不会出现在模型眼前（这正是「扣下要发生在交给模型之前」的落点）。
+    registry,
+    createTransport,
+    audit,
+    task: { status: 'Running', granularity: 'C2' },
+    model: service.model,
+    streamFn: service.streamFn,
+    systemPrompt: '你是航标，一个受治理的业务执行助手。需要业务数据时必须调用工具，不要编造数字。',
+    maxToolCalls: settings.maxToolCalls,
+    // 同一把密钥既用来验也用来铸：铸牌在 Hub、验签在 runtime，口径由 `signConfirmation` 统一。
+    confirmationSecret: secret,
+    confirmations: confirmations === undefined ? undefined : hub,
+    readStatus: (runId) => hub.status(runId),
+    logger,
+  }
+
+  const run = createAgentRunner(runnerOptions)
+
+  const app = createHttpServer({
+    hub,
+    identity,
+    createTask: run,
+    logger,
+    runTimeoutMs: settings.runTimeoutMs,
+    // 运维要能看出「这些工具是被开关扣下的」，而不是只看到工具少了。
+    // 能力面在 `wireWriteTools` 里装配：工具清单取过滤后的注册表，诊断含 missing 与 degraded。
+    capabilities: wire.capabilities,
+  })
+
+  return {
+    settings,
+    store,
+    hub,
+    run,
+    runnerOptions,
+    app,
+    registry,
+    withheld,
+    writeTools,
+    writeToolsMode: settings.writeToolsMode,
+    identity,
+    createTransport,
+    audit,
+    confirmationSecret: secret,
+    confirmations,
+    capabilities: wire.capabilities,
+    runTimeoutMs: settings.runTimeoutMs,
+    maxToolCalls: settings.maxToolCalls,
+  }
+}
+
+/** 监听实现：测试注入假实现，生产用 fastify 自己的。 */
+export type ListenFn = (app: FastifyInstance, options: { readonly port: number; readonly host: string }) => Promise<string>
+
+export interface BootstrapDeps {
+  readonly logger?: ServerLogger
+  readonly listen?: ListenFn
+  /** 测试里关掉信号注册：`process.once` 会挂住句柄。 */
+  readonly signals?: boolean
+}
+
+export interface Bootstrapped {
+  readonly composed: Composed
+  readonly address: string
+  readonly close: () => Promise<void>
+}
+
+/** 生产用日志：pino + 头级脱敏。测试与 `main.ts` 都从这里取，避免两套约定。 */
+export function createServerLogger(env: EnvSource): ServerLogger {
+  return pino({
+    level: env.LOG_LEVEL ?? 'info',
+    redact: {
+      paths: ['req.headers.authorization', 'authorization', '*.token', '*.accessToken', '*.authorization'],
+      censor: '[redacted]',
+    },
+  })
+}
+
+/**
+ * 启动边界：读配置 → 建库 → 装载 capset → `compose` → listen → 信号。
+ *
+ * 配置错误以 `EnvError` 抛出（此时还没建库）；装载错误打完成本盘点后原样抛出。
+ * 退出码与最终文案由 `main.ts` 决定，本函数不调用 `process.exit`。
+ */
+export async function bootstrap(env: EnvSource, deps: BootstrapDeps = {}): Promise<Bootstrapped> {
+  const logger = deps.logger ?? createServerLogger(env)
+  const settings = readSettings(env)
+
+  const store = new SqliteRunStore(settings.databasePath)
+
+  const capset = await loadCapsetFromDisk({
+    dir: settings.capsetDir,
+    schemas: loadSchemas(),
+    dataScopePolicy: settings.scopePolicy,
+  }).catch((error: unknown) => {
+    if (!(error instanceof CapsetLoadError)) throw error
+
+    // 装载失败也要先把范围盘点打出来：require 拦下的正是「哪些端点没表态」，
+    // 只留一句「共 N 处问题」等于让人去翻文件。
+    if (error.dataScopes !== undefined) {
+      const entry = scopeLog(error.dataScopes)
+      logger[entry.level](entry.fields, entry.message)
+    }
+
+    logger.error({ err: error, issues: error.issues }, '包加载失败')
+    throw error
+  })
+
+  const composed = await compose({ env, capset, store, logger })
+
+  const listen: ListenFn = deps.listen ?? ((app, options) => app.listen(options))
+  const address = await listen(composed.app, { port: settings.port, host: settings.host })
+
+  composed.app.log.info(
+    {
+      address,
+      identityMode: settings.identityMode,
+      capset: `${capset.manifest.name}@${capset.manifest.version}`,
+      tools: composed.registry.names().length,
+      databasePath: settings.databasePath,
+      host: settings.host,
+    },
+    'lodestar-server listening'
+  )
+
+  let shuttingDown = false
+  const close = async (): Promise<void> => {
+    if (shuttingDown) return
+    shuttingDown = true
+    await composed.app.close()
+    await composed.hub.shutdown()
+    store.close()
+  }
+
+  if (deps.signals !== false) {
+    for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+      process.once(signal, () => {
+        logger.info({ signal }, 'lodestar-server shutting down')
+        void close()
+      })
+    }
+  }
+
+  return { composed, address, close }
+}
+
+/** 启动失败的出口：进程退出码只有 1 与 0，文案里必须点名是哪个变量。 */
+export function reportStartupFailure(logger: ServerLogger, error: unknown): never {
+  if (error instanceof EnvError) logger.error(error.fields ?? {}, error.message)
+  else logger.error({ err: error }, '启动失败')
+  process.exit(1)
+}

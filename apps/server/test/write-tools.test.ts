@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { ToolRegistry } from '@eosway/lodestar-runtime'
+import { ToolRegistry, type CompiledCapset } from '@eosway/lodestar-runtime'
 import type { Binding, ToolManifest } from '@eosway/lodestar-capset'
 
 import { parseWriteTools, writeToolsMode } from '../src/env.js'
@@ -7,7 +7,7 @@ import { createHttpServer } from '../src/http.js'
 import { createHeaderIdentityResolver } from '../src/identity.js'
 import { RunHub } from '../src/run-hub.js'
 import { MemoryRunStore } from '../src/store/index.js'
-import { applyWriteToolSwitch } from '../src/write-tools.js'
+import { applyWriteToolSwitch, wireWriteTools } from '../src/write-tools.js'
 
 function tool(name: string, kind: 'business.query' | 'device.command'): { manifest: ToolManifest; binding: Binding } {
   return {
@@ -119,27 +119,70 @@ const alice = {
   'x-lodestar-permissions': 'alarm:read',
 }
 
+const DIAGNOSTICS = [
+  { kind: 'missing', tool: 'alarm.export', reason: 'backend-not-deployed', source: 'alarm' },
+  { kind: 'degraded', tool: 'alarm.query', reason: 'timeout-ms 调低到 800', source: 'alarm' },
+] as const
+
+function compiled(registry: ToolRegistry, diagnostics = DIAGNOSTICS): CompiledCapset {
+  return {
+    kind: 'leaf',
+    manifest: { name: 'water', version: '1.0.0' },
+    registry,
+    diagnostics,
+    dataScopes: { endpoints: [], undeclared: [], global: [], unsourced: [] },
+    pendingVerifies: [],
+  } as unknown as CompiledCapset
+}
+
+describe('wireWriteTools：注册表、写类清单、能力面同源', () => {
+  it('off：交给模型的不是装载结果本身，能力面也只列过滤后的工具', () => {
+    const capset = compiled(registryWithBoth())
+    const wired = wireWriteTools(capset, 'off')
+
+    // 这一条钉住「off 的保证挂在交给模型的那个注册表上」：拿回装载结果就等于没扣。
+    expect(wired.registry).not.toBe(capset.registry)
+    expect(wired.registry.names()).toEqual(['alarm.query'])
+    expect(wired.writeTools).toEqual([])
+    expect(wired.capabilities.tools).toEqual(['alarm.query'])
+    expect(wired.capabilities.withheld.map((entry) => entry.tool)).toEqual(['device.add', 'device.remove'])
+    expect(wired.capabilities.writeTools).toBe('off')
+  })
+
+  it('off：能力面的 diagnostics 同时带 missing 与 degraded，不把降级滤掉', () => {
+    const wired = wireWriteTools(compiled(registryWithBoth()), 'off')
+
+    expect(wired.capabilities.diagnostics).toEqual([
+      { kind: 'missing', tool: 'alarm.export', reason: 'backend-not-deployed', source: 'alarm' },
+      { kind: 'degraded', tool: 'alarm.query', reason: 'timeout-ms 调低到 800', source: 'alarm' },
+    ])
+  })
+
+  it('on：原样交回同一个注册表，写类在场且能力面照实列出', () => {
+    const capset = compiled(registryWithBoth())
+    const wired = wireWriteTools(capset, 'on')
+
+    expect(wired.registry).toBe(capset.registry)
+    expect(wired.writeTools.map((tool) => tool.manifest.name)).toEqual(['device.add', 'device.remove'])
+    expect(wired.capabilities.tools).toEqual(['alarm.query', 'device.add', 'device.remove'])
+    expect(wired.capabilities.withheld).toEqual([])
+    expect(wired.capabilities.writeTools).toBe('on')
+  })
+})
+
 function capabilitiesApp(options: { readonly withCapabilities: boolean }) {
-  const { registry, withheld } = applyWriteToolSwitch(registryWithBoth(), 'off')
+  const wired = wireWriteTools(compiled(registryWithBoth()), 'off')
   return createHttpServer({
     hub: new RunHub({ store: new MemoryRunStore() }),
     identity: createHeaderIdentityResolver(),
     createTask: () => async () => {},
     logger: false,
-    capabilities: options.withCapabilities
-      ? {
-          capset: 'water@1.0.0',
-          writeTools: 'off',
-          tools: registry.names(),
-          withheld,
-          missing: [{ kind: 'missing', tool: 'alarm.export', reason: 'backend-not-deployed' }],
-        }
-      : undefined,
+    capabilities: options.withCapabilities ? wired.capabilities : undefined,
   })
 }
 
-describe('GET /capabilities：把「被开关扣下」与「资产缺失」分开', () => {
-  it('off 时写类只出现在 withheld，可用集里没有它；资产缺失另列', async () => {
+describe('GET /capabilities：把「被开关扣下」与「资产诊断」分开', () => {
+  it('off 时写类只出现在 withheld，可用集里没有它；诊断里 missing 与 degraded 都在', async () => {
     const app = capabilitiesApp({ withCapabilities: true })
     try {
       const response = await app.inject({ method: 'GET', url: '/capabilities', headers: alice })
@@ -149,7 +192,7 @@ describe('GET /capabilities：把「被开关扣下」与「资产缺失」分�
         writeTools: string
         tools: string[]
         withheld: Array<{ tool: string; kind: string; reason: string }>
-        missing: Array<Record<string, unknown>>
+        diagnostics: Array<Record<string, unknown>>
       }
       expect(body.writeTools).toBe('off')
       expect(body.tools).toEqual(['alarm.query'])
@@ -157,8 +200,11 @@ describe('GET /capabilities：把「被开关扣下」与「资产缺失」分�
         ['device.add', 'WRITE_TOOLS_DISABLED'],
         ['device.remove', 'WRITE_TOOLS_DISABLED'],
       ])
-      // 两类原因不混：`missing` 里只有资产层面的那条。
-      expect(body.missing).toEqual([{ kind: 'missing', tool: 'alarm.export', reason: 'backend-not-deployed' }])
+      // 两类原因不混，也不许把 degraded 滤掉：运维要能回答「为什么只回 50 条」。
+      expect(body.diagnostics).toEqual([
+        { kind: 'missing', tool: 'alarm.export', reason: 'backend-not-deployed', source: 'alarm' },
+        { kind: 'degraded', tool: 'alarm.query', reason: 'timeout-ms 调低到 800', source: 'alarm' },
+      ])
     } finally {
       await app.close()
     }

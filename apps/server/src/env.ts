@@ -1,22 +1,48 @@
-export function required(name: string): string {
-  const value = process.env[name]
-  if (!value) {
-    console.error(`缺少环境变量：${name}`)
-    process.exit(1)
+/** 环境变量来源：`compose` 只看这个对象，不直接读 `process.env`，装配才能在测试里注入。 */
+export type EnvSource = Readonly<Record<string, string | undefined>>
+
+/** 环境配置错误。抛出而不是退出：退出码与文案由启动边界（`main.ts`）统一决定。 */
+export class EnvError extends Error {
+  readonly fields?: Record<string, unknown>
+
+  constructor(message: string, fields?: Record<string, unknown>) {
+    super(message)
+    this.name = 'EnvError'
+    this.fields = fields
   }
+}
+
+export function readRequired(env: EnvSource, name: string): string {
+  const value = env[name]
+  if (!value) throw new EnvError(`缺少环境变量：${name}`, { variable: name })
   return value
 }
 
-export function optionalNumber(name: string): number | undefined {
-  const raw = process.env[name]
+export function readOptionalNumber(env: EnvSource, name: string): number | undefined {
+  const raw = env[name]
   if (!raw) return undefined
 
   const value = Number(raw)
-  if (!Number.isFinite(value)) {
-    console.error(`环境变量 ${name} 不是数字：${raw}`)
+  if (!Number.isFinite(value)) throw new EnvError(`环境变量 ${name} 不是数字：${raw}`, { variable: name, value: raw })
+  return value
+}
+
+export function required(name: string): string {
+  try {
+    return readRequired(process.env, name)
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error))
     process.exit(1)
   }
-  return value
+}
+
+export function optionalNumber(name: string): number | undefined {
+  try {
+    return readOptionalNumber(process.env, name)
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error))
+    process.exit(1)
+  }
 }
 
 /** 写侧开关的取值：`decision-log/18` 的基线是「写侧关闭」，所以默认 `off`。 */
@@ -37,6 +63,19 @@ export function parseWriteTools(raw: string | undefined): WriteToolsMode | undef
   return value === 'off' || value === 'on' ? value : undefined
 }
 
+/** 非法取值的报错文案：报错里带上允许值，运维不用去翻 README 就知道该写什么。 */
+export function writeToolsErrorMessage(raw: string | undefined): string {
+  return `环境变量 LODESTAR_WRITE_TOOLS 只能是 ${WRITE_TOOLS_VALUES.join(' 或 ')}：${String(raw)}`
+}
+
+/** 从注入的 env 里读并落定取值；非法抛 `EnvError`（装配层用，不退出进程）。 */
+export function readWriteTools(env: EnvSource): WriteToolsMode {
+  const raw = env.LODESTAR_WRITE_TOOLS
+  const value = parseWriteTools(raw)
+  if (value === undefined) throw new EnvError(writeToolsErrorMessage(raw), { variable: 'LODESTAR_WRITE_TOOLS', value: raw })
+  return value
+}
+
 /**
  * 读环境变量并落定取值：非法值直接退出（把非法值当 `on` 是最坏的一种宽容）。
  *
@@ -46,7 +85,7 @@ export function writeToolsMode(): WriteToolsMode {
   const raw = process.env.LODESTAR_WRITE_TOOLS
   const value = parseWriteTools(raw)
   if (value === undefined) {
-    console.error(`环境变量 LODESTAR_WRITE_TOOLS 只能是 ${WRITE_TOOLS_VALUES.join(' 或 ')}：${String(raw)}`)
+    console.error(writeToolsErrorMessage(raw))
     process.exit(1)
   }
   return value
