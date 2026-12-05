@@ -7,7 +7,16 @@ import type { Binding, ToolManifest } from '@eosway/lodestar-capset'
 import { ToolRegistry, runTool, type RuntimeContext, type Transport } from '@eosway/lodestar-runtime'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { compose, readSettings, bootstrap, reportStartupFailure, type LoadedCapset, type ServerLogger, type ServerSettings } from '../src/compose.js'
+import {
+  compose,
+  readSettings,
+  bootstrap,
+  isLoopbackHost,
+  reportStartupFailure,
+  type LoadedCapset,
+  type ServerLogger,
+  type ServerSettings,
+} from '../src/compose.js'
 import { databaseBanner, databaseLocation, EnvError, type EnvSource } from '../src/env.js'
 import { IdentityError } from '../src/identity.js'
 import { MemoryRunStore, type SqliteRunStore } from '../src/store/index.js'
@@ -736,6 +745,115 @@ describe('启动边界：非法值不建库、空白回退要留痕、失败走 
     } finally {
       stderrSpy.mockRestore()
       stdoutSpy.mockRestore()
+    }
+  })
+})
+
+describe('dev 身份绑定非回环地址：必须显式 opt-in', () => {
+  const tempDir = (): string => mkdtempSync(join(tmpdir(), 'lodestar-dev-loopback-'))
+  it.each([
+    ['127.0.0.1', true],
+    ['127.255.0.9', true],
+    ['localhost', true],
+    ['LOCALHOST', true],
+    ['::1', true],
+    ['[::1]', true],
+    // 不是回环：前缀匹配会把前两个判错
+    ['127.0.0.1.evil.com', false],
+    ['0.0.0.0', false],
+    ['::', false],
+    ['[::]', false],
+    ['10.0.0.5', false],
+    ['example.com', false],
+    ['', false],
+  ])('isLoopbackHost(%s) === %s', (host, expected) => {
+    expect(isLoopbackHost(host)).toBe(expected)
+  })
+
+  it('dev + 回环地址：不需要 opt-in，也不该刷警告', () => {
+    const parsed = readSettings(env({ IDENTITY_MODE: 'dev', HOST: '127.0.0.1', ACTOR_ID: 'dev-act' }))
+
+    expect(parsed.settings.host).toBe('127.0.0.1')
+    expect(parsed.warnings.filter((warning) => warning.includes('dev 身份对网络公开'))).toEqual([])
+  })
+
+  it('dev + 0.0.0.0 且没有 opt-in：启动前就失败，文案点明变量名与后果', () => {
+    const run = (): unknown => readSettings(env({ IDENTITY_MODE: 'dev', HOST: '0.0.0.0', ACTOR_ID: 'dev-act' }))
+
+    expect(run).toThrow(EnvError)
+    expect(run).toThrow(/LODESTAR_DEV_ALLOW_PUBLIC/)
+    expect(run).toThrow(/任何能连上来的客户端/)
+  })
+
+  it('dev + :: （IPv6 不限地址）同样要 opt-in', () => {
+    expect(() => readSettings(env({ IDENTITY_MODE: 'dev', HOST: '::', ACTOR_ID: 'dev-act' }))).toThrow(/LODESTAR_DEV_ALLOW_PUBLIC/)
+  })
+
+  it('dev + 0.0.0.0 + opt-in：放行，并把「对网络公开」写进 warning', () => {
+    const parsed = readSettings(env({ IDENTITY_MODE: 'dev', HOST: '0.0.0.0', ACTOR_ID: 'dev-act', LODESTAR_DEV_ALLOW_PUBLIC: ' TRUE ' }))
+
+    expect(parsed.settings.host).toBe('0.0.0.0')
+    const warning = parsed.warnings.find((entry) => entry.includes('dev 身份对网络公开'))
+    expect(warning).toBeDefined()
+    expect(warning).toContain('0.0.0.0')
+  })
+
+  it('opt-in 是非法值时失败，而不是被当成「开了」或「没开」', () => {
+    const run = (): unknown => readSettings(env({ IDENTITY_MODE: 'dev', HOST: '0.0.0.0', ACTOR_ID: 'dev-act', LODESTAR_DEV_ALLOW_PUBLIC: 'nonsense' }))
+
+    expect(run).toThrow(EnvError)
+    expect(run).toThrow(/LODESTAR_DEV_ALLOW_PUBLIC 只能是 1 或 true/)
+  })
+
+  it('header + 回环段内的其它地址：同样放行（原实现只认三个字符串，是漏）', () => {
+    // 行为变化点：`127.0.0.2` 属 `127.0.0.0/8`，对外不可达，按回环处理。
+    // 原实现用 `LOOPBACK_HOSTS.includes(host)` 只认 `127.0.0.1`/`localhost`/`::1`，
+    // 于是这类地址被当成非回环、要求 TRUSTED_GATEWAY——判错方向（把本机地址当公网）。
+    const parsed = readSettings(env({ HOST: '127.0.0.2' }))
+
+    expect(parsed.settings.host).toBe('127.0.0.2')
+  })
+
+  it('header + 真正的外部地址：仍然要求 TRUSTED_GATEWAY', () => {
+    expect(() => readSettings(env({ HOST: '10.0.0.5' }))).toThrow(/TRUSTED_GATEWAY=true/)
+  })
+
+  it('header + 0.0.0.0：仍走 TRUSTED_GATEWAY 那条既有规则，没被新守卫误拦', () => {
+    const run = (): unknown => readSettings(env({ HOST: '0.0.0.0' }))
+
+    expect(run).toThrow(/TRUSTED_GATEWAY=true/)
+    // 显式信任网关后放行：新守卫不参与 header 分支。
+    expect(readSettings(env({ HOST: '0.0.0.0', TRUSTED_GATEWAY: 'true' })).settings.host).toBe('0.0.0.0')
+  })
+
+  it('启动日志把 dev 公开这件事真的打了出来（warn 级，不是 warning 数组里躺着）', async () => {
+    const dir = tempDir()
+    try {
+      const logger = new FakeLogger()
+      const started = await bootstrap(
+        env({
+          IDENTITY_MODE: 'dev',
+          ACTOR_ID: 'dev-act',
+          HOST: '0.0.0.0',
+          LODESTAR_DEV_ALLOW_PUBLIC: '1',
+          CAPSET_DIR: dir,
+          LODESTAR_DB_PATH: join(dir, 'runs.db'),
+        }),
+        {
+          logger: asLogger(logger),
+          signals: false,
+          loadCapset: async () => fakeCapset(),
+          listen: async () => 'http://0.0.0.0:8080',
+        }
+      )
+
+      const warned = logger.entries.find((entry) => entry.level === 'warn' && entry.message.includes('dev 身份对网络公开'))
+      expect(warned).toBeDefined()
+      expect(warned?.fields).toEqual({ dimension: 'settings' })
+
+      await started.close()
+    } finally {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
     }
   })
 })

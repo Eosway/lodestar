@@ -74,6 +74,19 @@ bindings/*.json
 
 `MODEL_CONTEXT_WINDOW` / `MODEL_MAX_TOKENS` 走与端口同一套整数解析：`0`、负数、`1e3`、`0x10`、`0b101` 一律拒绝。原因不是洁癖——pi 把 `contextWindow <= 0` 解释成「不限制」（上下文压缩永不触发），`maxTokens: 0` 会原样变成 `max_tokens: 0`。
 
+### dev 身份只能绑回环地址
+
+`IDENTITY_MODE=dev` 的解析器**不看请求头**：谁能连上来，谁就是 `ACTOR_ID` 及其全部权限。所以 `HOST` 非回环时必须显式 opt-in，否则启动直接失败：
+
+| 情况                                                                                       | 结果                                                        |
+| ------------------------------------------------------------------------------------------ | ----------------------------------------------------------- |
+| `HOST` 是回环（`127.0.0.0/8`、`::1`、`localhost`、`[::1]`）                                | 正常启动，不需要 opt-in                                     |
+| `HOST` 非回环（`0.0.0.0`、`::`、具体网卡地址、任何主机名），无 `LODESTAR_DEV_ALLOW_PUBLIC` | `EnvError` 退出，文案点名变量与后果                         |
+| 同上，`LODESTAR_DEV_ALLOW_PUBLIC=1`（或 `true`，大小写与空白不敏感）                       | 放行，启动日志打一条 warn「dev 身份对网络公开」             |
+| `LODESTAR_DEV_ALLOW_PUBLIC=nonsense`                                                       | `EnvError` 退出——猜错了就是「以为开了其实没开」，比报错更糟 |
+
+回环判定不用字符串前缀：`127.0.0.1.evil.com` 不是回环，`::` 也不是「本机」而是所有网卡。header 模式的 `TRUSTED_GATEWAY` 是另一条规则（绑非回环要求真实身份头），两条不合并。
+
 ### 数据库路径在哪
 
 `LODESTAR_DB_PATH` **相对 cwd 解析**（默认 `.data/lodestar.db`）。这意味着同一个仓库里两条启动命令可以是两个库：

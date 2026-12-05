@@ -1,3 +1,5 @@
+import { isIP } from 'node:net'
+
 import {
   CapsetLoadError,
   confirmationExpiry,
@@ -85,7 +87,46 @@ export interface ParsedSettings {
   readonly warnings: readonly string[]
 }
 
-const LOOPBACK_HOSTS = ['127.0.0.1', 'localhost', '::1']
+/**
+ * 监听地址是不是回环。
+ *
+ * **不做字符串前缀匹配**：`127.0.0.1.evil.com` 以 `127.0.0.1` 开头却不是回环，`0.0.0.0` 也不是
+ * 「本机」而是所有网卡。判据分三层：
+ *
+ * - IP 字面量（`node:net` 的 `isIP`）：IPv4 首段 `127` 即 `127.0.0.0/8`；IPv6 只有 `::1`；
+ * - `localhost`（大小写不敏感）；
+ * - `[::1]` 这种带方括号的写法按等价的 `::1` 处理（它是 URL 里的 IPv6 字面量形式）。
+ *
+ * 其它一律**不是**回环，包括 `::`（IPv6 不限地址的等价物）、空串与任何主机名。
+ * 主机名**不做 DNS 解析**：解析会引入网络依赖与超时，而这是启动期的纯配置判定。
+ */
+export function isLoopbackHost(host: string): boolean {
+  const name = host.trim()
+  const bare = name.startsWith('[') && name.endsWith(']') ? name.slice(1, -1) : name
+  const family = isIP(bare)
+  if (family === 4) return bare.split('.')[0] === '127'
+  if (family === 6) return bare === '::1' || bare === '0:0:0:0:0:0:0:1'
+  return bare.toLowerCase() === 'localhost'
+}
+
+/** dev 身份对网络公开所需的显式 opt-in：空白/未设置一律视为「没有 opt-in」。 */
+const DEV_ALLOW_PUBLIC = 'LODESTAR_DEV_ALLOW_PUBLIC'
+
+/**
+ * 解析 opt-in 开关：`1`/`true`（大小写与首尾空白不敏感）为真，`0`/`false`/空为假，
+ * 其它取值直接失败——猜错了就是「以为开了、其实没开」或反过来，比报错更糟。
+ */
+function readDevAllowPublic(env: EnvSource): boolean {
+  const raw = env[DEV_ALLOW_PUBLIC]
+  if (raw === undefined) return false
+  const value = raw.trim().toLowerCase()
+  if (value === '' || value === '0' || value === 'false') return false
+  if (value === '1' || value === 'true') return true
+  throw new EnvError(`${DEV_ALLOW_PUBLIC} 只能是 1 或 true（留空或设为 0/false 表示不开启）`, {
+    variable: DEV_ALLOW_PUBLIC,
+    value: raw,
+  })
+}
 
 /**
  * 纯配置解析：只读传入的 env，不做任何 I/O，也不退出进程。
@@ -126,8 +167,24 @@ export function readSettings(env: EnvSource): ParsedSettings {
   // 监听地址：空白没有合理含义——`HOST=' '` 会一路过校验、建库、装 capset，最后在 listen 才炸，
   // 而那正是本文件要消灭的「非法配置晚于副作用」形态。dev 与 header 两种模式都按硬失败处理。
   const host = readNonBlank(env, 'HOST', '127.0.0.1')
-  if (identityMode === 'header' && !LOOPBACK_HOSTS.includes(host) && env.TRUSTED_GATEWAY !== 'true') {
+  if (identityMode === 'header' && !isLoopbackHost(host) && env.TRUSTED_GATEWAY !== 'true') {
     throw new EnvError('header 身份模式绑定非回环地址必须显式设置 TRUSTED_GATEWAY=true', { host, variable: 'HOST' })
+  }
+
+  // dev 身份**不看请求头**：谁能连上来，谁就是配置里的那个 actor（连同它的权限）。
+  // 所以绑非回环地址等于「把这张固定身份发给整个网络」，必须显式 opt-in。
+  // 这条与上面 header 分支的守卫是两件事，不合并：header 模式绑非回环是在要求真实身份头，
+  // dev 模式绑非回环是在免鉴权；将来改一条规则不该波及另一条。
+  if (identityMode === 'dev' && !isLoopbackHost(host)) {
+    if (!readDevAllowPublic(env)) {
+      throw new EnvError(
+        `dev 身份模式绑定非回环地址 ${host} 会把配置里的 actor 直接交给任何能连上来的客户端（dev 解析器不看请求头，连上即是该 actor 及其全部权限）；` +
+          `默认不公开是因为它通常只是本地调试用，容器里 NODE_ENV 常常不设，拦不住；` +
+          `确实要在网络上用 dev 身份，请显式设置 ${DEV_ALLOW_PUBLIC}=1`,
+        { variable: 'HOST', host, identityMode, optIn: DEV_ALLOW_PUBLIC }
+      )
+    }
+    warnings.push(`dev 身份对网络公开（HOST=${host}，${DEV_ALLOW_PUBLIC}=1）：任何能连上来的客户端都会成为配置里的 actor 及其全部权限`)
   }
 
   // 端口是唯一能「静默改变服务对外形态」的配置：`Number('')` 是 0，Node 会分配随机端口，
