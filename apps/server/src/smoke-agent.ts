@@ -4,7 +4,7 @@ import type { AddressInfo } from 'node:net'
 
 import { MemoryAuditSink, ToolRegistry, createAgent, createFetchTransport, type RuntimeContext } from '@eosway/lodestar-runtime'
 
-import { optionalNumber, required } from './env.js'
+import { optionalPositiveInteger, required } from './env.js'
 import { createModelService } from './model.js'
 import { demoTool } from './tools/demo.js'
 
@@ -41,8 +41,8 @@ const service = createModelService({
   apiKey: required('MODEL_API_KEY'),
   modelId: required('MODEL_ID'),
   reasoning: process.env.MODEL_REASONING === 'true',
-  contextWindow: optionalNumber('MODEL_CONTEXT_WINDOW'),
-  maxTokens: optionalNumber('MODEL_MAX_TOKENS'),
+  contextWindow: optionalPositiveInteger('MODEL_CONTEXT_WINDOW'),
+  maxTokens: optionalPositiveInteger('MODEL_MAX_TOKENS'),
 })
 
 const audit = new MemoryAuditSink()

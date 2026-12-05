@@ -18,6 +18,13 @@ export function readRequired(env: EnvSource, name: string): string {
   return value
 }
 
+/**
+ * 读一个可为小数的可选数值。**只用于成本这类允许小数的量**（`MODEL_COST_INPUT=0.0005`）。
+ *
+ * 令牌上限、上下文窗口这类「必须是正整数」的量走 {@link readOptionalBoundedInteger}：
+ * 同一个文件里两套数值解析是病根，`Number(' ')` 是 0、`Number('1e3')` 是 1000，
+ * 而 `contextWindow <= 0` 在 pi 里意味着「不限制」——越界配置反而关掉了压缩。
+ */
 export function readOptionalNumber(env: EnvSource, name: string): number | undefined {
   const raw = env[name]
   if (!raw) return undefined
@@ -25,6 +32,46 @@ export function readOptionalNumber(env: EnvSource, name: string): number | undef
   const value = Number(raw)
   if (!Number.isFinite(value)) throw new EnvError(`环境变量 ${name} 不是数字：${raw}`, { variable: name, value: raw })
   return value
+}
+
+/**
+ * 读一个可选的正整数：**未设置或空白 → `undefined`**（静默，与 `PORT` 那类「回退默认值并 warn」不同：
+ * 这些量没有默认值，回退的是「不设置」本身），**非空且非法 → `EnvError`**。
+ *
+ * 与 {@link readBoundedInteger} 共用同一套字面量检查：`' '`/`'1e3'`/`'0x10'`/`'-5'`/`'0'` 一律拒绝。
+ */
+export function readOptionalBoundedInteger(env: EnvSource, name: string, range: BoundedIntegerRange = { min: 1 }): number | undefined {
+  const raw = env[name]
+  if (raw === undefined) return undefined
+
+  const text = raw.trim()
+  // 空白按「未配置」：这些变量没有默认值，回退到 undefined 就是它们的缺省形态。
+  if (text === '') return undefined
+
+  const allowed = range.max === undefined ? `不小于 ${range.min} 的整数` : `${range.min}..${range.max} 的整数`
+  const value = /^\d+$/.test(text) ? Number(text) : Number.NaN
+  if (!Number.isSafeInteger(value) || value < range.min || (range.max !== undefined && value > range.max)) {
+    throw new EnvError(`环境变量 ${name} 必须是${allowed}：${raw}`, { variable: name, value: raw, allowed })
+  }
+  return value
+}
+
+/**
+ * 读一个「必须非空白」的字符串配置：未设置 → 默认值；空白 → `EnvError`，不回退。
+ *
+ * 持久化路径没有合理的临时值：`new DatabaseSync('')` 是**连接关闭即删除的私有临时库**，
+ * 服务照跑、照写，重启后数据全空，唯一线索只有启动行 `databasePath: ""`。
+ * 所以这里的空白与缺省不是一件事——缺省用默认路径，空白必须死。
+ */
+export function readNonBlank(env: EnvSource, name: string, fallback: string): string {
+  const raw = env[name]
+  if (raw === undefined) return fallback
+
+  const text = raw.trim()
+  if (text === '') {
+    throw new EnvError(`环境变量 ${name} 不能为空：空白与缺省不是一件事，这里没有可回退的临时值`, { variable: name, value: raw })
+  }
+  return text
 }
 
 export interface BoundedIntegerRange {
@@ -73,6 +120,16 @@ export function required(name: string): string {
 export function optionalNumber(name: string): number | undefined {
   try {
     return readOptionalNumber(process.env, name)
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error))
+    process.exit(1)
+  }
+}
+
+/** 可选正整数的脚本版：非法值直接退出（脚本没有「报错给人改」的通道）。 */
+export function optionalPositiveInteger(name: string): number | undefined {
+  try {
+    return readOptionalBoundedInteger(process.env, name)
   } catch (error) {
     console.error(error instanceof Error ? error.message : String(error))
     process.exit(1)

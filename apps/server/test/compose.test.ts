@@ -434,6 +434,8 @@ describe('compose：数值配置的边界（空白≠缺省，非法早于开库
     ['PORT 超范围', { PORT: '70000' }, 'PORT'],
     ['PORT 非整数', { PORT: '80.5' }, 'PORT'],
     ['PORT 十六进制', { PORT: '0x1f90' }, 'PORT'],
+    ['PORT 科学计数', { PORT: '1e3' }, 'PORT'],
+    ['PORT 二进制', { PORT: '0b101' }, 'PORT'],
     ['墙钟为负', { LODESTAR_RUN_TIMEOUT_MS: '-5' }, 'LODESTAR_RUN_TIMEOUT_MS'],
     ['墙钟为 0', { LODESTAR_RUN_TIMEOUT_MS: '0' }, 'LODESTAR_RUN_TIMEOUT_MS'],
     ['步数上限为 0', { LODESTAR_MAX_TOOL_CALLS: '0' }, 'LODESTAR_MAX_TOOL_CALLS'],
@@ -445,6 +447,85 @@ describe('compose：数值配置的边界（空白≠缺省，非法早于开库
   })
 })
 
+describe('compose：空白不是缺省（DB_PATH / HOST 没有临时值可回退）', () => {
+  it('LODESTAR_DB_PATH 未设置时用默认路径', () => {
+    expect(readSettings(env()).settings.databasePath).toBe('.data/lodestar.db')
+  })
+
+  it('LODESTAR_DB_PATH 设置成相对路径时原样保留（不做绝对化，那是启动边界之外的事）', () => {
+    expect(readSettings(env({ LODESTAR_DB_PATH: ' .data/custom.db ' })).settings.databasePath).toBe('.data/custom.db')
+  })
+
+  it.each([
+    ['空串', ''],
+    ['纯空白', '   '],
+    ['制表符', '\t'],
+  ])('LODESTAR_DB_PATH 为%s时抛 EnvError：空文件名是连接关闭即删的临时库，服务照跑、数据全丢', (_label, raw) => {
+    const run = (): unknown => readSettings(env({ LODESTAR_DB_PATH: raw }))
+    expect(run).toThrow(EnvError)
+    expect(run).toThrow('LODESTAR_DB_PATH')
+  })
+
+  it.each([
+    ['dev 模式', 'dev'],
+    ['header 模式', 'header'],
+  ])('HOST 空白在%s也抛 EnvError：不能等到 listen 才炸，那时库和 capset 都装好了', (_label, identityMode) => {
+    const run = (): unknown => readSettings(env({ HOST: '  ', IDENTITY_MODE: identityMode }))
+    expect(run).toThrow(EnvError)
+    expect(run).toThrow('HOST')
+  })
+
+  it('HOST 合法值会被 trim：` 127.0.0.1 ` 与 `127.0.0.1` 同义', () => {
+    expect(readSettings(env({ HOST: ' 127.0.0.1 ' })).settings.host).toBe('127.0.0.1')
+  })
+})
+
+describe('compose：模型数值配置（与 PORT 同一套整数解析）', () => {
+  it('空白按未配置处理，且不留 warning：这两个量没有默认值，undefined 就是它们的缺省形态', () => {
+    const parsed = readSettings(env({ MODEL_CONTEXT_WINDOW: ' ', MODEL_MAX_TOKENS: '' }))
+    expect(parsed.settings.model.contextWindow).toBeUndefined()
+    expect(parsed.settings.model.maxTokens).toBeUndefined()
+    expect(parsed.warnings).toEqual([])
+  })
+
+  it('合法正整数原样进 settings', () => {
+    const model = readSettings(env({ MODEL_CONTEXT_WINDOW: '128000', MODEL_MAX_TOKENS: '4096' })).settings.model
+    expect(model.contextWindow).toBe(128000)
+    expect(model.maxTokens).toBe(4096)
+  })
+
+  it.each([
+    ['上下文窗口为 0（pi 里 <=0 等于「不限制」，压缩永不触发）', { MODEL_CONTEXT_WINDOW: '0' }, 'MODEL_CONTEXT_WINDOW'],
+    ['上下文窗口为负', { MODEL_CONTEXT_WINDOW: '-5' }, 'MODEL_CONTEXT_WINDOW'],
+    ['上下文窗口科学计数', { MODEL_CONTEXT_WINDOW: '1e3' }, 'MODEL_CONTEXT_WINDOW'],
+    ['上下文窗口十六进制', { MODEL_CONTEXT_WINDOW: '0x10' }, 'MODEL_CONTEXT_WINDOW'],
+    ['上下文窗口二进制', { MODEL_CONTEXT_WINDOW: '0b101' }, 'MODEL_CONTEXT_WINDOW'],
+    ['上下文窗口非数字', { MODEL_CONTEXT_WINDOW: 'abc' }, 'MODEL_CONTEXT_WINDOW'],
+    ['maxTokens 为 0（会变成 max_tokens: 0）', { MODEL_MAX_TOKENS: '0' }, 'MODEL_MAX_TOKENS'],
+    ['maxTokens 为负', { MODEL_MAX_TOKENS: '-1' }, 'MODEL_MAX_TOKENS'],
+    ['maxTokens 非整数', { MODEL_MAX_TOKENS: '40.5' }, 'MODEL_MAX_TOKENS'],
+  ])('%s 时抛 EnvError，文案点名变量', (_label, overrides, expected) => {
+    const run = (): unknown => readSettings(env(overrides as EnvSource))
+    expect(run).toThrow(EnvError)
+    expect(run).toThrow(expected)
+  })
+})
+
+describe('compose：dev 身份的权限归一化（行为变化：旧实现保留空串）', () => {
+  it('ACTOR_PERMISSIONS 为空串时是空数组，不是 [""]：空串当权限会把「没配」伪装成「配了一个不存在的权限」', () => {
+    const parsed = readSettings(env({ IDENTITY_MODE: 'dev', ACTOR_PERMISSIONS: '' }))
+    expect(parsed.settings.devIdentity.permissions).toEqual([])
+  })
+
+  it('空项与首尾空白被丢弃：`a, ,b, ` → `["a","b"]`', () => {
+    const parsed = readSettings(env({ IDENTITY_MODE: 'dev', ACTOR_PERMISSIONS: 'a, ,b, ' }))
+    expect(parsed.settings.devIdentity.permissions).toEqual(['a', 'b'])
+  })
+
+  it('未设置时有默认权限：dev 身份不配也能跑通读类工具', () => {
+    expect(readSettings(env({ IDENTITY_MODE: 'dev' })).settings.devIdentity.permissions).toEqual(['alarm:read'])
+  })
+})
 describe('启动边界：非法值不建库、空白回退要留痕、失败走 stderr、半成品要回收', () => {
   function tempDir(): string {
     return mkdtempSync(join(tmpdir(), 'lodestar-bootstrap-'))
@@ -516,6 +597,44 @@ describe('启动边界：非法值不建库、空白回退要留痕、失败走 
       expect(() => rmSync(databasePath, { maxRetries: 0 })).not.toThrow()
     } finally {
       rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('关停时 app.close 抛错：hub 与库仍然关掉，错误照旧抛出（否则 shuttingDown 已置位，句柄永远不放）', async () => {
+    const dir = tempDir()
+    const databasePath = join(dir, 'runs.db')
+    try {
+      const started = await bootstrap(env({ CAPSET_DIR: dir, LODESTAR_DB_PATH: databasePath }), {
+        logger: asLogger(new FakeLogger()),
+        signals: false,
+        loadCapset: async () => fakeCapset(),
+        listen: async () => 'http://127.0.0.1:8080',
+      })
+
+      const hub = started.composed.hub
+      const originalShutdown = hub.shutdown.bind(hub)
+      let shutdownCalls = 0
+      Object.assign(hub, {
+        shutdown: async (): Promise<void> => {
+          shutdownCalls += 1
+          await originalShutdown()
+        },
+      })
+      started.composed.app.close = (async () => {
+        throw new Error('app close 失败')
+      }) as unknown as typeof started.composed.app.close
+
+      await expect(started.close()).rejects.toThrow('app close 失败')
+
+      // 三件事都试过：app 抛错不能让 hub 与库被跳过。
+      expect(shutdownCalls).toBe(1)
+      // 句柄确实释放了：库文件能直接删掉（漏关 store 时 Windows 上是 EPERM）。
+      expect(() => rmSync(databasePath, { maxRetries: 0 })).not.toThrow()
+      // 已关过就别再关：第二次调用直接返回，不重复 shutdown。
+      await expect(started.close()).resolves.toBeUndefined()
+      expect(shutdownCalls).toBe(1)
+    } finally {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
     }
   })
 

@@ -1,6 +1,6 @@
 import { normalizeContext, type Context, type ModelCost } from '@earendil-works/pi-ai'
 
-import { optionalNumber, required } from './env.js'
+import { optionalNumber, optionalPositiveInteger, required } from './env.js'
 import { createModelService } from './model.js'
 
 function readCost(): ModelCost | undefined {
@@ -22,8 +22,8 @@ const service = createModelService({
   apiKey: required('MODEL_API_KEY'),
   modelId: required('MODEL_ID'),
   reasoning,
-  contextWindow: optionalNumber('MODEL_CONTEXT_WINDOW'),
-  maxTokens: optionalNumber('MODEL_MAX_TOKENS'),
+  contextWindow: optionalPositiveInteger('MODEL_CONTEXT_WINDOW'),
+  maxTokens: optionalPositiveInteger('MODEL_MAX_TOKENS'),
   cost: readCost(),
 })
 

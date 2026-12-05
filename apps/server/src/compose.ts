@@ -17,7 +17,16 @@ import type { FastifyInstance } from 'fastify'
 export type LoadedCapset = Awaited<ReturnType<typeof loadCapsetFromDisk>>
 
 import { createAgentRunner, renderSummary, type AgentRunnerOptions } from './agent-runner.js'
-import { EnvError, readBoundedInteger, readOptionalNumber, readRequired, readWriteTools, type EnvSource, type WriteToolsMode } from './env.js'
+import {
+  EnvError,
+  readBoundedInteger,
+  readNonBlank,
+  readOptionalBoundedInteger,
+  readRequired,
+  readWriteTools,
+  type EnvSource,
+  type WriteToolsMode,
+} from './env.js'
 import { createHttpServer, type CapabilitiesView } from './http.js'
 import { createDevIdentityResolver, createHeaderIdentityResolver, type IdentityResolver, type RequestIdentity } from './identity.js'
 import { createLogger, DEFAULT_LOG_LEVEL, logLevelErrorMessage, parseLogLevel, type ServerLogger } from './logging.js'
@@ -112,7 +121,9 @@ export function readSettings(env: EnvSource): ParsedSettings {
     throw new EnvError('生产环境禁止使用 IDENTITY_MODE=dev', { variable: 'IDENTITY_MODE', nodeEnv: env.NODE_ENV })
   }
 
-  const host = env.HOST ?? '127.0.0.1'
+  // 监听地址：空白没有合理含义——`HOST=' '` 会一路过校验、建库、装 capset，最后在 listen 才炸，
+  // 而那正是本文件要消灭的「非法配置晚于副作用」形态。dev 与 header 两种模式都按硬失败处理。
+  const host = readNonBlank(env, 'HOST', '127.0.0.1')
   if (identityMode === 'header' && !LOOPBACK_HOSTS.includes(host) && env.TRUSTED_GATEWAY !== 'true') {
     throw new EnvError('header 身份模式绑定非回环地址必须显式设置 TRUSTED_GATEWAY=true', { host, variable: 'HOST' })
   }
@@ -142,7 +153,7 @@ export function readSettings(env: EnvSource): ParsedSettings {
     settings: {
       backendBaseUrl,
       capsetDir,
-      databasePath: env.LODESTAR_DB_PATH ?? '.data/lodestar.db',
+      databasePath: readNonBlank(env, 'LODESTAR_DB_PATH', '.data/lodestar.db'),
       host,
       port,
       identityMode,
@@ -164,8 +175,8 @@ export function readSettings(env: EnvSource): ParsedSettings {
         apiKey: readRequired(env, 'MODEL_API_KEY'),
         modelId: readRequired(env, 'MODEL_ID'),
         reasoning: env.MODEL_REASONING === 'true',
-        contextWindow: readOptionalNumber(env, 'MODEL_CONTEXT_WINDOW'),
-        maxTokens: readOptionalNumber(env, 'MODEL_MAX_TOKENS'),
+        contextWindow: readOptionalBoundedInteger(env, 'MODEL_CONTEXT_WINDOW'),
+        maxTokens: readOptionalBoundedInteger(env, 'MODEL_MAX_TOKENS'),
       },
     },
     warnings,
@@ -445,9 +456,27 @@ export async function bootstrap(env: EnvSource, deps: BootstrapDeps = {}): Promi
     const close = async (): Promise<void> => {
       if (shuttingDown) return
       shuttingDown = true
-      await composed.app.close()
-      await composed.hub.shutdown()
-      opened.close()
+
+      // 三件事必须都试一遍：`app.close()` 抛错时如果直接往外抛，hub 还在跑任务、库句柄还开着，
+      // 而 `shuttingDown` 已置位，再调一次会直接 return——等于永远关不掉（Windows 上表现为 db 文件 EPERM）。
+      // 只保留第一个错误往外抛：后续失败的「关闭也失败了」不该盖掉真正的起因。
+      let failure: unknown
+      try {
+        await composed.app.close()
+      } catch (error) {
+        failure = error
+      }
+      try {
+        await composed.hub.shutdown()
+      } catch (error) {
+        failure ??= error
+      }
+      try {
+        opened.close()
+      } catch (error) {
+        failure ??= error
+      }
+      if (failure !== undefined) throw failure
     }
 
     if (deps.signals !== false) {
