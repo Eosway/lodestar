@@ -5,7 +5,7 @@ import type { Binding, ToolManifest } from '@eosway/lodestar-capset'
 import {
   MemoryAuditSink,
   ToolRegistry,
-  hashInput,
+  confirmationArgsDigest,
   mapValue,
   runTool,
   signConfirmation,
@@ -146,7 +146,7 @@ function signedToken(
       runId: 'task-1',
       stepIndex: 0,
       toolName,
-      argsHash: hashInput(args),
+      argsHash: confirmationArgsDigest(args),
       actorId: 'u1',
       exp: 60,
       ...overrides,

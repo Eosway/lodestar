@@ -1,8 +1,13 @@
+import { createHmac } from 'node:crypto'
+
 import { describe, expect, it } from 'vitest'
 
+import { hashInput } from '../src/audit.js'
 import {
+  confirmationArgsDigest,
   confirmationExpiry,
   confirmationSecretProblem,
+  normalizeConfirmationSecret,
   signConfirmation,
   verifyConfirmation,
   type ConfirmationBinding,
@@ -131,6 +136,7 @@ describe('confirmationSecretProblem', () => {
   it('未配置或空白视为问题，且文案说明不会静默放行', () => {
     expect(confirmationSecretProblem(undefined)).toContain('一律按验签失败处理')
     expect(confirmationSecretProblem('   ')).toContain('一律按验签失败处理')
+    expect(confirmationSecretProblem('')).toContain('一律按验签失败处理')
   })
 
   it('正常长度的密钥没有问题', () => {
@@ -144,6 +150,25 @@ describe('confirmationSecretProblem', () => {
 
   it('按字节算而不是按字符算：32 个中文字符是 96 字节', () => {
     expect(confirmationSecretProblem('密'.repeat(32))).toContain('超过上限 64 字节')
+  })
+
+  it('空密钥归一化：空串与纯空白等同未配置，两侧 trim 后是同一把钥匙', () => {
+    expect(normalizeConfirmationSecret('')).toBeUndefined()
+    expect(normalizeConfirmationSecret('   ')).toBeUndefined()
+    expect(normalizeConfirmationSecret(undefined)).toBeUndefined()
+    expect(normalizeConfirmationSecret(' abc ')).toBe('abc')
+  })
+
+  it('空密钥既不签也不验：不会悄悄铸出一枚人人可铸的令牌', () => {
+    expect(() => signConfirmation(payload, '')).toThrow('确认密钥为空')
+    expect(() => signConfirmation(payload, '   ')).toThrow('确认密钥为空')
+    expect(() => verifyConfirmation(signConfirmation(payload, SECRET), binding, '', 99)).toThrow('确认密钥为空')
+  })
+
+  it('带空格的密钥签出的牌，用去掉空格的那把也能验过', () => {
+    const token = signConfirmation(payload, '  spaced-secret  ')
+
+    expect(verifyConfirmation(token, binding, 'spaced-secret', 99).ok).toBe(true)
   })
 })
 
@@ -188,5 +213,71 @@ describe('confirmationExpiry：铸牌时刻的 exp', () => {
       expect(exp).toBeLessThanOrEqual(Math.floor((now + 2 * MINUTE) / MINUTE) + 1)
       expect(exp).toBeGreaterThanOrEqual(Math.ceil((now + 2 * MINUTE) / MINUTE))
     }
+  })
+})
+
+describe('confirmationArgsDigest：令牌绑定的参数摘要', () => {
+  // 补评在 42,497 个样本、约 1 秒内撞出的这一对（审计指纹均为 7468d7ae）。
+  const minted = { items: [{ alarmId: 'A001' }], handleResult: 'fixed', note: 'cwyo6jtyw4j' }
+  const smuggled = { items: [{ alarmId: 'A001' }], handleResult: 'fixed', note: '4m3e13rs76m' }
+
+  it('键序不影响摘要，数组顺序影响摘要，undefined 值等同于不存在', () => {
+    expect(confirmationArgsDigest({ a: 1, b: { c: 2, d: [3, 4] } })).toBe(confirmationArgsDigest({ b: { d: [3, 4], c: 2 }, a: 1 }))
+    expect(confirmationArgsDigest([1, 2])).not.toBe(confirmationArgsDigest([2, 1]))
+    expect(confirmationArgsDigest({ a: undefined, b: 1 })).toBe(confirmationArgsDigest({ b: 1 }))
+  })
+
+  it('H1 回归：审计指纹撞成同一字节的一对参数，确认摘要必须不同', () => {
+    // decision 44 的 H1：FNV-1a 32 位在模型可控入参上约 1 秒就能撞出一对。
+    expect(hashInput(minted)).toBe(hashInput(smuggled))
+    expect(confirmationArgsDigest(minted)).not.toBe(confirmationArgsDigest(smuggled))
+  })
+
+  it('H1 回归：用 A 铸的牌不能拿去调用 B——即使两者的审计指纹相同', () => {
+    const digest = (args: unknown): ConfirmationBinding => ({
+      runId: 'run-1',
+      stepIndex: 3,
+      toolName: 'alarm.close',
+      argsHash: confirmationArgsDigest(args),
+      actorId: 'u1',
+    })
+    const token = signConfirmation({ ...digest(minted), exp: 100 }, SECRET)
+
+    expect(verifyConfirmation(token, digest(minted), SECRET, 99).ok).toBe(true)
+    expect(verifyConfirmation(token, digest(smuggled), SECRET, 99)).toEqual({
+      ok: false,
+      kind: 'invalid',
+      reason: 'ARGS',
+    })
+  })
+})
+
+describe('verifyConfirmation：结构守卫必须真的拦住', () => {
+  it('长度上限：结构完全合法但超过 2048 字符的令牌仍按 MALFORMED 拒绝', () => {
+    const longActor = 'u'.repeat(1500)
+    const token = signConfirmation({ ...payload, actorId: longActor }, SECRET)
+
+    expect(token.length).toBeGreaterThan(2048)
+    expect(verifyConfirmation(token, { ...binding, actorId: longActor }, SECRET, 99)).toEqual({
+      ok: false,
+      kind: 'invalid',
+      reason: 'MALFORMED',
+    })
+  })
+
+  it('载荷版本不是 1 时按 MALFORMED 拒绝（签名本身是对的）', () => {
+    const text = JSON.stringify({
+      v: 2,
+      runId: 'run-1',
+      stepIndex: 3,
+      toolName: 'alarm.close',
+      argsHash: 'deadbeef',
+      actorId: 'u1',
+      exp: 100,
+    })
+    const signature = createHmac('sha256', SECRET).update(text, 'utf8').digest('base64url')
+    const token = `${Buffer.from(text, 'utf8').toString('base64url')}.${signature}`
+
+    expect(verifyConfirmation(token, binding, SECRET, 99)).toEqual({ ok: false, kind: 'invalid', reason: 'MALFORMED' })
   })
 })

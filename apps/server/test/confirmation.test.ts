@@ -9,7 +9,7 @@ import {
   MemoryAuditSink,
   ToolRegistry,
   confirmationExpiry,
-  hashInput,
+  confirmationArgsDigest,
   redact,
   runTool,
   signConfirmation,
@@ -361,7 +361,7 @@ describe('会话内确认：人与时间', () => {
           tool: 'alarm.close',
           riskLevel: 'R2',
           args: ARGS,
-          argsHash: hashInput(ARGS),
+          argsHash: confirmationArgsDigest(ARGS),
           actorId: 'u1',
         })
         if (session === undefined) {
@@ -396,7 +396,7 @@ describe('会话内确认：人与时间', () => {
         tool: 'alarm.close',
         riskLevel: 'R2',
         args: ARGS,
-        argsHash: hashInput(ARGS),
+        argsHash: confirmationArgsDigest(ARGS),
         actorId: 'u1',
       })
     })
@@ -518,7 +518,7 @@ describe('会话内确认：人与时间', () => {
       tool: 'alarm.close',
       riskLevel: 'R2',
       args: ARGS,
-      argsHash: hashInput(ARGS),
+      argsHash: confirmationArgsDigest(ARGS),
       actorId: 'u1',
       expiresAt: hint,
     })
@@ -557,7 +557,7 @@ describe('会话内确认：人与时间', () => {
         tool: 'alarm.close',
         riskLevel: 'R2',
         args: ARGS,
-        argsHash: hashInput(ARGS),
+        argsHash: confirmationArgsDigest(ARGS),
         actorId: 'u1',
       })
       if (session === undefined) return
@@ -689,7 +689,7 @@ describe('createConfirmationGate：事件与记账用同一份 session', () => {
     tool: 'alarm.close',
     riskLevel: 'R2' as const,
     args: ARGS,
-    argsHash: hashInput(ARGS),
+    argsHash: confirmationArgsDigest(ARGS),
     actorId: 'u1',
   }
 

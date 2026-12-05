@@ -6,7 +6,7 @@ import {
   MemoryAuditSink,
   ToolRegistry,
   compileCapset,
-  hashInput,
+  confirmationArgsDigest,
   runTool,
   signConfirmation,
   type CapsetFiles,
@@ -234,7 +234,7 @@ describe('retry.retryableCodes 生效', () => {
     // 令牌必须真的能验过，否则这条用例会停在闸门上，测不到重试。
     const args = { alarmIds: ['A001'] }
     const token = signConfirmation(
-      { runId: 'task-1', stepIndex: 0, toolName: 'alarm.close', argsHash: hashInput(args), actorId: 'u1', exp: 60 },
+      { runId: 'task-1', stepIndex: 0, toolName: 'alarm.close', argsHash: confirmationArgsDigest(args), actorId: 'u1', exp: 60 },
       'test-confirmation-secret'
     )
     const result = await runTool(ctx, { tool: 'alarm.close', args, confirmationToken: token })

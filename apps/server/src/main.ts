@@ -1,4 +1,12 @@
-import { CapsetLoadError, confirmationExpiry, confirmationSecretProblem, createFetchTransport, redact, signConfirmation } from '@eosway/lodestar-runtime'
+import {
+  CapsetLoadError,
+  confirmationExpiry,
+  confirmationSecretProblem,
+  createFetchTransport,
+  normalizeConfirmationSecret,
+  redact,
+  signConfirmation,
+} from '@eosway/lodestar-runtime'
 import { loadCapset } from '@eosway/lodestar-runtime/node'
 import { isWriteKind } from '@eosway/lodestar-spec'
 import { pino } from 'pino'
@@ -55,7 +63,9 @@ const capset = await loadCapset({ dir: required('CAPSET_DIR'), schemas: loadSche
   process.exit(1)
 })
 
-const confirmationSecret = process.env.LODESTAR_CONFIRMATION_SECRET
+// 只在启动边界归一化一次：空串（compose 引用未定义变量就是空串）与纯空白等同「未配置」，
+// 否则会用空密钥签、用空密钥验——空密钥等于公开密钥，模型可以自己铸牌（decision 44）。
+const confirmationSecret = normalizeConfirmationSecret(process.env.LODESTAR_CONFIRMATION_SECRET)
 const secretProblem = confirmationSecretProblem(confirmationSecret)
 
 const writeTools = capset.registry.values().filter((tool) => isWriteKind(tool.manifest.kind))

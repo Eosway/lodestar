@@ -1,7 +1,7 @@
 import type { SseEnvelope } from '@eosway/lodestar-spec'
 import { describe, expect, it } from 'vitest'
 
-import { confirmationExpiry, hashInput, redact, signConfirmation, type ConfirmationDecision } from '@eosway/lodestar-runtime'
+import { confirmationArgsDigest, confirmationExpiry, redact, signConfirmation, type ConfirmationDecision } from '@eosway/lodestar-runtime'
 
 import { RunHub } from '../src/run-hub.js'
 import { MemoryRunStore } from '../src/store/index.js'
@@ -69,7 +69,7 @@ async function askConfirmation(hub: RunHub, emit: (event: SseEnvelope) => void):
     tool: 'alarm.close',
     riskLevel: 'R2',
     args: ARGS,
-    argsHash: hashInput(ARGS),
+    argsHash: confirmationArgsDigest(ARGS),
     actorId: 'u1',
   })
   if (session === undefined) return { kind: 'cancelled' }

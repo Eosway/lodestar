@@ -5,7 +5,7 @@ import type { Binding, ToolManifest } from '@eosway/lodestar-capset'
 import {
   MemoryAuditSink,
   ToolRegistry,
-  hashInput,
+  confirmationArgsDigest,
   runTool,
   signConfirmation,
   type ConfirmationDecision,
@@ -55,7 +55,7 @@ const ARGS = { items: [{ alarmId: 'A001' }], handleResult: 'fixed' }
 
 /** 第 0 分钟（`now` 固定 1000ms），`exp` 给 60 分钟 —— 验签能过。 */
 function validToken(args: Record<string, unknown> = ARGS): string {
-  return signConfirmation({ runId: 'task-1', stepIndex: 0, toolName: 'alarm.close', argsHash: hashInput(args), actorId: 'u1', exp: 60 }, SECRET)
+  return signConfirmation({ runId: 'task-1', stepIndex: 0, toolName: 'alarm.close', argsHash: confirmationArgsDigest(args), actorId: 'u1', exp: 60 }, SECRET)
 }
 
 let requests: TransportRequest[] = []
@@ -121,7 +121,7 @@ describe('确认闸门：无令牌时把等待交给 gate', () => {
       stepIndex: 0,
       tool: 'alarm.close',
       riskLevel: 'R2',
-      argsHash: hashInput(ARGS),
+      argsHash: confirmationArgsDigest(ARGS),
       actorId: 'u1',
     })
     // 原始入参照传（含未脱敏的原文），脱敏是 gate 侧的事。
@@ -144,7 +144,10 @@ describe('确认闸门：无令牌时把等待交给 gate', () => {
 
   it('gate 带回为别人签的令牌时也是 CONFIRMATION_INVALID', async () => {
     requests = []
-    const token = signConfirmation({ runId: 'task-1', stepIndex: 0, toolName: 'alarm.close', argsHash: hashInput(ARGS), actorId: 'u2', exp: 60 }, SECRET)
+    const token = signConfirmation(
+      { runId: 'task-1', stepIndex: 0, toolName: 'alarm.close', argsHash: confirmationArgsDigest(ARGS), actorId: 'u2', exp: 60 },
+      SECRET
+    )
     const result = await runTool(buildContext({ kind: 'token', token }), call)
 
     expect(result.ok).toBe(false)

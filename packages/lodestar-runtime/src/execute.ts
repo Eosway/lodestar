@@ -3,7 +3,7 @@ import type { Binding, ToolManifest } from '@eosway/lodestar-capset'
 import { ERROR_HTTP_STATUS, isWriteKind, type ErrorCode, type Granularity, type RiskLevel, type TaskStatus } from '@eosway/lodestar-spec'
 
 import { hashInput, type AuditSink } from './audit.js'
-import { verifyConfirmation } from './confirmation.js'
+import { confirmationArgsDigest, normalizeConfirmationSecret, verifyConfirmation } from './confirmation.js'
 import { applyExtract, applyMapping, type MappingContext } from './mapping.js'
 import { fillPath, PathParamMissError } from './path-template.js'
 import { redact, summarizeOutput } from './redact.js'
@@ -418,6 +418,8 @@ export async function runTool(ctx: RuntimeContext, call: ToolCall): Promise<Tool
   }
 
   if (tool.manifest.confirmation?.required === true) {
+    // 铸牌与验签必须用同一个摘要值：算一次、两处共用，各算一次只会在将来某次改动后悄悄分叉。
+    const argsDigest = confirmationArgsDigest(call.args)
     let token = call.confirmationToken
     if (token === undefined) {
       // 没有令牌且没有 gate：保持旧行为，立刻失败。已有部署与用例都走这条，不受影响。
@@ -427,7 +429,6 @@ export async function runTool(ctx: RuntimeContext, call: ToolCall): Promise<Tool
 
       // 有 gate：把「等人」这件事交给上层。runtime 不铸牌、不脱敏——只把这次调用的要素递过去，
       // 让服务端拿着它去请人确认，并决定签不签牌。
-      const argsHash = hashInput(call.args)
       const ttlSeconds = tool.manifest.confirmation.ttlSeconds
       let decision: ConfirmationDecision
       try {
@@ -437,7 +438,7 @@ export async function runTool(ctx: RuntimeContext, call: ToolCall): Promise<Tool
           tool: tool.manifest.name,
           riskLevel: tool.manifest.riskLevel,
           args: call.args,
-          argsHash,
+          argsHash: argsDigest,
           actorId: ctx.actor.id,
           // 只是给界面的提示：真正的过期以服务端记录与令牌 `exp` 为准。
           ...(ttlSeconds === undefined ? {} : { expiresAt: new Date((ctx.now?.() ?? Date.now()) + ttlSeconds * 1000).toISOString() }),
@@ -466,7 +467,9 @@ export async function runTool(ctx: RuntimeContext, call: ToolCall): Promise<Tool
     // 缺密钥不是「跳过验签」：调用方明明给了令牌却无法验证，只能按失败处理。
     // 取 CONFIRMATION_INVALID 而不是 CONFIRMATION_REQUIRED —— 后者会说「请提供令牌」，
     // 而调用方已经提供了；真实原因是服务端没配密钥，属于配置问题，不该让模型反复重试同一件事。
-    if (ctx.confirmationSecret === undefined) {
+    // 空串与纯空白同样算未配置：空密钥等于公开密钥，任何人都能铸牌（decision 44）。
+    const secret = normalizeConfirmationSecret(ctx.confirmationSecret)
+    if (secret === undefined) {
       return fail(tool, 'CONFIRMATION_INVALID', 'CONFIRMATION_SECRET_MISSING', { tool: tool.manifest.name })
     }
 
@@ -476,10 +479,10 @@ export async function runTool(ctx: RuntimeContext, call: ToolCall): Promise<Tool
         runId: ctx.task.id,
         stepIndex,
         toolName: tool.manifest.name,
-        argsHash: hashInput(call.args),
+        argsHash: argsDigest,
         actorId: ctx.actor.id,
       },
-      ctx.confirmationSecret,
+      secret,
       Math.floor((ctx.now?.() ?? Date.now()) / 60_000)
     )
     if (!verdict.ok) {

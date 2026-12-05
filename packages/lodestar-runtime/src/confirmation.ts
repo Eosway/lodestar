@@ -1,4 +1,4 @@
-import { createHmac, timingSafeEqual } from 'node:crypto'
+import { createHash, createHmac, timingSafeEqual } from 'node:crypto'
 
 /**
  * 确认令牌：把一次「人批准过的调用」钉死到这次调用的参数上（decision 35）。
@@ -15,7 +15,12 @@ export interface ConfirmationBinding {
   readonly runId: string
   readonly stepIndex: number
   readonly toolName: string
-  /** 模型给出的入参指纹，复用审计的 `hashInput`（稳定序列化 + FNV-1a）。 */
+  /**
+   * 模型给出的入参摘要：**密码学摘要**（`confirmationArgsDigest`，SHA-256）。
+   *
+   * 与审计的 `inputHash`（FNV-1a 32 位指纹）是两个东西，不共用：指纹只要够区分，
+   * 令牌绑定的摘要要抗碰撞——32 位碰撞空间在模型可控输入下是秒级的（decision 44）。
+   */
   readonly argsHash: string
   readonly actorId: string
 }
@@ -41,17 +46,68 @@ const MAX_TOKEN_LENGTH = 2048
 const MAX_SECRET_BYTES = 64
 
 /**
+ * 把参数递归按 key 排序后序列化。
+ *
+ * 同一组参数不同插入顺序必须得到同一摘要，否则「同一句话被批准过」会因为对象字面量的写法不同而失效。
+ * 数组顺序**不**排序：`[A,B]` 与 `[B,A]` 是不同的调用。
+ */
+function canonicalArgs(value: unknown, seen: Set<object> = new Set()): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value) ?? 'null'
+  if (seen.has(value)) throw new Error('确认摘要：参数含循环引用，无法规范化')
+
+  seen.add(value)
+  const parts: string[] = []
+  if (Array.isArray(value)) {
+    for (const item of value) parts.push(canonicalArgs(item, seen))
+    seen.delete(value)
+    return `[${parts.join(',')}]`
+  }
+
+  const entries = Object.entries(value as Record<string, unknown>)
+    // `undefined` 值本来就会被 `JSON.stringify` 丢掉，这里先丢，保证两条路径结果一致。
+    .filter(([, item]) => item !== undefined)
+    .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
+  for (const [key, item] of entries) parts.push(`${JSON.stringify(key)}:${canonicalArgs(item, seen)}`)
+  seen.delete(value)
+
+  return `{${parts.join(',')}}`
+}
+
+/**
+ * 确认令牌绑定的参数摘要（SHA-256，十六进制）。
+ *
+ * 名字里带 `confirmation`：它与审计的 `inputHash`（FNV-1a 32 位）不是一类东西，混用会让最便宜的
+ * 那个决定最贵的边界。32 位摘要在模型可控的入参上约 1 秒就能撞出一对（decision 44）。
+ */
+export function confirmationArgsDigest(args: unknown): string {
+  return createHash('sha256').update(canonicalArgs(args), 'utf8').digest('hex')
+}
+
+/**
+ * 密钥归一化：空串、纯空白一律等同「未配置」。
+ *
+ * `LODESTAR_CONFIRMATION_SECRET=`（compose 引用未定义变量就是空串）以前会被当成「已配置」，
+ * 于是用空密钥签、用空密钥验——空密钥等于公开密钥，模型能自己铸牌。两侧都 trim，
+ * 保证 `' abc '` 与 `'abc'` 是同一把钥匙。
+ */
+export function normalizeConfirmationSecret(raw: string | undefined): string | undefined {
+  const trimmed = raw?.trim()
+  return trimmed === undefined || trimmed.length === 0 ? undefined : trimmed
+}
+
+/**
  * 启动期校验密钥是否可用：返回 `undefined` 表示可用，否则返回给人看的问题描述。
  *
  * 未配置不是「不启用验签」，而是「验签无法执行」：调用方给了令牌却验不了，
  * 只能按失败处理（见 `execute.ts` 闸门）。静默放行等于把确认环节删掉。
  */
 export function confirmationSecretProblem(secret: string | undefined): string | undefined {
-  if (secret === undefined || secret.trim().length === 0) {
+  const normalized = normalizeConfirmationSecret(secret)
+  if (normalized === undefined) {
     return '未配置：写工具的确认令牌一律按验签失败处理（CONFIRMATION_INVALID），铸牌功能尚未接入'
   }
 
-  const bytes = Buffer.byteLength(secret, 'utf8')
+  const bytes = Buffer.byteLength(normalized, 'utf8')
   if (bytes > MAX_SECRET_BYTES) return `长度 ${bytes} 字节，超过上限 ${MAX_SECRET_BYTES} 字节`
 
   return undefined
@@ -71,7 +127,10 @@ function canonical(payload: ConfirmationPayload): string {
 }
 
 function mac(text: string, secret: string): Buffer {
-  return createHmac('sha256', secret).update(text, 'utf8').digest()
+  const key = normalizeConfirmationSecret(secret)
+  // 到这里为空说明调用方漏了闸门：宁可直接失败，也不要用空密钥悄悄签出一个「人人可铸」的令牌。
+  if (key === undefined) throw new Error('确认密钥为空：按未配置处理，不得用于签名或验签')
+  return createHmac('sha256', key).update(text, 'utf8').digest()
 }
 
 /**
