@@ -158,7 +158,9 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
    *
    * 服务端按 `(actor, idempotency-key)` 去重、**不比对 body**，所以丢掉键的代价是同一个句子变成第二个 run
    * （第一次可能已经写了）；反过来，文本不同却复用键，会把旧 run 当成新提交返回。故复用条件是：
-   * 「上一轮无响应失败」且「文本完全相同」。清空时机：拿到 runId、主动中止、下一次文本不同。
+   * 「上一轮无响应失败」且「文本完全相同」。清空时机是「**结果已知**」：拿到 runId（run 已经落地，
+   * 要么继续跟踪、要么被 cancelRun 兜住），或根本没有请求在飞（还没开始、或早已收口）；
+   * **用户中止本身不算结果已知**——创建阶段中止时请求可能已经到达服务端，键必须留着。
    */
   let replayableSubmission: { text: string; key: string } | undefined
 
@@ -498,16 +500,23 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
     try {
       let created: Awaited<ReturnType<LodestarClient['createRun']>>
       try {
-        created = await client.createRun(text, { idempotencyKey, timeoutMs: remainingBudget() })
+        created = await client.createRun(text, { idempotencyKey, timeoutMs: remainingBudget(), signal })
       } catch (caught) {
         // 只在「没有任何 HTTP 响应」且这一轮还活着、预算还有剩时重试一次，键不变。
         // 一轮作废的唯一入口是 `abortActive()`，它必定 abort 这个 signal（generation 同步前进），
         // 所以这里只判 signal：判据只留一个，删掉它就必须有用例变红。
         const remaining = remainingBudget()
         if (!withoutResponse(caught) || signal.aborted || remaining < CREATE_RUN_RETRY_FLOOR_MS) throw caught
-        created = await client.createRun(text, { idempotencyKey, timeoutMs: remaining })
+        created = await client.createRun(text, { idempotencyKey, timeoutMs: remaining, signal })
       }
-      if (myGeneration !== generation) return
+      if (myGeneration !== generation) {
+        // 中止之后响应才到：run 已经在服务端落地，而这一轮没人再跟踪它。
+        // 结果已知（有 runId），键的使命结束，别让它跨轮继续生效；尽力取消这个 run，
+        // 不 await、也不写进 `error`——用户按下停止是明确意图，不该在界面上报错。
+        replayableSubmission = undefined
+        void client.cancelRun(created.runId).catch(() => {})
+        return
+      }
 
       // 拿到 runId 说明这一轮已经落地：键的使命结束，别让它跨轮继续生效。
       replayableSubmission = undefined
@@ -524,10 +533,14 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
       // 校正自行发射、结果落在 terminal 上：start() 的语义是「提交并开始跟踪」，
       // 不为一网络请求延长它的生命周期；需要确定结果的调用方走 reconcile()。
     } catch (caught) {
-      // 这一轮已被中止时不做收尾，也不记提交键：中止是用户的明确意图。
-      // （F3 要补的正是「中止发生在拿到 runId 之前」这一支——那时请求可能已经落地，键要留住。
-      //   落点就在这里：把下面这行 return 换成「先记 replayableSubmission 再 return」。）
-      if (myGeneration !== generation) return
+      // 这一轮已被中止时不做收尾，也不该在界面上报错：中止是用户的明确意图。
+      // 但「中止」不等于「请求没到达」——没有 runId 时请求可能已经在服务端落地，
+      // 所以键要留住：用户重发同一句时服务端按 (actor, key) 把既有的 run 还回来，
+      // 他才能看见并取消它。这是「不留下无人认领的 run」的最后一道兜底。
+      if (myGeneration !== generation) {
+        if (runId.value === undefined) replayableSubmission = { text, key: idempotencyKey }
+        return
+      }
       if (caught instanceof LodestarError && caught.code === 'ABORTED') {
         finalize('stopped')
         return
@@ -648,16 +661,19 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
   const cancel = () => submitConfirmation('cancel')
 
   function stop(): void {
-    const wasActive = status.value === 'creating' || status.value === 'streaming'
+    const stage = status.value
+    const wasActive = stage === 'creating' || stage === 'streaming'
     const activeRunId = runId.value
-    // 主动中止是明确意图：这一轮不再重发，提交键随之作废。
-    replayableSubmission = undefined
+    // 提交键不在这里动：它的清空条件是「结果已知」，而那要到 `start()` 的收尾分支才成立
+    // （创建阶段中止时请求可能已经在服务端落地，键必须留着等下一位复用来认领那个 run）。
     abortActive()
     // 不再跟踪这个 run：待确认项与倒计时一并收掉，避免弹窗挂在一个已经停掉的流上。
     clearPendingConfirmation()
     // 本地断流只停止订阅；服务端还需要显式取消，否则 run 会继续执行并计费。
     if (wasActive && activeRunId !== undefined) void client.cancelRun(activeRunId).catch(() => {})
-    if (wasActive) finalize('stopped')
+    // 创建阶段中止：这时候还没有任何 run 属于这轮，界面回到空闲，不假装「停掉了一个 run」。
+    if (stage === 'creating') status.value = 'idle'
+    else if (wasActive) finalize('stopped')
   }
 
   function reset(): void {

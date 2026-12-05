@@ -195,6 +195,26 @@ describe('LodestarClient', () => {
     await expect(client.getRun('run-1')).rejects.toMatchObject({ code: 'ABORTED' })
   })
 
+  it('创建请求接 signal：中止时抛 ABORTED，不归成网络错误', async () => {
+    const controller = new AbortController()
+    const seen: (AbortSignal | null | undefined)[] = []
+    const client = createLodestarClient({
+      baseUrl: 'https://example.test',
+      fetch: vi.fn((_input: RequestInfo | URL, init?: RequestInit) => {
+        seen.push(init?.signal)
+        if (init?.signal?.aborted === true) return Promise.reject(new DOMException('aborted', 'AbortError'))
+        return new Promise<Response>(() => {})
+      }) as unknown as typeof fetch,
+    })
+
+    controller.abort()
+    await expect(client.createRun('查报警', { idempotencyKey: 'idem-1', signal: controller.signal })).rejects.toMatchObject({
+      code: 'ABORTED',
+    })
+    // 传下去的是调用方的 signal（而不是被悄悄丢掉的 `undefined`）。
+    expect(seen[0]?.aborted).toBe(true)
+  })
+
   it('把网络异常映射为 NETWORK_ERROR', async () => {
     const client = createLodestarClient({
       baseUrl: 'https://example.test',

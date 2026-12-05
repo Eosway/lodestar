@@ -67,28 +67,91 @@ describe('useLodestarRun', () => {
   })
 })
 
-it('创建期间 stop 阻止旧 run 继续订阅', async () => {
+it('创建期间 stop：中止在飞的请求、状态回到 idle，迟到的 run 被取消且不再订阅', async () => {
   let resolveCreate: (value: { runId: string }) => void = () => {}
+  let seenSignal: AbortSignal | undefined
   const subscribeEvents = vi.fn(async () => {})
-  const client = {
-    createRun: vi.fn(
-      () =>
-        new Promise<{ runId: string }>((resolve) => {
-          resolveCreate = resolve
-        })
-    ),
-    subscribeEvents,
-  } as unknown as LodestarClient
+  const cancelRun = vi.fn(async () => {})
+  const createRun = vi.fn(
+    (_text: string, options: { signal?: AbortSignal }) =>
+      new Promise<{ runId: string }>((resolve) => {
+        seenSignal = options.signal
+        resolveCreate = resolve
+      })
+  )
+  const client = { createRun, cancelRun, subscribeEvents } as unknown as LodestarClient
 
   const scope = effectScope()
   const run = scope.run(() => useLodestarRun(client))!
   const pending = run.start('查报警')
+  expect(run.status.value).toBe('creating')
+
   run.stop()
+  // 中止真的传到了创建请求上，并且这一轮立刻结算——不是等请求自己放弃。
+  expect(seenSignal?.aborted).toBe(true)
+  // 回 `idle` 而不是 `stopped`：状态描述的是 run，此刻还没有 runId 可描述。
+  // （`stopped` 留给「已经有 run、用户停掉它」那条路径，见下面的 activeRunId 分支。）
+  expect(run.status.value).toBe('idle')
+  expect(cancelRun).not.toHaveBeenCalled()
+
+  // 响应在中止之后才到：run 已经在服务端落地，必须尽力取消它，且不再订阅事件流。
   resolveCreate({ runId: 'run-1' })
   await pending
 
+  expect(createRun).toHaveBeenCalledTimes(1)
   expect(subscribeEvents).not.toHaveBeenCalled()
-  expect(run.status.value).toBe('stopped')
+  expect(cancelRun).toHaveBeenCalledWith('run-1')
+  expect(run.status.value).toBe('idle')
+  scope.stop()
+})
+
+it('创建阶段中止且没拿到 runId：提交键留住，同文本重发复用同一个键', async () => {
+  const keys: (string | undefined)[] = []
+  const createRun = vi.fn(async (_text: string, options: { idempotencyKey?: string; signal?: AbortSignal }) => {
+    keys.push(options.idempotencyKey)
+    if (keys.length === 1) {
+      // 模拟「请求已发出、服务端可能已经建了 run，但本地在响应回来前就中止了」。
+      await new Promise<void>((resolve) => options.signal?.addEventListener('abort', () => resolve(), { once: true }))
+      throw new LodestarError('ABORTED', '请求已取消')
+    }
+    return { runId: 'run-1' }
+  })
+  const client = { createRun, cancelRun: vi.fn(async () => {}), subscribeEvents: vi.fn(async () => {}) } as unknown as LodestarClient
+
+  const scope = effectScope()
+  const run = scope.run(() => useLodestarRun(client))!
+  const first = run.start('查报警')
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  run.stop()
+  await first
+
+  expect(run.status.value).toBe('idle')
+  expect(run.error.value).toBeUndefined()
+
+  await run.start('查报警')
+  // 同文本重发复用同一个键：服务端按 (actor, key) 把既有的 run 还回来，用户才看得见它。
+  expect(keys).toEqual([keys[0], keys[0]])
+  expect(run.runId.value).toBe('run-1')
+  scope.stop()
+})
+
+it('正常创建不受影响：不断言取消、状态进入 streaming', async () => {
+  const cancelRun = vi.fn(async () => {})
+  const client = {
+    createRun: vi.fn(async () => ({ runId: 'run-1' })),
+    cancelRun,
+    subscribeEvents: vi.fn(async (_runId: string, options: { onEvent: (event: SseEnvelope) => void }) => {
+      options.onEvent(envelope(1, 'message.delta', { text: '处理中' }))
+    }),
+  } as unknown as LodestarClient
+
+  const scope = effectScope()
+  const run = scope.run(() => useLodestarRun(client))!
+  await run.start('查报警')
+
+  expect(run.runId.value).toBe('run-1')
+  expect(client.subscribeEvents).toHaveBeenCalledTimes(1)
+  expect(cancelRun).not.toHaveBeenCalled()
   scope.stop()
 })
 
@@ -626,7 +689,8 @@ describe('提交键与无响应重试', () => {
     await flushPromises()
 
     expect(createRun).toHaveBeenCalledTimes(1)
-    expect(holder.run.status.value).toBe('stopped')
+    // 创建阶段被中止 = 这一轮没有任何 run 落地：界面回空闲，不假装「停掉了一个 run」。
+    expect(holder.run.status.value).toBe('idle')
     scope.stop()
   })
 
