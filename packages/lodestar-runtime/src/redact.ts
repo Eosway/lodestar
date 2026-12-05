@@ -68,19 +68,47 @@ const ID_CARD_PATTERN = /(?<!\d)\d{17}[\dXx](?![\dXx])/g
  *   哪怕短到 `Basic YQ==`。
  *
  * 都不成立就原样保留：`a basic plan`、`bearer of good news`、`Basic authentication`。
+ *
+ * 两处下限是有意留的，不是漏洞：
+ * - **长度 ≥ 16 的纯小写串仍打码**（十六进制/base32 密钥就是这个形状），代价是
+ *   `Bearer supercalifragilistic` 这类超长英文词也会被盖——宁可多盖，不泄漏。
+ * - **凭据段至少 2 字符**才匹配：单字符不可能是凭据，放宽只会把冠词打掉。
  */
 const CREDENTIAL_PATTERN = /(Bearer|Basic)\s+([A-Za-z0-9\-._~+/]{2,}=*)/gi
 const CREDENTIAL_CONTEXT = /(?:(?:proxy-)?authorization["']?\s*[:=]\s*["']?|headers?\s*[:=]\s*["']?)$/i
 const CREDENTIAL_SHAPE = /[0-9A-Z_+/=-]/
 
+/**
+ * 「像请求头的」authorization：必须带分隔符，才算是语境。
+ *
+ * 三个反例说明为什么两处限定都必要：
+ * - `\b` 词边界：否则 `reauthorization`、`authorizations` 里的子串也算——那是散文。
+ * - 必须有 `:`/`=`：否则 `'the authorization model allows Bearer of good news'` 被当成语境，
+ *   把 `Bearer of good news` 打成 `***`。
+ *
+ * 窗口 64 字符够覆盖 `Authorization: Basic abc Bearer def` 这种一行多凭据，又不跨句子。
+ */
+const AUTH_KEYWORD = /\b(?:proxy-)?authorization\b["']?\s*[:=]/gi
+const AUTH_KEYWORD_WINDOW = 64
+
+/** 该位置之前 `AUTH_KEYWORD_WINDOW` 字符内是否出现过 authorization 关键字（取最近一次）。 */
+function followsAuthKeyword(whole: string, offset: number): boolean {
+  AUTH_KEYWORD.lastIndex = 0
+  let last = -1
+  for (let match = AUTH_KEYWORD.exec(whole); match !== null; match = AUTH_KEYWORD.exec(whole)) {
+    if (match.index >= offset) break
+    last = match.index
+  }
+  return last !== -1 && offset - last <= AUTH_KEYWORD_WINDOW
+}
+
 function maskCredential(match: string, scheme: string, credential: string, offset: number, whole: string): string {
   const before = whole.slice(Math.max(0, offset - 64), offset)
   // 长串即使纯小写也算凭据：十六进制 / base32 密钥就是这种形状。
   const long = credential.length >= 16
-  // 同一段文本里出现过 authorization 之后，后面每一处 scheme 都按凭据处理：
-  // `Authorization: Basic abc Bearer def` 的第二个凭据离关键字很远，靠「紧邻」判不出来。
-  const authAt = whole.search(/(?:proxy-)?authorization/i)
-  const contextual = CREDENTIAL_CONTEXT.test(before) || (authAt !== -1 && offset > authAt)
+  // 紧邻的 `authorization:` 与「之前 64 字符内提过 authorization」都算语境：
+  // 后者的典型是同一行里第二个凭据，离关键字很远，靠「紧邻」判不出来。
+  const contextual = CREDENTIAL_CONTEXT.test(before) || followsAuthKeyword(whole, offset)
   return contextual || long || CREDENTIAL_SHAPE.test(credential) ? `${scheme} ***` : match
 }
 

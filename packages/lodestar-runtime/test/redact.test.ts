@@ -149,6 +149,27 @@ describe('redact 文本打码', () => {
     // 数字不是字符串：不动（避免把普通数字误当地址/号码）
     expect(redact({ phoneNumber: 13812345678 }).value).toEqual({ phoneNumber: 13812345678 })
   })
+
+  it('语境判据要有界：散文里的 authorization 不算，超出窗口的也不算', () => {
+    const far = `Authorization: Basic abc123 ${'x'.repeat(80)} Bearer abc`
+    const result = redact({
+      // 提到了 authorization，但没有分隔符——不是请求头，只是散文
+      model: 'the authorization model allows Bearer of good news',
+      // 词边界：reauthorization / authorizations 里的子串不算关键字
+      re: 'reauthorization, then Bearer abc',
+      plural: 'Authorizations of users: Bearer abc',
+      // 真请求头之后 80 字符外的 scheme 不再算语境（形状也不成立：纯小写短串）
+      far,
+    })
+
+    expect(result.value).toEqual({
+      model: 'the authorization model allows Bearer of good news',
+      re: 'reauthorization, then Bearer abc',
+      plural: 'Authorizations of users: Bearer abc',
+      // 头里那个凭据按「语境」打码；窗口外那个纯小写短串既无形状也无语境，原样留下
+      far: `Authorization: Basic *** ${'x'.repeat(80)} Bearer abc`,
+    })
+  })
 })
 
 describe('redact 边界', () => {

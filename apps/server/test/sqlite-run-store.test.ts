@@ -176,9 +176,11 @@ describe('SqliteRunStore', () => {
   //
   // 断言的对象是**实现真正发出去的那条 SQL**（从 `prepare` 上截获），不是用例里手抄的一份：
   // 手抄的那份再怎么参数化，也不会因为实现改坏而变红。
+  // 过滤要用**不参与排序**的列：`WHERE tool = ?` 会让 `ORDER BY tool` 变成常量，
+  // 计划里不出现 `TEMP B-TREE`，于是「改回窗口函数」也照样绿——那不是回归保护。
   const planCases: ReadonlyArray<readonly [string, InvocationFilter]> = [
     ['无过滤', {}],
-    ['带 tool 与 ok 过滤', { tool: 'alarm.search', ok: false }],
+    ['带 ok 过滤', { ok: false }],
   ]
   it.each(planCases)('审计查询走 (run_id, created_at, id) 索引，不扫全表（%s）', async (_label, filter) => {
     await withStore(async ({ store, path }) => {
