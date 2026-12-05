@@ -1,7 +1,7 @@
 import type { AgentTool } from '@earendil-works/pi-agent-core'
 import { isWriteKind } from '@eosway/lodestar-spec'
 
-import { runTool, type RuntimeContext } from '../execute.js'
+import { runTool, type RuntimeContext } from '../exec/index.js'
 import type { RegisteredTool } from '../registry.js'
 
 import { clampToolResult } from './tool-result.js'

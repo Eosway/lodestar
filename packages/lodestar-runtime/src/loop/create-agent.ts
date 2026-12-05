@@ -1,7 +1,7 @@
 import { Agent, type StreamFn } from '@earendil-works/pi-agent-core'
 import type { Api, Model } from '@earendil-works/pi-ai'
 
-import type { RuntimeContext } from '../execute.js'
+import type { RuntimeContext } from '../exec/index.js'
 
 import { toAgentTool } from './tool-adapter.js'
 
