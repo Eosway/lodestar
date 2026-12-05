@@ -71,10 +71,12 @@ describe('redact 文本打码', () => {
     })
   })
 
-  it('散文里的 basic/bearer 不被打码：凭据段不足 8 个字符', () => {
+  it('散文里的 basic/bearer 不被打码：不是凭据形状，也没有凭据语境', () => {
     const result = redact({
       plan: 'this is a basic plan',
       prose: 'bearer of good news',
+      settings: 'basic settings',
+      frontend: 'Basic authentication',
       // 同一段话里真有凭据时，只有凭据被打掉
       mixed: 'we use a basic plan with Basic dXNlcjpwYXNz',
     })
@@ -82,7 +84,28 @@ describe('redact 文本打码', () => {
     expect(result.value).toEqual({
       plan: 'this is a basic plan',
       prose: 'bearer of good news',
+      settings: 'basic settings',
+      frontend: 'Basic authentication',
       mixed: 'we use a basic plan with Basic ***',
+    })
+  })
+
+  it('短的凭据段也打码：形状或语境任一成立即可', () => {
+    const result = redact({
+      // 形状：base64 的 `=` 填充
+      padded: 'Basic YQ==',
+      // 形状：纯数字 token
+      digits: 'Bearer 1234567',
+      // 语境：出现在 Authorization 之后，再短也算凭据
+      contextual: 'Authorization: Basic abc',
+      proxy: 'proxy-authorization=Bearer abc',
+    })
+
+    expect(result.value).toEqual({
+      padded: 'Basic ***',
+      digits: 'Bearer ***',
+      contextual: 'Authorization: Basic ***',
+      proxy: 'proxy-authorization=Bearer ***',
     })
   })
 

@@ -59,12 +59,24 @@ const ID_CARD_PATTERN = /(?<!\d)\d{17}[\dXx](?![\dXx])/g
 /**
  * `Bearer <token>` / `Basic <base64>`：整段换成 `<scheme> ***`。
  *
- * 凭据段至少 8 个字符：真实凭据（token、`user:pass` 的 base64）都远长于此，
- * 而英文散文里的 `a basic plan`、`bearer of good news` 只有 4 个字母，两害相权取
- * 「少打几个字」而不是「把业务字段打残」——审计载荷被打成 `basic ***` 之后没人
- * 能还原它本来是什么。
+ * 只有**看着像凭据**的段才打码，因为两个方向的错误都算记录失真：漏打是泄漏，
+ * 打错是把业务字段打残（`basic settings` → `basic ***` 之后没人能还原原值）。
+ * 判据两条，任一成立即打码：
+ *
+ * - 段里出现数字、大写、`_ + / = -` 之一——散文词是纯小写字母，凭据几乎都有这些；
+ * - 紧邻的前文出现 `authorization` / `proxy-authorization` / `header`——那时它就是在说凭据，
+ *   哪怕短到 `Basic YQ==`。
+ *
+ * 都不成立就原样保留：`a basic plan`、`bearer of good news`、`Basic authentication`。
  */
-const CREDENTIAL_PATTERN = /(Bearer|Basic)\s+[A-Za-z0-9\-._~+/]{8,}=*/gi
+const CREDENTIAL_PATTERN = /(Bearer|Basic)\s+([A-Za-z0-9\-._~+/]{2,}=*)/gi
+const CREDENTIAL_CONTEXT = /(?:(?:proxy-)?authorization|headers?)\s*[:="']?\s*$/i
+const CREDENTIAL_SHAPE = /[0-9A-Z_+/=-]/
+
+function maskCredential(match: string, scheme: string, credential: string, offset: number, whole: string): string {
+  const before = whole.slice(Math.max(0, offset - 24), offset)
+  return CREDENTIAL_CONTEXT.test(before) || CREDENTIAL_SHAPE.test(credential) ? `${scheme} ***` : match
+}
 
 const TRUNCATED_SUFFIX = '…（截断）'
 
@@ -109,7 +121,7 @@ function maskText(text: string): string {
   return text
     .replace(PHONE_PATTERN, (match) => `${match.slice(0, 3)}****${match.slice(7)}`)
     .replace(ID_CARD_PATTERN, (match) => `${match.slice(0, 6)}********${match.slice(16)}`)
-    .replace(CREDENTIAL_PATTERN, (_match, scheme: string) => `${scheme} ***`)
+    .replace(CREDENTIAL_PATTERN, maskCredential)
 }
 
 /**
