@@ -44,10 +44,10 @@ function firstText(result: unknown): string | undefined {
  * 要完整内容去审计表（`tool_invocations.reason`/`details`）。空原因时不带 `reason` 键，
  * 免得读方拿到一个「有值但没内容」的字段。
  *
- * @internal 仅供 `EventTranslator` 与同包测试使用；不是对外契约，随时可能随 pi 的事件
- * 形态一起改。
+ * 本文件私有（不导出）：只被 `EventTranslator` 使用。`index.ts` 用 `export *` 透出本模块，
+ * 一旦给它加回 `export`，它就会成为公开 API —— 而它跟着 pi 的事件形态改，不该是契约的一部分。
  */
-export function toolFailureDetail(result: unknown): { code: ErrorCode; reason?: string } | undefined {
+function toolFailureDetail(result: unknown): { code: ErrorCode; reason?: string } | undefined {
   const text = firstText(result)
   if (text === undefined) return undefined
 
