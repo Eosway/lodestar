@@ -1,6 +1,6 @@
 import { mkdtempSync, readdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import type { IncomingMessage } from 'node:http'
 
 import type { Binding, ToolManifest } from '@eosway/lodestar-capset'
@@ -8,7 +8,7 @@ import { ToolRegistry, runTool, type RuntimeContext, type Transport } from '@eos
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { compose, readSettings, bootstrap, reportStartupFailure, type LoadedCapset, type ServerLogger, type ServerSettings } from '../src/compose.js'
-import { EnvError, type EnvSource } from '../src/env.js'
+import { databaseBanner, databaseLocation, EnvError, type EnvSource } from '../src/env.js'
 import { IdentityError } from '../src/identity.js'
 import { MemoryRunStore, type SqliteRunStore } from '../src/store/index.js'
 
@@ -575,6 +575,58 @@ describe('启动边界：非法值不建库、空白回退要留痕、失败走 
       // 否则 EPERM 会盖掉真正的断言错误（这条弯路本身踩过一次）。
       rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
     }
+  })
+
+  it('启动行给数据库的绝对路径、原样配置值与 cwd：相对路径那条日志等于没说', async () => {
+    // 配置值必须是真·相对路径。曾经用 `relative(process.cwd(), tempDir())` 制造相对性：
+    // 仓库在 D: 而 `%TEMP%` 在 C:，跨盘符时 `path.relative` 直接返回绝对路径，
+    // 于是 `absolute` 与 `configured` 相等，这条用例把 `databasePath` 改成 `configured` 也全绿。
+    const name = `vis-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+    const configured = join('.data', name, 'runs.db')
+    const absolute = resolve(process.cwd(), configured)
+    const dir = resolve(process.cwd(), '.data', name)
+    let started: Awaited<ReturnType<typeof bootstrap>> | undefined
+    try {
+      const logger = new FakeLogger()
+      started = await bootstrap(env({ CAPSET_DIR: tempDir(), LODESTAR_DB_PATH: configured }), {
+        logger: asLogger(logger),
+        signals: false,
+        loadCapset: async () => fakeCapset(),
+        listen: async () => 'http://127.0.0.1:8080',
+      })
+
+      const listening = logger.find('lodestar-server listening')
+      // 判别力前提：两个值真的不同，否则下面的断言改坏也不会红。
+      expect(configured).not.toBe(absolute)
+      // 绝对路径：人从这行就能知道文件到底在哪。
+      expect(listening?.fields?.databasePath).toBe(absolute)
+      // 原样配置值：人从这行就能知道自己是按哪个相对路径配的。
+      expect(listening?.fields?.configuredDatabasePath).toBe(configured)
+      // cwd：人从这行就能算出为什么两条命令两个库。
+      expect(listening?.fields?.cwd).toBe(process.cwd())
+
+      // 配置对象本身不被改写：可见化只发生在日志里（`ServerSettings` 仍是原样字符串）。
+      expect(started.composed.settings.databasePath).toBe(configured)
+
+      await started.close()
+    } finally {
+      // 断言先失败时句柄还没关，删除会失败并留下 sidecar：先关再删（这条踩过两次）。
+      await started?.close()
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+    }
+  })
+
+  it('数据库位置的三段描述：解析用同一个函数，绝对路径与配置值都要出现', () => {
+    // cwd 取绝对路径：`resolve()` 对相对 cwd 会再按当前目录展开，那样测的是两次解析而不是一次。
+    const cwd = join(tmpdir(), 'app', 'server')
+    const location = databaseLocation('.data/x.db', cwd)
+    expect(location).toEqual({
+      configured: '.data/x.db',
+      absolute: join(cwd, '.data/x.db'),
+      cwd,
+    })
+    // prune 脚本打印的就是这三行；把绝对路径换成配置值，这条断言与脚本都会失真。
+    expect(databaseBanner(location)).toEqual([`数据库：${join(cwd, '.data/x.db')}`, '配置值：.data/x.db', `cwd：${cwd}`])
   })
 
   it('listen 失败后库已关闭：文件能删掉，重新打开也不会 EBUSY', async () => {

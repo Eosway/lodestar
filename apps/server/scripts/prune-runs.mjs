@@ -8,17 +8,18 @@
  * 注意 `--include-active` 的代价：仍在执行的 run 的事件也会被清掉，之后 hub 继续写会从新的
  * seq 累积，审计会出现断档。这是显式选择的结果，不做拦截。
  */
-import path from 'node:path'
 import process from 'node:process'
 
-import { SqliteRunStore } from '../dist/index.js'
+import { databaseBanner, databaseLocation, DEFAULT_DATABASE_PATH, SqliteRunStore } from '../dist/index.js'
 
 function readArg(name) {
   const index = process.argv.indexOf(name)
   return index >= 0 ? process.argv[index + 1] : undefined
 }
 
-const databasePath = readArg('--db') ?? process.env.LODESTAR_DB_PATH ?? '.data/lodestar.db'
+// 与启动同一条解析：默认值取 DEFAULT_DATABASE_PATH，绝对路径由 databaseLocation 算（同一个函数）。
+// 这里**必须**把绝对路径打出来：清理脚本静默按 cwd 找库时，清错库比跑错库严重。
+const databasePath = readArg('--db') ?? process.env.LODESTAR_DB_PATH ?? DEFAULT_DATABASE_PATH
 const days = Number(readArg('--days') ?? 30)
 const apply = process.argv.includes('--yes')
 const includeActive = process.argv.includes('--include-active')
@@ -35,7 +36,8 @@ async function main() {
   }
 
   const cutoff = new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString()
-  write(`数据库：${path.resolve(databasePath)}`)
+  const location = databaseLocation(databasePath)
+  for (const line of databaseBanner(location)) write(line)
   write(`截止时间：${cutoff}`)
   write(`范围：${includeActive ? '终态 + 非终态（--include-active）' : '仅终态 run（默认）'}`)
 

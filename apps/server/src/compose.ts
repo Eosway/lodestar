@@ -18,6 +18,8 @@ export type LoadedCapset = Awaited<ReturnType<typeof loadCapsetFromDisk>>
 
 import { createAgentRunner, renderSummary, type AgentRunnerOptions } from './agent-runner.js'
 import {
+  databaseLocation,
+  DEFAULT_DATABASE_PATH,
   EnvError,
   readBoundedInteger,
   readNonBlank,
@@ -153,7 +155,7 @@ export function readSettings(env: EnvSource): ParsedSettings {
     settings: {
       backendBaseUrl,
       capsetDir,
-      databasePath: readNonBlank(env, 'LODESTAR_DB_PATH', '.data/lodestar.db'),
+      databasePath: readNonBlank(env, 'LODESTAR_DB_PATH', DEFAULT_DATABASE_PATH),
       host,
       port,
       identityMode,
@@ -440,13 +442,17 @@ export async function bootstrap(env: EnvSource, deps: BootstrapDeps = {}): Promi
 
     // 用注入的 logger（而不是 `app.log`）：启动行是「这次启动发生了什么」，
     // 与请求无关；走注入 logger 才能被测试与运维的同一个采集口看到。
+    const location = databaseLocation(settings.databasePath)
     logger.info(
       {
         address,
         identityMode: settings.identityMode,
         capset: `${capset.manifest.name}@${capset.manifest.version}`,
         tools: composed.registry.names().length,
-        databasePath: settings.databasePath,
+        // 绝对路径 + 原样配置值 + cwd：相对路径那条日志等于没说（同一台机器上两条启动命令就是两个库）。
+        databasePath: location.absolute,
+        configuredDatabasePath: location.configured,
+        cwd: location.cwd,
         host: settings.host,
       },
       'lodestar-server listening'

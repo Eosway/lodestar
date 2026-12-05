@@ -74,6 +74,15 @@ bindings/*.json
 
 `MODEL_CONTEXT_WINDOW` / `MODEL_MAX_TOKENS` 走与端口同一套整数解析：`0`、负数、`1e3`、`0x10`、`0b101` 一律拒绝。原因不是洁癖——pi 把 `contextWindow <= 0` 解释成「不限制」（上下文压缩永不触发），`maxTokens: 0` 会原样变成 `max_tokens: 0`。
 
+### 数据库路径在哪
+
+`LODESTAR_DB_PATH` **相对 cwd 解析**（默认 `.data/lodestar.db`）。这意味着同一个仓库里两条启动命令可以是两个库：
+
+- `pnpm --filter @eosway/lodestar-server start` → cwd 是 `apps/server/`，库在 `apps/server/.data/lodestar.db`；
+- 在仓库根跑 `node apps/server/dist/main.js` → cwd 是仓库根，库在 `.data/lodestar.db`。
+
+所以启动行同时打印**绝对路径、原样配置值、cwd** 三样（`databasePath` / `configuredDatabasePath` / `cwd`），`prune-runs.mjs` 也用同一个 `databaseLocation()` 解析并打印这三行——清理错库比跑错库严重。生产环境建议直接给绝对路径。
+
 ## 身份头
 
 默认 `IDENTITY_MODE=header`。调用 `POST /runs` 和 `GET /runs/:id/events` 都必须携带同一组身份头：

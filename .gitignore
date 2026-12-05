@@ -28,3 +28,6 @@ pnpm-debug.log*
 coverage
 *.tsbuildinfo
 node_modules/.tmp
+
+# Server runtime data（默认库路径 `.data/lodestar.db`）
+.data/
