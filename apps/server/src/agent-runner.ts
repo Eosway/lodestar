@@ -1,6 +1,6 @@
 import type { StreamFn } from '@earendil-works/pi-agent-core'
 import type { Api, Model } from '@earendil-works/pi-ai'
-import type { AuditSink, ConfirmationGate, RuntimeContext, RuntimeTask, ToolRegistry, Transport } from '@eosway/lodestar-runtime'
+import type { AuditSink, ConfirmationDecision, ConfirmationGate, RuntimeContext, RuntimeTask, ToolRegistry, Transport } from '@eosway/lodestar-runtime'
 import type { SseEnvelope, TaskStatus, ConfirmationRequiredPayload } from '@eosway/lodestar-spec'
 import { EventTranslator, createAgent } from '@eosway/lodestar-runtime'
 
@@ -81,9 +81,37 @@ export function createConfirmationGate(options: {
           expiresAt: session.expiresAt,
         })
       )
-      return session.wait
+      return settleOnAbort(options.signal, session.wait)
     },
   }
+}
+
+/**
+ * 等待期间 run 被中止时，让 `session.wait` 立刻以取消结算。
+ *
+ * 不造第二条取消语义：结果仍是 `{ kind: 'cancelled' }`，与「已中止 → `beginConfirmation`
+ * 返回 undefined → gate 当取消」是同一条出口；这里只是把「等」提前结束，不等 ttl。
+ * 记账侧由 `RunHub.cancel()` 负责把那条待确认记录结掉，所以这里不必回写。
+ */
+function settleOnAbort(signal: AbortSignal, wait: Promise<ConfirmationDecision>): Promise<ConfirmationDecision> {
+  if (signal.aborted) return Promise.resolve({ kind: 'cancelled' })
+
+  return new Promise<ConfirmationDecision>((resolve, reject) => {
+    let settled = false
+    const finish = (apply: () => void): void => {
+      if (settled) return
+      settled = true
+      signal.removeEventListener('abort', onAbort)
+      apply()
+    }
+    const onAbort = (): void => finish(() => resolve({ kind: 'cancelled' }))
+
+    signal.addEventListener('abort', onAbort, { once: true })
+    void wait.then(
+      (decision) => finish(() => resolve(decision)),
+      (error: unknown) => finish(() => reject(error instanceof Error ? error : new Error(String(error))))
+    )
+  })
 }
 
 /** 有工具调用且全部失败时，任务没有产出可验证的业务结果。 */

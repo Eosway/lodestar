@@ -87,6 +87,8 @@ interface Harness {
   readonly decisions: ConfirmationDecision[]
   /** 铸牌时收到的绑定与有效期口径：用来钉住「令牌绑的是哪一轮、过期按什么单位算」。 */
   readonly minted: Array<{ readonly stepIndex: number; readonly ttlMinutes: number }>
+  /** 每次铸牌实际算出的 `exp`（分钟级 Unix 时间）：用来钉住 ttl 的单位与上界。 */
+  readonly expiries: number[]
   start(options?: { readonly timeoutMs?: number }): Promise<boolean>
 }
 
@@ -94,16 +96,31 @@ interface Harness {
  * 尽量贴近生产的装配：Hub 负责记账与铸牌、任务侧走真实的 `runTool`；
  * 铸牌用 `signConfirmation`、脱敏用 `redact()`，与 `main.ts` 同源。
  */
-function createHarness(options: { readonly ttlMs?: number; readonly summaryTemplate?: string; readonly store?: MemoryRunStore } = {}): Harness {
+function createHarness(
+  options: {
+    readonly ttlMs?: number
+    readonly summaryTemplate?: string
+    readonly store?: MemoryRunStore
+    readonly ttlSeconds?: number
+    readonly forwardExpiresAt?: boolean
+  } = {}
+): Harness {
   const store = options.store ?? new MemoryRunStore()
   const requests: TransportRequest[] = []
   const results: ToolRunResult[] = []
   const decisions: ConfirmationDecision[] = []
   const minted: Array<{ stepIndex: number; ttlMinutes: number }> = []
+  const expiries: number[] = []
+  const ttlSeconds = options.ttlSeconds ?? 120
   const manifest =
     options.summaryTemplate === undefined
-      ? closeManifest
-      : ({ ...closeManifest, confirmation: { required: true, ttlSeconds: 120, summaryTemplate: options.summaryTemplate } } as unknown as ToolManifest)
+      ? options.ttlSeconds === undefined
+        ? closeManifest
+        : ({ ...closeManifest, confirmation: { required: true, ttlSeconds } } as unknown as ToolManifest)
+      : ({
+          ...closeManifest,
+          confirmation: { required: true, ttlSeconds, summaryTemplate: options.summaryTemplate },
+        } as unknown as ToolManifest)
 
   const hub = new RunHub({
     store,
@@ -111,7 +128,9 @@ function createHarness(options: { readonly ttlMs?: number; readonly summaryTempl
       ttlMs: options.ttlMs,
       mint: (binding, ttlMinutes) => {
         minted.push({ stepIndex: binding.stepIndex, ttlMinutes })
-        return signConfirmation({ ...binding, exp: confirmationExpiry(Date.now(), ttlMinutes) }, SECRET)
+        const exp = confirmationExpiry(Date.now(), ttlMinutes)
+        expiries.push(exp)
+        return signConfirmation({ ...binding, exp }, SECRET)
       },
       redactArgs: (args) => redact(args).value,
       // 与 `main.ts` 同源：模板来自 capset，渲染在这里，喂进去的是脱敏后的入参。
@@ -126,7 +145,7 @@ function createHarness(options: { readonly ttlMs?: number; readonly summaryTempl
     },
   }
 
-  const task = buildTask({ hub, transport, requests, results, decisions, manifest })
+  const task = buildTask({ hub, transport, requests, results, decisions, manifest, forwardExpiresAt: options.forwardExpiresAt })
   const app = createHttpServer({ hub, identity: createHeaderIdentityResolver(), heartbeatMs: 60_000, logger: false, createTask: () => task })
 
   return {
@@ -137,6 +156,7 @@ function createHarness(options: { readonly ttlMs?: number; readonly summaryTempl
     results,
     decisions,
     minted,
+    expiries,
     start: (startOptions) => hub.start(RUN_ID, '关闭报警', { id: 'u1', name: 'alice' }, task, startOptions ?? {}),
   }
 }
@@ -148,6 +168,8 @@ function buildTask(input: {
   readonly results: ToolRunResult[]
   readonly decisions: ConfirmationDecision[]
   readonly manifest: ToolManifest
+  /** 把 runtime 按 `ttlSeconds` 算出的 `expiresAt` 转给 Hub：生产路径就是这样。 */
+  readonly forwardExpiresAt?: boolean
 }) {
   return async (_prompt: string, emit: (envelope: SseEnvelope) => void, signal: AbortSignal): Promise<void> => {
     let seq = 0
@@ -168,7 +190,8 @@ function buildTask(input: {
           args: request.args,
           argsHash: request.argsHash,
           actorId: request.actorId,
-          // 不转发 `request.expiresAt`：那是 runtime 按 `ttlSeconds`（120 秒）算的提示值，
+          expiresAt: input.forwardExpiresAt === true ? request.expiresAt : undefined,
+          // 默认不转发 `request.expiresAt`：那是 runtime 按 `ttlSeconds`（120 秒）算的提示值，
           // 转发过来会让「等待多久」由 capset 决定，harness 里的 `ttlMs` 就失效了。
           // 提示值优先这件事另有用例单独钉（见「gate 给的 expiresAt 优先」）。
         })
@@ -294,6 +317,27 @@ describe('会话内确认：铸牌后端到端可用', () => {
     // 铸出来的牌当下必须验得过，否则「确认」等于没确认。
     expect(harness.results[0].ok).toBe(true)
   })
+  it('大 ttl（3600 秒）按分钟口径铸牌：exp 不早于 now + ttl，也不超出 ttl 一分钟以上', async () => {
+    // 只断言「exp > now」抓不到把秒当成分这类错误（3600 秒会成为 3600 分钟的活期）；
+    // 上下界一起钉：下界保证令牌至少活满 ttl，上界保证余量不超过一分钟（向上取整的量级）。
+    // `ttlSeconds` 的契约上限是 3600，换算成分钟口径就是 60。
+    const harness = createHarness({ ttlSeconds: 3600, forwardExpiresAt: true })
+    const nowMinutes = Math.floor(Date.now() / 60_000)
+    await harness.start()
+
+    const payload = await waitForConfirmation(harness.hub)
+    const response = await decide(harness.app, payload.confirmationId, { decision: 'confirm' })
+    expect(response.statusCode).toBe(202)
+    await harness.hub.shutdown(2000)
+
+    expect(harness.minted).toEqual([{ stepIndex: 1, ttlMinutes: 60 }])
+    const exp = harness.expiries[0]
+    expect(exp).toBeGreaterThanOrEqual(nowMinutes + 60)
+    expect(exp).toBeLessThanOrEqual(nowMinutes + 60 + 1)
+    // 铸出来的牌当下必须验得过：大 ttl 也不能因为单位换算把 exp 算到过去。
+    expect(harness.results[0].ok).toBe(true)
+  })
+
   it('提意见退回：工具不出站，该次调用以 CONFIRMATION_REJECTED 失败，理由留在记录里', async () => {
     const harness = createHarness()
     await harness.start()
@@ -759,6 +803,39 @@ describe('createConfirmationGate：事件与记账用同一份 session', () => {
       signal: new AbortController().signal,
     })
     await expect(notStarted.request(request)).resolves.toEqual({ kind: 'cancelled' })
+  })
+
+  it('等待期间 run 被中止时，gate 立刻以取消结算，而不是等 ttl', async () => {
+    // 生产实现必须响应 `signal`（S2 的契约）：只靠 runtime 侧兜底等于把等待交给超时，
+    // 用户点了取消却要等 120 秒才看到结果。
+    const controller = new AbortController()
+    let released: (() => void) | undefined
+    const gate = createConfirmationGate({
+      runId: RUN_ID,
+      sessions: {
+        beginConfirmation: async () => ({
+          ...session(),
+          // 永不自结算：这条用例只测 gate 自己会不会在 abort 时收口。
+          wait: new Promise<ConfirmationDecision>((resolve) => {
+            released = () => resolve({ kind: 'expired' })
+          }),
+        }),
+      },
+      sink: sink as never,
+      emit: () => {},
+      signal: controller.signal,
+    })
+
+    const started = Date.now()
+    const pending = gate.request(request)
+    // 让 gate 先进入等待（`beginConfirmation` 是异步的），再中止。
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    controller.abort('cancelled')
+
+    await expect(pending).resolves.toEqual({ kind: 'cancelled' })
+    expect(Date.now() - started).toBeLessThan(1000)
+    // 收口仍然是同一条取消出口：事后 session 自己结算也不会改写结果。
+    released?.()
   })
 })
 
