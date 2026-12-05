@@ -830,7 +830,8 @@ describe('runTool 的审计载荷采样', () => {
 
     const [event] = audit.all()
     expect(event.tool).toBe('alarm.ghost')
-    expect(event.riskLevel).toBe('R0')
+    // 未知工具名没有清单可读：风险等级留空，不能顶成 R0（R0 是判定结果，不是默认值）。
+    expect(event.riskLevel).toBeUndefined()
     expect(event.capset).toBeUndefined()
     expect(event.details).toEqual({ max: 0, stepIndex: 1, blockedTool: 'alarm.ghost' })
     expect(event.input).toBeUndefined()

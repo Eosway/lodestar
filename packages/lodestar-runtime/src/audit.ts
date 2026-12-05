@@ -8,7 +8,14 @@ export interface AuditEvent {
   readonly actorName?: string
   readonly taskId?: string
   readonly tool: string
-  readonly riskLevel: RiskLevel
+  /**
+   * 这次调用**属于**哪一档风险。
+   *
+   * 只有拿到能力集里的工具句柄才有值：未知工具名（`NOT_FOUND`、闸门拦下的未知名）没有清单可读，
+   * 这里必须留空而不是填 `R0`——`R0` 是「已判定为低风险」，写成它会让风险筛选把一次越界尝试
+   * 当成正常低危调用。
+   */
+  readonly riskLevel?: RiskLevel
   readonly ok: boolean
   readonly code?: ErrorCode
   readonly reason?: string

@@ -246,7 +246,8 @@ async function recordFailure(
     actorName: ctx.actor.name,
     taskId: ctx.task.id,
     tool: call.tool,
-    riskLevel: tool?.manifest.riskLevel ?? 'R0',
+    // 没有句柄就没有风险等级：R0 是判定结果，不是默认值。
+    riskLevel: tool?.manifest.riskLevel,
     ok: false,
     code,
     reason: withRedactFlag(reason, input.redactFailed || output.redactFailed),
