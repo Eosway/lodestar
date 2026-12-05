@@ -16,6 +16,25 @@ export interface HttpOptions {
   /** run 墙钟上限；缺省不限制。 */
   readonly runTimeoutMs?: number
   readonly logger?: boolean | FastifyBaseLogger
+  /** 能力面：`GET /capabilities` 原样回出去，让运维看得出哪些工具被开关扣下了。 */
+  readonly capabilities?: CapabilitiesView
+}
+
+/** 被扣下的工具：`reason` 指向环境开关，和资产声明缺失（`missing`）是两件事。 */
+export interface WithheldCapability {
+  readonly tool: string
+  readonly kind: string
+  readonly reason: string
+}
+
+export interface CapabilitiesView {
+  readonly capset: string
+  readonly writeTools: 'off' | 'on'
+  /** 模型真正能看到的工具名。 */
+  readonly tools: readonly string[]
+  readonly withheld: readonly WithheldCapability[]
+  /** 资产层面的缺失/降级诊断（与 `withheld` 分列，避免「工具少了」只有一种解释）。 */
+  readonly missing: ReadonlyArray<{ readonly kind: string; readonly tool?: string; readonly reason?: string; readonly source?: string }>
 }
 
 /** 提意见退回的正文上限：够说清理由，又不会把事件流撑成聊天记录。 */
@@ -59,6 +78,15 @@ export function createHttpServer(options: HttpOptions): FastifyInstance {
   })
 
   app.setNotFoundHandler((_request, reply) => reply.code(404).send({ error: 'not_found' }))
+
+  // 运维面：只读、要身份（不是公开端点），把「工具少了」的两种原因分开列出来。
+  app.get('/capabilities', async (request, reply) => {
+    const identity = requireIdentity(options, request.raw, reply)
+    if (!identity) return
+
+    if (options.capabilities === undefined) return reply.code(404).send({ error: 'capabilities_unavailable' })
+    return reply.code(200).send(options.capabilities)
+  })
 
   app.post('/runs', async (request, reply) => {
     const identity = requireIdentity(options, request.raw, reply)

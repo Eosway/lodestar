@@ -12,7 +12,7 @@ import { isWriteKind } from '@eosway/lodestar-spec'
 import { pino } from 'pino'
 
 import { createAgentRunner, renderSummary } from './agent-runner.js'
-import { optionalNumber, required } from './env.js'
+import { optionalNumber, required, writeToolsMode as writeToolsModeFromEnv } from './env.js'
 import { createHttpServer } from './http.js'
 import { createDevIdentityResolver, createHeaderIdentityResolver } from './identity.js'
 import { createModelService } from './model.js'
@@ -21,6 +21,7 @@ import { RunHub } from './run-hub.js'
 import { loadSchemas } from './schemas.js'
 import { RunStoreAuditSink } from './store-audit.js'
 import { SqliteRunStore } from './store/index.js'
+import { applyWriteToolSwitch } from './write-tools.js'
 
 const logger = pino({
   level: process.env.LOG_LEVEL ?? 'info',
@@ -49,6 +50,10 @@ if (scopePolicy === undefined) {
   process.exit(1)
 }
 
+// 写侧默认关闭（decision 18 的基线）。非法取值由 `writeToolsMode()` 打印允许值后退出：
+// 把非法值当 on 是最坏的一种宽容。
+const writeToolsMode = writeToolsModeFromEnv()
+
 const capset = await loadCapset({ dir: required('CAPSET_DIR'), schemas: loadSchemas(), dataScopePolicy: scopePolicy }).catch((error: unknown) => {
   if (!(error instanceof CapsetLoadError)) throw error
 
@@ -68,7 +73,23 @@ const capset = await loadCapset({ dir: required('CAPSET_DIR'), schemas: loadSche
 const confirmationSecret = normalizeConfirmationSecret(process.env.LODESTAR_CONFIRMATION_SECRET)
 const secretProblem = confirmationSecretProblem(confirmationSecret)
 
-const writeTools = capset.registry.values().filter((tool) => isWriteKind(tool.manifest.kind))
+// 扣下发生在注册表交给模型之前：下面所有地方都用 `registry`，不再用 `capset.registry`。
+// 模型看不到被扣下的工具名，system prompt 里也不会出现它的描述。
+const { registry, withheld } = applyWriteToolSwitch(capset.registry, writeToolsMode)
+const writeTools = registry.values().filter((tool) => isWriteKind(tool.manifest.kind))
+
+if (writeToolsMode === 'off') {
+  logger.info(
+    { dimension: 'writeTools', mode: 'off', withheld: withheld.map((entry) => entry.tool) },
+    withheld.length === 0 ? '写侧：关闭（本 capset 没有写类工具）' : `写侧：关闭（已从注册表扣下 ${withheld.length} 个写类工具，模型看不到）`
+  )
+} else {
+  logger.warn(
+    { dimension: 'writeTools', mode: 'on', tools: writeTools.map((tool) => tool.manifest.name) },
+    '写侧：开启（写类工具可用，能否落地仍取决于确认闸门与权限头）'
+  )
+}
+
 if (writeTools.length > 0) {
   // 验签已就绪，铸牌未接入：目前没有任何入口能产出可信令牌，所以写工具调用必然停在
   // CONFIRMATION_REQUIRED（无令牌）或 CONFIRMATION_INVALID（有令牌但验不过/缺密钥）。
@@ -81,6 +102,9 @@ if (writeTools.length > 0) {
     },
     '确认令牌验签已就绪，铸牌尚未接入：写工具调用拿不到可信令牌，会被闸门拦下'
   )
+} else if (withheld.length > 0) {
+  // 与「capset 本来就没有写工具」区分开：这里的写工具是被开关拿掉的，不是不存在。
+  logger.info({ dimension: 'confirmation', withheld: withheld.map((entry) => entry.tool) }, '写侧关闭：写工具未进入注册表，确认令牌验签不会参与')
 } else if (secretProblem !== undefined) {
   logger.info({ dimension: 'confirmation', secretProblem }, '当前 capset 没有写工具，确认令牌验签未被使用')
 }
@@ -138,7 +162,8 @@ const hub = new RunHub({
           redactArgs: (args) => redact(args).value,
           // 模板由 capset 给、渲染在这里：Hub 只拿到一句现成的话，不关心模板语法。
           // 传进去的入参已经是脱敏后的，模板里写 `{{token}}` 也不会漏原文。
-          summarize: (input) => renderSummary(capset.registry.get(input.tool)?.manifest.confirmation?.summaryTemplate, input.argsRedacted),
+          // 用扣下写工具之后的注册表：被开关拿掉的工具本来就调不到，摘要也不需要它的模板。
+          summarize: (input) => renderSummary(registry.get(input.tool)?.manifest.confirmation?.summaryTemplate, input.argsRedacted),
         },
 })
 await hub.reconcile()
@@ -147,7 +172,9 @@ const scopeEntry = scopeLog(capset.dataScopes)
 logger[scopeEntry.level](scopeEntry.fields, scopeEntry.message)
 
 const run = createAgentRunner({
-  registry: capset.registry,
+  // 扣下写工具之后的注册表：runner 用它生成 system prompt 与工具清单，写类工具的
+  // 名字与描述都不会出现在模型眼前（这正是「扣下要发生在交给模型之前」的落点）。
+  registry,
   createTransport: (identity) => createFetchTransport({ baseUrl: backendBaseUrl, authorization: () => identity.authorization }),
   audit: new RunStoreAuditSink(store),
   task: { status: 'Running', granularity: 'C2' },
@@ -163,7 +190,21 @@ const run = createAgentRunner({
 })
 const port = Number(process.env.PORT ?? 8080)
 
-const app = createHttpServer({ hub, identity, createTask: run, logger, runTimeoutMs: optionalNumber('LODESTAR_RUN_TIMEOUT_MS') ?? 60000 })
+const app = createHttpServer({
+  hub,
+  identity,
+  createTask: run,
+  logger,
+  runTimeoutMs: optionalNumber('LODESTAR_RUN_TIMEOUT_MS') ?? 60000,
+  // 运维要能看出「这些工具是被开关扣下的」，而不是只看到工具少了。
+  capabilities: {
+    capset: `${capset.manifest.name}@${capset.manifest.version}`,
+    writeTools: writeToolsMode,
+    tools: registry.names(),
+    withheld,
+    missing: capset.diagnostics.filter((diagnostic) => diagnostic.kind !== 'degraded'),
+  },
+})
 const address = await app.listen({ port, host })
 app.log.info(
   {
