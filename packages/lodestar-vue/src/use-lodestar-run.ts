@@ -1,7 +1,6 @@
 import {
   LodestarError,
   type ConfirmationDecision,
-  type ConfirmationOutcome,
   type ConfirmationRequest,
   type IdempotencyLookup,
   type LodestarClient,
@@ -33,58 +32,19 @@ import type {
   UseLodestarRunOptions,
 } from './types.js'
 
-/** 终态校正的看门狗：一次即可，超时按「读不到权威记录」处理，不重试。 */
-const RECONCILE_TIMEOUT_MS = 5000
+import {
+  ABORT_RECOVERY_BUDGET_MS,
+  CONFIRMATION_TICK_MS,
+  CREATE_RUN_BUDGET_MS,
+  CREATE_RUN_RETRY_FLOOR_MS,
+  RECONCILE_RETRY_DELAY_MS,
+  RECONCILE_TIMEOUT_MS,
+} from './run/constants.js'
+import { uiError, warnDefault } from './run/errors.js'
+import { delay, newIdempotencyKey, withoutResponse } from './run/helpers.js'
+import { outcomeOf, parseExpiry } from './run/terminal.js'
 
-/** 竞态重试的退避间隔：只重试一次，200–400ms 区间取值，不做轮询。 */
-const RECONCILE_RETRY_DELAY_MS = 300
-
-/** 确认倒计时的刷新间隔：界面显示到秒，1s 足够；不引入定时库。 */
-const CONFIRMATION_TICK_MS = 1000
-
-/** 提交一次 run 的总预算：首发 + 至多一次重试合计，重试用剩下的量。 */
-const CREATE_RUN_BUDGET_MS = 20_000
-
-/**
- * 重试门槛：剩余预算低于此值就不再发第二次。
- *
- * 一个注定超时的重试不会让它更可能成功，只会多留一条失败记录、多占一次连接。
- */
-const CREATE_RUN_RETRY_FLOOR_MS = 500
-
-/**
- * 中止后那次「这条提交落地了吗」的探测预算。
- *
- * 它只发一次、必须快速失败：探测是收尾的附加动作，不许把 stop() 变成一次等待。
- */
-const ABORT_RECOVERY_BUDGET_MS = 5_000
-
-/**
- * 一次提交一个键，本轮的至多一次重试复用同一个。
- *
- * 跨轮复用另有规则（见 `replayableSubmission`）：只有「上一轮没拿到响应」且「文本完全相同」才复用。
- *
- * `crypto.randomUUID` 只在安全上下文（https / localhost）里存在；非安全上下文退化成
- * 时间戳 + 随机串，仍满足「同一轮内唯一、跨轮不同」的用途——服务端只拿它做去重，不验强度。
- */
-function newIdempotencyKey(): string {
-  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') return crypto.randomUUID()
-  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`
-}
-
-/**
- * 只有「没拿到任何 HTTP 响应」才值得重试。
- *
- * 请求可能已经到达服务端（写进去了、响应丢了），用同一个提交键重放由服务端去重；
- * 有 HTTP 状态码的错误（4xx/5xx）说明服务端已经表态，重试只会把同一个拒绝再演一遍。
- */
-function withoutResponse(caught: unknown): boolean {
-  return caught instanceof LodestarError && caught.code === 'NETWORK_ERROR'
-}
-
-function delay(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms))
-}
+export { terminalStatusOf } from './run/terminal.js'
 
 /** 库里的终态到 UI 终态的映射；用 `Record<TerminalStatus, …>` 让新终态在编译期报缺。 */
 const UI_TERMINAL_OF: Record<TerminalStatus, LodestarTerminalStatus> = {
@@ -92,26 +52,6 @@ const UI_TERMINAL_OF: Record<TerminalStatus, LodestarTerminalStatus> = {
   Failed: 'failed',
   Cancelled: 'cancelled',
   Expired: 'expired',
-}
-
-function uiError(error: unknown): LodestarUiError {
-  if (error instanceof LodestarError) return { code: error.code, message: error.message }
-  return { message: error instanceof Error ? error.message : String(error) }
-}
-
-function warnDefault(message: string): void {
-  // eslint-disable-next-line no-console -- 缺省观测通道；调用方可用 onDivergence 覆盖
-  console.warn(`[lodestar-vue] ${message}`)
-}
-
-/** 服务端可能记录下来的四种结论；409 的 body 里带的 `decision` 只会是其中之一。 */
-const CONFIRMATION_OUTCOMES: readonly ConfirmationOutcome[] = ['confirm', 'comment', 'cancel', 'expired']
-
-/** 从 409 的 body 里取服务端既有结论；拿不到就返回 `undefined`（服务端个别竞态确实不给）。 */
-function outcomeOf(details: unknown): ConfirmationOutcome | undefined {
-  if (typeof details !== 'object' || details === null) return undefined
-  const decision = (details as { decision?: unknown }).decision
-  return typeof decision === 'string' && (CONFIRMATION_OUTCOMES as readonly string[]).includes(decision) ? (decision as ConfirmationOutcome) : undefined
 }
 
 export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOptions = {}) {
@@ -386,13 +326,6 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
     if (confirmationTimer === undefined) return
     clearInterval(confirmationTimer)
     confirmationTimer = undefined
-  }
-
-  /** 解析 `expiresAt`；缺失或非法返回 `null`——不抛错，界面自行决定不显示倒计时。 */
-  function parseExpiry(expiresAt: unknown): number | null {
-    if (typeof expiresAt !== 'string') return null
-    const at = Date.parse(expiresAt)
-    return Number.isFinite(at) ? at : null
   }
 
   /** 重算剩余毫秒；到 0 停表但**不动任何状态**：收弹窗是服务端 `confirmation.expired` 的事。 */
@@ -785,15 +718,4 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
     reject,
     cancel,
   }
-}
-
-/**
- * 仅用于渲染：取终态的展示值，不区分权威性。
- *
- * 硬性禁止用它判断「是否已确认」——它把权威与未权威压成同一个字符串，正是那个信息的销毁点。
- * 任何据此行动的判断（关面板、上报成功、通知用户、写业务状态）都必须先窄化 `terminal.authoritative`。
- */
-export function terminalStatusOf(terminal: LodestarTerminal | undefined): LodestarTerminalStatus | undefined {
-  if (terminal === undefined) return undefined
-  return terminal.authoritative ? terminal.status : terminal.provisionalStatus
 }
