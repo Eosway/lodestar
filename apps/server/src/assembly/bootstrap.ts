@@ -5,8 +5,8 @@ import { loadCapset as loadCapsetFromDisk } from '@eosway/lodestar-runtime/node'
 import type { FastifyInstance } from 'fastify'
 
 import { DatabaseLockedError } from '../db-lock.js'
-import { databaseLocation, EnvError, type EnvSource } from '../env.js'
-import { createLogger, DEFAULT_LOG_LEVEL, parseLogLevel, type ServerLogger } from '../logging.js'
+import { databaseLocation, DEFAULT_LOG_LEVEL, EnvError, exitProcess, LOG_LEVEL, readEnum, type EnvSource } from '../env/index.js'
+import { createLogger, type ServerLogger } from '../logging.js'
 import type { ReconcileScheduler } from '../reconcile-loop.js'
 import { loadSchemas } from '../schemas.js'
 import { scopeLog } from '../scope-policy.js'
@@ -40,12 +40,12 @@ export interface Bootstrapped {
  * 启动边界：读配置 → 建库 → 装载 capset → `compose` → listen → 信号。
  *
  * 配置错误以 `EnvError` 抛出（此时还没建库）；装载错误打完成本盘点后原样抛出。
- * 退出码与最终文案由 `main.ts` 决定，本函数不调用 `process.exit`。
+ * 退出码与最终文案由 `main.ts` 决定，本函数只抛错、不退出进程（退出的唯一落点是 `env/exit.ts`）。
  */
 export async function bootstrap(env: EnvSource, deps: BootstrapDeps = {}): Promise<Bootstrapped> {
   // 日志级别先按「尽力解析」拿到：配置非法的报错要靠这个 logger 打出来，
   // 而严格校验在 `readSettings` 里（那时才允许抛 `EnvError`）。
-  const logger = deps.logger ?? createLogger({ level: parseLogLevel(env.LOG_LEVEL) ?? DEFAULT_LOG_LEVEL })
+  const logger = deps.logger ?? createLogger({ level: readEnum(env, LOG_LEVEL) ?? DEFAULT_LOG_LEVEL })
   const parsed = readSettings(env)
   const { settings } = parsed
 
@@ -194,6 +194,6 @@ export function reportStartupFailure(error: unknown, deps: StartupFailureDeps = 
   else if (error instanceof DatabaseLockedError) logger.error({ lockPath: error.lockPath, pid: error.pid, holder: error.holder }, error.message)
   else logger.error({ err: error }, '启动失败')
 
-  const exit: (code: number) => never = deps.exit ?? ((code: number) => process.exit(code))
+  const exit: (code: number) => never = deps.exit ?? exitProcess
   exit(1)
 }

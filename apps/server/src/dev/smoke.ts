@@ -1,6 +1,6 @@
 import { normalizeContext, type Context } from '@earendil-works/pi-ai'
 
-import { optionalPositiveInteger, required } from '../env.js'
+import { optionalPositiveInteger, required } from '../env/index.js'
 import { createModelService } from '../model.js'
 import { readCost } from './smoke-cost.js'
 

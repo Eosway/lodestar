@@ -5,17 +5,19 @@ import { confirmationSecretState, CONFIRMATION_SECRET_MAX_BYTES, normalizeConfir
 import {
   DEFAULT_DATABASE_PATH,
   EnvError,
+  LOG_LEVEL,
   readBoundedInteger,
   readNonBlank,
   readOptionalBoundedInteger,
   readRequired,
-  readWriteTools,
+  requireEnum,
+  SCOPE_POLICY,
+  WRITE_TOOLS,
   type EnvSource,
   type WriteToolsMode,
-} from '../env.js'
-import { logLevelErrorMessage, parseLogLevel } from '../logging.js'
+} from '../env/index.js'
 import type { ModelConfig } from '../model.js'
-import { parseScopePolicy, type ScopePolicy } from '../scope-policy.js'
+import type { ScopePolicy } from '../scope-policy.js'
 
 export type IdentityMode = 'header' | 'dev'
 
@@ -147,15 +149,9 @@ export function readSettings(env: EnvSource): ParsedSettings {
   const backendBaseUrl = required.BACKEND_BASE_URL
   const capsetDir = required.CAPSET_DIR
 
-  const scopePolicy = parseScopePolicy(env.LODESTAR_SCOPE_POLICY)
-  if (scopePolicy === undefined) {
-    throw new EnvError('LODESTAR_SCOPE_POLICY 只能是 require 或 off', {
-      variable: 'LODESTAR_SCOPE_POLICY',
-      policy: env.LODESTAR_SCOPE_POLICY,
-    })
-  }
+  const scopePolicy = requireEnum(env, SCOPE_POLICY)
 
-  const writeToolsMode = readWriteTools(env)
+  const writeToolsMode = requireEnum(env, WRITE_TOOLS)
 
   const identityMode = env.IDENTITY_MODE ?? 'header'
   if (identityMode !== 'header' && identityMode !== 'dev') {
@@ -199,10 +195,7 @@ export function readSettings(env: EnvSource): ParsedSettings {
   // （只在 stderr 留一条 `TimeoutOverflowWarning`），那是「误用被兜住」，宁可解析期拒绝。
   const reconcileIntervalMs = readBoundedInteger(env, 'LODESTAR_RECONCILE_INTERVAL_MS', 0, { min: 0, max: MAX_TIMER_DELAY_MS }, warnings)
 
-  const logLevel = parseLogLevel(env.LOG_LEVEL)
-  if (logLevel === undefined) {
-    throw new EnvError(logLevelErrorMessage(env.LOG_LEVEL), { variable: 'LOG_LEVEL', value: env.LOG_LEVEL })
-  }
+  const logLevel = requireEnum(env, LOG_LEVEL)
 
   // 空串（引用未定义变量就是空串）与纯空白等同「未配置」：空密钥等于公开密钥，模型可以自己铸牌。
   const confirmationSecret = normalizeConfirmationSecret(env.LODESTAR_CONFIRMATION_SECRET)

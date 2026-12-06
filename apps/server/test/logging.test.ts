@@ -2,10 +2,11 @@ import { Writable } from 'node:stream'
 
 import { describe, expect, it } from 'vitest'
 
+import { DEFAULT_LOG_LEVEL } from '../src/env/index.js'
+
 import {
   BRACKET_LOG_KEYS,
   createLogger,
-  DEFAULT_LOG_LEVEL,
   EXACT_LOG_KEYS,
   keyCaseForms,
   REDACT_CENSOR,

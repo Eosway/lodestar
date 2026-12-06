@@ -1,7 +1,8 @@
 import type { DataScopeEndpoint, DataScopeReport, UncoveredBinding } from '@eosway/lodestar-runtime'
 import { describe, expect, it } from 'vitest'
 
-import { parseScopePolicy, scopeLog } from '../src/scope-policy.js'
+import { readEnum, SCOPE_POLICY } from '../src/env/index.js'
+import { scopeLog } from '../src/scope-policy.js'
 
 function endpoint(name: string, dataScope?: 'actor' | 'global', member?: string): DataScopeEndpoint {
   return { name, method: 'GET', path: `/api/${name}`, ...(member === undefined ? {} : { member }), ...(dataScope === undefined ? {} : { dataScope }) }
@@ -20,24 +21,26 @@ function report(endpoints: readonly DataScopeEndpoint[], unsourced: readonly Unc
   }
 }
 
-describe('parseScopePolicy', () => {
+describe('reading LODESTAR_SCOPE_POLICY', () => {
+  const read = (raw: string | undefined) => readEnum({ LODESTAR_SCOPE_POLICY: raw }, SCOPE_POLICY)
+
   it('an unset value and an empty string both mean require', () => {
-    expect(parseScopePolicy(undefined)).toBe('require')
-    expect(parseScopePolicy('')).toBe('require')
-    expect(parseScopePolicy('   ')).toBe('require')
+    expect(read(undefined)).toBe('require')
+    expect(read('')).toBe('require')
+    expect(read('   ')).toBe('require')
   })
 
   it('only require and off are accepted, ignoring case and whitespace', () => {
-    expect(parseScopePolicy('require')).toBe('require')
-    expect(parseScopePolicy(' REQUIRE ')).toBe('require')
-    expect(parseScopePolicy('off')).toBe('off')
+    expect(read('require')).toBe('require')
+    expect(read(' REQUIRE ')).toBe('require')
+    expect(read('off')).toBe('off')
   })
 
   it('an illegal value returns undefined for the caller to exit on', () => {
     // 旧的 enforce/ignore 不再合法：一个抛错的策略不可能真跑过。
-    expect(parseScopePolicy('enforce')).toBeUndefined()
-    expect(parseScopePolicy('ignore')).toBeUndefined()
-    expect(parseScopePolicy('true')).toBeUndefined()
+    expect(read('enforce')).toBeUndefined()
+    expect(read('ignore')).toBeUndefined()
+    expect(read('true')).toBeUndefined()
   })
 })
 

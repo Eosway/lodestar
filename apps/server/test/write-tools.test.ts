@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { ToolRegistry, type CompiledCapset } from '@eosway/lodestar-runtime'
 import type { Binding, ToolManifest } from '@eosway/lodestar-capset'
 
-import { parseWriteTools, writeToolsMode } from '../src/env.js'
+import { readEnum, WRITE_TOOLS, writeToolsMode } from '../src/env/index.js'
 import { createHttpServer } from '../src/http/index.js'
 import { createHeaderIdentityResolver } from '../src/identity.js'
 import { RunHub } from '../src/run/index.js'
@@ -33,19 +33,21 @@ function registryWithBoth(): ToolRegistry {
     .register(tool('device.remove', 'device.command'))
 }
 
-describe('parsing LODESTAR_WRITE_TOOLS', () => {
+describe('reading LODESTAR_WRITE_TOOLS', () => {
+  const read = (raw: string | undefined) => readEnum({ LODESTAR_WRITE_TOOLS: raw }, WRITE_TOOLS)
+
   it('unset or empty means off, since decision 18 makes write tools off by default', () => {
-    expect(parseWriteTools(undefined)).toBe('off')
-    expect(parseWriteTools('')).toBe('off')
-    expect(parseWriteTools('   ')).toBe('off')
+    expect(read(undefined)).toBe('off')
+    expect(read('')).toBe('off')
+    expect(read('   ')).toBe('off')
   })
 
   it('values are case- and whitespace-insensitive and anything else is illegal', () => {
-    expect(parseWriteTools('on')).toBe('on')
-    expect(parseWriteTools(' ON ')).toBe('on')
-    expect(parseWriteTools('off')).toBe('off')
-    expect(parseWriteTools('yes')).toBeUndefined()
-    expect(parseWriteTools('true')).toBeUndefined()
+    expect(read('on')).toBe('on')
+    expect(read(' ON ')).toBe('on')
+    expect(read('off')).toBe('off')
+    expect(read('yes')).toBeUndefined()
+    expect(read('true')).toBeUndefined()
   })
 
   it('an illegal value fails at startup and the error names the allowed values', () => {

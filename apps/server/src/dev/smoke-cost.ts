@@ -1,4 +1,4 @@
-import type { EnvSource } from '../env.js'
+import type { EnvSource } from '../env/index.js'
 
 /**
  * 与 pi 的 `ModelCost` 结构相同（四项每百万 token 单价）。

@@ -18,7 +18,7 @@ import {
   type ServerLogger,
   type ServerSettings,
 } from '../src/assembly/index.js'
-import { databaseBanner, databaseLocation, EnvError, type EnvSource } from '../src/env.js'
+import { databaseBanner, databaseLocation, EnvError, type EnvSource } from '../src/env/index.js'
 import { IdentityError } from '../src/identity.js'
 import type { ReconcileScheduler } from '../src/reconcile-loop.js'
 import { MemoryRunStore, type SqliteRunStore } from '../src/store/index.js'

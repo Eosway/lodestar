@@ -90,6 +90,30 @@ export interface UncoveredBinding {
 }
 
 /**
+ * 「方法 路径」的唯一模板：覆盖判定的键与给人看的标签都用它。
+ *
+ * 两种用法必须共用一个模板：键要逐字比，标签要能对上键名——分成两处写，
+ * 改了其中一个空格就会出现「日志说 `GET  /api/x`、报错说 `GET /api/x`」这类对不上的输出。
+ * 不导出到包根：它是内部拼装细节，对外只有 `endpointLabel` 与 `bindingLabel`。
+ */
+export function endpointKey(method: string, path: string): string {
+  return `${method} ${path}`
+}
+
+/**
+ * 未声明绑定标签的**唯一**写法：装载错误文案（`unsourcedIssue`）与启动日志（server 的 `scopeLog`）共用它。
+ *
+ * 与 `endpointLabel` 同一类问题：两处各写一遍时，同一条缺陷在报错里与日志里会长得不一样，
+ * 而看报错的人和看日志的人往往不是同一个人。成员目录同样要带上，理由见 `endpointLabel`；
+ * 工具列表用 `、` 连接并逐项带成员前缀，因为一个路径可能被多个成员里的同名工具引用。
+ */
+export function bindingLabel(binding: UncoveredBinding): string {
+  const prefix = binding.member === undefined ? '' : `${binding.member}:`
+  const tools = binding.tools.map((tool) => `${prefix}${tool}`).join('、')
+  return `${tools} → ${endpointKey(binding.method, binding.path)}`
+}
+
+/**
  * 装载期的数据范围盘点，两种策略共用。
  *
  * `require` 用 `undeclared` 与 `unsourced` 决定拦不拦；启动日志用 `global` 把

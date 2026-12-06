@@ -1,7 +1,7 @@
 import { ToolRegistry, type CompiledCapset, type RegisteredTool } from '@eosway/lodestar-runtime'
 import { isWriteKind, type ToolKind } from '@eosway/lodestar-spec'
 
-import type { WriteToolsMode } from './env.js'
+import type { WriteToolsMode } from './env/index.js'
 import type { CapabilitiesView } from './capabilities.js'
 
 /** 被开关扣下的工具。`reason` 与资产声明缺失（`capabilities.diagnostics`）刻意分开，两者不能混。 */

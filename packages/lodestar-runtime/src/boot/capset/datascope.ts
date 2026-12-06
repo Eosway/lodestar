@@ -4,6 +4,8 @@ import { isWriteKind } from '@eosway/lodestar-spec'
 import { placeholdersOf } from '../../path-template.js'
 import {
   CapsetLoadError,
+  bindingLabel,
+  endpointKey,
   endpointLabel,
   type CapsetIssue,
   type DataScopeEndpoint,
@@ -24,9 +26,9 @@ function endpointOf(name: string, source: CapsetSource, member: string | undefin
   }
 }
 
-/** 覆盖判定的键：方法与路径一起比，占位路径逐字比。 */
+/** 覆盖判定的键：方法与路径一起比，占位路径逐字比。模板与 `bindingLabel` 共用 `endpointKey`。 */
 function scopeKey(method: string, path: string): string {
-  return `${method} ${path}`
+  return endpointKey(method, path)
 }
 
 /** 整段就是一个占位（`{id}`），而不只是含占位。 */
@@ -196,12 +198,6 @@ export function mergeDataScopes(members: readonly MemberCompileInput[]): DataSco
   const endpoints = members.flatMap((input) => input.compiled.dataScopes.endpoints.map((endpoint) => ({ ...endpoint, member: input.dir })))
   const unsourced = members.flatMap((input) => input.compiled.dataScopes.unsourced.map((binding) => ({ ...binding, member: input.dir })))
   return reportOf(endpoints, unsourced)
-}
-
-function bindingLabel(binding: UncoveredBinding): string {
-  const prefix = binding.member === undefined ? '' : `${binding.member}:`
-  const tools = binding.tools.map((tool) => `${prefix}${tool}`).join('、')
-  return `${tools} → ${scopeKey(binding.method, binding.path)}`
 }
 
 function unsourcedIssue(binding: UncoveredBinding): CapsetIssue {

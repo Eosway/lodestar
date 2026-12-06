@@ -1,17 +1,11 @@
-import { endpointLabel, type DataScopePolicy, type DataScopeReport, type UncoveredBinding } from '@eosway/lodestar-runtime'
+import { bindingLabel, endpointLabel, type DataScopeReport } from '@eosway/lodestar-runtime'
 
 /**
- * 数据范围表决策略的定义在 runtime（`boot/capset/contracts.ts` 的 `DataScopePolicy`）：
- * 这里只按本模块的读法换个名字转出去，不复制字面量——策略集合变化必须一次改到两处。
+ * 解析环境变量的那条规则在 `env/enum.ts` 的 `SCOPE_POLICY` 里（与日志级别、写侧开关共用同一个
+ * 解析器）：这里只剩「拿到报表之后怎么打日志」。策略集合变化必须一次改到 runtime 的
+ * `DataScopePolicy` 与 `SCOPE_POLICY.allowed` 两处。
  */
 export type { DataScopePolicy as ScopePolicy } from '@eosway/lodestar-runtime'
-
-/** 解析环境变量：未设置或空串即 `require`；非法取值返回 `undefined`，由调用方决定退出。 */
-export function parseScopePolicy(raw: string | undefined): DataScopePolicy | undefined {
-  const value = raw?.trim().toLowerCase() ?? ''
-  if (value === '') return 'require'
-  return value === 'require' || value === 'off' ? value : undefined
-}
 
 export interface ScopeLog {
   readonly level: 'warn' | 'info'
@@ -26,12 +20,6 @@ export interface ScopeLog {
     readonly global: readonly string[]
   }
   readonly message: string
-}
-
-function bindingLabel(binding: UncoveredBinding): string {
-  const prefix = binding.member === undefined ? '' : `${binding.member}:`
-  const tools = binding.tools.map((tool) => `${prefix}${tool}`).join('、')
-  return `${tools} → ${binding.method} ${binding.path}`
 }
 
 /**

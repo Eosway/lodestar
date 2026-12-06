@@ -4,7 +4,7 @@ import type { AddressInfo } from 'node:net'
 
 import { MemoryAuditSink, ToolRegistry, createAgent, createFetchTransport, type RuntimeContext } from '@eosway/lodestar-runtime'
 
-import { optionalPositiveInteger, required } from '../env.js'
+import { optionalPositiveInteger, required } from '../env/index.js'
 import { createModelService } from '../model.js'
 import { demoTool } from './demo-tool.js'
 

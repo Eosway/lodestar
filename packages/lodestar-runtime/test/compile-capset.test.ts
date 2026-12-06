@@ -338,6 +338,8 @@ describe('compileCapset', () => {
       // 只点名第一个工具会让人以为第二个工具已经声明过了。
       expect(pathIssues[0].message).toContain('alarm.query、alarm.list')
       expect(failure.dataScopes?.unsourced).toEqual([{ tools: ['alarm.query', 'alarm.list'], method: 'GET', path: '/api/alert/data/list' }])
+      // 与 server 启动日志同一个 `bindingLabel`：两边打印必须逐字相同，否则同一条缺陷会有两个名字。
+      expect(failure.reason).toContain('绑定 alarm.query、alarm.list → GET /api/alert/data/list')
     })
 
     it('declaring GET does not cover POST on the same path: a write endpoint cannot ride on a read endpoint', () => {

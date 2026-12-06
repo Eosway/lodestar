@@ -15,7 +15,7 @@ export type LoadedCapset = Awaited<ReturnType<typeof loadCapsetFromDisk>>
 
 import { createAgentRunner, renderSummary, type AgentRunnerOptions } from '../agent-runner.js'
 import type { CapabilitiesView } from '../capabilities.js'
-import type { WriteToolsMode } from '../env.js'
+import type { WriteToolsMode } from '../env/index.js'
 import { createHttpServer } from '../http/index.js'
 import { createDevIdentityResolver, createHeaderIdentityResolver, type IdentityResolver, type RequestIdentity } from '../identity.js'
 import type { ServerLogger } from '../logging.js'

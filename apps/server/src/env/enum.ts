@@ -1,0 +1,79 @@
+import type { DataScopePolicy } from '@eosway/lodestar-runtime'
+
+import { EnvError } from './errors.js'
+import type { EnvSource } from './readers.js'
+
+/**
+ * 一个枚举型环境变量的全部事实：变量名、允许值、缺省值、非法值时给人看的话。
+ *
+ * 三件事必须同时在场，否则「允许值」与「报错里列的允许值」会各自漂移——
+ * 那正是收口前的样子：三个解析器各写一遍 `includes`，三句文案各写一遍允许值。
+ */
+export interface EnumSetting<T extends string> {
+  readonly variable: string
+  readonly allowed: readonly T[]
+  /** 未设置或空白时的取值。空白与缺省同义（枚举没有「写了但空着」这种第三种意图）。 */
+  readonly fallback: T
+  /** 非法取值的文案：逐字保留，运维照着这句话改配置。 */
+  readonly describe: (raw: string | undefined) => string
+}
+
+/** 写侧开关的取值：`decision-log/18` 的基线是「写侧关闭」，所以默认 `off`。 */
+export type WriteToolsMode = 'off' | 'on'
+
+/** `LODESTAR_WRITE_TOOLS` 允许的取值，写进报错里让人照着改。 */
+export const WRITE_TOOLS_VALUES: readonly WriteToolsMode[] = ['off', 'on']
+
+/** pino 认可的级别名。写错一个字母在旧实现里会在模块作用域抛整段堆栈，运维看不出是配置错。 */
+export const LOG_LEVELS = ['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent'] as const
+
+export type LogLevel = (typeof LOG_LEVELS)[number]
+
+/** 未设置 `LOG_LEVEL` 时的取值。改它等于改默认日志量，不要把告警降级成日志。 */
+export const DEFAULT_LOG_LEVEL: LogLevel = 'info'
+
+/** 数据范围策略：`require` 缺声明即装载失败；`off` 只统计。 */
+export const SCOPE_POLICY: EnumSetting<DataScopePolicy> = {
+  variable: 'LODESTAR_SCOPE_POLICY',
+  allowed: ['require', 'off'],
+  fallback: 'require',
+  describe: () => 'LODESTAR_SCOPE_POLICY 只能是 require 或 off',
+}
+
+/** 写侧开关的解析事实。默认必须是 `off`——写类工具背后是「后端没有设备级授权」这种事实。 */
+export const WRITE_TOOLS: EnumSetting<WriteToolsMode> = {
+  variable: 'LODESTAR_WRITE_TOOLS',
+  allowed: WRITE_TOOLS_VALUES,
+  fallback: 'off',
+  describe: (raw) => `环境变量 LODESTAR_WRITE_TOOLS 只能是 ${WRITE_TOOLS_VALUES.join(' 或 ')}：${String(raw)}`,
+}
+
+/** 日志级别的解析事实。大小写与空白不敏感，与两个同族变量保持同一种读法。 */
+export const LOG_LEVEL: EnumSetting<LogLevel> = {
+  variable: 'LOG_LEVEL',
+  allowed: LOG_LEVELS,
+  fallback: DEFAULT_LOG_LEVEL,
+  describe: (raw) => `环境变量 LOG_LEVEL 只能是 ${LOG_LEVELS.join(' / ')}：${String(raw)}`,
+}
+
+/**
+ * 三个枚举共用的**唯一**解析器：大小写与空白不敏感；未设置或空白 → `fallback`；非法 → `undefined`。
+ *
+ * 返回 `undefined` 而不是抛错，是因为同一个变量在两个时机被读：启动最早的 logger 要「尽力」
+ * （非法也不能把进程炸在模块作用域），而 `readSettings` 要「严格」（非法即 `EnvError`）。
+ * 两者对非法值的处理不同，判定只该有一份——那就是这里。
+ */
+export function readEnum<T extends string>(env: EnvSource, setting: EnumSetting<T>): T | undefined {
+  const value = env[setting.variable]?.trim().toLowerCase() ?? ''
+  if (value === '') return setting.fallback
+  return (setting.allowed as readonly string[]).includes(value) ? (value as T) : undefined
+}
+
+/** 严格版：非法即抛 `EnvError`（启动期校验用；脚本边界的退出版在 `script.ts`）。 */
+export function requireEnum<T extends string>(env: EnvSource, setting: EnumSetting<T>, fields?: Record<string, unknown>): T {
+  const value = readEnum(env, setting)
+  if (value === undefined) {
+    throw new EnvError(setting.describe(env[setting.variable]), { variable: setting.variable, ...fields })
+  }
+  return value
+}

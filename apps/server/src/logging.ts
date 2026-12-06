@@ -3,6 +3,8 @@ import type { Writable } from 'node:stream'
 import type { FastifyBaseLogger } from 'fastify'
 import { pino } from 'pino'
 
+import { DEFAULT_LOG_LEVEL } from './env/index.js'
+
 /**
  * 领域需要的日志能力只依赖 `error(context, message)` / `warn(context, message)` 形状
  * （pino 的 logger 直接满足），便于单测注入。
@@ -20,29 +22,6 @@ export type ServerLogger = FastifyBaseLogger & RunHubLogger
 
 /** 打码后的占位符。与 `redact()`（审计载荷）用 `***` 不同：日志里要能一眼看出是「配置打码」。 */
 export const REDACT_CENSOR = '[redacted]'
-
-/** 未设置 `LOG_LEVEL` 时的取值。改它等于改默认日志量，不要把告警降级成日志。 */
-export const DEFAULT_LOG_LEVEL = 'info'
-
-/** pino 认可的级别名。写错一个字母在旧实现里会在模块作用域抛整段堆栈，运维看不出是配置错。 */
-export const LOG_LEVELS = ['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent'] as const
-
-/**
- * 解析 `LOG_LEVEL`：未设置/空白 → 默认；合法值 → 原值（小写）；其余 → `undefined` 由调用方报错。
- *
- * 单独抽出来是因为它在两个时机被用：启动最早的 logger 需要「尽力」的级别（不能抛），
- * 而 `readSettings` 要「严格」校验（非法即 `EnvError`）。
- */
-export function parseLogLevel(raw: string | undefined): string | undefined {
-  const value = raw?.trim().toLowerCase() ?? ''
-  if (value === '') return DEFAULT_LOG_LEVEL
-  return (LOG_LEVELS as readonly string[]).includes(value) ? value : undefined
-}
-
-/** 非法级别的报错文案：带上允许值，运维不用翻文档。 */
-export function logLevelErrorMessage(raw: string | undefined): string {
-  return `环境变量 LOG_LEVEL 只能是 ${LOG_LEVELS.join(' / ')}：${String(raw)}`
-}
 
 /** 会携带凭据的键名。按名等值匹配，不做子串猜测（`designId` 这类不该被误伤）。 */
 export const SENSITIVE_LOG_KEYS = ['authorization', 'token', 'accessToken', 'password', 'secret', 'cookie', 'apiKey'] as const
