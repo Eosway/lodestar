@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.1.0 (2026-12-06)
+
+> The first stable release. 0.1.0 is the baseline we commit to; the entries below aggregate the whole project history, and the per-release notes for 0.1.0-rc.1 through rc.4 follow.
+
+### Features
+
+- answer an in-session confirmation from the client side ([69df265](https://github.com/eosway/lodestar/commit/69df265ee60e065f6df81db17c9906d12edb2c38))
+- publish a contract entry so one package is enough ([df5fdb7](https://github.com/eosway/lodestar/commit/df5fdb722f5f31ed59f56428aa20554145564ce7))
+- add protocol client for runs and SSE ([98a7b33](https://github.com/eosway/lodestar/commit/98a7b3364713c8c473613f46aea0d55510e059d0))
+- carry archive state and route-level error codes ([57c773f](https://github.com/eosway/lodestar/commit/57c773f2fce48753950931b0ea32fb4cc1d4e673))
+- gate and validate package publishing ([58054ad](https://github.com/eosway/lodestar/commit/58054ad9cc0321129813231bdd7a179a879dd917))
+- let stop reach a run the client can no longer name ([86a807c](https://github.com/eosway/lodestar/commit/86a807cf9c092fc071823725992c5b1c7443eb16))
+- cancel and time-bound a run ([23797b1](https://github.com/eosway/lodestar/commit/23797b13a16721b21b5b774e88fb685bc0dcdb64))
+- make POST /runs idempotent on Idempotency-Key ([98c1331](https://github.com/eosway/lodestar/commit/98c133115f97e9f90ae893322ebe086c60160d55))
+- paginate events and query invocations ([5fe9d8b](https://github.com/eosway/lodestar/commit/5fe9d8b920c6192674fd66c684bbc812541eb449))
+- record task, step and capset provenance ([4b717d3](https://github.com/eosway/lodestar/commit/4b717d3cd795235aaeb4dbcda08711574e4dd74a))
+- keep log granularity and record redacted payloads ([e4c7d1b](https://github.com/eosway/lodestar/commit/e4c7d1bed1f8d00430fc0f0fc228fbb3d9cca2f7))
+
+### Bug Fixes
+
+- harden SSE lifecycle and error mapping ([f9a437b](https://github.com/eosway/lodestar/commit/f9a437b0f7009eb6cb34d0967552410f1e89a2c2))
+- keep the audit row when a summary cannot be computed ([5cc6393](https://github.com/eosway/lodestar/commit/5cc63933094988a02e1de162a563225dc41bbbba))
+- serve run history from the live buffer and page invocations atomically ([720342f](https://github.com/eosway/lodestar/commit/720342f966b6cbd0acdbe272e75077edb1fba09e))
+- report aborted runs truthfully and detail tool failures ([f3d6f7b](https://github.com/eosway/lodestar/commit/f3d6f7b16fc7888f4c1a2a09c81c1a337ef29a54))
+- report what reconcile and prune actually left behind ([881b6bf](https://github.com/eosway/lodestar/commit/881b6bf568f866ab2c8314b4aa2f5ac18e5f76e1))
+- let stop reach a run that is still being created ([96d1521](https://github.com/eosway/lodestar/commit/96d1521c6dde7f8e32330ca28aacf738b79737e3))
+
+### Documentation
+
+- remove README artifact ([84f14ed](https://github.com/eosway/lodestar/commit/84f14ed60e073879b0745c9fd8d0611a6f0139e8))
+
 ## [0.1.0-rc.4](https://github.com/eosway/lodestar/compare/lodestar-client@0.1.0-rc.3...lodestar-client@0.1.0-rc.4) (2026-12-05)
 
 ### Features
@@ -28,15 +59,7 @@
 - report what reconcile and prune actually left behind ([881b6bf](https://github.com/eosway/lodestar/commit/881b6bf568f866ab2c8314b4aa2f5ac18e5f76e1))
 - serve run history from the live buffer and page invocations atomically ([720342f](https://github.com/eosway/lodestar/commit/720342f966b6cbd0acdbe272e75077edb1fba09e))
 
-### Tests
-
-- gate the test trees and harden the harness ([2c9818a](https://github.com/eosway/lodestar/commit/2c9818a8060b10eb7247b540d2de9e7428b713b6))
-
 ## [0.1.0-rc.2](https://github.com/eosway/lodestar/compare/lodestar-client@0.1.0-rc.1...lodestar-client@0.1.0-rc.2) (2026-12-01)
-
-### Tests
-
-- resolve workspace packages from source ([5ca2602](https://github.com/eosway/lodestar/commit/5ca26028b5c6df77a9361aad6e0a150dc753b23a))
 
 ## 0.1.0-rc.1 (2026-12-01)
 
@@ -54,8 +77,3 @@
 ### Documentation
 
 - remove README artifact ([84f14ed](https://github.com/eosway/lodestar/commit/84f14ed60e073879b0745c9fd8d0611a6f0139e8))
-
-### Miscellaneous Chores
-
-- add workspace package skeleton and docs ([f91069e](https://github.com/eosway/lodestar/commit/f91069eedb559feeafd423588d14d8a5d634c5a6))
-- publish English descriptions ([1f9bc3c](https://github.com/eosway/lodestar/commit/1f9bc3c28d892258dda54a1bbcebe8955767c225))

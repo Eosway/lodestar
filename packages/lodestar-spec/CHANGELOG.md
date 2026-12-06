@@ -1,5 +1,47 @@
 # Changelog
 
+## 0.1.0 (2026-12-06)
+
+> The first stable release. 0.1.0 is the baseline we commit to; the entries below aggregate the whole project history, and the per-release notes for 0.1.0-rc.1 through rc.4 follow.
+
+### ⚠ BREAKING CHANGES
+
+- **a capset whose read tools declare audit: {} no longer loads.
+  Existing assets must state logInput explicitly, including when it is false. No
+  migration, direct replacement.**
+
+### Features
+
+- load and validate capsets from disk ([6cb8933](https://github.com/eosway/lodestar/commit/6cb8933f960b021afdb41d9eabc869214ebfe440))
+- gate and validate package publishing ([58054ad](https://github.com/eosway/lodestar/commit/58054ad9cc0321129813231bdd7a179a879dd917))
+- support path placeholders in binding paths ([e9aa74f](https://github.com/eosway/lodestar/commit/e9aa74f6823a02eacf055b77535ebb6d624e5f85))
+- validate tool output and honour retryable codes ([d3d149e](https://github.com/eosway/lodestar/commit/d3d149e7d0c810a59992cf91afa13797969f6f56))
+- add fetch transport and end-to-end agent smoke ([c977fb5](https://github.com/eosway/lodestar/commit/c977fb5ea934994a9e432b3f0687102ef4543076))
+- cap tool calls per run ([f943a8e](https://github.com/eosway/lodestar/commit/f943a8e4da585d80ebaa99fd532ae98d31ad1c50))
+- pause a run for an in-session confirmation and mint the token ([46663df](https://github.com/eosway/lodestar/commit/46663df637d3d83f744f5800b1a125da0a26d5cc))
+- gate endpoint data scope at load time ([c71a8e2](https://github.com/eosway/lodestar/commit/c71a8e2193638333eb13e57b9afadefb71b049a1))
+- keep log granularity and record redacted payloads ([e4c7d1b](https://github.com/eosway/lodestar/commit/e4c7d1bed1f8d00430fc0f0fc228fbb3d9cca2f7))
+- let the tool gate wait for an in-session confirmation ([8694d59](https://github.com/eosway/lodestar/commit/8694d59797942cdc36de3f65570ace31c9b08108))
+- require an explicit audit decision from read tools ([a943e99](https://github.com/eosway/lodestar/commit/a943e998d89a8858cd75c5d9cdf7cf890c8c6a4c))
+- verify confirmation tokens instead of checking presence ([8fbd5a5](https://github.com/eosway/lodestar/commit/8fbd5a59c9baaa3f99ed1a3bf1427ef7f6445a83))
+- own the identity header codec in one place ([9b76d97](https://github.com/eosway/lodestar/commit/9b76d975339700d516ae29d5a6a72ca84bb593fe))
+- add contracts with tsdown build and vitest tests ([c6e928c](https://github.com/eosway/lodestar/commit/c6e928c721504bd40f496cce61d0d92c587a40bb))
+- add json schemas for tool, binding and capset ([8c940c0](https://github.com/eosway/lodestar/commit/8c940c0d4c0cba8a4c61ca2814222ad3272f5684))
+- split capset manifest into asset and index ([f379268](https://github.com/eosway/lodestar/commit/f379268d428c76926590298069c768f9f2b6b59e))
+
+### Bug Fixes
+
+- fail closed assertions and composition ([ded8f72](https://github.com/eosway/lodestar/commit/ded8f72eaff4417527b5f75cab355bb9af25b8cc))
+- classify upstream 401 as unauthorized ([54d0ff1](https://github.com/eosway/lodestar/commit/54d0ff187ea114a6d90f18bc98ed1146687c6d59))
+- close governance bypasses ([332c723](https://github.com/eosway/lodestar/commit/332c72357fe5fea3627f646df8261233e62725a0))
+- keep the audit row when a summary cannot be computed ([5cc6393](https://github.com/eosway/lodestar/commit/5cc63933094988a02e1de162a563225dc41bbbba))
+- report aborted runs truthfully and detail tool failures ([f3d6f7b](https://github.com/eosway/lodestar/commit/f3d6f7b16fc7888f4c1a2a09c81c1a337ef29a54))
+- report expired confirmations and keep their redacted args ([6cc0267](https://github.com/eosway/lodestar/commit/6cc0267a4a2b15d1ad00a1f0dee215691e91d7bd))
+
+### Documentation
+
+- state that a tool must declare its audit granularity ([bb2c8fd](https://github.com/eosway/lodestar/commit/bb2c8fdfe088919c946d74673a5bf35b68fe0895))
+
 ## [0.1.0-rc.4](https://github.com/eosway/lodestar/compare/lodestar-spec@0.1.0-rc.3...lodestar-spec@0.1.0-rc.4) (2026-12-05)
 
 ### ⚠ BREAKING CHANGES
@@ -37,14 +79,6 @@
 - report expired confirmations and keep their redacted args ([6cc0267](https://github.com/eosway/lodestar/commit/6cc0267a4a2b15d1ad00a1f0dee215691e91d7bd))
 - report aborted runs truthfully and detail tool failures ([f3d6f7b](https://github.com/eosway/lodestar/commit/f3d6f7b16fc7888f4c1a2a09c81c1a337ef29a54))
 
-### Code Refactoring
-
-- drop the unproduced tool.end resultSummary field ([ebf2a2e](https://github.com/eosway/lodestar/commit/ebf2a2edd2f9a1bee56c320164de0c31a59d33db))
-
-### Tests
-
-- gate the test trees and harden the harness ([2c9818a](https://github.com/eosway/lodestar/commit/2c9818a8060b10eb7247b540d2de9e7428b713b6))
-
 ## [0.1.0-rc.2](https://github.com/eosway/lodestar/compare/lodestar-spec@0.1.0-rc.1...lodestar-spec@0.1.0-rc.2) (2026-12-01)
 
 ### Build
@@ -68,12 +102,3 @@
 - fail closed assertions and composition ([ded8f72](https://github.com/eosway/lodestar/commit/ded8f72eaff4417527b5f75cab355bb9af25b8cc))
 - classify upstream 401 as unauthorized ([54d0ff1](https://github.com/eosway/lodestar/commit/54d0ff187ea114a6d90f18bc98ed1146687c6d59))
 - close governance bypasses ([332c723](https://github.com/eosway/lodestar/commit/332c72357fe5fea3627f646df8261233e62725a0))
-
-### Miscellaneous Chores
-
-- initialize monorepo and engineering setup ([06b724c](https://github.com/eosway/lodestar/commit/06b724cbb732ff08a31a0a74a64ac942b5eb478d))
-- publish English descriptions ([1f9bc3c](https://github.com/eosway/lodestar/commit/1f9bc3c28d892258dda54a1bbcebe8955767c225))
-
-### Tests
-
-- move ledger checks into vitest contract project ([7f8a170](https://github.com/eosway/lodestar/commit/7f8a170dab0d984aeb8034766e5d5cf1a9516581))

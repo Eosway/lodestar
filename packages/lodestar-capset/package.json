@@ -1,6 +1,6 @@
 {
   "name": "@eosway/lodestar-capset",
-  "version": "0.1.0-rc.4",
+  "version": "0.1.0",
   "description": "Authoring kit for Lodestar capsets: types and define helpers for tools, bindings and capset manifests.",
   "type": "module",
   "license": "Apache-2.0",
