@@ -85,7 +85,9 @@ jobs:
         run: pnpm run build
 
       # 发布前必须证明「打出来的包自己能用」：仓库内测试全走源码别名，看不见 files/exports/
-      # workspace 协议这类只在安装后才爆的问题。装的是本地 tarball，不依赖 registry 上已有新版本。
+      # workspace 协议这类只在安装后才爆的问题。脚本自己把六个包的版本改写成合成版本
+      # （0.0.0-smoke.<时间戳>）再打包，所以既不依赖 registry 上「没有同名新版本」，也不会被
+      # registry 上同名同版本的旧包顶替。
       - name: Smoke the packed tarballs
         run: pnpm run test:tarball
 
