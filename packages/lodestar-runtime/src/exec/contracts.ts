@@ -98,8 +98,8 @@ export interface ConfirmationGate {
 /**
  * 确认等待的上限（毫秒）：资产没写 `confirmation.ttlSeconds` 时用它。
  *
- * 与服务端 `DEFAULT_CONFIRMATION_TTL_MS`（`apps/server/src/run/confirmations.ts`）保持一致——
- * 改一处就要改两处，否则同一件事会有两个「默认 120 秒」慢慢漂开。
+ * 唯一来源：服务端的确认 TTL 也引用本常量（`apps/server/src/run/confirmations.ts` 直接 import），
+ * 所以「默认 120 秒」全仓只有这一处字面量。
  */
 export const DEFAULT_CONFIRMATION_WAIT_MS = 120_000
 

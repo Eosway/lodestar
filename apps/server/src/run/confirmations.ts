@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 
-import type { ConfirmationReply } from '@eosway/lodestar-runtime'
+import { DEFAULT_CONFIRMATION_WAIT_MS, type ConfirmationReply } from '@eosway/lodestar-runtime'
 
 import type { RunStore } from '../store/index.js'
 import type {
@@ -13,9 +13,6 @@ import type {
   RunState,
 } from './contracts.js'
 import { pauseTimeout, resumeTimeout } from './wallclock.js'
-
-/** 确认等待的缺省时长；调用方给了 `expiresAt` 就按它算。 */
-const DEFAULT_CONFIRMATION_TTL_MS = 120_000
 
 /** 摘要在事件里给人看：工具名 + 前两个参数键名，参数值一律不进来（那是 `args` 的活）。 */
 function defaultSummary(request: ConfirmationRequestView): string {
@@ -46,7 +43,7 @@ export async function beginConfirmation(
   }
 
   const now = Date.now()
-  const ttlMs = Math.max(0, wiring.ttlMs ?? DEFAULT_CONFIRMATION_TTL_MS)
+  const ttlMs = Math.max(0, wiring.ttlMs ?? DEFAULT_CONFIRMATION_WAIT_MS)
   const expiresAt = request.expiresAt ?? new Date(now + ttlMs).toISOString()
   // 令牌的 exp 是分钟口径（与 `verifyConfirmation` 的 `Math.floor(now/60000)` 一致），
   // 至少取 1 分钟：0 会让刚铸出来的牌立刻被判过期。
