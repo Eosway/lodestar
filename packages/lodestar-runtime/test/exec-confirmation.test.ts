@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import type { ConfirmationGate, ConfirmationRequest } from '../src/index.js'
 
-import { awaitConfirmation } from '../src/exec/confirmation.js'
+import { awaitConfirmation } from '../src/exec/confirm-gate.js'
 
 /**
  * 这是 `awaitConfirmation` 的第一批直测。此前它只经 `runTool` 被间接覆盖，

@@ -2,20 +2,13 @@ import { authorize, compose } from '@eosway/lodestar-core'
 import { describeError, ERROR_HTTP_STATUS, isWriteKind, type ErrorCode } from '@eosway/lodestar-spec'
 
 import { hashInput } from '../audit.js'
-import { confirmationArgsDigest, normalizeConfirmationSecret, verifyConfirmation } from '../confirmation.js'
+import { confirmationArgsDigest } from '../confirmation.js'
 import { applyExtract, type MappingContext } from '../mapping.js'
 import { PathParamMissError } from '../path-template.js'
 import type { RegisteredTool } from '../registry.js'
 import type { TransportRequest, TransportResponse } from '../transport.js'
-import { awaitConfirmation } from './confirmation.js'
-import {
-  DEFAULT_CONFIRMATION_WAIT_MS,
-  DEFAULT_STEP_PURPOSE,
-  type ConfirmationReply,
-  type RuntimeContext,
-  type ToolCall,
-  type ToolRunResult,
-} from './contracts.js'
+import { confirmGate } from './confirm-gate.js'
+import { DEFAULT_STEP_PURPOSE, type RuntimeContext, type ToolCall, type ToolRunResult } from './contracts.js'
 import { nextAuditId } from './audit-id.js'
 import { httpErrorCode, transportErrorCode } from './errors.js'
 import { recordFailure } from './record.js'
@@ -84,86 +77,10 @@ export async function runTool(ctx: RuntimeContext, call: ToolCall): Promise<Tool
   if (tool.manifest.confirmation?.required === true) {
     // 铸牌与验签必须用同一个摘要值：算一次、两处共用，各算一次只会在将来某次改动后悄悄分叉。
     const argsDigest = confirmationArgsDigest(call.args)
-    let token = call.confirmationToken
-    if (token === undefined) {
-      // 没有令牌且没有 gate：保持旧行为，立刻失败。已有部署与用例都走这条，不受影响。
-      if (ctx.confirmation === undefined) {
-        return fail(tool, 'CONFIRMATION_REQUIRED', 'CONFIRMATION_TOKEN_REQUIRED', { tool: tool.manifest.name })
-      }
-
-      // 有 gate：把「等人」这件事交给上层。runtime 不铸牌、不脱敏——只把这次调用的要素递过去，
-      // 让服务端拿着它去请人确认，并决定签不签牌。
-      const clock = ctx.now ?? Date.now
-      const ttlMs = (tool.manifest.confirmation.ttlSeconds ?? DEFAULT_CONFIRMATION_WAIT_MS / 1000) * 1000
-      const deadline = clock() + ttlMs
-      const signal = ctx.signal ?? new AbortController().signal
-      let decision: ConfirmationReply
-      try {
-        decision = await awaitConfirmation(
-          ctx.confirmation,
-          {
-            runId: ctx.task.id,
-            stepIndex,
-            tool: tool.manifest.name,
-            riskLevel: tool.manifest.riskLevel,
-            args: call.args,
-            argsHash: argsDigest,
-            actorId: ctx.actor.id,
-            signal,
-            expiresAt: new Date(deadline).toISOString(),
-          },
-          signal,
-          deadline,
-          clock
-        )
-      } catch {
-        // gate 自己坏了，不能当成「人拒绝了」：那是两件不同的事，混起来会让人以为用户点过取消。
-        // 内部串（例如 `SQLITE_BUSY: /var/data/lodestar.db is locked`）不进结果——它会流进事件、
-        // 审计与模型上下文，只回一个固定短码，原串由实现方自己记到服务端日志。
-        return fail(tool, 'INTERNAL', 'CONFIRMATION_GATE_FAILED', { tool: tool.manifest.name, reason: 'GATE_FAILED' })
-      }
-
-      switch (decision.kind) {
-        case 'token':
-          token = decision.token
-          break
-        case 'rejected':
-          return fail(tool, 'CONFIRMATION_REJECTED', 'CONFIRMATION_REJECTED_BY_ACTOR', {
-            tool: tool.manifest.name,
-            ...(decision.comment === undefined || decision.comment.length === 0 ? {} : { comment: decision.comment }),
-          })
-        case 'cancelled':
-          return fail(tool, 'CONFIRMATION_CANCELLED', 'CONFIRMATION_CANCELLED_BY_ACTOR', { tool: tool.manifest.name })
-        case 'expired':
-          return fail(tool, 'CONFIRMATION_EXPIRED', 'CONFIRMATION_WAIT_EXPIRED', { tool: tool.manifest.name })
-      }
-    }
-
-    // 缺密钥不是「跳过验签」：调用方明明给了令牌却无法验证，只能按失败处理。
-    // 取 CONFIRMATION_INVALID 而不是 CONFIRMATION_REQUIRED —— 后者会说「请提供令牌」，
-    // 而调用方已经提供了；真实原因是服务端没配密钥，属于配置问题，不该让模型反复重试同一件事。
-    // 空串与纯空白同样算未配置：空密钥等于公开密钥，任何人都能铸牌（decision 44）。
-    const secret = normalizeConfirmationSecret(ctx.confirmationSecret)
-    if (secret === undefined) {
-      return fail(tool, 'CONFIRMATION_INVALID', 'CONFIRMATION_SECRET_MISSING', { tool: tool.manifest.name })
-    }
-
-    const verdict = verifyConfirmation(
-      token,
-      {
-        runId: ctx.task.id,
-        stepIndex,
-        toolName: tool.manifest.name,
-        argsHash: argsDigest,
-        actorId: ctx.actor.id,
-      },
-      secret,
-      Math.floor((ctx.now?.() ?? Date.now()) / 60_000)
-    )
-    if (!verdict.ok) {
-      return verdict.kind === 'expired'
-        ? fail(tool, 'CONFIRMATION_EXPIRED', 'CONFIRMATION_TOKEN_EXPIRED', { tool: tool.manifest.name, exp: verdict.exp })
-        : fail(tool, 'CONFIRMATION_INVALID', `CONFIRMATION_TOKEN_${verdict.reason}`, { tool: tool.manifest.name })
+    const outcome = await confirmGate(ctx, tool, call, stepIndex, argsDigest)
+    if (!outcome.ok) {
+      const { code, reason, details } = outcome.failure
+      return fail(tool, code, reason, details)
     }
   }
 
