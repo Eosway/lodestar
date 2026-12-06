@@ -1331,6 +1331,24 @@ describe('confirmation countdown: display only, no judging', () => {
     scope.stop()
   })
 
+  it('reset wipes the countdown together with the card, so the next round starts from no leftover', async () => {
+    // 剩余毫秒属于「那一张卡」：卡被 reset 清掉之后它也必须归零，否则下一轮会带着上一轮的数字起算。
+    const { client } = makeClient({ events: [envelope(1, 'confirmation.required', confirmationAt(after(3000)))], hold: true })
+    const { run, scope } = await started(client, true)
+
+    vi.advanceTimersByTime(1000)
+    expect(run.confirmationRemainingMs.value).toBe(2000)
+    expect(run.pendingConfirmation.value).not.toBeNull()
+
+    run.reset()
+
+    expect(run.pendingConfirmation.value).toBeNull()
+    expect(run.confirmationRemainingMs.value).toBeNull()
+    // 复位的同时把表停掉，不留悬空 interval
+    expect(vi.getTimerCount()).toBe(0)
+    scope.stop()
+  })
+
   it('a new confirmation.required restarts the timer from the new expiresAt and keeps one interval', async () => {
     const { client, emit } = makeClient({ events: [envelope(1, 'confirmation.required', confirmationAt(after(3000), 'cf-1'))], hold: true })
     const { run, scope } = await started(client, true)

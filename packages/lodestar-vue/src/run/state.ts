@@ -139,6 +139,8 @@ export function createRunState(): RunState {
     state.terminal.value = undefined
     state.pendingConfirmation.value = null
     state.confirmationResult.value = undefined
+    // 剩余毫秒是「那一张卡」的展示值：卡没了它就必然过期，留着会让下一轮带着旧数字起算。
+    state.confirmationRemainingMs.value = null
     stopConfirmationTimer()
     state.confirmationInFlight = undefined
     state.errorConfirmationId = undefined
