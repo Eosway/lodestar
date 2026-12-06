@@ -178,7 +178,10 @@ export function createTerminalCorrection(deps: TerminalDeps) {
    */
   function markStreamLost(myGeneration: number, failure: LodestarUiError): void {
     if (myGeneration !== run.generation) return
-    // 已经有权威结论时，连接断掉不改变它。
+    // 已经有权威结论时，连接断掉不改变它：这是本函数的契约，不是当前调用图的巧合。
+    // 今天它不可达（两个调用点在 `use-lodestar-run.ts:309` 与 `:336`，同一次 `start()` 里互斥），
+    // 但 `markStreamLost` 经 barrel 导出，且多轮历史回放会引入第三个调用点——那时缺这条守卫
+    // 会把已定论的终态退回 `verifying`。保留并在这里写明前提，不按死代码删。
     if (terminal.value?.authoritative === true) return
 
     const targetRunId = runId.value

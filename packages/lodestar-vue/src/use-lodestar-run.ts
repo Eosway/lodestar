@@ -129,8 +129,9 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
    * `run.end` 的五步：
    *
    * 1. `clearPendingConfirmation()`：结论已定，那张卡不可能再被采用 —— **守着**（run.end 后卡消失）；
-   * 2. `sawRunEnd = true`：它是「流正常收口」的唯一证据，`start()` 事后靠它区分「读完」与「提前断」—— 现状（与
-   *    `markStreamLost` 里 `authoritative` 早退互相掩盖，删任一条都全绿）；
+   * 2. `sawRunEnd = true`：它是「流正常收口」的唯一证据，`start()` 事后靠它区分「读完」与「提前断」—— **守着**
+   *    （`a stream that ends after run.end is a finished read, not a lost connection`）；`markStreamLost` 里那条
+   *    `authoritative` 早退答的是另一个问题（是否已有权威结论），今天不可达、按契约保留，见 `run/terminal.ts`；
    * 3. 补 `answer` 气泡：只在还没有任何非空 assistant 文本时补，否则会与 `message.end` 重复 —— 守着；
    * 4. `eventTerminal = payload.status` + 条件 `markProvisional`（仅当还没有权威结论）：先给事件视图供渲染，
    *    权威性留给校正 —— 守着；

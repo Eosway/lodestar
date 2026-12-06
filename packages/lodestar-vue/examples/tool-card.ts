@@ -1,6 +1,6 @@
 import { defineComponent, h, type PropType } from 'vue'
 
-import type { LodestarToolState } from './types.js'
+import type { LodestarToolState } from '../src/types.js'
 
 /**
  * 显示层的状态文案。`unknown` 是「我们不知道」，不是失败：写清「状态未知」而不是画成红叉，

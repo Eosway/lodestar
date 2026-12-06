@@ -12,6 +12,6 @@
       "@eosway/lodestar-vue": ["../lodestar-vue/src/index.ts"]
     }
   },
-  "include": ["test/**/*.ts", "vitest.config.ts", "tsdown.config.ts"],
+  "include": ["test/**/*.ts", "examples/**/*.ts", "vitest.config.ts", "tsdown.config.ts"],
   "exclude": ["dist"]
 }

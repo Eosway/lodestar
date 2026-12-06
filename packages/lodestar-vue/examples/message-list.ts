@@ -1,7 +1,7 @@
 import { defineComponent, h, type PropType } from 'vue'
 
 import { LodestarToolCard } from './tool-card.js'
-import type { LodestarMessage, LodestarToolState } from './types.js'
+import type { LodestarMessage, LodestarToolState } from '../src/types.js'
 
 export const LodestarMessageList = defineComponent({
   name: 'LodestarMessageList',

@@ -1,6 +1,6 @@
 # @eosway/lodestar-vue
 
-Vue 3 headless 绑定：`useLodestarRun` 组合函数，以及输入、消息流、工具卡等无样式小组件；不绑定 Element Plus 等组件库。
+Vue 3 headless 绑定：只提供 `useLodestarRun` 组合函数与类型面，不含任何渲染组件，也不绑定 Element Plus 等组件库。仓库里的 `examples/` 放了三个最小的示例组件（输入框、消息流、工具卡），**不随包发布**（`files: ["dist"]`），复制出去自己改即可。
 
 ## 使用
 
@@ -8,14 +8,7 @@ Vue 3 headless 绑定：`useLodestarRun` 组合函数，以及输入、消息流
 
 ```vue
 <script setup lang="ts">
-import {
-  LodestarComposer,
-  LodestarMessageList,
-  createLodestarClient,
-  formatIdentityHeader,
-  formatPermissionsHeader,
-  useLodestarRun,
-} from '@eosway/lodestar-vue'
+import { createLodestarClient, formatIdentityHeader, formatPermissionsHeader, useLodestarRun } from '@eosway/lodestar-vue'
 
 const client = createLodestarClient({
   baseUrl: '/api/lodestar',
@@ -35,15 +28,18 @@ const { status, messages, tools, start } = useLodestarRun(client, {
 </script>
 
 <template>
-  <LodestarMessageList :messages="messages" :tools="tools">
+  <!-- 渲染层由你自己写：消息、工具卡、输入框各是什么样子，只有业务方知道。 -->
+  <MyMessageList :messages="messages" :tools="tools">
     <template #tool="{ tool }">
       <MyToolCard :tool="tool" />
     </template>
-  </LodestarMessageList>
+  </MyMessageList>
 
-  <LodestarComposer :loading="status === 'streaming'" @submit="start" />
+  <MyComposer :loading="status === 'streaming'" @submit="start" />
 </template>
 ```
+
+想省事的起点是仓库里的 `examples/composer.ts`、`examples/message-list.ts`、`examples/tool-card.ts`：三个 `defineComponent` 渲染组件，样式类名留着、不注入 CSS，复制到自己工程里改。
 
 `<script setup>` 中从 composable 解构出的 ref 会在模板里自动解包。
 
@@ -112,13 +108,12 @@ await run.cancel() // 取消整个 run（复用既有取消语义）
 
 ## 范围
 
-- `LodestarComposer`：输入与提交
-- `LodestarMessageList`：消息流与工具插槽
-- `LodestarToolCard`：通用工具卡
 - `useLodestarRun`：创建 run、订阅 SSE、合并消息与工具状态
+- 类型面：`LodestarRunStatus`、`LodestarTerminal*`、`LodestarMessage`、`LodestarToolState`、`UseLodestarRunOptions` 等，以及经 `@eosway/lodestar-client/contract` 转出的 client 契约
 
 不提供：
 
+- 渲染组件（示例在 `examples/`，不随包发布）；
 - Element Plus / Ant Design Vue 主题；
 - 完整聊天面板；
 - 任务列表；

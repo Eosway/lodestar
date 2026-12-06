@@ -134,8 +134,11 @@ export function createRunState(): RunState {
     resetState,
   }
 
+  /**
+   * 停掉倒计时。没有守卫：`clearInterval(undefined)` 是 no-op，字段再赋一次 `undefined` 也还是它，
+   * 所以「先判有没有表」这条分支无论真假都不改变任何观察结果——留着只会让读者以为有两条路径。
+   */
   function stopConfirmationTimer(): void {
-    if (state.confirmationTimer === undefined) return
     clearInterval(state.confirmationTimer)
     state.confirmationTimer = undefined
   }

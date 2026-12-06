@@ -71,15 +71,6 @@ export const BATCH_ITEM_STATUSES = ['succeeded', 'failed', 'skipped'] as const
 
 export type BatchItemStatus = (typeof BATCH_ITEM_STATUSES)[number]
 
-/** 确认与审批是两个不同对象：前者是发起人动作，后者是业务授权。 */
-export const APPROVAL_KINDS = ['confirmation', 'approval'] as const
-
-export type ApprovalKind = (typeof APPROVAL_KINDS)[number]
-
-export const APPROVAL_DECISIONS = ['approved', 'rejected', 'expired'] as const
-
-export type ApprovalDecision = (typeof APPROVAL_DECISIONS)[number]
-
 /** 可逆性：不可从形态推导。 */
 export const REVERSIBILITIES = ['reversible', 'compensatable', 'irreversible'] as const
 

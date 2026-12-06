@@ -1,11 +1,11 @@
 import { LodestarError, type LodestarClient, type RunDetail } from '@eosway/lodestar-client/contract'
 import type { ErrorCode, SseEnvelope, TaskStatus } from '@eosway/lodestar-spec'
-import { flushPromises, mount } from '@vue/test-utils'
+import { flushPromises } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { effectScope, watch } from 'vue'
 
 import { createLodestarClient, formatIdentityHeader } from '@eosway/lodestar-vue'
-import { LodestarComposer, LodestarMessageList, LodestarToolCard, useLodestarRun, type LodestarProvisionalTerminal } from '../src/index.js'
+import { useLodestarRun, type LodestarProvisionalTerminal } from '../src/index.js'
 
 function envelope(seq: number, type: SseEnvelope['type'], payload: unknown): SseEnvelope {
   return { v: 1, seq, runId: 'run-1', type, at: '2026-11-30T00:00:00.000Z', payload }
@@ -401,6 +401,36 @@ it('an EOF without run.end does not declare failure: it lands in verifying and a
   expect(getRun).toHaveBeenCalledTimes(3)
   expect(run.status.value).toBe('completed')
   expect(expectAuthoritative(run.terminal.value, run.status.value).status).toBe('completed')
+  scope.stop()
+})
+
+it('a stream that ends after run.end is a finished read, not a lost connection', async () => {
+  // 已经收到过 `run.end`，而库里读回来仍是 Running：这是「读早了」，不是「连接丢了」。
+  // 两条判据在这里只能成立一条——`sawRunEnd` 说「流正常读完了」，断流判据说「没读完」。
+  // 删掉 `if (!run.sawRunEnd)` 这一条，同一个场景就会被改写成 STREAM_ERROR，
+  // 于是一次正常收口在界面上显示成「连接断了」，只因为终态写入比 run.end 晚了一拍。
+  const getRun = vi.fn(async () => runDetail('Running'))
+  const client = {
+    createRun: vi.fn(async () => ({ runId: 'run-1' })),
+    getRun,
+    subscribeEvents: vi.fn(async (_runId: string, options: { onEvent: (event: SseEnvelope) => void }) => {
+      options.onEvent(envelope(1, 'run.end', { status: 'completed' }))
+      // 正常读完就返回：订阅结束在这里是「读完了」，不是「断了」。
+    }),
+  } as unknown as LodestarClient
+
+  const scope = effectScope()
+  const run = scope.run(() => useLodestarRun(client))!
+  await run.start('查报警')
+  await flushPromises()
+  await vi.waitFor(() => expect(getRun).toHaveBeenCalledTimes(2))
+  await flushPromises()
+
+  expect(run.status.value).toBe('verifying')
+  // 事件视图是 completed，权威性等库；读早了只降级成 record-pending。
+  expect(run.terminal.value).toMatchObject({ authoritative: false, provisionalStatus: 'completed', reason: 'record-pending' })
+  // 关键差异：没有 STREAM_ERROR —— 这条流是读完的。
+  expect(run.error.value).toBeUndefined()
   scope.stop()
 })
 
@@ -1082,42 +1112,6 @@ describe('submission keys and no-response retries', () => {
     expect(freshKey).not.toBe(firstKey)
     expect(run.runId.value).toBe('run-2')
     scope.stop()
-  })
-})
-
-describe('Lodestar components', () => {
-  it('Composer clears after submitting non-empty input', async () => {
-    const wrapper = mount(LodestarComposer)
-    await wrapper.find('textarea').setValue('查报警')
-    await wrapper.find('form').trigger('submit')
-
-    expect(wrapper.emitted('submit')).toEqual([['查报警']])
-    expect((wrapper.find('textarea').element as HTMLTextAreaElement).value).toBe('')
-  })
-
-  it('ToolCard and MessageList render an unstyled structure', () => {
-    const tool = { id: 'tool-1', name: 'alarm.query', status: 'ok' as const, elapsedMs: 12 }
-    const toolWrapper = mount(LodestarToolCard, { props: { tool } })
-    expect(toolWrapper.text()).toContain('alarm.query')
-    expect(toolWrapper.text()).toContain('12ms')
-
-    const listWrapper = mount(LodestarMessageList, {
-      props: {
-        messages: [
-          { id: 'user-1', role: 'user' as const, text: '查报警' },
-          { id: 'assistant-1', role: 'assistant' as const, text: '共 3 条' },
-        ],
-        tools: [tool],
-      },
-    })
-    expect(listWrapper.text()).toContain('查报警')
-    expect(listWrapper.text()).toContain('共 3 条')
-    expect(listWrapper.text()).toContain('alarm.query')
-
-    // 状态未知不是失败：文案要中性，`data-status` 也不能被写成 error。
-    const unknownWrapper = mount(LodestarToolCard, { props: { tool: { ...tool, status: 'unknown' as const } } })
-    expect(unknownWrapper.text()).toContain('状态未知')
-    expect(unknownWrapper.attributes('data-status')).toBe('unknown')
   })
 })
 
