@@ -1,4 +1,4 @@
-import type { ConfirmationDecision, ConfirmationGate, ConfirmationRequest } from './contracts.js'
+import type { ConfirmationReply, ConfirmationGate, ConfirmationRequest } from './contracts.js'
 
 /**
  * 等 gate 给答复，但**不无限等**。
@@ -12,13 +12,13 @@ export function awaitConfirmation(
   signal: AbortSignal,
   deadline: number,
   clock: () => number
-): Promise<ConfirmationDecision> {
+): Promise<ConfirmationReply> {
   if (signal.aborted) return Promise.resolve({ kind: 'cancelled' })
 
   // 同步抛错直接上抛给调用方，由它转成 CONFIRMATION_GATE_FAILED；这里只处理异步结果。
   const pending = gate.request(input)
 
-  return new Promise<ConfirmationDecision>((resolve, reject) => {
+  return new Promise<ConfirmationReply>((resolve, reject) => {
     let settled = false
 
     const finish = (apply: () => void): void => {

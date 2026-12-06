@@ -11,7 +11,7 @@ import { awaitConfirmation } from './confirmation.js'
 import {
   DEFAULT_CONFIRMATION_WAIT_MS,
   DEFAULT_STEP_PURPOSE,
-  type ConfirmationDecision,
+  type ConfirmationReply,
   type RuntimeContext,
   type ToolCall,
   type ToolRunResult,
@@ -97,7 +97,7 @@ export async function runTool(ctx: RuntimeContext, call: ToolCall): Promise<Tool
       const ttlMs = (tool.manifest.confirmation.ttlSeconds ?? DEFAULT_CONFIRMATION_WAIT_MS / 1000) * 1000
       const deadline = clock() + ttlMs
       const signal = ctx.signal ?? new AbortController().signal
-      let decision: ConfirmationDecision
+      let decision: ConfirmationReply
       try {
         decision = await awaitConfirmation(
           ctx.confirmation,

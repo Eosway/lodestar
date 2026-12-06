@@ -1,7 +1,7 @@
 import type { SseEnvelope } from '@eosway/lodestar-spec'
 import { describe, expect, it } from 'vitest'
 
-import { confirmationArgsDigest, confirmationExpiry, redact, signConfirmation, type ConfirmationDecision } from '@eosway/lodestar-runtime'
+import { confirmationArgsDigest, confirmationExpiry, redact, signConfirmation, type ConfirmationReply } from '@eosway/lodestar-runtime'
 
 import { RunHub } from '../src/run/index.js'
 import { MemoryRunStore } from '../src/store/index.js'
@@ -62,7 +62,7 @@ function requiredEvent(session: {
 }
 
 /** 等一次确认，把决定交给调用方；返回值决定任务之后做什么。 */
-async function askConfirmation(hub: RunHub, emit: (event: SseEnvelope) => void): Promise<ConfirmationDecision> {
+async function askConfirmation(hub: RunHub, emit: (event: SseEnvelope) => void): Promise<ConfirmationReply> {
   const session = await hub.beginConfirmation({
     runId: RUN_ID,
     stepIndex: 1,
@@ -119,7 +119,7 @@ describe('the wall clock budget while a confirmation is pending', () => {
   it('case B: after the wait the remaining budget resumes instead of restarting from zero', async () => {
     const store = new MemoryRunStore()
     const hub = createHub(store)
-    const decisions: ConfirmationDecision[] = []
+    const decisions: ConfirmationReply[] = []
     let resumedAt = 0
 
     const task = async (_input: string, emit: (event: SseEnvelope) => void, signal: AbortSignal): Promise<void> => {
@@ -159,7 +159,7 @@ describe('the wall clock budget while a confirmation is pending', () => {
   it('case C: a cancel during the wait still ends the run immediately and is not swallowed by the pause', async () => {
     const store = new MemoryRunStore()
     const hub = createHub(store)
-    const decisions: ConfirmationDecision[] = []
+    const decisions: ConfirmationReply[] = []
 
     const task = async (_input: string, emit: (event: SseEnvelope) => void, signal: AbortSignal): Promise<void> => {
       emit(startEvent())

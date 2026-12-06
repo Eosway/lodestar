@@ -1,5 +1,5 @@
 export type {
-  ConfirmationDecision,
+  ConfirmationReply,
   ConfirmationGate,
   ConfirmationRequest,
   RuntimeContext,

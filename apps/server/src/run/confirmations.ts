@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 
-import type { ConfirmationDecision } from '@eosway/lodestar-runtime'
+import type { ConfirmationReply } from '@eosway/lodestar-runtime'
 
 import type { RunStore } from '../store/index.js'
 import type {
@@ -77,8 +77,8 @@ export async function beginConfirmation(
   const summary = wiring.summarize?.({ ...request, argsRedacted }) ?? defaultSummary(request)
   const requestedAt = new Date().toISOString()
 
-  let settle: ((decision: ConfirmationDecision) => void) | undefined
-  const wait = new Promise<ConfirmationDecision>((resolve) => {
+  let settle: ((decision: ConfirmationReply) => void) | undefined
+  const wait = new Promise<ConfirmationReply>((resolve) => {
     settle = resolve
   })
 
@@ -287,7 +287,7 @@ async function expirePending(ctx: RunHubContext, runId: string, confirmationId: 
  * 两个中止入口（`cancel()` 与超时定时器）都主动调它——不留「收口时再兜一次」的分支，
  * 因为那条分支没有任何用例能咬住，只会变成下一个人以为存在的保证。
  */
-export async function clearPending(ctx: RunHubContext, state: RunState, decision: ConfirmationDecision, reason: 'cancelled' | 'expired'): Promise<void> {
+export async function clearPending(ctx: RunHubContext, state: RunState, decision: ConfirmationReply, reason: 'cancelled' | 'expired'): Promise<void> {
   if (state.pending.size === 0) return
 
   const kind = reason === 'expired' ? 'expired' : 'cancel'

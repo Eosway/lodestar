@@ -4,7 +4,7 @@
 
 ## 确认闸门（`ConfirmationGate`）
 
-需要确认的工具（`confirmation.required: true`）在没有随调令牌时，runtime 会把这次调用的要素交给 `ConfirmationGate.request()`，等一个 `ConfirmationDecision`。
+需要确认的工具（`confirmation.required: true`）在没有随调令牌时，runtime 会把这次调用的要素交给 `ConfirmationGate.request()`，等一个 `ConfirmationReply`。
 
 **实现方的义务：必须在 `expiresAt` 之前 resolve，或响应 `input.signal`。** 两条至少做到一条，这不是建议——`expiresAt` 与 `signal` 一起构成「这次等待有边界」的契约：
 

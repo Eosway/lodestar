@@ -1,6 +1,6 @@
 import type { StreamFn } from '@earendil-works/pi-agent-core'
 import type { Api, Model } from '@earendil-works/pi-ai'
-import type { AuditSink, ConfirmationDecision, ConfirmationGate, RuntimeContext, RuntimeTask, ToolRegistry, Transport } from '@eosway/lodestar-runtime'
+import type { AuditSink, ConfirmationReply, ConfirmationGate, RuntimeContext, RuntimeTask, ToolRegistry, Transport } from '@eosway/lodestar-runtime'
 import { describeError, type SseEnvelope, type TaskStatus, type ConfirmationRequiredPayload } from '@eosway/lodestar-spec'
 import { EventTranslator, createAgent } from '@eosway/lodestar-runtime'
 
@@ -93,10 +93,10 @@ export function createConfirmationGate(options: {
  * 返回 undefined → gate 当取消」是同一条出口；这里只是把「等」提前结束，不等 ttl。
  * 记账侧由 `RunHub.cancel()` 负责把那条待确认记录结掉，所以这里不必回写。
  */
-function settleOnAbort(signal: AbortSignal, wait: Promise<ConfirmationDecision>): Promise<ConfirmationDecision> {
+function settleOnAbort(signal: AbortSignal, wait: Promise<ConfirmationReply>): Promise<ConfirmationReply> {
   if (signal.aborted) return Promise.resolve({ kind: 'cancelled' })
 
-  return new Promise<ConfirmationDecision>((resolve, reject) => {
+  return new Promise<ConfirmationReply>((resolve, reject) => {
     let settled = false
     const finish = (apply: () => void): void => {
       if (settled) return

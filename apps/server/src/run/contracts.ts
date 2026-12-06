@@ -1,5 +1,5 @@
 import type { RiskLevel, SseEnvelope, TaskStatus } from '@eosway/lodestar-spec'
-import type { ConfirmationBinding, ConfirmationDecision } from '@eosway/lodestar-runtime'
+import type { ConfirmationBinding, ConfirmationReply } from '@eosway/lodestar-runtime'
 
 import type { ConfirmationRecord, RunEventRecord, RunRecord, RunStore } from '../store/index.js'
 import type { RunHubLogger } from '../logging.js'
@@ -79,7 +79,7 @@ export interface PendingConfirmation {
   readonly riskLevel: string
   readonly expiresAt: string
   readonly ttlMinutes: number
-  readonly settle: (decision: ConfirmationDecision) => void
+  readonly settle: (decision: ConfirmationReply) => void
   timer?: ReturnType<typeof setTimeout>
 }
 
@@ -134,7 +134,7 @@ export interface ConfirmationSession {
   readonly argsRedacted: unknown
   readonly summary: string
   readonly expiresAt: string
-  readonly wait: Promise<ConfirmationDecision>
+  readonly wait: Promise<ConfirmationReply>
 }
 
 /**
@@ -165,7 +165,7 @@ export interface RunHubContext {
   /** 墙钟恢复。 */
   resumeTimeout(state: RunState): void
   /** 结掉该 run 正在等的确认。 */
-  clearPending(state: RunState, decision: ConfirmationDecision, reason: 'cancelled' | 'expired'): Promise<void>
+  clearPending(state: RunState, decision: ConfirmationReply, reason: 'cancelled' | 'expired'): Promise<void>
 }
 
 export type { RunEventRecord, RunRecord }

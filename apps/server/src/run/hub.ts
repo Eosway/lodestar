@@ -1,5 +1,5 @@
 import { describeError, isTerminal, type ErrorCode, type TaskStatus } from '@eosway/lodestar-spec'
-import type { ConfirmationDecision } from '@eosway/lodestar-runtime'
+import type { ConfirmationReply } from '@eosway/lodestar-runtime'
 
 import { assertRunTransition } from './transitions.js'
 import { StoreBusyError, type RunEventRecord, type RunRecord, type RunStore } from '../store/index.js'
@@ -211,7 +211,7 @@ export class RunHub {
   }
 
   /** 结掉等待中的确认：转发给 `confirmations.ts`，同时给墙钟定时器一个入口。 */
-  async #clearPending(state: RunState, decision: ConfirmationDecision, reason: 'cancelled' | 'expired'): Promise<void> {
+  async #clearPending(state: RunState, decision: ConfirmationReply, reason: 'cancelled' | 'expired'): Promise<void> {
     return clearPendingIn(this.#ctx, state, decision, reason)
   }
 

@@ -78,7 +78,7 @@ export interface ConfirmationRequest {
 }
 
 /** 上层请人确认后的答复。只有 `token` 能让调用继续。 */
-export type ConfirmationDecision =
+export type ConfirmationReply =
   | { readonly kind: 'token'; readonly token: string }
   | { readonly kind: 'rejected'; readonly comment?: string }
   | { readonly kind: 'cancelled' }
@@ -92,7 +92,7 @@ export type ConfirmationDecision =
  * 靠兜底收口意味着界面上那张卡永远没人来关。
  */
 export interface ConfirmationGate {
-  request(input: ConfirmationRequest): Promise<ConfirmationDecision>
+  request(input: ConfirmationRequest): Promise<ConfirmationReply>
 }
 
 /**

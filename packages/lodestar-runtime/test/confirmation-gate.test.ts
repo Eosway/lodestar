@@ -8,7 +8,7 @@ import {
   confirmationArgsDigest,
   runTool,
   signConfirmation,
-  type ConfirmationDecision,
+  type ConfirmationReply,
   type ConfirmationGate,
   type ConfirmationRequest,
   type RuntimeContext,
@@ -72,7 +72,7 @@ interface GateCall {
 }
 
 function buildContext(
-  decision: ConfirmationDecision | Error,
+  decision: ConfirmationReply | Error,
   recorded: GateCall[] = [],
   audit = new MemoryAuditSink(),
   options: { readonly manifest?: ToolManifest; readonly now?: () => number } = {}
@@ -111,7 +111,7 @@ function hangingContext(template: ToolManifest, signal: AbortSignal, seen: Confi
     confirmation: {
       request(input) {
         seen.push(input)
-        return new Promise<ConfirmationDecision>(() => {
+        return new Promise<ConfirmationReply>(() => {
           // 故意永不 resolve：gate 不理 signal、也不按时答复。
         })
       },

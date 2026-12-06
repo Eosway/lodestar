@@ -13,7 +13,7 @@ import {
   redact,
   runTool,
   signConfirmation,
-  type ConfirmationDecision,
+  type ConfirmationReply,
   type ConfirmationGate,
   type RuntimeContext,
   type ToolRunResult,
@@ -84,7 +84,7 @@ interface Harness {
   readonly app: FastifyInstance
   readonly requests: TransportRequest[]
   readonly results: ToolRunResult[]
-  readonly decisions: ConfirmationDecision[]
+  readonly decisions: ConfirmationReply[]
   /** 铸牌时收到的绑定与有效期口径：用来钉住「令牌绑的是哪一轮、过期按什么单位算」。 */
   readonly minted: Array<{ readonly stepIndex: number; readonly ttlMinutes: number }>
   /** 每次铸牌实际算出的 `exp`（分钟级 Unix 时间）：用来钉住 ttl 的单位与上界。 */
@@ -108,7 +108,7 @@ function createHarness(
   const store = options.store ?? new MemoryRunStore()
   const requests: TransportRequest[] = []
   const results: ToolRunResult[] = []
-  const decisions: ConfirmationDecision[] = []
+  const decisions: ConfirmationReply[] = []
   const minted: Array<{ stepIndex: number; ttlMinutes: number }> = []
   const expiries: number[] = []
   const ttlSeconds = options.ttlSeconds ?? 120
@@ -166,7 +166,7 @@ function buildTask(input: {
   readonly transport: Transport
   readonly requests: TransportRequest[]
   readonly results: ToolRunResult[]
-  readonly decisions: ConfirmationDecision[]
+  readonly decisions: ConfirmationReply[]
   readonly manifest: ToolManifest
   /** 把 runtime 按 `ttlSeconds` 算出的 `expiresAt` 转给 Hub：生产路径就是这样。 */
   readonly forwardExpiresAt?: boolean
@@ -397,7 +397,7 @@ describe('in-session confirmation: people and time', () => {
     })
 
     let captured = ''
-    const decision = await new Promise<ConfirmationDecision>((resolve, reject) => {
+    const decision = await new Promise<ConfirmationReply>((resolve, reject) => {
       const task = async (): Promise<void> => {
         const session = await hub.beginConfirmation({
           runId: RUN_ID,
@@ -593,7 +593,7 @@ describe('in-session confirmation: people and time', () => {
 
     let captured = ''
     let expiresAt = ''
-    let decision: ConfirmationDecision | undefined
+    let decision: ConfirmationReply | undefined
     const task = async (): Promise<void> => {
       const session = await hub.beginConfirmation({
         runId: RUN_ID,
@@ -742,7 +742,7 @@ describe('createConfirmationGate uses one session for both events and bookkeepin
   }
 
   function session() {
-    const decision: ConfirmationDecision = { kind: 'token', token: 'signed' }
+    const decision: ConfirmationReply = { kind: 'token', token: 'signed' }
     return {
       confirmationId: 'conf-1',
       // 故意与请求里的 7 不同：事件必须取 session 的号，不能拿请求里的重算。
@@ -816,7 +816,7 @@ describe('createConfirmationGate uses one session for both events and bookkeepin
         beginConfirmation: async () => ({
           ...session(),
           // 永不自结算：这条用例只测 gate 自己会不会在 abort 时收口。
-          wait: new Promise<ConfirmationDecision>((resolve) => {
+          wait: new Promise<ConfirmationReply>((resolve) => {
             released = () => resolve({ kind: 'expired' })
           }),
         }),
@@ -877,7 +877,7 @@ function idleTask(runId: string, actorId: string) {
 }
 
 /** 一张卡片后收口的任务：用来在同一个 store 上造出「两个 run 各有一张待决卡」。 */
-function cardTask(runId: string, actorId: string, hub: RunHub, awaited: ConfirmationDecision[]) {
+function cardTask(runId: string, actorId: string, hub: RunHub, awaited: ConfirmationReply[]) {
   return async (_prompt: string, emit: (envelope: SseEnvelope) => void, signal: AbortSignal): Promise<void> => {
     let seq = 0
     const send = (type: SseEnvelope['type'], payload: unknown): void => {
@@ -948,8 +948,8 @@ describe('in-session confirmation: write semantics for ownership, write failures
   it('posting a confirmation id that belongs to another run to your own run returns 404 and leaves that record pending', async () => {
     const store = new MemoryRunStore()
     const minted: Array<{ stepIndex: number; ttlMinutes: number }> = []
-    const decisionsA: ConfirmationDecision[] = []
-    const decisionsB: ConfirmationDecision[] = []
+    const decisionsA: ConfirmationReply[] = []
+    const decisionsB: ConfirmationReply[] = []
     const hubA = buildHub(store, minted)
     const hubB = buildHub(store, minted)
 
