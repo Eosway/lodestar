@@ -1,0 +1,81 @@
+# Lodestar 服务端编排。
+#
+# 用法：
+#   1. 准备 .env（必填清单见文件末尾）
+#   2. CAPSET_HOST_DIR=/srv/lodestar/capsets docker compose up -d --build
+#
+# 只起一个实例：同一个库由 <db>.lock 独占，第二个容器会被拒绝并点名持锁 pid。
+
+name: lodestar
+
+services:
+  lodestar:
+    build:
+      context: .
+      args:
+        NPM_REGISTRY: '${NPM_REGISTRY:-https://registry.npmmirror.com}'
+    image: 'lodestar-server:${LODESTAR_TAG:-0.1.0}'
+    container_name: lodestar
+    restart: unless-stopped
+
+    environment:
+      # 容器里必须监听所有接口；宿主机侧再用 LODESTAR_BIND 收窄
+      HOST: '0.0.0.0'
+      PORT: '8080'
+      CAPSET_DIR: '/capsets'
+      LODESTAR_DB_PATH: '/data/lodestar.db'
+      NODE_ENV: 'production'
+
+      # 必填项缺一个就让 compose 报错，而不是起一个坏容器
+      BACKEND_BASE_URL: '${BACKEND_BASE_URL:?set BACKEND_BASE_URL (业务后端基址，不带尾部 /api)}'
+      MODEL_BASE_URL: '${MODEL_BASE_URL:?set MODEL_BASE_URL}'
+      MODEL_API_KEY: '${MODEL_API_KEY:?set MODEL_API_KEY}'
+      MODEL_ID: '${MODEL_ID:?set MODEL_ID}'
+
+      # 身份：header 模式绑非回环地址必须声明可信网关，否则进程拒绝启动
+      IDENTITY_MODE: '${IDENTITY_MODE:-header}'
+      TRUSTED_GATEWAY: '${TRUSTED_GATEWAY:-true}'
+
+      # 部署口径开关（都有默认值，写在这里是为了让 compose 文件自解释）
+      LODESTAR_WRITE_TOOLS: '${LODESTAR_WRITE_TOOLS:-off}'
+      LODESTAR_SCOPE_POLICY: '${LODESTAR_SCOPE_POLICY:-require}'
+      LODESTAR_CONFIRMATION_SECRET: '${LODESTAR_CONFIRMATION_SECRET:-}'
+      LODESTAR_MAX_TOOL_CALLS: '${LODESTAR_MAX_TOOL_CALLS:-8}'
+      LODESTAR_RUN_TIMEOUT_MS: '${LODESTAR_RUN_TIMEOUT_MS:-60000}'
+      LODESTAR_RECONCILE_INTERVAL_MS: '${LODESTAR_RECONCILE_INTERVAL_MS:-0}'
+      LOG_LEVEL: '${LOG_LEVEL:-info}'
+
+    ports:
+      # 默认只绑回环；反向代理在同一台机器上时才放开到 0.0.0.0
+      - '${LODESTAR_BIND:-127.0.0.1}:${LODESTAR_PORT:-8080}:8080'
+
+    volumes:
+      # 库要可写，且单实例独占：滚动发布要么等旧进程退出，要么换一个目录。
+      # 用 bind mount 而不是命名卷，是为了在宿主机上一眼看得见「库在哪」。
+      - '${LODESTAR_DATA_HOST_DIR:?set LODESTAR_DATA_HOST_DIR to the database directory}:/data'
+      # 能力集是客户私有资产，只读挂载；缺失或不合规会在装载期直接失败
+      - '${CAPSET_HOST_DIR:?set CAPSET_HOST_DIR to the capset directory}:/capsets:ro'
+
+    # 进程收到 SIGTERM 会先收口在飞的 run 再退出
+    stop_grace_period: 30s
+
+    logging:
+      driver: json-file
+      options:
+        max-size: '10m'
+        max-file: '3'
+
+# 注意：header 模式下每个 API 请求自带 Authorization（面板把登录令牌发过来，内核只透传给业务后端），
+# 所以 BACKEND_AUTHORIZATION 在这个模式下用不到；只有 IDENTITY_MODE=dev 时才作为固定身份的一部分。
+#
+# .env 必填清单：
+#   BACKEND_BASE_URL=https://test.xjhrkj.cn:3100/api
+#   MODEL_BASE_URL=https://<模型网关>/v1
+#   MODEL_API_KEY=sk-...
+#   MODEL_ID=<模型名>
+#   CAPSET_HOST_DIR=/srv/lodestar/capsets    # 能力集目录，只读挂到容器 /capsets
+#   LODESTAR_DATA_HOST_DIR=/srv/lodestar/data # 数据库目录，含 lodestar.db 与 .lock，需 uid 1000 可写
+# 常用可选：
+#   LODESTAR_CONFIRMATION_SECRET=$(openssl rand -hex 32)   # 写工具必需
+#   LODESTAR_WRITE_TOOLS=on                                # 默认 off，写工具不可见
+#   LODESTAR_BIND=0.0.0.0                                  # 默认只绑 127.0.0.1

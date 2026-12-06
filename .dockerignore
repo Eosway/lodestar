@@ -1,0 +1,13 @@
+# 构建上下文里不需要的东西。
+# 注意：**/dist 也排除——镜像里的 dist 一律由 builder 阶段的 pnpm build 产生，
+# 不拿本地构建产物（它们可能来自不同 commit，且会让拷贝层不稳定）。
+**/node_modules
+**/dist
+.git
+.local
+**/*.log
+**/.data
+**/tmp
+.DS_Store
+Dockerfile
+.dockerignore
