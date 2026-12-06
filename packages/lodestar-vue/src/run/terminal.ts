@@ -12,10 +12,23 @@ import type {
   LodestarToolState,
   LodestarUiError,
 } from '../types.js'
-import { RECONCILE_RETRY_DELAY_MS, RECONCILE_TIMEOUT_MS } from './constants.js'
-import { uiError, warnDefault } from './errors.js'
-import { delay } from './helpers.js'
+import { uiError } from './errors.js'
 import type { RunState } from './state.js'
+
+/** 终态校正的看门狗：一次即可，超时按「读不到权威记录」处理，不重试。 */
+const RECONCILE_TIMEOUT_MS = 5000
+
+/** 竞态重试的退避间隔：只重试一次，200–400ms 区间取值，不做轮询。 */
+const RECONCILE_RETRY_DELAY_MS = 300
+
+function warnDefault(message: string): void {
+  // eslint-disable-next-line no-console -- 缺省观测通道；调用方可用 onDivergence 覆盖
+  console.warn(`[lodestar-vue] ${message}`)
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
 
 /** 服务端可能记录下来的四种结论；409 的 body 里带的 `decision` 只会是其中之一。 */
 const CONFIRMATION_OUTCOMES: readonly ConfirmationOutcome[] = ['confirm', 'comment', 'cancel', 'expired']

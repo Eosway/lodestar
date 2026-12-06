@@ -2,10 +2,12 @@ import { LodestarError, type ConfirmationDecision, type ConfirmationRequest, typ
 import { type Ref, type ShallowRef } from 'vue'
 
 import type { LodestarConfirmationResult, LodestarTerminalStatus, LodestarUiError } from '../types.js'
-import { CONFIRMATION_TICK_MS } from './constants.js'
 import { uiError } from './errors.js'
 import type { RunState } from './state.js'
 import { outcomeOf, parseExpiry } from './terminal.js'
+
+/** 确认倒计时的刷新间隔：界面显示到秒，1s 足够；不引入定时库。 */
+const CONFIRMATION_TICK_MS = 1000
 
 /** 确认组所需的一切：状态对象、客户端，以及它读写的那几个 ref 与终态校正的入口。 */
 export interface ConfirmationDeps {
