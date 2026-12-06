@@ -13,7 +13,7 @@ import { onScopeDispose } from 'vue'
 
 import type { LodestarTerminal, UseLodestarRunOptions } from './types.js'
 
-import { createConfirmationOps, createRunState, createTerminalCorrection, uiError, type ConfirmationDeps } from './run/index.js'
+import { createConfirmationOps, createRunState, createTerminalCorrection, uiError } from './run/index.js'
 
 /** 提交一次 run 的总预算：首发 + 至多一次重试合计，重试用剩下的量。 */
 const CREATE_RUN_BUDGET_MS = 20_000
@@ -61,34 +61,13 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
   const run = createRunState()
   const { status, terminal, runId, lastEventId, messages, tools, error, pendingConfirmation, confirmationResult, confirmationRemainingMs, recoveredRunId } = run
 
-  // 两个组互相调用：确认组要发校正（`startReconcile`），终态组要清待确认项（`clearPendingConfirmation`）。
-  // 两个方向都只在用户动作之后才触发，而这三行赋值发生在任何动作之前，所以先占一个空实现是安全的。
-  let startReconcile: ConfirmationDeps['startReconcile'] = async () => {}
-  const confirmation = createConfirmationOps({
-    run,
-    client,
-    pendingConfirmation,
-    confirmationResult,
-    confirmationRemainingMs,
-    error,
-    runId,
-    startReconcile: (...args) => startReconcile(...args),
-  })
-  const correction = createTerminalCorrection({
-    run,
-    client,
-    status,
-    terminal,
-    error,
-    messages,
-    tools,
-    runId,
-    onDivergence: options.onDivergence,
-    clearPendingConfirmation: confirmation.clearPendingConfirmation,
-  })
-  startReconcile = correction.startReconcile
-  const { finalize, markProvisional, markStreamLost } = correction
-  const { clearPendingConfirmation, startConfirmationTimer, confirm, reject, cancel } = confirmation
+  // 依赖是单向的：终态组只碰 `run`，确认组额外要一条校正入口。故先建被依赖方、后建依赖方，
+  // 不需要用空实现占位——占位会让「忘了赋值」变成「调用成功但什么也没做」。
+  const correction = createTerminalCorrection({ run, client, onDivergence: options.onDivergence })
+  const confirmation = createConfirmationOps({ run, client, startReconcile: correction.startReconcile })
+  const { finalize, markProvisional, markStreamLost, startReconcile } = correction
+  const { startConfirmationTimer, confirm, reject, cancel } = confirmation
+  const { clearPendingConfirmation } = run
 
   async function recoverAfterAbort(key: string, myStart: number): Promise<boolean> {
     let found: IdempotencyLookup | undefined
@@ -130,6 +109,29 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
     return run.generation
   }
 
+  /**
+   * 事件处理的顺序契约（改这个 switch 之前先读这张表）。
+   *
+   * | case | 依赖的前置 | 顺序约束 |
+   * | --- | --- | --- |
+   * | 全部 | `myGeneration === run.generation` 且 `event.runId === expectedRunId` | 守卫必须最先：代已作废或 run 不匹配的事件一个字段都不许写 |
+   * | `message.delta` / `message.end` | `messages` 末条是 `streaming` 的 assistant | 不带 `streaming` 的末条要新开一条；`message.end` 只覆盖文本，不新建气泡 |
+   * | `tool.start` | 无 | 入栈即 `running`；`toolCallId` 缺失时才退化成 `tool-${seq}` |
+   * | `tool.end` | 同 id 的 `tool.start` 已在栈上 | 先定位再改状态：找不到就丢弃（不能凭空造一张卡） |
+   * | `confirmation.required` | 无 | 清「不属于新卡」的旧错误 → 落新卡 → 清旧结论 → 重开倒计时；四步顺序固定，倒计时依赖新卡已落 |
+   * | `confirmation.expired` | 当前挂起项与新卡同 `confirmationId` | 先比对再收：上一轮的过期通知不许收掉刚弹出的新卡 |
+   * | `error` | 无 | 写 `error` 并清 `errorConfirmationId`：流里的错误不属于任何卡，下一张卡到达时该被清掉 |
+   * | `run.end` | 无 | 见下方五步 |
+   *
+   * `run.end` 的五步，每步都有它必须在那里的理由：
+   *
+   * 1. `clearPendingConfirmation()`：结论已定，那张卡不可能再被采用；
+   * 2. `sawRunEnd = true`：它是「流正常收口」的唯一证据，`start()` 事后靠它区分「读完」与「提前断」；
+   * 3. 补 `answer` 气泡：只在还没有任何非空 assistant 文本时补，否则会与 `message.end` 重复；
+   * 4. `eventTerminal = payload.status` + `markProvisional`：先给事件视图供渲染，权威性留给校正；
+   * 5. `status = 'verifying'` 后发校正：`status` 必须在校正**之前**落到 `verifying`，否则校正回来时
+   *    「先落 status 再落 terminal」的不变式会在中间态被观察到。事件流只说「结束了」，不说成功与否。
+   */
   function handleEvent(event: SseEnvelope, myGeneration: number, expectedRunId: string): void {
     if (myGeneration !== run.generation || event.runId !== expectedRunId) return
 

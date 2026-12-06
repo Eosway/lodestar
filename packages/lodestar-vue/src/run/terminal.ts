@@ -1,15 +1,12 @@
-import type { ConfirmationOutcome, LodestarClient, RunDetail } from '@eosway/lodestar-client/contract'
+import type { LodestarClient, RunDetail } from '@eosway/lodestar-client/contract'
 import { describeError, isTerminal, type TerminalStatus } from '@eosway/lodestar-spec'
-import { type Ref, type ShallowRef } from 'vue'
 
 import type {
-  LodestarMessage,
   LodestarRunStatus,
   LodestarTerminal,
   LodestarTerminalDivergence,
   LodestarTerminalStatus,
   LodestarTerminalUnverifiedReason,
-  LodestarToolState,
   LodestarUiError,
 } from '../types.js'
 import { uiError } from './errors.js'
@@ -28,23 +25,6 @@ function warnDefault(message: string): void {
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
-}
-
-/** 服务端可能记录下来的四种结论；409 的 body 里带的 `decision` 只会是其中之一。 */
-const CONFIRMATION_OUTCOMES: readonly ConfirmationOutcome[] = ['confirm', 'comment', 'cancel', 'expired']
-
-/** 从 409 的 body 里取服务端既有结论；拿不到就返回 `undefined`（服务端个别竞态确实不给）。 */
-export function outcomeOf(details: unknown): ConfirmationOutcome | undefined {
-  if (typeof details !== 'object' || details === null) return undefined
-  const decision = (details as { decision?: unknown }).decision
-  return typeof decision === 'string' && (CONFIRMATION_OUTCOMES as readonly string[]).includes(decision) ? (decision as ConfirmationOutcome) : undefined
-}
-
-/** 解析 `expiresAt`；缺失或非法返回 `null`——不抛错，界面自行决定不显示倒计时。 */
-export function parseExpiry(expiresAt: unknown): number | null {
-  if (typeof expiresAt !== 'string') return null
-  const at = Date.parse(expiresAt)
-  return Number.isFinite(at) ? at : null
 }
 
 /**
@@ -66,28 +46,27 @@ const UI_TERMINAL_OF: Record<TerminalStatus, LodestarTerminalStatus> = {
   Expired: 'expired',
 }
 
-/** 终态校正组所需的一切：状态对象、客户端，以及它读写的那几个 ref 与两个回调。 */
-export interface TerminalDeps {
+/**
+ * 终态校正组所需的注入面：**只有从 `run` 之外来的东西**。
+ *
+ * 状态与 ref 一律从 `run` 上取（`const { status, terminal, … } = run`）：它们是同一个对象的字段，
+ * 另开一份 deps 字段只会让「传进来的 `status` 是不是 `run.status`」变成类型不拦的合法错误。
+ */
+interface TerminalDeps {
   run: RunState
   client: LodestarClient
-  status: Ref<LodestarRunStatus>
-  terminal: ShallowRef<LodestarTerminal | undefined>
-  error: ShallowRef<LodestarUiError | undefined>
-  messages: Ref<LodestarMessage[]>
-  tools: Ref<LodestarToolState[]>
-  runId: Ref<string | undefined>
   onDivergence?: (divergence: LodestarTerminalDivergence) => void
-  clearPendingConfirmation: () => void
 }
 
 export function createTerminalCorrection(deps: TerminalDeps) {
-  const { run, client, status, terminal, error, messages, tools, runId, onDivergence, clearPendingConfirmation } = deps
+  const { run, client, onDivergence } = deps
+  const { status, terminal, error, messages, tools, runId } = run
 
   function finalize(next: LodestarRunStatus, failure?: LodestarUiError): void {
     if (failure && !error.value) error.value = failure
     // 走到终态/停止，那条待确认请求都不可能再被采用：收掉它，别让弹窗挂在一轮已经结束的会话上。
     // 判据是「不可能再被采用」，不是「过期了」——过期判定仍然是服务端的事。
-    clearPendingConfirmation()
+    run.clearPendingConfirmation()
     for (const message of messages.value) message.streaming = false
     for (const tool of tools.value) {
       if (tool.status !== 'running') continue
@@ -217,5 +196,5 @@ export function createTerminalCorrection(deps: TerminalDeps) {
     if (run.reconcileInFlight === undefined) startReconcile(myGeneration, targetRunId, run.eventTerminal)
   }
 
-  return { finalize, reportDivergence, markProvisional, readRecord, reconcileTerminal, startReconcile, markStreamLost }
+  return { finalize, markProvisional, startReconcile, markStreamLost }
 }

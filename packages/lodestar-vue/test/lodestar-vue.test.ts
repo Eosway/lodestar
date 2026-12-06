@@ -1622,3 +1622,39 @@ describe('one package is enough: the client comes from the vue public surface', 
     expect(calls[0]?.headers.get('content-type')).toBe('application/json')
   })
 })
+
+it('a round that loses its stream before run.end never reuses the previous round event terminal', async () => {
+  let creates = 0
+  const client = {
+    createRun: vi.fn(async () => ({ runId: `run-${++creates}` })),
+    // 第 1 轮库里有结论，第 2 轮库一直说还在跑：这正是「读早了」的竞态。
+    getRun: vi.fn(async (runId: string) => runDetail(runId === 'run-1' ? 'Completed' : 'Running')),
+    subscribeEvents: vi.fn(async (runId: string, options: { onEvent: (event: SseEnvelope) => void }) => {
+      if (runId === 'run-1') {
+        options.onEvent({ ...envelope(1, 'run.end', { status: 'completed' }), runId })
+        return
+      }
+      options.onEvent({ ...envelope(1, 'message.delta', { text: '一' }), runId })
+      // 第 2 轮的流在 run.end 之前结束：本地再也没有事件可等。
+    }),
+  } as unknown as LodestarClient
+
+  const scope = effectScope()
+  const run = scope.run(() => useLodestarRun(client))!
+  await run.start('第一句')
+  await flushPromises()
+  await new Promise((resolve) => setTimeout(resolve, RECONCILE_RETRY_WAIT_MS))
+  expect(run.status.value).toBe('completed')
+
+  run.reset()
+  await run.start('第二句')
+  await flushPromises()
+  await new Promise((resolve) => setTimeout(resolve, RECONCILE_RETRY_WAIT_MS))
+
+  // 库两次都读回 Running：这一轮只能停在「待确认」，不得声称已完成。
+  expect(run.status.value).toBe('verifying')
+  const terminal = run.terminal.value as { authoritative?: boolean; provisionalStatus?: string } | undefined
+  expect(terminal?.authoritative).not.toBe(true)
+  expect(terminal?.provisionalStatus ?? 'absent').not.toBe('completed')
+  scope.stop()
+})

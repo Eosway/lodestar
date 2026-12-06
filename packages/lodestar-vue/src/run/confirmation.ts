@@ -1,28 +1,44 @@
-import { LodestarError, type ConfirmationDecision, type ConfirmationRequest, type LodestarClient } from '@eosway/lodestar-client/contract'
-import { type Ref, type ShallowRef } from 'vue'
+import { LodestarError, type ConfirmationDecision, type ConfirmationOutcome, type LodestarClient } from '@eosway/lodestar-client/contract'
 
-import type { LodestarConfirmationResult, LodestarTerminalStatus, LodestarUiError } from '../types.js'
+import type { LodestarConfirmationResult, LodestarTerminalStatus } from '../types.js'
 import { uiError } from './errors.js'
 import type { RunState } from './state.js'
-import { outcomeOf, parseExpiry } from './terminal.js'
 
 /** 确认倒计时的刷新间隔：界面显示到秒，1s 足够；不引入定时库。 */
 const CONFIRMATION_TICK_MS = 1000
 
-/** 确认组所需的一切：状态对象、客户端，以及它读写的那几个 ref 与终态校正的入口。 */
-export interface ConfirmationDeps {
+/** 服务端可能记录下来的四种结论；409 的 body 里带的 `decision` 只会是其中之一。 */
+const CONFIRMATION_OUTCOMES: readonly ConfirmationOutcome[] = ['confirm', 'comment', 'cancel', 'expired']
+
+/** 从 409 的 body 里取服务端既有结论；拿不到就返回 `undefined`（服务端个别竞态确实不给）。 */
+function outcomeOf(details: unknown): ConfirmationOutcome | undefined {
+  if (typeof details !== 'object' || details === null) return undefined
+  const decision = (details as { decision?: unknown }).decision
+  return typeof decision === 'string' && (CONFIRMATION_OUTCOMES as readonly string[]).includes(decision) ? (decision as ConfirmationOutcome) : undefined
+}
+
+/** 解析 `expiresAt`；缺失或非法返回 `null`——不抛错，界面自行决定不显示倒计时。 */
+function parseExpiry(expiresAt: unknown): number | null {
+  if (typeof expiresAt !== 'string') return null
+  const at = Date.parse(expiresAt)
+  return Number.isFinite(at) ? at : null
+}
+
+/**
+ * 确认组所需的注入面：**只有从 `run` 之外来的东西**。
+ *
+ * 状态与 ref 一律从 `run` 上取，理由同 `TerminalDeps`：同一份状态被拆成两个名字传进来，
+ * 传错一个 ref 是类型系统拦不住的合法错误。
+ */
+interface ConfirmationDeps {
   run: RunState
   client: LodestarClient
-  pendingConfirmation: Ref<ConfirmationRequest | null>
-  confirmationResult: ShallowRef<LodestarConfirmationResult | undefined>
-  confirmationRemainingMs: ShallowRef<number | null>
-  error: ShallowRef<LodestarUiError | undefined>
-  runId: Ref<string | undefined>
   startReconcile: (myGeneration: number, targetRunId: string, eventStatus: LodestarTerminalStatus | undefined) => Promise<void>
 }
 
 export function createConfirmationOps(deps: ConfirmationDeps) {
-  const { run, client, pendingConfirmation, confirmationResult, confirmationRemainingMs, error, runId, startReconcile } = deps
+  const { run, client, startReconcile } = deps
+  const { pendingConfirmation, confirmationResult, confirmationRemainingMs, error, runId } = run
 
   /** 重算剩余毫秒；到 0 停表但**不动任何状态**：收弹窗是服务端 `confirmation.expired` 的事。 */
   function refreshRemaining(expiresAtMs: number): void {
@@ -44,18 +60,6 @@ export function createConfirmationOps(deps: ConfirmationDeps) {
     run.confirmationTimer = setInterval(() => refreshRemaining(expiresAtMs), CONFIRMATION_TICK_MS)
     // Node 的 interval 会把进程吊住；浏览器里是 number，没有 unref，故只在存在时调用。
     ;(run.confirmationTimer as unknown as { unref?: () => void }).unref?.()
-  }
-
-  /**
-   * 清掉待确认项。
-   *
-   * 判定「这一轮确认已经过去」只靠事件流，不看本地是否提交过：用户可能在别的标签页确认、
-   * 也可能提交失败后服务端照样推进。留着不清会让弹窗在结论已定后还挂着。
-   */
-  function clearPendingConfirmation(): void {
-    pendingConfirmation.value = null
-    run.stopConfirmationTimer()
-    confirmationRemainingMs.value = null
   }
 
   /**
@@ -94,7 +98,7 @@ export function createConfirmationOps(deps: ConfirmationDeps) {
 
       const result: LodestarConfirmationResult = { confirmationId, decision: response.decision, origin: 'submitted' }
       confirmationResult.value = result
-      if (pendingConfirmation.value?.confirmationId === confirmationId) clearPendingConfirmation()
+      if (pendingConfirmation.value?.confirmationId === confirmationId) run.clearPendingConfirmation()
       error.value = undefined
       run.errorConfirmationId = undefined
       // 流已经断了：这一轮的终态没有事件可等，POST 被接受不等于 run 已经成功。
@@ -112,12 +116,12 @@ export function createConfirmationOps(deps: ConfirmationDeps) {
           origin: 'already-decided',
         }
         confirmationResult.value = result
-        if (pendingConfirmation.value?.confirmationId === confirmationId) clearPendingConfirmation()
+        if (pendingConfirmation.value?.confirmationId === confirmationId) run.clearPendingConfirmation()
         return result
       }
 
       if (caught instanceof LodestarError && caught.code === 'confirmation_not_found') {
-        if (pendingConfirmation.value?.confirmationId === confirmationId) clearPendingConfirmation()
+        if (pendingConfirmation.value?.confirmationId === confirmationId) run.clearPendingConfirmation()
       }
       // 这条报错属于这张卡：同一张卡重发时要留着，换了一张卡才算过期。
       run.errorConfirmationId = confirmationId
@@ -141,5 +145,5 @@ export function createConfirmationOps(deps: ConfirmationDeps) {
 
   const cancel = () => submitConfirmation('cancel')
 
-  return { refreshRemaining, startConfirmationTimer, clearPendingConfirmation, submitConfirmation, confirm, reject, cancel }
+  return { startConfirmationTimer, confirm, reject, cancel }
 }

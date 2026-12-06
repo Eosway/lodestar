@@ -1,0 +1,275 @@
+import { describe, expect, it } from 'vitest'
+
+import { createRunState, type RunState } from '../src/run/state.js'
+
+/** 表里不列方法：函数的「复位」没有可断言的取值。 */
+type Field = Exclude<keyof RunState, 'stopConfirmationTimer' | 'clearPendingConfirmation' | 'resetState'>
+
+interface Spec {
+  /** 初始值（新建实例的取值）。 */
+  initial: unknown
+  /** 把它改成与初始值不同的值。 */
+  set(state: RunState): void
+  read(state: RunState): unknown
+  /**
+   * `resetState()` 之后的取值。
+   *
+   * 显式写出「保留」的字段也算一种声明：复位是**选择**，不是「全都清掉」——把保留项写成
+   * 与初始值相同的 `undefined` 会让「本该保留的被误清」也全绿。
+   */
+  afterReset: unknown
+}
+
+const KEPT = Symbol('kept')
+
+/**
+ * 复位表：每个字段一行。
+ *
+ * 这张表的类型是 `Record<Field, Spec>`，`Field` 由 `keyof RunState` 推出——**新增一个字段，
+ * 编译期就要求这里补一行**。`7604a80` 漏掉 `confirmationRemainingMs`、以及 `eventTerminal`
+ * 长期没人断言，都是因为没有这样一张必须穷举的表。
+ */
+const TABLE: Record<Field, Spec> = {
+  status: {
+    initial: 'idle',
+    set: (state) => {
+      state.status.value = 'streaming'
+    },
+    read: (state) => state.status.value,
+    // 复位只清「属于某一轮的数据」；status 由调用方决定（reset() 显式写 idle）。
+    afterReset: 'streaming',
+  },
+  terminal: {
+    initial: undefined,
+    set: (state) => {
+      state.terminal.value = { authoritative: false, source: 'event', provisionalStatus: 'completed', reason: 'read-in-flight' }
+    },
+    read: (state) => state.terminal.value,
+    afterReset: undefined,
+  },
+  runId: {
+    initial: undefined,
+    set: (state) => {
+      state.runId.value = 'run-1'
+    },
+    read: (state) => state.runId.value,
+    afterReset: undefined,
+  },
+  lastEventId: {
+    initial: undefined,
+    set: (state) => {
+      state.lastEventId.value = '7'
+    },
+    read: (state) => state.lastEventId.value,
+    afterReset: undefined,
+  },
+  messages: {
+    initial: [],
+    set: (state) => {
+      state.messages.value.push({ id: 'user-1', role: 'user', text: '查报警' })
+    },
+    read: (state) => state.messages.value,
+    afterReset: [],
+  },
+  tools: {
+    initial: [],
+    set: (state) => {
+      state.tools.value.push({ id: 'tool-1', name: 'alarm.query', kind: 'business.query', status: 'running' })
+    },
+    read: (state) => state.tools.value,
+    afterReset: [],
+  },
+  error: {
+    initial: undefined,
+    set: (state) => {
+      state.error.value = { code: 'STREAM_ERROR', message: '断了' }
+    },
+    read: (state) => state.error.value,
+    afterReset: undefined,
+  },
+  pendingConfirmation: {
+    initial: null,
+    set: (state) => {
+      state.pendingConfirmation.value = {
+        confirmationId: 'c-1',
+        stepIndex: 1,
+        tool: 'alarm.close',
+        riskLevel: 'R2',
+        argsRedacted: {},
+        summary: '关闭报警',
+        expiresAt: '2026-12-06T00:02:00.000Z',
+      }
+    },
+    read: (state) => state.pendingConfirmation.value,
+    afterReset: null,
+  },
+  confirmationResult: {
+    initial: undefined,
+    set: (state) => {
+      state.confirmationResult.value = { confirmationId: 'c-1', decision: 'confirm', origin: 'submitted' }
+    },
+    read: (state) => state.confirmationResult.value,
+    afterReset: undefined,
+  },
+  confirmationRemainingMs: {
+    initial: null,
+    set: (state) => {
+      state.confirmationRemainingMs.value = 42_000
+    },
+    read: (state) => state.confirmationRemainingMs.value,
+    afterReset: null,
+  },
+  confirmationTimer: {
+    initial: undefined,
+    set: (state) => {
+      state.confirmationTimer = setInterval(() => {}, 1_000)
+    },
+    read: (state) => state.confirmationTimer,
+    // 复位顺手停表：留着一个继续写的 interval 会让下一轮带着旧数字起算。
+    afterReset: undefined,
+  },
+  confirmationInFlight: {
+    initial: undefined,
+    set: (state) => {
+      state.confirmationInFlight = { confirmationId: 'c-1', promise: Promise.resolve(undefined) }
+    },
+    read: (state) => state.confirmationInFlight,
+    // 一轮的提交不可能属于下一轮：留着它会当作「同一张卡还在飞」而不再发请求。
+    afterReset: undefined,
+  },
+  errorConfirmationId: {
+    initial: undefined,
+    set: (state) => {
+      state.errorConfirmationId = 'c-1'
+    },
+    read: (state) => state.errorConfirmationId,
+    afterReset: undefined,
+  },
+  controller: {
+    initial: undefined,
+    set: (state) => {
+      state.controller = new AbortController()
+    },
+    read: (state) => state.controller,
+    // 中止才是作废 controller 的入口（`abortActive()`）；复位不该悄悄吞掉一个还能用的信号。
+    afterReset: KEPT,
+  },
+  generation: {
+    initial: 0,
+    set: (state) => {
+      state.generation += 1
+    },
+    read: (state) => state.generation,
+    // 单调递增：回到 0 会让「这一代是否已作废」的判据把旧回调当成新的。
+    afterReset: KEPT,
+  },
+  latestStart: {
+    initial: 0,
+    set: (state) => {
+      state.latestStart += 1
+    },
+    read: (state) => state.latestStart,
+    // 同上：它是「第几轮」的序号，不是「当前轮的数据」。
+    afterReset: KEPT,
+  },
+  sawRunEnd: {
+    initial: false,
+    set: (state) => {
+      state.sawRunEnd = true
+    },
+    read: (state) => state.sawRunEnd,
+    afterReset: false,
+  },
+  eventTerminal: {
+    initial: undefined,
+    set: (state) => {
+      state.eventTerminal = 'completed'
+    },
+    read: (state) => state.eventTerminal,
+    // 上一轮的事件终态绝不能被下一轮当成「事件视图」：那会让仍在跑的 run 被标成已完成。
+    afterReset: undefined,
+  },
+  streamLost: {
+    initial: false,
+    set: (state) => {
+      state.streamLost = true
+    },
+    read: (state) => state.streamLost,
+    afterReset: false,
+  },
+  reconcileInFlight: {
+    initial: undefined,
+    set: (state) => {
+      state.reconcileInFlight = Promise.resolve()
+    },
+    read: (state) => state.reconcileInFlight,
+    afterReset: undefined,
+  },
+  replayableSubmission: {
+    initial: undefined,
+    set: (state) => {
+      state.replayableSubmission = { text: '查报警', key: 'k-1' }
+    },
+    read: (state) => state.replayableSubmission,
+    // 它是「可能已到达服务端的提交」，清空条件是「结果已知」；`reset()` 负责清，`resetState()` 不碰。
+    afterReset: KEPT,
+  },
+  recoveredRunId: {
+    initial: undefined,
+    set: (state) => {
+      state.recoveredRunId.value = 'run-1'
+    },
+    read: (state) => state.recoveredRunId.value,
+    afterReset: undefined,
+  },
+}
+
+const KEYS = Object.keys(TABLE) as Field[]
+
+describe('createRunState', () => {
+  it.each(KEYS)('%s starts at its initial value', (field) => {
+    const spec = TABLE[field]
+    expect(spec.read(createRunState())).toEqual(spec.initial)
+  })
+
+  it.each(KEYS)('resetState() puts %s back where the table says', (field) => {
+    const spec = TABLE[field]
+    const state = createRunState()
+    spec.set(state)
+    const before = spec.read(state)
+
+    state.resetState()
+
+    const after = spec.read(state)
+    expect(after).toEqual(spec.afterReset === KEPT ? before : spec.afterReset)
+    state.stopConfirmationTimer()
+  })
+
+  it('keeps the fields that are not per-round data', () => {
+    const state = createRunState()
+    state.generation = 3
+    state.latestStart = 2
+    state.status.value = 'streaming'
+    state.replayableSubmission = { text: '查报警', key: 'k-1' }
+
+    state.resetState()
+
+    expect(state.generation).toBe(3)
+    expect(state.latestStart).toBe(2)
+    expect(state.status.value).toBe('streaming')
+    expect(state.replayableSubmission).toEqual({ text: '查报警', key: 'k-1' })
+  })
+
+  it('clearPendingConfirmation() drops the card and its countdown together', () => {
+    const state = createRunState()
+    TABLE.pendingConfirmation.set(state)
+    TABLE.confirmationRemainingMs.set(state)
+    TABLE.confirmationTimer.set(state)
+
+    state.clearPendingConfirmation()
+
+    expect(state.pendingConfirmation.value).toBeNull()
+    expect(state.confirmationRemainingMs.value).toBeNull()
+    expect(state.confirmationTimer).toBeUndefined()
+  })
+})

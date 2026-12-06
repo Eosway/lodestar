@@ -41,6 +41,16 @@ export interface RunState {
   reconcileInFlight: Promise<void> | undefined
   replayableSubmission: { text: string; key: string } | undefined
   stopConfirmationTimer(): void
+  /**
+   * 清掉待确认项与它的倒计时。
+   *
+   * 判定「这一轮确认已经过去」只靠事件流，不看本地是否提交过：用户可能在别的标签页确认、
+   * 也可能提交失败后服务端照样推进。留着不清会让弹窗在结论已定后还挂着。
+   *
+   * 这里放唯一一份实现：`resetState()` 复位的是同一组字段，两处各写一份的结果就是
+   * `46a82d1` 那个缺陷——复位点了，倒计时没跟着清。
+   */
+  clearPendingConfirmation(): void
   resetState(): void
 }
 
@@ -120,6 +130,7 @@ export function createRunState(): RunState {
      */
     recoveredRunId: ref<string>(),
     stopConfirmationTimer,
+    clearPendingConfirmation,
     resetState,
   }
 
@@ -127,6 +138,12 @@ export function createRunState(): RunState {
     if (state.confirmationTimer === undefined) return
     clearInterval(state.confirmationTimer)
     state.confirmationTimer = undefined
+  }
+
+  function clearPendingConfirmation(): void {
+    state.pendingConfirmation.value = null
+    stopConfirmationTimer()
+    state.confirmationRemainingMs.value = null
   }
 
   function resetState(): void {
