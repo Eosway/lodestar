@@ -1658,3 +1658,144 @@ it('a round that loses its stream before run.end never reuses the previous round
   expect(terminal?.provisionalStatus ?? 'absent').not.toBe('completed')
   scope.stop()
 })
+
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  let reject!: (reason: unknown) => void
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
+
+/** 第 1 轮发一条 `run.end` 就收口，第 2 轮的流一直开着（不触发任何校正）。 */
+function roundsClient(options: { getRun: (runId: string) => Promise<RunDetail>; onFirstRound?: (options: { onEvent: (event: SseEnvelope) => void }) => void }) {
+  let creates = 0
+  return {
+    createRun: vi.fn(async () => ({ runId: `run-${++creates}` })),
+    getRun: vi.fn(async (runId: string) => options.getRun(runId)),
+    subscribeEvents: vi.fn(async (runId: string, subscribe: { onEvent: (event: SseEnvelope) => void }) => {
+      if (runId === 'run-1') {
+        if (options.onFirstRound === undefined) {
+          subscribe.onEvent({ ...envelope(1, 'run.end', { status: 'completed' }), runId })
+          return
+        }
+        // 给了 `onFirstRound` 就把第 1 轮的流挂在打开状态：流一结束就会走 `markStreamLost` → 校正 → finalize。
+        options.onFirstRound(subscribe)
+        await new Promise(() => {})
+        return
+      }
+      await new Promise(() => {})
+    }),
+  } as unknown as LodestarClient
+}
+
+it('run.end lands status on verifying before it asks the store, so the intermediate state is never streaming', async () => {
+  const observed: string[] = []
+  // 读库发生在 `useLodestarRun()` 之后，但 `getRun` 要在建它之前交给 client：用一个格子穿过去。
+  const holder: { run?: ReturnType<typeof useLodestarRun> } = {}
+  const client = roundsClient({
+    getRun: async () => {
+      observed.push(holder.run!.status.value)
+      return runDetail('Completed')
+    },
+  })
+
+  const scope = effectScope()
+  const run = scope.run(() => useLodestarRun(client))!
+  holder.run = run
+  await run.start('查报警')
+  await flushPromises()
+
+  expect(observed).toEqual(['verifying'])
+  scope.stop()
+})
+
+it('a reconcile read that fails after the round was reset does not write into the next round', async () => {
+  const firstRead = deferred<RunDetail>()
+  const client = roundsClient({ getRun: async () => firstRead.promise })
+
+  const scope = effectScope()
+  const run = scope.run(() => useLodestarRun(client))!
+  await run.start('第一句')
+  await flushPromises()
+  expect(client.getRun).toHaveBeenCalledTimes(1)
+
+  run.reset()
+  void run.start('第二句')
+  await flushPromises()
+
+  // 第 1 轮的读现在才失败：这一代的代际已经作废，任何 terminal 写入都会落到新一轮的界面上。
+  firstRead.reject(new Error('读失败'))
+  await flushPromises()
+  await flushPromises()
+
+  expect(run.terminal.value).toBeUndefined()
+  expect(run.status.value).not.toBe('completed')
+  scope.stop()
+})
+
+it('a reconcile read that lands after the round was reset does not settle the next round', async () => {
+  const firstRead = deferred<RunDetail>()
+  const client = roundsClient({ getRun: async () => firstRead.promise })
+
+  const scope = effectScope()
+  const run = scope.run(() => useLodestarRun(client))!
+  await run.start('第一句')
+  await flushPromises()
+
+  run.reset()
+  void run.start('第二句')
+  await flushPromises()
+
+  firstRead.resolve(runDetail('Completed'))
+  await flushPromises()
+  await flushPromises()
+
+  expect(run.terminal.value).toBeUndefined()
+  expect(run.status.value).not.toBe('completed')
+  scope.stop()
+})
+
+it('a confirmation that resolves after the round was reset does not write its result into the next round', async () => {
+  const submit = deferred<{ confirmationId: string; decision: 'confirm'; expiresAt: string }>()
+  const client = roundsClient({
+    getRun: async () => runDetail('Completed'),
+    // 第 1 轮的流不结束（只发一张卡就挂着）：流一结束就会走 `markStreamLost` → 校正 → finalize 收卡，
+    // 测不到「提交迟到的代际」这一支。
+    onFirstRound: (subscribe) =>
+      subscribe.onEvent(
+        envelope(1, 'confirmation.required', {
+          confirmationId: 'c-1',
+          stepIndex: 1,
+          tool: 'alarm.close',
+          riskLevel: 'R2',
+          argsRedacted: {},
+          summary: '关闭报警',
+          expiresAt: '2099-01-01T00:00:00.000Z',
+        })
+      ),
+  })
+  ;(client as unknown as { confirmRun: unknown }).confirmRun = vi.fn(async () => submit.promise)
+
+  const scope = effectScope()
+  const run = scope.run(() => useLodestarRun(client))!
+  void run.start('第一句')
+  await flushPromises()
+  expect(run.pendingConfirmation.value?.confirmationId).toBe('c-1')
+
+  const inflight = run.confirm()
+  await flushPromises()
+  run.reset()
+  void run.start('第二句')
+  await flushPromises()
+
+  submit.resolve({ confirmationId: 'c-1', decision: 'confirm', expiresAt: '2099-01-01T00:00:00.000Z' })
+  await inflight
+  await flushPromises()
+
+  expect(run.confirmationResult.value).toBeUndefined()
+  expect(run.pendingConfirmation.value).toBeNull()
+  scope.stop()
+})

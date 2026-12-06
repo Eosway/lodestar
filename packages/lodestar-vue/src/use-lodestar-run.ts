@@ -112,25 +112,30 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
   /**
    * 事件处理的顺序契约（改这个 switch 之前先读这张表）。
    *
-   * | case | 依赖的前置 | 顺序约束 |
-   * | --- | --- | --- |
-   * | 全部 | `myGeneration === run.generation` 且 `event.runId === expectedRunId` | 守卫必须最先：代已作废或 run 不匹配的事件一个字段都不许写 |
-   * | `message.delta` / `message.end` | `messages` 末条是 `streaming` 的 assistant | 不带 `streaming` 的末条要新开一条；`message.end` 只覆盖文本，不新建气泡 |
-   * | `tool.start` | 无 | 入栈即 `running`；`toolCallId` 缺失时才退化成 `tool-${seq}` |
-   * | `tool.end` | 同 id 的 `tool.start` 已在栈上 | 先定位再改状态：找不到就丢弃（不能凭空造一张卡） |
-   * | `confirmation.required` | 无 | 清「不属于新卡」的旧错误 → 落新卡 → 清旧结论 → 重开倒计时；四步顺序固定，倒计时依赖新卡已落 |
-   * | `confirmation.expired` | 当前挂起项与新卡同 `confirmationId` | 先比对再收：上一轮的过期通知不许收掉刚弹出的新卡 |
-   * | `error` | 无 | 写 `error` 并清 `errorConfirmationId`：流里的错误不属于任何卡，下一张卡到达时该被清掉 |
-   * | `run.end` | 无 | 见下方五步 |
+   * 图例：**「守着」= 有测试能为它变红**；**「现状」= 只是当前写法如此，没有测试拦着改动**。
    *
-   * `run.end` 的五步，每步都有它必须在那里的理由：
+   * | case | 依赖的前置 | 约束 | 性质 |
+   * | --- | --- | --- | --- |
+   * | 全部 | `myGeneration === run.generation` 且 `event.runId === expectedRunId` | 守卫必须最先：代已作废或 run 不匹配的事件一个字段都不许写 | 守着（迟到读/迟到提交各有用例） |
+   * | `message.delta` | 无 | 末条是 `streaming` 的 assistant 就续写，否则新开一条 `streaming` 气泡 | 守着 |
+   * | `message.end` | 无 | 末条是 assistant → 覆盖文本并关掉 `streaming`；**末条不是 assistant 且文本非空 → 新开一条（不置 `streaming`）**；末条不是 assistant 且文本为空 → 什么都不做 | 现状（「新开一条」这半句没有专测） |
+   * | `tool.start` | 无 | 先 `clearPendingConfirmation()`：工具已经开始跑，那张确认卡不可能再是当前焦点；再入栈 `running`，`toolCallId` 缺失时退化成 `tool-${seq}` | 现状（清卡这一步无专测） |
+   * | `tool.end` | 栈上有可匹配的 `tool.start` | 先 `clearPendingConfirmation()`（工具已出结果，卡不再是焦点）；有 `toolCallId` 按 id 找，**没有时按 `name` + `running` 从尾部反向找最近一张**；找不到就丢弃，不凭空造卡 | 现状（反向匹配无专测） |
+   * | `confirmation.required` | 无 | 清「不属于新卡」的旧错误 → 落新卡 → 清旧结论 → 重开倒计时 | 现状（四步先后无测试；`startConfirmationTimer` 只吃入参，提到落卡之前仍全绿） |
+   * | `confirmation.expired` | 当前挂起项与新卡同 `confirmationId` | 先比对再收：上一轮的过期通知不许收掉刚弹出的新卡 | 守着 |
+   * | `error` | 无 | 写 `error` 并清 `errorConfirmationId`：流里的错误不属于任何卡，下一张卡到达时该被清掉 | 守着 |
+   * | `run.end` | 无 | 见下方五步 | 见各步标注 |
    *
-   * 1. `clearPendingConfirmation()`：结论已定，那张卡不可能再被采用；
-   * 2. `sawRunEnd = true`：它是「流正常收口」的唯一证据，`start()` 事后靠它区分「读完」与「提前断」；
-   * 3. 补 `answer` 气泡：只在还没有任何非空 assistant 文本时补，否则会与 `message.end` 重复；
-   * 4. `eventTerminal = payload.status` + `markProvisional`：先给事件视图供渲染，权威性留给校正；
-   * 5. `status = 'verifying'` 后发校正：`status` 必须在校正**之前**落到 `verifying`，否则校正回来时
-   *    「先落 status 再落 terminal」的不变式会在中间态被观察到。事件流只说「结束了」，不说成功与否。
+   * `run.end` 的五步：
+   *
+   * 1. `clearPendingConfirmation()`：结论已定，那张卡不可能再被采用 —— **守着**（run.end 后卡消失）；
+   * 2. `sawRunEnd = true`：它是「流正常收口」的唯一证据，`start()` 事后靠它区分「读完」与「提前断」—— 现状（与
+   *    `markStreamLost` 里 `authoritative` 早退互相掩盖，删任一条都全绿）；
+   * 3. 补 `answer` 气泡：只在还没有任何非空 assistant 文本时补，否则会与 `message.end` 重复 —— 守着；
+   * 4. `eventTerminal = payload.status` + 条件 `markProvisional`（仅当还没有权威结论）：先给事件视图供渲染，
+   *    权威性留给校正 —— 守着；
+   * 5. `status = 'verifying'` **先于**发校正：校正读库时观察到的必须是 `verifying`，否则界面会把「已收口但未定论」
+   *    的中间态当成 `streaming` —— **守着**（`run.end` 落 `verifying` 早于 `getRun` 被调用那条用例）。
    */
   function handleEvent(event: SseEnvelope, myGeneration: number, expectedRunId: string): void {
     if (myGeneration !== run.generation || event.runId !== expectedRunId) return

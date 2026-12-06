@@ -162,6 +162,9 @@ export function createRunState(): RunState {
     state.confirmationInFlight = undefined
     state.errorConfirmationId = undefined
     state.eventTerminal = undefined
+    state.status.value = 'idle'
+    state.controller = undefined
+    state.replayableSubmission = undefined
     state.reconcileInFlight = undefined
     state.sawRunEnd = false
     state.streamLost = false

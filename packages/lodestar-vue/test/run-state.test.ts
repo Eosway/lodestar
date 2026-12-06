@@ -36,8 +36,8 @@ const TABLE: Record<Field, Spec> = {
       state.status.value = 'streaming'
     },
     read: (state) => state.status.value,
-    // 复位只清「属于某一轮的数据」；status 由调用方决定（reset() 显式写 idle）。
-    afterReset: 'streaming',
+    // 它描述的是「当前这一轮处于哪个相位」，属于轮内数据：清成 `idle`。
+    afterReset: 'idle',
   },
   terminal: {
     initial: undefined,
@@ -151,8 +151,9 @@ const TABLE: Record<Field, Spec> = {
       state.controller = new AbortController()
     },
     read: (state) => state.controller,
-    // 中止才是作废 controller 的入口（`abortActive()`）；复位不该悄悄吞掉一个还能用的信号。
-    afterReset: KEPT,
+    // 防御式清掉：现有两个调用点都在 `abortActive()` 之后，此刻它必为 `undefined`；
+    // 但 `resetState()` 是公开方法，第三个调用点未必先 abort，留下的引用会指向一轮已经没人跟的 run。
+    afterReset: undefined,
   },
   generation: {
     initial: 0,
@@ -160,7 +161,8 @@ const TABLE: Record<Field, Spec> = {
       state.generation += 1
     },
     read: (state) => state.generation,
-    // 单调递增：回到 0 会让「这一代是否已作废」的判据把旧回调当成新的。
+    // **行为必需**（实测：改成复位 → 56 条红，含 `a lookup returning after the round was invalidated…`）：
+    // 它是「这一代是否已作废」的唯一判据，回到 0 会让上一代的迟到回调被当成新的一代。
     afterReset: KEPT,
   },
   latestStart: {
@@ -169,7 +171,8 @@ const TABLE: Record<Field, Spec> = {
       state.latestStart += 1
     },
     read: (state) => state.latestStart,
-    // 同上：它是「第几轮」的序号，不是「当前轮的数据」。
+    // **行为必需**（实测：改成复位 → 4 条红）：它是「第几轮」的序号，与 `generation` 正交——
+    // `abortActive()` 会推进 generation，所以只有它分得出「这一轮被中止」与「用户又发了下一句」。
     afterReset: KEPT,
   },
   sawRunEnd: {
@@ -211,8 +214,8 @@ const TABLE: Record<Field, Spec> = {
       state.replayableSubmission = { text: '查报警', key: 'k-1' }
     },
     read: (state) => state.replayableSubmission,
-    // 它是「可能已到达服务端的提交」，清空条件是「结果已知」；`reset()` 负责清，`resetState()` 不碰。
-    afterReset: KEPT,
+    // `start()` 在 `resetState()` 之前已把键读进局部 `replayKey`，失败分支还会写回，故这里清掉无行为差异。
+    afterReset: undefined,
   },
   recoveredRunId: {
     initial: undefined,
@@ -245,19 +248,15 @@ describe('createRunState', () => {
     state.stopConfirmationTimer()
   })
 
-  it('keeps the fields that are not per-round data', () => {
+  it('keeps only the two counters that must never go backwards', () => {
     const state = createRunState()
     state.generation = 3
     state.latestStart = 2
-    state.status.value = 'streaming'
-    state.replayableSubmission = { text: '查报警', key: 'k-1' }
 
     state.resetState()
 
     expect(state.generation).toBe(3)
     expect(state.latestStart).toBe(2)
-    expect(state.status.value).toBe('streaming')
-    expect(state.replayableSubmission).toEqual({ text: '查报警', key: 'k-1' })
   })
 
   it('clearPendingConfirmation() drops the card and its countdown together', () => {
