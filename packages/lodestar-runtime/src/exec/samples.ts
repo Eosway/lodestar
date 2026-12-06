@@ -1,15 +1,5 @@
-import { evaluateAssertion } from '@eosway/lodestar-core'
-
 import { redact, summarizeOutput } from '../redact.js'
 import type { RegisteredTool } from '../registry.js'
-
-export function safeAssertion(data: unknown, assertion: Parameters<typeof evaluateAssertion>[1]): boolean {
-  try {
-    return evaluateAssertion(data, assertion)
-  } catch {
-    return false
-  }
-}
 
 export interface InputSample {
   readonly input?: { readonly value: unknown; readonly truncated: boolean }

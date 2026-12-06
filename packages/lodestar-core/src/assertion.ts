@@ -142,3 +142,14 @@ export function evaluateAssertion(data: unknown, assertion: Assertion): boolean 
 
   return checked ? true : values.some((value) => value !== undefined)
 }
+
+/**
+ * 求值断言，但把「断言本身写坏了」折成 `false`：调用方要的是「这条没通过」，不是进程崩掉。
+ */
+export function safeAssertion(data: unknown, assertion: Assertion): boolean {
+  try {
+    return evaluateAssertion(data, assertion)
+  } catch {
+    return false
+  }
+}

@@ -1,4 +1,4 @@
-import { authorize, compose } from '@eosway/lodestar-core'
+import { authorize, compose, safeAssertion } from '@eosway/lodestar-core'
 import { describeError, isWriteKind, type ErrorCode } from '@eosway/lodestar-spec'
 
 import { hashInput } from '../audit.js'
@@ -10,7 +10,6 @@ import { DEFAULT_STEP_PURPOSE, type RuntimeContext } from './contracts.js'
 import { nextAuditId } from './audit-id.js'
 import { httpErrorCode, transportErrorCode } from './errors.js'
 import { buildRequest } from './request.js'
-import { safeAssertion } from './samples.js'
 
 export interface VerificationOutcome {
   readonly ok: boolean

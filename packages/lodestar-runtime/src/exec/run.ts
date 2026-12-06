@@ -1,4 +1,4 @@
-import { authorize, compose } from '@eosway/lodestar-core'
+import { authorize, compose, safeAssertion } from '@eosway/lodestar-core'
 import { describeError, ERROR_HTTP_STATUS, isWriteKind, type ErrorCode } from '@eosway/lodestar-spec'
 
 import { hashInput } from '../audit.js'
@@ -14,7 +14,7 @@ import { httpErrorCode, transportErrorCode } from './errors.js'
 import { recordFailure } from './record.js'
 import { buildRequest } from './request.js'
 import { retryableCodesOf } from './retry.js'
-import { safeAssertion, sampleInput, sampleOutput, withRedactFlag } from './samples.js'
+import { sampleInput, sampleOutput, withRedactFlag } from './samples.js'
 import { verify } from './verify.js'
 
 /**
