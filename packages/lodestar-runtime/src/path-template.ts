@@ -29,7 +29,7 @@ export function placeholdersOf(path: string): string[] {
  * 点段不是资源标识，不能当占位值。
  *
  * `encodeURIComponent` 不改写 `.` 与 `..`，而 WHATWG URL 解析会把它们归一掉：
- * `new URL('http://h/api/device/..')` 的 pathname 是 `/api/`。声明路径 `/api/device/{id}`
+ * `new URL('http://h/device/..')` 的 pathname 是 `/`。声明路径 `/device/{id}`
  * 与真实出站路径于是分叉，按声明串做的覆盖判定（方法 + 路径）根本看不见这次分叉。
  *
  * 不去编码点来绕：`%2E%2E` 编码一次后是 `%252E%252E`，本来就不会被归一；反过来说，

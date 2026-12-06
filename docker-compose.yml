@@ -27,10 +27,15 @@ services:
       NODE_ENV: 'production'
 
       # 必填项缺一个就让 compose 报错，而不是起一个坏容器
-      BACKEND_BASE_URL: '${BACKEND_BASE_URL:?set BACKEND_BASE_URL (业务后端基址，不带尾部 /api)}'
+      BACKEND_BASE_URL: '${BACKEND_BASE_URL:?set BACKEND_BASE_URL (业务后端基址，要含网关前缀，如 https://host:3100/api；资产里的 path 不带前缀)}'
       MODEL_BASE_URL: '${MODEL_BASE_URL:?set MODEL_BASE_URL}'
       MODEL_API_KEY: '${MODEL_API_KEY:?set MODEL_API_KEY}'
       MODEL_ID: '${MODEL_ID:?set MODEL_ID}'
+
+      # 思考型模型会把配额花在 reasoning 上：留空则用 provider 默认值，
+      # 正文可能在工具调用前后被截断，所以显式给足。
+      MODEL_MAX_TOKENS: '${MODEL_MAX_TOKENS:-2048}'
+      MODEL_CONTEXT_WINDOW: '${MODEL_CONTEXT_WINDOW:-131072}'
 
       # 身份：header 模式绑非回环地址必须声明可信网关，否则进程拒绝启动
       IDENTITY_MODE: '${IDENTITY_MODE:-header}'

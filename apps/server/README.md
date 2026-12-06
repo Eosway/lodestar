@@ -48,12 +48,14 @@ pi 的使用登记见 `fixtures/pi-surface/`。
 
 ```powershell
 $env:CAPSET_DIR="D:\path\to\water-alarm-capset"
-$env:BACKEND_BASE_URL="https://your-backend"
+$env:BACKEND_BASE_URL="https://your-backend/api"
 $env:PORT="8080"
 $env:HOST="127.0.0.1"
 $env:LOG_LEVEL="info"
 pnpm --filter @eosway/lodestar-server run start
 ```
+
+`BACKEND_BASE_URL` 是「前缀」，资产里的 `path` 是「应用内路径」，两者直接拼接。网关前缀（如 `/api`）写在这里，**不要写进资产**——资产要能换一个部署继续用。
 
 能力集目录结构：
 
