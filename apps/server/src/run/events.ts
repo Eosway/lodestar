@@ -1,8 +1,8 @@
-import { isTerminal } from '@eosway/lodestar-spec'
+import { isTerminal, RUN_END_STATUSES } from '@eosway/lodestar-spec'
 import type { SseEnvelope } from '@eosway/lodestar-spec'
 
 import type { RunEventRecord, RunStore } from '../store/index.js'
-import type { RunEventDraft, RunHubContext, RunState, RunSubscription } from './contracts.js'
+import type { RunEndStatus, RunEventDraft, RunHubContext, RunState, RunSubscription } from './contracts.js'
 
 /** 序列化：库里的事件记录 → SSE 帧。 */
 export function toEnvelope(record: RunEventRecord): SseEnvelope {
@@ -146,8 +146,11 @@ export function createEmit(deps: { store: RunStore; state: RunState; onFailed: (
     queueEventWrite(store, state, envelope)
 
     if (envelope.type === 'run.end') {
-      const status = (envelope.payload as { status?: unknown } | undefined)?.status
-      if (status === 'completed' || status === 'failed' || status === 'cancelled') state.runEndStatus ??= status
+      const payload = envelope.payload as { status?: unknown } | undefined
+      const status = payload?.status
+      // 词表只有一个真相（spec 的 `RUN_END_STATUSES`）：手抄三值会让 `expired` 静默丢失，
+      // 而这里丢掉的正是 `#finalizeRun` 判定终态的唯一依据。
+      if (typeof status === 'string' && (RUN_END_STATUSES as readonly string[]).includes(status)) state.runEndStatus ??= status as RunEndStatus
       if (status === 'failed') onFailed()
     }
 

@@ -1,7 +1,7 @@
 import type { StreamFn } from '@earendil-works/pi-agent-core'
 import type { Api, Model } from '@earendil-works/pi-ai'
 import type { AuditSink, ConfirmationReply, ConfirmationGate, RuntimeContext, RuntimeTask, ToolRegistry, Transport } from '@eosway/lodestar-runtime'
-import { describeError, type SseEnvelope, type TaskStatus, type ConfirmationRequiredPayload } from '@eosway/lodestar-spec'
+import { describeError, type RunEndStatus, type SseEnvelope, type TaskStatus, type ConfirmationRequiredPayload } from '@eosway/lodestar-spec'
 import { EventTranslator, createAgent } from '@eosway/lodestar-runtime'
 
 import type { ConfirmationRequestView, ConfirmationSession } from './run/index.js'
@@ -121,7 +121,8 @@ export function resolveRunStatus(attempted: number, succeeded: number): 'complet
 
 /** `run.end` 的终态；`error` 有值时要先发一条 `error` 事件再发 `run.end`。 */
 export interface TerminalOutcome {
-  readonly status: 'completed' | 'failed' | 'cancelled'
+  /** 词表由 spec 的 `RUN_END_STATUSES` 推导：这里再写一遍就是第二个真相。 */
+  readonly status: RunEndStatus
   readonly error?: { readonly code: 'TIMEOUT' | 'INTERNAL'; readonly message: string }
 }
 

@@ -16,6 +16,13 @@ export interface EnumSetting<T extends string> {
   readonly fallback: T
   /** 非法取值的文案：逐字保留，运维照着这句话改配置。 */
   readonly describe: (raw: string | undefined) => string
+  /**
+   * `EnvError.fields` 里放原值时用的键名；默认 `value`。
+   *
+   * 允许改键名是为了保留既有的结构化日志字段（数据范围策略一直用 `policy`），
+   * 但**不允许省略原值**：`fields` 自己在这里拼，调用点就没有「忘记传」的可能。
+   */
+  readonly fieldKey?: string
 }
 
 /** 写侧开关的取值：`decision-log/18` 的基线是「写侧关闭」，所以默认 `off`。 */
@@ -37,6 +44,7 @@ export const SCOPE_POLICY: EnumSetting<DataScopePolicy> = {
   variable: 'LODESTAR_SCOPE_POLICY',
   allowed: ['require', 'off'],
   fallback: 'require',
+  fieldKey: 'policy',
   describe: (raw) => `LODESTAR_SCOPE_POLICY 只能是 require 或 off：${String(raw)}`,
 }
 
@@ -69,11 +77,17 @@ export function readEnum<T extends string>(env: EnvSource, setting: EnumSetting<
   return (setting.allowed as readonly string[]).includes(value) ? (value as T) : undefined
 }
 
-/** 严格版：非法即抛 `EnvError`（启动期校验用；脚本边界的退出版在 `script.ts`）。 */
-export function requireEnum<T extends string>(env: EnvSource, setting: EnumSetting<T>, fields?: Record<string, unknown>): T {
+/**
+ * 严格版：非法即抛 `EnvError`（启动期校验用；脚本边界的退出版在 `script.ts`）。
+ *
+ * `raw` 必填、`fields` 由这里拼：`fields` 曾是可选的，于是下一处新枚举照样能忘传——
+ * 结构化日志里就只剩 `variable`、没有「谁填的什么」。现在调用点只可能传错值，
+ * 不可能忘记。
+ */
+export function requireEnum<T extends string>(env: EnvSource, setting: EnumSetting<T>, raw: string | undefined): T {
   const value = readEnum(env, setting)
   if (value === undefined) {
-    throw new EnvError(setting.describe(env[setting.variable]), { variable: setting.variable, ...fields })
+    throw new EnvError(setting.describe(env[setting.variable]), { variable: setting.variable, [setting.fieldKey ?? 'value']: raw })
   }
   return value
 }

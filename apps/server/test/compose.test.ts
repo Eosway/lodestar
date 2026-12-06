@@ -188,6 +188,17 @@ describe('compose: settings parsing, where an illegal setting must die before th
     expect(() => readSettings(env(overrides as EnvSource)).settings).toThrow(EnvError)
   })
 
+  it('the illegal value the operator typed reaches the structured fields, not just the message', () => {
+    // 结构化日志找不到原值时，运维只能去猜「他到底填了什么」。`fields` 由解析器自己拼，
+    // 调用点没有「只传变量名、不传原值」这个选项。
+    try {
+      void readSettings(env({ LODESTAR_SCOPE_POLICY: 'enforce' } as EnvSource))
+      expect.unreachable('非法取值必须抛错')
+    } catch (error) {
+      expect((error as EnvError).fields).toMatchObject({ variable: 'LODESTAR_SCOPE_POLICY', policy: 'enforce' })
+    }
+  })
+
   it('an illegal setting fails before the store is created: bootstrap fails and leaves no database with tables', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'lodestar-compose-'))
     try {

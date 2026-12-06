@@ -1,5 +1,5 @@
 import type { ConfirmationOutcome, ConfirmationRequest, LodestarClient } from '@eosway/lodestar-client/contract'
-import type { SseEnvelope, TaskStatus, TerminalStatus, UiNavigatePayload } from '@eosway/lodestar-spec'
+import type { RunEndStatus, SseEnvelope, TaskStatus, TerminalStatus, UiNavigatePayload } from '@eosway/lodestar-spec'
 import type { Ref, ShallowRef } from 'vue'
 
 /**
@@ -14,8 +14,13 @@ import type { Ref, ShallowRef } from 'vue'
  */
 export type LodestarRunStatus = 'idle' | 'creating' | 'streaming' | 'verifying' | 'completed' | 'failed' | 'stopped' | 'cancelled' | 'expired'
 
-/** 事件流能给出的终态，与 spec 的 `RUN_END_STATUSES` 同值。 */
-export type LodestarTerminalStatus = 'completed' | 'failed' | 'cancelled' | 'expired'
+/**
+ * 事件流能给出的终态；词表由 spec 的 `RUN_END_STATUSES` 推导，这里不重写。
+ *
+ * 曾经这里手抄了四个字面量、注释写「与 spec 同值」——注释是唯一的约束，加一个终态时
+ * 两边会静默分叉。现在它就是这个类型本身。
+ */
+export type LodestarTerminalStatus = RunEndStatus
 
 /** 终态尚未经权威读取确认的原因。 */
 export type LodestarTerminalUnverifiedReason =

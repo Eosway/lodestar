@@ -1,4 +1,5 @@
 import type { SseEnvelope } from '@eosway/lodestar-spec'
+import { isTerminal } from '@eosway/lodestar-spec'
 import { describe, expect, it } from 'vitest'
 
 import { RunHub } from '../src/run/index.js'
@@ -20,7 +21,38 @@ async function waitForStatus(store: MemoryRunStore, runId: string, status: RunRe
   throw new Error(`等待状态超时：${status}`)
 }
 
+/**
+ * 等到任意终态就返回——不预设是哪一个。
+ *
+ * 「按预期终态去等」会让断言变成「等到为止」，看不出实际写成了什么；这条按终态收口、
+ * 再由调用方断具体值，才能把「写成了 Completed」和「写成了 Expired」区分开。
+ */
+async function waitForTerminal(store: MemoryRunStore, runId: string): Promise<RunRecord> {
+  const deadline = Date.now() + 1000
+  while (Date.now() < deadline) {
+    const run = await store.get(runId)
+    if (run !== undefined && isTerminal(run.status)) return run
+    await new Promise((resolve) => setTimeout(resolve, 5))
+  }
+  throw new Error('等待终态超时')
+}
+
 describe('RunHub persistence', () => {
+  it('a run.end that says expired settles as Expired, not Completed', async () => {
+    const store = new MemoryRunStore()
+    const hub = new RunHub({ store })
+
+    await hub.start('run-1', '查报警', owner, async (_input, emit) => {
+      emit(envelope(1, 'run.start', { conversationId: 'run-1' }))
+      emit(envelope(2, 'run.end', { status: 'expired' }))
+    })
+
+    const run = await waitForTerminal(store, 'run-1')
+    // `expired` 是「等超时了」，不是「跑成功了」，也不是「失败了」：它有自己的终态。
+    expect(run.status).toBe('Expired')
+    expect(run.errorCode).toBeUndefined()
+    expect(run.endedAt).toBeTypeOf('string')
+  })
   it('persists the run and its events through the status transitions', async () => {
     const store = new MemoryRunStore()
     const hub = new RunHub({ store })

@@ -69,7 +69,9 @@ export interface DataScopeEndpoint {
  * 成员目录必须带上：装配清单里同名端点分属不同成员时，去掉前缀会让两条缺陷看起来是一条。
  */
 export function endpointLabel(endpoint: DataScopeEndpoint): string {
-  return endpoint.member === undefined ? endpoint.name : `${endpoint.member}:${endpoint.name}`
+  // 空串按「没有成员目录」处理：它现在是包根公开函数，外部传 `member: ''` 会得到 `:dictTypes`
+  // 这种看着像坏数据的标签。空串不该比 `undefined` 更有表达力。
+  return endpoint.member === undefined || endpoint.member === '' ? endpoint.name : `${endpoint.member}:${endpoint.name}`
 }
 
 /**
@@ -108,9 +110,12 @@ export function endpointKey(method: string, path: string): string {
  * 工具列表用 `、` 连接并逐项带成员前缀，因为一个路径可能被多个成员里的同名工具引用。
  */
 export function bindingLabel(binding: UncoveredBinding): string {
-  const prefix = binding.member === undefined ? '' : `${binding.member}:`
-  const tools = binding.tools.map((tool) => `${prefix}${tool}`).join('、')
-  return `${tools} → ${endpointKey(binding.method, binding.path)}`
+  const prefix = binding.member === undefined || binding.member === '' ? '' : `${binding.member}:`
+  const endpoint = endpointKey(binding.method, binding.path)
+  // 没有工具列表时只输出端点：包根公开函数，外部会传空数组，
+  // 而 `" → GET /api/x"` 那截前导箭头是「缺了左半边」的坏标签，不是「没有工具」的表达方式。
+  if (binding.tools.length === 0) return endpoint
+  return `${binding.tools.map((tool) => `${prefix}${tool}`).join('、')} → ${endpoint}`
 }
 
 /**

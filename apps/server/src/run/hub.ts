@@ -297,6 +297,13 @@ export class RunHub {
       await this.#finish(state, 'Cancelled', { endedAt })
       return
     }
+    // 等超时是「超时」，不是「失败」：它有自己的终态，也带着自己的错误码语义（无 errorCode）。
+    // 状态机里没有 `Running → Expired` 这条边，所以这里不迁移中间态、直接落终态——
+    // 与 Cancelled / Failed 同路（那两条同样只写终态，`#finish` 本就不经 `assertRunTransition`）。
+    if (end === 'expired') {
+      await this.#finish(state, 'Expired', { endedAt })
+      return
+    }
     if (state.stopReason === 'timeout') {
       await this.#finish(state, 'Failed', { endedAt, errorCode: 'TIMEOUT' })
       return

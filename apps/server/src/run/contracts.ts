@@ -1,4 +1,4 @@
-import type { RiskLevel, SseEnvelope, TaskStatus } from '@eosway/lodestar-spec'
+import type { RiskLevel, RunEndStatus, SseEnvelope, TaskStatus } from '@eosway/lodestar-spec'
 import type { ConfirmationBinding, ConfirmationReply } from '@eosway/lodestar-runtime'
 
 import type { ConfirmationRecord, RunEventRecord, RunRecord, RunStore } from '../store/index.js'
@@ -15,8 +15,14 @@ export interface RunStartOptions {
 
 export type CancelOutcome = 'accepted' | 'not_found' | 'finished'
 
-/** run.end 载荷里的终态；它只是即时视图，库里的 runs.status 才是权威终态。 */
-export type RunEndStatus = 'completed' | 'failed' | 'cancelled'
+/**
+ * run.end 载荷里的终态；它只是即时视图，库里的 `runs.status` 才是权威终态。
+ *
+ * 词表不在这里：它由 spec 的 `RUN_END_STATUSES` 推导（`events.ts:122`）。本地再写一份
+ * 就是第二个真相——曾经本地只有三个值（没有 `expired`），而 vue 与 spec 有四个，
+ * 于是 `run.end{expired}` 会被静默当成「完成」。
+ */
+export type { RunEndStatus }
 
 export interface RunOwner {
   readonly id: string
