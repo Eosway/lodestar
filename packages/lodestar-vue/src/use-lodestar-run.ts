@@ -1,10 +1,4 @@
-import {
-  LodestarError,
-  type ConfirmationDecision,
-  type ConfirmationRequest,
-  type IdempotencyLookup,
-  type LodestarClient,
-} from '@eosway/lodestar-client/contract'
+import { LodestarError, type ConfirmationRequest, type IdempotencyLookup, type LodestarClient } from '@eosway/lodestar-client/contract'
 import {
   isTerminal,
   type ConfirmationExpiredPayload,
@@ -17,13 +11,14 @@ import {
 } from '@eosway/lodestar-spec'
 import { onScopeDispose } from 'vue'
 
-import type { LodestarConfirmationResult, LodestarTerminal, UseLodestarRunOptions } from './types.js'
+import type { LodestarTerminal, UseLodestarRunOptions } from './types.js'
 
-import { ABORT_RECOVERY_BUDGET_MS, CONFIRMATION_TICK_MS, CREATE_RUN_BUDGET_MS, CREATE_RUN_RETRY_FLOOR_MS } from './run/constants.js'
+import { ABORT_RECOVERY_BUDGET_MS, CREATE_RUN_BUDGET_MS, CREATE_RUN_RETRY_FLOOR_MS } from './run/constants.js'
 import { uiError } from './run/errors.js'
 import { newIdempotencyKey, withoutResponse } from './run/helpers.js'
 import { createRunState } from './run/state.js'
-import { createTerminalCorrection, outcomeOf, parseExpiry } from './run/terminal.js'
+import { createConfirmationOps, type ConfirmationDeps } from './run/confirmation.js'
+import { createTerminalCorrection } from './run/terminal.js'
 
 export { terminalStatusOf } from './run/terminal.js'
 
@@ -31,7 +26,20 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
   const run = createRunState()
   const { status, terminal, runId, lastEventId, messages, tools, error, pendingConfirmation, confirmationResult, confirmationRemainingMs, recoveredRunId } = run
 
-  const { finalize, markProvisional, markStreamLost, startReconcile } = createTerminalCorrection({
+  // 两个组互相调用：确认组要发校正（`startReconcile`），终态组要清待确认项（`clearPendingConfirmation`）。
+  // 两个方向都只在用户动作之后才触发，而这三行赋值发生在任何动作之前，所以先占一个空实现是安全的。
+  let startReconcile: ConfirmationDeps['startReconcile'] = async () => {}
+  const confirmation = createConfirmationOps({
+    run,
+    client,
+    pendingConfirmation,
+    confirmationResult,
+    confirmationRemainingMs,
+    error,
+    runId,
+    startReconcile: (...args) => startReconcile(...args),
+  })
+  const correction = createTerminalCorrection({
     run,
     client,
     status,
@@ -41,8 +49,11 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
     tools,
     runId,
     onDivergence: options.onDivergence,
-    clearPendingConfirmation,
+    clearPendingConfirmation: confirmation.clearPendingConfirmation,
   })
+  startReconcile = correction.startReconcile
+  const { finalize, markProvisional, markStreamLost } = correction
+  const { clearPendingConfirmation, startConfirmationTimer, confirm, reject, cancel } = confirmation
 
   async function recoverAfterAbort(key: string, myStart: number): Promise<boolean> {
     let found: IdempotencyLookup | undefined
@@ -82,40 +93,6 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
     run.controller?.abort()
     run.controller = undefined
     return run.generation
-  }
-
-  /** 重算剩余毫秒；到 0 停表但**不动任何状态**：收弹窗是服务端 `confirmation.expired` 的事。 */
-  function refreshRemaining(expiresAtMs: number): void {
-    const remaining = Math.max(0, expiresAtMs - Date.now())
-    confirmationRemainingMs.value = remaining
-    if (remaining === 0) run.stopConfirmationTimer()
-  }
-
-  /** 每收到一条 `confirmation.required` 就重开计时：先停旧表，避免上一轮的 interval 留着继续写值。 */
-  function startConfirmationTimer(expiresAt: unknown): void {
-    run.stopConfirmationTimer()
-    const expiresAtMs = parseExpiry(expiresAt)
-    if (expiresAtMs === null) {
-      confirmationRemainingMs.value = null
-      return
-    }
-    refreshRemaining(expiresAtMs)
-    if (confirmationRemainingMs.value === 0) return
-    run.confirmationTimer = setInterval(() => refreshRemaining(expiresAtMs), CONFIRMATION_TICK_MS)
-    // Node 的 interval 会把进程吊住；浏览器里是 number，没有 unref，故只在存在时调用。
-    ;(run.confirmationTimer as unknown as { unref?: () => void }).unref?.()
-  }
-
-  /**
-   * 清掉待确认项。
-   *
-   * 判定「这一轮确认已经过去」只靠事件流，不看本地是否提交过：用户可能在别的标签页确认、
-   * 也可能提交失败后服务端照样推进。留着不清会让弹窗在结论已定后还挂着。
-   */
-  function clearPendingConfirmation(): void {
-    pendingConfirmation.value = null
-    run.stopConfirmationTimer()
-    confirmationRemainingMs.value = null
   }
 
   function handleEvent(event: SseEnvelope, myGeneration: number, expectedRunId: string): void {
@@ -342,89 +319,6 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
     await startReconcile(run.generation, targetRunId, run.eventTerminal)
     return terminal.value
   }
-
-  /**
-   * 提交一次确认动作。
-   *
-   * 409 `confirmation_already_decided` 不是错误：用户连点两次、或在另一个标签页已经决过，都是常态。
-   * 这里静默收敛到服务端结论（写进 `confirmationResult`），不写 `error`、不抛——否则界面会连弹两次错误。
-   * 404 则说明这条确认已经不存在，弹窗没有意义：关掉它并把原因报出来。
-   */
-  async function submitConfirmation(decision: ConfirmationDecision, comment?: string): Promise<LodestarConfirmationResult | undefined> {
-    const target = pendingConfirmation.value
-    const activeRunId = runId.value
-    if (target === null || activeRunId === undefined) return undefined
-
-    // 同一张卡只允许一条在飞请求：连点两次的第二次请求会拿到 409，把第一次的真实结果改写成
-    // `already-decided`。复用同一个 promise，重复点击既不重复发请求，也拿到同一份结论。
-    if (run.confirmationInFlight?.confirmationId === target.confirmationId) return run.confirmationInFlight.promise
-
-    const promise = sendConfirmation(activeRunId, target.confirmationId, decision, comment).finally(() => {
-      if (run.confirmationInFlight?.promise === promise) run.confirmationInFlight = undefined
-    })
-    run.confirmationInFlight = { confirmationId: target.confirmationId, promise }
-    return promise
-  }
-
-  async function sendConfirmation(
-    activeRunId: string,
-    confirmationId: string,
-    decision: ConfirmationDecision,
-    comment?: string
-  ): Promise<LodestarConfirmationResult | undefined> {
-    const myGeneration = run.generation
-    try {
-      const response = await client.confirmRun(activeRunId, confirmationId, comment === undefined ? { decision } : { decision, comment })
-      if (myGeneration !== run.generation) return undefined
-
-      const result: LodestarConfirmationResult = { confirmationId, decision: response.decision, origin: 'submitted' }
-      confirmationResult.value = result
-      if (pendingConfirmation.value?.confirmationId === confirmationId) clearPendingConfirmation()
-      error.value = undefined
-      run.errorConfirmationId = undefined
-      // 流已经断了：这一轮的终态没有事件可等，POST 被接受不等于 run 已经成功。
-      // 不补这一次校正，用户点了确认、服务端也收了，界面却永远停在 `verifying`。
-      if (run.streamLost && run.reconcileInFlight === undefined) void startReconcile(myGeneration, activeRunId, run.eventTerminal)
-      return result
-    } catch (caught) {
-      if (myGeneration !== run.generation) return undefined
-
-      if (caught instanceof LodestarError && caught.code === 'confirmation_already_decided') {
-        // 以服务端既有结论为准：不铸牌、不报错，`decision` 可能是 `expired`，交给 UI 分开显示。
-        const result: LodestarConfirmationResult = {
-          confirmationId,
-          decision: outcomeOf(caught.details),
-          origin: 'already-decided',
-        }
-        confirmationResult.value = result
-        if (pendingConfirmation.value?.confirmationId === confirmationId) clearPendingConfirmation()
-        return result
-      }
-
-      if (caught instanceof LodestarError && caught.code === 'confirmation_not_found') {
-        if (pendingConfirmation.value?.confirmationId === confirmationId) clearPendingConfirmation()
-      }
-      // 这条报错属于这张卡：同一张卡重发时要留着，换了一张卡才算过期。
-      run.errorConfirmationId = confirmationId
-      error.value = uiError(caught)
-      return undefined
-    }
-  }
-
-  // 确认不带意见：wire 契约只让 `comment` 决策上行意见，留个用不上的参数等于给调用方一个谎。
-  const confirm = () => submitConfirmation('confirm')
-
-  const reject = async (comment: string): Promise<LodestarConfirmationResult | undefined> => {
-    // 空理由等于没说「为什么不行」，服务端也会 400 invalid_comment；这里先拦住，省一次注定失败的往返。
-    if (comment.trim().length === 0) {
-      run.errorConfirmationId = pendingConfirmation.value?.confirmationId
-      error.value = { code: 'invalid_comment', message: '提意见需要填写理由' }
-      return undefined
-    }
-    return submitConfirmation('comment', comment)
-  }
-
-  const cancel = () => submitConfirmation('cancel')
 
   function stop(): void {
     const stage = status.value
