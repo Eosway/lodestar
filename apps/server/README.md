@@ -37,6 +37,7 @@ pnpm --filter @eosway/lodestar-server run smoke
 | 层                                 | 职责                                         |
 | ---------------------------------- | -------------------------------------------- |
 | `src/model.ts`                     | provider 注册、`Model` 构造、`StreamFn` 绑定 |
+| `src/agent-runner.ts`              | 把模型流交给 pi 的循环，并把确认闸门接进去   |
 | 引擎（`@eosway/lodestar-runtime`） | 只接收 `StreamFn`，不关心模型来源            |
 
 pi 的使用登记见 `fixtures/pi-surface/`。

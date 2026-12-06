@@ -14,7 +14,7 @@ describe('one parser for the three enum settings', () => {
   })
 
   it('an illegal value is reported with the exact wording each variable has always used', () => {
-    expect(() => requireEnum({ LODESTAR_SCOPE_POLICY: 'enforce' }, SCOPE_POLICY)).toThrow('LODESTAR_SCOPE_POLICY 只能是 require 或 off')
+    expect(() => requireEnum({ LODESTAR_SCOPE_POLICY: 'enforce' }, SCOPE_POLICY)).toThrow('LODESTAR_SCOPE_POLICY 只能是 require 或 off：enforce')
     expect(() => requireEnum({ LOG_LEVEL: 'nonsense' }, LOG_LEVEL)).toThrow(
       '环境变量 LOG_LEVEL 只能是 fatal / error / warn / info / debug / trace / silent：nonsense'
     )

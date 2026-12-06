@@ -550,6 +550,34 @@ describe('compose: numeric setting boundaries, where blank is not absent and ill
     expect(readSettings(env({ LOG_LEVEL: ' DEBUG ' })).settings.logLevel).toBe('debug')
   })
 
+  /**
+   * 启动日志是 `logger.error(error.fields ?? {}, error.message)`：`fields` 空了，
+   * 运维写错值时日志里就只剩一句「只能是 require 或 off」，看不出他写的是什么。
+   * 三个枚举的键名沿旧实现：策略用 `policy`，另两个用 `value`。
+   */
+  describe('an illegal enum value reaches the startup log with the offending raw value', () => {
+    const fieldsOf = (overrides: EnvSource): Record<string, unknown> | undefined => {
+      try {
+        readSettings(env(overrides))
+      } catch (error) {
+        return (error as EnvError).fields
+      }
+      throw new Error('预期 readSettings 抛 EnvError')
+    }
+
+    it('keeps the offending scope policy under policy', () => {
+      expect(fieldsOf({ LODESTAR_SCOPE_POLICY: 'enforce' })).toEqual({ variable: 'LODESTAR_SCOPE_POLICY', policy: 'enforce' })
+    })
+
+    it('keeps the offending write switch under value', () => {
+      expect(fieldsOf({ LODESTAR_WRITE_TOOLS: 'yes' })).toEqual({ variable: 'LODESTAR_WRITE_TOOLS', value: 'yes' })
+    })
+
+    it('keeps the offending log level under value', () => {
+      expect(fieldsOf({ LOG_LEVEL: 'nonsense' })).toEqual({ variable: 'LOG_LEVEL', value: 'nonsense' })
+    })
+  })
+
   it.each([
     ['PORT 非数字', { PORT: 'abc' }, 'PORT'],
     ['PORT 为 0（Node 会分配随机端口）', { PORT: '0' }, 'PORT'],

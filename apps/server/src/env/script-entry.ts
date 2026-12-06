@@ -1,11 +1,11 @@
 import { describeError } from '@eosway/lodestar-spec'
 
 import { readEnum, WRITE_TOOLS, type WriteToolsMode } from './enum.js'
-import { exitWithMessage } from './exit.js'
+import { exitWithMessage } from '../exit.js'
 import { readOptionalBoundedInteger, readRequired } from './readers.js'
 
 /**
- * 脚本边界的读取：读不到就直接退出。
+ * 脚本**入口**的失败边界：读不到就直接退出进程。
  *
  * 与 `readers.ts` 的区别只在**失败之后**：装配期抛 `EnvError`（由启动边界决定码与文案），
  * 脚本没有调用方可以返回错误，只能打一行再退。判定逻辑仍然复用 `readers.ts`。

@@ -2,7 +2,7 @@
 
 本目录由 `@eosway/lodestar-server` 自行管理，记录服务层对 `@earendil-works/pi-*` 的使用。
 
-引擎侧的台账在 `packages/lodestar-runtime/fixtures/pi-surface/`，两者互不依赖。
+引擎侧的台账在 `packages/lodestar-runtime/fixtures/pi-surface/`。两者的关系是：**清单各自一份，检查器共用一份**——两个包对同一个上游的依赖面不同，`knownRuntimeExports` 快照不能共用；但校验逻辑只有一份，本目录的 `test/contract/pi-surface.test.ts` 以相对路径引用引擎侧的 `ledger.ts`。`fixtures/` 不进 `dist`、不随包发布，跨包相对 import 是有意的。
 
 ## 分工
 
@@ -15,10 +15,11 @@
 
 ## 允许的落点
 
-| 文件               | 允许的 pi 用法                                               |
-| ------------------ | ------------------------------------------------------------ |
-| `src/model.ts`     | `createModels`、`openaiProvider`、`Model`、`Api`、`StreamFn` |
-| `src/dev/smoke.ts` | `Context`（仅用于连通性测试）                                |
+| 文件                  | 允许的 pi 用法                                               |
+| --------------------- | ------------------------------------------------------------ |
+| `src/model.ts`        | `createModels`、`openaiProvider`、`Model`、`Api`、`StreamFn` |
+| `src/agent-runner.ts` | `StreamFn`、`Api`、`Model`（均只作类型，用于 runner 选项）   |
+| `src/dev/smoke.ts`    | `Context`（仅用于连通性测试）                                |
 
 ## 模型装配的边界
 

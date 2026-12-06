@@ -37,7 +37,7 @@ export const SCOPE_POLICY: EnumSetting<DataScopePolicy> = {
   variable: 'LODESTAR_SCOPE_POLICY',
   allowed: ['require', 'off'],
   fallback: 'require',
-  describe: () => 'LODESTAR_SCOPE_POLICY 只能是 require 或 off',
+  describe: (raw) => `LODESTAR_SCOPE_POLICY 只能是 require 或 off：${String(raw)}`,
 }
 
 /** 写侧开关的解析事实。默认必须是 `off`——写类工具背后是「后端没有设备级授权」这种事实。 */

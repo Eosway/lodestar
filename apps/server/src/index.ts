@@ -1,5 +1,6 @@
 export * from './model.js'
 export * from './env/index.js'
+export * from './exit.js'
 export * from './capabilities.js'
 export * from './run/index.js'
 export * from './agent-runner.js'

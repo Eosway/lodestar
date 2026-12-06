@@ -149,9 +149,9 @@ export function readSettings(env: EnvSource): ParsedSettings {
   const backendBaseUrl = required.BACKEND_BASE_URL
   const capsetDir = required.CAPSET_DIR
 
-  const scopePolicy = requireEnum(env, SCOPE_POLICY)
+  const scopePolicy = requireEnum(env, SCOPE_POLICY, { policy: env.LODESTAR_SCOPE_POLICY })
 
-  const writeToolsMode = requireEnum(env, WRITE_TOOLS)
+  const writeToolsMode = requireEnum(env, WRITE_TOOLS, { value: env.LODESTAR_WRITE_TOOLS })
 
   const identityMode = env.IDENTITY_MODE ?? 'header'
   if (identityMode !== 'header' && identityMode !== 'dev') {
@@ -195,7 +195,7 @@ export function readSettings(env: EnvSource): ParsedSettings {
   // （只在 stderr 留一条 `TimeoutOverflowWarning`），那是「误用被兜住」，宁可解析期拒绝。
   const reconcileIntervalMs = readBoundedInteger(env, 'LODESTAR_RECONCILE_INTERVAL_MS', 0, { min: 0, max: MAX_TIMER_DELAY_MS }, warnings)
 
-  const logLevel = requireEnum(env, LOG_LEVEL)
+  const logLevel = requireEnum(env, LOG_LEVEL, { value: env.LOG_LEVEL })
 
   // 空串（引用未定义变量就是空串）与纯空白等同「未配置」：空密钥等于公开密钥，模型可以自己铸牌。
   const confirmationSecret = normalizeConfirmationSecret(env.LODESTAR_CONFIRMATION_SECRET)

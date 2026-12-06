@@ -26,7 +26,7 @@ pnpm --filter @eosway/lodestar-runtime run test:contract
 
 目前**只有本包**依赖 pi。`lodestar-spec`、`lodestar-core`、`lodestar-capset` 均无 pi 依赖，且校验脚本会阻止它们引入。
 
-如果将来其他包需要 pi，应由那个包建立自己的 `fixtures/<name>/` 台账，而不是共用本目录。
+如果将来其他包需要 pi，应建立自己的 `fixtures/<name>/` 清单，而不是共用本目录的清单——但**检查器共用**：`@eosway/lodestar-server` 就是这么做的（自有 `apps/server/fixtures/pi-surface/pi-surface.json`，以相对路径引用本目录的 `ledger.ts`）。`fixtures/` 不进 `dist`、不随包发布，跨包相对 import 是有意的。
 
 ## 3. 依赖锁定
 
