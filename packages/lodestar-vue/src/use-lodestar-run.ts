@@ -13,10 +13,7 @@ import { onScopeDispose } from 'vue'
 
 import type { LodestarTerminal, UseLodestarRunOptions } from './types.js'
 
-import { uiError } from './run/errors.js'
-import { createRunState } from './run/state.js'
-import { createConfirmationOps, type ConfirmationDeps } from './run/confirmation.js'
-import { createTerminalCorrection } from './run/terminal.js'
+import { createConfirmationOps, createRunState, createTerminalCorrection, uiError, type ConfirmationDeps } from './run/index.js'
 
 /** 提交一次 run 的总预算：首发 + 至多一次重试合计，重试用剩下的量。 */
 const CREATE_RUN_BUDGET_MS = 20_000
@@ -58,7 +55,7 @@ function withoutResponse(caught: unknown): boolean {
   return caught instanceof LodestarError && caught.code === 'NETWORK_ERROR'
 }
 
-export { terminalStatusOf } from './run/terminal.js'
+export { terminalStatusOf } from './run/index.js'
 
 export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOptions = {}) {
   const run = createRunState()
