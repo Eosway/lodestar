@@ -298,5 +298,9 @@ describe('loadCapset with an index manifest', () => {
 
     expect(failure.issues.every((issue) => issue.source === 'alarm')).toBe(true)
     expect(failure.dataScopes?.undeclared.map((endpoint) => endpoint.name)).toEqual(['pipeHistory'])
+    // 端点标签只有一种写法（`contracts.ts` 的 `endpointLabel`）：server 的启动日志
+    // （`scopeLog` 的 `fields.global`）打的是同一个函数的另一个分支（带成员前缀），
+    // 这里钉住不带成员的那一支——两处不可能各写一套。
+    expect(failure.reason).toContain('端点源 pipeHistory 缺少 dataScope 声明')
   })
 })

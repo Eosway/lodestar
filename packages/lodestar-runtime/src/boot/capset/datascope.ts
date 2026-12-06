@@ -4,6 +4,7 @@ import { isWriteKind } from '@eosway/lodestar-spec'
 import { placeholdersOf } from '../../path-template.js'
 import {
   CapsetLoadError,
+  endpointLabel,
   type CapsetIssue,
   type DataScopeEndpoint,
   type DataScopePolicy,
@@ -195,10 +196,6 @@ export function mergeDataScopes(members: readonly MemberCompileInput[]): DataSco
   const endpoints = members.flatMap((input) => input.compiled.dataScopes.endpoints.map((endpoint) => ({ ...endpoint, member: input.dir })))
   const unsourced = members.flatMap((input) => input.compiled.dataScopes.unsourced.map((binding) => ({ ...binding, member: input.dir })))
   return reportOf(endpoints, unsourced)
-}
-
-function endpointLabel(endpoint: DataScopeEndpoint): string {
-  return endpoint.member === undefined ? endpoint.name : `${endpoint.member}:${endpoint.name}`
 }
 
 function bindingLabel(binding: UncoveredBinding): string {

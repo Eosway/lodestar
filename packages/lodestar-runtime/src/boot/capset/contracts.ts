@@ -62,6 +62,17 @@ export interface DataScopeEndpoint {
 }
 
 /**
+ * 端点标签的**唯一**写法：装载错误文案（`assertDataScopePolicy`）与启动日志（server 的 `scopeLog`）共用它。
+ *
+ * 两处各写一遍时，同一个端点在报错里是 `alarm:dictTypes`、在日志里可能是 `dictTypes`——
+ * 而看日志的人和看报错的人往往不是同一个人，两个名字就会被当成两个端点。
+ * 成员目录必须带上：装配清单里同名端点分属不同成员时，去掉前缀会让两条缺陷看起来是一条。
+ */
+export function endpointLabel(endpoint: DataScopeEndpoint): string {
+  return endpoint.member === undefined ? endpoint.name : `${endpoint.member}:${endpoint.name}`
+}
+
+/**
  * binding 真出站、却没有 `sources` 声明的端点（同一「方法 + 路径」只记一次）。
  *
  * 键必须带方法：同一路径上「GET 列表 + POST 写入」是最常见的形态，只按路径建键会让

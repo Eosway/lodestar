@@ -1,15 +1,13 @@
-import type { DataScopeEndpoint, DataScopeReport, UncoveredBinding } from '@eosway/lodestar-runtime'
+import { endpointLabel, type DataScopePolicy, type DataScopeReport, type UncoveredBinding } from '@eosway/lodestar-runtime'
 
 /**
- * 数据范围表决策略。
- *
- * 只决定装载期要不要因为「端点没表态」而失败，运行期不做任何比对：
- * 结果集是否按调用者收窄由业务后端按自己的登录态判定（decision-log/34）。
+ * 数据范围表决策略的定义在 runtime（`boot/capset/contracts.ts` 的 `DataScopePolicy`）：
+ * 这里只按本模块的读法换个名字转出去，不复制字面量——策略集合变化必须一次改到两处。
  */
-export type ScopePolicy = 'require' | 'off'
+export type { DataScopePolicy as ScopePolicy } from '@eosway/lodestar-runtime'
 
 /** 解析环境变量：未设置或空串即 `require`；非法取值返回 `undefined`，由调用方决定退出。 */
-export function parseScopePolicy(raw: string | undefined): ScopePolicy | undefined {
+export function parseScopePolicy(raw: string | undefined): DataScopePolicy | undefined {
   const value = raw?.trim().toLowerCase() ?? ''
   if (value === '') return 'require'
   return value === 'require' || value === 'off' ? value : undefined
@@ -30,10 +28,6 @@ export interface ScopeLog {
   readonly message: string
 }
 
-function labelOf(endpoint: DataScopeEndpoint): string {
-  return endpoint.member === undefined ? endpoint.name : `${endpoint.member}:${endpoint.name}`
-}
-
 function bindingLabel(binding: UncoveredBinding): string {
   const prefix = binding.member === undefined ? '' : `${binding.member}:`
   const tools = binding.tools.map((tool) => `${prefix}${tool}`).join('、')
@@ -50,7 +44,7 @@ function bindingLabel(binding: UncoveredBinding): string {
 export function scopeLog(report: DataScopeReport): ScopeLog {
   const unsourced = report.unsourced.map(bindingLabel)
   const undeclared = report.undeclared.length
-  const globals = report.global.map(labelOf)
+  const globals = report.global.map(endpointLabel)
   const clean = undeclared === 0 && unsourced.length === 0
 
   const message = clean
