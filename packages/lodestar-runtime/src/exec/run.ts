@@ -11,7 +11,7 @@ import { confirmGate } from './confirm-gate.js'
 import { DEFAULT_STEP_PURPOSE, type RuntimeContext, type ToolCall, type ToolRunResult } from './contracts.js'
 import { nextAuditId } from './audit-id.js'
 import { httpErrorCode, transportErrorCode } from './errors.js'
-import { recordFailure } from './record.js'
+import { auditHead, auditTail, recordFailure } from './record.js'
 import { buildRequest } from './request.js'
 import { retryableCodesOf } from './retry.js'
 import { sampleInput, sampleOutput, withRedactFlag } from './samples.js'
@@ -196,11 +196,7 @@ export async function runTool(ctx: RuntimeContext, call: ToolCall): Promise<Tool
   const output = sampleOutput(tool, rawOutput)
 
   await ctx.audit.write({
-    id: auditId,
-    at: new Date().toISOString(),
-    actorId: ctx.actor.id,
-    actorName: ctx.actor.name,
-    taskId: ctx.task.id,
+    ...auditHead(ctx, auditId),
     tool: tool.manifest.name,
     riskLevel: tool.manifest.riskLevel,
     ok: true,
@@ -212,8 +208,7 @@ export async function runTool(ctx: RuntimeContext, call: ToolCall): Promise<Tool
     purpose: DEFAULT_STEP_PURPOSE,
     ...(input.input === undefined ? {} : { input: input.input }),
     ...(output.output === undefined ? {} : { output: output.output }),
-    capset: tool.provenance?.capset,
-    capsetVersion: tool.provenance?.version,
+    ...auditTail(tool),
   })
 
   return { ok: true, tool: tool.manifest.name, data, elapsedMs, auditId }

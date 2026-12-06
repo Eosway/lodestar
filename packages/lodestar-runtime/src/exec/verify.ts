@@ -9,6 +9,7 @@ import type { TransportResponse } from '../transport.js'
 import { DEFAULT_STEP_PURPOSE, type RuntimeContext } from './contracts.js'
 import { nextAuditId } from './audit-id.js'
 import { httpErrorCode, transportErrorCode } from './errors.js'
+import { auditHead, auditTail } from './record.js'
 import { buildRequest } from './request.js'
 
 export interface VerificationOutcome {
@@ -61,11 +62,7 @@ export async function verify(ctx: RuntimeContext, tool: RegisteredTool, mapping:
     const reason = missed ? 'VERIFY_PATH_PARAM_MISSING' : 'VERIFY_TRANSPORT_ERROR'
     const details = missed ? { missing: error.param } : { message: describeError(error) }
     await ctx.audit.write({
-      id: nextAuditId(),
-      at: new Date().toISOString(),
-      actorId: ctx.actor.id,
-      actorName: ctx.actor.name,
-      taskId: ctx.task.id,
+      ...auditHead(ctx, nextAuditId()),
       tool: target.manifest.name,
       riskLevel: target.manifest.riskLevel,
       ok: false,
@@ -76,8 +73,7 @@ export async function verify(ctx: RuntimeContext, tool: RegisteredTool, mapping:
       elapsedMs: clock() - started,
       stepIndex,
       purpose: DEFAULT_STEP_PURPOSE,
-      capset: target.provenance?.capset,
-      capsetVersion: target.provenance?.version,
+      ...auditTail(target),
     })
     return { ok: false, code, reason, details }
   }
@@ -88,11 +84,7 @@ export async function verify(ctx: RuntimeContext, tool: RegisteredTool, mapping:
   const reason = httpOk ? (assertionOk ? undefined : 'VERIFY_ASSERTION_FAILED') : `VERIFY_HTTP_STATUS_${response.status}`
 
   await ctx.audit.write({
-    id: nextAuditId(),
-    at: new Date().toISOString(),
-    actorId: ctx.actor.id,
-    actorName: ctx.actor.name,
-    taskId: ctx.task.id,
+    ...auditHead(ctx, nextAuditId()),
     tool: target.manifest.name,
     riskLevel: target.manifest.riskLevel,
     ok: httpOk && assertionOk,
@@ -104,8 +96,7 @@ export async function verify(ctx: RuntimeContext, tool: RegisteredTool, mapping:
     elapsedMs: clock() - started,
     stepIndex,
     purpose: DEFAULT_STEP_PURPOSE,
-    capset: target.provenance?.capset,
-    capsetVersion: target.provenance?.version,
+    ...auditTail(target),
   })
 
   if (!httpOk) return { ok: false, code, reason, details: { status: response.status } }
