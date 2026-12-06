@@ -404,6 +404,64 @@ it('an EOF without run.end does not declare failure: it lands in verifying and a
   scope.stop()
 })
 
+it('reset forgets the lost stream, so the next round keeps its live stream while reconcile() is asked to look', async () => {
+  // 第一轮：流在 run.end 前断掉（EOF）→ `streamLost` 置位、界面停在 verifying。
+  // 第二轮：用户 `reset()` 后重新提问，这一轮的流还活着——它不需要被「再核验」。
+  // `resetState()` 里 `state.streamLost = false` 是唯一的复位点；丢了它，第二轮一按
+  // 「重新核验」就会拿一条正在跑的 run 去问库，把 verifying 提前写到界面上。
+  let release: () => void = () => {}
+  const hold = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  const subscribed: string[] = []
+  let created = 0
+  const getRun = vi.fn(async (_runId: string, _options?: { timeoutMs?: number }) => runDetail('Running'))
+  const client = {
+    createRun: vi.fn(async () => ({ runId: `run-${++created}` })),
+    getRun,
+    subscribeEvents: vi.fn(async (runId: string, options: { onEvent: (event: SseEnvelope) => void }) => {
+      subscribed.push(runId)
+      if (runId === 'run-1') {
+        options.onEvent(envelope(1, 'message.delta', { text: '半截' }))
+        return
+      }
+      await hold
+    }),
+  } as unknown as LodestarClient
+
+  const scope = effectScope()
+  const run = scope.run(() => useLodestarRun(client))!
+  await run.start('查报警')
+  await flushPromises()
+  await new Promise((resolve) => setTimeout(resolve, RECONCILE_RETRY_WAIT_MS))
+  expect(run.status.value).toBe('verifying')
+  expect(getRun).toHaveBeenCalledTimes(2)
+
+  run.reset()
+  expect(run.status.value).toBe('idle')
+  expect(run.terminal.value).toBeUndefined()
+
+  // 第二轮起流，流一直开着（没有 run.end，也没有断流）。
+  const pending = run.start('再查一次')
+  await flushPromises()
+  expect(run.status.value).toBe('streaming')
+  expect(subscribed).toEqual(['run-1', 'run-2'])
+
+  // 「重新核验」对一条还在跑、也没断流的 run 无事可做：不问库，也不改状态。
+  expect(await run.reconcile()).toBeUndefined()
+  expect(getRun).toHaveBeenCalledTimes(2)
+  expect(run.status.value).toBe('streaming')
+
+  // 这一轮的流也断了，这时才真的需要问库。
+  release()
+  await pending
+  await flushPromises()
+  expect(run.status.value).toBe('verifying')
+  expect(getRun).toHaveBeenCalledTimes(3)
+  expect(getRun.mock.calls.at(-1)?.[0]).toBe('run-2')
+  scope.stop()
+})
+
 it('an EOF corrected to Completed settles as success with no red cross on leftover tool cards', async () => {
   const client = {
     createRun: vi.fn(async () => ({ runId: 'run-1' })),
