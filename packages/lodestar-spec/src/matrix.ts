@@ -1,13 +1,5 @@
-import { isWriteKind, TOOL_KINDS, type ToolKind } from './kind.js'
-import { POLICY_CLASS_OF, TASK_STATUSES, type PolicyClass, type TaskStatus } from './status.js'
-
-export function isTaskStatus(value: unknown): value is TaskStatus {
-  return typeof value === 'string' && (TASK_STATUSES as readonly string[]).includes(value)
-}
-
-export function isToolKind(value: unknown): value is ToolKind {
-  return typeof value === 'string' && (TOOL_KINDS as readonly string[]).includes(value)
-}
+import { isToolKind, isWriteKind, TOOL_KINDS, type ToolKind } from './kind.js'
+import { isTaskStatus, POLICY_CLASS_OF, TASK_STATUSES, type PolicyClass, type TaskStatus } from './status.js'
 
 /**
  * 状态—形态策略矩阵。

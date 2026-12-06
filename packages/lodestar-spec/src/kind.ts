@@ -7,6 +7,15 @@ export const TOOL_KINDS = ['business.query', 'business.command', 'device.command
 
 export type ToolKind = (typeof TOOL_KINDS)[number]
 
+/**
+ * 词表在哪，守卫就在哪：`TOOL_KINDS` 增删时这行跟着它走。
+ *
+ * 曾经它住在 `matrix.ts`——那是「谁在用」而不是「谁拥有」，改词表的人不会去矩阵文件里找守卫。
+ */
+export function isToolKind(value: unknown): value is ToolKind {
+  return typeof value === 'string' && (TOOL_KINDS as readonly string[]).includes(value)
+}
+
 /** 写类形态：必须幂等与审计，R2 起需确认。 */
 export const WRITE_TOOL_KINDS = ['business.command', 'device.command', 'external.notify'] as const
 

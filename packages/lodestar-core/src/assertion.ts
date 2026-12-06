@@ -1,3 +1,5 @@
+import { resolvePath } from './path.js'
+
 /** 绑定层断言：只有结构化比较，不引入表达式引擎。 */
 export interface Assertion {
   readonly path: string
@@ -8,58 +10,6 @@ export interface Assertion {
   readonly empty?: boolean
   readonly gte?: number
   readonly lte?: number
-}
-
-const EXPAND = '[*]'
-const PATH_PATTERN = /^\$(?:\.[A-Za-z_][A-Za-z0-9_]*(?:\[\*\])?)*$/
-
-/**
- * 解析数据路径，返回命中值的扁平数组。
- *
- * 只支持两种形态：`$.a.b` 与 `$.items[*].status`。
- */
-export function resolvePath(data: unknown, path: string): unknown[] {
-  if (!PATH_PATTERN.test(path)) {
-    throw new Error(`invalid assertion path: ${path}`)
-  }
-
-  const tokens = path === '$' ? [] : path.slice(1).split('.')
-  let current: unknown[] = [data]
-
-  for (const token of tokens) {
-    const expand = token.endsWith(EXPAND)
-    const key = expand ? token.slice(0, -EXPAND.length) : token
-    const next: unknown[] = []
-
-    for (const node of current) {
-      if (key.length === 0) {
-        if (expand) {
-          if (Array.isArray(node)) next.push(...node)
-        } else {
-          next.push(node)
-        }
-        continue
-      }
-
-      if (typeof node !== 'object' || node === null) {
-        next.push(undefined)
-        continue
-      }
-      const value = Object.prototype.hasOwnProperty.call(node, key) ? (node as Record<string, unknown>)[key] : undefined
-
-      if (expand) {
-        if (Array.isArray(value)) next.push(...value)
-        else next.push(undefined)
-        continue
-      }
-
-      next.push(value)
-    }
-
-    current = next
-  }
-
-  return current
 }
 
 function deepEqual(left: unknown, right: unknown): boolean {

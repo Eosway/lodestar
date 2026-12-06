@@ -20,6 +20,7 @@ function readContext(context: MappingContext, key: string): unknown {
   }
 }
 
+// 本文件里 `$` 出现两次、根不同：`mapValue` 的 `$.a.b` 走**入参**（`context.args`），`applyExtract` 的 `$` 走**上游响应体**（`data`）。
 /**
  * 解析绑定表达式。
  *

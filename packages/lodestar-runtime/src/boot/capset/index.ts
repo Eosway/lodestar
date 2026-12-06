@@ -19,4 +19,5 @@ export type {
 } from './contracts.js'
 export { bindingLabel, CapsetLoadError, endpointLabel } from './contracts.js'
 export { dataScopeReport } from './datascope.js'
-export { compileCapset, compileIndex, validateManifest } from './compile.js'
+export { compileCapset, validateManifest } from './compile.js'
+export { compileIndex } from './compile-index.js'

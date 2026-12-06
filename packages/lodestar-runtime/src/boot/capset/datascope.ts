@@ -1,7 +1,5 @@
-import type { AssetManifest, Binding, CapsetSource, ToolManifest } from '@eosway/lodestar-capset'
-import { isWriteKind } from '@eosway/lodestar-spec'
+import type { AssetManifest, CapsetSource } from '@eosway/lodestar-capset'
 
-import { placeholdersOf } from '../../path-template.js'
 import {
   CapsetLoadError,
   bindingLabel,
@@ -12,7 +10,6 @@ import {
   type DataScopePolicy,
   type DataScopeReport,
   type MemberCompileInput,
-  type PendingVerify,
   type UncoveredBinding,
 } from './contracts.js'
 
@@ -93,66 +90,6 @@ function bindingEndpoints(bindings: Readonly<Record<string, unknown>>): readonly
     seen.set(key, { tools: [tool], method, path })
   }
   return [...seen.values()]
-}
-
-/**
- * 占位与 `pathParams` 必须双向对齐：少写值会让出站路径缺段，多写值说明模板串本身写错了。
- * 这是结构性错误，与 dataScope 策略无关，任何策略下都报。
- */
-export function pathParamIssues(binding: Binding, file: string): CapsetIssue[] {
-  const used = placeholdersOf(binding.request.path)
-  const declared = Object.keys(binding.request.pathParams ?? {})
-  const issues: CapsetIssue[] = []
-
-  for (const name of used) {
-    if (!declared.includes(name)) {
-      issues.push({
-        file,
-        path: `/bindings/${binding.tool}/request/pathParams`,
-        message: `路径占位 {${name}} 没有在 pathParams 中给值：${binding.tool}`,
-      })
-    }
-  }
-
-  for (const name of declared) {
-    if (!used.includes(name)) {
-      issues.push({
-        file,
-        path: `/bindings/${binding.tool}/request/pathParams`,
-        message: `pathParams 里的 ${name} 不是路径占位：${binding.tool}`,
-      })
-    }
-  }
-
-  return issues
-}
-
-/**
- * 写类工具必须有后置核验：`verify` 回答「写完之后凭什么认为它生效了」，没有它只能靠后端口头保证。
- *
- * 目标必须是只读工具。目标**在不在**这里不下结论：成员是各自编译的，兄弟成员的工具这时还看不见，
- * 缺的那一半交给 `compileIndex` 按合并后的 registry 判（见 `pendingVerifies`）。
- */
-export function verifyIssues(
-  tool: ToolManifest,
-  binding: Binding,
-  file: string,
-  tools: ReadonlyMap<string, ToolManifest>
-): { readonly issues: CapsetIssue[]; readonly pending?: PendingVerify } {
-  const verify = binding.verify
-  if (verify === undefined) {
-    if (!isWriteKind(tool.kind)) return { issues: [] }
-    return { issues: [{ file, path: `/bindings/${tool.name}/verify`, message: `写类工具必须声明后置核验 verify：${tool.name}` }] }
-  }
-
-  const target = tools.get(verify.tool)
-  if (!target) {
-    return { issues: [], pending: { tool: tool.name, target: verify.tool, file } }
-  }
-  if (isWriteKind(target.kind)) {
-    return { issues: [{ file, path: `/bindings/${tool.name}/verify/tool`, message: `核验工具必须是只读工具：${verify.tool}` }] }
-  }
-  return { issues: [] }
 }
 
 function uncoveredOf(manifest: AssetManifest, member: string | undefined, bindings: Readonly<Record<string, unknown>>): readonly UncoveredBinding[] {

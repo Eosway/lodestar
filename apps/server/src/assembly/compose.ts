@@ -13,7 +13,8 @@ import type { FastifyInstance } from 'fastify'
 /** 装载产物的类型从装载函数本身取：装配与装卸载必须共用同一份定义，不从第二个入口再声明一次。 */
 export type LoadedCapset = Awaited<ReturnType<typeof loadCapsetFromDisk>>
 
-import { createAgentRunner, renderSummary, type AgentRunnerOptions } from '../agent-runner.js'
+import { createAgentRunner, type AgentRunnerOptions } from '../agent-runner.js'
+import { renderSummary } from '../run/confirm-gate.js'
 import type { CapabilitiesView } from '../capabilities.js'
 import type { WriteToolsMode } from '../env/index.js'
 import { createHttpServer } from '../http/index.js'

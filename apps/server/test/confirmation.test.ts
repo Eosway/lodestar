@@ -21,7 +21,7 @@ import {
   type TransportRequest,
 } from '@eosway/lodestar-runtime'
 
-import { createConfirmationGate, renderSummary, type ConfirmationSessions } from '../src/agent-runner.js'
+import { createConfirmationGate, renderSummary, type ConfirmationSessions } from '../src/run/confirm-gate.js'
 import { createHttpServer } from '../src/http/index.js'
 import { createHeaderIdentityResolver } from '../src/identity.js'
 import { RunHub } from '../src/run/index.js'

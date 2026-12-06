@@ -28,6 +28,15 @@ export const TASK_STATUSES = [
 
 export type TaskStatus = (typeof TASK_STATUSES)[number]
 
+/**
+ * 词表在哪，守卫就在哪：`TASK_STATUSES` 增删时这行跟着它走。
+ *
+ * 曾经它住在 `matrix.ts`——那是「谁在用」而不是「谁拥有」，改词表的人不会去矩阵文件里找守卫。
+ */
+export function isTaskStatus(value: unknown): value is TaskStatus {
+  return typeof value === 'string' && (TASK_STATUSES as readonly string[]).includes(value)
+}
+
 /** 终态：不可回退，继续操作应新建任务。 */
 export const TERMINAL_STATUSES = ['Completed', 'Failed', 'Cancelled', 'Expired'] as const
 

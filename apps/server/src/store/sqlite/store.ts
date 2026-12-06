@@ -22,8 +22,16 @@ import type {
 } from '../types.js'
 import { planPrune, pruneRuns } from './prune.js'
 import { invocationWhere, pagingClause, terminalSlots } from './queries.js'
-import { mapConfirmation, mapEvent, mapInvocation, mapRun, type ConfirmationRow, type EventRow, type InvocationRow, type RunRow } from './rows.js'
+import { mapEvent, mapInvocation, mapRun, type EventRow, type InvocationRow, type RunRow } from './rows.js'
 import { DEFAULT_BUSY_TIMEOUT_MS, initSchema, toStoreError } from './schema.js'
+import {
+  consumeConfirmation,
+  decideConfirmation,
+  insertConfirmation,
+  pendingConfirmation,
+  pendingConfirmations,
+  type ConfirmationStatements,
+} from './statements/confirmations.js'
 
 export interface SqliteRunStoreOptions {
   /** 写锁等待上限（毫秒）；缺省 5000，0 表示立刻失败。 */
@@ -251,77 +259,35 @@ export class SqliteRunStore implements RunStore {
   }
 
   async createConfirmation(record: ConfirmationRecord): Promise<void> {
-    this.#write('createConfirmation', () => {
-      this.#db
-        .prepare(
-          `INSERT INTO confirmations (confirmation_id, run_id, step_index, tool, args_hash, actor_id, risk_level, summary, requested_at, expires_at, args_redacted)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        )
-        .run(
-          record.id,
-          record.runId,
-          record.stepIndex,
-          record.tool,
-          record.argsHash,
-          record.actorId,
-          record.riskLevel,
-          record.summary ?? null,
-          record.requestedAt,
-          record.expiresAt,
-          // 传进来时已经是脱敏后的值（Hub 侧只脱敏一次）；这里只做序列化。
-          record.argsRedacted === undefined ? null : JSON.stringify(record.argsRedacted)
-        )
-    })
+    insertConfirmation(this.#confirmations(), record)
   }
 
   async pendingConfirmationById(confirmationId: string): Promise<ConfirmationRecord | undefined> {
-    const row = this.#db.prepare('SELECT * FROM confirmations WHERE confirmation_id = ? AND decision IS NULL').get(confirmationId) as
-      ConfirmationRow | undefined
-    return row ? mapConfirmation(row) : undefined
+    return pendingConfirmation(this.#confirmations(), confirmationId)
   }
 
   async listPendingConfirmations(runId: string): Promise<readonly ConfirmationRecord[]> {
-    const rows = this.#db
-      .prepare('SELECT * FROM confirmations WHERE run_id = ? AND decision IS NULL ORDER BY requested_at ASC')
-      .all(runId) as unknown as ConfirmationRow[]
-    return rows.map(mapConfirmation)
+    return pendingConfirmations(this.#confirmations(), runId)
   }
 
-  /**
-   * 判定与写入同一条 UPDATE：`decision IS NULL` 命中 0 行即别人先裁决了。
-   *
-   * 命中 0 行时回读一次，把「已经确认过/已超时」的那行交给调用方，端点据此回 409 并说明原因；
-   * 行不存在则 `record` 为 `undefined`（404）。
-   */
+  /** 判定与写入同一条 UPDATE：`decision IS NULL` 命中 0 行即别人先裁决了。 */
   async decideConfirmation(
     confirmationId: string,
     decision: ConfirmationDecisionKind,
     decidedAt: string,
     comment?: string
   ): Promise<{ readonly applied: boolean; readonly record?: ConfirmationRecord }> {
-    let changes = 0
-    this.#write('decideConfirmation', () => {
-      changes = Number(
-        this.#db
-          .prepare('UPDATE confirmations SET decision = ?, decided_at = ?, comment = ? WHERE confirmation_id = ? AND decision IS NULL')
-          .run(decision, decidedAt, comment ?? null, confirmationId).changes
-      )
-    })
-
-    const row = this.#db.prepare('SELECT * FROM confirmations WHERE confirmation_id = ?').get(confirmationId) as unknown as ConfirmationRow | undefined
-    return { applied: changes > 0, record: row ? mapConfirmation(row) : undefined }
+    return decideConfirmation(this.#confirmations(), confirmationId, decision, decidedAt, comment)
   }
 
   async consumeConfirmation(confirmationId: string, consumedAt: string): Promise<boolean> {
-    let changes = 0
-    this.#write('consumeConfirmation', () => {
-      changes = Number(
-        this.#db.prepare('UPDATE confirmations SET consumed_at = ? WHERE confirmation_id = ? AND consumed_at IS NULL').run(consumedAt, confirmationId).changes
-      )
-    })
-    return changes > 0
+    return consumeConfirmation(this.#confirmations(), confirmationId, consumedAt)
   }
 
+  /** 四条 `confirmations` 语句需要的依赖：库句柄 + 写路径归一。 */
+  #confirmations(): ConfirmationStatements {
+    return { db: this.#db, runWrite: (operation, write) => this.#write(operation, write) }
+  }
   async appendEvent(event: RunEventRecord): Promise<void> {
     this.#write('appendEvent', () => {
       this.#db
