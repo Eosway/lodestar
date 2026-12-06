@@ -18,17 +18,15 @@ import {
   type ToolStartPayload,
   type UiNavigatePayload,
 } from '@eosway/lodestar-spec'
-import { onScopeDispose, ref, shallowRef } from 'vue'
+import { onScopeDispose } from 'vue'
 
 import type {
   LodestarConfirmationResult,
-  LodestarMessage,
   LodestarRunStatus,
   LodestarTerminal,
   LodestarTerminalDivergence,
   LodestarTerminalStatus,
   LodestarTerminalUnverifiedReason,
-  LodestarToolState,
   LodestarUiError,
   UseLodestarRunOptions,
 } from './types.js'
@@ -43,6 +41,7 @@ import {
 } from './run/constants.js'
 import { uiError, warnDefault } from './run/errors.js'
 import { delay, newIdempotencyKey, withoutResponse } from './run/helpers.js'
+import { createRunState } from './run/state.js'
 import { outcomeOf, parseExpiry } from './run/terminal.js'
 
 export { terminalStatusOf } from './run/terminal.js'
@@ -56,79 +55,8 @@ const UI_TERMINAL_OF: Record<TerminalStatus, LodestarTerminalStatus> = {
 }
 
 export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOptions = {}) {
-  const status = ref<LodestarRunStatus>('idle')
-  const terminal = shallowRef<LodestarTerminal>()
-  const runId = ref<string>()
-  const lastEventId = ref<string>()
-  const messages = ref<LodestarMessage[]>([])
-  const tools = ref<LodestarToolState[]>([])
-  const error = shallowRef<LodestarUiError>()
-  /** 待确认请求：原样承载事件载荷，不在本包脱敏或拼摘要。 */
-  const pendingConfirmation = shallowRef<ConfirmationRequest | null>(null)
-  const confirmationResult = shallowRef<LodestarConfirmationResult>()
-  /**
-   * 剩余毫秒，**纯展示**：到 0 就停在 0，不清挂起项、不写结论、不调接口。
-   * `expiresAt` 缺失或解析失败时为 `null`（界面自行决定不显示倒计时）。
-   */
-  const confirmationRemainingMs = shallowRef<number | null>(null)
-  let confirmationTimer: ReturnType<typeof setInterval> | undefined
-  /**
-   * 同一 `confirmationId` 的在飞提交。
-   *
-   * 连点两次必须是**一次** POST：第二次请求到得晚，服务端会回 409 `confirmation_already_decided`，
-   * 于是第一次真实结果被改写成 `already-decided`——自己抹掉自己的结论。
-   * 后续调用直接复用这个 promise，不再发请求。
-   */
-  let confirmationInFlight: { confirmationId: string; promise: Promise<LodestarConfirmationResult | undefined> } | undefined
-  /**
-   * 当前 `error` 归属哪条确认（提交/校验失败才有）。
-   *
-   * `confirmation.required` 到达时只清「不属于这张新卡」的旧错误：上一轮的 `STREAM_ERROR` 该消失，
-   * 而当前卡自己的报错不该被同一张卡的重发抹掉。
-   */
-  let errorConfirmationId: string | undefined
-  let controller: AbortController | undefined
-  let generation = 0
-  /**
-   * 已经发起过几轮 `start()`。
-   *
-   * 与 `generation` 的区别：`generation` 在**中止**时也会前进（`abortActive()` 就做这件事），
-   * 所以「`myGeneration !== generation`」只说明「这一轮被中止了」，分不出「用户又发了下一句」。
-   * 探测回来时要判的正是后者：新的一轮已经开始，本代不得再写 `runId`/`recoveredRunId`。
-   */
-  let latestStart = 0
-  let sawRunEnd = false
-  /** 事件流给出的终态；校正与再校正都以它为「事件视图」。连接断掉时它可能始终缺位。 */
-  let eventTerminal: LodestarTerminalStatus | undefined
-  /**
-   * 事件流提前断了（没收到 `run.end`，或订阅抛错）。
-   *
-   * 它只表示「本地不再有事件可读」，不是结论：结论仍然只能由权威校正给。
-   * 存在的意义是给 `reconcile()` 一个显式的进入条件——否则没有 `run.end` 时
-   * `eventTerminal` 一直缺位，校正永远发不出去。
-   */
-  let streamLost = false
-  /** 在飞的校正请求；同一时刻最多一个，避免补发把请求叠起来。 */
-  let reconcileInFlight: Promise<void> | undefined
-  /**
-   * 上一次「请求可能已到达服务端、但本地始终没拿到结果」的提交。
-   *
-   * 服务端按 `(actor, idempotency-key)` 去重、**不比对 body**，所以丢掉键的代价是同一个句子变成第二个 run
-   * （第一次可能已经写了）；反过来，文本不同却复用键，会把旧 run 当成新提交返回。故复用条件是：
-   * 「上一轮无响应失败」且「文本完全相同」。清空时机是「**结果已知**」：拿到 runId（run 已经落地，
-   * 要么继续跟踪、要么被 cancelRun 兜住），或根本没有请求在飞（还没开始、或早已收口）；
-   * **用户中止本身不算结果已知**——创建阶段中止时请求可能已经到达服务端，键必须留着。
-   */
-  let replayableSubmission: { text: string; key: string } | undefined
-
-  /**
-   * 中止后找回的那条 run（`decision 46`）。
-   *
-   * 只在中止且手上没有 `runId` 时出现：说明这次提交其实已经在服务端落地。
-   * 命中终态时它是唯一的痕迹——这条 run 已经跑完，界面据此告诉用户「它其实完成了」，
-   * 而不是让一句被停止的任务悄悄变成幽灵记录。
-   */
-  const recoveredRunId = ref<string>()
+  const run = createRunState()
+  const { status, terminal, runId, lastEventId, messages, tools, error, pendingConfirmation, confirmationResult, confirmationRemainingMs, recoveredRunId } = run
 
   async function recoverAfterAbort(key: string, myStart: number): Promise<boolean> {
     let found: IdempotencyLookup | undefined
@@ -144,7 +72,7 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
     // 探测是异步的：回来时用户可能已经又发了一句（新一轮先填上了 `runId`）。
     // 这时只能「按 id 收拾旧 run」，绝不能写本代状态——`runId`/`recoveredRunId` 属于新的一轮，
     // 被旧值覆写会让界面短暂展示旧 run，并把 `recoveredRunId` 粘在一条与新提交无关的记录上。
-    if (myStart !== latestStart) {
+    if (myStart !== run.latestStart) {
       if (!isTerminal(found.status)) {
         await client.cancelRun(found.runId, { timeoutMs: ABORT_RECOVERY_BUDGET_MS }).catch(() => {})
       }
@@ -163,25 +91,6 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
     return true
   }
 
-  function resetState(): void {
-    runId.value = undefined
-    recoveredRunId.value = undefined
-    lastEventId.value = undefined
-    messages.value = []
-    tools.value = []
-    error.value = undefined
-    terminal.value = undefined
-    pendingConfirmation.value = null
-    confirmationResult.value = undefined
-    stopConfirmationTimer()
-    confirmationInFlight = undefined
-    errorConfirmationId = undefined
-    eventTerminal = undefined
-    reconcileInFlight = undefined
-    sawRunEnd = false
-    streamLost = false
-  }
-
   function finalize(next: LodestarRunStatus, failure?: LodestarUiError): void {
     if (failure && !error.value) error.value = failure
     // 走到终态/停止，那条待确认请求都不可能再被采用：收掉它，别让弹窗挂在一轮已经结束的会话上。
@@ -195,14 +104,14 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
       tool.status = next === 'completed' ? 'unknown' : 'cancelled'
     }
     status.value = next
-    controller = undefined
+    run.controller = undefined
   }
 
   function abortActive(): number {
-    generation += 1
-    controller?.abort()
-    controller = undefined
-    return generation
+    run.generation += 1
+    run.controller?.abort()
+    run.controller = undefined
+    return run.generation
   }
 
   function reportDivergence(divergence: LodestarTerminalDivergence): void {
@@ -235,7 +144,7 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
     try {
       return await client.getRun(targetRunId, { timeoutMs: RECONCILE_TIMEOUT_MS })
     } catch (caught) {
-      if (myGeneration !== generation) return undefined
+      if (myGeneration !== run.generation) return undefined
       if (eventStatus !== undefined) markProvisional(eventStatus, 'record-unavailable', uiError(caught))
       return undefined
     }
@@ -250,14 +159,14 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
    */
   async function reconcileTerminal(myGeneration: number, targetRunId: string, eventStatus: LodestarTerminalStatus | undefined): Promise<void> {
     const first = await readRecord(myGeneration, targetRunId, eventStatus)
-    if (myGeneration !== generation || first === undefined) return
+    if (myGeneration !== run.generation || first === undefined) return
 
     let record = first
     if (!isTerminal(record.run.status)) {
       await delay(RECONCILE_RETRY_DELAY_MS)
-      if (myGeneration !== generation) return
+      if (myGeneration !== run.generation) return
       const retried = await readRecord(myGeneration, targetRunId, eventStatus)
-      if (myGeneration !== generation || retried === undefined) return
+      if (myGeneration !== run.generation || retried === undefined) return
       record = retried
       if (!isTerminal(record.run.status)) {
         // 读早了，不是矛盾：不报 divergence，终态仍未确认，`status` 留在 `Verifying`。
@@ -285,9 +194,9 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
 
   function startReconcile(myGeneration: number, targetRunId: string, eventStatus: LodestarTerminalStatus | undefined): Promise<void> {
     const tracked = reconcileTerminal(myGeneration, targetRunId, eventStatus).finally(() => {
-      if (reconcileInFlight === tracked) reconcileInFlight = undefined
+      if (run.reconcileInFlight === tracked) run.reconcileInFlight = undefined
     })
-    reconcileInFlight = tracked
+    run.reconcileInFlight = tracked
     return tracked
   }
 
@@ -304,7 +213,7 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
    * 不需要客户端先猜。
    */
   function markStreamLost(myGeneration: number, failure: LodestarUiError): void {
-    if (myGeneration !== generation) return
+    if (myGeneration !== run.generation) return
     // 已经有权威结论时，连接断掉不改变它。
     if (terminal.value?.authoritative === true) return
 
@@ -315,30 +224,24 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
       return
     }
 
-    streamLost = true
+    run.streamLost = true
     if (!error.value) error.value = failure
     for (const message of messages.value) message.streaming = false
     status.value = 'verifying'
-    controller = undefined
-    if (reconcileInFlight === undefined) startReconcile(myGeneration, targetRunId, eventTerminal)
-  }
-
-  function stopConfirmationTimer(): void {
-    if (confirmationTimer === undefined) return
-    clearInterval(confirmationTimer)
-    confirmationTimer = undefined
+    run.controller = undefined
+    if (run.reconcileInFlight === undefined) startReconcile(myGeneration, targetRunId, run.eventTerminal)
   }
 
   /** 重算剩余毫秒；到 0 停表但**不动任何状态**：收弹窗是服务端 `confirmation.expired` 的事。 */
   function refreshRemaining(expiresAtMs: number): void {
     const remaining = Math.max(0, expiresAtMs - Date.now())
     confirmationRemainingMs.value = remaining
-    if (remaining === 0) stopConfirmationTimer()
+    if (remaining === 0) run.stopConfirmationTimer()
   }
 
   /** 每收到一条 `confirmation.required` 就重开计时：先停旧表，避免上一轮的 interval 留着继续写值。 */
   function startConfirmationTimer(expiresAt: unknown): void {
-    stopConfirmationTimer()
+    run.stopConfirmationTimer()
     const expiresAtMs = parseExpiry(expiresAt)
     if (expiresAtMs === null) {
       confirmationRemainingMs.value = null
@@ -346,9 +249,9 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
     }
     refreshRemaining(expiresAtMs)
     if (confirmationRemainingMs.value === 0) return
-    confirmationTimer = setInterval(() => refreshRemaining(expiresAtMs), CONFIRMATION_TICK_MS)
+    run.confirmationTimer = setInterval(() => refreshRemaining(expiresAtMs), CONFIRMATION_TICK_MS)
     // Node 的 interval 会把进程吊住；浏览器里是 number，没有 unref，故只在存在时调用。
-    ;(confirmationTimer as unknown as { unref?: () => void }).unref?.()
+    ;(run.confirmationTimer as unknown as { unref?: () => void }).unref?.()
   }
 
   /**
@@ -359,12 +262,12 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
    */
   function clearPendingConfirmation(): void {
     pendingConfirmation.value = null
-    stopConfirmationTimer()
+    run.stopConfirmationTimer()
     confirmationRemainingMs.value = null
   }
 
   function handleEvent(event: SseEnvelope, myGeneration: number, expectedRunId: string): void {
-    if (myGeneration !== generation || event.runId !== expectedRunId) return
+    if (myGeneration !== run.generation || event.runId !== expectedRunId) return
 
     lastEventId.value = String(event.seq)
     options.onEvent?.(event)
@@ -419,9 +322,9 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
         const confirmation = event.payload as ConfirmationRequest
         // 上一轮遗留的错误（如断流留下的 STREAM_ERROR）不该和一张新卡并存：界面会同时说
         // 「出错了」和「请确认」。只清不属于这张卡的——当前卡自己的报错要留着。
-        if (error.value !== undefined && errorConfirmationId !== confirmation.confirmationId) {
+        if (error.value !== undefined && run.errorConfirmationId !== confirmation.confirmationId) {
           error.value = undefined
-          errorConfirmationId = undefined
+          run.errorConfirmationId = undefined
         }
         pendingConfirmation.value = confirmation
         // 新的一轮确认，上一轮的结论不再代表当前弹窗；倒计时随之重开。
@@ -445,24 +348,24 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
         const payload = event.payload as { code?: string; message?: string }
         error.value = { code: payload.code, message: payload.message ?? '任务执行失败' }
         // 流里的错误不属于任何一条确认：下一张卡到达时应当把它清掉。
-        errorConfirmationId = undefined
+        run.errorConfirmationId = undefined
         return
       }
       case 'run.end': {
         clearPendingConfirmation()
         const payload = event.payload as RunEndPayload
-        sawRunEnd = true
+        run.sawRunEnd = true
         if (payload.answer && !messages.value.some((message) => message.role === 'assistant' && message.text.length > 0)) {
           messages.value.push({ id: `assistant-${event.seq}`, role: 'assistant', text: payload.answer })
         }
-        eventTerminal = payload.status
+        run.eventTerminal = payload.status
         // 展示不等校正：先给事件视图，权威性由随后的读取补齐。
         if (terminal.value?.authoritative !== true) markProvisional(payload.status, 'read-in-flight')
         // 事件流只说「结束了」，不说「成功还是失败」：status 落 Verifying（服务端 #finalizeRun 的真实相位），
         // 终态一律由权威校正 finalize（decision 26）。收口消息流但不动 status。
         status.value = 'verifying'
         for (const message of messages.value) message.streaming = false
-        if (reconcileInFlight === undefined && terminal.value?.authoritative !== true) startReconcile(myGeneration, expectedRunId, payload.status)
+        if (run.reconcileInFlight === undefined && terminal.value?.authoritative !== true) startReconcile(myGeneration, expectedRunId, payload.status)
         return
       }
       default:
@@ -475,17 +378,17 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
     if (text.length === 0) return
 
     // 文本不同就作废：留着一个别的句子的键，下次比对必然失败，只会白白带着它跨轮。
-    const replayKey = replayableSubmission?.text === text ? replayableSubmission.key : undefined
-    if (replayKey === undefined) replayableSubmission = undefined
+    const replayKey = run.replayableSubmission?.text === text ? run.replayableSubmission.key : undefined
+    if (replayKey === undefined) run.replayableSubmission = undefined
 
     const myGeneration = abortActive()
-    latestStart += 1
-    const myStart = latestStart
-    resetState()
+    run.latestStart += 1
+    const myStart = run.latestStart
+    run.resetState()
     status.value = 'creating'
     messages.value.push({ id: `user-${Date.now()}`, role: 'user', text })
-    controller = new AbortController()
-    const signal = controller.signal
+    run.controller = new AbortController()
+    const signal = run.controller.signal
 
     // 同步生成：`sending` 的守卫靠 `status === 'creating'`，这里不能插入 await。
     const idempotencyKey = replayKey ?? newIdempotencyKey()
@@ -511,17 +414,17 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
         if (!withoutResponse(caught) || signal.aborted || remaining < CREATE_RUN_RETRY_FLOOR_MS) throw caught
         created = await client.createRun(text, { idempotencyKey, timeoutMs: remaining, signal })
       }
-      if (myGeneration !== generation) {
+      if (myGeneration !== run.generation) {
         // 中止之后响应才到：run 已经在服务端落地，而这一轮没人再跟踪它。
         // 结果已知（有 runId），键的使命结束，别让它跨轮继续生效；尽力取消这个 run，
         // 不 await、也不写进 `error`——用户按下停止是明确意图，不该在界面上报错。
-        replayableSubmission = undefined
+        run.replayableSubmission = undefined
         void client.cancelRun(created.runId).catch(() => {})
         return
       }
 
       // 拿到 runId 说明这一轮已经落地：键的使命结束，别让它跨轮继续生效。
-      replayableSubmission = undefined
+      run.replayableSubmission = undefined
       established = true
       runId.value = created.runId
       status.value = 'streaming'
@@ -530,9 +433,9 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
         onEvent: (event) => handleEvent(event, myGeneration, created.runId),
       })
 
-      if (myGeneration !== generation) return
+      if (myGeneration !== run.generation) return
       // 流在 run.end 前结束：本地只是读不到事件了，这一轮到底成没成要问库。
-      if (!sawRunEnd) markStreamLost(myGeneration, { code: 'STREAM_ERROR', message: '事件流在 run.end 前结束' })
+      if (!run.sawRunEnd) markStreamLost(myGeneration, { code: 'STREAM_ERROR', message: '事件流在 run.end 前结束' })
       // 校正自行发射、结果落在 terminal 上：start() 的语义是「提交并开始跟踪」，
       // 不为一网络请求延长它的生命周期；需要确定结果的调用方走 reconcile()。
     } catch (caught) {
@@ -540,7 +443,7 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
       // 但「中止」不等于「请求没到达」——没有 runId 时请求可能已经在服务端落地，
       // 所以键要留住：用户重发同一句时服务端按 (actor, key) 把既有的 run 还回来，
       // 他才能看见并取消它。这是「不留下无人认领的 run」的最后一道兜底。
-      if (myGeneration !== generation) {
+      if (myGeneration !== run.generation) {
         // 中止且本代没有自己的 runId：请求可能已经在服务端落地（run 与 POST 请求解耦）。
         // 查一次（唯一调用点）：命中就取消或记下它，没命中才把键留在槽位里等重发。
         // `replayableSubmission` 的语义是「可能已到达服务端的提交」——查清了就不再是「可能」。
@@ -548,7 +451,7 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
         // 拿它当判据会让这一支永远跳过探测，旧 run 就此无人认领。
         if (!established) {
           const found = await recoverAfterAbort(idempotencyKey, myStart)
-          if (!found) replayableSubmission = { text, key: idempotencyKey }
+          if (!found) run.replayableSubmission = { text, key: idempotencyKey }
         }
         return
       }
@@ -564,7 +467,7 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
       }
       // 没拿到响应、本代也没有 runId：请求可能已经到达服务端。留住这一轮的 {text, key}，
       // 用户重发同一句时复用它，服务端按 (actor, key) 去重，把既有的那个 run 还回来。
-      if (withoutResponse(caught)) replayableSubmission = { text, key: idempotencyKey }
+      if (withoutResponse(caught)) run.replayableSubmission = { text, key: idempotencyKey }
       finalize('failed', uiError(caught))
     }
   }
@@ -578,13 +481,13 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
   async function reconcile(): Promise<LodestarTerminal | undefined> {
     const targetRunId = runId.value
     if (targetRunId === undefined) return terminal.value
-    if (eventTerminal === undefined && !streamLost) return terminal.value
-    if (reconcileInFlight !== undefined) {
-      await reconcileInFlight
+    if (run.eventTerminal === undefined && !run.streamLost) return terminal.value
+    if (run.reconcileInFlight !== undefined) {
+      await run.reconcileInFlight
       return terminal.value
     }
     if (terminal.value?.authoritative === true) return terminal.value
-    await startReconcile(generation, targetRunId, eventTerminal)
+    await startReconcile(run.generation, targetRunId, run.eventTerminal)
     return terminal.value
   }
 
@@ -602,12 +505,12 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
 
     // 同一张卡只允许一条在飞请求：连点两次的第二次请求会拿到 409，把第一次的真实结果改写成
     // `already-decided`。复用同一个 promise，重复点击既不重复发请求，也拿到同一份结论。
-    if (confirmationInFlight?.confirmationId === target.confirmationId) return confirmationInFlight.promise
+    if (run.confirmationInFlight?.confirmationId === target.confirmationId) return run.confirmationInFlight.promise
 
     const promise = sendConfirmation(activeRunId, target.confirmationId, decision, comment).finally(() => {
-      if (confirmationInFlight?.promise === promise) confirmationInFlight = undefined
+      if (run.confirmationInFlight?.promise === promise) run.confirmationInFlight = undefined
     })
-    confirmationInFlight = { confirmationId: target.confirmationId, promise }
+    run.confirmationInFlight = { confirmationId: target.confirmationId, promise }
     return promise
   }
 
@@ -617,22 +520,22 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
     decision: ConfirmationDecision,
     comment?: string
   ): Promise<LodestarConfirmationResult | undefined> {
-    const myGeneration = generation
+    const myGeneration = run.generation
     try {
       const response = await client.confirmRun(activeRunId, confirmationId, comment === undefined ? { decision } : { decision, comment })
-      if (myGeneration !== generation) return undefined
+      if (myGeneration !== run.generation) return undefined
 
       const result: LodestarConfirmationResult = { confirmationId, decision: response.decision, origin: 'submitted' }
       confirmationResult.value = result
       if (pendingConfirmation.value?.confirmationId === confirmationId) clearPendingConfirmation()
       error.value = undefined
-      errorConfirmationId = undefined
+      run.errorConfirmationId = undefined
       // 流已经断了：这一轮的终态没有事件可等，POST 被接受不等于 run 已经成功。
       // 不补这一次校正，用户点了确认、服务端也收了，界面却永远停在 `verifying`。
-      if (streamLost && reconcileInFlight === undefined) void startReconcile(myGeneration, activeRunId, eventTerminal)
+      if (run.streamLost && run.reconcileInFlight === undefined) void startReconcile(myGeneration, activeRunId, run.eventTerminal)
       return result
     } catch (caught) {
-      if (myGeneration !== generation) return undefined
+      if (myGeneration !== run.generation) return undefined
 
       if (caught instanceof LodestarError && caught.code === 'confirmation_already_decided') {
         // 以服务端既有结论为准：不铸牌、不报错，`decision` 可能是 `expired`，交给 UI 分开显示。
@@ -650,7 +553,7 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
         if (pendingConfirmation.value?.confirmationId === confirmationId) clearPendingConfirmation()
       }
       // 这条报错属于这张卡：同一张卡重发时要留着，换了一张卡才算过期。
-      errorConfirmationId = confirmationId
+      run.errorConfirmationId = confirmationId
       error.value = uiError(caught)
       return undefined
     }
@@ -662,7 +565,7 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
   const reject = async (comment: string): Promise<LodestarConfirmationResult | undefined> => {
     // 空理由等于没说「为什么不行」，服务端也会 400 invalid_comment；这里先拦住，省一次注定失败的往返。
     if (comment.trim().length === 0) {
-      errorConfirmationId = pendingConfirmation.value?.confirmationId
+      run.errorConfirmationId = pendingConfirmation.value?.confirmationId
       error.value = { code: 'invalid_comment', message: '提意见需要填写理由' }
       return undefined
     }
@@ -688,15 +591,15 @@ export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOp
   }
 
   function reset(): void {
-    replayableSubmission = undefined
+    run.replayableSubmission = undefined
     abortActive()
-    resetState()
+    run.resetState()
     status.value = 'idle'
   }
 
   onScopeDispose(() => {
     abortActive()
-    stopConfirmationTimer()
+    run.stopConfirmationTimer()
   })
 
   return {
