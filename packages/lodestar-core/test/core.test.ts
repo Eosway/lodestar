@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
 import type { ToolAuthzRef } from '../src/authorize.js'
-import { authorize, compose, evaluateAssertion, resolvePath } from '../src/index.js'
+import { authorize, compose, evaluateAssertion, resolvePath, safeAssertion } from '../src/index.js'
 
 const actor = { id: 'u1', permissions: ['alarm:read', 'alarm:close'] }
 
@@ -151,5 +151,18 @@ describe('evaluateAssertion', () => {
     expect(evaluateAssertion({ total: 1 }, { path: '$.total', gte: '10' as never })).toBe(false)
     expect(evaluateAssertion({ code: 1 }, { path: '$.code' })).toBe(true)
     expect(evaluateAssertion({}, { path: '$.code' })).toBe(false)
+  })
+})
+
+describe('safeAssertion', () => {
+  it('returns false instead of throwing when the assertion itself is malformed', () => {
+    const data = { code: 0 }
+
+    expect(() => evaluateAssertion(data, { path: 'not-a-path' })).toThrow()
+    expect(safeAssertion(data, { path: 'not-a-path' })).toBe(false)
+  })
+
+  it('still answers true when the assertion holds', () => {
+    expect(safeAssertion({ code: 0 }, { path: '$.code', equals: 0 })).toBe(true)
   })
 })

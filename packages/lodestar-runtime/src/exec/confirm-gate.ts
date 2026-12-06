@@ -9,6 +9,7 @@ import {
   type ConfirmationRequest,
   type RuntimeContext,
   type ToolCall,
+  type ToolRunResult,
 } from './contracts.js'
 
 /**
@@ -26,22 +27,31 @@ export function awaitConfirmation(
 ): Promise<ConfirmationReply> {
   if (signal.aborted) return Promise.resolve({ kind: 'cancelled' })
 
-  // 同步抛错直接上抛给调用方，由它转成 CONFIRMATION_GATE_FAILED；这里只处理异步结果。
-  const pending = gate.request(input)
-
   return new Promise<ConfirmationReply>((resolve, reject) => {
     let settled = false
+    let timer: ReturnType<typeof setTimeout> | null = null
 
     const finish = (apply: () => void): void => {
       if (settled) return
       settled = true
-      clearTimeout(timer)
+      if (timer !== null) clearTimeout(timer)
       signal.removeEventListener('abort', onAbort)
       apply()
     }
 
     const onAbort = (): void => finish(() => resolve({ kind: 'cancelled' }))
-    const timer = setTimeout(() => finish(() => resolve({ kind: 'expired' })), Math.max(0, deadline - clock()))
+
+    // gate 同步抛错也必须是**拒绝**，不能从这个构造函数里抛出去：签名是 `Promise`，同步抛会让
+    // 直接调用方（不经过 `confirmGate` 的 try/catch）拿到一个既没 await 又炸了的调用。
+    let pending: Promise<ConfirmationReply>
+    try {
+      pending = gate.request(input)
+    } catch (error) {
+      finish(() => reject(error instanceof Error ? error : new Error(String(error))))
+      return
+    }
+
+    timer = setTimeout(() => finish(() => resolve({ kind: 'expired' })), Math.max(0, deadline - clock()))
     ;(timer as { unref?: () => void }).unref?.()
 
     signal.addEventListener('abort', onAbort, { once: true })
@@ -60,9 +70,12 @@ export function awaitConfirmation(
  * 不直接造 `ToolRunResult`：那条路要经过 `recordFailure`，而它需要调用开始时间与原始入参，
  * 只有 `runTool` 手上才有。这里只把判定交出去，落记录仍由 `runTool` 一处完成。
  */
+/** `ToolRunResult` 的失败臂：`code`/`reason` 的类型取自它，防止两处各说各话。 */
+type FailureArm = Extract<ToolRunResult, { ok: false }>
+
 interface ConfirmFailure {
-  readonly code: ErrorCode
-  readonly reason: string
+  readonly code: FailureArm['code']
+  readonly reason: FailureArm['reason']
   readonly details: Record<string, unknown>
 }
 

@@ -1,3 +1,5 @@
+import { getEventListeners } from 'node:events'
+
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import type { ConfirmationGate, ConfirmationRequest } from '../src/index.js'
@@ -111,5 +113,56 @@ describe('awaitConfirmation', () => {
 
     await expect(waiting).rejects.toBeInstanceOf(Error)
     await expect(waiting).rejects.toThrow(/boom/)
+  })
+
+  it('clears the abort listener and the deadline timer once the gate answers', async () => {
+    vi.useFakeTimers()
+    const controller = new AbortController()
+    const input = materials(controller.signal)
+    const gate = gateOf(() => Promise.resolve({ kind: 'token', token: 't' }))
+
+    const reply = await awaitConfirmation(gate, input, input.signal, NOW + 60_000, clock)
+
+    expect(reply).toEqual({ kind: 'token', token: 't' })
+    expect(getEventListeners(input.signal, 'abort')).toHaveLength(0)
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('clears both once the deadline settles the wait', async () => {
+    vi.useFakeTimers()
+    const controller = new AbortController()
+    const input = materials(controller.signal)
+    const gate = gateOf(() => new Promise<Reply>(() => {}))
+
+    const waiting = awaitConfirmation(gate, input, input.signal, NOW + 100, clock)
+    await vi.advanceTimersByTimeAsync(100)
+
+    await expect(waiting).resolves.toEqual({ kind: 'expired' })
+    expect(getEventListeners(input.signal, 'abort')).toHaveLength(0)
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('leaves no abort listener behind when it never asked the gate at all', async () => {
+    const controller = new AbortController()
+    const input = materials(controller.signal)
+    controller.abort()
+    const gate = gateOf(() => Promise.resolve({ kind: 'token', token: 't' }))
+
+    await awaitConfirmation(gate, input, controller.signal, NOW + 60_000, clock)
+
+    expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0)
+  })
+
+  it('turns a synchronous gate failure into a rejection, not a throw', async () => {
+    const input = materials(new AbortController().signal)
+    const gate = gateOf(() => {
+      throw new Error('gate blew up')
+    })
+
+    let waiting: Promise<Reply> | undefined
+    expect(() => {
+      waiting = awaitConfirmation(gate, input, input.signal, NOW + 60_000, clock)
+    }).not.toThrow()
+    await expect(waiting).rejects.toThrow('gate blew up')
   })
 })

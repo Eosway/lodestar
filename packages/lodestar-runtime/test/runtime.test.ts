@@ -558,6 +558,59 @@ describe('runTool', () => {
       expect(result.reason).toBe('VERIFY_ASSERTION_FAILED')
     }
   })
+
+  it('the verify audit row keeps the capset the target came from', async () => {
+    const audit = new MemoryAuditSink()
+    closedStatus = 'open'
+    const registry = new ToolRegistry()
+      .register({
+        manifest: queryManifest,
+        binding: queryBinding,
+        provenance: { capset: 'capset-water', version: '1.2.0', dir: '/capsets/capset-water' },
+      })
+      .register({ manifest: closeManifest, binding: closeBinding })
+    const ctx: RuntimeContext = { ...buildContext(audit), registry }
+
+    const args = { items: [{ alarmId: 'A001' }], handleResult: 'fixed' }
+    await runTool(ctx, { tool: 'alarm.close', args, confirmationToken: signedToken(args), idempotencyKey: 'idem-1' })
+
+    const verifyRow = audit.all().find((row) => row.tool === 'alarm.query')
+    expect(verifyRow).toBeDefined()
+    expect(verifyRow?.capset).toBe('capset-water')
+    expect(verifyRow?.capsetVersion).toBe('1.2.0')
+  })
+
+  it('the verify audit row for a request that never leaves keeps the capset too', async () => {
+    const audit = new MemoryAuditSink()
+    closedStatus = 'open'
+    const registry = new ToolRegistry()
+      .register({
+        manifest: queryManifest,
+        // 占位没有供值：核验请求在出站前就抛 `PathParamMissError`，走的是另一条审计分支。
+        binding: {
+          ...queryBinding,
+          request: { ...queryBinding.request, path: '/api/alert/data/{alarmId}' },
+        },
+        provenance: { capset: 'capset-water', version: '1.2.0', dir: '/capsets/capset-water' },
+      })
+      .register({ manifest: closeManifest, binding: closeBinding })
+    const ctx: RuntimeContext = { ...buildContext(audit), registry }
+
+    const args = { items: [{ alarmId: 'A001' }], handleResult: 'fixed' }
+    await runTool(ctx, {
+      tool: 'alarm.close',
+      args,
+      confirmationToken: signedToken(args),
+      idempotencyKey: 'idem-2',
+    })
+
+    const verifyRow = audit.all().find((row) => row.tool === 'alarm.query')
+    expect(verifyRow).toBeDefined()
+    expect(verifyRow?.ok).toBe(false)
+    expect(verifyRow?.reason).toBe('VERIFY_PATH_PARAM_MISSING')
+    expect(verifyRow?.capset).toBe('capset-water')
+    expect(verifyRow?.capsetVersion).toBe('1.2.0')
+  })
 })
 
 describe('mapValue', () => {
