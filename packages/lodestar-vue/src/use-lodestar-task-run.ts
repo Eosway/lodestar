@@ -11,7 +11,7 @@ import {
 } from '@eosway/lodestar-spec'
 import { onScopeDispose } from 'vue'
 
-import type { LodestarTerminal, UseLodestarRunOptions } from './types.js'
+import type { LodestarTerminal, UseLodestarTaskRunOptions } from './types.js'
 
 import { createConfirmationOps, createRunState, createTerminalCorrection, uiError } from './run/index.js'
 
@@ -57,7 +57,7 @@ function withoutResponse(caught: unknown): boolean {
 
 export { terminalStatusOf } from './run/index.js'
 
-export function useLodestarRun(client: LodestarClient, options: UseLodestarRunOptions = {}) {
+export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarTaskRunOptions = {}) {
   const run = createRunState()
   const { status, terminal, runId, lastEventId, messages, tools, error, pendingConfirmation, confirmationResult, confirmationRemainingMs, recoveredRunId } = run
 

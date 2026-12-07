@@ -162,6 +162,21 @@ export interface ConfirmRunResponse {
 
 export type HeaderProvider = () => HeadersInit | Promise<HeadersInit>
 
+/**
+ * 接入方的身份：令牌与身份头需要的信息。
+ *
+ * 它不描述「哪个 run」，只描述「以谁的身份调」——所以放在 client 层，与 `LodestarClient` 同包：
+ * 拼三个请求头是 client 装配的一部分，不是 Vue 绑定的事。
+ */
+export interface LodestarIdentity {
+  /** 裸令牌，原样进 `Authorization`；**不要**自己加 `Bearer `。 */
+  readonly token: string
+  readonly id: string
+  readonly name: string
+  /** 缺省或空数组表示「不声明权限」，此时不发 `X-Lodestar-Permissions`。 */
+  readonly permissions?: readonly string[]
+}
+
 export interface RequestOptions {
   readonly signal?: AbortSignal
   readonly timeoutMs?: number
@@ -174,6 +189,13 @@ export interface CreateRunOptions extends RequestOptions {
 export interface LodestarClientOptions {
   readonly baseUrl: string
   readonly headers?: HeaderProvider
+  /**
+   * 收到 401 时的通知（仅回调：不跳页、不抛、不改写响应）。
+   *
+   * HTTP 与 SSE 的 401 都会走到这里。回调抛错不影响这次请求——401 仍然按原样抛给调用方，
+   * 否则「登录过期」会被报成「网络断了」。401 的真源头是响应，所以它属于 client，不属于 `headers`。
+   */
+  readonly onUnauthorized?: () => void
   readonly fetch?: typeof fetch
 }
 

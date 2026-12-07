@@ -18,7 +18,7 @@ export type {
   LodestarTerminalUnverifiedReason,
   LodestarToolState,
   LodestarUiError,
-  UseLodestarRun,
-  UseLodestarRunOptions,
+  UseLodestarTaskRun,
+  UseLodestarTaskRunOptions,
 } from './types.js'
-export { terminalStatusOf, useLodestarRun } from './use-lodestar-run.js'
+export { terminalStatusOf, useLodestarTaskRun } from './use-lodestar-task-run.js'

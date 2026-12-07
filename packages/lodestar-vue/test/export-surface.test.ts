@@ -17,8 +17,8 @@ import type {
   LodestarTerminalUnverifiedReason,
   LodestarToolState,
   LodestarUiError,
-  UseLodestarRun,
-  UseLodestarRunOptions,
+  UseLodestarTaskRun,
+  UseLodestarTaskRunOptions,
 } from '../src/index.js'
 
 /**
@@ -27,7 +27,7 @@ import type {
  * 为什么要有这份守卫：这是**唯一对外发布**的包，而此前它是唯一没有键守卫的——
  * 往包根加一个 value 导出，119 条测试全绿，下游却从此多了兼容义务。
  *
- * 名单来自 `dist/index.d.ts`（10 个运行时键 = 2 个本包 + 8 个转出 client 契约面；
+ * 名单来自 `dist/index.d.ts`（11 个运行时键 = 3 个本包 + 8 个转出 client 契约面；
  * 本包自己的类型 13 个）。转出的那 8 个不在这里逐个列：它们是 client 契约面的镜像，
  * 列一遍等于把 client 的每次增删复制到这里。
  */
@@ -43,8 +43,8 @@ function describeSurface(input: {
   lodestarterminalunverifiedreason?: LodestarTerminalUnverifiedReason
   lodestartoolstate?: LodestarToolState
   lodestarerror?: LodestarUiError
-  uselodestarrun?: UseLodestarRun
-  uselodestarrunoptions?: UseLodestarRunOptions
+  uselodestartaskrun?: UseLodestarTaskRun
+  uselodestartaskrunoptions?: UseLodestarTaskRunOptions
 }): string {
   return Object.keys(input).join(',')
 }
@@ -75,8 +75,9 @@ describe('package export surface', () => {
       'errorForStatus',
       'formatIdentityHeader',
       'formatPermissionsHeader',
+      'identityHeaders',
       'terminalStatusOf',
-      'useLodestarRun',
+      'useLodestarTaskRun',
     ])
   })
 
@@ -96,8 +97,8 @@ describe('package export surface', () => {
       'lodestarterminalunverifiedreason',
       'lodestartoolstate',
       'lodestarerror',
-      'uselodestarrun',
-      'uselodestarrunoptions',
+      'uselodestartaskrun',
+      'uselodestartaskrunoptions',
     ]
     expect(known).toHaveLength(13)
   })
@@ -110,7 +111,8 @@ describe('package export surface', () => {
 
   it('keeps the list itself honest by counting the declarations it claims to cover', () => {
     // 上面那份名单是可以被「顺手改绿」的：删一个名字再删一条断言里的项，测试照样过。
-    // 这条从 types.ts 里数声明，名单少一个就红——名单与被它守卫的东西必须来自两处。
+    // 这条从源码里数声明，名单少一个就红——名单与被它守卫的东西必须来自两处。
+    // 本包的类型声明只剩 `types.ts` 一处：配置形状随 `useLodestarClient` 一起搬去了 client 包。
     const source = readFileSync(join(packageRoot(), 'src/types.ts'), 'utf8')
     const declared = source.match(/^export (?:type|interface) /gm) ?? []
     expect(declared).toHaveLength(13)

@@ -106,16 +106,16 @@ export interface LodestarConfirmationResult {
   readonly origin: 'submitted' | 'already-decided' | 'expired'
 }
 
-export interface UseLodestarRunOptions {
+export interface UseLodestarTaskRunOptions {
   readonly onNavigate?: (payload: UiNavigatePayload) => void
   readonly onEvent?: (event: SseEnvelope) => void
   /** 事件终态与库记录不一致时回调；缺省落一条 `console.warn`。回调抛错不影响终态收敛。 */
   readonly onDivergence?: (divergence: LodestarTerminalDivergence) => void
 }
 
-export type UseLodestarRun = (
+export type UseLodestarTaskRun = (
   client: LodestarClient,
-  options?: UseLodestarRunOptions
+  options?: UseLodestarTaskRunOptions
 ) => {
   /** 已确认的状态投影：见 `LodestarRunStatus` 的不变式。是否已确认请读 `terminal.authoritative`。 */
   readonly status: Ref<LodestarRunStatus>

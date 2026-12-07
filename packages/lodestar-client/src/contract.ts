@@ -21,6 +21,9 @@ export {
 
 export { LodestarClient, createLodestarClient } from './client.js'
 
+/** 身份头装配：把 `identity()` 变成 `LodestarClientOptions.headers` 能用的头提供者。 */
+export { identityHeaders } from './identity-headers.js'
+
 export { LodestarError, WIRE_ERROR_CODES, errorForStatus, type LodestarErrorCode, type LodestarErrorOptions, type WireErrorCode } from './errors.js'
 
 export type {
@@ -38,6 +41,7 @@ export type {
   InvocationPage,
   InvocationQuery,
   LodestarClientOptions,
+  LodestarIdentity,
   ReconnectOptions,
   RequestOptions,
   RunDetail,

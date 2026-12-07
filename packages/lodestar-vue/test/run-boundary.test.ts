@@ -8,7 +8,7 @@ import { describe, expect, it } from 'vitest'
  *
  * 目录内部的文件之间直接相对 import（那是同一件事的内部结构，走桶文件只会制造循环）；目录**之外**
  * 一律从 `./run/index.js` 进——否则 `run/` 拆成几个文件就对外泄露几个入口，下一次重命名会同时打到
- * `use-lodestar-run.ts` 与包入口两处，而且这种破坏在行为测试里看不出来。
+ * `use-lodestar-task-run.ts` 与包入口两处，而且这种破坏在行为测试里看不出来。
  */
 function packageRoot(): string {
   const candidates = [process.cwd(), join(process.cwd(), 'packages/lodestar-vue')]

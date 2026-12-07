@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { effectScope, watch } from 'vue'
 
 import { createLodestarClient, formatIdentityHeader } from '@eosway/lodestar-vue'
-import { useLodestarRun, type LodestarProvisionalTerminal } from '../src/index.js'
+import { useLodestarTaskRun, type LodestarProvisionalTerminal } from '../src/index.js'
 
 function envelope(seq: number, type: SseEnvelope['type'], payload: unknown): SseEnvelope {
   return { v: 1, seq, runId: 'run-1', type, at: '2026-11-30T00:00:00.000Z', payload }
@@ -34,7 +34,7 @@ function expectAuthoritative(terminal: unknown, currentStatus?: string) {
   return narrowed as { authoritative: true; status: string; recordedStatus: string }
 }
 
-describe('useLodestarRun', () => {
+describe('useLodestarTaskRun', () => {
   it('creates a run and merges message, tool, and navigation events', async () => {
     const onNavigate = vi.fn()
     const events = [
@@ -54,7 +54,7 @@ describe('useLodestarRun', () => {
     } as unknown as LodestarClient
 
     const scope = effectScope()
-    const run = scope.run(() => useLodestarRun(client, { onNavigate }))!
+    const run = scope.run(() => useLodestarTaskRun(client, { onNavigate }))!
     await run.start('查报警')
     await flushPromises()
 
@@ -83,7 +83,7 @@ it('stopping during creation aborts the in-flight request, returns to idle, and 
   const client = { createRun, cancelRun, subscribeEvents, findRunByIdempotencyKey } as unknown as LodestarClient
 
   const scope = effectScope()
-  const run = scope.run(() => useLodestarRun(client))!
+  const run = scope.run(() => useLodestarTaskRun(client))!
   const pending = run.start('查报警')
   expect(run.status.value).toBe('creating')
 
@@ -126,7 +126,7 @@ it('aborting during creation without a runId keeps the submission key, so the sa
   } as unknown as LodestarClient
 
   const scope = effectScope()
-  const run = scope.run(() => useLodestarRun(client))!
+  const run = scope.run(() => useLodestarTaskRun(client))!
   const first = run.start('查报警')
   await new Promise((resolve) => setTimeout(resolve, 0))
   run.stop()
@@ -157,7 +157,7 @@ it('after an abort without a runId, a discovered live run is cancelled, and the 
   const client = { createRun, findRunByIdempotencyKey, cancelRun, subscribeEvents } as unknown as LodestarClient
 
   const scope = effectScope()
-  const run = scope.run(() => useLodestarRun(client))!
+  const run = scope.run(() => useLodestarTaskRun(client))!
   const pending = run.start('查报警')
   await new Promise((resolve) => setTimeout(resolve, 0))
   run.stop()
@@ -185,7 +185,7 @@ it('after an abort, a discovered terminal run records its runId for display and 
   const client = { createRun, findRunByIdempotencyKey, cancelRun, subscribeEvents: vi.fn(async () => {}) } as unknown as LodestarClient
 
   const scope = effectScope()
-  const run = scope.run(() => useLodestarRun(client))!
+  const run = scope.run(() => useLodestarTaskRun(client))!
   const pending = run.start('查报警')
   await new Promise((resolve) => setTimeout(resolve, 0))
   run.stop()
@@ -215,7 +215,7 @@ it('an abort with a known runId skips the lookup, since stop already goes throug
   } as unknown as LodestarClient
 
   const scope = effectScope()
-  const run = scope.run(() => useLodestarRun(client))!
+  const run = scope.run(() => useLodestarTaskRun(client))!
   const pending = run.start('查报警')
   await new Promise((resolve) => setTimeout(resolve, 0))
 
@@ -256,7 +256,7 @@ it('a lookup returning after the round was invalidated only cancels the old run 
   } as unknown as LodestarClient
 
   const scope = effectScope()
-  const run = scope.run(() => useLodestarRun(client))!
+  const run = scope.run(() => useLodestarTaskRun(client))!
   const first = run.start('查报警')
   await new Promise((resolve) => setTimeout(resolve, 0))
   run.stop()
@@ -299,7 +299,7 @@ it('when a quick resubmit already filled runId the old round still probes, becau
   } as unknown as LodestarClient
 
   const scope = effectScope()
-  const run = scope.run(() => useLodestarRun(client))!
+  const run = scope.run(() => useLodestarTaskRun(client))!
   const first = run.start('查报警')
   await new Promise((resolve) => setTimeout(resolve, 0))
   run.stop()
@@ -327,7 +327,7 @@ it('a normal creation is unaffected: no cancel is issued and the status reaches 
   } as unknown as LodestarClient
 
   const scope = effectScope()
-  const run = scope.run(() => useLodestarRun(client))!
+  const run = scope.run(() => useLodestarTaskRun(client))!
   await run.start('查报警')
 
   expect(run.runId.value).toBe('run-1')
@@ -352,7 +352,7 @@ it('stop settles streaming messages and running tools', async () => {
   } as unknown as LodestarClient
 
   const scope = effectScope()
-  const run = scope.run(() => useLodestarRun(client))!
+  const run = scope.run(() => useLodestarTaskRun(client))!
   const pending = run.start('查报警')
   await new Promise((resolve) => setTimeout(resolve, 0))
 
@@ -378,7 +378,7 @@ it('an EOF without run.end does not declare failure: it lands in verifying and a
   } as unknown as LodestarClient
 
   const scope = effectScope()
-  const run = scope.run(() => useLodestarRun(client))!
+  const run = scope.run(() => useLodestarTaskRun(client))!
   await run.start('查报警')
   await flushPromises()
 
@@ -420,7 +420,7 @@ it('a stream that ends after run.end is a finished read, not a lost connection',
   } as unknown as LodestarClient
 
   const scope = effectScope()
-  const run = scope.run(() => useLodestarRun(client))!
+  const run = scope.run(() => useLodestarTaskRun(client))!
   await run.start('查报警')
   await flushPromises()
   await vi.waitFor(() => expect(getRun).toHaveBeenCalledTimes(2))
@@ -460,7 +460,7 @@ it('reset forgets the lost stream, so the next round keeps its live stream while
   } as unknown as LodestarClient
 
   const scope = effectScope()
-  const run = scope.run(() => useLodestarRun(client))!
+  const run = scope.run(() => useLodestarTaskRun(client))!
   await run.start('查报警')
   await flushPromises()
   await new Promise((resolve) => setTimeout(resolve, RECONCILE_RETRY_WAIT_MS))
@@ -503,7 +503,7 @@ it('an EOF corrected to Completed settles as success with no red cross on leftov
   } as unknown as LodestarClient
 
   const scope = effectScope()
-  const run = scope.run(() => useLodestarRun(client))!
+  const run = scope.run(() => useLodestarTaskRun(client))!
   await run.start('查报警')
   await flushPromises()
 
@@ -526,7 +526,7 @@ it('a subscription error with a non-terminal store stays in verifying instead of
   } as unknown as LodestarClient
 
   const scope = effectScope()
-  const run = scope.run(() => useLodestarRun(client))!
+  const run = scope.run(() => useLodestarTaskRun(client))!
   await run.start('查报警')
   await flushPromises()
 
@@ -553,7 +553,7 @@ it('run.end maps to cancelled and matches parallel tools by toolCallId', async (
   } as unknown as LodestarClient
 
   const scope = effectScope()
-  const run = scope.run(() => useLodestarRun(client))!
+  const run = scope.run(() => useLodestarTaskRun(client))!
   await run.start('查报警')
   await flushPromises()
 
@@ -578,7 +578,7 @@ describe('terminal correction: events are the view, the store is authoritative',
     } as unknown as LodestarClient
 
     const scope = effectScope()
-    const run = scope.run(() => useLodestarRun(client, { onDivergence }))!
+    const run = scope.run(() => useLodestarTaskRun(client, { onDivergence }))!
     await run.start('查报警')
     await flushPromises()
 
@@ -609,7 +609,7 @@ describe('terminal correction: events are the view, the store is authoritative',
     } as unknown as LodestarClient
 
     const scope = effectScope()
-    const run = scope.run(() => useLodestarRun(client))!
+    const run = scope.run(() => useLodestarTaskRun(client))!
     await run.start('查报警')
     await flushPromises()
 
@@ -632,7 +632,7 @@ describe('terminal correction: events are the view, the store is authoritative',
     } as unknown as LodestarClient
 
     const scope = effectScope()
-    const run = scope.run(() => useLodestarRun(client))!
+    const run = scope.run(() => useLodestarTaskRun(client))!
     await run.start('查报警')
     await flushPromises()
 
@@ -661,7 +661,7 @@ describe('terminal correction: events are the view, the store is authoritative',
     } as unknown as LodestarClient
 
     const scope = effectScope()
-    const run = scope.run(() => useLodestarRun(client, { onDivergence }))!
+    const run = scope.run(() => useLodestarTaskRun(client, { onDivergence }))!
     await run.start('查报警')
     await flushPromises()
 
@@ -687,7 +687,7 @@ describe('terminal correction: events are the view, the store is authoritative',
     } as unknown as LodestarClient
 
     const scope = effectScope()
-    const run = scope.run(() => useLodestarRun(client, { onDivergence }))!
+    const run = scope.run(() => useLodestarTaskRun(client, { onDivergence }))!
     await run.start('查报警')
     await flushPromises()
 
@@ -715,7 +715,7 @@ describe('terminal correction: events are the view, the store is authoritative',
     } as unknown as LodestarClient
 
     const scope = effectScope()
-    const run = scope.run(() => useLodestarRun(client, { onDivergence }))!
+    const run = scope.run(() => useLodestarTaskRun(client, { onDivergence }))!
     await run.start('查报警')
     await flushPromises()
 
@@ -751,7 +751,7 @@ describe('terminal correction: events are the view, the store is authoritative',
     } as unknown as LodestarClient
 
     const scope = effectScope()
-    const run = scope.run(() => useLodestarRun(client, { onDivergence }))!
+    const run = scope.run(() => useLodestarTaskRun(client, { onDivergence }))!
     await run.start('查报警')
     await flushPromises()
 
@@ -765,7 +765,7 @@ describe('terminal correction: events are the view, the store is authoritative',
   it('an authoritative Completed clears the stale error from the event stream and records a divergence', async () => {
     const onDivergence = vi.fn()
     const seen: (string | undefined)[] = []
-    const holder: { run?: ReturnType<typeof useLodestarRun> } = {}
+    const holder: { run?: ReturnType<typeof useLodestarTaskRun> } = {}
     const client = {
       createRun: vi.fn(async () => ({ runId: 'run-1' })),
       getRun: vi.fn(async () => runDetail('Completed')),
@@ -777,7 +777,7 @@ describe('terminal correction: events are the view, the store is authoritative',
 
     const scope = effectScope()
     const run = scope.run(() =>
-      useLodestarRun(client, {
+      useLodestarTaskRun(client, {
         onDivergence,
         onEvent: (event) => {
           if (event.type === 'run.end') seen.push(holder.run?.error.value?.code)
@@ -814,7 +814,7 @@ describe('terminal correction: events are the view, the store is authoritative',
     } as unknown as LodestarClient
 
     const scope = effectScope()
-    const run = scope.run(() => useLodestarRun(client, { onDivergence: () => {} }))!
+    const run = scope.run(() => useLodestarTaskRun(client, { onDivergence: () => {} }))!
     // 若 start() 在等这次 GET，这里会一直挂到 vitest 超时
     await run.start('查报警')
 
@@ -840,7 +840,7 @@ describe('terminal correction: events are the view, the store is authoritative',
     } as unknown as LodestarClient
 
     const scope = effectScope()
-    const run = scope.run(() => useLodestarRun(client, { onDivergence: () => {} }))!
+    const run = scope.run(() => useLodestarTaskRun(client, { onDivergence: () => {} }))!
     // sync 采样：终态与 status 的每一次变化都要过一遍不变式，而不是只看最终态
     const stopWatch = watch(
       () => [run.terminal.value, run.status.value] as const,
@@ -872,7 +872,7 @@ describe('terminal correction: events are the view, the store is authoritative',
     } as unknown as LodestarClient
 
     const scope = effectScope()
-    const run = scope.run(() => useLodestarRun(client, { onDivergence }))!
+    const run = scope.run(() => useLodestarTaskRun(client, { onDivergence }))!
     await run.start('第一次')
     await flushPromises()
     expect(run.status.value).toBe('completed')
@@ -912,7 +912,7 @@ describe('submission keys and no-response retries', () => {
     const client = { createRun, subscribeEvents: subscriber() } as unknown as LodestarClient
 
     const scope = effectScope()
-    const run = scope.run(() => useLodestarRun(client))!
+    const run = scope.run(() => useLodestarTaskRun(client))!
     await run.start('查报警')
     await flushPromises()
 
@@ -933,7 +933,7 @@ describe('submission keys and no-response retries', () => {
     const client = { createRun, subscribeEvents: subscriber() } as unknown as LodestarClient
 
     const scope = effectScope()
-    const run = scope.run(() => useLodestarRun(client))!
+    const run = scope.run(() => useLodestarTaskRun(client))!
     await run.start('第一次')
     await run.start('第二次')
     await flushPromises()
@@ -945,7 +945,7 @@ describe('submission keys and no-response retries', () => {
   })
 
   it('an aborted round does not retry', async () => {
-    const holder: { run?: ReturnType<typeof useLodestarRun> } = {}
+    const holder: { run?: ReturnType<typeof useLodestarTaskRun> } = {}
     const createRun = vi.fn(async () => {
       holder.run?.stop()
       throw networkError()
@@ -953,7 +953,7 @@ describe('submission keys and no-response retries', () => {
     const client = { createRun, cancelRun: vi.fn(async () => {}), subscribeEvents: subscriber() } as unknown as LodestarClient
 
     const scope = effectScope()
-    holder.run = scope.run(() => useLodestarRun(client))!
+    holder.run = scope.run(() => useLodestarTaskRun(client))!
     await holder.run.start('查报警')
     await flushPromises()
 
@@ -970,7 +970,7 @@ describe('submission keys and no-response retries', () => {
     const client = { createRun, subscribeEvents: subscriber() } as unknown as LodestarClient
 
     const scope = effectScope()
-    const run = scope.run(() => useLodestarRun(client))!
+    const run = scope.run(() => useLodestarTaskRun(client))!
     await run.start('查报警')
     await flushPromises()
 
@@ -989,7 +989,7 @@ describe('submission keys and no-response retries', () => {
     const client = { createRun, subscribeEvents: subscriber() } as unknown as LodestarClient
 
     const scope = effectScope()
-    const run = scope.run(() => useLodestarRun(client))!
+    const run = scope.run(() => useLodestarTaskRun(client))!
     await run.start('查报警')
     await flushPromises()
 
@@ -1009,7 +1009,7 @@ describe('submission keys and no-response retries', () => {
     const client = { createRun, subscribeEvents: subscriber() } as unknown as LodestarClient
 
     const scope = effectScope()
-    const run = scope.run(() => useLodestarRun(client))!
+    const run = scope.run(() => useLodestarTaskRun(client))!
     await run.start('查报警')
     await flushPromises()
 
@@ -1031,7 +1031,7 @@ describe('submission keys and no-response retries', () => {
     const client = { createRun, subscribeEvents: subscriber() } as unknown as LodestarClient
 
     const scope = effectScope()
-    const run = scope.run(() => useLodestarRun(client))!
+    const run = scope.run(() => useLodestarTaskRun(client))!
     await run.start('查报警')
     await flushPromises()
 
@@ -1045,7 +1045,7 @@ describe('submission keys and no-response retries', () => {
     const client = { createRun, findRunByIdempotencyKey, subscribeEvents: subscriber() } as unknown as LodestarClient
 
     const scope = effectScope()
-    const run = scope.run(() => useLodestarRun(client))!
+    const run = scope.run(() => useLodestarTaskRun(client))!
     await run.start('查报警')
     await flushPromises()
     expect(run.runId.value).toBeUndefined()
@@ -1068,7 +1068,7 @@ describe('submission keys and no-response retries', () => {
     const client = { createRun, subscribeEvents: subscriber() } as unknown as LodestarClient
 
     const scope = effectScope()
-    const run = scope.run(() => useLodestarRun(client))!
+    const run = scope.run(() => useLodestarTaskRun(client))!
     await run.start('查报警')
     await flushPromises()
 
@@ -1092,7 +1092,7 @@ describe('submission keys and no-response retries', () => {
     const client = { createRun, subscribeEvents: subscriber() } as unknown as LodestarClient
 
     const scope = effectScope()
-    const run = scope.run(() => useLodestarRun(client))!
+    const run = scope.run(() => useLodestarTaskRun(client))!
     // 第一轮：两次都无响应，键被留住。
     await run.start('查报警')
     await flushPromises()
@@ -1168,7 +1168,7 @@ function makeClient(
 /** 起一条流并等首帧事件落进状态。 */
 async function started(client: LodestarClient, hold = false) {
   const scope = effectScope()
-  const run = scope.run(() => useLodestarRun(client))!
+  const run = scope.run(() => useLodestarTaskRun(client))!
   if (hold) void run.start('关阀门')
   else await run.start('关阀门')
   await flushPromises()
@@ -1187,7 +1187,7 @@ describe('confirmation: events land in state, the three actions, and 409 settlin
   })
 
   it('each of the three actions sends the right body: confirm without a comment, reject with a reason, cancel with the decision alone', async () => {
-    async function bodyOf(action: (runner: ReturnType<typeof useLodestarRun>) => Promise<unknown>): Promise<unknown> {
+    async function bodyOf(action: (runner: ReturnType<typeof useLodestarTaskRun>) => Promise<unknown>): Promise<unknown> {
       const { client, spied } = makeClient({ events: [envelope(1, 'confirmation.required', CONFIRMATION)], hold: true })
       const { run, scope } = await started(client, true)
       await action(run)
@@ -1478,7 +1478,7 @@ describe('closing the confirmation dialog: the round ends, clicks are mutually e
     } as unknown as LodestarClient
 
     const scope = effectScope()
-    const run = scope.run(() => useLodestarRun(client))!
+    const run = scope.run(() => useLodestarTaskRun(client))!
     await run.start('关阀门')
     await flushPromises()
 
@@ -1506,7 +1506,7 @@ describe('closing the confirmation dialog: the round ends, clicks are mutually e
     } as unknown as LodestarClient
 
     const scope = effectScope()
-    const run = scope.run(() => useLodestarRun(client))!
+    const run = scope.run(() => useLodestarTaskRun(client))!
     await run.start('关阀门')
     await flushPromises()
 
@@ -1634,7 +1634,7 @@ it('a round that loses its stream before run.end never reuses the previous round
   } as unknown as LodestarClient
 
   const scope = effectScope()
-  const run = scope.run(() => useLodestarRun(client))!
+  const run = scope.run(() => useLodestarTaskRun(client))!
   await run.start('第一句')
   await flushPromises()
   await new Promise((resolve) => setTimeout(resolve, RECONCILE_RETRY_WAIT_MS))
@@ -1687,8 +1687,8 @@ function roundsClient(options: { getRun: (runId: string) => Promise<RunDetail>; 
 
 it('run.end lands status on verifying before it asks the store, so the intermediate state is never streaming', async () => {
   const observed: string[] = []
-  // 读库发生在 `useLodestarRun()` 之后，但 `getRun` 要在建它之前交给 client：用一个格子穿过去。
-  const holder: { run?: ReturnType<typeof useLodestarRun> } = {}
+  // 读库发生在 `useLodestarTaskRun()` 之后，但 `getRun` 要在建它之前交给 client：用一个格子穿过去。
+  const holder: { run?: ReturnType<typeof useLodestarTaskRun> } = {}
   const client = roundsClient({
     getRun: async () => {
       observed.push(holder.run!.status.value)
@@ -1697,7 +1697,7 @@ it('run.end lands status on verifying before it asks the store, so the intermedi
   })
 
   const scope = effectScope()
-  const run = scope.run(() => useLodestarRun(client))!
+  const run = scope.run(() => useLodestarTaskRun(client))!
   holder.run = run
   await run.start('查报警')
   await flushPromises()
@@ -1711,7 +1711,7 @@ it('a reconcile read that fails after the round was reset does not write into th
   const client = roundsClient({ getRun: async () => firstRead.promise })
 
   const scope = effectScope()
-  const run = scope.run(() => useLodestarRun(client))!
+  const run = scope.run(() => useLodestarTaskRun(client))!
   await run.start('第一句')
   await flushPromises()
   expect(client.getRun).toHaveBeenCalledTimes(1)
@@ -1735,7 +1735,7 @@ it('a reconcile read that lands after the round was reset does not settle the ne
   const client = roundsClient({ getRun: async () => firstRead.promise })
 
   const scope = effectScope()
-  const run = scope.run(() => useLodestarRun(client))!
+  const run = scope.run(() => useLodestarTaskRun(client))!
   await run.start('第一句')
   await flushPromises()
 
@@ -1774,7 +1774,7 @@ it('a confirmation that resolves after the round was reset does not write its re
   ;(client as unknown as { confirmRun: unknown }).confirmRun = vi.fn(async () => submit.promise)
 
   const scope = effectScope()
-  const run = scope.run(() => useLodestarRun(client))!
+  const run = scope.run(() => useLodestarTaskRun(client))!
   void run.start('第一句')
   await flushPromises()
   expect(run.pendingConfirmation.value?.confirmationId).toBe('c-1')

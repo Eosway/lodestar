@@ -14,7 +14,7 @@ import type {
 /**
  * 一次 run 的全部实例状态。
  *
- * 这里是**工厂**而不是模块级单例：每个 `useLodestarRun()` 实例必须有自己的一份，
+ * 这里是**工厂**而不是模块级单例：每个 `useLodestarTaskRun()` 实例必须有自己的一份，
  * 否则两个面板会互相覆盖 `runId`、`generation` 与在飞请求。
  */
 export interface RunState {

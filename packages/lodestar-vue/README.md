@@ -1,6 +1,6 @@
 # @eosway/lodestar-vue
 
-Vue 3 headless 绑定：只提供 `useLodestarRun` 组合函数与类型面，不含任何渲染组件，也不绑定 Element Plus 等组件库。仓库里的 `examples/` 放了三个最小的示例组件（输入框、消息流、工具卡），**不随包发布**（`files: ["dist"]`），复制出去自己改即可。
+Vue 3 headless 绑定：只提供 `useLodestarTaskRun` 组合函数与类型面，不含任何渲染组件，也不绑定 Element Plus 等组件库。仓库里的 `examples/` 放了三个最小的示例组件（输入框、消息流、工具卡），**不随包发布**（`files: ["dist"]`），复制出去自己改即可。
 
 ## 使用
 
@@ -8,19 +8,24 @@ Vue 3 headless 绑定：只提供 `useLodestarRun` 组合函数与类型面，�
 
 ```vue
 <script setup lang="ts">
-import { createLodestarClient, formatIdentityHeader, formatPermissionsHeader, useLodestarRun } from '@eosway/lodestar-vue'
+import { createLodestarClient, identityHeaders, useLodestarTaskRun } from '@eosway/lodestar-vue'
 
 const client = createLodestarClient({
   baseUrl: '/api/lodestar',
-  headers: () => ({
+  // 身份三件事（Authorization、X-Lodestar-User、X-Lodestar-Permissions）由库里拼：
+  // 每次请求重读身份，缺令牌本地就报 UNAUTHENTICATED，空权限不发头。
+  headers: identityHeaders(() => ({
     // 业务系统的登录态原样作 Authorization：不假设 JWT，也不加 `Bearer`。
-    authorization: token,
-    'x-lodestar-user': formatIdentityHeader({ id: userId, name: userName }),
-    'x-lodestar-permissions': formatPermissionsHeader(permissions),
-  }),
+    token,
+    id: userId,
+    name: userName,
+    permissions,
+  })),
+  // 401 只通知：跳页、清登录态由业务方决定；回调抛错不会影响这次请求的结果。
+  onUnauthorized: () => notifyUnauthorized(),
 })
 
-const { status, messages, tools, start } = useLodestarRun(client, {
+const { status, messages, tools, start } = useLodestarTaskRun(client, {
   onNavigate(payload) {
     router.push({ name: payload.route, params: payload.params })
   },
@@ -45,7 +50,7 @@ const { status, messages, tools, start } = useLodestarRun(client, {
 
 ## 终态校正：事件是视图，库是权威
 
-收到 `run.end`（实时收到与重连补发都算）后 `useLodestarRun` **不立即宣布终态**：`status` 落 `verifying`（服务端 `#finalizeRun` 的真实相位），展示收口但权威性待定，随后异步调用一次 `GET /runs/:runId` 校正，展示不等这次请求。
+收到 `run.end`（实时收到与重连补发都算）后 `useLodestarTaskRun` **不立即宣布终态**：`status` 落 `verifying`（服务端 `#finalizeRun` 的真实相位），展示收口但权威性待定，随后异步调用一次 `GET /runs/:runId` 校正，展示不等这次请求。
 
 **不变式**：`status` 只表示「已经过权威确认的状态」。
 
@@ -61,7 +66,7 @@ const { status, messages, tools, start } = useLodestarRun(client, {
 `terminal` 是判别联合：`authoritative: true` 才有 `status`，未校正时只有 `provisionalStatus`。任何「据此行动」（关面板、上报成功、通知用户）的判断都必须先窄化 `authoritative`；仅渲染可用 `terminalStatusOf(terminal)`——**它不区分权威性，禁止用于判断「是否已确认」**。
 
 ```ts
-const run = useLodestarRun(client, {
+const run = useLodestarTaskRun(client, {
   onDivergence({ runId, eventStatus, recordStatus }) {
     // 是否重新拉取历史事件、是否告警，由上层决定
     console.info('终态不一致', { runId, eventStatus, recordStatus })
@@ -78,12 +83,12 @@ if (terminal?.authoritative === true && terminal.status === 'failed') {
 
 ## 会话内确认：三个动作，服务端说了算
 
-需确认的工具调用会让 run 停在 `AwaitingConfirmation` 并发一条 `confirmation.required`。`useLodestarRun` 把它原样落到 `pendingConfirmation`（`null` 表示当前没有待确认项），并由你决定弹窗长什么样。
+需确认的工具调用会让 run 停在 `AwaitingConfirmation` 并发一条 `confirmation.required`。`useLodestarTaskRun` 把它原样落到 `pendingConfirmation`（`null` 表示当前没有待确认项），并由你决定弹窗长什么样。
 
 **原样承载**：`argsRedacted` 与 `summary` 是服务端 `redact()` 与模板渲染的产物，本包不二次脱敏、不重新拼摘要——两边各做一套必然与审计记录对不上。`expiresAt` 只用于倒计时展示，客户端**不自行判断 TTL**（过期了服务端会拒绝，并以 409 告知）。
 
 ```ts
-const run = useLodestarRun(client)
+const run = useLodestarTaskRun(client)
 
 // 弹窗里：run.pendingConfirmation.value → { tool, riskLevel, argsRedacted, summary, expiresAt, … }
 await run.confirm() // 确认：服务端铸牌，工具出站
@@ -108,8 +113,8 @@ await run.cancel() // 取消整个 run（复用既有取消语义）
 
 ## 范围
 
-- `useLodestarRun`：创建 run、订阅 SSE、合并消息与工具状态
-- 类型面：`LodestarRunStatus`、`LodestarTerminal*`、`LodestarMessage`、`LodestarToolState`、`UseLodestarRunOptions` 等，以及经 `@eosway/lodestar-client/contract` 转出的 client 契约
+- `useLodestarTaskRun`：创建 run、订阅 SSE、合并消息与工具状态。**它创建并跟踪一条 run；`LodestarRunStatus` 是那条 run 的相位**——名字里的 `TaskRun` 指「一次任务执行」，不是任务级 API（没有列表、没有跨 run 历史）
+- 类型面：`LodestarRunStatus`、`LodestarTerminal*`、`LodestarMessage`、`LodestarToolState`、`UseLodestarTaskRunOptions` 等，以及经 `@eosway/lodestar-client/contract` 转出的 client 契约
 
 不提供：
 

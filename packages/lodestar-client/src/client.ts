@@ -78,9 +78,40 @@ export class LodestarClient {
   readonly #fetch: typeof fetch
 
   constructor(options: LodestarClientOptions) {
-    this.#baseUrl = options.baseUrl.replace(/\/+$/, '')
+    // 空白 baseUrl 是配置错误，不是「用相对路径」：`''` 拼出来的是 `/runs`，会静默打到当前页面的源上。
+    const baseUrl = options.baseUrl.trim()
+    if (baseUrl.length === 0) throw new LodestarError('INVALID_ARGUMENT', 'baseUrl must not be blank')
+    this.#baseUrl = baseUrl.replace(/\/+$/, '')
     this.#headers = options.headers
-    this.#fetch = options.fetch ?? fetch
+    // 默认 fetch 必须**间接**调用：`globalThis.fetch` 是带 brand check 的内建方法，
+    // 裸引用之后若以别的东西作 `this` 调用（例如被赋到某个对象上当方法用），浏览器会抛
+    // `TypeError: Illegal invocation`。用箭头包装一次，调用点永远是 `globalThis.fetch(...)`，
+    // 与 `fetch.bind(globalThis)` 等价，但不占一个绑定函数。
+    const fetchImpl = options.fetch ?? ((...args: Parameters<typeof fetch>) => globalThis.fetch(...args))
+    const onUnauthorized = options.onUnauthorized
+    // 只在需要通知时包一层，别让没用它的调用方也付一层闭包。
+    this.#fetch =
+      onUnauthorized === undefined
+        ? fetchImpl
+        : async (input, init) => {
+            const response = await fetchImpl(input, init)
+            // 401 只通知，不接管：把同一个 response 原样交回调用方，status 与正文都不动。
+            if (response.status === 401) {
+              // 通知失败不得改变这次请求的结果：回调抛错会让 401 变成 NETWORK_ERROR，
+              // status 与正文全丢——那等于把「登录过期」报成「网络断了」。
+              //
+              // `Promise.resolve(...)` 是给 async 回调准备的：同步 throw 由 catch 接住，
+              // 返回的 rejected promise 由 `.catch(() => {})` 接住——两条路都不能留未处理拒绝。
+              try {
+                void Promise.resolve(onUnauthorized()).catch(() => {
+                  // 有意吞掉：这是通知，不是这次请求的一部分。
+                })
+              } catch {
+                // 同步抛错走这里；两者的处理口径一致。
+              }
+            }
+            return response
+          }
   }
 
   async createRun(input: string, options: CreateRunOptions = {}): Promise<CreateRunResponse> {
