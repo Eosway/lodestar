@@ -208,6 +208,7 @@
               "STREAM_GAP",
               "STEP_LIMIT",
               "OUTPUT_INVALID",
+              "UPSTREAM_NOT_JSON",
               "INTERNAL"
             ]
           }

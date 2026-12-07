@@ -68,7 +68,7 @@ export function createFetchTransport(options: FetchTransportOptions): Transport 
         }
       }
 
-      return { status: response.status, data }
+      return { status: response.status, data, contentType: contentType.length > 0 ? contentType : undefined }
     },
   }
 }

@@ -39,6 +39,37 @@ function navigateQuery(value: unknown): Record<string, string | number> | undefi
 }
 
 /**
+ * 这个 `Content-Type` 是不是 JSON 家族。
+ *
+ * 认 `application/json`、`text/json`、`application/problem+json` 这类 `+json` 后缀；
+ * 大小写与参数（`; charset=utf-8`）都不影响判定。空串按「不是 JSON」处理——传输层只在拿到
+ * 头时才设置这个字段，空串意味着头存在但没值，与「没有头」不是一回事。
+ */
+function isJsonContentType(contentType: string): boolean {
+  return /(^|[/+])json\b/i.test(contentType)
+}
+
+/**
+ * 响应体的前 200 字符，给 `details.bodyPreview` 用。
+ *
+ * 字符串直接截（HTML 登录页就是字符串）；其它形状序列化后再截。序列化失败（循环引用）时只报
+ * 类型名——这条路径是「让排查有据可查」，不该因为取样本身失败而盖掉真正的错误。
+ */
+function previewOf(data: unknown): string {
+  const text =
+    typeof data === 'string'
+      ? data
+      : (() => {
+          try {
+            return JSON.stringify(data) ?? String(data)
+          } catch {
+            return `[${typeof data}]`
+          }
+        })()
+  return text.slice(0, 200)
+}
+
+/**
  * 单步执行：解析工具 → 授权 → 组合 → 确认/幂等 → 执行 → 核验 → 审计。
  *
  * 选工具这一环由调用方（模型或规则）负责，运行时只接收已确定的调用。
@@ -247,6 +278,28 @@ export async function runTool(ctx: RuntimeContext, call: ToolCall): Promise<Tool
   if (response.status < 200 || response.status >= 300) {
     const code = httpErrorCode(response.status)
     return fail(tool, code, `HTTP_STATUS_${response.status}`, { status: response.status }, response.status, response.data)
+  }
+
+  // 2xx 但不是 JSON：典型是基地址少一段、请求被网关路由成 SPA 页面，网关用 200 回一页登录 HTML。
+  // 不拦这一下，后面 `successWhen` 判 `$.error === 0` 必然不成立，报 `PRECONDITION_FAILED /
+  // SUCCESS_ASSERTION_FAILED`——六条调用全报同一个码，排查方向被带到 token 与参数上。
+  // `contentType` 缺省时**不判定**：没有证据就保真，让老传输层的行为原样保留。
+  if (response.contentType !== undefined && !isJsonContentType(response.contentType)) {
+    return fail(
+      tool,
+      'UPSTREAM_NOT_JSON',
+      'NON_JSON_CONTENT_TYPE',
+      {
+        contentType: response.contentType,
+        // 审计行的 `httpStatus` 记的是「映射后的状态」（502，与 OUTPUT_INVALID 一致）；
+        // 上游真实回的是 2xx，这个事实单独留在 details 里，否则排查时看不到「它居然回了 200」。
+        upstreamStatus: response.status,
+        bodyPreview: previewOf(response.data),
+        hint: 'upstream returned a non-JSON body: a gateway login page or a wrong base URL looks like this (check the binding path and the transport base URL)',
+      },
+      ERROR_HTTP_STATUS.UPSTREAM_NOT_JSON,
+      response.data
+    )
   }
 
   let data: unknown

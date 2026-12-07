@@ -3,6 +3,7 @@ import { ERROR_CODES, SSE_PROTOCOL_VERSION, type ErrorCode, type SseEnvelope, ty
 
 import { hashInput } from '../audit.js'
 import type { ToolRegistry } from '../registry.js'
+import { readAgentToolDetails } from '../tool-details.js'
 
 export interface TranslateOptions {
   readonly runId: string
@@ -40,9 +41,7 @@ function firstText(result: unknown): string | undefined {
  * 宁可少一个数字，也不要出现 `waitMs: undefined` 或 `NaN` 这种读方还得再判一次的东西。
  */
 function waitMsOf(result: unknown): number {
-  const details = (result as { details?: unknown } | null | undefined)?.details
-  if (typeof details !== 'object' || details === null) return 0
-  const value = (details as { waitMs?: unknown }).waitMs
+  const value = readAgentToolDetails(result)?.waitMs
   return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0
 }
 
@@ -60,9 +59,7 @@ function waitMsOf(result: unknown): number {
  */
 function elapsedMsOf(result: unknown, durationMs: number | undefined): number {
   const fallback = typeof durationMs === 'number' && Number.isFinite(durationMs) ? durationMs : 0
-  const details = (result as { details?: unknown } | null | undefined)?.details
-  if (typeof details !== 'object' || details === null) return fallback
-  const value = (details as { elapsedMs?: unknown }).elapsedMs
+  const value = readAgentToolDetails(result)?.elapsedMs
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : fallback
 }
 
@@ -74,10 +71,7 @@ function elapsedMsOf(result: unknown, durationMs: number | undefined): number {
  * 绝不把半个对象塞进 `tool.end`。
  */
 function chartOf(result: unknown): ToolChartPayload | undefined {
-  const details = (result as { details?: unknown } | null | undefined)?.details
-  if (typeof details !== 'object' || details === null) return undefined
-
-  const chart = (details as { chart?: unknown }).chart
+  const chart: unknown = readAgentToolDetails(result)?.chart
   if (typeof chart !== 'object' || chart === null) return undefined
 
   const { kind, x, series } = chart as Record<string, unknown>

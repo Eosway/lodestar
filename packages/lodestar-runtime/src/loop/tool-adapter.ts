@@ -3,15 +3,24 @@ import { isWriteKind } from '@eosway/lodestar-spec'
 
 import { runTool, type RuntimeContext } from '../exec/index.js'
 import type { RegisteredTool } from '../registry.js'
+import type { AgentToolDetails, AgentToolFailureDetails } from '../tool-details.js'
 
 import { clampToolResult } from './tool-result.js'
 
-/** 把失败详情带进工具错误，模型才能按字段纠正重试。 */
+/**
+ * 把失败详情带进工具错误，模型才能按字段纠正重试。
+ *
+ * 两种可带信息：
+ * - `details.errors`：校验类失败的逐条问题（模型要按字段改）；
+ * - `details.hint`：一句话的排查方向（例如「上游回的是 HTML，先查基地址」）。没有它，模型只能
+ *   看到 `UPSTREAM_NOT_JSON: NON_JSON_CONTENT_TYPE` 这种码，最自然的反应是换个参数再试一次。
+ */
 function describeFailure(code: string, reason: string, details?: Record<string, unknown>): string {
+  const hint = typeof details?.hint === 'string' && details.hint.length > 0 ? ` — ${details.hint}` : ''
   const errors = details?.errors
-  if (!Array.isArray(errors) || errors.length === 0) return `${code}: ${reason}`
+  if (!Array.isArray(errors) || errors.length === 0) return `${code}: ${reason}${hint}`
 
-  return `${code}: ${reason} — ${errors.map((item) => String(item)).join('; ')}`
+  return `${code}: ${reason} — ${errors.map((item) => String(item)).join('; ')}${hint}`
 }
 
 /**
@@ -55,26 +64,30 @@ export function toAgentTool(tool: RegisteredTool, ctx: RuntimeContext): AgentToo
         // 而不是抛错。抛错会让 pi 走 `createErrorToolResult(error.message)`，只留一段文本、
         // 丢掉 `details`——`waitMs` 就从那里消失，`tool.end` 只能报 0，与「取消/超时也照实记」
         // 的承诺相反。pi 的 `AgentToolResult.isError` 就是为这条路径准备的。
+        const failureDetails: AgentToolFailureDetails = { waitMs: result.waitMs }
         return {
           content: [{ type: 'text' as const, text: describeFailure(result.code, result.reason, result.details) }],
-          details: { waitMs: result.waitMs },
+          details: failureDetails,
           isError: true,
         }
       }
 
       const clamped = clampToolResult(result.data)
 
+      // `waitMs` 只有跑过确认闸门的调用才非 0：翻译层据此在 `tool.end` 里说明「其中多少时间在等人」。
+      // `chart` 是有界投影（≤200 点），原样放行：翻译层直接装进事件，不做二次处理。
+      // 形状声明在 `tool-details.ts`，读方（`stream/translate.ts`）引同一份：这里改名就编译报错。
+      const details: AgentToolDetails = {
+        auditId: result.auditId,
+        elapsedMs: result.elapsedMs,
+        waitMs: result.waitMs,
+        truncated: clamped.truncated,
+        ...(result.chart === undefined ? {} : { chart: result.chart }),
+      }
+
       return {
         content: [{ type: 'text', text: JSON.stringify(clamped.value) }],
-        // `waitMs` 只有跑过确认闸门的调用才非 0：翻译层据此在 `tool.end` 里说明「其中多少时间在等人」。
-        // `chart` 是有界投影（≤200 点），原样放行：翻译层直接装进事件，不做二次处理。
-        details: {
-          auditId: result.auditId,
-          elapsedMs: result.elapsedMs,
-          waitMs: result.waitMs,
-          truncated: clamped.truncated,
-          ...(result.chart === undefined ? {} : { chart: result.chart }),
-        },
+        details,
       }
     },
   }

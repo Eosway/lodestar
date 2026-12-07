@@ -24,6 +24,12 @@ export const ERROR_CODES = [
   'STREAM_GAP',
   'STEP_LIMIT',
   'OUTPUT_INVALID',
+  /**
+   * 上游回 2xx，但 `Content-Type` 不是 JSON（典型：`BACKEND_BASE_URL` 少了路径段，请求落到网关的 SPA 路由，
+   * 网关用 200 回了一页登录 HTML）。没有这个码时内核会把它当正常响应去判 `successWhen`，
+   * 六次调用全报 `PRECONDITION_FAILED / SUCCESS_ASSERTION_FAILED`，把排查方向带偏到 token 与参数上。
+   */
+  'UPSTREAM_NOT_JSON',
   'INTERNAL',
 ] as const
 
@@ -49,10 +55,18 @@ export const ERROR_HTTP_STATUS: Record<ErrorCode, number> = {
   STEP_LIMIT: 429,
   /** 上游返回了成功响应，但交出去的工具输出不符合它自己声明的 `outputSchema`。 */
   OUTPUT_INVALID: 502,
+  /** 上游地址/网关配置错误的观感：调用方拿到的是「上游不像这个接口」，不是「你的参数错了」。 */
+  UPSTREAM_NOT_JSON: 502,
   INTERNAL: 500,
 }
 
-/** 可重试错误：读操作可直接重试，写操作默认不重试。 */
+/**
+ * 可重试错误：读操作可直接重试，写操作默认不重试。
+ *
+ * `UPSTREAM_NOT_JSON` **故意不在这里**：它是配置/路由错误（基地址少一段、网关把请求吞成登录页），
+ * 重试只会用同样的地址再撞一次；重试的价值在抖动，不在错地址。工具若确知自己的上游会间歇回 HTML，
+ * 可以在 `retry.retryableCodes` 里显式声明——那是它的判断，不是默认。
+ */
 export const RETRYABLE_ERROR_CODES = ['CONFLICT', 'RATE_LIMITED', 'TIMEOUT', 'UPSTREAM_UNAVAILABLE'] as const
 
 export type RetryableErrorCode = (typeof RETRYABLE_ERROR_CODES)[number]

@@ -13,7 +13,7 @@ describe('enum contract', () => {
     expect(spec.GRANULARITIES).toHaveLength(3)
     expect(spec.RISK_LEVELS).toHaveLength(5)
     expect(spec.EXECUTION_PLANES).toHaveLength(3)
-    expect(spec.ERROR_CODES).toHaveLength(19)
+    expect(spec.ERROR_CODES).toHaveLength(20)
     expect(spec.SSE_EVENT_TYPES).toHaveLength(12)
   })
 })
@@ -133,6 +133,13 @@ describe('error codes', () => {
     expect(spec.ERROR_HTTP_STATUS.UPSTREAM_UNAUTHORIZED).toBe(502)
     expect(spec.ERROR_HTTP_STATUS.CONFLICT).toBe(409)
     expect(spec.ERROR_HTTP_STATUS.OUTPUT_INVALID).toBe(502)
+  })
+
+  it('UPSTREAM_NOT_JSON maps to 502 and is not retryable by default', () => {
+    // 配置错误（基地址少一段、网关把请求吞成登录页）重试没有价值：同样的地址会再撞一次。
+    expect(spec.ERROR_HTTP_STATUS.UPSTREAM_NOT_JSON).toBe(502)
+    expect(spec.isRetryable('UPSTREAM_NOT_JSON')).toBe(false)
+    expect(spec.RETRYABLE_ERROR_CODES).not.toContain('UPSTREAM_NOT_JSON')
   })
 
   it('OUTPUT_INVALID is not retryable: a contract violation is not fixed by retrying', () => {
