@@ -761,8 +761,6 @@ describe('terminal correction: events are the view, the store is authoritative',
 
   it('an authoritative Completed clears the stale error from the event stream and records a divergence', async () => {
     const onDivergence = vi.fn()
-    const seen: (string | undefined)[] = []
-    const holder: { run?: ReturnType<typeof useLodestarTaskRun> } = {}
     const client = {
       createRun: vi.fn(async () => ({ runId: 'run-1' })),
       getRun: vi.fn(async () => runDetail('Completed')),
@@ -773,24 +771,39 @@ describe('terminal correction: events are the view, the store is authoritative',
     } as unknown as LodestarClient
 
     const scope = effectScope()
-    const run = scope.run(() =>
-      useLodestarTaskRun(client, {
-        onDivergence,
-        onEvent: (event) => {
-          if (event.type === 'run.end') seen.push(holder.run?.error.value?.code)
-        },
-      })
-    )!
-    holder.run = run
+    const run = scope.run(() => useLodestarTaskRun(client, { onDivergence }))!
     await run.start('查报警')
     await flushPromises()
 
-    // 收口时错误确实还在，被库的 Completed 校正后才清掉
-    expect(seen).toEqual(['STEP_LIMIT'])
+    // 事件说 failed、库说 Completed：错误由库的确认结论清掉，并留下一次 divergence。
+    // 「`run.end` 处理时错误仍在」这条中途观察由下面那条用例负责：把校正请求挂住，
+    // `run.end` 之后状态就停在 `verifying`、错误还在（不需要窥探内部时序，也不需要 `onEvent`）。
     expect(run.status.value).toBe('completed')
     expect(run.error.value).toBeUndefined()
     expect(onDivergence).toHaveBeenCalledWith({ runId: 'run-1', eventStatus: 'failed', recordStatus: 'Completed' })
     expect(expectAuthoritative(run.terminal.value, run.status.value).status).toBe('completed')
+    scope.stop()
+  })
+
+  it('run.end does not clear the error itself: with the correction still pending the stream error stays readable', async () => {
+    // 校正请求一直不返回 → 没有人能用库的结论把错误清掉，此时读到的就是 `run.end` 之后的状态。
+    const client = {
+      createRun: vi.fn(async () => ({ runId: 'run-1' })),
+      getRun: vi.fn(() => new Promise<RunDetail>(() => {})),
+      subscribeEvents: vi.fn(async (_runId: string, options: { onEvent: (event: SseEnvelope) => void }) => {
+        options.onEvent(envelope(1, 'error', { code: 'STEP_LIMIT', message: '步数超限', retryable: false }))
+        options.onEvent(envelope(2, 'run.end', { status: 'failed' }))
+      }),
+    } as unknown as LodestarClient
+
+    const scope = effectScope()
+    const run = scope.run(() => useLodestarTaskRun(client))!
+    await run.start('查报警')
+    await flushPromises()
+
+    expect(run.status.value).toBe('verifying')
+    expect(run.error.value?.code).toBe('STEP_LIMIT')
+    expect(run.pendingConfirmation.value).toBeNull()
     scope.stop()
   })
 
@@ -1172,7 +1185,7 @@ async function started(client: LodestarClient, hold = false) {
   return { run, scope }
 }
 
-describe('confirmation: events land in state, the three actions, and 409 settling quietly', () => {
+describe('confirmation: events land in state, one decide entry, and 409 settling quietly', () => {
   it('confirmation.required lands in pendingConfirmation as-is, unredacted and without a built summary', async () => {
     const { client } = makeClient({ events: [envelope(1, 'confirmation.required', CONFIRMATION)], hold: true })
     const { run, scope } = await started(client, true)
@@ -1183,7 +1196,7 @@ describe('confirmation: events land in state, the three actions, and 409 settlin
     scope.stop()
   })
 
-  it('each of the three actions sends the right body: confirm without a comment, reject with a reason, cancel with the decision alone', async () => {
+  it('decide sends the right body for each kind: confirm without a comment, reject with a reason, cancel with the decision alone', async () => {
     async function bodyOf(action: (runner: ReturnType<typeof useLodestarTaskRun>) => Promise<unknown>): Promise<unknown> {
       const { client, spied } = makeClient({ events: [envelope(1, 'confirmation.required', CONFIRMATION)], hold: true })
       const { run, scope } = await started(client, true)
@@ -1195,16 +1208,16 @@ describe('confirmation: events land in state, the three actions, and 409 settlin
       return call?.[2]
     }
 
-    expect(await bodyOf((run) => run.confirm())).toEqual({ decision: 'confirm' })
-    expect(await bodyOf((run) => run.reject('参数不对，改小一点'))).toEqual({ decision: 'comment', comment: '参数不对，改小一点' })
-    expect(await bodyOf((run) => run.cancel())).toEqual({ decision: 'cancel' })
+    expect(await bodyOf((run) => run.decide('confirm'))).toEqual({ decision: 'confirm' })
+    expect(await bodyOf((run) => run.decide('reject', '参数不对，改小一点'))).toEqual({ decision: 'comment', comment: '参数不对，改小一点' })
+    expect(await bodyOf((run) => run.decide('cancel'))).toEqual({ decision: 'cancel' })
   })
 
   it('a successful submit clears the pending card and records the server verdict', async () => {
     const { client } = makeClient({ events: [envelope(1, 'confirmation.required', CONFIRMATION)], hold: true })
     const { run, scope } = await started(client, true)
 
-    const result = await run.confirm()
+    const result = await run.decide('confirm')
 
     expect(result).toEqual({ confirmationId: 'cf-1', decision: 'confirm', origin: 'submitted' })
     expect(run.confirmationResult.value).toEqual(result)
@@ -1226,7 +1239,7 @@ describe('confirmation: events land in state, the three actions, and 409 settlin
     })
     const { run, scope } = await started(client, true)
 
-    const result = await run.confirm()
+    const result = await run.decide('confirm')
 
     expect(result).toEqual({ confirmationId: 'cf-1', decision: 'expired', origin: 'already-decided' })
     // 「已过期」必须是可读出的结论，而不是又弹一次错误：这是 409 与真错误的分界
@@ -1239,8 +1252,8 @@ describe('confirmation: events land in state, the three actions, and 409 settlin
     const { client, spied } = makeClient({ events: [envelope(1, 'confirmation.required', CONFIRMATION)], hold: true })
     const { run, scope } = await started(client, true)
 
-    await run.confirm()
-    await run.confirm()
+    await run.decide('confirm')
+    await run.decide('confirm')
 
     expect(spied.confirmRun).toHaveBeenCalledTimes(1)
     expect(run.error.value).toBeUndefined()
@@ -1251,11 +1264,33 @@ describe('confirmation: events land in state, the three actions, and 409 settlin
     const { client, spied } = makeClient({ events: [envelope(1, 'confirmation.required', CONFIRMATION)], hold: true })
     const { run, scope } = await started(client, true)
 
-    const result = await run.reject('   ')
+    const result = await run.decide('reject', '   ')
 
     expect(result).toBeUndefined()
     expect(spied.confirmRun).not.toHaveBeenCalled()
     expect(run.error.value?.code).toBe('invalid_comment')
+    expect(run.pendingConfirmation.value).not.toBeNull()
+    scope.stop()
+  })
+
+  it('a misspelled decision kind throws at the call site instead of sending an unknown decision', async () => {
+    const { client, spied } = makeClient({ events: [envelope(1, 'confirmation.required', CONFIRMATION)], hold: true })
+    const { run, scope } = await started(client, true)
+
+    // 面板是 JS：`decide('confrim')` 在类型层面拦不住。放行的话会把 `{ decision: 'confrim' }`
+    // 发到服务端换回 `invalid_decision`——用户点了确认，界面却报「决策非法」。
+    let thrown: unknown
+    try {
+      run.decide('confrim' as never)
+    } catch (error) {
+      thrown = error
+    }
+
+    expect(thrown).toBeInstanceOf(LodestarError)
+    expect((thrown as LodestarError).code).toBe('INVALID_ARGUMENT')
+    expect(spied.confirmRun).not.toHaveBeenCalled()
+    // 拼错是调用方的编程错误，不是用户操作失败：不留错误、不关卡片。
+    expect(run.error.value).toBeUndefined()
     expect(run.pendingConfirmation.value).not.toBeNull()
     scope.stop()
   })
@@ -1272,6 +1307,53 @@ describe('confirmation: events land in state, the three actions, and 409 settlin
       expect(run.pendingConfirmation.value, `收到 ${event.type} 后应清空`).toBeNull()
       scope.stop()
     }
+  })
+
+  it('run.end with a card still pending records an abandoned origin instead of leaving the caller to guess', async () => {
+    const { client } = makeClient({
+      events: [envelope(1, 'confirmation.required', CONFIRMATION), envelope(2, 'run.end', { status: 'cancelled' })],
+    })
+    const { run, scope } = await started(client)
+
+    // 这张卡永远不会再有结论：库把它标成 abandoned，消费方不必靠事件时序自己推断。
+    expect(run.confirmationResult.value).toEqual({ confirmationId: 'cf-1', origin: 'abandoned' })
+    expect(run.pendingConfirmation.value).toBeNull()
+    expect(run.confirmationRemainingMs.value).toBeNull()
+    scope.stop()
+  })
+
+  it('decide(cancel) answers the card while stop() ends the task: two different cancellations', async () => {
+    const { client, spied } = makeClient({ events: [envelope(1, 'confirmation.required', CONFIRMATION)], hold: true })
+    const { run, scope } = await started(client, true)
+
+    const result = await run.decide('cancel')
+
+    expect(spied.confirmRun).toHaveBeenCalledWith('run-1', 'cf-1', { decision: 'cancel' })
+    // 取消的是这一次调用，不是整个任务：任务侧的 cancelRun 一次都不该发。
+    expect(spied.cancelRun).not.toHaveBeenCalled()
+    expect(result).toEqual({ confirmationId: 'cf-1', decision: 'cancel', origin: 'submitted' })
+    scope.stop()
+  })
+
+  it('a missing confirmation closes the card and reports the reason in error', async () => {
+    const { client } = makeClient({
+      events: [envelope(1, 'confirmation.required', CONFIRMATION)],
+      hold: true,
+      confirmRun: async () => {
+        throw new LodestarError('confirmation_not_found', '这条确认不存在了', {
+          status: 404,
+          details: { error: 'confirmation_not_found' },
+        })
+      },
+    })
+    const { run, scope } = await started(client, true)
+
+    const result = await run.decide('confirm')
+
+    expect(result).toBeUndefined()
+    expect(run.pendingConfirmation.value).toBeNull()
+    expect(run.error.value?.code).toBe('confirmation_not_found')
+    scope.stop()
   })
 })
 
@@ -1519,7 +1601,7 @@ describe('closing the confirmation dialog: the round ends, clicks are mutually e
     expect(run.status.value).toBe('verifying')
     expect(run.pendingConfirmation.value?.confirmationId).toBe('cf-1')
 
-    const result = await run.confirm()
+    const result = await run.decide('confirm')
     await flushPromises()
 
     expect(result).toEqual({ confirmationId: 'cf-1', decision: 'confirm', origin: 'submitted' })
@@ -1542,8 +1624,8 @@ describe('closing the confirmation dialog: the round ends, clicks are mutually e
     const { client } = makeClient({ events: [envelope(1, 'confirmation.required', CONFIRMATION)], hold: true, confirmRun })
     const { run, scope } = await started(client, true)
 
-    const first = run.confirm()
-    const second = run.confirm()
+    const first = run.decide('confirm')
+    const second = run.decide('confirm')
     // 第二次不许再发请求：后到的那条会拿到 409，把第一次的 origin 从 submitted 改写成 already-decided。
     // 互斥按 confirmationId 做，在飞期间点 `cancel()` 同样会被忽略（返回在飞的那个 promise）——在飞通常
     // 只有几十毫秒，为「改主意」另开一条通道不值得；真要支持，那时再加，别偷偷合并进这条路径。
@@ -1569,7 +1651,7 @@ describe('closing the confirmation dialog: the round ends, clicks are mutually e
     expect(run.error.value).toBeUndefined()
     expect(run.pendingConfirmation.value?.confirmationId).toBe('cf-1')
 
-    await run.reject('   ')
+    await run.decide('reject', '   ')
     expect(run.error.value?.code).toBe('invalid_comment')
     emit(envelope(3, 'confirmation.required', CONFIRMATION))
 
@@ -1776,7 +1858,7 @@ it('a confirmation that resolves after the round was reset does not write its re
   await flushPromises()
   expect(run.pendingConfirmation.value?.confirmationId).toBe('c-1')
 
-  const inflight = run.confirm()
+  const inflight = run.decide('confirm')
   await flushPromises()
   run.reset()
   void run.start('第二句')

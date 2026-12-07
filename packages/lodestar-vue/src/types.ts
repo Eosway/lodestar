@@ -1,5 +1,5 @@
 import type { ConfirmationOutcome, ConfirmationRequest, LodestarClient } from '@eosway/lodestar-client/contract'
-import type { RunEndStatus, SseEnvelope, TaskStatus, TerminalStatus, UiNavigatePayload } from '@eosway/lodestar-spec'
+import type { RunEndStatus, TaskStatus, TerminalStatus, UiNavigatePayload } from '@eosway/lodestar-spec'
 import type { Ref, ShallowRef } from 'vue'
 
 /**
@@ -87,7 +87,7 @@ export interface LodestarToolState {
    * 失败码（`tool.end.code`），成功时不存在。
    *
    * 它就是 `ToolEndPayload` 里那个字段的投影：库不再让消费方为「这张卡为什么失败」
-   * 去 `onEvent` 里抄一份自己的 `toolCodes`。
+   * 去事件回调里抄一份自己的 `toolCodes`（`onEvent` 逃生舱已删）。
    */
   code?: string
   /**
@@ -115,14 +115,15 @@ export interface LodestarConfirmationResult {
   readonly decision?: ConfirmationOutcome
   /**
    * `submitted`：本次提交生效；`already-decided`：服务端早有结论（409），以它为准，本次不算失败；
-   * `expired`：收到服务端 `confirmation.expired`，这次等待到期了（不是用户的选择）。
+   * `expired`：收到服务端 `confirmation.expired`，这次等待到期了（不是用户的选择）；
+   * `abandoned`：run 在卡还挂着的时候收口了（`run.end`），这张卡永远不会再有结论，`decision` 因此缺省。
+   * 最后这条由库自己产出：消费方不必再靠 `onEvent` 窥探「run 是不是已经结束了」。
    */
-  readonly origin: 'submitted' | 'already-decided' | 'expired'
+  readonly origin: 'submitted' | 'already-decided' | 'expired' | 'abandoned'
 }
 
 export interface UseLodestarTaskRunOptions {
   readonly onNavigate?: (payload: UiNavigatePayload) => void
-  readonly onEvent?: (event: SseEnvelope) => void
   /** 事件终态与库记录不一致时回调；缺省落一条 `console.warn`。回调抛错不影响终态收敛。 */
   readonly onDivergence?: (divergence: LodestarTerminalDivergence) => void
 }
@@ -164,13 +165,18 @@ export type UseLodestarTaskRun = (
   /** 主动再校正一次终态；校正失败过或 UI 提供「刷新状态」时用。 */
   readonly reconcile: () => Promise<LodestarTerminal | undefined>
   /**
-   * 确认这次工具调用（`decision: 'confirm'`）。
+   * 对当前挂起的那张卡做一次裁决。
    *
-   * 不带意见参数：wire 契约只让 `comment` 决策上行意见，要说明理由请走 `reject`。
+   * 三个 `kind` 对应服务端的三个 `decision`：`confirm` 放行、`reject` 带意见退回（理由必填）、
+   * `cancel` **只取消这次调用**（该工具调用失败回给模型）。要结束整个任务请用 `stop()`——
+   * 两个「取消」不是一个动作，别混：`decide('cancel')` 由服务端把这次调用记成被取消，任务继续；
+   * `stop()` 停订阅并 `cancelRun`，这一轮就此结束。
+   *
+   * 三条路径共用一份错误映射：409 收敛为服务端既有结论（`origin: 'already-decided'`，不报错），
+   * 404 关掉卡并把错误写进 `error`。返回本次提交的结论，未提交（无卡 / 空意见）时为 `undefined`。
    */
-  readonly confirm: () => Promise<LodestarConfirmationResult | undefined>
-  /** 提意见退回（`decision: 'comment'`）：该次调用失败返回给模型，run 继续重新规划。理由必填。 */
-  readonly reject: (comment: string) => Promise<LodestarConfirmationResult | undefined>
-  /** 取消整个 run（`decision: 'cancel'`，复用既有取消语义）。 */
-  readonly cancel: () => Promise<LodestarConfirmationResult | undefined>
+  readonly decide: {
+    (kind: 'confirm' | 'cancel'): Promise<LodestarConfirmationResult | undefined>
+    (kind: 'reject', comment: string): Promise<LodestarConfirmationResult | undefined>
+  }
 }

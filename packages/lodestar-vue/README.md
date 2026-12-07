@@ -2,6 +2,15 @@
 
 Vue 3 headless 绑定：只提供 `useLodestarTaskRun` 组合函数与类型面，不含任何渲染组件，也不绑定 Element Plus 等组件库。仓库里的 `examples/` 放了三个最小的示例组件（输入框、消息流、工具卡），**不随包发布**（`files: ["dist"]`），复制出去自己改即可。
 
+## 0.2.0 迁移（从 0.1.0）
+
+四处破坏性改动，都在公共面上，改名或删除后旧调用会立刻报错——除第三项，它是**静默**的：
+
+1. `options.onEvent` 已删除。它原有的三种用途改由库直接投影：失败码读 `tool.code`，本轮错误读 `error.value.code`，`run.end` 时还挂着的卡读 `confirmationResult.origin === 'abandoned'`。
+2. `confirm()` / `reject(comment)` / `cancel()` 合并为 `decide(kind, comment?)`：`decide('confirm')`、`decide('cancel')`、`decide('reject', '理由')`（理由必填）。`decide('cancel')` 只取消这一次调用，要结束整轮仍用 `stop()`。`kind` 拼错会**同步抛** `INVALID_ARGUMENT`——那是调用方的编程错误，别用 `try/catch` 把它当成一次「确认失败」处理。
+3. `tool.end` 的 `elapsedMs` **不再包含**确认等待，只算出站与核验；等人那段时间在 `waitMs`。要显示「这次调用总共多久」，把两者相加。
+4. `useLodestarClient` 已移除，改用 `createLodestarClient` + `identityHeaders(identity)` + `onUnauthorized`（0.1.0 之后的新形态）。
+
 ## 使用
 
 装 `@eosway/lodestar-vue` 就同时得到 `@eosway/lodestar-client` 的对外面（构造函数、请求/响应类型、错误类型与身份头编码），**不需要再装 client**：client 的稳定面经 `@eosway/lodestar-client/contract` 从这里一并转出。
@@ -81,7 +90,7 @@ if (terminal?.authoritative === true && terminal.status === 'failed') {
 }
 ```
 
-## 会话内确认：三个动作，服务端说了算
+## 会话内确认：一个入口，服务端说了算
 
 需确认的工具调用会让 run 停在 `AwaitingConfirmation` 并发一条 `confirmation.required`。`useLodestarTaskRun` 把它原样落到 `pendingConfirmation`（`null` 表示当前没有待确认项），并由你决定弹窗长什么样。
 
@@ -91,16 +100,18 @@ if (terminal?.authoritative === true && terminal.status === 'failed') {
 const run = useLodestarTaskRun(client)
 
 // 弹窗里：run.pendingConfirmation.value → { tool, riskLevel, argsRedacted, summary, expiresAt, … }
-await run.confirm() // 确认：服务端铸牌，工具出站
-await run.reject('参数不对，改为关 2 号阀') // 提意见退回：该次调用失败回给模型，run 继续重新规划
-await run.cancel() // 取消整个 run（复用既有取消语义）
+await run.decide('confirm') // 放行：服务端铸牌，工具出站
+await run.decide('reject', '参数不对，改为关 2 号阀') // 提意见退回：该次调用失败回给模型，run 继续重新规划
+await run.decide('cancel') // 只取消这次调用：该工具调用记成被取消，run 继续
 ```
 
-结论落在 `confirmationResult` 上：`{ confirmationId, decision, origin }`，`decision` 是**服务端记录**的结论（可能是 `expired`），`origin` 区分「本次提交生效」与「服务端早已决过」。
+**两个「取消」不是一个动作**：`decide('cancel')` 取消的是**这一次工具调用**（服务端记 `decision: 'cancel'`，模型拿到失败结果后继续规划）；要结束**整个任务**请用 `stop()`（停订阅并 `cancelRun`，这一轮就此收口）。
+
+结论落在 `confirmationResult` 上：`{ confirmationId, decision, origin }`，`decision` 是**服务端记录**的结论（可能是 `expired`），`origin` 区分四种来源：`submitted`（本次提交生效）、`already-decided`（服务端早已决过，409）、`expired`（服务端通知到期）、`abandoned`（run 在卡还挂着时收口了，`decision` 缺省）。
 
 - **409 `confirmation_already_decided` 不是错误**：连点两次、或在另一个标签页已经决过，都是常态。本包静默收敛到服务端结论，不写 `error`、不抛；界面应据此收起弹窗，而不是再弹一次错误。
 - 404 `confirmation_not_found` 表示这条确认已经不存在（run 被清理、不属于你），弹窗照关，原因写进 `error`。
-- 待确认项在收到下一次 `tool.start` / `tool.end` / `run.end` 时自动清空——判定「这一轮确认已经过去」只看事件流，不看本地是否提交过。
+- 待确认项在收到下一次 `tool.start` / `tool.end` / `run.end` 时自动清空——判定「这一轮确认已经过去」只看事件流，不看本地是否提交过。`run.end` 时若卡还在，会把 `origin: 'abandoned'` 写进 `confirmationResult`，消费方不必自己判断「任务是不是结束了」。
 - 等待期间 status 仍是 streaming：confirmation.required 是独立事件，不改变 run 的流式状态。判断「正在等用户确认」请用 pendingConfirmation !== null，不要去 status 里找。
 
 ### 倒计时：只显示，不判断

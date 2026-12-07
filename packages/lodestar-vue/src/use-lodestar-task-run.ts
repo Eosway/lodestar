@@ -64,7 +64,7 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
   const correction = createTerminalCorrection({ run, client, onDivergence: options.onDivergence })
   const confirmation = createConfirmationOps({ run, client, startReconcile: correction.startReconcile })
   const { finalize, markProvisional, markStreamLost, startReconcile } = correction
-  const { startConfirmationTimer, confirm, reject, cancel } = confirmation
+  const { startConfirmationTimer, decide } = confirmation
   const { clearPendingConfirmation } = run
 
   async function recoverAfterAbort(key: string, myStart: number): Promise<boolean> {
@@ -125,7 +125,8 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
    *
    * `run.end` 的五步：
    *
-   * 1. `clearPendingConfirmation()`：结论已定，那张卡不可能再被采用 —— **守着**（run.end 后卡消失）；
+   * 1. 卡还挂着就写 `confirmationResult = { confirmationId, origin: 'abandoned' }`，再 `clearPendingConfirmation()`：
+   *    结论已定，那张卡不可能再被采用 —— **守着**（run.end 后卡消失且被标注成放弃）；
    * 2. `sawRunEnd = true`：它是「流正常收口」的唯一证据，`start()` 事后靠它区分「读完」与「提前断」—— **守着**
    *    （`a stream that ends after run.end is a finished read, not a lost connection`）；`markStreamLost` 里那条
    *    `authoritative` 早退答的是另一个问题（是否已有权威结论），今天不可达、按契约保留，见 `run/terminal.ts`；
@@ -137,8 +138,6 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
    */
   function handleEvent(event: SseEnvelope, myGeneration: number, expectedRunId: string): void {
     if (myGeneration !== run.generation || event.runId !== expectedRunId) return
-
-    options.onEvent?.(event)
 
     switch (event.type) {
       case 'message.delta': {
@@ -184,7 +183,7 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
         tool.status = payload.ok ? 'ok' : 'error'
         tool.elapsedMs = payload.elapsedMs
         // 线上契约本来就有这两个字段（`ToolEndPayload`），此前只投影了一半：
-        // 消费方拿不到失败码，只好自己在 `onEvent` 里抄一份影子状态。
+        // 消费方拿不到失败码，只好自己在事件回调里抄一份影子状态（`onEvent` 逃生舱已删）。
         if (payload.code !== undefined) tool.code = payload.code
         // 没等过确认时**不出现**（不是 0）：`0` 是「问过、没人等」，缺省是「不知道」。
         if (payload.waitMs !== undefined && payload.waitMs > 0) tool.waitMs = payload.waitMs
@@ -225,6 +224,10 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
         return
       }
       case 'run.end': {
+        // 卡还挂着就收口了：这张卡永远不会有结论。库自己把它标注成「已放弃」——
+        // 过去这件事要消费方用 `onEvent` 窥探时序才能知道，等于把内部顺序变成了公共契约。
+        const abandonedId = pendingConfirmation.value?.confirmationId
+        if (abandonedId !== undefined) confirmationResult.value = { confirmationId: abandonedId, origin: 'abandoned' }
         clearPendingConfirmation()
         const payload = event.payload as RunEndPayload
         run.sawRunEnd = true
@@ -406,8 +409,6 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
     stop,
     reset,
     reconcile,
-    confirm,
-    reject,
-    cancel,
+    decide,
   }
 }

@@ -130,20 +130,39 @@ export function createConfirmationOps(deps: ConfirmationDeps) {
     }
   }
 
-  // 确认不带意见：wire 契约只让 `comment` 决策上行意见，留个用不上的参数等于给调用方一个谎。
-  const confirm = () => submitConfirmation('confirm')
+  /** 调用方点的那一下（`reject` 要带理由）。与服务端 `decision` 三值同名，只差 `comment` 这个名字。 */
+  type DecideKind = 'confirm' | 'reject' | 'cancel'
 
-  const reject = async (comment: string): Promise<LodestarConfirmationResult | undefined> => {
-    // 空理由等于没说「为什么不行」，服务端也会 400 invalid_comment；这里先拦住，省一次注定失败的往返。
-    if (comment.trim().length === 0) {
-      run.errorConfirmationId = pendingConfirmation.value?.confirmationId
-      error.value = { code: 'invalid_comment', message: '提意见需要填写理由' }
-      return undefined
+  /**
+   * 一次裁决的入口。
+   *
+   * 三个动作此前是三个方法，各自的错误映射要各写一遍；合成一个 `decide` 之后，
+   * 「409 收敛、404 关卡、空理由本地拦」只有一条路径，调用方也只有一种调用形状。
+   */
+  function decide(kind: 'confirm' | 'cancel'): Promise<LodestarConfirmationResult | undefined>
+  function decide(kind: 'reject', comment: string): Promise<LodestarConfirmationResult | undefined>
+  function decide(kind: DecideKind, comment?: string): Promise<LodestarConfirmationResult | undefined> {
+    // 面板是 JS（没有 `lang="ts"` 把关）：`decide('confrim')` 会一路把 `{ decision: 'confrim' }` 发到
+    // 服务端，换回一个 `invalid_decision`——用户点了确认，界面却报「决策非法」。
+    // 这里**同步抛**而不是写 `error.value`：拼错是调用方的编程错误，不是用户操作失败，
+    // 该在调用点就炸（与旧 API 拼错即 TypeError 同一位置），而不是伪装成一次失败的确认。
+    if (kind !== 'confirm' && kind !== 'reject' && kind !== 'cancel') {
+      throw new LodestarError('INVALID_ARGUMENT', `unknown confirmation decision: ${String(kind)}`)
     }
-    return submitConfirmation('comment', comment)
+    if (kind === 'reject') {
+      // 空理由等于没说「为什么不行」，服务端也会 400 invalid_comment；这里先拦住，省一次注定失败的往返。
+      if (comment === undefined || comment.trim().length === 0) {
+        run.errorConfirmationId = pendingConfirmation.value?.confirmationId
+        error.value = { code: 'invalid_comment', message: '提意见需要填写理由' }
+        // 这个分支是「用户操作不完整」，与上面的拼错不同：调用方照常 `await` 即可，
+        // 但 `decide` 已不是 async（为了能同步抛），所以这里显式返回一个还是 Promise 的值。
+        return Promise.resolve(undefined)
+      }
+      return submitConfirmation('comment', comment)
+    }
+    // `confirm` / `cancel` 不上行意见：wire 契约里只有 `comment` 决策带理由。
+    return submitConfirmation(kind)
   }
 
-  const cancel = () => submitConfirmation('cancel')
-
-  return { startConfirmationTimer, confirm, reject, cancel }
+  return { startConfirmationTimer, decide }
 }
