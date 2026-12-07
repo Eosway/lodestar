@@ -21,4 +21,4 @@ export type {
   UseLodestarTaskRun,
   UseLodestarTaskRunOptions,
 } from './types.js'
-export { terminalStatusOf, useLodestarTaskRun } from './use-lodestar-task-run.js'
+export { useLodestarTaskRun } from './use-lodestar-task-run.js'

@@ -27,7 +27,7 @@ import type {
  * 为什么要有这份守卫：这是**唯一对外发布**的包，而此前它是唯一没有键守卫的——
  * 往包根加一个 value 导出，119 条测试全绿，下游却从此多了兼容义务。
  *
- * 名单来自 `dist/index.d.ts`（11 个运行时键 = 3 个本包 + 8 个转出 client 契约面；
+ * 名单来自 `dist/index.d.ts`（10 个运行时键 = 2 个本包 + 8 个转出 client 契约面；
  * 本包自己的类型 13 个）。转出的那 8 个不在这里逐个列：它们是 client 契约面的镜像，
  * 列一遍等于把 client 的每次增删复制到这里。
  */
@@ -76,7 +76,6 @@ describe('package export surface', () => {
       'formatIdentityHeader',
       'formatPermissionsHeader',
       'identityHeaders',
-      'terminalStatusOf',
       'useLodestarTaskRun',
     ])
   })

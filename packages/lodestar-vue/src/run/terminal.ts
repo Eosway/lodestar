@@ -1,14 +1,7 @@
 import type { LodestarClient, RunDetail } from '@eosway/lodestar-client/contract'
 import { describeError, isTerminal, type TerminalStatus } from '@eosway/lodestar-spec'
 
-import type {
-  LodestarRunStatus,
-  LodestarTerminal,
-  LodestarTerminalDivergence,
-  LodestarTerminalStatus,
-  LodestarTerminalUnverifiedReason,
-  LodestarUiError,
-} from '../types.js'
+import type { LodestarRunStatus, LodestarTerminalDivergence, LodestarTerminalStatus, LodestarTerminalUnverifiedReason, LodestarUiError } from '../types.js'
 import { uiError } from './errors.js'
 import type { RunState } from './state.js'
 
@@ -25,17 +18,6 @@ function warnDefault(message: string): void {
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
-}
-
-/**
- * 仅用于渲染：取终态的展示值，不区分权威性。
- *
- * 硬性禁止用它判断「是否已确认」——它把权威与未权威压成同一个字符串，正是那个信息的销毁点。
- * 任何据此行动的判断（关面板、上报成功、通知用户、写业务状态）都必须先窄化 `terminal.authoritative`。
- */
-export function terminalStatusOf(terminal: LodestarTerminal | undefined): LodestarTerminalStatus | undefined {
-  if (terminal === undefined) return undefined
-  return terminal.authoritative ? terminal.status : terminal.provisionalStatus
 }
 
 /** 库里的终态到 UI 终态的映射；用 `Record<TerminalStatus, …>` 让新终态在编译期报缺。 */

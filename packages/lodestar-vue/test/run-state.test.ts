@@ -55,14 +55,6 @@ const TABLE: Record<Field, Spec> = {
     read: (state) => state.runId.value,
     afterReset: undefined,
   },
-  lastEventId: {
-    initial: undefined,
-    set: (state) => {
-      state.lastEventId.value = '7'
-    },
-    read: (state) => state.lastEventId.value,
-    afterReset: undefined,
-  },
   messages: {
     initial: [],
     set: (state) => {
@@ -215,14 +207,6 @@ const TABLE: Record<Field, Spec> = {
     },
     read: (state) => state.replayableSubmission,
     // `start()` 在 `resetState()` 之前已把键读进局部 `replayKey`，失败分支还会写回，故这里清掉无行为差异。
-    afterReset: undefined,
-  },
-  recoveredRunId: {
-    initial: undefined,
-    set: (state) => {
-      state.recoveredRunId.value = 'run-1'
-    },
-    read: (state) => state.recoveredRunId.value,
     afterReset: undefined,
   },
 }

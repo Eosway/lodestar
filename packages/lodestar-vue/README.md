@@ -63,7 +63,7 @@ const { status, messages, tools, start } = useLodestarTaskRun(client, {
 - `reconcile()` 供上层再校正（重连补发的 `run.end` 会自动走同一条路径）；
 - 校正**不阻塞** `start()`：`start()` 的语义是「提交并开始跟踪」，`run.end` 一到就收口事件，校正结果落在 `terminal` 上。`await run.start()` 返回时 `terminal` 可能还是 `read-in-flight`、`status` 是 `verifying`；需要确定结果就 `await run.reconcile()`。
 
-`terminal` 是判别联合：`authoritative: true` 才有 `status`，未校正时只有 `provisionalStatus`。任何「据此行动」（关面板、上报成功、通知用户）的判断都必须先窄化 `authoritative`；仅渲染可用 `terminalStatusOf(terminal)`——**它不区分权威性，禁止用于判断「是否已确认」**。
+`terminal` 是判别联合：`authoritative: true` 才有 `status`，未校正时只有 `provisionalStatus`。任何「据此行动」（关面板、上报成功、通知用户）的判断都必须先窄化 `authoritative`；仅渲染取展示值时写 `terminal.authoritative ? terminal.status : terminal.provisionalStatus`——**它不区分权威性，禁止用于判断「是否已确认」**。
 
 ```ts
 const run = useLodestarTaskRun(client, {

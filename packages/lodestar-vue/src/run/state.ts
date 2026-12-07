@@ -21,14 +21,12 @@ export interface RunState {
   status: Ref<LodestarRunStatus>
   terminal: ShallowRef<LodestarTerminal | undefined>
   runId: Ref<string | undefined>
-  lastEventId: Ref<string | undefined>
   messages: Ref<LodestarMessage[]>
   tools: Ref<LodestarToolState[]>
   error: ShallowRef<LodestarUiError | undefined>
   pendingConfirmation: ShallowRef<ConfirmationRequest | null>
   confirmationResult: ShallowRef<LodestarConfirmationResult | undefined>
   confirmationRemainingMs: ShallowRef<number | null>
-  recoveredRunId: Ref<string | undefined>
   confirmationTimer: ReturnType<typeof setInterval> | undefined
   confirmationInFlight: { confirmationId: string; promise: Promise<LodestarConfirmationResult | undefined> } | undefined
   errorConfirmationId: string | undefined
@@ -59,7 +57,6 @@ export function createRunState(): RunState {
     status: ref<LodestarRunStatus>('idle'),
     terminal: shallowRef<LodestarTerminal>(),
     runId: ref<string>(),
-    lastEventId: ref<string>(),
     messages: ref<LodestarMessage[]>([]),
     tools: ref<LodestarToolState[]>([]),
     error: shallowRef<LodestarUiError>(),
@@ -94,7 +91,7 @@ export function createRunState(): RunState {
      *
      * 与 `generation` 的区别：`generation` 在**中止**时也会前进（`abortActive()` 就做这件事），
      * 所以「`myGeneration !== generation`」只说明「这一轮被中止了」，分不出「用户又发了下一句」。
-     * 探测回来时要判的正是后者：新的一轮已经开始，本代不得再写 `runId`/`recoveredRunId`。
+     * 探测回来时要判的正是后者：新的一轮已经开始，本代不得再写 `runId`。
      */
     latestStart: 0,
     sawRunEnd: false,
@@ -120,15 +117,6 @@ export function createRunState(): RunState {
      * **用户中止本身不算结果已知**——创建阶段中止时请求可能已经到达服务端，键必须留着。
      */
     replayableSubmission: undefined,
-
-    /**
-     * 中止后找回的那条 run（`decision 46`）。
-     *
-     * 只在中止且手上没有 `runId` 时出现：说明这次提交其实已经在服务端落地。
-     * 命中终态时它是唯一的痕迹——这条 run 已经跑完，界面据此告诉用户「它其实完成了」，
-     * 而不是让一句被停止的任务悄悄变成幽灵记录。
-     */
-    recoveredRunId: ref<string>(),
     stopConfirmationTimer,
     clearPendingConfirmation,
     resetState,
@@ -151,8 +139,6 @@ export function createRunState(): RunState {
 
   function resetState(): void {
     state.runId.value = undefined
-    state.recoveredRunId.value = undefined
-    state.lastEventId.value = undefined
     state.messages.value = []
     state.tools.value = []
     state.error.value = undefined
