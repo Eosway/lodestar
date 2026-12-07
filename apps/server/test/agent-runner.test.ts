@@ -4,7 +4,8 @@ import { MemoryAuditSink, ToolRegistry, type Transport } from '@eosway/lodestar-
 import type { SseEnvelope } from '@eosway/lodestar-spec'
 import { describe, expect, it, vi } from 'vitest'
 
-import { createAgentRunner, resolveRunStatus, resolveTerminalOutcome, type AgentRunnerOptions } from '../src/agent-runner.js'
+import { createAgentRunner, type AgentRunnerOptions } from '../src/agent-runner.js'
+import { resolveRunStatus, resolveTerminalOutcome } from '../src/run/terminal.js'
 import type { RequestIdentity } from '../src/identity.js'
 import { RunHub, type RunTask } from '../src/run/index.js'
 import { MemoryRunStore, type RunRecord } from '../src/store/index.js'
