@@ -1,5 +1,39 @@
 # Changelog
 
+## [0.2.0-rc.1](https://github.com/eosway/lodestar/compare/lodestar-vue@0.1.0...lodestar-vue@0.2.0-rc.1) (2026-12-07)
+
+### ⚠ BREAKING CHANGES
+
+- **`UseLodestarTaskRunOptions.onEvent` is removed, and the
+  `confirm` / `reject` / `cancel` methods are replaced by `decide(kind, comment?)`.
+  `onEvent` fails silently rather than loudly: a consumer that kept a shadow copy
+  of tool failures must read `tool.code`, `error.value.code` and
+  `confirmationResult.origin === 'abandoned'` instead.**
+- **the ui.navigate payload names its query string query, not params -
+  params in Vue Router means path segments, and ours never were. The payload also carries
+  the toolCallId of the call that asked, so the panel can tell two identical navigations
+  apart.
+  no migration, direct replacement.**
+- **tool.end carries an optional chart field, and a tool declaring
+  ui.chart.kind = scatter now needs a numeric x column.
+  no migration, direct replacement.**
+
+### Features
+
+- assemble identity headers in the client and rename the composable ([eb86bc4](https://github.com/eosway/lodestar/commit/eb86bc4cdbe955b3f9f944dc5066dbd65b81a966))
+- let the model open a page the client declared ([9f9ae25](https://github.com/eosway/lodestar/commit/9f9ae259a92ffb1b0b9b22145d0d512b40d71f47))
+- carry a bounded chart projection on the tool result ([eae5eca](https://github.com/eosway/lodestar/commit/eae5eca35d830d1326f3d0f750063b4910c622c2))
+- project the tool failure code and the confirmation wait onto the tool state ([5c26bf0](https://github.com/eosway/lodestar/commit/5c26bf05bfe02fa19fccb108dd3d059239e27bc2))
+
+### Code Refactoring
+
+- answer a confirmation with one decide call and drop the onEvent hatch ([4e7cc32](https://github.com/eosway/lodestar/commit/4e7cc32eff491c58b645690d9af40d779e884274))
+- drop three handles nobody reads ([b305b32](https://github.com/eosway/lodestar/commit/b305b32701aed6dcf95abd859c08306ec6d4073d))
+
+### Tests
+
+- guard the run barrel, the export list and a verify crash ([314d96c](https://github.com/eosway/lodestar/commit/314d96cdc5ecf3326bbb8641306cfd6f52351252))
+
 ## 0.1.0 (2026-12-06)
 
 > The first stable release. 0.1.0 is the baseline we commit to; the entries below aggregate the whole project history, and the per-release notes for 0.1.0-rc.1 through rc.4 follow.

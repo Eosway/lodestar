@@ -1,5 +1,7 @@
 # Changelog
 
+## [0.2.0-rc.1](https://github.com/eosway/lodestar/compare/lodestar-core@0.1.0...lodestar-core@0.2.0-rc.1) (2026-12-07)
+
 ## 0.1.0 (2026-12-06)
 
 > The first stable release. 0.1.0 is the baseline we commit to; the entries below aggregate the whole project history, and the per-release notes for 0.1.0-rc.1 through rc.4 follow.

@@ -1,5 +1,35 @@
 # Changelog
 
+## [0.2.0-rc.1](https://github.com/eosway/lodestar/compare/lodestar-spec@0.1.0...lodestar-spec@0.2.0-rc.1) (2026-12-07)
+
+### ⚠ BREAKING CHANGES
+
+- **`/capabilities` 的 `tools` 从字符串数组改成
+  `{name,title,kind,ui?}` 对象数组，任何按字符串读取它的客户端必须同步改。**
+- **`tool.end.elapsedMs` no longer includes the confirmation
+  wait; on a call that stopped for a person it now reports only the outbound
+  request and the verification. Readers that showed `elapsedMs` as "how long the
+  call took" must add `waitMs` instead.**
+- **the ui.navigate payload names its query string query, not params -
+  params in Vue Router means path segments, and ours never were. The payload also carries
+  the toolCallId of the call that asked, so the panel can tell two identical navigations
+  apart.
+  no migration, direct replacement.**
+- **tool.end carries an optional chart field, and a tool declaring
+  ui.chart.kind = scatter now needs a numeric x column.
+  no migration, direct replacement.**
+
+### Features
+
+- let the model open a page the client declared ([9f9ae25](https://github.com/eosway/lodestar/commit/9f9ae259a92ffb1b0b9b22145d0d512b40d71f47))
+- record how long a tool call waited for confirmation ([725dc74](https://github.com/eosway/lodestar/commit/725dc7407d0a6bdae1d0cae0bab0738e255d0268))
+- carry a bounded chart projection on the tool result ([eae5eca](https://github.com/eosway/lodestar/commit/eae5eca35d830d1326f3d0f750063b4910c622c2))
+- describe a tool in capabilities with its title and its ui hints ([98935ff](https://github.com/eosway/lodestar/commit/98935ff4c70d750f81796ba7ae651f8de646a70a))
+
+### Bug Fixes
+
+- time a tool call from the gate, not from the request ([25466b5](https://github.com/eosway/lodestar/commit/25466b5628d3721dd9beac1d14ba048a7d3ce159))
+
 ## 0.1.0 (2026-12-06)
 
 > The first stable release. 0.1.0 is the baseline we commit to; the entries below aggregate the whole project history, and the per-release notes for 0.1.0-rc.1 through rc.4 follow.
