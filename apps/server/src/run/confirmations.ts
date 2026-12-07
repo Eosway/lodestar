@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 
+import { isTerminal } from '@eosway/lodestar-spec'
 import { DEFAULT_CONFIRMATION_WAIT_MS, type ConfirmationReply } from '@eosway/lodestar-runtime'
 
 import type { RunStore } from '../store/index.js'
@@ -169,8 +170,16 @@ export async function decideConfirmation(
     const pendingRecord = await ctx.store.pendingConfirmationById(confirmationId)
     if (pendingRecord !== undefined && pendingRecord.runId !== runId) return { outcome: 'confirmation_not_found' }
 
-    // 走到这里只剩两种情况：记录确属本 run 且没人等（重启前留下的遗留行，按超时结掉才诚实），
-    // 或者记录已经不在「在等」集合里。后者的条件 UPDATE 不会改任何东西，靠回读区分结论。
+    // run 已经收口（取消/超时/失败/完成）且这张卡还在等：它随 run 一起失效，不该在这里补写任何结论。
+    // 不补写是因为「没发生过的事不能记成事实」——取消时若写成 `cancel`，这条记录从此回答
+    // 「已经有人裁决过」，而调用方会以为那次取消是「人对卡片的处置」。
+    //
+    // 只在记录仍在等时早退：已经裁决过的记录要走下面的条件 UPDATE，回读原结论（连点两次该得到
+    // 「已确认」，不是 404）。
+    if (pendingRecord !== undefined && isTerminal(run.status)) return { outcome: 'confirmation_not_found' }
+
+    // 走到这里只剩一种情况：记录确属本 run、run 还活着、但本进程没有等待者（重启前留下的遗留行）。
+    // 按超时结掉才诚实：否则它会永远占着「在等」。条件 UPDATE 只会命中仍在等的行，已裁决的行走回读分支。
     const probe = await ctx.store.decideConfirmation(confirmationId, 'expired', new Date().toISOString())
     if (!probe.applied) {
       if (probe.record === undefined || probe.record.runId !== runId) return { outcome: 'confirmation_not_found' }
@@ -290,10 +299,18 @@ export async function clearPending(ctx: RunHubContext, state: RunState, decision
   const kind = reason === 'expired' ? 'expired' : 'cancel'
   for (const [id, pending] of [...state.pending]) {
     releasePending(ctx, state, id)
-    try {
-      await ctx.store.decideConfirmation(id, kind, new Date().toISOString())
-    } catch (error) {
-      ctx.logger?.warn({ err: error, runId: state.id, confirmationId: id }, '确认记录随 run 收口时写入失败')
+    // run 被取消不是「有人裁决了这张卡」：写 `cancel` 会让这条记录从此回答「已经处理过」，
+    // 而事实是没人处理——它只是随 run 一起结束了。所以取消路径不写裁决，记录留在「在等」，
+    // 由 run 的终态（Cancelled）表达真相；`decideConfirmation` 遇到终态 run 会直接拒绝（404），
+    // 也不会替它补写一个假的结论。
+    //
+    // 超时则是另一回事：那段时间真的等完了，写 `expired` 是如实记录。
+    if (reason === 'expired') {
+      try {
+        await ctx.store.decideConfirmation(id, kind, new Date().toISOString())
+      } catch (error) {
+        ctx.logger?.warn({ err: error, runId: state.id, confirmationId: id }, '确认记录随 run 收口时写入失败')
+      }
     }
     pending.settle(decision)
   }

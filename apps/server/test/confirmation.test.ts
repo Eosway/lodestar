@@ -711,6 +711,39 @@ describe('in-session confirmation: cancellation and dangling promises', () => {
     expect((await harness.store.get(RUN_ID))?.status).toBe('Cancelled')
   })
 
+  it('cancelling during the wait leaves the record undecided: nobody has decided anything', async () => {
+    const harness = createHarness()
+    await harness.start()
+    const payload = await waitForConfirmation(harness.hub)
+
+    await harness.hub.cancel(RUN_ID, 'u1')
+    await harness.hub.shutdown(2000)
+
+    // 这一行是缺陷的靶心：把取消写成 `cancel` 会让这条记录从此回答「已经有人裁决过」，
+    // 而事实是没人处理它——它只是随 run 一起结束了。
+    const saved = await harness.store.pendingConfirmationById(payload.confirmationId)
+    expect(saved?.decision).toBeUndefined()
+    expect(saved?.comment).toBeUndefined()
+    expect(saved?.decidedAt).toBeUndefined()
+    expect((await harness.store.get(RUN_ID))?.status).toBe('Cancelled')
+  })
+
+  it('a decision that arrives after the run was cancelled is refused and does not decide the record', async () => {
+    const harness = createHarness()
+    await harness.start()
+    const payload = await waitForConfirmation(harness.hub)
+    await harness.hub.cancel(RUN_ID, 'u1')
+    await harness.hub.shutdown(2000)
+
+    const late = await decide(harness.app, payload.confirmationId, { decision: 'confirm' })
+    expect(late.statusCode).toBe(404)
+    expect(late.json()).toMatchObject({ error: 'confirmation_not_found' })
+
+    // 拒绝是拒绝，不是「替他记一笔」：记录必须还是没被裁决，也不能因为这次请求变成 expired。
+    const saved = await harness.store.pendingConfirmationById(payload.confirmationId)
+    expect(saved?.decision).toBeUndefined()
+  })
+
   it('confirmation.required stays readable from the history endpoint after the run ends, matching the record', async () => {
     const harness = createHarness()
     await harness.start()
