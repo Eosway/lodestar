@@ -61,8 +61,11 @@ await check('client: 主入口与 /contract 子路径都解析得开', () => {
 })
 
 await check('vue: 能在 Node 里加载（vue peer 已解析）', () => {
-  assert.equal(typeof vue.useLodestarRun, 'function')
-  assert.equal(typeof vue.terminalStatusOf, 'function')
+  assert.equal(typeof vue.useLodestarTaskRun, 'function')
+  // 0.2.0 起客户端工厂与身份头编码器都从 client 转出，vue 包不再自造包装层；
+  // 这里顺带核一次转出，避免「装得上但拿不到客户端」。
+  assert.equal(typeof vue.createLodestarClient, 'function')
+  assert.equal(typeof vue.LodestarError, 'function')
 })
 
 await check('runtime: 一次只读调用走完治理链并落审计', async () => {
