@@ -55,11 +55,9 @@ function withoutResponse(caught: unknown): boolean {
   return caught instanceof LodestarError && caught.code === 'NETWORK_ERROR'
 }
 
-export { terminalStatusOf } from './run/index.js'
-
 export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarTaskRunOptions = {}) {
   const run = createRunState()
-  const { status, terminal, runId, lastEventId, messages, tools, error, pendingConfirmation, confirmationResult, confirmationRemainingMs, recoveredRunId } = run
+  const { status, terminal, runId, messages, tools, error, pendingConfirmation, confirmationResult, confirmationRemainingMs } = run
 
   // 依赖是单向的：终态组只碰 `run`，确认组额外要一条校正入口。故先建被依赖方、后建依赖方，
   // 不需要用空实现占位——占位会让「忘了赋值」变成「调用成功但什么也没做」。
@@ -81,8 +79,8 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
     if (found === undefined) return false
 
     // 探测是异步的：回来时用户可能已经又发了一句（新一轮先填上了 `runId`）。
-    // 这时只能「按 id 收拾旧 run」，绝不能写本代状态——`runId`/`recoveredRunId` 属于新的一轮，
-    // 被旧值覆写会让界面短暂展示旧 run，并把 `recoveredRunId` 粘在一条与新提交无关的记录上。
+    // 这时只能「按 id 收拾旧 run」，绝不能写本代状态——`runId` 属于新的一轮，
+    // 被旧值覆写会让界面短暂展示一条与新提交无关的旧 run。
     if (myStart !== run.latestStart) {
       if (!isTerminal(found.status)) {
         await client.cancelRun(found.runId, { timeoutMs: ABORT_RECOVERY_BUDGET_MS }).catch(() => {})
@@ -94,7 +92,6 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
     runId.value = found.runId
     // 已经结束的任务不取消：停止只该停「还在跑的」。把一条已完成的任务取消掉才是真错。
     if (isTerminal(found.status)) {
-      recoveredRunId.value = found.runId
       return true
     }
     // 409（刚好在探测与取消之间跑完）由 client 视为已结束，不冒到 `error` 上。
@@ -141,7 +138,6 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
   function handleEvent(event: SseEnvelope, myGeneration: number, expectedRunId: string): void {
     if (myGeneration !== run.generation || event.runId !== expectedRunId) return
 
-    lastEventId.value = String(event.seq)
     options.onEvent?.(event)
 
     switch (event.type) {
@@ -187,6 +183,11 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
         if (!tool) return
         tool.status = payload.ok ? 'ok' : 'error'
         tool.elapsedMs = payload.elapsedMs
+        // 线上契约本来就有这两个字段（`ToolEndPayload`），此前只投影了一半：
+        // 消费方拿不到失败码，只好自己在 `onEvent` 里抄一份影子状态。
+        if (payload.code !== undefined) tool.code = payload.code
+        // 没等过确认时**不出现**（不是 0）：`0` 是「问过、没人等」，缺省是「不知道」。
+        if (payload.waitMs !== undefined && payload.waitMs > 0) tool.waitMs = payload.waitMs
         return
       }
       case 'confirmation.required': {
@@ -395,8 +396,6 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
     status,
     terminal,
     runId,
-    recoveredRunId,
-    lastEventId,
     messages,
     tools,
     error,

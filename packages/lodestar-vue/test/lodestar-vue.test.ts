@@ -61,7 +61,6 @@ describe('useLodestarTaskRun', () => {
     expect(run.status.value).toBe('completed')
     expect(run.messages.value.map((message) => message.text)).toEqual(['查报警', '你好'])
     expect(run.tools.value).toMatchObject([{ name: 'alarm.query', status: 'ok', elapsedMs: 12 }])
-    expect(run.lastEventId.value).toBe('6')
     expect(onNavigate).toHaveBeenCalledWith({ route: 'alarm-detail', params: { id: 'A1' } })
     scope.stop()
   })
@@ -194,7 +193,6 @@ it('after an abort, a discovered terminal run records its runId for display and 
   // 把一条已经完成的任务取消掉才是真错：只记下它，让界面说「这条其实已经完成了」。
   expect(cancelRun).not.toHaveBeenCalled()
   expect(run.runId.value).toBe('run-8')
-  expect(run.recoveredRunId.value).toBe('run-8')
   expect(run.error.value).toBeUndefined()
   scope.stop()
 })
@@ -229,7 +227,7 @@ it('an abort with a known runId skips the lookup, since stop already goes throug
   scope.stop()
 })
 
-it('a lookup returning after the round was invalidated only cancels the old run and never overwrites this generation runId or recoveredRunId', async () => {
+it('a lookup returning after the round was invalidated only cancels the old run and never overwrites this generation runId', async () => {
   const keys: (string | undefined)[] = []
   const createRun = vi.fn(async (_text: string, options: { idempotencyKey?: string; signal?: AbortSignal }) => {
     keys.push(options.idempotencyKey)
@@ -271,9 +269,8 @@ it('a lookup returning after the round was invalidated only cancels the old run 
   releaseProbe?.({ runId: 'run-old', status: 'Running' })
   await first
 
-  // 旧 run 只按 id 收拾：本代的 runId 不被覆写，recoveredRunId 也不该指向它。
+  // 旧 run 只按 id 收拾：本代的 runId 不被覆写。
   expect(run.runId.value).toBe('run-new')
-  expect(run.recoveredRunId.value).toBeUndefined()
   expect(cancelRun.mock.calls.map((call) => call[0])).toContain('run-old')
   scope.stop()
 })
@@ -1792,4 +1789,79 @@ it('a confirmation that resolves after the round was reset does not write its re
   expect(run.confirmationResult.value).toBeUndefined()
   expect(run.pendingConfirmation.value).toBeNull()
   scope.stop()
+})
+
+describe('tool card projection', () => {
+  function toolRun(events: SseEnvelope[], recorded: TaskStatus = 'Completed') {
+    const client = {
+      createRun: vi.fn(async () => ({ runId: 'run-1' })),
+      getRun: vi.fn(async () => runDetail(recorded)),
+      subscribeEvents: vi.fn(async (_runId: string, options: { onEvent: (event: SseEnvelope) => void }) => {
+        for (const event of events) options.onEvent(event)
+      }),
+    } as unknown as LodestarClient
+    const scope = effectScope()
+    const run = scope.run(() => useLodestarTaskRun(client))!
+    return { run, scope }
+  }
+
+  it('leaves code and waitMs off a tool card that succeeded without a confirmation', async () => {
+    const { run, scope } = toolRun([
+      envelope(1, 'tool.start', { toolCallId: 'call-1', toolName: 'alarm.query' }),
+      envelope(2, 'tool.end', { toolCallId: 'call-1', toolName: 'alarm.query', ok: true, elapsedMs: 12, waitMs: 0 }),
+      envelope(3, 'run.end', { status: 'completed' }),
+    ])
+    await run.start('查报警')
+    await flushPromises()
+
+    const card = run.tools.value[0]
+    expect(card?.status).toBe('ok')
+    // 没等过确认时不出现，而不是 0：`0` 是「问过、没人等」，缺省是「不知道」。
+    expect(card).not.toHaveProperty('code')
+    expect(card).not.toHaveProperty('waitMs')
+    scope.stop()
+  })
+
+  it('projects the confirmation wait onto the tool card', async () => {
+    const { run, scope } = toolRun([
+      envelope(1, 'tool.start', { toolCallId: 'call-1', toolName: 'alarm.close' }),
+      envelope(2, 'tool.end', { toolCallId: 'call-1', toolName: 'alarm.close', ok: true, elapsedMs: 4300, waitMs: 4200 }),
+      envelope(3, 'run.end', { status: 'completed' }),
+    ])
+    await run.start('关掉报警')
+    await flushPromises()
+
+    const card = run.tools.value[0]
+    expect(card?.waitMs).toBe(4200)
+    // 等过确认但成功了：只有 waitMs，没有失败码。
+    expect(card).not.toHaveProperty('code')
+    scope.stop()
+  })
+
+  it('projects the failure code onto the tool card', async () => {
+    const { run, scope } = toolRun(
+      [
+        envelope(1, 'tool.start', { toolCallId: 'call-1', toolName: 'alarm.close' }),
+        envelope(2, 'tool.end', {
+          toolCallId: 'call-1',
+          toolName: 'alarm.close',
+          ok: false,
+          code: 'UPSTREAM_TIMEOUT',
+          elapsedMs: 3090,
+          waitMs: 3000,
+        }),
+        envelope(3, 'run.end', { status: 'failed' }),
+      ],
+      'Failed'
+    )
+    await run.start('关掉报警')
+    await flushPromises()
+
+    const card = run.tools.value[0]
+    expect(card?.status).toBe('error')
+    // 这两个字段就是面板此前要在 onEvent 里自己抄的那份影子状态的替代品。
+    expect(card?.code).toBe('UPSTREAM_TIMEOUT')
+    expect(card?.waitMs).toBe(3000)
+    scope.stop()
+  })
 })

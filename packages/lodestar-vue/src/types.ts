@@ -83,6 +83,20 @@ export interface LodestarToolState {
   status: 'running' | 'ok' | 'error' | 'cancelled' | 'unknown'
   readonly argsSummary?: Record<string, unknown>
   elapsedMs?: number
+  /**
+   * 失败码（`tool.end.code`），成功时不存在。
+   *
+   * 它就是 `ToolEndPayload` 里那个字段的投影：库不再让消费方为「这张卡为什么失败」
+   * 去 `onEvent` 里抄一份自己的 `toolCodes`。
+   */
+  code?: string
+  /**
+   * 这次调用里等人工确认花掉的毫秒（`tool.end.waitMs`）；没等过确认时**不出现**（不是 0）。
+   *
+   * 选「不出现」而不是「恒为 0」：`waitMs === 0` 与「这条事件没带这个字段」在展示上是两件事，
+   * 前者是「问过、没人等」，后者是「不知道」。读的地方写 `tool.waitMs ?? 0` 一句就够。
+   */
+  waitMs?: number
 }
 
 export interface LodestarUiError {
@@ -122,7 +136,6 @@ export type UseLodestarTaskRun = (
   /** 承载「终态是否已确认」；非终态（含 `verifying`）或未校正完成时为未权威分支。 */
   readonly terminal: ShallowRef<LodestarTerminal | undefined>
   readonly runId: Ref<string | undefined>
-  readonly lastEventId: Ref<string | undefined>
   readonly messages: Ref<LodestarMessage[]>
   readonly tools: Ref<LodestarToolState[]>
   readonly error: ShallowRef<LodestarUiError | undefined>
