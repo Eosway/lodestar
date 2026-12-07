@@ -187,6 +187,8 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
         if (payload.code !== undefined) tool.code = payload.code
         // 没等过确认时**不出现**（不是 0）：`0` 是「问过、没人等」，缺省是「不知道」。
         if (payload.waitMs !== undefined && payload.waitMs > 0) tool.waitMs = payload.waitMs
+        // 图表原样引用（已是有界投影），不深拷贝：抄一份会让同一张图在内存里存两份。
+        if (payload.chart !== undefined) tool.chart = payload.chart
         return
       }
       case 'confirmation.required': {

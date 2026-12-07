@@ -1,5 +1,5 @@
 import type { ConfirmationOutcome, ConfirmationRequest, LodestarClient } from '@eosway/lodestar-client/contract'
-import type { RunEndStatus, RouteHint, TaskStatus, TerminalStatus, UiNavigatePayload } from '@eosway/lodestar-spec'
+import type { RunEndStatus, RouteHint, TaskStatus, TerminalStatus, ToolChartPayload, UiNavigatePayload } from '@eosway/lodestar-spec'
 import type { Ref, ShallowRef } from 'vue'
 
 /**
@@ -97,6 +97,13 @@ export interface LodestarToolState {
    * 前者是「问过、没人等」，后者是「不知道」。读的地方写 `tool.waitMs ?? 0` 一句就够。
    */
   waitMs?: number
+  /**
+   * 这次工具结果的图表投影（`tool.end.chart`），没有就是没声明 `ui.chart` 或取不全。
+   *
+   * 原样引用事件载荷（已经是有界的 ≤200 点），这里**不深拷贝**：一张图最多 1600 个数字，
+   * 但事件到之前它已经在内存里了，再抄一份只会让「面板拿到的图」和「事件里的图」变成两份数据。
+   */
+  chart?: ToolChartPayload
 }
 
 export interface LodestarUiError {

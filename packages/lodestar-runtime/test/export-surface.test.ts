@@ -122,6 +122,7 @@ function describeSurface(input: {
 describe('package export surface', () => {
   it('keeps exactly the runtime values the package root promises', () => {
     expect(Object.keys(runtime).sort()).toEqual([
+      'CHART_MAX_POINTS',
       'CONFIRMATION_SECRET_MAX_BYTES',
       'CapsetLoadError',
       'DEFAULT_CONFIRMATION_WAIT_MS',
@@ -138,6 +139,7 @@ describe('package export surface', () => {
       'applyExtract',
       'applyMapping',
       'bindingLabel',
+      'chartHintOf',
       'clampToolResult',
       'compileCapset',
       'compileIndex',
@@ -154,6 +156,7 @@ describe('package export surface', () => {
       'mapValue',
       'normalizeConfirmationSecret',
       'placeholdersOf',
+      'projectChart',
       'redact',
       'runTool',
       'signConfirmation',

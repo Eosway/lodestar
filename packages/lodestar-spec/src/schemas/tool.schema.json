@@ -238,7 +238,10 @@
       "required": ["kind", "x", "series"],
       "properties": {
         "$schema": { "type": "string", "description": "编辑器校验用，运行期忽略" },
-        "kind": { "enum": ["line", "bar", "scatter"] },
+        "kind": {
+          "enum": ["line", "bar", "pie", "scatter"],
+          "description": "line/bar：x 是「第几个」（标签或时间），series 各画一条曲线；scatter：x 是「多少」（数值），一条曲线就是一组点，x 与各 y 逐点对应；pie：只有一个 series，x 是分类标签、y 是数值。两类横轴不能互换——标签轴画成数值轴会把等距刻度变成误导。"
+        },
         "title": { "type": "string", "minLength": 1, "maxLength": 80 },
         "x": {
           "type": "string",

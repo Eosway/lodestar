@@ -52,7 +52,13 @@ export function issuesOf(validators: Validators, kind: 'capset' | 'tool' | 'bind
     const missing = error.keyword === 'required' ? (error.params as Record<string, unknown>).missingProperty : undefined
     const path = typeof missing === 'string' && missing.length > 0 ? `${where}/${missing}` : where.length > 0 ? where : '/'
 
-    return { file, path, message: error.message ?? 'invalid' }
+    // `enum` 类错误的原因也只写在 params 里（ajv 的 message 是「must be equal to one of the
+    // allowed values」）。不把允许值带上，读错误的人得去翻 schema 才知道该写什么。
+    const allowed = error.keyword === 'enum' ? (error.params as Record<string, unknown>).allowedValues : undefined
+    const message = error.message ?? 'invalid'
+    const detail = Array.isArray(allowed) && allowed.length > 0 ? ` (${allowed.map(String).join(' | ')})` : ''
+
+    return { file, path, message: `${message}${detail}` }
   })
 }
 
@@ -78,7 +84,8 @@ export function extractPathProblem(expression: unknown): string | undefined {
  * 校验 `ui.chart` 的取值路径：与 `extract` 同一套语法（`$.a.b` / `$.a[*].b`）。
  *
  * 为什么装载期就拦：渲染期才报错会把「曲线画不出来」变成一个界面 bug，而它其实是资产写错了字段。
- * 形状（键名、类型、enum、必填项）由 `tool.schema.json` 的 `$defs.chart` 保证，本函数只看路径语法。
+ * 形状（键名、类型、enum、必填项）由 `tool.schema.json` 的 `$defs.chart` 保证，本函数管两件
+ * 跨字段的事：取值路径的语法，以及「饼图恰好一个系列」。
  */
 export function uiChartIssues(tool: ToolManifest, file: string): CapsetIssue[] {
   const chart = tool.ui?.['chart']
@@ -86,8 +93,18 @@ export function uiChartIssues(tool: ToolManifest, file: string): CapsetIssue[] {
 
   // 形状已过 schema；这里只把未知结构当「没声明」，不重复判定一遍键名与类型。
   if (typeof chart !== 'object' || chart === null) return []
-  const entry = chart as { x?: unknown; series?: unknown }
+  const entry = chart as { kind?: unknown; x?: unknown; series?: unknown }
   const issues: CapsetIssue[] = []
+
+  // 饼图只有一个数据系列：多条没有意义，装载期报错比让面板随机挑一条诚实。
+  // 数量上界（8）由 schema 的 `maxItems` 保证，这里只判「恰好一条」。
+  if (entry.kind === 'pie' && Array.isArray(entry.series) && entry.series.length !== 1) {
+    issues.push({
+      file,
+      path: '/ui/chart/series',
+      message: `ui.chart.series: a pie chart takes exactly one series, got ${entry.series.length}`,
+    })
+  }
 
   const xProblem = extractPathProblem(entry.x)
   if (xProblem !== undefined) {

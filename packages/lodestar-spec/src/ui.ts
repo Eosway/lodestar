@@ -9,7 +9,17 @@
  * 写进契约就等于把某个面板的实现钉进资产。
  */
 
-export const UI_CHART_KINDS = ['line', 'bar', 'scatter'] as const
+/**
+ * 支持的图形：`line`/`bar`（x 是「第几个」）、`scatter`（x 是「多少」，纯 x/y 点集）、
+ * `pie`（只有一个系列）。
+ *
+ * 判据一句话：**line/bar 的 x 是「第几个」，scatter 的 x 是「多少」**。两个不能互换——
+ * 把标签轴当数值轴画，等距刻度就成了误导；把数值轴当标签轴画，散点就成了等距排列。
+ *
+ * 不做：每系列自带 x、点对解构、多边形区域、双 y 轴、堆叠、custom 系列。这些的判据是
+ * 「面板必须重新解释数据形状才能画」——那就不是提示，是把渲染器的实现钉进资产。
+ */
+export const UI_CHART_KINDS = ['line', 'bar', 'pie', 'scatter'] as const
 
 export type UiChartKind = (typeof UI_CHART_KINDS)[number]
 
@@ -21,6 +31,13 @@ export interface UiChartSeries {
 }
 
 export interface UiChartHint {
+  /**
+   * `pie` 时 `series` 必须恰好一条：饼图只有一个数据系列，多条在 ECharts 里是叠加的同心环，
+   * 看着有图实则只画得出一部分——装载期报错比让面板随便挑一条诚实。
+   *
+   * `scatter` 的 `x` 必须是数值列（契约层不校验：装载期拿不到样例数据，拦不了）；
+   * `x` 与各 `series[].y` 逐点对应，长度不一致时短的那列补 `null`。
+   */
   readonly kind: UiChartKind
   readonly title?: string
   /** 横轴取值路径，与 `series[].y` 同语法。 */

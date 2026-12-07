@@ -1936,6 +1936,8 @@ describe('tool card projection', () => {
     // 没等过确认时不出现，而不是 0：`0` 是「问过、没人等」，缺省是「不知道」。
     expect(card).not.toHaveProperty('code')
     expect(card).not.toHaveProperty('waitMs')
+    // 没有图表投影时不出现这个键：空对象会让面板以为「有图但没点」。
+    expect(card).not.toHaveProperty('chart')
     scope.stop()
   })
 
@@ -1979,6 +1981,30 @@ describe('tool card projection', () => {
     // 这两个字段就是面板此前要在 onEvent 里自己抄的那份影子状态的替代品。
     expect(card?.code).toBe('UPSTREAM_TIMEOUT')
     expect(card?.waitMs).toBe(3000)
+    scope.stop()
+  })
+
+  it('keeps the chart the stream carried and leaves it off a card that got none', async () => {
+    const chart = {
+      kind: 'line' as const,
+      title: '近三日告警数',
+      x: ['12-01', '12-02'],
+      series: [{ name: '告警数', y: [790, 12] }],
+      truncated: true as const,
+    }
+    const { run, scope } = toolRun([
+      envelope(1, 'tool.start', { toolCallId: 'call-1', toolName: 'alarm.trend' }),
+      envelope(2, 'tool.end', { toolCallId: 'call-1', toolName: 'alarm.trend', ok: true, elapsedMs: 5, chart }),
+      envelope(3, 'run.end', { status: 'completed' }),
+    ])
+    await run.start('看趋势')
+    await flushPromises()
+
+    const card = run.tools.value[0]
+    // 值与事件里的投影一致；数组受 Vue 侦听的包装，但没有任何一层复制（不深拷贝）。
+    expect(card?.chart).toEqual(chart)
+    expect(card?.chart?.series[0]?.y).toEqual([790, 12])
+    expect(card?.chart?.truncated).toBe(true)
     scope.stop()
   })
 })

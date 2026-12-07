@@ -8,6 +8,7 @@ import { PathParamMissError } from '../path-template.js'
 import type { RegisteredTool } from '../registry.js'
 import type { TransportRequest, TransportResponse } from '../transport.js'
 import { confirmGate } from './confirm-gate.js'
+import { chartHintOf, projectChart } from './chart.js'
 import type { RuntimeContext, ToolCall, ToolRunResult } from './contracts.js'
 import { nextAuditId } from './audit-id.js'
 import { httpErrorCode, transportErrorCode } from './errors.js'
@@ -296,6 +297,11 @@ export async function runTool(ctx: RuntimeContext, call: ToolCall): Promise<Tool
   const auditId = nextAuditId()
   const input = sampleInput(tool, call.args)
   const output = sampleOutput(tool, rawOutput)
+  // 图表投影取自**原始响应体**（与 `outputSchema` 同一个观察对象）：资产声明的路径写的是后端字段，
+  // 而 `data` 已经被 `extract` 投影过，再按原路径去取多半取不到。
+  // 没声明 `ui.chart` 或取不全时返回 `undefined`——不发先空图，也不影响这次调用的成败。
+  const chartHint = chartHintOf(tool.manifest.ui)
+  const chart = chartHint === undefined ? undefined : projectChart(response.data, chartHint)
 
   await ctx.audit.write({
     ...auditHead(ctx, auditId),
@@ -312,5 +318,5 @@ export async function runTool(ctx: RuntimeContext, call: ToolCall): Promise<Tool
     ...auditTail(tool),
   })
 
-  return { ok: true, tool: tool.manifest.name, data, elapsedMs, auditId, waitMs }
+  return { ok: true, tool: tool.manifest.name, data, ...(chart === undefined ? {} : { chart }), elapsedMs, auditId, waitMs }
 }

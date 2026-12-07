@@ -1,5 +1,5 @@
 import type { AgentEvent } from '@earendil-works/pi-agent-core'
-import { ERROR_CODES, SSE_PROTOCOL_VERSION, type ErrorCode, type SseEnvelope, type SseEventType } from '@eosway/lodestar-spec'
+import { ERROR_CODES, SSE_PROTOCOL_VERSION, type ErrorCode, type SseEnvelope, type SseEventType, type ToolChartPayload } from '@eosway/lodestar-spec'
 
 import { hashInput } from '../audit.js'
 import type { ToolRegistry } from '../registry.js'
@@ -44,6 +44,25 @@ function waitMsOf(result: unknown): number {
   if (typeof details !== 'object' || details === null) return 0
   const value = (details as { waitMs?: unknown }).waitMs
   return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0
+}
+
+/**
+ * 从工具结果里取图表投影。
+ *
+ * 适配器已经把 `runTool` 算好的投影原样放进 `details.chart`（有界：≤200 点），这里只做形状
+ * 兜底再放进事件——`details` 是任何工具都能塞东西的自由字段，形状不对就当没声明，
+ * 绝不把半个对象塞进 `tool.end`。
+ */
+function chartOf(result: unknown): ToolChartPayload | undefined {
+  const details = (result as { details?: unknown } | null | undefined)?.details
+  if (typeof details !== 'object' || details === null) return undefined
+
+  const chart = (details as { chart?: unknown }).chart
+  if (typeof chart !== 'object' || chart === null) return undefined
+
+  const { kind, x, series } = chart as Record<string, unknown>
+  if (typeof kind !== 'string' || !Array.isArray(x) || !Array.isArray(series)) return undefined
+  return chart as ToolChartPayload
 }
 
 /**
@@ -155,11 +174,14 @@ export class EventTranslator {
         const ok = !event.isError
         // 失败时补 `code`/`reason`，让人不必回查审计表就能在事件流里定位问题；成功事件保持瘦。
         const failure = ok ? undefined : toolFailureDetail(event.result)
+        // 图表只在成功时有：失败的调用没有「这份结果」可画。
+        const chart = ok ? chartOf(event.result) : undefined
         return [
           this.emit('tool.end', {
             toolCallId: event.toolCallId,
             toolName: event.toolName,
             ok,
+            ...(chart === undefined ? {} : { chart }),
             elapsedMs: event.durationMs,
             // 确认等待时长由适配器放在工具结果的 details 里带出来；没跑过闸门就是 0。
             waitMs: waitMsOf(event.result),

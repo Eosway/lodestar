@@ -1,6 +1,7 @@
 import type { ErrorCode } from './errors.js'
 import type { RiskLevel, ToolKind } from './kind.js'
 import type { TaskStatus } from './status.js'
+import type { UiChartKind } from './ui.js'
 
 /**
  * SSE 事件协议。
@@ -49,10 +50,35 @@ export interface ToolStartPayload {
   argsSummary?: Record<string, unknown>
 }
 
+/**
+ * 一张图的**有界投影**：只有画图需要的点，没有上游响应的其它字段。
+ *
+ * 它是给界面画的，**不是审计载荷**：不进 `tool_invocations`、不进审计、不参与脱敏判定。
+ * 与 `outputPayload` 的区别是用途不同——后者是「这次调用看到了什么」，会落库；这里是
+ * 「把这份结果画成图要哪些数」，只随事件流放一次、后端不保存。
+ */
+export interface ToolChartPayload {
+  readonly kind: UiChartKind
+  readonly title?: string
+  readonly x: readonly (string | number)[]
+  readonly series: readonly { readonly name: string; readonly y: readonly (number | null)[] }[]
+  readonly xLabel?: string
+  readonly yLabel?: string
+  /** 原始点数超过上限、已截断到前 N 个点时出现（`true` 而非布尔，缺省即没截断）。 */
+  readonly truncated?: true
+}
+
 export interface ToolEndPayload {
   toolCallId?: string
   toolName: string
   ok: boolean
+  /**
+   * 工具结果的可视化投影；只有资产声明了 `ui.chart` 且这次响应能取出全部点时才有。
+   *
+   * 定位：**给界面画的，不是审计载荷**——不进 `tool_invocations`、不进审计。
+   * 取不到就整个字段缺省，绝不发一张空图（空坐标系比没有图更糟）。
+   */
+  chart?: ToolChartPayload
   /** 出站与核验的墙钟耗时，**不含**确认等待；等人那一段单独记在 `waitMs`。 */
   elapsedMs?: number
   /**

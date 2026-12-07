@@ -866,4 +866,73 @@ describe('ui.chart paths', () => {
       expect(issues[0]?.message).toContain('ui.chart.series[1].y')
     }
   })
+
+  it('rejects a kind that is not one of the four supported shapes, naming the allowed ones', () => {
+    const attempt = () =>
+      compileCapset(files({ tools: { 'alarm.query.json': withChart({ kind: 'radar', x: '$.at', series: [{ name: '压力', y: '$.value' }] }) } }), schemas)
+
+    expect(attempt).toThrow(CapsetLoadError)
+    try {
+      attempt()
+    } catch (error) {
+      const issues = (error as CapsetLoadError).issues
+      // 工具被 schema 判非法后不再进注册表，于是还会连带报「能力没有工具」「绑定找不到工具」。
+      // 这里只钉那条内容性的：kind 的 enum 失败。
+      const kindIssue = issues.find((item) => item.path === '/ui/chart/kind')
+      expect(kindIssue).toMatchObject({ file: 'tools/alarm.query.json' })
+      expect(kindIssue?.message).toContain('line')
+      expect(kindIssue?.message).toContain('pie')
+      expect(kindIssue?.message).toContain('scatter')
+    }
+  })
+
+  it('loads a scatter whose x is a numeric column, one point per x', () => {
+    const chart = {
+      kind: 'scatter',
+      x: '$.flow',
+      series: [
+        { name: '压力', y: '$.pressure' },
+        { name: '功率', y: '$.power' },
+      ],
+    }
+    const capset = compileCapset(files({ tools: { 'alarm.query.json': withChart(chart) } }), schemas)
+
+    expect(capset.registry.get('alarm.query')?.manifest.ui).toEqual({ chart })
+  })
+
+  it('rejects a pie chart with more than one series, pointing at /ui/chart/series', () => {
+    const attempt = () =>
+      compileCapset(
+        files({
+          tools: {
+            'alarm.query.json': withChart({
+              kind: 'pie',
+              x: '$.at',
+              series: [
+                { name: '压力', y: '$.pressure' },
+                { name: '流量', y: '$.flow' },
+              ],
+            }),
+          },
+        }),
+        schemas
+      )
+
+    expect(attempt).toThrow(CapsetLoadError)
+    try {
+      attempt()
+    } catch (error) {
+      const issues = (error as CapsetLoadError).issues
+      expect(issues).toHaveLength(1)
+      expect(issues[0]).toMatchObject({ file: 'tools/alarm.query.json', path: '/ui/chart/series' })
+      expect(issues[0]?.message).toBe('ui.chart.series: a pie chart takes exactly one series, got 2')
+    }
+  })
+
+  it('accepts a pie chart with exactly one series, where x is the label and y the value', () => {
+    const chart = { kind: 'pie', x: '$.at', series: [{ name: '告警级别', y: '$.count' }] }
+    const capset = compileCapset(files({ tools: { 'alarm.query.json': withChart(chart) } }), schemas)
+
+    expect(capset.registry.get('alarm.query')?.manifest.ui).toEqual({ chart })
+  })
 })

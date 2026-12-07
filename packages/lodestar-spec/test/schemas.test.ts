@@ -230,7 +230,10 @@ describe('tool schema conditional rules', () => {
     expect(validate(withBase({ ui: { chart: { kind: 'line', x: '$.at', series: [{ name: '压力', y: '$.value' }] } } }))).toBe(true)
     // 未知展示字段照旧允许：现有资产已经用 `card`/`title`，收紧成封闭对象会让它们装载失败。
     expect(validate(withBase({ ui: { card: 'table', title: '报警列表' } }))).toBe(true)
-    expect(validate(withBase({ ui: { chart: { kind: 'pie', x: '$.at', series: [{ name: '压力', y: '$.value' }] } } }))).toBe(false)
+    // 四类形态都合法：line/bar 的 x 是「第几个」，scatter 的 x 是「多少」，pie 只有一个系列。
+    expect(validate(withBase({ ui: { chart: { kind: 'pie', x: '$.at', series: [{ name: '压力', y: '$.value' }] } } }))).toBe(true)
+    expect(validate(withBase({ ui: { chart: { kind: 'scatter', x: '$.flow', series: [{ name: '压力', y: '$.pressure' }] } } }))).toBe(true)
+    expect(validate(withBase({ ui: { chart: { kind: 'radar', x: '$.at', series: [{ name: '压力', y: '$.value' }] } } }))).toBe(false)
     expect(validate(withBase({ ui: { chart: { kind: 'line', series: [{ name: '压力', y: '$.value' }] } } }))).toBe(false)
     expect(validate(withBase({ ui: { chart: { kind: 'line', x: '$.at', series: [] } } }))).toBe(false)
   })

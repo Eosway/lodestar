@@ -1,5 +1,5 @@
 import type { Actor } from '@eosway/lodestar-core'
-import type { ErrorCode, Granularity, RiskLevel, TaskStatus, UiNavigatePayload } from '@eosway/lodestar-spec'
+import type { ErrorCode, Granularity, RiskLevel, TaskStatus, ToolChartPayload, UiNavigatePayload } from '@eosway/lodestar-spec'
 
 import type { AuditSink } from '../audit.js'
 import type { ToolRegistry } from '../registry.js'
@@ -136,6 +136,12 @@ export type ToolRunResult =
       readonly ok: true
       readonly tool: string
       readonly data: unknown
+      /**
+       * 图表投影（只有资产声明了 `ui.chart` 且响应里取得到全部点时才出现）。
+       *
+       * 它是「给界面画的」，不是审计载荷：不进审计、不落库，只随 `tool.end` 走一次。
+       */
+      readonly chart?: ToolChartPayload
       readonly elapsedMs: number
       readonly auditId: string
       /** 确认等待时长（毫秒）：没有确认的调用恒为 0。 */

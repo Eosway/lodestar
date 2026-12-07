@@ -67,7 +67,14 @@ export function toAgentTool(tool: RegisteredTool, ctx: RuntimeContext): AgentToo
       return {
         content: [{ type: 'text', text: JSON.stringify(clamped.value) }],
         // `waitMs` 只有跑过确认闸门的调用才非 0：翻译层据此在 `tool.end` 里说明「其中多少时间在等人」。
-        details: { auditId: result.auditId, elapsedMs: result.elapsedMs, waitMs: result.waitMs, truncated: clamped.truncated },
+        // `chart` 是有界投影（≤200 点），原样放行：翻译层直接装进事件，不做二次处理。
+        details: {
+          auditId: result.auditId,
+          elapsedMs: result.elapsedMs,
+          waitMs: result.waitMs,
+          truncated: clamped.truncated,
+          ...(result.chart === undefined ? {} : { chart: result.chart }),
+        },
       }
     },
   }
