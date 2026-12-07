@@ -3,6 +3,7 @@ import { describeError, type SseEnvelope } from '@eosway/lodestar-spec'
 
 import { LodestarError, errorForStatus } from './errors.js'
 import type {
+  CapabilitiesView,
   ConfirmRunInput,
   ConfirmRunResponse,
   ConfirmationDecision,
@@ -132,6 +133,18 @@ export class LodestarClient {
       if ((error as { status?: unknown }).status === 409) return
       throw error
     }
+  }
+
+  /**
+   * 能力面：模型当前能看到的工具清单、被扣下的工具，以及资产诊断。
+   *
+   * 面板此前只能自己手写 `fetch(`${baseUrl}/capabilities`)`，于是又多一份身份头与错误映射；
+   * 这个方法只是把既有请求路径（身份头、超时、非 2xx → `LodestarError`、非 JSON → `HTTP_ERROR`）
+   * 接到契约里的 `CapabilitiesView` 上。**不**顺带暴露通用 `request()`：那会让 client 的每个
+   * 端点都能被绕过，错误映射也就没有了唯一出口。
+   */
+  async capabilities(options: RequestOptions = {}): Promise<CapabilitiesView> {
+    return this.#request<CapabilitiesView>('/capabilities', {}, options)
   }
 
   async getRun(runId: string, options: RequestOptions = {}): Promise<RunDetail> {

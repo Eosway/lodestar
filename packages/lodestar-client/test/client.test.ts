@@ -104,6 +104,47 @@ describe('LodestarClient', () => {
     expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toEqual({ input: '你好' })
   })
 
+  it('reads the capability surface through the same request path as every other endpoint', async () => {
+    const view = {
+      capset: 'water@1.0.0',
+      writeTools: 'on',
+      tools: [{ name: 'alarm.query', title: '查询报警', kind: 'business.query' }],
+      withheld: [{ tool: 'device.add', kind: 'device.command', reason: 'write tools are off' }],
+      diagnostics: [{ kind: 'degraded', tool: 'alarm.query', reason: 'upstream caps page size at 50' }],
+    }
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => json(view))
+    const client = createLodestarClient({
+      baseUrl: 'https://example.test',
+      headers: () => ({ authorization: 'Bearer token' }),
+      fetch: fetchMock as unknown as typeof fetch,
+    })
+
+    await expect(client.capabilities({ timeoutMs: 2500 })).resolves.toEqual(view)
+
+    // 身份头与路径都由 `#request` 统一处理：面板不必再自己拼 URL、自己加头。
+    expect(String(fetchMock.mock.calls[0][0])).toBe('https://example.test/capabilities')
+    expect(headersOf(fetchMock.mock.calls[0][1]).get('authorization')).toBe('Bearer token')
+    expect(headersOf(fetchMock.mock.calls[0][1]).get('accept')).toBe('application/json')
+  })
+
+  it('reports a rejected capability read as a LodestarError with the wire code', async () => {
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => json({ error: 'missing_permissions' }, 401))
+    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock as unknown as typeof fetch })
+
+    // 401 的线上码原样保留（`missing_permissions`），面板才能区分「没凭证」与「凭证无效」。
+    await expect(client.capabilities()).rejects.toMatchObject({ status: 401, code: 'missing_permissions' })
+  })
+
+  it('reports a non-JSON capability response as an HTTP_ERROR instead of returning a half-parsed object', async () => {
+    const fetchMock = vi.fn(
+      async (_input: RequestInfo | URL, _init?: RequestInit) =>
+        new Response('<!doctype html><html></html>', { status: 200, headers: { 'content-type': 'text/html' } })
+    )
+    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock as unknown as typeof fetch })
+
+    await expect(client.capabilities()).rejects.toMatchObject({ code: 'HTTP_ERROR', status: 200 })
+  })
+
   it('cancelRun always sends an empty JSON object, since a content-type without a body reads as illegal JSON server-side', async () => {
     const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => json({}, 202))
 

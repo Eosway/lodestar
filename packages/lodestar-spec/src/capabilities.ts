@@ -1,0 +1,47 @@
+import type { ToolKind } from './kind.js'
+import type { UiHint } from './ui.js'
+
+/**
+ * 能力面诊断的一条：资产声明了但能力缺失、可用但受接口限制、索引里的成员包缺文件。
+ *
+ * 定义在 spec 而不是 runtime，是因为它出现在 `GET /capabilities` 的**响应体**里——跨进程的线上形状
+ * 属于契约。runtime 的 `CapsetDiagnostic` 是它的类型别名（那边加了 `kind` 联合，值域一致），
+ * 服务端与 client 都用这一份，别再各自手抄。
+ */
+export interface CapsetDiagnosticView {
+  readonly kind: 'degraded' | 'missing' | 'member-missing'
+  /** 成员目录；单包资产不设置。 */
+  readonly source?: string
+  readonly tool?: string
+  readonly reason: string
+}
+
+/** 能力面里的一个工具：名字、中文标题、类别，以及声明过的渲染提示。 */
+export interface CapabilityToolView {
+  readonly name: string
+  readonly title: string
+  readonly kind: ToolKind
+  /** 只在工具声明了 `ui` 时出现；它是渲染提示，不是执行语义。 */
+  readonly ui?: UiHint
+}
+
+/** 被环境开关扣下的工具。 */
+export interface WithheldCapabilityView {
+  readonly tool: string
+  readonly kind: ToolKind
+  readonly reason: string
+}
+
+/**
+ * `GET /capabilities` 的响应。
+ *
+ * 注意 `writeTools` 是**启动配置**（`off`/`on`），不是这次请求的开关——同一进程内它不会变。
+ */
+export interface CapabilitiesView {
+  readonly capset: string
+  readonly writeTools: 'off' | 'on'
+  /** 模型真正能看到的工具清单。 */
+  readonly tools: readonly CapabilityToolView[]
+  readonly withheld: readonly WithheldCapabilityView[]
+  readonly diagnostics: ReadonlyArray<CapsetDiagnosticView>
+}

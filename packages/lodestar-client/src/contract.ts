@@ -27,6 +27,10 @@ export { identityHeaders } from './identity-headers.js'
 export { LodestarError, WIRE_ERROR_CODES, errorForStatus, type LodestarErrorCode, type LodestarErrorOptions, type WireErrorCode } from './errors.js'
 
 export type {
+  CapabilitiesView,
+  CapabilityToolView,
+  CapsetDiagnosticView,
+  WithheldCapabilityView,
   ConfirmRunInput,
   ConfirmRunResponse,
   ConfirmationDecision,

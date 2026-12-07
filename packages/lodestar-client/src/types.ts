@@ -1,5 +1,13 @@
 import type { ConfirmationRequiredPayload, ErrorCode, RouteHint, SseEnvelope, TaskStatus } from '@eosway/lodestar-spec'
 
+/**
+ * `GET /capabilities` 的响应形状（含诊断）。
+ *
+ * 形状定义在 spec：它过线、服务端与 client 必须说的是同一份。这里只做转出，不给第二份定义——
+ * 两份定义迟早会漂移，而漂移的表现是「面板拿到的字段永远不出现」，没有任何测试会红。
+ */
+export type { CapabilitiesView, CapabilityToolView, CapsetDiagnosticView, WithheldCapabilityView } from '@eosway/lodestar-spec'
+
 export interface RunSummary {
   readonly id: string
   readonly taskId?: string

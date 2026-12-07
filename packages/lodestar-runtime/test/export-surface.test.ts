@@ -3,6 +3,9 @@ import { describe, expect, it } from 'vitest'
 import * as runtime from '../src/index.js'
 import type {
   Actor,
+  AgentToolDetails,
+  AgentToolFailureDetails,
+  AgentToolResultDetails,
   AuditEvent,
   AuditSink,
   CapsetDiagnostic,
@@ -67,6 +70,9 @@ type Forbidden = import('../src/index.js').endpointKey
 
 function describeSurface(input: {
   actor?: Actor
+  agenttooldetails?: AgentToolDetails
+  agenttoolfailuredetails?: AgentToolFailureDetails
+  agenttoolresultdetails?: AgentToolResultDetails
   auditevent?: AuditEvent
   auditsink?: AuditSink
   capsetdiagnostic?: CapsetDiagnostic
@@ -157,6 +163,7 @@ describe('package export surface', () => {
       'normalizeConfirmationSecret',
       'placeholdersOf',
       'projectChart',
+      'readAgentToolDetails',
       'redact',
       'runTool',
       'signConfirmation',
@@ -173,6 +180,9 @@ describe('package export surface', () => {
     expect(describeSurface({})).toBe('')
     const known: Array<keyof Parameters<typeof describeSurface>[0]> = [
       'actor',
+      'agenttooldetails',
+      'agenttoolfailuredetails',
+      'agenttoolresultdetails',
       'auditevent',
       'auditsink',
       'capsetdiagnostic',
@@ -222,7 +232,7 @@ describe('package export surface', () => {
       'transportresponse',
       'uncoveredbinding',
     ]
-    expect(known).toHaveLength(49)
+    expect(known).toHaveLength(52)
   })
 
   it('keeps endpointKey out of the package root', () => {

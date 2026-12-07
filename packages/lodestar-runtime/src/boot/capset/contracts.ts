@@ -1,4 +1,5 @@
 import type { AssetManifest, IndexManifest } from '@eosway/lodestar-capset'
+import type { CapsetDiagnosticView } from '@eosway/lodestar-spec'
 
 import type { ToolRegistry } from '../../registry.js'
 
@@ -146,12 +147,14 @@ export interface PendingVerify {
   readonly file: string
 }
 
-export interface CapsetDiagnostic {
-  readonly kind: 'degraded' | 'missing' | 'member-missing'
-  readonly source?: string
-  readonly tool?: string
-  readonly reason: string
-}
+/**
+ * 资产层面的诊断：`missing`（声明了但能力缺失）、`degraded`（可用但受接口限制）、
+ * `member-missing`（索引里的成员包缺文件）。
+ *
+ * 形状的**唯一来源**在 spec（`CapsetDiagnosticView`）：它随 `GET /capabilities` 过线，
+ * 属于线上契约。这里只留一个别名，让运行期内部沿用旧名字；值域与注释都跟着 spec 走。
+ */
+export type CapsetDiagnostic = CapsetDiagnosticView
 
 export interface CompiledMember {
   readonly dir: string
