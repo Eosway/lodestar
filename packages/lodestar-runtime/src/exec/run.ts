@@ -32,8 +32,9 @@ export async function runTool(ctx: RuntimeContext, call: ToolCall): Promise<Tool
     reason: string,
     details?: Record<string, unknown>,
     httpStatus?: number,
-    responseData?: unknown
-  ): Promise<ToolRunResult> => recordFailure(ctx, call, started, stepIndex, tool, code, reason, details, httpStatus, responseData)
+    responseData?: unknown,
+    waitMs = 0
+  ): Promise<ToolRunResult> => recordFailure(ctx, call, started, stepIndex, tool, code, reason, details, httpStatus, responseData, waitMs)
 
   if (stepIndex > 0 && ctx.maxToolCalls !== undefined && stepIndex > ctx.maxToolCalls) {
     // 归属看「它想调什么」，结果看「发生了什么」（decision 32）：被拦下的调用要调的就是这个工具，
@@ -74,13 +75,16 @@ export async function runTool(ctx: RuntimeContext, call: ToolCall): Promise<Tool
     return fail(tool, 'INVALID_ARGUMENT', 'INPUT_SCHEMA_VIOLATION', { errors: inputCheck.errors })
   }
 
+  // 确认等待时长：只在这一处累加，成功/失败都带出去，tool.end 才有「其中多少时间在等人」。
+  let waitMs = 0
   if (tool.manifest.confirmation?.required === true) {
     // 铸牌与验签必须用同一个摘要值：算一次、两处共用，各算一次只会在将来某次改动后悄悄分叉。
     const argsDigest = confirmationArgsDigest(call.args)
     const outcome = await confirmGate(ctx, tool, call, stepIndex, argsDigest)
+    waitMs = outcome.waitMs
     if (!outcome.ok) {
       const { code, reason, details } = outcome.failure
-      return fail(tool, code, reason, details)
+      return fail(tool, code, reason, details, undefined, undefined, waitMs)
     }
   }
 
@@ -211,5 +215,5 @@ export async function runTool(ctx: RuntimeContext, call: ToolCall): Promise<Tool
     ...auditTail(tool),
   })
 
-  return { ok: true, tool: tool.manifest.name, data, elapsedMs, auditId }
+  return { ok: true, tool: tool.manifest.name, data, elapsedMs, auditId, waitMs }
 }

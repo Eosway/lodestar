@@ -312,4 +312,38 @@ describe('confirmation gate: hand the wait to the gate when there is no token', 
     expect(recorded).toHaveLength(1)
     expect(recorded[0]?.input.expiresAt).toBe(new Date(nowMs + 120_000).toISOString())
   })
+
+  it('reports how long it waited for a decision, on success and on refusal alike', async () => {
+    requests = []
+    let clock = 1000
+
+    // 用可控时钟把「等人」这段时间量出来：gate 答复时把钟往前推 250ms。
+    const waited = (reply: ConfirmationReply): RuntimeContext => ({
+      ...buildContext(reply),
+      now: () => clock,
+      confirmation: {
+        async request() {
+          clock += 250
+          return reply
+        },
+      },
+    })
+
+    const accepted = await runTool(waited({ kind: 'token', token: validToken() }), call)
+    expect(accepted.ok).toBe(true)
+    // `elapsedMs` 仍含等待；`waitMs` 单独说明其中 250ms 在等人。
+    if (accepted.ok) {
+      expect(accepted.waitMs).toBe(250)
+      expect(accepted.elapsedMs).toBeGreaterThanOrEqual(250)
+    }
+
+    clock = 1000
+    const refused = await runTool(waited({ kind: 'rejected' }), call)
+    expect(refused.ok).toBe(false)
+    // 被拒绝、被取消、被判超时同样记等待：那段时间确实花在等人上。
+    if (!refused.ok) {
+      expect(refused.code).toBe('CONFIRMATION_REJECTED')
+      expect(refused.waitMs).toBe(250)
+    }
+  })
 })

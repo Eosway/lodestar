@@ -38,7 +38,8 @@ export async function recordFailure(
   reason: string,
   details?: Record<string, unknown>,
   httpStatus?: number,
-  responseData?: unknown
+  responseData?: unknown,
+  waitMs = 0
 ): Promise<ToolRunResult> {
   const elapsedMs = (ctx.now ?? Date.now)() - started
   const auditId = nextAuditId()
@@ -66,5 +67,5 @@ export async function recordFailure(
     ...auditTail(tool),
   })
 
-  return details ? { ok: false, code, reason, details, elapsedMs } : { ok: false, code, reason, elapsedMs }
+  return details ? { ok: false, code, reason, details, elapsedMs, waitMs } : { ok: false, code, reason, elapsedMs, waitMs }
 }

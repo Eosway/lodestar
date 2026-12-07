@@ -48,14 +48,23 @@ export function toAgentTool(tool: RegisteredTool, ctx: RuntimeContext): AgentToo
       })
 
       if (!result.ok) {
-        throw new Error(describeFailure(result.code, result.reason, result.details))
+        // 失败也是「工具跑完了」，不是「适配器崩了」：用 `isError: true` 的返回值交给 pi，
+        // 而不是抛错。抛错会让 pi 走 `createErrorToolResult(error.message)`，只留一段文本、
+        // 丢掉 `details`——`waitMs` 就从那里消失，`tool.end` 只能报 0，与「取消/超时也照实记」
+        // 的承诺相反。pi 的 `AgentToolResult.isError` 就是为这条路径准备的。
+        return {
+          content: [{ type: 'text' as const, text: describeFailure(result.code, result.reason, result.details) }],
+          details: { waitMs: result.waitMs },
+          isError: true,
+        }
       }
 
       const clamped = clampToolResult(result.data)
 
       return {
         content: [{ type: 'text', text: JSON.stringify(clamped.value) }],
-        details: { auditId: result.auditId, elapsedMs: result.elapsedMs, truncated: clamped.truncated },
+        // `waitMs` 只有跑过确认闸门的调用才非 0：翻译层据此在 `tool.end` 里说明「其中多少时间在等人」。
+        details: { auditId: result.auditId, elapsedMs: result.elapsedMs, waitMs: result.waitMs, truncated: clamped.truncated },
       }
     },
   }

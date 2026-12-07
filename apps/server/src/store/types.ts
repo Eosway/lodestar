@@ -205,7 +205,11 @@ export interface RunStore {
   /** 记一条等待确认；`id` 是主键，重复写入应抛错而不是覆盖已有裁决。 */
   createConfirmation(record: ConfirmationRecord): Promise<void>
   /**
-   * 按 id 取**仍在等待**的那行；已裁决（含超时）或不存在都返回 `undefined`。
+   * 按 id 取**尚未裁决**的那行；已裁决（含超时）或不存在都返回 `undefined`。
+   *
+   * 「尚未裁决」不等于「仍在等待」：run 被取消时这张卡不会补写裁决（取消不是人的处置），
+   * 于是它会一直停在未裁决状态——那行仍会被这个方法返回，但它永远不会有人等。
+   * 调用方判断「还有人在等」要看 run 是否还活着，不能只看这个方法有没有返回记录。
    */
   pendingConfirmationById(confirmationId: string): Promise<ConfirmationRecord | undefined>
   /** 列出某个 run 里还没裁决的确认，按请求时间升序。 */

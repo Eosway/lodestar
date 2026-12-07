@@ -113,5 +113,21 @@ export interface ToolCall {
 }
 
 export type ToolRunResult =
-  | { readonly ok: true; readonly tool: string; readonly data: unknown; readonly elapsedMs: number; readonly auditId: string }
-  | { readonly ok: false; readonly code: ErrorCode; readonly reason: string; readonly details?: Record<string, unknown>; readonly elapsedMs: number }
+  | {
+      readonly ok: true
+      readonly tool: string
+      readonly data: unknown
+      readonly elapsedMs: number
+      readonly auditId: string
+      /** 确认等待时长（毫秒）：没有确认的调用恒为 0。 */
+      readonly waitMs: number
+    }
+  | {
+      readonly ok: false
+      readonly code: ErrorCode
+      readonly reason: string
+      readonly details?: Record<string, unknown>
+      readonly elapsedMs: number
+      /** 确认等待时长（毫秒）：没走到确认、或确认前就失败时为 0。 */
+      readonly waitMs: number
+    }

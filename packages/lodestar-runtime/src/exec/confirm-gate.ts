@@ -79,16 +79,17 @@ interface ConfirmFailure {
   readonly details: Record<string, unknown>
 }
 
-/** 确认接缝的结局：拿到令牌，或一条失败依据。 */
-type ConfirmOutcome = { readonly ok: true } | { readonly ok: false; readonly failure: ConfirmFailure }
+/** 确认接缝的结局：拿到令牌，或一条失败依据。两条臂都带「等了多久」。 */
+type ConfirmOutcome = { readonly ok: true; readonly waitMs: number } | { readonly ok: false; readonly failure: ConfirmFailure; readonly waitMs: number }
 
 /** 同一次等待里「人这边」的各种收场——都只差一个短码，`{ tool }` 只写一次。 */
 type WaitFailure =
   { readonly kind: 'gate-failed' } | { readonly kind: 'rejected'; readonly comment?: string } | { readonly kind: 'cancelled' } | { readonly kind: 'expired' }
 
-const failed = (code: ErrorCode, reason: string, details: Record<string, unknown>): ConfirmOutcome => ({
+const failed = (code: ErrorCode, reason: string, details: Record<string, unknown>, waitMs = 0): ConfirmOutcome => ({
   ok: false,
   failure: { code, reason, details },
+  waitMs,
 })
 
 /** ① 没有令牌、也没有 gate：保持旧行为，立刻失败，不许多问一句。 */
@@ -97,42 +98,52 @@ function requiredOutcome(tool: RegisteredTool): ConfirmOutcome {
 }
 
 /** ② 等人这一段没给出可用的答复：gate 坏了、被拒、被取消、到点。 */
-function waitOutcome(tool: RegisteredTool, wait: WaitFailure): ConfirmOutcome {
+function waitOutcome(tool: RegisteredTool, wait: WaitFailure, waitMs: number): ConfirmOutcome {
   const details = { tool: tool.manifest.name }
   switch (wait.kind) {
     case 'gate-failed':
       // gate 自己坏了，不能当成「人拒绝了」：那是两件不同的事，混起来会让人以为用户点过取消。
       // 内部串（例如 `SQLITE_BUSY: /var/data/lodestar.db is locked`）不进结果——它会流进事件、
       // 审计与模型上下文，只回一个固定短码，原串由实现方自己记到服务端日志。
-      return failed('INTERNAL', 'CONFIRMATION_GATE_FAILED', { ...details, reason: 'GATE_FAILED' })
+      return failed('INTERNAL', 'CONFIRMATION_GATE_FAILED', { ...details, reason: 'GATE_FAILED' }, waitMs)
     case 'rejected':
-      return failed('CONFIRMATION_REJECTED', 'CONFIRMATION_REJECTED_BY_ACTOR', {
-        ...details,
-        ...(wait.comment === undefined || wait.comment.length === 0 ? {} : { comment: wait.comment }),
-      })
+      return failed(
+        'CONFIRMATION_REJECTED',
+        'CONFIRMATION_REJECTED_BY_ACTOR',
+        {
+          ...details,
+          ...(wait.comment === undefined || wait.comment.length === 0 ? {} : { comment: wait.comment }),
+        },
+        waitMs
+      )
     case 'cancelled':
-      return failed('CONFIRMATION_CANCELLED', 'CONFIRMATION_CANCELLED_BY_ACTOR', details)
+      return failed('CONFIRMATION_CANCELLED', 'CONFIRMATION_CANCELLED_BY_ACTOR', details, waitMs)
     case 'expired':
-      return failed('CONFIRMATION_EXPIRED', 'CONFIRMATION_WAIT_EXPIRED', details)
+      return failed('CONFIRMATION_EXPIRED', 'CONFIRMATION_WAIT_EXPIRED', details, waitMs)
   }
 }
 
 /** ③ 缺密钥不是「跳过验签」。 */
-function secretOutcome(tool: RegisteredTool): ConfirmOutcome {
+function secretOutcome(tool: RegisteredTool, waitMs: number): ConfirmOutcome {
   // 取 CONFIRMATION_INVALID 而不是 CONFIRMATION_REQUIRED —— 后者会说「请提供令牌」，
   // 而调用方已经提供了；真实原因是服务端没配密钥，属于配置问题，不该让模型反复重试同一件事。
-  return failed('CONFIRMATION_INVALID', 'CONFIRMATION_SECRET_MISSING', { tool: tool.manifest.name })
+  return failed('CONFIRMATION_INVALID', 'CONFIRMATION_SECRET_MISSING', { tool: tool.manifest.name }, waitMs)
 }
 
 /** ④ 令牌没通过验签：过期与不合法是两种不同的处置。 */
-function tokenOutcome(tool: RegisteredTool, verdict: Extract<ConfirmationVerdict, { ok: false }>): ConfirmOutcome {
+function tokenOutcome(tool: RegisteredTool, verdict: Extract<ConfirmationVerdict, { ok: false }>, waitMs: number): ConfirmOutcome {
   if (verdict.kind === 'expired') {
-    return failed('CONFIRMATION_EXPIRED', 'CONFIRMATION_TOKEN_EXPIRED', {
-      tool: tool.manifest.name,
-      exp: verdict.exp,
-    })
+    return failed(
+      'CONFIRMATION_EXPIRED',
+      'CONFIRMATION_TOKEN_EXPIRED',
+      {
+        tool: tool.manifest.name,
+        exp: verdict.exp,
+      },
+      waitMs
+    )
   }
-  return failed('CONFIRMATION_INVALID', `CONFIRMATION_TOKEN_${verdict.reason}`, { tool: tool.manifest.name })
+  return failed('CONFIRMATION_INVALID', `CONFIRMATION_TOKEN_${verdict.reason}`, { tool: tool.manifest.name }, waitMs)
 }
 
 /**
@@ -143,6 +154,8 @@ function tokenOutcome(tool: RegisteredTool, verdict: Extract<ConfirmationVerdict
  */
 export async function confirmGate(ctx: RuntimeContext, tool: RegisteredTool, call: ToolCall, stepIndex: number, argsDigest: string): Promise<ConfirmOutcome> {
   let token = call.confirmationToken
+  // 没有「等人」这一步的调用，等待时长恒为 0：调用方自己给了令牌，或压根没有 gate。
+  let waitMs = 0
   if (token === undefined) {
     if (ctx.confirmation === undefined) return requiredOutcome(tool)
 
@@ -152,6 +165,8 @@ export async function confirmGate(ctx: RuntimeContext, tool: RegisteredTool, cal
     const ttlMs = (tool.manifest.confirmation?.ttlSeconds ?? DEFAULT_CONFIRMATION_WAIT_MS / 1000) * 1000
     const deadline = clock() + ttlMs
     const signal = ctx.signal ?? new AbortController().signal
+    // 等过多久要如实记下来：`elapsedMs` 含等待，但读的人需要知道其中多少时间在等人。
+    const waitStarted = clock()
     let reply: ConfirmationReply
     try {
       reply = await awaitConfirmation(
@@ -172,17 +187,20 @@ export async function confirmGate(ctx: RuntimeContext, tool: RegisteredTool, cal
         clock
       )
     } catch {
-      return waitOutcome(tool, { kind: 'gate-failed' })
+      // gate 自己坏了也要照实记「等过」：否则 `elapsedMs` 里那几分钟无从解释。
+      waitMs = Math.max(0, clock() - waitStarted)
+      return waitOutcome(tool, { kind: 'gate-failed' }, waitMs)
     }
+    waitMs = Math.max(0, clock() - waitStarted)
 
-    if (reply.kind !== 'token') return waitOutcome(tool, reply)
+    if (reply.kind !== 'token') return waitOutcome(tool, reply, waitMs)
     token = reply.token
   }
 
   // 缺密钥不是「跳过验签」：调用方明明给了令牌却无法验证，只能按失败处理。
   // 空串与纯空白同样算未配置：空密钥等于公开密钥，任何人都能铸牌（decision 44）。
   const secret = normalizeConfirmationSecret(ctx.confirmationSecret)
-  if (secret === undefined) return secretOutcome(tool)
+  if (secret === undefined) return secretOutcome(tool, waitMs)
 
   const verdict = verifyConfirmation(
     token,
@@ -196,7 +214,7 @@ export async function confirmGate(ctx: RuntimeContext, tool: RegisteredTool, cal
     secret,
     Math.floor((ctx.now?.() ?? Date.now()) / 60_000)
   )
-  if (!verdict.ok) return tokenOutcome(tool, verdict)
+  if (!verdict.ok) return tokenOutcome(tool, verdict, waitMs)
 
-  return { ok: true }
+  return { ok: true, waitMs }
 }

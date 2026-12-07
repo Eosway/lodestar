@@ -53,7 +53,16 @@ export interface ToolEndPayload {
   toolCallId?: string
   toolName: string
   ok: boolean
+  /** 这次调用从开始到结束的墙钟耗时。**含**确认等待；等待时长单独见 `waitMs`。 */
   elapsedMs?: number
+  /**
+   * 确认等待时长：从发起确认到人给出答复（或被取消/超时）的那一段。
+   *
+   * 没有确认的调用恒为 `0`；有确认但等待被取消/超时，也照实记等过多久。
+   * 与 `elapsedMs` 分开是因为两者回答不同的问题：`elapsedMs` 是「这次调用花了多久」，
+   * `waitMs` 是「其中有多少时间在等人」——把后者从前者里减掉才是上游真实的响应时间。
+   */
+  waitMs?: number
   /** 仅失败时出现：失败码，省掉回查审计表那一步。 */
   code?: ErrorCode
   /** 仅失败时出现：短原因，与审计记录里的 `reason` 同源。 */

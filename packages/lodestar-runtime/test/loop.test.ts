@@ -4,7 +4,18 @@ import { describe, expect, it } from 'vitest'
 
 import type { Binding, ToolManifest } from '@eosway/lodestar-capset'
 
-import { MemoryAuditSink, ToolRegistry, createAgent, runTool, toAgentTool, type RuntimeContext, type Transport, type TransportRequest } from '../src/index.js'
+import {
+  EventTranslator,
+  MemoryAuditSink,
+  ToolRegistry,
+  createAgent,
+  runTool,
+  toAgentTool,
+  type ConfirmationReply,
+  type RuntimeContext,
+  type Transport,
+  type TransportRequest,
+} from '../src/index.js'
 
 const queryManifest = {
   name: 'alarm.query',
@@ -106,7 +117,10 @@ describe('toAgentTool', () => {
     const ctx = buildContext(['alarm:read', 'alarm:close'])
     const closeTool = ctx.registry.get('alarm.close')!
 
-    await expect(toAgentTool(closeTool, ctx).execute('call-close', {})).rejects.toThrow('CONFIRMATION_REQUIRED')
+    // 失败是「工具跑完了」，走返回值而不是抛错：抛错会让 pi 用 createErrorToolResult 只留文本、丢掉 details。
+    const result = await toAgentTool(closeTool, ctx).execute('call-close', {})
+    expect(result.isError).toBe(true)
+    expect((result.content[0] as { text: string }).text).toContain('CONFIRMATION_REQUIRED')
   })
 
   it('carries the offending field back to the model when input validation fails', async () => {
@@ -120,15 +134,65 @@ describe('toAgentTool', () => {
       }),
     }
 
-    await expect(toAgentTool(ctx.registry.values()[0], ctx).execute('call-guard', {})).rejects.toThrow('/pageSize must be <= 20')
+    const result = await toAgentTool(ctx.registry.values()[0], ctx).execute('call-guard', {})
+    expect(result.isError).toBe(true)
+    expect((result.content[0] as { text: string }).text).toContain('/pageSize must be <= 20')
   })
 
-  it('throws when governance denies it and lets pi handle it as a tool error', async () => {
+  it('marks a denied call as a tool error and lets pi handle it', async () => {
     const ctx = buildContext(['alarm:read'])
     const closeTool = ctx.registry.get('alarm.close')
     const tool = toAgentTool(closeTool!, ctx)
 
-    await expect(tool.execute('call-2', {})).rejects.toThrow('PERMISSION_DENIED')
+    const result = await tool.execute('call-2', {})
+    expect(result.isError).toBe(true)
+    expect((result.content[0] as { text: string }).text).toContain('PERMISSION_DENIED')
+  })
+
+  describe('failure results keep the confirmation wait', () => {
+    /** 可控时钟：gate 答复时把钟往前推 `advanceMs`，这样 `waitMs` 是可断言的确定值。 */
+    function gatedContext(reply: ConfirmationReply, advanceMs = 30): RuntimeContext {
+      let clock = 1_000_000
+      return {
+        ...buildContext(['alarm:read', 'alarm:close']),
+        now: () => clock,
+        confirmationSecret: 'loop-test-secret',
+        confirmation: {
+          async request() {
+            clock += advanceMs
+            return reply
+          },
+        },
+      }
+    }
+
+    const cases: ReadonlyArray<readonly [string, ConfirmationReply, string]> = [
+      ['rejected', { kind: 'rejected' }, 'CONFIRMATION_REJECTED'],
+      ['cancelled', { kind: 'cancelled' }, 'CONFIRMATION_CANCELLED'],
+      ['expired', { kind: 'expired' }, 'CONFIRMATION_EXPIRED'],
+    ]
+
+    it.each(cases)('%s keeps waitMs on the failure result, so tool.end can report the wait', async (_label, reply, code) => {
+      const ctx = gatedContext(reply)
+      const result = await toAgentTool(ctx.registry.get('alarm.close')!, ctx).execute('call-wait', {})
+
+      expect(result.isError).toBe(true)
+      expect((result.content[0] as { text: string }).text).toContain(code)
+      // 这条是缺陷的靶心：抛错时 `details` 被 pi 换掉，`waitMs` 只能报 0。
+      expect(result.details).toMatchObject({ waitMs: 30 })
+
+      // 再看事件层：pi 把返回的 result 原样放进 `tool_execution_end`，翻译层必须把它读出来。
+      const translator = new EventTranslator({ runId: 'run-1', now: () => new Date('2026-12-07T04:00:00.000Z') })
+      const [end] = translator.translate({
+        type: 'tool_execution_end',
+        toolCallId: 'call-wait',
+        toolName: 'alarm.close',
+        isError: result.isError === true,
+        durationMs: 120,
+        result,
+      } as never)
+      expect(end?.payload).toMatchObject({ ok: false, waitMs: 30 })
+    })
   })
 })
 

@@ -33,10 +33,25 @@ function firstText(result: unknown): string | undefined {
 }
 
 /**
+ * 从工具结果里取出确认等待时长。
+ *
+ * 适配器把 `runTool` 的结果放进工具结果的 `details`（`{ auditId, elapsedMs, waitMs, truncated }`），
+ * pi 原样带回 `tool_execution_end.result`。取不到、不是有限数、是负数都按 0 处理——事件里
+ * 宁可少一个数字，也不要出现 `waitMs: undefined` 或 `NaN` 这种读方还得再判一次的东西。
+ */
+function waitMsOf(result: unknown): number {
+  const details = (result as { details?: unknown } | null | undefined)?.details
+  if (typeof details !== 'object' || details === null) return 0
+  const value = (details as { waitMs?: unknown }).waitMs
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0
+}
+
+/**
  * 从工具错误里取出「错误码 + 短原因」。
  *
- * 适配器把 `!ok` 的工具结果抛成 `Error` 交给 pi，pi 的 `tool_execution_end` 只带回
- * 拼好的 `CODE: reason — details` 文本，可判别信息只剩这一段。所以这里按
+ * 适配器把 `!ok` 的工具结果包成 `isError: true` 的返回值（不再抛 `Error`），其中
+ * `details` 只有 `waitMs`；`code` 与 `reason` 只出现在拼好的
+ * `CODE: reason — details` 文本里，可判别信息只剩这一段。所以这里按
  * `ERROR_CODES` 校验首个 `: ` 之前的内容：只有真正登记过的码才算数，模型正文里
  * 出现冒号不会被误判成错误码。
  *
@@ -146,6 +161,8 @@ export class EventTranslator {
             toolName: event.toolName,
             ok,
             elapsedMs: event.durationMs,
+            // 确认等待时长由适配器放在工具结果的 details 里带出来；没跑过闸门就是 0。
+            waitMs: waitMsOf(event.result),
             ...(failure === undefined ? {} : failure),
           }),
         ]

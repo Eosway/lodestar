@@ -30,6 +30,15 @@ describe('package export surface', () => {
     expect(typeof MemoryRunStore).toBe('function')
   })
 
+  /**
+   * 终态判定是纯函数，住在 `run/terminal.ts`；它靠 `run/index.ts` 的 re-export 才到达包根。
+   * 删掉那两行 re-export 时全仓测试曾经全绿（只有 typecheck 会红），所以这里逐个钉值。
+   */
+  it('keeps the terminal decision helpers the runner imports from the root', () => {
+    expect(typeof root.resolveRunStatus).toBe('function')
+    expect(typeof root.resolveTerminalOutcome).toBe('function')
+  })
+
   it('keeps the capability types reachable from the root', () => {
     expect(describeSurface({})).toBe('')
   })

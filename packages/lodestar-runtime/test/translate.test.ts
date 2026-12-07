@@ -94,6 +94,27 @@ describe('EventTranslator', () => {
     expect(translator.translate(toolEndFail)[0].payload).toMatchObject({ ok: false, elapsedMs: 30 })
   })
 
+  it('tool.end carries the time spent waiting for a confirmation, so elapsedMs keeps one meaning', () => {
+    const translator = new EventTranslator({ runId: 'run-1', now: fixedNow })
+
+    // 无确认的工具调用：等待时长恒 0，`elapsedMs` 照旧是整段耗时。
+    expect(translator.translate(toolEndOk)[0].payload).toMatchObject({ ok: true, elapsedMs: 12, waitMs: 0 })
+
+    const waited = translator.translate(
+      asEvent({
+        type: 'tool_execution_end',
+        toolCallId: 'call-1',
+        toolName: 'alarm.close',
+        isError: false,
+        durationMs: 1200,
+        details: { auditId: 'audit-1', elapsedMs: 1200, waitMs: 900, truncated: false },
+        result: { details: { auditId: 'audit-1', elapsedMs: 1200, waitMs: 900, truncated: false } },
+      })
+    )[0]
+    // `elapsedMs` 仍含等待（1200ms 里 900ms 在等人），`waitMs` 单独说明这 900ms。
+    expect(waited.payload).toMatchObject({ ok: true, elapsedMs: 1200, waitMs: 900 })
+  })
+
   it('a failed tool.end adds code and reason, a successful one omits them', () => {
     const translator = new EventTranslator({ runId: 'run-1', now: fixedNow })
     const failed = translator.translate(

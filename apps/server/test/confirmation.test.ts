@@ -722,6 +722,10 @@ describe('in-session confirmation: cancellation and dangling promises', () => {
     // 这一行是缺陷的靶心：把取消写成 `cancel` 会让这条记录从此回答「已经有人裁决过」，
     // 而事实是没人处理它——它只是随 run 一起结束了。
     const saved = await harness.store.pendingConfirmationById(payload.confirmationId)
+    // 必须先证明「记录还在」：`pendingConfirmationById` 会过滤已裁决行，缺陷存在时它返回
+    // `undefined`，下面三条 `saved?.x` 全部恒真，用例等于没测。
+    expect(saved).toBeDefined()
+    expect(saved?.id).toBe(payload.confirmationId)
     expect(saved?.decision).toBeUndefined()
     expect(saved?.comment).toBeUndefined()
     expect(saved?.decidedAt).toBeUndefined()

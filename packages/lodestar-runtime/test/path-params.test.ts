@@ -95,6 +95,8 @@ describe('runTool path placeholders', () => {
       reason: 'PATH_PARAM_MISSING',
       details: { missing: 'deviceId' },
       elapsedMs: 0,
+      // 没有确认就没有等待：这条失败在出站前发生，`waitMs` 必须是 0 而不是省略。
+      waitMs: 0,
     })
     expect(calls).toHaveLength(0)
 
