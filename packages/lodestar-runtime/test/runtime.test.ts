@@ -611,6 +611,38 @@ describe('runTool', () => {
     expect(verifyRow?.capset).toBe('capset-water')
     expect(verifyRow?.capsetVersion).toBe('1.2.0')
   })
+
+  it('a verify request that never lands records the transport failure, not the caller failure', async () => {
+    const audit = new MemoryAuditSink()
+    closedStatus = 'open'
+    const registry = new ToolRegistry()
+      .register({ manifest: queryManifest, binding: queryBinding })
+      .register({ manifest: closeManifest, binding: closeBinding })
+    const failing: Transport = {
+      async request(request) {
+        // 主调用出站成功、核验请求在传输层抛错：这条审计行必须说「核验没能出站」，
+        // 而不是把主调用说成参数错或成功。
+        if (request.path === '/api/alert/data/list') throw new Error('socket hang up')
+        return { status: 200, data: { code: 0, data: { ids: ['A001', 'A002'] } } }
+      },
+    }
+    const ctx: RuntimeContext = { ...buildContext(audit), registry, transport: failing }
+
+    const args = { items: [{ alarmId: 'A001' }], handleResult: 'fixed' }
+    const result = await runTool(ctx, { tool: 'alarm.close', args, confirmationToken: signedToken(args), idempotencyKey: 'idem-3' })
+
+    // 写已经发生：主调用不能因为「核验没出站」被判失败。
+    expect(result.ok).toBe(false)
+    if (!result.ok) expect(result.code).toBe('UPSTREAM_UNAVAILABLE')
+
+    const verifyRow = audit.all().find((row) => row.tool === 'alarm.query')
+    expect(verifyRow).toBeDefined()
+    expect(verifyRow?.ok).toBe(false)
+    expect(verifyRow?.reason).toBe('VERIFY_TRANSPORT_ERROR')
+    expect(verifyRow?.code).toBe('UPSTREAM_UNAVAILABLE')
+    expect(verifyRow?.details).toEqual({ message: 'socket hang up' })
+    expect(verifyRow?.httpStatus).toBeUndefined()
+  })
 })
 
 describe('mapValue', () => {

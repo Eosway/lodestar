@@ -1,3 +1,6 @@
+import { existsSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
+
 import type { RunEndStatus } from '@eosway/lodestar-spec'
 import { describe, expect, it } from 'vitest'
 
@@ -49,6 +52,18 @@ function describeSurface(input: {
 /** 两个类型是否互为同一组取值；任一侧多一个或少一个都是 `false`。 */
 type SameValues<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false
 
+/**
+ * 包根目录：vitest 在 happy-dom 下把 `import.meta.url` 换成 http 地址，读不到源码，
+ * 所以从 `process.cwd()` 起找（`pnpm -C packages/lodestar-vue test` 时 cwd 就是包根，
+ * 从仓库根跑 `pnpm -r test` 时是仓库根）。
+ */
+function packageRoot(): string {
+  const candidates = [process.cwd(), join(process.cwd(), 'packages/lodestar-vue')]
+  const hit = candidates.find((dir) => existsSync(join(dir, 'src/types.ts')))
+  if (hit === undefined) throw new Error(`找不到 lodestar-vue 的 src 目录：cwd=${process.cwd()}`)
+  return hit
+}
+
 describe('package export surface', () => {
   it('keeps exactly the runtime values the package root promises', () => {
     expect(Object.keys(vue).sort()).toEqual([
@@ -91,5 +106,13 @@ describe('package export surface', () => {
     // 类型侧：两个方向都可赋值才算同一组取值（抄成四字面量时，spec 加第五个就会变 false）。
     const same: SameValues<LodestarTerminalStatus, RunEndStatus> = true
     expect(same).toBe(true)
+  })
+
+  it('keeps the list itself honest by counting the declarations it claims to cover', () => {
+    // 上面那份名单是可以被「顺手改绿」的：删一个名字再删一条断言里的项，测试照样过。
+    // 这条从 types.ts 里数声明，名单少一个就红——名单与被它守卫的东西必须来自两处。
+    const source = readFileSync(join(packageRoot(), 'src/types.ts'), 'utf8')
+    const declared = source.match(/^export (?:type|interface) /gm) ?? []
+    expect(declared).toHaveLength(13)
   })
 })
