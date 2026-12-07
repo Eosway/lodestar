@@ -18,6 +18,7 @@ export type {
   LodestarTerminalUnverifiedReason,
   LodestarToolState,
   LodestarUiError,
+  StartRunOptions,
   UseLodestarTaskRun,
   UseLodestarTaskRunOptions,
 } from './types.js'

@@ -42,7 +42,7 @@ describe('useLodestarTaskRun', () => {
       envelope(2, 'message.delta', { text: '好' }),
       envelope(3, 'tool.start', { toolCallId: 'call-1', toolName: 'alarm.query', kind: 'business.query' }),
       envelope(4, 'tool.end', { toolCallId: 'call-1', toolName: 'alarm.query', ok: true, elapsedMs: 12 }),
-      envelope(5, 'ui.navigate', { route: 'alarm-detail', params: { id: 'A1' } }),
+      envelope(5, 'ui.navigate', { toolCallId: 'call-1', route: 'alarm-detail', query: { id: 'A1' } }),
       envelope(6, 'run.end', { status: 'completed' }),
     ]
     const client = {
@@ -61,7 +61,42 @@ describe('useLodestarTaskRun', () => {
     expect(run.status.value).toBe('completed')
     expect(run.messages.value.map((message) => message.text)).toEqual(['查报警', '你好'])
     expect(run.tools.value).toMatchObject([{ name: 'alarm.query', status: 'ok', elapsedMs: 12 }])
-    expect(onNavigate).toHaveBeenCalledWith({ route: 'alarm-detail', params: { id: 'A1' } })
+    expect(onNavigate).toHaveBeenCalledWith({ toolCallId: 'call-1', route: 'alarm-detail', query: { id: 'A1' } })
+    scope.stop()
+  })
+
+  it('keeps reading the stream after onNavigate throws: the run still settles', async () => {
+    // 回调抛错发生在 `onEvent` 的解析循环里。不吞掉它，这一轮剩余事件（tool.end、run.end）
+    // 会一起丢掉，用户看到的是失败，而服务端按计划跑完了。
+    const events = [
+      envelope(1, 'tool.start', { toolCallId: 'call-1', toolName: 'nav.openDetail', kind: 'ui.navigate' }),
+      envelope(2, 'ui.navigate', { toolCallId: 'call-1', route: 'alarm-detail' }),
+      envelope(3, 'tool.end', { toolCallId: 'call-1', toolName: 'nav.openDetail', ok: true, elapsedMs: 1 }),
+      envelope(4, 'run.end', { status: 'completed', answer: '已打开' }),
+    ]
+    const client = {
+      createRun: vi.fn(async () => ({ runId: 'run-1' })),
+      getRun: vi.fn(async () => runDetail('Completed')),
+      subscribeEvents: vi.fn(async (_runId: string, options: { onEvent: (event: SseEnvelope) => void }) => {
+        for (const event of events) options.onEvent(event)
+      }),
+    } as unknown as LodestarClient
+
+    const onNavigate = vi.fn(() => {
+      throw new Error('router 还没挂上')
+    })
+    const scope = effectScope()
+    const run = scope.run(() => useLodestarTaskRun(client, { onNavigate }))!
+    await run.start('打开报警')
+    await flushPromises()
+
+    expect(onNavigate).toHaveBeenCalledTimes(1)
+    // 后续事件照常处理：工具卡落到 ok，消息流收口，终态权威落定，且不报错。
+    expect(run.tools.value).toMatchObject([{ name: 'nav.openDetail', status: 'ok' }])
+    expect(run.messages.value.at(-1)).toMatchObject({ role: 'assistant', text: '已打开' })
+    expect(run.status.value).toBe('completed')
+    expect(run.terminal.value).toMatchObject({ authoritative: true, status: 'completed' })
+    expect(run.error.value).toBeUndefined()
     scope.stop()
   })
 })
@@ -1944,6 +1979,68 @@ describe('tool card projection', () => {
     // 这两个字段就是面板此前要在 onEvent 里自己抄的那份影子状态的替代品。
     expect(card?.code).toBe('UPSTREAM_TIMEOUT')
     expect(card?.waitMs).toBe(3000)
+    scope.stop()
+  })
+})
+
+describe('declared pages ride along with the submission', () => {
+  type Submission = [text: string, options: Record<string, unknown> | undefined]
+
+  /** 记下每次提交（文本 + 选项）：`vi.fn` 的 calls 元组在无参签名下推不出第二项。 */
+  function clientRecording(): { client: LodestarClient; calls: Submission[] } {
+    const calls: Submission[] = []
+    const client = {
+      createRun: vi.fn(async (text: string, options?: Record<string, unknown>) => {
+        calls.push([text, options])
+        return { runId: 'run-1' }
+      }),
+      getRun: vi.fn(async () => runDetail('Completed')),
+      subscribeEvents: vi.fn(async () => {}),
+      findRunByIdempotencyKey: vi.fn(async () => undefined),
+    } as unknown as LodestarClient
+    return { client, calls }
+  }
+
+  it('sends the pages given at the call site with the request body', async () => {
+    const { client, calls } = clientRecording()
+    const scope = effectScope()
+    const run = scope.run(() => useLodestarTaskRun(client))!
+
+    await run.start('打开报警', { routes: [{ path: '/alarm/allAlarm', title: '报警查询' }] })
+    await flushPromises()
+
+    expect(calls[0]?.[1]).toMatchObject({ routes: [{ path: '/alarm/allAlarm', title: '报警查询' }] })
+    scope.stop()
+  })
+
+  it('leaves the routes key off the request when the call site declares none', async () => {
+    const { client, calls } = clientRecording()
+    const scope = effectScope()
+    const run = scope.run(() => useLodestarTaskRun(client))!
+
+    await run.start('你好')
+    await flushPromises()
+
+    expect(calls[0]?.[1]).not.toHaveProperty('routes')
+    scope.stop()
+  })
+
+  it('takes the pages from each call, so a menu that loads later still rides along', async () => {
+    const { client, calls } = clientRecording()
+    const loaded: Array<{ path: string }> = []
+    const scope = effectScope()
+    const run = scope.run(() => useLodestarTaskRun(client))!
+
+    // 第一轮：菜单还没加载完，调用点没给清单。
+    await run.start('你好')
+    await flushPromises()
+    // 第二轮：菜单到了，调用点给出清单。
+    loaded.push({ path: '/alarm/allAlarm' })
+    await run.start('再问一次', { routes: loaded })
+    await flushPromises()
+
+    expect(calls[0]?.[1]).not.toHaveProperty('routes')
+    expect(calls[1]?.[1]).toMatchObject({ routes: [{ path: '/alarm/allAlarm' }] })
     scope.stop()
   })
 })

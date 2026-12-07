@@ -1,5 +1,5 @@
 import type { Actor } from '@eosway/lodestar-core'
-import type { ErrorCode, Granularity, RiskLevel, TaskStatus } from '@eosway/lodestar-spec'
+import type { ErrorCode, Granularity, RiskLevel, TaskStatus, UiNavigatePayload } from '@eosway/lodestar-spec'
 
 import type { AuditSink } from '../audit.js'
 import type { ToolRegistry } from '../registry.js'
@@ -48,6 +48,21 @@ export interface RuntimeContext {
    * 提供后该情形改为把请求交给 gate，等它带回令牌或人的结论。
    */
   readonly confirmation?: ConfirmationGate
+  /**
+   * 前端平面的出口：`ui.navigate` 这类工具不访问后端，它的产出是一条要由界面执行的指令。
+   *
+   * 由调用方（`agent-runner`）接到事件流上。缺省时 `ui.navigate` 调用以
+   * `INTERNAL/NAVIGATE_SINK_MISSING` 失败——「审计说成功、界面没动」比一次明确的失败更糟。
+   */
+  readonly navigate?: (payload: UiNavigatePayload) => void
+  /**
+   * 本次运行允许跳转的页面白名单（只放 path）。
+   *
+   * 缺省表示「没声明」——`ui.navigate` 照旧只校验 route 非空，行为与今天一致；
+   * 声明后路由不在表里即 `INVALID_ARGUMENT/NAVIGATE_ROUTE_UNKNOWN`。
+   * prompt 里的页面清单是建议，这里才是约束：只把白名单写进 prompt 等于没有白名单。
+   */
+  readonly routes?: readonly string[]
 }
 
 /** 交给上层去请人确认的那一份材料（decision 36：确认发生在会话内）。 */
@@ -106,6 +121,13 @@ export const DEFAULT_CONFIRMATION_WAIT_MS = 120_000
 export interface ToolCall {
   readonly tool: string
   readonly args: Record<string, unknown>
+  /**
+   * 产生这次调用的工具调用 id（pi 的 `toolCallId`，同一 run 内唯一）。
+   *
+   * 缺省是给直接调 `runTool` 的嵌入方留的：他们没有 pi 的调用 id，也还没有工具卡可挂。
+   * `ui.navigate` 的载荷要求它必填，`runTool` 在缺省时用步号合成一个同 run 内唯一的值。
+   */
+  readonly toolCallId?: string
   /** 已获得的确认凭据；R2 起写工具必须提供。 */
   readonly confirmationToken?: string
   /** 调用级幂等键；写工具必须提供并会透传给下游。 */

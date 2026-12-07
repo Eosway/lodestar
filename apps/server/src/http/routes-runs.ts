@@ -5,7 +5,7 @@ import { TASK_STATUSES, type TaskStatus } from '@eosway/lodestar-spec'
 
 import { ownsRun, requireIdentity, requireOwnedRun } from './guard.js'
 import type { HttpOptions } from './contracts.js'
-import { MAX_CONFIRMATION_COMMENT, readIdempotencyKey } from './parse.js'
+import { MAX_CONFIRMATION_COMMENT, readIdempotencyKey, readRoutes } from './parse.js'
 
 const maxInputLength = 2000
 
@@ -14,7 +14,7 @@ export function registerRunRoutes(app: FastifyInstance, options: HttpOptions): v
     const identity = requireIdentity(options.identity, request.raw, reply)
     if (!identity) return
 
-    const body = request.body as { input?: unknown } | undefined
+    const body = request.body as { input?: unknown; routes?: unknown } | undefined
     const input = body?.input
     if (typeof input !== 'string' || input.trim().length === 0) {
       return reply.code(400).send({ error: 'invalid_input', message: 'body.input 必须是非空字符串' })
@@ -22,6 +22,9 @@ export function registerRunRoutes(app: FastifyInstance, options: HttpOptions): v
     if (input.length > maxInputLength) {
       return reply.code(413).send({ error: 'input_too_large', message: `body.input 不能超过 ${maxInputLength} 个字符` })
     }
+
+    const routes = readRoutes(body?.routes)
+    if (!routes.ok) return reply.code(routes.status).send({ error: routes.error, message: routes.message })
 
     const idempotencyKey = readIdempotencyKey(request.headers['idempotency-key'])
     if (idempotencyKey === null) {
@@ -36,7 +39,7 @@ export function registerRunRoutes(app: FastifyInstance, options: HttpOptions): v
 
     const runId = randomUUID()
     try {
-      await options.hub.start(runId, input, { id: actor.id, name: actor.name }, options.createTask(runId, identity), {
+      await options.hub.start(runId, input, { id: actor.id, name: actor.name }, options.createTask(runId, identity, { routes: routes.routes }), {
         timeoutMs: options.runTimeoutMs,
         idempotencyKey,
       })

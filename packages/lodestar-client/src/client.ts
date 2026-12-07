@@ -117,7 +117,9 @@ export class LodestarClient {
   async createRun(input: string, options: CreateRunOptions = {}): Promise<CreateRunResponse> {
     const headers: Record<string, string> = {}
     if (options.idempotencyKey) headers['idempotency-key'] = options.idempotencyKey
-    return this.#request<CreateRunResponse>('/runs', { method: 'POST', body: JSON.stringify({ input }), headers }, options)
+    // 不传就不带这个键：老服务端不认识它，塞一个 `undefined` 会让 body 里出现 `"routes": null` 之外的怪形状。
+    const body = options.routes === undefined ? { input } : { input, routes: options.routes }
+    return this.#request<CreateRunResponse>('/runs', { method: 'POST', body: JSON.stringify(body), headers }, options)
   }
 
   /** 请求服务端取消运行；已结束时静默返回。 */

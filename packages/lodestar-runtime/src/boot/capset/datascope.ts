@@ -92,23 +92,33 @@ function bindingEndpoints(bindings: Readonly<Record<string, unknown>>): readonly
   return [...seen.values()]
 }
 
-function uncoveredOf(manifest: AssetManifest, member: string | undefined, bindings: Readonly<Record<string, unknown>>): readonly UncoveredBinding[] {
+function uncoveredOf(
+  manifest: AssetManifest,
+  member: string | undefined,
+  bindings: Readonly<Record<string, unknown>>,
+  frontendTools: ReadonlySet<string> = new Set()
+): readonly UncoveredBinding[] {
   const sources = Object.entries(manifest.sources ?? {})
   const declared = new Set(sources.map(([, source]) => scopeKey(source.method, source.path)))
 
-  return bindingEndpoints(bindings)
-    .filter((binding) => !declared.has(scopeKey(binding.method, binding.path)))
-    .map((binding) => {
-      // 同方法下若只有占位名不同，报错方向应当是「改模板」而不是「去建 source」。
-      const mismatch = sources.find(([, source]) => source.method === binding.method && compareTemplate(source.path, binding.path) === 'placeholder')
-      return {
-        tools: binding.tools,
-        method: binding.method,
-        path: binding.path,
-        ...(mismatch === undefined ? {} : { mismatch: { source: mismatch[0], path: mismatch[1].path } }),
-        ...(member === undefined ? {} : { member }),
-      }
-    })
+  return (
+    bindingEndpoints(bindings)
+      // 前端平面没有出站请求：`request.path` 只是个占位，用来让装载器把工具与 binding 对上。
+      // 把它算进去，`require` 策略下每个 `ui.navigate` 都会要求一份根本不存在的 source。
+      .filter((binding) => !binding.tools.every((tool) => frontendTools.has(tool)))
+      .filter((binding) => !declared.has(scopeKey(binding.method, binding.path)))
+      .map((binding) => {
+        // 同方法下若只有占位名不同，报错方向应当是「改模板」而不是「去建 source」。
+        const mismatch = sources.find(([, source]) => source.method === binding.method && compareTemplate(source.path, binding.path) === 'placeholder')
+        return {
+          tools: binding.tools,
+          method: binding.method,
+          path: binding.path,
+          ...(mismatch === undefined ? {} : { mismatch: { source: mismatch[0], path: mismatch[1].path } }),
+          ...(member === undefined ? {} : { member }),
+        }
+      })
+  )
 }
 
 function reportOf(endpoints: readonly DataScopeEndpoint[], unsourced: readonly UncoveredBinding[] = []): DataScopeReport {
@@ -125,9 +135,14 @@ function reportOf(endpoints: readonly DataScopeEndpoint[], unsourced: readonly U
  *
  * `member` 用于在装配层面区分同名单；`bindings` 传原始 binding 记录（文件 → 内容）。
  */
-export function dataScopeReport(manifest: AssetManifest, member?: string, bindings: Readonly<Record<string, unknown>> = {}): DataScopeReport {
+export function dataScopeReport(
+  manifest: AssetManifest,
+  member?: string,
+  bindings: Readonly<Record<string, unknown>> = {},
+  frontendTools: ReadonlySet<string> = new Set()
+): DataScopeReport {
   const endpoints = Object.entries(manifest.sources ?? {}).map(([name, source]) => endpointOf(name, source, member))
-  return reportOf(endpoints, uncoveredOf(manifest, member, bindings))
+  return reportOf(endpoints, uncoveredOf(manifest, member, bindings, frontendTools))
 }
 
 /** 装配层的合并盘点：成员报告拼成一份，并补上成员目录。 */

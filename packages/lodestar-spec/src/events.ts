@@ -117,10 +117,23 @@ export interface ConfirmationExpiredPayload {
   tool: string
 }
 
-/** 页面跳转指令；由前端执行，运行时只下发。 */
+/**
+ * 页面跳转指令；由前端执行，运行时只下发。
+ *
+ * 键名是 `query` 不是 `params`：我们只支持 query string（`?id=A1`），而 Vue Router 的 `params`
+ * 专指路径段参数（`/alarm/:id`）。用错名字会让面板写出「route 写对了、参数永远为空」的代码。
+ */
 export interface UiNavigatePayload {
+  /**
+   * 产生这条指令的那次工具调用。面板按它把跳转挂到对应的工具卡上（卡以 `toolCallId` 索引），
+   * 也是「同一轮跳同一页两次」能被区分开的唯一依据。
+   *
+   * 它与同轮 `tool.start` / `tool.end` 的 `toolCallId` 是同一个值——**不要**另造一个
+   * `navigationId`：两个 id 描述的是同一件事，多一个就多一处对不齐的机会。
+   */
+  toolCallId: string
   route: string
-  params?: Record<string, string | number>
+  query?: Record<string, string | number>
 }
 
 export interface ErrorPayload {

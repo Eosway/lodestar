@@ -1,5 +1,5 @@
 import type { ConfirmationOutcome, ConfirmationRequest, LodestarClient } from '@eosway/lodestar-client/contract'
-import type { RunEndStatus, TaskStatus, TerminalStatus, UiNavigatePayload } from '@eosway/lodestar-spec'
+import type { RunEndStatus, RouteHint, TaskStatus, TerminalStatus, UiNavigatePayload } from '@eosway/lodestar-spec'
 import type { Ref, ShallowRef } from 'vue'
 
 /**
@@ -128,6 +128,17 @@ export interface UseLodestarTaskRunOptions {
   readonly onDivergence?: (divergence: LodestarTerminalDivergence) => void
 }
 
+/**
+ * `start()` 的第二参：这一次提交随 `POST /runs` 带上去的正文数据。
+ *
+ * 它是**这一次 run 的请求体**，不是 composable 的配置，所以放在调用点：
+ * 菜单是异步加载的，配置在构造时给死，第一轮就发不出清单。
+ */
+export interface StartRunOptions {
+  /** 可跳转页面清单：服务端据此写进 system prompt，并在内核里当白名单拦。 */
+  readonly routes?: readonly RouteHint[]
+}
+
 export type UseLodestarTaskRun = (
   client: LodestarClient,
   options?: UseLodestarTaskRunOptions
@@ -159,7 +170,7 @@ export type UseLodestarTaskRun = (
    * `expiresAt` 缺失或解析失败时为 `null`。
    */
   readonly confirmationRemainingMs: ShallowRef<number | null>
-  readonly start: (input: string) => Promise<void>
+  readonly start: (input: string, options?: StartRunOptions) => Promise<void>
   readonly stop: () => void
   readonly reset: () => void
   /** 主动再校正一次终态；校正失败过或 UI 提供「刷新状态」时用。 */

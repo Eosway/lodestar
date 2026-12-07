@@ -17,6 +17,7 @@ import type {
   LodestarTerminalUnverifiedReason,
   LodestarToolState,
   LodestarUiError,
+  StartRunOptions,
   UseLodestarTaskRun,
   UseLodestarTaskRunOptions,
 } from '../src/index.js'
@@ -28,7 +29,7 @@ import type {
  * 往包根加一个 value 导出，119 条测试全绿，下游却从此多了兼容义务。
  *
  * 名单来自 `dist/index.d.ts`（10 个运行时键 = 2 个本包 + 8 个转出 client 契约面；
- * 本包自己的类型 13 个）。转出的那 8 个不在这里逐个列：它们是 client 契约面的镜像，
+ * 本包自己的类型 14 个）。转出的那 8 个不在这里逐个列：它们是 client 契约面的镜像，
  * 列一遍等于把 client 的每次增删复制到这里。
  */
 function describeSurface(input: {
@@ -43,6 +44,7 @@ function describeSurface(input: {
   lodestarterminalunverifiedreason?: LodestarTerminalUnverifiedReason
   lodestartoolstate?: LodestarToolState
   lodestarerror?: LodestarUiError
+  startrunoptions?: StartRunOptions
   uselodestartaskrun?: UseLodestarTaskRun
   uselodestartaskrunoptions?: UseLodestarTaskRunOptions
 }): string {
@@ -96,10 +98,11 @@ describe('package export surface', () => {
       'lodestarterminalunverifiedreason',
       'lodestartoolstate',
       'lodestarerror',
+      'startrunoptions',
       'uselodestartaskrun',
       'uselodestartaskrunoptions',
     ]
-    expect(known).toHaveLength(13)
+    expect(known).toHaveLength(14)
   })
 
   it('takes the terminal vocabulary from spec instead of restating it', () => {
@@ -114,6 +117,6 @@ describe('package export surface', () => {
     // 本包的类型声明只剩 `types.ts` 一处：配置形状随 `useLodestarClient` 一起搬去了 client 包。
     const source = readFileSync(join(packageRoot(), 'src/types.ts'), 'utf8')
     const declared = source.match(/^export (?:type|interface) /gm) ?? []
-    expect(declared).toHaveLength(13)
+    expect(declared).toHaveLength(14)
   })
 })

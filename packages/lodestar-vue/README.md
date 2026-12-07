@@ -36,7 +36,8 @@ const client = createLodestarClient({
 
 const { status, messages, tools, start } = useLodestarTaskRun(client, {
   onNavigate(payload) {
-    router.push({ name: payload.route, params: payload.params })
+    // payload 带 toolCallId（与同轮 tool.start 同一个值），需要按卡定位就用它。
+    router.push({ name: payload.route, query: payload.query })
   },
 })
 </script>
@@ -82,6 +83,8 @@ const run = useLodestarTaskRun(client, {
   },
 })
 
+// 可跳页面清单是**这一次提交的正文数据**，所以放在调用点（菜单异步加载时，加载完再给）：
+// await run.start('查报警', { routes: [{ path: '/alarm/allAlarm', title: '报警查询' }] })
 await run.start('查报警') // 只保证已开始跟踪
 await run.reconcile() // 需要确定终态时再 await 一次校正
 const terminal = run.terminal.value

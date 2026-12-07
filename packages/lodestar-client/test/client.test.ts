@@ -82,6 +82,28 @@ describe('LodestarClient', () => {
     expect(String(fetchMock.mock.calls[2][0])).toContain('/runs?status=Completed&limit=10')
   })
 
+  it('sends the declared pages with the submission', async () => {
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => json({ runId: 'run-1' }, 202))
+    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock as unknown as typeof fetch })
+
+    await client.createRun('打开报警', { routes: [{ path: '/alarm/allAlarm', title: '报警查询' }] })
+
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toEqual({
+      input: '打开报警',
+      routes: [{ path: '/alarm/allAlarm', title: '报警查询' }],
+    })
+  })
+
+  it('leaves the routes key out of the body when the caller declares none', async () => {
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => json({ runId: 'run-1' }, 202))
+    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock as unknown as typeof fetch })
+
+    await client.createRun('你好')
+
+    // 老服务端不认识 routes：不传就不该在 body 里出现这个键（哪怕值是 null）。
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toEqual({ input: '你好' })
+  })
+
   it('cancelRun always sends an empty JSON object, since a content-type without a body reads as illegal JSON server-side', async () => {
     const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => json({}, 202))
 

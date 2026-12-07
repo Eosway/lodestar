@@ -13,7 +13,7 @@ import type { FastifyInstance } from 'fastify'
 /** 装载产物的类型从装载函数本身取：装配与装卸载必须共用同一份定义，不从第二个入口再声明一次。 */
 export type LoadedCapset = Awaited<ReturnType<typeof loadCapsetFromDisk>>
 
-import { createAgentRunner, type AgentRunnerOptions } from '../agent-runner.js'
+import { createAgentRunner, type AgentRunOptions, type AgentRunnerOptions } from '../agent-runner.js'
 import { renderSummary } from '../run/confirm-gate.js'
 import type { CapabilitiesView } from '../capabilities.js'
 import type { WriteToolsMode } from '../env/index.js'
@@ -46,7 +46,7 @@ export interface Composed {
   readonly settings: ServerSettings
   readonly store: RunStore
   readonly hub: RunHub
-  readonly run: (runId: string, identity: RequestIdentity) => RunTask
+  readonly run: (runId: string, identity: RequestIdentity, runOptions?: AgentRunOptions) => RunTask
   /** runner 实际拿到的配置：断言「审计 sink / 注册表 / 确认会话」接线用的就是它。 */
   readonly runnerOptions: AgentRunnerOptions
   /** 已装配、未 listen 的服务。 */
@@ -201,7 +201,8 @@ export async function compose(input: ComposeInput): Promise<Composed> {
   const app = createHttpServer({
     hub,
     identity,
-    createTask: run,
+    // routes 不落库：它只在这一轮里活得下去，交给 runner 拼 prompt 与白名单。
+    createTask: (runId, identity, taskOptions) => run(runId, identity, taskOptions),
     logger,
     runTimeoutMs: settings.runTimeoutMs,
     // 运维要能看出「这些工具是被开关扣下的」，而不是只看到工具少了。

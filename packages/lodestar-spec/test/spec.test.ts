@@ -160,3 +160,15 @@ describe('error codes', () => {
     })
   })
 })
+
+describe('UiNavigatePayload', () => {
+  it('carries a query string, not route params: the field name is the only thing that keeps the panel honest', () => {
+    const payload: spec.UiNavigatePayload = { toolCallId: 'call-1', route: 'alarm-detail', query: { id: 'A1' } }
+    // Vue Router 的 `params` 专指路径段参数；我们只下发 query。改名回去会让这条编译失败。
+    // @ts-expect-error `params` 不是这个载荷的字段
+    const wrong: spec.UiNavigatePayload = { toolCallId: 'call-1', route: 'alarm-detail', params: { id: 'A1' } }
+
+    expect(payload.query).toEqual({ id: 'A1' })
+    expect(wrong).toBeDefined()
+  })
+})

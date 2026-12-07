@@ -1238,3 +1238,84 @@ describe('身份闸门的四种失败', () => {
     )
   })
 })
+
+describe('POST /runs 的 routes 声明', () => {
+  /** 提交一条 run，返回 createTask 收到的第三参（没被调用时是哨兵值）。 */
+  async function submit(body: unknown): Promise<{ status: number; error?: string; options?: { routes?: readonly unknown[] } }> {
+    const seen: Array<{ routes?: readonly unknown[] } | undefined> = []
+    const base = await startServerWithStore(new MemoryRunStore(), (_runId, _identity, options) => {
+      seen.push(options)
+      return async () => {}
+    })
+    const response = await fetch(`${base}/runs`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...alice },
+      body: JSON.stringify(body),
+    })
+    const payload = (await response.json()) as { error?: string }
+    return { status: response.status, error: payload.error, options: seen[0] }
+  }
+
+  it('hands the declared pages to the task it creates', async () => {
+    const result = await submit({ input: '打开报警查询', routes: [{ path: '/alarm/allAlarm', title: '报警查询', query: ['state'] }] })
+
+    expect(result.status).toBe(202)
+    expect(result.options).toEqual({ routes: [{ path: '/alarm/allAlarm', title: '报警查询', query: ['state'] }] })
+  })
+
+  it('keeps an empty list as an empty whitelist, not as no declaration', async () => {
+    const result = await submit({ input: '你好', routes: [] })
+
+    expect(result.status).toBe(202)
+    // 前端菜单异步加载完发现为空时正是这条路径：当成「没声明」就等于放开所有跳转。
+    expect(result.options).toEqual({ routes: [] })
+  })
+
+  it('refuses more pages than the contract allows', async () => {
+    const routes = Array.from({ length: 101 }, (_, index) => ({ path: `/page/${index}` }))
+    const result = await submit({ input: '你好', routes })
+
+    expect(result.status).toBe(413)
+    expect(result.error).toBe('routes_too_large')
+    expect(result.options).toBeUndefined()
+  })
+
+  it('refuses a page whose path is not absolute', async () => {
+    const result = await submit({ input: '你好', routes: [{ path: 'alarm/allAlarm' }] })
+
+    expect(result.status).toBe(400)
+    expect(result.error).toBe('invalid_routes')
+  })
+
+  it('refuses a routes value that is not a list', async () => {
+    const result = await submit({ input: '你好', routes: 'x' })
+
+    expect(result.status).toBe(400)
+    expect(result.error).toBe('invalid_routes')
+  })
+
+  it('refuses a path that carries whitespace, a separator or a bracket', async () => {
+    const seen: Array<{ status: number; error?: string }> = []
+    for (const path of ['/alarm/ all', '/alarm/\u0085x', '/alarm/\u2028x', '/alarm/x（y）']) {
+      const result = await submit({ input: '你好', routes: [{ path }] })
+      seen.push({ status: result.status, error: result.error })
+    }
+
+    // 循环体内只收集、断言放在循环外：一行失败不该把后面的行藏起来。
+    expect(seen).toEqual(Array.from({ length: 4 }, () => ({ status: 400, error: 'invalid_routes' })))
+  })
+
+  it('measures the serialized size in UTF-8 bytes, not in UTF-16 code units', async () => {
+    // 20 条 × 8 个 40 字的中文 query 键：UTF-16 长度约 6.9k（旧口径放行），UTF-8 约 19.5k（超 16 KiB）。
+    const routes = Array.from({ length: 20 }, (_, index) => ({
+      path: `/page/${index}`,
+      query: Array.from({ length: 8 }, () => '查'.repeat(40)),
+    }))
+    const codeUnits = JSON.stringify(routes).length
+    const result = await submit({ input: '你好', routes })
+
+    expect(codeUnits).toBeLessThan(16_384)
+    expect(result.status).toBe(413)
+    expect(result.error).toBe('routes_too_large')
+  })
+})

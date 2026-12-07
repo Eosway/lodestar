@@ -11,7 +11,7 @@ import {
 } from '@eosway/lodestar-spec'
 import { onScopeDispose } from 'vue'
 
-import type { LodestarTerminal, UseLodestarTaskRunOptions } from './types.js'
+import type { LodestarTerminal, StartRunOptions, UseLodestarTaskRunOptions } from './types.js'
 
 import { createConfirmationOps, createRunState, createTerminalCorrection, uiError } from './run/index.js'
 
@@ -213,7 +213,14 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
         return
       }
       case 'ui.navigate': {
-        options.onNavigate?.(event.payload as UiNavigatePayload)
+        // 回调跑在 `onEvent` 里，而 `onEvent` 在事件解析循环内：它一抛错，这一轮剩余事件
+        // 全丢（用户看到失败，服务端还在按计划执行）。跳转失败是消费方的事，不是流的事，
+        // 所以这里吞掉异常、不改状态、不写 `error`——同 `2843696` 对通知回调的处理。
+        try {
+          options.onNavigate?.(event.payload as UiNavigatePayload)
+        } catch {
+          // 有意静默：回调抛错不影响事件流的收口与终态校正。
+        }
         return
       }
       case 'error': {
@@ -249,7 +256,7 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
     }
   }
 
-  async function start(input: string): Promise<void> {
+  async function start(input: string, startOptions?: StartRunOptions): Promise<void> {
     const text = input.trim()
     if (text.length === 0) return
 
@@ -270,6 +277,9 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
     const idempotencyKey = replayKey ?? newIdempotencyKey()
     const startedAt = Date.now()
     const remainingBudget = (): number => CREATE_RUN_BUDGET_MS - (Date.now() - startedAt)
+    // 清单是这一次提交的正文数据：调用时给什么就发什么，第一发与重试共用同一份。
+    const routes = startOptions?.routes
+    const routeOption = routes === undefined ? {} : { routes }
     /**
      * 本代是否已经拿到自己的 runId。
      *
@@ -281,14 +291,14 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
     try {
       let created: Awaited<ReturnType<LodestarClient['createRun']>>
       try {
-        created = await client.createRun(text, { idempotencyKey, timeoutMs: remainingBudget(), signal })
+        created = await client.createRun(text, { idempotencyKey, timeoutMs: remainingBudget(), signal, ...routeOption })
       } catch (caught) {
         // 只在「没有任何 HTTP 响应」且这一轮还活着、预算还有剩时重试一次，键不变。
         // 一轮作废的唯一入口是 `abortActive()`，它必定 abort 这个 signal（generation 同步前进），
         // 所以这里只判 signal：判据只留一个，删掉它就必须有用例变红。
         const remaining = remainingBudget()
         if (!withoutResponse(caught) || signal.aborted || remaining < CREATE_RUN_RETRY_FLOOR_MS) throw caught
-        created = await client.createRun(text, { idempotencyKey, timeoutMs: remaining, signal })
+        created = await client.createRun(text, { idempotencyKey, timeoutMs: remaining, signal, ...routeOption })
       }
       if (myGeneration !== run.generation) {
         // 中止之后响应才到：run 已经在服务端落地，而这一轮没人再跟踪它。

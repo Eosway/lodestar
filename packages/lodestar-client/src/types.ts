@@ -1,4 +1,4 @@
-import type { ConfirmationRequiredPayload, ErrorCode, SseEnvelope, TaskStatus } from '@eosway/lodestar-spec'
+import type { ConfirmationRequiredPayload, ErrorCode, RouteHint, SseEnvelope, TaskStatus } from '@eosway/lodestar-spec'
 
 export interface RunSummary {
   readonly id: string
@@ -184,6 +184,11 @@ export interface RequestOptions {
 
 export interface CreateRunOptions extends RequestOptions {
   readonly idempotencyKey?: string
+  /**
+   * 客户端声明的可跳转页面：服务端拿它拼 system prompt，并在执行时当白名单。
+   * 不传就不随 body 发送——与今天的行为完全一致。
+   */
+  readonly routes?: readonly RouteHint[]
 }
 
 export interface LodestarClientOptions {

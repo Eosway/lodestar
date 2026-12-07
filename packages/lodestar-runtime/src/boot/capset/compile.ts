@@ -50,7 +50,15 @@ export function compileCapset(files: CapsetFiles, schemas: SchemaSet, options: C
   }
 
   const manifest = files.manifest as AssetManifest
-  const dataScopes = dataScopeReport(manifest, undefined, files.bindings)
+  // 前端平面的工具不出站，它们的 binding 路径只是占位；盘点时要先把这些工具名摘出去，
+  // 否则 `require` 策略会要求为每个 `ui.navigate` 声明一份不存在的 source。
+  const frontendTools = new Set(
+    Object.values(files.tools)
+      .filter((raw): raw is Record<string, unknown> => typeof raw === 'object' && raw !== null)
+      .filter((raw) => raw.executionPlane === 'frontend' && typeof raw.name === 'string')
+      .map((raw) => raw.name as string)
+  )
+  const dataScopes = dataScopeReport(manifest, undefined, files.bindings, frontendTools)
   assertDataScopePolicy(dataScopes, options.dataScopePolicy ?? 'off')
 
   const missing = new Set((manifest.capabilities.missing ?? []).map((entry) => entry.tool))

@@ -39,10 +39,13 @@ export function toAgentTool(tool: RegisteredTool, ctx: RuntimeContext): AgentToo
     label: tool.manifest.title,
     description: tool.manifest.description,
     parameters: tool.manifest.inputSchema,
-    execute: async (_toolCallId, params) => {
+    execute: async (toolCallId, params) => {
       const result = await runTool(ctx, {
         tool: tool.manifest.name,
         args: params as Record<string, unknown>,
+        // 带上 pi 的调用 id：`ui.navigate` 的载荷要用它把指令挂到工具卡上，
+        // 丢掉它就只能另造一个 id，前端两套键对不齐。
+        toolCallId,
         // 只给写类带键：读请求不需要标识，也不该凭空多一个出站头。
         ...(isWriteKind(tool.manifest.kind) ? { idempotencyKey: nextIdempotencyKey(ctx) } : {}),
       })
