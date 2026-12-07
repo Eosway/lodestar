@@ -24,7 +24,17 @@ import { verify } from './verify.js'
  */
 export async function runTool(ctx: RuntimeContext, call: ToolCall): Promise<ToolRunResult> {
   const clock = ctx.now ?? Date.now
-  const started = clock()
+  /**
+   * `elapsedMs` 的计时起点。
+   *
+   * 它不是「调用进门」的时刻：确认闸门之前那一段（等人按下按钮）单独记在 `waitMs` 里，
+   * 一旦闸门放行就把它推到那一刻，`elapsedMs` 只覆盖**出站 + 核验**——否则一条等了 5 分钟的
+   * 调用会在审计里显示成「工具执行了 5 分钟」，而真正花时间的是人。
+   *
+   * 闸门之前就失败的调用（步数上限、工具不存在、授权、组合、入参校验、确认被拒）用它算出的
+   * 值接近 0：那几段都是本地判断，没有等待也没有出站。
+   */
+  let started = clock()
   const stepIndex = ctx.steps?.next() ?? 0
   const fail = (
     tool: RegisteredTool | undefined,
@@ -82,6 +92,8 @@ export async function runTool(ctx: RuntimeContext, call: ToolCall): Promise<Tool
     const argsDigest = confirmationArgsDigest(call.args)
     const outcome = await confirmGate(ctx, tool, call, stepIndex, argsDigest)
     waitMs = outcome.waitMs
+    // 闸门之后重新起表：等人那段时间已经在 `waitMs` 里，再算进 `elapsedMs` 就是把两件事记成一笔。
+    started = clock()
     if (!outcome.ok) {
       const { code, reason, details } = outcome.failure
       return fail(tool, code, reason, details, undefined, undefined, waitMs)

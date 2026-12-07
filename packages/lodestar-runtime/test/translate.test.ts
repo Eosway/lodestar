@@ -94,10 +94,10 @@ describe('EventTranslator', () => {
     expect(translator.translate(toolEndFail)[0].payload).toMatchObject({ ok: false, elapsedMs: 30 })
   })
 
-  it('tool.end carries the time spent waiting for a confirmation, so elapsedMs keeps one meaning', () => {
+  it('tool.end carries the time spent waiting for a confirmation, kept apart from elapsedMs', () => {
     const translator = new EventTranslator({ runId: 'run-1', now: fixedNow })
 
-    // 无确认的工具调用：等待时长恒 0，`elapsedMs` 照旧是整段耗时。
+    // 无确认的工具调用：等待时长恒 0，`elapsedMs` 就是出站 + 核验的耗时。
     expect(translator.translate(toolEndOk)[0].payload).toMatchObject({ ok: true, elapsedMs: 12, waitMs: 0 })
 
     const waited = translator.translate(
@@ -111,7 +111,8 @@ describe('EventTranslator', () => {
         result: { details: { auditId: 'audit-1', elapsedMs: 1200, waitMs: 900, truncated: false } },
       })
     )[0]
-    // `elapsedMs` 仍含等待（1200ms 里 900ms 在等人），`waitMs` 单独说明这 900ms。
+    // `elapsedMs` 与 `waitMs` 是两段不同的时间：这里 1200ms 出站 + 900ms 等人。
+    // 本用例只钉「翻译器原样透传形状」；两段的切分发生在 `exec/run.ts`（见 `confirmation-gate.test.ts`）。
     expect(waited.payload).toMatchObject({ ok: true, elapsedMs: 1200, waitMs: 900 })
   })
 

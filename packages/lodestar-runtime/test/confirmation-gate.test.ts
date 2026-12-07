@@ -313,17 +313,18 @@ describe('confirmation gate: hand the wait to the gate when there is no token', 
     expect(recorded[0]?.input.expiresAt).toBe(new Date(nowMs + 120_000).toISOString())
   })
 
-  it('reports how long it waited for a decision, on success and on refusal alike', async () => {
+  it('reports how long it waited for a decision, and keeps that wait out of elapsedMs', async () => {
     requests = []
     let clock = 1000
 
-    // 用可控时钟把「等人」这段时间量出来：gate 答复时把钟往前推 250ms。
+    // 用可控时钟把「等人」这段时间量出来：gate 答复时把钟往前推 5 秒。
+    // 这 5 秒只属于 `waitMs`；`elapsedMs` 只覆盖出站与核验，否则审计会把人的反应时间记成工具的耗时。
     const waited = (reply: ConfirmationReply): RuntimeContext => ({
       ...buildContext(reply),
       now: () => clock,
       confirmation: {
         async request() {
-          clock += 250
+          clock += 5_000
           return reply
         },
       },
@@ -331,19 +332,81 @@ describe('confirmation gate: hand the wait to the gate when there is no token', 
 
     const accepted = await runTool(waited({ kind: 'token', token: validToken() }), call)
     expect(accepted.ok).toBe(true)
-    // `elapsedMs` 仍含等待；`waitMs` 单独说明其中 250ms 在等人。
     if (accepted.ok) {
-      expect(accepted.waitMs).toBe(250)
-      expect(accepted.elapsedMs).toBeGreaterThanOrEqual(250)
+      expect(accepted.waitMs).toBe(5_000)
+      // 时钟只被 gate 推过：计时起点落在闸门之后，`elapsedMs` 就该是 0。
+      expect(accepted.elapsedMs).toBe(0)
     }
 
     clock = 1000
     const refused = await runTool(waited({ kind: 'rejected' }), call)
     expect(refused.ok).toBe(false)
-    // 被拒绝、被取消、被判超时同样记等待：那段时间确实花在等人上。
+    // 被拒绝、被取消、被判超时同样记等待：那段时间确实花在等人上，且同样不计入 `elapsedMs`。
     if (!refused.ok) {
       expect(refused.code).toBe('CONFIRMATION_REJECTED')
-      expect(refused.waitMs).toBe(250)
+      expect(refused.waitMs).toBe(5_000)
+      expect(refused.elapsedMs).toBe(0)
     }
+  })
+
+  it('counts the outbound time in elapsedMs, so a slow upstream is not reported as a zero-cost call', async () => {
+    // 上一条只证明「等待不算进 elapsedMs」。如果计时起点被挪到出站之后（或干脆不记），
+    // 那一段同样会变成 0——必须有一条「出站本身耗时」的正向用例把它钉住。
+    requests = []
+    let clock = 1000
+    const slowTransport: Transport = {
+      async request(request) {
+        requests.push(request)
+        clock += 300
+        return { status: 200, data: { code: 0, data: { ids: ['A001'] } } }
+      },
+    }
+
+    // 带令牌：闸门不参与，这段 300ms 只能是出站时间。
+    const ctx: RuntimeContext = { ...buildContext({ kind: 'cancelled' }), transport: slowTransport, now: () => clock }
+    const result = await runTool(ctx, { ...call, confirmationToken: validToken() })
+
+    expect(result.ok).toBe(true)
+    if (result.ok) {
+      expect(result.elapsedMs).toBe(300)
+      expect(result.waitMs).toBe(0)
+    }
+    expect(requests).toHaveLength(1)
+  })
+
+  it('splits a call that waited for a decision into elapsedMs plus waitMs, adding up to the end-to-end time', async () => {
+    // 两段分开记之后，最容易出错的是「只改了其中一段」：这里让两段同时非零，
+    // 断言各自的量以及两者之和等于端到端 5300ms。
+    requests = []
+    let clock = 1000
+    const slowTransport: Transport = {
+      async request(request) {
+        requests.push(request)
+        clock += 300
+        return { status: 200, data: { code: 0, data: { ids: ['A001'] } } }
+      },
+    }
+    const ctx: RuntimeContext = {
+      ...buildContext({ kind: 'token', token: validToken() }),
+      transport: slowTransport,
+      now: () => clock,
+      confirmation: {
+        async request() {
+          clock += 5_000
+          return { kind: 'token', token: validToken() }
+        },
+      },
+    }
+
+    const startedAt = clock
+    const result = await runTool(ctx, call)
+
+    expect(result.ok).toBe(true)
+    if (result.ok) {
+      expect(result.waitMs).toBe(5_000)
+      expect(result.elapsedMs).toBe(300)
+      expect(result.waitMs + result.elapsedMs).toBe(clock - startedAt)
+    }
+    expect(requests).toHaveLength(1)
   })
 })

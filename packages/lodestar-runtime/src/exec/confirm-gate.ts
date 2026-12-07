@@ -165,7 +165,7 @@ export async function confirmGate(ctx: RuntimeContext, tool: RegisteredTool, cal
     const ttlMs = (tool.manifest.confirmation?.ttlSeconds ?? DEFAULT_CONFIRMATION_WAIT_MS / 1000) * 1000
     const deadline = clock() + ttlMs
     const signal = ctx.signal ?? new AbortController().signal
-    // 等过多久要如实记下来：`elapsedMs` 含等待，但读的人需要知道其中多少时间在等人。
+    // 等过多久要如实记下来：这段不进 `elapsedMs`（那里只算出站与核验），必须自己带出去。
     const waitStarted = clock()
     let reply: ConfirmationReply
     try {
@@ -187,7 +187,7 @@ export async function confirmGate(ctx: RuntimeContext, tool: RegisteredTool, cal
         clock
       )
     } catch {
-      // gate 自己坏了也要照实记「等过」：否则 `elapsedMs` 里那几分钟无从解释。
+      // gate 自己坏了也要照实记「等过」：那几分钟只在这里，`elapsedMs` 已经开始计出站。
       waitMs = Math.max(0, clock() - waitStarted)
       return waitOutcome(tool, { kind: 'gate-failed' }, waitMs)
     }
