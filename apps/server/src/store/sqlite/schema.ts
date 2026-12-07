@@ -116,7 +116,6 @@ export function ensureInvocationColumns(db: DatabaseSync): void {
     ['http_status', 'INTEGER'],
     ['task_id', 'TEXT'],
     ['step_index', 'INTEGER'],
-    ['purpose', 'TEXT'],
     ['capset', 'TEXT'],
     ['capset_version', 'TEXT'],
     // 审计载荷：TEXT 存 JSON。老库补列时历史行为 NULL，读回即 undefined。
@@ -126,6 +125,9 @@ export function ensureInvocationColumns(db: DatabaseSync): void {
   for (const [name, type] of additions) {
     if (!columns.has(name)) db.exec(`ALTER TABLE tool_invocations ADD COLUMN ${name} ${type}`)
   }
+  // 老库降级：`purpose` 恒为 'unknown'、无人读，字段已从契约里删掉。
+  // 留着这一列只会让后来的人以为它有来源；DROP 比留个 NULL 列诚实。
+  if (columns.has('purpose')) db.exec('ALTER TABLE tool_invocations DROP COLUMN purpose')
 }
 
 /** 老库补 `args_redacted`：只加列不回填，幂等、重复执行不报错。 */

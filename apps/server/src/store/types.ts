@@ -34,8 +34,6 @@ export interface ToolInvocationRecord {
   readonly taskId?: string
   /** run 内的调用序号，从 1 开始。 */
   readonly stepIndex: number
-  /** 步骤目的；第一阶段固定为 unknown。 */
-  readonly purpose?: string
   /** 工具来源能力集与版本。 */
   readonly capset?: string
   readonly capsetVersion?: string

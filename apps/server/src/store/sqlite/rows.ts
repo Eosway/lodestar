@@ -30,7 +30,6 @@ export interface InvocationRow {
   readonly run_id: string
   readonly task_id: string | null
   readonly step_index: number | null
-  readonly purpose: string | null
   readonly capset: string | null
   readonly capset_version: string | null
   readonly tool: string
@@ -120,7 +119,6 @@ export function mapInvocation(row: InvocationRow): ToolInvocationRecord {
     runId: row.run_id,
     taskId: row.task_id ?? undefined,
     stepIndex: row.step_index === null ? 0 : Number(row.step_index),
-    purpose: row.purpose ?? undefined,
     capset: row.capset ?? undefined,
     capsetVersion: row.capset_version ?? undefined,
     tool: row.tool,

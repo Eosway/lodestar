@@ -92,7 +92,6 @@ describe('SqliteRunStore', () => {
         runId: 'run-1',
         taskId: 'task-1',
         stepIndex: 1,
-        purpose: 'unknown',
         capset: 'water-alarm',
         capsetVersion: '0.1.0',
         tool: 'alarm.query',
@@ -111,6 +110,62 @@ describe('SqliteRunStore', () => {
       expect(await second.toolInvocations('run-1')).toHaveLength(1)
     } finally {
       second.close()
+    }
+  })
+
+  it('drops the retired purpose column from a library written by an older build', async () => {
+    const first = await openStore()
+    try {
+      await first.store.create(run)
+      await first.store.appendToolInvocation({
+        id: 'audit-1',
+        runId: 'run-1',
+        taskId: 'task-1',
+        stepIndex: 1,
+        tool: 'alarm.query',
+        argsHash: 'abcd',
+        ok: true,
+        elapsedMs: 12,
+        createdAt: run.createdAt,
+      })
+    } finally {
+      first.close()
+    }
+
+    // 旧版本的建表语句里有 `purpose`，每一行都写着那个恒定的 'unknown'。
+    const legacy = new DatabaseSync(first.path)
+    legacy.exec('ALTER TABLE tool_invocations ADD COLUMN purpose TEXT')
+    legacy.exec("UPDATE tool_invocations SET purpose = 'unknown'")
+    legacy.close()
+
+    const second = new SqliteRunStore(first.path)
+    try {
+      const rows = await second.toolInvocations('run-1')
+      expect(rows).toHaveLength(1)
+      expect(rows[0]).not.toHaveProperty('purpose')
+      await second.appendToolInvocation({
+        id: 'audit-2',
+        runId: 'run-1',
+        taskId: 'task-1',
+        stepIndex: 2,
+        tool: 'alarm.search',
+        argsHash: 'ef01',
+        ok: false,
+        elapsedMs: 3,
+        createdAt: run.createdAt,
+      })
+      expect((await second.toolInvocations('run-1')).map((row) => row.id)).toEqual(['audit-1', 'audit-2'])
+    } finally {
+      second.close()
+    }
+
+    const columns = new DatabaseSync(first.path)
+    try {
+      const names = (columns.prepare('PRAGMA table_info(tool_invocations)').all() as unknown as Array<{ name: string }>).map((column) => column.name)
+      expect(names).not.toContain('purpose')
+      expect(names).toContain('step_index')
+    } finally {
+      columns.close()
     }
   })
 

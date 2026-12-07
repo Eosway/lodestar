@@ -317,7 +317,7 @@ describe('runTool', () => {
     await runTool(ctx, { tool: 'alarm.query', args: { alarmIds: ['A002'] } })
 
     expect(audit.all().map((event) => event.stepIndex)).toEqual([1, 2])
-    expect(audit.all()[0]).toEqual(expect.objectContaining({ purpose: 'unknown', capset: 'water-alarm', capsetVersion: '0.1.0' }))
+    expect(audit.all()[0]).toEqual(expect.objectContaining({ capset: 'water-alarm', capsetVersion: '0.1.0' }))
   })
 
   it('an unknown tool returns NOT_FOUND and leaves a trace', async () => {

@@ -6,7 +6,7 @@ import { applyMapping, type MappingContext } from '../mapping.js'
 import { PathParamMissError } from '../path-template.js'
 import type { RegisteredTool } from '../registry.js'
 import type { TransportResponse } from '../transport.js'
-import { DEFAULT_STEP_PURPOSE, type RuntimeContext } from './contracts.js'
+import type { RuntimeContext } from './contracts.js'
 import { nextAuditId } from './audit-id.js'
 import { httpErrorCode, transportErrorCode } from './errors.js'
 import { auditHead, auditTail } from './record.js'
@@ -72,7 +72,6 @@ export async function verify(ctx: RuntimeContext, tool: RegisteredTool, mapping:
       inputHash: hashInput(verifyArgs),
       elapsedMs: clock() - started,
       stepIndex,
-      purpose: DEFAULT_STEP_PURPOSE,
       ...auditTail(target),
     })
     return { ok: false, code, reason, details }
@@ -95,7 +94,6 @@ export async function verify(ctx: RuntimeContext, tool: RegisteredTool, mapping:
     inputHash: hashInput(verifyArgs),
     elapsedMs: clock() - started,
     stepIndex,
-    purpose: DEFAULT_STEP_PURPOSE,
     ...auditTail(target),
   })
 

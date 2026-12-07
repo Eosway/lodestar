@@ -26,7 +26,6 @@ export interface ToolInvocationSummary {
   readonly runId: string
   readonly taskId?: string
   readonly stepIndex?: number
-  readonly purpose?: string
   readonly capset?: string
   readonly capsetVersion?: string
   readonly tool: string

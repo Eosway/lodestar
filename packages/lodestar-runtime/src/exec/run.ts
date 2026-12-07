@@ -8,7 +8,7 @@ import { PathParamMissError } from '../path-template.js'
 import type { RegisteredTool } from '../registry.js'
 import type { TransportRequest, TransportResponse } from '../transport.js'
 import { confirmGate } from './confirm-gate.js'
-import { DEFAULT_STEP_PURPOSE, type RuntimeContext, type ToolCall, type ToolRunResult } from './contracts.js'
+import type { RuntimeContext, ToolCall, ToolRunResult } from './contracts.js'
 import { nextAuditId } from './audit-id.js'
 import { httpErrorCode, transportErrorCode } from './errors.js'
 import { auditHead, auditTail, recordFailure } from './record.js'
@@ -184,7 +184,6 @@ export async function runTool(ctx: RuntimeContext, call: ToolCall): Promise<Tool
       inputHash: hashInput(call.args),
       elapsedMs,
       stepIndex,
-      purpose: DEFAULT_STEP_PURPOSE,
       ...(input.input === undefined ? {} : { input: input.input }),
       ...auditTail(tool),
     })
@@ -308,7 +307,6 @@ export async function runTool(ctx: RuntimeContext, call: ToolCall): Promise<Tool
     inputHash: hashInput(call.args),
     elapsedMs,
     stepIndex,
-    purpose: DEFAULT_STEP_PURPOSE,
     ...(input.input === undefined ? {} : { input: input.input }),
     ...(output.output === undefined ? {} : { output: output.output }),
     ...auditTail(tool),

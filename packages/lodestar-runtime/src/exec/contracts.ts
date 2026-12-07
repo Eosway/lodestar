@@ -20,9 +20,6 @@ export interface StepCounter {
   next(): number
 }
 
-/** 第一阶段没有步骤规划，目的统一记为 unknown。 */
-export const DEFAULT_STEP_PURPOSE = 'unknown'
-
 export interface RuntimeContext {
   readonly registry: ToolRegistry
   readonly transport: Transport

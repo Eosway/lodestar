@@ -39,8 +39,6 @@ export interface AuditEvent {
    * 成功断言不成立）同样采——审计里最需要看的就是那时后端回了什么。
    */
   readonly output?: { readonly mode: 'summary' | 'full'; readonly value: unknown; readonly truncated: boolean }
-  /** 步骤目的；第一阶段固定为 unknown。 */
-  readonly purpose?: string
   /** 工具来源能力集与版本，仅组合加载时存在。 */
   readonly capset?: string
   readonly capsetVersion?: string

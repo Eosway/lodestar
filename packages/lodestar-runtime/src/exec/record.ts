@@ -3,7 +3,7 @@ import type { ErrorCode } from '@eosway/lodestar-spec'
 import { hashInput } from '../audit.js'
 import type { RegisteredTool } from '../registry.js'
 import type { AuditEvent } from '../audit.js'
-import { DEFAULT_STEP_PURPOSE, type RuntimeContext, type ToolCall, type ToolRunResult } from './contracts.js'
+import type { RuntimeContext, ToolCall, ToolRunResult } from './contracts.js'
 import { nextAuditId } from './audit-id.js'
 import { sampleInput, sampleOutput, withRedactFlag } from './samples.js'
 
@@ -61,7 +61,6 @@ export async function recordFailure(
     inputHash: hashInput(call.args),
     elapsedMs,
     stepIndex,
-    purpose: DEFAULT_STEP_PURPOSE,
     ...(input.input === undefined ? {} : { input: input.input }),
     ...(output.output === undefined ? {} : { output: output.output }),
     ...auditTail(tool),

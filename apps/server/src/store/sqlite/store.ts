@@ -310,15 +310,14 @@ export class SqliteRunStore implements RunStore {
     this.#write('appendToolInvocation', () => {
       this.#db
         .prepare(
-          `INSERT INTO tool_invocations (id, run_id, task_id, step_index, purpose, capset, capset_version, tool, args_hash, ok, code, actor_id, actor_name, risk_level, reason, http_status, elapsed_ms, created_at, input_payload, output_payload)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          `INSERT INTO tool_invocations (id, run_id, task_id, step_index, capset, capset_version, tool, args_hash, ok, code, actor_id, actor_name, risk_level, reason, http_status, elapsed_ms, created_at, input_payload, output_payload)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           record.id,
           record.runId,
           record.taskId ?? null,
           record.stepIndex,
-          record.purpose ?? null,
           record.capset ?? null,
           record.capsetVersion ?? null,
           record.tool,

@@ -18,7 +18,6 @@ export class RunStoreAuditSink implements AuditSink {
       runId: event.taskId,
       taskId: event.taskId,
       stepIndex: event.stepIndex,
-      purpose: event.purpose,
       capset: event.capset,
       capsetVersion: event.capsetVersion,
       tool: event.tool,
