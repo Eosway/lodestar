@@ -47,6 +47,26 @@ function waitMsOf(result: unknown): number {
 }
 
 /**
+ * 从工具结果里取「出站 + 核验」的耗时。
+ *
+ * pi 的 `event.durationMs` 是整次工具调用的墙钟，**含确认等待**：一次等了两分钟点确认的
+ * `device.add`，事件里会写成 120000ms，而实际出站只花了 200ms。适配器把闸门之后的
+ * `runTool` 计时放进 `details.elapsedMs`（`loop/tool-adapter.ts`），有它就用它。
+ *
+ * 没有 `details.elapsedMs` 时退回 `durationMs`：那是老事件（没有该字段的适配器版本）
+ * 与「适配器没跑 `runTool`」两种情形，此时 `durationMs` 至少不会比真实值小。
+ * pi 的事件类型把 `durationMs` 标成可选：取不到就写 0（事件里不出现 `NaN`/`undefined`，
+ * 读方不必再判一次）。
+ */
+function elapsedMsOf(result: unknown, durationMs: number | undefined): number {
+  const fallback = typeof durationMs === 'number' && Number.isFinite(durationMs) ? durationMs : 0
+  const details = (result as { details?: unknown } | null | undefined)?.details
+  if (typeof details !== 'object' || details === null) return fallback
+  const value = (details as { elapsedMs?: unknown }).elapsedMs
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : fallback
+}
+
+/**
  * 从工具结果里取图表投影。
  *
  * 适配器已经把 `runTool` 算好的投影原样放进 `details.chart`（有界：≤200 点），这里只做形状
@@ -182,7 +202,7 @@ export class EventTranslator {
             toolName: event.toolName,
             ok,
             ...(chart === undefined ? {} : { chart }),
-            elapsedMs: event.durationMs,
+            elapsedMs: elapsedMsOf(event.result, event.durationMs),
             // 确认等待时长由适配器放在工具结果的 details 里带出来；没跑过闸门就是 0。
             waitMs: waitMsOf(event.result),
             ...(failure === undefined ? {} : failure),

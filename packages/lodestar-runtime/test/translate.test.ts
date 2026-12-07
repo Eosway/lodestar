@@ -106,14 +106,33 @@ describe('EventTranslator', () => {
         toolCallId: 'call-1',
         toolName: 'alarm.close',
         isError: false,
-        durationMs: 1200,
+        // pi 的总墙钟：真人看着卡等了 900ms，再出站 1200ms。事件里的 `elapsedMs` 必须只报后者。
+        durationMs: 2100,
         details: { auditId: 'audit-1', elapsedMs: 1200, waitMs: 900, truncated: false },
         result: { details: { auditId: 'audit-1', elapsedMs: 1200, waitMs: 900, truncated: false } },
       })
     )[0]
-    // `elapsedMs` 与 `waitMs` 是两段不同的时间：这里 1200ms 出站 + 900ms 等人。
-    // 本用例只钉「翻译器原样透传形状」；两段的切分发生在 `exec/run.ts`（见 `confirmation-gate.test.ts`）。
+    // `elapsedMs` 与 `waitMs` 是两段不同的时间：1200ms 出站 + 900ms 等人。
+    // 取的是适配器放在 `details.elapsedMs` 的那一段，不是 pi 的 `durationMs`。
     expect(waited.payload).toMatchObject({ ok: true, elapsedMs: 1200, waitMs: 900 })
+  })
+
+  it('falls back to the pi duration when the result carries no elapsedMs', () => {
+    // 老事件（适配器还没把 `elapsedMs` 放进 details）与「适配器没跑 runTool」：此时只能用总墙钟，
+    // 它不会比真实值小；有 `details.elapsedMs` 时才以它为准。
+    const translator = new EventTranslator({ runId: 'run-1', now: fixedNow })
+    const legacy = translator.translate(
+      asEvent({
+        type: 'tool_execution_end',
+        toolCallId: 'call-1',
+        toolName: 'alarm.query',
+        isError: false,
+        durationMs: 42,
+        result: { details: { waitMs: 0 } },
+      })
+    )[0]
+
+    expect(legacy.payload).toMatchObject({ ok: true, elapsedMs: 42 })
   })
 
   it('a failed tool.end adds code and reason, a successful one omits them', () => {
