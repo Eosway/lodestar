@@ -1241,7 +1241,7 @@ describe('身份闸门的四种失败', () => {
 
 describe('POST /runs 的 routes 声明', () => {
   /** 提交一条 run，返回 createTask 收到的第三参（没被调用时是哨兵值）。 */
-  async function submit(body: unknown): Promise<{ status: number; error?: string; options?: { routes?: readonly unknown[] } }> {
+  async function submit(body: unknown): Promise<{ status: number; error?: string; message?: string; options?: { routes?: readonly unknown[] } }> {
     const seen: Array<{ routes?: readonly unknown[] } | undefined> = []
     const base = await startServerWithStore(new MemoryRunStore(), (_runId, _identity, options) => {
       seen.push(options)
@@ -1252,8 +1252,8 @@ describe('POST /runs 的 routes 声明', () => {
       headers: { 'content-type': 'application/json', ...alice },
       body: JSON.stringify(body),
     })
-    const payload = (await response.json()) as { error?: string }
-    return { status: response.status, error: payload.error, options: seen[0] }
+    const payload = (await response.json()) as { error?: string; message?: string }
+    return { status: response.status, error: payload.error, message: payload.message, options: seen[0] }
   }
 
   it('hands the declared pages to the task it creates', async () => {
@@ -1271,12 +1271,33 @@ describe('POST /runs 的 routes 声明', () => {
     expect(result.options).toEqual({ routes: [] })
   })
 
-  it('refuses more pages than the contract allows', async () => {
-    const routes = Array.from({ length: 101 }, (_, index) => ({ path: `/page/${index}` }))
+  it('accepts the 174 pages a real menu produces', async () => {
+    // 真机口径（2026-12-07）：router.getRoutes() 184 条，过滤后 174 条、序列化 11.2 KB。
+    const routes = Array.from({ length: 174 }, (_, index) => ({ path: `/page/${index}`, title: `页面 ${index}` }))
     const result = await submit({ input: '你好', routes })
 
-    expect(result.status).toBe(413)
+    expect(result.status).toBe(202)
+    expect(result.options?.routes).toHaveLength(174)
+  })
+
+  it('accepts the most pages the guard allows', async () => {
+    const routes = Array.from({ length: 512 }, (_, index) => ({ path: `/page/${index}` }))
+    const result = await submit({ input: '你好', routes })
+
+    expect(result.status).toBe(202)
+    expect(result.options?.routes).toHaveLength(512)
+  })
+
+  it('refuses one page past the guard, and says how many came', async () => {
+    const routes = Array.from({ length: 513 }, (_, index) => ({ path: `/page/${index}` }))
+    const result = await submit({ input: '你好', routes })
+
+    // 400 而不是 413：413 在浏览器与面板里是「负载过大」的通用语义，会被统一映射成网络错误，
+    // 用户看不出是路由超限。码仍是 routes_too_large，调用方按 error 码分流。
+    expect(result.status).toBe(400)
     expect(result.error).toBe('routes_too_large')
+    expect(result.message).toContain('513')
+    expect(result.message).toContain('512')
     expect(result.options).toBeUndefined()
   })
 
@@ -1305,17 +1326,36 @@ describe('POST /runs 的 routes 声明', () => {
     expect(seen).toEqual(Array.from({ length: 4 }, () => ({ status: 400, error: 'invalid_routes' })))
   })
 
+  it('accepts a declaration larger than the old 16 KiB bound', async () => {
+    // 100 条 × 8 个 10 字中文键：UTF-8 约 25 KB（超过旧的 16 KiB），条数远低于 512。
+    // 这条钉住上限的**数值**：单靠「超限被拒」的用例，把上限改回 16 KiB 也照样绿。
+    const routes = Array.from({ length: 100 }, (_, index) => ({
+      path: `/page/${index}`,
+      query: Array.from({ length: 8 }, () => '查'.repeat(10)),
+    }))
+    const bytes = Buffer.byteLength(JSON.stringify(routes), 'utf8')
+    const result = await submit({ input: '你好', routes })
+
+    expect(bytes).toBeGreaterThan(16_384)
+    expect(bytes).toBeLessThan(65_536)
+    expect(result.status).toBe(202)
+  })
+
   it('measures the serialized size in UTF-8 bytes, not in UTF-16 code units', async () => {
-    // 20 条 × 8 个 40 字的中文 query 键：UTF-16 长度约 6.9k（旧口径放行），UTF-8 约 19.5k（超 16 KiB）。
-    const routes = Array.from({ length: 20 }, (_, index) => ({
+    // 100 条 × 8 个 40 字的中文 query 键：UTF-16 长度约 32k（旧口径会放行），UTF-8 约 96k（超 64 KiB）。
+    const routes = Array.from({ length: 100 }, (_, index) => ({
       path: `/page/${index}`,
       query: Array.from({ length: 8 }, () => '查'.repeat(40)),
     }))
     const codeUnits = JSON.stringify(routes).length
+    const bytes = Buffer.byteLength(JSON.stringify(routes), 'utf8')
     const result = await submit({ input: '你好', routes })
 
-    expect(codeUnits).toBeLessThan(16_384)
-    expect(result.status).toBe(413)
+    expect(routes.length).toBeLessThan(512)
+    expect(codeUnits).toBeLessThan(65_536)
+    expect(bytes).toBeGreaterThan(65_536)
+    expect(result.status).toBe(400)
     expect(result.error).toBe('routes_too_large')
+    expect(result.message).toContain(String(bytes))
   })
 })

@@ -18,9 +18,16 @@ export function boundedInt(value: unknown, min: number, max: number): number | u
   return Number.isInteger(parsed) && parsed >= min && parsed <= max ? parsed : undefined
 }
 
-/** `body.routes` 的条数上限与序列化体积上限：86 条真实菜单约 2.5 KB，留足余量。 */
-export const MAX_ROUTES = 100
-export const MAX_ROUTES_BYTES = 16_384
+/**
+ * `body.routes` 的条数与序列化体积上限。
+ *
+ * 实测口径（2026-12-07，真机面板）：`router.getRoutes()` 184 条，过滤掉常量路由、带参路由
+ * 与非法路径后 **174 条、序列化 11.2 KB**——按「菜单叶子数 86」估是错的方向，真实路由表
+ * 含子路由。这两个数是**防护值，不是契约**：目的是挡住「拿它当存储用」的调用方，
+ * 不是告诉面板「最多只能有这么多页」。再涨就调这两个常量，不要靠调用方裁剪菜单。
+ */
+export const MAX_ROUTES = 512
+export const MAX_ROUTES_BYTES = 65_536
 const MAX_ROUTE_PATH = 120
 const MAX_ROUTE_TITLE = 40
 const MAX_ROUTE_QUERY_KEYS = 8
@@ -40,7 +47,7 @@ const PATH_PATTERN = /^\/[^\s\u0000-\u001F\u007F-\u009F\u2028\u2029（）()]*$/
 /** `body.routes` 的解析结果：要么得到一张规范化的白名单，要么带上该回的错误。 */
 export type RoutesInput =
   | { readonly ok: true; readonly routes: readonly RouteHint[] | undefined }
-  | { readonly ok: false; readonly status: 400 | 413; readonly error: string; readonly message: string }
+  | { readonly ok: false; readonly status: 400; readonly error: string; readonly message: string }
 
 /**
  * 解析客户端声明的可跳转页面。
@@ -62,7 +69,12 @@ export function readRoutes(value: unknown): RoutesInput {
     return { ok: false, status: 400, error: 'invalid_routes', message: 'body.routes 必须是数组' }
   }
   if (value.length > MAX_ROUTES) {
-    return { ok: false, status: 413, error: 'routes_too_large', message: `body.routes 不能超过 ${MAX_ROUTES} 条` }
+    return {
+      ok: false,
+      status: 400,
+      error: 'routes_too_large',
+      message: `body.routes 过多：当前 ${value.length} 条，上限 ${MAX_ROUTES} 条`,
+    }
   }
 
   const routes: RouteHint[] = []
@@ -75,7 +87,12 @@ export function readRoutes(value: unknown): RoutesInput {
   // 体积按 UTF-8 字节算：`length` 数的是 UTF-16 码元，CJK 一个汉字 3 字节，
   // 按码元算的「16 KiB」实际能放到 36 KB 的 prompt 里去。
   if (Buffer.byteLength(JSON.stringify(routes), 'utf8') > MAX_ROUTES_BYTES) {
-    return { ok: false, status: 413, error: 'routes_too_large', message: `body.routes 序列化后不能超过 ${MAX_ROUTES_BYTES} 字节` }
+    return {
+      ok: false,
+      status: 400,
+      error: 'routes_too_large',
+      message: `body.routes 序列化后过大：当前 ${Buffer.byteLength(JSON.stringify(routes), 'utf8')} 字节，上限 ${MAX_ROUTES_BYTES} 字节`,
+    }
   }
   return { ok: true, routes }
 }
