@@ -793,3 +793,59 @@ describe('compileIndex', () => {
     })
   })
 })
+
+describe('ui.chart paths', () => {
+  const withChart = (chart: unknown): Record<string, unknown> => ({ ...queryTool, ui: { chart } })
+
+  it('loads a chart whose x and y paths parse, and keeps the hint on the compiled manifest', () => {
+    const chart = { kind: 'line', x: '$.at', series: [{ name: '压力', y: '$.value' }] }
+    const capset = compileCapset(files({ tools: { 'alarm.query.json': withChart(chart) } }), schemas)
+
+    expect(capset.registry.get('alarm.query')?.manifest.ui).toEqual({ chart })
+  })
+
+  it('rejects an x path the renderer could never resolve, pointing at /ui/chart/x', () => {
+    const attempt = () =>
+      compileCapset(files({ tools: { 'alarm.query.json': withChart({ kind: 'line', x: 'at', series: [{ name: '压力', y: '$.value' }] }) } }), schemas)
+
+    expect(attempt).toThrow(CapsetLoadError)
+    try {
+      attempt()
+    } catch (error) {
+      const issues = (error as CapsetLoadError).issues
+      expect(issues).toHaveLength(1)
+      expect(issues[0]).toMatchObject({ file: 'tools/alarm.query.json', path: '/ui/chart/x' })
+      expect(issues[0]?.message).toContain('ui.chart.x')
+      expect(issues[0]?.message).toContain('必须以 $ 开头')
+    }
+  })
+
+  it('rejects a series y path and names the index, so a chart with eight series is still locatable', () => {
+    const attempt = () =>
+      compileCapset(
+        files({
+          tools: {
+            'alarm.query.json': withChart({
+              kind: 'line',
+              x: '$.at',
+              series: [
+                { name: '压力', y: '$.pressure' },
+                { name: '流量', y: '$.flow[0].value' },
+              ],
+            }),
+          },
+        }),
+        schemas
+      )
+
+    expect(attempt).toThrow(CapsetLoadError)
+    try {
+      attempt()
+    } catch (error) {
+      const issues = (error as CapsetLoadError).issues
+      expect(issues).toHaveLength(1)
+      expect(issues[0]).toMatchObject({ path: '/ui/chart/series/1/y' })
+      expect(issues[0]?.message).toContain('ui.chart.series[1].y')
+    }
+  })
+})

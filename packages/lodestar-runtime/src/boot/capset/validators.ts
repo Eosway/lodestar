@@ -74,6 +74,47 @@ export function extractPathProblem(expression: unknown): string | undefined {
   }
 }
 
+/**
+ * 校验 `ui.chart` 的取值路径：与 `extract` 同一套语法（`$.a.b` / `$.a[*].b`）。
+ *
+ * 为什么装载期就拦：渲染期才报错会把「曲线画不出来」变成一个界面 bug，而它其实是资产写错了字段。
+ * 形状（键名、类型、enum、必填项）由 `tool.schema.json` 的 `$defs.chart` 保证，本函数只看路径语法。
+ */
+export function uiChartIssues(tool: ToolManifest, file: string): CapsetIssue[] {
+  const chart = tool.ui?.['chart']
+  if (chart === undefined) return []
+
+  // 形状已过 schema；这里只把未知结构当「没声明」，不重复判定一遍键名与类型。
+  if (typeof chart !== 'object' || chart === null) return []
+  const entry = chart as { x?: unknown; series?: unknown }
+  const issues: CapsetIssue[] = []
+
+  const xProblem = extractPathProblem(entry.x)
+  if (xProblem !== undefined) {
+    issues.push({
+      file,
+      path: '/ui/chart/x',
+      message: `ui.chart.x 不是可解析的取值路径：${String(entry.x)}（${xProblem}）`,
+    })
+  }
+
+  if (Array.isArray(entry.series)) {
+    entry.series.forEach((item, index) => {
+      const y = (item as { y?: unknown } | null | undefined)?.y
+      const problem = extractPathProblem(y)
+      if (problem !== undefined) {
+        issues.push({
+          file,
+          path: `/ui/chart/series/${index}/y`,
+          message: `ui.chart.series[${index}].y 不是可解析的取值路径：${String(y)}（${problem}）`,
+        })
+      }
+    })
+  }
+
+  return issues
+}
+
 /** 按工具自己的 inputSchema 编译入参校验器，启动期一次完成。 */
 export function compileInput(ajv: Ajv2020, tool: ToolManifest): InputValidator {
   const validate = ajv.compile(tool.inputSchema)

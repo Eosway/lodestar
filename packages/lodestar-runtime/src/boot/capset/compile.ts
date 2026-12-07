@@ -13,7 +13,7 @@ import {
   type PendingVerify,
   type SchemaSet,
 } from './contracts.js'
-import { compileInput, compileOutput, createValidators, extractPathProblem, issuesOf, pathParamIssues, verifyIssues } from './validators.js'
+import { compileInput, compileOutput, createValidators, extractPathProblem, issuesOf, pathParamIssues, uiChartIssues, verifyIssues } from './validators.js'
 
 /**
  * 只校验清单形态，不编译。
@@ -102,6 +102,10 @@ export function compileCapset(files: CapsetFiles, schemas: SchemaSet, options: C
         message: `outputSchema 无法编译：${describeError(error)}`,
       })
     }
+
+    // `ui.chart` 的取值路径与 `extract` 同一套语法：资产写错一个点号，应该在装载期就说，
+    // 而不是等面板画出空图再回头查。
+    issues.push(...uiChartIssues(tool, `tools/${file}`))
   }
 
   const bindings = new Map<string, Binding>()

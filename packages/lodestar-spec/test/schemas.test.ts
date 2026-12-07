@@ -224,6 +224,17 @@ describe('tool schema conditional rules', () => {
     expect(validate(withBase({ kind: 'ui.navigate', executionPlane: 'frontend' }))).toBe(true)
   })
 
+  it('ui is optional and open, while a chart must declare a known kind plus both axes', () => {
+    expect(validate(withBase({}))).toBe(true)
+    expect(validate(withBase({ ui: {} }))).toBe(true)
+    expect(validate(withBase({ ui: { chart: { kind: 'line', x: '$.at', series: [{ name: '压力', y: '$.value' }] } } }))).toBe(true)
+    // 未知展示字段照旧允许：现有资产已经用 `card`/`title`，收紧成封闭对象会让它们装载失败。
+    expect(validate(withBase({ ui: { card: 'table', title: '报警列表' } }))).toBe(true)
+    expect(validate(withBase({ ui: { chart: { kind: 'pie', x: '$.at', series: [{ name: '压力', y: '$.value' }] } } }))).toBe(false)
+    expect(validate(withBase({ ui: { chart: { kind: 'line', series: [{ name: '压力', y: '$.value' }] } } }))).toBe(false)
+    expect(validate(withBase({ ui: { chart: { kind: 'line', x: '$.at', series: [] } } }))).toBe(false)
+  })
+
   it('device.command must go through the device gateway and be irreversible', () => {
     const base = {
       kind: 'device.command',

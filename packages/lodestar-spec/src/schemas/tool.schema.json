@@ -57,7 +57,7 @@
     "timeoutMs": { "type": "integer", "minimum": 1000, "maximum": 600000 },
     "retry": { "$ref": "#/$defs/retry" },
     "audit": { "$ref": "#/$defs/audit" },
-    "ui": { "type": "object" }
+    "ui": { "$ref": "#/$defs/ui" }
   },
   "allOf": [
     {
@@ -222,6 +222,47 @@
         "$schema": { "type": "string", "description": "编辑器校验用，运行期忽略" },
         "logInput": { "type": "boolean" },
         "logOutput": { "enum": [false, "summary", true] }
+      }
+    },
+    "ui": {
+      "type": "object",
+      "description": "前端渲染提示：只声明怎么画，不参与执行。渲染器由面板负责。只约束已知的 chart；未知的展示字段照旧允许——现有资产已经用了 card/title，收紧成一个封闭对象等于让它们的装载失败。",
+      "properties": {
+        "$schema": { "type": "string", "description": "编辑器校验用，运行期忽略" },
+        "chart": { "$ref": "#/$defs/chart" }
+      }
+    },
+    "chart": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "x", "series"],
+      "properties": {
+        "$schema": { "type": "string", "description": "编辑器校验用，运行期忽略" },
+        "kind": { "enum": ["line", "bar", "scatter"] },
+        "title": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "x": {
+          "type": "string",
+          "minLength": 1,
+          "description": "横轴取值路径，与 binding 的 extract 同一套语法（$.a.b 或 $.a[*].b）；语法由装载期校验，不在这里用正则复述一遍。"
+        },
+        "series": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "items": { "$ref": "#/$defs/chartSeries" }
+        },
+        "xLabel": { "type": "string", "maxLength": 40 },
+        "yLabel": { "type": "string", "maxLength": 40 }
+      }
+    },
+    "chartSeries": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "y"],
+      "properties": {
+        "$schema": { "type": "string", "description": "编辑器校验用，运行期忽略" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "y": { "type": "string", "minLength": 1 }
       }
     }
   }

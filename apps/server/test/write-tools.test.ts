@@ -14,7 +14,7 @@ function tool(name: string, kind: 'business.query' | 'device.command'): { manife
     manifest: {
       name,
       kind,
-      title: name,
+      title: `标题:${name}`,
       description: `${name} 的描述`,
       inputSchema: { type: 'object' },
       permissions: [`${name}:run`],
@@ -146,7 +146,10 @@ describe('wireWriteTools: registry, write-tool list, and capability view share o
     expect(wired.registry).not.toBe(capset.registry)
     expect(wired.registry.names()).toEqual(['alarm.query'])
     expect(wired.writeTools).toEqual([])
-    expect(wired.capabilities.tools).toEqual(['alarm.query'])
+    expect(wired.capabilities.tools).toEqual([{ name: 'alarm.query', title: '标题:alarm.query', kind: 'business.query' }])
+    // 没有声明 ui 时这个键**不存在**，而不是 `ui: undefined`：JSON 会把后者抹掉，
+    // 于是只有对象层的键集合才能钉住「不声明就不出现」。
+    expect(Object.keys(wired.capabilities.tools[0]!)).toEqual(['name', 'title', 'kind'])
     expect(wired.capabilities.withheld.map((entry) => entry.tool)).toEqual(['device.add', 'device.remove'])
     expect(wired.capabilities.writeTools).toBe('off')
   })
@@ -166,9 +169,30 @@ describe('wireWriteTools: registry, write-tool list, and capability view share o
 
     expect(wired.registry).toBe(capset.registry)
     expect(wired.writeTools.map((tool) => tool.manifest.name)).toEqual(['device.add', 'device.remove'])
-    expect(wired.capabilities.tools).toEqual(['alarm.query', 'device.add', 'device.remove'])
+    expect(wired.capabilities.tools.map((tool) => [tool.name, tool.title, tool.kind])).toEqual([
+      ['alarm.query', '标题:alarm.query', 'business.query'],
+      ['device.add', '标题:device.add', 'device.command'],
+      ['device.remove', '标题:device.remove', 'device.command'],
+    ])
     expect(wired.capabilities.withheld).toEqual([])
     expect(wired.capabilities.writeTools).toBe('on')
+  })
+
+  it('carries a declared ui hint through, and only then: the rendering hint never becomes an execution requirement', () => {
+    const declared = { kind: 'line', x: '$.at', series: [{ name: '压力', y: '$.value' }] } as const
+    const hinted = new ToolRegistry().register({
+      manifest: { ...tool('alarm.trend', 'business.query').manifest, ui: { chart: declared } } as unknown as ToolManifest,
+      binding: tool('alarm.trend', 'business.query').binding,
+    })
+
+    const [entry] = wireWriteTools(compiled(hinted), 'on').capabilities.tools
+
+    expect(entry).toEqual({
+      name: 'alarm.trend',
+      title: '标题:alarm.trend',
+      kind: 'business.query',
+      ui: { chart: declared },
+    })
   })
 })
 
@@ -192,12 +216,14 @@ describe('GET /capabilities separates withheld-by-switch from asset diagnostics'
       expect(response.statusCode).toBe(200)
       const body = response.json() as {
         writeTools: string
-        tools: string[]
+        tools: Array<{ name: string; title: string; kind: string; ui?: unknown }>
         withheld: Array<{ tool: string; kind: string; reason: string }>
         diagnostics: Array<Record<string, unknown>>
       }
       expect(body.writeTools).toBe('off')
-      expect(body.tools).toEqual(['alarm.query'])
+      expect(body.tools).toEqual([{ name: 'alarm.query', title: '标题:alarm.query', kind: 'business.query' }])
+      // 没声明 ui 就不出现这个键：{} 与「没有」对面板是两件事。
+      expect('ui' in body.tools[0]!).toBe(false)
       expect(body.withheld.map((entry) => [entry.tool, entry.reason])).toEqual([
         ['device.add', 'WRITE_TOOLS_DISABLED'],
         ['device.remove', 'WRITE_TOOLS_DISABLED'],

@@ -1,8 +1,8 @@
 import { ToolRegistry, type CompiledCapset, type RegisteredTool } from '@eosway/lodestar-runtime'
-import { isWriteKind, type ToolKind } from '@eosway/lodestar-spec'
+import { isWriteKind, type ToolKind, type UiHint } from '@eosway/lodestar-spec'
 
 import type { WriteToolsMode } from './env/index.js'
-import type { CapabilitiesView } from './capabilities.js'
+import type { CapabilityTool, CapabilitiesView } from './capabilities.js'
 
 /** 被开关扣下的工具。`reason` 与资产声明缺失（`capabilities.diagnostics`）刻意分开，两者不能混。 */
 export interface WithheldTool {
@@ -56,6 +56,22 @@ export function applyWriteToolSwitch(registry: ToolRegistry, mode: WriteToolsMod
   return { registry: filtered, withheld }
 }
 
+/** 一个工具在能力面里的样子：名字、标题、类别，声明过才带渲染提示。 */
+function capabilityTool(tool: RegisteredTool): CapabilityTool {
+  const manifest = tool.manifest
+  const ui = manifest.ui
+
+  return {
+    name: manifest.name,
+    title: manifest.title,
+    kind: manifest.kind,
+    // capset 的 `ToolBase.ui` 仍是 `Record<string, unknown>`（装载期 schema 已校验形状），
+    // 这里是唯一的类型收窄点：不在出口处再验一遍形状，两套判定迟早分叉。
+    // 没声明就不出现这个键——`{}` 与「没有」对消费方是两件事。
+    ...(ui === undefined ? {} : { ui: ui as UiHint }),
+  }
+}
+
 /** 开关 + 能力面一次装配。`main.ts` 只调用这个，不再直接引用 `capset.registry`。 */
 export function wireWriteTools(capset: CompiledCapset, mode: WriteToolsMode): WiringResult {
   const { registry, withheld } = applyWriteToolSwitch(capset.registry, mode)
@@ -66,7 +82,7 @@ export function wireWriteTools(capset: CompiledCapset, mode: WriteToolsMode): Wi
     capabilities: {
       capset: `${capset.manifest.name}@${capset.manifest.version}`,
       writeTools: mode,
-      tools: registry.names(),
+      tools: registry.values().map(capabilityTool),
       withheld,
       // 缺失与降级一起交出去：`degraded` 是「可用但受接口限制」，运维排查超时/条数上限
       // 靠的就是它；只报 `missing` 会让人以为没降级。
