@@ -20,6 +20,12 @@ export interface StepCounter {
   next(): number
 }
 
+/**
+ * 一次 run 的执行上下文。
+ *
+ * **同一个 run 的所有调用必须传同一个 ctx 对象**：写槽（`exec/write-slot.ts`）以对象身份记账，
+ * `{ ...ctx }` 得到的是另一把锁——并行写检查会静默失效，而所有只看结果的测试仍是绿的。
+ */
 export interface RuntimeContext {
   readonly registry: ToolRegistry
   readonly transport: Transport

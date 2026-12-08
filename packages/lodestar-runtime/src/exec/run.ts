@@ -9,6 +9,7 @@ import type { RegisteredTool } from '../registry.js'
 import type { TransportRequest, TransportResponse } from '../transport.js'
 import { confirmGate } from './confirm-gate.js'
 import { chartHintOf, projectChart } from './chart.js'
+import { admitWrite } from './write-slot.js'
 import type { RuntimeContext, ToolCall, ToolRunResult } from './contracts.js'
 import { nextAuditId } from './audit-id.js'
 import { httpErrorCode, transportErrorCode } from './errors.js'
@@ -143,233 +144,252 @@ export async function runTool(ctx: RuntimeContext, call: ToolCall): Promise<Tool
     return fail(tool, 'INVALID_ARGUMENT', 'INPUT_SCHEMA_VIOLATION', { errors: inputCheck.errors })
   }
 
-  // 确认等待时长：只在这一处累加，成功/失败都带出去，tool.end 才有「其中多少时间在等人」。
-  let waitMs = 0
-  if (tool.manifest.confirmation?.required === true) {
-    // 铸牌与验签必须用同一个摘要值：算一次、两处共用，各算一次只会在将来某次改动后悄悄分叉。
-    const argsDigest = confirmationArgsDigest(call.args)
-    const outcome = await confirmGate(ctx, tool, call, stepIndex, argsDigest)
-    waitMs = outcome.waitMs
-    // 闸门之后重新起表：等人那段时间已经在 `waitMs` 里，再算进 `elapsedMs` 就是把两件事记成一笔。
-    started = clock()
-    if (!outcome.ok) {
-      const { code, reason, details } = outcome.failure
-      return fail(tool, code, reason, details, undefined, undefined, waitMs)
-    }
+  // 写类禁止并行（决策 52）：同一 run 内已有未结算的写调用时，这一笔直接拒，不排进闸门去等。
+  // 读类不进槽，并行读是正常用法。
+  const slot = admitWrite(ctx, tool.manifest, stepIndex)
+  if (!slot.ok) {
+    // 键名带 `holder`：同一行里 `tool` 是「这一笔想调什么」，`details.tool` 曾经是「在飞那笔是
+    // 什么」——同名不同义，读审计的人几乎必然会认错一次。
+    return fail(tool, 'PRECONDITION_FAILED', 'WRITE_IN_FLIGHT', {
+      holderTool: slot.holder.tool,
+      holderStepIndex: slot.holder.stepIndex,
+      // 只给码，模型看到的是一句它无法行动的判决；这句提示是它下一轮唯一能照着做的事。
+      hint: `a second write cannot start until the first one settles: ${slot.holder.tool} at step ${slot.holder.stepIndex} is still in flight`,
+    })
   }
 
-  const idempotency = 'idempotency' in tool.manifest ? tool.manifest.idempotency : undefined
-  if (idempotency?.required === true && !call.idempotencyKey) {
-    return fail(tool, 'INVALID_ARGUMENT', 'IDEMPOTENCY_KEY_REQUIRED', { tool: tool.manifest.name })
-  }
-
-  // 前端平面在这里与后端分手：上面那一段（授权、组合、入参、确认、幂等）两边同路，
-  // 下面每一行都是「准备把请求发出去」。前端平面不出站、不核验，产出的是给界面执行的指令。
-  if (tool.manifest.executionPlane === 'frontend') {
-    const route = call.args.route
-    if (typeof route !== 'string' || route.length === 0) {
-      return fail(tool, 'INVALID_ARGUMENT', 'NAVIGATE_ROUTE_MISSING', { tool: tool.manifest.name })
+  try {
+    // 确认等待时长：只在这一处累加，成功/失败都带出去，tool.end 才有「其中多少时间在等人」。
+    let waitMs = 0
+    if (tool.manifest.confirmation?.required === true) {
+      // 铸牌与验签必须用同一个摘要值：算一次、两处共用，各算一次只会在将来某次改动后悄悄分叉。
+      const argsDigest = confirmationArgsDigest(call.args)
+      const outcome = await confirmGate(ctx, tool, call, stepIndex, argsDigest)
+      waitMs = outcome.waitMs
+      // 闸门之后重新起表：等人那段时间已经在 `waitMs` 里，再算进 `elapsedMs` 就是把两件事记成一笔。
+      started = clock()
+      if (!outcome.ok) {
+        const { code, reason, details } = outcome.failure
+        return fail(tool, code, reason, details, undefined, undefined, waitMs)
+      }
     }
 
-    // 白名单只在 prompt 里等于没有白名单：模型完全可能拼出一个「看起来合理」的路径。
-    // 没声明（`undefined`）就不校验，声明的运行与今天的行为完全一致。
-    if (ctx.routes !== undefined && !ctx.routes.includes(route)) {
-      return fail(tool, 'INVALID_ARGUMENT', 'NAVIGATE_ROUTE_UNKNOWN', { route })
+    const idempotency = 'idempotency' in tool.manifest ? tool.manifest.idempotency : undefined
+    if (idempotency?.required === true && !call.idempotencyKey) {
+      return fail(tool, 'INVALID_ARGUMENT', 'IDEMPOTENCY_KEY_REQUIRED', { tool: tool.manifest.name })
     }
 
-    const query = navigateQuery(call.args.query)
-    if (call.args.query !== undefined && query === undefined) {
-      return fail(tool, 'INVALID_ARGUMENT', 'NAVIGATE_QUERY_INVALID', { tool: tool.manifest.name })
+    // 前端平面在这里与后端分手：上面那一段（授权、组合、入参、确认、幂等）两边同路，
+    // 下面每一行都是「准备把请求发出去」。前端平面不出站、不核验，产出的是给界面执行的指令。
+    if (tool.manifest.executionPlane === 'frontend') {
+      const route = call.args.route
+      if (typeof route !== 'string' || route.length === 0) {
+        return fail(tool, 'INVALID_ARGUMENT', 'NAVIGATE_ROUTE_MISSING', { tool: tool.manifest.name })
+      }
+
+      // 白名单只在 prompt 里等于没有白名单：模型完全可能拼出一个「看起来合理」的路径。
+      // 没声明（`undefined`）就不校验，声明的运行与今天的行为完全一致。
+      if (ctx.routes !== undefined && !ctx.routes.includes(route)) {
+        return fail(tool, 'INVALID_ARGUMENT', 'NAVIGATE_ROUTE_UNKNOWN', { route })
+      }
+
+      const query = navigateQuery(call.args.query)
+      if (call.args.query !== undefined && query === undefined) {
+        return fail(tool, 'INVALID_ARGUMENT', 'NAVIGATE_QUERY_INVALID', { tool: tool.manifest.name })
+      }
+
+      if (ctx.navigate === undefined) {
+        // 没有出口等于这条指令谁也收不到。此时报成功，审计与事件流会一起说「跳转了」，
+        // 而界面什么都没发生——比一次明确的失败难查得多。
+        return fail(tool, 'INTERNAL', 'NAVIGATE_SINK_MISSING', { tool: tool.manifest.name })
+      }
+
+      /**
+       * 载荷里的调用 id：面板按它把跳转挂到工具卡上，也是「同轮跳同一页两次」的唯一区分依据。
+       *
+       * pi 那条通道会把调用 id 交进来；直接调 `runTool` 的嵌入方没有，用步号合成一个
+       * 同 run 内唯一的值——「缺一个 id」不该让指令发不出去，但也不能留空。
+       */
+      const toolCallId = call.toolCallId !== undefined && call.toolCallId.length > 0 ? call.toolCallId : `step-${stepIndex}`
+
+      const payload: UiNavigatePayload = { toolCallId, route, ...(query === undefined ? {} : { query }) }
+      // `ok` 的含义是「指令已下发」，不是「页面已打开」：跳转发生在前端，内核无从得知。
+      ctx.navigate(payload)
+
+      const elapsedMs = clock() - started
+      const auditId = nextAuditId()
+      const input = sampleInput(tool, call.args)
+
+      // 审计行照常落：`httpStatus` 与 `output` 都没有——没有出站，也没有可采样的响应体。
+      await ctx.audit.write({
+        ...auditHead(ctx, auditId),
+        tool: tool.manifest.name,
+        riskLevel: tool.manifest.riskLevel,
+        ok: true,
+        // 「已下发」不是「已渲染」：前端崩了也不会有人回报，所以这里不等 ack——
+        // 等 ack 会把前端崩溃变成一条永远悬挂的 run。
+        reason: withRedactFlag('NAVIGATE_DISPATCHED', input.redactFailed),
+        inputHash: hashInput(call.args),
+        elapsedMs,
+        stepIndex,
+        ...(input.input === undefined ? {} : { input: input.input }),
+        ...auditTail(tool),
+      })
+
+      return { ok: true, tool: tool.manifest.name, data: payload, elapsedMs, auditId, waitMs }
     }
 
-    if (ctx.navigate === undefined) {
-      // 没有出口等于这条指令谁也收不到。此时报成功，审计与事件流会一起说「跳转了」，
-      // 而界面什么都没发生——比一次明确的失败难查得多。
-      return fail(tool, 'INTERNAL', 'NAVIGATE_SINK_MISSING', { tool: tool.manifest.name })
+    const mapping: MappingContext = {
+      args: call.args,
+      actor: { id: ctx.actor.id },
+      task: { id: ctx.task.id },
+    }
+    let request: TransportRequest
+    try {
+      request = buildRequest(tool.binding, mapping, {
+        timeoutMs: tool.manifest.timeoutMs,
+        signal: ctx.signal,
+        idempotencyKey: call.idempotencyKey,
+      })
+    } catch (error) {
+      // 占位缺值在这里就失败：一次出站都不发，避免打到别的资源上。
+      if (error instanceof PathParamMissError) {
+        return fail(tool, 'INVALID_ARGUMENT', 'PATH_PARAM_MISSING', { missing: error.param })
+      }
+      throw error
     }
 
-    /**
-     * 载荷里的调用 id：面板按它把跳转挂到工具卡上，也是「同轮跳同一页两次」的唯一区分依据。
-     *
-     * pi 那条通道会把调用 id 交进来；直接调 `runTool` 的嵌入方没有，用步号合成一个
-     * 同 run 内唯一的值——「缺一个 id」不该让指令发不出去，但也不能留空。
-     */
-    const toolCallId = call.toolCallId !== undefined && call.toolCallId.length > 0 ? call.toolCallId : `step-${stepIndex}`
+    // 幂等键是调用标识，不是重复写的许可：后端不认这个键，重试就是真的重复写。
+    // 所以写类恒发一次，manifest 声明多少都不放宽；读类才按 retry 配置重试。
+    const write = isWriteKind(tool.manifest.kind)
+    const maxAttempts = write ? 1 : Math.max(1, tool.manifest.retry.maxAttempts + 1)
+    const canRetry = !write
+    const retryable = retryableCodesOf(tool.manifest)
+    let response: TransportResponse | undefined
+    let lastError: unknown
 
-    const payload: UiNavigatePayload = { toolCallId, route, ...(query === undefined ? {} : { query }) }
-    // `ok` 的含义是「指令已下发」，不是「页面已打开」：跳转发生在前端，内核无从得知。
-    ctx.navigate(payload)
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      try {
+        response = await ctx.transport.request(request)
+        // `status >= 400` 是前置条件：`httpErrorCode` 对 3xx 也给 `UPSTREAM_UNAVAILABLE`，
+        // 不加这道判断会顺手把重定向也变成可重试，等于扩大默认面。
+        if (response.status >= 400 && canRetry && attempt < maxAttempts - 1 && retryable.has(httpErrorCode(response.status))) {
+          response = undefined
+          continue
+        }
+        break
+      } catch (error) {
+        lastError = error
+        if (!canRetry || attempt === maxAttempts - 1) break
+      }
+    }
+
+    if (!response) {
+      const code = lastError === undefined ? 'UPSTREAM_UNAVAILABLE' : transportErrorCode(lastError)
+      return fail(tool, code, lastError === undefined ? 'UPSTREAM_RETRY_EXHAUSTED' : 'TRANSPORT_ERROR', {
+        message: lastError === undefined ? 'upstream retry exhausted' : describeError(lastError),
+      })
+    }
+
+    if (response.status < 200 || response.status >= 300) {
+      const code = httpErrorCode(response.status)
+      return fail(tool, code, `HTTP_STATUS_${response.status}`, { status: response.status }, response.status, response.data)
+    }
+
+    // 2xx 但不是 JSON：典型是基地址少一段、请求被网关路由成 SPA 页面，网关用 200 回一页登录 HTML。
+    // 不拦这一下，后面 `successWhen` 判 `$.error === 0` 必然不成立，报 `PRECONDITION_FAILED /
+    // SUCCESS_ASSERTION_FAILED`——六条调用全报同一个码，排查方向被带到 token 与参数上。
+    // `contentType` 缺省时**不判定**：没有证据就保真，让老传输层的行为原样保留。
+    if (response.contentType !== undefined && !isJsonContentType(response.contentType)) {
+      return fail(
+        tool,
+        'UPSTREAM_NOT_JSON',
+        'NON_JSON_CONTENT_TYPE',
+        {
+          contentType: response.contentType,
+          // 审计行的 `httpStatus` 记的是「映射后的状态」（502，与 OUTPUT_INVALID 一致）；
+          // 上游真实回的是 2xx，这个事实单独留在 details 里，否则排查时看不到「它居然回了 200」。
+          upstreamStatus: response.status,
+          bodyPreview: previewOf(response.data),
+          hint: 'upstream returned a non-JSON body: a gateway login page or a wrong base URL looks like this (check the binding path and the transport base URL)',
+        },
+        ERROR_HTTP_STATUS.UPSTREAM_NOT_JSON,
+        response.data
+      )
+    }
+
+    let data: unknown
+    // 审计采样点：成功判定之后、extract 之前的原始响应体（不含响应头）。
+    let rawOutput: unknown
+    try {
+      const successWhen = tool.binding.request.successWhen
+      if (successWhen && !safeAssertion(response.data, successWhen)) {
+        return fail(tool, 'PRECONDITION_FAILED', 'SUCCESS_ASSERTION_FAILED', undefined, response.status, response.data)
+      }
+
+      rawOutput = response.data
+
+      // 校验的是**上游原始响应体**（信封），不是投影后的值：`outputSchema` 在真实能力包里描述的是
+      // `error` / `errMsg` / `result` 这层信封，投影形状由 binding 的 `extract` 决定、错了由
+      // `ExtractMissError` 兜。失败响应不会走到这里（`successWhen` 不成立在上面就返回了）。
+      const outputCheck = tool.validateOutput?.(response.data)
+      if (outputCheck !== undefined && !outputCheck.ok) {
+        return fail(
+          tool,
+          'OUTPUT_INVALID',
+          'OUTPUT_SCHEMA_VIOLATION',
+          { schema: 'outputSchema', error: outputCheck.error, upstreamStatus: response.status },
+          ERROR_HTTP_STATUS.OUTPUT_INVALID,
+          response.data
+        )
+      }
+
+      data = applyExtract(tool.binding.request.extract, response.data)
+
+      const verification = await verify(ctx, tool, mapping, stepIndex)
+      if (!verification.ok) {
+        return fail(
+          tool,
+          verification.code ?? 'PRECONDITION_FAILED',
+          verification.reason ?? 'VERIFY_FAILED',
+          verification.details,
+          response.status,
+          response.data
+        )
+      }
+    } catch (error) {
+      // 出站已经发生，必须留下失败审计，不能把异常直接抛给上层。
+      return fail(tool, 'INTERNAL', 'RESPONSE_PROCESSING_FAILED', { message: describeError(error) }, response.status, response.data)
+    }
 
     const elapsedMs = clock() - started
     const auditId = nextAuditId()
     const input = sampleInput(tool, call.args)
+    const output = sampleOutput(tool, rawOutput)
+    // 图表投影取自**原始响应体**（与 `outputSchema` 同一个观察对象）：资产声明的路径写的是后端字段，
+    // 而 `data` 已经被 `extract` 投影过，再按原路径去取多半取不到。
+    // 没声明 `ui.chart` 或取不全时返回 `undefined`——不发先空图，也不影响这次调用的成败。
+    const chartHint = chartHintOf(tool.manifest.ui)
+    const chart = chartHint === undefined ? undefined : projectChart(response.data, chartHint)
 
-    // 审计行照常落：`httpStatus` 与 `output` 都没有——没有出站，也没有可采样的响应体。
     await ctx.audit.write({
       ...auditHead(ctx, auditId),
       tool: tool.manifest.name,
       riskLevel: tool.manifest.riskLevel,
       ok: true,
-      // 「已下发」不是「已渲染」：前端崩了也不会有人回报，所以这里不等 ack——
-      // 等 ack 会把前端崩溃变成一条永远悬挂的 run。
-      reason: withRedactFlag('NAVIGATE_DISPATCHED', input.redactFailed),
+      reason: withRedactFlag(undefined, input.redactFailed || output.redactFailed),
+      httpStatus: response.status,
       inputHash: hashInput(call.args),
       elapsedMs,
       stepIndex,
       ...(input.input === undefined ? {} : { input: input.input }),
+      ...(output.output === undefined ? {} : { output: output.output }),
       ...auditTail(tool),
     })
 
-    return { ok: true, tool: tool.manifest.name, data: payload, elapsedMs, auditId, waitMs }
+    return { ok: true, tool: tool.manifest.name, data, ...(chart === undefined ? {} : { chart }), elapsedMs, auditId, waitMs }
+  } finally {
+    // 等待期间的取消、超时、异常都从这里出去：不在 finally 里注销，一次中止就会把写槽永久占住。
+    slot.release()
   }
-
-  const mapping: MappingContext = {
-    args: call.args,
-    actor: { id: ctx.actor.id },
-    task: { id: ctx.task.id },
-  }
-  let request: TransportRequest
-  try {
-    request = buildRequest(tool.binding, mapping, {
-      timeoutMs: tool.manifest.timeoutMs,
-      signal: ctx.signal,
-      idempotencyKey: call.idempotencyKey,
-    })
-  } catch (error) {
-    // 占位缺值在这里就失败：一次出站都不发，避免打到别的资源上。
-    if (error instanceof PathParamMissError) {
-      return fail(tool, 'INVALID_ARGUMENT', 'PATH_PARAM_MISSING', { missing: error.param })
-    }
-    throw error
-  }
-
-  // 幂等键是调用标识，不是重复写的许可：后端不认这个键，重试就是真的重复写。
-  // 所以写类恒发一次，manifest 声明多少都不放宽；读类才按 retry 配置重试。
-  const write = isWriteKind(tool.manifest.kind)
-  const maxAttempts = write ? 1 : Math.max(1, tool.manifest.retry.maxAttempts + 1)
-  const canRetry = !write
-  const retryable = retryableCodesOf(tool.manifest)
-  let response: TransportResponse | undefined
-  let lastError: unknown
-
-  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-    try {
-      response = await ctx.transport.request(request)
-      // `status >= 400` 是前置条件：`httpErrorCode` 对 3xx 也给 `UPSTREAM_UNAVAILABLE`，
-      // 不加这道判断会顺手把重定向也变成可重试，等于扩大默认面。
-      if (response.status >= 400 && canRetry && attempt < maxAttempts - 1 && retryable.has(httpErrorCode(response.status))) {
-        response = undefined
-        continue
-      }
-      break
-    } catch (error) {
-      lastError = error
-      if (!canRetry || attempt === maxAttempts - 1) break
-    }
-  }
-
-  if (!response) {
-    const code = lastError === undefined ? 'UPSTREAM_UNAVAILABLE' : transportErrorCode(lastError)
-    return fail(tool, code, lastError === undefined ? 'UPSTREAM_RETRY_EXHAUSTED' : 'TRANSPORT_ERROR', {
-      message: lastError === undefined ? 'upstream retry exhausted' : describeError(lastError),
-    })
-  }
-
-  if (response.status < 200 || response.status >= 300) {
-    const code = httpErrorCode(response.status)
-    return fail(tool, code, `HTTP_STATUS_${response.status}`, { status: response.status }, response.status, response.data)
-  }
-
-  // 2xx 但不是 JSON：典型是基地址少一段、请求被网关路由成 SPA 页面，网关用 200 回一页登录 HTML。
-  // 不拦这一下，后面 `successWhen` 判 `$.error === 0` 必然不成立，报 `PRECONDITION_FAILED /
-  // SUCCESS_ASSERTION_FAILED`——六条调用全报同一个码，排查方向被带到 token 与参数上。
-  // `contentType` 缺省时**不判定**：没有证据就保真，让老传输层的行为原样保留。
-  if (response.contentType !== undefined && !isJsonContentType(response.contentType)) {
-    return fail(
-      tool,
-      'UPSTREAM_NOT_JSON',
-      'NON_JSON_CONTENT_TYPE',
-      {
-        contentType: response.contentType,
-        // 审计行的 `httpStatus` 记的是「映射后的状态」（502，与 OUTPUT_INVALID 一致）；
-        // 上游真实回的是 2xx，这个事实单独留在 details 里，否则排查时看不到「它居然回了 200」。
-        upstreamStatus: response.status,
-        bodyPreview: previewOf(response.data),
-        hint: 'upstream returned a non-JSON body: a gateway login page or a wrong base URL looks like this (check the binding path and the transport base URL)',
-      },
-      ERROR_HTTP_STATUS.UPSTREAM_NOT_JSON,
-      response.data
-    )
-  }
-
-  let data: unknown
-  // 审计采样点：成功判定之后、extract 之前的原始响应体（不含响应头）。
-  let rawOutput: unknown
-  try {
-    const successWhen = tool.binding.request.successWhen
-    if (successWhen && !safeAssertion(response.data, successWhen)) {
-      return fail(tool, 'PRECONDITION_FAILED', 'SUCCESS_ASSERTION_FAILED', undefined, response.status, response.data)
-    }
-
-    rawOutput = response.data
-
-    // 校验的是**上游原始响应体**（信封），不是投影后的值：`outputSchema` 在真实能力包里描述的是
-    // `error` / `errMsg` / `result` 这层信封，投影形状由 binding 的 `extract` 决定、错了由
-    // `ExtractMissError` 兜。失败响应不会走到这里（`successWhen` 不成立在上面就返回了）。
-    const outputCheck = tool.validateOutput?.(response.data)
-    if (outputCheck !== undefined && !outputCheck.ok) {
-      return fail(
-        tool,
-        'OUTPUT_INVALID',
-        'OUTPUT_SCHEMA_VIOLATION',
-        { schema: 'outputSchema', error: outputCheck.error, upstreamStatus: response.status },
-        ERROR_HTTP_STATUS.OUTPUT_INVALID,
-        response.data
-      )
-    }
-
-    data = applyExtract(tool.binding.request.extract, response.data)
-
-    const verification = await verify(ctx, tool, mapping, stepIndex)
-    if (!verification.ok) {
-      return fail(
-        tool,
-        verification.code ?? 'PRECONDITION_FAILED',
-        verification.reason ?? 'VERIFY_FAILED',
-        verification.details,
-        response.status,
-        response.data
-      )
-    }
-  } catch (error) {
-    // 出站已经发生，必须留下失败审计，不能把异常直接抛给上层。
-    return fail(tool, 'INTERNAL', 'RESPONSE_PROCESSING_FAILED', { message: describeError(error) }, response.status, response.data)
-  }
-
-  const elapsedMs = clock() - started
-  const auditId = nextAuditId()
-  const input = sampleInput(tool, call.args)
-  const output = sampleOutput(tool, rawOutput)
-  // 图表投影取自**原始响应体**（与 `outputSchema` 同一个观察对象）：资产声明的路径写的是后端字段，
-  // 而 `data` 已经被 `extract` 投影过，再按原路径去取多半取不到。
-  // 没声明 `ui.chart` 或取不全时返回 `undefined`——不发先空图，也不影响这次调用的成败。
-  const chartHint = chartHintOf(tool.manifest.ui)
-  const chart = chartHint === undefined ? undefined : projectChart(response.data, chartHint)
-
-  await ctx.audit.write({
-    ...auditHead(ctx, auditId),
-    tool: tool.manifest.name,
-    riskLevel: tool.manifest.riskLevel,
-    ok: true,
-    reason: withRedactFlag(undefined, input.redactFailed || output.redactFailed),
-    httpStatus: response.status,
-    inputHash: hashInput(call.args),
-    elapsedMs,
-    stepIndex,
-    ...(input.input === undefined ? {} : { input: input.input }),
-    ...(output.output === undefined ? {} : { output: output.output }),
-    ...auditTail(tool),
-  })
-
-  return { ok: true, tool: tool.manifest.name, data, ...(chart === undefined ? {} : { chart }), elapsedMs, auditId, waitMs }
 }
