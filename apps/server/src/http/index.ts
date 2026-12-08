@@ -7,7 +7,7 @@ import { registerEventRoutes } from './routes-events.js'
 import { registerMetaRoutes } from './routes-meta.js'
 import { registerRunRoutes } from './routes-runs.js'
 
-export type { HttpOptions } from './contracts.js'
+export type { CreateTaskOptions, HttpOptions } from './contracts.js'
 
 export function createHttpServer(options: HttpOptions): FastifyInstance {
   const heartbeatMs = options.heartbeatMs ?? 15000

@@ -1,61 +1,101 @@
 import { describe, expect, it } from 'vitest'
 
 import * as root from '../src/index.js'
-import { MemoryRunStore, RunHub, SqliteRunStore } from '../src/index.js'
-import type { CapabilitiesView, EnumSetting, LogLevel, RunHubLogger, RunHubOptions, WriteToolsMode, WithheldCapability } from '../src/index.js'
+import type {
+  CapabilitiesView,
+  CapabilityTool,
+  CreateTaskOptions,
+  DevIdentityOptions,
+  HttpOptions,
+  IdentityErrorCode,
+  IdentityResolver,
+  RequestIdentity,
+  RunHubLogger,
+  RunHubOptions,
+  RunRecord,
+  RunStore,
+  RunTask,
+  WithheldCapability,
+} from '../src/index.js'
 
 /**
- * 类型面的守卫：下面这个签名引用只以类型存在的符号。
+ * 包根的守卫：断言**收窄后的精确集合**，而不是「还剩下些什么」。
  *
- * 它们曾经通过 `http.ts` 的 `export *` 顺带到达包根；模块化搬移后一度消失而
- * 没有任何测试发现（本包 `private`、`dts: false`、仓库内无第二个消费者）。
- * 任何一个符号从包根消失，这里就会编译失败。
+ * 这个包 `private`、不发布 `d.ts`、仓内没有第二个消费者，所以公开面的唯一含义是
+ * 「部署方想在自己的进程里挂起 run API 时能拿到的东西」（见 `src/index.ts` 的注释）。
+ * 多导出一个名字不会有人立刻报错，但会让下一个读包根的人以为那是受支持的契约；
+ * 少导出一个名字则会让部署方的代码在升级后编译不过。两个方向都钉住。
+ *
+ * 类型面靠下面的签名引用：任何类型从包根消失，这个文件就编译不过（`pnpm typecheck` 的两段
+ * 里第二段包含本目录）。
  */
 function describeSurface(input: {
-  capabilities?: CapabilitiesView
-  withheld?: WithheldCapability
+  http?: HttpOptions
+  hubOptions?: RunHubOptions
   logger?: RunHubLogger
-  options?: RunHubOptions
-  enumSetting?: EnumSetting<'off' | 'on'>
-  logLevel?: LogLevel
-  writeToolsMode?: WriteToolsMode
+  store?: RunStore
+  record?: RunRecord
+  resolver?: IdentityResolver
+  identity?: RequestIdentity
+  identityCode?: IdentityErrorCode
+  devOptions?: DevIdentityOptions
+  capabilities?: CapabilitiesView
+  tool?: CapabilityTool
+  withheld?: WithheldCapability
+  task?: RunTask
+  taskOptions?: CreateTaskOptions
 }): string {
   return Object.keys(input).join(',')
 }
 
 describe('package export surface', () => {
-  it('keeps the values the deployment and the tests import from the root', () => {
-    expect(typeof RunHub).toBe('function')
-    expect(typeof SqliteRunStore).toBe('function')
-    expect(typeof MemoryRunStore).toBe('function')
+  it('exports exactly the values an embedder needs to mount the run API', () => {
+    expect(Object.keys(root).sort()).toEqual([
+      'IdentityError',
+      'MemoryRunStore',
+      'RunHub',
+      'SqliteRunStore',
+      'createDevIdentityResolver',
+      'createHeaderIdentityResolver',
+      'createHttpServer',
+    ])
   })
 
-  /**
-   * 终态判定是纯函数，住在 `run/terminal.ts`；它靠 `run/index.ts` 的 re-export 才到达包根。
-   * 删掉那两行 re-export 时全仓测试曾经全绿（只有 typecheck 会红），所以这里逐个钉值。
-   */
-  it('keeps the terminal decision helpers the runner imports from the root', () => {
-    expect(typeof root.resolveRunStatus).toBe('function')
-    expect(typeof root.resolveTerminalOutcome).toBe('function')
+  it('keeps the values as values, not as types only', () => {
+    expect(typeof root.createHttpServer).toBe('function')
+    expect(typeof root.RunHub).toBe('function')
+    expect(typeof root.SqliteRunStore).toBe('function')
+    expect(typeof root.MemoryRunStore).toBe('function')
+    expect(typeof root.createHeaderIdentityResolver).toBe('function')
+    expect(typeof root.createDevIdentityResolver).toBe('function')
+    expect(typeof root.IdentityError).toBe('function')
   })
 
-  it('keeps the capability types reachable from the root', () => {
+  it('keeps the mount surface reachable as types', () => {
     expect(describeSurface({})).toBe('')
   })
 
   /**
-   * env 收口之后，配置读取的入口全在这里：`env.ts` 被拆成目录、退出点搬到 `src/exit.ts`。
-   * 仓内消费者（`dev/smoke*`、`assembly/*`）都从包根取，少一个名字就只会在启动时才炸。
+   * 反向判据：**内部装配用的东西不许从包根出去**。它们曾经通过 `export *` 顺带到达包根，
+   * 于是「包根有什么」等于「哪天谁写了什么」——环境变量读取、退出点、终态纯函数都算过。
    */
-  it('keeps the configuration surface the scripts and the assembly import', () => {
-    expect(typeof root.readEnum).toBe('function')
-    expect(typeof root.requireEnum).toBe('function')
-    expect(root.SCOPE_POLICY.variable).toBe('LODESTAR_SCOPE_POLICY')
-    expect(root.WRITE_TOOLS.variable).toBe('LODESTAR_WRITE_TOOLS')
-    expect(root.LOG_LEVEL.variable).toBe('LOG_LEVEL')
-    expect(root.DEFAULT_LOG_LEVEL).toBe('info')
-    expect(typeof root.exitProcess).toBe('function')
-    expect(typeof root.exitWithMessage).toBe('function')
-    expect(typeof root.databaseBanner).toBe('function')
+  it('does not hand out the assembly internals', () => {
+    for (const name of [
+      'bootstrap',
+      'readSettings',
+      'REQUIRED_ENV_VARS',
+      'readEnum',
+      'requireEnum',
+      'exitProcess',
+      'exitWithMessage',
+      'databaseBanner',
+      'resolveRunStatus',
+      'resolveTerminalOutcome',
+      'loadCapsetFromDisk',
+      'createAgentRunner',
+      'createModelService',
+    ]) {
+      expect(root).not.toHaveProperty(name)
+    }
   })
 })
