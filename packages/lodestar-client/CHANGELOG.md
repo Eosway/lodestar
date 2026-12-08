@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.2.0-rc.2](https://github.com/eosway/lodestar/compare/lodestar-client@0.2.0-rc.1...lodestar-client@0.2.0-rc.2) (2026-12-08)
+
+### Features
+
+- publish the capability surface shape and read it from the client ([ea610a0](https://github.com/eosway/lodestar/commit/ea610a0a9e5ffa3cc7af9aeeb7e53e3bb92b6073))
+
 ## [0.2.0-rc.1](https://github.com/eosway/lodestar/compare/lodestar-client@0.1.0...lodestar-client@0.2.0-rc.1) (2026-12-07)
 
 ### ⚠ BREAKING CHANGES

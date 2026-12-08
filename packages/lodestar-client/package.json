@@ -1,6 +1,6 @@
 {
   "name": "@eosway/lodestar-client",
-  "version": "0.2.0-rc.1",
+  "version": "0.2.0-rc.2",
   "description": "Framework-agnostic client for the Lodestar protocol: create runs, subscribe to SSE events and query runs.",
   "type": "module",
   "license": "Apache-2.0",

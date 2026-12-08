@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.0-rc.2](https://github.com/eosway/lodestar/compare/lodestar-spec@0.2.0-rc.1...lodestar-spec@0.2.0-rc.2) (2026-12-08)
+
+### Features
+
+- publish the capability surface shape and read it from the client ([ea610a0](https://github.com/eosway/lodestar/commit/ea610a0a9e5ffa3cc7af9aeeb7e53e3bb92b6073))
+- name a non-JSON upstream response, and keep tool details in one type ([cf43363](https://github.com/eosway/lodestar/commit/cf43363d1cf8e4afeb1eeff2cca0ebd658bafa09))
+
 ## [0.2.0-rc.1](https://github.com/eosway/lodestar/compare/lodestar-spec@0.1.0...lodestar-spec@0.2.0-rc.1) (2026-12-07)
 
 ### ⚠ BREAKING CHANGES

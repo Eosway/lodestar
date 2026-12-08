@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.2.0-rc.2](https://github.com/eosway/lodestar/compare/lodestar-vue@0.2.0-rc.1...lodestar-vue@0.2.0-rc.2) (2026-12-08)
+
+_No public changes since 0.2.0-rc.1._
+
 ## [0.2.0-rc.1](https://github.com/eosway/lodestar/compare/lodestar-vue@0.1.0...lodestar-vue@0.2.0-rc.1) (2026-12-07)
 
 ### ⚠ BREAKING CHANGES
