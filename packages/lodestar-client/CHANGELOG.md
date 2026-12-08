@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.2.0](https://github.com/eosway/lodestar/compare/lodestar-client@0.1.0...lodestar-client@0.2.0) (2026-12-08)
+
+_First stable release of the 0.2 line: folds in everything from `0.2.0-rc.1` and `0.2.0-rc.2`._
+
+### ⚠ BREAKING CHANGES
+
+- **`ToolInvocationSummary.purpose` and `AuditEvent.purpose` are
+  gone, and `tool_invocations.purpose` is dropped when an existing database is
+  opened. There is no migration path for the column value because it never carried
+  information, and no way back once dropped.**
+- **the ui.navigate payload names its query string query, not params -
+  params in Vue Router means path segments, and ours never were. The payload also carries
+  the toolCallId of the call that asked, so the panel can tell two identical navigations
+  apart.
+  no migration, direct replacement.**
+
+### Features
+
+- assemble identity headers in the client and rename the composable ([eb86bc4](https://github.com/eosway/lodestar/commit/eb86bc4cdbe955b3f9f944dc5066dbd65b81a966))
+- publish the capability surface shape and read it from the client ([ea610a0](https://github.com/eosway/lodestar/commit/ea610a0a9e5ffa3cc7af9aeeb7e53e3bb92b6073))
+- let the model open a page the client declared ([9f9ae25](https://github.com/eosway/lodestar/commit/9f9ae259a92ffb1b0b9b22145d0d512b40d71f47))
+
 ## [0.2.0-rc.2](https://github.com/eosway/lodestar/compare/lodestar-client@0.2.0-rc.1...lodestar-client@0.2.0-rc.2) (2026-12-08)
 
 ### Features

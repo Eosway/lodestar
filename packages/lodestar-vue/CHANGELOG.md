@@ -1,5 +1,32 @@
 # Changelog
 
+## [0.2.0](https://github.com/eosway/lodestar/compare/lodestar-vue@0.1.0...lodestar-vue@0.2.0) (2026-12-08)
+
+_First stable release of the 0.2 line: folds in everything from `0.2.0-rc.1` and `0.2.0-rc.2`._
+
+### ⚠ BREAKING CHANGES
+
+- **`UseLodestarTaskRunOptions.onEvent` is removed, and the
+  `confirm` / `reject` / `cancel` methods are replaced by `decide(kind, comment?)`.
+  `onEvent` fails silently rather than loudly: a consumer that kept a shadow copy
+  of tool failures must read `tool.code`, `error.value.code` and
+  `confirmationResult.origin === 'abandoned'` instead.**
+- **the ui.navigate payload names its query string query, not params -
+  params in Vue Router means path segments, and ours never were. The payload also carries
+  the toolCallId of the call that asked, so the panel can tell two identical navigations
+  apart.
+  no migration, direct replacement.**
+- **tool.end carries an optional chart field, and a tool declaring
+  ui.chart.kind = scatter now needs a numeric x column.
+  no migration, direct replacement.**
+
+### Features
+
+- assemble identity headers in the client and rename the composable ([eb86bc4](https://github.com/eosway/lodestar/commit/eb86bc4cdbe955b3f9f944dc5066dbd65b81a966))
+- let the model open a page the client declared ([9f9ae25](https://github.com/eosway/lodestar/commit/9f9ae259a92ffb1b0b9b22145d0d512b40d71f47))
+- carry a bounded chart projection on the tool result ([eae5eca](https://github.com/eosway/lodestar/commit/eae5eca35d830d1326f3d0f750063b4910c622c2))
+- project the tool failure code and the confirmation wait onto the tool state ([5c26bf0](https://github.com/eosway/lodestar/commit/5c26bf05bfe02fa19fccb108dd3d059239e27bc2))
+
 ## [0.2.0-rc.2](https://github.com/eosway/lodestar/compare/lodestar-vue@0.2.0-rc.1...lodestar-vue@0.2.0-rc.2) (2026-12-08)
 
 _No public changes since 0.2.0-rc.1._
