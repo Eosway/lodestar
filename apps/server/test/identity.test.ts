@@ -121,4 +121,26 @@ describe('createDevIdentityResolver', () => {
       authorization: 'Bearer dev-token',
     })
   })
+
+  it('refuses an empty actor id instead of failing every request later', () => {
+    // 从 500 里找原因太远：配置写错就在构造时报出来。
+    expect(() => createDevIdentityResolver({ id: '  ', permissions: [] })).toThrow(IdentityError)
+    expect(() => createDevIdentityResolver({ id: '  ', permissions: [] })).toThrow(/ACTOR_ID/)
+  })
+
+  it('refuses permissions that are not an array', () => {
+    const broken = { id: 'dev-user', permissions: 'alarm:read' } as unknown as {
+      id: string
+      permissions: readonly string[]
+    }
+
+    expect(() => createDevIdentityResolver(broken)).toThrow(/ACTOR_PERMISSIONS/)
+  })
+
+  it('trims the id so a padded value cannot shadow the real one', () => {
+    const identity = createDevIdentityResolver({ id: ' dev-user ', permissions: [] }).resolve(request({}))
+
+    expect(identity.actor.id).toBe('dev-user')
+    expect(identity.actor.name).toBe('dev-user')
+  })
 })

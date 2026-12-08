@@ -89,11 +89,24 @@ export interface DevIdentityOptions {
   readonly authorization?: string
 }
 
-/** 仅用于本地开发；生产环境不得启用。 */
+/**
+ * 仅用于本地开发；生产环境不得启用。
+ *
+ * 这里的取值在构造时就校验：dev 模式的配置写错（`id` 缺失、`permissions` 不是数组）如果放过去，
+ * 会得到一个 `actor.id === undefined` 的解析器，错误要到每个请求的 500 里才现身。
+ */
 export function createDevIdentityResolver(options: DevIdentityOptions): IdentityResolver {
+  const id = typeof options.id === 'string' ? options.id.trim() : ''
+  if (id.length === 0) {
+    throw new IdentityError('invalid_identity', 'ACTOR_ID 不能为空：dev 身份需要一个非空的 actor id')
+  }
+  if (!Array.isArray(options.permissions)) {
+    throw new IdentityError('invalid_identity', 'ACTOR_PERMISSIONS 必须是权限名数组')
+  }
+
   return {
     resolve: () => ({
-      actor: { id: options.id, name: options.name ?? options.id, permissions: [...options.permissions] },
+      actor: { id, name: options.name ?? id, permissions: [...options.permissions] },
       authorization: options.authorization,
     }),
   }
