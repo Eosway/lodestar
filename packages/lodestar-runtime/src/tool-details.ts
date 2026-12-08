@@ -25,10 +25,15 @@ export interface AgentToolDetails {
 /**
  * 失败臂的 `details`。
  *
- * 失败没有「出站耗时」也没有图表投影：出站前的失败根本没出站，出站后的失败要看去审计表。
- * 只带 `waitMs`，因为「这次失败是不是在等人」是模型与面板唯一需要知道的时间事实。
+ * 两个时间字段与成功臂同义，口径必须一致——否则 `tool.end.elapsedMs` 会在成功时表示「出站 + 核验」、
+ * 在失败时退回 pi 的墙钟（含确认停留），面板上同一个位置出现两个含义：
+ * - `elapsedMs`：闸门之后的「出站 + 核验」耗时；闸门之前就失败（步数上限、授权、入参、确认被拒）时为 0；
+ * - `waitMs`：在确认闸门里等人的时长。
+ *
+ * 失败臂没有 `auditId`/`truncated`/`chart`：那三样只属于「跑完并有结果」的那次调用。
  */
 export interface AgentToolFailureDetails {
+  readonly elapsedMs: number
   readonly waitMs: number
 }
 

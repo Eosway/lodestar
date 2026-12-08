@@ -64,7 +64,9 @@ export function toAgentTool(tool: RegisteredTool, ctx: RuntimeContext): AgentToo
         // 而不是抛错。抛错会让 pi 走 `createErrorToolResult(error.message)`，只留一段文本、
         // 丢掉 `details`——`waitMs` 就从那里消失，`tool.end` 只能报 0，与「取消/超时也照实记」
         // 的承诺相反。pi 的 `AgentToolResult.isError` 就是为这条路径准备的。
-        const failureDetails: AgentToolFailureDetails = { waitMs: result.waitMs }
+        // `elapsedMs` 与成功臂同一个口径（闸门之后的「出站 + 核验」），只是失败时它通常很小或为 0：
+        // 少了它，翻译层就会退回 pi 的 `durationMs`（含确认停留），同一个字段在成败两条路径上变成两个意思。
+        const failureDetails: AgentToolFailureDetails = { elapsedMs: result.elapsedMs, waitMs: result.waitMs }
         return {
           content: [{ type: 'text' as const, text: describeFailure(result.code, result.reason, result.details) }],
           details: failureDetails,

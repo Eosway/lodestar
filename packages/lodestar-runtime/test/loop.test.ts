@@ -180,18 +180,110 @@ describe('toAgentTool', () => {
       expect((result.content[0] as { text: string }).text).toContain(code)
       // 这条是缺陷的靶心：抛错时 `details` 被 pi 换掉，`waitMs` 只能报 0。
       expect(result.details).toMatchObject({ waitMs: 30 })
+      // 失败臂也带 `elapsedMs`：闸门之后立刻失败，所以是 0（不是「进门到现在」的 30）。
+      expect(result.details).toMatchObject({ elapsedMs: 0 })
 
       // 再看事件层：pi 把返回的 result 原样放进 `tool_execution_end`，翻译层必须把它读出来。
+      // `durationMs: 2400` 是 pi 的墙钟（含人停留的 30 + 其它开销的模拟值）：事件里必须是工具耗时 0，
+      // 而不是这个数——否则同一个字段在成功与失败两条路径上变成两个意思。
       const translator = new EventTranslator({ runId: 'run-1', now: () => new Date('2026-12-07T04:00:00.000Z') })
       const [end] = translator.translate({
         type: 'tool_execution_end',
         toolCallId: 'call-wait',
         toolName: 'alarm.close',
         isError: result.isError === true,
-        durationMs: 120,
+        durationMs: 2400,
         result,
       } as never)
-      expect(end?.payload).toMatchObject({ ok: false, waitMs: 30 })
+      expect(end?.payload).toMatchObject({ ok: false, waitMs: 30, elapsedMs: 0 })
+    })
+  })
+
+  describe('failed calls report the tool time, not the wall clock', () => {
+    /**
+     * 两次出站（写 + 核验）都推进可控时钟，`elapsedMs` 就是这两段之和；
+     * pi 的 `durationMs` 故意给一个大数（2400），用来区分「工具耗时」与「墙钟」。
+     */
+    it('keeps the outbound plus verify time when the post-write check fails', async () => {
+      const verifiedManifest = {
+        ...closeManifest,
+        name: 'alarm.dispatch',
+        confirmation: undefined,
+      } as unknown as ToolManifest
+      const verifiedBinding: Binding = {
+        tool: 'alarm.dispatch',
+        request: {
+          type: 'http',
+          method: 'POST',
+          path: '/api/alert/dispatch',
+          successWhen: { path: '$.code', equals: 0 },
+        },
+        verify: { tool: 'alarm.query', args: {}, expect: { path: '$.data.status', equals: 'closed' } },
+      }
+
+      let clock = 1_000_000
+      const ctx: RuntimeContext = {
+        ...buildContext(['alarm:read', 'alarm:close']),
+        registry: new ToolRegistry()
+          .register({ manifest: queryManifest, binding: queryBinding })
+          .register({ manifest: verifiedManifest, binding: verifiedBinding }),
+        now: () => clock,
+        transport: {
+          async request(request: TransportRequest) {
+            const isVerify = request.path === '/api/alert/data/list'
+            clock += isVerify ? 3 : 5
+            return isVerify ? { status: 200, data: { code: 0, data: { status: 'open' } } } : { status: 200, data: { code: 0 } }
+          },
+        },
+      }
+
+      const result = await toAgentTool(ctx.registry.get('alarm.dispatch')!, ctx).execute('call-verify', {})
+
+      expect(result.isError).toBe(true)
+      expect((result.content[0] as { text: string }).text).toContain('VERIFY_ASSERTION_FAILED')
+      expect(result.details).toMatchObject({ elapsedMs: 8, waitMs: 0 })
+
+      const translator = new EventTranslator({ runId: 'run-1', now: () => new Date('2026-12-07T04:00:00.000Z') })
+      const [end] = translator.translate({
+        type: 'tool_execution_end',
+        toolCallId: 'call-verify',
+        toolName: 'alarm.dispatch',
+        isError: true,
+        durationMs: 2400,
+        result,
+      } as never)
+      expect(end?.payload).toMatchObject({ ok: false, elapsedMs: 8, waitMs: 0 })
+    })
+
+    it('reports zero elapsed time when the call was blocked before it could leave', async () => {
+      let clock = 1_000_000
+      let step = 0
+      const ctx: RuntimeContext = {
+        ...buildContext(['alarm:read']),
+        now: () => clock,
+        steps: { next: () => (step += 1) },
+        maxToolCalls: 1,
+      }
+      const tool = toAgentTool(ctx.registry.get('alarm.query')!, ctx)
+
+      await tool.execute('call-1', {})
+      clock += 900 // 模型在两次工具调用之间想了 900ms：那是墙钟，不属于任何一次工具执行。
+      const blocked = await tool.execute('call-2', {})
+
+      expect(blocked.isError).toBe(true)
+      expect((blocked.content[0] as { text: string }).text).toContain('TOOL_CALL_LIMIT_EXCEEDED')
+      expect(blocked.details).toMatchObject({ elapsedMs: 0, waitMs: 0 })
+
+      const translator = new EventTranslator({ runId: 'run-1', now: () => new Date('2026-12-07T04:00:00.000Z') })
+      const [end] = translator.translate({
+        type: 'tool_execution_end',
+        toolCallId: 'call-2',
+        toolName: 'alarm.query',
+        isError: true,
+        durationMs: 900,
+        result: blocked,
+      } as never)
+      expect(end?.payload).toMatchObject({ ok: false, elapsedMs: 0, waitMs: 0 })
     })
   })
 })
