@@ -20,7 +20,9 @@ export function registerRunRoutes(app: FastifyInstance, options: HttpOptions): v
       return reply.code(400).send({ error: 'invalid_input', message: 'body.input 必须是非空字符串' })
     }
     if (input.length > maxInputLength) {
-      return reply.code(413).send({ error: 'input_too_large', message: `body.input 不能超过 ${maxInputLength} 个字符` })
+      // 400 而不是 413：413 在浏览器与面板里是「负载过大」的通用语义，会被统一映射成网络错误，
+      // 用户看不出是输入超限。码仍是 input_too_large，调用方按 error 码分流。
+      return reply.code(400).send({ error: 'input_too_large', message: `body.input 不能超过 ${maxInputLength} 个字符` })
     }
 
     const routes = readRoutes(body?.routes)

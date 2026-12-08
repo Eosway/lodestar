@@ -1301,6 +1301,22 @@ describe('POST /runs 的 routes 声明', () => {
     expect(result.options).toBeUndefined()
   })
 
+  it('refuses an over-long input with the same 400 the route list uses', async () => {
+    const result = await submit({ input: 'x'.repeat(2001) })
+
+    // 与 routes_too_large 同一口径：413 会被当成网络错误，用户看不出是输入超限。
+    expect(result.status).toBe(400)
+    expect(result.error).toBe('input_too_large')
+    expect(result.message).toContain('2000')
+    expect(result.options).toBeUndefined()
+  })
+
+  it('accepts an input of exactly the limit', async () => {
+    const result = await submit({ input: 'x'.repeat(2000) })
+
+    expect(result.status).toBe(202)
+  })
+
   it('refuses a page whose path is not absolute', async () => {
     const result = await submit({ input: '你好', routes: [{ path: 'alarm/allAlarm' }] })
 
