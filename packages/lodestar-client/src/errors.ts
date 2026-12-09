@@ -7,10 +7,19 @@ import { ERROR_CODES, isRetryable, type ErrorCode } from '@eosway/lodestar-spec'
  * 线上来自 `apps/server/src/http.ts` 的 `reply.send({ error: '…' })`：
  *
  * - `run_archived`：归档 run 的事件端点 404；
+ * - `run_finished` / `run_not_found`：run 级拒绝（确认端点撞上已终态的 run、run 不存在或不属于本身份）；
  * - `missing_*` / `invalid_identity`：`identity.ts` 的身份头校验 401；
  * - `confirmation_*` / `invalid_decision`：确认端点的 404 / 409 / 503 / 400；
  * - `conversation_*` / `invalid_title` / `invalid_limit` / `invalid_include_archived` / `invalid_after_seq`
- *   / `invalid_conversation_id`：会话端点的单路由错误，与确认端点同层。
+ *   / `invalid_conversation_id`：会话端点的单路由错误，与确认端点同层；
+ * - `invalid_status` / `invalid_after` / `invalid_offset` / `invalid_ok`：runs/events 查询与取消端点的参数错误；
+ * - `invalid_routes` / `routes_too_large` / `invalid_input` / `input_too_large` / `invalid_idempotency_key`：
+ *   `POST /runs` 的请求体校验；
+ * - `capabilities_unavailable`：`GET /capabilities` 拿不到能力快照。
+ *
+ * 这张表**有守卫**：`scripts/check-wire-codes.mjs`（挂在根 `typecheck` 上）会扫服务端的三个采集源
+ * （`error: '…'` 字面量、`IdentityErrorCode` 联合类型、`send({ error: <标识符> })` 调用点），
+ * 服务端发得出而这里没有的码会让门禁红——加码时不用记着改哪张表。
  *
  * 客户端必须能判别它们，否则 `run_archived` 会退化成 `NOT_FOUND`、`missing_permissions` 会退化成
  * `UNAUTHENTICATED`、`confirmation_already_decided` 会退化成 `CONFLICT`——调用方就分不清
@@ -23,15 +32,27 @@ import { ERROR_CODES, isRetryable, type ErrorCode } from '@eosway/lodestar-spec'
  * 而这些都是单端点、单状态码的路由错误，不是任务生命周期错误。它们只在 client 侧判别，不进公开错误码表。
  */
 export const WIRE_ERROR_CODES = [
+  // ── run 级 ──
+  // 归档 run 的事件端点 404：提示「事件已归档」，不要当成任务失败。
   'run_archived',
+  // 确认端点遇到已终态的 run：调用方应改用查询（getRun）校正状态，重发确认只会再撞一次。
+  'run_finished',
+  // run 不存在或不属于当前身份（服务端对两者同一个 404，不泄漏存在性）：提示「任务不存在」。
+  'run_not_found',
+
+  // ── 身份头 ──
   'missing_identity',
   'missing_credential',
   'missing_permissions',
   'invalid_identity',
+
+  // ── 确认 ──
   'confirmation_not_found',
   'confirmation_already_decided',
   'confirmation_unavailable',
   'invalid_decision',
+
+  // ── 会话 ──
   'conversation_not_found',
   'conversation_busy',
   'invalid_conversation_id',
@@ -39,6 +60,34 @@ export const WIRE_ERROR_CODES = [
   'invalid_limit',
   'invalid_include_archived',
   'invalid_after_seq',
+
+  // ── 请求体级（runs / events 的查询参数与取消体）──
+  // `after` 游标不是非负整数：调用方重新从头取，别重试同一个游标。
+  'invalid_after',
+  // `offset` 不是非负整数：同上，按第一页重取。
+  'invalid_offset',
+  // 取消体的 `ok` 不是布尔：修请求体，重试同一个 body 没有意义。
+  'invalid_ok',
+  // 批量改的状态不是合法词表项：把状态名换成 spec 的 `TaskStatus`。
+  'invalid_status',
+
+  // ── 路由声明 ──
+  // `routes` 结构不合法（不是数组、缺 path/title）：修清单再发。
+  'invalid_routes',
+  // 清单超过服务端字节上限：裁剪后重发，不要把同一个清单原样重试。
+  'routes_too_large',
+
+  // ── 通用入参 ──
+  // 输入超长（含请求体总长）：裁剪后重发。
+  'input_too_large',
+  // 幂等键形态不合规：换一个键重发；复用同一个键会一直 400。
+  'invalid_idempotency_key',
+  // `input` 缺失或空白：补上正文，这是调用方的编程错误。
+  'invalid_input',
+
+  // ── 能力 ──
+  // 服务端拿不到能力快照：提示「能力暂不可用」并允许稍后重试（5xx，可重试）。
+  'capabilities_unavailable',
 ] as const
 
 export type WireErrorCode = (typeof WIRE_ERROR_CODES)[number]

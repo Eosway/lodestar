@@ -1,7 +1,7 @@
 import type { SseEnvelope } from '@eosway/lodestar-spec'
 import { describe, expect, it, vi } from 'vitest'
 
-import { LodestarError, createLodestarClient, type ConfirmRunInput } from '../src/index.js'
+import { LodestarError, WIRE_ERROR_CODES, createLodestarClient, type ConfirmRunInput, type WireErrorCode } from '../src/index.js'
 import type {
   ConversationDetail,
   ConversationListFilter,
@@ -679,4 +679,68 @@ it('the contract entry re-exports all nine conversation types', () => {
   // 上面那段 `import type … from '../src/contract.js'` 先红。
   const surface: ContractConversationTypes | undefined = undefined
   expect(surface).toBeUndefined()
+})
+
+describe('wire error code table', () => {
+  /**
+   * 服务端能发、表里此前没有、于是退化成 `HTTP_ERROR` 的那 12 个码。
+   *
+   * `satisfies readonly WireErrorCode[]` 是**类型级**守卫：少写一个码、或码拼错，这里就编译不过；
+   * 数组本身的成员数又在运行时核一遍——类型对了但数组漏写时，`bodyCode` 仍会认不出来。
+   */
+  const NEW_CODES = [
+    'run_finished',
+    'run_not_found',
+    'invalid_after',
+    'invalid_offset',
+    'invalid_ok',
+    'invalid_status',
+    'invalid_routes',
+    'routes_too_large',
+    'input_too_large',
+    'invalid_idempotency_key',
+    'invalid_input',
+    'capabilities_unavailable',
+  ] as const satisfies readonly WireErrorCode[]
+
+  it('the twelve new codes are in the table and typed into WireErrorCode', () => {
+    expect(NEW_CODES).toHaveLength(12)
+    for (const code of NEW_CODES) expect(WIRE_ERROR_CODES).toContain(code)
+    // 表里不许有重复：重复项会让「码数」这种计数型守卫（scripts/check-wire-codes.mjs 的黄金计数）失真。
+    expect(new Set(WIRE_ERROR_CODES).size).toBe(WIRE_ERROR_CODES.length)
+  })
+
+  it('run_finished from the confirmation endpoint keeps its own code instead of a status guess', async () => {
+    const client = createLodestarClient({
+      baseUrl: 'https://example.test',
+      fetch: vi.fn(async () => json({ error: 'run_finished' }, 409)) as unknown as typeof fetch,
+    })
+
+    // 删掉表里的 run_finished → 退化成 CONFLICT：details 里仍是原文，但消费方不能只看 code 分支。
+    await expect(client.confirmRun('run-1', 'cf-1', { decision: 'confirm' })).rejects.toMatchObject({
+      code: 'run_finished',
+      status: 409,
+    })
+  })
+
+  it('run_not_found from the cancel endpoint keeps its own code instead of NOT_FOUND', async () => {
+    const client = createLodestarClient({
+      baseUrl: 'https://example.test',
+      fetch: vi.fn(async () => json({ error: 'run_not_found' }, 404)) as unknown as typeof fetch,
+    })
+
+    await expect(client.cancelRun('run-404')).rejects.toMatchObject({ code: 'run_not_found', status: 404 })
+  })
+
+  it('every remaining request-level code reaches LodestarError.code instead of collapsing to HTTP_ERROR', async () => {
+    for (const code of NEW_CODES) {
+      const client = createLodestarClient({
+        baseUrl: 'https://example.test',
+        fetch: vi.fn(async () => json({ error: code }, code === 'capabilities_unavailable' ? 503 : 400)) as unknown as typeof fetch,
+      })
+
+      // 走一条真实端点：解析与端点无关，但钉住的正是「消费方不必读 details 就能按 code 分支」这条收益。
+      await expect(client.listRuns()).rejects.toMatchObject({ code })
+    }
+  })
 })
