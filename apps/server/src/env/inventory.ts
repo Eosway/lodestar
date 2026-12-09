@@ -123,7 +123,7 @@ export const ENV_INVENTORY: readonly EnvVarEntry[] = [
     group: 'service',
     required: false,
     default: HISTORY_LIMITS.maxMessages,
-    purpose: '注入的历史最多几条消息（正整数，一轮恒为两条）；与轮数上限取更紧的那个。',
+    purpose: '注入的历史最多几条消息（不小于 2 的整数，一轮恒为两条）；与轮数上限取更紧的那个。',
   },
   {
     name: 'LODESTAR_HISTORY_MAX_BYTES',

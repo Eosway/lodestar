@@ -186,6 +186,8 @@ describe('compose: settings parsing, where an illegal setting must die before th
     ['LODESTAR_WRITE_TOOLS 非法', { LODESTAR_WRITE_TOOLS: 'yes' }, 'LODESTAR_WRITE_TOOLS'],
     ['LODESTAR_HISTORY_INJECTION 非法', { LODESTAR_HISTORY_INJECTION: 'true' }, 'LODESTAR_HISTORY_INJECTION'],
     ['LODESTAR_HISTORY_MAX_TURNS 非法', { LODESTAR_HISTORY_MAX_TURNS: '0' }, 'LODESTAR_HISTORY_MAX_TURNS'],
+    // 一轮恒为两条消息：上限 1 等于每轮都装不下，注入会一条不剩地空转——这种配置不该合法。
+    ['LODESTAR_HISTORY_MAX_MESSAGES 小于一轮', { LODESTAR_HISTORY_MAX_MESSAGES: '1' }, 'LODESTAR_HISTORY_MAX_MESSAGES'],
     ['LODESTAR_SCOPE_POLICY 非法', { LODESTAR_SCOPE_POLICY: 'enforce' }, 'LODESTAR_SCOPE_POLICY'],
     ['IDENTITY_MODE 非法', { IDENTITY_MODE: 'oidc' }, 'IDENTITY_MODE'],
     ['生产环境禁用 dev 身份', { IDENTITY_MODE: 'dev', NODE_ENV: 'production' }, '生产环境禁止'],

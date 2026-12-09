@@ -50,11 +50,15 @@ interface RawTurn {
 }
 
 /**
- * 把消息流切成轮次：一条 user 紧接一条 assistant 才算一轮。
+ * 把消息流切成轮次：一条 user 紧接一条 assistant，**且两条同属一个 run**，才算一轮。
  *
- * 不按 `runId` 分组而是靠相邻关系：两者本应一致，但「消息属于会话、runId 只是溯源指针」
- * 是表结构里的承诺——按相邻关系切，`runId` 缺失的老行也能进历史；反过来按 runId 分组，
- * 缺了它的那一轮就凭空消失了。配对不上的单条（写了一半、或不属任何轮次）直接跳过，不编造。
+ * 相邻关系仍然是骨架，不改成按 `runId` 分组：`runId` 只是溯源指针，分组会把它当成排序键，
+ * 于是会话内的真实顺序（两次 run 交错写进来时）被静默重排。相邻 + 同 run 是交集，
+ * 两种错法都挡得住：缺 `runId` 的老行靠下面的退化规则仍能进历史，而「别人的答复被配成本轮的
+ * 结论」这种错配不会发生——那种错配会让下一轮的模型把 A 轮的答案当成 B 轮的结果。
+ *
+ * 退化规则只在**两侧都没有** `runId` 时成立（老数据，整段没有溯源指针）；只有一侧缺、
+ * 或两侧不相等，一律跳过：那说明这两条消息不属于同一轮，硬配就是编造。
  */
 function pairTurns(messages: readonly ConversationMessageRecord[]): RawTurn[] {
   const turns: RawTurn[] = []
@@ -63,10 +67,17 @@ function pairTurns(messages: readonly ConversationMessageRecord[]): RawTurn[] {
     if (user === undefined || user.role !== 'user') continue
     const assistant = messages[index + 1]
     if (assistant === undefined || assistant.role !== 'assistant') continue
+    if (!sameRun(user.runId, assistant.runId)) continue
     turns.push({ runId: user.runId, user, assistant })
     index += 1
   }
   return turns
+}
+
+/** 两条消息是否同属一轮：两侧都缺 `runId` 是退化到「相邻即同轮」，其余必须相等。 */
+function sameRun(userRunId: string | undefined, assistantRunId: string | undefined): boolean {
+  if (userRunId === undefined && assistantRunId === undefined) return true
+  return userRunId === assistantRunId
 }
 
 /**

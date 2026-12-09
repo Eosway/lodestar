@@ -209,7 +209,9 @@ export function readSettings(env: EnvSource): ParsedSettings {
   // 历史注入的三个上限：`0` 不是「关掉」（开关是 `LODESTAR_HISTORY_INJECTION` 的事），
   // 所以下界取 1——写 0 的人想说的多半是「别注入」，那样表达会被当成配置错误挡下来。
   const historyMaxTurns = readBoundedInteger(env, 'LODESTAR_HISTORY_MAX_TURNS', HISTORY_LIMITS.maxTurns, { min: 1 }, warnings)
-  const historyMaxMessages = readBoundedInteger(env, 'LODESTAR_HISTORY_MAX_MESSAGES', HISTORY_LIMITS.maxMessages, { min: 1 }, warnings)
+  // 下界是 2 不是 1：一轮恒为两条消息，只允许一条等于每轮都装不下，注入会一条不剩地空转
+  // （开关打开、每次收口都读库、prompt 里永远没有历史）。这种配置不该被当成「合法但无效」。
+  const historyMaxMessages = readBoundedInteger(env, 'LODESTAR_HISTORY_MAX_MESSAGES', HISTORY_LIMITS.maxMessages, { min: 2 }, warnings)
   const historyMaxBytes = readBoundedInteger(env, 'LODESTAR_HISTORY_MAX_BYTES', HISTORY_LIMITS.maxBytes, { min: 1 }, warnings)
 
   const logLevel = requireEnum(env, LOG_LEVEL, env.LOG_LEVEL)
