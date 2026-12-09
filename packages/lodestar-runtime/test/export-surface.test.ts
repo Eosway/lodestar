@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest'
 import * as runtime from '../src/index.js'
 import type {
   Actor,
+  AgentHistory,
   AgentToolDetails,
   AgentToolFailureDetails,
   AgentToolResultDetails,
@@ -31,6 +32,7 @@ import type {
   DataScopePolicy,
   DataScopeReport,
   FetchTransportOptions,
+  HistoryTurn,
   InputCheck,
   InputValidator,
   MappingContext,
@@ -70,6 +72,7 @@ type Forbidden = import('../src/index.js').endpointKey
 
 function describeSurface(input: {
   actor?: Actor
+  agenthistory?: AgentHistory
   agenttooldetails?: AgentToolDetails
   agenttoolfailuredetails?: AgentToolFailureDetails
   agenttoolresultdetails?: AgentToolResultDetails
@@ -98,6 +101,7 @@ function describeSurface(input: {
   datascopepolicy?: DataScopePolicy
   datascopereport?: DataScopeReport
   fetchtransportoptions?: FetchTransportOptions
+  historyturn?: HistoryTurn
   inputcheck?: InputCheck
   inputvalidator?: InputValidator
   mappingcontext?: MappingContext
@@ -168,6 +172,7 @@ describe('package export surface', () => {
       'runTool',
       'signConfirmation',
       'summarizeOutput',
+      'toAgentMessages',
       'toAgentTool',
       'toSseFrame',
       'validateManifest',
@@ -180,6 +185,7 @@ describe('package export surface', () => {
     expect(describeSurface({})).toBe('')
     const known: Array<keyof Parameters<typeof describeSurface>[0]> = [
       'actor',
+      'agenthistory',
       'agenttooldetails',
       'agenttoolfailuredetails',
       'agenttoolresultdetails',
@@ -208,6 +214,7 @@ describe('package export surface', () => {
       'datascopepolicy',
       'datascopereport',
       'fetchtransportoptions',
+      'historyturn',
       'inputcheck',
       'inputvalidator',
       'mappingcontext',
@@ -232,7 +239,7 @@ describe('package export surface', () => {
       'transportresponse',
       'uncoveredbinding',
     ]
-    expect(known).toHaveLength(52)
+    expect(known).toHaveLength(54)
   })
 
   it('keeps endpointKey out of the package root', () => {

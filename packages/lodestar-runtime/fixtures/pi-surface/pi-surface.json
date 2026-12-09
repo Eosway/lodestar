@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updatedAt": "2026-12-06",
+  "updatedAt": "2026-12-09",
   "purpose": "登记本仓库对 @earendil-works/pi-* 的全部使用，保证可追踪、可知落点、上游可定位。",
   "packages": {
     "@earendil-works/pi-agent-core": {
@@ -113,7 +113,7 @@
     }
   },
   "boundary": {
-    "allowedFiles": ["src/loop/create-agent.ts", "src/loop/tool-adapter.ts", "src/stream/translate.ts"],
+    "allowedFiles": ["src/loop/create-agent.ts", "src/loop/history.ts", "src/loop/tool-adapter.ts", "src/stream/translate.ts"],
     "note": "pi 只允许出现在 allowedFiles（生产）与 allowedTestFiles（测试替身）；其他包一律不得 import @earendil-works/*。",
     "allowedTestFiles": ["test/loop.test.ts", "test/translate.test.ts"]
   },
@@ -127,6 +127,26 @@
       "usedAt": ["src/loop/create-agent.ts"],
       "impact": "构造函数或事件模型变更会影响 Agent 装配",
       "replaceable": "高"
+    },
+    {
+      "package": "@earendil-works/pi-agent-core",
+      "symbol": "AgentInitialState",
+      "kind": "type",
+      "status": "used",
+      "purpose": "agent 初始状态；`messages` 是历史注入的唯一入口",
+      "usedAt": ["src/loop/create-agent.ts"],
+      "impact": "以 initialState.messages 注入历史轮次，只改转录开头；工具集合与治理链不变，runTool 仍是唯一策略点",
+      "replaceable": "中"
+    },
+    {
+      "package": "@earendil-works/pi-agent-core",
+      "symbol": "AgentMessage",
+      "kind": "type",
+      "status": "used",
+      "purpose": "转录消息类型；历史压成 user/assistant 文本消息",
+      "usedAt": ["src/loop/history.ts"],
+      "impact": "消息形状变更会影响历史注入；该类型只承载文本事实，不含工具载荷",
+      "replaceable": "中"
     },
     {
       "package": "@earendil-works/pi-agent-core",

@@ -1,6 +1,6 @@
-import type { StreamFn } from '@earendil-works/pi-agent-core'
+import { Agent, type AgentOptions, type StreamFn } from '@earendil-works/pi-agent-core'
 import type { Api, Model } from '@earendil-works/pi-ai'
-import { describe, expect, it } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { Binding, ToolManifest } from '@eosway/lodestar-capset'
 
@@ -12,10 +12,34 @@ import {
   runTool,
   toAgentTool,
   type ConfirmationReply,
+  type HistoryTurn,
   type RuntimeContext,
   type Transport,
   type TransportRequest,
 } from '../src/index.js'
+
+/**
+ * 记录 createAgent 交给 pi 的 initialState：这是唯一能观察到「没写 messages 字段」的接缝。
+ * 包一层真 Agent（不是替身），其余行为与生产一致。
+ */
+const recorded = vi.hoisted(() => ({ initialStates: [] as (AgentOptions['initialState'] | undefined)[] }))
+
+vi.mock('@earendil-works/pi-agent-core', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@earendil-works/pi-agent-core')>()
+  class RecordingAgent extends actual.Agent {
+    constructor(options: AgentOptions) {
+      recorded.initialStates.push(options.initialState)
+      super(options)
+    }
+  }
+  return { ...actual, Agent: RecordingAgent }
+})
+
+const fakeStream = (() => {
+  throw new Error('streamFn should not be called during construction')
+}) as unknown as StreamFn
+
+const fakeModel = { id: 'fake-model', provider: 'fake', api: 'openai-completions' } as unknown as Model<Api>
 
 const queryManifest = {
   name: 'alarm.query',
@@ -377,11 +401,9 @@ describe('toAgentTool synthesized idempotency keys', () => {
 })
 
 describe('createAgent', () => {
-  const fakeStream = (() => {
-    throw new Error('streamFn should not be called during construction')
-  }) as unknown as StreamFn
-
-  const fakeModel = { id: 'fake-model', provider: 'fake', api: 'openai-completions' } as unknown as Model<Api>
+  beforeEach(() => {
+    recorded.initialStates.length = 0
+  })
 
   it('attaches every registry tool to the agent', () => {
     const ctx = buildContext(['alarm:read'])
@@ -396,5 +418,134 @@ describe('createAgent', () => {
     const agent = createAgent({ streamFn: fakeStream, model: fakeModel, systemPrompt: '你是航标', ctx })
 
     expect(agent.state.systemPrompt).toContain('航标')
+  })
+
+  it('hands pi exactly the fields it handed it before history existed, byte for byte', () => {
+    const ctx = buildContext(['alarm:read'])
+    createAgent({ streamFn: fakeStream, model: fakeModel, systemPrompt: '你是航标', ctx })
+
+    const [initialState] = recorded.initialStates
+    // 「没传 messages」是结构事实，不是取值事实：空数组也是传了，两者的等价性没有文档保证。
+    expect(Object.hasOwn(initialState as object, 'messages')).toBe(false)
+    expect(Object.keys(initialState as object)).toEqual(['systemPrompt', 'model', 'tools'])
+
+    const today = { systemPrompt: '你是航标', model: fakeModel, tools: ctx.registry.values().map((tool) => toAgentTool(tool, ctx)) }
+    expect(JSON.stringify(initialState)).toBe(JSON.stringify(today))
+  })
+
+  it('sends the system prompt and the new message, and nothing else, on a history-free run', async () => {
+    const ctx = buildContext(['alarm:read'])
+    const messages = await firstRequest({ streamFn: fakeStream, model: fakeModel, systemPrompt: '你是航标', ctx })
+
+    expect(messages.map((message) => message.role)).toEqual(['system', 'user'])
+  })
+})
+
+/**
+ * 取第一份真正发给模型的上下文：streamFn 记录后立刻抛错，测试不模拟网络。
+ * 这是「历史确实进了请求」与「转录形状」之间唯一可信的接缝——`agent.state` 只说明状态，不说明载荷。
+ */
+async function firstRequest(options: Parameters<typeof createAgent>[0]): Promise<{ role: string; content: unknown }[]> {
+  const contexts: { messages: { role: string; content: unknown }[] }[] = []
+  const recorder = ((_model: unknown, context: { messages: { role: string; content: unknown }[] }) => {
+    contexts.push(context)
+    throw new Error('captured: this test does not model the network')
+  }) as unknown as StreamFn
+
+  const agent = createAgent({ ...options, streamFn: recorder })
+  await agent.prompt('查一下一号阀房').catch(() => undefined)
+
+  expect(contexts).not.toHaveLength(0)
+  return contexts[0]!.messages
+}
+
+describe('createAgent with history', () => {
+  beforeEach(() => {
+    recorded.initialStates.length = 0
+  })
+
+  const turns: readonly HistoryTurn[] = [
+    { userText: '查一号阀房', steps: [{ tool: 'pipe.searchDevices', outcome: 'ok', summary: '命中 2 台' }], terminal: 'completed' },
+  ]
+
+  function textOf(message: unknown): string {
+    const content = (message as { content: string | { text: string }[] }).content
+    if (typeof content === 'string') return content
+    return content.map((block) => block.text).join('')
+  }
+
+  it('seeds the transcript with the system prompt first and then the history as text', () => {
+    const ctx = buildContext(['alarm:read'])
+    const agent = createAgent({ streamFn: fakeStream, model: fakeModel, systemPrompt: '你是航标', ctx, history: { turns, maxBytes: 4096 } })
+
+    const messages = agent.state.messages
+    expect(messages.map((message) => message.role)).toEqual(['system', 'user', 'assistant'])
+    expect(messages[0]).toMatchObject({ role: 'system', content: '你是航标' })
+    expect(agent.state.systemPrompt).toContain('航标')
+    expect(agent.state.tools.map((tool) => tool.name)).toEqual(['alarm.query', 'alarm.close'])
+    expect(textOf(messages[1])).toBe('【历史第 1 轮 · 用户】查一号阀房')
+    expect(textOf(messages[2])).toContain('· pipe.searchDevices → ok：命中 2 台')
+    expect(textOf(messages[2])).toContain('结论：completed')
+  })
+
+  it('passes the history through pi initialState.messages', () => {
+    const ctx = buildContext(['alarm:read'])
+    createAgent({ streamFn: fakeStream, model: fakeModel, systemPrompt: '你是航标', ctx, history: { turns, maxBytes: 4096 } })
+
+    const [initialState] = recorded.initialStates
+    expect(Object.hasOwn(initialState as object, 'messages')).toBe(true)
+    expect((initialState as { messages: readonly unknown[] }).messages).toHaveLength(2)
+  })
+
+  it('refuses an empty history: "no history" is expressed by omitting it', () => {
+    const ctx = buildContext(['alarm:read'])
+
+    expect(() => createAgent({ streamFn: fakeStream, model: fakeModel, systemPrompt: '你是航标', ctx, history: { turns: [], maxBytes: 4096 } })).toThrow(
+      'history must carry at least one turn'
+    )
+  })
+
+  it('sends the history to the model ahead of the new message, system prompt still first', async () => {
+    const ctx = buildContext(['alarm:read'])
+    const messages = await firstRequest({ streamFn: fakeStream, model: fakeModel, systemPrompt: '你是航标', ctx, history: { turns, maxBytes: 4096 } })
+
+    expect(messages.map((message) => message.role)).toEqual(['system', 'user', 'assistant', 'user'])
+    expect(messages[0]?.content).toContain('你是航标')
+    expect(textOf(messages[1])).toBe('【历史第 1 轮 · 用户】查一号阀房')
+    expect(textOf(messages[2])).toContain('结论：completed')
+    expect(textOf(messages[3])).toBe('查一下一号阀房')
+  })
+})
+
+/**
+ * pi 对 initialState 的实测语义（1.8.0）：注释说「systemPrompt 与 tools 成为首条 system 消息，
+ * 除非 messages 已以 system 开头」。这里不转述注释，直接构造最小 Agent 断言转录形状。
+ */
+describe('pi initial state semantics measured', () => {
+  function seed(options: ConstructorParameters<typeof Agent>[0]['initialState']): Agent {
+    return new Agent({ initialState: options, streamFn: fakeStream })
+  }
+
+  it('turns systemPrompt into the leading system message when messages is absent', () => {
+    const agent = seed({ systemPrompt: '你是航标', model: fakeModel, tools: [] })
+
+    expect(agent.state.messages).toHaveLength(1)
+    expect(agent.state.messages[0]).toMatchObject({ role: 'system', content: '你是航标' })
+  })
+
+  it('also turns systemPrompt into the leading system message when messages is an empty array', () => {
+    const absent = seed({ systemPrompt: '你是航标', model: fakeModel, tools: [] })
+    const empty = seed({ systemPrompt: '你是航标', model: fakeModel, tools: [], messages: [] })
+
+    // 实测：两者转录逐字节相同。等价性出自实现细节，本仓不依赖它，注入与否只看「有没有 history」。
+    expect(JSON.stringify(empty.state.messages)).toBe(JSON.stringify(absent.state.messages))
+  })
+
+  it('leaves the transcript alone when messages already starts with a system message', () => {
+    const agent = seed({ systemPrompt: '被忽略的提示', model: fakeModel, tools: [], messages: [{ role: 'system', content: '自带的系统消息', timestamp: 0 }] })
+
+    expect(agent.state.messages).toHaveLength(1)
+    expect(agent.state.messages[0]).toMatchObject({ content: '自带的系统消息' })
+    expect(agent.state.systemPrompt).toBe('自带的系统消息')
   })
 })
