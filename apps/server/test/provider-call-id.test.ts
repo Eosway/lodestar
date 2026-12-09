@@ -205,7 +205,16 @@ describe('provider call id lands in tool_invocations', () => {
     const store = new MemoryRunStore()
     await runTwoCalls(store, ['call-alpha', 'call-beta'])
 
-    const start = (await store.events('run-1')).find((record) => record.type === 'tool.start')
+    const events = await store.events('run-1')
+    const start = events.find((record) => record.type === 'tool.start')
     expect(Object.keys((start?.payload ?? {}) as Record<string, unknown>).sort()).toEqual(['toolCallId', 'toolName'])
+
+    // `tool.end` 同理：正文走的是另一条通道（`tool_invocations.model_visible_*`），**不许**借这个载荷搭车。
+    // 若有人给 `ToolEndPayload` 加 `resultText`，这行断言先红——这就是 M4 的咬合点。
+    const ends = events.filter((record) => record.type === 'tool.end')
+    expect(ends).toHaveLength(2)
+    for (const end of ends) {
+      expect(Object.keys((end.payload ?? {}) as Record<string, unknown>).sort()).toEqual(['ok', 'toolCallId', 'toolName'])
+    }
   })
 })

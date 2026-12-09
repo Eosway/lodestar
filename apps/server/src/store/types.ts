@@ -110,6 +110,35 @@ export interface ToolInvocationRecord {
    * 缺省为 `undefined`：老行没有这一列，直接调 `runTool` 的嵌入方也没有 provider id。
    */
   readonly providerCallId?: string
+  /**
+   * 模型当轮**看到的**那段工具结果正文（clamp 之后、发进对话的那一份）。
+   *
+   * 与 `outputPayload` 不是一回事：后者是「这次调用看到了什么」，用于审计、只会按摘要/脱敏形态存在；
+   * 这里是回放要原样喂回模型的那一段，所以既不做脱敏也不重新序列化——重新序列化等于换了一份文本。
+   *
+   * 缺省为 `undefined`：没注入 `ToolResultRecorder`、老行、或该次调用没有结果正文。
+   */
+  readonly modelVisibleText?: string
+  /** `modelVisibleText` 的真实 UTF-8 字节数（不是字符数）；clamp 按字符切，多字节内容会大于字符数。 */
+  readonly modelVisibleBytes?: number
+  /** 这个正文是否被 clamp 截断过（**只**来自 clamp 的判定，不是这里再切一刀）。 */
+  readonly modelVisibleTruncated?: boolean
+}
+
+/** 按 `providerCallId` 回填模型可见正文的入参：一次工具调用 settle 之后由 runtime 回调。 */
+export interface ToolResultRecord {
+  readonly runId: string
+  /**
+   * 步 1 落下的那个 provider 调用 id。
+   *
+   * 用它而不是步号：步号是「第几次调用」，要靠顺序对齐；provider id 是那次调用本身的标识，
+   * 重复回调、乱序回调都能落到同一行。
+   */
+  readonly providerCallId: string
+  readonly text: string
+  /** 真实 UTF-8 字节数，由调用方算好——这一列的意义就是「不经二次截断的实测值」。 */
+  readonly bytes: number
+  readonly truncated: boolean
 }
 
 export interface RunFilter {
@@ -245,6 +274,16 @@ export interface RunStore {
   appendEvent(event: RunEventRecord): Promise<void>
   events(runId: string, afterSeq?: number, limit?: number): Promise<readonly RunEventRecord[]>
   appendToolInvocation(record: ToolInvocationRecord): Promise<void>
+  /**
+   * 回填一次调用的模型可见正文（`UPDATE … WHERE run_id = ? AND provider_call_id = ?`）。
+   *
+   * 同一 `providerCallId` 重复回调**后到者覆盖**：runtime 那边只在 settle 之后回调一次，
+   * 但重试/重复收口都可能再调一遍，覆盖比「只认第一次」更不容易留下半份数据。
+   *
+   * 找不到那一行（该 run 的审计行还没落、或 provider id 对不上）不抛错：这是旁路数据，
+   * 回填失败不该把一次成功的 run 弄成 Failed。调用方可以自己 `toolInvocations` 复核。
+   */
+  recordToolResult(record: ToolResultRecord): Promise<void>
   /** 不分页的原始列表，仅供内部（错误码回溯、详情端点）使用。 */
   toolInvocations(runId: string, filter?: InvocationFilter): Promise<readonly ToolInvocationRecord[]>
   /** 不分页的匹配条数；与 `toolInvocations` 是两次独立查询，分页端点请用 `invocationsPage`。 */

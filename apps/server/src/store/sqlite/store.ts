@@ -23,6 +23,7 @@ import type {
   RunRecord,
   RunStore,
   ToolInvocationRecord,
+  ToolResultRecord,
 } from '../types.js'
 import { planPrune, pruneRuns } from './prune.js'
 import { invocationWhere, pagingClause, terminalSlots } from './queries.js'
@@ -462,6 +463,23 @@ export class SqliteRunStore implements RunStore {
           // 只在有值时写该列：空串不是 id，写进去只会在读侧被当成伪造值。
           record.providerCallId === undefined || record.providerCallId === '' ? null : record.providerCallId
         )
+    })
+  }
+
+  /**
+   * 回填模型可见正文：按 (run_id, provider_call_id) 定位那一行，后到者覆盖。
+   *
+   * 找不到行不抛错——这是旁路数据，审计行可能还没落，回填失败不该影响 run 的终态。
+   */
+  async recordToolResult(record: ToolResultRecord): Promise<void> {
+    this.#write('recordToolResult', () => {
+      this.#db
+        .prepare(
+          `UPDATE tool_invocations
+              SET model_visible_text = ?, model_visible_bytes = ?, model_visible_truncated = ?
+            WHERE run_id = ? AND provider_call_id = ?`
+        )
+        .run(record.text, record.bytes, record.truncated ? 1 : 0, record.runId, record.providerCallId)
     })
   }
 

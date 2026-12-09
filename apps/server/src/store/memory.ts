@@ -18,6 +18,7 @@ import type {
   RunRecord,
   RunStore,
   ToolInvocationRecord,
+  ToolResultRecord,
 } from './types.js'
 
 function copyRun(run: RunRecord): RunRecord {
@@ -253,6 +254,23 @@ export class MemoryRunStore implements RunStore {
     const invocations = this.#invocations.get(record.runId)
     if (!invocations) throw new Error(`run 不存在：${record.runId}`)
     invocations.push(copyInvocation(record))
+  }
+
+  async recordToolResult(record: ToolResultRecord): Promise<void> {
+    const invocations = this.#invocations.get(record.runId)
+    // 行还没落（或 provider id 对不上）就什么都不做：旁路数据不该抛错。
+    if (!invocations) return
+    const index = invocations.findIndex((item) => item.providerCallId === record.providerCallId)
+    if (index < 0) return
+    const current = invocations[index]
+    if (current === undefined) return
+    // 后到者覆盖：重复回调、乱序回调都落到同一行，最后写下的那一份为准。
+    invocations[index] = {
+      ...current,
+      modelVisibleText: record.text,
+      modelVisibleBytes: record.bytes,
+      modelVisibleTruncated: record.truncated,
+    }
   }
 
   async toolInvocations(runId: string, filter: InvocationFilter = {}): Promise<readonly ToolInvocationRecord[]> {

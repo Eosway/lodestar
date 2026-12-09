@@ -5,6 +5,7 @@ import {
   signConfirmation,
   type RegisteredTool,
   type ToolRegistry,
+  type ToolResultRecorder,
   type Transport,
 } from '@eosway/lodestar-runtime'
 import { loadCapset as loadCapsetFromDisk } from '@eosway/lodestar-runtime/node'
@@ -26,6 +27,7 @@ import { startReconcileLoop, type ReconcileLoop, type ReconcileScheduler } from 
 import { RunHub, type ConfirmationWiring, type RunTask } from '../run/index.js'
 import { scopeLog } from '../scope-policy.js'
 import type { RunStore } from '../store/index.js'
+import { createToolResultRecorder } from '../store/index.js'
 import { RunStoreAuditSink } from '../store-audit.js'
 import { wireWriteTools, type WithheldTool } from '../write-tools.js'
 import type { ServerSettings } from './settings.js'
@@ -177,6 +179,10 @@ export async function compose(input: ComposeInput): Promise<Composed> {
     createFetchTransport({ baseUrl: settings.backendBaseUrl, authorization: () => requestIdentity.authorization })
 
   const service = createModelService(settings.model)
+  // 模型可见正文的回传通道：按 runId 造 recorder，runtime 在工具 settle 之后回调它，
+  // 存储按 (runId, providerCallId) 回填 `tool_invocations.model_visible_*`。
+  // 正文**不进**事件流、也不从审计事件取（审计写在 clamp 之前，看不到模型实际收到的那份）。
+  const toolResultRecorder = (runId: string): ToolResultRecorder => createToolResultRecorder(store, runId)
   // 审计行要带上 provider 的调用 id 才能回放成 `function_call` 对；它只在事件流里，
   // 所以把「按步号查 toolCallId」接到 Hub 上（Hub 先于这里建好）。
   const audit = new RunStoreAuditSink(store, { toolCallIdOf: (runId, stepIndex) => hub.toolCallIdAt(runId, stepIndex) })
@@ -209,6 +215,8 @@ export async function compose(input: ComposeInput): Promise<Composed> {
           },
         }
       : {}),
+    // 模型可见正文：装配恒注入（没有开关）——不注入只是测试里的装配形态，不是部署选项。
+    toolResultRecorder,
     // 思考档位：只有部署方显式要了「思考」才出现这个键，否则 `initialState` 里连它的影子都没有
     // （等价于 pi 的缺省 `off`，但装配可以逐字节复述「没有这个开关」）。
     ...(settings.model.thinking === undefined ? {} : { thinkingLevel: settings.model.thinking }),

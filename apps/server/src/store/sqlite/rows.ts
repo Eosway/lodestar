@@ -56,6 +56,9 @@ export interface InvocationRow {
   readonly input_payload: string | null
   readonly output_payload: string | null
   readonly provider_call_id: string | null
+  readonly model_visible_text: string | null
+  readonly model_visible_bytes: number | null
+  readonly model_visible_truncated: number | null
 }
 
 export interface ConversationRow {
@@ -184,6 +187,10 @@ export function mapInvocation(row: InvocationRow): ToolInvocationRecord {
     outputPayload: parseOutputPayload(row.output_payload),
     // 空串与 NULL 一律降级：老行没有这一列，写入侧也不会写空串。
     providerCallId: row.provider_call_id === null || row.provider_call_id === '' ? undefined : row.provider_call_id,
+    // 三列同进同出：正文存在才有字节数与截断标记，缺一项就是没回填过（或老行）。
+    modelVisibleText: row.model_visible_text ?? undefined,
+    modelVisibleBytes: row.model_visible_bytes === null ? undefined : Number(row.model_visible_bytes),
+    modelVisibleTruncated: row.model_visible_truncated === null ? undefined : row.model_visible_truncated === 1,
   }
 }
 

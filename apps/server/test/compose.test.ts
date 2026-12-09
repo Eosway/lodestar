@@ -229,6 +229,46 @@ describe('compose: settings parsing, where an illegal setting must die before th
     expect(Object.hasOwn(model, 'thinkingFormat')).toBe(false)
   })
 
+  it('装配把模型可见正文的出口交给 runner：按 runId 造 recorder', async () => {
+    const composed = await compose({
+      settings: settingsFrom(env({})),
+      capset: fakeCapset(),
+      store: new MemoryRunStore(),
+      logger: asLogger(new FakeLogger()),
+    })
+
+    // 恒注入（没有开关）：回放的正文来自这条通道，部署方不该有「关掉它」的旋钮。
+    expect(typeof composed.runnerOptions.toolResultRecorder).toBe('function')
+
+    // 顺着这条通道真的写一次库：证明它落到的是装配用的那个 store，而不是别处的影子。
+    const store = new MemoryRunStore()
+    const composedWithStore = await compose({
+      settings: settingsFrom(env({})),
+      capset: fakeCapset(),
+      store,
+      logger: asLogger(new FakeLogger()),
+    })
+    await store.create({ id: 'run-x', taskId: 'run-x', ownerId: 'u1', status: 'Running', input: '查报警', createdAt: '2026-12-10T00:00:00.000Z' })
+    await store.appendToolInvocation({
+      id: 'inv-1',
+      runId: 'run-x',
+      stepIndex: 1,
+      tool: 'alarm.query',
+      argsHash: 'sha256:0',
+      ok: true,
+      elapsedMs: 1,
+      createdAt: '2026-12-10T00:00:00.000Z',
+      providerCallId: 'call-x',
+    })
+    const recorder = composedWithStore.runnerOptions.toolResultRecorder?.('run-x')
+    expect(typeof recorder?.recordModelVisibleText).toBe('function')
+    // 回调签名照 runtime 的契约：不返回值、不抛错。
+    expect(() => recorder?.recordModelVisibleText('call-x', '正文', 6, false)).not.toThrow()
+    // 落库是旁路的，给自己一个宏任务再读（recorder 不等待写入）。
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect((await store.toolInvocations('run-x'))[0]?.modelVisibleText).toBe('正文')
+  })
+
   it('the level reaches the runner as thinkingLevel on that same combination — it is not silently dropped', async () => {
     // 判据 1 的另一半：配置合法不等于档位真的到了 `createAgent`，所以断言装配产出的 runnerOptions。
     const composed = await compose({

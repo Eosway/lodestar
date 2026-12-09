@@ -1,6 +1,6 @@
 import type { StreamFn, ThinkingLevel } from '@earendil-works/pi-agent-core'
 import type { Api, Model } from '@earendil-works/pi-ai'
-import type { AuditSink, ConfirmationGate, RuntimeContext, RuntimeTask, ToolRegistry, Transport } from '@eosway/lodestar-runtime'
+import type { AuditSink, ConfirmationGate, RuntimeContext, RuntimeTask, ToolRegistry, ToolResultRecorder, Transport } from '@eosway/lodestar-runtime'
 import type { SseEnvelope, RouteHint, TaskStatus } from '@eosway/lodestar-spec'
 import { EventTranslator, createAgent } from '@eosway/lodestar-runtime'
 
@@ -34,6 +34,13 @@ export interface AgentRunnerOptions {
   readonly maxToolCalls?: number
   /** 确认令牌的 HMAC 密钥；未配置时写工具的令牌一律验签失败（不静默放行）。 */
   readonly confirmationSecret?: string
+  /**
+   * 模型可见工具正文的落库出口：**按 runId 造一个**，因为 `RuntimeContext` 是每次 run 建的。
+   *
+   * 缺省不给：那时 ctx 上连这个键都没有，与加这个功能之前是同一个对象形状。
+   * 回调由 runtime 在工具 settle 之后调用，异常由这边的实现自己吞——它不该影响这次调用。
+   */
+  readonly toolResultRecorder?: (runId: string) => ToolResultRecorder
   /** 读取 run 的实时状态；缺省时沿用静态 status。 */
   readonly readStatus?: (runId: string) => TaskStatus | undefined
   /** 会话内确认的记账方；缺省时 gate 不接，缺令牌的写调用照旧立刻报 `CONFIRMATION_REQUIRED`。 */
@@ -116,6 +123,8 @@ export function createAgentRunner(options: AgentRunnerOptions): (runId: string, 
       registry: options.registry,
       transport: options.createTransport(identity),
       audit: options.audit,
+      // 不传就不加键：ctx 保持现有形状（`toolResultRecorder` 在 runtime 侧是可选的）。
+      ...(options.toolResultRecorder === undefined ? {} : { toolResultRecorder: options.toolResultRecorder(runId) }),
       actor: identity.actor,
       task: { id: runId, status: options.task.status, granularity: options.task.granularity },
       signal,
