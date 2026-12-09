@@ -67,14 +67,20 @@ export function toAgentTool(tool: RegisteredTool, ctx: RuntimeContext): AgentToo
         // `elapsedMs` 与成功臂同一个口径（闸门之后的「出站 + 核验」），只是失败时它通常很小或为 0：
         // 少了它，翻译层就会退回 pi 的 `durationMs`（含确认停留），同一个字段在成败两条路径上变成两个意思。
         const failureDetails: AgentToolFailureDetails = { elapsedMs: result.elapsedMs, waitMs: result.waitMs }
+        // 模型看到的正文只算一次：落库与返回值共用同一个字符串，才谈得上「同源」。
+        // 失败结果没走 clamp，截断标记恒为 false。
+        const text = describeFailure(result.code, result.reason, result.details)
+        ctx.toolResultRecorder?.recordModelVisibleText(toolCallId, text, Buffer.byteLength(text, 'utf8'), false)
         return {
-          content: [{ type: 'text' as const, text: describeFailure(result.code, result.reason, result.details) }],
+          content: [{ type: 'text' as const, text }],
           details: failureDetails,
           isError: true,
         }
       }
 
       const clamped = clampToolResult(result.data)
+      // 成功臂的正文就是这个值序列化后的结果：不要为了落库再 stringify 一次，两条路径会分叉。
+      const text = JSON.stringify(clamped.value)
 
       // `waitMs` 只有跑过确认闸门的调用才非 0：翻译层据此在 `tool.end` 里说明「其中多少时间在等人」。
       // `chart` 是有界投影（≤200 点），原样放行：翻译层直接装进事件，不做二次处理。
@@ -87,8 +93,11 @@ export function toAgentTool(tool: RegisteredTool, ctx: RuntimeContext): AgentToo
         ...(result.chart === undefined ? {} : { chart: result.chart }),
       }
 
+      // `truncated` 直接取 clamp 的判定：这里再按字节数判一次，多字节正文会被二次切短。
+      ctx.toolResultRecorder?.recordModelVisibleText(toolCallId, text, Buffer.byteLength(text, 'utf8'), clamped.truncated)
+
       return {
-        content: [{ type: 'text', text: JSON.stringify(clamped.value) }],
+        content: [{ type: 'text', text }],
         details,
       }
     },

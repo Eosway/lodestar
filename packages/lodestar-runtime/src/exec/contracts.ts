@@ -21,6 +21,21 @@ export interface StepCounter {
 }
 
 /**
+ * 模型可见文本的落库接缝。
+ *
+ * 正文既不在事件流里（`tool.end` 只带结构投影，正文进去会突破既有边界），也不在审计事件里
+ * （审计写在 clamp 之前，看不到模型实际收到的那份文本），所以只能由这里单独交出去。
+ * 实现方只负责存；回放怎么渲染由读侧决定。
+ */
+export interface ToolResultRecorder {
+  /**
+   * 记录模型当轮看到的工具结果正文。同一 toolCallId 只记一次；后到者覆盖。
+   * `bytes` 是文本的真实 UTF-8 字节数（不是字符数）；`truncated` 沿用 clamp 的判定。
+   */
+  recordModelVisibleText(toolCallId: string, text: string, bytes: number, truncated: boolean): void
+}
+
+/**
  * 一次 run 的执行上下文。
  *
  * **同一个 run 的所有调用必须传同一个 ctx 对象**：写槽（`exec/write-slot.ts`）以对象身份记账，
@@ -66,6 +81,10 @@ export interface RuntimeContext {
    * prompt 里的页面清单是建议，这里才是约束：只把白名单写进 prompt 等于没有白名单。
    */
   readonly routes?: readonly string[]
+  /**
+   * 模型可见文本的落库接缝。缺省时什么都不做：事件流、审计与返回形状与今天逐字节相同。
+   */
+  readonly toolResultRecorder?: ToolResultRecorder
 }
 
 /** 交给上层去请人确认的那一份材料（decision 36：确认发生在会话内）。 */

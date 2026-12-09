@@ -6,6 +6,7 @@ export type {
   RuntimeTask,
   StepCounter,
   ToolCall,
+  ToolResultRecorder,
   ToolRunResult,
 } from './contracts.js'
 export { runTool } from './run.js'
