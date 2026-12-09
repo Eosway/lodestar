@@ -145,11 +145,13 @@ export interface StartRunOptions {
   /** 可跳转页面清单：服务端据此写进 system prompt，并在内核里当白名单拦。 */
   readonly routes?: readonly RouteHint[]
   /**
-   * 这一轮接在哪个会话里：传了就在该会话里续一轮，不传就是独立提交（与单轮行为一致）。
+   * 这一轮接在哪个会话里。三级优先：**这里给了就用这里**（切会话是明确意图，哪怕与当前会话不同）；
+   * 这里没给就续在**当前会话**（`conversationId`，即上一轮 `run.start` 拿到的那个）；
+   * 当前也没有会话时才不带这个键，服务端按独立的一轮处理（与 0.2.0 的单轮行为一致）。
    *
-   * 它在 `start()` 的第二参而不是构造配置里：会话可切换，它描述的是**这一次提交的正文**，
-   * 与 `routes` 同层。会话忙（同一会话还有一轮没结束）时服务端回 409 `conversation_busy`，
-   * 本包不重试、不把它算成执行失败（见 `LodestarRunStatus` 的 `failed` 语义）。
+   * 它在 `start()` 的第二参而不是构造配置里：会话可切换，粘一个常量会留脏值（切走之后还往旧 id 发）；
+   * 它描述的是**这一次提交的正文**，与 `routes` 同层。会话忙（同一会话还有一轮没结束）时服务端回
+   * 409 `conversation_busy`，本包不重试、不把它算成执行失败（见 `LodestarRunStatus` 的 `failed` 语义）。
    */
   readonly conversationId?: string
 }
@@ -166,8 +168,9 @@ export type UseLodestarTaskRun = (
   /**
    * 当前会话 id：多轮靠它把几轮串起来，也是「下一轮续在哪」的唯一依据。
    *
-   * 真源是服务端 `run.start` 事件（无会话时它回落 `runId`），本包不拿 `runId` 自己造；
-   * `restoreConversation()` 成功后才换成被恢复的那个会话。
+   * 真源是服务端 `run.start` 事件：载荷带 `conversationId` 就是它，**载荷里没有这个键**就是
+   * 「这一轮不属于任何会话」，此时它是 `undefined`（不是 `runId`、也不是空串）——本包不拿别的 id 顶替。
+   * 另外两条路径也会改它：`restoreConversation(id)` 成功、`newConversation()` 成功。
    */
   readonly conversationId: Ref<string | undefined>
   readonly messages: Ref<LodestarMessage[]>
@@ -194,7 +197,29 @@ export type UseLodestarTaskRun = (
   readonly confirmationRemainingMs: ShallowRef<number | null>
   readonly start: (input: string, options?: StartRunOptions) => Promise<void>
   readonly stop: () => void
+  /**
+   * 停止并复位**这一轮**——**不清 `messages`，也不清 `conversationId`**（0.3.0 起）。
+   *
+   * 这两样是**会话**的，不是这一轮的：`messages` 要跨轮累积，`conversationId` 是「下一轮续在哪」。
+   * 历史上（0.2.0）`reset()` 是「清屏 + 停止」，0.3.0 把会话拆出去之后它只做到后一半——
+   * 依赖清屏的调用点请改用 `newConversation()`（开新会话、屏自然空）或 `restoreConversation(id)`
+   * （切到已有会话、屏换成它的历史）；只要消息列表清空、仍留在当前会话时，直接清 `messages.value`。
+   */
   readonly reset: () => void
+  /**
+   * 开一个新会话：**只建会话、不发消息**（要发消息接着调 `start()`）。
+   *
+   * 成功时：作废在飞的一轮（旧流的事件写不进来）→ 清会话状态（`messages` 清空、工具卡清空）→
+   * `conversationId` 换成新 id、`status` 回 `idle`、`runId` 清空；返回新会话 id。
+   *
+   * 失败（网络 / 4xx）**不抛给调用方**：写进 `error` 并返回 `undefined`，会话与跟踪态原样不动——
+   * `conversationId` 仍是旧会话（宁可留在旧会话里，也不要挂一个不存在的 id），在飞的一轮也不被作废。
+   *
+   * **作废的只是本地这一轮**（`generation` 前进 + SSE 订阅断掉），服务端那一轮**会继续跑完**、
+   * 把消息落在**旧会话**里：要连服务端一起停，先调 `stop()`（它会 `cancelRun`）再开新会话。
+   * 名字不带 `start` 前缀：它不跑一轮，`startNewConversation` 会让人以为会发消息。
+   */
+  readonly newConversation: () => Promise<string | undefined>
   /**
    * 切到一个已有会话并重建它的消息（一次最多 200 条，服务端上限）。
    *

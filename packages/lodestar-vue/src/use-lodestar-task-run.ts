@@ -123,7 +123,7 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
    * | case | 依赖的前置 | 约束 | 性质 |
    * | --- | --- | --- | --- |
    * | 全部 | `myGeneration === run.generation` 且 `event.runId === expectedRunId` | 守卫必须最先：代已作废或 run 不匹配的事件一个字段都不许写 | 守着（迟到读/迟到提交各有用例） |
-   * | `run.start` | 无 | 只写 `conversationId`，值取服务端载荷；客户端不拿 `runId` 自己造 | 守着（无 `conversationId` 入参时仍从事件拿到会话 id） |
+   * | `run.start` | 无 | 只写 `conversationId`，原样取服务端载荷；载荷没有这个键即「无会话」，客户端不拿别的东西顶替 | 守着（拿到 id 一条 + 键不出现时为 `undefined` 一条） |
    * | `message.delta` | 无 | 末条是 `streaming` 的 assistant 就续写，否则新开一条 `streaming` 气泡 | 守着 |
    * | `message.end` | 无 | 末条是 assistant → 覆盖文本并关掉 `streaming`；**末条不是 assistant 且文本非空 → 新开一条（不置 `streaming`）**；末条不是 assistant 且文本为空 → 什么都不做 | 现状（「新开一条」这半句没有专测） |
    * | `tool.start` | 无 | 先 `clearPendingConfirmation()`：工具已经开始跑，那张确认卡不可能再是当前焦点；再入栈 `running`，`toolCallId` 缺失时退化成 `tool-${seq}` | 现状（清卡这一步无专测） |
@@ -156,9 +156,10 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
 
     switch (event.type) {
       case 'run.start': {
-        // 会话 id 的真源是服务端：无会话时它回落 `runId`（`RunStartPayload.conversationId` 的注释），
-        // 客户端不自己拿 `runId` 造——两处各算一次，界面显示的会话与库里那一轮就可能不是同一个。
-        // 代与 runId 守卫已在本函数开头判过（见上方顺序契约表），这里不重复。
+        // 会话 id 的真源是服务端，而且**只有服务端说过才算数**：载荷带 `conversationId` 就是这一轮所在的
+        // 会话，**没有这个键**就是「这一轮不属于任何会话」（服务端不再拿 `runId` 顶替它）。
+        // 所以这里原样赋值一次，既不用 `runId` 凑，也不把旧值留着——留着会让界面把一个独立的单轮
+        // 显示成上一轮的续写。代与 runId 守卫已在本函数开头判过（见上方顺序契约表），这里不重复。
         conversationId.value = (event.payload as RunStartPayload).conversationId
         return
       }
@@ -306,8 +307,14 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
     // 清单是这一次提交的正文数据：调用时给什么就发什么，第一发与重试共用同一份。
     const routes = startOptions?.routes
     const routeOption = routes === undefined ? {} : { routes }
-    // 会话 id 与清单同层：这一次提交的正文，首发与重试共用同一份；不传就不带这个键。
-    const conversationOption = startOptions?.conversationId === undefined ? {} : { conversationId: startOptions.conversationId }
+    // 会话 id 与清单同层：这一次提交的正文，首发与重试共用同一份。
+    //
+    // 三级优先：调用方显式给了就用它（切会话是明确意图，哪怕与当前会话不同）；没给就续在**当前会话**里
+    // （`run.start` 拿到的那个）——不续的话，面板在会话 A 里连发第二句会变成一次独立提交，
+    // 用户看到的是「同一个对话里的第二句丢了上下文」。当前也没有会话时才不带这个键（一轮一跑，同 0.2.0）。
+    // 不粘住一个常量：会话可切换，粘住会留下脏值（切到别的会话后还往旧 id 里发）。
+    const targetConversationId = startOptions?.conversationId ?? conversationId.value
+    const conversationOption = targetConversationId === undefined ? {} : { conversationId: targetConversationId }
     /**
      * 本代是否已经拿到自己的 runId。
      *
@@ -432,11 +439,38 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
     else if (wasActive) finalize('stopped')
   }
 
+  /**
+   * 只停止 + 复位**这一轮**。会话（`messages` / `conversationId`）原样保留：见
+   * `UseLodestarTaskRun.reset` 的语义说明——0.3.0 起它不再清屏。
+   */
   function reset(): void {
     run.replayableSubmission = undefined
     abortActive()
     run.resetState()
     status.value = 'idle'
+  }
+
+  /**
+   * 开一个新会话（只建会话，不发消息）：语义见 `UseLodestarTaskRun.newConversation`。
+   *
+   * 顺序是「先建、后作废」：建会话失败时这一轮还在跑，不该被牵连——宁可按原样继续，
+   * 也不要为了「清屏」先把它掐了、再发现新会话没建起来（那时屏幕上既没有旧会话、也没有新会话）。
+   */
+  async function newConversation(): Promise<string | undefined> {
+    try {
+      const created = await client.createConversation()
+      // 建好了才作废在飞的一轮：generation 前进之后，旧流的事件与迟到的响应都写不进来。
+      abortActive()
+      run.resetConversation()
+      conversationId.value = created.conversationId
+      status.value = 'idle'
+      return created.conversationId
+    } catch (caught) {
+      // 面板上的一次点击，不是一次可能失败的提交：不抛给调用方，也不动会话与跟踪态——
+      // `conversationId` 仍是旧会话，`status` 仍是调用前的那个（在飞的一轮没有被作废）。
+      error.value = uiError(caught)
+      return undefined
+    }
   }
 
   /** 切到一个已有会话并重建它的消息：见 `UseLodestarTaskRun.restoreConversation` 的语义说明。 */
@@ -487,6 +521,7 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
     start,
     stop,
     reset,
+    newConversation,
     restoreConversation,
     reconcile,
     decide,

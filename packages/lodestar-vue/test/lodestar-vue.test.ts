@@ -2215,6 +2215,7 @@ describe('multi-turn: the conversation id, accumulation across rounds, and resto
       /** 发完事件后挂着不结束：避免走「run.end 前断流」的兜底。 */
       hold?: boolean
       createRun?: () => Promise<{ runId: string }>
+      createConversation?: () => Promise<{ conversationId: string; title: string; createdAt: string }>
       listMessages?: (conversationId: string, query: { limit?: number }) => Promise<{ items: HistoryItem[] }>
     } = {}
   ) {
@@ -2229,6 +2230,9 @@ describe('multi-turn: the conversation id, accumulation across rounds, and resto
         for (const event of config.events ?? []) subscribe.onEvent(event)
         if (config.hold === true) await new Promise<void>(() => {})
       }),
+      createConversation: vi.fn(
+        config.createConversation ?? (async () => ({ conversationId: 'c-new', title: '新会话', createdAt: '2026-12-09T00:00:00.000Z' }))
+      ),
       listConversationMessages: vi.fn(config.listMessages ?? (async () => ({ items: [] }))),
       cancelRun: vi.fn(async () => ({ runId: 'run-1', status: 'cancelling' })),
     }
@@ -2258,7 +2262,7 @@ describe('multi-turn: the conversation id, accumulation across rounds, and resto
     scope.stop()
   })
 
-  it('rides the conversation id on the submission body and leaves the key off when none is given', async () => {
+  it('rides an explicitly given conversation id on the body, and leaves the key off when no conversation is current', async () => {
     const { client, spied } = conversationClient({ hold: true })
     const { run, scope } = mount(client)
 
@@ -2268,8 +2272,123 @@ describe('multi-turn: the conversation id, accumulation across rounds, and resto
     await flushPromises()
 
     expect(spied.createRun.mock.calls[0]?.[1]).toMatchObject({ conversationId: 'c1' })
-    // 不传时这个键**不出现**（不是 `conversationId: undefined`）：两条请求在线上长得不一样。
+    // 这里没有 `run.start` 事件，所以「当前会话」仍是空的：不传时这个键**不出现**
+    // （不是 `conversationId: undefined`）——两条请求在线上长得不一样。
     expect('conversationId' in (spied.createRun.mock.calls[1]?.[1] ?? {})).toBe(false)
+    scope.stop()
+  })
+
+  it('continues the current conversation when the caller does not name one', async () => {
+    const { client, spied } = conversationClient({ events: [envelope(1, 'run.start', { conversationId: 'c1' })], hold: true })
+    const { run, scope } = mount(client)
+
+    void run.start('第一句')
+    await flushPromises()
+    expect(run.conversationId.value).toBe('c1')
+
+    // 面板在会话里连发第二句：不手动传 id 也必须续得上，否则服务端会把这一轮当成独立的。
+    void run.start('第二句')
+    await flushPromises()
+
+    expect(spied.createRun.mock.calls[1]?.[1]).toMatchObject({ conversationId: 'c1' })
+    scope.stop()
+  })
+
+  it('lets an explicit conversation id win over the current one', async () => {
+    const { client, spied } = conversationClient({ events: [envelope(1, 'run.start', { conversationId: 'c1' })], hold: true })
+    const { run, scope } = mount(client)
+
+    void run.start('第一句')
+    await flushPromises()
+    void run.start('换个会话', { conversationId: 'other' })
+    await flushPromises()
+
+    // 调用方明确切会话：用它的，不是「当前会话」那个 c1。
+    expect(spied.createRun.mock.calls[1]?.[1]).toMatchObject({ conversationId: 'other' })
+    expect(spied.createRun.mock.calls[1]?.[1]).not.toMatchObject({ conversationId: 'c1' })
+    scope.stop()
+  })
+
+  it('settles conversationId to undefined when the run.start payload has no such key', async () => {
+    // 服务端只在有会话时发这个键；没有会话的一轮里它是缺席的（不是 `runId`、不是空串）。
+    const { client } = conversationClient({ events: [envelope(1, 'run.start', {})], hold: true })
+    const { run, scope } = mount(client)
+
+    void run.start('第一句')
+    await flushPromises()
+
+    expect(run.runId.value).toBe('run-1')
+    expect(run.conversationId.value).toBeUndefined()
+    scope.stop()
+  })
+
+  it('reset() stops the round but keeps the conversation on screen', async () => {
+    const { client } = conversationClient({
+      events: [envelope(1, 'run.start', { conversationId: 'c1' }), envelope(2, 'message.delta', { text: '回答' })],
+      hold: true,
+    })
+    const { run, scope } = mount(client)
+
+    void run.start('第一句')
+    await flushPromises()
+    expect(run.messages.value).toHaveLength(2)
+
+    run.reset()
+
+    // 0.3.0 起 `reset()` 只停止 + 复位这一轮：会话的两样（消息、会话 id）原样留着，
+    // 否则面板上「停止」会顺手把整段对话抹掉。
+    expect(run.messages.value.map((message) => message.text)).toEqual(['第一句', '回答'])
+    expect(run.conversationId.value).toBe('c1')
+    expect(run.status.value).toBe('idle')
+    expect(run.runId.value).toBeUndefined()
+    scope.stop()
+  })
+
+  it('newConversation() creates one, clears the screen, and invalidates the round in flight', async () => {
+    const { client, spied, emit } = conversationClient({
+      events: [envelope(1, 'run.start', { conversationId: 'c1' }), envelope(2, 'message.delta', { text: '旧一轮的回答' })],
+      hold: true,
+    })
+    const { run, scope } = mount(client)
+
+    void run.start('第一句')
+    await flushPromises()
+
+    await expect(run.newConversation()).resolves.toBe('c-new')
+
+    expect(spied.createConversation).toHaveBeenCalledTimes(1)
+    expect(run.conversationId.value).toBe('c-new')
+    expect(run.messages.value).toEqual([])
+    expect(run.status.value).toBe('idle')
+    expect(run.runId.value).toBeUndefined()
+
+    // 旧流还在：它的帧到达时这一代已经作废，一个字都不许写进新会话。
+    emit(envelope(3, 'message.delta', { text: '旧流迟到的一帧' }))
+    await flushPromises()
+    expect(run.messages.value).toEqual([])
+    scope.stop()
+  })
+
+  it('newConversation() reports a failed creation without touching the current conversation', async () => {
+    const { client } = conversationClient({
+      events: [envelope(1, 'run.start', { conversationId: 'c1' })],
+      hold: true,
+      createConversation: async () => {
+        throw new LodestarError('NETWORK_ERROR', '建会话失败')
+      },
+    })
+    const { run, scope } = mount(client)
+
+    void run.start('第一句')
+    await flushPromises()
+
+    // 不抛给调用方：面板上的一次点击失败，落成界面上的一条错误。
+    await expect(run.newConversation()).resolves.toBeUndefined()
+
+    expect(run.error.value?.code).toBe('NETWORK_ERROR')
+    // 会话与跟踪态原样不动：挂一个不存在的 id 比留在旧会话更糟。
+    expect(run.conversationId.value).toBe('c1')
+    expect(run.status.value).toBe('streaming')
     scope.stop()
   })
 

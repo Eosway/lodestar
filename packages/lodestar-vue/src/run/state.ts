@@ -24,8 +24,9 @@ export interface RunState {
   /**
    * 当前会话 id：多轮靠它把几轮串起来。
    *
-   * 真源是服务端 `run.start` 事件（无会话时它回落 `runId`），客户端不自己拿 `runId` 造——
-   * 两处各算一次，就会出现「界面显示的会话」和「库里那一轮」不是同一个。
+   * 真源是服务端 `run.start` 事件：载荷没有 `conversationId` 这个键就表示「这一轮不属于任何会话」，
+   * 此时它是 `undefined`。客户端不拿 `runId` 或别的 id 顶替——两处各算一次，就会出现
+   * 「界面显示的会话」和「库里那一轮」不是同一个。
    */
   conversationId: Ref<string | undefined>
   messages: Ref<LodestarMessage[]>
