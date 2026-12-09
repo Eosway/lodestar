@@ -56,6 +56,27 @@ export const WRITE_TOOLS: EnumSetting<WriteToolsMode> = {
   describe: (raw) => `环境变量 LODESTAR_WRITE_TOOLS 只能是 ${WRITE_TOOLS_VALUES.join(' 或 ')}：${String(raw)}`,
 }
 
+/** 历史注入开关的取值：默认 `off`——注入会改变模型看到的内容，必须是显式 opt-in。 */
+export type HistoryInjectionMode = 'off' | 'on'
+
+export const HISTORY_INJECTION_VALUES: readonly HistoryInjectionMode[] = ['off', 'on']
+
+/** `LODESTAR_HISTORY_INJECTION` 的解析事实。与 `WRITE_TOOLS` 同形，但两者互不影响。 */
+export const HISTORY_INJECTION: EnumSetting<HistoryInjectionMode> = {
+  variable: 'LODESTAR_HISTORY_INJECTION',
+  allowed: HISTORY_INJECTION_VALUES,
+  fallback: 'off',
+  describe: (raw) => `环境变量 LODESTAR_HISTORY_INJECTION 只能是 ${HISTORY_INJECTION_VALUES.join(' 或 ')}：${String(raw)}`,
+}
+
+/**
+ * 历史注入的三个上限缺省值（decision 53 §3.2：上限不许硬编码在调用点）。
+ *
+ * 放在这里而不是 `run/`：配置的默认值属于启动边界，运行期模块只该消费它——
+ * 否则「换个默认值」要同时改解析器与文档两处，且没有任何测试会发现它们漂移了。
+ */
+export const HISTORY_LIMITS = { maxTurns: 5, maxMessages: 20, maxBytes: 8192 } as const
+
 /** 日志级别的解析事实。大小写与空白不敏感，与两个同族变量保持同一种读法。 */
 export const LOG_LEVEL: EnumSetting<LogLevel> = {
   variable: 'LOG_LEVEL',

@@ -5,6 +5,8 @@ import { confirmationSecretState, CONFIRMATION_SECRET_MAX_BYTES, normalizeConfir
 import {
   DEFAULT_DATABASE_PATH,
   EnvError,
+  HISTORY_INJECTION,
+  HISTORY_LIMITS,
   LOG_LEVEL,
   readBoundedInteger,
   readNonBlank,
@@ -14,6 +16,7 @@ import {
   SCOPE_POLICY,
   WRITE_TOOLS,
   type EnvSource,
+  type HistoryInjectionMode,
   type WriteToolsMode,
 } from '../env/index.js'
 import type { ModelConfig } from '../model.js'
@@ -40,6 +43,12 @@ export interface ServerSettings {
   readonly identityMode: IdentityMode
   readonly scopePolicy: ScopePolicy
   readonly writeToolsMode: WriteToolsMode
+  /** 历史注入开关：`off` 时本轮不读会话历史，注入文本一个字节都不产生。 */
+  readonly historyInjection: HistoryInjectionMode
+  /** 注入上限：轮数、消息条数（一轮两条）、字节预算。三者都进配置，不许硬编码。 */
+  readonly historyMaxTurns: number
+  readonly historyMaxMessages: number
+  readonly historyMaxBytes: number
   readonly confirmationSecret?: string
   /** 启动日志能写的那两种状态（`configured`/`missing-or-invalid`）：只说分类，不泄露密钥与长度。 */
   readonly confirmationSecretState: ConfirmationSecretState
@@ -153,6 +162,8 @@ export function readSettings(env: EnvSource): ParsedSettings {
 
   const writeToolsMode = requireEnum(env, WRITE_TOOLS, env.LODESTAR_WRITE_TOOLS)
 
+  const historyInjection = requireEnum(env, HISTORY_INJECTION, env.LODESTAR_HISTORY_INJECTION)
+
   const identityMode = env.IDENTITY_MODE ?? 'header'
   if (identityMode !== 'header' && identityMode !== 'dev') {
     throw new EnvError('IDENTITY_MODE 只能是 header 或 dev', { variable: 'IDENTITY_MODE', identityMode })
@@ -195,6 +206,12 @@ export function readSettings(env: EnvSource): ParsedSettings {
   // （只在 stderr 留一条 `TimeoutOverflowWarning`），那是「误用被兜住」，宁可解析期拒绝。
   const reconcileIntervalMs = readBoundedInteger(env, 'LODESTAR_RECONCILE_INTERVAL_MS', 0, { min: 0, max: MAX_TIMER_DELAY_MS }, warnings)
 
+  // 历史注入的三个上限：`0` 不是「关掉」（开关是 `LODESTAR_HISTORY_INJECTION` 的事），
+  // 所以下界取 1——写 0 的人想说的多半是「别注入」，那样表达会被当成配置错误挡下来。
+  const historyMaxTurns = readBoundedInteger(env, 'LODESTAR_HISTORY_MAX_TURNS', HISTORY_LIMITS.maxTurns, { min: 1 }, warnings)
+  const historyMaxMessages = readBoundedInteger(env, 'LODESTAR_HISTORY_MAX_MESSAGES', HISTORY_LIMITS.maxMessages, { min: 1 }, warnings)
+  const historyMaxBytes = readBoundedInteger(env, 'LODESTAR_HISTORY_MAX_BYTES', HISTORY_LIMITS.maxBytes, { min: 1 }, warnings)
+
   const logLevel = requireEnum(env, LOG_LEVEL, env.LOG_LEVEL)
 
   // 空串（引用未定义变量就是空串）与纯空白等同「未配置」：空密钥等于公开密钥，模型可以自己铸牌。
@@ -229,6 +246,10 @@ export function readSettings(env: EnvSource): ParsedSettings {
       identityMode,
       scopePolicy,
       writeToolsMode,
+      historyInjection,
+      historyMaxTurns,
+      historyMaxMessages,
+      historyMaxBytes,
       confirmationSecret,
       confirmationSecretState: confirmationSecretState(confirmationSecret),
       runTimeoutMs,

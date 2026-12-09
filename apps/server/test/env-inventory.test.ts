@@ -6,7 +6,7 @@ import { describe, expect, it } from 'vitest'
 import { DEFAULT_LOG_LEVEL } from '../src/env/enum.js'
 import { ENV_GROUPS, ENV_INVENTORY } from '../src/env/inventory.js'
 import { DEFAULT_DATABASE_PATH } from '../src/env/paths.js'
-import { SCOPE_POLICY, WRITE_TOOLS } from '../src/env/enum.js'
+import { HISTORY_INJECTION, HISTORY_LIMITS, SCOPE_POLICY, WRITE_TOOLS } from '../src/env/enum.js'
 import { REQUIRED_ENV_VARS } from '../src/assembly/settings.js'
 
 /**
@@ -132,6 +132,11 @@ describe('env inventory', () => {
     const defaultOf = (name: string) => ENV_INVENTORY.find((entry) => entry.name === name)?.default
     expect(defaultOf('LODESTAR_SCOPE_POLICY')).toBe(SCOPE_POLICY.fallback)
     expect(defaultOf('LODESTAR_WRITE_TOOLS')).toBe(WRITE_TOOLS.fallback)
+    // 注入开关与三个上限：说明书里的数字必须是解析器实际用的那组常量。
+    expect(defaultOf('LODESTAR_HISTORY_INJECTION')).toBe(HISTORY_INJECTION.fallback)
+    expect(defaultOf('LODESTAR_HISTORY_MAX_TURNS')).toBe(HISTORY_LIMITS.maxTurns)
+    expect(defaultOf('LODESTAR_HISTORY_MAX_MESSAGES')).toBe(HISTORY_LIMITS.maxMessages)
+    expect(defaultOf('LODESTAR_HISTORY_MAX_BYTES')).toBe(HISTORY_LIMITS.maxBytes)
     expect(defaultOf('LOG_LEVEL')).toBe(DEFAULT_LOG_LEVEL)
     expect(defaultOf('LODESTAR_DB_PATH')).toBe(DEFAULT_DATABASE_PATH)
   })

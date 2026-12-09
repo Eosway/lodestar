@@ -15,6 +15,7 @@ export type LoadedCapset = Awaited<ReturnType<typeof loadCapsetFromDisk>>
 
 import { createAgentRunner, type AgentRunOptions, type AgentRunnerOptions } from '../agent-runner.js'
 import { renderSummary } from '../run/confirm-gate.js'
+import { loadHistory } from '../run/history-source.js'
 import type { CapabilitiesView } from '../capabilities.js'
 import type { WriteToolsMode } from '../env/index.js'
 import { createHttpServer } from '../http/index.js'
@@ -194,6 +195,17 @@ export async function compose(input: ComposeInput): Promise<Composed> {
     confirmations: confirmations === undefined ? undefined : hub,
     readStatus: (runId) => hub.status(runId),
     logger,
+    // 历史注入：开关关着时**这个键不出现**——runner 因此连库都不读一次，
+    // 「默认关」不只是「不注入」，而是连这条代码路径都不进（与加这个功能之前同一份装配）。
+    ...(settings.historyInjection === 'on'
+      ? {
+          history: {
+            maxBytes: settings.historyMaxBytes,
+            load: (conversationId: string) =>
+              loadHistory(store, conversationId, { maxTurns: settings.historyMaxTurns, maxMessages: settings.historyMaxMessages }),
+          },
+        }
+      : {}),
   }
 
   const run = createAgentRunner(runnerOptions)

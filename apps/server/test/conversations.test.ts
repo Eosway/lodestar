@@ -332,7 +332,9 @@ describe('POST /runs 带 conversationId', () => {
     const history = await call<{ items: Array<{ role: string; content: string }> }>(app, 'GET', '/conversations/conv-1/messages')
     expect(history.body.items.map((item) => item.role)).toEqual(['user', 'assistant'])
     // 判定 7：失败的一轮也要有交代，且交代里带着可定位的错误码，不是一句空的「失败了」。
-    expect(history.body.items[1]?.content).toBe('本轮未完成：UPSTREAM_UNAUTHORIZED')
+    // 句式只由 `RunHub#incompleteSentence` 产出，这里钉成分而不是整句：措辞可变，码不能丢。
+    expect(history.body.items[1]?.content).toContain('执行出错')
+    expect(history.body.items[1]?.content).toContain('（UPSTREAM_UNAUTHORIZED）')
   })
 })
 

@@ -5,6 +5,7 @@ import type { SseEnvelope, RouteHint, TaskStatus } from '@eosway/lodestar-spec'
 import { EventTranslator, createAgent } from '@eosway/lodestar-runtime'
 
 import type { RequestIdentity } from './identity.js'
+import type { LoadedHistory } from './run/history-source.js'
 import { withRouteSection } from './prompt.js'
 import { createConfirmationGate, type ConfirmationSessions } from './run/confirm-gate.js'
 import type { RunHubLogger, RunTask } from './run/index.js'
@@ -15,10 +16,8 @@ export interface AgentRunOptions {
   /** 客户端声明的可跳转页面：进 system prompt，并在 `runTool` 里当白名单。 */
   readonly routes?: readonly RouteHint[]
   /**
-   * 这一轮所属的会话；只用来给 `run.start` 事件填一个**真实**的会话 id（缺省时沿用 runId）。
-   *
-   * 刻意不读会话历史：本轮「只存不注入」。带上 id 不等于带上上下文，
-   * 把历史拼进 prompt 是另一张卡的事，不是这里顺手的事。
+   * 这一轮所属的会话；只用来给 `run.start` 事件填一个**真实**的会话 id（缺省时沿用 runId），
+   * 以及——开关打开时——用它去读这个会话的历史。开关与预算是进程级配置，不在这里。
    */
   readonly conversationId?: string
 }
@@ -41,6 +40,42 @@ export interface AgentRunnerOptions {
   readonly confirmations?: ConfirmationSessions
   /** 异常留痕出口；缺省不记录。形状与 `RunHub` 共用，避免出现第二种日志约定。 */
   readonly logger?: RunHubLogger
+  /**
+   * 历史注入的接线：**只有开关打开时才给**，缺省等于「不注入」（与加这个键之前逐字节相同）。
+   *
+   * 把「怎么读」留给调用方（`load`）、把「怎么切」留给 runtime（`maxBytes`），runner 只做一件事：
+   * 读失败就降级成没有历史。读库的异常不该让一轮跑不起来——历史是派生数据，与
+   * `#recordConversation` 同一条原则。
+   */
+  readonly history?: {
+    readonly maxBytes: number
+    readonly load: (conversationId: string) => Promise<LoadedHistory>
+  }
+}
+
+/**
+ * 读这一轮要注入的历史；`undefined` 表示「不注入」。
+ *
+ * 三件事任一不成立就返回 `undefined`，而且都不是错误：没接线（开关关着）、没有会话、
+ * 读失败。第四条——读到了但一轮都没有——同样不传键：runtime 那边「没有历史」的唯一表达
+ * 就是**没有** `history`，空数组会被它当调用错误拒掉。
+ */
+async function loadHistoryOf(
+  wiring: AgentRunnerOptions['history'],
+  conversationId: string | undefined,
+  runId: string,
+  logger: RunHubLogger | undefined
+): Promise<(LoadedHistory & { readonly maxBytes: number }) | undefined> {
+  if (wiring === undefined || conversationId === undefined) return undefined
+
+  try {
+    const loaded = await wiring.load(conversationId)
+    return loaded.turns.length === 0 ? undefined : { ...loaded, maxBytes: wiring.maxBytes }
+  } catch (error) {
+    // 与 `#recordConversation` 同一条原则：派生数据出错只留痕，不改这一轮的任何结果。
+    logger?.warn({ err: error, runId, conversationId, failure: 'historyLoad' }, '读取会话历史失败：本轮按没有历史继续')
+    return undefined
+  }
 }
 
 /**
@@ -92,7 +127,17 @@ export function createAgentRunner(options: AgentRunnerOptions): (runId: string, 
     let attempted = 0
     let succeeded = 0
 
-    const agent = createAgent({ streamFn: options.streamFn, model: options.model, systemPrompt, ctx })
+    // 历史在 `createAgent` 之前读：它既进 `initialState.messages`，也进 `run.start` 的载荷，
+    // 两处必须是同一份数字。读失败或一轮都没有时是 `undefined`——那时一个键都不写。
+    const history = await loadHistoryOf(options.history, runOptions?.conversationId, runId, options.logger)
+
+    const agent = createAgent({
+      streamFn: options.streamFn,
+      model: options.model,
+      systemPrompt,
+      ctx,
+      ...(history === undefined ? {} : { history: { turns: history.turns, maxBytes: history.maxBytes } }),
+    })
     const onAbort = (): void => agent.abort()
     if (signal.aborted) onAbort()
     else signal.addEventListener('abort', onAbort, { once: true })
@@ -108,7 +153,15 @@ export function createAgentRunner(options: AgentRunnerOptions): (runId: string, 
 
     // 会话 id 用真实的那个（缺省退回 runId）：协议字段早已存在，但多轮落地前它恒等于 runId，
     // 客户端没法据此把同一会话的几轮串起来。
-    emit(translator.emit('run.start', { conversationId: runOptions?.conversationId ?? runId, actor: { id: identity.actor.id, name: identity.actor.name } }))
+    emit(
+      translator.emit('run.start', {
+        conversationId: runOptions?.conversationId ?? runId,
+        actor: { id: identity.actor.id, name: identity.actor.name },
+        // 注入时留痕：轮数与丢弃数。**不放字节数**——字节裁断发生在 runtime 里，
+        // 服务端报一个估算就是假精确（decision 53 §3）。
+        ...(history === undefined ? {} : { history: { turns: history.turns.length, dropped: history.dropped } }),
+      })
+    )
 
     // 终态只在收口处算一次：正常 resolve 与抛错走同一条路径，免得两处各写一遍再分叉。
     const emitTerminal = (error?: unknown): void => {

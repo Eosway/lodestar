@@ -51,6 +51,38 @@ function reasonOfToolEnd(payload: unknown): RunEndReason | undefined {
   if (code === 'CONFIRMATION_EXPIRED') return 'confirmation_expired'
   return undefined
 }
+/**
+ * 中止来由的整句。
+ *
+ * `satisfies Record<RunEndReason, string>` 是刻意的：协议新增一个来由词而不补这张表，
+ * `pnpm typecheck` 必须红。用 `Partial`、默认值或 `?? '本轮没有完成。'` 兜住，就等于让新词静默变成
+ * 「本轮没有完成。」——历史里最该说清的那句话反而最先丢。
+ *
+ * 每句自带括注与句号：这是要原样写进会话、再被下一轮读回去的一句话，拼接越少越不容易走样。
+ */
+const INCOMPLETE_REASONS = {
+  user_rejected: '用户驳回了确认，本轮结束（user_rejected）。',
+  confirmation_expired: '确认等待超时，本轮结束（confirmation_expired）。',
+  user_cancelled: '用户结束了任务（user_cancelled）。',
+} as const satisfies Record<RunEndReason, string>
+
+/**
+ * 没有来由、也没有错误码时按终态回退的整句。
+ *
+ * 这一档**不带括注**：状态词不是码，拿 `status.toLowerCase()` 顶上去会让历史里出现
+ * `（cancelled）` 这种看起来像码、其实谁都没定义过的词。
+ */
+const INCOMPLETE_STATUSES: Partial<Record<TaskStatus, string>> = {
+  Cancelled: '任务被中止，本轮结束。',
+  Expired: '任务已过期，本轮结束。',
+}
+
+/** 既没有来由也没有码时的兜底整句（同样不括注）。 */
+const INCOMPLETE_FALLBACK = '本轮没有完成。'
+
+/** 有错误码时的通用短语：括注里放码本身，具体是什么错由码说。 */
+const INCOMPLETE_ERROR = '执行出错'
+
 /** 内存订阅 + 持久化 run 记录。 */
 export class RunHub {
   readonly #runs = new Map<string, RunState>()
@@ -372,8 +404,9 @@ export class RunHub {
   /**
    * 把这一轮落进会话历史：两条消息（用户的输入 + 助手的答复）。
    *
-   * **只存不注入**：这里写历史，`agent-runner` 不会读回来拼进 prompt——多轮的「补历史」
-   * 是独立的决定，塞在这里就成了隐式行为。
+   * **写与读是两条独立的路**：这里只负责「收口后写下来」，读回来拼进 prompt 是
+   * `agent-runner` 那边按开关做的另一件事（`LODESTAR_HISTORY_INJECTION`）。把读塞进这里
+   * 就成了隐式行为——测试里每一次收口都会顺带读一次库。
    *
    * 写失败**只留痕、绝不改终态**：终态是库里的事实（权威），历史是派生数据；
    * 让一次消息写入失败把已完成的 run 判成 Failed，等于用派生数据回写权威。
@@ -383,7 +416,9 @@ export class RunHub {
     if (conversationId === undefined) return
 
     const at = new Date().toISOString()
-    const answer = status === 'Completed' ? this.#answerText(state) : `本轮未完成：${this.#incompleteReason(status, errorCode)}`
+    // 未完成那一档的答复就是一句记录体的话（自带括注与句号），不再加前缀：
+    // 这句话会被下一轮原样读回 prompt，任何额外包装都会活成「包装」而不是那一轮的结局。
+    const answer = status === 'Completed' ? this.#answerText(state) : this.#incompleteSentence(status, errorCode, state.stopReason)
 
     try {
       await this.#store.appendMessages(conversationId, [
@@ -406,12 +441,22 @@ export class RunHub {
     return text
   }
 
-  /** 非 completed 终态给助手那一侧留一句话：不说清「为什么没说完」，下一轮的人只能靠猜。 */
-  #incompleteReason(status: TaskStatus, errorCode?: ErrorCode): string {
-    if (errorCode !== undefined) return errorCode
-    if (status === 'Cancelled') return 'cancelled'
-    if (status === 'Expired') return 'expired'
-    return status.toLowerCase()
+  /**
+   * 一句话说清「这一轮为什么没说完」——记录体的整句，自带句号。
+   *
+   * 中止来由优先于错误码：`Cancelled` 一个词盖住了三种结局（人驳回、确认卡到期、用户取消），
+   * 而这句话是要被**下一轮注入**的——重放一句 `cancelled` 等于把「谁停的」抹平成「停了」。
+   *
+   * 内部标记 `cancelled` 就是协议词 `user_cancelled`（`run.end` 由 `resolveTerminalOutcome`
+   * 做同一条映射）：历史句子用协议词，因为读它的是模型与下一轮的人。
+   *
+   * **措辞的唯一产出点**：四档句子与括注规则都在这里，别处只取用、不再拼接。
+   */
+  #incompleteSentence(status: TaskStatus, errorCode: ErrorCode | undefined, stopReason: RunState['stopReason']): string {
+    const reason = stopReason === 'cancelled' ? 'user_cancelled' : stopReason
+    if (reason !== undefined && reason !== 'timeout') return INCOMPLETE_REASONS[reason]
+    if (errorCode !== undefined) return `${INCOMPLETE_ERROR}（${errorCode}）。`
+    return INCOMPLETE_STATUSES[status] ?? INCOMPLETE_FALLBACK
   }
 
   /**

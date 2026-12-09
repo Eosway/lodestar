@@ -169,6 +169,11 @@ describe('compose: settings parsing, where an illegal setting must die before th
     expect(settings.writeToolsMode).toBe('off')
     expect(settings.scopePolicy).toBe('off')
     expect(settings.identityMode).toBe('header')
+    // 历史注入与它三个上限：缺省必须与说明书一致，且**默认关闭**（打开等于换掉模型看到的内容）。
+    expect(settings.historyInjection).toBe('off')
+    expect(settings.historyMaxTurns).toBe(5)
+    expect(settings.historyMaxMessages).toBe(20)
+    expect(settings.historyMaxBytes).toBe(8192)
   })
 
   it('explicit settings override the defaults: the wall clock and step limit must both come from env', () => {
@@ -179,6 +184,8 @@ describe('compose: settings parsing, where an illegal setting must die before th
 
   it.each([
     ['LODESTAR_WRITE_TOOLS 非法', { LODESTAR_WRITE_TOOLS: 'yes' }, 'LODESTAR_WRITE_TOOLS'],
+    ['LODESTAR_HISTORY_INJECTION 非法', { LODESTAR_HISTORY_INJECTION: 'true' }, 'LODESTAR_HISTORY_INJECTION'],
+    ['LODESTAR_HISTORY_MAX_TURNS 非法', { LODESTAR_HISTORY_MAX_TURNS: '0' }, 'LODESTAR_HISTORY_MAX_TURNS'],
     ['LODESTAR_SCOPE_POLICY 非法', { LODESTAR_SCOPE_POLICY: 'enforce' }, 'LODESTAR_SCOPE_POLICY'],
     ['IDENTITY_MODE 非法', { IDENTITY_MODE: 'oidc' }, 'IDENTITY_MODE'],
     ['生产环境禁用 dev 身份', { IDENTITY_MODE: 'dev', NODE_ENV: 'production' }, '生产环境禁止'],

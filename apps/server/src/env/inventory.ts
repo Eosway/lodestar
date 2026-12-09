@@ -11,6 +11,8 @@
  * 与解析器的默认值之间只有少数几处（`SCOPE_POLICY.fallback` 这类单一来源常量）有用例互指。
  */
 
+import { HISTORY_INJECTION, HISTORY_LIMITS } from './enum.js'
+
 /** 变量分组：只看名字不容易判断「这个变量影响什么」，分组让说明书可用。 */
 export type EnvGroup = 'model' | 'access' | 'storage' | 'service' | 'confirmation' | 'dev'
 
@@ -101,6 +103,35 @@ export const ENV_INVENTORY: readonly EnvVarEntry[] = [
     purpose: '数据范围闸门：`require` 要求每个端点声明 `dataScope`，`off` 只统计不拦。',
   },
   { name: 'LODESTAR_WRITE_TOOLS', group: 'service', required: false, default: 'off', purpose: '写类工具开关：`off` 时写工具不注册给模型，`on` 才放开。' },
+  // ── 多轮历史注入：默认关闭，三个上限各自可配（`decision 53 §3.2`）。
+  {
+    name: 'LODESTAR_HISTORY_INJECTION',
+    group: 'service',
+    required: false,
+    default: HISTORY_INJECTION.fallback,
+    purpose: '历史注入开关：`on` 才把同会话已结束轮次读回来拼进上下文；`off` 时这一轮与注入功能出现之前逐字节相同。',
+  },
+  {
+    name: 'LODESTAR_HISTORY_MAX_TURNS',
+    group: 'service',
+    required: false,
+    default: HISTORY_LIMITS.maxTurns,
+    purpose: '注入的历史最多几轮（正整数）；更早的轮次被丢弃，注入文本开头会注明省略了几轮。',
+  },
+  {
+    name: 'LODESTAR_HISTORY_MAX_MESSAGES',
+    group: 'service',
+    required: false,
+    default: HISTORY_LIMITS.maxMessages,
+    purpose: '注入的历史最多几条消息（正整数，一轮恒为两条）；与轮数上限取更紧的那个。',
+  },
+  {
+    name: 'LODESTAR_HISTORY_MAX_BYTES',
+    group: 'service',
+    required: false,
+    default: HISTORY_LIMITS.maxBytes,
+    purpose: '注入文本的字节预算（正整数）；超预算时从最早的轮次开始丢，最新一轮永远保留。',
+  },
   {
     name: 'LODESTAR_RUN_TIMEOUT_MS',
     group: 'service',
