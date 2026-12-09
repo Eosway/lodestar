@@ -116,7 +116,9 @@ export function createAgentRunner(options: AgentRunnerOptions): (runId: string, 
       if (outcome.error !== undefined) {
         emit(translator.emit('error', { code: outcome.error.code, message: outcome.error.message, retryable: false }))
       }
-      emit(translator.emit('run.end', { status: outcome.status }))
+      // `reason` 只在有值时出现：正常收口的 `completed`/`failed` 载荷必须逐字节不变，
+      // 多一个 `reason: undefined` 就不再是同一份协议（spec 侧它是可选键，不是空值键）。
+      emit(translator.emit('run.end', outcome.reason === undefined ? { status: outcome.status } : { status: outcome.status, reason: outcome.reason }))
     }
 
     try {

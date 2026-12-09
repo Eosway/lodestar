@@ -1,4 +1,4 @@
-import type { ErrorCode, SseEnvelope, TaskStatus } from '@eosway/lodestar-spec'
+import { CONFIRMATION_DECISIONS, type ConfirmationRecordKind, type ErrorCode, type SseEnvelope, type TaskStatus } from '@eosway/lodestar-spec'
 
 /** 一次 run 的最小持久化记录。 */
 export interface RunRecord {
@@ -162,10 +162,22 @@ export interface InvocationPage {
   readonly total: number
 }
 
-/** 人工确认的最终裁决。`expired` 只能由服务端在超时时写入。 */
-export const CONFIRMATION_DECISIONS = ['confirm', 'comment', 'cancel', 'expired'] as const
+/**
+ * 人工确认的裁决词表：**唯一真相源在 `@eosway/lodestar-spec`**（`spec/src/confirmation.ts`），这里只转出，不再手写。
+ *
+ * 词表分两套，混用就会把旧词重新变成可写值：
+ * - 写侧 {@link ConfirmationWriteDecision} = spec 的 `CONFIRMATION_DECISIONS` 三值（`confirm`/`reject`/`expired`），
+ *   `expired` 只能由服务端在超时时写入；
+ * - 读侧 {@link ConfirmationDecisionKind} = spec 的 `ConfirmationRecordKind` 五值，多出 0.2.x 旧行里的
+ *   `comment`/`cancel`——已经落库的行读不出来就会在界面上变成「未知结论」。
+ */
+export { CONFIRMATION_DECISIONS }
 
-export type ConfirmationDecisionKind = (typeof CONFIRMATION_DECISIONS)[number]
+/** 写库参数：今天的三个写词。旧行的 `comment`/`cancel` 不是可写值，写入口不许接受。 */
+export type ConfirmationWriteDecision = (typeof CONFIRMATION_DECISIONS)[number]
+
+/** 读库返回：记录全集五值（写词表 + 只读旧词）。 */
+export type ConfirmationDecisionKind = ConfirmationRecordKind
 
 /**
  * 一次「等待确认」的持久化记录。
@@ -195,7 +207,6 @@ export interface ConfirmationRecord {
   readonly expiresAt: string
   readonly decidedAt?: string
   readonly decision?: ConfirmationDecisionKind
-  readonly comment?: string
   /** 令牌被真正拿去做那次调用时打的时间；只用于事后判断「确认过但没用上」。 */
   readonly consumedAt?: string
 }
@@ -260,12 +271,12 @@ export interface RunStore {
    *
    * 返回写入后的行与是否真的写入：`applied=false` 且 `record` 有值＝别人先裁决了，
    * 调用方据此回 409 并告诉用户「已经确认过/已过期」，而不是把它当成成功。
+   * 入参用 {@link ConfirmationWriteDecision}（三值）：`comment`/`cancel` 是只读旧词，写不进来。
    */
   decideConfirmation(
     confirmationId: string,
-    decision: ConfirmationDecisionKind,
-    decidedAt: string,
-    comment?: string
+    decision: ConfirmationWriteDecision,
+    decidedAt: string
   ): Promise<{ readonly applied: boolean; readonly record?: ConfirmationRecord }>
   /** 标记令牌已被使用；同一确认只应该被消费一次，重复消费返回 `false`。 */
   consumeConfirmation(confirmationId: string, consumedAt: string): Promise<boolean>

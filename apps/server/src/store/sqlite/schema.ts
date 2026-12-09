@@ -115,7 +115,6 @@ export function initSchema(db: DatabaseSync, busyTimeoutMs: number): void {
         expires_at TEXT NOT NULL,
         decided_at TEXT,
         decision TEXT,
-        comment TEXT,
         consumed_at TEXT,
         -- 发起这次确认时的入参快照，已脱敏（与审计的 input_payload 同口径）：
         -- 崩溃或长时间等待后仍能回答「模型当时想写什么」。
@@ -176,6 +175,10 @@ export function ensureInvocationColumns(db: DatabaseSync): void {
 export function ensureConfirmationColumns(db: DatabaseSync): void {
   const columns = new Set((db.prepare('PRAGMA table_info(confirmations)').all() as unknown as Array<{ name: string }>).map((column) => column.name))
   if (!columns.has('args_redacted')) db.exec('ALTER TABLE confirmations ADD COLUMN args_redacted TEXT')
+  // 0.3.0 起确认接口没有理由字段，这一列无人写、无人读，字段已从契约里删掉。
+  // 与 `tool_invocations.purpose` 同一处置：DROP 比留个恒为 NULL 的列诚实。
+  // 老行里的 `decision = 'comment'` 不受影响——那是取值，不是这一列。
+  if (columns.has('comment')) db.exec('ALTER TABLE confirmations DROP COLUMN comment')
 }
 
 function isBusyError(error: unknown): boolean {

@@ -1,7 +1,10 @@
 import { randomUUID } from 'node:crypto'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 
 import type { Binding, ToolManifest } from '@eosway/lodestar-capset'
-import type { ConfirmationExpiredPayload, SseEnvelope } from '@eosway/lodestar-spec'
+import { CONFIRMATION_RECORD_KINDS, type ConfirmationExpiredPayload, type SseEnvelope, type TaskStatus } from '@eosway/lodestar-spec'
 import type { FastifyInstance } from 'fastify'
 import { describe, expect, it, vi } from 'vitest'
 
@@ -25,7 +28,8 @@ import { createConfirmationGate, renderSummary, type ConfirmationSessions } from
 import { createHttpServer } from '../src/http/index.js'
 import { createHeaderIdentityResolver } from '../src/identity.js'
 import { RunHub } from '../src/run/index.js'
-import { MemoryRunStore } from '../src/store/index.js'
+import { resolveTerminalOutcome } from '../src/run/terminal.js'
+import { MemoryRunStore, SqliteRunStore, CONFIRMATION_DECISIONS, type RunStore } from '../src/store/index.js'
 
 const SECRET = 'confirmation-test-secret'
 const RUN_ID = 'run-1'
@@ -80,7 +84,7 @@ const ARGS = { items: [{ alarmId: 'A001' }], handleResult: 'fixed', token: 'sk-l
 
 interface Harness {
   readonly hub: RunHub
-  readonly store: MemoryRunStore
+  readonly store: RunStore
   readonly app: FastifyInstance
   readonly requests: TransportRequest[]
   readonly results: ToolRunResult[]
@@ -100,12 +104,12 @@ function createHarness(
   options: {
     readonly ttlMs?: number
     readonly summaryTemplate?: string
-    readonly store?: MemoryRunStore
+    readonly store?: RunStore
     readonly ttlSeconds?: number
     readonly forwardExpiresAt?: boolean
   } = {}
 ): Harness {
-  const store = options.store ?? new MemoryRunStore()
+  const store: RunStore = options.store ?? new MemoryRunStore()
   const requests: TransportRequest[] = []
   const results: ToolRunResult[] = []
   const decisions: ConfirmationReply[] = []
@@ -227,10 +231,21 @@ function buildTask(input: {
 
     const result = await runTool(ctx, { tool: 'alarm.close', args: ARGS, idempotencyKey: 'idem-1' })
     input.results.push(result)
-    // 终态按「中止原因优先」定（与 `resolveTerminalOutcome` 同口径）：
-    // 用户取消是 cancelled，超时是 failed；取消时那次调用必然失败，但不改变取消这个事实。
-    const status = signal.aborted ? (signal.reason === 'timeout' ? 'failed' : 'cancelled') : result.ok ? 'completed' : 'failed'
-    send('run.end', { status })
+    // 生产里工具结果先落地、收口钩子在 tool.end 之后才 abort；用例同样先交结果，
+    // 否则那条「等工具结果再收口」的顺序就无从咬住。
+    // 载荷照抄生产形状（runtime 的 `translate.ts` 只在失败时补 `code`/`reason`）：收口钩子只认这个码，
+    // 少了它，这个假任务就等于绕开了生产的中止路径。
+    send('tool.end', {
+      toolCallId: 'call-1',
+      toolName: 'alarm.close',
+      ok: result.ok,
+      ...(result.ok ? {} : { code: result.code, reason: result.reason }),
+    })
+    // 终态与生产同源：`resolveTerminalOutcome` 决定 status/reason，`reason` 有值才写进载荷。
+    // 用法例自己拼一份「status 由 signal 猜」的规则，就测不到 run.end 的字节形状了。
+    const outcome = resolveTerminalOutcome({ aborted: signal.aborted, reason: signal.reason, attempted: 1, succeeded: result.ok ? 1 : 0 })
+    if (outcome.error !== undefined) send('error', { code: outcome.error.code, message: outcome.error.message, retryable: false })
+    send('run.end', outcome.reason === undefined ? { status: outcome.status } : { status: outcome.status, reason: outcome.reason })
   }
 }
 
@@ -338,29 +353,45 @@ describe('in-session confirmation: minting end to end', () => {
     expect(harness.results[0].ok).toBe(true)
   })
 
-  it('a comment rejection keeps the tool off the wire, fails the call with CONFIRMATION_REJECTED, and keeps the reason on the record', async () => {
+  it('a rejection ends the run as Cancelled/user_rejected and ignores the comment field', async () => {
     const harness = createHarness()
     await harness.start()
 
     const payload = await waitForConfirmation(harness.hub)
-    const response = await decide(harness.app, payload.confirmationId, { decision: 'comment', comment: '要同时派单' })
+    // 0.3.0 起确认接口没有理由字段：多发的 `comment` 被忽略，不进库、不进事件，也不报错。
+    const response = await decide(harness.app, payload.confirmationId, { decision: 'reject', comment: '要同时派单' })
     expect(response.statusCode).toBe(202)
+    expect(response.json()).toMatchObject({ confirmationId: payload.confirmationId, decision: 'reject' })
 
     await harness.hub.shutdown(2000)
 
     expect(harness.requests).toHaveLength(0)
+    // 驳回的答复先交出去、abort 挂在 tool.end 之后：这次调用拿到的是「被驳回」，
+    // 而不是被中止（abort 再早一步就会被 gate 的 onAbort 抢答，改写成 CANCELLED）。
+    expect(harness.results).toHaveLength(1)
     expect(harness.results[0].ok).toBe(false)
     if (!harness.results[0].ok) {
       expect(harness.results[0].code).toBe('CONFIRMATION_REJECTED')
       expect(harness.results[0].reason).toBe('CONFIRMATION_REJECTED_BY_ACTOR')
     }
-    expect((await harness.store.get(RUN_ID))?.status).toBe('Failed')
+
+    // 旧断言是 Failed：那是「驳回 = 一次失败的工具调用」的语义；现在驳回就是终结这次 run，
+    // Cancelled 且不带 errorCode 才是真相（它不是系统故障）。
+    const saved = await harness.store.get(RUN_ID)
+    expect(saved?.status).toBe('Cancelled')
+    expect(saved?.errorCode).toBeUndefined()
+
+    const ends = (await harness.store.events(RUN_ID)).filter((event) => event.type === 'run.end')
+    expect(ends).toHaveLength(1)
+    expect(ends[0].payload).toEqual({ status: 'cancelled', reason: 'user_rejected' })
 
     // 再裁决一次拿回当时的结论与意见：同一确认只能裁决一次。
     const again = await harness.store.decideConfirmation(payload.confirmationId, 'confirm', new Date().toISOString())
     expect(again.applied).toBe(false)
-    expect(again.record?.decision).toBe('comment')
-    expect(again.record?.comment).toBe('要同时派单')
+    // 旧断言是 'comment' 且带理由：现在库里只有 `reject`，理由一栏不再写入。
+    expect(again.record?.decision).toBe('reject')
+    // 理由一栏已随列一起删除：记录上根本不该再有这个字段。
+    expect(Object.hasOwn(again.record ?? {}, 'comment')).toBe(false)
   })
 
   it('a capset summaryTemplate renders the summary and receives the redacted args', async () => {
@@ -370,7 +401,7 @@ describe('in-session confirmation: minting end to end', () => {
     const payload = await waitForConfirmation(harness.hub)
     expect(payload.summary).toBe('确认关闭 A001，令 `***` 作废（{{missingKey}}）')
 
-    const response = await decide(harness.app, payload.confirmationId, { decision: 'cancel' })
+    const response = await decide(harness.app, payload.confirmationId, { decision: 'reject' })
     expect(response.statusCode).toBe(202)
     await harness.hub.shutdown(2000)
   })
@@ -423,6 +454,37 @@ describe('in-session confirmation: people and time', () => {
     const again = await store.decideConfirmation(captured, 'confirm', new Date().toISOString())
     expect(again.applied).toBe(false)
     expect(again.record?.decision).toBe('expired')
+  })
+
+  it('an expired card whose task never emits run.end still settles as Cancelled, not Completed', async () => {
+    // 到期已经 abort 了这条 run，但如果任务自己没来得及发 run.end，
+    // 收口就不能默认「什么都没说 = 成功」——那会把一次到期记成 Completed。
+    const store = new MemoryRunStore()
+    const hub = new RunHub({
+      store,
+      confirmations: { ttlMs: 20, mint: () => 'unused', redactArgs: (args) => args },
+    })
+
+    await hub.start(RUN_ID, '关闭报警', { id: 'u1' }, async (): Promise<void> => {
+      const session = await hub.beginConfirmation({
+        runId: RUN_ID,
+        stepIndex: 1,
+        tool: 'alarm.close',
+        riskLevel: 'R2',
+        args: ARGS,
+        argsHash: confirmationArgsDigest(ARGS),
+        actorId: 'u1',
+      })
+      await session?.wait
+      // 到此直接返回：没有 run.end，也没有 error 帧。
+    })
+    await hub.shutdown(2000)
+
+    const run = await store.get(RUN_ID)
+    expect(run?.status).toBe('Cancelled')
+    expect(run?.errorCode).toBeUndefined()
+    // 任务一个字都没发，所以事件里也就没有 run.end。
+    expect((await store.events(RUN_ID)).map((event) => event.type)).not.toContain('run.end')
   })
 
   it('without a confirmation gate there is no wait: no record, no transition, and the call returns as cancelled', async () => {
@@ -484,14 +546,23 @@ describe('in-session confirmation: people and time', () => {
     expect(readBack.record?.stepIndex).toBe(payload.stepIndex)
     expect(readBack.record?.tool).toBe(payload.tool)
 
-    // 事件先说话，调用随后以 CONFIRMATION_EXPIRED 失败返回。
+    // 事件先说话，答复随后交回调用（到期即拒绝），abort 挂在 tool.end 之后：
+    // 这次调用拿到的是「等超时了」，run.end 再补上这一来由。
     expect(harness.results[0].ok).toBe(false)
-    if (!harness.results[0].ok) expect(harness.results[0].code).toBe('CONFIRMATION_EXPIRED')
+    if (!harness.results[0].ok) {
+      expect(harness.results[0].code).toBe('CONFIRMATION_EXPIRED')
+      expect(harness.results[0].reason).toBe('CONFIRMATION_WAIT_EXPIRED')
+    }
 
     // 落库顺序也要对：过期事件必须排在 run.end 之前，否则前端可能在收弹窗时读不到它。
-    const types = (await harness.store.events(RUN_ID)).map((event) => event.type)
+    const stored = await harness.store.events(RUN_ID)
+    const types = stored.map((event) => event.type)
     expect(types.indexOf('confirmation.expired')).toBeGreaterThanOrEqual(0)
     expect(types.indexOf('confirmation.expired')).toBeLessThan(types.indexOf('run.end'))
+
+    const ends = stored.filter((event) => event.type === 'run.end')
+    expect(ends).toHaveLength(1)
+    expect(ends[0].payload).toEqual({ status: 'cancelled', reason: 'confirmation_expired' })
   })
 
   it('cancelling a run does not emit confirmation.expired, since run.end says it', async () => {
@@ -637,7 +708,7 @@ describe('in-session confirmation: people and time', () => {
     const payload = await waitForConfirmation(harness.hub)
     expect((await decide(harness.app, payload.confirmationId, { decision: 'confirm' })).statusCode).toBe(202)
 
-    const second = await decide(harness.app, payload.confirmationId, { decision: 'cancel' })
+    const second = await decide(harness.app, payload.confirmationId, { decision: 'reject' })
     expect(second.statusCode).toBe(409)
     expect(second.json()).toEqual({ error: 'confirmation_already_decided', decision: 'confirm' })
 
@@ -663,13 +734,18 @@ describe('in-session confirmation: people and time', () => {
     expect(invalid.statusCode).toBe(400)
     expect(invalid.json()).toMatchObject({ error: 'invalid_decision' })
 
-    // 提意见却没有意见：它必须与「取消」能分开，所以正文要求非空。
-    const emptyComment = await decide(harness.app, payload.confirmationId, { decision: 'comment', comment: '  ' })
-    expect(emptyComment.statusCode).toBe(400)
-    expect(emptyComment.json()).toMatchObject({ error: 'invalid_comment' })
+    // 旧用例测过「comment 不能超过 500 字符」：0.3.0 起这个字段整个没有语义了，
+    // 超长也照样忽略——不报 400，更不许因为一个多余字段把用户的裁决挡回去。
+    // 这一次调用就是那张卡的驳回本身。
+    const tooLong = await decide(harness.app, payload.confirmationId, { decision: 'reject', comment: 'x'.repeat(501) })
+    expect(tooLong.statusCode).toBe(202)
+    expect(tooLong.json()).toMatchObject({ decision: 'reject' })
 
-    await decide(harness.app, payload.confirmationId, { decision: 'cancel' })
+    // 同一张卡再裁决一次：仍然 409，而且理由一栏从头到尾都是空的。
+    const twice = await decide(harness.app, payload.confirmationId, { decision: 'reject' })
+    expect(twice.statusCode).toBe(409)
     await harness.hub.shutdown(2000)
+    expect(Object.hasOwn((await harness.store.pendingConfirmationById(payload.confirmationId)) ?? {}, 'comment')).toBe(false)
   })
 })
 
@@ -727,7 +803,7 @@ describe('in-session confirmation: cancellation and dangling promises', () => {
     expect(saved).toBeDefined()
     expect(saved?.id).toBe(payload.confirmationId)
     expect(saved?.decision).toBeUndefined()
-    expect(saved?.comment).toBeUndefined()
+    expect(Object.hasOwn(saved ?? {}, 'comment')).toBe(false)
     expect(saved?.decidedAt).toBeUndefined()
     expect((await harness.store.get(RUN_ID))?.status).toBe('Cancelled')
   })
@@ -877,7 +953,7 @@ describe('createConfirmationGate uses one session for both events and bookkeepin
 })
 
 /** 与生产同源的铸牌/脱敏装配，只把 store 与 runId 交给调用方。 */
-function buildHub(store: MemoryRunStore, minted: Array<{ stepIndex: number; ttlMinutes: number }>): RunHub {
+function buildHub(store: RunStore, minted: Array<{ stepIndex: number; ttlMinutes: number }>): RunHub {
   return new RunHub({
     store,
     confirmations: {
@@ -938,8 +1014,9 @@ function cardTask(runId: string, actorId: string, hub: RunHub, awaited: Confirma
     }
     const decision = await session.wait
     awaited.push(decision)
-    send('run.end', { status: decision.kind === 'token' ? 'completed' : 'failed' })
-    void signal
+    send('tool.end', { toolCallId: 'call-1', toolName: 'alarm.close', ok: decision.kind === 'token' })
+    const outcome = resolveTerminalOutcome({ aborted: signal.aborted, reason: signal.reason, attempted: 1, succeeded: decision.kind === 'token' ? 1 : 0 })
+    send('run.end', outcome.reason === undefined ? { status: outcome.status } : { status: outcome.status, reason: outcome.reason })
   }
 }
 
@@ -948,7 +1025,7 @@ function cardTask(runId: string, actorId: string, hub: RunHub, awaited: Confirma
  * 紧接着 `beginConfirmation` 会撞上状态机。判据用「不再是 Created」而不是「就是 Running」，
  * 因为卡片可能在两次轮询之间就已把状态推进到 AwaitingConfirmation。
  */
-async function untilStarted(store: MemoryRunStore, runId: string): Promise<void> {
+async function untilStarted(store: RunStore, runId: string): Promise<void> {
   const deadline = Date.now() + 2000
   for (;;) {
     if ((await store.get(runId))?.status !== 'Created') return
@@ -958,7 +1035,7 @@ async function untilStarted(store: MemoryRunStore, runId: string): Promise<void>
 }
 
 /** 等到某个 run 落下一张待决确认卡，返回那条记录。 */
-async function untilPending(store: MemoryRunStore, runId: string): Promise<{ id: string; runId: string; decision?: string }> {
+async function untilPending(store: RunStore, runId: string): Promise<{ id: string; runId: string; decision?: string }> {
   const deadline = Date.now() + 2000
   for (;;) {
     const [record] = await store.listPendingConfirmations(runId)
@@ -1062,7 +1139,253 @@ describe('in-session confirmation: write semantics for ownership, write failures
     expect(await store.listPendingConfirmations('run-1')).toHaveLength(1)
 
     const session = first ?? second
-    await hub.decideConfirmation('run-1', session!.confirmationId, 'cancel', 'u1')
+    await hub.decideConfirmation('run-1', session!.confirmationId, 'reject', 'u1')
     await hub.shutdown(2000)
   })
+})
+
+/**
+ * 记录每一次状态迁移的 store。
+ *
+ * `resumeAfterConfirmation` 是确认收尾里唯一会写 `Running` 的路径，而 `#transition` 只写库、
+ * 不发事件（服务端没有 `task.update` 生产者），所以「有没有回到 Running」只能从写口看。
+ */
+class TransitionRecorder extends MemoryRunStore {
+  readonly transitions: Array<{ runId: string; status: TaskStatus }> = []
+
+  override async updateStatus(...args: Parameters<MemoryRunStore['updateStatus']>): Promise<void> {
+    this.transitions.push({ runId: args[0], status: args[1] })
+    return super.updateStatus(...args)
+  }
+}
+
+describe('the confirmation endpoint speaks exactly two keys', () => {
+  it('the write vocabulary is the spec three words and the record vocabulary keeps the legacy words readable', () => {
+    // 写侧词表只有一个真相源（spec）：三个词，旧词一条都不许回来。
+    // 去掉 'reject' 时 tsc 也会红（写库参数收窄成三值联合），但这里要让它运行时也红。
+    expect(CONFIRMATION_DECISIONS).toEqual(['confirm', 'reject', 'expired'])
+    // comment / cancel 是老行里的词：读侧全集必须仍然认得出，否则界面上变成「未知结论」。
+    expect(CONFIRMATION_RECORD_KINDS).toEqual(expect.arrayContaining(['comment', 'cancel', 'expired']))
+    // 两套词不许混：记录全集不是写词表。
+    expect(CONFIRMATION_DECISIONS).not.toContain('comment')
+    expect(CONFIRMATION_DECISIONS).not.toContain('cancel')
+  })
+
+  it('reject is accepted and the 202 echoes the normalized decision', async () => {
+    const harness = createHarness()
+    await harness.start()
+    const payload = await waitForConfirmation(harness.hub)
+
+    const response = await decide(harness.app, payload.confirmationId, { decision: 'reject' })
+    expect(response.statusCode).toBe(202)
+    expect(response.json()).toEqual({ confirmationId: payload.confirmationId, decision: 'reject', expiresAt: payload.expiresAt })
+
+    await harness.hub.shutdown(2000)
+  })
+
+  it('reject needs no reason: an empty body is enough', async () => {
+    const harness = createHarness()
+    await harness.start()
+    const payload = await waitForConfirmation(harness.hub)
+
+    const response = await decide(harness.app, payload.confirmationId, { decision: 'reject' })
+    expect(response.statusCode).toBe(202)
+
+    await harness.hub.shutdown(2000)
+    // 不带理由也照样落成裁决：理由是可选的，不是驳回的前提。
+    const again = await harness.store.decideConfirmation(payload.confirmationId, 'confirm', new Date().toISOString())
+    expect(again.record?.decision).toBe('reject')
+    // 理由一栏已随列一起删除：记录上根本不该再有这个字段。
+    expect(Object.hasOwn(again.record ?? {}, 'comment')).toBe(false)
+  })
+
+  it('the comment decision word is gone: it is a 400 and nothing moves', async () => {
+    const harness = createHarness()
+    await harness.start()
+    const payload = await waitForConfirmation(harness.hub)
+
+    // 0.3.0 起了：`comment` 不再是 decision 的值（字段仍在，只是必须与 `reject` 一起传）。
+    // 旧断言期待 202 且折成 reject——那是别名还活着的语义，现在已经作废。
+    const response = await decide(harness.app, payload.confirmationId, { decision: 'comment', comment: '  ' })
+    expect(response.statusCode).toBe(400)
+    expect(response.json()).toMatchObject({ error: 'invalid_decision' })
+    expect((response.json() as { message: string }).message).toContain('confirm 或 reject')
+
+    // 400 没有动那张卡：它还在等，库里这一行的 decision 仍是 NULL。
+    const pending = await harness.store.listPendingConfirmations(RUN_ID)
+    expect(pending.map((record) => record.id)).toContain(payload.confirmationId)
+    expect((await harness.store.pendingConfirmationById(payload.confirmationId))?.decision).toBeUndefined()
+
+    // run 也还在跑：没有工具结果、没有 run.end，任务没有被 abort。
+    expect(harness.results).toHaveLength(0)
+    expect((await harness.store.get(RUN_ID))?.status).toBe('AwaitingConfirmation')
+    expect((await harness.store.events(RUN_ID)).filter((event) => event.type === 'run.end')).toHaveLength(0)
+
+    await harness.hub.shutdown(2000)
+  })
+
+  it('cancel is not a decision word here: it is a 400 and the cancel endpoint still stops the run', async () => {
+    const harness = createHarness()
+    await harness.start()
+    const payload = await waitForConfirmation(harness.hub)
+
+    const canceled = await decide(harness.app, payload.confirmationId, { decision: 'cancel' })
+    expect(canceled.statusCode).toBe(400)
+    expect(canceled.json()).toMatchObject({ error: 'invalid_decision' })
+    // 400 没有动那张卡：取消必须从它自己的端点走。
+    expect(await harness.store.pendingConfirmationById(payload.confirmationId)).toBeDefined()
+
+    const stop = await harness.app.inject({ method: 'POST', url: `/runs/${RUN_ID}/cancel`, headers: alice })
+    expect(stop.statusCode).toBe(202)
+    await harness.hub.shutdown(2000)
+    expect((await harness.store.get(RUN_ID))?.status).toBe('Cancelled')
+  })
+})
+
+describe('the three ways a run ends as Cancelled carry distinct reasons', () => {
+  async function reasonOf(options: { readonly ttlMs?: number }, act: (harness: Harness, confirmationId: string) => Promise<void>): Promise<unknown> {
+    const harness = createHarness({ ttlMs: options.ttlMs ?? 60_000 })
+    await harness.start()
+    const payload = await waitForConfirmation(harness.hub)
+    await act(harness, payload.confirmationId)
+    await harness.hub.shutdown(2000)
+
+    const ends = (await harness.store.events(RUN_ID)).filter((event) => event.type === 'run.end')
+    expect(ends).toHaveLength(1)
+    return (ends[0].payload as { reason?: unknown }).reason
+  }
+
+  it('reject, cancel and expiry produce user_rejected, user_cancelled and confirmation_expired', async () => {
+    const rejected = await reasonOf({}, async (harness, confirmationId) => {
+      expect((await decide(harness.app, confirmationId, { decision: 'reject' })).statusCode).toBe(202)
+    })
+    const cancelled = await reasonOf({}, async (harness) => {
+      expect((await harness.app.inject({ method: 'POST', url: `/runs/${RUN_ID}/cancel`, headers: alice })).statusCode).toBe(202)
+    })
+    // 什么都不做，让卡片自己到期：这是第三条路径，也是它唯一能被触发的方式。
+    const expired = await reasonOf({ ttlMs: 30 }, async () => {})
+
+    expect([rejected, cancelled, expired]).toEqual(['user_rejected', 'user_cancelled', 'confirmation_expired'])
+    expect(new Set([rejected, cancelled, expired]).size).toBe(3)
+  })
+
+  /**
+   * `run.end` 是视图，库里的 `runs.status` 才是权威：任务被确认级 abort 打断、却没来得及发
+   * `run.end`（事件没写进去、或任务在收口前就被打断）时，收口仍要认这次中止的真相。
+   *
+   * 上面那条「hub 自己等到期」的用例走不到这里：那条路上 `expirePending` 会显式写
+   * `stopReason`。真正只剩收口钩子这一处的，是 hub 根本没裁决过的到期（runtime 自己的 gate
+   * 等到期）再叠上「任务没发 run.end」——那时唯一的记录点就是 emit 钩子里那句
+   * `stopReason ??= reason`。把它删掉，这里会一路走到 `Verifying → Completed`，把一次中止说成成功。
+   */
+  it('an expiry the hub never decided still lands Cancelled when the task never emits run.end', async () => {
+    const store = new MemoryRunStore()
+    const hub = new RunHub({ store })
+    await hub.start(RUN_ID, '关闭报警', { id: 'u1', name: 'alice' }, async (_input, emit) => {
+      emit({
+        v: 1,
+        seq: 1,
+        runId: RUN_ID,
+        type: 'run.start',
+        at: new Date().toISOString(),
+        payload: { conversationId: RUN_ID, actor: { id: 'u1', name: 'alice' } },
+      } as SseEnvelope)
+      // 工具结果带确认级失败码：收口钩子在 `tool.end` 之后中止这次 run；之后任务直接正常结束，
+      // **不发** `run.end`——终态就只能由库按中止来由收口，而不是抄某条事件。
+      emit({
+        v: 1,
+        seq: 2,
+        runId: RUN_ID,
+        type: 'tool.end',
+        at: new Date().toISOString(),
+        payload: { toolCallId: 'call-1', toolName: 'alarm.close', ok: false, code: 'CONFIRMATION_EXPIRED', reason: 'CONFIRMATION_WAIT_EXPIRED' },
+      } as SseEnvelope)
+    })
+    await hub.shutdown(2000)
+
+    expect((await store.get(RUN_ID))?.status).toBe('Cancelled')
+    // 事件视图里确实没有 run.end：上面那条断言不是被某条事件带对的。
+    expect((await store.events(RUN_ID)).filter((event) => event.type === 'run.end')).toEqual([])
+  })
+})
+
+const verdictStores: Array<[string, () => Promise<{ store: RunStore; close: () => Promise<void> }>]> = [
+  ['MemoryRunStore', async () => ({ store: new MemoryRunStore(), close: async () => {} })],
+  [
+    'SqliteRunStore',
+    async () => {
+      const dir = await mkdtemp(join(tmpdir(), 'lodestar-decide-once-'))
+      const store = new SqliteRunStore(join(dir, 'runs.db'))
+      return {
+        store,
+        close: async () => {
+          store.close()
+          await rm(dir, { recursive: true, force: true })
+        },
+      }
+    },
+  ],
+]
+
+describe.each(verdictStores)('a verdict only takes effect once (%s)', (_name, make) => {
+  it('two concurrent rejects leave exactly one accepted and one already_decided, and one stored verdict', async () => {
+    const { store, close } = await make()
+    try {
+      const harness = createHarness({ store })
+      await harness.start()
+      const payload = await waitForConfirmation(harness.hub)
+
+      // 绕开 HTTP 直调 hub：端点只是转发，真正的互斥在 store 的条件写入上。
+      const results = await Promise.all([
+        harness.hub.decideConfirmation(RUN_ID, payload.confirmationId, 'reject', 'u1'),
+        harness.hub.decideConfirmation(RUN_ID, payload.confirmationId, 'reject', 'u1'),
+      ])
+      // 这行打印是交付证据：报告里贴「恰一个 accepted」的原始形状。
+      // eslint-disable-next-line no-console -- 判据 7 要求把并发结果打印出来存档
+      console.log(`[判据7 ${_name}]`, JSON.stringify(results.map((item) => ({ outcome: item.outcome, decision: item.decision }))))
+
+      expect(results.filter((item) => item.outcome === 'accepted')).toHaveLength(1)
+      expect(results.filter((item) => item.outcome === 'already_decided')).toHaveLength(1)
+      expect(results.find((item) => item.outcome === 'already_decided')?.decision).toBe('reject')
+
+      await harness.hub.shutdown(2000)
+
+      const readBack = await store.decideConfirmation(payload.confirmationId, 'confirm', new Date().toISOString())
+      expect(readBack.applied).toBe(false)
+      expect(readBack.record?.decision).toBe('reject')
+      expect((await store.get(RUN_ID))?.status).toBe('Cancelled')
+    } finally {
+      await close()
+    }
+  })
+})
+
+describe('a rejected or expired card never moves the run back to Running', () => {
+  const cases: Array<{ readonly name: string; readonly ttlMs: number; readonly act: (harness: Harness, confirmationId: string) => Promise<void> }> = [
+    {
+      name: 'reject',
+      ttlMs: 60_000,
+      act: async (harness, confirmationId) => {
+        expect((await decide(harness.app, confirmationId, { decision: 'reject' })).statusCode).toBe(202)
+      },
+    },
+    { name: 'expiry', ttlMs: 30, act: async () => {} },
+  ]
+
+  for (const item of cases) {
+    it(`after ${item.name} the only transitions are Planning→Running→AwaitingConfirmation`, async () => {
+      const store = new TransitionRecorder()
+      const harness = createHarness({ store, ttlMs: item.ttlMs })
+      await harness.start()
+      const payload = await waitForConfirmation(harness.hub)
+      await item.act(harness, payload.confirmationId)
+      await harness.hub.shutdown(2000)
+
+      // 若 `resumeAfterConfirmation` 还被调用，这里会多一条 Running（第二次进入执行态）。
+      expect(store.transitions.map((transition) => transition.status)).toEqual(['Planning', 'Running', 'AwaitingConfirmation'])
+      expect((await store.get(RUN_ID))?.status).toBe('Cancelled')
+      // 终态只写一次：事件里也只有一个 run.end。
+      expect((await store.events(RUN_ID)).filter((event) => event.type === 'run.end')).toHaveLength(1)
+    })
+  }
 })

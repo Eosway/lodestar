@@ -1,7 +1,6 @@
 import type { RouteHint } from '@eosway/lodestar-spec'
 
 /** 提意见退回的正文上限：够说清理由，又不会把事件流撑成聊天记录。 */
-export const MAX_CONFIRMATION_COMMENT = 500
 
 /** 读取提交层幂等键：缺省返回 undefined，值不合法返回 null。 */
 export function readIdempotencyKey(value: string | string[] | undefined): string | undefined | null {

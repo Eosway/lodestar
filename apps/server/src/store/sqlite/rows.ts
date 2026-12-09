@@ -87,7 +87,6 @@ export interface ConfirmationRow {
   readonly expires_at: string
   readonly decided_at: string | null
   readonly decision: string | null
-  readonly comment: string | null
   readonly consumed_at: string | null
   readonly args_redacted: string | null
 }
@@ -155,7 +154,6 @@ export function mapConfirmation(row: ConfirmationRow): ConfirmationRecord {
     expiresAt: row.expires_at,
     decidedAt: row.decided_at ?? undefined,
     decision: (row.decision as ConfirmationDecisionKind | null) ?? undefined,
-    comment: row.comment ?? undefined,
     consumedAt: row.consumed_at ?? undefined,
     // 与 `input_payload` 同口径：坏 JSON / NULL 一律降级为 `undefined`，读记录不能因为一行脏数据就抛。
     argsRedacted: parseJsonColumn(row.args_redacted ?? null),

@@ -1,4 +1,4 @@
-import type { RiskLevel, RunEndStatus, SseEnvelope, TaskStatus } from '@eosway/lodestar-spec'
+import type { RiskLevel, RunEndReason, RunEndStatus, SseEnvelope, TaskStatus } from '@eosway/lodestar-spec'
 import type { ConfirmationBinding, ConfirmationReply } from '@eosway/lodestar-runtime'
 
 import type { ConfirmationRecord, RunEventRecord, RunRecord, RunStore } from '../store/index.js'
@@ -53,7 +53,11 @@ export interface RunState {
   /** 仍在等人确认的调用；run 结束或被取消时必须把它们全部结掉，否则那次调用永远等下去。 */
   readonly pending: Map<string, PendingConfirmation>
   status: TaskStatus
-  stopReason?: 'cancelled' | 'timeout'
+  /**
+   * 本次中止的来由：`cancelled`/`timeout` 是 run 级入口，`RunEndReason` 三个词是确认级入口
+   * （人驳回、确认到期）——它们同样 abort 掉任务，所以共用这一个标记位。
+   */
+  stopReason?: 'cancelled' | 'timeout' | RunEndReason
   /** 已发出的 run.end 终态（即时视图）；取消不得改写它。 */
   runEndStatus?: RunEndStatus
   /** 收口只执行一次。 */

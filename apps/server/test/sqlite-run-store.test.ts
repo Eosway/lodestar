@@ -789,4 +789,77 @@ describe('the confirmations table', () => {
       reopened.close()
     }
   })
+  it('a fresh database never creates the retired comment column', async () => {
+    await withStore(async ({ path }) => {
+      const db = new DatabaseSync(path)
+      try {
+        const names = (db.prepare('PRAGMA table_info(confirmations)').all() as unknown as Array<{ name: string }>).map((column) => column.name)
+        expect(names).not.toContain('comment')
+        // 同表的其它列不受影响，确认这张表确实是按当前 DDL 建出来的。
+        expect(names).toEqual(expect.arrayContaining(['confirmation_id', 'decision', 'decided_at', 'args_redacted']))
+      } finally {
+        db.close()
+      }
+    })
+  })
+
+  it('an old database written with a comment column drops it and still reads the legacy row', async () => {
+    const handle = await openStore()
+    try {
+      await handle.store.create({ ...run, status: 'Running' })
+      await handle.store.createConfirmation({
+        id: 'c-legacy',
+        runId: run.id,
+        stepIndex: 1,
+        tool: 'alarm.close',
+        argsHash: 'aa01',
+        actorId: 'u1',
+        riskLevel: 'R2',
+        summary: '关闭报警',
+        requestedAt: '2026-01-01T00:00:01.000Z',
+        expiresAt: '2026-01-01T00:02:00.000Z',
+      })
+    } finally {
+      handle.close()
+    }
+
+    // 造一个 0.3.0 之前的库：列还在，那一行写着旧的裁决词与理由。
+    const legacy = new DatabaseSync(handle.path)
+    try {
+      legacy.exec('ALTER TABLE confirmations ADD COLUMN comment TEXT')
+      legacy.exec("UPDATE confirmations SET decision = 'comment', decided_at = '2026-01-01T00:00:05.000Z', comment = '要同时派单'")
+      const before = (legacy.prepare('PRAGMA table_info(confirmations)').all() as unknown as Array<{ name: string }>).map((column) => column.name)
+      expect(before).toContain('comment')
+    } finally {
+      legacy.close()
+    }
+
+    const reopened = new SqliteRunStore(handle.path)
+    try {
+      // 旧行照旧可读：`decision` 是取值，不是这一列，删列不影响它。
+      // 已裁决的行不在 pending 里，用条件写入回读（`applied` 必为 false）。
+      const record = (await reopened.decideConfirmation('c-legacy', 'confirm', '2026-01-01T00:00:09.000Z')).record
+      expect(record?.decision).toBe('comment')
+      expect(record?.decidedAt).toBe('2026-01-01T00:00:05.000Z')
+      expect(record?.tool).toBe('alarm.close')
+      expect(record?.summary).toBe('关闭报警')
+    } finally {
+      reopened.close()
+    }
+
+    const after = new DatabaseSync(handle.path)
+    try {
+      const names = (after.prepare('PRAGMA table_info(confirmations)').all() as unknown as Array<{ name: string }>).map((column) => column.name)
+      expect(names).not.toContain('comment')
+      // 迁移幂等：再开一次库不该因为「列已不存在」而报错。
+    } finally {
+      after.close()
+    }
+    const again = new SqliteRunStore(handle.path)
+    try {
+      expect((await again.decideConfirmation('c-legacy', 'confirm', '2026-01-01T00:00:10.000Z')).record?.decision).toBe('comment')
+    } finally {
+      again.close()
+    }
+  })
 })

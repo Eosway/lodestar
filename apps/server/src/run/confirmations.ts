@@ -134,25 +134,24 @@ export async function beginConfirmation(
 }
 
 /**
- * 人的答复：确认 / 提意见退回 / 取消。
+ * 人的答复：两键制——`confirm` 放行，`reject` 驳回。
  *
- * 取消**不在这里收口**：只把 `{kind:'cancelled'}` 交回 runtime，终态由既有取消路径写，
- * 否则两条路径会撞上「终态只写一次」的条件 UPDATE。
+ * 驳回**在这里收口**：写库成功即 abort 本次 run（`reason = 'user_rejected'`），不再回 Running，
+ * 也不再调 `resumeAfterConfirmation`。终态仍由 `#finalizeRun` 按 run.end / stopReason 写一次。
  *
- * `cancelRun` 由调用方注入（`hub.ts` 传自己的 `cancel`）：确认模块不该知道 HTTP 视图与 run 归属。
+ * 取消不经过这里：调用方走 `POST /runs/:id/cancel`（`hub.cancel`），确认模块不该知道
+ * HTTP 视图与 run 归属。
  */
 export async function decideConfirmation(
   ctx: RunHubContext,
   input: {
     runId: string
     confirmationId: string
-    decision: 'confirm' | 'comment' | 'cancel'
+    decision: 'confirm' | 'reject'
     viewerId: string
-    comment?: string
-    cancelRun: (runId: string, viewerId: string) => Promise<unknown>
   }
 ): Promise<DecideResult> {
-  const { runId, confirmationId, decision, viewerId, comment, cancelRun } = input
+  const { runId, confirmationId, decision, viewerId } = input
 
   const run = await ctx.store.get(runId)
   // 不区分「run 不存在」「不是你的 run」「确认不属于这个 run」：一律 404 同一种文案。
@@ -213,10 +212,11 @@ export async function decideConfirmation(
   }
 
   const nowIso = new Date().toISOString()
-  const kind = decision === 'confirm' ? 'confirm' : decision === 'comment' ? 'comment' : 'cancel'
+  // 裁决词就是两键本身：驳回不再折成 `comment`/`cancel` 两个历史词，库里一眼能看出是哪种处置。
+  const kind = decision
   let applied: Awaited<ReturnType<RunStore['decideConfirmation']>>
   try {
-    applied = await ctx.store.decideConfirmation(confirmationId, kind, nowIso, comment)
+    applied = await ctx.store.decideConfirmation(confirmationId, kind, nowIso)
   } catch (error) {
     // 撞锁等写入失败：记录仍是「在等」，这次不交付令牌（第一枚从未出门，不是可利用漏洞），
     // 也不能报 500——那是「服务器出错」，而事实是「这次没写进去，可以再试一次」。
@@ -225,6 +225,20 @@ export async function decideConfirmation(
   }
   // 并发裁决：库里先写进去的那次说了算，本次不再铸牌、不再交付。
   if (!applied.applied) return { outcome: 'already_decided', decision: applied.record?.decision }
+
+  // 驳回即结束：写库成功这条 run 的结局就定了——把答复交出去，记下原因，
+  // **不**回 Running（`resumeAfterConfirmation` 只服务于「确认后继续」）。
+  //
+  // abort 不能在这里发：gate 的 `onAbort` 是同步 resolve 的（`packages/lodestar-runtime/src/exec/confirm-gate.ts`
+  // 里的 `settled` 守卫），此刻 abort 会抢在答复的微任务之前把这次调用的答案改写成 `cancelled`。
+  // 真正的 abort 由 `#run` 的 emit 钩子在 `tool.end`（`CONFIRMATION_REJECTED`）发出之后立刻执行，
+  // 来由就取自这个码——所以这里只记 `stopReason`，不再另挂一个「等工具结果」的标记。
+  if (decision === 'reject') {
+    releasePending(ctx, state, confirmationId)
+    pending.settle({ kind: 'rejected' })
+    state.stopReason ??= 'user_rejected'
+    return { outcome: 'accepted', decision: kind, expiresAt: pending.expiresAt }
+  }
 
   releasePending(ctx, state, confirmationId)
   await resumeAfterConfirmation(ctx, state)
@@ -238,19 +252,12 @@ export async function decideConfirmation(
       ctx.logger?.warn({ err: error, runId, confirmationId }, '确认记录标记已使用失败')
     }
     pending.settle({ kind: 'token', token: minted })
-  } else if (decision === 'comment') {
-    pending.settle({ kind: 'rejected', comment })
-  } else {
-    pending.settle({ kind: 'cancelled' })
-    // 先让 runtime 拿到「取消」，再由既有取消路径收口；顺序反了会先 abort 再结 Promise，
-    // 效果一样但更难解释，这里保持因果顺序。
-    void cancelRun(runId, viewerId)
   }
 
   return { outcome: 'accepted', decision: kind, expiresAt: pending.expiresAt }
 }
 
-/** 超时：写 `expired` 记录并让 runtime 拿到 `expired`，由它把这次调用判成失败。 */
+/** 到期即拒绝：写 `expired` 记录、abort 本次 run，让 runtime 把这次调用判成 `CONFIRMATION_EXPIRED`。 */
 async function expirePending(ctx: RunHubContext, runId: string, confirmationId: string): Promise<void> {
   const state = ctx.runs.get(runId)
   const pending = state?.pending.get(confirmationId)
@@ -269,6 +276,9 @@ async function expirePending(ctx: RunHubContext, runId: string, confirmationId: 
     ctx.logger?.warn({ err: error, runId, confirmationId }, '确认超时写入失败，仍按超时结束这次等待')
   }
 
+  // 到期即拒绝：卡片等完了，这条 run 也到此为止——把答复交出去，记下原因并 abort 掉任务，
+  // 不再回 Running（没人再会为这张卡继续干活）。
+  //
   // 先让事件流说话，再让那次调用以 `CONFIRMATION_EXPIRED` 失败返回：
   // 前端据此收起弹窗，而不是等用户点一下才「迟到地」知道过期。
   // 只在单条确认到期时发；run 级超时与取消由 `run.end` 表达，不在这里重复说一遍。
@@ -281,8 +291,10 @@ async function expirePending(ctx: RunHubContext, runId: string, confirmationId: 
   })
 
   releasePending(ctx, state, confirmationId)
-  await resumeAfterConfirmation(ctx, state)
   pending.settle({ kind: 'expired' })
+  // 同驳回：abort 交给 `#run` 的 emit 钩子，在 `tool.end` 之后执行——
+  // 先 abort 会让这次调用退化成 `CONFIRMATION_CANCELLED`，到期就看不出来了。
+  state.stopReason ??= 'confirmation_expired'
 }
 
 /**
@@ -296,7 +308,6 @@ async function expirePending(ctx: RunHubContext, runId: string, confirmationId: 
 export async function clearPending(ctx: RunHubContext, state: RunState, decision: ConfirmationReply, reason: 'cancelled' | 'expired'): Promise<void> {
   if (state.pending.size === 0) return
 
-  const kind = reason === 'expired' ? 'expired' : 'cancel'
   for (const [id, pending] of [...state.pending]) {
     releasePending(ctx, state, id)
     // run 被取消不是「有人裁决了这张卡」：写 `cancel` 会让这条记录从此回答「已经处理过」，
@@ -307,7 +318,7 @@ export async function clearPending(ctx: RunHubContext, state: RunState, decision
     // 超时则是另一回事：那段时间真的等完了，写 `expired` 是如实记录。
     if (reason === 'expired') {
       try {
-        await ctx.store.decideConfirmation(id, kind, new Date().toISOString())
+        await ctx.store.decideConfirmation(id, 'expired', new Date().toISOString())
       } catch (error) {
         ctx.logger?.warn({ err: error, runId: state.id, confirmationId: id }, '确认记录随 run 收口时写入失败')
       }

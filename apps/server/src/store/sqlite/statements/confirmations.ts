@@ -1,6 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite'
 
-import type { ConfirmationDecisionKind, ConfirmationRecord } from '../../types.js'
+import type { ConfirmationRecord, ConfirmationWriteDecision } from '../../types.js'
 import { mapConfirmation, type ConfirmationRow } from '../rows.js'
 
 /**
@@ -63,16 +63,15 @@ export function pendingConfirmations(deps: ConfirmationStatements, runId: string
 export function decideConfirmation(
   deps: ConfirmationStatements,
   confirmationId: string,
-  decision: ConfirmationDecisionKind,
-  decidedAt: string,
-  comment?: string
+  decision: ConfirmationWriteDecision,
+  decidedAt: string
 ): { readonly applied: boolean; readonly record?: ConfirmationRecord } {
   let changes = 0
   deps.runWrite('decideConfirmation', () => {
     changes = Number(
       deps.db
-        .prepare('UPDATE confirmations SET decision = ?, decided_at = ?, comment = ? WHERE confirmation_id = ? AND decision IS NULL')
-        .run(decision, decidedAt, comment ?? null, confirmationId).changes
+        .prepare('UPDATE confirmations SET decision = ?, decided_at = ? WHERE confirmation_id = ? AND decision IS NULL')
+        .run(decision, decidedAt, confirmationId).changes
     )
   })
 

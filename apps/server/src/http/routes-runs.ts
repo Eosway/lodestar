@@ -5,7 +5,7 @@ import { TASK_STATUSES, type TaskStatus } from '@eosway/lodestar-spec'
 
 import { ownsRun, requireIdentity, requireOwnedRun } from './guard.js'
 import type { HttpOptions } from './contracts.js'
-import { MAX_CONFIRMATION_COMMENT, MAX_CONVERSATION_ID, readConversationId, readIdempotencyKey, readRoutes } from './parse.js'
+import { MAX_CONVERSATION_ID, readConversationId, readIdempotencyKey, readRoutes } from './parse.js'
 import type { RunStore } from '../store/index.js'
 
 const maxInputLength = 2000
@@ -120,22 +120,21 @@ export function registerRunRoutes(app: FastifyInstance, options: HttpOptions): v
     if (!identity) return
 
     const { runId, confirmationId } = request.params as { runId: string; confirmationId: string }
-    const body = request.body as { decision?: unknown; comment?: unknown } | undefined
+    const body = request.body as { decision?: unknown } | undefined
     const decision = body?.decision
-    if (decision !== 'confirm' && decision !== 'comment' && decision !== 'cancel') {
-      return reply.code(400).send({ error: 'invalid_decision', message: 'body.decision 只能是 confirm、comment 或 cancel' })
+    // 纯两键：放行或驳回。0.3.0 起确认接口没有任何理由字段——驳回之后想说的话，用户在下一轮
+    // 对话里直接说（随历史注入模型），这里只收一个裁决词。
+    // 取消走 `POST /runs/:id/cancel`，不从确认端点进。
+    if (decision !== 'confirm' && decision !== 'reject') {
+      return reply.code(400).send({
+        error: 'invalid_decision',
+        message: 'body.decision 只能是 confirm 或 reject；拒绝的理由请在对话里继续说，结束整轮请用 POST /runs/:id/cancel',
+      })
     }
+    const kind: 'confirm' | 'reject' = decision
 
-    const comment = body?.comment
-    if (comment !== undefined && (typeof comment !== 'string' || comment.length > MAX_CONFIRMATION_COMMENT)) {
-      return reply.code(400).send({ error: 'invalid_comment', message: `body.comment 必须是不超过 ${MAX_CONFIRMATION_COMMENT} 字符的字符串` })
-    }
-    // 提意见退回没有意见就没有信息量：客户端要把「退回」与「取消」分开，就必须带上理由。
-    if (decision === 'comment' && (typeof comment !== 'string' || comment.trim().length === 0)) {
-      return reply.code(400).send({ error: 'invalid_comment', message: 'decision 为 comment 时 body.comment 必须是非空字符串' })
-    }
-
-    const result = await options.hub.decideConfirmation(runId, confirmationId, decision, identity.actor.id, comment)
+    // 多余的字段（例如老客户端还在发的 `comment`）一律忽略：不报错，也不产生任何效果。
+    const result = await options.hub.decideConfirmation(runId, confirmationId, kind, identity.actor.id)
     switch (result.outcome) {
       case 'confirmation_not_found':
         return reply.code(404).send({ error: 'confirmation_not_found' })

@@ -453,17 +453,18 @@ describe.each(implementations)('%s 的确认记录契约', (_name, make) => {
     }
   })
 
-  it('a confirmation is decided once: the second attempt returns applied=false with the first decision and comment', async () => {
+  it('a confirmation is decided once: the second attempt returns applied=false with the first decision and no comment', async () => {
     const { store, close } = await make()
     try {
       await store.create({ ...base, status: 'Running' })
       await store.createConfirmation(record('c-1', '2026-11-30T00:00:01.000Z'))
-      await store.decideConfirmation('c-1', 'comment', '2026-11-30T00:00:05.000Z', '要同时派单')
+      // 第一次裁决落库后，第二次必须原样把第一次的结论带回来，而不是被新词覆盖。
+      await store.decideConfirmation('c-1', 'reject', '2026-11-30T00:00:05.000Z')
 
-      const second = await store.decideConfirmation('c-1', 'cancel', '2026-11-30T00:00:06.000Z')
+      const second = await store.decideConfirmation('c-1', 'confirm', '2026-11-30T00:00:06.000Z')
       expect(second.applied).toBe(false)
-      expect(second.record?.decision).toBe('comment')
-      expect(second.record?.comment).toBe('要同时派单')
+      expect(second.record?.decision).toBe('reject')
+      expect(Object.hasOwn(second.record ?? {}, 'comment')).toBe(false)
       expect(second.record?.decidedAt).toBe('2026-11-30T00:00:05.000Z')
     } finally {
       close()
@@ -488,7 +489,7 @@ describe.each(implementations)('%s 的确认记录契约', (_name, make) => {
       await store.create({ ...base, status: 'Running' })
       await store.createConfirmation(record('c-2', '2026-11-30T00:00:03.000Z'))
       await store.createConfirmation(record('c-1', '2026-11-30T00:00:01.000Z'))
-      await store.decideConfirmation('c-2', 'cancel', '2026-11-30T00:00:04.000Z')
+      await store.decideConfirmation('c-2', 'expired', '2026-11-30T00:00:04.000Z')
 
       const pending = await store.listPendingConfirmations('run-1')
       expect(pending.map((item) => item.id)).toEqual(['c-1'])

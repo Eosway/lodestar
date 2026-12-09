@@ -182,25 +182,23 @@ describe('confirmation gate: hand the wait to the gate when there is no token', 
     expect(requests).toHaveLength(0)
   })
 
-  it('a comment decision fails the call with CONFIRMATION_REJECTED and puts the comment in details', async () => {
+  it('a rejected decision fails the call with CONFIRMATION_REJECTED and details hold the tool only', async () => {
     requests = []
-    const result = await runTool(buildContext({ kind: 'rejected', comment: '只关 A001 不行，要同时派单' }), call)
+    const result = await runTool(buildContext({ kind: 'rejected' }), call)
 
     expect(result.ok).toBe(false)
     if (!result.ok) {
       expect(result.code).toBe('CONFIRMATION_REJECTED')
       expect(result.reason).toBe('CONFIRMATION_REJECTED_BY_ACTOR')
-      expect(result.details).toEqual({ tool: 'alarm.close', comment: '只关 A001 不行，要同时派单' })
+      // 理由不再随答复回传（由用户下一轮普通消息表达），所以 details 必须恰为 `{ tool }`：
+      // 逐键断言，多出一个键（例如被拼回的 comment）就要变红。
+      const details = result.details ?? {}
+      const keys = Object.keys(details)
+      expect(keys).toHaveLength(1)
+      expect(keys[0]).toBe('tool')
+      expect(details.tool).toBe('alarm.close')
     }
     expect(requests).toHaveLength(0)
-  })
-
-  it('a comment decision without text does not add an empty comment', async () => {
-    requests = []
-    const result = await runTool(buildContext({ kind: 'rejected', comment: '' }), call)
-
-    expect(result.ok).toBe(false)
-    if (!result.ok) expect(result.details).toEqual({ tool: 'alarm.close' })
   })
 
   it('a cancel decision fails the call with CONFIRMATION_CANCELLED', async () => {

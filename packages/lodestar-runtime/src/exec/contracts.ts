@@ -97,10 +97,7 @@ export interface ConfirmationRequest {
 
 /** 上层请人确认后的答复。只有 `token` 能让调用继续。 */
 export type ConfirmationReply =
-  | { readonly kind: 'token'; readonly token: string }
-  | { readonly kind: 'rejected'; readonly comment?: string }
-  | { readonly kind: 'cancelled' }
-  | { readonly kind: 'expired' }
+  { readonly kind: 'token'; readonly token: string } | { readonly kind: 'rejected' } | { readonly kind: 'cancelled' } | { readonly kind: 'expired' }
 
 /**
  * 确认接缝：实现方负责发事件、等人答复、铸牌；runtime 只等一个决定。

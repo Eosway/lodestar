@@ -1,4 +1,4 @@
-import { describeError, isTerminal, type ErrorCode, type TaskStatus } from '@eosway/lodestar-spec'
+import { describeError, isTerminal, type ErrorCode, type RunEndReason, type TaskStatus } from '@eosway/lodestar-spec'
 import type { ConfirmationReply } from '@eosway/lodestar-runtime'
 
 import { assertRunTransition } from './transitions.js'
@@ -10,6 +10,7 @@ import type {
   DecideResult,
   RunHubContext,
   RunHubOptions,
+  RunEventDraft,
   RunOwner,
   RunStartOptions,
   RunState,
@@ -35,6 +36,21 @@ export type {
 } from './contracts.js'
 export type { ReconcileReport } from './reconcile.js'
 
+/**
+ * 工具结果里的两个确认级失败码对应的中止来由——**确认级中止的唯一来源**。
+ *
+ * 驳回与到期都要先把答复（`rejected`/`expired`）交回 runtime，这次调用才以
+ * `CONFIRMATION_REJECTED`/`CONFIRMATION_EXPIRED` 收尾；于是中止时机与来由都能从 `tool.end`
+ * 的码推出来。不管 hub 有没有参与这次裁决（人点了卡、hub 的定时器到期、还是 runtime 自己等到期），
+ * 走的是同一条路径，不需要再挂一个显式标记。
+ */
+function reasonOfToolEnd(payload: unknown): RunEndReason | undefined {
+  if (typeof payload !== 'object' || payload === null) return undefined
+  const code = (payload as { code?: unknown }).code
+  if (code === 'CONFIRMATION_REJECTED') return 'user_rejected'
+  if (code === 'CONFIRMATION_EXPIRED') return 'confirmation_expired'
+  return undefined
+}
 /** 内存订阅 + 持久化 run 记录。 */
 export class RunHub {
   readonly #runs = new Map<string, RunState>()
@@ -129,20 +145,12 @@ export class RunHub {
     return beginConfirmationIn(this.#ctx, request)
   }
 
-  async decideConfirmation(
-    runId: string,
-    confirmationId: string,
-    decision: 'confirm' | 'comment' | 'cancel',
-    viewerId: string,
-    comment?: string
-  ): Promise<DecideResult> {
+  async decideConfirmation(runId: string, confirmationId: string, decision: 'confirm' | 'reject', viewerId: string): Promise<DecideResult> {
     return decideConfirmationIn(this.#ctx, {
       runId,
       confirmationId,
       decision,
       viewerId,
-      comment,
-      cancelRun: (id, owner) => this.cancel(id, owner),
     })
   }
 
@@ -229,7 +237,25 @@ export class RunHub {
       },
     })
 
-    state.emit = emit
+    // 驳回/到期的收口挂在工具结果之后：`tool.end` 一落地就 abort，循环的下一轮请求拿到的
+    // 是已中止的 signal（不会再执行任何工具），而这一次工具结果仍是 `CONFIRMATION_REJECTED`/
+    // `CONFIRMATION_EXPIRED`——abort 再早一步（settle 之后立刻 abort）就会被 gate 的
+    // `onAbort` 抢答，改写成 `CANCELLED` 并丢掉驳回理由。
+    //
+    // 来由只看 `tool.end` 的码（`reasonOfToolEnd`）：两条确认级结局都必须先把答复交回 runtime，
+    // 才轮到这次 abort，所以这里不需要第二套显式标记去和它抢。
+    const emitAndStopAfterToolResult = (draft: RunEventDraft): void => {
+      emit(draft)
+      if (draft.type !== 'tool.end') return
+      const reason = reasonOfToolEnd(draft.payload)
+      if (reason === undefined) return
+      // 给 `#finalizeRun` 判终态用：`run.end` 只是视图，库里那条才是权威——任务若没来得及发
+      // `run.end`，这条来由是唯一还能说明「它是被中止的」的记录。
+      state.stopReason ??= reason
+      state.controller.abort(reason)
+    }
+
+    state.emit = emitAndStopAfterToolResult
 
     // 墙钟从预算起算；等待人工确认时会被 `#pauseTimeout` 扣到剩余值，恢复时接着用。
     armTimeout(this.#ctx, state)
@@ -237,7 +263,7 @@ export class RunHub {
     try {
       await this.#transition(state.id, 'Planning')
       await this.#transition(state.id, 'Running', { startedAt: new Date().toISOString() })
-      await task(input, emit, state.controller.signal)
+      await task(input, emitAndStopAfterToolResult, state.controller.signal)
     } catch (error) {
       failed = true
       emit({
@@ -296,13 +322,19 @@ export class RunHub {
       await this.#finish(state, 'Failed', { endedAt, errorCode: 'INTERNAL' })
       return
     }
-    if (end === 'cancelled' || (end === undefined && state.stopReason === 'cancelled')) {
+    if (end === 'cancelled' || (end === undefined && state.stopReason !== undefined && state.stopReason !== 'timeout')) {
+      // 没有 run.end 也要认 abort 收口的真相：`cancelled`/`user_rejected`/`confirmation_expired`
+      // 都是「任务被中止」，任务若没来得及发 run.end（或事件没写进去），绝不能落成 Completed。
+      // `timeout` 不在这里：它有独立的失败语义，由下面那支写 Failed/TIMEOUT。
       await this.#finish(state, 'Cancelled', { endedAt })
       return
     }
     // 等超时是「超时」，不是「失败」：它有自己的终态，也带着自己的错误码语义（无 errorCode）。
     // 状态机里没有 `Running → Expired` 这条边，所以这里不迁移中间态、直接落终态——
     // 与 Cancelled / Failed 同路（那两条同样只写终态，`#finish` 本就不经 `assertRunTransition`）。
+    //
+    // 确认到期走不到这里：到期现在按「拒绝即结束」收成 Cancelled（带 `confirmation_expired`
+    // 来由）。`expired` 只剩 run 级墙钟超时写过的那条历史路径，保留兼容已落库的旧 run.end。
     if (end === 'expired') {
       await this.#finish(state, 'Expired', { endedAt })
       return

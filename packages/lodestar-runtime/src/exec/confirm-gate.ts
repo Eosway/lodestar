@@ -83,8 +83,7 @@ interface ConfirmFailure {
 type ConfirmOutcome = { readonly ok: true; readonly waitMs: number } | { readonly ok: false; readonly failure: ConfirmFailure; readonly waitMs: number }
 
 /** 同一次等待里「人这边」的各种收场——都只差一个短码，`{ tool }` 只写一次。 */
-type WaitFailure =
-  { readonly kind: 'gate-failed' } | { readonly kind: 'rejected'; readonly comment?: string } | { readonly kind: 'cancelled' } | { readonly kind: 'expired' }
+type WaitFailure = { readonly kind: 'gate-failed' } | { readonly kind: 'rejected' } | { readonly kind: 'cancelled' } | { readonly kind: 'expired' }
 
 const failed = (code: ErrorCode, reason: string, details: Record<string, unknown>, waitMs = 0): ConfirmOutcome => ({
   ok: false,
@@ -107,15 +106,7 @@ function waitOutcome(tool: RegisteredTool, wait: WaitFailure, waitMs: number): C
       // 审计与模型上下文，只回一个固定短码，原串由实现方自己记到服务端日志。
       return failed('INTERNAL', 'CONFIRMATION_GATE_FAILED', { ...details, reason: 'GATE_FAILED' }, waitMs)
     case 'rejected':
-      return failed(
-        'CONFIRMATION_REJECTED',
-        'CONFIRMATION_REJECTED_BY_ACTOR',
-        {
-          ...details,
-          ...(wait.comment === undefined || wait.comment.length === 0 ? {} : { comment: wait.comment }),
-        },
-        waitMs
-      )
+      return failed('CONFIRMATION_REJECTED', 'CONFIRMATION_REJECTED_BY_ACTOR', details, waitMs)
     case 'cancelled':
       return failed('CONFIRMATION_CANCELLED', 'CONFIRMATION_CANCELLED_BY_ACTOR', details, waitMs)
     case 'expired':

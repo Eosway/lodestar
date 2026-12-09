@@ -28,7 +28,21 @@ describe('resolveRunStatus', () => {
 
 describe('resolveTerminalOutcome', () => {
   it('the abort reason outranks call statistics: a cancel stays cancelled even after successful calls', () => {
-    expect(resolveTerminalOutcome({ aborted: true, reason: 'cancelled', attempted: 2, succeeded: 2 })).toEqual({ status: 'cancelled' })
+    expect(resolveTerminalOutcome({ aborted: true, reason: 'cancelled', attempted: 2, succeeded: 2 })).toEqual({
+      status: 'cancelled',
+      reason: 'user_cancelled',
+    })
+  })
+
+  it('a rejected confirmation and an expired one are cancellations with their own reason word', () => {
+    expect(resolveTerminalOutcome({ aborted: true, reason: 'user_rejected', attempted: 1, succeeded: 1 })).toEqual({
+      status: 'cancelled',
+      reason: 'user_rejected',
+    })
+    expect(resolveTerminalOutcome({ aborted: true, reason: 'confirmation_expired', attempted: 0, succeeded: 0 })).toEqual({
+      status: 'cancelled',
+      reason: 'confirmation_expired',
+    })
   })
 
   it('a timeout fails with TIMEOUT', () => {
@@ -52,6 +66,7 @@ describe('resolveTerminalOutcome', () => {
   it('an abort that also carries an error still settles on the abort reason', () => {
     expect(resolveTerminalOutcome({ aborted: true, reason: 'cancelled', attempted: 0, succeeded: 0, error: new Error('boom') })).toEqual({
       status: 'cancelled',
+      reason: 'user_cancelled',
     })
   })
 
@@ -59,6 +74,9 @@ describe('resolveTerminalOutcome', () => {
     expect(resolveTerminalOutcome({ aborted: false, attempted: 0, succeeded: 0 })).toEqual({ status: 'completed' })
     expect(resolveTerminalOutcome({ aborted: false, attempted: 1, succeeded: 0 })).toEqual({ status: 'failed' })
     expect(resolveTerminalOutcome({ aborted: false, attempted: 2, succeeded: 1 })).toEqual({ status: 'completed' })
+    // 没有原因就不该有 `reason` 这个键：`toEqual` 看不见 `reason: undefined`，只能查键明说。
+    expect('reason' in resolveTerminalOutcome({ aborted: false, attempted: 0, succeeded: 0 })).toBe(false)
+    expect('reason' in resolveTerminalOutcome({ aborted: true, reason: 'timeout', attempted: 1, succeeded: 1 })).toBe(false)
   })
 
   it('without abort but with an error it fails and carries the message', () => {
@@ -106,6 +124,14 @@ async function collect(signal: AbortSignal, runner = buildRunner()): Promise<Sse
   return events
 }
 
+/**
+ * `run.end` 的键必须逐字节可控：`toEqual({status})` 会放过 `{status, reason: undefined}`，
+ * 而「多一个空键」对 SSE 客户端就是载荷形状变了。所以这里直接查键。
+ */
+function runEndKeys(events: SseEnvelope[]): string[] {
+  return Object.keys(events.at(-1)?.payload as Record<string, unknown>)
+}
+
 describe('agent runner terminal states', () => {
   it('a cancel settles as cancelled even when the prompt resolves normally', async () => {
     const controller = new AbortController()
@@ -114,7 +140,30 @@ describe('agent runner terminal states', () => {
     const events = await collect(controller.signal)
 
     expect(events.map((event) => event.type)).toEqual(['run.start', 'run.end'])
-    expect(events.at(-1)?.payload).toEqual({ status: 'cancelled' })
+    expect(events.at(-1)?.payload).toEqual({ status: 'cancelled', reason: 'user_cancelled' })
+    expect(runEndKeys(events)).toEqual(['status', 'reason'])
+  })
+
+  it('a rejected confirmation ends the run as cancelled with reason user_rejected, without an error frame', async () => {
+    const controller = new AbortController()
+    controller.abort('user_rejected')
+
+    const events = await collect(controller.signal)
+
+    expect(events.map((event) => event.type)).toEqual(['run.start', 'run.end'])
+    expect(events.at(-1)?.payload).toEqual({ status: 'cancelled', reason: 'user_rejected' })
+    expect(runEndKeys(events)).toEqual(['status', 'reason'])
+  })
+
+  it('an expired confirmation ends the run as cancelled with reason confirmation_expired, without an error frame', async () => {
+    const controller = new AbortController()
+    controller.abort('confirmation_expired')
+
+    const events = await collect(controller.signal)
+
+    expect(events.map((event) => event.type)).toEqual(['run.start', 'run.end'])
+    expect(events.at(-1)?.payload).toEqual({ status: 'cancelled', reason: 'confirmation_expired' })
+    expect(runEndKeys(events)).toEqual(['status', 'reason'])
   })
 
   it('a cancel that settles cleanly logs nothing; only abort followed by a throw leaves a trace', async () => {
@@ -137,6 +186,7 @@ describe('agent runner terminal states', () => {
     expect(events.map((event) => event.type)).toEqual(['run.start', 'error', 'run.end'])
     expect(events[1]?.payload).toEqual({ code: 'TIMEOUT', message: '运行超时，已终止', retryable: false })
     expect(events[2]?.payload).toEqual({ status: 'failed' })
+    expect(runEndKeys(events)).toEqual(['status'])
   })
 
   it('any other abort reason settles as failed', async () => {
@@ -148,6 +198,7 @@ describe('agent runner terminal states', () => {
     expect(events.map((event) => event.type)).toEqual(['run.start', 'error', 'run.end'])
     expect(events[1]?.payload).toMatchObject({ code: 'INTERNAL', message: '运行被中止：shutdown' })
     expect(events.at(-1)?.payload).toEqual({ status: 'failed' })
+    expect(runEndKeys(events)).toEqual(['status'])
   })
 })
 
@@ -177,7 +228,9 @@ describe('the terminal state of an aborted run inside the hub', () => {
 
     const run = await waitForStatus(store, 'run-1', 'Cancelled')
     expect(run.errorCode).toBeUndefined()
-    expect((await store.events('run-1')).filter((event) => event.type === 'run.end').map((event) => event.payload)).toEqual([{ status: 'cancelled' }])
+    expect((await store.events('run-1')).filter((event) => event.type === 'run.end').map((event) => event.payload)).toEqual([
+      { status: 'cancelled', reason: 'user_cancelled' },
+    ])
   })
 
   it('after a timeout the store holds Failed + TIMEOUT and run.end no longer claims completed', async () => {
@@ -196,5 +249,6 @@ describe('the terminal state of an aborted run inside the hub', () => {
     const types = (await store.events('run-1')).map((event) => event.type)
     expect(types).toContain('error')
     expect((await store.events('run-1')).at(-1)?.payload).toEqual({ status: 'failed' })
+    expect(Object.keys((await store.events('run-1')).at(-1)?.payload as Record<string, unknown>)).toEqual(['status'])
   })
 })

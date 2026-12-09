@@ -7,8 +7,8 @@ import { TERMINAL_STATUSES, type TaskStatus } from '@eosway/lodestar-spec'
 import { acquireDatabaseLock, type DbLock, type DbLockLogger } from '../../db-lock.js'
 import { RunAlreadyTerminalError } from '../errors.js'
 import type {
-  ConfirmationDecisionKind,
   ConfirmationRecord,
+  ConfirmationWriteDecision,
   ConversationFilter,
   ConversationMessageDraft,
   ConversationMessageRecord,
@@ -389,11 +389,10 @@ export class SqliteRunStore implements RunStore {
   /** 判定与写入同一条 UPDATE：`decision IS NULL` 命中 0 行即别人先裁决了。 */
   async decideConfirmation(
     confirmationId: string,
-    decision: ConfirmationDecisionKind,
-    decidedAt: string,
-    comment?: string
+    decision: ConfirmationWriteDecision,
+    decidedAt: string
   ): Promise<{ readonly applied: boolean; readonly record?: ConfirmationRecord }> {
-    return decideConfirmation(this.#confirmations(), confirmationId, decision, decidedAt, comment)
+    return decideConfirmation(this.#confirmations(), confirmationId, decision, decidedAt)
   }
 
   async consumeConfirmation(confirmationId: string, consumedAt: string): Promise<boolean> {

@@ -2,8 +2,8 @@ import { isTerminal } from '@eosway/lodestar-spec'
 
 import { RunAlreadyTerminalError } from './errors.js'
 import type {
-  ConfirmationDecisionKind,
   ConfirmationRecord,
+  ConfirmationWriteDecision,
   ConversationFilter,
   ConversationMessageDraft,
   ConversationMessageRecord,
@@ -153,15 +153,14 @@ export class MemoryRunStore implements RunStore {
 
   async decideConfirmation(
     confirmationId: string,
-    decision: ConfirmationDecisionKind,
-    decidedAt: string,
-    comment?: string
+    decision: ConfirmationWriteDecision,
+    decidedAt: string
   ): Promise<{ readonly applied: boolean; readonly record?: ConfirmationRecord }> {
     const current = this.#confirmations.get(confirmationId)
     if (current === undefined) return { applied: false, record: undefined }
     if (current.decision !== undefined) return { applied: false, record: { ...current } }
 
-    const next: ConfirmationRecord = { ...current, decision, decidedAt, comment }
+    const next: ConfirmationRecord = { ...current, decision, decidedAt }
     this.#confirmations.set(confirmationId, next)
     return { applied: true, record: { ...next } }
   }
