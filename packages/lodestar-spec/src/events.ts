@@ -184,12 +184,12 @@ export type RunEndReason = (typeof RUN_END_REASONS)[number]
 
 export interface RunStartPayload {
   /**
-   * 真实会话 id；缺省回落 `runId` 以兼容单轮（`apps/server/src/agent-runner.ts:158`）。
+   * 有会话时是那个会话的 id；一轮一跑（没有会话）时**这个键不出现**，不写 `null`、也不拿 `runId` 顶。
    *
-   * 同一会话的几轮共享它，客户端据此把几轮串起来；没有会话实体的单轮它与 `runId` 相等，
-   * 因此消费方不得假定两者必然不同。
+   * 同一会话的几轮共享它，客户端据此把几轮串起来。但**不得用 `runId` 充当会话 id**：
+   * `runId` 标识的是一次执行，不是会话——顶替之后客户端会拿一个不存在的会话去续轮。
    */
-  conversationId: string
+  conversationId?: string
   actor?: { id: string; name?: string }
   /**
    * 本轮注入了多少历史轮次；未注入时**不出现该键**（不是 `0`，也不是 `{}`）。

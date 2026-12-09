@@ -38,6 +38,16 @@ describe('run end reasons', () => {
 })
 
 describe('run start payload', () => {
+  it('conversationId is optional: a run without a conversation carries no such key', () => {
+    // 一轮一跑（没有会话）时这个键必须**缺席**，不是 `null`、不是 `''`、更不是 `runId`。
+    // 类型标在变量上，是为了让「字段改回必填」在编译期咬在这行字面量上——不用 `toEqual`
+    // 的宽松匹配：它连多余的键一起放过。
+    const payload: spec.RunStartPayload = { actor: { id: 'u1', name: 'alice' } }
+
+    expect(Object.hasOwn(payload, 'conversationId')).toBe(false)
+    expect(JSON.stringify(payload)).not.toContain('conversationId')
+  })
+
   it('history is optional: a bare run.start still satisfies the payload', () => {
     const bare: spec.RunStartPayload = { conversationId: 'c-1' }
     // 没注入历史时连键都不能有（不是 `0`、不是 `{}`）：把 `history` 改必填，这一行就编译失败。

@@ -26,7 +26,7 @@ import { describeLockFailure } from './prune-lock.mjs'
  * @param {{
  *   argv: readonly string[],
  *   env: Record<string, string | undefined>,
- *   openStore: (databasePath: string) => { prunePlan: Function, prune: Function, close: Function },
+ *   openStore: (databasePath: string, onDestructiveMigration?: (change: { statement: string, table: string, column: string, affectedRows: number }) => void) => { prunePlan: Function, prune: Function, close: Function },
  *   layout: {
  *     defaultPath: string,
  *     location: (configured: string) => { absolute: string, configured: string, cwd: string },
@@ -66,15 +66,28 @@ export async function main({ argv, env, openStore, layout, stdout = process.stdo
   if (!apply) write('说明：dry-run 也抢占库锁——读计划时同样排他，否则读到一半被写会给出错的计划数。')
 
   let store
+  // 开库本身会跑迁移，其中两条 `DROP COLUMN` 是不可逆的。它们不归这个脚本决定，但必须让运维
+  // 看见：`--dry-run` 也开库（读计划数必须开），所以「只想看看」并不等于「什么都没改」。
+  const migrations = []
+  const noteMigration = (change) => {
+    migrations.push(change)
+    stderr.write(
+      `警告：本次打开数据库会执行不可逆的结构迁移：${change.statement}（${change.table}.${change.column} 非 NULL 行数：${change.affectedRows}）\n`
+    )
+  }
+
   try {
     // 抢锁发生在 `new DatabaseSync` 之前：抢不到时连库都不会被打开，更不会改动任何行。
-    store = openStore(databasePath)
+    store = openStore(databasePath, noteMigration)
   } catch (error) {
     const failure = describeLockFailure(error)
     if (failure === undefined) throw error
     stderr.write(`${failure.message}\n`)
     return failure.exitCode
   }
+
+  // 「未做任何修改」只在真的什么都没动时才成立：迁移是另一件事，不能靠这句话盖过去。
+  const untouched = () => (migrations.length === 0 ? '未做任何修改' : '除上述结构迁移外未做任何修改')
 
   try {
     const plan = await store.prunePlan(cutoff, { includeActive })
