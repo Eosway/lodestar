@@ -17,7 +17,7 @@ const SQLITE_LOCKED = 6
 const TERMINAL_LITERALS = TERMINAL_STATUSES.map((status) => `'${status}'`).join(', ')
 
 /** PRAGMA 与迁移：失败时由构造函数还锁并原样抛出。 */
-export function initSchema(db: DatabaseSync, busyTimeoutMs: number): void {
+export function initSchema(db: DatabaseSync, busyTimeoutMs: number, onDestructive?: DestructiveMigrationSink): void {
   db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs}`)
   db.exec('PRAGMA foreign_keys = ON')
   db.exec('PRAGMA journal_mode = WAL')
@@ -126,8 +126,8 @@ export function initSchema(db: DatabaseSync, busyTimeoutMs: number): void {
         WHERE decision IS NULL;
     `)
   ensureRunColumns(db)
-  ensureInvocationColumns(db)
-  ensureConfirmationColumns(db)
+  ensureInvocationColumns(db, onDestructive)
+  ensureConfirmationColumns(db, onDestructive)
 }
 
 export function ensureRunColumns(db: DatabaseSync): void {
@@ -147,7 +147,7 @@ export function ensureRunColumns(db: DatabaseSync): void {
       WHERE conversation_id IS NOT NULL AND status NOT IN (${TERMINAL_LITERALS})`)
 }
 
-export function ensureInvocationColumns(db: DatabaseSync): void {
+export function ensureInvocationColumns(db: DatabaseSync, onDestructive?: DestructiveMigrationSink): void {
   const columns = new Set((db.prepare('PRAGMA table_info(tool_invocations)').all() as unknown as Array<{ name: string }>).map((column) => column.name))
   const additions: Array<[string, string]> = [
     ['actor_id', 'TEXT'],
@@ -168,17 +168,51 @@ export function ensureInvocationColumns(db: DatabaseSync): void {
   }
   // 老库降级：`purpose` 恒为 'unknown'、无人读，字段已从契约里删掉。
   // 留着这一列只会让后来的人以为它有来源；DROP 比留个 NULL 列诚实。
-  if (columns.has('purpose')) db.exec('ALTER TABLE tool_invocations DROP COLUMN purpose')
+  if (columns.has('purpose')) dropColumn(db, 'tool_invocations', 'purpose', onDestructive)
+}
+
+/** 一条将在开库过程中执行的破坏性结构迁移：语句原文 + 受影响行数。 */
+export interface DestructiveMigration {
+  readonly statement: string
+  readonly table: string
+  readonly column: string
+  /** 按「该列非 NULL 的行数」计的受影响面：DROP 之后这些值就没了。 */
+  readonly affectedRows: number
+}
+
+/** 破坏性迁移的可见性出口：在语句执行**之前**被调用，让「只想看看」的人也知道库被改过。 */
+export type DestructiveMigrationSink = (migration: DestructiveMigration) => void
+
+/** 只读地数一数这一列有多少非 NULL 值；数不出来（表不存在等）按 0 处理，不能挡住迁移本身。 */
+function countNonNull(db: DatabaseSync, table: string, column: string): number {
+  try {
+    const row = db.prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE ${column} IS NOT NULL`).get() as unknown as { n?: unknown } | undefined
+    return Number(row?.n ?? 0)
+  } catch {
+    return 0
+  }
 }
 
 /** 老库补 `args_redacted`：只加列不回填，幂等、重复执行不报错。 */
-export function ensureConfirmationColumns(db: DatabaseSync): void {
+export function ensureConfirmationColumns(db: DatabaseSync, onDestructive?: DestructiveMigrationSink): void {
   const columns = new Set((db.prepare('PRAGMA table_info(confirmations)').all() as unknown as Array<{ name: string }>).map((column) => column.name))
   if (!columns.has('args_redacted')) db.exec('ALTER TABLE confirmations ADD COLUMN args_redacted TEXT')
   // 0.3.0 起确认接口没有理由字段，这一列无人写、无人读，字段已从契约里删掉。
   // 与 `tool_invocations.purpose` 同一处置：DROP 比留个恒为 NULL 的列诚实。
   // 老行里的 `decision = 'comment'` 不受影响——那是取值，不是这一列。
-  if (columns.has('comment')) db.exec('ALTER TABLE confirmations DROP COLUMN comment')
+  if (columns.has('comment')) dropColumn(db, 'confirmations', 'comment', onDestructive)
+}
+
+/**
+ * 执行一条 `DROP COLUMN`，先把「要丢什么」交出去。
+ *
+ * 这是不可逆的结构迁移：`--dry-run` 也照样走这里（它要读同一份数据，必须开库）。
+ * 所以告警必须在 `exec` **之前**发出，行数也在这一列还在的时候数——DROP 之后就没有数可数了。
+ */
+function dropColumn(db: DatabaseSync, table: string, column: string, onDestructive?: DestructiveMigrationSink): void {
+  const statement = `ALTER TABLE ${table} DROP COLUMN ${column}`
+  onDestructive?.({ statement, table, column, affectedRows: countNonNull(db, table, column) })
+  db.exec(statement)
 }
 
 function isBusyError(error: unknown): boolean {

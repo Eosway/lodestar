@@ -71,9 +71,7 @@ export async function main({ argv, env, openStore, layout, stdout = process.stdo
   const migrations = []
   const noteMigration = (change) => {
     migrations.push(change)
-    stderr.write(
-      `警告：本次打开数据库会执行不可逆的结构迁移：${change.statement}（${change.table}.${change.column} 非 NULL 行数：${change.affectedRows}）\n`
-    )
+    stderr.write(`警告：本次打开数据库会执行不可逆的结构迁移：${change.statement}（${change.table}.${change.column} 非 NULL 行数：${change.affectedRows}）\n`)
   }
 
   try {
@@ -95,7 +93,7 @@ export async function main({ argv, env, openStore, layout, stdout = process.stdo
     // 两个数都要为 0 才算「无事可做」：归档谓词与删事件谓词不同源，`runs=0` 而 `events>0`
     // （上次中断留下的残事件）是正常可达的状态，早退会把它当成「无影响」直接放过。
     if (plan.runs === 0 && plan.events === 0) {
-      write('没有符合条件的 run，也没有待清理的事件，未做任何修改。')
+      write(`没有符合条件的 run，也没有待清理的事件，${untouched()}。`)
       return 0
     }
 
@@ -113,13 +111,13 @@ export async function main({ argv, env, openStore, layout, stdout = process.stdo
       for (const run of plan.activeRuns) write(`  ${run.id}  ${run.status}`)
       write('注意：这些 run 的事件会被清掉，之后继续写入会从新的 seq 累积，审计将出现断档。')
       if (!confirmActive) {
-        stderr.write('存在非终态 run：确认要一并归档，请追加 --confirm-active（与 --include-active 一起用）。未做任何修改。\n')
+        stderr.write(`存在非终态 run：确认要一并归档，请追加 --confirm-active（与 --include-active 一起用）。${untouched()}。\n`)
         return 2
       }
     }
 
     if (!apply) {
-      write('未做任何修改。确认后追加 --yes 再执行。')
+      write(`${untouched()}。确认后追加 --yes 再执行。`)
       return 0
     }
 
@@ -138,13 +136,14 @@ export async function main({ argv, env, openStore, layout, stdout = process.stdo
  */
 export async function createSqliteStoreOpener(stderr) {
   const { SqliteRunStore } = await import('../dist/index.js')
-  return (databasePath) =>
+  return (databasePath, onDestructiveMigration) =>
     new SqliteRunStore(databasePath, {
       lock: {
         warn(_fields, message) {
           stderr.write(`警告：${message}\n`)
         },
       },
+      ...(onDestructiveMigration === undefined ? {} : { onDestructiveMigration }),
     })
 }
 

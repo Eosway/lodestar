@@ -38,7 +38,7 @@ import {
   type MessageRow,
   type RunRow,
 } from './rows.js'
-import { DEFAULT_BUSY_TIMEOUT_MS, initSchema, toStoreError } from './schema.js'
+import { DEFAULT_BUSY_TIMEOUT_MS, initSchema, toStoreError, type DestructiveMigrationSink } from './schema.js'
 import {
   consumeConfirmation,
   decideConfirmation,
@@ -58,6 +58,13 @@ export interface SqliteRunStoreOptions {
    * 内存装配（`MemoryRunStore`）不参与——它没有「同一个库」可争。
    */
   readonly lock?: false | DbLockLogger
+  /**
+   * 破坏性结构迁移（`DROP COLUMN`）的可见性出口，在语句执行**之前**调用。
+   *
+   * 开库本身就会跑迁移，`--dry-run` 也一样——不接这个出口，清理脚本会一边丢掉老列里的值、
+   * 一边告诉运维「未做任何修改」。
+   */
+  readonly onDestructiveMigration?: DestructiveMigrationSink
 }
 
 function ensureParent(path: string): void {
@@ -111,7 +118,7 @@ export class SqliteRunStore implements RunStore {
     }
     const busyTimeoutMs = Math.max(0, Math.trunc(options.busyTimeoutMs ?? DEFAULT_BUSY_TIMEOUT_MS))
     try {
-      initSchema(this.#db, busyTimeoutMs)
+      initSchema(this.#db, busyTimeoutMs, options.onDestructiveMigration)
     } catch (error) {
       // 初始化（PRAGMA / 建表 / 补列）失败也要还锁：否则这把锁挡住的下一个进程就是**自己**的第二次启动。
       // 收尾本身再失败也不能顶掉原始错误——那个才是要报给运维的原因；次生错误挂在非枚举字段上。
