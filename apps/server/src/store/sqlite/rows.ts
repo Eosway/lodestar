@@ -1,6 +1,15 @@
 import type { ErrorCode, SseEventType, TaskStatus } from '@eosway/lodestar-spec'
 
-import type { ConfirmationDecisionKind, ConfirmationRecord, RunEventRecord, RunRecord, ToolInvocationRecord } from '../types.js'
+import type {
+  ConfirmationDecisionKind,
+  ConfirmationRecord,
+  ConversationMessageRecord,
+  ConversationRecord,
+  MessageRole,
+  RunEventRecord,
+  RunRecord,
+  ToolInvocationRecord,
+} from '../types.js'
 
 export interface RunRow {
   readonly id: string
@@ -14,6 +23,7 @@ export interface RunRow {
   readonly ended_at: string | null
   readonly error_code: string | null
   readonly idempotency_key: string | null
+  readonly conversation_id: string | null
   readonly archived_at: string | null
 }
 
@@ -47,6 +57,23 @@ export interface InvocationRow {
   readonly output_payload: string | null
 }
 
+export interface ConversationRow {
+  readonly id: string
+  readonly actor_id: string
+  readonly title: string | null
+  readonly created_at: string
+  readonly archived_at: string | null
+}
+
+export interface MessageRow {
+  readonly conversation_id: string
+  readonly seq: number
+  readonly role: string
+  readonly content: string
+  readonly run_id: string | null
+  readonly created_at: string
+}
+
 export interface ConfirmationRow {
   readonly confirmation_id: string
   readonly run_id: string
@@ -78,7 +105,29 @@ export function mapRun(row: RunRow): RunRecord {
     endedAt: row.ended_at ?? undefined,
     errorCode: (row.error_code as ErrorCode | null) ?? undefined,
     idempotencyKey: row.idempotency_key ?? undefined,
+    conversationId: row.conversation_id ?? undefined,
     archivedAt: row.archived_at ?? undefined,
+  }
+}
+
+export function mapConversation(row: ConversationRow): ConversationRecord {
+  return {
+    id: row.id,
+    actorId: row.actor_id,
+    title: row.title ?? undefined,
+    createdAt: row.created_at,
+    archivedAt: row.archived_at ?? undefined,
+  }
+}
+
+export function mapMessage(row: MessageRow): ConversationMessageRecord {
+  return {
+    conversationId: row.conversation_id,
+    seq: Number(row.seq),
+    role: row.role as MessageRole,
+    content: row.content,
+    runId: row.run_id ?? undefined,
+    createdAt: row.created_at,
   }
 }
 

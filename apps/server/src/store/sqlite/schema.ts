@@ -1,10 +1,20 @@
 import type { DatabaseSync } from 'node:sqlite'
 
+import { TERMINAL_STATUSES } from '@eosway/lodestar-spec'
+
 import { StoreBusyError } from '../errors.js'
 
 export const DEFAULT_BUSY_TIMEOUT_MS = 5000
 const SQLITE_BUSY = 5
 const SQLITE_LOCKED = 6
+
+/**
+ * `runs.conversation_id` 部分唯一索引里的终态字面量。
+ *
+ * 手抄四个状态会让 `expired` 之类的增补静默漏掉——漏掉的那天，一个跑了超时的 run 会
+ * 永远占着会话的「活跃」名额，用户再也开不了下一轮。词汇表只有一个真相（spec）。
+ */
+const TERMINAL_LITERALS = TERMINAL_STATUSES.map((status) => `'${status}'`).join(', ')
 
 /** PRAGMA 与迁移：失败时由构造函数还锁并原样抛出。 */
 export function initSchema(db: DatabaseSync, busyTimeoutMs: number): void {
@@ -24,6 +34,7 @@ export function initSchema(db: DatabaseSync, busyTimeoutMs: number): void {
         ended_at TEXT,
         error_code TEXT,
         idempotency_key TEXT,
+        conversation_id TEXT,
         archived_at TEXT
       );
 
@@ -40,6 +51,32 @@ export function initSchema(db: DatabaseSync, busyTimeoutMs: number): void {
         payload TEXT NOT NULL,
         PRIMARY KEY (run_id, seq),
         FOREIGN KEY (run_id) REFERENCES runs(id) ON DELETE CASCADE
+      );
+
+      -- 多轮会话：只存不注入。表里**不存**页面清单（routes）——那是每轮提交的运行期选项，
+      -- 存下来就等于让会话绑死某个前端版本。
+      CREATE TABLE IF NOT EXISTS conversations (
+        id TEXT PRIMARY KEY,
+        actor_id TEXT NOT NULL,
+        title TEXT,
+        created_at TEXT NOT NULL,
+        archived_at TEXT
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_conversations_actor_created ON conversations(actor_id, created_at DESC);
+
+      -- 会话消息：(conversation_id, seq) 即「会话内唯一序号」，顺序由存储层连续分配。
+      -- run_id 只是溯源指针，**不加外键**：消息属于会话，不随 run 归档/清理消失，
+      -- 归属关系只在 conversation_id 上。
+      CREATE TABLE IF NOT EXISTS conversation_messages (
+        conversation_id TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        role TEXT NOT NULL,
+        content TEXT NOT NULL,
+        run_id TEXT,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (conversation_id, seq),
+        FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
       );
 
       CREATE TABLE IF NOT EXISTS tool_invocations (
@@ -104,6 +141,11 @@ export function ensureRunColumns(db: DatabaseSync): void {
     db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_runs_idempotency ON runs(owner_id, idempotency_key)
         WHERE idempotency_key IS NOT NULL`)
   }
+  // 多轮：老库补列（历史行保持 `NULL` = 不属任何会话），随后无条件重建索引。
+  // 索引不能写进上面那段 `db.exec`：老库那时还没有这一列，整段脚本会在这里炸掉。
+  if (!columns.has('conversation_id')) db.exec('ALTER TABLE runs ADD COLUMN conversation_id TEXT')
+  db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_runs_conversation_active ON runs(conversation_id)
+      WHERE conversation_id IS NOT NULL AND status NOT IN (${TERMINAL_LITERALS})`)
 }
 
 export function ensureInvocationColumns(db: DatabaseSync): void {

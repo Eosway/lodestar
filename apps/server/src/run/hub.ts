@@ -90,10 +90,13 @@ export class RunHub {
       input,
       createdAt: new Date().toISOString(),
       idempotencyKey: options.idempotencyKey,
+      conversationId: options.conversationId,
     })
 
     const state: RunState = {
       id: runId,
+      input,
+      conversationId: options.conversationId,
       owner,
       controller: new AbortController(),
       status: 'Created',
@@ -327,7 +330,56 @@ export class RunHub {
    */
   async #finish(state: RunState, status: TaskStatus, patch: { endedAt: string; errorCode?: ErrorCode }): Promise<void> {
     state.terminalTarget = status
-    if (await this.#store.finalize(state.id, status, patch)) state.status = status
+    if (!(await this.#store.finalize(state.id, status, patch))) return
+    state.status = status
+    // 历史写入排在终态之后、run 离开内存之前：`await run.finished` 因此是「这一轮的两条消息已可见」
+    // 的读己之写屏障，测试与客户端都不需要轮询。
+    await this.#recordConversation(state, status, patch.errorCode)
+  }
+
+  /**
+   * 把这一轮落进会话历史：两条消息（用户的输入 + 助手的答复）。
+   *
+   * **只存不注入**：这里写历史，`agent-runner` 不会读回来拼进 prompt——多轮的「补历史」
+   * 是独立的决定，塞在这里就成了隐式行为。
+   *
+   * 写失败**只留痕、绝不改终态**：终态是库里的事实（权威），历史是派生数据；
+   * 让一次消息写入失败把已完成的 run 判成 Failed，等于用派生数据回写权威。
+   */
+  async #recordConversation(state: RunState, status: TaskStatus, errorCode?: ErrorCode): Promise<void> {
+    const conversationId = state.conversationId
+    if (conversationId === undefined) return
+
+    const at = new Date().toISOString()
+    const answer = status === 'Completed' ? this.#answerText(state) : `本轮未完成：${this.#incompleteReason(status, errorCode)}`
+
+    try {
+      await this.#store.appendMessages(conversationId, [
+        { role: 'user', content: state.input, runId: state.id, createdAt: at },
+        { role: 'assistant', content: answer, runId: state.id, createdAt: at },
+      ])
+    } catch (error) {
+      this.#logger?.warn({ err: error, runId: state.id, conversationId, failure: 'messageWrite' }, '会话消息写入失败：run 终态已写，历史少这一轮')
+    }
+  }
+
+  /** 最终答复＝这一轮流出的全部 `message.delta` 文本；没有文本就是空串（不编造）。 */
+  #answerText(state: RunState): string {
+    let text = ''
+    for (const event of state.events) {
+      if (event.type !== 'message.delta') continue
+      const payload = event.payload as { text?: unknown } | undefined
+      if (typeof payload?.text === 'string') text += payload.text
+    }
+    return text
+  }
+
+  /** 非 completed 终态给助手那一侧留一句话：不说清「为什么没说完」，下一轮的人只能靠猜。 */
+  #incompleteReason(status: TaskStatus, errorCode?: ErrorCode): string {
+    if (errorCode !== undefined) return errorCode
+    if (status === 'Cancelled') return 'cancelled'
+    if (status === 'Expired') return 'expired'
+    return status.toLowerCase()
   }
 
   /**
@@ -348,7 +400,11 @@ export class RunHub {
     )
 
     try {
-      if (await this.#store.finalize(state.id, 'Failed', { endedAt: new Date().toISOString(), errorCode: 'INTERNAL' })) state.status = 'Failed'
+      if (await this.#store.finalize(state.id, 'Failed', { endedAt: new Date().toISOString(), errorCode: 'INTERNAL' })) {
+        state.status = 'Failed'
+        // 兜底也是终态：历史里同样要有这一轮（带 INTERNAL），否则面板上这一轮会凭空消失。
+        await this.#recordConversation(state, 'Failed', 'INTERNAL')
+      }
     } catch (fallbackError) {
       // 兜底也失败时不再写内存视图：库里没有终态，内存里写个 Failed 只会骗过读它的人，
       // 真正的收敛交给重启后的 reconcile。

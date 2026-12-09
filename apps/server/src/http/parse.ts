@@ -18,6 +18,39 @@ export function boundedInt(value: unknown, min: number, max: number): number | u
   return Number.isInteger(parsed) && parsed >= min && parsed <= max ? parsed : undefined
 }
 
+/** 会话 id 的长度上限：与幂等键同口径，够放 UUID，又不至于让调用方拿它当存储用。 */
+export const MAX_CONVERSATION_ID = 200
+
+/** 会话标题上限：够写一句摘要，又不至于把会话列表的一行撑成一段正文。 */
+export const MAX_CONVERSATION_TITLE = 100
+
+/**
+ * 读取新建会话的标题：缺省返回 `undefined`（由服务端起名），形状不合法返回 `null`。
+ *
+ * 只判形状——非空、不超过上限。纯空白也算空：一个全空格的标题在列表里就是一行空白，
+ * 调用方要的结果与「没给标题」没有区别，让它走缺省比落库更诚实。
+ */
+export function readConversationTitle(value: unknown): string | undefined | null {
+  if (value === undefined || value === null) return undefined
+  if (typeof value !== 'string') return null
+  if (value.length > MAX_CONVERSATION_TITLE) return null
+  if (value.trim().length === 0) return null
+  return value
+}
+
+/**
+ * 读取提交层会话 id：缺省返回 `undefined`（独立提交），形状不合法返回 `null`。
+ *
+ * 只收字符串、且**不接受空串**：`''` 会被当成「有会话但空 id」，那种请求除了让
+ * 数据库里多一个空 id 行、或者让用户看见 404，没有任何正解。
+ */
+export function readConversationId(value: unknown): string | undefined | null {
+  if (value === undefined || value === null) return undefined
+  if (typeof value !== 'string') return null
+  if (value.length === 0 || value.length > MAX_CONVERSATION_ID) return null
+  return value
+}
+
 /**
  * `body.routes` 的条数与序列化体积上限。
  *

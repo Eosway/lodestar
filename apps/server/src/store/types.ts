@@ -15,8 +15,51 @@ export interface RunRecord {
   readonly errorCode?: ErrorCode
   /** 提交层幂等键；同 owner 下唯一。 */
   readonly idempotencyKey?: string
+  /**
+   * 这一轮所属的会话；缺省表示独立提交（历史里没有它的位置）。
+   *
+   * 「不传就自动建会话」是刻意不做的：会话由服务端铸 id、由客户端显式续接，
+   * run 与 session 的对应关系必须能从请求里看出来，不能靠推断。
+   */
+  readonly conversationId?: string
   /** 归档时间；有值即已逻辑删除。行仍在（详情与审计可读），但事件已清理、列表默认不展示。 */
   readonly archivedAt?: string
+}
+
+/** 会话消息的角色。只有「人说的」与「助手说的」：工具调用不是一轮对话的内容。 */
+export const MESSAGE_ROLES = ['user', 'assistant'] as const
+
+export type MessageRole = (typeof MESSAGE_ROLES)[number]
+
+/** 一次多轮会话。`title` 只给人看，服务端不解析它。 */
+export interface ConversationRecord {
+  readonly id: string
+  /** 归属 actor：会话是私有的，`GET` 系列端点按它限定。 */
+  readonly actorId: string
+  readonly title?: string
+  readonly createdAt: string
+  readonly archivedAt?: string
+}
+
+/** 会话里的一条消息；`seq` 是会话内序号（从 1 开始），与 run 内的事件序号同构。 */
+export interface ConversationMessageRecord {
+  readonly conversationId: string
+  readonly seq: number
+  readonly role: MessageRole
+  readonly content: string
+  /** 产出这一轮的 run；**溯源指针**而不是归属关系——消息属于会话，不随 run 归档消失。 */
+  readonly runId?: string
+  readonly createdAt: string
+}
+
+/** 写消息的草稿：`seq` 由存储层连续分配，调用方不知道也不该猜。 */
+export type ConversationMessageDraft = Omit<ConversationMessageRecord, 'seq' | 'conversationId'>
+
+export interface ConversationFilter {
+  readonly actorId?: string
+  readonly limit?: number
+  /** 为真才把已归档的会话一起列出来；缺省只看未归档（与 `RunFilter` 同口径）。 */
+  readonly includeArchived?: boolean
 }
 
 /**
@@ -226,4 +269,25 @@ export interface RunStore {
   ): Promise<{ readonly applied: boolean; readonly record?: ConfirmationRecord }>
   /** 标记令牌已被使用；同一确认只应该被消费一次，重复消费返回 `false`。 */
   consumeConfirmation(confirmationId: string, consumedAt: string): Promise<boolean>
+  /** 建一个会话。`id` 是主键，重复写入抛错而不是静默覆盖（与 `create` 同口径）。 */
+  createConversation(record: ConversationRecord): Promise<void>
+  getConversation(conversationId: string): Promise<ConversationRecord | undefined>
+  /** 列会话：`actorId` 缺省列全部；按 `createdAt` 倒序，limit 默认 50、上限 200（与 `list` 同口径）。 */
+  listConversations(filter?: ConversationFilter): Promise<readonly ConversationRecord[]>
+  /**
+   * 追加消息：`seq` 由实现连续分配（`MAX(seq)+1`），多条一次写入要么全落要么全不落。
+   *
+   * 会话不存在时抛 `会话不存在：<id>`——消息不能挂在一个不存在的会话上，
+   * 这与「run 不存在就拒绝写事件」是同一条约束。返回带 `seq` 的已写入记录。
+   */
+  appendMessages(conversationId: string, messages: readonly ConversationMessageDraft[]): Promise<readonly ConversationMessageRecord[]>
+  /** 读会话消息：只返回 `seq > afterSeq` 的，按 seq 升序。 */
+  conversationMessages(conversationId: string, afterSeq?: number, limit?: number): Promise<readonly ConversationMessageRecord[]>
+  /**
+   * 该会话里**尚未收口**的 run，按 `createdAt` 升序取第一条；没有则 `undefined`。
+   *
+   * 它是「一个会话同时最多一轮」的判据来源：sqlite 靠部分唯一索引兜底，内存实现靠查询，
+   * 两者因此给出同一个答案。已归档不影响判定——归档只打标记，行仍能继续跑。
+   */
+  findActiveRunByConversation(conversationId: string): Promise<RunRecord | undefined>
 }

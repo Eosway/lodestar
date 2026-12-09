@@ -11,6 +11,13 @@ export interface RunStartOptions {
   readonly timeoutMs?: number
   /** 提交层幂等键；同 owner 下唯一。 */
   readonly idempotencyKey?: string
+  /**
+   * 这一轮所属的会话；缺省即独立提交（`runs.conversation_id` 落 `NULL`）。
+   *
+   * 带上它就同时承诺两件事：库里那一轮挂在该会话下（部分唯一索引保证同会话不会同时有两轮），
+   * 以及终态后往会话历史里补两条消息（用户的输入 + 这一轮的答复）。
+   */
+  readonly conversationId?: string
 }
 
 export type CancelOutcome = 'accepted' | 'not_found' | 'finished'
@@ -34,6 +41,10 @@ export type RunEventDraft = Omit<SseEnvelope, 'seq'>
 
 export interface RunState {
   readonly id: string
+  /** 这一轮的输入原文；终态后要原样写进会话历史，所以留在这里而不是只交给任务闭包。 */
+  readonly input: string
+  /** 所属会话；缺省表示独立提交，不给会话写历史。 */
+  readonly conversationId?: string
   readonly owner: RunOwner
   readonly events: SseEnvelope[]
   readonly listeners: Set<(event: SseEnvelope) => void>

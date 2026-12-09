@@ -14,6 +14,13 @@ import { resolveTerminalOutcome } from './run/terminal.js'
 export interface AgentRunOptions {
   /** 客户端声明的可跳转页面：进 system prompt，并在 `runTool` 里当白名单。 */
   readonly routes?: readonly RouteHint[]
+  /**
+   * 这一轮所属的会话；只用来给 `run.start` 事件填一个**真实**的会话 id（缺省时沿用 runId）。
+   *
+   * 刻意不读会话历史：本轮「只存不注入」。带上 id 不等于带上上下文，
+   * 把历史拼进 prompt 是另一张卡的事，不是这里顺手的事。
+   */
+  readonly conversationId?: string
 }
 
 export interface AgentRunnerOptions {
@@ -99,7 +106,9 @@ export function createAgentRunner(options: AgentRunnerOptions): (runId: string, 
       }
     })
 
-    emit(translator.emit('run.start', { conversationId: runId, actor: { id: identity.actor.id, name: identity.actor.name } }))
+    // 会话 id 用真实的那个（缺省退回 runId）：协议字段早已存在，但多轮落地前它恒等于 runId，
+    // 客户端没法据此把同一会话的几轮串起来。
+    emit(translator.emit('run.start', { conversationId: runOptions?.conversationId ?? runId, actor: { id: identity.actor.id, name: identity.actor.name } }))
 
     // 终态只在收口处算一次：正常 resolve 与抛错走同一条路径，免得两处各写一遍再分叉。
     const emitTerminal = (error?: unknown): void => {

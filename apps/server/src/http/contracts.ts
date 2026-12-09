@@ -9,6 +9,8 @@ import type { RunHub, RunTask } from '../run/index.js'
 export interface CreateTaskOptions {
   /** 客户端声明的可跳转页面；缺省表示不注入提示、也不做白名单校验。 */
   readonly routes?: readonly RouteHint[]
+  /** 这一轮所属的会话；缺省即独立提交。只用于事件与历史记账，**不进 prompt**。 */
+  readonly conversationId?: string
 }
 
 /**

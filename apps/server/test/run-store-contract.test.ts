@@ -548,3 +548,149 @@ describe.each(implementations)('%s 的确认记录契约', (_name, make) => {
     }
   })
 })
+
+/**
+ * 契约要跑在两个实现上才有意义：只写一个，语义分裂不会有人发现。
+ * 上面 `describe.each` 的名单是唯一的实现清单，少一行就少跑一半用例——这条守着它。
+ */
+describe('契约覆盖范围', () => {
+  it('both store implementations are covered, so a divergence cannot hide in the untested one', () => {
+    expect(implementations.map(([name]) => name)).toEqual(['MemoryRunStore', 'SqliteRunStore'])
+  })
+})
+
+describe.each(implementations)('%s 的会话契约', (_name, make) => {
+  const conversation = { id: 'conv-1', actorId: 'u1', title: '查报警', createdAt: '2026-11-30T00:00:00.000Z' }
+
+  it('a conversation round-trips from create to get, and an unknown id reads back as undefined', async () => {
+    const { store, close } = await make()
+    try {
+      await store.createConversation(conversation)
+      expect(await store.getConversation('conv-1')).toEqual(conversation)
+      expect(await store.getConversation('missing')).toBeUndefined()
+    } finally {
+      close()
+    }
+  })
+
+  it('an optional title absent from the record stays undefined on read-back', async () => {
+    const { store, close } = await make()
+    try {
+      await store.createConversation({ id: 'conv-1', actorId: 'u1', createdAt: '2026-11-30T00:00:00.000Z' })
+      expect((await store.getConversation('conv-1'))?.title).toBeUndefined()
+    } finally {
+      close()
+    }
+  })
+
+  it('a duplicate conversation id is rejected instead of silently overwritten', async () => {
+    const { store, close } = await make()
+    try {
+      await store.createConversation(conversation)
+      await expect(store.createConversation({ ...conversation, title: '另一个标题' })).rejects.toThrow()
+      expect((await store.getConversation('conv-1'))?.title).toBe('查报警')
+    } finally {
+      close()
+    }
+  })
+
+  it('listConversations filters by actor, orders newest first, and hides archived ones unless asked', async () => {
+    const { store, close } = await make()
+    try {
+      await store.createConversation({ id: 'conv-1', actorId: 'u1', createdAt: '2026-11-30T00:00:00.000Z' })
+      await store.createConversation({ id: 'conv-2', actorId: 'u2', createdAt: '2026-11-30T00:00:01.000Z' })
+      await store.createConversation({ id: 'conv-3', actorId: 'u1', createdAt: '2026-11-30T00:00:02.000Z', archivedAt: '2026-11-30T00:00:03.000Z' })
+
+      expect((await store.listConversations({ actorId: 'u1' })).map((item) => item.id)).toEqual(['conv-1'])
+      expect((await store.listConversations({ actorId: 'u1', includeArchived: true })).map((item) => item.id)).toEqual(['conv-3', 'conv-1'])
+      expect((await store.listConversations({ actorId: 'u2' })).map((item) => item.id)).toEqual(['conv-2'])
+      // limit 从过滤之后算：别人的会话不能占掉本人的窗口。
+      expect(await store.listConversations({ limit: 1 })).toHaveLength(1)
+    } finally {
+      close()
+    }
+  })
+
+  it('appendMessages assigns consecutive seq from 1 and returns exactly what was written', async () => {
+    const { store, close } = await make()
+    try {
+      await store.createConversation(conversation)
+
+      const first = await store.appendMessages('conv-1', [
+        { role: 'user', content: '查 A 区报警', runId: 'run-1', createdAt: '2026-11-30T00:00:01.000Z' },
+        { role: 'assistant', content: 'A 区 3 条', runId: 'run-1', createdAt: '2026-11-30T00:00:02.000Z' },
+      ])
+      expect(first.map((message) => message.seq)).toEqual([1, 2])
+
+      const second = await store.appendMessages('conv-1', [{ role: 'user', content: '只看严重', runId: 'run-2', createdAt: '2026-11-30T00:00:03.000Z' }])
+      // 跨调用连续：第二轮从 3 接上，不是又从 1 开始。
+      expect(second.map((message) => message.seq)).toEqual([3])
+
+      expect((await store.conversationMessages('conv-1')).map((message) => message.content)).toEqual(['查 A 区报警', 'A 区 3 条', '只看严重'])
+    } finally {
+      close()
+    }
+  })
+
+  it('messages cannot be attached to a missing conversation', async () => {
+    const { store, close } = await make()
+    try {
+      await expect(store.appendMessages('conv-missing', [{ role: 'user', content: 'hi', createdAt: '2026-11-30T00:00:00.000Z' }])).rejects.toThrow('会话不存在')
+    } finally {
+      close()
+    }
+  })
+
+  it('conversationMessages honors afterSeq and limit', async () => {
+    const { store, close } = await make()
+    try {
+      await store.createConversation(conversation)
+      await store.appendMessages(
+        'conv-1',
+        [1, 2, 3].map((index) => ({ role: 'user' as const, content: `第 ${index} 句`, createdAt: `2026-11-30T00:00:0${index}.000Z` }))
+      )
+
+      expect((await store.conversationMessages('conv-1', 1)).map((message) => message.seq)).toEqual([2, 3])
+      expect((await store.conversationMessages('conv-1', 0, 2)).map((message) => message.seq)).toEqual([1, 2])
+      expect(await store.conversationMessages('conv-1', 3)).toEqual([])
+    } finally {
+      close()
+    }
+  })
+
+  it('a conversation holds at most one non-terminal run, and the slot frees up once it is finalized', async () => {
+    const { store, close } = await make()
+    try {
+      await store.createConversation(conversation)
+      await store.create({ ...base, id: 'run-1', taskId: 'run-1', status: 'Running', conversationId: 'conv-1' })
+
+      // 判定与写入必须在同一条语句（或同一段同步代码）里：两次并发创建只会成一个。
+      await expect(store.create({ ...base, id: 'run-2', taskId: 'run-2', status: 'Created', conversationId: 'conv-1' })).rejects.toThrow()
+      expect((await store.findActiveRunByConversation('conv-1'))?.id).toBe('run-1')
+
+      await store.finalize('run-1', 'Completed', { endedAt: '2026-11-30T00:00:05.000Z' })
+      expect(await store.findActiveRunByConversation('conv-1')).toBeUndefined()
+
+      await store.create({ ...base, id: 'run-3', taskId: 'run-3', status: 'Created', conversationId: 'conv-1' })
+      expect((await store.findActiveRunByConversation('conv-1'))?.id).toBe('run-3')
+      // run 侧也记着会话：`POST /runs` 之后要能从这里读出它属于哪一轮对话。
+      expect((await store.get('run-3'))?.conversationId).toBe('conv-1')
+    } finally {
+      close()
+    }
+  })
+
+  it('a run without a conversation neither occupies a slot nor creates a conversation row', async () => {
+    const { store, close } = await make()
+    try {
+      await store.create({ ...base, id: 'run-1', taskId: 'run-1', status: 'Running' })
+      await store.create({ ...base, id: 'run-2', taskId: 'run-2', status: 'Running' })
+
+      expect((await store.get('run-1'))?.conversationId).toBeUndefined()
+      expect(await store.listConversations()).toEqual([])
+      expect(await store.findActiveRunByConversation('conv-1')).toBeUndefined()
+    } finally {
+      close()
+    }
+  })
+})

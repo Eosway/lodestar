@@ -4,6 +4,10 @@ import { RunAlreadyTerminalError } from './errors.js'
 import type {
   ConfirmationDecisionKind,
   ConfirmationRecord,
+  ConversationFilter,
+  ConversationMessageDraft,
+  ConversationMessageRecord,
+  ConversationRecord,
   InvocationFilter,
   InvocationPage,
   PruneOptions,
@@ -51,6 +55,8 @@ export class MemoryRunStore implements RunStore {
   readonly #invocations = new Map<string, ToolInvocationRecord[]>()
   readonly #idempotency = new Map<string, string>()
   readonly #confirmations = new Map<string, ConfirmationRecord>()
+  readonly #conversations = new Map<string, ConversationRecord>()
+  readonly #messages = new Map<string, ConversationMessageRecord[]>()
 
   async create(run: RunRecord): Promise<void> {
     if (this.#runs.has(run.id)) throw new Error(`run 已存在：${run.id}`)
@@ -60,6 +66,11 @@ export class MemoryRunStore implements RunStore {
       const key = `${run.ownerId}\u0000${run.idempotencyKey}`
       if (this.#idempotency.has(key)) throw new Error(`幂等键已被占用：${run.ownerId}/${run.idempotencyKey}`)
       this.#idempotency.set(key, run.id)
+    }
+    // 与 sqlite 的 `idx_runs_conversation_active` 对齐：一个会话同时最多一个非终态 run。
+    // 直写终态的行不占位——索引的 WHERE 也把终态排除在外。
+    if (run.conversationId !== undefined && !isTerminal(run.status) && this.#activeConversationRun(run.conversationId) !== undefined) {
+      throw new Error(`会话正在执行：${run.conversationId}`)
     }
     this.#runs.set(run.id, copyRun(run))
     this.#events.set(run.id, [])
@@ -160,6 +171,74 @@ export class MemoryRunStore implements RunStore {
     if (current === undefined || current.consumedAt !== undefined) return false
     this.#confirmations.set(confirmationId, { ...current, consumedAt })
     return true
+  }
+
+  async createConversation(record: ConversationRecord): Promise<void> {
+    if (this.#conversations.has(record.id)) throw new Error(`会话已存在：${record.id}`)
+    this.#conversations.set(record.id, { ...record })
+    this.#messages.set(record.id, [])
+  }
+
+  async getConversation(conversationId: string): Promise<ConversationRecord | undefined> {
+    const record = this.#conversations.get(conversationId)
+    return record === undefined ? undefined : { ...record }
+  }
+
+  /** 排序与 sqlite 的 `ORDER BY created_at DESC` 对齐；同毫秒的两行顺序不承诺（列表是浏览，不是分页游标）。 */
+  async listConversations(filter: ConversationFilter = {}): Promise<readonly ConversationRecord[]> {
+    const limit = Math.max(0, Math.min(filter.limit ?? 50, 200))
+    return [...this.#conversations.values()]
+      .filter(
+        (record) => (filter.actorId === undefined || record.actorId === filter.actorId) && (filter.includeArchived === true || record.archivedAt === undefined)
+      )
+      .sort((left, right) => (left.createdAt < right.createdAt ? 1 : left.createdAt > right.createdAt ? -1 : 0))
+      .slice(0, limit)
+      .map((record) => ({ ...record }))
+  }
+
+  /**
+   * 与 sqlite 的 `BEGIN IMMEDIATE` 包住「读末号 + 逐条写入」同义：
+   * 读 `MAX(seq)` 与 `push` 之间没有 await，因此不会两条消息抢到同一个 `seq`。
+   */
+  async appendMessages(conversationId: string, messages: readonly ConversationMessageDraft[]): Promise<readonly ConversationMessageRecord[]> {
+    if (!this.#conversations.has(conversationId)) throw new Error(`会话不存在：${conversationId}`)
+
+    const stored = this.#messages.get(conversationId) ?? []
+    let seq = stored.length === 0 ? 0 : stored[stored.length - 1].seq
+
+    const written: ConversationMessageRecord[] = []
+    for (const message of messages) {
+      seq += 1
+      written.push({ conversationId, seq, role: message.role, content: message.content, runId: message.runId, createdAt: message.createdAt })
+    }
+
+    stored.push(...written.map((message) => ({ ...message })))
+    this.#messages.set(conversationId, stored)
+    return written
+  }
+
+  async conversationMessages(conversationId: string, afterSeq = 0, limit?: number): Promise<readonly ConversationMessageRecord[]> {
+    const items = (this.#messages.get(conversationId) ?? [])
+      .filter((message) => message.seq > afterSeq)
+      .sort((left, right) => left.seq - right.seq)
+      .map((message) => ({ ...message }))
+
+    return limit === undefined ? items : items.slice(0, Math.max(0, limit))
+  }
+
+  async findActiveRunByConversation(conversationId: string): Promise<RunRecord | undefined> {
+    const run = this.#activeConversationRun(conversationId)
+    return run === undefined ? undefined : copyRun(run)
+  }
+
+  /** 排序与 sqlite 的 `ORDER BY created_at ASC, id ASC` 对齐：两条非终态 run 时取更早的那条。 */
+  #activeConversationRun(conversationId: string): RunRecord | undefined {
+    return [...this.#runs.values()]
+      .filter((run) => run.conversationId === conversationId && !isTerminal(run.status))
+      .sort((left, right) => {
+        if (left.createdAt !== right.createdAt) return left.createdAt < right.createdAt ? -1 : 1
+        return left.id < right.id ? -1 : left.id > right.id ? 1 : 0
+      })[0]
   }
 
   async events(runId: string, afterSeq = 0, limit?: number): Promise<readonly RunEventRecord[]> {

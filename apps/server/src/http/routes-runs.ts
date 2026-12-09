@@ -5,7 +5,8 @@ import { TASK_STATUSES, type TaskStatus } from '@eosway/lodestar-spec'
 
 import { ownsRun, requireIdentity, requireOwnedRun } from './guard.js'
 import type { HttpOptions } from './contracts.js'
-import { MAX_CONFIRMATION_COMMENT, readIdempotencyKey, readRoutes } from './parse.js'
+import { MAX_CONFIRMATION_COMMENT, MAX_CONVERSATION_ID, readConversationId, readIdempotencyKey, readRoutes } from './parse.js'
+import type { RunStore } from '../store/index.js'
 
 const maxInputLength = 2000
 
@@ -14,7 +15,7 @@ export function registerRunRoutes(app: FastifyInstance, options: HttpOptions): v
     const identity = requireIdentity(options.identity, request.raw, reply)
     if (!identity) return
 
-    const body = request.body as { input?: unknown; routes?: unknown } | undefined
+    const body = request.body as { input?: unknown; routes?: unknown; conversationId?: unknown } | undefined
     const input = body?.input
     if (typeof input !== 'string' || input.trim().length === 0) {
       return reply.code(400).send({ error: 'invalid_input', message: 'body.input 必须是非空字符串' })
@@ -28,6 +29,16 @@ export function registerRunRoutes(app: FastifyInstance, options: HttpOptions): v
     const routes = readRoutes(body?.routes)
     if (!routes.ok) return reply.code(routes.status).send({ error: routes.error, message: routes.message })
 
+    // 会话 id 只在这里校形状：存在性与归属放到幂等回放之后——重放一条已经成功的提交
+    // 不该被「会话此刻正忙」挡住，那条 run 就是它自己。
+    const conversationId = readConversationId(body?.conversationId)
+    if (conversationId === null) {
+      return reply.code(400).send({
+        error: 'invalid_conversation_id',
+        message: `body.conversationId 必须是 1-${MAX_CONVERSATION_ID} 字符的字符串`,
+      })
+    }
+
     const idempotencyKey = readIdempotencyKey(request.headers['idempotency-key'])
     if (idempotencyKey === null) {
       return reply.code(400).send({ error: 'invalid_idempotency_key', message: 'idempotency-key 必须是不超过 200 字符的字符串' })
@@ -39,19 +50,54 @@ export function registerRunRoutes(app: FastifyInstance, options: HttpOptions): v
       if (existing !== undefined) return reply.code(202).send({ runId: existing.id, replayed: true })
     }
 
-    const runId = randomUUID()
-    try {
-      await options.hub.start(runId, input, { id: actor.id, name: actor.name }, options.createTask(runId, identity, { routes: routes.routes }), {
-        timeoutMs: options.runTimeoutMs,
-        idempotencyKey,
-      })
-    } catch (error) {
-      // 并发提交同一键时唯一索引会拒绝，回读已有 run 即可。
-      if (idempotencyKey !== undefined) {
-        const existing = await options.hub.store.findByIdempotencyKey(actor.id, idempotencyKey)
-        if (existing !== undefined) return reply.code(202).send({ runId: existing.id, replayed: true })
+    if (conversationId !== undefined) {
+      const conversation = await options.hub.store.getConversation(conversationId)
+      // 不存在与「不是本人的」一律 404：能探出「这个 id 存在，但归别人」本身就是信息泄露。
+      if (conversation === undefined || conversation.actorId !== actor.id) {
+        return reply.code(404).send({ error: 'conversation_not_found' })
       }
-      throw error
+
+      const busy = await conversationBusy(options.hub.store, conversationId)
+      if (busy !== undefined) return reply.code(409).send(busy)
+    }
+
+    const runId = randomUUID()
+    const submit = async (): Promise<void> => {
+      await options.hub.start(
+        runId,
+        input,
+        { id: actor.id, name: actor.name },
+        options.createTask(runId, identity, { routes: routes.routes, conversationId }),
+        {
+          timeoutMs: options.runTimeoutMs,
+          idempotencyKey,
+          conversationId,
+        }
+      )
+    }
+
+    // 「同会话最多一个非终态 run」的真正判据是库里的部分唯一索引 `idx_runs_conversation_active`：
+    // 上面那次预检只负责给出一份可读的 409 体，SELECT 与 INSERT 之间仍有窗口，两个并发请求
+    // 都会看到「空闲」——那时由 INSERT 撞索引拒绝，这里把它翻译成同一个 409。
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        await submit()
+        break
+      } catch (error) {
+        // 并发提交同一键时唯一索引会拒绝，回读已有 run 即可。
+        if (idempotencyKey !== undefined) {
+          const existing = await options.hub.store.findByIdempotencyKey(actor.id, idempotencyKey)
+          if (existing !== undefined) return reply.code(202).send({ runId: existing.id, replayed: true })
+        }
+        if (conversationId !== undefined) {
+          const busy = await conversationBusy(options.hub.store, conversationId)
+          if (busy !== undefined) return reply.code(409).send(busy)
+          // 撞上索引的那一轮恰在此刻收口（终态已写、索引项已删）时，重试一次就能放行。
+          // 只重试一次：再失败就是真故障，要原样抛出去，而不是在这里原地打转。
+          if (attempt < 2) continue
+        }
+        throw error
+      }
     }
 
     return reply.code(202).send({ runId })
@@ -172,4 +218,29 @@ export function registerRunRoutes(app: FastifyInstance, options: HttpOptions): v
       invocations: await options.hub.store.toolInvocations(runId),
     }
   })
+}
+
+/**
+ * 该会话是否还有未收口的一轮：有就给出 409 的 body，没有返回 `undefined`。
+ *
+ * 顺带把「它在等哪张确认卡」带上：客户端能据此把用户直接领到那张卡上，
+ * 而不是先看到一句「会话忙」，再自己去翻是哪个 run 在等。
+ */
+async function conversationBusy(store: RunStore, conversationId: string): Promise<Record<string, unknown> | undefined> {
+  const active = await store.findActiveRunByConversation(conversationId)
+  if (active === undefined) return undefined
+
+  const body: Record<string, unknown> = {
+    error: 'conversation_busy',
+    message: '该会话还有一轮没有结束：请等它结束、取消它，或先处理它在等的确认卡',
+    activeRunId: active.id,
+  }
+
+  const [card] = await store.listPendingConfirmations(active.id)
+  if (card !== undefined) {
+    body.confirmationId = card.id
+    body.tool = card.tool
+    if (card.summary !== undefined) body.summary = card.summary
+  }
+  return body
 }

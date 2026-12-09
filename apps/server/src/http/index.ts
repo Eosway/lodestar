@@ -3,6 +3,7 @@ import type { ServerResponse } from 'node:http'
 import Fastify, { type FastifyInstance } from 'fastify'
 
 import type { HttpOptions } from './contracts.js'
+import { registerConversationRoutes } from './routes-conversations.js'
 import { registerEventRoutes } from './routes-events.js'
 import { registerMetaRoutes } from './routes-meta.js'
 import { registerRunRoutes } from './routes-runs.js'
@@ -23,6 +24,7 @@ export function createHttpServer(options: HttpOptions): FastifyInstance {
 
   registerMetaRoutes(app, options)
   registerRunRoutes(app, options)
+  registerConversationRoutes(app, options)
   registerEventRoutes(app, options, { heartbeatMs, sseClients })
 
   return app
