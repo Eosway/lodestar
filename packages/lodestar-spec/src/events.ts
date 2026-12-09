@@ -172,12 +172,22 @@ export const RUN_END_STATUSES = ['completed', 'failed', 'cancelled', 'expired'] 
 
 export type RunEndStatus = (typeof RUN_END_STATUSES)[number]
 
+/**
+ * 终态理由词表：回答「**谁**结束了这一轮」，**不描述工具结果**——工具失败由 `error` 事件与
+ * `tool.end.code` 承载，不要在这里另造一个「工具失败」的取值。
+ *
+ * 封闭集合：内部 abort 串（`timeout` 等）不是理由，run 墙钟到期仍落 `failed` + `TIMEOUT`。
+ */
+export const RUN_END_REASONS = ['user_rejected', 'user_cancelled', 'confirmation_expired'] as const
+
+export type RunEndReason = (typeof RUN_END_REASONS)[number]
+
 export interface RunStartPayload {
   /**
-   * 现在恒等于 `runId`（`apps/server/src/agent-runner.ts:228` 就是这么发的）——一问一 run，没有会话实体。
+   * 真实会话 id；缺省回落 `runId` 以兼容单轮（`apps/server/src/agent-runner.ts:111`）。
    *
-   * 多轮对话落地时这个字段必须重新定义（会话 id ≠ run id），届时 `run.start` 的消费方要一起改；
-   * 不要提前按「它已经是会话 id」来写代码。
+   * 同一会话的几轮共享它，客户端据此把几轮串起来；没有会话实体的单轮它与 `runId` 相等，
+   * 因此消费方不得假定两者必然不同。
    */
   conversationId: string
   actor?: { id: string; name?: string }
@@ -185,6 +195,12 @@ export interface RunStartPayload {
 
 export interface RunEndPayload {
   status: RunEndStatus
+  /**
+   * 只有 `cancelled` 会带它；`completed` / `failed` / `expired` 不带。
+   *
+   * 拒绝 / 停止 / 确认卡到期三个动作终态同为 `cancelled`，只有这个字段能把它们分开。
+   */
+  reason?: RunEndReason
   answer?: string
 }
 
