@@ -67,6 +67,12 @@ export interface RunState {
    * 才放行（`releaseTerminalEvent`）：它是「可以读了」的信号，不是「即将结束」的预告。
    */
   terminalEvent?: SseEnvelope
+  /**
+   * 这一轮的消息是否已经写进会话历史。**同一轮只写一次**：`#finish` 写成功后置位，
+   * `#recoverTerminalWrite` 的兜底写因此不会为同一轮再写一遍（否则历史里会出现
+   * 「真答复」与「执行出错（INTERNAL）」两份互相矛盾的记录，下一轮被读成两轮）。
+   */
+  conversationRecorded?: boolean
   /** 收口只执行一次。 */
   finalizing?: Promise<void>
   /** 本次收口要写的目标终态，供写入失败时定位与兜底。 */

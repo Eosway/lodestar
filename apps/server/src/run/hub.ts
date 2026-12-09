@@ -428,6 +428,10 @@ export class RunHub {
    * 让一次消息写入失败把已完成的 run 判成 Failed，等于用派生数据回写权威。
    */
   async #recordConversation(state: RunState, status: TaskStatus, errorCode?: ErrorCode): Promise<void> {
+    // 同一轮只写一次：先写者赢，内容以先写的为准。`#finish` 写完后 `finalize` 才可能抛错，
+    // 兜底路径再写一遍会留下两条互相矛盾的助手消息（真答复 + 执行出错），下一轮读成两轮。
+    if (state.conversationRecorded === true) return
+
     const conversationId = state.conversationId
     if (conversationId === undefined) return
 
@@ -443,6 +447,7 @@ export class RunHub {
         { role: 'user', content: state.input, runId: state.id, createdAt: at },
         { role: 'assistant', content: recorded, runId: state.id, createdAt: at },
       ])
+      state.conversationRecorded = true
     } catch (error) {
       this.#logger?.warn({ err: error, runId: state.id, conversationId, failure: 'messageWrite' }, '会话消息写入失败：run 终态已写，历史少这一轮')
     }

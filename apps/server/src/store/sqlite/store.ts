@@ -63,6 +63,10 @@ export interface SqliteRunStoreOptions {
    *
    * 开库本身就会跑迁移，`--dry-run` 也一样——不接这个出口，清理脚本会一边丢掉老列里的值、
    * 一边告诉运维「未做任何修改」。
+   *
+   * **sink 抛错会中止迁移（fail closed，那条 `DROP` 不执行）**：它跑在 `db.exec` 之前，
+   * 异常沿构造函数抛出、库与锁一并回滚。别在这里做「尽力而为」的事——它是这条迁移路径上的
+   * 一部分，不是旁路通知。
    */
   readonly onDestructiveMigration?: DestructiveMigrationSink
 }

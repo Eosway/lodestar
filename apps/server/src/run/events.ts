@@ -86,13 +86,25 @@ export function readHistory(runs: ReadonlyMap<string, RunState>, runId: string, 
   return limit === undefined ? items : items.slice(0, Math.max(0, limit))
 }
 
+/**
+ * 这一帧是否正是被压住、还没放行的 `run.end`。
+ *
+ * 首帧回放必须和 `attach` 的补发走同一个判据：`run.end` 压着的意义就是「看到它 ⇒ 这一轮已可读」，
+ * 提前从 `replay` 里漏出去，`Last-Event-ID` 重连的客户端就会先看到终点、再读到一个空历史。
+ */
+function isDeferredTerminal(state: RunState, event: SseEnvelope): boolean {
+  return state.terminalEvent !== undefined && event.seq === state.terminalEvent.seq
+}
+
 /** 订阅一个 run：内存里在飞的先回放再挂监听，已结束或不在本进程的直接读库回放。 */
 export async function subscribe(ctx: RunHubContext, runId: string, viewerId: string, afterSeq = 0): Promise<RunSubscription | undefined> {
   const run = await ctx.store.get(runId)
   if (!run || run.ownerId !== viewerId) return undefined
 
   const state = ctx.runs.get(runId)
-  const replay = state ? state.events.filter((event) => event.seq > afterSeq) : (await ctx.store.events(runId, afterSeq)).map(toEnvelope)
+  const replay = state
+    ? state.events.filter((event) => event.seq > afterSeq).filter((event) => !isDeferredTerminal(state, event))
+    : (await ctx.store.events(runId, afterSeq)).map(toEnvelope)
 
   if (!state || state.done || isTerminal(run.status)) {
     return { replay, done: true, attach: () => {}, unsubscribe: () => {} }
@@ -117,7 +129,7 @@ export async function subscribe(ctx: RunHubContext, runId: string, viewerId: str
       for (const event of state.events) {
         // 被压住的 `run.end` 不随回放出门：它还没真正广播过，放出去会在 `releaseTerminalEvent`
         // 广播时重复一次；等那一帧来了照样收得到。
-        if (state.terminalEvent !== undefined && event.seq === state.terminalEvent.seq) continue
+        if (isDeferredTerminal(state, event)) continue
         if (event.seq > lastSeq) onEvent(event)
       }
       if (state.done) onEnd()
