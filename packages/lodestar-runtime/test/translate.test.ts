@@ -52,7 +52,7 @@ describe('EventTranslator', () => {
 
   it('seq increases monotonically and stays continuous across calls', () => {
     const translator = new EventTranslator({ runId: 'run-1', now: fixedNow })
-    translator.emit('run.start', {})
+    translator.emit('run.start', { conversationId: 'c1' })
     translator.translate(textDelta)
     translator.translate(toolStart)
 

@@ -184,13 +184,21 @@ export type RunEndReason = (typeof RUN_END_REASONS)[number]
 
 export interface RunStartPayload {
   /**
-   * 真实会话 id；缺省回落 `runId` 以兼容单轮（`apps/server/src/agent-runner.ts:111`）。
+   * 真实会话 id；缺省回落 `runId` 以兼容单轮（`apps/server/src/agent-runner.ts:158`）。
    *
    * 同一会话的几轮共享它，客户端据此把几轮串起来；没有会话实体的单轮它与 `runId` 相等，
    * 因此消费方不得假定两者必然不同。
    */
   conversationId: string
   actor?: { id: string; name?: string }
+  /**
+   * 本轮注入了多少历史轮次；未注入时**不出现该键**（不是 `0`，也不是 `{}`）。
+   *
+   * `dropped` 只数「被轮数/条数上限挡在历史外的轮数」；注入文本里另有
+   * `（更早的 N 轮已省略）`，那是 runtime 按字节裁断丢的轮，**两个数不是一回事**，
+   * 消费方不得相加或互相替代。
+   */
+  history?: { turns: number; dropped: number }
 }
 
 export interface RunEndPayload {

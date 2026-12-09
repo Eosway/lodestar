@@ -1,5 +1,13 @@
 import type { AgentEvent } from '@earendil-works/pi-agent-core'
-import { ERROR_CODES, SSE_PROTOCOL_VERSION, type ErrorCode, type SseEnvelope, type SseEventType, type ToolChartPayload } from '@eosway/lodestar-spec'
+import {
+  ERROR_CODES,
+  SSE_PROTOCOL_VERSION,
+  type ErrorCode,
+  type SseEnvelope,
+  type SseEventType,
+  type SsePayloadMap,
+  type ToolChartPayload,
+} from '@eosway/lodestar-spec'
 
 import { hashInput } from '../audit.js'
 import type { ToolRegistry } from '../registry.js'
@@ -143,10 +151,15 @@ export class EventTranslator {
     this.#now = options.now ?? (() => new Date())
   }
 
-  /** 主动发一条事件，用于 run 生命周期。 */
-  emit(type: SseEventType, payload: unknown): SseEnvelope {
+  /**
+   * 主动发一条事件，用于 run 生命周期。
+   *
+   * 载荷类型由事件名绑定（`SsePayloadMap`）：`emit('run.start', …)` 少一个必填字段、
+   * 或把 `tool.end.ok` 写成字符串，都在编译期就红——spec 里的载荷接口不是文档。
+   */
+  emit<K extends SseEventType>(type: K, payload: SsePayloadMap[K]): SseEnvelope<SsePayloadMap[K]> {
     this.#seq += 1
-    const envelope: SseEnvelope = {
+    const envelope: SseEnvelope<SsePayloadMap[K]> = {
       v: SSE_PROTOCOL_VERSION,
       seq: this.#seq,
       runId: this.#runId,

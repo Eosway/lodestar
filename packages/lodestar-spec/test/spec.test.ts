@@ -37,6 +37,29 @@ describe('run end reasons', () => {
   })
 })
 
+describe('run start payload', () => {
+  it('history is optional: a bare run.start still satisfies the payload', () => {
+    const bare: spec.RunStartPayload = { conversationId: 'c-1' }
+    // 没注入历史时连键都不能有（不是 `0`、不是 `{}`）：把 `history` 改必填，这一行就编译失败。
+    expect(bare.history).toBeUndefined()
+  })
+
+  it('history carries turns and dropped when a conversation was injected', () => {
+    const injected: spec.RunStartPayload = { conversationId: 'c-1', history: { turns: 3, dropped: 1 } }
+    expect(injected.history).toEqual({ turns: 3, dropped: 1 })
+  })
+
+  it('history.turns and history.dropped are numbers, not strings', () => {
+    // @ts-expect-error `turns` 是数字（服务端写 `history.turns.length`）
+    const wrongTurns: spec.RunStartPayload = { conversationId: 'c-1', history: { turns: '3', dropped: 0 } }
+    // @ts-expect-error `dropped` 是数字（服务端写 `history.dropped`）；把它改成 string 这里就红
+    const wrongDropped: spec.RunStartPayload = { conversationId: 'c-1', history: { turns: 1, dropped: '1' } }
+
+    expect(wrongTurns.history).toBeDefined()
+    expect(wrongDropped.history).toBeDefined()
+  })
+})
+
 describe('confirmation decision vocabulary', () => {
   it('the writable vocabulary is exactly the three values the server writes, in semantic order', () => {
     expect(spec.CONFIRMATION_DECISIONS).toHaveLength(3)
