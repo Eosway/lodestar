@@ -12,6 +12,8 @@ Vue 3 headless 绑定：只提供 `useLodestarTaskRun` 组合函数与类型面�
 
 下行结论面不变：`confirmationResult.decision` 仍是 `ConfirmationOutcome`（0.2.x 落库的 `comment` / `cancel` 旧行照样能显示，不会变成「未知结论」）；同一个集合现在另有名字 `ConfirmationRecordKind`，两者取值一致——**下行收窄会在这里先坏**：旧行读不出来，界面只能显示「未知结论」。
 
+另有一处**纯增量**：0.3.0 让组合函数支持多轮（`conversationId` / `restoreConversation`），不改旧调用点的任何行为，见下文「多轮：一个会话里连续问」。
+
 ## 0.2.0 迁移（从 0.1.0）
 
 四处破坏性改动，都在公共面上，改名或删除后旧调用会立刻报错——除第三项，它是**静默**的：
@@ -67,6 +69,28 @@ const { status, messages, tools, start } = useLodestarTaskRun(client, {
 想省事的起点是仓库里的 `examples/composer.ts`、`examples/message-list.ts`、`examples/tool-card.ts`：三个 `defineComponent` 渲染组件，样式类名留着、不注入 CSS，复制到自己工程里改。
 
 `<script setup>` 中从 composable 解构出的 ref 会在模板里自动解包。
+
+## 多轮：一个会话里连续问
+
+`start()` 的第二参带 `conversationId` 就续在同一个会话里，不带就是独立提交（与单轮完全一样）：
+
+```ts
+const { conversationId, messages, start, restoreConversation } = useLodestarTaskRun(client)
+
+await start('先看看 P-9 的报警', { conversationId: 'c1' })
+await start('把 3 号阀门关掉', { conversationId: 'c1' }) // 第二轮：第一轮的问答还在 messages 里
+```
+
+**会话 id 的真源是服务端**：`run.start` 事件的 `conversationId` 落在 `run.conversationId` 上。没有会话实体的单轮它回落 `runId`——所以别假定两者必然不同，更别拿 `runId` 自己造会话 id。第一轮不必先建会话：不传 `conversationId` 提交一次，读事件里给出的那个 id 即可。
+
+**复位分两级，不要混用**：
+
+- `start()` 每轮复位的是「这一轮」的东西（`status`、终态、待确认、工具卡、`error`…），**不清 `messages`**——会话里的问答要跨轮累积；
+- `restoreConversation(id)` 是会话复位 + 重建：先作废在飞的一轮（旧流的事件写不进来），再把这个会话最近 200 条消息按 `seq` 铺进 `messages`，`conversationId` 换成它，`status` 回 `idle`、`runId` 清空（恢复的是历史，不是一条正在跟踪的 run）。失败（404 / 网络）写进 `error`、不抛给调用方；更早的历史自己翻页，本包不做无限滚动。
+
+**409 `conversation_busy`**：同一会话同一时刻只允许一轮在跑（服务端靠部分唯一索引兜底）。本包**不重试**，把 `conversation_busy` 写进 `error`、`status` 回 `idle`——这一轮根本没开始，界面上不该出现一条「执行失败」的结论；要处理的是那一轮（`details.activeRunId`，等确认卡时还带 `confirmationId`），或者等它结束。
+
+气泡 id 由库生成，**跨轮不会重复**（同一轮内稳定），面板可以直接拿 `LodestarMessage.id` 当 `v-for` 的 `:key`。
 
 ## 终态校正：事件是视图，库是权威
 
@@ -139,7 +163,7 @@ await run.stop() // 结束整个任务：停订阅并 cancelRun（确认接口�
 
 ## 范围
 
-- `useLodestarTaskRun`：创建 run、订阅 SSE、合并消息与工具状态。**它创建并跟踪一条 run；`LodestarRunStatus` 是那条 run 的相位**——名字里的 `TaskRun` 指「一次任务执行」，不是任务级 API（没有列表、没有跨 run 历史）
+- `useLodestarTaskRun`：创建 run、订阅 SSE、合并消息与工具状态。**它跟踪一条 run；`LodestarRunStatus` 是那条 run 的相位**——名字里的 `TaskRun` 指「一次任务执行」，不是任务级 API（没有任务列表、没有审批工作台）。多轮只做到「续在同一个会话里」与「读回这个会话最近 200 条消息」，不做历史分页、不做会话管理界面
 - 类型面：`LodestarRunStatus`、`LodestarTerminal*`、`LodestarMessage`、`LodestarToolState`、`UseLodestarTaskRunOptions` 等，以及经 `@eosway/lodestar-client/contract` 转出的 client 契约
 
 不提供：

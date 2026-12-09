@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest'
 import { createRunState, type RunState } from '../src/run/state.js'
 
 /** 表里不列方法：函数的「复位」没有可断言的取值。 */
-type Field = Exclude<keyof RunState, 'stopConfirmationTimer' | 'clearPendingConfirmation' | 'resetState'>
+type Field = Exclude<keyof RunState, 'stopConfirmationTimer' | 'clearPendingConfirmation' | 'resetState' | 'resetConversation'>
 
 interface Spec {
   /** 初始值（新建实例的取值）。 */
@@ -61,7 +61,18 @@ const TABLE: Record<Field, Spec> = {
       state.messages.value.push({ id: 'user-1', role: 'user', text: '查报警' })
     },
     read: (state) => state.messages.value,
-    afterReset: [],
+    // **保留**：消息属于会话，不属于这一轮。每轮 `start()` 都清屏，多轮就退化成单轮——
+    // 这是 `KEPT` 里唯一「不清就会让功能倒退」的一项，所以它必须在这里被显式声明成保留。
+    afterReset: KEPT,
+  },
+  conversationId: {
+    initial: undefined,
+    set: (state) => {
+      state.conversationId.value = 'c-1'
+    },
+    read: (state) => state.conversationId.value,
+    // 保留：同一会话的后续几轮共用它；要换会话走 `resetConversation()`，那是另一级复位。
+    afterReset: KEPT,
   },
   tools: {
     initial: [],
@@ -241,6 +252,26 @@ describe('createRunState', () => {
 
     expect(state.generation).toBe(3)
     expect(state.latestStart).toBe(2)
+  })
+
+  it('resetConversation() clears the conversation-owned fields and delegates the round ones', () => {
+    const state = createRunState()
+    TABLE.messages.set(state)
+    TABLE.conversationId.set(state)
+    TABLE.tools.set(state)
+    TABLE.status.set(state)
+    TABLE.error.set(state)
+    TABLE.replayableSubmission.set(state)
+
+    state.resetConversation()
+
+    expect(state.messages.value).toEqual([])
+    expect(state.conversationId.value).toBeUndefined()
+    // 工具卡属于某一轮的执行，切会话时一并收掉——由 `resetState()` 负责，本函数不抄第二份。
+    expect(state.tools.value).toEqual([])
+    expect(state.status.value).toBe('idle')
+    expect(state.error.value).toBeUndefined()
+    expect(state.replayableSubmission).toBeUndefined()
   })
 
   it('clearPendingConfirmation() drops the card and its countdown together', () => {

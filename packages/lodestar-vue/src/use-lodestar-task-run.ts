@@ -4,6 +4,7 @@ import {
   type ConfirmationExpiredPayload,
   type MessageDeltaPayload,
   type RunEndPayload,
+  type RunStartPayload,
   type SseEnvelope,
   type ToolEndPayload,
   type ToolStartPayload,
@@ -33,6 +34,14 @@ const CREATE_RUN_RETRY_FLOOR_MS = 500
 const ABORT_RECOVERY_BUDGET_MS = 5_000
 
 /**
+ * 一次恢复最多取多少条历史。
+ *
+ * 服务端 `/messages` 的 `limit` 上限就是 200（`apps/server/src/http/routes-conversations.ts`），
+ * 多要没用；更早的历史靠调用方翻页，本包不做无限滚动。
+ */
+const CONVERSATION_HISTORY_LIMIT = 200
+
+/**
  * 一次提交一个键，本轮的至多一次重试复用同一个。
  *
  * 跨轮复用另有规则（见 `replayableSubmission`）：只有「上一轮没拿到响应」且「文本完全相同」才复用。
@@ -57,7 +66,7 @@ function withoutResponse(caught: unknown): boolean {
 
 export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarTaskRunOptions = {}) {
   const run = createRunState()
-  const { status, terminal, runId, messages, tools, error, pendingConfirmation, confirmationResult, confirmationRemainingMs } = run
+  const { status, terminal, runId, conversationId, messages, tools, error, pendingConfirmation, confirmationResult, confirmationRemainingMs } = run
 
   // 依赖是单向的：终态组只碰 `run`，确认组额外要一条校正入口。故先建被依赖方、后建依赖方，
   // 不需要用空实现占位——占位会让「忘了赋值」变成「调用成功但什么也没做」。
@@ -114,6 +123,7 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
    * | case | 依赖的前置 | 约束 | 性质 |
    * | --- | --- | --- | --- |
    * | 全部 | `myGeneration === run.generation` 且 `event.runId === expectedRunId` | 守卫必须最先：代已作废或 run 不匹配的事件一个字段都不许写 | 守着（迟到读/迟到提交各有用例） |
+   * | `run.start` | 无 | 只写 `conversationId`，值取服务端载荷；客户端不拿 `runId` 自己造 | 守着（无 `conversationId` 入参时仍从事件拿到会话 id） |
    * | `message.delta` | 无 | 末条是 `streaming` 的 assistant 就续写，否则新开一条 `streaming` 气泡 | 守着 |
    * | `message.end` | 无 | 末条是 assistant → 覆盖文本并关掉 `streaming`；**末条不是 assistant 且文本非空 → 新开一条（不置 `streaming`）**；末条不是 assistant 且文本为空 → 什么都不做 | 现状（「新开一条」这半句没有专测） |
    * | `tool.start` | 无 | 先 `clearPendingConfirmation()`：工具已经开始跑，那张确认卡不可能再是当前焦点；再入栈 `running`，`toolCallId` 缺失时退化成 `tool-${seq}` | 现状（清卡这一步无专测） |
@@ -139,14 +149,26 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
   function handleEvent(event: SseEnvelope, myGeneration: number, expectedRunId: string): void {
     if (myGeneration !== run.generation || event.runId !== expectedRunId) return
 
+    // 气泡 id 带上代际：消息现在**跨轮累积**（多轮），两轮里同一个 `seq` 会被拼成同一个 id，
+    // 面板的 `v-for :key` 就会把两条气泡当成一条。代际每轮必变（`start()` 里的 `abortActive()`），
+    // 拼上它即唯一，且同一轮内仍然稳定。
+    const assistantId = `assistant-${myGeneration}-${event.seq}`
+
     switch (event.type) {
+      case 'run.start': {
+        // 会话 id 的真源是服务端：无会话时它回落 `runId`（`RunStartPayload.conversationId` 的注释），
+        // 客户端不自己拿 `runId` 造——两处各算一次，界面显示的会话与库里那一轮就可能不是同一个。
+        // 代与 runId 守卫已在本函数开头判过（见上方顺序契约表），这里不重复。
+        conversationId.value = (event.payload as RunStartPayload).conversationId
+        return
+      }
       case 'message.delta': {
         const { text } = event.payload as MessageDeltaPayload
         if (typeof text !== 'string' || text.length === 0) return
 
         const last = messages.value[messages.value.length - 1]
         if (last?.role === 'assistant' && last.streaming) last.text += text
-        else messages.value.push({ id: `assistant-${event.seq}`, role: 'assistant', text, streaming: true })
+        else messages.value.push({ id: assistantId, role: 'assistant', text, streaming: true })
         return
       }
       case 'message.end': {
@@ -156,7 +178,7 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
           if (typeof payload.text === 'string' && payload.text.length > 0) last.text = payload.text
           last.streaming = false
         } else if (typeof payload.text === 'string' && payload.text.length > 0) {
-          messages.value.push({ id: `assistant-${event.seq}`, role: 'assistant', text: payload.text })
+          messages.value.push({ id: assistantId, role: 'assistant', text: payload.text })
         }
         return
       }
@@ -241,7 +263,7 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
         const payload = event.payload as RunEndPayload
         run.sawRunEnd = true
         if (payload.answer && !messages.value.some((message) => message.role === 'assistant' && message.text.length > 0)) {
-          messages.value.push({ id: `assistant-${event.seq}`, role: 'assistant', text: payload.answer })
+          messages.value.push({ id: assistantId, role: 'assistant', text: payload.answer })
         }
         run.eventTerminal = payload.status
         // 展示不等校正：先给事件视图，权威性由随后的读取补齐。
@@ -271,7 +293,9 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
     const myStart = run.latestStart
     run.resetState()
     status.value = 'creating'
-    messages.value.push({ id: `user-${Date.now()}`, role: 'user', text })
+    // 用户气泡的 id 用轮次序号而不是时间戳：多轮累积之后两轮的 id 必须不同，
+    // 而 `latestStart` 就是「这是第几轮」，比同毫秒内的 `Date.now()` 更强。
+    messages.value.push({ id: `user-${run.latestStart}`, role: 'user', text })
     run.controller = new AbortController()
     const signal = run.controller.signal
 
@@ -282,6 +306,8 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
     // 清单是这一次提交的正文数据：调用时给什么就发什么，第一发与重试共用同一份。
     const routes = startOptions?.routes
     const routeOption = routes === undefined ? {} : { routes }
+    // 会话 id 与清单同层：这一次提交的正文，首发与重试共用同一份；不传就不带这个键。
+    const conversationOption = startOptions?.conversationId === undefined ? {} : { conversationId: startOptions.conversationId }
     /**
      * 本代是否已经拿到自己的 runId。
      *
@@ -293,14 +319,14 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
     try {
       let created: Awaited<ReturnType<LodestarClient['createRun']>>
       try {
-        created = await client.createRun(text, { idempotencyKey, timeoutMs: remainingBudget(), signal, ...routeOption })
+        created = await client.createRun(text, { idempotencyKey, timeoutMs: remainingBudget(), signal, ...routeOption, ...conversationOption })
       } catch (caught) {
         // 只在「没有任何 HTTP 响应」且这一轮还活着、预算还有剩时重试一次，键不变。
         // 一轮作废的唯一入口是 `abortActive()`，它必定 abort 这个 signal（generation 同步前进），
         // 所以这里只判 signal：判据只留一个，删掉它就必须有用例变红。
         const remaining = remainingBudget()
         if (!withoutResponse(caught) || signal.aborted || remaining < CREATE_RUN_RETRY_FLOOR_MS) throw caught
-        created = await client.createRun(text, { idempotencyKey, timeoutMs: remaining, signal, ...routeOption })
+        created = await client.createRun(text, { idempotencyKey, timeoutMs: remaining, signal, ...routeOption, ...conversationOption })
       }
       if (myGeneration !== run.generation) {
         // 中止之后响应才到：run 已经在服务端落地，而这一轮没人再跟踪它。
@@ -345,6 +371,17 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
       }
       if (caught instanceof LodestarError && caught.code === 'ABORTED') {
         finalize('stopped')
+        return
+      }
+      // 会话忙：这一轮**根本没开始**（没有 runId、没有事件、服务端什么都没执行）。
+      // 它不是「执行失败」——落 `failed` 会让界面显示一条不存在的失败结论，而用户该做的是去处理
+      // 那一轮（body 里的 `activeRunId`，等确认卡时还有 `confirmationId`），或者等它结束。
+      // 故回到 `idle`（界面仍可直接再发），只把原因留在 `error` 上；也**不重试**——
+      // 服务端靠部分唯一索引兜底，同一会话同一时刻只允许一轮，重试只会再撞同一个 409。
+      if (caught instanceof LodestarError && caught.code === 'conversation_busy') {
+        error.value = uiError(caught)
+        status.value = 'idle'
+        run.controller = undefined
         return
       }
       // 订阅期出错：本代已经落地（有自己的 runId），断的是「读」这一侧，结论仍然只能问库。
@@ -402,6 +439,35 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
     status.value = 'idle'
   }
 
+  /** 切到一个已有会话并重建它的消息：见 `UseLodestarTaskRun.restoreConversation` 的语义说明。 */
+  async function restoreConversation(id: string): Promise<void> {
+    // 先作废在飞的一轮：generation 前进之后，旧流的事件与迟到的响应都写不进来。
+    const myGeneration = abortActive()
+    run.resetConversation()
+    try {
+      const { items } = await client.listConversationMessages(id, { limit: CONVERSATION_HISTORY_LIMIT })
+      // 迟到的响应不许写进别的会话：await 期间用户可能已经切走，或者已经又发了一句。
+      if (myGeneration !== run.generation) return
+      messages.value = items.map((message) => ({
+        // 历史消息没有本地事件流给的序号，用「产出它的 run + 会话内 seq」拼一个稳定 id：
+        // 同一条消息在两次恢复里必须是同一个 id，否则列表 diff 会把整页当成新增。
+        id: `${message.runId ?? 'history'}:${message.seq}`,
+        role: message.role,
+        text: message.content,
+      }))
+      // 恢复的是一段历史，不是一条正在跟踪的 run。三样都显式落一遍：它们是这条路径的语义，
+      // 而不是「resetConversation 恰好做到了」的副作用——删掉就得靠读者去读复位实现。
+      conversationId.value = id
+      runId.value = undefined
+      status.value = 'idle'
+    } catch (caught) {
+      // 切会话失败是「面板上的一次点击」，不是一次可能失败的提交：不抛给调用方，也不改跟踪态。
+      if (myGeneration !== run.generation) return
+      error.value = uiError(caught)
+      status.value = 'idle'
+    }
+  }
+
   onScopeDispose(() => {
     abortActive()
     run.stopConfirmationTimer()
@@ -411,6 +477,7 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
     status,
     terminal,
     runId,
+    conversationId,
     messages,
     tools,
     error,
@@ -420,6 +487,7 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
     start,
     stop,
     reset,
+    restoreConversation,
     reconcile,
     decide,
   }

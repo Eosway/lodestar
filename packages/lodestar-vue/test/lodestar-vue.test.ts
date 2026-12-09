@@ -2196,3 +2196,228 @@ describe('declared pages ride along with the submission', () => {
     scope.stop()
   })
 })
+
+/**
+ * 历史消息的替身：只填映射用得到的列（`ConversationMessage` 的其余列与本次映射无关）。
+ */
+type HistoryItem = { seq: number; role: 'user' | 'assistant'; content: string; runId?: string }
+
+describe('multi-turn: the conversation id, accumulation across rounds, and restoring a history', () => {
+  /**
+   * 多轮的替身 client。
+   *
+   * 不复用 `makeClient`：那里 `createRun` 是零参 `vi.fn`，取不出第二参的键（判据 2 关心的正是
+   * 「`conversationId` 这个键在不在」），且没有 `listConversationMessages`（恢复历史要用）。
+   */
+  function conversationClient(
+    config: {
+      events?: SseEnvelope[]
+      /** 发完事件后挂着不结束：避免走「run.end 前断流」的兜底。 */
+      hold?: boolean
+      createRun?: () => Promise<{ runId: string }>
+      listMessages?: (conversationId: string, query: { limit?: number }) => Promise<{ items: HistoryItem[] }>
+    } = {}
+  ) {
+    let sink: ((event: SseEnvelope) => void) | undefined
+    const createRun = vi.fn(async (_text: string, _options?: Record<string, unknown>) => ({ runId: 'run-1' }))
+    if (config.createRun !== undefined) createRun.mockImplementation(config.createRun)
+    const spied = {
+      createRun,
+      getRun: vi.fn(async () => runDetail('Completed')),
+      subscribeEvents: vi.fn(async (_runId: string, subscribe: { onEvent: (event: SseEnvelope) => void }) => {
+        sink = subscribe.onEvent
+        for (const event of config.events ?? []) subscribe.onEvent(event)
+        if (config.hold === true) await new Promise<void>(() => {})
+      }),
+      listConversationMessages: vi.fn(config.listMessages ?? (async () => ({ items: [] }))),
+      cancelRun: vi.fn(async () => ({ runId: 'run-1', status: 'cancelling' })),
+    }
+    /** 在流已经打开之后补发一条事件：判据 5 要往一条「已被作废」的流里塞帧。 */
+    function emit(event: SseEnvelope): void {
+      if (sink === undefined) throw new Error('事件流还没打开，不能补发事件')
+      sink(event)
+    }
+    return { client: spied as unknown as LodestarClient, spied, emit }
+  }
+
+  function mount(client: LodestarClient) {
+    const scope = effectScope()
+    return { run: scope.run(() => useLodestarTaskRun(client))!, scope }
+  }
+
+  it('takes the conversation id from run.start instead of inventing one', async () => {
+    const { client } = conversationClient({ events: [envelope(1, 'run.start', { conversationId: 'c1' })], hold: true })
+    const { run, scope } = mount(client)
+
+    void run.start('第一句')
+    await flushPromises()
+
+    expect(run.conversationId.value).toBe('c1')
+    // 服务端给的 id 与本次 runId 不同：证明界面拿到的不是客户端自己拿 runId 凑的。
+    expect(run.conversationId.value).not.toBe(run.runId.value)
+    scope.stop()
+  })
+
+  it('rides the conversation id on the submission body and leaves the key off when none is given', async () => {
+    const { client, spied } = conversationClient({ hold: true })
+    const { run, scope } = mount(client)
+
+    void run.start('第一句', { conversationId: 'c1' })
+    await flushPromises()
+    void run.start('第二句')
+    await flushPromises()
+
+    expect(spied.createRun.mock.calls[0]?.[1]).toMatchObject({ conversationId: 'c1' })
+    // 不传时这个键**不出现**（不是 `conversationId: undefined`）：两条请求在线上长得不一样。
+    expect('conversationId' in (spied.createRun.mock.calls[1]?.[1] ?? {})).toBe(false)
+    scope.stop()
+  })
+
+  it('keeps the first round on screen when the next round starts', async () => {
+    const rounds = [
+      [envelope(1, 'message.delta', { text: '第一轮回答' }), envelope(2, 'run.end', { status: 'completed' })],
+      [envelope(1, 'message.delta', { text: '第二轮回答' }), envelope(2, 'run.end', { status: 'completed' })],
+    ]
+    let round = 0
+    const client = {
+      createRun: vi.fn(async () => ({ runId: 'run-1' })),
+      getRun: vi.fn(async () => runDetail('Completed')),
+      subscribeEvents: vi.fn(async (_runId: string, subscribe: { onEvent: (event: SseEnvelope) => void }) => {
+        for (const event of rounds[round] ?? []) subscribe.onEvent(event)
+        round += 1
+      }),
+      cancelRun: vi.fn(async () => undefined),
+    } as unknown as LodestarClient
+    const { run, scope } = mount(client)
+
+    await run.start('第一句')
+    await flushPromises()
+    await run.start('第二句')
+    await flushPromises()
+
+    expect(run.messages.value.map((message) => [message.role, message.text])).toEqual([
+      ['user', '第一句'],
+      ['assistant', '第一轮回答'],
+      ['user', '第二句'],
+      ['assistant', '第二轮回答'],
+    ])
+    // 两轮的事件 `seq` 都从 1 起：气泡 id 必须仍然互不相同（面板 `v-for :key` 直接用它）。
+    expect(new Set(run.messages.value.map((message) => message.id)).size).toBe(run.messages.value.length)
+    scope.stop()
+  })
+
+  it('rebuilds a conversation from its messages, in seq order, and stops tracking any run', async () => {
+    const { client, spied } = conversationClient({
+      listMessages: async () => ({
+        items: [
+          { seq: 1, role: 'user', content: '上一轮的问题', runId: 'run-7' },
+          { seq: 2, role: 'assistant', content: '上一轮的回答', runId: 'run-7' },
+          { seq: 3, role: 'user', content: '没有 runId 的老消息' },
+        ],
+      }),
+    })
+    const { run, scope } = mount(client)
+
+    await run.restoreConversation('c2')
+    await flushPromises()
+
+    // 一次最多 200 条（服务端上限），且不传 `afterSeq`：要的是这个会话的第一页历史。
+    expect(spied.listConversationMessages.mock.calls[0]).toEqual(['c2', { limit: 200 }])
+    expect(run.messages.value).toEqual([
+      { id: 'run-7:1', role: 'user', text: '上一轮的问题' },
+      { id: 'run-7:2', role: 'assistant', text: '上一轮的回答' },
+      { id: 'history:3', role: 'user', text: '没有 runId 的老消息' },
+    ])
+    expect(run.conversationId.value).toBe('c2')
+    expect(run.status.value).toBe('idle')
+    // 恢复的是历史，不是一条正在跟踪的 run。
+    expect(run.runId.value).toBeUndefined()
+    scope.stop()
+  })
+
+  it('drops events from the round it just invalidated while the history is loading', async () => {
+    const history = deferred<{ items: HistoryItem[] }>()
+    const { client, emit } = conversationClient({ hold: true, listMessages: async () => history.promise })
+    const { run, scope } = mount(client)
+
+    void run.start('第一句')
+    await flushPromises()
+
+    const restoring = run.restoreConversation('c2')
+    await flushPromises()
+    // 旧流的一帧现在才到：这一代已经作废，不许写进正在恢复的会话。
+    emit(envelope(1, 'message.delta', { text: '旧一轮的回答' }))
+    await flushPromises()
+
+    history.resolve({ items: [{ seq: 1, role: 'user', content: '历史问题', runId: 'run-9' }] })
+    await restoring
+    await flushPromises()
+
+    expect(run.messages.value.map((message) => message.text)).toEqual(['历史问题'])
+    scope.stop()
+  })
+
+  it('lets the last restore win: a slow history must not overwrite the one chosen after it', async () => {
+    const slow = deferred<{ items: HistoryItem[] }>()
+    const { client } = conversationClient({
+      listMessages: (id) => (id === 'c2' ? slow.promise : Promise.resolve({ items: [{ seq: 1, role: 'user', content: 'c3 的历史', runId: 'run-3' }] })),
+    })
+    const { run, scope } = mount(client)
+
+    const first = run.restoreConversation('c2')
+    await flushPromises()
+    const second = run.restoreConversation('c3')
+    await second
+    await flushPromises()
+
+    // 慢的那个现在才回来：它的代际已作废，不许把用户刚切到的 c3 覆盖成 c2。
+    slow.resolve({ items: [{ seq: 1, role: 'user', content: 'c2 的历史', runId: 'run-2' }] })
+    await first
+    await flushPromises()
+
+    expect(run.messages.value.map((message) => message.text)).toEqual(['c3 的历史'])
+    expect(run.conversationId.value).toBe('c3')
+    scope.stop()
+  })
+
+  it('settles a busy conversation as an error on an idle screen, without retrying', async () => {
+    const { client, spied } = conversationClient({
+      createRun: async () => {
+        throw new LodestarError('conversation_busy', '该会话还有一轮没结束', {
+          status: 409,
+          details: { error: 'conversation_busy', activeRunId: 'run-9' },
+        })
+      },
+    })
+    const { run, scope } = mount(client)
+
+    await run.start('第一句', { conversationId: 'c1' })
+    await flushPromises()
+
+    expect(run.error.value?.code).toBe('conversation_busy')
+    // 这一轮**根本没开始**：落 `failed` 会显示一条不存在的失败结论，界面必须回到可直接再发的 `idle`。
+    expect(run.status.value).toBe('idle')
+    // 不自动重试：同一会话同一时刻只允许一轮，重试只会再撞同一个 409。
+    expect(spied.createRun).toHaveBeenCalledTimes(1)
+    scope.stop()
+  })
+
+  it('reports an unknown conversation through error instead of throwing at the caller', async () => {
+    const { client } = conversationClient({
+      listMessages: async () => {
+        throw new LodestarError('conversation_not_found', '会话不存在', {
+          status: 404,
+          details: { error: 'conversation_not_found' },
+        })
+      },
+    })
+    const { run, scope } = mount(client)
+
+    await expect(run.restoreConversation('c404')).resolves.toBeUndefined()
+
+    expect(run.error.value?.code).toBe('conversation_not_found')
+    expect(run.messages.value).toEqual([])
+    expect(run.status.value).toBe('idle')
+    scope.stop()
+  })
+})

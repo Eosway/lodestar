@@ -144,6 +144,14 @@ export interface UseLodestarTaskRunOptions {
 export interface StartRunOptions {
   /** 可跳转页面清单：服务端据此写进 system prompt，并在内核里当白名单拦。 */
   readonly routes?: readonly RouteHint[]
+  /**
+   * 这一轮接在哪个会话里：传了就在该会话里续一轮，不传就是独立提交（与单轮行为一致）。
+   *
+   * 它在 `start()` 的第二参而不是构造配置里：会话可切换，它描述的是**这一次提交的正文**，
+   * 与 `routes` 同层。会话忙（同一会话还有一轮没结束）时服务端回 409 `conversation_busy`，
+   * 本包不重试、不把它算成执行失败（见 `LodestarRunStatus` 的 `failed` 语义）。
+   */
+  readonly conversationId?: string
 }
 
 export type UseLodestarTaskRun = (
@@ -155,6 +163,13 @@ export type UseLodestarTaskRun = (
   /** 承载「终态是否已确认」；非终态（含 `verifying`）或未校正完成时为未权威分支。 */
   readonly terminal: ShallowRef<LodestarTerminal | undefined>
   readonly runId: Ref<string | undefined>
+  /**
+   * 当前会话 id：多轮靠它把几轮串起来，也是「下一轮续在哪」的唯一依据。
+   *
+   * 真源是服务端 `run.start` 事件（无会话时它回落 `runId`），本包不拿 `runId` 自己造；
+   * `restoreConversation()` 成功后才换成被恢复的那个会话。
+   */
+  readonly conversationId: Ref<string | undefined>
   readonly messages: Ref<LodestarMessage[]>
   readonly tools: Ref<LodestarToolState[]>
   readonly error: ShallowRef<LodestarUiError | undefined>
@@ -180,6 +195,17 @@ export type UseLodestarTaskRun = (
   readonly start: (input: string, options?: StartRunOptions) => Promise<void>
   readonly stop: () => void
   readonly reset: () => void
+  /**
+   * 切到一个已有会话并重建它的消息（一次最多 200 条，服务端上限）。
+   *
+   * 语义是「**切到并重建**」：先作废在飞的一轮（`generation` 前进，旧流与迟到的响应都写不进来），
+   * 再清会话状态，然后按 `seq` 顺序把历史消息铺进 `messages`。恢复完**不跟踪任何 run**：
+   * `runId` 为 `undefined`、`status` 为 `idle`——恢复的是历史，不是一条正在跑的 run。
+   *
+   * 失败（404 / 网络 / 畸形响应）不抛给调用方：写进 `error`，`messages` 留空，`status` 保持 `idle`。
+   * 更多历史靠调用方翻页，本包不做无限滚动。
+   */
+  readonly restoreConversation: (conversationId: string) => Promise<void>
   /** 主动再校正一次终态；校正失败过或 UI 提供「刷新状态」时用。 */
   readonly reconcile: () => Promise<LodestarTerminal | undefined>
   /**

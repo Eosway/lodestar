@@ -21,6 +21,13 @@ export interface RunState {
   status: Ref<LodestarRunStatus>
   terminal: ShallowRef<LodestarTerminal | undefined>
   runId: Ref<string | undefined>
+  /**
+   * 当前会话 id：多轮靠它把几轮串起来。
+   *
+   * 真源是服务端 `run.start` 事件（无会话时它回落 `runId`），客户端不自己拿 `runId` 造——
+   * 两处各算一次，就会出现「界面显示的会话」和「库里那一轮」不是同一个。
+   */
+  conversationId: Ref<string | undefined>
   messages: Ref<LodestarMessage[]>
   tools: Ref<LodestarToolState[]>
   error: ShallowRef<LodestarUiError | undefined>
@@ -49,7 +56,20 @@ export interface RunState {
    * `46a82d1` 那个缺陷——复位点了，倒计时没跟着清。
    */
   clearPendingConfirmation(): void
+  /**
+   * **每轮**复位：`start()` 用。
+   *
+   * 这一轮的字段（`status` / 终态 / 待确认 / 倒计时 / `controller` / `replayableSubmission` / `tools`）
+   * 归它；**`messages` 不归它**——会话里的问答要跨轮累积，每轮清屏等于把多轮退化成单轮。
+   */
   resetState(): void
+  /**
+   * **会话**复位：切到另一个会话时用。
+   *
+   * 会话自己的东西（`messages` / `conversationId`）归它；这一轮的字段借 `resetState()` 收干净，
+   * 不在这里抄第二份——两处各写一份的结果就是 `46a82d1` 那个缺陷（复位点了，倒计时没跟着清）。
+   */
+  resetConversation(): void
 }
 
 export function createRunState(): RunState {
@@ -57,6 +77,7 @@ export function createRunState(): RunState {
     status: ref<LodestarRunStatus>('idle'),
     terminal: shallowRef<LodestarTerminal>(),
     runId: ref<string>(),
+    conversationId: ref<string>(),
     messages: ref<LodestarMessage[]>([]),
     tools: ref<LodestarToolState[]>([]),
     error: shallowRef<LodestarUiError>(),
@@ -120,6 +141,7 @@ export function createRunState(): RunState {
     stopConfirmationTimer,
     clearPendingConfirmation,
     resetState,
+    resetConversation,
   }
 
   /**
@@ -139,7 +161,7 @@ export function createRunState(): RunState {
 
   function resetState(): void {
     state.runId.value = undefined
-    state.messages.value = []
+    // `messages` 不在这里清：它是**会话**的，不是这一轮的（见 `resetConversation`）。
     state.tools.value = []
     state.error.value = undefined
     state.terminal.value = undefined
@@ -157,6 +179,18 @@ export function createRunState(): RunState {
     state.reconcileInFlight = undefined
     state.sawRunEnd = false
     state.streamLost = false
+  }
+
+  /**
+   * 会话复位。先 `resetState()` 收掉「这一轮」的字段（含 `tools`——工具卡属于某一轮的执行），
+   * 再清本会话自己的两样：`messages` 与 `conversationId`。
+   *
+   * 顺序有意义：反过来先清会话字段、后复位这一轮，中间那一步若抛错就留下「消息没了、状态还在」的半截态。
+   */
+  function resetConversation(): void {
+    resetState()
+    state.messages.value = []
+    state.conversationId.value = undefined
   }
 
   return state
