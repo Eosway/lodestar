@@ -191,6 +191,95 @@ export interface ConfirmRunResponse {
   readonly expiresAt: string
 }
 
+/**
+ * 一轮会话的摘要（`/conversations` 系列端点里的 `conversation`）。
+ *
+ * **没有 `actorId`**：会话归属由身份头决定，服务端按 actor 过滤，端点本来就只回答「你自己的」。
+ * 把归属字段摆到公开面上，等于暗示它可以被读、被比对、被传回服务端——那条路不存在，
+ * 也不该看起来存在（能探出「这个 id 存在但归别人」本身就是信息泄露，服务端连 404 都用同一个码）。
+ *
+ * `title` / `archivedAt` 未设置时服务端**省略该键**（不是 `null`）：判归档写 `archivedAt !== undefined`。
+ */
+export interface ConversationSummary {
+  readonly id: string
+  readonly title?: string
+  readonly createdAt: string
+  readonly archivedAt?: string
+}
+
+/** `GET /conversations/:id` 的响应：摘要包在 `conversation` 里，与 `RunDetail` 同形。 */
+export interface ConversationDetail {
+  readonly conversation: ConversationSummary
+}
+
+/**
+ * `GET /conversations` 的筛选。
+ *
+ * 两个键缺省时**都不进 query 串**：`limit` 由服务端取 50（上限 200），`includeArchived` 缺省只看未归档。
+ * 显式传 `false` 会如实发 `includeArchived=false`——与 `RunListFilter` 同口径，不把 `false` 悄悄省略。
+ */
+export interface ConversationListFilter {
+  readonly limit?: number
+  readonly includeArchived?: boolean
+}
+
+export interface ConversationListResponse {
+  readonly items: readonly ConversationSummary[]
+}
+
+/**
+ * 会话里的一条消息。
+ *
+ * `seq` 是**会话内**序号（从 1 开始，连续分配），与 run 内的事件序号同构但不同域：续读下一页用它当
+ * `afterSeq`。`runId` 只是溯源指针（这条消息由哪一轮产出），不是归属——消息属于会话，
+ * 不随 run 归档消失。
+ */
+export interface ConversationMessage {
+  readonly seq: number
+  readonly role: 'user' | 'assistant'
+  readonly content: string
+  readonly runId?: string
+  readonly createdAt: string
+}
+
+/**
+ * `GET /conversations/:id/messages` 的续读参数。
+ *
+ * 两个键缺省时**都不进 query 串**；`afterSeq: 0` 与不传同义（0 就是服务端的缺省起点），所以同样不发。
+ */
+export interface ConversationMessagesQuery {
+  readonly afterSeq?: number
+  readonly limit?: number
+}
+
+/**
+ * `GET /conversations/:id/messages` 的响应。
+ *
+ * 只有 `items`，**没有 `nextAfter`**（与 `EventPage` 不同口径，服务端形状事实如此）。
+ * 继续翻页请把本页最后一条的 `seq` 当 `afterSeq` 再要一页，拿到空数组即到头——尾部多一次空请求，
+ * 但客户端不必替服务端猜「这一页是不是最后一页」。
+ */
+export interface ConversationMessagesResponse {
+  readonly items: readonly ConversationMessage[]
+}
+
+/**
+ * `POST /conversations` 的入参。
+ *
+ * 只有 `title`：归属取自身份头，body 里没有任何能伪造归属的键。不传标题由服务端铸一个带
+ * 本地时间的缺省名——不在 client 这里拼，否则同一个会话在两处会有两个名字。
+ */
+export interface CreateConversationOptions {
+  readonly title?: string
+}
+
+/** `POST /conversations` 的 201 响应。`conversationId` 与后来的 `run.conversationId` 同值。 */
+export interface CreateConversationResponse {
+  readonly conversationId: string
+  readonly title: string
+  readonly createdAt: string
+}
+
 export type HeaderProvider = () => HeadersInit | Promise<HeadersInit>
 
 /**
@@ -215,6 +304,14 @@ export interface RequestOptions {
 
 export interface CreateRunOptions extends RequestOptions {
   readonly idempotencyKey?: string
+  /**
+   * 续接哪个会话：传了就在这个会话里续一轮，不传就是独立提交（与今天的行为一致）。
+   *
+   * 缺省时**不随 body 发送**该键。服务端要求会话已存在且归本人（否则 404 `conversation_not_found`），
+   * 且同一会话同时只能有一轮未结束（否则 409 `conversation_busy`，body 带 `activeRunId`，
+   * 若那一轮正等确认卡还带 `confirmationId` / `tool` / `summary`）。
+   */
+  readonly conversationId?: string
   /**
    * 客户端声明的可跳转页面：服务端拿它拼 system prompt，并在执行时当白名单。
    * 不传就不随 body 发送——与今天的行为完全一致。

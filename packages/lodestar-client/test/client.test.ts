@@ -2,6 +2,17 @@ import type { SseEnvelope } from '@eosway/lodestar-spec'
 import { describe, expect, it, vi } from 'vitest'
 
 import { LodestarError, createLodestarClient, type ConfirmRunInput } from '../src/index.js'
+import type {
+  ConversationDetail,
+  ConversationListFilter,
+  ConversationListResponse,
+  ConversationMessage,
+  ConversationMessagesQuery,
+  ConversationMessagesResponse,
+  ConversationSummary,
+  CreateConversationOptions,
+  CreateConversationResponse,
+} from '../src/contract.js'
 
 function json(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
@@ -507,4 +518,165 @@ describe('archiving and route-level error codes', () => {
       await expect(client.listRuns()).rejects.toMatchObject({ code, status: 401 })
     }
   })
+})
+
+describe('conversation endpoints', () => {
+  it('sends exactly {"input":"x"} when neither routes nor conversationId are declared', async () => {
+    const bodies: unknown[] = []
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      bodies.push(init?.body)
+      return json({ runId: 'run-1' }, 202)
+    })
+    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock as unknown as typeof fetch })
+
+    await client.createRun('x')
+
+    // 逐字节钉住上行：`conversationId: options.conversationId ?? null` 这类「恒发」写法会把它变成
+    // `{"input":"x","conversationId":null}`——没指定会话却留了一个假字段，正是这里要挡住的那条。
+    expect(bodies[0]).toBe('{"input":"x"}')
+  })
+
+  it('carries conversationId only when declared, and coexists with routes', async () => {
+    const bodies: string[] = []
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      bodies.push(String(init?.body))
+      return json({ runId: 'run-1' }, 202)
+    })
+    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock as unknown as typeof fetch })
+
+    await client.createRun('x', { conversationId: 'c1' })
+    await client.createRun('x', { conversationId: 'c1', routes: [{ path: '/alarm/allAlarm', title: '报警查询' }] })
+
+    expect(JSON.parse(bodies[0])).toEqual({ input: 'x', conversationId: 'c1' })
+    expect(JSON.parse(bodies[1])).toEqual({ input: 'x', conversationId: 'c1', routes: [{ path: '/alarm/allAlarm', title: '报警查询' }] })
+  })
+
+  it('builds the four conversation requests with the documented methods and query strings', async () => {
+    const calls: { url: string; method: string; body: unknown }[] = []
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      calls.push({ url, method: init?.method ?? 'GET', body: init?.body })
+      if (init?.method === 'POST') return json({ conversationId: 'c/1', title: '新会话', createdAt: '2026-12-09T00:00:00.000Z' }, 201)
+      if (url.includes('/messages')) return json({ items: [] })
+      // 按「路径里出现过 conversation 段」匹配，不按转义后的字面量：这样去掉 `encodeURIComponent`
+      // 时不会先在解析处失败，红点会精确落在那条 URL 断言上。
+      if (!url.endsWith('/conversations') && url.includes('/conversations/'))
+        return json({ conversation: { id: 'c/1', createdAt: '2026-12-09T00:00:00.000Z' } })
+      return json({ items: [] })
+    })
+    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock as unknown as typeof fetch })
+
+    await expect(client.createConversation({ title: '排查报警' })).resolves.toEqual({
+      conversationId: 'c/1',
+      title: '新会话',
+      createdAt: '2026-12-09T00:00:00.000Z',
+    })
+    await client.createConversation()
+    await client.listConversations({ limit: 5, includeArchived: true })
+    await client.listConversations()
+    await expect(client.getConversation('c/1')).resolves.toEqual({ conversation: { id: 'c/1', createdAt: '2026-12-09T00:00:00.000Z' } })
+    // `afterSeq: 0` 就是服务端的缺省起点，与不传同义：这里三条都不该出现任何 query 键。
+    await client.listConversationMessages('c/1', { afterSeq: 0 })
+    await client.listConversationMessages('c/1', { afterSeq: 7, limit: 20 })
+    await client.listConversationMessages('c/1')
+
+    expect(calls.map((call) => `${call.method} ${call.url.replace('https://example.test', '')}`)).toEqual([
+      'POST /conversations',
+      'POST /conversations',
+      'GET /conversations?limit=5&includeArchived=true',
+      'GET /conversations',
+      'GET /conversations/c%2F1',
+      'GET /conversations/c%2F1/messages',
+      'GET /conversations/c%2F1/messages?afterSeq=7&limit=20',
+      'GET /conversations/c%2F1/messages',
+    ])
+    // body 恒有内容：声明了 application/json 却给空 body 会被服务端判成非法 JSON。
+    expect(calls[0].body).toBe('{"title":"排查报警"}')
+    expect(calls[1].body).toBe('{}')
+  })
+
+  it('the conversation route codes stay distinguishable instead of collapsing into the status fallback', async () => {
+    const cases = [
+      { status: 400, body: { error: 'invalid_limit', message: 'limit 必须是 1-200 的整数' }, code: 'invalid_limit' },
+      { status: 400, body: { error: 'invalid_include_archived' }, code: 'invalid_include_archived' },
+      { status: 400, body: { error: 'invalid_after_seq' }, code: 'invalid_after_seq' },
+      { status: 400, body: { error: 'invalid_conversation_id' }, code: 'invalid_conversation_id' },
+      { status: 404, body: { error: 'conversation_not_found' }, code: 'conversation_not_found' },
+      { status: 409, body: { error: 'conversation_busy' }, code: 'conversation_busy' },
+    ] as const
+
+    for (const item of cases) {
+      const client = createLodestarClient({
+        baseUrl: 'https://example.test',
+        fetch: vi.fn(async () => json(item.body, item.status)) as unknown as typeof fetch,
+      })
+      // 从 WIRE_ERROR_CODES 删掉任一会话码 → 落到 status 兜底（400→INVALID_ARGUMENT、404→NOT_FOUND、
+      // 409→CONFLICT），此处红。
+      await expect(client.listConversations()).rejects.toMatchObject({ code: item.code, status: item.status })
+    }
+  })
+
+  it('a 400 invalid_title parses into its own code', async () => {
+    const client = createLodestarClient({
+      baseUrl: 'https://example.test',
+      fetch: vi.fn(async () => json({ error: 'invalid_title', message: 'body.title 必须是 1-100 字符的非空字符串' }, 400)) as unknown as typeof fetch,
+    })
+
+    await expect(client.createConversation({ title: '   ' })).rejects.toMatchObject({ code: 'invalid_title', status: 400 })
+  })
+
+  it('a 409 conversation_busy is not retryable and keeps activeRunId / confirmationId in details', async () => {
+    const busy = {
+      error: 'conversation_busy',
+      message: '该会话还有一轮没有结束：请等它结束、取消它，或先处理它在等的确认卡',
+      activeRunId: 'run-9',
+      confirmationId: 'cf-9',
+      tool: 'device.add',
+      summary: '新增设备',
+    }
+    const client = createLodestarClient({
+      baseUrl: 'https://example.test',
+      fetch: vi.fn(async () => json(busy, 409)) as unknown as typeof fetch,
+    })
+
+    const caught: unknown = await client.createRun('再来一轮', { conversationId: 'c1' }).catch((error: unknown) => error)
+    expect(caught).toBeInstanceOf(LodestarError)
+    const error = caught as LodestarError
+    expect(error.code).toBe('conversation_busy')
+    // 409 不是「稍等再试就好」：同一会话同一时刻只允许一轮，重试只会再撞同一个 409。
+    expect(error.retryable).toBe(false)
+    // 详情原样留着：UI 要能把用户直接领到那张等着的确认卡上，而不是先看到「会话忙」再去翻。
+    expect(error.details).toMatchObject({ activeRunId: 'run-9', confirmationId: 'cf-9', tool: 'device.add', summary: '新增设备' })
+  })
+
+  it('a message page without items is an HTTP_ERROR instead of an empty list', async () => {
+    for (const response of [json({ messages: [] }), json({}), new Response('', { status: 200 })]) {
+      const client = createLodestarClient({
+        baseUrl: 'https://example.test',
+        fetch: vi.fn(async () => response.clone()) as unknown as typeof fetch,
+      })
+      // 把畸形体当空列表交出去，症状是「会话历史永远空白」，既没异常也没日志可查。
+      await expect(client.listConversationMessages('c1')).rejects.toMatchObject({ code: 'HTTP_ERROR' })
+    }
+  })
+})
+
+/** 上层封装包只依赖 `contract.ts`：九个会话类型必须都在那份名单里（漏一个 vue 就用不上）。 */
+type ContractConversationTypes = readonly [
+  ConversationSummary,
+  ConversationDetail,
+  ConversationListFilter,
+  ConversationListResponse,
+  ConversationMessage,
+  ConversationMessagesQuery,
+  ConversationMessagesResponse,
+  CreateConversationOptions,
+  CreateConversationResponse,
+]
+
+it('the contract entry re-exports all nine conversation types', () => {
+  // 类型层，判在 `pnpm typecheck`：从 `contract.ts` 的 `export type { … }` 名单里删掉任一名字，
+  // 上面那段 `import type … from '../src/contract.js'` 先红。
+  const surface: ContractConversationTypes | undefined = undefined
+  expect(surface).toBeUndefined()
 })

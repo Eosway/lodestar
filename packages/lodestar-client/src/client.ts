@@ -6,6 +6,13 @@ import type {
   CapabilitiesView,
   ConfirmRunInput,
   ConfirmRunResponse,
+  ConversationDetail,
+  ConversationListFilter,
+  ConversationListResponse,
+  ConversationMessagesQuery,
+  ConversationMessagesResponse,
+  CreateConversationOptions,
+  CreateConversationResponse,
   CreateRunOptions,
   CreateRunResponse,
   EventPage,
@@ -72,6 +79,19 @@ function initialSeq(value: string | number | undefined): number {
   return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : 0
 }
 
+/**
+ * 列表类响应的最小形状校验：`items` 必须是数组。
+ *
+ * `#request` 只保证「响应是 JSON」，不保证是这份契约的形状。把 `{}` 或错误体当空列表交出去，
+ * 症状是「列表永远空白」——既没有异常也没有日志，之后排查只能一处一处翻代码。
+ */
+function requireItems<T>(body: unknown, what: string): T {
+  if (typeof body !== 'object' || body === null || !Array.isArray((body as { items?: unknown }).items)) {
+    throw new LodestarError('HTTP_ERROR', `${what}响应缺少 items 数组`, { details: body })
+  }
+  return body as T
+}
+
 export class LodestarClient {
   readonly #baseUrl: string
   readonly #headers: LodestarClientOptions['headers']
@@ -117,8 +137,13 @@ export class LodestarClient {
   async createRun(input: string, options: CreateRunOptions = {}): Promise<CreateRunResponse> {
     const headers: Record<string, string> = {}
     if (options.idempotencyKey) headers['idempotency-key'] = options.idempotencyKey
-    // 不传就不带这个键：老服务端不认识它，塞一个 `undefined` 会让 body 里出现 `"routes": null` 之外的怪形状。
-    const body = options.routes === undefined ? { input } : { input, routes: options.routes }
+    // 可选键一律「不传就不带」：`routes` 与 `conversationId` 都是后加的，没指定时 body 里不该留一个
+    // 假字段——日志、幂等比对、会话归属排查都要靠 body 原话说话，多出来的键会让人以为调用方指定过。
+    const body = {
+      input,
+      ...(options.routes === undefined ? {} : { routes: options.routes }),
+      ...(options.conversationId === undefined ? {} : { conversationId: options.conversationId }),
+    }
     return this.#request<CreateRunResponse>('/runs', { method: 'POST', body: JSON.stringify(body), headers }, options)
   }
 
@@ -183,6 +208,64 @@ export class LodestarClient {
       { method: 'POST', body: JSON.stringify({ decision: input.decision }) },
       options
     )
+  }
+
+  /**
+   * 新建会话（多轮的第一步）。
+   *
+   * body 恒为 `{}` 或 `{ title }`：身份头已经决定了归属，body 里**没有**任何能指定归属的键。
+   * 不传标题就由服务端起名（带服务端本地时间），client 不补默认值——两处各拼一个名字，
+   * 用户看到的就会是「同一个会话两个标题」。
+   */
+  async createConversation(options: CreateConversationOptions = {}, requestOptions: RequestOptions = {}): Promise<CreateConversationResponse> {
+    // 恒发 `{}`：声明了 application/json 却给空 body 会被服务端判成非法 JSON（与 cancelRun 同理）。
+    const body = options.title === undefined ? {} : { title: options.title }
+    return this.#request<CreateConversationResponse>('/conversations', { method: 'POST', body: JSON.stringify(body) }, requestOptions)
+  }
+
+  /**
+   * 列本人的会话，新的在前。默认不含已归档；`limit` 缺省由服务端取 50（上限 200）。
+   */
+  async listConversations(filter: ConversationListFilter = {}, requestOptions: RequestOptions = {}): Promise<ConversationListResponse> {
+    const search = new URLSearchParams()
+    if (filter.limit !== undefined) search.set('limit', String(filter.limit))
+    if (filter.includeArchived !== undefined) search.set('includeArchived', String(filter.includeArchived))
+    const suffix = search.toString()
+    const body = await this.#request<unknown>(`/conversations${suffix.length > 0 ? `?${suffix}` : ''}`, {}, requestOptions)
+    return requireItems<ConversationListResponse>(body, '会话列表')
+  }
+
+  /**
+   * 读一个会话的摘要。
+   *
+   * 不存在与「不是本人的」都是 404 `conversation_not_found`：服务端刻意不区分，
+   * 否则这个端点就成了「某个会话 id 存不存在」的探测器。
+   */
+  async getConversation(conversationId: string, requestOptions: RequestOptions = {}): Promise<ConversationDetail> {
+    return this.#request<ConversationDetail>(`/conversations/${encodeURIComponent(conversationId)}`, {}, requestOptions)
+  }
+
+  /**
+   * 分页读会话里的消息（`seq` 升序，会话内从 1 开始）。
+   *
+   * 响应只有 `items`、**没有 `nextAfter`**：拿本页最后一条的 `seq` 当 `afterSeq` 再要一页，
+   * 拿到空数组即到头。`afterSeq: 0` 不发送——0 就是服务端的缺省起点，发出来只是让 URL 多一个键。
+   */
+  async listConversationMessages(
+    conversationId: string,
+    query: ConversationMessagesQuery = {},
+    requestOptions: RequestOptions = {}
+  ): Promise<ConversationMessagesResponse> {
+    const search = new URLSearchParams()
+    if (query.afterSeq !== undefined && query.afterSeq > 0) search.set('afterSeq', String(query.afterSeq))
+    if (query.limit !== undefined) search.set('limit', String(query.limit))
+    const suffix = search.toString()
+    const body = await this.#request<unknown>(
+      `/conversations/${encodeURIComponent(conversationId)}/messages${suffix.length > 0 ? `?${suffix}` : ''}`,
+      {},
+      requestOptions
+    )
+    return requireItems<ConversationMessagesResponse>(body, '会话消息')
   }
 
   async listRuns(filter: RunListFilter = {}, options: RequestOptions = {}): Promise<RunListResponse> {

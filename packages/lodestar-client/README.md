@@ -50,6 +50,25 @@ await client.subscribeEvents(runId, {
 
 SSE 使用 `fetch` + `ReadableStream`，不使用原生 `EventSource`，因此可以携带身份 Header 和 `Last-Event-ID`。
 
+## 会话（多轮）
+
+```ts
+// 会话 id 由服务端铸；第二轮起把它带上，服务端会按会话历史拼上下文。
+const { conversationId } = await client.createConversation({ title: '排查一号泵站' })
+await client.createRun('看看一号泵站今天的报警', { conversationId })
+
+// 历史：seq 是会话内序号，拿最后一页的最后一个 seq 当 afterSeq 继续翻，空数组即到头。
+const { items } = await client.listConversationMessages(conversationId, { limit: 20 })
+
+const list = await client.listConversations({ limit: 10 })
+const { conversation } = await client.getConversation(conversationId)
+```
+
+- **会话是私有的**：四个读端点都按身份头归属过滤，别人的会话一律 404 `conversation_not_found`——服务端刻意不区分「不存在」与「不是你的」，这是防探测。
+- **同一会话同一时刻只允许一轮**：再提交拿 409 `conversation_busy`，body 带 `activeRunId`（那一轮正在等确认卡时还带 `confirmationId` / `tool` / `summary`），`LodestarError.retryable` 为 `false`——它不是「稍后重试就好」。
+- **拒绝确认后整轮结束**：想补理由就发下一条普通消息（同一个 `conversationId`），没有「随确认提交理由」这条路。
+- `ConversationSummary` **不含 `actorId`**：归属由身份头决定，公开面上不提供可伪造、可探测的归属字段。
+
 ## 边界
 
 - 不依赖 Vue；
