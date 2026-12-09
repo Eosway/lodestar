@@ -102,11 +102,17 @@ export async function subscribe(ctx: RunHubContext, runId: string, viewerId: str
   if (!run || run.ownerId !== viewerId) return undefined
 
   const state = ctx.runs.get(runId)
-  const replay = state
-    ? state.events.filter((event) => event.seq > afterSeq).filter((event) => !isDeferredTerminal(state, event))
-    : (await ctx.store.events(runId, afterSeq)).map(toEnvelope)
+  if (state === undefined) {
+    return { replay: (await ctx.store.events(runId, afterSeq)).map(toEnvelope), done: true, attach: () => {}, unsubscribe: () => {} }
+  }
 
-  if (!state || state.done || isTerminal(run.status)) {
+  const settled = state.done || isTerminal(run.status)
+  const inMemory = state.events.filter((event) => event.seq > afterSeq)
+  // 终态已提交（`settled`）就不再压 `run.end`：F1 的顺序保证「终态提交之前消息已写」，
+  // 此刻压着它，订阅者只会收到一条没有终止帧的流，客户端只能靠 reconcile 自愈。
+  const replay = settled ? inMemory : inMemory.filter((event) => !isDeferredTerminal(state, event))
+
+  if (settled) {
     return { replay, done: true, attach: () => {}, unsubscribe: () => {} }
   }
 

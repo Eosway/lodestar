@@ -66,6 +66,70 @@ describe('N1: a round whose terminal write had to be retried is still recorded o
 })
 
 /**
+ * N6 · 终态已提交之后，`run.end` 必须随回放出去。
+ *
+ * 反向窗口：`finalize` 已经落库（`isTerminal(run.status)` 为真）、`releaseTerminalEvent` 还没跑。
+ * 此刻压着 `run.end` 等于让订阅者收不到终止帧——客户端只能落到「事件流在 run.end 前结束」，
+ * 靠 reconcile 自愈，面板上白掉一次。F1 的顺序保证「终态提交之前消息已写」，
+ * 所以这个窗口里 `run.end` 已经可以放出去。
+ */
+describe('N6: after the terminal state is committed the replay still carries run.end', () => {
+  it('a subscribe that lands between finalize and release gets done:true with run.end in the replay', async () => {
+    class HoldFinalizeStore extends MemoryRunStore {
+      readonly finalizeDone: Promise<void>
+      #markFinalizeDone: () => void = () => {}
+      #release: () => void = () => {}
+      readonly #gate: Promise<void>
+
+      constructor() {
+        super()
+        this.finalizeDone = new Promise<void>((resolve) => {
+          this.#markFinalizeDone = resolve
+        })
+        this.#gate = new Promise<void>((resolve) => {
+          this.#release = resolve
+        })
+      }
+
+      releaseFinalize(): void {
+        this.#release()
+      }
+
+      override async finalize(...args: Parameters<MemoryRunStore['finalize']>) {
+        const result = await super.finalize(...args)
+        this.#markFinalizeDone()
+        await this.#gate
+        return result
+      }
+    }
+
+    const store = new HoldFinalizeStore()
+    await openConversation(store)
+    const hub = new RunHub({ store })
+
+    const task: RunTask = async (_input, emit) => {
+      emit(event('run.start', { conversationId: 'conv-1', actor: identity }))
+      emit(event('message.delta', { text: '答完了' }))
+      emit(event('run.end', { status: 'completed' }))
+    }
+
+    await hub.start('run-1', '问一句', identity, task, { conversationId: 'conv-1' })
+    // finalize 已返回（库里的终态已提交），release 还挂在我们手上。
+    await store.finalizeDone
+    expect((await store.get('run-1'))?.status).toBe('Completed')
+
+    const late = await hub.subscribe('run-1', 'u1')
+    expect(late?.done).toBe(true)
+    const replayed = (late?.replay ?? []).map((envelope) => envelope.type)
+    expect(replayed).toContain('run.end')
+
+    store.releaseFinalize()
+    await hub.shutdown(2000)
+    expect(await store.conversationMessages('conv-1')).toHaveLength(2)
+  })
+})
+
+/**
  * N2 · 首帧回放不能越过放行点。
  *
  * 窗口：`run.end` 已生成（被 `state.terminalEvent` 压住），这一轮的两条消息还没落库。
