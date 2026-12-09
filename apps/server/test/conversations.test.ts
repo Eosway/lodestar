@@ -517,9 +517,44 @@ describe('只存不注入', () => {
     expect(captured.agents[0]?.prompted).toEqual([input])
     expect(captured.agents[1]?.prompted).toEqual([input])
 
-    // 协议字段 `run.start.conversationId` 现在真的是会话 id；不传时与今天一致，仍是 runId。
+    // 协议字段 `run.start.conversationId` 只在真有会话时出现：一轮一跑（run-b）的载荷里没有这个键。
     const startOf = (runId: string) => events.find((event) => event.runId === runId && event.type === 'run.start')
     expect((startOf('run-a')?.payload as { conversationId?: string } | undefined)?.conversationId).toBe('conv-1')
-    expect((startOf('run-b')?.payload as { conversationId?: string } | undefined)?.conversationId).toBe('run-b')
+    // 也不是 runId 的别名：两个值本来就不同，这条钉住「没被顶替」。
+    expect((startOf('run-a')?.payload as { conversationId?: string } | undefined)?.conversationId).not.toBe('run-a')
+    // 缺键而不是 `undefined` 值：多一个 `conversationId: undefined` 就不再是同一份协议。
+    expect(Object.hasOwn(startOf('run-b')?.payload ?? {}, 'conversationId')).toBe(false)
+  })
+
+  /**
+   * A1 的独立判据：`run.start.conversationId` 是「所属会话」，不是「这次运行」的别名。
+   *
+   * 两条断言必须同时成立——有会话时等于会话 id（且不等于 runId），没会话时键根本不存在
+   * （`undefined` 值也不接受：那还是同一个键，只是没内容）。
+   */
+  it('run.start carries conversationId only for a run that belongs to a conversation, never the runId stand-in', async () => {
+    const run = createAgentRunner({
+      registry: new ToolRegistry(),
+      createTransport: () => ({ request: async () => ({ status: 200, data: {} }) }),
+      audit: new MemoryAuditSink(),
+      task: { status: 'Running', granularity: 'C2' },
+      model: fakeModel,
+      streamFn: (() => undefined) as unknown as StreamFn,
+      systemPrompt: '你是航标',
+    })
+
+    const events: SseEnvelope[] = []
+    const collect = (envelope: SseEnvelope): void => {
+      events.push(envelope)
+    }
+    await run('run-c', identity, { conversationId: 'conv-9' })('关掉告警', collect, new AbortController().signal)
+    await run('run-d', identity)('关掉告警', collect, new AbortController().signal)
+
+    const payloadOf = (runId: string): { conversationId?: string } | undefined =>
+      events.find((event) => event.runId === runId && event.type === 'run.start')?.payload as { conversationId?: string } | undefined
+
+    expect(payloadOf('run-c')?.conversationId).toBe('conv-9')
+    expect(payloadOf('run-c')?.conversationId).not.toBe('run-c')
+    expect(Object.hasOwn(payloadOf('run-d') ?? {}, 'conversationId')).toBe(false)
   })
 })

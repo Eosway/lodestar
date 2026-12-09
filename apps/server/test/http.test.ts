@@ -1406,7 +1406,11 @@ function startExpiryServer(store: RunStore): { hub: RunHub; app: FastifyInstance
         emit({ v: 1, seq, runId, type, at: new Date().toISOString(), payload } as SseEnvelope)
       }
 
-      send('run.start', { conversationId: options?.conversationId ?? runId, actor: { id: identity.actor.id, name: identity.actor.name } })
+      send('run.start', {
+        // 与生产同形：会话 id 只在真有会话的请求里出现，不拿 runId 顶替。
+        ...(options?.conversationId === undefined ? {} : { conversationId: options.conversationId }),
+        actor: { id: identity.actor.id, name: identity.actor.name },
+      })
       const session = await hub.beginConfirmation({
         runId,
         stepIndex: 1,

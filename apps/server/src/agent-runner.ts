@@ -151,11 +151,12 @@ export function createAgentRunner(options: AgentRunnerOptions): (runId: string, 
       }
     })
 
-    // 会话 id 用真实的那个（缺省退回 runId）：协议字段早已存在，但多轮落地前它恒等于 runId，
-    // 客户端没法据此把同一会话的几轮串起来。
+    // 会话 id 只在真有会话时出现，**不拿 runId 顶替**：协议里它是「这一轮所属的会话」，
+    // 不是「这次运行」的别名。顶上去等于对客户端说谎——互不相关的两次提交会被读成同一串对话，
+    // 而真正的多轮会话（同一 conversationId）反而看不出区别。
     emit(
       translator.emit('run.start', {
-        conversationId: runOptions?.conversationId ?? runId,
+        ...(runOptions?.conversationId === undefined ? {} : { conversationId: runOptions.conversationId }),
         actor: { id: identity.actor.id, name: identity.actor.name },
         // 注入时留痕：轮数与丢弃数。**不放字节数**——字节裁断发生在 runtime 里，
         // 服务端报一个估算就是假精确（decision 53 §3）。
