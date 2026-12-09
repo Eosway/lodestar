@@ -2310,13 +2310,22 @@ describe('multi-turn: the conversation id, accumulation across rounds, and resto
   })
 
   it('settles conversationId to undefined when the run.start payload has no such key', async () => {
-    // 服务端只在有会话时发这个键；没有会话的一轮里它是缺席的（不是 `runId`、不是空串）。
-    const { client } = conversationClient({ events: [envelope(1, 'run.start', {})], hold: true })
+    // 起手必须**已经有**会话，否则「清成 undefined」与「从来就是 undefined」在断言上不可分——
+    // 恒真的夹具拦不住「仅当载荷有值才写」这种退化（正是 review/49 N3 抓到的形态）。
+    const { client, spied } = conversationClient({ events: [envelope(1, 'run.start', {})], hold: true })
     const { run, scope } = mount(client)
 
+    await run.restoreConversation('c1')
+    await flushPromises()
+    expect(run.conversationId.value).toBe('c1')
+
+    // 服务端只在有会话时发这个键；这一轮的载荷里没有它，就是「不属于任何会话」。
     void run.start('第一句')
     await flushPromises()
 
+    // 这一轮确实是**带着** c1 发出去的（证明起手不是空的），然后被事件清空——
+    // 留着旧值会让界面把一个独立的单轮显示成 c1 的续写，下一轮还会往 c1 里发。
+    expect(spied.createRun.mock.calls[0]?.[1]).toMatchObject({ conversationId: 'c1' })
     expect(run.runId.value).toBe('run-1')
     expect(run.conversationId.value).toBeUndefined()
     scope.stop()
