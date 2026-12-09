@@ -168,14 +168,22 @@ export function readSettings(env: EnvSource): ParsedSettings {
 
   const modelThinkingFormat = requireEnum(env, MODEL_THINKING_FORMAT, env.LODESTAR_MODEL_THINKING_FORMAT)
   const modelThinking = requireEnum(env, MODEL_THINKING, env.LODESTAR_MODEL_THINKING)
-  // 「以为开了其实没开」的典型配置：要了档位却没有可用的写法，档位会被一路丢掉。
-  // 反过来的组合（写了 format、档位留缺省 off）是合法的：那等于明确地不思考。
-  if (modelThinking !== 'off' && modelThinkingFormat === 'none') {
-    throw new EnvError('思考档位要同时设 LODESTAR_MODEL_THINKING_FORMAT=qwen-chat-template：只设 LODESTAR_MODEL_THINKING 不会让它生效', {
-      variable: 'LODESTAR_MODEL_THINKING',
-      thinking: modelThinking,
-      thinkingFormat: modelThinkingFormat,
-    })
+  const modelReasoning = env.MODEL_REASONING === 'true'
+  // 「以为开了其实没开」的典型配置：要了档位，但两条能把它送出去的写法都不在——
+  // 既没开推理（Responses 的 `reasoning:{effort}` 只在 `model.reasoning` 为真时才发），
+  // format 也是 `none`（chat template 那条路不走，就没有 `chat_template_kwargs`）。
+  // 反过来的组合都合法：写了 format、档位留缺省 off = 明确地不思考；开了推理、档位缺省 = `effort:'none'`。
+  if (modelThinking !== 'off' && !modelReasoning && modelThinkingFormat === 'none') {
+    throw new EnvError(
+      '思考档位没有任何一条写法能把它送出去：设 MODEL_REASONING=true（走 Responses 的 reasoning.effort），' +
+        '或设 LODESTAR_MODEL_THINKING_FORMAT=qwen-chat-template（走 chat_template_kwargs）',
+      {
+        variable: 'LODESTAR_MODEL_THINKING',
+        thinking: modelThinking,
+        thinkingFormat: modelThinkingFormat,
+        reasoning: modelReasoning,
+      }
+    )
   }
 
   const identityMode = env.IDENTITY_MODE ?? 'header'
@@ -283,7 +291,7 @@ export function readSettings(env: EnvSource): ParsedSettings {
         baseUrl: required.MODEL_BASE_URL,
         apiKey: required.MODEL_API_KEY,
         modelId: required.MODEL_ID,
-        reasoning: env.MODEL_REASONING === 'true',
+        reasoning: modelReasoning,
         contextWindow: readOptionalBoundedInteger(env, 'MODEL_CONTEXT_WINDOW'),
         maxTokens: readOptionalBoundedInteger(env, 'MODEL_MAX_TOKENS'),
         // 档位只在真正要思考时才出现这个键：写 `thinking: 'off'` 与不写语义相同，

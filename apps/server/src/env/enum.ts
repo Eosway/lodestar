@@ -111,8 +111,9 @@ export const MODEL_THINKING_FORMAT: EnumSetting<ModelThinkingFormat> = {
  *
  * 这三档在 `qwen-chat-template` 这条路上发出的是**完全相同的请求**：那个分支的
  * `enable_thinking` 是布尔（`!!options.reasoningEffort`），没有强度参数。留三档是因为它同时是
- * `AgentState.thinkingLevel`——将来接支持 effort 的提供方、或配了 `samplingParamsByThinkingLevel`
- * 才有区别。**别把它说成「vLLM 上三档有强弱之分」。**
+ * `AgentState.thinkingLevel`——在 Responses 通道上它会被 pi 译成 `reasoning:{effort}`（前提是
+ * `model.reasoning` 为真，即 `MODEL_REASONING=true`），在那条路上三档才有强弱。
+ * **别把它说成「qwen 写法上三档有强弱之分」。**
  */
 export type ModelThinking = 'off' | 'low' | 'medium' | 'high'
 

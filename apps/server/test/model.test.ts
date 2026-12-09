@@ -160,6 +160,24 @@ describe('createModelService: the thinking switch, asserted on the request body'
     expect(request.body).not.toContain('chat_template_kwargs')
   })
 
+  it('判据 1: MODEL_REASONING=true + thinking=high on the Responses channel sends reasoning.effort=high', async () => {
+    // 档位由 pi 的 Agent 以 `reasoning` 传进 streamFn；`model.reasoning` 为真时 responses adapter
+    // 才会把它写成 `reasoning:{effort}`（并把 encrypted_content 要回来）。
+    const request = await bodyOf({ ...baseConfig, reasoning: true }, { reasoning: 'high' })
+
+    expect(request.url).toContain('/v1/responses')
+    const body = JSON.parse(request.body) as Record<string, unknown>
+    expect(body.reasoning).toEqual({ effort: 'high', summary: 'auto' })
+    expect(body.include).toEqual(['reasoning.encrypted_content'])
+  })
+
+  it('判据 2: MODEL_REASONING=true with no level sends reasoning.effort=none', async () => {
+    const request = await bodyOf({ ...baseConfig, reasoning: true })
+
+    expect(request.url).toContain('/v1/responses')
+    expect(JSON.parse(request.body).reasoning).toEqual({ effort: 'none' })
+  })
+
   it('判据 4: qwen-chat-template with no thinking level sends enable_thinking:false and marks the model as reasoning', async () => {
     const config: ModelConfig = { ...baseConfig, thinkingFormat: 'qwen-chat-template' }
     const service = createModelService(config)

@@ -46,7 +46,7 @@ export const ENV_INVENTORY: readonly EnvVarEntry[] = [
     required: false,
     default: MODEL_THINKING.fallback,
     purpose:
-      '思考档位：`off` 不思考，`low`/`medium`/`high` 逐级加长思考；**必须与 `LODESTAR_MODEL_THINKING_FORMAT=qwen-chat-template` 同时设**，否则启动即失败。',
+      '思考档位：`off` 不思考，`low`/`medium`/`high` 逐级加长思考。要把它送出去必须有一条写法：`MODEL_REASONING=true`（走 Responses 的 `reasoning.effort`）或 `LODESTAR_MODEL_THINKING_FORMAT=qwen-chat-template`（走 `chat_template_kwargs`）；两条都没有时启动即失败。',
   },
   { name: 'MODEL_CONTEXT_WINDOW', group: 'model', required: false, purpose: '上下文窗口（正整数）；不设则用 pi 的缺省，设错会被解析期拒绝。' },
   { name: 'MODEL_MAX_TOKENS', group: 'model', required: false, purpose: '单次生成的最大 token 数（正整数）；不设则用 pi 的缺省。' },

@@ -212,12 +212,36 @@ describe('compose: settings parsing, where an illegal setting must die before th
     expect(thinking.thinking).toBe('high')
   })
 
-  it('判据 7: a thinking level without a format is refused at parse time, naming both variables', () => {
-    // 「以为开了其实没开」的典型误配：档位写了、写法没写，档位会被一路丢掉。
+  it('判据 3: a thinking level is refused only when neither route can carry it, and the message names both routes', () => {
+    // 「以为开了其实没开」的典型误配：档位写了，但推理没开、写法也没选，档位会被一路丢掉。
     expect(() => readSettings(env({ LODESTAR_MODEL_THINKING: 'high' })).settings).toThrow(EnvError)
+    expect(() => readSettings(env({ LODESTAR_MODEL_THINKING: 'high' })).settings).toThrow('MODEL_REASONING=true')
     expect(() => readSettings(env({ LODESTAR_MODEL_THINKING: 'high' })).settings).toThrow('LODESTAR_MODEL_THINKING_FORMAT')
     // 显式写 none 与不写同义，同样拒绝。
     expect(() => readSettings(env({ LODESTAR_MODEL_THINKING: 'low', LODESTAR_MODEL_THINKING_FORMAT: 'none' })).settings).toThrow(EnvError)
+  })
+
+  it('判据 1: MODEL_REASONING=true carries the level on the Responses channel, so no format is needed', () => {
+    // 主线走的就是这条路：pi 的 responses adapter 把档位译成 `reasoning:{effort}`。
+    const { model } = readSettings(env({ MODEL_REASONING: 'true', LODESTAR_MODEL_THINKING: 'high' })).settings
+    expect(model.reasoning).toBe(true)
+    expect(model.thinking).toBe('high')
+    expect(Object.hasOwn(model, 'thinkingFormat')).toBe(false)
+  })
+
+  it('the level reaches the runner as thinkingLevel on that same combination — it is not silently dropped', async () => {
+    // 判据 1 的另一半：配置合法不等于档位真的到了 `createAgent`，所以断言装配产出的 runnerOptions。
+    const composed = await compose({
+      settings: settingsFrom(env({ MODEL_REASONING: 'true', LODESTAR_MODEL_THINKING: 'high' })),
+      capset: fakeCapset(),
+      store: new MemoryRunStore(),
+      logger: asLogger(new FakeLogger()),
+    })
+
+    expect(composed.runnerOptions.thinkingLevel).toBe('high')
+    // `model.reasoning` 仍由 `MODEL_REASONING` 决定，没有被顺手改成无条件 true。
+    expect(composed.settings.model.reasoning).toBe(true)
+    expect(readSettings(env({})).settings.model.reasoning).toBe(false)
   })
 
   it.each([
