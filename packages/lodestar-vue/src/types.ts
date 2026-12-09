@@ -1,4 +1,4 @@
-import type { ConfirmationOutcome, ConfirmationRequest, LodestarClient } from '@eosway/lodestar-client/contract'
+import type { ConfirmationDecision, ConfirmationOutcome, ConfirmationRequest, LodestarClient } from '@eosway/lodestar-client/contract'
 import type { RunEndStatus, RouteHint, TaskStatus, TerminalStatus, ToolChartPayload, UiNavigatePayload } from '@eosway/lodestar-spec'
 import type { Ref, ShallowRef } from 'vue'
 
@@ -185,16 +185,14 @@ export type UseLodestarTaskRun = (
   /**
    * 对当前挂起的那张卡做一次裁决。
    *
-   * 三个 `kind` 对应服务端的三个 `decision`：`confirm` 放行、`reject` 带意见退回（理由必填）、
-   * `cancel` **只取消这次调用**（该工具调用失败回给模型）。要结束整个任务请用 `stop()`——
-   * 两个「取消」不是一个动作，别混：`decide('cancel')` 由服务端把这次调用记成被取消，任务继续；
-   * `stop()` 停订阅并 `cancelRun`，这一轮就此结束。
+   * 两个 `kind` 对应服务端上行 `body.decision` 的两个值：`confirm` 放行、`reject` 拒绝并结束这一轮。
+   * **只收这一个参数**：拒绝的理由不随确认上行，也不存在第二个入参——拒绝后整轮就结束了，
+   * 想说明理由，用户在下一条普通消息里说。确认接口**不再有 `cancel`**：`reject` 之后整轮就收口了，
+   * 而「结束整个任务 / 停止正在跑的 run」用 `stop()`（停订阅并 `cancelRun`）。`decide('cancel')`
+   * 会同步抛 `INVALID_ARGUMENT`——它不是被收窄掉的可选值，而是换了入口。
    *
-   * 三条路径共用一份错误映射：409 收敛为服务端既有结论（`origin: 'already-decided'`，不报错），
-   * 404 关掉卡并把错误写进 `error`。返回本次提交的结论，未提交（无卡 / 空意见）时为 `undefined`。
+   * 两条路径共用一份错误映射：409 收敛为服务端既有结论（`origin: 'already-decided'`，不报错），
+   * 404 关掉卡并把错误写进 `error`。返回本次提交的结论，未提交（无卡）时为 `undefined`。
    */
-  readonly decide: {
-    (kind: 'confirm' | 'cancel'): Promise<LodestarConfirmationResult | undefined>
-    (kind: 'reject', comment: string): Promise<LodestarConfirmationResult | undefined>
-  }
+  readonly decide: (kind: ConfirmationDecision) => Promise<LodestarConfirmationResult | undefined>
 }

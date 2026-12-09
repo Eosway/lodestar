@@ -1,7 +1,7 @@
 import type { SseEnvelope } from '@eosway/lodestar-spec'
 import { describe, expect, it, vi } from 'vitest'
 
-import { LodestarError, createLodestarClient } from '../src/index.js'
+import { LodestarError, createLodestarClient, type ConfirmRunInput } from '../src/index.js'
 
 function json(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
@@ -322,7 +322,7 @@ describe('LodestarClient', () => {
 })
 
 describe('confirmation endpoints', () => {
-  it('posts to the confirmation path with a JSON body, sending a comment only with the comment decision', async () => {
+  it('posts to the confirmation path with a JSON body that carries nothing but the decision', async () => {
     const calls: { url: string; init?: RequestInit }[] = []
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       calls.push({ url: String(input), init })
@@ -339,10 +339,7 @@ describe('confirmation endpoints', () => {
       decision: 'confirm',
       expiresAt: '2026-12-04T00:10:00.000Z',
     })
-    await client.confirmRun('run 1', 'cf/1', { decision: 'comment', comment: '参数不对，改小一点' })
-    await client.confirmRun('run-1', 'cf-1', { decision: 'cancel' })
-    // 非 comment 决策即便带了意见也不上行（wire 契约只给 comment 决策带 comment 字段）。
-    await client.confirmRun('run-1', 'cf-1', { decision: 'confirm', comment: '顺便说一句' })
+    await client.confirmRun('run 1', 'cf/1', { decision: 'reject' })
 
     expect(calls[0].url).toBe('https://example.test/runs/run-1/confirmations/cf-1')
     expect(calls[0].init?.method).toBe('POST')
@@ -350,12 +347,29 @@ describe('confirmation endpoints', () => {
     expect(headersOf(calls[0].init).get('authorization')).toBe('Bearer t')
     // 路径段要转义，不能让 runId/confirmationId 里的斜杠、空格改变路由
     expect(calls[1].url).toBe('https://example.test/runs/run%201/confirmations/cf%2F1')
-    expect(calls.map((call) => JSON.parse(String(call.init?.body)))).toEqual([
-      { decision: 'confirm' },
-      { decision: 'comment', comment: '参数不对，改小一点' },
-      { decision: 'cancel' },
-      { decision: 'confirm' },
-    ])
+    // 逐字钉住上行字节：body 恰为 `{"decision":"reject"}`。多一个键（例如把理由塞回 comment）
+    // 就是把「下一轮说的话」提前塞进这次裁决，等于给已删除的那条路留了后门。
+    expect(calls[1].init?.body).toBe('{"decision":"reject"}')
+    expect(calls.map((call) => JSON.parse(String(call.init?.body)))).toEqual([{ decision: 'confirm' }, { decision: 'reject' }])
+  })
+
+  it('ConfirmRunInput has no reason field: a comment key does not typecheck', () => {
+    // 类型层，失败点在 `pnpm typecheck`（`tsconfig.test.json`）而不是这里：把 `comment?` 加回上行，这条先红。
+    const input: ConfirmRunInput = { decision: 'reject' }
+    // @ts-expect-error 0.3.0 起确认上行只有 decision：comment 是整个删除，不是改名。
+    const withReason: ConfirmRunInput = { decision: 'reject', comment: '参数不对' }
+    expect(input).toEqual({ decision: 'reject' })
+    expect(withReason).toEqual({ decision: 'reject', comment: '参数不对' })
+  })
+
+  it('the uplink decision stays two-key: comment is not a decision confirmRun accepts', () => {
+    // 类型层，同样判在 `pnpm typecheck`。spec 的记录词表宽到五值（含 `comment` / `cancel` 旧词），
+    // 谁把上行接到那张词表上，就等于又给 `comment` 开了一条路——所以这里直接钉 `confirmRun` 的实参。
+    const neverCalled = (client: ReturnType<typeof createLodestarClient>): void => {
+      // @ts-expect-error 上行两键：comment 是下行旧词，不是能通过 confirmRun 提交的决策。
+      void client.confirmRun('run-1', 'cf-1', { decision: 'comment' })
+    }
+    expect(neverCalled).toBeTypeOf('function')
   })
 
   it('a 4xx parses into a distinguishable confirmation code, and a 409 keeps the server verdict in details', async () => {
@@ -363,8 +377,7 @@ describe('confirmation endpoints', () => {
       { status: 404, body: { error: 'confirmation_not_found' }, code: 'confirmation_not_found' },
       { status: 409, body: { error: 'confirmation_already_decided', decision: 'expired' }, code: 'confirmation_already_decided' },
       { status: 503, body: { error: 'confirmation_unavailable', message: '服务端没有可用的确认密钥' }, code: 'confirmation_unavailable' },
-      { status: 400, body: { error: 'invalid_decision', message: 'body.decision 只能是 confirm、comment 或 cancel' }, code: 'invalid_decision' },
-      { status: 400, body: { error: 'invalid_comment', message: 'decision 为 comment 时 body.comment 必须是非空字符串' }, code: 'invalid_comment' },
+      { status: 400, body: { error: 'invalid_decision', message: 'body.decision 只能是 confirm 或 reject' }, code: 'invalid_decision' },
     ] as const
 
     for (const item of cases) {

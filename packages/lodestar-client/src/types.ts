@@ -1,4 +1,11 @@
-import type { ConfirmationRequiredPayload, ErrorCode, RouteHint, SseEnvelope, TaskStatus } from '@eosway/lodestar-spec'
+import type {
+  ConfirmationRecordKind as SpecConfirmationRecordKind,
+  ConfirmationRequiredPayload,
+  ErrorCode,
+  RouteHint,
+  SseEnvelope,
+  TaskStatus,
+} from '@eosway/lodestar-spec'
 
 /**
  * `GET /capabilities` 的响应形状（含诊断）。
@@ -143,26 +150,43 @@ export interface IdempotencyLookup {
  */
 export type ConfirmationRequest = ConfirmationRequiredPayload
 
-/** 人的三个选择，与端点 `body.decision` 同值。 */
-export type ConfirmationDecision = 'confirm' | 'comment' | 'cancel'
+/**
+ * 上行决策：人的两个选择，与端点 `body.decision` 同值。
+ *
+ * 只有这两个值能上行。`cancel` 已迁出确认接口（结束整轮走 `POST /runs/:id/cancel`）；
+ * `comment` 也不是上行值——0.3.0 删掉了别名，拒绝的理由由用户在下一轮对话里用普通消息说。
+ * 它仍出现在 `ConfirmationRecordKind` 里，那是**下行**读 0.2.x 旧行的需要。
+ */
+export type ConfirmationDecision = 'confirm' | 'reject'
 
 /**
- * 服务端记录下来的结论：三个选择之一，或等待超时。
+ * 服务端**记录**下来的结论，只用于下行（202 的 body 与 409 `confirmation_already_decided` 的 body）。
  *
- * 409 `confirmation_already_decided` 的 body 会带 `decision`，可能是 `expired`——
- * UI 必须能把「已经确认过」与「已经过期」分开显示，所以这里不把它们合并成一个布尔。
+ * 词表定义在 spec（`CONFIRMATION_RECORD_KINDS`）：写词表 `confirm` / `reject` / `expired` 加两个只读旧词
+ * `comment` / `cancel`。它**宽于上行两键**——比上行多出的三个值只在下行出现，不会因为这里宽就让
+ * `comment` 重新能上行；反过来，跟着上行一起收窄，旧行就会在 UI 上显示成「未知结论」。
+ *
+ * 这里只留名字做别名，不重命名：公开面已经发出去，改名是无谓的第二处破坏；定义留在 spec，两边才不会漂移。
  */
-export type ConfirmationOutcome = ConfirmationDecision | 'expired'
+export type ConfirmationRecordKind = SpecConfirmationRecordKind
 
+/** 下行结论的别名：保留旧名字，取值与 `ConfirmationRecordKind` 一致。 */
+export type ConfirmationOutcome = ConfirmationRecordKind
+
+/**
+ * 上行确认的入参：**只有 `decision` 一个键**，`confirmRun` 据此原样拼 body。
+ *
+ * 理由字段不存在，既不是选填也不是别名：确认是裁决，不是留言；拒绝之后整轮就结束了，
+ * 想说明理由就发下一句话。留一个 `comment?` 在这里，等于暗示它还会被送达。
+ */
 export interface ConfirmRunInput {
   readonly decision: ConfirmationDecision
-  /** 仅 `decision === 'comment'` 时上行（服务端要求它非空且 ≤500 字符）；其余决策即便传了也不发。 */
-  readonly comment?: string
 }
 
 export interface ConfirmRunResponse {
   readonly confirmationId: string
-  readonly decision: ConfirmationDecision
+  /** 服务端记录的结论：本次提交时与上行同值，命中 0.2.x 旧行时可能是 `comment` / `cancel`。 */
+  readonly decision: ConfirmationRecordKind
   /** 令牌/等待的到期时刻，ISO 字符串；倒计时只用它，客户端不自行推算 TTL。 */
   readonly expiresAt: string
 }

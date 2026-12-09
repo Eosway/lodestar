@@ -2,12 +2,22 @@
 
 Vue 3 headless 绑定：只提供 `useLodestarTaskRun` 组合函数与类型面，不含任何渲染组件，也不绑定 Element Plus 等组件库。仓库里的 `examples/` 放了三个最小的示例组件（输入框、消息流、工具卡），**不随包发布**（`files: ["dist"]`），复制出去自己改即可。
 
+## 0.3.0 迁移（从 0.2.0）
+
+三处破坏性改动，都与「拒绝」的语义一起变：
+
+1. **`decide` 只剩两个 `kind`，且不再收第二个参数**：`decide('confirm')` 与 `decide('reject')`。理由字段**整个删除**（0.2.0 必填 → 0.3.0 没有这个字段）：拒绝就结束这一轮，想说明理由就发下一条消息。`decide('cancel')` 已移除，调用它会在调用点**同步抛** `INVALID_ARGUMENT`。服务端上行 `body.decision` 同步收成 `confirm` / `reject` 两个值，且 `body` 只有这一个键（`comment` 别名在 0.3.0 直接删除，发 `comment` 或 `cancel` 一律 400 `invalid_decision`）——所以本包与服务端**必须同批升级**。
+2. **「结束本任务」改走 `stop()`**：`decide('cancel')` 原来是「只取消这一次工具调用、模型继续」，现在没有这个动作，结束整轮一律用 `stop()`（停订阅并 `cancelRun`）。这是**行为变更**：如果面板的「结束本任务」按钮此前调的是 `decide('cancel')`，改法是把那一行换成 `run.stop()`，语义也从「这次调用不做了」变成「整轮结束」。
+3. **`ConfirmRunInput.comment` 删除**（client 面）：`client.confirmRun(runId, confirmationId, { decision })` 只收 `decision`，多写一个 `comment` 直接编译失败。原来那条「拒绝时填理由」的调用点改成只传决策，理由走下一轮对话。
+
+下行结论面不变：`confirmationResult.decision` 仍是 `ConfirmationOutcome`（0.2.x 落库的 `comment` / `cancel` 旧行照样能显示，不会变成「未知结论」）；同一个集合现在另有名字 `ConfirmationRecordKind`，两者取值一致——**下行收窄会在这里先坏**：旧行读不出来，界面只能显示「未知结论」。
+
 ## 0.2.0 迁移（从 0.1.0）
 
 四处破坏性改动，都在公共面上，改名或删除后旧调用会立刻报错——除第三项，它是**静默**的：
 
 1. `options.onEvent` 已删除。它原有的三种用途改由库直接投影：失败码读 `tool.code`，本轮错误读 `error.value.code`，`run.end` 时还挂着的卡读 `confirmationResult.origin === 'abandoned'`。
-2. `confirm()` / `reject(comment)` / `cancel()` 合并为 `decide(kind, comment?)`：`decide('confirm')`、`decide('cancel')`、`decide('reject', '理由')`（理由必填）。`decide('cancel')` 只取消这一次调用，要结束整轮仍用 `stop()`。`kind` 拼错会**同步抛** `INVALID_ARGUMENT`——那是调用方的编程错误，别用 `try/catch` 把它当成一次「确认失败」处理。
+2. `confirm()` / `reject(comment)` / `cancel()` 合并为 `decide(kind, comment?)`：`decide('confirm')`、`decide('cancel')`、`decide('reject', '理由')`（理由必填）。`decide('cancel')` 只取消这一次调用，要结束整轮仍用 `stop()`。`kind` 拼错会**同步抛** `INVALID_ARGUMENT`——那是调用方的编程错误，别用 `try/catch` 把它当成一次「确认失败」处理。**（0.3.0 起 `cancel` 与整个理由字段都已移除，`decide` 只收 kind，见上一节。）**
 3. `tool.end` 的 `elapsedMs` **不再包含**确认等待，只算出站与核验；等人那段时间在 `waitMs`。要显示「这次调用总共多久」，把两者相加。
 4. `useLodestarClient` 已移除，改用 `createLodestarClient` + `identityHeaders(identity)` + `onUnauthorized`（0.1.0 之后的新形态）。
 
@@ -104,13 +114,15 @@ const run = useLodestarTaskRun(client)
 
 // 弹窗里：run.pendingConfirmation.value → { tool, riskLevel, argsRedacted, summary, expiresAt, … }
 await run.decide('confirm') // 放行：服务端铸牌，工具出站
-await run.decide('reject', '参数不对，改为关 2 号阀') // 提意见退回：该次调用失败回给模型，run 继续重新规划
-await run.decide('cancel') // 只取消这次调用：该工具调用记成被取消，run 继续
+await run.decide('reject') // 拒绝并结束这一轮：只有一个参数，理由不在确认里说
+await run.stop() // 结束整个任务：停订阅并 cancelRun（确认接口没有 cancel）
 ```
 
-**两个「取消」不是一个动作**：`decide('cancel')` 取消的是**这一次工具调用**（服务端记 `decision: 'cancel'`，模型拿到失败结果后继续规划）；要结束**整个任务**请用 `stop()`（停订阅并 `cancelRun`，这一轮就此收口）。
+**拒绝就是结束这一轮**：`decide('reject')` 之后服务端把这张卡记成 `reject` 并中止 run，模型**不会**拿到失败结果继续规划——要重新来过就由用户重发一句话。**拒绝的理由不存在于确认接口里**：0.3.0 把 `comment` 字段整个删了（上行的 `ConfirmRunInput` 与 `decide` 的第二参一起消失），不给理由也不会被本地拦；想说明为什么拒绝，就接着发一条普通消息，那是下一轮对话，不是这次裁决的附言。要停掉一个正在跑、**没有**待确认卡的任务，用 `stop()`。
 
-结论落在 `confirmationResult` 上：`{ confirmationId, decision, origin }`，`decision` 是**服务端记录**的结论（可能是 `expired`），`origin` 区分四种来源：`submitted`（本次提交生效）、`already-decided`（服务端早已决过，409）、`expired`（服务端通知到期）、`abandoned`（run 在卡还挂着时收口了，`decision` 缺省）。
+**`cancel` 不在确认接口里**：0.2.0 的 `decide('cancel')`（只取消这一次工具调用）在 0.3.0 已移除，调用会同步抛 `INVALID_ARGUMENT`。「结束本任务」按钮请直接接 `stop()`——它的语义是**整轮结束**（停订阅并 `cancelRun`），不是「这一次调用不做了」。
+
+结论落在 `confirmationResult` 上：`{ confirmationId, decision, origin }`，`decision` 是**服务端记录**的结论（取值为 `ConfirmationRecordKind`：旧行的 `comment` / `cancel`、或 `expired` 都照原样显示），`origin` 区分四种来源：`submitted`（本次提交生效）、`already-decided`（服务端早已决过，409）、`expired`（服务端通知到期）、`abandoned`（run 在卡还挂着时收口了，`decision` 缺省）。
 
 - **409 `confirmation_already_decided` 不是错误**：连点两次、或在另一个标签页已经决过，都是常态。本包静默收敛到服务端结论，不写 `error`、不抛；界面应据此收起弹窗，而不是再弹一次错误。
 - 404 `confirmation_not_found` 表示这条确认已经不存在（run 被清理、不属于你），弹窗照关，原因写进 `error`。

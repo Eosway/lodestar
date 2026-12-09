@@ -6,7 +6,6 @@ import type {
   CapabilitiesView,
   ConfirmRunInput,
   ConfirmRunResponse,
-  ConfirmationDecision,
   CreateRunOptions,
   CreateRunResponse,
   EventPage,
@@ -168,20 +167,20 @@ export class LodestarClient {
   }
 
   /**
-   * 回传一次确认（确认 / 提意见退回 / 取消）。
+   * 回传一次确认（放行 / 拒绝）。
    *
    * 端点成功是 202，body 里带服务端记录的 `decision` 与 `expiresAt`。
    * 409 `confirmation_already_decided` 不是异常语义而是「已经有人决过了」：它照样抛 `LodestarError`，
-   * 但 `code` 可判别、`details.decision` 带着当时的结论（可能是 `expired`），由调用方静默收敛。
+   * 但 `code` 可判别、`details.decision` 带着当时的结论（可能是旧行的 `comment` / `cancel` 或 `expired`），
+   * 由调用方静默收敛。
    *
-   * 恒发 JSON body；`comment` 只在 `decision === 'comment'` 时上行——服务端对这唯一一种决策要求它非空。
+   * body 恒为 `{ decision }` 一个键：确认只表达裁决。拒绝的理由不随这里上行，
+   * 由用户在下一轮用普通消息说——没有任何入参或分支能让理由搭上这次请求。
    */
   async confirmRun(runId: string, confirmationId: string, input: ConfirmRunInput, options: RequestOptions = {}): Promise<ConfirmRunResponse> {
-    const body: { decision: ConfirmationDecision; comment?: string } = { decision: input.decision }
-    if (input.decision === 'comment' && input.comment !== undefined) body.comment = input.comment
     return this.#request<ConfirmRunResponse>(
       `/runs/${encodeURIComponent(runId)}/confirmations/${encodeURIComponent(confirmationId)}`,
-      { method: 'POST', body: JSON.stringify(body) },
+      { method: 'POST', body: JSON.stringify({ decision: input.decision }) },
       options
     )
   }

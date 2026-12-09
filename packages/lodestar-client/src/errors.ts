@@ -8,7 +8,7 @@ import { ERROR_CODES, isRetryable, type ErrorCode } from '@eosway/lodestar-spec'
  *
  * - `run_archived`：归档 run 的事件端点 404；
  * - `missing_*` / `invalid_identity`：`identity.ts` 的身份头校验 401；
- * - `confirmation_*` / `invalid_decision` / `invalid_comment`：确认端点的 404 / 409 / 503 / 400。
+ * - `confirmation_*` / `invalid_decision`：确认端点的 404 / 409 / 503 / 400。
  *
  * 客户端必须能判别它们，否则 `run_archived` 会退化成 `NOT_FOUND`、`missing_permissions` 会退化成
  * `UNAUTHENTICATED`、`confirmation_already_decided` 会退化成 `CONFLICT`——调用方就分不清
@@ -30,7 +30,6 @@ export const WIRE_ERROR_CODES = [
   'confirmation_already_decided',
   'confirmation_unavailable',
   'invalid_decision',
-  'invalid_comment',
 ] as const
 
 export type WireErrorCode = (typeof WIRE_ERROR_CODES)[number]

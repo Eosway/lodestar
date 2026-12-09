@@ -1,11 +1,18 @@
-import { LodestarError, type LodestarClient, type RunDetail } from '@eosway/lodestar-client/contract'
+import {
+  LodestarError,
+  type ConfirmationDecision,
+  type ConfirmationOutcome,
+  type ConfirmationRecordKind,
+  type LodestarClient,
+  type RunDetail,
+} from '@eosway/lodestar-client/contract'
 import type { ErrorCode, SseEnvelope, TaskStatus } from '@eosway/lodestar-spec'
 import { flushPromises } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { effectScope, watch } from 'vue'
 
 import { createLodestarClient, formatIdentityHeader } from '@eosway/lodestar-vue'
-import { useLodestarTaskRun, type LodestarProvisionalTerminal } from '../src/index.js'
+import { useLodestarTaskRun, type LodestarProvisionalTerminal, type UseLodestarTaskRun } from '../src/index.js'
 
 function envelope(seq: number, type: SseEnvelope['type'], payload: unknown): SseEnvelope {
   return { v: 1, seq, runId: 'run-1', type, at: '2026-11-30T00:00:00.000Z', payload }
@@ -1231,7 +1238,7 @@ describe('confirmation: events land in state, one decide entry, and 409 settling
     scope.stop()
   })
 
-  it('decide sends the right body for each kind: confirm without a comment, reject with a reason, cancel with the decision alone', async () => {
+  it('decide sends one key per kind: the uplink body is always just the decision', async () => {
     async function bodyOf(action: (runner: ReturnType<typeof useLodestarTaskRun>) => Promise<unknown>): Promise<unknown> {
       const { client, spied } = makeClient({ events: [envelope(1, 'confirmation.required', CONFIRMATION)], hold: true })
       const { run, scope } = await started(client, true)
@@ -1244,8 +1251,9 @@ describe('confirmation: events land in state, one decide entry, and 409 settling
     }
 
     expect(await bodyOf((run) => run.decide('confirm'))).toEqual({ decision: 'confirm' })
-    expect(await bodyOf((run) => run.decide('reject', '参数不对，改小一点'))).toEqual({ decision: 'comment', comment: '参数不对，改小一点' })
-    expect(await bodyOf((run) => run.decide('cancel'))).toEqual({ decision: 'cancel' })
+    // 拒绝也只有一个键：理由不随确认上行（0.3.0 删掉了 comment 字段），所以这里连 `comment`
+    // 这个键都不该出现——不是「发 undefined」，是根本没有这条路。
+    expect(await bodyOf((run) => run.decide('reject'))).toEqual({ decision: 'reject' })
   })
 
   it('a successful submit clears the pending card and records the server verdict', async () => {
@@ -1295,16 +1303,20 @@ describe('confirmation: events land in state, one decide entry, and 409 settling
     scope.stop()
   })
 
-  it('a comment without a reason is blocked locally and sends no request', async () => {
+  it('a reason handed over by a JS caller is not forwarded: the uplink body stays decision-only', async () => {
     const { client, spied } = makeClient({ events: [envelope(1, 'confirmation.required', CONFIRMATION)], hold: true })
     const { run, scope } = await started(client, true)
 
-    const result = await run.decide('reject', '   ')
+    // 面板是 JS：`decide('reject', '理由')` 在类型层面拦不住，多余的实参在运行时被忽略。
+    // 这里钉住的是「理由连 wire 都上不去」：即便调用方还按 0.2.0 的写法传了第二参，
+    // body 里也没有 comment——服务端不会替我们补回一条已经删除的语义。
+    const legacyDecide = run.decide as unknown as (kind: 'reject', comment?: string) => ReturnType<typeof run.decide>
+    const result = await legacyDecide('reject', '参数不对')
 
-    expect(result).toBeUndefined()
-    expect(spied.confirmRun).not.toHaveBeenCalled()
-    expect(run.error.value?.code).toBe('invalid_comment')
-    expect(run.pendingConfirmation.value).not.toBeNull()
+    expect(spied.confirmRun).toHaveBeenCalledWith('run-1', 'cf-1', { decision: 'reject' })
+    expect(result).toEqual({ confirmationId: 'cf-1', decision: 'reject', origin: 'submitted' })
+    expect(run.error.value).toBeUndefined()
+    expect(run.pendingConfirmation.value).toBeNull()
     scope.stop()
   })
 
@@ -1357,17 +1369,68 @@ describe('confirmation: events land in state, one decide entry, and 409 settling
     scope.stop()
   })
 
-  it('decide(cancel) answers the card while stop() ends the task: two different cancellations', async () => {
+  it('decide(cancel) is no longer a confirmation action: it throws at the call site and sends nothing', async () => {
     const { client, spied } = makeClient({ events: [envelope(1, 'confirmation.required', CONFIRMATION)], hold: true })
     const { run, scope } = await started(client, true)
 
-    const result = await run.decide('cancel')
+    // 面板是 JS：`decide('cancel')` 在类型层面拦不住。放行的话会把 `{ decision: 'cancel' }` 发给
+    // 一个已经移除该值（且服务端按 400 invalid_decision 处理）的端点——用户点了按钮，界面报「决策非法」。
+    let thrown: unknown
+    try {
+      run.decide('cancel' as never)
+    } catch (error) {
+      thrown = error
+    }
 
-    expect(spied.confirmRun).toHaveBeenCalledWith('run-1', 'cf-1', { decision: 'cancel' })
-    // 取消的是这一次调用，不是整个任务：任务侧的 cancelRun 一次都不该发。
-    expect(spied.cancelRun).not.toHaveBeenCalled()
-    expect(result).toEqual({ confirmationId: 'cf-1', decision: 'cancel', origin: 'submitted' })
+    expect(thrown).toBeInstanceOf(LodestarError)
+    expect((thrown as LodestarError).code).toBe('INVALID_ARGUMENT')
+    expect(spied.confirmRun).not.toHaveBeenCalled()
+    // 没替用户做任何决定：卡片还在，选择权还在用户手上。
+    expect(run.pendingConfirmation.value).not.toBeNull()
+    expect(run.error.value).toBeUndefined()
     scope.stop()
+  })
+
+  it('ending the task while a card is pending goes through stop(), never through the confirmation endpoint', async () => {
+    const { client, spied } = makeClient({ events: [envelope(1, 'confirmation.required', CONFIRMATION)], hold: true })
+    const { run, scope } = await started(client, true)
+
+    // 「结束本任务」的新落点：stop() 停订阅 + cancelRun。确认接口一次都不该被调——
+    // 它不是「用户做了裁决」，而是「这一轮不要了」，服务端那边是整轮收口，不是这一次工具调用失败。
+    run.stop()
+    await flushPromises()
+
+    expect(spied.cancelRun).toHaveBeenCalledTimes(1)
+    expect(spied.cancelRun).toHaveBeenCalledWith('run-1')
+    expect(spied.confirmRun).not.toHaveBeenCalled()
+    expect(run.pendingConfirmation.value).toBeNull()
+    scope.stop()
+  })
+
+  it('every recorded verdict spec knows — legacy comment / cancel and expired — still shows up instead of an unknown outcome', async () => {
+    // 409 会把库里的既有结论原样带回。识别的依据是 spec 的 `CONFIRMATION_RECORD_KINDS`；
+    // 本包若退回手写数组、或跟着上行一起收成两键，这里会认不出来，`decision` 变成 undefined
+    // ——界面只能显示「未知结论」。
+    for (const recorded of ['comment', 'cancel', 'expired'] as const) {
+      const { client } = makeClient({
+        events: [envelope(1, 'confirmation.required', CONFIRMATION)],
+        hold: true,
+        confirmRun: async () => {
+          throw new LodestarError('confirmation_already_decided', '已经决过了', {
+            status: 409,
+            details: { error: 'confirmation_already_decided', decision: recorded },
+          })
+        },
+      })
+      const { run, scope } = await started(client, true)
+
+      const result = await run.decide('reject')
+
+      expect(result, recorded).toEqual({ confirmationId: 'cf-1', decision: recorded, origin: 'already-decided' })
+      expect(run.error.value, recorded).toBeUndefined()
+      expect(run.pendingConfirmation.value, recorded).toBeNull()
+      scope.stop()
+    }
   })
 
   it('a missing confirmation closes the card and reports the reason in error', async () => {
@@ -1676,7 +1739,13 @@ describe('closing the confirmation dialog: the round ends, clicks are mutually e
   })
 
   it('a new card clears the previous round error, while a card keeps its own error', async () => {
-    const { client, emit } = makeClient({ events: [envelope(1, 'error', { code: 'STREAM_ERROR', message: '事件流中断' })], hold: true })
+    const { client, emit } = makeClient({
+      events: [envelope(1, 'error', { code: 'STREAM_ERROR', message: '事件流中断' })],
+      hold: true,
+      confirmRun: async () => {
+        throw new LodestarError('NETWORK_ERROR', '连不上服务端')
+      },
+    })
     const { run, scope } = await started(client, true)
 
     expect(run.error.value?.code).toBe('STREAM_ERROR')
@@ -1686,15 +1755,72 @@ describe('closing the confirmation dialog: the round ends, clicks are mutually e
     expect(run.error.value).toBeUndefined()
     expect(run.pendingConfirmation.value?.confirmationId).toBe('cf-1')
 
-    await run.decide('reject', '   ')
-    expect(run.error.value?.code).toBe('invalid_comment')
+    await run.decide('reject')
+    expect(run.error.value?.code).toBe('NETWORK_ERROR')
     emit(envelope(3, 'confirmation.required', CONFIRMATION))
 
     // 同一张卡重发不是「新一轮」：它的报错要留着，否则用户看不到刚才为什么被拦。
-    expect(run.error.value?.code).toBe('invalid_comment')
+    expect(run.error.value?.code).toBe('NETWORK_ERROR')
+    scope.stop()
+  })
+
+  it('rejecting keeps the draft: the round ends without appending messages or resubmitting', async () => {
+    const { client, spied, emit } = makeClient({ events: [envelope(1, 'confirmation.required', CONFIRMATION)], hold: true })
+    const { run, scope } = await started(client, true)
+    const before = run.messages.value.map((message) => ({ role: message.role, text: message.text }))
+
+    await run.decide('reject')
+    // 拒绝即结束整轮：服务端随手收口，事件流里补一条 run.end 是常态。
+    emit(envelope(2, 'run.end', { status: 'cancelled' }))
+    await flushPromises()
+
+    // 库不替用户说话：不吃掉、不拼接、不自动发送。输入框里的草稿在面板手里，
+    // 这里能钉住的是「历史没被改写、没有自动重发」。
+    expect(run.messages.value.map((message) => ({ role: message.role, text: message.text }))).toEqual(before)
+    expect(spied.createRun).toHaveBeenCalledTimes(1)
+    expect(run.confirmationResult.value).toMatchObject({ confirmationId: 'cf-1', decision: 'reject', origin: 'submitted' })
     scope.stop()
   })
 })
+/**
+ * 上行两键、下行五值：这组断言是**类型层**的，失败点在 `pnpm typecheck`（`tsconfig.test.json`），
+ * 不在 vitest 的运行时断言里。把 `comment` 加回上行、或让下行跟着上行一起收窄，这里先红。
+ */
+describe('confirmation vocabulary: two keys up, five record kinds down', () => {
+  type SameValues<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false
+
+  it('ConfirmationDecision is exactly confirm | reject', () => {
+    const same: SameValues<ConfirmationDecision, 'confirm' | 'reject'> = true
+    expect(same).toBe(true)
+  })
+
+  it('ConfirmationRecordKind keeps what 0.2.x already wrote, so 409 is readable', () => {
+    const same: SameValues<ConfirmationRecordKind, 'confirm' | 'reject' | 'comment' | 'cancel' | 'expired'> = true
+    expect(same).toBe(true)
+  })
+
+  it('ConfirmationOutcome is the record kind, not the upstream decision', () => {
+    const same: SameValues<ConfirmationOutcome, ConfirmationRecordKind> = true
+    expect(same).toBe(true)
+  })
+
+  it('decide takes exactly one argument: a rejection reason has no place on the call', () => {
+    // 类型层：判在 `pnpm typecheck`。`decide` 恢复第二参时，下面的 `@ts-expect-error`
+    // 变成「未使用的指令」，typecheck 先红。
+    const params: SameValues<Parameters<ReturnType<UseLodestarTaskRun>['decide']>, ['confirm' | 'reject']> = true
+    expect(params).toBe(true)
+
+    // 运行时不会调用它：这里只要它通过类型检查。`ReturnType` 取出的是 `decide` 所在的那个对象面，
+    // 写成 `UseLodestarTaskRun`（组合函数本身）会让 `run.decide` 根本不存在——那样
+    // `@ts-expect-error` 会被另一个错误满足，这条断言就变成永远绿的空转。
+    const callsWithReason = (run: ReturnType<UseLodestarTaskRun>): void => {
+      // @ts-expect-error 0.3.0 起拒绝的理由不随确认上行：第二个参数是类型错误。
+      void run.decide('reject', '参数不对')
+    }
+    expect(callsWithReason).toBeTypeOf('function')
+  })
+})
+
 describe('one package is enough: the client comes from the vue public surface', () => {
   // 用户面承诺：`@eosway/lodestar-vue` 一个包同时给出 client 的构造面与身份头编码。
   // 若 vue 不再转出 `@eosway/lodestar-client/contract`，这条会先红在导入解析上。

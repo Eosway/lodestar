@@ -35,6 +35,7 @@ export type {
   ConfirmRunResponse,
   ConfirmationDecision,
   ConfirmationOutcome,
+  ConfirmationRecordKind,
   ConfirmationRequest,
   CreateRunOptions,
   CreateRunResponse,
