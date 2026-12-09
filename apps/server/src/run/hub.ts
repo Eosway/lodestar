@@ -130,6 +130,32 @@ export class RunHub {
     return this.#runs.get(runId)?.status
   }
 
+  /**
+   * 这次调用（`stepIndex` 从 1 起）在事件流里的 `toolCallId`。
+   *
+   * 来源只能是事件流：`tool.start` 里带着 provider 给的那个 id，与 `stepIndex` 的对应关系是
+   * 「同一 run 内第 N 次工具调用的_start_事件」。runtime 的步号是它自己按调用顺序发的，
+   * pi 也是按顺序派发的，所以按出现次序取第 N 条 `tool.start` 就是同一次调用。
+   *
+   * 拿不到就返回 `undefined`（run 不在本进程、事件还没到、或那个 id 本身缺省）——
+   * 存储侧据此留空，绝不在这里合成一个。
+   */
+  toolCallIdAt(runId: string, stepIndex: number): string | undefined {
+    if (stepIndex < 1) return undefined
+    const state = this.#runs.get(runId)
+    if (state === undefined) return undefined
+
+    let seen = 0
+    for (const event of state.events) {
+      if (event.type !== 'tool.start') continue
+      seen += 1
+      if (seen !== stepIndex) continue
+      const toolCallId = (event.payload as { toolCallId?: unknown }).toolCallId
+      return typeof toolCallId === 'string' && toolCallId.length > 0 ? toolCallId : undefined
+    }
+    return undefined
+  }
+
   readHistory(runId: string, afterSeq = 0, limit?: number): readonly RunEventRecord[] | undefined {
     return readHistoryIn(this.#runs, runId, afterSeq, limit)
   }

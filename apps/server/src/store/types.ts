@@ -100,6 +100,16 @@ export interface ToolInvocationRecord {
   readonly inputPayload?: { readonly value: unknown; readonly truncated: boolean }
   /** `audit.logOutput !== false` 时落下的输出：`summary` 给 `{ keys, bytes, keysTruncated }`，`full` 给脱敏值。 */
   readonly outputPayload?: { readonly mode: 'summary' | 'full'; readonly value: unknown; readonly truncated: boolean }
+  /**
+   * provider 给这次调用的 id（pi 的 `toolCallId`）。
+   *
+   * 与同 run 事件流里 `tool.start` / `tool.end` 的 `toolCallId` **同源**：回放要拿它把
+   * `function_call` 与 `function_call_output` 配起来，所以这个值必须是上游给的那一个，
+   * 不能在存储侧另造（步号顶替会让回放拼出两条互不相认的消息）。
+   *
+   * 缺省为 `undefined`：老行没有这一列，直接调 `runTool` 的嵌入方也没有 provider id。
+   */
+  readonly providerCallId?: string
 }
 
 export interface RunFilter {

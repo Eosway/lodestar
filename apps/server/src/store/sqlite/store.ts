@@ -436,8 +436,8 @@ export class SqliteRunStore implements RunStore {
     this.#write('appendToolInvocation', () => {
       this.#db
         .prepare(
-          `INSERT INTO tool_invocations (id, run_id, task_id, step_index, capset, capset_version, tool, args_hash, ok, code, actor_id, actor_name, risk_level, reason, http_status, elapsed_ms, created_at, input_payload, output_payload)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          `INSERT INTO tool_invocations (id, run_id, task_id, step_index, capset, capset_version, tool, args_hash, ok, code, actor_id, actor_name, risk_level, reason, http_status, elapsed_ms, created_at, input_payload, output_payload, provider_call_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           record.id,
@@ -458,7 +458,9 @@ export class SqliteRunStore implements RunStore {
           record.elapsedMs,
           record.createdAt,
           record.inputPayload === undefined ? null : JSON.stringify(record.inputPayload),
-          record.outputPayload === undefined ? null : JSON.stringify(record.outputPayload)
+          record.outputPayload === undefined ? null : JSON.stringify(record.outputPayload),
+          // 只在有值时写该列：空串不是 id，写进去只会在读侧被当成伪造值。
+          record.providerCallId === undefined || record.providerCallId === '' ? null : record.providerCallId
         )
     })
   }

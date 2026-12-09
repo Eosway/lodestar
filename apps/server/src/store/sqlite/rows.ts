@@ -55,6 +55,7 @@ export interface InvocationRow {
   readonly created_at: string
   readonly input_payload: string | null
   readonly output_payload: string | null
+  readonly provider_call_id: string | null
 }
 
 export interface ConversationRow {
@@ -181,6 +182,8 @@ export function mapInvocation(row: InvocationRow): ToolInvocationRecord {
     createdAt: row.created_at,
     inputPayload: parseInputPayload(row.input_payload),
     outputPayload: parseOutputPayload(row.output_payload),
+    // 空串与 NULL 一律降级：老行没有这一列，写入侧也不会写空串。
+    providerCallId: row.provider_call_id === null || row.provider_call_id === '' ? undefined : row.provider_call_id,
   }
 }
 

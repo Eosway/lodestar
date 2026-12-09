@@ -95,6 +95,7 @@ export function initSchema(db: DatabaseSync, busyTimeoutMs: number, onDestructiv
         created_at TEXT NOT NULL,
         input_payload TEXT,
         output_payload TEXT,
+        provider_call_id TEXT,
         FOREIGN KEY (run_id) REFERENCES runs(id) ON DELETE CASCADE
       );
 
@@ -162,6 +163,8 @@ export function ensureInvocationColumns(db: DatabaseSync, onDestructive?: Destru
     // 审计载荷：TEXT 存 JSON。老库补列时历史行为 NULL，读回即 undefined。
     ['input_payload', 'TEXT'],
     ['output_payload', 'TEXT'],
+    // provider 给的调用 id：老库补列时历史行为 NULL，读回即 undefined（不回填、不伪造）。
+    ['provider_call_id', 'TEXT'],
   ]
   for (const [name, type] of additions) {
     if (!columns.has(name)) db.exec(`ALTER TABLE tool_invocations ADD COLUMN ${name} ${type}`)

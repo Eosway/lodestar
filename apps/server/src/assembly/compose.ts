@@ -177,7 +177,9 @@ export async function compose(input: ComposeInput): Promise<Composed> {
     createFetchTransport({ baseUrl: settings.backendBaseUrl, authorization: () => requestIdentity.authorization })
 
   const service = createModelService(settings.model)
-  const audit = new RunStoreAuditSink(store)
+  // 审计行要带上 provider 的调用 id 才能回放成 `function_call` 对；它只在事件流里，
+  // 所以把「按步号查 toolCallId」接到 Hub 上（Hub 先于这里建好）。
+  const audit = new RunStoreAuditSink(store, { toolCallIdOf: (runId, stepIndex) => hub.toolCallIdAt(runId, stepIndex) })
 
   const runnerOptions: AgentRunnerOptions = {
     // 扣下写工具之后的注册表：runner 用它生成 system prompt 与工具清单，写类工具的
