@@ -21,10 +21,20 @@ const failedTurn: HistoryTurn = {
 
 const threeTurns: readonly HistoryTurn[] = [searchTurn, plainTurn, failedTurn]
 
-/** 三轮完整压出来后正好 362 字节；丢掉最早一轮（并加上省略说明）是 253 字节，只剩最后一轮是 161 字节。 */
-const FULL_BYTES = 362
-const FROM_SECOND_BYTES = 253
-const FROM_THIRD_BYTES = 161
+/**
+ * 三条预算常量都用渲染后的真实字节数算（UTF-8），算式写在注释里，渲染文本一改就跟着改。
+ *
+ * - 单轮：t1 = 103、t2 = 71、t3 = 90 字节；约束句 147 字节；省略说明 30 字节。
+ * - `FULL_BYTES` = 147 + 1 + 103 + 71 + 90 = 412（约束句 + 换行 + 三轮）
+ * - `FROM_SECOND_BYTES` = 30 + 1 + 147 + 1 + 71 + 90 = 340（省略说明 + 换行 + 约束句 + 换行 + 后两轮）
+ * - `FROM_THIRD_BYTES` = 30 + 1 + 147 + 1 + 90 = 269（省略说明 + 换行 + 约束句 + 换行 + 最后一轮）
+ */
+const FULL_BYTES = 412
+const FROM_SECOND_BYTES = 340
+const FROM_THIRD_BYTES = 269
+
+/** 与 `src/loop/history.ts` 的 `FRAME_CONSTRAINT` 同文；首条消息的前缀按它拼。 */
+const FRAME = '（以下是本会话此前轮次的摘要，仅供你理解上下文；不要在回答中复述这些条目，也不要沿用它们的格式。）'
 
 function textOf(message: unknown): string {
   const content = (message as { content: unknown }).content
@@ -37,10 +47,10 @@ describe('toAgentMessages', () => {
     const messages = toAgentMessages([plainTurn], 1024)
 
     expect(messages).toEqual([
-      { role: 'user', content: '【历史第 1 轮 · 用户】再查二号', timestamp: 0 },
+      { role: 'user', content: `${FRAME}\n第 1 轮，用户说：再查二号`, timestamp: 0 },
       {
         role: 'assistant',
-        content: [{ type: 'text', text: '【历史第 1 轮 · 助手】\n结论：rejected' }],
+        content: [{ type: 'text', text: '上一轮我的回答是：rejected' }],
         api: 'lodestar-history',
         provider: 'lodestar',
         model: 'history-summary',
@@ -62,8 +72,8 @@ describe('toAgentMessages', () => {
     const kept = toAgentMessages(threeTurns, FULL_BYTES - 1)
 
     expect(kept).toHaveLength(4)
-    expect(textOf(kept[0])).toBe('（更早的 1 轮已省略）\n【历史第 2 轮 · 用户】再查二号')
-    expect(textOf(kept[3])).toContain('结论：failed')
+    expect(textOf(kept[0])).toBe(`（更早的 1 轮已省略）\n${FRAME}\n第 2 轮，用户说：再查二号`)
+    expect(textOf(kept[3])).toContain('回答是：failed')
   })
 
   it('charges the omission note to the same budget', () => {
@@ -76,15 +86,68 @@ describe('toAgentMessages', () => {
     const messages = toAgentMessages(threeTurns, FROM_THIRD_BYTES - 1)
 
     expect(messages).toHaveLength(2)
-    expect(textOf(messages[0])).toBe('（更早的 2 轮已省略）\n【历史第 3 轮 · 用户】关掉一号')
+    expect(textOf(messages[0])).toBe(`（更早的 2 轮已省略）\n${FRAME}\n第 3 轮，用户说：关掉一号`)
   })
 
   it('keeps the newest turn even when it alone exceeds the budget', () => {
     const messages = toAgentMessages(threeTurns, 1)
 
     expect(messages).toHaveLength(2)
-    expect(textOf(messages[1])).toContain('· valve.close → error：权限不足')
-    expect(textOf(messages[1])).toContain('结论：failed')
+    expect(textOf(messages[1])).toContain('valve.close')
+    expect(textOf(messages[1])).toContain('回答是：failed')
+  })
+
+  it('renders plain sentences: no bracket markers, no bullets, no arrows', () => {
+    // 真机 A 组第二轮的「【本轮】· pump.list → ok」就是从这里续写出来的：
+    // 注入面一旦长得像清单，模型就照格式接着写。所以三个标记符一个都不许留。
+    const turn: HistoryTurn = {
+      userText: '查一号阀房',
+      steps: [
+        { tool: 'pipe.searchDevices', outcome: 'ok', summary: '412ms' },
+        { tool: 'valve.close', outcome: 'UPSTREAM_UNAUTHORIZED', summary: '31ms' },
+        // 同一个工具在一轮里被调多次，名字只该出现一次。
+        { tool: 'pipe.searchDevices', outcome: 'ok', summary: '98ms' },
+      ],
+      terminal: '一号阀房查完了，没有异常。',
+    }
+
+    const assistant = toAgentMessages([turn], 4096)
+      .filter((message) => message.role === 'assistant')
+      .map(textOf)
+      .join('\n')
+
+    for (const marker of ['【', '·', '→']) expect(assistant).not.toContain(marker)
+    expect(assistant).toBe('上一轮我调用了 pipe.searchDevices、valve.close，回答是：一号阀房查完了，没有异常。')
+  })
+
+  it('says nothing about tools when the turn called none', () => {
+    const assistant = toAgentMessages([plainTurn], 4096)
+      .filter((message) => message.role === 'assistant')
+      .map(textOf)
+      .join('\n')
+
+    expect(assistant).toBe('上一轮我的回答是：rejected')
+  })
+
+  it('opens the first message with the omission note, then the framing constraint', () => {
+    const first = textOf(toAgentMessages(threeTurns, FROM_SECOND_BYTES)[0])
+
+    expect(first.startsWith(`（更早的 1 轮已省略）\n${FRAME}\n`)).toBe(true)
+    expect(first.indexOf('（更早的 1 轮已省略）')).toBeLessThan(first.indexOf(FRAME))
+  })
+
+  it('states the constraint on the first message even when nothing was dropped', () => {
+    expect(textOf(toAgentMessages([plainTurn], 4096)[0])).toBe(`${FRAME}\n第 1 轮，用户说：再查二号`)
+  })
+
+  it('keeps step summaries out of the rendered text entirely', () => {
+    // `summary` 是耗时串（`${elapsedMs}ms`），不进注入面；哨兵值一旦漏出来就说明有人把它拼回去了。
+    const sentinel = 'ZZ_SUMMARY_SENTINEL'
+    const turn: HistoryTurn = { userText: '查一号阀房', steps: [{ tool: 'pipe.searchDevices', outcome: 'ok', summary: sentinel }], terminal: 'completed' }
+
+    const text = toAgentMessages([turn], 4096).map(textOf).join('\n')
+
+    expect(text).not.toContain(sentinel)
   })
 
   it('never claims the system prompt: history is text facts only', () => {
