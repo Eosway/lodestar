@@ -1,4 +1,4 @@
-import type { StreamFn } from '@earendil-works/pi-agent-core'
+import type { StreamFn, ThinkingLevel } from '@earendil-works/pi-agent-core'
 import type { Api, Model } from '@earendil-works/pi-ai'
 import type { AuditSink, ConfirmationGate, RuntimeContext, RuntimeTask, ToolRegistry, Transport } from '@eosway/lodestar-runtime'
 import type { SseEnvelope, RouteHint, TaskStatus } from '@eosway/lodestar-spec'
@@ -51,6 +51,13 @@ export interface AgentRunnerOptions {
     readonly maxBytes: number
     readonly load: (conversationId: string) => Promise<LoadedHistory>
   }
+  /**
+   * 思考档位；不给就沿用 pi 的缺省（`off`），`initialState` 里不会出现这个键。
+   *
+   * 只有一种情况会传：部署方显式要了「思考」且配了可用的写法（`LODESTAR_MODEL_THINKING_FORMAT`）。
+   * 装配层负责那件事，runner 只做透传——档位本身与历史一样是进程级配置，不是每轮的选项。
+   */
+  readonly thinkingLevel?: ThinkingLevel
 }
 
 /**
@@ -137,6 +144,7 @@ export function createAgentRunner(options: AgentRunnerOptions): (runId: string, 
       systemPrompt,
       ctx,
       ...(history === undefined ? {} : { history: { turns: history.turns, maxBytes: history.maxBytes } }),
+      ...(options.thinkingLevel === undefined ? {} : { thinkingLevel: options.thinkingLevel }),
     })
     const onAbort = (): void => agent.abort()
     if (signal.aborted) onAbort()

@@ -216,6 +216,22 @@ describe('loadHistory', () => {
   })
 })
 
+describe('the thinking level only reaches initialState when it was asked for', () => {
+  it('判据 3: with no thinking level the runner writes no thinkingLevel key at all', async () => {
+    const turn = await runTurn(buildRunner(), 'run-1', '第一问')
+
+    // 结构断言而不是 `toBeUndefined()`：写 `thinkingLevel: undefined` 与不写的字节不同，
+    // 而 pi 的缺省是 `off`——一旦写了这个键，每轮都会被当成「明确要求不思考」。
+    expect(Object.hasOwn(turn.initialState, 'thinkingLevel')).toBe(false)
+  })
+
+  it('判据 3: when the assembly asks for a level the runner passes that exact level through', async () => {
+    const turn = await runTurn(buildRunner({ thinkingLevel: 'high' }), 'run-1', '第一问')
+
+    expect(turn.initialState.thinkingLevel).toBe('high')
+  })
+})
+
 describe('the history is injected only when the switch is on', () => {
   it('when the runner gets no history wiring the second turn carries no messages key at all', async () => {
     const store = new MemoryRunStore()

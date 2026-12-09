@@ -12,6 +12,8 @@ interface CapturedRequest {
   readonly url: string
   readonly method: string
   readonly authorization: string | null
+  /** 请求体原文：思考开关的判据只能在这里看（服务端对错写法一律 200，静默忽略）。 */
+  readonly body: string
 }
 
 /** 假上游：记下实际请求，回一个最小的 SSE 流（够 pi 把流建起来就行）。 */
@@ -23,6 +25,7 @@ function captureFetch(): { requests: CapturedRequest[] } {
       url: request.url,
       method: init?.method ?? request.method,
       authorization: request.headers.get('authorization'),
+      body: await request.text(),
     })
     return new Response('data: [DONE]\n\n', {
       status: 200,
@@ -113,5 +116,82 @@ describe('createModelService: streamFn is callable', () => {
     await expect(drain(stream)).resolves.toBeUndefined()
     expect(requests).toHaveLength(1)
     expect(requests[0]?.method).toBe('POST')
+  })
+})
+
+/**
+ * 思考开关。
+ *
+ * 这个网关对错写法一律回 200（顶层 `enable_thinking`、`reasoning_effort` 都被静默忽略），
+ * 所以判据只能看**请求体**：`chat_template_kwargs` 出现或没出现、里面的布尔是哪一档。
+ */
+describe('createModelService: the thinking switch, asserted on the request body', () => {
+  /** 今天（没有这个开关时）发出去的两个 body，逐字钉住——判据 1、2 的「逐字节不变」就是它们。 */
+  const TODAY_PLAIN =
+    '{"model":"demo-model","input":[{"role":"user","content":[{"type":"input_text","text":"ping"}]}],"stream":true,"store":false,"max_output_tokens":8192}'
+  const TODAY_REASONING =
+    '{"model":"demo-model","input":[{"role":"user","content":[{"type":"input_text","text":"ping"}]}],"stream":true,"store":false,"max_output_tokens":8192,"reasoning":{"effort":"none"}}'
+
+  async function bodyOf(config: ModelConfig, options: Record<string, unknown> = {}): Promise<CapturedRequest> {
+    const { requests } = captureFetch()
+    const service = createModelService(config)
+    await drain(service.streamFn(service.model, context, options as never))
+    expect(requests).toHaveLength(1)
+    return requests[0] as CapturedRequest
+  }
+
+  it('判据 1: with neither new env set the model keeps today’s metadata and the body has no chat_template_kwargs', async () => {
+    const service = createModelService(baseConfig)
+    expect(service.model.compat).toBeUndefined()
+    expect(service.model.reasoning).toBe(false)
+
+    const request = await bodyOf(baseConfig)
+    expect(request.body).toBe(TODAY_PLAIN)
+    expect(request.body).not.toContain('chat_template_kwargs')
+  })
+
+  it('判据 2: MODEL_REASONING=true changes nothing either — byte for byte the body today already sends', async () => {
+    // `MODEL_REASONING=true` 只把 `model.reasoning` 打开（今天就是这样），不碰 `compat`。
+    expect(createModelService({ ...baseConfig, reasoning: true }).model.compat).toBeUndefined()
+    const request = await bodyOf({ ...baseConfig, reasoning: true })
+
+    // 写 `thinkingLevel` 就会把每轮从 `thinking:{type:'disabled'}` 变成 enabled；这里逐字钉住今天的 body。
+    expect(request.body).toBe(TODAY_REASONING)
+    expect(request.body).not.toContain('chat_template_kwargs')
+  })
+
+  it('判据 4: qwen-chat-template with no thinking level sends enable_thinking:false and marks the model as reasoning', async () => {
+    const config: ModelConfig = { ...baseConfig, thinkingFormat: 'qwen-chat-template' }
+    const service = createModelService(config)
+
+    expect(service.model.reasoning).toBe(true)
+    expect(service.model.compat).toEqual({ thinkingFormat: 'qwen-chat-template' })
+
+    const request = await bodyOf(config)
+    expect(request.url).toContain('/chat/completions')
+    // 恰为这两个键：`preserve_thinking` 是这个分支写死的常量，多一个少一个都不是这条路由。
+    expect(JSON.parse(request.body).chat_template_kwargs).toEqual({ enable_thinking: false, preserve_thinking: true })
+  })
+
+  it('判据 5: the same wiring with thinking=high flips enable_thinking to true', async () => {
+    const config: ModelConfig = { ...baseConfig, thinkingFormat: 'qwen-chat-template', thinking: 'high' }
+    // 档位本身不改模型的元数据（`compat`/`reasoning` 只看写法）：它由 pi 的 Agent 以 `reasoning`
+    // 传进 streamFn（`clampThinkingLevel` 之后），请求体里的差别全部来自那一处。
+    expect(createModelService(config).model.compat).toEqual({ thinkingFormat: 'qwen-chat-template' })
+
+    // 档位由 pi 的 Agent 以 `reasoning` 传进 streamFn（`clampThinkingLevel` 之后）。
+    const request = await bodyOf(config, { reasoning: 'high' })
+    expect(JSON.parse(request.body).chat_template_kwargs).toEqual({ enable_thinking: true, preserve_thinking: true })
+  })
+
+  it('the three thinking levels send the identical request on this route: enable_thinking is a boolean, not an effort', async () => {
+    const levels = ['low', 'medium', 'high'] as const
+    const bodies: string[] = []
+    for (const level of levels) {
+      const request = await bodyOf({ ...baseConfig, thinkingFormat: 'qwen-chat-template', thinking: level }, { reasoning: level })
+      bodies.push(request.body)
+    }
+    // 三档在这里没有强弱之分——留三档是为了 `AgentState.thinkingLevel` 与将来的 effort 提供方。
+    expect(new Set(bodies).size).toBe(1)
   })
 })

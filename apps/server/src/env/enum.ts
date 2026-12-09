@@ -83,6 +83,49 @@ export const HISTORY_INJECTION: EnumSetting<HistoryInjectionMode> = {
  */
 export const HISTORY_LIMITS = { maxTurns: 5, maxMessages: 20, maxBytes: 8192 } as const
 
+/**
+ * 思考开关的「写法」：`none` 表示这个网关不吃 chat template 参数，一字不改地按老样子发请求。
+ *
+ * 现在只有 `qwen-chat-template` 一种有效写法（vLLM 上的 Qwen 系）：实测顶层 `enable_thinking`
+ * 与 `reasoning_effort` 都被静默忽略（200，但 reasoning tokens 照旧），只有请求体里的
+ * `chat_template_kwargs` 生效。所以这里不给「qwen」这种看起来更像、实际无效的选项。
+ */
+export type ModelThinkingFormat = 'none' | 'qwen-chat-template'
+
+export const MODEL_THINKING_FORMAT_VALUES: readonly ModelThinkingFormat[] = ['none', 'qwen-chat-template']
+
+/** `LODESTAR_MODEL_THINKING_FORMAT` 的解析事实。缺省 `none`：不设就是「与加这个开关之前逐字节相同」。 */
+export const MODEL_THINKING_FORMAT: EnumSetting<ModelThinkingFormat> = {
+  variable: 'LODESTAR_MODEL_THINKING_FORMAT',
+  allowed: MODEL_THINKING_FORMAT_VALUES,
+  fallback: 'none',
+  describe: (raw) => `环境变量 LODESTAR_MODEL_THINKING_FORMAT 只能是 ${MODEL_THINKING_FORMAT_VALUES.join(' 或 ')}：${String(raw)}`,
+}
+
+/**
+ * 思考档位。
+ *
+ * **只收 `low`/`medium`/`high`**：`xhigh`/`max` 在 pi 里只有模型带 `thinkingLevelMap` 时才放行，
+ * 我们没设映射，`clampThinkingLevel` 会把它们静默降成 `high`——收窄枚举比留一个悄悄降级的档位诚实；
+ * `minimal` 同样不在这里。
+ *
+ * 这三档在 `qwen-chat-template` 这条路上发出的是**完全相同的请求**：那个分支的
+ * `enable_thinking` 是布尔（`!!options.reasoningEffort`），没有强度参数。留三档是因为它同时是
+ * `AgentState.thinkingLevel`——将来接支持 effort 的提供方、或配了 `samplingParamsByThinkingLevel`
+ * 才有区别。**别把它说成「vLLM 上三档有强弱之分」。**
+ */
+export type ModelThinking = 'off' | 'low' | 'medium' | 'high'
+
+export const MODEL_THINKING_VALUES: readonly ModelThinking[] = ['off', 'low', 'medium', 'high']
+
+/** `LODESTAR_MODEL_THINKING` 的解析事实。缺省 `off`：不思考是缺省，思考要显式要。 */
+export const MODEL_THINKING: EnumSetting<ModelThinking> = {
+  variable: 'LODESTAR_MODEL_THINKING',
+  allowed: MODEL_THINKING_VALUES,
+  fallback: 'off',
+  describe: (raw) => `环境变量 LODESTAR_MODEL_THINKING 只能是 ${MODEL_THINKING_VALUES.join(' / ')}：${String(raw)}`,
+}
+
 /** 日志级别的解析事实。大小写与空白不敏感，与两个同族变量保持同一种读法。 */
 export const LOG_LEVEL: EnumSetting<LogLevel> = {
   variable: 'LOG_LEVEL',

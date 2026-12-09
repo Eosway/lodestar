@@ -11,7 +11,7 @@
  * 与解析器的默认值之间只有少数几处（`SCOPE_POLICY.fallback` 这类单一来源常量）有用例互指。
  */
 
-import { HISTORY_INJECTION, HISTORY_LIMITS } from './enum.js'
+import { HISTORY_INJECTION, HISTORY_LIMITS, MODEL_THINKING, MODEL_THINKING_FORMAT } from './enum.js'
 
 /** 变量分组：只看名字不容易判断「这个变量影响什么」，分组让说明书可用。 */
 export type EnvGroup = 'model' | 'access' | 'storage' | 'service' | 'confirmation' | 'dev'
@@ -33,6 +33,21 @@ export const ENV_INVENTORY: readonly EnvVarEntry[] = [
   { name: 'MODEL_API_KEY', group: 'model', required: true, purpose: '模型网关的密钥；缺失时启动失败，避免服务起来但一次也问不动模型。' },
   { name: 'MODEL_ID', group: 'model', required: true, purpose: '模型标识（如 deepseek-chat）；与 baseUrl 一起决定请求打到哪。' },
   { name: 'MODEL_REASONING', group: 'model', required: false, default: 'false', purpose: '是否开启推理模式：只认 `true`，其它取值一律按关闭处理。' },
+  {
+    name: 'LODESTAR_MODEL_THINKING_FORMAT',
+    group: 'model',
+    required: false,
+    default: MODEL_THINKING_FORMAT.fallback,
+    purpose: '思考开关的写法：`none` 什么都不发（与加这个开关之前逐字节相同），`qwen-chat-template` 才把 `chat_template_kwargs` 写进请求体。',
+  },
+  {
+    name: 'LODESTAR_MODEL_THINKING',
+    group: 'model',
+    required: false,
+    default: MODEL_THINKING.fallback,
+    purpose:
+      '思考档位：`off` 不思考，`low`/`medium`/`high` 逐级加长思考；**必须与 `LODESTAR_MODEL_THINKING_FORMAT=qwen-chat-template` 同时设**，否则启动即失败。',
+  },
   { name: 'MODEL_CONTEXT_WINDOW', group: 'model', required: false, purpose: '上下文窗口（正整数）；不设则用 pi 的缺省，设错会被解析期拒绝。' },
   { name: 'MODEL_MAX_TOKENS', group: 'model', required: false, purpose: '单次生成的最大 token 数（正整数）；不设则用 pi 的缺省。' },
   { name: 'MODEL_PROMPT', group: 'dev', required: false, purpose: '仅 `dev/smoke*` 脚本使用的一次性提示词；两个脚本各有自己的缺省句。' },

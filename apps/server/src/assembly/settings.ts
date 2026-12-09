@@ -8,6 +8,8 @@ import {
   HISTORY_INJECTION,
   HISTORY_LIMITS,
   LOG_LEVEL,
+  MODEL_THINKING,
+  MODEL_THINKING_FORMAT,
   readBoundedInteger,
   readNonBlank,
   readOptionalBoundedInteger,
@@ -164,6 +166,18 @@ export function readSettings(env: EnvSource): ParsedSettings {
 
   const historyInjection = requireEnum(env, HISTORY_INJECTION, env.LODESTAR_HISTORY_INJECTION)
 
+  const modelThinkingFormat = requireEnum(env, MODEL_THINKING_FORMAT, env.LODESTAR_MODEL_THINKING_FORMAT)
+  const modelThinking = requireEnum(env, MODEL_THINKING, env.LODESTAR_MODEL_THINKING)
+  // 「以为开了其实没开」的典型配置：要了档位却没有可用的写法，档位会被一路丢掉。
+  // 反过来的组合（写了 format、档位留缺省 off）是合法的：那等于明确地不思考。
+  if (modelThinking !== 'off' && modelThinkingFormat === 'none') {
+    throw new EnvError('思考档位要同时设 LODESTAR_MODEL_THINKING_FORMAT=qwen-chat-template：只设 LODESTAR_MODEL_THINKING 不会让它生效', {
+      variable: 'LODESTAR_MODEL_THINKING',
+      thinking: modelThinking,
+      thinkingFormat: modelThinkingFormat,
+    })
+  }
+
   const identityMode = env.IDENTITY_MODE ?? 'header'
   if (identityMode !== 'header' && identityMode !== 'dev') {
     throw new EnvError('IDENTITY_MODE 只能是 header 或 dev', { variable: 'IDENTITY_MODE', identityMode })
@@ -272,6 +286,10 @@ export function readSettings(env: EnvSource): ParsedSettings {
         reasoning: env.MODEL_REASONING === 'true',
         contextWindow: readOptionalBoundedInteger(env, 'MODEL_CONTEXT_WINDOW'),
         maxTokens: readOptionalBoundedInteger(env, 'MODEL_MAX_TOKENS'),
+        // 档位只在真正要思考时才出现这个键：写 `thinking: 'off'` 与不写语义相同，
+        // 但「不写」才是下游能逐字节复述的事实（见 `createAgent` 的条件展开）。
+        ...(modelThinking === 'off' ? {} : { thinking: modelThinking }),
+        ...(modelThinkingFormat === 'none' ? {} : { thinkingFormat: modelThinkingFormat }),
       },
     },
     warnings,

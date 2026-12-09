@@ -195,6 +195,31 @@ describe('compose: settings parsing, where an illegal setting must die before th
     expect(settings.maxToolCalls).toBe(3)
   })
 
+  it('判据 1: the thinking switch defaults to "nothing configured" — no key on the model config at all', () => {
+    const { model } = readSettings(env()).settings
+    // 两个键都不该存在：`thinkingFormat: 'none'` 或 `thinking: 'off'` 都是「写了但等于没配」，
+    // 而下游（`createModelService`/`createAgent`）靠「有没有这个键」决定要不要改请求。
+    expect(Object.hasOwn(model, 'thinkingFormat')).toBe(false)
+    expect(Object.hasOwn(model, 'thinking')).toBe(false)
+  })
+
+  it('判据 4/5: qwen-chat-template reaches the model config, and the level only appears when it is not off', () => {
+    const { model } = readSettings(env({ LODESTAR_MODEL_THINKING_FORMAT: 'qwen-chat-template' })).settings
+    expect(model.thinkingFormat).toBe('qwen-chat-template')
+    expect(Object.hasOwn(model, 'thinking')).toBe(false)
+
+    const thinking = readSettings(env({ LODESTAR_MODEL_THINKING_FORMAT: 'qwen-chat-template', LODESTAR_MODEL_THINKING: 'high' })).settings.model
+    expect(thinking.thinking).toBe('high')
+  })
+
+  it('判据 7: a thinking level without a format is refused at parse time, naming both variables', () => {
+    // 「以为开了其实没开」的典型误配：档位写了、写法没写，档位会被一路丢掉。
+    expect(() => readSettings(env({ LODESTAR_MODEL_THINKING: 'high' })).settings).toThrow(EnvError)
+    expect(() => readSettings(env({ LODESTAR_MODEL_THINKING: 'high' })).settings).toThrow('LODESTAR_MODEL_THINKING_FORMAT')
+    // 显式写 none 与不写同义，同样拒绝。
+    expect(() => readSettings(env({ LODESTAR_MODEL_THINKING: 'low', LODESTAR_MODEL_THINKING_FORMAT: 'none' })).settings).toThrow(EnvError)
+  })
+
   it.each([
     ['LODESTAR_WRITE_TOOLS 非法', { LODESTAR_WRITE_TOOLS: 'yes' }, 'LODESTAR_WRITE_TOOLS'],
     ['LODESTAR_HISTORY_INJECTION 非法', { LODESTAR_HISTORY_INJECTION: 'true' }, 'LODESTAR_HISTORY_INJECTION'],

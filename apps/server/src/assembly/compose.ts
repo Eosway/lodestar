@@ -207,6 +207,9 @@ export async function compose(input: ComposeInput): Promise<Composed> {
           },
         }
       : {}),
+    // 思考档位：只有部署方显式要了「思考」才出现这个键，否则 `initialState` 里连它的影子都没有
+    // （等价于 pi 的缺省 `off`，但装配可以逐字节复述「没有这个开关」）。
+    ...(settings.model.thinking === undefined ? {} : { thinkingLevel: settings.model.thinking }),
   }
 
   const run = createAgentRunner(runnerOptions)
