@@ -115,6 +115,9 @@ export async function subscribe(ctx: RunHubContext, runId: string, viewerId: str
 
       const lastSeq = replay.at(-1)?.seq ?? afterSeq
       for (const event of state.events) {
+        // 被压住的 `run.end` 不随回放出门：它还没真正广播过，放出去会在 `releaseTerminalEvent`
+        // 广播时重复一次；等那一帧来了照样收得到。
+        if (state.terminalEvent !== undefined && event.seq === state.terminalEvent.seq) continue
         if (event.seq > lastSeq) onEvent(event)
       }
       if (state.done) onEnd()
@@ -152,8 +155,25 @@ export function createEmit(deps: { store: RunStore; state: RunState; onFailed: (
       // 而这里丢掉的正是 `#finalizeRun` 判定终态的唯一依据。
       if (typeof status === 'string' && (RUN_END_STATUSES as readonly string[]).includes(status)) state.runEndStatus ??= status as RunEndStatus
       if (status === 'failed') onFailed()
+      // `run.end` 是对外宣告「本轮结束」的那一帧，也是读者开始读这一轮历史的信号：先压住不广播，
+      // 等 `#finish` 落完终态、写完这一轮的两条消息再放出去（`releaseTerminalEvent`）。
+      // 记账、seq 分配与落库顺序仍在上面完成——事件顺序与 `run_events` 主键都不变。
+      state.terminalEvent ??= envelope
+      return
     }
 
     broadcast(state, envelope)
   }
+}
+
+/**
+ * 放出被 `createEmit` 压住的 `run.end`：订阅者「看到终点」的唯一时点。
+ *
+ * 它排在终态与历史写入之后，所以「看到 `run.end`」⇒「库里这一轮已可读」。
+ */
+export function releaseTerminalEvent(state: RunState): void {
+  const deferred = state.terminalEvent
+  if (deferred === undefined) return
+  state.terminalEvent = undefined
+  broadcast(state, deferred)
 }

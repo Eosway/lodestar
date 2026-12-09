@@ -60,6 +60,13 @@ export interface RunState {
   stopReason?: 'cancelled' | 'timeout' | RunEndReason
   /** 已发出的 run.end 终态（即时视图）；取消不得改写它。 */
   runEndStatus?: RunEndStatus
+  /**
+   * 已生成但还没广播出去的 `run.end`。
+   *
+   * 订阅者看到 `run.end` 就会去读这一轮的历史，所以那一帧要压到终态与两条消息都写完之后
+   * 才放行（`releaseTerminalEvent`）：它是「可以读了」的信号，不是「即将结束」的预告。
+   */
+  terminalEvent?: SseEnvelope
   /** 收口只执行一次。 */
   finalizing?: Promise<void>
   /** 本次收口要写的目标终态，供写入失败时定位与兜底。 */

@@ -236,7 +236,11 @@ export async function decideConfirmation(
   if (decision === 'reject') {
     releasePending(ctx, state, confirmationId)
     pending.settle({ kind: 'rejected' })
-    state.stopReason ??= 'user_rejected'
+    // 无条件覆盖，不写 `??=`：裁决已经**落库**（`applied.applied === true`），库里的 `reject`
+    // 就是这次 run 的结局，比任何「从码推出来的来由」都硬。先来一步的到期路径若把
+    // `confirmation_expired` 写进了这个标记位（它的写库失败时仍会结掉等待），留着它就会让
+    // 界面把人的驳回显示成「等到超时」，历史里也记成超时。
+    state.stopReason = 'user_rejected'
     return { outcome: 'accepted', decision: kind, expiresAt: pending.expiresAt }
   }
 

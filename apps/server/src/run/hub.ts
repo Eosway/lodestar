@@ -18,7 +18,7 @@ import type {
   RunTask,
 } from './contracts.js'
 import { beginConfirmation as beginConfirmationIn, clearPending as clearPendingIn, decideConfirmation as decideConfirmationIn } from './confirmations.js'
-import { createEmit, readHistory as readHistoryIn, subscribe as subscribeIn } from './events.js'
+import { createEmit, readHistory as readHistoryIn, releaseTerminalEvent, subscribe as subscribeIn } from './events.js'
 import { type ReconcileReport, reconcile as reconcileIn } from './reconcile.js'
 import { armTimeout, resumeTimeout as resumeTimeoutIn } from './wallclock.js'
 
@@ -82,6 +82,14 @@ const INCOMPLETE_FALLBACK = '本轮没有完成。'
 
 /** 有错误码时的通用短语：括注里放码本身，具体是什么错由码说。 */
 const INCOMPLETE_ERROR = '执行出错'
+
+/**
+ * 完成了但一个字也没说时的记录体。
+ *
+ * 空答复不是「没有内容可记」：下一轮把它读回 prompt 时会渲染成 `结论：` 这样一个空壳，
+ * 读的人（模型与用户）分不清那是「任务说完了没话说」还是「记录丢了」。
+ */
+const EMPTY_ANSWER = '本轮没有文字答复。'
 
 /** 内存订阅 + 持久化 run 记录。 */
 export class RunHub {
@@ -284,7 +292,10 @@ export class RunHub {
       // 给 `#finalizeRun` 判终态用：`run.end` 只是视图，库里那条才是权威——任务若没来得及发
       // `run.end`，这条来由是唯一还能说明「它是被中止的」的记录。
       state.stopReason ??= reason
-      state.controller.abort(reason)
+      // abort 的来由取**已定下的**那个，而不是这一个码：人的处置（驳回/取消）写进库之后就是
+      // 这次 run 的结局，哪怕 gate 那边先按到期结掉了等待——`signal.reason` 会随 abort 一起
+      // 落进 `run.end.reason` 与历史记录，界面据此说「你驳回了」还是「等到超时」。
+      state.controller.abort(state.stopReason ?? reason)
     }
 
     state.emit = emitAndStopAfterToolResult
@@ -316,6 +327,9 @@ export class RunHub {
         if (state.writeError) failed = true
         await this.#settle(state, failed)
       } finally {
+        // 兜底：收口路径若在放行之前抛了（`#recoverTerminalWrite` 之外的分支），订阅者也不能
+        // 永远等不到终点。正常情况下 `#finish` 已经放过，这里是一次空操作。
+        releaseTerminalEvent(state)
         state.done = true
         for (const listener of [...state.endListeners]) {
           try {
@@ -394,11 +408,13 @@ export class RunHub {
    */
   async #finish(state: RunState, status: TaskStatus, patch: { endedAt: string; errorCode?: ErrorCode }): Promise<void> {
     state.terminalTarget = status
-    if (!(await this.#store.finalize(state.id, status, patch))) return
-    state.status = status
-    // 历史写入排在终态之后、run 离开内存之前：`await run.finished` 因此是「这一轮的两条消息已可见」
-    // 的读己之写屏障，测试与客户端都不需要轮询。
+    // 先写这一轮的两条消息，再落终态：任何看见终态的人（库轮询、`run.finished`、测试探针）
+    // 都该能立刻读到它们。写失败只留痕不改终态（`#recordConversation` 自己的约定）。
     await this.#recordConversation(state, status, patch.errorCode)
+    if (await this.#store.finalize(state.id, status, patch)) state.status = status
+    // `run.end` 到这里才出门：看到它的订阅者立刻读历史，读到的必须已经是这一轮的两条消息。
+    // 无论上面写没写成功都放行——事件流不能因为库那边失败而永远收不了尾。
+    releaseTerminalEvent(state)
   }
 
   /**
@@ -419,11 +435,13 @@ export class RunHub {
     // 未完成那一档的答复就是一句记录体的话（自带括注与句号），不再加前缀：
     // 这句话会被下一轮原样读回 prompt，任何额外包装都会活成「包装」而不是那一轮的结局。
     const answer = status === 'Completed' ? this.#answerText(state) : this.#incompleteSentence(status, errorCode, state.stopReason)
+    // 只调了工具、没吐一个字：写完那两条消息就收口，答复位留空会让下一轮注入出 `结论：` 的空壳。
+    const recorded = answer.trim() === '' ? EMPTY_ANSWER : answer
 
     try {
       await this.#store.appendMessages(conversationId, [
         { role: 'user', content: state.input, runId: state.id, createdAt: at },
-        { role: 'assistant', content: answer, runId: state.id, createdAt: at },
+        { role: 'assistant', content: recorded, runId: state.id, createdAt: at },
       ])
     } catch (error) {
       this.#logger?.warn({ err: error, runId: state.id, conversationId, failure: 'messageWrite' }, '会话消息写入失败：run 终态已写，历史少这一轮')

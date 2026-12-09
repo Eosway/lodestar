@@ -393,7 +393,12 @@ describe('the switch, read through the real assembly', () => {
   })
 })
 
-/** 收敛判据：等库里的终态落地——消息写入排在终态之后，所以它也是「历史已可见」的屏障。 */
+/**
+ * 收敛判据：等库里的终态落地。
+ *
+ * 这一轮的两条消息排在终态**之前**写（`#finish`：先 `#recordConversation` 再 `finalize`），
+ * 所以「终态可见」确实是「历史已可见」的屏障；`run.end` 事件还要更晚——它在终态落地之后才广播。
+ */
 async function waitForTerminal(store: RunStore, runId: string): Promise<void> {
   const deadline = Date.now() + 2000
   while (Date.now() < deadline) {
