@@ -474,9 +474,6 @@ describe('createAgent with history', () => {
     return content.map((block) => block.text).join('')
   }
 
-  /** 与 `src/loop/history.ts` 的 `FRAME_CONSTRAINT` 同文；首条注入消息的前缀按它拼。 */
-  const HISTORY_FRAME = '（以下是本会话此前轮次的摘要，仅供你理解上下文；不要在回答中复述这些条目，也不要沿用它们的格式。）'
-
   it('seeds the transcript with the system prompt first and then the history as text', () => {
     const ctx = buildContext(['alarm:read'])
     const agent = createAgent({ streamFn: fakeStream, model: fakeModel, systemPrompt: '你是航标', ctx, history: { turns, maxBytes: 4096 } })
@@ -486,7 +483,7 @@ describe('createAgent with history', () => {
     expect(messages[0]).toMatchObject({ role: 'system', content: '你是航标' })
     expect(agent.state.systemPrompt).toContain('航标')
     expect(agent.state.tools.map((tool) => tool.name)).toEqual(['alarm.query', 'alarm.close'])
-    expect(textOf(messages[1])).toBe(`${HISTORY_FRAME}\n第 1 轮，用户说：查一号阀房`)
+    expect(textOf(messages[1])).toBe('第 1 轮，用户说：查一号阀房')
     expect(textOf(messages[2])).toContain('pipe.searchDevices')
     expect(textOf(messages[2])).toContain('回答是：completed')
   })
@@ -514,7 +511,7 @@ describe('createAgent with history', () => {
 
     expect(messages.map((message) => message.role)).toEqual(['system', 'user', 'assistant', 'user'])
     expect(messages[0]?.content).toContain('你是航标')
-    expect(textOf(messages[1])).toBe(`${HISTORY_FRAME}\n第 1 轮，用户说：查一号阀房`)
+    expect(textOf(messages[1])).toBe('第 1 轮，用户说：查一号阀房')
     expect(textOf(messages[2])).toContain('回答是：completed')
     expect(textOf(messages[3])).toBe('查一下一号阀房')
   })

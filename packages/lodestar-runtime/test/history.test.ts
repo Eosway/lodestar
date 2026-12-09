@@ -24,17 +24,14 @@ const threeTurns: readonly HistoryTurn[] = [searchTurn, plainTurn, failedTurn]
 /**
  * 三条预算常量都用渲染后的真实字节数算（UTF-8），算式写在注释里，渲染文本一改就跟着改。
  *
- * - 单轮：t1 = 103、t2 = 71、t3 = 90 字节；约束句 147 字节；省略说明 30 字节。
- * - `FULL_BYTES` = 147 + 1 + 103 + 71 + 90 = 412（约束句 + 换行 + 三轮）
- * - `FROM_SECOND_BYTES` = 30 + 1 + 147 + 1 + 71 + 90 = 340（省略说明 + 换行 + 约束句 + 换行 + 后两轮）
- * - `FROM_THIRD_BYTES` = 30 + 1 + 147 + 1 + 90 = 269（省略说明 + 换行 + 约束句 + 换行 + 最后一轮）
+ * - 单轮：t1 = 103、t2 = 71、t3 = 90 字节；省略说明 30 字节。
+ * - `FULL_BYTES` = 103 + 71 + 90 = 264（三轮，没有固定前缀）
+ * - `FROM_SECOND_BYTES` = 30 + 1 + 71 + 90 = 192（省略说明 + 换行 + 后两轮）
+ * - `FROM_THIRD_BYTES` = 30 + 1 + 90 = 121（省略说明 + 换行 + 最后一轮）
  */
-const FULL_BYTES = 412
-const FROM_SECOND_BYTES = 340
-const FROM_THIRD_BYTES = 269
-
-/** 与 `src/loop/history.ts` 的 `FRAME_CONSTRAINT` 同文；首条消息的前缀按它拼。 */
-const FRAME = '（以下是本会话此前轮次的摘要，仅供你理解上下文；不要在回答中复述这些条目，也不要沿用它们的格式。）'
+const FULL_BYTES = 264
+const FROM_SECOND_BYTES = 192
+const FROM_THIRD_BYTES = 121
 
 function textOf(message: unknown): string {
   const content = (message as { content: unknown }).content
@@ -47,7 +44,7 @@ describe('toAgentMessages', () => {
     const messages = toAgentMessages([plainTurn], 1024)
 
     expect(messages).toEqual([
-      { role: 'user', content: `${FRAME}\n第 1 轮，用户说：再查二号`, timestamp: 0 },
+      { role: 'user', content: '第 1 轮，用户说：再查二号', timestamp: 0 },
       {
         role: 'assistant',
         content: [{ type: 'text', text: '上一轮我的回答是：rejected' }],
@@ -72,7 +69,7 @@ describe('toAgentMessages', () => {
     const kept = toAgentMessages(threeTurns, FULL_BYTES - 1)
 
     expect(kept).toHaveLength(4)
-    expect(textOf(kept[0])).toBe(`（更早的 1 轮已省略）\n${FRAME}\n第 2 轮，用户说：再查二号`)
+    expect(textOf(kept[0])).toBe('（更早的 1 轮已省略）\n第 2 轮，用户说：再查二号')
     expect(textOf(kept[3])).toContain('回答是：failed')
   })
 
@@ -86,7 +83,7 @@ describe('toAgentMessages', () => {
     const messages = toAgentMessages(threeTurns, FROM_THIRD_BYTES - 1)
 
     expect(messages).toHaveLength(2)
-    expect(textOf(messages[0])).toBe(`（更早的 2 轮已省略）\n${FRAME}\n第 3 轮，用户说：关掉一号`)
+    expect(textOf(messages[0])).toBe('（更早的 2 轮已省略）\n第 3 轮，用户说：关掉一号')
   })
 
   it('keeps the newest turn even when it alone exceeds the budget', () => {
@@ -129,15 +126,11 @@ describe('toAgentMessages', () => {
     expect(assistant).toBe('上一轮我的回答是：rejected')
   })
 
-  it('opens the first message with the omission note, then the framing constraint', () => {
-    const first = textOf(toAgentMessages(threeTurns, FROM_SECOND_BYTES)[0])
+  it('opens the first kept message with the omission note, and only that one', () => {
+    const messages = toAgentMessages(threeTurns, FROM_SECOND_BYTES)
 
-    expect(first.startsWith(`（更早的 1 轮已省略）\n${FRAME}\n`)).toBe(true)
-    expect(first.indexOf('（更早的 1 轮已省略）')).toBeLessThan(first.indexOf(FRAME))
-  })
-
-  it('states the constraint on the first message even when nothing was dropped', () => {
-    expect(textOf(toAgentMessages([plainTurn], 4096)[0])).toBe(`${FRAME}\n第 1 轮，用户说：再查二号`)
+    expect(textOf(messages[0])).toBe('（更早的 1 轮已省略）\n第 2 轮，用户说：再查二号')
+    expect(textOf(messages[2])).toBe('第 3 轮，用户说：关掉一号')
   })
 
   it('keeps step summaries out of the rendered text entirely', () => {

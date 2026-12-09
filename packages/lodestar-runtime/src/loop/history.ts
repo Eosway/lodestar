@@ -31,14 +31,6 @@ const HISTORY_ORIGIN = { api: 'lodestar-history', provider: 'lodestar', model: '
 // 历史不是本次运行的产出：时间戳固定，注入面的字节不随墙钟漂移。
 const HISTORY_TIMESTAMP = 0
 
-/**
- * 帧层约束：只加在第一条注入消息前。
- *
- * 「不要复述」这一句是给模型的显式前提——注入文本再干净，模型仍可能把「摘要」当成待续写的
- * 体裁；把它的性质写清楚，比在渲染里不断减少信息更有效。
- */
-const FRAME_CONSTRAINT = '（以下是本会话此前轮次的摘要，仅供你理解上下文；不要在回答中复述这些条目，也不要沿用它们的格式。）'
-
 const encoder = new TextEncoder()
 
 function byteLength(text: string): number {
@@ -117,19 +109,8 @@ function omissionNote(dropped: number): string {
   return `（更早的 ${dropped} 轮已省略）`
 }
 
-/**
- * 第一条注入消息的固定前缀：约束句恒在，省略提示（只丢了更早轮次时）排在它之前。
- *
- * 约束句用系统口吻写死在这里而不是塞进 system prompt：它描述的是**这段注入文本**的性质，
- * 跟着历史一起进上下文才不会被别的提示词冲掉。
- */
-function framePrefix(first: number): string {
-  return first === 0 ? FRAME_CONSTRAINT : `${omissionNote(first)}\n${FRAME_CONSTRAINT}`
-}
-
 function sizeOf(rendered: readonly RenderedTurn[], first: number): number {
-  // 前缀本身也要计入预算（含它与首条 user 文本之间的换行），否则注入文本会静默超预算。
-  let bytes = byteLength(framePrefix(first)) + 1
+  let bytes = first === 0 ? 0 : byteLength(omissionNote(first)) + 1
   for (const turn of rendered.slice(first)) bytes += byteLength(turn.user) + byteLength(turn.assistant)
   return bytes
 }
@@ -150,8 +131,6 @@ function assistantMessage(text: string): AgentMessage {
  *
  * 超预算时保留最近轮、丢弃最早轮，并在第一条留下的 user 文本前写明省略了几轮；
  * 最新一轮即使单独超预算也保留——否则预算会静默退化成「这一轮没有历史」。
- *
- * 第一条消息前还恒有一句帧层约束（见 `FRAME_CONSTRAINT`），它同样计入预算。
  */
 export function toAgentMessages(turns: readonly HistoryTurn[], maxBytes: number): AgentMessage[] {
   assertTurns(turns)
@@ -161,10 +140,10 @@ export function toAgentMessages(turns: readonly HistoryTurn[], maxBytes: number)
   let first = 0
   while (first < rendered.length - 1 && sizeOf(rendered, first) > maxBytes) first += 1
 
-  const prefix = framePrefix(first)
+  const note = first === 0 ? undefined : omissionNote(first)
   const messages: AgentMessage[] = []
   rendered.slice(first).forEach((turn, offset) => {
-    const user = offset === 0 ? `${prefix}\n${turn.user}` : turn.user
+    const user = offset === 0 && note !== undefined ? `${note}\n${turn.user}` : turn.user
     messages.push({ role: 'user', content: user, timestamp: HISTORY_TIMESTAMP })
     messages.push(assistantMessage(turn.assistant))
   })
