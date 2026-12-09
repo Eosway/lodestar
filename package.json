@@ -6,13 +6,13 @@
   "author": "yangxu52",
   "license": "Apache-2.0",
   "type": "module",
-  "homepage": "https://github.com/eosway/lodestar",
+  "homepage": "https://github.com/Eosway/lodestar",
   "bugs": {
-    "url": "https://github.com/eosway/lodestar/issues"
+    "url": "https://github.com/Eosway/lodestar/issues"
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/eosway/lodestar.git"
+    "url": "git+https://github.com/Eosway/lodestar.git"
   },
   "scripts": {
     "build": "pnpm -r --if-present build",

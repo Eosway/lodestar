@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.3.0-rc.1](https://github.com/Eosway/lodestar/compare/lodestar-client@0.2.0...lodestar-client@0.3.0-rc.1) (2026-12-09)
+
+_The client speaks the narrowed confirmation call — `confirm`/`reject` instead of `comment` — gains a typed surface for the conversation endpoints, and names every wire error code._
+
+### ⚠ BREAKING CHANGES
+
+- **narrow the confirmation call to confirm/reject**
+
+### Features
+
+- narrow the confirmation call to confirm/reject ([0b59c0d](https://github.com/eosway/lodestar/commit/0b59c0d75bc50b346d876b03cdff8d01f6fd544d))
+- give the conversation endpoints a typed surface ([d443943](https://github.com/eosway/lodestar/commit/d44394350fdc41725d496ca5606c1fa457a970e2))
+- name every wire error code, and guard the list structurally ([8582943](https://github.com/eosway/lodestar/commit/8582943443506270fd892c5de309cc9eee7580bd))
+
 ## [0.2.0](https://github.com/eosway/lodestar/compare/lodestar-client@0.1.0...lodestar-client@0.2.0) (2026-12-08)
 
 _First stable release of the 0.2 line: folds in everything from `0.2.0-rc.1` and `0.2.0-rc.2`._

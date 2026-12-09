@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.3.0-rc.1](https://github.com/Eosway/lodestar/compare/lodestar-vue@0.2.0...lodestar-vue@0.3.0-rc.1) (2026-12-09)
+
+_The panel keeps a conversation across turns and can start a new one explicitly, and its confirmation helper follows the narrowed `confirm`/`reject` call._
+
+### ⚠ BREAKING CHANGES
+
+- **narrow the confirmation call to confirm/reject**
+
+### Features
+
+- narrow the confirmation call to confirm/reject ([0b59c0d](https://github.com/eosway/lodestar/commit/0b59c0d75bc50b346d876b03cdff8d01f6fd544d))
+- continue the current conversation and open a new one explicitly ([580e07a](https://github.com/eosway/lodestar/commit/580e07a8ccef88b61c0dc93e2b26dc43a556f76c))
+- keep a conversation across turns and rebuild one on demand ([3aa7088](https://github.com/eosway/lodestar/commit/3aa70883ce02e87e460ddd2185ae24b9252ee8c6))
+
 ## [0.2.0](https://github.com/eosway/lodestar/compare/lodestar-vue@0.1.0...lodestar-vue@0.2.0) (2026-12-08)
 
 _First stable release of the 0.2 line: folds in everything from `0.2.0-rc.1` and `0.2.0-rc.2`._

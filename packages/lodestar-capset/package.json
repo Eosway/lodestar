@@ -1,13 +1,13 @@
 {
   "name": "@eosway/lodestar-capset",
-  "version": "0.2.0",
+  "version": "0.3.0-rc.1",
   "description": "Authoring kit for Lodestar capsets: types and define helpers for tools, bindings and capset manifests.",
   "type": "module",
   "license": "Apache-2.0",
-  "homepage": "https://github.com/eosway/lodestar",
+  "homepage": "https://github.com/Eosway/lodestar",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/eosway/lodestar.git",
+    "url": "git+https://github.com/Eosway/lodestar.git",
     "directory": "packages/lodestar-capset"
   },
   "main": "./dist/index.js",

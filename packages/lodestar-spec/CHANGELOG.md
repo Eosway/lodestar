@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.3.0-rc.1](https://github.com/Eosway/lodestar/compare/lodestar-spec@0.2.0...lodestar-spec@0.3.0-rc.1) (2026-12-09)
+
+_Settles the wire contract for conversations: `run.start.conversationId` becomes optional, the runId stand-in is banned, the confirmation decision and record vocabularies are owned here, and the history trace is typed where events are emitted._
+
+### ⚠ BREAKING CHANGES
+
+- **make run.start conversationId optional and ban the runId stand-in**
+- **own the confirmation decision and record vocabularies**
+
+### Features
+
+- type the history trace and bind payloads at the emit boundary ([69f71bc](https://github.com/eosway/lodestar/commit/69f71bc7aab483ff8d9161346ad899e1205b0a98))
+- make run.start conversationId optional and ban the runId stand-in ([42be032](https://github.com/eosway/lodestar/commit/42be0323164d5cb5d3fa5214a7fda21fa1ce65f2))
+- own the confirmation decision and record vocabularies ([bad0410](https://github.com/eosway/lodestar/commit/bad04105c10ae422b5e02c0e785290592e861980))
+
 ## [0.2.0](https://github.com/eosway/lodestar/compare/lodestar-spec@0.1.0...lodestar-spec@0.2.0) (2026-12-08)
 
 _First stable release of the 0.2 line: folds in everything from `0.2.0-rc.1` and `0.2.0-rc.2`._

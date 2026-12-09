@@ -1,13 +1,13 @@
 {
   "name": "@eosway/lodestar-vue",
-  "version": "0.2.0",
+  "version": "0.3.0-rc.1",
   "description": "Headless Vue 3 bindings for Lodestar: the useLodestarTaskRun composable and its types, with no rendering components.",
   "type": "module",
   "license": "Apache-2.0",
-  "homepage": "https://github.com/eosway/lodestar",
+  "homepage": "https://github.com/Eosway/lodestar",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/eosway/lodestar.git",
+    "url": "git+https://github.com/Eosway/lodestar.git",
     "directory": "packages/lodestar-vue"
   },
   "main": "./dist/index.js",

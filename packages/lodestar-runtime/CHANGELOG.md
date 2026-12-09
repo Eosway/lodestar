@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.3.0-rc.1](https://github.com/Eosway/lodestar/compare/lodestar-runtime@0.2.0...lodestar-runtime@0.3.0-rc.1) (2026-12-09)
+
+_Rejecting a confirmation now ends the run and the `confirmations.comment` column is gone; structured history arrives through `initialState.messages`, with its trace typed at the emit boundary._
+
+### ⚠ BREAKING CHANGES
+
+- **end the run on reject and drop the confirmations.comment column**
+
+### Features
+
+- end the run on reject and drop the confirmations.comment column ([d9b129d](https://github.com/eosway/lodestar/commit/d9b129d51e8c0538adbbdb37f32ba6d64c862b4b))
+- accept structured history through initialState.messages ([affbbfd](https://github.com/eosway/lodestar/commit/affbbfd9c1644648edab6e50dea536a4751cc71a))
+- type the history trace and bind payloads at the emit boundary ([69f71bc](https://github.com/eosway/lodestar/commit/69f71bc7aab483ff8d9161346ad899e1205b0a98))
+
 ## [0.2.0](https://github.com/eosway/lodestar/compare/lodestar-runtime@0.1.0...lodestar-runtime@0.2.0) (2026-12-08)
 
 _First stable release of the 0.2 line: folds in everything from `0.2.0-rc.1` and `0.2.0-rc.2`._

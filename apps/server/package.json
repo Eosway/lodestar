@@ -1,6 +1,6 @@
 {
   "name": "@eosway/lodestar-server",
-  "version": "0.2.0",
+  "version": "0.3.0-rc.1",
   "private": true,
   "description": "可部署的服务外壳：模型装配、HTTP 路由与 SSE 推送。",
   "type": "module",

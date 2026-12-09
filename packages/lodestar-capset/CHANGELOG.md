@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.3.0-rc.1](https://github.com/Eosway/lodestar/compare/lodestar-capset@0.2.0...lodestar-capset@0.3.0-rc.1) (2026-12-09)
+
+_The capability surface itself is unchanged; this release republishes it so `@eosway/lodestar-core` and `@eosway/lodestar-spec` resolve to the `0.3.0-rc.1` line._
+
 ## [0.2.0](https://github.com/eosway/lodestar/compare/lodestar-capset@0.1.0...lodestar-capset@0.2.0) (2026-12-08)
 
 _First stable release of the 0.2 line: folds in everything from `0.2.0-rc.1` and `0.2.0-rc.2`._
