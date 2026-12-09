@@ -169,11 +169,24 @@ describe('compose: settings parsing, where an illegal setting must die before th
     expect(settings.writeToolsMode).toBe('off')
     expect(settings.scopePolicy).toBe('off')
     expect(settings.identityMode).toBe('header')
-    // 历史注入与它三个上限：缺省必须与说明书一致，且**默认关闭**（打开等于换掉模型看到的内容）。
-    expect(settings.historyInjection).toBe('off')
+    // 历史注入与它三个上限：缺省必须与说明书一致。开关**默认开**（多轮是面板的常态，
+    // 真机 A/B 对照见 `.local/inbox/e2e-multiturn-rc1.md`），要单轮得显式写 `off`。
+    expect(settings.historyInjection).toBe('on')
     expect(settings.historyMaxTurns).toBe(5)
     expect(settings.historyMaxMessages).toBe(20)
     expect(settings.historyMaxBytes).toBe(8192)
+  })
+
+  it('an explicit LODESTAR_HISTORY_INJECTION=off is the only way back to single-turn semantics', () => {
+    // 缺省是 `on`（见上一条）；`off` 得由运维明写，写错立刻在解析期炸掉，不靠「猜他要什么」。
+    expect(readSettings(env({ LODESTAR_HISTORY_INJECTION: 'off' })).settings.historyInjection).toBe('off')
+  })
+
+  it('an illegal LODESTAR_HISTORY_INJECTION dies at parse time instead of silently becoming the default', () => {
+    // 这张卡叫它「回落」，但历史注入走的是 `requireEnum`：非法值抛 `EnvError`，
+    // 既不会静默变成 `on` 也不会变成 `off`。静默回落会让「我明明写了 off」变成一句无人知晓的注入。
+    expect(() => readSettings(env({ LODESTAR_HISTORY_INJECTION: 'maybe' })).settings).toThrow(EnvError)
+    expect(() => readSettings(env({ LODESTAR_HISTORY_INJECTION: 'maybe' })).settings).toThrow('LODESTAR_HISTORY_INJECTION')
   })
 
   it('explicit settings override the defaults: the wall clock and step limit must both come from env', () => {

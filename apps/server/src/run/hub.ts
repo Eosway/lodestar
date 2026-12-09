@@ -86,7 +86,7 @@ const INCOMPLETE_ERROR = '执行出错'
 /**
  * 完成了但一个字也没说时的记录体。
  *
- * 空答复不是「没有内容可记」：下一轮把它读回 prompt 时会渲染成 `结论：` 这样一个空壳，
+ * 空答复不是「没有内容可记」：下一轮把它读回 prompt 时会渲染成 `上一轮我的回答是：` 后面跟着一片空白，
  * 读的人（模型与用户）分不清那是「任务说完了没话说」还是「记录丢了」。
  */
 const EMPTY_ANSWER = '本轮没有文字答复。'
@@ -439,7 +439,8 @@ export class RunHub {
     // 未完成那一档的答复就是一句记录体的话（自带括注与句号），不再加前缀：
     // 这句话会被下一轮原样读回 prompt，任何额外包装都会活成「包装」而不是那一轮的结局。
     const answer = status === 'Completed' ? this.#answerText(state) : this.#incompleteSentence(status, errorCode, state.stopReason)
-    // 只调了工具、没吐一个字：写完那两条消息就收口，答复位留空会让下一轮注入出 `结论：` 的空壳。
+    // 只调了工具、没吐一个字：写完那两条消息就收口，答复位留空会让下一轮注入出
+    // `上一轮我的回答是：` 后面什么都没有的空壳。
     const recorded = answer.trim() === '' ? EMPTY_ANSWER : answer
 
     try {

@@ -103,7 +103,7 @@ export const ENV_INVENTORY: readonly EnvVarEntry[] = [
     purpose: '数据范围闸门：`require` 要求每个端点声明 `dataScope`，`off` 只统计不拦。',
   },
   { name: 'LODESTAR_WRITE_TOOLS', group: 'service', required: false, default: 'off', purpose: '写类工具开关：`off` 时写工具不注册给模型，`on` 才放开。' },
-  // ── 多轮历史注入：默认关闭，三个上限各自可配（`decision 53 §3.2`）。
+  // ── 多轮历史注入：默认开启，三个上限各自可配（`decision 53 §3.2`）。
   {
     name: 'LODESTAR_HISTORY_INJECTION',
     group: 'service',

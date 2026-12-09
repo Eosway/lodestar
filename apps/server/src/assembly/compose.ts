@@ -195,8 +195,9 @@ export async function compose(input: ComposeInput): Promise<Composed> {
     confirmations: confirmations === undefined ? undefined : hub,
     readStatus: (runId) => hub.status(runId),
     logger,
-    // 历史注入：开关关着时**这个键不出现**——runner 因此连库都不读一次，
-    // 「默认关」不只是「不注入」，而是连这条代码路径都不进（与加这个功能之前同一份装配）。
+    // 历史注入：开关关着时**这个键不出现**——runner 因此连库都不读一次。
+    // 「关」不只是「不注入」，而是连这条代码路径都不进（与加这个功能之前同一份装配）；
+    // 缺省是「开」（多轮是面板的常态），要单轮语义得显式写 `LODESTAR_HISTORY_INJECTION=off`。
     ...(settings.historyInjection === 'on'
       ? {
           history: {

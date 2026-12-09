@@ -217,7 +217,7 @@ describe('loadHistory', () => {
 })
 
 describe('the history is injected only when the switch is on', () => {
-  it('without LODESTAR_HISTORY_INJECTION the second turn carries no messages key at all', async () => {
+  it('when the runner gets no history wiring the second turn carries no messages key at all', async () => {
     const store = new MemoryRunStore()
     await store.createConversation(conversation('conv-1'))
     await seedTurn(store, 'conv-1', { runId: 'r1', question: '第一问', answer: '第一答' })
@@ -240,10 +240,10 @@ describe('the history is injected only when the switch is on', () => {
 
     expect(messages).toHaveLength(2)
     expect(messages[0]?.role).toBe('user')
-    expect(messages[0]?.text.startsWith('【历史第 1 轮 · 用户】')).toBe(true)
+    expect(messages[0]?.text).toContain('第 1 轮，用户说：')
     expect(messages[0]?.text).toContain('报警为什么这么多')
     expect(messages[1]?.role).toBe('assistant')
-    expect(messages[1]?.text).toContain('结论：因为三号机组在检修')
+    expect(messages[1]?.text).toContain('回答是：因为三号机组在检修')
     // 轮数与丢弃数进 run.start；字节数不进（字节裁断只有 runtime 知道）。
     expect(turn.start.history).toEqual({ turns: 1, dropped: 0 })
   })
@@ -293,7 +293,9 @@ describe('the injected text', () => {
     const turn = await runTurn(buildRunner({ history: wiring(store) }), 'run-2', '还有别的吗', { conversationId: 'conv-1', routes: [{ path: '/a' }] })
     const assistant = injectedMessages(turn.initialState)[1]?.text ?? ''
 
-    expect(assistant).toContain('· alarm.close → ok：12ms')
+    // 只留工具名与结局：耗时串不进文本（对下一轮没有信息量），参数与路由更不许进。
+    expect(assistant).toContain('上一轮我调用了 alarm.close')
+    expect(assistant).not.toContain('12ms')
     expect(assistant).not.toContain('S3CRET-CANARY')
     // routes 是每轮一次的运行期选项：上一轮选了哪些页面，与下一轮的可跳转范围无关。
     expect(assistant).not.toContain('/a')
@@ -361,12 +363,13 @@ describe('the switch, read through the real assembly', () => {
     dataScopes: { endpoints: [], undeclared: [], global: [], unsourced: [] },
   } as never
 
-  it('with no LODESTAR_HISTORY_INJECTION the assembled runner carries no history wiring at all', async () => {
+  it('with LODESTAR_HISTORY_INJECTION=off the assembled runner carries no history wiring at all', async () => {
     const store = new MemoryRunStore()
     await store.createConversation(conversation('conv-1'))
     await seedTurn(store, 'conv-1', { runId: 'r1', question: '第一问', answer: '第一答' })
 
-    const composed = await compose({ settings: readSettings(baseEnv).settings, capset, store, logger: quietLogger as never })
+    const offEnv = { ...baseEnv, LODESTAR_HISTORY_INJECTION: 'off' }
+    const composed = await compose({ settings: readSettings(offEnv).settings, capset, store, logger: quietLogger as never })
     composed.reconcileLoop.stop()
 
     // 开关在装配层就要关住：runner 拿到 `history` 才会去读库，不给这个键＝连库都不读。
@@ -533,9 +536,9 @@ describe('the sentence a failed turn leaves in history', () => {
     const turn = await runTurn(buildRunner({ history: wiring(store) }), 'run-2', '那换个办法', { conversationId: 'conv-1' })
     const messages = injectedMessages(turn.initialState)
 
-    // 被中止的一轮：用户那句话进 user 消息，结论里只有中止来由。
+    // 被中止的一轮：用户那句话进 user 消息，回答位只有中止来由（这一轮没有工具名可报）。
     expect(messages[0]?.text).toContain('关掉告警')
-    expect(messages[1]?.text).toContain('结论：')
+    expect(messages[1]?.text).toContain('回答是：')
     expect(messages[1]?.text).toContain('用户驳回了确认')
     expect(messages[1]?.text).toContain('user_rejected')
     expect(messages[1]?.text).toContain('（user_rejected）')

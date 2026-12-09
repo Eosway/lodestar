@@ -56,7 +56,13 @@ export const WRITE_TOOLS: EnumSetting<WriteToolsMode> = {
   describe: (raw) => `环境变量 LODESTAR_WRITE_TOOLS 只能是 ${WRITE_TOOLS_VALUES.join(' 或 ')}：${String(raw)}`,
 }
 
-/** 历史注入开关的取值：默认 `off`——注入会改变模型看到的内容，必须是显式 opt-in。 */
+/**
+ * 历史注入开关的取值：默认 `on`。
+ *
+ * 真机 A/B 对照（`.local/inbox/e2e-multiturn-rc1.md`）：同一句「那 4 号呢」，`on` 时 8 次工具调用
+ * 并查出 4 号，`off` 时零调用、只反问「没接到前面那句」。面板是按多轮做的，默认不给历史
+ * 等于把多轮做成「问一答一」，所以**缺省给历史**；要回到单轮语义得显式写 `off`。
+ */
 export type HistoryInjectionMode = 'off' | 'on'
 
 export const HISTORY_INJECTION_VALUES: readonly HistoryInjectionMode[] = ['off', 'on']
@@ -65,7 +71,7 @@ export const HISTORY_INJECTION_VALUES: readonly HistoryInjectionMode[] = ['off',
 export const HISTORY_INJECTION: EnumSetting<HistoryInjectionMode> = {
   variable: 'LODESTAR_HISTORY_INJECTION',
   allowed: HISTORY_INJECTION_VALUES,
-  fallback: 'off',
+  fallback: 'on',
   describe: (raw) => `环境变量 LODESTAR_HISTORY_INJECTION 只能是 ${HISTORY_INJECTION_VALUES.join(' 或 ')}：${String(raw)}`,
 }
 
