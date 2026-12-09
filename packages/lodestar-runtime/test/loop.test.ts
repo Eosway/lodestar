@@ -441,6 +441,31 @@ describe('createAgent', () => {
   })
 })
 
+describe('createAgent with thinking level', () => {
+  beforeEach(() => {
+    recorded.initialStates.length = 0
+  })
+
+  it('writes no thinkingLevel key when none is given, so pi keeps its own default', () => {
+    const ctx = buildContext(['alarm:read'])
+    const agent = createAgent({ streamFn: fakeStream, model: fakeModel, systemPrompt: '你是航标', ctx })
+
+    const [initialState] = recorded.initialStates
+    // 缺省是结构事实：pi 读 `initialState?.thinkingLevel ?? "off"`，写 `undefined` 与不写走同一分支，取值断言分辨不出来。
+    expect(Object.hasOwn(initialState as object, 'thinkingLevel')).toBe(false)
+    expect(agent.state.thinkingLevel).toBe('off')
+  })
+
+  it('hands the requested thinking level to pi', () => {
+    const ctx = buildContext(['alarm:read'])
+    const agent = createAgent({ streamFn: fakeStream, model: fakeModel, systemPrompt: '你是航标', ctx, thinkingLevel: 'low' })
+
+    const [initialState] = recorded.initialStates
+    expect((initialState as { thinkingLevel?: string }).thinkingLevel).toBe('low')
+    expect(agent.state.thinkingLevel).toBe('low')
+  })
+})
+
 /**
  * 取第一份真正发给模型的上下文：streamFn 记录后立刻抛错，测试不模拟网络。
  * 这是「历史确实进了请求」与「转录形状」之间唯一可信的接缝——`agent.state` 只说明状态，不说明载荷。
