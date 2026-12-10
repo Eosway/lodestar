@@ -150,7 +150,22 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
         // 增量页带回这一轮刚落库的 user / assistant：认领本地那条（换成条目 id），不要另画一条。
         const claimed = messages.value.findIndex((candidate) => localId(candidate.id) && claims(message, candidate))
         if (claimed >= 0) {
-          messages.value[claimed] = message
+          // 一个答复可能被流切成几段、各成一条本地气泡（`message.end` 之后再来 `message.delta` 会新开一条）：
+          // 认领第一条之后，紧跟其后的同轮残段都已经在整段正文里，不一并收掉就会把同一句话说两遍。
+          const fragments = messages.value
+            .slice(claimed + 1)
+            .filter(
+              (candidate) => candidate.role === 'assistant' && localId(candidate.id) && candidate.text.length > 0 && message.text.includes(candidate.text)
+            )
+          if (fragments.length === 0) {
+            messages.value[claimed] = message
+            known.add(message.id)
+            continue
+          }
+          const kept = messages.value.filter((candidate, index) => index !== claimed && !fragments.includes(candidate))
+          const insertAt = messages.value.slice(0, claimed).filter((candidate) => !fragments.includes(candidate)).length
+          kept.splice(insertAt, 0, message)
+          messages.value = kept
           known.add(message.id)
           continue
         }

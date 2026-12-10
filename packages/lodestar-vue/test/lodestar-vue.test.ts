@@ -2610,4 +2610,36 @@ describe('multi-turn: the conversation id, accumulation across rounds, and resto
     expect(run.messages.value.map((message) => message.text)).toEqual(['历史', '第二句'])
     scope.stop()
   })
+  it('collapses the segments of one answer when the stored message arrives', async () => {
+    // 真机（面板 D3）：一轮答复被切成两段、各成一条本地气泡，条目把整段带回来后，
+    // 只认领第一条会让后半段留在屏上，用户看到同一句话说两遍。
+    const { client, emit } = conversationClient({
+      events: [envelope(1, 'run.start', { conversationId: 'c1' })],
+      hold: true,
+      listItems: async () => ({
+        items: [
+          anItem({ id: 'msg-1', seq: 1, role: 'user', payload: { content: '新问题' } }),
+          anItem({ id: 'msg-2', seq: 2, role: 'assistant', payload: { content: '第一段第二段' } }),
+        ],
+        nextAfter: 2,
+      }),
+    })
+    const { run, scope } = mount(client)
+
+    void run.start('新问题')
+    await flushPromises()
+    emit(envelope(2, 'message.delta', { text: '第一段' }))
+    emit(envelope(3, 'message.end', { text: '第一段' }))
+    emit(envelope(4, 'message.delta', { text: '第二段' }))
+    emit(envelope(5, 'message.end', { text: '第二段' }))
+    await flushPromises()
+    emit(envelope(6, 'item.appended', { conversationId: 'c1', id: 'msg-2', seq: 2, type: 'message', role: 'assistant' }))
+    await flushPromises()
+
+    expect(run.messages.value.map((message) => [message.role, message.text])).toEqual([
+      ['user', '新问题'],
+      ['assistant', '第一段第二段'],
+    ])
+    scope.stop()
+  })
 })
