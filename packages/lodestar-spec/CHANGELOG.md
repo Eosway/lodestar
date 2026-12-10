@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.3.0](https://github.com/Eosway/lodestar/compare/lodestar-spec@0.2.0...lodestar-spec@0.3.0) (2026-12-10)
+
+### ⚠ BREAKING CHANGES
+
+- **delete the prose history channel and the blocking confirmation gate**
+- **make run.start conversationId optional and ban the runId stand-in**
+- **own the confirmation decision and record vocabularies**
+
+### Features
+
+- type the history trace and bind payloads at the emit boundary ([69f71bc](https://github.com/Eosway/lodestar/commit/69f71bc7aab483ff8d9161346ad899e1205b0a98))
+- add the item model for conversations ([852f655](https://github.com/Eosway/lodestar/commit/852f65559a4015641e7c9a11604ef2a3abd46b9d))
+- let item.appended carry the role of a message ([8168d40](https://github.com/Eosway/lodestar/commit/8168d40f41468493dcc293e50404136de19d09be))
+- make run.start conversationId optional and ban the runId stand-in ([42be032](https://github.com/Eosway/lodestar/commit/42be0323164d5cb5d3fa5214a7fda21fa1ce65f2))
+- own the confirmation decision and record vocabularies ([bad0410](https://github.com/Eosway/lodestar/commit/bad04105c10ae422b5e02c0e785290592e861980))
+
+### Code Refactoring
+
+- delete the prose history channel and the blocking confirmation gate ([2c76693](https://github.com/Eosway/lodestar/commit/2c76693f03b1880310d7c4b5db48617f33a39314))
+
 ## [0.3.0-rc.3](https://github.com/Eosway/lodestar/compare/lodestar-spec@0.3.0-rc.2...lodestar-spec@0.3.0-rc.3) (2026-12-10)
 
 _No public API changes in this cycle: the fixes all landed in `lodestar-vue`, so spec republishes to keep the six packages on one version._

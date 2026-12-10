@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.3.0](https://github.com/Eosway/lodestar/compare/lodestar-core@0.2.0...lodestar-core@0.3.0) (2026-12-10)
+
+_No public changes in the 0.3 line: the work landed in the packages built on core, and this release carries `@eosway/lodestar-spec` at `0.3.0` so the dependency graph still resolves._
+
 ## [0.3.0-rc.3](https://github.com/Eosway/lodestar/compare/lodestar-core@0.3.0-rc.2...lodestar-core@0.3.0-rc.3) (2026-12-10)
 
 _No public API changes in this cycle: core republishes only so its `@eosway/lodestar-spec` range points at `0.3.0-rc.3`._

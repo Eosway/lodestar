@@ -1,5 +1,31 @@
 # Changelog
 
+## [0.3.0](https://github.com/Eosway/lodestar/compare/lodestar-client@0.2.0...lodestar-client@0.3.0) (2026-12-10)
+
+### ⚠ BREAKING CHANGES
+
+- **decide approvals by item and resume in a new run**
+- **drop the message and confirmation tables and read history from items alone**
+- **narrow the confirmation call to confirm/reject**
+- **remove the confirmation call and the confirmation state**
+
+### Features
+
+- narrow the confirmation call to confirm/reject ([0b59c0d](https://github.com/Eosway/lodestar/commit/0b59c0d75bc50b346d876b03cdff8d01f6fd544d))
+- give the conversation endpoints a typed surface ([d443943](https://github.com/Eosway/lodestar/commit/d44394350fdc41725d496ca5606c1fa457a970e2))
+- name every wire error code, and guard the list structurally ([8582943](https://github.com/Eosway/lodestar/commit/8582943443506270fd892c5de309cc9eee7580bd))
+- read conversation items and decide approvals ([6bed971](https://github.com/Eosway/lodestar/commit/6bed9710dbe82c1319b511a709b0d597155f031f))
+- decide approvals by item and resume in a new run ([0e12585](https://github.com/Eosway/lodestar/commit/0e1258578cf5fbfb065db2b571e0a69c0bd60efc))
+
+### Bug Fixes
+
+- answer an overflow with the lowercase wire code ([026bdcb](https://github.com/Eosway/lodestar/commit/026bdcb5cf2470a1bb0b01071c90cbb35565d78f))
+
+### Code Refactoring
+
+- remove the confirmation call and the confirmation state ([8dc0f3a](https://github.com/Eosway/lodestar/commit/8dc0f3a9e176e0b4920ea325c658d17f93502d3b))
+- drop the message and confirmation tables and read history from items alone ([f5db8ab](https://github.com/Eosway/lodestar/commit/f5db8abb7b653320b32d92e141b707e9c92d5ce2))
+
 ## [0.3.0-rc.3](https://github.com/Eosway/lodestar/compare/lodestar-client@0.3.0-rc.2...lodestar-client@0.3.0-rc.3) (2026-12-10)
 
 _No public API changes in this cycle: the client contract is untouched; republished to keep the six packages on one version._

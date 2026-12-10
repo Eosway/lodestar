@@ -1,5 +1,34 @@
 # Changelog
 
+## [0.3.0](https://github.com/Eosway/lodestar/compare/lodestar-vue@0.2.0...lodestar-vue@0.3.0) (2026-12-10)
+
+### ⚠ BREAKING CHANGES
+
+- **drop the message and confirmation tables and read history from items alone**
+- **narrow the confirmation call to confirm/reject**
+- **rebuild a conversation from items and decide approvals by item**
+- **remove the confirmation call and the confirmation state**
+
+### Features
+
+- narrow the confirmation call to confirm/reject ([0b59c0d](https://github.com/Eosway/lodestar/commit/0b59c0d75bc50b346d876b03cdff8d01f6fd544d))
+- continue the current conversation and open a new one explicitly ([580e07a](https://github.com/Eosway/lodestar/commit/580e07a8ccef88b61c0dc93e2b26dc43a556f76c))
+- keep a conversation across turns and rebuild one on demand ([3aa7088](https://github.com/Eosway/lodestar/commit/3aa70883ce02e87e460ddd2185ae24b9252ee8c6))
+- rebuild a conversation from items and decide approvals by item ([e03a8eb](https://github.com/Eosway/lodestar/commit/e03a8eb86bc3a7b5a8eab78abd245d3010ba427e))
+
+### Bug Fixes
+
+- close the seven review debts on the run composable ([fbe4eed](https://github.com/Eosway/lodestar/commit/fbe4eed5e9ffd048c17cc8217780566df1118f1d))
+- collapse the segments of one answer into the stored message ([e74c0da](https://github.com/Eosway/lodestar/commit/e74c0da985b1a1b84d0ec084a1cac4dcb550ae3e))
+- keep the approval entry, guard a late decision, and switch conversations cleanly ([4cf2ac2](https://github.com/Eosway/lodestar/commit/4cf2ac29517439d2744ca84ffa5c6f374f9b0601))
+- retry the item read, claim local bubbles, and guard a late conversation ([8ddc475](https://github.com/Eosway/lodestar/commit/8ddc4756532c1ca516870e844a0ff2d65b2b0ecb))
+- settle the resumed run and clear the awaiting flag ([4e14372](https://github.com/Eosway/lodestar/commit/4e143724d29c532b0c03fbcc82e15620490f1a20))
+
+### Code Refactoring
+
+- remove the confirmation call and the confirmation state ([8dc0f3a](https://github.com/Eosway/lodestar/commit/8dc0f3a9e176e0b4920ea325c658d17f93502d3b))
+- drop the message and confirmation tables and read history from items alone ([f5db8ab](https://github.com/Eosway/lodestar/commit/f5db8abb7b653320b32d92e141b707e9c92d5ce2))
+
 ## [0.3.0-rc.3](https://github.com/Eosway/lodestar/compare/lodestar-vue@0.3.0-rc.2...lodestar-vue@0.3.0-rc.3) (2026-12-10)
 
 ### Bug Fixes
