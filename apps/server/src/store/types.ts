@@ -33,6 +33,15 @@ export interface RunRecord {
   readonly conversationId?: string
   /** 归档时间；有值即已逻辑删除。行仍在（详情与审计可读），但事件已清理、列表默认不展示。 */
   readonly archivedAt?: string
+  /**
+   * 这一轮是「人对某条待批调用做了裁决」触发的：指向那条 `function_call` 条目。
+   *
+   * 有它就意味着**本轮没有新的用户输入**（`input` 是空的）：模型接着上一轮被打断的那次
+   * 调用往下走，而不是回答一个新问题。
+   */
+  readonly triggerItemId?: string
+  /** 被这次裁决中断的那一轮；从被触发的条目上抄下来，便于一次查询就串起因果。 */
+  readonly previousRunId?: string
 }
 
 /** 会话消息的角色。只有「人说的」与「助手说的」：工具调用不是一轮对话的内容。 */
@@ -108,6 +117,48 @@ export interface ApprovalItemDraft {
   readonly payload: ItemPayload
   /** 截止时刻（epoch ms）：过期由 sweeper 处理，这里只记下来。 */
   readonly expiresAt: number
+}
+
+/**
+ * 一次审批裁决要做的整件事：改审批列 + 建这一轮 run。
+ *
+ * 合成一个方法与一个事务，是因为不变式 3 要求「裁决落地」与「续做那一轮存在」同时成立：
+ * 先改列再建 run 的两段写法里，第二步失败会留下一条「已批准但没有 run」的条目，
+ * 用户重试时会被告知「已经决定过了」却永远等不到续做。
+ */
+export interface ApprovalDecisionInput {
+  readonly conversationId: string
+  readonly itemId: string
+  readonly decision: 'approve' | 'reject'
+  readonly actorId: string
+  /** 调用方先铸好：铸牌与写 run 要用同一个 id。 */
+  readonly runId: string
+  /** ISO 时刻。 */
+  readonly now: string
+}
+
+export type ApprovalDecisionOutcome =
+  | { readonly outcome: 'created' }
+  | { readonly outcome: 'not_found' }
+  /** 已经有人先决定了；`runId` 是当时建出来的那一轮（查得到才带）。 */
+  | { readonly outcome: 'already_decided'; readonly runId?: string }
+
+/**
+ * 续做出来的那次调用的结果落库：`function_call_output` + 原 `function_call` 的 `completed_at`。
+ *
+ * 两条写必须同一个事务：只有 output 没有 `completed_at` 的条目在重放时会被当成「还在等结果」，
+ * 而只有 `completed_at` 没有 output 的会变成一条没有正文的交换。
+ */
+export interface ApprovalOutputInput {
+  readonly conversationId: string
+  readonly runId: string
+  /** 被续做的那条 `function_call` 条目。 */
+  readonly itemId: string
+  readonly callId: string
+  readonly output: string
+  readonly isError: boolean
+  readonly truncated?: boolean
+  readonly completedAt: string
 }
 
 export interface ConversationFilter {
@@ -474,4 +525,20 @@ export interface RunStore {
    * 没有任何一条路径能分辨「这条会话是忘了写 system」还是「system 被删了」，也就补不回来。
    */
   createConversationWithSystem(record: ConversationRecord, draft: ItemDraft): Promise<Item>
+  /**
+   * 落一次审批裁决并建出续做的那一轮，**同一事务**。
+   *
+   * 守卫顺序是判据的一部分：条目不存在（含「不是本会话的」「类型不是 `function_call`」）→
+   * `not_found`；条件 `UPDATE`（`WHERE approval_status='pending'`）影响 0 行 → 已有人先决定，
+   * 回查「由这条条目触发的那一轮」把它的 id 带回去，重试因此是幂等的（不变式 9）。
+   *
+   * 拒绝也要写 `approval_decided_at`/`approval_decided_by`（不变式 4）：那两列记的是
+   * 「谁在什么时候拍过板」，与拍板的结果是什么无关。
+   */
+  decideApprovalAndCreateRun(input: ApprovalDecisionInput): Promise<ApprovalDecisionOutcome>
+  /**
+   * 续做出来的那次调用的结果：写 `function_call_output` 并给原 `function_call` 补 `completed_at`，
+   * 同一事务。output 那条靠 `(conversation_id, call_id)` 唯一约束幂等（`INSERT OR IGNORE`）。
+   */
+  recordApprovalOutput(input: ApprovalOutputInput): Promise<boolean>
 }

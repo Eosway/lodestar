@@ -180,17 +180,22 @@ export class RunHub {
   async start(runId: string, input: string, owner: RunOwner, task: RunTask, options: RunStartOptions = {}): Promise<boolean> {
     if (this.#runs.has(runId)) return false
 
-    await this.#store.create({
-      id: runId,
-      taskId: runId,
-      ownerId: owner.id,
-      ownerName: owner.name,
-      status: 'Created',
-      input,
-      createdAt: new Date().toISOString(),
-      idempotencyKey: options.idempotencyKey,
-      conversationId: options.conversationId,
-    })
+    // 审批那条路已经把行写好了（裁决与建 run 同一事务），这里再建一次会撞主键。
+    if (options.rowCreated !== true) {
+      await this.#store.create({
+        id: runId,
+        taskId: runId,
+        ownerId: owner.id,
+        ownerName: owner.name,
+        status: 'Created',
+        input,
+        createdAt: new Date().toISOString(),
+        idempotencyKey: options.idempotencyKey,
+        conversationId: options.conversationId,
+        triggerItemId: options.triggerItemId,
+        previousRunId: options.previousRunId,
+      })
+    }
 
     const state: RunState = {
       id: runId,
@@ -214,7 +219,9 @@ export class RunHub {
     // 用户那一问进 `items`：与助手那句分开写，是因为它在这个时刻就已经确定了，
     // 而助手那句要等这一轮收口（`#recordConversation`）。两处都用同一个私有方法铸草稿，
     // 免得「两条 message 的字段该填什么」在两个地方各写一遍然后慢慢分家。
-    await this.#appendMessageItem(options.conversationId, runId, 'user', input)
+    // 裁决续做的那一轮没有新的用户输入：`input` 是空的，再写一条 user message 会让条目流里
+    // 凭空多出一句空话，下一轮组装时模型会看到一条没人说过的发言。
+    if (options.triggerItemId === undefined) await this.#appendMessageItem(options.conversationId, runId, 'user', input)
 
     state.finished = this.#run(state, input, task)
     void state.finished.catch(() => {})

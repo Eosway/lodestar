@@ -240,6 +240,9 @@ export async function compose(input: ComposeInput): Promise<Composed> {
     // 需要人批的调用：把「有人要批」写成待批条目，再让这一轮停在原地（Hub 置标记后 abort，
     // 收口把这次 abort 读成 completed）。Hub 先建好，所以这里能直接问它要 `suspendForApproval`。
     approvalRequester: (runId: string) => createApprovalRequester({ store, suspender: hub, runId, logger }),
+    // 续做要读那条被触发的条目、写它的 output、再铸一枚新令牌：密钥与库都在这里，
+    // runner 因此一次 env 都不用读（与 `confirmationSecret` 同一条分工）。
+    approval: { store, ...(secret === undefined ? {} : { secret }), logger },
     // 思考档位：只有部署方显式要了「思考」才出现这个键，否则 `initialState` 里连它的影子都没有
     // （等价于 pi 的缺省 `off`，但装配可以逐字节复述「没有这个开关」）。
     ...(settings.model.thinking === undefined ? {} : { thinkingLevel: settings.model.thinking }),

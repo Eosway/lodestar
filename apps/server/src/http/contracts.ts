@@ -11,6 +11,8 @@ export interface CreateTaskOptions {
   readonly routes?: readonly RouteHint[]
   /** 这一轮所属的会话；缺省即独立提交。只用于事件与历史记账，**不进 prompt**。 */
   readonly conversationId?: string
+  /** 这一轮由哪条待批调用触发（人拍了板）；有它时 runner 先把那次调用跑完再继续。 */
+  readonly triggerItemId?: string
 }
 
 /**

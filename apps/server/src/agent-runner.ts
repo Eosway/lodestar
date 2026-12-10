@@ -20,6 +20,7 @@ import type { ConversationItems } from './run/items-source.js'
 import { withRouteSection } from './prompt.js'
 import { createConfirmationGate, type ConfirmationSessions } from './run/confirm-gate.js'
 import type { RunHubLogger, RunTask } from './run/index.js'
+import { resumeApprovedCall, type ApprovalResumeOptions } from './run/approval-resume.js'
 import { resolveTerminalOutcome } from './run/terminal.js'
 
 /** 一次提交带来的运行期选项；不落库，只活在这一轮。 */
@@ -31,6 +32,8 @@ export interface AgentRunOptions {
    * 以及——开关打开时——用它去读这个会话的历史。开关与预算是进程级配置，不在这里。
    */
   readonly conversationId?: string
+  /** 这一轮由哪条待批调用触发（人对它拍了板）；缺省是普通的用户提交。 */
+  readonly triggerItemId?: string
 }
 
 export interface AgentRunnerOptions {
@@ -65,6 +68,13 @@ export interface AgentRunnerOptions {
    * 缺省不给时，需要确认的工具仍走旧路径（`runTool` 里的确认闸等人答复），行为逐字节不变。
    */
   readonly approvalRequester?: (runId: string) => ApprovalRequester
+  /**
+   * 裁决续做的接线：给人批过的那次调用补上执行与结果。
+   *
+   * 缺省不给时，带 `triggerItemId` 的轮次只照常组装上下文（那条 `function_call` 没有 output）
+   * ——那是没装配的形态，不是部署选项。
+   */
+  readonly approval?: ApprovalResumeOptions
   /** 读取 run 的实时状态；缺省时沿用静态 status。 */
   readonly readStatus?: (runId: string) => TaskStatus | undefined
   /** 会话内确认的记账方；缺省时 gate 不接，缺令牌的写调用照旧立刻报 `CONFIRMATION_REQUIRED`。 */
@@ -202,6 +212,23 @@ export function createAgentRunner(options: AgentRunnerOptions): (runId: string, 
 
     let attempted = 0
     let succeeded = 0
+
+    // 裁决续做：这一轮若是「人批了/驳了某次调用」触发的，先把那次调用结掉再组装上下文。
+    // 顺序不能换——先组装的话，条目里还没有那条 output，模型会以为这次调用仍在等结果。
+    const resumed = await resumeApprovedCall({
+      wiring: options.approval,
+      runId,
+      conversationId: runOptions?.conversationId,
+      triggerItemId: runOptions?.triggerItemId,
+      actorId: identity.actor.id,
+      ctx,
+      translator,
+      emit,
+    })
+    if (resumed?.resumed === true) {
+      attempted += 1
+      if (resumed.succeeded) succeeded += 1
+    }
 
     // 历史在 `createAgent` 之前读：它既进 `initialState.messages`，也进 `run.start` 的载荷，
     // 两处必须是同一份数字。读失败或一轮都没有时是 `undefined`——那时一个键都不写。

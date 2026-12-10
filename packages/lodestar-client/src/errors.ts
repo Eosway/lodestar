@@ -52,6 +52,12 @@ export const WIRE_ERROR_CODES = [
   'confirmation_unavailable',
   'invalid_decision',
 
+  // ── 审批（`POST /conversations/:cid/items/:itemId/approval` 的三段守卫）──
+  // 404：条目不存在、不是本会话的、或不是 `function_call`——三者共用，不泄漏存在性。
+  'approval_not_found',
+  // 409：这条调用已经有人拍过板。不要再重发同一个决定，去读会话条目看结果。
+  'approval_already_decided',
+
   // ── 会话 ──
   'conversation_not_found',
   'conversation_busy',

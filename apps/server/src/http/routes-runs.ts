@@ -127,41 +127,6 @@ export function registerRunRoutes(app: FastifyInstance, options: HttpOptions): v
     return reply.code(202).send({ runId, status: 'cancelling' })
   })
 
-  app.post('/runs/:runId/confirmations/:confirmationId', async (request, reply) => {
-    const identity = requireIdentity(options.identity, request.raw, reply)
-    if (!identity) return
-
-    const { runId, confirmationId } = request.params as { runId: string; confirmationId: string }
-    const body = request.body as { decision?: unknown } | undefined
-    const decision = body?.decision
-    // 纯两键：放行或驳回。0.3.0 起确认接口没有任何理由字段——驳回之后想说的话，用户在下一轮
-    // 对话里直接说（随历史注入模型），这里只收一个裁决词。
-    // 取消走 `POST /runs/:id/cancel`，不从确认端点进。
-    if (decision !== 'confirm' && decision !== 'reject') {
-      return reply.code(400).send({
-        error: 'invalid_decision',
-        message: 'body.decision 只能是 confirm 或 reject；拒绝的理由请在对话里继续说，结束整轮请用 POST /runs/:id/cancel',
-      })
-    }
-    const kind: 'confirm' | 'reject' = decision
-
-    // 多余的字段（例如老客户端还在发的 `comment`）一律忽略：不报错，也不产生任何效果。
-    const result = await options.hub.decideConfirmation(runId, confirmationId, kind, identity.actor.id)
-    switch (result.outcome) {
-      case 'confirmation_not_found':
-        return reply.code(404).send({ error: 'confirmation_not_found' })
-      case 'already_decided':
-        // 带上当时的结论：客户端据此把「已经确认过」与「已经过期」分开显示，而不是含糊地报错。
-        return reply.code(409).send({ error: 'confirmation_already_decided', decision: result.decision })
-      case 'unavailable':
-        // 两种原因共用：密钥不可用（铸不出牌）、写裁决失败（撞锁）。共同点是「本次没完成、
-        // 记录仍在等、可以重试」，所以用同一个 503，而不是让写失败变成 500。
-        return reply.code(503).send({ error: 'confirmation_unavailable', message: '确认未能完成，记录仍在等待，可以重试' })
-      case 'accepted':
-        return reply.code(202).send({ confirmationId, decision: result.decision, expiresAt: result.expiresAt })
-    }
-  })
-
   app.get('/runs', async (request, reply) => {
     const identity = requireIdentity(options.identity, request.raw, reply)
     if (!identity) return
@@ -237,9 +202,15 @@ export function registerRunRoutes(app: FastifyInstance, options: HttpOptions): v
  * 顺带把「它在等哪张确认卡」带上：客户端能据此把用户直接领到那张卡上，
  * 而不是先看到一句「会话忙」，再自己去翻是哪个 run 在等。
  */
-async function conversationBusy(store: RunStore, conversationId: string): Promise<Record<string, unknown> | undefined> {
+export async function conversationBusy(
+  store: RunStore,
+  conversationId: string,
+  options: { readonly ignorePendingApprovals?: boolean } = {}
+): Promise<Record<string, unknown> | undefined> {
   const active = await store.findActiveRunByConversation(conversationId)
   if (active === undefined) {
+    // 审批端点自己就是来「清掉一条待批」的：把待批数当忙线会让它永远进不去（先有鸡还是先有蛋）。
+    if (options.ignorePendingApprovals === true) return undefined
     // 挂起的那一轮**已经结束**（终态 completed），但它留下了一条待批的调用：这时再开一轮，
     // 同一段对话里就会有一轮「跑到一半等人批」和一轮「正在跑」，模型读历史会读到半截。
     // 所以忙线不再只看「有没有非终态 run」，也看「有没有还没批的调用」。

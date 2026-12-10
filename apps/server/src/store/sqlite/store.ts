@@ -8,7 +8,10 @@ import { TERMINAL_STATUSES, newItemId, type Item, type TaskStatus } from '@eoswa
 import { acquireDatabaseLock, type DbLock, type DbLockLogger } from '../../db-lock.js'
 import { RunAlreadyTerminalError } from '../errors.js'
 import type {
+  ApprovalDecisionInput,
+  ApprovalDecisionOutcome,
   ApprovalItemDraft,
+  ApprovalOutputInput,
   ConfirmationRecord,
   ConfirmationWriteDecision,
   ConversationFilter,
@@ -55,7 +58,17 @@ import {
   pendingConfirmations,
   type ConfirmationStatements,
 } from './statements/confirmations.js'
-import { countPendingApprovals, insertItem, listItems, selectItem, upsertApprovalItem, type ItemStatements } from './statements/items.js'
+import {
+  countPendingApprovals,
+  decideApprovalRow,
+  insertItem,
+  listItems,
+  selectApprovalTarget,
+  selectItem,
+  selectRunByTriggerItem,
+  upsertApprovalItem,
+  type ItemStatements,
+} from './statements/items.js'
 
 export interface SqliteRunStoreOptions {
   /** 写锁等待上限（毫秒）；缺省 5000，0 表示立刻失败。 */
@@ -187,8 +200,8 @@ export class SqliteRunStore implements RunStore {
     this.#write('create', () => {
       this.#db
         .prepare(
-          `INSERT INTO runs (id, task_id, owner_id, owner_name, status, input, created_at, started_at, ended_at, error_code, idempotency_key, conversation_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          `INSERT INTO runs (id, task_id, owner_id, owner_name, status, input, created_at, started_at, ended_at, error_code, idempotency_key, conversation_id, trigger_item_id, previous_run_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           run.id,
@@ -202,7 +215,9 @@ export class SqliteRunStore implements RunStore {
           run.endedAt ?? null,
           run.errorCode ?? null,
           run.idempotencyKey ?? null,
-          run.conversationId ?? null
+          run.conversationId ?? null,
+          run.triggerItemId ?? null,
+          run.previousRunId ?? null
         )
     })
   }
@@ -601,6 +616,82 @@ export class SqliteRunStore implements RunStore {
     })
     if (written === undefined) throw new Error(`requestApproval: 写入未发生：${draft.conversationId}/${draft.callId}`)
     return written
+  }
+
+  /**
+   * 落一次审批裁决并建出续做的那一轮，同一事务（判据 5 的幂等续做就靠这一条）。
+   *
+   * 三步的顺序不能换：读条目定归属 → 条件更新（`pending` 才算数）→ 建 run。第三步失败时
+   * 第一步的结论已提交，调用方重试会落到 `already_decided` 并回查这条条目触发的那一轮，
+   * 因此不会出现「已批准但永远没有续做」。
+   */
+  async decideApprovalAndCreateRun(input: ApprovalDecisionInput): Promise<ApprovalDecisionOutcome> {
+    let result: ApprovalDecisionOutcome | undefined
+    this.#write('decideApprovalAndCreateRun', () => {
+      result = this.#transaction(() => {
+        const target = selectApprovalTarget(this.#items(), { conversationId: input.conversationId, itemId: input.itemId })
+        if (target === undefined) return { outcome: 'not_found' } as const
+
+        const applied = decideApprovalRow(this.#items(), {
+          itemId: input.itemId,
+          decision: input.decision,
+          actorId: input.actorId,
+          now: input.now,
+        })
+        if (!applied) {
+          const existing = selectRunByTriggerItem(this.#items(), input.itemId)
+          return existing === undefined ? ({ outcome: 'already_decided' } as const) : ({ outcome: 'already_decided', runId: existing } as const)
+        }
+
+        const previousRunId = target.run_id ?? null
+        this.#db
+          .prepare(
+            `INSERT INTO runs (id, task_id, owner_id, owner_name, status, input, created_at, started_at, ended_at, error_code, idempotency_key, conversation_id, trigger_item_id, previous_run_id)
+           VALUES (?, ?, ?, NULL, 'Created', '', ?, NULL, NULL, NULL, NULL, ?, ?, ?)`
+          )
+          .run(input.runId, input.runId, input.actorId, input.now, input.conversationId, input.itemId, previousRunId)
+        return { outcome: 'created' } as const
+      })
+    })
+    if (result === undefined) throw new Error(`decideApprovalAndCreateRun: 写入未发生：${input.itemId}`)
+    return result
+  }
+
+  /** 续做那次调用的结果：`function_call_output` + 原条目的 `completed_at`，同一事务。 */
+  async recordApprovalOutput(input: ApprovalOutputInput): Promise<boolean> {
+    let inserted = false
+    this.#write('recordApprovalOutput', () => {
+      inserted = this.#transaction(() => {
+        const row = this.#db
+          .prepare(
+            `INSERT OR IGNORE INTO items (id, conversation_id, run_id, seq, type, role, call_id, payload,
+               created_at, completed_at, approval_status, approval_expires_at, approval_decided_at, approval_decided_by)
+             VALUES (?, ?, ?, (SELECT COALESCE(MAX(seq), -1) + 1 FROM items WHERE conversation_id = ?),
+               'function_call_output', NULL, ?, ?, ?, ?, NULL, NULL, NULL, NULL)`
+          )
+          .run(
+            newItemId('function_call_output', randomUUID()),
+            input.conversationId,
+            input.runId,
+            input.conversationId,
+            input.callId,
+            serializePayload({
+              output: input.output,
+              is_error: input.isError,
+              ...(input.truncated === true ? { truncated: true } : {}),
+            }),
+            Date.parse(input.completedAt) || Date.now(),
+            Date.parse(input.completedAt) || Date.now()
+          )
+        // `completed_at` 与 output 同生同死：只有一半的条目在重放时要么像「还在等结果」，
+        // 要么像一条没有正文的交换。
+        this.#db
+          .prepare('UPDATE items SET completed_at = ? WHERE id = ? AND completed_at IS NULL')
+          .run(Date.parse(input.completedAt) || Date.now(), input.itemId)
+        return Number(row.changes) > 0
+      })
+    })
+    return inserted
   }
 
   /** 会话与它的首条 `system` 同一事务：只有会话没有 system 等于当场破掉不变式 1。 */

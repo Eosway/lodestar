@@ -158,60 +158,6 @@ class RacingStore extends MemoryRunStore {
     return super.create(run)
   }
 }
-async function startServerWithConfirmations(): Promise<{ base: string; hub: RunHub; store: MemoryRunStore; mintedCount: () => number }> {
-  const store = new MemoryRunStore()
-  let minted = 0
-  const hub = new RunHub({
-    store,
-    confirmations: {
-      // 计数器让「拒绝别人时没铸牌」可测：铸牌是裁决的副作用，不该由被拒的那次发生。
-      mint: () => {
-        minted += 1
-        return 'stub-confirmation-token'
-      },
-      redactArgs: (args) => args,
-    },
-  })
-  const app = createHttpServer({
-    hub,
-    identity: createHeaderIdentityResolver(),
-    heartbeatMs: 60000,
-    logger: false,
-    createTask: (runId, identity) => async (_input, emit) => {
-      const base = { v: 1 as const, runId, at: new Date().toISOString() }
-      emit({
-        ...base,
-        seq: 1,
-        type: 'run.start',
-        payload: { actor: { id: identity.actor.id, name: identity.actor.name }, hasToken: Boolean(identity.authorization) },
-      } as SseEnvelope)
-      const session = await hub.beginConfirmation({
-        runId,
-        stepIndex: 1,
-        tool: 'alarm.close',
-        riskLevel: 'R2',
-        args: { items: [] },
-        argsHash: 'args-hash-1',
-        actorId: identity.actor.id,
-      })
-      await session?.wait
-    },
-  })
-
-  servers.push({ close: () => app.close() })
-  return { base: await listenFetchable(app), hub, store, mintedCount: () => minted }
-}
-
-async function waitForPending(store: MemoryRunStore, runId: string): Promise<{ id: string }> {
-  const deadline = Date.now() + 1000
-  while (Date.now() < deadline) {
-    const [pending] = await store.listPendingConfirmations(runId)
-    if (pending !== undefined) return pending
-    await new Promise((resolve) => setTimeout(resolve, 5))
-  }
-  throw new Error('确认记录未在预期时间内落库')
-}
-
 function parseFrames(text: string): SseEnvelope[] {
   return text
     .split('\n\n')
@@ -988,12 +934,6 @@ describe('failure diagnostics of the port probe', () => {
  */
 const runRoutes: ReadonlyArray<readonly [string, (runId: string) => string, () => RequestInit, string]> = [
   ['cancel', (runId) => `${runId}/cancel`, () => ({ method: 'POST' }), 'run_not_found'],
-  [
-    'confirmations',
-    (runId) => `${runId}/confirmations/7d1c0f52-0000-4000-8000-000000000000`,
-    () => ({ method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ decision: 'confirm' }) }),
-    'confirmation_not_found',
-  ],
   ['detail', (runId) => runId, () => ({}), 'run_not_found'],
   ['events', (runId) => `${runId}/events`, () => ({}), 'run_not_found'],
   ['history', (runId) => `${runId}/events/history`, () => ({}), 'run_not_found'],
@@ -1039,7 +979,6 @@ describe('run 级路由的归属判据', () => {
     const normalized = Object.fromEntries(Object.entries(statuses).map(([route, status]) => [route, status === 202 || status === 409 ? 'accepted' : status]))
     expect(normalized).toEqual({
       cancel: 'accepted',
-      confirmations: 404,
       detail: 200,
       events: 200,
       history: 200,
@@ -1067,63 +1006,104 @@ describe('事件历史的越权读取', () => {
   })
 })
 
-describe('确认裁决的归属判据', () => {
-  it('refuses another actor and leaves the record pending, then lets the owner decide', async () => {
-    const { base, hub, store, mintedCount } = await startServerWithConfirmations()
-    const runId = await createRun(base)
-    const pending = await waitForPending(store, runId)
+describe('审批端点的三段守卫', () => {
+  /**
+   * 一个「会话里已经有一条待批调用」的服务：会话与条目手造，工具不会真的执行
+   * （这一层测的是路由与守卫，执行链路由 `s6b-approval-decide.test.ts` 覆盖）。
+   *
+   * 造好之后，`approve` 会建出一轮、跑一条空任务并收口——所以「再拍一次板」走的是
+   * 真正的 `already_decided` 分支，而不是一句桩返回。
+   */
+  async function startServerWithPendingApproval(): Promise<{ base: string; store: MemoryRunStore; conversationId: string; itemId: string }> {
+    const store = new MemoryRunStore()
+    const base = await startServerWithStore(store, (runId) => async (_input, emit) => {
+      const at = new Date().toISOString()
+      emit({ v: 1, runId, at, seq: 1, type: 'run.start', payload: { actor: { id: 'u1', name: 'alice' } } } as SseEnvelope)
+      emit({ v: 1, runId, at, seq: 2, type: 'run.end', payload: { status: 'completed' } } as SseEnvelope)
+    })
 
-    const decide = async (headers: Record<string, string>): Promise<{ status: number; body: { error?: string; decision?: string } }> => {
-      const response = await fetch(`${base}/runs/${runId}/confirmations/${pending.id}`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', ...headers },
-        body: JSON.stringify({ decision: 'confirm' }),
-      })
-      return { status: response.status, body: (await response.json()) as { error?: string; decision?: string } }
+    const conversationId = 'conv-approval'
+    await store.createConversationWithSystem(
+      { id: conversationId, actorId: 'u1', createdAt: '2026-12-01T00:00:00.000Z' },
+      { conversationId, runId: null, type: 'system', payload: { content: '你是航标' } }
+    )
+    const item = await store.requestApproval({
+      conversationId,
+      runId: 'run-earlier',
+      callId: 'call-pending',
+      payload: { name: 'alarm.close', arguments: '{"items":[]}' },
+      expiresAt: Date.now() + 120_000,
+    })
+    return { base, store, conversationId, itemId: item.id }
+  }
+
+  const decide = async (base: string, conversationId: string, itemId: string, decision: unknown, headers: Record<string, string> = alice) => {
+    const response = await fetch(`${base}/conversations/${conversationId}/items/${itemId}/approval`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...headers },
+      body: JSON.stringify({ decision }),
+    })
+    return { status: response.status, body: (await response.json()) as { error?: string; runId?: string } }
+  }
+
+  it('a foreign actor gets 404 approval_not_found and the item stays pending', async () => {
+    const { base, store, conversationId, itemId } = await startServerWithPendingApproval()
+
+    // bob 用自己的会话 + alice 的条目 id：条目不在他的会话里，所以是「找不到」而不是「不许」。
+    await store.createConversationWithSystem(
+      { id: 'conv-bob', actorId: 'u2', createdAt: '2026-12-01T00:00:00.000Z' },
+      { conversationId: 'conv-bob', runId: null, type: 'system', payload: { content: '你是航标' } }
+    )
+    const foreign = await decide(base, 'conv-bob', itemId, 'approve', bob)
+    const stillPending = (await store.itemById(conversationId, itemId))?.approval_status
+
+    expect({ foreign, stillPending }).toEqual({ foreign: { status: 404, body: { error: 'approval_not_found' } }, stillPending: 'pending' })
+  })
+
+  it('an unknown item id is the same 404, not a 500', async () => {
+    const { base } = await startServerWithPendingApproval()
+    const missing = await decide(base, 'conv-approval', 'fc-does-not-exist', 'approve')
+    expect(missing).toEqual({ status: 404, body: { error: 'approval_not_found' } })
+  })
+
+  it('a decision word outside approve/reject is 400 invalid_decision and moves nothing', async () => {
+    const { base, store, conversationId, itemId } = await startServerWithPendingApproval()
+
+    const words = ['confirm', 'reject ', 'APPROVE', '', null]
+    const observed: Array<{ word: unknown; status: number; error: string | undefined }> = []
+    for (const word of words) {
+      const response = await decide(base, conversationId, itemId, word)
+      observed.push({ word, status: response.status, error: response.body.error })
     }
+    const stillPending = (await store.itemById(conversationId, itemId))?.approval_status
 
-    const foreign = await decide(bob)
-    // 记录是否还在等 + run 是否还停在等 + 有没有替 bob 铸牌：三处都证明 bob 那次没有副作用。
-    const afterForeign = {
-      pending: (await store.pendingConfirmationById(pending.id)) !== undefined,
-      runStatus: hub.status(runId),
-      minted: mintedCount(),
-    }
-
-    const own = await decide(alice)
-    const afterOwn = (await store.pendingConfirmationById(pending.id)) !== undefined
-
-    expect({
-      foreign: { status: foreign.status, error: foreign.body.error, ...afterForeign },
-      own: { status: own.status, decision: own.body.decision, pendingAfterOwn: afterOwn, minted: mintedCount() },
-    }).toEqual({
-      foreign: { status: 404, error: 'confirmation_not_found', pending: true, runStatus: 'AwaitingConfirmation', minted: 0 },
-      own: { status: 202, decision: 'confirm', pendingAfterOwn: false, minted: 1 },
+    expect({ observed, stillPending }).toEqual({
+      // 旧词 `confirm` 也不算了：这套语汇只有一个入口。
+      observed: words.map((word) => ({ word, status: 400, error: 'invalid_decision' })),
+      stillPending: 'pending',
     })
   })
 
-  it('does not hand a decided confirmation to another run id', async () => {
-    const { base, store } = await startServerWithConfirmations()
-    const runA = await createRun(base)
-    const cardA = await waitForPending(store, runA)
-    const decided = await fetch(`${base}/runs/${runA}/confirmations/${cardA.id}`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', ...alice },
-      body: JSON.stringify({ decision: 'confirm' }),
-    })
+  it('the second decision is 409 approval_already_decided, and only one round exists', async () => {
+    const { base, store, conversationId, itemId } = await startServerWithPendingApproval()
 
-    // 同一张卡（已裁决）换个 runId 再打一次：结论属于 runA，不该从 runB 的路径泄出去。
-    const runB = await createRun(base)
-    const cross = await fetch(`${base}/runs/${runB}/confirmations/${cardA.id}`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', ...alice },
-      body: JSON.stringify({ decision: 'confirm' }),
-    })
-    const crossBody = (await cross.json()) as { error?: string; decision?: string }
+    const first = await decide(base, conversationId, itemId, 'approve')
+    const second = await decide(base, conversationId, itemId, 'approve')
 
-    expect({ decided: decided.status, cross: { status: cross.status, body: crossBody } }).toEqual({
-      decided: 202,
-      cross: { status: 404, body: { error: 'confirmation_not_found' } },
+    // 等那一轮收口，再看「这条条目触发过几轮」。
+    const deadline = Date.now() + 2000
+    while (Date.now() < deadline) {
+      const runs = await store.list({})
+      if (runs.every((run) => run.status === 'Completed' || run.status === 'Failed' || run.status === 'Cancelled')) break
+      await new Promise((resolve) => setTimeout(resolve, 5))
+    }
+    const triggered = (await store.list({})).filter((run) => run.triggerItemId === itemId)
+
+    expect({ first: first.status, runId: typeof first.body.runId, second, triggered: triggered.length }).toEqual({
+      first: 202,
+      runId: 'string',
+      second: { status: 409, body: { error: 'approval_already_decided' } },
+      triggered: 1,
     })
   })
 })
@@ -1200,9 +1180,9 @@ describe('身份闸门的四种失败', () => {
     ['GET /runs/:runId', (base, runId) => `${base}/runs/${runId}`, () => ({})],
     ['POST /runs/:runId/cancel', (base, runId) => `${base}/runs/${runId}/cancel`, () => ({ method: 'POST' })],
     [
-      'POST /runs/:runId/confirmations/:confirmationId',
-      (base, runId) => `${base}/runs/${runId}/confirmations/00000000-0000-4000-8000-000000000000`,
-      () => ({ method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ decision: 'confirm' }) }),
+      'POST /conversations/:conversationId/items/:itemId/approval',
+      (base) => `${base}/conversations/c-missing/items/fc-missing/approval`,
+      () => ({ method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ decision: 'approve' }) }),
     ],
     ['GET /runs/by-idempotency-key/:key', (base) => `${base}/runs/by-idempotency-key/some-key`, () => ({})],
     ['GET /runs/:runId/events/history', (base, runId) => `${base}/runs/${runId}/events/history`, () => ({})],
@@ -1233,7 +1213,7 @@ describe('身份闸门的四种失败', () => {
       }
     }
 
-    // 十个端点 × 四种缺失走的是同一个守卫：401、错误码、www-authenticate 一个都不能分叉。
+    // 每个端点 × 四种缺失走的是同一个守卫：401、错误码、www-authenticate 一个都不能分叉。
     expect(observed).toEqual(
       targets.flatMap(([target]) => missing.map(([label, , code]) => ({ target: `${target}/${label}`, status: 401, code, hint: 'Lodestar' })))
     )

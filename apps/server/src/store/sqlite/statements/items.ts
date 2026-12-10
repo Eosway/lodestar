@@ -133,3 +133,30 @@ export function countPendingApprovals(deps: ItemStatements, conversationId: stri
     { n?: unknown } | undefined
   return Number(row?.n ?? 0)
 }
+
+/**
+ * 按 `(conversationId, id, type)` 取一条待裁决的 `function_call`。
+ *
+ * 三个条件一起进 SQL 而不是查到再判：判据 4（越权）要的是「拿不到就是不存在」，
+ * 把归属判断留在调用方会让「忘了判」这种错变成一次静默的越权读。
+ */
+export function selectApprovalTarget(deps: ItemStatements, input: { conversationId: string; itemId: string }): ItemRow | undefined {
+  return deps.db
+    .prepare("SELECT * FROM items WHERE conversation_id = ? AND id = ? AND type = 'function_call'")
+    .get(input.conversationId, input.itemId) as unknown as ItemRow | undefined
+}
+
+/** 条件更新审批列：只有仍在 `pending` 的那一行会被改动，返回是否真的改动。 */
+export function decideApprovalRow(deps: ItemStatements, input: { itemId: string; decision: 'approve' | 'reject'; actorId: string; now: string }): boolean {
+  const result = deps.db
+    .prepare("UPDATE items SET approval_status = ?, approval_decided_at = ?, approval_decided_by = ? WHERE id = ? AND approval_status = 'pending'")
+    .run(input.decision === 'approve' ? 'approved' : 'rejected', Date.parse(input.now) || Date.now(), input.actorId, input.itemId)
+  return Number(result.changes) > 0
+}
+
+/** 由某条条目触发的那一轮（幂等续做时回查它）。 */
+export function selectRunByTriggerItem(deps: ItemStatements, itemId: string): string | undefined {
+  const row = deps.db.prepare('SELECT id FROM runs WHERE trigger_item_id = ? ORDER BY created_at ASC').get(itemId) as unknown as { id?: unknown } | undefined
+  const id = row?.id
+  return typeof id === 'string' ? id : undefined
+}

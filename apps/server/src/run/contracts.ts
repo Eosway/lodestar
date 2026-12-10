@@ -18,6 +18,22 @@ export interface RunStartOptions {
    * 以及终态后往会话历史里补两条消息（用户的输入 + 这一轮的答复）。
    */
   readonly conversationId?: string
+  /**
+   * 这一轮是「人对某条待批调用拍了板」触发的：指向那条 `function_call` 条目。
+   *
+   * 有它就意味着**没有新的用户输入**：`hub.start` 因此不写 user message 条目，
+   * 模型看到的下一句是那次调用的结果，而不是一句新问题。
+   */
+  readonly triggerItemId?: string
+  /** 被这次裁决打断的那一轮；写进 `runs.previous_run_id`，因果一次查询就能串起来。 */
+  readonly previousRunId?: string
+  /**
+   * 这一轮的行**已经由调用方写过**（审批那条路：裁决与建 run 在同一事务里落地）。
+   *
+   * 只有这一种情况会置真：不置真时 `start` 必须自己 `store.create`，否则库里根本没有这一轮；
+   * 置真时再建一次只会撞主键（`run 已存在：<id>`）。
+   */
+  readonly rowCreated?: boolean
 }
 
 export type CancelOutcome = 'accepted' | 'not_found' | 'finished'

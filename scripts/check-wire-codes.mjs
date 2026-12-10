@@ -47,7 +47,7 @@ const CLIENT_CODES_CONST = 'WIRE_ERROR_CODES'
  * 而「服务端少了码」在比对里是**通过**的（服务端码集变小，自然全被客户端覆盖）。所以五个数一起钉住，
  * 任一对不上就 exit 1 并打出实际值。
  */
-const GOLDEN = { server: 29, literal: 25, identity: 4, unscanned: 2, client: 28 }
+const GOLDEN = { server: 28, literal: 24, identity: 4, unscanned: 2, client: 30 }
 
 /**
  * 服务端能发、客户端**故意**不认识的码。

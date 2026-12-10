@@ -8,6 +8,7 @@ import type { ConversationRecord, RunStore } from '../store/index.js'
 import { requireIdentity } from './guard.js'
 import type { HttpOptions } from './contracts.js'
 import { MAX_CONVERSATION_TITLE, boundedInt, readConversationTitle } from './parse.js'
+import { conversationBusy } from './routes-runs.js'
 
 const DEFAULT_LIMIT = 50
 const MAX_LIMIT = 200
@@ -113,6 +114,76 @@ export function registerConversationRoutes(app: FastifyInstance, options: HttpOp
     const visible = await visibleItems(options.hub.store, page)
     const last = page[page.length - 1]
     return { items: visible, nextAfter: last === undefined ? null : last.seq }
+  })
+
+  /**
+   * 人对一条待批调用拍板：`approve` 直接接着把它跑完，`reject` 只写一条驳回结果。
+   *
+   * 四种拒绝的理由各不相同，形态也不同：会话不是你的（404）、条目不存在或不是本会话的
+   * `function_call`（404）、已经有人拍过板（409，带当时的 run）、会话里还有活着的轮次（409）。
+   * 顺序是判据的一部分——先报「你没权限/没有这条」再报「已经决定过了」，越权和重复才分得开。
+   */
+  app.post('/conversations/:conversationId/items/:itemId/approval', async (request, reply) => {
+    const identity = requireIdentity(options.identity, request.raw, reply)
+    if (!identity) return
+
+    const conversation = await requireOwnedConversation(options, identity.actor.id, request, reply)
+    if (!conversation) return
+
+    const { itemId } = request.params as { itemId: string }
+    const body = request.body as { decision?: unknown } | undefined
+    const decision = body?.decision
+    if (decision !== 'approve' && decision !== 'reject') {
+      return reply.code(400).send({ error: 'invalid_decision', message: 'body.decision 只能是 approve 或 reject' })
+    }
+
+    // 归属与类型一起判：别人的条目、非本会话的条目、不是 `function_call` 的条目共用 404，
+    // 客户端据此只需要一种处理，攻击面也不因为「存在但类型不对」而多一个可枚举信号。
+    const item = await options.hub.store.itemById(conversation.id, itemId)
+    if (item === undefined || item.type !== 'function_call') {
+      return reply.code(404).send({ error: 'approval_not_found' })
+    }
+    if (item.approval_status !== 'pending') {
+      return reply.code(409).send({ error: 'approval_already_decided' })
+    }
+
+    // 忙线判在「已经决定过了」之后：一条早已拍过板的条目被重复提交时，用户要看到的是
+    // 「已经批过了」，而不是「会话正忙」——后者会让人以为这次点击没生效。
+    // 只挡「还有一轮在跑」，不挡「还有别的调用在等批」——后者里可能就有正在拍的这一条。
+    const busy = await conversationBusy(options.hub.store, conversation.id, { ignorePendingApprovals: true })
+    if (busy !== undefined) return reply.code(409).send(busy)
+
+    const runId = randomUUID()
+    const outcome = await options.hub.store.decideApprovalAndCreateRun({
+      conversationId: conversation.id,
+      itemId,
+      decision,
+      actorId: identity.actor.id,
+      runId,
+      now: new Date().toISOString(),
+    })
+    if (outcome.outcome === 'not_found') return reply.code(404).send({ error: 'approval_not_found' })
+    if (outcome.outcome === 'already_decided') {
+      // 上面的预检与这次写入之间可能有人抢先：这时不建新轮，把当时那一轮交回去。
+      return reply.code(409).send({ error: 'approval_already_decided' })
+    }
+
+    await options.hub.start(
+      runId,
+      '',
+      { id: identity.actor.id, name: identity.actor.name },
+      options.createTask(runId, identity, { conversationId: conversation.id, triggerItemId: itemId }),
+      {
+        timeoutMs: options.runTimeoutMs,
+        conversationId: conversation.id,
+        triggerItemId: itemId,
+        ...(item.run_id === null ? {} : { previousRunId: item.run_id }),
+        // 裁决那次事务已经把这一轮的行写好了，`start` 不能再建一次。
+        rowCreated: true,
+      }
+    )
+
+    return reply.code(202).send({ runId })
   })
 
   app.get('/conversations/:conversationId/messages', async (request, reply) => {

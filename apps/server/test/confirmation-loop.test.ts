@@ -22,12 +22,6 @@ import type { ConfirmationSessions } from '../src/run/confirm-gate.js'
 const SECRET = 'confirmation-loop-secret'
 const RUN_ID = 'run-1'
 
-const alice = {
-  authorization: 'Bearer alice-token',
-  'x-lodestar-user': 'v1;id=u1;u=alice',
-  'x-lodestar-permissions': 'alarm:close',
-}
-
 const closeManifest = {
   name: 'alarm.close',
   version: '1.0.0',
@@ -211,49 +205,6 @@ async function waitFor<T>(read: () => T | undefined, missing: string, timeoutMs 
 }
 
 describe('a verdict on a real pi loop', () => {
-  it('reject: the tool result keeps the verdict word and the loop stops before another tool call', async () => {
-    const loop = createLoop()
-    await loop.start()
-    const required = await waitFor(() => loop.events.find((event) => event.type === 'confirmation.required'), 'confirmation.required')
-    const confirmationId = (required.payload as { confirmationId: string }).confirmationId
-
-    const response = await loop.app.inject({
-      method: 'POST',
-      url: `/runs/${RUN_ID}/confirmations/${confirmationId}`,
-      headers: alice,
-      payload: { decision: 'reject', comment: '参数不对' },
-    })
-    expect(response.statusCode).toBe(202)
-    await loop.hub.shutdown(3000)
-
-    const toolEnd = loop.events.find((event) => event.type === 'tool.end')
-    const runEnd = loop.events.at(-1)
-    const runEndIndex = loop.events.findIndex((event) => event.type === 'run.end')
-    const eventsAfterRunEnd = loop.events.slice(runEndIndex + 1).map((event) => event.type)
-    // eslint-disable-next-line no-console -- 交付证据：把真实循环上的码与账本打印出来
-    console.log('[loop] tool.end:', JSON.stringify(toolEnd?.payload))
-    // eslint-disable-next-line no-console -- 同上
-    console.log(
-      '[loop] run.end:',
-      JSON.stringify(runEnd?.payload),
-      'requests:',
-      JSON.stringify(loop.modelRequests),
-      'abortedTurns:',
-      JSON.stringify(loop.abortedTurns),
-      'calls:',
-      JSON.stringify(loop.calls)
-    )
-
-    // eslint-disable-next-line no-console -- 交付证据：判据 3 的账本逐条 type 序列
-    console.log('[loop] events:', JSON.stringify(loop.events.map((event) => event.type)))
-    expect(toolEnd?.payload).toMatchObject({ ok: false, code: 'CONFIRMATION_REJECTED', reason: 'CONFIRMATION_REJECTED_BY_ACTOR' })
-    expect(runEnd?.payload).toEqual({ status: 'cancelled', reason: 'user_rejected' })
-    // 循环真的停了：只有一个工具调用，run.end 之后再没有 run 事件。
-    expect(loop.events.filter((event) => event.type === 'tool.start')).toHaveLength(1)
-    expect(eventsAfterRunEnd).toEqual([])
-    expect(loop.outbound).toHaveLength(0)
-  })
-
   it('expiry: the tool result reports the wait ended and the run keeps the expired reason', async () => {
     const loop = createLoop({ ttlMs: 60_000, ttlSeconds: 0.02 })
     await loop.start()

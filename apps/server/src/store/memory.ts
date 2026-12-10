@@ -13,7 +13,10 @@ import type {
   ConversationRecord,
   InvocationFilter,
   InvocationPage,
+  ApprovalDecisionInput,
+  ApprovalDecisionOutcome,
   ApprovalItemDraft,
+  ApprovalOutputInput,
   ItemDraft,
   ItemFilter,
   PruneOptions,
@@ -304,6 +307,71 @@ export class MemoryRunStore implements RunStore {
     stored.push(copyItem(item))
     this.#items.set(draft.conversationId, stored)
     return item
+  }
+
+  /**
+   * 落一次审批裁决并建出续做的那一轮（内存版：单线程，没有「两步之间被人插进来」这回事）。
+   *
+   * 判断与 sqlite 版逐条对齐，包括「已决定时回查由这条条目触发的那一轮」，否则两实现在
+   * 幂等续做上会给出不同答案。
+   */
+  async decideApprovalAndCreateRun(input: ApprovalDecisionInput): Promise<ApprovalDecisionOutcome> {
+    // 与 sqlite 的主键约束对齐：同一个 runId 不能建两轮。少了这一句，内存实现会把「建 run 失败」
+    // 这一条路径整条吃掉——那正是判据 5（失败后回滚、重试幂等）要测的东西。
+    if (this.#runs.has(input.runId)) throw new Error(`run 已存在：${input.runId}`)
+    const stored = this.#items.get(input.conversationId) ?? []
+    const target = stored.find((item) => item.id === input.itemId && item.type === 'function_call')
+    if (target === undefined) return { outcome: 'not_found' }
+
+    if (target.approval_status !== 'pending') {
+      const existing = [...this.#runs.values()].find((run) => run.triggerItemId === input.itemId)
+      return existing === undefined ? { outcome: 'already_decided' } : { outcome: 'already_decided', runId: existing.id }
+    }
+
+    const index = stored.indexOf(target)
+    stored[index] = {
+      ...target,
+      approval_status: input.decision === 'approve' ? 'approved' : 'rejected',
+      approval_decided_at: Date.parse(input.now) || Date.now(),
+      approval_decided_by: input.actorId,
+    }
+
+    // 与 `create()` 一样把两个附表的空数组备好：`appendEvent` 按 `#events` 判断 run 是否存在。
+    this.#events.set(input.runId, [])
+    this.#invocations.set(input.runId, [])
+    this.#runs.set(input.runId, {
+      id: input.runId,
+      taskId: input.runId,
+      ownerId: input.actorId,
+      status: 'Created',
+      input: '',
+      createdAt: input.now,
+      conversationId: input.conversationId,
+      triggerItemId: input.itemId,
+      ...(target.run_id === null ? {} : { previousRunId: target.run_id }),
+    })
+    return { outcome: 'created' }
+  }
+
+  /** 续做那次调用的结果：`function_call_output` + 原条目 `completed_at`。 */
+  async recordApprovalOutput(input: ApprovalOutputInput): Promise<boolean> {
+    const stored = this.#items.get(input.conversationId) ?? []
+    // `(conversationId, callId)` 是 output 的唯一键：已在就什么都不改（与 `INSERT OR IGNORE` 同义）。
+    const existing = stored.find((item) => item.type === 'function_call_output' && item.call_id === input.callId)
+    if (existing !== undefined) return false
+
+    const item = this.#nextItem({
+      conversationId: input.conversationId,
+      runId: input.runId,
+      type: 'function_call_output',
+      callId: input.callId,
+      payload: { output: input.output, is_error: input.isError, ...(input.truncated === true ? { truncated: true } : {}) },
+    })
+    stored.push(item)
+    const callIndex = stored.findIndex((entry) => entry.id === input.itemId)
+    if (callIndex >= 0) stored[callIndex] = { ...stored[callIndex], completed_at: Date.parse(input.completedAt) || Date.now() }
+    this.#items.set(input.conversationId, stored)
+    return true
   }
 
   /** 落一条待审批的 `function_call`：同 `callId` 已有就只更新审批列，不新铸 `seq`。 */
