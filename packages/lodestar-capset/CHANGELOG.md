@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.3.0-rc.2](https://github.com/Eosway/lodestar/compare/lodestar-capset@0.3.0-rc.1...lodestar-capset@0.3.0-rc.2) (2026-12-10)
+
+_The capability surface is untouched: this release keeps capset on the same version line as `core` and `spec` so the dependency graph resolves, with no shape changes for capability authors._
+
 ## [0.3.0-rc.1](https://github.com/Eosway/lodestar/compare/lodestar-capset@0.2.0...lodestar-capset@0.3.0-rc.1) (2026-12-09)
 
 _The capability surface itself is unchanged; this release republishes it so `@eosway/lodestar-core` and `@eosway/lodestar-spec` resolve to the `0.3.0-rc.1` line._

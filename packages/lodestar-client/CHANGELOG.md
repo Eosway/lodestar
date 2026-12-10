@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.3.0-rc.2](https://github.com/Eosway/lodestar/compare/lodestar-client@0.3.0-rc.1...lodestar-client@0.3.0-rc.2) (2026-12-10)
+
+### ⚠ BREAKING CHANGES
+
+- **decide approvals by item and resume in a new run**
+- **drop the message and confirmation tables and read history from items alone**
+- **remove the confirmation call and the confirmation state**
+
+### Features
+
+- read conversation items and decide approvals ([6bed971](https://github.com/Eosway/lodestar/commit/6bed9710dbe82c1319b511a709b0d597155f031f))
+- decide approvals by item and resume in a new run ([0e12585](https://github.com/Eosway/lodestar/commit/0e1258578cf5fbfb065db2b571e0a69c0bd60efc))
+
+### Bug Fixes
+
+- answer an overflow with the lowercase wire code ([026bdcb](https://github.com/Eosway/lodestar/commit/026bdcb5cf2470a1bb0b01071c90cbb35565d78f))
+
+### Code Refactoring
+
+- remove the confirmation call and the confirmation state ([8dc0f3a](https://github.com/Eosway/lodestar/commit/8dc0f3a9e176e0b4920ea325c658d17f93502d3b))
+- drop the message and confirmation tables and read history from items alone ([f5db8ab](https://github.com/Eosway/lodestar/commit/f5db8abb7b653320b32d92e141b707e9c92d5ce2))
+
 ## [0.3.0-rc.1](https://github.com/Eosway/lodestar/compare/lodestar-client@0.2.0...lodestar-client@0.3.0-rc.1) (2026-12-09)
 
 _The client speaks the narrowed confirmation call — `confirm`/`reject` instead of `comment` — gains a typed surface for the conversation endpoints, and names every wire error code._

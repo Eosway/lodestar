@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.3.0-rc.2](https://github.com/Eosway/lodestar/compare/lodestar-vue@0.3.0-rc.1...lodestar-vue@0.3.0-rc.2) (2026-12-10)
+
+### ⚠ BREAKING CHANGES
+
+- **drop the message and confirmation tables and read history from items alone**
+- **rebuild a conversation from items and decide approvals by item**
+- **remove the confirmation call and the confirmation state**
+
+### Features
+
+- rebuild a conversation from items and decide approvals by item ([e03a8eb](https://github.com/Eosway/lodestar/commit/e03a8eb86bc3a7b5a8eab78abd245d3010ba427e))
+
+### Code Refactoring
+
+- remove the confirmation call and the confirmation state ([8dc0f3a](https://github.com/Eosway/lodestar/commit/8dc0f3a9e176e0b4920ea325c658d17f93502d3b))
+- drop the message and confirmation tables and read history from items alone ([f5db8ab](https://github.com/Eosway/lodestar/commit/f5db8abb7b653320b32d92e141b707e9c92d5ce2))
+
 ## [0.3.0-rc.1](https://github.com/Eosway/lodestar/compare/lodestar-vue@0.2.0...lodestar-vue@0.3.0-rc.1) (2026-12-09)
 
 _The panel keeps a conversation across turns and can start a new one explicitly, and its confirmation helper follows the narrowed `confirm`/`reject` call._

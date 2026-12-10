@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.3.0-rc.2](https://github.com/Eosway/lodestar/compare/lodestar-spec@0.3.0-rc.1...lodestar-spec@0.3.0-rc.2) (2026-12-10)
+
+### ⚠ BREAKING CHANGES
+
+- **delete the prose history channel and the blocking confirmation gate**
+
+### Features
+
+- add the item model for conversations ([852f655](https://github.com/Eosway/lodestar/commit/852f65559a4015641e7c9a11604ef2a3abd46b9d))
+- let item.appended carry the role of a message ([8168d40](https://github.com/Eosway/lodestar/commit/8168d40f41468493dcc293e50404136de19d09be))
+
+### Code Refactoring
+
+- delete the prose history channel and the blocking confirmation gate ([2c76693](https://github.com/Eosway/lodestar/commit/2c76693f03b1880310d7c4b5db48617f33a39314))
+
 ## [0.3.0-rc.1](https://github.com/Eosway/lodestar/compare/lodestar-spec@0.2.0...lodestar-spec@0.3.0-rc.1) (2026-12-09)
 
 _Settles the wire contract for conversations: `run.start.conversationId` becomes optional, the runId stand-in is banned, the confirmation decision and record vocabularies are owned here, and the history trace is typed where events are emitted._

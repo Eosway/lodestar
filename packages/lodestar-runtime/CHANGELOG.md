@@ -1,5 +1,29 @@
 # Changelog
 
+## [0.3.0-rc.2](https://github.com/Eosway/lodestar/compare/lodestar-runtime@0.3.0-rc.1...lodestar-runtime@0.3.0-rc.2) (2026-12-10)
+
+### ⚠ BREAKING CHANGES
+
+- **delete the prose history channel and the blocking confirmation gate**
+
+### Features
+
+- accept an optional thinking level when assembling the agent ([37629e5](https://github.com/Eosway/lodestar/commit/37629e58af2de5b106fe81737b555886ed87daa5))
+- assemble model messages from conversation items ([65197a9](https://github.com/Eosway/lodestar/commit/65197a9ebd681edb0aac8572f05e4ea93f2d0649))
+- hand every tool call to an optional recorder before it runs ([9cfc173](https://github.com/Eosway/lodestar/commit/9cfc17330d9b7d74cd9e8dd48637dc734de82ef2))
+- hand the model-visible tool text to an optional recorder ([4e71fe4](https://github.com/Eosway/lodestar/commit/4e71fe40989e2dad09d40fd8af3a885c8dbdce87))
+- stop a run at the approval point instead of blocking inside the tool ([b8f2f70](https://github.com/Eosway/lodestar/commit/b8f2f70e51bde82771a98876bf5448b72e8eb524))
+- summarize a tool result into an anchor-only projection ([e0517fb](https://github.com/Eosway/lodestar/commit/e0517fbaecf41ee52d73a6af70a6dfb5c674e302))
+
+### Bug Fixes
+
+- size the item budget for real exchanges and let the caller set it ([4b66ad7](https://github.com/Eosway/lodestar/commit/4b66ad728336e5308ec237e719d5dab3ff3befdd))
+- stop the model echoing injected history markers ([f412014](https://github.com/Eosway/lodestar/commit/f4120145d65bea324a0fefe18ee0e6e6e99ab013))
+
+### Code Refactoring
+
+- delete the prose history channel and the blocking confirmation gate ([2c76693](https://github.com/Eosway/lodestar/commit/2c76693f03b1880310d7c4b5db48617f33a39314))
+
 ## [0.3.0-rc.1](https://github.com/Eosway/lodestar/compare/lodestar-runtime@0.2.0...lodestar-runtime@0.3.0-rc.1) (2026-12-09)
 
 _Rejecting a confirmation now ends the run and the `confirmations.comment` column is gone; structured history arrives through `initialState.messages`, with its trace typed at the emit boundary._
