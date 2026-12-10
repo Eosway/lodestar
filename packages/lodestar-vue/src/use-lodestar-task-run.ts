@@ -1,7 +1,8 @@
-import { LodestarError, type ConfirmationRequest, type IdempotencyLookup, type LodestarClient } from '@eosway/lodestar-client/contract'
+import { LodestarError, type ConfirmationRequest, type IdempotencyLookup, type Item, type LodestarClient } from '@eosway/lodestar-client/contract'
 import {
   isTerminal,
   type ConfirmationExpiredPayload,
+  type ItemAppendedPayload,
   type MessageDeltaPayload,
   type RunEndPayload,
   type RunStartPayload,
@@ -14,7 +15,7 @@ import { onScopeDispose } from 'vue'
 
 import type { LodestarTerminal, StartRunOptions, UseLodestarTaskRunOptions } from './types.js'
 
-import { createConfirmationOps, createRunState, createTerminalCorrection, uiError } from './run/index.js'
+import { createConfirmationOps, createRunState, createTerminalCorrection, projectItems, uiError } from './run/index.js'
 
 /** 提交一次 run 的总预算：首发 + 至多一次重试合计，重试用剩下的量。 */
 const CREATE_RUN_BUDGET_MS = 20_000
@@ -66,7 +67,8 @@ function withoutResponse(caught: unknown): boolean {
 
 export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarTaskRunOptions = {}) {
   const run = createRunState()
-  const { status, terminal, runId, conversationId, messages, tools, error, pendingConfirmation, confirmationResult, confirmationRemainingMs } = run
+  const { status, terminal, runId, conversationId, messages, tools, error, pendingConfirmation, pendingApproval, confirmationResult, confirmationRemainingMs } =
+    run
 
   // 依赖是单向的：终态组只碰 `run`，确认组额外要一条校正入口。故先建被依赖方、后建依赖方，
   // 不需要用空实现占位——占位会让「忘了赋值」变成「调用成功但什么也没做」。
@@ -115,6 +117,174 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
     return run.generation
   }
 
+  /** 一次增量同步最多读多少条：与恢复同一个上限（服务端 `/items` 的 `limit` 上限 200）。 */
+  const ITEMS_SYNC_LIMIT = CONVERSATION_HISTORY_LIMIT
+
+  /** 已经排进微任务队列的那次增量同步（同一刻只排一次）。 */
+  let itemsSyncScheduled = false
+  /** 在飞的增量同步：同一时刻最多一个，避免补读叠起来。 */
+  let itemsSyncInFlight: Promise<void> | undefined
+
+  /**
+   * 把一页条目铺进状态。
+   *
+   * `replace`：恢复会话时用——屏幕换成这个会话的历史，消息与工具卡整份替换。
+   * `merge`：流式收口后、或 `item.appended` 触发的补读用——**按条目 id 去重后追加**，
+   * 绝不整表替换：整表替换会把正在流式的气泡打断（它的 id 不是条目 id，换掉就是消失再重现）。
+   *
+   * 流式气泡的「收编」：本轮回答在流里已经有气泡（id 形如 `assistant-<代>-<seq>`），条目里的
+   * 同一条消息 id 不同。若复用流式气泡，界面就会把同一句话画两遍；所以在 merge 时，若末条是
+   * 同文本的 assistant 气泡，就用条目那条**顶替**它（同一句话只留一条，且从此带条目 id）。
+   * 这是 S11 把流式路径也切到 items 之前的过渡；`merge` 只在收口后发生，不会打断正在长的气泡。
+   */
+  function applyItems(items: readonly Item[], mode: 'replace' | 'merge'): void {
+    const projection = projectItems(items)
+
+    if (mode === 'replace') {
+      messages.value = projection.messages
+      tools.value = projection.tools
+    } else {
+      const known = new Set(messages.value.map((message) => message.id))
+      for (const message of projection.messages) {
+        if (known.has(message.id)) continue
+        const tail = messages.value[messages.value.length - 1]
+        if (tail !== undefined && tail.role === 'assistant' && message.role === 'assistant' && tail.text === message.text) {
+          messages.value[messages.value.length - 1] = message
+          known.add(message.id)
+          continue
+        }
+        messages.value.push(message)
+        known.add(message.id)
+      }
+      for (const tool of projection.tools) {
+        const existing = tools.value.find((state) => state.id === tool.id)
+        if (existing === undefined) {
+          tools.value.push(tool)
+          continue
+        }
+        // 结局以条目为准：流里的 `tool.end` 与库里的 `is_error` 应当同源，冲突时信库。
+        existing.status = tool.status
+        if (tool.awaitingApproval === true) existing.awaitingApproval = true
+      }
+    }
+
+    // 待审批以条目为准：条目说没有 pending 就是没有了（可能别人决了、也可能到期了）。
+    pendingApproval.value = projection.pending
+
+    const maxSeq = items.reduce<number | undefined>((max, item) => (max === undefined || item.seq > max ? item.seq : max), run.itemsSeq)
+    run.itemsSeq = maxSeq
+    run.itemsLoaded = true
+  }
+
+  /**
+   * 补读「比手上更新」的条目，一次请求。
+   *
+   * 游标是已经投影过的最大 `seq`（`run.itemsSeq`），不是最后一条可见条目的 `seq`：
+   * 服务端按原始页尾给 `nextAfter`，拿可见条目的 `seq` 会漏读不可见条目。
+   * 失败**静默**：这是后台补读，把一次补读失败写成界面错误会盖掉真正的原因；
+   * 下一次 `item.appended` 或 `run.end` 会再试。
+   */
+  async function syncItems(): Promise<void> {
+    const id = conversationId.value
+    // 没投影过条目的会话不补读：本包对它的条目没有视图，凭空拉一页只会覆盖流式结果。
+    if (id === undefined || !run.itemsLoaded) return
+    if (itemsSyncInFlight !== undefined) {
+      await itemsSyncInFlight
+      return
+    }
+    const myGeneration = run.generation
+    const task = (async () => {
+      try {
+        const page = await client.listConversationItems(id, { afterSeq: run.itemsSeq ?? 0, limit: ITEMS_SYNC_LIMIT })
+        // 迟到的一页不许写进别的会话：await 期间可能已经切走、或已经又发了一句。
+        if (myGeneration !== run.generation || conversationId.value !== id) return
+        applyItems(page.items, 'merge')
+      } catch {
+        // 有意静默：见上方注释。
+      }
+    })()
+    itemsSyncInFlight = task
+    try {
+      await task
+    } finally {
+      if (itemsSyncInFlight === task) itemsSyncInFlight = undefined
+    }
+  }
+
+  /**
+   * 把一次补读合并进**一次微任务**。
+   *
+   * `item.appended` 是「有条目落库了」的通知，一轮里会连来好几条；每条都拉一次会把同一页
+   * 重复读 N 遍，而且先在的事件还读不全后在的事件。合并到微任务后，同一刻到达的几条只拉一次。
+   */
+  function scheduleItemsSync(): void {
+    if (itemsSyncScheduled) return
+    itemsSyncScheduled = true
+    queueMicrotask(() => {
+      itemsSyncScheduled = false
+      void syncItems()
+    })
+  }
+
+  /**
+   * 跟踪一条**已经在跑**的 run（审批放行后服务端继续跑的那一轮），事件路径与 `start()` 相同。
+   *
+   * 不复用 `start()` 的两处：它要发一次 `createRun`，且会 `resetState()`——那会把 `messages`/`tools`
+   * 之外的轮内字段清空（`tools` 清空尤其错：审批前那些工具卡还在屏幕上，用户刚拍完板就全消失）。
+   * 这里只换代、换 controller、换 `runId`，再挂上订阅。
+   */
+  async function followRun(nextRunId: string): Promise<void> {
+    const myGeneration = abortActive()
+    run.sawRunEnd = false
+    run.eventTerminal = undefined
+    run.streamLost = false
+    run.controller = new AbortController()
+    const signal = run.controller.signal
+    runId.value = nextRunId
+    status.value = 'streaming'
+    try {
+      await client.subscribeEvents(nextRunId, {
+        signal,
+        onEvent: (event) => handleEvent(event, myGeneration, nextRunId),
+      })
+      if (myGeneration !== run.generation) return
+      if (!run.sawRunEnd) markStreamLost(myGeneration, { code: 'STREAM_ERROR', message: '事件流在 run.end 前结束' })
+    } catch (caught) {
+      if (myGeneration !== run.generation) return
+      // 订阅期出错：这一轮已经落地（`runId` 就是它），断的是读这一侧，结论仍然只能问库。
+      markStreamLost(myGeneration, uiError(caught))
+    }
+  }
+
+  /**
+   * 对条目里那张等着的工具调用拍板。语义见 `UseLodestarTaskRun.decideApproval`。
+   */
+  async function decideApproval(decision: 'approve' | 'reject'): Promise<void> {
+    const target = pendingApproval.value
+    const id = conversationId.value
+    // 没有卡或没有会话：不发请求。界面上的按钮本就该是禁用的，这里再判一次是为了不把
+    // 「idle 面板被误点」变成一次 `POST /conversations/undefined/...`。
+    if (target === null || id === undefined) return
+    try {
+      const resumed = await client.decideApproval(id, target.itemId, { decision })
+      pendingApproval.value = null
+      await followRun(resumed.runId)
+    } catch (caught) {
+      if (caught instanceof LodestarError && caught.code === 'approval_already_decided') {
+        // 常态：别人先决了、或已经到期。清卡 + 补一次同步，让工具卡的结局跟上库里的结论。
+        pendingApproval.value = null
+        await syncItems()
+        return
+      }
+      if (caught instanceof LodestarError && caught.code === 'approval_not_found') {
+        pendingApproval.value = null
+        error.value = { code: caught.code, message: '这张审批卡已失效，请刷新会话后再看结果' }
+        return
+      }
+      error.value = uiError(caught)
+    }
+  }
+
   /**
    * 事件处理的顺序契约（改这个 switch 之前先读这张表）。
    *
@@ -131,6 +301,7 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
    * | `confirmation.required` | 无 | 清「不属于新卡」的旧错误 → 落新卡 → 清旧结论 → 重开倒计时 | 现状（四步先后无测试；`startConfirmationTimer` 只吃入参，提到落卡之前仍全绿） |
    * | `confirmation.expired` | 当前挂起项与新卡同 `confirmationId` | 先比对再收：上一轮的过期通知不许收掉刚弹出的新卡 | 守着 |
    * | `error` | 无 | 写 `error` 并清 `errorConfirmationId`：流里的错误不属于任何卡，下一张卡到达时该被清掉 | 守着 |
+   * | `item.appended` | 无 | 只当「有条目落库」的通知（载荷没有正文）：`seq` 不大于已投影的最大 `seq` 时直接丢（重连重发），否则排一次微任务合并的增量补读 | 守着（连来 3 条只拉 1 次） |
    * | `run.end` | 无 | 见下方五步 | 见各步标注 |
    *
    * `run.end` 的五步：
@@ -274,6 +445,19 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
         status.value = 'verifying'
         for (const message of messages.value) message.streaming = false
         if (run.reconcileInFlight === undefined && terminal.value?.authoritative !== true) startReconcile(myGeneration, expectedRunId, payload.status)
+        // 收口后补一次条目同步：这一轮落库的 assistant 消息与工具结局以条目为准，
+        // 而流里只投影了一部分（尤其 `tool.end` 之外的结局）。只对「已经在投影条目」的会话做——
+        // 没走过 items 的会话拉一页回来会覆盖流式结果，且与 S11 之前的单轮路径无关。
+        if (run.itemsLoaded) scheduleItemsSync()
+        return
+      }
+      case 'item.appended': {
+        const appended = event.payload as ItemAppendedPayload
+        // 只是「有新条目」的通知：载荷只有 id / seq / type / role，**没有正文**，解析它拼不出消息。
+        // 已经投影过的条目（重连补发的同一帧）不必再拉一次。
+        if (run.itemsSeq !== undefined && appended.seq <= run.itemsSeq) return
+        // 一轮里会连来好几条：合并到一次微任务，只补读一次。
+        scheduleItemsSync()
         return
       }
       default:
@@ -473,22 +657,22 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
     }
   }
 
-  /** 切到一个已有会话并重建它的消息：见 `UseLodestarTaskRun.restoreConversation` 的语义说明。 */
+  /**
+   * 读**条目**重建会话（消息 + 工具卡 + 待审批），不再走 `/messages`。语义见
+   * `UseLodestarTaskRun.restoreConversation`。
+   *
+   * 为什么不读 `/messages`：消息只是条目里的一类，工具卡、审批状态都只在条目上；两条路各读一遍
+   * 会让「历史里有几个工具卡」只能靠事件流猜出来。条目一次给全，且 `id`/`seq` 与下载路径同源。
+   */
   async function restoreConversation(id: string): Promise<void> {
     // 先作废在飞的一轮：generation 前进之后，旧流的事件与迟到的响应都写不进来。
     const myGeneration = abortActive()
     run.resetConversation()
     try {
-      const { items } = await client.listConversationMessages(id, { limit: CONVERSATION_HISTORY_LIMIT })
+      const page = await client.listConversationItems(id, { limit: CONVERSATION_HISTORY_LIMIT })
       // 迟到的响应不许写进别的会话：await 期间用户可能已经切走，或者已经又发了一句。
       if (myGeneration !== run.generation) return
-      messages.value = items.map((message) => ({
-        // 历史消息没有本地事件流给的序号，用「产出它的 run + 会话内 seq」拼一个稳定 id：
-        // 同一条消息在两次恢复里必须是同一个 id，否则列表 diff 会把整页当成新增。
-        id: `${message.runId ?? 'history'}:${message.seq}`,
-        role: message.role,
-        text: message.content,
-      }))
+      applyItems(page.items, 'replace')
       // 恢复的是一段历史，不是一条正在跟踪的 run。三样都显式落一遍：它们是这条路径的语义，
       // 而不是「resetConversation 恰好做到了」的副作用——删掉就得靠读者去读复位实现。
       conversationId.value = id
@@ -514,6 +698,7 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
     conversationId,
     messages,
     tools,
+    pendingApproval,
     error,
     pendingConfirmation,
     confirmationResult,
@@ -523,6 +708,7 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
     reset,
     newConversation,
     restoreConversation,
+    decideApproval,
     reconcile,
     decide,
   }

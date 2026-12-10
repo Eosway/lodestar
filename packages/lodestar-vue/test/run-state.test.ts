@@ -220,6 +220,33 @@ const TABLE: Record<Field, Spec> = {
     // `start()` 在 `resetState()` 之前已把键读进局部 `replayKey`，失败分支还会写回，故这里清掉无行为差异。
     afterReset: undefined,
   },
+  pendingApproval: {
+    initial: null,
+    set: (state) => {
+      state.pendingApproval.value = { itemId: 'fc_9', tool: 'device.add', arguments: '{"id":"d1"}', expiresAtMs: 1_760_000_060_000 }
+    },
+    read: (state) => state.pendingApproval.value,
+    // 保留：它说的是「这个会话里还有卡在等人」，属于会话；清掉会让新一轮起手就丢了审批入口。
+    afterReset: KEPT,
+  },
+  itemsSeq: {
+    initial: undefined,
+    set: (state) => {
+      state.itemsSeq = 7
+    },
+    read: (state) => state.itemsSeq,
+    // 保留：增量同步的游标与 `messages` 同级；每轮清掉，下一轮就会把整段历史重新读一遍。
+    afterReset: KEPT,
+  },
+  itemsLoaded: {
+    initial: false,
+    set: (state) => {
+      state.itemsLoaded = true
+    },
+    read: (state) => state.itemsLoaded,
+    // 保留：它决定「收口后要不要补同步」，与会话同寿命。
+    afterReset: KEPT,
+  },
 }
 
 const KEYS = Object.keys(TABLE) as Field[]
@@ -262,6 +289,9 @@ describe('createRunState', () => {
     TABLE.status.set(state)
     TABLE.error.set(state)
     TABLE.replayableSubmission.set(state)
+    TABLE.pendingApproval.set(state)
+    TABLE.itemsSeq.set(state)
+    TABLE.itemsLoaded.set(state)
 
     state.resetConversation()
 
@@ -269,6 +299,10 @@ describe('createRunState', () => {
     expect(state.conversationId.value).toBeUndefined()
     // 工具卡属于某一轮的执行，切会话时一并收掉——由 `resetState()` 负责，本函数不抄第二份。
     expect(state.tools.value).toEqual([])
+    // 条目投影的三样属于会话：换会话之后它们描述的是上一个会话，必须一起清。
+    expect(state.pendingApproval.value).toBeNull()
+    expect(state.itemsSeq).toBeUndefined()
+    expect(state.itemsLoaded).toBe(false)
     expect(state.status.value).toBe('idle')
     expect(state.error.value).toBeUndefined()
     expect(state.replayableSubmission).toBeUndefined()

@@ -9,5 +9,6 @@
  */
 export { createConfirmationOps } from './confirmation.js'
 export { uiError } from './errors.js'
+export { projectItems, type ApprovalView, type ItemsProjection } from './items.js'
 export { createRunState } from './state.js'
 export { createTerminalCorrection } from './terminal.js'

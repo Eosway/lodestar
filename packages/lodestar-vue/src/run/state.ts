@@ -11,6 +11,8 @@ import type {
   LodestarUiError,
 } from '../types.js'
 
+import type { ApprovalView } from './items.js'
+
 /**
  * 一次 run 的全部实例状态。
  *
@@ -31,6 +33,23 @@ export interface RunState {
   conversationId: Ref<string | undefined>
   messages: Ref<LodestarMessage[]>
   tools: Ref<LodestarToolState[]>
+  /**
+   * 会话里最早一张还在等人的工具调用（条目投影出来的，不是确认卡）。
+   *
+   * 它属于**会话**：切走会话要清（`resetConversation`），新一轮 `start()` 不清——同一会话里
+   * 上一轮留下的审批还在库里等人，清掉只会让界面失去入口。它由 `projectItems` 写入，
+   * 由 `decideApproval` 收口；不按本地时钟改（到期是服务端 sweeper 的事）。
+   */
+  pendingApproval: ShallowRef<ApprovalView | null>
+  /**
+   * 已经投影进 UI 的最大条目 `seq`（`undefined` = 还没投影过任何条目）。
+   *
+   * 增量同步的游标：拿它当 `afterSeq` 只读「比手上更新的」条目，不重复读整页。
+   * 它属于会话，与 `messages` 同级复位。
+   */
+  itemsSeq: number | undefined
+  /** 是否已经从条目投影过这个会话（恢复或增量同步都算）。没投影过的会话不补同步。 */
+  itemsLoaded: boolean
   error: ShallowRef<LodestarUiError | undefined>
   pendingConfirmation: ShallowRef<ConfirmationRequest | null>
   confirmationResult: ShallowRef<LodestarConfirmationResult | undefined>
@@ -81,6 +100,9 @@ export function createRunState(): RunState {
     conversationId: ref<string>(),
     messages: ref<LodestarMessage[]>([]),
     tools: ref<LodestarToolState[]>([]),
+    pendingApproval: shallowRef<ApprovalView | null>(null),
+    itemsSeq: undefined,
+    itemsLoaded: false,
     error: shallowRef<LodestarUiError>(),
     /** 待确认请求：原样承载事件载荷，不在本包脱敏或拼摘要。 */
     pendingConfirmation: shallowRef<ConfirmationRequest | null>(null),
@@ -192,6 +214,10 @@ export function createRunState(): RunState {
     resetState()
     state.messages.value = []
     state.conversationId.value = undefined
+    // 条目投影的三样都属于会话：换会话之后它们描述的是上一个会话，留着会画成「新会话里也有这些卡」。
+    state.pendingApproval.value = null
+    state.itemsSeq = undefined
+    state.itemsLoaded = false
   }
 
   return state

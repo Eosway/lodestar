@@ -3,6 +3,7 @@ import {
   type ConfirmationDecision,
   type ConfirmationOutcome,
   type ConfirmationRecordKind,
+  type Item,
   type LodestarClient,
   type RunDetail,
 } from '@eosway/lodestar-client/contract'
@@ -2198,9 +2199,43 @@ describe('declared pages ride along with the submission', () => {
 })
 
 /**
- * 历史消息的替身：只填映射用得到的列（`ConversationMessage` 的其余列与本次映射无关）。
+ * 条目替身：填满 `Item` 的行形状（服务端一次给全，缺列会让投影读到 `undefined` 而不是缺省）。
+ * 覆盖项只写本次用例关心的那几个（`id` / `type` / `payload` / `approval_status` / `seq`）。
  */
-type HistoryItem = { seq: number; role: 'user' | 'assistant'; content: string; runId?: string }
+function anItem(overrides: Partial<Item> = {}): Item {
+  return {
+    id: 'it-1',
+    conversation_id: 'c1',
+    run_id: 'run-7',
+    seq: 1,
+    type: 'message',
+    role: 'user',
+    call_id: null,
+    payload: { content: '一句话' },
+    created_at: 1_760_000_000_000,
+    completed_at: 1_760_000_000_100,
+    approval_status: null,
+    approval_expires_at: null,
+    approval_decided_at: null,
+    approval_decided_by: null,
+    ...overrides,
+  }
+}
+
+/** 一条待审批的工具调用条目（`function_call` + pending）。 */
+function pendingCall(overrides: Partial<Item> = {}): Item {
+  return anItem({
+    id: 'fc-9',
+    seq: 2,
+    type: 'function_call',
+    role: null,
+    call_id: 'call-9',
+    payload: { name: 'device.add', arguments: '{"id":"d1"}' },
+    approval_status: 'pending',
+    approval_expires_at: 1_760_000_060_000,
+    ...overrides,
+  })
+}
 
 describe('multi-turn: the conversation id, accumulation across rounds, and restoring a history', () => {
   /**
@@ -2216,7 +2251,8 @@ describe('multi-turn: the conversation id, accumulation across rounds, and resto
       hold?: boolean
       createRun?: () => Promise<{ runId: string }>
       createConversation?: () => Promise<{ conversationId: string; title: string; createdAt: string }>
-      listMessages?: (conversationId: string, query: { limit?: number }) => Promise<{ items: HistoryItem[] }>
+      listItems?: (conversationId: string, query: { afterSeq?: number; limit?: number }) => Promise<{ items: Item[]; nextAfter: number | null }>
+      decideApproval?: (conversationId: string, itemId: string, input: { decision: 'approve' | 'reject' }) => Promise<{ runId: string }>
     } = {}
   ) {
     let sink: ((event: SseEnvelope) => void) | undefined
@@ -2233,7 +2269,10 @@ describe('multi-turn: the conversation id, accumulation across rounds, and resto
       createConversation: vi.fn(
         config.createConversation ?? (async () => ({ conversationId: 'c-new', title: '新会话', createdAt: '2026-12-09T00:00:00.000Z' }))
       ),
-      listConversationMessages: vi.fn(config.listMessages ?? (async () => ({ items: [] }))),
+      /** 恢复不再读 `/messages`：留着这个 spied 只为了让用例能断言「没被调用」。 */
+      listConversationMessages: vi.fn(async () => ({ items: [] })),
+      listConversationItems: vi.fn(config.listItems ?? (async () => ({ items: [], nextAfter: null }))),
+      decideApproval: vi.fn(config.decideApproval ?? (async () => ({ runId: 'run-9' }))),
       cancelRun: vi.fn(async () => ({ runId: 'run-1', status: 'cancelling' })),
     }
     /** 在流已经打开之后补发一条事件：判据 5 要往一条「已被作废」的流里塞帧。 */
@@ -2434,14 +2473,15 @@ describe('multi-turn: the conversation id, accumulation across rounds, and resto
     scope.stop()
   })
 
-  it('rebuilds a conversation from its messages, in seq order, and stops tracking any run', async () => {
+  it('rebuilds a conversation from its items, in seq order, and stops tracking any run', async () => {
     const { client, spied } = conversationClient({
-      listMessages: async () => ({
+      listItems: async () => ({
         items: [
-          { seq: 1, role: 'user', content: '上一轮的问题', runId: 'run-7' },
-          { seq: 2, role: 'assistant', content: '上一轮的回答', runId: 'run-7' },
-          { seq: 3, role: 'user', content: '没有 runId 的老消息' },
+          anItem({ id: 'msg-u1', seq: 1, run_id: 'run-7', role: 'user', payload: { content: '上一轮的问题' } }),
+          anItem({ id: 'msg-a1', seq: 2, run_id: 'run-7', role: 'assistant', payload: { content: '上一轮的回答' } }),
+          anItem({ id: 'msg-u2', seq: 3, run_id: null, role: 'user', payload: { content: '没有 runId 的老消息' } }),
         ],
+        nextAfter: 3,
       }),
     })
     const { run, scope } = mount(client)
@@ -2450,11 +2490,14 @@ describe('multi-turn: the conversation id, accumulation across rounds, and resto
     await flushPromises()
 
     // 一次最多 200 条（服务端上限），且不传 `afterSeq`：要的是这个会话的第一页历史。
-    expect(spied.listConversationMessages.mock.calls[0]).toEqual(['c2', { limit: 200 }])
+    expect(spied.listConversationItems.mock.calls[0]).toEqual(['c2', { limit: 200 }])
+    // 只读条目：消息只是条目里的一类，工具卡与审批状态都只在条目上。
+    expect(spied.listConversationMessages).not.toHaveBeenCalled()
+    // `id` 就是条目 id：同一条消息在两次恢复里是同一个 id，列表 diff 不会把整页当新增。
     expect(run.messages.value).toEqual([
-      { id: 'run-7:1', role: 'user', text: '上一轮的问题' },
-      { id: 'run-7:2', role: 'assistant', text: '上一轮的回答' },
-      { id: 'history:3', role: 'user', text: '没有 runId 的老消息' },
+      { id: 'msg-u1', role: 'user', text: '上一轮的问题' },
+      { id: 'msg-a1', role: 'assistant', text: '上一轮的回答' },
+      { id: 'msg-u2', role: 'user', text: '没有 runId 的老消息' },
     ])
     expect(run.conversationId.value).toBe('c2')
     expect(run.status.value).toBe('idle')
@@ -2463,9 +2506,9 @@ describe('multi-turn: the conversation id, accumulation across rounds, and resto
     scope.stop()
   })
 
-  it('drops events from the round it just invalidated while the history is loading', async () => {
-    const history = deferred<{ items: HistoryItem[] }>()
-    const { client, emit } = conversationClient({ hold: true, listMessages: async () => history.promise })
+  it('drops events from the round it just invalidated while the item page is loading', async () => {
+    const page = deferred<{ items: Item[]; nextAfter: number | null }>()
+    const { client, emit } = conversationClient({ hold: true, listItems: async () => page.promise })
     const { run, scope } = mount(client)
 
     void run.start('第一句')
@@ -2477,7 +2520,7 @@ describe('multi-turn: the conversation id, accumulation across rounds, and resto
     emit(envelope(1, 'message.delta', { text: '旧一轮的回答' }))
     await flushPromises()
 
-    history.resolve({ items: [{ seq: 1, role: 'user', content: '历史问题', runId: 'run-9' }] })
+    page.resolve({ items: [anItem({ id: 'msg-h1', seq: 1, role: 'user', payload: { content: '历史问题' } })], nextAfter: 1 })
     await restoring
     await flushPromises()
 
@@ -2485,10 +2528,16 @@ describe('multi-turn: the conversation id, accumulation across rounds, and resto
     scope.stop()
   })
 
-  it('lets the last restore win: a slow history must not overwrite the one chosen after it', async () => {
-    const slow = deferred<{ items: HistoryItem[] }>()
+  it('lets the last restore win: a slow item page must not overwrite the one chosen after it', async () => {
+    const slow = deferred<{ items: Item[]; nextAfter: number | null }>()
     const { client } = conversationClient({
-      listMessages: (id) => (id === 'c2' ? slow.promise : Promise.resolve({ items: [{ seq: 1, role: 'user', content: 'c3 的历史', runId: 'run-3' }] })),
+      listItems: (id) =>
+        id === 'c2'
+          ? slow.promise
+          : Promise.resolve({
+              items: [anItem({ id: 'msg-c3', seq: 1, role: 'user', payload: { content: 'c3 的历史' } })],
+              nextAfter: 1,
+            }),
     })
     const { run, scope } = mount(client)
 
@@ -2499,7 +2548,7 @@ describe('multi-turn: the conversation id, accumulation across rounds, and resto
     await flushPromises()
 
     // 慢的那个现在才回来：它的代际已作废，不许把用户刚切到的 c3 覆盖成 c2。
-    slow.resolve({ items: [{ seq: 1, role: 'user', content: 'c2 的历史', runId: 'run-2' }] })
+    slow.resolve({ items: [anItem({ id: 'msg-c2', seq: 1, role: 'user', payload: { content: 'c2 的历史' } })], nextAfter: 1 })
     await first
     await flushPromises()
 
@@ -2532,7 +2581,7 @@ describe('multi-turn: the conversation id, accumulation across rounds, and resto
 
   it('reports an unknown conversation through error instead of throwing at the caller', async () => {
     const { client } = conversationClient({
-      listMessages: async () => {
+      listItems: async () => {
         throw new LodestarError('conversation_not_found', '会话不存在', {
           status: 404,
           details: { error: 'conversation_not_found' },
@@ -2546,6 +2595,188 @@ describe('multi-turn: the conversation id, accumulation across rounds, and resto
     expect(run.error.value?.code).toBe('conversation_not_found')
     expect(run.messages.value).toEqual([])
     expect(run.status.value).toBe('idle')
+    scope.stop()
+  })
+
+  it('restores with exactly one GET /conversations/:id/items, and never reads /messages', async () => {
+    const urls: string[] = []
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      urls.push(String(input))
+      return new Response(JSON.stringify({ items: [anItem({ id: 'msg-1', seq: 1, role: 'user', payload: { content: '历史问题' } })], nextAfter: 1 }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    })
+    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock as unknown as typeof fetch })
+    const { run, scope } = mount(client)
+
+    await run.restoreConversation('c/2')
+    await flushPromises()
+
+    // 判据 1：一条请求、指到条目端点；`/messages` 一次都不出现。
+    expect(urls).toEqual(['https://example.test/conversations/c%2F2/items?limit=200'])
+    expect(run.messages.value.map((message) => message.id)).toEqual(['msg-1'])
+    scope.stop()
+  })
+
+  it('keeps a two-round history in order, and the two answers stay distinct bubbles', async () => {
+    const { client } = conversationClient({
+      listItems: async () => ({
+        items: [
+          anItem({ id: 'msg-u1', seq: 1, run_id: 'run-1', role: 'user', payload: { content: '第一问' } }),
+          anItem({ id: 'msg-a1', seq: 2, run_id: 'run-1', role: 'assistant', payload: { content: '第一答' } }),
+          anItem({ id: 'msg-u2', seq: 3, run_id: 'run-2', role: 'user', payload: { content: '第二问' } }),
+          anItem({ id: 'msg-a2', seq: 4, run_id: 'run-2', role: 'assistant', payload: { content: '第二答' } }),
+        ],
+        nextAfter: 4,
+      }),
+    })
+    const { run, scope } = mount(client)
+
+    await run.restoreConversation('c1')
+    await flushPromises()
+
+    // 判据 2：顺序按 `seq` 复述，两轮 assistant 各自是独立气泡（`v-for :key` 直接用 id）。
+    expect(run.messages.value.map((message) => [message.role, message.text])).toEqual([
+      ['user', '第一问'],
+      ['assistant', '第一答'],
+      ['user', '第二问'],
+      ['assistant', '第二答'],
+    ])
+    const ids = run.messages.value.map((message) => message.id)
+    expect(ids).toEqual(['msg-u1', 'msg-a1', 'msg-u2', 'msg-a2'])
+    expect(new Set(ids).size).toBe(ids.length)
+    scope.stop()
+  })
+
+  it('surfaces the earliest pending approval, with the tool and arguments taken from its item', async () => {
+    const { client } = conversationClient({
+      listItems: async () => ({
+        items: [
+          anItem({ id: 'msg-u1', seq: 1, role: 'user', payload: { content: '处理一下' } }),
+          pendingCall({ id: 'fc-early', seq: 2, call_id: 'call-early', payload: { name: 'device.add', arguments: '{"id":"d1"}' } }),
+          pendingCall({
+            id: 'fc-late',
+            seq: 5,
+            call_id: 'call-late',
+            payload: { name: 'alarm.close', arguments: '{"alarmId":"a2"}' },
+            approval_expires_at: 1_760_000_090_000,
+          }),
+        ],
+        nextAfter: 5,
+      }),
+    })
+    const { run, scope } = mount(client)
+
+    await run.restoreConversation('c1')
+    await flushPromises()
+
+    // 判据 3：**最早**那条（seq 2），不是最后出现的（seq 5）——后到的卡会等在它后面。
+    expect(run.pendingApproval.value).toEqual({
+      itemId: 'fc-early',
+      tool: 'device.add',
+      arguments: '{"id":"d1"}',
+      expiresAtMs: 1_760_000_060_000,
+    })
+    // 两张卡都在工具列表里，且都标着「还在等」。
+    expect(run.tools.value.map((tool) => [tool.id, tool.awaitingApproval])).toEqual([
+      ['call-early', true],
+      ['call-late', true],
+    ])
+    scope.stop()
+  })
+
+  it('decides an approval with one key, then follows the resumed run', async () => {
+    const { client, spied } = conversationClient({
+      hold: true,
+      listItems: async () => ({ items: [pendingCall()], nextAfter: 2 }),
+      decideApproval: async () => ({ runId: 'run-9' }),
+    })
+    const { run, scope } = mount(client)
+
+    await run.restoreConversation('c1')
+    await flushPromises()
+    expect(run.pendingApproval.value?.itemId).toBe('fc-9')
+
+    // 订阅新 run 会一直挂着（`hold`）：不 await 它，否则这条用例永远不结束。
+    void run.decideApproval('approve')
+    await flushPromises()
+
+    // 判据 4：上行恰为三个实参——会话 id、条目 id、只带 decision 的 body（URL 由 client 拼，S9 已钉逐字节）。
+    expect(spied.decideApproval.mock.calls[0]).toEqual(['c1', 'fc-9', { decision: 'approve' }])
+    expect(run.pendingApproval.value).toBeNull()
+    // 202 之后订阅继续跑的那一轮：`runId` 换成它，界面重新进入流式。
+    expect(spied.subscribeEvents.mock.calls.at(-1)?.[0]).toBe('run-9')
+    expect(run.runId.value).toBe('run-9')
+    expect(run.status.value).toBe('streaming')
+    scope.stop()
+  })
+
+  it('settles a 409 approval silently, and reports a card that is gone', async () => {
+    async function outcome(makeError: () => LodestarError) {
+      let reads = 0
+      const { client, spied } = conversationClient({
+        hold: true,
+        listItems: async () => {
+          reads += 1
+          // 第二次读（409 之后的补读）里这条已经不是 pending 了：服务端早就有结论。
+          return { items: [pendingCall({ approval_status: reads === 1 ? 'pending' : 'approved' })], nextAfter: 2 }
+        },
+        decideApproval: async () => {
+          throw makeError()
+        },
+      })
+      const { run, scope } = mount(client)
+      await run.restoreConversation('c1')
+      await flushPromises()
+      await run.decideApproval('approve')
+      await flushPromises()
+      const snapshot = {
+        error: run.error.value,
+        pending: run.pendingApproval.value,
+        reads: spied.listConversationItems.mock.calls.length,
+      }
+      scope.stop()
+      return snapshot
+    }
+
+    const already = await outcome(
+      () => new LodestarError('approval_already_decided', '已经决过了', { status: 409, details: { error: 'approval_already_decided' } })
+    )
+    // 判据 5 的一半：409 是常态，不写 error；清卡并补一次同步，让工具卡结局跟上库里。
+    expect(already.error).toBeUndefined()
+    expect(already.pending).toBeNull()
+    expect(already.reads).toBe(2)
+
+    const gone = await outcome(() => new LodestarError('approval_not_found', '卡没了', { status: 404, details: { error: 'approval_not_found' } }))
+    // 另一半：404 要把「这张卡已失效」说出来，同时也要清卡（否则按钮永远点不动）。
+    expect(gone.error?.code).toBe('approval_not_found')
+    expect(gone.pending).toBeNull()
+  })
+
+  it('coalesces a burst of item.appended into one incremental read from the highest known seq', async () => {
+    const { client, spied, emit } = conversationClient({
+      hold: true,
+      listItems: async () => ({ items: [anItem({ id: 'msg-4', seq: 4, role: 'user', payload: { content: '历史' } })], nextAfter: 4 }),
+    })
+    const { run, scope } = mount(client)
+
+    await run.restoreConversation('c1')
+    await flushPromises()
+    expect(spied.listConversationItems).toHaveBeenCalledTimes(1)
+
+    // 起一条**当前代**的流：`emit` 只能往这条流里塞帧（恢复本身不开流）。
+    void run.start('第二句')
+    await flushPromises()
+
+    emit(envelope(10, 'item.appended', { conversationId: 'c1', id: 'msg-5', seq: 5, type: 'message', role: 'assistant' }))
+    emit(envelope(11, 'item.appended', { conversationId: 'c1', id: 'fc-6', seq: 6, type: 'function_call' }))
+    emit(envelope(12, 'item.appended', { conversationId: 'c1', id: 'msg-7', seq: 7, type: 'message', role: 'assistant' }))
+    await flushPromises()
+
+    // 判据 6：三条通知合并成一次补读，游标是手上最大的 `seq`（4），不是最后一条通知的 7。
+    expect(spied.listConversationItems).toHaveBeenCalledTimes(2)
+    expect(spied.listConversationItems.mock.calls[1]).toEqual(['c1', { afterSeq: 4, limit: 200 }])
     scope.stop()
   })
 })

@@ -2,6 +2,8 @@ import type { ConfirmationDecision, ConfirmationOutcome, ConfirmationRequest, Lo
 import type { RunEndStatus, RouteHint, TaskStatus, TerminalStatus, ToolChartPayload, UiNavigatePayload } from '@eosway/lodestar-spec'
 import type { Ref, ShallowRef } from 'vue'
 
+import type { ApprovalView } from './run/index.js'
+
 /**
  * 运行状态。
  *
@@ -81,6 +83,14 @@ export interface LodestarToolState {
    * 它是显示层的中性值，不进 spec / SSE 契约。
    */
   status: 'running' | 'ok' | 'error' | 'cancelled' | 'unknown'
+  /**
+   * 这张卡还在等人拍板（只由条目投影路径写：`approval_status === 'pending'` 且还没有结果）。
+   *
+   * 不复用 `status`：等待批准**不是**一种执行结局，`status` 仍是 `running`——把状态改成
+   * 「等待」「pending」会污染那张按结局取色的表，而已有消费方都在穷举它。
+   * 有结果之后这个字段不会出现（条目里 `approval_status` 已不是 pending）。
+   */
+  awaitingApproval?: boolean
   readonly argsSummary?: Record<string, unknown>
   elapsedMs?: number
   /**
@@ -175,6 +185,18 @@ export type UseLodestarTaskRun = (
   readonly conversationId: Ref<string | undefined>
   readonly messages: Ref<LodestarMessage[]>
   readonly tools: Ref<LodestarToolState[]>
+  /**
+   * 会话里**最早**一张还在等人的工具调用（由条目投影而来，不是 0.2.0 的确认卡）。
+   *
+   * 它和 `pendingConfirmation` 是两条不同的通路：这条走 `GET /items` + `POST …/approval`，
+   * 载荷原文在条目里（`tool` / `arguments` / `expiresAtMs`），不经过事件流；`pendingConfirmation`
+   * 是旧的 `confirmation.required` 事件通路（0.3.0 保留、后续版本删除）。
+   *
+   * 出现时机：`restoreConversation()` 之后、以及 SSE `item.appended` 触发的增量同步之后。
+   * 收口由 `decideApproval()` 完成；到期**不由本地时钟改**——到时是服务端 sweeper 的事，
+   * 下次同步会看到 `expired`。`decideApproval` 的 404（`approval_not_found`）也会把它清掉。
+   */
+  readonly pendingApproval: ShallowRef<ApprovalView | null>
   readonly error: ShallowRef<LodestarUiError | undefined>
   /**
    * 当前待确认的请求；没有则为 `null`。
@@ -221,16 +243,29 @@ export type UseLodestarTaskRun = (
    */
   readonly newConversation: () => Promise<string | undefined>
   /**
-   * 切到一个已有会话并重建它的消息（一次最多 200 条，服务端上限）。
+   * 切到一个已有会话并重建它的消息与工具卡（一次最多 200 条，服务端上限）。
    *
    * 语义是「**切到并重建**」：先作废在飞的一轮（`generation` 前进，旧流与迟到的响应都写不进来），
-   * 再清会话状态，然后按 `seq` 顺序把历史消息铺进 `messages`。恢复完**不跟踪任何 run**：
+   * 再清会话状态，然后**读条目**（`GET /conversations/:id/items`，不再读 `/messages`）并按 `seq`
+   * 顺序铺进 `messages` / `tools`；有条目还在等审批时顺带填 `pendingApproval`。恢复完**不跟踪任何 run**：
    * `runId` 为 `undefined`、`status` 为 `idle`——恢复的是历史，不是一条正在跑的 run。
    *
    * 失败（404 / 网络 / 畸形响应）不抛给调用方：写进 `error`，`messages` 留空，`status` 保持 `idle`。
    * 更多历史靠调用方翻页，本包不做无限滚动。
    */
   readonly restoreConversation: (conversationId: string) => Promise<void>
+  /**
+   * 对 `pendingApproval` 那张工具调用拍板（放行 / 拒绝）。
+   *
+   * 上行是 `POST /conversations/:id/items/:itemId/approval`，body 恰为 `{ decision }` 一个键。
+   * 成功（202）拿到继续跑的那一轮的 `runId`：清 `pendingApproval`，然后**订阅该 run 的事件流**
+   * （复用与 `start()` 同一条跟踪路径，事件照常落 `messages` / `tools` / 终态）。
+   * 409 `approval_already_decided` 是常态（别人先决了、或已到期）：静默清卡并补一次增量同步，
+   * 不写 `error`。404 `approval_not_found`：清卡并把「这张卡已失效」写进 `error`。
+   *
+   * 没有会话或没有待审批时不发请求、直接返回。
+   */
+  readonly decideApproval: (decision: 'approve' | 'reject') => Promise<void>
   /** 主动再校正一次终态；校正失败过或 UI 提供「刷新状态」时用。 */
   readonly reconcile: () => Promise<LodestarTerminal | undefined>
   /**
