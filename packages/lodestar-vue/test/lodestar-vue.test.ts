@@ -2043,7 +2043,7 @@ describe('multi-turn: the conversation id, accumulation across rounds, and resto
     emit(envelope(4, 'run.end', { status: 'completed' }, 'run-9'))
     await flushPromises()
 
-    expect(spied.getRun.mock.calls.at(-1)?.[0]).toBe('run-9')
+    expect((spied.getRun.mock.calls.at(-1) as [string] | undefined)?.[0]).toBe('run-9')
     expect(run.status.value).toBe('completed')
     expect(expectAuthoritative(run.terminal.value, run.status.value).status).toBe('completed')
     scope.stop()
@@ -2140,7 +2140,10 @@ describe('multi-turn: the conversation id, accumulation across rounds, and resto
         // 第二页既带回那张卡（已批过）也带回更新的条目；触发这一页的是后面那条通知（seq 9）。
         return reads === 1
           ? { items: [pendingCall()], nextAfter: 2 }
-          : { items: [pendingCall({ approval_status: 'approved' }), anItem({ id: 'msg-9', seq: 9, role: 'assistant', payload: { content: '后续答复' } })], nextAfter: 9 }
+          : {
+              items: [pendingCall({ approval_status: 'approved' }), anItem({ id: 'msg-9', seq: 9, role: 'assistant', payload: { content: '后续答复' } })],
+              nextAfter: 9,
+            }
       },
     })
     const { run, scope } = mount(client)
@@ -2213,7 +2216,7 @@ describe('multi-turn: the conversation id, accumulation across rounds, and resto
 
   it('retries the first item read at run.end when it failed, so the approval entry still appears', async () => {
     let reads = 0
-    const { client, emit } = conversationClient({
+    const { client } = conversationClient({
       events: [envelope(1, 'run.start', { conversationId: 'c1' }), envelope(4, 'run.end', { status: 'completed' })],
       hold: true,
       // 首读失败一次（网络抖动）；服务端停在等审批之后不会再发条目通知，只剩收口那次补读能救。
@@ -2289,10 +2292,7 @@ describe('multi-turn: the conversation id, accumulation across rounds, and resto
 
     // 会话照建（调用方拿到了 id），但界面不许被这半拍清掉。
     expect(run.conversationId.value).toBe('c1')
-    expect(run.messages.value.filter((message) => message.role === 'user').map((message) => message.text)).toEqual([
-      '第一句',
-      '第二句',
-    ])
+    expect(run.messages.value.filter((message) => message.role === 'user').map((message) => message.text)).toEqual(['第一句', '第二句'])
     scope.stop()
   })
 
@@ -2311,7 +2311,7 @@ describe('multi-turn: the conversation id, accumulation across rounds, and resto
     void run.start('第二句')
     await flushPromises()
 
-    expect(spied.cancelRun.mock.calls[0]?.[0]).toBe('run-1')
+    expect((spied.cancelRun.mock.calls[0] as unknown as [string] | undefined)?.[0]).toBe('run-1')
     scope.stop()
   })
 

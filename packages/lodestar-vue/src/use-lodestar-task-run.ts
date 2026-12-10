@@ -445,9 +445,7 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
         // 判「本轮」：多轮之后会话里总有更早的 assistant，按会话判会恒假，某一个 delta 全丢的轮次
         // 就再也补不出答复。本轮已经有气泡（流里的，或已被条目认领的）就不再补一条。
         const answeredThisRound = messages.value.some(
-          (message) =>
-            message.role === 'assistant' &&
-            (message.id.startsWith(`assistant-${myGeneration}-`) || message.text === payload.answer)
+          (message) => message.role === 'assistant' && (message.id.startsWith(`assistant-${myGeneration}-`) || message.text === payload.answer)
         )
         if (payload.answer && !answeredThisRound) {
           messages.value.push({ id: assistantId, role: 'assistant', text: payload.answer })
