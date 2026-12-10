@@ -46,8 +46,11 @@ const CLIENT_CODES_CONST = 'WIRE_ERROR_CODES'
  * 这是**防退化**的锚：正则写错、`identity.ts` 被改名、`apps/server/src` 换目录，采集都会静默返回更少的码，
  * 而「服务端少了码」在比对里是**通过**的（服务端码集变小，自然全被客户端覆盖）。所以五个数一起钉住，
  * 任一对不上就 exit 1 并打出实际值。
+ *
+ * `client` 只在**删码**时同步下调（删掉几个码就减几个，否则「变少」会红）；加码不吃它：
+ * 新的业务码一律先由服务端发出来、`client` 表跟着补齐，这里不用动——那正是这道守卫要抓的漂移。
  */
-const GOLDEN = { server: 29, literal: 25, identity: 4, unscanned: 2, client: 31 }
+const GOLDEN = { server: 29, literal: 25, identity: 4, unscanned: 2, client: 28 }
 
 /**
  * 服务端能发、客户端**故意**不认识的码。

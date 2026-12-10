@@ -1,19 +1,11 @@
-import {
-  LodestarError,
-  type ConfirmationDecision,
-  type ConfirmationOutcome,
-  type ConfirmationRecordKind,
-  type Item,
-  type LodestarClient,
-  type RunDetail,
-} from '@eosway/lodestar-client/contract'
+import { LodestarError, type Item, type LodestarClient, type RunDetail } from '@eosway/lodestar-client/contract'
 import type { ErrorCode, SseEnvelope, TaskStatus } from '@eosway/lodestar-spec'
 import { flushPromises } from '@vue/test-utils'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { effectScope, watch } from 'vue'
 
 import { createLodestarClient, formatIdentityHeader } from '@eosway/lodestar-vue'
-import { useLodestarTaskRun, type LodestarProvisionalTerminal, type UseLodestarTaskRun } from '../src/index.js'
+import { useLodestarTaskRun, type LodestarProvisionalTerminal } from '../src/index.js'
 
 function envelope(seq: number, type: SseEnvelope['type'], payload: unknown): SseEnvelope {
   return { v: 1, seq, runId: 'run-1', type, at: '2026-11-30T00:00:00.000Z', payload }
@@ -846,7 +838,6 @@ describe('terminal correction: events are the view, the store is authoritative',
 
     expect(run.status.value).toBe('verifying')
     expect(run.error.value?.code).toBe('STEP_LIMIT')
-    expect(run.pendingConfirmation.value).toBeNull()
     scope.stop()
   })
 
@@ -1168,660 +1159,6 @@ describe('submission keys and no-response retries', () => {
   })
 })
 
-/** 服务端给的确认载荷长这样；`argsRedacted` 已经脱敏过，客户端不许再动它。 */
-function confirmationAt(expiresAt: string, confirmationId = 'cf-1'): Record<string, unknown> {
-  return {
-    confirmationId,
-    stepIndex: 2,
-    tool: 'pipe.valve.close',
-    riskLevel: 'R2',
-    argsRedacted: { pipeId: 'P-9', valve: 'V-3', operator: '***' },
-    summary: '关闭 P-9 的 3 号阀门',
-    expiresAt,
-  }
-}
-
-const CONFIRMATION = confirmationAt('2026-12-04T00:10:00.000Z')
-
-function makeClient(
-  config: {
-    events?: SseEnvelope[]
-    /** 模拟真实流：发完事件后挂着不结束，避免走「run.end 前断流」的兜底失败。 */
-    hold?: boolean
-    confirmRun?: (runId: string, confirmationId: string, input: Record<string, unknown>) => Promise<unknown>
-  } = {}
-) {
-  let sink: ((event: SseEnvelope) => void) | undefined
-  const spied = {
-    createRun: vi.fn(async () => ({ runId: 'run-1' })),
-    getRun: vi.fn(async () => runDetail('Completed')),
-    subscribeEvents: vi.fn(async (_runId: string, subscribe: { onEvent: (event: SseEnvelope) => void }) => {
-      sink = subscribe.onEvent
-      for (const event of config.events ?? []) subscribe.onEvent(event)
-      if (config.hold === true) await new Promise<void>(() => {})
-    }),
-    confirmRun: vi.fn(
-      config.confirmRun ??
-        (async (_runId: string, _confirmationId: string, input: Record<string, unknown>) => ({
-          confirmationId: 'cf-1',
-          decision: input.decision,
-          expiresAt: CONFIRMATION.expiresAt,
-        }))
-    ),
-    cancelRun: vi.fn(async () => ({ runId: 'run-1', status: 'cancelling' })),
-  }
-  /** 在流已经打开之后补发一条事件（倒计时/过期这类「中途才到」的用例要用）。 */
-  function emit(event: SseEnvelope): void {
-    if (sink === undefined) throw new Error('事件流还没打开，不能补发事件')
-    sink(event)
-  }
-  return { client: spied as unknown as LodestarClient, spied, emit }
-}
-
-/** 起一条流并等首帧事件落进状态。 */
-async function started(client: LodestarClient, hold = false) {
-  const scope = effectScope()
-  const run = scope.run(() => useLodestarTaskRun(client))!
-  if (hold) void run.start('关阀门')
-  else await run.start('关阀门')
-  await flushPromises()
-  return { run, scope }
-}
-
-describe('confirmation: events land in state, one decide entry, and 409 settling quietly', () => {
-  it('confirmation.required lands in pendingConfirmation as-is, unredacted and without a built summary', async () => {
-    const { client } = makeClient({ events: [envelope(1, 'confirmation.required', CONFIRMATION)], hold: true })
-    const { run, scope } = await started(client, true)
-
-    expect(run.pendingConfirmation.value).toEqual(CONFIRMATION)
-    // 同一引用：证明本包没有复制/改写 argsRedacted（服务端 redact() 是唯一脱敏点）
-    expect(run.pendingConfirmation.value?.argsRedacted).toBe(CONFIRMATION.argsRedacted)
-    scope.stop()
-  })
-
-  it('decide sends one key per kind: the uplink body is always just the decision', async () => {
-    async function bodyOf(action: (runner: ReturnType<typeof useLodestarTaskRun>) => Promise<unknown>): Promise<unknown> {
-      const { client, spied } = makeClient({ events: [envelope(1, 'confirmation.required', CONFIRMATION)], hold: true })
-      const { run, scope } = await started(client, true)
-      await action(run)
-      const call = spied.confirmRun.mock.calls[0]
-      expect(call?.[0]).toBe('run-1')
-      expect(call?.[1]).toBe('cf-1')
-      scope.stop()
-      return call?.[2]
-    }
-
-    expect(await bodyOf((run) => run.decide('confirm'))).toEqual({ decision: 'confirm' })
-    // 拒绝也只有一个键：理由不随确认上行（0.3.0 删掉了 comment 字段），所以这里连 `comment`
-    // 这个键都不该出现——不是「发 undefined」，是根本没有这条路。
-    expect(await bodyOf((run) => run.decide('reject'))).toEqual({ decision: 'reject' })
-  })
-
-  it('a successful submit clears the pending card and records the server verdict', async () => {
-    const { client } = makeClient({ events: [envelope(1, 'confirmation.required', CONFIRMATION)], hold: true })
-    const { run, scope } = await started(client, true)
-
-    const result = await run.decide('confirm')
-
-    expect(result).toEqual({ confirmationId: 'cf-1', decision: 'confirm', origin: 'submitted' })
-    expect(run.confirmationResult.value).toEqual(result)
-    expect(run.pendingConfirmation.value).toBeNull()
-    expect(run.error.value).toBeUndefined()
-    scope.stop()
-  })
-
-  it('a 409 already-decided neither throws nor writes error, and keeps the server expired verdict in result', async () => {
-    const { client } = makeClient({
-      events: [envelope(1, 'confirmation.required', CONFIRMATION)],
-      hold: true,
-      confirmRun: async () => {
-        throw new LodestarError('confirmation_already_decided', '已经决过了', {
-          status: 409,
-          details: { error: 'confirmation_already_decided', decision: 'expired' },
-        })
-      },
-    })
-    const { run, scope } = await started(client, true)
-
-    const result = await run.decide('confirm')
-
-    expect(result).toEqual({ confirmationId: 'cf-1', decision: 'expired', origin: 'already-decided' })
-    // 「已过期」必须是可读出的结论，而不是又弹一次错误：这是 409 与真错误的分界
-    expect(run.error.value).toBeUndefined()
-    expect(run.pendingConfirmation.value).toBeNull()
-    scope.stop()
-  })
-
-  it('double clicking: the second click is a no-op, so one confirmation is never posted twice', async () => {
-    const { client, spied } = makeClient({ events: [envelope(1, 'confirmation.required', CONFIRMATION)], hold: true })
-    const { run, scope } = await started(client, true)
-
-    await run.decide('confirm')
-    await run.decide('confirm')
-
-    expect(spied.confirmRun).toHaveBeenCalledTimes(1)
-    expect(run.error.value).toBeUndefined()
-    scope.stop()
-  })
-
-  it('a reason handed over by a JS caller is not forwarded: the uplink body stays decision-only', async () => {
-    const { client, spied } = makeClient({ events: [envelope(1, 'confirmation.required', CONFIRMATION)], hold: true })
-    const { run, scope } = await started(client, true)
-
-    // 面板是 JS：`decide('reject', '理由')` 在类型层面拦不住，多余的实参在运行时被忽略。
-    // 这里钉住的是「理由连 wire 都上不去」：即便调用方还按 0.2.0 的写法传了第二参，
-    // body 里也没有 comment——服务端不会替我们补回一条已经删除的语义。
-    const legacyDecide = run.decide as unknown as (kind: 'reject', comment?: string) => ReturnType<typeof run.decide>
-    const result = await legacyDecide('reject', '参数不对')
-
-    expect(spied.confirmRun).toHaveBeenCalledWith('run-1', 'cf-1', { decision: 'reject' })
-    expect(result).toEqual({ confirmationId: 'cf-1', decision: 'reject', origin: 'submitted' })
-    expect(run.error.value).toBeUndefined()
-    expect(run.pendingConfirmation.value).toBeNull()
-    scope.stop()
-  })
-
-  it('a misspelled decision kind throws at the call site instead of sending an unknown decision', async () => {
-    const { client, spied } = makeClient({ events: [envelope(1, 'confirmation.required', CONFIRMATION)], hold: true })
-    const { run, scope } = await started(client, true)
-
-    // 面板是 JS：`decide('confrim')` 在类型层面拦不住。放行的话会把 `{ decision: 'confrim' }`
-    // 发到服务端换回 `invalid_decision`——用户点了确认，界面却报「决策非法」。
-    let thrown: unknown
-    try {
-      run.decide('confrim' as never)
-    } catch (error) {
-      thrown = error
-    }
-
-    expect(thrown).toBeInstanceOf(LodestarError)
-    expect((thrown as LodestarError).code).toBe('INVALID_ARGUMENT')
-    expect(spied.confirmRun).not.toHaveBeenCalled()
-    // 拼错是调用方的编程错误，不是用户操作失败：不留错误、不关卡片。
-    expect(run.error.value).toBeUndefined()
-    expect(run.pendingConfirmation.value).not.toBeNull()
-    scope.stop()
-  })
-
-  it('the next tool event or terminal state clears the pending card', async () => {
-    for (const event of [
-      envelope(2, 'tool.start', { toolCallId: 'call-1', toolName: 'pipe.valve.close', kind: 'business.write' }),
-      envelope(2, 'tool.end', { toolCallId: 'call-1', toolName: 'pipe.valve.close', ok: true, elapsedMs: 40 }),
-      envelope(2, 'run.end', { status: 'completed' }),
-    ]) {
-      const { client } = makeClient({ events: [envelope(1, 'confirmation.required', CONFIRMATION), event] })
-      const { run, scope } = await started(client)
-
-      expect(run.pendingConfirmation.value, `收到 ${event.type} 后应清空`).toBeNull()
-      scope.stop()
-    }
-  })
-
-  it('run.end with a card still pending records an abandoned origin instead of leaving the caller to guess', async () => {
-    const { client } = makeClient({
-      events: [envelope(1, 'confirmation.required', CONFIRMATION), envelope(2, 'run.end', { status: 'cancelled' })],
-    })
-    const { run, scope } = await started(client)
-
-    // 这张卡永远不会再有结论：库把它标成 abandoned，消费方不必靠事件时序自己推断。
-    expect(run.confirmationResult.value).toEqual({ confirmationId: 'cf-1', origin: 'abandoned' })
-    expect(run.pendingConfirmation.value).toBeNull()
-    expect(run.confirmationRemainingMs.value).toBeNull()
-    scope.stop()
-  })
-
-  it('decide(cancel) is no longer a confirmation action: it throws at the call site and sends nothing', async () => {
-    const { client, spied } = makeClient({ events: [envelope(1, 'confirmation.required', CONFIRMATION)], hold: true })
-    const { run, scope } = await started(client, true)
-
-    // 面板是 JS：`decide('cancel')` 在类型层面拦不住。放行的话会把 `{ decision: 'cancel' }` 发给
-    // 一个已经移除该值（且服务端按 400 invalid_decision 处理）的端点——用户点了按钮，界面报「决策非法」。
-    let thrown: unknown
-    try {
-      run.decide('cancel' as never)
-    } catch (error) {
-      thrown = error
-    }
-
-    expect(thrown).toBeInstanceOf(LodestarError)
-    expect((thrown as LodestarError).code).toBe('INVALID_ARGUMENT')
-    expect(spied.confirmRun).not.toHaveBeenCalled()
-    // 没替用户做任何决定：卡片还在，选择权还在用户手上。
-    expect(run.pendingConfirmation.value).not.toBeNull()
-    expect(run.error.value).toBeUndefined()
-    scope.stop()
-  })
-
-  it('ending the task while a card is pending goes through stop(), never through the confirmation endpoint', async () => {
-    const { client, spied } = makeClient({ events: [envelope(1, 'confirmation.required', CONFIRMATION)], hold: true })
-    const { run, scope } = await started(client, true)
-
-    // 「结束本任务」的新落点：stop() 停订阅 + cancelRun。确认接口一次都不该被调——
-    // 它不是「用户做了裁决」，而是「这一轮不要了」，服务端那边是整轮收口，不是这一次工具调用失败。
-    run.stop()
-    await flushPromises()
-
-    expect(spied.cancelRun).toHaveBeenCalledTimes(1)
-    expect(spied.cancelRun).toHaveBeenCalledWith('run-1')
-    expect(spied.confirmRun).not.toHaveBeenCalled()
-    expect(run.pendingConfirmation.value).toBeNull()
-    scope.stop()
-  })
-
-  it('every recorded verdict spec knows — legacy comment / cancel and expired — still shows up instead of an unknown outcome', async () => {
-    // 409 会把库里的既有结论原样带回。识别的依据是 spec 的 `CONFIRMATION_RECORD_KINDS`；
-    // 本包若退回手写数组、或跟着上行一起收成两键，这里会认不出来，`decision` 变成 undefined
-    // ——界面只能显示「未知结论」。
-    for (const recorded of ['comment', 'cancel', 'expired'] as const) {
-      const { client } = makeClient({
-        events: [envelope(1, 'confirmation.required', CONFIRMATION)],
-        hold: true,
-        confirmRun: async () => {
-          throw new LodestarError('confirmation_already_decided', '已经决过了', {
-            status: 409,
-            details: { error: 'confirmation_already_decided', decision: recorded },
-          })
-        },
-      })
-      const { run, scope } = await started(client, true)
-
-      const result = await run.decide('reject')
-
-      expect(result, recorded).toEqual({ confirmationId: 'cf-1', decision: recorded, origin: 'already-decided' })
-      expect(run.error.value, recorded).toBeUndefined()
-      expect(run.pendingConfirmation.value, recorded).toBeNull()
-      scope.stop()
-    }
-  })
-
-  it('a missing confirmation closes the card and reports the reason in error', async () => {
-    const { client } = makeClient({
-      events: [envelope(1, 'confirmation.required', CONFIRMATION)],
-      hold: true,
-      confirmRun: async () => {
-        throw new LodestarError('confirmation_not_found', '这条确认不存在了', {
-          status: 404,
-          details: { error: 'confirmation_not_found' },
-        })
-      },
-    })
-    const { run, scope } = await started(client, true)
-
-    const result = await run.decide('confirm')
-
-    expect(result).toBeUndefined()
-    expect(run.pendingConfirmation.value).toBeNull()
-    expect(run.error.value?.code).toBe('confirmation_not_found')
-    scope.stop()
-  })
-})
-
-describe('confirmation countdown: display only, no judging', () => {
-  const START = new Date('2026-12-04T00:00:00.000Z')
-  const after = (ms: number) => new Date(START.getTime() + ms).toISOString()
-
-  beforeEach(() => {
-    vi.useFakeTimers()
-    vi.setSystemTime(START)
-  })
-
-  afterEach(() => {
-    vi.useRealTimers()
-  })
-
-  it('counts down to expiresAt, stops at zero, and neither clears the card, writes a verdict, nor calls the API', async () => {
-    const { client, spied } = makeClient({ events: [envelope(1, 'confirmation.required', confirmationAt(after(3000)))], hold: true })
-    const { run, scope } = await started(client, true)
-
-    expect(run.confirmationRemainingMs.value).toBe(3000)
-
-    vi.advanceTimersByTime(1000)
-    expect(run.confirmationRemainingMs.value).toBe(2000)
-
-    vi.advanceTimersByTime(5000)
-    expect(run.confirmationRemainingMs.value).toBe(0)
-    // 到 0 只是「显示成 0」：收弹窗是服务端 confirmation.expired 的事
-    expect(run.pendingConfirmation.value).not.toBeNull()
-    expect(run.confirmationResult.value).toBeUndefined()
-    expect(spied.confirmRun).not.toHaveBeenCalled()
-    // 到 0 即停表，不留悬空 interval
-    expect(vi.getTimerCount()).toBe(0)
-    scope.stop()
-  })
-
-  it('with less than one tick left it clamps to zero and stops, never showing a negative', async () => {
-    const { client } = makeClient({ events: [envelope(1, 'confirmation.required', confirmationAt(after(500)))], hold: true })
-    const { run, scope } = await started(client, true)
-
-    expect(run.confirmationRemainingMs.value).toBe(500)
-
-    vi.advanceTimersByTime(1000)
-    // 第一个 tick 就落在到期之后：仍显示 0，而不是 -500
-    expect(run.confirmationRemainingMs.value).toBe(0)
-    expect(vi.getTimerCount()).toBe(0)
-    expect(run.pendingConfirmation.value).not.toBeNull()
-    scope.stop()
-  })
-
-  it('reset wipes the countdown together with the card, so the next round starts from no leftover', async () => {
-    // 剩余毫秒属于「那一张卡」：卡被 reset 清掉之后它也必须归零，否则下一轮会带着上一轮的数字起算。
-    const { client } = makeClient({ events: [envelope(1, 'confirmation.required', confirmationAt(after(3000)))], hold: true })
-    const { run, scope } = await started(client, true)
-
-    vi.advanceTimersByTime(1000)
-    expect(run.confirmationRemainingMs.value).toBe(2000)
-    expect(run.pendingConfirmation.value).not.toBeNull()
-
-    run.reset()
-
-    expect(run.pendingConfirmation.value).toBeNull()
-    expect(run.confirmationRemainingMs.value).toBeNull()
-    // 复位的同时把表停掉，不留悬空 interval
-    expect(vi.getTimerCount()).toBe(0)
-    scope.stop()
-  })
-
-  it('a new confirmation.required restarts the timer from the new expiresAt and keeps one interval', async () => {
-    const { client, emit } = makeClient({ events: [envelope(1, 'confirmation.required', confirmationAt(after(3000), 'cf-1'))], hold: true })
-    const { run, scope } = await started(client, true)
-
-    vi.advanceTimersByTime(1000)
-    expect(run.confirmationRemainingMs.value).toBe(2000)
-
-    emit(envelope(2, 'confirmation.required', confirmationAt(after(10_000), 'cf-2')))
-
-    expect(run.pendingConfirmation.value?.confirmationId).toBe('cf-2')
-    // 从新记录的 expiresAt 重算（此刻已过 1s，故是 9s），而不是接着上一轮的余量 2s 走
-    expect(run.confirmationRemainingMs.value).toBe(9000)
-    expect(vi.getTimerCount()).toBe(1)
-
-    vi.advanceTimersByTime(1000)
-    expect(run.confirmationRemainingMs.value).toBe(8000)
-    scope.stop()
-  })
-
-  it('stop() clears the countdown and the card, leaving no interval', async () => {
-    const { client } = makeClient({ events: [envelope(1, 'confirmation.required', confirmationAt(after(30_000)))], hold: true })
-    const { run } = await started(client, true)
-
-    expect(vi.getTimerCount()).toBe(1)
-    run.stop()
-
-    expect(vi.getTimerCount()).toBe(0)
-    expect(run.pendingConfirmation.value).toBeNull()
-    expect(run.confirmationRemainingMs.value).toBeNull()
-  })
-
-  it('run.end clears the countdown, leaving no interval', async () => {
-    const { client, emit } = makeClient({ events: [envelope(1, 'confirmation.required', confirmationAt(after(30_000)))], hold: true })
-    const { run, scope } = await started(client, true)
-
-    emit(envelope(2, 'run.end', { status: 'completed' }))
-    await flushPromises()
-
-    expect(vi.getTimerCount()).toBe(0)
-    expect(run.pendingConfirmation.value).toBeNull()
-    expect(run.confirmationRemainingMs.value).toBeNull()
-    scope.stop()
-  })
-
-  it('unmounting the component through scope disposal leaves no interval', async () => {
-    const { client } = makeClient({ events: [envelope(1, 'confirmation.required', confirmationAt(after(30_000)))], hold: true })
-    const { scope } = await started(client, true)
-
-    expect(vi.getTimerCount()).toBe(1)
-    scope.stop()
-    expect(vi.getTimerCount()).toBe(0)
-  })
-
-  it('an illegal expiresAt yields null without starting a timer, and the dialog stays up', async () => {
-    const { client } = makeClient({ events: [envelope(1, 'confirmation.required', confirmationAt('不是时间'))], hold: true })
-    const { run, scope } = await started(client, true)
-
-    expect(run.confirmationRemainingMs.value).toBeNull()
-    expect(vi.getTimerCount()).toBe(0)
-    expect(run.pendingConfirmation.value?.confirmationId).toBe('cf-1')
-    scope.stop()
-  })
-})
-
-describe('confirmation expiry events: only the current round is closed, matched by id', () => {
-  const START = new Date('2026-12-04T00:00:00.000Z')
-  const after = (ms: number) => new Date(START.getTime() + ms).toISOString()
-
-  beforeEach(() => {
-    vi.useFakeTimers()
-    vi.setSystemTime(START)
-  })
-
-  afterEach(() => {
-    vi.useRealTimers()
-  })
-
-  it('a matching id closes the dialog, stops the timer, and records expired as the verdict source with no user action', async () => {
-    const { client, emit } = makeClient({ events: [envelope(1, 'confirmation.required', confirmationAt(after(30_000)))], hold: true })
-    const { run, scope } = await started(client, true)
-
-    expect(vi.getTimerCount()).toBe(1)
-    emit(envelope(2, 'confirmation.expired', { confirmationId: 'cf-1', stepIndex: 2, tool: 'pipe.valve.close' }))
-
-    expect(run.pendingConfirmation.value).toBeNull()
-    expect(run.confirmationRemainingMs.value).toBeNull()
-    expect(vi.getTimerCount()).toBe(0)
-    expect(run.confirmationResult.value).toEqual({ confirmationId: 'cf-1', decision: 'expired', origin: 'expired' })
-    // 与 409 already-decided 是两条来源不同的路：这里用户没点过任何按钮
-    expect(run.error.value).toBeUndefined()
-    scope.stop()
-  })
-
-  it('idempotent: the same id twice does nothing the second time', async () => {
-    const { client, emit } = makeClient({ events: [envelope(1, 'confirmation.required', confirmationAt(after(30_000)))], hold: true })
-    const { run, scope } = await started(client, true)
-
-    emit(envelope(2, 'confirmation.expired', { confirmationId: 'cf-1', stepIndex: 2, tool: 'pipe.valve.close' }))
-    const first = run.confirmationResult.value
-
-    emit(envelope(3, 'confirmation.expired', { confirmationId: 'cf-1', stepIndex: 2, tool: 'pipe.valve.close' }))
-
-    // 第二次收到时 pendingConfirmation 已是 null：既不重写结论，也不报错
-    expect(run.confirmationResult.value).toBe(first)
-    expect(run.pendingConfirmation.value).toBeNull()
-    expect(run.error.value).toBeUndefined()
-    scope.stop()
-  })
-
-  it('an unknown id is dropped silently, leaving the current dialog and countdown untouched', async () => {
-    const { client, emit } = makeClient({ events: [envelope(1, 'confirmation.required', confirmationAt(after(30_000), 'cf-1'))], hold: true })
-    const { run, scope } = await started(client, true)
-
-    emit(envelope(2, 'confirmation.expired', { confirmationId: 'cf-old', stepIndex: 1, tool: 'pipe.valve.open' }))
-
-    expect(run.pendingConfirmation.value?.confirmationId).toBe('cf-1')
-    expect(run.confirmationResult.value).toBeUndefined()
-    expect(vi.getTimerCount()).toBe(1)
-    expect(run.confirmationRemainingMs.value).toBe(30_000)
-    scope.stop()
-  })
-})
-
-describe('closing the confirmation dialog: the round ends, clicks are mutually exclusive, stale errors are not inherited', () => {
-  it('a subscription closed as stopped takes the dialog down', async () => {
-    const client = {
-      createRun: vi.fn(async () => ({ runId: 'run-1' })),
-      getRun: vi.fn(async () => runDetail('Cancelled')),
-      subscribeEvents: vi.fn(async (_runId: string, subscribe: { onEvent: (event: SseEnvelope) => void }) => {
-        subscribe.onEvent(envelope(1, 'confirmation.required', CONFIRMATION))
-        throw new LodestarError('ABORTED', '请求已中止')
-      }),
-    } as unknown as LodestarClient
-
-    const scope = effectScope()
-    const run = scope.run(() => useLodestarTaskRun(client))!
-    await run.start('关阀门')
-    await flushPromises()
-
-    // 中止走的不是 stop()：这条路径同样没人能再采用那个确认，弹窗必须收起。
-    expect(run.status.value).toBe('stopped')
-    expect(run.pendingConfirmation.value).toBeNull()
-    expect(run.confirmationRemainingMs.value).toBeNull()
-    scope.stop()
-  })
-
-  it('a stream that drops during the wait keeps the card submittable, and a successful submit triggers one correction', async () => {
-    const getRun = vi.fn().mockResolvedValueOnce(runDetail('Running')).mockResolvedValueOnce(runDetail('Running')).mockResolvedValue(runDetail('Completed'))
-    const confirmRun = vi.fn(async (_runId: string, confirmationId: string, input: Record<string, unknown>) => ({
-      confirmationId,
-      decision: input.decision,
-      expiresAt: CONFIRMATION.expiresAt,
-    }))
-    const client = {
-      createRun: vi.fn(async () => ({ runId: 'run-1' })),
-      getRun,
-      confirmRun,
-      subscribeEvents: vi.fn(async (_runId: string, subscribe: { onEvent: (event: SseEnvelope) => void }) => {
-        subscribe.onEvent(envelope(1, 'confirmation.required', CONFIRMATION))
-      }),
-    } as unknown as LodestarClient
-
-    const scope = effectScope()
-    const run = scope.run(() => useLodestarTaskRun(client))!
-    await run.start('关阀门')
-    await flushPromises()
-
-    // 流断了只影响「读」：结论待确认，但确认走的是 POST 另一条通道，卡片必须留着等人点。
-    // 清掉它等于把一个**本来还能用**的动作抹掉——服务端那张卡还在 pending 里等，POST 照样能成功、
-    // run 照样往下跑，于是「可恢复的等待」被我们自己变成了「必然超时」。
-    expect(run.status.value).toBe('verifying')
-    expect(run.pendingConfirmation.value?.confirmationId).toBe('cf-1')
-
-    // 退避重试跑完（首读 + 重试都是 Running）：卡片依旧在。
-    await new Promise((resolve) => setTimeout(resolve, RECONCILE_RETRY_WAIT_MS))
-    expect(getRun).toHaveBeenCalledTimes(2)
-    expect(run.status.value).toBe('verifying')
-    expect(run.pendingConfirmation.value?.confirmationId).toBe('cf-1')
-
-    const result = await run.decide('confirm')
-    await flushPromises()
-
-    expect(result).toEqual({ confirmationId: 'cf-1', decision: 'confirm', origin: 'submitted' })
-    expect(run.pendingConfirmation.value).toBeNull()
-    // 提交被接受后要再问一次库：否则没有事件可等，界面永远停在 verifying。
-    expect(getRun).toHaveBeenCalledTimes(3)
-    expect(run.status.value).toBe('completed')
-    scope.stop()
-  })
-
-  it('double clicking one card posts once and both clicks get the same verdict', async () => {
-    let release: (() => void) | undefined
-    const gate = new Promise<void>((resolve) => {
-      release = resolve
-    })
-    const confirmRun = vi.fn(async (_runId: string, _confirmationId: string, input: Record<string, unknown>) => {
-      await gate
-      return { confirmationId: 'cf-1', decision: input.decision, expiresAt: CONFIRMATION.expiresAt }
-    })
-    const { client } = makeClient({ events: [envelope(1, 'confirmation.required', CONFIRMATION)], hold: true, confirmRun })
-    const { run, scope } = await started(client, true)
-
-    const first = run.decide('confirm')
-    const second = run.decide('confirm')
-    // 第二次不许再发请求：后到的那条会拿到 409，把第一次的 origin 从 submitted 改写成 already-decided。
-    // 互斥按 confirmationId 做，在飞期间点 `cancel()` 同样会被忽略（返回在飞的那个 promise）——在飞通常
-    // 只有几十毫秒，为「改主意」另开一条通道不值得；真要支持，那时再加，别偷偷合并进这条路径。
-    expect(confirmRun).toHaveBeenCalledTimes(1)
-    release?.()
-    const [firstResult, secondResult] = await Promise.all([first, second])
-
-    expect(firstResult).toEqual({ confirmationId: 'cf-1', decision: 'confirm', origin: 'submitted' })
-    expect(secondResult).toEqual(firstResult)
-    expect(run.confirmationResult.value).toEqual(firstResult)
-    expect(run.error.value).toBeUndefined()
-    scope.stop()
-  })
-
-  it('a new card clears the previous round error, while a card keeps its own error', async () => {
-    const { client, emit } = makeClient({
-      events: [envelope(1, 'error', { code: 'STREAM_ERROR', message: '事件流中断' })],
-      hold: true,
-      confirmRun: async () => {
-        throw new LodestarError('NETWORK_ERROR', '连不上服务端')
-      },
-    })
-    const { run, scope } = await started(client, true)
-
-    expect(run.error.value?.code).toBe('STREAM_ERROR')
-    emit(envelope(2, 'confirmation.required', CONFIRMATION))
-
-    // 「出错了」和「请确认」不该同时挂着：旧错误属于上一轮，清掉。
-    expect(run.error.value).toBeUndefined()
-    expect(run.pendingConfirmation.value?.confirmationId).toBe('cf-1')
-
-    await run.decide('reject')
-    expect(run.error.value?.code).toBe('NETWORK_ERROR')
-    emit(envelope(3, 'confirmation.required', CONFIRMATION))
-
-    // 同一张卡重发不是「新一轮」：它的报错要留着，否则用户看不到刚才为什么被拦。
-    expect(run.error.value?.code).toBe('NETWORK_ERROR')
-    scope.stop()
-  })
-
-  it('rejecting keeps the draft: the round ends without appending messages or resubmitting', async () => {
-    const { client, spied, emit } = makeClient({ events: [envelope(1, 'confirmation.required', CONFIRMATION)], hold: true })
-    const { run, scope } = await started(client, true)
-    const before = run.messages.value.map((message) => ({ role: message.role, text: message.text }))
-
-    await run.decide('reject')
-    // 拒绝即结束整轮：服务端随手收口，事件流里补一条 run.end 是常态。
-    emit(envelope(2, 'run.end', { status: 'cancelled' }))
-    await flushPromises()
-
-    // 库不替用户说话：不吃掉、不拼接、不自动发送。输入框里的草稿在面板手里，
-    // 这里能钉住的是「历史没被改写、没有自动重发」。
-    expect(run.messages.value.map((message) => ({ role: message.role, text: message.text }))).toEqual(before)
-    expect(spied.createRun).toHaveBeenCalledTimes(1)
-    expect(run.confirmationResult.value).toMatchObject({ confirmationId: 'cf-1', decision: 'reject', origin: 'submitted' })
-    scope.stop()
-  })
-})
-/**
- * 上行两键、下行五值：这组断言是**类型层**的，失败点在 `pnpm typecheck`（`tsconfig.test.json`），
- * 不在 vitest 的运行时断言里。把 `comment` 加回上行、或让下行跟着上行一起收窄，这里先红。
- */
-describe('confirmation vocabulary: two keys up, five record kinds down', () => {
-  type SameValues<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false
-
-  it('ConfirmationDecision is exactly confirm | reject', () => {
-    const same: SameValues<ConfirmationDecision, 'confirm' | 'reject'> = true
-    expect(same).toBe(true)
-  })
-
-  it('ConfirmationRecordKind keeps what 0.2.x already wrote, so 409 is readable', () => {
-    const same: SameValues<ConfirmationRecordKind, 'confirm' | 'reject' | 'comment' | 'cancel' | 'expired'> = true
-    expect(same).toBe(true)
-  })
-
-  it('ConfirmationOutcome is the record kind, not the upstream decision', () => {
-    const same: SameValues<ConfirmationOutcome, ConfirmationRecordKind> = true
-    expect(same).toBe(true)
-  })
-
-  it('decide takes exactly one argument: a rejection reason has no place on the call', () => {
-    // 类型层：判在 `pnpm typecheck`。`decide` 恢复第二参时，下面的 `@ts-expect-error`
-    // 变成「未使用的指令」，typecheck 先红。
-    const params: SameValues<Parameters<ReturnType<UseLodestarTaskRun>['decide']>, ['confirm' | 'reject']> = true
-    expect(params).toBe(true)
-
-    // 运行时不会调用它：这里只要它通过类型检查。`ReturnType` 取出的是 `decide` 所在的那个对象面，
-    // 写成 `UseLodestarTaskRun`（组合函数本身）会让 `run.decide` 根本不存在——那样
-    // `@ts-expect-error` 会被另一个错误满足，这条断言就变成永远绿的空转。
-    const callsWithReason = (run: ReturnType<UseLodestarTaskRun>): void => {
-      // @ts-expect-error 0.3.0 起拒绝的理由不随确认上行：第二个参数是类型错误。
-      void run.decide('reject', '参数不对')
-    }
-    expect(callsWithReason).toBeTypeOf('function')
-  })
-})
-
 describe('one package is enough: the client comes from the vue public surface', () => {
   // 用户面承诺：`@eosway/lodestar-vue` 一个包同时给出 client 的构造面与身份头编码。
   // 若 vue 不再转出 `@eosway/lodestar-client/contract`，这条会先红在导入解析上。
@@ -1993,48 +1330,6 @@ it('a reconcile read that lands after the round was reset does not settle the ne
   scope.stop()
 })
 
-it('a confirmation that resolves after the round was reset does not write its result into the next round', async () => {
-  const submit = deferred<{ confirmationId: string; decision: 'confirm'; expiresAt: string }>()
-  const client = roundsClient({
-    getRun: async () => runDetail('Completed'),
-    // 第 1 轮的流不结束（只发一张卡就挂着）：流一结束就会走 `markStreamLost` → 校正 → finalize 收卡，
-    // 测不到「提交迟到的代际」这一支。
-    onFirstRound: (subscribe) =>
-      subscribe.onEvent(
-        envelope(1, 'confirmation.required', {
-          confirmationId: 'c-1',
-          stepIndex: 1,
-          tool: 'alarm.close',
-          riskLevel: 'R2',
-          argsRedacted: {},
-          summary: '关闭报警',
-          expiresAt: '2099-01-01T00:00:00.000Z',
-        })
-      ),
-  })
-  ;(client as unknown as { confirmRun: unknown }).confirmRun = vi.fn(async () => submit.promise)
-
-  const scope = effectScope()
-  const run = scope.run(() => useLodestarTaskRun(client))!
-  void run.start('第一句')
-  await flushPromises()
-  expect(run.pendingConfirmation.value?.confirmationId).toBe('c-1')
-
-  const inflight = run.decide('confirm')
-  await flushPromises()
-  run.reset()
-  void run.start('第二句')
-  await flushPromises()
-
-  submit.resolve({ confirmationId: 'c-1', decision: 'confirm', expiresAt: '2099-01-01T00:00:00.000Z' })
-  await inflight
-  await flushPromises()
-
-  expect(run.confirmationResult.value).toBeUndefined()
-  expect(run.pendingConfirmation.value).toBeNull()
-  scope.stop()
-})
-
 describe('tool card projection', () => {
   function toolRun(events: SseEnvelope[], recorded: TaskStatus = 'Completed') {
     const client = {
@@ -2049,7 +1344,7 @@ describe('tool card projection', () => {
     return { run, scope }
   }
 
-  it('leaves code and waitMs off a tool card that succeeded without a confirmation', async () => {
+  it('leaves code and waitMs off a tool card that succeeded without waiting for approval', async () => {
     const { run, scope } = toolRun([
       envelope(1, 'tool.start', { toolCallId: 'call-1', toolName: 'alarm.query' }),
       envelope(2, 'tool.end', { toolCallId: 'call-1', toolName: 'alarm.query', ok: true, elapsedMs: 12, waitMs: 0 }),
@@ -2068,7 +1363,7 @@ describe('tool card projection', () => {
     scope.stop()
   })
 
-  it('projects the confirmation wait onto the tool card', async () => {
+  it('projects the approval wait onto the tool card', async () => {
     const { run, scope } = toolRun([
       envelope(1, 'tool.start', { toolCallId: 'call-1', toolName: 'alarm.close' }),
       envelope(2, 'tool.end', { toolCallId: 'call-1', toolName: 'alarm.close', ok: true, elapsedMs: 4300, waitMs: 4200 }),
@@ -2241,8 +1536,8 @@ describe('multi-turn: the conversation id, accumulation across rounds, and resto
   /**
    * 多轮的替身 client。
    *
-   * 不复用 `makeClient`：那里 `createRun` 是零参 `vi.fn`，取不出第二参的键（判据 2 关心的正是
-   * 「`conversationId` 这个键在不在」），且没有 `listConversationMessages`（恢复历史要用）。
+   * 自建而不用共用替身：`createRun` 必须带形参，才取得到第二参的键（判据 2 关心的正是
+   * 「`conversationId` 这个键在不在」），另外还要 `listConversationItems` 与 `decideApproval`。
    */
   function conversationClient(
     config: {
@@ -2269,8 +1564,6 @@ describe('multi-turn: the conversation id, accumulation across rounds, and resto
       createConversation: vi.fn(
         config.createConversation ?? (async () => ({ conversationId: 'c-new', title: '新会话', createdAt: '2026-12-09T00:00:00.000Z' }))
       ),
-      /** 恢复不再读 `/messages`：留着这个 spied 只为了让用例能断言「没被调用」。 */
-      listConversationMessages: vi.fn(async () => ({ items: [] })),
       listConversationItems: vi.fn(config.listItems ?? (async () => ({ items: [], nextAfter: null }))),
       decideApproval: vi.fn(config.decideApproval ?? (async () => ({ runId: 'run-9' }))),
       cancelRun: vi.fn(async () => ({ runId: 'run-1', status: 'cancelling' })),
@@ -2491,8 +1784,7 @@ describe('multi-turn: the conversation id, accumulation across rounds, and resto
 
     // 一次最多 200 条（服务端上限），且不传 `afterSeq`：要的是这个会话的第一页历史。
     expect(spied.listConversationItems.mock.calls[0]).toEqual(['c2', { limit: 200 }])
-    // 只读条目：消息只是条目里的一类，工具卡与审批状态都只在条目上。
-    expect(spied.listConversationMessages).not.toHaveBeenCalled()
+    // 只读条目：消息只是条目里的一类，工具卡与审批状态都只在条目上（`/messages` 那条路在 client 已删）。
     // `id` 就是条目 id：同一条消息在两次恢复里是同一个 id，列表 diff 不会把整页当新增。
     expect(run.messages.value).toEqual([
       { id: 'msg-u1', role: 'user', text: '上一轮的问题' },
@@ -2709,6 +2001,93 @@ describe('multi-turn: the conversation id, accumulation across rounds, and resto
     expect(spied.subscribeEvents.mock.calls.at(-1)?.[0]).toBe('run-9')
     expect(run.runId.value).toBe('run-9')
     expect(run.status.value).toBe('streaming')
+    scope.stop()
+  })
+
+  it('runs the whole chain end to end: a start, an item.appended that puts the call on hold, one approval, then the resumed run', async () => {
+    let reads = 0
+    const { client, spied, emit } = conversationClient({
+      events: [envelope(3, 'run.start', { conversationId: 'c1' })],
+      hold: true,
+      // 第一页（恢复）是空的；增量补读回来的才是那张还在等人的调用——`item.appended` 只是通知，正文在条目里。
+      listItems: async () => {
+        reads += 1
+        return reads === 1 ? { items: [], nextAfter: null } : { items: [pendingCall()], nextAfter: 2 }
+      },
+      decideApproval: async () => ({ runId: 'run-9' }),
+    })
+    const { run, scope } = mount(client)
+
+    // 面板的起手是「打开一个会话」：这一步把条目视图建立起来（`itemsLoaded`），后面的补读才有基准。
+    await run.restoreConversation('c1')
+    await flushPromises()
+    expect(run.pendingApproval.value).toBeNull()
+
+    // 订阅会一直挂着（`hold`）：不 await `start()`，否则这条用例永远不结束。
+    void run.start('把阀门关掉')
+    await flushPromises()
+    expect(run.conversationId.value).toBe('c1')
+    // 起手没有任何待审批：这条链上已经没有 `confirmation.required` 事件可依赖。
+    expect(run.pendingApproval.value).toBeNull()
+
+    emit(envelope(2, 'item.appended', { conversationId: 'c1', id: 'fc-9', seq: 2, type: 'function_call' }))
+    await flushPromises()
+
+    // 挂起来自「通知 + 补读」：读的是当前会话的条目，判据是条目里的 `approval_status`。
+    expect(spied.listConversationItems.mock.calls.at(-1)?.[0]).toBe('c1')
+    expect(run.pendingApproval.value).toEqual({
+      itemId: 'fc-9',
+      tool: 'device.add',
+      arguments: '{"id":"d1"}',
+      expiresAtMs: 1_760_000_060_000,
+    })
+    expect(run.tools.value.map((tool) => [tool.id, tool.awaitingApproval])).toEqual([['call-9', true]])
+
+    void run.decideApproval('approve')
+    await flushPromises()
+
+    // 一个键的上行 → 清卡 → 订阅服务端续跑的那一轮。整条链不经过任何确认模块。
+    expect(spied.decideApproval.mock.calls[0]).toEqual(['c1', 'fc-9', { decision: 'approve' }])
+    expect(run.pendingApproval.value).toBeNull()
+    expect(spied.subscribeEvents.mock.calls.at(-1)?.[0]).toBe('run-9')
+    expect(run.runId.value).toBe('run-9')
+    expect(run.status.value).toBe('streaming')
+    scope.stop()
+  })
+
+  it('boots the item view with one full first read, so a fresh conversation that hangs on an approval is not ignored', async () => {
+    let reads = 0
+    const { client, spied, emit } = conversationClient({
+      events: [envelope(1, 'run.start', { conversationId: 'c-new' }), envelope(2, 'message.delta', { text: '先去关阀门' })],
+      hold: true,
+      // 第一页就是那张已经挂起的调用；之后没有新条目（只为数清调用次数）。
+      listItems: async () => {
+        reads += 1
+        return reads === 1 ? { items: [pendingCall()], nextAfter: 2 } : { items: [], nextAfter: 2 }
+      },
+    })
+    const { run, scope } = mount(client)
+
+    // 从未 restore：这个会话的条目视图是空的（`itemsLoaded === false`），也就是「新开会话直接发第一句」。
+    void run.start('把阀门关掉')
+    await flushPromises()
+    expect(run.pendingApproval.value).toBeNull()
+
+    emit(envelope(3, 'item.appended', { conversationId: 'c-new', id: 'fc-9', seq: 2, type: 'function_call' }))
+    await flushPromises()
+
+    // 首读是**整表**（不带游标）：没有视图就没有增量基准，拿 `afterSeq: 0` 当增量读会漏掉 seq 0 那条。
+    expect(spied.listConversationItems.mock.calls[0]).toEqual(['c-new', { limit: 200 }])
+    // 于是新会话第一轮挂起的审批也能浮出来——这正是「吞掉 item.appended」会弄丢的那张卡。
+    expect(run.pendingApproval.value?.itemId).toBe('fc-9')
+
+    // 视图建立之后回到增量：两条通知合成一次带游标的补读。
+    emit(envelope(4, 'item.appended', { conversationId: 'c-new', id: 'msg-3', seq: 3, type: 'message', role: 'assistant' }))
+    emit(envelope(5, 'item.appended', { conversationId: 'c-new', id: 'msg-4', seq: 4, type: 'message', role: 'assistant' }))
+    await flushPromises()
+
+    expect(spied.listConversationItems).toHaveBeenCalledTimes(2)
+    expect(spied.listConversationItems.mock.calls[1]).toEqual(['c-new', { afterSeq: 2, limit: 200 }])
     scope.stop()
   })
 

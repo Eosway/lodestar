@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest'
 import { createRunState, type RunState } from '../src/run/state.js'
 
 /** 表里不列方法：函数的「复位」没有可断言的取值。 */
-type Field = Exclude<keyof RunState, 'stopConfirmationTimer' | 'clearPendingConfirmation' | 'resetState' | 'resetConversation'>
+type Field = Exclude<keyof RunState, 'resetState' | 'resetConversation'>
 
 interface Spec {
   /** 初始值（新建实例的取值）。 */
@@ -26,7 +26,7 @@ const KEPT = Symbol('kept')
  * 复位表：每个字段一行。
  *
  * 这张表的类型是 `Record<Field, Spec>`，`Field` 由 `keyof RunState` 推出——**新增一个字段，
- * 编译期就要求这里补一行**。`7604a80` 漏掉 `confirmationRemainingMs`、以及 `eventTerminal`
+ * 编译期就要求这里补一行**。`7604a80` 漏掉一个字段、以及 `eventTerminal`
  * 长期没人断言，都是因为没有这样一张必须穷举的表。
  */
 const TABLE: Record<Field, Spec> = {
@@ -88,64 +88,6 @@ const TABLE: Record<Field, Spec> = {
       state.error.value = { code: 'STREAM_ERROR', message: '断了' }
     },
     read: (state) => state.error.value,
-    afterReset: undefined,
-  },
-  pendingConfirmation: {
-    initial: null,
-    set: (state) => {
-      state.pendingConfirmation.value = {
-        confirmationId: 'c-1',
-        stepIndex: 1,
-        tool: 'alarm.close',
-        riskLevel: 'R2',
-        argsRedacted: {},
-        summary: '关闭报警',
-        expiresAt: '2026-12-06T00:02:00.000Z',
-      }
-    },
-    read: (state) => state.pendingConfirmation.value,
-    afterReset: null,
-  },
-  confirmationResult: {
-    initial: undefined,
-    set: (state) => {
-      state.confirmationResult.value = { confirmationId: 'c-1', decision: 'confirm', origin: 'submitted' }
-    },
-    read: (state) => state.confirmationResult.value,
-    afterReset: undefined,
-  },
-  confirmationRemainingMs: {
-    initial: null,
-    set: (state) => {
-      state.confirmationRemainingMs.value = 42_000
-    },
-    read: (state) => state.confirmationRemainingMs.value,
-    afterReset: null,
-  },
-  confirmationTimer: {
-    initial: undefined,
-    set: (state) => {
-      state.confirmationTimer = setInterval(() => {}, 1_000)
-    },
-    read: (state) => state.confirmationTimer,
-    // 复位顺手停表：留着一个继续写的 interval 会让下一轮带着旧数字起算。
-    afterReset: undefined,
-  },
-  confirmationInFlight: {
-    initial: undefined,
-    set: (state) => {
-      state.confirmationInFlight = { confirmationId: 'c-1', promise: Promise.resolve(undefined) }
-    },
-    read: (state) => state.confirmationInFlight,
-    // 一轮的提交不可能属于下一轮：留着它会当作「同一张卡还在飞」而不再发请求。
-    afterReset: undefined,
-  },
-  errorConfirmationId: {
-    initial: undefined,
-    set: (state) => {
-      state.errorConfirmationId = 'c-1'
-    },
-    read: (state) => state.errorConfirmationId,
     afterReset: undefined,
   },
   controller: {
@@ -267,7 +209,6 @@ describe('createRunState', () => {
 
     const after = spec.read(state)
     expect(after).toEqual(spec.afterReset === KEPT ? before : spec.afterReset)
-    state.stopConfirmationTimer()
   })
 
   it('keeps only the two counters that must never go backwards', () => {
@@ -306,18 +247,5 @@ describe('createRunState', () => {
     expect(state.status.value).toBe('idle')
     expect(state.error.value).toBeUndefined()
     expect(state.replayableSubmission).toBeUndefined()
-  })
-
-  it('clearPendingConfirmation() drops the card and its countdown together', () => {
-    const state = createRunState()
-    TABLE.pendingConfirmation.set(state)
-    TABLE.confirmationRemainingMs.set(state)
-    TABLE.confirmationTimer.set(state)
-
-    state.clearPendingConfirmation()
-
-    expect(state.pendingConfirmation.value).toBeNull()
-    expect(state.confirmationRemainingMs.value).toBeNull()
-    expect(state.confirmationTimer).toBeUndefined()
   })
 })

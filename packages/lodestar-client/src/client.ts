@@ -4,15 +4,11 @@ import { describeError, type SseEnvelope } from '@eosway/lodestar-spec'
 import { LodestarError, errorForStatus } from './errors.js'
 import type {
   CapabilitiesView,
-  ConfirmRunInput,
-  ConfirmRunResponse,
   ConversationDetail,
   ConversationItemsQuery,
   ConversationItemsResponse,
   ConversationListFilter,
   ConversationListResponse,
-  ConversationMessagesQuery,
-  ConversationMessagesResponse,
   CreateConversationOptions,
   CreateConversationResponse,
   CreateRunOptions,
@@ -196,25 +192,6 @@ export class LodestarClient {
   }
 
   /**
-   * 回传一次确认（放行 / 拒绝）。
-   *
-   * 端点成功是 202，body 里带服务端记录的 `decision` 与 `expiresAt`。
-   * 409 `confirmation_already_decided` 不是异常语义而是「已经有人决过了」：它照样抛 `LodestarError`，
-   * 但 `code` 可判别、`details.decision` 带着当时的结论（可能是旧行的 `comment` / `cancel` 或 `expired`），
-   * 由调用方静默收敛。
-   *
-   * body 恒为 `{ decision }` 一个键：确认只表达裁决。拒绝的理由不随这里上行，
-   * 由用户在下一轮用普通消息说——没有任何入参或分支能让理由搭上这次请求。
-   */
-  async confirmRun(runId: string, confirmationId: string, input: ConfirmRunInput, options: RequestOptions = {}): Promise<ConfirmRunResponse> {
-    return this.#request<ConfirmRunResponse>(
-      `/runs/${encodeURIComponent(runId)}/confirmations/${encodeURIComponent(confirmationId)}`,
-      { method: 'POST', body: JSON.stringify({ decision: input.decision }) },
-      options
-    )
-  }
-
-  /**
    * 新建会话（多轮的第一步）。
    *
    * body 恒为 `{}` 或 `{ title }`：身份头已经决定了归属，body 里**没有**任何能指定归属的键。
@@ -250,34 +227,14 @@ export class LodestarClient {
   }
 
   /**
-   * 分页读会话里的消息（`seq` 升序，会话内从 1 开始）。
-   *
-   * 响应只有 `items`、**没有 `nextAfter`**：拿本页最后一条的 `seq` 当 `afterSeq` 再要一页，
-   * 拿到空数组即到头。`afterSeq: 0` 不发送——0 就是服务端的缺省起点，发出来只是让 URL 多一个键。
-   */
-  async listConversationMessages(
-    conversationId: string,
-    query: ConversationMessagesQuery = {},
-    requestOptions: RequestOptions = {}
-  ): Promise<ConversationMessagesResponse> {
-    const search = new URLSearchParams()
-    if (query.afterSeq !== undefined && query.afterSeq > 0) search.set('afterSeq', String(query.afterSeq))
-    if (query.limit !== undefined) search.set('limit', String(query.limit))
-    const suffix = search.toString()
-    const body = await this.#request<unknown>(
-      `/conversations/${encodeURIComponent(conversationId)}/messages${suffix.length > 0 ? `?${suffix}` : ''}`,
-      {},
-      requestOptions
-    )
-    return requireItems<ConversationMessagesResponse>(body, '会话消息')
-  }
-
-  /**
    * 分页读会话条目（`seq` 升序，会话内**从 0 起**——首条 `system` 就是 `seq=0`）。
    *
-   * `afterSeq` 的规则与 `listConversationMessages` **相反**：`0` 是有效游标，必须如实发出；
-   * 服务端缺省是「第一条之前」，不发就是从头读。负值不是游标，是调用方算错了：不发它，
-   * 也不替调用方改成 0——改成 0 会把「传错了」伪装成「读到了第一页」。
+   * 这是读会话历史的唯一入口（`/messages` 端点已随确认机制一起删除）：消息只是条目里的一类，
+   * 工具卡与审批状态都只在条目上，读两次会得出两份互相矛盾的「历史」。
+   *
+   * `afterSeq: 0` 是有效游标，必须如实发出；服务端缺省是「第一条之前」，不发就是从头读。
+   * 负值不是游标，是调用方算错了：不发它，也不替调用方改成 0——改成 0 会把「传错了」伪装成
+   * 「读到了第一页」。
    *
    * 翻页用响应里的 `nextAfter`（不是最后一条可见条目的 `seq`）：`null` 即到头。
    */

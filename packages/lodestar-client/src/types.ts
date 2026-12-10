@@ -1,4 +1,4 @@
-import type { ConfirmationRequiredPayload, ErrorCode, Item, ItemPayload, RouteHint, SseEnvelope, TaskStatus } from '@eosway/lodestar-spec'
+import type { ErrorCode, Item, ItemPayload, RouteHint, SseEnvelope, TaskStatus } from '@eosway/lodestar-spec'
 
 /**
  * `GET /capabilities` 的响应形状（含诊断）。
@@ -162,57 +162,6 @@ export interface IdempotencyLookup {
 }
 
 /**
- * 待确认请求。
- *
- * 直接复用 spec 的 `ConfirmationRequiredPayload`（即 `confirmation.required` 事件的载荷），不复制字段：
- * 事件与确认端点共用同一个 `confirmationId`，两处各抄一份迟早会漂移成「弹窗显示 A、提交 B」。
- * `argsRedacted` 是服务端 `redact()` 的产物，类型上只能是 `unknown`——客户端不得二次脱敏或拼装。
- */
-export type ConfirmationRequest = ConfirmationRequiredPayload
-
-/**
- * 上行决策：人的两个选择，与端点 `body.decision` 同值。
- *
- * 只有这两个值能上行。`cancel` 已迁出确认接口（结束整轮走 `POST /runs/:id/cancel`）；
- * `comment` 也不是上行值——0.3.0 删掉了别名，拒绝的理由由用户在下一轮对话里用普通消息说。
- * 它仍出现在 `ConfirmationRecordKind` 里，那是**下行**读 0.2.x 旧行的需要。
- */
-export type ConfirmationDecision = 'confirm' | 'reject'
-
-/**
- * 服务端**记录**下来的结论，只用于下行（202 的 body 与 409 `confirmation_already_decided` 的 body）。
- *
- * 词表曾定义在 spec（`CONFIRMATION_RECORD_KINDS`，已随确认机制删除）：写词表 `confirm` / `reject` / `expired` 加两个只读旧词
- * `comment` / `cancel`。它**宽于上行两键**——比上行多出的三个值只在下行出现，不会因为这里宽就让
- * `comment` 重新能上行；反过来，跟着上行一起收窄，旧行就会在 UI 上显示成「未知结论」。
- *
- * 收缩步（S11b）里 spec 侧词表已删，这里保留一份**临时**字面量，只为让尚未删除的下行读路径继续编译；
- * `confirmRun` 整条通路在 S11c 删除时一并消失。
- */
-export type ConfirmationRecordKind = 'confirm' | 'reject' | 'expired' | 'comment' | 'cancel'
-
-/** 下行结论的别名：保留旧名字，取值与 `ConfirmationRecordKind` 一致。 */
-export type ConfirmationOutcome = ConfirmationRecordKind
-
-/**
- * 上行确认的入参：**只有 `decision` 一个键**，`confirmRun` 据此原样拼 body。
- *
- * 理由字段不存在，既不是选填也不是别名：确认是裁决，不是留言；拒绝之后整轮就结束了，
- * 想说明理由就发下一句话。留一个 `comment?` 在这里，等于暗示它还会被送达。
- */
-export interface ConfirmRunInput {
-  readonly decision: ConfirmationDecision
-}
-
-export interface ConfirmRunResponse {
-  readonly confirmationId: string
-  /** 服务端记录的结论：本次提交时与上行同值，命中 0.2.x 旧行时可能是 `comment` / `cancel`。 */
-  readonly decision: ConfirmationRecordKind
-  /** 令牌/等待的到期时刻，ISO 字符串；倒计时只用它，客户端不自行推算 TTL。 */
-  readonly expiresAt: string
-}
-
-/**
  * 一轮会话的摘要（`/conversations` 系列端点里的 `conversation`）。
  *
  * **没有 `actorId`**：会话归属由身份头决定，服务端按 actor 过滤，端点本来就只回答「你自己的」。
@@ -242,7 +191,7 @@ export interface ConversationDetail {
 /**
  * `GET /conversations/:id/items` 的续读参数。
  *
- * 与 `ConversationMessagesQuery` 的规则**相反**：条目 `seq` 从 0 起（首条 `system` 就是 `seq=0`），
+ * `afterSeq` 是条目 `seq` 的游标：条目 `seq` 从 0 起（首条 `system` 就是 `seq=0`），
  * 所以 `afterSeq: 0` 是有效游标、要如实发出；服务端缺省值是「第一条之前」。
  */
 export interface ConversationItemsQuery {
@@ -294,42 +243,6 @@ export interface ConversationListResponse {
 }
 
 /**
- * 会话里的一条消息。
- *
- * `seq` 是**会话内**序号（从 1 开始，连续分配），与 run 内的事件序号同构但不同域：续读下一页用它当
- * `afterSeq`。`runId` 只是溯源指针（这条消息由哪一轮产出），不是归属——消息属于会话，
- * 不随 run 归档消失。
- */
-export interface ConversationMessage {
-  readonly seq: number
-  readonly role: 'user' | 'assistant'
-  readonly content: string
-  readonly runId?: string
-  readonly createdAt: string
-}
-
-/**
- * `GET /conversations/:id/messages` 的续读参数。
- *
- * 两个键缺省时**都不进 query 串**；`afterSeq: 0` 与不传同义（0 就是服务端的缺省起点），所以同样不发。
- */
-export interface ConversationMessagesQuery {
-  readonly afterSeq?: number
-  readonly limit?: number
-}
-
-/**
- * `GET /conversations/:id/messages` 的响应。
- *
- * 只有 `items`，**没有 `nextAfter`**（与 `EventPage` 不同口径，服务端形状事实如此）。
- * 继续翻页请把本页最后一条的 `seq` 当 `afterSeq` 再要一页，拿到空数组即到头——尾部多一次空请求，
- * 但客户端不必替服务端猜「这一页是不是最后一页」。
- */
-export interface ConversationMessagesResponse {
-  readonly items: readonly ConversationMessage[]
-}
-
-/**
  * `POST /conversations` 的入参。
  *
  * 只有 `title`：归属取自身份头，body 里没有任何能伪造归属的键。不传标题由服务端铸一个带
@@ -374,8 +287,8 @@ export interface CreateRunOptions extends RequestOptions {
    * 续接哪个会话：传了就在这个会话里续一轮，不传就是独立提交（与今天的行为一致）。
    *
    * 缺省时**不随 body 发送**该键。服务端要求会话已存在且归本人（否则 404 `conversation_not_found`），
-   * 且同一会话同时只能有一轮未结束（否则 409 `conversation_busy`，body 带 `activeRunId`，
-   * 若那一轮正等确认卡还带 `confirmationId` / `tool` / `summary`）。
+   * 且同一会话同时只能有一轮未结束（否则 409 `conversation_busy`，body 带 `activeRunId`；
+   * 若它是「有一轮在等审批」那种忙，带的是 `pendingApprovalCount`）。
    */
   readonly conversationId?: string
   /**

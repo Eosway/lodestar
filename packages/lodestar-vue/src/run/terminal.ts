@@ -46,9 +46,6 @@ export function createTerminalCorrection(deps: TerminalDeps) {
 
   function finalize(next: LodestarRunStatus, failure?: LodestarUiError): void {
     if (failure && !error.value) error.value = failure
-    // 走到终态/停止，那条待确认请求都不可能再被采用：收掉它，别让弹窗挂在一轮已经结束的会话上。
-    // 判据是「不可能再被采用」，不是「过期了」——过期判定仍然是服务端的事。
-    run.clearPendingConfirmation()
     for (const message of messages.value) message.streaming = false
     for (const tool of tools.value) {
       if (tool.status !== 'running') continue
@@ -153,8 +150,8 @@ export function createTerminalCorrection(deps: TerminalDeps) {
    * ——spec 既有相位，含义是「连接中断，任务状态待确认」——再发一次校正，绝不自己宣布 failed。
    * `error` 照旧保留，消费方据此区分「为什么在确认」（`STREAM_ERROR` / 网络错误）。
    *
-   * **不动待确认项**：确认的提交是 `POST /runs/:id/confirmations/:cid`，和 SSE 是两条独立通道。
-   * 流断了，服务端那张卡还在 `pending` 里等，POST 照样能成功、run 照样往下走；清掉它等于把一个
+   * **不动待审批项**：审批的提交是 `POST /conversations/:cid/items/:itemId/approval`，和 SSE 是两条独立通道。
+   * 流断了，服务端那条调用还在 `pending` 里等，POST 照样能成功、run 照样往下走；清掉它等于把一个
    * 本来还能用的动作抹掉。它是否还有效由 POST 回来自证（202 收到 / 409 已裁决 / 404 找不到），
    * 不需要客户端先猜。
    */

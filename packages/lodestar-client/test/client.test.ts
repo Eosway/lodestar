@@ -1,16 +1,13 @@
 import type { SseEnvelope } from '@eosway/lodestar-spec'
 import { describe, expect, it, vi } from 'vitest'
 
-import { LodestarError, WIRE_ERROR_CODES, createLodestarClient, type ConfirmRunInput, type WireErrorCode } from '../src/index.js'
+import { LodestarError, WIRE_ERROR_CODES, createLodestarClient, type WireErrorCode } from '../src/index.js'
 import type {
   ConversationDetail,
   ConversationItemsQuery,
   ConversationItemsResponse,
   ConversationListFilter,
   ConversationListResponse,
-  ConversationMessage,
-  ConversationMessagesQuery,
-  ConversationMessagesResponse,
   ConversationSummary,
   CreateConversationOptions,
   CreateConversationResponse,
@@ -341,91 +338,6 @@ describe('LodestarClient', () => {
   })
 })
 
-describe('confirmation endpoints', () => {
-  it('posts to the confirmation path with a JSON body that carries nothing but the decision', async () => {
-    const calls: { url: string; init?: RequestInit }[] = []
-    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      calls.push({ url: String(input), init })
-      return json({ confirmationId: 'cf-1', decision: 'confirm', expiresAt: '2026-12-04T00:10:00.000Z' }, 202)
-    })
-    const client = createLodestarClient({
-      baseUrl: 'https://example.test/',
-      headers: () => ({ authorization: 'Bearer t' }),
-      fetch: fetchMock as unknown as typeof fetch,
-    })
-
-    await expect(client.confirmRun('run-1', 'cf-1', { decision: 'confirm' })).resolves.toEqual({
-      confirmationId: 'cf-1',
-      decision: 'confirm',
-      expiresAt: '2026-12-04T00:10:00.000Z',
-    })
-    await client.confirmRun('run 1', 'cf/1', { decision: 'reject' })
-
-    expect(calls[0].url).toBe('https://example.test/runs/run-1/confirmations/cf-1')
-    expect(calls[0].init?.method).toBe('POST')
-    expect(headersOf(calls[0].init).get('content-type')).toBe('application/json')
-    expect(headersOf(calls[0].init).get('authorization')).toBe('Bearer t')
-    // 路径段要转义，不能让 runId/confirmationId 里的斜杠、空格改变路由
-    expect(calls[1].url).toBe('https://example.test/runs/run%201/confirmations/cf%2F1')
-    // 逐字钉住上行字节：body 恰为 `{"decision":"reject"}`。多一个键（例如把理由塞回 comment）
-    // 就是把「下一轮说的话」提前塞进这次裁决，等于给已删除的那条路留了后门。
-    expect(calls[1].init?.body).toBe('{"decision":"reject"}')
-    expect(calls.map((call) => JSON.parse(String(call.init?.body)))).toEqual([{ decision: 'confirm' }, { decision: 'reject' }])
-  })
-
-  it('ConfirmRunInput has no reason field: a comment key does not typecheck', () => {
-    // 类型层，失败点在 `pnpm typecheck`（`tsconfig.test.json`）而不是这里：把 `comment?` 加回上行，这条先红。
-    const input: ConfirmRunInput = { decision: 'reject' }
-    // @ts-expect-error 0.3.0 起确认上行只有 decision：comment 是整个删除，不是改名。
-    const withReason: ConfirmRunInput = { decision: 'reject', comment: '参数不对' }
-    expect(input).toEqual({ decision: 'reject' })
-    expect(withReason).toEqual({ decision: 'reject', comment: '参数不对' })
-  })
-
-  it('the uplink decision stays two-key: comment is not a decision confirmRun accepts', () => {
-    // 类型层，同样判在 `pnpm typecheck`。spec 的记录词表宽到五值（含 `comment` / `cancel` 旧词），
-    // 谁把上行接到那张词表上，就等于又给 `comment` 开了一条路——所以这里直接钉 `confirmRun` 的实参。
-    const neverCalled = (client: ReturnType<typeof createLodestarClient>): void => {
-      // @ts-expect-error 上行两键：comment 是下行旧词，不是能通过 confirmRun 提交的决策。
-      void client.confirmRun('run-1', 'cf-1', { decision: 'comment' })
-    }
-    expect(neverCalled).toBeTypeOf('function')
-  })
-
-  it('a 4xx parses into a distinguishable confirmation code, and a 409 keeps the server verdict in details', async () => {
-    const cases = [
-      { status: 404, body: { error: 'confirmation_not_found' }, code: 'confirmation_not_found' },
-      { status: 409, body: { error: 'confirmation_already_decided', decision: 'expired' }, code: 'confirmation_already_decided' },
-      { status: 503, body: { error: 'confirmation_unavailable', message: '服务端没有可用的确认密钥' }, code: 'confirmation_unavailable' },
-      { status: 400, body: { error: 'invalid_decision', message: 'body.decision 只能是 confirm 或 reject' }, code: 'invalid_decision' },
-    ] as const
-
-    for (const item of cases) {
-      const client = createLodestarClient({
-        baseUrl: 'https://example.test',
-        fetch: vi.fn(async () => json(item.body, item.status)) as unknown as typeof fetch,
-      })
-      // 从 WIRE_ERROR_CODES 删掉任一确认码 → 落到 status 兜底（404→NOT_FOUND、409→CONFLICT），此处红。
-      const caught = await client.confirmRun('run-1', 'cf-1', { decision: 'confirm' }).catch((error: unknown) => error)
-      expect(caught).toBeInstanceOf(LodestarError)
-      expect(caught).toMatchObject({ code: item.code, status: item.status })
-    }
-
-    // 409 的 decision 必须原样留着：UI 要能区分「已经确认过」与「已经过期」，不能压成一个 CONFLICT。
-    const conflictCaught: unknown = await createLodestarClient({
-      baseUrl: 'https://example.test',
-      fetch: vi.fn(async () => json({ error: 'confirmation_already_decided', decision: 'expired' }, 409)) as unknown as typeof fetch,
-    })
-      .confirmRun('run-1', 'cf-1', { decision: 'confirm' })
-      .catch((error: unknown) => error)
-    expect(conflictCaught).toBeInstanceOf(LodestarError)
-    const conflict = conflictCaught as LodestarError
-    expect(conflict.code).toBe('confirmation_already_decided')
-    expect(conflict.retryable).toBe(false)
-    expect(conflict.details).toMatchObject({ decision: 'expired' })
-  })
-})
-
 describe('archiving and route-level error codes', () => {
   it('listRuns forwards includeArchived and omits it when unset', async () => {
     const urls: string[] = []
@@ -584,10 +496,6 @@ describe('conversation endpoints', () => {
     await client.listConversations({ limit: 5, includeArchived: true })
     await client.listConversations()
     await expect(client.getConversation('c/1')).resolves.toEqual({ conversation: { id: 'c/1', createdAt: '2026-12-09T00:00:00.000Z' } })
-    // `afterSeq: 0` 就是服务端的缺省起点，与不传同义：这里三条都不该出现任何 query 键。
-    await client.listConversationMessages('c/1', { afterSeq: 0 })
-    await client.listConversationMessages('c/1', { afterSeq: 7, limit: 20 })
-    await client.listConversationMessages('c/1')
 
     expect(calls.map((call) => `${call.method} ${call.url.replace('https://example.test', '')}`)).toEqual([
       'POST /conversations',
@@ -595,9 +503,6 @@ describe('conversation endpoints', () => {
       'GET /conversations?limit=5&includeArchived=true',
       'GET /conversations',
       'GET /conversations/c%2F1',
-      'GET /conversations/c%2F1/messages',
-      'GET /conversations/c%2F1/messages?afterSeq=7&limit=20',
-      'GET /conversations/c%2F1/messages',
     ])
     // body 恒有内容：声明了 application/json 却给空 body 会被服务端判成非法 JSON。
     expect(calls[0].body).toBe('{"title":"排查报警"}')
@@ -634,14 +539,11 @@ describe('conversation endpoints', () => {
     await expect(client.createConversation({ title: '   ' })).rejects.toMatchObject({ code: 'invalid_title', status: 400 })
   })
 
-  it('a 409 conversation_busy is not retryable and keeps activeRunId / confirmationId in details', async () => {
+  it('a 409 conversation_busy is not retryable and keeps the pending approval count in details', async () => {
     const busy = {
       error: 'conversation_busy',
-      message: '该会话还有一轮没有结束：请等它结束、取消它，或先处理它在等的确认卡',
-      activeRunId: 'run-9',
-      confirmationId: 'cf-9',
-      tool: 'device.add',
-      summary: '新增设备',
+      message: '该会话还有一条调用在等审批：请先批准或驳回它，再开新的一轮',
+      pendingApprovalCount: 1,
     }
     const client = createLodestarClient({
       baseUrl: 'https://example.test',
@@ -654,19 +556,8 @@ describe('conversation endpoints', () => {
     expect(error.code).toBe('conversation_busy')
     // 409 不是「稍等再试就好」：同一会话同一时刻只允许一轮，重试只会再撞同一个 409。
     expect(error.retryable).toBe(false)
-    // 详情原样留着：UI 要能把用户直接领到那张等着的确认卡上，而不是先看到「会话忙」再去翻。
-    expect(error.details).toMatchObject({ activeRunId: 'run-9', confirmationId: 'cf-9', tool: 'device.add', summary: '新增设备' })
-  })
-
-  it('a message page without items is an HTTP_ERROR instead of an empty list', async () => {
-    for (const response of [json({ messages: [] }), json({}), new Response('', { status: 200 })]) {
-      const client = createLodestarClient({
-        baseUrl: 'https://example.test',
-        fetch: vi.fn(async () => response.clone()) as unknown as typeof fetch,
-      })
-      // 把畸形体当空列表交出去，症状是「会话历史永远空白」，既没异常也没日志可查。
-      await expect(client.listConversationMessages('c1')).rejects.toMatchObject({ code: 'HTTP_ERROR' })
-    }
+    // 详情原样留着：UI 要能据此把用户领到那条待批的调用上，而不是先看到「会话忙」再去翻。
+    expect(error.details).toMatchObject({ pendingApprovalCount: 1 })
   })
 })
 
@@ -829,22 +720,17 @@ it('the contract entry re-exports the item and approval types', () => {
   expect(surface).toBeUndefined()
 })
 
-/** 上层封装包只依赖 `contract.ts`：九个会话类型必须都在那份名单里（漏一个 vue 就用不上）。 */
-
-/** 上层封装包只依赖 `contract.ts`：九个会话类型必须都在那份名单里（漏一个 vue 就用不上）。 */
+/** 上层封装包只依赖 `contract.ts`：会话类型必须都在那份名单里（漏一个 vue 就用不上）。 */
 type ContractConversationTypes = readonly [
   ConversationSummary,
   ConversationDetail,
   ConversationListFilter,
   ConversationListResponse,
-  ConversationMessage,
-  ConversationMessagesQuery,
-  ConversationMessagesResponse,
   CreateConversationOptions,
   CreateConversationResponse,
 ]
 
-it('the contract entry re-exports all nine conversation types', () => {
+it('the contract entry re-exports every conversation type', () => {
   // 类型层，判在 `pnpm typecheck`：从 `contract.ts` 的 `export type { … }` 名单里删掉任一名字，
   // 上面那段 `import type … from '../src/contract.js'` 先红。
   const surface: ContractConversationTypes | undefined = undefined
@@ -878,19 +764,6 @@ describe('wire error code table', () => {
     for (const code of NEW_CODES) expect(WIRE_ERROR_CODES).toContain(code)
     // 表里不许有重复：重复项会让「码数」这种计数型守卫（scripts/check-wire-codes.mjs 的黄金计数）失真。
     expect(new Set(WIRE_ERROR_CODES).size).toBe(WIRE_ERROR_CODES.length)
-  })
-
-  it('run_finished from the confirmation endpoint keeps its own code instead of a status guess', async () => {
-    const client = createLodestarClient({
-      baseUrl: 'https://example.test',
-      fetch: vi.fn(async () => json({ error: 'run_finished' }, 409)) as unknown as typeof fetch,
-    })
-
-    // 删掉表里的 run_finished → 退化成 CONFLICT：details 里仍是原文，但消费方不能只看 code 分支。
-    await expect(client.confirmRun('run-1', 'cf-1', { decision: 'confirm' })).rejects.toMatchObject({
-      code: 'run_finished',
-      status: 409,
-    })
   })
 
   it('run_not_found from the cancel endpoint keeps its own code instead of NOT_FOUND', async () => {

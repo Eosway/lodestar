@@ -8,7 +8,6 @@
 export * from '@eosway/lodestar-client/contract'
 export type {
   LodestarAuthoritativeTerminal,
-  LodestarConfirmationResult,
   LodestarMessage,
   LodestarProvisionalTerminal,
   LodestarRunStatus,

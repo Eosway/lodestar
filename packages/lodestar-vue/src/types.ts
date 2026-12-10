@@ -1,4 +1,4 @@
-import type { ConfirmationDecision, ConfirmationOutcome, ConfirmationRequest, LodestarClient } from '@eosway/lodestar-client/contract'
+import type { LodestarClient } from '@eosway/lodestar-client/contract'
 import type { RunEndStatus, RouteHint, TaskStatus, TerminalStatus, ToolChartPayload, UiNavigatePayload } from '@eosway/lodestar-spec'
 import type { Ref, ShallowRef } from 'vue'
 
@@ -121,24 +121,6 @@ export interface LodestarUiError {
   readonly message: string
 }
 
-/**
- * 一次确认动作的结局。
- *
- * `decision` 是**服务端记录**的结论：成功时是本次提交的值，409 时是服务端早就有的那个——
- * 可能是 `expired`，UI 必须能与「已经确认过」分开显示。服务端在个别竞态下拿不到结论，故可缺省。
- */
-export interface LodestarConfirmationResult {
-  readonly confirmationId: string
-  readonly decision?: ConfirmationOutcome
-  /**
-   * `submitted`：本次提交生效；`already-decided`：服务端早有结论（409），以它为准，本次不算失败；
-   * `expired`：收到服务端 `confirmation.expired`，这次等待到期了（不是用户的选择）；
-   * `abandoned`：run 在卡还挂着的时候收口了（`run.end`），这张卡永远不会再有结论，`decision` 因此缺省。
-   * 最后这条由库自己产出：消费方不必再靠 `onEvent` 窥探「run 是不是已经结束了」。
-   */
-  readonly origin: 'submitted' | 'already-decided' | 'expired' | 'abandoned'
-}
-
 export interface UseLodestarTaskRunOptions {
   readonly onNavigate?: (payload: UiNavigatePayload) => void
   /** 事件终态与库记录不一致时回调；缺省落一条 `console.warn`。回调抛错不影响终态收敛。 */
@@ -186,11 +168,10 @@ export type UseLodestarTaskRun = (
   readonly messages: Ref<LodestarMessage[]>
   readonly tools: Ref<LodestarToolState[]>
   /**
-   * 会话里**最早**一张还在等人的工具调用（由条目投影而来，不是 0.2.0 的确认卡）。
+   * 会话里**最早**一张还在等人的工具调用（由条目投影而来）。
    *
-   * 它和 `pendingConfirmation` 是两条不同的通路：这条走 `GET /items` + `POST …/approval`，
-   * 载荷原文在条目里（`tool` / `arguments` / `expiresAtMs`），不经过事件流；`pendingConfirmation`
-   * 是旧的 `confirmation.required` 事件通路（0.3.0 保留、后续版本删除）。
+   * 通路是 `GET /items` + `POST …/approval`：载荷原文在条目里（`tool` / `arguments` / `expiresAtMs`），
+   * 不经过事件流；审批的唯一入口就是这个状态加 `decideApproval()`。
    *
    * 出现时机：`restoreConversation()` 之后、以及 SSE `item.appended` 触发的增量同步之后。
    * 收口由 `decideApproval()` 完成；到期**不由本地时钟改**——到时是服务端 sweeper 的事，
@@ -198,25 +179,6 @@ export type UseLodestarTaskRun = (
    */
   readonly pendingApproval: ShallowRef<ApprovalView | null>
   readonly error: ShallowRef<LodestarUiError | undefined>
-  /**
-   * 当前待确认的请求；没有则为 `null`。
-   *
-   * 原样承载 `confirmation.required` 的载荷：`argsRedacted` / `summary` 服务端给什么就是什么，
-   * 本包不做二次脱敏、不拼摘要（脱敏在服务端 `redact()`，两边各做一套必然对不上）。
-   * 收到下一次 `tool.start` / `tool.end` / `run.end` 时清空。
-   */
-  readonly pendingConfirmation: ShallowRef<ConfirmationRequest | null>
-  /** 最近一次确认动作的结局；新一轮 `confirmation.required` 到来时清空。 */
-  readonly confirmationResult: ShallowRef<LodestarConfirmationResult | undefined>
-  /**
-   * 待确认的剩余毫秒，**仅用于展示**。
-   *
-   * 到 0 就停在 0：本包不用本地时钟判定过期，也不在到 0 时清空 `pendingConfirmation`、不写
-   * `confirmationResult`、不调接口——收弹窗只由服务端的 `confirmation.expired` 事件触发
-   * （事件流是即时真相，库是终态权威；前端自算等于给同一事实造第二个真相源）。
-   * `expiresAt` 缺失或解析失败时为 `null`。
-   */
-  readonly confirmationRemainingMs: ShallowRef<number | null>
   readonly start: (input: string, options?: StartRunOptions) => Promise<void>
   readonly stop: () => void
   /**
@@ -268,17 +230,4 @@ export type UseLodestarTaskRun = (
   readonly decideApproval: (decision: 'approve' | 'reject') => Promise<void>
   /** 主动再校正一次终态；校正失败过或 UI 提供「刷新状态」时用。 */
   readonly reconcile: () => Promise<LodestarTerminal | undefined>
-  /**
-   * 对当前挂起的那张卡做一次裁决。
-   *
-   * 两个 `kind` 对应服务端上行 `body.decision` 的两个值：`confirm` 放行、`reject` 拒绝并结束这一轮。
-   * **只收这一个参数**：拒绝的理由不随确认上行，也不存在第二个入参——拒绝后整轮就结束了，
-   * 想说明理由，用户在下一条普通消息里说。确认接口**不再有 `cancel`**：`reject` 之后整轮就收口了，
-   * 而「结束整个任务 / 停止正在跑的 run」用 `stop()`（停订阅并 `cancelRun`）。`decide('cancel')`
-   * 会同步抛 `INVALID_ARGUMENT`——它不是被收窄掉的可选值，而是换了入口。
-   *
-   * 两条路径共用一份错误映射：409 收敛为服务端既有结论（`origin: 'already-decided'`，不报错），
-   * 404 关掉卡并把错误写进 `error`。返回本次提交的结论，未提交（无卡）时为 `undefined`。
-   */
-  readonly decide: (kind: ConfirmationDecision) => Promise<LodestarConfirmationResult | undefined>
 }

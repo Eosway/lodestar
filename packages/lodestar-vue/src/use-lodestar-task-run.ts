@@ -1,7 +1,6 @@
-import { LodestarError, type ConfirmationRequest, type IdempotencyLookup, type Item, type LodestarClient } from '@eosway/lodestar-client/contract'
+import { LodestarError, type IdempotencyLookup, type Item, type LodestarClient } from '@eosway/lodestar-client/contract'
 import {
   isTerminal,
-  type ConfirmationExpiredPayload,
   type ItemAppendedPayload,
   type MessageDeltaPayload,
   type RunEndPayload,
@@ -15,7 +14,7 @@ import { onScopeDispose } from 'vue'
 
 import type { LodestarTerminal, StartRunOptions, UseLodestarTaskRunOptions } from './types.js'
 
-import { createConfirmationOps, createRunState, createTerminalCorrection, projectItems, uiError } from './run/index.js'
+import { createRunState, createTerminalCorrection, projectItems, uiError } from './run/index.js'
 
 /** 提交一次 run 的总预算：首发 + 至多一次重试合计，重试用剩下的量。 */
 const CREATE_RUN_BUDGET_MS = 20_000
@@ -67,16 +66,10 @@ function withoutResponse(caught: unknown): boolean {
 
 export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarTaskRunOptions = {}) {
   const run = createRunState()
-  const { status, terminal, runId, conversationId, messages, tools, error, pendingConfirmation, pendingApproval, confirmationResult, confirmationRemainingMs } =
-    run
+  const { status, terminal, runId, conversationId, messages, tools, error, pendingApproval } = run
 
-  // 依赖是单向的：终态组只碰 `run`，确认组额外要一条校正入口。故先建被依赖方、后建依赖方，
-  // 不需要用空实现占位——占位会让「忘了赋值」变成「调用成功但什么也没做」。
   const correction = createTerminalCorrection({ run, client, onDivergence: options.onDivergence })
-  const confirmation = createConfirmationOps({ run, client, startReconcile: correction.startReconcile })
   const { finalize, markProvisional, markStreamLost, startReconcile } = correction
-  const { startConfirmationTimer, decide } = confirmation
-  const { clearPendingConfirmation } = run
 
   async function recoverAfterAbort(key: string, myStart: number): Promise<boolean> {
     let found: IdempotencyLookup | undefined
@@ -177,28 +170,34 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
   }
 
   /**
-   * 补读「比手上更新」的条目，一次请求。
+   * 读条目：第一次是**整表首读**，之后是「比手上更新」的增量。
    *
-   * 游标是已经投影过的最大 `seq`（`run.itemsSeq`），不是最后一条可见条目的 `seq`：
+   * 首读不可省：`itemsLoaded === false` 的会话（典型是刚 `start()` 的新会话）此前没有条目视图，
+   * 若不读，第一轮就挂起的审批（`item.appended` 只是通知，正文在条目里）永远不会出现在
+   * `pendingApproval` 上——用户看不到那张卡，下一轮还会撞 409 `conversation_busy`。
+   * 首读走与 `restoreConversation` 同一条填充路径（整页 + `replace`），把 `itemsLoaded` 建立起来。
+   *
+   * 增量的游标是已经投影过的最大 `seq`（`run.itemsSeq`），不是最后一条可见条目的 `seq`：
    * 服务端按原始页尾给 `nextAfter`，拿可见条目的 `seq` 会漏读不可见条目。
    * 失败**静默**：这是后台补读，把一次补读失败写成界面错误会盖掉真正的原因；
-   * 下一次 `item.appended` 或 `run.end` 会再试。
+   * 下一次 `item.appended` 或 `run.end` 会再试（首读没成功时 `itemsLoaded` 仍是 `false`，下次还是首读）。
    */
   async function syncItems(): Promise<void> {
     const id = conversationId.value
-    // 没投影过条目的会话不补读：本包对它的条目没有视图，凭空拉一页只会覆盖流式结果。
-    if (id === undefined || !run.itemsLoaded) return
+    if (id === undefined) return
     if (itemsSyncInFlight !== undefined) {
       await itemsSyncInFlight
       return
     }
     const myGeneration = run.generation
+    const firstRead = !run.itemsLoaded
+    const query = firstRead ? { limit: ITEMS_SYNC_LIMIT } : { afterSeq: run.itemsSeq ?? 0, limit: ITEMS_SYNC_LIMIT }
     const task = (async () => {
       try {
-        const page = await client.listConversationItems(id, { afterSeq: run.itemsSeq ?? 0, limit: ITEMS_SYNC_LIMIT })
+        const page = await client.listConversationItems(id, query)
         // 迟到的一页不许写进别的会话：await 期间可能已经切走、或已经又发了一句。
         if (myGeneration !== run.generation || conversationId.value !== id) return
-        applyItems(page.items, 'merge')
+        applyItems(page.items, firstRead ? 'replace' : 'merge')
       } catch {
         // 有意静默：见上方注释。
       }
@@ -296,25 +295,21 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
    * | `run.start` | 无 | 只写 `conversationId`，原样取服务端载荷；载荷没有这个键即「无会话」，客户端不拿别的东西顶替 | 守着（拿到 id 一条 + 键不出现时为 `undefined` 一条） |
    * | `message.delta` | 无 | 末条是 `streaming` 的 assistant 就续写，否则新开一条 `streaming` 气泡 | 守着 |
    * | `message.end` | 无 | 末条是 assistant → 覆盖文本并关掉 `streaming`；**末条不是 assistant 且文本非空 → 新开一条（不置 `streaming`）**；末条不是 assistant 且文本为空 → 什么都不做 | 现状（「新开一条」这半句没有专测） |
-   * | `tool.start` | 无 | 先 `clearPendingConfirmation()`：工具已经开始跑，那张确认卡不可能再是当前焦点；再入栈 `running`，`toolCallId` 缺失时退化成 `tool-${seq}` | 现状（清卡这一步无专测） |
-   * | `tool.end` | 栈上有可匹配的 `tool.start` | 先 `clearPendingConfirmation()`（工具已出结果，卡不再是焦点）；有 `toolCallId` 按 id 找，**没有时按 `name` + `running` 从尾部反向找最近一张**；找不到就丢弃，不凭空造卡 | 现状（反向匹配无专测） |
-   * | `confirmation.required` | 无 | 清「不属于新卡」的旧错误 → 落新卡 → 清旧结论 → 重开倒计时 | 现状（四步先后无测试；`startConfirmationTimer` 只吃入参，提到落卡之前仍全绿） |
-   * | `confirmation.expired` | 当前挂起项与新卡同 `confirmationId` | 先比对再收：上一轮的过期通知不许收掉刚弹出的新卡 | 守着 |
-   * | `error` | 无 | 写 `error` 并清 `errorConfirmationId`：流里的错误不属于任何卡，下一张卡到达时该被清掉 | 守着 |
+   * | `tool.start` | 无 | 入栈 `running`，`toolCallId` 缺失时退化成 `tool-${seq}` | 守着 |
+   * | `tool.end` | 栈上有可匹配的 `tool.start` | 有 `toolCallId` 按 id 找，**没有时按 `name` + `running` 从尾部反向找最近一张**；找不到就丢弃，不凭空造卡 | 现状（反向匹配无专测） |
+   * | `error` | 无 | 写 `error`：流里的错误就是这一轮的错误 | 守着 |
    * | `item.appended` | 无 | 只当「有条目落库」的通知（载荷没有正文）：`seq` 不大于已投影的最大 `seq` 时直接丢（重连重发），否则排一次微任务合并的增量补读 | 守着（连来 3 条只拉 1 次） |
    * | `run.end` | 无 | 见下方五步 | 见各步标注 |
    *
-   * `run.end` 的五步：
+   * `run.end` 的四步：
    *
-   * 1. 卡还挂着就写 `confirmationResult = { confirmationId, origin: 'abandoned' }`，再 `clearPendingConfirmation()`：
-   *    结论已定，那张卡不可能再被采用 —— **守着**（run.end 后卡消失且被标注成放弃）；
-   * 2. `sawRunEnd = true`：它是「流正常收口」的唯一证据，`start()` 事后靠它区分「读完」与「提前断」—— **守着**
+   * 1. `sawRunEnd = true`：它是「流正常收口」的唯一证据，`start()` 事后靠它区分「读完」与「提前断」—— **守着**
    *    （`a stream that ends after run.end is a finished read, not a lost connection`）；`markStreamLost` 里那条
    *    `authoritative` 早退答的是另一个问题（是否已有权威结论），今天不可达、按契约保留，见 `run/terminal.ts`；
-   * 3. 补 `answer` 气泡：只在还没有任何非空 assistant 文本时补，否则会与 `message.end` 重复 —— 守着；
-   * 4. `eventTerminal = payload.status` + 条件 `markProvisional`（仅当还没有权威结论）：先给事件视图供渲染，
+   * 2. 补 `answer` 气泡：只在还没有任何非空 assistant 文本时补，否则会与 `message.end` 重复 —— 守着；
+   * 3. `eventTerminal = payload.status` + 条件 `markProvisional`（仅当还没有权威结论）：先给事件视图供渲染，
    *    权威性留给校正 —— 守着；
-   * 5. `status = 'verifying'` **先于**发校正：校正读库时观察到的必须是 `verifying`，否则界面会把「已收口但未定论」
+   * 4. `status = 'verifying'` **先于**发校正：校正读库时观察到的必须是 `verifying`，否则界面会把「已收口但未定论」
    *    的中间态当成 `streaming` —— **守着**（`run.end` 落 `verifying` 早于 `getRun` 被调用那条用例）。
    */
   function handleEvent(event: SseEnvelope, myGeneration: number, expectedRunId: string): void {
@@ -355,7 +350,6 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
         return
       }
       case 'tool.start': {
-        clearPendingConfirmation()
         const payload = event.payload as ToolStartPayload
         tools.value.push({
           id: payload.toolCallId ?? `tool-${event.seq}`,
@@ -368,7 +362,6 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
         return
       }
       case 'tool.end': {
-        clearPendingConfirmation()
         const payload = event.payload as ToolEndPayload
         const tool = payload.toolCallId
           ? tools.value.find((item) => item.toolCallId === payload.toolCallId)
@@ -385,29 +378,6 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
         if (payload.chart !== undefined) tool.chart = payload.chart
         return
       }
-      case 'confirmation.required': {
-        // 原样落状态：脱敏与摘要都在服务端做过，这里再加工一遍只会让弹窗与审计记录对不上。
-        const confirmation = event.payload as ConfirmationRequest
-        // 上一轮遗留的错误（如断流留下的 STREAM_ERROR）不该和一张新卡并存：界面会同时说
-        // 「出错了」和「请确认」。只清不属于这张卡的——当前卡自己的报错要留着。
-        if (error.value !== undefined && run.errorConfirmationId !== confirmation.confirmationId) {
-          error.value = undefined
-          run.errorConfirmationId = undefined
-        }
-        pendingConfirmation.value = confirmation
-        // 新的一轮确认，上一轮的结论不再代表当前弹窗；倒计时随之重开。
-        confirmationResult.value = undefined
-        startConfirmationTimer(confirmation.expiresAt)
-        return
-      }
-      case 'confirmation.expired': {
-        const payload = event.payload as ConfirmationExpiredPayload
-        // 只认当前这一轮：上一轮残留的过期通知不该收掉刚弹出来的新弹窗。
-        if (pendingConfirmation.value?.confirmationId !== payload.confirmationId) return
-        clearPendingConfirmation()
-        confirmationResult.value = { confirmationId: payload.confirmationId, decision: 'expired', origin: 'expired' }
-        return
-      }
       case 'ui.navigate': {
         // 回调跑在 `onEvent` 里，而 `onEvent` 在事件解析循环内：它一抛错，这一轮剩余事件
         // 全丢（用户看到失败，服务端还在按计划执行）。跳转失败是消费方的事，不是流的事，
@@ -422,16 +392,9 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
       case 'error': {
         const payload = event.payload as { code?: string; message?: string }
         error.value = { code: payload.code, message: payload.message ?? '任务执行失败' }
-        // 流里的错误不属于任何一条确认：下一张卡到达时应当把它清掉。
-        run.errorConfirmationId = undefined
         return
       }
       case 'run.end': {
-        // 卡还挂着就收口了：这张卡永远不会有结论。库自己把它标注成「已放弃」——
-        // 过去这件事要消费方用 `onEvent` 窥探时序才能知道，等于把内部顺序变成了公共契约。
-        const abandonedId = pendingConfirmation.value?.confirmationId
-        if (abandonedId !== undefined) confirmationResult.value = { confirmationId: abandonedId, origin: 'abandoned' }
-        clearPendingConfirmation()
         const payload = event.payload as RunEndPayload
         run.sawRunEnd = true
         if (payload.answer && !messages.value.some((message) => message.role === 'assistant' && message.text.length > 0)) {
@@ -566,7 +529,7 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
       }
       // 会话忙：这一轮**根本没开始**（没有 runId、没有事件、服务端什么都没执行）。
       // 它不是「执行失败」——落 `failed` 会让界面显示一条不存在的失败结论，而用户该做的是去处理
-      // 那一轮（body 里的 `activeRunId`，等确认卡时还有 `confirmationId`），或者等它结束。
+      // 那一轮（body 里的 `activeRunId`，或它在等审批时的 `pendingApprovalCount`），或者等它结束。
       // 故回到 `idle`（界面仍可直接再发），只把原因留在 `error` 上；也**不重试**——
       // 服务端靠部分唯一索引兜底，同一会话同一时刻只允许一轮，重试只会再撞同一个 409。
       if (caught instanceof LodestarError && caught.code === 'conversation_busy') {
@@ -614,8 +577,6 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
     // 提交键不在这里动：它的清空条件是「结果已知」，而那要到 `start()` 的收尾分支才成立
     // （创建阶段中止时请求可能已经在服务端落地，键必须留着等下一位复用来认领那个 run）。
     abortActive()
-    // 不再跟踪这个 run：待确认项与倒计时一并收掉，避免弹窗挂在一个已经停掉的流上。
-    clearPendingConfirmation()
     // 本地断流只停止订阅；服务端还需要显式取消，否则 run 会继续执行并计费。
     if (wasActive && activeRunId !== undefined) void client.cancelRun(activeRunId).catch(() => {})
     // 创建阶段中止：这时候还没有任何 run 属于这轮，界面回到空闲，不假装「停掉了一个 run」。
@@ -688,7 +649,6 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
 
   onScopeDispose(() => {
     abortActive()
-    run.stopConfirmationTimer()
   })
 
   return {
@@ -700,9 +660,6 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
     tools,
     pendingApproval,
     error,
-    pendingConfirmation,
-    confirmationResult,
-    confirmationRemainingMs,
     start,
     stop,
     reset,
@@ -710,6 +667,5 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
     restoreConversation,
     decideApproval,
     reconcile,
-    decide,
   }
 }

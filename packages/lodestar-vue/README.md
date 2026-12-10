@@ -4,14 +4,13 @@ Vue 3 headless 绑定：只提供 `useLodestarTaskRun` 组合函数与类型面�
 
 ## 0.3.0 迁移（从 0.2.0）
 
-四处破坏性改动，前三处与「拒绝」的语义一起变，第四处跟着多轮来：
+五处破坏性改动，前四处都是「确认面整个删除」的后果，第五处跟着多轮来：
 
-1. **`decide` 只剩两个 `kind`，且不再收第二个参数**：`decide('confirm')` 与 `decide('reject')`。理由字段**整个删除**（0.2.0 必填 → 0.3.0 没有这个字段）：拒绝就结束这一轮，想说明理由就发下一条消息。`decide('cancel')` 已移除，调用它会在调用点**同步抛** `INVALID_ARGUMENT`。服务端上行 `body.decision` 同步收成 `confirm` / `reject` 两个值，且 `body` 只有这一个键（`comment` 别名在 0.3.0 直接删除，发 `comment` 或 `cancel` 一律 400 `invalid_decision`）——所以本包与服务端**必须同批升级**。
-2. **「结束本任务」改走 `stop()`**：`decide('cancel')` 原来是「只取消这一次工具调用、模型继续」，现在没有这个动作，结束整轮一律用 `stop()`（停订阅并 `cancelRun`）。这是**行为变更**：如果面板的「结束本任务」按钮此前调的是 `decide('cancel')`，改法是把那一行换成 `run.stop()`，语义也从「这次调用不做了」变成「整轮结束」。
-3. **`ConfirmRunInput.comment` 删除**（client 面）：`client.confirmRun(runId, confirmationId, { decision })` 只收 `decision`，多写一个 `comment` 直接编译失败。原来那条「拒绝时填理由」的调用点改成只传决策，理由走下一轮对话。
-4. **`reset()` 不再清屏**（vue 面）：多轮让 `messages` 与 `conversationId` 成了**会话**的东西，`reset()` 只停止并复位**这一轮**——**不清 `messages`、不清 `conversationId`**。这条是**静默的行为变更**：依赖「`reset()` 顺手清屏」的调用点不会编译失败，只会留下旧消息。改法：换 `newConversation()`（开新会话，屏自然空，返回新会话 id）或 `restoreConversation(id)`（切到已有会话并重建历史）；只想清空消息列表、仍留在当前会话时直接清 `messages.value`。见下文「多轮：一个会话里连续问」。
-
-下行结论面不变：`confirmationResult.decision` 仍是 `ConfirmationOutcome`（0.2.x 落库的 `comment` / `cancel` 旧行照样能显示，不会变成「未知结论」）；同一个集合现在另有名字 `ConfirmationRecordKind`，两者取值一致——**下行收窄会在这里先坏**：旧行读不出来，界面只能显示「未知结论」。
+1. **确认面整个删除**：`pendingConfirmation` / `confirmationResult` / `confirmationRemainingMs` / `decide()` / `LodestarConfirmationResult` 全部移除，`confirmation.required` 与 `confirmation.expired` 两个事件本包不再处理。人工拍板只剩一条路——**条目审批**（`pendingApproval` + `decideApproval('approve' | 'reject')`）：原来接 `decide('confirm')` 的按钮改成 `decideApproval('approve')`，接 `decide('reject')` 的改成 `decideApproval('reject')`。**拒绝的理由跟着 `comment` 字段一起消失**：拒绝就结束这一轮，想说明理由由用户发下一条普通消息（那是下一轮对话，不是这次裁决的附言）。
+2. **「结束本任务」改走 `stop()`**：`stop()` 语义是**整轮结束**（停订阅并 `cancelRun`），替换 0.2.0 的 `decide('cancel')`。
+3. **client 面同步收窄**：`client.confirmRun()` 与 `client.listConversationMessages()` 删除，连同 `ConversationMessage` / `ConversationMessagesQuery` / `ConversationMessagesResponse` 三个类型。读历史只有一个入口 `client.listConversationItems(conversationId, { limit })`——条目带 `type` / `payload` / `approval_status`，消息页只是它的一个投影。`WireErrorCode` 同时少三个 `confirmation_*` 码。
+4. **审批上行 `body` 只有 `{ decision }` 一个键**：`decision` 只有 `approve` / `reject`，别的值一律 400 `invalid_decision`。
+5. **`reset()` 不再清屏**（vue 面）：多轮让 `messages` 与 `conversationId` 成了**会话**的东西，`reset()` 只停止并复位**这一轮**——**不清 `messages`、不清 `conversationId`**。这条是**静默的行为变更**：依赖「`reset()` 顺手清屏」的调用点不会编译失败，只会留下旧消息。改法：换 `newConversation()`（开新会话，屏自然空，返回新会话 id）或 `restoreConversation(id)`（切到已有会话并重建历史）；只想清空消息列表、仍留在当前会话时直接清 `messages.value`。见下文「多轮：一个会话里连续问」。
 
 ## 0.2.0 迁移（从 0.1.0）
 
@@ -91,12 +90,12 @@ await start('换个话题', { conversationId: 'c2' }) // 显式切会话：用 c
 
 **复位分三层：这一轮 / 新会话 / 已有会话，不要混用**：
 
-- `start()` 每轮复位的是「这一轮」的东西（`status`、终态、待确认、工具卡、`error`…），**不清 `messages`**——会话里的问答要跨轮累积；
+- `start()` 每轮复位的是「这一轮」的东西（`status`、终态、`pendingApproval`、工具卡、`error`…），**不清 `messages`**——会话里的问答要跨轮累积；
 - `reset()` 停止并复位这一轮，**不清 `messages`、不清 `conversationId`**（0.3.0 起；要清屏见下一条）；
 - `newConversation()` 开新会话：先建会话（`POST /conversations`），成功后作废在飞的一轮、清空 `messages`/工具卡、把 `conversationId` 换成新 id，返回新 id。**它不发消息**，建完接着 `start()` 就是新会话的第一轮。失败（网络 / 4xx）不抛给调用方：写进 `error` 并返回 `undefined`，会话与在飞的一轮原样不动（宁可留在旧会话，也不挂一个不存在的 id）。**它只作废本地这一轮**（`generation` 与 SSE 订阅）——服务端那一轮会继续跑完、把消息落在**旧会话**里；要连服务端一起停，先调 `stop()`；
 - `restoreConversation(id)` 是会话复位 + 重建：先作废在飞的一轮（旧流的事件写不进来），再读这个会话最近 200 条**条目**（`GET /conversations/:id/items`，不读 `/messages`），按 `seq` 铺进 `messages` 与 `tools`；有条目还在等审批时顺带填 `pendingApproval`。`conversationId` 换成它，`status` 回 `idle`、`runId` 清空（恢复的是历史，不是一条正在跟踪的 run）。失败（404 / 网络）写进 `error`、不抛给调用方；更早的历史自己翻页，本包不做无限滚动。
 
-**409 `conversation_busy`**：同一会话同一时刻只允许一轮在跑（服务端靠部分唯一索引兜底）。本包**不重试**，把 `conversation_busy` 写进 `error`、`status` 回 `idle`——这一轮根本没开始，界面上不该出现一条「执行失败」的结论；要处理的是那一轮（`details.activeRunId`，等确认卡时还带 `confirmationId`），或者等它结束。
+**409 `conversation_busy`**：同一会话同一时刻只允许一轮在跑（服务端靠部分唯一索引兜底）。本包**不重试**，把 `conversation_busy` 写进 `error`、`status` 回 `idle`——这一轮根本没开始，界面上不该出现一条「执行失败」的结论；要处理的是那一轮（`details.activeRunId`，或它在等审批时的 `details.pendingApprovalCount`），或者等它结束。
 
 气泡 id 由库生成，**跨轮不会重复**（同一轮内稳定），面板可以直接拿 `LodestarMessage.id` 当 `v-for` 的 `:key`。
 
@@ -135,43 +134,9 @@ if (terminal?.authoritative === true && terminal.status === 'failed') {
 }
 ```
 
-## 会话内确认：一个入口，服务端说了算
-
-需确认的工具调用会让 run 停在 `AwaitingConfirmation` 并发一条 `confirmation.required`。`useLodestarTaskRun` 把它原样落到 `pendingConfirmation`（`null` 表示当前没有待确认项），并由你决定弹窗长什么样。
-
-**原样承载**：`argsRedacted` 与 `summary` 是服务端 `redact()` 与模板渲染的产物，本包不二次脱敏、不重新拼摘要——两边各做一套必然与审计记录对不上。`expiresAt` 只用于倒计时展示，客户端**不自行判断 TTL**（过期了服务端会拒绝，并以 409 告知）。
-
-```ts
-const run = useLodestarTaskRun(client)
-
-// 弹窗里：run.pendingConfirmation.value → { tool, riskLevel, argsRedacted, summary, expiresAt, … }
-await run.decide('confirm') // 放行：服务端铸牌，工具出站
-await run.decide('reject') // 拒绝并结束这一轮：只有一个参数，理由不在确认里说
-await run.stop() // 结束整个任务：停订阅并 cancelRun（确认接口没有 cancel）
-```
-
-**拒绝就是结束这一轮**：`decide('reject')` 之后服务端把这张卡记成 `reject` 并中止 run，模型**不会**拿到失败结果继续规划——要重新来过就由用户重发一句话。**拒绝的理由不存在于确认接口里**：0.3.0 把 `comment` 字段整个删了（上行的 `ConfirmRunInput` 与 `decide` 的第二参一起消失），不给理由也不会被本地拦；想说明为什么拒绝，就接着发一条普通消息，那是下一轮对话，不是这次裁决的附言。要停掉一个正在跑、**没有**待确认卡的任务，用 `stop()`。
-
-**`cancel` 不在确认接口里**：0.2.0 的 `decide('cancel')`（只取消这一次工具调用）在 0.3.0 已移除，调用会同步抛 `INVALID_ARGUMENT`。「结束本任务」按钮请直接接 `stop()`——它的语义是**整轮结束**（停订阅并 `cancelRun`），不是「这一次调用不做了」。
-
-结论落在 `confirmationResult` 上：`{ confirmationId, decision, origin }`，`decision` 是**服务端记录**的结论（取值为 `ConfirmationRecordKind`：旧行的 `comment` / `cancel`、或 `expired` 都照原样显示），`origin` 区分四种来源：`submitted`（本次提交生效）、`already-decided`（服务端早已决过，409）、`expired`（服务端通知到期）、`abandoned`（run 在卡还挂着时收口了，`decision` 缺省）。
-
-- **409 `confirmation_already_decided` 不是错误**：连点两次、或在另一个标签页已经决过，都是常态。本包静默收敛到服务端结论，不写 `error`、不抛；界面应据此收起弹窗，而不是再弹一次错误。
-- 404 `confirmation_not_found` 表示这条确认已经不存在（run 被清理、不属于你），弹窗照关，原因写进 `error`。
-- 待确认项在收到下一次 `tool.start` / `tool.end` / `run.end` 时自动清空——判定「这一轮确认已经过去」只看事件流，不看本地是否提交过。`run.end` 时若卡还在，会把 `origin: 'abandoned'` 写进 `confirmationResult`，消费方不必自己判断「任务是不是结束了」。
-- 等待期间 status 仍是 streaming：confirmation.required 是独立事件，不改变 run 的流式状态。判断「正在等用户确认」请用 pendingConfirmation !== null，不要去 status 里找。
-
-### 倒计时：只显示，不判断
-
-`confirmationRemainingMs` 是 `expiresAt - Date.now()` 的**展示值**，每 1s 重算、最小钳到 0，`expiresAt` 缺失或非法时为 `null`（界面自行决定不显示倒计时）。
-
-**到 0 就停在 0**：本包不清空 `pendingConfirmation`、不写 `confirmationResult`、不调接口。过期判定是服务端的事——若由前端自己算，等于给同一事实造第二个真相源（decision 24：事件流是即时真相、库是终态权威），而前端时钟还可能与服务端不一致。收弹窗只由服务端的 `confirmation.expired` 事件触发。
-
-定时器随 `pendingConfirmation` 的每一次变化重开或停掉：新一轮 `confirmation.required` 先停旧表再按新 `expiresAt` 重算；`tool.start` / `tool.end` / `run.end` / `stop()` / `reset()` / 组件卸载都会 `clearInterval`，不留悬空 interval。
-
 ## 条目审批：`pendingApproval` 与 `decideApproval`
 
-0.3.0 起工具调用的人工拍板走**条目**（`GET /conversations/:id/items` + `POST /conversations/:id/items/:itemId/approval`），不走 `confirmation.required` 事件：条目里带着 `approval_status` / `approval_expires_at`，一次读全，界面不必靠事件流猜「哪张卡还在等」。
+0.3.0 起工具调用的人工拍板**只有这一条路**：走**条目**（`GET /conversations/:id/items` + `POST /conversations/:id/items/:itemId/approval`），不走 `confirmation.required` 事件——那套（`pendingConfirmation` / `decide()` / 倒计时）已整个删除，事件流只剩 `item.appended` 用来通知「有新条目落库」。条目里带着 `approval_status` / `approval_expires_at`，一次读全，界面不必靠事件流猜「哪张卡还在等」。
 
 ```ts
 const { pendingApproval, decideApproval, tools } = useLodestarTaskRun(client)

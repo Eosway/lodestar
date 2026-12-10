@@ -1,17 +1,17 @@
 import { ERROR_CODES, isRetryable, type ErrorCode } from '@eosway/lodestar-spec'
 
 /**
- * 服务端**路由级**错误码（含身份头校验、确认端点与会话端点的错误码）。
+ * 服务端**路由级**错误码（含身份头校验、审批端点与会话端点的错误码）。
  *
  * 这些码不在 spec 的 `ERROR_CODES` 里（那是任务错误码，配套 `ERROR_HTTP_STATUS` / `ErrorBody` 语义），
  * 线上来自 `apps/server/src/http.ts` 的 `reply.send({ error: '…' })`：
  *
  * - `run_archived`：归档 run 的事件端点 404；
- * - `run_finished` / `run_not_found`：run 级拒绝（确认端点撞上已终态的 run、run 不存在或不属于本身份）；
+ * - `run_finished` / `run_not_found`：run 级拒绝（run 已终态、不存在或不属于本身份）；
  * - `missing_*` / `invalid_identity`：`identity.ts` 的身份头校验 401；
- * - `confirmation_*` / `invalid_decision`：确认端点的 404 / 409 / 503 / 400；
+ * - `approval_*` / `invalid_decision`：审批端点的 404 / 409 / 400；
  * - `conversation_*` / `invalid_title` / `invalid_limit` / `invalid_include_archived` / `invalid_after_seq`
- *   / `invalid_conversation_id`：会话端点的单路由错误，与确认端点同层；
+ *   / `invalid_conversation_id`：会话端点的单路由错误，与审批端点同层；
  * - `invalid_status` / `invalid_after` / `invalid_offset` / `invalid_ok`：runs/events 查询与取消端点的参数错误；
  * - `invalid_routes` / `routes_too_large` / `invalid_input` / `input_too_large` / `invalid_idempotency_key`：
  *   `POST /runs` 的请求体校验；
@@ -22,11 +22,8 @@ import { ERROR_CODES, isRetryable, type ErrorCode } from '@eosway/lodestar-spec'
  * 服务端发得出而这里没有的码会让门禁红——加码时不用记着改哪张表。
  *
  * 客户端必须能判别它们，否则 `run_archived` 会退化成 `NOT_FOUND`、`missing_permissions` 会退化成
- * `UNAUTHENTICATED`、`confirmation_already_decided` 会退化成 `CONFLICT`——调用方就分不清
- * 「run 不存在」与「事件已被归档清理」、「凭证无效」与「网关漏发权限头」、「已经确认过」与「提交撞车」。
- *
- * 注意 `confirmation_already_decided` 的 409 body 还带 `decision`（可能是 `expired`），
- * 该字段原样留在 `LodestarError.details` 里，UI 据此把「已确认」与「已过期」分开显示。
+ * `UNAUTHENTICATED`、`approval_already_decided` 会退化成 `CONFLICT`——调用方就分不清
+ * 「run 不存在」与「事件已被归档清理」、「凭证无效」与「网关漏发权限头」、「已经拍过板」与「提交撞车」。
  *
  * 为什么不塞进 spec：spec 是跨包共享的公开契约，往里加码要配套 HTTP 映射与 `ErrorBody` 语义；
  * 而这些都是单端点、单状态码的路由错误，不是任务生命周期错误。它们只在 client 侧判别，不进公开错误码表。
@@ -46,17 +43,13 @@ export const WIRE_ERROR_CODES = [
   'missing_permissions',
   'invalid_identity',
 
-  // ── 确认 ──
-  'confirmation_not_found',
-  'confirmation_already_decided',
-  'confirmation_unavailable',
-  'invalid_decision',
-
   // ── 审批（`POST /conversations/:cid/items/:itemId/approval` 的三段守卫）──
   // 404：条目不存在、不是本会话的、或不是 `function_call`——三者共用，不泄漏存在性。
   'approval_not_found',
   // 409：这条调用已经有人拍过板。不要再重发同一个决定，去读会话条目看结果。
   'approval_already_decided',
+  // 400：`body.decision` 不是 `approve` / `reject`。调用方拼错了值，重发同一个 body 只会再撞一次。
+  'invalid_decision',
 
   // ── 会话 ──
   'conversation_not_found',
