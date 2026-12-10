@@ -38,6 +38,24 @@ export interface ToolResultRecorder {
 }
 
 /**
+ * 工具调用的落库接缝。
+ *
+ * 一次工具调用在存储里是两条事实：`function_call`（模型要了什么）与 `function_call_output`
+ * （工具给了什么）。正文有 `ToolResultRecorder` 管，调用本身没有别的出口——审计事件带的是
+ * 裁决与指纹，不是模型的原始入参。所以调用参数只能由这里单独交出去。
+ */
+export interface ToolCallRecorder {
+  /**
+   * 模型发出一次工具调用时同步交给宿主。**必须在工具执行前调用**：`function_call` 条目
+   * 一定早于它的 output 落库，否则重放出来的条目序与模型当时看到的序对不上。
+   *
+   * `argumentsJson` 是唯一一次序列化的结果（`JSON.stringify(params)`），与交给工具的是同一个
+   * 对象；实现方原样存，不要二次 stringify。
+   */
+  recordToolCall(toolCallId: string, toolName: string, argumentsJson: string): void
+}
+
+/**
  * 一次 run 的执行上下文。
  *
  * **同一个 run 的所有调用必须传同一个 ctx 对象**：写槽（`exec/write-slot.ts`）以对象身份记账，
@@ -87,6 +105,10 @@ export interface RuntimeContext {
    * 模型可见文本的落库接缝。缺省时什么都不做：事件流、审计与返回形状与今天逐字节相同。
    */
   readonly toolResultRecorder?: ToolResultRecorder
+  /**
+   * 工具调用的落库接缝。缺省时什么都不做：入参序列化不会发生，事件流与返回形状与今天逐字节相同。
+   */
+  readonly toolCallRecorder?: ToolCallRecorder
 }
 
 /** 交给上层去请人确认的那一份材料（decision 36：确认发生在会话内）。 */

@@ -51,6 +51,7 @@ import type {
   SchemaSet,
   StepCounter,
   ToolCall,
+  ToolCallRecorder,
   ToolProvenance,
   ToolResultLimits,
   ToolResultProjection,
@@ -125,6 +126,7 @@ function describeSurface(input: {
   schemaset?: SchemaSet
   stepcounter?: StepCounter
   toolcall?: ToolCall
+  toolcallrecorder?: ToolCallRecorder
   toolprovenance?: ToolProvenance
   toolresultlimits?: ToolResultLimits
   toolresultprojection?: ToolResultProjection
@@ -246,6 +248,7 @@ describe('package export surface', () => {
       'schemaset',
       'stepcounter',
       'toolcall',
+      'toolcallrecorder',
       'toolprovenance',
       'toolresultlimits',
       'toolresultprojection',
@@ -257,7 +260,7 @@ describe('package export surface', () => {
       'transportresponse',
       'uncoveredbinding',
     ]
-    expect(known).toHaveLength(59)
+    expect(known).toHaveLength(60)
   })
 
   it('keeps endpointKey out of the package root', () => {

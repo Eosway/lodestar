@@ -50,6 +50,11 @@ export function toAgentTool(tool: RegisteredTool, ctx: RuntimeContext): AgentToo
     description: tool.manifest.description,
     parameters: tool.manifest.inputSchema,
     execute: async (toolCallId, params) => {
+      // 这次调用要在工具**执行之前**交出去：`function_call` 条目必须早于它的 output 落库，
+      // 否则重放出来的条目序与模型当时看到的序对不上。序列化只做一次——下面给 runTool 的
+      // 仍是同一个 `params`，`argumentsJson` 与它同源，实现方原样存即可。
+      ctx.toolCallRecorder?.recordToolCall(toolCallId, tool.manifest.name, JSON.stringify(params))
+
       const result = await runTool(ctx, {
         tool: tool.manifest.name,
         args: params as Record<string, unknown>,
