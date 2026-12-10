@@ -1,6 +1,6 @@
 {
   "name": "@eosway/lodestar-vue",
-  "version": "0.3.0-rc.2",
+  "version": "0.3.0-rc.3",
   "description": "Headless Vue 3 bindings for Lodestar: the useLodestarTaskRun composable and its types, with no rendering components.",
   "type": "module",
   "license": "Apache-2.0",

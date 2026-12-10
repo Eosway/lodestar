@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.3.0-rc.3](https://github.com/Eosway/lodestar/compare/lodestar-capset@0.3.0-rc.2...lodestar-capset@0.3.0-rc.3) (2026-12-10)
+
+_No public API changes in this cycle: the capability surface is untouched; republished to keep the six packages on one version._
+
 ## [0.3.0-rc.2](https://github.com/Eosway/lodestar/compare/lodestar-capset@0.3.0-rc.1...lodestar-capset@0.3.0-rc.2) (2026-12-10)
 
 _The capability surface is untouched: this release keeps capset on the same version line as `core` and `spec` so the dependency graph resolves, with no shape changes for capability authors._

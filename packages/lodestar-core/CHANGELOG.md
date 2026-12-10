@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.3.0-rc.3](https://github.com/Eosway/lodestar/compare/lodestar-core@0.3.0-rc.2...lodestar-core@0.3.0-rc.3) (2026-12-10)
+
+_No public API changes in this cycle: core republishes only so its `@eosway/lodestar-spec` range points at `0.3.0-rc.3`._
+
 ## [0.3.0-rc.2](https://github.com/Eosway/lodestar/compare/lodestar-core@0.3.0-rc.1...lodestar-core@0.3.0-rc.2) (2026-12-10)
 
 _No public API changes in this cycle: the item model landed in `spec` and the assembly in `runtime`, so core republishes to carry `@eosway/lodestar-spec` at `0.3.0-rc.2`._

@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.3.0-rc.3](https://github.com/Eosway/lodestar/compare/lodestar-vue@0.3.0-rc.2...lodestar-vue@0.3.0-rc.3) (2026-12-10)
+
+### Bug Fixes
+
+- close the seven review debts on the run composable ([fbe4eed](https://github.com/Eosway/lodestar/commit/fbe4eed5e9ffd048c17cc8217780566df1118f1d))
+- keep the approval entry, guard a late decision, and switch conversations cleanly ([4cf2ac2](https://github.com/Eosway/lodestar/commit/4cf2ac29517439d2744ca84ffa5c6f374f9b0601))
+- retry the item read, claim local bubbles, and guard a late conversation ([8ddc475](https://github.com/Eosway/lodestar/commit/8ddc4756532c1ca516870e844a0ff2d65b2b0ecb))
+- settle the resumed run and clear the awaiting flag ([4e14372](https://github.com/Eosway/lodestar/commit/4e143724d29c532b0c03fbcc82e15620490f1a20))
+
 ## [0.3.0-rc.2](https://github.com/Eosway/lodestar/compare/lodestar-vue@0.3.0-rc.1...lodestar-vue@0.3.0-rc.2) (2026-12-10)
 
 ### ⚠ BREAKING CHANGES

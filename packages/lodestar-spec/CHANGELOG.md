@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.3.0-rc.3](https://github.com/Eosway/lodestar/compare/lodestar-spec@0.3.0-rc.2...lodestar-spec@0.3.0-rc.3) (2026-12-10)
+
+_No public API changes in this cycle: the fixes all landed in `lodestar-vue`, so spec republishes to keep the six packages on one version._
+
 ## [0.3.0-rc.2](https://github.com/Eosway/lodestar/compare/lodestar-spec@0.3.0-rc.1...lodestar-spec@0.3.0-rc.2) (2026-12-10)
 
 ### ⚠ BREAKING CHANGES

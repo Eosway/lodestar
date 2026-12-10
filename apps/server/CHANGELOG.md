@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.0-rc.3 (2026-12-10)
+
+_No server changes in this cycle: the private workspace app ships alongside the six packages on one version._
+
 ## 0.3.0-rc.2 (2026-12-10)
 
 ### ⚠ BREAKING CHANGES

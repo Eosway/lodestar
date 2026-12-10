@@ -1,6 +1,6 @@
 {
   "name": "@eosway/lodestar-core",
-  "version": "0.3.0-rc.2",
+  "version": "0.3.0-rc.3",
   "description": "Stateless rule layer for Lodestar: authorization, composition checks, assertion evaluation and audit models.",
   "type": "module",
   "license": "Apache-2.0",

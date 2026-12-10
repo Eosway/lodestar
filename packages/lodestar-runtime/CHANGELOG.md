@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.3.0-rc.3](https://github.com/Eosway/lodestar/compare/lodestar-runtime@0.3.0-rc.2...lodestar-runtime@0.3.0-rc.3) (2026-12-10)
+
+_No public API changes in this cycle: the runtime is untouched; republished to keep the six packages on one version._
+
 ## [0.3.0-rc.2](https://github.com/Eosway/lodestar/compare/lodestar-runtime@0.3.0-rc.1...lodestar-runtime@0.3.0-rc.2) (2026-12-10)
 
 ### ⚠ BREAKING CHANGES

@@ -1,6 +1,6 @@
 {
   "name": "@eosway/lodestar-runtime",
-  "version": "0.3.0-rc.2",
+  "version": "0.3.0-rc.3",
   "description": "Stateful execution engine for Lodestar: tool resolution, governance chain, execution, verification and audit.",
   "type": "module",
   "license": "Apache-2.0",
