@@ -92,6 +92,24 @@ export interface ItemDraft {
   readonly payload: ItemPayload
 }
 
+/**
+ * 一次「等人批」的调用要落的条目。
+ *
+ * 与 `ItemDraft` 的区别：审批列在这里一次性定下来（`approval_status='pending'` 与截止时刻），
+ * 而正常写入路径的条目审批列恒为空。合成一个草稿类型会让「这条到底在等人吗」变成调用方
+ * 填不填字段的约定，而约定会漂。
+ */
+export interface ApprovalItemDraft {
+  readonly conversationId: string
+  /** 发起审批的那一轮；审批本身不属于未来那一轮。 */
+  readonly runId: string
+  /** pi 的调用 id，也就是 `function_call` 条目的 `call_id`。 */
+  readonly callId: string
+  readonly payload: ItemPayload
+  /** 截止时刻（epoch ms）：过期由 sweeper 处理，这里只记下来。 */
+  readonly expiresAt: number
+}
+
 export interface ConversationFilter {
   readonly actorId?: string
   readonly limit?: number
@@ -441,6 +459,14 @@ export interface RunStore {
    * 分配与插入在同一事务里（`BEGIN IMMEDIATE`），并发写不会撞 `(conversation_id, seq)`。
    */
   appendItemDraft(draft: ItemDraft): Promise<Item>
+  /**
+   * 落一条待审批的 `function_call`：`(conversationId, callId)` 上已有条目就只更新审批列。
+   *
+   * 「已存在」不是异常：同一个调用被重复请求（重放、或半完成窗口后的补写）时，
+   * `(conversation_id, call_id)` 的唯一约束不允许插第二条，而现场要的是「这条还是在等人」，
+   * 所以更新那两列并把原条目交回去。不新铸 `seq`，源序不动。
+   */
+  requestApproval(draft: ApprovalItemDraft): Promise<Item>
   /**
    * 建会话与写它的首条 `system` 条目，**同一事务**。
    *

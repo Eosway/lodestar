@@ -44,6 +44,9 @@ export function resolveTerminalOutcome(input: TerminalInput): TerminalOutcome {
     if (input.reason === 'cancelled') return { status: 'cancelled', reason: 'user_cancelled' }
     if (input.reason === 'user_rejected') return { status: 'cancelled', reason: 'user_rejected' }
     if (input.reason === 'confirmation_expired') return { status: 'cancelled', reason: 'confirmation_expired' }
+    // 挂起不是中止：工具没执行、条目里留了一条待批的调用，这一轮就是**正常结束**。
+    // 它不带 `reason`（`reason` 是 `cancelled` 的细分，这里不是 cancelled），也不发 `error`。
+    if (input.reason === 'approval_pending') return { status: 'completed' }
     if (input.reason === 'timeout') return { status: 'failed', error: { code: 'TIMEOUT', message: '运行超时，已终止' } }
     return { status: 'failed', error: { code: 'INTERNAL', message: abortMessage(input.reason) } }
   }

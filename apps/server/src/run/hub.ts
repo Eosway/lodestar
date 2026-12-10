@@ -77,6 +77,20 @@ const INCOMPLETE_STATUSES: Partial<Record<TaskStatus, string>> = {
   Expired: '任务已过期，本轮结束。',
 }
 
+/** 事件载荷里的调用 id：`tool.start`/`tool.end` 都带它，别的一律没有。 */
+function toolCallIdOf(payload: unknown): string | undefined {
+  if (typeof payload !== 'object' || payload === null) return undefined
+  const id = (payload as { toolCallId?: unknown }).toolCallId
+  return typeof id === 'string' ? id : undefined
+}
+
+/** 事件载荷里的工具名；只用来问「这个工具要不要批」。 */
+function toolNameOf(payload: unknown): string | undefined {
+  if (typeof payload !== 'object' || payload === null) return undefined
+  const name = (payload as { toolName?: unknown }).toolName
+  return typeof name === 'string' ? name : undefined
+}
+
 /** 既没有来由也没有码时的兜底整句（同样不括注）。 */
 const INCOMPLETE_FALLBACK = '本轮没有完成。'
 
@@ -97,12 +111,15 @@ export class RunHub {
   readonly #store: RunStore
   readonly #logger: RunHubContext['logger']
   readonly #confirmations: RunHubContext['confirmations']
+  /** 工具清单里的「可能要批」：装配方给，缺省一律不要批（也就不会压任何帧）。 */
+  readonly #requiresApproval: RunHubOptions['requiresApproval']
   readonly #ctx: RunHubContext
 
   constructor(options: RunHubOptions) {
     this.#store = options.store
     this.#logger = options.logger
     this.#confirmations = options.confirmations
+    this.#requiresApproval = options.requiresApproval
 
     // 子模块拿的是同一份状态（`runs` 是同一个 Map）与三个转发回调，
     // 这样私有实现不必为了跨模块调用而变成公开方法。
@@ -288,6 +305,27 @@ export class RunHub {
     return 'INTERNAL'
   }
 
+  /**
+   * 本轮在确认处挂起：置标记，再 abort 自己的 controller。
+   *
+   * 顺序是先置标记后 abort：abort 会同步触发任务的 `onAbort`，收口可能在任何一次
+   * `await` 之后跑到 `#finalizeRun`；标记若晚一步，那次收口就会把挂起读成「失败」。
+   *
+   * 返回 `false` 表示这个 run 已经不在内存里（已收口或不在本进程）：调用方据此知道
+   * 「没有人会因为我这一下停下来」，而不是以为挂起成功了。
+   */
+  suspendForApproval(runId: string, toolCallId: string): boolean {
+    const state = this.#ctx.runs.get(runId)
+    if (state === undefined || state.done || state.finalizing !== undefined) return false
+    state.approvalSuspended = true
+    state.suspendedCalls ??= new Set<string>()
+    state.suspendedCalls.add(toolCallId)
+    // 这一对里还没发出去的那一半（`tool.start`）直接丢掉：留着也等不到配对的那一帧。
+    state.heldStarts?.delete(toolCallId)
+    state.controller.abort('approval_pending')
+    return true
+  }
+
   /** 请求取消；只对仍在执行且尚未发出终态的 run 生效。 */
   async cancel(runId: string, viewerId: string): Promise<CancelOutcome> {
     const run = await this.#store.get(runId)
@@ -331,6 +369,28 @@ export class RunHub {
     // 来由只看 `tool.end` 的码（`reasonOfToolEnd`）：两条确认级结局都必须先把答复交回 runtime，
     // 才轮到这次 abort，所以这里不需要第二套显式标记去和它抢。
     const emitAndStopAfterToolResult = (draft: RunEventDraft): void => {
+      // 可能要批的工具，开始帧先压着：「挂不挂起」要进到工具执行里问过 requester 才知道，
+      // 而这一帧比那更早。后面跑下去了就与 `tool.end` 一起补发，挂起了就整对丢掉。
+      const callId = toolCallIdOf(draft.payload)
+      if (draft.type === 'tool.start' && callId !== undefined && this.#requiresApproval?.(toolNameOf(draft.payload) ?? '') === true) {
+        state.heldStarts ??= new Map<string, RunEventDraft>()
+        state.heldStarts.set(callId, draft)
+        return
+      }
+      if (draft.type === 'tool.end' && callId !== undefined) {
+        const held = state.heldStarts?.get(callId)
+        if (held !== undefined) {
+          state.heldStarts?.delete(callId)
+          // 先补发开始帧：这一对才还是「先开始、后结束」。
+          emit(held)
+        }
+        // 挂起这一轮没有「工具结果」可言：调用停在等人批之前，工具一次都没执行。
+        // 不丢掉这一帧的话，事件流会告诉客户端「有一次调用已经完成」，而条目里它是 pending。
+        //
+        // 只查不删：中止之后 pi 仍可能为**同一次调用**再翻出一帧 `tool_execution_end`
+        // （循环收尾时会补发），删掉标记就让第二帧漏出去。标记留到这一轮结束即可。
+        if (state.suspendedCalls?.has(callId) === true) return
+      }
       emit(draft)
       if (draft.type !== 'tool.end') return
       const reason = reasonOfToolEnd(draft.payload)

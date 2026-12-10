@@ -1,6 +1,7 @@
 import type { StreamFn, ThinkingLevel } from '@earendil-works/pi-agent-core'
 import type { Api, Model } from '@earendil-works/pi-ai'
 import type {
+  ApprovalRequester,
   AuditSink,
   ConfirmationGate,
   RuntimeContext,
@@ -58,6 +59,12 @@ export interface AgentRunnerOptions {
    * 在这里 await 库会拖慢每一次工具调用，抛错则会把它整个中断。
    */
   readonly toolCallRecorder?: (runId: string) => ToolCallRecorder
+  /**
+   * 到确认处挂起的出口：**按 runId 造**，因为它要 abort 的正是这一轮的 controller。
+   *
+   * 缺省不给时，需要确认的工具仍走旧路径（`runTool` 里的确认闸等人答复），行为逐字节不变。
+   */
+  readonly approvalRequester?: (runId: string) => ApprovalRequester
   /** 读取 run 的实时状态；缺省时沿用静态 status。 */
   readonly readStatus?: (runId: string) => TaskStatus | undefined
   /** 会话内确认的记账方；缺省时 gate 不接，缺令牌的写调用照旧立刻报 `CONFIRMATION_REQUIRED`。 */
@@ -177,6 +184,7 @@ export function createAgentRunner(options: AgentRunnerOptions): (runId: string, 
       // 不传就不加键：ctx 保持现有形状（`toolResultRecorder` 在 runtime 侧是可选的）。
       ...(options.toolResultRecorder === undefined ? {} : { toolResultRecorder: options.toolResultRecorder(runId) }),
       ...(options.toolCallRecorder === undefined ? {} : { toolCallRecorder: options.toolCallRecorder(runId) }),
+      ...(options.approvalRequester === undefined ? {} : { approvalRequester: options.approvalRequester(runId) }),
       actor: identity.actor,
       task: { id: runId, status: options.task.status, granularity: options.task.granularity },
       signal,

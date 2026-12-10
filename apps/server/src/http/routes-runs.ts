@@ -239,7 +239,18 @@ export function registerRunRoutes(app: FastifyInstance, options: HttpOptions): v
  */
 async function conversationBusy(store: RunStore, conversationId: string): Promise<Record<string, unknown> | undefined> {
   const active = await store.findActiveRunByConversation(conversationId)
-  if (active === undefined) return undefined
+  if (active === undefined) {
+    // 挂起的那一轮**已经结束**（终态 completed），但它留下了一条待批的调用：这时再开一轮，
+    // 同一段对话里就会有一轮「跑到一半等人批」和一轮「正在跑」，模型读历史会读到半截。
+    // 所以忙线不再只看「有没有非终态 run」，也看「有没有还没批的调用」。
+    const pendingApprovalCount = await store.pendingApprovalCount(conversationId)
+    if (pendingApprovalCount <= 0) return undefined
+    return {
+      error: 'conversation_busy',
+      message: '该会话还有一条调用在等审批：请先批准或驳回它，再开新的一轮',
+      pendingApprovalCount,
+    }
+  }
 
   const body: Record<string, unknown> = {
     error: 'conversation_busy',

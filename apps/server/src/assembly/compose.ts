@@ -17,6 +17,7 @@ export type LoadedCapset = Awaited<ReturnType<typeof loadCapsetFromDisk>>
 import { createAgentRunner, type AgentRunOptions, type AgentRunnerOptions } from '../agent-runner.js'
 import { renderSummary } from '../run/confirm-gate.js'
 import { loadConversationItems } from '../run/items-source.js'
+import { createApprovalRequester } from '../run/approval-requester.js'
 import type { CapabilitiesView } from '../capabilities.js'
 import type { WriteToolsMode } from '../env/index.js'
 import { createHttpServer } from '../http/index.js'
@@ -162,7 +163,14 @@ export async function compose(input: ComposeInput): Promise<Composed> {
           summarize: (view) => renderSummary(registry.get(view.tool)?.manifest.confirmation?.summaryTemplate, view.argsRedacted),
         }
 
-  const hub = new RunHub({ store, logger, confirmations })
+  const hub = new RunHub({
+    store,
+    logger,
+    confirmations,
+    // 「可能要批」只有装配方答得出来（它手里才有工具清单）。Hub 用它决定要不要把
+    // `tool.start` 先压住：这类调用有可能会整对消失（挂起时工具一次都没跑）。
+    requiresApproval: (toolName: string) => registry.get(toolName)?.manifest.confirmation?.required === true,
+  })
   // 启动即收口：上一个进程留下的非终态 run 必须在这里收掉，不能指望「第一次请求时再说」。
   const startupReconcile = await hub.reconcile()
   logger.info(
@@ -229,6 +237,9 @@ export async function compose(input: ComposeInput): Promise<Composed> {
     // 模型可见正文与工具调用的条目：装配恒注入（没有开关）——不注入只是测试里的装配形态，不是部署选项。
     toolResultRecorder,
     toolCallRecorder: (runId: string) => items.toolCall(runId),
+    // 需要人批的调用：把「有人要批」写成待批条目，再让这一轮停在原地（Hub 置标记后 abort，
+    // 收口把这次 abort 读成 completed）。Hub 先建好，所以这里能直接问它要 `suspendForApproval`。
+    approvalRequester: (runId: string) => createApprovalRequester({ store, suspender: hub, runId, logger }),
     // 思考档位：只有部署方显式要了「思考」才出现这个键，否则 `initialState` 里连它的影子都没有
     // （等价于 pi 的缺省 `off`，但装配可以逐字节复述「没有这个开关」）。
     ...(settings.model.thinking === undefined ? {} : { thinkingLevel: settings.model.thinking }),

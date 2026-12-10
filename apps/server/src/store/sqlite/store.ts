@@ -8,6 +8,7 @@ import { TERMINAL_STATUSES, newItemId, type Item, type TaskStatus } from '@eoswa
 import { acquireDatabaseLock, type DbLock, type DbLockLogger } from '../../db-lock.js'
 import { RunAlreadyTerminalError } from '../errors.js'
 import type {
+  ApprovalItemDraft,
   ConfirmationRecord,
   ConfirmationWriteDecision,
   ConversationFilter,
@@ -33,6 +34,7 @@ import { invocationWhere, pagingClause, terminalSlots } from './queries.js'
 import { rebuildLegacyDatabase } from './rebuild.js'
 import {
   mapConversation,
+  mapItem,
   serializePayload,
   mapEvent,
   mapInvocation,
@@ -53,7 +55,7 @@ import {
   pendingConfirmations,
   type ConfirmationStatements,
 } from './statements/confirmations.js'
-import { countPendingApprovals, insertItem, listItems, selectItem, type ItemStatements } from './statements/items.js'
+import { countPendingApprovals, insertItem, listItems, selectItem, upsertApprovalItem, type ItemStatements } from './statements/items.js'
 
 export interface SqliteRunStoreOptions {
   /** 写锁等待上限（毫秒）；缺省 5000，0 表示立刻失败。 */
@@ -580,6 +582,25 @@ export class SqliteRunStore implements RunStore {
     })
     if (created === undefined) throw new Error(`appendItemDraft: 写入未发生：${draft.conversationId}`)
     return created
+  }
+
+  /**
+   * 落一条待审批的 `function_call`：`(conversationId, callId)` 已有则只更新审批列。
+   *
+   * 查与写在同一个事务里（`BEGIN IMMEDIATE`）：分两次开事务的话，两个并发请求会各自
+   * 看到「不存在」然后撞 `(conversation_id, call_id)` 的唯一约束——那本该是一次合并。
+   */
+  async requestApproval(draft: ApprovalItemDraft): Promise<Item> {
+    let written: Item | undefined
+    this.#write('requestApproval', () => {
+      written = this.#transaction(() => {
+        const row = upsertApprovalItem(this.#items(), draft)
+        if (row === undefined) throw new Error(`requestApproval: 写入未发生：${draft.conversationId}/${draft.callId}`)
+        return mapItem(row)
+      })
+    })
+    if (written === undefined) throw new Error(`requestApproval: 写入未发生：${draft.conversationId}/${draft.callId}`)
+    return written
   }
 
   /** 会话与它的首条 `system` 同一事务：只有会话没有 system 等于当场破掉不变式 1。 */

@@ -80,6 +80,32 @@ export interface RunState {
    * 这一轮只写一次，写失败就是少一句，不在兜底路径里补。
    */
   itemsRecorded?: boolean
+  /**
+   * 本轮是「到确认处挂起」结束的：工具没执行，条目里留了一条 `pending` 的 `function_call`。
+   *
+   * 它的用途有两处，都在别处读：`#run` 的 emit 包装据此丢掉 `tool.end`（那次调用
+   * 一次都没跑，发「工具结束」会让客户端以为它跑完了），收口则由 `terminal.ts` 的
+   * `approval_pending` 一支读成 **completed**。
+   *
+   * 它**不写 `stopReason`**：那张表记的是「谁中止了任务」，而挂起不是中止，是这一轮
+   * 正常停下等人——写进去就会在收口时被读成 Cancelled。
+   */
+  approvalSuspended?: boolean
+  /**
+   * 已挂起的调用 id：这一对 `tool.start`/`tool.end` 整对不发给客户端。
+   *
+   * 记 id 而不是只看 `approvalSuspended`，是因为一个 run 里可能已经跑过别的工具：
+   * 只按那个布尔滤，会把挂起之前那些**真的跑过**的调用的帧一起吞掉。
+   */
+  suspendedCalls?: Set<string>
+  /**
+   * 压着还没发的 `tool.start`：键是调用 id。
+   *
+   * 挂不挂起只有走到工具执行里才知道（`approvalRequesterFor`），而 pi 的 `tool_start`
+   * 比那更早——只要这个工具**可能**要确认，它的开始帧就先压在这里，等这次调用的结局：
+   * 真挂起了就整对丢掉，跑下去了就与 `tool.end` 一起补发（相对顺序不变）。
+   */
+  heldStarts?: Map<string, RunEventDraft>
   /** 收口只执行一次。 */
   finalizing?: Promise<void>
   /** 本次收口要写的目标终态，供写入失败时定位与兜底。 */
@@ -153,6 +179,13 @@ export interface RunHubOptions {
   readonly logger?: RunHubLogger
   /** 会话内确认的装配；缺省时没人接 gate，`confirmation.required` 也就发不出去。 */
   readonly confirmations?: ConfirmationWiring
+  /**
+   * 这个工具是不是「可能要被批」：交给装配方回答，Hub 不认识工具清单。
+   *
+   * 只为了一件事：这类工具的 `tool.start` 要先压着，等知道它到底挂没挂起再决定发不发。
+   * 缺省当作「都不要批」——不压任何帧，行为与加这个能力之前完全一致。
+   */
+  readonly requiresApproval?: (toolName: string) => boolean
 }
 
 /** `beginConfirmation` 收下的材料：与 runtime 的 `ConfirmationRequest` 同源。 */

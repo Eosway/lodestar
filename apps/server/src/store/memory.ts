@@ -13,6 +13,7 @@ import type {
   ConversationRecord,
   InvocationFilter,
   InvocationPage,
+  ApprovalItemDraft,
   ItemDraft,
   ItemFilter,
   PruneOptions,
@@ -303,6 +304,29 @@ export class MemoryRunStore implements RunStore {
     stored.push(copyItem(item))
     this.#items.set(draft.conversationId, stored)
     return item
+  }
+
+  /** 落一条待审批的 `function_call`：同 `callId` 已有就只更新审批列，不新铸 `seq`。 */
+  async requestApproval(draft: ApprovalItemDraft): Promise<Item> {
+    const stored = this.#items.get(draft.conversationId) ?? []
+    const index = stored.findIndex((item) => item.call_id === draft.callId)
+    if (index >= 0) {
+      const updated: Item = { ...stored[index], approval_status: 'pending', approval_expires_at: draft.expiresAt }
+      stored[index] = updated
+      return copyItem(updated)
+    }
+
+    const item = this.#nextItem({
+      conversationId: draft.conversationId,
+      runId: draft.runId,
+      type: 'function_call',
+      callId: draft.callId,
+      payload: draft.payload,
+    })
+    const withApproval: Item = { ...item, approval_status: 'pending', approval_expires_at: draft.expiresAt }
+    stored.push(copyItem(withApproval))
+    this.#items.set(draft.conversationId, stored)
+    return withApproval
   }
 
   /** 会话与它的首条 system 同一「事务」：这里没有 await，两步之间没有别人能插进来。 */

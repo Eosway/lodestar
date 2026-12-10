@@ -1,6 +1,7 @@
+import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 
-import type { Item } from '@eosway/lodestar-spec'
+import { newItemId, type Item, type ItemPayload } from '@eosway/lodestar-spec'
 
 import type { ItemFilter } from '../../types.js'
 import { mapItem, serializePayload, type ItemRow } from '../rows.js'
@@ -81,6 +82,50 @@ export function listItems(deps: ItemStatements, conversationId: string, filter: 
 export function selectItem(deps: ItemStatements, conversationId: string, itemId: string): Item | undefined {
   const row = deps.db.prepare('SELECT * FROM items WHERE conversation_id = ? AND id = ?').get(conversationId, itemId) as unknown as ItemRow | undefined
   return row ? mapItem(row) : undefined
+}
+
+/**
+ * 写一条待审批的 `function_call`：同 `(conversation_id, call_id)` 已有则只更新审批列。
+ *
+ * 两条语句不是「先查再写」的竞态：整段在调用方的事务里跑（`BEGIN IMMEDIATE`），
+ * 期间别的连接进不来。返回落定的那一行——调用方要拿它的 `id`/`seq` 去回包。
+ */
+export function upsertApprovalItem(
+  deps: ItemStatements,
+  draft: { conversationId: string; runId: string; callId: string; payload: ItemPayload; expiresAt: number }
+): ItemRow | undefined {
+  const existing = deps.db.prepare('SELECT seq FROM items WHERE conversation_id = ? AND call_id = ?').get(draft.conversationId, draft.callId) as unknown as
+    { seq?: unknown } | undefined
+
+  if (existing !== undefined) {
+    deps.db
+      .prepare("UPDATE items SET approval_status = 'pending', approval_expires_at = ? WHERE conversation_id = ? AND call_id = ?")
+      .run(draft.expiresAt, draft.conversationId, draft.callId)
+    return deps.db.prepare('SELECT * FROM items WHERE conversation_id = ? AND call_id = ?').get(draft.conversationId, draft.callId) as unknown as
+      ItemRow | undefined
+  }
+
+  const last = deps.db.prepare('SELECT COALESCE(MAX(seq), -1) + 1 AS next FROM items WHERE conversation_id = ?').get(draft.conversationId) as unknown as {
+    next: number
+  }
+  deps.db
+    .prepare(
+      `INSERT INTO items (id, conversation_id, run_id, seq, type, role, call_id, payload,
+         created_at, completed_at, approval_status, approval_expires_at, approval_decided_at, approval_decided_by)
+       VALUES (?, ?, ?, ?, 'function_call', NULL, ?, ?, ?, NULL, 'pending', ?, NULL, NULL)`
+    )
+    .run(
+      newItemId('function_call', randomUUID()),
+      draft.conversationId,
+      draft.runId,
+      Number(last.next),
+      draft.callId,
+      serializePayload(draft.payload),
+      Date.now(),
+      draft.expiresAt
+    )
+  return deps.db.prepare('SELECT * FROM items WHERE conversation_id = ? AND call_id = ?').get(draft.conversationId, draft.callId) as unknown as
+    ItemRow | undefined
 }
 
 export function countPendingApprovals(deps: ItemStatements, conversationId: string): number {
