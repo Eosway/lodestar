@@ -2085,6 +2085,120 @@ describe('multi-turn: the conversation id, accumulation across rounds, and resto
     scope.stop()
   })
 
+  it('keeps the pending approval when an incremental page does not contain it', async () => {
+    let reads = 0
+    const { client, emit } = conversationClient({
+      events: [envelope(1, 'run.start', { conversationId: 'c1' })],
+      hold: true,
+      // 首读整页：那张卡在。增量页：只有后来落库的一条消息——不含卡，不代表卡没了。
+      listItems: async () => {
+        reads += 1
+        return reads === 1
+          ? { items: [pendingCall()], nextAfter: 2 }
+          : { items: [anItem({ id: 'msg-9', seq: 9, role: 'assistant', payload: { content: '后续答复' } })], nextAfter: 9 }
+      },
+    })
+    const { run, scope } = mount(client)
+
+    void run.start('把阀门关掉')
+    await flushPromises()
+    // 首读由第一条通知触发：整页 read（不带游标），那张卡铺出来。
+    emit(envelope(2, 'item.appended', { conversationId: 'c1', id: 'fc-9', seq: 2, type: 'function_call' }))
+    await flushPromises()
+    expect(run.pendingApproval.value?.itemId).toBe('fc-9')
+
+    // 任意一条与卡无关的条目落库都会触发一次增量补读；这一页里没有卡。
+    emit(envelope(9, 'item.appended', { conversationId: 'c1', id: 'msg-9', seq: 9, type: 'message', role: 'assistant' }))
+    await flushPromises()
+    expect(reads).toBe(2)
+
+    // 入口不能消失：绝对投影不是「这一页没有就没有」。
+    expect(run.pendingApproval.value?.itemId).toBe('fc-9')
+    scope.stop()
+  })
+
+  it('drops the pending approval once an incremental page shows it decided', async () => {
+    let reads = 0
+    const { client, emit } = conversationClient({
+      events: [envelope(1, 'run.start', { conversationId: 'c1' })],
+      hold: true,
+      listItems: async () => {
+        reads += 1
+        // 第二页带回同一张卡，但已经批过：这时候才该收口。
+        // 第二页既带回那张卡（已批过）也带回更新的条目；触发这一页的是后面那条通知（seq 9）。
+        return reads === 1
+          ? { items: [pendingCall()], nextAfter: 2 }
+          : { items: [pendingCall({ approval_status: 'approved' }), anItem({ id: 'msg-9', seq: 9, role: 'assistant', payload: { content: '后续答复' } })], nextAfter: 9 }
+      },
+    })
+    const { run, scope } = mount(client)
+
+    void run.start('把阀门关掉')
+    await flushPromises()
+    emit(envelope(2, 'item.appended', { conversationId: 'c1', id: 'fc-9', seq: 2, type: 'function_call' }))
+    await flushPromises()
+    expect(run.pendingApproval.value?.itemId).toBe('fc-9')
+
+    emit(envelope(9, 'item.appended', { conversationId: 'c1', id: 'msg-9', seq: 9, type: 'message', role: 'assistant' }))
+    await flushPromises()
+
+    expect(run.pendingApproval.value).toBeNull()
+    scope.stop()
+  })
+
+  it('keeps the screen on the conversation the user switched to when an old approval lands late', async () => {
+    let resolveDecision: ((value: { runId: string }) => void) | undefined
+    const { client } = conversationClient({
+      hold: true,
+      listItems: async () => ({ items: [pendingCall()], nextAfter: 2 }),
+      decideApproval: async () =>
+        await new Promise<{ runId: string }>((resolve) => {
+          resolveDecision = resolve
+        }),
+    })
+    const { run, scope } = mount(client)
+
+    await run.restoreConversation('c1')
+    await flushPromises()
+    expect(run.pendingApproval.value?.itemId).toBe('fc-9')
+
+    // 拍板请求在飞的时候用户切走了：裁决属于 c1，不许接管 c2 的屏。
+    void run.decideApproval('approve')
+    await flushPromises()
+    await run.restoreConversation('c2')
+    await flushPromises()
+    resolveDecision?.({ runId: 'run-9' })
+    await flushPromises()
+
+    expect(run.conversationId.value).toBe('c2')
+    expect(run.runId.value).toBeUndefined()
+    expect(run.status.value).not.toBe('streaming')
+    scope.stop()
+  })
+
+  it('clears the previous conversation when a start names another one', async () => {
+    const { client, spied } = conversationClient({
+      hold: true,
+      listItems: async () => ({ items: [pendingCall()], nextAfter: 2 }),
+    })
+    const { run, scope } = mount(client)
+
+    await run.restoreConversation('c1')
+    await flushPromises()
+    expect(run.messages.value).toEqual([])
+    expect(run.pendingApproval.value?.itemId).toBe('fc-9')
+
+    // 公开承诺：显式给了别的会话就用它。那就等于换一段历史——旧会话的消息与那张卡都不许留在屏上
+    // （游标同理清空，否则新会话里 seq 更小的条目会被当成重连重发丢掉）。
+    void run.start('B 会话的第一句', { conversationId: 'c2' })
+    await flushPromises()
+
+    expect(run.messages.value.map((message) => message.text)).toEqual(['B 会话的第一句'])
+    expect(run.pendingApproval.value).toBeNull()
+    expect(spied.createRun.mock.calls[0]?.[1]).toMatchObject({ conversationId: 'c2' })
+    scope.stop()
+  })
+
   it('runs the whole chain end to end: a start, an item.appended that puts the call on hold, one approval, then the resumed run', async () => {
     let reads = 0
     const { client, spied, emit } = conversationClient({

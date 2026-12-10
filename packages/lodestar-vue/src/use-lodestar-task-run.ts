@@ -164,8 +164,12 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
       }
     }
 
-    // 待审批以条目为准：条目说没有 pending 就是没有了（可能别人决了、也可能到期了）。
-    pendingApproval.value = projection.pending
+    // 待审批以条目为准，但**只在能看见全量的时候**：`replace` 是整会话的绝对投影，
+    // 「本页没有 pending」就是真的没有了。`merge` 吃的是增量页（`afterSeq` 之后的那几条），
+    // 一张不含该卡的页不代表卡不存在——无条件写回会让审批入口在一轮里必然消失（下一轮撞 409）。
+    // 增量页里**出现了**这张卡且已不是 pending（别人先决、或到期），才算结局变了。
+    if (mode === 'replace' || projection.pending !== null) pendingApproval.value = projection.pending
+    else if (pendingApproval.value !== null && items.some((item) => item.id === pendingApproval.value?.itemId)) pendingApproval.value = null
 
     const maxSeq = items.reduce<number | undefined>((max, item) => (max === undefined || item.seq > max ? item.seq : max), run.itemsSeq)
     run.itemsSeq = maxSeq
@@ -273,8 +277,12 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
     // 没有卡或没有会话：不发请求。界面上的按钮本就该是禁用的，这里再判一次是为了不把
     // 「idle 面板被误点」变成一次 `POST /conversations/undefined/...`。
     if (target === null || id === undefined) return
+    // 这一拍板属于「此刻这个代、这个会话」：请求回来之前用户可能已经切走、或又发了一句。
+    // 不做这个判据，旧会话的续跑 run 会接管面板（`conversationId` 说 c2、`runId` 说 c1 的 run）。
+    const myGeneration = run.generation
     try {
       const resumed = await client.decideApproval(id, target.itemId, { decision })
+      if (myGeneration !== run.generation || conversationId.value !== id) return
       pendingApproval.value = null
       await followRun(resumed.runId)
     } catch (caught) {
@@ -448,7 +456,19 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
     const myGeneration = abortActive()
     run.latestStart += 1
     const myStart = run.latestStart
-    run.resetState()
+    // 会话 id 与清单同层：这一次提交的正文，首发与重试共用同一份。
+    //
+    // 三级优先：调用方显式给了就用它（切会话是明确意图，哪怕与当前会话不同）；没给就续在**当前会话**里
+    // （`run.start` 拿到的那个）——不续的话，面板在会话 A 里连发第二句会变成一次独立提交，
+    // 用户看到的是「同一个对话里的第二句丢了上下文」。当前也没有会话时才不带这个键（一轮一跑，同 0.2.0）。
+    // 不粘住一个常量：会话可切换，粘住会留下脏值（切到别的会话后还往旧 id 里发）。
+    const targetConversationId = startOptions?.conversationId ?? conversationId.value
+    // 切到别的会话＝换一段历史：会话级字段（`messages` / `itemsSeq` / `itemsLoaded`）必须一起清。
+    // 只复位轮级会留下「旧会话的消息 + 新会话的输入」混屏，而且旧游标会把新会话里 `seq` 更小的条目
+    // 当成重连重发丢掉，那个会话的历史就再也补不回来。
+    const switchesConversation = targetConversationId !== undefined && targetConversationId !== conversationId.value
+    if (switchesConversation) run.resetConversation()
+    else run.resetState()
     status.value = 'creating'
     // 用户气泡的 id 用轮次序号而不是时间戳：多轮累积之后两轮的 id 必须不同，
     // 而 `latestStart` 就是「这是第几轮」，比同毫秒内的 `Date.now()` 更强。
@@ -463,13 +483,6 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
     // 清单是这一次提交的正文数据：调用时给什么就发什么，第一发与重试共用同一份。
     const routes = startOptions?.routes
     const routeOption = routes === undefined ? {} : { routes }
-    // 会话 id 与清单同层：这一次提交的正文，首发与重试共用同一份。
-    //
-    // 三级优先：调用方显式给了就用它（切会话是明确意图，哪怕与当前会话不同）；没给就续在**当前会话**里
-    // （`run.start` 拿到的那个）——不续的话，面板在会话 A 里连发第二句会变成一次独立提交，
-    // 用户看到的是「同一个对话里的第二句丢了上下文」。当前也没有会话时才不带这个键（一轮一跑，同 0.2.0）。
-    // 不粘住一个常量：会话可切换，粘住会留下脏值（切到别的会话后还往旧 id 里发）。
-    const targetConversationId = startOptions?.conversationId ?? conversationId.value
     const conversationOption = targetConversationId === undefined ? {} : { conversationId: targetConversationId }
     /**
      * 本代是否已经拿到自己的 runId。
