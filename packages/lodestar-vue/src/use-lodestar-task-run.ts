@@ -130,7 +130,7 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
    * 同文本的 assistant 气泡，就用条目那条**顶替**它（同一句话只留一条，且从此带条目 id）。
    * 这是 S11 把流式路径也切到 items 之前的过渡；`merge` 只在收口后发生，不会打断正在长的气泡。
    */
-  function applyItems(items: readonly Item[], mode: 'replace' | 'merge'): void {
+  function applyItems(items: readonly Item[], mode: 'replace' | 'merge', nextAfter?: number | null): void {
     const projection = projectItems(items)
     // 本地气泡（流里画出来的）与条目是同一句话的两个身份：`user-<轮次>` / `assistant-<代>-<seq>` 对 `msg_…`。
     // 条目是滞后的——只有认领，才不会把「已经读到的半句」抹掉，也不会把同一句话画两遍。
@@ -185,8 +185,10 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
     if (mode === 'replace' || projection.pending !== null) pendingApproval.value = projection.pending
     else if (pendingApproval.value !== null && items.some((item) => item.id === pendingApproval.value?.itemId)) pendingApproval.value = null
 
+    // 游标以服务端的 `nextAfter` 为准：它是**原始页尾**的序号，而这一页里可能有不可见条目
+    // （assistant 文本要等 run 终态才可见）。取可见页最大 seq 会在页尾不可见时重复读同一段。
     const maxSeq = items.reduce<number | undefined>((max, item) => (max === undefined || item.seq > max ? item.seq : max), run.itemsSeq)
-    run.itemsSeq = maxSeq
+    run.itemsSeq = nextAfter ?? maxSeq
     run.itemsLoaded = true
   }
 
@@ -221,7 +223,7 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
         if (myGeneration !== run.generation || conversationId.value !== id) return true
         // 一律 merge：首读也是。`replace` 会重建屏上的消息与工具卡，而这条路径是**在跑的时候**补读的
         // （首读失败之后尤其如此），重建会把已经流出来的半句和正在执行的卡抹掉。
-        applyItems(page.items, 'merge')
+        applyItems(page.items, 'merge', page.nextAfter)
         return true
       } catch {
         // 有意静默：这是后台补读，把一次补读失败写成界面错误会盖掉真正的原因。
@@ -274,6 +276,8 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
     // `messages`/`tools` 仍不清：那是屏幕上的会话内容，审批前一直摆着，见上方注释。
     run.terminal.value = undefined
     run.reconcileInFlight = undefined
+    // 同一轮的错误也属于上一轮：续跑成功之后还挂着上一轮的红字，用户会以为这一轮也失败了。
+    error.value = undefined
     run.controller = new AbortController()
     const signal = run.controller.signal
     runId.value = nextRunId
@@ -438,7 +442,14 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
       case 'run.end': {
         const payload = event.payload as RunEndPayload
         run.sawRunEnd = true
-        if (payload.answer && !messages.value.some((message) => message.role === 'assistant' && message.text.length > 0)) {
+        // 判「本轮」：多轮之后会话里总有更早的 assistant，按会话判会恒假，某一个 delta 全丢的轮次
+        // 就再也补不出答复。本轮已经有气泡（流里的，或已被条目认领的）就不再补一条。
+        const answeredThisRound = messages.value.some(
+          (message) =>
+            message.role === 'assistant' &&
+            (message.id.startsWith(`assistant-${myGeneration}-`) || message.text === payload.answer)
+        )
+        if (payload.answer && !answeredThisRound) {
           messages.value.push({ id: assistantId, role: 'assistant', text: payload.answer })
         }
         run.eventTerminal = payload.status
@@ -478,6 +489,15 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
     const replayKey = run.replayableSubmission?.text === text ? run.replayableSubmission.key : undefined
     if (replayKey === undefined) run.replayableSubmission = undefined
 
+    // 同一会话同时只许一条在跑的 run（服务端 409 `conversation_busy`）。上一轮若还在流式，
+    // 这里必须**显式取消**它：只 abort 本地订阅的话，服务端那一轮照跑照计费，而这一句必然撞 409。
+    // 创建阶段（还没有 runId）不取消：那个请求可能已到服务端，由提交键认领（见 `replayableSubmission`）。
+    const previousRunId = runId.value
+    if (status.value === 'streaming' && previousRunId !== undefined) {
+      void client.cancelRun(previousRunId).catch(() => {
+        // 取消失败不挡新提交：服务端若已收口，这一句会正常开一轮；若仍占着会话，409 会说明原因。
+      })
+    }
     const myGeneration = abortActive()
     run.latestStart += 1
     const myStart = run.latestStart
@@ -629,6 +649,9 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
     // 创建阶段中止：这时候还没有任何 run 属于这轮，界面回到空闲，不假装「停掉了一个 run」。
     if (stage === 'creating') status.value = 'idle'
     else if (wasActive) finalize('stopped')
+    // `verifying` / `stopped`：run 已经结束了，缺的不是取消而是一次读取。这时候点「停止」
+    // 此前是彻底的 no-op（按钮点了没反应），而它恰恰是连接断掉时唯一能手动重试的入口。
+    else if (activeRunId !== undefined) void reconcile()
   }
 
   /**
@@ -680,12 +703,14 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
   async function restoreConversation(id: string): Promise<void> {
     // 先作废在飞的一轮：generation 前进之后，旧流的事件与迟到的响应都写不进来。
     const myGeneration = abortActive()
-    run.resetConversation()
+    // 屏上先留着原会话：读失败（会话已删 / 无权限 / 断网）时用户至少还在原处。
+    // 清屏放到读成功之后——先清后读的写法会让一次失败的点击把主界面变成空白，只能刷新恢复。
     try {
       const page = await client.listConversationItems(id, { limit: CONVERSATION_HISTORY_LIMIT })
       // 迟到的响应不许写进别的会话：await 期间用户可能已经切走，或者已经又发了一句。
       if (myGeneration !== run.generation) return
-      applyItems(page.items, 'replace')
+      run.resetConversation()
+      applyItems(page.items, 'replace', page.nextAfter)
       // 恢复的是一段历史，不是一条正在跟踪的 run。三样都显式落一遍：它们是这条路径的语义，
       // 而不是「resetConversation 恰好做到了」的副作用——删掉就得靠读者去读复位实现。
       conversationId.value = id

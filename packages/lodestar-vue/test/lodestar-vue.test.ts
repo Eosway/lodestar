@@ -27,10 +27,22 @@ const RECONCILE_RETRY_WAIT_MS = 400
  * 断言终态已校正，并顺带钉住 decision 26 的不变式：
  * `authoritative === true` 时 `status` 必须等于 `terminal.status`。
  */
+/** 库里的终态词到 UI 词的映射：断言的是这张表，而不是拿 status 与它自己比。 */
+const UI_TERMINAL_OF: Record<string, string> = {
+  Completed: 'completed',
+  Failed: 'failed',
+  Cancelled: 'cancelled',
+  Expired: 'expired',
+}
+
 function expectAuthoritative(terminal: unknown, currentStatus?: string) {
   const narrowed = terminal as { authoritative: boolean; status?: string; recordedStatus?: string }
   expect(narrowed.authoritative).toBe(true)
   if (currentStatus !== undefined) expect(currentStatus).toBe(narrowed.status)
+  // 事件视图若还在，就必须与权威结论对得上：这是「展示 ≠ 记录」那条不变式的可判定形式。
+  if (narrowed.recordedStatus !== undefined && narrowed.status !== undefined) {
+    expect(UI_TERMINAL_OF[narrowed.recordedStatus]).toBe(narrowed.status)
+  }
   return narrowed as { authoritative: true; status: string; recordedStatus: string }
 }
 
@@ -2284,6 +2296,160 @@ describe('multi-turn: the conversation id, accumulation across rounds, and resto
     scope.stop()
   })
 
+  it('cancels the run still streaming before it submits the next line', async () => {
+    const { client, spied } = conversationClient({
+      events: [envelope(1, 'run.start', { conversationId: 'c1' })],
+      hold: true,
+    })
+    const { run, scope } = mount(client)
+
+    void run.start('第一句')
+    await flushPromises()
+    expect(run.status.value).toBe('streaming')
+
+    // 同一会话只许一轮：不显式取消，服务端那一轮照跑照计费，这一句必撞 409 conversation_busy。
+    void run.start('第二句')
+    await flushPromises()
+
+    expect(spied.cancelRun.mock.calls[0]?.[0]).toBe('run-1')
+    scope.stop()
+  })
+
+  it('clears the previous error once the resumed run is followed', async () => {
+    const { client, spied, emit } = conversationClient({
+      events: [
+        envelope(1, 'run.start', { conversationId: 'c1' }),
+        envelope(2, 'error', { code: 'INTERNAL', message: '上一轮炸了' }),
+        envelope(3, 'run.end', { status: 'failed' }),
+      ],
+      hold: true,
+      listItems: async () => ({ items: [pendingCall()], nextAfter: 2 }),
+      decideApproval: async () => ({ runId: 'run-9' }),
+    })
+    spied.getRun.mockImplementation(async () => runDetail('Running'))
+    const { run, scope } = mount(client)
+
+    void run.start('第一句')
+    await flushPromises()
+    expect(run.error.value?.code).toBe('INTERNAL')
+
+    emit(envelope(3, 'item.appended', { conversationId: 'c1', id: 'fc-9', seq: 2, type: 'function_call' }))
+    await flushPromises()
+    void run.decideApproval('approve')
+    await flushPromises()
+
+    // 错误属于上一轮：续跑的界面不该继续挂着它的红字。
+    expect(run.error.value).toBeUndefined()
+    scope.stop()
+  })
+
+  it('fills the answer of a later round even when an earlier round already answered', async () => {
+    let reads = 0
+    const { client } = conversationClient({
+      events: [envelope(1, 'run.start', { conversationId: 'c1' }), envelope(2, 'run.end', { status: 'completed', answer: '只有 answer 的答复' })],
+      hold: true,
+      listItems: async () => {
+        reads += 1
+        return {
+          items: [anItem({ id: 'msg-1', seq: 1, role: 'assistant', payload: { content: '上一轮的答复' } })],
+          nextAfter: 1,
+        }
+      },
+    })
+    const { run, scope } = mount(client)
+
+    await run.restoreConversation('c1')
+    await flushPromises()
+    expect(run.messages.value.map((message) => message.text)).toEqual(['上一轮的答复'])
+
+    void run.start('第二句')
+    await flushPromises()
+
+    // 会话里早就有 assistant 气泡，但这一轮一条都没有：answer 必须补进来（按会话判会恒假）。
+    expect(run.messages.value.map((message) => message.text)).toContain('只有 answer 的答复')
+    expect(reads).toBeGreaterThan(0)
+    scope.stop()
+  })
+
+  it('takes the item cursor from the server nextAfter, not from the visible page', async () => {
+    let reads = 0
+    const { client, spied, emit } = conversationClient({
+      events: [envelope(1, 'run.start', { conversationId: 'c1' })],
+      hold: true,
+      listItems: async () => {
+        reads += 1
+        // 服务端页尾是 9（后面几条对客户端不可见），可见的最后一条只有 2。
+        return {
+          items: [
+            anItem({ id: 'msg-1', seq: 1, role: 'user', payload: { content: '问' } }),
+            anItem({ id: 'msg-2', seq: 2, role: 'assistant', payload: { content: '答' } }),
+          ],
+          nextAfter: reads === 1 ? 9 : 10,
+        }
+      },
+    })
+    const { run, scope } = mount(client)
+
+    await run.restoreConversation('c1')
+    await flushPromises()
+    // 恢复本身不开流：起一条当前代的流，才能拿到补发通道。
+    void run.start('再问一句')
+    await flushPromises()
+    emit(envelope(10, 'item.appended', { conversationId: 'c1', id: 'msg-10', seq: 10, type: 'message', role: 'assistant' }))
+    await flushPromises()
+
+    expect(spied.listConversationItems.mock.calls[1]?.[1]).toMatchObject({ afterSeq: 9 })
+    scope.stop()
+  })
+
+  it('keeps the current conversation on screen when the next one fails to load', async () => {
+    let reads = 0
+    const { client } = conversationClient({
+      listItems: async () => {
+        reads += 1
+        if (reads === 2) throw new Error('boom')
+        return { items: [anItem({ id: 'msg-1', seq: 1, role: 'user', payload: { content: '原会话的问题' } })], nextAfter: 1 }
+      },
+    })
+    const { run, scope } = mount(client)
+
+    await run.restoreConversation('c1')
+    await flushPromises()
+    expect(run.messages.value.map((message) => message.text)).toEqual(['原会话的问题'])
+
+    await run.restoreConversation('c2')
+    await flushPromises()
+
+    // 读失败是面板上的一次点击：屏不空、会话不变，只写一条错误。
+    expect(run.conversationId.value).toBe('c1')
+    expect(run.messages.value.map((message) => message.text)).toEqual(['原会话的问题'])
+    expect(run.error.value).toBeDefined()
+    scope.stop()
+  })
+
+  it('asks the store again when stop is pressed while waiting for the record', async () => {
+    const getRun = vi.fn(async () => runDetail('Running'))
+    const client = {
+      createRun: vi.fn(async () => ({ runId: 'run-1' })),
+      getRun,
+      subscribeEvents: vi.fn(async (_runId: string, options: { onEvent: (event: SseEnvelope) => void }) => {
+        options.onEvent(envelope(1, 'run.end', { status: 'completed' }))
+      }),
+      cancelRun: vi.fn(async () => undefined),
+    } as unknown as LodestarClient
+    const { run, scope } = mount(client)
+
+    await run.start('查报警')
+    await flushPromises()
+    await vi.waitFor(() => expect(getRun).toHaveBeenCalledTimes(2))
+    expect(run.status.value).toBe('verifying')
+
+    // 重试已用尽、连接也没了：此刻点停止不该是 no-op，至少再问库一次。
+    run.stop()
+    await vi.waitFor(() => expect(getRun).toHaveBeenCalledTimes(3))
+    scope.stop()
+  })
+
   it('runs the whole chain end to end: a start, an item.appended that puts the call on hold, one approval, then the resumed run', async () => {
     let reads = 0
     const { client, spied, emit } = conversationClient({
@@ -2416,7 +2582,11 @@ describe('multi-turn: the conversation id, accumulation across rounds, and resto
   it('coalesces a burst of item.appended into one incremental read from the highest known seq', async () => {
     const { client, spied, emit } = conversationClient({
       hold: true,
-      listItems: async () => ({ items: [anItem({ id: 'msg-4', seq: 4, role: 'user', payload: { content: '历史' } })], nextAfter: 4 }),
+      // 首读给一条历史；增量页带回本轮刚落库的 user（与本地气泡同文）——认领它，别画第二遍。
+      listItems: async () =>
+        spied.listConversationItems.mock.calls.length <= 1
+          ? { items: [anItem({ id: 'msg-4', seq: 4, role: 'user', payload: { content: '历史' } })], nextAfter: 4 }
+          : { items: [anItem({ id: 'msg-5', seq: 5, role: 'user', payload: { content: '第二句' } })], nextAfter: 5 },
     })
     const { run, scope } = mount(client)
 
@@ -2436,6 +2606,8 @@ describe('multi-turn: the conversation id, accumulation across rounds, and resto
     // 判据 6：三条通知合并成一次补读，游标是手上最大的 `seq`（4），不是最后一条通知的 7。
     expect(spied.listConversationItems).toHaveBeenCalledTimes(2)
     expect(spied.listConversationItems.mock.calls[1]).toEqual(['c1', { afterSeq: 4, limit: 200 }])
+    // 增量页里带回了本轮刚落库的 user 条目：它与本地气泡是同一句话，屏上只能有一条。
+    expect(run.messages.value.map((message) => message.text)).toEqual(['历史', '第二句'])
     scope.stop()
   })
 })
