@@ -7,7 +7,7 @@ import { toAgentMessages, type HistoryTurn } from '../src/index.js'
 
 const searchTurn: HistoryTurn = {
   userText: '查一号阀房',
-  steps: [{ tool: 'pipe.searchDevices', outcome: 'ok', summary: '命中 2 台' }],
+  steps: [{ tool: 'pipe.searchDevices', outcome: 'ok' }],
   terminal: 'completed',
 }
 
@@ -15,7 +15,7 @@ const plainTurn: HistoryTurn = { userText: '再查二号', steps: [], terminal: 
 
 const failedTurn: HistoryTurn = {
   userText: '关掉一号',
-  steps: [{ tool: 'valve.close', outcome: 'error', summary: '权限不足' }],
+  steps: [{ tool: 'valve.close', outcome: 'error' }],
   terminal: 'failed',
 }
 
@@ -100,10 +100,10 @@ describe('toAgentMessages', () => {
     const turn: HistoryTurn = {
       userText: '查一号阀房',
       steps: [
-        { tool: 'pipe.searchDevices', outcome: 'ok', summary: '412ms' },
-        { tool: 'valve.close', outcome: 'UPSTREAM_UNAUTHORIZED', summary: '31ms' },
+        { tool: 'pipe.searchDevices', outcome: 'ok' },
+        { tool: 'valve.close', outcome: 'UPSTREAM_UNAUTHORIZED' },
         // 同一个工具在一轮里被调多次，名字只该出现一次。
-        { tool: 'pipe.searchDevices', outcome: 'ok', summary: '98ms' },
+        { tool: 'pipe.searchDevices', outcome: 'ok' },
       ],
       terminal: '一号阀房查完了，没有异常。',
     }
@@ -133,14 +133,16 @@ describe('toAgentMessages', () => {
     expect(textOf(messages[2])).toBe('第 3 轮，用户说：关掉一号')
   })
 
-  it('keeps step summaries out of the rendered text entirely', () => {
-    // `summary` 是耗时串（`${elapsedMs}ms`），不进注入面；哨兵值一旦漏出来就说明有人把它拼回去了。
-    const sentinel = 'ZZ_SUMMARY_SENTINEL'
-    const turn: HistoryTurn = { userText: '查一号阀房', steps: [{ tool: 'pipe.searchDevices', outcome: 'ok', summary: sentinel }], terminal: 'completed' }
+  it('rejects the removed duration field instead of quietly ignoring it', () => {
+    // `summary` 曾是耗时串（`${elapsedMs}ms`），渲染从未用到它。它已经被 `projection` 取代：
+    // 旧装配若还在传，宁可在注入时报错，也不要把「看起来还在用」的字段继续喂进来。
+    const stale = {
+      userText: '查一号阀房',
+      steps: [{ tool: 'pipe.searchDevices', outcome: 'ok', summary: '12ms' }],
+      terminal: 'completed',
+    } as unknown as HistoryTurn
 
-    const text = toAgentMessages([turn], 4096).map(textOf).join('\n')
-
-    expect(text).not.toContain(sentinel)
+    expect(() => toAgentMessages([stale], 4096)).toThrow('history turn 1.steps[0] carries a field the history channel does not accept: summary')
   })
 
   it('never claims the system prompt: history is text facts only', () => {

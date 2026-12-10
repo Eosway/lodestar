@@ -30,14 +30,15 @@ interface RecordedCall {
   readonly text: string
   readonly bytes: number
   readonly truncated: boolean
+  readonly projection: unknown
 }
 
 function spyRecorder(): ToolResultRecorder & { readonly calls: RecordedCall[] } {
   const calls: RecordedCall[] = []
   return {
     calls,
-    recordModelVisibleText(toolCallId, text, bytes, truncated) {
-      calls.push({ toolCallId, text, bytes, truncated })
+    recordModelVisibleText(toolCallId, text, bytes, truncated, projection) {
+      calls.push({ toolCallId, text, bytes, truncated, projection })
     },
   }
 }
@@ -69,7 +70,13 @@ describe('model-visible tool result channel', () => {
     const text = textOf(result)
 
     expect(recorder.calls).toHaveLength(1)
-    expect(recorder.calls[0]).toEqual({ toolCallId: 'call-1', text, bytes: Buffer.byteLength(text, 'utf8'), truncated: false })
+    expect(recorder.calls[0]).toEqual({
+      toolCallId: 'call-1',
+      text,
+      bytes: Buffer.byteLength(text, 'utf8'),
+      truncated: false,
+      projection: { action: 'query', count: 3, entities: [] },
+    })
     expect(text).toBe(JSON.stringify({ code: 0, data: { total: 3 } }))
   })
 
@@ -114,7 +121,13 @@ describe('model-visible tool result channel', () => {
     expect(result.isError).toBe(true)
     expect(text.startsWith('PERMISSION_DENIED')).toBe(true)
     expect(recorder.calls).toHaveLength(1)
-    expect(recorder.calls[0]).toEqual({ toolCallId: 'call-deny', text, bytes: Buffer.byteLength(text, 'utf8'), truncated: false })
+    expect(recorder.calls[0]).toEqual({
+      toolCallId: 'call-deny',
+      text,
+      bytes: Buffer.byteLength(text, 'utf8'),
+      truncated: false,
+      projection: { action: 'query', entities: [] },
+    })
   })
 
   it('leaves the event stream and the tool details untouched when no recorder is given', async () => {

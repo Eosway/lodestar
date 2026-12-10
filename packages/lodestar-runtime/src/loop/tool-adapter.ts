@@ -6,6 +6,7 @@ import type { RegisteredTool } from '../registry.js'
 import type { AgentToolDetails, AgentToolFailureDetails } from '../tool-details.js'
 
 import { clampToolResult } from './tool-result.js'
+import { projectToolResult } from './tool-projection.js'
 
 /**
  * 把失败详情带进工具错误，模型才能按字段纠正重试。
@@ -68,9 +69,15 @@ export function toAgentTool(tool: RegisteredTool, ctx: RuntimeContext): AgentToo
         // 少了它，翻译层就会退回 pi 的 `durationMs`（含确认停留），同一个字段在成败两条路径上变成两个意思。
         const failureDetails: AgentToolFailureDetails = { elapsedMs: result.elapsedMs, waitMs: result.waitMs }
         // 模型看到的正文只算一次：落库与返回值共用同一个字符串，才谈得上「同源」。
-        // 失败结果没走 clamp，截断标记恒为 false。
+        // 失败结果没走 clamp，截断标记恒为 false；投影只有 action（没有结果可抽实体）。
         const text = describeFailure(result.code, result.reason, result.details)
-        ctx.toolResultRecorder?.recordModelVisibleText(toolCallId, text, Buffer.byteLength(text, 'utf8'), false)
+        ctx.toolResultRecorder?.recordModelVisibleText(
+          toolCallId,
+          text,
+          Buffer.byteLength(text, 'utf8'),
+          false,
+          projectToolResult(undefined, tool.manifest.kind)
+        )
         return {
           content: [{ type: 'text' as const, text }],
           details: failureDetails,
@@ -94,7 +101,14 @@ export function toAgentTool(tool: RegisteredTool, ctx: RuntimeContext): AgentToo
       }
 
       // `truncated` 直接取 clamp 的判定：这里再按字节数判一次，多字节正文会被二次切短。
-      ctx.toolResultRecorder?.recordModelVisibleText(toolCallId, text, Buffer.byteLength(text, 'utf8'), clamped.truncated)
+      // 投影取 clamp **之前**的结构：裁剪会把 `data.list` 挪成 `items`，模型看到的条数也该照实说。
+      ctx.toolResultRecorder?.recordModelVisibleText(
+        toolCallId,
+        text,
+        Buffer.byteLength(text, 'utf8'),
+        clamped.truncated,
+        projectToolResult(result.data, tool.manifest.kind)
+      )
 
       return {
         content: [{ type: 'text', text }],

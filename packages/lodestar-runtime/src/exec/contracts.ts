@@ -2,6 +2,7 @@ import type { Actor } from '@eosway/lodestar-core'
 import type { ErrorCode, Granularity, RiskLevel, TaskStatus, ToolChartPayload, UiNavigatePayload } from '@eosway/lodestar-spec'
 
 import type { AuditSink } from '../audit.js'
+import type { ToolResultProjection } from '../loop/tool-projection.js'
 import type { ToolRegistry } from '../registry.js'
 import type { Transport } from '../transport.js'
 
@@ -30,9 +31,10 @@ export interface StepCounter {
 export interface ToolResultRecorder {
   /**
    * 记录模型当轮看到的工具结果正文。同一 toolCallId 只记一次；后到者覆盖。
-   * `bytes` 是文本的真实 UTF-8 字节数（不是字符数）；`truncated` 沿用 clamp 的判定。
+   * `bytes` 是文本的真实 UTF-8 字节数（不是字符数）；`truncated` 沿用 clamp 的判定；
+   * `projection` 是同一次调用产出的保结构投影，供历史注入使用（回放只渲染它，不回灌正文）。
    */
-  recordModelVisibleText(toolCallId: string, text: string, bytes: number, truncated: boolean): void
+  recordModelVisibleText(toolCallId: string, text: string, bytes: number, truncated: boolean, projection?: ToolResultProjection): void
 }
 
 /**

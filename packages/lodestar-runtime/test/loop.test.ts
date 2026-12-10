@@ -489,9 +489,7 @@ describe('createAgent with history', () => {
     recorded.initialStates.length = 0
   })
 
-  const turns: readonly HistoryTurn[] = [
-    { userText: '查一号阀房', steps: [{ tool: 'pipe.searchDevices', outcome: 'ok', summary: '命中 2 台' }], terminal: 'completed' },
-  ]
+  const turns: readonly HistoryTurn[] = [{ userText: '查一号阀房', steps: [{ tool: 'pipe.searchDevices', outcome: 'ok' }], terminal: 'completed' }]
 
   function textOf(message: unknown): string {
     const content = (message as { content: string | { text: string }[] }).content

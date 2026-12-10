@@ -1,17 +1,20 @@
 import type { AgentMessage } from '@earendil-works/pi-agent-core'
 
+import type { ToolResultProjection } from './tool-projection.js'
+
 /**
  * 一轮已结束对话在上下文里的全部内容。
  *
  * 字段形状就是注入面的边界：这里没有承载工具入参/出参的字段，也不许加——原始载荷留在
- * `tool_invocations` 里，再搬一份进会话就是第二套留存与删除语义。
+ * `tool_invocations` 里，再搬一份进会话就是第二套留存与删除语义。`projection` 是例外，
+ * 因为它是**有界语义投影**（谁、几条），不是载荷本身。
  */
 export interface HistoryTurn {
   readonly userText: string
   readonly steps: readonly {
     readonly tool: string
     readonly outcome: string
-    readonly summary: string
+    readonly projection?: ToolResultProjection
   }[]
   readonly terminal: string
 }
@@ -23,13 +26,18 @@ export interface AgentHistory {
 }
 
 const TURN_FIELDS = ['userText', 'steps', 'terminal'] as const
-const STEP_FIELDS = ['tool', 'outcome', 'summary'] as const
+const STEP_FIELDS = ['tool', 'outcome', 'projection'] as const
+const PROJECTION_FIELDS = ['action', 'count', 'entities'] as const
+const ENTITY_FIELDS = ['id', 'name'] as const
 
 /** 注入的 assistant 消息不是模型产出，用固定来源标记让它在转录里可辨认。 */
 const HISTORY_ORIGIN = { api: 'lodestar-history', provider: 'lodestar', model: 'history-summary' } as const
 
 // 历史不是本次运行的产出：时间戳固定，注入面的字节不随墙钟漂移。
 const HISTORY_TIMESTAMP = 0
+
+/** 合并多次调用后仍然只留 5 个指代锚点：历史里再多也读不出「那 4 号是谁」。 */
+const MAX_PROJECTION_ENTITIES = 5
 
 const encoder = new TextEncoder()
 
@@ -45,6 +53,24 @@ interface RenderedTurn {
 function requireText(value: unknown, where: string): string {
   if (typeof value !== 'string') throw new TypeError(`${where} must be a string`)
   return value
+}
+
+/** 投影也是注入面的一部分：形状与 `ToolResultProjection` 同源，多一个键同样不接收。 */
+function assertProjection(value: unknown, where: string): void {
+  const shape = requireObject(value, where)
+  assertKnownFields(shape, PROJECTION_FIELDS, where)
+
+  if (shape.action !== 'query' && shape.action !== 'write') throw new TypeError(`${where}.action must be "query" or "write"`)
+  if (shape.count !== undefined && typeof shape.count !== 'number') throw new TypeError(`${where}.count must be a number`)
+
+  if (!Array.isArray(shape.entities)) throw new TypeError(`${where}.entities must be an array`)
+  shape.entities.forEach((entity, index) => {
+    const entityWhere = `${where}.entities[${index}]`
+    const entityShape = requireObject(entity, entityWhere)
+    assertKnownFields(entityShape, ENTITY_FIELDS, entityWhere)
+    requireText(entityShape.id, `${entityWhere}.id`)
+    if (entityShape.name !== undefined) requireText(entityShape.name, `${entityWhere}.name`)
+  })
 }
 
 function requireObject(value: unknown, where: string): Record<string, unknown> {
@@ -76,7 +102,7 @@ function assertTurns(turns: readonly HistoryTurn[]): void {
       assertKnownFields(stepShape, STEP_FIELDS, stepWhere)
       requireText(stepShape.tool, `${stepWhere}.tool`)
       requireText(stepShape.outcome, `${stepWhere}.outcome`)
-      requireText(stepShape.summary, `${stepWhere}.summary`)
+      if (stepShape.projection !== undefined) assertProjection(stepShape.projection, `${stepWhere}.projection`)
     })
   })
 }
@@ -92,17 +118,52 @@ function assertBudget(maxBytes: number): void {
  * 上下文里就是「我上一轮说过的话」，长得像清单，模型就会顺着清单往下续写——真机 A 组第二轮
  * 以「【本轮】· pump.list → ok」开场，续的就是这里的格式，不是在复述事实。
  *
- * `steps[].summary` 不进文本：它是耗时串（`${elapsedMs}ms`），对下一轮没有信息量。
  * `terminal` 是上一轮的**完整回答正文**，所以措辞是「回答是：」而不是「结论：」。
+ * 工具结果只以投影进文本（谁、几条），**不回灌 JSON**：正文留在存储里，回放不复述载荷。
  */
 function renderTurn(turn: HistoryTurn, index: number): RenderedTurn {
-  // 工具名按 steps 顺序**去重**：同一个工具在一轮里被调八次，「上一轮查了什么」的答案仍是它一个名字。
-  const tools = [...new Set(turn.steps.map((step) => step.tool))]
+  const calls = summarizeTools(turn.steps)
 
   return {
     user: `第 ${index + 1} 轮，用户说：${turn.userText}`,
-    assistant: tools.length === 0 ? `上一轮我的回答是：${turn.terminal}` : `上一轮我调用了 ${tools.join('、')}，回答是：${turn.terminal}`,
+    assistant: calls.length === 0 ? `上一轮我的回答是：${turn.terminal}` : `上一轮我调用了 ${calls.join('、')}，回答是：${turn.terminal}`,
   }
+}
+
+/** 同一工具的多次调用合并成一句话：名字只出现一次，括号里的内容累加。 */
+function summarizeTools(steps: readonly HistoryTurn['steps'][number][]): string[] {
+  const order: string[] = []
+  const grouped = new Map<string, { readonly names: string[]; readonly ids: Set<string>; count: number | undefined }>()
+
+  for (const step of steps) {
+    if (!grouped.has(step.tool)) {
+      order.push(step.tool)
+      grouped.set(step.tool, { names: [], ids: new Set(), count: undefined })
+    }
+    const group = grouped.get(step.tool)!
+    // 老数据（没有投影）不动这个词条：它的括号内容保持为空，渲染出来与今天逐字节相同。
+    if (step.projection === undefined) continue
+    if (step.projection.count !== undefined) group.count = (group.count ?? 0) + step.projection.count
+    for (const entity of step.projection.entities) {
+      if (group.ids.has(entity.id)) continue
+      group.ids.add(entity.id)
+      group.names.push(entity.name ?? entity.id)
+    }
+  }
+
+  return order.map((tool) => {
+    const group = grouped.get(tool)!
+    const detail = describeGroup(group.names, group.count)
+    return detail === undefined ? tool : `${tool}（${detail}）`
+  })
+}
+
+/** 括号内容：实体名在前、条数在后；两样都没有就**不写括号**（不做空括号）。 */
+function describeGroup(names: readonly string[], count: number | undefined): string | undefined {
+  const parts: string[] = []
+  if (names.length > 0) parts.push(names.slice(0, MAX_PROJECTION_ENTITIES).join('、'))
+  if (count !== undefined) parts.push(`${count} 条`)
+  return parts.length === 0 ? undefined : parts.join('，')
 }
 
 function omissionNote(dropped: number): string {

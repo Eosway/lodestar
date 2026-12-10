@@ -50,6 +50,7 @@ import type {
   ToolCall,
   ToolProvenance,
   ToolResultLimits,
+  ToolResultProjection,
   ToolResultRecorder,
   ToolRunResult,
   TranslateOptions,
@@ -120,6 +121,7 @@ function describeSurface(input: {
   toolcall?: ToolCall
   toolprovenance?: ToolProvenance
   toolresultlimits?: ToolResultLimits
+  toolresultprojection?: ToolResultProjection
   toolresultrecorder?: ToolResultRecorder
   toolrunresult?: ToolRunResult
   translateoptions?: TranslateOptions
@@ -169,6 +171,7 @@ describe('package export surface', () => {
       'normalizeConfirmationSecret',
       'placeholdersOf',
       'projectChart',
+      'projectToolResult',
       'readAgentToolDetails',
       'redact',
       'runTool',
@@ -234,6 +237,7 @@ describe('package export surface', () => {
       'toolcall',
       'toolprovenance',
       'toolresultlimits',
+      'toolresultprojection',
       'toolresultrecorder',
       'toolrunresult',
       'translateoptions',
@@ -242,7 +246,7 @@ describe('package export surface', () => {
       'transportresponse',
       'uncoveredbinding',
     ]
-    expect(known).toHaveLength(55)
+    expect(known).toHaveLength(56)
   })
 
   it('keeps endpointKey out of the package root', () => {
