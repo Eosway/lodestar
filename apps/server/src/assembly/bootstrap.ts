@@ -57,7 +57,9 @@ export async function bootstrap(env: EnvSource, deps: BootstrapDeps = {}): Promi
   let app: FastifyInstance | undefined
   let started: Composed | undefined
   try {
-    const openStore = deps.openStore ?? ((databasePath: string) => new SqliteRunStore(databasePath, { lock: logger, logger }))
+    // 旧库是否允许整库重建，只有 `LODESTAR_DB_RESET` 一个真源（`settings.dbReset` 就是它的解析结果）。
+    // 缺省拒绝：`0.3.0` 不迁移，`latest` 上还是 `0.2.0`，升级用户的会话不能被一次启动清空。
+    const openStore = deps.openStore ?? ((databasePath: string) => new SqliteRunStore(databasePath, { lock: logger, logger, allowRebuild: settings.dbReset }))
     store = openStore(settings.databasePath)
     const opened = store
 

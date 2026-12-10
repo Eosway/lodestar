@@ -44,12 +44,32 @@ export interface RebuildOptions {
 export class LegacySchemaError extends Error {
   readonly code = 'LEGACY_SCHEMA'
   readonly dbPath: string
+  /** 判出「这是旧库」的那些特征：启动失败的第三行要原样报给运维，不能另算一遍。 */
+  readonly oldFeatures: readonly string[]
 
-  constructor(dbPath: string) {
-    super(`库 ${dbPath} 是本版本之前的旧结构（0.3.0 之前的表或列）：本版本不做迁移——启动一次服务端完成重建，或删库后重跑。`)
+  constructor(dbPath: string, oldFeatures: readonly string[]) {
+    super(
+      `库 ${dbPath} 是本版本之前的旧结构（0.3.0 之前的表或列：${oldFeatures.length === 0 ? '未知' : oldFeatures.join('、')}）：本版本不做迁移——启动一次服务端完成重建，或删库后重跑。`
+    )
     this.name = 'LegacySchemaError'
     this.dbPath = dbPath
+    this.oldFeatures = oldFeatures
   }
+}
+
+/**
+ * 拒绝启动时打给 stderr 的三行。
+ *
+ * 第一行说「哪个库」、第二行说「凭什么判它是旧库」、第三行给出路——排障的人只看这三行，
+ * 所以它们必须自足：不要求运维再去翻日志或源码。第二行的清单复用错误对象上那份判定结果，
+ * 不另算一遍（两处判定漂移的那天，报出来的特征会和实际触发重检的特征不是一个）。
+ */
+export function legacySchemaLines(error: LegacySchemaError): readonly [string, string, string] {
+  return [
+    `Lodestar 拒绝在旧库上启动：${error.dbPath}`,
+    `旧特征：${error.oldFeatures.join('、')}`,
+    '两条出路：备份后手工删库，或以 LODESTAR_DB_RESET=1 启动一次（会清空该库）',
+  ]
 }
 
 /** 告警与报错里的库路径：绝对化，免得运维按 cwd 猜是哪一个。`:memory:` 没有路径可绝对化。 */
@@ -69,12 +89,20 @@ function tableNames(db: DatabaseSync): Set<string> {
  * `runs` 缺 `actor_id`（改名之前）。只看其中一个会让另两次的库漏过去——漏过去的那天，
  * `initSchema` 的 `CREATE TABLE IF NOT EXISTS` 会把旧表原样留下，读侧从此读到两种形状的行。
  */
-export function isLegacyDatabase(db: DatabaseSync): boolean {
+export function legacyFeatures(db: DatabaseSync): readonly string[] {
+  const features: string[] = []
   const tables = tableNames(db)
-  if (tables.has('conversation_messages') || tables.has('confirmations')) return true
-  if (!tables.has('runs')) return false
-  const columns = new Set((db.prepare('PRAGMA table_info(runs)').all() as unknown as Array<{ name: string }>).map((column) => column.name))
-  return !columns.has('actor_id')
+  if (tables.has('conversation_messages')) features.push('conversation_messages')
+  if (tables.has('confirmations')) features.push('confirmations')
+  if (tables.has('runs')) {
+    const columns = new Set((db.prepare('PRAGMA table_info(runs)').all() as unknown as Array<{ name: string }>).map((column) => column.name))
+    if (!columns.has('actor_id')) features.push('runs 缺 actor_id')
+  }
+  return features
+}
+
+export function isLegacyDatabase(db: DatabaseSync): boolean {
+  return legacyFeatures(db).length > 0
 }
 
 /**
@@ -85,7 +113,7 @@ export function isLegacyDatabase(db: DatabaseSync): boolean {
 export function rebuildLegacyDatabase(db: DatabaseSync, options: RebuildOptions): readonly string[] {
   if (!isLegacyDatabase(db)) return []
   // 拒绝重建的分支必须排在告警之前：先喊「即将重建」再抛错，读日志的人只会记住前一句。
-  if (options.allowRebuild === false) throw new LegacySchemaError(displayPath(options.dbPath))
+  if (options.allowRebuild !== true) throw new LegacySchemaError(displayPath(options.dbPath), legacyFeatures(db))
 
   // 先告警再删：删除之后就没有「被删的是什么」可读了，而这条 warn 是事后唯一的线索。
   options.logger?.warn(

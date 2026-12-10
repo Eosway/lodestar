@@ -94,7 +94,7 @@ describe('旧库自动重建（D9）', () => {
     expect(tableNames(path).has('conversation_messages')).toBe(true)
 
     const logger = captureLogger()
-    const store = new SqliteRunStore(path, { logger })
+    const store = new SqliteRunStore(path, { logger, allowRebuild: true })
     store.close()
 
     expect(logger.calls).toHaveLength(1)
@@ -116,7 +116,7 @@ describe('旧库自动重建（D9）', () => {
     const path = await tempDb()
     seedLegacyDatabase(path)
 
-    const store = new SqliteRunStore(path, { logger: captureLogger() })
+    const store = new SqliteRunStore(path, { logger: captureLogger(), allowRebuild: true })
     try {
       expect(await store.getConversation('c-old')).toBeUndefined()
       expect(await store.get('r-old')).toBeUndefined()
@@ -129,10 +129,10 @@ describe('旧库自动重建（D9）', () => {
   it('is idempotent: the second open of the rebuilt database warns nothing and keeps what was written in between', async () => {
     const path = await tempDb()
     seedLegacyDatabase(path)
-    new SqliteRunStore(path, { logger: captureLogger() }).close()
+    new SqliteRunStore(path, { logger: captureLogger(), allowRebuild: true }).close()
 
     // 重建后写一条，再开一次：第二次若又判成旧库，这条会被清掉——那才是真回归。
-    const first = new SqliteRunStore(path, { logger: captureLogger() })
+    const first = new SqliteRunStore(path, { logger: captureLogger(), allowRebuild: true })
     await first.appendItem({
       id: 'msg_1',
       conversation_id: 'c1',
@@ -152,7 +152,7 @@ describe('旧库自动重建（D9）', () => {
     first.close()
 
     const again = captureLogger()
-    const second = new SqliteRunStore(path, { logger: again })
+    const second = new SqliteRunStore(path, { logger: again, allowRebuild: true })
     try {
       expect(again.calls).toEqual([])
       expect((await second.items('c1')).map((item) => item.id)).toEqual(['msg_1'])
@@ -177,7 +177,7 @@ describe('旧库自动重建（D9）', () => {
     raw.close()
 
     const logger = captureLogger()
-    const store = new SqliteRunStore(path, { logger })
+    const store = new SqliteRunStore(path, { logger, allowRebuild: true })
     store.close()
 
     // 判定条件不是「只有 conversation_messages」：任一旧特征都要触发整库重建，否则半个旧库会被当成新库用。
@@ -189,7 +189,7 @@ describe('旧库自动重建（D9）', () => {
   it('a brand-new database rebuilds nothing and warns nothing', async () => {
     const path = await tempDb()
     const logger = captureLogger()
-    const store = new SqliteRunStore(path, { logger })
+    const store = new SqliteRunStore(path, { logger, allowRebuild: true })
     store.close()
 
     expect(logger.calls).toEqual([])
@@ -226,7 +226,7 @@ describe('旧库自动重建（D9）', () => {
     expect(rowCount(path, 'conversations')).toBe(1)
 
     // 锁已被构造函数的失败分支还回去：下一次允许重建的打开能成功。
-    const store = new SqliteRunStore(path, { logger: captureLogger() })
+    const store = new SqliteRunStore(path, { logger: captureLogger(), allowRebuild: true })
     try {
       expect(await store.items('c-old')).toEqual([])
     } finally {

@@ -396,7 +396,7 @@ describe('库结构', () => {
     legacy.exec(`INSERT INTO runs (id, owner_id, status, input, created_at) VALUES ('run-old', 'u1', 'Completed', '旧一轮', '2026-11-30T00:00:00.000Z')`)
     legacy.close()
 
-    const store = new SqliteRunStore(path, { logger: { warn: () => undefined } })
+    const store = new SqliteRunStore(path, { logger: { warn: () => undefined }, allowRebuild: true })
     try {
       // `owner_id` 换不成 `actor_id`（SQLite 不支持改名到旧版本能读的形态），S11b 起走整库重建：
       // 旧行不迁移、也不伪造，库从空开始。
@@ -408,7 +408,7 @@ describe('库结构', () => {
       store.close()
     }
 
-    const again = new SqliteRunStore(path, { logger: { warn: () => undefined } })
+    const again = new SqliteRunStore(path, { logger: { warn: () => undefined }, allowRebuild: true })
     try {
       expect(await again.get('run-old')).toBeUndefined()
       expect((await again.list()).map((item) => item.id)).toEqual(['run-new'])

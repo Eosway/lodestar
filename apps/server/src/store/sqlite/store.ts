@@ -89,10 +89,13 @@ export interface SqliteRunStoreOptions {
    */
   readonly logger?: DbLockLogger
   /**
-   * 旧库（items 之前的结构）是否允许整库重建；缺省 `true`——服务端启动就该把库收敛到当前形状。
+   * 旧库（items 之前的结构）是否允许整库重建；缺省 **`false`**——拒绝启动并把判定特征报出来。
    *
-   * 只读工具必须传 `false`：它们开库是为了看数据，顺手清空再打印「未做任何修改」是最坏的一种结局。
-   * 传 `false` 时旧库抛 `LegacySchemaError`，一行都不删。
+   * 缺省拒绝是因为 `0.3.0` 不迁移（decision 06 §D9）：`latest` 上还是 `0.2.0`，升级用户的会话与
+   * 审批记录不该被一次启动悄悄清空。要重建必须显式写 `LODESTAR_DB_RESET=1`。
+   *
+   * 只读工具同样传 `false`（或干脆不传）：它们开库是为了看数据，顺手清空再打印「未做任何修改」
+   * 是最坏的一种结局。不是 `true` 时旧库抛 `LegacySchemaError`，一行都不删。
    */
   readonly allowRebuild?: boolean
 }
@@ -150,7 +153,9 @@ export class SqliteRunStore implements RunStore {
     try {
       // 重建必须排在 `initSchema` 之前：后者的建表段是 `CREATE TABLE IF NOT EXISTS`，
       // 旧库先建出同名新表就再也判不出「这是旧库」了。
-      rebuildLegacyDatabase(this.#db, { dbPath: path, logger: options.logger, allowRebuild: options.allowRebuild !== false })
+      // 缺省**拒绝**重建：静默删库是最难查的一类事故（`latest` 上还是 0.2.0，升级用户的会话不能被一次启动清空）。
+      // 只有显式传 `true` 的调用方（`LODESTAR_DB_RESET=1` 的启动路径）才会删表重建。
+      rebuildLegacyDatabase(this.#db, { dbPath: path, logger: options.logger, allowRebuild: options.allowRebuild === true })
       initSchema(this.#db, busyTimeoutMs, options.onDestructiveMigration)
     } catch (error) {
       // 初始化（PRAGMA / 建表 / 补列）失败也要还锁：否则这把锁挡住的下一个进程就是**自己**的第二次启动。
