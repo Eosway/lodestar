@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updatedAt": "2026-12-09",
+  "updatedAt": "2026-12-10",
   "purpose": "登记本仓库对 @earendil-works/pi-* 的全部使用，保证可追踪、可知落点、上游可定位。",
   "packages": {
     "@earendil-works/pi-agent-core": {
@@ -113,7 +113,7 @@
     }
   },
   "boundary": {
-    "allowedFiles": ["src/loop/create-agent.ts", "src/loop/history.ts", "src/loop/tool-adapter.ts", "src/stream/translate.ts"],
+    "allowedFiles": ["src/loop/assemble.ts", "src/loop/create-agent.ts", "src/loop/history.ts", "src/loop/tool-adapter.ts", "src/stream/translate.ts"],
     "note": "pi 只允许出现在 allowedFiles（生产）与 allowedTestFiles（测试替身）；其他包一律不得 import @earendil-works/*。",
     "allowedTestFiles": ["test/loop.test.ts", "test/translate.test.ts"]
   },
@@ -143,9 +143,9 @@
       "symbol": "AgentMessage",
       "kind": "type",
       "status": "used",
-      "purpose": "转录消息类型；历史压成 user/assistant 文本消息",
-      "usedAt": ["src/loop/history.ts"],
-      "impact": "消息形状变更会影响历史注入；该类型只承载文本事实，不含工具载荷",
+      "purpose": "转录消息类型；历史压成 user/assistant 文本消息，条目投影成 user/assistant/toolResult",
+      "usedAt": ["src/loop/history.ts", "src/loop/assemble.ts"],
+      "impact": "消息形状变更会影响历史注入与条目组装；该类型只承载事实与投影，不含工具载荷",
       "replaceable": "中"
     },
     {
@@ -187,6 +187,46 @@
       "usedAt": ["src/loop/create-agent.ts"],
       "impact": "泛型约束变更会影响类型推导",
       "replaceable": "中"
+    },
+    {
+      "package": "@earendil-works/pi-ai",
+      "symbol": "TextContent",
+      "kind": "type",
+      "status": "used",
+      "purpose": "assistant 消息里的文本部件；条目投影时把 message 正文放进去",
+      "usedAt": ["src/loop/assemble.ts"],
+      "impact": "字段变更会影响条目组装与工具结果的文本部件",
+      "replaceable": "中"
+    },
+    {
+      "package": "@earendil-works/pi-ai",
+      "symbol": "ThinkingContent",
+      "kind": "type",
+      "status": "used",
+      "purpose": "assistant 消息里的思考部件；只在显式要求时把 reasoning 条目注入",
+      "usedAt": ["src/loop/assemble.ts"],
+      "impact": "字段变更会影响 reasoning 条目的注入形状（`thinking` 字段而非 `text`）",
+      "replaceable": "中"
+    },
+    {
+      "package": "@earendil-works/pi-ai",
+      "symbol": "ToolCall",
+      "kind": "type",
+      "status": "used",
+      "purpose": "assistant 消息里的工具调用部件；function_call 条目映射成它",
+      "usedAt": ["src/loop/assemble.ts"],
+      "impact": "`arguments` 必须是 JSON 对象：入参串解析失败时整块交换被丢弃",
+      "replaceable": "中"
+    },
+    {
+      "package": "@earendil-works/pi-ai",
+      "symbol": "JsonObject",
+      "kind": "type",
+      "status": "used",
+      "purpose": "工具入参的形状；解析 function_call 的 JSON 字符串后按它收窄",
+      "usedAt": ["src/loop/assemble.ts"],
+      "impact": "定义变更会影响入参解析的收窄点",
+      "replaceable": "高"
     },
     {
       "package": "@earendil-works/pi-ai",

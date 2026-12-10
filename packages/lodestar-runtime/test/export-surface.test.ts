@@ -7,6 +7,9 @@ import type {
   AgentToolDetails,
   AgentToolFailureDetails,
   AgentToolResultDetails,
+  AssembleBudget,
+  AssembleOptions,
+  AssembleResult,
   AuditEvent,
   AuditSink,
   CapsetDiagnostic,
@@ -78,6 +81,9 @@ function describeSurface(input: {
   agenttooldetails?: AgentToolDetails
   agenttoolfailuredetails?: AgentToolFailureDetails
   agenttoolresultdetails?: AgentToolResultDetails
+  assemblebudget?: AssembleBudget
+  assembleoptions?: AssembleOptions
+  assembleresult?: AssembleResult
   auditevent?: AuditEvent
   auditsink?: AuditSink
   capsetdiagnostic?: CapsetDiagnostic
@@ -139,6 +145,7 @@ describe('package export surface', () => {
       'CHART_MAX_POINTS',
       'CONFIRMATION_SECRET_MAX_BYTES',
       'CapsetLoadError',
+      'DEFAULT_ASSEMBLE_BUDGET',
       'DEFAULT_CONFIRMATION_WAIT_MS',
       'DEFAULT_RESULT_LIMITS',
       'EventTranslator',
@@ -179,6 +186,7 @@ describe('package export surface', () => {
       'summarizeOutput',
       'toAgentMessages',
       'toAgentTool',
+      'toModelItems',
       'toSseFrame',
       'validateManifest',
       'verifyConfirmation',
@@ -194,6 +202,9 @@ describe('package export surface', () => {
       'agenttooldetails',
       'agenttoolfailuredetails',
       'agenttoolresultdetails',
+      'assemblebudget',
+      'assembleoptions',
+      'assembleresult',
       'auditevent',
       'auditsink',
       'capsetdiagnostic',
@@ -246,7 +257,7 @@ describe('package export surface', () => {
       'transportresponse',
       'uncoveredbinding',
     ]
-    expect(known).toHaveLength(56)
+    expect(known).toHaveLength(59)
   })
 
   it('keeps endpointKey out of the package root', () => {

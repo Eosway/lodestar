@@ -3,6 +3,7 @@ import type { Api, Model } from '@earendil-works/pi-ai'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { Binding, ToolManifest } from '@eosway/lodestar-capset'
+import type { Item } from '@eosway/lodestar-spec'
 
 import {
   EventTranslator,
@@ -465,6 +466,57 @@ describe('createAgent with thinking level', () => {
     expect(agent.state.thinkingLevel).toBe('low')
   })
 })
+
+describe('createAgent with items', () => {
+  const items: Item[] = [
+    { ...itemFixture(0, 'system', { content: '条目里的提示词' }), run_id: null },
+    { ...itemFixture(1, 'message', { content: '查一号阀房' }), role: 'user' },
+  ]
+
+  beforeEach(() => {
+    recorded.initialStates.length = 0
+  })
+
+  it('writes the projected transcript and the routes table into the initial state', () => {
+    const ctx = buildContext(['alarm:read'])
+    const agent = createAgent({ streamFn: fakeStream, model: fakeModel, systemPrompt: '你是航标', ctx, initialItems: items, routes: 'ROUTES' })
+
+    expect(agent.state.messages.map((message) => message.role)).toEqual(['system', 'user'])
+    expect(agent.state.messages[0]).toStrictEqual({ role: 'system', content: '条目里的提示词\n\nROUTES', timestamp: 0 })
+  })
+
+  it('throws context_overflow instead of handing the model a context it cannot afford', () => {
+    const ctx = buildContext(['alarm:read'])
+    const huge: Item[] = [
+      { ...itemFixture(0, 'system', { content: '条目里的提示词' }), run_id: null },
+      { ...itemFixture(1, 'message', { content: 'x'.repeat(9000) }), role: 'user' },
+    ]
+
+    expect(() => createAgent({ streamFn: fakeStream, model: fakeModel, systemPrompt: '你是航标', ctx, initialItems: huge })).toThrow(
+      new RangeError('context_overflow')
+    )
+  })
+})
+
+/** 一条只填必需列的条目：组装只读 type/role/seq/payload/created_at/approval_status/call_id。 */
+function itemFixture(seq: number, type: Item['type'], payload: Item['payload']): Item {
+  return {
+    id: `it-${seq}`,
+    conversation_id: 'c1',
+    run_id: 'run-1',
+    seq,
+    type,
+    role: null,
+    call_id: null,
+    payload,
+    created_at: 1_700_000_000_000 + seq,
+    completed_at: null,
+    approval_status: null,
+    approval_expires_at: null,
+    approval_decided_at: null,
+    approval_decided_by: null,
+  }
+}
 
 /**
  * 取第一份真正发给模型的上下文：streamFn 记录后立刻抛错，测试不模拟网络。
