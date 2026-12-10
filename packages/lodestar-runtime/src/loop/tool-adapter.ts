@@ -1,6 +1,8 @@
 import type { AgentTool } from '@earendil-works/pi-agent-core'
 import { isWriteKind } from '@eosway/lodestar-spec'
 
+import { confirmationArgsDigest } from '../confirmation.js'
+import { approvalExpiresAt, approvalRequesterFor } from '../exec/approval.js'
 import { runTool, type RuntimeContext } from '../exec/index.js'
 import type { RegisteredTool } from '../registry.js'
 import type { AgentToolDetails, AgentToolFailureDetails } from '../tool-details.js'
@@ -50,17 +52,34 @@ export function toAgentTool(tool: RegisteredTool, ctx: RuntimeContext): AgentToo
     description: tool.manifest.description,
     parameters: tool.manifest.inputSchema,
     execute: async (toolCallId, params) => {
+      // 带上 pi 的调用 id：`ui.navigate` 的载荷要用它把指令挂到工具卡上，
+      // 丢掉它就只能另造一个 id，前端两套键对不齐。
+      const base = { tool: tool.manifest.name, args: params as Record<string, unknown>, toolCallId }
+      const requester = approvalRequesterFor(tool, base, ctx)
+
+      // 到确认处结束本轮：不记 call、不记结果、不调 runTool——这次调用压根没执行，
+      // 写一条 output 会让重放出来的条目序假装它跑过。宿主在 request 里 abort，
+      // 循环才会真的停（pi 没有暂停原语，工具里抛错只会变成一条 isError 结果继续跑）。
+      // 返回的这条结果不会被当成真实工具结果落库，它只是让 pi 的这一步有个返回值。
+      if (requester !== undefined) {
+        await requester.request({
+          toolCallId,
+          tool: tool.manifest.name,
+          riskLevel: tool.manifest.riskLevel,
+          argumentsJson: JSON.stringify(params),
+          argsDigest: confirmationArgsDigest(params),
+          expiresAt: approvalExpiresAt(tool, (ctx.now ?? Date.now)()),
+        })
+        return { content: [{ type: 'text', text: '本轮在等待审批，已结束' }], details: {}, isError: true }
+      }
+
       // 这次调用要在工具**执行之前**交出去：`function_call` 条目必须早于它的 output 落库，
       // 否则重放出来的条目序与模型当时看到的序对不上。序列化只做一次——下面给 runTool 的
       // 仍是同一个 `params`，`argumentsJson` 与它同源，实现方原样存即可。
       ctx.toolCallRecorder?.recordToolCall(toolCallId, tool.manifest.name, JSON.stringify(params))
 
       const result = await runTool(ctx, {
-        tool: tool.manifest.name,
-        args: params as Record<string, unknown>,
-        // 带上 pi 的调用 id：`ui.navigate` 的载荷要用它把指令挂到工具卡上，
-        // 丢掉它就只能另造一个 id，前端两套键对不齐。
-        toolCallId,
+        ...base,
         // 只给写类带键：读请求不需要标识，也不该凭空多一个出站头。
         ...(isWriteKind(tool.manifest.kind) ? { idempotencyKey: nextIdempotencyKey(ctx) } : {}),
       })

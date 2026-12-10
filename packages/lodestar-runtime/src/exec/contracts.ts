@@ -87,6 +87,11 @@ export interface RuntimeContext {
    */
   readonly confirmation?: ConfirmationGate
   /**
+   * 挂起接缝。提供后，「需要确认且还没有令牌」的调用不再阻塞等人，而是把审批交给宿主并结束本轮；
+   * 缺省时走旧的确认闸（阻塞等人），行为与今天逐字节相同。
+   */
+  readonly approvalRequester?: ApprovalRequester
+  /**
    * 前端平面的出口：`ui.navigate` 这类工具不访问后端，它的产出是一条要由界面执行的指令。
    *
    * 由调用方（`agent-runner`）接到事件流上。缺省时 `ui.navigate` 调用以
@@ -151,6 +156,37 @@ export type ConfirmationReply =
  */
 export interface ConfirmationGate {
   request(input: ConfirmationRequest): Promise<ConfirmationReply>
+}
+
+/**
+ * 一次「需要人批」的调用在被挂起时交给宿主的材料。
+ *
+ * 与 `ConfirmationRequest` 的区别是时机：那个是「等人给答复」，这个只是「告诉宿主有人要批，
+ * 我要停了」。宿主要用它落一条 `function_call` 条目（`approval_status='pending'`），
+ * 批准后另起一轮带着令牌重放同一次调用。
+ */
+export interface ApprovalDraft {
+  /** pi 的调用 id；与本轮写入的 `function_call` 条目同一个值。 */
+  readonly toolCallId: string
+  readonly tool: string
+  readonly riskLevel: RiskLevel
+  /** 与 `function_call.payload.arguments` 逐字节相同的那一份。 */
+  readonly argumentsJson: string
+  /** 入参摘要（`confirmationArgsDigest` 的结果），批准时铸令牌要用同一个值。 */
+  readonly argsDigest: string
+  /** 绝对时刻（epoch ms）。 */
+  readonly expiresAt: number
+}
+
+/**
+ * 挂起接缝：到确认处结束本轮，把审批交给宿主。
+ *
+ * pi 的循环没有暂停原语——工具里抛错只会变成一条 `isError` 结果继续跑，只有 abort signal
+ * 能让循环停。所以实现方的义务是：把 draft 落成待审批条目，然后 abort 本轮自己的 controller。
+ * `request` resolve 意味着 abort 已经交出，runtime 才返回。
+ */
+export interface ApprovalRequester {
+  request(draft: ApprovalDraft): Promise<void>
 }
 
 /**

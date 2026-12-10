@@ -1,4 +1,6 @@
 export type {
+  ApprovalDraft,
+  ApprovalRequester,
   ConfirmationReply,
   ConfirmationGate,
   ConfirmationRequest,
