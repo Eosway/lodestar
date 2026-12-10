@@ -74,6 +74,26 @@ describe('run start payload', () => {
   })
 })
 
+describe('item appended payload', () => {
+  it('a message says who said it', () => {
+    const payload: spec.ItemAppendedPayload = { conversationId: 'c-1', id: 'msg_1', seq: 7, type: 'message', role: 'assistant' }
+    expect(payload.role).toBe('assistant')
+  })
+
+  it('a non-message item carries no role key at all', () => {
+    const payload: spec.ItemAppendedPayload = { conversationId: 'c-1', id: 'fc_1', seq: 8, type: 'function_call' }
+    // 不是 `role: null`，是根本没有这个键：服务端只在 message 条目上写它。
+    expect(Object.hasOwn(payload, 'role')).toBe(false)
+    expect(JSON.stringify(payload)).not.toContain('role')
+  })
+
+  it('role is one of exactly two words', () => {
+    // @ts-expect-error `system` 不是 role：会话里只有 user/assistant 两种说话人
+    const wrong: spec.ItemAppendedPayload = { conversationId: 'c-1', id: 'msg_2', seq: 9, type: 'message', role: 'system' }
+    expect(wrong.role).toBe('system')
+  })
+})
+
 describe('confirmation decision vocabulary', () => {
   it('the writable vocabulary is exactly the three values the server writes, in semantic order', () => {
     expect(spec.CONFIRMATION_DECISIONS).toHaveLength(3)

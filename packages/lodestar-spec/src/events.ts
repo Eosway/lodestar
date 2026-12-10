@@ -229,6 +229,11 @@ export interface ItemAppendedPayload {
   id: string
   seq: number
   type: ItemType
+  /**
+   * 谁说的话。**只在 `type === 'message'` 时出现**：其余类型的 `role` 列恒 `null`，
+   * 写进去等于凭空多一个字段（`06` §2.2 的 role 只对 message 有意义）。
+   */
+  readonly role?: 'user' | 'assistant'
 }
 
 export interface SsePayloadMap {
