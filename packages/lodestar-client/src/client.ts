@@ -7,6 +7,8 @@ import type {
   ConfirmRunInput,
   ConfirmRunResponse,
   ConversationDetail,
+  ConversationItemsQuery,
+  ConversationItemsResponse,
   ConversationListFilter,
   ConversationListResponse,
   ConversationMessagesQuery,
@@ -15,6 +17,8 @@ import type {
   CreateConversationResponse,
   CreateRunOptions,
   CreateRunResponse,
+  DecideApprovalOptions,
+  DecideApprovalResponse,
   EventPage,
   EventQuery,
   IdempotencyLookup,
@@ -266,6 +270,52 @@ export class LodestarClient {
       requestOptions
     )
     return requireItems<ConversationMessagesResponse>(body, '会话消息')
+  }
+
+  /**
+   * 分页读会话条目（`seq` 升序，会话内**从 0 起**——首条 `system` 就是 `seq=0`）。
+   *
+   * `afterSeq` 的规则与 `listConversationMessages` **相反**：`0` 是有效游标，必须如实发出；
+   * 服务端缺省是「第一条之前」，不发就是从头读。负值不是游标，是调用方算错了：不发它，
+   * 也不替调用方改成 0——改成 0 会把「传错了」伪装成「读到了第一页」。
+   *
+   * 翻页用响应里的 `nextAfter`（不是最后一条可见条目的 `seq`）：`null` 即到头。
+   */
+  async listConversationItems(
+    conversationId: string,
+    query: ConversationItemsQuery = {},
+    requestOptions: RequestOptions = {}
+  ): Promise<ConversationItemsResponse> {
+    const search = new URLSearchParams()
+    if (query.afterSeq !== undefined && query.afterSeq >= 0) search.set('afterSeq', String(query.afterSeq))
+    if (query.limit !== undefined) search.set('limit', String(query.limit))
+    const suffix = search.toString()
+    const body = await this.#request<unknown>(
+      `/conversations/${encodeURIComponent(conversationId)}/items${suffix.length > 0 ? `?${suffix}` : ''}`,
+      {},
+      requestOptions
+    )
+    return requireItems<ConversationItemsResponse>(body, '会话条目')
+  }
+
+  /**
+   * 对一条等着的工具调用做出裁决（放行 / 拒绝）。
+   *
+   * body 恒为 `{ decision }` 一个键：裁决只表达取舍，理由不随这里上行（与确认卡同一口径）。
+   * 404 `approval_not_found`（条目不存在、或不属于这个会话）与 409 `approval_already_decided`
+   * （已有人决过、或已到期）都抛 code 可判别的 `LodestarError`，由调用方静默收敛。
+   */
+  async decideApproval(
+    conversationId: string,
+    itemId: string,
+    input: DecideApprovalOptions,
+    requestOptions: RequestOptions = {}
+  ): Promise<DecideApprovalResponse> {
+    return this.#request<DecideApprovalResponse>(
+      `/conversations/${encodeURIComponent(conversationId)}/items/${encodeURIComponent(itemId)}/approval`,
+      { method: 'POST', body: JSON.stringify({ decision: input.decision }) },
+      requestOptions
+    )
   }
 
   async listRuns(filter: RunListFilter = {}, options: RequestOptions = {}): Promise<RunListResponse> {

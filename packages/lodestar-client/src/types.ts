@@ -2,6 +2,8 @@ import type {
   ConfirmationRecordKind as SpecConfirmationRecordKind,
   ConfirmationRequiredPayload,
   ErrorCode,
+  Item,
+  ItemPayload,
   RouteHint,
   SseEnvelope,
   TaskStatus,
@@ -14,6 +16,33 @@ import type {
  * 两份定义迟早会漂移，而漂移的表现是「面板拿到的字段永远不出现」，没有任何测试会红。
  */
 export type { CapabilitiesView, CapabilityToolView, CapsetDiagnosticView, WithheldCapabilityView } from '@eosway/lodestar-spec'
+
+/**
+ * 会话条目的形状，原样转出 spec（`packages/lodestar-spec/src/items.ts`）。
+ *
+ * 不在这里给第二份定义：条目是**存储行**的形状，过线时由 spec 的 `parseItem` 逐字段校验，
+ * client 再写一份 interface 只会让两份定义各自漂移，而漂移的表现是「某个字段永远读不到」。
+ * 注意 `ItemPayload` 是扁平联合、不是判别联合——`item.type` 收窄不了 `payload`（spec 有明写）。
+ */
+export type { ApprovalStatus, Item, ItemPayload, ItemType } from '@eosway/lodestar-spec'
+
+/**
+ * 几种载荷的窄类型，全部由 spec 的 `ItemPayload` 用 `Extract`/`Pick` **推**出来，不重写任何字段。
+ *
+ * 用途是读侧映射：拿到 `item.payload`（扁平联合）后，按 `item.type` 自己分支，再把载荷断言成
+ * 对应别名即可拿到该类型的字段。别名只是把 `Extract` 的条件写在一处，字段真源仍在 spec。
+ *
+ * - `FunctionCallPayload`：条件 `{ arguments: string }`。只有 function_call 成员有必需的
+ *   `arguments`，其余成员缺这个键 → 不会被选中。
+ * - `FunctionCallOutputPayload`：条件 `{ output: string }`。同理只命中 function_call_output。
+ * - `MessagePayload`：条件 `{ content: string }` 会同时命中 system / summary（它们的 `content`
+ *   也是 string，多出来的键不阻碍可赋值性），所以再 `Pick<'content'>` 收成一个 `{ content: string }`。
+ */
+export type FunctionCallPayload = Extract<ItemPayload, { arguments: string }>
+
+export type FunctionCallOutputPayload = Extract<ItemPayload, { output: string }>
+
+export type MessagePayload = Pick<Extract<ItemPayload, { content: string }>, 'content'>
 
 export interface RunSummary {
   readonly id: string
@@ -207,9 +236,54 @@ export interface ConversationSummary {
   readonly archivedAt?: string
 }
 
-/** `GET /conversations/:id` 的响应：摘要包在 `conversation` 里，与 `RunDetail` 同形。 */
+/**
+ * `GET /conversations/:id` 的响应：摘要包在 `conversation` 里，与 `RunDetail` 同形。
+ *
+ * `pendingApprovalCount` 是**这个会话**里还在等人的审批数（不是某一轮的）：有新卡进来、
+ * 有人决掉、或到期自动关掉，这个数都会变。它只用来点亮角标/入口，**不是**读条目的前提——
+ * 具体是哪几条要读 `/items` 自己看。
+ */
 export interface ConversationDetail {
-  readonly conversation: ConversationSummary
+  readonly conversation: ConversationSummary & { readonly pendingApprovalCount: number }
+}
+
+/**
+ * `GET /conversations/:id/items` 的续读参数。
+ *
+ * 与 `ConversationMessagesQuery` 的规则**相反**：条目 `seq` 从 0 起（首条 `system` 就是 `seq=0`），
+ * 所以 `afterSeq: 0` 是有效游标、要如实发出；服务端缺省值是「第一条之前」。
+ */
+export interface ConversationItemsQuery {
+  readonly afterSeq?: number
+  readonly limit?: number
+}
+
+/**
+ * `GET /conversations/:id/items` 的响应。
+ *
+ * `nextAfter` 是**本次最后一条**的 `seq`（不是最后一条可见的），`null` 表示这一页已到末尾。
+ * 继续翻页就把 `nextAfter` 原样当下一页的 `afterSeq`：不要自己拿最后一条可见条目的 `seq` 顶替，
+ * 有不可见条目时会漏读，还可能反复读到同一页。
+ */
+export interface ConversationItemsResponse {
+  readonly items: readonly Item[]
+  readonly nextAfter: number | null
+}
+
+/**
+ * `POST /conversations/:id/items/:itemId/approval` 的入参。
+ *
+ * 只有裁决：审批不像确认卡那样接受附带说明，理由不随这次请求上行。
+ */
+export interface DecideApprovalOptions {
+  readonly decision: 'approve' | 'reject'
+}
+
+/**
+ * 审批裁决的 202 响应。`runId` 是继续跑的那一轮——裁决会让它在同一会话里重新启动。
+ */
+export interface DecideApprovalResponse {
+  readonly runId: string
 }
 
 /**

@@ -4,6 +4,8 @@ import { describe, expect, it, vi } from 'vitest'
 import { LodestarError, WIRE_ERROR_CODES, createLodestarClient, type ConfirmRunInput, type WireErrorCode } from '../src/index.js'
 import type {
   ConversationDetail,
+  ConversationItemsQuery,
+  ConversationItemsResponse,
   ConversationListFilter,
   ConversationListResponse,
   ConversationMessage,
@@ -12,6 +14,13 @@ import type {
   ConversationSummary,
   CreateConversationOptions,
   CreateConversationResponse,
+  DecideApprovalOptions,
+  DecideApprovalResponse,
+  FunctionCallOutputPayload,
+  FunctionCallPayload,
+  Item,
+  ItemType,
+  MessagePayload,
 } from '../src/contract.js'
 
 function json(body: unknown, status = 200): Response {
@@ -660,6 +669,167 @@ describe('conversation endpoints', () => {
     }
   })
 })
+
+function anItem(overrides: Partial<Item> = {}): Item {
+  return {
+    id: 'fc_9',
+    conversation_id: 'c/1',
+    run_id: 'run-7',
+    seq: 0,
+    type: 'function_call',
+    role: null,
+    call_id: 'call_9',
+    payload: { name: 'device.add', arguments: '{"id":"d1"}' },
+    created_at: 1_760_000_000_000,
+    completed_at: null,
+    approval_status: 'pending',
+    approval_expires_at: 1_760_000_060_000,
+    approval_decided_at: null,
+    approval_decided_by: null,
+    ...overrides,
+  }
+}
+
+describe('conversation items and approvals', () => {
+  it('sends afterSeq=0 (the first system item is seq 0) and leaves a negative cursor off the wire', async () => {
+    const calls: string[] = []
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      calls.push(`GET ${String(input).replace('https://example.test', '')}`)
+      return json({ items: [], nextAfter: null })
+    })
+    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock as unknown as typeof fetch })
+
+    await client.listConversationItems('c/1', { afterSeq: 0, limit: 10 })
+    await client.listConversationItems('c/1', { afterSeq: -3 })
+    await client.listConversationItems('c/1')
+
+    // 头一条是 `system`、`seq` 就是 0：`afterSeq: 0` 若被当成「缺省」吞掉，服务端会从 -
+    // 第一条之前重读，前端每次翻页都把同一段 system 再取一遍。
+    expect(calls).toEqual(['GET /conversations/c%2F1/items?afterSeq=0&limit=10', 'GET /conversations/c%2F1/items', 'GET /conversations/c%2F1/items'])
+  })
+
+  it('decides an approval with exactly {"decision":"approve"}, and the same single key for reject', async () => {
+    const calls: { url: string; method: string; body: unknown }[] = []
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      calls.push({ url: String(input).replace('https://example.test', ''), method: init?.method ?? 'GET', body: init?.body })
+      return json({ runId: 'run-7' }, 202)
+    })
+    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock as unknown as typeof fetch })
+
+    await expect(client.decideApproval('c/1', 'fc_9', { decision: 'approve' })).resolves.toEqual({ runId: 'run-7' })
+    await client.decideApproval('c/1', 'fc_9', { decision: 'reject' })
+
+    expect(calls.map((call) => `${call.method} ${call.url}`)).toEqual([
+      'POST /conversations/c%2F1/items/fc_9/approval',
+      'POST /conversations/c%2F1/items/fc_9/approval',
+    ])
+    // 逐字节：`{"decision":"approve","comment":""}` 这类「顺手带一个空理由」的写法会被服务端拒，
+    // 也会把「裁决」变成「裁决 + 理由」，与确认卡的单键口径分叉。
+    expect(calls[0].body).toBe('{"decision":"approve"}')
+    expect(calls[1].body).toBe('{"decision":"reject"}')
+  })
+
+  it('a vanished approval is approval_not_found and an already decided one is approval_already_decided', async () => {
+    const cases = [
+      { status: 404, body: { error: 'approval_not_found' }, code: 'approval_not_found' },
+      { status: 409, body: { error: 'approval_already_decided' }, code: 'approval_already_decided' },
+    ] as const
+
+    for (const item of cases) {
+      const client = createLodestarClient({
+        baseUrl: 'https://example.test',
+        fetch: vi.fn(async () => json(item.body, item.status)) as unknown as typeof fetch,
+      })
+      // 包成 HTTP_ERROR 的话，UI 只能显示「请求失败」，无法区分「别人已决过」（静默收敛）
+      // 与「这张卡早就没了」（把用户领回去刷新）。
+      await expect(client.decideApproval('c1', 'fc_9', { decision: 'approve' })).rejects.toMatchObject({
+        code: item.code,
+        status: item.status,
+      })
+    }
+  })
+
+  it('keeps nextAfter exactly as sent, null included', async () => {
+    const pages = [json({ items: [anItem({ seq: 0 }), anItem({ id: 'msg_2', seq: 1 })], nextAfter: 1 }), json({ items: [anItem({ seq: 3 })], nextAfter: null })]
+    let page = 0
+    const client = createLodestarClient({
+      baseUrl: 'https://example.test',
+      fetch: vi.fn(async () => pages[page++].clone()) as unknown as typeof fetch,
+    })
+
+    const first = await client.listConversationItems('c1')
+    expect(first.nextAfter).toBe(1)
+    expect(first.items.map((item) => item.seq)).toEqual([0, 1])
+
+    // `null` 是「到头了」的答案，不是缺省值：被补成 0 或 undefined，翻页会重新从头读。
+    const second = await client.listConversationItems('c1', { afterSeq: 1 })
+    expect(second.nextAfter).toBeNull()
+    expect(second).toEqual({ items: [anItem({ seq: 3 })], nextAfter: null })
+  })
+
+  it('an item page without items is an HTTP_ERROR instead of an empty list', async () => {
+    const client = createLodestarClient({
+      baseUrl: 'https://example.test',
+      fetch: vi.fn(async () => json({ nextAfter: null })) as unknown as typeof fetch,
+    })
+
+    await expect(client.listConversationItems('c1')).rejects.toMatchObject({ code: 'HTTP_ERROR' })
+  })
+})
+
+/**
+ * 判据 6 的**诚实版**：`Item` 原样转出 spec 的行形状，`payload` 是扁平联合。
+ *
+ * spec `packages/lodestar-spec/src/items.ts:61-63` 明写「payload 单独一个字段时无法靠 type 收窄」：
+ * `item.type === 'function_call'` **不会**让 `item.payload` 变成 `{ name, arguments }`，
+ * 直接读 `payload.arguments` 是类型错误。下面的 `@ts-expect-error` 钉住的就是这个陷阱——
+ * 谁以为能靠 `type` 收窄，`pnpm typecheck` 会在这一行先红。
+ * 读侧的正确姿势：按 `item.type` 分支后，把载荷断言成派生别名（`FunctionCallPayload` 等）。
+ */
+function pinsItemShape(item: Item): string | undefined {
+  const types: readonly ItemType[] = ['message', 'function_call', 'function_call_output', 'system', 'summary', 'reasoning']
+  expect(types).toHaveLength(6)
+
+  if (item.type === 'function_call') {
+    // @ts-expect-error payload 是扁平联合，`item.type` 收窄不了 payload（见上方注释）
+    return item.payload.arguments
+  }
+  return undefined
+}
+
+it('the item shape narrows only through a cast, never through item.type alone', () => {
+  const call: FunctionCallPayload = { name: 'device.add', arguments: '{}' }
+  const output: FunctionCallOutputPayload = { output: 'ok', is_error: false }
+  const message: MessagePayload = { content: '你好' }
+
+  // 三个派生别名必须能被 spec 的载荷成员赋值（别名是从 `ItemPayload` 推的，不是另写的）。
+  const payloads: Item['payload'][] = [call, output, message]
+  expect(payloads).toHaveLength(3)
+  // 运行期载荷里确实有 arguments，拿得到；收不到的只是**类型**上的窄化。
+  expect(pinsItemShape(anItem())).toBe('{"id":"d1"}')
+})
+
+/** 条目面新增的名字必须都在 `contract.ts` 的名单里——漏一个，S10 的 vue 映射就拿不到。 */
+type ContractItemTypes = readonly [
+  Item,
+  ItemType,
+  Item['payload'],
+  Item['approval_status'],
+  FunctionCallPayload,
+  FunctionCallOutputPayload,
+  MessagePayload,
+  ConversationItemsQuery,
+  ConversationItemsResponse,
+  DecideApprovalOptions,
+  DecideApprovalResponse,
+]
+
+it('the contract entry re-exports the item and approval types', () => {
+  const surface: ContractItemTypes | undefined = undefined
+  expect(surface).toBeUndefined()
+})
+
+/** 上层封装包只依赖 `contract.ts`：九个会话类型必须都在那份名单里（漏一个 vue 就用不上）。 */
 
 /** 上层封装包只依赖 `contract.ts`：九个会话类型必须都在那份名单里（漏一个 vue 就用不上）。 */
 type ContractConversationTypes = readonly [
