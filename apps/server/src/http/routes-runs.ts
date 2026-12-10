@@ -7,6 +7,7 @@ import { ownsRun, requireIdentity, requireOwnedRun } from './guard.js'
 import type { HttpOptions } from './contracts.js'
 import { MAX_CONVERSATION_ID, readConversationId, readIdempotencyKey, readRoutes } from './parse.js'
 import type { RunStore } from '../store/index.js'
+import { conversationOverflows } from '../run/items-source.js'
 
 const maxInputLength = 2000
 
@@ -57,6 +58,16 @@ export function registerRunRoutes(app: FastifyInstance, options: HttpOptions): v
         return reply.code(404).send({ error: 'conversation_not_found' })
       }
 
+      // 装不下就别开工：组装是纯投影，现在算出来的结论与 runner 里那次组装用的是同一个函数、
+      // 同一批条目，所以这里回 413 不会与随后的 run 结局打架。载重超过模型窗口时**不发上游**——
+      // 让调用方先压缩历史，而不是让这一轮跑到一半失败。
+      if (await conversationOverflows(options.hub.store, conversationId)) {
+        return reply.code(413).send({
+          error: 'CONTEXT_OVERFLOW',
+          message: '这一轮的上下文超过模型窗口：先压缩或缩减历史，再重新提交',
+        })
+      }
+
       const busy = await conversationBusy(options.hub.store, conversationId)
       if (busy !== undefined) return reply.code(409).send(busy)
     }
@@ -100,7 +111,8 @@ export function registerRunRoutes(app: FastifyInstance, options: HttpOptions): v
       }
     }
 
-    return reply.code(202).send({ runId })
+    // 有会话才加这个键：它是「这一轮挂在哪个会话下」，不是 run 的别名——独立提交没有它。
+    return reply.code(202).send({ runId, ...(conversationId === undefined ? {} : { conversationId }) })
   })
 
   app.post('/runs/:runId/cancel', async (request, reply) => {

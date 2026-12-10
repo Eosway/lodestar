@@ -1,11 +1,21 @@
 import type { StreamFn, ThinkingLevel } from '@earendil-works/pi-agent-core'
 import type { Api, Model } from '@earendil-works/pi-ai'
-import type { AuditSink, ConfirmationGate, RuntimeContext, RuntimeTask, ToolRegistry, ToolResultRecorder, Transport } from '@eosway/lodestar-runtime'
+import type {
+  AuditSink,
+  ConfirmationGate,
+  RuntimeContext,
+  RuntimeTask,
+  ToolCallRecorder,
+  ToolRegistry,
+  ToolResultRecorder,
+  Transport,
+} from '@eosway/lodestar-runtime'
 import type { SseEnvelope, RouteHint, TaskStatus } from '@eosway/lodestar-spec'
 import { EventTranslator, createAgent } from '@eosway/lodestar-runtime'
 
 import type { RequestIdentity } from './identity.js'
 import type { LoadedHistory } from './run/history-source.js'
+import type { ConversationItems } from './run/items-source.js'
 import { withRouteSection } from './prompt.js'
 import { createConfirmationGate, type ConfirmationSessions } from './run/confirm-gate.js'
 import type { RunHubLogger, RunTask } from './run/index.js'
@@ -41,6 +51,13 @@ export interface AgentRunnerOptions {
    * 回调由 runtime 在工具 settle 之后调用，异常由这边的实现自己吞——它不该影响这次调用。
    */
   readonly toolResultRecorder?: (runId: string) => ToolResultRecorder
+  /**
+   * 工具调用本身的落库出口（`function_call` 条目）：同样按 runId 造。
+   *
+   * 由 runtime 在工具**执行之前**同步调用，所以实现必须是「同步入队、异步写」——
+   * 在这里 await 库会拖慢每一次工具调用，抛错则会把它整个中断。
+   */
+  readonly toolCallRecorder?: (runId: string) => ToolCallRecorder
   /** 读取 run 的实时状态；缺省时沿用静态 status。 */
   readonly readStatus?: (runId: string) => TaskStatus | undefined
   /** 会话内确认的记账方；缺省时 gate 不接，缺令牌的写调用照旧立刻报 `CONFIRMATION_REQUIRED`。 */
@@ -57,6 +74,16 @@ export interface AgentRunnerOptions {
   readonly history?: {
     readonly maxBytes: number
     readonly load: (conversationId: string) => Promise<LoadedHistory>
+  }
+  /**
+   * 会话条目注入的接线：同样**只有开关打开时才给**。
+   *
+   * 与 `history` 的分工：条目是落库事实，历史是它的上一代投影。两者都给时 `createAgent`
+   * 以条目为准（`create-agent.ts` 的优先级注释），所以装配只要给其中一个就够——今天给的是
+   * 这个，`history` 那条要到收缩步才删。
+   */
+  readonly items?: {
+    readonly load: (conversationId: string) => Promise<ConversationItems>
   }
   /**
    * 思考档位；不给就沿用 pi 的缺省（`off`），`initialState` 里不会出现这个键。
@@ -88,6 +115,30 @@ async function loadHistoryOf(
   } catch (error) {
     // 与 `#recordConversation` 同一条原则：派生数据出错只留痕，不改这一轮的任何结果。
     logger?.warn({ err: error, runId, conversationId, failure: 'historyLoad' }, '读取会话历史失败：本轮按没有历史继续')
+    return undefined
+  }
+}
+
+/**
+ * 读这一轮的会话条目；`undefined` 表示「没有可注入的条目」。
+ *
+ * 与 `loadHistoryOf` 同一套降级：没接线、没有会话、读失败、一条都没有——都不传 `initialItems`。
+ * 差别只在「读失败」的后果：条目是权威的会话内容，读不到时这一轮按**没有上下文**跑（而不是
+ * 拿一份可能过期的历史顶上），并把失败留在日志里。
+ */
+async function loadItemsOf(
+  wiring: AgentRunnerOptions['items'],
+  conversationId: string | undefined,
+  runId: string,
+  logger: RunHubLogger | undefined
+): Promise<ConversationItems | undefined> {
+  if (wiring === undefined || conversationId === undefined) return undefined
+
+  try {
+    const loaded = await wiring.load(conversationId)
+    return loaded.items.length === 0 ? undefined : loaded
+  } catch (error) {
+    logger?.warn({ err: error, runId, conversationId, failure: 'itemsLoad' }, '读取会话条目失败：本轮按没有上下文继续')
     return undefined
   }
 }
@@ -125,6 +176,7 @@ export function createAgentRunner(options: AgentRunnerOptions): (runId: string, 
       audit: options.audit,
       // 不传就不加键：ctx 保持现有形状（`toolResultRecorder` 在 runtime 侧是可选的）。
       ...(options.toolResultRecorder === undefined ? {} : { toolResultRecorder: options.toolResultRecorder(runId) }),
+      ...(options.toolCallRecorder === undefined ? {} : { toolCallRecorder: options.toolCallRecorder(runId) }),
       actor: identity.actor,
       task: { id: runId, status: options.task.status, granularity: options.task.granularity },
       signal,
@@ -146,12 +198,19 @@ export function createAgentRunner(options: AgentRunnerOptions): (runId: string, 
     // 历史在 `createAgent` 之前读：它既进 `initialState.messages`，也进 `run.start` 的载荷，
     // 两处必须是同一份数字。读失败或一轮都没有时是 `undefined`——那时一个键都不写。
     const history = await loadHistoryOf(options.history, runOptions?.conversationId, runId, options.logger)
+    // 条目优先于历史（`createAgent` 的优先级注释）：装配只给其中一个，切换点在 `compose.ts`。
+    const items = await loadItemsOf(options.items, runOptions?.conversationId, runId, options.logger)
+
+    // 装不下就不建 agent：`createAgent` 会抛 `RangeError('context_overflow')`，但那时上游请求
+    // 的组装已经开始了。在这里停住，能保证「溢出这一轮一个字节都不发出去」。
+    if (items?.overflow === true) throw new RangeError('context_overflow')
 
     const agent = createAgent({
       streamFn: options.streamFn,
       model: options.model,
       systemPrompt,
       ctx,
+      ...(items === undefined ? {} : { initialItems: items.items }),
       ...(history === undefined ? {} : { history: { turns: history.turns, maxBytes: history.maxBytes } }),
       ...(options.thinkingLevel === undefined ? {} : { thinkingLevel: options.thinkingLevel }),
     })

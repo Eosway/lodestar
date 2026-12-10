@@ -389,7 +389,9 @@ describe('the switch, read through the real assembly', () => {
     const composed = await compose({ settings: readSettings(offEnv).settings, capset, store, logger: quietLogger as never })
     composed.reconcileLoop.stop()
 
-    // 开关在装配层就要关住：runner 拿到 `history` 才会去读库，不给这个键＝连库都不读。
+    // 开关在装配层就要关住：runner 拿到注入口才会去读库，两个键都不给＝连库都不读。
+    // （S5b 起注入走条目，`items` 是新的那个键；`history` 那条要到收缩步才删。）
+    expect(Object.hasOwn(composed.runnerOptions, 'items')).toBe(false)
     expect(Object.hasOwn(composed.runnerOptions, 'history')).toBe(false)
 
     const events: SseEnvelope[] = []
@@ -398,18 +400,25 @@ describe('the switch, read through the real assembly', () => {
     expect(Object.hasOwn(captured.initialStates.at(-1) ?? {}, 'messages')).toBe(false)
   })
 
-  it('with the switch on the wiring takes its budget from config, not from a constant', async () => {
+  it('with the switch on the wiring reads the conversation’s items and hands them to the agent', async () => {
     const store = new MemoryRunStore()
     await store.createConversation(conversation('conv-1'))
-    await seedTurn(store, 'conv-1', { runId: 'r1', question: '第一问', answer: '第一答' })
+    await store.appendItemDraft({ conversationId: 'conv-1', runId: null, type: 'message', role: 'user', payload: { content: '第一问' } })
 
-    const settings = readSettings({ ...baseEnv, LODESTAR_HISTORY_INJECTION: 'on', LODESTAR_HISTORY_MAX_BYTES: '64', LODESTAR_HISTORY_MAX_TURNS: '1' }).settings
+    const settings = readSettings({ ...baseEnv, LODESTAR_HISTORY_INJECTION: 'on' }).settings
     const composed = await compose({ settings, capset, store, logger: quietLogger as never })
     composed.reconcileLoop.stop()
 
-    const history = composed.runnerOptions.history
-    expect(history?.maxBytes).toBe(64)
-    expect((await history?.load('conv-1'))?.turns.map((turn) => turn.userText)).toEqual(['第一问'])
+    const wiring = composed.runnerOptions.items
+    expect(wiring).toBeDefined()
+    const loaded = await wiring?.load('conv-1')
+    expect(loaded?.items.map((item) => item.type)).toEqual(['message'])
+    expect(loaded?.overflow).toBe(false)
+
+    // 再跑一轮：这条 user 条目必须出现在交给模型的消息里（注入口只有这一个）。
+    await composed.run('run-2', identity, { conversationId: 'conv-1' })('第二问', () => {}, new AbortController().signal)
+    const messages = (captured.initialStates.at(-1)?.messages ?? []) as { role: string; content: unknown }[]
+    expect(messages.some((message) => JSON.stringify(message.content).includes('第一问'))).toBe(true)
   })
 })
 

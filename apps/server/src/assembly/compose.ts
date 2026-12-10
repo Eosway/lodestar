@@ -16,7 +16,7 @@ export type LoadedCapset = Awaited<ReturnType<typeof loadCapsetFromDisk>>
 
 import { createAgentRunner, type AgentRunOptions, type AgentRunnerOptions } from '../agent-runner.js'
 import { renderSummary } from '../run/confirm-gate.js'
-import { loadHistory } from '../run/history-source.js'
+import { loadConversationItems } from '../run/items-source.js'
 import type { CapabilitiesView } from '../capabilities.js'
 import type { WriteToolsMode } from '../env/index.js'
 import { createHttpServer } from '../http/index.js'
@@ -28,7 +28,7 @@ import { startReconcileLoop, type ReconcileLoop, type ReconcileScheduler } from 
 import { RunHub, type ConfirmationWiring, type RunTask } from '../run/index.js'
 import { scopeLog } from '../scope-policy.js'
 import type { RunStore } from '../store/index.js'
-import { createToolResultRecorder } from '../store/index.js'
+import { createItemsRecorder, createToolResultRecorder } from '../store/index.js'
 import { RunStoreAuditSink } from '../store-audit.js'
 import { wireWriteTools, type WithheldTool } from '../write-tools.js'
 import type { ServerSettings } from './settings.js'
@@ -183,10 +183,27 @@ export async function compose(input: ComposeInput): Promise<Composed> {
   // 模型可见正文的回传通道：按 runId 造 recorder，runtime 在工具 settle 之后回调它，
   // 存储按 (runId, providerCallId) 回填 `tool_invocations.model_visible_*`。
   // 正文**不进**事件流、也不从审计事件取（审计写在 clamp 之前，看不到模型实际收到的那份）。
-  const toolResultRecorder = (runId: string): ToolResultRecorder => createToolResultRecorder(store, runId)
+  // 条目流那一侧：`function_call` 与 `function_call_output` 由同一个串行队列写，
+  // 一次调用两条记录因此不会换序。
+  const items = createItemsRecorder({ store, logger })
+  const toolResultRecorder = (runId: string): ToolResultRecorder => {
+    // 两条出口共用一次回调：`tool_invocations` 的正文列与 `items` 的 output 条目要写同一份
+    // 模型可见文本，各自再取一次就会分叉。
+    const invocations = createToolResultRecorder(store, runId)
+    const outputs = items.toolResult(runId)
+    return {
+      recordModelVisibleText(toolCallId, text, bytes, truncated, projection): void {
+        invocations.recordModelVisibleText(toolCallId, text, bytes, truncated, projection)
+        outputs.recordModelVisibleText(toolCallId, text, bytes, truncated)
+      },
+    }
+  }
   // 审计行要带上 provider 的调用 id 才能回放成 `function_call` 对；它只在事件流里，
   // 所以把「按步号查 toolCallId」接到 Hub 上（Hub 先于这里建好）。
-  const audit = new RunStoreAuditSink(store, { toolCallIdOf: (runId, stepIndex) => hub.toolCallIdAt(runId, stepIndex) })
+  // 第三个参数把这次调用的成败交给条目流：`is_error` 与 `tool.end.ok` 必须是同一个事实。
+  const audit = new RunStoreAuditSink(store, { toolCallIdOf: (runId, stepIndex) => hub.toolCallIdAt(runId, stepIndex) }, (runId, toolCallId, ok) =>
+    items.noteOutcome(runId, toolCallId, ok)
+  )
 
   const runnerOptions: AgentRunnerOptions = {
     // 扣下写工具之后的注册表：runner 用它生成 system prompt 与工具清单，写类工具的
@@ -208,17 +225,10 @@ export async function compose(input: ComposeInput): Promise<Composed> {
     // 历史注入：开关关着时**这个键不出现**——runner 因此连库都不读一次。
     // 「关」不只是「不注入」，而是连这条代码路径都不进（与加这个功能之前同一份装配）；
     // 缺省是「开」（多轮是面板的常态），要单轮语义得显式写 `LODESTAR_HISTORY_INJECTION=off`。
-    ...(settings.historyInjection === 'on'
-      ? {
-          history: {
-            maxBytes: settings.historyMaxBytes,
-            load: (conversationId: string) =>
-              loadHistory(store, conversationId, { maxTurns: settings.historyMaxTurns, maxMessages: settings.historyMaxMessages }),
-          },
-        }
-      : {}),
-    // 模型可见正文：装配恒注入（没有开关）——不注入只是测试里的装配形态，不是部署选项。
+    ...(settings.historyInjection === 'on' ? { items: { load: (conversationId: string) => loadConversationItems(store, conversationId) } } : {}),
+    // 模型可见正文与工具调用的条目：装配恒注入（没有开关）——不注入只是测试里的装配形态，不是部署选项。
     toolResultRecorder,
+    toolCallRecorder: (runId: string) => items.toolCall(runId),
     // 思考档位：只有部署方显式要了「思考」才出现这个键，否则 `initialState` 里连它的影子都没有
     // （等价于 pi 的缺省 `off`，但装配可以逐字节复述「没有这个开关」）。
     ...(settings.model.thinking === undefined ? {} : { thinkingLevel: settings.model.thinking }),

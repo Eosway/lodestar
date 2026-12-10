@@ -1,5 +1,6 @@
 export * from './types.js'
 export * from './errors.js'
 export * from './memory.js'
+export * from './items-recorder.js'
 export * from './tool-result-recorder.js'
 export * from './sqlite/index.js'
