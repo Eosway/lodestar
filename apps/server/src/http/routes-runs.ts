@@ -62,8 +62,10 @@ export function registerRunRoutes(app: FastifyInstance, options: HttpOptions): v
       // 同一批条目，所以这里回 413 不会与随后的 run 结局打架。载重超过模型窗口时**不发上游**——
       // 让调用方先压缩历史，而不是让这一轮跑到一半失败。
       if (await conversationOverflows(options.hub.store, conversationId)) {
+        // wire 面的 `error` 一律小写 snake：spec 的 `ERROR_CODES.CONTEXT_OVERFLOW` 是**领域码**，
+        // 只用于工具结果与审计。两套词表不混用——否则客户端按一张表判错误会漏掉这一个。
         return reply.code(413).send({
-          error: 'CONTEXT_OVERFLOW',
+          error: 'context_overflow',
           message: '这一轮的上下文超过模型窗口：先压缩或缩减历史，再重新提交',
         })
       }

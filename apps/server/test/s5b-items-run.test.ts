@@ -20,7 +20,7 @@ import { RunStoreAuditSink } from '../src/store-audit.js'
  * 这个文件钉四件事：
  *   1. 一次成功 + 一次失败的调用写成两对条目，`call_id` 逐对相等、`is_error` 与工具成败一致；
  *   2. 第二轮组装出来的消息里能读到第一轮的工具调用与它的输出（独立 oracle 是 `run_events`）；
- *   3. 装不下时 413 `CONTEXT_OVERFLOW`，且**一个上游请求都没发**；
+ *   3. 装不下时 413 `context_overflow`（wire 小写），且**一个上游请求都没发**；
  *   4. 没有会话的 run 一条条目都不写。
  */
 const captured = vi.hoisted(() => ({ initialStates: [] as Record<string, unknown>[] }))
@@ -270,7 +270,7 @@ describe('/runs 走 items', () => {
     expect(texts.some((text) => text.includes('第一问'))).toBe(true)
   })
 
-  it('answers 413 CONTEXT_OVERFLOW when the conversation cannot fit, and never reaches upstream', async () => {
+  it('answers 413 context_overflow when the conversation cannot fit, and never reaches upstream', async () => {
     const store = new MemoryRunStore()
     const hub = new RunHub({ store })
     await store.createConversationWithSystem(conversation('conv-big'), {
@@ -309,7 +309,7 @@ describe('/runs 走 items', () => {
     })
 
     expect(response.statusCode).toBe(413)
-    expect((response.json() as { error?: string }).error).toBe('CONTEXT_OVERFLOW')
+    expect((response.json() as { error?: string }).error).toBe('context_overflow')
     expect(upstream).toBe(0)
   })
 

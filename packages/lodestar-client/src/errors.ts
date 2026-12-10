@@ -61,6 +61,9 @@ export const WIRE_ERROR_CODES = [
   // ── 会话 ──
   'conversation_not_found',
   'conversation_busy',
+  // 413：这一轮的上下文超过模型窗口。服务端一个上游请求都没发，提示「先压缩或缩减历史再提交」，
+  // 原样重试只会再撞一次。（与 spec 的领域码 `CONTEXT_OVERFLOW` 是两套词表，别混用。）
+  'context_overflow',
   'invalid_conversation_id',
   'invalid_title',
   'invalid_limit',
