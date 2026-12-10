@@ -474,10 +474,26 @@ describe('createAgent with items', () => {
     const ctx = buildContext(['alarm:read'])
     const huge: Item[] = [
       { ...itemFixture(0, 'system', { content: '条目里的提示词' }), run_id: null },
-      { ...itemFixture(1, 'message', { content: 'x'.repeat(9000) }), role: 'user' },
+      { ...itemFixture(1, 'message', { content: 'x'.repeat(300_000) }), role: 'user' },
     ]
 
     expect(() => createAgent({ streamFn: fakeStream, model: fakeModel, ctx, initialItems: huge })).toThrow(new RangeError('context_overflow'))
+  })
+
+  it('takes the byte budget from the caller, so preflight and assembly use the same number', () => {
+    const ctx = buildContext(['alarm:read'])
+    const big: Item[] = [
+      { ...itemFixture(0, 'system', { content: '条目里的提示词' }), run_id: null },
+      { ...itemFixture(1, 'message', { content: 'x'.repeat(20 * 1024) }), role: 'user' },
+    ]
+
+    expect(() => createAgent({ streamFn: fakeStream, model: fakeModel, ctx, initialItems: big, budget: { maxExchanges: 6, maxBytes: 1024 } })).toThrow(
+      new RangeError('context_overflow')
+    )
+
+    // 同一条目不给预算：缺省 256 KiB 装得下，照常组装（20 KiB 不会溢出）。
+    const agent = createAgent({ streamFn: fakeStream, model: fakeModel, ctx, initialItems: big })
+    expect(agent.state.messages.map((message) => message.role)).toEqual(['system', 'user'])
   })
 })
 

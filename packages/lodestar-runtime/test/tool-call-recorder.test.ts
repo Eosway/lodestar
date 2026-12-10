@@ -132,7 +132,8 @@ function canonical(result: { content: unknown; details?: unknown; isError?: bool
   const details = result.details as Record<string, unknown> | undefined
   return JSON.stringify({
     content: result.content,
-    details: details === undefined ? undefined : { ...details, auditId: '<audit>' },
+    // 审计 id 是每次运行现铸的、耗时是墙钟读数：比形状时都归一，其余逐字节。
+    details: details === undefined ? undefined : { ...details, auditId: '<audit>', elapsedMs: '<elapsed>' },
     isError: result.isError,
   })
 }

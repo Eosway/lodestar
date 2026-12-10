@@ -40,7 +40,15 @@ export interface AssembleOptions {
   readonly includeReasoning?: boolean
 }
 
-export const DEFAULT_ASSEMBLE_BUDGET: AssembleBudget = { maxExchanges: 6, maxBytes: 8192 }
+/**
+ * 缺省预算。`maxBytes` **按 UTF-8 计**，262144 ≈ 256 KiB（中文约 8.7 万字）：这是「单次请求的
+ * 条目载荷上限」，不是模型的上下文窗口——窗口另由服务端的 `CONTEXT_OVERFLOW` 兜底。
+ *
+ * 取值依据实测：一轮真实查数（4 个工具交换）≈ 36.6 KB，其中单条结果自身就有上限
+ * `DEFAULT_RESULT_LIMITS.maxBytes`（8 KiB）。原先的 8192 来自「散文历史注入」时代，装不下
+ * 一条真实交换，会让任何查过数据的会话第二轮必然 413。
+ */
+export const DEFAULT_ASSEMBLE_BUDGET: AssembleBudget = { maxExchanges: 6, maxBytes: 262_144 }
 
 /** 组装出的消息不是本次模型产出，用固定来源标记让它在转录里可辨认。 */
 const ITEM_ORIGIN = { api: 'lodestar-items', provider: 'lodestar', model: 'items' } as const

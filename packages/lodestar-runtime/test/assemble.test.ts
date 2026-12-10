@@ -3,7 +3,7 @@ import { Buffer } from 'node:buffer'
 import type { ApprovalStatus, Item } from '@eosway/lodestar-spec'
 import { describe, expect, it } from 'vitest'
 
-import { toModelItems } from '../src/index.js'
+import { DEFAULT_ASSEMBLE_BUDGET, DEFAULT_RESULT_LIMITS, toModelItems } from '../src/index.js'
 
 const T0 = 1_700_000_000_000
 
@@ -204,5 +204,52 @@ describe('toModelItems', () => {
     expect(bytes).toBe(Buffer.byteLength(JSON.stringify(messages), 'utf8'))
     // 多字节正文按 UTF-8 算：字节数大于同一串的 UTF-16 长度。
     expect(bytes).toBeGreaterThan(JSON.stringify(messages).length)
+  })
+
+  it('holds two turns of real-sized results under the default budget', () => {
+    // 真机形状：一轮里 3 个工具各回一条顶格结果（每条正好 DEFAULT_RESULT_LIMITS.maxBytes = 8 KiB）。
+    const full = 'x'.repeat(DEFAULT_RESULT_LIMITS.maxBytes)
+    const items: Item[] = [sys(0, 'BASE PROMPT')]
+    for (let turn = 1; turn <= 2; turn += 1) {
+      items.push(user(turn * 100, `第 ${turn} 轮，把泵站的泵、区域、报警全取出来`))
+      for (let pick = 0; pick < 3; pick += 1) {
+        const callId = `call-${turn}-${pick}`
+        items.push(call(turn * 100 + pick * 2 + 1, callId, 'pump.list', { turn, pick }))
+        items.push(output(turn * 100 + pick * 2 + 2, callId, full))
+      }
+      items.push(said(turn * 100 + 9, '查到了'))
+    }
+
+    const { bytes, droppedExchanges, overflow } = toModelItems(items)
+
+    expect(overflow).toBe(false)
+    expect(droppedExchanges).toBe(0)
+    // 两轮共 6 条 8 KiB 结果，实测 bytes = 53007：旧缺省 8192 连一条交换都装不下，这里必须富余。
+    expect(bytes).toBeGreaterThan(5 * DEFAULT_RESULT_LIMITS.maxBytes)
+    expect(bytes).toBeLessThanOrEqual(DEFAULT_ASSEMBLE_BUDGET.maxBytes)
+  })
+
+  it('drops the oldest whole exchanges once the byte budget is exceeded', () => {
+    // 每轮 ≈ 61 KB（实测 4 轮 243557B 装得下、5 轮 ≈ 304 KB 超）：6 轮 ≈ 366 KB ⇒ 恰丢最老 2 轮。
+    const full = 'x'.repeat(DEFAULT_RESULT_LIMITS.maxBytes)
+    const items: Item[] = [sys(0, 'BASE PROMPT')]
+    for (let turn = 1; turn <= 6; turn += 1) {
+      items.push(user(turn * 100, `第 ${turn} 轮`))
+      for (let pick = 0; pick < 7; pick += 1) {
+        const callId = `call-${turn}-${pick}`
+        items.push(call(turn * 100 + pick * 2 + 1, callId, 'pump.list', { turn, pick }))
+        items.push(output(turn * 100 + pick * 2 + 2, callId, full))
+      }
+    }
+
+    const { messages, bytes, droppedExchanges, overflow } = toModelItems(items)
+
+    expect(overflow).toBe(false)
+    expect(droppedExchanges).toBe(2)
+    expect(messages.flatMap((message) => (message.role === 'user' ? [message.content] : []))).toStrictEqual(['第 3 轮', '第 4 轮', '第 5 轮', '第 6 轮'])
+    expect(bytes).toBeLessThanOrEqual(DEFAULT_ASSEMBLE_BUDGET.maxBytes)
+    expect(messages.flatMap((message) => (message.role === 'toolResult' ? [message.toolCallId] : []))).toStrictEqual(
+      ['3', '4', '5', '6'].flatMap((turn) => [0, 1, 2, 3, 4, 5, 6].map((pick) => `call-${turn}-${pick}`))
+    )
   })
 })

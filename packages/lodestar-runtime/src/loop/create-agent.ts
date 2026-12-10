@@ -4,7 +4,7 @@ import type { Item } from '@eosway/lodestar-spec'
 
 import type { RuntimeContext } from '../exec/index.js'
 
-import { toModelItems } from './assemble.js'
+import { toModelItems, type AssembleBudget } from './assemble.js'
 import { toAgentTool } from './tool-adapter.js'
 
 export interface CreateAgentOptions {
@@ -19,6 +19,13 @@ export interface CreateAgentOptions {
   readonly initialItems?: readonly Item[]
   /** 工具路由表；只在给了 `initialItems` 时生效，不进库。 */
   readonly routes?: string
+  /**
+   * 组装预算；不给就是 `DEFAULT_ASSEMBLE_BUDGET`，且装配与不传这个字段逐字节相同。
+   *
+   * 之所以要这个入口：服务端的「预检」（按 `LODESTAR_CONTEXT_MAX_BYTES` 判断放行）与这里的
+   * 「真组装」必须是同一个数——两处口径不一致就会出现「预检放行、组装仍按旧值裁」。
+   */
+  readonly budget?: AssembleBudget
   /** 思考档位；不给就沿用 pi 的缺省（`off`），装配与不传这个字段逐字节相同。 */
   readonly thinkingLevel?: ThinkingLevel
 }
@@ -39,7 +46,7 @@ export function createAgent(options: CreateAgentOptions): Agent {
 
   // 上下文只有一个来源：会话条目。没有条目就没有上下文——`systemPrompt` 这条路已经删掉，
   // 提示词现在是条目流里的第一条 system 条目，不再是装配参数。
-  const messages = options.initialItems === undefined ? undefined : assembleMessages(options.initialItems, options.routes)
+  const messages = options.initialItems === undefined ? undefined : assembleMessages(options.initialItems, options.routes, options.budget)
 
   return new Agent({
     initialState: messages === undefined ? initialState : { ...initialState, messages },
@@ -54,8 +61,11 @@ export function createAgent(options: CreateAgentOptions): Agent {
  * （`pi-agent-core/dist/agent.js:33-35`）——这是对的：条目里的 system 就是那份提示词；
  * 工具声明则由 loop 在每次请求前按 `context.tools` 与转录的差追加（`agent-loop.js:217-258`）。
  */
-function assembleMessages(items: readonly Item[], routes: string | undefined): AgentMessage[] {
-  const assembled = toModelItems(items, routes === undefined ? {} : { routes })
+function assembleMessages(items: readonly Item[], routes: string | undefined, budget: AssembleBudget | undefined): AgentMessage[] {
+  const assembled = toModelItems(items, {
+    ...(routes === undefined ? {} : { routes }),
+    ...(budget === undefined ? {} : { budget }),
+  })
   if (assembled.overflow) throw new RangeError('context_overflow')
   return [...assembled.messages]
 }
