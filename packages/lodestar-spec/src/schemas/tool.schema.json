@@ -209,7 +209,11 @@
               "STEP_LIMIT",
               "OUTPUT_INVALID",
               "UPSTREAM_NOT_JSON",
-              "INTERNAL"
+              "INTERNAL",
+              "ITEM_NOT_FOUND",
+              "APPROVAL_NOT_FOUND",
+              "APPROVAL_ALREADY_DECIDED",
+              "CONTEXT_OVERFLOW"
             ]
           }
         }

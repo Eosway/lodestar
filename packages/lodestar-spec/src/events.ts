@@ -1,4 +1,5 @@
 import type { ErrorCode } from './errors.js'
+import type { ItemType } from './items.js'
 import type { RiskLevel, ToolKind } from './kind.js'
 import type { TaskStatus } from './status.js'
 import type { UiChartKind } from './ui.js'
@@ -25,6 +26,7 @@ export const SSE_EVENT_TYPES = [
   'ui.navigate',
   'error',
   'run.end',
+  'item.appended',
 ] as const
 
 export type SseEventType = (typeof SSE_EVENT_TYPES)[number]
@@ -212,6 +214,23 @@ export interface RunEndPayload {
   answer?: string
 }
 
+/**
+ * 一条新条目落库的通知：只说「有东西进了会话」，**不带正文**。
+ *
+ * 为什么只有四个字段：工具结果正文不得广播给所有 SSE 订阅者（`06` §3）。订阅者拿到 `id` 与 `seq`
+ * 之后按需回 `GET /items` 取自己有权看的那条，正文的可见性由那一步决定；如果把正文放进事件，
+ * 广播就等于把所有工具输出一次性发给所有订阅者，事后再收回已经不可能。
+ *
+ * `seq` 是为了让消费方发现缺口（`seq` 严格递增无空洞，`06` §2.5-5）；`type` 让面板在拿到正文前
+ * 就知道该把它挂到哪一类卡上。
+ */
+export interface ItemAppendedPayload {
+  conversationId: string
+  id: string
+  seq: number
+  type: ItemType
+}
+
 export interface SsePayloadMap {
   'run.start': RunStartPayload
   'message.delta': MessageDeltaPayload
@@ -225,6 +244,7 @@ export interface SsePayloadMap {
   'ui.navigate': UiNavigatePayload
   error: ErrorPayload
   'run.end': RunEndPayload
+  'item.appended': ItemAppendedPayload
 }
 
 export type LodestarEvent = {

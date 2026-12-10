@@ -1,6 +1,7 @@
 export * from './status.js'
 export * from './kind.js'
 export * from './errors.js'
+export * from './items.js'
 export * from './events.js'
 export * from './confirmation.js'
 export * from './matrix.js'

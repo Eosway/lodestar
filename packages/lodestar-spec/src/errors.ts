@@ -31,6 +31,14 @@ export const ERROR_CODES = [
    */
   'UPSTREAM_NOT_JSON',
   'INTERNAL',
+  /** 条目（`items` 表的一行）不存在：id 拼错、属于别的会话、或已被 prune。 */
+  'ITEM_NOT_FOUND',
+  /** 审批卡不存在或已不属于该会话：与「条目不存在」分开，客户端据此收起弹窗而不是刷新列表。 */
+  'APPROVAL_NOT_FOUND',
+  /** 审批已经有人先决定了：条件更新影响 0 行。重试同一个决策没有意义，要的是刷新后看现状。 */
+  'APPROVAL_ALREADY_DECIDED',
+  /** 组装出的上下文超过模型窗口：这一轮不发出请求，让调用方先压缩或缩减历史。 */
+  'CONTEXT_OVERFLOW',
 ] as const
 
 export type ErrorCode = (typeof ERROR_CODES)[number]
@@ -58,6 +66,14 @@ export const ERROR_HTTP_STATUS: Record<ErrorCode, number> = {
   /** 上游地址/网关配置错误的观感：调用方拿到的是「上游不像这个接口」，不是「你的参数错了」。 */
   UPSTREAM_NOT_JSON: 502,
   INTERNAL: 500,
+  ITEM_NOT_FOUND: 404,
+  APPROVAL_NOT_FOUND: 404,
+  APPROVAL_ALREADY_DECIDED: 409,
+  /**
+   * 413 而不是 400：请求本身语法没错，是**装不下**。400 会让调用方以为参数该改，
+   * 而正确的动作是压缩历史或减少注入——两者的处置路径不同。
+   */
+  CONTEXT_OVERFLOW: 413,
 }
 
 /**

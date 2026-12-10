@@ -13,8 +13,12 @@ describe('enum contract', () => {
     expect(spec.GRANULARITIES).toHaveLength(3)
     expect(spec.RISK_LEVELS).toHaveLength(5)
     expect(spec.EXECUTION_PLANES).toHaveLength(3)
-    expect(spec.ERROR_CODES).toHaveLength(20)
-    expect(spec.SSE_EVENT_TYPES).toHaveLength(12)
+    // 24 = 20 个原码 + items/审批/上下文四个（`06` §2：ITEM_NOT_FOUND、APPROVAL_NOT_FOUND、
+    // APPROVAL_ALREADY_DECIDED、CONTEXT_OVERFLOW）。这个数故意写成字面量：它逼人每次加码抬头看
+    // 一眼这份清单，而不是拿导出常量自己跟自己比。
+    expect(spec.ERROR_CODES).toHaveLength(24)
+    // 13 = 12 + `item.appended`（同上，字面量）。
+    expect(spec.SSE_EVENT_TYPES).toHaveLength(13)
   })
 })
 
