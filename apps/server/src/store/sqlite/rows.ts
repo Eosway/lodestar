@@ -59,6 +59,7 @@ export interface InvocationRow {
   readonly model_visible_text: string | null
   readonly model_visible_bytes: number | null
   readonly model_visible_truncated: number | null
+  readonly result_projection: string | null
 }
 
 export interface ConversationRow {
@@ -191,7 +192,36 @@ export function mapInvocation(row: InvocationRow): ToolInvocationRecord {
     modelVisibleText: row.model_visible_text ?? undefined,
     modelVisibleBytes: row.model_visible_bytes === null ? undefined : Number(row.model_visible_bytes),
     modelVisibleTruncated: row.model_visible_truncated === null ? undefined : row.model_visible_truncated === 1,
+    // 投影在写入那一刻由结构生成（runtime 侧），这里只做搬运：坏 JSON / 形状对不上一律当没有。
+    resultProjection: parseProjection(row.result_projection),
   }
+}
+
+/**
+ * 投影列的形状校验：`{ action, count?, entities: [{ id, name? }] }` 对不上就整条丢掉。
+ *
+ * 只校验到「能安全喂给渲染层」为止：`action` 按字符串放行（runtime 将来加取值不算脏数据），
+ * `count` 不是有限数就不带，`entities` 里缺 `id` 的成员丢掉——一条脏行不该让整页 500，
+ * 也不该让下一轮的模型拿到半截对象。
+ */
+function parseProjection(raw: string | null): ToolInvocationRecord['resultProjection'] {
+  const parsed = parseJsonColumn(raw)
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined
+
+  const candidate = parsed as { action?: unknown; count?: unknown; entities?: unknown }
+  if (candidate.action !== 'query' && candidate.action !== 'write') return undefined
+  if (!Array.isArray(candidate.entities)) return undefined
+
+  const entities: { id: string; name?: string }[] = []
+  for (const item of candidate.entities) {
+    if (item === null || typeof item !== 'object' || Array.isArray(item)) continue
+    const entry = item as { id?: unknown; name?: unknown }
+    if (typeof entry.id !== 'string' || entry.id === '') continue
+    entities.push(typeof entry.name === 'string' && entry.name !== '' ? { id: entry.id, name: entry.name } : { id: entry.id })
+  }
+
+  const count = typeof candidate.count === 'number' && Number.isFinite(candidate.count) ? candidate.count : undefined
+  return { action: candidate.action, ...(count === undefined ? {} : { count }), entities }
 }
 
 /**

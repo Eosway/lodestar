@@ -50,6 +50,10 @@ function clonePayload<T>(value: T | undefined): T | undefined {
 }
 
 /** 内存实现：用于单测与本地运行；进程退出即丢。 */
+/** 去掉投影字段：`readonly` 属性不能 `delete`，只能重建一份（值为 `undefined` 不算「没有」）。 */
+function stripProjection(record: ToolInvocationRecord): ToolInvocationRecord {
+  return Object.fromEntries(Object.entries(record).filter(([key]) => key !== 'resultProjection')) as unknown as ToolInvocationRecord
+}
 export class MemoryRunStore implements RunStore {
   readonly #runs = new Map<string, RunRecord>()
   readonly #events = new Map<string, RunEventRecord[]>()
@@ -271,6 +275,9 @@ export class MemoryRunStore implements RunStore {
       modelVisibleBytes: record.bytes,
       modelVisibleTruncated: record.truncated,
     }
+    // 与 sqlite 的 `SET result_projection = ?` 同语义：这一次没给投影就把旧值清掉，
+    // 否则「后到者覆盖」在两个实现里会各说各话（契约测试是双跑同一组断言）。
+    invocations[index] = record.projection === undefined ? stripProjection(invocations[index]) : { ...invocations[index], resultProjection: record.projection }
   }
 
   async toolInvocations(runId: string, filter: InvocationFilter = {}): Promise<readonly ToolInvocationRecord[]> {

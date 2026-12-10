@@ -99,6 +99,7 @@ export function initSchema(db: DatabaseSync, busyTimeoutMs: number, onDestructiv
         model_visible_text TEXT,
         model_visible_bytes INTEGER,
         model_visible_truncated INTEGER,
+        result_projection TEXT,
         FOREIGN KEY (run_id) REFERENCES runs(id) ON DELETE CASCADE
       );
 
@@ -172,6 +173,8 @@ export function ensureInvocationColumns(db: DatabaseSync, onDestructive?: Destru
     ['model_visible_text', 'TEXT'],
     ['model_visible_bytes', 'INTEGER'],
     ['model_visible_truncated', 'INTEGER'],
+    // 工具结果的结构投影：补列不补值，老行 NULL 即 `undefined`（不回填、不伪造）。
+    ['result_projection', 'TEXT'],
   ]
   for (const [name, type] of additions) {
     if (!columns.has(name)) db.exec(`ALTER TABLE tool_invocations ADD COLUMN ${name} ${type}`)

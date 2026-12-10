@@ -160,7 +160,7 @@ describe('loadHistory', () => {
     expect(byMessages.dropped).toBe(2)
   })
 
-  it('carries at most five steps per turn, oldest step first, as name → outcome → elapsed', async () => {
+  it('carries at most five steps per turn, oldest step first, as name → outcome → projection', async () => {
     const store = new MemoryRunStore()
     await store.createConversation(conversation('conv-1'))
     await seedTurn(store, 'conv-1', {
@@ -181,9 +181,10 @@ describe('loadHistory', () => {
     const steps = loaded.turns[0]?.steps ?? []
 
     expect(steps).toHaveLength(5)
-    expect(steps[0]).toEqual({ tool: 'alarm.close', outcome: 'ok', summary: '12ms' })
+    // 没有投影就只剩两个键：`summary`（"12ms"）已经没用了，渲染层从未读过它。
+    expect(steps[0]).toEqual({ tool: 'alarm.close', outcome: 'ok' })
     // 失败带具体错误码；没有码才退回 `failed`（这里第 6 条已被上限截掉，正是截断该发生的位置）。
-    expect(steps[1]).toEqual({ tool: 'alarm.list', outcome: 'UPSTREAM_UNAUTHORIZED', summary: '30ms' })
+    expect(steps[1]).toEqual({ tool: 'alarm.list', outcome: 'UPSTREAM_UNAUTHORIZED' })
     expect(steps.map((step) => step.tool)).not.toContain('alarm.page')
   })
 
@@ -199,8 +200,8 @@ describe('loadHistory', () => {
 
     const loaded = await loadHistory(store, 'conv-1', { maxTurns: 5, maxMessages: 20 })
 
-    // 步骤只有三个字段：多一个就说明有载荷搭车。
-    expect(Object.keys(loaded.turns[0]?.steps[0] ?? {})).toEqual(['tool', 'outcome', 'summary'])
+    // 步骤只有两个字段：多一个就说明有载荷（或正文）搭车。
+    expect(Object.keys(loaded.turns[0]?.steps[0] ?? {})).toEqual(['tool', 'outcome'])
     expect(JSON.stringify(loaded)).not.toContain('S3CRET-CANARY')
   })
 

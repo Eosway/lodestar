@@ -476,10 +476,18 @@ export class SqliteRunStore implements RunStore {
       this.#db
         .prepare(
           `UPDATE tool_invocations
-              SET model_visible_text = ?, model_visible_bytes = ?, model_visible_truncated = ?
+              SET model_visible_text = ?, model_visible_bytes = ?, model_visible_truncated = ?, result_projection = ?
             WHERE run_id = ? AND provider_call_id = ?`
         )
-        .run(record.text, record.bytes, record.truncated ? 1 : 0, record.runId, record.providerCallId)
+        .run(
+          record.text,
+          record.bytes,
+          record.truncated ? 1 : 0,
+          // 没有投影就写 NULL：空串会被读侧当脏数据，NULL 才是「没记」。
+          record.projection === undefined ? null : JSON.stringify(record.projection),
+          record.runId,
+          record.providerCallId
+        )
     })
   }
 

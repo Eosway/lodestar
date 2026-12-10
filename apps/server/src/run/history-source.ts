@@ -1,4 +1,4 @@
-import type { ConversationMessageRecord, RunStore } from '../store/index.js'
+import type { ConversationMessageRecord, RunStore, ToolResultProjectionView } from '../store/index.js'
 
 /**
  * 一轮已结束对话在注入面上的样子。
@@ -10,7 +10,13 @@ import type { ConversationMessageRecord, RunStore } from '../store/index.js'
 export interface HistoryStepView {
   readonly tool: string
   readonly outcome: string
-  readonly summary: string
+  /**
+   * 该次工具结果的结构投影（对象是谁、结果几条），由 runtime 在产生结果那一刻从结构生成。
+   *
+   * 这一格**替换**了原来的 `summary`（`"12ms"`）：耗时对下一轮毫无用处，而「上一轮查到的是
+   * 三期3号泵、8 条」正是「那 4 号呢」能不能接上的关键。没有投影就不带这个键——渲染层据此退回旧样子。
+   */
+  readonly projection?: ToolResultProjectionView
 }
 
 export interface HistoryTurnView {
@@ -81,10 +87,13 @@ function sameRun(userRunId: string | undefined, assistantRunId: string | undefin
 }
 
 /**
- * 取一轮的步骤摘要：只留工具名、结果与耗时。
+ * 取一轮的步骤摘要：工具名、结果、以及结果的**结构投影**。
  *
  * **绝不取参数**：`tool_invocations.argsHash` 已经是不可逆的，原始载荷（`inputPayload`）
  * 再搬一份进会话就是第二套留存与删除语义。这里只读四个字段，隐私边界由字段清单本身守住。
+ *
+ * 投影是**搬运**不是生成：它由 runtime 在工具 settle 那一刻从结构化结果生成并落库，
+ * 这里原样交出。回放时从正文反解析等于重新依赖文本格式，也因此这里绝不看 `modelVisibleText`。
  */
 async function stepsOf(store: RunStore, runId: string | undefined): Promise<HistoryStepView[]> {
   if (runId === undefined) return []
@@ -98,7 +107,8 @@ async function stepsOf(store: RunStore, runId: string | undefined): Promise<Hist
       // 失败时给具体错误码（`UPSTREAM_UNAUTHORIZED` 这类），没有码才退回 `failed`：
       // 「上一次为什么没成」正是下一轮最需要的信息。
       outcome: invocation.ok ? 'ok' : (invocation.code ?? 'failed'),
-      summary: `${invocation.elapsedMs}ms`,
+      // 老行、或 runtime 那一侧还没给投影：不带这个键，渲染层照旧只读工具名与成败。
+      ...(invocation.resultProjection === undefined ? {} : { projection: invocation.resultProjection }),
     }))
 }
 

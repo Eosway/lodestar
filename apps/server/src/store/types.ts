@@ -123,9 +123,35 @@ export interface ToolInvocationRecord {
   readonly modelVisibleBytes?: number
   /** 这个正文是否被 clamp 截断过（**只**来自 clamp 的判定，不是这里再切一刀）。 */
   readonly modelVisibleTruncated?: boolean
+  /**
+   * 该次工具结果的结构投影（见 `ToolResultRecord.projection`）；缺省为 `undefined`（老行、没注入 recorder、
+   * 或 runtime 那一侧还没给）。历史注入只认这一列，正文列不进历史。
+   */
+  readonly resultProjection?: ToolResultProjectionView
 }
 
 /** 按 `providerCallId` 回填模型可见正文的入参：一次工具调用 settle 之后由 runtime 回调。 */
+/**
+ * 工具结果的最小语义投影：只回答「对象是谁、结果几条」。
+ *
+ * 形状与 runtime 的 `ToolResultProjection` 逐字段相同，但**不 import 它的类型**——理由同
+ * `HistoryStepView`：那条投影是 runtime 在 adapter 里从结构生成的，服务端只负责搬运与落库；
+ * 少一条 import 就少一条「对方改形状把这边拖下水」的耦合，而形状对不上时读侧会整条丢掉（fail soft）。
+ */
+export interface ToolResultProjectionView {
+  /**
+   * `query` / `write`：按工具 manifest 的 kind 判，不按结果内容猜。
+   *
+   * 收成这两个字面量而不是 `string`：runtime 的 `ToolResultProjection` 就是这个联合，
+   * 放宽成 `string` 会让 `HistoryStepView` 反过来 assign 不进 `HistoryTurn`（下一轮注入那头会红）。
+   */
+  readonly action: 'query' | 'write'
+  /** 结果条数；给不出就不带这个键。 */
+  readonly count?: number
+  /** 指代锚点：runtime 侧已截到 64/32 字符、最多 5 个；这里原样搬，不再二次裁剪。 */
+  readonly entities: readonly { readonly id: string; readonly name?: string }[]
+}
+
 export interface ToolResultRecord {
   readonly runId: string
   /**
@@ -139,6 +165,12 @@ export interface ToolResultRecord {
   /** 真实 UTF-8 字节数，由调用方算好——这一列的意义就是「不经二次截断的实测值」。 */
   readonly bytes: number
   readonly truncated: boolean
+  /**
+   * 同一刻从结构生成的投影；没有就留空。
+   *
+   * **不许在这里补算**：投影的唯一来源是 adapter 那一刻的结构，回放时补算等于重新猜一遍。
+   */
+  readonly projection?: ToolResultProjectionView
 }
 
 export interface RunFilter {
