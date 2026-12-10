@@ -12,7 +12,7 @@ import {
 } from '@eosway/lodestar-spec'
 import { onScopeDispose } from 'vue'
 
-import type { LodestarTerminal, StartRunOptions, UseLodestarTaskRunOptions } from './types.js'
+import type { LodestarMessage, LodestarTerminal, StartRunOptions, UseLodestarTaskRunOptions } from './types.js'
 
 import { createRunState, createTerminalCorrection, projectItems, uiError } from './run/index.js'
 
@@ -116,7 +116,7 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
   /** 已经排进微任务队列的那次增量同步（同一刻只排一次）。 */
   let itemsSyncScheduled = false
   /** 在飞的增量同步：同一时刻最多一个，避免补读叠起来。 */
-  let itemsSyncInFlight: Promise<void> | undefined
+  let itemsSyncInFlight: Promise<boolean> | undefined
 
   /**
    * 把一页条目铺进状态。
@@ -132,14 +132,28 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
    */
   function applyItems(items: readonly Item[], mode: 'replace' | 'merge'): void {
     const projection = projectItems(items)
+    // 本地气泡（流里画出来的）与条目是同一句话的两个身份：`user-<轮次>` / `assistant-<代>-<seq>` 对 `msg_…`。
+    // 条目是滞后的——只有认领，才不会把「已经读到的半句」抹掉，也不会把同一句话画两遍。
+    const localId = (id: string): boolean => id.startsWith('user-') || id.startsWith('assistant-')
+    const claims = (stored: LodestarMessage, local: LodestarMessage): boolean =>
+      stored.role === local.role && (stored.text === local.text || stored.text.startsWith(local.text))
 
     if (mode === 'replace') {
-      messages.value = projection.messages
+      // 首读/恢复以条目为准重建，但正在长的气泡不许被打断：它还不在条目里。
+      const inFlight = messages.value.filter((local) => local.streaming === true && !projection.messages.some((stored) => claims(stored, local)))
+      messages.value = [...projection.messages, ...inFlight]
       tools.value = projection.tools
     } else {
       const known = new Set(messages.value.map((message) => message.id))
       for (const message of projection.messages) {
         if (known.has(message.id)) continue
+        // 增量页带回这一轮刚落库的 user / assistant：认领本地那条（换成条目 id），不要另画一条。
+        const claimed = messages.value.findIndex((candidate) => localId(candidate.id) && claims(message, candidate))
+        if (claimed >= 0) {
+          messages.value[claimed] = message
+          known.add(message.id)
+          continue
+        }
         const tail = messages.value[messages.value.length - 1]
         if (tail !== undefined && tail.role === 'assistant' && message.role === 'assistant' && tail.text === message.text) {
           messages.value[messages.value.length - 1] = message
@@ -182,53 +196,63 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
    * 首读不可省：`itemsLoaded === false` 的会话（典型是刚 `start()` 的新会话）此前没有条目视图，
    * 若不读，第一轮就挂起的审批（`item.appended` 只是通知，正文在条目里）永远不会出现在
    * `pendingApproval` 上——用户看不到那张卡，下一轮还会撞 409 `conversation_busy`。
-   * 首读走与 `restoreConversation` 同一条填充路径（整页 + `replace`），把 `itemsLoaded` 建立起来。
+   * 首读是整页（不带游标），但填充仍是 merge：这条路径可能在轮次**正在跑**的时候重试，
+   * 重建屏上的内容会把已经流出来的半句与正在执行的卡抹掉（`replace` 只属于 `restoreConversation`）。
    *
    * 增量的游标是已经投影过的最大 `seq`（`run.itemsSeq`），不是最后一条可见条目的 `seq`：
    * 服务端按原始页尾给 `nextAfter`，拿可见条目的 `seq` 会漏读不可见条目。
    * 失败**静默**：这是后台补读，把一次补读失败写成界面错误会盖掉真正的原因；
    * 下一次 `item.appended` 或 `run.end` 会再试（首读没成功时 `itemsLoaded` 仍是 `false`，下次还是首读）。
    */
-  async function syncItems(): Promise<void> {
+  async function syncItems(): Promise<boolean> {
     const id = conversationId.value
-    if (id === undefined) return
+    if (id === undefined) return true
     if (itemsSyncInFlight !== undefined) {
       await itemsSyncInFlight
-      return
+      return true
     }
     const myGeneration = run.generation
     const firstRead = !run.itemsLoaded
     const query = firstRead ? { limit: ITEMS_SYNC_LIMIT } : { afterSeq: run.itemsSeq ?? 0, limit: ITEMS_SYNC_LIMIT }
-    const task = (async () => {
+    const task = (async (): Promise<boolean> => {
       try {
         const page = await client.listConversationItems(id, query)
         // 迟到的一页不许写进别的会话：await 期间可能已经切走、或已经又发了一句。
-        if (myGeneration !== run.generation || conversationId.value !== id) return
-        applyItems(page.items, firstRead ? 'replace' : 'merge')
+        if (myGeneration !== run.generation || conversationId.value !== id) return true
+        // 一律 merge：首读也是。`replace` 会重建屏上的消息与工具卡，而这条路径是**在跑的时候**补读的
+        // （首读失败之后尤其如此），重建会把已经流出来的半句和正在执行的卡抹掉。
+        applyItems(page.items, 'merge')
+        return true
       } catch {
-        // 有意静默：见上方注释。
+        // 有意静默：这是后台补读，把一次补读失败写成界面错误会盖掉真正的原因。
+        // 但要告诉调度方「这次没成」：调用方据此再试一次（只一次）。
+        return false
       }
     })()
     itemsSyncInFlight = task
     try {
-      await task
+      return await task
     } finally {
       if (itemsSyncInFlight === task) itemsSyncInFlight = undefined
     }
   }
 
   /**
-   * 把一次补读合并进**一次微任务**。
+   * 把一次补读合并进**一次微任务**，并在失败时重试**一次**。
    *
    * `item.appended` 是「有条目落库了」的通知，一轮里会连来好几条；每条都拉一次会把同一页
    * 重复读 N 遍，而且先在的事件还读不全后在的事件。合并到微任务后，同一刻到达的几条只拉一次。
+   *
+   * 重试只给一次：一次抖动就该自愈，持久失败（服务端没起）不该变成忙等循环。
    */
-  function scheduleItemsSync(): void {
+  function scheduleItemsSync(retry = false): void {
     if (itemsSyncScheduled) return
     itemsSyncScheduled = true
     queueMicrotask(() => {
       itemsSyncScheduled = false
-      void syncItems()
+      void syncItems().then((ok) => {
+        if (!ok && !retry) scheduleItemsSync(true)
+      })
     })
   }
 
@@ -426,9 +450,10 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
         for (const message of messages.value) message.streaming = false
         if (run.reconcileInFlight === undefined && terminal.value?.authoritative !== true) startReconcile(myGeneration, expectedRunId, payload.status)
         // 收口后补一次条目同步：这一轮落库的 assistant 消息与工具结局以条目为准，
-        // 而流里只投影了一部分（尤其 `tool.end` 之外的结局）。只对「已经在投影条目」的会话做——
-        // 没走过 items 的会话拉一页回来会覆盖流式结果，且与 S11 之前的单轮路径无关。
-        if (run.itemsLoaded) scheduleItemsSync()
+        // 而流里只投影了一部分（尤其 `tool.end` 之外的结局）。**无条件**补读：首读失败过的会话
+        // `itemsLoaded` 仍是 false，若在这里也跳过，这一轮就再也没有第二次读——审批入口永远不出现。
+        // 补读本身是 merge（见 `syncItems`），不会覆盖屏上的流式结果。
+        scheduleItemsSync()
         return
       }
       case 'item.appended': {
@@ -624,8 +649,13 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
    * 也不要为了「清屏」先把它掐了、再发现新会话没建起来（那时屏幕上既没有旧会话、也没有新会话）。
    */
   async function newConversation(): Promise<string | undefined> {
+    // 建会话是一次网络往返：回来时用户可能已经在这个会话里发了一句（或切去了别处）。
+    // 那种情况下会话照建，但**不接管界面**——否则刚提交的那句被清屏吞掉、在飞的一轮被 abort，
+    // 而服务端的那一轮还在跑、还在计费。
+    const myGeneration = run.generation
     try {
       const created = await client.createConversation()
+      if (myGeneration !== run.generation) return created.conversationId
       // 建好了才作废在飞的一轮：generation 前进之后，旧流的事件与迟到的响应都写不进来。
       abortActive()
       run.resetConversation()

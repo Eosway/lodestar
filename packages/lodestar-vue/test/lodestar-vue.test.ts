@@ -2199,6 +2199,91 @@ describe('multi-turn: the conversation id, accumulation across rounds, and resto
     scope.stop()
   })
 
+  it('retries the first item read at run.end when it failed, so the approval entry still appears', async () => {
+    let reads = 0
+    const { client, emit } = conversationClient({
+      events: [envelope(1, 'run.start', { conversationId: 'c1' }), envelope(4, 'run.end', { status: 'completed' })],
+      hold: true,
+      // 首读失败一次（网络抖动）；服务端停在等审批之后不会再发条目通知，只剩收口那次补读能救。
+      listItems: async () => {
+        reads += 1
+        if (reads === 1) throw new Error('socket hang up')
+        return { items: [pendingCall()], nextAfter: 2 }
+      },
+    })
+    const { run, scope } = mount(client)
+
+    void run.start('把阀门关掉')
+    await flushPromises()
+
+    // 收口补读是最后一次机会：它必须无条件发生（首读失败时条目视图仍不算建立）。
+    expect(reads).toBeGreaterThanOrEqual(2)
+    expect(run.pendingApproval.value?.itemId).toBe('fc-9')
+    scope.stop()
+  })
+
+  it('claims the local bubble instead of drawing the same words twice', async () => {
+    const { client, emit } = conversationClient({
+      events: [envelope(1, 'run.start', { conversationId: 'c1' })],
+      hold: true,
+      listItems: async () => ({
+        items: [
+          anItem({ id: 'msg-1', seq: 1, role: 'user', payload: { content: '新问题' } }),
+          anItem({ id: 'msg-2', seq: 2, role: 'assistant', payload: { content: '前半句后半句' } }),
+        ],
+        nextAfter: 2,
+      }),
+    })
+    const { run, scope } = mount(client)
+
+    void run.start('新问题')
+    await flushPromises()
+    // 答案正流到「后半句」，首读（整页）这时候回来：条目与本地是同一句话的两个身份。
+    emit(envelope(2, 'message.delta', { text: '前半句' }))
+    emit(envelope(3, 'message.delta', { text: '后半句' }))
+    emit(envelope(4, 'item.appended', { conversationId: 'c1', id: 'msg-2', seq: 2, type: 'message', role: 'assistant' }))
+    await flushPromises()
+
+    expect(run.messages.value.map((message) => [message.role, message.text])).toEqual([
+      ['user', '新问题'],
+      ['assistant', '前半句后半句'],
+    ])
+    scope.stop()
+  })
+
+  it('does not take over the screen when a conversation being created answers late', async () => {
+    let resolveCreate: ((value: { conversationId: string; title: string; createdAt: string }) => void) | undefined
+    const { client } = conversationClient({
+      events: [envelope(1, 'run.start', { conversationId: 'c1' })],
+      hold: true,
+      createConversation: async () =>
+        await new Promise((resolve) => {
+          resolveCreate = resolve
+        }),
+    })
+    const { run, scope } = mount(client)
+
+    void run.start('第一句')
+    await flushPromises()
+    expect(run.conversationId.value).toBe('c1')
+
+    // 建会话的请求还在飞，用户已经在当前会话里发了下一句。
+    void run.newConversation()
+    await flushPromises()
+    void run.start('第二句')
+    await flushPromises()
+    resolveCreate?.({ conversationId: 'c-new', title: '新会话', createdAt: '2026-12-09T00:00:00.000Z' })
+    await flushPromises()
+
+    // 会话照建（调用方拿到了 id），但界面不许被这半拍清掉。
+    expect(run.conversationId.value).toBe('c1')
+    expect(run.messages.value.filter((message) => message.role === 'user').map((message) => message.text)).toEqual([
+      '第一句',
+      '第二句',
+    ])
+    scope.stop()
+  })
+
   it('runs the whole chain end to end: a start, an item.appended that puts the call on hold, one approval, then the resumed run', async () => {
     let reads = 0
     const { client, spied, emit } = conversationClient({
