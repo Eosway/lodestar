@@ -162,7 +162,7 @@ async function createLoop(options: { readonly needsApproval?: boolean } = {}): P
     confirmationSecret: SECRET,
     confirmations: hub,
     // 挂起出口：库里写一条待批条目，再让这一轮停下来。
-    approvalRequester: (runId: string) => createApprovalRequester({ store, suspender: hub, runId }),
+    approvalRequester: (runId: string) => createApprovalRequester({ store, suspender: hub, runId, approvalTtlMs: 120_000 }),
   })
 
   const createTask = (runId: string) => (view: Parameters<ReturnType<typeof createAgentRunner>>[1]) => {
@@ -310,7 +310,14 @@ describe('a call that needs approval suspends instead of blocking', () => {
       createdAt: '2026-12-01T00:00:00.000Z',
       conversationId: CONVERSATION_ID,
     })
-    await createApprovalRequester({ store: first, suspender: { suspendForApproval: () => true }, runId: RUN_ID }).request({
+    await createApprovalRequester({
+      store: first,
+      suspender: { suspendForApproval: () => true },
+      runId: RUN_ID,
+      approvalTtlMs: 120_000,
+      // 到期时刻由服务端配置算（`now + ttl`），所以把时钟钉住，断言才有确定的数。
+      now: () => 1_800_000_000_000,
+    }).request({
       toolCallId: 'call-1',
       tool: 'alarm.close',
       riskLevel: 'R2',
@@ -329,7 +336,7 @@ describe('a call that needs approval suspends instead of blocking', () => {
     const [pending] = (await second.items(CONVERSATION_ID)).filter((item) => item.type === 'function_call')
     expect(pending.call_id).toBe('call-1')
     expect(pending.approval_status).toBe('pending')
-    expect(pending.approval_expires_at).toBe(1_800_000_000_000)
+    expect(pending.approval_expires_at).toBe(1_800_000_120_000)
   })
 
   it('a call that needs no approval behaves exactly as before', async () => {

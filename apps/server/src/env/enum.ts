@@ -84,6 +84,19 @@ export const HISTORY_INJECTION: EnumSetting<HistoryInjectionMode> = {
 export const HISTORY_LIMITS = { maxTurns: 5, maxMessages: 20, maxBytes: 8192 } as const
 
 /**
+ * 审批的两个时间量：到期时限与扫描周期，缺省与上下界都在这里。
+ *
+ * 上下界不是装饰：TTL 上界取一天，是为了让「忘批的卡」最多挂一天就被系统收掉；
+ * 扫描周期的下界取 1 秒，是因为每次扫描要开一次写事务，毫秒级周期会把库的写锁
+ * 变成常热状态，而到期本身不需要那个精度。
+ */
+export const APPROVAL_LIMITS = { ttlMs: 600_000, sweepMs: 60_000 } as const
+
+export const APPROVAL_TTL_RANGE = { min: 1, max: 86_400_000 } as const
+
+export const APPROVAL_SWEEP_RANGE = { min: 1_000, max: 3_600_000 } as const
+
+/**
  * 思考开关的「写法」：`none` 表示这个网关不吃 chat template 参数，一字不改地按老样子发请求。
  *
  * 现在只有 `qwen-chat-template` 一种有效写法（vLLM 上的 Qwen 系）：实测顶层 `enable_thinking`

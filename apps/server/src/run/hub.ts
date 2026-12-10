@@ -1,4 +1,4 @@
-import { describeError, isTerminal, type ErrorCode, type RunEndReason, type TaskStatus } from '@eosway/lodestar-spec'
+import { describeError, isTerminal, type ErrorCode, type Item, type RunEndReason, type TaskStatus } from '@eosway/lodestar-spec'
 import type { ConfirmationReply } from '@eosway/lodestar-runtime'
 
 import { assertRunTransition } from './transitions.js'
@@ -221,11 +221,40 @@ export class RunHub {
     // 免得「两条 message 的字段该填什么」在两个地方各写一遍然后慢慢分家。
     // 裁决续做的那一轮没有新的用户输入：`input` 是空的，再写一条 user message 会让条目流里
     // 凭空多出一句空话，下一轮组装时模型会看到一条没人说过的发言。
-    if (options.triggerItemId === undefined) await this.#appendMessageItem(options.conversationId, runId, 'user', input)
-
+    //
+    // `#run` 必须先起：`state.emit` 是在它体内**同步**赋上的，而条目写完要通告
+    // `item.appended`——顺序反了，这一轮的 user 条目就没有事件（事件流比条目流少一帧）。
     state.finished = this.#run(state, input, task)
     void state.finished.catch(() => {})
+    if (options.triggerItemId === undefined) await this.#appendMessageItem(state, 'user', input)
     return true
+  }
+
+  /**
+   * 条目写成功后的对外通告：只发形状，不发正文。
+   *
+   * 为什么载荷里没有 `content`/`output`/`arguments`：这一帧广播给**该 run 的所有订阅者**，
+   * 而工具结果正文只该给发起那个工具的人看（与 `events.ts` 里 chart 被排除同一条理由）。
+   * 面板要正文去 `GET /items`，事件流只负责说「条目流里多了一条」。
+   *
+   * 没有活跃 run 时静默跳过：到期扫描写的条目属于一轮早已收口的 run，那时没有任何订阅者，
+   * 发了也只是往库里的 `run_events` 补一条没人会读的记录。
+   */
+  itemAppended(item: Item): void {
+    if (item.run_id === null) return
+    const state = this.#runs.get(item.run_id)
+    if (state === undefined || state.done || state.emit === undefined) return
+
+    const payload: { conversationId: string; id: string; seq: number; type: Item['type']; role?: 'user' | 'assistant' } = {
+      conversationId: item.conversation_id,
+      id: item.id,
+      seq: item.seq,
+      type: item.type,
+    }
+    // `role` 只在 `message` 上有值：其余类型的这一列恒 `null`，写进去等于凭空多一个字段。
+    if (item.type === 'message' && item.role !== null) payload.role = item.role
+
+    state.emit({ v: 1, runId: state.id, type: 'item.appended', at: new Date().toISOString(), payload })
   }
 
   /**
@@ -234,12 +263,15 @@ export class RunHub {
    * 写失败只留痕：`items` 是这一轮的可读副本，不是终态的证据——让它把一次已经跑完的
    * run 判成失败，等于用派生数据回写权威（与 `#recordConversation` 同一条约定）。
    */
-  async #appendMessageItem(conversationId: string | undefined, runId: string, role: 'user' | 'assistant', content: string): Promise<void> {
+  async #appendMessageItem(state: RunState, role: 'user' | 'assistant', content: string): Promise<void> {
+    const conversationId = state.conversationId
     if (conversationId === undefined) return
     try {
-      await this.#store.appendItemDraft({ conversationId, runId, type: 'message', role, payload: { content } })
+      const item = await this.#store.appendItemDraft({ conversationId, runId: state.id, type: 'message', role, payload: { content } })
+      // 通告排在写入**之后**：发出去的那一刻，`GET /items` 必须已经能读到这一条。
+      this.itemAppended(item)
     } catch (error) {
-      this.#logger?.warn({ err: error, runId, conversationId, role, failure: 'itemWrite' }, '会话条目写入失败：这一轮在条目流里少一句')
+      this.#logger?.warn({ err: error, runId: state.id, conversationId, role, failure: 'itemWrite' }, '会话条目写入失败：这一轮在条目流里少一句')
     }
   }
 
@@ -570,7 +602,7 @@ export class RunHub {
     // 两条路各有自己的「只写一次」判据，一条失败不该把另一条也拖下水——它们的读者不同。
     if (state.itemsRecorded !== true) {
       state.itemsRecorded = true
-      await this.#appendMessageItem(conversationId, state.id, 'assistant', recorded)
+      await this.#appendMessageItem(state, 'assistant', recorded)
     }
   }
 

@@ -1,4 +1,5 @@
 import type { ToolCallRecorder, ToolResultRecorder } from '@eosway/lodestar-runtime'
+import type { Item } from '@eosway/lodestar-spec'
 
 import type { RunStore } from './types.js'
 
@@ -10,6 +11,13 @@ export interface ItemsRecorderLogger {
 export interface ItemsRecorderOptions {
   readonly store: RunStore
   readonly logger?: ItemsRecorderLogger
+  /**
+   * 条目**写成功后**的回调（`item.appended` 的唯一来源）。
+   *
+   * 为什么不在这里直接发事件：这个模块不认识 Hub，也不该认识——它只管落库。
+   * 装配方把它接到 `hub.itemAppended` 上，事件流与条目流因此永远是同一个写入者触发的。
+   */
+  readonly onAppended?: (item: Item) => void
 }
 
 /**
@@ -76,7 +84,7 @@ export function createItemsRecorder(options: ItemsRecorderOptions): ItemsRecorde
           enqueue(runId, async () => {
             const conversationId = await conversationOf(runId)
             if (conversationId === undefined) return
-            await store.appendItemDraft({
+            const item = await store.appendItemDraft({
               conversationId,
               runId,
               type: 'function_call',
@@ -85,6 +93,7 @@ export function createItemsRecorder(options: ItemsRecorderOptions): ItemsRecorde
               // 这里不再 parse、不再 stringify，否则「与交给工具的对象同源」就不成立了。
               payload: { name: toolName, arguments: argumentsJson },
             })
+            options.onAppended?.(item)
           })
         },
       }
@@ -104,7 +113,7 @@ export function createItemsRecorder(options: ItemsRecorderOptions): ItemsRecorde
               // 少写一条 output 会让装配把整个交换整块丢掉——那比一个可能错的标志更糟。
               logger?.warn({ runId, toolCallId, failure: 'toolOutcomeMissing' }, '没等到这次工具调用的成败：条目按成功记')
             }
-            await store.appendItemDraft({
+            const item = await store.appendItemDraft({
               conversationId,
               runId,
               type: 'function_call_output',
@@ -112,6 +121,7 @@ export function createItemsRecorder(options: ItemsRecorderOptions): ItemsRecorde
               // `is_error` 必须与返回给 pi 的 `isError` 一致：两者都来自 `runTool` 的 `ok`。
               payload: { output: text, is_error: ok === false, ...(truncated ? { truncated: true } : {}) },
             })
+            options.onAppended?.(item)
           })
         },
       }

@@ -161,6 +161,13 @@ export interface ApprovalOutputInput {
   readonly completedAt: string
 }
 
+/**
+ * 到期裁决写回的结果正文：没有执行、也不会执行的那次调用，模型只能看到这一点。
+ *
+ * 与服务端确认链路的码同一套词表（`CONFIRMATION_EXPIRED`），不是这个文件自造的。
+ */
+export const EXPIRED_APPROVAL_OUTPUT = '{"ok":false,"code":"CONFIRMATION_EXPIRED"}'
+
 export interface ConversationFilter {
   readonly actorId?: string
   readonly limit?: number
@@ -541,4 +548,14 @@ export interface RunStore {
    * 同一事务。output 那条靠 `(conversation_id, call_id)` 唯一约束幂等（`INSERT OR IGNORE`）。
    */
   recordApprovalOutput(input: ApprovalOutputInput): Promise<boolean>
+  /**
+   * 把到期的待批条目收成 `expired`，并给每条补一条 `CONFIRMATION_EXPIRED` 结果。
+   *
+   * 每条条目一个事务：条件更新（`WHERE approval_status='pending'`）与结果写入同生同死。
+   * 0 行改动说明别人已经定过（人批了、或另一个进程先扫到），那条整条跳过——
+   * 「状态改了但没有结果」和「有结果但状态还是 pending」都是坏账，所以两者不拆开写。
+   *
+   * 返回这一轮真正收掉的条数。
+   */
+  expireDueApprovals(now: number): Promise<number>
 }

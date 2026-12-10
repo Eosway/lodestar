@@ -1219,7 +1219,8 @@ describe('compose: periodic reconcile, where orphan runs really accumulate', () 
       scheduler,
     })
 
-    expect(scheduler.intervals).toEqual([50])
+    // 两个定时器：对账（50）与审批到期扫描（缺省 60000）。顺序即装配顺序。
+    expect(scheduler.intervals).toEqual([50, 60_000])
     // 启动那一次已经跑过：这里补一条「上一个进程/客户端中止后留下」的孤儿。
     await store.create({
       id: 'orphan',
@@ -1269,7 +1270,8 @@ describe('compose: periodic reconcile, where orphan runs really accumulate', () 
       scheduler,
     })
 
-    expect(scheduler.intervals).toEqual([])
+    // 对账不排定时器（`0` = 只跑启动那一次）；审批到期扫描与它无关，照常排上。
+    expect(scheduler.intervals).toEqual([60_000])
     expect(composed.reconcileLoop.running).toBe(false)
   })
 
@@ -1286,9 +1288,10 @@ describe('compose: periodic reconcile, where orphan runs really accumulate', () 
         scheduler,
       })
 
-      expect(scheduler.intervals).toEqual([50])
+      expect(scheduler.intervals).toEqual([50, 60_000])
       await started.close()
-      expect(scheduler.cleared).toHaveLength(1)
+      // 两个定时器各停一次：对账与审批到期扫描都在关库之前停。
+      expect(scheduler.cleared).toHaveLength(2)
 
       // 停掉之后即使定时器还握着旧的 handler，也不该再跑一轮、更不该打「完成」。
       scheduler.fire()

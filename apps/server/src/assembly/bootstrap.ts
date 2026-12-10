@@ -120,6 +120,12 @@ export async function bootstrap(env: EnvSource, deps: BootstrapDeps = {}): Promi
       } catch (error) {
         failure = error
       }
+      // 审批到期扫描同一个理由：库马上要关，它再 tick 一次只会拿到已关闭的句柄。
+      try {
+        built.approvalSweeper.stop()
+      } catch (error) {
+        failure ??= error
+      }
       try {
         await built.app.close()
       } catch (error) {
@@ -157,6 +163,11 @@ export async function bootstrap(env: EnvSource, deps: BootstrapDeps = {}): Promi
       started?.reconcileLoop.stop()
     } catch {
       // 停不掉的定时器没有补救动作，原始错误优先。
+    }
+    try {
+      started?.approvalSweeper.stop()
+    } catch {
+      // 同上：两个定时器各自尽力停，原始错误优先。
     }
     if (app !== undefined) await app.close().catch(() => {})
     await releaseQuietly(store)

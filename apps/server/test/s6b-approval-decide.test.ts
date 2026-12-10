@@ -178,7 +178,7 @@ async function createLoop(target: RunStore = new MemoryRunStore()): Promise<Loop
     systemPrompt: '你是航标',
     confirmationSecret: SECRET,
     confirmations: hub,
-    approvalRequester: (runId: string) => createApprovalRequester({ store, suspender: hub, runId }),
+    approvalRequester: (runId: string) => createApprovalRequester({ store, suspender: hub, runId, approvalTtlMs: 120_000 }),
     // 与 compose 同一条接线：续做那一轮要能把条目读回来，否则模型看到的上下文是空的。
     items: { load: (conversationId: string) => loadConversationItems(store, conversationId) },
     // 续做那一半：库与密钥都由装配方给，runner 自己不读 env。

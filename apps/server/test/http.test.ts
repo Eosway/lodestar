@@ -1489,11 +1489,21 @@ describe('an expired confirmation ends the run and unlocks the conversation', ()
 
         // 完整 run_events：逐条 type/payload（时间戳不参与断言）。
         const events = await store.events(runId)
-        expect(events.map((event) => event.type)).toEqual(['run.start', 'confirmation.required', 'confirmation.expired', 'tool.end', 'run.end'])
+        // 条目通告也在同一条流里：这一轮的 user 条目先写、assistant 条目在收口时写，
+        // 所以两端各有一帧 `item.appended`（载荷只有形状，没有正文）。
+        expect(events.map((event) => event.type)).toEqual([
+          'item.appended',
+          'run.start',
+          'confirmation.required',
+          'confirmation.expired',
+          'tool.end',
+          'run.end',
+          'item.appended',
+        ])
         // eslint-disable-next-line no-console -- 判据 4 要求把完整 run_events 打印出来存档
         console.log(`[判据4 ${_name} run_events]`, JSON.stringify(events.map((event) => ({ type: event.type, payload: event.payload }))))
 
-        const [start, required, expired, toolEnd, end] = events
+        const [, start, required, expired, toolEnd, end] = events
         expect(start.payload).toMatchObject({ conversationId, actor: { id: 'u1', name: 'alice' } })
         expect(required.payload).toMatchObject({ stepIndex: 1, tool: 'alarm.close', riskLevel: 'R2', argsRedacted: { items: [] } })
         expect(typeof (required.payload as { expiresAt?: unknown }).expiresAt).toBe('string')

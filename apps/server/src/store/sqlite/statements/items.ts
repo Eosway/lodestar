@@ -160,3 +160,52 @@ export function selectRunByTriggerItem(deps: ItemStatements, itemId: string): st
   const id = row?.id
   return typeof id === 'string' ? id : undefined
 }
+
+/** 待批且已过期的那些 `function_call`：sweeper 一轮的输入。按会话与源序排，结果稳定。 */
+export function selectExpiredPendingApprovals(deps: ItemStatements, now: number): readonly ItemRow[] {
+  return deps.db
+    .prepare(
+      "SELECT * FROM items WHERE type = 'function_call' AND approval_status = 'pending' AND approval_expires_at IS NOT NULL AND approval_expires_at <= ? ORDER BY conversation_id ASC, seq ASC"
+    )
+    .all(now) as unknown as ItemRow[]
+}
+
+/** 条件更新成 `expired`：0 行即已被别人定过，调用方据此整条跳过。 */
+export function expireApprovalRow(deps: ItemStatements, input: { itemId: string; now: number }): boolean {
+  const result = deps.db
+    .prepare(
+      "UPDATE items SET approval_status = 'expired', approval_decided_at = ?, approval_decided_by = 'system' WHERE id = ? AND approval_status = 'pending'"
+    )
+    .run(input.now, input.itemId)
+  return Number(result.changes) > 0
+}
+
+/**
+ * 写一条 `function_call_output`（`(conversation_id, call_id)` 已存在则什么都不做）。
+ *
+ * 列名与值各有 14 个，必须一一对齐——这里曾经多给一个 `NULL`，而那条路只在 sqlite 上跑，
+ * 内存实现全绿掩盖了它。要改这段，先想清楚 `role`/四个审批列为什么是 `NULL`。
+ */
+export function insertOutputIgnore(
+  deps: ItemStatements,
+  input: { conversationId: string; runId: string | null; callId: string; payload: string; at: number }
+): boolean {
+  const result = deps.db
+    .prepare(
+      `INSERT OR IGNORE INTO items (id, conversation_id, run_id, seq, type, role, call_id, payload,
+         created_at, completed_at, approval_status, approval_expires_at, approval_decided_at, approval_decided_by)
+       VALUES (?, ?, ?, (SELECT COALESCE(MAX(seq), -1) + 1 FROM items WHERE conversation_id = ?),
+         'function_call_output', NULL, ?, ?, ?, ?, NULL, NULL, NULL, NULL)`
+    )
+    .run(
+      newItemId('function_call_output', randomUUID()),
+      input.conversationId,
+      input.runId,
+      input.conversationId,
+      input.callId,
+      input.payload,
+      input.at,
+      input.at
+    )
+  return Number(result.changes) > 0
+}

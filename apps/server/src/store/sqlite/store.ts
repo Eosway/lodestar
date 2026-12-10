@@ -7,6 +7,7 @@ import { TERMINAL_STATUSES, newItemId, type Item, type TaskStatus } from '@eoswa
 
 import { acquireDatabaseLock, type DbLock, type DbLockLogger } from '../../db-lock.js'
 import { RunAlreadyTerminalError } from '../errors.js'
+import { EXPIRED_APPROVAL_OUTPUT } from '../types.js'
 import type {
   ApprovalDecisionInput,
   ApprovalDecisionOutcome,
@@ -61,9 +62,12 @@ import {
 import {
   countPendingApprovals,
   decideApprovalRow,
+  expireApprovalRow,
   insertItem,
+  insertOutputIgnore,
   listItems,
   selectApprovalTarget,
+  selectExpiredPendingApprovals,
   selectItem,
   selectRunByTriggerItem,
   upsertApprovalItem,
@@ -662,36 +666,51 @@ export class SqliteRunStore implements RunStore {
     let inserted = false
     this.#write('recordApprovalOutput', () => {
       inserted = this.#transaction(() => {
-        const row = this.#db
-          .prepare(
-            `INSERT OR IGNORE INTO items (id, conversation_id, run_id, seq, type, role, call_id, payload,
-               created_at, completed_at, approval_status, approval_expires_at, approval_decided_at, approval_decided_by)
-             VALUES (?, ?, ?, (SELECT COALESCE(MAX(seq), -1) + 1 FROM items WHERE conversation_id = ?),
-               'function_call_output', NULL, ?, ?, ?, ?, NULL, NULL, NULL, NULL)`
-          )
-          .run(
-            newItemId('function_call_output', randomUUID()),
-            input.conversationId,
-            input.runId,
-            input.conversationId,
-            input.callId,
-            serializePayload({
-              output: input.output,
-              is_error: input.isError,
-              ...(input.truncated === true ? { truncated: true } : {}),
-            }),
-            Date.parse(input.completedAt) || Date.now(),
-            Date.parse(input.completedAt) || Date.now()
-          )
+        const at = Date.parse(input.completedAt) || Date.now()
+        const written = insertOutputIgnore(this.#items(), {
+          conversationId: input.conversationId,
+          runId: input.runId,
+          callId: input.callId,
+          payload: serializePayload({
+            output: input.output,
+            is_error: input.isError,
+            ...(input.truncated === true ? { truncated: true } : {}),
+          }),
+          at,
+        })
         // `completed_at` 与 output 同生同死：只有一半的条目在重放时要么像「还在等结果」，
         // 要么像一条没有正文的交换。
-        this.#db
-          .prepare('UPDATE items SET completed_at = ? WHERE id = ? AND completed_at IS NULL')
-          .run(Date.parse(input.completedAt) || Date.now(), input.itemId)
-        return Number(row.changes) > 0
+        this.#db.prepare('UPDATE items SET completed_at = ? WHERE id = ? AND completed_at IS NULL').run(at, input.itemId)
+        return written
       })
     })
     return inserted
+  }
+
+  /**
+   * 到期扫描：每条过期条目一个事务（条件更新 + 写结果）。
+   *
+   * 事务粒度是**一条**而不是整轮：一条被别人抢先定过时只需要跳过它，不该把这一轮里
+   * 其它已经可以收掉的条目一起回滚。
+   */
+  async expireDueApprovals(now: number): Promise<number> {
+    let expired = 0
+    this.#write('expireDueApprovals', () => {
+      for (const row of selectExpiredPendingApprovals(this.#items(), now)) {
+        this.#transaction(() => {
+          if (!expireApprovalRow(this.#items(), { itemId: row.id, now })) return
+          insertOutputIgnore(this.#items(), {
+            conversationId: row.conversation_id,
+            runId: row.run_id,
+            callId: row.call_id ?? '',
+            payload: serializePayload({ output: EXPIRED_APPROVAL_OUTPUT, is_error: true }),
+            at: now,
+          })
+          expired += 1
+        })
+      }
+    })
+    return expired
   }
 
   /** 会话与它的首条 `system` 同一事务：只有会话没有 system 等于当场破掉不变式 1。 */

@@ -3,6 +3,9 @@ import { isIP } from 'node:net'
 import { confirmationSecretState, CONFIRMATION_SECRET_MAX_BYTES, normalizeConfirmationSecret, type ConfirmationSecretState } from '@eosway/lodestar-runtime'
 
 import {
+  APPROVAL_LIMITS,
+  APPROVAL_SWEEP_RANGE,
+  APPROVAL_TTL_RANGE,
   DEFAULT_DATABASE_PATH,
   EnvError,
   HISTORY_INJECTION,
@@ -58,6 +61,10 @@ export interface ServerSettings {
   readonly maxToolCalls: number
   /** 周期对账的间隔（毫秒）：`0` = 只跑启动那一次，与改造前行为一致。 */
   readonly reconcileIntervalMs: number
+  /** 待审批条目的存活时长（毫秒）：资产没显式写 `ttlSeconds` 时用它。 */
+  readonly approvalTtlMs: number
+  /** 到期扫描的周期（毫秒）。 */
+  readonly approvalSweepMs: number
   readonly logLevel: string
   readonly devIdentity: DevIdentitySettings
   readonly model: ModelConfig
@@ -236,6 +243,11 @@ export function readSettings(env: EnvSource): ParsedSettings {
   const historyMaxMessages = readBoundedInteger(env, 'LODESTAR_HISTORY_MAX_MESSAGES', HISTORY_LIMITS.maxMessages, { min: 2 }, warnings)
   const historyMaxBytes = readBoundedInteger(env, 'LODESTAR_HISTORY_MAX_BYTES', HISTORY_LIMITS.maxBytes, { min: 1 }, warnings)
 
+  // 审批的两个时间量：上下界都不许放开（见 `APPROVAL_LIMITS` 的注释），
+  // 越界说明配置的人以为这两个数是「随便填的毫秒」——必须当场拒绝。
+  const approvalTtlMs = readBoundedInteger(env, 'LODESTAR_APPROVAL_TTL_MS', APPROVAL_LIMITS.ttlMs, APPROVAL_TTL_RANGE, warnings)
+  const approvalSweepMs = readBoundedInteger(env, 'LODESTAR_APPROVAL_SWEEP_MS', APPROVAL_LIMITS.sweepMs, APPROVAL_SWEEP_RANGE, warnings)
+
   const logLevel = requireEnum(env, LOG_LEVEL, env.LOG_LEVEL)
 
   // 空串（引用未定义变量就是空串）与纯空白等同「未配置」：空密钥等于公开密钥，模型可以自己铸牌。
@@ -279,6 +291,8 @@ export function readSettings(env: EnvSource): ParsedSettings {
       runTimeoutMs,
       maxToolCalls,
       reconcileIntervalMs,
+      approvalTtlMs,
+      approvalSweepMs,
       logLevel,
       devIdentity: {
         // 未设置才用默认；显式写成空白等于「配了一个没有名字的身份」，属于配置错误。

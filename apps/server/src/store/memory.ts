@@ -4,6 +4,7 @@ import { isTerminal, newItemId } from '@eosway/lodestar-spec'
 import type { Item } from '@eosway/lodestar-spec'
 
 import { RunAlreadyTerminalError } from './errors.js'
+import { EXPIRED_APPROVAL_OUTPUT } from './types.js'
 import type {
   ConfirmationRecord,
   ConfirmationWriteDecision,
@@ -372,6 +373,44 @@ export class MemoryRunStore implements RunStore {
     if (callIndex >= 0) stored[callIndex] = { ...stored[callIndex], completed_at: Date.parse(input.completedAt) || Date.now() }
     this.#items.set(input.conversationId, stored)
     return true
+  }
+
+  /**
+   * 到期扫描（内存版）：判断与 sqlite 版逐条对齐。
+   *
+   * 一次 `await` 都没有，所以「条件更新 + 写结果」在这里天然是原子的；sqlite 那边
+   * 靠一条一行的事务保证同一件事。已被别人定过的行整条跳过——两实现都必须做到，
+   * 否则「approve 与到期同时发生」会写出两条互相矛盾的结果。
+   */
+  async expireDueApprovals(now: number): Promise<number> {
+    let expired = 0
+    for (const [conversationId, stored] of [...this.#items]) {
+      for (const item of [...stored]) {
+        if (item.type !== 'function_call' || item.approval_status !== 'pending') continue
+        const expiresAt = item.approval_expires_at
+        if (expiresAt === null || expiresAt > now) continue
+
+        const index = stored.indexOf(item)
+        if (index < 0) continue
+        stored[index] = { ...item, approval_status: 'expired', approval_decided_at: now, approval_decided_by: 'system' }
+        const callId = item.call_id
+        const hasOutput = callId !== null && stored.some((entry) => entry.type === 'function_call_output' && entry.call_id === callId)
+        if (!hasOutput && callId !== null) {
+          stored.push(
+            this.#nextItem({
+              conversationId,
+              runId: item.run_id,
+              type: 'function_call_output',
+              callId,
+              payload: { output: EXPIRED_APPROVAL_OUTPUT, is_error: true },
+            })
+          )
+        }
+        expired += 1
+      }
+      this.#items.set(conversationId, stored)
+    }
+    return expired
   }
 
   /** 落一条待审批的 `function_call`：同 `callId` 已有就只更新审批列，不新铸 `seq`。 */

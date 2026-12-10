@@ -26,6 +26,7 @@ import type { ServerLogger } from '../logging.js'
 import { createModelService } from '../model.js'
 import { BASE_SYSTEM_PROMPT } from '../prompt.js'
 import { startReconcileLoop, type ReconcileLoop, type ReconcileScheduler } from '../reconcile-loop.js'
+import { startApprovalSweeper, type ApprovalSweeper } from '../run/approval-sweeper.js'
 import { RunHub, type ConfirmationWiring, type RunTask } from '../run/index.js'
 import { scopeLog } from '../scope-policy.js'
 import type { RunStore } from '../store/index.js'
@@ -42,8 +43,10 @@ export interface ComposeInput {
   readonly capset: LoadedCapset
   readonly store: RunStore
   readonly logger: ServerLogger
-  /** 注入定时器：周期对账的用例不该等真实时钟。 */
+  /** 注入定时器：周期对账与审批到期扫描的用例都不该等真实时钟。 */
   readonly scheduler?: ReconcileScheduler
+  /** 注入时钟：审批到期判据是绝对时刻，用例要能直接把它拨过去。 */
+  readonly now?: () => number
 }
 
 /** 装配产物：全部依赖都在这里，测试不需要起端口也不需要模型。 */
@@ -71,6 +74,8 @@ export interface Composed {
   readonly maxToolCalls: number
   /** 周期对账句柄：关停链路里要 `stop()`，否则定时器会在库关掉之后继续 tick。 */
   readonly reconcileLoop: ReconcileLoop
+  /** 审批到期扫描句柄：与对账同批启停（同一个理由：库关掉之后不许再 tick）。 */
+  readonly approvalSweeper: ApprovalSweeper
 }
 
 /**
@@ -193,7 +198,7 @@ export async function compose(input: ComposeInput): Promise<Composed> {
   // 正文**不进**事件流、也不从审计事件取（审计写在 clamp 之前，看不到模型实际收到的那份）。
   // 条目流那一侧：`function_call` 与 `function_call_output` 由同一个串行队列写，
   // 一次调用两条记录因此不会换序。
-  const items = createItemsRecorder({ store, logger })
+  const items = createItemsRecorder({ store, logger, onAppended: (item) => hub.itemAppended(item) })
   const toolResultRecorder = (runId: string): ToolResultRecorder => {
     // 两条出口共用一次回调：`tool_invocations` 的正文列与 `items` 的 output 条目要写同一份
     // 模型可见文本，各自再取一次就会分叉。
@@ -239,7 +244,20 @@ export async function compose(input: ComposeInput): Promise<Composed> {
     toolCallRecorder: (runId: string) => items.toolCall(runId),
     // 需要人批的调用：把「有人要批」写成待批条目，再让这一轮停在原地（Hub 置标记后 abort，
     // 收口把这次 abort 读成 completed）。Hub 先建好，所以这里能直接问它要 `suspendForApproval`。
-    approvalRequester: (runId: string) => createApprovalRequester({ store, suspender: hub, runId, logger }),
+    approvalRequester: (runId: string) =>
+      createApprovalRequester({
+        store,
+        suspender: hub,
+        runId,
+        logger,
+        // 资产显式写了 `ttlSeconds` 就听资产的，否则听 `LODESTAR_APPROVAL_TTL_MS`：
+        // runtime 递来的 `draft.expiresAt` 已经把两者拍成了一个时刻，反推不出来源。
+        approvalTtlMs: settings.approvalTtlMs,
+        manifestTtlMs: (toolName: string) => {
+          const seconds = registry.get(toolName)?.manifest.confirmation?.ttlSeconds
+          return seconds === undefined ? undefined : seconds * 1000
+        },
+      }),
     // 续做要读那条被触发的条目、写它的 output、再铸一枚新令牌：密钥与库都在这里，
     // runner 因此一次 env 都不用读（与 `confirmationSecret` 同一条分工）。
     approval: { store, ...(secret === undefined ? {} : { secret }), logger },
@@ -274,6 +292,17 @@ export async function compose(input: ComposeInput): Promise<Composed> {
     logger.info({ dimension: 'reconcile', intervalMs: settings.reconcileIntervalMs }, '周期对账已启用')
   }
 
+  // 审批到期扫描：**独立**定时器，不挂在 reconcile 那个闭包上——对账按「有活跃 run 才扫」跳过空窗，
+  // 而待批条目恰恰出现在空窗里（那一轮早就停下来等人了）。
+  const approvalSweeper = startApprovalSweeper({
+    store,
+    intervalMs: settings.approvalSweepMs,
+    logger,
+    ...(input.scheduler === undefined ? {} : { scheduler: input.scheduler }),
+    ...(input.now === undefined ? {} : { now: input.now }),
+  })
+  logger.info({ dimension: 'approval', intervalMs: settings.approvalSweepMs, ttlMs: settings.approvalTtlMs }, '审批到期扫描已启用')
+
   return {
     settings,
     store,
@@ -294,5 +323,6 @@ export async function compose(input: ComposeInput): Promise<Composed> {
     runTimeoutMs: settings.runTimeoutMs,
     maxToolCalls: settings.maxToolCalls,
     reconcileLoop,
+    approvalSweeper,
   }
 }

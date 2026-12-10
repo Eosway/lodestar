@@ -29,10 +29,23 @@ export interface ApprovalRequesterOptions {
   readonly suspender: ApprovalSuspender
   readonly runId: string
   readonly logger?: ItemsRecorderLogger
+  /** 资产没显式写 `ttlSeconds` 时用的存活时长（毫秒），来自 `LODESTAR_APPROVAL_TTL_MS`。 */
+  readonly approvalTtlMs: number
+  /**
+   * 资产自己声明的 `ttlSeconds`（毫秒）；`undefined` 表示没声明。
+   *
+   * 由装配方提供（它手里才有工具清单）：runtime 递来的 `draft.expiresAt` 已经把
+   * 「manifest 还是运行期默认」拍成了一个绝对时刻，服务端从它反推不出来源，
+   * 所以这里重新按名字问一次——**显式声明优先，没声明才用服务端配置**。
+   */
+  readonly manifestTtlMs?: (toolName: string) => number | undefined
+  /** 注入时钟：到期是绝对时刻，测试要能不睡真实时间就检查它。 */
+  readonly now?: () => number
 }
 
 export function createApprovalRequester(options: ApprovalRequesterOptions): ApprovalRequester {
-  const { store, suspender, runId, logger } = options
+  const { store, suspender, runId, logger, approvalTtlMs } = options
+  const now = options.now ?? (() => Date.now())
 
   return {
     async request(draft: ApprovalDraft): Promise<void> {
@@ -45,12 +58,18 @@ export function createApprovalRequester(options: ApprovalRequesterOptions): Appr
         throw new Error(`approvalRequester: run 没有会话，无法挂起审批：${runId}`)
       }
 
+      // 到期时刻在这里定，不取 `draft.expiresAt`：那一份是 runtime 按「manifest 或它自己的
+      // 默认等待时长」拍的绝对时刻，服务端分不出这两种来源，也就没法让配置键真正生效。
+      // 规则与卡面一致：资产显式写了 `ttlSeconds` 就听资产的，否则听 `LODESTAR_APPROVAL_TTL_MS`。
+      const manifestTtlMs = options.manifestTtlMs?.(draft.tool)
+      const ttlMs = manifestTtlMs ?? approvalTtlMs
+
       await store.requestApproval({
         conversationId,
         runId,
         callId: draft.toolCallId,
         payload: { name: draft.tool, arguments: draft.argumentsJson },
-        expiresAt: draft.expiresAt,
+        expiresAt: now() + ttlMs,
       })
 
       const suspended = suspender.suspendForApproval(runId, draft.toolCallId)
