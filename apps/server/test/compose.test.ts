@@ -460,6 +460,33 @@ describe('compose: numeric setting boundaries, where blank is not absent and ill
     expect(parsed.warnings[0]).toContain('8080')
   })
 
+  it('the context ceiling reaches the runner assembly, so a conversation that fits at 8192 is refused there (D1)', async () => {
+    const store = new MemoryRunStore()
+    await store.createConversationWithSystem(
+      { id: 'conv-big', actorId: 'u1', createdAt: '2026-12-10T00:00:00.000Z' },
+      {
+        conversationId: 'conv-big',
+        runId: null,
+        type: 'system',
+        payload: { content: '你是航标' },
+      }
+    )
+    // 20000 字节的一条消息：8192 装不下，262144 装得下。
+    await store.appendItemDraft({ conversationId: 'conv-big', runId: null, type: 'message', role: 'user', payload: { content: 'x'.repeat(20_000) } })
+
+    const tight = await compose({
+      settings: settingsFrom(env({ LODESTAR_CONTEXT_MAX_BYTES: '8192' })),
+      capset: fakeCapset(),
+      store,
+      logger: asLogger(new FakeLogger()),
+    })
+    const loaded = await tight.runnerOptions.items?.load('conv-big')
+    expect(loaded?.overflow).toBe(true)
+
+    const loose = await compose({ settings: settingsFrom(env()), capset: fakeCapset(), store, logger: asLogger(new FakeLogger()) })
+    expect((await loose.runnerOptions.items?.load('conv-big'))?.overflow).toBe(false)
+  })
+
   it('pure whitespace equals an empty string, and each of the three numeric variables leaves one warning', () => {
     const parsed = readSettings(env({ PORT: '   ', LODESTAR_RUN_TIMEOUT_MS: ' ', LODESTAR_MAX_TOOL_CALLS: '\t' }))
     expect(parsed.settings.port).toBe(8080)

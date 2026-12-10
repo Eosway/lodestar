@@ -104,11 +104,15 @@ function scriptedStream(contexts: unknown[]): StreamFn {
         result: async () => assistant([{ type: 'toolCall', id: 'call-1', name: 'alarm.close', arguments: ARGS as never }]),
       }
     }
+    const reply = params.signal?.aborted === true ? '已中止' : '已经关掉了。'
     return {
       async *[Symbol.asyncIterator]() {
-        // 同上。
+        // 这一轮要真的流一段正文：`run.end` 之后的答复由 `message.delta` 累出来，
+        // 不给 delta 的话库里的答复只会是「本轮没有文字答复。」，测不出「模型答了什么」。
+        yield { type: 'start', partial: assistant([]) }
+        yield { type: 'text_delta', partial: assistant([{ type: 'text', text: reply }]), delta: reply }
       },
-      result: async () => assistant([{ type: 'text', text: params.signal?.aborted === true ? '已中止' : '已经关掉了。' }], 'stop'),
+      result: async () => assistant([{ type: 'text', text: reply }], 'stop'),
     }
   }) as unknown as StreamFn
 }
@@ -310,6 +314,38 @@ describe('approving or rejecting a pending call', () => {
     expect(outputs).toHaveLength(1)
     expect((outputs[0].payload as { output?: string }).output).toBe('{"ok":false,"code":"USER_REJECTED"}')
     expect((outputs[0].payload as { is_error?: boolean }).is_error).toBe(true)
+    expect(loop.requests.count).toBe(0)
+  })
+
+  it('judge 7 (D2): a rejected round still settles as completed and its answer is the model reply, not an error', async () => {
+    const loop = await createLoop()
+    const suspended = await suspendOnce(loop)
+
+    const accepted = await loop.approve(CONVERSATION_ID, suspended.itemId, 'reject')
+    expect(accepted.statusCode).toBe(202)
+    const newRunId = accepted.body.runId as string
+    await waitTerminal(loop, newRunId)
+
+    // 驳回是**预期内的业务结果**：模型拿到 `{"ok":false,"code":"USER_REJECTED"}` 继续答，
+    // 于是这一轮既没有失败的调用、也没有失败的原因，终态必须是 Completed。
+    const run = await loop.store.get(newRunId)
+    expect(run?.status).toBe('Completed')
+    expect(run?.errorCode).toBeUndefined()
+
+    const round = (await loop.store.events(newRunId)).filter((event) => event.type === 'run.end')
+    expect(round.map((event) => (event.payload as { status?: string }).status)).toEqual(['completed'])
+
+    // 尾部答复是模型的正文，不是 `执行出错（INTERNAL）。`。
+    const items = await loop.store.items(CONVERSATION_ID)
+    const answer = items.filter((item) => item.type === 'message' && item.role === 'assistant').at(-1)
+    const text = String((answer?.payload as { content?: string }).content ?? '')
+    expect(text).toContain('已经关掉了。')
+    expect(text).not.toContain('执行出错')
+
+    // 库里的驳回结果仍是唯一一条、逐字节就是那一句。
+    const outputs = items.filter((item) => item.type === 'function_call_output' && item.call_id === suspended.callId)
+    expect(outputs).toHaveLength(1)
+    expect((outputs[0].payload as { output?: string }).output).toBe('{"ok":false,"code":"USER_REJECTED"}')
     expect(loop.requests.count).toBe(0)
   })
 

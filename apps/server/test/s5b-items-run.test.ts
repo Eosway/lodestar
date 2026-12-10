@@ -294,6 +294,8 @@ describe('/runs 走 items', () => {
       identity: createHeaderIdentityResolver(),
       heartbeatMs: 60000,
       logger: false,
+      // 上限显式钉住 8192：这条用例要证的是「装不下就 413」，不是「runtime 的缺省是多少」。
+      contextMaxBytes: 8_192,
       createTask: () => async (_input, emit) => {
         upstream += 1
         emit({ v: 1, runId: 'unused', type: 'run.end', at: AT, payload: { status: 'completed' } } as never)
@@ -311,6 +313,43 @@ describe('/runs 走 items', () => {
     expect(response.statusCode).toBe(413)
     expect((response.json() as { error?: string }).error).toBe('context_overflow')
     expect(upstream).toBe(0)
+  })
+
+  it('lets the same conversation through when the cap is raised above the runtime default (D1)', async () => {
+    const store = new MemoryRunStore()
+    const hub = new RunHub({ store })
+    await store.createConversationWithSystem(conversation('conv-big'), {
+      conversationId: 'conv-big',
+      runId: null,
+      type: 'system',
+      payload: { content: '你是航标' },
+    })
+    // 同一个 20000 字节的问题：上一条用例在 8192 下 413，这里在 262144 下必须放行。
+    await store.appendItemDraft({ conversationId: 'conv-big', runId: null, type: 'message', role: 'user', payload: { content: 'x'.repeat(20_000) } })
+
+    let upstream = 0
+    const instance = createHttpServer({
+      hub,
+      identity: createHeaderIdentityResolver(),
+      heartbeatMs: 60000,
+      logger: false,
+      contextMaxBytes: 262_144,
+      createTask: () => async (_input, emit) => {
+        upstream += 1
+        emit({ v: 1, runId: 'unused', type: 'run.end', at: AT, payload: { status: 'completed' } } as never)
+      },
+    })
+    app.push(instance)
+
+    const response = await instance.inject({
+      method: 'POST',
+      url: '/runs',
+      payload: { input: '第二问', conversationId: 'conv-big' },
+      headers: { authorization: 'Bearer alice-token', 'x-lodestar-user': 'v1;id=u1;u=alice', 'x-lodestar-permissions': 'alarm:read' },
+    })
+
+    expect(response.statusCode).toBe(202)
+    expect(upstream).toBe(1)
   })
 
   it('carries conversationId in the 202 body when there is a conversation, and omits the key when there is not', async () => {
@@ -346,5 +385,46 @@ describe('/runs 走 items', () => {
     // 给它足够的机会去写（队列是异步的）：写不进去才算过。
     await new Promise((resolve) => setTimeout(resolve, 30))
     expect(await itemsOf(tools.store, 'conv-1')).toEqual([])
+  })
+})
+
+describe('the context ceiling reaches the runner assembly (D1)', () => {
+  async function seeded(): Promise<MemoryRunStore> {
+    const store = new MemoryRunStore()
+    await store.createConversationWithSystem(conversation('conv-big'), {
+      conversationId: 'conv-big',
+      runId: null,
+      type: 'system',
+      payload: { content: '你是航标' },
+    })
+    // 20000 字节：8192 装不下，262144 装得下。
+    await store.appendItemDraft({ conversationId: 'conv-big', runId: null, type: 'message', role: 'user', payload: { content: 'x'.repeat(20_000) } })
+    return store
+  }
+
+  function runnerWith(store: MemoryRunStore, contextMaxBytes?: number) {
+    return createAgentRunner({
+      registry: new ToolRegistry(),
+      createTransport: () => transportOf(),
+      audit: new RunStoreAuditSink(store),
+      task: { status: 'Running', granularity: 'C2' },
+      model: fakeModel,
+      streamFn: (() => undefined) as unknown as StreamFn,
+      systemPrompt: '你是航标',
+      // 预检故意用**缺省**预算：这条用例要证的是「`createAgent` 自己拿到了上限」，
+      // 不是「预检会拦」——预检那条路另有用例（HTTP 413）。
+      items: { load: (conversationId: string) => loadConversationItems(store, conversationId) },
+      ...(contextMaxBytes === undefined ? {} : { contextMaxBytes }),
+    } satisfies AgentRunnerOptions)
+  }
+
+  it('refuses the session under an 8192 cap and lets the same session through at the default', async () => {
+    const store = await seeded()
+    const tight = runnerWith(store, 8_192)('run-tight', identity, { conversationId: 'conv-big' })
+    await expect(tight('问', () => undefined, new AbortController().signal)).rejects.toThrow('context_overflow')
+
+    // 缺省（262144）下同一批条目照常组装：上限是个数，不是把会话写死成装不下。
+    const loose = runnerWith(store)('run-loose', identity, { conversationId: 'conv-big' })
+    await expect(loose('问', () => undefined, new AbortController().signal)).resolves.toBeUndefined()
   })
 })

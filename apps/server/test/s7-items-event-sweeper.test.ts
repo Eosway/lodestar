@@ -291,6 +291,20 @@ describe('the two approval clocks are configuration, not magic numbers', () => {
   })
 })
 
+describe('the context ceiling is configuration, not a magic number (D1)', () => {
+  it('defaults to 262144 and refuses anything outside 8192..4194304 with the range in the message', () => {
+    expect(readSettings(env()).settings.contextMaxBytes).toBe(262_144)
+
+    for (const bad of ['0', 'abc', '8191', '4194305', '1e6']) {
+      expect(() => readSettings(env({ LODESTAR_CONTEXT_MAX_BYTES: bad })).settings).toThrow(EnvError)
+      // 报错必须带范围：运维要照着这句话改，不是去搜文档。
+      expect(() => readSettings(env({ LODESTAR_CONTEXT_MAX_BYTES: bad })).settings).toThrow('8192..4194304')
+    }
+    // 显式配置生效：值原样进 settings，不被缺省值盖掉。
+    expect(readSettings(env({ LODESTAR_CONTEXT_MAX_BYTES: '131072' })).settings.contextMaxBytes).toBe(131_072)
+  })
+})
+
 /** 条目写入失败一次的内存库：钉住「通告跟着写入走，不跟着尝试走」。 */
 class FailingItemStore extends MemoryRunStore {
   #failNext = true

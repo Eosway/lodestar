@@ -5,6 +5,8 @@ import { confirmationSecretState, CONFIRMATION_SECRET_MAX_BYTES, normalizeConfir
 import {
   APPROVAL_LIMITS,
   APPROVAL_SWEEP_RANGE,
+  CONTEXT_LIMITS,
+  CONTEXT_MAX_BYTES_RANGE,
   APPROVAL_TTL_RANGE,
   DEFAULT_DATABASE_PATH,
   EnvError,
@@ -56,6 +58,8 @@ export interface ServerSettings {
   readonly approvalTtlMs: number
   /** 到期扫描的周期（毫秒）。 */
   readonly approvalSweepMs: number
+  /** 一轮上下文的上限（字节）：组装与 HTTP 预检共用的同一个数。 */
+  readonly contextMaxBytes: number
   readonly logLevel: string
   readonly devIdentity: DevIdentitySettings
   readonly model: ModelConfig
@@ -228,6 +232,9 @@ export function readSettings(env: EnvSource): ParsedSettings {
   // 越界说明配置的人以为这两个数是「随便填的毫秒」——必须当场拒绝。
   const approvalTtlMs = readBoundedInteger(env, 'LODESTAR_APPROVAL_TTL_MS', APPROVAL_LIMITS.ttlMs, APPROVAL_TTL_RANGE, warnings)
   const approvalSweepMs = readBoundedInteger(env, 'LODESTAR_APPROVAL_SWEEP_MS', APPROVAL_LIMITS.sweepMs, APPROVAL_SWEEP_RANGE, warnings)
+  // 上下文上限：组装（`toModelItems` 的 `budget.maxBytes`）与 HTTP 预检用同一个数，
+  // 否则会出现「预检放行、真组装溢出」的两套说法。
+  const contextMaxBytes = readBoundedInteger(env, 'LODESTAR_CONTEXT_MAX_BYTES', CONTEXT_LIMITS.maxBytes, CONTEXT_MAX_BYTES_RANGE, warnings)
 
   const logLevel = requireEnum(env, LOG_LEVEL, env.LOG_LEVEL)
 
@@ -270,6 +277,7 @@ export function readSettings(env: EnvSource): ParsedSettings {
       reconcileIntervalMs,
       approvalTtlMs,
       approvalSweepMs,
+      contextMaxBytes,
       logLevel,
       devIdentity: {
         // 未设置才用默认；显式写成空白等于「配了一个没有名字的身份」，属于配置错误。

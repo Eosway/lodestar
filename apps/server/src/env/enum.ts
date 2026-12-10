@@ -70,6 +70,18 @@ export const APPROVAL_TTL_RANGE = { min: 1, max: 86_400_000 } as const
 export const APPROVAL_SWEEP_RANGE = { min: 1_000, max: 3_600_000 } as const
 
 /**
+ * 上下文组装的上限（字节）：`toModelItems` 的 `budget.maxBytes`。
+ *
+ * 缺省 262144（256 KiB）与 runtime 的 `DEFAULT_ASSEMBLE_BUDGET` 同值——两边不等的那天，
+ * 「HTTP 预检说装得下、真组装说装不下」就会出现，同一批条目给出两个答案。
+ * 下界 8192 是老缺省值：再小连一条工具结果都放不下，只会把每一轮都判成溢出。
+ * 上界 4194304（4 MiB）是「再大就该换模型/换分片，而不是继续往一轮里塞」。
+ */
+export const CONTEXT_LIMITS = { maxBytes: 262_144 } as const
+
+export const CONTEXT_MAX_BYTES_RANGE = { min: 8_192, max: 4_194_304 } as const
+
+/**
  * 思考开关的「写法」：`none` 表示这个网关不吃 chat template 参数，一字不改地按老样子发请求。
  *
  * 现在只有 `qwen-chat-template` 一种有效写法（vLLM 上的 Qwen 系）：实测顶层 `enable_thinking`

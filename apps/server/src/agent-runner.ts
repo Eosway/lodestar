@@ -11,7 +11,7 @@ import type {
   Transport,
 } from '@eosway/lodestar-runtime'
 import type { Item, RouteHint, SseEnvelope, TaskStatus } from '@eosway/lodestar-spec'
-import { EventTranslator, createAgent } from '@eosway/lodestar-runtime'
+import { DEFAULT_ASSEMBLE_BUDGET, EventTranslator, createAgent } from '@eosway/lodestar-runtime'
 
 import type { RequestIdentity } from './identity.js'
 import type { ConversationItems } from './run/items-source.js'
@@ -84,6 +84,14 @@ export interface AgentRunnerOptions {
   readonly items?: {
     readonly load: (conversationId: string) => Promise<ConversationItems>
   }
+  /**
+   * 一轮上下文的上限（字节）：交给 `createAgent` 的 `budget.maxBytes`。
+   *
+   * 与 `items.load` 里算 `overflow` 用的是**同一个数、同一个来源**（装配层给）。
+   * 不传就沿用 runtime 缺省；传小而不给 `createAgent` 的话，预检拒了、真组装却放行，
+   * 反过来（env 调大）则预检放行、真组装仍被缺省兜住——两种分叉都是缺陷。
+   */
+  readonly contextMaxBytes?: number
   /**
    * 思考档位；不给就沿用 pi 的缺省（`off`），`initialState` 里不会出现这个键。
    *
@@ -208,7 +216,9 @@ export function createAgentRunner(options: AgentRunnerOptions): (runId: string, 
       translator,
       emit,
     })
-    if (resumed?.resumed === true) {
+    // 只有「工具真被跑过」才进调用账本：被驳回那次没有执行，记进来的话
+    // `resolveRunStatus` 会把这一轮判成 Failed（驳回是预期内的业务结果，不是失败）。
+    if (resumed?.resumed === true && resumed.executed) {
       attempted += 1
       if (resumed.succeeded) succeeded += 1
     }
@@ -223,6 +233,8 @@ export function createAgentRunner(options: AgentRunnerOptions): (runId: string, 
       streamFn: options.streamFn,
       model: options.model,
       ctx,
+      // 与预检同一个上限：`maxExchanges` 仍取 runtime 缺省（本卡不开放）。
+      budget: { ...DEFAULT_ASSEMBLE_BUDGET, maxBytes: options.contextMaxBytes ?? DEFAULT_ASSEMBLE_BUDGET.maxBytes },
       initialItems: withSystemItem(items?.items ?? [], runId, runOptions?.conversationId, systemPrompt),
       ...(routes === undefined || routes.length === 0 || !hasNavigateTool ? {} : { routes: renderRouteSection(routes) }),
       ...(options.thinkingLevel === undefined ? {} : { thinkingLevel: options.thinkingLevel }),

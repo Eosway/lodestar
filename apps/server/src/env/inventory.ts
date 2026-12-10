@@ -11,7 +11,7 @@
  * 与解析器的默认值之间只有少数几处（`SCOPE_POLICY.fallback` 这类单一来源常量）有用例互指。
  */
 
-import { APPROVAL_LIMITS, MODEL_THINKING, MODEL_THINKING_FORMAT } from './enum.js'
+import { APPROVAL_LIMITS, CONTEXT_LIMITS, MODEL_THINKING, MODEL_THINKING_FORMAT } from './enum.js'
 
 /** 变量分组：只看名字不容易判断「这个变量影响什么」，分组让说明书可用。 */
 export type EnvGroup = 'model' | 'access' | 'storage' | 'service' | 'confirmation' | 'dev'
@@ -147,6 +147,13 @@ export const ENV_INVENTORY: readonly EnvVarEntry[] = [
     required: false,
     default: APPROVAL_LIMITS.ttlMs,
     purpose: '待审批条目的存活时长（毫秒，1…86400000）；资产没显式写 `ttlSeconds` 时用它，到点由 sweeper 收成 `expired`。',
+  },
+  {
+    name: 'LODESTAR_CONTEXT_MAX_BYTES',
+    group: 'model',
+    required: false,
+    default: CONTEXT_LIMITS.maxBytes,
+    purpose: '一轮上下文的上限（字节，8192…4194304）；超过它这一轮直接 413，不往上游发。',
   },
   {
     name: 'LODESTAR_APPROVAL_SWEEP_MS',

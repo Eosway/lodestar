@@ -209,7 +209,11 @@ export async function compose(input: ComposeInput): Promise<Composed> {
     readStatus: (runId) => hub.status(runId),
     logger,
     // 会话条目注入：模型的上下文只由条目投影，所以这条接线恒在（没有开关）。
-    items: { load: (conversationId: string) => loadConversationItems(store, conversationId) },
+    // 上下文上限：与 HTTP 预检用同一个数（`LODESTAR_CONTEXT_MAX_BYTES`），否则两边各说各话。
+    items: { load: (conversationId: string) => loadConversationItems(store, conversationId, settings.contextMaxBytes) },
+    // 同一个数也要交给 `createAgent` 的 `budget.maxBytes`：只给预检不给组装，
+    // env 调大于缺省时预检放行、真组装仍被 262144 兜住（等于没生效）。
+    contextMaxBytes: settings.contextMaxBytes,
     // 模型可见正文与工具调用的条目：装配恒注入（没有开关）——不注入只是测试里的装配形态，不是部署选项。
     toolResultRecorder,
     toolCallRecorder: (runId: string) => items.toolCall(runId),
@@ -246,6 +250,7 @@ export async function compose(input: ComposeInput): Promise<Composed> {
     createTask: (runId, identity, taskOptions) => run(runId, identity, taskOptions),
     logger,
     runTimeoutMs: settings.runTimeoutMs,
+    contextMaxBytes: settings.contextMaxBytes,
     // 运维要能看出「这些工具是被开关扣下的」，而不是只看到工具少了。
     // 能力面在 `wireWriteTools` 里装配：工具清单取过滤后的注册表，诊断含 missing 与 degraded。
     capabilities: wire.capabilities,

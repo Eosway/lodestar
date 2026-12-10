@@ -36,11 +36,14 @@ export interface ApprovalResumeOutcome {
   /** 本条条目续做了（批准或驳回都算）。 */
   readonly resumed: boolean
   /**
-   * 这次续做算不算「一次成功的工具调用」。
+   * 这次续做**真的把工具跑了一遍**。
    *
-   * 它进的是终态判定（`resolveRunStatus`：有过成功调用就是 completed）。驳回也算成功——
-   * 人做的决定已经落地，这一轮不因此失败；批准但工具失败才不是。
+   * 驳回不算：人拒绝之后工具一个字节都没执行，那一轮也就不该有「被尝试过的调用」——
+   * `resolveRunStatus(attempted, succeeded)` 会据此判 Failed，而驳回是预期内的业务结果，
+   * 那一轮要照常 completed（模型拿到 `{"ok":false,"code":"USER_REJECTED"}` 继续答）。
    */
+  readonly executed: boolean
+  /** 真跑过的那一次调用是否成功；`executed === false` 时恒为 `false`，不参与判定。 */
   readonly succeeded: boolean
 }
 
@@ -142,7 +145,9 @@ export async function resumeApprovedCall(options: {
     })
   )
 
-  return { resumed: true, succeeded: !outcome.isError }
+  return item.approval_status === 'approved'
+    ? { resumed: true, executed: true, succeeded: !outcome.isError }
+    : { resumed: true, executed: false, succeeded: false }
 }
 
 /**

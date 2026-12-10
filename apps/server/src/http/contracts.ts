@@ -26,6 +26,8 @@ export interface HttpOptions {
   readonly heartbeatMs?: number
   /** run 墙钟上限；缺省不限制。 */
   readonly runTimeoutMs?: number
+  /** 一轮上下文的上限（字节）；与 runner 组装用的是同一个数，缺省取 runtime 的缺省预算。 */
+  readonly contextMaxBytes?: number
   readonly logger?: boolean | FastifyBaseLogger
   /** 能力面：`GET /capabilities` 原样回出去，让运维看得出哪些工具被开关扣下了。 */
   readonly capabilities?: CapabilitiesView
