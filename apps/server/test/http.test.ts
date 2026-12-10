@@ -12,8 +12,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { createHttpServer } from '../src/http/index.js'
 import { createHeaderIdentityResolver } from '../src/identity.js'
 import { RunHub } from '../src/run/index.js'
-import { resolveTerminalOutcome } from '../src/run/terminal.js'
-import { MemoryRunStore, SqliteRunStore, type RunEventRecord, type RunStore } from '../src/store/index.js'
+import { MemoryRunStore, SqliteRunStore, type RunEventRecord } from '../src/store/index.js'
 
 const servers: Array<{ close: () => Promise<void> }> = []
 const tempDirs: string[] = []
@@ -277,8 +276,8 @@ describe('GET /runs/:id', () => {
 
     const response = await fetch(`${base}/runs/${runId}`, { headers: alice })
     expect(response.status).toBe(200)
-    const body = (await response.json()) as { run: { id: string; status: string; ownerId: string }; invocations: unknown[] }
-    expect(body.run).toMatchObject({ id: runId, status: 'Completed', ownerId: 'u1' })
+    const body = (await response.json()) as { run: { id: string; status: string; actorId: string }; invocations: unknown[] }
+    expect(body.run).toMatchObject({ id: runId, status: 'Completed', actorId: 'u1' })
     expect(body.invocations).toEqual([])
   })
 
@@ -438,7 +437,7 @@ describe('GET /runs/by-idempotency-key/:key', () => {
 
   it('the endpoint blocks another user run even when the store returns it past the owner check', async () => {
     // 上面那条用例靠的是存储层的 `WHERE owner_id = ?`，所以它咬不住端点里的 owner 判据：
-    // 把 `found.ownerId !== identity.actor.id` 删掉，那条用例仍然全绿（已实测）。
+    // 把 `found.actorId !== identity.actor.id` 删掉，那条用例仍然全绿（已实测）。
     // 这里让存储层故意越过 owner 返回 bob 的 run，检验端点自身的不变式。
     const store = new MemoryRunStore()
     const base = await startServerWithStore(store, emittingTask)
@@ -448,7 +447,7 @@ describe('GET /runs/by-idempotency-key/:key', () => {
 
     const response = await fetch(`${base}/runs/by-idempotency-key/bob-key`, { headers: alice })
 
-    expect(bobRun?.ownerId).toBe('u2')
+    expect(bobRun?.actorId).toBe('u2')
     expect(response.status).toBe(404)
     await expect(response.json()).resolves.toEqual({ error: 'run_not_found' })
   })
@@ -576,11 +575,8 @@ describe('event history and audit queries', () => {
     const store = new MemoryRunStore()
     await store.create({
       id: 'run-1',
-      taskId: 'run-1',
-      ownerId: 'u1',
-      ownerName: 'alice',
+      actorId: 'u1',
       status: 'Completed',
-      input: '查报警',
       createdAt: '2026-11-30T00:00:00.000Z',
       endedAt: '2026-11-30T00:00:03.000Z',
     })
@@ -653,11 +649,8 @@ describe('event history and audit queries', () => {
     const store = new InterleavingStore()
     await store.create({
       id: 'run-1',
-      taskId: 'run-1',
-      ownerId: 'u1',
-      ownerName: 'alice',
+      actorId: 'u1',
       status: 'Completed',
-      input: '查报警',
       createdAt: '2026-11-30T00:00:00.000Z',
     })
     for (const [id, createdAt] of [
@@ -743,20 +736,14 @@ describe('read semantics after archiving', () => {
     const store = new MemoryRunStore()
     await store.create({
       id: 'run-old',
-      taskId: 'run-old',
-      ownerId: 'u1',
-      ownerName: 'alice',
+      actorId: 'u1',
       status: 'Completed',
-      input: '查报警',
       createdAt: '2026-01-01T00:00:00.000Z',
     })
     await store.create({
       id: 'run-new',
-      taskId: 'run-new',
-      ownerId: 'u1',
-      ownerName: 'alice',
+      actorId: 'u1',
       status: 'Completed',
-      input: '查报警',
       createdAt: '2026-12-01T00:00:00.000Z',
     })
     await store.appendEvent({ runId: 'run-old', seq: 1, type: 'run.start', at: '2026-01-01T00:00:00.000Z', payload: {} })
@@ -842,11 +829,8 @@ describe('tolerant reads of audit payloads', () => {
     try {
       await store.create({
         id: 'run-bad',
-        taskId: 'run-bad',
-        ownerId: 'u1',
-        ownerName: 'alice',
+        actorId: 'u1',
         status: 'Completed',
-        input: '查报警',
         createdAt: '2026-11-30T00:00:00.000Z',
       })
       await store.appendToolInvocation({
@@ -1146,7 +1130,7 @@ describe('并发提交同一个键', () => {
     }
 
     const [first, second] = await Promise.all([submit(), submit()])
-    const runs = await store.list({ ownerId: 'u1' })
+    const runs = await store.list({ actorId: 'u1' })
 
     expect({
       statuses: [first.status, second.status],
@@ -1354,174 +1338,5 @@ describe('POST /runs 的 routes 声明', () => {
     expect(result.status).toBe(400)
     expect(result.error).toBe('routes_too_large')
     expect(result.message).toContain(String(bytes))
-  })
-})
-
-/**
- * 判据 4 的装配：短 TTL 的确认、任务侧与生产同源（`resolveTerminalOutcome` 决定 run.end）。
- *
- * 用 `app.inject` 而不是真端口：这条用例要的是一个真实的 HTTP 入口 + 真实的库，
- * 端口留给本文件其它用例；`inject` 走的是同一套路由与校验。
- */
-function startExpiryServer(store: RunStore): { hub: RunHub; app: FastifyInstance } {
-  const hub = new RunHub({
-    store,
-    confirmations: {
-      // 判据要的是「到期即拒绝」，所以 TTL 压到 30ms：等待本身由真实定时器驱动。
-      ttlMs: 30,
-      mint: () => 'stub-confirmation-token',
-      redactArgs: (args) => args,
-    },
-  })
-
-  const app = createHttpServer({
-    hub,
-    identity: createHeaderIdentityResolver(),
-    heartbeatMs: 60_000,
-    logger: false,
-    createTask: (runId, identity, options) => async (_input, emit, signal) => {
-      let seq = 0
-      const send = (type: SseEnvelope['type'], payload: unknown): void => {
-        seq += 1
-        emit({ v: 1, seq, runId, type, at: new Date().toISOString(), payload } as SseEnvelope)
-      }
-
-      send('run.start', {
-        // 与生产同形：会话 id 只在真有会话的请求里出现，不拿 runId 顶替。
-        ...(options?.conversationId === undefined ? {} : { conversationId: options.conversationId }),
-        actor: { id: identity.actor.id, name: identity.actor.name },
-      })
-      const session = await hub.beginConfirmation({
-        runId,
-        stepIndex: 1,
-        tool: 'alarm.close',
-        riskLevel: 'R2',
-        args: { items: [] },
-        argsHash: 'args-hash-1',
-        actorId: identity.actor.id,
-      })
-      if (session !== undefined) {
-        send('confirmation.required', {
-          confirmationId: session.confirmationId,
-          stepIndex: session.stepIndex,
-          tool: session.tool,
-          riskLevel: session.riskLevel,
-          argsRedacted: session.argsRedacted,
-          summary: session.summary,
-          expiresAt: session.expiresAt,
-        })
-        await session.wait
-      }
-      // 与生产同序：工具结果先落地（失败时带 `code`/`reason`，见 runtime 的 `translate.ts`），
-      // 收口钩子在 tool.end 之后才 abort——它只认这个码。这张卡只会等到到期，
-      // 所以答复必然是 `expired`，工具结果的码与原因也照生产的写法给全。
-      send('tool.end', {
-        toolCallId: 'call-1',
-        toolName: 'alarm.close',
-        ok: false,
-        code: 'CONFIRMATION_EXPIRED',
-        reason: 'CONFIRMATION_WAIT_EXPIRED',
-      })
-
-      const outcome = resolveTerminalOutcome({ aborted: signal.aborted, reason: signal.reason, attempted: 1, succeeded: 0 })
-      if (outcome.error !== undefined) send('error', { code: outcome.error.code, message: outcome.error.message, retryable: false })
-      send('run.end', outcome.reason === undefined ? { status: outcome.status } : { status: outcome.status, reason: outcome.reason })
-    },
-  })
-
-  return { hub, app }
-}
-
-describe('an expired confirmation ends the run and unlocks the conversation', () => {
-  const stores: Array<[string, () => Promise<{ store: RunStore; close: () => Promise<void> }>]> = [
-    ['MemoryRunStore', async () => ({ store: new MemoryRunStore(), close: async () => {} })],
-    [
-      'SqliteRunStore',
-      async () => {
-        const dir = await mkdtemp(join(tmpdir(), 'lodestar-expiry-unlock-'))
-        const store = new SqliteRunStore(join(dir, 'runs.db'))
-        return {
-          store,
-          close: async () => {
-            store.close()
-            await rm(dir, { recursive: true, force: true })
-          },
-        }
-      },
-    ],
-  ]
-
-  describe.each(stores)('%s', (_name, make) => {
-    it('the card expires, GET /runs/:id turns Cancelled, the store is free, and the same conversation accepts a new run', async () => {
-      const { store, close } = await make()
-      try {
-        const { hub, app } = startExpiryServer(store)
-
-        const created = await app.inject({ method: 'POST', url: '/conversations', headers: alice, payload: {} })
-        expect(created.statusCode).toBe(201)
-        const { conversationId } = created.json() as { conversationId: string }
-
-        const submitted = await app.inject({ method: 'POST', url: '/runs', headers: alice, payload: { input: '关闭报警', conversationId } })
-        expect(submitted.statusCode).toBe(202)
-        const { runId } = submitted.json() as { runId: string }
-
-        // 等 TTL 到期、等它收口：GET /runs/:id 是客户端的唯一判据，这里也只用它。
-        const deadline = Date.now() + 3000
-        let status = ''
-        for (;;) {
-          const response = await app.inject({ method: 'GET', url: `/runs/${runId}`, headers: alice })
-          const body = response.json() as { run: { status: string; errorCode?: string } }
-          status = body.run.status
-          if (status === 'Cancelled') break
-          if (Date.now() > deadline) throw new Error(`等待 run 收口超时：${status}`)
-          await new Promise((resolve) => setTimeout(resolve, 10))
-        }
-
-        await hub.shutdown(2000)
-
-        const saved = await store.get(runId)
-        expect(saved?.status).toBe('Cancelled')
-        // 到期不是故障：它没有 errorCode，客户端据此不要说「系统出错」。
-        expect(saved?.errorCode).toBeUndefined()
-
-        // 直接问库（绕过 HTTP 的 409 预检）：会话真的空闲，而不是「查询说空、索引说忙」。
-        expect(await store.findActiveRunByConversation(conversationId)).toBeUndefined()
-
-        // 完整 run_events：逐条 type/payload（时间戳不参与断言）。
-        const events = await store.events(runId)
-        // 条目通告也在同一条流里：这一轮的 user 条目先写、assistant 条目在收口时写，
-        // 所以两端各有一帧 `item.appended`（载荷只有形状，没有正文）。
-        expect(events.map((event) => event.type)).toEqual([
-          'item.appended',
-          'run.start',
-          'confirmation.required',
-          'confirmation.expired',
-          'tool.end',
-          'run.end',
-          'item.appended',
-        ])
-        // eslint-disable-next-line no-console -- 判据 4 要求把完整 run_events 打印出来存档
-        console.log(`[判据4 ${_name} run_events]`, JSON.stringify(events.map((event) => ({ type: event.type, payload: event.payload }))))
-
-        const [, start, required, expired, toolEnd, end] = events
-        expect(start.payload).toMatchObject({ conversationId, actor: { id: 'u1', name: 'alice' } })
-        expect(required.payload).toMatchObject({ stepIndex: 1, tool: 'alarm.close', riskLevel: 'R2', argsRedacted: { items: [] } })
-        expect(typeof (required.payload as { expiresAt?: unknown }).expiresAt).toBe('string')
-        expect(expired.payload).toEqual({
-          confirmationId: (required.payload as { confirmationId: string }).confirmationId,
-          stepIndex: 1,
-          tool: 'alarm.close',
-        })
-        expect(toolEnd.payload).toMatchObject({ ok: false })
-        expect(end.payload).toEqual({ status: 'cancelled', reason: 'confirmation_expired' })
-
-        const again = await app.inject({ method: 'POST', url: '/runs', headers: alice, payload: { input: '再来一次', conversationId } })
-        expect(again.statusCode).toBe(202)
-
-        await hub.shutdown(2000)
-      } finally {
-        await close()
-      }
-    })
   })
 })

@@ -1,8 +1,8 @@
-import type { SseEnvelope } from '@eosway/lodestar-spec'
+import type { Item, SseEnvelope } from '@eosway/lodestar-spec'
 import { describe, expect, it } from 'vitest'
 
 import { RunHub, type RunTask } from '../src/run/index.js'
-import { MemoryRunStore, StoreBusyError, type ConversationMessageRecord, type RunRecord } from '../src/store/index.js'
+import { MemoryRunStore, StoreBusyError, type ItemDraft, type RunRecord } from '../src/store/index.js'
 
 const AT = new Date().toISOString()
 const identity = { id: 'u1', name: 'alice' }
@@ -55,13 +55,13 @@ describe('N1: a round whose terminal write had to be retried is still recorded o
     await hub.start('run-1', '问一句', identity, task, { conversationId: 'conv-1' })
     await hub.shutdown(2000)
 
-    const rows: readonly ConversationMessageRecord[] = await store.conversationMessages('conv-1')
+    const rows: readonly Item[] = (await store.items('conv-1')).filter((item) => item.type === 'message')
     // 兜底确实跑了：终态最终是 Failed（第一次 finalize 撞锁）。
     expect((await store.get('run-1'))?.status).toBe('Failed')
     expect(store.finalizeCalls).toBe(2)
     expect(rows).toHaveLength(2)
-    expect(rows[0]?.content).toBe('问一句')
-    expect(rows[1]?.content).toBe('答完了')
+    expect(rows[0]?.payload).toEqual({ content: '问一句' })
+    expect(rows[1]?.payload).toEqual({ content: '答完了' })
   })
 })
 
@@ -125,7 +125,7 @@ describe('N6: after the terminal state is committed the replay still carries run
 
     store.releaseFinalize()
     await hub.shutdown(2000)
-    expect(await store.conversationMessages('conv-1')).toHaveLength(2)
+    expect((await store.items('conv-1')).filter((item) => item.type === 'message')).toHaveLength(2)
   })
 })
 
@@ -158,10 +158,13 @@ describe('N2: a subscriber that arrives inside the window does not get run.end i
         this.#release()
       }
 
-      override async appendMessages(...args: Parameters<MemoryRunStore['appendMessages']>) {
-        this.#markAppendStarted()
-        await this.#gate
-        return super.appendMessages(...args)
+      override async appendItemDraft(draft: ItemDraft): Promise<Item> {
+        // 只挂住助手那一条：用户那一问在 `start` 里就写了，窗口指的正是「答复还没落库」。
+        if (draft.type === 'message' && draft.role === 'assistant') {
+          this.#markAppendStarted()
+          await this.#gate
+        }
+        return super.appendItemDraft(draft)
       }
     }
 
@@ -198,6 +201,6 @@ describe('N2: a subscriber that arrives inside the window does not get run.end i
 
     // 放行之后它照样收得到终点——只是晚一步，不是丢了。
     expect(seen).toContain('run.end')
-    expect(await store.conversationMessages('conv-1')).toHaveLength(2)
+    expect((await store.items('conv-1')).filter((item) => item.type === 'message')).toHaveLength(2)
   })
 })

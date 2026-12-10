@@ -28,20 +28,15 @@ describe('resolveRunStatus', () => {
 
 describe('resolveTerminalOutcome', () => {
   it('the abort reason outranks call statistics: a cancel stays cancelled even after successful calls', () => {
-    expect(resolveTerminalOutcome({ aborted: true, reason: 'cancelled', attempted: 2, succeeded: 2 })).toEqual({
-      status: 'cancelled',
-      reason: 'user_cancelled',
-    })
+    expect(resolveTerminalOutcome({ aborted: true, reason: 'cancelled', attempted: 2, succeeded: 2 })).toEqual({ status: 'cancelled' })
   })
 
-  it('a rejected confirmation and an expired one are cancellations with their own reason word', () => {
+  it('a retired confirmation reason is no longer a run-level cause: it fails like any other abort', () => {
+    // 确认机制已删（S11b）：`user_rejected`/`confirmation_expired` 不再是 run 级来由，
+    // 于是它们与任意陌生 abort 来由同一条出口——失败，不再伪装成 cancelled。
     expect(resolveTerminalOutcome({ aborted: true, reason: 'user_rejected', attempted: 1, succeeded: 1 })).toEqual({
-      status: 'cancelled',
-      reason: 'user_rejected',
-    })
-    expect(resolveTerminalOutcome({ aborted: true, reason: 'confirmation_expired', attempted: 0, succeeded: 0 })).toEqual({
-      status: 'cancelled',
-      reason: 'confirmation_expired',
+      status: 'failed',
+      error: { code: 'INTERNAL', message: '运行被中止：user_rejected' },
     })
   })
 
@@ -66,7 +61,6 @@ describe('resolveTerminalOutcome', () => {
   it('an abort that also carries an error still settles on the abort reason', () => {
     expect(resolveTerminalOutcome({ aborted: true, reason: 'cancelled', attempted: 0, succeeded: 0, error: new Error('boom') })).toEqual({
       status: 'cancelled',
-      reason: 'user_cancelled',
     })
   })
 
@@ -140,30 +134,8 @@ describe('agent runner terminal states', () => {
     const events = await collect(controller.signal)
 
     expect(events.map((event) => event.type)).toEqual(['run.start', 'run.end'])
-    expect(events.at(-1)?.payload).toEqual({ status: 'cancelled', reason: 'user_cancelled' })
-    expect(runEndKeys(events)).toEqual(['status', 'reason'])
-  })
-
-  it('a rejected confirmation ends the run as cancelled with reason user_rejected, without an error frame', async () => {
-    const controller = new AbortController()
-    controller.abort('user_rejected')
-
-    const events = await collect(controller.signal)
-
-    expect(events.map((event) => event.type)).toEqual(['run.start', 'run.end'])
-    expect(events.at(-1)?.payload).toEqual({ status: 'cancelled', reason: 'user_rejected' })
-    expect(runEndKeys(events)).toEqual(['status', 'reason'])
-  })
-
-  it('an expired confirmation ends the run as cancelled with reason confirmation_expired, without an error frame', async () => {
-    const controller = new AbortController()
-    controller.abort('confirmation_expired')
-
-    const events = await collect(controller.signal)
-
-    expect(events.map((event) => event.type)).toEqual(['run.start', 'run.end'])
-    expect(events.at(-1)?.payload).toEqual({ status: 'cancelled', reason: 'confirmation_expired' })
-    expect(runEndKeys(events)).toEqual(['status', 'reason'])
+    expect(events.at(-1)?.payload).toEqual({ status: 'cancelled' })
+    expect(runEndKeys(events)).toEqual(['status'])
   })
 
   it('a cancel that settles cleanly logs nothing; only abort followed by a throw leaves a trace', async () => {
@@ -228,9 +200,7 @@ describe('the terminal state of an aborted run inside the hub', () => {
 
     const run = await waitForStatus(store, 'run-1', 'Cancelled')
     expect(run.errorCode).toBeUndefined()
-    expect((await store.events('run-1')).filter((event) => event.type === 'run.end').map((event) => event.payload)).toEqual([
-      { status: 'cancelled', reason: 'user_cancelled' },
-    ])
+    expect((await store.events('run-1')).filter((event) => event.type === 'run.end').map((event) => event.payload)).toEqual([{ status: 'cancelled' }])
   })
 
   it('after a timeout the store holds Failed + TIMEOUT and run.end no longer claims completed', async () => {

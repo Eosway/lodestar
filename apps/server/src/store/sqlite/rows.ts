@@ -1,29 +1,20 @@
 import type { ErrorCode, Item, ItemPayload, SseEventType, TaskStatus } from '@eosway/lodestar-spec'
 
-import type {
-  ConfirmationDecisionKind,
-  ConfirmationRecord,
-  ConversationMessageRecord,
-  ConversationRecord,
-  MessageRole,
-  RunEventRecord,
-  RunRecord,
-  ToolInvocationRecord,
-} from '../types.js'
+import type { ConversationRecord, RunEventRecord, RunRecord, ToolInvocationRecord } from '../types.js'
 
 export interface RunRow {
   readonly id: string
-  readonly task_id: string | null
-  readonly owner_id: string
-  readonly owner_name: string | null
+  readonly conversation_id: string | null
+  readonly actor_id: string
   readonly status: string
-  readonly input: string
+  readonly error_code: string | null
+  readonly trigger_item_id: string | null
+  readonly previous_run_id: string | null
+  readonly idempotency_key: string | null
+  readonly model: string | null
   readonly created_at: string
   readonly started_at: string | null
   readonly ended_at: string | null
-  readonly error_code: string | null
-  readonly idempotency_key: string | null
-  readonly conversation_id: string | null
   readonly archived_at: string | null
 }
 
@@ -38,7 +29,6 @@ export interface EventRow {
 export interface InvocationRow {
   readonly id: string
   readonly run_id: string
-  readonly task_id: string | null
   readonly step_index: number | null
   readonly capset: string | null
   readonly capset_version: string | null
@@ -68,32 +58,6 @@ export interface ConversationRow {
   readonly title: string | null
   readonly created_at: string
   readonly archived_at: string | null
-}
-
-export interface MessageRow {
-  readonly conversation_id: string
-  readonly seq: number
-  readonly role: string
-  readonly content: string
-  readonly run_id: string | null
-  readonly created_at: string
-}
-
-export interface ConfirmationRow {
-  readonly confirmation_id: string
-  readonly run_id: string
-  readonly step_index: number
-  readonly tool: string
-  readonly args_hash: string
-  readonly actor_id: string
-  readonly risk_level: string
-  readonly summary: string | null
-  readonly requested_at: string
-  readonly expires_at: string
-  readonly decided_at: string | null
-  readonly decision: string | null
-  readonly consumed_at: string | null
-  readonly args_redacted: string | null
 }
 
 /** `items` 一行：除 `payload` 外全部照列名（snake）。`created_at`/`completed_at` 是 epoch ms。 */
@@ -147,11 +111,9 @@ export function serializePayload(payload: ItemPayload): string {
 export function mapRun(row: RunRow): RunRecord {
   return {
     id: row.id,
-    taskId: row.task_id ?? row.id,
-    ownerId: row.owner_id,
-    ownerName: row.owner_name ?? undefined,
+    actorId: row.actor_id,
     status: row.status as TaskStatus,
-    input: row.input,
+    model: row.model ?? undefined,
     createdAt: row.created_at,
     startedAt: row.started_at ?? undefined,
     endedAt: row.ended_at ?? undefined,
@@ -172,17 +134,6 @@ export function mapConversation(row: ConversationRow): ConversationRecord {
   }
 }
 
-export function mapMessage(row: MessageRow): ConversationMessageRecord {
-  return {
-    conversationId: row.conversation_id,
-    seq: Number(row.seq),
-    role: row.role as MessageRole,
-    content: row.content,
-    runId: row.run_id ?? undefined,
-    createdAt: row.created_at,
-  }
-}
-
 export function mapEvent(row: EventRow): RunEventRecord {
   return {
     runId: row.run_id,
@@ -193,31 +144,10 @@ export function mapEvent(row: EventRow): RunEventRecord {
   }
 }
 
-export function mapConfirmation(row: ConfirmationRow): ConfirmationRecord {
-  return {
-    id: row.confirmation_id,
-    runId: row.run_id,
-    stepIndex: Number(row.step_index),
-    tool: row.tool,
-    argsHash: row.args_hash,
-    actorId: row.actor_id,
-    riskLevel: row.risk_level,
-    summary: row.summary ?? undefined,
-    requestedAt: row.requested_at,
-    expiresAt: row.expires_at,
-    decidedAt: row.decided_at ?? undefined,
-    decision: (row.decision as ConfirmationDecisionKind | null) ?? undefined,
-    consumedAt: row.consumed_at ?? undefined,
-    // 与 `input_payload` 同口径：坏 JSON / NULL 一律降级为 `undefined`，读记录不能因为一行脏数据就抛。
-    argsRedacted: parseJsonColumn(row.args_redacted ?? null),
-  }
-}
-
 export function mapInvocation(row: InvocationRow): ToolInvocationRecord {
   return {
     id: row.id,
     runId: row.run_id,
-    taskId: row.task_id ?? undefined,
     stepIndex: row.step_index === null ? 0 : Number(row.step_index),
     capset: row.capset ?? undefined,
     capsetVersion: row.capset_version ?? undefined,

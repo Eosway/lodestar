@@ -9,7 +9,7 @@ import { ToolRegistry, runTool, type RuntimeContext, type Transport, type Transp
 import { afterEach, describe, expect, it } from 'vitest'
 
 import { RunHub } from '../src/run/index.js'
-import { MemoryRunStore, SqliteRunStore, type RunStore } from '../src/store/index.js'
+import { createItemsRecorder, MemoryRunStore, SqliteRunStore, type RunStore } from '../src/store/index.js'
 import { RunStoreAuditSink } from '../src/store-audit.js'
 
 const owner = { id: 'u1', name: 'alice' }
@@ -51,10 +51,14 @@ function transportOf(): Transport {
  * 随后 `runTool` 用**同一个 id** 执行。
  */
 async function runTwoCalls(store: RunStore, ids: readonly string[]): Promise<void> {
+  const runId = 'run-1'
   const hub = new RunHub({ store })
   const registry = new ToolRegistry().register({ manifest, binding })
-  // 审计行按步号回查事件流里的 id——这正是 compose 的接线方式。
-  const sink = new RunStoreAuditSink(store, { toolCallIdOf: (runId, stepIndex) => hub.toolCallIdAt(runId, stepIndex) })
+  // 审计行按步号回查 id——源头是 `ToolCallRecorder` 在调用执行前记下的那一个，
+  // 这正是 compose 的接线方式（不再去事件流里数第 N 条 `tool.start`）。
+  const items = createItemsRecorder({ store })
+  for (const toolCallId of ids) items.toolCall(runId).recordToolCall(toolCallId, 'alarm.audited', '{"device":"dev-1"}')
+  const sink = new RunStoreAuditSink(store, { toolCallIdOf: (runId, stepIndex) => items.toolCallIdOf(runId, stepIndex) })
 
   let counter = 0
   const context: RuntimeContext = {
@@ -162,11 +166,10 @@ describe('provider call id lands in tool_invocations', () => {
     // 先用当前代码建一个正常的库，再把新列 DROP 掉——这就是「上线前的那个库」。
     const fresh = new SqliteRunStore(path)
     try {
-      await fresh.create({ id: 'run-old', taskId: 'run-old', ownerId: 'u1', status: 'Completed', input: '老问题', createdAt: '2026-01-01T00:00:00.000Z' })
+      await fresh.create({ id: 'run-old', actorId: 'u1', status: 'Completed', createdAt: '2026-01-01T00:00:00.000Z' })
       await fresh.appendToolInvocation({
         id: 'audit-old',
         runId: 'run-old',
-        taskId: 'run-old',
         stepIndex: 1,
         tool: 'alarm.audited',
         argsHash: 'abcd1234',

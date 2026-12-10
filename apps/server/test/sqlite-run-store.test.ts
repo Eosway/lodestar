@@ -56,11 +56,8 @@ afterEach(async () => {
 
 const run = {
   id: 'run-1',
-  taskId: 'task-1',
-  ownerId: 'u1',
-  ownerName: 'alice',
+  actorId: 'u1',
   status: 'Created' as const,
-  input: '查报警',
   createdAt: '2026-11-30T00:00:00.000Z',
 }
 
@@ -68,10 +65,10 @@ describe('SqliteRunStore', () => {
   it('creates, filters, and updates status', async () => {
     await withStore(async ({ store }) => {
       await store.create(run)
-      await store.create({ ...run, id: 'run-2', ownerId: 'u2', status: 'Running' })
+      await store.create({ ...run, id: 'run-2', actorId: 'u2', status: 'Running' })
 
       expect(await store.get('run-1')).toEqual(run)
-      expect((await store.list({ ownerId: 'u1' })).map((item) => item.id)).toEqual(['run-1'])
+      expect((await store.list({ actorId: 'u1' })).map((item) => item.id)).toEqual(['run-1'])
       expect((await store.list({ status: 'Running' })).map((item) => item.id)).toEqual(['run-2'])
 
       await store.updateStatus('run-1', 'Running', { startedAt: '2026-11-30T00:00:01.000Z' })
@@ -90,7 +87,6 @@ describe('SqliteRunStore', () => {
       await first.store.appendToolInvocation({
         id: 'audit-1',
         runId: 'run-1',
-        taskId: 'task-1',
         stepIndex: 1,
         capset: 'water-alarm',
         capsetVersion: '0.1.0',
@@ -120,7 +116,6 @@ describe('SqliteRunStore', () => {
       await first.store.appendToolInvocation({
         id: 'audit-1',
         runId: 'run-1',
-        taskId: 'task-1',
         stepIndex: 1,
         tool: 'alarm.query',
         argsHash: 'abcd',
@@ -146,7 +141,6 @@ describe('SqliteRunStore', () => {
       await second.appendToolInvocation({
         id: 'audit-2',
         runId: 'run-1',
-        taskId: 'task-1',
         stepIndex: 2,
         tool: 'alarm.search',
         argsHash: 'ef01',
@@ -281,21 +275,21 @@ describe('SqliteRunStore', () => {
 
   it('idempotency keys are unique per owner and can be looked up', async () => {
     await withStore(async ({ store }) => {
-      await store.create({ ...run, id: 'run-1', taskId: 'run-1', idempotencyKey: 'idem-1' })
+      await store.create({ ...run, id: 'run-1', idempotencyKey: 'idem-1' })
 
       expect((await store.findByIdempotencyKey('u1', 'idem-1'))?.id).toBe('run-1')
       expect(await store.findByIdempotencyKey('u2', 'idem-1')).toBeUndefined()
       expect(await store.findByIdempotencyKey('u1', 'other')).toBeUndefined()
 
-      await expect(store.create({ ...run, id: 'run-2', taskId: 'run-2', idempotencyKey: 'idem-1' })).rejects.toThrow()
+      await expect(store.create({ ...run, id: 'run-2', idempotencyKey: 'idem-1' })).rejects.toThrow()
     })
   })
 
   it('an old database missing archived_at gains the column without losing rows or data', async () => {
     const handle = await openStore()
     try {
-      await handle.store.create({ ...run, id: 'old', taskId: 'old', status: 'Completed', createdAt: '2026-01-01T00:00:00.000Z' })
-      await handle.store.create({ ...run, id: 'active', taskId: 'active', status: 'Running', createdAt: '2026-01-01T00:00:00.000Z' })
+      await handle.store.create({ ...run, id: 'old', status: 'Completed', createdAt: '2026-01-01T00:00:00.000Z' })
+      await handle.store.create({ ...run, id: 'active', status: 'Running', createdAt: '2026-01-01T00:00:00.000Z' })
     } finally {
       handle.close()
     }
@@ -355,7 +349,7 @@ describe('SqliteRunStore', () => {
 
   it('a failure in the second prune step rolls back, leaving no archived-with-events state', async () => {
     await withStore(async ({ store, path }) => {
-      await store.create({ ...run, id: 'old', taskId: 'old', status: 'Completed', createdAt: '2026-01-01T00:00:00.000Z' })
+      await store.create({ ...run, id: 'old', status: 'Completed', createdAt: '2026-01-01T00:00:00.000Z' })
       await store.appendEvent({ runId: 'old', seq: 1, type: 'run.start', at: '2026-01-01T00:00:00.000Z', payload: {} })
 
       // 把事件表改名，让 prune 的第二条语句必然失败（UPDATE 已经执行过）。
@@ -366,7 +360,7 @@ describe('SqliteRunStore', () => {
 
         // 回滚生效：archived_at 必须仍为空，否则就是「归档了但事件没删」。
         expect((await store.get('old'))?.archivedAt).toBeUndefined()
-        expect((await store.list({ ownerId: 'u1' })).map((item) => item.id)).toEqual(['old'])
+        expect((await store.list({ actorId: 'u1' })).map((item) => item.id)).toEqual(['old'])
       } finally {
         saboteur.exec('ALTER TABLE run_events_gone RENAME TO run_events')
         saboteur.close()
@@ -440,13 +434,13 @@ describe('SqliteRunStore', () => {
     await withStore(
       async ({ store, path }) => {
         await store.create(run)
-        await store.create({ ...run, id: 'run-2', taskId: 'run-2' })
+        await store.create({ ...run, id: 'run-2' })
 
         const blocker = new DatabaseSync(path)
         blocker.exec('BEGIN IMMEDIATE')
         const failures: unknown[] = []
         try {
-          await store.create({ ...run, id: 'run-3', taskId: 'run-3' }).catch((error: unknown) => failures.push(error))
+          await store.create({ ...run, id: 'run-3' }).catch((error: unknown) => failures.push(error))
           await store.updateStatus('run-1', 'Running').catch((error: unknown) => failures.push(error))
           await store.prune('2099-01-01T00:00:00.000Z').catch((error: unknown) => failures.push(error))
         } finally {
@@ -563,7 +557,6 @@ describe('sqlite audit payloads', () => {
       await store.appendToolInvocation({
         id: 'audit-1',
         runId: 'run-1',
-        taskId: 'task-1',
         stepIndex: 1,
         tool: 'alarm.query',
         argsHash: 'abcd',
@@ -677,189 +670,5 @@ describe('sqlite audit payloads', () => {
       expect(cut?.truncated).toBe(true)
       expect(String(cut?.value)).toMatch(/…（截断）$/)
     })
-  })
-})
-
-describe('the confirmations table', () => {
-  it('an old database without the table gets it on connect, leaving existing runs untouched', async () => {
-    const handle = await openStore()
-    try {
-      await handle.store.create({ ...run, status: 'Running' })
-    } finally {
-      handle.close()
-    }
-
-    // 模拟本轮改动之前的库：整张表不存在。
-    const legacy = new DatabaseSync(handle.path)
-    try {
-      legacy.exec('DROP TABLE confirmations')
-    } finally {
-      legacy.close()
-    }
-
-    const reopened = new SqliteRunStore(handle.path)
-    try {
-      await reopened.createConfirmation({
-        id: 'c-1',
-        runId: run.id,
-        stepIndex: 1,
-        tool: 'alarm.close',
-        argsHash: 'aa01',
-        actorId: 'u1',
-        riskLevel: 'R2',
-        requestedAt: '2026-01-01T00:00:01.000Z',
-        expiresAt: '2026-01-01T00:02:00.000Z',
-      })
-      expect((await reopened.pendingConfirmationById('c-1'))?.tool).toBe('alarm.close')
-      expect((await reopened.get(run.id))?.status).toBe('Running')
-    } finally {
-      reopened.close()
-    }
-  })
-
-  it('redacted args round-trip as data, not as a string', async () => {
-    await withStore(async ({ store }) => {
-      await store.create({ ...run, status: 'Running' })
-      await store.createConfirmation({
-        id: 'c-1',
-        runId: run.id,
-        stepIndex: 2,
-        tool: 'alarm.close',
-        argsHash: 'aa01',
-        actorId: 'u1',
-        riskLevel: 'R2',
-        requestedAt: '2026-01-01T00:00:01.000Z',
-        expiresAt: '2026-01-01T00:02:00.000Z',
-        argsRedacted: { items: [{ alarmId: 'A001' }], token: '***', n: 1, ok: true },
-      })
-
-      const read = await store.pendingConfirmationById('c-1')
-      expect(read?.argsRedacted).toEqual({ items: [{ alarmId: 'A001' }], token: '***', n: 1, ok: true })
-    })
-  })
-
-  it('an old database without args_redacted gains the column, which then reads and writes', async () => {
-    const handle = await openStore()
-    try {
-      await handle.store.create({ ...run, status: 'Running' })
-      await handle.store.createConfirmation({
-        id: 'c-old',
-        runId: run.id,
-        stepIndex: 1,
-        tool: 'alarm.close',
-        argsHash: 'aa01',
-        actorId: 'u1',
-        riskLevel: 'R2',
-        requestedAt: '2026-01-01T00:00:01.000Z',
-        expiresAt: '2026-01-01T00:02:00.000Z',
-      })
-    } finally {
-      handle.close()
-    }
-
-    // 模拟本轮改动之前的库：表在，但没有这一列。
-    const legacy = new DatabaseSync(handle.path)
-    try {
-      legacy.exec('ALTER TABLE confirmations DROP COLUMN args_redacted')
-      const columns = (legacy.prepare('PRAGMA table_info(confirmations)').all() as unknown as Array<{ name: string }>).map((column) => column.name)
-      expect(columns).not.toContain('args_redacted')
-    } finally {
-      legacy.close()
-    }
-
-    const reopened = new SqliteRunStore(handle.path)
-    try {
-      // 旧行照旧可读，`argsRedacted` 为 undefined（没有回填，也不伪造空对象）。
-      expect((await reopened.pendingConfirmationById('c-old'))?.argsRedacted).toBeUndefined()
-
-      await reopened.createConfirmation({
-        id: 'c-new',
-        runId: run.id,
-        stepIndex: 2,
-        tool: 'alarm.close',
-        argsHash: 'aa02',
-        actorId: 'u1',
-        riskLevel: 'R2',
-        requestedAt: '2026-01-01T00:00:02.000Z',
-        expiresAt: '2026-01-01T00:03:00.000Z',
-        argsRedacted: { token: '***' },
-      })
-      expect((await reopened.pendingConfirmationById('c-new'))?.argsRedacted).toEqual({ token: '***' })
-    } finally {
-      reopened.close()
-    }
-  })
-  it('a fresh database never creates the retired comment column', async () => {
-    await withStore(async ({ path }) => {
-      const db = new DatabaseSync(path)
-      try {
-        const names = (db.prepare('PRAGMA table_info(confirmations)').all() as unknown as Array<{ name: string }>).map((column) => column.name)
-        expect(names).not.toContain('comment')
-        // 同表的其它列不受影响，确认这张表确实是按当前 DDL 建出来的。
-        expect(names).toEqual(expect.arrayContaining(['confirmation_id', 'decision', 'decided_at', 'args_redacted']))
-      } finally {
-        db.close()
-      }
-    })
-  })
-
-  it('an old database written with a comment column drops it and still reads the legacy row', async () => {
-    const handle = await openStore()
-    try {
-      await handle.store.create({ ...run, status: 'Running' })
-      await handle.store.createConfirmation({
-        id: 'c-legacy',
-        runId: run.id,
-        stepIndex: 1,
-        tool: 'alarm.close',
-        argsHash: 'aa01',
-        actorId: 'u1',
-        riskLevel: 'R2',
-        summary: '关闭报警',
-        requestedAt: '2026-01-01T00:00:01.000Z',
-        expiresAt: '2026-01-01T00:02:00.000Z',
-      })
-    } finally {
-      handle.close()
-    }
-
-    // 造一个 0.3.0 之前的库：列还在，那一行写着旧的裁决词与理由。
-    const legacy = new DatabaseSync(handle.path)
-    try {
-      legacy.exec('ALTER TABLE confirmations ADD COLUMN comment TEXT')
-      legacy.exec("UPDATE confirmations SET decision = 'comment', decided_at = '2026-01-01T00:00:05.000Z', comment = '要同时派单'")
-      const before = (legacy.prepare('PRAGMA table_info(confirmations)').all() as unknown as Array<{ name: string }>).map((column) => column.name)
-      expect(before).toContain('comment')
-    } finally {
-      legacy.close()
-    }
-
-    const reopened = new SqliteRunStore(handle.path)
-    try {
-      // 旧行照旧可读：`decision` 是取值，不是这一列，删列不影响它。
-      // 已裁决的行不在 pending 里，用条件写入回读（`applied` 必为 false）。
-      const record = (await reopened.decideConfirmation('c-legacy', 'confirm', '2026-01-01T00:00:09.000Z')).record
-      expect(record?.decision).toBe('comment')
-      expect(record?.decidedAt).toBe('2026-01-01T00:00:05.000Z')
-      expect(record?.tool).toBe('alarm.close')
-      expect(record?.summary).toBe('关闭报警')
-    } finally {
-      reopened.close()
-    }
-
-    const after = new DatabaseSync(handle.path)
-    try {
-      const names = (after.prepare('PRAGMA table_info(confirmations)').all() as unknown as Array<{ name: string }>).map((column) => column.name)
-      expect(names).not.toContain('comment')
-      // 迁移幂等：再开一次库不该因为「列已不存在」而报错。
-    } finally {
-      after.close()
-    }
-    const again = new SqliteRunStore(handle.path)
-    try {
-      expect((await again.decideConfirmation('c-legacy', 'confirm', '2026-01-01T00:00:10.000Z')).record?.decision).toBe('comment')
-    } finally {
-      again.close()
-    }
   })
 })

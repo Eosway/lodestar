@@ -61,8 +61,25 @@ const ctx: RuntimeContext = {
 const agent = createAgent({
   streamFn: service.streamFn,
   model: service.model,
-  systemPrompt: '你是航标，一个受治理的业务执行助手。需要业务数据时必须调用工具，不要编造数字。',
   ctx,
+  initialItems: [
+    {
+      id: 'sys_smoke',
+      conversation_id: 'smoke',
+      run_id: null,
+      seq: 0,
+      type: 'system',
+      role: null,
+      call_id: null,
+      payload: { content: '你是航标，一个受治理的业务执行助手。需要业务数据时必须调用工具，不要编造数字。' },
+      created_at: 0,
+      completed_at: null,
+      approval_status: null,
+      approval_expires_at: null,
+      approval_decided_at: null,
+      approval_decided_by: null,
+    },
+  ],
 })
 
 agent.subscribe((event) => {

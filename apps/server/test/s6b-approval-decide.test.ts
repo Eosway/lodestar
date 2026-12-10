@@ -157,7 +157,6 @@ async function createLoop(target: RunStore = new MemoryRunStore()): Promise<Loop
 
   const hub = new RunHub({
     store,
-    confirmations: { ttlMs: 120_000, mint: () => 'stub-token', redactArgs: (args) => args },
     requiresApproval: (toolName: string) => toolName === closeManifest.name,
   })
 
@@ -177,7 +176,6 @@ async function createLoop(target: RunStore = new MemoryRunStore()): Promise<Loop
     streamFn: scriptedStream(contexts),
     systemPrompt: '你是航标',
     confirmationSecret: SECRET,
-    confirmations: hub,
     approvalRequester: (runId: string) => createApprovalRequester({ store, suspender: hub, runId, approvalTtlMs: 120_000 }),
     // 与 compose 同一条接线：续做那一轮要能把条目读回来，否则模型看到的上下文是空的。
     items: { load: (conversationId: string) => loadConversationItems(store, conversationId) },
@@ -408,7 +406,7 @@ describe('judge 5 on sqlite: the decision and the new run are one transaction', 
       })
 
       // 先占住 run id：这一轮注定建不出来。
-      await store.create({ id: 'run-taken', taskId: 'run-taken', ownerId: 'u1', status: 'Created', input: '', createdAt: at })
+      await store.create({ id: 'run-taken', actorId: 'u1', status: 'Created', createdAt: at })
 
       const attempted = await store
         .decideApprovalAndCreateRun({ conversationId: CONVERSATION_ID, itemId: item.id, decision: 'approve', actorId: 'u1', runId: 'run-taken', now: at })

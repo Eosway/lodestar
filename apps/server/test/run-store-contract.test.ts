@@ -30,10 +30,7 @@ const implementations: ReadonlyArray<readonly [string, () => Promise<StoreHandle
 
 const base = {
   id: 'run-1',
-  taskId: 'run-1',
-  ownerId: 'u1',
-  ownerName: 'alice',
-  input: '查报警',
+  actorId: 'u1',
   createdAt: '2026-11-30T00:00:00.000Z',
 }
 
@@ -152,10 +149,10 @@ describe.each(implementations)('%s 的 finalize 契约', (_name, make) => {
 
 /** 归档候选集：两个终态各一条（含事件）、一条更晚的终态、一条非终态。 */
 async function seedPruneFixtures(store: RunStore): Promise<void> {
-  await store.create({ ...base, id: 'done', taskId: 'done', status: 'Completed', createdAt: '2026-01-01T00:00:00.000Z' })
-  await store.create({ ...base, id: 'failed', taskId: 'failed', status: 'Failed', createdAt: '2026-02-01T00:00:00.000Z' })
-  await store.create({ ...base, id: 'running', taskId: 'running', status: 'Running', createdAt: '2026-01-01T00:00:00.000Z' })
-  await store.create({ ...base, id: 'fresh', taskId: 'fresh', status: 'Completed', createdAt: '2026-12-01T00:00:00.000Z' })
+  await store.create({ ...base, id: 'done', status: 'Completed', createdAt: '2026-01-01T00:00:00.000Z' })
+  await store.create({ ...base, id: 'failed', status: 'Failed', createdAt: '2026-02-01T00:00:00.000Z' })
+  await store.create({ ...base, id: 'running', status: 'Running', createdAt: '2026-01-01T00:00:00.000Z' })
+  await store.create({ ...base, id: 'fresh', status: 'Completed', createdAt: '2026-12-01T00:00:00.000Z' })
 
   for (const [id, count] of [
     ['done', 2],
@@ -211,8 +208,8 @@ describe.each(implementations)('%s 的 prune 契约', (_name, make) => {
 
       expect(await store.events('done')).toEqual([])
       expect(await store.countInvocations('done')).toBe(1)
-      expect((await store.list({ ownerId: 'u1' })).map((item) => item.id).sort()).toEqual(['fresh', 'running'])
-      expect((await store.list({ ownerId: 'u1', includeArchived: true })).map((item) => item.id).sort()).toEqual(['done', 'failed', 'fresh', 'running'])
+      expect((await store.list({ actorId: 'u1' })).map((item) => item.id).sort()).toEqual(['fresh', 'running'])
+      expect((await store.list({ actorId: 'u1', includeArchived: true })).map((item) => item.id).sort()).toEqual(['done', 'failed', 'fresh', 'running'])
 
       // 幂等：已经归档的不再进候选集。
       expect(await store.prune('2026-06-01T00:00:00.000Z')).toEqual({ archivedRuns: 0, deletedEvents: 0 })
@@ -289,9 +286,9 @@ describe.each(implementations)('%s 的 prune 契约', (_name, make) => {
     const { store, close } = await make()
     try {
       // 三条非终态，按创建时间从新到旧排：newest、middle、oldest。
-      await store.create({ ...base, id: 'newest', taskId: 'newest', status: 'Running', createdAt: '2026-11-30T00:00:03.000Z' })
-      await store.create({ ...base, id: 'middle', taskId: 'middle', status: 'Running', createdAt: '2026-11-30T00:00:02.000Z' })
-      await store.create({ ...base, id: 'oldest', taskId: 'oldest', status: 'Running', createdAt: '2026-11-30T00:00:01.000Z' })
+      await store.create({ ...base, id: 'newest', status: 'Running', createdAt: '2026-11-30T00:00:03.000Z' })
+      await store.create({ ...base, id: 'middle', status: 'Running', createdAt: '2026-11-30T00:00:02.000Z' })
+      await store.create({ ...base, id: 'oldest', status: 'Running', createdAt: '2026-11-30T00:00:01.000Z' })
 
       expect((await store.list({ nonTerminal: true })).map((item) => item.id)).toEqual(['newest', 'middle', 'oldest'])
 
@@ -394,10 +391,10 @@ describe.each(implementations)('%s 的幂等键契约', (_name, make) => {
     const { store, close } = await make()
     try {
       await store.create({ ...base, status: 'Created', idempotencyKey: 'key-1' })
-      // 唯一性是 `(ownerId, idempotencyKey)`，不是 `idempotencyKey` 本身：换个人用同一个键应当允许。
-      await expect(store.create({ ...base, id: 'run-2', taskId: 'run-2', status: 'Created', idempotencyKey: 'key-1' })).rejects.toThrow()
+      // 唯一性是 `(actorId, idempotencyKey)`，不是 `idempotencyKey` 本身：换个人用同一个键应当允许。
+      await expect(store.create({ ...base, id: 'run-2', status: 'Created', idempotencyKey: 'key-1' })).rejects.toThrow()
 
-      await store.create({ ...base, id: 'run-3', taskId: 'run-3', ownerId: 'u2', ownerName: 'bob', status: 'Created', idempotencyKey: 'key-1' })
+      await store.create({ ...base, id: 'run-3', actorId: 'u2', status: 'Created', idempotencyKey: 'key-1' })
       expect((await store.findByIdempotencyKey('u1', 'key-1'))?.id).toBe('run-1')
       expect((await store.findByIdempotencyKey('u2', 'key-1'))?.id).toBe('run-3')
     } finally {
@@ -409,10 +406,10 @@ describe.each(implementations)('%s 的幂等键契约', (_name, make) => {
     const { store, close } = await make()
     try {
       await store.create({ ...base, status: 'Created', idempotencyKey: 'key-1' })
-      await expect(store.create({ ...base, id: 'run-2', taskId: 'run-2', status: 'Created', idempotencyKey: 'key-1' })).rejects.toThrow()
+      await expect(store.create({ ...base, id: 'run-2', status: 'Created', idempotencyKey: 'key-1' })).rejects.toThrow()
 
       // 撞键那次不能把已有 run 的状态或归属改掉。
-      expect(await store.get('run-1')).toMatchObject({ id: 'run-1', ownerId: 'u1', status: 'Created' })
+      expect(await store.get('run-1')).toMatchObject({ id: 'run-1', actorId: 'u1', status: 'Created' })
       expect(await store.get('run-2')).toBeUndefined()
       expect((await store.findByIdempotencyKey('u1', 'key-1'))?.id).toBe('run-1')
     } finally {
@@ -421,141 +418,6 @@ describe.each(implementations)('%s 的幂等键契约', (_name, make) => {
   })
 })
 
-describe.each(implementations)('%s 的确认记录契约', (_name, make) => {
-  const record = (id: string, requestedAt: string) => ({
-    id,
-    runId: 'run-1',
-    stepIndex: 1,
-    tool: 'alarm.close',
-    argsHash: 'aa01',
-    actorId: 'u1',
-    riskLevel: 'R2',
-    summary: '关闭报警',
-    requestedAt,
-    expiresAt: '2026-11-30T00:02:00.000Z',
-  })
-
-  it('a new record is readable and stops being pending once decided', async () => {
-    const { store, close } = await make()
-    try {
-      await store.create({ ...base, status: 'Running' })
-      await store.createConfirmation(record('c-1', '2026-11-30T00:00:01.000Z'))
-
-      expect((await store.pendingConfirmationById('c-1'))?.stepIndex).toBe(1)
-      expect(await store.listPendingConfirmations('run-1')).toHaveLength(1)
-
-      const first = await store.decideConfirmation('c-1', 'confirm', '2026-11-30T00:00:05.000Z')
-      expect(first.applied).toBe(true)
-      expect(first.record?.decision).toBe('confirm')
-
-      expect(await store.pendingConfirmationById('c-1')).toBeUndefined()
-      expect(await store.listPendingConfirmations('run-1')).toEqual([])
-    } finally {
-      close()
-    }
-  })
-
-  it('a confirmation is decided once: the second attempt returns applied=false with the first decision and no comment', async () => {
-    const { store, close } = await make()
-    try {
-      await store.create({ ...base, status: 'Running' })
-      await store.createConfirmation(record('c-1', '2026-11-30T00:00:01.000Z'))
-      // 第一次裁决落库后，第二次必须原样把第一次的结论带回来，而不是被新词覆盖。
-      await store.decideConfirmation('c-1', 'reject', '2026-11-30T00:00:05.000Z')
-
-      const second = await store.decideConfirmation('c-1', 'confirm', '2026-11-30T00:00:06.000Z')
-      expect(second.applied).toBe(false)
-      expect(second.record?.decision).toBe('reject')
-      expect(Object.hasOwn(second.record ?? {}, 'comment')).toBe(false)
-      expect(second.record?.decidedAt).toBe('2026-11-30T00:00:05.000Z')
-    } finally {
-      close()
-    }
-  })
-
-  it('an unknown confirmation returns an empty record instead of silently succeeding', async () => {
-    const { store, close } = await make()
-    try {
-      await store.create({ ...base, status: 'Running' })
-      const result = await store.decideConfirmation('missing', 'confirm', '2026-11-30T00:00:05.000Z')
-      expect(result.applied).toBe(false)
-      expect(result.record).toBeUndefined()
-    } finally {
-      close()
-    }
-  })
-
-  it('the list holds only undecided records, oldest request first', async () => {
-    const { store, close } = await make()
-    try {
-      await store.create({ ...base, status: 'Running' })
-      await store.createConfirmation(record('c-2', '2026-11-30T00:00:03.000Z'))
-      await store.createConfirmation(record('c-1', '2026-11-30T00:00:01.000Z'))
-      await store.decideConfirmation('c-2', 'expired', '2026-11-30T00:00:04.000Z')
-
-      const pending = await store.listPendingConfirmations('run-1')
-      expect(pending.map((item) => item.id)).toEqual(['c-1'])
-    } finally {
-      close()
-    }
-  })
-
-  it('a token can be consumed once', async () => {
-    const { store, close } = await make()
-    try {
-      await store.create({ ...base, status: 'Running' })
-      await store.createConfirmation(record('c-1', '2026-11-30T00:00:01.000Z'))
-      await store.decideConfirmation('c-1', 'confirm', '2026-11-30T00:00:05.000Z')
-
-      expect(await store.consumeConfirmation('c-1', '2026-11-30T00:00:06.000Z')).toBe(true)
-      expect(await store.consumeConfirmation('c-1', '2026-11-30T00:00:07.000Z')).toBe(false)
-    } finally {
-      close()
-    }
-  })
-
-  it('a confirmation cannot be attached to a missing run: both implementations throw', async () => {
-    const { store, close } = await make()
-    try {
-      await expect(store.createConfirmation(record('c-1', '2026-11-30T00:00:01.000Z'))).rejects.toThrow()
-    } finally {
-      close()
-    }
-  })
-
-  it('the redacted args persist with the record and read back unchanged in both implementations', async () => {
-    const { store, close } = await make()
-    const argsRedacted = { items: [{ alarmId: 'A001' }], token: '***', nested: { deep: [1, 'two', null] } }
-    try {
-      await store.create({ ...base, status: 'Running' })
-      await store.createConfirmation({ ...record('c-1', '2026-11-30T00:00:01.000Z'), argsRedacted })
-
-      expect((await store.pendingConfirmationById('c-1'))?.argsRedacted).toEqual(argsRedacted)
-      // 裁决后仍能读回来：崩溃恢复靠的是这条记录，不是内存里的 pending。
-      await store.decideConfirmation('c-1', 'expired', '2026-11-30T00:00:09.000Z')
-      const after = await store.decideConfirmation('c-1', 'confirm', '2026-11-30T00:00:10.000Z')
-      expect(after.record?.argsRedacted).toEqual(argsRedacted)
-    } finally {
-      close()
-    }
-  })
-
-  it('without redacted args the read-back is undefined, never a fabricated empty object', async () => {
-    const { store, close } = await make()
-    try {
-      await store.create({ ...base, status: 'Running' })
-      await store.createConfirmation(record('c-1', '2026-11-30T00:00:01.000Z'))
-      expect((await store.pendingConfirmationById('c-1'))?.argsRedacted).toBeUndefined()
-    } finally {
-      close()
-    }
-  })
-})
-
-/**
- * 契约要跑在两个实现上才有意义：只写一个，语义分裂不会有人发现。
- * 上面 `describe.each` 的名单是唯一的实现清单，少一行就少跑一半用例——这条守着它。
- */
 describe('契约覆盖范围', () => {
   it('both store implementations are covered, so a divergence cannot hide in the untested one', () => {
     expect(implementations.map(([name]) => name)).toEqual(['MemoryRunStore', 'SqliteRunStore'])
@@ -614,67 +476,20 @@ describe.each(implementations)('%s 的会话契约', (_name, make) => {
     }
   })
 
-  it('appendMessages assigns consecutive seq from 1 and returns exactly what was written', async () => {
-    const { store, close } = await make()
-    try {
-      await store.createConversation(conversation)
-
-      const first = await store.appendMessages('conv-1', [
-        { role: 'user', content: '查 A 区报警', runId: 'run-1', createdAt: '2026-11-30T00:00:01.000Z' },
-        { role: 'assistant', content: 'A 区 3 条', runId: 'run-1', createdAt: '2026-11-30T00:00:02.000Z' },
-      ])
-      expect(first.map((message) => message.seq)).toEqual([1, 2])
-
-      const second = await store.appendMessages('conv-1', [{ role: 'user', content: '只看严重', runId: 'run-2', createdAt: '2026-11-30T00:00:03.000Z' }])
-      // 跨调用连续：第二轮从 3 接上，不是又从 1 开始。
-      expect(second.map((message) => message.seq)).toEqual([3])
-
-      expect((await store.conversationMessages('conv-1')).map((message) => message.content)).toEqual(['查 A 区报警', 'A 区 3 条', '只看严重'])
-    } finally {
-      close()
-    }
-  })
-
-  it('messages cannot be attached to a missing conversation', async () => {
-    const { store, close } = await make()
-    try {
-      await expect(store.appendMessages('conv-missing', [{ role: 'user', content: 'hi', createdAt: '2026-11-30T00:00:00.000Z' }])).rejects.toThrow('会话不存在')
-    } finally {
-      close()
-    }
-  })
-
-  it('conversationMessages honors afterSeq and limit', async () => {
-    const { store, close } = await make()
-    try {
-      await store.createConversation(conversation)
-      await store.appendMessages(
-        'conv-1',
-        [1, 2, 3].map((index) => ({ role: 'user' as const, content: `第 ${index} 句`, createdAt: `2026-11-30T00:00:0${index}.000Z` }))
-      )
-
-      expect((await store.conversationMessages('conv-1', 1)).map((message) => message.seq)).toEqual([2, 3])
-      expect((await store.conversationMessages('conv-1', 0, 2)).map((message) => message.seq)).toEqual([1, 2])
-      expect(await store.conversationMessages('conv-1', 3)).toEqual([])
-    } finally {
-      close()
-    }
-  })
-
   it('a conversation holds at most one non-terminal run, and the slot frees up once it is finalized', async () => {
     const { store, close } = await make()
     try {
       await store.createConversation(conversation)
-      await store.create({ ...base, id: 'run-1', taskId: 'run-1', status: 'Running', conversationId: 'conv-1' })
+      await store.create({ ...base, id: 'run-1', status: 'Running', conversationId: 'conv-1' })
 
       // 判定与写入必须在同一条语句（或同一段同步代码）里：两次并发创建只会成一个。
-      await expect(store.create({ ...base, id: 'run-2', taskId: 'run-2', status: 'Created', conversationId: 'conv-1' })).rejects.toThrow()
+      await expect(store.create({ ...base, id: 'run-2', status: 'Created', conversationId: 'conv-1' })).rejects.toThrow()
       expect((await store.findActiveRunByConversation('conv-1'))?.id).toBe('run-1')
 
       await store.finalize('run-1', 'Completed', { endedAt: '2026-11-30T00:00:05.000Z' })
       expect(await store.findActiveRunByConversation('conv-1')).toBeUndefined()
 
-      await store.create({ ...base, id: 'run-3', taskId: 'run-3', status: 'Created', conversationId: 'conv-1' })
+      await store.create({ ...base, id: 'run-3', status: 'Created', conversationId: 'conv-1' })
       expect((await store.findActiveRunByConversation('conv-1'))?.id).toBe('run-3')
       // run 侧也记着会话：`POST /runs` 之后要能从这里读出它属于哪一轮对话。
       expect((await store.get('run-3'))?.conversationId).toBe('conv-1')
@@ -686,8 +501,8 @@ describe.each(implementations)('%s 的会话契约', (_name, make) => {
   it('a run without a conversation neither occupies a slot nor creates a conversation row', async () => {
     const { store, close } = await make()
     try {
-      await store.create({ ...base, id: 'run-1', taskId: 'run-1', status: 'Running' })
-      await store.create({ ...base, id: 'run-2', taskId: 'run-2', status: 'Running' })
+      await store.create({ ...base, id: 'run-1', status: 'Running' })
+      await store.create({ ...base, id: 'run-2', status: 'Running' })
 
       expect((await store.get('run-1'))?.conversationId).toBeUndefined()
       expect(await store.listConversations()).toEqual([])

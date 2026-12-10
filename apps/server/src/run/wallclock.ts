@@ -3,9 +3,9 @@ import type { RunHubContext, RunState } from './contracts.js'
 /**
  * 武装墙钟：从当前剩余预算起算。
  *
- * 预算只在两种情况下变化：启动时按 `timeoutMs` 设定、等待确认时暂停扣减。
+ * 预算只在两种情况下变化：启动时按 `timeoutMs` 设定、人工裁决续做时暂停扣减。
  */
-export function armTimeout(ctx: RunHubContext, state: RunState): void {
+export function armTimeout(_ctx: RunHubContext, state: RunState): void {
   if (state.budgetMs === undefined || state.timer !== undefined) return
 
   state.deadline = Date.now() + state.budgetMs
@@ -14,9 +14,6 @@ export function armTimeout(ctx: RunHubContext, state: RunState): void {
     state.deadline = undefined
     state.stopReason ??= 'timeout'
     state.controller.abort('timeout')
-    // 与取消同理：任务正卡在确认的 `await` 上，abort 不会替它落地。
-    // 这里必须主动结掉，否则收口永远等不到那个已经中止的任务。
-    void ctx.clearPending(state, { kind: 'expired' }, 'expired')
   }, state.budgetMs)
   // 定时器不该把进程留住：测试与 CLI 里一次两分钟的等待不该变成退出阻塞。
   timer.unref?.()

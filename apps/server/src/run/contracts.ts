@@ -1,7 +1,6 @@
-import type { RiskLevel, RunEndReason, RunEndStatus, SseEnvelope, TaskStatus } from '@eosway/lodestar-spec'
-import type { ConfirmationBinding, ConfirmationReply } from '@eosway/lodestar-runtime'
+import type { RunEndStatus, SseEnvelope, TaskStatus } from '@eosway/lodestar-spec'
 
-import type { ConfirmationRecord, RunEventRecord, RunRecord, RunStore } from '../store/index.js'
+import type { RunEventRecord, RunRecord, RunStore } from '../store/index.js'
 import type { RunHubLogger } from '../logging.js'
 
 export type RunTask = (input: string, emit: (envelope: SseEnvelope) => void, signal: AbortSignal) => Promise<void>
@@ -57,8 +56,6 @@ export type RunEventDraft = Omit<SseEnvelope, 'seq'>
 
 export interface RunState {
   readonly id: string
-  /** 这一轮的输入原文；终态后要原样写进会话历史，所以留在这里而不是只交给任务闭包。 */
-  readonly input: string
   /** 所属会话；缺省表示独立提交，不给会话写历史。 */
   readonly conversationId?: string
   readonly owner: RunOwner
@@ -66,14 +63,9 @@ export interface RunState {
   readonly listeners: Set<(event: SseEnvelope) => void>
   readonly endListeners: Set<() => void>
   readonly controller: AbortController
-  /** 仍在等人确认的调用；run 结束或被取消时必须把它们全部结掉，否则那次调用永远等下去。 */
-  readonly pending: Map<string, PendingConfirmation>
   status: TaskStatus
-  /**
-   * 本次中止的来由：`cancelled`/`timeout` 是 run 级入口，`RunEndReason` 三个词是确认级入口
-   * （人驳回、确认到期）——它们同样 abort 掉任务，所以共用这一个标记位。
-   */
-  stopReason?: 'cancelled' | 'timeout' | RunEndReason
+  /** 本次中止的来由：只有 run 级两个入口（人取消、墙钟超时）会写它。 */
+  stopReason?: 'cancelled' | 'timeout'
   /** 已发出的 run.end 终态（即时视图）；取消不得改写它。 */
   runEndStatus?: RunEndStatus
   /**
@@ -84,16 +76,8 @@ export interface RunState {
    */
   terminalEvent?: SseEnvelope
   /**
-   * 这一轮的消息是否已经写进会话历史。**同一轮只写一次**：`#finish` 写成功后置位，
-   * `#recoverTerminalWrite` 的兜底写因此不会为同一轮再写一遍（否则历史里会出现
-   * 「真答复」与「执行出错（INTERNAL）」两份互相矛盾的记录，下一轮被读成两轮）。
-   */
-  conversationRecorded?: boolean
-  /**
-   * 这一轮的 assistant 条目是否已经写进 `items`。与 `conversationRecorded` 分开记：
-   * 两条写目标各有自己的失败方式，共用一个标志会让「旧表写失败、条目已写成功」的重试
-   * 在条目流里多出一句互相矛盾的话。**置位与否不看成败**——条目是派生副本，
-   * 这一轮只写一次，写失败就是少一句，不在兜底路径里补。
+   * 这一轮的 assistant 条目是否已经写进 `items`。**置位与否不看成败**——
+   * 条目是这一轮的可读副本，只写一次；写失败就是少一句，不在兜底路径里补。
    */
   itemsRecorded?: boolean
   /**
@@ -152,49 +136,15 @@ export interface RunSubscription {
   unsubscribe(): void
 }
 
-export interface PendingConfirmation {
-  readonly id: string
-  readonly runId: string
-  readonly stepIndex: number
-  readonly tool: string
-  readonly argsHash: string
-  readonly actorId: string
-  readonly riskLevel: string
-  readonly expiresAt: string
-  readonly ttlMinutes: number
-  readonly settle: (decision: ConfirmationReply) => void
-  timer?: ReturnType<typeof setTimeout>
-}
-
 /**
  * 日志能力本身定义在 `logging.ts`（基础设施侧）；这里只做转出，方便模块内一次 import 拿到。
  */
 export type { RunHubLogger }
 
-/**
- * 确认会话需要的两件外部能力。
- *
- * 铸牌与脱敏都不属于 Hub 的职责：Hub 只管「谁在等、等到什么时候、结果写哪儿」，
- * 令牌格式留在 runtime（`signConfirmation`）、脱敏留在 `redact()`。这样 Hub 的单测
- * 不需要密钥，也不会因为验签规则变化而连带改测试。
- */
-export interface ConfirmationWiring {
-  /** 等多久算超时；缺省 120 秒。调用方给的 `expiresAt` 优先。 */
-  readonly ttlMs?: number
-  /** 铸牌；`ttlMinutes` 是令牌 `exp` 的口径（分钟），与验签侧一致。 */
-  readonly mint: (binding: ConfirmationBinding, ttlMinutes: number) => string
-  /** 入参脱敏。**必填**：没有脱敏器就不该进入等待——rgs_redacted 与事件载荷共用它的结果。 */
-  readonly redactArgs: (args: Record<string, unknown>) => unknown
-  /** 给人看的一句话；收到的入参**已脱敏**。返回 `undefined` 时退回「工具名 + 参数键名」。 */
-  readonly summarize?: (input: ConfirmationRequestView & { readonly argsRedacted: unknown }) => string | undefined
-}
-
 export interface RunHubOptions {
   readonly store: RunStore
   /** 终态写入失败等异常的上报出口；缺省不记录。 */
   readonly logger?: RunHubLogger
-  /** 会话内确认的装配；缺省时没人接 gate，`confirmation.required` 也就发不出去。 */
-  readonly confirmations?: ConfirmationWiring
   /**
    * 这个工具是不是「可能要被批」：交给装配方回答，Hub 不认识工具清单。
    *
@@ -204,43 +154,6 @@ export interface RunHubOptions {
   readonly requiresApproval?: (toolName: string) => boolean
 }
 
-/** `beginConfirmation` 收下的材料：与 runtime 的 `ConfirmationRequest` 同源。 */
-export interface ConfirmationRequestView {
-  readonly runId: string
-  readonly stepIndex: number
-  readonly tool: string
-  readonly riskLevel: RiskLevel
-  readonly args: Record<string, unknown>
-  readonly argsHash: string
-  readonly actorId: string
-}
-
-/** 已经开始等待的那次确认：事件里要用的字段与 `wait` 一起交回给调用方。 */
-export interface ConfirmationSession {
-  readonly confirmationId: string
-  readonly stepIndex: number
-  readonly tool: string
-  readonly riskLevel: RiskLevel
-  readonly argsRedacted: unknown
-  readonly summary: string
-  readonly expiresAt: string
-  readonly wait: Promise<ConfirmationReply>
-}
-
-/**
- * 裁决结果。`already_decided` 同时覆盖「已确认/已退回/已取消」与「已过期」——
- * 对外不区分「你的 run 不存在」与「这条确认不是你的」（也不区分确认是否属于别的 run），
- * 以免泄露别人有这条记录。
- */
-export type DecideOutcome = 'accepted' | 'confirmation_not_found' | 'already_decided' | 'unavailable'
-
-export interface DecideResult {
-  readonly outcome: DecideOutcome
-  /** 已经裁决过时带回当时的结论，端点据此告诉用户「已确认/已过期」，而不是含糊的 409。 */
-  readonly decision?: ConfirmationRecord['decision']
-  readonly expiresAt?: string
-}
-
 /**
  * 拆分后各子模块拿到的句柄：它们不是类的私有字段，而是 Hub 构造时交出的同一份可变状态
  * （`runs` 是同一个 Map）加三个转发回调。这样子模块能互相调用，类里不必把私有实现变成公开方法。
@@ -248,14 +161,11 @@ export interface DecideResult {
 export interface RunHubContext {
   readonly store: RunStore
   readonly logger: RunHubLogger | undefined
-  readonly confirmations: ConfirmationWiring | undefined
   readonly runs: Map<string, RunState>
   /** 状态迁移。 */
   transition(runId: string, to: TaskStatus, patch?: Parameters<RunStore['updateStatus']>[2]): Promise<void>
   /** 墙钟恢复。 */
   resumeTimeout(state: RunState): void
-  /** 结掉该 run 正在等的确认。 */
-  clearPending(state: RunState, decision: ConfirmationReply, reason: 'cancelled' | 'expired'): Promise<void>
 }
 
 export type { RunEventRecord, RunRecord }

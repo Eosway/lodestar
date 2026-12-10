@@ -4,11 +4,8 @@ import { MemoryRunStore } from '../src/store/index.js'
 
 const run = {
   id: 'run-1',
-  taskId: 'run-1',
-  ownerId: 'u1',
-  ownerName: 'alice',
+  actorId: 'u1',
   status: 'Created' as const,
-  input: '查报警',
   createdAt: '2026-11-30T00:00:00.000Z',
 }
 
@@ -16,10 +13,10 @@ describe('MemoryRunStore', () => {
   it('creates, reads, and filters by owner/status', async () => {
     const store = new MemoryRunStore()
     await store.create(run)
-    await store.create({ ...run, id: 'run-2', ownerId: 'u2', status: 'Running' })
+    await store.create({ ...run, id: 'run-2', actorId: 'u2', status: 'Running' })
 
     expect(await store.get('run-1')).toEqual(run)
-    expect((await store.list({ ownerId: 'u1' })).map((item) => item.id)).toEqual(['run-1'])
+    expect((await store.list({ actorId: 'u1' })).map((item) => item.id)).toEqual(['run-1'])
     expect((await store.list({ status: 'Running' })).map((item) => item.id)).toEqual(['run-2'])
   })
 

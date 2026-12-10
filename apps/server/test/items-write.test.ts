@@ -256,11 +256,8 @@ describe('GET /conversations/:id/items', () => {
     // 那个窗口里库里就是这种形状。不靠 sleep 等时序，读口的判据才可复现。
     await store.create({
       id: 'run-half',
-      taskId: 'run-half',
-      ownerId: 'u1',
-      ownerName: 'alice',
+      actorId: 'u1',
       status: 'Running',
-      input: '第一问',
       createdAt: '2026-12-01T00:00:00.000Z',
       conversationId,
     })

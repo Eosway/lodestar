@@ -126,7 +126,7 @@ function toolTask(tools: Toolkit, text: string, callIds: readonly string[]) {
       registry,
       transport: transportOf(),
       // 与 compose 完全同一条接线：成败从审计回流到条目队列（`is_error` 的唯一来源）。
-      audit: new RunStoreAuditSink(tools.store, { toolCallIdOf: (rid, index) => tools.hub.toolCallIdAt(rid, index) }, (rid, callId, ok) =>
+      audit: new RunStoreAuditSink(tools.store, { toolCallIdOf: (rid, index) => tools.items.toolCallIdOf(rid, index) }, (rid, callId, ok) =>
         tools.items.noteOutcome(rid, callId, ok)
       ),
       actor: { id: 'u1', name: 'alice', permissions: ['alarm:read'] },

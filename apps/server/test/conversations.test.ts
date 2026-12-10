@@ -3,16 +3,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 
-import type { StreamFn } from '@earendil-works/pi-agent-core'
-import type { Api, Model } from '@earendil-works/pi-ai'
-import { TERMINAL_STATUSES, type SseEnvelope, type TaskStatus } from '@eosway/lodestar-spec'
+import { TERMINAL_STATUSES, type SseEnvelope } from '@eosway/lodestar-spec'
 import type { FastifyInstance } from 'fastify'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it } from 'vitest'
 
-import { createAgentRunner } from '../src/agent-runner.js'
 import { createHttpServer } from '../src/http/index.js'
 import { createHeaderIdentityResolver } from '../src/identity.js'
-import type { RequestIdentity } from '../src/identity.js'
 import { RunHub } from '../src/run/index.js'
 import { MemoryRunStore, SqliteRunStore, type ConversationRecord, type RunStore } from '../src/store/index.js'
 
@@ -77,20 +73,6 @@ async function call<T = Record<string, unknown>>(
 
 const conversation = (id: string, actorId: string, createdAt = '2026-12-01T00:00:00.000Z'): ConversationRecord => ({ id, actorId, createdAt })
 
-/** 直接把「上一轮还在跑」写进库：不靠时序，也不经过 hub（它只认自己内存里的 run）。 */
-function seededRun(id: string, conversationId: string, status: TaskStatus = 'Running') {
-  return {
-    id,
-    taskId: id,
-    ownerId: 'u1',
-    ownerName: 'alice',
-    status,
-    input: '上一轮的问题',
-    createdAt: '2026-12-01T00:00:00.000Z',
-    conversationId,
-  }
-}
-
 /** 一个只说一句话就结束的任务：用来看历史里落下了什么。 */
 function answerWith(text: string): Parameters<typeof createHttpServer>[0]['createTask'] {
   return (runId) => async (_input, emit) => {
@@ -131,26 +113,6 @@ describe('会话端点的可见范围', () => {
     })
   })
 
-  it('GET /conversations/:id/messages pages by afterSeq and validates its query', async () => {
-    const store = new MemoryRunStore()
-    const { app } = serve(store)
-    await store.createConversation(conversation('conv-1', 'u1'))
-    await store.appendMessages(
-      'conv-1',
-      [1, 2, 3].map((index) => ({ role: 'user' as const, content: `第 ${index} 句`, createdAt: `2026-12-01T00:00:0${index}.000Z` }))
-    )
-
-    const page = await call<{ items: Array<{ seq: number }> }>(app, 'GET', '/conversations/conv-1/messages?afterSeq=1&limit=1')
-    expect(page.status).toBe(200)
-    expect(page.body.items.map((item) => item.seq)).toEqual([2])
-
-    expect(await call(app, 'GET', '/conversations/conv-1/messages?afterSeq=-1')).toMatchObject({ status: 400, body: { error: 'invalid_after_seq' } })
-    expect(await call(app, 'GET', '/conversations/conv-1/messages?limit=0')).toMatchObject({ status: 400, body: { error: 'invalid_limit' } })
-    expect((await call(app, 'GET', '/conversations/conv-1/messages', { headers: bob })).status).toBe(404)
-  })
-})
-
-describe('POST /conversations', () => {
   it('creates a conversation with a server-generated title, visible to its creator and to nobody else', async () => {
     const store = new MemoryRunStore()
     const { app } = serve(store)
@@ -176,7 +138,7 @@ describe('POST /conversations', () => {
 
     // body 里显式塞了别人的归属字段：这些字段没有读取点，会话仍归请求者（alice / u1）。
     const created = await call<{ conversationId: string; title: string }>(app, 'POST', '/conversations', {
-      payload: { title: 'A 区报警复盘', actorId: 'u2', actor_id: 'u2', ownerId: 'u2' },
+      payload: { title: 'A 区报警复盘', actorId: 'u2', actor_id: 'u2' },
     })
     expect(created.status).toBe(201)
     expect(created.body.title).toBe('A 区报警复盘')
@@ -214,7 +176,7 @@ describe('POST /runs 带 conversationId', () => {
 
     const response = await call(app, 'POST', '/runs', { payload: { input: '查报警', conversationId: 'conv-missing' } })
     expect(response).toMatchObject({ status: 404, body: { error: 'conversation_not_found' } })
-    expect(await store.list({ ownerId: 'u1' })).toEqual([])
+    expect(await store.list({ actorId: 'u1' })).toEqual([])
   })
 
   it('a malformed conversationId is rejected with 400 instead of being coerced', async () => {
@@ -239,38 +201,7 @@ describe('POST /runs 带 conversationId', () => {
 
     const response = await call(app, 'POST', '/runs', { payload: { input: '查报警', conversationId: 'conv-1' }, headers: bob })
     expect(response).toMatchObject({ status: 404, body: { error: 'conversation_not_found' } })
-    expect(await store.list({ ownerId: 'u2' })).toEqual([])
-  })
-
-  it('a busy conversation is 409 with the active run, and the pending confirmation comes along', async () => {
-    const store = new MemoryRunStore()
-    const { app } = serve(store)
-    await store.createConversation(conversation('conv-1', 'u1'))
-    await store.create(seededRun('run-active', 'conv-1'))
-    await store.createConfirmation({
-      id: 'c-1',
-      runId: 'run-active',
-      stepIndex: 1,
-      tool: 'alarm.ack',
-      argsHash: 'hash-1',
-      actorId: 'u1',
-      riskLevel: 'medium',
-      summary: '确认 A 区 3 条报警',
-      requestedAt: '2026-12-01T00:00:01.000Z',
-      expiresAt: '2026-12-01T00:02:01.000Z',
-    })
-
-    const response = await call(app, 'POST', '/runs', { payload: { input: '继续问', conversationId: 'conv-1' } })
-    expect(response.status).toBe(409)
-    expect(response.body).toMatchObject({
-      error: 'conversation_busy',
-      activeRunId: 'run-active',
-      // 带上「在等哪张卡」：客户端能据此把用户直接领过去，而不是先看一句「会话忙」。
-      confirmationId: 'c-1',
-      tool: 'alarm.ack',
-      summary: '确认 A 区 3 条报警',
-    })
-    expect(await store.list({ ownerId: 'u1' })).toHaveLength(1)
+    expect(await store.list({ actorId: 'u2' })).toEqual([])
   })
 
   it('without a conversationId the run stays independent: no conversation row, no conversation_id', async () => {
@@ -298,12 +229,18 @@ describe('POST /runs 带 conversationId', () => {
 
     expect((await store.get(response.body.runId))?.conversationId).toBe('conv-1')
 
-    const history = await call<{ items: Array<{ role: string; content: string; runId?: string }> }>(app, 'GET', '/conversations/conv-1/messages')
-    expect(history.body.items.map((item) => [item.role, item.content])).toEqual([
+    // 消息走条目流（`conversation_messages` 与 `/messages` 端点在 S11b 已删）。
+    const history = await call<{ items: Array<{ type: string; role: string | null; run_id: string | null; payload: { content?: string } }> }>(
+      app,
+      'GET',
+      '/conversations/conv-1/items'
+    )
+    const messages = history.body.items.filter((item) => item.type === 'message')
+    expect(messages.map((item) => [item.role, item.payload.content])).toEqual([
       ['user', '查 A 区报警'],
       ['assistant', 'A 区 3 条'],
     ])
-    expect(history.body.items.every((item) => item.runId === response.body.runId)).toBe(true)
+    expect(messages.every((item) => item.run_id === response.body.runId)).toBe(true)
   })
 
   it('a failed round still leaves an assistant message that says why, with the error code', async () => {
@@ -329,12 +266,40 @@ describe('POST /runs 带 conversationId', () => {
     expect(response.status).toBe(202)
     await hub.shutdown(5000)
 
-    const history = await call<{ items: Array<{ role: string; content: string }> }>(app, 'GET', '/conversations/conv-1/messages')
-    expect(history.body.items.map((item) => item.role)).toEqual(['user', 'assistant'])
+    const history = await call<{ items: Array<{ type: string; role: string | null; payload: { content?: string } }> }>(
+      app,
+      'GET',
+      '/conversations/conv-1/items'
+    )
+    const messages = history.body.items.filter((item) => item.type === 'message')
+    expect(messages.map((item) => item.role)).toEqual(['user', 'assistant'])
     // 判定 7：失败的一轮也要有交代，且交代里带着可定位的错误码，不是一句空的「失败了」。
     // 句式只由 `RunHub#incompleteSentence` 产出，这里钉成分而不是整句：措辞可变，码不能丢。
-    expect(history.body.items[1]?.content).toContain('执行出错')
-    expect(history.body.items[1]?.content).toContain('（UPSTREAM_UNAUTHORIZED）')
+    const answer = messages[1]?.payload.content ?? ''
+    expect(answer).toContain('执行出错')
+    expect(answer).toContain('（UPSTREAM_UNAUTHORIZED）')
+  })
+})
+
+describe('/conversations/:id 的读侧只剩条目流', () => {
+  it('the retired message endpoint is gone while the item stream still answers', async () => {
+    const store = new MemoryRunStore()
+    const { app } = serve(store, answerWith('你好'))
+    await store.createConversationWithSystem(conversation('conv-1', 'u1'), {
+      conversationId: 'conv-1',
+      runId: null,
+      type: 'system',
+      payload: { content: '你是航标' },
+    })
+
+    // 判据 3：`conversation_messages` 与它的端点一起退役，读侧唯一入口是 `/items`。
+    const gone = await call(app, 'GET', '/conversations/conv-1/messages')
+    expect(gone.status).toBe(404)
+
+    const items = await call<{ items: Array<{ type: string }>; nextAfter: number | null }>(app, 'GET', '/conversations/conv-1/items')
+    expect(items.status).toBe(200)
+    // 新建会话那一条 system 就是首条源序：`seq` 从 0 起、缺省游标 -1 才能读到它。
+    expect(items.body.items.map((item) => item.type)).toEqual(['system'])
   })
 })
 
@@ -373,8 +338,9 @@ describe.each(stores)('并发提交同一个会话（%s）', (_name, make) => {
       expect(rejected?.body).toMatchObject({ error: 'conversation_busy' })
 
       await hub.shutdown(5000)
-      // 只有被接受的那一句进了历史，被拒的那一句没有留下痕迹。
-      expect((await store.conversationMessages('conv-1')).filter((message) => message.role === 'user')).toHaveLength(1)
+      // 只有被接受的那一句进了条目流，被拒的那一句没有留下痕迹。
+      const userMessages = (await store.items('conv-1')).filter((item) => item.type === 'message' && item.role === 'user')
+      expect(userMessages).toHaveLength(1)
     } finally {
       close()
     }
@@ -406,7 +372,7 @@ describe('库结构', () => {
     }
   })
 
-  it('an old database without conversation support upgrades in place, and a second init neither throws nor loses rows', async () => {
+  it('an old database without actor_id is rebuilt, and a second init neither throws nor loses the new rows', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'lodestar-conversation-migrate-'))
     tempDirs.push(dir)
     const path = join(dir, 'runs.db')
@@ -430,131 +396,25 @@ describe('库结构', () => {
     legacy.exec(`INSERT INTO runs (id, owner_id, status, input, created_at) VALUES ('run-old', 'u1', 'Completed', '旧一轮', '2026-11-30T00:00:00.000Z')`)
     legacy.close()
 
-    const store = new SqliteRunStore(path)
+    const store = new SqliteRunStore(path, { logger: { warn: () => undefined } })
     try {
-      // 补列只补不改：历史行保持 NULL＝不属任何会话，也没有被强行造出一个会话。
-      expect((await store.get('run-old'))?.conversationId).toBeUndefined()
+      // `owner_id` 换不成 `actor_id`（SQLite 不支持改名到旧版本能读的形态），S11b 起走整库重建：
+      // 旧行不迁移、也不伪造，库从空开始。
+      expect(await store.get('run-old')).toBeUndefined()
       expect(await store.listConversations()).toEqual([])
       await store.createConversation(conversation('conv-1', 'u1'))
+      await store.create({ id: 'run-new', actorId: 'u1', status: 'Completed', createdAt: '2026-12-01T00:00:00.000Z' })
     } finally {
       store.close()
     }
 
-    const again = new SqliteRunStore(path)
+    const again = new SqliteRunStore(path, { logger: { warn: () => undefined } })
     try {
-      expect((await again.get('run-old'))?.conversationId).toBeUndefined()
-      expect((await again.list()).map((run) => run.id)).toEqual(['run-old'])
+      expect(await again.get('run-old')).toBeUndefined()
+      expect((await again.list()).map((item) => item.id)).toEqual(['run-new'])
       expect((await again.listConversations()).map((item) => item.id)).toEqual(['conv-1'])
     } finally {
       again.close()
     }
-  })
-})
-
-/**
- * 桩掉 `createAgent`：只关心「交给 agent 的 systemPrompt 与 prompt 实参是什么」。
- *
- * 与 `agent-runner-navigate.test.ts` 同一手法（`vi.hoisted` + 展开 actual），
- * 这里多记一项 `prompted`：历史一旦被拼进输入，第二轮就会看到两条。
- */
-const captured = vi.hoisted(() => ({ agents: [] as Array<{ systemPrompt: string; prompted: string[] }> }))
-
-vi.mock('@eosway/lodestar-runtime', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('@eosway/lodestar-runtime')>()
-  return {
-    ...actual,
-    createAgent: (options: { systemPrompt: string }) => {
-      const record = { systemPrompt: options.systemPrompt, prompted: [] as string[] }
-      captured.agents.push(record)
-      return {
-        subscribe: () => undefined,
-        abort: () => undefined,
-        prompt: async (input: string): Promise<void> => {
-          record.prompted.push(input)
-        },
-      }
-    },
-  }
-})
-
-const { MemoryAuditSink, ToolRegistry } = await import('@eosway/lodestar-runtime')
-
-const identity: RequestIdentity = { actor: { id: 'u1', name: 'alice', permissions: [] } }
-const fakeModel = { id: 'fake-model', provider: 'fake', api: 'openai-completions' } as unknown as Model<Api>
-
-describe('只存不注入', () => {
-  it('the system prompt and the prompt input are byte-identical with and without a conversation id, though history exists', async () => {
-    const store = new MemoryRunStore()
-    await store.createConversation(conversation('conv-1', 'u1'))
-    await store.appendMessages('conv-1', [
-      { role: 'user', content: '上一轮的问题', runId: 'run-old', createdAt: '2026-12-01T00:00:01.000Z' },
-      { role: 'assistant', content: '上一轮的答复', runId: 'run-old', createdAt: '2026-12-01T00:00:02.000Z' },
-    ])
-    // 历史确实存在——下面要比的正是「有历史」与「没历史」两种请求。
-    expect(await store.conversationMessages('conv-1')).toHaveLength(2)
-
-    const run = createAgentRunner({
-      registry: new ToolRegistry(),
-      createTransport: () => ({ request: async () => ({ status: 200, data: {} }) }),
-      audit: new MemoryAuditSink(),
-      task: { status: 'Running', granularity: 'C2' },
-      model: fakeModel,
-      streamFn: (() => undefined) as unknown as StreamFn,
-      systemPrompt: '你是航标',
-    })
-
-    const input = '报警为什么这么多'
-    const events: SseEnvelope[] = []
-    const collect = (envelope: SseEnvelope): void => {
-      events.push(envelope)
-    }
-    await run('run-a', identity, { conversationId: 'conv-1' })(input, collect, new AbortController().signal)
-    await run('run-b', identity)(input, collect, new AbortController().signal)
-
-    expect(captured.agents).toHaveLength(2)
-    expect(captured.agents[1]?.systemPrompt).toBe(captured.agents[0]?.systemPrompt)
-    // 输入也没被拼上历史：第二轮看到的仍然只有这一句。
-    expect(captured.agents[0]?.prompted).toEqual([input])
-    expect(captured.agents[1]?.prompted).toEqual([input])
-
-    // 协议字段 `run.start.conversationId` 只在真有会话时出现：一轮一跑（run-b）的载荷里没有这个键。
-    const startOf = (runId: string) => events.find((event) => event.runId === runId && event.type === 'run.start')
-    expect((startOf('run-a')?.payload as { conversationId?: string } | undefined)?.conversationId).toBe('conv-1')
-    // 也不是 runId 的别名：两个值本来就不同，这条钉住「没被顶替」。
-    expect((startOf('run-a')?.payload as { conversationId?: string } | undefined)?.conversationId).not.toBe('run-a')
-    // 缺键而不是 `undefined` 值：多一个 `conversationId: undefined` 就不再是同一份协议。
-    expect(Object.hasOwn(startOf('run-b')?.payload ?? {}, 'conversationId')).toBe(false)
-  })
-
-  /**
-   * A1 的独立判据：`run.start.conversationId` 是「所属会话」，不是「这次运行」的别名。
-   *
-   * 两条断言必须同时成立——有会话时等于会话 id（且不等于 runId），没会话时键根本不存在
-   * （`undefined` 值也不接受：那还是同一个键，只是没内容）。
-   */
-  it('run.start carries conversationId only for a run that belongs to a conversation, never the runId stand-in', async () => {
-    const run = createAgentRunner({
-      registry: new ToolRegistry(),
-      createTransport: () => ({ request: async () => ({ status: 200, data: {} }) }),
-      audit: new MemoryAuditSink(),
-      task: { status: 'Running', granularity: 'C2' },
-      model: fakeModel,
-      streamFn: (() => undefined) as unknown as StreamFn,
-      systemPrompt: '你是航标',
-    })
-
-    const events: SseEnvelope[] = []
-    const collect = (envelope: SseEnvelope): void => {
-      events.push(envelope)
-    }
-    await run('run-c', identity, { conversationId: 'conv-9' })('关掉告警', collect, new AbortController().signal)
-    await run('run-d', identity)('关掉告警', collect, new AbortController().signal)
-
-    const payloadOf = (runId: string): { conversationId?: string } | undefined =>
-      events.find((event) => event.runId === runId && event.type === 'run.start')?.payload as { conversationId?: string } | undefined
-
-    expect(payloadOf('run-c')?.conversationId).toBe('conv-9')
-    expect(payloadOf('run-c')?.conversationId).not.toBe('run-c')
-    expect(Object.hasOwn(payloadOf('run-d') ?? {}, 'conversationId')).toBe(false)
   })
 })

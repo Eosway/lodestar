@@ -13,11 +13,7 @@ import type {
   ApprovalDecisionOutcome,
   ApprovalItemDraft,
   ApprovalOutputInput,
-  ConfirmationRecord,
-  ConfirmationWriteDecision,
   ConversationFilter,
-  ConversationMessageDraft,
-  ConversationMessageRecord,
   ConversationRecord,
   InvocationFilter,
   InvocationPage,
@@ -42,23 +38,13 @@ import {
   serializePayload,
   mapEvent,
   mapInvocation,
-  mapMessage,
   mapRun,
   type ConversationRow,
   type EventRow,
   type InvocationRow,
-  type MessageRow,
   type RunRow,
 } from './rows.js'
 import { DEFAULT_BUSY_TIMEOUT_MS, initSchema, toStoreError, type DestructiveMigrationSink } from './schema.js'
-import {
-  consumeConfirmation,
-  decideConfirmation,
-  insertConfirmation,
-  pendingConfirmation,
-  pendingConfirmations,
-  type ConfirmationStatements,
-} from './statements/confirmations.js'
 import {
   countPendingApprovals,
   decideApprovalRow,
@@ -204,24 +190,23 @@ export class SqliteRunStore implements RunStore {
     this.#write('create', () => {
       this.#db
         .prepare(
-          `INSERT INTO runs (id, task_id, owner_id, owner_name, status, input, created_at, started_at, ended_at, error_code, idempotency_key, conversation_id, trigger_item_id, previous_run_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          `INSERT INTO runs (id, conversation_id, actor_id, status, error_code, trigger_item_id, previous_run_id, idempotency_key, model, created_at, started_at, ended_at, archived_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           run.id,
-          run.taskId,
-          run.ownerId,
-          run.ownerName ?? null,
+          run.conversationId ?? null,
+          run.actorId,
           run.status,
-          run.input,
+          run.errorCode ?? null,
+          run.triggerItemId ?? null,
+          run.previousRunId ?? null,
+          run.idempotencyKey ?? null,
+          run.model ?? null,
           run.createdAt,
           run.startedAt ?? null,
           run.endedAt ?? null,
-          run.errorCode ?? null,
-          run.idempotencyKey ?? null,
-          run.conversationId ?? null,
-          run.triggerItemId ?? null,
-          run.previousRunId ?? null
+          run.archivedAt ?? null
         )
     })
   }
@@ -235,9 +220,9 @@ export class SqliteRunStore implements RunStore {
     const clauses: string[] = []
     const params: Array<string | number> = []
 
-    if (filter.ownerId !== undefined) {
-      clauses.push('owner_id = ?')
-      params.push(filter.ownerId)
+    if (filter.actorId !== undefined) {
+      clauses.push('actor_id = ?')
+      params.push(filter.actorId)
     }
     if (filter.status !== undefined) {
       clauses.push('status = ?')
@@ -269,8 +254,8 @@ export class SqliteRunStore implements RunStore {
    * 而不是因为「行没了」新建一个 run、把副作用再跑一遍。所以 `prune` 不清
    * `idempotency_key`，唯一索引 `idx_runs_idempotency` 也不动。
    */
-  async findByIdempotencyKey(ownerId: string, key: string): Promise<RunRecord | undefined> {
-    const row = this.#db.prepare('SELECT * FROM runs WHERE owner_id = ? AND idempotency_key = ?').get(ownerId, key) as unknown as RunRow | undefined
+  async findByIdempotencyKey(actorId: string, key: string): Promise<RunRecord | undefined> {
+    const row = this.#db.prepare('SELECT * FROM runs WHERE actor_id = ? AND idempotency_key = ?').get(actorId, key) as unknown as RunRow | undefined
     return row ? mapRun(row) : undefined
   }
 
@@ -362,64 +347,6 @@ export class SqliteRunStore implements RunStore {
   }
 
   /**
-   * 追加消息：`seq` 连续分配，一次写入要么全落要么全不落。
-   *
-   * `BEGIN IMMEDIATE` 先拿写锁再读 `MAX(seq)`——先读后写（deferred）的话，两个请求会读到
-   * 同一个末号，后写的那个撞 `(conversation_id, seq)` 主键，这一轮历史就少半句。
-   * 这是本类里唯一需要跨语句原子性的写路径（见模块级 `runWrite` 的注释）。
-   */
-  async appendMessages(conversationId: string, messages: readonly ConversationMessageDraft[]): Promise<readonly ConversationMessageRecord[]> {
-    if (messages.length === 0) return []
-
-    const written: ConversationMessageRecord[] = []
-    this.#write('appendMessages', () => {
-      this.#db.exec('BEGIN IMMEDIATE')
-      try {
-        if (this.#db.prepare('SELECT 1 AS hit FROM conversations WHERE id = ?').get(conversationId) === undefined) {
-          throw new Error(`会话不存在：${conversationId}`)
-        }
-
-        const last = this.#db
-          .prepare('SELECT COALESCE(MAX(seq), 0) AS last FROM conversation_messages WHERE conversation_id = ?')
-          .get(conversationId) as unknown as {
-          last: number
-        }
-        let seq = Number(last.last)
-        const insert = this.#db.prepare('INSERT INTO conversation_messages (conversation_id, seq, role, content, run_id, created_at) VALUES (?, ?, ?, ?, ?, ?)')
-
-        for (const message of messages) {
-          seq += 1
-          insert.run(conversationId, seq, message.role, message.content, message.runId ?? null, message.createdAt)
-          written.push({ conversationId, seq, role: message.role, content: message.content, runId: message.runId, createdAt: message.createdAt })
-        }
-
-        this.#db.exec('COMMIT')
-      } catch (error) {
-        // 收尾失败不能顶掉原始错误（与 `prune.ts` 同口径）：那个才是要报给运维的原因。
-        try {
-          this.#db.exec('ROLLBACK')
-        } catch {
-          // 回滚失败时事务已被 SQLite 自行结束，按原始错误上报。
-        }
-        throw error
-      }
-    })
-    return written
-  }
-
-  async conversationMessages(conversationId: string, afterSeq = 0, limit?: number): Promise<readonly ConversationMessageRecord[]> {
-    const statement =
-      limit === undefined
-        ? this.#db.prepare('SELECT * FROM conversation_messages WHERE conversation_id = ? AND seq > ? ORDER BY seq ASC')
-        : this.#db.prepare('SELECT * FROM conversation_messages WHERE conversation_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?')
-
-    const rows = (limit === undefined
-      ? statement.all(conversationId, afterSeq)
-      : statement.all(conversationId, afterSeq, Math.max(0, limit))) as unknown as MessageRow[]
-    return rows.map(mapMessage)
-  }
-
-  /**
    * 判据与部分唯一索引 `idx_runs_conversation_active` 完全一致（同一条 `NOT IN (终态)`），
    * 否则会出现「查询说空闲、索引说占用」——预检放过、写入却撞索引。
    */
@@ -430,35 +357,6 @@ export class SqliteRunStore implements RunStore {
     return row ? mapRun(row) : undefined
   }
 
-  async createConfirmation(record: ConfirmationRecord): Promise<void> {
-    insertConfirmation(this.#confirmations(), record)
-  }
-
-  async pendingConfirmationById(confirmationId: string): Promise<ConfirmationRecord | undefined> {
-    return pendingConfirmation(this.#confirmations(), confirmationId)
-  }
-
-  async listPendingConfirmations(runId: string): Promise<readonly ConfirmationRecord[]> {
-    return pendingConfirmations(this.#confirmations(), runId)
-  }
-
-  /** 判定与写入同一条 UPDATE：`decision IS NULL` 命中 0 行即别人先裁决了。 */
-  async decideConfirmation(
-    confirmationId: string,
-    decision: ConfirmationWriteDecision,
-    decidedAt: string
-  ): Promise<{ readonly applied: boolean; readonly record?: ConfirmationRecord }> {
-    return decideConfirmation(this.#confirmations(), confirmationId, decision, decidedAt)
-  }
-
-  async consumeConfirmation(confirmationId: string, consumedAt: string): Promise<boolean> {
-    return consumeConfirmation(this.#confirmations(), confirmationId, consumedAt)
-  }
-
-  /** 四条 `confirmations` 语句需要的依赖：库句柄 + 写路径归一。 */
-  #confirmations(): ConfirmationStatements {
-    return { db: this.#db, runWrite: (operation, write) => this.#write(operation, write) }
-  }
   async appendEvent(event: RunEventRecord): Promise<void> {
     this.#write('appendEvent', () => {
       this.#db
@@ -481,13 +379,12 @@ export class SqliteRunStore implements RunStore {
     this.#write('appendToolInvocation', () => {
       this.#db
         .prepare(
-          `INSERT INTO tool_invocations (id, run_id, task_id, step_index, capset, capset_version, tool, args_hash, ok, code, actor_id, actor_name, risk_level, reason, http_status, elapsed_ms, created_at, input_payload, output_payload, provider_call_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          `INSERT INTO tool_invocations (id, run_id, step_index, capset, capset_version, tool, args_hash, ok, code, actor_id, actor_name, risk_level, reason, http_status, elapsed_ms, created_at, input_payload, output_payload, provider_call_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           record.id,
           record.runId,
-          record.taskId ?? null,
           record.stepIndex,
           record.capset ?? null,
           record.capsetVersion ?? null,
@@ -590,7 +487,7 @@ export class SqliteRunStore implements RunStore {
   /**
    * 草稿写入：`BEGIN IMMEDIATE` 里取 `MAX(seq)+1` 再插。
    *
-   * 先拿写锁再读末号（与 `appendMessages` 同一条理由）：deferred 事务下两个并发写会读到同一个
+   * 先拿写锁再读末号（与 `#insertItemDraft` 同一条理由）：deferred 事务下两个并发写会读到同一个
    * 末号，后写的那个撞 `(conversation_id, seq)` 唯一索引——这一轮历史就少一句。
    * `id` 用 `randomUUID()` 铸：`newItemId` 只校验后缀形状，而 UUID 的连字符在字符集里。
    */
@@ -650,10 +547,10 @@ export class SqliteRunStore implements RunStore {
         const previousRunId = target.run_id ?? null
         this.#db
           .prepare(
-            `INSERT INTO runs (id, task_id, owner_id, owner_name, status, input, created_at, started_at, ended_at, error_code, idempotency_key, conversation_id, trigger_item_id, previous_run_id)
-           VALUES (?, ?, ?, NULL, 'Created', '', ?, NULL, NULL, NULL, NULL, ?, ?, ?)`
+            `INSERT INTO runs (id, conversation_id, actor_id, status, created_at, trigger_item_id, previous_run_id)
+           VALUES (?, ?, ?, 'Created', ?, ?, ?)`
           )
-          .run(input.runId, input.runId, input.actorId, input.now, input.conversationId, input.itemId, previousRunId)
+          .run(input.runId, input.conversationId, input.actorId, input.now, input.itemId, previousRunId)
         return { outcome: 'created' } as const
       })
     })
@@ -733,7 +630,7 @@ export class SqliteRunStore implements RunStore {
     return created
   }
 
-  /** 事务包裹：提交失败与回滚失败都不顶掉原始错误（与 `appendMessages`/`prune` 同口径）。 */
+  /** 事务包裹：提交失败与回滚失败都不顶掉原始错误（与 `prune` 同口径）。 */
   #transaction<T>(body: () => T): T {
     this.#db.exec('BEGIN IMMEDIATE')
     try {
@@ -759,8 +656,7 @@ export class SqliteRunStore implements RunStore {
       id: newItemId(draft.type, randomUUID()),
       conversation_id: draft.conversationId,
       run_id: draft.runId,
-      // `seq` 从 0 开始（首条 system 就是 0），与 `conversation_messages` 从 1 开始不同：
-      // items 的 seq 是源序，源序的第一条就是第一条。
+      // `seq` 从 0 开始：首条 `system` 就是 0。items 的 seq 是源序，源序的第一条就是第一条。
       seq: Number(last.next),
       type: draft.type,
       role: draft.role ?? null,
@@ -800,7 +696,7 @@ export class SqliteRunStore implements RunStore {
     return item
   }
 
-  /** 四条 `items` 语句需要的依赖：库句柄 + 写路径归一（与 `#confirmations()` 同形）。 */
+  /** 四条 `items` 语句需要的依赖：库句柄 + 写路径归一（错误归一只有一个入口）。 */
   #items(): ItemStatements {
     return { db: this.#db, runWrite: (operation, write) => this.#write(operation, write) }
   }

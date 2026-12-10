@@ -45,6 +45,14 @@ export interface ItemsRecorder {
   toolResult(runId: string): ToolResultRecorder
   /** 审计写完这次调用的成败后通知在这里；未知调用记下也不错、收到即用。 */
   noteOutcome(runId: string, toolCallId: string, ok: boolean): void
+  /**
+   * 这一 run 里第 N 次调用（`stepIndex` 从 1 起）的 provider 调用 id。
+   *
+   * 这是**直接记账**而不是回推：`recordToolCall` 在每次调用执行前带着 id 进来，按到达顺序
+   * 记下来即可，不必再去事件流里数第 N 条 `tool.start`（pi 并行派发时那个数不可靠）。
+   * 拿不到就返回 `undefined`（独立提交、或调用还没开始）。
+   */
+  toolCallIdOf(runId: string, stepIndex: number): string | undefined
 }
 
 export function createItemsRecorder(options: ItemsRecorderOptions): ItemsRecorder {
@@ -56,6 +64,8 @@ export function createItemsRecorder(options: ItemsRecorderOptions): ItemsRecorde
   const conversations = new Map<string, string | undefined>()
   /** `(runId, toolCallId)` → 成败；由审计侧填，由正文侧消费后删除。 */
   const outcomes = new Map<string, boolean>()
+  /** runId → 该 run 的调用 id，按到达顺序（第 N 条 = `stepIndex` N）。 */
+  const callIds = new Map<string, string[]>()
 
   const outcomeKey = (runId: string, toolCallId: string): string => `${runId}\u0000${toolCallId}`
 
@@ -81,6 +91,9 @@ export function createItemsRecorder(options: ItemsRecorderOptions): ItemsRecorde
     toolCall(runId: string): ToolCallRecorder {
       return {
         recordToolCall(toolCallId: string, toolName: string, argumentsJson: string): void {
+          const ids = callIds.get(runId) ?? []
+          ids.push(toolCallId)
+          callIds.set(runId, ids)
           enqueue(runId, async () => {
             const conversationId = await conversationOf(runId)
             if (conversationId === undefined) return
@@ -129,6 +142,11 @@ export function createItemsRecorder(options: ItemsRecorderOptions): ItemsRecorde
 
     noteOutcome(runId: string, toolCallId: string, ok: boolean): void {
       outcomes.set(outcomeKey(runId, toolCallId), ok)
+    },
+
+    toolCallIdOf(runId: string, stepIndex: number): string | undefined {
+      if (stepIndex < 1) return undefined
+      return callIds.get(runId)?.[stepIndex - 1]
     },
   }
 }

@@ -6,11 +6,7 @@ import type { Item } from '@eosway/lodestar-spec'
 import { RunAlreadyTerminalError } from './errors.js'
 import { EXPIRED_APPROVAL_OUTPUT } from './types.js'
 import type {
-  ConfirmationRecord,
-  ConfirmationWriteDecision,
   ConversationFilter,
-  ConversationMessageDraft,
-  ConversationMessageRecord,
   ConversationRecord,
   InvocationFilter,
   InvocationPage,
@@ -79,18 +75,16 @@ export class MemoryRunStore implements RunStore {
   readonly #events = new Map<string, RunEventRecord[]>()
   readonly #invocations = new Map<string, ToolInvocationRecord[]>()
   readonly #idempotency = new Map<string, string>()
-  readonly #confirmations = new Map<string, ConfirmationRecord>()
   readonly #conversations = new Map<string, ConversationRecord>()
-  readonly #messages = new Map<string, ConversationMessageRecord[]>()
   readonly #items = new Map<string, Item[]>()
 
   async create(run: RunRecord): Promise<void> {
     if (this.#runs.has(run.id)) throw new Error(`run 已存在：${run.id}`)
     if (run.idempotencyKey !== undefined) {
-      // 与 sqlite 的 `idx_runs_idempotency` 对齐：`(ownerId, idempotencyKey)` 唯一。
+      // 与 sqlite 的 `idx_runs_idempotency` 对齐：`(actorId, idempotencyKey)` 唯一。
       // 内存实现曾经更宽松，导致 `POST /runs` 的「撞唯一键后回读」分支只有 SQLite 能走到。
-      const key = `${run.ownerId}\u0000${run.idempotencyKey}`
-      if (this.#idempotency.has(key)) throw new Error(`幂等键已被占用：${run.ownerId}/${run.idempotencyKey}`)
+      const key = `${run.actorId}\u0000${run.idempotencyKey}`
+      if (this.#idempotency.has(key)) throw new Error(`幂等键已被占用：${run.actorId}/${run.idempotencyKey}`)
       this.#idempotency.set(key, run.id)
     }
     // 与 sqlite 的 `idx_runs_conversation_active` 对齐：一个会话同时最多一个非终态 run。
@@ -113,7 +107,7 @@ export class MemoryRunStore implements RunStore {
     return [...this.#runs.values()]
       .filter(
         (run) =>
-          (filter.ownerId === undefined || run.ownerId === filter.ownerId) &&
+          (filter.actorId === undefined || run.actorId === filter.actorId) &&
           (filter.status === undefined || run.status === filter.status) &&
           (filter.nonTerminal !== true || !isTerminal(run.status)) &&
           (filter.excludeIds === undefined || !filter.excludeIds.includes(run.id)) &&
@@ -125,8 +119,8 @@ export class MemoryRunStore implements RunStore {
   }
 
   /** 幂等键随归档行保留是刻意的（与 sqlite 同契约）：同键重试应 replay 回同一个 run，而不是新建一个重跑副作用。 */
-  async findByIdempotencyKey(ownerId: string, key: string): Promise<RunRecord | undefined> {
-    const runId = this.#idempotency.get(`${ownerId}\u0000${key}`)
+  async findByIdempotencyKey(actorId: string, key: string): Promise<RunRecord | undefined> {
+    const runId = this.#idempotency.get(`${actorId}\u0000${key}`)
     if (runId === undefined) return undefined
 
     const run = this.#runs.get(runId)
@@ -159,49 +153,9 @@ export class MemoryRunStore implements RunStore {
     events.push(copyEvent(event))
   }
 
-  async createConfirmation(record: ConfirmationRecord): Promise<void> {
-    if (this.#runs.get(record.runId) === undefined) throw new Error(`run 不存在：${record.runId}`)
-    if (this.#confirmations.has(record.id)) throw new Error(`确认记录重复：${record.id}`)
-    this.#confirmations.set(record.id, { ...record })
-  }
-
-  async pendingConfirmationById(confirmationId: string): Promise<ConfirmationRecord | undefined> {
-    const record = this.#confirmations.get(confirmationId)
-    return record === undefined || record.decision !== undefined ? undefined : { ...record }
-  }
-
-  async listPendingConfirmations(runId: string): Promise<readonly ConfirmationRecord[]> {
-    return [...this.#confirmations.values()]
-      .filter((record) => record.runId === runId && record.decision === undefined)
-      .sort((left, right) => left.requestedAt.localeCompare(right.requestedAt))
-      .map((record) => ({ ...record }))
-  }
-
-  async decideConfirmation(
-    confirmationId: string,
-    decision: ConfirmationWriteDecision,
-    decidedAt: string
-  ): Promise<{ readonly applied: boolean; readonly record?: ConfirmationRecord }> {
-    const current = this.#confirmations.get(confirmationId)
-    if (current === undefined) return { applied: false, record: undefined }
-    if (current.decision !== undefined) return { applied: false, record: { ...current } }
-
-    const next: ConfirmationRecord = { ...current, decision, decidedAt }
-    this.#confirmations.set(confirmationId, next)
-    return { applied: true, record: { ...next } }
-  }
-
-  async consumeConfirmation(confirmationId: string, consumedAt: string): Promise<boolean> {
-    const current = this.#confirmations.get(confirmationId)
-    if (current === undefined || current.consumedAt !== undefined) return false
-    this.#confirmations.set(confirmationId, { ...current, consumedAt })
-    return true
-  }
-
   async createConversation(record: ConversationRecord): Promise<void> {
     if (this.#conversations.has(record.id)) throw new Error(`会话已存在：${record.id}`)
     this.#conversations.set(record.id, { ...record })
-    this.#messages.set(record.id, [])
   }
 
   async getConversation(conversationId: string): Promise<ConversationRecord | undefined> {
@@ -219,36 +173,6 @@ export class MemoryRunStore implements RunStore {
       .sort((left, right) => (left.createdAt < right.createdAt ? 1 : left.createdAt > right.createdAt ? -1 : 0))
       .slice(0, limit)
       .map((record) => ({ ...record }))
-  }
-
-  /**
-   * 与 sqlite 的 `BEGIN IMMEDIATE` 包住「读末号 + 逐条写入」同义：
-   * 读 `MAX(seq)` 与 `push` 之间没有 await，因此不会两条消息抢到同一个 `seq`。
-   */
-  async appendMessages(conversationId: string, messages: readonly ConversationMessageDraft[]): Promise<readonly ConversationMessageRecord[]> {
-    if (!this.#conversations.has(conversationId)) throw new Error(`会话不存在：${conversationId}`)
-
-    const stored = this.#messages.get(conversationId) ?? []
-    let seq = stored.length === 0 ? 0 : stored[stored.length - 1].seq
-
-    const written: ConversationMessageRecord[] = []
-    for (const message of messages) {
-      seq += 1
-      written.push({ conversationId, seq, role: message.role, content: message.content, runId: message.runId, createdAt: message.createdAt })
-    }
-
-    stored.push(...written.map((message) => ({ ...message })))
-    this.#messages.set(conversationId, stored)
-    return written
-  }
-
-  async conversationMessages(conversationId: string, afterSeq = 0, limit?: number): Promise<readonly ConversationMessageRecord[]> {
-    const items = (this.#messages.get(conversationId) ?? [])
-      .filter((message) => message.seq > afterSeq)
-      .sort((left, right) => left.seq - right.seq)
-      .map((message) => ({ ...message }))
-
-    return limit === undefined ? items : items.slice(0, Math.max(0, limit))
   }
 
   /**
@@ -342,10 +266,8 @@ export class MemoryRunStore implements RunStore {
     this.#invocations.set(input.runId, [])
     this.#runs.set(input.runId, {
       id: input.runId,
-      taskId: input.runId,
-      ownerId: input.actorId,
+      actorId: input.actorId,
       status: 'Created',
-      input: '',
       createdAt: input.now,
       conversationId: input.conversationId,
       triggerItemId: input.itemId,

@@ -24,25 +24,23 @@ export function initSchema(db: DatabaseSync, busyTimeoutMs: number, onDestructiv
   db.exec(`
       CREATE TABLE IF NOT EXISTS runs (
         id TEXT PRIMARY KEY,
-        task_id TEXT,
-        owner_id TEXT NOT NULL,
-        owner_name TEXT,
+        conversation_id TEXT,
+        actor_id TEXT NOT NULL,
         status TEXT NOT NULL,
-        input TEXT NOT NULL,
+        error_code TEXT,
+        trigger_item_id TEXT,
+        previous_run_id TEXT,
+        idempotency_key TEXT,
+        model TEXT,
         created_at TEXT NOT NULL,
         started_at TEXT,
         ended_at TEXT,
-        error_code TEXT,
-        idempotency_key TEXT,
-        conversation_id TEXT,
-        archived_at TEXT,
-        trigger_item_id TEXT,
-        previous_run_id TEXT
+        archived_at TEXT
       );
 
-      CREATE INDEX IF NOT EXISTS idx_runs_owner_created ON runs(owner_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_runs_actor_created ON runs(actor_id, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_runs_status_created ON runs(status, created_at DESC);
-      CREATE UNIQUE INDEX IF NOT EXISTS idx_runs_idempotency ON runs(owner_id, idempotency_key)
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_runs_idempotency ON runs(actor_id, idempotency_key)
         WHERE idempotency_key IS NOT NULL;
 
       CREATE TABLE IF NOT EXISTS run_events (
@@ -66,20 +64,6 @@ export function initSchema(db: DatabaseSync, busyTimeoutMs: number, onDestructiv
       );
 
       CREATE INDEX IF NOT EXISTS idx_conversations_actor_created ON conversations(actor_id, created_at DESC);
-
-      -- 会话消息：(conversation_id, seq) 即「会话内唯一序号」，顺序由存储层连续分配。
-      -- run_id 只是溯源指针，**不加外键**：消息属于会话，不随 run 归档/清理消失，
-      -- 归属关系只在 conversation_id 上。
-      CREATE TABLE IF NOT EXISTS conversation_messages (
-        conversation_id TEXT NOT NULL,
-        seq INTEGER NOT NULL,
-        role TEXT NOT NULL,
-        content TEXT NOT NULL,
-        run_id TEXT,
-        created_at TEXT NOT NULL,
-        PRIMARY KEY (conversation_id, seq),
-        FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
-      );
 
       CREATE TABLE IF NOT EXISTS tool_invocations (
         id TEXT PRIMARY KEY,
@@ -108,31 +92,7 @@ export function initSchema(db: DatabaseSync, busyTimeoutMs: number, onDestructiv
       -- 审计分页固定按 run_id 过滤、按 (created_at, id) 排序；索引末尾带 id 让排序也走索引。
       CREATE INDEX IF NOT EXISTS idx_invocations_run_created ON tool_invocations(run_id, created_at, id);
 
-      -- 等待确认的请求：裁决列全为 NULL 即「仍在等」，条件 UPDATE 靠它保证只裁决一次。
-      CREATE TABLE IF NOT EXISTS confirmations (
-        confirmation_id TEXT PRIMARY KEY,
-        run_id TEXT NOT NULL,
-        step_index INTEGER NOT NULL,
-        tool TEXT NOT NULL,
-        args_hash TEXT NOT NULL,
-        actor_id TEXT NOT NULL,
-        risk_level TEXT NOT NULL,
-        summary TEXT,
-        requested_at TEXT NOT NULL,
-        expires_at TEXT NOT NULL,
-        decided_at TEXT,
-        decision TEXT,
-        consumed_at TEXT,
-        -- 发起这次确认时的入参快照，已脱敏（与审计的 input_payload 同口径）：
-        -- 崩溃或长时间等待后仍能回答「模型当时想写什么」。
-        args_redacted TEXT,
-        FOREIGN KEY (run_id) REFERENCES runs(id) ON DELETE CASCADE
-      );
-
-      CREATE INDEX IF NOT EXISTS idx_confirmations_run_pending ON confirmations(run_id, requested_at)
-        WHERE decision IS NULL;
-
-      -- 会话条目（06 §2.1）：取代 conversation_messages 的真源。
+      -- 会话条目（06 §2.1）：会话内容的唯一真源。
       -- 行上是「要建索引、要当查询条件」的字段（type/role/call_id、四个审批列），
       -- 各自的内容装进 payload 的 JSON——塞进 JSON 就建不出下面这两个唯一索引。
       -- run_id 只是溯源指针（system/summary 无 run），不加外键：条目属于会话，不随 run 归档消失。
@@ -165,25 +125,18 @@ export function initSchema(db: DatabaseSync, busyTimeoutMs: number, onDestructiv
     `)
   ensureRunColumns(db)
   ensureInvocationColumns(db, onDestructive)
-  ensureConfirmationColumns(db, onDestructive)
 }
 
 export function ensureRunColumns(db: DatabaseSync): void {
   const columns = new Set((db.prepare('PRAGMA table_info(runs)').all() as unknown as Array<{ name: string }>).map((column) => column.name))
-  if (!columns.has('task_id')) db.exec('ALTER TABLE runs ADD COLUMN task_id TEXT')
   // 只补列，不重建表：老库里的行与索引都保持原样，`NULL` 即「未归档」。
+  // 缺 `actor_id` 的库走不到这里（`rebuild.ts` 在 `initSchema` 之前整库重建）。
   if (!columns.has('archived_at')) db.exec('ALTER TABLE runs ADD COLUMN archived_at TEXT')
-  if (!columns.has('idempotency_key')) {
-    db.exec('ALTER TABLE runs ADD COLUMN idempotency_key TEXT')
-    db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_runs_idempotency ON runs(owner_id, idempotency_key)
-        WHERE idempotency_key IS NOT NULL`)
-  }
-  // 多轮：老库补列（历史行保持 `NULL` = 不属任何会话），随后无条件重建索引。
-  // 索引不能写进上面那段 `db.exec`：老库那时还没有这一列，整段脚本会在这里炸掉。
   if (!columns.has('conversation_id')) db.exec('ALTER TABLE runs ADD COLUMN conversation_id TEXT')
   // 执行记录与会话条目的关联列（06 §2.3）：可空、老库补列时为 NULL（不做回填）。
   if (!columns.has('trigger_item_id')) db.exec('ALTER TABLE runs ADD COLUMN trigger_item_id TEXT')
   if (!columns.has('previous_run_id')) db.exec('ALTER TABLE runs ADD COLUMN previous_run_id TEXT')
+  if (!columns.has('model')) db.exec('ALTER TABLE runs ADD COLUMN model TEXT')
   db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_runs_conversation_active ON runs(conversation_id)
       WHERE conversation_id IS NOT NULL AND status NOT IN (${TERMINAL_LITERALS})`)
 }
@@ -196,7 +149,6 @@ export function ensureInvocationColumns(db: DatabaseSync, onDestructive?: Destru
     ['risk_level', 'TEXT'],
     ['reason', 'TEXT'],
     ['http_status', 'INTEGER'],
-    ['task_id', 'TEXT'],
     ['step_index', 'INTEGER'],
     ['capset', 'TEXT'],
     ['capset_version', 'TEXT'],
@@ -215,9 +167,11 @@ export function ensureInvocationColumns(db: DatabaseSync, onDestructive?: Destru
   for (const [name, type] of additions) {
     if (!columns.has(name)) db.exec(`ALTER TABLE tool_invocations ADD COLUMN ${name} ${type}`)
   }
-  // 老库降级：`purpose` 恒为 'unknown'、无人读，字段已从契约里删掉。
-  // 留着这一列只会让后来的人以为它有来源；DROP 比留个 NULL 列诚实。
+  // 老库降级：两个字段已从契约里删掉，留着只会让后来的人以为它们有来源。
+  // DROP 比留个 NULL 列诚实。
   if (columns.has('purpose')) dropColumn(db, 'tool_invocations', 'purpose', onDestructive)
+  // `task_id` 与 `run_id` 恒为同一个值（第一阶段 1:1），且 executions 已不再是任务维度。
+  if (columns.has('task_id')) dropColumn(db, 'tool_invocations', 'task_id', onDestructive)
 }
 
 /** 一条将在开库过程中执行的破坏性结构迁移：语句原文 + 受影响行数。 */
@@ -242,14 +196,26 @@ function countNonNull(db: DatabaseSync, table: string, column: string): number {
   }
 }
 
-/** 老库补 `args_redacted`：只加列不回填，幂等、重复执行不报错。 */
-export function ensureConfirmationColumns(db: DatabaseSync, onDestructive?: DestructiveMigrationSink): void {
-  const columns = new Set((db.prepare('PRAGMA table_info(confirmations)').all() as unknown as Array<{ name: string }>).map((column) => column.name))
-  if (!columns.has('args_redacted')) db.exec('ALTER TABLE confirmations ADD COLUMN args_redacted TEXT')
-  // 0.3.0 起确认接口没有理由字段，这一列无人写、无人读，字段已从契约里删掉。
-  // 与 `tool_invocations.purpose` 同一处置：DROP 比留个恒为 NULL 的列诚实。
-  // 老行里的 `decision = 'comment'` 不受影响——那是取值，不是这一列。
-  if (columns.has('comment')) dropColumn(db, 'confirmations', 'comment', onDestructive)
+/**
+ * 删一张表，先把「要丢什么」交出去。
+ *
+ * 与 `dropColumn` 同一处置：告警在 `exec` 之前发出，行数在表还在的时候数。
+ * 只用于「整张表已从契约里删掉」的收缩步，不做数据搬迁。
+ */
+export function dropTable(db: DatabaseSync, table: string, onDestructive?: DestructiveMigrationSink): void {
+  const statement = `DROP TABLE IF EXISTS ${table}`
+  onDestructive?.({ statement, table, column: '*', affectedRows: countRows(db, table) })
+  db.exec(statement)
+}
+
+/** 只读地数一张表有多少行；表不存在按 0 处理。 */
+function countRows(db: DatabaseSync, table: string): number {
+  try {
+    const row = db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as unknown as { n?: unknown } | undefined
+    return Number(row?.n ?? 0)
+  } catch {
+    return 0
+  }
 }
 
 /**

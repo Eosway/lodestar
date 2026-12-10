@@ -57,33 +57,6 @@ export const WRITE_TOOLS: EnumSetting<WriteToolsMode> = {
 }
 
 /**
- * 历史注入开关的取值：默认 `on`。
- *
- * 真机 A/B 对照（`.local/inbox/e2e-multiturn-rc1.md`）：同一句「那 4 号呢」，`on` 时 8 次工具调用
- * 并查出 4 号，`off` 时零调用、只反问「没接到前面那句」。面板是按多轮做的，默认不给历史
- * 等于把多轮做成「问一答一」，所以**缺省给历史**；要回到单轮语义得显式写 `off`。
- */
-export type HistoryInjectionMode = 'off' | 'on'
-
-export const HISTORY_INJECTION_VALUES: readonly HistoryInjectionMode[] = ['off', 'on']
-
-/** `LODESTAR_HISTORY_INJECTION` 的解析事实。与 `WRITE_TOOLS` 同形，但两者互不影响。 */
-export const HISTORY_INJECTION: EnumSetting<HistoryInjectionMode> = {
-  variable: 'LODESTAR_HISTORY_INJECTION',
-  allowed: HISTORY_INJECTION_VALUES,
-  fallback: 'on',
-  describe: (raw) => `环境变量 LODESTAR_HISTORY_INJECTION 只能是 ${HISTORY_INJECTION_VALUES.join(' 或 ')}：${String(raw)}`,
-}
-
-/**
- * 历史注入的三个上限缺省值（decision 53 §3.2：上限不许硬编码在调用点）。
- *
- * 放在这里而不是 `run/`：配置的默认值属于启动边界，运行期模块只该消费它——
- * 否则「换个默认值」要同时改解析器与文档两处，且没有任何测试会发现它们漂移了。
- */
-export const HISTORY_LIMITS = { maxTurns: 5, maxMessages: 20, maxBytes: 8192 } as const
-
-/**
  * 审批的两个时间量：到期时限与扫描周期，缺省与上下界都在这里。
  *
  * 上下界不是装饰：TTL 上界取一天，是为了让「忘批的卡」最多挂一天就被系统收掉；

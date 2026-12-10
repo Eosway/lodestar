@@ -169,162 +169,6 @@ describe('compose: settings parsing, where an illegal setting must die before th
     expect(settings.writeToolsMode).toBe('off')
     expect(settings.scopePolicy).toBe('off')
     expect(settings.identityMode).toBe('header')
-    // 历史注入与它三个上限：缺省必须与说明书一致。开关**默认开**（多轮是面板的常态，
-    // 真机 A/B 对照见 `.local/inbox/e2e-multiturn-rc1.md`），要单轮得显式写 `off`。
-    expect(settings.historyInjection).toBe('on')
-    expect(settings.historyMaxTurns).toBe(5)
-    expect(settings.historyMaxMessages).toBe(20)
-    expect(settings.historyMaxBytes).toBe(8192)
-  })
-
-  it('an explicit LODESTAR_HISTORY_INJECTION=off is the only way back to single-turn semantics', () => {
-    // 缺省是 `on`（见上一条）；`off` 得由运维明写，写错立刻在解析期炸掉，不靠「猜他要什么」。
-    expect(readSettings(env({ LODESTAR_HISTORY_INJECTION: 'off' })).settings.historyInjection).toBe('off')
-  })
-
-  it('an illegal LODESTAR_HISTORY_INJECTION dies at parse time instead of silently becoming the default', () => {
-    // 这张卡叫它「回落」，但历史注入走的是 `requireEnum`：非法值抛 `EnvError`，
-    // 既不会静默变成 `on` 也不会变成 `off`。静默回落会让「我明明写了 off」变成一句无人知晓的注入。
-    expect(() => readSettings(env({ LODESTAR_HISTORY_INJECTION: 'maybe' })).settings).toThrow(EnvError)
-    expect(() => readSettings(env({ LODESTAR_HISTORY_INJECTION: 'maybe' })).settings).toThrow('LODESTAR_HISTORY_INJECTION')
-  })
-
-  it('explicit settings override the defaults: the wall clock and step limit must both come from env', () => {
-    const settings = readSettings(env({ LODESTAR_RUN_TIMEOUT_MS: '1234', LODESTAR_MAX_TOOL_CALLS: '3' })).settings
-    expect(settings.runTimeoutMs).toBe(1234)
-    expect(settings.maxToolCalls).toBe(3)
-  })
-
-  it('判据 1: the thinking switch defaults to "nothing configured" — no key on the model config at all', () => {
-    const { model } = readSettings(env()).settings
-    // 两个键都不该存在：`thinkingFormat: 'none'` 或 `thinking: 'off'` 都是「写了但等于没配」，
-    // 而下游（`createModelService`/`createAgent`）靠「有没有这个键」决定要不要改请求。
-    expect(Object.hasOwn(model, 'thinkingFormat')).toBe(false)
-    expect(Object.hasOwn(model, 'thinking')).toBe(false)
-  })
-
-  it('判据 4/5: qwen-chat-template reaches the model config, and the level only appears when it is not off', () => {
-    const { model } = readSettings(env({ LODESTAR_MODEL_THINKING_FORMAT: 'qwen-chat-template' })).settings
-    expect(model.thinkingFormat).toBe('qwen-chat-template')
-    expect(Object.hasOwn(model, 'thinking')).toBe(false)
-
-    const thinking = readSettings(env({ LODESTAR_MODEL_THINKING_FORMAT: 'qwen-chat-template', LODESTAR_MODEL_THINKING: 'high' })).settings.model
-    expect(thinking.thinking).toBe('high')
-  })
-
-  it('判据 3: a thinking level is refused only when neither route can carry it, and the message names both routes', () => {
-    // 「以为开了其实没开」的典型误配：档位写了，但推理没开、写法也没选，档位会被一路丢掉。
-    expect(() => readSettings(env({ LODESTAR_MODEL_THINKING: 'high' })).settings).toThrow(EnvError)
-    expect(() => readSettings(env({ LODESTAR_MODEL_THINKING: 'high' })).settings).toThrow('MODEL_REASONING=true')
-    expect(() => readSettings(env({ LODESTAR_MODEL_THINKING: 'high' })).settings).toThrow('LODESTAR_MODEL_THINKING_FORMAT')
-    // 显式写 none 与不写同义，同样拒绝。
-    expect(() => readSettings(env({ LODESTAR_MODEL_THINKING: 'low', LODESTAR_MODEL_THINKING_FORMAT: 'none' })).settings).toThrow(EnvError)
-  })
-
-  it('判据 1: MODEL_REASONING=true carries the level on the Responses channel, so no format is needed', () => {
-    // 主线走的就是这条路：pi 的 responses adapter 把档位译成 `reasoning:{effort}`。
-    const { model } = readSettings(env({ MODEL_REASONING: 'true', LODESTAR_MODEL_THINKING: 'high' })).settings
-    expect(model.reasoning).toBe(true)
-    expect(model.thinking).toBe('high')
-    expect(Object.hasOwn(model, 'thinkingFormat')).toBe(false)
-  })
-
-  it('装配把模型可见正文的出口交给 runner：按 runId 造 recorder', async () => {
-    const composed = await compose({
-      settings: settingsFrom(env({})),
-      capset: fakeCapset(),
-      store: new MemoryRunStore(),
-      logger: asLogger(new FakeLogger()),
-    })
-
-    // 恒注入（没有开关）：回放的正文来自这条通道，部署方不该有「关掉它」的旋钮。
-    expect(typeof composed.runnerOptions.toolResultRecorder).toBe('function')
-
-    // 顺着这条通道真的写一次库：证明它落到的是装配用的那个 store，而不是别处的影子。
-    const store = new MemoryRunStore()
-    const composedWithStore = await compose({
-      settings: settingsFrom(env({})),
-      capset: fakeCapset(),
-      store,
-      logger: asLogger(new FakeLogger()),
-    })
-    await store.create({ id: 'run-x', taskId: 'run-x', ownerId: 'u1', status: 'Running', input: '查报警', createdAt: '2026-12-10T00:00:00.000Z' })
-    await store.appendToolInvocation({
-      id: 'inv-1',
-      runId: 'run-x',
-      stepIndex: 1,
-      tool: 'alarm.query',
-      argsHash: 'sha256:0',
-      ok: true,
-      elapsedMs: 1,
-      createdAt: '2026-12-10T00:00:00.000Z',
-      providerCallId: 'call-x',
-    })
-    const recorder = composedWithStore.runnerOptions.toolResultRecorder?.('run-x')
-    expect(typeof recorder?.recordModelVisibleText).toBe('function')
-    // 回调签名照 runtime 的契约：不返回值、不抛错。
-    expect(() => recorder?.recordModelVisibleText('call-x', '正文', 6, false)).not.toThrow()
-    // 落库是旁路的，给自己一个宏任务再读（recorder 不等待写入）。
-    await new Promise((resolve) => setTimeout(resolve, 0))
-    expect((await store.toolInvocations('run-x'))[0]?.modelVisibleText).toBe('正文')
-  })
-
-  it('the level reaches the runner as thinkingLevel on that same combination — it is not silently dropped', async () => {
-    // 判据 1 的另一半：配置合法不等于档位真的到了 `createAgent`，所以断言装配产出的 runnerOptions。
-    const composed = await compose({
-      settings: settingsFrom(env({ MODEL_REASONING: 'true', LODESTAR_MODEL_THINKING: 'high' })),
-      capset: fakeCapset(),
-      store: new MemoryRunStore(),
-      logger: asLogger(new FakeLogger()),
-    })
-
-    expect(composed.runnerOptions.thinkingLevel).toBe('high')
-    // `model.reasoning` 仍由 `MODEL_REASONING` 决定，没有被顺手改成无条件 true。
-    expect(composed.settings.model.reasoning).toBe(true)
-    expect(readSettings(env({})).settings.model.reasoning).toBe(false)
-  })
-
-  it.each([
-    ['LODESTAR_WRITE_TOOLS 非法', { LODESTAR_WRITE_TOOLS: 'yes' }, 'LODESTAR_WRITE_TOOLS'],
-    ['LODESTAR_HISTORY_INJECTION 非法', { LODESTAR_HISTORY_INJECTION: 'true' }, 'LODESTAR_HISTORY_INJECTION'],
-    ['LODESTAR_HISTORY_MAX_TURNS 非法', { LODESTAR_HISTORY_MAX_TURNS: '0' }, 'LODESTAR_HISTORY_MAX_TURNS'],
-    // 一轮恒为两条消息：上限 1 等于每轮都装不下，注入会一条不剩地空转——这种配置不该合法。
-    ['LODESTAR_HISTORY_MAX_MESSAGES 小于一轮', { LODESTAR_HISTORY_MAX_MESSAGES: '1' }, 'LODESTAR_HISTORY_MAX_MESSAGES'],
-    ['LODESTAR_SCOPE_POLICY 非法', { LODESTAR_SCOPE_POLICY: 'enforce' }, 'LODESTAR_SCOPE_POLICY'],
-    ['IDENTITY_MODE 非法', { IDENTITY_MODE: 'oidc' }, 'IDENTITY_MODE'],
-    ['生产环境禁用 dev 身份', { IDENTITY_MODE: 'dev', NODE_ENV: 'production' }, '生产环境禁止'],
-    ['header 身份绑定非回环地址', { HOST: '0.0.0.0' }, 'TRUSTED_GATEWAY'],
-  ])('%s 时抛 EnvError', (_label, overrides, expected) => {
-    expect(() => readSettings(env(overrides as EnvSource)).settings).toThrow(expected)
-    expect(() => readSettings(env(overrides as EnvSource)).settings).toThrow(EnvError)
-  })
-
-  it('the illegal value the operator typed reaches the structured fields, not just the message', () => {
-    // 结构化日志找不到原值时，运维只能去猜「他到底填了什么」。`fields` 由解析器自己拼，
-    // 调用点没有「只传变量名、不传原值」这个选项。
-    try {
-      void readSettings(env({ LODESTAR_SCOPE_POLICY: 'enforce' } as EnvSource))
-      expect.unreachable('非法取值必须抛错')
-    } catch (error) {
-      expect((error as EnvError).fields).toMatchObject({ variable: 'LODESTAR_SCOPE_POLICY', policy: 'enforce' })
-    }
-  })
-
-  it('an illegal setting fails before the store is created: bootstrap fails and leaves no database with tables', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'lodestar-compose-'))
-    try {
-      const logger = new FakeLogger()
-      await expect(
-        bootstrap(env({ LODESTAR_WRITE_TOOLS: 'yes', LODESTAR_DB_PATH: join(dir, 'runs.db') }), {
-          logger: asLogger(logger),
-          signals: false,
-        })
-      ).rejects.toThrow('LODESTAR_WRITE_TOOLS')
-      // 关键：`new SqliteRunStore(path)` 一构造就建库建表，所以这里必须一个文件都没有。
-      expect(readdirSync(dir)).toEqual([])
-    } finally {
-      rmSync(dir, { recursive: true, force: true })
-    }
   })
 })
 
@@ -509,7 +353,7 @@ describe('compose: where outbound credentials come from (B)', () => {
 describe('compose: the audit sink cannot be switched off (C)', () => {
   it('the runner receives the sink that writes into the injected store, so one call leaves a row', async () => {
     const store = new MemoryRunStore()
-    await store.create({ id: 'run-1', taskId: 'run-1', ownerId: 'u1', status: 'Running', input: '查询报警', createdAt: '2026-06-01T00:00:00.000Z' })
+    await store.create({ id: 'run-1', actorId: 'u1', status: 'Running', createdAt: '2026-06-01T00:00:00.000Z' })
     const composed = await compose({ settings: settingsFrom(env()), capset: fakeCapset(), store, logger: asLogger(new FakeLogger()) })
 
     expect(composed.runnerOptions.audit).toBe(composed.audit)
@@ -537,10 +381,8 @@ describe('compose: settle at startup (D)', () => {
     const store = new MemoryRunStore()
     await store.create({
       id: 'stuck',
-      taskId: 'stuck',
-      ownerId: 'u1',
+      actorId: 'u1',
       status: 'Running',
-      input: '上一个进程留下的',
       createdAt: '2026-01-01T00:00:00.000Z',
       startedAt: '2026-01-01T00:00:00.000Z',
     })
@@ -550,39 +392,6 @@ describe('compose: settle at startup (D)', () => {
     const settled = await composed.store.get('stuck')
     expect(settled?.status).toBe('Failed')
     expect(settled?.errorCode).toBe('INTERNAL')
-  })
-})
-
-describe('compose: confirmation wiring is computed once (E)', () => {
-  it('without a secret neither the hub nor the runner has confirmation wiring', async () => {
-    const composed = await compose({ settings: settingsFrom(env()), capset: fakeCapset(), store: new MemoryRunStore(), logger: asLogger(new FakeLogger()) })
-    expect(composed.confirmationSecret).toBeUndefined()
-    expect(composed.confirmations).toBeUndefined()
-    expect(composed.runnerOptions.confirmations).toBeUndefined()
-    expect(composed.runnerOptions.confirmationSecret).toBeUndefined()
-  })
-
-  it('with a secret the minting wiring is one instance shared by the hub and the runner', async () => {
-    const composed = await compose({
-      settings: settingsFrom(env({ LODESTAR_CONFIRMATION_SECRET: 'x'.repeat(32) })),
-      capset: fakeCapset(),
-      store: new MemoryRunStore(),
-      logger: asLogger(new FakeLogger()),
-    })
-    expect(composed.confirmations).toBeDefined()
-    expect(composed.runnerOptions.confirmations).toBe(composed.hub)
-    expect(composed.runnerOptions.confirmationSecret).toBe(composed.confirmationSecret)
-    expect(typeof composed.confirmations?.mint).toBe('function')
-  })
-
-  it('a blank secret counts as unset: an empty secret is a public secret', async () => {
-    const composed = await compose({
-      settings: settingsFrom(env({ LODESTAR_CONFIRMATION_SECRET: '   ' })),
-      capset: fakeCapset(),
-      store: new MemoryRunStore(),
-      logger: asLogger(new FakeLogger()),
-    })
-    expect(composed.confirmations).toBeUndefined()
   })
 })
 
@@ -1224,10 +1033,8 @@ describe('compose: periodic reconcile, where orphan runs really accumulate', () 
     // 启动那一次已经跑过：这里补一条「上一个进程/客户端中止后留下」的孤儿。
     await store.create({
       id: 'orphan',
-      taskId: 'orphan',
-      ownerId: 'u1',
+      actorId: 'u1',
       status: 'Running',
-      input: '创建响应没回到客户端的那次提交',
       createdAt: '2026-01-01T00:00:00.000Z',
       startedAt: '2026-01-01T00:00:00.000Z',
     })

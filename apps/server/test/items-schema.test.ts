@@ -104,9 +104,24 @@ describe('items 表的 DDL（06 §2.1）', () => {
         'approval_decided_by',
       ])
 
+      // `runs` 的列集合恰等于 `06` §2.3：收缩步（S11b）删掉 `input`/`task_id`/`owner_name`，
+      // `owner_id` 改名 `actor_id`，多一列少一列都算契约漂移。
       const runColumns = (db.prepare('PRAGMA table_info(runs)').all() as unknown as Array<{ name: string }>).map((column) => column.name)
-      expect(runColumns).toContain('trigger_item_id')
-      expect(runColumns).toContain('previous_run_id')
+      expect(runColumns).toEqual([
+        'id',
+        'conversation_id',
+        'actor_id',
+        'status',
+        'error_code',
+        'trigger_item_id',
+        'previous_run_id',
+        'idempotency_key',
+        'model',
+        'created_at',
+        'started_at',
+        'ended_at',
+        'archived_at',
+      ])
     } finally {
       db.close()
     }

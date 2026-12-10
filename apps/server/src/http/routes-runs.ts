@@ -147,7 +147,7 @@ export function registerRunRoutes(app: FastifyInstance, options: HttpOptions): v
     }
 
     const items = await options.hub.store.list({
-      ownerId: identity.actor.id,
+      actorId: identity.actor.id,
       status: query.status as TaskStatus | undefined,
       limit,
       includeArchived: query.includeArchived === 'true',
@@ -225,17 +225,9 @@ export async function conversationBusy(
     }
   }
 
-  const body: Record<string, unknown> = {
+  return {
     error: 'conversation_busy',
-    message: '该会话还有一轮没有结束：请等它结束、取消它，或先处理它在等的确认卡',
+    message: '该会话还有一轮没有结束：请等它结束，或先取消它',
     activeRunId: active.id,
   }
-
-  const [card] = await store.listPendingConfirmations(active.id)
-  if (card !== undefined) {
-    body.confirmationId = card.id
-    body.tool = card.tool
-    if (card.summary !== undefined) body.summary = card.summary
-  }
-  return body
 }

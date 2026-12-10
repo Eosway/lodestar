@@ -140,7 +140,6 @@ async function createLoop(options: { readonly needsApproval?: boolean } = {}): P
 
   const hub = new RunHub({
     store,
-    confirmations: { ttlMs: 120_000, mint: () => 'stub-token', redactArgs: (args) => args },
     // 与 compose 同一条接线：只有装配方知道哪些工具「可能要批」。
     requiresApproval: (toolName: string) => (needsApproval ? toolName === closeManifest.name : false),
   })
@@ -160,7 +159,6 @@ async function createLoop(options: { readonly needsApproval?: boolean } = {}): P
     streamFn: scriptedStream(modelRequests, calls),
     systemPrompt: '你是航标',
     confirmationSecret: SECRET,
-    confirmations: hub,
     // 挂起出口：库里写一条待批条目，再让这一轮停下来。
     approvalRequester: (runId: string) => createApprovalRequester({ store, suspender: hub, runId, approvalTtlMs: 120_000 }),
   })
@@ -302,11 +300,8 @@ describe('a call that needs approval suspends instead of blocking', () => {
     })
     await first.create({
       id: RUN_ID,
-      taskId: RUN_ID,
-      ownerId: 'u1',
-      ownerName: 'alice',
+      actorId: 'u1',
       status: 'Created',
-      input: '关闭报警',
       createdAt: '2026-12-01T00:00:00.000Z',
       conversationId: CONVERSATION_ID,
     })

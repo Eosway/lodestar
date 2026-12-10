@@ -11,14 +11,13 @@ import { ToolRegistry, toAgentTool, type RuntimeContext, type Transport } from '
 import { afterEach, describe, expect, it } from 'vitest'
 
 import { RunHub } from '../src/run/index.js'
-import { createToolResultRecorder } from '../src/store/index.js'
+import { createItemsRecorder, createToolResultRecorder } from '../src/store/index.js'
 import { MemoryRunStore, SqliteRunStore, type RunStore, type ToolInvocationRecord } from '../src/store/index.js'
 import { RunStoreAuditSink } from '../src/store-audit.js'
 
 const base: ToolInvocationRecord = {
   id: 'audit-1',
   runId: 'run-1',
-  taskId: 'run-1',
   stepIndex: 1,
   tool: 'alarm.audited',
   argsHash: 'abcd1234',
@@ -30,7 +29,7 @@ const base: ToolInvocationRecord = {
 
 /** 造一条已存在的审计行：正文回填是按 (runId, providerCallId) UPDATE 上去的。 */
 async function seed(store: RunStore, record: Partial<ToolInvocationRecord> = {}): Promise<void> {
-  await store.create({ id: 'run-1', taskId: 'run-1', ownerId: 'u1', status: 'Running', input: '查报警', createdAt: '2026-12-10T00:00:00.000Z' })
+  await store.create({ id: 'run-1', actorId: 'u1', status: 'Running', createdAt: '2026-12-10T00:00:00.000Z' })
   await store.appendToolInvocation({ ...base, ...record })
 }
 
@@ -157,7 +156,7 @@ describe('the sqlite store keeps the same semantics', () => {
       expect(row?.modelVisibleText).toBeUndefined()
       expect(row?.modelVisibleBytes).toBeUndefined()
       expect(row?.modelVisibleTruncated).toBeUndefined()
-      expect((await reopened.get('run-1'))?.input).toBe('查报警')
+      expect((await reopened.get('run-1'))?.id).toBe('run-1')
       expect((await reopened.invocationsPage('run-1')).total).toBe(1)
     } finally {
       reopened.close()
@@ -209,7 +208,8 @@ describe('判据 1: the stored text is the one the model received (read back fro
     const store = new MemoryRunStore()
     // run 由 hub 自己建（`start` 里就是 `store.create`），这里不再预建。
     const hub = new RunHub({ store })
-    const sink = new RunStoreAuditSink(store, { toolCallIdOf: (runId, stepIndex) => hub.toolCallIdAt(runId, stepIndex) })
+    const items = createItemsRecorder({ store })
+    const sink = new RunStoreAuditSink(store, { toolCallIdOf: (runId, stepIndex) => items.toolCallIdOf(runId, stepIndex) })
 
     const registry = new ToolRegistry().register({ manifest: liveManifest, binding: liveBinding })
     // 步号由装配提供（agent-runner 里就是 `steps.next()`），缺了它 stepIndex 恒为 0、`provider_call_id` 就查不到。
@@ -222,6 +222,8 @@ describe('判据 1: the stored text is the one the model received (read back fro
       actor: { id: 'u1', permissions: ['alarm:read'] },
       task: { id: 'run-1', status: 'Running', granularity: 'C1' },
       toolResultRecorder: createToolResultRecorder(store, 'run-1'),
+      // `provider_call_id` 的唯一来源：`ToolCallRecorder`（S11b 起不再从事件流反推）。
+      toolCallRecorder: items.toolCall('run-1'),
     }
 
     // 工具调用发生在 run 里面（与真实链路一致）：审计行的 `provider_call_id` 从此刻的事件流里查。
@@ -262,7 +264,7 @@ describe('判据 1: the stored text is the one the model received (read back fro
 describe('判据 3: a recorder that explodes must not take the run down', () => {
   it('swallows both a synchronous throw and a rejected write: the tool call still succeeds', async () => {
     const store = new MemoryRunStore()
-    await store.create({ id: 'run-1', taskId: 'run-1', ownerId: 'u1', status: 'Running', input: '查报警', createdAt: '2026-12-10T00:00:00.000Z' })
+    await store.create({ id: 'run-1', actorId: 'u1', status: 'Running', createdAt: '2026-12-10T00:00:00.000Z' })
 
     const broken: RunStore = Object.assign(Object.create(store) as RunStore, {
       recordToolResult: (): Promise<void> => {
@@ -308,7 +310,8 @@ describe('判据 3: 落库失败时这一轮照跑，run.end 与不失败时逐�
 
   async function runRound(store: MemoryRunStore): Promise<RoundResult> {
     const hub = new RunHub({ store })
-    const sink = new RunStoreAuditSink(store, { toolCallIdOf: (runId, stepIndex) => hub.toolCallIdAt(runId, stepIndex) })
+    const items = createItemsRecorder({ store })
+    const sink = new RunStoreAuditSink(store, { toolCallIdOf: (runId, stepIndex) => items.toolCallIdOf(runId, stepIndex) })
     const registry = new ToolRegistry().register({ manifest: liveManifest, binding: liveBinding })
     let step = 0
     let seq = 0
@@ -320,6 +323,8 @@ describe('判据 3: 落库失败时这一轮照跑，run.end 与不失败时逐�
       actor: { id: 'u1', permissions: ['alarm:read'] },
       task: { id: 'run-1', status: 'Running', granularity: 'C1' },
       toolResultRecorder: createToolResultRecorder(store, 'run-1'),
+      // `provider_call_id` 的唯一来源：`ToolCallRecorder`（S11b 起不再从事件流反推）。
+      toolCallRecorder: items.toolCall('run-1'),
     }
     const agentTool = toAgentTool(registry.values()[0], ctx)
     const task = async (_input: string, emit: (envelope: SseEnvelope) => void): Promise<void> => {

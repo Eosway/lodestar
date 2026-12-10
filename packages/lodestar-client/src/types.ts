@@ -1,13 +1,4 @@
-import type {
-  ConfirmationRecordKind as SpecConfirmationRecordKind,
-  ConfirmationRequiredPayload,
-  ErrorCode,
-  Item,
-  ItemPayload,
-  RouteHint,
-  SseEnvelope,
-  TaskStatus,
-} from '@eosway/lodestar-spec'
+import type { ConfirmationRequiredPayload, ErrorCode, Item, ItemPayload, RouteHint, SseEnvelope, TaskStatus } from '@eosway/lodestar-spec'
 
 /**
  * `GET /capabilities` 的响应形状（含诊断）。
@@ -191,13 +182,14 @@ export type ConfirmationDecision = 'confirm' | 'reject'
 /**
  * 服务端**记录**下来的结论，只用于下行（202 的 body 与 409 `confirmation_already_decided` 的 body）。
  *
- * 词表定义在 spec（`CONFIRMATION_RECORD_KINDS`）：写词表 `confirm` / `reject` / `expired` 加两个只读旧词
+ * 词表曾定义在 spec（`CONFIRMATION_RECORD_KINDS`，已随确认机制删除）：写词表 `confirm` / `reject` / `expired` 加两个只读旧词
  * `comment` / `cancel`。它**宽于上行两键**——比上行多出的三个值只在下行出现，不会因为这里宽就让
  * `comment` 重新能上行；反过来，跟着上行一起收窄，旧行就会在 UI 上显示成「未知结论」。
  *
- * 这里只留名字做别名，不重命名：公开面已经发出去，改名是无谓的第二处破坏；定义留在 spec，两边才不会漂移。
+ * 收缩步（S11b）里 spec 侧词表已删，这里保留一份**临时**字面量，只为让尚未删除的下行读路径继续编译；
+ * `confirmRun` 整条通路在 S11c 删除时一并消失。
  */
-export type ConfirmationRecordKind = SpecConfirmationRecordKind
+export type ConfirmationRecordKind = 'confirm' | 'reject' | 'expired' | 'comment' | 'cancel'
 
 /** 下行结论的别名：保留旧名字，取值与 `ConfirmationRecordKind` 一致。 */
 export type ConfirmationOutcome = ConfirmationRecordKind

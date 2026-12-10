@@ -44,11 +44,11 @@ describe('S1: an irreversible migration is announced before it runs', () => {
     first.close()
     const raw = new DatabaseSync(path)
     raw.exec('PRAGMA foreign_keys = OFF')
-    raw.exec('ALTER TABLE confirmations ADD COLUMN comment TEXT')
+    raw.exec('ALTER TABLE tool_invocations ADD COLUMN purpose TEXT')
     raw.exec(
-      `INSERT INTO confirmations (confirmation_id, run_id, step_index, tool, args_hash, actor_id, risk_level, requested_at, expires_at, comment)
-       VALUES ('c1','r1',0,'alarm.close','h','u1','medium','t1','t2','先看一眼再关'),
-              ('c2','r1',1,'alarm.close','h','u1','medium','t1','t2',NULL)`
+      `INSERT INTO tool_invocations (id, run_id, tool, args_hash, ok, elapsed_ms, created_at, purpose)
+       VALUES ('i1','r1','alarm.close','h',1,12,'t1','先看一眼再关'),
+              ('i2','r1','alarm.close','h',1,12,'t2',NULL)`
     )
     raw.close()
 
@@ -57,7 +57,7 @@ describe('S1: an irreversible migration is announced before it runs', () => {
       lock: false,
       onDestructiveMigration: (migration) => {
         // 告警必须在语句执行**之前**发出：此刻那一列还在，行数才有意义。
-        expect(columnNames(path, 'confirmations')).toContain('comment')
+        expect(columnNames(path, 'tool_invocations')).toContain('purpose')
         seen.push(migration)
       },
     })
@@ -65,13 +65,13 @@ describe('S1: an irreversible migration is announced before it runs', () => {
 
     expect(seen).toEqual([
       {
-        statement: 'ALTER TABLE confirmations DROP COLUMN comment',
-        table: 'confirmations',
-        column: 'comment',
+        statement: 'ALTER TABLE tool_invocations DROP COLUMN purpose',
+        table: 'tool_invocations',
+        column: 'purpose',
         affectedRows: 1,
       },
     ])
-    expect(columnNames(path, 'confirmations')).not.toContain('comment')
+    expect(columnNames(path, 'tool_invocations')).not.toContain('purpose')
   })
 
   it('says "except the structural migrations above" instead of "nothing was changed" in dry-run', () => {
@@ -93,9 +93,9 @@ export class SqliteRunStore {
   constructor(_path, options) {
     if (typeof options?.onDestructiveMigration !== 'function') throw new Error('MISSING_DESTRUCTIVE_SINK')
     options.onDestructiveMigration({
-      statement: 'ALTER TABLE confirmations DROP COLUMN comment',
-      table: 'confirmations',
-      column: 'comment',
+      statement: 'ALTER TABLE tool_invocations DROP COLUMN purpose',
+      table: 'tool_invocations',
+      column: 'purpose',
       affectedRows: 2,
     })
   }
@@ -112,8 +112,8 @@ export class SqliteRunStore {
     })
 
     expect(result.status).toBe(0)
-    expect(result.stderr).toContain('ALTER TABLE confirmations DROP COLUMN comment')
-    expect(result.stderr).toContain('confirmations.comment 非 NULL 行数：2')
+    expect(result.stderr).toContain('ALTER TABLE tool_invocations DROP COLUMN purpose')
+    expect(result.stderr).toContain('tool_invocations.purpose 非 NULL 行数：2')
     expect(result.stdout).toContain('除上述结构迁移外未做任何修改')
     // 旧措辞是整行「未做任何修改。…」：迁移已经动过库，这句话不能再单独出现。
     expect(result.stdout).not.toMatch(/^未做任何修改/m)

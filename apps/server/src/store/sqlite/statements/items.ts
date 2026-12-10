@@ -9,7 +9,7 @@ import { mapItem, serializePayload, type ItemRow } from '../rows.js'
 /**
  * `items` 表的读语句与一条写语句。
  *
- * 与 `confirmations.ts` 同一个切分理由：这一组语句共享「会话内按 `seq` 排」这一个语义，
+ * 切分理由与其他语句组相同：这一组语句共享「会话内按 `seq` 排」这一个语义，
  * 放在 400 行的通用 store 里会被淹没。写仍然走注入的 `runWrite`（错误归一只有一个入口）。
  *
  * 三条唯一约束（主键 / `(conversation_id, seq)` / `function_call_output` 的

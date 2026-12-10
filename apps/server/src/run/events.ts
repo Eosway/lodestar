@@ -99,7 +99,7 @@ function isDeferredTerminal(state: RunState, event: SseEnvelope): boolean {
 /** 订阅一个 run：内存里在飞的先回放再挂监听，已结束或不在本进程的直接读库回放。 */
 export async function subscribe(ctx: RunHubContext, runId: string, viewerId: string, afterSeq = 0): Promise<RunSubscription | undefined> {
   const run = await ctx.store.get(runId)
-  if (!run || run.ownerId !== viewerId) return undefined
+  if (!run || run.actorId !== viewerId) return undefined
 
   const state = ctx.runs.get(runId)
   if (state === undefined) {

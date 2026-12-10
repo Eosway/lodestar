@@ -158,10 +158,8 @@ describe('the prune script meets the database lock', () => {
     try {
       await seeded.create({
         id: 'old-1',
-        taskId: 'old-1',
-        ownerId: 'u1',
+        actorId: 'u1',
         status: 'Completed',
-        input: 'hello',
         createdAt: '2026-01-01T00:00:00.000Z',
         endedAt: '2026-01-01T00:00:00.000Z',
       })

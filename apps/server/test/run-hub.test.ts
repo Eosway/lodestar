@@ -63,8 +63,7 @@ describe('RunHub persistence', () => {
     })
 
     const run = await waitForStatus(store, 'run-1', 'Completed')
-    expect(run.ownerId).toBe('u1')
-    expect(run.ownerName).toBe('alice')
+    expect(run.actorId).toBe('u1')
     expect(run.startedAt).toBeTypeOf('string')
     expect(run.endedAt).toBeTypeOf('string')
     expect((await store.events('run-1')).map((event) => event.seq)).toEqual([1, 2])
@@ -112,11 +111,8 @@ describe('RunHub persistence', () => {
     await store.create({
       id: 'run-1',
 
-      taskId: 'run-1',
-      ownerId: 'u1',
-      ownerName: 'alice',
+      actorId: 'u1',
       status: 'Completed',
-      input: '查报警',
       createdAt: '2026-11-30T00:00:00.000Z',
       endedAt: '2026-11-30T00:00:01.000Z',
     })
@@ -268,10 +264,8 @@ describe('RunHub persistence', () => {
     await store.create({
       id: 'run-1',
 
-      taskId: 'run-1',
-      ownerId: 'u1',
+      actorId: 'u1',
       status: 'Running',
-      input: '查报警',
       createdAt: '2026-11-30T00:00:00.000Z',
     })
 
@@ -286,10 +280,8 @@ describe('RunHub persistence', () => {
     await store.create({
       id: 'run-1',
 
-      taskId: 'run-1',
-      ownerId: 'u1',
+      actorId: 'u1',
       status: 'Running',
-      input: '查报警',
       createdAt: '2026-01-01T00:00:00.000Z',
     })
     // 被 `--include-active` 归档：列表里已经看不到它，但状态还停在 Running。
@@ -307,14 +299,12 @@ describe('RunHub persistence', () => {
   it('reconcile drains non-terminal runs, including older ones outside the first window', async () => {
     const store = new MemoryRunStore()
     // 最早卡住的那条：位次远在「最新 200 条」之外。
-    await store.create({ id: 'stuck', taskId: 'stuck', ownerId: 'u1', status: 'Running', input: '查报警', createdAt: '2020-01-01T00:00:00.000Z' })
+    await store.create({ id: 'stuck', actorId: 'u1', status: 'Running', createdAt: '2020-01-01T00:00:00.000Z' })
     for (let index = 0; index < 250; index += 1) {
       await store.create({
         id: `done-${index}`,
-        taskId: `done-${index}`,
-        ownerId: 'u1',
+        actorId: 'u1',
         status: 'Completed',
-        input: '查报警',
         createdAt: new Date(Date.UTC(2026, 0, 1) + index * 60_000).toISOString(),
       })
     }
@@ -340,7 +330,7 @@ describe('RunHub persistence', () => {
 
     const store = new CountingStore()
     for (const id of ['a', 'b', 'c']) {
-      await store.create({ id, taskId: id, ownerId: 'u1', status: 'Running', input: '查报警', createdAt: '2026-11-30T00:00:00.000Z' })
+      await store.create({ id, actorId: 'u1', status: 'Running', createdAt: '2026-11-30T00:00:00.000Z' })
     }
 
     const hub = new RunHub({ store })
@@ -368,7 +358,7 @@ describe('RunHub persistence', () => {
     }
 
     const store = new StubbornStore()
-    await store.create({ id: 'stuck', taskId: 'stuck', ownerId: 'u1', status: 'Running', input: '查报警', createdAt: '2026-11-30T00:00:00.000Z' })
+    await store.create({ id: 'stuck', actorId: 'u1', status: 'Running', createdAt: '2026-11-30T00:00:00.000Z' })
     const logs: Array<{ context: Record<string, unknown>; message: string }> = []
 
     await expect(
@@ -402,7 +392,7 @@ describe('RunHub persistence', () => {
     }
 
     const store = new LyingStore()
-    await store.create({ id: 'stuck', taskId: 'stuck', ownerId: 'u1', status: 'Running', input: '查报警', createdAt: '2026-11-30T00:00:00.000Z' })
+    await store.create({ id: 'stuck', actorId: 'u1', status: 'Running', createdAt: '2026-11-30T00:00:00.000Z' })
     const logs: Array<{ context: Record<string, unknown>; message: string }> = []
 
     const hub = new RunHub({
@@ -453,10 +443,8 @@ describe('RunHub persistence', () => {
         return [
           {
             id: `drip-${this.listCalls}`,
-            taskId: `drip-${this.listCalls}`,
-            ownerId: 'u1',
+            actorId: 'u1',
             status: 'Running',
-            input: '查报警',
             createdAt: '2026-11-30T00:00:00.000Z',
           },
         ]
@@ -499,10 +487,8 @@ describe('RunHub persistence', () => {
     for (let index = 0; index < 200; index += 1) {
       await store.create({
         id: `run-${index}`,
-        taskId: `run-${index}`,
-        ownerId: 'u1',
+        actorId: 'u1',
         status: 'Running',
-        input: '查报警',
         createdAt: '2026-11-30T00:00:00.000Z',
       })
     }
@@ -530,7 +516,7 @@ describe('RunHub persistence', () => {
 
       /** 列表时刻还是非终态，等真正写终态时这里已经是 Completed。 */
       override async list(): Promise<readonly RunRecord[]> {
-        return [{ id: 'run-1', taskId: 'run-1', ownerId: 'u1', status: 'Running', input: '查报警', createdAt: '2026-11-30T00:00:00.000Z' }]
+        return [{ id: 'run-1', actorId: 'u1', status: 'Running', createdAt: '2026-11-30T00:00:00.000Z' }]
       }
 
       override async updateStatus(
@@ -544,7 +530,7 @@ describe('RunHub persistence', () => {
     }
 
     const store = new StaleListStore()
-    await store.create({ id: 'run-1', taskId: 'run-1', ownerId: 'u1', status: 'Running', input: '查报警', createdAt: '2026-11-30T00:00:00.000Z' })
+    await store.create({ id: 'run-1', actorId: 'u1', status: 'Running', createdAt: '2026-11-30T00:00:00.000Z' })
     expect(await store.finalize('run-1', 'Completed', { endedAt: '2026-11-30T00:00:01.000Z' })).toBe(true)
 
     // finalize 命中 0 行说明「已有终态」，这是已收敛，不是错误。

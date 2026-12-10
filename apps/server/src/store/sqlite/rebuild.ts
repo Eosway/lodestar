@@ -2,16 +2,18 @@ import type { DatabaseSync } from 'node:sqlite'
 import { resolve } from 'node:path'
 
 import type { DbLockLogger } from '../../db-lock.js'
+import type { DestructiveMigrationSink } from './schema.js'
+import { dropTable } from './schema.js'
 
 /**
  * 旧库自动重建（`06-decision.md` D9、`08` §2 S2）。
  *
- * 判定用结构而不是版本号：`conversation_messages` 还在、`items` 还没有，就是 items 时代之前的库。
- * 这样的库**不迁移**——旧表里的两段散文与确认记录无法还原成条目（`type`/`seq`/`call_id` 都没有来源），
- * 硬迁只会造出一批编造过的数据。所以整库清空、按新 schema 重建，并且把这件事**说出来**：
- * 静默删库是最难查的一类事故。
+ * 判定用结构而不是版本号：**任一**旧特征（旧消息表还在、旧确认表还在、`runs` 还没有 `actor_id`）
+ * 就说明这是 0.3.0 之前的库。这样的库**不迁移**——旧表里的两段散文与确认记录无法还原成条目
+ * （`type`/`seq`/`call_id` 都没有来源），硬迁只会造出一批编造过的数据。所以整库清空、按新
+ * schema 重建，并且把这件事**说出来**：静默删库是最难查的一类事故。
  *
- * 顺序按「先子后父」：`run_events` / `tool_invocations` / `confirmations` 都带 `REFERENCES runs(id)`。
+ * 顺序按「先子后父」：`run_events` / `tool_invocations` 都带 `REFERENCES runs(id)`。
  * 建表段里的 `PRAGMA foreign_keys = ON` 在 `initSchema` 里，本函数跑在它之前；但顺序仍然按依赖写死，
  * 免得哪天有人把 `PRAGMA` 提前之后撞出一串外键错误。
  */
@@ -29,6 +31,8 @@ export interface RebuildOptions {
    * {@link LegacySchemaError}，一行都不删。
    */
   readonly allowRebuild?: boolean
+  /** 破坏性迁移的可见性出口：每张被删的表一条（`prune-runs.mjs` 用它把影响面打出来）。 */
+  readonly onDestructive?: DestructiveMigrationSink
 }
 
 /**
@@ -42,7 +46,7 @@ export class LegacySchemaError extends Error {
   readonly dbPath: string
 
   constructor(dbPath: string) {
-    super(`库 ${dbPath} 是本版本之前的旧结构（有 conversation_messages、没有 items）：本版本不做迁移——启动一次服务端完成重建，或删库后重跑。`)
+    super(`库 ${dbPath} 是本版本之前的旧结构（0.3.0 之前的表或列）：本版本不做迁移——启动一次服务端完成重建，或删库后重跑。`)
     this.name = 'LegacySchemaError'
     this.dbPath = dbPath
   }
@@ -58,10 +62,19 @@ function tableNames(db: DatabaseSync): Set<string> {
   return new Set(rows.map((row) => row.name))
 }
 
-/** 是否是 items 时代之前的库：旧消息表还在、新条目表还没有。 */
+/**
+ * 是否是 0.3.0 之前的库：任一条旧特征成立即是。
+ *
+ * 三个特征分别对应三次收缩：旧消息表（items 之前的散文）、旧确认表（审批条目之前的记录）、
+ * `runs` 缺 `actor_id`（改名之前）。只看其中一个会让另两次的库漏过去——漏过去的那天，
+ * `initSchema` 的 `CREATE TABLE IF NOT EXISTS` 会把旧表原样留下，读侧从此读到两种形状的行。
+ */
 export function isLegacyDatabase(db: DatabaseSync): boolean {
   const tables = tableNames(db)
-  return tables.has('conversation_messages') && !tables.has('items')
+  if (tables.has('conversation_messages') || tables.has('confirmations')) return true
+  if (!tables.has('runs')) return false
+  const columns = new Set((db.prepare('PRAGMA table_info(runs)').all() as unknown as Array<{ name: string }>).map((column) => column.name))
+  return !columns.has('actor_id')
 }
 
 /**
@@ -79,6 +92,6 @@ export function rebuildLegacyDatabase(db: DatabaseSync, options: RebuildOptions)
     { dbPath: displayPath(options.dbPath), droppedTables: [...LEGACY_TABLES] },
     '检测到 items 之前的旧库结构：按 D9 整库重建，旧会话数据不迁移'
   )
-  for (const table of LEGACY_TABLES) db.exec(`DROP TABLE IF EXISTS ${table}`)
+  for (const table of LEGACY_TABLES) dropTable(db, table, options.onDestructive)
   return LEGACY_TABLES
 }

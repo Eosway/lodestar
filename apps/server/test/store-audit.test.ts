@@ -7,10 +7,8 @@ import { MemoryRunStore } from '../src/store/index.js'
 
 const run = {
   id: 'run-1',
-  taskId: 'run-1',
-  ownerId: 'u1',
+  actorId: 'u1',
   status: 'Running' as const,
-  input: '查报警',
   createdAt: '2026-11-30T00:00:00.000Z',
 }
 
@@ -22,10 +20,10 @@ describe('RunStoreAuditSink', () => {
 
     await sink.write({
       id: 'audit-1',
+      taskId: 'run-1',
       at: '2026-11-30T00:00:01.000Z',
       actorId: 'u1',
       actorName: 'alice',
-      taskId: 'run-1',
       tool: 'alarm.query',
       riskLevel: 'R0',
       ok: true,
@@ -38,7 +36,6 @@ describe('RunStoreAuditSink', () => {
       {
         id: 'audit-1',
         runId: 'run-1',
-        taskId: 'run-1',
         stepIndex: 1,
         capset: undefined,
         capsetVersion: undefined,

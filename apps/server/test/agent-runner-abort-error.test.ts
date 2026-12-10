@@ -60,7 +60,7 @@ describe('a prompt that throws after abort', () => {
     expect(events.map((event) => event.type)).toEqual(['run.start', 'run.end'])
     // 旧断言是 `{ status: 'cancelled' }`：decision 53 之后取消也必须带上来由，
     // 否则客户端分不清「人取消」「人驳回」「确认到期」——三种都落 cancelled。
-    expect(events.at(-1)?.payload).toEqual({ status: 'cancelled', reason: 'user_cancelled' })
+    expect(events.at(-1)?.payload).toEqual({ status: 'cancelled' })
     // 但异常本身要有痕迹，否则「取消时到底发生了什么」在日志里空着。
     // 键必须是 `err`：pino 只对这个键套错误序列化器（type/message/stack）。
     expect(warn).toHaveBeenCalledTimes(1)

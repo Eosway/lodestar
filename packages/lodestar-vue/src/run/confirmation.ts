@@ -1,9 +1,11 @@
 import { LodestarError, type ConfirmationDecision, type ConfirmationOutcome, type LodestarClient } from '@eosway/lodestar-client/contract'
-import { CONFIRMATION_RECORD_KINDS } from '@eosway/lodestar-spec'
 
 import type { LodestarConfirmationResult, LodestarTerminalStatus } from '../types.js'
 import { uiError } from './errors.js'
 import type { RunState } from './state.js'
+
+/** 下行结论的全集：写词表三值 + 0.2.x 旧行的两个只读词。 */
+const RECORD_KINDS = ['confirm', 'reject', 'expired', 'comment', 'cancel'] as const
 
 /** 确认倒计时的刷新间隔：界面显示到秒，1s 足够；不引入定时库。 */
 const CONFIRMATION_TICK_MS = 1000
@@ -11,13 +13,13 @@ const CONFIRMATION_TICK_MS = 1000
 /**
  * 从 409 的 body 里取服务端既有结论；拿不到就返回 `undefined`（服务端个别竞态确实不给）。
  *
- * 认哪些值由 spec 的 `CONFIRMATION_RECORD_KINDS` 定（写词表 + 两个只读旧词），本包不再手写一份：
- * 少抄一个旧词，旧行在界面上就成了「未知结论」。
+ * 认哪些值是写词表（`confirm` / `reject` / `expired`）加两个只读旧词（`comment` / `cancel`）。
+ * spec 侧那份词表已随确认机制删除（S11b），整条通路在 S11c 一并消失，这里只留最小字面量。
  */
 function outcomeOf(details: unknown): ConfirmationOutcome | undefined {
   if (typeof details !== 'object' || details === null) return undefined
   const decision = (details as { decision?: unknown }).decision
-  return typeof decision === 'string' && (CONFIRMATION_RECORD_KINDS as readonly string[]).includes(decision) ? (decision as ConfirmationOutcome) : undefined
+  return typeof decision === 'string' && (RECORD_KINDS as readonly string[]).includes(decision) ? (decision as ConfirmationOutcome) : undefined
 }
 
 /** 解析 `expiresAt`；缺失或非法返回 `null`——不抛错，界面自行决定不显示倒计时。 */

@@ -40,13 +40,11 @@ function fakeState(): RunState {
   return {
     id: 'run-1',
     // 这一轮没有会话，`input` 不会被读；留着是因为 `RunState` 必填（终态写历史要用它）。
-    input: '查报警',
     owner: { id: 'u1', name: 'alice' },
     events: [],
     listeners: new Set(),
     endListeners: new Set(),
     controller: new AbortController(),
-    pending: new Map(),
     status: 'Running',
     eventWrites: Promise.resolve(),
     finished: Promise.resolve(),

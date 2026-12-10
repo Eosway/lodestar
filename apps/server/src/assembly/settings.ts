@@ -8,8 +8,6 @@ import {
   APPROVAL_TTL_RANGE,
   DEFAULT_DATABASE_PATH,
   EnvError,
-  HISTORY_INJECTION,
-  HISTORY_LIMITS,
   LOG_LEVEL,
   MODEL_THINKING,
   MODEL_THINKING_FORMAT,
@@ -21,7 +19,6 @@ import {
   SCOPE_POLICY,
   WRITE_TOOLS,
   type EnvSource,
-  type HistoryInjectionMode,
   type WriteToolsMode,
 } from '../env/index.js'
 import type { ModelConfig } from '../model.js'
@@ -48,12 +45,6 @@ export interface ServerSettings {
   readonly identityMode: IdentityMode
   readonly scopePolicy: ScopePolicy
   readonly writeToolsMode: WriteToolsMode
-  /** 历史注入开关：`off` 时本轮不读会话历史，注入文本一个字节都不产生。 */
-  readonly historyInjection: HistoryInjectionMode
-  /** 注入上限：轮数、消息条数（一轮两条）、字节预算。三者都进配置，不许硬编码。 */
-  readonly historyMaxTurns: number
-  readonly historyMaxMessages: number
-  readonly historyMaxBytes: number
   readonly confirmationSecret?: string
   /** 启动日志能写的那两种状态（`configured`/`missing-or-invalid`）：只说分类，不泄露密钥与长度。 */
   readonly confirmationSecretState: ConfirmationSecretState
@@ -171,8 +162,6 @@ export function readSettings(env: EnvSource): ParsedSettings {
 
   const writeToolsMode = requireEnum(env, WRITE_TOOLS, env.LODESTAR_WRITE_TOOLS)
 
-  const historyInjection = requireEnum(env, HISTORY_INJECTION, env.LODESTAR_HISTORY_INJECTION)
-
   const modelThinkingFormat = requireEnum(env, MODEL_THINKING_FORMAT, env.LODESTAR_MODEL_THINKING_FORMAT)
   const modelThinking = requireEnum(env, MODEL_THINKING, env.LODESTAR_MODEL_THINKING)
   const modelReasoning = env.MODEL_REASONING === 'true'
@@ -235,14 +224,6 @@ export function readSettings(env: EnvSource): ParsedSettings {
   // （只在 stderr 留一条 `TimeoutOverflowWarning`），那是「误用被兜住」，宁可解析期拒绝。
   const reconcileIntervalMs = readBoundedInteger(env, 'LODESTAR_RECONCILE_INTERVAL_MS', 0, { min: 0, max: MAX_TIMER_DELAY_MS }, warnings)
 
-  // 历史注入的三个上限：`0` 不是「关掉」（开关是 `LODESTAR_HISTORY_INJECTION` 的事），
-  // 所以下界取 1——写 0 的人想说的多半是「别注入」，那样表达会被当成配置错误挡下来。
-  const historyMaxTurns = readBoundedInteger(env, 'LODESTAR_HISTORY_MAX_TURNS', HISTORY_LIMITS.maxTurns, { min: 1 }, warnings)
-  // 下界是 2 不是 1：一轮恒为两条消息，只允许一条等于每轮都装不下，注入会一条不剩地空转
-  // （开关打开、每次收口都读库、prompt 里永远没有历史）。这种配置不该被当成「合法但无效」。
-  const historyMaxMessages = readBoundedInteger(env, 'LODESTAR_HISTORY_MAX_MESSAGES', HISTORY_LIMITS.maxMessages, { min: 2 }, warnings)
-  const historyMaxBytes = readBoundedInteger(env, 'LODESTAR_HISTORY_MAX_BYTES', HISTORY_LIMITS.maxBytes, { min: 1 }, warnings)
-
   // 审批的两个时间量：上下界都不许放开（见 `APPROVAL_LIMITS` 的注释），
   // 越界说明配置的人以为这两个数是「随便填的毫秒」——必须当场拒绝。
   const approvalTtlMs = readBoundedInteger(env, 'LODESTAR_APPROVAL_TTL_MS', APPROVAL_LIMITS.ttlMs, APPROVAL_TTL_RANGE, warnings)
@@ -282,10 +263,6 @@ export function readSettings(env: EnvSource): ParsedSettings {
       identityMode,
       scopePolicy,
       writeToolsMode,
-      historyInjection,
-      historyMaxTurns,
-      historyMaxMessages,
-      historyMaxBytes,
       confirmationSecret,
       confirmationSecretState: confirmationSecretState(confirmationSecret),
       runTimeoutMs,

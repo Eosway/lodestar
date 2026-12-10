@@ -9,12 +9,12 @@
  *    （只存在于 hub 的内存态）去中止，两者分居两个文件就得把那个对象交出去。
  *    注意：**不是**「run 只活在内存里、库里还没有」——`start` 先 `store.create`（`run/hub.ts:84`）
  *    再 `#runs.set`（`:110`），而 `cancel` 自己第一行就是 `store.get`，那个状态从未出现；
- *    也**不是** TOCTOU——`ownerId` 建后不可变（`run/hub.ts:87`），全仓没有删除 run 行的路径。
- * 3. `run/confirmations.ts:161`（`decideConfirmation`）：归属按**确认记录**判（先按 id 查记录、
- *    再比 owner），与 run 归属是两件事，所以错误码是 `confirmation_not_found`。
- * 4. `run/events.ts:92`（`subscribe`）：同理——订阅接着就要读 `state.events` 回放内存缓冲，
+ *    也**不是** TOCTOU——归属 actor 建后不可变（`run/hub.ts:87`），全仓没有删除 run 行的路径。
+ * 3. `http/routes-conversations.ts` 的审批端点：归属按**条目所属会话**判（先查会话再查条目），
+ *    与 run 归属是两件事，所以越权的条目一律 `approval_not_found`。
+ * 4. `run/events.ts` 的 `subscribe`：同理——订阅接着就要读 `state.events` 回放内存缓冲，
  *    判据与那个动作同处。
- * 5. `store/sqlite/store.ts:158/193`：列表与按键查询在 SQL 的 `WHERE owner_id = ?` 里过滤，
+ * 5. `store/sqlite/store.ts`：列表与按键查询在 SQL 的 `WHERE actor_id = ?` 里过滤，
  *    判据在语句里，不在这里。
  *
  * 一句话：**判据与它授权的动作同处**。跨过 hub 去判，会把 hub 的内存状态当成不存在；
@@ -51,7 +51,7 @@ export function requireIdentity(identity: IdentityResolver, request: IncomingMes
  * 事件流 404 `run_archived`、审计照旧返回），那是路由的知识，塞进守卫它就不再是守卫。
  */
 export function ownsRun(run: RunRecord | undefined, identity: RequestIdentity): run is RunRecord {
-  return run !== undefined && run.ownerId === identity.actor.id
+  return run !== undefined && run.actorId === identity.actor.id
 }
 
 /**

@@ -1,13 +1,4 @@
-import {
-  confirmationExpiry,
-  createFetchTransport,
-  redact,
-  signConfirmation,
-  type RegisteredTool,
-  type ToolRegistry,
-  type ToolResultRecorder,
-  type Transport,
-} from '@eosway/lodestar-runtime'
+import { createFetchTransport, type RegisteredTool, type ToolRegistry, type ToolResultRecorder, type Transport } from '@eosway/lodestar-runtime'
 import { loadCapset as loadCapsetFromDisk } from '@eosway/lodestar-runtime/node'
 import type { FastifyInstance } from 'fastify'
 
@@ -15,7 +6,6 @@ import type { FastifyInstance } from 'fastify'
 export type LoadedCapset = Awaited<ReturnType<typeof loadCapsetFromDisk>>
 
 import { createAgentRunner, type AgentRunOptions, type AgentRunnerOptions } from '../agent-runner.js'
-import { renderSummary } from '../run/confirm-gate.js'
 import { loadConversationItems } from '../run/items-source.js'
 import { createApprovalRequester } from '../run/approval-requester.js'
 import type { CapabilitiesView } from '../capabilities.js'
@@ -27,7 +17,7 @@ import { createModelService } from '../model.js'
 import { BASE_SYSTEM_PROMPT } from '../prompt.js'
 import { startReconcileLoop, type ReconcileLoop, type ReconcileScheduler } from '../reconcile-loop.js'
 import { startApprovalSweeper, type ApprovalSweeper } from '../run/approval-sweeper.js'
-import { RunHub, type ConfirmationWiring, type RunTask } from '../run/index.js'
+import { RunHub, type RunTask } from '../run/index.js'
 import { scopeLog } from '../scope-policy.js'
 import type { RunStore } from '../store/index.js'
 import { createItemsRecorder, createToolResultRecorder } from '../store/index.js'
@@ -67,8 +57,6 @@ export interface Composed {
   readonly createTransport: (identity: RequestIdentity) => Transport
   readonly audit: RunStoreAuditSink
   readonly confirmationSecret?: string
-  /** 确认装配，只算一次：hub 与 runner 看到的必须是同一个（或者同为 undefined）。 */
-  readonly confirmations?: ConfirmationWiring
   readonly capabilities: CapabilitiesView
   readonly runTimeoutMs: number
   readonly maxToolCalls: number
@@ -152,26 +140,12 @@ export async function compose(input: ComposeInput): Promise<Composed> {
         })
       : createHeaderIdentityResolver()
 
-  // 铸牌与会话记账分开放：Hub 知道「谁在等」，runtime 知道「令牌长什么样」。
-  // 只在这里算一次：`confirmationSecret` 为 undefined 时两边必须同时缺席。
+  // 同一把密钥既用来验也用来铸：铸牌在 runtime、验签在 runner 一侧，口径由 `signConfirmation` 统一。
   const secret = settings.confirmationSecret
-  const confirmations: ConfirmationWiring | undefined =
-    secret === undefined
-      ? undefined
-      : {
-          // confirmationExpiry 与验签侧共用一套分钟口径：手写 floor(now/60_000)+ttl 会在分钟末尾少给一整分钟。
-          mint: (binding, ttlMinutes) => signConfirmation({ ...binding, exp: confirmationExpiry(Date.now(), ttlMinutes) }, secret),
-          redactArgs: (args) => redact(args).value,
-          // 模板由 capset 给、渲染在这里：Hub 只拿到一句现成的话，不关心模板语法。
-          // 传进去的入参已经是脱敏后的，模板里写 `{{token}}` 也不会漏原文。
-          // 用扣下写工具之后的注册表：被开关拿掉的工具本来就调不到，摘要也不需要它的模板。
-          summarize: (view) => renderSummary(registry.get(view.tool)?.manifest.confirmation?.summaryTemplate, view.argsRedacted),
-        }
 
   const hub = new RunHub({
     store,
     logger,
-    confirmations,
     // 「可能要批」只有装配方答得出来（它手里才有工具清单）。Hub 用它决定要不要把
     // `tool.start` 先压住：这类调用有可能会整对消失（挂起时工具一次都没跑）。
     requiresApproval: (toolName: string) => registry.get(toolName)?.manifest.confirmation?.required === true,
@@ -211,10 +185,10 @@ export async function compose(input: ComposeInput): Promise<Composed> {
       },
     }
   }
-  // 审计行要带上 provider 的调用 id 才能回放成 `function_call` 对；它只在事件流里，
-  // 所以把「按步号查 toolCallId」接到 Hub 上（Hub 先于这里建好）。
+  // 审计行要带上 provider 的调用 id 才能回放成 `function_call` 对；id 由 `ToolCallRecorder`
+  // 在调用执行前直接记下，所以查表也问它——不再去事件流里数第 N 条 `tool.start`。
   // 第三个参数把这次调用的成败交给条目流：`is_error` 与 `tool.end.ok` 必须是同一个事实。
-  const audit = new RunStoreAuditSink(store, { toolCallIdOf: (runId, stepIndex) => hub.toolCallIdAt(runId, stepIndex) }, (runId, toolCallId, ok) =>
+  const audit = new RunStoreAuditSink(store, { toolCallIdOf: (runId, stepIndex) => items.toolCallIdOf(runId, stepIndex) }, (runId, toolCallId, ok) =>
     items.noteOutcome(runId, toolCallId, ok)
   )
 
@@ -232,13 +206,10 @@ export async function compose(input: ComposeInput): Promise<Composed> {
     maxToolCalls: settings.maxToolCalls,
     // 同一把密钥既用来验也用来铸：铸牌在 Hub、验签在 runtime，口径由 `signConfirmation` 统一。
     confirmationSecret: secret,
-    confirmations: confirmations === undefined ? undefined : hub,
     readStatus: (runId) => hub.status(runId),
     logger,
-    // 历史注入：开关关着时**这个键不出现**——runner 因此连库都不读一次。
-    // 「关」不只是「不注入」，而是连这条代码路径都不进（与加这个功能之前同一份装配）；
-    // 缺省是「开」（多轮是面板的常态），要单轮语义得显式写 `LODESTAR_HISTORY_INJECTION=off`。
-    ...(settings.historyInjection === 'on' ? { items: { load: (conversationId: string) => loadConversationItems(store, conversationId) } } : {}),
+    // 会话条目注入：模型的上下文只由条目投影，所以这条接线恒在（没有开关）。
+    items: { load: (conversationId: string) => loadConversationItems(store, conversationId) },
     // 模型可见正文与工具调用的条目：装配恒注入（没有开关）——不注入只是测试里的装配形态，不是部署选项。
     toolResultRecorder,
     toolCallRecorder: (runId: string) => items.toolCall(runId),
@@ -318,7 +289,6 @@ export async function compose(input: ComposeInput): Promise<Composed> {
     createTransport,
     audit,
     confirmationSecret: secret,
-    confirmations,
     capabilities: wire.capabilities,
     runTimeoutMs: settings.runTimeoutMs,
     maxToolCalls: settings.maxToolCalls,

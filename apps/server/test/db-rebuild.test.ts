@@ -102,12 +102,12 @@ describe('旧库自动重建（D9）', () => {
     expect(logger.calls[0]?.fields.droppedTables).toEqual(['conversation_messages', 'confirmations', 'run_events', 'tool_invocations', 'runs', 'conversations'])
 
     const tables = tableNames(path)
-    // `conversation_messages` / `confirmations` 会**被 `initSchema` 重新建出来**（它们的 DDL 要到收缩步才删），
-    // 所以这一卡能证明的不是「表不存在」，而是「表是新的、里面一行都没有」——旧数据确实清空了。
+    // 收缩步（S11b）之后 `conversation_messages` / `confirmations` 的 DDL 也没了：
+    // 重建完它们既不重建也不存在，旧数据连「空表」都留不下。
     expect(tables.has('items')).toBe(true)
     expect(itemCount(path)).toBe(0)
-    expect(rowCount(path, 'conversation_messages')).toBe(0)
-    expect(rowCount(path, 'confirmations')).toBe(0)
+    expect(tables.has('conversation_messages')).toBe(false)
+    expect(tables.has('confirmations')).toBe(false)
     expect(rowCount(path, 'runs')).toBe(0)
     expect(rowCount(path, 'conversations')).toBe(0)
   })
@@ -119,7 +119,6 @@ describe('旧库自动重建（D9）', () => {
     const store = new SqliteRunStore(path, { logger: captureLogger() })
     try {
       expect(await store.getConversation('c-old')).toBeUndefined()
-      expect(await store.conversationMessages('c-old')).toEqual([])
       expect(await store.get('r-old')).toBeUndefined()
       expect(await store.items('c-old')).toEqual([])
     } finally {
@@ -160,6 +159,31 @@ describe('旧库自动重建（D9）', () => {
     } finally {
       second.close()
     }
+  })
+
+  it.each([
+    [
+      '只有 confirmations 表',
+      `CREATE TABLE confirmations (confirmation_id TEXT PRIMARY KEY, run_id TEXT NOT NULL); INSERT INTO confirmations VALUES ('cf-1','r-1')`,
+    ],
+    [
+      '只有缺 actor_id 的 runs 表',
+      `CREATE TABLE runs (id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL); INSERT INTO runs VALUES ('r-1','u1','Completed','t')`,
+    ],
+  ])('catches a legacy database by any one old feature: %s', async (_label, ddl) => {
+    const path = await tempDb()
+    const raw = new DatabaseSync(path)
+    raw.exec(ddl)
+    raw.close()
+
+    const logger = captureLogger()
+    const store = new SqliteRunStore(path, { logger })
+    store.close()
+
+    // 判定条件不是「只有 conversation_messages」：任一旧特征都要触发整库重建，否则半个旧库会被当成新库用。
+    expect(logger.calls).toHaveLength(1)
+    expect(tableNames(path).has('items')).toBe(true)
+    expect(tableNames(path).has('confirmations')).toBe(false)
   })
 
   it('a brand-new database rebuilds nothing and warns nothing', async () => {

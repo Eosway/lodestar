@@ -3,7 +3,6 @@ import type { Api, Model } from '@earendil-works/pi-ai'
 import type {
   ApprovalRequester,
   AuditSink,
-  ConfirmationGate,
   RuntimeContext,
   RuntimeTask,
   ToolCallRecorder,
@@ -11,14 +10,12 @@ import type {
   ToolResultRecorder,
   Transport,
 } from '@eosway/lodestar-runtime'
-import type { SseEnvelope, RouteHint, TaskStatus } from '@eosway/lodestar-spec'
+import type { Item, RouteHint, SseEnvelope, TaskStatus } from '@eosway/lodestar-spec'
 import { EventTranslator, createAgent } from '@eosway/lodestar-runtime'
 
 import type { RequestIdentity } from './identity.js'
-import type { LoadedHistory } from './run/history-source.js'
 import type { ConversationItems } from './run/items-source.js'
-import { withRouteSection } from './prompt.js'
-import { createConfirmationGate, type ConfirmationSessions } from './run/confirm-gate.js'
+import { renderRouteSection } from './prompt.js'
 import type { RunHubLogger, RunTask } from './run/index.js'
 import { resumeApprovedCall, type ApprovalResumeOptions } from './run/approval-resume.js'
 import { resolveTerminalOutcome } from './run/terminal.js'
@@ -77,27 +74,12 @@ export interface AgentRunnerOptions {
   readonly approval?: ApprovalResumeOptions
   /** 读取 run 的实时状态；缺省时沿用静态 status。 */
   readonly readStatus?: (runId: string) => TaskStatus | undefined
-  /** 会话内确认的记账方；缺省时 gate 不接，缺令牌的写调用照旧立刻报 `CONFIRMATION_REQUIRED`。 */
-  readonly confirmations?: ConfirmationSessions
   /** 异常留痕出口；缺省不记录。形状与 `RunHub` 共用，避免出现第二种日志约定。 */
   readonly logger?: RunHubLogger
   /**
-   * 历史注入的接线：**只有开关打开时才给**，缺省等于「不注入」（与加这个键之前逐字节相同）。
+   * 会话条目注入的接线：给不给由装配决定，缺省等于「不注入」。
    *
-   * 把「怎么读」留给调用方（`load`）、把「怎么切」留给 runtime（`maxBytes`），runner 只做一件事：
-   * 读失败就降级成没有历史。读库的异常不该让一轮跑不起来——历史是派生数据，与
-   * `#recordConversation` 同一条原则。
-   */
-  readonly history?: {
-    readonly maxBytes: number
-    readonly load: (conversationId: string) => Promise<LoadedHistory>
-  }
-  /**
-   * 会话条目注入的接线：同样**只有开关打开时才给**。
-   *
-   * 与 `history` 的分工：条目是落库事实，历史是它的上一代投影。两者都给时 `createAgent`
-   * 以条目为准（`create-agent.ts` 的优先级注释），所以装配只要给其中一个就够——今天给的是
-   * 这个，`history` 那条要到收缩步才删。
+   * 条目是会话内容的唯一真源：模型的上下文只由它们投影出来，`system` 提示词也是其中一条。
    */
   readonly items?: {
     readonly load: (conversationId: string) => Promise<ConversationItems>
@@ -109,31 +91,6 @@ export interface AgentRunnerOptions {
    * 装配层负责那件事，runner 只做透传——档位本身与历史一样是进程级配置，不是每轮的选项。
    */
   readonly thinkingLevel?: ThinkingLevel
-}
-
-/**
- * 读这一轮要注入的历史；`undefined` 表示「不注入」。
- *
- * 三件事任一不成立就返回 `undefined`，而且都不是错误：没接线（开关关着）、没有会话、
- * 读失败。第四条——读到了但一轮都没有——同样不传键：runtime 那边「没有历史」的唯一表达
- * 就是**没有** `history`，空数组会被它当调用错误拒掉。
- */
-async function loadHistoryOf(
-  wiring: AgentRunnerOptions['history'],
-  conversationId: string | undefined,
-  runId: string,
-  logger: RunHubLogger | undefined
-): Promise<(LoadedHistory & { readonly maxBytes: number }) | undefined> {
-  if (wiring === undefined || conversationId === undefined) return undefined
-
-  try {
-    const loaded = await wiring.load(conversationId)
-    return loaded.turns.length === 0 ? undefined : { ...loaded, maxBytes: wiring.maxBytes }
-  } catch (error) {
-    // 与 `#recordConversation` 同一条原则：派生数据出错只留痕，不改这一轮的任何结果。
-    logger?.warn({ err: error, runId, conversationId, failure: 'historyLoad' }, '读取会话历史失败：本轮按没有历史继续')
-    return undefined
-  }
 }
 
 /**
@@ -161,6 +118,36 @@ async function loadItemsOf(
 }
 
 /**
+ * 这一轮的条目里若没有 `system`，补一条本部署的基础提示词。
+ *
+ * 为什么补：模型的上下文只由条目投影，`system` 也是其中一条。会话里那条 `seq=0` 的 system
+ * 是新建会话时写下的；**没有会话的独立提交**没有任何条目，不补就等于让模型裸跑。
+ * 已经有 system 的会话不补第二条——组装会把多条 system 合并成一段，重复注入是污染。
+ *
+ * `seq` 取 `-1`：它排在所有落库条目之前。这个条目**不落库**（没有会话就没有 `items` 行）。
+ */
+function withSystemItem(items: readonly Item[], runId: string, conversationId: string | undefined, content: string): readonly Item[] {
+  if (items.some((item) => item.type === 'system')) return items
+  const system: Item = {
+    id: `sys_${runId}`,
+    conversation_id: conversationId ?? runId,
+    run_id: null,
+    seq: -1,
+    type: 'system',
+    role: null,
+    call_id: null,
+    payload: { content },
+    created_at: 0,
+    completed_at: null,
+    approval_status: null,
+    approval_expires_at: null,
+    approval_decided_at: null,
+    approval_decided_by: null,
+  }
+  return [system, ...items]
+}
+
+/**
  * 把一个 runId 变成可执行的任务：
  *   run.start → pi 循环（翻译成产品事件）→ run.end
  *
@@ -177,16 +164,12 @@ export function createAgentRunner(options: AgentRunnerOptions): (runId: string, 
 
     const routes = runOptions?.routes
     // 每次运行各自一份 prompt：页面清单只属于这一轮，进程级常量里放不下它。
-    const systemPrompt = withRouteSection(options.systemPrompt, routes, hasNavigateTool)
-
-    const gate: ConfirmationGate | undefined =
-      options.confirmations === undefined ? undefined : createConfirmationGate({ runId, sessions: options.confirmations, sink: translator, emit, signal })
+    const systemPrompt = options.systemPrompt
 
     const ctx: RuntimeContext = {
       steps: { next: () => (step += 1) },
       maxToolCalls: options.maxToolCalls,
       confirmationSecret: options.confirmationSecret,
-      confirmation: gate,
       statusProvider: () => options.readStatus?.(runId) ?? options.task.status,
       registry: options.registry,
       transport: options.createTransport(identity),
@@ -230,10 +213,6 @@ export function createAgentRunner(options: AgentRunnerOptions): (runId: string, 
       if (resumed.succeeded) succeeded += 1
     }
 
-    // 历史在 `createAgent` 之前读：它既进 `initialState.messages`，也进 `run.start` 的载荷，
-    // 两处必须是同一份数字。读失败或一轮都没有时是 `undefined`——那时一个键都不写。
-    const history = await loadHistoryOf(options.history, runOptions?.conversationId, runId, options.logger)
-    // 条目优先于历史（`createAgent` 的优先级注释）：装配只给其中一个，切换点在 `compose.ts`。
     const items = await loadItemsOf(options.items, runOptions?.conversationId, runId, options.logger)
 
     // 装不下就不建 agent：`createAgent` 会抛 `RangeError('context_overflow')`，但那时上游请求
@@ -243,10 +222,9 @@ export function createAgentRunner(options: AgentRunnerOptions): (runId: string, 
     const agent = createAgent({
       streamFn: options.streamFn,
       model: options.model,
-      systemPrompt,
       ctx,
-      ...(items === undefined ? {} : { initialItems: items.items }),
-      ...(history === undefined ? {} : { history: { turns: history.turns, maxBytes: history.maxBytes } }),
+      initialItems: withSystemItem(items?.items ?? [], runId, runOptions?.conversationId, systemPrompt),
+      ...(routes === undefined || routes.length === 0 || !hasNavigateTool ? {} : { routes: renderRouteSection(routes) }),
       ...(options.thinkingLevel === undefined ? {} : { thinkingLevel: options.thinkingLevel }),
     })
     const onAbort = (): void => agent.abort()
@@ -269,9 +247,6 @@ export function createAgentRunner(options: AgentRunnerOptions): (runId: string, 
       translator.emit('run.start', {
         ...(runOptions?.conversationId === undefined ? {} : { conversationId: runOptions.conversationId }),
         actor: { id: identity.actor.id, name: identity.actor.name },
-        // 注入时留痕：轮数与丢弃数。**不放字节数**——字节裁断发生在 runtime 里，
-        // 服务端报一个估算就是假精确（decision 53 §3）。
-        ...(history === undefined ? {} : { history: { turns: history.turns.length, dropped: history.dropped } }),
       })
     )
 
@@ -281,9 +256,7 @@ export function createAgentRunner(options: AgentRunnerOptions): (runId: string, 
       if (outcome.error !== undefined) {
         emit(translator.emit('error', { code: outcome.error.code, message: outcome.error.message, retryable: false }))
       }
-      // `reason` 只在有值时出现：正常收口的 `completed`/`failed` 载荷必须逐字节不变，
-      // 多一个 `reason: undefined` 就不再是同一份协议（spec 侧它是可选键，不是空值键）。
-      emit(translator.emit('run.end', outcome.reason === undefined ? { status: outcome.status } : { status: outcome.status, reason: outcome.reason }))
+      emit(translator.emit('run.end', { status: outcome.status }))
     }
 
     try {

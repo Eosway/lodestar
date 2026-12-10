@@ -1,77 +1,15 @@
-import { describeError, isTerminal, type ErrorCode, type Item, type RunEndReason, type TaskStatus } from '@eosway/lodestar-spec'
-import type { ConfirmationReply } from '@eosway/lodestar-runtime'
+import { describeError, isTerminal, type ErrorCode, type Item, type TaskStatus } from '@eosway/lodestar-spec'
 
 import { assertRunTransition } from './transitions.js'
 import { StoreBusyError, type RunEventRecord, type RunRecord, type RunStore } from '../store/index.js'
-import type {
-  CancelOutcome,
-  ConfirmationRequestView,
-  ConfirmationSession,
-  DecideResult,
-  RunHubContext,
-  RunHubOptions,
-  RunEventDraft,
-  RunOwner,
-  RunStartOptions,
-  RunState,
-  RunSubscription,
-  RunTask,
-} from './contracts.js'
-import { beginConfirmation as beginConfirmationIn, clearPending as clearPendingIn, decideConfirmation as decideConfirmationIn } from './confirmations.js'
+import type { CancelOutcome, RunHubContext, RunHubOptions, RunEventDraft, RunOwner, RunStartOptions, RunState, RunSubscription, RunTask } from './contracts.js'
 import { createEmit, readHistory as readHistoryIn, releaseTerminalEvent, subscribe as subscribeIn } from './events.js'
 import { type ReconcileReport, reconcile as reconcileIn } from './reconcile.js'
 import { armTimeout, resumeTimeout as resumeTimeoutIn } from './wallclock.js'
 
-export type {
-  CancelOutcome,
-  ConfirmationRequestView,
-  ConfirmationSession,
-  DecideResult,
-  RunHubLogger,
-  RunHubOptions,
-  RunOwner,
-  RunStartOptions,
-  RunSubscription,
-  RunTask,
-} from './contracts.js'
+export type { CancelOutcome, RunHubLogger, RunHubOptions, RunOwner, RunStartOptions, RunSubscription, RunTask } from './contracts.js'
 export type { ReconcileReport } from './reconcile.js'
 
-/**
- * 工具结果里的两个确认级失败码对应的中止来由——**确认级中止的唯一来源**。
- *
- * 驳回与到期都要先把答复（`rejected`/`expired`）交回 runtime，这次调用才以
- * `CONFIRMATION_REJECTED`/`CONFIRMATION_EXPIRED` 收尾；于是中止时机与来由都能从 `tool.end`
- * 的码推出来。不管 hub 有没有参与这次裁决（人点了卡、hub 的定时器到期、还是 runtime 自己等到期），
- * 走的是同一条路径，不需要再挂一个显式标记。
- */
-function reasonOfToolEnd(payload: unknown): RunEndReason | undefined {
-  if (typeof payload !== 'object' || payload === null) return undefined
-  const code = (payload as { code?: unknown }).code
-  if (code === 'CONFIRMATION_REJECTED') return 'user_rejected'
-  if (code === 'CONFIRMATION_EXPIRED') return 'confirmation_expired'
-  return undefined
-}
-/**
- * 中止来由的整句。
- *
- * `satisfies Record<RunEndReason, string>` 是刻意的：协议新增一个来由词而不补这张表，
- * `pnpm typecheck` 必须红。用 `Partial`、默认值或 `?? '本轮没有完成。'` 兜住，就等于让新词静默变成
- * 「本轮没有完成。」——历史里最该说清的那句话反而最先丢。
- *
- * 每句自带括注与句号：这是要原样写进会话、再被下一轮读回去的一句话，拼接越少越不容易走样。
- */
-const INCOMPLETE_REASONS = {
-  user_rejected: '用户驳回了确认，本轮结束（user_rejected）。',
-  confirmation_expired: '确认等待超时，本轮结束（confirmation_expired）。',
-  user_cancelled: '用户结束了任务（user_cancelled）。',
-} as const satisfies Record<RunEndReason, string>
-
-/**
- * 没有来由、也没有错误码时按终态回退的整句。
- *
- * 这一档**不带括注**：状态词不是码，拿 `status.toLowerCase()` 顶上去会让历史里出现
- * `（cancelled）` 这种看起来像码、其实谁都没定义过的词。
- */
 const INCOMPLETE_STATUSES: Partial<Record<TaskStatus, string>> = {
   Cancelled: '任务被中止，本轮结束。',
   Expired: '任务已过期，本轮结束。',
@@ -110,7 +48,6 @@ export class RunHub {
   readonly #runs = new Map<string, RunState>()
   readonly #store: RunStore
   readonly #logger: RunHubContext['logger']
-  readonly #confirmations: RunHubContext['confirmations']
   /** 工具清单里的「可能要批」：装配方给，缺省一律不要批（也就不会压任何帧）。 */
   readonly #requiresApproval: RunHubOptions['requiresApproval']
   readonly #ctx: RunHubContext
@@ -118,7 +55,6 @@ export class RunHub {
   constructor(options: RunHubOptions) {
     this.#store = options.store
     this.#logger = options.logger
-    this.#confirmations = options.confirmations
     this.#requiresApproval = options.requiresApproval
 
     // 子模块拿的是同一份状态（`runs` 是同一个 Map）与三个转发回调，
@@ -126,11 +62,9 @@ export class RunHub {
     this.#ctx = {
       store: this.#store,
       logger: this.#logger,
-      confirmations: this.#confirmations,
       runs: this.#runs,
       transition: (runId, to, patch) => this.#transition(runId, to, patch),
       resumeTimeout: (state) => resumeTimeoutIn(this.#ctx, state),
-      clearPending: (state, decision, reason) => this.#clearPending(state, decision, reason),
     }
   }
 
@@ -147,32 +81,6 @@ export class RunHub {
     return this.#runs.get(runId)?.status
   }
 
-  /**
-   * 这次调用（`stepIndex` 从 1 起）在事件流里的 `toolCallId`。
-   *
-   * 来源只能是事件流：`tool.start` 里带着 provider 给的那个 id，与 `stepIndex` 的对应关系是
-   * 「同一 run 内第 N 次工具调用的_start_事件」。runtime 的步号是它自己按调用顺序发的，
-   * pi 也是按顺序派发的，所以按出现次序取第 N 条 `tool.start` 就是同一次调用。
-   *
-   * 拿不到就返回 `undefined`（run 不在本进程、事件还没到、或那个 id 本身缺省）——
-   * 存储侧据此留空，绝不在这里合成一个。
-   */
-  toolCallIdAt(runId: string, stepIndex: number): string | undefined {
-    if (stepIndex < 1) return undefined
-    const state = this.#runs.get(runId)
-    if (state === undefined) return undefined
-
-    let seen = 0
-    for (const event of state.events) {
-      if (event.type !== 'tool.start') continue
-      seen += 1
-      if (seen !== stepIndex) continue
-      const toolCallId = (event.payload as { toolCallId?: unknown }).toolCallId
-      return typeof toolCallId === 'string' && toolCallId.length > 0 ? toolCallId : undefined
-    }
-    return undefined
-  }
-
   readHistory(runId: string, afterSeq = 0, limit?: number): readonly RunEventRecord[] | undefined {
     return readHistoryIn(this.#runs, runId, afterSeq, limit)
   }
@@ -184,11 +92,8 @@ export class RunHub {
     if (options.rowCreated !== true) {
       await this.#store.create({
         id: runId,
-        taskId: runId,
-        ownerId: owner.id,
-        ownerName: owner.name,
+        actorId: owner.id,
         status: 'Created',
-        input,
         createdAt: new Date().toISOString(),
         idempotencyKey: options.idempotencyKey,
         conversationId: options.conversationId,
@@ -199,7 +104,6 @@ export class RunHub {
 
     const state: RunState = {
       id: runId,
-      input,
       conversationId: options.conversationId,
       owner,
       controller: new AbortController(),
@@ -207,7 +111,6 @@ export class RunHub {
       events: [],
       listeners: new Set(),
       endListeners: new Set(),
-      pending: new Map(),
       eventWrites: Promise.resolve(),
       finished: Promise.resolve(),
       done: false,
@@ -283,19 +186,6 @@ export class RunHub {
     return reconcileIn(this.#ctx)
   }
 
-  async beginConfirmation(request: ConfirmationRequestView & { readonly expiresAt?: string }): Promise<ConfirmationSession | undefined> {
-    return beginConfirmationIn(this.#ctx, request)
-  }
-
-  async decideConfirmation(runId: string, confirmationId: string, decision: 'confirm' | 'reject', viewerId: string): Promise<DecideResult> {
-    return decideConfirmationIn(this.#ctx, {
-      runId,
-      confirmationId,
-      decision,
-      viewerId,
-    })
-  }
-
   /** 等待活跃 run 结束；超时后交由调用方决定是否强制退出。 */
   async shutdown(timeoutMs = 5000): Promise<void> {
     const active = [...this.#runs.values()].map((state) => state.finished)
@@ -368,7 +258,7 @@ export class RunHub {
   /** 请求取消；只对仍在执行且尚未发出终态的 run 生效。 */
   async cancel(runId: string, viewerId: string): Promise<CancelOutcome> {
     const run = await this.#store.get(runId)
-    if (!run || run.ownerId !== viewerId) return 'not_found'
+    if (!run || run.actorId !== viewerId) return 'not_found'
 
     const state = this.#runs.get(runId)
     // 收口已开始或 run.end 已发出时，取消不得再改写终态。
@@ -378,15 +268,7 @@ export class RunHub {
       state.stopReason = 'cancelled'
       state.controller.abort('cancelled')
     }
-    // 正在等人确认的那次调用必须在这里结掉：abort 不会自动让 gate 的 Promise 落地，
-    // 不结它，任务就永远停在那次 `await` 上，收口也永远等不到。
-    await this.#clearPending(state, { kind: 'cancelled' }, 'cancelled')
     return 'accepted'
-  }
-
-  /** 结掉等待中的确认：转发给 `confirmations.ts`，同时给墙钟定时器一个入口。 */
-  async #clearPending(state: RunState, decision: ConfirmationReply, reason: 'cancelled' | 'expired'): Promise<void> {
-    return clearPendingIn(this.#ctx, state, decision, reason)
   }
 
   async #run(state: RunState, input: string, task: RunTask): Promise<void> {
@@ -400,13 +282,8 @@ export class RunHub {
       },
     })
 
-    // 驳回/到期的收口挂在工具结果之后：`tool.end` 一落地就 abort，循环的下一轮请求拿到的
-    // 是已中止的 signal（不会再执行任何工具），而这一次工具结果仍是 `CONFIRMATION_REJECTED`/
-    // `CONFIRMATION_EXPIRED`——abort 再早一步（settle 之后立刻 abort）就会被 gate 的
-    // `onAbort` 抢答，改写成 `CANCELLED` 并丢掉驳回理由。
-    //
-    // 来由只看 `tool.end` 的码（`reasonOfToolEnd`）：两条确认级结局都必须先把答复交回 runtime，
-    // 才轮到这次 abort，所以这里不需要第二套显式标记去和它抢。
+    // 这个包装只做一件事：压住「可能要批」的 `tool.start`，等这一对的结果决定发还是不发。
+    // 挂起与中止都不在这里做——挂起由 `suspendForApproval` 自己 abort，中止只有取消与墙钟两个入口。
     const emitAndStopAfterToolResult = (draft: RunEventDraft): void => {
       // 可能要批的工具，开始帧先压着：「挂不挂起」要进到工具执行里问过 requester 才知道，
       // 而这一帧比那更早。后面跑下去了就与 `tool.end` 一起补发，挂起了就整对丢掉。
@@ -431,16 +308,6 @@ export class RunHub {
         if (state.suspendedCalls?.has(callId) === true) return
       }
       emit(draft)
-      if (draft.type !== 'tool.end') return
-      const reason = reasonOfToolEnd(draft.payload)
-      if (reason === undefined) return
-      // 给 `#finalizeRun` 判终态用：`run.end` 只是视图，库里那条才是权威——任务若没来得及发
-      // `run.end`，这条来由是唯一还能说明「它是被中止的」的记录。
-      state.stopReason ??= reason
-      // abort 的来由取**已定下的**那个，而不是这一个码：人的处置（驳回/取消）写进库之后就是
-      // 这次 run 的结局，哪怕 gate 那边先按到期结掉了等待——`signal.reason` 会随 abort 一起
-      // 落进 `run.end.reason` 与历史记录，界面据此说「你驳回了」还是「等到超时」。
-      state.controller.abort(state.stopReason ?? reason)
     }
 
     state.emit = emitAndStopAfterToolResult
@@ -514,8 +381,8 @@ export class RunHub {
       return
     }
     if (end === 'cancelled' || (end === undefined && state.stopReason !== undefined && state.stopReason !== 'timeout')) {
-      // 没有 run.end 也要认 abort 收口的真相：`cancelled`/`user_rejected`/`confirmation_expired`
-      // 都是「任务被中止」，任务若没来得及发 run.end（或事件没写进去），绝不能落成 Completed。
+      // 没有 run.end 也要认 abort 收口的真相：人取消是「任务被中止」，任务若没来得及发
+      // run.end（或事件没写进去），绝不能落成 Completed。
       // `timeout` 不在这里：它有独立的失败语义，由下面那支写 Failed/TIMEOUT。
       await this.#finish(state, 'Cancelled', { endedAt })
       return
@@ -524,8 +391,7 @@ export class RunHub {
     // 状态机里没有 `Running → Expired` 这条边，所以这里不迁移中间态、直接落终态——
     // 与 Cancelled / Failed 同路（那两条同样只写终态，`#finish` 本就不经 `assertRunTransition`）。
     //
-    // 确认到期走不到这里：到期现在按「拒绝即结束」收成 Cancelled（带 `confirmation_expired`
-    // 来由）。`expired` 只剩 run 级墙钟超时写过的那条历史路径，保留兼容已落库的旧 run.end。
+    // `expired` 只剩历史路径：保留兼容已落库的旧 run.end，新写入不再产生这个终态。
     if (end === 'expired') {
       await this.#finish(state, 'Expired', { endedAt })
       return
@@ -553,53 +419,34 @@ export class RunHub {
    */
   async #finish(state: RunState, status: TaskStatus, patch: { endedAt: string; errorCode?: ErrorCode }): Promise<void> {
     state.terminalTarget = status
-    // 先写这一轮的两条消息，再落终态：任何看见终态的人（库轮询、`run.finished`、测试探针）
-    // 都该能立刻读到它们。写失败只留痕不改终态（`#recordConversation` 自己的约定）。
+    // 先写这一轮的 assistant 条目，再落终态：任何看见终态的人（库轮询、`run.finished`、测试探针）
+    // 都该能立刻读到它。写失败只留痕不改终态（`#recordConversation` 自己的约定）。
     await this.#recordConversation(state, status, patch.errorCode)
     if (await this.#store.finalize(state.id, status, patch)) state.status = status
-    // `run.end` 到这里才出门：看到它的订阅者立刻读历史，读到的必须已经是这一轮的两条消息。
+    // `run.end` 到这里才出门：看到它的订阅者立刻读条目，读到的必须已经是这一轮的答复。
     // 无论上面写没写成功都放行——事件流不能因为库那边失败而永远收不了尾。
     releaseTerminalEvent(state)
   }
 
   /**
-   * 把这一轮落进会话历史：两条消息（用户的输入 + 助手的答复）。
+   * 把这一轮的助手答复落进会话条目流。
    *
-   * **写与读是两条独立的路**：这里只负责「收口后写下来」，读回来拼进 prompt 是
-   * `agent-runner` 那边按开关做的另一件事（`LODESTAR_HISTORY_INJECTION`）。把读塞进这里
-   * 就成了隐式行为——测试里每一次收口都会顺带读一次库。
+   * 用户那一问在 `start` 里就写了（那时已经确定）；这一句要等收口，因为它是这一轮的产出。
+   * 两个时刻、同一种草稿，所以都走 `#appendMessageItem`。
    *
-   * 写失败**只留痕、绝不改终态**：终态是库里的事实（权威），历史是派生数据；
-   * 让一次消息写入失败把已完成的 run 判成 Failed，等于用派生数据回写权威。
+   * 写失败**只留痕、绝不改终态**：终态是库里的事实（权威），条目是派生数据；
+   * 让一次条目写入失败把已完成的 run 判成 Failed，等于用派生数据回写权威。
    */
   async #recordConversation(state: RunState, status: TaskStatus, errorCode?: ErrorCode): Promise<void> {
-    // 同一轮只写一次：先写者赢，内容以先写的为准。`#finish` 写完后 `finalize` 才可能抛错，
-    // 兜底路径再写一遍会留下两条互相矛盾的助手消息（真答复 + 执行出错），下一轮读成两轮。
-    if (state.conversationRecorded === true) return
-
     const conversationId = state.conversationId
     if (conversationId === undefined) return
-
-    const at = new Date().toISOString()
     // 未完成那一档的答复就是一句记录体的话（自带括注与句号），不再加前缀：
     // 这句话会被下一轮原样读回 prompt，任何额外包装都会活成「包装」而不是那一轮的结局。
-    const answer = status === 'Completed' ? this.#answerText(state) : this.#incompleteSentence(status, errorCode, state.stopReason)
-    // 只调了工具、没吐一个字：写完那两条消息就收口，答复位留空会让下一轮注入出
+    const answer = status === 'Completed' ? this.#answerText(state) : this.#incompleteSentence(status, errorCode)
+    // 只调了工具、没吐一个字：写完这条条目就收口，答复位留空会让下一轮注入出
     // `上一轮我的回答是：` 后面什么都没有的空壳。
     const recorded = answer.trim() === '' ? EMPTY_ANSWER : answer
 
-    try {
-      await this.#store.appendMessages(conversationId, [
-        { role: 'user', content: state.input, runId: state.id, createdAt: at },
-        { role: 'assistant', content: recorded, runId: state.id, createdAt: at },
-      ])
-      state.conversationRecorded = true
-    } catch (error) {
-      this.#logger?.warn({ err: error, runId: state.id, conversationId, failure: 'messageWrite' }, '会话消息写入失败：run 终态已写，历史少这一轮')
-    }
-
-    // 旧表（`conversation_messages`）继续写，`items` 同时写一份：收缩步才摘掉旧读口。
-    // 两条路各有自己的「只写一次」判据，一条失败不该把另一条也拖下水——它们的读者不同。
     if (state.itemsRecorded !== true) {
       state.itemsRecorded = true
       await this.#appendMessageItem(state, 'assistant', recorded)
@@ -620,17 +467,11 @@ export class RunHub {
   /**
    * 一句话说清「这一轮为什么没说完」——记录体的整句，自带句号。
    *
-   * 中止来由优先于错误码：`Cancelled` 一个词盖住了三种结局（人驳回、确认卡到期、用户取消），
-   * 而这句话是要被**下一轮注入**的——重放一句 `cancelled` 等于把「谁停的」抹平成「停了」。
+   * 错误码优先于状态词：码说的是一件具体的事，状态只说是哪一档结局。
    *
-   * 内部标记 `cancelled` 就是协议词 `user_cancelled`（`run.end` 由 `resolveTerminalOutcome`
-   * 做同一条映射）：历史句子用协议词，因为读它的是模型与下一轮的人。
-   *
-   * **措辞的唯一产出点**：四档句子与括注规则都在这里，别处只取用、不再拼接。
+   * **措辞的唯一产出点**：句子与括注规则都在这里，别处只取用、不再拼接。
    */
-  #incompleteSentence(status: TaskStatus, errorCode: ErrorCode | undefined, stopReason: RunState['stopReason']): string {
-    const reason = stopReason === 'cancelled' ? 'user_cancelled' : stopReason
-    if (reason !== undefined && reason !== 'timeout') return INCOMPLETE_REASONS[reason]
+  #incompleteSentence(status: TaskStatus, errorCode: ErrorCode | undefined): string {
     if (errorCode !== undefined) return `${INCOMPLETE_ERROR}（${errorCode}）。`
     return INCOMPLETE_STATUSES[status] ?? INCOMPLETE_FALLBACK
   }

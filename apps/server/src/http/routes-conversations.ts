@@ -185,30 +185,12 @@ export function registerConversationRoutes(app: FastifyInstance, options: HttpOp
 
     return reply.code(202).send({ runId })
   })
-
-  app.get('/conversations/:conversationId/messages', async (request, reply) => {
-    const identity = requireIdentity(options.identity, request.raw, reply)
-    if (!identity) return
-
-    const conversation = await requireOwnedConversation(options, identity.actor.id, request, reply)
-    if (!conversation) return
-
-    const query = request.query as { afterSeq?: string; limit?: string }
-    const afterSeq = query.afterSeq === undefined ? 0 : boundedInt(query.afterSeq, 0, MAX_SEQ)
-    if (afterSeq === undefined) return reply.code(400).send({ error: 'invalid_after_seq', message: 'afterSeq 必须是 0 以上的整数' })
-
-    const limit = query.limit === undefined ? DEFAULT_LIMIT : boundedInt(query.limit, 1, MAX_LIMIT)
-    if (limit === undefined) return reply.code(400).send({ error: 'invalid_limit', message: 'limit 必须是 1-200 的整数' })
-
-    const items = await options.hub.store.conversationMessages(conversation.id, afterSeq, limit)
-    return { items }
-  })
 }
 
 /**
  * 交换级可见性（`06` §2.4）里本卡管得着的一条：assistant 的 `message` 在 run 终态之后才可见。
  *
- * 防的是「半成品助手文本」：`#finish` 先把两条消息写下来再落终态，两次写之间有一个窗口，
+ * 防的是「半成品助手文本」：`#finish` 先写下 assistant 条目再落终态，两次写之间有一个窗口，
  * 这个窗口里 `/items` 不该把还在长的那句话当成结论。
  *
  * run 行查不到时**照常返回**：写 assistant 消息的前提就是那一轮已经跑完，查不到是库被外部

@@ -81,15 +81,22 @@ describe('the route section is a whitelist the model can read', () => {
   })
 })
 
-/** 把 `createAgent` 换成记录 systemPrompt 的桩：真实 agent 会把 prompt 交给模型，这里只看它收到了什么。 */
+/**
+ * 把 `createAgent` 换成记录输入项的桩。
+ *
+ * S11b 起 system 提示词不再走 `systemPrompt` 选项，而是作为 `initialItems` 里那条 `system` 条目；
+ * 页面清单仍是 `routes` 文本，由组装拼到 system 段末尾。这里按同一规则还原「模型看到的 system 段」。
+ */
 const captured = vi.hoisted(() => ({ prompts: [] as string[], contexts: [] as Array<{ routes?: readonly string[] }> }))
 
 vi.mock('@eosway/lodestar-runtime', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@eosway/lodestar-runtime')>()
   return {
     ...actual,
-    createAgent: (options: { systemPrompt: string; ctx: { routes?: readonly string[] } }) => {
-      captured.prompts.push(options.systemPrompt)
+    createAgent: (options: { initialItems?: readonly { type: string; payload: unknown }[]; routes?: string; ctx: { routes?: readonly string[] } }) => {
+      const system = options.initialItems?.find((item) => item.type === 'system')
+      const content = (system?.payload as { content?: string } | undefined)?.content ?? ''
+      captured.prompts.push(options.routes === undefined ? content : `${content}\n\n${options.routes}`)
       captured.contexts.push(options.ctx)
       return { subscribe: () => undefined, abort: () => undefined, prompt: async (): Promise<void> => undefined }
     },

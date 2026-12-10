@@ -118,7 +118,6 @@ async function createLoop(store: RunStore = new MemoryRunStore()): Promise<Loop>
 
   const hub = new RunHub({
     store,
-    confirmations: { ttlMs: 120_000, mint: () => 'stub-token', redactArgs: (args) => args },
     // 这组用例不需要审批：`alarm.query` 没声明 confirmation。
     requiresApproval: () => false,
   })
@@ -144,7 +143,6 @@ async function createLoop(store: RunStore = new MemoryRunStore()): Promise<Loop>
     streamFn: scriptedStream(contexts),
     systemPrompt: '你是航标',
     confirmationSecret: SECRET,
-    confirmations: hub,
     approvalRequester: (runId: string) => createApprovalRequester({ store, suspender: hub, runId, approvalTtlMs: 120_000 }),
     items: { load: (conversationId: string) => loadConversationItems(store, conversationId) },
     toolCallRecorder: (runId: string) => items.toolCall(runId),
