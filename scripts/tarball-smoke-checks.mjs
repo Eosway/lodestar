@@ -25,9 +25,19 @@ const contract = await import('@eosway/lodestar-client/contract')
 const vue = await import('@eosway/lodestar-vue')
 const runtime = await import('@eosway/lodestar-runtime')
 
-await check('spec: 20 个错误码，含确认相关的四个与 UPSTREAM_NOT_JSON', () => {
-  assert.equal(spec.ERROR_CODES.length, 20)
-  for (const code of ['CONFIRMATION_REQUIRED', 'CONFIRMATION_INVALID', 'CONFIRMATION_REJECTED', 'CONFIRMATION_CANCELLED', 'UPSTREAM_NOT_JSON']) {
+await check('spec: 24 个错误码，含确认令牌、条目/审批与溢出', () => {
+  assert.equal(spec.ERROR_CODES.length, 24)
+  for (const code of [
+    'CONFIRMATION_REQUIRED',
+    'CONFIRMATION_INVALID',
+    'CONFIRMATION_REJECTED',
+    'CONFIRMATION_CANCELLED',
+    'UPSTREAM_NOT_JSON',
+    'ITEM_NOT_FOUND',
+    'APPROVAL_NOT_FOUND',
+    'APPROVAL_ALREADY_DECIDED',
+    'CONTEXT_OVERFLOW',
+  ]) {
     assert.ok(spec.ERROR_CODES.includes(code), `缺少错误码 ${code}`)
   }
 })
