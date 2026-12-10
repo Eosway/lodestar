@@ -23,6 +23,7 @@ import { createHttpServer } from '../http/index.js'
 import { createDevIdentityResolver, createHeaderIdentityResolver, type IdentityResolver, type RequestIdentity } from '../identity.js'
 import type { ServerLogger } from '../logging.js'
 import { createModelService } from '../model.js'
+import { BASE_SYSTEM_PROMPT } from '../prompt.js'
 import { startReconcileLoop, type ReconcileLoop, type ReconcileScheduler } from '../reconcile-loop.js'
 import { RunHub, type ConfirmationWiring, type RunTask } from '../run/index.js'
 import { scopeLog } from '../scope-policy.js'
@@ -196,7 +197,8 @@ export async function compose(input: ComposeInput): Promise<Composed> {
     task: { status: 'Running', granularity: 'C2' },
     model: service.model,
     streamFn: service.streamFn,
-    systemPrompt: '你是航标，一个受治理的业务执行助手。需要业务数据时必须调用工具，不要编造数字。',
+    // 与新建会话写下的那条 `seq=0` system 同源（`prompt.ts` 的 `BASE_SYSTEM_PROMPT`）。
+    systemPrompt: BASE_SYSTEM_PROMPT,
     maxToolCalls: settings.maxToolCalls,
     // 同一把密钥既用来验也用来铸：铸牌在 Hub、验签在 runtime，口径由 `signConfirmation` 统一。
     confirmationSecret: secret,

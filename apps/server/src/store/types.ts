@@ -3,6 +3,7 @@ import {
   type ConfirmationRecordKind,
   type ErrorCode,
   type Item,
+  type ItemPayload,
   type ItemType,
   type SseEnvelope,
   type TaskStatus,
@@ -73,6 +74,22 @@ export interface ItemFilter {
   readonly afterSeq?: number
   readonly limit?: number
   readonly types?: readonly ItemType[]
+}
+
+/**
+ * 条目的草稿：`seq`、`id`、`created_at` 由存储层铸，其余由调用方给。
+ *
+ * `role` 只在 `message` 上有意义、`callId` 只在 `function_call*` 上有意义，其余类型留空——
+ * 这里不按 `type` 做判别联合：判别要靠 `type` 字面量，而草稿多半是运行期拼出来的。
+ */
+export interface ItemDraft {
+  readonly conversationId: string
+  /** 产生它的那一轮；`system` / `summary` 不是某一轮产生的，传 `null`。 */
+  readonly runId: string | null
+  readonly type: ItemType
+  readonly role?: 'user' | 'assistant'
+  readonly callId?: string
+  readonly payload: ItemPayload
 }
 
 export interface ConversationFilter {
@@ -416,4 +433,19 @@ export interface RunStore {
   itemById(conversationId: string, itemId: string): Promise<Item | undefined>
   /** 该会话里还在等审批的条目数：`POST /runs` 的 409 `conversation_busy` 与面板禁用同源。 */
   pendingApprovalCount(conversationId: string): Promise<number>
+  /**
+   * 写一条**草稿**条目：`seq` 与 `id` 由实现分配，调用方不知道也不该猜。
+   *
+   * 与 `appendItem` 的分工：后者接收完整记录、靠 `INSERT OR IGNORE` 做幂等补写（S5 的半完成
+   * 窗口）；这条是正常写入路径，冲突就是真错误，所以它抛错而不是回 `false`。
+   * 分配与插入在同一事务里（`BEGIN IMMEDIATE`），并发写不会撞 `(conversation_id, seq)`。
+   */
+  appendItemDraft(draft: ItemDraft): Promise<Item>
+  /**
+   * 建会话与写它的首条 `system` 条目，**同一事务**。
+   *
+   * 两件事必须同生同死：只有会话没有 `system` 会当场打破 `06` §2.5 不变式 1，而且之后
+   * 没有任何一条路径能分辨「这条会话是忘了写 system」还是「system 被删了」，也就补不回来。
+   */
+  createConversationWithSystem(record: ConversationRecord, draft: ItemDraft): Promise<Item>
 }

@@ -1,8 +1,9 @@
+import { randomUUID } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 
-import { TERMINAL_STATUSES, type Item, type TaskStatus } from '@eosway/lodestar-spec'
+import { TERMINAL_STATUSES, newItemId, type Item, type TaskStatus } from '@eosway/lodestar-spec'
 
 import { acquireDatabaseLock, type DbLock, type DbLockLogger } from '../../db-lock.js'
 import { RunAlreadyTerminalError } from '../errors.js'
@@ -15,6 +16,7 @@ import type {
   ConversationRecord,
   InvocationFilter,
   InvocationPage,
+  ItemDraft,
   ItemFilter,
   PruneOptions,
   PrunePlan,
@@ -31,6 +33,7 @@ import { invocationWhere, pagingClause, terminalSlots } from './queries.js'
 import { rebuildLegacyDatabase } from './rebuild.js'
 import {
   mapConversation,
+  serializePayload,
   mapEvent,
   mapInvocation,
   mapMessage,
@@ -561,6 +564,109 @@ export class SqliteRunStore implements RunStore {
 
   async pendingApprovalCount(conversationId: string): Promise<number> {
     return countPendingApprovals(this.#items(), conversationId)
+  }
+
+  /**
+   * 草稿写入：`BEGIN IMMEDIATE` 里取 `MAX(seq)+1` 再插。
+   *
+   * 先拿写锁再读末号（与 `appendMessages` 同一条理由）：deferred 事务下两个并发写会读到同一个
+   * 末号，后写的那个撞 `(conversation_id, seq)` 唯一索引——这一轮历史就少一句。
+   * `id` 用 `randomUUID()` 铸：`newItemId` 只校验后缀形状，而 UUID 的连字符在字符集里。
+   */
+  async appendItemDraft(draft: ItemDraft): Promise<Item> {
+    let created: Item | undefined
+    this.#write('appendItemDraft', () => {
+      created = this.#transaction(() => this.#insertItemDraft(draft))
+    })
+    if (created === undefined) throw new Error(`appendItemDraft: 写入未发生：${draft.conversationId}`)
+    return created
+  }
+
+  /** 会话与它的首条 `system` 同一事务：只有会话没有 system 等于当场破掉不变式 1。 */
+  async createConversationWithSystem(record: ConversationRecord, draft: ItemDraft): Promise<Item> {
+    if (draft.conversationId !== record.id) {
+      throw new Error(`createConversationWithSystem: 草稿指向的会话不符：${draft.conversationId} ≠ ${record.id}`)
+    }
+    if (draft.type !== 'system') throw new Error(`createConversationWithSystem: 首条条目必须是 system，收到 ${draft.type}`)
+
+    let created: Item | undefined
+    this.#write('createConversationWithSystem', () => {
+      created = this.#transaction(() => {
+        this.#db
+          .prepare('INSERT INTO conversations (id, actor_id, title, created_at, archived_at) VALUES (?, ?, ?, ?, ?)')
+          .run(record.id, record.actorId, record.title ?? null, record.createdAt, record.archivedAt ?? null)
+        return this.#insertItemDraft(draft)
+      })
+    })
+    if (created === undefined) throw new Error(`createConversationWithSystem: 写入未发生：${record.id}`)
+    return created
+  }
+
+  /** 事务包裹：提交失败与回滚失败都不顶掉原始错误（与 `appendMessages`/`prune` 同口径）。 */
+  #transaction<T>(body: () => T): T {
+    this.#db.exec('BEGIN IMMEDIATE')
+    try {
+      const result = body()
+      this.#db.exec('COMMIT')
+      return result
+    } catch (error) {
+      try {
+        this.#db.exec('ROLLBACK')
+      } catch {
+        // 回滚失败时事务已被 SQLite 自行结束，按原始错误上报。
+      }
+      throw error
+    }
+  }
+
+  /** 事务内的分配 + 插入；调用方必须已经开了事务。 */
+  #insertItemDraft(draft: ItemDraft): Item {
+    const last = this.#db.prepare('SELECT COALESCE(MAX(seq), -1) + 1 AS next FROM items WHERE conversation_id = ?').get(draft.conversationId) as unknown as {
+      next: number
+    }
+    const item: Item = {
+      id: newItemId(draft.type, randomUUID()),
+      conversation_id: draft.conversationId,
+      run_id: draft.runId,
+      // `seq` 从 0 开始（首条 system 就是 0），与 `conversation_messages` 从 1 开始不同：
+      // items 的 seq 是源序，源序的第一条就是第一条。
+      seq: Number(last.next),
+      type: draft.type,
+      role: draft.role ?? null,
+      call_id: draft.callId ?? null,
+      payload: draft.payload,
+      created_at: Date.now(),
+      completed_at: null,
+      approval_status: null,
+      approval_expires_at: null,
+      approval_decided_at: null,
+      approval_decided_by: null,
+    }
+    // 不走 `INSERT OR IGNORE`：这条路上冲突是真的错了（并发算错 seq，或 id 撞车），
+    // 静默丢弃只会让「历史少一句」变成不可观测的事实。
+    this.#db
+      .prepare(
+        `INSERT INTO items (id, conversation_id, run_id, seq, type, role, call_id, payload,
+           created_at, completed_at, approval_status, approval_expires_at, approval_decided_at, approval_decided_by)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        item.id,
+        item.conversation_id,
+        item.run_id,
+        item.seq,
+        item.type,
+        item.role,
+        item.call_id,
+        serializePayload(item.payload),
+        item.created_at,
+        item.completed_at,
+        item.approval_status,
+        item.approval_expires_at,
+        item.approval_decided_at,
+        item.approval_decided_by
+      )
+    return item
   }
 
   /** 四条 `items` 语句需要的依赖：库句柄 + 写路径归一（与 `#confirmations()` 同形）。 */

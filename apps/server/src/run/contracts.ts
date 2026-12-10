@@ -73,6 +73,13 @@ export interface RunState {
    * 「真答复」与「执行出错（INTERNAL）」两份互相矛盾的记录，下一轮被读成两轮）。
    */
   conversationRecorded?: boolean
+  /**
+   * 这一轮的 assistant 条目是否已经写进 `items`。与 `conversationRecorded` 分开记：
+   * 两条写目标各有自己的失败方式，共用一个标志会让「旧表写失败、条目已写成功」的重试
+   * 在条目流里多出一句互相矛盾的话。**置位与否不看成败**——条目是派生副本，
+   * 这一轮只写一次，写失败就是少一句，不在兜底路径里补。
+   */
+  itemsRecorded?: boolean
   /** 收口只执行一次。 */
   finalizing?: Promise<void>
   /** 本次收口要写的目标终态，供写入失败时定位与兜底。 */

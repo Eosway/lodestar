@@ -1,5 +1,17 @@
 import type { RouteHint } from '@eosway/lodestar-spec'
 
+/**
+ * 会话级的基础 system prompt。
+ *
+ * 它同时是两处的来源：每轮 runner 的 `systemPrompt`（再按需追加页面段）与新建会话写下的
+ * 那条 `seq=0` 的 `system` 条目（`06` §2.2）。两处各写一份的话，面板上看到的「这个会话的
+ * system」与模型每轮真正收到的就会慢慢分家，而分家之后没有任何测试会发现。
+ *
+ * 会话条目里只放这一段**不含页面段**：`routes` 是每轮提交的运行期选项，存进会话就等于让
+ * 会话绑死某个前端版本（与 `POST /conversations` 不接收 routes 是同一条理由）。
+ */
+export const BASE_SYSTEM_PROMPT = '你是航标，一个受治理的业务执行助手。需要业务数据时必须调用工具，不要编造数字。'
+
 /** 标题进 prompt 前的上限：与 `POST /runs` 的校验同值，防止绕过 HTTP 直接调 runner 时撑爆上下文。 */
 const MAX_TITLE = 40
 

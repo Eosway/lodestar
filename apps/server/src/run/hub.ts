@@ -194,9 +194,29 @@ export class RunHub {
 
     this.#runs.set(runId, state)
 
+    // 用户那一问进 `items`：与助手那句分开写，是因为它在这个时刻就已经确定了，
+    // 而助手那句要等这一轮收口（`#recordConversation`）。两处都用同一个私有方法铸草稿，
+    // 免得「两条 message 的字段该填什么」在两个地方各写一遍然后慢慢分家。
+    await this.#appendMessageItem(options.conversationId, runId, 'user', input)
+
     state.finished = this.#run(state, input, task)
     void state.finished.catch(() => {})
     return true
+  }
+
+  /**
+   * 写一条 message 条目（`06` §2.2 的 `{content}` 形状）。
+   *
+   * 写失败只留痕：`items` 是这一轮的可读副本，不是终态的证据——让它把一次已经跑完的
+   * run 判成失败，等于用派生数据回写权威（与 `#recordConversation` 同一条约定）。
+   */
+  async #appendMessageItem(conversationId: string | undefined, runId: string, role: 'user' | 'assistant', content: string): Promise<void> {
+    if (conversationId === undefined) return
+    try {
+      await this.#store.appendItemDraft({ conversationId, runId, type: 'message', role, payload: { content } })
+    } catch (error) {
+      this.#logger?.warn({ err: error, runId, conversationId, role, failure: 'itemWrite' }, '会话条目写入失败：这一轮在条目流里少一句')
+    }
   }
 
   async subscribe(runId: string, viewerId: string, afterSeq = 0): Promise<RunSubscription | undefined> {
@@ -477,6 +497,13 @@ export class RunHub {
       state.conversationRecorded = true
     } catch (error) {
       this.#logger?.warn({ err: error, runId: state.id, conversationId, failure: 'messageWrite' }, '会话消息写入失败：run 终态已写，历史少这一轮')
+    }
+
+    // 旧表（`conversation_messages`）继续写，`items` 同时写一份：收缩步才摘掉旧读口。
+    // 两条路各有自己的「只写一次」判据，一条失败不该把另一条也拖下水——它们的读者不同。
+    if (state.itemsRecorded !== true) {
+      state.itemsRecorded = true
+      await this.#appendMessageItem(conversationId, state.id, 'assistant', recorded)
     }
   }
 

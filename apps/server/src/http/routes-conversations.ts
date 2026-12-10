@@ -1,8 +1,10 @@
 import { randomUUID } from 'node:crypto'
 
+import { TERMINAL_STATUSES, type Item } from '@eosway/lodestar-spec'
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 
-import type { ConversationRecord } from '../store/index.js'
+import { BASE_SYSTEM_PROMPT } from '../prompt.js'
+import type { ConversationRecord, RunStore } from '../store/index.js'
 import { requireIdentity } from './guard.js'
 import type { HttpOptions } from './contracts.js'
 import { MAX_CONVERSATION_TITLE, boundedInt, readConversationTitle } from './parse.js'
@@ -43,7 +45,14 @@ export function registerConversationRoutes(app: FastifyInstance, options: HttpOp
       title: title ?? defaultTitle(now),
       createdAt: now.toISOString(),
     }
-    await options.hub.store.createConversation(conversation)
+    // 会话与它的首条 `system`（`seq=0`）同一事务：只有会话没有 system，这个会话就永远缺
+    // 第一条源序，`/items` 的第一个字节也就不是它该有的那个（`06` §2.5 不变式 1）。
+    await options.hub.store.createConversationWithSystem(conversation, {
+      conversationId: conversation.id,
+      runId: null,
+      type: 'system',
+      payload: { content: BASE_SYSTEM_PROMPT },
+    })
 
     return reply.code(201).send({ conversationId: conversation.id, title: conversation.title, createdAt: conversation.createdAt })
   })
@@ -75,7 +84,35 @@ export function registerConversationRoutes(app: FastifyInstance, options: HttpOp
     const conversation = await requireOwnedConversation(options, identity.actor.id, request, reply)
     if (!conversation) return
 
-    return { conversation }
+    // 0 也要在：字段缺失与「真的没有待审批」在客户端是两种完全不同的状态（前者是版本不匹配）。
+    return { conversation: { ...conversation, pendingApprovalCount: Math.max(0, Math.trunc(await options.hub.store.pendingApprovalCount(conversation.id))) } }
+  })
+
+  /**
+   * 条目流：`seq` 升序，游标分页，`nextAfter` 是**本次最后一条**（不是最后一条可见的）。
+   *
+   * `nextAfter` 取原始页尾而不是过滤后页尾：这一页里若有一条 assistant 消息还不可见，
+   * 把游标停在它前面会让客户端永远卡在同一页（它下次还会被过滤掉）。
+   */
+  app.get('/conversations/:conversationId/items', async (request, reply) => {
+    const identity = requireIdentity(options.identity, request.raw, reply)
+    if (!identity) return
+
+    const conversation = await requireOwnedConversation(options, identity.actor.id, request, reply)
+    if (!conversation) return
+
+    const query = request.query as { afterSeq?: string; limit?: string }
+    // 缺省从「第一条之前」开始：`items.seq` 从 0 起，缺省 0 会把首条 system 永久跳过。
+    const afterSeq = query.afterSeq === undefined ? -1 : boundedInt(query.afterSeq, 0, MAX_SEQ)
+    if (afterSeq === undefined) return reply.code(400).send({ error: 'invalid_after_seq', message: 'afterSeq 必须是 0 以上的整数' })
+
+    const limit = query.limit === undefined ? DEFAULT_LIMIT : boundedInt(query.limit, 1, MAX_LIMIT)
+    if (limit === undefined) return reply.code(400).send({ error: 'invalid_limit', message: 'limit 必须是 1-200 的整数' })
+
+    const page = await options.hub.store.items(conversation.id, { afterSeq, limit })
+    const visible = await visibleItems(options.hub.store, page)
+    const last = page[page.length - 1]
+    return { items: visible, nextAfter: last === undefined ? null : last.seq }
   })
 
   app.get('/conversations/:conversationId/messages', async (request, reply) => {
@@ -95,6 +132,37 @@ export function registerConversationRoutes(app: FastifyInstance, options: HttpOp
     const items = await options.hub.store.conversationMessages(conversation.id, afterSeq, limit)
     return { items }
   })
+}
+
+/**
+ * 交换级可见性（`06` §2.4）里本卡管得着的一条：assistant 的 `message` 在 run 终态之后才可见。
+ *
+ * 防的是「半成品助手文本」：`#finish` 先把两条消息写下来再落终态，两次写之间有一个窗口，
+ * 这个窗口里 `/items` 不该把还在长的那句话当成结论。
+ *
+ * run 行查不到时**照常返回**：写 assistant 消息的前提就是那一轮已经跑完，查不到是库被外部
+ * 动过——这种情况下藏掉用户自己的历史，比展示一条本该可见的消息更糟。
+ */
+async function visibleItems(store: RunStore, items: readonly Item[]): Promise<readonly Item[]> {
+  // 同一请求内按 runId 缓存：一页里常常连着几条同一轮的消息，没必要每条都查一次库。
+  const terminal = new Map<string, boolean>()
+  const visible: Item[] = []
+
+  for (const item of items) {
+    const assistantMessage = item.type === 'message' && item.role === 'assistant'
+    if (assistantMessage && item.run_id !== null) {
+      let done = terminal.get(item.run_id)
+      if (done === undefined) {
+        const run = await store.get(item.run_id)
+        done = run === undefined || (TERMINAL_STATUSES as readonly string[]).includes(run.status)
+        terminal.set(item.run_id, done)
+      }
+      if (!done) continue
+    }
+    visible.push(item)
+  }
+
+  return visible
 }
 
 /**

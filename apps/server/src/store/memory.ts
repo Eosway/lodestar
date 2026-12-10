@@ -1,4 +1,6 @@
-import { isTerminal } from '@eosway/lodestar-spec'
+import { randomUUID } from 'node:crypto'
+
+import { isTerminal, newItemId } from '@eosway/lodestar-spec'
 import type { Item } from '@eosway/lodestar-spec'
 
 import { RunAlreadyTerminalError } from './errors.js'
@@ -11,6 +13,7 @@ import type {
   ConversationRecord,
   InvocationFilter,
   InvocationPage,
+  ItemDraft,
   ItemFilter,
   PruneOptions,
   PrunePlan,
@@ -285,6 +288,57 @@ export class MemoryRunStore implements RunStore {
 
   async pendingApprovalCount(conversationId: string): Promise<number> {
     return (this.#items.get(conversationId) ?? []).filter((item) => item.approval_status === 'pending').length
+  }
+
+  /**
+   * 草稿写入：分配 `seq` 后插入。
+   *
+   * 「读末号 + 写入」之间**没有 await**，JS 单线程因此不会有两个调用交错读到同一个末号——
+   * 这正是 sqlite 那边 `BEGIN IMMEDIATE` 要保的东西，这里靠同步完成同一件事。
+   * 存 JSON 往返过的一份，与 `appendItem` 一致（两个实现不能在 `undefined` 属性上各说各话）。
+   */
+  async appendItemDraft(draft: ItemDraft): Promise<Item> {
+    const item = this.#nextItem(draft)
+    const stored = this.#items.get(draft.conversationId) ?? []
+    stored.push(copyItem(item))
+    this.#items.set(draft.conversationId, stored)
+    return item
+  }
+
+  /** 会话与它的首条 system 同一「事务」：这里没有 await，两步之间没有别人能插进来。 */
+  async createConversationWithSystem(record: ConversationRecord, draft: ItemDraft): Promise<Item> {
+    if (draft.conversationId !== record.id) {
+      throw new Error(`createConversationWithSystem: 草稿指向的会话不符：${draft.conversationId} ≠ ${record.id}`)
+    }
+    if (draft.type !== 'system') throw new Error(`createConversationWithSystem: 首条条目必须是 system，收到 ${draft.type}`)
+    if (this.#conversations.has(record.id)) throw new Error(`会话已存在：${record.id}`)
+
+    const item = this.#nextItem(draft)
+    this.#conversations.set(record.id, { ...record })
+    this.#items.set(record.id, [copyItem(item)])
+    return item
+  }
+
+  /** 铸 `seq`（会话内从 0 起）与 `id`；只造对象，不落库。 */
+  #nextItem(draft: ItemDraft): Item {
+    const stored = this.#items.get(draft.conversationId) ?? []
+    const seq = stored.length === 0 ? 0 : Math.max(...stored.map((item) => item.seq)) + 1
+    return {
+      id: newItemId(draft.type, randomUUID()),
+      conversation_id: draft.conversationId,
+      run_id: draft.runId,
+      seq,
+      type: draft.type,
+      role: draft.role ?? null,
+      call_id: draft.callId ?? null,
+      payload: draft.payload,
+      created_at: Date.now(),
+      completed_at: null,
+      approval_status: null,
+      approval_expires_at: null,
+      approval_decided_at: null,
+      approval_decided_by: null,
+    }
   }
 
   async findActiveRunByConversation(conversationId: string): Promise<RunRecord | undefined> {
