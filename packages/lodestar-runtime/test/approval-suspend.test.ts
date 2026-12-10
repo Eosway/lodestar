@@ -8,7 +8,6 @@ import {
   confirmationArgsDigest,
   toAgentTool,
   type ApprovalDraft,
-  type ConfirmationReply,
   type RuntimeContext,
   type ToolCallRecorder,
   type ToolResultRecorder,
@@ -73,7 +72,7 @@ interface Harness {
   readonly calls: { toolCallId: string; toolName: string; argumentsJson: string }[]
 }
 
-function harness(options: { manifest?: ToolManifest; binding?: Binding; approval?: boolean; gate?: ConfirmationReply; recorder?: boolean } = {}): Harness {
+function harness(options: { manifest?: ToolManifest; binding?: Binding; approval?: boolean; recorder?: boolean } = {}): Harness {
   const manifest = options.manifest ?? guardedManifest
   const binding = options.binding ?? guardedBinding
   const drafts: ApprovalDraft[] = []
@@ -120,7 +119,6 @@ function harness(options: { manifest?: ToolManifest; binding?: Binding; approval
           },
         }
       : {}),
-    ...(options.gate === undefined ? {} : { confirmation: { request: async () => options.gate as ConfirmationReply } }),
   }
 
   return { ctx, drafts, callLog, transportHits, resultTexts, calls }
@@ -153,26 +151,18 @@ describe('approval suspension seam', () => {
     expect(textOf(result)).toBe('本轮在等待审批，已结束')
   })
 
-  it('keeps the old blocking gate when no requester is wired', async () => {
-    const h = harness({ gate: { kind: 'rejected' } })
-    const result = await toAgentTool(h.ctx.registry.values()[0], h.ctx).execute('call-2', ARGS)
-
-    // 旧路径仍在：记录 call → 进确认闸 → 人拒绝 → 失败结果。
-    expect(h.callLog).toEqual(['call', 'result'])
-    expect(h.transportHits).toEqual([])
-    expect(result.isError).toBe(true)
-    expect(textOf(result)).toContain('CONFIRMATION_REJECTED')
-    // 拒绝的 reason 落在错误文本里；给 pi 的 details 仍是适配器那一层的两个字段。
-    expect(Object.keys(result.details as object).sort()).toEqual(['elapsedMs', 'waitMs'])
-  })
-
-  it('answers CONFIRMATION_REQUIRED when neither a requester nor a gate exists', async () => {
+  it('answers CONFIRMATION_REQUIRED when no requester is wired: there is no waiting path left', async () => {
     const h = harness()
     const result = await toAgentTool(h.ctx.registry.values()[0], h.ctx).execute('call-3', ARGS)
 
+    // 没有接缝就没有「等人」：记录 call → 验令牌 → 无令牌立刻失败。
+    expect(h.callLog).toEqual(['call', 'result'])
+    expect(h.transportHits).toEqual([])
     expect(result.isError).toBe(true)
     expect(textOf(result)).toContain('CONFIRMATION_REQUIRED')
-    expect(h.transportHits).toEqual([])
+    // 给 pi 的 details 仍是适配器那一层的两个字段；等人没了，等待时长恒 0。
+    expect(Object.keys(result.details as object).sort()).toEqual(['elapsedMs', 'waitMs'])
+    expect((result.details as { waitMs: number }).waitMs).toBe(0)
   })
 
   it('runs, records and returns as before for a tool that needs no confirmation', async () => {

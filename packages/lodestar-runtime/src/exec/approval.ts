@@ -1,6 +1,14 @@
 import type { RegisteredTool } from '../registry.js'
 
-import { DEFAULT_CONFIRMATION_WAIT_MS, type ApprovalRequester, type ToolCall } from './contracts.js'
+import type { ApprovalRequester, ToolCall } from './contracts.js'
+
+/**
+ * 资产没写 `confirmation.ttlSeconds` 时的确认时限（毫秒）。
+ *
+ * 唯一来源：`ApprovalDraft.expiresAt` 是它唯一的消费者。以前这个字面量住在 `contracts.ts`，
+ * 因为 runtime 还要按它「等人」——等人这条路没了，它就只是挂起时的时限，跟着消费者搬到这里。
+ */
+const DEFAULT_APPROVAL_TTL_MS = 120_000
 
 /**
  * 到确认处就该结束本轮吗。
@@ -22,12 +30,12 @@ export function approvalRequesterFor(
 }
 
 /**
- * 挂起的截止时刻（epoch ms）：只看资产声明的 `ttlSeconds`，缺省用 `DEFAULT_CONFIRMATION_WAIT_MS`。
+ * 挂起的截止时刻（epoch ms）：只看资产声明的 `ttlSeconds`，缺省用 `DEFAULT_APPROVAL_TTL_MS`。
  *
  * 不读环境变量：TTL 的配置键随 sweeper 一起进 `env/`，那是另一张卡。`now` 由 ctx 注入，
  * 测试与线上用同一个算式。
  */
 export function approvalExpiresAt(tool: RegisteredTool, now: number): number {
   const ttlSeconds = tool.manifest.confirmation?.ttlSeconds
-  return now + (ttlSeconds === undefined ? DEFAULT_CONFIRMATION_WAIT_MS : ttlSeconds * 1000)
+  return now + (ttlSeconds === undefined ? DEFAULT_APPROVAL_TTL_MS : ttlSeconds * 1000)
 }

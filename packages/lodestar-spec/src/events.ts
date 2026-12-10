@@ -174,16 +174,6 @@ export const RUN_END_STATUSES = ['completed', 'failed', 'cancelled', 'expired'] 
 
 export type RunEndStatus = (typeof RUN_END_STATUSES)[number]
 
-/**
- * 终态理由词表：回答「**谁**结束了这一轮」，**不描述工具结果**——工具失败由 `error` 事件与
- * `tool.end.code` 承载，不要在这里另造一个「工具失败」的取值。
- *
- * 封闭集合：内部 abort 串（`timeout` 等）不是理由，run 墙钟到期仍落 `failed` + `TIMEOUT`。
- */
-export const RUN_END_REASONS = ['user_rejected', 'user_cancelled', 'confirmation_expired'] as const
-
-export type RunEndReason = (typeof RUN_END_REASONS)[number]
-
 export interface RunStartPayload {
   /**
    * 有会话时是那个会话的 id；一轮一跑（没有会话）时**这个键不出现**，不写 `null`、也不拿 `runId` 顶。
@@ -204,13 +194,11 @@ export interface RunStartPayload {
 }
 
 export interface RunEndPayload {
-  status: RunEndStatus
   /**
-   * 只有 `cancelled` 会带它；`completed` / `failed` / `expired` 不带。
-   *
-   * 拒绝 / 停止 / 确认卡到期三个动作终态同为 `cancelled`，只有这个字段能把它们分开。
+   * 终态。拒绝、停止、确认卡到期在会话形态里由 `status='cancelled'` 一条表达——
+   * 不再有 `reason` 词表：谁结束的这件事在条目流里（用户消息、审批裁决），不重复记一遍。
    */
-  reason?: RunEndReason
+  status: RunEndStatus
   answer?: string
 }
 

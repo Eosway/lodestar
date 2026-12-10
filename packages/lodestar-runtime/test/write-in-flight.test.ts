@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 
 import type { Binding, ToolManifest } from '@eosway/lodestar-capset'
 
-import { MemoryAuditSink, ToolRegistry, runTool, type ConfirmationReply, type RuntimeContext, type Transport } from '../src/index.js'
+import { MemoryAuditSink, ToolRegistry, runTool, type RuntimeContext, type Transport } from '../src/index.js'
 
 import { admitWrite } from '../src/exec/write-slot.js'
 
@@ -36,17 +36,15 @@ const gatedWriteManifest = {
   reversibility: 'compensatable',
   permissions: ['alarm:read', 'alarm:close'],
   idempotency: { required: true },
-  confirmation: { required: true },
   audit: { logInput: true, logOutput: true },
 } as unknown as ToolManifest
 
-/** 免确认的写工具：写锁不能只靠「会停在闸门」这个副作用兜着。 */
+/** 另一个写工具：写锁只认「在飞」，与工具是否要人批无关。 */
 const plainWriteManifest = {
   ...gatedWriteManifest,
   name: 'alarm.dispatch',
   title: '报警派单',
   permissions: ['alarm:read', 'alarm:dispatch'],
-  confirmation: undefined,
 } as unknown as ToolManifest
 
 const readBinding: Binding = {
@@ -63,7 +61,6 @@ const plainBinding: Binding = {
 }
 
 function buildContext(options: {
-  confirmation?: RuntimeContext['confirmation']
   transport?: Transport
   audit?: RuntimeContext['audit']
   maxToolCalls?: number
@@ -88,39 +85,46 @@ function buildContext(options: {
     confirmationSecret: 'write-slot-test-secret',
     steps: options.steps ?? { next: () => (counter += 1) },
     ...(options.maxToolCalls === undefined ? {} : { maxToolCalls: options.maxToolCalls }),
-    ...(options.confirmation === undefined ? {} : { confirmation: options.confirmation }),
   }
 }
 
-/** 一个可以手动了结的闸门：拿到它就能确定「第一笔写还在等」。 */
-function manualGate() {
-  let release: (reply: ConfirmationReply) => void = () => {}
+/**
+ * 一个可以手动了结的传输层：拿到它就能确定「第一笔写的出站还没回来」。
+ *
+ * 夹住出站而不是夹住确认，是因为 runtime 里已经没有「停在闸门等人」这条路了——
+ * 在飞的写只可能停在上游。
+ */
+function manualTransport() {
+  let release: (data: unknown) => void = () => {}
   let entered: () => void = () => {}
   const started = new Promise<void>((resolve) => {
     entered = resolve
   })
+  let calls = 0
 
-  const gate: NonNullable<RuntimeContext['confirmation']> = {
+  const transport: Transport = {
     request() {
+      // 只夹第一笔：后面的请求必须立刻回落，否则「释放之后下一笔能走」这条用例会挂在墙上。
+      if ((calls += 1) > 1) return Promise.resolve({ status: 200, data: { code: 0 } })
       entered()
-      return new Promise<ConfirmationReply>((resolve) => {
-        release = resolve
+      return new Promise((resolve) => {
+        release = (data) => resolve({ status: 200, data })
       })
     },
   }
 
   return {
-    gate,
-    /** 等到第一笔写真的停进闸门。 */
+    transport,
+    /** 等到第一笔写真的发出去了。 */
     waitUntilWaiting: () => started,
-    finish: (reply: ConfirmationReply) => release(reply),
+    finish: () => release({ code: 0 }),
   }
 }
 
 describe('writes are serialized per run', () => {
   it('rejects a second write while the first one is still unsettled', async () => {
-    const manual = manualGate()
-    const ctx = buildContext({ confirmation: manual.gate })
+    const manual = manualTransport()
+    const ctx = buildContext({ transport: manual.transport })
 
     const first = runTool(ctx, { tool: 'alarm.close', args: {}, idempotencyKey: 'run:task-1:1' })
     await manual.waitUntilWaiting()
@@ -138,20 +142,20 @@ describe('writes are serialized per run', () => {
       },
     })
 
-    manual.finish({ kind: 'cancelled' })
-    await expect(first).resolves.toMatchObject({ ok: false, reason: 'CONFIRMATION_CANCELLED_BY_ACTOR' })
+    manual.finish()
+    await expect(first).resolves.toMatchObject({ ok: true })
   })
 
-  it('frees the slot when the waiting write is cancelled', async () => {
-    const manual = manualGate()
-    const ctx = buildContext({ confirmation: manual.gate })
+  it('frees the slot once the in-flight write settles', async () => {
+    const manual = manualTransport()
+    const ctx = buildContext({ transport: manual.transport })
 
     const first = runTool(ctx, { tool: 'alarm.close', args: {}, idempotencyKey: 'run:task-1:1' })
     await manual.waitUntilWaiting()
-    manual.finish({ kind: 'cancelled' })
-    await expect(first).resolves.toMatchObject({ ok: false, reason: 'CONFIRMATION_CANCELLED_BY_ACTOR' })
+    manual.finish()
+    await expect(first).resolves.toMatchObject({ ok: true })
 
-    // 槽位在 finally 里注销：被取消的那笔不该继续挡着下一笔写。
+    // 槽位在 finally 里注销：落了地的那笔不该继续挡着下一笔写。
     const next = await runTool(ctx, { tool: 'alarm.dispatch', args: {}, idempotencyKey: 'run:task-1:2' })
     expect(next).toMatchObject({ ok: true })
   })
@@ -207,8 +211,8 @@ describe('writes are serialized per run', () => {
   })
 
   it('keeps runs independent: another run has its own slot', async () => {
-    const manual = manualGate()
-    const busy = buildContext({ confirmation: manual.gate })
+    const manual = manualTransport()
+    const busy = buildContext({ transport: manual.transport })
     const other = buildContext({})
 
     const first = runTool(busy, { tool: 'alarm.close', args: {}, idempotencyKey: 'run:task-1:1' })
@@ -217,8 +221,8 @@ describe('writes are serialized per run', () => {
     const parallel = await runTool(other, { tool: 'alarm.dispatch', args: {}, idempotencyKey: 'run:task-2:1' })
     expect(parallel).toMatchObject({ ok: true })
 
-    manual.finish({ kind: 'cancelled' })
-    await expect(first).resolves.toMatchObject({ ok: false })
+    manual.finish()
+    await expect(first).resolves.toMatchObject({ ok: true })
   })
 
   /**

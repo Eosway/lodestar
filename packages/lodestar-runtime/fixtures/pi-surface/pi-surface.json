@@ -113,7 +113,7 @@
     }
   },
   "boundary": {
-    "allowedFiles": ["src/loop/assemble.ts", "src/loop/create-agent.ts", "src/loop/history.ts", "src/loop/tool-adapter.ts", "src/stream/translate.ts"],
+    "allowedFiles": ["src/loop/assemble.ts", "src/loop/create-agent.ts", "src/loop/tool-adapter.ts", "src/stream/translate.ts"],
     "note": "pi 只允许出现在 allowedFiles（生产）与 allowedTestFiles（测试替身）；其他包一律不得 import @earendil-works/*。",
     "allowedTestFiles": ["test/loop.test.ts", "test/translate.test.ts"]
   },
@@ -133,9 +133,9 @@
       "symbol": "AgentInitialState",
       "kind": "type",
       "status": "used",
-      "purpose": "agent 初始状态；`messages` 是历史注入的唯一入口",
+      "purpose": "agent 初始状态；`messages` 是条目投影的唯一入口",
       "usedAt": ["src/loop/create-agent.ts"],
-      "impact": "以 initialState.messages 注入历史轮次，只改转录开头；工具集合与治理链不变，runTool 仍是唯一策略点",
+      "impact": "以 initialState.messages 注入条目投影，只改转录开头；工具集合与治理链不变，runTool 仍是唯一策略点",
       "replaceable": "中"
     },
     {
@@ -143,9 +143,9 @@
       "symbol": "AgentMessage",
       "kind": "type",
       "status": "used",
-      "purpose": "转录消息类型；历史压成 user/assistant 文本消息，条目投影成 user/assistant/toolResult",
-      "usedAt": ["src/loop/history.ts", "src/loop/assemble.ts"],
-      "impact": "消息形状变更会影响历史注入与条目组装；该类型只承载事实与投影，不含工具载荷",
+      "purpose": "转录消息类型；条目投影成 system/user/assistant/toolResult",
+      "usedAt": ["src/loop/assemble.ts"],
+      "impact": "消息形状变更会影响条目组装；该类型只承载事实与投影，不含工具载荷",
       "replaceable": "中"
     },
     {

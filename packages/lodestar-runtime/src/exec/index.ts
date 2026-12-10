@@ -1,9 +1,6 @@
 export type {
   ApprovalDraft,
   ApprovalRequester,
-  ConfirmationReply,
-  ConfirmationGate,
-  ConfirmationRequest,
   RuntimeContext,
   RuntimeTask,
   StepCounter,
@@ -13,7 +10,6 @@ export type {
   ToolRunResult,
 } from './contracts.js'
 export { runTool } from './run.js'
-export { DEFAULT_CONFIRMATION_WAIT_MS } from './contracts.js'
 /**
  * 图表投影：资产声明了 `ui.chart` 时，`runTool` 用它在 `tool.end` 里带一份有界数据。
  *

@@ -5,17 +5,17 @@ import type { Item } from '@eosway/lodestar-spec'
 import type { RuntimeContext } from '../exec/index.js'
 
 import { toModelItems } from './assemble.js'
-import { toAgentMessages, type AgentHistory } from './history.js'
 import { toAgentTool } from './tool-adapter.js'
 
 export interface CreateAgentOptions {
   readonly streamFn: StreamFn
   readonly model: Model<Api>
-  readonly systemPrompt: string
   readonly ctx: RuntimeContext
-  /** 同会话的历史与字节预算；不给就是「没有历史」，装配与不传之前逐字节相同。 */
-  readonly history?: AgentHistory
-  /** 会话条目：给出时上下文完全由它们投影，这是新装配面。 */
+  /**
+   * 会话条目：上下文**只**由它们投影，system 提示词也是其中一条 system 条目。
+   *
+   * 不给就是「没有上下文」：`initialState` 里连 `messages` 键都不写（不是空数组）。
+   */
   readonly initialItems?: readonly Item[]
   /** 工具路由表；只在给了 `initialItems` 时生效，不进库。 */
   readonly routes?: string
@@ -30,7 +30,6 @@ export function createAgent(options: CreateAgentOptions): Agent {
   const tools = options.ctx.registry.values().map((tool) => toAgentTool(tool, options.ctx))
 
   const initialState: AgentInitialState = {
-    systemPrompt: options.systemPrompt,
     model: options.model,
     tools,
     // 思考档位只在显式给出时才写这一个键：pi 读的是 `initialState?.thinkingLevel ?? "off"`，
@@ -38,20 +37,14 @@ export function createAgent(options: CreateAgentOptions): Agent {
     ...(options.thinkingLevel === undefined ? {} : { thinkingLevel: options.thinkingLevel }),
   }
 
-  // 上下文只有一个来源：给了会话条目就按条目投影，否则退回旧的历史注入。
-  // 两者同时给时以 `initialItems` 为准（条目是落库事实，历史是它的上一代投影）；这个优先级
-  // 是过渡期的约定，收敛步会删掉 `history` 这条路。
-  const messages = options.initialItems === undefined ? legacyMessages(options.history) : assembleMessages(options.initialItems, options.routes)
+  // 上下文只有一个来源：会话条目。没有条目就没有上下文——`systemPrompt` 这条路已经删掉，
+  // 提示词现在是条目流里的第一条 system 条目，不再是装配参数。
+  const messages = options.initialItems === undefined ? undefined : assembleMessages(options.initialItems, options.routes)
 
   return new Agent({
     initialState: messages === undefined ? initialState : { ...initialState, messages },
     streamFn: options.streamFn,
   })
-}
-
-/** 旧历史注入：没有历史时一个字节都不写。 */
-function legacyMessages(history: AgentHistory | undefined): AgentMessage[] | undefined {
-  return history === undefined ? undefined : toAgentMessages(history.turns, history.maxBytes)
 }
 
 /**

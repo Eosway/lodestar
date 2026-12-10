@@ -2,18 +2,16 @@
 
 有状态执行引擎：任务生命周期、工具总线、模型调用、持久化衔接、审批节点驱动与失败恢复。
 
-## 确认闸门（`ConfirmationGate`）
+## 确认：挂起接缝（`ApprovalRequester`）
 
-需要确认的工具（`confirmation.required: true`）在没有随调令牌时，runtime 会把这次调用的要素交给 `ConfirmationGate.request()`，等一个 `ConfirmationReply`。
+runtime **不再等人**。需要确认的工具（`confirmation.required: true`）在没有随调令牌时分两条路：
 
-**实现方的义务：必须在 `expiresAt` 之前 resolve，或响应 `input.signal`。** 两条至少做到一条，这不是建议——`expiresAt` 与 `signal` 一起构成「这次等待有边界」的契约：
+- 宿主给了 `RuntimeContext.approvalRequester`：把这次调用的要素交给 `ApprovalRequester.request()`（`ApprovalDraft`：调用 id、工具、风险等级、入参 JSON、入参摘要、`expiresAt`），然后**结束本轮**。这次调用不记 `function_call_output`、不出 `tool.end`——它压根没执行。宿主在 `request` 里落一条 `approval_status='pending'` 的 `function_call` 条目并 abort 本轮，人在下一轮批准后另起一轮、带着令牌重放同一次调用。
+- 没给接缝：立刻失败 `CONFIRMATION_REQUIRED`，不许多问一句。
 
-- `input.expiresAt`：ISO 时刻，由 manifest 的 `confirmation.ttlSeconds` 推来；资产不写时取运行期默认 120 秒（`DEFAULT_CONFIRMATION_WAIT_MS`；服务端用的是同一个常量）。它是给界面倒计时的提示，也是 runtime 兜底的锚。
-- `input.signal`：与本次调用同源的 `AbortSignal`。调用被取消时必须尽快答复（通常直接返回 `{ kind: 'cancelled' }`），不要继续挂着一个不会有人回答的等待。
+有令牌时只做验签：缺密钥按 `CONFIRMATION_INVALID` / `CONFIRMATION_SECRET_MISSING` 收口（空串与纯空白算未配置），验签不过按 `CONFIRMATION_INVALID` / `CONFIRMATION_TOKEN_<REASON>`，过期按 `CONFIRMATION_EXPIRED` / `CONFIRMATION_TOKEN_EXPIRED`（`details` 带 `exp`）。`waitMs` 这个字段还在契约里，但它现在是恒 0 的——等待那一段已经不在这层了。
 
-runtime 侧还有一层兜底：`signal` 中止按 `cancelled` 收口、到 `expiresAt` 按 `expired` 收口，所以一个不理 signal、也不按时答复的实现**不会**让 run 永久挂住。但兜底是防线不是许可——靠它收口意味着界面上那张确认卡永远没人来关。
-
-gate 抛错时，这次调用按 `INTERNAL` / `CONFIRMATION_GATE_FAILED` 失败，工具结果里只带固定短码 `GATE_FAILED`：内部串（例如数据库锁信息）会流进事件、审计与模型上下文，所以它不进结果，由实现方自己记到服务端日志。
+`ApprovalDraft.expiresAt` 由 manifest 的 `confirmation.ttlSeconds` 推出，不写时取 120 秒（`DEFAULT_APPROVAL_TTL_MS`，runtime 内部常量）。
 
 ## 写类禁止并行（决策 52）
 

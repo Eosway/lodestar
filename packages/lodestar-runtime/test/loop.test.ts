@@ -12,8 +12,6 @@ import {
   createAgent,
   runTool,
   toAgentTool,
-  type ConfirmationReply,
-  type HistoryTurn,
   type RuntimeContext,
   type Transport,
   type TransportRequest,
@@ -174,42 +172,23 @@ describe('toAgentTool', () => {
     expect((result.content[0] as { text: string }).text).toContain('PERMISSION_DENIED')
   })
 
-  describe('failure results keep the confirmation wait', () => {
-    /** 可控时钟：gate 答复时把钟往前推 `advanceMs`，这样 `waitMs` 是可断言的确定值。 */
-    function gatedContext(reply: ConfirmationReply, advanceMs = 30): RuntimeContext {
-      let clock = 1_000_000
-      return {
-        ...buildContext(['alarm:read', 'alarm:close']),
-        now: () => clock,
-        confirmationSecret: 'loop-test-secret',
-        confirmation: {
-          async request() {
-            clock += advanceMs
-            return reply
-          },
-        },
-      }
-    }
-
-    const cases: ReadonlyArray<readonly [string, ConfirmationReply, string]> = [
-      ['rejected', { kind: 'rejected' }, 'CONFIRMATION_REJECTED'],
-      ['cancelled', { kind: 'cancelled' }, 'CONFIRMATION_CANCELLED'],
-      ['expired', { kind: 'expired' }, 'CONFIRMATION_EXPIRED'],
-    ]
-
-    it.each(cases)('%s keeps waitMs on the failure result, so tool.end can report the wait', async (_label, reply, code) => {
-      const ctx = gatedContext(reply)
+  describe('failure results still report waitMs, which is now always zero', () => {
+    /**
+     * 等人那段没了（挂起接缝结束本轮，令牌由新的一轮带来），但 `waitMs` 这个字段还在契约里：
+     * 事件与面板按它显示「这次调用有没有停在人这里」。这里钉住「有键、恒 0」——
+     * 删掉字段与「删掉等待」是两件事，前者会让消费方按 `undefined` 显示。
+     */
+    it('a confirmation failure carries waitMs 0 and elapsedMs 0, and tool.end reads them back', async () => {
+      const ctx = buildContext(['alarm:read', 'alarm:close'])
       const result = await toAgentTool(ctx.registry.get('alarm.close')!, ctx).execute('call-wait', {})
 
       expect(result.isError).toBe(true)
-      expect((result.content[0] as { text: string }).text).toContain(code)
-      // 这条是缺陷的靶心：抛错时 `details` 被 pi 换掉，`waitMs` 只能报 0。
-      expect(result.details).toMatchObject({ waitMs: 30 })
-      // 失败臂也带 `elapsedMs`：闸门之后立刻失败，所以是 0（不是「进门到现在」的 30）。
-      expect(result.details).toMatchObject({ elapsedMs: 0 })
+      expect((result.content[0] as { text: string }).text).toContain('CONFIRMATION_REQUIRED')
+      expect(Object.keys(result.details as object).sort()).toEqual(['elapsedMs', 'waitMs'])
+      expect(result.details).toMatchObject({ waitMs: 0, elapsedMs: 0 })
 
       // 再看事件层：pi 把返回的 result 原样放进 `tool_execution_end`，翻译层必须把它读出来。
-      // `durationMs: 2400` 是 pi 的墙钟（含人停留的 30 + 其它开销的模拟值）：事件里必须是工具耗时 0，
+      // `durationMs: 2400` 是 pi 的墙钟（那次调用在循环里待了多久）：事件里必须是工具耗时 0，
       // 而不是这个数——否则同一个字段在成功与失败两条路径上变成两个意思。
       const translator = new EventTranslator({ runId: 'run-1', now: () => new Date('2026-12-07T04:00:00.000Z') })
       const [end] = translator.translate({
@@ -220,7 +199,7 @@ describe('toAgentTool', () => {
         durationMs: 2400,
         result,
       } as never)
-      expect(end?.payload).toMatchObject({ ok: false, waitMs: 30, elapsedMs: 0 })
+      expect(end?.payload).toMatchObject({ ok: false, waitMs: 0, elapsedMs: 0 })
     })
   })
 
@@ -408,37 +387,43 @@ describe('createAgent', () => {
 
   it('attaches every registry tool to the agent', () => {
     const ctx = buildContext(['alarm:read'])
-    const agent = createAgent({ streamFn: fakeStream, model: fakeModel, systemPrompt: '你是航标', ctx })
+    const agent = createAgent({ streamFn: fakeStream, model: fakeModel, ctx })
 
     const names = agent.state.tools.map((tool) => tool.name)
     expect(names).toEqual(['alarm.query', 'alarm.close'])
   })
 
-  it('writes the system prompt into state', () => {
+  it('writes no systemPrompt key: the prompt is an item, not an assembly parameter', () => {
     const ctx = buildContext(['alarm:read'])
-    const agent = createAgent({ streamFn: fakeStream, model: fakeModel, systemPrompt: '你是航标', ctx })
+    createAgent({ streamFn: fakeStream, model: fakeModel, ctx })
 
-    expect(agent.state.systemPrompt).toContain('航标')
+    const [initialState] = recorded.initialStates
+    // 键集合就是契约：多一个 `systemPrompt` 等于把提示词又抬回装配层。
+    expect(Object.keys(initialState as object)).toEqual(['model', 'tools'])
+    expect(Object.hasOwn(initialState as object, 'systemPrompt')).toBe(false)
   })
 
-  it('hands pi exactly the fields it handed it before history existed, byte for byte', () => {
+  it('hands pi exactly the fields it can reconstruct, byte for byte', () => {
     const ctx = buildContext(['alarm:read'])
-    createAgent({ streamFn: fakeStream, model: fakeModel, systemPrompt: '你是航标', ctx })
+    createAgent({ streamFn: fakeStream, model: fakeModel, ctx })
 
     const [initialState] = recorded.initialStates
     // 「没传 messages」是结构事实，不是取值事实：空数组也是传了，两者的等价性没有文档保证。
     expect(Object.hasOwn(initialState as object, 'messages')).toBe(false)
-    expect(Object.keys(initialState as object)).toEqual(['systemPrompt', 'model', 'tools'])
 
-    const today = { systemPrompt: '你是航标', model: fakeModel, tools: ctx.registry.values().map((tool) => toAgentTool(tool, ctx)) }
+    const today = { model: fakeModel, tools: ctx.registry.values().map((tool) => toAgentTool(tool, ctx)) }
     expect(JSON.stringify(initialState)).toBe(JSON.stringify(today))
   })
 
-  it('sends the system prompt and the new message, and nothing else, on a history-free run', async () => {
+  it('sends only the new message when no items are given', async () => {
     const ctx = buildContext(['alarm:read'])
-    const messages = await firstRequest({ streamFn: fakeStream, model: fakeModel, systemPrompt: '你是航标', ctx })
+    const messages = await firstRequest({ streamFn: fakeStream, model: fakeModel, ctx })
 
+    // 首条 system 不是提示词，是 pi 自己按 `context.tools` 追加的工具声明
+    // （`agent-loop.js:217-258`）：装配层没有给任何提示词，`systemPrompt` 这个键已经不存在了。
     expect(messages.map((message) => message.role)).toEqual(['system', 'user'])
+    expect(JSON.stringify(messages[0])).toContain('alarm.query')
+    expect(JSON.stringify(messages)).not.toContain('航标')
   })
 })
 
@@ -449,7 +434,7 @@ describe('createAgent with thinking level', () => {
 
   it('writes no thinkingLevel key when none is given, so pi keeps its own default', () => {
     const ctx = buildContext(['alarm:read'])
-    const agent = createAgent({ streamFn: fakeStream, model: fakeModel, systemPrompt: '你是航标', ctx })
+    const agent = createAgent({ streamFn: fakeStream, model: fakeModel, ctx })
 
     const [initialState] = recorded.initialStates
     // 缺省是结构事实：pi 读 `initialState?.thinkingLevel ?? "off"`，写 `undefined` 与不写走同一分支，取值断言分辨不出来。
@@ -459,7 +444,7 @@ describe('createAgent with thinking level', () => {
 
   it('hands the requested thinking level to pi', () => {
     const ctx = buildContext(['alarm:read'])
-    const agent = createAgent({ streamFn: fakeStream, model: fakeModel, systemPrompt: '你是航标', ctx, thinkingLevel: 'low' })
+    const agent = createAgent({ streamFn: fakeStream, model: fakeModel, ctx, thinkingLevel: 'low' })
 
     const [initialState] = recorded.initialStates
     expect((initialState as { thinkingLevel?: string }).thinkingLevel).toBe('low')
@@ -479,7 +464,7 @@ describe('createAgent with items', () => {
 
   it('writes the projected transcript and the routes table into the initial state', () => {
     const ctx = buildContext(['alarm:read'])
-    const agent = createAgent({ streamFn: fakeStream, model: fakeModel, systemPrompt: '你是航标', ctx, initialItems: items, routes: 'ROUTES' })
+    const agent = createAgent({ streamFn: fakeStream, model: fakeModel, ctx, initialItems: items, routes: 'ROUTES' })
 
     expect(agent.state.messages.map((message) => message.role)).toEqual(['system', 'user'])
     expect(agent.state.messages[0]).toStrictEqual({ role: 'system', content: '条目里的提示词\n\nROUTES', timestamp: 0 })
@@ -492,9 +477,7 @@ describe('createAgent with items', () => {
       { ...itemFixture(1, 'message', { content: 'x'.repeat(9000) }), role: 'user' },
     ]
 
-    expect(() => createAgent({ streamFn: fakeStream, model: fakeModel, systemPrompt: '你是航标', ctx, initialItems: huge })).toThrow(
-      new RangeError('context_overflow')
-    )
+    expect(() => createAgent({ streamFn: fakeStream, model: fakeModel, ctx, initialItems: huge })).toThrow(new RangeError('context_overflow'))
   })
 })
 
@@ -536,62 +519,6 @@ async function firstRequest(options: Parameters<typeof createAgent>[0]): Promise
   return contexts[0]!.messages
 }
 
-describe('createAgent with history', () => {
-  beforeEach(() => {
-    recorded.initialStates.length = 0
-  })
-
-  const turns: readonly HistoryTurn[] = [{ userText: '查一号阀房', steps: [{ tool: 'pipe.searchDevices', outcome: 'ok' }], terminal: 'completed' }]
-
-  function textOf(message: unknown): string {
-    const content = (message as { content: string | { text: string }[] }).content
-    if (typeof content === 'string') return content
-    return content.map((block) => block.text).join('')
-  }
-
-  it('seeds the transcript with the system prompt first and then the history as text', () => {
-    const ctx = buildContext(['alarm:read'])
-    const agent = createAgent({ streamFn: fakeStream, model: fakeModel, systemPrompt: '你是航标', ctx, history: { turns, maxBytes: 4096 } })
-
-    const messages = agent.state.messages
-    expect(messages.map((message) => message.role)).toEqual(['system', 'user', 'assistant'])
-    expect(messages[0]).toMatchObject({ role: 'system', content: '你是航标' })
-    expect(agent.state.systemPrompt).toContain('航标')
-    expect(agent.state.tools.map((tool) => tool.name)).toEqual(['alarm.query', 'alarm.close'])
-    expect(textOf(messages[1])).toBe('第 1 轮，用户说：查一号阀房')
-    expect(textOf(messages[2])).toContain('pipe.searchDevices')
-    expect(textOf(messages[2])).toContain('回答是：completed')
-  })
-
-  it('passes the history through pi initialState.messages', () => {
-    const ctx = buildContext(['alarm:read'])
-    createAgent({ streamFn: fakeStream, model: fakeModel, systemPrompt: '你是航标', ctx, history: { turns, maxBytes: 4096 } })
-
-    const [initialState] = recorded.initialStates
-    expect(Object.hasOwn(initialState as object, 'messages')).toBe(true)
-    expect((initialState as { messages: readonly unknown[] }).messages).toHaveLength(2)
-  })
-
-  it('refuses an empty history: "no history" is expressed by omitting it', () => {
-    const ctx = buildContext(['alarm:read'])
-
-    expect(() => createAgent({ streamFn: fakeStream, model: fakeModel, systemPrompt: '你是航标', ctx, history: { turns: [], maxBytes: 4096 } })).toThrow(
-      'history must carry at least one turn'
-    )
-  })
-
-  it('sends the history to the model ahead of the new message, system prompt still first', async () => {
-    const ctx = buildContext(['alarm:read'])
-    const messages = await firstRequest({ streamFn: fakeStream, model: fakeModel, systemPrompt: '你是航标', ctx, history: { turns, maxBytes: 4096 } })
-
-    expect(messages.map((message) => message.role)).toEqual(['system', 'user', 'assistant', 'user'])
-    expect(messages[0]?.content).toContain('你是航标')
-    expect(textOf(messages[1])).toBe('第 1 轮，用户说：查一号阀房')
-    expect(textOf(messages[2])).toContain('回答是：completed')
-    expect(textOf(messages[3])).toBe('查一下一号阀房')
-  })
-})
-
 /**
  * pi 对 initialState 的实测语义（1.8.0）：注释说「systemPrompt 与 tools 成为首条 system 消息，
  * 除非 messages 已以 system 开头」。这里不转述注释，直接构造最小 Agent 断言转录形状。
@@ -612,7 +539,7 @@ describe('pi initial state semantics measured', () => {
     const absent = seed({ systemPrompt: '你是航标', model: fakeModel, tools: [] })
     const empty = seed({ systemPrompt: '你是航标', model: fakeModel, tools: [], messages: [] })
 
-    // 实测：两者转录逐字节相同。等价性出自实现细节，本仓不依赖它，注入与否只看「有没有 history」。
+    // 实测：两者转录逐字节相同。等价性出自实现细节，本仓不依赖它，注入与否只看「有没有条目」。
     expect(JSON.stringify(empty.state.messages)).toBe(JSON.stringify(absent.state.messages))
   })
 

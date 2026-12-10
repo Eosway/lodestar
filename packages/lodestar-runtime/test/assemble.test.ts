@@ -50,6 +50,15 @@ describe('toModelItems', () => {
     expect(messages[0]).toStrictEqual({ role: 'system', content: 'BASE PROMPT\n\nDELTA INSTRUCTION', timestamp: 0 })
   })
 
+  it('assembles a conversation with no system item into a user-only transcript', () => {
+    // 「提示词是条目」的另一面：没有 system 条目就没有 system 消息，装配层不许自己补一条。
+    const assembled = toModelItems([user(1, '查一号阀房')])
+
+    expect(assembled.messages.map((message) => message.role)).toEqual(['user'])
+    expect(textOf(assembled.messages[0])).toContain('查一号阀房')
+    expect(assembled.overflow).toBe(false)
+  })
+
   it('appends the routes table after the merged prompt and leaves the input untouched', () => {
     const items = [sys(0, 'BASE PROMPT'), user(1, '查阀房')]
     const before = structuredClone(items)

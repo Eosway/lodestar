@@ -3,7 +3,6 @@ import { describe, expect, it } from 'vitest'
 import * as runtime from '../src/index.js'
 import type {
   Actor,
-  AgentHistory,
   AgentToolDetails,
   AgentToolFailureDetails,
   AgentToolResultDetails,
@@ -23,11 +22,8 @@ import type {
   CompiledLeaf,
   CompiledMember,
   ConfirmationBinding,
-  ConfirmationGate,
   ConfirmationInvalidReason,
   ConfirmationPayload,
-  ConfirmationReply,
-  ConfirmationRequest,
   ConfirmationSecretState,
   ConfirmationVerdict,
   CreateAgentOptions,
@@ -35,7 +31,6 @@ import type {
   DataScopePolicy,
   DataScopeReport,
   FetchTransportOptions,
-  HistoryTurn,
   InputCheck,
   InputValidator,
   MappingContext,
@@ -78,7 +73,6 @@ type Forbidden = import('../src/index.js').endpointKey
 
 function describeSurface(input: {
   actor?: Actor
-  agenthistory?: AgentHistory
   agenttooldetails?: AgentToolDetails
   agenttoolfailuredetails?: AgentToolFailureDetails
   agenttoolresultdetails?: AgentToolResultDetails
@@ -98,11 +92,8 @@ function describeSurface(input: {
   compiledleaf?: CompiledLeaf
   compiledmember?: CompiledMember
   confirmationbinding?: ConfirmationBinding
-  confirmationgate?: ConfirmationGate
   confirmationinvalidreason?: ConfirmationInvalidReason
   confirmationpayload?: ConfirmationPayload
-  confirmationreply?: ConfirmationReply
-  confirmationrequest?: ConfirmationRequest
   confirmationsecretstate?: ConfirmationSecretState
   confirmationverdict?: ConfirmationVerdict
   createagentoptions?: CreateAgentOptions
@@ -110,7 +101,6 @@ function describeSurface(input: {
   datascopepolicy?: DataScopePolicy
   datascopereport?: DataScopeReport
   fetchtransportoptions?: FetchTransportOptions
-  historyturn?: HistoryTurn
   inputcheck?: InputCheck
   inputvalidator?: InputValidator
   mappingcontext?: MappingContext
@@ -148,7 +138,6 @@ describe('package export surface', () => {
       'CONFIRMATION_SECRET_MAX_BYTES',
       'CapsetLoadError',
       'DEFAULT_ASSEMBLE_BUDGET',
-      'DEFAULT_CONFIRMATION_WAIT_MS',
       'DEFAULT_RESULT_LIMITS',
       'EventTranslator',
       'ExtractMissError',
@@ -186,7 +175,6 @@ describe('package export surface', () => {
       'runTool',
       'signConfirmation',
       'summarizeOutput',
-      'toAgentMessages',
       'toAgentTool',
       'toModelItems',
       'toSseFrame',
@@ -200,7 +188,6 @@ describe('package export surface', () => {
     expect(describeSurface({})).toBe('')
     const known: Array<keyof Parameters<typeof describeSurface>[0]> = [
       'actor',
-      'agenthistory',
       'agenttooldetails',
       'agenttoolfailuredetails',
       'agenttoolresultdetails',
@@ -220,11 +207,8 @@ describe('package export surface', () => {
       'compiledleaf',
       'compiledmember',
       'confirmationbinding',
-      'confirmationgate',
       'confirmationinvalidreason',
       'confirmationpayload',
-      'confirmationreply',
-      'confirmationrequest',
       'confirmationsecretstate',
       'confirmationverdict',
       'createagentoptions',
@@ -232,7 +216,6 @@ describe('package export surface', () => {
       'datascopepolicy',
       'datascopereport',
       'fetchtransportoptions',
-      'historyturn',
       'inputcheck',
       'inputvalidator',
       'mappingcontext',
@@ -260,7 +243,7 @@ describe('package export surface', () => {
       'transportresponse',
       'uncoveredbinding',
     ]
-    expect(known).toHaveLength(60)
+    expect(known).toHaveLength(55)
   })
 
   it('keeps endpointKey out of the package root', () => {

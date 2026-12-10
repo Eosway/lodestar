@@ -22,25 +22,6 @@ describe('enum contract', () => {
   })
 })
 
-describe('run end reasons', () => {
-  it('the vocabulary is exactly three values and includes confirmation_expired', () => {
-    expect(spec.RUN_END_REASONS).toHaveLength(3)
-    expect(spec.RUN_END_REASONS).toContain('confirmation_expired')
-    // 内部 abort 串不是理由：把 `cancelled` 塞进来就与 `user_cancelled` 造出两个真相。
-    expect(spec.RUN_END_REASONS).not.toContain('cancelled')
-    expect(spec.RUN_END_REASONS).not.toContain('timeout')
-  })
-
-  it('reason is optional: a bare cancelled payload still satisfies RunEndPayload', () => {
-    // 只有 `status` 的载荷是合法形态：改必填会让这类构造（含本行）编译失败。
-    const payload: spec.RunEndPayload = { status: 'cancelled' }
-    const withReason: spec.RunEndPayload = { status: 'cancelled', reason: 'user_rejected' }
-
-    expect(payload.reason).toBeUndefined()
-    expect(withReason.reason).toBe('user_rejected')
-  })
-})
-
 describe('run start payload', () => {
   it('conversationId is optional: a run without a conversation carries no such key', () => {
     // 一轮一跑（没有会话）时这个键必须**缺席**，不是 `null`、不是 `''`、更不是 `runId`。
@@ -91,37 +72,6 @@ describe('item appended payload', () => {
     // @ts-expect-error `system` 不是 role：会话里只有 user/assistant 两种说话人
     const wrong: spec.ItemAppendedPayload = { conversationId: 'c-1', id: 'msg_2', seq: 9, type: 'message', role: 'system' }
     expect(wrong.role).toBe('system')
-  })
-})
-
-describe('confirmation decision vocabulary', () => {
-  it('the writable vocabulary is exactly the three values the server writes, in semantic order', () => {
-    expect(spec.CONFIRMATION_DECISIONS).toHaveLength(3)
-    // 顺序是语义顺序（批准 → 驳回 → 超时），不是字母序：界面按它排，改序要一起改界面。
-    expect(spec.CONFIRMATION_DECISIONS).toEqual(['confirm', 'reject', 'expired'])
-  })
-
-  it('the words that only live in 0.2.x rows stay out of the writable list', () => {
-    // 服务端只写上面三个：run 被停掉时根本不写裁决，所以 `cancel` 与 `comment` 都只剩旧行。
-    expect(spec.CONFIRMATION_DECISIONS).not.toContain('cancel')
-    expect(spec.CONFIRMATION_DECISIONS).not.toContain('comment')
-    // `cancelled` 是 run 终态词（见 `TASK_STATUSES`），从来不是裁决词。
-    expect(spec.CONFIRMATION_DECISIONS).not.toContain('cancelled')
-    expect(spec.LEGACY_CONFIRMATION_DECISIONS).toEqual(['comment', 'cancel'])
-    // 读侧全集 = 写词表 + 旧词，顺序同样是写词表在前、旧词在后。
-    expect(spec.CONFIRMATION_RECORD_KINDS).toEqual(['confirm', 'reject', 'expired', 'comment', 'cancel'])
-  })
-
-  it('record kind is the read-side superset type: legacy rows typecheck, other words do not', () => {
-    const all: spec.ConfirmationRecordKind[] = [...spec.CONFIRMATION_RECORD_KINDS]
-    const old: spec.ConfirmationRecordKind = 'cancel'
-    // 类型收在这里，别靠运行时 includes 兜。
-    // @ts-expect-error `cancelled` 不在记录词表里（那是 run 终态词）
-    const wrong: spec.ConfirmationRecordKind = 'cancelled'
-
-    expect(all).toHaveLength(5)
-    expect(old).toBe('cancel')
-    expect(wrong).toBe('cancelled')
   })
 })
 

@@ -82,13 +82,8 @@ export interface RuntimeContext {
    */
   readonly confirmationSecret?: string
   /**
-   * 确认接缝。未提供时「需确认且无令牌」仍然立刻返回 `CONFIRMATION_REQUIRED`（向后兼容）；
-   * 提供后该情形改为把请求交给 gate，等它带回令牌或人的结论。
-   */
-  readonly confirmation?: ConfirmationGate
-  /**
-   * 挂起接缝。提供后，「需要确认且还没有令牌」的调用不再阻塞等人，而是把审批交给宿主并结束本轮；
-   * 缺省时走旧的确认闸（阻塞等人），行为与今天逐字节相同。
+   * 挂起接缝。提供后，「需要确认且还没有令牌」的调用把审批交给宿主并结束本轮；
+   * 缺省时该情形直接以 `CONFIRMATION_REQUIRED` 失败——runtime 里已经没有「等人」这条路了。
    */
   readonly approvalRequester?: ApprovalRequester
   /**
@@ -116,53 +111,11 @@ export interface RuntimeContext {
   readonly toolCallRecorder?: ToolCallRecorder
 }
 
-/** 交给上层去请人确认的那一份材料（decision 36：确认发生在会话内）。 */
-export interface ConfirmationRequest {
-  readonly runId: string
-  /** 调用序号：令牌与确认记录都绑它，一次确认只对一次调用有效。 */
-  readonly stepIndex: number
-  readonly tool: string
-  readonly riskLevel: RiskLevel
-  /**
-   * 模型给出的**原始**入参。脱敏不在这里做：runtime 只负责把东西递过去，
-   * 「给人看什么样」属于呈现层（服务端 gate 用 `redact()`）。
-   */
-  readonly args: Record<string, unknown>
-  /** 与审计同源的入参指纹；服务端据此校验「确认的还是不是这一份参数」。 */
-  readonly argsHash: string
-  readonly actorId: string
-  /**
-   * 取消信号：与这次 runtime 调用同源。gate **必须**在它中止时尽快给出答复（通常直接返回 `cancelled`），
-   * 而不是继续挂着等一个不会来的答案。
-   */
-  readonly signal: AbortSignal
-  /**
-   * 这次等待的截止时刻（由 manifest 的 `confirmation.ttlSeconds` 推来，缺省按运行期默认 120 秒）。
-   * 它既是给界面的倒计时提示，也是 runtime 侧兜底的锚：到点还没答复就按 `expired` 收口。
-   */
-  readonly expiresAt: string
-}
-
-/** 上层请人确认后的答复。只有 `token` 能让调用继续。 */
-export type ConfirmationReply =
-  { readonly kind: 'token'; readonly token: string } | { readonly kind: 'rejected' } | { readonly kind: 'cancelled' } | { readonly kind: 'expired' }
-
-/**
- * 确认接缝：实现方负责发事件、等人答复、铸牌；runtime 只等一个决定。
- *
- * 实现方的义务（两条至少做到一条）：在 `expiresAt` 之前 resolve，或响应 `input.signal`。
- * runtime 侧还有一层兜底（中止即 `cancelled`、到点即 `expired`），但那是防线不是许可——
- * 靠兜底收口意味着界面上那张卡永远没人来关。
- */
-export interface ConfirmationGate {
-  request(input: ConfirmationRequest): Promise<ConfirmationReply>
-}
-
 /**
  * 一次「需要人批」的调用在被挂起时交给宿主的材料。
  *
- * 与 `ConfirmationRequest` 的区别是时机：那个是「等人给答复」，这个只是「告诉宿主有人要批，
- * 我要停了」。宿主要用它落一条 `function_call` 条目（`approval_status='pending'`），
+ * 只是「告诉宿主有人要批，我要停了」——不是「等人给答复」：runtime 不再阻塞等人。
+ * 宿主要用它落一条 `function_call` 条目（`approval_status='pending'`），
  * 批准后另起一轮带着令牌重放同一次调用。
  */
 export interface ApprovalDraft {
@@ -188,14 +141,6 @@ export interface ApprovalDraft {
 export interface ApprovalRequester {
   request(draft: ApprovalDraft): Promise<void>
 }
-
-/**
- * 确认等待的上限（毫秒）：资产没写 `confirmation.ttlSeconds` 时用它。
- *
- * 唯一来源：服务端的确认 TTL 也引用本常量（`apps/server/src/run/confirmations.ts` 直接 import），
- * 所以「默认 120 秒」全仓只有这一处字面量。
- */
-export const DEFAULT_CONFIRMATION_WAIT_MS = 120_000
 
 export interface ToolCall {
   readonly tool: string
