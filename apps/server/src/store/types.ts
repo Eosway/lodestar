@@ -1,4 +1,12 @@
-import { CONFIRMATION_DECISIONS, type ConfirmationRecordKind, type ErrorCode, type SseEnvelope, type TaskStatus } from '@eosway/lodestar-spec'
+import {
+  CONFIRMATION_DECISIONS,
+  type ConfirmationRecordKind,
+  type ErrorCode,
+  type Item,
+  type ItemType,
+  type SseEnvelope,
+  type TaskStatus,
+} from '@eosway/lodestar-spec'
 
 /** 一次 run 的最小持久化记录。 */
 export interface RunRecord {
@@ -54,6 +62,18 @@ export interface ConversationMessageRecord {
 
 /** 写消息的草稿：`seq` 由存储层连续分配，调用方不知道也不该猜。 */
 export type ConversationMessageDraft = Omit<ConversationMessageRecord, 'seq' | 'conversationId'>
+
+/**
+ * 读条目的筛选：三者都可省，省略即「不筛」。
+ *
+ * `afterSeq` 是**游标**（只返回 `seq > afterSeq` 的），`limit` 是页大小，`types` 只在视图需要
+ * 「仅 message」这类子集时才给——顺序始终按 `seq` 升序，排序不接受调用方指定。
+ */
+export interface ItemFilter {
+  readonly afterSeq?: number
+  readonly limit?: number
+  readonly types?: readonly ItemType[]
+}
 
 export interface ConversationFilter {
   readonly actorId?: string
@@ -382,4 +402,18 @@ export interface RunStore {
    * 两者因此给出同一个答案。已归档不影响判定——归档只打标记，行仍能继续跑。
    */
   findActiveRunByConversation(conversationId: string): Promise<RunRecord | undefined>
+  /**
+   * 写一条会话条目：`INSERT OR IGNORE`，返回**是否真的插入了**。
+   *
+   * 三条唯一约束（主键 `id`、`(conversation_id, seq)`、`(conversation_id, call_id)` 的
+   * `function_call_output`）任一冲突都返回 `false` 而不是抛错：这是「半完成窗口可被下一次
+   * tick 幂等补上」的前提（`06` §2.5 第 8 条）。调用方靠返回值区分「补上了」与「早就在了」。
+   */
+  appendItem(item: Item): Promise<boolean>
+  /** 读条目：按 `seq` 升序，`afterSeq` 是游标，`limit` 是页大小。 */
+  items(conversationId: string, filter?: ItemFilter): Promise<readonly Item[]>
+  /** 按 `(conversationId, itemId)` 取一条：会话不匹配即 `undefined`（跨会话拿不到别人的条目）。 */
+  itemById(conversationId: string, itemId: string): Promise<Item | undefined>
+  /** 该会话里还在等审批的条目数：`POST /runs` 的 409 `conversation_busy` 与面板禁用同源。 */
+  pendingApprovalCount(conversationId: string): Promise<number>
 }

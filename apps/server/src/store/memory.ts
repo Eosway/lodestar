@@ -1,4 +1,5 @@
 import { isTerminal } from '@eosway/lodestar-spec'
+import type { Item } from '@eosway/lodestar-spec'
 
 import { RunAlreadyTerminalError } from './errors.js'
 import type {
@@ -10,6 +11,7 @@ import type {
   ConversationRecord,
   InvocationFilter,
   InvocationPage,
+  ItemFilter,
   PruneOptions,
   PrunePlan,
   PruneResult,
@@ -27,6 +29,16 @@ function copyRun(run: RunRecord): RunRecord {
 
 function copyEvent(event: RunEventRecord): RunEventRecord {
   return { ...event }
+}
+
+/** 条目也走 JSON 往返：payload 与 sqlite 里那列 TEXT 的读回形状必须一致。 */
+function copyItem(item: Item): Item {
+  return { ...item, payload: clonePayload(item.payload) ?? item.payload }
+}
+
+/** `idx_items_call_output` 的内存版判据：同一会话里 `function_call_output` 的 `call_id` 唯一。 */
+function isSameCallOutput(existing: Item, callId: string): boolean {
+  return existing.type === 'function_call_output' && existing.call_id !== null && existing.call_id === callId
 }
 
 function copyInvocation(record: ToolInvocationRecord): ToolInvocationRecord {
@@ -62,6 +74,7 @@ export class MemoryRunStore implements RunStore {
   readonly #confirmations = new Map<string, ConfirmationRecord>()
   readonly #conversations = new Map<string, ConversationRecord>()
   readonly #messages = new Map<string, ConversationMessageRecord[]>()
+  readonly #items = new Map<string, Item[]>()
 
   async create(run: RunRecord): Promise<void> {
     if (this.#runs.has(run.id)) throw new Error(`run 已存在：${run.id}`)
@@ -228,6 +241,50 @@ export class MemoryRunStore implements RunStore {
       .map((message) => ({ ...message }))
 
     return limit === undefined ? items : items.slice(0, Math.max(0, limit))
+  }
+
+  /**
+   * 与 sqlite 的 `INSERT OR IGNORE` 等价：主键冲突或「同一会话同一 `call_id` 的第二条
+   * `function_call_output`」都返回 `false`，抛错会让调用方以为写失败而重试。
+   *
+   * 存进去的是 JSON 往返过的一份：与 sqlite「写 TEXT、读 JSON」对齐，
+   * 否则两个实现会在 `undefined` 属性、非 JSON 值这些细节上各说各话。
+   */
+  async appendItem(item: Item): Promise<boolean> {
+    const stored = this.#items.get(item.conversation_id) ?? []
+    if (stored.some((existing) => existing.id === item.id)) return false
+    const callId = item.call_id
+    if (item.type === 'function_call_output' && callId !== null && stored.some((existing) => isSameCallOutput(existing, callId))) {
+      return false
+    }
+
+    stored.push(copyItem(item))
+    this.#items.set(item.conversation_id, stored)
+    return true
+  }
+
+  /** 与 sqlite 的 `ORDER BY seq ASC` 同序；`afterSeq`/`types`/`limit` 的语义也照它。 */
+  async items(conversationId: string, filter: ItemFilter = {}): Promise<readonly Item[]> {
+    const types = filter.types
+    // 空数组是「一个类型都不要」，与 sqlite 那条 `IN ()` 早退同义。
+    if (types !== undefined && types.length === 0) return []
+
+    const rows = (this.#items.get(conversationId) ?? [])
+      .filter((item) => filter.afterSeq === undefined || item.seq > filter.afterSeq)
+      .filter((item) => types === undefined || types.includes(item.type))
+      .sort((left, right) => left.seq - right.seq)
+      .map(copyItem)
+
+    return filter.limit === undefined ? rows : rows.slice(0, Math.max(0, Math.trunc(filter.limit)))
+  }
+
+  async itemById(conversationId: string, itemId: string): Promise<Item | undefined> {
+    const found = (this.#items.get(conversationId) ?? []).find((item) => item.id === itemId)
+    return found === undefined ? undefined : copyItem(found)
+  }
+
+  async pendingApprovalCount(conversationId: string): Promise<number> {
+    return (this.#items.get(conversationId) ?? []).filter((item) => item.approval_status === 'pending').length
   }
 
   async findActiveRunByConversation(conversationId: string): Promise<RunRecord | undefined> {

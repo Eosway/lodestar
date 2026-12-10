@@ -35,7 +35,9 @@ export function initSchema(db: DatabaseSync, busyTimeoutMs: number, onDestructiv
         error_code TEXT,
         idempotency_key TEXT,
         conversation_id TEXT,
-        archived_at TEXT
+        archived_at TEXT,
+        trigger_item_id TEXT,
+        previous_run_id TEXT
       );
 
       CREATE INDEX IF NOT EXISTS idx_runs_owner_created ON runs(owner_id, created_at DESC);
@@ -129,6 +131,37 @@ export function initSchema(db: DatabaseSync, busyTimeoutMs: number, onDestructiv
 
       CREATE INDEX IF NOT EXISTS idx_confirmations_run_pending ON confirmations(run_id, requested_at)
         WHERE decision IS NULL;
+
+      -- 会话条目（06 §2.1）：取代 conversation_messages 的真源。
+      -- 行上是「要建索引、要当查询条件」的字段（type/role/call_id、四个审批列），
+      -- 各自的内容装进 payload 的 JSON——塞进 JSON 就建不出下面这两个唯一索引。
+      -- run_id 只是溯源指针（system/summary 无 run），不加外键：条目属于会话，不随 run 归档消失。
+      CREATE TABLE IF NOT EXISTS items (
+        id TEXT PRIMARY KEY,
+        conversation_id TEXT NOT NULL,
+        run_id TEXT,
+        seq INTEGER NOT NULL,
+        type TEXT NOT NULL,
+        role TEXT,
+        call_id TEXT,
+        payload TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        completed_at INTEGER,
+        approval_status TEXT,
+        approval_expires_at INTEGER,
+        approval_decided_at INTEGER,
+        approval_decided_by TEXT
+      );
+
+      -- 会话级源序唯一：seq 是确定性组装与游标分页的唯一排序真源。
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_items_conversation_seq ON items(conversation_id, seq);
+      -- 一条 call 至多一条 output：写入用 INSERT OR IGNORE，靠它把「状态已终态、结果还没写」
+      -- 的半完成窗口补成幂等（06 §2.5 第 8 条）。
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_items_call_output
+        ON items(conversation_id, call_id) WHERE type = 'function_call_output';
+      -- 待办审批的查询路径：只索引还在等的那几行。
+      CREATE INDEX IF NOT EXISTS idx_items_approval_pending
+        ON items(conversation_id, seq) WHERE approval_status = 'pending';
     `)
   ensureRunColumns(db)
   ensureInvocationColumns(db, onDestructive)
@@ -148,6 +181,9 @@ export function ensureRunColumns(db: DatabaseSync): void {
   // 多轮：老库补列（历史行保持 `NULL` = 不属任何会话），随后无条件重建索引。
   // 索引不能写进上面那段 `db.exec`：老库那时还没有这一列，整段脚本会在这里炸掉。
   if (!columns.has('conversation_id')) db.exec('ALTER TABLE runs ADD COLUMN conversation_id TEXT')
+  // 执行记录与会话条目的关联列（06 §2.3）：可空、老库补列时为 NULL（不做回填）。
+  if (!columns.has('trigger_item_id')) db.exec('ALTER TABLE runs ADD COLUMN trigger_item_id TEXT')
+  if (!columns.has('previous_run_id')) db.exec('ALTER TABLE runs ADD COLUMN previous_run_id TEXT')
   db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_runs_conversation_active ON runs(conversation_id)
       WHERE conversation_id IS NOT NULL AND status NOT IN (${TERMINAL_LITERALS})`)
 }

@@ -4,6 +4,8 @@ import { join } from 'node:path'
 
 import { afterEach, describe, expect, it } from 'vitest'
 
+import type { Item } from '@eosway/lodestar-spec'
+
 import { MemoryRunStore, RunAlreadyTerminalError, SqliteRunStore, type RunStore } from '../src/store/index.js'
 
 interface StoreHandle {
@@ -690,6 +692,111 @@ describe.each(implementations)('%s 的会话契约', (_name, make) => {
       expect((await store.get('run-1'))?.conversationId).toBeUndefined()
       expect(await store.listConversations()).toEqual([])
       expect(await store.findActiveRunByConversation('conv-1')).toBeUndefined()
+    } finally {
+      close()
+    }
+  })
+})
+
+/** 条目夹具：契约层只关心「同一夹具两个实现给同一个答案」。 */
+function itemFixture(overrides: Partial<Item> = {}): Item {
+  return {
+    id: 'msg_1',
+    conversation_id: 'conv-1',
+    run_id: 'run-1',
+    seq: 1,
+    type: 'message',
+    role: 'user',
+    call_id: null,
+    payload: { content: '查报警' },
+    created_at: 1_700_000_000_000,
+    completed_at: null,
+    approval_status: null,
+    approval_expires_at: null,
+    approval_decided_at: null,
+    approval_decided_by: null,
+    ...overrides,
+  }
+}
+
+describe.each(implementations)('%s 的 items 契约', (_name, make) => {
+  it('appendItem is idempotent on the call_id uniqueness: the second output with the same call_id returns false', async () => {
+    const { store, close } = await make()
+    try {
+      const first = itemFixture({ id: 'fco_1', type: 'function_call_output', role: null, call_id: 'call-1', payload: { output: '{}', is_error: false } })
+      const second = itemFixture({
+        id: 'fco_2',
+        type: 'function_call_output',
+        role: null,
+        call_id: 'call-1',
+        seq: 2,
+        payload: { output: '{}', is_error: false },
+      })
+
+      expect(await store.appendItem(first)).toBe(true)
+      expect(await store.appendItem(second)).toBe(false)
+      expect((await store.items('conv-1')).map((item) => item.id)).toEqual(['fco_1'])
+      // 不同 call_id 当然要能进。
+      expect(await store.appendItem({ ...second, call_id: 'call-2' })).toBe(true)
+      expect(await store.items('conv-1')).toHaveLength(2)
+    } finally {
+      close()
+    }
+  })
+
+  it('appendItem also refuses a duplicate id (the primary key), returning false instead of throwing', async () => {
+    const { store, close } = await make()
+    try {
+      expect(await store.appendItem(itemFixture())).toBe(true)
+      expect(await store.appendItem(itemFixture({ seq: 2, payload: { content: '另一句' } }))).toBe(false)
+      expect(await store.items('conv-1')).toHaveLength(1)
+    } finally {
+      close()
+    }
+  })
+
+  it('reads back in seq order with cursor, type filter and page size, and itemById stays inside the conversation', async () => {
+    const { store, close } = await make()
+    try {
+      await store.appendItem(itemFixture({ id: 'msg_1', seq: 1 }))
+      await store.appendItem(
+        itemFixture({ id: 'fc_1', seq: 2, type: 'function_call', role: null, call_id: 'call-1', payload: { name: 'alarm.query', arguments: '{"level":"高"}' } })
+      )
+      await store.appendItem(itemFixture({ id: 'msg_3', seq: 3, role: 'assistant', payload: { content: '好了' } }))
+
+      expect((await store.items('conv-1')).map((item) => item.id)).toEqual(['msg_1', 'fc_1', 'msg_3'])
+      expect((await store.items('conv-1', { afterSeq: 1 })).map((item) => item.id)).toEqual(['fc_1', 'msg_3'])
+      expect((await store.items('conv-1', { types: ['function_call'] })).map((item) => item.id)).toEqual(['fc_1'])
+      expect((await store.items('conv-1', { limit: 1 })).map((item) => item.id)).toEqual(['msg_1'])
+
+      const call = await store.itemById('conv-1', 'fc_1')
+      expect(call?.payload).toEqual({ name: 'alarm.query', arguments: '{"level":"高"}' })
+      expect(await store.itemById('conv-2', 'fc_1')).toBeUndefined()
+    } finally {
+      close()
+    }
+  })
+
+  it('pendingApprovalCount counts only the pending approval rows', async () => {
+    const { store, close } = await make()
+    try {
+      await store.appendItem(
+        itemFixture({ id: 'fc_1', type: 'function_call', role: null, call_id: 'call-1', payload: { name: 'a', arguments: '{}' }, approval_status: 'pending' })
+      )
+      await store.appendItem(
+        itemFixture({
+          id: 'fc_2',
+          type: 'function_call',
+          role: null,
+          call_id: 'call-2',
+          seq: 2,
+          payload: { name: 'b', arguments: '{}' },
+          approval_status: 'rejected',
+        })
+      )
+
+      expect(await store.pendingApprovalCount('conv-1')).toBe(1)
+      expect(await store.pendingApprovalCount('conv-2')).toBe(0)
     } finally {
       close()
     }

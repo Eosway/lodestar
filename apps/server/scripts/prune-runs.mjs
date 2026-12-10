@@ -79,9 +79,17 @@ export async function main({ argv, env, openStore, layout, stdout = process.stdo
     store = openStore(databasePath, noteMigration)
   } catch (error) {
     const failure = describeLockFailure(error)
-    if (failure === undefined) throw error
-    stderr.write(`${failure.message}\n`)
-    return failure.exitCode
+    if (failure !== undefined) {
+      stderr.write(`${failure.message}\n`)
+      return failure.exitCode
+    }
+    // 旧库：本脚本拒绝重建（`allowRebuild: false`）。原样抛出只会让运维读一段栈，
+    // 这里换成一句话 + 非零码——它要的动作是「启动一次服务端或删库」，不是「修脚本」。
+    if (error?.code === 'LEGACY_SCHEMA') {
+      stderr.write(`${error.message}\n`)
+      return 2
+    }
+    throw error
   }
 
   // 「未做任何修改」只在真的什么都没动时才成立：迁移是另一件事，不能靠这句话盖过去。
@@ -143,6 +151,9 @@ export async function createSqliteStoreOpener(stderr) {
           stderr.write(`警告：${message}\n`)
         },
       },
+      // 只读工具绝不允许整库重建：开库是为了看数据，顺手清空再打印「未做任何修改」是最坏的结局。
+      // 旧库在这里抛 `LegacySchemaError`，由 `main` 转成一句话 + 非零退出码。
+      allowRebuild: false,
       ...(onDestructiveMigration === undefined ? {} : { onDestructiveMigration }),
     })
 }

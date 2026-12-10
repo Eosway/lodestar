@@ -2,7 +2,7 @@ import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 
-import { TERMINAL_STATUSES, type TaskStatus } from '@eosway/lodestar-spec'
+import { TERMINAL_STATUSES, type Item, type TaskStatus } from '@eosway/lodestar-spec'
 
 import { acquireDatabaseLock, type DbLock, type DbLockLogger } from '../../db-lock.js'
 import { RunAlreadyTerminalError } from '../errors.js'
@@ -15,6 +15,7 @@ import type {
   ConversationRecord,
   InvocationFilter,
   InvocationPage,
+  ItemFilter,
   PruneOptions,
   PrunePlan,
   PruneResult,
@@ -27,6 +28,7 @@ import type {
 } from '../types.js'
 import { planPrune, pruneRuns } from './prune.js'
 import { invocationWhere, pagingClause, terminalSlots } from './queries.js'
+import { rebuildLegacyDatabase } from './rebuild.js'
 import {
   mapConversation,
   mapEvent,
@@ -48,6 +50,7 @@ import {
   pendingConfirmations,
   type ConfirmationStatements,
 } from './statements/confirmations.js'
+import { countPendingApprovals, insertItem, listItems, selectItem, type ItemStatements } from './statements/items.js'
 
 export interface SqliteRunStoreOptions {
   /** 写锁等待上限（毫秒）；缺省 5000，0 表示立刻失败。 */
@@ -70,6 +73,20 @@ export interface SqliteRunStoreOptions {
    * 一部分，不是旁路通知。
    */
   readonly onDestructiveMigration?: DestructiveMigrationSink
+  /**
+   * 开库期告警的出口：今天只有一条——「这是 items 之前的旧库，按 D9 整库重建」。
+   *
+   * 与 `lock` 分开传，是因为它们的生命周期不同：锁只在打开时用一次，而这条 warn 属于
+   * 「数据没了」级别的事故线索，不该因为有人关掉了库锁就一起消失。
+   */
+  readonly logger?: DbLockLogger
+  /**
+   * 旧库（items 之前的结构）是否允许整库重建；缺省 `true`——服务端启动就该把库收敛到当前形状。
+   *
+   * 只读工具必须传 `false`：它们开库是为了看数据，顺手清空再打印「未做任何修改」是最坏的一种结局。
+   * 传 `false` 时旧库抛 `LegacySchemaError`，一行都不删。
+   */
+  readonly allowRebuild?: boolean
 }
 
 function ensureParent(path: string): void {
@@ -123,6 +140,9 @@ export class SqliteRunStore implements RunStore {
     }
     const busyTimeoutMs = Math.max(0, Math.trunc(options.busyTimeoutMs ?? DEFAULT_BUSY_TIMEOUT_MS))
     try {
+      // 重建必须排在 `initSchema` 之前：后者的建表段是 `CREATE TABLE IF NOT EXISTS`，
+      // 旧库先建出同名新表就再也判不出「这是旧库」了。
+      rebuildLegacyDatabase(this.#db, { dbPath: path, logger: options.logger, allowRebuild: options.allowRebuild !== false })
       initSchema(this.#db, busyTimeoutMs, options.onDestructiveMigration)
     } catch (error) {
       // 初始化（PRAGMA / 建表 / 补列）失败也要还锁：否则这把锁挡住的下一个进程就是**自己**的第二次启动。
@@ -525,6 +545,27 @@ export class SqliteRunStore implements RunStore {
       .all(...params, ...params, ...paging.params) as unknown as Array<InvocationRow & { total: number }>
 
     return { items: rows.map(mapInvocation), total: rows.length === 0 ? await this.countInvocations(runId, filter) : Number(rows[0]?.total) }
+  }
+
+  async appendItem(item: Item): Promise<boolean> {
+    return insertItem(this.#items(), item)
+  }
+
+  async items(conversationId: string, filter: ItemFilter = {}): Promise<readonly Item[]> {
+    return listItems(this.#items(), conversationId, filter)
+  }
+
+  async itemById(conversationId: string, itemId: string): Promise<Item | undefined> {
+    return selectItem(this.#items(), conversationId, itemId)
+  }
+
+  async pendingApprovalCount(conversationId: string): Promise<number> {
+    return countPendingApprovals(this.#items(), conversationId)
+  }
+
+  /** 四条 `items` 语句需要的依赖：库句柄 + 写路径归一（与 `#confirmations()` 同形）。 */
+  #items(): ItemStatements {
+    return { db: this.#db, runWrite: (operation, write) => this.#write(operation, write) }
   }
 
   /** 归档清理；判据与事务都在 `prune.ts`，这里只交出连接、时钟与写入口。 */

@@ -57,7 +57,7 @@ export async function bootstrap(env: EnvSource, deps: BootstrapDeps = {}): Promi
   let app: FastifyInstance | undefined
   let started: Composed | undefined
   try {
-    const openStore = deps.openStore ?? ((databasePath: string) => new SqliteRunStore(databasePath, { lock: logger }))
+    const openStore = deps.openStore ?? ((databasePath: string) => new SqliteRunStore(databasePath, { lock: logger, logger }))
     store = openStore(settings.databasePath)
     const opened = store
 

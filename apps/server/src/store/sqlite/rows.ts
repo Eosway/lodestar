@@ -1,4 +1,4 @@
-import type { ErrorCode, SseEventType, TaskStatus } from '@eosway/lodestar-spec'
+import type { ErrorCode, Item, ItemPayload, SseEventType, TaskStatus } from '@eosway/lodestar-spec'
 
 import type {
   ConfirmationDecisionKind,
@@ -94,6 +94,54 @@ export interface ConfirmationRow {
   readonly decision: string | null
   readonly consumed_at: string | null
   readonly args_redacted: string | null
+}
+
+/** `items` 一行：除 `payload` 外全部照列名（snake）。`created_at`/`completed_at` 是 epoch ms。 */
+export interface ItemRow {
+  readonly id: string
+  readonly conversation_id: string
+  readonly run_id: string | null
+  readonly seq: number
+  readonly type: string
+  readonly role: string | null
+  readonly call_id: string | null
+  readonly payload: string
+  readonly created_at: number
+  readonly completed_at: number | null
+  readonly approval_status: string | null
+  readonly approval_expires_at: number | null
+  readonly approval_decided_at: number | null
+  readonly approval_decided_by: string | null
+}
+
+/**
+ * 条目映射：**payload 原样 `JSON.parse`**。
+ *
+ * 不做键重排、不做 `arguments` 的 parse→stringify 往返：`function_call.arguments` 是
+ * 「JSON 字符串原样」的字段（`06` §2.2），往返一次就把字节保真丢在存储层了。
+ */
+export function mapItem(row: ItemRow): Item {
+  return {
+    id: row.id,
+    conversation_id: row.conversation_id,
+    run_id: row.run_id ?? null,
+    seq: Number(row.seq),
+    type: row.type as Item['type'],
+    role: (row.role as Item['role']) ?? null,
+    call_id: row.call_id ?? null,
+    payload: JSON.parse(row.payload) as ItemPayload,
+    created_at: Number(row.created_at),
+    completed_at: row.completed_at === null ? null : Number(row.completed_at),
+    approval_status: (row.approval_status as Item['approval_status']) ?? null,
+    approval_expires_at: row.approval_expires_at === null ? null : Number(row.approval_expires_at),
+    approval_decided_at: row.approval_decided_at === null ? null : Number(row.approval_decided_at),
+    approval_decided_by: row.approval_decided_by ?? null,
+  }
+}
+
+/** 写库前的序列化：只 `JSON.stringify`，不碰键序（键序由调用方给的对象的插入顺序决定）。 */
+export function serializePayload(payload: ItemPayload): string {
+  return JSON.stringify(payload)
 }
 
 export function mapRun(row: RunRow): RunRecord {
