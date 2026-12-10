@@ -157,7 +157,10 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
         }
         // 结局以条目为准：流里的 `tool.end` 与库里的 `is_error` 应当同源，冲突时信库。
         existing.status = tool.status
+        // 「还在等」也是结局的一部分：条目说不再等（批准、驳回、到期）就得摘掉这个标记，
+        // 否则拍完板的那张卡会在界面上一直画成「正在执行」——面板 e2e D2 的另一半。
         if (tool.awaitingApproval === true) existing.awaitingApproval = true
+        else delete existing.awaitingApproval
       }
     }
 
@@ -237,6 +240,12 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
     run.sawRunEnd = false
     run.eventTerminal = undefined
     run.streamLost = false
+    // 终态属于**某一轮**，而这是新的一轮：上一轮已经校正成权威的 `terminal` 必须在这里丢掉。
+    // 留着它，新 run 的 `run.end` 会命中「`authoritative === true` 就跳过校正」的两处守卫，
+    // 于是 `status` 停在 `verifying` 再也不动（面板 e2e D2：审批放行后续跑的界面永不收口，4/4 复现）。
+    // `messages`/`tools` 仍不清：那是屏幕上的会话内容，审批前一直摆着，见上方注释。
+    run.terminal.value = undefined
+    run.reconcileInFlight = undefined
     run.controller = new AbortController()
     const signal = run.controller.signal
     runId.value = nextRunId

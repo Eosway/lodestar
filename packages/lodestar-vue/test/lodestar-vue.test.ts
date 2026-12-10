@@ -7,8 +7,8 @@ import { effectScope, watch } from 'vue'
 import { createLodestarClient, formatIdentityHeader } from '@eosway/lodestar-vue'
 import { useLodestarTaskRun, type LodestarProvisionalTerminal } from '../src/index.js'
 
-function envelope(seq: number, type: SseEnvelope['type'], payload: unknown): SseEnvelope {
-  return { v: 1, seq, runId: 'run-1', type, at: '2026-11-30T00:00:00.000Z', payload }
+function envelope(seq: number, type: SseEnvelope['type'], payload: unknown, runId = 'run-1'): SseEnvelope {
+  return { v: 1, seq, runId, type, at: '2026-11-30T00:00:00.000Z', payload }
 }
 
 /** 权威读取的返回值；只填断言用得到的字段。 */
@@ -2001,6 +2001,87 @@ describe('multi-turn: the conversation id, accumulation across rounds, and resto
     expect(spied.subscribeEvents.mock.calls.at(-1)?.[0]).toBe('run-9')
     expect(run.runId.value).toBe('run-9')
     expect(run.status.value).toBe('streaming')
+    scope.stop()
+  })
+
+  it('settles the resumed run even though the previous run already had an authoritative terminal', async () => {
+    const { client, spied, emit } = conversationClient({
+      // 第一轮自带一条 `run.end`：订阅一打开就收口，`terminal` 随即被校正成权威值。
+      events: [envelope(1, 'run.start', { conversationId: 'c1' }), envelope(2, 'run.end', { status: 'completed' })],
+      hold: true,
+      listItems: async () => ({ items: [pendingCall()], nextAfter: 2 }),
+      decideApproval: async () => ({ runId: 'run-9' }),
+    })
+    const { run, scope } = mount(client)
+
+    void run.start('第一句')
+    await flushPromises()
+    expect(run.status.value).toBe('completed')
+    expect(expectAuthoritative(run.terminal.value, run.status.value).status).toBe('completed')
+
+    // 条目里那张卡还在等，用户拍板：服务端在同一会话里续跑一个新 run。
+    emit(envelope(3, 'item.appended', { conversationId: 'c1', id: 'fc-9', seq: 2, type: 'function_call' }))
+    await flushPromises()
+    expect(run.pendingApproval.value?.itemId).toBe('fc-9')
+    void run.decideApproval('approve')
+    await flushPromises()
+    expect(run.runId.value).toBe('run-9')
+
+    // 新 run 收口：终态属于**它**。上一轮那条权威结论不能顶替它，否则校正被跳过、界面永远停在 verifying。
+    emit(envelope(4, 'run.end', { status: 'completed' }, 'run-9'))
+    await flushPromises()
+
+    expect(spied.getRun.mock.calls.at(-1)?.[0]).toBe('run-9')
+    expect(run.status.value).toBe('completed')
+    expect(expectAuthoritative(run.terminal.value, run.status.value).status).toBe('completed')
+    scope.stop()
+  })
+
+  it('clears the awaiting flag of a card the items no longer report as pending', async () => {
+    let reads = 0
+    const approved = anItem({
+      id: 'fc-9',
+      seq: 2,
+      type: 'function_call',
+      role: null,
+      call_id: 'call-9',
+      payload: { name: 'device.add', arguments: '{"id":"d1"}' },
+      approval_status: 'approved',
+    })
+    const output = anItem({
+      id: 'fco-9',
+      seq: 3,
+      type: 'function_call_output',
+      role: null,
+      call_id: 'call-9',
+      payload: { output: '{"ok":true}', is_error: false },
+    })
+    const { client, emit } = conversationClient({
+      events: [envelope(1, 'run.start', { conversationId: 'c1' })],
+      hold: true,
+      // 第一页与拍板后的补读：同一张卡，从 pending 变成「已批准且有结果」。
+      listItems: async () => {
+        reads += 1
+        return reads === 1 ? { items: [pendingCall()], nextAfter: 2 } : { items: [approved, output], nextAfter: 3 }
+      },
+      decideApproval: async () => ({ runId: 'run-9' }),
+    })
+    const { run, scope } = mount(client)
+
+    await run.restoreConversation('c1')
+    await flushPromises()
+    expect(run.tools.value.map((tool) => [tool.status, tool.awaitingApproval])).toEqual([['running', true]])
+
+    // 续跑的那条流一直挂着（`hold`）：不 await 拍板，否则这条用例永远不结束。
+    void run.decideApproval('approve')
+    await flushPromises()
+    // 拍板后服务端的 output 落库并通知；补读要靠这条通知触发（与真机顺序一致）。
+    emit(envelope(3, 'item.appended', { conversationId: 'c1', id: 'fco-9', seq: 3, type: 'function_call_output' }, 'run-9'))
+    await flushPromises()
+
+    expect(run.pendingApproval.value).toBeNull()
+    // 结局和平常的调用一样：卡上不许再留「还在等」的标记，否则界面永远画成执行中。
+    expect(run.tools.value.map((tool) => [tool.status, tool.awaitingApproval])).toEqual([['ok', undefined]])
     scope.stop()
   })
 
