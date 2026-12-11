@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.3.1 (2026-12-11)
+
+_0.3.1 is a bug-fix release on the items model. A conversation now records only what the user said and the assistant's finished answer — a completed round that never spoke, and an unfinished one, write no assistant item — a default title is derived from the first input and cut by code points, the conversation detail reports the run that is still in progress, and a conversation can be renamed with `PATCH /conversations/:id`._
+
+### ⚠ BREAKING CHANGES
+
+- **keep conversation items honest about what the assistant said**
+
+### Features
+
+- keep conversation items honest about what the assistant said ([f2f6af8](https://github.com/Eosway/lodestar/commit/f2f6af82239501df5ac2c401c1ee9dba989c663d))
+- report the in-progress run on the conversation detail ([808055b](https://github.com/Eosway/lodestar/commit/808055b532a76dfd1e8c76ce5736dad4184598ce))
+- rename a conversation through `PATCH /conversations/:id` ([f2f6af8](https://github.com/Eosway/lodestar/commit/f2f6af82239501df5ac2c401c1ee9dba989c663d))
+
+### Bug Fixes
+
+- bind a rename to its actor and cut the title by code points ([6c730ea](https://github.com/Eosway/lodestar/commit/6c730ea1329bb42856045367878a95e7cc801566))
+
 ## 0.3.0 (2026-12-10)
 
 _0.3.0 drops the pre-items schema without a migration: an existing database is refused at startup unless `LODESTAR_DB_RESET=1` opts into the rebuild, and that rebuild discards the old conversations._

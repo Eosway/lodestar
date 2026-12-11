@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.3.1](https://github.com/Eosway/lodestar/compare/lodestar-vue@0.3.0...lodestar-vue@0.3.1) (2026-12-11)
+
+_`restoreConversation(id, { resume: true })` and `attachRun` re-subscribe from the last event seq the composable remembers, and an attach to a run that already finished settles through reconcile instead of sitting in streaming._
+
+### Features
+
+- rename a conversation through PATCH, forwarded from the run composable ([c30d4ca](https://github.com/Eosway/lodestar/commit/c30d4cad1b9467758ef2186e6d96f387f4697fed))
+- attach to a running round from the seq it was left at ([cc1925f](https://github.com/Eosway/lodestar/commit/cc1925fe2be57407dd5bbc6e198fd14078abf61a))
+
+### Bug Fixes
+
+- replay without doubling tool cards or hijacking the conversation ([e84d715](https://github.com/Eosway/lodestar/commit/e84d7151123075822ccb34140a1007674b5e146d))
+
 ## [0.3.0](https://github.com/Eosway/lodestar/compare/lodestar-vue@0.2.0...lodestar-vue@0.3.0) (2026-12-10)
 
 ### ⚠ BREAKING CHANGES

@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.3.1](https://github.com/Eosway/lodestar/compare/lodestar-client@0.3.0...lodestar-client@0.3.1) (2026-12-11)
+
+_Rename and the two conversation fields are the client side of the 0.3.1 server work; no other client code changed._
+
+### Features
+
+- `renameConversation` sends `PATCH /conversations/:id` and checks the response shape ([c30d4ca](https://github.com/Eosway/lodestar/commit/c30d4cad1b9467758ef2186e6d96f387f4697fed))
+- `ConversationDetail` declares `activeRunId`, absent when no round is running ([cc1925f](https://github.com/Eosway/lodestar/commit/cc1925fe2be57407dd5bbc6e198fd14078abf61a))
+
+### Bug Fixes
+
+- `RunSummary` declares `conversationId`, which the server already returned ([e84d715](https://github.com/Eosway/lodestar/commit/e84d7151123075822ccb34140a1007674b5e146d))
+
 ## [0.3.0](https://github.com/Eosway/lodestar/compare/lodestar-client@0.2.0...lodestar-client@0.3.0) (2026-12-10)
 
 ### ⚠ BREAKING CHANGES

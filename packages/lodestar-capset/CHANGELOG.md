@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.3.1](https://github.com/Eosway/lodestar/compare/lodestar-capset@0.3.0...lodestar-capset@0.3.1) (2026-12-11)
+
+_The capability surface is unchanged in this cycle; this release republishes `0.3.1` to keep the six packages on one version._
+
 ## [0.3.0](https://github.com/Eosway/lodestar/compare/lodestar-capset@0.2.0...lodestar-capset@0.3.0) (2026-12-10)
 
 _The capability surface is unchanged in the 0.3 line; this release republishes it at `0.3.0` so `@eosway/lodestar-core` and `@eosway/lodestar-spec` resolve to the same version._
