@@ -163,6 +163,14 @@ export class MemoryRunStore implements RunStore {
     return record === undefined ? undefined : { ...record }
   }
 
+  /** 与 sqlite 的 `UPDATE … WHERE id = ?` 等价：命中返回 `true`，没有该会话返回 `false`。 */
+  async renameConversation(conversationId: string, title: string): Promise<boolean> {
+    const record = this.#conversations.get(conversationId)
+    if (record === undefined) return false
+    this.#conversations.set(conversationId, { ...record, title })
+    return true
+  }
+
   /** 排序与 sqlite 的 `ORDER BY created_at DESC` 对齐；同毫秒的两行顺序不承诺（列表是浏览，不是分页游标）。 */
   async listConversations(filter: ConversationFilter = {}): Promise<readonly ConversationRecord[]> {
     const limit = Math.max(0, Math.min(filter.limit ?? 50, 200))

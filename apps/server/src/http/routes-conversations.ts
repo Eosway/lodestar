@@ -4,6 +4,7 @@ import { TERMINAL_STATUSES, type Item } from '@eosway/lodestar-spec'
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 
 import { BASE_SYSTEM_PROMPT } from '../prompt.js'
+import { defaultConversationTitle } from '../run/hub.js'
 import type { ConversationRecord, RunStore } from '../store/index.js'
 import { requireIdentity } from './guard.js'
 import type { HttpOptions } from './contracts.js'
@@ -43,7 +44,7 @@ export function registerConversationRoutes(app: FastifyInstance, options: HttpOp
       id: randomUUID(),
       // 归属只来自 identity：body 里若带了 actorId 之类的字段，这里根本没有读它的地方。
       actorId: identity.actor.id,
-      title: title ?? defaultTitle(now),
+      title: title ?? defaultConversationTitle(now),
       createdAt: now.toISOString(),
     }
     // 会话与它的首条 `system`（`seq=0`）同一事务：只有会话没有 system，这个会话就永远缺
@@ -95,6 +96,38 @@ export function registerConversationRoutes(app: FastifyInstance, options: HttpOp
    * `nextAfter` 取原始页尾而不是过滤后页尾：这一页里若有一条 assistant 消息还不可见，
    * 把游标停在它前面会让客户端永远卡在同一页（它下次还会被过滤掉）。
    */
+  /**
+   * 改名：只改标题，且只改自己的会话。
+   *
+   * 三段与卡面一致：形状非法 400 `invalid_title` → 不是本人 404 `conversation_not_found`（不区分
+   * 「没有这个会话」与「不归你」，与会话详情同一口径）→ 命中后 200 回新标题。
+   */
+  app.patch('/conversations/:conversationId', async (request, reply) => {
+    const identity = requireIdentity(options.identity, request.raw, reply)
+    if (!identity) return
+
+    const body = request.body as { title?: unknown } | undefined
+    const title = readConversationTitle(body?.title)
+    // `undefined`（没带 title）与 `null`（形状不对）同样拒绝：PATCH 的语义就是「给定这个值」。
+    if (title === undefined || title === null) {
+      return reply.code(400).send({
+        error: 'invalid_title',
+        message: `body.title 必须是 1-${MAX_CONVERSATION_TITLE} 字符的非空字符串`,
+      })
+    }
+
+    const conversation = await requireOwnedConversation(options, identity.actor.id, request, reply)
+    if (conversation === undefined) return
+
+    const renamed = await options.hub.store.renameConversation(conversation.id, title.trim())
+    if (!renamed) {
+      // 读与写之间会话被删掉了：按「不存在」收口，而不是回一个成功却没改到任何行。
+      return reply.code(404).send({ error: 'conversation_not_found' })
+    }
+
+    return reply.code(200).send({ conversationId: conversation.id, title: title.trim() })
+  })
+
   app.get('/conversations/:conversationId/items', async (request, reply) => {
     const identity = requireIdentity(options.identity, request.raw, reply)
     if (!identity) return
@@ -218,16 +251,7 @@ async function visibleItems(store: RunStore, items: readonly Item[]): Promise<re
   return visible
 }
 
-/**
- * 缺省标题：「新会话」+ 服务端本地时间（分钟级）。
- *
- * 用本地时间而不是 UTC：标题是给人看的，同一台机器上的运维看到的时间应当与日志一致；
- * 取到分钟为止，免得列表里全是带毫秒的噪声。
- */
-function defaultTitle(at: Date): string {
-  const pad = (value: number): string => String(value).padStart(2, '0')
-  return `新会话 ${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())} ${pad(at.getHours())}:${pad(at.getMinutes())}`
-}
+/** 缺省标题的形态与生成都收在 `run/hub.ts`：`isDefaultConversationTitle` 要在首轮输入时认它。 */
 
 /**
  * 取本人的会话；不存在与不是本人的一律 404 `conversation_not_found`。

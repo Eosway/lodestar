@@ -243,7 +243,7 @@ describe('POST /runs 带 conversationId', () => {
     expect(messages.every((item) => item.run_id === response.body.runId)).toBe(true)
   })
 
-  it('a failed round still leaves an assistant message that says why, with the error code', async () => {
+  it('a failed round leaves no assistant message at all: the status bit carries the outcome', async () => {
     const store = new MemoryRunStore()
     const { app, hub } = serve(store, (runId) => async (_input, emit) => {
       // 失败码取自最后一次失败的调用记录：让这条路径可确定，不靠随机异常。
@@ -262,7 +262,7 @@ describe('POST /runs 带 conversationId', () => {
     })
     await store.createConversation(conversation('conv-1', 'u1'))
 
-    const response = await call(app, 'POST', '/runs', { payload: { input: '确认 A 区报警', conversationId: 'conv-1' } })
+    const response = await call<{ runId: string }>(app, 'POST', '/runs', { payload: { input: '确认 A 区报警', conversationId: 'conv-1' } })
     expect(response.status).toBe(202)
     await hub.shutdown(5000)
 
@@ -272,12 +272,15 @@ describe('POST /runs 带 conversationId', () => {
       '/conversations/conv-1/items'
     )
     const messages = history.body.items.filter((item) => item.type === 'message')
-    expect(messages.map((item) => item.role)).toEqual(['user', 'assistant'])
-    // 判定 7：失败的一轮也要有交代，且交代里带着可定位的错误码，不是一句空的「失败了」。
-    // 句式只由 `RunHub#incompleteSentence` 产出，这里钉成分而不是整句：措辞可变，码不能丢。
-    const answer = messages[1]?.payload.content ?? ''
-    expect(answer).toContain('执行出错')
-    expect(answer).toContain('（UPSTREAM_UNAUTHORIZED）')
+    // S14 判据 2：会话只承载「用户说的 + 助手最终说的」。失败的一轮助手没说话，
+    // 所以这里只剩用户那一问——「本轮未完成：执行出错（UPSTREAM_UNAUTHORIZED）。」那句
+    // 是状态文案，不许伪装成助手发言；结局由 run 的状态位表达。
+    expect(messages.map((item) => item.role)).toEqual(['user'])
+    expect(messages[0]?.payload.content).toBe('确认 A 区报警')
+
+    const run = await store.get(response.body.runId)
+    expect(run?.status).toBe('Failed')
+    expect(run?.errorCode).toBe('UPSTREAM_UNAUTHORIZED')
   })
 })
 

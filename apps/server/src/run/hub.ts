@@ -10,11 +10,6 @@ import { armTimeout, resumeTimeout as resumeTimeoutIn } from './wallclock.js'
 export type { CancelOutcome, RunHubLogger, RunHubOptions, RunOwner, RunStartOptions, RunSubscription, RunTask } from './contracts.js'
 export type { ReconcileReport } from './reconcile.js'
 
-const INCOMPLETE_STATUSES: Partial<Record<TaskStatus, string>> = {
-  Cancelled: '任务被中止，本轮结束。',
-  Expired: '任务已过期，本轮结束。',
-}
-
 /** 事件载荷里的调用 id：`tool.start`/`tool.end` 都带它，别的一律没有。 */
 function toolCallIdOf(payload: unknown): string | undefined {
   if (typeof payload !== 'object' || payload === null) return undefined
@@ -29,19 +24,45 @@ function toolNameOf(payload: unknown): string | undefined {
   return typeof name === 'string' ? name : undefined
 }
 
-/** 既没有来由也没有码时的兜底整句（同样不括注）。 */
-const INCOMPLETE_FALLBACK = '本轮没有完成。'
+/**
+ * 会话标题的规则集中在这里：**一个产出点、一个判定点**，`http/routes-conversations.ts` 与 hub 共用，
+ * 否则「什么算默认标题」与「怎么生成默认标题」会在两处各写一遍然后慢慢分家。
+ */
+const TITLE_MAX_CHARS = 20
+/** 标题末尾要抹掉的标点：截断处常见的是句读，留着会让省略号看起来像「原文就是这样」。 */
+const TITLE_TRAILING_PUNCTUATION = /[。，、；：,.;:!?！？]+$/u
+/** 默认标题的形态：`新会话 YYYY-MM-DD HH:mm`（`POST /conversations` 不传标题时由服务端铸）。 */
+const DEFAULT_TITLE_PATTERN = /^新会话 \d{4}-\d{2}-\d{2} \d{2}:\d{2}$/u
 
-/** 有错误码时的通用短语：括注里放码本身，具体是什么错由码说。 */
-const INCOMPLETE_ERROR = '执行出错'
+/** 缺省标题：「新会话」+ 服务端本地时间（分钟级）。 */
+export function defaultConversationTitle(at: Date): string {
+  const pad = (value: number): string => String(value).padStart(2, '0')
+  return `新会话 ${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())} ${pad(at.getHours())}:${pad(at.getMinutes())}`
+}
+
+/** 当前标题是否还是「创建时那个默认值」：只有这种标题才允许被首轮输入改写。 */
+export function isDefaultConversationTitle(title: string | undefined): boolean {
+  return title !== undefined && DEFAULT_TITLE_PATTERN.test(title)
+}
 
 /**
- * 完成了但一个字也没说时的记录体。
+ * 从首轮输入算会话标题：去首尾空白 → 连续空白折叠成一个空格 → 截到 20 字 → 去掉末尾标点 → 截过就补 `…`。
  *
- * 空答复不是「没有内容可记」：下一轮把它读回 prompt 时会渲染成 `上一轮我的回答是：` 后面跟着一片空白，
- * 读的人（模型与用户）分不清那是「任务说完了没话说」还是「记录丢了」。
+ * 全空白（或截断后只剩标点）返回 `undefined`：此时没有可用的标题，调用方保持原样。
+ *
+ * 「更长」按**折叠后**的长度判：标题本身就是折叠后取前 20 字，折叠后只有 17 字就一个字符都没切掉——
+ * 这时补 `…` 是在骗人。省略号只表示「有内容被切掉了」，所以它必须对应真实的截断，
+ * 而不是「原文里有首尾空白」。
  */
-const EMPTY_ANSWER = '本轮没有文字答复。'
+export function conversationTitleFromInput(input: string): string | undefined {
+  const collapsed = input.trim().replace(/\s+/gu, ' ')
+  if (collapsed === '') return undefined
+
+  const head = collapsed.slice(0, TITLE_MAX_CHARS).replace(TITLE_TRAILING_PUNCTUATION, '').trim()
+  if (head === '') return undefined
+
+  return collapsed.length > TITLE_MAX_CHARS ? `${head}…` : head
+}
 
 /** 内存订阅 + 持久化 run 记录。 */
 export class RunHub {
@@ -129,7 +150,10 @@ export class RunHub {
     // `item.appended`——顺序反了，这一轮的 user 条目就没有事件（事件流比条目流少一帧）。
     state.finished = this.#run(state, input, task)
     void state.finished.catch(() => {})
-    if (options.triggerItemId === undefined) await this.#appendMessageItem(state, 'user', input)
+    if (options.triggerItemId === undefined) {
+      await this.#appendMessageItem(state, 'user', input)
+      await this.#deriveConversationTitle(state, input)
+    }
     return true
   }
 
@@ -166,6 +190,27 @@ export class RunHub {
    * 写失败只留痕：`items` 是这一轮的可读副本，不是终态的证据——让它把一次已经跑完的
    * run 判成失败，等于用派生数据回写权威（与 `#recordConversation` 同一条约定）。
    */
+  /**
+   * 首轮输入顺带把「默认标题」换成一句人看得懂的话。
+   *
+   * 只改一次：会话一旦有了真标题（用户改过名，或上一轮已经截过），这里就什么都不做——
+   * 每轮都改会让列表标题随着对话内容跳动，用户改过的名字也会被下一句话覆盖。
+   * 读不到会话、写失败都只留痕：标题是展示层的东西，不该影响这一轮怎么跑。
+   */
+  async #deriveConversationTitle(state: RunState, input: string): Promise<void> {
+    const conversationId = state.conversationId
+    if (conversationId === undefined) return
+    try {
+      const conversation = await this.#store.getConversation(conversationId)
+      if (conversation === undefined || !isDefaultConversationTitle(conversation.title)) return
+      const title = conversationTitleFromInput(input)
+      if (title === undefined) return
+      await this.#store.renameConversation(conversationId, title)
+    } catch (error) {
+      this.#logger?.warn({ err: error, runId: state.id, conversationId, failure: 'titleWrite' }, '会话标题派生失败：这一轮的标题保持原样')
+    }
+  }
+
   async #appendMessageItem(state: RunState, role: 'user' | 'assistant', content: string): Promise<void> {
     const conversationId = state.conversationId
     if (conversationId === undefined) return
@@ -421,7 +466,7 @@ export class RunHub {
     state.terminalTarget = status
     // 先写这一轮的 assistant 条目，再落终态：任何看见终态的人（库轮询、`run.finished`、测试探针）
     // 都该能立刻读到它。写失败只留痕不改终态（`#recordConversation` 自己的约定）。
-    await this.#recordConversation(state, status, patch.errorCode)
+    await this.#recordConversation(state, status)
     if (await this.#store.finalize(state.id, status, patch)) state.status = status
     // `run.end` 到这里才出门：看到它的订阅者立刻读条目，读到的必须已经是这一轮的答复。
     // 无论上面写没写成功都放行——事件流不能因为库那边失败而永远收不了尾。
@@ -434,22 +479,27 @@ export class RunHub {
    * 用户那一问在 `start` 里就写了（那时已经确定）；这一句要等收口，因为它是这一轮的产出。
    * 两个时刻、同一种草稿，所以都走 `#appendMessageItem`。
    *
+   * **只写「助手真的说过的话」**（产品不变量）：会话视图承载的是「用户说的 + 助手最终说的」，
+   * 一轮的成败由状态位与卡片表达，不许伪装成助手发言。所以两种情况下这里**一条都不写**：
+   * - 未完成（Cancelled/Expired/Failed）：那句「本轮未完成…」是状态文案，不是助手说的话；
+   * - 完成了但一个字也没说：替它编一句「本轮没有文字答复。」等于凭空造一次发言。
+   * 两种情况下收口、事件、终态都不受影响——条目是派生数据，终态是权威。
+   *
    * 写失败**只留痕、绝不改终态**：终态是库里的事实（权威），条目是派生数据；
    * 让一次条目写入失败把已完成的 run 判成 Failed，等于用派生数据回写权威。
    */
-  async #recordConversation(state: RunState, status: TaskStatus, errorCode?: ErrorCode): Promise<void> {
+  async #recordConversation(state: RunState, status: TaskStatus): Promise<void> {
     const conversationId = state.conversationId
     if (conversationId === undefined) return
-    // 未完成那一档的答复就是一句记录体的话（自带括注与句号），不再加前缀：
-    // 这句话会被下一轮原样读回 prompt，任何额外包装都会活成「包装」而不是那一轮的结局。
-    const answer = status === 'Completed' ? this.#answerText(state) : this.#incompleteSentence(status, errorCode)
-    // 只调了工具、没吐一个字：写完这条条目就收口，答复位留空会让下一轮注入出
-    // `上一轮我的回答是：` 后面什么都没有的空壳。
-    const recorded = answer.trim() === '' ? EMPTY_ANSWER : answer
+    if (status !== 'Completed') return
+
+    const answer = this.#answerText(state)
+    // 空白答复与「没说话」是同一件事：落一条空 message 只会让下一轮读到一条没人说过的发言。
+    if (answer.trim() === '') return
 
     if (state.itemsRecorded !== true) {
       state.itemsRecorded = true
-      await this.#appendMessageItem(state, 'assistant', recorded)
+      await this.#appendMessageItem(state, 'assistant', answer)
     }
   }
 
@@ -462,18 +512,6 @@ export class RunHub {
       if (typeof payload?.text === 'string') text += payload.text
     }
     return text
-  }
-
-  /**
-   * 一句话说清「这一轮为什么没说完」——记录体的整句，自带句号。
-   *
-   * 错误码优先于状态词：码说的是一件具体的事，状态只说是哪一档结局。
-   *
-   * **措辞的唯一产出点**：句子与括注规则都在这里，别处只取用、不再拼接。
-   */
-  #incompleteSentence(status: TaskStatus, errorCode: ErrorCode | undefined): string {
-    if (errorCode !== undefined) return `${INCOMPLETE_ERROR}（${errorCode}）。`
-    return INCOMPLETE_STATUSES[status] ?? INCOMPLETE_FALLBACK
   }
 
   /**
@@ -497,7 +535,7 @@ export class RunHub {
       if (await this.#store.finalize(state.id, 'Failed', { endedAt: new Date().toISOString(), errorCode: 'INTERNAL' })) {
         state.status = 'Failed'
         // 兜底也是终态：历史里同样要有这一轮（带 INTERNAL），否则面板上这一轮会凭空消失。
-        await this.#recordConversation(state, 'Failed', 'INTERNAL')
+        await this.#recordConversation(state, 'Failed')
       }
     } catch (fallbackError) {
       // 兜底也失败时不再写内存视图：库里没有终态，内存里写个 Failed 只会骗过读它的人，

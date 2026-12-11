@@ -372,6 +372,13 @@ export interface RunStore {
   /** 建一个会话。`id` 是主键，重复写入抛错而不是静默覆盖（与 `create` 同口径）。 */
   createConversation(record: ConversationRecord): Promise<void>
   getConversation(conversationId: string): Promise<ConversationRecord | undefined>
+  /**
+   * 改会话标题：命中一行返回 `true`，会话不存在返回 `false`。
+   *
+   * 只写照传进来的字符串（去空白与长度校验都在 HTTP 边界），存储层不再二次改写——
+   * 两次规范化会在「用户按了改名但看到的还是旧标题」这种时候互相掩盖。
+   */
+  renameConversation(conversationId: string, title: string): Promise<boolean>
   /** 列会话：`actorId` 缺省列全部；按 `createdAt` 倒序，limit 默认 50、上限 200（与 `list` 同口径）。 */
   listConversations(filter?: ConversationFilter): Promise<readonly ConversationRecord[]>
   /**

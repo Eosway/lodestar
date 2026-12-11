@@ -228,9 +228,10 @@ describe('item.appended: the event stream says what the item stream gained, and 
     const runId = await loop.start()
     await waitTerminal(loop, runId)
 
-    // 条目流这一轮写下的序列（源序）：user → function_call → function_call_output → assistant。
+    // 条目流这一轮写下的序列（源序）：user → function_call → function_call_output。
+    // 这一轮助手一个字也没说，所以**没有** assistant 条目（S14 判据 1：不许编一句「本轮没有文字答复。」）。
     const items = await loop.store.items(CONVERSATION_ID)
-    expect(items.map((item) => item.type)).toEqual(['system', 'message', 'function_call', 'function_call_output', 'message'])
+    expect(items.map((item) => item.type)).toEqual(['system', 'message', 'function_call', 'function_call_output'])
     const written = items.filter((item) => item.type !== 'system')
 
     const events = await loop.store.events(runId)

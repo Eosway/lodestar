@@ -333,6 +333,16 @@ export class SqliteRunStore implements RunStore {
     return row ? mapConversation(row) : undefined
   }
 
+  /** 单条 `UPDATE`：没有「先读再写」的窗口，两次并发改名各自原子落地，后者覆盖前者（改名本就是这个语义）。 */
+  async renameConversation(conversationId: string, title: string): Promise<boolean> {
+    let changed = false
+    this.#write('renameConversation', () => {
+      const result = this.#db.prepare('UPDATE conversations SET title = ? WHERE id = ?').run(title, conversationId)
+      changed = Number(result.changes) > 0
+    })
+    return changed
+  }
+
   async listConversations(filter: ConversationFilter = {}): Promise<readonly ConversationRecord[]> {
     const clauses: string[] = []
     const params: Array<string | number> = []
