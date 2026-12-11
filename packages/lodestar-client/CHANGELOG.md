@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.3.2](https://github.com/Eosway/lodestar/compare/lodestar-client@0.3.1...lodestar-client@0.3.2) (2026-12-11)
+
+_No wire or type changes: the client is republished so `@eosway/lodestar-vue` can pin the matching 0.3.2 build._
+
 ## [0.3.1](https://github.com/Eosway/lodestar/compare/lodestar-client@0.3.0...lodestar-client@0.3.1) (2026-12-11)
 
 _Rename and the two conversation fields are the client side of the 0.3.1 server work; no other client code changed._

@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.3.2](https://github.com/Eosway/lodestar/compare/lodestar-capset@0.3.1...lodestar-capset@0.3.2) (2026-12-11)
+
+_The capability surface is unchanged; this release exists so the packaged dependency graph carries a single 0.3.2 everywhere._
+
 ## [0.3.1](https://github.com/Eosway/lodestar/compare/lodestar-capset@0.3.0...lodestar-capset@0.3.1) (2026-12-11)
 
 _The capability surface is unchanged in this cycle; this release republishes `0.3.1` to keep the six packages on one version._

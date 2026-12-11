@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.3.2](https://github.com/Eosway/lodestar/compare/lodestar-vue@0.3.1...lodestar-vue@0.3.2) (2026-12-11)
+
+### Features
+
+- carry the run and source order into the projected conversation ([d89b463](https://github.com/Eosway/lodestar/commit/d89b463b53dcad079b14a588249352453524ba68))
+
 ## [0.3.1](https://github.com/Eosway/lodestar/compare/lodestar-vue@0.3.0...lodestar-vue@0.3.1) (2026-12-11)
 
 _`restoreConversation(id, { resume: true })` and `attachRun` re-subscribe from the last event seq the composable remembers, and an attach to a run that already finished settles through reconcile instead of sitting in streaming._

@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.3.2](https://github.com/Eosway/lodestar/compare/lodestar-runtime@0.3.1...lodestar-runtime@0.3.2) (2026-12-11)
+
+_No public changes: the runtime is republished so `@eosway/lodestar-core`, `@eosway/lodestar-capset` and `@eosway/lodestar-spec` resolve at 0.3.2._
+
 ## [0.3.1](https://github.com/Eosway/lodestar/compare/lodestar-runtime@0.3.0...lodestar-runtime@0.3.1) (2026-12-11)
 
 _No public changes in this cycle: the 0.3.1 fixes are in `server`, `client` and `vue`, and this release republishes `0.3.1` so the six packages stay on one version._

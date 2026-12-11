@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.3.2](https://github.com/Eosway/lodestar/compare/lodestar-spec@0.3.1...lodestar-spec@0.3.2) (2026-12-11)
+
+_The published protocol shape is unchanged in this patch; it is republished so the 0.3.2 line stays in lockstep with the packages that carry it._
+
 ## [0.3.1](https://github.com/Eosway/lodestar/compare/lodestar-spec@0.3.0...lodestar-spec@0.3.1) (2026-12-11)
 
 _No public changes in this cycle: the wire types are untouched, and this release republishes `0.3.1` so the six packages stay on one version._

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.2 (2026-12-11)
+
+_No server changes in this patch: the private app follows the 0.3.2 line so the workspace runs on one version._
+
 ## 0.3.1 (2026-12-11)
 
 _0.3.1 is a bug-fix release on the items model. A conversation now records only what the user said and the assistant's finished answer — a completed round that never spoke, and an unfinished one, write no assistant item — a default title is derived from the first input and cut by code points, the conversation detail reports the run that is still in progress, and a conversation can be renamed with `PATCH /conversations/:id`._
