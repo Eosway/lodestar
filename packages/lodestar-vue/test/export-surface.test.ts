@@ -6,6 +6,7 @@ import { describe, expect, it } from 'vitest'
 
 import * as vue from '../src/index.js'
 import type {
+  AttachRunOptions,
   LodestarAuthoritativeTerminal,
   LodestarMessage,
   LodestarProvisionalTerminal,
@@ -16,6 +17,7 @@ import type {
   LodestarTerminalUnverifiedReason,
   LodestarToolState,
   LodestarUiError,
+  RestoreConversationOptions,
   StartRunOptions,
   UseLodestarTaskRun,
   UseLodestarTaskRunOptions,
@@ -28,10 +30,11 @@ import type {
  * 往包根加一个 value 导出，119 条测试全绿，下游却从此多了兼容义务。
  *
  * 名单来自 `dist/index.d.ts`（10 个运行时键 = 2 个本包 + 8 个转出 client 契约面；
- * 本包自己的类型 13 个）。转出的那 8 个不在这里逐个列：它们是 client 契约面的镜像，
+ * 本包自己的类型 15 个）。转出的那 8 个不在这里逐个列：它们是 client 契约面的镜像，
  * 列一遍等于把 client 的每次增删复制到这里。
  */
 function describeSurface(input: {
+  attachrunoptions?: AttachRunOptions
   lodestarauthoritativeterminal?: LodestarAuthoritativeTerminal
   lodestarmessage?: LodestarMessage
   lodestarprovisionalterminal?: LodestarProvisionalTerminal
@@ -42,6 +45,7 @@ function describeSurface(input: {
   lodestarterminalunverifiedreason?: LodestarTerminalUnverifiedReason
   lodestartoolstate?: LodestarToolState
   lodestarerror?: LodestarUiError
+  restoreconversationoptions?: RestoreConversationOptions
   startrunoptions?: StartRunOptions
   uselodestartaskrun?: UseLodestarTaskRun
   uselodestartaskrunoptions?: UseLodestarTaskRunOptions
@@ -85,6 +89,7 @@ describe('package export surface', () => {
     expect(describeSurface({})).toBe('')
 
     const known: Array<keyof Parameters<typeof describeSurface>[0]> = [
+      'attachrunoptions',
       'lodestarauthoritativeterminal',
       'lodestarmessage',
       'lodestarprovisionalterminal',
@@ -95,11 +100,12 @@ describe('package export surface', () => {
       'lodestarterminalunverifiedreason',
       'lodestartoolstate',
       'lodestarerror',
+      'restoreconversationoptions',
       'startrunoptions',
       'uselodestartaskrun',
       'uselodestartaskrunoptions',
     ]
-    expect(known).toHaveLength(13)
+    expect(known).toHaveLength(15)
   })
 
   it('takes the terminal vocabulary from spec instead of restating it', () => {
@@ -114,6 +120,6 @@ describe('package export surface', () => {
     // 本包的类型声明只剩 `types.ts` 一处：配置形状随 `useLodestarClient` 一起搬去了 client 包。
     const source = readFileSync(join(packageRoot(), 'src/types.ts'), 'utf8')
     const declared = source.match(/^export (?:type|interface) /gm) ?? []
-    expect(declared).toHaveLength(13)
+    expect(declared).toHaveLength(15)
   })
 })

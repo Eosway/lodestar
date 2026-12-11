@@ -148,6 +148,21 @@ export interface StartRunOptions {
   readonly conversationId?: string
 }
 
+/** `restoreConversation(id, options)` 的第二个参数。 */
+export interface RestoreConversationOptions {
+  /**
+   * 复原之后要不要接着看直播：`true` 时再读一次会话详情，若它在跑（`activeRunId` 存在）
+   * 就从记下的游标 `attachRun`。缺省 `false`：只复原历史。
+   */
+  readonly resume?: boolean
+}
+
+/** `attachRun(runId, options)` 的第二个参数。 */
+export interface AttachRunOptions {
+  /** 显式指定从哪一条之后回放（`SseEnvelope.seq`）；缺省用本会话记下的游标。 */
+  readonly lastEventId?: number | string
+}
+
 export type UseLodestarTaskRun = (
   client: LodestarClient,
   options?: UseLodestarTaskRunOptions
@@ -215,7 +230,20 @@ export type UseLodestarTaskRun = (
    * 失败（404 / 网络 / 畸形响应）不抛给调用方：写进 `error`，`messages` 留空，`status` 保持 `idle`。
    * 更多历史靠调用方翻页，本包不做无限滚动。
    */
-  readonly restoreConversation: (conversationId: string) => Promise<void>
+  readonly restoreConversation: (conversationId: string, options?: RestoreConversationOptions) => Promise<void>
+  /**
+   * 把**当前屏**切到一条 run 并订阅它（不换会话），用于「切走再回来接着看直播」。
+   *
+   * 游标缺省从本会话记下的 `event.seq` 取（只有记下的正是这条 run 才用）；`options.lastEventId`
+   * 显式给了就用它。两者都没有时服务端从事件头回放。
+   *
+   * 屏上还没有会话（`conversationId` 为 `undefined`）时**抛** `Error('attachRun 需要屏上已有一个会话')`：
+   * 没有会话，收到的事件就没有落点。面板要先 `restoreConversation`。
+   *
+   * 已终态的 run 也能 attach：订阅会立刻结束且没有 `run.end`，这走既有
+   * 「流在 run.end 前结束」路径做一次权威校正，`status` 落库里的终态，`error` 不会留下假故障。
+   */
+  readonly attachRun: (runId: string, options?: AttachRunOptions) => Promise<void>
   /**
    * 改会话标题：`PATCH /conversations/:id`，body 恰为 `{ title }`。
    *

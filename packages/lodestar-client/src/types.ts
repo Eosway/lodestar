@@ -185,7 +185,16 @@ export interface ConversationSummary {
  * 具体是哪几条要读 `/items` 自己看。
  */
 export interface ConversationDetail {
-  readonly conversation: ConversationSummary & { readonly pendingApprovalCount: number }
+  readonly conversation: ConversationSummary & {
+    readonly pendingApprovalCount: number
+    /**
+     * 这个会话里正在跑的那一轮（没有在跑的 run 时**这个键不出现**，不是 `undefined` 也不是空串）。
+     *
+     * 用途只有一个：切回会话时知道「要不要接着订阅」。它不保证那是最后一轮，也不保证它还会活很久——
+     * 订阅时若它已经结束，流会立刻 EOF 且没有 `run.end`，结论要问库（见 `useLodestarTaskRun.attachRun`）。
+     */
+    readonly activeRunId?: string
+  }
 }
 
 /**

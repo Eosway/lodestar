@@ -7,6 +7,7 @@
  */
 export * from '@eosway/lodestar-client/contract'
 export type {
+  AttachRunOptions,
   LodestarAuthoritativeTerminal,
   LodestarMessage,
   LodestarProvisionalTerminal,
@@ -17,6 +18,7 @@ export type {
   LodestarTerminalUnverifiedReason,
   LodestarToolState,
   LodestarUiError,
+  RestoreConversationOptions,
   StartRunOptions,
   UseLodestarTaskRun,
   UseLodestarTaskRunOptions,

@@ -1,4 +1,4 @@
-import { LodestarError, type Item, type LodestarClient, type RunDetail } from '@eosway/lodestar-client/contract'
+import { LodestarError, type ConversationDetail, type Item, type LodestarClient, type RunDetail } from '@eosway/lodestar-client/contract'
 import type { ErrorCode, SseEnvelope, TaskStatus } from '@eosway/lodestar-spec'
 import { flushPromises } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -1554,24 +1554,32 @@ describe('multi-turn: the conversation id, accumulation across rounds, and resto
   function conversationClient(
     config: {
       events?: SseEnvelope[]
-      /** 发完事件后挂着不结束：避免走「run.end 前断流」的兜底。 */
-      hold?: boolean
+      /** 按第几次订阅给不同的事件（下标从 0 起）：测「两轮各自走完」用它。 */
+      eventsByCall?: SseEnvelope[][]
+      /** 发完事件后挂着不结束：避免走「run.end 前断流」的兜底。数字 = 只让前 N 次订阅挂着。 */
+      hold?: boolean | number
       createRun?: () => Promise<{ runId: string }>
       createConversation?: () => Promise<{ conversationId: string; title: string; createdAt: string }>
       listItems?: (conversationId: string, query: { afterSeq?: number; limit?: number }) => Promise<{ items: Item[]; nextAfter: number | null }>
       decideApproval?: (conversationId: string, itemId: string, input: { decision: 'approve' | 'reject' }) => Promise<{ runId: string }>
+      getConversation?: (conversationId: string) => Promise<ConversationDetail>
+      getRun?: () => Promise<RunDetail>
     } = {}
   ) {
     let sink: ((event: SseEnvelope) => void) | undefined
     const createRun = vi.fn(async (_text: string, _options?: Record<string, unknown>) => ({ runId: 'run-1' }))
     if (config.createRun !== undefined) createRun.mockImplementation(config.createRun)
+    /** 每次订阅的实参：续读游标就断言在这里（`lastEventId` 在不在、是多少）。 */
+    const subscribeCalls: { runId: string; lastEventId?: number | string }[] = []
     const spied = {
       createRun,
-      getRun: vi.fn(async () => runDetail('Completed')),
-      subscribeEvents: vi.fn(async (_runId: string, subscribe: { onEvent: (event: SseEnvelope) => void }) => {
+      getRun: vi.fn(config.getRun ?? (async () => runDetail('Completed'))),
+      subscribeEvents: vi.fn(async (_runId: string, subscribe: { onEvent: (event: SseEnvelope) => void; lastEventId?: number | string }) => {
+        subscribeCalls.push({ runId: _runId, lastEventId: subscribe.lastEventId })
         sink = subscribe.onEvent
-        for (const event of config.events ?? []) subscribe.onEvent(event)
-        if (config.hold === true) await new Promise<void>(() => {})
+        for (const event of config.eventsByCall?.[subscribeCalls.length - 1] ?? config.events ?? []) subscribe.onEvent(event)
+        const holdThis = config.hold === true || (typeof config.hold === 'number' && subscribeCalls.length <= config.hold)
+        if (holdThis) await new Promise<void>(() => {})
       }),
       createConversation: vi.fn(
         config.createConversation ?? (async () => ({ conversationId: 'c-new', title: '新会话', createdAt: '2026-12-09T00:00:00.000Z' }))
@@ -1579,13 +1587,19 @@ describe('multi-turn: the conversation id, accumulation across rounds, and resto
       listConversationItems: vi.fn(config.listItems ?? (async () => ({ items: [], nextAfter: null }))),
       decideApproval: vi.fn(config.decideApproval ?? (async () => ({ runId: 'run-9' }))),
       cancelRun: vi.fn(async () => ({ runId: 'run-1', status: 'cancelling' })),
+      getConversation: vi.fn(
+        config.getConversation ??
+          (async (conversationId: string) => ({
+            conversation: { id: conversationId, title: '会话', createdAt: '2026-12-09T00:00:00.000Z', pendingApprovalCount: 0 },
+          }))
+      ),
     }
     /** 在流已经打开之后补发一条事件：判据 5 要往一条「已被作废」的流里塞帧。 */
     function emit(event: SseEnvelope): void {
       if (sink === undefined) throw new Error('事件流还没打开，不能补发事件')
       sink(event)
     }
-    return { client: spied as unknown as LodestarClient, spied, emit }
+    return { client: spied as unknown as LodestarClient, spied, emit, subscribeCalls }
   }
 
   function mount(client: LodestarClient) {
@@ -2641,6 +2655,182 @@ describe('multi-turn: the conversation id, accumulation across rounds, and resto
       ['assistant', '第一段第二段'],
     ])
     scope.stop()
+  })
+  describe('attachRun and resuming a conversation', () => {
+    /** 会话详情桩：`activeRunId` 缺省**不出现这个键**（服务端口径：没有在跑的 run 就没有它）。 */
+    function detailOf(activeRunId?: string) {
+      return async (conversationId: string): Promise<ConversationDetail> => ({
+        conversation: {
+          id: conversationId,
+          title: '会话',
+          createdAt: '2026-12-09T00:00:00.000Z',
+          pendingApprovalCount: 0,
+          ...(activeRunId === undefined ? {} : { activeRunId }),
+        },
+      })
+    }
+
+    it('attaches to a run, receives its events, and closes out on run.end — even after an earlier run already closed out', async () => {
+      const getRun = vi.fn().mockResolvedValueOnce(runDetail('Completed')).mockResolvedValueOnce(runDetail('Failed'))
+      const { client } = conversationClient({
+        eventsByCall: [
+          [envelope(1, 'message.delta', { text: '第一轮' }), envelope(2, 'run.end', { status: 'Completed', answer: '第一轮' })],
+          [envelope(1, 'message.delta', { text: '第二轮' }, 'run-2')],
+        ],
+        getRun,
+      })
+      const { run, scope } = mount(client)
+      await run.restoreConversation('c1')
+
+      await run.attachRun('run-1')
+      await flushPromises()
+      // 屏幕被切到这条 run 上（restore 之后 `runId` 本来是空的），事件照常进屏、run.end 收口。
+      expect(run.runId.value).toBe('run-1')
+      expect(run.messages.value.map((message) => message.text)).toContain('第一轮')
+      expect(run.status.value).toBe('completed')
+      expect(run.terminal.value?.authoritative).toBe(true)
+
+      // 再来一条：订阅立刻结束、没有 run.end。上一轮的权威终态必须被丢掉，
+      // 否则新 run 的收口会被「authoritative 就跳过校正」挡住，界面永远停在上一条的结论上。
+      await run.attachRun('run-2')
+      expect(run.messages.value.map((message) => message.text)).toContain('第二轮')
+      expect(run.status.value).toBe('failed')
+      expect(run.terminal.value?.authoritative).toBe(true)
+      scope.stop()
+    })
+
+    it('resumes a conversation from the seq it was left at', async () => {
+      const { client, emit, subscribeCalls } = conversationClient({
+        events: [envelope(1, 'run.start', { conversationId: 'c1' }), envelope(2, 'message.delta', { text: '第一段' })],
+        hold: 1,
+        getConversation: detailOf('run-1'),
+      })
+      const { run, scope } = mount(client)
+
+      void run.start('第一句')
+      await flushPromises()
+      emit(envelope(3, 'message.delta', { text: '第二段' }))
+      await flushPromises()
+      // 切走：读另一会话的历史，这一动会 `abortActive()` 断掉 c1 的流。
+      await run.restoreConversation('c2')
+      // 切回来接着看：先复原 c1 的屏，再从游标重订一次。
+      await run.restoreConversation('c1', { resume: true })
+
+      expect(subscribeCalls.map((call) => call.runId)).toEqual(['run-1', 'run-1'])
+      // 不传游标等于从头回放：那样「第一段」会再来一遍、而真正断点之后的事件顺序也保不住。
+      expect(subscribeCalls[1]?.lastEventId).toBe(3)
+      scope.stop()
+    })
+
+    it('reads the history and subscribes to nothing when the conversation has no active run', async () => {
+      const { client, spied } = conversationClient({
+        listItems: async () => ({
+          items: [anItem({ id: 'msg-1', seq: 1, role: 'user', payload: { content: '旧问题' } })],
+          nextAfter: 1,
+        }),
+      })
+      const { run, scope } = mount(client)
+
+      await run.restoreConversation('c1', { resume: true })
+
+      expect(spied.subscribeEvents).not.toHaveBeenCalled()
+      expect(spied.getConversation).toHaveBeenCalledWith('c1')
+      expect(run.messages.value.map((message) => message.text)).toEqual(['旧问题'])
+      expect(run.status.value).toBe('idle')
+      scope.stop()
+    })
+
+    it('keeps the restored screen and reports the real code when attaching fails', async () => {
+      const { client, spied } = conversationClient({
+        listItems: async () => ({
+          items: [anItem({ id: 'msg-1', seq: 1, role: 'user', payload: { content: '旧问题' } })],
+          nextAfter: 1,
+        }),
+        getConversation: detailOf('run-9'),
+        getRun: async () => {
+          throw new LodestarError('conversation_not_found', '会话不存在', { status: 404 })
+        },
+      })
+      spied.subscribeEvents.mockRejectedValueOnce(new LodestarError('conversation_not_found', '会话不存在', { status: 404 }))
+      const { run, scope } = mount(client)
+
+      // 不抛：用户切回来是为了看历史，历史已经在屏幕上了。
+      await expect(run.restoreConversation('c1', { resume: true })).resolves.toBeUndefined()
+
+      expect(run.messages.value.map((message) => message.text)).toEqual(['旧问题'])
+      expect(run.error.value?.code).toBe('conversation_not_found')
+      scope.stop()
+    })
+
+    it('keeps the cursor per conversation, so neither session resumes at the other one’s position', async () => {
+      const createRun = vi.fn().mockResolvedValueOnce({ runId: 'run-1' }).mockResolvedValueOnce({ runId: 'run-2' })
+      const { client, emit, subscribeCalls } = conversationClient({
+        createRun: createRun as unknown as () => Promise<{ runId: string }>,
+        hold: 2,
+        getConversation: async (conversationId: string) => ({
+          conversation: {
+            id: conversationId,
+            title: '会话',
+            createdAt: '2026-12-09T00:00:00.000Z',
+            pendingApprovalCount: 0,
+            activeRunId: conversationId === 'c1' ? 'run-1' : 'run-2',
+          },
+        }),
+      })
+      const { run, scope } = mount(client)
+
+      // c1：跑到 seq 5。
+      void run.start('第一句')
+      await flushPromises()
+      emit(envelope(1, 'run.start', { conversationId: 'c1' }))
+      emit(envelope(5, 'message.delta', { text: 'c1 的末条' }))
+      await flushPromises()
+      await run.restoreConversation('c2')
+
+      // c2：跑到 seq 2。
+      void run.start('第二句')
+      await flushPromises()
+      // 事件自带 runId：`handleEvent` 按「这条帧属于哪条 run」过滤，写错就被丢掉。
+      emit(envelope(1, 'run.start', { conversationId: 'c2' }, 'run-2'))
+      emit(envelope(2, 'message.delta', { text: 'c2 的末条' }, 'run-2'))
+      await flushPromises()
+
+      await run.restoreConversation('c1', { resume: true })
+      await run.restoreConversation('c2', { resume: true })
+
+      expect(subscribeCalls.map((call) => [call.runId, call.lastEventId])).toEqual([
+        ['run-1', undefined],
+        ['run-2', undefined],
+        ['run-1', 5],
+        ['run-2', 2],
+      ])
+      scope.stop()
+    })
+
+    it('refuses to attach while the screen has no conversation, and leaves the status alone', async () => {
+      const { client } = conversationClient()
+      const { run, scope } = mount(client)
+
+      await expect(run.attachRun('run-1')).rejects.toThrow('attachRun 需要屏上已有一个会话')
+      expect(run.status.value).toBe('idle')
+      scope.stop()
+    })
+
+    it('attaches to a run that already finished and takes the terminal state from the store', async () => {
+      const { client, spied } = conversationClient({ getRun: async () => runDetail('Completed') })
+      const { run, scope } = mount(client)
+      await run.restoreConversation('c1')
+
+      // 这条 run 早就跑完了：订阅立刻结束，一帧 `run.end` 都没有。
+      await run.attachRun('run-7')
+
+      expect(spied.subscribeEvents).toHaveBeenCalledTimes(1)
+      expect(run.status.value).toBe('completed')
+      expect(run.terminal.value?.authoritative).toBe(true)
+      // 「流在 run.end 前结束」是切回来时的常态，不是故障：库说 Completed，error 必须干净。
+      expect(run.error.value).toBeUndefined()
+      scope.stop()
+    })
   })
 })
 

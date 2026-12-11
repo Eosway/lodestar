@@ -100,6 +100,23 @@ await start('换个话题', { conversationId: 'c2' }) // 显式切会话：用 c
 
 气泡 id 由库生成，**跨轮不会重复**（同一轮内稳定），面板可以直接拿 `LodestarMessage.id` 当 `v-for` 的 `:key`。
 
+## 切走再回来：`attachRun` 和 `restoreConversation(id, { resume })`
+
+产品口径是**一次只看一个会话**：切走就断开 SSE（不做多会话并行直播、不保活连接），
+但「这条 run 读到哪了」按会话记着，切回来从断点重新订阅。
+
+```ts
+const { restoreConversation, attachRun } = useLodestarTaskRun(client)
+await restoreConversation('c1', { resume: true }) // 复原历史，若它在跑就接着看直播
+await attachRun('run-9', { lastEventId: 41 }) // 或显式把屏切到某条 run 上
+```
+
+- 游标按会话存在内部（上限 20 个会话，超出按插入顺序丢最旧；**切会话不清空**）。它记的是 `SseEnvelope.seq`，只在「记下的正是这条 run」时才用来续读——拿 A 轮的游标去续 B 轮，等于把 B 的前半段剪掉。
+- `attachRun(runId, options?)` 把**当前屏**切到这条 run 并订阅，**不换会话**：屏上还没有会话时直接抛 `Error('attachRun 需要屏上已有一个会话')`，面板应先 `restoreConversation`。
+- `restoreConversation(id, { resume: true })` 在复原屏幕之后读一次 `GET /conversations/:id`：`conversation.activeRunId` 存在才 attach，**没有这个键就一次都不订阅**（会话说「空闲」）。取详情或 attach 失败**不动已经复原的屏**，只写 `error`、不抛。
+- 切回来时那条 run 可能早就跑完了：订阅会立刻结束且**没有 `run.end`**。这走既有的「事件流在 `run.end` 前结束」路径做一次权威校正——`status` 落库里的终态（通常是 `completed`），不会停在 `streaming`，也不会留下一条「流丢了」的假故障。
+- 每次 attach 都是新的一代：上一轮的权威终态与错误会被丢掉，否则新 run 的收口会被旧结论挡住。
+
 ## 终态校正：事件是视图，库是权威
 
 收到 `run.end`（实时收到与重连补发都算）后 `useLodestarTaskRun` **不立即宣布终态**：`status` 落 `verifying`（服务端 `#finalizeRun` 的真实相位），展示收口但权威性待定，随后异步调用一次 `GET /runs/:runId` 校正，展示不等这次请求。

@@ -110,6 +110,27 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
     return run.generation
   }
 
+  /**
+   * 每个会话「这条 run 读到哪了」的游标：切走时记下 `event.seq`，切回来从它重新订阅。
+   *
+   * **按会话存、切会话不清空**——它就是这个功能的意义：`abortActive()` 关掉了连接，
+   * 但「读到第几条」不能跟着连接一起丢。上限 20 个会话，超出按插入顺序删最旧（Map 保序），
+   * 免得长跑的面板无界增长；被删掉的会话切回来只是从头回放，不丢正确性。
+   */
+  const cursors = new Map<string, { runId: string; lastEventId: number }>()
+  const CURSOR_LIMIT = 20
+
+  /** 记一次「这个会话读到了第几条」。`runId` 一起记：换了 run 的游标不能拿去给新 run 续。 */
+  function rememberCursor(conversation: string, targetRunId: string, lastEventId: number): void {
+    cursors.delete(conversation)
+    cursors.set(conversation, { runId: targetRunId, lastEventId })
+    while (cursors.size > CURSOR_LIMIT) {
+      const oldest = cursors.keys().next()
+      if (oldest.done === true) break
+      cursors.delete(oldest.value)
+    }
+  }
+
   /** 一次增量同步最多读多少条：与恢复同一个上限（服务端 `/items` 的 `limit` 上限 200）。 */
   const ITEMS_SYNC_LIMIT = CONVERSATION_HISTORY_LIMIT
 
@@ -274,13 +295,18 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
   }
 
   /**
-   * 跟踪一条**已经在跑**的 run（审批放行后服务端继续跑的那一轮），事件路径与 `start()` 相同。
+   * 开始一次流式：换掉在飞的那一代、清掉属于**上一轮**的收口状态、挂上订阅。
    *
-   * 不复用 `start()` 的两处：它要发一次 `createRun`，且会 `resetState()`——那会把 `messages`/`tools`
+   * `followRun`（审批放行后续跑的那一轮）与 `attachRun`（切回会话接着看）共用这一段，
+   * **不复制两份**：两者的差别只有「从哪开始回放」（`lastEventId`），其余状态迁移一模一样。
+   *
+   * 不复用 `start()`：它要发一次 `createRun`，且会 `resetState()`——那会把 `messages`/`tools`
    * 之外的轮内字段清空（`tools` 清空尤其错：审批前那些工具卡还在屏幕上，用户刚拍完板就全消失）。
    * 这里只换代、换 controller、换 `runId`，再挂上订阅。
+   *
+   * 返回这一次的代际：调用方据此判断「等订阅结束时，屏上还是不是这一代」。
    */
-  async function followRun(nextRunId: string): Promise<void> {
+  async function streamRun(nextRunId: string, lastEventId?: number | string): Promise<number> {
     const myGeneration = abortActive()
     run.sawRunEnd = false
     run.eventTerminal = undefined
@@ -300,15 +326,44 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
     try {
       await client.subscribeEvents(nextRunId, {
         signal,
+        // 缺省不带这个键：服务端从事件头开始回放（`initialSeq` 也把 0 当「没有游标」）。
+        ...(lastEventId === undefined ? {} : { lastEventId }),
         onEvent: (event) => handleEvent(event, myGeneration, nextRunId),
       })
-      if (myGeneration !== run.generation) return
+      if (myGeneration !== run.generation) return myGeneration
       if (!run.sawRunEnd) markStreamLost(myGeneration, { code: 'STREAM_ERROR', message: '事件流在 run.end 前结束' })
     } catch (caught) {
-      if (myGeneration !== run.generation) return
+      if (myGeneration !== run.generation) return myGeneration
       // 订阅期出错：这一轮已经落地（`runId` 就是它），断的是读这一侧，结论仍然只能问库。
       markStreamLost(myGeneration, uiError(caught))
     }
+    return myGeneration
+  }
+
+  /** 跟踪一条**已经在跑**的 run（审批放行后服务端继续跑的那一轮），事件路径与 `start()` 相同。 */
+  async function followRun(nextRunId: string): Promise<void> {
+    await streamRun(nextRunId)
+  }
+
+  /**
+   * 把**当前屏**切到这条 run 并订阅（不换会话）。语义见 `UseLodestarTaskRun.attachRun`。
+   *
+   * 游标缺省从 `cursors` 里取：只有「这个会话记下的正是这条 run」才用它续读；否则不传，
+   * 让服务端从头回放——拿 A 轮游标去续 B 轮，等于把 B 的前半段剪掉。
+   */
+  async function attachRun(targetRunId: string, options?: { lastEventId?: number | string }): Promise<void> {
+    const id = conversationId.value
+    // 屏上没有会话就没有「切到这条 run」这件事可言：发出去的事件会落进一个不属于任何会话的屏，
+    // 用户看到一条接不上的回答。面板要先 `restoreConversation`。
+    if (id === undefined) throw new Error('attachRun 需要屏上已有一个会话')
+    const cursor = cursors.get(id)
+    const lastEventId = options?.lastEventId ?? (cursor?.runId === targetRunId ? cursor.lastEventId : undefined)
+    const myGeneration = await streamRun(targetRunId, lastEventId)
+    // 已终态的 run：订阅会立刻 EOF、没有 `run.end`，这**不是**故障——切回来时它早就跑完了。
+    // `markStreamLost` 已按既有路径落 `verifying` 并发起校正（库若说 Completed，它也会把那条
+    // 「流在 run.end 前结束」的 error 清掉）；这里 await 一次，让调用方拿到的是库给的结论，
+    // 而不是「还在 verifying」的中间态。
+    if (myGeneration === run.generation && !run.sawRunEnd) await reconcile()
   }
 
   /**
@@ -374,6 +429,13 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
    */
   function handleEvent(event: SseEnvelope, myGeneration: number, expectedRunId: string): void {
     if (myGeneration !== run.generation || event.runId !== expectedRunId) return
+
+    // 记游标：切走会 `abortActive()` 断流，但「这个会话读到第几条」必须留下来，
+    // 切回来的 `restoreConversation(id, { resume: true })` 就靠它从断点续订。
+    // `run.start` 到达时 `conversationId` 可能还是空的（它正是那条事件带来的），那几帧不记即可：
+    // 会话一旦定下来，后面的帧都会记。
+    const cursorConversation = conversationId.value
+    if (cursorConversation !== undefined && typeof event.seq === 'number') rememberCursor(cursorConversation, expectedRunId, event.seq)
 
     // 气泡 id 带上代际：消息现在**跨轮累积**（多轮），两轮里同一个 `seq` 会被拼成同一个 id，
     // 面板的 `v-for :key` 就会把两条气泡当成一条。代际每轮必变（`start()` 里的 `abortActive()`），
@@ -713,7 +775,7 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
    * 为什么不读 `/messages`：消息只是条目里的一类，工具卡、审批状态都只在条目上；两条路各读一遍
    * 会让「历史里有几个工具卡」只能靠事件流猜出来。条目一次给全，且 `id`/`seq` 与下载路径同源。
    */
-  async function restoreConversation(id: string): Promise<void> {
+  async function restoreConversation(id: string, options?: { resume?: boolean }): Promise<void> {
     // 先作废在飞的一轮：generation 前进之后，旧流的事件与迟到的响应都写不进来。
     const myGeneration = abortActive()
     // 屏上先留着原会话：读失败（会话已删 / 无权限 / 断网）时用户至少还在原处。
@@ -734,6 +796,21 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
       if (myGeneration !== run.generation) return
       error.value = uiError(caught)
       status.value = 'idle'
+      return
+    }
+    if (options?.resume !== true) return
+    // 屏已经复原了。接下来只是「要不要接着看直播」：这一段失败**不许**把屏清掉，
+    // 也不许抛——用户切回来是为了看历史，历史已经在屏幕上了。
+    try {
+      const detail = await client.getConversation(id)
+      if (myGeneration !== run.generation) return
+      const activeRunId = detail.conversation.activeRunId
+      // 没有在跑的 run 是常态（会话空闲）：一次都不订阅。
+      if (activeRunId === undefined) return
+      await attachRun(activeRunId)
+    } catch (caught) {
+      if (myGeneration !== run.generation) return
+      error.value = uiError(caught)
     }
   }
 
@@ -771,6 +848,7 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
     reset,
     newConversation,
     restoreConversation,
+    attachRun,
     renameConversation,
     decideApproval,
     reconcile,
