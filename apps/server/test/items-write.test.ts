@@ -207,7 +207,7 @@ describe('createConversationWithSystem writes both or neither', () => {
 })
 
 describe('GET /conversations/:id/items', () => {
-  it('a new conversation starts at system seq=0, and the list endpoint grows no new field', async () => {
+  it('a new conversation starts at system seq=0, and the list carries only its own derived fields', async () => {
     const store = new MemoryRunStore()
     const { app } = serve(store)
 
@@ -221,9 +221,9 @@ describe('GET /conversations/:id/items', () => {
     expect(page.body.items[0]?.payload.content).toBe(BASE_SYSTEM_PROMPT)
     expect(page.body.nextAfter).toBe(0)
 
-    // 判据 3 的后半句：会话列表不多出字段（`availableItems` 之类只属于详情）。
+    // 会话列表只带自己的两个派生字段（T2 加的），条目的细节（`availableItems` 之类）只属于详情。
     const list = await call<{ items: Array<Record<string, unknown>> }>(app, 'GET', '/conversations')
-    expect(Object.keys(list.body.items[0] ?? {}).sort()).toEqual(['actorId', 'createdAt', 'id', 'title'])
+    expect(Object.keys(list.body.items[0] ?? {}).sort()).toEqual(['actorId', 'createdAt', 'id', 'pendingApprovalCount', 'title', 'updatedAt'])
   })
 
   it('one round appends user(1) then assistant(2)', async () => {

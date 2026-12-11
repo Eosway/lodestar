@@ -472,6 +472,9 @@ export class RunHub {
     // 先写这一轮的 assistant 条目，再落终态：任何看见终态的人（库轮询、`run.finished`、测试探针）
     // 都该能立刻读到它。写失败只留痕不改终态（`#recordConversation` 自己的约定）。
     await this.#recordConversation(state, status)
+    // 悬空调用的收口必须排在终态**之前**：终态一落库，面板就可能立刻读 items，
+    // 那一刻还没补上 output 的调用会显示成「正在执行」。
+    await this.#closeOutDanglingCalls(state, status)
     if (await this.#store.finalize(state.id, status, patch)) state.status = status
     // `run.end` 到这里才出门：看到它的订阅者立刻读条目，读到的必须已经是这一轮的答复。
     // 无论上面写没写成功都放行——事件流不能因为库那边失败而永远收不了尾。
@@ -505,6 +508,41 @@ export class RunHub {
     if (state.itemsRecorded !== true) {
       state.itemsRecorded = true
       await this.#appendMessageItem(state, 'assistant', answer)
+    }
+  }
+
+  /**
+   * 这一轮没能正常收尾时，替卡在半路的那次工具调用补一条结果。
+   *
+   * 为什么必须做：一轮被中止时，`runTool` 那次调用**永远等不到** `recordModelVisibleText`，
+   * 条目流里就只剩一条 `function_call`。投影只能按「没有 output = 正在执行」画，
+   * 于是历史上被取消的调用会永远转圈。
+   *
+   * 码的分配有讲究：被中止/过期写 `RUN_CANCELLED`（「模型没拿到结果」是条目层的事实）；
+   * `Failed` 不写码——那一轮的失败原因已在 run 上，条目再挂一个「中止码」会把
+   * 「工具报了错」与「没跑完」混成同一件事。
+   *
+   * 失败只留痕：它是派生数据的补写，不该把已经写成的终态改掉（与 `#recordConversation` 同一条约定）。
+   */
+  async #closeOutDanglingCalls(state: RunState, status: TaskStatus): Promise<void> {
+    const conversationId = state.conversationId
+    if (conversationId === undefined || status === 'Completed') return
+
+    const cancelled = status === 'Cancelled' || status === 'Expired'
+    const code = cancelled ? ('RUN_CANCELLED' as const) : undefined
+    const output = JSON.stringify({ ok: false, code: cancelled ? 'RUN_CANCELLED' : 'RUN_FAILED' })
+
+    try {
+      const closed = await this.#store.closeDanglingCalls({
+        conversationId,
+        runId: state.id,
+        output,
+        ...(code === undefined ? {} : { code }),
+      })
+      // 通告排在写入之后：发出去的那一刻 `GET /items` 必须已经能读到这条。
+      for (const item of closed) this.itemAppended(item)
+    } catch (error) {
+      this.#logger?.warn({ err: error, runId: state.id, conversationId, failure: 'toolCloseOut' }, '悬空工具调用收口失败：历史里那次调用会一直显示为执行中')
     }
   }
 

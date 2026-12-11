@@ -114,7 +114,21 @@ export function createItemsRecorder(options: ItemsRecorderOptions): ItemsRecorde
 
     toolResult(runId: string): ToolResultRecorder {
       return {
-        recordModelVisibleText(toolCallId: string, text: string, _bytes: number, truncated: boolean): void {
+        /**
+         * 第 5 个参数（`projection`）留空：保结构投影落在 `tool_invocations` 那一路
+         * （`store/tool-result-recorder.ts`），条目流里只放模型看到的正文与计时。
+         *
+         * `timing` 与 SSE `tool.end` 的 `elapsedMs`/`waitMs` 是同一份数据（runtime 传的是
+         * 同一个 `details` 对象），所以面板上的耗时与条目里的耗时不会各算一份。
+         */
+        recordModelVisibleText(
+          toolCallId: string,
+          text: string,
+          _bytes: number,
+          truncated: boolean,
+          _projection?: unknown,
+          timing?: { readonly elapsedMs: number; readonly waitMs: number }
+        ): void {
           enqueue(runId, async () => {
             const conversationId = await conversationOf(runId)
             if (conversationId === undefined) return
@@ -132,7 +146,17 @@ export function createItemsRecorder(options: ItemsRecorderOptions): ItemsRecorde
               type: 'function_call_output',
               callId: toolCallId,
               // `is_error` 必须与返回给 pi 的 `isError` 一致：两者都来自 `runTool` 的 `ok`。
-              payload: { output: text, is_error: ok === false, ...(truncated ? { truncated: true } : {}) },
+              payload: {
+                output: text,
+                is_error: ok === false,
+                ...(truncated ? { truncated: true } : {}),
+                // 计时恒写：面板要按它画「每个工具耗时」，缺键会让那一行没有时间可写。
+                // 宿主没给计时（老嵌入方）时写 0——**不要**省略这个键，省略与「0 毫秒」在
+                // 消费端是两种不同的状态（前者要回落到「未知」，后者是可显示的真实值）。
+                elapsedMs: timing === undefined ? 0 : timing.elapsedMs,
+                // 确认等待只在真的等过时出现：没走过确认的调用不该凭空多一个 `waitMs: 0`。
+                ...(timing !== undefined && timing.waitMs > 0 ? { waitMs: timing.waitMs } : {}),
+              },
             })
             options.onAppended?.(item)
           })

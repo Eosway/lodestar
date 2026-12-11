@@ -79,6 +79,14 @@ export function listItems(deps: ItemStatements, conversationId: string, filter: 
   return rows.map(mapItem)
 }
 
+/** 按 `(conversationId, callId)` 取那条 output 条目：调用方的 id 是 provider 给的，条目 id 是我们铸的。 */
+export function selectOutputByCallId(deps: ItemStatements, conversationId: string, callId: string): Item | undefined {
+  const row = deps.db
+    .prepare("SELECT * FROM items WHERE conversation_id = ? AND call_id = ? AND type = 'function_call_output'")
+    .get(conversationId, callId) as unknown as ItemRow | undefined
+  return row ? mapItem(row) : undefined
+}
+
 export function selectItem(deps: ItemStatements, conversationId: string, itemId: string): Item | undefined {
   const row = deps.db.prepare('SELECT * FROM items WHERE conversation_id = ? AND id = ?').get(conversationId, itemId) as unknown as ItemRow | undefined
   return row ? mapItem(row) : undefined
@@ -132,6 +140,64 @@ export function countPendingApprovals(deps: ItemStatements, conversationId: stri
   const row = deps.db.prepare("SELECT COUNT(*) AS n FROM items WHERE conversation_id = ? AND approval_status = 'pending'").get(conversationId) as unknown as
     { n?: unknown } | undefined
   return Number(row?.n ?? 0)
+}
+
+/**
+ * 这一 run 里「有 `function_call`、没有配对 `function_call_output`」的调用 id，按源序。
+ *
+ * 用 `NOT IN` 子查询而不是取回两半再在 JS 里比对：判定与结果在同一个快照里算出来，
+ * 中间不会有人插一条 output 让「该补的」变成「补重了」。
+ */
+export function selectDanglingCalls(deps: ItemStatements, input: { conversationId: string; runId: string }): readonly string[] {
+  const rows = deps.db
+    .prepare(
+      `SELECT call_id FROM items
+        WHERE conversation_id = ? AND run_id = ? AND type = 'function_call' AND call_id IS NOT NULL
+          AND call_id NOT IN (
+            SELECT call_id FROM items
+             WHERE conversation_id = ? AND type = 'function_call_output' AND call_id IS NOT NULL
+          )
+        ORDER BY seq ASC`
+    )
+    .all(input.conversationId, input.runId, input.conversationId) as unknown as Array<{ call_id: string }>
+  return rows.map((row) => row.call_id)
+}
+
+/**
+ * 一批会话的待批条数与最后活动时刻：一条 `GROUP BY` 拿全部，**不是**逐行回查。
+ *
+ * 列表端点最多 200 行，N+1 在这里是 200 次往返；而这两个数本来就能在同一张表上
+ * 一次算出来。占位符按 id 个数生成（SQLite 的参数上限远高于 200）。
+ *
+ * 没有条目的会话不会出现（`GROUP BY` 只给有行的组）：调用方据此回落到 `createdAt`。
+ */
+export function selectConversationActivity(
+  deps: ItemStatements,
+  conversationIds: readonly string[]
+): ReadonlyMap<string, { pendingApprovalCount: number; lastItemAt: number | undefined }> {
+  const activity = new Map<string, { pendingApprovalCount: number; lastItemAt: number | undefined }>()
+  if (conversationIds.length === 0) return activity
+
+  const placeholders = conversationIds.map(() => '?').join(', ')
+  const rows = deps.db
+    .prepare(
+      `SELECT conversation_id AS id,
+              SUM(CASE WHEN approval_status = 'pending' THEN 1 ELSE 0 END) AS pending,
+              MAX(created_at) AS last_at
+         FROM items
+        WHERE conversation_id IN (${placeholders})
+        GROUP BY conversation_id`
+    )
+    .all(...conversationIds) as unknown as Array<{ id: string; pending?: unknown; last_at?: unknown }>
+
+  for (const row of rows) {
+    activity.set(row.id, {
+      pendingApprovalCount: Number(row.pending ?? 0),
+      // `MAX` 在没有行时是 NULL，但 `GROUP BY` 的组至少有一行，所以这里只会是数字。
+      lastItemAt: row.last_at === null || row.last_at === undefined ? undefined : Number(row.last_at),
+    })
+  }
+  return activity
 }
 
 /**

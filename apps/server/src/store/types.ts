@@ -147,6 +147,38 @@ export interface ConversationFilter {
 }
 
 /**
+ * 一轮没能正常收尾时，替它剩下的悬空调用补一条结果。
+ *
+ * 「悬空」＝这一 run 里有 `function_call` 条目、却永远等不到配对的 `function_call_output`
+ * ——被中止的那次调用就是这种。不补的话，投影只能按「没有 output = 正在执行」画，
+ * 历史里那次调用会永远转圈。
+ */
+export interface DanglingCloseOut {
+  readonly conversationId: string
+  readonly runId: string
+  /** 写进 `output` 的那段 JSON 原文（`{"ok":false,"code":"RUN_CANCELLED"}` 这类）。 */
+  readonly output: string
+  /**
+   * 条目层的中止码：只在「本轮被中止、根本没拿到结果」时给（`Cancelled`/`Expired`）。
+   * `Failed` 不给——失败本身已在 run 上有错误码，再给条目一个含混的「中止码」会让
+   * 「模型没看到结果」与「工具报了错」混成一件事。
+   */
+  readonly code?: ErrorCode
+}
+
+/**
+ * 会话列表要的两个派生字段，一次聚合拿到（不许按行回查：列表最多 200 行）。
+ *
+ * `lastItemAt` 是 `MAX(items.created_at)`（epoch ms）；一条条目都没有时缺省，
+ * 由调用方回落到会话自己的 `createdAt`——存储层不替它编时间。
+ */
+export interface ConversationActivity {
+  /** 该会话里 `approval_status === 'pending'` 的条目数；0 是正常值，不是「没查到」。 */
+  readonly pendingApprovalCount: number
+  readonly lastItemAt?: number
+}
+
+/**
  * 已持久化的 SSE 事件。
  *
  * 从 `SseEnvelope` 派生而不是另写一份字段表：与线上形状的差别**只有**协议版本 `v`
@@ -384,6 +416,25 @@ export interface RunStore {
   renameConversation(conversationId: string, title: string, actorId: string): Promise<boolean>
   /** 列会话：`actorId` 缺省列全部；按 `createdAt` 倒序，limit 默认 50、上限 200（与 `list` 同口径）。 */
   listConversations(filter?: ConversationFilter): Promise<readonly ConversationRecord[]>
+  /**
+   * 一批会话的派生字段：待批条数与该会话最后一条条目的时刻。
+   *
+   * 为什么是「一批」而不是「一个」：`GET /conversations` 一次最多返回 200 行，
+   * 逐行回查就是 N+1。实现必须用一条 `GROUP BY` 聚合（sqlite）或一次内存遍历（memory），
+   * 传进来的 id 里查不到条目的那些**不出现在返回值里**（调用方按「没有条目」处理）。
+   */
+  conversationActivity(conversationIds: readonly string[]): Promise<ReadonlyMap<string, ConversationActivity>>
+  /**
+   * 给这一 run 里所有悬空的 `function_call` 补一条 `function_call_output`，返回**这次真的写进去的**。
+   *
+   * 三条约束：
+   * - **幂等**：已有 output 的调用先查出来跳过，不靠唯一索引抛错来兜（同一 run 收口两次
+   *   不该多出条目，也不该往外抛）；
+   * - **只补没结果的**：真跑过并有结果的调用一个字节都不动；
+   * - 一次事务写完，调用方（hub）在写终态**之前**调它，这样任何看见终态的人读 items
+   *   都能看到已收口的调用。
+   */
+  closeDanglingCalls(input: DanglingCloseOut): Promise<readonly Item[]>
   /**
    * 该会话里**尚未收口**的 run，按 `createdAt` 升序取第一条；没有则 `undefined`。
    *

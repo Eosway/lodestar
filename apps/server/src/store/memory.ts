@@ -6,7 +6,9 @@ import type { Item } from '@eosway/lodestar-spec'
 import { RunAlreadyTerminalError } from './errors.js'
 import { EXPIRED_APPROVAL_OUTPUT } from './types.js'
 import type {
+  ConversationActivity,
   ConversationFilter,
+  DanglingCloseOut,
   ConversationRecord,
   InvocationFilter,
   InvocationPage,
@@ -226,6 +228,57 @@ export class MemoryRunStore implements RunStore {
 
   async pendingApprovalCount(conversationId: string): Promise<number> {
     return (this.#items.get(conversationId) ?? []).filter((item) => item.approval_status === 'pending').length
+  }
+
+  /**
+   * 给悬空调用补 output（内存版：查与写之间没有 await，天然在一个「事务」里）。
+   *
+   * 判定与 sqlite 逐条对齐：只看同一 `run_id` 的 `function_call`、按 `seq` 升序、
+   * 已经有 output 的 `call_id` 跳过。
+   */
+  async closeDanglingCalls(input: DanglingCloseOut): Promise<readonly Item[]> {
+    const stored = this.#items.get(input.conversationId) ?? []
+    const answered = new Set(stored.filter((item) => item.type === 'function_call_output').map((item) => item.call_id))
+    const dangling = stored
+      .filter((item) => item.type === 'function_call' && item.run_id === input.runId && item.call_id !== null && !answered.has(item.call_id))
+      .map((item) => item.call_id as string)
+
+    const closed: Item[] = []
+    for (const callId of dangling) {
+      const item = this.#nextItem({
+        conversationId: input.conversationId,
+        runId: input.runId,
+        type: 'function_call_output',
+        callId,
+        payload: { output: input.output, is_error: true, ...(input.code === undefined ? {} : { code: input.code }) },
+      })
+      stored.push(copyItem(item))
+      closed.push(item)
+    }
+    if (closed.length > 0) this.#items.set(input.conversationId, stored)
+    return closed
+  }
+
+  /**
+   * 一次遍历算完一批会话的两个派生字段。
+   *
+   * 与 sqlite 的 `GROUP BY` 同语义：没有条目的会话不出现在返回值里；`lastItemAt` 取
+   * `created_at` 的最大值（不是最后一条的 `seq`——并行工具下两者会分叉）。
+   */
+  async conversationActivity(conversationIds: readonly string[]): Promise<ReadonlyMap<string, ConversationActivity>> {
+    const activity = new Map<string, { pendingApprovalCount: number; lastItemAt: number | undefined }>()
+    for (const conversationId of conversationIds) {
+      const items = this.#items.get(conversationId)
+      if (items === undefined || items.length === 0) continue
+      let pending = 0
+      let lastItemAt: number | undefined
+      for (const item of items) {
+        if (item.approval_status === 'pending') pending += 1
+        if (lastItemAt === undefined || item.created_at > lastItemAt) lastItemAt = item.created_at
+      }
+      activity.set(conversationId, { pendingApprovalCount: pending, lastItemAt })
+    }
+    return activity
   }
 
   /**

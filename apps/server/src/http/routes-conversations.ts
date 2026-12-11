@@ -71,12 +71,28 @@ export function registerConversationRoutes(app: FastifyInstance, options: HttpOp
     }
 
     // 归属过滤发生在查询里（`actorId`），不是取回后再筛：后者会让别人的会话占满 limit 窗口。
-    const items = await options.hub.store.listConversations({
+    const conversations = await options.hub.store.listConversations({
       actorId: identity.actor.id,
       limit,
       includeArchived: query.includeArchived === 'true',
     })
-    return { items }
+
+    // 两个派生字段一次聚合拿到（`GROUP BY`，不是逐行回查）：列表最多 200 行，
+    // 每行一次查询就是 200 次往返，而这个端点会被面板反复轮询。
+    const activity = await options.hub.store.conversationActivity(conversations.map((conversation) => conversation.id))
+
+    return {
+      items: conversations.map((conversation) => {
+        const stats = activity.get(conversation.id)
+        return {
+          ...conversation,
+          // 0 也要在：缺键与「真的没有待批」在客户端是两种状态（前者是版本不匹配）。
+          pendingApprovalCount: stats?.pendingApprovalCount ?? 0,
+          // 没有条目时回落到会话自己的创建时间：列表永远要有一个「最近活动」可排序。
+          updatedAt: new Date(stats?.lastItemAt ?? Date.parse(conversation.createdAt)).toISOString(),
+        }
+      }),
+    }
   })
 
   app.get('/conversations/:conversationId', async (request, reply) => {

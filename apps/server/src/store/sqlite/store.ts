@@ -13,6 +13,8 @@ import type {
   ApprovalDecisionOutcome,
   ApprovalItemDraft,
   ApprovalOutputInput,
+  ConversationActivity,
+  DanglingCloseOut,
   ConversationFilter,
   ConversationRecord,
   InvocationFilter,
@@ -54,7 +56,10 @@ import {
   listItems,
   selectApprovalTarget,
   selectExpiredPendingApprovals,
+  selectConversationActivity,
+  selectDanglingCalls,
   selectItem,
+  selectOutputByCallId,
   selectRunByTriggerItem,
   upsertApprovalItem,
   type ItemStatements,
@@ -502,6 +507,41 @@ export class SqliteRunStore implements RunStore {
 
   async pendingApprovalCount(conversationId: string): Promise<number> {
     return countPendingApprovals(this.#items(), conversationId)
+  }
+
+  /** 一条 `GROUP BY` 拿到整页的两个派生字段（列表端点不许 N+1）。 */
+  async conversationActivity(conversationIds: readonly string[]): Promise<ReadonlyMap<string, ConversationActivity>> {
+    return selectConversationActivity(this.#items(), conversationIds)
+  }
+
+  /**
+   * 给这一 run 的悬空调用补 output：查与写在同一个事务里。
+   *
+   * 「先查再写」而不是「直接 `INSERT OR IGNORE` 一批」：唯一索引能挡住重复，但挡不住
+   * 「本该补的调用顺序」——先查出来的那批按源序排，补出来的条目也按源序落在后面。
+   */
+  async closeDanglingCalls(input: DanglingCloseOut): Promise<readonly Item[]> {
+    let written: readonly Item[] = []
+    this.#write('closeDanglingCalls', () => {
+      written = this.#transaction(() => {
+        const dangling = selectDanglingCalls(this.#items(), { conversationId: input.conversationId, runId: input.runId })
+        if (dangling.length === 0) return []
+        const payload = serializePayload({
+          output: input.output,
+          is_error: true,
+          ...(input.code === undefined ? {} : { code: input.code }),
+        })
+        const at = Date.now()
+        const closed: Item[] = []
+        for (const callId of dangling) {
+          insertOutputIgnore(this.#items(), { conversationId: input.conversationId, runId: input.runId, callId, payload, at })
+          const row = selectOutputByCallId(this.#items(), input.conversationId, callId)
+          if (row !== undefined) closed.push(row)
+        }
+        return closed
+      })
+    })
+    return written
   }
 
   /**
