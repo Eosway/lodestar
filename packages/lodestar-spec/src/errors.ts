@@ -39,6 +39,14 @@ export const ERROR_CODES = [
   'APPROVAL_ALREADY_DECIDED',
   /** 组装出的上下文超过模型窗口：这一轮不发出请求，让调用方先压缩或缩减历史。 */
   'CONTEXT_OVERFLOW',
+  /**
+   * 一轮被中止或到期：那次工具调用的收口码，写在 `function_call_output.payload.code` 上。
+   *
+   * 这是**条目层**的中止标记，不是 HTTP 错误码——它不描述某次请求被拒绝，而是描述「这条结果
+   * 没有拿到真正的输出」。所以 `ERROR_HTTP_STATUS` 落默认 500 那一档，没有专用响应；
+   * 前端看到它就把这一步渲染成「已中止」，而不是「工具失败，可重试」。
+   */
+  'RUN_CANCELLED',
 ] as const
 
 export type ErrorCode = (typeof ERROR_CODES)[number]
@@ -74,6 +82,11 @@ export const ERROR_HTTP_STATUS: Record<ErrorCode, number> = {
    * 而正确的动作是压缩历史或减少注入——两者的处置路径不同。
    */
   CONTEXT_OVERFLOW: 413,
+  /**
+   * 条目层中止标记（见 `ERROR_CODES` 里的同名注释）：没有专用的 wire 响应，
+   * 真要映射就落默认 500，与「内部没预料到的错误」同理——它本来就不该由 HTTP 通道表达。
+   */
+  RUN_CANCELLED: 500,
 }
 
 /**

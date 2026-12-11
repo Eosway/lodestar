@@ -20,6 +20,8 @@
  * 不做静默忽略，也不补默认值——空串不是 NULL 的替身，缺键不是 `false` 的替身。
  */
 
+import { ERROR_CODES, type ErrorCode } from './errors.js'
+
 export const ITEM_TYPES = ['message', 'function_call', 'function_call_output', 'system', 'summary', 'reasoning'] as const
 
 export type ItemType = (typeof ITEM_TYPES)[number]
@@ -70,7 +72,11 @@ export type ItemPayload =
   | { content: string }
   /** function_call：`arguments` 是 JSON 字符串原样，**不是**对象。`call_id` 在行上。 */
   | { name: string; arguments: string }
-  | { output: string; is_error: boolean; truncated?: boolean }
+  /**
+   * function_call_output：`elapsedMs`/`waitMs` 是这次调用的计时（与 SSE `tool.end` 同源），
+   * `code` 只在「本轮被中止、没拿到真正输出」时出现。
+   */
+  | { output: string; is_error: boolean; truncated?: boolean; elapsedMs?: number; waitMs?: number; code?: ErrorCode }
   /** reasoning：照 OpenAI 的 reasoning item；默认不注入上下文（`06` §2.2）。 */
   | { summary?: string; encrypted_content?: string }
   /** summary：`uptoSeq` 是这段摘要覆盖到的源序（含），不是摘要自身的 seq。 */
@@ -125,7 +131,7 @@ const ITEM_FIELDS = [
 const PAYLOAD_FIELDS: Record<ItemType, readonly string[]> = {
   message: ['content'],
   function_call: ['name', 'arguments'],
-  function_call_output: ['output', 'is_error', 'truncated'],
+  function_call_output: ['output', 'is_error', 'truncated', 'elapsedMs', 'waitMs', 'code'],
   system: ['content', 'sections', 'toolsAdded', 'toolsRemoved'],
   summary: ['content', 'uptoSeq', 'model'],
   reasoning: ['summary', 'encrypted_content'],
@@ -197,6 +203,12 @@ function requireCount(record: Record<string, unknown>, key: string, path: string
   return value
 }
 
+/** 可选的非负整数：缺键就返回 `undefined`，有值就必须是计数（毫秒也走这条）。 */
+function optionalCount(record: Record<string, unknown>, key: string, path: string): number | undefined {
+  if (record[key] === undefined) return undefined
+  return requireCount(record, key, path)
+}
+
 /**
  * 可空字符串列：`null` 是合法值（列可为空），但**键必须存在**。
  *
@@ -258,6 +270,14 @@ function parsePayload(type: ItemType, value: unknown): ItemPayload {
       requireString(payload, 'output', path)
       requireBoolean(payload, 'is_error', path)
       optionalBoolean(payload, 'truncated', path)
+      // 计时：非负整数毫秒。`waitMs` 没用过确认时不写这个键（不是 0），两者都可选。
+      optionalCount(payload, 'elapsedMs', path)
+      optionalCount(payload, 'waitMs', path)
+      // 中止码：必须是我们认识的码。不认识的码等于写端编了一个新状态，读端只能猜。
+      const code = optionalString(payload, 'code', path)
+      if (code !== undefined && !(ERROR_CODES as readonly string[]).includes(code)) {
+        fail(at(path, 'code'), 'one of ERROR_CODES (an unknown code is OUTPUT_INVALID)', code)
+      }
       return payload as ItemPayload
     }
     case 'system': {

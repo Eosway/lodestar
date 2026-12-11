@@ -271,6 +271,47 @@ describe('item error codes', () => {
   })
 })
 
+describe('function_call_output timing and abort code', () => {
+  const outputOf = (payload: spec.ItemPayload, overrides: Partial<spec.Item> = {}) =>
+    itemOf('function_call_output', payload, { call_id: 'call-1', ...overrides })
+
+  it('accepts the three new keys and reads them back unchanged', () => {
+    const payload = { output: 'cancelled before the call left', is_error: true, elapsedMs: 12, waitMs: 0, code: 'RUN_CANCELLED' }
+    const parsed = spec.parseItem(outputOf(payload as spec.ItemPayload))
+
+    expect(parsed.payload).toStrictEqual(payload)
+    // 键必须在：`stripped` 与 `undefined` 是两件事，`toStrictEqual` 已经钉住了。
+    expect(Object.keys(parsed.payload as object).sort()).toStrictEqual(['code', 'elapsedMs', 'is_error', 'output', 'waitMs'])
+  })
+
+  it('accepts RUN_CANCELLED as the abort code and rejects a code outside ERROR_CODES', () => {
+    // 中止码写的是「这一轮被中止」，不是某次 HTTP 请求被拒——词表就是 ERROR_CODES。
+    expect(() => spec.parseItem(outputOf({ output: 'x', is_error: true, code: 'RUN_CANCELLED' }))).not.toThrow()
+    expect(spec.ERROR_CODES).toContain('RUN_CANCELLED')
+
+    expect(() => spec.parseItem(outputOf({ output: 'x', is_error: true, code: 'NOPE' as spec.ErrorCode }))).toThrow(
+      /^payload\.code: expected one of ERROR_CODES \(an unknown code is OUTPUT_INVALID\), got string "NOPE"$/
+    )
+  })
+
+  it('rejects negative and fractional timings instead of coercing them', () => {
+    expect(() => spec.parseItem(outputOf({ output: 'x', is_error: false, elapsedMs: -1 }))).toThrow(
+      /^payload\.elapsedMs: expected non-negative integer, got number -1$/
+    )
+    expect(() => spec.parseItem(outputOf({ output: 'x', is_error: false, waitMs: 1.5 }))).toThrow(
+      /^payload\.waitMs: expected non-negative integer, got number 1\.5$/
+    )
+  })
+
+  it('still accepts an old output payload without the three keys', () => {
+    const parsed = spec.parseItem(outputOf({ output: '{"code":0}', is_error: false, truncated: false }))
+
+    expect(parsed.payload).toStrictEqual({ output: '{"code":0}', is_error: false, truncated: false })
+    expect(Object.hasOwn(parsed.payload as object, 'elapsedMs')).toBe(false)
+    expect(Object.hasOwn(parsed.payload as object, 'code')).toBe(false)
+  })
+})
+
 describe('vocabularies', () => {
   it('item types are the six of the design, in order', () => {
     // 顺序也是契约的一部分：`06` §2.1 用这个顺序列 type，错误消息与文档都照它排。

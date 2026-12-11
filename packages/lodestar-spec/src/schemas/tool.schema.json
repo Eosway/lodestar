@@ -213,7 +213,8 @@
               "ITEM_NOT_FOUND",
               "APPROVAL_NOT_FOUND",
               "APPROVAL_ALREADY_DECIDED",
-              "CONTEXT_OVERFLOW"
+              "CONTEXT_OVERFLOW",
+              "RUN_CANCELLED"
             ]
           }
         }
