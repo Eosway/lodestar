@@ -100,7 +100,9 @@ export function toAgentTool(tool: RegisteredTool, ctx: RuntimeContext): AgentToo
           text,
           Buffer.byteLength(text, 'utf8'),
           false,
-          projectToolResult(undefined, tool.manifest.kind)
+          projectToolResult(undefined, tool.manifest.kind),
+          // 计时与 `tool.end` 读的是同一个对象：落库的耗时和事件里的耗时不会各算一份。
+          failureDetails
         )
         return {
           content: [{ type: 'text' as const, text }],
@@ -116,10 +118,11 @@ export function toAgentTool(tool: RegisteredTool, ctx: RuntimeContext): AgentToo
       // `waitMs` 只有跑过确认闸门的调用才非 0：翻译层据此在 `tool.end` 里说明「其中多少时间在等人」。
       // `chart` 是有界投影（≤200 点），原样放行：翻译层直接装进事件，不做二次处理。
       // 形状声明在 `tool-details.ts`，读方（`stream/translate.ts`）引同一份：这里改名就编译报错。
+      // 计时只造一份：`details` 里给 pi，同一个对象也给 recorder，落库值与事件值不可能分叉。
+      const timing = { elapsedMs: result.elapsedMs, waitMs: result.waitMs }
       const details: AgentToolDetails = {
         auditId: result.auditId,
-        elapsedMs: result.elapsedMs,
-        waitMs: result.waitMs,
+        ...timing,
         truncated: clamped.truncated,
         ...(result.chart === undefined ? {} : { chart: result.chart }),
       }
@@ -131,7 +134,9 @@ export function toAgentTool(tool: RegisteredTool, ctx: RuntimeContext): AgentToo
         text,
         Buffer.byteLength(text, 'utf8'),
         clamped.truncated,
-        projectToolResult(result.data, tool.manifest.kind)
+        projectToolResult(result.data, tool.manifest.kind),
+        // 就是上面 `details` 里的那一份计时（同一个对象），`tool.end` 读的也是它。
+        timing
       )
 
       return {

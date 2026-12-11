@@ -33,8 +33,17 @@ export interface ToolResultRecorder {
    * 记录模型当轮看到的工具结果正文。同一 toolCallId 只记一次；后到者覆盖。
    * `bytes` 是文本的真实 UTF-8 字节数（不是字符数）；`truncated` 沿用 clamp 的判定；
    * `projection` 是同一次调用产出的保结构投影，供历史注入使用（回放只渲染它，不回灌正文）。
+   * `timing` 与 SSE `tool.end` 的 `elapsedMs`/`waitMs` 同源（同一份 `runTool` 结果，不另算），
+   * 供宿主把它落进 `function_call_output`，历史过程块才能显示「每个工具耗时 / 其中多少在等人」。
    */
-  recordModelVisibleText(toolCallId: string, text: string, bytes: number, truncated: boolean, projection?: ToolResultProjection): void
+  recordModelVisibleText(
+    toolCallId: string,
+    text: string,
+    bytes: number,
+    truncated: boolean,
+    projection?: ToolResultProjection,
+    timing?: { readonly elapsedMs: number; readonly waitMs: number }
+  ): void
 }
 
 /**

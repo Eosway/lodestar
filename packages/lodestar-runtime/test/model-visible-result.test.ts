@@ -61,6 +61,25 @@ function textOf(result: { content: { type: string; text?: string }[] }): string 
   return result.content[0]?.text ?? ''
 }
 
+/** 只看计时：老的五参实现仍可用，这个 spy 多收第 6 个参数。 */
+function timingRecorder(): ToolResultRecorder & { readonly calls: { toolCallId: string; timing?: { elapsedMs: number; waitMs: number } }[] } {
+  const calls: { toolCallId: string; timing?: { elapsedMs: number; waitMs: number } }[] = []
+  return {
+    calls,
+    recordModelVisibleText(toolCallId, _text, _bytes, _truncated, _projection, timing) {
+      calls.push({ toolCallId, timing })
+    },
+  }
+}
+
+/** 让同一次返回值走一遍翻译层，拿到 `tool.end` 载荷：计时的两个来源才可以逐字段对比。 */
+function endOf(toolCallId: string, toolName: string, isError: boolean, result: unknown): Record<string, unknown> {
+  type PiEvent = Parameters<EventTranslator['translate']>[0]
+  const translator = new EventTranslator({ runId: 'run-1', now: () => new Date('2026-12-10T00:00:00+08:00') })
+  const [end] = translator.translate({ type: 'tool_execution_end', toolCallId, toolName, isError, result, durationMs: 2400 } as unknown as PiEvent)
+  return end?.payload as Record<string, unknown>
+}
+
 describe('model-visible tool result channel', () => {
   it('records exactly the text the model receives, with its UTF-8 byte count', async () => {
     const recorder = spyRecorder()
@@ -157,5 +176,70 @@ describe('model-visible tool result channel', () => {
     // 事件流里不得出现结果正文，哪怕只是一段标记。
     expect(JSON.stringify(envelopes)).not.toContain(sentinel)
     expect(JSON.stringify(envelopes)).not.toContain('modelVisible')
+  })
+
+  it('hands the recorder the same elapsed time the tool.end event reports', async () => {
+    const recorder = timingRecorder()
+    let clock = 1_000_000
+    const ctx: RuntimeContext = {
+      ...buildContext(dataTransport({ code: 0, data: { total: 1 } }), recorder),
+      now: () => clock,
+      transport: {
+        async request() {
+          clock += 12
+          return { status: 200, data: { code: 0, data: { total: 1 } } }
+        },
+      },
+    }
+
+    const result = await toAgentTool(ctx.registry.values()[0], ctx).execute('call-1', {})
+    const end = endOf('call-1', 'alarm.query', false, result)
+
+    expect(recorder.calls).toHaveLength(1)
+    expect(recorder.calls[0]?.timing).toStrictEqual({ elapsedMs: 12, waitMs: 0 })
+    // 逐字段同源：落库的耗时就是事件里的耗时，不是另算的一份，也不是 0。
+    expect(end.elapsedMs).toBe(recorder.calls[0]?.timing?.elapsedMs)
+    expect(end.elapsedMs).toBe(12)
+    expect(end.waitMs).toBe(recorder.calls[0]?.timing?.waitMs)
+  })
+
+  it('hands the recorder the same timing on the failure arm', async () => {
+    const recorder = timingRecorder()
+    let clock = 2_000_000
+    const ctx: RuntimeContext = {
+      ...buildContext(dataTransport({ code: 0 }), recorder),
+      now: () => clock,
+      transport: {
+        async request() {
+          clock += 7
+          throw new Error('upstream down')
+        },
+      },
+    }
+
+    const result = await toAgentTool(ctx.registry.values()[0], ctx).execute('call-bad', {})
+    const end = endOf('call-bad', 'alarm.query', true, result)
+
+    expect(result.isError).toBe(true)
+    expect(recorder.calls[0]?.timing).toStrictEqual({ elapsedMs: 7, waitMs: 0 })
+    expect(end.elapsedMs).toBe(7)
+    // 失败臂的 `waitMs` 与 `details.waitMs`、`tool.end.waitMs` 三处必须是同一个数。
+    expect((result.details as { waitMs: number }).waitMs).toBe(recorder.calls[0]?.timing?.waitMs)
+    expect(end.waitMs).toBe(0)
+  })
+
+  it('still works for a recorder that only implements the five original parameters', async () => {
+    const seen: { text: string; bytes: number }[] = []
+    // 老签名：不声明第 6 个参数。接口是「可选末位参数」，这类实现必须继续能装配、继续被调用。
+    const legacy: ToolResultRecorder = {
+      recordModelVisibleText(_toolCallId, text, bytes) {
+        seen.push({ text, bytes })
+      },
+    }
+    const ctx = buildContext(dataTransport({ code: 0, data: { total: 2 } }), legacy)
+
+    const result = await toAgentTool(ctx.registry.values()[0], ctx).execute('call-legacy', {})
+
+    expect(seen).toStrictEqual([{ text: textOf(result), bytes: Buffer.byteLength(textOf(result), 'utf8') }])
   })
 })
