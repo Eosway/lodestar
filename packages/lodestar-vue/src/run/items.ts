@@ -1,4 +1,5 @@
 import type { Item } from '@eosway/lodestar-client/contract'
+import type { ToolChartPayload } from '@eosway/lodestar-spec'
 
 import type { LodestarMessage, LodestarToolState } from '../types.js'
 
@@ -105,6 +106,8 @@ export function projectItems(items: readonly Item[]): ItemsProjection {
       ...(result !== undefined && typeof result.elapsedMs === 'number' ? { elapsedMs: result.elapsedMs } : {}),
       // `waitMs` 只在真的等过人时才有：库里没这个键 = 没等过，与 0 是两回事。
       ...(result !== undefined && typeof result.waitMs === 'number' && result.waitMs > 0 ? { waitMs: result.waitMs } : {}),
+      // 图表与耗时同源（都在收口 output 的载荷里）。条目是重放唯一来源：这里不挂，历史会话就画不出图。
+      ...(result?.chart === undefined ? {} : { chart: result.chart as ToolChartPayload }),
       ...(code === undefined ? {} : { code }),
       ...originOf(item),
     })

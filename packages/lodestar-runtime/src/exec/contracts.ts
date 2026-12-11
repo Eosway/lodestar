@@ -42,7 +42,12 @@ export interface ToolResultRecorder {
     bytes: number,
     truncated: boolean,
     projection?: ToolResultProjection,
-    timing?: { readonly elapsedMs: number; readonly waitMs: number }
+    timing?: { readonly elapsedMs: number; readonly waitMs: number },
+    /**
+     * 给界面画的投影，与 `tool.end.chart` 同源。条目是历史重建的唯一来源：
+     * 它不在这里交出去，重放就永远画不出这张图。失败臂没有它。
+     */
+    chart?: ToolChartPayload
   ): void
 }
 

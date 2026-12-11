@@ -2913,6 +2913,36 @@ describe('multi-turn: the conversation id, accumulation across rounds, and resto
       scope.stop()
     })
 
+    it('draws the chart a replayed conversation carries on its function_call_output', async () => {
+      // 历史会话只读条目：图不挂在条目里，重放就是一张没有图的卡（这正是面板 0.3.2 报的那个问题）。
+      const chart = { kind: 'line' as const, x: ['12-01', '12-02'], series: [{ name: '告警数', y: [3, 5] }] }
+      const { client } = conversationClient({
+        listItems: async () => ({
+          items: [
+            anItem({ id: 'msg-1', seq: 1, role: 'user', payload: { content: '近三天趋势' } }),
+            anItem({ id: 'fc-1', seq: 2, type: 'function_call', role: null, call_id: 'call-1', payload: { name: 'alarm.trend', arguments: '{}' } }),
+            anItem({
+              id: 'fco-1',
+              seq: 3,
+              type: 'function_call_output',
+              role: null,
+              call_id: 'call-1',
+              payload: { output: '{"ok":true}', is_error: false, chart },
+            }),
+          ],
+          nextAfter: 3,
+        }),
+      })
+      const { run, scope } = mount(client)
+
+      await run.restoreConversation('c1')
+
+      expect(run.tools.value).toHaveLength(1)
+      expect(run.tools.value[0]?.status).toBe('ok')
+      expect(run.tools.value[0]?.chart).toEqual(chart)
+      scope.stop()
+    })
+
     it('refuses a run that belongs to another conversation, and leaves the screen untouched', async () => {
       const { client, spied } = conversationClient({
         listItems: async () => ({

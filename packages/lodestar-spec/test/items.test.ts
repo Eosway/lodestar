@@ -303,6 +303,48 @@ describe('function_call_output timing and abort code', () => {
     )
   })
 
+  it('accepts a chart projection and reads it back unchanged', () => {
+    const chart = {
+      kind: 'line' as const,
+      title: '近 7 天',
+      xLabel: '日期',
+      yLabel: '台数',
+      x: ['12-01', '12-02', '12-03'],
+      series: [{ name: '已恢复', y: [1, 2, null] }],
+      truncated: true as const,
+    }
+    const payload = { output: '{"ok":true}', is_error: false, chart }
+    const parsed = spec.parseItem(outputOf(payload as spec.ItemPayload))
+
+    expect(parsed.payload).toStrictEqual(payload)
+    expect(Object.keys(parsed.payload as object).sort()).toStrictEqual(['chart', 'is_error', 'output'])
+  })
+
+  it('rejects a chart whose kind is outside UI_CHART_KINDS, whose x has a boolean, or whose y has a string', () => {
+    const base = { kind: 'line' as const, x: ['a'], series: [{ name: 's', y: [1] }] }
+    const withChart = (chart: unknown) => outputOf({ output: 'x', is_error: false, chart } as spec.ItemPayload)
+
+    expect(() => spec.parseItem(withChart({ ...base, kind: 'radar' }))).toThrow(
+      /^payload\.chart\.kind: expected one of UI_CHART_KINDS \(line \| bar \| pie \| scatter\), got string "radar"$/
+    )
+    expect(() => spec.parseItem(withChart({ ...base, x: [true] }))).toThrow(/^payload\.chart\.x\[0\]: expected string or number, got boolean true$/)
+    expect(() => spec.parseItem(withChart({ ...base, series: [{ name: 's', y: ['1'] }] }))).toThrow(
+      /^payload\.chart\.series\[0\]\.y\[0\]: expected number or null, got string "1"$/
+    )
+  })
+
+  it('rejects truncated:false and a chart longer than the point ceiling', () => {
+    const base = { kind: 'line' as const, x: ['a'], series: [{ name: 's', y: [1] }] }
+    const withChart = (chart: unknown) => outputOf({ output: 'x', is_error: false, chart } as spec.ItemPayload)
+
+    expect(() => spec.parseItem(withChart({ ...base, truncated: false }))).toThrow(
+      /^payload\.chart\.truncated: expected true when present \(false and absent mean the same thing\), got boolean false$/
+    )
+    expect(() => spec.parseItem(withChart({ ...base, x: Array.from({ length: 201 }, (_, i) => i) }))).toThrow(
+      /^payload\.chart\.x: expected at most 200 points, got number 201$/
+    )
+  })
+
   it('still accepts an old output payload without the three keys', () => {
     const parsed = spec.parseItem(outputOf({ output: '{"code":0}', is_error: false, truncated: false }))
 

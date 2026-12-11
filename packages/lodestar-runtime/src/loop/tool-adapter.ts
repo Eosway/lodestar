@@ -136,7 +136,9 @@ export function toAgentTool(tool: RegisteredTool, ctx: RuntimeContext): AgentToo
         clamped.truncated,
         projectToolResult(result.data, tool.manifest.kind),
         // 就是上面 `details` 里的那一份计时（同一个对象），`tool.end` 读的也是它。
-        timing
+        timing,
+        // 同一张图：面板从条目重放要画它，事件流那份只是实时用。
+        details.chart
       )
 
       return {

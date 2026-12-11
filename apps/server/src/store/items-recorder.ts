@@ -1,5 +1,5 @@
 import type { ToolCallRecorder, ToolResultRecorder } from '@eosway/lodestar-runtime'
-import type { Item } from '@eosway/lodestar-spec'
+import type { Item, ToolChartPayload } from '@eosway/lodestar-spec'
 
 import type { RunStore } from './types.js'
 
@@ -127,7 +127,8 @@ export function createItemsRecorder(options: ItemsRecorderOptions): ItemsRecorde
           _bytes: number,
           truncated: boolean,
           _projection?: unknown,
-          timing?: { readonly elapsedMs: number; readonly waitMs: number }
+          timing?: { readonly elapsedMs: number; readonly waitMs: number },
+          chart?: ToolChartPayload
         ): void {
           enqueue(runId, async () => {
             const conversationId = await conversationOf(runId)
@@ -156,6 +157,8 @@ export function createItemsRecorder(options: ItemsRecorderOptions): ItemsRecorde
                 elapsedMs: timing === undefined ? 0 : timing.elapsedMs,
                 // 确认等待只在真的等过时出现：没走过确认的调用不该凭空多一个 `waitMs: 0`。
                 ...(timing !== undefined && timing.waitMs > 0 ? { waitMs: timing.waitMs } : {}),
+                // 图表只跟成功的结果走：失败臂没有结果可画，图是展示投影、不是错误详情。
+                ...(chart === undefined || ok === false ? {} : { chart }),
               },
             })
             options.onAppended?.(item)

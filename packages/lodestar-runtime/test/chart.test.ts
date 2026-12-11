@@ -316,6 +316,35 @@ describe('runTool carries the chart on tool.end', () => {
     expect(events[0]?.payload).toMatchObject({ ok: true, chart: { kind: 'line', x: ['12-01', '12-02'] } })
   })
 
+  it('hands the same chart object to the recorder that tool.end carries', async () => {
+    // 条目是历史重建的唯一来源：图不交给 recorder，重放就永远画不出来。
+    // `toBe` 而不是 `toEqual`：两者必须同源，各算一份就会出现「实时有图、重放没有」。
+    const recorded: unknown[] = []
+    const { ctx } = harness(chartManifest)
+    const withRecorder: RuntimeContext = {
+      ...ctx,
+      toolResultRecorder: {
+        recordModelVisibleText(_id, _text, _bytes, _truncated, _projection, _timing, chart) {
+          recorded.push(chart)
+        },
+      },
+    }
+    const agentTool = toAgentTool(ctx.registry.get('alarm.trend')!, withRecorder)
+
+    const executed = await agentTool.execute('call-1', {})
+
+    expect(recorded).toHaveLength(1)
+    expect(recorded[0]).toEqual({
+      kind: 'line',
+      title: '近三日告警数',
+      x: ['12-01', '12-02'],
+      series: [{ name: '告警数', y: [790, 12] }],
+      xLabel: '日期',
+      yLabel: '条',
+    })
+    expect(recorded[0]).toBe((executed.details as Record<string, unknown>).chart)
+  })
+
   it('passes no chart for a failed call: there is no result to draw', async () => {
     const { ctx } = harness(chartManifest)
     const translator = new EventTranslator({ runId: 'run-1', registry: ctx.registry })

@@ -188,6 +188,49 @@ describe('function_call_output carries the tool timing', () => {
   })
 })
 
+describe('the chart projection rides on the output payload', () => {
+  const chart = { kind: 'line' as const, x: ['12-01', '12-02'], series: [{ name: '告警数', y: [3, 5] }] }
+
+  it('writes chart into the payload so a replayed conversation can draw it', async () => {
+    const store = new MemoryRunStore()
+    await store.createConversationWithSystem(conversation('conv-1'), {
+      conversationId: 'conv-1',
+      runId: null,
+      type: 'system',
+      payload: { content: '你是航标' },
+    })
+    await store.create({ id: 'run-1', actorId: 'u1', status: 'Running', createdAt: AT, conversationId: 'conv-1' })
+    const items = createItemsRecorder({ store })
+    items.noteOutcome('run-1', 'call-1', true)
+
+    items.toolResult('run-1').recordModelVisibleText('call-1', '{"ok":true}', 11, false, undefined, undefined, chart)
+    await waitFor(async () => (await itemsOf(store, 'conv-1')).some((item) => item.type === 'function_call_output'))
+
+    const output = (await itemsOf(store, 'conv-1')).find((item) => item.type === 'function_call_output')
+    expect(output?.payload.chart).toEqual(chart)
+  })
+
+  it('drops chart on a failed call: there is no result to draw', async () => {
+    const store = new MemoryRunStore()
+    await store.createConversationWithSystem(conversation('conv-1'), {
+      conversationId: 'conv-1',
+      runId: null,
+      type: 'system',
+      payload: { content: '你是航标' },
+    })
+    await store.create({ id: 'run-1', actorId: 'u1', status: 'Running', createdAt: AT, conversationId: 'conv-1' })
+    const items = createItemsRecorder({ store })
+    items.noteOutcome('run-1', 'call-1', false)
+
+    items.toolResult('run-1').recordModelVisibleText('call-1', 'RUN_FAILED: boom', 16, false, undefined, undefined, chart)
+    await waitFor(async () => (await itemsOf(store, 'conv-1')).some((item) => item.type === 'function_call_output'))
+
+    const output = (await itemsOf(store, 'conv-1')).find((item) => item.type === 'function_call_output')
+    expect(output?.payload.is_error).toBe(true)
+    expect(Object.hasOwn(output?.payload ?? {}, 'chart')).toBe(false)
+  })
+})
+
 describe('a round that ends badly closes its dangling call', () => {
   it('cancelled: writes one RUN_CANCELLED output, visible the moment the terminal is committed', async () => {
     const tools = toolkit()

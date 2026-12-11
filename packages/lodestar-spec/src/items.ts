@@ -21,6 +21,8 @@
  */
 
 import { ERROR_CODES, type ErrorCode } from './errors.js'
+import type { ToolChartPayload } from './events.js'
+import { UI_CHART_KINDS } from './ui.js'
 
 export const ITEM_TYPES = ['message', 'function_call', 'function_call_output', 'system', 'summary', 'reasoning'] as const
 
@@ -76,7 +78,21 @@ export type ItemPayload =
    * function_call_output：`elapsedMs`/`waitMs` 是这次调用的计时（与 SSE `tool.end` 同源），
    * `code` 只在「本轮被中止、没拿到真正输出」时出现。
    */
-  | { output: string; is_error: boolean; truncated?: boolean; elapsedMs?: number; waitMs?: number; code?: ErrorCode }
+  | {
+      output: string
+      is_error: boolean
+      truncated?: boolean
+      elapsedMs?: number
+      waitMs?: number
+      code?: ErrorCode
+      /**
+       * 给界面画的投影（≤200 点），与 `tool.end.chart` 同源。
+       *
+       * 条目是回放的唯一来源：事件流里那张图不落条目，历史会话就永远画不出来。
+       * 模型侧不读它——组装只取 `output` 与 `is_error`。
+       */
+      chart?: ToolChartPayload
+    }
   /** reasoning：照 OpenAI 的 reasoning item；默认不注入上下文（`06` §2.2）。 */
   | { summary?: string; encrypted_content?: string }
   /** summary：`uptoSeq` 是这段摘要覆盖到的源序（含），不是摘要自身的 seq。 */
@@ -131,7 +147,7 @@ const ITEM_FIELDS = [
 const PAYLOAD_FIELDS: Record<ItemType, readonly string[]> = {
   message: ['content'],
   function_call: ['name', 'arguments'],
-  function_call_output: ['output', 'is_error', 'truncated', 'elapsedMs', 'waitMs', 'code'],
+  function_call_output: ['output', 'is_error', 'truncated', 'elapsedMs', 'waitMs', 'code', 'chart'],
   system: ['content', 'sections', 'toolsAdded', 'toolsRemoved'],
   summary: ['content', 'uptoSeq', 'model'],
   reasoning: ['summary', 'encrypted_content'],
@@ -248,6 +264,55 @@ function nullableId(record: Record<string, unknown>, key: string, path: string):
   return value
 }
 
+/** 单图点数上限：与运行时截断口径一致（`tool.end.chart` 也按 200 点封顶）。 */
+const CHART_MAX_POINTS = 200
+
+/**
+ * 图表投影的形状校验。
+ *
+ * 严格校验的理由与计时字段不同：这张图会被面板直接画出来，形状写错不是「少一个数」，
+ * 而是画错一张图。`truncated` 只接受 `true`——`false` 与「没截断」是同一件事，多一种写法
+ * 就多一种读端要处理的状态。
+ */
+function parseChart(record: Record<string, unknown>, path: string): void {
+  const value = record.chart
+  if (value === undefined) return
+  const chart = asRecord(value, at(path, 'chart'))
+  const chartPath = at(path, 'chart')
+
+  const kind = chart.kind
+  if (typeof kind !== 'string' || !(UI_CHART_KINDS as readonly string[]).includes(kind)) {
+    fail(at(chartPath, 'kind'), `one of UI_CHART_KINDS (${UI_CHART_KINDS.join(' | ')})`, kind)
+  }
+  optionalString(chart, 'title', chartPath)
+  optionalString(chart, 'xLabel', chartPath)
+  optionalString(chart, 'yLabel', chartPath)
+  if (chart.truncated !== undefined && chart.truncated !== true) {
+    fail(at(chartPath, 'truncated'), 'true when present (false and absent mean the same thing)', chart.truncated)
+  }
+
+  const x = chart.x
+  if (!Array.isArray(x)) fail(at(chartPath, 'x'), 'array of string or number', x)
+  if (x.length > CHART_MAX_POINTS) fail(at(chartPath, 'x'), `at most ${CHART_MAX_POINTS} points`, x.length)
+  for (const [index, point] of x.entries()) {
+    if (typeof point !== 'string' && typeof point !== 'number') fail(at(chartPath, `x[${index}]`), 'string or number', point)
+  }
+
+  const series = chart.series
+  if (!Array.isArray(series)) fail(at(chartPath, 'series'), 'array of {name, y}', series)
+  for (const [index, entry] of series.entries()) {
+    const seriesPath = at(chartPath, `series[${index}]`)
+    const item = asRecord(entry, seriesPath)
+    requireString(item, 'name', seriesPath)
+    const ys = item.y
+    if (!Array.isArray(ys)) fail(at(seriesPath, 'y'), 'array of number or null', ys)
+    if (ys.length > CHART_MAX_POINTS) fail(at(seriesPath, 'y'), `at most ${CHART_MAX_POINTS} points`, ys.length)
+    for (const [pointIndex, point] of ys.entries()) {
+      if (point !== null && typeof point !== 'number') fail(at(seriesPath, `y[${pointIndex}]`), 'number or null', point)
+    }
+  }
+}
+
 function parsePayload(type: ItemType, value: unknown): ItemPayload {
   const path = 'payload'
   const payload = asRecord(value, path)
@@ -278,6 +343,7 @@ function parsePayload(type: ItemType, value: unknown): ItemPayload {
       if (code !== undefined && !(ERROR_CODES as readonly string[]).includes(code)) {
         fail(at(path, 'code'), 'one of ERROR_CODES (an unknown code is OUTPUT_INVALID)', code)
       }
+      parseChart(payload, path)
       return payload as ItemPayload
     }
     case 'system': {
