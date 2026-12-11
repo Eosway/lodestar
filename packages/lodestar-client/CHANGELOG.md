@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.3.3](https://github.com/Eosway/lodestar/compare/lodestar-client@0.3.2...lodestar-client@0.3.3) (2026-12-11)
+
+_`ConversationSummary` gains `pendingApprovalCount` and `updatedAt`, so a list row can badge waiting approvals and last activity without reading items._
+
+### Features
+
+- anchor tool cards to their item and load the whole history ([ea4ddbf](https://github.com/Eosway/lodestar/commit/ea4ddbf7734af284a77c38089a27b8eb055a5939))
+
 ## [0.3.2](https://github.com/Eosway/lodestar/compare/lodestar-client@0.3.1...lodestar-client@0.3.2) (2026-12-11)
 
 _No wire or type changes: the client is republished so `@eosway/lodestar-vue` can pin the matching 0.3.2 build._

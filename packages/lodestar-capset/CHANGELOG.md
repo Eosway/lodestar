@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.3.3](https://github.com/Eosway/lodestar/compare/lodestar-capset@0.3.2...lodestar-capset@0.3.3) (2026-12-11)
+
+_No public changes in this patch: the asset format is untouched, and it republishes so the six packages stay on one version._
+
 ## [0.3.2](https://github.com/Eosway/lodestar/compare/lodestar-capset@0.3.1...lodestar-capset@0.3.2) (2026-12-11)
 
 _The capability surface is unchanged; this release exists so the packaged dependency graph carries a single 0.3.2 everywhere._

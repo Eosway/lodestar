@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.3.3](https://github.com/Eosway/lodestar/compare/lodestar-spec@0.3.2...lodestar-spec@0.3.3) (2026-12-11)
+
+_The wire types grow two additive keys: `function_call_output` now carries `elapsedMs`/`waitMs`/`code` and, on a successful call, the same bounded `chart` projection the live stream shows. Old payloads parse unchanged._
+
+### Features
+
+- let a tool output carry its timing and an abort code ([6383766](https://github.com/Eosway/lodestar/commit/6383766d85b3029d1d213059b9e83a5b2e43e164))
+- carry the chart projection on function_call_output ([89eab08](https://github.com/Eosway/lodestar/commit/89eab08f842ab914999ec119b84d656489b97876))
+
 ## [0.3.2](https://github.com/Eosway/lodestar/compare/lodestar-spec@0.3.1...lodestar-spec@0.3.2) (2026-12-11)
 
 _The published protocol shape is unchanged in this patch; it is republished so the 0.3.2 line stays in lockstep with the packages that carry it._

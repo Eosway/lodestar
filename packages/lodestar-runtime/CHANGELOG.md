@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.3.3](https://github.com/Eosway/lodestar/compare/lodestar-runtime@0.3.2...lodestar-runtime@0.3.3) (2026-12-11)
+
+_The recorder seam passes the timing object and the chart projection through to whoever stores the row, so a replayed conversation can show what the stream showed._
+
+### Features
+
+- hand the tool result recorder the same timing tool.end reports ([4cf5c9c](https://github.com/Eosway/lodestar/commit/4cf5c9cc21ea255b6260855e2c42a7d674b8efcd))
+- carry the chart projection on function_call_output ([89eab08](https://github.com/Eosway/lodestar/commit/89eab08f842ab914999ec119b84d656489b97876))
+
 ## [0.3.2](https://github.com/Eosway/lodestar/compare/lodestar-runtime@0.3.1...lodestar-runtime@0.3.2) (2026-12-11)
 
 _No public changes: the runtime is republished so `@eosway/lodestar-core`, `@eosway/lodestar-capset` and `@eosway/lodestar-spec` resolve at 0.3.2._

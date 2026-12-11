@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.3.3](https://github.com/Eosway/lodestar/compare/lodestar-core@0.3.2...lodestar-core@0.3.3) (2026-12-11)
+
+_No public changes in this patch: the runtime-only fixes leave core untouched, and it republishes so the six packages stay on one version._
+
 ## [0.3.2](https://github.com/Eosway/lodestar/compare/lodestar-core@0.3.1...lodestar-core@0.3.2) (2026-12-11)
 
 _No public changes: core is republished so the 0.3.2 line resolves as one version and `@eosway/lodestar-spec` keeps pointing at the same release._

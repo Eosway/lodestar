@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.3 (2026-12-11)
+
+_A conversation now stores the tool timing, the chart projection, and a closing output for calls left dangling by a non-completed round; list rows report the pending approval count and the last activity time._
+
+### Features
+
+- keep tool timing, close dangling calls, describe list activity ([9af8799](https://github.com/Eosway/lodestar/commit/9af87990a5fed9b9fce28273030b37bc2439a488))
+- carry the chart projection on function_call_output ([89eab08](https://github.com/Eosway/lodestar/commit/89eab08f842ab914999ec119b84d656489b97876))
+
 ## 0.3.2 (2026-12-11)
 
 _No server changes in this patch: the private app follows the 0.3.2 line so the workspace runs on one version._
