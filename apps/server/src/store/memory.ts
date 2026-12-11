@@ -163,10 +163,11 @@ export class MemoryRunStore implements RunStore {
     return record === undefined ? undefined : { ...record }
   }
 
-  /** 与 sqlite 的 `UPDATE … WHERE id = ?` 等价：命中返回 `true`，没有该会话返回 `false`。 */
-  async renameConversation(conversationId: string, title: string): Promise<boolean> {
+  /** 与 sqlite 的 `UPDATE … WHERE id = ? AND actor_id = ?` 等价：命中返回 `true`，没有该会话或归属不符返回 `false`。 */
+  async renameConversation(conversationId: string, title: string, actorId: string): Promise<boolean> {
     const record = this.#conversations.get(conversationId)
-    if (record === undefined) return false
+    // 不匹配即不改：与 sqlite 的 `AND actor_id = ?` 同一判据，别人的会话改名返回 false。
+    if (record === undefined || record.actorId !== actorId) return false
     this.#conversations.set(conversationId, { ...record, title })
     return true
   }

@@ -373,12 +373,15 @@ export interface RunStore {
   createConversation(record: ConversationRecord): Promise<void>
   getConversation(conversationId: string): Promise<ConversationRecord | undefined>
   /**
-   * 改会话标题：命中一行返回 `true`，会话不存在返回 `false`。
+   * 改会话标题：命中一行返回 `true`，会话不存在或不属于 `actorId` 返回 `false`（且不写）。
+   *
+   * 归属是写入判据的一部分，不是调用方的前置检查：`WHERE id = ? AND actor_id = ?` 一条语句里
+   * 同时判「存在」与「归谁」，读与写之间会话被换主也不会越权改写。
    *
    * 只写照传进来的字符串（去空白与长度校验都在 HTTP 边界），存储层不再二次改写——
    * 两次规范化会在「用户按了改名但看到的还是旧标题」这种时候互相掩盖。
    */
-  renameConversation(conversationId: string, title: string): Promise<boolean>
+  renameConversation(conversationId: string, title: string, actorId: string): Promise<boolean>
   /** 列会话：`actorId` 缺省列全部；按 `createdAt` 倒序，limit 默认 50、上限 200（与 `list` 同口径）。 */
   listConversations(filter?: ConversationFilter): Promise<readonly ConversationRecord[]>
   /**

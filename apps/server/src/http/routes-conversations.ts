@@ -133,9 +133,9 @@ export function registerConversationRoutes(app: FastifyInstance, options: HttpOp
     const conversation = await requireOwnedConversation(options, identity.actor.id, request, reply)
     if (conversation === undefined) return
 
-    const renamed = await options.hub.store.renameConversation(conversation.id, title.trim())
+    const renamed = await options.hub.store.renameConversation(conversation.id, title.trim(), identity.actor.id)
     if (!renamed) {
-      // 读与写之间会话被删掉了：按「不存在」收口，而不是回一个成功却没改到任何行。
+      // 读与写之间会话被删掉（或换了主人）：按「不存在」收口，而不是回一个成功却没改到任何行。
       return reply.code(404).send({ error: 'conversation_not_found' })
     }
 

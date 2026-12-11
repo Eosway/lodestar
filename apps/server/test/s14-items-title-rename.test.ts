@@ -331,9 +331,9 @@ describe('两个 store 都会改名（S14 判据 6 的存储层）', () => {
   it('memory: hits return true, unknown ids return false', async () => {
     const store = new MemoryRunStore()
     await store.createConversation(conversation('conv-1', 'u1'))
-    expect(await store.renameConversation('conv-1', '新名字')).toBe(true)
+    expect(await store.renameConversation('conv-1', '新名字', 'u1')).toBe(true)
     expect((await store.getConversation('conv-1'))?.title).toBe('新名字')
-    expect(await store.renameConversation('conv-missing', '新名字')).toBe(false)
+    expect(await store.renameConversation('conv-missing', '新名字', 'u1')).toBe(false)
   })
 
   it('sqlite: a single UPDATE lands on disk and survives a reopen', async () => {
@@ -344,8 +344,8 @@ describe('两个 store 都会改名（S14 判据 6 的存储层）', () => {
     const store = new SqliteRunStore(path)
     try {
       await store.createConversation(conversation('conv-1', 'u1'))
-      expect(await store.renameConversation('conv-1', '3 号泵站复盘')).toBe(true)
-      expect(await store.renameConversation('conv-missing', 'x')).toBe(false)
+      expect(await store.renameConversation('conv-1', '3 号泵站复盘', 'u1')).toBe(true)
+      expect(await store.renameConversation('conv-missing', 'x', 'u1')).toBe(false)
     } finally {
       store.close()
     }

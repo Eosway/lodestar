@@ -333,11 +333,16 @@ export class SqliteRunStore implements RunStore {
     return row ? mapConversation(row) : undefined
   }
 
-  /** 单条 `UPDATE`：没有「先读再写」的窗口，两次并发改名各自原子落地，后者覆盖前者（改名本就是这个语义）。 */
-  async renameConversation(conversationId: string, title: string): Promise<boolean> {
+  /**
+   * 单条 `UPDATE`：没有「先读再写」的窗口，两次并发改名各自原子落地，后者覆盖前者（改名本就是这个语义）。
+   *
+   * 归属判定与写入在同一条语句里（`AND actor_id = ?`）：不匹配就是零行命中、返回 `false`，
+   * 不先读一遍再比——那样读与写之间会留一个换主窗口。
+   */
+  async renameConversation(conversationId: string, title: string, actorId: string): Promise<boolean> {
     let changed = false
     this.#write('renameConversation', () => {
-      const result = this.#db.prepare('UPDATE conversations SET title = ? WHERE id = ?').run(title, conversationId)
+      const result = this.#db.prepare('UPDATE conversations SET title = ? WHERE id = ? AND actor_id = ?').run(title, conversationId, actorId)
       changed = Number(result.changes) > 0
     })
     return changed

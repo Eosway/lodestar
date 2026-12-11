@@ -53,15 +53,19 @@ export function isDefaultConversationTitle(title: string | undefined): boolean {
  * 「更长」按**折叠后**的长度判：标题本身就是折叠后取前 20 字，折叠后只有 17 字就一个字符都没切掉——
  * 这时补 `…` 是在骗人。省略号只表示「有内容被切掉了」，所以它必须对应真实的截断，
  * 而不是「原文里有首尾空白」。
+ *
+ * 长度与截断都按**码点**算（`Array.from`），不按 UTF-16 码元：`slice(0, 20)` 会把
+ * 「19 个 a + 😀」切成 19 个 a 加一个孤立的高位代理项，那个标题在客户端渲染出来是 ``。
  */
 export function conversationTitleFromInput(input: string): string | undefined {
   const collapsed = input.trim().replace(/\s+/gu, ' ')
   if (collapsed === '') return undefined
 
-  const head = collapsed.slice(0, TITLE_MAX_CHARS).replace(TITLE_TRAILING_PUNCTUATION, '').trim()
+  const codePoints = Array.from(collapsed)
+  const head = codePoints.slice(0, TITLE_MAX_CHARS).join('').replace(TITLE_TRAILING_PUNCTUATION, '').trim()
   if (head === '') return undefined
 
-  return collapsed.length > TITLE_MAX_CHARS ? `${head}…` : head
+  return codePoints.length > TITLE_MAX_CHARS ? `${head}…` : head
 }
 
 /** 内存订阅 + 持久化 run 记录。 */
@@ -205,7 +209,8 @@ export class RunHub {
       if (conversation === undefined || !isDefaultConversationTitle(conversation.title)) return
       const title = conversationTitleFromInput(input)
       if (title === undefined) return
-      await this.#store.renameConversation(conversationId, title)
+      // 归属取这一轮的 owner：标题派生是替说话的人改会话，不是无条件写。
+      await this.#store.renameConversation(conversationId, title, state.owner.id)
     } catch (error) {
       this.#logger?.warn({ err: error, runId: state.id, conversationId, failure: 'titleWrite' }, '会话标题派生失败：这一轮的标题保持原样')
     }
@@ -534,8 +539,6 @@ export class RunHub {
     try {
       if (await this.#store.finalize(state.id, 'Failed', { endedAt: new Date().toISOString(), errorCode: 'INTERNAL' })) {
         state.status = 'Failed'
-        // 兜底也是终态：历史里同样要有这一轮（带 INTERNAL），否则面板上这一轮会凭空消失。
-        await this.#recordConversation(state, 'Failed')
       }
     } catch (fallbackError) {
       // 兜底也失败时不再写内存视图：库里没有终态，内存里写个 Failed 只会骗过读它的人，
