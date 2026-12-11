@@ -6,6 +6,7 @@ import { effectScope, watch } from 'vue'
 
 import { createLodestarClient, formatIdentityHeader } from '@eosway/lodestar-vue'
 import { useLodestarTaskRun, type LodestarProvisionalTerminal } from '../src/index.js'
+import { projectItems } from '../src/run/index.js'
 
 function envelope(seq: number, type: SseEnvelope['type'], payload: unknown, runId = 'run-1'): SseEnvelope {
   return { v: 1, seq, runId, type, at: '2026-11-30T00:00:00.000Z', payload }
@@ -88,6 +89,31 @@ describe('useLodestarTaskRun', () => {
     expect(run.messages.value.map((message) => message.text)).toEqual(['查报警', '你好'])
     expect(run.tools.value).toMatchObject([{ name: 'alarm.query', status: 'ok', elapsedMs: 12 }])
     expect(onNavigate).toHaveBeenCalledWith({ toolCallId: 'call-1', route: 'alarm-detail', query: { id: 'A1' } })
+    scope.stop()
+  })
+
+  it('attributes a streaming bubble to its run before any item lands', async () => {
+    // 面板按 `runId` 把「过程块」与答复归组；流式阶段条目还没落库，气泡上就必须已经有轮次归属，
+    // 否则答复会暂时落到组外、等补读回来再跳一次。
+    const events = [envelope(1, 'message.delta', { text: '正在' }), envelope(2, 'message.end', { text: '正在查询' })]
+    const client = {
+      createRun: vi.fn(async () => ({ runId: 'run-1' })),
+      getRun: vi.fn(async () => runDetail('Completed')),
+      subscribeEvents: vi.fn(async (_runId: string, options: { onEvent: (event: SseEnvelope) => void }) => {
+        for (const event of events) options.onEvent(event)
+      }),
+    } as unknown as LodestarClient
+
+    const scope = effectScope()
+    const run = scope.run(() => useLodestarTaskRun(client))!
+    await run.start('查报警')
+    await flushPromises()
+
+    const answer = run.messages.value.find((message) => message.role === 'assistant')
+    expect(answer?.runId).toBe('run-1')
+    // 源序要等条目回来才由条目侧给出，实时阶段不许拿事件序号顶替。
+    expect(Object.hasOwn(answer!, 'seq')).toBe(false)
+
     scope.stop()
   })
 
@@ -1826,10 +1852,12 @@ describe('multi-turn: the conversation id, accumulation across rounds, and resto
     expect(spied.listConversationItems.mock.calls[0]).toEqual(['c2', { limit: 200 }])
     // 只读条目：消息只是条目里的一类，工具卡与审批状态都只在条目上（`/messages` 那条路在 client 已删）。
     // `id` 就是条目 id：同一条消息在两次恢复里是同一个 id，列表 diff 不会把整页当新增。
+    // 每条消息都带上溯源三件套（`runId` / `seq` / `createdAtMs`），面板据此把工具卡插回时间轴；
+    // 第三条的 `run_id` 是 null，所以 `runId` **键不出现**（不是空串）。
     expect(run.messages.value).toEqual([
-      { id: 'msg-u1', role: 'user', text: '上一轮的问题' },
-      { id: 'msg-a1', role: 'assistant', text: '上一轮的回答' },
-      { id: 'msg-u2', role: 'user', text: '没有 runId 的老消息' },
+      { id: 'msg-u1', role: 'user', text: '上一轮的问题', runId: 'run-7', seq: 1, createdAtMs: 1_760_000_000_000 },
+      { id: 'msg-a1', role: 'assistant', text: '上一轮的回答', runId: 'run-7', seq: 2, createdAtMs: 1_760_000_000_000 },
+      { id: 'msg-u2', role: 'user', text: '没有 runId 的老消息', seq: 3, createdAtMs: 1_760_000_000_000 },
     ])
     expect(run.conversationId.value).toBe('c2')
     expect(run.status.value).toBe('idle')
@@ -2913,6 +2941,54 @@ describe('multi-turn: the conversation id, accumulation across rounds, and resto
       expect(run.runId.value).toBeUndefined()
       scope.stop()
     })
+
+    it('stamps a live tool card with the run it belongs to and the event seq', async () => {
+      const { client } = conversationClient({
+        events: [
+          envelope(1, 'run.start', { conversationId: 'c1' }),
+          envelope(5, 'tool.start', { toolCallId: 'call-live', toolName: 'device.add', argsSummary: { id: 'd1' } }),
+        ],
+        hold: true,
+      })
+      const { run, scope } = mount(client)
+
+      void run.start('把阀门关掉')
+      await flushPromises()
+
+      const card = run.tools.value.find((tool) => tool.id === 'call-live')
+      // 面板要把这张卡插回时间轴：归属与源序只能来自事件本身（条目里还没有这条调用）。
+      expect(card).toMatchObject({ runId: 'run-1', seq: 5 })
+      // 事件没有落库时间：不拿「现在」冒充，实时阶段由面板用本地时钟。
+      expect(Object.hasOwn(card ?? {}, 'createdAtMs')).toBe(false)
+      scope.stop()
+    })
+
+    it('keeps the item-side seq and storage time when tool.start hits a card that came from items', async () => {
+      const { client } = conversationClient({
+        listItems: async () => ({
+          items: [pendingCall({ seq: 2, run_id: 'run-1', created_at: 1_765_000_000_500 })],
+          nextAfter: 2,
+        }),
+        events: [
+          envelope(1, 'run.start', { conversationId: 'c1' }),
+          envelope(9, 'tool.start', { toolCallId: 'call-9', toolName: 'device.add', argsSummary: { id: 'd1' } }),
+        ],
+        hold: true,
+        getConversation: detailOf('run-1'),
+        getRun: async () => runDetail('Running', undefined, 'c1'),
+      })
+      const { run, scope } = mount(client)
+
+      // 刷新后打开一条正在跑的会话：条目先画出这张卡，事件流再从事件头回放同一个 `tool.start`。
+      // 不 await：事件的订阅会一直挂着（`hold: true`），而回放的帧在 subscribe 调用里同步送到。
+      void run.restoreConversation('c1', { resume: true })
+      await flushPromises()
+
+      expect(run.tools.value).toHaveLength(1)
+      // 条目侧的值更权威：事件的 `seq: 9` 只是回放位置，不是这张卡的源序。
+      expect(run.tools.value[0]).toMatchObject({ seq: 2, createdAtMs: 1_765_000_000_500 })
+      scope.stop()
+    })
   })
 })
 
@@ -2945,5 +3021,30 @@ describe('renaming a conversation', () => {
     await expect(run.renameConversation('c1', '')).resolves.toBeUndefined()
     expect(run.error.value?.code).toBe('invalid_title')
     scope.stop()
+  })
+})
+
+describe('projection traceability: runId, seq and createdAtMs for the timeline', () => {
+  it('carries the run, the sequence and the storage time of a message item', () => {
+    const { messages } = projectItems([anItem({ id: 'msg-7', run_id: 'run-3', seq: 7, created_at: 1_765_000_000_000 })])
+
+    expect(messages).toHaveLength(1)
+    expect(messages[0]).toMatchObject({ id: 'msg-7', runId: 'run-3', seq: 7, createdAtMs: 1_765_000_000_000 })
+  })
+
+  it('leaves the runId key off when the item belongs to no run', () => {
+    const { messages } = projectItems([anItem({ id: 'msg-8', run_id: null, seq: 3 })])
+
+    // `run_id` 为 null 是「不属于任何一轮」，不是一个叫空串的组：这个键必须**不出现**。
+    expect(Object.hasOwn(messages[0]!, 'runId')).toBe(false)
+    expect(messages[0]?.seq).toBe(3)
+  })
+
+  it('carries them on the tool card projected from a function_call item', () => {
+    const { tools, pending } = projectItems([pendingCall({ run_id: 'run-3', seq: 2, created_at: 1_765_000_000_500 })])
+
+    expect(tools).toHaveLength(1)
+    expect(tools[0]).toMatchObject({ id: 'call-9', runId: 'run-3', seq: 2, createdAtMs: 1_765_000_000_500 })
+    expect(pending?.itemId).toBe('fc-9')
   })
 })

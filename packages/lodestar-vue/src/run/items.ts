@@ -33,6 +33,21 @@ function stringField(item: Item, key: string): string {
 }
 
 /**
+ * 三个溯源字段（`runId` / `seq` / `createdAtMs`）：面板要按 `run_id` 分组、按 `seq` 把消息与
+ * 工具卡归并成一条时间轴，全靠它们。
+ *
+ * `run_id` 为 null 时**不写这个键**（不是 `''`）：开场的 system 与不在任何一轮里的条目确实
+ * 没有归属，写空串会让面板把它当成一个有名字的组。
+ */
+function originOf(item: Item): { readonly runId?: string; readonly seq: number; readonly createdAtMs: number } {
+  return {
+    ...(typeof item.run_id === 'string' ? { runId: item.run_id } : {}),
+    seq: item.seq,
+    createdAtMs: item.created_at,
+  }
+}
+
+/**
  * 把会话条目投影成面板能画的三样东西：消息、工具卡、待审批。
  *
  * 纯函数：不读响应式、不发请求、不改入参（内部先按 `seq` 排一份副本）。
@@ -61,7 +76,7 @@ export function projectItems(items: readonly Item[]): ItemsProjection {
       if (item.role !== 'user' && item.role !== 'assistant') continue
       // `id` 直接用条目 id：同一条消息在两次恢复里必须是同一个 id，否则列表 diff 会把整页当新增。
       // 不给 `streaming`：历史里没有「正在长」的气泡，给了会让面板显示一个永远不结束的打字机。
-      messages.push({ id: item.id, role: item.role, text: stringField(item, 'content') })
+      messages.push({ id: item.id, role: item.role, text: stringField(item, 'content'), ...originOf(item) })
       continue
     }
 
@@ -78,6 +93,7 @@ export function projectItems(items: readonly Item[]): ItemsProjection {
       name: stringField(item, 'name'),
       status: output === undefined ? 'running' : payloadOf(output).is_error === true ? 'error' : 'ok',
       ...(awaitingApproval ? { awaitingApproval: true } : {}),
+      ...originOf(item),
     })
     // 最少 `seq` 的那条就是**最早**的那张：`ordered` 已升序，先到先得即可。
     // 取最后一条会让「一次恢复里同时有两张卡」时弹出较新的那张，而更早那张永远不会被看见。

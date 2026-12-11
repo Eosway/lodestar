@@ -70,6 +70,12 @@ export interface LodestarMessage {
   readonly role: 'user' | 'assistant'
   text: string
   streaming?: boolean
+  /** 这条消息所属的 run；会话开场的 system 条目不会出现在 messages 里，故可能缺失。 */
+  readonly runId?: string
+  /** 源序（会话内单调递增）：面板靠它与工具卡归并成一条时间轴。 */
+  readonly seq?: number
+  /** 落库时间（epoch 毫秒）。不要在这里转 ISO 字符串。 */
+  readonly createdAtMs?: number
 }
 
 export interface LodestarToolState {
@@ -91,6 +97,12 @@ export interface LodestarToolState {
    * 有结果之后这个字段不会出现（条目里 `approval_status` 已不是 pending）。
    */
   awaitingApproval?: boolean
+  /** 这张卡所属的 run；条目侧 `run_id` 为 null 时缺失，事件流建出的卡必有。 */
+  readonly runId?: string
+  /** 源序（会话内单调递增）：面板靠它与消息归并成一条时间轴。 */
+  readonly seq?: number
+  /** 落库时间（epoch 毫秒）；事件流实时建出的卡可能缺失，面板此时用本地时钟。 */
+  readonly createdAtMs?: number
   readonly argsSummary?: Record<string, unknown>
   elapsedMs?: number
   /**

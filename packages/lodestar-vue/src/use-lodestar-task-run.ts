@@ -472,7 +472,11 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
 
         const last = messages.value[messages.value.length - 1]
         if (last?.role === 'assistant' && last.streaming) last.text += text
-        else messages.value.push({ id: assistantId, role: 'assistant', text, streaming: true })
+        else {
+          // 实时气泡也带轮次归属：面板要把「过程块 → 答复」按 `runId` 归组，流式阶段就得知道它属于哪一轮。
+          // `seq` 不给——条目还没落库，落库后由增量补读认领这条本地气泡并补上源序。
+          messages.value.push({ id: assistantId, role: 'assistant', text, streaming: true, runId: expectedRunId })
+        }
         return
       }
       case 'message.end': {
@@ -482,7 +486,7 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
           if (typeof payload.text === 'string' && payload.text.length > 0) last.text = payload.text
           last.streaming = false
         } else if (typeof payload.text === 'string' && payload.text.length > 0) {
-          messages.value.push({ id: assistantId, role: 'assistant', text: payload.text })
+          messages.value.push({ id: assistantId, role: 'assistant', text: payload.text, runId: expectedRunId })
         }
         return
       }
@@ -513,6 +517,10 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
           kind: payload.kind,
           status: 'running',
           argsSummary: payload.argsSummary,
+          // 实时建的卡只有事件来源：归属就是这一轮，源序取信封的 `seq`。
+          // `createdAtMs` 不给——事件没有落库时间，面板实时阶段用本地时钟。
+          runId: expectedRunId,
+          seq: event.seq,
         })
         return
       }
