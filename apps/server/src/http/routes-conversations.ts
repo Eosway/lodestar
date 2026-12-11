@@ -87,7 +87,21 @@ export function registerConversationRoutes(app: FastifyInstance, options: HttpOp
     if (!conversation) return
 
     // 0 也要在：字段缺失与「真的没有待审批」在客户端是两种完全不同的状态（前者是版本不匹配）。
-    return { conversation: { ...conversation, pendingApprovalCount: Math.max(0, Math.trunc(await options.hub.store.pendingApprovalCount(conversation.id))) } }
+    const pending = Math.max(0, Math.trunc(await options.hub.store.pendingApprovalCount(conversation.id)))
+    // 有没有正在跑的一轮：面板靠它决定「切回这个会话时要不要 attach 续订阅」。
+    // 只查 run，不看待批——挂起等审批的那一轮**已经收口**（completed），不是 active。
+    const active = await options.hub.store.findActiveRunByConversation(conversation.id)
+
+    return {
+      conversation: {
+        ...conversation,
+        pendingApprovalCount: pending,
+        // 没有在跑的 run 时**该键缺席**（与 `archivedAt` 同一约定）：写 `undefined`/`null`
+        // 在 JSON 里是两种不同的谎——前者会被序列化抹掉但让类型变成「必有」，
+        // 后者明确告诉客户端「有一个 id 叫 null」。
+        ...(active === undefined ? {} : { activeRunId: active.id }),
+      },
+    }
   })
 
   /**
