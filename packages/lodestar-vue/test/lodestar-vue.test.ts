@@ -2643,3 +2643,35 @@ describe('multi-turn: the conversation id, accumulation across rounds, and resto
     scope.stop()
   })
 })
+
+describe('renaming a conversation', () => {
+  it('forwards the id and the title unchanged and hands back the client answer', async () => {
+    const renameConversation = vi.fn(async (conversationId: string, title: string) => ({ conversationId, title }))
+    const client = { renameConversation } as unknown as LodestarClient
+    const scope = effectScope()
+    const run = scope.run(() => useLodestarTaskRun(client))!
+
+    await expect(run.renameConversation('c1', '新名字')).resolves.toEqual({ conversationId: 'c1', title: '新名字' })
+    // 实参原样转发（M4：直接返回 `undefined` 时这里红在 `resolves`）。
+    expect(renameConversation.mock.calls[0]).toEqual(['c1', '新名字'])
+    // 改的是标题，不是「当前在哪个会话」：透传不写任何本地状态。
+    expect(run.conversationId.value).toBeUndefined()
+    expect(run.status.value).toBe('idle')
+    scope.stop()
+  })
+
+  it('puts a failed rename into error instead of throwing at the panel', async () => {
+    const client = {
+      renameConversation: vi.fn(async () => {
+        throw new LodestarError('invalid_title', 'body.title 必须是 1-100 字符的非空字符串', { status: 400 })
+      }),
+    } as unknown as LodestarClient
+    const scope = effectScope()
+    const run = scope.run(() => useLodestarTaskRun(client))!
+
+    // 与 newConversation 同规矩：面板上的一次点击不抛，交给 `error` 与返回值。
+    await expect(run.renameConversation('c1', '')).resolves.toBeUndefined()
+    expect(run.error.value?.code).toBe('invalid_title')
+    scope.stop()
+  })
+})

@@ -93,6 +93,7 @@ await start('换个话题', { conversationId: 'c2' }) // 显式切会话：用 c
 - `start()` 每轮复位的是「这一轮」的东西（`status`、终态、`pendingApproval`、工具卡、`error`…），**不清 `messages`**——会话里的问答要跨轮累积；
 - `reset()` 停止并复位这一轮，**不清 `messages`、不清 `conversationId`**（0.3.0 起；要清屏见下一条）；
 - `newConversation()` 开新会话：先建会话（`POST /conversations`），成功后作废在飞的一轮、清空 `messages`/工具卡、把 `conversationId` 换成新 id，返回新 id。**它不发消息**，建完接着 `start()` 就是新会话的第一轮。失败（网络 / 4xx）不抛给调用方：写进 `error` 并返回 `undefined`，会话与在飞的一轮原样不动（宁可留在旧会话，也不挂一个不存在的 id）。**它只作废本地这一轮**（`generation` 与 SSE 订阅）——服务端那一轮会继续跑完、把消息落在**旧会话**里；要连服务端一起停，先调 `stop()`；
+- `renameConversation(id, title)` 只转发：`PATCH /conversations/:id`，成功返回 `{ conversationId, title }`，失败写进 `error` 并返回 `undefined`（不抛给调用方）。本包没有会话列表状态，**不改**任何本地列表，也**不动** `conversationId`——列表里那一项的标题由面板拿到返回值后自己改写。
 - `restoreConversation(id)` 是会话复位 + 重建：先作废在飞的一轮（旧流的事件写不进来），再读这个会话最近 200 条**条目**（`GET /conversations/:id/items`，不读 `/messages`），按 `seq` 铺进 `messages` 与 `tools`；有条目还在等审批时顺带填 `pendingApproval`。`conversationId` 换成它，`status` 回 `idle`、`runId` 清空（恢复的是历史，不是一条正在跟踪的 run）。失败（404 / 网络）写进 `error`、不抛给调用方；更早的历史自己翻页，本包不做无限滚动。
 
 **409 `conversation_busy`**：同一会话同一时刻只允许一轮在跑（服务端靠部分唯一索引兜底）。本包**不重试**，把 `conversation_busy` 写进 `error`、`status` 回 `idle`——这一轮根本没开始，界面上不该出现一条「执行失败」的结论；要处理的是那一轮（`details.activeRunId`，或它在等审批时的 `details.pendingApprovalCount`），或者等它结束。
@@ -156,7 +157,7 @@ await decideApproval('reject') // 拒绝：这一轮同样由服务端收口
 
 ## 范围
 
-- `useLodestarTaskRun`：创建 run、订阅 SSE、合并消息与工具状态。**它跟踪一条 run；`LodestarRunStatus` 是那条 run 的相位**——名字里的 `TaskRun` 指「一次任务执行」，不是任务级 API（没有任务列表、没有审批工作台）。多轮只做到「续在当前会话里」「新建会话」「读回某个会话最近 200 条条目」，不做历史分页、不做会话管理界面
+- `useLodestarTaskRun`：创建 run、订阅 SSE、合并消息与工具状态。**它跟踪一条 run；`LodestarRunStatus` 是那条 run 的相位**——名字里的 `TaskRun` 指「一次任务执行」，不是任务级 API（没有任务列表、没有审批工作台）。多轮只做到「续在当前会话里」「新建会话」「读回某个会话最近 200 条条目」「改会话标题（只转发）」，不做历史分页、不做会话管理界面
 - 类型面：`LodestarRunStatus`、`LodestarTerminal*`、`LodestarMessage`、`LodestarToolState`、`UseLodestarTaskRunOptions` 等，以及经 `@eosway/lodestar-client/contract` 转出的 client 契约
 
 不提供：

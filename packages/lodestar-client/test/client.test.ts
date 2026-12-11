@@ -559,6 +559,54 @@ describe('conversation endpoints', () => {
     // 详情原样留着：UI 要能据此把用户领到那条待批的调用上，而不是先看到「会话忙」再去翻。
     expect(error.details).toMatchObject({ pendingApprovalCount: 1 })
   })
+
+  it('renames a conversation with a PATCH whose body is exactly {"title":"新名字"}', async () => {
+    const calls: { method: string; url: string; body: unknown; contentType: string | null }[] = []
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      calls.push({
+        method: init?.method ?? 'GET',
+        url: String(input).replace('https://example.test', ''),
+        body: init?.body,
+        contentType: headersOf(init).get('content-type'),
+      })
+      return json({ conversationId: 'c/1', title: '新名字' })
+    })
+    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock as unknown as typeof fetch })
+
+    // 逐字节钉上行：`{ name: title }`（M1）或 `PUT`（M2）都要在这里红，`toEqual` 一个对象不顶用。
+    await expect(client.renameConversation('c/1', '新名字')).resolves.toEqual({ conversationId: 'c/1', title: '新名字' })
+    expect(calls).toHaveLength(1)
+    expect(calls[0]).toMatchObject({ method: 'PATCH', url: '/conversations/c%2F1', contentType: 'application/json' })
+    expect(calls[0].body).toBe('{"title":"新名字"}')
+  })
+
+  it('refuses a rename response without a usable conversationId or title', async () => {
+    const cases = [{ title: '新名字' }, { conversationId: 'c/1' }, { conversationId: '', title: '新名字' }, { conversationId: 'c/1', title: 7 }]
+
+    for (const body of cases) {
+      const client = createLodestarClient({
+        baseUrl: 'https://example.test',
+        fetch: vi.fn(async () => json(body)) as unknown as typeof fetch,
+      })
+      // 校验删掉（M3）时这里会 resolve，红在 `rejects`。
+      await expect(client.renameConversation('c/1', '新名字')).rejects.toBeInstanceOf(LodestarError)
+    }
+  })
+
+  it('the rename route keeps invalid_title and conversation_not_found apart', async () => {
+    const cases = [
+      { status: 400, body: { error: 'invalid_title', message: 'body.title 必须是 1-100 字符的非空字符串' }, code: 'invalid_title' },
+      { status: 404, body: { error: 'conversation_not_found' }, code: 'conversation_not_found' },
+    ] as const
+
+    for (const item of cases) {
+      const client = createLodestarClient({
+        baseUrl: 'https://example.test',
+        fetch: vi.fn(async () => json(item.body, item.status)) as unknown as typeof fetch,
+      })
+      await expect(client.renameConversation('c/1', '新名字')).rejects.toMatchObject({ code: item.code, status: item.status })
+    }
+  })
 })
 
 function anItem(overrides: Partial<Item> = {}): Item {

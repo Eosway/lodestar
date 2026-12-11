@@ -1,4 +1,4 @@
-import type { LodestarClient } from '@eosway/lodestar-client/contract'
+import type { LodestarClient, RenameConversationResponse } from '@eosway/lodestar-client/contract'
 import type { RunEndStatus, RouteHint, TaskStatus, TerminalStatus, ToolChartPayload, UiNavigatePayload } from '@eosway/lodestar-spec'
 import type { Ref, ShallowRef } from 'vue'
 
@@ -216,6 +216,16 @@ export type UseLodestarTaskRun = (
    * 更多历史靠调用方翻页，本包不做无限滚动。
    */
   readonly restoreConversation: (conversationId: string) => Promise<void>
+  /**
+   * 改会话标题：`PATCH /conversations/:id`，body 恰为 `{ title }`。
+   *
+   * 成功返回服务端落库后的 `{ conversationId, title }`；失败（400 `invalid_title` / 404 /
+   * 网络）**不抛给调用方**，写进 `error` 并返回 `undefined`——面板据此决定要不要关掉输入框。
+   *
+   * 本包没有会话列表状态，所以这里只转发、不同步任何本地列表；**也不动 `conversationId`**
+   * （改的是标题，不是当前会话）。列表里那一项的标题由面板拿到返回值后自行改写。
+   */
+  readonly renameConversation: (conversationId: string, title: string) => Promise<RenameConversationResponse | undefined>
   /**
    * 对 `pendingApproval` 那张工具调用拍板（放行 / 拒绝）。
    *

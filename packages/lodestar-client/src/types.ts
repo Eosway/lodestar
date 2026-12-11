@@ -259,6 +259,17 @@ export interface CreateConversationResponse {
   readonly createdAt: string
 }
 
+/**
+ * `PATCH /conversations/:id` 的 200 响应。
+ *
+ * 只回这两样，**没有 `createdAt`**——改标题不改创建时间，也不回 `updatedAt`（服务端目前不追）。
+ * 所以不能复用 `CreateConversationResponse`：那会要求一个这个端点永远不给的字段。
+ */
+export interface RenameConversationResponse {
+  readonly conversationId: string
+  readonly title: string
+}
+
 export type HeaderProvider = () => HeadersInit | Promise<HeadersInit>
 
 /**

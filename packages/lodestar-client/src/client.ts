@@ -22,6 +22,7 @@ import type {
   InvocationQuery,
   LodestarClientOptions,
   ReconnectOptions,
+  RenameConversationResponse,
   RequestOptions,
   RunDetail,
   RunListFilter,
@@ -90,6 +91,20 @@ function requireItems<T>(body: unknown, what: string): T {
     throw new LodestarError('HTTP_ERROR', `${what}响应缺少 items 数组`, { details: body })
   }
   return body as T
+}
+
+/**
+ * 会话改名的响应形状校验：`conversationId` 必须是非空字符串、`title` 必须是字符串。
+ *
+ * 与 `requireItems` 同一个理由：`#request` 只保证「响应是 JSON」。一个 `{}` 被当成改名成功，
+ * 面板会把会话标题写成 `undefined`，而用户以为改好了。
+ */
+function requireRename(body: unknown): RenameConversationResponse {
+  const value = (body ?? {}) as { conversationId?: unknown; title?: unknown }
+  if (typeof value.conversationId !== 'string' || value.conversationId.length === 0 || typeof value.title !== 'string') {
+    throw new LodestarError('HTTP_ERROR', '会话改名响应缺少 conversationId 或 title', { details: body })
+  }
+  return body as RenameConversationResponse
 }
 
 export class LodestarClient {
@@ -224,6 +239,25 @@ export class LodestarClient {
    */
   async getConversation(conversationId: string, requestOptions: RequestOptions = {}): Promise<ConversationDetail> {
     return this.#request<ConversationDetail>(`/conversations/${encodeURIComponent(conversationId)}`, {}, requestOptions)
+  }
+
+  /**
+   * 改会话标题，返回服务端落库后的那一个。
+   *
+   * body 恒为 `{"title": "..."}`：`PATCH` 是局部更新，`title` 是这里唯一允许改的字段——
+   * 条件展开（`title` 为 `undefined` 时发 `{}`）会让一次「改标题」变成一次空 PATCH，
+   * 服务端判 400 `invalid_title`，而调用方以为自己发了。
+   *
+   * 400 `invalid_title`（空串 / 超 100 字符）与 404 `conversation_not_found`（不存在与不是本人的
+   * 同一个码）都按既有映射抛 `LodestarError`，不在这里另造码。
+   */
+  async renameConversation(conversationId: string, title: string, requestOptions: RequestOptions = {}): Promise<RenameConversationResponse> {
+    const body = await this.#request<unknown>(
+      `/conversations/${encodeURIComponent(conversationId)}`,
+      { method: 'PATCH', body: JSON.stringify({ title }) },
+      requestOptions
+    )
+    return requireRename(body)
   }
 
   /**

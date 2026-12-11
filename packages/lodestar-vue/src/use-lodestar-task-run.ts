@@ -1,4 +1,4 @@
-import { LodestarError, type IdempotencyLookup, type Item, type LodestarClient } from '@eosway/lodestar-client/contract'
+import { LodestarError, type IdempotencyLookup, type Item, type LodestarClient, type RenameConversationResponse } from '@eosway/lodestar-client/contract'
 import {
   isTerminal,
   type ItemAppendedPayload,
@@ -741,6 +741,22 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
     abortActive()
   })
 
+  /**
+   * 改会话标题。语义见 `UseLodestarTaskRun.renameConversation`。
+   *
+   * 本包没有会话列表状态（列表归面板自己管），所以这里只是把请求转发给 client，
+   * 不写任何本地状态——尤其**不动** `conversationId`：改的是标题，不是「当前在哪个会话」。
+   */
+  async function renameConversation(conversationId: string, title: string): Promise<RenameConversationResponse | undefined> {
+    try {
+      return await client.renameConversation(conversationId, title)
+    } catch (caught) {
+      // 面板上的一次点击，不是一次可能失败的提交：不抛给调用方，与 newConversation 同规矩。
+      error.value = uiError(caught)
+      return undefined
+    }
+  }
+
   return {
     status,
     terminal,
@@ -755,6 +771,7 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
     reset,
     newConversation,
     restoreConversation,
+    renameConversation,
     decideApproval,
     reconcile,
   }
