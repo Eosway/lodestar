@@ -1,4 +1,3 @@
-import type { StreamFn } from '@earendil-works/pi-agent-core'
 import type { Binding, ToolManifest } from '@eosway/lodestar-capset'
 import { ToolRegistry, toAgentTool, type RuntimeContext, type Transport, type TransportRequest } from '@eosway/lodestar-runtime'
 import type { SseEnvelope } from '@eosway/lodestar-spec'
@@ -139,8 +138,6 @@ function taskStuckInTool(tools: Toolkit, endStatus: 'cancelled' | 'failed', call
     send('run.end', { status: endStatus })
   }
 }
-
-const _unused: StreamFn | undefined = undefined
 
 describe('function_call_output carries the tool timing', () => {
   it('writes elapsedMs from the same object tool.end reads, and omits waitMs when nothing waited', async () => {
