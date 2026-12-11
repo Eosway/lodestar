@@ -34,12 +34,18 @@ const CREATE_RUN_RETRY_FLOOR_MS = 500
 const ABORT_RECOVERY_BUDGET_MS = 5_000
 
 /**
- * 一次恢复最多取多少条历史。
- *
- * 服务端 `/messages` 的 `limit` 上限就是 200（`apps/server/src/http/routes-conversations.ts`），
- * 多要没用；更早的历史靠调用方翻页，本包不做无限滚动。
+ * 一次恢复请求取多少条：服务端 `/items` 的 `limit` 上限就是 200
+ * （`apps/server/src/http/routes-conversations.ts`），多要没用。
  */
 const CONVERSATION_HISTORY_LIMIT = 200
+
+/**
+ * 恢复会话时最多翻多少页（200 × 50 = 10000 条）。
+ *
+ * 不设上限的话，一条 `nextAfter` 不前进的坏响应会让恢复永远转下去；到顶就停、保留已经读到的部分
+ * 并 `console.warn` 一次——历史读不全是个遗憾，把界面卡死在「加载中」是事故。
+ */
+const CONVERSATION_HISTORY_MAX_PAGES = 50
 
 /**
  * 一次提交一个键，本轮的至多一次重试复用同一个。
@@ -831,11 +837,41 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
     // 屏上先留着原会话：读失败（会话已删 / 无权限 / 断网）时用户至少还在原处。
     // 清屏放到读成功之后——先清后读的写法会让一次失败的点击把主界面变成空白，只能刷新恢复。
     try {
-      const page = await client.listConversationItems(id, { limit: CONVERSATION_HISTORY_LIMIT })
-      // 迟到的响应不许写进别的会话：await 期间用户可能已经切走，或者已经又发了一句。
-      if (myGeneration !== run.generation) return
+      // 翻完所有页再铺：只读一页会让超过一页的会话历史被静默截断（面板看到一个说了一半的对话）。
+      // 逐页累积而不是边读边 merge：中途任何一页失败都还没动屏幕，`catch` 里保留原会话即可。
+      const collected: Item[] = []
+      let afterSeq: number | undefined
+      let nextAfter: number | null = null
+      for (let pages = 0; ;) {
+        const effectiveAfter = afterSeq ?? -1
+        const page = await client.listConversationItems(id, {
+          ...(afterSeq === undefined ? {} : { afterSeq }),
+          limit: CONVERSATION_HISTORY_LIMIT,
+        })
+        // 迟到的响应不许写进别的会话：await 期间用户可能已经切走，或者已经又发了一句。
+        // 每读一页都查：切走之后不再为别人的会话继续翻页。
+        if (myGeneration !== run.generation) return
+        // 只收游标之后的条目：服务端契约如此，坏响应重复给同一页时也不会把历史叠成两遍。
+        for (const item of page.items) if (afterSeq === undefined || item.seq > afterSeq) collected.push(item)
+        pages += 1
+        nextAfter = page.nextAfter
+        if (nextAfter === null) break
+        // `nextAfter` 不前进 = 没有下一页（坏响应 / 原地打转）：停，不再空转。
+        if (nextAfter <= effectiveAfter) break
+        // 这一页没装满 ⇒ 后面没有了。`seq` 在会话内严格递增无空洞，所以「页尾 seq − 游标」就是
+        // 本页**原始**条数（服务端过滤掉暂时不可见的 assistant 消息时，可见条数会少于它，
+        // 但差值不受影响）。据此判断就不必再打一次空请求去换那个 `null`。
+        if (nextAfter - effectiveAfter < CONVERSATION_HISTORY_LIMIT) break
+        if (pages >= CONVERSATION_HISTORY_MAX_PAGES) {
+          // eslint-disable-next-line no-console -- 到顶只留一条线索，不抛错也不清屏
+          console.warn(`[lodestar-vue] 会话 ${id} 的历史超过 ${CONVERSATION_HISTORY_MAX_PAGES} 页，先铺已读到的 ${collected.length} 条`)
+          break
+        }
+        afterSeq = nextAfter
+      }
       run.resetConversation()
-      applyItems(page.items, 'replace', page.nextAfter)
+      // 游标仍走 `applyItems` 的老规矩：最后一页的 `nextAfter`，为 `null` 时回落到条目里最大的 `seq`。
+      applyItems(collected, 'replace', nextAfter)
       // 恢复的是一段历史，不是一条正在跟踪的 run。三样都显式落一遍：它们是这条路径的语义，
       // 而不是「resetConversation 恰好做到了」的副作用——删掉就得靠读者去读复位实现。
       conversationId.value = id

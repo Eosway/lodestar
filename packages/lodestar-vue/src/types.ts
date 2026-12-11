@@ -80,6 +80,14 @@ export interface LodestarMessage {
 
 export interface LodestarToolState {
   readonly id: string
+  /**
+   * 这张卡对应的 `function_call` **条目** id——审批端点锚定的就是它
+   * （`POST /conversations/:cid/items/:itemId/approval`）。
+   *
+   * 与 `id` 分开：`id` 是 `call_id ?? 条目 id`（面板拿它做列表键、配 `tool.end`），条目 id 只有条目投影知道。
+   * 实时由 `tool.start` 建出的卡没有条目 id，于是这个键**不出现**，条目补读回来认领后再补上。
+   */
+  readonly itemId?: string
   readonly toolCallId?: string
   readonly name: string
   readonly kind?: string

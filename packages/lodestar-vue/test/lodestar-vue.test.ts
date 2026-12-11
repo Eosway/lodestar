@@ -1958,7 +1958,7 @@ describe('multi-turn: the conversation id, accumulation across rounds, and resto
     scope.stop()
   })
 
-  it('restores with exactly one GET /conversations/:id/items, and never reads /messages', async () => {
+  it('restores from the item endpoint only, and never reads /messages', async () => {
     const urls: string[] = []
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       urls.push(String(input))
@@ -1973,7 +1973,7 @@ describe('multi-turn: the conversation id, accumulation across rounds, and resto
     await run.restoreConversation('c/2')
     await flushPromises()
 
-    // 判据 1：一条请求、指到条目端点；`/messages` 一次都不出现。
+    // 一页没装满 = 没有下一页，不必再打一次空请求去换 `nextAfter: null`。
     expect(urls).toEqual(['https://example.test/conversations/c%2F2/items?limit=200'])
     expect(run.messages.value.map((message) => message.id)).toEqual(['msg-1'])
     scope.stop()
@@ -2106,7 +2106,6 @@ describe('multi-turn: the conversation id, accumulation across rounds, and resto
   })
 
   it('clears the awaiting flag of a card the items no longer report as pending', async () => {
-    let reads = 0
     const approved = anItem({
       id: 'fc-9',
       seq: 2,
@@ -2128,10 +2127,9 @@ describe('multi-turn: the conversation id, accumulation across rounds, and resto
       events: [envelope(1, 'run.start', { conversationId: 'c1' })],
       hold: true,
       // 第一页与拍板后的补读：同一张卡，从 pending 变成「已批准且有结果」。
-      listItems: async () => {
-        reads += 1
-        return reads === 1 ? { items: [pendingCall()], nextAfter: 2 } : { items: [approved, output], nextAfter: 3 }
-      },
+      // 首读不带 `afterSeq`；补读带游标——分页之后「读了几次」不再等于「问到第几页」。
+      listItems: async (_id: string, query: { afterSeq?: number }) =>
+        query.afterSeq === undefined ? { items: [pendingCall()], nextAfter: null } : { items: [approved, output], nextAfter: null },
       decideApproval: async () => ({ runId: 'run-9' }),
     })
     const { run, scope } = mount(client)
@@ -2459,12 +2457,10 @@ describe('multi-turn: the conversation id, accumulation across rounds, and resto
   })
 
   it('keeps the current conversation on screen when the next one fails to load', async () => {
-    let reads = 0
     const { client } = conversationClient({
-      listItems: async () => {
-        reads += 1
-        if (reads === 2) throw new Error('boom')
-        return { items: [anItem({ id: 'msg-1', seq: 1, role: 'user', payload: { content: '原会话的问题' } })], nextAfter: 1 }
+      listItems: async (conversationId: string) => {
+        if (conversationId === 'c2') throw new Error('boom')
+        return { items: [anItem({ id: 'msg-1', seq: 1, role: 'user', payload: { content: '原会话的问题' } })], nextAfter: null }
       },
     })
     const { run, scope } = mount(client)
@@ -2595,15 +2591,13 @@ describe('multi-turn: the conversation id, accumulation across rounds, and resto
 
   it('settles a 409 approval silently, and reports a card that is gone', async () => {
     async function outcome(makeError: () => LodestarError) {
-      let reads = 0
+      let decided = false
       const { client, spied } = conversationClient({
         hold: true,
-        listItems: async () => {
-          reads += 1
-          // 第二次读（409 之后的补读）里这条已经不是 pending 了：服务端早就有结论。
-          return { items: [pendingCall({ approval_status: reads === 1 ? 'pending' : 'approved' })], nextAfter: 2 }
-        },
+        // 409 之后的补读里这条已经不是 pending 了：服务端早就有结论。
+        listItems: async () => ({ items: [pendingCall({ approval_status: decided ? 'approved' : 'pending' })], nextAfter: null }),
         decideApproval: async () => {
+          decided = true
           throw makeError()
         },
       })
@@ -2958,6 +2952,8 @@ describe('multi-turn: the conversation id, accumulation across rounds, and resto
       const card = run.tools.value.find((tool) => tool.id === 'call-live')
       // 面板要把这张卡插回时间轴：归属与源序只能来自事件本身（条目里还没有这条调用）。
       expect(card).toMatchObject({ runId: 'run-1', seq: 5 })
+      // 事件里没有条目 id：实时建的卡看不见审批锚点，条目补读回来认领后才补上。
+      expect(Object.hasOwn(card ?? {}, 'itemId')).toBe(false)
       // 事件没有落库时间：不拿「现在」冒充，实时阶段由面板用本地时钟。
       expect(Object.hasOwn(card ?? {}, 'createdAtMs')).toBe(false)
       scope.stop()
@@ -2987,6 +2983,70 @@ describe('multi-turn: the conversation id, accumulation across rounds, and resto
       expect(run.tools.value).toHaveLength(1)
       // 条目侧的值更权威：事件的 `seq: 9` 只是回放位置，不是这张卡的源序。
       expect(run.tools.value[0]).toMatchObject({ seq: 2, createdAtMs: 1_765_000_000_500 })
+      scope.stop()
+    })
+
+    it('pages through a history longer than one page and lays every item down', async () => {
+      // 450 条 = 200 / 200 / 50。只读一页会让这个会话的历史停在 200 条上，界面像本对话丢了一半。
+      const all = Array.from({ length: 450 }, (_, index) =>
+        anItem({ id: `m-${index + 1}`, seq: index + 1, role: 'user', payload: { content: `第 ${index + 1} 句` } })
+      )
+      const { client, spied } = conversationClient({
+        listItems: async (_conversationId: string, query: { afterSeq?: number }) => {
+          const cursor = query.afterSeq ?? -1
+          const page = all.filter((item) => item.seq > cursor).slice(0, 200)
+          // 与真实服务端同形：`nextAfter` 是本页最后一条的 `seq`，没有了才是 `null`。
+          return { items: page, nextAfter: page.length === 0 ? null : page[page.length - 1]!.seq }
+        },
+      })
+      const { run, scope } = mount(client)
+
+      await run.restoreConversation('c1')
+      await flushPromises()
+
+      // 三次请求、每页按游标接力；最后那页只装了 50 条，不必再打一次空请求去换 `null`。
+      expect(spied.listConversationItems).toHaveBeenCalledTimes(3)
+      expect(spied.listConversationItems.mock.calls.map((call) => call[1])).toEqual([
+        { limit: 200 },
+        { afterSeq: 200, limit: 200 },
+        { afterSeq: 400, limit: 200 },
+      ])
+      expect(run.messages.value).toHaveLength(450)
+      expect(run.messages.value[449]?.text).toBe('第 450 句')
+      scope.stop()
+    })
+
+    it('stops writing when the caller leaves the conversation halfway through the pages', async () => {
+      const secondPage = deferred<{ items: Item[]; nextAfter: number | null }>()
+      const { client } = conversationClient({
+        listItems: async (conversationId: string, query: { afterSeq?: number }) => {
+          if (conversationId === 'c2') {
+            return { items: [anItem({ id: 'c2-1', seq: 1, role: 'user', payload: { content: 'c2 的历史' } })], nextAfter: null }
+          }
+          if (query.afterSeq === undefined) {
+            // 首页必须是满页，才会继续翻下去（`seq` 无空洞：页尾 − 游标 = 本页原始条数）。
+            return {
+              items: Array.from({ length: 3 }, (_, index) =>
+                anItem({ id: `c1-${index + 1}`, seq: index + 1, role: 'user', payload: { content: `c1 第 ${index + 1} 句` } })
+              ),
+              nextAfter: 200,
+            }
+          }
+          return secondPage.promise
+        },
+      })
+      const { run, scope } = mount(client)
+
+      // 第一页回来之后用户切去了 c2：第二页这时才回来，它属于一个已经不看了的会话。
+      const restoring = run.restoreConversation('c1')
+      await flushPromises()
+      await run.restoreConversation('c2')
+      secondPage.resolve({ items: [anItem({ id: 'c1-201', seq: 201, role: 'user', payload: { content: 'c1 第 201 句' } })], nextAfter: null })
+      await restoring
+      await flushPromises()
+
+      expect(run.conversationId.value).toBe('c2')
+      expect(run.messages.value.map((message) => message.text)).toEqual(['c2 的历史'])
       scope.stop()
     })
   })
@@ -3046,5 +3106,59 @@ describe('projection traceability: runId, seq and createdAtMs for the timeline',
     expect(tools).toHaveLength(1)
     expect(tools[0]).toMatchObject({ id: 'call-9', runId: 'run-3', seq: 2, createdAtMs: 1_765_000_000_500 })
     expect(pending?.itemId).toBe('fc-9')
+  })
+
+  it('anchors the card to the item id the approval endpoint takes, not to the call id', () => {
+    // 审批端点是 `POST /conversations/:cid/items/:itemId/approval`：锚定的是条目 id。
+    const { tools } = projectItems([pendingCall()])
+
+    expect(tools[0]).toMatchObject({ id: 'call-9', itemId: 'fc-9' })
+    expect(tools[0]?.itemId).not.toBe(tools[0]?.id)
+  })
+
+  it('draws a call whose output carries a RUN_ code as cancelled, not as a failure', () => {
+    const output = anItem({
+      id: 'fco-9',
+      seq: 3,
+      type: 'function_call_output',
+      role: null,
+      run_id: 'run-3',
+      call_id: 'call-9',
+      payload: { output: '{"ok":false,"code":"RUN_CANCELLED"}', is_error: true, code: 'RUN_CANCELLED' },
+    })
+    const { tools } = projectItems([pendingCall({ run_id: 'run-3' }), output])
+
+    // `is_error` 也是 true，但「取消」与「失败」在界面上是两种颜色：`RUN_` 前缀优先。
+    expect(tools[0]).toMatchObject({ status: 'cancelled', code: 'RUN_CANCELLED' })
+  })
+
+  it('moves the per-call timings from the output payload onto the card, and omits waitMs nobody waited for', () => {
+    const withWait = pendingCall({ run_id: 'run-3' })
+    const timed = anItem({
+      id: 'fco-timed',
+      seq: 3,
+      type: 'function_call_output',
+      role: null,
+      run_id: 'run-3',
+      call_id: 'call-9',
+      payload: { output: '{"ok":true}', is_error: false, elapsedMs: 12, waitMs: 3000 },
+    })
+    const withoutWait = pendingCall({ id: 'fc-8', seq: 5, call_id: 'call-8', run_id: 'run-3' })
+    const quick = anItem({
+      id: 'fco-quick',
+      seq: 6,
+      type: 'function_call_output',
+      role: null,
+      run_id: 'run-3',
+      call_id: 'call-8',
+      payload: { output: '{"ok":true}', is_error: false, elapsedMs: 7 },
+    })
+
+    const { tools } = projectItems([withWait, timed, withoutWait, quick])
+
+    expect(tools[0]).toMatchObject({ id: 'call-9', elapsedMs: 12, waitMs: 3000 })
+    expect(tools[1]).toMatchObject({ id: 'call-8', elapsedMs: 7 })
+    // 载荷里没有 `waitMs` 就是「没等过人」，不拿 0 冒充。
+    expect(Object.hasOwn(tools[1]!, 'waitMs')).toBe(false)
   })
 })

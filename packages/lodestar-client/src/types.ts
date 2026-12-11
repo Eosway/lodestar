@@ -175,11 +175,17 @@ export interface IdempotencyLookup {
  * 也不该看起来存在（能探出「这个 id 存在但归别人」本身就是信息泄露，服务端连 404 都用同一个码）。
  *
  * `title` / `archivedAt` 未设置时服务端**省略该键**（不是 `null`）：判归档写 `archivedAt !== undefined`。
+ *
+ * `GET /conversations` 的列表项与详情里的 `conversation` 同形：`pendingApprovalCount` 恒出现
+ * （0 也要在——字段缺失与「真的没有待审批」是两种状态），`updatedAt` 是最近一次活动时间
+ * （该会话最后一条条目的 `created_at`；没有条目时回落到 `createdAt`）。
  */
 export interface ConversationSummary {
   readonly id: string
   readonly title?: string
   readonly createdAt: string
+  readonly updatedAt: string
+  readonly pendingApprovalCount: number
   readonly archivedAt?: string
 }
 
@@ -192,7 +198,6 @@ export interface ConversationSummary {
  */
 export interface ConversationDetail {
   readonly conversation: ConversationSummary & {
-    readonly pendingApprovalCount: number
     /**
      * 这个会话里正在跑的那一轮（没有在跑的 run 时**这个键不出现**，不是 `undefined` 也不是空串）。
      *

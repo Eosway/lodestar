@@ -84,15 +84,28 @@ export function projectItems(items: readonly Item[]): ItemsProjection {
 
     const callId = item.call_id ?? item.id
     const output = item.call_id === null ? undefined : outputs.get(item.call_id)
+    const result = output === undefined ? undefined : payloadOf(output)
+    // 被中止的那一轮服务端会补写一条收口 output（`code: 'RUN_CANCELLED'`）。`is_error` 也是 true，
+    // 但「取消」与「失败」在界面上是两种颜色、两句话：`RUN_` 前缀的码优先判取消。
+    const code = result !== undefined && typeof result.code === 'string' ? result.code : undefined
+    const status = result === undefined ? 'running' : code !== undefined && code.startsWith('RUN_') ? 'cancelled' : result.is_error === true ? 'error' : 'ok'
     // 「还在等批准」= 没有结果，且审批列是 pending。有结果了就按 `is_error` 定成败，
     // 审批列此时是 approved / rejected / expired，与「卡还在不在」无关。
     const awaitingApproval = output === undefined && item.approval_status === 'pending'
     tools.push({
       id: callId,
+      // 审批端点锚定的是**条目** id（`POST /conversations/:cid/items/:itemId/approval`），
+      // 与 `id`（`call_id ?? 条目 id`，面板撞不到同一张卡用的）不是一回事。
+      itemId: item.id,
       toolCallId: item.call_id ?? undefined,
       name: stringField(item, 'name'),
-      status: output === undefined ? 'running' : payloadOf(output).is_error === true ? 'error' : 'ok',
+      status,
       ...(awaitingApproval ? { awaitingApproval: true } : {}),
+      // 耗时随收口 output 落库；没有这个键的调用（还没收口）就不写，面板不拿 0 冒充。
+      ...(result !== undefined && typeof result.elapsedMs === 'number' ? { elapsedMs: result.elapsedMs } : {}),
+      // `waitMs` 只在真的等过人时才有：库里没这个键 = 没等过，与 0 是两回事。
+      ...(result !== undefined && typeof result.waitMs === 'number' && result.waitMs > 0 ? { waitMs: result.waitMs } : {}),
+      ...(code === undefined ? {} : { code }),
       ...originOf(item),
     })
     // 最少 `seq` 的那条就是**最早**的那张：`ordered` 已升序，先到先得即可。

@@ -94,7 +94,7 @@ await start('换个话题', { conversationId: 'c2' }) // 显式切会话：用 c
 - `reset()` 停止并复位这一轮，**不清 `messages`、不清 `conversationId`**（0.3.0 起；要清屏见下一条）；
 - `newConversation()` 开新会话：先建会话（`POST /conversations`），成功后作废在飞的一轮、清空 `messages`/工具卡、把 `conversationId` 换成新 id，返回新 id。**它不发消息**，建完接着 `start()` 就是新会话的第一轮。失败（网络 / 4xx）不抛给调用方：写进 `error` 并返回 `undefined`，会话与在飞的一轮原样不动（宁可留在旧会话，也不挂一个不存在的 id）。**它只作废本地这一轮**（`generation` 与 SSE 订阅）——服务端那一轮会继续跑完、把消息落在**旧会话**里；要连服务端一起停，先调 `stop()`；
 - `renameConversation(id, title)` 只转发：`PATCH /conversations/:id`，成功返回 `{ conversationId, title }`，失败写进 `error` 并返回 `undefined`（不抛给调用方）。本包没有会话列表状态，**不改**任何本地列表，也**不动** `conversationId`——列表里那一项的标题由面板拿到返回值后自己改写。
-- `restoreConversation(id)` 是会话复位 + 重建：先作废在飞的一轮（旧流的事件写不进来），再读这个会话最近 200 条**条目**（`GET /conversations/:id/items`，不读 `/messages`），按 `seq` 铺进 `messages` 与 `tools`；有条目还在等审批时顺带填 `pendingApproval`。`conversationId` 换成它，`status` 回 `idle`、`runId` 清空（恢复的是历史，不是一条正在跟踪的 run）。失败（404 / 网络）写进 `error`、不抛给调用方；更早的历史自己翻页，本包不做无限滚动。
+- `restoreConversation(id)` 是会话复位 + 重建：先作废在飞的一轮（旧流的事件写不进来），再读这个会话的**全部条目**（`GET /conversations/:id/items`，每页 200 条、按 `afterSeq` 翻到没有下一页为止，最多 50 页即 10000 条——到顶停下并 `console.warn` 一次，不清屏；不读 `/messages`），按 `seq` 铺进 `messages` 与 `tools`；有条目还在等审批时顺带填 `pendingApproval`。`conversationId` 换成它，`status` 回 `idle`、`runId` 清空（恢复的是历史，不是一条正在跟踪的 run）。失败（404 / 网络）写进 `error`、不抛给调用方；更早的历史自己翻页，本包不做无限滚动。
 
 **409 `conversation_busy`**：同一会话同一时刻只允许一轮在跑（服务端靠部分唯一索引兜底）。本包**不重试**，把 `conversation_busy` 写进 `error`、`status` 回 `idle`——这一轮根本没开始，界面上不该出现一条「执行失败」的结论；要处理的是那一轮（`details.activeRunId`，或它在等审批时的 `details.pendingApprovalCount`），或者等它结束。
 
@@ -166,6 +166,7 @@ await decideApproval('reject') // 拒绝：这一轮同样由服务端收口
 
 - `pendingApproval` 取**最早**一条还是 `pending` 的 `function_call`（`seq` 最小）；后面到期的卡排在它之后，不会抢焦点。
 - 还等着拍板的工具卡在 `tools` 里 `status: 'running'` 且 `awaitingApproval: true`——**没有**为「等批准」新增一个状态值，那张按结局取色的表不用改。
+- 工具卡的 `itemId` 是**条目** id（`function_call` 那一行的 `id`），审批端点锚定的就是它；`id` 是 `call_id ?? 条目 id`（列表键、配 `tool.end` 用）。实时由 `tool.start` 建出的卡没有 `itemId`（事件里没有条目 id），条目补读回来之后才补上。
 - `decideApproval` 上行 body 恰为 `{ decision }` 一个键；成功（202）后 `pendingApproval` 清空，包自己订阅服务端继续跑的那一轮（`runId` 换成它、`status` 回 `streaming`，事件照常落 `messages` / `tools`）。
 - **409 `approval_already_decided` 不是错误**：别人先决了、或已经到期，静默清卡并补一次条目同步，让工具卡的结局跟上库里的结论。
 - **404 `approval_not_found`**：卡已失效（run 被清理 / 不属于你），清卡并把原因写进 `error`。
@@ -182,9 +183,14 @@ await decideApproval('reject') // 拒绝：这一轮同样由服务端收口
 
 实时 `tool.start` 命中一张已由条目画出的卡（刷新后打开一条正在跑的会话）时，`seq` / `createdAtMs` 保留**条目侧**的值：事件的 `seq` 只是回放位置，不是这张卡的源序。
 
+工具卡的结局与耗时也从条目来（收口 output 落库之后就有）：
+
+- output 载荷带 `RUN_` 开头的 `code`（如 `RUN_CANCELLED`）→ `status: 'cancelled'`，`code` 一并搬到卡上；`is_error === true` 且没有该码才是 `'error'`；还没有 output 就是 `'running'`；
+- `elapsedMs` 直接搬到卡上；`waitMs` **只在真的等过人时**出现（载荷里没这个键 = 没等过，不是 0）。
+
 ## 范围
 
-- `useLodestarTaskRun`：创建 run、订阅 SSE、合并消息与工具状态。**它跟踪一条 run；`LodestarRunStatus` 是那条 run 的相位**——名字里的 `TaskRun` 指「一次任务执行」，不是任务级 API（没有任务列表、没有审批工作台）。多轮只做到「续在当前会话里」「新建会话」「读回某个会话最近 200 条条目」「改会话标题（只转发）」，不做历史分页、不做会话管理界面
+- `useLodestarTaskRun`：创建 run、订阅 SSE、合并消息与工具状态。**它跟踪一条 run；`LodestarRunStatus` 是那条 run 的相位**——名字里的 `TaskRun` 指「一次任务执行」，不是任务级 API（没有任务列表、没有审批工作台）。多轮只做到「续在当前会话里」「新建会话」「读回某个会话的全部条目（每页 200、最多 50 页）」「改会话标题（只转发）」，不做历史分页、不做会话管理界面
 - 类型面：`LodestarRunStatus`、`LodestarTerminal*`、`LodestarMessage`、`LodestarToolState`、`UseLodestarTaskRunOptions` 等，以及经 `@eosway/lodestar-client/contract` 转出的 client 契约
 
 不提供：

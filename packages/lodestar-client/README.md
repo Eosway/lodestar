@@ -71,6 +71,7 @@ const renamed = await client.renameConversation(conversationId, '一号泵站排
 - **同一会话同一时刻只允许一轮**：再提交拿 409 `conversation_busy`，body 带 `activeRunId`（那一轮还有调用在等审批时带 `pendingApprovalCount`，没有 `activeRunId`），`LodestarError.retryable` 为 `false`——它不是「稍后重试就好」。
 - **改标题只有这一条路**：`renameConversation(id, title)`，`title` 1–100 字符；空串或超长是 400 `invalid_title`，别人的会话是 404 `conversation_not_found`（与「不存在」同码）。
 - `ConversationSummary` **不含 `actorId`**：归属由身份头决定，公开面上不提供可伪造、可探测的归属字段。
+- `ConversationSummary` 带 `pendingApprovalCount: number` 与 `updatedAt: string`（列表项与详情里的 `conversation` 同形）：前者是该会话里还在等人的审批数（0 也会出现这个键），后者是最近一次活动时间（该会话最后一条条目的 `created_at` 转 ISO，没有条目时回落 `createdAt`）。只用来点亮角标与「最近活动」，不是读条目的前提。
 
 ## 边界
 
