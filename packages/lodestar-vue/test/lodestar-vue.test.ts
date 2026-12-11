@@ -11,10 +11,24 @@ function envelope(seq: number, type: SseEnvelope['type'], payload: unknown, runI
   return { v: 1, seq, runId, type, at: '2026-11-30T00:00:00.000Z', payload }
 }
 
-/** 权威读取的返回值；只填断言用得到的字段。 */
-function runDetail(status: TaskStatus, errorCode?: ErrorCode): RunDetail {
+/**
+ * 权威读取的返回值；只填断言用得到的字段。
+ *
+ * `conversationId` 是线上 `GET /runs/:runId` 会带的会话归属（服务端把 run 行原样返回），
+ * 客户端契约的 `RunSummary` 尚未声明它——`attachRun` 的归属校验读的正是这个键。
+ */
+function runDetail(status: TaskStatus, errorCode?: ErrorCode, conversationId?: string): RunDetail {
+  const run: RunDetail['run'] & { readonly conversationId?: string } = {
+    id: 'run-1',
+    ownerId: 'user-1',
+    status,
+    input: '查报警',
+    createdAt: '2026-11-30T00:00:00.000Z',
+    errorCode,
+    ...(conversationId === undefined ? {} : { conversationId }),
+  }
   return {
-    run: { id: 'run-1', ownerId: 'user-1', status, input: '查报警', createdAt: '2026-11-30T00:00:00.000Z', errorCode },
+    run,
     archived: false,
     invocations: [],
   }
@@ -1563,7 +1577,7 @@ describe('multi-turn: the conversation id, accumulation across rounds, and resto
       listItems?: (conversationId: string, query: { afterSeq?: number; limit?: number }) => Promise<{ items: Item[]; nextAfter: number | null }>
       decideApproval?: (conversationId: string, itemId: string, input: { decision: 'approve' | 'reject' }) => Promise<{ runId: string }>
       getConversation?: (conversationId: string) => Promise<ConversationDetail>
-      getRun?: () => Promise<RunDetail>
+      getRun?: (runId: string) => Promise<RunDetail>
     } = {}
   ) {
     let sink: ((event: SseEnvelope) => void) | undefined
@@ -2671,7 +2685,8 @@ describe('multi-turn: the conversation id, accumulation across rounds, and resto
     }
 
     it('attaches to a run, receives its events, and closes out on run.end — even after an earlier run already closed out', async () => {
-      const getRun = vi.fn().mockResolvedValueOnce(runDetail('Completed')).mockResolvedValueOnce(runDetail('Failed'))
+      // `attachRun` 先读一次归属、`run.end` 之后校正再读一次：按 runId 给结论，不依赖调用顺序。
+      const getRun = vi.fn(async (runId: string) => (runId === 'run-2' ? runDetail('Failed', undefined, 'c1') : runDetail('Completed', undefined, 'c1')))
       const { client } = conversationClient({
         eventsByCall: [
           [envelope(1, 'message.delta', { text: '第一轮' }), envelope(2, 'run.end', { status: 'Completed', answer: '第一轮' })],
@@ -2704,6 +2719,8 @@ describe('multi-turn: the conversation id, accumulation across rounds, and resto
         events: [envelope(1, 'run.start', { conversationId: 'c1' }), envelope(2, 'message.delta', { text: '第一段' })],
         hold: 1,
         getConversation: detailOf('run-1'),
+        // 归属校验要读这条 run 的会话：它属于 c1，才允许切回来。
+        getRun: async () => runDetail('Running', undefined, 'c1'),
       })
       const { run, scope } = mount(client)
 
@@ -2767,6 +2784,8 @@ describe('multi-turn: the conversation id, accumulation across rounds, and resto
       const { client, emit, subscribeCalls } = conversationClient({
         createRun: createRun as unknown as () => Promise<{ runId: string }>,
         hold: 2,
+        // 每条 run 归属它自己那个会话：归属校验按 runId 判。
+        getRun: async (runId: string) => runDetail('Running', undefined, runId === 'run-2' ? 'c2' : 'c1'),
         getConversation: async (conversationId: string) => ({
           conversation: {
             id: conversationId,
@@ -2808,16 +2827,18 @@ describe('multi-turn: the conversation id, accumulation across rounds, and resto
     })
 
     it('refuses to attach while the screen has no conversation, and leaves the status alone', async () => {
-      const { client } = conversationClient()
+      const { client, spied } = conversationClient()
       const { run, scope } = mount(client)
 
       await expect(run.attachRun('run-1')).rejects.toThrow('attachRun 需要屏上已有一个会话')
+      // 连归属都没得判：这一支必须在读 run 之前就拒掉。
+      expect(spied.getRun).not.toHaveBeenCalled()
       expect(run.status.value).toBe('idle')
       scope.stop()
     })
 
     it('attaches to a run that already finished and takes the terminal state from the store', async () => {
-      const { client, spied } = conversationClient({ getRun: async () => runDetail('Completed') })
+      const { client, spied } = conversationClient({ getRun: async () => runDetail('Completed', undefined, 'c1') })
       const { run, scope } = mount(client)
       await run.restoreConversation('c1')
 
@@ -2829,6 +2850,67 @@ describe('multi-turn: the conversation id, accumulation across rounds, and resto
       expect(run.terminal.value?.authoritative).toBe(true)
       // 「流在 run.end 前结束」是切回来时的常态，不是故障：库说 Completed，error 必须干净。
       expect(run.error.value).toBeUndefined()
+      scope.stop()
+    })
+
+    it('replays from the event head without drawing a second tool card, and tool.end still settles it', async () => {
+      // 刷新页面 / 新标签页：`cursors` 为空，订阅从事件头回放。条目投影已经把 call-1 那张卡画出来了，
+      // 回放的 tool.start 若再 push 一张同 id 的卡，屏上就是两张，而 tool.end 只认第一张——
+      // 第二张会永远画成「运行中」。
+      const { client } = conversationClient({
+        listItems: async () => ({
+          items: [
+            anItem({ id: 'msg-1', seq: 1, role: 'user', payload: { content: '查报警' } }),
+            anItem({ id: 'fc-1', seq: 2, type: 'function_call', role: null, call_id: 'call-1', payload: { name: 'alarm.query', arguments: '{}' } }),
+            anItem({ id: 'fco-1', seq: 3, type: 'function_call_output', role: null, call_id: 'call-1', payload: { output: '{"ok":true}', is_error: false } }),
+          ],
+          nextAfter: 3,
+        }),
+        events: [
+          envelope(1, 'run.start', { conversationId: 'c1' }),
+          envelope(2, 'tool.start', { toolCallId: 'call-1', toolName: 'alarm.query', kind: 'business.query' }),
+          envelope(3, 'tool.end', { toolCallId: 'call-1', toolName: 'alarm.query', ok: true, elapsedMs: 12 }),
+          envelope(4, 'run.end', { status: 'Completed', answer: '好了' }),
+        ],
+        getRun: async () => runDetail('Completed', undefined, 'c1'),
+      })
+      const { run, scope } = mount(client)
+
+      await run.restoreConversation('c1')
+      // 条目先画出来的那张（恢复的是历史，还没有任何事件）。
+      expect(run.tools.value).toHaveLength(1)
+
+      await run.attachRun('run-1')
+      await flushPromises()
+
+      // 回放的三帧（start / end）不许把同一张卡画成两张。
+      expect(run.tools.value).toHaveLength(1)
+      // 而且那张卡必须被 tool.end 收口：不是一张 ok、一张永远 running。
+      expect(run.tools.value[0]).toMatchObject({ id: 'call-1', name: 'alarm.query', status: 'ok', elapsedMs: 12 })
+      expect(run.status.value).toBe('completed')
+      scope.stop()
+    })
+
+    it('refuses a run that belongs to another conversation, and leaves the screen untouched', async () => {
+      const { client, spied } = conversationClient({
+        listItems: async () => ({
+          items: [anItem({ id: 'msg-1', seq: 1, role: 'user', payload: { content: '旧问题' } })],
+          nextAfter: 1,
+        }),
+        // 这条 run 属于 c2，而屏上是 c1：错传别人的 runId。
+        getRun: async () => runDetail('Running', undefined, 'c2'),
+      })
+      const { run, scope } = mount(client)
+      await run.restoreConversation('c1')
+      const before = run.messages.value.map((message) => message.text)
+
+      await expect(run.attachRun('run-2')).rejects.toThrow('attachRun 拒绝')
+
+      // 一帧都没订阅：回放的 `run.start` 一旦进来，就会把 `conversationId` 写成 c2、整屏被静默换掉。
+      expect(spied.subscribeEvents).not.toHaveBeenCalled()
+      expect(run.conversationId.value).toBe('c1')
+      expect(run.messages.value.map((message) => message.text)).toEqual(before)
+      expect(run.runId.value).toBeUndefined()
       scope.stop()
     })
   })

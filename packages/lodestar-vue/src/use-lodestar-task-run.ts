@@ -12,7 +12,7 @@ import {
 } from '@eosway/lodestar-spec'
 import { onScopeDispose } from 'vue'
 
-import type { LodestarMessage, LodestarTerminal, StartRunOptions, UseLodestarTaskRunOptions } from './types.js'
+import type { LodestarMessage, LodestarTerminal, LodestarToolState, StartRunOptions, UseLodestarTaskRunOptions } from './types.js'
 
 import { createRunState, createTerminalCorrection, projectItems, uiError } from './run/index.js'
 
@@ -350,13 +350,28 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
    *
    * 游标缺省从 `cursors` 里取：只有「这个会话记下的正是这条 run」才用它续读；否则不传，
    * 让服务端从头回放——拿 A 轮游标去续 B 轮，等于把 B 的前半段剪掉。
+   *
+   * 订阅之前先判归属（`GET /runs/:runId` → `run.conversationId`）：不属于屏上这个会话就**抛**。
+   * 只判「屏上有没有会话」不够——回放的 `run.start` 会把 `conversationId` 写成**别人**的值，
+   * 整屏被悄悄换掉，而界面不会有任何异常可看。
    */
   async function attachRun(targetRunId: string, options?: { lastEventId?: number | string }): Promise<void> {
     const id = conversationId.value
     // 屏上没有会话就没有「切到这条 run」这件事可言：发出去的事件会落进一个不属于任何会话的屏，
     // 用户看到一条接不上的回答。面板要先 `restoreConversation`。
     if (id === undefined) throw new Error('attachRun 需要屏上已有一个会话')
-    const cursor = cursors.get(id)
+    // 归属校验：这条 run 必须属于屏上的这个会话。错传一个别人的 runId 时，回放的 `run.start`
+    // 会把 `conversationId` 改掉——整屏被悄悄换成另一个会话的历史，调用方什么都没做错。
+    // 读不到归属就不订阅（失败原样抛给调用方）；判定之前不改任何状态。
+    const detail = await client.getRun(targetRunId)
+    // 服务端 `GET /runs/:runId` 把 run 行原样返回，归属就在 `run.conversationId`（独立提交没有这个键）。
+    const owner = detail.run.conversationId
+    // 比对**此刻**的会话：等 `getRun` 期间用户可能已经切走，那时也不该把这条 run 接上来。
+    const current = conversationId.value
+    if (current === undefined || owner !== current) {
+      throw new Error(`attachRun 拒绝：run ${targetRunId} 不属于屏上的会话 ${current ?? '(已离开)'}`)
+    }
+    const cursor = cursors.get(current)
     const lastEventId = options?.lastEventId ?? (cursor?.runId === targetRunId ? cursor.lastEventId : undefined)
     const myGeneration = await streamRun(targetRunId, lastEventId)
     // 已终态的 run：订阅会立刻 EOF、没有 `run.end`，这**不是**故障——切回来时它早就跑完了。
@@ -410,8 +425,8 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
    * | `run.start` | 无 | 只写 `conversationId`，原样取服务端载荷；载荷没有这个键即「无会话」，客户端不拿别的东西顶替 | 守着（拿到 id 一条 + 键不出现时为 `undefined` 一条） |
    * | `message.delta` | 无 | 末条是 `streaming` 的 assistant 就续写，否则新开一条 `streaming` 气泡 | 守着 |
    * | `message.end` | 无 | 末条是 assistant → 覆盖文本并关掉 `streaming`；**末条不是 assistant 且文本非空 → 新开一条（不置 `streaming`）**；末条不是 assistant 且文本为空 → 什么都不做 | 现状（「新开一条」这半句没有专测） |
-   * | `tool.start` | 无 | 入栈 `running`，`toolCallId` 缺失时退化成 `tool-${seq}` | 守着 |
-   * | `tool.end` | 栈上有可匹配的 `tool.start` | 有 `toolCallId` 按 id 找，**没有时按 `name` + `running` 从尾部反向找最近一张**；找不到就丢弃，不凭空造卡 | 现状（反向匹配无专测） |
+   * | `tool.start` | 无 | `toolCallId` 缺失时 id 退化成 `tool-${seq}`；**命中已有同 id 的卡就地更新，不重复入栈**（无游标回放时条目已画过一张） | 守着（无游标回放：工具卡恰一张） |
+   * | `tool.end` | 栈上有可匹配的 `tool.start` | 有 `toolCallId` 按 id 找并更新**全部**匹配的卡；没有时按 `name` + `running` 从尾部反向找最近一张；找不到就丢弃，不凭空造卡 | 现状（反向匹配无专测） |
    * | `error` | 无 | 写 `error`：流里的错误就是这一轮的错误 | 守着 |
    * | `item.appended` | 无 | 只当「有条目落库」的通知（载荷没有正文）：`seq` 不大于已投影的最大 `seq` 时直接丢（重连重发），否则排一次微任务合并的增量补读 | 守着（连来 3 条只拉 1 次） |
    * | `run.end` | 无 | 见下方五步 | 见各步标注 |
@@ -473,8 +488,26 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
       }
       case 'tool.start': {
         const payload = event.payload as ToolStartPayload
+        const id = payload.toolCallId ?? `tool-${event.seq}`
+        // `cursors` 为空时（刷新页面 / 新标签页打开一个正在跑的会话）`attachRun` 从事件头回放：
+        // 条目投影已经把这张卡画出来了，再 push 一张同 id 的卡就会画成两张，而 `tool.end`
+        // 只认第一张——第二张永远停在「运行中」。命中已有同 id 的卡就**就地更新**它
+        // （字段语义与首次收到时一致），绝不重复入栈。
+        const index = tools.value.findIndex((item) => item.id === id)
+        if (index >= 0) {
+          // 结局属于 `tool.end`：回放按顺序照样会收到它，所以这里不把一张已有结局的卡
+          // （条目先给了 ok / error）改回「运行中」——连接再断也不该把结论丢掉。
+          tools.value[index] = {
+            ...tools.value[index]!,
+            toolCallId: payload.toolCallId,
+            name: payload.toolName,
+            kind: payload.kind,
+            argsSummary: payload.argsSummary,
+          }
+          return
+        }
         tools.value.push({
-          id: payload.toolCallId ?? `tool-${event.seq}`,
+          id,
           toolCallId: payload.toolCallId,
           name: payload.toolName,
           kind: payload.kind,
@@ -485,19 +518,28 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
       }
       case 'tool.end': {
         const payload = event.payload as ToolEndPayload
-        const tool = payload.toolCallId
-          ? tools.value.find((item) => item.toolCallId === payload.toolCallId)
-          : [...tools.value].reverse().find((item) => item.name === payload.toolName && item.status === 'running')
-        if (!tool) return
-        tool.status = payload.ok ? 'ok' : 'error'
-        tool.elapsedMs = payload.elapsedMs
-        // 线上契约本来就有这两个字段（`ToolEndPayload`），此前只投影了一半：
-        // 消费方拿不到失败码，只好自己在事件回调里抄一份影子状态（`onEvent` 逃生舱已删）。
-        if (payload.code !== undefined) tool.code = payload.code
-        // 没等过确认时**不出现**（不是 0）：`0` 是「问过、没人等」，缺省是「不知道」。
-        if (payload.waitMs !== undefined && payload.waitMs > 0) tool.waitMs = payload.waitMs
-        // 图表原样引用（已是有界投影），不深拷贝：抄一份会让同一张图在内存里存两份。
-        if (payload.chart !== undefined) tool.chart = payload.chart
+        // 按 id 找到**全部**匹配的卡：去重之后通常只有一张，但历史遗留的重复卡也要一起收口，
+        // 否则漏掉的那张会永远画成「运行中」。
+        const targets: LodestarToolState[] = payload.toolCallId
+          ? tools.value.filter((item) => item.toolCallId === payload.toolCallId || item.id === payload.toolCallId)
+          : []
+        if (payload.toolCallId === undefined) {
+          // 没有调用 id 时退化成「按 `name` + `running` 从尾部反向找最近一张」；找不到就丢弃，不凭空造卡。
+          const fallback = [...tools.value].reverse().find((item) => item.name === payload.toolName && item.status === 'running')
+          if (fallback !== undefined) targets.push(fallback)
+        }
+        if (targets.length === 0) return
+        for (const tool of targets) {
+          tool.status = payload.ok ? 'ok' : 'error'
+          tool.elapsedMs = payload.elapsedMs
+          // 线上契约本来就有这两个字段（`ToolEndPayload`），此前只投影了一半：
+          // 消费方拿不到失败码，只好自己在事件回调里抄一份影子状态（`onEvent` 逃生舱已删）。
+          if (payload.code !== undefined) tool.code = payload.code
+          // 没等过确认时**不出现**（不是 0）：`0` 是「问过、没人等」，缺省是「不知道」。
+          if (payload.waitMs !== undefined && payload.waitMs > 0) tool.waitMs = payload.waitMs
+          // 图表原样引用（已是有界投影），不深拷贝：抄一份会让同一张图在内存里存两份。
+          if (payload.chart !== undefined) tool.chart = payload.chart
+        }
         return
       }
       case 'ui.navigate': {

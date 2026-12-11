@@ -42,6 +42,12 @@ export interface RunSummary {
   readonly ownerName?: string
   readonly status: TaskStatus
   readonly input: string
+  /**
+   * 这条 run 所属的会话；**独立提交（`POST /runs` 不带 `conversationId`）没有这个键**。
+   *
+   * 服务端 run 行本来就存着它，但早期契约没声明，导致调用方只能按线上形状窄读。
+   */
+  readonly conversationId?: string
   readonly createdAt: string
   readonly startedAt?: string
   readonly endedAt?: string

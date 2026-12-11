@@ -240,6 +240,9 @@ export type UseLodestarTaskRun = (
    * 屏上还没有会话（`conversationId` 为 `undefined`）时**抛** `Error('attachRun 需要屏上已有一个会话')`：
    * 没有会话，收到的事件就没有落点。面板要先 `restoreConversation`。
    *
+   * 这条 run 不属于屏上这个会话时同样**抛**（读 `GET /runs/:runId` 的 `run.conversationId` 判归属），
+   * 且不改任何状态：错传别人的 runId 时，回放的 `run.start` 会把 `conversationId` 改掉、整屏被静默换掉。
+   *
    * 已终态的 run 也能 attach：订阅会立刻结束且没有 `run.end`，这走既有
    * 「流在 run.end 前结束」路径做一次权威校正，`status` 落库里的终态，`error` 不会留下假故障。
    */
