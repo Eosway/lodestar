@@ -1136,3 +1136,42 @@ describe('compose: periodic reconcile, where orphan runs really accumulate', () 
     }
   })
 })
+
+describe('compose: the composite recorder forwards every argument runtime passes (A1)', () => {
+  const chart = {
+    kind: 'line' as const,
+    title: '近 7 天告警',
+    x: ['12-01', '12-02'],
+    series: [{ name: '条数', y: [3, 5] }],
+  }
+
+  it('a seven-argument call lands both the chart and the timing in the item payload', async () => {
+    const store = new MemoryRunStore()
+    const composed = await compose({ settings: settingsFrom(env()), capset: fakeCapset(), store, logger: asLogger(new FakeLogger()) })
+
+    await store.create({ id: 'run-1', actorId: 'u1', status: 'Created', createdAt: '2026-12-01T00:00:00.000Z', conversationId: 'conv-1' })
+
+    const factory = composed.runnerOptions.toolResultRecorder
+    expect(factory).toBeTypeOf('function')
+    // 7 个实参：runtime 在 `tool-adapter.ts` 里就是这么调的。复合层少声明一个形参，
+    // 多出来的实参会被**静默丢弃**——TS 允许实现方少声明参数，所以编译不会报错。
+    factory!('run-1').recordModelVisibleText('call-1', '{"ok":true}', 11, false, undefined, { elapsedMs: 12, waitMs: 0 }, chart)
+
+    const items = await (async () => {
+      for (let index = 0; index < 200; index += 1) {
+        const page = await store.items('conv-1')
+        if (page.length > 0) return page
+        await new Promise((resolve) => setTimeout(resolve, 5))
+      }
+      throw new Error('等不到条目落库')
+    })()
+
+    expect(items).toHaveLength(1)
+    expect(items[0]?.type).toBe('function_call_output')
+    // 两个字段都必须真的穿过了复合层：`chart` 决定历史重放能不能画图，
+    // `elapsedMs` 决定工具卡的耗时不恒为 0。
+    expect(items[0]?.payload).toMatchObject({ elapsedMs: 12, chart })
+    // 没等过确认就不写 `waitMs`（缺键 = 「没等过」）。
+    expect(Object.hasOwn(items[0]?.payload ?? {}, 'waitMs')).toBe(false)
+  })
+})

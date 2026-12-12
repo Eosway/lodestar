@@ -179,9 +179,13 @@ export async function compose(input: ComposeInput): Promise<Composed> {
     const invocations = createToolResultRecorder(store, runId)
     const outputs = items.toolResult(runId)
     return {
-      recordModelVisibleText(toolCallId, text, bytes, truncated, projection): void {
-        invocations.recordModelVisibleText(toolCallId, text, bytes, truncated, projection)
-        outputs.recordModelVisibleText(toolCallId, text, bytes, truncated)
+      // 七个形参一个都不能少：runtime 按 `ToolResultRecorder` 的完整形状调用
+      // （`tool-adapter.ts` 的成功臂传 `projection` / `timing` / `chart`），而 TS 允许实现方
+      // 少声明形参——少写一个不会编译报错，只会让那个实参在**这一层**静默消失。
+      // 这条线上丢过两个字段：`timing` 让工具耗时恒为 0，`chart` 让历史重放画不出图。
+      recordModelVisibleText(toolCallId, text, bytes, truncated, projection, timing, chart): void {
+        invocations.recordModelVisibleText(toolCallId, text, bytes, truncated, projection, timing, chart)
+        outputs.recordModelVisibleText(toolCallId, text, bytes, truncated, projection, timing, chart)
       },
     }
   }
