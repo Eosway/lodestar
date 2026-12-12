@@ -10,6 +10,38 @@ import type { ToolChartPayload, UiChartHint } from '@eosway/lodestar-spec'
 export const CHART_MAX_POINTS = 200
 
 /**
+ * 一张图最多几条曲线（与 `tool.schema.json` 的 `$defs.chart` 声明一致）。
+ *
+ * 点数和曲线数一起决定「这条通道能有多大」：只封点不封曲线，资产声明 40 条曲线时
+ * 一张图仍是 40 × 200 个数字，事件流与 `items.payload` 都照单全收。
+ */
+export const CHART_MAX_SERIES = 8
+
+/** 横轴一个标签最多几个字符（**码点**，不是字节：不能把 emoji 拆成半个）。 */
+export const CHART_MAX_POINT_CHARS = 64
+
+/**
+ * 整张图序列化后的 UTF-8 字节上限：32 KiB。
+ *
+ * 这些数是为了让图与模型可见正文**同量级**（正文被 clamp 到 8 KiB）：图是界面元数据，
+ * 不是数据通道；没有这条预算时 200 点 × 10 万字符标签实测约 20 MB，且会永久写进
+ * `items.payload`、每次 `/items` 与 `tool.end` 都带一遍。
+ */
+export const CHART_MAX_BYTES = 32 * 1024
+
+/** 按码点截断一个标签；数字原样返回（数值轴上的点没有字符串长度这个概念）。 */
+function trimAxisLabel(value: string | number): string | number {
+  if (typeof value !== 'string') return value
+  const points = Array.from(value)
+  return points.length <= CHART_MAX_POINT_CHARS ? value : points.slice(0, CHART_MAX_POINT_CHARS).join('')
+}
+
+/** 一次序列化的字节数：判断上界与回读口径用的是同一个数。 */
+function chartBytes(payload: ToolChartPayload): number {
+  return Buffer.byteLength(JSON.stringify(payload), 'utf8')
+}
+
+/**
  * 从工具 manifest 的 `ui` 里取图表声明。
  *
  * asset 侧的 `ui` 是开放的（现有资产在用 `card`/`title`），所以这里只认**形状对得上**的
@@ -122,26 +154,43 @@ export function projectChart(data: unknown, chart: UiChartHint, maxPoints: numbe
   }
 
   const series: { name: string; y: (number | null)[] }[] = []
-  for (const entry of chart.series) {
+  // 曲线条数封顶：超出部分不画。schema 声明 ≤8，这里不判就只剩一句声明。
+  for (const entry of chart.series.slice(0, CHART_MAX_SERIES)) {
     const column = resolveColumn(data, entry.y)
     if (column === undefined) return undefined
     series.push({ name: entry.name, y: column.map(readValue) })
   }
 
-  const truncated = xs.length > maxPoints
-  const points = truncated ? maxPoints : xs.length
+  const points = Math.min(xs.length, maxPoints)
+  // 横轴标签按码点截断后再进图：一个点的标签没有理由比 64 个字更长。
+  const labels = xs.slice(0, points).map(trimAxisLabel)
 
-  return {
+  const payloadOf = (keep: number): ToolChartPayload => ({
     kind: chart.kind,
     ...(chart.title === undefined ? {} : { title: chart.title }),
-    x: xs.slice(0, points),
+    x: labels.slice(0, keep),
     // 长度以横轴为准：短的补 `null`（这个点没有值），长的截掉（没有横轴位置放它）。
     series: series.map((entry) => ({
       name: entry.name,
-      y: Array.from({ length: points }, (_, index) => entry.y[index] ?? null),
+      y: Array.from({ length: keep }, (_, index) => entry.y[index] ?? null),
     })),
     ...(chart.xLabel === undefined ? {} : { xLabel: chart.xLabel }),
     ...(chart.yLabel === undefined ? {} : { yLabel: chart.yLabel }),
-    ...(truncated ? { truncated: true as const } : {}),
+  })
+
+  // 字节预算：按点从尾部丢弃（保留前若干点）。丢点而不是截标签——标签已经截到 64 个字了，
+  // 再截就是在改数据；丢点至少还是「这张图只画了前 N 个点」，与点数上限是同一种语义。
+  let keep = points
+  const full = chartBytes(payloadOf(keep))
+  if (full > CHART_MAX_BYTES) {
+    // 先按字节比例跳一大步，再逐点收敛：全量序列化一次就够，不必从 200 一路试到 1。
+    keep = Math.max(1, Math.floor((keep * CHART_MAX_BYTES) / full))
+    while (keep > 1 && chartBytes(payloadOf(keep)) > CHART_MAX_BYTES) keep -= 1
   }
+
+  const payload = payloadOf(keep)
+  // 连一个点都放不下（标题/轴名自身就超预算）：不发布一张必然拖垮事件流的图。
+  if (chartBytes(payload) > CHART_MAX_BYTES) return undefined
+  // 丢点（点数上限或字节预算都算）就是截断：读端据此显示「只画了前 N 个点」。
+  return keep < xs.length ? { ...payload, truncated: true as const } : payload
 }

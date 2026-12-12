@@ -345,6 +345,38 @@ describe('function_call_output timing and abort code', () => {
     )
   })
 
+  it('rejects a chart that breaks any of the three size bounds', () => {
+    const base = { kind: 'line' as const, x: ['a'], series: [{ name: 's', y: [1] }] }
+    const withChart = (chart: unknown) => outputOf({ output: 'x', is_error: false, chart } as spec.ItemPayload)
+
+    // 曲线条数：schema 声明 ≤8，运行时也必须判。
+    const many = Array.from({ length: 9 }, (_, index) => ({ name: `s${index}`, y: [index] }))
+    expect(() => spec.parseItem(withChart({ ...base, series: many }))).toThrow(/^payload\.chart\.series: expected at most 8 series, got number 9$/)
+
+    // 单个标签：按码点数，65 个字符就超。
+    expect(() => spec.parseItem(withChart({ ...base, x: ['中'.repeat(65)] }))).toThrow(
+      /^payload\.chart\.x\[0\]: expected at most 64 characters, got number 65$/
+    )
+
+    // 整图体积：200 点 × 64 个汉字（192 字节）= 38400 字节 > 32768。
+    const fat = {
+      ...base,
+      x: Array.from({ length: 200 }, () => '中'.repeat(64)),
+      series: [{ name: 's', y: Array.from({ length: 200 }, (_, index) => index) }],
+    }
+    expect(() => spec.parseItem(withChart(fat))).toThrow(/^payload\.chart: expected at most 32768 bytes when serialized, got number 3\d{4}$/)
+  })
+
+  it('accepts a chart that sits exactly under the size bounds', () => {
+    // 200 点 × 16 个汉字 = 9600 字节，形状与体积都在线内。
+    const chart = {
+      kind: 'line' as const,
+      x: Array.from({ length: 200 }, () => '中'.repeat(16)),
+      series: [{ name: 's', y: Array.from({ length: 200 }, (_, index) => index) }],
+    }
+    expect(() => spec.parseItem(outputOf({ output: 'x', is_error: false, chart } as spec.ItemPayload))).not.toThrow()
+  })
+
   it('still accepts an old output payload without the three keys', () => {
     const parsed = spec.parseItem(outputOf({ output: '{"code":0}', is_error: false, truncated: false }))
 

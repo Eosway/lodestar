@@ -16,7 +16,9 @@
  * - `function_call_output.is_error` 是**必需** boolean：OpenAI 两侧都没有错误位（`01` §1.5），
  *   失败只能编进 `output` 字符串；我们内部要靠这个布尔位驱动 UI 与重试。
  *
- * 校验风格：`parseItem` 是**唯一**的入口，逐字段检查并抛出带字段路径与期望的错误。
+ * 校验风格：`parseItem` 是**校验**入口，逐字段检查并抛出带字段路径与期望的错误；但它今天
+ * 在生产链路上没有调用点（存储层直接落库、回放直接读行），所以形状的真守卫是
+ * `items.test.ts` 的运行时用例，而不是某条写路径——别把「唯一入口」读成「写入都会过它」。
  * 不做静默忽略，也不补默认值——空串不是 NULL 的替身，缺键不是 `false` 的替身。
  */
 
@@ -264,8 +266,29 @@ function nullableId(record: Record<string, unknown>, key: string, path: string):
   return value
 }
 
+/** `JSON.stringify` 之后的 UTF-8 字节数；逐码点算，不依赖 `TextEncoder` 与 `Buffer`。 */
+function utf8Length(text: string): number {
+  let bytes = 0
+  for (const character of text) {
+    const code = character.codePointAt(0) ?? 0
+    bytes += code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4
+  }
+  return bytes
+}
+
 /** 单图点数上限：与运行时截断口径一致（`tool.end.chart` 也按 200 点封顶）。 */
 const CHART_MAX_POINTS = 200
+/** 单图曲线条数上限：与 `tool.schema.json` 的 `$defs.chart` 声明一致。 */
+const CHART_MAX_SERIES = 8
+/** 横轴单个标签的字符上限（**码点**，不拆半个 emoji）。 */
+const CHART_MAX_POINT_CHARS = 64
+/**
+ * 整张图序列化后的 UTF-8 字节上限：32 KiB，与运行时的 `CHART_MAX_BYTES` 同值。
+ *
+ * 图的定位是界面元数据，不是数据通道：没有这条上界时，200 点 × 10 万字符标签能把一条
+ * 条目撑到几十 MB。写成常量而不是直接内联，是为了让读端能引用同一个人话上限。
+ */
+const CHART_MAX_BYTES = 32 * 1024
 
 /**
  * 图表投影的形状校验。
@@ -296,10 +319,15 @@ function parseChart(record: Record<string, unknown>, path: string): void {
   if (x.length > CHART_MAX_POINTS) fail(at(chartPath, 'x'), `at most ${CHART_MAX_POINTS} points`, x.length)
   for (const [index, point] of x.entries()) {
     if (typeof point !== 'string' && typeof point !== 'number') fail(at(chartPath, `x[${index}]`), 'string or number', point)
+    // 标签按码点数：`Array.from` 才算得出 emoji 是一个字符还是两个。
+    if (typeof point === 'string' && Array.from(point).length > CHART_MAX_POINT_CHARS) {
+      fail(at(chartPath, `x[${index}]`), `at most ${CHART_MAX_POINT_CHARS} characters`, Array.from(point).length)
+    }
   }
 
   const series = chart.series
   if (!Array.isArray(series)) fail(at(chartPath, 'series'), 'array of {name, y}', series)
+  if (series.length > CHART_MAX_SERIES) fail(at(chartPath, 'series'), `at most ${CHART_MAX_SERIES} series`, series.length)
   for (const [index, entry] of series.entries()) {
     const seriesPath = at(chartPath, `series[${index}]`)
     const item = asRecord(entry, seriesPath)
@@ -311,6 +339,12 @@ function parseChart(record: Record<string, unknown>, path: string): void {
       if (point !== null && typeof point !== 'number') fail(at(seriesPath, `y[${pointIndex}]`), 'number or null', point)
     }
   }
+
+  // 整图字节上界放在最后：形状都对之后再量体积，错误文案才不会被「先撞形状」挡掉。
+  // 自己数字节而不是 `TextEncoder`：这个包零依赖、不给宿主定 lib（浏览器与 node 都用），
+  // 引 `TextEncoder` 会让类型检查在没有 DOM lib 的工程里失败。逐码点数与 `TextEncoder` 同值。
+  const bytes = utf8Length(JSON.stringify(value))
+  if (bytes > CHART_MAX_BYTES) fail(chartPath, `at most ${CHART_MAX_BYTES} bytes when serialized`, bytes)
 }
 
 function parsePayload(type: ItemType, value: unknown): ItemPayload {

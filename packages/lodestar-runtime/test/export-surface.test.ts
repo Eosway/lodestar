@@ -134,7 +134,10 @@ function describeSurface(input: {
 describe('package export surface', () => {
   it('keeps exactly the runtime values the package root promises', () => {
     expect(Object.keys(runtime).sort()).toEqual([
+      'CHART_MAX_BYTES',
       'CHART_MAX_POINTS',
+      'CHART_MAX_POINT_CHARS',
+      'CHART_MAX_SERIES',
       'CONFIRMATION_SECRET_MAX_BYTES',
       'CapsetLoadError',
       'DEFAULT_ASSEMBLE_BUDGET',

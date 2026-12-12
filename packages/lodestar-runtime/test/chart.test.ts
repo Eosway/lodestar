@@ -4,7 +4,10 @@ import type { Binding, ToolManifest } from '@eosway/lodestar-capset'
 import type { UiChartHint } from '@eosway/lodestar-spec'
 
 import {
+  CHART_MAX_BYTES,
   CHART_MAX_POINTS,
+  CHART_MAX_POINT_CHARS,
+  CHART_MAX_SERIES,
   EventTranslator,
   MemoryAuditSink,
   ToolRegistry,
@@ -111,8 +114,58 @@ describe('projectChart', () => {
     expect(projectChart({ labels: xs, values: xs }, chart)?.truncated).toBeUndefined()
   })
 
-  it('states its own bound so a change to it cannot pass unnoticed', () => {
+  it('states its own bounds so a change to them cannot pass unnoticed', () => {
     expect(CHART_MAX_POINTS).toBe(200)
+    expect(CHART_MAX_SERIES).toBe(8)
+    expect(CHART_MAX_POINT_CHARS).toBe(64)
+    expect(CHART_MAX_BYTES).toBe(32768)
+  })
+
+  it('keeps a chart with 10万-character labels under the byte budget by dropping points from the tail', () => {
+    // 真机形状：横轴标签来自上游单元格，长度不受控。200 点 × 10 万汉字。
+    const labels = Array.from({ length: 200 }, (_, index) => `${'中'.repeat(100_000)}${index}`)
+    const chart: UiChartHint = { kind: 'line', x: '$.labels', series: [{ name: 'v', y: '$.values' }] }
+
+    const projected = projectChart({ labels, values: labels.map((_, index) => index) }, chart)
+    const bytes = Buffer.byteLength(JSON.stringify(projected), 'utf8')
+
+    expect(projected).toBeDefined()
+    expect(bytes).toBeLessThanOrEqual(32768)
+    expect(projected?.truncated).toBe(true)
+    // 保留的是**前**若干点：最后一个点是被丢掉的，不是第一个。
+    expect(projected?.x.length).toBeGreaterThan(0)
+    expect(projected?.x.length).toBeLessThan(200)
+    expect(projected?.x[0]).toBe('中'.repeat(64))
+    expect(projected?.series[0]?.y).toHaveLength(projected?.x.length ?? 0)
+  })
+
+  it('keeps the first eight series when the asset declares forty', () => {
+    const xs = Array.from({ length: 3 }, (_, index) => `d${index}`)
+    const data: Record<string, unknown> = { labels: xs }
+    for (let index = 0; index < 40; index += 1) data[`v${index}`] = [index, index + 1, index + 2]
+    const chart: UiChartHint = {
+      kind: 'line',
+      x: '$.labels',
+      series: Array.from({ length: 40 }, (_, index) => ({ name: `s${index}`, y: `$.v${index}` })),
+    }
+
+    const projected = projectChart(data, chart)
+
+    expect(projected?.series).toHaveLength(8)
+    expect(projected?.series.map((entry) => entry.name)).toStrictEqual(['s0', 's1', 's2', 's3', 's4', 's5', 's6', 's7'])
+  })
+
+  it('truncates an over-long axis label to 64 code points instead of splitting an emoji', () => {
+    const label = `🔧${'中'.repeat(99)}`
+    const chart: UiChartHint = { kind: 'line', x: '$.labels', series: [{ name: 'v', y: '$.values' }] }
+
+    const projected = projectChart({ labels: [label], values: [1] }, chart)
+    const kept = projected?.x[0] as string
+
+    // 100 个码点截到 64：不是 64 个 UTF-16 单元（否则 emoji 会被拆成半个）。
+    expect(Array.from(kept)).toHaveLength(64)
+    expect(Array.from(kept)[0]).toBe('🔧')
+    expect(kept).toBe(Array.from(label).slice(0, 64).join(''))
   })
 
   it('refuses a chart whose axis path misses, rather than drawing nothing', () => {
