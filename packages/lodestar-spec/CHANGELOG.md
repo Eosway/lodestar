@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.3.4](https://github.com/Eosway/lodestar/compare/lodestar-spec@0.3.3...lodestar-spec@0.3.4) (2026-12-13)
+
+_The chart projection now carries three hard bounds — 8 series, labels of at most 64 code points, and 32 KiB for the whole chart — and the spec parsers enforce the same limits._
+
+### Features
+
+- bound the chart projection ([04b9865](https://github.com/Eosway/lodestar/commit/04b986521ffc851ec3fb77ea61e356bd23a5d539))
+
+### Documentation
+
+- say what happens to the chart projection now ([47e6048](https://github.com/Eosway/lodestar/commit/47e60480ef87077de303c1392d28a483b9cc8795))
+
 ## [0.3.3](https://github.com/Eosway/lodestar/compare/lodestar-spec@0.3.2...lodestar-spec@0.3.3) (2026-12-11)
 
 _The wire types grow two additive keys: `function_call_output` now carries `elapsedMs`/`waitMs`/`code` and, on a successful call, the same bounded `chart` projection the live stream shows. Old payloads parse unchanged._

@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.3.4](https://github.com/Eosway/lodestar/compare/lodestar-vue@0.3.3...lodestar-vue@0.3.4) (2026-12-13)
+
+_No public changes in this patch: the recorder fix and the chart bounds land below the panel, so vue republishes on the 0.3.4 line without changing its public surface._
+
 ## [0.3.3](https://github.com/Eosway/lodestar/compare/lodestar-vue@0.3.2...lodestar-vue@0.3.3) (2026-12-11)
 
 _Tool cards expose their item id, draw a RUN_-closed call as cancelled, carry `elapsedMs`/`waitMs`/`chart` from the stored payload, and `restoreConversation` now follows `nextAfter` to the end instead of truncating at one page._

@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.3.4](https://github.com/Eosway/lodestar/compare/lodestar-client@0.3.3...lodestar-client@0.3.4) (2026-12-13)
+
+_No public changes in this patch: the chart projection and its bounds are runtime and spec concerns, and the client republishes so `@eosway/lodestar-vue` can pin the matching 0.3.4 build._
+
 ## [0.3.3](https://github.com/Eosway/lodestar/compare/lodestar-client@0.3.2...lodestar-client@0.3.3) (2026-12-11)
 
 _`ConversationSummary` gains `pendingApprovalCount` and `updatedAt`, so a list row can badge waiting approvals and last activity without reading items._

@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.3.4](https://github.com/Eosway/lodestar/compare/lodestar-capset@0.3.3...lodestar-capset@0.3.4) (2026-12-13)
+
+_No public changes in this patch: the chart bounds touch runtime and spec only and the asset format is untouched; capset republishes to keep the line on one version._
+
 ## [0.3.3](https://github.com/Eosway/lodestar/compare/lodestar-capset@0.3.2...lodestar-capset@0.3.3) (2026-12-11)
 
 _No public changes in this patch: the asset format is untouched, and it republishes so the six packages stay on one version._

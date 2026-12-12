@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.4 (2026-12-13)
+
+_The composed recorder now forwards all seven parameters, so `timing` and `chart` reach the stored tool call instead of being dropped at that layer; `elapsedMs` had been stuck at 0._
+
+### Bug Fixes
+
+- forward timing and chart through the composed recorder ([ef5d14b](https://github.com/Eosway/lodestar/commit/ef5d14b5f9b1eca6883a27a794eca7314fc6d713))
+
 ## 0.3.3 (2026-12-11)
 
 _A conversation now stores the tool timing, the chart projection, and a closing output for calls left dangling by a non-completed round; list rows report the pending approval count and the last activity time._

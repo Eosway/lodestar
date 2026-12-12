@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.3.4](https://github.com/Eosway/lodestar/compare/lodestar-runtime@0.3.3...lodestar-runtime@0.3.4) (2026-12-13)
+
+_Charts are capped at 8 series, labels at 64 code points, and 32 KiB once serialized; past the byte bound points are dropped from the tail and the chart is marked `truncated`._
+
+### Features
+
+- bound the chart projection ([04b9865](https://github.com/Eosway/lodestar/commit/04b986521ffc851ec3fb77ea61e356bd23a5d539))
+
 ## [0.3.3](https://github.com/Eosway/lodestar/compare/lodestar-runtime@0.3.2...lodestar-runtime@0.3.3) (2026-12-11)
 
 _The recorder seam passes the timing object and the chart projection through to whoever stores the row, so a replayed conversation can show what the stream showed._
