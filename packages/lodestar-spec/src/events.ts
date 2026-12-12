@@ -57,7 +57,10 @@ export interface ToolStartPayload {
  *
  * 它是给界面画的，**不是审计载荷**：不进 `tool_invocations`、不进审计、不参与脱敏判定。
  * 与 `outputPayload` 的区别是用途不同——后者是「这次调用看到了什么」，会落库；这里是
- * 「把这份结果画成图要哪些数」，只随事件流放一次、后端不保存。
+ * 「把这份结果画成图要哪些数」。
+ *
+ * 它**会**随 `function_call_output` 条目一起落库（否则历史会话重放画不出图），所以「后端不保存」
+ * 是过期说法：保存的是这张有界投影（≤200 点、≤32 KiB），不是上游响应本身。
  */
 export interface ToolChartPayload {
   readonly kind: UiChartKind
