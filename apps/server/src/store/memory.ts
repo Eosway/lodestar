@@ -350,7 +350,12 @@ export class MemoryRunStore implements RunStore {
       runId: input.runId,
       type: 'function_call_output',
       callId: input.callId,
-      payload: { output: input.output, is_error: input.isError, ...(input.truncated === true ? { truncated: true } : {}) },
+      payload: {
+        output: input.output,
+        is_error: input.isError,
+        ...(input.truncated === true ? { truncated: true } : {}),
+        ...(input.code === undefined ? {} : { code: input.code }),
+      },
     })
     stored.push(item)
     const callIndex = stored.findIndex((entry) => entry.id === input.itemId)

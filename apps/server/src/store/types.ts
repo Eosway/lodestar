@@ -128,6 +128,14 @@ export interface ApprovalOutputInput {
   readonly callId: string
   readonly output: string
   readonly isError: boolean
+  /**
+   * 这次结果的错误码（`USER_REJECTED`、工具自己的码……）。
+   *
+   * 它落在条目 payload 的**顶层**（不是 `output` 那个 JSON 字符串内部）：面板只读顶层，
+   * 靠它区分「人驳回的」与「工具失败」——两者都 `is_error: true`。
+   * 没有确定的码时**省略这个键**，不要拿 `INTERNAL` 凑。
+   */
+  readonly code?: ErrorCode
   readonly truncated?: boolean
   readonly completedAt: string
 }

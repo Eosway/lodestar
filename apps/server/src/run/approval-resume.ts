@@ -1,10 +1,19 @@
 import type { EventTranslator } from '@eosway/lodestar-runtime'
 import { confirmationArgsDigest, confirmationExpiry, hashInput, runTool, signConfirmation, type RuntimeContext } from '@eosway/lodestar-runtime'
 
-import type { Item } from '@eosway/lodestar-spec'
+import type { ErrorCode, Item } from '@eosway/lodestar-spec'
 
 import type { RunStore } from '../store/index.js'
 import type { RunHubLogger } from './index.js'
+
+/**
+ * 续做写下的那条结果：正文、成败，以及**能确定的**错误码（拿不到就不带这个键）。
+ */
+interface ResumedOutcome {
+  readonly output: string
+  readonly isError: boolean
+  readonly code?: ErrorCode
+}
 
 /**
  * 把人拍过板的这次调用**跑完**，再让循环接着走。
@@ -114,10 +123,12 @@ export async function resumeApprovedCall(options: {
     })
   )
 
-  let outcome: { readonly output: string; readonly isError: boolean }
+  let outcome: ResumedOutcome
   if (item.approval_status === 'rejected') {
     // 人驳回了：写一条结果就够，不碰工具。码用 spec 里的词，客户端不必再翻译一次。
-    outcome = { output: JSON.stringify({ ok: false, code: 'USER_REJECTED' }), isError: true }
+    // `code` 同时写进条目 payload 顶层（`store.recordApprovalOutput`），面板据此把
+    // 「被驳回」与「工具失败」分开——两种都 `is_error: true`，只有码不同。
+    outcome = { output: JSON.stringify({ ok: false, code: 'USER_REJECTED' }), isError: true, code: 'USER_REJECTED' }
   } else if (item.approval_status === 'approved') {
     outcome = await executeApproved({ wiring, ctx, runId, actorId, name, args, callId })
   } else {
@@ -132,6 +143,7 @@ export async function resumeApprovedCall(options: {
     callId,
     output: outcome.output,
     isError: outcome.isError,
+    ...(outcome.code === undefined ? {} : { code: outcome.code }),
     completedAt: new Date().toISOString(),
   })
 
@@ -164,12 +176,17 @@ async function executeApproved(options: {
   readonly name: string
   readonly args: Record<string, unknown>
   readonly callId: string
-}): Promise<{ readonly output: string; readonly isError: boolean }> {
+}): Promise<ResumedOutcome> {
   const { wiring, ctx, runId, actorId, name, args, callId } = options
   const secret = wiring.secret
   if (secret === undefined) {
     // 没有密钥就铸不出牌：这里必须失败得清楚，而不是发一个必然被验签拒掉的请求。
-    return { output: JSON.stringify({ ok: false, code: 'CONFIRMATION_UNAVAILABLE', reason: '确认密钥未配置，无法为续做铸牌' }), isError: true }
+    return {
+      output: JSON.stringify({ ok: false, code: 'CONFIRMATION_UNAVAILABLE', reason: '确认密钥未配置，无法为续做铸牌' }),
+      isError: true,
+      // `CONFIRMATION_UNAVAILABLE` 不是 `ERROR_CODES` 的成员：这个码只活在正文里，
+      // 顶层按「拿不到确定的码就省略」处理。
+    }
   }
 
   const ttlSeconds = ctx.registry.get(name)?.manifest.confirmation?.ttlSeconds
@@ -199,8 +216,14 @@ async function executeApproved(options: {
     // 下游按自己的口径去重，而不是在第二次真的再关一次。
     const result = await runTool(ctx, { tool: name, args, toolCallId: callId, confirmationToken: token, idempotencyKey: callId })
     return result.ok
-      ? { output: JSON.stringify({ ok: true, data: result.data }), isError: false }
-      : { output: JSON.stringify({ ok: false, code: result.code, reason: result.reason }), isError: true }
+      ? // 成功不带码：条目里连 `code` 这个键都不该出现。
+        { output: JSON.stringify({ ok: true, data: result.data }), isError: false }
+      : // 失败带工具自己给的码（`runTool` 判定的那个）；工具没给码就省略键，不拿 INTERNAL 凑。
+        {
+          output: JSON.stringify({ ok: false, code: result.code, reason: result.reason }),
+          isError: true,
+          ...(result.code === undefined ? {} : { code: result.code }),
+        }
   } finally {
     // 还原步号器：同一 run 后面的调用还要继续数下去（这一步已经占掉一个号）。
     slot.steps = steps

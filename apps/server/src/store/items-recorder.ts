@@ -1,5 +1,5 @@
 import type { ToolCallRecorder, ToolResultRecorder } from '@eosway/lodestar-runtime'
-import type { Item, ToolChartPayload } from '@eosway/lodestar-spec'
+import type { ErrorCode, Item, ToolChartPayload } from '@eosway/lodestar-spec'
 
 import type { RunStore } from './types.js'
 
@@ -43,8 +43,14 @@ export interface ItemsRecorder {
   toolCall(runId: string): ToolCallRecorder
   /** 工具结果正文：只入队 `function_call_output`，`tool_invocations` 那一路另有 recorder。 */
   toolResult(runId: string): ToolResultRecorder
-  /** 审计写完这次调用的成败后通知在这里；未知调用记下也不错、收到即用。 */
-  noteOutcome(runId: string, toolCallId: string, ok: boolean): void
+  /**
+   * 审计写完这次调用的成败后通知在这里；未知调用记下也不错、收到即用。
+   *
+   * `code` 是审计事件里那个错误码（`USER_REJECTED`、工具自身的 `INTERNAL`……）。它**原样**
+   * 进 `function_call_output.payload.code` 顶层：`is_error` 只能说出「失败了」，
+   * 说不出「是人驳回的」还是「工具自己抛的」，而面板要区别对待这两种。
+   */
+  noteOutcome(runId: string, toolCallId: string, ok: boolean, code?: ErrorCode): void
   /**
    * 这一 run 里第 N 次调用（`stepIndex` 从 1 起）的 provider 调用 id。
    *
@@ -62,8 +68,8 @@ export function createItemsRecorder(options: ItemsRecorderOptions): ItemsRecorde
   const queues = new Map<string, Promise<void>>()
   /** runId → 会话 id（`undefined` = 独立提交，不写条目）。查一次就够，run 不会改会话。 */
   const conversations = new Map<string, string | undefined>()
-  /** `(runId, toolCallId)` → 成败；由审计侧填，由正文侧消费后删除。 */
-  const outcomes = new Map<string, boolean>()
+  /** `(runId, toolCallId)` → 成败与码；由审计侧填，由正文侧消费后删除。 */
+  const outcomes = new Map<string, { readonly ok: boolean; readonly code?: ErrorCode }>()
   /** runId → 该 run 的调用 id，按到达顺序（第 N 条 = `stepIndex` N）。 */
   const callIds = new Map<string, string[]>()
 
@@ -134,13 +140,14 @@ export function createItemsRecorder(options: ItemsRecorderOptions): ItemsRecorde
             const conversationId = await conversationOf(runId)
             if (conversationId === undefined) return
             const key = outcomeKey(runId, toolCallId)
-            const ok = outcomes.get(key)
+            const outcome = outcomes.get(key)
             outcomes.delete(key)
-            if (ok === undefined) {
+            if (outcome === undefined) {
               // 没有审计侧的成败（嵌入方没接审计时才会这样）。按成功记并留痕：
               // 少写一条 output 会让装配把整个交换整块丢掉——那比一个可能错的标志更糟。
               logger?.warn({ runId, toolCallId, failure: 'toolOutcomeMissing' }, '没等到这次工具调用的成败：条目按成功记')
             }
+            const ok = outcome?.ok ?? true
             const item = await store.appendItemDraft({
               conversationId,
               runId,
@@ -159,6 +166,9 @@ export function createItemsRecorder(options: ItemsRecorderOptions): ItemsRecorde
                 ...(timing !== undefined && timing.waitMs > 0 ? { waitMs: timing.waitMs } : {}),
                 // 图表只跟成功的结果走：失败臂没有结果可画，图是展示投影、不是错误详情。
                 ...(chart === undefined || ok === false ? {} : { chart }),
+                // 顶层 `code`：成功调用**不得**出现这个键（连 `code: undefined` 都不行——
+                // 那会让 `Object.hasOwn` 为真，面板就会去读一个空值）。所以整条键靠展开加。
+                ...(outcome?.code === undefined ? {} : { code: outcome.code }),
               },
             })
             options.onAppended?.(item)
@@ -167,8 +177,8 @@ export function createItemsRecorder(options: ItemsRecorderOptions): ItemsRecorde
       }
     },
 
-    noteOutcome(runId: string, toolCallId: string, ok: boolean): void {
-      outcomes.set(outcomeKey(runId, toolCallId), ok)
+    noteOutcome(runId: string, toolCallId: string, ok: boolean, code?: ErrorCode): void {
+      outcomes.set(outcomeKey(runId, toolCallId), code === undefined ? { ok } : { ok, code })
     },
 
     toolCallIdOf(runId: string, stepIndex: number): string | undefined {

@@ -1,4 +1,5 @@
 import type { AuditEvent, AuditSink } from '@eosway/lodestar-runtime'
+import type { ErrorCode } from '@eosway/lodestar-spec'
 
 import type { RunStore } from './store/index.js'
 
@@ -19,12 +20,15 @@ export interface AuditToolCallLookup {
 /**
  * 写完之后再把这次调用的成败告诉别人。
  *
- * 目前只有一个消费者：`items-recorder` 要用它给 `function_call_output` 定 `is_error`。
- * 成败在这里是**已经判定的事实**（`AuditEvent.ok`），不是重新推断的——两个地方各推一次，
- * 迟早出现「条目说成功、审计说失败」。
+ * 目前只有一个消费者：`items-recorder` 要用它给 `function_call_output` 定 `is_error`，
+ * 并把它写进条目的顶层 `code`（面板靠它区分「被驳回」与「工具失败」——两者都写
+ * `is_error: true`，只有码不同）。
+ *
+ * 成败与码在这里是**已经判定的事实**（`AuditEvent.ok` / `AuditEvent.code`），不是重新推断的——
+ * 两个地方各推一次，迟早出现「条目说成功、审计说失败」。
  */
 export interface AuditOutcomeHook {
-  (runId: string, toolCallId: string, ok: boolean): void
+  (runId: string, toolCallId: string, ok: boolean, code?: ErrorCode): void
 }
 
 /** 把 runTool 的审计事件写入 RunStore 的工具调用表。 */
@@ -67,6 +71,6 @@ export class RunStoreAuditSink implements AuditSink {
     })
 
     // 成败在 `appendToolInvocation` 之后交出去：写库失败时不该让条目侧先知道一个「成功」。
-    if (providerCallId !== undefined) this.#onOutcome?.(event.taskId, providerCallId, event.ok)
+    if (providerCallId !== undefined) this.#onOutcome?.(event.taskId, providerCallId, event.ok, event.code)
   }
 }

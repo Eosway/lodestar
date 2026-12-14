@@ -632,6 +632,7 @@ export class SqliteRunStore implements RunStore {
             output: input.output,
             is_error: input.isError,
             ...(input.truncated === true ? { truncated: true } : {}),
+            ...(input.code === undefined ? {} : { code: input.code }),
           }),
           at,
         })

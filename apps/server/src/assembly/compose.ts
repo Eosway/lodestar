@@ -191,9 +191,10 @@ export async function compose(input: ComposeInput): Promise<Composed> {
   }
   // 审计行要带上 provider 的调用 id 才能回放成 `function_call` 对；id 由 `ToolCallRecorder`
   // 在调用执行前直接记下，所以查表也问它——不再去事件流里数第 N 条 `tool.start`。
-  // 第三个参数把这次调用的成败交给条目流：`is_error` 与 `tool.end.ok` 必须是同一个事实。
-  const audit = new RunStoreAuditSink(store, { toolCallIdOf: (runId, stepIndex) => items.toolCallIdOf(runId, stepIndex) }, (runId, toolCallId, ok) =>
-    items.noteOutcome(runId, toolCallId, ok)
+  // 第三、四个参数把这次调用的成败与错误码交给条目流：`is_error` 与 `tool.end.ok` 必须是
+  // 同一个事实；`code` 是同一个事实的另一半（面板靠它区分「被驳回」与「工具失败」）。
+  const audit = new RunStoreAuditSink(store, { toolCallIdOf: (runId, stepIndex) => items.toolCallIdOf(runId, stepIndex) }, (runId, toolCallId, ok, code) =>
+    items.noteOutcome(runId, toolCallId, ok, code)
   )
 
   const runnerOptions: AgentRunnerOptions = {
