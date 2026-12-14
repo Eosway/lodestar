@@ -14,7 +14,7 @@ services:
       context: .
       args:
         NPM_REGISTRY: '${NPM_REGISTRY:-https://registry.npmmirror.com}'
-    image: 'lodestar-server:${LODESTAR_TAG:-0.1.0}'
+    image: 'lodestar-server:${LODESTAR_TAG:-0.3.4}'
     container_name: lodestar
     restart: unless-stopped
 
@@ -44,10 +44,28 @@ services:
       # 部署口径开关（都有默认值，写在这里是为了让 compose 文件自解释）
       LODESTAR_WRITE_TOOLS: '${LODESTAR_WRITE_TOOLS:-off}'
       LODESTAR_SCOPE_POLICY: '${LODESTAR_SCOPE_POLICY:-require}'
+      # 空串等于「未配置」：写工具的确认令牌一律按验签失败处理（不是放行）。
+      # 开写工具就必须给一个 32 字节以上的随机值，见文件末尾的 openssl 一行。
       LODESTAR_CONFIRMATION_SECRET: '${LODESTAR_CONFIRMATION_SECRET:-}'
-      LODESTAR_MAX_TOOL_CALLS: '${LODESTAR_MAX_TOOL_CALLS:-8}'
-      LODESTAR_RUN_TIMEOUT_MS: '${LODESTAR_RUN_TIMEOUT_MS:-60000}'
+      # 8 是代码默认值，但真机实测常撞 STEP_LIMIT；12 是跑满一轮的余量。
+      LODESTAR_MAX_TOOL_CALLS: '${LODESTAR_MAX_TOOL_CALLS:-12}'
+      # 60s 是代码默认值，真实查询会超时（8 个 run 里 4 个）；这是单轮总预算，等审批不计。
+      LODESTAR_RUN_TIMEOUT_MS: '${LODESTAR_RUN_TIMEOUT_MS:-180000}'
       LODESTAR_RECONCILE_INTERVAL_MS: '${LODESTAR_RECONCILE_INTERVAL_MS:-0}'
+      # 一轮上下文装配的字节上限；超过它这一轮直接 413，不往上游发。
+      LODESTAR_CONTEXT_MAX_BYTES: '${LODESTAR_CONTEXT_MAX_BYTES:-262144}'
+      # 待审批条目的存活时长与扫描周期（资产自带 ttlSeconds 时以资产为准）。
+      LODESTAR_APPROVAL_TTL_MS: '${LODESTAR_APPROVAL_TTL_MS:-600000}'
+      LODESTAR_APPROVAL_SWEEP_MS: '${LODESTAR_APPROVAL_SWEEP_MS:-60000}'
+
+      # 思考开关：三条都留默认就是「不思考」且与加开关之前逐字节相同。
+      # 档位写成 low/medium/high 时，必须同时打开一条写法——MODEL_REASONING=true
+      # （走 Responses 的 reasoning.effort）或 LODESTAR_MODEL_THINKING_FORMAT=qwen-chat-template
+      # （走 chat_template_kwargs）——否则进程启动即失败，不会静默降级。
+      MODEL_REASONING: '${MODEL_REASONING:-false}'
+      LODESTAR_MODEL_THINKING: '${LODESTAR_MODEL_THINKING:-off}'
+      LODESTAR_MODEL_THINKING_FORMAT: '${LODESTAR_MODEL_THINKING_FORMAT:-none}'
+
       LOG_LEVEL: '${LOG_LEVEL:-info}'
 
     ports:
@@ -57,6 +75,9 @@ services:
     volumes:
       # 库要可写，且单实例独占：滚动发布要么等旧进程退出，要么换一个目录。
       # 用 bind mount 而不是命名卷，是为了在宿主机上一眼看得见「库在哪」。
+      # 升级到 0.3.x 之后库结构变过：旧库启动会被拒绝。没有历史数据时直接删掉
+      # <LODESTAR_DATA_HOST_DIR>/lodestar.db（-wal/-shm 一并删）再起即可；
+      # 只有在不能删库的场景才用 LODESTAR_DB_RESET=1 让它删表重建。
       - '${LODESTAR_DATA_HOST_DIR:?set LODESTAR_DATA_HOST_DIR to the database directory}:/data'
       # 能力集是客户私有资产，只读挂载；缺失或不合规会在装载期直接失败
       - '${CAPSET_HOST_DIR:?set CAPSET_HOST_DIR to the capset directory}:/capsets:ro'
@@ -81,6 +102,7 @@ services:
 #   CAPSET_HOST_DIR=/srv/lodestar/capsets    # 能力集目录，只读挂到容器 /capsets
 #   LODESTAR_DATA_HOST_DIR=/srv/lodestar/data # 数据库目录，含 lodestar.db 与 .lock，需 uid 1000 可写
 # 常用可选：
-#   LODESTAR_CONFIRMATION_SECRET=$(openssl rand -hex 32)   # 写工具必需
+#   LODESTAR_CONFIRMATION_SECRET=$(openssl rand -hex 32)   # 写工具必需（空串=未配置=确认全拒）
+#   LODESTAR_DB_RESET=1                                    # 仅不能删库时：删表重建，一次性
 #   LODESTAR_WRITE_TOOLS=on                                # 默认 off，写工具不可见
 #   LODESTAR_BIND=0.0.0.0                                  # 默认只绑 127.0.0.1
