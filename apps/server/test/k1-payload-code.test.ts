@@ -359,7 +359,7 @@ async function createK1Loop(): Promise<K1Loop> {
       })
       return { statusCode: response.statusCode, runId: String((response.json() as { runId?: unknown }).runId) }
     },
-    items: async () => await store.items(E2E_CONVERSATION_ID),
+    items: async () => [...(await store.items(E2E_CONVERSATION_ID))],
     close: async () => {
       await hub.shutdown(3000)
       await app.close()
