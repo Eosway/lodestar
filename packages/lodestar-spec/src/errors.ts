@@ -16,10 +16,6 @@ export const ERROR_CODES = [
   'CONFIRMATION_EXPIRED',
   /** 令牌验签失败或与本次调用绑定的字段不符：被篡改、贴错调用、或用了别的密钥。 */
   'CONFIRMATION_INVALID',
-  /** 审批人「提意见」：不铸牌，该次调用失败回给模型重新规划。 */
-  'CONFIRMATION_REJECTED',
-  /** 审批人取消：该次调用终止。run 的取消由服务端按既有取消语义处理。 */
-  'CONFIRMATION_CANCELLED',
   'IDEMPOTENCY_CONFLICT',
   'STREAM_GAP',
   'STEP_LIMIT',
@@ -47,6 +43,18 @@ export const ERROR_CODES = [
    * 前端看到它就把这一步渲染成「已中止」，而不是「工具失败，可重试」。
    */
   'RUN_CANCELLED',
+  /**
+   * 审批人驳回：工具**没有执行**。
+   *
+   * 这是**条目层**的结局码，不是 HTTP 响应码：它写在 `function_call_output.payload.code` 上，
+   * 描述「这一步以人的否决收场」——与 `RUN_CANCELLED` 同属「结果不是工具跑出来的」那一类，
+   * 所以同样落默认 500，没有专用响应。
+   *
+   * 用这一个词，是因为 0.3.0 删掉「驳回要写理由」后确认只剩三种结局：批准执行、驳回不执行、
+   * 到期。原来那两个 `CONFIRMATION_*` 旧词（驳回、取消）已随该机制退役——它们从 0.3.0 起
+   * 零发射点，留着只会让下一个读者以为还有第二条驳回语义。
+   */
+  'USER_REJECTED',
 ] as const
 
 export type ErrorCode = (typeof ERROR_CODES)[number]
@@ -64,8 +72,6 @@ export const ERROR_HTTP_STATUS: Record<ErrorCode, number> = {
   CONFIRMATION_REQUIRED: 409,
   CONFIRMATION_EXPIRED: 409,
   CONFIRMATION_INVALID: 409,
-  CONFIRMATION_REJECTED: 409,
-  CONFIRMATION_CANCELLED: 409,
   IDEMPOTENCY_CONFLICT: 409,
   STREAM_GAP: 409,
   STEP_LIMIT: 429,
@@ -87,6 +93,8 @@ export const ERROR_HTTP_STATUS: Record<ErrorCode, number> = {
    * 真要映射就落默认 500，与「内部没预料到的错误」同理——它本来就不该由 HTTP 通道表达。
    */
   RUN_CANCELLED: 500,
+  /** 条目层结局码（见 `ERROR_CODES` 里的同名注释）：与 `RUN_CANCELLED` 同理，落默认 500。 */
+  USER_REJECTED: 500,
 }
 
 /**

@@ -13,10 +13,11 @@ describe('enum contract', () => {
     expect(spec.GRANULARITIES).toHaveLength(3)
     expect(spec.RISK_LEVELS).toHaveLength(5)
     expect(spec.EXECUTION_PLANES).toHaveLength(3)
-    // 25 = 20 个原码 + items/审批/上下文四个（`06` §2：ITEM_NOT_FOUND、APPROVAL_NOT_FOUND、
-    // APPROVAL_ALREADY_DECIDED、CONTEXT_OVERFLOW）+ `RUN_CANCELLED`（条目层中止标记）。
+    // 24 = 20 个原码 + items/审批/上下文四个（`06` §2：ITEM_NOT_FOUND、APPROVAL_NOT_FOUND、
+    // APPROVAL_ALREADY_DECIDED、CONTEXT_OVERFLOW）+ `RUN_CANCELLED` 与 `USER_REJECTED`（两个条目层
+    // 结局码）− 两个 `CONFIRMATION_*` 旧词（0.3.0 起零发射点，已退役）。
     // 这个数故意写成字面量：它逼人每次加码抬头看一眼这份清单，而不是拿导出常量自己跟自己比。
-    expect(spec.ERROR_CODES).toHaveLength(25)
+    expect(spec.ERROR_CODES).toHaveLength(24)
     // 13 = 12 + `item.appended`（同上，字面量）。
     expect(spec.SSE_EVENT_TYPES).toHaveLength(13)
   })
@@ -204,14 +205,12 @@ describe('error codes', () => {
     expect(spec.RETRYABLE_ERROR_CODES).not.toContain('OUTPUT_INVALID')
   })
 
-  it('confirmation rejected and cancelled map to 409 and are not retryable', () => {
-    // decision 36：重试同一个被拒绝的确认没有意义，模型该带着意见重新规划。
-    expect(spec.ERROR_HTTP_STATUS.CONFIRMATION_REJECTED).toBe(409)
-    expect(spec.ERROR_HTTP_STATUS.CONFIRMATION_CANCELLED).toBe(409)
-    expect(spec.isRetryable('CONFIRMATION_REJECTED')).toBe(false)
-    expect(spec.isRetryable('CONFIRMATION_CANCELLED')).toBe(false)
-    expect(spec.RETRYABLE_ERROR_CODES).not.toContain('CONFIRMATION_REJECTED')
-    expect(spec.RETRYABLE_ERROR_CODES).not.toContain('CONFIRMATION_CANCELLED')
+  it('USER_REJECTED is an item-level verdict: 500, never retryable', () => {
+    // 与 `RUN_CANCELLED` 同一档：它描述「这一步以人的否决收场」，不是某次请求被拒。
+    // 重试同一个被驳回的调用没有意义——人已经说了不。
+    expect(spec.ERROR_HTTP_STATUS.USER_REJECTED).toBe(500)
+    expect(spec.isRetryable('USER_REJECTED')).toBe(false)
+    expect(spec.RETRYABLE_ERROR_CODES).not.toContain('USER_REJECTED')
   })
 
   it('the error body derives retryable from the code table', () => {

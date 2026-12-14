@@ -202,8 +202,6 @@
               "CONFIRMATION_REQUIRED",
               "CONFIRMATION_EXPIRED",
               "CONFIRMATION_INVALID",
-              "CONFIRMATION_REJECTED",
-              "CONFIRMATION_CANCELLED",
               "IDEMPOTENCY_CONFLICT",
               "STREAM_GAP",
               "STEP_LIMIT",
@@ -214,7 +212,8 @@
               "APPROVAL_NOT_FOUND",
               "APPROVAL_ALREADY_DECIDED",
               "CONTEXT_OVERFLOW",
-              "RUN_CANCELLED"
+              "RUN_CANCELLED",
+              "USER_REJECTED"
             ]
           }
         }
