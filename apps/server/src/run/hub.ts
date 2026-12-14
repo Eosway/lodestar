@@ -29,6 +29,19 @@ function toolNameOf(payload: unknown): string | undefined {
  * 否则「什么算默认标题」与「怎么生成默认标题」会在两处各写一遍然后慢慢分家。
  */
 const TITLE_MAX_CHARS = 20
+/**
+ * 语义回落的分隔符：句读与空白。
+ *
+ * 为什么是**回落**而不是按词切：中文没有词边界，按词切要引一个分词器（多一份依赖、多一套
+ * 口径），而标题只是「第一眼信息」。在已有片段的最后一个断点处收住，就能把
+ * `新增一台测试设备，sn=DEMO-202…` 变成 `新增一台测试设备…`——后半截是参数，本来就不是话。
+ */
+const TITLE_BREAK_CHARS = /[。，、；：,.;:!?！？\s]/u
+/**
+ * 回落候选的最短长度（码点）：再短就只剩「好的」「新增」这类不含信息的片段，
+ * 那还不如硬截——两种都是残句，至少硬截的那一种长度够让人看出在说什么。
+ */
+const TITLE_FALLBACK_MIN_CHARS = 8
 /** 标题末尾要抹掉的标点：截断处常见的是句读，留着会让省略号看起来像「原文就是这样」。 */
 const TITLE_TRAILING_PUNCTUATION = /[。，、；：,.;:!?！？]+$/u
 /** 默认标题的形态：`新会话 YYYY-MM-DD HH:mm`（`POST /conversations` 不传标题时由服务端铸）。 */
@@ -46,7 +59,28 @@ export function isDefaultConversationTitle(title: string | undefined): boolean {
 }
 
 /**
- * 从首轮输入算会话标题：去首尾空白 → 连续空白折叠成一个空格 → 截到 20 字 → 去掉末尾标点 → 截过就补 `…`。
+ * 在已取的 ≤20 码点片段里，回落到**最后一个**分隔符之前。
+ *
+ * 取最后一个而不是第一个：切口之前的整句都还是人话，第一个分隔符常常只是「好的，」。
+ * 候选短到不含信息（< 8 码点）时退回原片段——回落与硬截都是残句，别让标题更没用。
+ */
+function fallbackHead(clipped: string, minChars: number): string {
+  const codePoints = Array.from(clipped)
+  let lastBreak = -1
+  for (let index = codePoints.length - 1; index >= 0; index -= 1) {
+    if (TITLE_BREAK_CHARS.test(codePoints[index] ?? '')) {
+      lastBreak = index
+      break
+    }
+  }
+  if (lastBreak < 0) return clipped
+  const candidate = codePoints.slice(0, lastBreak).join('')
+  return Array.from(candidate).length >= minChars ? candidate : clipped
+}
+
+/**
+ * 从首轮输入算会话标题：去首尾空白 → 连续空白折叠成一个空格 → 截到 20 字 → **回落到最后一个断点** →
+ * 去掉末尾标点 → 截过就补 `…`。
  *
  * 全空白（或截断后只剩标点）返回 `undefined`：此时没有可用的标题，调用方保持原样。
  *
@@ -62,10 +96,14 @@ export function conversationTitleFromInput(input: string): string | undefined {
   if (collapsed === '') return undefined
 
   const codePoints = Array.from(collapsed)
-  const head = codePoints.slice(0, TITLE_MAX_CHARS).join('').replace(TITLE_TRAILING_PUNCTUATION, '').trim()
+  const truncated = codePoints.length > TITLE_MAX_CHARS
+  const clipped = codePoints.slice(0, TITLE_MAX_CHARS).join('')
+  // 回落在**切口**上：没被切过就没有断点可回，整句标题一个字都不该动。
+  const sampled = truncated ? fallbackHead(clipped, TITLE_FALLBACK_MIN_CHARS) : clipped
+  const head = sampled.replace(TITLE_TRAILING_PUNCTUATION, '').trim()
   if (head === '') return undefined
 
-  return codePoints.length > TITLE_MAX_CHARS ? `${head}…` : head
+  return truncated ? `${head}…` : head
 }
 
 /** 内存订阅 + 持久化 run 记录。 */

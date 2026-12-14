@@ -270,9 +270,11 @@ describe('PATCH /conversations/:id 的三段（S14 判据 6）', () => {
     expect(long.status).toBe(400)
     expect(long.body).toMatchObject({ error: 'invalid_title' })
 
+    // K2 起 `{}` 归 `invalid_body`（body 必须且只能给 title 或 archived 之一）：
+    // 「什么都没给」与「给了但不是合法标题」是两种调用方错误，值得分开报。
     const missing = await call(app, 'PATCH', '/conversations/conv-1', { payload: {} })
     expect(missing.status).toBe(400)
-    expect(missing.body).toMatchObject({ error: 'invalid_title' })
+    expect(missing.body).toMatchObject({ error: 'invalid_body' })
   })
 
   it('answers 404 for someone else s conversation, with the same code as the detail endpoint', async () => {
@@ -315,6 +317,24 @@ describe('标题规则是纯函数（S14 判据 4 的可单测部分）', () => 
     expect(conversationTitleFromInput('  一二三四五六七八九十一二三四五六七八九十  ')).toBe('一二三四五六七八九十一二三四五六七八九十')
     // 截断处是句读时先抹掉再补省略号：`…。` 看起来像原文本来就这么写。
     expect(conversationTitleFromInput('一二三四五六七八九十一二三四五六七八九，还有')).toBe('一二三四五六七八九十一二三四五六七八九…')
+    expect(conversationTitleFromInput('   ')).toBeUndefined()
+  })
+
+  it('K3: falls back to the last break inside the cut instead of splitting a parameter in half', () => {
+    // J1：切口正好落在 `sn=` 中间——按码点硬切出来的后半截是参数，对用户没有信息量。
+    expect(conversationTitleFromInput('新增一台测试设备，sn=DEMO-2026-0001')).toBe('新增一台测试设备…')
+    // J2：同一形状，换成动词句。
+    expect(conversationTitleFromInput('把刚才那台演示设备删掉，sn=DEMO-0001')).toBe('把刚才那台演示设备删掉…')
+    // 两个断点都在窗口里：取**最后**一个（「先说结论，三号泵站」是完整一句），
+    // 取第一个会只剩「先说结论」——那才需要 8 码点下限兜底。
+    expect(conversationTitleFromInput('先说结论，三号泵站，sn=DEMO-2026-0001')).toBe('先说结论，三号泵站…')
+    // J3：没有分隔符就没有断点可回，仍按 20 码点硬切。
+    expect(conversationTitleFromInput('一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十')).toBe('一二三四五六七八九十一二三四五六七八九十…')
+    // J4：断点在第三个字符上，回落只剩「好的」这种没有信息量的片段 → 放弃回落，回到硬截。
+    expect(conversationTitleFromInput('好的，帮我查一下三号泵站最近七天的报警趋势')).toBe('好的，帮我查一下三号泵站最近七天的报警趋…')
+    // J5：正好 20 码点（10 + `，` + 9）、一个字符都没切掉 → 不补省略号，也不回落（没被切就没有断点）。
+    expect(conversationTitleFromInput('一二三四五六七八九十，一二三四五六七八九')).toBe('一二三四五六七八九十，一二三四五六七八九')
+    // J6：全空白仍然是 undefined。
     expect(conversationTitleFromInput('   ')).toBeUndefined()
   })
 
