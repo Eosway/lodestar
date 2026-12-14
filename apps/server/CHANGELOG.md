@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.3.5 (2026-12-14)
+
+_Upstream failures are no longer recorded as completed runs, a rejected call carries its outcome code on the item, and conversations can be archived instead of deleted._
+
+### Features
+
+- archive a conversation instead of deleting it ([681eafc](https://github.com/Eosway/lodestar/commit/681eafc4d7cee42c43829d46cf43c6517d97a08b))
+- carry the outcome code into the tool result item ([8ebaaad](https://github.com/Eosway/lodestar/commit/8ebaaad2e0bd7eef2c7515c8b832e27c4c4f0657))
+
+### Bug Fixes
+
+- fail a run when the upstream model reports an error ([e8f7cd5](https://github.com/Eosway/lodestar/commit/e8f7cd5f97202c33bedad95250802062e446433b))
+- cut conversation titles at a sentence break ([9bf4a91](https://github.com/Eosway/lodestar/commit/9bf4a911347cfc6049651284c18e730f0463b769))
+
 ## 0.3.4 (2026-12-13)
 
 _The composed recorder now forwards all seven parameters, so `timing` and `chart` reach the stored tool call instead of being dropped at that layer; `elapsedMs` had been stuck at 0._

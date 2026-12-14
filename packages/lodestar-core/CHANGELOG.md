@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.3.5](https://github.com/Eosway/lodestar/compare/lodestar-core@0.3.4...lodestar-core@0.3.5) (2026-12-14)
+
+_No public changes this cycle: the release work stayed in spec, the server and the bindings, and core republishes so the six packages stay on one version._
+
 ## [0.3.4](https://github.com/Eosway/lodestar/compare/lodestar-core@0.3.3...lodestar-core@0.3.4) (2026-12-13)
 
 _No public changes in this patch: the chart ceiling lives in runtime and spec, and core republishes so the six packages stay on one version._

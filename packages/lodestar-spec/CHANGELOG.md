@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.3.5](https://github.com/Eosway/lodestar/compare/lodestar-spec@0.3.4...lodestar-spec@0.3.5) (2026-12-14)
+
+_`ERROR_CODES` shrinks from 25 to 24: `CONFIRMATION_REJECTED` and `CONFIRMATION_CANCELLED` are retired, and the item-level `USER_REJECTED` outcome code joins with the same 500 mapping as `RUN_CANCELLED`. The `retryableCodes` allowlist in `tool.schema.json` follows._
+
+### ⚠ BREAKING CHANGES
+
+- **retire two dead confirmation codes and add USER_REJECTED**
+
+### Features
+
+- retire two dead confirmation codes and add USER_REJECTED ([ad76b45](https://github.com/Eosway/lodestar/commit/ad76b45cdd6a020d9318368fa45df7fa083f9dcd))
+
 ## [0.3.4](https://github.com/Eosway/lodestar/compare/lodestar-spec@0.3.3...lodestar-spec@0.3.4) (2026-12-13)
 
 _The chart projection now carries three hard bounds — 8 series, labels of at most 64 code points, and 32 KiB for the whole chart — and the spec parsers enforce the same limits._

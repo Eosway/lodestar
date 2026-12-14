@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.3.5](https://github.com/Eosway/lodestar/compare/lodestar-capset@0.3.4...lodestar-capset@0.3.5) (2026-12-14)
+
+_No public changes this cycle: the capability assets and their schema are untouched, and capset republishes to keep the 0.3.5 line in lockstep._
+
 ## [0.3.4](https://github.com/Eosway/lodestar/compare/lodestar-capset@0.3.3...lodestar-capset@0.3.4) (2026-12-13)
 
 _No public changes in this patch: the chart bounds touch runtime and spec only and the asset format is untouched; capset republishes to keep the line on one version._

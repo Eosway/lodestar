@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.3.5](https://github.com/Eosway/lodestar/compare/lodestar-vue@0.3.4...lodestar-vue@0.3.5) (2026-12-14)
+
+_`archiveConversation` forwards to the client like `renameConversation`: on failure it writes `error` and returns `undefined`, and it never touches `conversationId`._
+
+### Features
+
+- archive a conversation instead of deleting it ([681eafc](https://github.com/Eosway/lodestar/commit/681eafc4d7cee42c43829d46cf43c6517d97a08b))
+
 ## [0.3.4](https://github.com/Eosway/lodestar/compare/lodestar-vue@0.3.3...lodestar-vue@0.3.4) (2026-12-13)
 
 _No public changes in this patch: the recorder fix and the chart bounds land below the panel, so vue republishes on the 0.3.4 line without changing its public surface._

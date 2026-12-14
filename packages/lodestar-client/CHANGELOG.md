@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.3.5](https://github.com/Eosway/lodestar/compare/lodestar-client@0.3.4...lodestar-client@0.3.5) (2026-12-14)
+
+_`archiveConversation(id, archived)` returns `ArchiveConversationResponse` — `archivedAt` on archive, the key absent on unarchive — and `invalid_body` / `invalid_archived` join `WIRE_ERROR_CODES`._
+
+### Features
+
+- archive a conversation instead of deleting it ([681eafc](https://github.com/Eosway/lodestar/commit/681eafc4d7cee42c43829d46cf43c6517d97a08b))
+
 ## [0.3.4](https://github.com/Eosway/lodestar/compare/lodestar-client@0.3.3...lodestar-client@0.3.4) (2026-12-13)
 
 _No public changes in this patch: the chart projection and its bounds are runtime and spec concerns, and the client republishes so `@eosway/lodestar-vue` can pin the matching 0.3.4 build._

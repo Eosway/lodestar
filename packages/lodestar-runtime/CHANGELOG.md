@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.3.5](https://github.com/Eosway/lodestar/compare/lodestar-runtime@0.3.4...lodestar-runtime@0.3.5) (2026-12-14)
+
+_No public changes this cycle: the chart ceiling and the archive route both land outside runtime, which republishes so `@eosway/lodestar-core`, `@eosway/lodestar-capset` and `@eosway/lodestar-spec` resolve at 0.3.5._
+
 ## [0.3.4](https://github.com/Eosway/lodestar/compare/lodestar-runtime@0.3.3...lodestar-runtime@0.3.4) (2026-12-13)
 
 _Charts are capped at 8 series, labels at 64 code points, and 32 KiB once serialized; past the byte bound points are dropped from the tail and the chart is marked `truncated`._
