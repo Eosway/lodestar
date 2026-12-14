@@ -10,7 +10,8 @@ import { ERROR_CODES, isRetryable, type ErrorCode } from '@eosway/lodestar-spec'
  * - `run_finished` / `run_not_found`：run 级拒绝（run 已终态、不存在或不属于本身份）；
  * - `missing_*` / `invalid_identity`：`identity.ts` 的身份头校验 401；
  * - `approval_*` / `invalid_decision`：审批端点的 404 / 409 / 400；
- * - `conversation_*` / `invalid_title` / `invalid_limit` / `invalid_include_archived` / `invalid_after_seq`
+ * - `conversation_*` / `invalid_title` / `invalid_limit` / `invalid_include_archived` / `invalid_after_seq` /
+ *   `invalid_body` / `invalid_archived`
  *   / `invalid_conversation_id`：会话端点的单路由错误，与审批端点同层；
  * - `invalid_status` / `invalid_after` / `invalid_offset` / `invalid_ok`：runs/events 查询与取消端点的参数错误；
  * - `invalid_routes` / `routes_too_large` / `invalid_input` / `input_too_large` / `invalid_idempotency_key`：
@@ -59,6 +60,11 @@ export const WIRE_ERROR_CODES = [
   'context_overflow',
   'invalid_conversation_id',
   'invalid_title',
+  // 400：一次 `PATCH /conversations/:id` 里 `title` 与 `archived` **必须且只能给一个**（都不给 =
+  // 什么都不改；都给 = 半成功）。是调用方拼错了 body，重发同一个 body 只会再撞一次。
+  'invalid_body',
+  // 400：`body.archived` 不是布尔（`"yes"` / `1` / `null` 都不收）。换成 `true` / `false` 再发。
+  'invalid_archived',
   'invalid_limit',
   'invalid_include_archived',
   'invalid_after_seq',

@@ -1,4 +1,4 @@
-import type { LodestarClient, RenameConversationResponse } from '@eosway/lodestar-client/contract'
+import type { ArchiveConversationResponse, LodestarClient, RenameConversationResponse } from '@eosway/lodestar-client/contract'
 import type { RunEndStatus, RouteHint, TaskStatus, TerminalStatus, ToolChartPayload, UiNavigatePayload } from '@eosway/lodestar-spec'
 import type { Ref, ShallowRef } from 'vue'
 
@@ -277,6 +277,17 @@ export type UseLodestarTaskRun = (
    * （改的是标题，不是当前会话）。列表里那一项的标题由面板拿到返回值后自行改写。
    */
   readonly renameConversation: (conversationId: string, title: string) => Promise<RenameConversationResponse | undefined>
+  /**
+   * 归档 / 取消归档一个会话（软删），只转发给 client。
+   *
+   * 与 `renameConversation` 同规矩：失败写进 `error` 并返回 `undefined`，不抛给调用方；
+   * 不写任何本地状态，**不动** `conversationId`——归档的是会话本身，不是「切到别的会话」。
+   * 要看归档结果，面板自己把列表那一项摘掉/换标签（列表不在本包）。
+   *
+   * 响应里取消归档**没有** `archivedAt` 键（不是 `null`）：面板判「还在不在归档里」用列表的
+   * `archivedAt`，不要拿这个返回值当唯一凭据。
+   */
+  readonly archiveConversation: (conversationId: string, archived: boolean) => Promise<ArchiveConversationResponse | undefined>
   /**
    * 对 `pendingApproval` 那张工具调用拍板（放行 / 拒绝）。
    *

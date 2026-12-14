@@ -353,6 +353,17 @@ export class SqliteRunStore implements RunStore {
     return changed
   }
 
+  async archiveConversation(conversationId: string, actorId: string, archived: boolean): Promise<boolean> {
+    let changed = false
+    this.#write('archiveConversation', () => {
+      const result = this.#db
+        .prepare('UPDATE conversations SET archived_at = ? WHERE id = ? AND actor_id = ?')
+        .run(archived ? new Date().toISOString() : null, conversationId, actorId)
+      changed = Number(result.changes) > 0
+    })
+    return changed
+  }
+
   async listConversations(filter: ConversationFilter = {}): Promise<readonly ConversationRecord[]> {
     const clauses: string[] = []
     const params: Array<string | number> = []

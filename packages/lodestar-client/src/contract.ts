@@ -59,6 +59,7 @@ export type {
   LodestarIdentity,
   MessagePayload,
   ReconnectOptions,
+  ArchiveConversationResponse,
   RenameConversationResponse,
   RequestOptions,
   RunDetail,

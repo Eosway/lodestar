@@ -607,6 +607,62 @@ describe('conversation endpoints', () => {
       await expect(client.renameConversation('c/1', '新名字')).rejects.toMatchObject({ code: item.code, status: item.status })
     }
   })
+  it('archives with a body that is exactly the flag, and never a second key', async () => {
+    const calls: { method?: string; url: string; body?: BodyInit | null }[] = []
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      calls.push({ method: init?.method, url: String(input).replace('https://example.test', ''), body: init?.body })
+      // 归档回 `archivedAt`；取消归档**不给**这个键（服务端两种形状不同）。
+      return json(String(init?.body).includes('false') ? { conversationId: 'c/1' } : { conversationId: 'c/1', archivedAt: '2026-12-14T13:00:00.000Z' })
+    })
+    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock as unknown as typeof fetch })
+
+    // 判据 1：逐字节钉上行（`{archived:true}`，不该多出 `extra`、也不该是字符串 `"true"`）。
+    await expect(client.archiveConversation('c/1', true)).resolves.toEqual({ conversationId: 'c/1', archivedAt: '2026-12-14T13:00:00.000Z' })
+    await expect(client.archiveConversation('c/1', false)).resolves.toEqual({ conversationId: 'c/1' })
+
+    expect(calls).toHaveLength(2)
+    expect(calls[0]).toMatchObject({ method: 'PATCH', url: '/conversations/c%2F1' })
+    expect(calls[0].body).toBe('{"archived":true}')
+    expect(calls[1].body).toBe('{"archived":false}')
+  })
+
+  it('leaves no archivedAt key on the response that cancels archiving', async () => {
+    const client = createLodestarClient({
+      baseUrl: 'https://example.test',
+      fetch: vi.fn(async () => json({ conversationId: 'c/1' })) as unknown as typeof fetch,
+    })
+
+    const response = await client.archiveConversation('c/1', false)
+
+    // 判据 2：取消归档的响应**没有**这个键——不是 `undefined` 键，也不是 `null`。
+    expect(Object.hasOwn(response, 'archivedAt')).toBe(false)
+  })
+
+  it('refuses an archive response without a usable conversationId', async () => {
+    for (const body of [{}, { conversationId: '' }, { conversationId: 'c/1', archivedAt: 7 }]) {
+      const client = createLodestarClient({
+        baseUrl: 'https://example.test',
+        fetch: vi.fn(async () => json(body)) as unknown as typeof fetch,
+      })
+      await expect(client.archiveConversation('c/1', true)).rejects.toBeInstanceOf(LodestarError)
+    }
+  })
+
+  it('the archive route keeps invalid_body and invalid_archived apart', async () => {
+    const cases = [
+      { status: 400, body: { error: 'invalid_body', message: 'body 必须且只能包含 title 或 archived 之一' }, code: 'invalid_body' },
+      { status: 400, body: { error: 'invalid_archived', message: 'body.archived 只能是 true 或 false' }, code: 'invalid_archived' },
+      { status: 404, body: { error: 'conversation_not_found' }, code: 'conversation_not_found' },
+    ] as const
+
+    for (const item of cases) {
+      const client = createLodestarClient({
+        baseUrl: 'https://example.test',
+        fetch: vi.fn(async () => json(item.body, item.status)) as unknown as typeof fetch,
+      })
+      await expect(client.archiveConversation('c/1', true)).rejects.toMatchObject({ code: item.code, status: item.status })
+    }
+  })
 })
 
 function anItem(overrides: Partial<Item> = {}): Item {
@@ -787,7 +843,7 @@ it('the contract entry re-exports every conversation type', () => {
 
 describe('wire error code table', () => {
   /**
-   * 服务端能发、表里此前没有、于是退化成 `HTTP_ERROR` 的那 12 个码。
+   * 服务端能发、表里此前没有、于是退化成 `HTTP_ERROR` 的那些码（12 + 0.3.5 归档的 2）。
    *
    * `satisfies readonly WireErrorCode[]` 是**类型级**守卫：少写一个码、或码拼错，这里就编译不过；
    * 数组本身的成员数又在运行时核一遍——类型对了但数组漏写时，`bodyCode` 仍会认不出来。
@@ -805,10 +861,13 @@ describe('wire error code table', () => {
     'invalid_idempotency_key',
     'invalid_input',
     'capabilities_unavailable',
+    // 0.3.5 归档那条 `PATCH` 的两个 400：body 里 title/archived 都没给、archived 不是布尔。
+    'invalid_body',
+    'invalid_archived',
   ] as const satisfies readonly WireErrorCode[]
 
-  it('the twelve new codes are in the table and typed into WireErrorCode', () => {
-    expect(NEW_CODES).toHaveLength(12)
+  it('the fourteen new codes are in the table and typed into WireErrorCode', () => {
+    expect(NEW_CODES).toHaveLength(14)
     for (const code of NEW_CODES) expect(WIRE_ERROR_CODES).toContain(code)
     // 表里不许有重复：重复项会让「码数」这种计数型守卫（scripts/check-wire-codes.mjs 的黄金计数）失真。
     expect(new Set(WIRE_ERROR_CODES).size).toBe(WIRE_ERROR_CODES.length)

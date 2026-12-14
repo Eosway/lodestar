@@ -3116,6 +3116,41 @@ describe('renaming a conversation', () => {
   })
 })
 
+describe('archiving a conversation', () => {
+  it('forwards the id and the flag unchanged and hands back the client answer', async () => {
+    const archiveConversation = vi.fn(async (conversationId: string, archived: boolean) => ({
+      conversationId,
+      ...(archived ? { archivedAt: '2026-12-14T13:00:00.000Z' } : {}),
+    }))
+    const client = { archiveConversation } as unknown as LodestarClient
+    const scope = effectScope()
+    const run = scope.run(() => useLodestarTaskRun(client))!
+
+    await expect(run.archiveConversation('c1', true)).resolves.toEqual({ conversationId: 'c1', archivedAt: '2026-12-14T13:00:00.000Z' })
+    // 实参原样转发（布尔不翻成字符串）。
+    expect(archiveConversation.mock.calls[0]).toEqual(['c1', true])
+    // 归档的是会话本身，不是「当前在哪个会话」：不写任何本地状态。
+    expect(run.conversationId.value).toBeUndefined()
+    expect(run.status.value).toBe('idle')
+    scope.stop()
+  })
+
+  it('puts a failed archive into error instead of throwing at the panel', async () => {
+    const client = {
+      archiveConversation: vi.fn(async () => {
+        throw new LodestarError('conversation_not_found', '会话不存在', { status: 404 })
+      }),
+    } as unknown as LodestarClient
+    const scope = effectScope()
+    const run = scope.run(() => useLodestarTaskRun(client))!
+
+    // 判据 4：404 不抛，写进 `error`，返回值是 `undefined`。
+    await expect(run.archiveConversation('c1', true)).resolves.toBeUndefined()
+    expect(run.error.value?.code).toBe('conversation_not_found')
+    scope.stop()
+  })
+})
+
 describe('projection traceability: runId, seq and createdAtMs for the timeline', () => {
   it('carries the run, the sequence and the storage time of a message item', () => {
     const { messages } = projectItems([anItem({ id: 'msg-7', run_id: 'run-3', seq: 7, created_at: 1_765_000_000_000 })])

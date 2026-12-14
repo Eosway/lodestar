@@ -1,4 +1,11 @@
-import { LodestarError, type IdempotencyLookup, type Item, type LodestarClient, type RenameConversationResponse } from '@eosway/lodestar-client/contract'
+import {
+  LodestarError,
+  type ArchiveConversationResponse,
+  type IdempotencyLookup,
+  type Item,
+  type LodestarClient,
+  type RenameConversationResponse,
+} from '@eosway/lodestar-client/contract'
 import {
   isTerminal,
   type ItemAppendedPayload,
@@ -920,6 +927,21 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
     }
   }
 
+  /**
+   * 归档 / 取消归档一个会话。语义见 `UseLodestarTaskRun.archiveConversation`。
+   *
+   * 与 `renameConversation` 同一套规矩：只转发、不写本地状态，失败写 `error` 并返回 `undefined`。
+   */
+  async function archiveConversation(conversationId: string, archived: boolean): Promise<ArchiveConversationResponse | undefined> {
+    try {
+      return await client.archiveConversation(conversationId, archived)
+    } catch (caught) {
+      // 面板上的一次点击，不是一次可能失败的提交：不抛给调用方。
+      error.value = uiError(caught)
+      return undefined
+    }
+  }
+
   return {
     status,
     terminal,
@@ -936,6 +958,7 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
     restoreConversation,
     attachRun,
     renameConversation,
+    archiveConversation,
     decideApproval,
     reconcile,
   }

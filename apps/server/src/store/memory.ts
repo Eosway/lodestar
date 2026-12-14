@@ -174,6 +174,19 @@ export class MemoryRunStore implements RunStore {
     return true
   }
 
+  async archiveConversation(conversationId: string, actorId: string, archived: boolean): Promise<boolean> {
+    const record = this.#conversations.get(conversationId)
+    // 与 sqlite 的 `AND actor_id = ?` 同一判据：别人的会话改不动。
+    if (record === undefined || record.actorId !== actorId) return false
+    // 取消归档写 `undefined`（键缺席）而不是空串：列表按「有没有值」过滤，
+    // 空串会被判成「已归档」——那就是「点了恢复却永远看不到它」。
+    this.#conversations.set(conversationId, {
+      ...record,
+      ...(archived ? { archivedAt: new Date().toISOString() } : { archivedAt: undefined }),
+    })
+    return true
+  }
+
   /** 排序与 sqlite 的 `ORDER BY created_at DESC` 对齐；同毫秒的两行顺序不承诺（列表是浏览，不是分页游标）。 */
   async listConversations(filter: ConversationFilter = {}): Promise<readonly ConversationRecord[]> {
     const limit = Math.max(0, Math.min(filter.limit ?? 50, 200))

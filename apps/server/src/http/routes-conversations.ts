@@ -136,8 +136,40 @@ export function registerConversationRoutes(app: FastifyInstance, options: HttpOp
     const identity = requireIdentity(options.identity, request.raw, reply)
     if (!identity) return
 
-    const body = request.body as { title?: unknown } | undefined
-    const title = readConversationTitle(body?.title)
+    const body = (request.body ?? {}) as { title?: unknown; archived?: unknown }
+    const hasTitle = Object.hasOwn(body, 'title')
+    const hasArchived = Object.hasOwn(body, 'archived')
+    // 一次只改一件事：两个都给就拒绝。半成功（标题改了、归档没改）会让调用方以为整体失败再重试，
+    // 而重试只会再改一次标题——这种「部分生效」比直接 400 难查得多。
+    if (hasTitle === hasArchived) {
+      return reply.code(400).send({
+        error: 'invalid_body',
+        message: 'body 必须且只能包含 title 或 archived 之一',
+      })
+    }
+
+    if (hasArchived) {
+      if (typeof body.archived !== 'boolean') {
+        return reply.code(400).send({ error: 'invalid_archived', message: 'body.archived 必须是布尔值' })
+      }
+      const conversation = await requireOwnedConversation(options, identity.actor.id, request, reply)
+      if (conversation === undefined) return
+
+      const archived = await options.hub.store.archiveConversation(conversation.id, identity.actor.id, body.archived)
+      if (!archived) {
+        // 读与写之间会话被删掉（或换了主人）：按「不存在」收口，而不是回一个成功却没改到任何行。
+        return reply.code(404).send({ error: 'conversation_not_found' })
+      }
+      // 归档时回**库里那个时刻**（不是在这里另取一个 now）：响应与后续列表读到的必须是同一个值。
+      const updated = await options.hub.store.getConversation(conversation.id)
+      return reply.code(200).send({
+        conversationId: conversation.id,
+        // 取消归档时该键缺席（与 `archivedAt` 在详情里的约定一致）：`null` 是「有一个值叫 null」。
+        ...(updated?.archivedAt === undefined ? {} : { archivedAt: updated.archivedAt }),
+      })
+    }
+
+    const title = readConversationTitle(body.title)
     // `undefined`（没带 title）与 `null`（形状不对）同样拒绝：PATCH 的语义就是「给定这个值」。
     if (title === undefined || title === null) {
       return reply.code(400).send({

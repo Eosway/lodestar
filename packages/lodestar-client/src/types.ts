@@ -290,6 +290,21 @@ export interface RenameConversationResponse {
   readonly title: string
 }
 
+/**
+ * `PATCH /conversations/:id` 归档（软删）那一路的 200 响应。
+ *
+ * 归档与取消归档的响应**不同形**，且差异是有意的：
+ * - `{ archived: true }` → `{ conversationId, archivedAt }`：`archivedAt` 是服务端落库的时刻；
+ * - `{ archived: false }` → `{ conversationId }`：`archivedAt` **这个键不出现**（不是 `null`、不是空串）。
+ *
+ * 所以这里收成可选键：不能写 `archivedAt: string | null`——那会让调用方以为「取消归档」也会给一个值，
+ * 而服务端的态度是「没有归档时间就是这一列没有值」，与 `ConversationSummary.archivedAt` 同一约定。
+ */
+export interface ArchiveConversationResponse {
+  readonly conversationId: string
+  readonly archivedAt?: string
+}
+
 export type HeaderProvider = () => HeadersInit | Promise<HeadersInit>
 
 /**

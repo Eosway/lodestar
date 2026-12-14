@@ -422,6 +422,13 @@ export interface RunStore {
    * 两次规范化会在「用户按了改名但看到的还是旧标题」这种时候互相掩盖。
    */
   renameConversation(conversationId: string, title: string, actorId: string): Promise<boolean>
+  /**
+   * 归档 / 取消归档一个会话（软删：`archived_at` 有值即视为已删，列表默认过滤）。
+   *
+   * 返回是否命中了这一行。`actorId` 是**判据的一部分**：别人的会话一律改不动，
+   * 与 `renameConversation` 的 `AND actor_id = ?` 同一口径——否则拿到 id 就能删别人的会话。
+   */
+  archiveConversation(conversationId: string, actorId: string, archived: boolean): Promise<boolean>
   /** 列会话：`actorId` 缺省列全部；按 `createdAt` 倒序，limit 默认 50、上限 200（与 `list` 同口径）。 */
   listConversations(filter?: ConversationFilter): Promise<readonly ConversationRecord[]>
   /**

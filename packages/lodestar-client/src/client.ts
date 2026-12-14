@@ -3,6 +3,7 @@ import { describeError, type SseEnvelope } from '@eosway/lodestar-spec'
 
 import { LodestarError, errorForStatus } from './errors.js'
 import type {
+  ArchiveConversationResponse,
   CapabilitiesView,
   ConversationDetail,
   ConversationItemsQuery,
@@ -105,6 +106,23 @@ function requireRename(body: unknown): RenameConversationResponse {
     throw new LodestarError('HTTP_ERROR', '会话改名响应缺少 conversationId 或 title', { details: body })
   }
   return body as RenameConversationResponse
+}
+
+/**
+ * 归档响应的形状校验：`conversationId` 必须是非空字符串；`archivedAt` **要么缺席、要么是字符串**。
+ *
+ * 不补默认值：归档时服务端一定会给 `archivedAt`，缺席就说明这次不是归档那一路的响应——
+ * 把它当成「归档成功但没有时间」会掩盖一次错误的路由匹配。取消归档时缺席是**正常**的，不回填。
+ */
+function requireArchive(body: unknown): ArchiveConversationResponse {
+  const value = (body ?? {}) as { conversationId?: unknown; archivedAt?: unknown }
+  if (typeof value.conversationId !== 'string' || value.conversationId.length === 0) {
+    throw new LodestarError('HTTP_ERROR', '会话归档响应缺少 conversationId', { details: body })
+  }
+  if (value.archivedAt !== undefined && typeof value.archivedAt !== 'string') {
+    throw new LodestarError('HTTP_ERROR', '会话归档响应的 archivedAt 不是字符串', { details: body })
+  }
+  return body as ArchiveConversationResponse
 }
 
 export class LodestarClient {
@@ -258,6 +276,25 @@ export class LodestarClient {
       requestOptions
     )
     return requireRename(body)
+  }
+
+  /**
+   * 归档 / 取消归档一个会话（**软删**：列表默认看不到，`includeArchived: true` 仍在）。
+   *
+   * body 恒为 `{"archived":true}` 或 `{"archived":false}`：`archived` 是布尔，不是字符串、不是省略。
+   * 同一条 `PATCH` 上一次**只改一件事**：`title` 与 `archived` 必须且只能给一个——两个都不给是
+   * 「这次 PATCH 什么都不改」，两个都给是「半成功」（标题改了归档没改），服务端一律 400 `invalid_body`。
+   * `archived` 不是布尔是 400 `invalid_archived`。两个码都按既有映射抛 `LodestarError`。
+   *
+   * 响应形状见 `ArchiveConversationResponse`：取消归档时**没有** `archivedAt` 键。
+   */
+  async archiveConversation(conversationId: string, archived: boolean, requestOptions: RequestOptions = {}): Promise<ArchiveConversationResponse> {
+    const body = await this.#request<unknown>(
+      `/conversations/${encodeURIComponent(conversationId)}`,
+      { method: 'PATCH', body: JSON.stringify({ archived }) },
+      requestOptions
+    )
+    return requireArchive(body)
   }
 
   /**
