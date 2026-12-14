@@ -25,13 +25,15 @@ const contract = await import('@eosway/lodestar-client/contract')
 const vue = await import('@eosway/lodestar-vue')
 const runtime = await import('@eosway/lodestar-runtime')
 
-await check('spec: 25 个错误码，含确认令牌、条目/审批、中止与溢出', () => {
-  assert.equal(spec.ERROR_CODES.length, 25)
+await check('spec: 24 个错误码，含确认令牌、条目/审批/驳回、中止与溢出', () => {
+  // 数字随词表变：0.3.5 退役了 `CONFIRMATION_REJECTED` / `CONFIRMATION_CANCELLED`
+  // （0.3.0 删驳回理由后已无发射点），新增条目层结局码 `USER_REJECTED`。
+  assert.equal(spec.ERROR_CODES.length, 24)
   for (const code of [
     'CONFIRMATION_REQUIRED',
     'CONFIRMATION_INVALID',
-    'CONFIRMATION_REJECTED',
-    'CONFIRMATION_CANCELLED',
+    'USER_REJECTED',
+    'RUN_CANCELLED',
     'UPSTREAM_NOT_JSON',
     'ITEM_NOT_FOUND',
     'APPROVAL_NOT_FOUND',
