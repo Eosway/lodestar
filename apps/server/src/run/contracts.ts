@@ -1,4 +1,4 @@
-import type { RunEndStatus, SseEnvelope, TaskStatus } from '@eosway/lodestar-spec'
+import type { ErrorCode, RunEndStatus, SseEnvelope, TaskStatus } from '@eosway/lodestar-spec'
 
 import type { RunEventRecord, RunRecord, RunStore } from '../store/index.js'
 import type { RunHubLogger } from '../logging.js'
@@ -110,6 +110,14 @@ export interface RunState {
   finalizing?: Promise<void>
   /** 本次收口要写的目标终态，供写入失败时定位与兜底。 */
   terminalTarget?: TaskStatus
+  /**
+   * 这一轮发过的那条 `error` 事件里的码（首个为准）。
+   *
+   * 为什么要在 Hub 里记下来：终态落库用的 `#failureCode` 只看得见**工具调用**的失败码，
+   * 而「上游模型挂了」这类失败没有任何一次工具调用可看——不把它接过来，一次上游 401
+   * 在库里就只是 `Failed/INTERNAL`，运维分不清是凭据错还是我们自己崩了。
+   */
+  errorCode?: ErrorCode
   eventWrites: Promise<void>
   writeError?: unknown
   /**

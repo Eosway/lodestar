@@ -1,5 +1,5 @@
 import { isTerminal, RUN_END_STATUSES } from '@eosway/lodestar-spec'
-import type { SseEnvelope } from '@eosway/lodestar-spec'
+import type { ErrorCode, SseEnvelope } from '@eosway/lodestar-spec'
 
 import type { RunEventRecord, RunStore } from '../store/index.js'
 import type { RunEndStatus, RunEventDraft, RunHubContext, RunState, RunSubscription } from './contracts.js'
@@ -165,6 +165,13 @@ export function createEmit(deps: { store: RunStore; state: RunState; onFailed: (
     const envelope: SseEnvelope = { ...draft, seq: state.events.length + 1 }
     state.events.push(envelope)
     queueEventWrite(store, state, envelope)
+
+    // 上游失败没有对应的工具调用，`#failureCode` 看不到它；在这里把那条 `error` 的码留下来，
+    // 收口时终态才写得出 `UPSTREAM_UNAUTHORIZED` 这类可判别的原因（首个为准）。
+    if (envelope.type === 'error') {
+      const code = (envelope.payload as { code?: unknown } | undefined)?.code
+      if (typeof code === 'string' && state.errorCode === undefined) state.errorCode = code as ErrorCode
+    }
 
     if (envelope.type === 'run.end') {
       const payload = envelope.payload as { status?: unknown } | undefined

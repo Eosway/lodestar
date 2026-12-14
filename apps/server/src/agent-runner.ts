@@ -273,7 +273,15 @@ export function createAgentRunner(options: AgentRunnerOptions): (runId: string, 
 
     try {
       await agent.prompt(input)
-      emitTerminal()
+      // 上游模型失败时 pi **不抛错**：provider 把失败记在 assistant 消息上
+      // （`stopReason='error'` + `errorMessage`，见 `pi-ai/dist/api/openai-completions.js`），
+      // Agent 在 `turn_end` 把它汇总进 `state.errorMessage`（`pi-agent-core/dist/agent.js:424`），
+      // 而每次 run 开始时它会先被清成 `undefined`（同文件 `:357`），所以正常成功的回合读不到值。
+      // 不读它，一次「228ms 结束、零调用」的上游 401 就会被判成 Completed。
+      // `?.` 不是防御性噪音：`createAgent` 在测试里会被整体替换成只实现 `prompt` 的桩，
+      // 那些桩没有 `state`。读不到就等于「这一轮没有上游错误」。
+      const upstreamError = agent.state?.errorMessage
+      emitTerminal(upstreamError)
     } catch (error) {
       // 中止后 `prompt()` 再抛错：终态仍由中止原因决定（`cancelled`/`timeout`），
       // 但这条异常不能静默丢弃——否则「取消时到底发生了什么」在日志里没有痕迹。

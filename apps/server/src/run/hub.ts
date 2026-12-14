@@ -451,7 +451,9 @@ export class RunHub {
       return
     }
     if (end === 'failed' || failed) {
-      await this.#finish(state, 'Failed', { endedAt, errorCode: await this.#failureCode(state.id) })
+      // 事件里已经说明了原因（上游 401/限流/宕机）就用它：`#failureCode` 只看得到工具调用的
+      // 失败码，而这类失败一次工具都没跑过，落库的 INTERNAL 会把「上游凭据错」记成「我们自己崩了」。
+      await this.#finish(state, 'Failed', { endedAt, errorCode: state.errorCode ?? (await this.#failureCode(state.id)) })
       return
     }
 

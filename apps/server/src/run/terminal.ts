@@ -1,4 +1,4 @@
-import { describeError, type RunEndStatus } from '@eosway/lodestar-spec'
+import { describeError, type ErrorCode, type RunEndStatus } from '@eosway/lodestar-spec'
 
 /** 有工具调用且全部失败时，任务没有产出可验证的业务结果。 */
 export function resolveRunStatus(attempted: number, succeeded: number): 'completed' | 'failed' {
@@ -9,7 +9,35 @@ export function resolveRunStatus(attempted: number, succeeded: number): 'complet
 export interface TerminalOutcome {
   /** 词表由 spec 的 `RUN_END_STATUSES` 推导：这里再写一遍就是第二个真相。 */
   readonly status: RunEndStatus
-  readonly error?: { readonly code: 'TIMEOUT' | 'INTERNAL'; readonly message: string }
+  readonly error?: { readonly code: ErrorCode; readonly message: string }
+}
+
+/**
+ * 把上游（模型网关）给的错误文本归类成错误码。
+ *
+ * 只认**状态码与连接类错误**，不解析业务语义：401/403 是凭据问题，429 是限流，
+ * 5xx 与连接层失败是「上游现在不可用」，其余归 INTERNAL。
+ *
+ * 为什么必须归类而不是恒 INTERNAL：上游挂了是运维要能在监控上区分的状态
+ * （凭据错 vs 限流 vs 宕机），全压成 INTERNAL 等于把三种处置方式不同的事故记成一种。
+ *
+ * 认的是**文本里的状态码**（provider 把 HTTP 状态编进了 `errorMessage`，
+ * 例如 `401 Unauthorized: invalid api key`）：这里拿不到 response 对象，
+ * 而 `describeError` 保留的就是这段原文。
+ */
+export function classifyUpstreamError(message: string): ErrorCode {
+  if (/\b(401|403)\b/.test(message)) return 'UPSTREAM_UNAUTHORIZED'
+  if (/\b429\b/.test(message)) return 'RATE_LIMITED'
+  // 5xx 与连接层失败：上游现在不可用，值得重试。
+  if (/\b5\d{2}\b/.test(message)) return 'UPSTREAM_UNAVAILABLE'
+  if (
+    /ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|socket hang up|fetch failed|network error|Connection (closed|refused|reset|error|aborted|dropped)/i.test(
+      message
+    )
+  ) {
+    return 'UPSTREAM_UNAVAILABLE'
+  }
+  return 'INTERNAL'
 }
 
 export interface TerminalInput {
@@ -45,7 +73,10 @@ export function resolveTerminalOutcome(input: TerminalInput): TerminalOutcome {
   }
 
   if (input.error !== undefined) {
-    return { status: 'failed', error: { code: 'INTERNAL', message: describeError(input.error) } }
+    // `error` 可能是 `prompt()` 抛的异常，也可能是 provider 记在 assistant 消息上的
+    // `errorMessage` 原文（pi 在上游失败时不抛错）。两种都只有一段文本可用，归类看文本。
+    const message = describeError(input.error)
+    return { status: 'failed', error: { code: classifyUpstreamError(message), message } }
   }
 
   return { status: resolveRunStatus(input.attempted, input.succeeded) }
