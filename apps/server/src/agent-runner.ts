@@ -279,6 +279,13 @@ export function createAgentRunner(options: AgentRunnerOptions): (runId: string, 
 
     let attempted = 0
     let succeeded = 0
+    /**
+     * 其中「因为缺必填参数」失败的次数。
+     *
+     * 只认结构化字段：`tool.end.payload.missing` 是非空数组且 `ok !== true`。**不解析错误文案**——
+     * 文案改一次措辞，判定就漂一次；而 `missing` 是 ajv 从 `params.missingProperty` 直接给的。
+     */
+    let missingFailures = 0
 
     // 裁决续做：这一轮若是「人批了/驳了某次调用」触发的，先把那次调用结掉再组装上下文。
     // 顺序不能换——先组装的话，条目里还没有那条 output，模型会以为这次调用仍在等结果。
@@ -322,7 +329,9 @@ export function createAgentRunner(options: AgentRunnerOptions): (runId: string, 
       for (const envelope of translator.translate(event)) {
         if (envelope.type === 'tool.end') {
           attempted += 1
-          if ((envelope.payload as { ok?: boolean }).ok === true) succeeded += 1
+          const payload = envelope.payload as { ok?: boolean; missing?: unknown }
+          if (payload.ok === true) succeeded += 1
+          else if (Array.isArray(payload.missing) && payload.missing.length > 0) missingFailures += 1
         }
         emit(envelope)
       }
@@ -340,11 +349,13 @@ export function createAgentRunner(options: AgentRunnerOptions): (runId: string, 
 
     // 终态只在收口处算一次：正常 resolve 与抛错走同一条路径，免得两处各写一遍再分叉。
     const emitTerminal = (error?: unknown): void => {
-      const outcome = resolveTerminalOutcome({ aborted: signal.aborted, reason: signal.reason, attempted, succeeded, error })
+      const outcome = resolveTerminalOutcome({ aborted: signal.aborted, reason: signal.reason, attempted, succeeded, missingFailures, error })
       if (outcome.error !== undefined) {
         emit(translator.emit('error', { code: outcome.error.code, message: outcome.error.message, retryable: false }))
       }
-      emit(translator.emit('run.end', { status: outcome.status }))
+      // `needsInput` 只在「缺参收口」那一支出现：成功/失败/取消都不带这个键
+      // （带 `false` 也会让 `Object.hasOwn` 为真，面板就得猜「false 是什么意思」）。
+      emit(translator.emit('run.end', { status: outcome.status, ...(outcome.needsInput === true ? { needsInput: true } : {}) }))
     }
 
     // 切片基线取在 `prompt()` **之前**：`initialItems` 投影出来的历史消息已经在 `state.messages` 里，

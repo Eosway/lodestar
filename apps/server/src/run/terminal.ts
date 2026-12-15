@@ -1,8 +1,17 @@
 import { describeError, type ErrorCode, type RunEndStatus } from '@eosway/lodestar-spec'
 
-/** 有工具调用且全部失败时，任务没有产出可验证的业务结果。 */
-export function resolveRunStatus(attempted: number, succeeded: number): 'completed' | 'failed' {
-  return attempted > 0 && succeeded === 0 ? 'failed' : 'completed'
+/**
+ * 有工具调用且全部失败时，任务没有产出可验证的业务结果——**除非每一次失败都只是「缺参数」**。
+ *
+ * 缺参不是需求没被满足，而是这次请求还没写完整：模型该做的是把缺的字段列给用户、停下等补齐
+ * （`BASE_SYSTEM_PROMPT` 里那条规矩）。把它记成 `failed`，面板上就是一条红叉，用户会以为系统坏了。
+ *
+ * 判据只用「缺参失败数 === 失败总数」：只要有一次不是缺参（类型错、上游错、真失败），
+ * 这一轮就仍是 `failed`——那才是需要人看一眼的事故。`missingFailures` 缺省 0，旧调用点行为不变。
+ */
+export function resolveRunStatus(attempted: number, succeeded: number, missingFailures = 0): 'completed' | 'failed' {
+  if (attempted === 0 || succeeded > 0) return 'completed'
+  return missingFailures > 0 && missingFailures === attempted ? 'completed' : 'failed'
 }
 
 /** `run.end` 的终态；`error` 有值时要先发一条 `error` 事件再发 `run.end`。 */
@@ -10,6 +19,13 @@ export interface TerminalOutcome {
   /** 词表由 spec 的 `RUN_END_STATUSES` 推导：这里再写一遍就是第二个真相。 */
   readonly status: RunEndStatus
   readonly error?: { readonly code: ErrorCode; readonly message: string }
+  /**
+   * 这一轮是「缺参数、等用户补」收的口——**只在那一支为 true**，别的收口不带这个键。
+   *
+   * 终态仍是 `completed`：补参数再来是正常流程的一部分，不是失败；但面板要能把这句
+   * 「等你补参数」与「答完了」分开说，所以另给一个布尔位，而不是新造一个终态词。
+   */
+  readonly needsInput?: boolean
 }
 
 /**
@@ -45,6 +61,13 @@ export interface TerminalInput {
   readonly reason?: unknown
   readonly attempted: number
   readonly succeeded: number
+  /**
+   * 其中「因为缺必填参数失败」的次数；缺省 0。
+   *
+   * 只由 runner 从 `tool.end` 的结构化 `missing` 数出来（**不解析错误文案**）：
+   * 文案是给人看的，改一次措辞就会让判定漂移。
+   */
+  readonly missingFailures?: number
   /** `agent.prompt()` 抛出来的错误；正常 resolve 时为 undefined。 */
   readonly error?: unknown
 }
@@ -79,5 +102,9 @@ export function resolveTerminalOutcome(input: TerminalInput): TerminalOutcome {
     return { status: 'failed', error: { code: classifyUpstreamError(message), message } }
   }
 
-  return { status: resolveRunStatus(input.attempted, input.succeeded) }
+  const missingFailures = input.missingFailures ?? 0
+  const status = resolveRunStatus(input.attempted, input.succeeded, missingFailures)
+  // 「缺参收口」的三个条件同时成立才算：走了工具、全失败、且失败的每一条都是缺参。
+  const needsInput = status === 'completed' && input.attempted > 0 && input.succeeded === 0 && missingFailures === input.attempted
+  return needsInput ? { status, needsInput: true } : { status }
 }
