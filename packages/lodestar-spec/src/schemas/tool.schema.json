@@ -121,6 +121,14 @@
           "reversibility": { "const": "irreversible" }
         }
       }
+    },
+    {
+      "description": "单向蕴含：删除型卡必须是不可逆操作。反向不成立——不可逆不代表删除，device.command 自己就强制不可逆。",
+      "if": {
+        "required": ["confirmation"],
+        "properties": { "confirmation": { "required": ["card"], "properties": { "card": { "const": "delete" } } } }
+      },
+      "then": { "properties": { "reversibility": { "const": "irreversible" } } }
     }
   ],
   "$defs": {
@@ -143,7 +151,11 @@
         "$schema": { "type": "string", "description": "编辑器校验用，运行期忽略" },
         "required": { "type": "boolean" },
         "ttlSeconds": { "type": "integer", "minimum": 30, "maximum": 3600 },
-        "summaryTemplate": { "type": "string", "maxLength": 200 }
+        "summaryTemplate": { "type": "string", "maxLength": 200 },
+        "card": {
+          "description": "确认卡类别，只用于面板分级渲染，不参与流程分档；与 packages/lodestar-spec/src/confirmation.ts 的 CONFIRMATION_CARDS 同源；装载期防线在此，编译期防线在 TS 类型",
+          "enum": ["create", "update", "delete", "transition", "other"]
+        }
       }
     },
     "idempotency": {

@@ -54,11 +54,54 @@ describe('schema enums match the TS constants', () => {
     expect(enumAt(toolSchema, 'properties', 'reversibility', 'enum')).toEqual([...spec.REVERSIBILITIES])
   })
 
-  it('tool.confirmation keeps only required / ttlSeconds / summaryTemplate', () => {
+  it('tool.confirmation keeps only required / ttlSeconds / summaryTemplate / card', () => {
     // 决策 35：只有一档策略时枚举没有信息量；审批链字段（dual / secondApprovalAbove）不在本契约内。
+    // `card` 是后加的可选字段（面板分级渲染用），也不是审批链。
     const def = (toolSchema as { $defs: Record<string, { properties: Record<string, unknown>; required?: string[] }> }).$defs.confirmation
-    expect(Object.keys(def.properties)).toEqual(['$schema', 'required', 'ttlSeconds', 'summaryTemplate'])
+    expect(Object.keys(def.properties)).toEqual(['$schema', 'required', 'ttlSeconds', 'summaryTemplate', 'card'])
     expect(def.required).toEqual(['required'])
+    expect(enumAt(toolSchema, '$defs', 'confirmation', 'properties', 'card', 'enum')).toEqual(['create', 'update', 'delete', 'transition', 'other'])
+  })
+
+  it('tool.confirmation.card matches CONFIRMATION_CARDS word for word, order included', () => {
+    // 词表现在只有一处真相源（spec 的 `CONFIRMATION_CARDS`）与两处消费者（schema 枚举、条目载荷类型）。
+    // 手写枚举无法引用 TS 常量，所以这条用例是「schema 加了值 TS 没加」和反向漂移的唯一抓手。
+    expect(enumAt(toolSchema, '$defs', 'confirmation', 'properties', 'card', 'enum')).toEqual([...spec.CONFIRMATION_CARDS])
+  })
+
+  it('tool.confirmation.card rejects a word outside the five and a delete card that claims to be reversible', () => {
+    const validate = ajv.compile(toolSchema)
+    const withConfirmation = (confirmation: unknown, patch: Record<string, unknown> = {}) => validate({ ...baseTool, ...patch, confirmation })
+
+    // 五值之外：拒绝（枚举是硬防线）。
+    expect(withConfirmation({ required: true, card: 'nuke' })).toBe(false)
+    // 单向蕴含：删除型必须不可逆。
+    expect(withConfirmation({ required: true, card: 'delete' }, { reversibility: 'reversible' })).toBe(false)
+    // 正例：状态切换可以是可补偿的。
+    expect(withConfirmation({ required: true, card: 'transition' }, { reversibility: 'compensatable' })).toBe(true)
+    // 正例：删除 + 不可逆通过。
+    expect(withConfirmation({ required: true, card: 'delete' }, { reversibility: 'irreversible' })).toBe(true)
+  })
+
+  it('does not demand a card for an irreversible command: irreversible is not the same as delete', () => {
+    const validate = ajv.compile(toolSchema)
+    // `device.command` 的现场形状：schema 强制它 irreversible，它自己没写 card。
+    // 反向蕴含（irreversible ⇒ card ∈ {delete, transition}）会把这个工具判死。
+    expect(
+      validate({
+        ...baseTool,
+        name: 'device.command',
+        kind: 'device.command',
+        granularity: 'C3',
+        executionPlane: 'device_gateway',
+        riskLevel: 'R3',
+        reversibility: 'irreversible',
+        permissions: ['device:write'],
+        idempotency: { required: true },
+        audit: { logInput: true, logOutput: true },
+        confirmation: { required: true },
+      })
+    ).toBe(true)
   })
 
   it('tool.confirmation rejects the removed approval-chain fields', () => {

@@ -91,6 +91,21 @@ export function compileCapset(files: CapsetFiles, schemas: SchemaSet, options: C
     tools.set(tool.name, tool)
     toolFiles.set(tool.name, `tools/${file}`)
 
+    // 卡类别与可逆性不一致：资产声明「新增/修改/其它」却又说不可逆。
+    // 这不算装载失败——卡照样能渲染，只是分级提示不可信，所以降级并说明，让人去改资产。
+    // 反方向（不可逆 ⇒ delete/transition）**不**判：`device.command` 就是「不可逆但不是删除」。
+    const card = tool.confirmation?.card
+    // 需要与「删除型」区分开的是这三类：它们声称自己不是破坏性操作。
+    // `transition` 不在其中——状态切换本来就可以是不可逆的（执行器一旦动作就回不去）。
+    const harmless = card === 'create' || card === 'update' || card === 'other'
+    if (harmless && tool.reversibility === 'irreversible') {
+      diagnostics.push({
+        kind: 'degraded',
+        tool: tool.name,
+        reason: `确认卡类别是 ${card}，但 reversibility 是 irreversible：分级渲染会低估这次操作的破坏性`,
+      })
+    }
+
     try {
       inputs.set(tool.name, compileInput(validators.ajv, tool))
     } catch (error) {

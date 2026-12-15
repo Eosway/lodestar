@@ -24,6 +24,7 @@
 
 import { ERROR_CODES, type ErrorCode } from './errors.js'
 import type { ToolChartPayload } from './events.js'
+import type { ConfirmationCard } from './confirmation.js'
 import { UI_CHART_KINDS } from './ui.js'
 
 export const ITEM_TYPES = ['message', 'function_call', 'function_call_output', 'system', 'summary', 'reasoning'] as const
@@ -74,8 +75,14 @@ export type ItemPayload =
   /** system：`sections` 按名替换/删除，`toolsAdded`/`toolsRemoved` 是 pi 的中途改工具语义。 */
   | { content: string; sections?: Record<string, string | null>; toolsAdded?: unknown[]; toolsRemoved?: string[] }
   | { content: string }
-  /** function_call：`arguments` 是 JSON 字符串原样，**不是**对象。`call_id` 在行上。 */
-  | { name: string; arguments: string }
+  /**
+   * function_call：`arguments` 是 JSON 字符串原样，**不是**对象。`call_id` 在行上。
+   *
+   * `summary`/`card` 由**内核生成**，不是模型产出：模型只给 `name` 与 `arguments`。
+   * 它们落库是为了回放时重建同一张审批卡（卡上那句摘要、这张卡属于哪一类），
+   * 模型侧不读——组装只取 `name` 与 `arguments`。
+   */
+  | { name: string; arguments: string; summary?: string; card?: ConfirmationCard }
   /**
    * function_call_output：`elapsedMs`/`waitMs` 是这次调用的计时（与 SSE `tool.end` 同源），
    * `code` 只在「本轮被中止、没拿到真正输出」时出现。
@@ -148,7 +155,12 @@ const ITEM_FIELDS = [
 /** 每种 `type` 允许的载荷字段——顺序即错误消息里列出的顺序。 */
 const PAYLOAD_FIELDS: Record<ItemType, readonly string[]> = {
   message: ['content'],
-  function_call: ['name', 'arguments'],
+  /**
+   * `summary`/`card` 由**内核生成**，不是模型产出：模型只给 `name` 与 `arguments`，
+   * 这两个键是内核知道、而模型不知道的展示信息（审批卡上那句摘要、这张卡属于哪一类）。
+   * 它们随条目落库，是为了回放时能重建同一张卡，而不是为了喂回模型。
+   */
+  function_call: ['name', 'arguments', 'summary', 'card'],
   function_call_output: ['output', 'is_error', 'truncated', 'elapsedMs', 'waitMs', 'code', 'chart'],
   system: ['content', 'sections', 'toolsAdded', 'toolsRemoved'],
   summary: ['content', 'uptoSeq', 'model'],

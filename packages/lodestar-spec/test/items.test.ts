@@ -51,6 +51,19 @@ describe('parseItem accepts each item type', () => {
     expect((parsed.payload as { arguments: string }).arguments).toBe(args)
   })
 
+  it('function_call: the kernel writes summary and card alongside the model arguments', () => {
+    // 这两个键模型不会产出，是内核在落库时补的展示信息。白名单没列它们时这条会抛
+    // `payload: expected no extra keys …`——这正是它与「白名单删了也不红」的区别。
+    const payload = { name: 'device.remove', arguments: '{"id":7,"sn":"SN-7"}', summary: '将物理删除设备：id=7，sn=SN-7', card: 'delete' }
+    const item = itemOf('function_call', payload, { call_id: 'call-9' })
+    const parsed = spec.parseItem(item)
+
+    // 逐字段相等且键序照写入顺序：回放时卡片摘要与类别都从这条重建。
+    expect(Object.keys(parsed.payload as object)).toEqual(['name', 'arguments', 'summary', 'card'])
+    expect(parsed.payload).toEqual(payload)
+    expect((parsed.payload as { card: string }).card).toBe('delete')
+  })
+
   it('function_call_output: is_error is required and may be false', () => {
     const item = itemOf('function_call_output', { output: '已关闭', is_error: false }, { call_id: 'call-1' })
     const parsed = spec.parseItem(item)

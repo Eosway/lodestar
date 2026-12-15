@@ -1,4 +1,12 @@
-import type { ErrorCode, ExecutionPlane, Granularity, Reversibility, RiskLevel, ToolKind } from '@eosway/lodestar-spec'
+import type { ConfirmationCard, ErrorCode, ExecutionPlane, Granularity, Reversibility, RiskLevel, ToolKind } from '@eosway/lodestar-spec'
+
+/**
+ * 确认卡词表归 spec（`CONFIRMATION_CARDS`），这里只转发。
+ *
+ * 为什么不在资产侧重新定义：`card` 同时出现在工具声明与条目载荷两处线上形状里，
+ * 两份定义就意味着两处会漂——`ErrorCode` 早就这么收敛过。要加值就去改 spec。
+ */
+export type { ConfirmationCard } from '@eosway/lodestar-spec'
 
 /** 工具语义：给模型看的能力说明。 */
 export interface ToolSemantics {
@@ -16,6 +24,13 @@ export interface ConfirmationPolicy {
   readonly required: boolean
   readonly ttlSeconds?: number
   readonly summaryTemplate?: string
+  /**
+   * 这张卡属于哪一类。可选：现有资产一个都没写，加上它不改变装载结果。
+   *
+   * 单向约束由 schema 表达：`card === 'delete'` ⇒ `reversibility === 'irreversible'`。
+   * 反过来不成立（`device.command` 是反例：schema 强制它 `irreversible`，但它不是删除）。
+   */
+  readonly card?: ConfirmationCard
 }
 
 export interface IdempotencyPolicy {
