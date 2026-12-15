@@ -1,6 +1,17 @@
 import { describe, expect, it } from 'vitest'
 
-import { EventTranslator, MemoryAuditSink, compileCapset, toAgentTool, type CapsetFiles, type RuntimeContext, type Transport } from '../src/index.js'
+import { validateToolArguments } from '@earendil-works/pi-ai'
+
+import {
+  EventTranslator,
+  MemoryAuditSink,
+  compileCapset,
+  toAgentTool,
+  type CapsetFiles,
+  type RegisteredTool,
+  type RuntimeContext,
+  type Transport,
+} from '../src/index.js'
 import { schemas } from './support/schemas.js'
 
 /**
@@ -130,5 +141,82 @@ describe('missing arguments derivation', () => {
     const ok = await toolEndOf('device.get', {}, false)
     expect(ok.ok).toBe(true)
     expect(Object.hasOwn(ok, 'missing')).toBe(false)
+  })
+})
+
+/**
+ * 交给 pi 的 schema 与内核执法者的分工。
+ *
+ * pi 在 `execute` 之前先按同一份 schema 校验（`agent-loop.js:498`），缺参调用到不了内核；
+ * 所以顶层 `required` 不给 pi，缺参由内核的 `validateInput` 判并回 `missing`。
+ */
+describe('the schema handed to pi', () => {
+  const nestedSchema = {
+    type: 'object',
+    additionalProperties: false,
+    required: ['siteId', 'mode'],
+    properties: {
+      siteId: { type: 'string' },
+      mode: { type: 'string', enum: ['manual', 'auto'] },
+      items: { type: 'array', items: { type: 'object', required: ['kind'], properties: { kind: { type: 'string' } } } },
+    },
+  }
+
+  /** 换一份 schema 的注册项：其余字段照真工具，避免手搓 manifest 把无关校验也拖进来。 */
+  const toolWith = (inputSchema: Record<string, unknown>): RegisteredTool => {
+    const base = capset.registry.get('device.add')
+    if (base === undefined) throw new Error('device.add 没被装进来')
+    return { ...base, manifest: { ...base.manifest, inputSchema } }
+  }
+
+  it('drops the required list at the top only, and leaves every field where it was', () => {
+    const tool = toolWith(nestedSchema)
+    const parameters = toAgentTool(tool, context()).parameters as Record<string, unknown>
+
+    expect(Object.hasOwn(parameters, 'required')).toBe(false)
+    const properties = parameters.properties as Record<string, Record<string, unknown>>
+    // 字段一个不少：面板与模型都靠它，删字段等于删输入项。
+    expect(Object.keys(properties).sort()).toStrictEqual(['items', 'mode', 'siteId'])
+    expect(properties.siteId?.type).toBe('string')
+    expect(properties.mode?.enum).toStrictEqual(['manual', 'auto'])
+    expect(parameters.additionalProperties).toBe(false)
+    // 嵌套子 schema 的 required 是结构描述，必须原样留着。
+    const items = properties.items?.items as Record<string, unknown>
+    expect(items.required).toStrictEqual(['kind'])
+    // 入参没被改：别的读方（面板出表单、装载期编译校验器）看到的是同一份原文。
+    expect(nestedSchema.required).toStrictEqual(['siteId', 'mode'])
+  })
+
+  it('hands back the very same schema object when there is no top-level required', () => {
+    const tool = capset.registry.get('device.get')
+    if (tool === undefined) throw new Error('device.get 没被装进来')
+
+    expect(toAgentTool(tool, context()).parameters).toBe(tool.manifest.inputSchema)
+  })
+
+  it('lets an incomplete call through to the kernel, which answers with the field names', async () => {
+    const tool = capset.registry.get('device.add')
+    if (tool === undefined) throw new Error('device.add 没被装进来')
+    const agentTool = toAgentTool(tool, context())
+
+    // pi 的预检就是这一步（agent-loop.js:498 调的是同一个函数）：必须放行，
+    // 放行了 `execute` 才会被调、`function_call` 条目才会写、`missing` 才有机会进 `tool.end`。
+    const params = validateToolArguments(agentTool, { type: 'toolCall', id: 'call-7', name: 'device.add', arguments: {} })
+
+    const result = await agentTool.execute('call-7', params as Record<string, unknown>)
+    expect(result.isError).toBe(true)
+
+    const check = tool.validateInput?.({})
+    expect(check?.ok).toBe(false)
+    expect([...((check as { missing?: readonly string[] }).missing ?? [])].sort()).toStrictEqual(['description', 'sn', 'type'])
+  })
+
+  it('still reports a type error as a type error, with no missing list', () => {
+    const tool = capset.registry.get('device.add')
+    if (tool === undefined) throw new Error('device.add 没被装进来')
+
+    const check = tool.validateInput?.({ sn: 3, type: 'pump', description: 'd' })
+    expect(check?.ok).toBe(false)
+    expect(Object.hasOwn(check as object, 'missing')).toBe(false)
   })
 })

@@ -56,6 +56,34 @@ function nextIdempotencyKey(ctx: RuntimeContext): string {
 }
 
 /**
+ * 交给 pi 的入参 schema：只去掉**顶层** `required`。
+ *
+ * 为什么必须去掉：pi 在调我们的 `execute` 之前先按同一份 schema 校验
+ * （`@earendil-works/pi-agent-core/dist/agent-loop.js:498` 的 `validateToolArguments`），
+ * 缺必填字段的调用会被它就地换成一条英文错误结果（同文件 `:532-537` 的
+ * `createErrorToolResult(message)`）：`execute` 根本不执行，内核的 `validateInput` 看不到这次调用，
+ * `missing` 到不了 `tool.end`，`function_call` / `function_call_output` 条目也一条不写。
+ * 缺参提示要由内核给（带字段名、与面板同一份口径），所以必须让这次调用真的落地——
+ * **执法者只有内核的 `validateInput`**。
+ *
+ * 只删顶层：`type` / `properties` / `enum` / `additionalProperties` 原样保留，嵌套子 schema 的
+ * `required`（例如数组项的字段）一律不动——那是结构描述，不是「本次调用要凑齐哪几个键」。
+ * 没有顶层 `required` 时连对象都不多造，直接把入参本身交回去。
+ *
+ * 影响面：模型看到的工具声明也是这份 schema（`@earendil-works/pi-ai/dist/utils/transcript.js:106`
+ * 的 `toToolDeclaration` 只做一次 JSON 往返），所以「哪些字段必填」不再是提示词的一部分，
+ * 缺参改由内核回 `missing` 说清——这是所有工具的模型侧变化，不只写工具。
+ */
+function inputSchemaForPi(schema: Record<string, unknown>): Record<string, unknown> {
+  if (!Object.hasOwn(schema, 'required')) return schema
+
+  // 浅拷贝后删键：不碰调用方传进来的那份 schema（面板出表单、装载期编译校验器都在读它）。
+  const rest: Record<string, unknown> = { ...schema }
+  delete rest.required
+  return rest
+}
+
+/**
  * 把一个已注册工具包装成 pi 的 AgentTool。
  *
  * 适配器只做转调与上下文预算：治理全部留在 runTool，pi 侧不承载任何策略。
@@ -65,7 +93,7 @@ export function toAgentTool(tool: RegisteredTool, ctx: RuntimeContext): AgentToo
     name: tool.manifest.name,
     label: tool.manifest.title,
     description: tool.manifest.description,
-    parameters: tool.manifest.inputSchema,
+    parameters: inputSchemaForPi(tool.manifest.inputSchema),
     execute: async (toolCallId, params) => {
       // 带上 pi 的调用 id：`ui.navigate` 的载荷要用它把指令挂到工具卡上，
       // 丢掉它就只能另造一个 id，前端两套键对不齐。

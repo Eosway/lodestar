@@ -115,7 +115,7 @@
   "boundary": {
     "allowedFiles": ["src/loop/assemble.ts", "src/loop/create-agent.ts", "src/loop/tool-adapter.ts", "src/stream/translate.ts"],
     "note": "pi 只允许出现在 allowedFiles（生产）与 allowedTestFiles（测试替身）；其他包一律不得 import @earendil-works/*。",
-    "allowedTestFiles": ["test/loop.test.ts", "test/translate.test.ts"]
+    "allowedTestFiles": ["test/loop.test.ts", "test/translate.test.ts", "test/missing-args.test.ts"]
   },
   "symbols": [
     {
@@ -227,6 +227,16 @@
       "usedAt": ["src/loop/assemble.ts"],
       "impact": "定义变更会影响入参解析的收窄点",
       "replaceable": "高"
+    },
+    {
+      "package": "@earendil-works/pi-ai",
+      "symbol": "validateToolArguments",
+      "kind": "function",
+      "status": "used",
+      "purpose": "测试里复现 pi 的入参预检；agent-loop.js:498 用的就是它，用来证明顶层 required 已摘掉、缺参调用能落到内核",
+      "usedAt": ["test/missing-args.test.ts"],
+      "impact": "若上游不再导出或换用别的校验入口，这条护栏就不再代表真实预检，测试需同步改；生产侧不依赖它",
+      "replaceable": "低"
     },
     {
       "package": "@earendil-works/pi-ai",
