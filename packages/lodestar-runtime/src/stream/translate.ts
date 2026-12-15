@@ -100,13 +100,39 @@ function chartOf(result: unknown): ToolChartPayload | undefined {
  * 要完整内容去审计表（`tool_invocations.reason`/`details`）。空原因时不带 `reason` 键，
  * 免得读方拿到一个「有值但没内容」的字段。
  *
+ * `missing` 不走文本：它从结果对象的 `details.missing` 读（内核在入参校验失败时放进去的
+ * 结构化清单）。文本里只有「缺哪个字段」的散文，抠出来会把「传错类型」误判成「没填」。
+ *
  * 本文件私有（不导出）：只被 `EventTranslator` 使用。`index.ts` 用 `export *` 透出本模块，
  * 一旦给它加回 `export`，它就会成为公开 API —— 而它跟着 pi 的事件形态改，不该是契约的一部分。
  */
-function toolFailureDetail(result: unknown): { code: ErrorCode; reason?: string } | undefined {
+function toolFailureDetail(result: unknown): { code?: ErrorCode; reason?: string; missing?: readonly string[] } | undefined {
+  const missing = missingFieldsOf(result)
   const text = firstText(result)
-  if (text === undefined) return undefined
+  const parsed = text === undefined ? undefined : parseFailureText(text)
+  if (parsed === undefined) return missing === undefined ? undefined : { missing }
+  return missing === undefined ? parsed : { ...parsed, missing }
+}
 
+/**
+ * 缺参清单：只读结果对象的 `details.missing`，**不解析文本**。
+ *
+ * 文本里没有「缺哪几个字段」这种结构，从散文里抠会把类型错当成缺参；内核把清单放进
+ * `details.missing`，这里只做形状校验（非数组、空数组、非字符串项一律当没有）。
+ */
+function missingFieldsOf(result: unknown): readonly string[] | undefined {
+  const details = (result as { details?: unknown } | null | undefined)?.details
+  if (typeof details !== 'object' || details === null) return undefined
+
+  const missing = (details as { missing?: unknown }).missing
+  if (!Array.isArray(missing) || missing.length === 0) return undefined
+
+  const names = missing.filter((item): item is string => typeof item === 'string' && item.length > 0)
+  return names.length === 0 ? undefined : names
+}
+
+/** 从拼好的错误正文里认出「错误码 + 短原因」；认不出就是 `undefined`。 */
+function parseFailureText(text: string): { code: ErrorCode; reason?: string } | undefined {
   const separator = text.indexOf(': ')
   if (separator <= 0) return undefined
 

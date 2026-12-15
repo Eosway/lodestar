@@ -1,0 +1,134 @@
+import { describe, expect, it } from 'vitest'
+
+import { EventTranslator, MemoryAuditSink, compileCapset, toAgentTool, type CapsetFiles, type RuntimeContext, type Transport } from '../src/index.js'
+import { schemas } from './support/schemas.js'
+
+/**
+ * 缺参派生：内核要能说清「缺哪几个字段」，而不是把 Ajv 的英文串丢给人解析。
+ *
+ * 夹具照 `device.add` 的真实声明造（`required: ['sn','type','description']`）。
+ * `device.add` 是写类工具，所以绑定必须带后置核验，否则装载期就报「写类工具必须声明后置核验」。
+ */
+const addTool = {
+  name: 'device.add',
+  version: '1.0.0',
+  title: '新增设备',
+  description: '新增一台设备。',
+  domain: 'device',
+  kind: 'business.command',
+  granularity: 'C2',
+  riskLevel: 'R2',
+  executionPlane: 'backend',
+  reversibility: 'reversible',
+  permissions: ['device:write'],
+  inputSchema: {
+    type: 'object',
+    additionalProperties: false,
+    required: ['sn', 'type', 'description'],
+    properties: { sn: { type: 'string' }, type: { type: 'string' }, description: { type: 'string' } },
+  },
+  outputSchema: { type: 'object' },
+  timeoutMs: 10000,
+  retry: { maxAttempts: 0 },
+  audit: { logInput: true, logOutput: true },
+  idempotency: { required: true },
+  confirmation: { required: true },
+}
+
+const getTool = {
+  ...addTool,
+  name: 'device.get',
+  title: '查询设备',
+  kind: 'business.query',
+  granularity: 'C1',
+  riskLevel: 'R0',
+  permissions: ['device:read'],
+  inputSchema: { type: 'object' },
+  audit: { logInput: false },
+}
+
+const files = (): CapsetFiles => ({
+  manifest: { name: 'water-device', version: '1.0.0', requiresKernel: '^1.0.0', capabilities: { supported: ['device.add', 'device.get'] } },
+  tools: { 'device.add.json': addTool, 'device.get.json': getTool },
+  bindings: {
+    'device.add.json': {
+      tool: 'device.add',
+      request: { type: 'http', method: 'POST', path: '/api/device/add', successWhen: { path: '$.code', equals: 0 } },
+      verify: { tool: 'device.get', args: { sn: '$.sn' }, expect: { path: '$.data.sn', equals: '001' } },
+    },
+    'device.get.json': { tool: 'device.get', request: { type: 'http', method: 'GET', path: '/api/device/get' } },
+  },
+})
+
+const capset = compileCapset(files(), schemas)
+const validate = capset.registry.get('device.add')?.validateInput
+
+/** 只回答「成功」，用来证明缺参在出站之前就被挡住（若有请求，`calls` 会非空）。 */
+const calls: unknown[] = []
+const transport: Transport = {
+  async request(request) {
+    calls.push(request)
+    return { status: 200, data: { code: 0, data: {} } }
+  },
+}
+
+const context = (): RuntimeContext => ({
+  registry: capset.registry,
+  transport,
+  audit: new MemoryAuditSink(),
+  actor: { id: 'u1', name: '张三', permissions: ['device:write', 'device:read'] },
+  task: { id: 'task-1', status: 'Running', granularity: 'C3' },
+  now: () => 1000,
+})
+
+const asEvent = (value: unknown) => value as unknown as Parameters<EventTranslator['translate']>[0]
+
+const toolEndOf = async (name: string, args: Record<string, unknown>, isError = true): Promise<Record<string, unknown>> => {
+  const tool = capset.registry.get(name)
+  if (tool === undefined) throw new Error(`${name} 没被装进来`)
+  const result = await toAgentTool(tool, context()).execute('call-1', args)
+  const translator = new EventTranslator({ runId: 'run-1', registry: capset.registry, now: () => new Date('2026-12-16T10:00:00+08:00') })
+  const [event] = translator.translate(asEvent({ type: 'tool_execution_end', toolCallId: 'call-1', toolName: name, isError, result, durationMs: 3 }))
+  return event?.payload as Record<string, unknown>
+}
+
+describe('missing arguments derivation', () => {
+  it('lists every missing required field, not just the first', () => {
+    const check = validate?.({ sn: '001' })
+
+    expect(check?.ok).toBe(false)
+    const missing = (check as { missing?: readonly string[] }).missing
+    // 顺序不计（Ajv 报告的次序不是契约），集合必须齐。
+    expect([...(missing ?? [])].sort()).toStrictEqual(['description', 'type'])
+  })
+
+  it('does not invent missing fields for a type error, even though its message names the field', () => {
+    const check = validate?.({ sn: 1, type: 'pump', description: 'd' })
+
+    expect(check?.ok).toBe(false)
+    // 键根本不存在：不是空数组。空数组会被读成「查过、没缺」。
+    expect(Object.hasOwn(check as object, 'missing')).toBe(false)
+    // 这条断言解释了为什么不能解析文本：错误正文里确实出现了字段名 `sn`，
+    // 从散文里正则抠字段名，就会把「传错类型」误判成「没填 sn」。
+    expect(((check as { errors: readonly string[] }).errors ?? []).join(' ')).toContain('sn')
+  })
+
+  it('passes missing through details and onto tool.end, and keeps it off success and type errors', async () => {
+    const missing = await toolEndOf('device.add', { sn: '001' })
+    expect(missing.code).toBe('INVALID_ARGUMENT')
+    expect(missing.ok).toBe(false)
+    expect(missing.missing).toStrictEqual(['type', 'description'])
+    // 缺参在出站之前就被挡住：一个请求都没发。
+    expect(calls).toHaveLength(0)
+
+    const typeError = await toolEndOf('device.add', { sn: 1, type: 'pump', description: 'd' })
+    expect(typeError.code).toBe('INVALID_ARGUMENT')
+    expect(Object.hasOwn(typeError, 'missing')).toBe(false)
+
+    // 成功事件也不带这个键。用只读工具走通成功路径：写类工具没有确认令牌就停在本轮挂起，
+    // 那是 s6a 的接缝，与本卡无关。
+    const ok = await toolEndOf('device.get', {}, false)
+    expect(ok.ok).toBe(true)
+    expect(Object.hasOwn(ok, 'missing')).toBe(false)
+  })
+})

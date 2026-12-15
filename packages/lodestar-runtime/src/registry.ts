@@ -7,8 +7,14 @@ export interface ToolProvenance {
   readonly dir: string
 }
 
-/** 入参校验结果；`errors` 用于回填到错误详情。 */
-export type InputCheck = { readonly ok: true } | { readonly ok: false; readonly errors: readonly string[] }
+/**
+ * 入参校验结果；`errors` 用于回填到错误详情。
+ *
+ * `missing` 只在「必填字段没给」时出现，且只从 Ajv 的结构化信息（`keyword === 'required'` 的
+ * `params.missingProperty`）取——类型错的消息里也带字段名，从散文里抠会把「传错类型」说成「没填」。
+ * 没有缺参时**不设这个键**（不是空数组）：读端据此区分「没缺」与「缺了但没记住」。
+ */
+export type InputCheck = { readonly ok: true } | { readonly ok: false; readonly errors: readonly string[]; readonly missing?: readonly string[] }
 
 /** 启动期按工具 inputSchema 编译出的校验器。 */
 export type InputValidator = (value: unknown) => InputCheck

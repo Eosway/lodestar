@@ -141,7 +141,13 @@ export async function runTool(ctx: RuntimeContext, call: ToolCall): Promise<Tool
 
   const inputCheck = tool.validateInput?.(call.args)
   if (inputCheck !== undefined && !inputCheck.ok) {
-    return fail(tool, 'INVALID_ARGUMENT', 'INPUT_SCHEMA_VIOLATION', { errors: inputCheck.errors })
+    // 缺参清单单独透传：面板要按它出填表卡，模型要按它补参。没有缺参时连键都不给
+    // ——`missing: []` 会被读成「查过了，没缺」，与「这次失败不是缺参」是两件事。
+    const missing = inputCheck.missing
+    return fail(tool, 'INVALID_ARGUMENT', 'INPUT_SCHEMA_VIOLATION', {
+      errors: inputCheck.errors,
+      ...(missing === undefined ? {} : { missing }),
+    })
   }
 
   // 写类禁止并行（决策 52）：同一 run 内已有未结算的写调用时，这一笔直接拒，不排进闸门去等。

@@ -27,6 +27,21 @@ function describeFailure(code: string, reason: string, details?: Record<string, 
 }
 
 /**
+ * 从 `runTool` 的失败 details 里取缺参清单。
+ *
+ * 只认 `details.missing` 这一个键，且只做形状过滤：非数组、空数组、非字符串项一律当「没有」。
+ * 刻意**不**做成「从任意 details 提任意字段」的通用工具——通用化之后，读方就会开始按
+ * 字段名字符串去 `details` 里摸东西，那正是本仓已经踩过的坑（改名后静默退回旧口径）。
+ */
+function missingOf(details: Record<string, unknown> | undefined): readonly string[] | undefined {
+  const missing = details?.missing
+  if (!Array.isArray(missing) || missing.length === 0) return undefined
+
+  const names = missing.filter((item): item is string => typeof item === 'string' && item.length > 0)
+  return names.length === 0 ? undefined : names
+}
+
+/**
  * 每个 ctx 的工具调用序号。
  *
  * 幂等键由循环侧合成：模型既不该也不能提供它。同一个 ctx 里第 n 次调用得到 `run:<taskId>:<n>`，
@@ -91,7 +106,13 @@ export function toAgentTool(tool: RegisteredTool, ctx: RuntimeContext): AgentToo
         // 的承诺相反。pi 的 `AgentToolResult.isError` 就是为这条路径准备的。
         // `elapsedMs` 与成功臂同一个口径（闸门之后的「出站 + 核验」），只是失败时它通常很小或为 0：
         // 少了它，翻译层就会退回 pi 的 `durationMs`（含确认停留），同一个字段在成败两条路径上变成两个意思。
-        const failureDetails: AgentToolFailureDetails = { elapsedMs: result.elapsedMs, waitMs: result.waitMs }
+        const missing = missingOf(result.details)
+        const failureDetails: AgentToolFailureDetails = {
+          elapsedMs: result.elapsedMs,
+          waitMs: result.waitMs,
+          // 缺参清单原样透传（不做文本推导）：翻译层与面板都只认这个键，键缺失即「不是缺参」。
+          ...(missing === undefined ? {} : { missing }),
+        }
         // 模型看到的正文只算一次：落库与返回值共用同一个字符串，才谈得上「同源」。
         // 失败结果没走 clamp，截断标记恒为 false；投影只有 action（没有结果可抽实体）。
         const text = describeFailure(result.code, result.reason, result.details)

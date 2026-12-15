@@ -139,13 +139,26 @@ export function compileInput(ajv: Ajv2020, tool: ToolManifest): InputValidator {
   return (value) => {
     if (validate(value)) return { ok: true }
 
+    const found = validate.errors ?? []
+    // 「缺必填字段」只从 Ajv 的结构化信息里取：`keyword === 'required'` 的 `params.missingProperty`。
+    // **不许**从 `message` 里正则抠字段名——类型错的消息里也有字段名，抠出来的「缺参」会把
+    // 「传错类型」误判成「没填」，那在用户眼里就是「明明填了却说我没填」。
+    const missing: string[] = []
+    for (const error of found) {
+      if (error.keyword !== 'required') continue
+      const property = (error.params as { missingProperty?: unknown } | undefined)?.missingProperty
+      if (typeof property === 'string' && !missing.includes(property)) missing.push(property)
+    }
+
     return {
       ok: false,
-      errors: (validate.errors ?? []).map((error) => {
+      errors: found.map((error) => {
         const where = error.instancePath.length > 0 ? error.instancePath : '/'
         const extra = (error.params as { additionalProperty?: string } | undefined)?.additionalProperty
         return extra === undefined ? `${where} ${error.message ?? 'invalid'}` : `${where} 不允许未知字段 ${extra}`
       }),
+      // 没有缺参就**不设键**：空数组会让读端看见一个「有值但没内容」的字段（与 `reason` 同一取舍）。
+      ...(missing.length === 0 ? {} : { missing }),
     }
   }
 }

@@ -76,6 +76,31 @@ describe('item appended payload', () => {
   })
 })
 
+describe('tool.end missing arguments', () => {
+  it('carries the field names the call left out, and only on that kind of failure', () => {
+    const missing: spec.ToolEndPayload = { toolName: 'device.add', ok: false, missing: ['type', 'description'] }
+    const typeError: spec.ToolEndPayload = { toolName: 'device.add', ok: false, code: 'INVALID_ARGUMENT' }
+
+    expect(missing.missing).toStrictEqual(['type', 'description'])
+    // 类型错那条根本没有这个键：缺键与空数组是两件事。
+    expect(Object.hasOwn(typeError, 'missing')).toBe(false)
+  })
+
+  it('a field name is a string, not a boolean or a count', () => {
+    // @ts-expect-error `missing` 是字段名的清单，不是「缺了几个」也不是「有没有缺」
+    const wrong: spec.ToolEndPayload = { toolName: 'device.add', ok: false, missing: true }
+    expect(wrong.ok).toBe(false)
+  })
+
+  it('run.end says "this round needs input" with a boolean, not a status word', () => {
+    const needsInput: spec.RunEndPayload = { status: 'failed', needsInput: true }
+    expect(needsInput.needsInput).toBe(true)
+    // @ts-expect-error 终态没有 `needs_input` 这种码值：语义由布尔位表达，状态词表保持四个
+    const wrong: spec.RunEndPayload = { status: 'needs_input' }
+    expect(wrong.status).toBe('needs_input')
+  })
+})
+
 describe('state to tool-kind matrix', () => {
   it('covers 18 × 6 cells, split into allow 39 / deny 66 / conditional 3', () => {
     const rows = Object.keys(spec.STATE_TOOL_MATRIX)

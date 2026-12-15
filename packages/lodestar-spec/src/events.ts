@@ -99,6 +99,13 @@ export interface ToolEndPayload {
   code?: ErrorCode
   /** 仅失败时出现：短原因，与审计记录里的 `reason` 同源。 */
   reason?: string
+  /**
+   * 仅「缺必填字段」时出现：缺了哪几个（去重、保 Ajv 报告的顺序）。
+   *
+   * **类型错没有这个键**：把「传错类型」当成「没填」，用户看到的就是「明明填了却说我没填」。
+   * 键缺失与空数组意义不同——空数组意味着「查过、没缺」，缺键意味着「这次失败不是缺参」。
+   */
+  missing?: readonly string[]
 }
 
 export interface TaskUpdatePayload {
@@ -203,6 +210,13 @@ export interface RunEndPayload {
    */
   status: RunEndStatus
   answer?: string
+  /**
+   * 这一轮唯一的失败是缺参，等用户把字段补齐就能继续。
+   *
+   * 语义比 `status` 窄：状态仍是 `failed`（这一轮确实没跑成），但服务端不再把终态特例
+   * 当成一种新状态，而是用一个布尔位说「补上参数再来」。缺键即不是这个情形。
+   */
+  needsInput?: boolean
 }
 
 /**
