@@ -172,7 +172,14 @@ export async function compose(input: ComposeInput): Promise<Composed> {
   // 正文**不进**事件流、也不从审计事件取（审计写在 clamp 之前，看不到模型实际收到的那份）。
   // 条目流那一侧：`function_call` 与 `function_call_output` 由同一个串行队列写，
   // 一次调用两条记录因此不会换序。
-  const items = createItemsRecorder({ store, logger, onAppended: (item) => hub.itemAppended(item) })
+  // 确认卡的摘要与类别由这里从注册表取给 recorder：recorder 不认识 registry（它只管落库），
+  // 而「这个工具的确认策略是什么」只有装配方答得出来。
+  const items = createItemsRecorder({
+    store,
+    logger,
+    onAppended: (item) => hub.itemAppended(item),
+    confirmationOf: (tool) => registry.get(tool)?.manifest.confirmation,
+  })
   const toolResultRecorder = (runId: string): ToolResultRecorder => {
     // 两条出口共用一次回调：`tool_invocations` 的正文列与 `items` 的 output 条目要写同一份
     // 模型可见文本，各自再取一次就会分叉。
@@ -240,6 +247,9 @@ export async function compose(input: ComposeInput): Promise<Composed> {
           const seconds = registry.get(toolName)?.manifest.confirmation?.ttlSeconds
           return seconds === undefined ? undefined : seconds * 1000
         },
+        // 同一个查询函数给第二个消费点：挂起那条路（`tool-adapter.ts:64-74` 先 return）走不到
+        // `recordToolCall`，待批条目的摘要只能在这里补。渲染仍只有 `renderSummary` 一处。
+        confirmationOf: (tool) => registry.get(tool)?.manifest.confirmation,
       }),
     // 续做要读那条被触发的条目、写它的 output、再铸一枚新令牌：密钥与库都在这里，
     // runner 因此一次 env 都不用读（与 `confirmationSecret` 同一条分工）。

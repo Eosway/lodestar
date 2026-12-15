@@ -1,6 +1,8 @@
 import type { ApprovalDraft, ApprovalRequester } from '@eosway/lodestar-runtime'
+import type { ConfirmationCard } from '@eosway/lodestar-spec'
 
 import type { ItemsRecorderLogger, RunStore } from '../store/index.js'
+import { renderSummary } from './summary-template.js'
 
 /**
  * 挂起的落地一半：把「有人要批」写成一条待审批的 `function_call`，再让本轮停下来。
@@ -41,6 +43,16 @@ export interface ApprovalRequesterOptions {
   readonly manifestTtlMs?: (toolName: string) => number | undefined
   /** 注入时钟：到期是绝对时刻，测试要能不睡真实时间就检查它。 */
   readonly now?: () => number
+  /**
+   * 问「这个工具的确认策略是什么」——只为摘要与卡类别。
+   *
+   * 为什么挂起这条路要单独问一次：runtime 在 `tool-adapter.ts:64-74` 遇到 `approvalRequester`
+   * **先 return**，`recordToolCall`（`:79`）根本走不到，所以待批条目的 `function_call` 只能由
+   * 这里写。摘要如果不在这条路上也算一遍，面板看到的就永远是 `id=…, sn=…` 原文。
+   *
+   * 渲染仍然只有一处（`renderSummary`）：这里只负责把结果放进载荷。
+   */
+  readonly confirmationOf?: (tool: string) => { readonly summaryTemplate?: string; readonly card?: ConfirmationCard } | undefined
 }
 
 export function createApprovalRequester(options: ApprovalRequesterOptions): ApprovalRequester {
@@ -64,11 +76,27 @@ export function createApprovalRequester(options: ApprovalRequesterOptions): Appr
       const manifestTtlMs = options.manifestTtlMs?.(draft.tool)
       const ttlMs = manifestTtlMs ?? approvalTtlMs
 
+      const policy = options.confirmationOf?.(draft.tool)
+      const summary = policy?.summaryTemplate === undefined ? undefined : renderSummary(policy.summaryTemplate, draft.argumentsJson)
+      if (policy?.summaryTemplate !== undefined && summary === undefined) {
+        // 与 recorder 侧同一口径：只报「谁、为什么」，**不带参数原文**（可能含设备号、人名、凭据）。
+        logger?.warn(
+          { tool: draft.tool, reason: 'template-unresolved', failure: 'summaryRender' },
+          '待批条目的摘要渲染不出来：模板占位符没有全部命中，条目里不写摘要'
+        )
+      }
+
       await store.requestApproval({
         conversationId,
         runId,
         callId: draft.toolCallId,
-        payload: { name: draft.tool, arguments: draft.argumentsJson },
+        payload: {
+          name: draft.tool,
+          arguments: draft.argumentsJson,
+          // 两个键都只在有值时出现：`summary: undefined` 会让 `Object.hasOwn` 为真。
+          ...(summary === undefined ? {} : { summary }),
+          ...(policy?.card === undefined ? {} : { card: policy.card }),
+        },
         expiresAt: now() + ttlMs,
       })
 

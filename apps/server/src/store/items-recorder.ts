@@ -1,7 +1,8 @@
 import type { ToolCallRecorder, ToolResultRecorder } from '@eosway/lodestar-runtime'
-import type { ErrorCode, Item, ToolChartPayload } from '@eosway/lodestar-spec'
+import type { ConfirmationCard, ErrorCode, Item, ToolChartPayload } from '@eosway/lodestar-spec'
 
 import type { RunStore } from './types.js'
+import { renderSummary } from '../run/summary-template.js'
 
 /** 只用到 `warn`：与 `RunHubLogger`/`DbLockLogger` 同形，不引 Fastify 的类型。 */
 export interface ItemsRecorderLogger {
@@ -18,6 +19,13 @@ export interface ItemsRecorderOptions {
    * 装配方把它接到 `hub.itemAppended` 上，事件流与条目流因此永远是同一个写入者触发的。
    */
   readonly onAppended?: (item: Item) => void
+  /**
+   * 问「这个工具的确认策略是什么」——只为摘要与卡类别。
+   *
+   * 为什么是查询函数而不是注册表：本模块的职责只有落库，认识 `ToolRegistry` 就会把
+   * 「谁有权限被展示」这类判断拖进来。装配方从 registry 里取值，这里只负责问一次。
+   */
+  readonly confirmationOf?: (tool: string) => { readonly summaryTemplate?: string; readonly card?: ConfirmationCard } | undefined
 }
 
 /**
@@ -100,6 +108,17 @@ export function createItemsRecorder(options: ItemsRecorderOptions): ItemsRecorde
           const ids = callIds.get(runId) ?? []
           ids.push(toolCallId)
           callIds.set(runId, ids)
+          // 摘要与卡类别取自工具清单：模板是资产方写的，参数是模型写的，拼这一步只在内核做一次。
+          // 两条都是在**入队之前**同步算好：写库是异步的，而 `argumentsJson` 之后就拿不到了。
+          const policy = options.confirmationOf?.(toolName)
+          const summary = policy?.summaryTemplate === undefined ? undefined : renderSummary(policy.summaryTemplate, argumentsJson)
+          if (policy?.summaryTemplate !== undefined && summary === undefined) {
+            // 只报「谁、为什么」，**不带参数原文**：参数可能含设备号、人名甚至凭据。
+            logger?.warn(
+              { tool: toolName, reason: 'template-unresolved', failure: 'summaryRender' },
+              '确认卡摘要渲染不出来：模板占位符没有全部命中，条目里不写摘要'
+            )
+          }
           enqueue(runId, async () => {
             const conversationId = await conversationOf(runId)
             if (conversationId === undefined) return
@@ -110,7 +129,14 @@ export function createItemsRecorder(options: ItemsRecorderOptions): ItemsRecorde
               callId: toolCallId,
               // `arguments` 是 JSON 字符串**原样**（`06` §2.2）：runtime 只序列化了一次，
               // 这里不再 parse、不再 stringify，否则「与交给工具的对象同源」就不成立了。
-              payload: { name: toolName, arguments: argumentsJson },
+              payload: {
+                name: toolName,
+                arguments: argumentsJson,
+                // 两个键都只在有值时出现：`summary: undefined` 会让 `Object.hasOwn` 为真，
+                // 面板就会去读一个空值并显示成空摘要——那比没有这个键更难判断。
+                ...(summary === undefined ? {} : { summary }),
+                ...(policy?.card === undefined ? {} : { card: policy.card }),
+              },
             })
             options.onAppended?.(item)
           })
