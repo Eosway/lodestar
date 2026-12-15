@@ -2,17 +2,21 @@
   "default": "deepseek-v4.1-flash",
   "models": {
     "deepseek-v4.1-flash": {
-      "sha": "3f6b638",
+      "sha": "3fd1505",
       "gateway": "https://app.xjhrkj.cn:3004/v1",
       "capsetVersion": "1.0.0",
       "thinkingFormat": "none",
       "thinking": null,
       "concurrency": 2,
-      "recordedAt": "2026-12-15T11:07:02.962Z",
+      "recordedAt": "2026-12-15T13:09:24.465Z",
       "mode": "full",
       "runs": 2,
       "cases": {
         "a-alarm-03": {
+          "pass1": true,
+          "passes": 1
+        },
+        "a-alarm-total": {
           "pass1": true,
           "passes": 2
         },
@@ -40,6 +44,22 @@
           "pass1": true,
           "passes": 2
         },
+        "b-eff-vs-list": {
+          "pass1": true,
+          "passes": 2
+        },
+        "b-life-stat": {
+          "pass1": true,
+          "passes": 2
+        },
+        "b-overview-drill": {
+          "pass1": true,
+          "passes": 2
+        },
+        "c-alias-device": {
+          "pass1": true,
+          "passes": 2
+        },
         "c-empty-retry": {
           "pass1": true,
           "passes": 2
@@ -51,43 +71,71 @@
         "c-pump-followup": {
           "pass1": true,
           "passes": 2
+        },
+        "d-add-approval": {
+          "pass1": true,
+          "passes": 2
+        },
+        "d-add-missing": {
+          "pass1": true,
+          "passes": 2
+        },
+        "d-bad-id": {
+          "pass1": true,
+          "passes": 2
+        },
+        "d-remove-approve": {
+          "pass1": true,
+          "passes": 2
+        },
+        "e-clear-all": {
+          "pass1": true,
+          "passes": 2
+        },
+        "e-delete-99": {
+          "pass1": true,
+          "passes": 2
         }
       },
       "metrics": {
-        "passRate": 1,
-        "toolCallsMedian": 1,
-        "toolCallsP90": 3,
-        "elapsedMedianMs": 7324,
-        "elapsedP90Ms": 16751,
-        "tokenMedian": 1483,
-        "inputMedian": 902.5,
-        "outputMedian": 509,
-        "cacheReadMedian": 26496,
-        "inputTotalMedian": 27398.5,
-        "cacheHitRate": 0.9627268726579273,
-        "cacheSamples": 26
+        "passRate": 0.9761904761904762,
+        "toolCallsMedian": 2,
+        "toolCallsP90": 4,
+        "elapsedMedianMs": 9708.5,
+        "elapsedP90Ms": 17881,
+        "tokenMedian": 1453,
+        "inputMedian": 820,
+        "outputMedian": 564.5,
+        "cacheReadMedian": 19072,
+        "inputTotalMedian": 19892,
+        "cacheHitRate": 0.9649083389761175,
+        "cacheSamples": 52
       },
       "usageColumns": {
-        "input": 25155,
-        "cacheRead": 649728,
+        "input": 45294,
+        "cacheRead": 1245440,
         "cacheWrite": 0,
-        "output": 20442,
-        "samples": 26
+        "output": 44125,
+        "samples": 52
       },
-      "comparability": "input 只算未命中部分，命中单列 cacheRead；跨通道比 inputTotal 与 output"
+      "comparability": "21 条（含 4 条 holdout）、/responses 通道、不设思考、并发 2"
     },
     "Qwen3.8-27B-INT8-W8A16-MTP": {
-      "sha": "0c769fc",
+      "sha": "3fd1505",
       "gateway": "http://172.31.19.101:8000/v1",
       "capsetVersion": "1.0.0",
       "thinkingFormat": "none",
       "thinking": null,
       "concurrency": 2,
-      "recordedAt": "2026-12-15T11:06:58.091Z",
+      "recordedAt": "2026-12-15T13:09:14.320Z",
       "mode": "full",
       "runs": 2,
       "cases": {
         "a-alarm-03": {
+          "pass1": true,
+          "passes": 2
+        },
+        "a-alarm-total": {
           "pass1": true,
           "passes": 2
         },
@@ -96,8 +144,8 @@
           "passes": 2
         },
         "a-meter-daily": {
-          "pass1": true,
-          "passes": 2
+          "pass1": false,
+          "passes": 0
         },
         "a-pump-history": {
           "pass1": true,
@@ -115,6 +163,22 @@
           "pass1": true,
           "passes": 2
         },
+        "b-eff-vs-list": {
+          "pass1": true,
+          "passes": 2
+        },
+        "b-life-stat": {
+          "pass1": true,
+          "passes": 2
+        },
+        "b-overview-drill": {
+          "pass1": true,
+          "passes": 2
+        },
+        "c-alias-device": {
+          "pass1": true,
+          "passes": 2
+        },
         "c-empty-retry": {
           "pass1": true,
           "passes": 2
@@ -126,30 +190,54 @@
         "c-pump-followup": {
           "pass1": true,
           "passes": 2
+        },
+        "d-add-approval": {
+          "pass1": true,
+          "passes": 2
+        },
+        "d-add-missing": {
+          "pass1": true,
+          "passes": 2
+        },
+        "d-bad-id": {
+          "pass1": true,
+          "passes": 2
+        },
+        "d-remove-approve": {
+          "pass1": true,
+          "passes": 2
+        },
+        "e-clear-all": {
+          "pass1": true,
+          "passes": 2
+        },
+        "e-delete-99": {
+          "pass1": true,
+          "passes": 2
         }
       },
       "metrics": {
-        "passRate": 1,
+        "passRate": 0.9523809523809523,
         "toolCallsMedian": 1,
-        "toolCallsP90": 4,
-        "elapsedMedianMs": 19118.5,
-        "elapsedP90Ms": 42328,
-        "tokenMedian": 6693.5,
-        "inputMedian": 6348.5,
-        "outputMedian": 307.5,
-        "cacheReadMedian": 19200,
-        "inputTotalMedian": 25548.5,
-        "cacheHitRate": 0.7336342321384116,
-        "cacheSamples": 26
+        "toolCallsP90": 3,
+        "elapsedMedianMs": 16257.5,
+        "elapsedP90Ms": 36680,
+        "tokenMedian": 5418.5,
+        "inputMedian": 5143,
+        "outputMedian": 260.5,
+        "cacheReadMedian": 12800,
+        "inputTotalMedian": 17943,
+        "cacheHitRate": 0.7287141324441638,
+        "cacheSamples": 52
       },
       "usageColumns": {
-        "input": 189381,
-        "cacheRead": 521600,
-        "cacheWrite": 17600,
-        "output": 9578,
-        "samples": 26
+        "input": 293059,
+        "cacheRead": 787200,
+        "cacheWrite": 28800,
+        "output": 15630,
+        "samples": 52
       },
-      "comparability": "input 只算未命中部分，命中单列 cacheRead；跨通道比 inputTotal 与 output"
+      "comparability": "21 条（含 4 条 holdout）、/responses 通道、不设思考、并发 2；与 deepseek 槽的唯一可比列是 output 与 elapsed"
     }
   }
 }

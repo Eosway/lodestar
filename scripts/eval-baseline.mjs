@@ -75,17 +75,36 @@ function tokenSums(report) {
   return { tokens, inputs, outputs, cacheReads, cacheRead, input, cacheWrite, output, samples }
 }
 
-/** 两次报告 → 一个模型槽位。 */
-export function buildSlot(reports, { recordedAt = new Date().toISOString(), comparability = null } = {}) {
+/**
+ * 两次报告的身份指纹对不上时，列出对不上的字段（空数组 = 对得上）。
+ *
+ * 为什么要单列成函数：`buildSlot` 里那几处 `throw` 是「口径校验」，它们报错的形式是异常；
+ * 但写盘前需要一次「能不能写」的判断——要能给出可读的字段名，还要能被 `--force` 放过（债 B-62）。
+ */
+export function compareReportIdentity(reports) {
+  const [first, ...rest] = reports
+  const problems = []
+  for (const field of ['headSha', 'model', 'concurrency', 'thinkingFormat']) {
+    for (const report of rest) {
+      const expected = first[field] ?? null
+      const actual = report[field] ?? null
+      if (actual !== expected) problems.push({ field, expected, actual })
+    }
+  }
+  return problems
+}
+
+/** 两次报告 → 一个模型槽位。`allowMismatch` 只给 `--force` 用：放过身份指纹不一致，指标口径校验仍然要做。 */
+export function buildSlot(reports, { recordedAt = new Date().toISOString(), comparability = null, allowMismatch = false } = {}) {
   const [first] = reports
   for (const report of reports) {
     if ((report.mode ?? '') !== 'full') throw new Error(`基线只接受 mode:"full" 的报告，实际 ${report.mode}`)
-    if ((report.headSha ?? first.headSha) !== first.headSha) throw new Error('两次报告的 headSha 不一致，不是同一版代码')
+    if (!allowMismatch && (report.headSha ?? first.headSha) !== first.headSha) throw new Error('两次报告的 headSha 不一致，不是同一版代码')
     // 思考通道/并发数不同就不是同一条水位线：混着取指标，之后谁也说不清比较的是什么。
-    if ((report.thinkingFormat ?? null) !== (first.thinkingFormat ?? null)) {
+    if (!allowMismatch && (report.thinkingFormat ?? null) !== (first.thinkingFormat ?? null)) {
       throw new Error(`两次报告的 thinkingFormat 不一致（${first.thinkingFormat} vs ${report.thinkingFormat}），基线槽只能记一种通道`)
     }
-    if ((report.concurrency ?? null) !== (first.concurrency ?? null)) {
+    if (!allowMismatch && (report.concurrency ?? null) !== (first.concurrency ?? null)) {
       throw new Error(`两次报告的 concurrency 不一致（${first.concurrency} vs ${report.concurrency}），取分位前必须先对齐并发`)
     }
     if ((report.thinking ?? null) !== (first.thinking ?? null)) {
@@ -229,6 +248,8 @@ function readFlag(argv, name) {
  *   只算不写，打印与基准槽的差异（`--print` 打印完整槽位 JSON）。
  * - `node scripts/eval-baseline.mjs --a <run1> --b <run2> --update-baseline [--out evals/baseline.json]`
  *   写进 `models[MODEL_ID]` 并把 default 设成本次模型。
+ *   写盘前比对两份报告的 headSha / model / concurrency / thinkingFormat，不一致直接拒绝（exit 2）；
+ *   `--force` 显式放过（债 B-62）。
  *
  * 模型 id 取报告里的 `model` 字段（`--model` 可覆盖），与 env 脱钩：报告才是「这次到底用了哪个模型」的证据。
  */
@@ -241,10 +262,11 @@ export function main(argv = process.argv.slice(2)) {
   const comparability = readFlag(argv, '--comparability')
   const update = argv.includes('--update-baseline')
   const print = argv.includes('--print')
+  const force = argv.includes('--force')
 
   if (a === undefined || b === undefined) {
     console.error(
-      '用法：node scripts/eval-baseline.mjs --a <run1.json> --b <run2.json> [--update-baseline] [--out evals/baseline.json] [--baseline <modelId>] [--model <modelId>] [--comparability <一句话>] [--print]'
+      '用法：node scripts/eval-baseline.mjs --a <run1.json> --b <run2.json> [--update-baseline] [--out evals/baseline.json] [--baseline <modelId>] [--model <modelId>] [--comparability <一句话>] [--print] [--force]'
     )
     return 2
   }
@@ -256,7 +278,22 @@ export function main(argv = process.argv.slice(2)) {
     return 2
   }
 
-  const slot = buildSlot(reports, { comparability })
+  // 写盘前先看两份报告是不是同一版代码/同一模型/同一口径（债 B-62）：
+  // 混着写进去，之后再拿这份基线做回归判断，等于拿两根尺子做的测量结果互相比。
+  const problems = compareReportIdentity(reports)
+  if (problems.length > 0 && !force) {
+    console.error('拒绝写基线：两份报告的身份不一致')
+    for (const problem of problems) {
+      console.error(`  ${problem.field}: ${JSON.stringify(problem.expected)} vs ${JSON.stringify(problem.actual)}`)
+    }
+    console.error('确实要混着写（例如手工拼接的报告），加 --force 显式放过。')
+    return 2
+  }
+  if (problems.length > 0) {
+    console.warn(`--force：放过 ${problems.length} 处身份不一致（${problems.map((item) => item.field).join(', ')}）`)
+  }
+
+  const slot = buildSlot(reports, { comparability, allowMismatch: force })
   const outPath = resolve(out)
   const baseline = readBaseline(outPath)
   const targetId = compareWith ?? baseline.default

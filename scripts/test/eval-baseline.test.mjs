@@ -11,10 +11,10 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 
-import { buildSlot, compareSlots, emptyBaseline, median, mergeSlot, percentile, readBaseline } from '../eval-baseline.mjs'
+import { buildSlot, compareReportIdentity, compareSlots, emptyBaseline, median, mergeSlot, percentile, readBaseline } from '../eval-baseline.mjs'
 
 /** 仓根：CLI 用例要按仓库位置执行脚本，不能依赖跑测试时的 cwd。 */
 const REPO_ROOT = fileURLToPath(new URL('../..', import.meta.url))
@@ -204,6 +204,59 @@ test('CLI --update-baseline：写 models[MODEL_ID] 并把 default 设成本次�
     assert.equal(written.models['model-a'].metrics.passRate, 1)
     assert.equal(written.models['model-b'].runs, 2)
     assert.equal(written.models['model-b'].metrics.passRate, 0.5)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('compareReportIdentity：四类身份字段逐一比对，全一致时返回空数组', () => {
+  assert.deepEqual(compareReportIdentity([report(), report()]), [])
+  const problems = compareReportIdentity([report(), report({ headSha: 'def5678', model: 'model-b', concurrency: 4, thinkingFormat: null })])
+  assert.deepEqual(problems.map((item) => item.field).sort(), ['concurrency', 'headSha', 'model', 'thinkingFormat'])
+  assert.deepEqual(
+    problems.find((item) => item.field === 'headSha'),
+    { field: 'headSha', expected: 'abc1234', actual: 'def5678' }
+  )
+})
+
+test('B-62：CLI 在 sha 不一致时拒绝写盘（exit 2），加 --force 才写', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'baseline-guard-'))
+  try {
+    const out = join(dir, 'baseline.json')
+    writeFileSync(out, JSON.stringify(emptyBaseline()), 'utf8')
+    const a = join(dir, 'a.json')
+    const b = join(dir, 'b.json')
+    writeFileSync(a, JSON.stringify(report()), 'utf8')
+    writeFileSync(b, JSON.stringify(report({ headSha: 'def5678' })), 'utf8')
+
+    // 拒绝路径：exit 2、stderr 点名字段、文件不能被改
+    const before = readFileSync(out, 'utf8')
+    let rejected
+    try {
+      execFileSync(process.execPath, ['scripts/eval-baseline.mjs', '--a', a, '--b', b, '--out', out, '--update-baseline'], {
+        cwd: REPO_ROOT,
+        encoding: 'utf8',
+        stdio: 'pipe',
+      })
+      assert.fail('应当拒绝写盘')
+    } catch (error) {
+      rejected = error
+    }
+    assert.equal(rejected.status, 2)
+    assert.match(String(rejected.stderr), /拒绝写基线/)
+    assert.match(String(rejected.stderr), /headSha: "abc1234" vs "def5678"/)
+    assert.match(String(rejected.stderr), /--force/)
+    assert.equal(readFileSync(out, 'utf8'), before, '拒绝时不许动文件')
+
+    // 放过路径：--force 能写进去（提示走 stderr，所以要同时收两条流）
+    const forced = spawnSync(process.execPath, ['scripts/eval-baseline.mjs', '--a', a, '--b', b, '--out', out, '--update-baseline', '--force'], {
+      cwd: REPO_ROOT,
+      encoding: 'utf8',
+    })
+    assert.equal(forced.status, 0)
+    assert.match(String(forced.stderr), /--force：放过 1 处身份不一致/)
+    assert.match(String(forced.stdout), /已写入/)
+    assert.equal(JSON.parse(readFileSync(out, 'utf8')).default, 'model-a')
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
