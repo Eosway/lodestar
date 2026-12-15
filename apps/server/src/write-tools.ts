@@ -1,7 +1,8 @@
 import { ToolRegistry, type CompiledCapset, type RegisteredTool } from '@eosway/lodestar-runtime'
-import { isWriteKind, type ToolKind, type UiHint } from '@eosway/lodestar-spec'
+import { isWriteKind, projectInputSchema, type ToolKind, type UiHint } from '@eosway/lodestar-spec'
 
 import type { WriteToolsMode } from './env/index.js'
+import type { RunHubLogger } from './logging.js'
 import type { CapabilityTool, CapabilitiesView } from './capabilities.js'
 
 /** 被开关扣下的工具。`reason` 与资产声明缺失（`capabilities.diagnostics`）刻意分开，两者不能混。 */
@@ -56,10 +57,29 @@ export function applyWriteToolSwitch(registry: ToolRegistry, mode: WriteToolsMod
   return { registry: filtered, withheld }
 }
 
-/** 一个工具在能力面里的样子：名字、标题、类别，声明过才带渲染提示。 */
-function capabilityTool(tool: RegisteredTool): CapabilityTool {
+export interface WireWriteToolsOptions {
+  /**
+   * 能力面被裁过要留痕：面板拿到的字段定义与资产原文不等，是运维必须看得见的事实。
+   *
+   * 缺省不打：单测与嵌入方不该被日志绑住（与 `RunHub`/`DbLock` 同一约定——有就报，没有就静默）。
+   */
+  readonly logger?: RunHubLogger
+}
+
+/**
+ * 一个工具在能力面里的样子：名字、标题、类别、输入字段定义，声明过才带渲染提示。
+ *
+ * `inputSchema` **恒在**：`manifest.inputSchema` 在 capset 契约里是必填（`tool.ts:84`），
+ * 所以没有「这个工具没有输入」与「没声明」的区分问题——只有投影本身可能被裁。
+ */
+function capabilityTool(tool: RegisteredTool, logger?: RunHubLogger): CapabilityTool {
   const manifest = tool.manifest
   const ui = manifest.ui
+  // 投影是 spec 的纯函数：裁剪口径只能有一处，否则面板看到的字段与服务端理解的字段会分叉。
+  const projection = projectInputSchema(manifest.inputSchema)
+  if (projection.truncated) {
+    logger?.warn({ tool: manifest.name, bytes: projection.bytes }, '能力面里的输入 schema 被裁过：面板拿到的字段定义与资产原文不等')
+  }
 
   return {
     name: manifest.name,
@@ -69,11 +89,12 @@ function capabilityTool(tool: RegisteredTool): CapabilityTool {
     // 这里是唯一的类型收窄点：不在出口处再验一遍形状，两套判定迟早分叉。
     // 没声明就不出现这个键——`{}` 与「没有」对消费方是两件事。
     ...(ui === undefined ? {} : { ui: ui as UiHint }),
+    inputSchema: projection.view,
   }
 }
 
 /** 开关 + 能力面一次装配。`main.ts` 只调用这个，不再直接引用 `capset.registry`。 */
-export function wireWriteTools(capset: CompiledCapset, mode: WriteToolsMode): WiringResult {
+export function wireWriteTools(capset: CompiledCapset, mode: WriteToolsMode, options: WireWriteToolsOptions = {}): WiringResult {
   const { registry, withheld } = applyWriteToolSwitch(capset.registry, mode)
   return {
     registry,
@@ -82,7 +103,7 @@ export function wireWriteTools(capset: CompiledCapset, mode: WriteToolsMode): Wi
     capabilities: {
       capset: `${capset.manifest.name}@${capset.manifest.version}`,
       writeTools: mode,
-      tools: registry.values().map(capabilityTool),
+      tools: registry.values().map((tool) => capabilityTool(tool, options.logger)),
       withheld,
       // 缺失与降级一起交出去：`degraded` 是「可用但受接口限制」，运维排查超时/条数上限
       // 靠的就是它；只报 `missing` 会让人以为没降级。

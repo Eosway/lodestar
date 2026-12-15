@@ -419,7 +419,8 @@ describe('compose: log wording and the capability view (F / L3)', () => {
       store: new MemoryRunStore(),
       logger: asLogger(new FakeLogger()),
     })
-    expect(composed.capabilities.tools).toEqual([{ name: 'alarm.query', title: '查询报警', kind: 'business.query' }])
+    // inputSchema 由 s3b 起恒在（manifest.inputSchema 必填），投影对 {type:'object'} 原样返回。
+    expect(composed.capabilities.tools).toEqual([{ name: 'alarm.query', title: '查询报警', kind: 'business.query', inputSchema: { type: 'object' } }])
     expect(composed.capabilities.withheld.map((entry) => entry.tool)).toEqual(['device.add'])
     expect(composed.capabilities.diagnostics).toEqual([{ kind: 'degraded', tool: 'alarm.query', reason: '上游只回 50 条' }])
   })

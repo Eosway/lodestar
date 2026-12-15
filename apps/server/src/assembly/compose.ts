@@ -76,7 +76,7 @@ export async function compose(input: ComposeInput): Promise<Composed> {
   const { settings, capset, store, logger } = input
 
   // 扣下发生在注册表交给模型之前：注册表、写类清单、能力面三处都取自 `wire`，这是唯一入口。
-  const wire = wireWriteTools(capset, settings.writeToolsMode)
+  const wire = wireWriteTools(capset, settings.writeToolsMode, { logger })
   const { registry, withheld, writeTools } = wire
 
   if (settings.writeToolsMode === 'off') {

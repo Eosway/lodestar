@@ -146,10 +146,11 @@ describe('wireWriteTools: registry, write-tool list, and capability view share o
     expect(wired.registry).not.toBe(capset.registry)
     expect(wired.registry.names()).toEqual(['alarm.query'])
     expect(wired.writeTools).toEqual([])
-    expect(wired.capabilities.tools).toEqual([{ name: 'alarm.query', title: '标题:alarm.query', kind: 'business.query' }])
+    // `inputSchema` 由 s3b 起恒在：`manifest.inputSchema` 是必填字段，所以能力面上没有「没声明」的形态。
+    expect(wired.capabilities.tools).toEqual([{ name: 'alarm.query', title: '标题:alarm.query', kind: 'business.query', inputSchema: { type: 'object' } }])
     // 没有声明 ui 时这个键**不存在**，而不是 `ui: undefined`：JSON 会把后者抹掉，
     // 于是只有对象层的键集合才能钉住「不声明就不出现」。
-    expect(Object.keys(wired.capabilities.tools[0]!)).toEqual(['name', 'title', 'kind'])
+    expect(Object.keys(wired.capabilities.tools[0]!)).toEqual(['name', 'title', 'kind', 'inputSchema'])
     expect(wired.capabilities.withheld.map((entry) => entry.tool)).toEqual(['device.add', 'device.remove'])
     expect(wired.capabilities.writeTools).toBe('off')
   })
@@ -192,6 +193,7 @@ describe('wireWriteTools: registry, write-tool list, and capability view share o
       title: '标题:alarm.trend',
       kind: 'business.query',
       ui: { chart: declared },
+      inputSchema: { type: 'object' },
     })
   })
 })
@@ -216,12 +218,12 @@ describe('GET /capabilities separates withheld-by-switch from asset diagnostics'
       expect(response.statusCode).toBe(200)
       const body = response.json() as {
         writeTools: string
-        tools: Array<{ name: string; title: string; kind: string; ui?: unknown }>
+        tools: Array<{ name: string; title: string; kind: string; ui?: unknown; inputSchema?: unknown }>
         withheld: Array<{ tool: string; kind: string; reason: string }>
         diagnostics: Array<Record<string, unknown>>
       }
       expect(body.writeTools).toBe('off')
-      expect(body.tools).toEqual([{ name: 'alarm.query', title: '标题:alarm.query', kind: 'business.query' }])
+      expect(body.tools).toEqual([{ name: 'alarm.query', title: '标题:alarm.query', kind: 'business.query', inputSchema: { type: 'object' } }])
       // 没声明 ui 就不出现这个键：{} 与「没有」对面板是两件事。
       expect('ui' in body.tools[0]!).toBe(false)
       expect(body.withheld.map((entry) => [entry.tool, entry.reason])).toEqual([
