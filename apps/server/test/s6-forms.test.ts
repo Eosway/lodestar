@@ -336,7 +336,7 @@ describe('submitting a form: the submission and the pending call land together',
     expect(await loop.store.items(CONVERSATION_ID)).toHaveLength(1)
   })
 
-  it('judge 5: the same Idempotency-Key lands once, even through a second store instance', async () => {
+  it('judge 5a: the same Idempotency-Key lands once inside one instance', async () => {
     const { mkdtemp, rm } = await import('node:fs/promises')
     const { tmpdir } = await import('node:os')
     const { join } = await import('node:path')
@@ -363,8 +363,33 @@ describe('submitting a form: the submission and the pending call land together',
         await loopA.app.close()
         storeA.close()
       }
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
 
-      // 判据 5 的后半：锚在库里，不在进程里——换了实例、换了进程，同键仍只回那两条。
+  it('judge 5b: the anchor lives in the database, so a second store instance also lands once', async () => {
+    const { mkdtemp, rm } = await import('node:fs/promises')
+    const { tmpdir } = await import('node:os')
+    const { join } = await import('node:path')
+    const dir = await mkdtemp(join(tmpdir(), 'lodestar-forms-instance-'))
+    const dbPath = join(dir, 'runs.db')
+    const headers = { ...alice, 'idempotency-key': 'form-key-across' }
+
+    let first: { statusCode: number; body: Record<string, unknown> }
+    try {
+      const storeA = new SqliteRunStore(dbPath)
+      const loopA = await createLoop(storeA)
+      try {
+        first = await loopA.submit({ tool: 'alarm.close', values: VALUES }, headers)
+        expect(first.statusCode).toBe(201)
+      } finally {
+        await loopA.hub.shutdown(3000)
+        await loopA.app.close()
+        storeA.close()
+      }
+
+      // 锚在库里，不在进程里：换了实例（也就是换了一个进程的内存）同键仍只回那两条。
       const storeB = new SqliteRunStore(dbPath)
       const loopB = await createLoop(storeB, false)
       try {
@@ -380,6 +405,23 @@ describe('submitting a form: the submission and the pending call land together',
     } finally {
       await rm(dir, { recursive: true, force: true })
     }
+  })
+  it('judge 5c: two concurrent submissions with the same key still land once', async () => {
+    const loop = await createLoop()
+    const headers = { ...alice, 'idempotency-key': 'form-key-race' }
+
+    // 真并发：两个请求同时进事件循环。sqlite 单连接 + BEGIN IMMEDIATE 把写串起来，
+    // 内存实现则整段同步——所以这条测的是「行为」，不是「窗口」；
+    // 唯一索引那道 backstop 另有专测（见 describe「幂等锚」）。
+    const [left, right] = await Promise.all([
+      loop.submit({ tool: 'alarm.close', values: VALUES }, headers),
+      loop.submit({ tool: 'alarm.close', values: VALUES }, headers),
+    ])
+
+    const codes = [left.statusCode, right.statusCode].sort()
+    expect(codes).toEqual([200, 201])
+    expect(left.body.itemId).toBe(right.body.itemId)
+    expect(await loop.store.items(CONVERSATION_ID)).toHaveLength(3)
   })
   it('judge 6: approving the submission starts a round that reaches a terminal status', async () => {
     const loop = await createLoop()
@@ -570,5 +612,48 @@ describe('F6: a submitted form really runs once it is approved', () => {
     expect(await loop.store.toolInvocations(rejectRunId)).toHaveLength(0)
     const declined = await loop.store.itemById(CONVERSATION_ID, second.body.itemId as string)
     expect(declined?.approval_status).toBe('rejected')
+  })
+})
+
+describe('幂等锚：唯一索引是第二道防线，自己也有覆盖', () => {
+  it('the unique index refuses a second call pointing at the same submission', async () => {
+    // 应用层「先查既有行」挡掉的是**正常重发**；这条测的是它被绕开时（并发、或将来某条
+    // 新写入路径忘了查）库还挡不挡得住——所以直接走 `appendItem`，故意跳过 `createFormCall`。
+    const { mkdtemp, rm } = await import('node:fs/promises')
+    const { tmpdir } = await import('node:os')
+    const { join } = await import('node:path')
+    const dir = await mkdtemp(join(tmpdir(), 'lodestar-forms-anchor-'))
+    const store = new SqliteRunStore(join(dir, 'runs.db'))
+
+    try {
+      await store.createConversationWithSystem(conversation(CONVERSATION_ID, 'u1'), {
+        conversationId: CONVERSATION_ID,
+        runId: null,
+        type: 'system',
+        payload: { content: '你是航标' },
+      })
+
+      const first = await store.createFormCall({
+        conversationId: CONVERSATION_ID,
+        runId: null,
+        tool: 'alarm.close',
+        values: VALUES,
+        callId: 'call-anchor-1',
+        expiresAt: Date.now() + 60_000,
+      })
+
+      // 第二条调用声称同一个来源提交：`(conversation_id, source_item_id)` 唯一索引必须拒。
+      const duplicate = await store.appendItem({
+        ...first.callItem,
+        id: 'fc_duplicate',
+        seq: first.callItem.seq + 1,
+        call_id: 'call-anchor-2',
+      })
+      expect(duplicate).toBe(false)
+      expect((await store.items(CONVERSATION_ID)).filter((item) => item.type === 'function_call')).toHaveLength(1)
+    } finally {
+      store.close()
+      await rm(dir, { recursive: true, force: true })
+    }
   })
 })

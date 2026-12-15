@@ -28,8 +28,8 @@ export function insertItem(deps: ItemStatements, item: Item): boolean {
     const result = deps.db
       .prepare(
         `INSERT OR IGNORE INTO items (id, conversation_id, run_id, seq, type, role, call_id, payload,
-           created_at, completed_at, approval_status, approval_expires_at, approval_decided_at, approval_decided_by)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+           created_at, completed_at, approval_status, approval_expires_at, approval_decided_at, approval_decided_by, source_item_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         item.id,
@@ -45,7 +45,10 @@ export function insertItem(deps: ItemStatements, item: Item): boolean {
         item.approval_status,
         item.approval_expires_at,
         item.approval_decided_at,
-        item.approval_decided_by
+        item.approval_decided_by,
+        // 幂等锚必须随条目落库：不写这一列，`(conversation_id, source_item_id)` 的唯一索引就形同虚设
+        // （两条都写 NULL），「同一来源只能有一条调用」就只剩应用层那道查。
+        item.source_item_id ?? null
       )
     inserted = Number(result.changes) > 0
   })

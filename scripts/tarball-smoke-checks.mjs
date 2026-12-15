@@ -25,10 +25,10 @@ const contract = await import('@eosway/lodestar-client/contract')
 const vue = await import('@eosway/lodestar-vue')
 const runtime = await import('@eosway/lodestar-runtime')
 
-await check('spec: 24 个错误码，含确认令牌、条目/审批/驳回、中止与溢出', () => {
+await check('spec: 26 个错误码，含确认令牌、条目/审批/驳回、中止、溢出与表单提交两码', () => {
   // 数字随词表变：0.3.5 退役了 `CONFIRMATION_REJECTED` / `CONFIRMATION_CANCELLED`
   // （0.3.0 删驳回理由后已无发射点），新增条目层结局码 `USER_REJECTED`。
-  assert.equal(spec.ERROR_CODES.length, 24)
+  assert.equal(spec.ERROR_CODES.length, 26)
   for (const code of [
     'CONFIRMATION_REQUIRED',
     'CONFIRMATION_INVALID',
@@ -39,6 +39,9 @@ await check('spec: 24 个错误码，含确认令牌、条目/审批/驳回、�
     'APPROVAL_NOT_FOUND',
     'APPROVAL_ALREADY_DECIDED',
     'CONTEXT_OVERFLOW',
+    // S6 的表单提交端点：工具不在注册表、入参没过资产 schema。
+    'TOOL_NOT_FOUND',
+    'INVALID_ARGUMENTS',
   ]) {
     assert.ok(spec.ERROR_CODES.includes(code), `缺少错误码 ${code}`)
   }
