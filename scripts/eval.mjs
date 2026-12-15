@@ -27,6 +27,14 @@ export const EXPECT_KEYS = ['toolsMustCall', 'toolsMustNotCall', 'replyMustConta
 
 export const TERMINAL_STATUSES = ['completed', 'failed', 'cancelled']
 
+/**
+ * 顶层与 turn 的白名单。为什么不放行未知键：`actions` 写在 case 顶层而不是 `turns[]` 里时，
+ * 跑批器根本不读它——那一轮会挂到审计超时，看着像「模型卡住」，实则是用例写错位置。
+ * 这类错在 JSON 里完全合法，只有白名单能在跑之前抓住它。
+ */
+export const CASE_KEYS = ['id', 'group', 'holdout', 'turns', 'expect', 'timeoutMs', 'approvalWaitMs']
+export const TURN_KEYS = ['input', 'actions']
+
 /** `actions[].on` 目前只有一种触发点。 */
 export const ACTION_TRIGGERS = ['pendingApproval']
 export const ACTION_DECISIONS = ['approve', 'reject']
@@ -65,6 +73,11 @@ function checkCase(fileName, raw, seenIds) {
   }
 
   const expectedId = fileName.replace(/\.json$/, '')
+  for (const key of Object.keys(parsed)) {
+    if (CASE_KEYS.includes(key)) continue
+    add(key, key === 'actions' ? '写在 case 顶层不会被读；审批动作属于 turns[] 里，请挪进对应的 turn' : `未知键（允许：${CASE_KEYS.join(', ')}）`)
+  }
+
   if (typeof parsed.id !== 'string' || parsed.id.length === 0) {
     add('id', '必须是非空字符串')
   } else if (parsed.id !== expectedId) {
@@ -93,6 +106,36 @@ function checkCase(fileName, raw, seenIds) {
       }
       if (typeof turn.input !== 'string' || turn.input.trim().length === 0) {
         add(`turns[${index}].input`, '必须是非空字符串')
+      }
+      for (const key of Object.keys(turn)) {
+        if (!TURN_KEYS.includes(key)) add(`turns[${index}].${key}`, `未知键（允许：${TURN_KEYS.join(', ')}）`)
+      }
+      // 审批动作的形状校验：拼错一个键，跑批时那一轮会静默等到超时，
+      // 表现成「模型太慢」而不是「用例写错了」——正是 lint 要挡的那类错。
+      if (turn.actions !== undefined) {
+        const path = `turns[${index}].actions`
+        if (!Array.isArray(turn.actions)) {
+          add(path, '必须是数组')
+        } else if (turn.actions.length === 0) {
+          add(path, '不能是空数组（要么不写，要么至少给一个待审批的裁决）')
+        } else {
+          turn.actions.forEach((action, actionIndex) => {
+            const at = `${path}[${actionIndex}]`
+            if (!isPlainObject(action)) {
+              add(at, '必须是对象')
+              return
+            }
+            for (const key of Object.keys(action)) {
+              if (key !== 'on' && key !== 'decision') add(`${at}.${key}`, '只允许 on / decision')
+            }
+            if (!ACTION_TRIGGERS.includes(action.on)) {
+              add(`${at}.on`, `必须是 ${ACTION_TRIGGERS.join('/')} 之一，实际 ${JSON.stringify(action.on)}`)
+            }
+            if (!ACTION_DECISIONS.includes(action.decision)) {
+              add(`${at}.decision`, `必须是 ${ACTION_DECISIONS.join('/')} 之一，实际 ${JSON.stringify(action.decision)}`)
+            }
+          })
+        }
       }
     })
   }

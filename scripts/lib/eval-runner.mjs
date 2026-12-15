@@ -341,6 +341,152 @@ export async function fetchItems({ baseUrl, conversationId, limit = 200 }) {
   return collected
 }
 
+/**
+ * 待审批调用的真实形状（读代码得来，不是照卡面臆测）：
+ *
+ * - 条目是 `type: 'function_call'` 的一行，审批状态在**行上**不在 payload 里：
+ *   `approval_status` ∈ `pending|approved|rejected|expired`，另有 `approval_expires_at`
+ *   （`packages/lodestar-spec/src/items.ts:50-52`、`:121-125`）。
+ * - 拍板端点 `POST /conversations/:conversationId/items/:itemId/approval`，body `{decision}`，
+ *   只认 `approve|reject`，成功回 202 `{runId}`（`apps/server/src/http/routes-conversations.ts:221-282`）。
+ * - 关键一条：**等审批时那一轮已经结束**（终态），拍板会另起一轮，并用 `previous_run_id`
+ *   指回留下这条待批的 run（`:266-279` 的 `previousRunId: item.run_id`）。所以「一轮两个 run」
+ *   只能靠这条链数，按时间窗猜会把相邻两轮混在一起。
+ */
+export const APPROVAL_DECISIONS = ['approve', 'reject']
+
+export function pendingApprovals(items) {
+  return items.filter((item) => item?.type === 'function_call' && item.approval_status === 'pending').sort((left, right) => left.seq - right.seq)
+}
+
+/** 拍板一次。非 202 不抛错——失败证据要原样进报告，由调用方决定算哪种失败。 */
+export async function decideApproval({ baseUrl, conversationId, itemId, decision }) {
+  const response = await requestJson(`${baseUrl}/conversations/${conversationId}/items/${itemId}/approval`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ decision }),
+  })
+  return { status: response.status, body: response.body, text: response.text }
+}
+
+/** action 不够时的等待时长：默认 5s；真机上审批 TTL 到点会自己过期，这里只需把「过期」等到。 */
+function approvalWaitFromEnv() {
+  const raw = Number(process.env.LODESTAR_EVAL_APPROVAL_WAIT_MS ?? '')
+  return Number.isFinite(raw) && raw >= 0 ? raw : 5000
+}
+
+/** 等一条待批调用离开 `pending`（被 TTL 作废也算离开）：用于「没有对应 action」时的超时判定。 */
+async function waitWhilePending({ baseUrl, conversationId, itemId, waitMs, intervalMs = 100 }) {
+  const startedAt = Date.now()
+  for (;;) {
+    const items = await fetchItems({ baseUrl, conversationId })
+    const item = items.find((candidate) => candidate.id === itemId)
+    const status = item?.approval_status ?? 'missing'
+    if (status !== 'pending') return { status, waitedMs: Date.now() - startedAt }
+    if (Date.now() - startedAt >= waitMs) return { status, waitedMs: Date.now() - startedAt }
+    await sleep(intervalMs)
+  }
+}
+
+/**
+ * 跑一轮：提交 → 轮询 → 有 pending 就按 `turn.actions` 顺序拍板 → 续跑，直到没有待批。
+ *
+ * 只吃 HTTP，不碰 server 对象与文件系统：A1–A3 因此能在 `node:http` 假服务上直接测。
+ * 返回的 `runIds` 就是这一轮的 run 链（首 run + 每次拍板续出来的 run），`runsInTurn` 判的就是它。
+ */
+export async function driveTurn({ baseUrl, conversationId, turn, timeoutMs = DEFAULT_TURN_TIMEOUT_MS, approvalWaitMs = approvalWaitFromEnv(), maxRuns = 6 }) {
+  const startedAt = Date.now()
+  const runIds = []
+  const statuses = []
+  const approvals = []
+  const queue = Array.isArray(turn.actions) ? turn.actions.map((action) => ({ ...action })) : []
+  let actionError
+  let usage
+  let waitedMs = 0
+
+  const firstRunId = await submitRun({ baseUrl, input: turn.input, conversationId })
+  runIds.push(firstRunId)
+  let polled = await pollRun({ baseUrl, runId: firstRunId, timeoutMs }).catch((error) => {
+    throw Object.assign(error, { runId: firstRunId })
+  })
+  statuses.push(polled.run.status)
+  usage = polled.usage
+  waitedMs += polled.waitedMs
+
+  for (;;) {
+    const items = await fetchItems({ baseUrl, conversationId })
+    const pending = pendingApprovals(items)
+    if (pending.length === 0) break
+
+    const item = pending[0]
+    const index = approvals.length + 1
+    const action = queue.shift()
+    if (action === undefined) {
+      const settled = await waitWhilePending({ baseUrl, conversationId, itemId: item.id, waitMs: approvalWaitMs })
+      actionError = `待审批 #${index}（${item.payload?.name ?? 'unknown'}，item ${item.id}）无对应 action；等待 ${settled.waitedMs}ms 后状态 ${settled.status}`
+      approvals.push({ index, itemId: item.id, tool: item.payload?.name ?? null, decision: null, status: null, bodyHead: '', pendingStatus: settled.status })
+      break
+    }
+    if (runIds.length >= maxRuns) {
+      actionError = `待审批 #${index}（${item.payload?.name ?? 'unknown'}）超出 maxRuns=${maxRuns}，拒绝继续续跑`
+      break
+    }
+
+    const response = await decideApproval({ baseUrl, conversationId, itemId: item.id, decision: action.decision })
+    const bodyHead = response.text.slice(0, 200)
+    const entry = {
+      index,
+      itemId: item.id,
+      tool: item.payload?.name ?? null,
+      decision: action.decision,
+      status: response.status,
+      bodyHead,
+      parentRunId: item.run_id ?? null,
+    }
+    approvals.push(entry)
+    if (response.status !== 202) {
+      actionError = `待审批 #${index} 拍板失败：HTTP ${response.status} ${bodyHead}`
+      break
+    }
+    const nextRunId = response.body?.runId
+    if (typeof nextRunId !== 'string' || nextRunId.length === 0) {
+      actionError = `待审批 #${index} 拍板 202 但没有 runId：${bodyHead}`
+      break
+    }
+
+    runIds.push(nextRunId)
+    polled = await pollRun({ baseUrl, runId: nextRunId, timeoutMs }).catch((error) => {
+      throw Object.assign(error, { runId: nextRunId })
+    })
+    statuses.push(polled.run.status)
+    usage = polled.usage ?? usage
+    waitedMs += polled.waitedMs
+
+    // 链校验：续出来的 run 必须指回留下这条待批的 run。字段缺失时只记 null，不改判链长。
+    const previousRunId = polled.run?.previousRunId ?? null
+    const last = approvals[approvals.length - 1]
+    last.previousRunId = previousRunId
+    if (previousRunId !== null && entry.parentRunId !== null && previousRunId !== entry.parentRunId) {
+      actionError = `续跑链断了：第 ${index} 个审批后 run ${nextRunId} 的 previousRunId=${previousRunId}，应指向 ${entry.parentRunId}`
+      break
+    }
+  }
+
+  for (const [position, action] of queue.entries()) {
+    approvals.push({ index: approvals.length + 1 + position, unused: true, decision: action.decision })
+  }
+
+  return {
+    runIds,
+    statuses,
+    approvals,
+    usage,
+    waitedMs,
+    elapsedMs: Date.now() - startedAt,
+    ...(actionError === undefined ? {} : { actionError }),
+  }
+}
+
 function toolNames(items) {
   return items
     .filter((item) => item.type === 'function_call')
@@ -403,6 +549,11 @@ export function judgeCase({ expect = {}, turns = [], stubCounters = { misses: []
     fail('expect.runsInTurn', `期望 ${expect.runsInTurn} 个 run，实际 ${(lastTurn?.runIds ?? []).length}`)
   }
 
+  // 审批动作的失败不限最后一轮：哪一轮漏了裁决，这一条 case 就不成立。
+  for (const turn of turns) {
+    if (turn?.actionError !== undefined) fail('actions', turn.actionError)
+  }
+
   // 夹具命中断言：**只判最后一轮**（与其它 expect 同口径）。
   // 用它替代「禁止提及某字」的写法——被测行为是「问谁答谁」，判据也该落在「这一轮问了哪条路由」上，
   // 而不是「答复里能不能出现某个词」：后者会把「答对之后附带一句对比」误判成错。
@@ -457,6 +608,17 @@ function writeEvidence({ root, sha, caseId, caseSpec, items, turns, stub, server
   writeFileSync(join(dir, 'items.json'), JSON.stringify(items, null, 2), 'utf8')
   writeFileSync(join(dir, 'turns.json'), JSON.stringify(turns, null, 2), 'utf8')
   writeFileSync(join(dir, 'stub.json'), JSON.stringify(stub, null, 2), 'utf8')
+  // 审批证据单独落一份：失败时最先要看的就是「第几个审批、决定了什么、服务端怎么回的」，
+  // 不该逼人去 turns.json 里翻。
+  writeFileSync(
+    join(dir, 'approvals.json'),
+    JSON.stringify(
+      turns.flatMap((turn) => turn.approvals ?? []),
+      null,
+      2
+    ),
+    'utf8'
+  )
   writeFileSync(join(dir, 'server.log'), `${server.getStderr().split('\n').slice(-STDERR_LINES_EVIDENCE).join('\n')}\n`, 'utf8')
   return dir
 }
@@ -520,15 +682,20 @@ export async function runCase(caseSpec, options) {
       const before = (await fetchItems({ baseUrl: server.baseUrl, conversationId })).length
       const stubBefore = stub.snapshot()
       const startedAt = Date.now()
-      const runId = await submitRun({ baseUrl: server.baseUrl, input: turn.input, conversationId })
-      let polled
+      let driven
       try {
-        polled = await pollRun({ baseUrl: server.baseUrl, runId, timeoutMs: turnTimeoutMs })
+        driven = await driveTurn({
+          baseUrl: server.baseUrl,
+          conversationId,
+          turn,
+          timeoutMs: turnTimeoutMs,
+          approvalWaitMs: caseSpec.approvalWaitMs ?? approvalWaitFromEnv(),
+        })
       } catch (error) {
         turns.push({
           index,
           input: turn.input,
-          runIds: [runId],
+          runIds: error.runId === undefined ? [] : [error.runId],
           statuses: [],
           elapsedMs: Date.now() - startedAt,
           tools: [],
@@ -539,24 +706,25 @@ export async function runCase(caseSpec, options) {
       }
       const allItems = await fetchItems({ baseUrl: server.baseUrl, conversationId })
       const turnItems = allItems.slice(before)
-      const elapsedMs =
-        polled.run.startedAt !== undefined && polled.run.endedAt !== undefined
-          ? Date.parse(polled.run.endedAt) - Date.parse(polled.run.startedAt)
-          : Date.now() - startedAt
       turns.push({
         index,
         input: turn.input,
-        runIds: [runId],
-        statuses: [polled.run.status],
-        elapsedMs,
-        waitedMs: polled.waitedMs,
+        runIds: driven.runIds,
+        statuses: driven.statuses,
+        elapsedMs: driven.elapsedMs,
+        waitedMs: driven.waitedMs,
         tools: toolNames(turnItems),
         reply: lastAssistantText(turnItems),
-        usage: polled.usage,
+        usage: driven.usage,
         stubHits: diffCounters(stub.snapshot(), stubBefore),
         items: turnItems,
+        approvals: driven.approvals,
+        ...(driven.actionError === undefined ? {} : { actionError: driven.actionError }),
       })
-      onLog(`turn ${index + 1}/${caseSpec.turns.length}: ${polled.run.status}，${elapsedMs}ms，工具 ${toolNames(turnItems).length} 次`)
+      onLog(
+        `turn ${index + 1}/${caseSpec.turns.length}: ${driven.statuses.join('→')}，${driven.elapsedMs}ms，` +
+          `工具 ${toolNames(turnItems).length} 次，审批 ${driven.approvals.filter((entry) => entry.decision !== undefined && entry.decision !== null).length} 次`
+      )
     }
 
     const items = await fetchItems({ baseUrl: server.baseUrl, conversationId })

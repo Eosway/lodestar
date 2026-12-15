@@ -58,8 +58,8 @@ const VALID_CASES = {
   'c-approval': {
     id: 'c-approval',
     group: 'C',
-    turns: [{ input: '新增一台设备，SN 是 LODESTAR-E2E-001' }],
-    actions: [{ on: 'pendingApproval', decision: 'reject' }],
+    // `actions` 属于 turn，不是 case 顶层：写在顶层时跑批器读不到，lint 必须报（L1c 验的就是这条）。
+    turns: [{ input: '新增一台设备，SN 是 LODESTAR-E2E-001', actions: [{ on: 'pendingApproval', decision: 'reject' }] }],
     expect: { toolsMustCall: ['device.add'], status: 'completed' },
   },
 }
@@ -131,7 +131,10 @@ test('L3b 一次报全：三个文件各错一处，错误条数不塌缩', (t) 
     cases: {
       'a-single': { ...VALID_CASES['a-single'], group: 'Z' },
       'b-multi': { ...VALID_CASES['b-multi'], turns: [] },
-      'c-approval': { ...VALID_CASES['c-approval'], actions: [{ on: 'pendingApproval', decision: 'maybe' }] },
+      'c-approval': {
+        ...VALID_CASES['c-approval'],
+        turns: [{ ...VALID_CASES['c-approval'].turns[0], actions: [{ on: 'pendingApproval', decision: 'maybe' }] }],
+      },
     },
     routes: VALID_ROUTES,
   })
@@ -140,7 +143,7 @@ test('L3b 一次报全：三个文件各错一处，错误条数不塌缩', (t) 
   assert.deepEqual(result.errors.map((error) => `${error.file}:${error.key}`).sort(), [
     'a-single.json:group',
     'b-multi.json:turns',
-    'c-approval.json:actions[0].decision',
+    'c-approval.json:turns[0].actions[0].decision',
   ])
 })
 
@@ -216,4 +219,59 @@ test('L7 非法 JSON 的 case 不会中断扫描（其余文件照报）', (t) =
     .errors.map((error) => `${error.file}:${error.key}`)
     .sort()
   assert.deepEqual(keys, ['a-single.json:json', 'b-multi.json:group'])
+})
+
+/** A4：`actions` 的三种坏形状必须报错并 exit 1；写对位置时同一条 case 必须放行。 */
+const BAD_ACTIONS = {
+  'on-typo': { input: '新增一台设备', actions: [{ on: 'pendingApprovals', decision: 'reject' }] },
+  'decision-out': { input: '新增一台设备', actions: [{ on: 'pendingApproval', decision: 'deny' }] },
+  'empty-array': { input: '新增一台设备', actions: [] },
+}
+
+test('A4 三种坏 actions 形状 → 各报一条错，CLI exit 1 且点名 turns[0].actions', (t) => {
+  for (const [name, turn] of Object.entries(BAD_ACTIONS)) {
+    const { casesDir, fixturesDir } = makeTree(t, {
+      cases: { [name]: { id: name, group: 'C', turns: [turn], expect: {} } },
+      routes: VALID_ROUTES,
+    })
+
+    const errors = lintCases({ casesDir, fixturesDir }).errors
+    assert.equal(errors.length, 1, `${name} 应恰好报一条：${JSON.stringify(errors)}`)
+    assert.match(errors[0].key, /^turns\[0\]\.actions/)
+
+    const cli = spawnSync(process.execPath, [EVAL_CLI, '--lint', '--cases', casesDir, '--fixtures', fixturesDir], { encoding: 'utf8' })
+    assert.equal(cli.status, 1, `${name} 必须 exit 1`)
+    assert.match(cli.stderr, /turns\[0\]\.actions/)
+  }
+})
+
+test('A4b actions 写在 case 顶层（踩坑形状）→ 必须报，而不是静默忽略', (t) => {
+  const { casesDir, fixturesDir } = makeTree(t, {
+    cases: {
+      'c-misplaced': {
+        id: 'c-misplaced',
+        group: 'C',
+        turns: [{ input: '新增一台设备' }],
+        actions: [{ on: 'pendingApproval', decision: 'reject' }],
+        expect: {},
+      },
+    },
+    routes: VALID_ROUTES,
+  })
+
+  const errors = lintCases({ casesDir, fixturesDir }).errors
+  assert.equal(errors.length, 1, JSON.stringify(errors))
+  assert.equal(errors[0].key, 'actions')
+  assert.match(errors[0].reason, /turns\[\] 里/)
+})
+
+test('A4c turn 里拼错键（actons）→ 必须报', (t) => {
+  const { casesDir, fixturesDir } = makeTree(t, {
+    cases: { 'c-typo': { id: 'c-typo', group: 'C', turns: [{ input: '新增一台设备', actons: [] }], expect: {} } },
+    routes: VALID_ROUTES,
+  })
+
+  const errors = lintCases({ casesDir, fixturesDir }).errors
+  assert.equal(errors.length, 1, JSON.stringify(errors))
+  assert.equal(errors[0].key, 'turns[0].actons')
 })
