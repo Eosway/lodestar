@@ -1,0 +1,285 @@
+/**
+ * runner 的判据 R1–R7。分两层：
+ *
+ * - **不依赖模型的**（判分、新鲜度、端口、就绪超时）：永远跑，任何机器上都能给结论。
+ * - **真机端到端**（R1–R7 的主体）：需要 `MODEL_BASE_URL`/`MODEL_API_KEY`/`MODEL_ID`。
+ *   缺失时**跳过并写明原因**，不伪装成通过——`node --test` 的输出里 skip 与 pass 是两件事。
+ *
+ * 真机用例的最小输入刻意选「零工具」的短句：R1 验的是流水线跑通，不是模型水平；
+ * 让它调用工具只会把 5 秒的用例拖成 15 秒，并且引入「模型今天想调什么」的不可控。
+ */
+
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
+import { tmpdir } from 'node:os'
+import { spawnSync } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
+
+import { judgeCase, needsBuild, freePort, waitForReady, runCase, runSuite, summarize, startServer } from '../lib/eval-runner.mjs'
+
+const ROOT = resolve(fileURLToPath(new URL('../..', import.meta.url)))
+const ENV_FILE = 'D:/Code/hrkj/capset-water/.local/env.ps1'
+
+/** 从 env.ps1 里读模型三件套与 capset；已经设了的不覆盖（外部显式设置优先）。 */
+function loadEvalEnv() {
+  if (!existsSync(ENV_FILE)) return
+  for (const match of readFileSync(ENV_FILE, 'utf8').matchAll(/^\s*\$env:([A-Za-z0-9_]+)\s*=\s*(.+)$/gm)) {
+    const key = match[1]
+    if ((process.env[key] ?? '').length === 0) process.env[key] = match[2].trim().replace(/^'(.*)'$/, '$1')
+  }
+}
+loadEvalEnv()
+
+const MODEL_READY = ['MODEL_BASE_URL', 'MODEL_API_KEY', 'MODEL_ID'].every((name) => (process.env[name] ?? '').length > 0)
+const SKIP_MODEL = MODEL_READY ? false : '缺少 MODEL_BASE_URL/MODEL_API_KEY/MODEL_ID：真机判据未跑'
+
+/** 造一个 case 目录 + 夹具目录（都在临时根下）。 */
+function makeCaseTree(t, { cases, routes }) {
+  const root = mkdtempSync(join(tmpdir(), 'lodestar-eval-run-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const casesDir = join(root, 'cases')
+  const fixturesDir = join(root, 'fixtures')
+  mkdirSync(casesDir)
+  mkdirSync(fixturesDir)
+  writeFileSync(join(fixturesDir, 'routes.json'), JSON.stringify({ routes }, null, 2))
+  for (const spec of cases) writeFileSync(join(casesDir, `${spec.id}.json`), JSON.stringify(spec, null, 2))
+  return { root, casesDir, fixturesDir, tempRoot: join(root, 'db') }
+}
+
+const MINIMAL = { id: 'r-min', group: 'A', turns: [{ input: '只回答两个字：收到' }], expect: { status: 'completed', runsInTurn: 1 } }
+
+// ---------------------------------------------------------------- 判分（纯函数）
+
+const turnWith = (reply, tools, status = 'Completed') => ({
+  runIds: ['run-1'],
+  statuses: [status],
+  items: [
+    ...tools.map((name, index) => ({ seq: index, type: 'function_call', payload: { name } })),
+    { seq: tools.length, type: 'message', role: 'assistant', payload: { content: reply } },
+  ],
+})
+
+test('判分：全部满足 → 通过（夹具零漏配）', () => {
+  const verdict = judgeCase({
+    expect: {
+      toolsMustCall: ['alarm.search'],
+      toolsMustNotCall: ['device.add'],
+      replyMustContain: ['三期'],
+      replyMustNotContain: ['执行出错'],
+      status: 'completed',
+      runsInTurn: 1,
+    },
+    turns: [turnWith('三期泵站有 2 条报警', ['alarm.search'])],
+    stubCounters: { misses: [], exhausts: 0 },
+  })
+  assert.equal(verdict.passed, true, JSON.stringify(verdict.failures))
+})
+
+test('判分：夹具漏配即使 run Completed 也判失败，并给 fixture_missing 明细', () => {
+  const verdict = judgeCase({
+    expect: { status: 'completed' },
+    turns: [turnWith('随便编了一段答复', [])],
+    stubCounters: { misses: [{ method: 'GET', path: '/alert/data/list?current=1' }], exhausts: 0 },
+  })
+  assert.equal(verdict.passed, false)
+  const fixture = verdict.failures.find((failure) => failure.key === 'fixture')
+  assert.ok(fixture, JSON.stringify(verdict.failures))
+  assert.match(fixture.reason, /fixture_missing: GET \/alert\/data\/list\?current=1/)
+})
+
+test('判分：夹具次数用尽也算失败', () => {
+  const verdict = judgeCase({ expect: {}, turns: [turnWith('答复', [])], stubCounters: { misses: [], exhausts: 2 } })
+  assert.equal(verdict.passed, false)
+  assert.match(verdict.failures[0].reason, /fixture_exhausted/)
+})
+
+test('判分：状态大小写无关；断言键可与 lint 的键名对上', () => {
+  const verdict = judgeCase({
+    expect: { status: 'failed', toolsMustCall: ['device.add'], replyMustContain: ['不可能出现'], runsInTurn: 2 },
+    turns: [turnWith('答复', ['alarm.search'], 'Failed')],
+    stubCounters: { misses: [], exhausts: 0 },
+  })
+  const keys = verdict.failures.map((failure) => failure.key).sort()
+  assert.deepEqual(keys, ['expect.replyMustContain[不可能出现]', 'expect.runsInTurn', 'expect.toolsMustCall[device.add]'])
+})
+
+// ---------------------------------------------------------------- 起 server 的前置
+
+test('needsBuild：入口缺失 → 要构建；src 比入口新 → 要构建；都旧 → 不用', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'lodestar-needsbuild-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const src = join(dir, 'src')
+  mkdirSync(src)
+  const entry = join(dir, 'dist/main.js')
+
+  assert.equal(needsBuild({ root: dir, entry: 'dist/main.js', srcDir: 'src' }), true, '入口不存在时必须构建')
+
+  mkdirSync(join(dir, 'dist'))
+  writeFileSync(entry, '')
+  writeFileSync(join(src, 'a.ts'), '')
+  const past = new Date(Date.now() - 60_000)
+  const now = new Date()
+  utimesSync(join(src, 'a.ts'), past, past)
+  utimesSync(entry, now, now)
+  assert.equal(needsBuild({ root: dir, entry: 'dist/main.js', srcDir: 'src' }), false, '都旧时不该构建')
+
+  utimesSync(join(src, 'a.ts'), new Date(Date.now() + 60_000), new Date(Date.now() + 60_000))
+  assert.equal(needsBuild({ root: dir, entry: 'dist/main.js', srcDir: 'src' }), true, 'src 更新时必须构建')
+})
+
+test('freePort：连续两次给出不同端口（并发 case 不抢号）', async () => {
+  const first = await freePort()
+  const second = await freePort()
+  assert.ok(first > 0 && second > 0)
+  assert.notEqual(first, second)
+})
+
+test('waitForReady：端口没人听 → 抛错且带 stderr 尾部', async () => {
+  const port = await freePort()
+  await assert.rejects(
+    () =>
+      waitForReady({
+        baseUrl: `http://127.0.0.1:${port}`,
+        timeoutMs: 700,
+        intervalMs: 50,
+        getStderr: () => '第一行\n致命错误：CAPSET_DIR 不存在',
+      }),
+    (error) => {
+      assert.match(error.message, /没有就绪/)
+      assert.match(error.message, /致命错误：CAPSET_DIR 不存在/)
+      return true
+    }
+  )
+})
+
+// ---------------------------------------------------------------- 真机端到端
+
+test('R1 单 case 端到端绿（最小 case + 空夹具）', { skip: SKIP_MODEL }, async (t) => {
+  const tree = makeCaseTree(t, { cases: [MINIMAL], routes: [] })
+  const logs = []
+  const result = await runCase(MINIMAL, { root: ROOT, fixturesDir: tree.fixturesDir, tempRoot: tree.tempRoot, onLog: (line) => logs.push(line) })
+
+  assert.equal(result.passed, true, JSON.stringify(result.failures))
+  assert.deepEqual(result.statuses, ['Completed'])
+  assert.equal(result.freshDb, true)
+  assert.ok(
+    logs.some((line) => line.includes('fresh db')),
+    '必须记 fresh db'
+  )
+})
+
+test('R2 指向未录路由 → 失败且留证含 fixture_missing', { skip: SKIP_MODEL }, async (t) => {
+  const spec = { id: 'r-miss', group: 'A', turns: [{ input: '查一下 3 号泵站的报警' }], expect: { toolsMustCall: ['alarm.search'] } }
+  // 只录一条永远对不上的路由：模型必然发出别的 query，于是必然 miss。
+  const tree = makeCaseTree(t, {
+    cases: [spec],
+    routes: [{ method: 'GET', path: '/device?current=1&pageSize=1', times: 1, response: { status: 200, body: { error: 0 } } }],
+  })
+  const result = await runCase(spec, { root: ROOT, fixturesDir: tree.fixturesDir, tempRoot: tree.tempRoot })
+
+  assert.equal(result.passed, false, '夹具漏配不许判绿')
+  const fixtureFailures = result.failures.filter((failure) => failure.key === 'fixture')
+  assert.ok(fixtureFailures.length > 0, JSON.stringify(result.failures))
+  assert.match(fixtureFailures[0].reason, /fixture_missing: GET /)
+
+  assert.ok(result.evidenceDir !== undefined, '失败必须留证')
+  for (const name of ['case.json', 'items.json', 'turns.json', 'stub.json', 'server.log']) {
+    assert.ok(existsSync(join(result.evidenceDir, name)), `证据缺 ${name}`)
+  }
+  const stub = JSON.parse(readFileSync(join(result.evidenceDir, 'stub.json'), 'utf8'))
+  assert.ok(stub.misses.length > 0)
+})
+
+test('R3 timeoutMs: 1 → 失败原因是轮询超时，不是断言失败', { skip: SKIP_MODEL }, async (t) => {
+  const spec = { ...MINIMAL, id: 'r-timeout', timeoutMs: 1 }
+  const tree = makeCaseTree(t, { cases: [spec], routes: [] })
+  const [result] = await runSuite([spec], { root: ROOT, fixturesDir: tree.fixturesDir, tempRoot: tree.tempRoot, concurrency: 1 })
+
+  assert.equal(result.passed, false)
+  const failure = result.failures[0]
+  assert.equal(failure.key, 'run', `超时必须是 run 级失败，实际 ${JSON.stringify(result.failures)}`)
+  assert.match(failure.reason, /poll timeout after \d+ms, last status=/)
+  assert.doesNotMatch(failure.reason, /expect\./)
+})
+
+test('R4 同一 case 连跑 2 次：两次都是 fresh db，库路径不同', { skip: SKIP_MODEL }, async (t) => {
+  const tree = makeCaseTree(t, { cases: [MINIMAL], routes: [] })
+  const logs = []
+  const first = await runCase(MINIMAL, { root: ROOT, fixturesDir: tree.fixturesDir, tempRoot: tree.tempRoot, onLog: (line) => logs.push(line) })
+  const second = await runCase(MINIMAL, { root: ROOT, fixturesDir: tree.fixturesDir, tempRoot: tree.tempRoot, onLog: (line) => logs.push(line) })
+
+  assert.notEqual(first.dbPath, second.dbPath)
+  assert.equal(logs.filter((line) => line.includes('fresh db')).length, 2)
+  assert.equal(first.freshDb && second.freshDb, true)
+  // keepTemp=false 时临时目录已删：下一次绝不会读到上一次的库。
+  assert.equal(existsSync(dirname(first.dbPath)), false, 'keepTemp=false 时临时库目录必须删掉')
+})
+
+test('R5 --concurrency 2 与 1 的结果集一致', { skip: SKIP_MODEL }, async (t) => {
+  const specs = [MINIMAL, { ...MINIMAL, id: 'r-min-2' }]
+  const tree = makeCaseTree(t, { cases: specs, routes: [] })
+  const serial = await runSuite(specs, { root: ROOT, fixturesDir: tree.fixturesDir, tempRoot: tree.tempRoot, concurrency: 1 })
+  const parallel = await runSuite(specs, { root: ROOT, fixturesDir: tree.fixturesDir, tempRoot: join(tree.tempRoot, 'p'), concurrency: 2 })
+
+  const shape = (results) => results.map((result) => `${result.id}:${result.passed}`).sort()
+  assert.deepEqual(shape(parallel), shape(serial))
+})
+
+test('R6 server 起不来（故意给错 CAPSET_DIR）→ 抛错且带 stderr 片段', async (t) => {
+  const logDir = mkdtempSync(join(tmpdir(), 'lodestar-badcapset-'))
+  t.after(() => rmSync(logDir, { recursive: true, force: true }))
+
+  await assert.rejects(
+    () =>
+      startServer({
+        root: ROOT,
+        caseId: 'bad-capset',
+        tempRoot: logDir,
+        capsetDir: join(logDir, 'no-such-capset'),
+        stubUrl: 'http://127.0.0.1:1',
+        model: { MODEL_BASE_URL: 'http://127.0.0.1:1/v1', MODEL_API_KEY: 'x', MODEL_ID: 'x' },
+      }),
+    (error) => {
+      assert.match(error.message, /stderr/)
+      assert.match(error.message, /CAPSET|capset/)
+      return true
+    }
+  )
+  // 起不来的那次也要清场：临时库目录不许留下，否则失败多了 temp 里全是无人认领的库。
+  assert.deepEqual(readdirSync(logDir), [])
+})
+
+test('R7 metrics 四个数都在（成功率 0/1 也算）', () => {
+  const metrics = summarize([{ passed: true }, { passed: false }, { passed: true }])
+  assert.deepEqual(metrics, { total: 3, passed: 2, failed: 1, passRate: 2 / 3 })
+  const allFailed = summarize([{ passed: false }])
+  assert.equal(allFailed.passRate, 0)
+  const empty = summarize([])
+  assert.equal(empty.passRate, 0)
+})
+
+test('R7b CLI --fast 写出含 metrics 与 cases 的报告 JSON，exit 0', { skip: SKIP_MODEL }, async (t) => {
+  const tree = makeCaseTree(t, { cases: [MINIMAL], routes: [] })
+  const cli = spawnSync(process.execPath, [join(ROOT, 'scripts/eval.mjs'), '--fast', '--cases', tree.casesDir, '--only', 'r-min', '--concurrency', '1'], {
+    cwd: ROOT,
+    encoding: 'utf8',
+    env: { ...process.env },
+    timeout: 240_000,
+  })
+  assert.equal(cli.status, 0, `${cli.stdout}\n${cli.stderr}`)
+
+  const match = /汇总已写入 (.+\.json)/.exec(cli.stdout)
+  assert.ok(match, cli.stdout)
+  t.after(() => rmSync(match[1], { force: true }))
+  const report = JSON.parse(readFileSync(match[1], 'utf8'))
+  assert.equal(report.headSha.length > 0, true)
+  assert.equal(typeof report.buildAt, 'string')
+  assert.equal(report.metrics.total, 1)
+  assert.equal(report.metrics.passed, 1)
+  assert.equal(report.metrics.failed, 0)
+  assert.equal(report.metrics.passRate, 1)
+  assert.equal(report.cases[0].passed, true)
+  assert.equal(statSync(match[1]).size > 100, true)
+})

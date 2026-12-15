@@ -12,9 +12,12 @@
  * 出口格式固定 `case <file>: <key>: <reason>`，方便直接 grep 与粘贴。
  */
 
-import { readdirSync, readFileSync, statSync, existsSync } from 'node:fs'
+import { readdirSync, readFileSync, statSync, existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { spawnSync } from 'node:child_process'
+
+import { describeEnvironment, headSha, needsBuild, readCapsetVersion, runSuite, summarize } from './lib/eval-runner.mjs'
 
 /** `group` 是对照组的维度：A 基础、B 上下文、C 写操作、D 异常、E 留出集。 */
 export const CASE_GROUPS = ['A', 'B', 'C', 'D', 'E']
@@ -138,8 +141,66 @@ function checkCase(fileName, raw, seenIds) {
   return errors
 }
 
-/** 夹具目录：`routes.json` 的形状与每条路由的硬约束。 */
-function checkFixtures(fixturesDir) {
+/** 校验一份 routes 文件；返回 `{ errors, routeCount }`。 */
+function checkRoutesFile(routesPath, label, add) {
+  let parsed
+  try {
+    parsed = JSON.parse(readFileSync(routesPath, 'utf8'))
+  } catch (error) {
+    add('fixtures', `routes.json 不是合法 JSON（${describe(error)}）：${routesPath}`)
+    return { errors: [], routeCount: 0 }
+  }
+
+  const routes = Array.isArray(parsed) ? parsed : parsed?.routes
+  if (!Array.isArray(routes)) {
+    add('fixtures', 'routes.json 顶层必须是数组或 { routes: [...] }')
+    return { errors: [], routeCount: 0 }
+  }
+
+  routes.forEach((route, index) => {
+    const key = `${label}routes[${index}]`
+    if (!isPlainObject(route)) {
+      add(key, '必须是对象')
+      return
+    }
+    if (typeof route.path !== 'string' || !route.path.startsWith('/')) {
+      add(`${key}.path`, `必须以 / 开头，实际 ${JSON.stringify(route.path)}`)
+    }
+    if (!isPositiveInteger(route.times)) {
+      add(`${key}.times`, `必须是正整数，实际 ${JSON.stringify(route.times)}`)
+    }
+    if (typeof route.method !== 'string' || route.method.trim().length === 0) {
+      add(`${key}.method`, '必须是非空字符串')
+    }
+    // `query` 只允许声明「参数 → 期望值」的字符串映射：子集匹配靠它，写成数组或嵌套对象就没法比。
+    if (route.query !== undefined) {
+      if (!isPlainObject(route.query)) add(`${key}.query`, '必须是对象')
+      else {
+        for (const [name, value] of Object.entries(route.query)) {
+          if (typeof value !== 'string' && typeof value !== 'number') add(`${key}.query.${name}`, `值必须是字符串或数字，实际 ${JSON.stringify(value)}`)
+        }
+      }
+    }
+    const status = route.response?.status
+    if (!Number.isInteger(status) || status < 100 || status > 599) {
+      add(`${key}.response.status`, `必须是 100–599 的整数，实际 ${JSON.stringify(status)}`)
+    }
+  })
+
+  return { routeCount: routes.length }
+}
+
+/**
+ * 夹具目录：两种布局都认。
+ *
+ * - **单份**：`<fixtures>/routes.json`（S4 期的形状，一 case 一份）。
+ * - **按 case 分目录**：`<fixtures>/<caseId>/routes.json`（资产仓的形状——十条用例放一个目录里，
+ *   每条自己的响应必须隔开，否则改一条会牵连另一条）。
+ *
+ * 按 case 布局下缺哪条 case 的夹具就报哪条：缺夹具的 case 会以空夹具跑，得到一堆 `fixture_missing`，
+ * 那是**跑起来以后**才发现的浪费，lint 阶段就该拦。
+ */
+function checkFixtures(fixturesDir, caseIds = []) {
   const errors = []
   const add = (key, reason) => errors.push({ file: 'fixtures', key, reason })
 
@@ -149,46 +210,23 @@ function checkFixtures(fixturesDir) {
   }
 
   const routesPath = join(fixturesDir, 'routes.json')
-  if (!existsSync(routesPath)) {
-    add('fixtures', `缺少 routes.json：${routesPath}`)
-    return { errors, routeCount: 0 }
+  if (existsSync(routesPath)) {
+    // checkRoutesFile 通过 add 回调把错误写进同一个 errors 数组，只回报 routeCount。
+    const single = checkRoutesFile(routesPath, '', add)
+    return { errors, routeCount: single.routeCount }
   }
 
-  let parsed
-  try {
-    parsed = JSON.parse(readFileSync(routesPath, 'utf8'))
-  } catch (error) {
-    add('fixtures', `routes.json 不是合法 JSON（${describe(error)}）`)
-    return { errors, routeCount: 0 }
+  let routeCount = 0
+  for (const caseId of caseIds) {
+    const caseRoutesPath = join(fixturesDir, caseId, 'routes.json')
+    if (!existsSync(caseRoutesPath)) {
+      add(`${caseId}.routes`, `缺少夹具：${caseRoutesPath}`)
+      continue
+    }
+    const result = checkRoutesFile(caseRoutesPath, `${caseId}.`, add)
+    routeCount += result.routeCount
   }
-
-  const routes = Array.isArray(parsed) ? parsed : parsed?.routes
-  if (!Array.isArray(routes)) {
-    add('fixtures', 'routes.json 顶层必须是数组或 { routes: [...] }')
-    return { errors, routeCount: 0 }
-  }
-
-  routes.forEach((route, index) => {
-    if (!isPlainObject(route)) {
-      add(`routes[${index}]`, '必须是对象')
-      return
-    }
-    if (typeof route.path !== 'string' || !route.path.startsWith('/')) {
-      add(`routes[${index}].path`, `必须以 / 开头，实际 ${JSON.stringify(route.path)}`)
-    }
-    if (!isPositiveInteger(route.times)) {
-      add(`routes[${index}].times`, `必须是正整数，实际 ${JSON.stringify(route.times)}`)
-    }
-    if (typeof route.method !== 'string' || route.method.trim().length === 0) {
-      add(`routes[${index}].method`, '必须是非空字符串')
-    }
-    const status = route.response?.status
-    if (!Number.isInteger(status) || status < 100 || status > 599) {
-      add(`routes[${index}].response.status`, `必须是 100–599 的整数，实际 ${JSON.stringify(status)}`)
-    }
-  })
-
-  return { errors, routeCount: routes.length }
+  return { errors, routeCount }
 }
 
 /**
@@ -223,16 +261,27 @@ export function lintCases({ casesDir, fixturesDir }) {
     errors.push(...checkCase(fileName, raw, seenIds))
   }
 
-  const fixtureResult = checkFixtures(resolvedFixtures)
+  const fixtureResult = checkFixtures(
+    resolvedFixtures,
+    files.map((name) => name.replace(/\.json$/, ''))
+  )
   errors.push(...fixtureResult.errors)
 
   return { errors, caseCount: files.length, fixtureCount: fixtureResult.routeCount }
 }
 
 const USAGE = [
-  '用法：node scripts/eval.mjs --lint --cases <dir> [--fixtures <dir>]',
-  '  --lint       只做静态校验，不连网、不读 capset',
-  '  --fixtures   夹具目录，缺省 <cases>/../fixtures',
+  '用法：',
+  '  node scripts/eval.mjs --lint --cases <dir> [--fixtures <dir>]',
+  '  node scripts/eval.mjs --fast --cases <dir> [--only a,b] [--repeat n] [--concurrency n] [--no-clean]',
+  '  --lint        只做静态校验，不连网、不读 capset',
+  '  --fast        真机跑批：跑非 holdout 的 case，每条 1 次',
+  '  --full        真机跑批：跑全部 case（含 holdout）',
+  '  --only        只跑这些 id（逗号分隔）',
+  '  --repeat      每条跑几次，缺省 1',
+  '  --concurrency 并发 case 数，缺省 4',
+  '  --no-clean    保留临时库（排查用）',
+  '  --fixtures    夹具目录，缺省 <cases>/../fixtures',
 ].join('\n')
 
 function readFlag(argv, name) {
@@ -242,15 +291,161 @@ function readFlag(argv, name) {
   return value === undefined || value.startsWith('--') ? undefined : value
 }
 
-export function main(argv = process.argv.slice(2)) {
+/** 读 case 目录成 spec 数组（`id` 必须与文件名一致，lint 已经保证过了）。 */
+export function loadCases(casesDir) {
+  return readdirSync(resolve(casesDir))
+    .filter((name) => name.endsWith('.json'))
+    .sort()
+    .map((name) => JSON.parse(readFileSync(join(resolve(casesDir), name), 'utf8')))
+}
+
+function formatTable(results) {
+  const rows = [['case', '组', '结果', '工具数', '耗时', 'runs']]
+  for (const result of results) {
+    rows.push([
+      String(result.label ?? result.id),
+      String(result.group ?? ''),
+      result.passed ? 'PASS' : 'FAIL',
+      String(result.tools?.length ?? 0),
+      `${Math.round(result.elapsedMs ?? 0)}ms`,
+      String((result.runs ?? []).length),
+    ])
+  }
+  const widths = rows[0].map((_, index) => Math.max(...rows.map((row) => String(row[index]).length)))
+  return rows
+    .map((row) =>
+      row
+        .map((cell, index) => String(cell).padEnd(widths[index]))
+        .join('  ')
+        .trimEnd()
+    )
+    .join('\n')
+}
+
+/**
+ * `--fast` 的执行路径。
+ *
+ * 顺序有意如此：**先 lint、再 build、最后才烧模型调用**。用例写错时不该先花掉一轮真机成本再报错。
+ */
+async function runCli({ argv, casesDir, fixturesDir }) {
+  const root = resolve(fileURLToPath(new URL('..', import.meta.url)))
+  const resolvedFixtures = resolve(fixturesDir ?? join(dirname(resolve(casesDir)), 'fixtures'))
+  const only = readFlag(argv, '--only')
+    ?.split(',')
+    .map((id) => id.trim())
+    .filter((id) => id.length > 0)
+  const repeat = Number(readFlag(argv, '--repeat') ?? 1)
+  const concurrency = Number(readFlag(argv, '--concurrency') ?? 4)
+  const keepTemp = argv.includes('--no-clean')
+
+  const missing = ['MODEL_BASE_URL', 'MODEL_API_KEY', 'MODEL_ID'].filter((name) => (process.env[name] ?? '').length === 0)
+  if (missing.length > 0) {
+    console.error(`缺少 ${missing.join(', ')}：请先 dot-source 环境（D:\\Code\\hrkj\\capset-water\\.local\\env.ps1）`)
+    return 1
+  }
+
+  const lint = lintCases({ casesDir, fixturesDir: resolvedFixtures })
+  if (lint.errors.length > 0) {
+    for (const error of lint.errors) console.error(`case ${error.file}: ${error.key}: ${error.reason}`)
+    console.error('用例没通过 lint，先修用例再跑批')
+    return 1
+  }
+
+  const all = loadCases(casesDir)
+  // `--fast` 跳过 holdout，`--full` 跑全部（含 holdout）。`--only` 压过两者：显式点名的就该跑。
+  const full = argv.includes('--full')
+  const selected = all.filter((spec) => (only !== undefined ? only.includes(spec.id) : full ? true : spec.holdout !== true))
+  if (selected.length === 0) {
+    console.error('没有可跑的 case（--fast 跳过 holdout、--full 全跑；--only 是否写错了？）')
+    return 1
+  }
+
+  if (needsBuild({ root })) {
+    console.log('dist 比 src 旧，先构建：pnpm --filter @eosway/lodestar-server build')
+    const build = spawnSync('pnpm', ['--filter', '@eosway/lodestar-server', 'build'], { cwd: root, stdio: 'inherit', shell: true })
+    if (build.status !== 0) {
+      console.error(`构建失败：exit ${build.status ?? 'null'}`)
+      return 1
+    }
+  }
+
+  const sha = headSha(root)
+  const buildAt = new Date(statSync(join(root, 'apps/server/dist/main.js')).mtime).toISOString()
+  const model = { MODEL_BASE_URL: process.env.MODEL_BASE_URL, MODEL_API_KEY: process.env.MODEL_API_KEY, MODEL_ID: process.env.MODEL_ID }
+  console.log(
+    `headSha=${sha} buildAt=${buildAt} model=${model.MODEL_ID} capset=${readCapsetVersion() ?? 'unknown'} 模式=${full ? 'full' : 'fast'} 并发=${concurrency} 重复=${repeat}`
+  )
+
+  const startedAt = Date.now()
+  const results = await runSuite(selected, {
+    root,
+    fixturesDir: resolvedFixtures,
+    concurrency,
+    repeat,
+    keepTemp,
+    sha,
+    model,
+    onLog: (line) => console.log(`  ${line}`),
+  })
+
+  const metrics = summarize(results)
+  console.log(`\n${formatTable(results)}\n`)
+  for (const result of results) {
+    for (const failure of result.failures ?? []) console.log(`  ${result.label ?? result.id}: ${failure.key} — ${failure.reason}`)
+  }
+  console.log(
+    `合计 ${metrics.total}：PASS ${metrics.passed} / FAIL ${metrics.failed}（成功率 ${metrics.passRate.toFixed(2)}），用时 ${Date.now() - startedAt}ms`
+  )
+
+  const date = new Date()
+  const day = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
+  // 文件名带上模式：同一天跑 fast 与 full 是两份不同的报告，撞名会互相覆盖。
+  const reportPath = join(root, '.local', 'task', 'evals', `${day}-${sha}-${full ? 'full' : 'fast'}.json`)
+  mkdirSync(dirname(reportPath), { recursive: true })
+  writeFileSync(
+    reportPath,
+    JSON.stringify(
+      {
+        headSha: sha,
+        buildAt,
+        mode: full ? 'full' : 'fast',
+        ...describeEnvironment(model),
+        cases: results.map((result) => ({
+          id: result.id,
+          label: result.label,
+          group: result.group,
+          passed: result.passed,
+          failures: result.failures ?? [],
+          tools: result.tools ?? [],
+          elapsedMs: result.elapsedMs ?? 0,
+          runs: result.runs ?? [],
+          statuses: result.statuses ?? [],
+          usage: result.usage ?? [],
+        })),
+        metrics,
+      },
+      null,
+      2
+    ),
+    'utf8'
+  )
+  console.log(`汇总已写入 ${reportPath}`)
+  return metrics.failed === 0 ? 0 : 1
+}
+
+export async function main(argv = process.argv.slice(2)) {
   const casesDir = readFlag(argv, '--cases')
   const fixturesDir = readFlag(argv, '--fixtures')
   const lint = argv.includes('--lint')
+  const fast = argv.includes('--fast')
+  const full = argv.includes('--full')
 
-  if (!lint || casesDir === undefined) {
+  if (casesDir === undefined || (!lint && !fast && !full)) {
     console.error(USAGE)
     return 2
   }
+
+  if (fast || full) return runCli({ argv, casesDir, fixturesDir })
 
   const { errors, caseCount, fixtureCount } = lintCases({ casesDir, fixturesDir })
   if (errors.length > 0) {
@@ -266,5 +461,7 @@ export function main(argv = process.argv.slice(2)) {
 // 只在被直接执行时跑主流程：被 import 时（测试里）不要读 argv。
 const invokedDirectly = process.argv[1] !== undefined && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url))
 if (invokedDirectly) {
-  process.exitCode = main()
+  main().then((code) => {
+    process.exitCode = code
+  })
 }

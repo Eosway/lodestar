@@ -82,6 +82,15 @@ export function createStub(routes = [], options = {}) {
 
   /** key → 该键下的声明（按声明顺序）。每条自己记已消费次数。 */
   const queue = new Map()
+  /**
+   * 声明了 `query` 的路由走「参数子集」匹配：path 只比路径，query 逐项相等，**未声明的参数忽略**。
+   *
+   * 为什么需要它：真实请求的 query 里有页码、排序、分页大小这些由模型或绑定自己填的值，
+   * 想用整串精确相等去钉住一条夹具，等于把「夹具」写成「预言」——模型换成 pageSize=20 就全 miss。
+   * 反过来，如果所有路由都按参数子集匹配，「一期 3 号泵 / 二期 3 号泵」这种只差一个参数的用例就分不开。
+   * 所以两种模式**并存且显式**：不写 `query` 就还是原来的整串精确匹配，写了才放宽。
+   */
+  const subsetEntries = []
   for (const route of routes) {
     const entry = {
       method: String(route.method).toUpperCase(),
@@ -89,11 +98,39 @@ export function createStub(routes = [], options = {}) {
       times: Number.isInteger(route.times) ? route.times : 1,
       response: route.response ?? { status: 200, body: undefined },
       consumed: 0,
+      query: route.query === undefined ? undefined : { ...route.query },
+    }
+    if (entry.query !== undefined) {
+      subsetEntries.push(entry)
+      continue
     }
     const key = keyOf(entry.method, entry.path)
     const existing = queue.get(key)
     if (existing === undefined) queue.set(key, [entry])
     else existing.push(entry)
+  }
+
+  /** 路径 + query 子集是否匹配；返回用于计数与报错的规范化键。 */
+  function matchSubset(method, url) {
+    const parsed = new URL(url, 'http://stub.invalid')
+    let matchedButUsed = false
+    for (const entry of subsetEntries) {
+      if (entry.method !== method) continue
+      if (entry.path !== parsed.pathname) continue
+      const declared = Object.entries(entry.query)
+      const matched = declared.every(([name, value]) => parsed.searchParams.get(name) === String(value))
+      if (!matched) continue
+      // 同键多条按声明顺序消费：跳过已用完的那条继续往后找，而不是当场判「耗尽」。
+      // （第一版在这里直接返回第一条命中，于是「先回空、再回数据」的第二条永远吃不到，
+      //   表现成 fixture_exhausted——错的是匹配器，不是夹具。）
+      if (entry.consumed >= entry.times) {
+        matchedButUsed = true
+        continue
+      }
+      const normalized = declared.length === 0 ? '' : `?${declared.map(([name, value]) => `${name}=${value}`).join('&')}`
+      return { entry, key: `${method} ${entry.path}${normalized}` }
+    }
+    return matchedButUsed ? { exhausted: true } : undefined
   }
 
   const counters = { hits: {}, exhausts: 0, misses: [] }
@@ -133,6 +170,22 @@ export function createStub(routes = [], options = {}) {
 
     if (entries !== undefined) {
       // 声明过这个键，但次数用完了：夹具不够，不是路径写错。
+      counters.exhausts += 1
+      hits.push({ method, path, status: 409, outcome: 'exhausted' })
+      writeJson(res, 409, { error: 'fixture_exhausted', method, path })
+      return
+    }
+
+    // 参数子集匹配放在整串精确之后：显式写了整串的路由永远优先，不会被宽松路由抢走。
+    const subset = matchSubset(method, path)
+    if (subset?.entry !== undefined) {
+      subset.entry.consumed += 1
+      // 计数仍按原始 URL 记（一次请求一条 hit）：另记一份规范化键会让总数与请求数对不上。
+      hits.push({ method, path: subset.entry.path, query: subset.entry.query, status: subset.entry.response.status, outcome: 'fixture' })
+      writeJson(res, subset.entry.response.status, subset.entry.response.body)
+      return
+    }
+    if (subset?.exhausted === true) {
       counters.exhausts += 1
       hits.push({ method, path, status: 409, outcome: 'exhausted' })
       writeJson(res, 409, { error: 'fixture_exhausted', method, path })

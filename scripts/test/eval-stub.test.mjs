@@ -150,3 +150,28 @@ test('S6b 录制出的 routes 可直接喂回 createStub（回放与录制同一
   assert.deepEqual(await (await fetch(`${replay.url}/device?current=1`)).json(), { error: 0, echo: '/device?current=1' })
   assert.equal(replay.snapshot().misses.length, 0)
 })
+
+test('S7 声明 query 的路由按参数子集匹配：多余参数忽略，只差一个参数的两条分得开', async (t) => {
+  const { stub, base } = await startStub(t, [
+    { method: 'GET', path: '/PumpWarningData', query: { deviceCode: 'SN-3' }, times: 1, response: { status: 200, body: { who: 'pump-3' } } },
+    { method: 'GET', path: '/PumpWarningData', query: { deviceCode: 'SN-4' }, times: 1, response: { status: 200, body: { who: 'pump-4' } } },
+  ])
+
+  // 真实请求会带 pageSize/current 这类模型或绑定的默认值：它们必须被忽略。
+  assert.deepEqual(await (await fetch(`${base}/PumpWarningData?deviceCode=SN-4&pageSize=10&current=1`)).json(), { who: 'pump-4' })
+  assert.deepEqual(await (await fetch(`${base}/PumpWarningData?deviceCode=SN-3&pageSize=20`)).json(), { who: 'pump-3' })
+  assert.deepEqual(stub.snapshot().misses, [])
+
+  // 没声明过的参数值仍然是 miss：子集匹配不等于「这个 path 什么都接」。
+  assert.equal((await fetch(`${base}/PumpWarningData?deviceCode=SN-9`)).status, 404)
+})
+
+test('S8 整串精确的路由优先于子集路由（显式压过宽松）', async (t) => {
+  const { base } = await startStub(t, [
+    { method: 'GET', path: '/device', query: {}, times: 1, response: { status: 200, body: { from: 'subset' } } },
+    { method: 'GET', path: '/device?sn=EXACT', times: 1, response: { status: 200, body: { from: 'exact' } } },
+  ])
+
+  assert.deepEqual(await (await fetch(`${base}/device?sn=EXACT`)).json(), { from: 'exact' })
+  assert.deepEqual(await (await fetch(`${base}/device?sn=OTHER&pageSize=5`)).json(), { from: 'subset' })
+})

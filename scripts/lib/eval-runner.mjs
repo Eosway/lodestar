@@ -1,0 +1,611 @@
+/**
+ * 跑批执行与判分：把「一条 case」变成「起 server → 建会话 → 跑轮 → 轮询终态 → 取条目 → 判分 → 失败留证」。
+ *
+ * 三条设计取舍，都是被真机坑出来的：
+ *
+ * 1. **终态只认 `GET /runs/:id`**。`run.end` 是事件流里的通知，它到得早、也到得晚；拿它当终态，
+ *    迟到的 `tool.end` 会被算到下一轮，而「超时」会被误判成「断言失败」——两者的处理完全不同。
+ * 2. **每个 case 一个临时库、一个随机端口、一个 stub**。共用库会让「第二次跑」读到上一次的会话，
+ *    于是并发与重复都在测同一份状态，看着全绿其实什么都没验。
+ * 3. **`stub.misses`/`exhausts` 是非零就判失败**。后端 404 时模型往往还能编出一段像样的答复，
+ *    「run completed」根本不能证明工具跑通了；夹具没配上必须红，且把 `fixture_missing: GET /xxx` 打出来。
+ *
+ * 判分是纯函数（`judgeCase`），起 server 与轮询是副作用——这样判分逻辑可以在没有模型的情况下被测。
+ */
+
+import { spawn, spawnSync } from 'node:child_process'
+import { createServer } from 'node:net'
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { join, resolve } from 'node:path'
+import { tmpdir } from 'node:os'
+
+import { createStub } from './eval-stub.mjs'
+
+/**
+ * 线上状态值是首字母大写的（`packages/lodestar-spec/src/status.ts:41` 的 `TERMINAL_STATUSES`），
+ * 用例里写的是小写（`lint` 只认 `completed|failed|cancelled`）。两边都留着不是重复：
+ * 前者是 wire 值，后者是人写进 JSON 的词——判分时统一按小写比。
+ */
+export const RUN_TERMINAL_STATUSES = ['Completed', 'Failed', 'Cancelled', 'Expired']
+
+/** dev 身份默认权限：跑写类用例需要 `device:write`，只给 `alarm:read` 会让工具调用直接 PERMISSION_DENIED。 */
+export const DEFAULT_ACTOR_PERMISSIONS = [
+  'alarm:read',
+  'pipe:read',
+  'device:read',
+  'device:write',
+  'pump:read',
+  'waterMeter:read',
+  'waterQuality:read',
+  'leakage:read',
+  'inspection:read',
+  'region:read',
+  'waterworks:read',
+  'ui:navigate',
+].join(',')
+
+const DEFAULT_CAPSET_DIR = 'D:\\Code\\hrkj\\capset-water'
+const DEFAULT_POLL_INTERVAL_MS = 200
+const DEFAULT_TURN_TIMEOUT_MS = 120_000
+const READY_TIMEOUT_MS = 30_000
+const STDERR_TAIL_LINES = 200
+
+function sleep(ms) {
+  return new Promise((done) => setTimeout(done, ms))
+}
+
+function nowStamp() {
+  return new Date().toISOString().replace(/[:.]/g, '-')
+}
+
+/** 取仓库短 sha；不是 git 工作树时回 `unknown`（不抛：跑批不该因为取不到 sha 而停下）。 */
+export function headSha(root) {
+  const result = spawnSync('git', ['rev-parse', '--short', 'HEAD'], { cwd: root, encoding: 'utf8' })
+  const sha = (result.stdout ?? '').trim()
+  return sha.length > 0 ? sha : 'unknown'
+}
+
+/**
+ * dist 是否比 src 旧。判据是「有 src 文件的 mtime 严格晚于入口文件」——
+ * 只比目录 mtime 会漏掉「改了文件但目录没动」的情况。
+ */
+export function needsBuild({ root, entry = 'apps/server/dist/main.js', srcDir = 'apps/server/src' }) {
+  const entryPath = resolve(root, entry)
+  if (!existsSync(entryPath)) return true
+  const entryMtime = statSync(entryPath).mtimeMs
+  const srcPath = resolve(root, srcDir)
+  if (!existsSync(srcPath)) return false
+  const stack = [srcPath]
+  while (stack.length > 0) {
+    const current = stack.pop()
+    for (const name of readdirSync(current)) {
+      const path = join(current, name)
+      const stats = statSync(path)
+      if (stats.isDirectory()) {
+        stack.push(path)
+        continue
+      }
+      if (stats.mtimeMs > entryMtime) return true
+    }
+  }
+  return false
+}
+
+/** 让内核自己挑一个空闲端口：先 listen(0) 再立刻关掉，避免与并发 case 抢同一个号。 */
+export async function freePort() {
+  const probe = createServer()
+  await new Promise((done, fail) => {
+    probe.once('error', fail)
+    probe.listen(0, '127.0.0.1', done)
+  })
+  const { port } = probe.address()
+  await new Promise((done) => probe.close(done))
+  return port
+}
+
+async function requestJson(url, init = {}, timeoutMs = 10_000) {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  try {
+    const response = await fetch(url, { ...init, signal: controller.signal })
+    const text = await response.text()
+    let body
+    try {
+      body = text.length > 0 ? JSON.parse(text) : undefined
+    } catch {
+      body = undefined
+    }
+    return { status: response.status, body, text }
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/** 轮询 `/capabilities` 直到 200；超时把服务端 stderr 尾部带出来（否则只看到「起不来」）。 */
+export async function waitForReady({ baseUrl, timeoutMs = READY_TIMEOUT_MS, getStderr = () => '', intervalMs = 100, isAlive = () => true }) {
+  const deadline = Date.now() + timeoutMs
+  let lastError = 'not attempted'
+  while (Date.now() < deadline) {
+    // 进程已经退出就别再等到超时：起不来与起得慢是两件事，前者要立刻报 stderr。
+    if (!isAlive()) {
+      throw new Error(`服务进程已退出（最后一次探测：${lastError}）`)
+    }
+    try {
+      const probe = await requestJson(`${baseUrl}/capabilities`, {}, 2000)
+      if (probe.status === 200) return probe.body
+      lastError = `HTTP ${probe.status}`
+    } catch (error) {
+      lastError = String(error?.message ?? error)
+    }
+    await sleep(intervalMs)
+  }
+  const tail = getStderr().split('\n').slice(-20).join('\n')
+  throw new Error(`服务 30s 内没有就绪（最后一次：${lastError}）\n--- server stderr（末 20 行）---\n${tail}`)
+}
+
+/**
+ * dist 新鲜度：缺入口或任一 src 更新就构建。
+ *
+ * 放在 runner 里而不是 CLI 里：任何调用方（测试、将来的 `--full`）起 server 前都该过这一关，
+ * 否则「跑了半天的其实是三天前的产物」这种事故只会由报告上的数字来揭发。
+ */
+export function ensureBuilt({ root, onLog = () => {} }) {
+  if (!needsBuild({ root })) return false
+  onLog('dist 比 src 旧，先构建：pnpm --filter @eosway/lodestar-server build')
+  const build = spawnSync('pnpm', ['--filter', '@eosway/lodestar-server', 'build'], { cwd: root, stdio: 'inherit', shell: true })
+  if (build.status !== 0) throw new Error(`构建失败：exit ${build.status ?? 'null'}`)
+  return true
+}
+
+/**
+ * 起一个内核进程：独立临时库 + 随机端口 + 指向 stub 的后端。
+ *
+ * 临时库路径启动前**断言不存在**；存在就删整个目录（不复用，并在日志写 `fresh db`）——
+ * 复用会让「第二次跑」读到上一次的会话，重复与并发就都测不出东西了。
+ */
+export async function startServer(options) {
+  const {
+    root,
+    caseId,
+    tempRoot = join(tmpdir(), 'lodestar-eval'),
+    capsetDir = process.env.LODESTAR_EVAL_CAPSET ?? DEFAULT_CAPSET_DIR,
+    stubUrl,
+    model,
+    env = {},
+    onLog = () => {},
+    entry = 'apps/server/dist/main.js',
+    cleanOnFailure = true,
+  } = options
+
+  const safeCaseId = String(caseId).replace(/[^\w.-]/g, '_')
+  const dir = join(tempRoot, `${safeCaseId}-${nowStamp()}-${Math.random().toString(36).slice(2, 8)}`)
+  const dbPath = join(dir, 'db.sqlite')
+  if (existsSync(dbPath)) {
+    rmSync(dir, { recursive: true, force: true })
+    onLog(`fresh db（旧库已删除）: ${dbPath}`)
+  }
+  mkdirSync(dir, { recursive: true })
+  if (existsSync(dbPath)) throw new Error(`临时库路径本应不存在：${dbPath}`)
+  onLog(`fresh db: ${dbPath}`)
+
+  const port = await freePort()
+  const baseUrl = `http://127.0.0.1:${port}`
+  const logPath = join(dir, 'server.log')
+
+  const child = spawn(process.execPath, [entry], {
+    cwd: root,
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: {
+      ...process.env,
+      ...model,
+      ...env,
+      LODESTAR_DB_PATH: dbPath,
+      BACKEND_BASE_URL: stubUrl,
+      PORT: String(port),
+      IDENTITY_MODE: 'dev',
+      CAPSET_DIR: capsetDir,
+      LODESTAR_WRITE_TOOLS: 'on',
+      LODESTAR_RUN_TIMEOUT_MS: '180000',
+      ACTOR_PERMISSIONS: process.env.ACTOR_PERMISSIONS ?? DEFAULT_ACTOR_PERMISSIONS,
+    },
+  })
+
+  const stderrLines = []
+  const appendStderr = (chunk) => {
+    for (const line of String(chunk).split('\n')) {
+      if (line.length === 0) continue
+      stderrLines.push(line)
+      if (stderrLines.length > STDERR_TAIL_LINES) stderrLines.shift()
+    }
+  }
+  let stdoutTail = ''
+  child.stderr.on('data', appendStderr)
+  child.stdout.on('data', (chunk) => {
+    stdoutTail = (stdoutTail + String(chunk)).slice(-4000)
+  })
+  child.on('error', (error) => appendStderr(`spawn error: ${String(error?.message ?? error)}`))
+
+  const getStderr = () => stderrLines.join('\n')
+  const stop = async () => {
+    if (child.exitCode !== null || child.signalCode !== null) return
+    child.kill('SIGTERM')
+    const exited = await Promise.race([new Promise((done) => child.once('exit', () => done(true))), sleep(3000).then(() => false)])
+    if (!exited && child.exitCode === null) {
+      child.kill('SIGKILL')
+      await Promise.race([new Promise((done) => child.once('exit', done)), sleep(3000)])
+    }
+  }
+
+  try {
+    await waitForReady({ baseUrl, getStderr, isAlive: () => child.exitCode === null && child.signalCode === null })
+  } catch (error) {
+    writeFileSync(logPath, `${getStderr()}\n--- stdout ---\n${stdoutTail}\n`, 'utf8')
+    await stop()
+    // 起不来的那次也要清场：否则每失败一次就有一个几十 KB 的库目录留在 temp 里，
+    // 排查时还要先分辨「这次失败留的」和「上次失败留的」。
+    if (cleanOnFailure) rmSync(dir, { recursive: true, force: true })
+    // 带上 cause：R6 要能分辨「起不来」与「起得慢」，原始错误里才有那一层。
+    throw new Error(`${error.message}\n--- server stderr（末 20 行）---\n${getStderr().split('\n').slice(-20).join('\n')}`, { cause: error })
+  }
+
+  return {
+    baseUrl,
+    port,
+    dbPath,
+    dir,
+    logPath,
+    pid: child.pid,
+    getStderr,
+    async flushLog() {
+      writeFileSync(logPath, `${getStderr()}\n--- stdout ---\n${stdoutTail}\n`, 'utf8')
+    },
+    stop,
+  }
+}
+
+export async function createConversation({ baseUrl, title }) {
+  const response = await requestJson(`${baseUrl}/conversations`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ title }),
+  })
+  if (response.status !== 201 && response.status !== 200) {
+    throw new Error(`建会话失败：HTTP ${response.status} ${response.text.slice(0, 200)}`)
+  }
+  return response.body.conversationId
+}
+
+/** 提交一轮。非 202 时把错误体原样带出（`conversation_busy`、`context_overflow` 都要能看见）。 */
+export async function submitRun({ baseUrl, input, conversationId }) {
+  const response = await requestJson(`${baseUrl}/runs`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ input, conversationId }),
+  })
+  if (response.status !== 202) {
+    const code = response.body?.error ?? 'unknown'
+    throw new Error(`提交轮次失败：HTTP ${response.status} ${code}；${response.text.slice(0, 300)}`)
+  }
+  return response.body.runId
+}
+
+/**
+ * 轮询终态。超时抛带 `last status` 的错误——这一句是 R3 的全部内容：
+ * 超时必须表现为「超时」，不能变成「断言失败」。
+ */
+export async function pollRun({ baseUrl, runId, timeoutMs = DEFAULT_TURN_TIMEOUT_MS, intervalMs = DEFAULT_POLL_INTERVAL_MS }) {
+  const startedAt = Date.now()
+  let last = 'unknown'
+  while (Date.now() - startedAt <= timeoutMs) {
+    const response = await requestJson(`${baseUrl}/runs/${runId}`, {}, 5000)
+    if (response.status === 200 && response.body?.run !== undefined) {
+      last = response.body.run.status
+      if (RUN_TERMINAL_STATUSES.includes(last)) {
+        return { run: response.body.run, usage: response.body.usage, waitedMs: Date.now() - startedAt }
+      }
+    } else if (response.status !== 200) {
+      last = `HTTP ${response.status}`
+    }
+    await sleep(intervalMs)
+  }
+  throw new Error(`poll timeout after ${Date.now() - startedAt}ms, last status=${last}`)
+}
+
+/** 翻页取全量条目：`afterSeq` 缺省即可（服务端缺省 -1），显式传 -1 会 400。 */
+export async function fetchItems({ baseUrl, conversationId, limit = 200 }) {
+  const collected = []
+  let afterSeq
+  for (let page = 0; page < 50; page += 1) {
+    const query = afterSeq === undefined ? `?limit=${limit}` : `?afterSeq=${afterSeq}&limit=${limit}`
+    const response = await requestJson(`${baseUrl}/conversations/${conversationId}/items${query}`, {}, 5000)
+    if (response.status !== 200) throw new Error(`取条目失败：HTTP ${response.status} ${response.text.slice(0, 200)}`)
+    const items = response.body.items ?? []
+    collected.push(...items)
+    const nextAfter = response.body.nextAfter
+    if (nextAfter === null || nextAfter === undefined || items.length === 0) break
+    afterSeq = nextAfter
+  }
+  return collected
+}
+
+function toolNames(items) {
+  return items
+    .filter((item) => item.type === 'function_call')
+    .sort((left, right) => left.seq - right.seq)
+    .map((item) => item.payload?.name)
+    .filter((name) => typeof name === 'string')
+}
+
+function lastAssistantText(items) {
+  const messages = items.filter((item) => item.type === 'message' && item.role === 'assistant')
+  const last = messages[messages.length - 1]
+  return typeof last?.payload?.content === 'string' ? last.payload.content : ''
+}
+
+/**
+ * 判分（纯函数）。`expect` 作用在**最后一轮**：前面几轮是给上下文用的，只有最后一轮的答复
+ * 才是这条 case 的结论。
+ *
+ * 失败项带 `key`，与 lint 的键名同形（`expect.replyMustContain`），报告里能直接对上。
+ */
+export function judgeCase({ expect = {}, turns = [], stubCounters = { misses: [], exhausts: 0 } }) {
+  const failures = []
+  const fail = (key, reason) => failures.push({ key, reason })
+
+  const lastTurn = turns[turns.length - 1]
+  const turnItems = lastTurn?.items ?? []
+  const called = toolNames(turnItems)
+  const calledSet = new Set(called)
+  const reply = lastAssistantText(turnItems)
+
+  for (const name of expect.toolsMustCall ?? []) {
+    if (!calledSet.has(name)) fail(`expect.toolsMustCall[${name}]`, `未调用；实际调用 ${called.length === 0 ? '（无）' : called.join(', ')}`)
+  }
+  const forbidden = (expect.toolsMustNotCall ?? []).filter((name) => calledSet.has(name))
+  if (forbidden.length > 0) fail('expect.toolsMustNotCall', `不应调用但调用了：${forbidden.join(', ')}`)
+
+  for (const needle of expect.replyMustContain ?? []) {
+    if (!reply.includes(needle)) fail(`expect.replyMustContain[${needle}]`, `答复里没有该子串；答复 ${reply.length} 字：${reply.slice(0, 120)}`)
+  }
+  for (const needle of expect.replyMustNotContain ?? []) {
+    if (reply.includes(needle)) fail(`expect.replyMustNotContain[${needle}]`, `答复里出现了不该出现的子串；答复 ${reply.length} 字`)
+  }
+
+  if (expect.status !== undefined) {
+    const statuses = lastTurn?.statuses ?? []
+    for (const status of statuses) {
+      if (String(status).toLowerCase() !== String(expect.status).toLowerCase()) fail('expect.status', `期望 ${expect.status}，实际 ${status}`)
+    }
+    if (statuses.length === 0) fail('expect.status', '该轮没有可判的 run 终态')
+  }
+
+  if (expect.runsInTurn !== undefined && (lastTurn?.runIds ?? []).length !== expect.runsInTurn) {
+    fail('expect.runsInTurn', `期望 ${expect.runsInTurn} 个 run，实际 ${(lastTurn?.runIds ?? []).length}`)
+  }
+
+  // 夹具漏配：run 可能照样 completed，但这一轮的结果不可信。
+  const misses = stubCounters.misses ?? []
+  for (const miss of misses) fail('fixture', `fixture_missing: ${miss.method} ${miss.path}`)
+  if ((stubCounters.exhausts ?? 0) > 0) fail('fixture', `fixture_exhausted: ${stubCounters.exhausts} 次（夹具次数不够）`)
+
+  return { passed: failures.length === 0, failures, tools: called, reply }
+}
+
+/**
+ * 读一条 case 的夹具：先看 `<fixtures>/routes.json`（一 case 一份），再退到 `<fixtures>/<caseId>/routes.json`
+ * （资产仓的形状：十条用例共用一个 fixtures 根，每条一个子目录）。
+ *
+ * 找不到就返回空数组而不是抛错——「没配夹具」与「夹具坏了」是两件事：前者跑出来的 misses 会说明它，
+ * 后者必须当场炸。但空数组意味着**必然全 miss**，所以 lint 阶段就要拦（见 `scripts/eval.mjs` 的 checkFixtures）。
+ */
+function readRoutes(fixturesDir, caseId) {
+  const candidates = [join(fixturesDir, 'routes.json'), join(fixturesDir, String(caseId), 'routes.json')]
+  const routesPath = candidates.find((candidate) => existsSync(candidate))
+  if (routesPath === undefined) return []
+  const parsed = JSON.parse(readFileSync(routesPath, 'utf8'))
+  const routes = Array.isArray(parsed) ? parsed : parsed?.routes
+  if (!Array.isArray(routes)) throw new Error(`routes.json 形状不对：${routesPath}`)
+  return routes
+}
+
+function writeEvidence({ root, sha, caseId, caseSpec, items, turns, stub, server }) {
+  const dir = join(root, '.local', 'task', 'evals', 'failures', sha, caseId)
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(join(dir, 'case.json'), JSON.stringify(caseSpec, null, 2), 'utf8')
+  writeFileSync(join(dir, 'items.json'), JSON.stringify(items, null, 2), 'utf8')
+  writeFileSync(join(dir, 'turns.json'), JSON.stringify(turns, null, 2), 'utf8')
+  writeFileSync(join(dir, 'stub.json'), JSON.stringify(stub, null, 2), 'utf8')
+  writeFileSync(join(dir, 'server.log'), `${server.getStderr().split('\n').slice(-STDERR_LINES_EVIDENCE).join('\n')}\n`, 'utf8')
+  return dir
+}
+
+const STDERR_LINES_EVIDENCE = 200
+
+/**
+ * 跑一条 case：起 stub → 起 server → 逐轮 → 取条目 → 判分 → 失败留证 → 拆。
+ *
+ * `stub` 在整条 case 内共用一个：计数器是**跨轮累积**的，漏配发生在哪一轮都能被抓到。
+ */
+export async function runCase(caseSpec, options) {
+  const {
+    root,
+    fixturesDir,
+    tempRoot,
+    keepTemp = false,
+    onLog = () => {},
+    sha = headSha(root),
+    model = {},
+    env = {},
+    turnTimeoutMs = caseSpec.timeoutMs ?? DEFAULT_TURN_TIMEOUT_MS,
+  } = options
+
+  const routes = readRoutes(fixturesDir, caseSpec.id)
+  ensureBuilt({ root, onLog })
+  const stub = createStub(routes)
+  await stub.ready
+  onLog(`stub on ${stub.url}（${routes.length} 条路由）`)
+
+  let server
+  const turns = []
+  try {
+    server = await startServer({ root, caseId: caseSpec.id, tempRoot, stubUrl: stub.url, model, env, onLog, cleanOnFailure: !keepTemp })
+    onLog(`server on ${server.baseUrl}（db ${server.dbPath}）`)
+
+    const conversationId = await createConversation({ baseUrl: server.baseUrl, title: caseSpec.id })
+    for (const [index, turn] of caseSpec.turns.entries()) {
+      const before = (await fetchItems({ baseUrl: server.baseUrl, conversationId })).length
+      const startedAt = Date.now()
+      const runId = await submitRun({ baseUrl: server.baseUrl, input: turn.input, conversationId })
+      let polled
+      try {
+        polled = await pollRun({ baseUrl: server.baseUrl, runId, timeoutMs: turnTimeoutMs })
+      } catch (error) {
+        turns.push({
+          index,
+          input: turn.input,
+          runIds: [runId],
+          statuses: [],
+          elapsedMs: Date.now() - startedAt,
+          tools: [],
+          reply: '',
+          error: String(error.message),
+        })
+        throw Object.assign(error, { turnIndex: index })
+      }
+      const allItems = await fetchItems({ baseUrl: server.baseUrl, conversationId })
+      const turnItems = allItems.slice(before)
+      const elapsedMs =
+        polled.run.startedAt !== undefined && polled.run.endedAt !== undefined
+          ? Date.parse(polled.run.endedAt) - Date.parse(polled.run.startedAt)
+          : Date.now() - startedAt
+      turns.push({
+        index,
+        input: turn.input,
+        runIds: [runId],
+        statuses: [polled.run.status],
+        elapsedMs,
+        waitedMs: polled.waitedMs,
+        tools: toolNames(turnItems),
+        reply: lastAssistantText(turnItems),
+        usage: polled.usage,
+        items: turnItems,
+      })
+      onLog(`turn ${index + 1}/${caseSpec.turns.length}: ${polled.run.status}，${elapsedMs}ms，工具 ${toolNames(turnItems).length} 次`)
+    }
+
+    const items = await fetchItems({ baseUrl: server.baseUrl, conversationId })
+    const judgement = judgeCase({ expect: caseSpec.expect, turns, stubCounters: stub.snapshot() })
+    const result = {
+      id: caseSpec.id,
+      group: caseSpec.group,
+      passed: judgement.passed,
+      failures: judgement.failures,
+      tools: judgement.tools,
+      elapsedMs: turns.reduce((sum, turn) => sum + (turn.elapsedMs ?? 0), 0),
+      runs: turns.flatMap((turn) => turn.runIds),
+      statuses: turns.flatMap((turn) => turn.statuses),
+      dbPath: server.dbPath,
+      freshDb: true,
+      turns,
+      stub: stub.snapshot(),
+      usage: turns.map((turn) => turn.usage).filter(Boolean),
+      conversationId,
+    }
+
+    if (!result.passed) {
+      await server.flushLog()
+      result.evidenceDir = writeEvidence({
+        root,
+        sha,
+        caseId: caseSpec.id,
+        caseSpec,
+        items,
+        turns: turns.map(({ items: _items, ...rest }) => rest),
+        stub: stub.snapshot(),
+        server,
+      })
+    }
+    return result
+  } finally {
+    if (server !== undefined) {
+      await server.flushLog()
+      await server.stop()
+      if (!keepTemp) rmSync(server.dir, { recursive: true, force: true })
+    }
+    await stub.close()
+  }
+}
+
+/** 汇总指标：四个数（成功率为 0/1 也照给）。 */
+export function summarize(results) {
+  const total = results.length
+  const passed = results.filter((result) => result.passed).length
+  const failed = total - passed
+  return { total, passed, failed, passRate: total === 0 ? 0 : passed / total }
+}
+
+/** 并发跑多条 case；`--concurrency 1` 与 `n` 的结果集必须一致（顺序可以不同）。 */
+export async function runSuite(caseSpecs, options) {
+  const { concurrency = 4, repeat = 1, onLog = () => {} } = options
+  const jobs = []
+  for (const spec of caseSpecs) {
+    for (let round = 0; round < repeat; round += 1) jobs.push({ spec, round })
+  }
+  const results = []
+  let cursor = 0
+  const worker = async () => {
+    while (cursor < jobs.length) {
+      const job = jobs[cursor]
+      cursor += 1
+      const label = repeat > 1 ? `${job.spec.id}#${job.round + 1}` : job.spec.id
+      try {
+        const result = await runCase(job.spec, { ...options, onLog })
+        results.push({ ...result, round: job.round, label })
+        onLog(`${result.passed ? 'PASS' : 'FAIL'} ${label}`)
+      } catch (error) {
+        results.push({
+          id: job.spec.id,
+          group: job.spec.group,
+          passed: false,
+          round: job.round,
+          label,
+          failures: [{ key: 'run', reason: String(error.message ?? error) }],
+          tools: [],
+          elapsedMs: 0,
+          runs: [],
+        })
+        onLog(`FAIL ${label}: ${error.message ?? error}`)
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: Math.max(1, Math.min(concurrency, jobs.length)) }, () => worker()))
+  return results
+}
+
+/** 报告里的模型/网关/能力集元信息（不打印密钥）。 */
+/**
+ * capset 版本：显式 env 优先，其次读 `<CAPSET_DIR>/capset.json` 的 `version`，读不到就 `null`。
+ *
+ * 为什么不把「读不到」当错误：这一栏是**报告的可比性**用的（换了一版 capset，前后两份报告不能直接比），
+ * 缺了它报告仍然有意义，只是要标注「版本未知」；为此让整轮跑批失败是不划算的。
+ */
+export function readCapsetVersion(capsetDir = process.env.LODESTAR_EVAL_CAPSET ?? DEFAULT_CAPSET_DIR) {
+  const fromEnv = (process.env.LODESTAR_EVAL_CAPSET_VERSION ?? '').trim()
+  if (fromEnv.length > 0) return fromEnv
+  try {
+    const parsed = JSON.parse(readFileSync(join(capsetDir, 'capset.json'), 'utf8'))
+    return typeof parsed.version === 'string' ? parsed.version : null
+  } catch {
+    return null
+  }
+}
+
+export function describeEnvironment(model = {}) {
+  const capsetDir = process.env.LODESTAR_EVAL_CAPSET ?? DEFAULT_CAPSET_DIR
+  return {
+    model: model.MODEL_ID ?? process.env.MODEL_ID ?? null,
+    gateway: model.MODEL_BASE_URL ?? process.env.MODEL_BASE_URL ?? null,
+    capsetVersion: readCapsetVersion(capsetDir),
+    capsetDir,
+  }
+}
