@@ -223,8 +223,6 @@
               "ITEM_NOT_FOUND",
               "APPROVAL_NOT_FOUND",
               "APPROVAL_ALREADY_DECIDED",
-              "TOOL_NOT_FOUND",
-              "INVALID_ARGUMENTS",
               "CONTEXT_OVERFLOW",
               "RUN_CANCELLED",
               "USER_REJECTED"

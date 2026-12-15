@@ -119,9 +119,15 @@ describe('schema enums match the TS constants', () => {
     expect(enumAt(bindingSchema, 'properties', 'request', 'properties', 'method', 'enum')).toEqual([...spec.HTTP_METHODS])
   })
 
-  it('tool.retry.retryableCodes matches ERROR_CODES exactly', () => {
+  it('tool.retry.retryableCodes is a subset of ERROR_CODES, without the codes a retry can never fix', () => {
     // 手写枚举无法引用 TS 常量，所以用这条用例钉死：加码漏改 schema 时这里红。
-    expect(enumAt(toolSchema, '$defs', 'retry', 'properties', 'retryableCodes', 'items', 'enum')).toEqual([...spec.ERROR_CODES])
+    const declared = enumAt(toolSchema, '$defs', 'retry', 'properties', 'retryableCodes', 'items', 'enum')
+    for (const code of declared) expect(spec.ERROR_CODES).toContain(code)
+    // 刻意**不是**全集：`TOOL_NOT_FOUND`（工具压根不存在）与 `INVALID_ARGUMENTS`（入参已被拒）
+    // 重试永远不会成功，允许资产声明它们等于给无意义的重试开口子——别把这两个码「补齐」回来。
+    expect(declared).not.toContain('TOOL_NOT_FOUND')
+    expect(declared).not.toContain('INVALID_ARGUMENTS')
+    expect(declared).toHaveLength(spec.ERROR_CODES.length - 2)
   })
 
   it('capset.sources.method', () => {
@@ -205,6 +211,14 @@ describe('tool schema conditional rules', () => {
 
   it('write kinds cannot use C1 granularity', () => {
     expect(validate(withBase({ kind: 'business.command' }))).toBe(false)
+  })
+
+  it('a capset cannot declare a retry that can never succeed', () => {
+    // 能被重试救回来的码照常能声明。
+    expect(validate(withBase({ retry: { maxAttempts: 2, retryableCodes: ['RATE_LIMITED'] } }))).toBe(true)
+    // 工具不存在、入参被拒：重试一辈子也不会成功，装载期就拒，不给资产留这个口子。
+    expect(validate(withBase({ retry: { maxAttempts: 2, retryableCodes: ['TOOL_NOT_FOUND'] } }))).toBe(false)
+    expect(validate(withBase({ retry: { maxAttempts: 2, retryableCodes: ['INVALID_ARGUMENTS'] } }))).toBe(false)
   })
 
   it('write kinds must declare idempotency and full audit', () => {
