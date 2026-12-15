@@ -117,7 +117,10 @@ export function initSchema(db: DatabaseSync, busyTimeoutMs: number, onDestructiv
         approval_status TEXT,
         approval_expires_at INTEGER,
         approval_decided_at INTEGER,
-        approval_decided_by TEXT
+        approval_decided_by TEXT,
+        -- 由哪条 form_submission 生成了这条调用：表单提交的幂等锚（I2）。
+        -- 只在「人填表 → 待批调用」这一路有值，其余条目恒 NULL。
+        source_item_id TEXT
       );
 
       -- 会话级源序唯一：seq 是确定性组装与游标分页的唯一排序真源。
@@ -129,9 +132,27 @@ export function initSchema(db: DatabaseSync, busyTimeoutMs: number, onDestructiv
       -- 待办审批的查询路径：只索引还在等的那几行。
       CREATE INDEX IF NOT EXISTS idx_items_approval_pending
         ON items(conversation_id, seq) WHERE approval_status = 'pending';
+      -- 表单提交的幂等锚：同一个 source_item_id 在同一会话里至多一条。
+      -- 部分索引（WHERE ... IS NOT NULL）：绝大多数条目没有来源，不该进索引。
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_items_source
+        ON items(conversation_id, source_item_id) WHERE source_item_id IS NOT NULL;
     `)
   ensureRunColumns(db)
   ensureInvocationColumns(db, onDestructive)
+  ensureItemColumns(db)
+}
+
+/**
+ * 老库补列：只补、不回填。
+ *
+ * 与 `ensureRunColumns` 同一个理由——重建会丢掉整库数据，补列不会；
+ * 老行 `source_item_id` 为 `NULL` 即「这条不是表单提交生成的」，语义天然成立。
+ */
+export function ensureItemColumns(db: DatabaseSync): void {
+  const columns = new Set((db.prepare('PRAGMA table_info(items)').all() as unknown as Array<{ name: string }>).map((column) => column.name))
+  if (!columns.has('source_item_id')) db.exec('ALTER TABLE items ADD COLUMN source_item_id TEXT')
+  db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_items_source
+      ON items(conversation_id, source_item_id) WHERE source_item_id IS NOT NULL`)
 }
 
 export function ensureRunColumns(db: DatabaseSync): void {

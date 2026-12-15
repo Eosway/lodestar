@@ -55,6 +55,13 @@ export const WIRE_ERROR_CODES = [
   // ── 会话 ──
   'conversation_not_found',
   'conversation_busy',
+  // ── 表单提交（`POST /conversations/:cid/forms`）──
+  // 404：注册表里没有这个工具名。资产升级后少了它，或客户端用了别的版本的名字——
+  // 与「会话/链接过期」（`conversation_not_found`）分开，两者要提示的动作不同。
+  'tool_not_found',
+  // 400：入参没过该工具的 `inputSchema`，`details` 带 `errors`（缺必填字段时另带 `missing`）。
+  // 重发同一个 body 只会再撞一次：要么补字段，要么改值。
+  'invalid_arguments',
   // 413：这一轮的上下文超过模型窗口。服务端一个上游请求都没发，提示「先压缩或缩减历史再提交」，
   // 原样重试只会再撞一次。（与 spec 的领域码 `CONTEXT_OVERFLOW` 是两套词表，别混用。）
   'context_overflow',

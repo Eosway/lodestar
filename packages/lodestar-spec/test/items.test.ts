@@ -124,7 +124,7 @@ describe('parseItem rejects malformed items', () => {
   it('unknown type lists the vocabulary', () => {
     const item = { ...itemOf('message', { content: 'x' }, { role: 'user' }), type: 'tool_call' }
     expect(() => spec.parseItem(item)).toThrow(
-      /^type: expected one of message\|function_call\|function_call_output\|system\|summary\|reasoning, got string "tool_call"$/
+      /^type: expected one of message\|function_call\|function_call_output\|system\|summary\|reasoning\|form_submission, got string "tool_call"$/
     )
   })
 
@@ -400,9 +400,9 @@ describe('function_call_output timing and abort code', () => {
 })
 
 describe('vocabularies', () => {
-  it('item types are the six of the design, in order', () => {
+  it('item types are the seven of the design, in order', () => {
     // 顺序也是契约的一部分：`06` §2.1 用这个顺序列 type，错误消息与文档都照它排。
-    expect(spec.ITEM_TYPES).toEqual(['message', 'function_call', 'function_call_output', 'system', 'summary', 'reasoning'])
+    expect(spec.ITEM_TYPES).toEqual(['message', 'function_call', 'function_call_output', 'system', 'summary', 'reasoning', 'form_submission'])
     // 前缀表必须覆盖同一个集合——两处各写一遍是这张表唯一的漏洞来源。
     expect(Object.keys(spec.ITEM_ID_PREFIX).sort()).toEqual([...spec.ITEM_TYPES].sort())
   })

@@ -1,14 +1,16 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 
-import { TERMINAL_STATUSES, type Item } from '@eosway/lodestar-spec'
+import { TERMINAL_STATUSES, newItemId, type Item } from '@eosway/lodestar-spec'
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 
+import { APPROVAL_LIMITS } from '../env/enum.js'
 import { BASE_SYSTEM_PROMPT } from '../prompt.js'
 import { defaultConversationTitle } from '../run/hub.js'
-import type { ConversationRecord, RunStore } from '../store/index.js'
+import { renderSummary } from '../run/summary-template.js'
+import type { ConversationRecord, FormCallResult, RunStore } from '../store/index.js'
 import { requireIdentity } from './guard.js'
 import type { HttpOptions } from './contracts.js'
-import { MAX_CONVERSATION_TITLE, boundedInt, readConversationTitle } from './parse.js'
+import { MAX_CONVERSATION_TITLE, boundedInt, readConversationTitle, readIdempotencyKey } from './parse.js'
 import { conversationBusy } from './routes-runs.js'
 
 const DEFAULT_LIMIT = 50
@@ -218,6 +220,84 @@ export function registerConversationRoutes(app: FastifyInstance, options: HttpOp
    * `function_call`（404）、已经有人拍过板（409，带当时的 run）、会话里还有活着的轮次（409）。
    * 顺序是判据的一部分——先报「你没权限/没有这条」再报「已经决定过了」，越权和重复才分得开。
    */
+  /**
+   * 人填表 → 待批调用（I1/I2/I3）。
+   *
+   * 这一步**不建 run**：表交上来只是「把这次调用排成待批」，批准时才开那一轮。所以端点
+   * 回的是两条条目的 id 与 `seq`，没有 runId——有 runId 反而是假的（那一轮还不存在）。
+   *
+   * 三处守卫的顺序是按「用户最先要知道什么」排的：会话不是你的（404）、body 形状不对
+   * （400）、没有这个工具（404）、入参不合资产（400）、两条写不进去（500）。参数值一律
+   * 不回显、不写日志——里面有敏感字段，回显等于把它复制到日志与抓包里（I3）。
+   */
+  app.post('/conversations/:conversationId/forms', async (request, reply) => {
+    const identity = requireIdentity(options.identity, request.raw, reply)
+    if (!identity) return
+
+    const conversation = await requireOwnedConversation(options, identity.actor.id, request, reply)
+    if (!conversation) return
+
+    const parsed = readFormBody(request.body)
+    if (parsed === undefined) {
+      return reply.code(400).send({ error: 'invalid_body', message: 'body 只能有 tool（字符串）与 values（对象）两个键' })
+    }
+
+    const clientKey = readIdempotencyKey(request.headers['idempotency-key'])
+    if (clientKey === null) {
+      return reply.code(400).send({ error: 'invalid_idempotency_key', message: 'Idempotency-Key 只能是非空字符串（不超过 200 字符）' })
+    }
+
+    const tool = options.tools?.get(parsed.tool)
+    if (tool === undefined) return reply.code(404).send({ error: 'tool_not_found' })
+
+    const checked = tool.validateInput?.(parsed.values)
+    if (checked !== undefined && !checked.ok) {
+      return reply.code(400).send({
+        error: 'invalid_arguments',
+        message: 'values 不符合这个工具的输入 schema',
+        details: { errors: checked.errors, ...(checked.missing === undefined ? {} : { missing: checked.missing }) },
+      })
+    }
+
+    // 同一把幂等键在同一会话里必须给出同一个 call_id：判重靠库里的 call_id，而不是进程内缓存，
+    // 所以换进程、换实例也成立（判据 F4 的第二半就是用新 store 验这一点）。
+    const callId =
+      clientKey === undefined
+        ? newItemId('function_call', randomUUID())
+        : newItemId('function_call', createHash('sha256').update(`${conversation.id}\u0000${clientKey}`).digest('hex').slice(0, 32))
+
+    const confirmation = tool.confirmation
+    const ttlMs = confirmation?.ttlSeconds === undefined ? (options.approvalTtlMs ?? APPROVAL_LIMITS.ttlMs) : confirmation.ttlSeconds * 1000
+    const summary = confirmation?.summaryTemplate === undefined ? undefined : renderSummary(confirmation.summaryTemplate, JSON.stringify(parsed.values))
+
+    let written: FormCallResult
+    try {
+      written = await options.hub.store.createFormCall({
+        conversationId: conversation.id,
+        runId: null,
+        tool: parsed.tool,
+        values: parsed.values,
+        callId,
+        ...(summary === undefined ? {} : { summary }),
+        ...(confirmation?.card === undefined ? {} : { card: confirmation.card }),
+        expiresAt: Date.now() + ttlMs,
+        ...(clientKey === undefined ? {} : { clientKey }),
+      })
+    } catch (error) {
+      // 只记「哪条工具、哪个会话」，不记 values：那张表里可能就是现场密码。
+      request.log.warn({ conversationId: conversation.id, tool: parsed.tool, failure: 'formWrite' }, '表单提交没能落库')
+      throw error
+    }
+
+    // 无论新建还是幂等命中，日志里都只出现 id 与工具名（values 里可能就是现场密码）。
+    // 日志写失败不许改变结果：条目已经落库了，这时候回 500 会让客户端以为没提交成功而重发。
+    try {
+      request.log.warn({ conversationId: conversation.id, tool: parsed.tool, formItemId: written.formItem.id }, '表单提交已落库')
+    } catch {
+      // 吞掉：日志是旁路，不是判据。
+    }
+    return reply.code(written.created ? 201 : 200).send({ formItemId: written.formItem.id, itemId: written.callItem.id, seq: written.callItem.seq })
+  })
   app.post('/conversations/:conversationId/items/:itemId/approval', async (request, reply) => {
     const identity = requireIdentity(options.identity, request.raw, reply)
     if (!identity) return
@@ -291,6 +371,26 @@ export function registerConversationRoutes(app: FastifyInstance, options: HttpOp
  * run 行查不到时**照常返回**：写 assistant 消息的前提就是那一轮已经跑完，查不到是库被外部
  * 动过——这种情况下藏掉用户自己的历史，比展示一条本该可见的消息更糟。
  */
+/**
+ * 读表单 body：只认 `tool` 与 `values` 两个键，别的一律 400（I1 的「客户端不要自己造 callId」）。
+ *
+ * 多一个键就整体拒绝而不是忽略：忽略会让客户端以为「我带的值生效了」，而实际被丢掉的那一项
+ * 可能正是它想覆盖的 `callId`——那是最危险的一种静默。
+ */
+function readFormBody(body: unknown): { tool: string; values: Record<string, unknown> } | undefined {
+  if (body === null || typeof body !== 'object' || Array.isArray(body)) return undefined
+  const record = body as Record<string, unknown>
+  for (const key of Object.keys(record)) {
+    if (key !== 'tool' && key !== 'values') return undefined
+  }
+
+  const tool = record.tool
+  if (typeof tool !== 'string' || tool.length === 0) return undefined
+
+  const values = record.values
+  if (values === null || typeof values !== 'object' || Array.isArray(values)) return undefined
+  return { tool, values: values as Record<string, unknown> }
+}
 async function visibleItems(store: RunStore, items: readonly Item[]): Promise<readonly Item[]> {
   // 同一请求内按 runId 缓存：一页里常常连着几条同一轮的消息，没必要每条都查一次库。
   const terminal = new Map<string, boolean>()

@@ -76,6 +76,7 @@ export interface ItemRow {
   readonly approval_expires_at: number | null
   readonly approval_decided_at: number | null
   readonly approval_decided_by: string | null
+  readonly source_item_id?: string | null
 }
 
 /**
@@ -100,6 +101,7 @@ export function mapItem(row: ItemRow): Item {
     approval_expires_at: row.approval_expires_at === null ? null : Number(row.approval_expires_at),
     approval_decided_at: row.approval_decided_at === null ? null : Number(row.approval_decided_at),
     approval_decided_by: row.approval_decided_by ?? null,
+    source_item_id: row.source_item_id ?? null,
   }
 }
 

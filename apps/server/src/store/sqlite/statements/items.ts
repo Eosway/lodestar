@@ -275,3 +275,68 @@ export function insertOutputIgnore(
     )
   return Number(result.changes) > 0
 }
+
+/**
+ * 人填表 → 待批调用：两条条目在同一事务里写（调用方已开 `BEGIN IMMEDIATE`）。
+ *
+ * 幂等靠**库**不靠内存：`(conversation_id, call_id)` 命中既有调用时，顺着它的
+ * `source_item_id` 找回那条提交，原样交回，不写新行。锚是库里的列，所以换一个进程、
+ * 换一个 store 实例照样成立——这正是 F4 要求「换实例验证」的原因。
+ *
+ * 返回 `undefined` 表示「调用在、提交不在」（脏数据）：调用方据此报错，而不是伪造一条提交。
+ */
+export function insertFormCallRows(
+  deps: ItemStatements,
+  input: { conversationId: string; tool: string; values: Record<string, unknown>; callId: string; callPayload: ItemPayload; expiresAt: number }
+): { form: ItemRow; call: ItemRow; inserted: boolean } | undefined {
+  const existing = deps.db
+    .prepare("SELECT * FROM items WHERE conversation_id = ? AND call_id = ? AND type = 'function_call'")
+    .get(input.conversationId, input.callId) as unknown as ItemRow | undefined
+
+  if (existing !== undefined) {
+    const sourceId = existing.source_item_id ?? null
+    if (sourceId === null) return undefined
+    const form = deps.db.prepare('SELECT * FROM items WHERE conversation_id = ? AND id = ?').get(input.conversationId, sourceId) as unknown as
+      ItemRow | undefined
+    return form === undefined ? undefined : { form, call: existing, inserted: false }
+  }
+
+  // 先拿写锁再读末号：deferred 事务下两个并发提交会读到同一个末号，后写的那个撞唯一索引。
+  const last = deps.db.prepare('SELECT COALESCE(MAX(seq), -1) AS top FROM items WHERE conversation_id = ?').get(input.conversationId) as unknown as {
+    top: number
+  }
+  const formSeq = Number(last.top) + 1
+  const formId = newItemId('form_submission', randomUUID())
+  const now = Date.now()
+
+  deps.db
+    .prepare(
+      `INSERT INTO items (id, conversation_id, run_id, seq, type, role, call_id, payload,
+         created_at, completed_at, approval_status, approval_expires_at, approval_decided_at, approval_decided_by, source_item_id)
+       VALUES (?, ?, NULL, ?, 'form_submission', NULL, NULL, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL)`
+    )
+    .run(formId, input.conversationId, formSeq, serializePayload({ tool: input.tool, values: input.values }), now)
+
+  deps.db
+    .prepare(
+      `INSERT INTO items (id, conversation_id, run_id, seq, type, role, call_id, payload,
+         created_at, completed_at, approval_status, approval_expires_at, approval_decided_at, approval_decided_by, source_item_id)
+       VALUES (?, ?, NULL, ?, 'function_call', NULL, ?, ?, ?, NULL, 'pending', ?, NULL, NULL, ?)`
+    )
+    .run(
+      newItemId('function_call', randomUUID()),
+      input.conversationId,
+      formSeq + 1,
+      input.callId,
+      serializePayload(input.callPayload),
+      now,
+      input.expiresAt,
+      formId
+    )
+
+  const form = deps.db.prepare('SELECT * FROM items WHERE conversation_id = ? AND id = ?').get(input.conversationId, formId) as unknown as ItemRow
+  const call = deps.db
+    .prepare("SELECT * FROM items WHERE conversation_id = ? AND call_id = ? AND type = 'function_call'")
+    .get(input.conversationId, input.callId) as unknown as ItemRow
+  return { form, call, inserted: true }
+}

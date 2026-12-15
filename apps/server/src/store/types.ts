@@ -1,4 +1,4 @@
-import { type ErrorCode, type Item, type ItemPayload, type ItemType, type SseEnvelope, type TaskStatus } from '@eosway/lodestar-spec'
+import { type ConfirmationCard, type ErrorCode, type Item, type ItemPayload, type ItemType, type SseEnvelope, type TaskStatus } from '@eosway/lodestar-spec'
 
 /** 一次 run 的最小持久化记录。 */
 export interface RunRecord {
@@ -107,6 +107,41 @@ export interface ApprovalItemDraft {
   readonly expiresAt: number
 }
 
+/**
+ * 人填表 → 待批调用：一次写入两条条目（I2 幂等、M3 同生同死）。
+ *
+ * 为什么是一个存储方法而不是两次 `appendItemDraft`：两条必须同事务。
+ * 只有 form 没有 call，面板上就会出现一张「提交成功、但从没发起过调用」的卡；
+ * 只有 call 没有 form，则回放时看不出这次调用是人填表来的，也查不到原始值。
+ */
+export interface FormCallInput {
+  readonly conversationId: string
+  /** 还没有 run：批准时才建那一轮。 */
+  readonly runId: null
+  readonly tool: string
+  /** 人填的原始值：**含敏感字段**，不进日志。 */
+  readonly values: Record<string, unknown>
+  /** 服务端生成的调用 id（客户端的同名入参必须被拒绝，I1）。 */
+  readonly callId: string
+  readonly summary?: string
+  readonly card?: ConfirmationCard
+  readonly expiresAt: number
+  /**
+   * 幂等键（`Idempotency-Key` 头）。
+   *
+   * 它**不是**幂等锚：锚是落库的 `source_item_id`。这里只用来在同一次提交被重发时
+   * 找回既有条目——真正保证「不重复」的是 `(conversation_id, source_item_id)` 上的唯一索引，
+   * 换一个进程、换一个 store 实例都成立（M2 就是用新实例验这一点的）。
+   */
+  readonly clientKey?: string
+}
+
+export interface FormCallResult {
+  readonly formItem: Item
+  readonly callItem: Item
+  /** `false` 表示这次提交命中了既有条目（幂等重放），没有写新行。 */
+  readonly created: boolean
+}
 /**
  * 一次审批裁决要做的整件事：改审批列 + 建这一轮 run。
  *
@@ -526,6 +561,17 @@ export interface RunStore {
    * 没有任何一条路径能分辨「这条会话是忘了写 system」还是「system 被删了」，也就补不回来。
    */
   createConversationWithSystem(record: ConversationRecord, draft: ItemDraft): Promise<Item>
+  /**
+   * 人填表 → 待批调用：**同一事务**写两条条目，`seq` 连续（form 在前、call 在后）。
+   *
+   * - `form_submission` 条目 `run_id=null`（还没有 run），`payload={tool, values}`；
+   * - `function_call` 条目 `approval_status='pending'`、`source_item_id` 指向前者；
+   * - 同一会话里已有 `clientKey` 对应的条目 → 不写新行，返回既有两条且 `created:false`。
+   *
+   * 「两条要么都写、要么都不写」是这方法存在的理由：分两次写时第二步失败会留下孤立的
+   * 提交条目（用户看到「已提交」却永远不会有人批），而事后没有任何信号能把它补回来。
+   */
+  createFormCall(input: FormCallInput): Promise<FormCallResult>
   /**
    * 落一次审批裁决并建出续做的那一轮，**同一事务**。
    *

@@ -79,7 +79,7 @@ function outputItem(overrides: Partial<Item> = {}): Item {
 }
 
 describe('items 表的 DDL（06 §2.1）', () => {
-  it('creates the fourteen columns of 06 §2.1 in that order, and the two runs columns', async () => {
+  it('creates the fourteen columns of 06 §2.1 plus the form anchor, in that order, and the two runs columns', async () => {
     const path = await tempDb()
     const store = new SqliteRunStore(path)
     store.close()
@@ -102,6 +102,8 @@ describe('items 表的 DDL（06 §2.1）', () => {
         'approval_expires_at',
         'approval_decided_at',
         'approval_decided_by',
+        // S6 追加：人填表那次调用的幂等锚，恒可空（其余来路的条目没有来源）。
+        'source_item_id',
       ])
 
       // `runs` 的列集合恰等于 `06` §2.3：收缩步（S11b）删掉 `input`/`task_id`/`owner_name`，

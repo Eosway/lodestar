@@ -17,7 +17,8 @@ describe('enum contract', () => {
     // APPROVAL_ALREADY_DECIDED、CONTEXT_OVERFLOW）+ `RUN_CANCELLED` 与 `USER_REJECTED`（两个条目层
     // 结局码）− 两个 `CONFIRMATION_*` 旧词（0.3.0 起零发射点，已退役）。
     // 这个数故意写成字面量：它逼人每次加码抬头看一眼这份清单，而不是拿导出常量自己跟自己比。
-    expect(spec.ERROR_CODES).toHaveLength(24)
+    // 26 = 上一条清单（24）+ TOOL_NOT_FOUND 与 INVALID_ARGUMENTS（表单提交端点的两个 wire 码，S6）。
+    expect(spec.ERROR_CODES).toHaveLength(26)
     // 13 = 12 + `item.appended`（同上，字面量）。
     expect(spec.SSE_EVENT_TYPES).toHaveLength(13)
   })

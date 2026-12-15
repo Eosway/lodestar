@@ -19,6 +19,8 @@ import type {
   ConversationRecord,
   InvocationFilter,
   InvocationPage,
+  FormCallInput,
+  FormCallResult,
   ItemDraft,
   ItemFilter,
   PruneOptions,
@@ -59,6 +61,7 @@ import {
   selectExpiredPendingApprovals,
   selectConversationActivity,
   selectDanglingCalls,
+  insertFormCallRows,
   selectItem,
   selectOutputByCallId,
   selectRunByTriggerItem,
@@ -640,6 +643,36 @@ export class SqliteRunStore implements RunStore {
     return written
   }
 
+  /**
+   * 人填表 → 待批调用：同一事务写两条，`seq` 连续（form 在前、call 在后）。
+   *
+   * 幂等命中判在**库里**（`(conversation_id, call_id)`）：换一个进程、换一个 store 实例，
+   * 判据都一样成立。分两次写的话第二步失败会留下孤立提交，事后没有信号能把它补回来（M3）。
+   */
+  async createFormCall(input: FormCallInput): Promise<FormCallResult> {
+    let result: FormCallResult | undefined
+    this.#write('createFormCall', () => {
+      result = this.#transaction(() => {
+        const rows = insertFormCallRows(this.#items(), {
+          conversationId: input.conversationId,
+          tool: input.tool,
+          values: input.values,
+          callId: input.callId,
+          callPayload: {
+            name: input.tool,
+            arguments: JSON.stringify(input.values),
+            ...(input.summary === undefined ? {} : { summary: input.summary }),
+            ...(input.card === undefined ? {} : { card: input.card }),
+          },
+          expiresAt: input.expiresAt,
+        })
+        if (rows === undefined) throw new Error(`createFormCall: 调用已存在但没有对应的提交条目：${input.conversationId}/${input.callId}`)
+        return { formItem: mapItem(rows.form), callItem: mapItem(rows.call), created: rows.inserted }
+      })
+    })
+    if (result === undefined) throw new Error(`createFormCall: 写入未发生：${input.conversationId}/${input.callId}`)
+    return result
+  }
   /**
    * 落一次审批裁决并建出续做的那一轮，同一事务（判据 5 的幂等续做就靠这一条）。
    *

@@ -241,6 +241,32 @@ export interface DecideApprovalOptions {
 }
 
 /**
+ * `POST /conversations/:id/forms` 的入参。
+ *
+ * 只有两个键：`tool` 与 `values`。调用 id、条目类型、审批状态一律由服务端铸——
+ * 客户端能声明它们就等于能伪造一条「已批准」的调用，所以这条路径上不提供任何同名入参
+ * （服务端会对多余键整体回 400 `invalid_body`）。
+ */
+export interface SubmitFormOptions {
+  readonly tool: string
+  /** 人填的原始值，按该工具资产的 `inputSchema` 校验。 */
+  readonly values: Record<string, unknown>
+  /** 幂等键：同一次提交被重发时只落一条（换进程、换实例也成立）。 */
+  readonly idempotencyKey?: string
+}
+
+/**
+ * 表单提交的响应：两条条目的 id 与那条待批调用的 `seq`。
+ *
+ * 没有 `runId`——这一步不建 run，批准时才开那一轮。`seq` 给的是调用条目（`itemId`）的，
+ * 提交条目紧在它前一条，面板据此知道「刚插进哪里」。
+ */
+export interface SubmitFormResponse {
+  readonly formItemId: string
+  readonly itemId: string
+  readonly seq: number
+}
+/**
  * 审批裁决的 202 响应。`runId` 是继续跑的那一轮——裁决会让它在同一会话里重新启动。
  */
 export interface DecideApprovalResponse {

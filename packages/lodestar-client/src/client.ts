@@ -17,6 +17,8 @@ import type {
   DecideApprovalOptions,
   DecideApprovalResponse,
   EventPage,
+  SubmitFormOptions,
+  SubmitFormResponse,
   EventQuery,
   IdempotencyLookup,
   InvocationPage,
@@ -346,6 +348,25 @@ export class LodestarClient {
     )
   }
 
+  /**
+   * 提交一张填好的表：落成「提交条目 + 一条等着的工具调用」，不建 run。
+   *
+   * 幂等键走 `Idempotency-Key` 头（与 `POST /runs` 同一口径）：同一次提交被重发时服务端回
+   * 201（首次）或 200（命中既有），两份体的 id 相同——调用方不必自己判重。
+   * 400 `invalid_body`（body 带了多余的键，例如自己指定 `callId`）与 400 `invalid_arguments`
+   * （`values` 没过资产 schema，`details.errors`／`missing` 指出缺什么）都是**不可重试**的错。
+   */
+  async submitForm(conversationId: string, input: SubmitFormOptions, requestOptions: RequestOptions = {}): Promise<SubmitFormResponse> {
+    return this.#request<SubmitFormResponse>(
+      `/conversations/${encodeURIComponent(conversationId)}/forms`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ tool: input.tool, values: input.values }),
+        ...(input.idempotencyKey === undefined ? {} : { headers: { 'idempotency-key': input.idempotencyKey } }),
+      },
+      requestOptions
+    )
+  }
   async listRuns(filter: RunListFilter = {}, options: RequestOptions = {}): Promise<RunListResponse> {
     const query = new URLSearchParams()
     if (filter.status !== undefined) query.set('status', filter.status)

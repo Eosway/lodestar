@@ -27,7 +27,22 @@ import type { ToolChartPayload } from './events.js'
 import type { ConfirmationCard } from './confirmation.js'
 import { UI_CHART_KINDS } from './ui.js'
 
-export const ITEM_TYPES = ['message', 'function_call', 'function_call_output', 'system', 'summary', 'reasoning'] as const
+export const ITEM_TYPES = [
+  'message',
+  'function_call',
+  'function_call_output',
+  'system',
+  'summary',
+  'reasoning',
+  /**
+   * 人在面板上填好的一张表单：**原始值**，只增不改（改就是新提交一条）。
+   *
+   * 不复用 `message` 的原因：`message` 是对话内容（模型读得到、可以再被引用），
+   * 而这条是「人提交的一次输入」——它要能按 `source_item_id` 反查出由它生成的那次调用，
+   * 回放时也要能区分「模型说的」与「人填的」。混进 `message` 会让这两种来源再也分不开。
+   */
+  'form_submission',
+] as const
 
 export type ItemType = (typeof ITEM_TYPES)[number]
 
@@ -42,6 +57,7 @@ export const ITEM_ID_PREFIX: Record<ItemType, string> = {
   system: 'sys_',
   summary: 'sum_',
   reasoning: 'rsn_',
+  form_submission: 'form_',
 }
 
 /**
@@ -106,6 +122,14 @@ export type ItemPayload =
   | { summary?: string; encrypted_content?: string }
   /** summary：`uptoSeq` 是这段摘要覆盖到的源序（含），不是摘要自身的 seq。 */
   | { content: string; uptoSeq: number; model: string }
+  /**
+   * form_submission：人在面板上填的**原始值**。
+   *
+   * `values` 是逐字段的提交值，形状由该工具的 `inputSchema` 决定，因此这里只能是 `Record`——
+   * 校验发生在入库之前（服务端用同一个 `validateInput` 校验），条目层不再重复一遍 schema 语义。
+   * 它**含敏感字段**（设备 sn、名称等），日志与审计都只记 `{conversationId, tool, formItemId}`。
+   */
+  | { tool: string; values: Record<string, unknown> }
 
 /** 一条会话条目。字段与 `06` §2.1 的列一一对应。 */
 export interface Item {
@@ -130,6 +154,14 @@ export interface Item {
   approval_decided_at: number | null
   /** actor_id；到期由系统写 `'system'`。 */
   approval_decided_by: string | null
+  /**
+   * 由哪条 `form_submission` 生成了这条调用（人填表 → 待批调用）。
+   *
+   * 幂等锚：`(conversation_id, source_item_id)` 上有一条唯一部分索引，
+   * 同一个提交重复发送只会命中既有那条，不会写出第二份调用。
+   * 其余条目（不是人填表生成的）缺省不设这个键。
+   */
+  source_item_id?: string | null
 }
 
 /** id 后缀允许的字符：URL 安全、日志友好，且不会与分隔符（`_`）混淆。 */
@@ -165,6 +197,8 @@ const PAYLOAD_FIELDS: Record<ItemType, readonly string[]> = {
   system: ['content', 'sections', 'toolsAdded', 'toolsRemoved'],
   summary: ['content', 'uptoSeq', 'model'],
   reasoning: ['summary', 'encrypted_content'],
+  /** 人填的原始值：`tool` 是这次提交给哪个工具，`values` 是逐字段的值（含敏感字段，不进日志）。 */
+  form_submission: ['tool', 'values'],
 }
 
 /** 只有这两类条目带 `call_id`（配对与唯一索引的前提）。 */
@@ -398,6 +432,16 @@ function parsePayload(type: ItemType, value: unknown): ItemPayload {
       parseStringArray(payload, 'toolsRemoved', path)
       const added = payload.toolsAdded
       if (added !== undefined && !Array.isArray(added)) fail(at(path, 'toolsAdded'), 'array', added)
+      return payload as ItemPayload
+    }
+    case 'form_submission': {
+      requireString(payload, 'tool', path)
+      // `values` 必须是对象：数组与 null 都能通过「typeof === 'object'」的松检查，
+      // 而它们在库里会变成「一条读不回来的提交」——这里就挡掉。
+      const values = payload.values
+      if (typeof values !== 'object' || values === null || Array.isArray(values)) {
+        fail(at(path, 'values'), 'object', values)
+      }
       return payload as ItemPayload
     }
     case 'summary': {

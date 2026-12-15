@@ -16,6 +16,8 @@ import type {
   ApprovalDecisionOutcome,
   ApprovalItemDraft,
   ApprovalOutputInput,
+  FormCallInput,
+  FormCallResult,
   ItemDraft,
   ItemFilter,
   PruneOptions,
@@ -40,7 +42,9 @@ function copyEvent(event: RunEventRecord): RunEventRecord {
 
 /** 条目也走 JSON 往返：payload 与 sqlite 里那列 TEXT 的读回形状必须一致。 */
 function copyItem(item: Item): Item {
-  return { ...item, payload: clonePayload(item.payload) ?? item.payload }
+  // source_item_id 恒写出（sqlite 的行总有这一列）：两个实现逐条 	oEqual 比对，
+  // 少一个键就是分叉，而分叉最终会变成「内存里绿、sqlite 里红」那种最难查的偏差。
+  return { ...item, payload: clonePayload(item.payload) ?? item.payload, source_item_id: item.source_item_id ?? null }
 }
 
 /** `idx_items_call_output` 的内存版判据：同一会话里 `function_call_output` 的 `call_id` 唯一。 */
@@ -327,6 +331,56 @@ export class MemoryRunStore implements RunStore {
   }
 
   /**
+   * 人填表 → 待批调用（内存版）：同一个同步块写两条，`seq` 连续。
+   *
+   * 没有 await 就没有「两步之间被插进来」：与 sqlite 的 `BEGIN IMMEDIATE` 等价。
+   * 幂等判据与 sqlite 逐条对齐——先在既有条目里按 `call_id` 找，命中就顺 `source_item_id`
+   * 找回提交原样返回，`created:false`；这一步必须与库里那条路给出同一个答案，
+   * 否则「换实例」的用例只在 sqlite 上绿（M2 就是冲这个来的）。
+   */
+  async createFormCall(input: FormCallInput): Promise<FormCallResult> {
+    const stored = this.#items.get(input.conversationId) ?? []
+    const existing = stored.find((item) => item.type === 'function_call' && item.call_id === input.callId)
+    if (existing !== undefined) {
+      const sourceId = existing.source_item_id ?? null
+      const form = sourceId === null ? undefined : stored.find((item) => item.id === sourceId)
+      if (form === undefined) throw new Error(`createFormCall: 调用已存在但没有对应的提交条目：${input.conversationId}/${input.callId}`)
+      return { formItem: copyItem(form), callItem: copyItem(existing), created: false }
+    }
+
+    // 先把提交塞进会话，再铸调用：#nextItem 按现有最大 seq 取下一个，两步都基于同一份快照
+    // 就会铸出同一个 seq（sqlite 那边的 MAX(seq) 是逐句重算的，不会犯这个错）。
+    const formItem = this.#nextItem({
+      conversationId: input.conversationId,
+      runId: null,
+      type: 'form_submission',
+      payload: { tool: input.tool, values: input.values },
+    })
+    const withForm = [...stored, copyItem(formItem)]
+    this.#items.set(input.conversationId, withForm)
+
+    const callItem: Item = {
+      ...this.#nextItem({
+        conversationId: input.conversationId,
+        runId: null,
+        type: 'function_call',
+        callId: input.callId,
+        payload: {
+          name: input.tool,
+          arguments: JSON.stringify(input.values),
+          ...(input.summary === undefined ? {} : { summary: input.summary }),
+          ...(input.card === undefined ? {} : { card: input.card }),
+        },
+      }),
+      approval_status: 'pending',
+      approval_expires_at: input.expiresAt,
+      source_item_id: formItem.id,
+    }
+
+    this.#items.set(input.conversationId, [...withForm, copyItem(callItem)])
+    return { formItem, callItem, created: true }
+  }
+  /**
    * 落一次审批裁决并建出续做的那一轮（内存版：单线程，没有「两步之间被人插进来」这回事）。
    *
    * 判断与 sqlite 版逐条对齐，包括「已决定时回查由这条条目触发的那一轮」，否则两实现在
@@ -488,6 +542,8 @@ export class MemoryRunStore implements RunStore {
       approval_expires_at: null,
       approval_decided_at: null,
       approval_decided_by: null,
+      // 恒写出这个键（sqlite 的行总有它）：两个实现逐条 	oEqual 比对，少一个键就是分叉。
+      source_item_id: null,
     }
   }
 

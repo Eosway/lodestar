@@ -33,6 +33,21 @@ export const ERROR_CODES = [
   'APPROVAL_NOT_FOUND',
   /** 审批已经有人先决定了：条件更新影响 0 行。重试同一个决策没有意义，要的是刷新后看现状。 */
   'APPROVAL_ALREADY_DECIDED',
+  /**
+   * 注册表里没有这个工具名：资产升级后少了它、拼错了名字、或客户端用了别的会话的资产版本。
+   *
+   * 与 `NOT_FOUND` 分开：那条通用的 404 在路由层表示「这个路径的对象不存在」，
+   * 面板无法据此区分「链接过期了（会话/条目没了）」与「这次部署少了一个工具」——
+   * 后者要提示的是「升级前后资产不一致」，处置完全不同。
+   */
+  'TOOL_NOT_FOUND',
+  /**
+   * 入参没过该工具自己声明的 `inputSchema`。
+   *
+   * 与 `INVALID_ARGUMENT`（条目层：某次工具调用的结局码）分开：这是**请求体被拒**，
+   * wire 侧带 `details.errors`，缺必填字段时另带 `details.missing`，面板据此弹出填表卡。
+   */
+  'INVALID_ARGUMENTS',
   /** 组装出的上下文超过模型窗口：这一轮不发出请求，让调用方先压缩或缩减历史。 */
   'CONTEXT_OVERFLOW',
   /**
@@ -83,6 +98,10 @@ export const ERROR_HTTP_STATUS: Record<ErrorCode, number> = {
   ITEM_NOT_FOUND: 404,
   APPROVAL_NOT_FOUND: 404,
   APPROVAL_ALREADY_DECIDED: 409,
+  /** 工具名不在注册表：调用方要换工具或确认资产版本，不是改参数。 */
+  TOOL_NOT_FOUND: 404,
+  /** 入参没过工具的 `inputSchema`：`details` 里带 `errors` 与（缺参时的）`missing`。 */
+  INVALID_ARGUMENTS: 400,
   /**
    * 413 而不是 400：请求本身语法没错，是**装不下**。400 会让调用方以为参数该改，
    * 而正确的动作是压缩历史或减少注入——两者的处置路径不同。

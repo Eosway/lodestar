@@ -272,6 +272,17 @@ export async function compose(input: ComposeInput): Promise<Composed> {
     // 运维要能看出「这些工具是被开关扣下的」，而不是只看到工具少了。
     // 能力面在 `wireWriteTools` 里装配：工具清单取过滤后的注册表，诊断含 missing 与 degraded。
     capabilities: wire.capabilities,
+    // 表单提交端点要判「有没有这个工具」并按资产校验入参：给注册表的只读视图，
+    // 让 HTTP 层不必认识 RuntimeContext（它只要 get(name) 与两份声明）。
+    tools: {
+      get: (name) => {
+        const tool = registry.get(name)
+        if (tool === undefined) return undefined
+        return { validateInput: tool.validateInput, confirmation: tool.manifest.confirmation }
+      },
+    },
+    // 与审批侧同一个默认时限：两边各算一个数会让两种待批卡按不同节奏过期。
+    approvalTtlMs: settings.approvalTtlMs,
   })
 
   // 装配的最后一步：从这里到 `return` 之间没有任何可能抛错的调用，所以「定时器已排上
