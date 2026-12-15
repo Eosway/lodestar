@@ -28,6 +28,7 @@ function cloneCounters(counters) {
   return {
     hits: { ...counters.hits },
     exhausts: counters.exhausts,
+    supportHits: counters.supportHits,
     misses: counters.misses.map((miss) => ({ ...miss })),
   }
 }
@@ -62,6 +63,8 @@ function parseMaybeJson(text) {
  *
  * @param {Array<{method: string, path: string, times?: number, response: {status: number, body?: unknown}}>} routes
  *   路由声明。`times` 缺省按 1 条算；同键多条按数组顺序消费。
+ *   两个可选开关：`query:{k:v}` 起参数子集匹配；`wildcard:true` 表示「任意参数都命中」（`query` 为空时必须写它）；
+ *   再加 `support:true` 标记兜底支撑路由，其命中数单独累计在 `supportHits`。
  * @param {{record?: string | {baseUrl: string, capsetVersion?: string}, capsetVersion?: string}} [options]
  *   `record`：转发模式。给了 baseUrl 后**未命中**的请求会被转发到真后端，响应记进 `recorded`/`routes`，
  *   供 `--record` 生成夹具。转发时不改写上游状态码与响应体。
@@ -99,7 +102,14 @@ export function createStub(routes = [], options = {}) {
       response: route.response ?? { status: 200, body: undefined },
       consumed: 0,
       query: route.query === undefined ? undefined : { ...route.query },
+      // 宽匹配必须显式声明：不写 `query` 又想「任何参数都命中」时，只有 `wildcard: true` 才放宽。
+      // 不这样做的话，夹具里「空 query」既可能被读成「精确匹配空串」，也可能被读成「匹配一切」，
+      // 而两者差着一次「静默兜底」——那是要靠 `supportHits` 数出来的，不能靠猜。
+      wildcard: route.wildcard === true,
+      // 支撑路由：模型习惯性附带查询的兜底响应。命中了要单独计数，否则「用例靠兜底过日子」看不出来。
+      support: route.support === true,
     }
+    if (entry.wildcard && entry.query === undefined) entry.query = {}
     if (entry.query !== undefined) {
       subsetEntries.push(entry)
       continue
@@ -133,7 +143,7 @@ export function createStub(routes = [], options = {}) {
     return matchedButUsed ? { exhausted: true } : undefined
   }
 
-  const counters = { hits: {}, exhausts: 0, misses: [] }
+  const counters = { hits: {}, exhausts: 0, supportHits: 0, misses: [] }
   const hits = []
   const recorded = []
 
@@ -181,7 +191,14 @@ export function createStub(routes = [], options = {}) {
     if (subset?.entry !== undefined) {
       subset.entry.consumed += 1
       // 计数仍按原始 URL 记（一次请求一条 hit）：另记一份规范化键会让总数与请求数对不上。
-      hits.push({ method, path: subset.entry.path, query: subset.entry.query, status: subset.entry.response.status, outcome: 'fixture' })
+      if (subset.entry.support) counters.supportHits += 1
+      hits.push({
+        method,
+        path: subset.entry.path,
+        query: subset.entry.query,
+        status: subset.entry.response.status,
+        outcome: subset.entry.support ? 'fixture-support' : 'fixture',
+      })
       writeJson(res, subset.entry.response.status, subset.entry.response.body)
       return
     }

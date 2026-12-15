@@ -89,6 +89,53 @@ test('判分：夹具漏配即使 run Completed 也判失败，并给 fixture_mi
   assert.match(fixture.reason, /fixture_missing: GET \/alert\/data\/list\?current=1/)
 })
 
+test('判分：routeHits 命中/未命中按最后一轮的 stub 命中判', () => {
+  const turns = [
+    {
+      ...turnWith('3 号泵命中', ['pump.warnings']),
+      stubHits: { hits: { 'GET /PumpWarningData?deviceCode=0012211290003': 1 }, misses: [], exhausts: 0, supportHits: 0 },
+    },
+    {
+      ...turnWith('4 号泵命中', ['pump.warnings']),
+      stubHits: { hits: { 'GET /PumpWarningData?deviceCode=0012211290004': 1 }, misses: [], exhausts: 0, supportHits: 0 },
+    },
+  ]
+  const expect = {
+    status: 'completed',
+    routeHits: {
+      mustHit: [{ method: 'GET', pathContains: 'deviceCode=0012211290004' }],
+      mustNotHit: [{ method: 'GET', pathContains: 'deviceCode=0012211290003' }],
+    },
+  }
+
+  // 正例：上一轮问过 3 号、这一轮问 4 号 → 通过（判据落在「这一轮」）。
+  assert.equal(judgeCase({ expect, turns }).passed, true)
+
+  // 反例一：这一轮仍然打 3 号 → mustNotHit 报错。
+  const stayed = [
+    turns[0],
+    {
+      ...turnWith('还是 3 号', ['pump.warnings']),
+      stubHits: { hits: { 'GET /PumpWarningData?deviceCode=0012211290003': 1 }, misses: [], exhausts: 0, supportHits: 0 },
+    },
+  ]
+  const stayedVerdict = judgeCase({ expect, turns: stayed })
+  assert.equal(stayedVerdict.passed, false)
+  assert.ok(
+    stayedVerdict.failures.some((failure) => failure.key === 'expect.routeHits.mustNotHit'),
+    JSON.stringify(stayedVerdict.failures)
+  )
+
+  // 反例二：这一轮根本没打路由 → mustHit 报错。
+  const silent = [turns[0], { ...turnWith('没查', []), stubHits: { hits: {}, misses: [], exhausts: 0, supportHits: 0 } }]
+  const silentVerdict = judgeCase({ expect, turns: silent })
+  assert.equal(silentVerdict.passed, false)
+  assert.ok(
+    silentVerdict.failures.some((failure) => failure.key === 'expect.routeHits.mustHit'),
+    JSON.stringify(silentVerdict.failures)
+  )
+})
+
 test('判分：夹具次数用尽也算失败', () => {
   const verdict = judgeCase({ expect: {}, turns: [turnWith('答复', [])], stubCounters: { misses: [], exhausts: 2 } })
   assert.equal(verdict.passed, false)

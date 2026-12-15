@@ -168,10 +168,29 @@ test('S7 声明 query 的路由按参数子集匹配：多余参数忽略，只�
 
 test('S8 整串精确的路由优先于子集路由（显式压过宽松）', async (t) => {
   const { base } = await startStub(t, [
-    { method: 'GET', path: '/device', query: {}, times: 1, response: { status: 200, body: { from: 'subset' } } },
+    { method: 'GET', path: '/device', wildcard: true, times: 1, response: { status: 200, body: { from: 'wildcard' } } },
     { method: 'GET', path: '/device?sn=EXACT', times: 1, response: { status: 200, body: { from: 'exact' } } },
   ])
 
   assert.deepEqual(await (await fetch(`${base}/device?sn=EXACT`)).json(), { from: 'exact' })
-  assert.deepEqual(await (await fetch(`${base}/device?sn=OTHER&pageSize=5`)).json(), { from: 'subset' })
+  assert.deepEqual(await (await fetch(`${base}/device?sn=OTHER&pageSize=5`)).json(), { from: 'wildcard' })
+})
+
+test('S9 wildcard 匹配任意参数；支撑路由的命中单独计入 supportHits', async (t) => {
+  const { stub, base } = await startStub(t, [
+    { method: 'GET', path: '/PumpWarningData', query: { deviceCode: 'SN-4' }, times: 1, response: { status: 200, body: { who: 'pump-4' } } },
+    { method: 'GET', path: '/regions/tree', wildcard: true, support: true, times: 3, response: { status: 200, body: { tree: true } } },
+    { method: 'GET', path: '/alert/data/list', wildcard: true, times: 2, response: { status: 200, body: { rows: [] } } },
+  ])
+
+  assert.deepEqual(await (await fetch(`${base}/PumpWarningData?deviceCode=SN-4`)).json(), { who: 'pump-4' })
+  assert.deepEqual(await (await fetch(`${base}/regions/tree?level=2&x=1`)).json(), { tree: true })
+  assert.deepEqual(await (await fetch(`${base}/regions/tree`)).json(), { tree: true })
+  assert.deepEqual(await (await fetch(`${base}/alert/data/list?deviceName=%E4%B8%80%E6%9C%9F`)).json(), { rows: [] })
+
+  const snapshot = stub.snapshot()
+  assert.equal(snapshot.supportHits, 2, '只有 support:true 的路由算支撑命中')
+  assert.deepEqual(snapshot.misses, [])
+  assert.equal(stub.hits.filter((hit) => hit.outcome === 'fixture-support').length, 2)
+  assert.equal(stub.hits.filter((hit) => hit.outcome === 'fixture').length, 2, 'wildcard 但非 support 的路由算正式命中')
 })

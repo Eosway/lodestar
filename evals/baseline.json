@@ -1,0 +1,155 @@
+{
+  "default": "deepseek-v4.1-flash",
+  "models": {
+    "deepseek-v4.1-flash": {
+      "sha": "3f6b638",
+      "gateway": "https://app.xjhrkj.cn:3004/v1",
+      "capsetVersion": "1.0.0",
+      "thinkingFormat": "none",
+      "thinking": null,
+      "concurrency": 2,
+      "recordedAt": "2026-12-15T11:07:02.962Z",
+      "mode": "full",
+      "runs": 2,
+      "cases": {
+        "a-alarm-03": {
+          "pass1": true,
+          "passes": 2
+        },
+        "a-device-sn": {
+          "pass1": true,
+          "passes": 2
+        },
+        "a-meter-daily": {
+          "pass1": true,
+          "passes": 2
+        },
+        "a-pump-history": {
+          "pass1": true,
+          "passes": 2
+        },
+        "a-pump-list": {
+          "pass1": true,
+          "passes": 2
+        },
+        "a-pump-warn-04": {
+          "pass1": true,
+          "passes": 2
+        },
+        "a-wq-realtime": {
+          "pass1": true,
+          "passes": 2
+        },
+        "c-empty-retry": {
+          "pass1": true,
+          "passes": 2
+        },
+        "c-param-correct": {
+          "pass1": true,
+          "passes": 2
+        },
+        "c-pump-followup": {
+          "pass1": true,
+          "passes": 2
+        }
+      },
+      "metrics": {
+        "passRate": 1,
+        "toolCallsMedian": 1,
+        "toolCallsP90": 3,
+        "elapsedMedianMs": 7324,
+        "elapsedP90Ms": 16751,
+        "tokenMedian": 1483,
+        "inputMedian": 902.5,
+        "outputMedian": 509,
+        "cacheReadMedian": 26496,
+        "inputTotalMedian": 27398.5,
+        "cacheHitRate": 0.9627268726579273,
+        "cacheSamples": 26
+      },
+      "usageColumns": {
+        "input": 25155,
+        "cacheRead": 649728,
+        "cacheWrite": 0,
+        "output": 20442,
+        "samples": 26
+      },
+      "comparability": "input 只算未命中部分，命中单列 cacheRead；跨通道比 inputTotal 与 output"
+    },
+    "Qwen3.8-27B-INT8-W8A16-MTP": {
+      "sha": "0c769fc",
+      "gateway": "http://172.31.19.101:8000/v1",
+      "capsetVersion": "1.0.0",
+      "thinkingFormat": "none",
+      "thinking": null,
+      "concurrency": 2,
+      "recordedAt": "2026-12-15T11:06:58.091Z",
+      "mode": "full",
+      "runs": 2,
+      "cases": {
+        "a-alarm-03": {
+          "pass1": true,
+          "passes": 2
+        },
+        "a-device-sn": {
+          "pass1": true,
+          "passes": 2
+        },
+        "a-meter-daily": {
+          "pass1": true,
+          "passes": 2
+        },
+        "a-pump-history": {
+          "pass1": true,
+          "passes": 2
+        },
+        "a-pump-list": {
+          "pass1": true,
+          "passes": 2
+        },
+        "a-pump-warn-04": {
+          "pass1": true,
+          "passes": 2
+        },
+        "a-wq-realtime": {
+          "pass1": true,
+          "passes": 2
+        },
+        "c-empty-retry": {
+          "pass1": true,
+          "passes": 2
+        },
+        "c-param-correct": {
+          "pass1": true,
+          "passes": 2
+        },
+        "c-pump-followup": {
+          "pass1": true,
+          "passes": 2
+        }
+      },
+      "metrics": {
+        "passRate": 1,
+        "toolCallsMedian": 1,
+        "toolCallsP90": 4,
+        "elapsedMedianMs": 19118.5,
+        "elapsedP90Ms": 42328,
+        "tokenMedian": 6693.5,
+        "inputMedian": 6348.5,
+        "outputMedian": 307.5,
+        "cacheReadMedian": 19200,
+        "inputTotalMedian": 25548.5,
+        "cacheHitRate": 0.7336342321384116,
+        "cacheSamples": 26
+      },
+      "usageColumns": {
+        "input": 189381,
+        "cacheRead": 521600,
+        "cacheWrite": 17600,
+        "output": 9578,
+        "samples": 26
+      },
+      "comparability": "input 只算未命中部分，命中单列 cacheRead；跨通道比 inputTotal 与 output"
+    }
+  }
+}

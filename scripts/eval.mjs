@@ -23,7 +23,7 @@ import { describeEnvironment, headSha, needsBuild, readCapsetVersion, runSuite, 
 export const CASE_GROUPS = ['A', 'B', 'C', 'D', 'E']
 
 /** `expect` 只认这六个别名——拼错了必须报，这是本卡的主要价值。 */
-export const EXPECT_KEYS = ['toolsMustCall', 'toolsMustNotCall', 'replyMustContain', 'replyMustNotContain', 'status', 'runsInTurn']
+export const EXPECT_KEYS = ['toolsMustCall', 'toolsMustNotCall', 'replyMustContain', 'replyMustNotContain', 'status', 'runsInTurn', 'routeHits']
 
 export const TERMINAL_STATUSES = ['completed', 'failed', 'cancelled']
 
@@ -117,6 +117,32 @@ function checkCase(fileName, raw, seenIds) {
     if (expect.runsInTurn !== undefined && !isPositiveInteger(expect.runsInTurn)) {
       add('expect.runsInTurn', `必须是正整数，实际 ${JSON.stringify(expect.runsInTurn)}`)
     }
+    // 夹具命中断言：`{mustHit: [{method, pathContains}], mustNotHit: [...]}`，判最后一轮的 stub 命中。
+    if (expect.routeHits !== undefined) {
+      const hits = expect.routeHits
+      if (!isPlainObject(hits)) add('expect.routeHits', '必须是对象')
+      else {
+        for (const key of Object.keys(hits)) {
+          if (key !== 'mustHit' && key !== 'mustNotHit') add(`expect.routeHits.${key}`, '只允许 mustHit / mustNotHit')
+        }
+        for (const key of ['mustHit', 'mustNotHit']) {
+          if (hits[key] === undefined) continue
+          if (!Array.isArray(hits[key])) {
+            add(`expect.routeHits.${key}`, '必须是数组')
+            continue
+          }
+          hits[key].forEach((item, index) => {
+            const label = `expect.routeHits.${key}[${index}]`
+            if (!isPlainObject(item)) {
+              add(label, '必须是对象')
+              return
+            }
+            if (typeof item.pathContains !== 'string' || item.pathContains.length === 0) add(`${label}.pathContains`, '必须是非空字符串')
+            if (item.method !== undefined && typeof item.method !== 'string') add(`${label}.method`, '必须是字符串')
+          })
+        }
+      }
+    }
   }
 
   if (parsed.actions !== undefined) {
@@ -181,6 +207,19 @@ function checkRoutesFile(routesPath, label, add) {
         }
       }
     }
+    // 「空 query 匹配一切」必须显式写成 `wildcard: true`：
+    // 沉默的兜底是最坏的一种夹具写法——它会吃掉本该 miss 的请求，让用例看着全绿。
+    // 例外：`path` 里自己带了 `?a=b` 的整串路由不需要 `wildcard`，本来就只有一个请求能命中它。
+    // 只对 GET 提这个要求：POST/DELETE 的参数在 body 或路径里，没有 query 可言。
+    const isQueryMethod = String(route.method ?? '').toUpperCase() === 'GET'
+    const hasInlineQuery = typeof route.path === 'string' && route.path.includes('?')
+    const queryIsEmpty =
+      isQueryMethod && !hasInlineQuery && (route.query === undefined || (isPlainObject(route.query) && Object.keys(route.query).length === 0))
+    if (route.wildcard !== undefined && typeof route.wildcard !== 'boolean') add(`${key}.wildcard`, `必须是布尔值，实际 ${JSON.stringify(route.wildcard)}`)
+    if (queryIsEmpty && route.wildcard !== true) add(`${key}.wildcard`, '空 query 的路由必须显式写 "wildcard": true（否则读不出是精确匹配空串还是匹配一切）')
+    if (!queryIsEmpty && route.wildcard === true) add(`${key}.wildcard`, '只有空 query 的路由才允许 wildcard；带了具体参数就该靠参数区分')
+    if (route.support !== undefined && typeof route.support !== 'boolean') add(`${key}.support`, `必须是布尔值，实际 ${JSON.stringify(route.support)}`)
+    if (route.support === true && route.wildcard !== true) add(`${key}.support`, '支撑路由必须同时写 "wildcard": true')
     const status = route.response?.status
     if (!Number.isInteger(status) || status < 100 || status > 599) {
       add(`${key}.response.status`, `必须是 100–599 的整数，实际 ${JSON.stringify(status)}`)
@@ -282,6 +321,7 @@ const USAGE = [
   '  --concurrency 并发 case 数，缺省 4',
   '  --no-clean    保留临时库（排查用）',
   '  --fixtures    夹具目录，缺省 <cases>/../fixtures',
+  '  --tag         报告文件名后缀（同一天跑两次同模式时用，例如 run1/run2）',
 ].join('\n')
 
 function readFlag(argv, name) {
@@ -337,6 +377,8 @@ async function runCli({ argv, casesDir, fixturesDir }) {
   const repeat = Number(readFlag(argv, '--repeat') ?? 1)
   const concurrency = Number(readFlag(argv, '--concurrency') ?? 4)
   const keepTemp = argv.includes('--no-clean')
+  // 同一天跑两次同样的模式要能留两份报告（基线要连跑两次比差值），所以允许加后缀。
+  const tag = readFlag(argv, '--tag')
 
   const missing = ['MODEL_BASE_URL', 'MODEL_API_KEY', 'MODEL_ID'].filter((name) => (process.env[name] ?? '').length === 0)
   if (missing.length > 0) {
@@ -400,7 +442,8 @@ async function runCli({ argv, casesDir, fixturesDir }) {
   const date = new Date()
   const day = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
   // 文件名带上模式：同一天跑 fast 与 full 是两份不同的报告，撞名会互相覆盖。
-  const reportPath = join(root, '.local', 'task', 'evals', `${day}-${sha}-${full ? 'full' : 'fast'}.json`)
+  const suffix = tag === undefined ? '' : `-${tag.replace(/[^\w.-]/g, '_')}`
+  const reportPath = join(root, '.local', 'task', 'evals', `${day}-${sha}-${full ? 'full' : 'fast'}${suffix}.json`)
   mkdirSync(dirname(reportPath), { recursive: true })
   writeFileSync(
     reportPath,
@@ -410,6 +453,8 @@ async function runCli({ argv, casesDir, fixturesDir }) {
         buildAt,
         mode: full ? 'full' : 'fast',
         ...describeEnvironment(model),
+        // 并发数进报告：跨并发数比 elapsed 是错的（自建 27B 在 4 路并发下会互相拖死）。
+        concurrency,
         cases: results.map((result) => ({
           id: result.id,
           label: result.label,
@@ -421,8 +466,16 @@ async function runCli({ argv, casesDir, fixturesDir }) {
           runs: result.runs ?? [],
           statuses: result.statuses ?? [],
           usage: result.usage ?? [],
+          // 答复长度单列：思考开关的对照要拿「答得对不对」与「答了多长」两个数说话，
+          // 只靠 output token 分不清「想得多」还是「写得多」。
+          replyLength: (result.turns ?? []).reduce((sum, turn) => sum + (turn.reply ?? '').length, 0),
+          // 支撑路由命中数单列：它是「这条用例是在验行为，还是在靠兜底过日子」的唯一证据。
+          supportHits: result.stub?.supportHits ?? 0,
+          stubMisses: (result.stub?.misses ?? []).length,
+          stubExhausts: result.stub?.exhausts ?? 0,
         })),
         metrics,
+        elapsedTotalMs: Date.now() - startedAt,
       },
       null,
       2

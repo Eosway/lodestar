@@ -34,8 +34,10 @@ function makeTree(t, { cases, routes }) {
 }
 
 const VALID_ROUTES = [
+  // 空 query 必须显式 `wildcard: true`（见 checkRoutesFile）：这里两条都是整串路径，另加一条支撑路由覆盖两种写法。
   { method: 'GET', path: '/alert/data/list?current=1&pageSize=20', times: 1, response: { status: 200, body: { error: 0, result: { total: 0 } } } },
   { method: 'POST', path: '/device/add', times: 1, response: { status: 200, body: { error: 0 } } },
+  { method: 'GET', path: '/regions/tree', wildcard: true, support: true, times: 2, response: { status: 200, body: { error: 0, result: [] } } },
 ]
 
 /** 三个合法 case：单轮、多轮、带 actions。 */
@@ -68,18 +70,18 @@ test('L1 三个合法 case（含多轮、含 actions）→ 无错误，CLI exit 
   const result = lintCases({ casesDir, fixturesDir })
   assert.deepEqual(result.errors, [])
   assert.equal(result.caseCount, 3)
-  assert.equal(result.fixtureCount, 2)
+  assert.equal(result.fixtureCount, 3)
 
   const cli = spawnSync(process.execPath, [EVAL_CLI, '--lint', '--cases', casesDir], { encoding: 'utf8' })
   assert.equal(cli.status, 0, cli.stderr)
-  assert.equal(cli.stdout.trim(), 'eval lint ok: 3 cases, 2 fixtures')
+  assert.equal(cli.stdout.trim(), 'eval lint ok: 3 cases, 3 fixtures')
 })
 
 test('L1b 夹具默认位置是 <cases>/../fixtures（不传 --fixtures 也能过）', (t) => {
   const { casesDir } = makeTree(t, { cases: VALID_CASES, routes: VALID_ROUTES })
   const result = lintCases({ casesDir })
   assert.deepEqual(result.errors, [])
-  assert.equal(result.fixtureCount, 2)
+  assert.equal(result.fixtureCount, 3)
 })
 
 test('L2 重复 id → exit 1 且指明文件名', (t) => {
@@ -158,7 +160,7 @@ test('L4 缺夹具目录 → exit 1', (t) => {
 test('L5 times: 0 → exit 1', (t) => {
   const { casesDir, fixturesDir } = makeTree(t, {
     cases: VALID_CASES,
-    routes: [{ method: 'GET', path: '/alert/data/list', times: 0, response: { status: 200, body: { error: 0 } } }],
+    routes: [{ method: 'GET', path: '/alert/data/list', wildcard: true, times: 0, response: { status: 200, body: { error: 0 } } }],
   })
 
   const result = lintCases({ casesDir, fixturesDir })
@@ -175,13 +177,33 @@ test('L6 其它硬约束：status 非法、runsInTurn 非正、path 不以 / 开
     cases: {
       'a-single': { ...VALID_CASES['a-single'], expect: { status: 'done', runsInTurn: 0 } },
     },
-    routes: [{ method: 'GET', path: 'alert/data/list', times: 1, response: { status: 700, body: {} } }],
+    routes: [{ method: 'GET', path: 'alert/data/list', wildcard: true, times: 1, response: { status: 700, body: {} } }],
   })
 
   const keys = lintCases({ casesDir, fixturesDir })
     .errors.map((error) => error.key)
     .sort()
   assert.deepEqual(keys, ['expect.runsInTurn', 'expect.status', 'routes[0].path', 'routes[0].response.status'])
+})
+
+test('L8 wildcard 硬约束：空 query 必须写、带参数不许写、支撑路由必须带', (t) => {
+  const { casesDir, fixturesDir } = makeTree(t, {
+    cases: VALID_CASES,
+    routes: [
+      // ① 空 query 没写 wildcard → 必须报
+      { method: 'GET', path: '/regions/tree', times: 1, response: { status: 200, body: {} } },
+      // ② 带了具体参数却写 wildcard → 必须报
+      { method: 'GET', path: '/PumpWarningData', query: { deviceCode: 'SN-4' }, wildcard: true, times: 1, response: { status: 200, body: {} } },
+      // ③ support:true 但没写 wildcard → 必须报
+      { method: 'GET', path: '/alert/rule/list', support: true, times: 1, response: { status: 200, body: {} } },
+    ],
+  })
+
+  const errors = lintCases({ casesDir, fixturesDir }).errors.filter((error) => error.key.endsWith('.wildcard') || error.key.endsWith('.support'))
+  const keys = errors.map((error) => error.key).sort()
+  assert.deepEqual(keys, ['routes[0].wildcard', 'routes[1].wildcard', 'routes[2].support', 'routes[2].wildcard'])
+  assert.match(errors.find((error) => error.key === 'routes[0].wildcard').reason, /必须显式写 "wildcard": true/)
+  assert.match(errors.find((error) => error.key === 'routes[1].wildcard').reason, /只有空 query 的路由才允许 wildcard/)
 })
 
 test('L7 非法 JSON 的 case 不会中断扫描（其余文件照报）', (t) => {

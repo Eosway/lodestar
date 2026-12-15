@@ -47,6 +47,19 @@ export const DEFAULT_ACTOR_PERMISSIONS = [
 const DEFAULT_CAPSET_DIR = 'D:\\Code\\hrkj\\capset-water'
 const DEFAULT_POLL_INTERVAL_MS = 200
 const DEFAULT_TURN_TIMEOUT_MS = 120_000
+
+/**
+ * 轮询超时：默认 120s，`LODESTAR_EVAL_TURN_TIMEOUT_MS` 可覆盖。
+ *
+ * 为什么要有这个开关：换到自建模型后单轮常常 20–60s，而内核自己的 `LODESTAR_RUN_TIMEOUT_MS` 是 180s——
+ * 轮询比内核先放弃，会把「跑得慢」记成「超时失败」，判据就变成了在测探针的耐心。
+ * 这里让轮询至少跟内核一样宽，慢模型才不会被误杀。
+ */
+function turnTimeoutFromEnv() {
+  const raw = (process.env.LODESTAR_EVAL_TURN_TIMEOUT_MS ?? '').trim()
+  const value = Number(raw)
+  return Number.isFinite(value) && value > 0 ? value : DEFAULT_TURN_TIMEOUT_MS
+}
 const READY_TIMEOUT_MS = 30_000
 const STDERR_TAIL_LINES = 200
 
@@ -342,6 +355,11 @@ function lastAssistantText(items) {
   return typeof last?.payload?.content === 'string' ? last.payload.content : ''
 }
 
+/** 去掉全部空白，用于答复断言：中文排版里「4号泵」与「4 号泵」是同一句话。 */
+function squash(text) {
+  return String(text ?? '').replace(/\s+/g, '')
+}
+
 /**
  * 判分（纯函数）。`expect` 作用在**最后一轮**：前面几轮是给上下文用的，只有最后一轮的答复
  * 才是这条 case 的结论。
@@ -365,10 +383,12 @@ export function judgeCase({ expect = {}, turns = [], stubCounters = { misses: []
   if (forbidden.length > 0) fail('expect.toolsMustNotCall', `不应调用但调用了：${forbidden.join(', ')}`)
 
   for (const needle of expect.replyMustContain ?? []) {
-    if (!reply.includes(needle)) fail(`expect.replyMustContain[${needle}]`, `答复里没有该子串；答复 ${reply.length} 字：${reply.slice(0, 120)}`)
+    // 空白无关：模型写「4号泵」还是「4 号泵」是排版差异，不是答对答错的差别。
+    // 断言若对空格敏感，同一条用例会在两次跑之间无意义地翻红——基线就失去了可比性。
+    if (!squash(reply).includes(squash(needle))) fail(`expect.replyMustContain[${needle}]`, `答复里没有该子串；答复 ${reply.length} 字：${reply.slice(0, 120)}`)
   }
   for (const needle of expect.replyMustNotContain ?? []) {
-    if (reply.includes(needle)) fail(`expect.replyMustNotContain[${needle}]`, `答复里出现了不该出现的子串；答复 ${reply.length} 字`)
+    if (squash(reply).includes(squash(needle))) fail(`expect.replyMustNotContain[${needle}]`, `答复里出现了不该出现的子串；答复 ${reply.length} 字`)
   }
 
   if (expect.status !== undefined) {
@@ -381,6 +401,28 @@ export function judgeCase({ expect = {}, turns = [], stubCounters = { misses: []
 
   if (expect.runsInTurn !== undefined && (lastTurn?.runIds ?? []).length !== expect.runsInTurn) {
     fail('expect.runsInTurn', `期望 ${expect.runsInTurn} 个 run，实际 ${(lastTurn?.runIds ?? []).length}`)
+  }
+
+  // 夹具命中断言：**只判最后一轮**（与其它 expect 同口径）。
+  // 用它替代「禁止提及某字」的写法——被测行为是「问谁答谁」，判据也该落在「这一轮问了哪条路由」上，
+  // 而不是「答复里能不能出现某个词」：后者会把「答对之后附带一句对比」误判成错。
+  const routeHits = expect.routeHits
+  if (routeHits !== undefined) {
+    const turnHits = lastTurn?.stubHits?.hits ?? {}
+    const hitKeys = Object.keys(turnHits).filter((key) => (turnHits[key] ?? 0) > 0)
+    const matches = (want) => hitKeys.filter((key) => key.startsWith(`${String(want.method ?? 'GET').toUpperCase()} `) && key.includes(want.pathContains ?? ''))
+    for (const want of routeHits.mustHit ?? []) {
+      if (matches(want).length === 0)
+        fail(
+          'expect.routeHits.mustHit',
+          `最后一轮没有命中该路由：${want.method ?? 'GET'} *${want.pathContains ?? ''}*；实际命中 ${hitKeys.length === 0 ? '（无）' : hitKeys.join(' | ')}`
+        )
+    }
+    for (const forbid of routeHits.mustNotHit ?? []) {
+      const hits = matches(forbid)
+      if (hits.length > 0)
+        fail('expect.routeHits.mustNotHit', `最后一轮不该命中该路由：${forbid.method ?? 'GET'} *${forbid.pathContains ?? ''}*；实际命中 ${hits.join(' | ')}`)
+    }
   }
 
   // 夹具漏配：run 可能照样 completed，但这一轮的结果不可信。
@@ -419,6 +461,28 @@ function writeEvidence({ root, sha, caseId, caseSpec, items, turns, stub, server
   return dir
 }
 
+/**
+ * 两快照相减，得到「这一轮的夹具命中」。
+ *
+ * 为什么按轮切：`stub.snapshot()` 是跨轮累积的，直接用它判「这一轮问了哪条路由」永远为真——
+ * 上一轮问过 3 号泵，这一轮问 4 号泵也会"命中 3 号"。差值才是这一轮的。
+ */
+export function diffCounters(after, before) {
+  const hits = {}
+  for (const [key, count] of Object.entries(after.hits ?? {})) {
+    const delta = count - (before.hits?.[key] ?? 0)
+    if (delta > 0) hits[key] = delta
+  }
+  // misses 只追加不修改，所以「新漏的」就是从旧长度往后切的那一段。
+  const misses = (after.misses ?? []).slice((before.misses ?? []).length).map((miss) => ({ method: miss.method, path: miss.path }))
+  return {
+    hits,
+    misses,
+    exhausts: (after.exhausts ?? 0) - (before.exhausts ?? 0),
+    supportHits: (after.supportHits ?? 0) - (before.supportHits ?? 0),
+  }
+}
+
 const STDERR_LINES_EVIDENCE = 200
 
 /**
@@ -436,7 +500,7 @@ export async function runCase(caseSpec, options) {
     sha = headSha(root),
     model = {},
     env = {},
-    turnTimeoutMs = caseSpec.timeoutMs ?? DEFAULT_TURN_TIMEOUT_MS,
+    turnTimeoutMs = caseSpec.timeoutMs ?? turnTimeoutFromEnv(),
   } = options
 
   const routes = readRoutes(fixturesDir, caseSpec.id)
@@ -454,6 +518,7 @@ export async function runCase(caseSpec, options) {
     const conversationId = await createConversation({ baseUrl: server.baseUrl, title: caseSpec.id })
     for (const [index, turn] of caseSpec.turns.entries()) {
       const before = (await fetchItems({ baseUrl: server.baseUrl, conversationId })).length
+      const stubBefore = stub.snapshot()
       const startedAt = Date.now()
       const runId = await submitRun({ baseUrl: server.baseUrl, input: turn.input, conversationId })
       let polled
@@ -488,6 +553,7 @@ export async function runCase(caseSpec, options) {
         tools: toolNames(turnItems),
         reply: lastAssistantText(turnItems),
         usage: polled.usage,
+        stubHits: diffCounters(stub.snapshot(), stubBefore),
         items: turnItems,
       })
       onLog(`turn ${index + 1}/${caseSpec.turns.length}: ${polled.run.status}，${elapsedMs}ms，工具 ${toolNames(turnItems).length} 次`)
@@ -607,5 +673,9 @@ export function describeEnvironment(model = {}) {
     gateway: model.MODEL_BASE_URL ?? process.env.MODEL_BASE_URL ?? null,
     capsetVersion: readCapsetVersion(capsetDir),
     capsetDir,
+    // 思考通道必须进报告：同一个模型在 `/responses`（默认）与 chat-completions + qwen-chat-template
+    // 两种通道下的 output token 实测差约 2 倍，不记通道的基线数字无法解释，也无法复现。
+    thinkingFormat: (process.env.LODESTAR_MODEL_THINKING_FORMAT ?? 'none').trim() || 'none',
+    thinking: (process.env.LODESTAR_MODEL_THINKING ?? '').trim() || null,
   }
 }
