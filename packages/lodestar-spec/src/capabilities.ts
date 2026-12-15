@@ -1,3 +1,4 @@
+import type { InputSchemaView } from './input-schema.js'
 import type { ToolKind } from './kind.js'
 import type { UiHint } from './ui.js'
 
@@ -16,13 +17,20 @@ export interface CapsetDiagnosticView {
   readonly reason: string
 }
 
-/** 能力面里的一个工具：名字、中文标题、类别，以及声明过的渲染提示。 */
+/** 能力面里的一个工具：名字、中文标题、类别，以及声明过的渲染提示与输入字段。 */
 export interface CapabilityToolView {
   readonly name: string
   readonly title: string
   readonly kind: ToolKind
   /** 只在工具声明了 `ui` 时出现；它是渲染提示，不是执行语义。 */
   readonly ui?: UiHint
+  /**
+   * 面板出表单要的字段定义（`projectInputSchema` 的有界投影）。
+   *
+   * 可选：没有 `inputSchema` 的工具不带这个键，而不是给一个空对象——空对象会被读成
+   * 「这个工具没有输入」，与「没声明」是两件事。
+   */
+  readonly inputSchema?: InputSchemaView
 }
 
 /** 被环境开关扣下的工具。 */
