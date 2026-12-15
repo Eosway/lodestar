@@ -190,10 +190,14 @@ export function registerRunRoutes(app: FastifyInstance, options: HttpOptions): v
     if (!run) return
 
     // 归档只清事件，run 行仍可读：客户端据此把「上下文已清理」与「run 不存在」分开处理。
+    const usage = await options.hub.store.usage(runId)
     return {
       run,
       archived: run.archivedAt !== undefined,
       invocations: await options.hub.store.toolInvocations(runId),
+      // 从未记录过用量（这一轮没跑到模型、或老库补列后没写过）就**不出现这个键**，
+      // 而不是给一个全 null 的对象：那样调用方无法区分「没量」与「量了但都是空」。
+      ...(usage === undefined ? {} : { usage }),
     }
   })
 }

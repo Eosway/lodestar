@@ -19,6 +19,7 @@ import { renderRouteSection } from './prompt.js'
 import type { RunHubLogger, RunTask } from './run/index.js'
 import { resumeApprovedCall, type ApprovalResumeOptions } from './run/approval-resume.js'
 import { resolveTerminalOutcome } from './run/terminal.js'
+import type { RunUsage } from './store/types.js'
 
 /** 一次提交带来的运行期选项；不落库，只活在这一轮。 */
 export interface AgentRunOptions {
@@ -99,6 +100,13 @@ export interface AgentRunnerOptions {
    * 装配层负责那件事，runner 只做透传——档位本身与历史一样是进程级配置，不是每轮的选项。
    */
   readonly thinkingLevel?: ThinkingLevel
+  /**
+   * 这一轮的用量落库出口；不传就当「这个部署不记用量」。
+   *
+   * 为什么给回调而不是直接给 store：runner 只被告知「把这一轮的数写下去」，写哪、怎么写是装配层的事
+   * （与 `toolResultRecorder`/`toolCallRecorder` 同一约定——它们也都是按 runId 造出来的出口）。
+   */
+  readonly recordUsage?: (runId: string, usage: RunUsage) => Promise<void>
 }
 
 /**
@@ -122,6 +130,74 @@ async function loadItemsOf(
   } catch (error) {
     logger?.warn({ err: error, runId, conversationId, failure: 'itemsLoad' }, '读取会话条目失败：本轮按没有上下文继续')
     return undefined
+  }
+}
+
+/** 用量里要累加的四个数；`pi` 的 `Usage` 还有 `totalTokens`/`cost`，本卡只落这四个（见 `RunUsage`）。 */
+interface UsageTotals {
+  readonly input: number
+  readonly output: number
+  readonly cacheRead: number
+  readonly cacheWrite: number
+  readonly modelCalls: number
+}
+
+/**
+ * 统计这一轮的用量：只数 `prompt()` 之后**新增**的 assistant 消息。
+ *
+ * 为什么必须切片：注入的历史投影里也有 assistant 消息，它们的 `usage` 是 `ELIDED_USAGE`
+ * （全零，见 `packages/lodestar-runtime/src/loop/assemble.ts:58-65`）。不切片的话，第二轮起
+ * `modelCalls` 会随历史轮数系统性虚高，而四个 token 数却看着正常——一半对一半错，最难查。
+ *
+ * 一条新增都没有时**不写**：五个列保持 NULL，读侧据此省略 `usage` 键。写 0 会被读成
+ * 「确实调过模型、用量是 0」，那是另一种谎（见 `RunUsage` 的注释）。
+ */
+function usageOf(agent: { readonly state?: { readonly messages: readonly AgentMessageLike[] } }, before: number): UsageTotals | undefined {
+  const added = (agent.state?.messages ?? []).slice(before).filter((message) => message.role === 'assistant')
+  if (added.length === 0) return undefined
+
+  let input = 0
+  let output = 0
+  let cacheRead = 0
+  let cacheWrite = 0
+  for (const message of added) {
+    input += message.usage?.input ?? 0
+    output += message.usage?.output ?? 0
+    cacheRead += message.usage?.cacheRead ?? 0
+    cacheWrite += message.usage?.cacheWrite ?? 0
+  }
+  return { input, output, cacheRead, cacheWrite, modelCalls: added.length }
+}
+
+/** `pi` 的 assistant 消息里本卡用到的两个字段；不引 runtime 内部类型，读的是一个结构。 */
+interface AgentMessageLike {
+  readonly role?: string
+  readonly usage?: { readonly input?: number; readonly output?: number; readonly cacheRead?: number; readonly cacheWrite?: number }
+}
+
+/**
+ * 把这一轮的用量写下去；**必须在终态落库之前**调用（`run.end` 到达后立刻读要能读到）。
+ *
+ * 写失败只 warn、不上抛：用量是观测数据，不是这一轮的产出——因为记不上账就把一次成功的 run
+ * 收口成 Failed，是拿观测去改业务结论。真正该被发现的接线错误由 store 层的 `recordUsage`
+ * 自己抛（run 不存在），在测试里直接验。
+ */
+async function recordUsageOf(
+  wiring: AgentRunnerOptions['recordUsage'],
+  agent: { readonly state?: { readonly messages: readonly AgentMessageLike[] } },
+  before: number,
+  runId: string,
+  logger: RunHubLogger | undefined
+): Promise<void> {
+  if (wiring === undefined) return
+  const usage = usageOf(agent, before)
+  // 一次上游响应都没发生：五个列保持 NULL，读侧省略 `usage` 键（不写 0，理由见 `usageOf`）。
+  if (usage === undefined) return
+
+  try {
+    await wiring(runId, usage)
+  } catch (error) {
+    logger?.warn({ err: error, runId, failure: 'usageWrite' }, '写入本轮用量失败：这一轮的数字缺一行，但不影响收口')
   }
 }
 
@@ -271,8 +347,14 @@ export function createAgentRunner(options: AgentRunnerOptions): (runId: string, 
       emit(translator.emit('run.end', { status: outcome.status }))
     }
 
+    // 切片基线取在 `prompt()` **之前**：`initialItems` 投影出来的历史消息已经在 `state.messages` 里，
+    // 它们的 `usage` 是全零的 `ELIDED_USAGE`（`assemble.ts:58-65`），必须排除在新账之外。
+    const messagesBefore = agent.state?.messages.length ?? 0
+
     try {
       await agent.prompt(input)
+      // 用量写在终态之前：`run.end` 一旦被放行，读侧立刻就要能读到这一轮的 token。
+      await recordUsageOf(options.recordUsage, agent, messagesBefore, runId, options.logger)
       // 上游模型失败时 pi **不抛错**：provider 把失败记在 assistant 消息上
       // （`stopReason='error'` + `errorMessage`，见 `pi-ai/dist/api/openai-completions.js`），
       // Agent 在 `turn_end` 把它汇总进 `state.errorMessage`（`pi-agent-core/dist/agent.js:424`），
@@ -291,6 +373,9 @@ export function createAgentRunner(options: AgentRunnerOptions): (runId: string, 
         // 用普通键会被深度递归展开——自定义属性原样落盘，同时 type/message/stack 反而丢掉。
         options.logger?.warn({ runId, reason: signal.reason, err: error }, '运行被中止后 agent 循环抛错，终态按中止原因收口')
       }
+      // 失败/中止也可能已经花掉 token（模型答了第一段、第二段 429 失败是常态）：
+      // 这一支同样先落用量，再收口。仍是「先写账、后写终态」。
+      await recordUsageOf(options.recordUsage, agent, messagesBefore, runId, options.logger)
       emitTerminal(error)
     } finally {
       signal.removeEventListener('abort', onAbort)

@@ -35,7 +35,14 @@ export function initSchema(db: DatabaseSync, busyTimeoutMs: number, onDestructiv
         created_at TEXT NOT NULL,
         started_at TEXT,
         ended_at TEXT,
-        archived_at TEXT
+        archived_at TEXT,
+        -- 用量（0.4.0 包一）：可空——「没有这个数」与「数是 0」不是一回事，
+        -- 上游网关不报 cache 时必须留 NULL，写 0 会被读成「缓存完全没命中」。
+        usage_input INTEGER,
+        usage_output INTEGER,
+        usage_cache_read INTEGER,
+        usage_cache_write INTEGER,
+        model_calls INTEGER
       );
 
       CREATE INDEX IF NOT EXISTS idx_runs_actor_created ON runs(actor_id, created_at DESC);
@@ -137,6 +144,13 @@ export function ensureRunColumns(db: DatabaseSync): void {
   if (!columns.has('trigger_item_id')) db.exec('ALTER TABLE runs ADD COLUMN trigger_item_id TEXT')
   if (!columns.has('previous_run_id')) db.exec('ALTER TABLE runs ADD COLUMN previous_run_id TEXT')
   if (!columns.has('model')) db.exec('ALTER TABLE runs ADD COLUMN model TEXT')
+  // 用量五列：只补列、不回填。`model_calls` 为 NULL 即「这一轮从未记录过用量」——
+  // 它是 `recordUsage` 唯一必写的字段，所以能当存在性判据（四个 token 数各自可能合法地为 NULL）。
+  if (!columns.has('usage_input')) db.exec('ALTER TABLE runs ADD COLUMN usage_input INTEGER')
+  if (!columns.has('usage_output')) db.exec('ALTER TABLE runs ADD COLUMN usage_output INTEGER')
+  if (!columns.has('usage_cache_read')) db.exec('ALTER TABLE runs ADD COLUMN usage_cache_read INTEGER')
+  if (!columns.has('usage_cache_write')) db.exec('ALTER TABLE runs ADD COLUMN usage_cache_write INTEGER')
+  if (!columns.has('model_calls')) db.exec('ALTER TABLE runs ADD COLUMN model_calls INTEGER')
   db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_runs_conversation_active ON runs(conversation_id)
       WHERE conversation_id IS NOT NULL AND status NOT IN (${TERMINAL_LITERALS})`)
 }

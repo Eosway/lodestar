@@ -25,6 +25,7 @@ import type {
   RunFilter,
   RunRecord,
   RunStore,
+  RunUsage,
   ToolInvocationRecord,
   ToolResultRecord,
 } from './types.js'
@@ -74,6 +75,11 @@ function stripProjection(record: ToolInvocationRecord): ToolInvocationRecord {
 }
 export class MemoryRunStore implements RunStore {
   readonly #runs = new Map<string, RunRecord>()
+  /**
+   * 用量与 run 分开存：`RunRecord` 不承担它（见 `RunStore.usage` 的注释），而内存实现要
+   * 保持与 sqlite「同一行、同一契约」——所以键仍按 runId，只是另一张表。
+   */
+  readonly #usage = new Map<string, RunUsage>()
   readonly #events = new Map<string, RunEventRecord[]>()
   readonly #invocations = new Map<string, ToolInvocationRecord[]>()
   readonly #idempotency = new Map<string, string>()
@@ -146,6 +152,17 @@ export class MemoryRunStore implements RunStore {
 
     this.#runs.set(runId, { ...current, ...patch, status })
     return true
+  }
+
+  /** 与 sqlite 同一契约：run 不存在抛错（不静默吞掉一次接线错误），重复写后到者覆盖。 */
+  async recordUsage(runId: string, usage: RunUsage): Promise<void> {
+    if (!this.#runs.has(runId)) throw new Error(`run not found: ${runId}`)
+    this.#usage.set(runId, { ...usage })
+  }
+
+  async usage(runId: string): Promise<RunUsage | undefined> {
+    const usage = this.#usage.get(runId)
+    return usage === undefined ? undefined : { ...usage }
   }
 
   async appendEvent(event: RunEventRecord): Promise<void> {

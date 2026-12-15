@@ -121,6 +121,13 @@ describe('items 表的 DDL（06 §2.1）', () => {
         'started_at',
         'ended_at',
         'archived_at',
+        // 用量五列（0.4.0 包一部件①）：追加在表尾，与 `ensureRunColumns` 的 `ADD COLUMN` 落位一致——
+        // 新建的库与从旧库补列得到的库因此是同一个列序。
+        'usage_input',
+        'usage_output',
+        'usage_cache_read',
+        'usage_cache_write',
+        'model_calls',
       ])
     } finally {
       db.close()

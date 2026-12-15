@@ -28,6 +28,7 @@ import type {
   RunFilter,
   RunRecord,
   RunStore,
+  RunUsage,
   ToolInvocationRecord,
   ToolResultRecord,
 } from '../types.js'
@@ -319,6 +320,55 @@ export class SqliteRunStore implements RunStore {
     if (changes > 0) return true
     if (!this.#exists(runId)) throw new Error(`run 不存在：${runId}`)
     return false
+  }
+
+  /**
+   * 用量五列一起写。单条 `UPDATE`，命中 0 行即抛错：这一行本来就该在，
+   * 写不进去说明接线错了——静默吞掉会让「token 永远是空」伪装成「网关没报」。
+   */
+  async recordUsage(runId: string, usage: RunUsage): Promise<void> {
+    let changes = 0
+    this.#write('recordUsage', () => {
+      changes = Number(
+        this.#db
+          .prepare(
+            `UPDATE runs SET usage_input = ?, usage_output = ?, usage_cache_read = ?, usage_cache_write = ?, model_calls = ?
+           WHERE id = ?`
+          )
+          .run(usage.input, usage.output, usage.cacheRead, usage.cacheWrite, usage.modelCalls, runId).changes
+      )
+    })
+
+    if (changes === 0) throw new Error(`run not found: ${runId}`)
+  }
+
+  /**
+   * 读用量；`model_calls` 为 NULL 即「从未记录」。
+   *
+   * 判据只用这一列：它是 `recordUsage` 唯一必写的字段，四个 token 数各自可能合法地是 NULL
+   * （网关不报 cache），拿它们判存在性会把「报了但没有 cache」误判成「没记录」。
+   */
+  async usage(runId: string): Promise<RunUsage | undefined> {
+    const row = this.#db
+      .prepare('SELECT usage_input, usage_output, usage_cache_read, usage_cache_write, model_calls FROM runs WHERE id = ?')
+      .get(runId) as unknown as
+      | {
+          usage_input: number | null
+          usage_output: number | null
+          usage_cache_read: number | null
+          usage_cache_write: number | null
+          model_calls: number | null
+        }
+      | undefined
+    if (row === undefined || row.model_calls === null) return undefined
+
+    return {
+      input: row.usage_input,
+      output: row.usage_output,
+      cacheRead: row.usage_cache_read,
+      cacheWrite: row.usage_cache_write,
+      modelCalls: row.model_calls,
+    }
   }
 
   #exists(runId: string): boolean {

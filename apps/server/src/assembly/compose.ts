@@ -222,6 +222,9 @@ export async function compose(input: ComposeInput): Promise<Composed> {
     // 模型可见正文与工具调用的条目：装配恒注入（没有开关）——不注入只是测试里的装配形态，不是部署选项。
     toolResultRecorder,
     toolCallRecorder: (runId: string) => items.toolCall(runId),
+    // 本轮的用量（`0.4.0` 包一部件①）：runner 在 `prompt()` 返回后算好，装配层只负责写进 `runs`。
+    // 没有别的写入口——所以这一行丢掉，线上 token 会永远是空，而所有单测仍然绿（0.3.3 的 `elapsedMs` 事故）。
+    recordUsage: (runId, usage) => store.recordUsage(runId, usage),
     // 需要人批的调用：把「有人要批」写成待批条目，再让这一轮停在原地（Hub 置标记后 abort，
     // 收口把这次 abort 读成 completed）。Hub 先建好，所以这里能直接问它要 `suspendForApproval`。
     approvalRequester: (runId: string) =>

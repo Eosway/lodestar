@@ -34,6 +34,23 @@ export interface RunRecord {
   readonly previousRunId?: string
 }
 
+/**
+ * 一轮的模型用量（`0.4.0` 包一部件①）。
+ *
+ * 四个 token 数可 `null`：上游网关不报某一项时**留 NULL 而不是 0**——0 是「报了，就是 0」
+ * （例如缓存完全没命中），两者在评测里是不同的结论，混掉会让 cache 命中率永远偏低。
+ *
+ * `modelCalls` 必填：它是「这一轮真实发出了几次上游请求」，恒可知，也是这一行
+ * 「记录过用量没有」的判据（NULL 即从未记录）。
+ */
+export interface RunUsage {
+  readonly input: number | null
+  readonly output: number | null
+  readonly cacheRead: number | null
+  readonly cacheWrite: number | null
+  readonly modelCalls: number
+}
+
 /** 一次多轮会话。`title` 只给人看，服务端不解析它。 */
 export interface ConversationRecord {
   readonly id: string
@@ -377,6 +394,21 @@ export interface RunStore {
    * patch 里未传的字段保持库里原值；run 不存在时抛错而不是静默返回 false。
    */
   finalize(runId: string, status: TaskStatus, patch?: Partial<Pick<RunRecord, 'startedAt' | 'endedAt' | 'errorCode'>>): Promise<boolean>
+  /**
+   * 写这一轮的用量（五列一起写）。
+   *
+   * 单独一个方法而不是塞进 `finalize` 的 patch：用量由 runner 在模型返回后算出，而终态由 hub
+   * 收口时算——两者在不同的层，合并会把取消/超时/失败三条收口路径都拖进来（漏一条就「失败轮没有
+   * token」，而且不会报错）。run 不存在时抛错：这一行本来就该在，写不进去说明接线错了。
+   */
+  recordUsage(runId: string, usage: RunUsage): Promise<void>
+  /**
+   * 读用量；从未记录过（`model_calls` 为 NULL）返回 `undefined`。
+   *
+   * 不并进 `RunRecord`：`runs` 的行映射（`rows.ts`）服务于列表与详情，而用量只有详情端点读一次；
+   * 让它单独一条查询，比给每次 `list()` 都多带五个永远用不上的字段划算。
+   */
+  usage(runId: string): Promise<RunUsage | undefined>
   appendEvent(event: RunEventRecord): Promise<void>
   events(runId: string, afterSeq?: number, limit?: number): Promise<readonly RunEventRecord[]>
   appendToolInvocation(record: ToolInvocationRecord): Promise<void>
