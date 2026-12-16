@@ -4,7 +4,7 @@ import { isTerminal, newItemId } from '@eosway/lodestar-spec'
 import type { Item } from '@eosway/lodestar-spec'
 
 import { RunAlreadyTerminalError } from './errors.js'
-import { EXPIRED_APPROVAL_OUTPUT } from './types.js'
+import { EXPIRED_APPROVAL_OUTPUT, SUPERSEDED_APPROVAL_OUTPUT } from './types.js'
 import type {
   ConversationActivity,
   ConversationFilter,
@@ -350,6 +350,29 @@ export class MemoryRunStore implements RunStore {
       const form = sourceId === null ? undefined : stored.find((item) => item.id === sourceId)
       if (form === undefined) throw new Error(`createFormCall: 调用已存在但没有对应的提交条目：${input.conversationId}/${input.callId}`)
       return { formItem: copyItem(form), callItem: copyItem(existing), created: false }
+    }
+
+    // 新提交生效前，先把该会话里旧的 pending `function_call` 全部作废（同步循环、整段无 await，
+    // 与 sqlite 那边同一事务等价）：旧的若还能被批准，用户改过的参数就被绕过了。
+    // 逐条补一条 `CONFIRMATION_SUPERSEDED` 的 output，保持配对不变式；已有同 call_id 的 output 就不补。
+    const now = Date.now()
+    for (const stale of [...stored]) {
+      if (stale.type !== 'function_call' || stale.approval_status !== 'pending') continue
+      const index = stored.indexOf(stale)
+      if (index < 0) continue
+      stored[index] = { ...stale, approval_status: 'expired', approval_decided_at: now, approval_decided_by: 'system' }
+      const callId = stale.call_id
+      if (callId !== null && !stored.some((entry) => entry.type === 'function_call_output' && entry.call_id === callId)) {
+        stored.push(
+          this.#nextItem({
+            conversationId: input.conversationId,
+            runId: stale.run_id,
+            type: 'function_call_output',
+            callId,
+            payload: { output: SUPERSEDED_APPROVAL_OUTPUT, is_error: true },
+          })
+        )
+      }
     }
 
     // 先把提交塞进会话，再铸调用：#nextItem 按现有最大 seq 取下一个，两步都基于同一份快照

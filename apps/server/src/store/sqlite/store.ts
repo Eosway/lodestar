@@ -660,6 +660,10 @@ export class SqliteRunStore implements RunStore {
    *
    * 幂等命中判在**库里**（`(conversation_id, call_id)`）：换一个进程、换一个 store 实例，
    * 判据都一样成立。分两次写的话第二步失败会留下孤立提交，事后没有信号能把它补回来（M3）。
+   *
+   * 新建时同一事务里还会把该会话其余 pending 的 `function_call` 作废（`expired` +
+   * `approval_decided_by='system'` + 一条 `CONFIRMATION_SUPERSEDED` 的 output，见 `insertFormCallRows`）；
+   * 幂等命中（`created:false`）不动任何条目。
    */
   async createFormCall(input: FormCallInput): Promise<FormCallResult> {
     let result: FormCallResult | undefined

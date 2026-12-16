@@ -204,6 +204,14 @@ export interface ApprovalOutputInput {
  */
 export const EXPIRED_APPROVAL_OUTPUT = '{"ok":false,"code":"CONFIRMATION_EXPIRED"}'
 
+/**
+ * 被新的表单提交顶掉的待批调用写回的结果正文（同一会话里新提交生效时，旧的 pending 当场作废）。
+ *
+ * 与 `EXPIRED_APPROVAL_OUTPUT` 同形，但它不是「等到超时」——是「用户重新填写后被取代」，
+ * 所以码不同（`CONFIRMATION_SUPERSEDED`）。只是条目输出文本，不是 wire 错误码、不进任何码表。
+ */
+export const SUPERSEDED_APPROVAL_OUTPUT = '{"ok":false,"code":"CONFIRMATION_SUPERSEDED"}'
+
 export interface ConversationFilter {
   readonly actorId?: string
   readonly limit?: number

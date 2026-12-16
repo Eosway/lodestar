@@ -3,7 +3,7 @@ import type { DatabaseSync } from 'node:sqlite'
 
 import { newItemId, type Item, type ItemPayload } from '@eosway/lodestar-spec'
 
-import type { ItemFilter } from '../../types.js'
+import { SUPERSEDED_APPROVAL_OUTPUT, type ItemFilter } from '../../types.js'
 import { mapItem, serializePayload, type ItemRow } from '../rows.js'
 
 /**
@@ -239,6 +239,18 @@ export function selectExpiredPendingApprovals(deps: ItemStatements, now: number)
     .all(now) as unknown as ItemRow[]
 }
 
+/**
+ * 该会话里仍处于 `pending` 的 `function_call`（按 `seq` 升序）。
+ *
+ * 新表单提交生效时要作废的就是这一批：同一会话同时只允许有一条 pending 调用，
+ * 否则旧的待批条目在过期前仍能被批准、按旧参数执行——用户改过的值就被绕过了。
+ */
+export function selectPendingApprovalCalls(deps: ItemStatements, conversationId: string): readonly ItemRow[] {
+  return deps.db
+    .prepare("SELECT * FROM items WHERE conversation_id = ? AND type = 'function_call' AND approval_status = 'pending' ORDER BY seq ASC")
+    .all(conversationId) as unknown as ItemRow[]
+}
+
 /** 条件更新成 `expired`：0 行即已被别人定过，调用方据此整条跳过。 */
 export function expireApprovalRow(deps: ItemStatements, input: { itemId: string; now: number }): boolean {
   const result = deps.db
@@ -286,6 +298,10 @@ export function insertOutputIgnore(
  * `source_item_id` 找回那条提交，原样交回，不写新行。锚是库里的列，所以换一个进程、
  * 换一个 store 实例照样成立——这正是 F4 要求「换实例验证」的原因。
  *
+ * 新建时还会先把该会话里旧的 pending `function_call` 作废（`expired` + `decided_by='system'` +
+ * 一条 `CONFIRMATION_SUPERSEDED` 的 output），与新两行在同一个事务里（调用方已开 `BEGIN IMMEDIATE`）。
+ * 幂等命中（`inserted:false`）**不作废任何东西**：重放不是新的提交，否则刚建的 pending 会被自己扫掉。
+ *
  * 返回 `undefined` 表示「调用在、提交不在」（脏数据）：调用方据此报错，而不是伪造一条提交。
  */
 export function insertFormCallRows(
@@ -304,13 +320,30 @@ export function insertFormCallRows(
     return form === undefined ? undefined : { form, call: existing, inserted: false }
   }
 
+  const now = Date.now()
+
+  // 新提交生效前先作废该会话里旧的待批调用（幂等命中在函数开头已早退，走不到这里）：
+  // 此刻新条目尚未插入，选到的就是「旧的那些」。条件是 `WHERE id=? AND approval_status='pending'`，
+  // 已被别人拍板的行不会被误改。逐条补一条 `function_call_output`（`INSERT OR IGNORE`，同 call_id
+  // 已有结果就不插），保持「每条 function_call 要么有 output、要么 pending」的配对不变式。
+  const supersededPayload = serializePayload({ output: SUPERSEDED_APPROVAL_OUTPUT, is_error: true })
+  for (const stale of selectPendingApprovalCalls(deps, input.conversationId)) {
+    if (!expireApprovalRow(deps, { itemId: stale.id, now })) continue
+    insertOutputIgnore(deps, {
+      conversationId: input.conversationId,
+      runId: stale.run_id,
+      callId: stale.call_id ?? '',
+      payload: supersededPayload,
+      at: now,
+    })
+  }
+
   // 先拿写锁再读末号：deferred 事务下两个并发提交会读到同一个末号，后写的那个撞唯一索引。
   const last = deps.db.prepare('SELECT COALESCE(MAX(seq), -1) AS top FROM items WHERE conversation_id = ?').get(input.conversationId) as unknown as {
     top: number
   }
   const formSeq = Number(last.top) + 1
   const formId = newItemId('form_submission', randomUUID())
-  const now = Date.now()
 
   deps.db
     .prepare(
