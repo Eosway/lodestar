@@ -282,8 +282,13 @@ export function createAgentRunner(options: AgentRunnerOptions): (runId: string, 
     /**
      * 其中「因为缺必填参数」失败的次数。
      *
-     * 只认结构化字段：`tool.end.payload.missing` 是非空数组且 `ok !== true`。**不解析错误文案**——
+     * 只认结构化字段：`tool.end.payload.missing` 是非空数组、`ok !== true`，**且**
+     * `payload.reason === 'INPUT_SCHEMA_VIOLATION'`。**不解析错误文案**——
      * 文案改一次措辞，判定就漂一次；而 `missing` 是 ajv 从 `params.missingProperty` 直接给的。
+     *
+     * 第二道闸（`reason`）是护栏：`details.missing` 不是入参缺参专属的字段——权限拒绝也带
+     * 一个叫 `missing` 的数组（里面是权限名，如 `pump:read`）。只按形状认，会把一次
+     * `PERMISSION_DENIED / MISSING_PERMISSION` 错读成「等你补字段」并让这一轮以 `completed` 收口。
      */
     let missingFailures = 0
 
@@ -329,9 +334,11 @@ export function createAgentRunner(options: AgentRunnerOptions): (runId: string, 
       for (const envelope of translator.translate(event)) {
         if (envelope.type === 'tool.end') {
           attempted += 1
-          const payload = envelope.payload as { ok?: boolean; missing?: unknown }
+          const payload = envelope.payload as { ok?: boolean; missing?: unknown; reason?: unknown }
           if (payload.ok === true) succeeded += 1
-          else if (Array.isArray(payload.missing) && payload.missing.length > 0) missingFailures += 1
+          // 缺参只认「入参 schema 校验失败」那一种 reason：别的失败就算带着 `missing` 数组（权限拒绝
+          // 的 `details.missing` 是权限名清单）也不算缺参，否则会把拒绝当成「等你补字段」。
+          else if (payload.reason === 'INPUT_SCHEMA_VIOLATION' && Array.isArray(payload.missing) && payload.missing.length > 0) missingFailures += 1
         }
         emit(envelope)
       }

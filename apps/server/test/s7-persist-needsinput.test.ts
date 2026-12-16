@@ -63,6 +63,33 @@ const queryManifest = {
 
 const queryBinding = { tool: 'alarm.query', request: { type: 'http', method: 'GET', path: '/api/alert/data/list' } }
 
+/**
+ * N4 用的只读工具：要 `pump:read`，而测试里的 actor 只有 `alarm:read`。
+ *
+ * 没有必填字段——这样调用一定能走到内核的授权闸门，「唯一失败」只会是缺权限，
+ * 而不是在入参校验那一层就被拦下。
+ */
+const pumpManifest = {
+  name: 'pump.history',
+  version: '1.0.0',
+  kind: 'business.query',
+  title: '查询泵站历史',
+  description: '按时间查泵站历史。',
+  domain: 'pump',
+  permissions: ['pump:read'],
+  inputSchema: { type: 'object', properties: {} },
+  outputSchema: { type: 'object' },
+  timeoutMs: 1000,
+  retry: { maxAttempts: 0 },
+  executionPlane: 'backend',
+  reversibility: 'reversible',
+  granularity: 'C1',
+  audit: { logInput: true, logOutput: true },
+  riskLevel: 'R1',
+}
+
+const pumpBinding = { tool: 'pump.history', request: { type: 'http', method: 'GET', path: '/api/pump/history' } }
+
 const schemas: SchemaSet = {
   capset: JSON.parse(readFileSync(new URL('../../../packages/lodestar-spec/src/schemas/capset.schema.json', import.meta.url), 'utf8')) as object,
   tool: JSON.parse(readFileSync(new URL('../../../packages/lodestar-spec/src/schemas/tool.schema.json', import.meta.url), 'utf8')) as object,
@@ -70,9 +97,9 @@ const schemas: SchemaSet = {
 }
 
 const capsetFiles = (): CapsetFiles => ({
-  manifest: { name: 'water-alarm', version: '1.0.0', requiresKernel: '^1.0.0', capabilities: { supported: ['alarm.query'] } },
-  tools: { 'alarm.query.json': queryManifest },
-  bindings: { 'alarm.query.json': queryBinding },
+  manifest: { name: 'water-alarm', version: '1.0.0', requiresKernel: '^1.0.0', capabilities: { supported: ['alarm.query', 'pump.history'] } },
+  tools: { 'alarm.query.json': queryManifest, 'pump.history.json': pumpManifest },
+  bindings: { 'alarm.query.json': queryBinding, 'pump.history.json': pumpBinding },
 })
 
 const capset = compileCapset(capsetFiles(), schemas)
@@ -95,7 +122,7 @@ function assistant(content: AssistantMessage['content'], stopReason: AssistantMe
 }
 
 /** 按脚本回放模型：`calls` 每项是一次工具调用的参数；之后回一句正文。 */
-function scriptedStream(calls: readonly Record<string, unknown>[]): StreamFn {
+function scriptedStream(calls: readonly Record<string, unknown>[], toolName = 'alarm.query'): StreamFn {
   let index = 0
   return ((_model: unknown, _context: unknown) => {
     const args = calls[index]
@@ -103,7 +130,7 @@ function scriptedStream(calls: readonly Record<string, unknown>[]): StreamFn {
     const message =
       args === undefined
         ? assistant([{ type: 'text', text: '缺的参数已经列好了，请补齐后我再查。' }], 'stop')
-        : assistant([{ type: 'toolCall', id: `call-${index}`, name: 'alarm.query', arguments: args as never }])
+        : assistant([{ type: 'toolCall', id: `call-${index}`, name: toolName, arguments: args as never }])
     return {
       async *[Symbol.asyncIterator]() {
         // 不发流式事件：loop 直接取 `result()`。
@@ -149,6 +176,8 @@ interface LoopOptions {
   readonly dbPath?: string
   readonly store?: RunStore
   readonly calls: readonly Record<string, unknown>[]
+  /** 脚本里让模型去调哪个工具；缺省 `alarm.query`。 */
+  readonly tool?: string
 }
 
 async function createLoop(options: LoopOptions): Promise<Loop> {
@@ -172,7 +201,7 @@ async function createLoop(options: LoopOptions): Promise<Loop> {
     audit,
     task: { status: 'Running', granularity: 'C2' },
     model: fakeModel,
-    streamFn: scriptedStream(options.calls),
+    streamFn: scriptedStream(options.calls, options.tool ?? 'alarm.query'),
     systemPrompt: BASE_SYSTEM_PROMPT,
     toolCallRecorder: (runId) => items.toolCall(runId),
     toolResultRecorder: (runId) => {
@@ -338,6 +367,39 @@ describe('T4: a round that failed on a type error carries no needsInput key', ()
     expect(rawNeedsInput(dbPath, 'run-bad')).toBeNull()
 
     const detail = await loop.app.inject({ method: 'GET', url: '/runs/run-bad', headers: alice })
+    const body = detail.json() as { run: Record<string, unknown> }
+    expect(body.run.status).toBe('Failed')
+    expect(Object.hasOwn(body.run, 'needsInput')).toBe(false)
+    await loop.done()
+  })
+})
+
+describe('N4: a permission refusal is not a missing argument', () => {
+  it('a round whose only failure is MISSING_PERMISSION stays Failed, needs_input IS NULL, and run.end carries no needsInput', async () => {
+    // 授权闸门在入参校验之前（`run.ts:129` → `:142`），`details.missing` 里装的是**权限名**
+    // （`pump:read`），不是缺的入参字段。只有 `reason === 'INPUT_SCHEMA_VIOLATION'` 的缺参才算
+    // 「等用户补字段」；别的失败哪怕恰好也带着一个叫 `missing` 的数组，都不是。
+    const dbPath = tempDbPath()
+    const loop = await createLoop({ dbPath, calls: [{}], tool: 'pump.history' })
+    await loop.run('run-denied')
+    await waitTerminal(loop.store, 'run-denied')
+
+    const events = await loop.store.events('run-denied')
+    const end = events.find((event) => event.type === 'run.end')
+    expect(end !== undefined).toBe(true)
+    const endPayload = (end as { payload: Record<string, unknown> }).payload
+    expect(endPayload.status).toBe('failed')
+    expect(Object.hasOwn(endPayload, 'needsInput')).toBe(false)
+
+    const toolEnd = events.find((event) => event.type === 'tool.end')
+    expect(toolEnd?.payload).toMatchObject({ ok: false, code: 'PERMISSION_DENIED', reason: 'MISSING_PERMISSION' })
+
+    const record = await loop.store.get('run-denied')
+    expect(record?.status).toBe('Failed')
+    expect(Object.hasOwn(record as object, 'needsInput')).toBe(false)
+    expect(rawNeedsInput(dbPath, 'run-denied')).toBeNull()
+
+    const detail = await loop.app.inject({ method: 'GET', url: '/runs/run-denied', headers: alice })
     const body = detail.json() as { run: Record<string, unknown> }
     expect(body.run.status).toBe('Failed')
     expect(Object.hasOwn(body.run, 'needsInput')).toBe(false)
