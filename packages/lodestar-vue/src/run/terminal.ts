@@ -70,10 +70,13 @@ export function createTerminalCorrection(deps: TerminalDeps) {
   }
 
   function markProvisional(next: LodestarTerminalStatus, reason: LodestarTerminalUnverifiedReason, readError?: LodestarUiError): void {
+    // `needsInput` 是事件视图的一部分（与 `provisionalStatus` 同源）：`run.end` 说缺参、
+    // 权威读取还没回来时，面板要能显示「补齐参数就能继续」。只在 `true` 时设键。
+    const needsInput = run.eventNeedsInput === true
     terminal.value =
       readError === undefined
-        ? { authoritative: false, source: 'event', provisionalStatus: next, reason }
-        : { authoritative: false, source: 'event', provisionalStatus: next, reason, readError }
+        ? { authoritative: false, source: 'event', provisionalStatus: next, reason, ...(needsInput ? { needsInput: true } : {}) }
+        : { authoritative: false, source: 'event', provisionalStatus: next, reason, readError, ...(needsInput ? { needsInput: true } : {}) }
   }
 
   /**
@@ -125,7 +128,18 @@ export function createTerminalCorrection(deps: TerminalDeps) {
     if (divergence) reportDivergence(divergence)
     // 不变式：先落 status，再落 terminal，保证观察到 authoritative 时两者已一致。
     if (settled !== status.value) finalize(settled)
-    terminal.value = { authoritative: true, source: 'record', status: settled, recordedStatus: recordStatus, divergence }
+    // 缺参标记**只从记录来**：`run.needsInput === true` 才设键。
+    // 事件里的 `eventNeedsInput` 一律不参与——记录落库可能晚于 `run.end`，以事件的值抄进权威形态
+    // 等于把一个库还没承认的说法当成事实（V4/M4 钉的就是这个）。
+    const needsInput = record.run.needsInput === true
+    terminal.value = {
+      authoritative: true,
+      source: 'record',
+      status: settled,
+      recordedStatus: recordStatus,
+      divergence,
+      ...(needsInput ? { needsInput: true } : {}),
+    }
     // 错误同样以库为准：库说 Completed 时事件流里那条 error 就是过期信息，必须清掉；
     // 其余终态优先用库的 errorCode，库里没给则保留事件流已有的错误（此时它确实是真错）。
     if (settled === 'completed') {

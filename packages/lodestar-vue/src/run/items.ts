@@ -1,5 +1,5 @@
 import type { Item } from '@eosway/lodestar-client/contract'
-import type { ToolChartPayload } from '@eosway/lodestar-spec'
+import { CONFIRMATION_CARDS, type ConfirmationCard, type ToolChartPayload } from '@eosway/lodestar-spec'
 
 import type { LodestarMessage, LodestarToolState } from '../types.js'
 
@@ -15,6 +15,25 @@ export interface ApprovalView {
   readonly tool: string
   readonly arguments: string
   readonly expiresAtMs: number | null
+  /** `payload.summary`：内核填好的摘要；缺键、非字符串或空串就不设这个键（不要填空串）。 */
+  readonly summary?: string
+  /** `payload.card`：确认卡类别，取值必须在 `CONFIRMATION_CARDS` 里；不在词表里就当没有。 */
+  readonly card?: ConfirmationCard
+}
+
+/**
+ * 确认卡类别：只认 spec 词表里的值（`CONFIRMATION_CARDS`，单一真相源，这里不手抄五值）。
+ * 非字符串、空串、不在词表里一律返回 `undefined`——面板按类别分级渲染，脏值比没有更糟。
+ */
+function cardOf(item: Item): ConfirmationCard | undefined {
+  const value = payloadOf(item).card
+  return typeof value === 'string' && (CONFIRMATION_CARDS as readonly string[]).includes(value) ? (value as ConfirmationCard) : undefined
+}
+
+/** `payload.summary`：只有非空字符串才算数；空串与缺键同义（没有摘要，不设键）。 */
+function summaryOf(item: Item): string | undefined {
+  const value = payloadOf(item).summary
+  return typeof value === 'string' && value.length > 0 ? value : undefined
 }
 
 export interface ItemsProjection {
@@ -114,11 +133,16 @@ export function projectItems(items: readonly Item[]): ItemsProjection {
     // 最少 `seq` 的那条就是**最早**的那张：`ordered` 已升序，先到先得即可。
     // 取最后一条会让「一次恢复里同时有两张卡」时弹出较新的那张，而更早那张永远不会被看见。
     if (awaitingApproval && pending === null) {
+      const summary = summaryOf(item)
+      const card = cardOf(item)
       pending = {
         itemId: item.id,
         tool: stringField(item, 'name'),
         arguments: stringField(item, 'arguments'),
         expiresAtMs: item.approval_expires_at,
+        // 两个可选键都只在确有合法值时才出现：面板用 `Object.hasOwn` 区分「没填」与「填了空」。
+        ...(summary === undefined ? {} : { summary }),
+        ...(card === undefined ? {} : { card }),
       }
     }
   }

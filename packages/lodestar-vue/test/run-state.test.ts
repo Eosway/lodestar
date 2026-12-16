@@ -137,6 +137,15 @@ const TABLE: Record<Field, Spec> = {
     // 上一轮的事件终态绝不能被下一轮当成「事件视图」：那会让仍在跑的 run 被标成已完成。
     afterReset: undefined,
   },
+  eventNeedsInput: {
+    initial: undefined,
+    set: (state) => {
+      state.eventNeedsInput = true
+    },
+    read: (state) => state.eventNeedsInput,
+    // 与 `eventTerminal` 同理：上一轮的「缺参」不能被下一轮的临时终态当成自己的。
+    afterReset: undefined,
+  },
   streamLost: {
     initial: false,
     set: (state) => {

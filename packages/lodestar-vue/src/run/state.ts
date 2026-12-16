@@ -47,6 +47,14 @@ export interface RunState {
   latestStart: number
   sawRunEnd: boolean
   eventTerminal: LodestarTerminalStatus | undefined
+  /**
+   * 事件流 `run.end.needsInput === true` 时的「缺参、等用户补」。
+   *
+   * 只喂**临时**终态（`markProvisional`）：事件先到、库记录后到的那段窗口里，面板要能显示
+   * 「补齐参数就能继续」。权威形态一律读库记录的 `run.needsInput`，不读这里。
+   * 与 `eventTerminal` 同寿命：每轮复位，上一轮的值不能被下一轮当成自己的。
+   */
+  eventNeedsInput: boolean | undefined
   streamLost: boolean
   reconcileInFlight: Promise<void> | undefined
   replayableSubmission: { text: string; key: string } | undefined
@@ -91,6 +99,7 @@ export function createRunState(): RunState {
     sawRunEnd: false,
     /** 事件流给出的终态；校正与再校正都以它为「事件视图」。连接断掉时它可能始终缺位。 */
     eventTerminal: undefined,
+    eventNeedsInput: undefined,
     /**
      * 事件流提前断了（没收到 `run.end`，或订阅抛错）。
      *
@@ -122,6 +131,7 @@ export function createRunState(): RunState {
     state.error.value = undefined
     state.terminal.value = undefined
     state.eventTerminal = undefined
+    state.eventNeedsInput = undefined
     state.status.value = 'idle'
     state.controller = undefined
     state.replayableSubmission = undefined

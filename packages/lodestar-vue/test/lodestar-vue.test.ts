@@ -18,7 +18,7 @@ function envelope(seq: number, type: SseEnvelope['type'], payload: unknown, runI
  * `conversationId` 是线上 `GET /runs/:runId` 会带的会话归属（服务端把 run 行原样返回），
  * 客户端契约的 `RunSummary` 尚未声明它——`attachRun` 的归属校验读的正是这个键。
  */
-function runDetail(status: TaskStatus, errorCode?: ErrorCode, conversationId?: string): RunDetail {
+function runDetail(status: TaskStatus, errorCode?: ErrorCode, conversationId?: string, needsInput?: boolean): RunDetail {
   const run: RunDetail['run'] & { readonly conversationId?: string } = {
     id: 'run-1',
     ownerId: 'user-1',
@@ -27,6 +27,7 @@ function runDetail(status: TaskStatus, errorCode?: ErrorCode, conversationId?: s
     createdAt: '2026-11-30T00:00:00.000Z',
     errorCode,
     ...(conversationId === undefined ? {} : { conversationId }),
+    ...(needsInput === undefined ? {} : { needsInput }),
   }
   return {
     run,
@@ -3227,5 +3228,115 @@ describe('projection traceability: runId, seq and createdAtMs for the timeline',
     expect(tools[1]).toMatchObject({ id: 'call-8', elapsedMs: 7 })
     // 载荷里没有 `waitMs` 就是「没等过人」，不拿 0 冒充。
     expect(Object.hasOwn(tools[1]!, 'waitMs')).toBe(false)
+  })
+})
+
+describe('confirm-form projections: summary, card, missing and needsInput', () => {
+  it('carries the summary and the card of a pending call from its function_call payload', () => {
+    const { pending } = projectItems([
+      pendingCall({ payload: { name: 'device.delete', arguments: '{"id":1005}', summary: '将物理删除设备：id=1005', card: 'delete' } }),
+    ])
+
+    expect(pending).toMatchObject({ itemId: 'fc-9', summary: '将物理删除设备：id=1005', card: 'delete' })
+  })
+
+  it('leaves summary and card off when they are absent, empty, or the card is outside the spec vocabulary', () => {
+    const bare = projectItems([pendingCall()]).pending
+    expect(Object.hasOwn(bare!, 'summary')).toBe(false)
+    expect(Object.hasOwn(bare!, 'card')).toBe(false)
+
+    const bogus = projectItems([pendingCall({ payload: { name: 'device.nuke', arguments: '{}', summary: '', card: 'destroy' as never } })]).pending
+    // 空串不是摘要；词表外的类别一比一透传，会让面板按一张不存在的卡去分级渲染。
+    expect(Object.hasOwn(bogus!, 'summary')).toBe(false)
+    expect(Object.hasOwn(bogus!, 'card')).toBe(false)
+  })
+
+  it('records the missing fields a failed tool.end reports, and drops the key again once the call succeeds', async () => {
+    let onEvent: ((event: SseEnvelope) => void) | undefined
+    const client = {
+      createRun: vi.fn(async () => ({ runId: 'run-1' })),
+      getRun: vi.fn(async () => runDetail('Completed')),
+      subscribeEvents: vi.fn(async (_runId: string, options: { onEvent: (event: SseEnvelope) => void }) => {
+        onEvent = options.onEvent
+      }),
+    } as unknown as LodestarClient
+
+    const scope = effectScope()
+    const run = scope.run(() => useLodestarTaskRun(client))!
+    void run.start('加一台设备')
+    await flushPromises()
+
+    onEvent!(envelope(1, 'tool.start', { toolCallId: 'call-1', toolName: 'device.add', kind: 'business.write' }))
+    // 空数组不是缺参：面板用 `Object.hasOwn` 判要不要画提示，`missing: []` 不许把键立起来。
+    onEvent!(envelope(2, 'tool.end', { toolCallId: 'call-1', toolName: 'device.add', ok: false, elapsedMs: 3, missing: [] }))
+    await flushPromises()
+    expect(Object.hasOwn(run.tools.value[0]!, 'missing')).toBe(false)
+
+    onEvent!(envelope(3, 'tool.end', { toolCallId: 'call-1', toolName: 'device.add', ok: false, elapsedMs: 3, missing: ['type', 'description'] }))
+    await flushPromises()
+    expect(run.tools.value[0]?.missing).toEqual(['type', 'description'])
+
+    onEvent!(envelope(4, 'tool.end', { toolCallId: 'call-1', toolName: 'device.add', ok: true, elapsedMs: 4 }))
+    await flushPromises()
+    expect(Object.hasOwn(run.tools.value[0]!, 'missing')).toBe(false)
+    scope.stop()
+  })
+
+  it('marks the provisional terminal as needing input when run.end says so, keeping the event status as it came', async () => {
+    async function provisionalFor(payload: Record<string, unknown>): Promise<LodestarProvisionalTerminal> {
+      const record = deferred<RunDetail>()
+      const client = {
+        createRun: vi.fn(async () => ({ runId: 'run-1' })),
+        // 权威读取挂着不回来：临时终态就是这段窗口里面板唯一看得到的东西。
+        getRun: vi.fn(() => record.promise),
+        subscribeEvents: vi.fn(async (_runId: string, options: { onEvent: (event: SseEnvelope) => void }) => {
+          options.onEvent(envelope(1, 'run.end', payload))
+        }),
+      } as unknown as LodestarClient
+      const scope = effectScope()
+      const run = scope.run(() => useLodestarTaskRun(client))!
+      void run.start('加一台设备')
+      await flushPromises()
+      const provisional = run.terminal.value as LodestarProvisionalTerminal
+      record.resolve(runDetail('Completed'))
+      await flushPromises()
+      scope.stop()
+      return provisional
+    }
+
+    const flagged = await provisionalFor({ status: 'completed', needsInput: true })
+    expect(flagged).toMatchObject({ authoritative: false, source: 'event', provisionalStatus: 'completed', needsInput: true })
+
+    const plain = await provisionalFor({ status: 'completed' })
+    expect(plain.provisionalStatus).toBe('completed')
+    expect(Object.hasOwn(plain, 'needsInput')).toBe(false)
+  })
+
+  it('takes needsInput in the authoritative terminal from the record only, never from the event', async () => {
+    async function authoritativeFor(record: RunDetail): Promise<unknown> {
+      const client = {
+        createRun: vi.fn(async () => ({ runId: 'run-1' })),
+        getRun: vi.fn(async () => record),
+        subscribeEvents: vi.fn(async (_runId: string, options: { onEvent: (event: SseEnvelope) => void }) => {
+          options.onEvent(envelope(1, 'run.end', { status: 'completed', needsInput: true }))
+        }),
+      } as unknown as LodestarClient
+      const scope = effectScope()
+      const run = scope.run(() => useLodestarTaskRun(client))!
+      await run.start('加一台设备')
+      await flushPromises()
+      const terminal = run.terminal.value
+      scope.stop()
+      return terminal
+    }
+
+    // 记录说缺参 → 权威形态带 `needsInput: true`。
+    const flagged = await authoritativeFor(runDetail('Completed', undefined, undefined, true))
+    expect(flagged).toMatchObject({ authoritative: true, source: 'record', status: 'completed', needsInput: true })
+
+    // 事件说有、记录还没有（落库晚于 run.end）：以记录为准，权威形态不许带这个键。
+    const notYet = await authoritativeFor(runDetail('Completed'))
+    expect(notYet).toMatchObject({ authoritative: true, source: 'record', status: 'completed' })
+    expect(Object.hasOwn(notYet as object, 'needsInput')).toBe(false)
   })
 })

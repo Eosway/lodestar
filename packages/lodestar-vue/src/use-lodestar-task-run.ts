@@ -560,6 +560,11 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
           if (payload.waitMs !== undefined && payload.waitMs > 0) tool.waitMs = payload.waitMs
           // 图表原样引用（已是有界投影），不深拷贝：抄一份会让同一张图在内存里存两份。
           if (payload.chart !== undefined) tool.chart = payload.chart
+          // 缺参清单只在 `payload.missing` 是**非空数组**时写入；空数组、非数组、缺键都当「没缺」，
+          // 并把同一张卡上可能残留的旧值摘掉（先失败报缺参、随后一条成功 `tool.end` → 不再有该键）。
+          const missing = Array.isArray(payload.missing) ? payload.missing.filter((name): name is string => typeof name === 'string') : []
+          if (missing.length > 0) tool.missing = missing
+          else delete tool.missing
         }
         return
       }
@@ -591,6 +596,9 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
           messages.value.push({ id: assistantId, role: 'assistant', text: payload.answer })
         }
         run.eventTerminal = payload.status
+        // 缺参只有 `needsInput === true` 才算数；缺键、`false` 都写回 `undefined`（不让上一轮的值留下）。
+        // 它只喂临时终态——权威终态读库记录的 `run.needsInput`，与这里无关。
+        run.eventNeedsInput = payload.needsInput === true
         // 展示不等校正：先给事件视图，权威性由随后的读取补齐。
         if (terminal.value?.authoritative !== true) markProvisional(payload.status, 'read-in-flight')
         // 事件流只说「结束了」，不说「成功还是失败」：status 落 Verifying（服务端 #finalizeRun 的真实相位），

@@ -48,6 +48,13 @@ export interface LodestarAuthoritativeTerminal {
   readonly recordedStatus: TerminalStatus
   /** 仅当事件终态与库记录不同时存在。 */
   readonly divergence?: LodestarTerminalDivergence
+  /**
+   * 这一轮唯一的失败是缺参、等用户补齐即可继续（`GET /runs/:id` 的 `run.needsInput === true`）。
+   *
+   * **只从记录来**：事件流里的 `run.end.needsInput` 是事件视图的说法，权威形态以库为准——
+   * 记录没有这个键就不设键，绝不把事件的值抄进来（记录落库可能晚于 `run.end`）。
+   */
+  readonly needsInput?: boolean
 }
 
 /**
@@ -61,6 +68,13 @@ export interface LodestarProvisionalTerminal {
   readonly reason: LodestarTerminalUnverifiedReason
   /** 仅 `reason === 'record-unavailable'` 时有值。 */
   readonly readError?: LodestarUiError
+  /**
+   * 事件载荷 `run.end.needsInput === true` 时的「缺参、等用户补」。只在 `true` 时设键。
+   *
+   * 它只是**事件视图**：`provisionalStatus` 仍是那个事件终态（通常是 `completed`），
+   * 不另造一个状态；权威结论看 `LodestarAuthoritativeTerminal.needsInput`（以库记录为准）。
+   */
+  readonly needsInput?: boolean
 }
 
 export type LodestarTerminal = LodestarAuthoritativeTerminal | LodestarProvisionalTerminal
@@ -134,6 +148,13 @@ export interface LodestarToolState {
    * 但事件到之前它已经在内存里了，再抄一份只会让「面板拿到的图」和「事件里的图」变成两份数据。
    */
   chart?: ToolChartPayload
+  /**
+   * 工具报缺参时列出的字段名（`tool.end.missing`），只在该数组**非空**时出现。
+   *
+   * 成功、或事件没带这个键都不设键（不是 `[]`）：空数组与「没缺」同义，
+   * 但面板用 `Object.hasOwn` 判「要不要画缺参提示」，两者不能混。
+   */
+  missing?: readonly string[]
 }
 
 export interface LodestarUiError {
