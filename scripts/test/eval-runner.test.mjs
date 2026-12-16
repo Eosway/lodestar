@@ -274,9 +274,12 @@ test('R5 --concurrency 2 与 1 的结果集一致', { skip: SKIP_MODEL }, async 
   assert.deepEqual(shape(parallel), shape(serial))
 })
 
-test('R6 server 起不来（故意给错 CAPSET_DIR）→ 抛错且带 stderr 片段', async (t) => {
-  const logDir = mkdtempSync(join(tmpdir(), 'lodestar-badcapset-'))
+test('R6 server 起不来 → 抛错且带 stderr 尾部（夹具进程，不依赖 dist）', async (t) => {
+  const logDir = mkdtempSync(join(tmpdir(), 'lodestar-start-fail-'))
   t.after(() => rmSync(logDir, { recursive: true, force: true }))
+  const fixture = join(ROOT, 'scripts/test/fixtures/fake-server-fails.mjs')
+  // 先钉住 R6 测的是什么：入口就是夹具进程，不在 apps/server/dist 下——CI 没有 build 也成立。
+  assert.equal(fixture.includes('apps/server/dist'), false)
 
   await assert.rejects(
     () =>
@@ -284,18 +287,48 @@ test('R6 server 起不来（故意给错 CAPSET_DIR）→ 抛错且带 stderr �
         root: ROOT,
         caseId: 'bad-capset',
         tempRoot: logDir,
+        entry: fixture,
         capsetDir: join(logDir, 'no-such-capset'),
         stubUrl: 'http://127.0.0.1:1',
         model: { MODEL_BASE_URL: 'http://127.0.0.1:1/v1', MODEL_API_KEY: 'x', MODEL_ID: 'x' },
       }),
     (error) => {
       assert.match(error.message, /stderr/)
-      assert.match(error.message, /CAPSET|capset/)
+      assert.match(error.message, /CAPSET_DIR 不存在（夹具进程自报）/)
       return true
     }
   )
   // 起不来的那次也要清场：临时库目录不许留下，否则失败多了 temp 里全是无人认领的库。
   assert.deepEqual(readdirSync(logDir), [])
+})
+
+test('R6b 入口不存在 → 可读错误点名入口路径与构建提示，且不留临时目录', async (t) => {
+  const logDir = mkdtempSync(join(tmpdir(), 'lodestar-no-entry-'))
+  t.after(() => rmSync(logDir, { recursive: true, force: true }))
+  const tempRoot = join(logDir, 'tmp')
+  mkdirSync(tempRoot)
+  const missing = join(logDir, 'no-such-dist', 'main.js')
+
+  await assert.rejects(
+    () =>
+      startServer({
+        root: ROOT,
+        caseId: 'no-entry',
+        tempRoot,
+        entry: missing,
+        stubUrl: 'http://127.0.0.1:1',
+        model: { MODEL_BASE_URL: 'http://127.0.0.1:1/v1', MODEL_API_KEY: 'x', MODEL_ID: 'x' },
+      }),
+    (error) => {
+      assert.match(error.message, /服务入口不存在/)
+      assert.ok(error.message.includes(missing), '必须点名入口路径')
+      assert.match(error.message, /pnpm --filter @eosway\/lodestar-server build/)
+      assert.doesNotMatch(error.message, /Cannot find module/)
+      return true
+    }
+  )
+  // 入口缺失在造临时目录之前就判掉：tempRoot 下不该多出任何东西。
+  assert.deepEqual(readdirSync(tempRoot), [])
 })
 
 test('R7 metrics 四个数都在（成功率 0/1 也算）', () => {

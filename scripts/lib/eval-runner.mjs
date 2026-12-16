@@ -186,9 +186,17 @@ export async function startServer(options) {
     model,
     env = {},
     onLog = () => {},
-    entry = 'apps/server/dist/main.js',
+    // `LODESTAR_EVAL_SERVER_ENTRY` 给测试/隔离环境一个覆写入口的通道（相对 root 或绝对路径）。
+    entry = process.env.LODESTAR_EVAL_SERVER_ENTRY ?? 'apps/server/dist/main.js',
     cleanOnFailure = true,
   } = options
+
+  // 入口不存在时先给一句人话：否则上层只能看到 Node 的 `Cannot find module '…/dist/main.js'`，
+  // 分不清是「没 build」「路径写错」还是「server 自己起不来」。
+  const resolvedEntry = resolve(root, entry)
+  if (!existsSync(resolvedEntry)) {
+    throw new Error(`服务入口不存在：${resolvedEntry}（先 \`pnpm --filter @eosway/lodestar-server build\`，或用 LODESTAR_EVAL_SERVER_ENTRY 指向可执行入口）`)
+  }
 
   const safeCaseId = String(caseId).replace(/[^\w.-]/g, '_')
   const dir = join(tempRoot, `${safeCaseId}-${nowStamp()}-${Math.random().toString(36).slice(2, 8)}`)
@@ -205,7 +213,7 @@ export async function startServer(options) {
   const baseUrl = `http://127.0.0.1:${port}`
   const logPath = join(dir, 'server.log')
 
-  const child = spawn(process.execPath, [entry], {
+  const child = spawn(process.execPath, [resolvedEntry], {
     cwd: root,
     stdio: ['ignore', 'pipe', 'pipe'],
     env: {
