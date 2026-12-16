@@ -71,6 +71,74 @@ function previewOf(data: unknown): string {
 }
 
 /**
+ * `precheckCall` 的结论：放行时带回注册项，拒绝时带回与 `runTool` 失败臂同形的四元组。
+ */
+export type PrecheckResult =
+  | { readonly ok: true; readonly tool: RegisteredTool }
+  | { readonly ok: false; readonly tool?: RegisteredTool; readonly code: ErrorCode; readonly reason: string; readonly details?: Record<string, unknown> }
+
+/**
+ * `runTool` 前段的确定性判定：注册表查找 → 执行平面 → 授权 → 组合 → 入参校验。
+ *
+ * **纯函数**：不写库、不发事件、不占写槽、不消耗步数（步数上限是 run 级预算，留在 `runTool`）。
+ * 判定只有这一份实现：`runTool` 自己调它，适配器在请求审批之前也调它——预检不通过的写调用
+ * 不该先弹一张注定被拒的确认卡。预检通过**不是**通行证：`runTool` 仍会再判一次（执法者在执行处），
+ * 两次之间权限被收回、任务状态变了，照样在 `runTool` 被拒。
+ */
+export function precheckCall(ctx: RuntimeContext, call: { tool: string; args: Record<string, unknown> }): PrecheckResult {
+  const tool = ctx.registry.get(call.tool)
+  if (!tool) return { ok: false, code: 'NOT_FOUND', reason: 'TOOL_NOT_FOUND' }
+
+  if (tool.manifest.executionPlane !== 'backend') {
+    // 按 **kind** 白名单放行，不按 `executionPlane` 字段本身放行：目前只有 `ui.navigate` 认识
+    // 「交给前端执行」这件事。将来别的 frontend kind 要进来，必须显式改这里一行——
+    // 用 `plane === 'frontend'` 当通行证等于宣布「任何声明成 frontend 的工具都能跑」，
+    // 而声明是资产写的，不是运行时校验过的能力。
+    if (tool.manifest.kind !== 'ui.navigate') {
+      return {
+        ok: false,
+        tool,
+        code: 'PRECONDITION_FAILED',
+        reason: 'EXECUTION_PLANE_NOT_SUPPORTED',
+        details: { plane: tool.manifest.executionPlane },
+      }
+    }
+  }
+
+  const authorization = authorize({ actor: ctx.actor, tool: tool.manifest })
+  if (!authorization.ok) return { ok: false, tool, code: authorization.code, reason: authorization.reason, details: authorization.details }
+
+  const composition = compose(
+    {
+      status: ctx.statusProvider?.() ?? ctx.task.status,
+      granularity: ctx.task.granularity,
+      compensationTools: ctx.compensationTools,
+    },
+    { name: tool.manifest.name, kind: tool.manifest.kind, granularity: tool.manifest.granularity }
+  )
+  if (!composition.ok) return { ok: false, tool, code: composition.code, reason: composition.reason, details: composition.details }
+
+  const inputCheck = tool.validateInput?.(call.args)
+  if (inputCheck !== undefined && !inputCheck.ok) {
+    // 缺参清单单独透传：面板要按它出填表卡，模型要按它补参。没有缺参时连键都不给
+    // ——`missingArgs: []` 会被读成「查过了，没缺」，与「这次失败不是缺参」是两件事。
+    // 键名是 `missingArgs` 而不是 `missing`：`details.missing` 已经是授权层「缺的权限名」的口径
+    // （`packages/lodestar-core/src/authorize.ts:35`），同名会让翻译层把权限名当成缺的入参
+    // （0.3.7 线上事故：权限被拒被报成缺参，`run.end.needsInput: true`）。
+    const missingArgs = inputCheck.missing
+    return {
+      ok: false,
+      tool,
+      code: 'INVALID_ARGUMENT',
+      reason: 'INPUT_SCHEMA_VIOLATION',
+      details: { errors: inputCheck.errors, ...(missingArgs === undefined ? {} : { missingArgs }) },
+    }
+  }
+
+  return { ok: true, tool }
+}
+
+/**
  * 单步执行：解析工具 → 授权 → 组合 → 确认/幂等 → 执行 → 核验 → 审计。
  *
  * 选工具这一环由调用方（模型或规则）负责，运行时只接收已确定的调用。
@@ -111,47 +179,9 @@ export async function runTool(ctx: RuntimeContext, call: ToolCall): Promise<Tool
     })
   }
 
-  const tool = ctx.registry.get(call.tool)
-  if (!tool) return fail(undefined, 'NOT_FOUND', 'TOOL_NOT_FOUND')
-
-  if (tool.manifest.executionPlane !== 'backend') {
-    // 按 **kind** 白名单放行，不按 `executionPlane` 字段本身放行：目前只有 `ui.navigate` 认识
-    // 「交给前端执行」这件事。将来别的 frontend kind 要进来，必须显式改这里一行——
-    // 用 `plane === 'frontend'` 当通行证等于宣布「任何声明成 frontend 的工具都能跑」，
-    // 而声明是资产写的，不是运行时校验过的能力。
-    if (tool.manifest.kind !== 'ui.navigate') {
-      return fail(tool, 'PRECONDITION_FAILED', 'EXECUTION_PLANE_NOT_SUPPORTED', {
-        plane: tool.manifest.executionPlane,
-      })
-    }
-  }
-
-  const authorization = authorize({ actor: ctx.actor, tool: tool.manifest })
-  if (!authorization.ok) return fail(tool, authorization.code, authorization.reason, authorization.details)
-
-  const composition = compose(
-    {
-      status: ctx.statusProvider?.() ?? ctx.task.status,
-      granularity: ctx.task.granularity,
-      compensationTools: ctx.compensationTools,
-    },
-    { name: tool.manifest.name, kind: tool.manifest.kind, granularity: tool.manifest.granularity }
-  )
-  if (!composition.ok) return fail(tool, composition.code, composition.reason, composition.details)
-
-  const inputCheck = tool.validateInput?.(call.args)
-  if (inputCheck !== undefined && !inputCheck.ok) {
-    // 缺参清单单独透传：面板要按它出填表卡，模型要按它补参。没有缺参时连键都不给
-    // ——`missingArgs: []` 会被读成「查过了，没缺」，与「这次失败不是缺参」是两件事。
-    // 键名是 `missingArgs` 而不是 `missing`：`details.missing` 已经是授权层「缺的权限名」的口径
-    // （`packages/lodestar-core/src/authorize.ts:35`），同名会让翻译层把权限名当成缺的入参
-    // （0.3.7 线上事故：权限被拒被报成缺参，`run.end.needsInput: true`）。
-    const missingArgs = inputCheck.missing
-    return fail(tool, 'INVALID_ARGUMENT', 'INPUT_SCHEMA_VIOLATION', {
-      errors: inputCheck.errors,
-      ...(missingArgs === undefined ? {} : { missingArgs }),
-    })
-  }
+  const pre = precheckCall(ctx, call)
+  if (!pre.ok) return fail(pre.tool, pre.code, pre.reason, pre.details)
+  const tool = pre.tool
 
   // 写类禁止并行（决策 52）：同一 run 内已有未结算的写调用时，这一笔直接拒，不排进闸门去等。
   // 读类不进槽，并行读是正常用法。

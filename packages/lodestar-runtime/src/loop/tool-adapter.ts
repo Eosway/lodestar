@@ -4,6 +4,7 @@ import { isWriteKind } from '@eosway/lodestar-spec'
 import { confirmationArgsDigest } from '../confirmation.js'
 import { approvalExpiresAt, approvalRequesterFor } from '../exec/approval.js'
 import { runTool, type RuntimeContext } from '../exec/index.js'
+import { precheckCall } from '../exec/run.js'
 import type { RegisteredTool } from '../registry.js'
 import type { AgentToolDetails, AgentToolFailureDetails } from '../tool-details.js'
 
@@ -106,7 +107,12 @@ export function toAgentTool(tool: RegisteredTool, ctx: RuntimeContext): AgentToo
       // 写一条 output 会让重放出来的条目序假装它跑过。宿主在 request 里 abort，
       // 循环才会真的停（pi 没有暂停原语，工具里抛错只会变成一条 isError 结果继续跑）。
       // 返回的这条结果不会被当成真实工具结果落库，它只是让 pi 的这一步有个返回值。
-      if (requester !== undefined) {
+      //
+      // **先预检、再请求审批**：缺权限、缺必填、工具不存在、执行平面/组合不允许的写调用，
+      // 注定在 runTool 里失败，不该先弹一张确认卡让用户点批准。预检不通过时这里什么都不做，
+      // 落到下面的 `recordToolCall` → `runTool`：由 runTool（执法者，自己也会再判一次）
+      // 给出同一个失败、写审计与 `function_call` 条目，`tool.end` 照常带 code/reason/missing。
+      if (requester !== undefined && precheckCall(ctx, base).ok) {
         await requester.request({
           toolCallId,
           tool: tool.manifest.name,
