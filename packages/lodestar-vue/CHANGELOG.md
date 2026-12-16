@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.3.6](https://github.com/Eosway/lodestar/compare/lodestar-vue@0.3.5...lodestar-vue@0.3.6) (2026-12-16)
+
+_No public changes this cycle: the Vue layer (`packages/lodestar-vue/src/`) was not modified since 0.3.5, so it ships the same code as 0.3.5 to stay on the shared version line._
+
 ## [0.3.5](https://github.com/Eosway/lodestar/compare/lodestar-vue@0.3.4...lodestar-vue@0.3.5) (2026-12-14)
 
 _`archiveConversation` forwards to the client like `renameConversation`: on failure it writes `error` and returns `undefined`, and it never touches `conversationId`._

@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.3.6](https://github.com/Eosway/lodestar/compare/lodestar-runtime@0.3.5...lodestar-runtime@0.3.6) (2026-12-16)
+
+_`tool.end` now reports every missing required argument through `missing` (no key on a type error, never a wrong list), and a call with unfilled fields reaches the kernel validator because the model-facing schema drops only its top-level `required`. Breaking: compiled capsets accept the new `card` kind and emit a degraded diagnostic when a harmless card is paired with `irreversible`._
+
+### ⚠ BREAKING CHANGES
+
+- **give a confirmation card a kind so the panel can grade it**
+
+### Features
+
+- report which required arguments are missing, not just that one is ([54096d7](https://github.com/Eosway/lodestar/commit/54096d7eaac47ae475b5202f3385155a559790c2))
+- give a confirmation card a kind so the panel can grade it ([1147ead](https://github.com/Eosway/lodestar/commit/1147ead13378360508a19aeb4cf498abbecbbf0d))
+
+### Bug Fixes
+
+- let a call with missing arguments reach the kernel validator ([b1153fd](https://github.com/Eosway/lodestar/commit/b1153fd6680ccefac57fb3e21dfea865ea73d280))
+
 ## [0.3.5](https://github.com/Eosway/lodestar/compare/lodestar-runtime@0.3.4...lodestar-runtime@0.3.5) (2026-12-14)
 
 _No public changes this cycle: the chart ceiling and the archive route both land outside runtime, which republishes so `@eosway/lodestar-core`, `@eosway/lodestar-capset` and `@eosway/lodestar-spec` resolve at 0.3.5._

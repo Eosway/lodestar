@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.3.6](https://github.com/Eosway/lodestar/compare/lodestar-core@0.3.5...lodestar-core@0.3.6) (2026-12-16)
+
+_No public changes this cycle: core's `src/` is untouched since 0.3.5, and it republishes at 0.3.6 only so the lockstep line keeps one version across the workspace._
+
 ## [0.3.5](https://github.com/Eosway/lodestar/compare/lodestar-core@0.3.4...lodestar-core@0.3.5) (2026-12-14)
 
 _No public changes this cycle: the release work stayed in spec, the server and the bindings, and core republishes so the six packages stay on one version._

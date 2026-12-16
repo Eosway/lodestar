@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.3.6](https://github.com/Eosway/lodestar/compare/lodestar-capset@0.3.5...lodestar-capset@0.3.6) (2026-12-16)
+
+_`ConfirmationPolicy` gains an optional `card` kind, and `ConfirmationCard` is re-exported from spec as the single word list. Existing assets declare no card, so their loading result is unchanged; a card that reads as harmless (`create`/`update`/`other`) while the tool is `irreversible` is reported as a degraded diagnostic by the runtime when the capset is compiled._
+
+### ⚠ BREAKING CHANGES
+
+- **give a confirmation card a kind so the panel can grade it**
+
+### Features
+
+- give a confirmation card a kind so the panel can grade it ([1147ead](https://github.com/Eosway/lodestar/commit/1147ead13378360508a19aeb4cf498abbecbbf0d))
+
 ## [0.3.5](https://github.com/Eosway/lodestar/compare/lodestar-capset@0.3.4...lodestar-capset@0.3.5) (2026-12-14)
 
 _No public changes this cycle: the capability assets and their schema are untouched, and capset republishes to keep the 0.3.5 line in lockstep._

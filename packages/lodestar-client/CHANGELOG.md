@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.3.6](https://github.com/Eosway/lodestar/compare/lodestar-client@0.3.5...lodestar-client@0.3.6) (2026-12-16)
+
+_`LodestarClient` gains `submitForm(conversationId, { tool, values, idempotencyKey? })`, posting to `/conversations/:id/forms` and returning `{ formItemId, itemId, seq }`; the new `tool_not_found` and `invalid_arguments` wire codes join the error vocabulary. Nothing else on the client surface changed._
+
+### Features
+
+- let a filled form become a pending call without passing through the model ([4221f9b](https://github.com/Eosway/lodestar/commit/4221f9b67405c04bf444550e027a563e2d7f6292))
+
 ## [0.3.5](https://github.com/Eosway/lodestar/compare/lodestar-client@0.3.4...lodestar-client@0.3.5) (2026-12-14)
 
 _`archiveConversation(id, archived)` returns `ArchiveConversationResponse` — `archivedAt` on archive, the key absent on unarchive — and `invalid_body` / `invalid_archived` join `WIRE_ERROR_CODES`._

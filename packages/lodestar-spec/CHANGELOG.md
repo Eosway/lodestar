@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.3.6](https://github.com/Eosway/lodestar/compare/lodestar-spec@0.3.5...lodestar-spec@0.3.6) (2026-12-16)
+
+_`ERROR_CODES` grows 24 → 26 with `TOOL_NOT_FOUND` (404) and `INVALID_ARGUMENTS` (400); `ITEM_TYPES` gains `form_submission` (prefix `form_`). Breaking: confirmation cards now carry a `kind` from the `CONFIRMATION_CARDS` word list, and `card: 'delete'` requires an irreversible tool in the schema. The capability view ships a trimmed `inputSchema` bounded at 6 KiB, `tool.end` may list every `missing` required argument, `run.end` may carry `needsInput`, and `retryableCodes` no longer accepts `TOOL_NOT_FOUND` or `INVALID_ARGUMENTS`._
+
+### ⚠ BREAKING CHANGES
+
+- **give a confirmation card a kind so the panel can grade it**
+
+### Features
+
+- report which required arguments are missing, not just that one is ([54096d7](https://github.com/Eosway/lodestar/commit/54096d7eaac47ae475b5202f3385155a559790c2))
+- let a filled form become a pending call without passing through the model ([4221f9b](https://github.com/Eosway/lodestar/commit/4221f9b67405c04bf444550e027a563e2d7f6292))
+- give a confirmation card a kind so the panel can grade it ([1147ead](https://github.com/Eosway/lodestar/commit/1147ead13378360508a19aeb4cf498abbecbbf0d))
+- project a tool input schema small enough to ship to the panel ([db5a21c](https://github.com/Eosway/lodestar/commit/db5a21c29999251990b76cd60681d485388efcb6))
+
+### Bug Fixes
+
+- stop offering a retry for codes that can never succeed on retry ([f25507c](https://github.com/Eosway/lodestar/commit/f25507c48ddf0441e655f51e80b396864e143b3d))
+
 ## [0.3.5](https://github.com/Eosway/lodestar/compare/lodestar-spec@0.3.4...lodestar-spec@0.3.5) (2026-12-14)
 
 _`ERROR_CODES` shrinks from 25 to 24: `CONFIRMATION_REJECTED` and `CONFIRMATION_CANCELLED` are retired, and the item-level `USER_REJECTED` outcome code joins with the same 500 mapping as `RUN_CANCELLED`. The `retryableCodes` allowlist in `tool.schema.json` follows._
