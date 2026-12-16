@@ -369,7 +369,8 @@ export class MemoryRunStore implements RunStore {
             runId: stale.run_id,
             type: 'function_call_output',
             callId,
-            payload: { output: SUPERSEDED_APPROVAL_OUTPUT, is_error: true },
+            // 顶层 `code` 给面板投影（它只认 payload 顶层），`output` 字符串给模型看、逐字节不动。
+            payload: { output: SUPERSEDED_APPROVAL_OUTPUT, is_error: true, code: 'CONFIRMATION_SUPERSEDED' },
           })
         )
       }
@@ -502,7 +503,7 @@ export class MemoryRunStore implements RunStore {
               runId: item.run_id,
               type: 'function_call_output',
               callId,
-              payload: { output: EXPIRED_APPROVAL_OUTPUT, is_error: true },
+              payload: { output: EXPIRED_APPROVAL_OUTPUT, is_error: true, code: 'CONFIRMATION_EXPIRED' },
             })
           )
         }

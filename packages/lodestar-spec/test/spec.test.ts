@@ -18,7 +18,8 @@ describe('enum contract', () => {
     // 结局码）− 两个 `CONFIRMATION_*` 旧词（0.3.0 起零发射点，已退役）。
     // 这个数故意写成字面量：它逼人每次加码抬头看一眼这份清单，而不是拿导出常量自己跟自己比。
     // 26 = 上一条清单（24）+ TOOL_NOT_FOUND 与 INVALID_ARGUMENTS（表单提交端点的两个 wire 码，S6）。
-    expect(spec.ERROR_CODES).toHaveLength(26)
+    // 27 = 26 + CONFIRMATION_SUPERSEDED（条目层结局码：待批调用被新的表单提交取代，s9a）。
+    expect(spec.ERROR_CODES).toHaveLength(27)
     // 13 = 12 + `item.appended`（同上，字面量）。
     expect(spec.SSE_EVENT_TYPES).toHaveLength(13)
   })
@@ -237,6 +238,15 @@ describe('error codes', () => {
     expect(spec.ERROR_HTTP_STATUS.USER_REJECTED).toBe(500)
     expect(spec.isRetryable('USER_REJECTED')).toBe(false)
     expect(spec.RETRYABLE_ERROR_CODES).not.toContain('USER_REJECTED')
+  })
+
+  it('CONFIRMATION_SUPERSEDED is an item-level verdict: 409, never retryable', () => {
+    // 它不是「工具执行失败」：待批调用被用户重新提交的新表单取代、永远不会执行；面板靠条目 payload 顶层的
+    // `code` 把它渲染成「已被新的提交取代」。重试一个已被取代的调用没有意义。
+    expect(spec.ERROR_CODES).toContain('CONFIRMATION_SUPERSEDED')
+    expect(spec.ERROR_HTTP_STATUS.CONFIRMATION_SUPERSEDED).toBe(409)
+    expect(spec.isRetryable('CONFIRMATION_SUPERSEDED')).toBe(false)
+    expect(spec.RETRYABLE_ERROR_CODES).not.toContain('CONFIRMATION_SUPERSEDED')
   })
 
   it('the error body derives retryable from the code table', () => {

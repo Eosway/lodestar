@@ -208,7 +208,8 @@ export const EXPIRED_APPROVAL_OUTPUT = '{"ok":false,"code":"CONFIRMATION_EXPIRED
  * 被新的表单提交顶掉的待批调用写回的结果正文（同一会话里新提交生效时，旧的 pending 当场作废）。
  *
  * 与 `EXPIRED_APPROVAL_OUTPUT` 同形，但它不是「等到超时」——是「用户重新填写后被取代」，
- * 所以码不同（`CONFIRMATION_SUPERSEDED`）。只是条目输出文本，不是 wire 错误码、不进任何码表。
+ * 所以码不同（`CONFIRMATION_SUPERSEDED`）。它是条目输出文本（给模型看的那份）；同名码自 s9a 起
+ * 也在 spec 的 `ERROR_CODES` 里（条目层结局码，`ERROR_HTTP_STATUS` 409），但不出现在任何 wire `error` 字面量里。
  */
 export const SUPERSEDED_APPROVAL_OUTPUT = '{"ok":false,"code":"CONFIRMATION_SUPERSEDED"}'
 

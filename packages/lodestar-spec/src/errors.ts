@@ -14,6 +14,14 @@ export const ERROR_CODES = [
   'UPSTREAM_UNAVAILABLE',
   'CONFIRMATION_REQUIRED',
   'CONFIRMATION_EXPIRED',
+  /**
+   * 条目层结局码：这条待批调用被用户重新提交的新表单取代，永远不会被执行。
+   *
+   * 它不是「工具执行失败」——工具没有跑过；它是条目层的结果。写在被取代那条
+   * `function_call_output.payload` 的顶层 `code` 上（`output` 字符串里也有同名码），
+   * 让面板把这一步渲染成「已被新的提交取代」而不是笼统的「失败」。
+   */
+  'CONFIRMATION_SUPERSEDED',
   /** 令牌验签失败或与本次调用绑定的字段不符：被篡改、贴错调用、或用了别的密钥。 */
   'CONFIRMATION_INVALID',
   'IDEMPOTENCY_CONFLICT',
@@ -86,6 +94,8 @@ export const ERROR_HTTP_STATUS: Record<ErrorCode, number> = {
   UPSTREAM_UNAVAILABLE: 502,
   CONFIRMATION_REQUIRED: 409,
   CONFIRMATION_EXPIRED: 409,
+  /** 与确认组同档：待批条目已被新表单提交取代（409 冲突），重试同一个批准没有意义。 */
+  CONFIRMATION_SUPERSEDED: 409,
   CONFIRMATION_INVALID: 409,
   IDEMPOTENCY_CONFLICT: 409,
   STREAM_GAP: 409,

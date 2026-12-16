@@ -771,7 +771,8 @@ export class SqliteRunStore implements RunStore {
             conversationId: row.conversation_id,
             runId: row.run_id,
             callId: row.call_id ?? '',
-            payload: serializePayload({ output: EXPIRED_APPROVAL_OUTPUT, is_error: true }),
+            // 顶层 `code` 给面板投影（它只认 payload 顶层），`output` 字符串给模型看、逐字节不动。
+            payload: serializePayload({ output: EXPIRED_APPROVAL_OUTPUT, is_error: true, code: 'CONFIRMATION_EXPIRED' }),
             at: now,
           })
           expired += 1

@@ -326,7 +326,8 @@ export function insertFormCallRows(
   // 此刻新条目尚未插入，选到的就是「旧的那些」。条件是 `WHERE id=? AND approval_status='pending'`，
   // 已被别人拍板的行不会被误改。逐条补一条 `function_call_output`（`INSERT OR IGNORE`，同 call_id
   // 已有结果就不插），保持「每条 function_call 要么有 output、要么 pending」的配对不变式。
-  const supersededPayload = serializePayload({ output: SUPERSEDED_APPROVAL_OUTPUT, is_error: true })
+  // 顶层 `code` 是给面板投影的（它只认 `function_call_output.payload` 顶层），`output` 字符串是给模型看的：两份各司其职，内容都不动。
+  const supersededPayload = serializePayload({ output: SUPERSEDED_APPROVAL_OUTPUT, is_error: true, code: 'CONFIRMATION_SUPERSEDED' })
   for (const stale of selectPendingApprovalCalls(deps, input.conversationId)) {
     if (!expireApprovalRow(deps, { itemId: stale.id, now })) continue
     insertOutputIgnore(deps, {

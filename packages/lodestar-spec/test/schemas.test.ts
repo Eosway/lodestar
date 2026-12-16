@@ -127,7 +127,10 @@ describe('schema enums match the TS constants', () => {
     // 重试永远不会成功，允许资产声明它们等于给无意义的重试开口子——别把这两个码「补齐」回来。
     expect(declared).not.toContain('TOOL_NOT_FOUND')
     expect(declared).not.toContain('INVALID_ARGUMENTS')
-    expect(declared).toHaveLength(spec.ERROR_CODES.length - 2)
+    // `CONFIRMATION_SUPERSEDED` 同理：条目层结局码（待批调用被新的表单提交取代、永远不会执行），
+    // 重试没有意义；它进 ERROR_CODES 但**不进**资产可声明的 `retryableCodes`（手写枚举保持不动）。
+    expect(declared).not.toContain('CONFIRMATION_SUPERSEDED')
+    expect(declared).toHaveLength(spec.ERROR_CODES.length - 3)
   })
 
   it('capset.sources.method', () => {

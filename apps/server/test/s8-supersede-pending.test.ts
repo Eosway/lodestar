@@ -263,7 +263,7 @@ describe.each(['sqlite', 'memory'] as const)('s8 (%s): a new form submission sup
 
     const oldOutputs = rows.filter((row) => row.type === 'function_call_output' && row.call_id === old.call_id)
     expect(oldOutputs).toHaveLength(1)
-    expect(oldOutputs[0]?.payload).toEqual({ output: SUPERSEDED_APPROVAL_OUTPUT, is_error: true })
+    expect(oldOutputs[0]?.payload).toEqual({ output: SUPERSEDED_APPROVAL_OUTPUT, is_error: true, code: 'CONFIRMATION_SUPERSEDED' })
     expect(oldOutputs[0]?.run_id).toBe('run-model')
 
     const pending = rows.filter((row) => row.type === 'function_call' && row.approval_status === 'pending')
@@ -412,5 +412,100 @@ describe('s8 (sqlite): the expiry sweeper does not re-settle superseded calls', 
     expect((outputs[0]?.payload as { output: string }).output).not.toBe(EXPIRED_APPROVAL_OUTPUT)
     expect(rows.find((row) => row.id === old.id)?.approval_status).toBe('expired')
     expect(rows.find((row) => row.id === accepted.body.itemId)?.approval_status).toBe('pending')
+  })
+})
+
+/**
+ * s9a：被取代 / 到期的 `function_call_output` 要在 **payload 顶层** 带 `code`，面板 `projectItems` 才投影得出来
+ * （它只认顶层 `code`；`output` JSON 字符串里那份是给模型看的，逐字节不动）。
+ */
+describe.each(['sqlite', 'memory'] as const)('s9a (%s): automatic outputs carry a top-level code, the output string is untouched', (kind) => {
+  it("E1: a superseded call's output has top-level code CONFIRMATION_SUPERSEDED + is_error true + byte-identical output; the new pending is untouched", async () => {
+    const loop = await createLoop(kind)
+    // 同会话两次 POST /forms（幂等键不同 → 第二次是新提交，作废第一次留下的 pending）。
+    const first = await loop.submit({ tool: 'device.add', values: NEW_VALUES }, 'key-e1-a')
+    expect(first.statusCode).toBe(201)
+    const firstPendingId = first.body.itemId as string
+    const second = await loop.submit({ tool: 'device.add', values: { deviceId: 'NEW-2' } }, 'key-e1-b')
+    expect(second.statusCode).toBe(201)
+
+    const rows = await rowsAsync(loop, kind)
+    const oldCall = rows.find((row) => row.id === firstPendingId)
+    expect(oldCall?.approval_status).toBe('expired')
+    const outputs = rows.filter((row) => row.type === 'function_call_output' && row.call_id === oldCall?.call_id)
+    expect(outputs).toHaveLength(1)
+    const payload = outputs[0]?.payload as { output?: unknown; is_error?: unknown; code?: unknown }
+    expect(payload.code).toBe('CONFIRMATION_SUPERSEDED')
+    expect(payload.is_error).toBe(true)
+    expect(payload.output).toBe(SUPERSEDED_APPROVAL_OUTPUT)
+    expect(Object.keys(payload).sort()).toEqual(['code', 'is_error', 'output'])
+
+    // 新 pending 不受影响：仍 pending、无 output；会话 pending 恰 1 条。
+    const newPending = rows.find((row) => row.id === second.body.itemId)
+    expect(newPending?.approval_status).toBe('pending')
+    expect(rows.some((row) => row.type === 'function_call_output' && row.call_id === newPending?.call_id)).toBe(false)
+    expect(await loop.store.pendingApprovalCount(CONVERSATION_ID)).toBe(1)
+  })
+
+  it("E2: an expired call's output has top-level code CONFIRMATION_EXPIRED and the byte-identical output string", async () => {
+    const loop = await createLoop(kind)
+    const expiring = await loop.store.requestApproval({
+      conversationId: CONVERSATION_ID,
+      runId: 'run-model',
+      callId: 'call-expiring',
+      payload: { name: 'device.add', arguments: JSON.stringify({ deviceId: 'OLD-1' }) },
+      expiresAt: Date.now() + 5,
+    })
+    const expiredCount = await loop.store.expireDueApprovals(Date.now() + 60_000)
+    expect(expiredCount).toBe(1)
+
+    const rows = await rowsAsync(loop, kind)
+    expect(rows.find((row) => row.id === expiring.id)?.approval_status).toBe('expired')
+    const outputs = rows.filter((row) => row.type === 'function_call_output' && row.call_id === 'call-expiring')
+    expect(outputs).toHaveLength(1)
+    const payload = outputs[0]?.payload as { output?: unknown; is_error?: unknown; code?: unknown }
+    expect(payload.code).toBe('CONFIRMATION_EXPIRED')
+    expect(payload.is_error).toBe(true)
+    expect(payload.output).toBe(EXPIRED_APPROVAL_OUTPUT)
+    expect(Object.keys(payload).sort()).toEqual(['code', 'is_error', 'output'])
+  })
+
+  it('E4: a good output still carries no top-level code key, and the USER_REJECTED path is unchanged', async () => {
+    const loop = await createLoop(kind)
+    const okCall = await seedOldPending(loop, 'call-ok')
+    const wroteOk = await loop.store.recordApprovalOutput({
+      conversationId: CONVERSATION_ID,
+      runId: 'run-model',
+      itemId: okCall.id,
+      callId: 'call-ok',
+      output: '{"ok":true,"data":{"id":"a-1"}}',
+      isError: false,
+      completedAt: new Date().toISOString(),
+    })
+    expect(wroteOk).toBe(true)
+
+    const rejectedCall = await seedOldPending(loop, 'call-rejected')
+    const wroteRejected = await loop.store.recordApprovalOutput({
+      conversationId: CONVERSATION_ID,
+      runId: 'run-model',
+      itemId: rejectedCall.id,
+      callId: 'call-rejected',
+      output: '{"ok":false,"code":"USER_REJECTED"}',
+      isError: true,
+      code: 'USER_REJECTED',
+      completedAt: new Date().toISOString(),
+    })
+    expect(wroteRejected).toBe(true)
+
+    const rows = await rowsAsync(loop, kind)
+    const okPayload = rows.find((row) => row.type === 'function_call_output' && row.call_id === 'call-ok')?.payload as Record<string, unknown>
+    expect(Object.hasOwn(okPayload, 'code')).toBe(false)
+    expect(okPayload).toEqual({ output: '{"ok":true,"data":{"id":"a-1"}}', is_error: false })
+
+    const rejectedPayload = rows.find((row) => row.type === 'function_call_output' && row.call_id === 'call-rejected')?.payload as Record<string, unknown>
+    expect(Object.hasOwn(rejectedPayload, 'code')).toBe(true)
+    expect(rejectedPayload.code).toBe('USER_REJECTED')
+    expect(rejectedPayload.is_error).toBe(true)
+    expect(rejectedPayload.output).toBe('{"ok":false,"code":"USER_REJECTED"}')
   })
 })

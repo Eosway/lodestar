@@ -386,7 +386,7 @@ describe.each([
 
     const outputs = (await store.items(CONVERSATION_ID)).filter((item) => item.type === 'function_call_output')
     expect(outputs).toHaveLength(1)
-    expect(outputs[0].payload).toEqual({ output: EXPIRED_APPROVAL_OUTPUT, is_error: true })
+    expect(outputs[0].payload).toEqual({ output: EXPIRED_APPROVAL_OUTPUT, is_error: true, code: 'CONFIRMATION_EXPIRED' })
     expect(outputs[0].call_id).toBe('call-1')
 
     // 再扫一轮：状态已经是 expired，不再写第二条 output（幂等）。
