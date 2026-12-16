@@ -220,3 +220,67 @@ describe('the schema handed to pi', () => {
     expect(Object.hasOwn(check as object, 'missing')).toBe(false)
   })
 })
+
+/**
+ * `details.missing` 撞名（0.3.7 线上事故）。
+ *
+ * 权限拒绝往 `details.missing` 里放的是**缺的权限名**（`packages/lodestar-core/src/authorize.ts:35`），
+ * 入参校验往同一个键里放的是**缺的字段名**。翻译层过去只认键名不认出处，于是权限被拒被报成
+ * 「等你填字段」（`run.end.needsInput: true`）。
+ *
+ * 修法：内核 details 里「缺的入参」改名 `missingArgs`；翻译层只读 `details.missingArgs`，并且只在
+ * 原因是 `INPUT_SCHEMA_VIOLATION` 时才认。公开事件字段 `tool.end.missing` 的名字与语义都不变。
+ */
+describe('a permission denial is not missing arguments', () => {
+  const translator = () => new EventTranslator({ runId: 'run-col', registry: capset.registry, now: () => new Date('2026-12-16T10:00:00+08:00') })
+
+  const toolEndFrom = (result: unknown): Record<string, unknown> => {
+    const [event] = translator().translate(
+      asEvent({ type: 'tool_execution_end', toolCallId: 'call-9', toolName: 'device.get', isError: true, result, durationMs: 3 })
+    )
+    return event?.payload as Record<string, unknown>
+  }
+
+  it('N1: a permission denial keeps the permission name in details, and tool.end carries no missing key', async () => {
+    const tool = capset.registry.get('device.get')
+    if (tool === undefined) throw new Error('device.get 没被装进来')
+    // 调用者缺 `device:read`。
+    const denied: RuntimeContext = {
+      ...context(),
+      actor: { id: 'u1', name: '张三', permissions: ['device:write'] },
+    }
+
+    const result = await toAgentTool(tool, denied).execute('call-9', {})
+    // 适配器不再把授权层的 `details.missing`（缺的权限名）搬进 pi 结果的 details。
+    expect(JSON.stringify(result.details)).not.toContain('device:read')
+
+    const payload = toolEndFrom(result)
+    expect(payload.code).toBe('PERMISSION_DENIED')
+    expect(payload.reason).toBe('MISSING_PERMISSION')
+    // 修前这里会是 ['device:read']——权限名被当成了缺的入参。
+    expect(Object.hasOwn(payload, 'missing')).toBe(false)
+  })
+
+  it('N2: a real schema violation still reports the missing fields on tool.end.missing', async () => {
+    const payload = await toolEndOf('device.add', {})
+
+    expect(payload.code).toBe('INVALID_ARGUMENT')
+    expect(payload.reason).toBe('INPUT_SCHEMA_VIOLATION')
+    expect([...(payload.missing as readonly string[])].sort()).toStrictEqual(['description', 'sn', 'type'])
+  })
+
+  it('N3: only INPUT_SCHEMA_VIOLATION is trusted, even when details.missingArgs holds an array', () => {
+    const details = { elapsedMs: 0, waitMs: 0, missingArgs: ['sn'] }
+    const raw = (text: string): unknown => ({ content: [{ type: 'text', text }], details, isError: true })
+
+    // 同一份 details：原因对得上才认。
+    const schemaViolation = toolEndFrom(raw('INVALID_ARGUMENT: INPUT_SCHEMA_VIOLATION — errors'))
+    expect(schemaViolation.missing).toStrictEqual(['sn'])
+
+    // 原因不是入参校验失败：哪怕 details.missingArgs 里恰好有数组，也不带 missing。
+    const pathParam = toolEndFrom(raw('INVALID_ARGUMENT: PATH_PARAM_MISSING — errors'))
+    expect(Object.hasOwn(pathParam, 'missing')).toBe(false)
+    const permission = toolEndFrom(raw('PERMISSION_DENIED: MISSING_PERMISSION'))
+    expect(Object.hasOwn(permission, 'missing')).toBe(false)
+  })
+})

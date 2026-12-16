@@ -41,8 +41,12 @@ export interface AgentToolFailureDetails {
    * 只在「这次失败就是缺参」时出现；类型错与其它失败都**没有这个键**——空数组会被读成
    * 「查过、没缺」，与「不是缺参」是两件事。它是面板出填表卡的唯一依据，
    * 所以值必须来自内核的 `InputCheck.missing`，不能从错误正文里抠。
+   *
+   * 键名是 `missingArgs`：`details.missing` 已经是授权层「缺的权限名」的口径
+   * （`packages/lodestar-core/src/authorize.ts:35`），同名会让读方把权限名当成缺的入参
+   * （0.3.7 线上事故）。公开事件字段 `tool.end.missing` 的名字与语义不受影响。
    */
-  readonly missing?: readonly string[]
+  readonly missingArgs?: readonly string[]
 }
 
 export type AgentToolResultDetails = AgentToolDetails | AgentToolFailureDetails

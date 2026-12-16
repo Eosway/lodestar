@@ -142,11 +142,14 @@ export async function runTool(ctx: RuntimeContext, call: ToolCall): Promise<Tool
   const inputCheck = tool.validateInput?.(call.args)
   if (inputCheck !== undefined && !inputCheck.ok) {
     // 缺参清单单独透传：面板要按它出填表卡，模型要按它补参。没有缺参时连键都不给
-    // ——`missing: []` 会被读成「查过了，没缺」，与「这次失败不是缺参」是两件事。
-    const missing = inputCheck.missing
+    // ——`missingArgs: []` 会被读成「查过了，没缺」，与「这次失败不是缺参」是两件事。
+    // 键名是 `missingArgs` 而不是 `missing`：`details.missing` 已经是授权层「缺的权限名」的口径
+    // （`packages/lodestar-core/src/authorize.ts:35`），同名会让翻译层把权限名当成缺的入参
+    // （0.3.7 线上事故：权限被拒被报成缺参，`run.end.needsInput: true`）。
+    const missingArgs = inputCheck.missing
     return fail(tool, 'INVALID_ARGUMENT', 'INPUT_SCHEMA_VIOLATION', {
       errors: inputCheck.errors,
-      ...(missing === undefined ? {} : { missing }),
+      ...(missingArgs === undefined ? {} : { missingArgs }),
     })
   }
 

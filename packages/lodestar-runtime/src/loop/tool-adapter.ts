@@ -29,12 +29,14 @@ function describeFailure(code: string, reason: string, details?: Record<string, 
 /**
  * 从 `runTool` 的失败 details 里取缺参清单。
  *
- * 只认 `details.missing` 这一个键，且只做形状过滤：非数组、空数组、非字符串项一律当「没有」。
+ * 只认 `details.missingArgs` 这一个键，且只做形状过滤：非数组、空数组、非字符串项一律当「没有」。
+ * 不读 `details.missing`——那是授权层「缺的权限名」的键（`packages/lodestar-core/src/authorize.ts:35`），
+ * 同名读过一次就出过 0.3.7 线上事故：权限被拒被当成缺参，`run.end.needsInput: true`。
  * 刻意**不**做成「从任意 details 提任意字段」的通用工具——通用化之后，读方就会开始按
  * 字段名字符串去 `details` 里摸东西，那正是本仓已经踩过的坑（改名后静默退回旧口径）。
  */
 function missingOf(details: Record<string, unknown> | undefined): readonly string[] | undefined {
-  const missing = details?.missing
+  const missing = details?.missingArgs
   if (!Array.isArray(missing) || missing.length === 0) return undefined
 
   const names = missing.filter((item): item is string => typeof item === 'string' && item.length > 0)
@@ -138,8 +140,9 @@ export function toAgentTool(tool: RegisteredTool, ctx: RuntimeContext): AgentToo
         const failureDetails: AgentToolFailureDetails = {
           elapsedMs: result.elapsedMs,
           waitMs: result.waitMs,
-          // 缺参清单原样透传（不做文本推导）：翻译层与面板都只认这个键，键缺失即「不是缺参」。
-          ...(missing === undefined ? {} : { missing }),
+          // 缺参清单原样透传（不做文本推导）：只认内核 details 的 `missingArgs`（入参校验失败独有），
+          // 写进 pi 结果的 `details.missingArgs`，由翻译层再映射成 `tool.end.missing`。
+          ...(missing === undefined ? {} : { missingArgs: missing }),
         }
         // 模型看到的正文只算一次：落库与返回值共用同一个字符串，才谈得上「同源」。
         // 失败结果没走 clamp，截断标记恒为 false；投影只有 action（没有结果可抽实体）。
