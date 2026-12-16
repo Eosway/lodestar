@@ -227,8 +227,10 @@ export function registerConversationRoutes(app: FastifyInstance, options: HttpOp
    * 回的是两条条目的 id 与 `seq`，没有 runId——有 runId 反而是假的（那一轮还不存在）。
    *
    * 三处守卫的顺序是按「用户最先要知道什么」排的：会话不是你的（404）、body 形状不对
-   * （400）、没有这个工具（404）、入参不合资产（400）、两条写不进去（500）。参数值一律
-   * 不回显、不写日志——里面有敏感字段，回显等于把它复制到日志与抓包里（I3）。
+   * （400）、没有这个工具（404）、**缺工具声明的权限（403）**、入参不合资产（400）、两条写不进去（500）。
+   * 授权预检必须排在入参校验之前，且 403 分支一条都不写（连 `form_submission` 也不写）——
+   * 确认卡只为此刻可通过的调用产生，无权限的人也不该从 400 的差异里探到 schema。
+   * 参数值一律不回显、不写日志——里面有敏感字段，回显等于把它复制到日志与抓包里（I3）。
    */
   app.post('/conversations/:conversationId/forms', async (request, reply) => {
     const identity = requireIdentity(options.identity, request.raw, reply)
@@ -249,6 +251,18 @@ export function registerConversationRoutes(app: FastifyInstance, options: HttpOp
 
     const tool = options.tools?.get(parsed.tool)
     if (tool === undefined) return reply.code(404).send({ error: 'tool_not_found' })
+
+    // 授权预检：排在入参校验之前（无权限的人不该从「入参合不合法」的差异里探到 schema），
+    // 且在这里直接返回——不调 `createFormCall`、不写日志、不回显 values。
+    // 403 的 `error` 用 spec `ERROR_CODES` 里已有的领域码 `PERMISSION_DENIED`（**不新增 wire 码**：
+    // 小写 snake 字面量会被 `scripts/check-wire-codes.mjs` 当成新 wire 码计数，大写领域码不会；
+    // 且 client 的 `bodyCode` 本来就认 `ERROR_CODES`，`errorForStatus(403, …)` 返回 `PERMISSION_DENIED`，
+    // `details`（整个 body）原样保留，`missing` 仍读得到）。
+    const missingPermissions = tool.permissions.filter((permission) => !identity.actor.permissions.includes(permission))
+    if (missingPermissions.length > 0) {
+      // `missing` 按工具声明的权限顺序（filter 保序），不排序：资产怎么写的就怎么回。
+      return reply.code(403).send({ error: 'PERMISSION_DENIED', missing: missingPermissions })
+    }
 
     const checked = tool.validateInput?.(parsed.values)
     if (checked !== undefined && !checked.ok) {

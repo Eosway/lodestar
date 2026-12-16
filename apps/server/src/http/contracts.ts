@@ -24,11 +24,16 @@ export interface CreateTaskOptions {
 export type FormArgumentCheck = { readonly ok: true } | { readonly ok: false; readonly errors: readonly string[]; readonly missing?: readonly string[] }
 
 /**
- * 路由要问注册表的全部事情：这个工具在不在、它的入参怎么校验、审批卡长什么样。
+ * 路由要问注册表的全部事情：这个工具在不在、它要什么权限、它的入参怎么校验、审批卡长什么样。
  *
  * 只读视图，`compose.ts` 用 `ToolRegistry` 接上；路由因此不需要认识 `RuntimeContext`。
  */
 export interface FormToolView {
+  /**
+   * 工具声明的权限（`manifest.permissions` 原样）。表单端点在入参校验之前用它做授权预检：
+   * 缺权限的人不该靠「入参合不合法」的 400 差异探到 schema，也不该写出一张待批调用。
+   */
+  readonly permissions: readonly string[]
   readonly validateInput?: (value: unknown) => FormArgumentCheck
   readonly confirmation?: {
     readonly required?: boolean

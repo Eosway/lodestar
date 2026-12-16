@@ -147,7 +147,7 @@ async function createLoop(target: RunStore = new MemoryRunStore(), seed = true, 
       get: (name: string) => {
         const tool = registry.get(name)
         if (tool === undefined) return undefined
-        return { validateInput: tool.validateInput, confirmation: tool.manifest.confirmation }
+        return { permissions: tool.manifest.permissions, validateInput: tool.validateInput, confirmation: tool.manifest.confirmation }
       },
     },
     approvalTtlMs: 600_000,
@@ -538,7 +538,7 @@ async function createRealLoop(): Promise<
       get: (name: string) => {
         const tool = registry.get(name)
         if (tool === undefined) return undefined
-        return { validateInput: tool.validateInput, confirmation: tool.manifest.confirmation }
+        return { permissions: tool.manifest.permissions, validateInput: tool.validateInput, confirmation: tool.manifest.confirmation }
       },
     },
     approvalTtlMs: 600_000,
