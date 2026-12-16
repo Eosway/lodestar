@@ -47,7 +47,13 @@ export interface ToolResultRecorder {
      * 给界面画的投影，与 `tool.end.chart` 同源。条目是历史重建的唯一来源：
      * 它不在这里交出去，重放就永远画不出这张图。失败臂没有它。
      */
-    chart?: ToolChartPayload
+    chart?: ToolChartPayload,
+    /**
+     * 这次调用缺了哪些必填参数（`tool.end.missing` 的落库副本）。只在入参校验失败
+     * （`INPUT_SCHEMA_VIOLATION`）且有 `required` 缺项时传：成功臂、类型错、权限拒、其它失败臂
+     * **一律不传**（不是 `[]`：空数组会被读成「查过了，没缺」）。刷新后缺参表单靠它重建。
+     */
+    missing?: readonly string[]
   ): void
 }
 

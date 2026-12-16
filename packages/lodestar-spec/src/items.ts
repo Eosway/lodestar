@@ -117,6 +117,11 @@ export type ItemPayload =
        * 模型侧不读它——组装只取 `output` 与 `is_error`。
        */
       chart?: ToolChartPayload
+      /**
+       * 这次调用缺了哪些必填参数（`tool.end.missing` 的落库副本）。只有入参校验收到了 `required` 缺项时才有：
+       * 类型错、权限拒、其它失败都**不得**出现这个键；空数组等同于没有。刷新后缺参表单靠它重建。
+       */
+      readonly missing?: readonly string[]
     }
   /** reasoning：照 OpenAI 的 reasoning item；默认不注入上下文（`06` §2.2）。 */
   | { summary?: string; encrypted_content?: string }
@@ -193,7 +198,7 @@ const PAYLOAD_FIELDS: Record<ItemType, readonly string[]> = {
    * 它们随条目落库，是为了回放时能重建同一张卡，而不是为了喂回模型。
    */
   function_call: ['name', 'arguments', 'summary', 'card'],
-  function_call_output: ['output', 'is_error', 'truncated', 'elapsedMs', 'waitMs', 'code', 'chart'],
+  function_call_output: ['output', 'is_error', 'truncated', 'elapsedMs', 'waitMs', 'code', 'chart', 'missing'],
   system: ['content', 'sections', 'toolsAdded', 'toolsRemoved'],
   summary: ['content', 'uptoSeq', 'model'],
   reasoning: ['summary', 'encrypted_content'],
@@ -424,6 +429,8 @@ function parsePayload(type: ItemType, value: unknown): ItemPayload {
         fail(at(path, 'code'), 'one of ERROR_CODES (an unknown code is OUTPUT_INVALID)', code)
       }
       parseChart(payload, path)
+      // 缺参清单：字符串数组。空数组等同于没有（读端按「非空才算缺参」判），但写端不该把 `[]` 当哨兵。
+      parseStringArray(payload, 'missing', path)
       return payload as ItemPayload
     }
     case 'system': {

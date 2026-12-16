@@ -160,7 +160,12 @@ export function toAgentTool(tool: RegisteredTool, ctx: RuntimeContext): AgentToo
           false,
           projectToolResult(undefined, tool.manifest.kind),
           // 计时与 `tool.end` 读的是同一个对象：落库的耗时和事件里的耗时不会各算一份。
-          failureDetails
+          failureDetails,
+          // 失败臂没有图表投影（成功臂才带 `chart`），第 7 参显式留空，第 8 参才是缺参清单。
+          undefined,
+          // 第 8 参：缺参清单（与 `tool.end.missing` 同源，同一个 `missing` 对象）。
+          // 不是缺参的失败这里是 `undefined`——不是 `[]`：空数组会被读成「查过了，没缺」。
+          missing
         )
         return {
           content: [{ type: 'text' as const, text }],

@@ -399,6 +399,32 @@ describe('function_call_output timing and abort code', () => {
   })
 })
 
+describe('function_call_output missing arguments', () => {
+  const outputOf = (payload: unknown) => itemOf('function_call_output', payload as spec.ItemPayload, { call_id: 'call-1' })
+
+  it('accepts the missing list and reads it back unchanged', () => {
+    const payload = { output: 'missing required arguments', is_error: true, missing: ['type', 'state'] }
+    const parsed = spec.parseItem(outputOf(payload))
+
+    expect(parsed.payload).toStrictEqual(payload)
+    expect(Object.keys(parsed.payload as object).sort()).toStrictEqual(['is_error', 'missing', 'output'])
+  })
+
+  it('accepts a one-element list and a payload without the key', () => {
+    expect(() => spec.parseItem(outputOf({ output: 'x', is_error: true, missing: ['type'] }))).not.toThrow()
+
+    const parsed = spec.parseItem(outputOf({ output: 'x', is_error: false }))
+    expect(Object.hasOwn(parsed.payload as object, 'missing')).toBe(false)
+  })
+
+  it('rejects a non-array missing and non-string elements', () => {
+    expect(() => spec.parseItem(outputOf({ output: 'x', is_error: true, missing: 'type' }))).toThrow(
+      /^payload\.missing: expected array of string, got string "type"$/
+    )
+    expect(() => spec.parseItem(outputOf({ output: 'x', is_error: true, missing: [1] }))).toThrow(/^payload\.missing\[0\]: expected string, got number 1$/)
+  })
+})
+
 describe('vocabularies', () => {
   it('item types are the seven of the design, in order', () => {
     // 顺序也是契约的一部分：`06` §2.1 用这个顺序列 type，错误消息与文档都照它排。
