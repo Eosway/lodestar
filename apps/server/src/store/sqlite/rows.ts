@@ -16,6 +16,7 @@ export interface RunRow {
   readonly started_at: string | null
   readonly ended_at: string | null
   readonly archived_at: string | null
+  readonly needs_input?: number | null
 }
 
 export interface EventRow {
@@ -123,6 +124,8 @@ export function mapRun(row: RunRow): RunRecord {
     idempotencyKey: row.idempotency_key ?? undefined,
     conversationId: row.conversation_id ?? undefined,
     archivedAt: row.archived_at ?? undefined,
+    // 只有 1 才是「等用户补字段」；NULL / 0 一律不设键（与 errorCode 同一风格：不拿假值冒充事实）。
+    ...(row.needs_input === 1 ? { needsInput: true } : {}),
   }
 }
 

@@ -42,7 +42,9 @@ export function initSchema(db: DatabaseSync, busyTimeoutMs: number, onDestructiv
         usage_output INTEGER,
         usage_cache_read INTEGER,
         usage_cache_write INTEGER,
-        model_calls INTEGER
+        model_calls INTEGER,
+        -- 「缺必填参数、等用户补字段」收的口：1 才表示等用户补字段，NULL 即不是。
+        needs_input INTEGER
       );
 
       CREATE INDEX IF NOT EXISTS idx_runs_actor_created ON runs(actor_id, created_at DESC);
@@ -172,6 +174,8 @@ export function ensureRunColumns(db: DatabaseSync): void {
   if (!columns.has('usage_cache_read')) db.exec('ALTER TABLE runs ADD COLUMN usage_cache_read INTEGER')
   if (!columns.has('usage_cache_write')) db.exec('ALTER TABLE runs ADD COLUMN usage_cache_write INTEGER')
   if (!columns.has('model_calls')) db.exec('ALTER TABLE runs ADD COLUMN model_calls INTEGER')
+  // 老库补列、不回填：老行没有这个事实，NULL 即「不是缺参收口」（与 error_code 同一约定）。
+  if (!columns.has('needs_input')) db.exec('ALTER TABLE runs ADD COLUMN needs_input INTEGER')
   db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_runs_conversation_active ON runs(conversation_id)
       WHERE conversation_id IS NOT NULL AND status NOT IN (${TERMINAL_LITERALS})`)
 }

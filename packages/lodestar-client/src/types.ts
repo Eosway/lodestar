@@ -60,6 +60,12 @@ export interface RunSummary {
    * 判归档请写 `archivedAt !== undefined`，不要写 `=== null`。
    */
   readonly archivedAt?: string
+  /**
+   * 这一轮是「缺必填参数、等用户补字段」收的口时才是 `true`；其余情况服务端**省略该键**。
+   *
+   * 只在「这一轮唯一失败是缺必填字段」时为 `true`（终态仍是 `completed`）；成功、取消、真失败都不带。
+   */
+  readonly needsInput?: boolean
 }
 
 export interface ToolInvocationSummary {

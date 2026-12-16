@@ -515,7 +515,9 @@ export class RunHub {
     // 悬空调用的收口必须排在终态**之前**：终态一落库，面板就可能立刻读 items，
     // 那一刻还没补上 output 的调用会显示成「正在执行」。
     await this.#closeOutDanglingCalls(state, status)
-    if (await this.#store.finalize(state.id, status, patch)) state.status = status
+    // 只有「缺参收口」这一支把 `needsInput: true` 交给存储：成功/失败/取消一律不带这个键。
+    const finalPatch = state.needsInput === true && status === 'Completed' ? { ...patch, needsInput: true } : patch
+    if (await this.#store.finalize(state.id, status, finalPatch)) state.status = status
     // `run.end` 到这里才出门：看到它的订阅者立刻读条目，读到的必须已经是这一轮的答复。
     // 无论上面写没写成功都放行——事件流不能因为库那边失败而永远收不了尾。
     releaseTerminalEvent(state)

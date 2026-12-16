@@ -306,17 +306,29 @@ export class SqliteRunStore implements RunStore {
    * 判定与写入是同一条 UPDATE：`NOT IN (终态)` 命中 0 行即已写过终态。
    * 未传的 patch 字段保持原值（与内存实现一致）；run 不存在时抛错。
    */
-  async finalize(runId: string, status: TaskStatus, patch: Partial<Pick<RunRecord, 'startedAt' | 'endedAt' | 'errorCode'>> = {}): Promise<boolean> {
+  async finalize(
+    runId: string,
+    status: TaskStatus,
+    patch: Partial<Pick<RunRecord, 'startedAt' | 'endedAt' | 'errorCode' | 'needsInput'>> = {}
+  ): Promise<boolean> {
     const terminalSlots = TERMINAL_STATUSES.map(() => '?').join(', ')
     let changes = 0
     this.#write('finalize', () => {
       changes = Number(
         this.#db
           .prepare(
-            `UPDATE runs SET status = ?, started_at = COALESCE(?, started_at), ended_at = COALESCE(?, ended_at), error_code = COALESCE(?, error_code)
+            `UPDATE runs SET status = ?, started_at = COALESCE(?, started_at), ended_at = COALESCE(?, ended_at), error_code = COALESCE(?, error_code), needs_input = ?
            WHERE id = ? AND status NOT IN (${terminalSlots})`
           )
-          .run(status, patch.startedAt ?? null, patch.endedAt ?? null, patch.errorCode ?? null, runId, ...TERMINAL_STATUSES).changes
+          .run(
+            status,
+            patch.startedAt ?? null,
+            patch.endedAt ?? null,
+            patch.errorCode ?? null,
+            patch.needsInput === true ? 1 : null,
+            runId,
+            ...TERMINAL_STATUSES
+          ).changes
       )
     })
 

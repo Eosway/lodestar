@@ -24,6 +24,11 @@ export interface RunRecord {
   /** 归档时间；有值即已逻辑删除。行仍在（详情与审计可读），但事件已清理、列表默认不展示。 */
   readonly archivedAt?: string
   /**
+   * 这一轮是「缺必填参数、等用户补字段」收的口：`true` 才落库（`needs_input = 1`），其余情况**不设键**。
+   * 终态仍是 `completed`——它是模型该向用户追问的信号，不是失败。
+   */
+  readonly needsInput?: boolean
+  /**
    * 这一轮是「人对某条待批调用做了裁决」触发的：指向那条 `function_call` 条目。
    *
    * 有它就意味着**本轮没有新的用户输入**（`input` 是空的）：模型接着上一轮被打断的那次
@@ -428,7 +433,7 @@ export interface RunStore {
    * 判定与写入在同一条语句（或同一段同步代码）内完成，保证终态只写一次。
    * patch 里未传的字段保持库里原值；run 不存在时抛错而不是静默返回 false。
    */
-  finalize(runId: string, status: TaskStatus, patch?: Partial<Pick<RunRecord, 'startedAt' | 'endedAt' | 'errorCode'>>): Promise<boolean>
+  finalize(runId: string, status: TaskStatus, patch?: Partial<Pick<RunRecord, 'startedAt' | 'endedAt' | 'errorCode' | 'needsInput'>>): Promise<boolean>
   /**
    * 写这一轮的用量（五列一起写）。
    *

@@ -130,6 +130,8 @@ describe('items 表的 DDL（06 §2.1）', () => {
         'usage_cache_read',
         'usage_cache_write',
         'model_calls',
+        // 缺参收口标记（s7）：同样追加在表尾，老库经 `ensureRunColumns` 补列后列序一致。
+        'needs_input',
       ])
     } finally {
       db.close()

@@ -69,6 +69,13 @@ export interface RunState {
   /** 已发出的 run.end 终态（即时视图）；取消不得改写它。 */
   runEndStatus?: RunEndStatus
   /**
+   * `run.end` 载荷里带 `needsInput: true`（这一轮是「缺必填参数、等用户补字段」收的口）。
+   *
+   * 只用来在 `#finish` 把它交给 `store.finalize` 落库：即时视图里的信号刷新一下就没了，
+   * 面板要靠 `GET /runs/:id` 的 `needsInput` 才能把这一轮说成「等你补字段」。
+   */
+  needsInput?: boolean
+  /**
    * 已生成但还没广播出去的 `run.end`。
    *
    * 订阅者看到 `run.end` 就会去读这一轮的历史，所以那一帧要压到终态与两条消息都写完之后

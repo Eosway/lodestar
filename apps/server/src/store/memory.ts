@@ -149,7 +149,11 @@ export class MemoryRunStore implements RunStore {
   }
 
   /** 判定与写入之间没有 await，内存实现里天然原子。 */
-  async finalize(runId: string, status: RunRecord['status'], patch: Partial<Pick<RunRecord, 'startedAt' | 'endedAt' | 'errorCode'>> = {}): Promise<boolean> {
+  async finalize(
+    runId: string,
+    status: RunRecord['status'],
+    patch: Partial<Pick<RunRecord, 'startedAt' | 'endedAt' | 'errorCode' | 'needsInput'>> = {}
+  ): Promise<boolean> {
     const current = this.#runs.get(runId)
     if (!current) throw new Error(`run 不存在：${runId}`)
     if (isTerminal(current.status)) return false

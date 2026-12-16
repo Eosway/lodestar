@@ -174,11 +174,14 @@ export function createEmit(deps: { store: RunStore; state: RunState; onFailed: (
     }
 
     if (envelope.type === 'run.end') {
-      const payload = envelope.payload as { status?: unknown } | undefined
+      const payload = envelope.payload as { status?: unknown; needsInput?: unknown } | undefined
       const status = payload?.status
       // 词表只有一个真相（spec 的 `RUN_END_STATUSES`）：手抄三值会让 `expired` 静默丢失，
       // 而这里丢掉的正是 `#finalizeRun` 判定终态的唯一依据。
       if (typeof status === 'string' && (RUN_END_STATUSES as readonly string[]).includes(status)) state.runEndStatus ??= status as RunEndStatus
+      // 即时视图里那一句「等你补字段」会随刷新消失，收口时写进 `runs.needs_input` 才留得住
+      // （只认显式 `true`：别的收口不带这个键，也不该被任何真值近似过来）。
+      if (payload?.needsInput === true) state.needsInput = true
       if (status === 'failed') onFailed()
       // `run.end` 是对外宣告「本轮结束」的那一帧，也是读者开始读这一轮历史的信号：先压住不广播，
       // 等 `#finish` 落完终态、写完这一轮的两条消息再放出去（`releaseTerminalEvent`）。
