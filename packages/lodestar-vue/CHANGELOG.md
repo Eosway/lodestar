@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.3.7](https://github.com/Eosway/lodestar/compare/lodestar-vue@0.3.6...lodestar-vue@0.3.7) (2026-12-16)
+
+_Partial release: only `@eosway/lodestar-client` and `@eosway/lodestar-vue` move to 0.3.7; spec, core, capset and runtime stay at 0.3.6._
+
+### Features
+
+- project `ApprovalView.summary` and `ApprovalView.card`, `LodestarToolState.missing`, and `needsInput` on both `LodestarTerminal` shapes ([2aee29e](https://github.com/Eosway/lodestar/commit/2aee29e27021b9eaaf931d11ece72fb4e2e797ad))
+
 ## [0.3.6](https://github.com/Eosway/lodestar/compare/lodestar-vue@0.3.5...lodestar-vue@0.3.6) (2026-12-16)
 
 _No public changes this cycle: the Vue layer (`packages/lodestar-vue/src/`) was not modified since 0.3.5, so it ships the same code as 0.3.5 to stay on the shared version line._

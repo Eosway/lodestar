@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.3.7](https://github.com/Eosway/lodestar/compare/lodestar-client@0.3.6...lodestar-client@0.3.7) (2026-12-16)
+
+_Partial release: only `@eosway/lodestar-client` and `@eosway/lodestar-vue` move to 0.3.7; spec, core, capset and runtime stay at 0.3.6._
+
+### Features
+
+- `RunSummary` gains optional `needsInput`, present only when the run ended waiting for missing arguments ([2b83049](https://github.com/Eosway/lodestar/commit/2b83049475fe0476f1be1b22d6a6fbdb102aa090))
+
 ## [0.3.6](https://github.com/Eosway/lodestar/compare/lodestar-client@0.3.5...lodestar-client@0.3.6) (2026-12-16)
 
 _`LodestarClient` gains `submitForm(conversationId, { tool, values, idempotencyKey? })`, posting to `/conversations/:id/forms` and returning `{ formItemId, itemId, seq }`; the new `tool_not_found` and `invalid_arguments` wire codes join the error vocabulary. Nothing else on the client surface changed._
