@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.3.8](https://github.com/Eosway/lodestar/compare/lodestar-spec@0.3.6...lodestar-spec@0.3.8) (2026-12-17)
+
+_`ERROR_CODES` grows by `CONFIRMATION_SUPERSEDED` (HTTP 409): the terminal outcome for a pending call replaced by a newer form submission. The `function_call_output` payload whitelist now accepts `missing` — the list of required arguments a schema violation left unfilled, so a refreshed conversation can rebuild the form._
+
+### Features
+
+- accept an optional `missing` list on the `function_call_output` payload ([ec440c6](https://github.com/Eosway/lodestar/commit/ec440c66f307ecfabd7d9f8dea34713c1de8c262))
+
+### Bug Fixes
+
+- add `CONFIRMATION_SUPERSEDED` to `ERROR_CODES` (HTTP 409) for a pending call replaced by a newer form submission ([48ff32b](https://github.com/Eosway/lodestar/commit/48ff32b7848c99ef6352a8a3a605048870ce91e1))
+
 ## [0.3.6](https://github.com/Eosway/lodestar/compare/lodestar-spec@0.3.5...lodestar-spec@0.3.6) (2026-12-16)
 
 _`ERROR_CODES` grows 24 → 26 with `TOOL_NOT_FOUND` (404) and `INVALID_ARGUMENTS` (400); `ITEM_TYPES` gains `form_submission` (prefix `form_`). Breaking: confirmation cards now carry a `kind` from the `CONFIRMATION_CARDS` word list, and `card: 'delete'` requires an irreversible tool in the schema. The capability view ships a trimmed `inputSchema` bounded at 6 KiB, `tool.end` may list every `missing` required argument, `run.end` may carry `needsInput`, and `retryableCodes` no longer accepts `TOOL_NOT_FOUND` or `INVALID_ARGUMENTS`._

@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.3.8](https://github.com/Eosway/lodestar/compare/lodestar-client@0.3.7...lodestar-client@0.3.8) (2026-12-17)
+
+_No public changes this cycle: client's source is identical to 0.3.7, and it is republished at 0.3.8 simply to keep all six packages on one version line._
+
 ## [0.3.7](https://github.com/Eosway/lodestar/compare/lodestar-client@0.3.6...lodestar-client@0.3.7) (2026-12-16)
 
 _Partial release: only `@eosway/lodestar-client` and `@eosway/lodestar-vue` move to 0.3.7; spec, core, capset and runtime stay at 0.3.6._

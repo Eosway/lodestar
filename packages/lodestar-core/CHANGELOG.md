@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.3.8](https://github.com/Eosway/lodestar/compare/lodestar-core@0.3.6...lodestar-core@0.3.8) (2026-12-17)
+
+_No public changes this cycle: nothing in core's `src/` changed since 0.3.6, so 0.3.8 is a lockstep republish of the same code._
+
 ## [0.3.6](https://github.com/Eosway/lodestar/compare/lodestar-core@0.3.5...lodestar-core@0.3.6) (2026-12-16)
 
 _No public changes this cycle: core's `src/` is untouched since 0.3.5, and it republishes at 0.3.6 only so the lockstep line keeps one version across the workspace._

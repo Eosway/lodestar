@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.3.8](https://github.com/Eosway/lodestar/compare/lodestar-capset@0.3.6...lodestar-capset@0.3.8) (2026-12-17)
+
+_No public changes this cycle: the capability assets and the tool declaration types in capset's `src/` are untouched since 0.3.6, and capset republishes at 0.3.8 only to keep the six-package line in lockstep._
+
 ## [0.3.6](https://github.com/Eosway/lodestar/compare/lodestar-capset@0.3.5...lodestar-capset@0.3.6) (2026-12-16)
 
 _`ConfirmationPolicy` gains an optional `card` kind, and `ConfirmationCard` is re-exported from spec as the single word list. Existing assets declare no card, so their loading result is unchanged; a card that reads as harmless (`create`/`update`/`other`) while the tool is `irreversible` is reported as a degraded diagnostic by the runtime when the capset is compiled._

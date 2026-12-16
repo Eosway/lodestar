@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.3.8](https://github.com/Eosway/lodestar/compare/lodestar-runtime@0.3.6...lodestar-runtime@0.3.8) (2026-12-17)
+
+_`precheckCall` now runs the deterministic authorization, state and argument checks before any confirmation card is requested, so a call bound to fail falls through to its normal failure path. Behaviour changes: a permission refusal no longer carries `tool.end.missing`, a call without permission no longer produces an approval card, and the schema-check detail key is renamed `details.missing` → `details.missingArgs` (the public `tool.end.missing` field is unchanged). The tool result recorder also accepts an optional eighth parameter carrying the missing argument list._
+
+### ⚠ BREAKING CHANGES
+
+- a write call that lacks permission no longer raises an approval card; it fails with `PERMISSION_DENIED` as before, and `tool.end` no longer carries `missing` for a permission failure
+- argument-missing details on the failure record are now `missingArgs`; the public event field `tool.end.missing` keeps its name and meaning
+
+### Features
+
+- hand the missing argument list to the tool result recorder ([ec440c6](https://github.com/Eosway/lodestar/commit/ec440c66f307ecfabd7d9f8dea34713c1de8c262))
+- check authorization, state and arguments before asking for approval ([e90a09a](https://github.com/Eosway/lodestar/commit/e90a09a11d0b6499aa5247a4da43f4347d685058))
+
+### Bug Fixes
+
+- stop reading missing permissions as missing arguments ([59c1f8c](https://github.com/Eosway/lodestar/commit/59c1f8ca553fc7e064a384fbabefbb5b7e1520b4))
+
 ## [0.3.6](https://github.com/Eosway/lodestar/compare/lodestar-runtime@0.3.5...lodestar-runtime@0.3.6) (2026-12-16)
 
 _`tool.end` now reports every missing required argument through `missing` (no key on a type error, never a wrong list), and a call with unfilled fields reaches the kernel validator because the model-facing schema drops only its top-level `required`. Breaking: compiled capsets accept the new `card` kind and emit a degraded diagnostic when a harmless card is paired with `irreversible`._

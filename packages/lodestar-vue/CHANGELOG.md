@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.3.8](https://github.com/Eosway/lodestar/compare/lodestar-vue@0.3.7...lodestar-vue@0.3.8) (2026-12-17)
+
+_The item projection now carries `LodestarToolState.arguments` from the `function_call` payload and `missing` from a `function_call_output` payload that holds a non-empty list of field names, so refreshing a conversation rebuilds the same missing-arguments form the live `tool.end` event produced._
+
+### Features
+
+- carry the raw call arguments in the item projection ([6188ca4](https://github.com/Eosway/lodestar/commit/6188ca4766376e16920ee525e2c8c03b1dae8684))
+- rebuild a missing-arguments form from the stored tool output ([442c2dc](https://github.com/Eosway/lodestar/commit/442c2dc283ac3080595a837c70088241afe625db))
+
 ## [0.3.7](https://github.com/Eosway/lodestar/compare/lodestar-vue@0.3.6...lodestar-vue@0.3.7) (2026-12-16)
 
 _Partial release: only `@eosway/lodestar-client` and `@eosway/lodestar-vue` move to 0.3.7; spec, core, capset and runtime stay at 0.3.6._
