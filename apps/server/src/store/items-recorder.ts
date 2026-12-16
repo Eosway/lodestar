@@ -160,7 +160,8 @@ export function createItemsRecorder(options: ItemsRecorderOptions): ItemsRecorde
           truncated: boolean,
           _projection?: unknown,
           timing?: { readonly elapsedMs: number; readonly waitMs: number },
-          chart?: ToolChartPayload
+          chart?: ToolChartPayload,
+          missing?: readonly string[]
         ): void {
           enqueue(runId, async () => {
             const conversationId = await conversationOf(runId)
@@ -195,6 +196,10 @@ export function createItemsRecorder(options: ItemsRecorderOptions): ItemsRecorde
                 // 顶层 `code`：成功调用**不得**出现这个键（连 `code: undefined` 都不行——
                 // 那会让 `Object.hasOwn` 为真，面板就会去读一个空值）。所以整条键靠展开加。
                 ...(outcome?.code === undefined ? {} : { code: outcome.code }),
+                // 缺参名单只跟真的缺了必填项的调用走：成功、类型错、权限拒、其它失败臂
+                // runtime 都不传（不是 `[]`），空数组与未传一样不设键——与 `code` 同一规矩。
+                // 原样搬，不改写、不排序：表单按 `tool.end.missing` 的同序核对。
+                ...(missing === undefined || missing.length === 0 ? {} : { missing }),
               },
             })
             options.onAppended?.(item)

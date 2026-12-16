@@ -186,13 +186,15 @@ export async function compose(input: ComposeInput): Promise<Composed> {
     const invocations = createToolResultRecorder(store, runId)
     const outputs = items.toolResult(runId)
     return {
-      // 七个形参一个都不能少：runtime 按 `ToolResultRecorder` 的完整形状调用
-      // （`tool-adapter.ts` 的成功臂传 `projection` / `timing` / `chart`），而 TS 允许实现方
-      // 少声明形参——少写一个不会编译报错，只会让那个实参在**这一层**静默消失。
-      // 这条线上丢过两个字段：`timing` 让工具耗时恒为 0，`chart` 让历史重放画不出图。
-      recordModelVisibleText(toolCallId, text, bytes, truncated, projection, timing, chart): void {
+      // 八个形参一个都不能少：runtime 按 `ToolResultRecorder` 的完整形状调用
+      // （`tool-adapter.ts` 的成功臂传 `projection` / `timing` / `chart`，缺参失败臂传 `missing`），
+      // 而 TS 允许实现方少声明形参——少写一个不会编译报错，只会让那个实参在**这一层**静默消失。
+      // 这条线上丢过两个字段：`timing` 让工具耗时恒为 0，`chart` 让历史重放画不出图；
+      // 第 8 个 `missing` 丢了，刷新后的缺参表单同样重建不出来。
+      // `invocations`（`tool_invocations`）没有这一列，只递 7 个；`outputs`（条目载荷）才落它。
+      recordModelVisibleText(toolCallId, text, bytes, truncated, projection, timing, chart, missing): void {
         invocations.recordModelVisibleText(toolCallId, text, bytes, truncated, projection, timing, chart)
-        outputs.recordModelVisibleText(toolCallId, text, bytes, truncated, projection, timing, chart)
+        outputs.recordModelVisibleText(toolCallId, text, bytes, truncated, projection, timing, chart, missing)
       },
     }
   }
