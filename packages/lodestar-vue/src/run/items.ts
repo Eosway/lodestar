@@ -36,6 +36,12 @@ function summaryOf(item: Item): string | undefined {
   return typeof value === 'string' && value.length > 0 ? value : undefined
 }
 
+/** `payload.arguments`：入参原文（JSON 字符串，不解析、不重排）；缺键、空串、非字符串都不设键。 */
+function argumentsOf(item: Item): string | undefined {
+  const value = payloadOf(item).arguments
+  return typeof value === 'string' && value.length > 0 ? value : undefined
+}
+
 export interface ItemsProjection {
   readonly messages: LodestarMessage[]
   readonly tools: LodestarToolState[]
@@ -112,6 +118,7 @@ export function projectItems(items: readonly Item[]): ItemsProjection {
     // 「还在等批准」= 没有结果，且审批列是 pending。有结果了就按 `is_error` 定成败，
     // 审批列此时是 approved / rejected / expired，与「卡还在不在」无关。
     const awaitingApproval = output === undefined && item.approval_status === 'pending'
+    const toolArguments = argumentsOf(item)
     tools.push({
       id: callId,
       // 审批端点锚定的是**条目** id（`POST /conversations/:cid/items/:itemId/approval`），
@@ -120,6 +127,8 @@ export function projectItems(items: readonly Item[]): ItemsProjection {
       toolCallId: item.call_id ?? undefined,
       name: stringField(item, 'name'),
       status,
+      // 入参原文只在条目里：缺参表单靠它预填已填过的字段。实时 `tool.start` 没有它，那边不伪造。
+      ...(toolArguments === undefined ? {} : { arguments: toolArguments }),
       ...(awaitingApproval ? { awaitingApproval: true } : {}),
       // 耗时随收口 output 落库；没有这个键的调用（还没收口）就不写，面板不拿 0 冒充。
       ...(result !== undefined && typeof result.elapsedMs === 'number' ? { elapsedMs: result.elapsedMs } : {}),

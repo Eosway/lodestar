@@ -3340,3 +3340,97 @@ describe('confirm-form projections: summary, card, missing and needsInput', () =
     expect(Object.hasOwn(notYet as object, 'needsInput')).toBe(false)
   })
 })
+
+describe('tool arguments: the raw JSON from a function_call item, never invented by the live stream', () => {
+  it('carries the function_call payload arguments verbatim onto the tool card', () => {
+    const raw = '{"sn":"X","description":"d"}'
+    const { tools } = projectItems([pendingCall({ payload: { name: 'device.add', arguments: raw } })])
+
+    // 原文照收：不解析成对象、不重排键、不美化空白——面板自己 JSON.parse 后拿去预填缺参表单。
+    expect(tools[0]?.arguments).toBe(raw)
+    expect(JSON.parse(tools[0]!.arguments!)).toEqual({ sn: 'X', description: 'd' })
+  })
+
+  it('leaves the arguments key off when the payload omits it, it is empty, or it is not a string', () => {
+    const omitted = projectItems([pendingCall({ payload: { name: 'device.add' } as never })]).tools[0]!
+    expect(Object.hasOwn(omitted, 'arguments')).toBe(false)
+
+    const empty = projectItems([pendingCall({ payload: { name: 'device.add', arguments: '' } })]).tools[0]!
+    // 空串不是入参：写 `''` 会让面板拿一个解析不了的原文去预填。
+    expect(Object.hasOwn(empty, 'arguments')).toBe(false)
+
+    const notAString = projectItems([pendingCall({ payload: { name: 'device.add', arguments: 42 as never } })]).tools[0]!
+    expect(Object.hasOwn(notAString, 'arguments')).toBe(false)
+  })
+
+  it('does not fabricate arguments from argsSummary on the live tool.start / tool.end path', async () => {
+    let onEvent: ((event: SseEnvelope) => void) | undefined
+    const client = {
+      createRun: vi.fn(async () => ({ runId: 'run-1' })),
+      getRun: vi.fn(async () => runDetail('Completed')),
+      subscribeEvents: vi.fn(async (_runId: string, options: { onEvent: (event: SseEnvelope) => void }) => {
+        onEvent = options.onEvent
+      }),
+    } as unknown as LodestarClient
+    const scope = effectScope()
+    const run = scope.run(() => useLodestarTaskRun(client))!
+    void run.start('加一台设备')
+    await flushPromises()
+
+    onEvent!(
+      envelope(1, 'tool.start', {
+        toolCallId: 'call-1',
+        toolName: 'device.add',
+        kind: 'business.write',
+        argsSummary: { hash: '7959cae6', keys: ['sn', 'description'] },
+      })
+    )
+    onEvent!(envelope(2, 'tool.end', { toolCallId: 'call-1', toolName: 'device.add', ok: false, elapsedMs: 3, missing: ['type', 'state'] }))
+    await flushPromises()
+
+    const tool = run.tools.value[0]!
+    // 指纹照旧在（形状没改），但不能拿它拼一个假的入参原文。
+    expect(tool.argsSummary).toEqual({ hash: '7959cae6', keys: ['sn', 'description'] })
+    expect(tool.missing).toEqual(['type', 'state'])
+    expect(Object.hasOwn(tool, 'arguments')).toBe(false)
+    scope.stop()
+  })
+
+  it('keeps the projected arguments when a replayed tool.start updates the card the items already built', async () => {
+    const raw = '{"sn":"LODESTAR-037-NEEDS","description":"缺参测试设备"}'
+    const client = {
+      createRun: vi.fn(async () => ({ runId: 'run-1' })),
+      getRun: vi.fn(async () => runDetail('Running', undefined, 'c1')),
+      listConversationItems: vi.fn(async () => ({
+        items: [pendingCall({ seq: 2, run_id: 'run-1', payload: { name: 'device.add', arguments: raw } })],
+        nextAfter: 2,
+      })),
+      getConversation: vi.fn(async (conversationId: string) => ({
+        conversation: {
+          id: conversationId,
+          title: '会话',
+          createdAt: '2026-12-09T00:00:00.000Z',
+          updatedAt: '2026-12-09T00:00:00.000Z',
+          pendingApprovalCount: 0,
+          activeRunId: 'run-1',
+        },
+      })),
+      subscribeEvents: vi.fn(async (_runId: string, options: { onEvent: (event: SseEnvelope) => void }) => {
+        // 刷新后 attach 从事件头回放：同一张卡先由条目画出，再被 tool.start 就地更新。
+        options.onEvent(
+          envelope(9, 'tool.start', { toolCallId: 'call-9', toolName: 'device.add', argsSummary: { hash: '7959cae6', keys: ['sn', 'description'] } })
+        )
+      }),
+    } as unknown as LodestarClient
+    const scope = effectScope()
+    const run = scope.run(() => useLodestarTaskRun(client))!
+
+    void run.restoreConversation('c1', { resume: true })
+    await flushPromises()
+
+    expect(run.tools.value).toHaveLength(1)
+    // tool.start 的就地更新是展开旧卡再覆盖事件字段：条目带来的入参原文必须原样留下。
+    expect(run.tools.value[0]?.arguments).toBe(raw)
+    scope.stop()
+  })
+})

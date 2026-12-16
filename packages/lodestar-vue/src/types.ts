@@ -126,6 +126,11 @@ export interface LodestarToolState {
   /** 落库时间（epoch 毫秒）；事件流实时建出的卡可能缺失，面板此时用本地时钟。 */
   readonly createdAtMs?: number
   readonly argsSummary?: Record<string, unknown>
+  /**
+   * `function_call` 条目的入参原文（JSON 字符串，与 `ApprovalView.arguments` 同源）；只有条目投影带，实时事件流没有它。
+   * 缺键、空串、非字符串都不设这个键（不是 `''`）：拿指纹 `argsSummary` 拼一个假的比缺席更糟。
+   */
+  readonly arguments?: string
   elapsedMs?: number
   /**
    * 失败码（`tool.end.code`），成功时不存在。
