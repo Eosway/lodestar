@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { effectScope, watch } from 'vue'
 
 import { createLodestarClient, formatIdentityHeader } from '@eosway/lodestar-vue'
-import { useLodestarTaskRun, type LodestarProvisionalTerminal } from '../src/index.js'
+import { useLodestarTaskRun, type LodestarProvisionalTerminal, type LodestarToolState } from '../src/index.js'
 import { projectItems } from '../src/run/index.js'
 
 function envelope(seq: number, type: SseEnvelope['type'], payload: unknown, runId = 'run-1'): SseEnvelope {
@@ -3431,6 +3431,95 @@ describe('tool arguments: the raw JSON from a function_call item, never invented
     expect(run.tools.value).toHaveLength(1)
     // tool.start 的就地更新是展开旧卡再覆盖事件字段：条目带来的入参原文必须原样留下。
     expect(run.tools.value[0]?.arguments).toBe(raw)
+    scope.stop()
+  })
+})
+
+describe('projected tool cards: missing fields rebuilt from the function_call_output item after a refresh', () => {
+  /** 一条与 `pendingCall()` 的 `call-9` 配对的收口 output；`missing` 故意走 unknown，条目类型由 s9b 另行加键。 */
+  function outputOf(payload: Record<string, unknown>, overrides: Partial<Item> = {}): Item {
+    return anItem({
+      id: 'fco-9',
+      seq: 3,
+      type: 'function_call_output',
+      role: null,
+      run_id: 'run-7',
+      call_id: 'call-9',
+      payload: payload as never,
+      ...overrides,
+    })
+  }
+
+  it('rebuilds the missing fields of a failed call from its function_call_output item', () => {
+    const call = pendingCall({ payload: { name: 'device.add', arguments: '{"sn":"X"}' } })
+    const output = outputOf({ output: 'INVALID_ARGUMENT', is_error: true, code: 'INVALID_ARGUMENT', missing: ['type', 'state', 'description'] })
+
+    const { tools, pending } = projectItems([call, output])
+
+    expect(tools).toHaveLength(1)
+    // 逐项等于落库的清单；status / code 仍走既有的 is_error / code 判定，没被 missing 改写。
+    expect(tools[0]?.missing).toEqual(['type', 'state', 'description'])
+    expect(tools[0]).toMatchObject({ status: 'error', code: 'INVALID_ARGUMENT', arguments: '{"sn":"X"}' })
+    // 有了收口 output 就不再是待审批：刷新后 rebuilding 靠的是这一对条目，不是审批入口。
+    expect(pending).toBeNull()
+  })
+
+  it('leaves the missing key off when the recorded list is empty, not an array, null, or holds a non-string entry', () => {
+    const call = pendingCall()
+    const cardWith = (payload: Record<string, unknown>): LodestarToolState => projectItems([call, outputOf(payload)]).tools[0]!
+
+    for (const dirty of [[], 'type', ['type', 42], null]) {
+      // 脏清单不能当「缺这些字段」画表单：要么不设键，要么面板会去要求一个不存在的字段。
+      expect(Object.hasOwn(cardWith({ output: 'x', is_error: true, code: 'INVALID_ARGUMENT', missing: dirty }), 'missing')).toBe(false)
+    }
+
+    // 载荷里根本没有 `missing` 这个键（0.3.7 之前落库的失败行就是这样）：同样不设键。
+    expect(Object.hasOwn(cardWith({ output: 'x', is_error: true, code: 'INVALID_ARGUMENT' }), 'missing')).toBe(false)
+  })
+
+  it('leaves missing off a successful output and keeps its status ok', () => {
+    const { tools } = projectItems([pendingCall(), outputOf({ output: '{"ok":true}', is_error: false })])
+
+    expect(tools[0]?.status).toBe('ok')
+    expect(Object.hasOwn(tools[0]!, 'missing')).toBe(false)
+    expect(Object.hasOwn(tools[0]!, 'code')).toBe(false)
+  })
+
+  it('leaves missing off a pending call that has no output yet', () => {
+    const { tools, pending } = projectItems([pendingCall({ payload: { name: 'device.add', arguments: '{"sn":"X"}' } })])
+
+    // 还在跑 / 等审批：没有收口 output，缺参清单无从谈起（不能拿 `[]` 或 `null` 顶）。
+    expect(tools[0]?.status).toBe('running')
+    expect(tools[0]?.awaitingApproval).toBe(true)
+    expect(Object.hasOwn(tools[0]!, 'missing')).toBe(false)
+    expect(pending).not.toBeNull()
+  })
+
+  it('restores the missing list onto the run state after a refresh', async () => {
+    const client = {
+      listConversationItems: vi.fn(async () => ({
+        items: [
+          pendingCall({ payload: { name: 'device.add', arguments: '{"sn":"X"}' } }),
+          outputOf({ output: 'x', is_error: true, code: 'INVALID_ARGUMENT', missing: ['type', 'state'] }),
+        ],
+        nextAfter: null,
+      })),
+    } as unknown as LodestarClient
+    const scope = effectScope()
+    const run = scope.run(() => useLodestarTaskRun(client))!
+
+    await run.restoreConversation('c1')
+    await flushPromises()
+
+    // 面板 buildTurns 读的就是 `run.tools.value`：刷新后表单能重建，靠的是这张卡上有非空 missing。
+    expect(run.tools.value).toHaveLength(1)
+    expect(run.tools.value[0]).toMatchObject({
+      name: 'device.add',
+      status: 'error',
+      code: 'INVALID_ARGUMENT',
+      missing: ['type', 'state'],
+      arguments: '{"sn":"X"}',
+    })
     scope.stop()
   })
 })

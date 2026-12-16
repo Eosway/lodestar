@@ -42,6 +42,12 @@ function argumentsOf(item: Item): string | undefined {
   return typeof value === 'string' && value.length > 0 ? value : undefined
 }
 
+/** `payload.missing`：只认非空、逐项为字符串的数组；缺键、空数组、脏值都不设键（与实时 `tool.end` 投影同一口径）。 */
+function missingOf(result: Record<string, unknown> | undefined): readonly string[] | undefined {
+  const value = result?.missing
+  return Array.isArray(value) && value.length > 0 && value.every((entry) => typeof entry === 'string') ? (value as readonly string[]) : undefined
+}
+
 export interface ItemsProjection {
   readonly messages: LodestarMessage[]
   readonly tools: LodestarToolState[]
@@ -119,6 +125,8 @@ export function projectItems(items: readonly Item[]): ItemsProjection {
     // 审批列此时是 approved / rejected / expired，与「卡还在不在」无关。
     const awaitingApproval = output === undefined && item.approval_status === 'pending'
     const toolArguments = argumentsOf(item)
+    // 缺参清单只随收口 output 落库：没有 output（在跑 / 待批）就无从谈起，不设键。
+    const missing = missingOf(result)
     tools.push({
       id: callId,
       // 审批端点锚定的是**条目** id（`POST /conversations/:cid/items/:itemId/approval`），
@@ -136,6 +144,8 @@ export function projectItems(items: readonly Item[]): ItemsProjection {
       ...(result !== undefined && typeof result.waitMs === 'number' && result.waitMs > 0 ? { waitMs: result.waitMs } : {}),
       // 图表与耗时同源（都在收口 output 的载荷里）。条目是重放唯一来源：这里不挂，历史会话就画不出图。
       ...(result?.chart === undefined ? {} : { chart: result.chart as ToolChartPayload }),
+      // 缺参清单与实时 `tool.end` 同一语义：只在非空数组时出现，成功或没有这个键就不写（不是 `[]`）。
+      ...(missing === undefined ? {} : { missing }),
       ...(code === undefined ? {} : { code }),
       ...originOf(item),
     })
