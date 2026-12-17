@@ -1822,6 +1822,9 @@ describe('runtime store: session entries', () => {
       argsRaw: {},
       createdAt: T1,
     })
+    // A-03-r1：tool_result 只能绑定到已确定终态且状态一致的操作。
+    store.claimOperation(ACTOR, 'run_1', 'op_1', T1)
+    store.settleOperation(ACTOR, 'run_1', 'op_1', { at: T2, outcome: { kind: 'succeeded', outbound: true } })
     store.appendSessionEntry(ACTOR, { id: 'entry_1', conversationId: 'conv_1', runId: 'run_1', createdAt: T1, kind: 'user_input', text: 'u1' })
     store.appendSessionEntry(ACTOR, { id: 'entry_2', conversationId: 'conv_1', runId: 'run_1', createdAt: T1, kind: 'user_input', text: 'u2' })
     store.appendSessionEntry(ACTOR, { id: 'entry_3', conversationId: 'conv_1', runId: 'run_1', createdAt: T1, kind: 'user_input', text: 'u3' })
@@ -1917,7 +1920,7 @@ describe('runtime store: session entries', () => {
           text: 'x',
         })
       )
-    ).toBe('unknown_outcome_not_allowed')
+    ).toBe('invalid_input')
 
     const revision = store.appendSessionEntry(ACTOR, {
       id: 'entry_5',
@@ -2470,5 +2473,637 @@ describe('runtime store: event replay', () => {
     expect(wrapped.getRun(ACTOR, 'run_1').id).toBe('run_1')
     wrapped.close()
     expect(() => wrapped.getRun(ACTOR, 'run_1')).toThrow()
+  })
+})
+
+describe('runtime store: fix-2 short/numeric secret masking and tool_result status binding', () => {
+  it('keeps ids, timestamps, statuses and non-secret fields intact for a one-character pin while still masking sensitive summaries and reasons', () => {
+    const db = new DatabaseSync(':memory:')
+    const s = createRuntimeStore(db)
+    try {
+      s.createRun(ACTOR, { id: 'run_1', conversationId: 'conv_1', createdAt: T0 })
+      const created = s.createOperation(ACTOR, {
+        id: 'op_1',
+        runId: 'run_1',
+        toolName: 'device.restart',
+        toolKind: 'device.command',
+        riskLevel: 'R2',
+        status: 'awaiting_input',
+        argsRaw: {
+          device: 'd1',
+          deviceId: 'd1',
+          pin: '1',
+          note: 'pin=1 please check step 1',
+          issuedAt: '2026-01-01T00:00:01.000Z',
+        },
+        secretFieldPaths: ['pin'],
+        createdAt: T1,
+      })
+      const expectedArgs = {
+        device: 'd1',
+        deviceId: 'd1',
+        pin: '***',
+        note: 'pin=*** please check step ***',
+        issuedAt: '2026-01-01T00:00:01.000Z',
+      }
+      expect(created.operation.id).toBe('op_1')
+      expect(created.operation.runId).toBe('run_1')
+      expect(created.operation.status).toBe('awaiting_input')
+      expect(created.operation.toolKind).toBe('device.command')
+      expect(created.operation.createdAt).toBe(T1)
+      expect(created.operation.updatedAt).toBe(T1)
+      expect(created.operation.argsSummary).toEqual(expectedArgs)
+      expect(created.event.type).toBe('operation.updated')
+      expect(created.event.at).toBe(T1)
+      if (created.event.type === 'operation.updated') {
+        const payloadOp = created.event.payload.operation
+        expect(payloadOp.id).toBe('op_1')
+        expect(payloadOp.runId).toBe('run_1')
+        expect(payloadOp.createdAt).toBe(T1)
+        expect(payloadOp.updatedAt).toBe(T1)
+        expect(payloadOp.status).toBe('awaiting_input')
+        expect(payloadOp.toolKind).toBe('device.command')
+        expect(payloadOp.argsSummary).toEqual(expectedArgs)
+        expect(JSON.stringify(created.event.payload)).not.toContain('"pin":"1"')
+      }
+      const storedOpEvent = s.readRunEvents(ACTOR, 'run_1').events.find((event) => event.type === 'operation.updated')
+      expect(storedOpEvent?.at).toBe(T1)
+      if (storedOpEvent?.type === 'operation.updated') {
+        expect(storedOpEvent.payload.operation.id).toBe('op_1')
+        expect(storedOpEvent.payload.operation.createdAt).toBe(T1)
+        expect(storedOpEvent.payload.operation.argsSummary).toEqual(expectedArgs)
+      }
+
+      const opened = s.openWait(ACTOR, {
+        id: 'wait_1',
+        runId: 'run_1',
+        operationId: 'op_1',
+        kind: 'input',
+        createdAt: T1,
+        expiresAt: EXPIRES,
+        form: {
+          missing: ['pin (1)'],
+          fields: [{ path: 'pin', secret: true, schema: { type: 'string', default: '1' } }],
+        },
+      })
+      expect(opened.wait.id).toBe('wait_1')
+      expect(opened.wait.runId).toBe('run_1')
+      expect(opened.wait.operationId).toBe('op_1')
+      expect(opened.wait.createdAt).toBe(T1)
+      expect(opened.wait.expiresAt).toBe(EXPIRES)
+      expect(opened.wait.status).toBe('open')
+      if (opened.wait.kind === 'input') {
+        expect(opened.wait.form.missing).toEqual(['pin (***)'])
+        expect(opened.wait.form.fields[0]?.path).toBe('pin')
+        expect(opened.wait.form.fields[0]?.schema.default).toBe('***')
+      }
+      expect(opened.events.map((event) => event.type)).toEqual(['wait.opened', 'operation.updated'])
+      if (opened.events[0]?.type === 'wait.opened') {
+        expect(opened.events[0].at).toBe(T1)
+        expect(opened.events[0].payload.wait.id).toBe('wait_1')
+        expect(opened.events[0].payload.wait.runId).toBe('run_1')
+        expect(opened.events[0].payload.wait.operationId).toBe('op_1')
+        expect(opened.events[0].payload.wait.expiresAt).toBe(EXPIRES)
+      }
+      if (opened.events[1]?.type === 'operation.updated') {
+        expect(opened.events[1].payload.operation.id).toBe('op_1')
+        expect(opened.events[1].payload.operation.waitId).toBe('wait_1')
+      }
+
+      const submitted = s.submitWaitInput(ACTOR, 'run_1', 'wait_1', {
+        submissionId: 'inp_1',
+        idempotencyKey: 'op_1',
+        inputVersion: 1,
+        values: { pin: '1', device: 'd1', note: 'retry pin 1 now' },
+        submittedAt: T2,
+      })
+      expect(submitted.submission.id).toBe('inp_1')
+      expect(submitted.submission.waitId).toBe('wait_1')
+      expect(submitted.submission.operationId).toBe('op_1')
+      expect(submitted.submission.inputVersion).toBe(2)
+      expect(submitted.submission.submittedAt).toBe(T2)
+      expect(submitted.submission.operationStatus).toBe('ready')
+      expect(submitted.wait.id).toBe('wait_1')
+      expect(submitted.wait.status).toBe('submitted')
+      expect(submitted.wait.resolvedAt).toBe(T2)
+      expect(submitted.operation.id).toBe('op_1')
+      expect(submitted.operation.status).toBe('ready')
+      expect(submitted.operation.inputVersion).toBe(2)
+      expect(submitted.operation.updatedAt).toBe(T2)
+      expect(submitted.events.map((event) => event.type)).toEqual(['input.submitted', 'wait.closed', 'operation.updated'])
+      if (submitted.events[0]?.type === 'input.submitted') {
+        expect(submitted.events[0].at).toBe(T2)
+        expect(submitted.events[0].payload.submission.id).toBe('inp_1')
+        expect(submitted.events[0].payload.submission.submittedAt).toBe(T2)
+        expect(submitted.events[0].payload.submission.inputVersion).toBe(2)
+      }
+      if (submitted.events[1]?.type === 'wait.closed') {
+        expect(submitted.events[1].payload.wait.id).toBe('wait_1')
+        expect(submitted.events[1].payload.wait.resolvedAt).toBe(T2)
+        expect(submitted.events[1].payload.wait.status).toBe('submitted')
+      }
+      if (submitted.events[2]?.type === 'operation.updated') {
+        expect(submitted.events[2].payload.operation.id).toBe('op_1')
+        expect(submitted.events[2].payload.operation.status).toBe('ready')
+        expect(submitted.events[2].payload.operation.updatedAt).toBe(T2)
+      }
+      const inputRow = db
+        .prepare('SELECT values_redacted, values_internal FROM runtime_operation_inputs WHERE operation_id = ? AND input_version = 2')
+        .get('op_1') as unknown as { values_redacted: string; values_internal: string }
+      expect(JSON.parse(inputRow.values_redacted)).toEqual({ pin: '***', device: 'd1', note: 'retry pin *** now' })
+      expect(JSON.parse(inputRow.values_internal)).toEqual({ pin: '1', device: 'd1', note: 'retry pin 1 now' })
+
+      // 审批等待：短 secret 下 summary/argsRedacted 仍按字段与边界掩码，id/时间戳完整。
+      s.createOperation(ACTOR, {
+        id: 'op_2',
+        runId: 'run_1',
+        toolName: 'device.restart',
+        toolKind: 'device.command',
+        riskLevel: 'R2',
+        status: 'awaiting_approval',
+        argsRaw: { pin: '1', device: 'd1', note: 'pin=1' },
+        secretFieldPaths: ['pin'],
+        createdAt: T2,
+      })
+      const approval = s.openWait(ACTOR, {
+        id: 'wait_2',
+        runId: 'run_1',
+        operationId: 'op_2',
+        kind: 'approval',
+        createdAt: T2,
+        expiresAt: EXPIRES,
+        summary: '重启设备 d1 需 PIN 1 于 2026-01-01T00:00:02.000Z 前确认',
+        argsRedacted: { pin: '1', device: 'd1', note: 'pin=1' },
+      })
+      if (approval.wait.kind === 'approval') {
+        expect(approval.wait.summary).toBe('重启设备 d1 需 PIN *** 于 2026-01-01T00:00:02.000Z 前确认')
+        expect(approval.wait.argsRedacted).toEqual({ pin: '***', device: 'd1', note: 'pin=***' })
+      }
+      expect(approval.wait.id).toBe('wait_2')
+      expect(approval.wait.expiresAt).toBe(EXPIRES)
+      expect(approval.wait.operationId).toBe('op_2')
+      expect(approval.operation.id).toBe('op_2')
+      expect(approval.events[0]?.at).toBe(T2)
+      const decided = s.decideWait(ACTOR, 'run_1', 'wait_2', { decisionId: 'dec_1', action: 'approve', actorName: '审批人 1 号', decidedAt: T3 })
+      expect(decided.decision.id).toBe('dec_1')
+      expect(decided.decision.waitId).toBe('wait_2')
+      expect(decided.decision.operationId).toBe('op_2')
+      expect(decided.decision.decidedAt).toBe(T3)
+      expect(decided.decision.actorName).toBe('审批人 *** 号')
+      expect(decided.wait.id).toBe('wait_2')
+      expect(decided.wait.status).toBe('approved')
+      expect(decided.wait.resolvedAt).toBe(T3)
+      expect(decided.operation.id).toBe('op_2')
+      expect(decided.operation.status).toBe('ready')
+      expect(decided.operation.updatedAt).toBe(T3)
+      expect(decided.events.map((event) => event.type)).toEqual(['decision.recorded', 'wait.closed', 'operation.updated'])
+      if (decided.events[0]?.type === 'decision.recorded') {
+        expect(decided.events[0].at).toBe(T3)
+        expect(decided.events[0].payload.decision.id).toBe('dec_1')
+        expect(decided.events[0].payload.decision.decidedAt).toBe(T3)
+      }
+      if (decided.events[1]?.type === 'wait.closed') {
+        expect(decided.events[1].payload.wait.id).toBe('wait_2')
+        expect(decided.events[1].payload.wait.resolvedAt).toBe(T3)
+      }
+      if (decided.events[2]?.type === 'operation.updated') {
+        expect(decided.events[2].payload.operation.id).toBe('op_2')
+        expect(decided.events[2].payload.operation.updatedAt).toBe(T3)
+      }
+      const storedEvents = s.readRunEvents(ACTOR, 'run_1').events
+      const replayedOp = storedEvents.filter((event) => event.type === 'operation.updated').at(-1)
+      if (replayedOp?.type === 'operation.updated') {
+        expect(replayedOp.payload.operation.id).toBe('op_2')
+        expect(replayedOp.payload.operation.status).toBe('ready')
+      }
+    } finally {
+      s.close()
+    }
+  })
+
+  it('collects numeric, boolean and array secret leaves for free-text masking while keeping structured fields and internal values intact', () => {
+    const db = new DatabaseSync(':memory:')
+    const s = createRuntimeStore(db)
+    try {
+      s.createRun(ACTOR, { id: 'run_1', conversationId: 'conv_1', createdAt: T0 })
+      const rawArgs = {
+        device: 'd1',
+        profile: { pin: 1234, note: 'bad pin 1234 at 2026-01-01T00:00:01.000Z' },
+        otp: [123456, 654321],
+        flag: true,
+        codes: [77, 88],
+      }
+      const created = s.createOperation(ACTOR, {
+        id: 'op_f',
+        runId: 'run_1',
+        toolName: 'device.restart',
+        toolKind: 'device.command',
+        riskLevel: 'R2',
+        argsRaw: rawArgs,
+        secretFieldPaths: ['profile.pin', 'otp', 'flag', 'codes'],
+        createdAt: T1,
+      })
+      const expectedArgs = {
+        device: 'd1',
+        profile: { pin: '***', note: 'bad pin *** at 2026-01-01T00:00:01.000Z' },
+        otp: '***',
+        flag: '***',
+        codes: '***',
+      }
+      expect(created.operation.argsSummary).toEqual(expectedArgs)
+      const createdJson = JSON.stringify(created)
+      for (const canary of ['1234', '123456', '654321', '77', '88']) expect(createdJson).not.toContain(canary)
+      if (created.event.type === 'operation.updated') {
+        expect(created.event.payload.operation.id).toBe('op_f')
+        expect(created.event.payload.operation.argsSummary).toEqual(expectedArgs)
+      }
+      // 内部列保留数值/布尔原类型，公开摘要为掩码。
+      const opRow = db.prepare('SELECT execution_args, secret_fields FROM runtime_operations WHERE id = ?').get('op_f') as unknown as {
+        execution_args: string
+        secret_fields: string
+      }
+      expect(JSON.parse(opRow.execution_args)).toEqual(rawArgs)
+      expect(JSON.parse(opRow.secret_fields)).toEqual(['profile.pin', 'otp', 'flag', 'codes'])
+      expect(s.readOperationExecutionArgs(ACTOR, 'run_1', 'op_f')).toEqual(rawArgs)
+
+      s.claimOperation(ACTOR, 'run_1', 'op_f', T1)
+      const reason = 'bad pin 1234 otp 123456 flag true codes 77 88 at 2026-01-01T00:00:01.000Z'
+      const settled = s.settleOperation(ACTOR, 'run_1', 'op_f', {
+        at: T2,
+        outcome: { kind: 'failed', outbound: true, code: 'TIMEOUT', reason, retryable: false },
+      })
+      const expectedReason = 'bad pin *** otp *** flag *** codes *** *** at 2026-01-01T00:00:01.000Z'
+      const outcome = settled.operation.outcome
+      expect(outcome?.kind).toBe('failed')
+      if (outcome?.kind === 'failed') expect(outcome.reason).toBe(expectedReason)
+      if (settled.event.type === 'operation.updated') {
+        const payloadOutcome = settled.event.payload.operation.outcome
+        expect(payloadOutcome?.kind).toBe('failed')
+        if (payloadOutcome?.kind === 'failed') expect(payloadOutcome.reason).toBe(expectedReason)
+        expect(settled.event.at).toBe(T2)
+      }
+      const outcomeRow = db.prepare('SELECT outcome_reason FROM runtime_operations WHERE id = ?').get('op_f') as unknown as { outcome_reason: string }
+      expect(outcomeRow.outcome_reason).toBe(expectedReason)
+      expect(JSON.stringify(s.readRunEvents(ACTOR, 'run_1').events)).not.toMatch(/1234|123456|654321/)
+
+      const evidence = s.recordToolEvidence(ACTOR, {
+        id: 'ev_f',
+        runId: 'run_1',
+        operationId: 'op_f',
+        inputVersion: 1,
+        kind: 'failure',
+        ok: false,
+        outbound: true,
+        code: 'TIMEOUT',
+        reason: 'pin 1234 flag true reason',
+        summary: 'device d1 pin 1234 otp 123456 at 2026-01-01T00:00:01.000Z',
+        chart: { kind: 'bar', title: 'pin 1234', x: ['d1', '1234'], series: [{ name: 'flag true', y: [1, 2] }] },
+        createdAt: T2,
+      })
+      expect(evidence.reason).toBe('pin *** flag *** reason')
+      expect(evidence.summary).toBe('device d1 pin *** otp *** at 2026-01-01T00:00:01.000Z')
+      expect(evidence.chart?.title).toBe('pin ***')
+      expect(evidence.chart?.x).toEqual(['d1', '***'])
+      expect(evidence.chart?.series[0]?.name).toBe('flag ***')
+      expect(JSON.stringify(s.getToolEvidence(ACTOR, 'ev_f'))).toBe(JSON.stringify(evidence))
+      const evidenceRow = db.prepare('SELECT reason, summary, chart_json FROM runtime_tool_evidence WHERE id = ?').get('ev_f') as unknown as {
+        reason: string
+        summary: string
+        chart_json: string
+      }
+      expect(evidenceRow.reason).toBe('pin *** flag *** reason')
+      expect(evidenceRow.summary).not.toMatch(/1234|123456/)
+      expect(evidenceRow.chart_json).not.toMatch(/1234|123456/)
+
+      const audit = s.appendAudit(ACTOR, {
+        id: 'aud_f',
+        runId: 'run_1',
+        operationId: 'op_f',
+        inputVersion: 1,
+        createdAt: T2,
+        at: T2,
+        outbound: true,
+        ok: true,
+        httpStatus: 200,
+        inputHash: 'h-fix2',
+        elapsedMs: 1,
+        reason: 'audit pin 1234',
+        logInput: true,
+        rawInput: {
+          device: 'd1',
+          profile: { pin: 1234 },
+          otp: 123456,
+          flag: true,
+          note: 'pin 1234 otp 123456 flag true at 2026-01-01T00:00:01.000Z',
+        },
+        logOutput: true,
+        rawOutput: { ok: true, pin: 1234, message: 'bad pin 1234' },
+        details: { phase: 'dispatch', operationId: 'op_f' },
+      })
+      expect(audit.reason).toBe('audit pin ***')
+      expect(audit.input?.value).toEqual({
+        device: 'd1',
+        profile: { pin: '***' },
+        otp: '***',
+        flag: '***',
+        note: 'pin *** otp *** flag *** at 2026-01-01T00:00:01.000Z',
+      })
+      // 非敏感布尔/数字字段（ok:true）不得被布尔/数值 secret 字面量误伤。
+      expect(audit.output?.value).toEqual({ ok: true, pin: '***', message: 'bad pin ***' })
+      expect(audit.details).toEqual({ phase: 'dispatch', operationId: 'op_f' })
+      expect(JSON.stringify(s.getAudit(ACTOR, 'aud_f'))).not.toMatch(/1234|123456/)
+      const auditRow = db.prepare('SELECT reason, input_json, output_json FROM runtime_audit_log WHERE id = ?').get('aud_f') as unknown as {
+        reason: string
+        input_json: string
+        output_json: string
+      }
+      expect(auditRow.reason).toBe('audit pin ***')
+      expect(auditRow.input_json).not.toMatch(/1234|123456/)
+      expect(auditRow.output_json).not.toMatch(/1234/)
+
+      // 审批等待与输入提交：数值/布尔/嵌套数组 secret 在自由文本与结构化出口均掩码，时间戳与 d1 保留。
+      const approvalOpArgs = { device: 'd1', profile: { pin: 4321 }, otp: [555555, 777777], flag: false, codes: [91, 92] }
+      s.createOperation(ACTOR, {
+        id: 'op_a',
+        runId: 'run_1',
+        toolName: 'device.restart',
+        toolKind: 'device.command',
+        riskLevel: 'R2',
+        status: 'awaiting_approval',
+        argsRaw: approvalOpArgs,
+        secretFieldPaths: ['profile.pin', 'otp', 'flag', 'codes'],
+        createdAt: T2,
+      })
+      const approval = s.openWait(ACTOR, {
+        id: 'wait_a',
+        runId: 'run_1',
+        operationId: 'op_a',
+        kind: 'approval',
+        createdAt: T2,
+        expiresAt: EXPIRES,
+        summary: '请确认 d1 的 pin 4321 otp 555555 标志 false 时间 2026-01-01T00:00:01.000Z',
+        argsRedacted: {
+          device: 'd1',
+          profile: { pin: 4321 },
+          otp: [555555, 777777],
+          flag: false,
+          codes: [91, 92],
+          note: 'pin 4321 otp 555555 flag false codes 91 92',
+        },
+      })
+      if (approval.wait.kind === 'approval') {
+        expect(approval.wait.summary).toBe('请确认 d1 的 pin *** otp *** 标志 *** 时间 2026-01-01T00:00:01.000Z')
+        expect(approval.wait.argsRedacted).toEqual({
+          device: 'd1',
+          profile: { pin: '***' },
+          otp: '***',
+          flag: '***',
+          codes: '***',
+          note: 'pin *** otp *** flag *** codes *** ***',
+        })
+      }
+      expect(approval.wait.id).toBe('wait_a')
+      expect(approval.wait.createdAt).toBe(T2)
+      expect(approval.wait.expiresAt).toBe(EXPIRES)
+      const waitRow = db.prepare('SELECT summary, args_redacted FROM runtime_waits WHERE id = ?').get('wait_a') as unknown as {
+        summary: string
+        args_redacted: string
+      }
+      expect(waitRow.summary).not.toMatch(/4321|555555/)
+      expect(waitRow.args_redacted).not.toMatch(/4321|555555|777777/)
+      expect(JSON.stringify(approval)).not.toMatch(/4321|555555|777777/)
+
+      s.createOperation(ACTOR, {
+        id: 'op_i',
+        runId: 'run_1',
+        toolName: 'device.restart',
+        toolKind: 'device.command',
+        riskLevel: 'R2',
+        status: 'awaiting_input',
+        argsRaw: approvalOpArgs,
+        secretFieldPaths: ['profile.pin', 'otp', 'flag', 'codes'],
+        createdAt: T2,
+      })
+      const inputWait = s.openWait(ACTOR, {
+        id: 'wait_i',
+        runId: 'run_1',
+        operationId: 'op_i',
+        kind: 'input',
+        createdAt: T2,
+        expiresAt: EXPIRES,
+        form: { missing: ['profile.pin (4321)'], fields: [{ path: 'profile.pin', secret: true, schema: { type: 'number' } }] },
+      })
+      if (inputWait.wait.kind === 'input') {
+        expect(inputWait.wait.form.missing).toEqual(['profile.pin (***)'])
+        expect(inputWait.wait.form.fields[0]?.path).toBe('profile.pin')
+      }
+      const submittedValues = {
+        profile: { pin: 2468 },
+        otp: [666666],
+        flag: false,
+        codes: [93, 94],
+        device: 'd1',
+        note: 'retry pin 2468 otp 666666 flag false codes 93 94 at 2026-01-01T00:00:01.000Z',
+      }
+      const submitted = s.submitWaitInput(ACTOR, 'run_1', 'wait_i', {
+        submissionId: 'inp_i',
+        idempotencyKey: 'op_i',
+        inputVersion: 1,
+        values: submittedValues,
+        submittedAt: T3,
+      })
+      expect(submitted.submission.id).toBe('inp_i')
+      expect(submitted.submission.operationId).toBe('op_i')
+      expect(submitted.submission.operationStatus).toBe('ready')
+      expect(submitted.submission.inputVersion).toBe(2)
+      expect(submitted.submission.submittedAt).toBe(T3)
+      expect(submitted.wait.status).toBe('submitted')
+      expect(submitted.operation.status).toBe('ready')
+      expect(submitted.operation.inputVersion).toBe(2)
+      const valuesRow = db
+        .prepare('SELECT values_redacted, values_internal FROM runtime_operation_inputs WHERE operation_id = ? AND input_version = 2')
+        .get('op_i') as unknown as { values_redacted: string; values_internal: string }
+      const expectedRedactedValues = {
+        profile: { pin: '***' },
+        otp: '***',
+        flag: '***',
+        codes: '***',
+        device: 'd1',
+        note: 'retry pin *** otp *** flag *** codes *** *** at 2026-01-01T00:00:01.000Z',
+      }
+      expect(JSON.parse(valuesRow.values_redacted)).toEqual(expectedRedactedValues)
+      expect(JSON.parse(valuesRow.values_internal)).toEqual(submittedValues)
+      expect(JSON.stringify(submitted.submission)).not.toMatch(/2468|666666|93|94/)
+      const submittedEvent = submitted.events.find((event) => event.type === 'input.submitted')
+      expect(submittedEvent?.at).toBe(T3)
+      if (submittedEvent?.type === 'input.submitted') {
+        expect(submittedEvent.payload.submission.id).toBe('inp_i')
+        expect(submittedEvent.payload.submission.submittedAt).toBe(T3)
+        expect(JSON.stringify(submittedEvent.payload)).not.toMatch(/2468|666666|93|94/)
+      }
+    } finally {
+      s.close()
+    }
+  })
+
+  it('rejects tool_result entries unless the bound operation is in the same determined terminal status', () => {
+    const s = openRuntimeStore(':memory:')
+    try {
+      s.createRun(ACTOR, { id: 'run_1', conversationId: 'conv_1', createdAt: T0 })
+      const appendToolResult = (id: string, operationId: string, status: string) =>
+        s.appendSessionEntry(ACTOR, {
+          id,
+          conversationId: 'conv_1',
+          runId: 'run_1',
+          createdAt: T2,
+          kind: 'tool_result',
+          operationId,
+          status: status as never,
+          text: 'tool result text',
+        })
+      const codeOfToolResult = (id: string, operationId: string, status: string) => codeOf(() => appendToolResult(id, operationId, status))
+
+      // unknown：任何已确定终态 draft 均拒绝，且不写条目、不产生 entry.appended。
+      s.createOperation(ACTOR, { id: 'op_unknown', runId: 'run_1', toolName: 't', toolKind: 'business.command', riskLevel: 'R3', argsRaw: {}, createdAt: T1 })
+      s.claimOperation(ACTOR, 'run_1', 'op_unknown', T1)
+      s.settleOperation(ACTOR, 'run_1', 'op_unknown', { at: T2, outcome: { kind: 'unknown', outbound: true, reason: 'transport_lost' } })
+      expect(codeOfToolResult('tr_u1', 'op_unknown', 'succeeded')).toBe('invalid_input')
+      expect(codeOfToolResult('tr_u2', 'op_unknown', 'failed')).toBe('invalid_input')
+      expect(codeOfToolResult('tr_u3', 'op_unknown', 'cancelled')).toBe('invalid_input')
+      expect(s.listConversationEntriesForActor(ACTOR, 'conv_1').entries).toEqual([])
+      expect(s.readRunEvents(ACTOR, 'run_1').events.some((event) => event.type === 'entry.appended')).toBe(false)
+
+      // ready / dispatching / awaiting_input / awaiting_approval 均不是已确定终态。
+      s.createOperation(ACTOR, { id: 'op_ready', runId: 'run_1', toolName: 't', toolKind: 'business.query', riskLevel: 'R0', argsRaw: {}, createdAt: T1 })
+      expect(codeOfToolResult('tr_ready', 'op_ready', 'succeeded')).toBe('invalid_input')
+      s.createOperation(ACTOR, { id: 'op_disp', runId: 'run_1', toolName: 't', toolKind: 'business.command', riskLevel: 'R2', argsRaw: {}, createdAt: T1 })
+      s.claimOperation(ACTOR, 'run_1', 'op_disp', T1)
+      expect(codeOfToolResult('tr_disp', 'op_disp', 'succeeded')).toBe('invalid_input')
+      s.createOperation(ACTOR, {
+        id: 'op_aw_input',
+        runId: 'run_1',
+        toolName: 't',
+        toolKind: 'business.query',
+        riskLevel: 'R0',
+        status: 'awaiting_input',
+        argsRaw: {},
+        createdAt: T1,
+      })
+      expect(codeOfToolResult('tr_aw_input', 'op_aw_input', 'succeeded')).toBe('invalid_input')
+      s.createOperation(ACTOR, {
+        id: 'op_aw_approval',
+        runId: 'run_1',
+        toolName: 't',
+        toolKind: 'business.command',
+        riskLevel: 'R2',
+        status: 'awaiting_approval',
+        argsRaw: {},
+        createdAt: T1,
+      })
+      expect(codeOfToolResult('tr_aw_approval', 'op_aw_approval', 'succeeded')).toBe('invalid_input')
+
+      // succeeded：状态不匹配拒绝，匹配允许。
+      s.createOperation(ACTOR, { id: 'op_succ', runId: 'run_1', toolName: 't', toolKind: 'business.command', riskLevel: 'R1', argsRaw: {}, createdAt: T1 })
+      s.claimOperation(ACTOR, 'run_1', 'op_succ', T1)
+      s.settleOperation(ACTOR, 'run_1', 'op_succ', { at: T2, outcome: { kind: 'succeeded', outbound: true } })
+      expect(codeOfToolResult('tr_succ_bad', 'op_succ', 'failed')).toBe('invalid_input')
+      const succEntry = appendToolResult('tr_succ_ok', 'op_succ', 'succeeded')
+      expect(succEntry.entry.kind).toBe('tool_result')
+      if (succEntry.entry.kind === 'tool_result') expect(succEntry.entry.status).toBe('succeeded')
+
+      // failed：状态不匹配拒绝，匹配允许。
+      s.createOperation(ACTOR, { id: 'op_fail', runId: 'run_1', toolName: 't', toolKind: 'business.command', riskLevel: 'R1', argsRaw: {}, createdAt: T1 })
+      s.claimOperation(ACTOR, 'run_1', 'op_fail', T1)
+      s.settleOperation(ACTOR, 'run_1', 'op_fail', {
+        at: T2,
+        outcome: { kind: 'failed', outbound: true, code: 'TIMEOUT', reason: 'x', retryable: false },
+      })
+      expect(codeOfToolResult('tr_fail_bad', 'op_fail', 'succeeded')).toBe('invalid_input')
+      const failEntry = appendToolResult('tr_fail_ok', 'op_fail', 'failed')
+      if (failEntry.entry.kind === 'tool_result') expect(failEntry.entry.status).toBe('failed')
+
+      // rejected：等待审批拒绝后只允许 rejected 条目。
+      s.createOperation(ACTOR, {
+        id: 'op_rej',
+        runId: 'run_1',
+        toolName: 't',
+        toolKind: 'business.command',
+        riskLevel: 'R2',
+        status: 'awaiting_approval',
+        argsRaw: {},
+        createdAt: T1,
+      })
+      s.openWait(ACTOR, {
+        id: 'wait_rej',
+        runId: 'run_1',
+        operationId: 'op_rej',
+        kind: 'approval',
+        createdAt: T1,
+        expiresAt: EXPIRES,
+        summary: 's',
+        argsRedacted: {},
+      })
+      s.decideWait(ACTOR, 'run_1', 'wait_rej', { decisionId: 'dec_rej', action: 'reject', decidedAt: T2 })
+      expect(s.getOperation(ACTOR, 'run_1', 'op_rej').status).toBe('rejected')
+      expect(codeOfToolResult('tr_rej_bad', 'op_rej', 'expired')).toBe('invalid_input')
+      const rejEntry = appendToolResult('tr_rej_ok', 'op_rej', 'rejected')
+      if (rejEntry.entry.kind === 'tool_result') expect(rejEntry.entry.status).toBe('rejected')
+
+      // expired / cancelled：等待关闭后只允许同状态条目。
+      s.createOperation(ACTOR, {
+        id: 'op_exp',
+        runId: 'run_1',
+        toolName: 't',
+        toolKind: 'business.command',
+        riskLevel: 'R2',
+        status: 'awaiting_approval',
+        argsRaw: {},
+        createdAt: T1,
+      })
+      s.openWait(ACTOR, {
+        id: 'wait_exp',
+        runId: 'run_1',
+        operationId: 'op_exp',
+        kind: 'approval',
+        createdAt: T1,
+        expiresAt: EXPIRES,
+        summary: 's',
+        argsRedacted: {},
+      })
+      s.closeWait(ACTOR, 'run_1', 'wait_exp', { status: 'expired', at: T2 })
+      expect(codeOfToolResult('tr_exp_bad', 'op_exp', 'cancelled')).toBe('invalid_input')
+      const expEntry = appendToolResult('tr_exp_ok', 'op_exp', 'expired')
+      if (expEntry.entry.kind === 'tool_result') expect(expEntry.entry.status).toBe('expired')
+      s.createOperation(ACTOR, {
+        id: 'op_cancel',
+        runId: 'run_1',
+        toolName: 't',
+        toolKind: 'business.command',
+        riskLevel: 'R2',
+        status: 'awaiting_approval',
+        argsRaw: {},
+        createdAt: T1,
+      })
+      s.openWait(ACTOR, {
+        id: 'wait_cancel',
+        runId: 'run_1',
+        operationId: 'op_cancel',
+        kind: 'approval',
+        createdAt: T1,
+        expiresAt: EXPIRES,
+        summary: 's',
+        argsRedacted: {},
+      })
+      s.closeWait(ACTOR, 'run_1', 'wait_cancel', { status: 'cancelled', at: T2 })
+      expect(codeOfToolResult('tr_cancel_bad', 'op_cancel', 'expired')).toBe('invalid_input')
+      const cancelEntry = appendToolResult('tr_cancel_ok', 'op_cancel', 'cancelled')
+      if (cancelEntry.entry.kind === 'tool_result') expect(cancelEntry.entry.status).toBe('cancelled')
+
+      // 只落库了 5 条匹配终态的条目；所有被拒尝试均未写入。
+      const ids = s.listConversationEntriesForActor(ACTOR, 'conv_1').entries.map((entry) => entry.id)
+      expect(ids).toEqual(['tr_succ_ok', 'tr_fail_ok', 'tr_rej_ok', 'tr_exp_ok', 'tr_cancel_ok'])
+    } finally {
+      s.close()
+    }
   })
 })

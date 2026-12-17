@@ -46,11 +46,8 @@ import {
   createSystemRevisionEntry,
   createToolResultEntry,
   createUserInputEntry,
-  redact,
   redactApprovalSummary,
   redactArguments,
-  sanitizeToolChart,
-  sanitizeToolResultText,
   summarizeOutput,
   toSessionEntryViews,
   validateEventPayload,
@@ -69,9 +66,13 @@ import {
   composeRedaction,
   deriveArgsSummary,
   isPlainObject,
+  keyOnlyRedaction,
+  maskStructuredLiterals,
   normalizeSecretPaths,
   parseJsonColumn,
   parseSecretFields,
+  redactArgumentsSafe,
+  redactFull,
   redactText,
   redactValue,
   requestBodyDigest,
@@ -79,6 +80,8 @@ import {
   requireNonNegativeInteger,
   requirePositiveInteger,
   sanitizeAuditDetails,
+  sanitizeMaskedChart,
+  sanitizeMaskedSummary,
   sanitizeWaitForm,
 } from './helpers.js'
 import { ensureRuntimeSchema } from './schema.js'
@@ -925,11 +928,13 @@ class InternalStore implements RuntimeStore {
 
   // ------------------------------------------------------------------ events
 
-  #emitEvent<K extends RunEventType>(runId: string, type: K, at: string, payload: unknown, redaction?: RedactionMaskOptions): RunEvent {
+  #emitEvent<K extends RunEventType>(runId: string, type: K, at: string, payload: unknown): RunEvent {
     if (!(PERSISTED_EVENT_TYPES as readonly string[]).includes(type)) {
       throw new RuntimeStoreError('event_type_not_persistable', `event type is not persistable: ${String(type)}`)
     }
-    const validated = validateEventPayload(payload, redaction)
+    // N-01：事件载荷只做默认结构/手机号级校验脱敏，绝不下传 secretValues 做整包字面量替换；
+    // 载荷内所有视图字段在写入/构造前已按字段级（key 级/边界安全）掩码。
+    const validated = validateEventPayload(payload)
     if (!validated.ok) {
       if (validated.signal === 'event_payload_too_large') {
         throw new RuntimeStoreError('event_payload_too_large', `event payload exceeds ${validated.maxBytes} bytes`, {
@@ -1183,7 +1188,7 @@ class InternalStore implements RuntimeStore {
           createdAt
         )
       const operation = this.#operationViewById(id)
-      const event = this.#emitEvent(runId, 'operation.updated', createdAt, { operation }, redaction)
+      const event = this.#emitEvent(runId, 'operation.updated', createdAt, { operation })
       return { operation, event }
     })
   }
@@ -1276,10 +1281,10 @@ class InternalStore implements RuntimeStore {
           if (!isPlainObject(result)) throw new RuntimeStoreError('invalid_input', 'result must be an object')
           if (result.summary !== undefined) {
             if (typeof result.summary !== 'string') throw new RuntimeStoreError('invalid_input', 'result.summary must be a string')
-            resultSummary = sanitizeToolResultText(result.summary, redaction).text
+            resultSummary = sanitizeMaskedSummary(result.summary, redaction).text
           }
           if (result.chart !== undefined) {
-            const chart = sanitizeToolChart(result.chart as ToolChartPayload, redaction)
+            const chart = sanitizeMaskedChart(result.chart as ToolChartPayload, redaction)
             resultChart = chart === undefined ? null : JSON.stringify(chart)
           }
           if (result.elapsedMs !== undefined) elapsedMs = requireNonNegativeInteger(result.elapsedMs, 'result.elapsedMs')
@@ -1403,7 +1408,7 @@ class InternalStore implements RuntimeStore {
       const redaction = this.#operationRedaction(operationId, input.redaction, [input.outcome, input.result])
       this.#writeOutcome(operationId, runId, actorId, 'dispatching', input.outcome, input.result, at, redaction)
       const operation = this.#operationViewById(operationId)
-      const event = this.#emitEvent(runId, 'operation.updated', at, { operation }, redaction)
+      const event = this.#emitEvent(runId, 'operation.updated', at, { operation })
       return { operation, event }
     })
   }
@@ -1461,7 +1466,7 @@ class InternalStore implements RuntimeStore {
       const redaction = this.#operationRedaction(operationId, input.redaction, [input.outcome])
       this.#writeOutcome(operationId, runId, actorId, 'unknown', input.outcome, undefined, at, redaction)
       const operation = this.#operationViewById(operationId)
-      const event = this.#emitEvent(runId, 'operation.updated', at, { operation }, redaction)
+      const event = this.#emitEvent(runId, 'operation.updated', at, { operation })
       return { operation, event }
     })
   }
@@ -1509,8 +1514,8 @@ class InternalStore implements RuntimeStore {
         if (!isPlainObject(input.argsRedacted)) throw new RuntimeStoreError('invalid_input', 'approval wait requires argsRedacted')
         if (op.risk_level === null) throw new RuntimeStoreError('invalid_input', 'approval wait requires the operation riskLevel')
         assertNoForbiddenKeys(input.argsRedacted, 'argsRedacted')
-        summary = redactApprovalSummary(input.summary, redaction)
-        argsRedactedJson = JSON.stringify(redactArguments(input.argsRedacted, redaction))
+        summary = redactText(input.summary, redaction)
+        argsRedactedJson = JSON.stringify(redactArgumentsSafe(input.argsRedacted, redaction))
         if (input.card !== undefined) cardJson = JSON.stringify(assertEnum(input.card, CONFIRMATION_CARDS, 'card'))
       }
 
@@ -1548,8 +1553,8 @@ class InternalStore implements RuntimeStore {
       const wait = this.#waitViewById(id)
       const operation = this.#operationViewById(operationId)
       const events: RunEvent[] = []
-      events.push(this.#emitEvent(runId, 'wait.opened', createdAt, { wait }, redaction))
-      events.push(this.#emitEvent(runId, 'operation.updated', createdAt, { operation }, redaction))
+      events.push(this.#emitEvent(runId, 'wait.opened', createdAt, { wait }))
+      events.push(this.#emitEvent(runId, 'operation.updated', createdAt, { operation }))
       return { wait, operation, events }
     })
   }
@@ -1627,9 +1632,9 @@ class InternalStore implements RuntimeStore {
       const waitAfter = this.#waitViewById(waitId)
       const operation = this.#operationViewById(wait.operation_id)
       const events: RunEvent[] = []
-      events.push(this.#emitEvent(runId, 'decision.recorded', decidedAt, { decision }, redaction))
-      events.push(this.#emitEvent(runId, 'wait.closed', decidedAt, { wait: waitAfter }, redaction))
-      events.push(this.#emitEvent(runId, 'operation.updated', decidedAt, { operation }, redaction))
+      events.push(this.#emitEvent(runId, 'decision.recorded', decidedAt, { decision }))
+      events.push(this.#emitEvent(runId, 'wait.closed', decidedAt, { wait: waitAfter }))
+      events.push(this.#emitEvent(runId, 'operation.updated', decidedAt, { operation }))
       return { decision, wait: waitAfter, operation, events, replayed: false }
     })
   }
@@ -1777,7 +1782,7 @@ class InternalStore implements RuntimeStore {
         ...(input.redaction?.secretKeys === undefined ? {} : { secretKeys: input.redaction.secretKeys }),
       }
       const validationErrors = input.validationErrors === undefined ? undefined : input.validationErrors.map((item) => redactText(item, errorRedaction))
-      const redactedResult = redact(input.values, { ...redaction, maxBytes: TOOL_ARGUMENTS_MAX_BYTES })
+      const redactedResult = redactFull(input.values, redaction, TOOL_ARGUMENTS_MAX_BYTES)
       const valuesRedacted = isPlainObject(redactedResult.value)
         ? (redactedResult.value as Record<string, unknown>)
         : { truncated: true, preview: typeof redactedResult.value === 'string' ? redactedResult.value : String(redactedResult.value) }
@@ -1825,9 +1830,9 @@ class InternalStore implements RuntimeStore {
       const waitAfter = this.#waitViewById(waitId)
       const operation = this.#operationViewById(op.id)
       const events: RunEvent[] = []
-      events.push(this.#emitEvent(runId, 'input.submitted', submittedAt, { submission }, redaction))
-      events.push(this.#emitEvent(runId, 'wait.closed', submittedAt, { wait: waitAfter }, redaction))
-      events.push(this.#emitEvent(runId, 'operation.updated', submittedAt, { operation }, redaction))
+      events.push(this.#emitEvent(runId, 'input.submitted', submittedAt, { submission }))
+      events.push(this.#emitEvent(runId, 'wait.closed', submittedAt, { wait: waitAfter }))
+      events.push(this.#emitEvent(runId, 'operation.updated', submittedAt, { operation }))
       return { submission, wait: waitAfter, operation, events, replayed: false }
     })
   }
@@ -1890,18 +1895,28 @@ class InternalStore implements RuntimeStore {
             throw new RuntimeStoreError('invalid_input', 'run belongs to a different conversation', { runId: draft.runId })
           }
         }
-        // A-03：tool_result 条目必须关联到存在、同 run 且同归属的操作；正文按该操作的 secret 路径脱敏。
+        // A-03：tool_result 条目必须关联到存在、同 run、同归属且已处于五个确定终态的操作，且状态一致；
+        // unknown / ready / dispatching / awaiting_* 一律拒绝（§5.5 #3：unknown 不生成 ToolResultEntryView）。
         let toolRedaction: RedactionMaskOptions | undefined
         if (draft.kind === 'tool_result') {
           requireId(draft.operationId, 'operationId')
-          const ownerOp = this.#db.prepare('SELECT id, run_id, actor_id FROM runtime_operations WHERE id = ?').get(draft.operationId) as unknown as
-            { id: string; run_id: string; actor_id: string } | undefined
+          const ownerOp = this.#db.prepare('SELECT id, run_id, actor_id, status FROM runtime_operations WHERE id = ?').get(draft.operationId) as unknown as
+            { id: string; run_id: string; actor_id: string; status: string } | undefined
           if (ownerOp === undefined) {
             throw new RuntimeStoreError('invalid_input', 'tool_result.operationId must reference an existing operation', { operationId: draft.operationId })
           }
           if (ownerOp.actor_id !== actorId) throw new RuntimeStoreError('not_owned', 'operation not owned', { operationId: draft.operationId })
           if (draft.runId === undefined || ownerOp.run_id !== draft.runId) {
             throw new RuntimeStoreError('invalid_input', 'tool_result.runId must match the operation run', { operationId: draft.operationId })
+          }
+          const determinedStatuses: readonly string[] = ['succeeded', 'failed', 'rejected', 'expired', 'cancelled']
+          if (!determinedStatuses.includes(ownerOp.status)) {
+            throw new RuntimeStoreError('invalid_input', 'tool_result requires an operation in a determined terminal status', {
+              operationId: draft.operationId,
+            })
+          }
+          if (ownerOp.status !== draft.status) {
+            throw new RuntimeStoreError('invalid_input', 'tool_result.status must match the operation status', { operationId: draft.operationId })
           }
           toolRedaction = this.#operationRedaction(draft.operationId, options?.redaction, [draft.text, draft.chart])
         }
@@ -1916,33 +1931,41 @@ class InternalStore implements RuntimeStore {
           case 'user_input':
             entry = createUserInputEntry({ ...base, text: draft.text })
             break
-          case 'assistant_message':
+          case 'assistant_message': {
+            // N-01：正文与参数先做边界安全字面量掩码，构造器只接收 key 级选项，避免短 secret 破坏 ID/时间戳/普通文本。
+            const assistantText = redactText(draft.text, redaction)
+            const assistantToolCalls = maskStructuredLiterals(draft.toolCalls, redaction.secretValues)
             entry = createAssistantMessageEntry(
               {
                 ...base,
                 ...(draft.attempt === undefined ? {} : { attempt: draft.attempt }),
-                text: draft.text,
-                toolCalls: draft.toolCalls,
+                text: assistantText,
+                toolCalls: assistantToolCalls,
                 ...(draft.privateState === undefined ? {} : { privateState: draft.privateState }),
               },
-              redaction
+              keyOnlyRedaction(redaction)
             )
             break
-          case 'tool_result':
+          }
+          case 'tool_result': {
+            const effectiveRedaction = toolRedaction ?? redaction
+            const toolText = redactText(draft.text, effectiveRedaction)
+            const toolChart = draft.chart === undefined ? undefined : maskStructuredLiterals(draft.chart, effectiveRedaction.secretValues)
             entry = createToolResultEntry(
               {
                 ...base,
                 operationId: draft.operationId,
                 status: draft.status,
-                text: draft.text,
+                text: toolText,
                 ...(draft.truncated === undefined ? {} : { truncated: draft.truncated }),
                 ...(draft.isError === undefined ? {} : { isError: draft.isError }),
                 ...(draft.code === undefined ? {} : { code: draft.code }),
-                ...(draft.chart === undefined ? {} : { chart: draft.chart }),
+                ...(toolChart === undefined ? {} : { chart: toolChart }),
               },
-              toolRedaction ?? redaction
+              keyOnlyRedaction(effectiveRedaction)
             )
             break
+          }
           case 'system_revision':
             entry = createSystemRevisionEntry({
               ...base,
@@ -1955,6 +1978,7 @@ class InternalStore implements RuntimeStore {
           case 'summary': {
             const existingRows = this.#loadJoinedEntries(conversationId, null)
             const existing = existingRows.map(entryFromJoinedRow)
+            const summaryText = redactText(draft.text, redaction)
             const candidate = createSummaryEntry(
               {
                 ...base,
@@ -1968,10 +1992,10 @@ class InternalStore implements RuntimeStore {
                 generatedAt: draft.generatedAt,
                 ...(draft.model === undefined ? {} : { model: draft.model }),
                 budget: draft.budget,
-                text: draft.text,
+                text: summaryText,
               },
               existing,
-              redaction
+              keyOnlyRedaction(redaction)
             )
             // 落库事务内再次用 W1b 校验器复核覆盖范围（不信任构造器之外的任何环节）。
             const coverage = validateSummaryCoverage(candidate as SummaryEntry, existing)
@@ -2279,7 +2303,7 @@ class InternalStore implements RuntimeStore {
       let inputCapture: { value: unknown; truncated: boolean } | undefined
       if (input.logInput === true && input.rawInput !== undefined) {
         try {
-          const redacted = redact(input.rawInput, redaction)
+          const redacted = redactFull(input.rawInput, redaction)
           inputCapture = { value: redacted.value, truncated: redacted.truncated }
         } catch {
           reason = reason === null ? 'redact_failed' : `${reason},redact_failed`
@@ -2295,7 +2319,7 @@ class InternalStore implements RuntimeStore {
         }
       } else if (input.logOutput === true && input.rawOutput !== undefined) {
         try {
-          const redacted = redact(input.rawOutput, redaction)
+          const redacted = redactFull(input.rawOutput, redaction)
           outputCapture = { mode: 'full', value: redacted.value, truncated: redacted.truncated }
         } catch {
           reason = reason === null ? 'redact_failed' : `${reason},redact_failed`
@@ -2392,8 +2416,8 @@ class InternalStore implements RuntimeStore {
       }
       // M-01：证据 summary/chart/reason 与视图二次脱敏均使用操作级脱敏（含 secret 路径字面值）。
       const redaction = this.#operationRedaction(operationId, input.redaction, [input.summary, input.chart, input.reason])
-      const sanitizedSummary = input.summary === undefined ? undefined : sanitizeToolResultText(input.summary, redaction)
-      const sanitizedChart = input.chart === undefined ? undefined : sanitizeToolChart(input.chart, redaction)
+      const sanitizedSummary = input.summary === undefined ? undefined : sanitizeMaskedSummary(input.summary, redaction)
+      const sanitizedChart = input.chart === undefined ? undefined : sanitizeMaskedChart(input.chart, redaction)
       const chartDropped = input.chart !== undefined && sanitizedChart === undefined
       const truncated = sanitizedSummary?.truncated === true || chartDropped
       const reason = input.reason === undefined ? null : redactText(requireNonEmptyString(input.reason, 'reason'), redaction)

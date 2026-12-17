@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 
-import { redact, redactArguments, type RedactionMaskOptions } from '@eosway/lodestar-runtime'
-import type { WaitFormFieldView, WaitFormView } from '@eosway/lodestar-spec'
+import { redact, redactArguments, sanitizeToolChart, sanitizeToolResultText, type RedactionMaskOptions } from '@eosway/lodestar-runtime'
+import type { ToolChartPayload, WaitFormFieldView, WaitFormView } from '@eosway/lodestar-spec'
 
 import { RuntimeStoreError } from './errors.js'
 import type { WaitFormInput } from './types.js'
@@ -81,14 +81,102 @@ export function requireNonNegativeInteger(value: unknown, field: string): number
   return value
 }
 
-export function redactText(text: string, options?: RedactionMaskOptions): string {
-  const result = redact(text, { ...options, maxBytes: Number.MAX_SAFE_INTEGER })
-  return typeof result.value === 'string' ? result.value : String(result.value)
+/**
+ * 事件载荷/协议字段只允许 key 级掩码：绝不下传 secretValues 做整段字面量替换，
+ * 否则 pin:'1' 这类短值会把 operation.id/runId/时间戳/状态等结构化字段一起改写。
+ */
+export function keyOnlyRedaction(options?: RedactionMaskOptions): RedactionMaskOptions {
+  return options?.secretKeys === undefined ? {} : { secretKeys: options.secretKeys }
 }
 
-/** 重新脱敏任意 JSON 值（不截断为字符串时保留结构；超限时由 redact 统一处理）。 */
+/** 短 secret（PIN/OTP/年份等）只在自由文本的独立 token 边界替换；ID/时间戳/枚举等字符邻接形态保护。 */
+const SHORT_SECRET_MAX_LENGTH = 5
+const SHORT_SECRET_GUARD_CLASS = 'A-Za-z0-9_:.\\/-'
+const SHORT_SECRET_PATTERNS: Record<string, RegExp> = {}
+
+function escapeRegExpLiteral(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+function shortSecretPattern(secret: string): RegExp {
+  const cached = SHORT_SECRET_PATTERNS[secret]
+  if (cached !== undefined) return cached
+  const escaped = escapeRegExpLiteral(secret)
+  const pattern = new RegExp(`(?<![${SHORT_SECRET_GUARD_CLASS}])${escaped}(?![${SHORT_SECRET_GUARD_CLASS}])`, 'g')
+  SHORT_SECRET_PATTERNS[secret] = pattern
+  return pattern
+}
+
+/** 在已完成 key 级掩码的文本上叠加字面量掩码：长 secret 全串替换，短 secret 仅边界安全替换。 */
+export function maskSecretLiterals(text: string, secretValues?: readonly string[]): string {
+  if (text === '***') return text
+  const secrets = (secretValues ?? []).filter((item) => typeof item === 'string' && item.length > 0)
+  if (secrets.length === 0) return text
+  const unique = [...new Set(secrets)].sort((left, right) => right.length - left.length)
+  let out = text
+  for (const secret of unique) {
+    if (secret.length > SHORT_SECRET_MAX_LENGTH) {
+      out = out.split(secret).join('***')
+      continue
+    }
+    out = out.replace(shortSecretPattern(secret), '***')
+  }
+  return out
+}
+
+/** 递归对字符串叶子应用字面量掩码（长 secret 全串、短 secret 边界安全）；数字/布尔/时间等非字符串叶子不触碰。 */
+export function maskStructuredLiterals<T>(value: T, secretValues?: readonly string[]): T {
+  if (secretValues === undefined || secretValues.length === 0) return value
+  const visit = (node: unknown): unknown => {
+    if (typeof node === 'string') return maskSecretLiterals(node, secretValues)
+    if (Array.isArray(node)) return node.map((item) => visit(item))
+    if (node !== null && typeof node === 'object') {
+      if (node instanceof Date) return node
+      const out: Record<string, unknown> = {}
+      for (const [key, item] of Object.entries(node as Record<string, unknown>)) out[key] = visit(item)
+      return out
+    }
+    return node
+  }
+  return visit(value) as T
+}
+
+/** 自由文本脱敏：先 key 级/手机号/Bearer 掩码，再叠加边界安全的字面量掩码。 */
+export function redactText(text: string, options?: RedactionMaskOptions): string {
+  const result = redact(text, { ...keyOnlyRedaction(options), maxBytes: Number.MAX_SAFE_INTEGER })
+  const base = typeof result.value === 'string' ? result.value : String(result.value)
+  return maskSecretLiterals(base, options?.secretValues)
+}
+
+/** 重新脱敏任意 JSON 值（不截断为字符串时保留结构；超限时由 redact 统一处理），字面量只走边界安全策略。 */
 export function redactValue(value: unknown, options?: RedactionMaskOptions): unknown {
-  return redact(value, { ...options, maxBytes: Number.MAX_SAFE_INTEGER }).value
+  const result = redact(value, { ...keyOnlyRedaction(options), maxBytes: Number.MAX_SAFE_INTEGER })
+  return maskStructuredLiterals(result.value, options?.secretValues)
+}
+
+/** 与包内 redact(value, options) 同语义（默认 8KiB 截断）但字面量只走边界安全策略。 */
+export function redactFull(value: unknown, options?: RedactionMaskOptions, maxBytes?: number): { value: unknown; truncated: boolean } {
+  const result = redact(value, { ...keyOnlyRedaction(options), ...(maxBytes === undefined ? {} : { maxBytes }) })
+  return { value: maskStructuredLiterals(result.value, options?.secretValues), truncated: result.truncated }
+}
+
+/** 工具参数记录脱敏：key 级掩码 + 8KiB 截断包装，再对字符串叶子做边界安全字面量掩码。 */
+export function redactArgumentsSafe(args: Readonly<Record<string, unknown>>, options?: RedactionMaskOptions): Record<string, unknown> {
+  const base = redactArguments(args, keyOnlyRedaction(options))
+  return maskStructuredLiterals(base, options?.secretValues)
+}
+
+/** 工具结果摘要脱敏：先 key 级 + 8KiB 截断，再对剩余正文做边界安全字面量掩码。 */
+export function sanitizeMaskedSummary(text: string, options?: RedactionMaskOptions): { readonly text: string; readonly truncated: boolean } {
+  const sanitized = sanitizeToolResultText(text, keyOnlyRedaction(options))
+  return { text: maskSecretLiterals(sanitized.text, options?.secretValues), truncated: sanitized.truncated }
+}
+
+/** 图表脱敏：包内裁剪/键级掩码后，再对标题/标签等字符串做边界安全字面量掩码。 */
+export function sanitizeMaskedChart(chart: ToolChartPayload, options?: RedactionMaskOptions): ToolChartPayload | undefined {
+  const sanitized = sanitizeToolChart(chart, keyOnlyRedaction(options))
+  if (sanitized === undefined) return undefined
+  return maskStructuredLiterals(sanitized, options?.secretValues)
 }
 
 /** 仓储层额外按凭据掩码的键名（不依赖 packages 的默认词表）：pin/otp 类字段即使未在 secretFieldPaths 声明也掩码。 */
@@ -125,6 +213,14 @@ export function parseSecretFields(text: string | null | undefined): string[] {
 function collectSecretLeaf(value: unknown, out: string[]): void {
   if (typeof value === 'string') {
     if (value.length > 0) out.push(value)
+    return
+  }
+  if (typeof value === 'number') {
+    if (Number.isFinite(value)) out.push(String(value))
+    return
+  }
+  if (typeof value === 'boolean' || typeof value === 'bigint') {
+    out.push(String(value))
     return
   }
   if (Array.isArray(value)) {
@@ -361,7 +457,7 @@ export function sanitizeAuditDetails(details: unknown, options?: RedactionMaskOp
 /** 展示用 argsSummary 派生：先拒硬禁止键，再无截断脱敏（≤8KiB，超限包装 truncated）。 */
 export function deriveArgsSummary(args: Readonly<Record<string, unknown>>, options?: RedactionMaskOptions): Record<string, unknown> {
   assertNoForbiddenKeys(args, 'args')
-  return redactArguments(args, options)
+  return redactArgumentsSafe(args, options)
 }
 
 export function parseJsonColumn<T>(text: string | null | undefined): T | undefined {
