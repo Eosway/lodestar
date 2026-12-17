@@ -256,6 +256,498 @@ describe('runtime store: schema isolation, lock and reopen', () => {
   })
 })
 
+describe('runtime store: fix-3 bounded secret masking and structural field preservation', () => {
+  it('keeps masked summaries, charts, args, audit captures, evidence and submissions within their UTF-8 size bounds', () => {
+    const db = new DatabaseSync(':memory:')
+    const s = createRuntimeStore(db)
+    try {
+      s.createRun(ACTOR, { id: 'run_1', conversationId: 'conv_1', createdAt: T0 })
+      const created = s.createOperation(ACTOR, {
+        id: 'op_1',
+        runId: 'run_1',
+        toolName: 'device.restart',
+        toolKind: 'device.command',
+        riskLevel: 'R2',
+        argsRaw: { pin: '1', note: '1 '.repeat(5000) },
+        secretFieldPaths: ['pin'],
+        createdAt: T1,
+      })
+      const argsSummary = created.operation.argsSummary ?? {}
+      expect(Buffer.byteLength(JSON.stringify(argsSummary), 'utf8')).toBeLessThanOrEqual(8 * 1024)
+      expect(argsSummary.truncated).toBe(true)
+      expect(String(argsSummary.preview)).toContain('***')
+      expect(String(argsSummary.preview)).not.toContain('"pin":"1"')
+
+      s.claimOperation(ACTOR, 'run_1', 'op_1', T1)
+      const bigX = Array.from({ length: 200 }, () => `1 ${'x'.repeat(70)}`)
+      const bigChart = {
+        kind: 'bar' as const,
+        // 掩码后标题 28000 字节（未超过 32KiB），叠加 200 个 x 点后超限，迫使包内裁剪并置 truncated。
+        title: '1 '.repeat(7000),
+        x: bigX,
+        series: [{ name: '1 series', y: bigX.map(() => 1) }],
+      }
+      const settled = s.settleOperation(ACTOR, 'run_1', 'op_1', {
+        at: T2,
+        outcome: { kind: 'succeeded', outbound: true },
+        result: { summary: '1 '.repeat(5000), chart: bigChart },
+      })
+      const outcome = settled.operation.outcome
+      expect(outcome?.kind).toBe('succeeded')
+      if (outcome?.kind === 'succeeded') {
+        const result = outcome.result
+        expect(result?.summary?.endsWith('…（截断）')).toBe(true)
+        expect(Buffer.byteLength(result?.summary ?? '', 'utf8')).toBeLessThanOrEqual(8 * 1024)
+        expect(result?.summary).not.toContain('1 ')
+        const chart = result?.chart
+        expect(chart).toBeDefined()
+        expect(chart?.kind).toBe('bar')
+        expect(chart?.truncated).toBe(true)
+        expect(chart?.title).toMatch(/^\*\*\* /)
+        expect(chart?.series[0]?.name).toBe('*** series')
+        expect(chart?.x.every((item) => typeof item === 'string' && item.startsWith('*** '))).toBe(true)
+        expect(Buffer.byteLength(JSON.stringify(chart), 'utf8')).toBeLessThanOrEqual(32 * 1024)
+      }
+
+      const audit = s.appendAudit(ACTOR, {
+        id: 'aud_big',
+        runId: 'run_1',
+        operationId: 'op_1',
+        inputVersion: 1,
+        createdAt: T2,
+        at: T2,
+        outbound: true,
+        ok: true,
+        httpStatus: 200,
+        inputHash: 'h-big',
+        elapsedMs: 1,
+        reason: 'bad 1 request',
+        logInput: true,
+        rawInput: { note: '1 '.repeat(5000) },
+        logOutput: true,
+        rawOutput: { message: '1 '.repeat(5000) },
+      })
+      expect(audit.reason).toBe('bad *** request')
+      expect(audit.input?.truncated).toBe(true)
+      expect(typeof audit.input?.value).toBe('string')
+      expect(Buffer.byteLength(String(audit.input?.value), 'utf8')).toBeLessThanOrEqual(8 * 1024)
+      expect(String(audit.input?.value).endsWith('…（截断）')).toBe(true)
+      expect(String(audit.input?.value)).not.toContain('1 ')
+      expect(audit.output?.truncated).toBe(true)
+      expect(Buffer.byteLength(String(audit.output?.value), 'utf8')).toBeLessThanOrEqual(8 * 1024)
+
+      const evidence = s.recordToolEvidence(ACTOR, {
+        id: 'ev_big',
+        runId: 'run_1',
+        operationId: 'op_1',
+        inputVersion: 1,
+        kind: 'result',
+        ok: true,
+        outbound: true,
+        reason: '1 '.repeat(200),
+        summary: '1 '.repeat(5000),
+        chart: bigChart,
+        createdAt: T2,
+      })
+      expect(evidence.summary?.endsWith('…（截断）')).toBe(true)
+      expect(Buffer.byteLength(evidence.summary ?? '', 'utf8')).toBeLessThanOrEqual(8 * 1024)
+      expect(evidence.truncated).toBe(true)
+      expect(evidence.chart?.kind).toBe('bar')
+      expect(evidence.chart?.truncated).toBe(true)
+      expect(Buffer.byteLength(JSON.stringify(evidence.chart), 'utf8')).toBeLessThanOrEqual(32 * 1024)
+      expect(evidence.reason).not.toContain('1 ')
+
+      const entry = s.appendSessionEntry(ACTOR, {
+        id: 'tr_big',
+        conversationId: 'conv_1',
+        runId: 'run_1',
+        createdAt: T3,
+        kind: 'tool_result',
+        operationId: 'op_1',
+        status: 'succeeded',
+        text: '1 '.repeat(5000),
+        chart: bigChart,
+      })
+      expect(entry.entry.kind).toBe('tool_result')
+      if (entry.entry.kind === 'tool_result') {
+        expect(entry.entry.status).toBe('succeeded')
+        expect(entry.entry.truncated).toBe(true)
+        expect(Buffer.byteLength(entry.entry.text, 'utf8')).toBeLessThanOrEqual(8 * 1024)
+        expect(entry.entry.chart?.kind).toBe('bar')
+        expect(entry.entry.chart?.truncated).toBe(true)
+        expect(Buffer.byteLength(JSON.stringify(entry.entry.chart), 'utf8')).toBeLessThanOrEqual(32 * 1024)
+      }
+
+      s.createOperation(ACTOR, {
+        id: 'op_submit',
+        runId: 'run_1',
+        toolName: 'device.restart',
+        toolKind: 'device.command',
+        riskLevel: 'R2',
+        status: 'awaiting_input',
+        argsRaw: { pin: '1' },
+        secretFieldPaths: ['pin'],
+        createdAt: T3,
+      })
+      s.openWait(ACTOR, {
+        id: 'wait_submit',
+        runId: 'run_1',
+        operationId: 'op_submit',
+        kind: 'input',
+        createdAt: T3,
+        expiresAt: EXPIRES,
+        form: { missing: ['pin'], fields: [{ path: 'pin', secret: true, schema: { type: 'string' } }] },
+      })
+      s.submitWaitInput(ACTOR, 'run_1', 'wait_submit', {
+        submissionId: 'inp_big',
+        idempotencyKey: 'op_submit',
+        inputVersion: 1,
+        values: { pin: '1', note: '1 '.repeat(5000) },
+        submittedAt: T4,
+      })
+      const valuesRow = db
+        .prepare('SELECT values_redacted FROM runtime_operation_inputs WHERE operation_id = ? AND input_version = 2')
+        .get('op_submit') as unknown as {
+        values_redacted: string
+      }
+      const parsedValues = JSON.parse(valuesRow.values_redacted) as { truncated?: boolean; preview?: string }
+      expect(Buffer.byteLength(valuesRow.values_redacted, 'utf8')).toBeLessThanOrEqual(8 * 1024)
+      expect(parsedValues.truncated).toBe(true)
+      expect(String(parsedValues.preview)).toContain('***')
+      expect(String(parsedValues.preview)).not.toContain('"pin":"1"')
+    } finally {
+      s.close()
+    }
+  })
+
+  it('preserves chart.kind and masks only display free text when the secret equals a structural enum value', () => {
+    const db = new DatabaseSync(':memory:')
+    const s = createRuntimeStore(db)
+    try {
+      s.createRun(ACTOR, { id: 'run_1', conversationId: 'conv_1', createdAt: T0 })
+      const created = s.createOperation(ACTOR, {
+        id: 'op_bar',
+        runId: 'run_1',
+        toolName: 'device.chart',
+        toolKind: 'business.command',
+        riskLevel: 'R2',
+        argsRaw: { pin: 'bar', note: 'bar payload' },
+        secretFieldPaths: ['pin'],
+        createdAt: T1,
+      })
+      expect(created.operation.argsSummary).toEqual({ pin: '***', note: '*** payload' })
+      s.claimOperation(ACTOR, 'run_1', 'op_bar', T1)
+      const settled = s.settleOperation(ACTOR, 'run_1', 'op_bar', {
+        at: T2,
+        outcome: { kind: 'succeeded', outbound: true },
+        result: {
+          summary: 'bar result summary',
+          chart: {
+            kind: 'bar',
+            title: 'bar chart title',
+            x: ['bar point', 'ok'],
+            xLabel: 'bar x',
+            yLabel: 'bar y',
+            series: [{ name: 'bar series', y: [1, 2] }],
+          },
+        },
+      })
+      const outcome = settled.operation.outcome
+      expect(outcome?.kind).toBe('succeeded')
+      if (outcome?.kind === 'succeeded') {
+        expect(outcome.result?.summary).toBe('*** result summary')
+        expect(outcome.result?.chart).toEqual({
+          kind: 'bar',
+          title: '*** chart title',
+          x: ['*** point', 'ok'],
+          xLabel: '*** x',
+          yLabel: '*** y',
+          series: [{ name: '*** series', y: [1, 2] }],
+        })
+      }
+      if (settled.event.type === 'operation.updated') {
+        expect(settled.event.payload.operation.outcome?.kind).toBe('succeeded')
+      }
+      const chartRow = db.prepare('SELECT outcome_result_chart FROM runtime_operations WHERE id = ?').get('op_bar') as unknown as {
+        outcome_result_chart: string
+      }
+      expect(JSON.parse(chartRow.outcome_result_chart).kind).toBe('bar')
+      expect(chartRow.outcome_result_chart).not.toContain('bar chart title')
+
+      const evidence = s.recordToolEvidence(ACTOR, {
+        id: 'ev_bar',
+        runId: 'run_1',
+        operationId: 'op_bar',
+        inputVersion: 1,
+        kind: 'result',
+        ok: true,
+        outbound: true,
+        reason: 'bar evidence reason',
+        summary: 'bar evidence summary',
+        chart: { kind: 'bar', title: 'bar evidence title', x: ['bar', 'plain'], series: [{ name: 'bar name', y: [1, 2] }] },
+        createdAt: T2,
+      })
+      expect(evidence.reason).toBe('*** evidence reason')
+      expect(evidence.summary).toBe('*** evidence summary')
+      expect(evidence.chart).toEqual({ kind: 'bar', title: '*** evidence title', x: ['***', 'plain'], series: [{ name: '*** name', y: [1, 2] }] })
+      const evidenceRow = db.prepare('SELECT chart_json FROM runtime_tool_evidence WHERE id = ?').get('ev_bar') as unknown as { chart_json: string }
+      expect(JSON.parse(evidenceRow.chart_json).kind).toBe('bar')
+      expect(evidenceRow.chart_json).not.toContain('bar evidence title')
+
+      const entry = s.appendSessionEntry(ACTOR, {
+        id: 'tr_bar',
+        conversationId: 'conv_1',
+        runId: 'run_1',
+        createdAt: T3,
+        kind: 'tool_result',
+        operationId: 'op_bar',
+        status: 'succeeded',
+        text: 'bar tool text',
+        chart: { kind: 'bar', title: 'bar result title', x: ['bar'], series: [{ name: 'bar name', y: [1] }] },
+      })
+      expect(entry.entry.kind).toBe('tool_result')
+      if (entry.entry.kind === 'tool_result') {
+        expect(entry.entry.text).toBe('*** tool text')
+        expect(entry.entry.chart).toEqual({ kind: 'bar', title: '*** result title', x: ['***'], series: [{ name: '*** name', y: [1] }] })
+      }
+      const page = s.listConversationEntriesForActor(ACTOR, 'conv_1')
+      const view = page.entries.find((item) => item.id === 'tr_bar')
+      expect(view?.kind).toBe('tool_result')
+      if (view?.kind === 'tool_result') expect(view.chart?.kind).toBe('bar')
+    } finally {
+      s.close()
+    }
+  })
+
+  it('preserves tool call ids, toolName and toolKind while masking argument free text for secrets such as command or op_1', () => {
+    const db = new DatabaseSync(':memory:')
+    const s = createRuntimeStore(db)
+    try {
+      s.createRun(ACTOR, { id: 'run_1', conversationId: 'conv_1', createdAt: T0 })
+      s.createOperation(ACTOR, {
+        id: 'op_1',
+        runId: 'run_1',
+        toolName: 'device.command',
+        toolKind: 'business.command',
+        riskLevel: 'R2',
+        argsRaw: { pin: 'op_1' },
+        secretFieldPaths: ['pin'],
+        createdAt: T1,
+      })
+      const message = s.appendSessionEntry(
+        ACTOR,
+        {
+          id: 'msg_1',
+          conversationId: 'conv_1',
+          runId: 'run_1',
+          createdAt: T1,
+          kind: 'assistant_message',
+          attempt: 1,
+          text: 'run command for op_1 now',
+          toolCalls: [
+            {
+              operationId: 'op_1',
+              toolCallId: 'call_1',
+              toolName: 'device.command',
+              toolKind: 'business.command',
+              arguments: { kind: 'status', status: 'pending', note: 'run command for op_1 now' },
+            },
+          ],
+        },
+        { redaction: { secretValues: ['command', 'op_1'] } }
+      )
+      expect(message.entry.kind).toBe('assistant_message')
+      if (message.entry.kind === 'assistant_message') {
+        expect(message.entry.text).toBe('run *** for *** now')
+        const call = message.entry.toolCalls[0]
+        expect(call).toMatchObject({
+          operationId: 'op_1',
+          toolCallId: 'call_1',
+          toolName: 'device.command',
+          toolKind: 'business.command',
+        })
+        expect(call?.arguments).toEqual({ kind: 'status', status: 'pending', note: 'run *** for *** now' })
+      }
+
+      s.claimOperation(ACTOR, 'run_1', 'op_1', T1)
+      s.settleOperation(ACTOR, 'run_1', 'op_1', { at: T2, outcome: { kind: 'succeeded', outbound: true } })
+      const toolResult = s.appendSessionEntry(ACTOR, {
+        id: 'tr_1',
+        conversationId: 'conv_1',
+        runId: 'run_1',
+        createdAt: T2,
+        kind: 'tool_result',
+        operationId: 'op_1',
+        status: 'succeeded',
+        text: 'op_1 done',
+      })
+      expect(toolResult.entry.kind).toBe('tool_result')
+      if (toolResult.entry.kind === 'tool_result') expect(toolResult.entry.text).toBe('*** done')
+
+      const page = s.listConversationEntriesForActor(ACTOR, 'conv_1')
+      const assistantView = page.entries.find((entry) => entry.id === 'msg_1')
+      const toolView = page.entries.find((entry) => entry.id === 'tr_1')
+      expect(assistantView?.kind).toBe('assistant_message')
+      expect(toolView?.kind).toBe('tool_result')
+      if (assistantView?.kind === 'assistant_message' && toolView?.kind === 'tool_result') {
+        const call = assistantView.toolCalls[0]
+        expect(call).toMatchObject({
+          operationId: 'op_1',
+          toolCallId: 'call_1',
+          toolName: 'device.command',
+          toolKind: 'business.command',
+        })
+        expect(call?.arguments).toEqual({ kind: 'status', status: 'pending', note: 'run *** for *** now' })
+        expect(call?.operationId).toBe(toolView.operationId)
+        expect(toolView.text).toBe('*** done')
+      }
+    } finally {
+      s.close()
+    }
+  })
+
+  it('preserves non-sensitive argument keys/enums and wait form schema structure while masking secret literals', () => {
+    const db = new DatabaseSync(':memory:')
+    const s = createRuntimeStore(db)
+    try {
+      s.createRun(ACTOR, { id: 'run_1', conversationId: 'conv_1', createdAt: T0 })
+      const rawArgs = {
+        pin: 'command',
+        alt: 'bar',
+        kind: 'bar',
+        status: 'command',
+        action: 'query',
+        mode: 'live',
+        note: 'bar command query',
+        nested: { status: 'bar', kind: 'command', note: 'bar nested command' },
+      }
+      const created = s.createOperation(ACTOR, {
+        id: 'op_struct',
+        runId: 'run_1',
+        toolName: 'device.command',
+        toolKind: 'business.command',
+        riskLevel: 'R2',
+        argsRaw: rawArgs,
+        secretFieldPaths: ['pin', 'alt'],
+        createdAt: T1,
+      })
+      const argsSummary = created.operation.argsSummary ?? {}
+      expect(Object.keys(argsSummary)).toEqual(['pin', 'alt', 'kind', 'status', 'action', 'mode', 'note', 'nested'])
+      expect(argsSummary).toEqual({
+        pin: '***',
+        alt: '***',
+        kind: 'bar',
+        status: 'command',
+        action: 'query',
+        mode: 'live',
+        note: '*** *** query',
+        nested: { status: 'bar', kind: 'command', note: '*** nested ***' },
+      })
+      expect(created.operation.toolKind).toBe('business.command')
+      expect(s.readOperationExecutionArgs(ACTOR, 'run_1', 'op_struct')).toEqual(rawArgs)
+
+      s.createOperation(ACTOR, {
+        id: 'op_form',
+        runId: 'run_1',
+        toolName: 'device.restart',
+        toolKind: 'business.command',
+        riskLevel: 'R2',
+        status: 'awaiting_input',
+        argsRaw: { pin: 'string' },
+        secretFieldPaths: ['pin'],
+        createdAt: T1,
+      })
+      const opened = s.openWait(ACTOR, {
+        id: 'wait_form',
+        runId: 'run_1',
+        operationId: 'op_form',
+        kind: 'input',
+        createdAt: T1,
+        expiresAt: EXPIRES,
+        form: {
+          missing: ['string field missing'],
+          fields: [
+            {
+              path: 'string',
+              label: 'string label',
+              secret: true,
+              schema: {
+                type: 'string',
+                title: 'string title',
+                enum: ['bar', 'string', 'ok'],
+                default: 'string',
+                properties: { string: { type: 'string', default: 'string' } },
+                required: ['string'],
+              },
+            },
+          ],
+        },
+      })
+      expect(opened.wait.kind).toBe('input')
+      if (opened.wait.kind === 'input') {
+        expect(opened.wait.form.missing).toEqual(['*** field missing'])
+        const field = opened.wait.form.fields[0]
+        expect(field?.path).toBe('string')
+        expect(field?.label).toBe('*** label')
+        expect(field?.schema.type).toBe('string')
+        expect(field?.schema.enum).toEqual(['bar', 'string', 'ok'])
+        expect(field?.schema.default).toBe('***')
+        expect(field?.schema.required).toEqual(['string'])
+        expect(field?.schema.title).toBe('*** t')
+        const properties = field?.schema.properties as Record<string, Record<string, unknown>> | undefined
+        expect(Object.keys(properties ?? {})).toEqual(['string'])
+        expect(properties?.string?.type).toBe('string')
+        expect(properties?.string?.default).toBe('***')
+      }
+    } finally {
+      s.close()
+    }
+  })
+
+  it('handles circular argument structures without stack overflow while masking free text', () => {
+    const db = new DatabaseSync(':memory:')
+    const s = createRuntimeStore(db)
+    try {
+      s.createRun(ACTOR, { id: 'run_1', conversationId: 'conv_1', createdAt: T0 })
+      const args: Record<string, unknown> = { kind: 'status', note: 'secret command payload', items: [{ note: 'command nested' }] }
+      args.self = args
+      const result = s.appendSessionEntry(
+        ACTOR,
+        {
+          id: 'msg_cycle',
+          conversationId: 'conv_1',
+          runId: 'run_1',
+          createdAt: T1,
+          kind: 'assistant_message',
+          text: 'cycle command',
+          toolCalls: [
+            {
+              operationId: 'op_cycle',
+              toolCallId: 'call_cycle',
+              toolName: 'device.command',
+              toolKind: 'business.command',
+              arguments: args,
+            },
+          ],
+        },
+        { redaction: { secretValues: ['command'] } }
+      )
+      expect(result.entry.kind).toBe('assistant_message')
+      if (result.entry.kind === 'assistant_message') {
+        const call = result.entry.toolCalls[0]
+        expect(call?.operationId).toBe('op_cycle')
+        expect(call?.arguments.self).toBe('[循环引用]')
+        expect(call?.arguments.note).toBe('secret *** payload')
+        expect(call?.arguments.kind).toBe('status')
+        const items = call?.arguments.items as readonly { note?: unknown }[] | undefined
+        expect(items?.[0]?.note).toBe('*** nested')
+      }
+    } finally {
+      s.close()
+    }
+  })
+})
+
 describe('runtime store: runs', () => {
   let store: RuntimeStore
   beforeEach(() => {

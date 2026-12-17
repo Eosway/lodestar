@@ -40,7 +40,6 @@ import {
 } from '@eosway/lodestar-spec'
 import {
   SessionEntryError,
-  TOOL_ARGUMENTS_MAX_BYTES,
   createAssistantMessageEntry,
   createSummaryEntry,
   createSystemRevisionEntry,
@@ -67,7 +66,8 @@ import {
   deriveArgsSummary,
   isPlainObject,
   keyOnlyRedaction,
-  maskStructuredLiterals,
+  maskAssistantToolCalls,
+  maskChartDisplayFields,
   normalizeSecretPaths,
   parseJsonColumn,
   parseSecretFields,
@@ -1782,10 +1782,7 @@ class InternalStore implements RuntimeStore {
         ...(input.redaction?.secretKeys === undefined ? {} : { secretKeys: input.redaction.secretKeys }),
       }
       const validationErrors = input.validationErrors === undefined ? undefined : input.validationErrors.map((item) => redactText(item, errorRedaction))
-      const redactedResult = redactFull(input.values, redaction, TOOL_ARGUMENTS_MAX_BYTES)
-      const valuesRedacted = isPlainObject(redactedResult.value)
-        ? (redactedResult.value as Record<string, unknown>)
-        : { truncated: true, preview: typeof redactedResult.value === 'string' ? redactedResult.value : String(redactedResult.value) }
+      const valuesRedacted = redactArgumentsSafe(input.values, redaction)
       this.#db
         .prepare('INSERT INTO runtime_operation_inputs (operation_id, input_version, created_at, values_redacted, values_internal) VALUES (?, ?, ?, ?, ?)')
         .run(op.id, newVersion, submittedAt, JSON.stringify(valuesRedacted), JSON.stringify(input.values))
@@ -1934,7 +1931,7 @@ class InternalStore implements RuntimeStore {
           case 'assistant_message': {
             // N-01：正文与参数先做边界安全字面量掩码，构造器只接收 key 级选项，避免短 secret 破坏 ID/时间戳/普通文本。
             const assistantText = redactText(draft.text, redaction)
-            const assistantToolCalls = maskStructuredLiterals(draft.toolCalls, redaction.secretValues)
+            const assistantToolCalls = maskAssistantToolCalls(draft.toolCalls, redaction.secretValues)
             entry = createAssistantMessageEntry(
               {
                 ...base,
@@ -1950,7 +1947,7 @@ class InternalStore implements RuntimeStore {
           case 'tool_result': {
             const effectiveRedaction = toolRedaction ?? redaction
             const toolText = redactText(draft.text, effectiveRedaction)
-            const toolChart = draft.chart === undefined ? undefined : maskStructuredLiterals(draft.chart, effectiveRedaction.secretValues)
+            const toolChart = draft.chart === undefined ? undefined : maskChartDisplayFields(draft.chart, effectiveRedaction.secretValues)
             entry = createToolResultEntry(
               {
                 ...base,

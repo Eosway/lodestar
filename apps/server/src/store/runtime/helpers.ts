@@ -1,6 +1,16 @@
+import { Buffer } from 'node:buffer'
 import { createHash } from 'node:crypto'
 
-import { redact, redactArguments, sanitizeToolChart, sanitizeToolResultText, type RedactionMaskOptions } from '@eosway/lodestar-runtime'
+import {
+  REDACT_MAX_BYTES,
+  TOOL_ARGUMENTS_MAX_BYTES,
+  TOOL_RESULT_TEXT_MAX_BYTES,
+  redact,
+  redactArguments,
+  sanitizeToolChart,
+  sanitizeToolResultText,
+  type RedactionMaskOptions,
+} from '@eosway/lodestar-runtime'
 import type { ToolChartPayload, WaitFormFieldView, WaitFormView } from '@eosway/lodestar-spec'
 
 import { RuntimeStoreError } from './errors.js'
@@ -124,59 +134,295 @@ export function maskSecretLiterals(text: string, secretValues?: readonly string[
   return out
 }
 
-/** 递归对字符串叶子应用字面量掩码（长 secret 全串、短 secret 边界安全）；数字/布尔/时间等非字符串叶子不触碰。 */
+/**
+ * 字面量掩码的保护键：ID、枚举、状态、版本/时间等结构字段即使与某个 secret 字面值相同也保持原值。
+ * 显式声明为 secret 字段的键仍由 keyOnlyRedaction / composeRedaction 的键级掩码整值掩为 '***'。
+ */
+const LITERAL_MASK_PROTECTED_KEYS: ReadonlySet<string> = new Set([
+  'id',
+  'kind',
+  'type',
+  'status',
+  'action',
+  'mode',
+  'provider',
+  'riskLevel',
+  'code',
+  'operationId',
+  'toolCallId',
+  'toolName',
+  'toolKind',
+  'runId',
+  'conversationId',
+  'waitId',
+  'decisionId',
+  'entryId',
+  'submissionId',
+  'auditId',
+  'summaryId',
+  'requestId',
+  'deviceId',
+  'device',
+  'userId',
+  'accountId',
+  'tenantId',
+  'inputVersion',
+  'lastEventSeq',
+  'seq',
+  'attempt',
+  'retryable',
+  'outbound',
+  'ok',
+  'truncated',
+  'httpStatus',
+  'elapsedMs',
+  'waitMs',
+  'createdAt',
+  'updatedAt',
+  'at',
+  'decidedAt',
+  'expiresAt',
+  'resolvedAt',
+  'submittedAt',
+  'cancelRequestedAt',
+  'generatedAt',
+  'path',
+  'secret',
+  'required',
+  'additionalProperties',
+])
+
+const TRUNCATED_SUFFIX = '…（截断）'
+
+function utf8ByteLength(text: string): number {
+  return Buffer.byteLength(text, 'utf8')
+}
+
+/** 与包内 clampTextUtf8 同语义：按码点裁剪到 UTF-8 字节上限，并追加截断后缀。 */
+function clampTextToBytes(text: string, maxBytes: number): { text: string; truncated: boolean } {
+  if (utf8ByteLength(text) <= maxBytes) return { text, truncated: false }
+  const budget = maxBytes - utf8ByteLength(TRUNCATED_SUFFIX)
+  if (budget <= 0) return { text: TRUNCATED_SUFFIX, truncated: true }
+  let used = 0
+  let end = 0
+  for (const ch of text) {
+    const bytes = utf8ByteLength(ch)
+    if (used + bytes > budget) break
+    used += bytes
+    end += ch.length
+  }
+  return { text: `${text.slice(0, end)}${TRUNCATED_SUFFIX}`, truncated: true }
+}
+
+/** 与包内 redact 的 truncateToBytes 同语义：把已序列化 JSON 文本按码点裁到字节上限并带后缀。 */
+function truncateToBytes(text: string, maxBytes: number): string {
+  const budget = maxBytes - utf8ByteLength(TRUNCATED_SUFFIX)
+  if (budget <= 0) return TRUNCATED_SUFFIX
+  let used = 0
+  let end = 0
+  for (const ch of text) {
+    const bytes = utf8ByteLength(ch)
+    if (used + bytes > budget) break
+    used += bytes
+    end += ch.length
+  }
+  return `${text.slice(0, end)}${TRUNCATED_SUFFIX}`
+}
+
+/**
+ * 递归对自由文本字符串叶子应用字面量掩码（长 secret 全串、短 secret 边界安全）；数字/布尔/时间等非字符串叶子不触碰。
+ * 结构键（见 LITERAL_MASK_PROTECTED_KEYS）整棵子树保持原值；WeakSet 防循环引用与共享引用重复展开。
+ */
 export function maskStructuredLiterals<T>(value: T, secretValues?: readonly string[]): T {
   if (secretValues === undefined || secretValues.length === 0) return value
-  const visit = (node: unknown): unknown => {
-    if (typeof node === 'string') return maskSecretLiterals(node, secretValues)
-    if (Array.isArray(node)) return node.map((item) => visit(item))
+  const seen = new WeakSet<object>()
+  const visit = (node: unknown, masked: boolean): unknown => {
+    if (typeof node === 'string') return masked ? maskSecretLiterals(node, secretValues) : node
+    if (Array.isArray(node)) {
+      if (seen.has(node)) return '[循环引用]'
+      seen.add(node)
+      return node.map((item) => visit(item, masked))
+    }
     if (node !== null && typeof node === 'object') {
       if (node instanceof Date) return node
+      if (seen.has(node)) return '[循环引用]'
+      seen.add(node)
       const out: Record<string, unknown> = {}
-      for (const [key, item] of Object.entries(node as Record<string, unknown>)) out[key] = visit(item)
+      for (const [key, item] of Object.entries(node as Record<string, unknown>)) {
+        out[key] = visit(item, masked && !LITERAL_MASK_PROTECTED_KEYS.has(key))
+      }
       return out
     }
     return node
   }
-  return visit(value) as T
+  return visit(value, true) as T
 }
 
-/** 自由文本脱敏：先 key 级/手机号/Bearer 掩码，再叠加边界安全的字面量掩码。 */
+function redactUnlimitedKeyOnly(value: unknown, options?: RedactionMaskOptions): unknown {
+  return redact(value, { ...keyOnlyRedaction(options), maxBytes: Number.MAX_SAFE_INTEGER }).value
+}
+
+/** 自由文本脱敏：先做边界安全字面量掩码，再 key 级/手机号/Bearer 掩码，最后补一次字面量掩码覆盖掩码产生的残余秘密；无长度限制由调用点决定出口上限。 */
 export function redactText(text: string, options?: RedactionMaskOptions): string {
-  const result = redact(text, { ...keyOnlyRedaction(options), maxBytes: Number.MAX_SAFE_INTEGER })
-  const base = typeof result.value === 'string' ? result.value : String(result.value)
-  return maskSecretLiterals(base, options?.secretValues)
+  const secretValues = options?.secretValues
+  const pre = maskSecretLiterals(text, secretValues)
+  const redacted = redactUnlimitedKeyOnly(pre, options)
+  const base = typeof redacted === 'string' ? redacted : String(redacted)
+  return maskSecretLiterals(base, secretValues)
 }
 
-/** 重新脱敏任意 JSON 值（不截断为字符串时保留结构；超限时由 redact 统一处理），字面量只走边界安全策略。 */
+/** 重新脱敏任意 JSON 值（不截断为字符串时保留对象形状）：掩码 → key 级/手机号/Bearer 掩码 → 再掩码。 */
 export function redactValue(value: unknown, options?: RedactionMaskOptions): unknown {
-  const result = redact(value, { ...keyOnlyRedaction(options), maxBytes: Number.MAX_SAFE_INTEGER })
-  return maskStructuredLiterals(result.value, options?.secretValues)
+  const secretValues = options?.secretValues
+  const pre = maskStructuredLiterals(value, secretValues)
+  const redacted = redactUnlimitedKeyOnly(pre, options)
+  return maskStructuredLiterals(redacted, secretValues)
 }
 
-/** 与包内 redact(value, options) 同语义（默认 8KiB 截断）但字面量只走边界安全策略。 */
+/**
+ * 与包内 redact(value, options) 同语义（默认 8KiB 截断）：先掩码再以最终序列化结果判定/裁剪，
+ * 保证截断后的 string 值 UTF-8 字节数 ≤ maxBytes 且 truncated 重新计算。
+ */
 export function redactFull(value: unknown, options?: RedactionMaskOptions, maxBytes?: number): { value: unknown; truncated: boolean } {
-  const result = redact(value, { ...keyOnlyRedaction(options), ...(maxBytes === undefined ? {} : { maxBytes }) })
-  return { value: maskStructuredLiterals(result.value, options?.secretValues), truncated: result.truncated }
+  const limit = maxBytes ?? REDACT_MAX_BYTES
+  const secretValues = options?.secretValues
+  const pre = maskStructuredLiterals(value, secretValues)
+  const redacted = redactUnlimitedKeyOnly(pre, options)
+  const post = maskStructuredLiterals(redacted, secretValues)
+  const serialized = JSON.stringify(post)
+  const text = serialized === undefined ? 'null' : serialized
+  if (utf8ByteLength(text) <= limit) return { value: post, truncated: false }
+  return { value: truncateToBytes(text, limit), truncated: true }
 }
 
-/** 工具参数记录脱敏：key 级掩码 + 8KiB 截断包装，再对字符串叶子做边界安全字面量掩码。 */
+/** 把序列化文本裁到使 JSON.stringify({truncated:true, preview}) 的 UTF-8 字节数 ≤ limit 的最大前缀（含截断后缀）。 */
+function fitPreviewWrapper(serialized: string, limit: number): string {
+  const points = Array.from(serialized)
+  const measure = (count: number): number =>
+    utf8ByteLength(JSON.stringify({ truncated: true, preview: `${points.slice(0, count).join('')}${TRUNCATED_SUFFIX}` }))
+  let low = 0
+  let high = points.length
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2)
+    if (measure(mid) <= limit) low = mid
+    else high = mid - 1
+  }
+  return `${points.slice(0, low).join('')}${TRUNCATED_SUFFIX}`
+}
+
+/**
+ * 工具参数记录脱敏：先边界安全掩码 + key 级掩码，再按最终序列化字节判定。
+ * 未超限返回结构对象（JSON 字节 ≤ TOOL_ARGUMENTS_MAX_BYTES）；超限返回 {truncated:true,preview} 且整个对象 JSON 字节 ≤ 上限。
+ */
 export function redactArgumentsSafe(args: Readonly<Record<string, unknown>>, options?: RedactionMaskOptions): Record<string, unknown> {
-  const base = redactArguments(args, keyOnlyRedaction(options))
-  return maskStructuredLiterals(base, options?.secretValues)
+  if (!isPlainObject(args)) {
+    // 保持包内 redactArguments 对非 plain 入参的错误语义。
+    return redactArguments(args, keyOnlyRedaction(options))
+  }
+  const secretValues = options?.secretValues
+  const pre = maskStructuredLiterals(args, secretValues)
+  const redacted = redactUnlimitedKeyOnly(pre, options)
+  const post = maskStructuredLiterals(redacted, secretValues) as Record<string, unknown>
+  const serialized = JSON.stringify(post)
+  const text = serialized === undefined ? 'null' : serialized
+  if (utf8ByteLength(text) <= TOOL_ARGUMENTS_MAX_BYTES) return post
+  return { truncated: true, preview: fitPreviewWrapper(text, TOOL_ARGUMENTS_MAX_BYTES) }
 }
 
-/** 工具结果摘要脱敏：先 key 级 + 8KiB 截断，再对剩余正文做边界安全字面量掩码。 */
+/** 工具结果摘要脱敏：先掩码 → 包内 key 级/手机号掩码并 8KiB 截断 → 再掩码 → 最终字节重新 clamp 并重算 truncated。 */
 export function sanitizeMaskedSummary(text: string, options?: RedactionMaskOptions): { readonly text: string; readonly truncated: boolean } {
-  const sanitized = sanitizeToolResultText(text, keyOnlyRedaction(options))
-  return { text: maskSecretLiterals(sanitized.text, options?.secretValues), truncated: sanitized.truncated }
+  const secretValues = options?.secretValues
+  const pre = maskSecretLiterals(text, secretValues)
+  const sanitized = sanitizeToolResultText(pre, keyOnlyRedaction(options))
+  const post = maskSecretLiterals(sanitized.text, secretValues)
+  if (post === sanitized.text) return { text: sanitized.text, truncated: sanitized.truncated }
+  const final = clampTextToBytes(post, TOOL_RESULT_TEXT_MAX_BYTES)
+  return { text: final.text, truncated: sanitized.truncated || final.truncated }
 }
 
-/** 图表脱敏：包内裁剪/键级掩码后，再对标题/标签等字符串做边界安全字面量掩码。 */
+/** 图表展示字段的字面量掩码：只改 title/xLabel/yLabel、x 字符串项、series[].name；kind/y/truncated 等结构字段保持原值。 */
+export function maskChartDisplayFields<T>(chart: T, secretValues?: readonly string[]): T {
+  if (secretValues === undefined || secretValues.length === 0) return chart
+  if (!isPlainObject(chart)) return chart
+  let changed = false
+  const out: Record<string, unknown> = { ...chart }
+  for (const key of ['title', 'xLabel', 'yLabel'] as const) {
+    const value = out[key]
+    if (typeof value !== 'string') continue
+    const masked = maskSecretLiterals(value, secretValues)
+    if (masked !== value) {
+      out[key] = masked
+      changed = true
+    }
+  }
+  if (Array.isArray(out.x)) {
+    let xChanged = false
+    const x = out.x.map((item) => {
+      if (typeof item !== 'string') return item
+      const masked = maskSecretLiterals(item, secretValues)
+      if (masked !== item) xChanged = true
+      return masked
+    })
+    if (xChanged) {
+      out.x = x
+      changed = true
+    }
+  }
+  if (Array.isArray(out.series)) {
+    let seriesChanged = false
+    const series = out.series.map((item) => {
+      if (!isPlainObject(item) || typeof item.name !== 'string') return item
+      const masked = maskSecretLiterals(item.name, secretValues)
+      if (masked === item.name) return item
+      seriesChanged = true
+      return { ...item, name: masked }
+    })
+    if (seriesChanged) {
+      out.series = series
+      changed = true
+    }
+  }
+  return changed ? (out as T) : chart
+}
+
+/**
+ * 图表脱敏：先对展示字段做边界安全掩码，再由包内 sanitizeToolChart 校验/裁剪到 32KiB（置 truncated），
+ * 复查 key 级掩码可能产生的残余 secret 后再次 clamp；结构字段 kind 永不改写。
+ */
 export function sanitizeMaskedChart(chart: ToolChartPayload, options?: RedactionMaskOptions): ToolChartPayload | undefined {
-  const sanitized = sanitizeToolChart(chart, keyOnlyRedaction(options))
-  if (sanitized === undefined) return undefined
-  return maskStructuredLiterals(sanitized, options?.secretValues)
+  const secretValues = options?.secretValues
+  const pre = maskChartDisplayFields(chart, secretValues)
+  const first = sanitizeToolChart(pre, keyOnlyRedaction(options))
+  if (first === undefined) return undefined
+  const post = maskChartDisplayFields(first, secretValues)
+  if (post === first) return first
+  return sanitizeToolChart(post, keyOnlyRedaction(options))
+}
+
+/**
+ * 助手消息 toolCalls 的参数区定向掩码：只处理 arguments/argsSummary/argsRedacted 中的自由文本/参数值，
+ * operationId/toolCallId/toolName/toolKind 等配对与结构字段保持原值。
+ */
+export function maskAssistantToolCalls<T extends { readonly arguments?: unknown; readonly argsSummary?: unknown; readonly argsRedacted?: unknown }>(
+  toolCalls: readonly T[],
+  secretValues?: readonly string[]
+): T[] {
+  if (secretValues === undefined || secretValues.length === 0) return [...toolCalls]
+  return toolCalls.map((call) => {
+    if (!isPlainObject(call)) return call
+    let changed = false
+    const out: Record<string, unknown> = { ...call }
+    for (const key of ['arguments', 'argsSummary', 'argsRedacted'] as const) {
+      const value = out[key]
+      if (!isPlainObject(value)) continue
+      const masked = maskStructuredLiterals(value, secretValues)
+      if (masked !== value) {
+        out[key] = masked
+        changed = true
+      }
+    }
+    return changed ? (out as T) : call
+  })
 }
 
 /** 仓储层额外按凭据掩码的键名（不依赖 packages 的默认词表）：pin/otp 类字段即使未在 secretFieldPaths 声明也掩码。 */
@@ -210,7 +456,7 @@ export function parseSecretFields(text: string | null | undefined): string[] {
   }
 }
 
-function collectSecretLeaf(value: unknown, out: string[]): void {
+function collectSecretLeaf(value: unknown, out: string[], seen: WeakSet<object> = new WeakSet()): void {
   if (typeof value === 'string') {
     if (value.length > 0) out.push(value)
     return
@@ -223,8 +469,10 @@ function collectSecretLeaf(value: unknown, out: string[]): void {
     out.push(String(value))
     return
   }
-  if (Array.isArray(value)) {
-    for (const item of value) collectSecretLeaf(item, out)
+  if (Array.isArray(value) || isPlainObject(value)) {
+    if (seen.has(value)) return
+    seen.add(value)
+    for (const item of Array.isArray(value) ? value : Object.values(value)) collectSecretLeaf(item, out, seen)
   }
 }
 
@@ -337,7 +585,8 @@ function sanitizeFieldSchemaValue(raw: unknown, options: RedactionMaskOptions | 
     if (value === undefined) continue
     switch (key) {
       case 'type': {
-        if (typeof value === 'string') out.type = redactText(value, options)
+        // schema 类型是结构枚举，不做字面量掩码（避免 secret 恰为 'string' 时改写为 '***'）。
+        if (typeof value === 'string') out.type = value
         break
       }
       case 'title': {
@@ -352,7 +601,7 @@ function sanitizeFieldSchemaValue(raw: unknown, options: RedactionMaskOptions | 
         if (Array.isArray(value)) {
           out.enum = value
             .filter((item) => item === null || typeof item === 'string' || typeof item === 'number' || typeof item === 'boolean')
-            .map((item) => (typeof item === 'string' ? redactText(item, options) : item))
+            .map((item) => item)
         }
         break
       }
@@ -370,7 +619,8 @@ function sanitizeFieldSchemaValue(raw: unknown, options: RedactionMaskOptions | 
         if (isPlainObject(value)) {
           const properties: Record<string, Record<string, unknown>> = {}
           for (const [name, child] of Object.entries(value)) {
-            properties[redactText(name, options)] = sanitizeFieldSchemaValue(child, options, depth + 1)
+            // 属性名是字段结构标识，不改写；其下的自由文本值仍按字段定义脱敏。
+            properties[name] = sanitizeFieldSchemaValue(child, options, depth + 1)
           }
           out.properties = properties
         }
@@ -378,7 +628,7 @@ function sanitizeFieldSchemaValue(raw: unknown, options: RedactionMaskOptions | 
       }
       case 'required': {
         if (Array.isArray(value)) {
-          out.required = value.filter((item): item is string => typeof item === 'string').map((item) => redactText(item, options))
+          out.required = value.filter((item): item is string => typeof item === 'string')
         }
         break
       }
@@ -409,7 +659,8 @@ export function sanitizeWaitForm(form: WaitFormInput, options?: RedactionMaskOpt
       throw new RuntimeStoreError('invalid_input', 'wait.form.fields[].label must be a string')
     }
     return {
-      path: redactText(path, options),
+      // 字段路径是表单结构标识（与 missing/submit 键对齐），不改写。
+      path,
       ...(field.label === undefined ? {} : { label: redactText(field.label, options) }),
       required: true as const,
       schema,
