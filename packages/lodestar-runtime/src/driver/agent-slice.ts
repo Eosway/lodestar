@@ -1,7 +1,7 @@
 import { Agent, type AgentEvent, type AgentTool, type StreamFn, type ThinkingLevel } from '@earendil-works/pi-agent-core'
 import { getCurrentSystemPrompt, getCurrentTools } from '@earendil-works/pi-ai'
 import type { Api, AssistantMessage, Message, Model, Tool, TranscriptContext } from '@earendil-works/pi-ai'
-import { ERROR_CODES, type ErrorCode, type ToolChartPayload } from '@eosway/lodestar-spec'
+import { ERROR_CODES, type ErrorCode, type ToolChartPayload, type TransientDeltaFrame } from '@eosway/lodestar-spec'
 
 import type { AssistantPrivateState, ProjectionSnapshot } from '../session/index.js'
 
@@ -175,6 +175,15 @@ export interface AgentSliceCoordinatorPort {
   reportFact(fact: AgentSliceFact): void | Promise<void>
 }
 
+/**
+ * W3d 可选瞬态 delta 观察端口：只接收真实 pi text_delta 的逐字增量，
+ * 不进入协调器事实链、不落库、不产生持久条目。
+ */
+export interface AgentSliceDeltaObserver {
+  /** 观察一次文本增量；同步抛错由 Driver 捕获并计数，不得影响循环/持久化。 */
+  onDelta(frame: TransientDeltaFrame): void
+}
+
 export interface AgentSliceCommand {
   /** W1b 已确认的完整投影快照；Driver 原样交给 pi，不改写历史文本。 */
   readonly projection: ProjectionSnapshot
@@ -191,6 +200,12 @@ export interface AgentSliceCommand {
   readonly signal?: AbortSignal
   readonly sessionId?: string
   readonly thinkingLevel?: ThinkingLevel
+  /** run 上下文标识；配置 deltaObserver 时必填，只用于瞬态帧，不写回持久事实。 */
+  readonly runId?: string
+  /** 可选本次 driver 片段 attempt 标识；仅用于瞬态诊断帧。 */
+  readonly attemptId?: string
+  /** 可选瞬态 delta 观察端口；未配置时行为与 W2a 默认完全一致。 */
+  readonly deltaObserver?: AgentSliceDeltaObserver
 }
 
 export type AgentSliceResultStatus = 'turn' | 'model_length' | 'model_error' | 'aborted'
@@ -205,6 +220,8 @@ export interface AgentSliceResult {
   readonly discardedPlaceholderToolResults: number
   readonly agentEnded: boolean
   readonly errorMessage?: string
+  /** 仅配置 deltaObserver 时出现：观察者抛错被隔离的次数（不影响循环/持久化）。 */
+  readonly deltaObserverErrors?: number
 }
 
 export type AgentSliceContractErrorCode =
@@ -222,6 +239,7 @@ export type AgentSliceContractErrorCode =
   | 'projection_model_mismatch'
   | 'duplicate_tool_call_id'
   | 'request_tool_call_mismatch'
+  | 'invalid_delta_port'
 
 export class AgentSliceContractError extends Error {
   readonly code: AgentSliceContractErrorCode
@@ -482,8 +500,13 @@ type BatchPlan =
 export class PiAgentSliceDriver implements AgentSliceDriver {
   async run(command: AgentSliceCommand): Promise<AgentSliceResult> {
     validateCommand(command)
+    const deltaObserver = command.deltaObserver
+    const deltaRunId = command.runId
+    const deltaAttemptId = command.attemptId
+    let deltaObserverErrors = 0
+    const deltaStats = (): { readonly deltaObserverErrors?: number } => (deltaObserver === undefined ? {} : { deltaObserverErrors })
     if (command.signal?.aborted === true) {
-      return { status: 'aborted', requests: [], discardedPlaceholderToolResults: 0, agentEnded: false }
+      return { status: 'aborted', requests: [], discardedPlaceholderToolResults: 0, agentEnded: false, ...deltaStats() }
     }
 
     const projection = command.projection
@@ -500,10 +523,51 @@ export class PiAgentSliceDriver implements AgentSliceDriver {
     let finalAssistant: AssistantMessage | undefined
     let totalToolResultMessages = 0
     let agentEnded = false
+    let deltaPermanentlyClosed = false
+    let deltaOpen = false
+    let assistantMessageOrdinal = 0
+    let activeDeltaMessageId: string | undefined
     const pendingReports: Promise<void>[] = []
     const report = (fact: AgentSliceFact): void => {
       const pending = command.coordinator.reportFact(fact)
       if (pending !== undefined) pendingReports.push(Promise.resolve(pending))
+    }
+
+    const emitTransientDelta = (text: unknown): void => {
+      if (
+        deltaObserver === undefined ||
+        deltaRunId === undefined ||
+        deltaPermanentlyClosed ||
+        !deltaOpen ||
+        activeDeltaMessageId === undefined ||
+        typeof text !== 'string' ||
+        text.length === 0
+      ) {
+        return
+      }
+      const frame: TransientDeltaFrame = {
+        v: 2,
+        type: 'message.delta',
+        runId: deltaRunId,
+        messageId: activeDeltaMessageId,
+        text,
+        ...(deltaAttemptId === undefined ? {} : { attemptId: deltaAttemptId }),
+      }
+      Object.freeze(frame)
+      try {
+        const maybePending = deltaObserver.onDelta(frame) as unknown
+        if (
+          maybePending !== null &&
+          (typeof maybePending === 'object' || typeof maybePending === 'function') &&
+          typeof (maybePending as { then?: unknown }).then === 'function'
+        ) {
+          void Promise.resolve(maybePending).catch(() => {
+            deltaObserverErrors += 1
+          })
+        }
+      } catch {
+        deltaObserverErrors += 1
+      }
     }
 
     command.toolBoundary.bindLoadout?.(cloneTools.map((tool) => tool.name))
@@ -658,8 +722,34 @@ export class PiAgentSliceDriver implements AgentSliceDriver {
     })
 
     // 仅观察生命周期事实；agent_end 不写任何 run 终态、不调用协调器结算。
-    agent.subscribe((event: AgentEvent) => {
-      if (event.type === 'agent_end') agentEnded = true
+    const unsubscribe = agent.subscribe((event: AgentEvent) => {
+      if (event.type === 'message_start') {
+        if (event.message.role === 'assistant' && deltaObserver !== undefined && !deltaPermanentlyClosed) {
+          assistantMessageOrdinal += 1
+          activeDeltaMessageId =
+            deltaAttemptId === undefined
+              ? `${deltaRunId ?? ''}:message:${assistantMessageOrdinal}`
+              : `${deltaRunId ?? ''}:${deltaAttemptId}:message:${assistantMessageOrdinal}`
+          deltaOpen = true
+        }
+      }
+      if (event.type === 'message_update' && event.assistantMessageEvent.type === 'text_delta') {
+        emitTransientDelta(event.assistantMessageEvent.delta)
+      }
+      if (event.type === 'message_end' && event.message.role === 'assistant') {
+        deltaOpen = false
+        activeDeltaMessageId = undefined
+      }
+      if (event.type === 'turn_end') {
+        deltaOpen = false
+        activeDeltaMessageId = undefined
+      }
+      if (event.type === 'agent_end') {
+        agentEnded = true
+        deltaOpen = false
+        deltaPermanentlyClosed = true
+        activeDeltaMessageId = undefined
+      }
       if (event.type === 'message_end') {
         if (event.message.role === 'assistant') finalAssistant = event.message
         if (event.message.role === 'toolResult') totalToolResultMessages += 1
@@ -675,6 +765,10 @@ export class PiAgentSliceDriver implements AgentSliceDriver {
       await agent.waitForIdle()
     } finally {
       command.signal?.removeEventListener('abort', abortAgent)
+      unsubscribe()
+      deltaOpen = false
+      deltaPermanentlyClosed = true
+      activeDeltaMessageId = undefined
     }
 
     if (hookContractError !== undefined) throw hookContractError
@@ -701,6 +795,7 @@ export class PiAgentSliceDriver implements AgentSliceDriver {
         requests,
         discardedPlaceholderToolResults,
         agentEnded,
+        ...deltaStats(),
         ...(errorMessage === undefined ? {} : { errorMessage }),
       }
     }
@@ -715,6 +810,7 @@ export class PiAgentSliceDriver implements AgentSliceDriver {
         discardedPlaceholderToolResults,
         agentEnded,
         errorMessage,
+        ...deltaStats(),
       }
     }
 
@@ -761,6 +857,7 @@ export class PiAgentSliceDriver implements AgentSliceDriver {
       requests,
       discardedPlaceholderToolResults,
       agentEnded,
+      ...deltaStats(),
     }
   }
 }
@@ -807,5 +904,19 @@ function validateCommand(command: AgentSliceCommand): void {
   }
   if (!isPlainObject(command.coordinator) || typeof command.coordinator.reportFact !== 'function') {
     throw new AgentSliceContractError('invalid_projection', 'command.coordinator.reportFact is required')
+  }
+  if (command.runId !== undefined && (typeof command.runId !== 'string' || command.runId.trim().length === 0)) {
+    throw new AgentSliceContractError('invalid_delta_port', 'command.runId must be a non-empty string when present')
+  }
+  if (command.attemptId !== undefined && (typeof command.attemptId !== 'string' || command.attemptId.trim().length === 0)) {
+    throw new AgentSliceContractError('invalid_delta_port', 'command.attemptId must be a non-empty string when present')
+  }
+  if (command.deltaObserver !== undefined) {
+    if (typeof command.runId !== 'string' || command.runId.trim().length === 0) {
+      throw new AgentSliceContractError('invalid_delta_port', 'command.runId is required when deltaObserver is configured')
+    }
+    if (!isPlainObject(command.deltaObserver) || typeof command.deltaObserver.onDelta !== 'function') {
+      throw new AgentSliceContractError('invalid_delta_port', 'command.deltaObserver.onDelta must be a function')
+    }
   }
 }

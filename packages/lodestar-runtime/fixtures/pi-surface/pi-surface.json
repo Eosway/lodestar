@@ -124,6 +124,7 @@
     "note": "pi 只允许出现在 allowedFiles（生产）与 allowedTestFiles（测试替身）；其他包一律不得 import @earendil-works/*。",
     "allowedTestFiles": [
       "test/driver-contract.test.ts",
+      "test/driver-delta.test.ts",
       "test/governance-boundary.test.ts",
       "test/loop.test.ts",
       "test/translate.test.ts",
@@ -337,9 +338,9 @@
       "symbol": "AgentEvent",
       "kind": "type",
       "status": "used",
-      "purpose": "循环事件，转换为运行时事件",
-      "usedAt": ["src/stream/translate.ts"],
-      "impact": "用于把 pi 事件映射为 SSE 事件",
+      "purpose": "循环事件，转换为运行时事件；W3d 驱动从 message_update 的 assistantMessageEvent.text_delta 提取瞬态 delta",
+      "usedAt": ["src/stream/translate.ts", "src/driver/agent-slice.ts"],
+      "impact": "用于把 pi 事件映射为 SSE 事件；事件形状或 message_update/text_delta 语义变化会影响 W3d 瞬态增量映射",
       "replaceable": "中"
     },
     {

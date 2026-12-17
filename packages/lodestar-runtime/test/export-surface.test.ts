@@ -7,6 +7,7 @@ import type {
   AgentSliceCommand,
   AgentSliceContractErrorCode,
   AgentSliceCoordinatorPort,
+  AgentSliceDeltaObserver,
   AgentSliceDriver,
   AgentSliceFact,
   AgentSliceModelToolCallFact,
@@ -160,6 +161,7 @@ function describeSurface(input: {
   agentslicecommand?: AgentSliceCommand
   agentslicecontracterrorcode?: AgentSliceContractErrorCode
   agentslicecoordinatorport?: AgentSliceCoordinatorPort
+  agentslicedeltaobserver?: AgentSliceDeltaObserver
   agentslicedriver?: AgentSliceDriver
   agentslicefact?: AgentSliceFact
   agentslicemodeltoolcallfact?: AgentSliceModelToolCallFact
@@ -414,6 +416,7 @@ describe('package export surface', () => {
       'agentslicecommand',
       'agentslicecontracterrorcode',
       'agentslicecoordinatorport',
+      'agentslicedeltaobserver',
       'agentslicedriver',
       'agentslicefact',
       'agentslicemodeltoolcallfact',
@@ -548,7 +551,7 @@ describe('package export surface', () => {
       'userinputentry',
       'userinputentryinput',
     ]
-    expect(known).toHaveLength(138)
+    expect(known).toHaveLength(139)
   })
 
   it('keeps endpointKey out of the package root', () => {
