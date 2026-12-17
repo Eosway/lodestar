@@ -606,7 +606,7 @@ describe('runtime store: fix-3 bounded secret masking and structural field prese
     }
   })
 
-  it('preserves non-sensitive argument keys/enums and wait form schema structure while masking secret literals', () => {
+  it('preserves generic argument keys and field-directed wait form schema structure while masking all secret-bearing string leaves', () => {
     const db = new DatabaseSync(':memory:')
     const s = createRuntimeStore(db)
     try {
@@ -636,13 +636,15 @@ describe('runtime store: fix-3 bounded secret masking and structural field prese
       expect(argsSummary).toEqual({
         pin: '***',
         alt: '***',
-        kind: 'bar',
-        status: 'command',
+        kind: '***',
+        status: '***',
         action: 'query',
         mode: 'live',
         note: '*** *** query',
-        nested: { status: 'bar', kind: 'command', note: '*** nested ***' },
+        nested: { status: '***', kind: '***', note: '*** nested ***' },
       })
+      expect(JSON.stringify(argsSummary)).not.toContain('bar')
+      expect(JSON.stringify(argsSummary)).not.toContain('command')
       expect(created.operation.toolKind).toBe('business.command')
       expect(s.readOperationExecutionArgs(ACTOR, 'run_1', 'op_struct')).toEqual(rawArgs)
 
@@ -693,7 +695,7 @@ describe('runtime store: fix-3 bounded secret masking and structural field prese
         expect(field?.schema.enum).toEqual(['bar', 'string', 'ok'])
         expect(field?.schema.default).toBe('***')
         expect(field?.schema.required).toEqual(['string'])
-        expect(field?.schema.title).toBe('*** t')
+        expect(field?.schema.title).toBe('*** titl')
         const properties = field?.schema.properties as Record<string, Record<string, unknown>> | undefined
         expect(Object.keys(properties ?? {})).toEqual(['string'])
         expect(properties?.string?.type).toBe('string')
@@ -3594,6 +3596,461 @@ describe('runtime store: fix-2 short/numeric secret masking and tool_result stat
       // 只落库了 5 条匹配终态的条目；所有被拒尝试均未写入。
       const ids = s.listConversationEntriesForActor(ACTOR, 'conv_1').entries.map((entry) => entry.id)
       expect(ids).toEqual(['tr_succ_ok', 'tr_fail_ok', 'tr_rej_ok', 'tr_exp_ok', 'tr_cancel_ok'])
+    } finally {
+      s.close()
+    }
+  })
+})
+
+describe('runtime store: fix-4 literal masking coverage and form masking order', () => {
+  it('masks secret literals in every generic argument, wait, audit, evidence and session payload while preserving structural keys', () => {
+    const logs: string[] = []
+    const logger: RuntimeStoreLogger = { warn: (fields, message) => logs.push(JSON.stringify({ fields, message })) }
+    const db = new DatabaseSync(':memory:')
+    const s = createRuntimeStore(db, { logger })
+    try {
+      const SECRET = 'S3cr3t-Token-7f3a9'
+      s.createRun(ACTOR, { id: 'run_1', conversationId: 'conv_1', createdAt: T0 })
+      const argsRaw = {
+        token: SECRET,
+        path: `/api/v1/${SECRET}/refresh`,
+        device: `sensor ${SECRET}`,
+        status: SECRET,
+        action: SECRET,
+        mode: SECRET,
+        code: SECRET,
+        kind: 'provider_error',
+        note: `note ${SECRET}`,
+      }
+      const created = s.createOperation(ACTOR, {
+        id: 'op_1',
+        runId: 'run_1',
+        toolName: 'device.restart',
+        toolKind: 'device.command',
+        riskLevel: 'R2',
+        argsRaw,
+        secretFieldPaths: ['token'],
+        createdAt: T1,
+      })
+      const argsSummary = created.operation.argsSummary ?? {}
+      expect(Object.keys(argsSummary)).toEqual(['token', 'path', 'device', 'status', 'action', 'mode', 'code', 'kind', 'note'])
+      expect(argsSummary).toEqual({
+        token: '***',
+        path: '/api/v1/***/refresh',
+        device: 'sensor ***',
+        status: '***',
+        action: '***',
+        mode: '***',
+        code: '***',
+        kind: 'provider_error',
+        note: 'note ***',
+      })
+      expect(JSON.stringify(created)).not.toContain(SECRET)
+      expect(JSON.stringify(created.event.payload)).not.toContain(SECRET)
+      if (created.event.type === 'operation.updated') {
+        expect(created.event.payload.operation.id).toBe('op_1')
+        expect(created.event.payload.operation.status).toBe('ready')
+        expect(created.event.payload.operation.toolKind).toBe('device.command')
+        expect(created.event.payload.operation.argsSummary).toEqual(argsSummary)
+      }
+      expect(JSON.stringify(s.getOperation(ACTOR, 'run_1', 'op_1'))).not.toContain(SECRET)
+      expect(JSON.stringify(s.listOperations(ACTOR, 'run_1'))).not.toContain(SECRET)
+      const operationRow = db.prepare('SELECT args_summary FROM runtime_operations WHERE id = ?').get('op_1') as unknown as {
+        args_summary: string
+      }
+      expect(operationRow.args_summary).not.toContain(SECRET)
+
+      // 审批等待：summary 与 argsRedacted 的自由文本全部掩码，等待结构字段保持原值
+      s.createOperation(ACTOR, {
+        id: 'op_2',
+        runId: 'run_1',
+        toolName: 'device.restart',
+        toolKind: 'device.command',
+        riskLevel: 'R3',
+        status: 'awaiting_approval',
+        argsRaw,
+        secretFieldPaths: ['token'],
+        createdAt: T1,
+      })
+      const approval = s.openWait(ACTOR, {
+        id: 'wait_2',
+        runId: 'run_1',
+        operationId: 'op_2',
+        kind: 'approval',
+        createdAt: T1,
+        expiresAt: EXPIRES,
+        summary: `confirm ${SECRET}`,
+        argsRedacted: {
+          path: `/dialog/${SECRET}`,
+          device: `sensor ${SECRET}`,
+          status: SECRET,
+          note: `note ${SECRET}`,
+          kind: 'provider_error',
+        },
+        card: 'transition',
+      })
+      expect(JSON.stringify(approval)).not.toContain(SECRET)
+      if (approval.wait.kind === 'approval') {
+        expect(approval.wait.summary).toBe('confirm ***')
+        expect(approval.wait.card).toBe('transition')
+        expect(approval.wait.argsRedacted).toEqual({
+          path: '/dialog/***',
+          device: 'sensor ***',
+          status: '***',
+          note: 'note ***',
+          kind: 'provider_error',
+        })
+      }
+      const waitRow = db.prepare('SELECT summary, args_redacted FROM runtime_waits WHERE id = ?').get('wait_2') as unknown as {
+        summary: string
+        args_redacted: string
+      }
+      expect(JSON.stringify(waitRow)).not.toContain(SECRET)
+
+      // 输入提交：values_redacted 的通用字段全部掩码，结构化状态/操作快照不受短/长 secret 影响
+      s.createOperation(ACTOR, {
+        id: 'op_3',
+        runId: 'run_1',
+        toolName: 'device.restart',
+        toolKind: 'device.command',
+        riskLevel: 'R2',
+        status: 'awaiting_input',
+        argsRaw: { token: SECRET },
+        secretFieldPaths: ['token'],
+        createdAt: T1,
+      })
+      s.openWait(ACTOR, {
+        id: 'wait_3',
+        runId: 'run_1',
+        operationId: 'op_3',
+        kind: 'input',
+        createdAt: T1,
+        expiresAt: EXPIRES,
+        form: { missing: ['token'], fields: [{ path: 'token', label: 'token', secret: true, schema: { type: 'string' } }] },
+      })
+      const submitted = s.submitWaitInput(ACTOR, 'run_1', 'wait_3', {
+        submissionId: 'inp_1',
+        idempotencyKey: 'op_3',
+        inputVersion: 1,
+        values: {
+          token: SECRET,
+          path: `/val/${SECRET}`,
+          device: `sensor ${SECRET}`,
+          status: SECRET,
+          note: `note ${SECRET}`,
+          kind: 'provider_error',
+        },
+        submittedAt: T2,
+      })
+      expect(JSON.stringify(submitted)).not.toContain(SECRET)
+      if (submitted.wait.kind === 'input') expect(submitted.wait.status).toBe('submitted')
+      expect(submitted.submission.operationStatus).toBe('ready')
+      expect(submitted.operation.status).toBe('ready')
+      const inputRow = db
+        .prepare('SELECT values_redacted FROM runtime_operation_inputs WHERE operation_id = ? AND input_version = 2')
+        .get('op_3') as unknown as { values_redacted: string }
+      expect(inputRow.values_redacted).not.toContain(SECRET)
+      expect(JSON.parse(inputRow.values_redacted)).toEqual({
+        token: '***',
+        path: '/val/***',
+        device: 'sensor ***',
+        status: '***',
+        note: 'note ***',
+        kind: 'provider_error',
+      })
+
+      // 审计：reason/actorName/decidedBy/input/output/details 的通用值全部掩码，白名单键名与结构字段保持
+      const audit = s.appendAudit(ACTOR, {
+        id: 'aud_1',
+        runId: 'run_1',
+        operationId: 'op_1',
+        inputVersion: 1,
+        createdAt: T2,
+        at: T2,
+        actorName: `operator ${SECRET}`,
+        decidedBy: `approver ${SECRET}`,
+        outbound: true,
+        ok: true,
+        httpStatus: 200,
+        reason: `reason ${SECRET}`,
+        inputHash: 'h',
+        elapsedMs: 1,
+        logInput: true,
+        rawInput: {
+          path: `/callbacks/${SECRET}`,
+          device: `sensor ${SECRET}`,
+          status: SECRET,
+          note: `note ${SECRET}`,
+          kind: 'provider_error',
+        },
+        logOutput: true,
+        rawOutput: {
+          message: `echo ${SECRET}`,
+          path: `/out/${SECRET}`,
+          device: `sensor ${SECRET}`,
+          status: SECRET,
+          kind: 'provider_error',
+        },
+        details: { phase: `phase ${SECRET}`, keys: `keys ${SECRET}`, capset: `cap ${SECRET}` },
+      })
+      expect(JSON.stringify(audit)).not.toContain(SECRET)
+      expect(audit.reason).toBe('reason ***')
+      expect(audit.actorName).toBe('operator ***')
+      expect(audit.decidedBy).toBe('approver ***')
+      expect(audit.ok).toBe(true)
+      expect(audit.httpStatus).toBe(200)
+      expect(audit.input).toEqual({
+        value: {
+          path: '/callbacks/***',
+          device: 'sensor ***',
+          status: '***',
+          note: 'note ***',
+          kind: 'provider_error',
+        },
+        truncated: false,
+      })
+      expect(audit.output).toEqual({
+        mode: 'full',
+        value: {
+          message: 'echo ***',
+          path: '/out/***',
+          device: 'sensor ***',
+          status: '***',
+          kind: 'provider_error',
+        },
+        truncated: false,
+      })
+      expect(audit.details).toEqual({ phase: 'phase ***', keys: 'keys ***', capset: 'cap ***' })
+      expect(JSON.stringify(s.getAudit(ACTOR, 'aud_1'))).not.toContain(SECRET)
+      expect(JSON.stringify(s.listAudits(ACTOR, 'run_1'))).not.toContain(SECRET)
+      const auditRow = db
+        .prepare('SELECT reason, actor_name, decided_by, input_json, output_json, details_json FROM runtime_audit_log WHERE id = ?')
+        .get('aud_1') as unknown as Record<string, unknown>
+      expect(JSON.stringify(auditRow)).not.toContain(SECRET)
+
+      // 证据：summary 自由文本全部掩码，reason 与图表展示字段掩码，chart.kind 保持原值
+      const evidence = s.recordToolEvidence(ACTOR, {
+        id: 'ev_1',
+        runId: 'run_1',
+        operationId: 'op_1',
+        inputVersion: 1,
+        kind: 'result',
+        ok: true,
+        outbound: true,
+        reason: `evidence reason ${SECRET}`,
+        summary: `evidence summary ${SECRET}`,
+        chart: {
+          kind: 'bar',
+          title: `chart ${SECRET}`,
+          x: [`x ${SECRET}`, 'plain'],
+          series: [{ name: `series ${SECRET}`, y: [1, 2] }],
+        },
+        elapsedMs: 1,
+        createdAt: T3,
+      })
+      expect(JSON.stringify(evidence)).not.toContain(SECRET)
+      expect(evidence.reason).toBe('evidence reason ***')
+      expect(evidence.summary).toBe('evidence summary ***')
+      expect(evidence.chart).toEqual({
+        kind: 'bar',
+        title: 'chart ***',
+        x: ['x ***', 'plain'],
+        series: [{ name: 'series ***', y: [1, 2] }],
+      })
+      expect(JSON.stringify(s.getToolEvidence(ACTOR, 'ev_1'))).not.toContain(SECRET)
+      expect(JSON.stringify(s.listToolEvidence(ACTOR, 'run_1'))).not.toContain(SECRET)
+      const evidenceRow = db.prepare('SELECT reason, summary, chart_json FROM runtime_tool_evidence WHERE id = ?').get('ev_1') as unknown as Record<
+        string,
+        unknown
+      >
+      expect(JSON.stringify(evidenceRow)).not.toContain(SECRET)
+
+      // 助手消息：arguments 中的通用字段全部掩码，operationId/toolCallId/toolName/toolKind 配对字段保持原值
+      const message = s.appendSessionEntry(
+        ACTOR,
+        {
+          id: 'msg_1',
+          conversationId: 'conv_1',
+          runId: 'run_1',
+          createdAt: T3,
+          kind: 'assistant_message',
+          attempt: 1,
+          text: `assistant ${SECRET}`,
+          toolCalls: [
+            {
+              operationId: 'op_1',
+              toolCallId: 'call_1',
+              toolName: 'device.restart',
+              toolKind: 'device.command',
+              arguments: {
+                path: `/asst/${SECRET}`,
+                device: `sensor ${SECRET}`,
+                status: SECRET,
+                note: `note ${SECRET}`,
+                kind: 'provider_error',
+              },
+            },
+          ],
+        },
+        { redaction: { secretValues: [SECRET] } }
+      )
+      expect(JSON.stringify(message)).not.toContain(SECRET)
+      expect(message.events.map((event) => event.type)).toEqual(['message.completed', 'entry.appended'])
+      if (message.entry.kind === 'assistant_message') {
+        const call = message.entry.toolCalls[0]
+        expect(call?.operationId).toBe('op_1')
+        expect(call?.toolCallId).toBe('call_1')
+        expect(call?.toolName).toBe('device.restart')
+        expect(call?.toolKind).toBe('device.command')
+        expect(call?.arguments).toEqual({
+          path: '/asst/***',
+          device: 'sensor ***',
+          status: '***',
+          note: 'note ***',
+          kind: 'provider_error',
+        })
+      }
+      expect(JSON.stringify(s.getSessionEntryInternalForActor(ACTOR, 'conv_1', 'msg_1'))).not.toContain(SECRET)
+      expect(JSON.stringify(s.listConversationEntriesForActor(ACTOR, 'conv_1'))).not.toContain(SECRET)
+      expect(JSON.stringify(s.readRunEvents(ACTOR, 'run_1'))).not.toContain(SECRET)
+      expect(JSON.stringify(s.getRunSnapshot(ACTOR, 'run_1'))).not.toContain(SECRET)
+
+      // 被拒绝的写入只触发白名单日志，日志中同样不含 secret
+      expect(
+        codeOf(() =>
+          s.recordToolEvidence(ACTOR, {
+            id: 'ev_bad',
+            runId: 'run_1',
+            operationId: 'op_1',
+            inputVersion: 99,
+            kind: 'result',
+            ok: true,
+            outbound: true,
+            reason: SECRET,
+            summary: `summary ${SECRET}`,
+            createdAt: T3,
+          })
+        )
+      ).toBe('invalid_input')
+      expect(logs.length).toBeGreaterThan(0)
+      expect(logs.join('\n')).not.toContain(SECRET)
+    } finally {
+      s.close()
+    }
+  })
+
+  it('redacts long secrets before clipping wait form title and description so no prefix leaks at the clip boundary', () => {
+    const db = new DatabaseSync(':memory:')
+    const s = createRuntimeStore(db)
+    try {
+      const SECRET = 'S3cr3t-Token-4d9e1'
+      const PREFIX = 'S3cr3t-'
+      s.createRun(ACTOR, { id: 'run_1', conversationId: 'conv_1', createdAt: T0 })
+      s.createOperation(ACTOR, {
+        id: 'op_1',
+        runId: 'run_1',
+        toolName: 'device.restart',
+        toolKind: 'device.command',
+        riskLevel: 'R2',
+        status: 'awaiting_input',
+        argsRaw: { pin: SECRET },
+        secretFieldPaths: ['pin'],
+        createdAt: T1,
+      })
+      // description 中 secret 从第 116 个字符开始，跨过 120 字符裁剪边界；旧实现先裁剪会泄漏 secret 前缀 'S3cr3'。
+      const description = `${'D'.repeat(115)}${SECRET} tail`
+      const opened = s.openWait(ACTOR, {
+        id: 'wait_1',
+        runId: 'run_1',
+        operationId: 'op_1',
+        kind: 'input',
+        createdAt: T1,
+        expiresAt: EXPIRES,
+        form: {
+          missing: ['pin'],
+          fields: [
+            {
+              path: 'pin',
+              label: `label ${SECRET}`,
+              secret: true,
+              schema: { type: 'string', title: `${SECRET} title`, description },
+            },
+          ],
+        },
+      })
+      const viewJson = JSON.stringify(opened)
+      expect(viewJson).not.toContain(SECRET)
+      expect(viewJson).not.toContain(PREFIX)
+      expect(viewJson).not.toContain('S3cr3')
+      if (opened.wait.kind === 'input') {
+        const field = opened.wait.form.fields[0]
+        expect(field?.path).toBe('pin')
+        expect(field?.label).toBe('label ***')
+        expect(field?.schema.type).toBe('string')
+        expect(field?.schema.title).toBe('*** titl')
+        expect(field?.schema.description).toBe(`${'D'.repeat(115)}*** t`)
+        expect(String(field?.schema.description).length).toBe(120)
+      }
+      const formRow = db.prepare('SELECT form_json FROM runtime_waits WHERE id = ?').get('wait_1') as unknown as { form_json: string }
+      expect(formRow.form_json).not.toContain(SECRET)
+      expect(formRow.form_json).not.toContain(PREFIX)
+      expect(JSON.stringify(s.getWait(ACTOR, 'run_1', 'wait_1'))).not.toContain(PREFIX)
+      expect(JSON.stringify(s.readRunEvents(ACTOR, 'run_1'))).not.toContain(PREFIX)
+      expect(JSON.stringify(s.getRunSnapshot(ACTOR, 'run_1'))).not.toContain(PREFIX)
+    } finally {
+      s.close()
+    }
+  })
+
+  it('bounds the whole audit capture JSON column for quote-heavy truncated values', () => {
+    const db = new DatabaseSync(':memory:')
+    const s = createRuntimeStore(db)
+    try {
+      s.createRun(ACTOR, { id: 'run_1', conversationId: 'conv_1', createdAt: T0 })
+      s.createOperation(ACTOR, {
+        id: 'op_1',
+        runId: 'run_1',
+        toolName: 'device.restart',
+        toolKind: 'device.command',
+        riskLevel: 'R2',
+        argsRaw: { pin: '1' },
+        secretFieldPaths: ['pin'],
+        createdAt: T1,
+      })
+      const quoteHeavy = '"\\\\'.repeat(3000)
+      const audit = s.appendAudit(ACTOR, {
+        id: 'aud_q',
+        runId: 'run_1',
+        operationId: 'op_1',
+        inputVersion: 1,
+        createdAt: T2,
+        at: T2,
+        outbound: true,
+        ok: true,
+        inputHash: 'h',
+        elapsedMs: 1,
+        logInput: true,
+        rawInput: { pin: '1', q: quoteHeavy },
+        logOutput: true,
+        rawOutput: { pin: '1', q: quoteHeavy },
+      })
+      expect(audit.input?.truncated).toBe(true)
+      expect(Buffer.byteLength(String(audit.input?.value), 'utf8')).toBeLessThanOrEqual(8 * 1024)
+      expect(String(audit.input?.value)).not.toContain('"pin":"1"')
+      expect(JSON.stringify(audit)).not.toContain('"pin":"1"')
+      expect(JSON.stringify(s.getAudit(ACTOR, 'aud_q'))).not.toContain('"pin":"1"')
+      const row = db.prepare('SELECT input_json, output_json FROM runtime_audit_log WHERE id = ?').get('aud_q') as unknown as {
+        input_json: string
+        output_json: string
+      }
+      for (const column of [row.input_json, row.output_json]) {
+        expect(Buffer.byteLength(column, 'utf8')).toBeLessThanOrEqual(8 * 1024)
+        const parsed = JSON.parse(column) as { value: string; truncated: boolean }
+        expect(parsed.truncated).toBe(true)
+        expect(typeof parsed.value).toBe('string')
+        expect(parsed.value.endsWith('…（截断）')).toBe(true)
+        expect(parsed.value).not.toContain('"pin":"1"')
+      }
     } finally {
       s.close()
     }

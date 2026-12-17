@@ -134,64 +134,6 @@ export function maskSecretLiterals(text: string, secretValues?: readonly string[
   return out
 }
 
-/**
- * 字面量掩码的保护键：ID、枚举、状态、版本/时间等结构字段即使与某个 secret 字面值相同也保持原值。
- * 显式声明为 secret 字段的键仍由 keyOnlyRedaction / composeRedaction 的键级掩码整值掩为 '***'。
- */
-const LITERAL_MASK_PROTECTED_KEYS: ReadonlySet<string> = new Set([
-  'id',
-  'kind',
-  'type',
-  'status',
-  'action',
-  'mode',
-  'provider',
-  'riskLevel',
-  'code',
-  'operationId',
-  'toolCallId',
-  'toolName',
-  'toolKind',
-  'runId',
-  'conversationId',
-  'waitId',
-  'decisionId',
-  'entryId',
-  'submissionId',
-  'auditId',
-  'summaryId',
-  'requestId',
-  'deviceId',
-  'device',
-  'userId',
-  'accountId',
-  'tenantId',
-  'inputVersion',
-  'lastEventSeq',
-  'seq',
-  'attempt',
-  'retryable',
-  'outbound',
-  'ok',
-  'truncated',
-  'httpStatus',
-  'elapsedMs',
-  'waitMs',
-  'createdAt',
-  'updatedAt',
-  'at',
-  'decidedAt',
-  'expiresAt',
-  'resolvedAt',
-  'submittedAt',
-  'cancelRequestedAt',
-  'generatedAt',
-  'path',
-  'secret',
-  'required',
-  'additionalProperties',
-])
-
 const TRUNCATED_SUFFIX = '…（截断）'
 
 function utf8ByteLength(text: string): number {
@@ -214,34 +156,20 @@ function clampTextToBytes(text: string, maxBytes: number): { text: string; trunc
   return { text: `${text.slice(0, end)}${TRUNCATED_SUFFIX}`, truncated: true }
 }
 
-/** 与包内 redact 的 truncateToBytes 同语义：把已序列化 JSON 文本按码点裁到字节上限并带后缀。 */
-function truncateToBytes(text: string, maxBytes: number): string {
-  const budget = maxBytes - utf8ByteLength(TRUNCATED_SUFFIX)
-  if (budget <= 0) return TRUNCATED_SUFFIX
-  let used = 0
-  let end = 0
-  for (const ch of text) {
-    const bytes = utf8ByteLength(ch)
-    if (used + bytes > budget) break
-    used += bytes
-    end += ch.length
-  }
-  return `${text.slice(0, end)}${TRUNCATED_SUFFIX}`
-}
-
 /**
- * 递归对自由文本字符串叶子应用字面量掩码（长 secret 全串、短 secret 边界安全）；数字/布尔/时间等非字符串叶子不触碰。
- * 结构键（见 LITERAL_MASK_PROTECTED_KEYS）整棵子树保持原值；WeakSet 防循环引用与共享引用重复展开。
+ * 递归对通用数据/参数映射的全部字符串叶子应用字面量掩码（长 secret 全串、短 secret 边界安全）；
+ * 键名与数字/布尔/时间等非字符串叶子不触碰，结构字段保护只放在字段定向的 helper 中。
+ * WeakSet 防循环引用与共享引用重复展开。
  */
 export function maskStructuredLiterals<T>(value: T, secretValues?: readonly string[]): T {
   if (secretValues === undefined || secretValues.length === 0) return value
   const seen = new WeakSet<object>()
-  const visit = (node: unknown, masked: boolean): unknown => {
-    if (typeof node === 'string') return masked ? maskSecretLiterals(node, secretValues) : node
+  const visit = (node: unknown): unknown => {
+    if (typeof node === 'string') return maskSecretLiterals(node, secretValues)
     if (Array.isArray(node)) {
       if (seen.has(node)) return '[循环引用]'
       seen.add(node)
-      return node.map((item) => visit(item, masked))
+      return node.map((item) => visit(item))
     }
     if (node !== null && typeof node === 'object') {
       if (node instanceof Date) return node
@@ -249,13 +177,13 @@ export function maskStructuredLiterals<T>(value: T, secretValues?: readonly stri
       seen.add(node)
       const out: Record<string, unknown> = {}
       for (const [key, item] of Object.entries(node as Record<string, unknown>)) {
-        out[key] = visit(item, masked && !LITERAL_MASK_PROTECTED_KEYS.has(key))
+        out[key] = visit(item)
       }
       return out
     }
     return node
   }
-  return visit(value, true) as T
+  return visit(value) as T
 }
 
 function redactUnlimitedKeyOnly(value: unknown, options?: RedactionMaskOptions): unknown {
@@ -280,8 +208,8 @@ export function redactValue(value: unknown, options?: RedactionMaskOptions): unk
 }
 
 /**
- * 与包内 redact(value, options) 同语义（默认 8KiB 截断）：先掩码再以最终序列化结果判定/裁剪，
- * 保证截断后的 string 值 UTF-8 字节数 ≤ maxBytes 且 truncated 重新计算。
+ * 先掩码再以最终序列化结果判定/裁剪；超限时按审计 capture 外层（含 output 的 mode 字段）的最终 JSON 字节
+ * 反推 string 前缀预算，保证 value 与整个 capture JSON 的 UTF-8 字节数都不超过 maxBytes，并重新计算 truncated。
  */
 export function redactFull(value: unknown, options?: RedactionMaskOptions, maxBytes?: number): { value: unknown; truncated: boolean } {
   const limit = maxBytes ?? REDACT_MAX_BYTES
@@ -292,7 +220,25 @@ export function redactFull(value: unknown, options?: RedactionMaskOptions, maxBy
   const serialized = JSON.stringify(post)
   const text = serialized === undefined ? 'null' : serialized
   if (utf8ByteLength(text) <= limit) return { value: post, truncated: false }
-  return { value: truncateToBytes(text, limit), truncated: true }
+  return { value: fitCaptureWrapper(text, limit), truncated: true }
+}
+
+/**
+ * 审计 capture 外层可能是 {value, truncated:true}，也可能是 {mode:'full', value, truncated:true}；
+ * 按较宽的完整输出 capture JSON 的 UTF-8 字节预算裁剪序列化文本前缀（含截断后缀），两种列都 ≤ limit。
+ */
+function fitCaptureWrapper(serialized: string, limit: number): string {
+  const points = Array.from(serialized)
+  const measure = (count: number): number =>
+    utf8ByteLength(JSON.stringify({ mode: 'full', value: `${points.slice(0, count).join('')}${TRUNCATED_SUFFIX}`, truncated: true }))
+  let low = 0
+  let high = points.length
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2)
+    if (measure(mid) <= limit) low = mid
+    else high = mid - 1
+  }
+  return `${points.slice(0, low).join('')}${TRUNCATED_SUFFIX}`
 }
 
 /** 把序列化文本裁到使 JSON.stringify({truncated:true, preview}) 的 UTF-8 字节数 ≤ limit 的最大前缀（含截断后缀）。 */
@@ -590,11 +536,12 @@ function sanitizeFieldSchemaValue(raw: unknown, options: RedactionMaskOptions | 
         break
       }
       case 'title': {
-        if (typeof value === 'string') out.title = redactText(clipCodePoints(value, FORM_TITLE_MAX_CHARS), options)
+        // 先对完整自由文本脱敏再裁剪，避免长 secret 跨裁剪边界时泄漏前缀。
+        if (typeof value === 'string') out.title = clipCodePoints(redactText(value, options), FORM_TITLE_MAX_CHARS)
         break
       }
       case 'description': {
-        if (typeof value === 'string') out.description = redactText(clipCodePoints(value, FORM_DESCRIPTION_MAX_CHARS), options)
+        if (typeof value === 'string') out.description = clipCodePoints(redactText(value, options), FORM_DESCRIPTION_MAX_CHARS)
         break
       }
       case 'enum': {
