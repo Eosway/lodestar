@@ -25,11 +25,12 @@ const contract = await import('@eosway/lodestar-client/contract')
 const vue = await import('@eosway/lodestar-vue')
 const runtime = await import('@eosway/lodestar-runtime')
 
-await check('spec: 27 个错误码，含确认令牌、条目/审批/驳回、中止、溢出、表单提交两码与被取代结局码', () => {
+await check('spec: 28 个错误码，含确认令牌、条目/审批/驳回、中止、溢出、表单提交两码、被取代结局码与结果不明写操作码', () => {
   // 数字随词表变：0.3.5 退役了 `CONFIRMATION_REJECTED` / `CONFIRMATION_CANCELLED`
   // （0.3.0 删驳回理由后已无发射点），新增条目层结局码 `USER_REJECTED`；
   // s9a 再加 `CONFIRMATION_SUPERSEDED`（待批调用被新的表单提交取代）。
-  assert.equal(spec.ERROR_CODES.length, 27)
+  // 0.4.0 W1a 再加任务级结局码 `OPERATION_OUTCOME_UNKNOWN`（结果不明写操作，非 wire 码，不可自动重试）。
+  assert.equal(spec.ERROR_CODES.length, 28)
   for (const code of [
     'CONFIRMATION_REQUIRED',
     'CONFIRMATION_SUPERSEDED',
