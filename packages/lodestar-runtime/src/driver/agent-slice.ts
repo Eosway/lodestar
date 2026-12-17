@@ -1,0 +1,806 @@
+import { Agent, type AgentEvent, type AgentTool, type StreamFn, type ThinkingLevel } from '@earendil-works/pi-agent-core'
+import { getCurrentSystemPrompt, getCurrentTools } from '@earendil-works/pi-ai'
+import type { Api, AssistantMessage, Message, Model, Tool, TranscriptContext } from '@earendil-works/pi-ai'
+import { ERROR_CODES, type ErrorCode, type ToolChartPayload } from '@eosway/lodestar-spec'
+
+import type { AssistantPrivateState, ProjectionSnapshot } from '../session/index.js'
+
+/**
+ * W2a 冻结的 Driver ↔ 分发器端口（契约 §5.1 / D4）。
+ *
+ * 请求只带 operationId + inputVersion 两个持久键；调用方不得另传 args。
+ * 结果四臂互斥：succeeded / failed(outbound:true) / unknown(outbound:true) / not_dispatched(outbound:false)。
+ */
+export interface OperationDispatchRequest {
+  /** 持久 Operation id（op_…）；资格、幂等、proof 的主语。必填。 */
+  readonly operationId: string
+  /** 持久输入版本（正整数）。必填。 */
+  readonly inputVersion: number
+  /** 谁发起：模型片段内的工具边界，或宿主分发器（批准后直接执行）。 */
+  readonly caller: 'agent_slice' | 'host_dispatch'
+  /** 仅用于把结果/事件挂回模型消息里的调用槽；不参与资格、幂等、proof 绑定。 */
+  readonly toolCallId?: string
+}
+
+export type OperationDispatchResult =
+  | {
+      readonly outcome: 'succeeded'
+      readonly operationId: string
+      readonly inputVersion: number
+      readonly outbound: true
+      readonly data: unknown
+      readonly chart?: ToolChartPayload
+      readonly elapsedMs: number
+      readonly waitMs: number
+      readonly auditId: string
+    }
+  | {
+      readonly outcome: 'failed'
+      readonly operationId: string
+      readonly inputVersion: number
+      /** 字面量 true：仅已出站且有明确确定性业务失败证据。 */
+      readonly outbound: true
+      readonly code: ErrorCode
+      readonly reason: string
+      readonly details?: Record<string, unknown>
+      readonly elapsedMs: number
+      readonly waitMs: number
+      readonly auditId?: string
+    }
+  | {
+      readonly outcome: 'unknown'
+      readonly operationId: string
+      readonly inputVersion: number
+      readonly outbound: true
+      readonly reason: 'transport_lost' | 'recovery_unconfirmed' | 'response_unverifiable'
+      readonly details?: Record<string, unknown>
+      readonly elapsedMs: number
+      readonly auditId?: string
+    }
+  | {
+      readonly outcome: 'not_dispatched'
+      readonly operationId: string
+      readonly inputVersion: number
+      /** 字面量 false：唯一未出站臂。 */
+      readonly outbound: false
+      readonly code: ErrorCode
+      readonly reason: string
+      readonly details?: Record<string, unknown>
+    }
+
+export interface OperationDispatchPort {
+  dispatch(request: OperationDispatchRequest, signal?: AbortSignal): Promise<OperationDispatchResult>
+}
+
+export interface AgentSliceModelToolCallFact {
+  readonly toolCallId: string
+  readonly toolName: string
+  readonly arguments: Readonly<Record<string, unknown>>
+}
+
+/** 工具边界对单个模型调用的路由判定：本片段自动分发，或整批交还宿主分发器。 */
+export type AgentSliceToolResolution =
+  { readonly route: 'dispatch'; readonly request: OperationDispatchRequest } | { readonly route: 'host'; readonly reason: string }
+
+/**
+ * 工具边界接口：Agent 创建前声明本片段模型可见工具，执行前对整批调用做绑定判定。
+ * 本阶段（W2a）只接普通自动工具；W3a 在此实现人工等待/治理边界与 proof/版本取得。
+ */
+export interface AgentSliceToolBoundary {
+  /** Agent 创建前调用一次：传入本片段模型可见工具名（只能绑定本 run 当前批次已建立的操作）。 */
+  bindLoadout?(toolNames: readonly string[]): void
+  /** 纯判定：不执行工具、不写库、不决定审批；返回与 calls 等长且顺序一致的判定。 */
+  resolveBatch(calls: readonly AgentSliceModelToolCallFact[]): Promise<readonly AgentSliceToolResolution[]> | readonly AgentSliceToolResolution[]
+}
+
+export type AgentSliceToolRequestResolver = (call: AgentSliceModelToolCallFact) => OperationDispatchRequest | undefined
+
+/** 普通自动工具的默认边界：resolver 返回请求则自动分发；未绑定则整批交还宿主（保守）。 */
+export function createAutoToolBoundary(resolve: AgentSliceToolRequestResolver): AgentSliceToolBoundary {
+  return {
+    resolveBatch(calls) {
+      return calls.map((call) => {
+        const request = resolve(call)
+        return request === undefined ? { route: 'host', reason: 'unbound_tool_call' } : { route: 'dispatch', request }
+      })
+    },
+  }
+}
+
+export interface AgentSliceAssistantFact {
+  /** 仅用户可见正文（text block 拼接）；不含任何隐藏推理/提供方签名。 */
+  readonly text: string
+  /** 模型发出的工具调用（按出现顺序）；入参只用于建立/更新 Operation，执行以持久版本为准。 */
+  readonly toolCalls: readonly AgentSliceModelToolCallFact[]
+  /** 模型私有 opaque 状态：独立分区，只供宿主内部持久化，绝不进入公开投影/请求。 */
+  readonly privateState?: AssistantPrivateState
+  readonly stopReason: string
+}
+
+export type AgentSliceResolvedToolCall = AgentSliceModelToolCallFact &
+  (
+    | { readonly route: 'dispatch'; readonly request: OperationDispatchRequest }
+    | { readonly route: 'host'; readonly hostReason: string }
+    | { readonly route: 'not_resolved' }
+  )
+
+/** 仅由真实分发器确认的工具结果事实；pi 阻断/预检生成的占位错误不在此列。 */
+export interface AgentSliceToolResultFact {
+  readonly toolCallId: string
+  readonly toolName: string
+  readonly request: OperationDispatchRequest
+  readonly result: OperationDispatchResult
+  /** 本片段内交给 pi 的模型可见文本（不是持久 ToolResultEntry.text；后者由 W1b 构建器再脱敏/定界）。 */
+  readonly modelText: string
+  readonly isError: boolean
+}
+
+export type AgentSliceToolBatchDisposition = 'auto_executed' | 'host_required' | 'pi_rejected'
+
+export interface AgentSliceToolBatchFact {
+  readonly disposition: AgentSliceToolBatchDisposition
+  readonly calls: readonly AgentSliceResolvedToolCall[]
+  /** auto_executed：真实分发器结果（按调用顺序）；host_required/pi_rejected：空数组。 */
+  readonly results: readonly AgentSliceToolResultFact[]
+  /** 尚未取得真实结果的 dispatch 调用（不伪造结果；正常自动批次为空）。 */
+  readonly unresolvedToolCallIds: readonly string[]
+}
+
+export interface AgentSliceRequestCapture {
+  /** 真实交给 StreamFn 的 TranscriptContext.messages 的逐字 JSON 克隆。 */
+  readonly messages: readonly Message[]
+  /** 由 pi-ai 从上述消息回放的模型可见工具声明。 */
+  readonly tools: readonly Tool[]
+  /** 由 pi-ai 从上述消息回放的系统提示词文本。 */
+  readonly system: string
+  readonly model: {
+    readonly id: string
+    readonly provider: string
+    readonly api: string
+  }
+}
+
+export type AgentSliceFact =
+  | { readonly type: 'model_request'; readonly capture: AgentSliceRequestCapture }
+  | { readonly type: 'assistant_message'; readonly assistant: AgentSliceAssistantFact }
+  | { readonly type: 'tool_batch'; readonly batch: AgentSliceToolBatchFact }
+  | {
+      readonly type: 'model_stopped'
+      readonly stopReason: 'length' | 'error' | 'aborted'
+      readonly errorMessage?: string
+    }
+
+/** 协调器事实接收端口：Driver 只报告已发生事实，不调用审批/终态/持久化 API。 */
+export interface AgentSliceCoordinatorPort {
+  reportFact(fact: AgentSliceFact): void | Promise<void>
+}
+
+export interface AgentSliceCommand {
+  /** W1b 已确认的完整投影快照；Driver 原样交给 pi，不改写历史文本。 */
+  readonly projection: ProjectionSnapshot
+  /** pi 运行时模型对象（承载 baseUrl/contextWindow 等传输字段；须与投影 model 配置一致）。 */
+  readonly model: Model<Api>
+  /** 真实或脚本化模型流函数；Driver 包装它以记录实际请求输入。 */
+  readonly streamFn: StreamFn
+  /** 分发器：按 operationId + inputVersion 从持久 Operation 读取并执行。 */
+  readonly dispatcher: OperationDispatchPort
+  /** 工具边界：每批调用先整批判定 dispatch/host。 */
+  readonly toolBoundary: AgentSliceToolBoundary
+  /** 协调器事实端口。 */
+  readonly coordinator: AgentSliceCoordinatorPort
+  readonly signal?: AbortSignal
+  readonly sessionId?: string
+  readonly thinkingLevel?: ThinkingLevel
+}
+
+export type AgentSliceResultStatus = 'turn' | 'model_length' | 'model_error' | 'aborted'
+
+export interface AgentSliceResult {
+  readonly status: AgentSliceResultStatus
+  /** 仅 stopReason 为 stop/toolUse 时的已完成助手事实。 */
+  readonly assistant?: AgentSliceAssistantFact
+  readonly toolBatch?: AgentSliceToolBatchFact
+  readonly requests: readonly AgentSliceRequestCapture[]
+  /** 被丢弃的 pi 占位/阻断/截断错误结果数量（绝不进入持久条目）。 */
+  readonly discardedPlaceholderToolResults: number
+  readonly agentEnded: boolean
+  readonly errorMessage?: string
+}
+
+export type AgentSliceContractErrorCode =
+  | 'missing_operation_id'
+  | 'invalid_operation_id'
+  | 'missing_input_version'
+  | 'invalid_input_version'
+  | 'invalid_caller'
+  | 'invalid_tool_call_id'
+  | 'unexpected_request_field'
+  | 'invalid_result'
+  | 'dispatch_result_contract_violation'
+  | 'invalid_resolution'
+  | 'invalid_projection'
+  | 'projection_model_mismatch'
+  | 'duplicate_tool_call_id'
+  | 'request_tool_call_mismatch'
+
+export class AgentSliceContractError extends Error {
+  readonly code: AgentSliceContractErrorCode
+
+  constructor(code: AgentSliceContractErrorCode, message: string) {
+    super(message)
+    this.name = 'AgentSliceContractError'
+    this.code = code
+  }
+}
+
+export interface AgentSliceDriver {
+  run(command: AgentSliceCommand): Promise<AgentSliceResult>
+}
+
+const REQUEST_KEYS = new Set(['operationId', 'inputVersion', 'caller', 'toolCallId'])
+const UNKNOWN_RESULT_REASONS = new Set(['transport_lost', 'recovery_unconfirmed', 'response_unverifiable'])
+const ERROR_CODE_SET = new Set<string>(ERROR_CODES)
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function cloneJson<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T
+}
+
+function isNonNegativeFinite(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0
+}
+
+function isOptionalNonEmptyString(value: unknown): boolean {
+  return value === undefined || (typeof value === 'string' && value.length > 0)
+}
+
+function isOptionalPlainRecord(value: unknown): boolean {
+  return value === undefined || isPlainObject(value)
+}
+
+/** 运行契约校验：缺 operationId / inputVersion、非法 caller 或多带字段一律拒绝。 */
+export function assertOperationDispatchRequest(candidate: unknown): OperationDispatchRequest {
+  if (!isPlainObject(candidate)) throw new AgentSliceContractError('invalid_operation_id', 'operation dispatch request must be an object')
+  for (const key of Object.keys(candidate)) {
+    if (!REQUEST_KEYS.has(key)) {
+      throw new AgentSliceContractError(
+        'unexpected_request_field',
+        `operation dispatch request may only carry operationId/inputVersion/caller/toolCallId: ${key}`
+      )
+    }
+  }
+  const operationId = candidate.operationId
+  if (operationId === undefined) throw new AgentSliceContractError('missing_operation_id', 'operationId is required')
+  if (typeof operationId !== 'string' || operationId.trim().length === 0) {
+    throw new AgentSliceContractError('invalid_operation_id', 'operationId must be a non-empty string')
+  }
+  const inputVersion = candidate.inputVersion
+  if (inputVersion === undefined) throw new AgentSliceContractError('missing_input_version', 'inputVersion is required')
+  if (typeof inputVersion !== 'number' || !Number.isInteger(inputVersion) || inputVersion <= 0) {
+    throw new AgentSliceContractError('invalid_input_version', 'inputVersion must be a positive integer')
+  }
+  const caller = candidate.caller
+  if (caller !== 'agent_slice' && caller !== 'host_dispatch') {
+    throw new AgentSliceContractError('invalid_caller', 'caller must be agent_slice or host_dispatch')
+  }
+  const toolCallId = candidate.toolCallId
+  if (!isOptionalNonEmptyString(toolCallId)) {
+    throw new AgentSliceContractError('invalid_tool_call_id', 'toolCallId must be a non-empty string when present')
+  }
+  return {
+    operationId,
+    inputVersion,
+    caller,
+    ...(toolCallId === undefined ? {} : { toolCallId: toolCallId as string }),
+  }
+}
+
+/** 运行契约校验：四臂互斥、outbound 字面量、结果键必须与请求的 operationId/inputVersion 一致。 */
+export function assertOperationDispatchResult(
+  candidate: unknown,
+  request?: Pick<OperationDispatchRequest, 'operationId' | 'inputVersion'>
+): OperationDispatchResult {
+  if (!isPlainObject(candidate)) throw new AgentSliceContractError('invalid_result', 'operation dispatch result must be an object')
+  const outcome = candidate.outcome
+  const operationId = candidate.operationId
+  const inputVersion = candidate.inputVersion
+  if (typeof operationId !== 'string' || operationId.length === 0 || typeof inputVersion !== 'number' || !Number.isInteger(inputVersion) || inputVersion <= 0) {
+    throw new AgentSliceContractError('dispatch_result_contract_violation', 'operation dispatch result needs operationId and positive integer inputVersion')
+  }
+  if (request !== undefined && (operationId !== request.operationId || inputVersion !== request.inputVersion)) {
+    throw new AgentSliceContractError('dispatch_result_contract_violation', 'dispatch result keys do not match the dispatched request')
+  }
+  switch (outcome) {
+    case 'succeeded': {
+      if (Object.hasOwn(candidate, 'code') || Object.hasOwn(candidate, 'reason')) {
+        throw new AgentSliceContractError('dispatch_result_contract_violation', 'succeeded arm must not carry failed/unknown fields (code/reason)')
+      }
+      if (
+        candidate.outbound !== true ||
+        !Object.hasOwn(candidate, 'data') ||
+        !isNonNegativeFinite(candidate.elapsedMs) ||
+        !isNonNegativeFinite(candidate.waitMs) ||
+        typeof candidate.auditId !== 'string' ||
+        candidate.auditId.length === 0
+      ) {
+        throw new AgentSliceContractError('dispatch_result_contract_violation', 'succeeded arm requires outbound:true, data, elapsedMs, waitMs, auditId')
+      }
+      if (candidate.chart !== undefined && !isPlainObject(candidate.chart)) {
+        throw new AgentSliceContractError('dispatch_result_contract_violation', 'succeeded chart must be an object when present')
+      }
+      return candidate as OperationDispatchResult
+    }
+    case 'failed': {
+      if (Object.hasOwn(candidate, 'data') || Object.hasOwn(candidate, 'chart')) {
+        throw new AgentSliceContractError('dispatch_result_contract_violation', 'failed arm must not carry succeeded fields (data/chart)')
+      }
+      if (
+        candidate.outbound !== true ||
+        typeof candidate.code !== 'string' ||
+        !ERROR_CODE_SET.has(candidate.code) ||
+        typeof candidate.reason !== 'string' ||
+        !isNonNegativeFinite(candidate.elapsedMs) ||
+        !isNonNegativeFinite(candidate.waitMs) ||
+        !isOptionalNonEmptyString(candidate.auditId) ||
+        !isOptionalPlainRecord(candidate.details)
+      ) {
+        throw new AgentSliceContractError('dispatch_result_contract_violation', 'failed arm requires outbound:true literal, code, reason, elapsedMs, waitMs')
+      }
+      return candidate as OperationDispatchResult
+    }
+    case 'unknown': {
+      if (Object.hasOwn(candidate, 'data') || Object.hasOwn(candidate, 'code') || Object.hasOwn(candidate, 'waitMs')) {
+        throw new AgentSliceContractError('dispatch_result_contract_violation', 'unknown arm must not carry succeeded/failed fields (data/code/waitMs)')
+      }
+      if (
+        candidate.outbound !== true ||
+        typeof candidate.reason !== 'string' ||
+        !UNKNOWN_RESULT_REASONS.has(candidate.reason) ||
+        !isNonNegativeFinite(candidate.elapsedMs) ||
+        !isOptionalNonEmptyString(candidate.auditId) ||
+        !isOptionalPlainRecord(candidate.details)
+      ) {
+        throw new AgentSliceContractError('dispatch_result_contract_violation', 'unknown arm requires outbound:true literal, known reason, elapsedMs')
+      }
+      return candidate as OperationDispatchResult
+    }
+    case 'not_dispatched': {
+      if (
+        Object.hasOwn(candidate, 'data') ||
+        Object.hasOwn(candidate, 'elapsedMs') ||
+        Object.hasOwn(candidate, 'waitMs') ||
+        Object.hasOwn(candidate, 'auditId')
+      ) {
+        throw new AgentSliceContractError(
+          'dispatch_result_contract_violation',
+          'not_dispatched arm must not carry dispatched fields (data/elapsedMs/waitMs/auditId)'
+        )
+      }
+      if (
+        candidate.outbound !== false ||
+        typeof candidate.code !== 'string' ||
+        !ERROR_CODE_SET.has(candidate.code) ||
+        typeof candidate.reason !== 'string' ||
+        !isOptionalPlainRecord(candidate.details)
+      ) {
+        throw new AgentSliceContractError('dispatch_result_contract_violation', 'not_dispatched arm requires outbound:false literal, code, reason')
+      }
+      return candidate as OperationDispatchResult
+    }
+    default:
+      throw new AgentSliceContractError('dispatch_result_contract_violation', `unknown operation dispatch outcome: ${String(outcome)}`)
+  }
+}
+
+function renderToolOutcomeText(result: OperationDispatchResult): string {
+  if (result.outcome === 'succeeded') {
+    if (typeof result.data === 'string') return result.data
+    try {
+      return JSON.stringify(result.data ?? null)
+    } catch {
+      return 'null'
+    }
+  }
+  const payload: Record<string, unknown> = {
+    outcome: result.outcome,
+    outbound: result.outbound,
+    reason: result.reason,
+  }
+  if (result.outcome === 'failed' || result.outcome === 'not_dispatched') payload.code = result.code
+  return JSON.stringify(payload)
+}
+
+function extractModelToolCalls(message: AssistantMessage): AgentSliceModelToolCallFact[] {
+  const calls: AgentSliceModelToolCallFact[] = []
+  for (const block of message.content) {
+    if (block.type !== 'toolCall') continue
+    calls.push({
+      toolCallId: block.id,
+      toolName: block.name,
+      arguments: cloneJson(block.arguments) as Readonly<Record<string, unknown>>,
+    })
+  }
+  return calls
+}
+
+function extractAssistantFact(message: AssistantMessage): AgentSliceAssistantFact {
+  const textParts: string[] = []
+  const thinkingParts: string[] = []
+  let thinkingSignature: string | undefined
+  let encryptedContent: string | undefined
+  const toolCalls: AgentSliceModelToolCallFact[] = []
+  for (const block of message.content) {
+    if (block.type === 'text') {
+      textParts.push(block.text)
+    } else if (block.type === 'thinking') {
+      if (block.thinking.length > 0) thinkingParts.push(block.thinking)
+      if (typeof block.thinkingSignature === 'string' && block.thinkingSignature.length > 0) thinkingSignature = block.thinkingSignature
+      // 上游 pi-ai 目前仅定义 thinkingSignature；若提供方扩展 carried opaque 字段，只进私有分区。
+      const extension = (block as unknown as { encrypted_content?: unknown }).encrypted_content
+      if (typeof extension === 'string' && extension.length > 0) encryptedContent = extension
+    } else if (block.type === 'toolCall') {
+      toolCalls.push({
+        toolCallId: block.id,
+        toolName: block.name,
+        arguments: cloneJson(block.arguments) as Readonly<Record<string, unknown>>,
+      })
+    }
+  }
+  const privateState: { reasoning?: string; thinkingSignature?: string; encrypted_content?: string } = {}
+  if (thinkingParts.length > 0) privateState.reasoning = thinkingParts.join('\n')
+  if (thinkingSignature !== undefined) privateState.thinkingSignature = thinkingSignature
+  if (encryptedContent !== undefined) privateState.encrypted_content = encryptedContent
+  return {
+    text: textParts.join(''),
+    toolCalls,
+    ...(Object.keys(privateState).length === 0 ? {} : { privateState: privateState as AssistantPrivateState }),
+    stopReason: message.stopReason,
+  }
+}
+
+type BatchPlan =
+  | {
+      readonly disposition: 'auto_executed'
+      readonly calls: readonly AgentSliceResolvedToolCall[]
+      readonly dispatchByCallId: ReadonlyMap<string, OperationDispatchRequest>
+    }
+  | {
+      readonly disposition: 'host_required'
+      readonly calls: readonly AgentSliceResolvedToolCall[]
+      readonly dispatchByCallId: ReadonlyMap<string, OperationDispatchRequest>
+    }
+
+/** 临时 Agent 片段：每次 run 创建全新 Agent，不保留任何磁盘/内存持久状态。 */
+export class PiAgentSliceDriver implements AgentSliceDriver {
+  async run(command: AgentSliceCommand): Promise<AgentSliceResult> {
+    validateCommand(command)
+    if (command.signal?.aborted === true) {
+      return { status: 'aborted', requests: [], discardedPlaceholderToolResults: 0, agentEnded: false }
+    }
+
+    const projection = command.projection
+    const cloneMessages = cloneJson(projection.messages) as Message[]
+    const cloneTools = cloneJson(projection.tools) as Tool[]
+    const requests: AgentSliceRequestCapture[] = []
+    const plans = new WeakMap<AssistantMessage, Promise<BatchPlan>>()
+    const resolvedPlans = new WeakMap<AssistantMessage, BatchPlan>()
+    const executedResults = new Map<string, AgentSliceToolResultFact>()
+    const toolNameByCallId = new Map<string, string>()
+    const sharedDispatchByCallId = new Map<string, OperationDispatchRequest>()
+    let hookContractError: AgentSliceContractError | undefined
+    let dispatchContractError: AgentSliceContractError | undefined
+    let finalAssistant: AssistantMessage | undefined
+    let totalToolResultMessages = 0
+    let agentEnded = false
+    const pendingReports: Promise<void>[] = []
+    const report = (fact: AgentSliceFact): void => {
+      const pending = command.coordinator.reportFact(fact)
+      if (pending !== undefined) pendingReports.push(Promise.resolve(pending))
+    }
+
+    command.toolBoundary.bindLoadout?.(cloneTools.map((tool) => tool.name))
+
+    const buildPlan = async (assistantMessage: AssistantMessage): Promise<BatchPlan> => {
+      const modelCalls = extractModelToolCalls(assistantMessage)
+      const seenCallIds = new Set<string>()
+      for (const call of modelCalls) {
+        if (seenCallIds.has(call.toolCallId)) {
+          throw new AgentSliceContractError('duplicate_tool_call_id', `duplicate toolCallId in one assistant batch: ${call.toolCallId}`)
+        }
+        seenCallIds.add(call.toolCallId)
+      }
+      let resolutions: readonly AgentSliceToolResolution[]
+      try {
+        resolutions = await command.toolBoundary.resolveBatch(modelCalls)
+      } catch (error) {
+        if (error instanceof AgentSliceContractError) throw error
+        throw new AgentSliceContractError(
+          'invalid_resolution',
+          `tool boundary failed to resolve batch: ${error instanceof Error ? error.message : String(error)}`
+        )
+      }
+      if (!Array.isArray(resolutions) || resolutions.length !== modelCalls.length) {
+        throw new AgentSliceContractError('invalid_resolution', 'tool boundary must return exactly one resolution per tool call in source order')
+      }
+      const calls: AgentSliceResolvedToolCall[] = []
+      const dispatchByCallId = new Map<string, OperationDispatchRequest>()
+      for (let index = 0; index < modelCalls.length; index += 1) {
+        const call = modelCalls[index]!
+        const resolution = resolutions[index]
+        if (!isPlainObject(resolution)) throw new AgentSliceContractError('invalid_resolution', 'tool boundary resolution must be an object')
+        if (resolution.route === 'dispatch') {
+          const request = assertOperationDispatchRequest(resolution.request)
+          if (request.caller !== 'agent_slice') {
+            throw new AgentSliceContractError('invalid_caller', 'tool boundary dispatch requests must use caller agent_slice')
+          }
+          if (request.toolCallId !== undefined && request.toolCallId !== call.toolCallId) {
+            throw new AgentSliceContractError('request_tool_call_mismatch', 'dispatch request toolCallId must match the routed model tool call')
+          }
+          dispatchByCallId.set(call.toolCallId, request)
+          toolNameByCallId.set(call.toolCallId, call.toolName)
+          calls.push({ ...call, route: 'dispatch', request })
+        } else if (resolution.route === 'host') {
+          if (typeof resolution.reason !== 'string' || resolution.reason.length === 0) {
+            throw new AgentSliceContractError('invalid_resolution', 'host route requires a non-empty reason')
+          }
+          calls.push({ ...call, route: 'host', hostReason: resolution.reason })
+        } else {
+          throw new AgentSliceContractError('invalid_resolution', 'tool boundary resolution route must be dispatch or host')
+        }
+      }
+      const disposition: BatchPlan['disposition'] = calls.some((call) => call.route === 'host') ? 'host_required' : 'auto_executed'
+      for (const [callId, request] of dispatchByCallId) sharedDispatchByCallId.set(callId, request)
+      return { disposition, calls, dispatchByCallId }
+    }
+
+    const getPlan = (assistantMessage: AssistantMessage): Promise<BatchPlan> => {
+      const existing = plans.get(assistantMessage)
+      if (existing !== undefined) return existing
+      const created = buildPlan(assistantMessage)
+      plans.set(assistantMessage, created)
+      return created
+    }
+
+    const captureStreamFn: StreamFn = (model, context, options) => {
+      const capture = captureRequest(model, context)
+      requests.push(capture)
+      report({ type: 'model_request', capture })
+      return command.streamFn(model, context, options)
+    }
+
+    const agentTools: AgentTool[] = cloneTools.map((tool) => ({
+      name: tool.name,
+      description: tool.description,
+      parameters: tool.parameters,
+      label: tool.name,
+      // D.2：模型可见 schema 已在 W1b 投影中仅摘除顶层 required；此处不重复加工，确保与快照逐字一致。
+      execute: async (toolCallId: string, params: unknown, signal?: AbortSignal) => {
+        void params
+        const request = sharedDispatchByCallId.get(toolCallId)
+        if (request === undefined) {
+          return {
+            content: [{ type: 'text', text: 'tool call was not routed to the operation dispatcher' }],
+            details: {},
+            isError: true,
+            terminate: true,
+          }
+        }
+        try {
+          const raw = await command.dispatcher.dispatch(request, signal)
+          const result = assertOperationDispatchResult(raw, request)
+          const modelText = renderToolOutcomeText(result)
+          const isError = result.outcome !== 'succeeded'
+          executedResults.set(toolCallId, {
+            toolCallId,
+            toolName: toolNameByCallId.get(toolCallId) ?? '',
+            request,
+            result,
+            modelText,
+            isError,
+          })
+          return {
+            content: [{ type: 'text', text: modelText }],
+            details: {
+              outcome: result.outcome,
+              operationId: result.operationId,
+              inputVersion: result.inputVersion,
+            },
+            isError,
+          }
+        } catch (error) {
+          dispatchContractError ??=
+            error instanceof AgentSliceContractError
+              ? error
+              : new AgentSliceContractError('dispatch_result_contract_violation', error instanceof Error ? error.message : String(error))
+          throw error instanceof Error ? error : new Error(String(error))
+        }
+      },
+    }))
+
+    const agent = new Agent({
+      initialState: {
+        model: command.model,
+        thinkingLevel: command.thinkingLevel ?? 'off',
+        messages: cloneMessages,
+        tools: agentTools,
+      },
+      streamFn: captureStreamFn,
+      beforeToolCall: async (hookContext) => {
+        try {
+          const plan = await getPlan(hookContext.assistantMessage)
+          resolvedPlans.set(hookContext.assistantMessage, plan)
+          if (plan.disposition === 'host_required') {
+            // 含人工边界/治理边界的批次整批交还宿主：阻止本批全部调用，不执行其中任何自动调用。
+            return { block: true, reason: 'host_dispatch_required', terminate: true }
+          }
+          return undefined
+        } catch (error) {
+          hookContractError ??=
+            error instanceof AgentSliceContractError
+              ? error
+              : new AgentSliceContractError('invalid_resolution', error instanceof Error ? error.message : String(error))
+          return { block: true, reason: 'agent_slice_contract_violation', terminate: true }
+        }
+      },
+      finishTurn: async () => {
+        // 每个助手轮次结束都把控制权交回协调器；底层循环不自动开启下一次模型请求。
+        return { action: 'end' }
+      },
+      ...(command.sessionId === undefined ? {} : { sessionId: command.sessionId }),
+    })
+
+    // 仅观察生命周期事实；agent_end 不写任何 run 终态、不调用协调器结算。
+    agent.subscribe((event: AgentEvent) => {
+      if (event.type === 'agent_end') agentEnded = true
+      if (event.type === 'message_end') {
+        if (event.message.role === 'assistant') finalAssistant = event.message
+        if (event.message.role === 'toolResult') totalToolResultMessages += 1
+      }
+    })
+
+    const abortAgent = (): void => {
+      agent.abort()
+    }
+    command.signal?.addEventListener('abort', abortAgent, { once: true })
+    try {
+      await agent.prompt([])
+      await agent.waitForIdle()
+    } finally {
+      command.signal?.removeEventListener('abort', abortAgent)
+    }
+
+    if (hookContractError !== undefined) throw hookContractError
+    if (dispatchContractError !== undefined) throw dispatchContractError
+    if (finalAssistant === undefined) {
+      throw new AgentSliceContractError('invalid_resolution', 'pi run ended without a final assistant message')
+    }
+
+    const realResultsCount = executedResults.size
+    const discardedPlaceholderToolResults = Math.max(0, totalToolResultMessages - realResultsCount)
+    const stopReason = finalAssistant.stopReason
+
+    if (stopReason === 'error' || stopReason === 'aborted' || stopReason === 'length') {
+      const stoppedReason: 'length' | 'error' | 'aborted' = stopReason
+      const errorMessage = finalAssistant.errorMessage
+      report({
+        type: 'model_stopped',
+        stopReason: stoppedReason,
+        ...(errorMessage === undefined ? {} : { errorMessage }),
+      })
+      await Promise.all(pendingReports)
+      return {
+        status: stoppedReason === 'length' ? 'model_length' : stoppedReason === 'aborted' ? 'aborted' : 'model_error',
+        requests,
+        discardedPlaceholderToolResults,
+        agentEnded,
+        ...(errorMessage === undefined ? {} : { errorMessage }),
+      }
+    }
+
+    if (stopReason !== 'stop' && stopReason !== 'toolUse') {
+      const errorMessage = finalAssistant.errorMessage ?? `unexpected assistant stopReason: ${stopReason}`
+      report({ type: 'model_stopped', stopReason: 'error', errorMessage })
+      await Promise.all(pendingReports)
+      return {
+        status: 'model_error',
+        requests,
+        discardedPlaceholderToolResults,
+        agentEnded,
+        errorMessage,
+      }
+    }
+
+    const assistant = extractAssistantFact(finalAssistant)
+    report({ type: 'assistant_message', assistant })
+
+    let toolBatch: AgentSliceToolBatchFact | undefined
+    const modelCalls = extractModelToolCalls(finalAssistant)
+    if (modelCalls.length > 0) {
+      const resolvedPlan = resolvedPlans.get(finalAssistant)
+      if (resolvedPlan === undefined) {
+        toolBatch = {
+          disposition: 'pi_rejected',
+          calls: modelCalls.map((call) => ({ ...call, route: 'not_resolved' as const })),
+          results: [],
+          unresolvedToolCallIds: modelCalls.map((call) => call.toolCallId),
+        }
+      } else {
+        const results: AgentSliceToolResultFact[] = []
+        const unresolvedToolCallIds: string[] = []
+        if (resolvedPlan.disposition === 'auto_executed') {
+          for (const call of resolvedPlan.calls) {
+            if (call.route !== 'dispatch') continue
+            const executed = executedResults.get(call.toolCallId)
+            if (executed === undefined) unresolvedToolCallIds.push(call.toolCallId)
+            else results.push(executed)
+          }
+        }
+        toolBatch = {
+          disposition: resolvedPlan.disposition,
+          calls: resolvedPlan.calls,
+          results,
+          unresolvedToolCallIds,
+        }
+      }
+      report({ type: 'tool_batch', batch: toolBatch })
+    }
+
+    await Promise.all(pendingReports)
+    return {
+      status: 'turn',
+      assistant,
+      ...(toolBatch === undefined ? {} : { toolBatch }),
+      requests,
+      discardedPlaceholderToolResults,
+      agentEnded,
+    }
+  }
+}
+
+export function createAgentSliceDriver(): AgentSliceDriver {
+  return new PiAgentSliceDriver()
+}
+
+function captureRequest(model: Model<Api>, context: TranscriptContext): AgentSliceRequestCapture {
+  const messages = cloneJson(context.messages) as Message[]
+  return {
+    messages,
+    tools: getCurrentTools(messages),
+    system: getCurrentSystemPrompt(messages),
+    model: {
+      id: model.id,
+      provider: String(model.provider),
+      api: String(model.api),
+    },
+  }
+}
+
+function validateCommand(command: AgentSliceCommand): void {
+  if (!isPlainObject(command)) throw new AgentSliceContractError('invalid_projection', 'command must be an object')
+  if (!isPlainObject(command.projection)) throw new AgentSliceContractError('invalid_projection', 'command.projection is required')
+  if (!Array.isArray(command.projection.messages)) throw new AgentSliceContractError('invalid_projection', 'projection.messages must be an array')
+  if (!Array.isArray(command.projection.tools)) throw new AgentSliceContractError('invalid_projection', 'projection.tools must be an array')
+  if (!isPlainObject(command.projection.model)) throw new AgentSliceContractError('invalid_projection', 'projection.model is required')
+  if (typeof command.projection.system !== 'string') throw new AgentSliceContractError('invalid_projection', 'projection.system must be a string')
+  if (!isPlainObject(command.model)) throw new AgentSliceContractError('invalid_projection', 'command.model is required')
+  const expected = command.projection.model
+  if (command.model.id !== expected.model || String(command.model.provider) !== expected.provider) {
+    throw new AgentSliceContractError('projection_model_mismatch', 'command.model must match projection.model id/provider')
+  }
+  if (expected.api !== undefined && String(command.model.api) !== expected.api) {
+    throw new AgentSliceContractError('projection_model_mismatch', 'command.model.api must match projection.model.api when declared')
+  }
+  if (typeof command.streamFn !== 'function') throw new AgentSliceContractError('invalid_projection', 'command.streamFn must be a function')
+  if (!isPlainObject(command.dispatcher) || typeof command.dispatcher.dispatch !== 'function') {
+    throw new AgentSliceContractError('invalid_projection', 'command.dispatcher.dispatch is required')
+  }
+  if (!isPlainObject(command.toolBoundary) || typeof command.toolBoundary.resolveBatch !== 'function') {
+    throw new AgentSliceContractError('invalid_projection', 'command.toolBoundary.resolveBatch is required')
+  }
+  if (!isPlainObject(command.coordinator) || typeof command.coordinator.reportFact !== 'function') {
+    throw new AgentSliceContractError('invalid_projection', 'command.coordinator.reportFact is required')
+  }
+}

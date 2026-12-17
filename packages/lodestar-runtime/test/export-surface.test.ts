@@ -3,6 +3,23 @@ import { describe, expect, it } from 'vitest'
 import * as runtime from '../src/index.js'
 import type {
   Actor,
+  AgentSliceAssistantFact,
+  AgentSliceCommand,
+  AgentSliceContractErrorCode,
+  AgentSliceCoordinatorPort,
+  AgentSliceDriver,
+  AgentSliceFact,
+  AgentSliceModelToolCallFact,
+  AgentSliceRequestCapture,
+  AgentSliceResolvedToolCall,
+  AgentSliceResult,
+  AgentSliceResultStatus,
+  AgentSliceToolBatchDisposition,
+  AgentSliceToolBatchFact,
+  AgentSliceToolBoundary,
+  AgentSliceToolRequestResolver,
+  AgentSliceToolResolution,
+  AgentSliceToolResultFact,
   AgentToolDetails,
   AgentToolFailureDetails,
   AgentToolResultDetails,
@@ -48,6 +65,9 @@ import type {
   NamedSystemSection,
   OutputCheck,
   OutputValidator,
+  OperationDispatchPort,
+  OperationDispatchRequest,
+  OperationDispatchResult,
   PendingVerify,
   ProjectionBudget,
   ProjectionConfig,
@@ -112,6 +132,23 @@ type Forbidden = import('../src/index.js').endpointKey
 
 function describeSurface(input: {
   actor?: Actor
+  agentsliceassistantfact?: AgentSliceAssistantFact
+  agentslicecommand?: AgentSliceCommand
+  agentslicecontracterrorcode?: AgentSliceContractErrorCode
+  agentslicecoordinatorport?: AgentSliceCoordinatorPort
+  agentslicedriver?: AgentSliceDriver
+  agentslicefact?: AgentSliceFact
+  agentslicemodeltoolcallfact?: AgentSliceModelToolCallFact
+  agentslicerequestcapture?: AgentSliceRequestCapture
+  agentsliceresolvedtoolcall?: AgentSliceResolvedToolCall
+  agentsliceresult?: AgentSliceResult
+  agentsliceresultstatus?: AgentSliceResultStatus
+  agentslicetoolbatchdisposition?: AgentSliceToolBatchDisposition
+  agentslicetoolbatchfact?: AgentSliceToolBatchFact
+  agentslicetoolboundary?: AgentSliceToolBoundary
+  agentslicetoolrequestresolver?: AgentSliceToolRequestResolver
+  agentslicetoolresolution?: AgentSliceToolResolution
+  agentslicetoolresultfact?: AgentSliceToolResultFact
   agenttooldetails?: AgentToolDetails
   agenttoolfailuredetails?: AgentToolFailureDetails
   agenttoolresultdetails?: AgentToolResultDetails
@@ -157,6 +194,9 @@ function describeSurface(input: {
   namedsystemsession?: NamedSystemSection
   outputcheck?: OutputCheck
   outputvalidator?: OutputValidator
+  operationdispatchport?: OperationDispatchPort
+  operationdispatchrequest?: OperationDispatchRequest
+  operationdispatchresult?: OperationDispatchResult
   pendingverify?: PendingVerify
   projectionbudget?: ProjectionBudget
   projectionconfig?: ProjectionConfig
@@ -213,6 +253,7 @@ describe('package export surface', () => {
   it('keeps exactly the runtime values the package root promises', () => {
     expect(Object.keys(runtime).sort()).toEqual([
       'ASSISTANT_TEXT_MAX_BYTES',
+      'AgentSliceContractError',
       'CHART_MAX_BYTES',
       'CHART_MAX_POINTS',
       'CHART_MAX_POINT_CHARS',
@@ -228,6 +269,7 @@ describe('package export surface', () => {
       'MemoryAuditSink',
       'PLACEHOLDER',
       'PathParamMissError',
+      'PiAgentSliceDriver',
       'REDACT_MAX_BYTES',
       'SESSION_ENTRY_FIELD_SENSITIVITY',
       'SESSION_ENTRY_KINDS',
@@ -248,6 +290,8 @@ describe('package export surface', () => {
       'USER_INPUT_MAX_CHARS',
       'applyExtract',
       'applyMapping',
+      'assertOperationDispatchRequest',
+      'assertOperationDispatchResult',
       'bindingLabel',
       'chartHintOf',
       'clampToolResult',
@@ -258,7 +302,9 @@ describe('package export surface', () => {
       'confirmationSecretProblem',
       'confirmationSecretState',
       'createAgent',
+      'createAgentSliceDriver',
       'createAssistantMessageEntry',
+      'createAutoToolBoundary',
       'createFetchTransport',
       'createSummaryEntry',
       'createSystemRevisionEntry',
@@ -305,6 +351,23 @@ describe('package export surface', () => {
     expect(describeSurface({})).toBe('')
     const known: Array<keyof Parameters<typeof describeSurface>[0]> = [
       'actor',
+      'agentsliceassistantfact',
+      'agentslicecommand',
+      'agentslicecontracterrorcode',
+      'agentslicecoordinatorport',
+      'agentslicedriver',
+      'agentslicefact',
+      'agentslicemodeltoolcallfact',
+      'agentslicerequestcapture',
+      'agentsliceresolvedtoolcall',
+      'agentsliceresult',
+      'agentsliceresultstatus',
+      'agentslicetoolbatchdisposition',
+      'agentslicetoolbatchfact',
+      'agentslicetoolboundary',
+      'agentslicetoolrequestresolver',
+      'agentslicetoolresolution',
+      'agentslicetoolresultfact',
       'agenttooldetails',
       'agenttoolfailuredetails',
       'agenttoolresultdetails',
@@ -350,6 +413,9 @@ describe('package export surface', () => {
       'namedsystemsession',
       'outputcheck',
       'outputvalidator',
+      'operationdispatchport',
+      'operationdispatchrequest',
+      'operationdispatchresult',
       'pendingverify',
       'projectionbudget',
       'projectionconfig',
@@ -399,7 +465,7 @@ describe('package export surface', () => {
       'userinputentry',
       'userinputentryinput',
     ]
-    expect(known).toHaveLength(94)
+    expect(known).toHaveLength(114)
   })
 
   it('keeps endpointKey out of the package root', () => {

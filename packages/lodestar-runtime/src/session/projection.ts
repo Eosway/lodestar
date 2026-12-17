@@ -240,6 +240,8 @@ function prepareConfig(config: ProjectionConfig): PreparedConfig | string {
       return `tool ${name} parameters must be JSON-serializable`
     }
     if (!isPlainObject(parameters)) return `tool ${name} parameters must be a JSON object`
+    // 模型可见工具 schema：仅摘除顶层 required，让缺参到达 Lodestar 治理边界（D.2）；深层规则原样保留。
+    if (Object.hasOwn(parameters, 'required')) delete parameters.required
     tools.push({ name, description, parameters })
   }
   tools.sort((left, right) => compareStrings(left.name, right.name))

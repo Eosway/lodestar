@@ -113,9 +113,22 @@
     }
   },
   "boundary": {
-    "allowedFiles": ["src/loop/assemble.ts", "src/loop/create-agent.ts", "src/loop/tool-adapter.ts", "src/session/projection.ts", "src/stream/translate.ts"],
+    "allowedFiles": [
+      "src/driver/agent-slice.ts",
+      "src/loop/assemble.ts",
+      "src/loop/create-agent.ts",
+      "src/loop/tool-adapter.ts",
+      "src/session/projection.ts",
+      "src/stream/translate.ts"
+    ],
     "note": "pi 只允许出现在 allowedFiles（生产）与 allowedTestFiles（测试替身）；其他包一律不得 import @earendil-works/*。",
-    "allowedTestFiles": ["test/loop.test.ts", "test/translate.test.ts", "test/missing-args.test.ts", "test/session-projection.test.ts"]
+    "allowedTestFiles": [
+      "test/driver-contract.test.ts",
+      "test/loop.test.ts",
+      "test/translate.test.ts",
+      "test/missing-args.test.ts",
+      "test/session-projection.test.ts"
+    ]
   },
   "symbols": [
     {
@@ -342,11 +355,21 @@
       "package": "@earendil-works/pi-agent-core",
       "symbol": "beforeToolCall",
       "kind": "option",
-      "status": "forbidden",
-      "purpose": "治理钩子",
-      "usedAt": [],
-      "impact": "会把策略拆到两处，造成绕过路径",
-      "replaceable": "无需替换"
+      "status": "used",
+      "purpose": "W2a 临时 Agent 片段的批次边界观察/保守阻断钩子：整批判定为宿主接管时阻止本批全部 pi 工具执行并 terminate；不执行工具、不判审批、不写库，策略仍在分发器",
+      "usedAt": ["src/driver/agent-slice.ts"],
+      "impact": "钩子只阻断并交还协调器，不能改变 operationId/inputVersion 请求键或绕过分发器；若上游阻断/terminate 语义变化，混合批次整批接管测试会失败",
+      "replaceable": "低"
+    },
+    {
+      "package": "@earendil-works/pi-agent-core",
+      "symbol": "finishTurn",
+      "kind": "option",
+      "status": "used",
+      "purpose": "W2a 每个助手轮次结束固定返回 {action:'end'}，把控制权交回协调器，禁止底层循环自动发起下一次模型请求",
+      "usedAt": ["src/driver/agent-slice.ts"],
+      "impact": "若上游改变 finishTurn 判定或调用时机，自动续发测试会失败；Driver 不依赖其决定终态",
+      "replaceable": "低"
     },
     {
       "package": "@earendil-works/pi-agent-core",
