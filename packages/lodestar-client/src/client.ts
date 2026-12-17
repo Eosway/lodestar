@@ -1,35 +1,31 @@
 import { createParser } from 'eventsource-parser'
-import { describeError, type SseEnvelope } from '@eosway/lodestar-spec'
+import {
+  RUN_EVENT_TYPES,
+  describeError,
+  type CancelRunResponse,
+  type CreateRunRequest,
+  type CreateRunResponse,
+  type DecisionView,
+  type EntriesPageResponse,
+  type InputSubmissionView,
+  type RunEvent,
+  type RunSnapshot,
+  type RunView,
+  type TransientDeltaFrame,
+  type WaitListResponse,
+} from '@eosway/lodestar-spec'
 
 import { LodestarError, errorForStatus } from './errors.js'
 import type {
-  ArchiveConversationResponse,
-  CapabilitiesView,
-  ConversationDetail,
-  ConversationItemsQuery,
-  ConversationItemsResponse,
-  ConversationListFilter,
-  ConversationListResponse,
-  CreateConversationOptions,
-  CreateConversationResponse,
+  ConversationEntriesQuery,
   CreateRunOptions,
-  CreateRunResponse,
   DecideApprovalOptions,
-  DecideApprovalResponse,
-  EventPage,
-  SubmitFormOptions,
-  SubmitFormResponse,
-  EventQuery,
-  IdempotencyLookup,
-  InvocationPage,
-  InvocationQuery,
+  EventStreamCursor,
   LodestarClientOptions,
   ReconnectOptions,
-  RenameConversationResponse,
   RequestOptions,
-  RunDetail,
-  RunListFilter,
-  RunListResponse,
+  RunEventsQuery,
+  SubmitFormOptions,
   SubscribeEventsOptions,
 } from './types.js'
 
@@ -78,53 +74,219 @@ function reconnectConfig(value: SubscribeEventsOptions['reconnect']): Required<R
   }
 }
 
-function initialSeq(value: string | number | undefined): number {
-  const parsed = Number(value ?? 0)
-  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : 0
+function normalizeCursor(value: string | number, name: string): number {
+  const parsed = typeof value === 'string' ? (/^\d+$/.test(value) ? Number(value) : Number.NaN) : value
+  if (!Number.isSafeInteger(parsed) || parsed < 0) {
+    throw new LodestarError('INVALID_ARGUMENT', `${name} must be a non-negative safe integer`)
+  }
+  return parsed
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function requireRecord(body: unknown, what: string): Record<string, unknown> {
+  if (!isRecord(body)) throw new LodestarError('HTTP_ERROR', `${what}响应不是对象`, { details: body })
+  return body
+}
+
+function requireString(record: Record<string, unknown>, field: string, what: string): string {
+  const value = record[field]
+  if (typeof value !== 'string' || value.length === 0) {
+    throw new LodestarError('HTTP_ERROR', `${what}响应缺少 ${field}`, { details: record })
+  }
+  return value
+}
+
+function requireNonNegativeInteger(value: unknown, field: string, what: string): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+    throw new LodestarError('HTTP_ERROR', `${what}响应的 ${field} 不是非负整数`, { details: value })
+  }
+  return value
+}
+
+function requirePositiveInteger(value: unknown, field: string, what: string): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value <= 0) {
+    throw new LodestarError('HTTP_ERROR', `${what}响应的 ${field} 不是正整数`, { details: value })
+  }
+  return value
+}
+
+function optionalStringArray(value: unknown, field: string, what: string): readonly string[] | undefined {
+  if (value === undefined) return undefined
+  if (!Array.isArray(value) || !value.every((item) => typeof item === 'string')) {
+    throw new LodestarError('HTTP_ERROR', `${what}响应的 ${field} 不是字符串数组`, { details: value })
+  }
+  return value as readonly string[]
+}
+
+function requireCreateRunResponse(body: unknown): CreateRunResponse {
+  const record = requireRecord(body, '创建 run')
+  const runId = requireString(record, 'runId', '创建 run')
+  const conversationId = record.conversationId
+  if (conversationId !== undefined && (typeof conversationId !== 'string' || conversationId.length === 0)) {
+    throw new LodestarError('HTTP_ERROR', '创建 run 响应的 conversationId 不是非空字符串', { details: record })
+  }
+  if (record.replayed !== undefined && record.replayed !== true) {
+    throw new LodestarError('HTTP_ERROR', '创建 run 响应的 replayed 只允许 true', { details: record })
+  }
+  return {
+    runId,
+    ...(conversationId === undefined ? {} : { conversationId }),
+    ...(record.replayed === true ? { replayed: true as const } : {}),
+  }
+}
+
+function requireCancelRunResponse(body: unknown): CancelRunResponse {
+  const record = requireRecord(body, '取消 run')
+  const runId = requireString(record, 'runId', '取消 run')
+  if (record.accepted !== true) throw new LodestarError('HTTP_ERROR', '取消 run 响应必须 accepted:true', { details: record })
+  const cancelRequestedAt = requireString(record, 'cancelRequestedAt', '取消 run')
+  return { runId, accepted: true, cancelRequestedAt }
+}
+
+function requireWaitListResponse(body: unknown): WaitListResponse {
+  const record = requireRecord(body, '等待列表')
+  if (!Array.isArray(record.waits)) throw new LodestarError('HTTP_ERROR', '等待列表响应缺少 waits 数组', { details: record })
+  const lastEventSeq = requireNonNegativeInteger(record.lastEventSeq, 'lastEventSeq', '等待列表')
+  return { lastEventSeq, waits: record.waits as WaitListResponse['waits'] }
+}
+
+function requireWaitView(value: unknown, what: string): Record<string, unknown> {
+  const wait = requireRecord(value, what)
+  requireString(wait, 'id', what)
+  requireString(wait, 'runId', what)
+  requireString(wait, 'operationId', what)
+  requireString(wait, 'status', what)
+  return wait
+}
+
+function requireOperationView(value: unknown, what: string): Record<string, unknown> {
+  const operation = requireRecord(value, what)
+  requireString(operation, 'id', what)
+  requireString(operation, 'runId', what)
+  requireString(operation, 'status', what)
+  return operation
+}
+
+function requireRunView(body: unknown, what = 'run'): RunView {
+  const run = requireRecord(body, what)
+  requireString(run, 'id', what)
+  requireString(run, 'status', what)
+  requireNonNegativeInteger(run.lastEventSeq, 'lastEventSeq', what)
+  requireNonNegativeInteger(run.waitingCount, 'waitingCount', what)
+  return run as unknown as RunView
+}
+
+function requireSnapshot(body: unknown): RunSnapshot {
+  const snapshot = requireRecord(body, '快照')
+  const run = requireRunView(snapshot.run, '快照 run')
+  if (!Array.isArray(snapshot.waits)) throw new LodestarError('HTTP_ERROR', '快照响应缺少 waits 数组', { details: snapshot })
+  if (!Array.isArray(snapshot.operations)) throw new LodestarError('HTTP_ERROR', '快照响应缺少 operations 数组', { details: snapshot })
+  const lastEventSeq = requireNonNegativeInteger(snapshot.lastEventSeq, 'lastEventSeq', '快照')
+  return {
+    run,
+    waits: snapshot.waits.map((wait) => requireWaitView(wait, '快照等待')) as unknown as RunSnapshot['waits'],
+    operations: snapshot.operations.map((operation) => requireOperationView(operation, '快照操作')) as unknown as RunSnapshot['operations'],
+    lastEventSeq,
+  }
 }
 
 /**
- * 列表类响应的最小形状校验：`items` 必须是数组。
- *
- * `#request` 只保证「响应是 JSON」，不保证是这份契约的形状。把 `{}` 或错误体当空列表交出去，
- * 症状是「列表永远空白」——既没有异常也没有日志，之后排查只能一处一处翻代码。
+ * N2 回执只暴露 DecisionView 的字段：服务端多带的键（如历史 `runId`）不会被转交给调用方。
  */
-function requireItems<T>(body: unknown, what: string): T {
-  if (typeof body !== 'object' || body === null || !Array.isArray((body as { items?: unknown }).items)) {
-    throw new LodestarError('HTTP_ERROR', `${what}响应缺少 items 数组`, { details: body })
+function requireDecisionView(body: unknown): DecisionView {
+  const record = requireRecord(body, '决定')
+  const id = requireString(record, 'id', '决定')
+  const waitId = requireString(record, 'waitId', '决定')
+  const operationId = requireString(record, 'operationId', '决定')
+  const inputVersion = requirePositiveInteger(record.inputVersion, 'inputVersion', '决定')
+  if (record.action !== 'approve' && record.action !== 'reject') {
+    throw new LodestarError('HTTP_ERROR', '决定响应的 action 不合法', { details: record })
   }
-  return body as T
+  const actorId = requireString(record, 'actorId', '决定')
+  if (record.actorName !== undefined && typeof record.actorName !== 'string') {
+    throw new LodestarError('HTTP_ERROR', '决定响应的 actorName 不是字符串', { details: record })
+  }
+  const decidedAt = requireString(record, 'decidedAt', '决定')
+  return {
+    id,
+    waitId,
+    operationId,
+    inputVersion,
+    action: record.action,
+    actorId,
+    ...(record.actorName === undefined ? {} : { actorName: record.actorName }),
+    decidedAt,
+  }
 }
 
 /**
- * 会话改名的响应形状校验：`conversationId` 必须是非空字符串、`title` 必须是字符串。
- *
- * 与 `requireItems` 同一个理由：`#request` 只保证「响应是 JSON」。一个 `{}` 被当成改名成功，
- * 面板会把会话标题写成 `undefined`，而用户以为改好了。
+ * N3 回执只暴露 InputSubmissionView 的字段：`runId` / `resumedRunId` 不是这个回执的一部分。
  */
-function requireRename(body: unknown): RenameConversationResponse {
-  const value = (body ?? {}) as { conversationId?: unknown; title?: unknown }
-  if (typeof value.conversationId !== 'string' || value.conversationId.length === 0 || typeof value.title !== 'string') {
-    throw new LodestarError('HTTP_ERROR', '会话改名响应缺少 conversationId 或 title', { details: body })
+function requireInputSubmissionView(body: unknown): InputSubmissionView {
+  const record = requireRecord(body, '补参')
+  const id = requireString(record, 'id', '补参')
+  const waitId = requireString(record, 'waitId', '补参')
+  const operationId = requireString(record, 'operationId', '补参')
+  const inputVersion = requirePositiveInteger(record.inputVersion, 'inputVersion', '补参')
+  const status = record.operationStatus
+  if (status !== 'awaiting_input' && status !== 'awaiting_approval' && status !== 'ready') {
+    throw new LodestarError('HTTP_ERROR', '补参响应的 operationStatus 不合法', { details: record })
   }
-  return body as RenameConversationResponse
+  const missing = optionalStringArray(record.missing, 'missing', '补参')
+  const validationErrors = optionalStringArray(record.validationErrors, 'validationErrors', '补参')
+  const submittedAt = requireString(record, 'submittedAt', '补参')
+  const submittedBy = requireString(record, 'submittedBy', '补参')
+  return {
+    id,
+    waitId,
+    operationId,
+    inputVersion,
+    operationStatus: status,
+    ...(missing === undefined ? {} : { missing }),
+    ...(validationErrors === undefined ? {} : { validationErrors }),
+    submittedAt,
+    submittedBy,
+  }
 }
 
-/**
- * 归档响应的形状校验：`conversationId` 必须是非空字符串；`archivedAt` **要么缺席、要么是字符串**。
- *
- * 不补默认值：归档时服务端一定会给 `archivedAt`，缺席就说明这次不是归档那一路的响应——
- * 把它当成「归档成功但没有时间」会掩盖一次错误的路由匹配。取消归档时缺席是**正常**的，不回填。
- */
-function requireArchive(body: unknown): ArchiveConversationResponse {
-  const value = (body ?? {}) as { conversationId?: unknown; archivedAt?: unknown }
-  if (typeof value.conversationId !== 'string' || value.conversationId.length === 0) {
-    throw new LodestarError('HTTP_ERROR', '会话归档响应缺少 conversationId', { details: body })
+function requireEntriesPage(body: unknown): EntriesPageResponse {
+  const record = requireRecord(body, '会话条目')
+  if (!Array.isArray(record.entries)) throw new LodestarError('HTTP_ERROR', '会话条目响应缺少 entries 数组', { details: record })
+  const next = record.nextAfterSeq
+  if (next !== null && (typeof next !== 'number' || !Number.isSafeInteger(next) || next < 0)) {
+    throw new LodestarError('HTTP_ERROR', '会话条目响应的 nextAfterSeq 不是非负整数或 null', { details: record })
   }
-  if (value.archivedAt !== undefined && typeof value.archivedAt !== 'string') {
-    throw new LodestarError('HTTP_ERROR', '会话归档响应的 archivedAt 不是字符串', { details: body })
-  }
-  return body as ArchiveConversationResponse
+  return { entries: record.entries as EntriesPageResponse['entries'], nextAfterSeq: next }
+}
+
+function isTransientDeltaFrame(value: unknown): value is TransientDeltaFrame {
+  if (!isRecord(value)) return false
+  return (
+    value.v === 2 &&
+    value.type === 'message.delta' &&
+    typeof value.runId === 'string' &&
+    typeof value.messageId === 'string' &&
+    typeof value.text === 'string' &&
+    (value.attemptId === undefined || typeof value.attemptId === 'string')
+  )
+}
+
+function isRunEventEnvelope(value: unknown, runId: string): value is RunEvent {
+  if (!isRecord(value)) return false
+  return (
+    value.v === 2 &&
+    typeof value.seq === 'number' &&
+    Number.isSafeInteger(value.seq) &&
+    value.seq > 0 &&
+    value.runId === runId &&
+    typeof value.type === 'string' &&
+    (RUN_EVENT_TYPES as readonly string[]).includes(value.type) &&
+    typeof value.at === 'string' &&
+    isRecord(value.payload)
+  )
 }
 
 export class LodestarClient {
@@ -139,283 +301,179 @@ export class LodestarClient {
     this.#baseUrl = baseUrl.replace(/\/+$/, '')
     this.#headers = options.headers
     // 默认 fetch 必须**间接**调用：`globalThis.fetch` 是带 brand check 的内建方法，
-    // 裸引用之后若以别的东西作 `this` 调用（例如被赋到某个对象上当方法用），浏览器会抛
-    // `TypeError: Illegal invocation`。用箭头包装一次，调用点永远是 `globalThis.fetch(...)`，
-    // 与 `fetch.bind(globalThis)` 等价，但不占一个绑定函数。
+    // 裸引用之后若以别的 `this` 调用会报 `Illegal invocation`。
     const fetchImpl = options.fetch ?? ((...args: Parameters<typeof fetch>) => globalThis.fetch(...args))
     const onUnauthorized = options.onUnauthorized
-    // 只在需要通知时包一层，别让没用它的调用方也付一层闭包。
     this.#fetch =
       onUnauthorized === undefined
         ? fetchImpl
         : async (input, init) => {
             const response = await fetchImpl(input, init)
-            // 401 只通知，不接管：把同一个 response 原样交回调用方，status 与正文都不动。
             if (response.status === 401) {
-              // 通知失败不得改变这次请求的结果：回调抛错会让 401 变成 NETWORK_ERROR，
-              // status 与正文全丢——那等于把「登录过期」报成「网络断了」。
-              //
-              // `Promise.resolve(...)` 是给 async 回调准备的：同步 throw 由 catch 接住，
-              // 返回的 rejected promise 由 `.catch(() => {})` 接住——两条路都不能留未处理拒绝。
               try {
                 void Promise.resolve(onUnauthorized()).catch(() => {
-                  // 有意吞掉：这是通知，不是这次请求的一部分。
+                  // 通知失败不影响这次响应。
                 })
               } catch {
-                // 同步抛错走这里；两者的处理口径一致。
+                // 同步抛错与异步拒绝同一口径。
               }
             }
             return response
           }
   }
 
-  async createRun(input: string, options: CreateRunOptions = {}): Promise<CreateRunResponse> {
+  /** N7：`POST /runs`，请求体是 `CreateRunRequest`，返回 202 `CreateRunResponse`。 */
+  async createRun(request: CreateRunRequest, options: CreateRunOptions = {}): Promise<CreateRunResponse> {
     const headers: Record<string, string> = {}
-    if (options.idempotencyKey) headers['idempotency-key'] = options.idempotencyKey
-    // 可选键一律「不传就不带」：`routes` 与 `conversationId` 都是后加的，没指定时 body 里不该留一个
-    // 假字段——日志、幂等比对、会话归属排查都要靠 body 原话说话，多出来的键会让人以为调用方指定过。
-    const body = {
-      input,
-      ...(options.routes === undefined ? {} : { routes: options.routes }),
-      ...(options.conversationId === undefined ? {} : { conversationId: options.conversationId }),
+    if (options.idempotencyKey !== undefined) headers['idempotency-key'] = options.idempotencyKey
+    const body: CreateRunRequest = {
+      input: request.input,
+      ...(request.routes === undefined ? {} : { routes: request.routes }),
+      ...(request.conversationId === undefined ? {} : { conversationId: request.conversationId }),
     }
-    return this.#request<CreateRunResponse>('/runs', { method: 'POST', body: JSON.stringify(body), headers }, options)
-  }
-
-  /** 请求服务端取消运行；已结束时静默返回。 */
-  async cancelRun(runId: string, options: RequestOptions = {}): Promise<void> {
-    try {
-      // 恒发 `{}`：服务端按 JSON 解析请求体，声明了 application/json 却给空 body 会被判成非法 JSON。
-      await this.#request<unknown>(`/runs/${encodeURIComponent(runId)}/cancel`, { method: 'POST', body: JSON.stringify({}) }, options)
-    } catch (error) {
-      // 409 表示 run 已结束，取消是幂等的，不算失败。
-      if ((error as { status?: unknown }).status === 409) return
-      throw error
-    }
+    const raw = await this.#request<unknown>('/runs', { method: 'POST', body: JSON.stringify(body), headers }, options)
+    return requireCreateRunResponse(raw)
   }
 
   /**
-   * 能力面：模型当前能看到的工具清单、被扣下的工具，以及资产诊断。
+   * 以同一幂等键重放 N7，返回原 runId（202 `replayed:true`）。
    *
-   * 面板此前只能自己手写 `fetch(`${baseUrl}/capabilities`)`，于是又多一份身份头与错误映射；
-   * 这个方法只是把既有请求路径（身份头、超时、非 2xx → `LodestarError`、非 JSON → `HTTP_ERROR`）
-   * 接到契约里的 `CapabilitiesView` 上。**不**顺带暴露通用 `request()`：那会让 client 的每个
-   * 端点都能被绕过，错误映射也就没有了唯一出口。
+   * N7 没有只读查询形态：同 key 同 body 重放，同 key 异 body 抛 409 `idempotency_key_conflict`；
+   * 未命中会按 N7 创建新 run——调用方必须传回原始 `CreateRunRequest` 的全部字段。
    */
-  async capabilities(options: RequestOptions = {}): Promise<CapabilitiesView> {
-    return this.#request<CapabilitiesView>('/capabilities', {}, options)
+  async findRunByIdempotencyKey(key: string, request: CreateRunRequest, options: RequestOptions = {}): Promise<CreateRunResponse> {
+    return this.createRun(request, { ...options, idempotencyKey: key })
   }
 
-  async getRun(runId: string, options: RequestOptions = {}): Promise<RunDetail> {
-    return this.#request<RunDetail>(`/runs/${encodeURIComponent(runId)}`, {}, options)
+  /** N8：`POST /runs/:runId/cancel`；202 回执原样返回，409 `run_finished` 等错误照常抛出。 */
+  async cancelRun(runId: string, options: RequestOptions = {}): Promise<CancelRunResponse> {
+    const raw = await this.#request<unknown>(`/runs/${encodeURIComponent(runId)}/cancel`, { method: 'POST', body: JSON.stringify({}) }, options)
+    return requireCancelRunResponse(raw)
   }
 
-  /**
-   * 按提交键找回 runId：只读，只回答「我说过这句话吗」。
-   *
-   * 唯一用途是 `createRun` 被 abort、客户端没拿到 runId 时，找回服务端可能已经建出来的那条 run，
-   * 让「停止」还有落点。未命中（含别人的 run）返回 `undefined`，不抛异常——
-   * 「没提交过」是正常答案，不是错误。
-   */
-  async findRunByIdempotencyKey(key: string, options: RequestOptions = {}): Promise<IdempotencyLookup | undefined> {
-    try {
-      return await this.#request<IdempotencyLookup>(`/runs/by-idempotency-key/${encodeURIComponent(key)}`, {}, options)
-    } catch (error) {
-      if ((error as { status?: unknown }).status === 404) return undefined
-      throw error
-    }
+  /** N4：`GET /runs/:runId`，返回权威 `RunView`。 */
+  async getRun(runId: string, options: RequestOptions = {}): Promise<RunView> {
+    const raw = await this.#request<unknown>(`/runs/${encodeURIComponent(runId)}`, {}, options)
+    return requireRunView(raw)
   }
 
-  /**
-   * 新建会话（多轮的第一步）。
-   *
-   * body 恒为 `{}` 或 `{ title }`：身份头已经决定了归属，body 里**没有**任何能指定归属的键。
-   * 不传标题就由服务端起名（带服务端本地时间），client 不补默认值——两处各拼一个名字，
-   * 用户看到的就会是「同一个会话两个标题」。
-   */
-  async createConversation(options: CreateConversationOptions = {}, requestOptions: RequestOptions = {}): Promise<CreateConversationResponse> {
-    // 恒发 `{}`：声明了 application/json 却给空 body 会被服务端判成非法 JSON（与 cancelRun 同理）。
-    const body = options.title === undefined ? {} : { title: options.title }
-    return this.#request<CreateConversationResponse>('/conversations', { method: 'POST', body: JSON.stringify(body) }, requestOptions)
+  /** N5：`GET /runs/:runId/snapshot`，同一读快照里的 run / waits / operations / lastEventSeq。 */
+  async getSnapshot(runId: string, options: RequestOptions = {}): Promise<RunSnapshot> {
+    const raw = await this.#request<unknown>(`/runs/${encodeURIComponent(runId)}/snapshot`, {}, options)
+    return requireSnapshot(raw)
   }
 
-  /**
-   * 列本人的会话，新的在前。默认不含已归档；`limit` 缺省由服务端取 50（上限 200）。
-   */
-  async listConversations(filter: ConversationListFilter = {}, requestOptions: RequestOptions = {}): Promise<ConversationListResponse> {
-    const search = new URLSearchParams()
-    if (filter.limit !== undefined) search.set('limit', String(filter.limit))
-    if (filter.includeArchived !== undefined) search.set('includeArchived', String(filter.includeArchived))
-    const suffix = search.toString()
-    const body = await this.#request<unknown>(`/conversations${suffix.length > 0 ? `?${suffix}` : ''}`, {}, requestOptions)
-    return requireItems<ConversationListResponse>(body, '会话列表')
+  /** N1：`GET /runs/:runId/waits`，含已闭合等待。 */
+  async listWaits(runId: string, options: RequestOptions = {}): Promise<WaitListResponse> {
+    const raw = await this.#request<unknown>(`/runs/${encodeURIComponent(runId)}/waits`, {}, options)
+    return requireWaitListResponse(raw)
   }
 
-  /**
-   * 读一个会话的摘要。
-   *
-   * 不存在与「不是本人的」都是 404 `conversation_not_found`：服务端刻意不区分，
-   * 否则这个端点就成了「某个会话 id 存不存在」的探测器。
-   */
-  async getConversation(conversationId: string, requestOptions: RequestOptions = {}): Promise<ConversationDetail> {
-    return this.#request<ConversationDetail>(`/conversations/${encodeURIComponent(conversationId)}`, {}, requestOptions)
-  }
-
-  /**
-   * 改会话标题，返回服务端落库后的那一个。
-   *
-   * body 恒为 `{"title": "..."}`：`PATCH` 是局部更新，`title` 是这里唯一允许改的字段——
-   * 条件展开（`title` 为 `undefined` 时发 `{}`）会让一次「改标题」变成一次空 PATCH，
-   * 服务端判 400 `invalid_title`，而调用方以为自己发了。
-   *
-   * 400 `invalid_title`（空串 / 超 100 字符）与 404 `conversation_not_found`（不存在与不是本人的
-   * 同一个码）都按既有映射抛 `LodestarError`，不在这里另造码。
-   */
-  async renameConversation(conversationId: string, title: string, requestOptions: RequestOptions = {}): Promise<RenameConversationResponse> {
-    const body = await this.#request<unknown>(
-      `/conversations/${encodeURIComponent(conversationId)}`,
-      { method: 'PATCH', body: JSON.stringify({ title }) },
-      requestOptions
-    )
-    return requireRename(body)
-  }
-
-  /**
-   * 归档 / 取消归档一个会话（**软删**：列表默认看不到，`includeArchived: true` 仍在）。
-   *
-   * body 恒为 `{"archived":true}` 或 `{"archived":false}`：`archived` 是布尔，不是字符串、不是省略。
-   * 同一条 `PATCH` 上一次**只改一件事**：`title` 与 `archived` 必须且只能给一个——两个都不给是
-   * 「这次 PATCH 什么都不改」，两个都给是「半成功」（标题改了归档没改），服务端一律 400 `invalid_body`。
-   * `archived` 不是布尔是 400 `invalid_archived`。两个码都按既有映射抛 `LodestarError`。
-   *
-   * 响应形状见 `ArchiveConversationResponse`：取消归档时**没有** `archivedAt` 键。
-   */
-  async archiveConversation(conversationId: string, archived: boolean, requestOptions: RequestOptions = {}): Promise<ArchiveConversationResponse> {
-    const body = await this.#request<unknown>(
-      `/conversations/${encodeURIComponent(conversationId)}`,
-      { method: 'PATCH', body: JSON.stringify({ archived }) },
-      requestOptions
-    )
-    return requireArchive(body)
-  }
-
-  /**
-   * 分页读会话条目（`seq` 升序，会话内**从 0 起**——首条 `system` 就是 `seq=0`）。
-   *
-   * 这是读会话历史的唯一入口（`/messages` 端点已随确认机制一起删除）：消息只是条目里的一类，
-   * 工具卡与审批状态都只在条目上，读两次会得出两份互相矛盾的「历史」。
-   *
-   * `afterSeq: 0` 是有效游标，必须如实发出；服务端缺省是「第一条之前」，不发就是从头读。
-   * 负值不是游标，是调用方算错了：不发它，也不替调用方改成 0——改成 0 会把「传错了」伪装成
-   * 「读到了第一页」。
-   *
-   * 翻页用响应里的 `nextAfter`（不是最后一条可见条目的 `seq`）：`null` 即到头。
-   */
-  async listConversationItems(
-    conversationId: string,
-    query: ConversationItemsQuery = {},
-    requestOptions: RequestOptions = {}
-  ): Promise<ConversationItemsResponse> {
-    const search = new URLSearchParams()
-    if (query.afterSeq !== undefined && query.afterSeq >= 0) search.set('afterSeq', String(query.afterSeq))
-    if (query.limit !== undefined) search.set('limit', String(query.limit))
-    const suffix = search.toString()
-    const body = await this.#request<unknown>(
-      `/conversations/${encodeURIComponent(conversationId)}/items${suffix.length > 0 ? `?${suffix}` : ''}`,
-      {},
-      requestOptions
-    )
-    return requireItems<ConversationItemsResponse>(body, '会话条目')
-  }
-
-  /**
-   * 对一条等着的工具调用做出裁决（放行 / 拒绝）。
-   *
-   * body 恒为 `{ decision }` 一个键：裁决只表达取舍，理由不随这里上行（与确认卡同一口径）。
-   * 404 `approval_not_found`（条目不存在、或不属于这个会话）与 409 `approval_already_decided`
-   * （已有人决过、或已到期）都抛 code 可判别的 `LodestarError`，由调用方静默收敛。
-   */
-  async decideApproval(
-    conversationId: string,
-    itemId: string,
-    input: DecideApprovalOptions,
-    requestOptions: RequestOptions = {}
-  ): Promise<DecideApprovalResponse> {
-    return this.#request<DecideApprovalResponse>(
-      `/conversations/${encodeURIComponent(conversationId)}/items/${encodeURIComponent(itemId)}/approval`,
+  /** N2：`POST /runs/:runId/waits/:waitId/decision`，返回不含 runId/resumedRunId 的 `DecisionView`。 */
+  async decideApproval(runId: string, waitId: string, input: DecideApprovalOptions, requestOptions: RequestOptions = {}): Promise<DecisionView> {
+    const raw = await this.#request<unknown>(
+      `/runs/${encodeURIComponent(runId)}/waits/${encodeURIComponent(waitId)}/decision`,
       { method: 'POST', body: JSON.stringify({ decision: input.decision }) },
       requestOptions
     )
+    return requireDecisionView(raw)
   }
 
   /**
-   * 提交一张填好的表：落成「提交条目 + 一条等着的工具调用」，不建 run。
+   * N3：`POST /runs/:runId/waits/:waitId/input`，返回不含 runId/resumedRunId 的 `InputSubmissionView`。
    *
-   * 幂等键走 `Idempotency-Key` 头（与 `POST /runs` 同一口径）：同一次提交被重发时服务端回
-   * 201（首次）或 200（命中既有），两份体的 id 相同——调用方不必自己判重。
-   * 400 `invalid_body`（body 带了多余的键，例如自己指定 `callId`）与 400 `invalid_arguments`
-   * （`values` 没过资产 schema，`details.errors`／`missing` 指出缺什么）都是**不可重试**的错。
+   * 409 `idempotency_key_conflict` 等非 2xx 原样抛出，不能被当作已提交成功。
    */
-  async submitForm(conversationId: string, input: SubmitFormOptions, requestOptions: RequestOptions = {}): Promise<SubmitFormResponse> {
-    return this.#request<SubmitFormResponse>(
-      `/conversations/${encodeURIComponent(conversationId)}/forms`,
-      {
-        method: 'POST',
-        body: JSON.stringify({ tool: input.tool, values: input.values }),
-        ...(input.idempotencyKey === undefined ? {} : { headers: { 'idempotency-key': input.idempotencyKey } }),
-      },
+  async submitForm(runId: string, waitId: string, input: SubmitFormOptions, requestOptions: RequestOptions = {}): Promise<InputSubmissionView> {
+    const headers: Record<string, string> = {}
+    if (input.idempotencyKey !== undefined) headers['idempotency-key'] = input.idempotencyKey
+    const raw = await this.#request<unknown>(
+      `/runs/${encodeURIComponent(runId)}/waits/${encodeURIComponent(waitId)}/input`,
+      { method: 'POST', body: JSON.stringify({ inputVersion: input.inputVersion, values: input.values }), headers },
       requestOptions
     )
+    return requireInputSubmissionView(raw)
   }
-  async listRuns(filter: RunListFilter = {}, options: RequestOptions = {}): Promise<RunListResponse> {
-    const query = new URLSearchParams()
-    if (filter.status !== undefined) query.set('status', filter.status)
-    if (filter.limit !== undefined) query.set('limit', String(filter.limit))
-    if (filter.includeArchived !== undefined) query.set('includeArchived', String(filter.includeArchived))
-    const search = query.toString()
-    return this.#request<RunListResponse>(`/runs${search.length > 0 ? `?${search}` : ''}`, {}, options)
+
+  /** N9：`GET /conversations/:conversationId/entries`，分页读会话条目。 */
+  async listConversationItems(conversationId: string, query: ConversationEntriesQuery = {}, requestOptions: RequestOptions = {}): Promise<EntriesPageResponse> {
+    const search = new URLSearchParams()
+    if (query.afterSeq !== undefined) {
+      if (!Number.isSafeInteger(query.afterSeq) || query.afterSeq < 0) {
+        throw new LodestarError('INVALID_ARGUMENT', 'afterSeq must be a non-negative safe integer')
+      }
+      search.set('afterSeq', String(query.afterSeq))
+    }
+    if (query.limit !== undefined) search.set('limit', String(query.limit))
+    const suffix = search.toString()
+    const raw = await this.#request<unknown>(
+      `/conversations/${encodeURIComponent(conversationId)}/entries${suffix.length > 0 ? `?${suffix}` : ''}`,
+      {},
+      requestOptions
+    )
+    return requireEntriesPage(raw)
+  }
+
+  /** N5 的 operations 投影。 */
+  async getRunInvocations(runId: string, options: RequestOptions = {}): Promise<RunSnapshot['operations']> {
+    const snapshot = await this.getSnapshot(runId, options)
+    return snapshot.operations
+  }
+
+  /** 经 N6 `after` 重放持久事件：流在 `run.finished` 后结束，返回期间收到的持久事件。 */
+  async getRunEvents(runId: string, query: RunEventsQuery = {}): Promise<RunEvent[]> {
+    const events: RunEvent[] = []
+    await this.subscribeEvents(runId, {
+      ...(query.signal === undefined ? {} : { signal: query.signal }),
+      ...(query.after === undefined ? {} : { after: query.after }),
+      ...(query.lastEventId === undefined ? {} : { lastEventId: query.lastEventId }),
+      ...(query.reconnect === undefined ? {} : { reconnect: query.reconnect }),
+      onEvent: (event) => {
+        events.push(event)
+      },
+    })
+    return events
   }
 
   /**
-   * 分页读取事件历史。
+   * N6：订阅 `/runs/:runId/events`。
    *
-   * 是否还有更多：`nextAfter === null && isTerminal(status)` 才是没有更多；
-   * `nextAfter === null` 且 status 非终态时，后续事件仍会产生。
+   * `event: run-event` 才推进游标并回调 `onEvent`；`event: message.delta` 是瞬态帧，
+   * 只进 `onDelta`，既不推进游标也不参与 `seq <= snapshot.lastEventSeq` 的持久去重。
    */
-  async getRunEvents(runId: string, query: EventQuery = {}, options: RequestOptions = {}): Promise<EventPage> {
-    const search = new URLSearchParams()
-    if (query.after !== undefined) search.set('after', String(query.after))
-    if (query.limit !== undefined) search.set('limit', String(query.limit))
-
-    const suffix = search.toString()
-    return this.#request<EventPage>(`/runs/${encodeURIComponent(runId)}/events/history${suffix.length > 0 ? `?${suffix}` : ''}`, {}, options)
-  }
-
-  /** 审计查询：按工具与结果筛选某次 run 的工具调用。 */
-  async getRunInvocations(runId: string, query: InvocationQuery = {}, options: RequestOptions = {}): Promise<InvocationPage> {
-    const search = new URLSearchParams()
-    if (query.tool !== undefined) search.set('tool', query.tool)
-    if (query.ok !== undefined) search.set('ok', String(query.ok))
-    if (query.limit !== undefined) search.set('limit', String(query.limit))
-    if (query.offset !== undefined) search.set('offset', String(query.offset))
-
-    const suffix = search.toString()
-    return this.#request<InvocationPage>(`/runs/${encodeURIComponent(runId)}/invocations${suffix.length > 0 ? `?${suffix}` : ''}`, {}, options)
-  }
-
   async subscribeEvents(runId: string, options: SubscribeEventsOptions): Promise<void> {
     const reconnect = reconnectConfig(options.reconnect)
-    let lastSeq = initialSeq(options.lastEventId)
+    const headerCursor = options.lastEventId === undefined ? undefined : normalizeCursor(options.lastEventId, 'lastEventId')
+    const afterCursor = options.after === undefined ? undefined : normalizeCursor(options.after, 'after')
+    const snapshotCursor = options.snapshotLastEventSeq === undefined ? undefined : normalizeCursor(options.snapshotLastEventSeq, 'snapshotLastEventSeq')
+    let lastSeq = headerCursor === undefined ? Math.max(afterCursor ?? 0, snapshotCursor ?? 0) : Math.max(headerCursor, snapshotCursor ?? 0)
+    let headerForced = headerCursor !== undefined || snapshotCursor !== undefined
     let attempt = 0
+    const cursor: EventStreamCursor = {
+      get cursor() {
+        return lastSeq
+      },
+      alignTo(snapshotLastEventSeq: number): void {
+        const aligned = normalizeCursor(snapshotLastEventSeq, 'snapshot.lastEventSeq')
+        if (aligned > lastSeq) {
+          lastSeq = aligned
+          headerForced = true
+        }
+      },
+    }
+    options.onCursorReady?.(cursor)
 
     for (;;) {
       const headers = new Headers(await this.#headers?.())
       headers.set('accept', 'text/event-stream')
-      if (lastSeq > 0) headers.set('last-event-id', String(lastSeq))
+      if ((attempt === 0 && headerForced) || (attempt > 0 && lastSeq > 0)) headers.set('last-event-id', String(lastSeq))
+      const search = new URLSearchParams()
+      if (attempt === 0 && afterCursor !== undefined) search.set('after', String(afterCursor))
+      const suffix = search.toString()
 
       let response: Response
       try {
-        response = await this.#fetch(`${this.#baseUrl}/runs/${encodeURIComponent(runId)}/events`, {
+        response = await this.#fetch(`${this.#baseUrl}/runs/${encodeURIComponent(runId)}/events${suffix.length > 0 ? `?${suffix}` : ''}`, {
           method: 'GET',
           headers,
           signal: options.signal,
@@ -446,18 +504,38 @@ export class LodestarClient {
       const parser = createParser({
         onEvent(message) {
           if (message.event === 'ping' || message.data.length === 0) return
+          if (message.event !== 'run-event' && message.event !== 'message.delta') return
+          if (terminalSeen) return
 
-          let envelope: SseEnvelope
+          let parsed: unknown
           try {
-            envelope = JSON.parse(message.data) as SseEnvelope
+            parsed = JSON.parse(message.data) as unknown
           } catch (error) {
             parseError = new LodestarError('STREAM_ERROR', 'SSE 事件不是合法 JSON', { cause: error })
             return
           }
-          if (!Number.isSafeInteger(envelope.seq) || envelope.seq <= lastSeq) return
-          lastSeq = envelope.seq
-          if (envelope.type === 'run.end') terminalSeen = true
-          options.onEvent(envelope)
+
+          if (message.event === 'message.delta') {
+            if (terminalSeen) return
+            if (!isTransientDeltaFrame(parsed)) {
+              parseError = new LodestarError('STREAM_ERROR', 'SSE 瞬态增量帧形状不合法', { details: parsed })
+              return
+            }
+            // 瞬态帧不比较 seq、不推进游标；runId 不匹配的帧不交给本订阅。
+            if (parsed.runId === runId) options.onDelta?.(parsed)
+            return
+          }
+
+          if (!isRunEventEnvelope(parsed, runId)) {
+            parseError = new LodestarError('STREAM_ERROR', 'SSE 持久事件形状或 runId 不合法', { details: parsed })
+            return
+          }
+          if (parsed.type === 'run.finished') terminalSeen = true
+          // 重复事件与 N5 快照已覆盖的更早事件都在这里被丢弃：不重复追加、不二次结算。
+          // 被丢弃的 run.finished 仍是流的终态边界，所以 terminalSeen 必须先于去重记录。
+          if (parsed.seq <= lastSeq) return
+          lastSeq = parsed.seq
+          options.onEvent(parsed)
         },
         onError(error) {
           parseError = new LodestarError('STREAM_ERROR', `SSE 解析失败：${error.message}`, { cause: error })
@@ -493,7 +571,7 @@ export class LodestarClient {
         return
       }
 
-      const streamError = new LodestarError('STREAM_ERROR', '事件流在 run.end 前结束', { retryable: true })
+      const streamError = new LodestarError('STREAM_ERROR', '事件流在 run.finished 前结束', { retryable: true })
       if (!reconnect || attempt >= reconnect.maxAttempts) throw streamError
       await delay(Math.min(reconnect.initialDelayMs * 2 ** attempt, reconnect.maxDelayMs))
       attempt += 1

@@ -1,72 +1,73 @@
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
-import type { RunEndStatus } from '@eosway/lodestar-spec'
+import type { RunStatus as SpecRunStatus, RunTerminalStatus as SpecRunTerminalStatus } from '@eosway/lodestar-spec'
 import { describe, expect, it } from 'vitest'
 
 import * as vue from '../src/index.js'
 import type {
   AttachRunOptions,
-  LodestarAuthoritativeTerminal,
   LodestarMessage,
-  LodestarProvisionalTerminal,
-  LodestarRunStatus,
-  LodestarTerminal,
-  LodestarTerminalDivergence,
-  LodestarTerminalStatus,
-  LodestarTerminalUnverifiedReason,
+  LodestarStreamingMessage,
   LodestarToolState,
   LodestarUiError,
   RestoreConversationOptions,
+  RunStatus,
+  RunTerminalStatus,
   StartRunOptions,
+  SubmitFormOptions,
   UseLodestarTaskRun,
   UseLodestarTaskRunOptions,
 } from '../src/index.js'
 
-/**
- * 包根的公开面：运行时键逐个列出，本包自己的类型名靠一个签名引一遍。
- *
- * 为什么要有这份守卫：这是**唯一对外发布**的包，而此前它是唯一没有键守卫的——
- * 往包根加一个 value 导出，119 条测试全绿，下游却从此多了兼容义务。
- *
- * 名单来自 `dist/index.d.ts`（10 个运行时键 = 2 个本包 + 8 个转出 client 契约面；
- * 本包自己的类型 15 个）。转出的那 8 个不在这里逐个列：它们是 client 契约面的镜像，
- * 列一遍等于把 client 的每次增删复制到这里。
- */
 function describeSurface(input: {
   attachrunoptions?: AttachRunOptions
-  lodestarauthoritativeterminal?: LodestarAuthoritativeTerminal
   lodestarmessage?: LodestarMessage
-  lodestarprovisionalterminal?: LodestarProvisionalTerminal
-  lodestarrunstatus?: LodestarRunStatus
-  lodestarterminal?: LodestarTerminal
-  lodestarterminaldivergence?: LodestarTerminalDivergence
-  lodestarterminalstatus?: LodestarTerminalStatus
-  lodestarterminalunverifiedreason?: LodestarTerminalUnverifiedReason
+  lodestarstreamingmessage?: LodestarStreamingMessage
   lodestartoolstate?: LodestarToolState
   lodestarerror?: LodestarUiError
   restoreconversationoptions?: RestoreConversationOptions
   startrunoptions?: StartRunOptions
+  submitformoptions?: SubmitFormOptions
   uselodestartaskrun?: UseLodestarTaskRun
   uselodestartaskrunoptions?: UseLodestarTaskRunOptions
 }): string {
   return Object.keys(input).join(',')
 }
 
-/** 两个类型是否互为同一组取值；任一侧多一个或少一个都是 `false`。 */
 type SameValues<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false
+type HasKey<T, K extends PropertyKey> = K extends keyof T ? true : false
 
-/**
- * 包根目录：vitest 在 happy-dom 下把 `import.meta.url` 换成 http 地址，读不到源码，
- * 所以从 `process.cwd()` 起找（`pnpm -C packages/lodestar-vue test` 时 cwd 就是包根，
- * 从仓库根跑 `pnpm -r test` 时是仓库根）。
- */
 function packageRoot(): string {
   const candidates = [process.cwd(), join(process.cwd(), 'packages/lodestar-vue')]
   const hit = candidates.find((dir) => existsSync(join(dir, 'src/types.ts')))
   if (hit === undefined) throw new Error(`找不到 lodestar-vue 的 src 目录：cwd=${process.cwd()}`)
   return hit
 }
+
+function sourceFiles(dir: string): string[] {
+  return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+    const path = join(dir, entry.name)
+    if (entry.isDirectory()) return sourceFiles(path)
+    return entry.name.endsWith('.ts') ? [path] : []
+  })
+}
+
+const noDecisionRunId: HasKey<NonNullable<Awaited<ReturnType<UseLodestarTaskRun['decideApproval']>>>, 'runId'> = false
+const noDecisionResumedRunId: HasKey<NonNullable<Awaited<ReturnType<UseLodestarTaskRun['decideApproval']>>>, 'resumedRunId'> = false
+const noSubmissionRunId: HasKey<NonNullable<Awaited<ReturnType<UseLodestarTaskRun['submitForm']>>>, 'runId'> = false
+const noSubmissionResumedRunId: HasKey<NonNullable<Awaited<ReturnType<UseLodestarTaskRun['submitForm']>>>, 'resumedRunId'> = false
+const noFollowRun: HasKey<UseLodestarTaskRun, 'followRun'> = false
+const noNewConversation: HasKey<UseLodestarTaskRun, 'newConversation'> = false
+const noPendingApproval: HasKey<UseLodestarTaskRun, 'pendingApproval'> = false
+const noRenameConversation: HasKey<UseLodestarTaskRun, 'renameConversation'> = false
+const noArchiveConversation: HasKey<UseLodestarTaskRun, 'archiveConversation'> = false
+const noActiveRunId: HasKey<UseLodestarTaskRun, 'activeRunId'> = false
+const noAttachResume: HasKey<AttachRunOptions, 'resume'> = false
+const noRestoreResume: HasKey<RestoreConversationOptions, 'resume'> = false
+const restoreOnlyConversationId: SameValues<keyof RestoreConversationOptions, 'conversationId'> = true
+const sameRunStatus: SameValues<RunStatus, SpecRunStatus> = true
+const sameTerminalStatus: SameValues<RunTerminalStatus, SpecRunTerminalStatus> = true
 
 describe('package export surface', () => {
   it('keeps exactly the runtime values the package root promises', () => {
@@ -90,36 +91,69 @@ describe('package export surface', () => {
 
     const known: Array<keyof Parameters<typeof describeSurface>[0]> = [
       'attachrunoptions',
-      'lodestarauthoritativeterminal',
       'lodestarmessage',
-      'lodestarprovisionalterminal',
-      'lodestarrunstatus',
-      'lodestarterminal',
-      'lodestarterminaldivergence',
-      'lodestarterminalstatus',
-      'lodestarterminalunverifiedreason',
+      'lodestarstreamingmessage',
       'lodestartoolstate',
       'lodestarerror',
       'restoreconversationoptions',
       'startrunoptions',
+      'submitformoptions',
       'uselodestartaskrun',
       'uselodestartaskrunoptions',
     ]
-    expect(known).toHaveLength(15)
+    expect(known).toHaveLength(10)
   })
 
-  it('takes the terminal vocabulary from spec instead of restating it', () => {
-    // 类型侧：两个方向都可赋值才算同一组取值（抄成四字面量时，spec 加第五个就会变 false）。
-    const same: SameValues<LodestarTerminalStatus, RunEndStatus> = true
-    expect(same).toBe(true)
+  it('takes the six-value run vocabulary from spec instead of restating it', () => {
+    expect(sameRunStatus).toBe(true)
+    expect(sameTerminalStatus).toBe(true)
   })
 
-  it('keeps the list itself honest by counting the declarations it claims to cover', () => {
-    // 上面那份名单是可以被「顺手改绿」的：删一个名字再删一条断言里的项，测试照样过。
-    // 这条从源码里数声明，名单少一个就红——名单与被它守卫的东西必须来自两处。
-    // 本包的类型声明只剩 `types.ts` 一处：配置形状随 `useLodestarClient` 一起搬去了 client 包。
+  it('keeps the list itself honest by counting the interfaces it claims to cover', () => {
     const source = readFileSync(join(packageRoot(), 'src/types.ts'), 'utf8')
-    const declared = source.match(/^export (?:type|interface) /gm) ?? []
-    expect(declared).toHaveLength(15)
+    const declared = source.match(/^export interface (\w+)/gm) ?? []
+    expect(declared).toHaveLength(10)
+  })
+
+  it('forbids legacy task methods and run-switching receipt fields at the type level', () => {
+    expect([
+      noDecisionRunId,
+      noDecisionResumedRunId,
+      noSubmissionRunId,
+      noSubmissionResumedRunId,
+      noFollowRun,
+      noNewConversation,
+      noPendingApproval,
+      noRenameConversation,
+      noArchiveConversation,
+      noActiveRunId,
+      noAttachResume,
+      noRestoreResume,
+    ]).toEqual(new Array(12).fill(false))
+    expect(restoreOnlyConversationId).toBe(true)
+  })
+
+  it('keeps removed legacy symbols out of every vue source file', () => {
+    const banned = ['RunEndStatus', 'TaskStatus', 'TerminalStatus', 'SseEnvelope', 'Item', 'ItemPayload', 'ApprovalStatus', 'UiNavigatePayload', 'needsInput']
+    const files = sourceFiles(join(packageRoot(), 'src'))
+    expect(files.length).toBeGreaterThan(0)
+    for (const file of files) {
+      const text = readFileSync(file, 'utf8')
+      for (const symbol of banned) {
+        const pattern = new RegExp(`\\b${symbol}\\b`)
+        expect(pattern.test(text), `${file.slice(packageRoot().length + 1)} 仍引用旧符号 ${symbol}`).toBe(false)
+      }
+      expect(text, `${file.slice(packageRoot().length + 1)} 仍含旧路由`).not.toMatch(/\/invocations|\/by-idempotency-key|\/items\b/)
+    }
+  })
+
+  it('keeps removed legacy methods and implicit resume words out of vue sources and examples', () => {
+    const banned = /\b(followRun|newConversation|pendingApproval|renameConversation|archiveConversation|activeRunId|resumedRunId|resume)\b/
+    const root = packageRoot()
+    const files = [...sourceFiles(join(root, 'src')), ...sourceFiles(join(root, 'examples'))]
+    for (const file of files) {
+      const text = readFileSync(file, 'utf8')
+      expect(banned.test(text), `${file.slice(root.length + 1)} 仍出现已删除/禁用的方法或续跑词`).toBe(false)
+    }
   })
 })

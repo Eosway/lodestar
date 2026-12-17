@@ -26,6 +26,14 @@ function sources(dir: string): string[] {
 }
 
 describe('run/ directory boundary', () => {
+  it('keeps only the projection module behind the run barrel', () => {
+    const entries = readdirSync(join(packageRoot(), 'src/run'), { withFileTypes: true })
+      .filter((entry) => entry.isFile())
+      .map((entry) => entry.name)
+      .sort()
+    expect(entries).toEqual(['index.ts', 'project.ts'])
+  })
+
   it('lets nothing outside src/run reach past the barrel', () => {
     const root = packageRoot()
     const offenders = sources(join(root, 'src')).flatMap((path) => {

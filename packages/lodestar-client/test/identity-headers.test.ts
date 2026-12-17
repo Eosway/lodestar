@@ -3,13 +3,22 @@ import { describe, expect, it, vi } from 'vitest'
 import { LodestarError, createLodestarClient, identityHeaders, type LodestarIdentity } from '../src/index.js'
 
 const IDENTITY: LodestarIdentity = { token: 'tok-1', id: 'u1', name: '张三', permissions: ['alarm:read', 'alarm:write'] }
+const RUN_VIEW = JSON.stringify({
+  id: 'run-1',
+  actorId: 'u1',
+  status: 'running',
+  createdAt: '2026-12-18T00:00:00.000Z',
+  updatedAt: '2026-12-18T00:00:00.000Z',
+  waitingCount: 0,
+  lastEventSeq: 0,
+})
 
 interface SentRequest {
   readonly url: string
   readonly headers: Headers
 }
 
-function stubFetch(respond: (input: RequestInfo | URL, init?: RequestInit) => Response = () => new Response('{}', { status: 200 })) {
+function stubFetch(respond: (input: RequestInfo | URL, init?: RequestInit) => Response = () => new Response(RUN_VIEW, { status: 200 })) {
   const sent: SentRequest[] = []
   const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     sent.push({ url: String(input), headers: new Headers(init?.headers) })
@@ -28,9 +37,9 @@ describe('identityHeaders', () => {
       fetch: stub.fetch,
     })
 
-    await client.listRuns()
+    await client.getRun('run-1')
     token = 'tok-2'
-    await client.listRuns()
+    await client.getRun('run-1')
 
     // 每次请求重读：缓存一个头对象等于缓存了一次登录态。
     expect(stub.sent.map((entry) => entry.headers.get('authorization'))).toEqual(['tok-1', 'tok-2'])
@@ -42,7 +51,7 @@ describe('identityHeaders', () => {
     const stub = stubFetch()
     const client = createLodestarClient({ baseUrl: '/agent-api', headers: identityHeaders(async () => IDENTITY), fetch: stub.fetch })
 
-    await client.listRuns()
+    await client.getRun('run-1')
 
     expect(stub.sent).toHaveLength(1)
     expect(stub.sent[0]?.headers.get('authorization')).toBe('tok-1')
@@ -57,7 +66,7 @@ describe('identityHeaders', () => {
     })
 
     // 断 code + 英文文案：文案是代码侧口径（用户可见的本地化在面板），code 才是可判别的契约。
-    await expect(client.listRuns()).rejects.toMatchObject({ code: 'UNAUTHENTICATED', message: 'the access token is missing or blank' })
+    await expect(client.getRun('run-1')).rejects.toMatchObject({ code: 'UNAUTHENTICATED', message: 'the access token is missing or blank' })
     // 关键：一次 fetch 都不发。匿名请求打到后端只会换回一个 401，等于把「没登录」变成「登录过期」。
     expect(stub.sent).toHaveLength(0)
   })
@@ -69,14 +78,14 @@ describe('identityHeaders', () => {
       headers: identityHeaders(() => ({ token: 'tok-1', id: 'u1', name: '张三' })),
       fetch: stub.fetch,
     })
-    await withoutPermissions.listRuns()
+    await withoutPermissions.getRun('run-1')
 
     const empty = createLodestarClient({
       baseUrl: '/agent-api',
       headers: identityHeaders(() => ({ ...IDENTITY, permissions: [] })),
       fetch: stub.fetch,
     })
-    await empty.listRuns()
+    await empty.getRun('run-1')
 
     expect(stub.sent).toHaveLength(2)
     for (const entry of stub.sent) expect(entry.headers.has('x-lodestar-permissions')).toBe(false)
@@ -90,7 +99,7 @@ describe('identityHeaders', () => {
       fetch: stub.fetch,
     })
 
-    const caught = await client.listRuns().then(
+    const caught = await client.getRun('run-1').then(
       () => undefined,
       (error: unknown) => error as { code?: string; message?: string; name?: string }
     )
@@ -108,7 +117,7 @@ describe('identityHeaders', () => {
       fetch: stub.fetch,
     })
 
-    await expect(client.listRuns()).rejects.toMatchObject({ code: 'UNAUTHENTICATED', message: 'the identity is missing an id or a name' })
+    await expect(client.getRun('run-1')).rejects.toMatchObject({ code: 'UNAUTHENTICATED', message: 'the identity is missing an id or a name' })
     expect(stub.sent).toHaveLength(0)
   })
 
@@ -122,7 +131,7 @@ describe('identityHeaders', () => {
 
     // 服务端 `parseIdentityHeader` 只判长度不 trim，`u=' '` 那边合法；这里拼之前就拦下：
     // 发出去的服务端认不出、或者认出来也区分不了，不如在本地说清「没登录」。
-    await expect(client.listRuns()).rejects.toMatchObject({ code: 'UNAUTHENTICATED', message: 'the identity is missing an id or a name' })
+    await expect(client.getRun('run-1')).rejects.toMatchObject({ code: 'UNAUTHENTICATED', message: 'the identity is missing an id or a name' })
     expect(stub.sent).toHaveLength(0)
   })
 
@@ -137,8 +146,8 @@ describe('LodestarClient identity configuration', () => {
   it('normalises the base url and refuses a blank one', async () => {
     const stub = stubFetch()
     const client = createLodestarClient({ baseUrl: ' /agent-api/ ', fetch: stub.fetch })
-    await client.listRuns()
-    expect(stub.sent[0]?.url).toBe('/agent-api/runs')
+    await client.getRun('run-1')
+    expect(stub.sent[0]?.url).toBe('/agent-api/runs/run-1')
 
     const caught = (() => {
       try {
@@ -164,7 +173,7 @@ describe('LodestarClient identity configuration', () => {
       fetch: stub.fetch,
     })
 
-    const caught = await client.listRuns().then(
+    const caught = await client.getRun('run-1').then(
       () => undefined,
       (error: unknown) => error as { status?: number; code?: string; details?: unknown }
     )
@@ -187,7 +196,7 @@ describe('LodestarClient identity configuration', () => {
     })
 
     // 通知失败不得改变这次请求的结果：仍必须是 401 + 原样正文，不能变成 NETWORK_ERROR。
-    const caught = await client.listRuns().then(
+    const caught = await client.getRun('run-1').then(
       () => undefined,
       (error: unknown) => error as LodestarError
     )
@@ -214,7 +223,7 @@ describe('LodestarClient identity configuration', () => {
         fetch: stub.fetch,
       })
 
-      const caught = await client.listRuns().then(
+      const caught = await client.getRun('run-1').then(
         () => undefined,
         (error: unknown) => error as { status?: number }
       )
@@ -236,13 +245,13 @@ describe('LodestarClient identity configuration', () => {
     // 普通函数（不是箭头）才能观察到 `this`；返回一个合法响应让请求走完。
     const spy = vi.fn(function (this: unknown) {
       receivers.push(this)
-      return Promise.resolve(new Response('{"items":[]}', { status: 200 }))
+      return Promise.resolve(new Response(RUN_VIEW, { status: 200 }))
     })
     globalThis.fetch = spy as unknown as typeof fetch
     try {
       // 不传 fetch：走默认实现，这正是两份 README 示例的用法。
       const client = createLodestarClient({ baseUrl: '/agent-api' })
-      await client.listRuns()
+      await client.getRun('run-1')
     } finally {
       globalThis.fetch = original
     }

@@ -1,24 +1,21 @@
-import type { SseEnvelope } from '@eosway/lodestar-spec'
 import { describe, expect, it, vi } from 'vitest'
 
-import { LodestarError, WIRE_ERROR_CODES, createLodestarClient, type WireErrorCode } from '../src/index.js'
 import type {
-  ConversationDetail,
-  ConversationItemsQuery,
-  ConversationItemsResponse,
-  ConversationListFilter,
-  ConversationListResponse,
-  ConversationSummary,
-  CreateConversationOptions,
-  CreateConversationResponse,
-  DecideApprovalOptions,
-  DecideApprovalResponse,
-  FunctionCallOutputPayload,
-  FunctionCallPayload,
-  Item,
-  ItemType,
-  MessagePayload,
-} from '../src/contract.js'
+  CreateRunRequest,
+  DecisionView,
+  InputSubmissionView,
+  RunEventEnvelope,
+  RunSnapshot,
+  RunView,
+  TransientDeltaFrame,
+  WaitView,
+} from '../src/index.js'
+import { LodestarError, createLodestarClient } from '../src/index.js'
+
+const T0 = '2026-12-18T00:00:00.000Z'
+const T1 = '2026-12-18T00:00:01.000Z'
+const RUN_ID = 'run_1'
+const CONVERSATION_ID = 'conv_opaque_9f3'
 
 function json(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
@@ -28,869 +25,552 @@ function headersOf(init?: RequestInit): Headers {
   return new Headers(init?.headers)
 }
 
-describe('LodestarClient event and audit paging', () => {
-  it('builds the paging query and parses the response', async () => {
-    const urls: string[] = []
-    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
-      const url = String(input)
-      urls.push(url)
-      if (url.includes('/events/history'))
-        return json({
-          items: [{ runId: 'run-1', seq: 6, type: 'message.delta', at: '2026-11-30T00:00:06.000Z', payload: { text: '你好' } }],
-          nextAfter: null,
-          status: 'Completed',
-        })
-      if (url.includes('/invocations')) return json({ items: [], total: 0 })
-      return json({ error: 'not_found' }, 404)
-    })
-
-    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock as unknown as typeof fetch })
-
-    const page = await client.getRunEvents('run-1', { after: 5, limit: 20 })
-    expect(page.status).toBe('Completed')
-    expect(page.items.map((item) => item.seq)).toEqual([6])
-    // 历史记录没有协议版本 v：类型与真实响应一致。
-    expect(Object.keys(page.items[0] ?? {}).sort()).toEqual(['at', 'payload', 'runId', 'seq', 'type'])
-    await expect(client.getRunInvocations('run-1', { tool: 'alarm.search', ok: false, limit: 10, offset: 20 })).resolves.toEqual({
-      items: [],
-      total: 0,
-    })
-
-    expect(urls[0]).toBe('https://example.test/runs/run-1/events/history?after=5&limit=20')
-    expect(urls[1]).toBe('https://example.test/runs/run-1/invocations?tool=alarm.search&ok=false&limit=10&offset=20')
-  })
-})
-
-describe('LodestarClient', () => {
-  it('creates, gets, and lists runs while carrying the identity header', async () => {
-    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input)
-      if (url.endsWith('/runs') && init?.method === 'POST') return json({ runId: 'run-1' }, 202)
-      if (url.endsWith('/runs/run-1')) {
-        return json({
-          run: {
-            id: 'run-1',
-            ownerId: 'u1',
-            status: 'Completed',
-            input: '查报警',
-            createdAt: '2026-11-30T00:00:00.000Z',
-          },
-          // 详情端点总会带 archived（apps/server/src/http.ts:151）；未归档时 run 上没有 archivedAt。
-          archived: false,
-          invocations: [],
-        })
-      }
-      if (url.includes('/runs?')) return json({ items: [] })
-      return json({ error: 'not_found' }, 404)
-    })
-
-    const client = createLodestarClient({
-      baseUrl: 'https://example.test/',
-      headers: () => ({ authorization: 'Bearer token', 'x-lodestar-user': 'v1;id=u1;u=alice' }),
-      fetch: fetchMock as unknown as typeof fetch,
-    })
-
-    await expect(client.createRun('查报警', { idempotencyKey: 'idem-1' })).resolves.toEqual({ runId: 'run-1' })
-    await expect(client.getRun('run-1')).resolves.toMatchObject({ run: { id: 'run-1' } })
-    await expect(client.listRuns({ status: 'Completed', limit: 10 })).resolves.toEqual({ items: [] })
-
-    expect(headersOf(fetchMock.mock.calls[0][1]).get('authorization')).toBe('Bearer token')
-    expect(headersOf(fetchMock.mock.calls[0][1]).get('idempotency-key')).toBe('idem-1')
-    expect(String(fetchMock.mock.calls[2][0])).toContain('/runs?status=Completed&limit=10')
-  })
-
-  it('sends the declared pages with the submission', async () => {
-    const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => json({ runId: 'run-1' }, 202))
-    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock as unknown as typeof fetch })
-
-    await client.createRun('打开报警', { routes: [{ path: '/alarm/allAlarm', title: '报警查询' }] })
-
-    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toEqual({
-      input: '打开报警',
-      routes: [{ path: '/alarm/allAlarm', title: '报警查询' }],
-    })
-  })
-
-  it('leaves the routes key out of the body when the caller declares none', async () => {
-    const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => json({ runId: 'run-1' }, 202))
-    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock as unknown as typeof fetch })
-
-    await client.createRun('你好')
-
-    // 老服务端不认识 routes：不传就不该在 body 里出现这个键（哪怕值是 null）。
-    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toEqual({ input: '你好' })
-  })
-
-  it('reads the capability surface through the same request path as every other endpoint', async () => {
-    const view = {
-      capset: 'water@1.0.0',
-      writeTools: 'on',
-      tools: [{ name: 'alarm.query', title: '查询报警', kind: 'business.query' }],
-      withheld: [{ tool: 'device.add', kind: 'device.command', reason: 'write tools are off' }],
-      diagnostics: [{ kind: 'degraded', tool: 'alarm.query', reason: 'upstream caps page size at 50' }],
-    }
-    const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => json(view))
-    const client = createLodestarClient({
-      baseUrl: 'https://example.test',
-      headers: () => ({ authorization: 'Bearer token' }),
-      fetch: fetchMock as unknown as typeof fetch,
-    })
-
-    await expect(client.capabilities({ timeoutMs: 2500 })).resolves.toEqual(view)
-
-    // 身份头与路径都由 `#request` 统一处理：面板不必再自己拼 URL、自己加头。
-    expect(String(fetchMock.mock.calls[0][0])).toBe('https://example.test/capabilities')
-    expect(headersOf(fetchMock.mock.calls[0][1]).get('authorization')).toBe('Bearer token')
-    expect(headersOf(fetchMock.mock.calls[0][1]).get('accept')).toBe('application/json')
-  })
-
-  it('reports a rejected capability read as a LodestarError with the wire code', async () => {
-    const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => json({ error: 'missing_permissions' }, 401))
-    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock as unknown as typeof fetch })
-
-    // 401 的线上码原样保留（`missing_permissions`），面板才能区分「没凭证」与「凭证无效」。
-    await expect(client.capabilities()).rejects.toMatchObject({ status: 401, code: 'missing_permissions' })
-  })
-
-  it('reports a non-JSON capability response as an HTTP_ERROR instead of returning a half-parsed object', async () => {
-    const fetchMock = vi.fn(
-      async (_input: RequestInfo | URL, _init?: RequestInit) =>
-        new Response('<!doctype html><html></html>', { status: 200, headers: { 'content-type': 'text/html' } })
-    )
-    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock as unknown as typeof fetch })
-
-    await expect(client.capabilities()).rejects.toMatchObject({ code: 'HTTP_ERROR', status: 200 })
-  })
-
-  it('cancelRun always sends an empty JSON object, since a content-type without a body reads as illegal JSON server-side', async () => {
-    const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => json({}, 202))
-
-    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock as unknown as typeof fetch })
-    await client.cancelRun('run-1')
-
-    const init = fetchMock.mock.calls[0]?.[1]
-    expect(String(fetchMock.mock.calls[0]?.[0])).toBe('https://example.test/runs/run-1/cancel')
-    expect(init?.method).toBe('POST')
-    expect(init?.body).toBe('{}')
-    expect(headersOf(init).get('content-type')).toBe('application/json')
-  })
-
-  it('maps an HTTP 404 to a LodestarError', async () => {
-    const client = createLodestarClient({
-      baseUrl: 'https://example.test',
-      fetch: vi.fn(async () => json({ message: 'run_not_found' }, 404)) as unknown as typeof fetch,
-    })
-
-    await expect(client.getRun('missing')).rejects.toMatchObject({ code: 'NOT_FOUND', status: 404 })
-  })
-
-  it('findRunByIdempotencyKey hits the right path and escapes the key', async () => {
-    const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => json({ runId: 'run-1', status: 'Running' }))
-
-    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock as unknown as typeof fetch })
-    const found = await client.findRunByIdempotencyKey('a/b c')
-
-    expect(String(fetchMock.mock.calls[0]?.[0])).toBe('https://example.test/runs/by-idempotency-key/a%2Fb%20c')
-    expect(fetchMock.mock.calls[0]?.[1]?.method).toBeUndefined()
-    expect(found).toEqual({ runId: 'run-1', status: 'Running' })
-  })
-
-  it('findRunByIdempotencyKey returns undefined on a 404 instead of throwing', async () => {
-    const client = createLodestarClient({
-      baseUrl: 'https://example.test',
-      fetch: vi.fn(async () => json({ message: 'run_not_found' }, 404)) as unknown as typeof fetch,
-    })
-
-    // 「没提交过」是正常答案：调用方据此决定什么都不做。
-    await expect(client.findRunByIdempotencyKey('unknown-key')).resolves.toBeUndefined()
-  })
-
-  it('findRunByIdempotencyKey still throws on other failures', async () => {
-    const client = createLodestarClient({
-      baseUrl: 'https://example.test',
-      fetch: vi.fn(async () => json({ message: 'boom' }, 500)) as unknown as typeof fetch,
-    })
-
-    await expect(client.findRunByIdempotencyKey('key-1')).rejects.toMatchObject({ code: 'UPSTREAM_UNAVAILABLE' })
-  })
-
-  it('parses SSE, skips heartbeats, and sends Last-Event-ID', async () => {
-    const encoder = new TextEncoder()
-    const first = { v: 1, seq: 6, runId: 'run-1', type: 'message.delta', at: '2026-11-30T00:00:00.000Z', payload: { text: '你' } }
-    const second = { v: 1, seq: 7, runId: 'run-1', type: 'run.end', at: '2026-11-30T00:00:01.000Z', payload: { status: 'completed' } }
-    const body = new ReadableStream({
-      start(controller) {
-        controller.enqueue(encoder.encode(`data: ${JSON.stringify(first)}\n\n`))
-        controller.enqueue(encoder.encode('event: ping\n\n'))
-        controller.enqueue(encoder.encode(`data: ${JSON.stringify(second)}\n\n`))
-        controller.close()
-      },
-    })
-    const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } }))
-    const client = createLodestarClient({
-      baseUrl: 'https://example.test',
-      headers: () => ({ authorization: 'Bearer token' }),
-      fetch: fetchMock as unknown as typeof fetch,
-    })
-
-    const events: SseEnvelope[] = []
-    await client.subscribeEvents('run-1', { lastEventId: 5, onEvent: (event) => events.push(event) })
-
-    expect(events.map((event) => event.seq)).toEqual([6, 7])
-    expect(headersOf(fetchMock.mock.calls[0][1]).get('last-event-id')).toBe('5')
-  })
-
-  it('an EOF without run.end counts as a stream error', async () => {
-    const encoder = new TextEncoder()
-    const body = new ReadableStream({
-      start(controller) {
-        controller.enqueue(
-          encoder.encode(`data: ${JSON.stringify({ v: 1, seq: 1, runId: 'run-1', type: 'message.delta', at: 'x', payload: { text: '半截' } })}\n\n`)
-        )
-        controller.close()
-      },
-    })
-    const client = createLodestarClient({
-      baseUrl: 'https://example.test',
-      fetch: vi.fn(async () => new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } })) as unknown as typeof fetch,
-    })
-
-    await expect(client.subscribeEvents('run-1', { onEvent: () => {} })).rejects.toMatchObject({ code: 'STREAM_ERROR' })
-  })
-
-  it('a retryable stream break reconnects with Last-Event-ID', async () => {
-    const encoder = new TextEncoder()
-    const first = new ReadableStream({
-      start(controller) {
-        controller.enqueue(
-          encoder.encode(`data: ${JSON.stringify({ v: 1, seq: 1, runId: 'run-1', type: 'message.delta', at: 'x', payload: { text: '你' } })}\n\n`)
-        )
-        controller.enqueue(
-          encoder.encode(`data: ${JSON.stringify({ v: 1, seq: 2, runId: 'run-1', type: 'message.delta', at: 'x', payload: { text: '好' } })}\n\n`)
-        )
-        controller.close()
-      },
-    })
-    const second = new ReadableStream({
-      start(controller) {
-        controller.enqueue(
-          encoder.encode(`data: ${JSON.stringify({ v: 1, seq: 3, runId: 'run-1', type: 'run.end', at: 'x', payload: { status: 'completed' } })}\n\n`)
-        )
-        controller.close()
-      },
-    })
-    const fetchMock = vi
-      .fn()
-      .mockResolvedValueOnce(new Response(first, { status: 200, headers: { 'content-type': 'text/event-stream' } }))
-      .mockResolvedValueOnce(new Response(second, { status: 200, headers: { 'content-type': 'text/event-stream' } }))
-    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock as unknown as typeof fetch })
-    const events: SseEnvelope[] = []
-    const onEnd = vi.fn()
-
-    await client.subscribeEvents('run-1', { reconnect: { maxAttempts: 1, initialDelayMs: 1, maxDelayMs: 1 }, onEvent: (event) => events.push(event), onEnd })
-
-    expect(events.map((event) => event.seq)).toEqual([1, 2, 3])
-    expect(headersOf(fetchMock.mock.calls[1][1]).get('last-event-id')).toBe('2')
-    expect(onEnd).toHaveBeenCalledOnce()
-  })
-
-  it('a DOMException abort maps to ABORTED', async () => {
-    const client = createLodestarClient({
-      baseUrl: 'https://example.test',
-      fetch: vi.fn(async () => {
-        throw new DOMException('aborted', 'AbortError')
-      }) as unknown as typeof fetch,
-    })
-
-    await expect(client.getRun('run-1')).rejects.toMatchObject({ code: 'ABORTED' })
-  })
-
-  it('the create request honours the signal: an abort throws ABORTED rather than a network error', async () => {
-    const controller = new AbortController()
-    const seen: (AbortSignal | null | undefined)[] = []
-    const client = createLodestarClient({
-      baseUrl: 'https://example.test',
-      fetch: vi.fn((_input: RequestInfo | URL, init?: RequestInit) => {
-        seen.push(init?.signal)
-        if (init?.signal?.aborted === true) return Promise.reject(new DOMException('aborted', 'AbortError'))
-        return new Promise<Response>(() => {})
-      }) as unknown as typeof fetch,
-    })
-
-    controller.abort()
-    await expect(client.createRun('查报警', { idempotencyKey: 'idem-1', signal: controller.signal })).rejects.toMatchObject({
-      code: 'ABORTED',
-    })
-    // 传下去的是调用方的 signal（而不是被悄悄丢掉的 `undefined`）。
-    expect(seen[0]?.aborted).toBe(true)
-  })
-
-  it('maps a network failure to NETWORK_ERROR', async () => {
-    const client = createLodestarClient({
-      baseUrl: 'https://example.test',
-      fetch: vi.fn(async () => {
-        throw new Error('offline')
-      }) as unknown as typeof fetch,
-    })
-
-    await expect(client.createRun('查报警')).rejects.toBeInstanceOf(LodestarError)
-    await expect(client.createRun('查报警')).rejects.toMatchObject({ code: 'NETWORK_ERROR' })
-  })
-})
-
-describe('archiving and route-level error codes', () => {
-  it('listRuns forwards includeArchived and omits it when unset', async () => {
-    const urls: string[] = []
-    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
-      urls.push(String(input))
-      return json({ items: [] })
-    })
-    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock as unknown as typeof fetch })
-
-    await client.listRuns({ includeArchived: true })
-    await client.listRuns({ includeArchived: false })
-    await client.listRuns()
-
-    // 删掉 client.ts:111 `query.set('includeArchived', …)` 则 urls[0]/urls[1] 都不会带参数，前两条断言即红。
-    expect(urls[0]).toBe('https://example.test/runs?includeArchived=true')
-    expect(urls[1]).toBe('https://example.test/runs?includeArchived=false')
-    // 不传时行为不变（向后兼容）：不能凭空补成 true 或 false。
-    expect(urls[2]).toBe('https://example.test/runs')
-  })
-
-  it('an archived run still parses, with archived true and run.archivedAt as an ISO string', async () => {
-    const client = createLodestarClient({
-      baseUrl: 'https://example.test',
-      // 与 apps/server/src/http.ts:149 的真实响应同形：`{ run, archived, invocations }`，归档时间在 run 上。
-      fetch: vi.fn(async () =>
-        json({
-          run: {
-            id: 'run-1',
-            ownerId: 'u1',
-            status: 'Completed',
-            input: '查报警',
-            createdAt: '2026-11-30T00:00:00.000Z',
-            archivedAt: '2026-12-01T00:00:00.000Z',
-          },
-          archived: true,
-          invocations: [],
-        })
-      ) as unknown as typeof fetch,
-    })
-
-    const detail = await client.getRun('run-1')
-    // 钉住「解析路径不丢字段」：服务端顶层给 archived，归档时间只在 run 上。
-    // （注意：本仓 test 目录不进 tsc 图——见 packages/lodestar-vue/tsconfig.json 的 include 只有 src——
-    //   所以这不是类型层守，是运行时守。）
-    expect(detail.archived).toBe(true)
-    expect(detail.run.archivedAt).toBe('2026-12-01T00:00:00.000Z')
-  })
-
-  it('a run_archived 404 parses into its own code instead of degrading to NOT_FOUND', async () => {
-    const client = createLodestarClient({
-      baseUrl: 'https://example.test',
-      fetch: vi.fn(async () => json({ error: 'run_archived' }, 404)) as unknown as typeof fetch,
-    })
-
-    // 删掉 errors.ts 里 WIRE_ERROR_CODES 的 'run_archived'（或 bodyCode 读 `body.error` 那半句）→ 退化成 NOT_FOUND，此断言红。
-    await expect(client.getRunEvents('run-1')).rejects.toMatchObject({ code: 'run_archived', status: 404 })
-  })
-
-  it('an unknown code does not swallow a known error: the first recognizable value of code and error wins', async () => {
-    const client = createLodestarClient({
-      baseUrl: 'https://example.test',
-      fetch: vi.fn(async () => json({ code: 'SOMETHING_ELSE', error: 'run_archived' }, 404)) as unknown as typeof fetch,
-    })
-
-    // 把 errors.ts 的 bodyCode 改回「有 `code` 就用 `code`」→ 未知 code 被当成候选、识别失败后不再看 `error`，退化成 NOT_FOUND，此断言红。
-    await expect(client.getRunEvents('run-1')).rejects.toMatchObject({ code: 'run_archived', status: 404 })
-  })
-
-  it('when both candidates are valid code wins, so the task-level body outranks the route-level one', async () => {
-    const client = createLodestarClient({
-      baseUrl: 'https://example.test',
-      fetch: vi.fn(async () => json({ code: 'INTERNAL', error: 'run_archived' }, 500)) as unknown as typeof fetch,
-    })
-
-    // 把 errors.ts 的遍历顺序换成 [body.error, body.code]，或改成「最后命中的赢」→ 取到 run_archived，此断言红。
-    await expect(client.getRunEvents('run-1')).rejects.toMatchObject({ code: 'INTERNAL', status: 500 })
-  })
-
-  it('a missing_permissions 401 parses into its own code instead of degrading to UNAUTHENTICATED', async () => {
-    const client = createLodestarClient({
-      baseUrl: 'https://example.test',
-      fetch: vi.fn(async () => json({ error: 'missing_permissions', message: '缺少 X-Lodestar-Permissions 请求头' }, 401)) as unknown as typeof fetch,
-    })
-
-    // 删掉 WIRE_ERROR_CODES 的 'missing_permissions' → 落到 status 兜底的 UNAUTHENTICATED，此断言红。
-    await expect(client.listRuns()).rejects.toMatchObject({ code: 'missing_permissions', status: 401 })
-  })
-
-  it('the four identity header codes stay distinguishable instead of collapsing into UNAUTHENTICATED', async () => {
-    // 与 apps/server/src/identity.ts:18 的 IdentityErrorCode 一一对应（http.ts:42 原样回 { error: code }）。
-    const identityCodes = ['missing_identity', 'missing_credential', 'missing_permissions', 'invalid_identity'] as const
-
-    for (const code of identityCodes) {
-      const client = createLodestarClient({
-        baseUrl: 'https://example.test',
-        fetch: vi.fn(async () => json({ error: code, message: code }, 401)) as unknown as typeof fetch,
-      })
-      // 从 WIRE_ERROR_CODES 删掉任一身份码 → 该 code 退化成 UNAUTHENTICATED，此处红。
-      await expect(client.listRuns()).rejects.toMatchObject({ code, status: 401 })
-    }
-  })
-})
-
-describe('conversation endpoints', () => {
-  it('sends exactly {"input":"x"} when neither routes nor conversationId are declared', async () => {
-    const bodies: unknown[] = []
-    const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
-      bodies.push(init?.body)
-      return json({ runId: 'run-1' }, 202)
-    })
-    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock as unknown as typeof fetch })
-
-    await client.createRun('x')
-
-    // 逐字节钉住上行：`conversationId: options.conversationId ?? null` 这类「恒发」写法会把它变成
-    // `{"input":"x","conversationId":null}`——没指定会话却留了一个假字段，正是这里要挡住的那条。
-    expect(bodies[0]).toBe('{"input":"x"}')
-  })
-
-  it('carries conversationId only when declared, and coexists with routes', async () => {
-    const bodies: string[] = []
-    const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
-      bodies.push(String(init?.body))
-      return json({ runId: 'run-1' }, 202)
-    })
-    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock as unknown as typeof fetch })
-
-    await client.createRun('x', { conversationId: 'c1' })
-    await client.createRun('x', { conversationId: 'c1', routes: [{ path: '/alarm/allAlarm', title: '报警查询' }] })
-
-    expect(JSON.parse(bodies[0])).toEqual({ input: 'x', conversationId: 'c1' })
-    expect(JSON.parse(bodies[1])).toEqual({ input: 'x', conversationId: 'c1', routes: [{ path: '/alarm/allAlarm', title: '报警查询' }] })
-  })
-
-  it('builds the four conversation requests with the documented methods and query strings', async () => {
-    const calls: { url: string; method: string; body: unknown }[] = []
-    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input)
-      calls.push({ url, method: init?.method ?? 'GET', body: init?.body })
-      if (init?.method === 'POST') return json({ conversationId: 'c/1', title: '新会话', createdAt: '2026-12-09T00:00:00.000Z' }, 201)
-      if (url.includes('/messages')) return json({ items: [] })
-      // 按「路径里出现过 conversation 段」匹配，不按转义后的字面量：这样去掉 `encodeURIComponent`
-      // 时不会先在解析处失败，红点会精确落在那条 URL 断言上。
-      if (!url.endsWith('/conversations') && url.includes('/conversations/'))
-        return json({ conversation: { id: 'c/1', createdAt: '2026-12-09T00:00:00.000Z' } })
-      return json({ items: [] })
-    })
-    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock as unknown as typeof fetch })
-
-    await expect(client.createConversation({ title: '排查报警' })).resolves.toEqual({
-      conversationId: 'c/1',
-      title: '新会话',
-      createdAt: '2026-12-09T00:00:00.000Z',
-    })
-    await client.createConversation()
-    await client.listConversations({ limit: 5, includeArchived: true })
-    await client.listConversations()
-    await expect(client.getConversation('c/1')).resolves.toEqual({ conversation: { id: 'c/1', createdAt: '2026-12-09T00:00:00.000Z' } })
-
-    expect(calls.map((call) => `${call.method} ${call.url.replace('https://example.test', '')}`)).toEqual([
-      'POST /conversations',
-      'POST /conversations',
-      'GET /conversations?limit=5&includeArchived=true',
-      'GET /conversations',
-      'GET /conversations/c%2F1',
-    ])
-    // body 恒有内容：声明了 application/json 却给空 body 会被服务端判成非法 JSON。
-    expect(calls[0].body).toBe('{"title":"排查报警"}')
-    expect(calls[1].body).toBe('{}')
-  })
-
-  it('the conversation route codes stay distinguishable instead of collapsing into the status fallback', async () => {
-    const cases = [
-      { status: 400, body: { error: 'invalid_limit', message: 'limit 必须是 1-200 的整数' }, code: 'invalid_limit' },
-      { status: 400, body: { error: 'invalid_include_archived' }, code: 'invalid_include_archived' },
-      { status: 400, body: { error: 'invalid_after_seq' }, code: 'invalid_after_seq' },
-      { status: 400, body: { error: 'invalid_conversation_id' }, code: 'invalid_conversation_id' },
-      { status: 404, body: { error: 'conversation_not_found' }, code: 'conversation_not_found' },
-      { status: 409, body: { error: 'conversation_busy' }, code: 'conversation_busy' },
-    ] as const
-
-    for (const item of cases) {
-      const client = createLodestarClient({
-        baseUrl: 'https://example.test',
-        fetch: vi.fn(async () => json(item.body, item.status)) as unknown as typeof fetch,
-      })
-      // 从 WIRE_ERROR_CODES 删掉任一会话码 → 落到 status 兜底（400→INVALID_ARGUMENT、404→NOT_FOUND、
-      // 409→CONFLICT），此处红。
-      await expect(client.listConversations()).rejects.toMatchObject({ code: item.code, status: item.status })
-    }
-  })
-
-  it('a 400 invalid_title parses into its own code', async () => {
-    const client = createLodestarClient({
-      baseUrl: 'https://example.test',
-      fetch: vi.fn(async () => json({ error: 'invalid_title', message: 'body.title 必须是 1-100 字符的非空字符串' }, 400)) as unknown as typeof fetch,
-    })
-
-    await expect(client.createConversation({ title: '   ' })).rejects.toMatchObject({ code: 'invalid_title', status: 400 })
-  })
-
-  it('a 409 conversation_busy is not retryable and keeps the pending approval count in details', async () => {
-    const busy = {
-      error: 'conversation_busy',
-      message: '该会话还有一条调用在等审批：请先批准或驳回它，再开新的一轮',
-      pendingApprovalCount: 1,
-    }
-    const client = createLodestarClient({
-      baseUrl: 'https://example.test',
-      fetch: vi.fn(async () => json(busy, 409)) as unknown as typeof fetch,
-    })
-
-    const caught: unknown = await client.createRun('再来一轮', { conversationId: 'c1' }).catch((error: unknown) => error)
-    expect(caught).toBeInstanceOf(LodestarError)
-    const error = caught as LodestarError
-    expect(error.code).toBe('conversation_busy')
-    // 409 不是「稍等再试就好」：同一会话同一时刻只允许一轮，重试只会再撞同一个 409。
-    expect(error.retryable).toBe(false)
-    // 详情原样留着：UI 要能据此把用户领到那条待批的调用上，而不是先看到「会话忙」再去翻。
-    expect(error.details).toMatchObject({ pendingApprovalCount: 1 })
-  })
-
-  it('renames a conversation with a PATCH whose body is exactly {"title":"新名字"}', async () => {
-    const calls: { method: string; url: string; body: unknown; contentType: string | null }[] = []
-    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      calls.push({
-        method: init?.method ?? 'GET',
-        url: String(input).replace('https://example.test', ''),
-        body: init?.body,
-        contentType: headersOf(init).get('content-type'),
-      })
-      return json({ conversationId: 'c/1', title: '新名字' })
-    })
-    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock as unknown as typeof fetch })
-
-    // 逐字节钉上行：`{ name: title }`（M1）或 `PUT`（M2）都要在这里红，`toEqual` 一个对象不顶用。
-    await expect(client.renameConversation('c/1', '新名字')).resolves.toEqual({ conversationId: 'c/1', title: '新名字' })
-    expect(calls).toHaveLength(1)
-    expect(calls[0]).toMatchObject({ method: 'PATCH', url: '/conversations/c%2F1', contentType: 'application/json' })
-    expect(calls[0].body).toBe('{"title":"新名字"}')
-  })
-
-  it('refuses a rename response without a usable conversationId or title', async () => {
-    const cases = [{ title: '新名字' }, { conversationId: 'c/1' }, { conversationId: '', title: '新名字' }, { conversationId: 'c/1', title: 7 }]
-
-    for (const body of cases) {
-      const client = createLodestarClient({
-        baseUrl: 'https://example.test',
-        fetch: vi.fn(async () => json(body)) as unknown as typeof fetch,
-      })
-      // 校验删掉（M3）时这里会 resolve，红在 `rejects`。
-      await expect(client.renameConversation('c/1', '新名字')).rejects.toBeInstanceOf(LodestarError)
-    }
-  })
-
-  it('the rename route keeps invalid_title and conversation_not_found apart', async () => {
-    const cases = [
-      { status: 400, body: { error: 'invalid_title', message: 'body.title 必须是 1-100 字符的非空字符串' }, code: 'invalid_title' },
-      { status: 404, body: { error: 'conversation_not_found' }, code: 'conversation_not_found' },
-    ] as const
-
-    for (const item of cases) {
-      const client = createLodestarClient({
-        baseUrl: 'https://example.test',
-        fetch: vi.fn(async () => json(item.body, item.status)) as unknown as typeof fetch,
-      })
-      await expect(client.renameConversation('c/1', '新名字')).rejects.toMatchObject({ code: item.code, status: item.status })
-    }
-  })
-  it('archives with a body that is exactly the flag, and never a second key', async () => {
-    const calls: { method?: string; url: string; body?: BodyInit | null }[] = []
-    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      calls.push({ method: init?.method, url: String(input).replace('https://example.test', ''), body: init?.body })
-      // 归档回 `archivedAt`；取消归档**不给**这个键（服务端两种形状不同）。
-      return json(String(init?.body).includes('false') ? { conversationId: 'c/1' } : { conversationId: 'c/1', archivedAt: '2026-12-14T13:00:00.000Z' })
-    })
-    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock as unknown as typeof fetch })
-
-    // 判据 1：逐字节钉上行（`{archived:true}`，不该多出 `extra`、也不该是字符串 `"true"`）。
-    await expect(client.archiveConversation('c/1', true)).resolves.toEqual({ conversationId: 'c/1', archivedAt: '2026-12-14T13:00:00.000Z' })
-    await expect(client.archiveConversation('c/1', false)).resolves.toEqual({ conversationId: 'c/1' })
-
-    expect(calls).toHaveLength(2)
-    expect(calls[0]).toMatchObject({ method: 'PATCH', url: '/conversations/c%2F1' })
-    expect(calls[0].body).toBe('{"archived":true}')
-    expect(calls[1].body).toBe('{"archived":false}')
-  })
-
-  it('leaves no archivedAt key on the response that cancels archiving', async () => {
-    const client = createLodestarClient({
-      baseUrl: 'https://example.test',
-      fetch: vi.fn(async () => json({ conversationId: 'c/1' })) as unknown as typeof fetch,
-    })
-
-    const response = await client.archiveConversation('c/1', false)
-
-    // 判据 2：取消归档的响应**没有**这个键——不是 `undefined` 键，也不是 `null`。
-    expect(Object.hasOwn(response, 'archivedAt')).toBe(false)
-  })
-
-  it('refuses an archive response without a usable conversationId', async () => {
-    for (const body of [{}, { conversationId: '' }, { conversationId: 'c/1', archivedAt: 7 }]) {
-      const client = createLodestarClient({
-        baseUrl: 'https://example.test',
-        fetch: vi.fn(async () => json(body)) as unknown as typeof fetch,
-      })
-      await expect(client.archiveConversation('c/1', true)).rejects.toBeInstanceOf(LodestarError)
-    }
-  })
-
-  it('the archive route keeps invalid_body and invalid_archived apart', async () => {
-    const cases = [
-      { status: 400, body: { error: 'invalid_body', message: 'body 必须且只能包含 title 或 archived 之一' }, code: 'invalid_body' },
-      { status: 400, body: { error: 'invalid_archived', message: 'body.archived 只能是 true 或 false' }, code: 'invalid_archived' },
-      { status: 404, body: { error: 'conversation_not_found' }, code: 'conversation_not_found' },
-    ] as const
-
-    for (const item of cases) {
-      const client = createLodestarClient({
-        baseUrl: 'https://example.test',
-        fetch: vi.fn(async () => json(item.body, item.status)) as unknown as typeof fetch,
-      })
-      await expect(client.archiveConversation('c/1', true)).rejects.toMatchObject({ code: item.code, status: item.status })
-    }
-  })
-})
-
-function anItem(overrides: Partial<Item> = {}): Item {
+function runView(overrides: Partial<RunView> = {}): RunView {
   return {
-    id: 'fc_9',
-    conversation_id: 'c/1',
-    run_id: 'run-7',
-    seq: 0,
-    type: 'function_call',
-    role: null,
-    call_id: 'call_9',
-    payload: { name: 'device.add', arguments: '{"id":"d1"}' },
-    created_at: 1_760_000_000_000,
-    completed_at: null,
-    approval_status: 'pending',
-    approval_expires_at: 1_760_000_060_000,
-    approval_decided_at: null,
-    approval_decided_by: null,
+    id: RUN_ID,
+    actorId: 'u1',
+    status: 'running',
+    createdAt: T0,
+    updatedAt: T0,
+    waitingCount: 0,
+    lastEventSeq: 0,
     ...overrides,
   }
 }
 
-describe('conversation items and approvals', () => {
-  it('sends afterSeq=0 (the first system item is seq 0) and leaves a negative cursor off the wire', async () => {
-    const calls: string[] = []
-    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
-      calls.push(`GET ${String(input).replace('https://example.test', '')}`)
-      return json({ items: [], nextAfter: null })
-    })
-    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock as unknown as typeof fetch })
-
-    await client.listConversationItems('c/1', { afterSeq: 0, limit: 10 })
-    await client.listConversationItems('c/1', { afterSeq: -3 })
-    await client.listConversationItems('c/1')
-
-    // 头一条是 `system`、`seq` 就是 0：`afterSeq: 0` 若被当成「缺省」吞掉，服务端会从 -
-    // 第一条之前重读，前端每次翻页都把同一段 system 再取一遍。
-    expect(calls).toEqual(['GET /conversations/c%2F1/items?afterSeq=0&limit=10', 'GET /conversations/c%2F1/items', 'GET /conversations/c%2F1/items'])
-  })
-
-  it('decides an approval with exactly {"decision":"approve"}, and the same single key for reject', async () => {
-    const calls: { url: string; method: string; body: unknown }[] = []
-    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      calls.push({ url: String(input).replace('https://example.test', ''), method: init?.method ?? 'GET', body: init?.body })
-      return json({ runId: 'run-7' }, 202)
-    })
-    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock as unknown as typeof fetch })
-
-    await expect(client.decideApproval('c/1', 'fc_9', { decision: 'approve' })).resolves.toEqual({ runId: 'run-7' })
-    await client.decideApproval('c/1', 'fc_9', { decision: 'reject' })
-
-    expect(calls.map((call) => `${call.method} ${call.url}`)).toEqual([
-      'POST /conversations/c%2F1/items/fc_9/approval',
-      'POST /conversations/c%2F1/items/fc_9/approval',
-    ])
-    // 逐字节：`{"decision":"approve","comment":""}` 这类「顺手带一个空理由」的写法会被服务端拒，
-    // 也会把「裁决」变成「裁决 + 理由」，与确认卡的单键口径分叉。
-    expect(calls[0].body).toBe('{"decision":"approve"}')
-    expect(calls[1].body).toBe('{"decision":"reject"}')
-  })
-
-  it('a vanished approval is approval_not_found and an already decided one is approval_already_decided', async () => {
-    const cases = [
-      { status: 404, body: { error: 'approval_not_found' }, code: 'approval_not_found' },
-      { status: 409, body: { error: 'approval_already_decided' }, code: 'approval_already_decided' },
-    ] as const
-
-    for (const item of cases) {
-      const client = createLodestarClient({
-        baseUrl: 'https://example.test',
-        fetch: vi.fn(async () => json(item.body, item.status)) as unknown as typeof fetch,
-      })
-      // 包成 HTTP_ERROR 的话，UI 只能显示「请求失败」，无法区分「别人已决过」（静默收敛）
-      // 与「这张卡早就没了」（把用户领回去刷新）。
-      await expect(client.decideApproval('c1', 'fc_9', { decision: 'approve' })).rejects.toMatchObject({
-        code: item.code,
-        status: item.status,
-      })
-    }
-  })
-
-  it('keeps nextAfter exactly as sent, null included', async () => {
-    const pages = [json({ items: [anItem({ seq: 0 }), anItem({ id: 'msg_2', seq: 1 })], nextAfter: 1 }), json({ items: [anItem({ seq: 3 })], nextAfter: null })]
-    let page = 0
-    const client = createLodestarClient({
-      baseUrl: 'https://example.test',
-      fetch: vi.fn(async () => pages[page++].clone()) as unknown as typeof fetch,
-    })
-
-    const first = await client.listConversationItems('c1')
-    expect(first.nextAfter).toBe(1)
-    expect(first.items.map((item) => item.seq)).toEqual([0, 1])
-
-    // `null` 是「到头了」的答案，不是缺省值：被补成 0 或 undefined，翻页会重新从头读。
-    const second = await client.listConversationItems('c1', { afterSeq: 1 })
-    expect(second.nextAfter).toBeNull()
-    expect(second).toEqual({ items: [anItem({ seq: 3 })], nextAfter: null })
-  })
-
-  it('an item page without items is an HTTP_ERROR instead of an empty list', async () => {
-    const client = createLodestarClient({
-      baseUrl: 'https://example.test',
-      fetch: vi.fn(async () => json({ nextAfter: null })) as unknown as typeof fetch,
-    })
-
-    await expect(client.listConversationItems('c1')).rejects.toMatchObject({ code: 'HTTP_ERROR' })
-  })
-})
-
-/**
- * 判据 6 的**诚实版**：`Item` 原样转出 spec 的行形状，`payload` 是扁平联合。
- *
- * spec `packages/lodestar-spec/src/items.ts:61-63` 明写「payload 单独一个字段时无法靠 type 收窄」：
- * `item.type === 'function_call'` **不会**让 `item.payload` 变成 `{ name, arguments }`，
- * 直接读 `payload.arguments` 是类型错误。下面的 `@ts-expect-error` 钉住的就是这个陷阱——
- * 谁以为能靠 `type` 收窄，`pnpm typecheck` 会在这一行先红。
- * 读侧的正确姿势：按 `item.type` 分支后，把载荷断言成派生别名（`FunctionCallPayload` 等）。
- */
-function pinsItemShape(item: Item): string | undefined {
-  const types: readonly ItemType[] = ['message', 'function_call', 'function_call_output', 'system', 'summary', 'reasoning']
-  expect(types).toHaveLength(6)
-
-  if (item.type === 'function_call') {
-    // @ts-expect-error payload 是扁平联合，`item.type` 收窄不了 payload（见上方注释）
-    return item.payload.arguments
+function inputWait(overrides: Partial<Extract<WaitView, { kind: 'input' }>> = {}): Extract<WaitView, { kind: 'input' }> {
+  return {
+    id: 'wait_input',
+    runId: RUN_ID,
+    operationId: 'op_input',
+    kind: 'input',
+    toolName: 'device.reboot',
+    status: 'open',
+    inputVersion: 1,
+    createdAt: T0,
+    expiresAt: T1,
+    form: {
+      missing: ['params.host'],
+      fields: [{ path: 'params.host', label: '主机', required: true, schema: { type: 'string' } }],
+    },
+    ...overrides,
   }
-  return undefined
 }
 
-it('the item shape narrows only through a cast, never through item.type alone', () => {
-  const call: FunctionCallPayload = { name: 'device.add', arguments: '{}' }
-  const output: FunctionCallOutputPayload = { output: 'ok', is_error: false }
-  const message: MessagePayload = { content: '你好' }
+function approvalWait(overrides: Partial<Extract<WaitView, { kind: 'approval' }>> = {}): Extract<WaitView, { kind: 'approval' }> {
+  return {
+    id: 'wait_approval',
+    runId: RUN_ID,
+    operationId: 'op_approval',
+    kind: 'approval',
+    toolName: 'alarm.ack',
+    status: 'open',
+    inputVersion: 1,
+    createdAt: T0,
+    expiresAt: T1,
+    toolKind: 'business.command',
+    riskLevel: 'R2',
+    summary: '确认报警',
+    argsRedacted: { alarmId: 'a1' },
+    decisionRule: 'single_actor',
+    ...overrides,
+  }
+}
 
-  // 三个派生别名必须能被 spec 的载荷成员赋值（别名是从 `ItemPayload` 推的，不是另写的）。
-  const payloads: Item['payload'][] = [call, output, message]
-  expect(payloads).toHaveLength(3)
-  // 运行期载荷里确实有 arguments，拿得到；收不到的只是**类型**上的窄化。
-  expect(pinsItemShape(anItem())).toBe('{"id":"d1"}')
+function snapshot(overrides: Partial<RunSnapshot> = {}): RunSnapshot {
+  return {
+    run: runView({ waitingCount: 2, lastEventSeq: 5 }),
+    waits: [approvalWait(), inputWait()],
+    operations: [],
+    lastEventSeq: 5,
+    ...overrides,
+  }
+}
+
+function decisionView(overrides: Partial<DecisionView> = {}): DecisionView {
+  return {
+    id: 'dec_1',
+    waitId: 'wait_approval',
+    operationId: 'op_approval',
+    inputVersion: 1,
+    action: 'approve',
+    actorId: 'u1',
+    actorName: '张三',
+    decidedAt: T1,
+    ...overrides,
+  }
+}
+
+function inputSubmission(overrides: Partial<InputSubmissionView> = {}): InputSubmissionView {
+  return {
+    id: 'sub_1',
+    waitId: 'wait_input',
+    operationId: 'op_input',
+    inputVersion: 2,
+    operationStatus: 'ready',
+    submittedAt: T1,
+    submittedBy: 'u1',
+    ...overrides,
+  }
+}
+
+function persistent(seq: number, type: RunEventEnvelope['type'], payload: RunEventEnvelope['payload']): RunEventEnvelope {
+  return { v: 2, seq, runId: RUN_ID, type, at: T0, payload } as RunEventEnvelope
+}
+
+function deltaFrame(text: string, messageId = 'msg_tmp'): TransientDeltaFrame {
+  return { v: 2, type: 'message.delta', runId: RUN_ID, messageId, text, attemptId: 'attempt_1' }
+}
+
+function frame(event: string, data: unknown, id?: number, rawData?: string): string {
+  return `${id === undefined ? '' : `id: ${id}\n`}event: ${event}\ndata: ${rawData ?? JSON.stringify(data)}\n\n`
+}
+
+function sseResponse(chunks: string[], init: ResponseInit = {}): Response {
+  const encoder = new TextEncoder()
+  return new Response(
+    new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const chunk of chunks) controller.enqueue(encoder.encode(chunk))
+        controller.close()
+      },
+    }),
+    { status: 200, headers: { 'content-type': 'text/event-stream' }, ...init }
+  )
+}
+
+const RUN_FINISHED = persistent(2, 'run.finished', {
+  status: 'completed',
+  answer: '完成',
+  endedAt: T1,
 })
 
-/** 条目面新增的名字必须都在 `contract.ts` 的名单里——漏一个，S10 的 vue 映射就拿不到。 */
-type ContractItemTypes = readonly [
-  Item,
-  ItemType,
-  Item['payload'],
-  Item['approval_status'],
-  FunctionCallPayload,
-  FunctionCallOutputPayload,
-  MessagePayload,
-  ConversationItemsQuery,
-  ConversationItemsResponse,
-  DecideApprovalOptions,
-  DecideApprovalResponse,
-]
+describe('LodestarClient N1-N9 HTTP surface', () => {
+  it('creates a run through N7 and keeps only CreateRunResponse fields', async () => {
+    const fetchMock = vi.fn<typeof fetch>(async () =>
+      json({ runId: RUN_ID, conversationId: CONVERSATION_ID, replayed: true, extra: 'drop', resumedRunId: 'never' }, 202)
+    )
+    const client = createLodestarClient({ baseUrl: 'https://example.test/', fetch: fetchMock as unknown as typeof fetch })
+    const request: CreateRunRequest = {
+      input: '查报警',
+      routes: [{ path: '/alarm/all', title: '报警' }],
+      conversationId: CONVERSATION_ID,
+    }
 
-it('the contract entry re-exports the item and approval types', () => {
-  const surface: ContractItemTypes | undefined = undefined
-  expect(surface).toBeUndefined()
-})
+    const created = await client.createRun(request, { idempotencyKey: 'idem-1' })
 
-/** 上层封装包只依赖 `contract.ts`：会话类型必须都在那份名单里（漏一个 vue 就用不上）。 */
-type ContractConversationTypes = readonly [
-  ConversationSummary,
-  ConversationDetail,
-  ConversationListFilter,
-  ConversationListResponse,
-  CreateConversationOptions,
-  CreateConversationResponse,
-]
-
-it('the contract entry re-exports every conversation type', () => {
-  // 类型层，判在 `pnpm typecheck`：从 `contract.ts` 的 `export type { … }` 名单里删掉任一名字，
-  // 上面那段 `import type … from '../src/contract.js'` 先红。
-  const surface: ContractConversationTypes | undefined = undefined
-  expect(surface).toBeUndefined()
-})
-
-describe('wire error code table', () => {
-  /**
-   * 服务端能发、表里此前没有、于是退化成 `HTTP_ERROR` 的那些码（12 + 0.3.5 归档的 2）。
-   *
-   * `satisfies readonly WireErrorCode[]` 是**类型级**守卫：少写一个码、或码拼错，这里就编译不过；
-   * 数组本身的成员数又在运行时核一遍——类型对了但数组漏写时，`bodyCode` 仍会认不出来。
-   */
-  const NEW_CODES = [
-    'run_finished',
-    'run_not_found',
-    'invalid_after',
-    'invalid_offset',
-    'invalid_ok',
-    'invalid_status',
-    'invalid_routes',
-    'routes_too_large',
-    'input_too_large',
-    'invalid_idempotency_key',
-    'invalid_input',
-    'capabilities_unavailable',
-    // 0.3.5 归档那条 `PATCH` 的两个 400：body 里 title/archived 都没给、archived 不是布尔。
-    'invalid_body',
-    'invalid_archived',
-  ] as const satisfies readonly WireErrorCode[]
-
-  it('the fourteen new codes are in the table and typed into WireErrorCode', () => {
-    expect(NEW_CODES).toHaveLength(14)
-    for (const code of NEW_CODES) expect(WIRE_ERROR_CODES).toContain(code)
-    // 表里不许有重复：重复项会让「码数」这种计数型守卫（scripts/check-wire-codes.mjs 的黄金计数）失真。
-    expect(new Set(WIRE_ERROR_CODES).size).toBe(WIRE_ERROR_CODES.length)
+    expect(created).toEqual({ runId: RUN_ID, conversationId: CONVERSATION_ID, replayed: true })
+    expect(Object.keys(created).sort()).toEqual(['conversationId', 'replayed', 'runId'])
+    expect(String(fetchMock.mock.calls[0][0])).toBe('https://example.test/runs')
+    expect((fetchMock.mock.calls[0][1] as RequestInit).method).toBe('POST')
+    expect(JSON.parse(String((fetchMock.mock.calls[0][1] as RequestInit).body))).toEqual(request)
+    expect(headersOf(fetchMock.mock.calls[0][1] as RequestInit).get('idempotency-key')).toBe('idem-1')
   })
 
-  it('run_not_found from the cancel endpoint keeps its own code instead of NOT_FOUND', async () => {
-    const client = createLodestarClient({
-      baseUrl: 'https://example.test',
-      fetch: vi.fn(async () => json({ error: 'run_not_found' }, 404)) as unknown as typeof fetch,
+  it('omits absent optional fields from the N7 request body', async () => {
+    const fetchMock = vi.fn<typeof fetch>(async () => json({ runId: RUN_ID }, 202))
+    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock as unknown as typeof fetch })
+
+    await expect(client.createRun({ input: '你好' })).resolves.toEqual({ runId: RUN_ID })
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toEqual({ input: '你好' })
+    expect(headersOf(fetchMock.mock.calls[0][1]).has('idempotency-key')).toBe(false)
+  })
+
+  it('replays same-key N7 via POST /runs and surfaces same-key-different-body conflicts', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(json({ runId: RUN_ID, conversationId: CONVERSATION_ID, replayed: true }, 202))
+      .mockResolvedValueOnce(json({ error: 'idempotency_key_conflict' }, 409))
+    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock as unknown as typeof fetch })
+    const original: CreateRunRequest = { input: '查报警', conversationId: CONVERSATION_ID }
+
+    await expect(client.findRunByIdempotencyKey('idem-1', original)).resolves.toMatchObject({ runId: RUN_ID, replayed: true })
+    expect(String(fetchMock.mock.calls[0][0])).toBe('https://example.test/runs')
+    expect(headersOf(fetchMock.mock.calls[0][1]).get('idempotency-key')).toBe('idem-1')
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toEqual(original)
+
+    await expect(client.findRunByIdempotencyKey('idem-1', { input: '换了 body', conversationId: CONVERSATION_ID })).rejects.toMatchObject({
+      code: 'idempotency_key_conflict',
+      status: 409,
+    })
+    expect(String(fetchMock.mock.calls[1][0])).toBe('https://example.test/runs')
+  })
+
+  it('cancels through N8 and returns CancelRunResponse without swallowing 409 run_finished', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(json({ runId: RUN_ID, accepted: true, cancelRequestedAt: T1 }, 202))
+      .mockResolvedValueOnce(json({ error: 'run_finished' }, 409))
+    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock as unknown as typeof fetch })
+
+    await expect(client.cancelRun(RUN_ID)).resolves.toEqual({ runId: RUN_ID, accepted: true, cancelRequestedAt: T1 })
+    expect(String(fetchMock.mock.calls[0][0])).toBe(`https://example.test/runs/${RUN_ID}/cancel`)
+    expect((fetchMock.mock.calls[0][1] as RequestInit).method).toBe('POST')
+
+    const error = await client.cancelRun(RUN_ID).then(
+      () => undefined,
+      (caught: unknown) => caught
+    )
+    expect(error).toBeInstanceOf(LodestarError)
+    expect(error).toMatchObject({ code: 'run_finished', status: 409 })
+  })
+
+  it('reads run, snapshot, and waits through N4/N5/N1', async () => {
+    const view = runView({ status: 'waiting', waitingCount: 2, lastEventSeq: 5 })
+    const snap = snapshot({ run: view })
+    const waits = { lastEventSeq: 5, waits: snap.waits }
+    const fetchMock = vi.fn().mockResolvedValueOnce(json(view)).mockResolvedValueOnce(json(snap)).mockResolvedValueOnce(json(waits))
+    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock as unknown as typeof fetch })
+
+    await expect(client.getRun(RUN_ID)).resolves.toMatchObject({ id: RUN_ID, status: 'waiting' })
+    await expect(client.getSnapshot(RUN_ID)).resolves.toEqual(snap)
+    await expect(client.listWaits(RUN_ID)).resolves.toEqual(waits)
+    expect(fetchMock.mock.calls.map((call) => String(call[0]))).toEqual([
+      `https://example.test/runs/${RUN_ID}`,
+      `https://example.test/runs/${RUN_ID}/snapshot`,
+      `https://example.test/runs/${RUN_ID}/waits`,
+    ])
+  })
+
+  it('uses N2 DecisionView as-is and never exposes legacy run switching keys', async () => {
+    const fetchMock = vi.fn<typeof fetch>(async () =>
+      json({ ...decisionView(), runId: 'run_new_should_be_dropped', resumedRunId: 'run_new_should_be_dropped' }, 201)
+    )
+    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock as unknown as typeof fetch })
+
+    const receipt = await client.decideApproval(RUN_ID, 'wait_approval', { decision: 'approve' })
+
+    expect(receipt).toEqual(decisionView())
+    expect(receipt).not.toHaveProperty('runId')
+    expect(receipt).not.toHaveProperty('resumedRunId')
+    expect(String(fetchMock.mock.calls[0][0])).toBe(`https://example.test/runs/${RUN_ID}/waits/wait_approval/decision`)
+    expect((fetchMock.mock.calls[0][1] as RequestInit).method).toBe('POST')
+    expect(JSON.parse(String((fetchMock.mock.calls[0][1] as RequestInit).body))).toEqual({ decision: 'approve' })
+  })
+
+  it('uses N3 InputSubmissionView, keeps validation details, and rejects idempotency conflicts as errors', async () => {
+    const receipt = inputSubmission({ operationStatus: 'awaiting_input', missing: ['params.host'], validationErrors: ['host required'] })
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(json({ ...receipt, runId: 'run_new_should_be_dropped', resumedRunId: 'run_new_should_be_dropped' }, 201))
+      .mockResolvedValueOnce(json({ error: 'idempotency_key_conflict' }, 409))
+    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock as unknown as typeof fetch })
+
+    const result = await client.submitForm(
+      RUN_ID,
+      'wait_input',
+      { inputVersion: 2, values: { host: '10.0.0.1' }, idempotencyKey: 'idem-input' },
+      { timeoutMs: 5000 }
+    )
+
+    expect(result).toEqual(receipt)
+    expect(result).not.toHaveProperty('runId')
+    expect(result).not.toHaveProperty('resumedRunId')
+    expect(String(fetchMock.mock.calls[0][0])).toBe(`https://example.test/runs/${RUN_ID}/waits/wait_input/input`)
+    expect((fetchMock.mock.calls[0][1] as RequestInit).method).toBe('POST')
+    expect(JSON.parse(String((fetchMock.mock.calls[0][1] as RequestInit).body))).toEqual({ inputVersion: 2, values: { host: '10.0.0.1' } })
+    expect(headersOf(fetchMock.mock.calls[0][1] as RequestInit).get('idempotency-key')).toBe('idem-input')
+
+    const conflict = await client.submitForm(RUN_ID, 'wait_input', { inputVersion: 2, values: { host: '10.0.0.2' }, idempotencyKey: 'idem-input' }).then(
+      () => undefined,
+      (caught: unknown) => caught
+    )
+    expect(conflict).toBeInstanceOf(LodestarError)
+    expect(conflict).toMatchObject({ code: 'idempotency_key_conflict', status: 409 })
+  })
+
+  it('pages conversation entries through N9 and returns EntriesPageResponse untouched', async () => {
+    const page = {
+      entries: [
+        { id: 'entry_1', conversationId: CONVERSATION_ID, runId: RUN_ID, seq: 1, createdAt: T0, kind: 'user_input', text: '查报警' },
+        { id: 'entry_2', conversationId: CONVERSATION_ID, runId: RUN_ID, seq: 2, createdAt: T1, kind: 'assistant_message', text: '完成' },
+      ],
+      nextAfterSeq: null,
+    }
+    const fetchMock = vi.fn<typeof fetch>(async () => json(page))
+    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock as unknown as typeof fetch })
+
+    await expect(client.listConversationItems(CONVERSATION_ID, { afterSeq: 2, limit: 2 })).resolves.toEqual(page)
+    expect(String(fetchMock.mock.calls[0][0])).toBe(`https://example.test/conversations/${CONVERSATION_ID}/entries?afterSeq=2&limit=2`)
+  })
+
+  it('omits the N9 query string when no paging cursor is supplied', async () => {
+    const fetchMock = vi.fn<typeof fetch>(async () => json({ entries: [], nextAfterSeq: null }))
+    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock as unknown as typeof fetch })
+
+    await expect(client.listConversationItems(CONVERSATION_ID)).resolves.toEqual({ entries: [], nextAfterSeq: null })
+    expect(String(fetchMock.mock.calls[0][0])).toBe(`https://example.test/conversations/${CONVERSATION_ID}/entries`)
+  })
+
+  it('projects getRunInvocations from N5 operations instead of calling the removed invocations route', async () => {
+    const operation: RunSnapshot['operations'][number] = {
+      id: 'op_1',
+      runId: RUN_ID,
+      toolName: 'alarm.search',
+      toolKind: 'business.query',
+      status: 'unknown' as const,
+      inputVersion: 1,
+      outcome: { kind: 'unknown' as const, outbound: true as const, reason: 'transport_lost' as const },
+      createdAt: T0,
+      updatedAt: T1,
+    }
+    const fetchMock = vi.fn<typeof fetch>(async () => json(snapshot({ operations: [operation] })))
+    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock as unknown as typeof fetch })
+
+    const operations = await client.getRunInvocations(RUN_ID)
+    expect(operations).toEqual([operation])
+    expect(operations[0]?.status).toBe('unknown')
+    expect(String(fetchMock.mock.calls[0][0])).toBe(`https://example.test/runs/${RUN_ID}/snapshot`)
+    expect(String(fetchMock.mock.calls[0][0])).not.toContain('/invocations')
+  })
+
+  it('replays getRunEvents through N6 after and returns only persistent events', async () => {
+    const first = persistent(1, 'run.status', { status: 'running', waitingCount: 0 })
+    const stream = [frame('run-event', first, 1), ': ping\n\n', frame('message.delta', deltaFrame('临时增量')), frame('run-event', RUN_FINISHED, 2)].join('')
+    const fetchMock = vi.fn<typeof fetch>(async () => sseResponse([stream]))
+    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock as unknown as typeof fetch })
+
+    const events = await client.getRunEvents(RUN_ID, { after: 0 })
+    expect(events.map((event) => [event.seq, event.type])).toEqual([
+      [1, 'run.status'],
+      [2, 'run.finished'],
+    ])
+    expect(String(fetchMock.mock.calls[0][0])).toBe(`https://example.test/runs/${RUN_ID}/events?after=0`)
+    expect(headersOf(fetchMock.mock.calls[0][1]).get('accept')).toBe('text/event-stream')
+  })
+
+  it('maps a non-JSON success response to HTTP_ERROR and keeps non-2xx wire codes', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(new Response('<!doctype html>', { status: 200, headers: { 'content-type': 'text/html' } }))
+      .mockResolvedValueOnce(json({ error: 'missing_permissions' }, 401))
+    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock as unknown as typeof fetch })
+
+    await expect(client.getRun(RUN_ID)).rejects.toMatchObject({ code: 'HTTP_ERROR' })
+    await expect(client.getRun(RUN_ID)).rejects.toMatchObject({ code: 'missing_permissions', status: 401 })
+  })
+})
+
+describe('LodestarClient N6 framing, cursor, and reconnect', () => {
+  it('prefers Last-Event-ID over after and sends snapshot alignment as Last-Event-ID', async () => {
+    const fetchMock = vi.fn<typeof fetch>(async () => sseResponse([frame('run-event', RUN_FINISHED, 2)]))
+    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock as unknown as typeof fetch })
+
+    await client.subscribeEvents(RUN_ID, { lastEventId: 7, after: 2, snapshotLastEventSeq: 5, onEvent: () => {} })
+    expect(headersOf(fetchMock.mock.calls[0][1]).get('last-event-id')).toBe('7')
+    expect(String(fetchMock.mock.calls[0][0])).toBe(`https://example.test/runs/${RUN_ID}/events?after=2`)
+
+    fetchMock.mockClear()
+    await client.subscribeEvents(RUN_ID, { after: 2, snapshotLastEventSeq: 5, onEvent: () => {} })
+    expect(headersOf(fetchMock.mock.calls[0][1]).get('last-event-id')).toBe('5')
+
+    fetchMock.mockClear()
+    await client.subscribeEvents(RUN_ID, { after: 2, onEvent: () => {} })
+    expect(headersOf(fetchMock.mock.calls[0][1]).has('last-event-id')).toBe(false)
+    expect(String(fetchMock.mock.calls[0][0])).toBe(`https://example.test/runs/${RUN_ID}/events?after=2`)
+  })
+
+  it('drops persistent events covered by the snapshot cursor and advances monotonically', async () => {
+    const e1 = persistent(1, 'run.status', { status: 'running', waitingCount: 0 })
+    const e2 = persistent(2, 'run.status', { status: 'waiting', waitingCount: 1 })
+    const e3 = persistent(3, 'run.status', { status: 'running', waitingCount: 0 })
+    const finished = persistent(4, 'run.finished', { status: 'completed', answer: 'ok', endedAt: T1 })
+    // 重复的 3、终态之后的 5 都不能再交付。
+    const stream = [e1, e2, e3, e3, finished, persistent(5, 'run.status', { status: 'running', waitingCount: 0 })]
+      .map((event) => frame('run-event', event, event.seq))
+      .join('')
+    const fetchMock = vi.fn<typeof fetch>(async () => sseResponse([stream]))
+    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock as unknown as typeof fetch })
+    const received: number[] = []
+    let handle: { readonly cursor: number } | undefined
+    let ends = 0
+
+    await client.subscribeEvents(RUN_ID, {
+      snapshotLastEventSeq: 2,
+      onCursorReady: (cursor) => {
+        handle = cursor
+      },
+      onEnd: () => {
+        ends += 1
+      },
+      onEvent: (event) => {
+        received.push(event.seq)
+      },
     })
 
-    await expect(client.cancelRun('run-404')).rejects.toMatchObject({ code: 'run_not_found', status: 404 })
+    expect(received).toEqual([3, 4])
+    expect(handle?.cursor).toBe(4)
+    expect(ends).toBe(1)
   })
 
-  it('every remaining request-level code reaches LodestarError.code instead of collapsing to HTTP_ERROR', async () => {
-    for (const code of NEW_CODES) {
-      const client = createLodestarClient({
-        baseUrl: 'https://example.test',
-        fetch: vi.fn(async () => json({ error: code }, code === 'capabilities_unavailable' ? 503 : 400)) as unknown as typeof fetch,
-      })
+  it('drops the boundary seq equal to snapshot.lastEventSeq rather than only seq below it', async () => {
+    const fetchMock = vi.fn<typeof fetch>(async () => sseResponse([frame('run-event', RUN_FINISHED, 2)]))
+    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock as unknown as typeof fetch })
+    const seen: number[] = []
 
-      // 走一条真实端点：解析与端点无关，但钉住的正是「消费方不必读 details 就能按 code 分支」这条收益。
-      await expect(client.listRuns()).rejects.toMatchObject({ code })
-    }
+    await client.subscribeEvents(RUN_ID, {
+      snapshotLastEventSeq: 2,
+      onEvent: (event) => seen.push(event.seq),
+    })
+    expect(seen).toEqual([])
+  })
+
+  it('delivers message.delta only to onDelta without advancing the cursor or deduplicating persistent events', async () => {
+    const e1 = persistent(1, 'run.status', { status: 'running', waitingCount: 0 })
+    const stream = [
+      frame('message.delta', deltaFrame('你')),
+      frame('message.delta', deltaFrame('好')),
+      frame('run-event', e1, 1),
+      frame('run-event', RUN_FINISHED, 2),
+    ].join('')
+    const fetchMock = vi.fn<typeof fetch>(async () => sseResponse([stream]))
+    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock as unknown as typeof fetch })
+    const deltas: string[] = []
+    const persistentSeqs: number[] = []
+    let cursorAtFirstDelta: number | undefined
+    let handleCursor: (() => number) | undefined
+
+    await client.subscribeEvents(RUN_ID, {
+      onCursorReady: (handle) => {
+        handleCursor = () => handle.cursor
+      },
+      onDelta: (delta) => {
+        if (cursorAtFirstDelta === undefined) cursorAtFirstDelta = handleCursor?.()
+        deltas.push(delta.text)
+      },
+      onEvent: (event) => {
+        persistentSeqs.push(event.seq)
+      },
+    })
+
+    expect(deltas).toEqual(['你', '好'])
+    expect(persistentSeqs).toEqual([1, 2])
+    expect(cursorAtFirstDelta).toBe(0)
+    expect(handleCursor?.()).toBe(2)
+  })
+
+  it('ignores delta frames after run.finished and ignores deltas from another run', async () => {
+    const foreign = { ...deltaFrame('别人的'), runId: 'run_other' }
+    const stream = [frame('run-event', RUN_FINISHED, 2), frame('message.delta', deltaFrame('迟到')), frame('message.delta', foreign)].join('')
+    const fetchMock = vi.fn<typeof fetch>(async () => sseResponse([stream]))
+    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock as unknown as typeof fetch })
+    const deltas: string[] = []
+
+    await client.subscribeEvents(RUN_ID, { onDelta: (delta) => deltas.push(delta.text), onEvent: () => {} })
+    expect(deltas).toEqual([])
+  })
+
+  it('aligns a late N5 snapshot through the cursor handle and drops buffered frames at or below it', async () => {
+    const e1 = persistent(1, 'run.status', { status: 'running', waitingCount: 0 })
+    const e2 = persistent(2, 'run.status', { status: 'waiting', waitingCount: 1 })
+    const e3 = persistent(3, 'run.status', { status: 'running', waitingCount: 0 })
+    const e4 = persistent(4, 'run.finished', { status: 'cancelled', endedAt: T1 })
+    // 第一个块只到 seq 3，测试在流还开着时对齐到 2；剩下的块由 timers 推进。
+    const encoder = new TextEncoder()
+    let streamController: ReadableStreamDefaultController<Uint8Array> | undefined
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        streamController = controller
+        controller.enqueue(encoder.encode(frame('run-event', e1, 1) + frame('run-event', e2, 2) + frame('run-event', e3, 3)))
+      },
+    })
+    // 预先把 e4 写入并在结束时关闭流，避免依赖真实网络时序。
+    queueMicrotask(() => {
+      setTimeout(() => {
+        streamController?.enqueue(encoder.encode(frame('run-event', e4, 4)))
+        streamController?.close()
+      }, 0)
+    })
+    const fetchMock = vi.fn<typeof fetch>(async () => new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } }))
+    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock as unknown as typeof fetch })
+    const events: RunEventEnvelope[] = []
+    let handle: Parameters<NonNullable<Parameters<typeof client.subscribeEvents>[1]['onCursorReady']>>[0] | undefined
+
+    await client.subscribeEvents(RUN_ID, {
+      onCursorReady: (cursor) => {
+        handle = cursor
+      },
+      onEvent: (event) => {
+        events.push(event)
+        // 收到 seq 1 时 N5 快照才到：alignTo(2) 让同块里随后到达的 seq 2 被去重丢弃，3、4 继续交付。
+        if (event.seq === 1) handle?.alignTo(2)
+      },
+    })
+
+    expect(handle?.cursor).toBe(4)
+    expect(events.map((event) => event.seq)).toEqual([1, 3, 4])
+  })
+
+  it('reconnects after a non-terminal EOF with Last-Event-ID and does not double-apply duplicates', async () => {
+    const e1 = persistent(1, 'run.status', { status: 'running', waitingCount: 0 })
+    const firstChunk = frame('run-event', e1, 1)
+    const secondChunk = [frame('run-event', e1, 1), frame('run-event', RUN_FINISHED, 2)].join('')
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(sseResponse([firstChunk]))
+      .mockResolvedValueOnce(sseResponse([secondChunk]))
+    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock as unknown as typeof fetch })
+    const events: number[] = []
+
+    await client.subscribeEvents(RUN_ID, {
+      after: 0,
+      reconnect: { maxAttempts: 2, initialDelayMs: 0, maxDelayMs: 0 },
+      onEvent: (event) => events.push(event.seq),
+    })
+
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(headersOf(fetchMock.mock.calls[0][1]).has('last-event-id')).toBe(false)
+    expect(headersOf(fetchMock.mock.calls[1][1]).get('last-event-id')).toBe('1')
+    expect(String(fetchMock.mock.calls[1][0])).toBe(`https://example.test/runs/${RUN_ID}/events`)
+    expect(events).toEqual([1, 2])
+  })
+
+  it('does not report a non-terminal EOF as a run failure and throws retryable STREAM_ERROR without reconnect', async () => {
+    const e1 = persistent(1, 'run.status', { status: 'running', waitingCount: 0 })
+    const fetchMock = vi.fn<typeof fetch>(async () => sseResponse([frame('run-event', e1, 1)]))
+    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock as unknown as typeof fetch })
+    const events: number[] = []
+
+    await expect(client.subscribeEvents(RUN_ID, { onEvent: (event) => events.push(event.seq) })).rejects.toMatchObject({
+      code: 'STREAM_ERROR',
+      retryable: true,
+    })
+    expect(events).toEqual([1])
+  })
+
+  it('rejects malformed persistent frames and runId mismatches as STREAM_ERROR', async () => {
+    const badShape = frame('run-event', { v: 2, seq: 1, runId: RUN_ID, type: 'not.a.real.event', at: T0, payload: {} }, 1)
+    const mismatched = frame('run-event', { ...RUN_FINISHED, runId: 'run_other' }, 2)
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(sseResponse([badShape]))
+      .mockResolvedValueOnce(sseResponse([mismatched]))
+    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock as unknown as typeof fetch })
+
+    await expect(client.subscribeEvents(RUN_ID, { onEvent: () => {} })).rejects.toMatchObject({ code: 'STREAM_ERROR' })
+    await expect(client.subscribeEvents(RUN_ID, { onEvent: () => {} })).rejects.toMatchObject({ code: 'STREAM_ERROR' })
+  })
+
+  it('rejects invalid cursor values locally before opening a stream', async () => {
+    const fetchMock = vi.fn<typeof fetch>(async () => sseResponse([frame('run-event', RUN_FINISHED, 2)]))
+    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock as unknown as typeof fetch })
+
+    await expect(client.subscribeEvents(RUN_ID, { lastEventId: 'abc', onEvent: () => {} })).rejects.toMatchObject({ code: 'INVALID_ARGUMENT' })
+    await expect(client.subscribeEvents(RUN_ID, { after: -1, onEvent: () => {} })).rejects.toMatchObject({ code: 'INVALID_ARGUMENT' })
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  it('maps an aborted subscription to ABORTED', async () => {
+    const controller = new AbortController()
+    const fetchMock = vi.fn<typeof fetch>(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      controller.abort()
+      const error = new Error('aborted')
+      error.name = 'AbortError'
+      void init
+      return Promise.reject(error)
+    })
+    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock as unknown as typeof fetch })
+
+    await expect(client.subscribeEvents(RUN_ID, { signal: controller.signal, onEvent: () => {} })).rejects.toMatchObject({ code: 'ABORTED' })
   })
 })

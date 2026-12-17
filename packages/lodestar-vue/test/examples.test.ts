@@ -4,11 +4,16 @@ import { describe, expect, it } from 'vitest'
 import { LodestarComposer } from '../examples/composer.js'
 import { LodestarMessageList } from '../examples/message-list.js'
 import { LodestarToolCard } from '../examples/tool-card.js'
+import type { LodestarToolState } from '../src/index.js'
 
-/**
- * 三个示例组件的回归：它们不在包根，也不再随包发布（`files: ["dist"]`），
- * 但仓库里仍要有人证明「照着写是能跑的」——示例烂掉比没有示例更坏。
- */
+const tool: LodestarToolState = {
+  id: 'tool-1',
+  operationId: 'tool-1',
+  toolName: 'alarm.query',
+  status: 'succeeded',
+  elapsedMs: 12,
+}
+
 describe('Lodestar components in examples', () => {
   it('Composer clears after submitting non-empty input', async () => {
     const wrapper = mount(LodestarComposer)
@@ -19,28 +24,49 @@ describe('Lodestar components in examples', () => {
     expect((wrapper.find('textarea').element as HTMLTextAreaElement).value).toBe('')
   })
 
-  it('ToolCard and MessageList render an unstyled structure', () => {
-    const tool = { id: 'tool-1', name: 'alarm.query', status: 'ok' as const, elapsedMs: 12 }
-    const toolWrapper = mount(LodestarToolCard, { props: { tool } })
-    expect(toolWrapper.text()).toContain('alarm.query')
-    expect(toolWrapper.text()).toContain('12ms')
-
-    const listWrapper = mount(LodestarMessageList, {
+  it('MessageList separates persisted messages from transient streaming bubbles', () => {
+    const wrapper = mount(LodestarMessageList, {
       props: {
-        messages: [
-          { id: 'user-1', role: 'user' as const, text: '查报警' },
-          { id: 'assistant-1', role: 'assistant' as const, text: '共 3 条' },
-        ],
+        messages: [{ id: 'user-1', role: 'user' as const, text: '查报警', pending: true }],
+        streamingMessages: [{ messageId: 'msg-9', runId: 'run-1', text: '正在汇总' }],
         tools: [tool],
       },
     })
-    expect(listWrapper.text()).toContain('查报警')
-    expect(listWrapper.text()).toContain('共 3 条')
-    expect(listWrapper.text()).toContain('alarm.query')
 
-    // 状态未知不是失败：文案要中性，`data-status` 也不能被写成 error。
-    const unknownWrapper = mount(LodestarToolCard, { props: { tool: { ...tool, status: 'unknown' as const } } })
-    expect(unknownWrapper.text()).toContain('状态未知')
-    expect(unknownWrapper.attributes('data-status')).toBe('unknown')
+    expect(wrapper.text()).toContain('查报警')
+    expect(wrapper.text()).toContain('正在汇总')
+    expect(wrapper.text()).toContain('alarm.query')
+    expect(wrapper.attributes('aria-busy')).toBe('true')
+    expect(wrapper.find('[data-pending="true"]').text()).toContain('查报警')
+    expect(wrapper.find('[data-streaming-id="msg-9"]').text()).toContain('正在汇总')
+
+    const idle = mount(LodestarMessageList, { props: { messages: [], streamingMessages: [], tools: [] } })
+    expect(idle.attributes('aria-busy')).toBe('false')
+  })
+
+  it.each([
+    ['awaiting_input', '等待补充参数'],
+    ['awaiting_approval', '等待批准'],
+    ['ready', '待执行'],
+    ['dispatching', '执行中'],
+    ['succeeded', '已完成'],
+    ['failed', '失败'],
+    ['rejected', '已拒绝'],
+    ['expired', '已过期'],
+    ['cancelled', '已取消'],
+    ['unknown', '状态未知'],
+  ] as const)('ToolCard renders neutral labels for %s', (status, label) => {
+    const wrapper = mount(LodestarToolCard, { props: { tool: { ...tool, status } } })
+    expect(wrapper.text()).toContain('alarm.query')
+    expect(wrapper.text()).toContain(label)
+    expect(wrapper.attributes('data-status')).toBe(status)
+  })
+
+  it('ToolCard renders unknown as neutral uncertainty rather than a failed result', () => {
+    const wrapper = mount(LodestarToolCard, { props: { tool: { ...tool, status: 'unknown', resultText: '未确认是否执行' } } })
+    expect(wrapper.text()).toContain('状态未知')
+    expect(wrapper.text()).toContain('未确认是否执行')
+    expect(wrapper.attributes('data-status')).toBe('unknown')
+    expect(wrapper.find('.lodestar-tool-card-status').text()).not.toContain('失败')
   })
 })

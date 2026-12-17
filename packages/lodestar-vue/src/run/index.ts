@@ -1,13 +1,2 @@
-/**
- * `run/` 目录对外的唯一出口。
- *
- * 只服务目录外的消费者（`use-lodestar-task-run.ts` 与包入口）：目录内部的文件之间仍然直接相对 import，
- * 不走这里——否则任一模块的增删都会在这张清单上留下无意义的改动。
- *
- * 只列真的有调用点的符号：三个工厂与 `uiError`。`RunState`/`TerminalDeps` 这类只靠推断
- * 用到的类型不在这里——没有调用点的导出没人验证，真出现第二个消费者时再加。
- */
-export { uiError } from './errors.js'
-export { projectItems, type ApprovalView, type ItemsProjection } from './items.js'
-export { createRunState } from './state.js'
-export { createTerminalCorrection } from './terminal.js'
+export { buildToolStates, projectEntries, uiError } from './project.js'
+export type { ConversationProjection, ToolHistoryCall, ToolHistoryResult } from './project.js'
