@@ -240,6 +240,12 @@ export interface AgentSliceDriver {
 const REQUEST_KEYS = new Set(['operationId', 'inputVersion', 'caller', 'toolCallId'])
 const UNKNOWN_RESULT_REASONS = new Set(['transport_lost', 'recovery_unconfirmed', 'response_unverifiable'])
 const ERROR_CODE_SET = new Set<string>(ERROR_CODES)
+const RESULT_ARM_ALLOWED_KEYS: Record<OperationDispatchResult['outcome'], ReadonlySet<string>> = {
+  succeeded: new Set(['outcome', 'operationId', 'inputVersion', 'outbound', 'data', 'chart', 'elapsedMs', 'waitMs', 'auditId']),
+  failed: new Set(['outcome', 'operationId', 'inputVersion', 'outbound', 'code', 'reason', 'details', 'elapsedMs', 'waitMs', 'auditId']),
+  unknown: new Set(['outcome', 'operationId', 'inputVersion', 'outbound', 'reason', 'details', 'elapsedMs', 'auditId']),
+  not_dispatched: new Set(['outcome', 'operationId', 'inputVersion', 'outbound', 'code', 'reason', 'details']),
+}
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -259,6 +265,23 @@ function isOptionalNonEmptyString(value: unknown): boolean {
 
 function isOptionalPlainRecord(value: unknown): boolean {
   return value === undefined || isPlainObject(value)
+}
+
+function assertResultArmKeys(candidate: Record<string, unknown>, outcome: OperationDispatchResult['outcome']): void {
+  const allowedKeys = RESULT_ARM_ALLOWED_KEYS[outcome]
+  for (const key of Object.keys(candidate)) {
+    if (!allowedKeys.has(key)) {
+      throw new AgentSliceContractError('dispatch_result_contract_violation', `${outcome} arm does not allow field: ${key}`)
+    }
+  }
+}
+
+function isAllowedFailureCode(value: unknown): boolean {
+  return typeof value === 'string' && ERROR_CODE_SET.has(value) && value !== 'OPERATION_OUTCOME_UNKNOWN'
+}
+
+function isNonEmptyReason(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0
 }
 
 /** 运行契约校验：缺 operationId / inputVersion、非法 caller 或多带字段一律拒绝。 */
@@ -315,9 +338,7 @@ export function assertOperationDispatchResult(
   }
   switch (outcome) {
     case 'succeeded': {
-      if (Object.hasOwn(candidate, 'code') || Object.hasOwn(candidate, 'reason')) {
-        throw new AgentSliceContractError('dispatch_result_contract_violation', 'succeeded arm must not carry failed/unknown fields (code/reason)')
-      }
+      assertResultArmKeys(candidate, outcome)
       if (
         candidate.outbound !== true ||
         !Object.hasOwn(candidate, 'data') ||
@@ -334,14 +355,11 @@ export function assertOperationDispatchResult(
       return candidate as OperationDispatchResult
     }
     case 'failed': {
-      if (Object.hasOwn(candidate, 'data') || Object.hasOwn(candidate, 'chart')) {
-        throw new AgentSliceContractError('dispatch_result_contract_violation', 'failed arm must not carry succeeded fields (data/chart)')
-      }
+      assertResultArmKeys(candidate, outcome)
       if (
         candidate.outbound !== true ||
-        typeof candidate.code !== 'string' ||
-        !ERROR_CODE_SET.has(candidate.code) ||
-        typeof candidate.reason !== 'string' ||
+        !isAllowedFailureCode(candidate.code) ||
+        !isNonEmptyReason(candidate.reason) ||
         !isNonNegativeFinite(candidate.elapsedMs) ||
         !isNonNegativeFinite(candidate.waitMs) ||
         !isOptionalNonEmptyString(candidate.auditId) ||
@@ -352,9 +370,7 @@ export function assertOperationDispatchResult(
       return candidate as OperationDispatchResult
     }
     case 'unknown': {
-      if (Object.hasOwn(candidate, 'data') || Object.hasOwn(candidate, 'code') || Object.hasOwn(candidate, 'waitMs')) {
-        throw new AgentSliceContractError('dispatch_result_contract_violation', 'unknown arm must not carry succeeded/failed fields (data/code/waitMs)')
-      }
+      assertResultArmKeys(candidate, outcome)
       if (
         candidate.outbound !== true ||
         typeof candidate.reason !== 'string' ||
@@ -368,22 +384,11 @@ export function assertOperationDispatchResult(
       return candidate as OperationDispatchResult
     }
     case 'not_dispatched': {
-      if (
-        Object.hasOwn(candidate, 'data') ||
-        Object.hasOwn(candidate, 'elapsedMs') ||
-        Object.hasOwn(candidate, 'waitMs') ||
-        Object.hasOwn(candidate, 'auditId')
-      ) {
-        throw new AgentSliceContractError(
-          'dispatch_result_contract_violation',
-          'not_dispatched arm must not carry dispatched fields (data/elapsedMs/waitMs/auditId)'
-        )
-      }
+      assertResultArmKeys(candidate, outcome)
       if (
         candidate.outbound !== false ||
-        typeof candidate.code !== 'string' ||
-        !ERROR_CODE_SET.has(candidate.code) ||
-        typeof candidate.reason !== 'string' ||
+        !isAllowedFailureCode(candidate.code) ||
+        !isNonEmptyReason(candidate.reason) ||
         !isOptionalPlainRecord(candidate.details)
       ) {
         throw new AgentSliceContractError('dispatch_result_contract_violation', 'not_dispatched arm requires outbound:false literal, code, reason')
