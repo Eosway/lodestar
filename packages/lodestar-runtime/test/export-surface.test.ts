@@ -10,6 +10,8 @@ import type {
   AgentSliceDeltaObserver,
   AgentSliceDriver,
   AgentSliceFact,
+  AgentSliceModelError,
+  AgentSliceModelErrorKind,
   AgentSliceModelToolCallFact,
   AgentSliceRequestCapture,
   AgentSliceResolvedToolCall,
@@ -164,6 +166,8 @@ function describeSurface(input: {
   agentslicedeltaobserver?: AgentSliceDeltaObserver
   agentslicedriver?: AgentSliceDriver
   agentslicefact?: AgentSliceFact
+  agentslicemodelerror?: AgentSliceModelError
+  agentslicemodelerrorkind?: AgentSliceModelErrorKind
   agentslicemodeltoolcallfact?: AgentSliceModelToolCallFact
   agentslicerequestcapture?: AgentSliceRequestCapture
   agentsliceresolvedtoolcall?: AgentSliceResolvedToolCall
@@ -419,6 +423,8 @@ describe('package export surface', () => {
       'agentslicedeltaobserver',
       'agentslicedriver',
       'agentslicefact',
+      'agentslicemodelerror',
+      'agentslicemodelerrorkind',
       'agentslicemodeltoolcallfact',
       'agentslicerequestcapture',
       'agentsliceresolvedtoolcall',
@@ -551,7 +557,7 @@ describe('package export surface', () => {
       'userinputentry',
       'userinputentryinput',
     ]
-    expect(known).toHaveLength(139)
+    expect(known).toHaveLength(141)
   })
 
   it('keeps endpointKey out of the package root', () => {

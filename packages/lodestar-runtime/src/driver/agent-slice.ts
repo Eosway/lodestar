@@ -160,6 +160,23 @@ export interface AgentSliceRequestCapture {
   }
 }
 
+/** 模型失败的结构化类别闭集：server 协调器按它做表驱动分类，不再依赖字符串启发式。 */
+export type AgentSliceModelErrorKind = 'auth' | 'rate_limit' | 'unavailable' | 'timeout' | 'other'
+
+/**
+ * 模型失败的可选结构化元数据（仅 runtime 内部事实/结果使用，不是公开 DTO/事件/wire）。
+ * status/code/errorType 来自真实 pi-ai 错误对象、流 error 事件或最终 assistant.diagnostics；
+ * 缺失结构化字段时，才从诊断文本解析状态码/类别作为兜底。retryable 由 kind 确定性推导。
+ */
+export interface AgentSliceModelError {
+  readonly status?: number
+  readonly code?: string
+  readonly errorType?: string
+  readonly retryable: boolean
+  readonly kind: AgentSliceModelErrorKind
+  readonly message: string
+}
+
 export type AgentSliceFact =
   | { readonly type: 'model_request'; readonly capture: AgentSliceRequestCapture }
   | { readonly type: 'assistant_message'; readonly assistant: AgentSliceAssistantFact }
@@ -168,6 +185,7 @@ export type AgentSliceFact =
       readonly type: 'model_stopped'
       readonly stopReason: 'length' | 'error' | 'aborted'
       readonly errorMessage?: string
+      readonly modelError?: AgentSliceModelError
     }
 
 /** 协调器事实接收端口：Driver 只报告已发生事实，不调用审批/终态/持久化 API。 */
@@ -220,6 +238,8 @@ export interface AgentSliceResult {
   readonly discardedPlaceholderToolResults: number
   readonly agentEnded: boolean
   readonly errorMessage?: string
+  /** 仅 status:'model_error' 且捕获/推导出模型失败元数据时出现。 */
+  readonly modelError?: AgentSliceModelError
   /** 仅配置 deltaObserver 时出现：观察者抛错被隔离的次数（不影响循环/持久化）。 */
   readonly deltaObserverErrors?: number
 }
@@ -484,6 +504,219 @@ function extractAssistantFact(message: AssistantMessage): AgentSliceAssistantFac
   }
 }
 
+const GENERIC_ERROR_NAMES = new Set([
+  'Error',
+  'TypeError',
+  'RangeError',
+  'ReferenceError',
+  'SyntaxError',
+  'EvalError',
+  'URIError',
+  'AggregateError',
+  'AbortError',
+])
+const MODEL_ERROR_BARE_STATUS_PATTERN = /(?:^|[^a-z0-9])(401|403|408|429|500|502|503|504|520|524|525)(?![a-z0-9])/i
+const MODEL_ERROR_RATE_PATTERN = /rate[-_ ]?limit|too many requests|throttl|slow_down|resource_exhausted/
+const MODEL_ERROR_TIMEOUT_PATTERN = /timeout|timed[-_ ]?out|etimedout|deadline[-_ ]?exceeded/
+const MODEL_ERROR_UNAVAILABLE_PATTERN =
+  /service[-_ ]?(?:is[-_ ]?)?(?:temporarily[-_ ]?)?unavailable|temporarily unavailable|overload|server[-_ ]?busy|high demand|at capacity|econnreset|econnrefused|econnaborted|epipe|enotfound|eai_again|fetch failed|network error|socket hang up|connection (?:closed|lost|reset)|reset before headers|stream (?:interrupted|ended|disconnected|failed)|pending stream|internal[-_ ]?server[-_ ]?error|internal[-_ ]?error|server[-_ ]?error|upstream (?:provider|request|stream)|provider returned (?:an )?error/
+const MODEL_ERROR_AUTH_PATTERN =
+  /unauthorized|unauthenticated|authentication|permission[-_ ]?denied|access[-_ ]?denied|invalid[-_ ]?api[-_ ]?key|incorrect[-_ ]?api[-_ ]?key|api[-_ ]?key[-_ ]?invalid|forbidden/
+
+interface ExtractedModelErrorFields {
+  status?: number
+  code?: string
+  errorType?: string
+}
+
+interface StreamModelErrorObserver {
+  onEventError(message: AssistantMessage): void
+  onThrown(error: unknown): void
+}
+
+type AssistantStream = Awaited<ReturnType<StreamFn>>
+
+function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
+  return (typeof value === 'object' || typeof value === 'function') && value !== null && typeof (value as { then?: unknown }).then === 'function'
+}
+
+function normalizeHttpStatus(value: unknown): number | undefined {
+  const numeric = typeof value === 'number' ? value : typeof value === 'string' && /^\d{3}$/.test(value.trim()) ? Number(value.trim()) : undefined
+  if (numeric === undefined || !Number.isInteger(numeric) || numeric < 100 || numeric > 599) return undefined
+  return numeric
+}
+
+function boundedToken(value: unknown): string | undefined {
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value)
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  return trimmed.length === 0 ? undefined : trimmed.slice(0, 200)
+}
+
+/** 按优先级抽取结构化字段；已填字段不被后续候选覆盖。只递归已知错误容器，避免误读响应正文。 */
+function extractModelErrorFields(value: unknown, into: ExtractedModelErrorFields, depth = 0, seen = new Set<object>()): void {
+  if (depth > 3 || value === null || typeof value !== 'object' || seen.has(value)) return
+  seen.add(value)
+  const record = value as Record<string, unknown>
+  if (into.status === undefined) {
+    into.status =
+      normalizeHttpStatus(record.status) ??
+      normalizeHttpStatus(record.statusCode) ??
+      normalizeHttpStatus(record.httpStatusCode) ??
+      normalizeHttpStatus(record.httpStatus)
+  }
+  if (into.code === undefined) {
+    into.code = boundedToken(record.code) ?? boundedToken(record.errorCode) ?? boundedToken(record.providerCode)
+  }
+  if (into.errorType === undefined) {
+    const explicitType =
+      boundedToken(record.errorType) ??
+      (typeof record.type === 'string' && record.type.trim().toLowerCase() !== 'error' ? boundedToken(record.type) : undefined)
+    if (explicitType !== undefined) into.errorType = explicitType
+  }
+  if (Array.isArray(record.diagnostics)) {
+    for (const diagnostic of record.diagnostics) {
+      if (!isPlainObject(diagnostic)) continue
+      // 诊断 details 来自提供方错误体（如 pi-messages 的 error.type），先于泛化错误名。
+      extractModelErrorFields(diagnostic.details, into, depth + 1, seen)
+      extractModelErrorFields(diagnostic.error, into, depth + 1, seen)
+    }
+  }
+  for (const key of ['error', 'cause', 'details', 'diagnosticDetails']) {
+    const nested = record[key]
+    if (nested !== undefined && nested !== null && typeof nested === 'object') {
+      extractModelErrorFields(nested, into, depth + 1, seen)
+    }
+  }
+  // SDK 响应/元数据对象只贡献 HTTP status，不把任意响应字段误判为 errorType。
+  for (const key of ['$response', 'response', '$metadata', 'metadata']) {
+    const nested = record[key]
+    if (!isPlainObject(nested) || into.status !== undefined) continue
+    into.status =
+      normalizeHttpStatus(nested.status) ??
+      normalizeHttpStatus(nested.statusCode) ??
+      normalizeHttpStatus(nested.httpStatusCode) ??
+      normalizeHttpStatus(nested.httpStatus)
+  }
+  if (into.errorType === undefined && typeof record.name === 'string' && !GENERIC_ERROR_NAMES.has(record.name)) {
+    into.errorType = boundedToken(record.name)
+  }
+}
+
+function parseStatusFromMessage(message: string): number | undefined {
+  const text = message.slice(0, 65_536)
+  const leading = /^\s*(?:HTTP(?:\/\d(?:\.\d)?)?\s+)?(\d{3})(?=\s|:|$)/i.exec(text)
+  if (leading !== null) {
+    const status = normalizeHttpStatus(leading[1])
+    if (status !== undefined) return status
+  }
+  const parenthesized = /\(\s*(?:(?:status(?:\s+code)?|HTTP(?:\/\d(?:\.\d)?)?)\s*)?(\d{3})\s*\)/i.exec(text)
+  if (parenthesized !== null) {
+    const status = normalizeHttpStatus(parenthesized[1])
+    if (status !== undefined) return status
+  }
+  const labeled = /\b(?:HTTP(?:\/\d(?:\.\d)?)?|status(?:\s+code)?)\s*[:=]?\s*(\d{3})(?![a-z0-9])/i.exec(text)
+  if (labeled !== null) {
+    const status = normalizeHttpStatus(labeled[1])
+    if (status !== undefined) return status
+  }
+  const bare = MODEL_ERROR_BARE_STATUS_PATTERN.exec(text)
+  return bare === null ? undefined : normalizeHttpStatus(bare[1])
+}
+
+function kindFromStatus(status: number): AgentSliceModelErrorKind {
+  if (status === 401 || status === 403) return 'auth'
+  if (status === 429) return 'rate_limit'
+  if (status === 408 || status === 504) return 'timeout'
+  if (status >= 500 && status <= 599) return 'unavailable'
+  return 'other'
+}
+
+function kindFromTokens(tokens: string): AgentSliceModelErrorKind | undefined {
+  if (tokens.length === 0) return undefined
+  if (MODEL_ERROR_RATE_PATTERN.test(tokens)) return 'rate_limit'
+  if (MODEL_ERROR_TIMEOUT_PATTERN.test(tokens)) return 'timeout'
+  if (MODEL_ERROR_UNAVAILABLE_PATTERN.test(tokens)) return 'unavailable'
+  if (MODEL_ERROR_AUTH_PATTERN.test(tokens)) return 'auth'
+  return undefined
+}
+
+function isRetryableModelErrorKind(kind: AgentSliceModelErrorKind): boolean {
+  return kind === 'rate_limit' || kind === 'unavailable' || kind === 'timeout'
+}
+
+function diagnosticMessageOf(value: unknown): string | undefined {
+  if (typeof value === 'string') return value.length > 0 ? value : undefined
+  if (value instanceof Error) return value.message.length > 0 ? value.message : undefined
+  if (isPlainObject(value)) {
+    if (typeof value.errorMessage === 'string' && value.errorMessage.length > 0) return value.errorMessage
+    if (typeof value.message === 'string' && value.message.length > 0) return value.message
+  }
+  return undefined
+}
+
+function buildAgentSliceModelError(input: {
+  readonly thrown: unknown
+  readonly streamError: AssistantMessage | undefined
+  readonly finalAssistant: AssistantMessage
+  readonly message?: string
+}): AgentSliceModelError {
+  const fields: ExtractedModelErrorFields = {}
+  if (input.thrown !== undefined) extractModelErrorFields(input.thrown, fields)
+  if (input.streamError !== undefined) extractModelErrorFields(input.streamError, fields)
+  extractModelErrorFields(input.finalAssistant, fields)
+  const candidateMessage =
+    input.message ?? diagnosticMessageOf(input.thrown) ?? diagnosticMessageOf(input.streamError) ?? diagnosticMessageOf(input.finalAssistant) ?? 'model error'
+  const message = candidateMessage.trim().length === 0 ? 'model error' : candidateMessage
+  // HTTP 状态优先：结构化 status > 结构化 code 为三位状态码 > 文本中的显式/裸状态码。
+  const status = fields.status ?? normalizeHttpStatus(fields.code) ?? parseStatusFromMessage(message)
+  const tokens = [fields.code, fields.errorType]
+    .filter((part): part is string => part !== undefined)
+    .join(' ')
+    .toLowerCase()
+  const kind: AgentSliceModelErrorKind =
+    status !== undefined ? kindFromStatus(status) : (kindFromTokens(tokens) ?? kindFromTokens(message.slice(0, 65_536).toLowerCase()) ?? 'other')
+  return {
+    ...(status === undefined ? {} : { status }),
+    ...(fields.code === undefined ? {} : { code: fields.code }),
+    ...(fields.errorType === undefined ? {} : { errorType: fields.errorType }),
+    retryable: isRetryableModelErrorKind(kind),
+    kind,
+    message,
+  }
+}
+
+/** 观察真实流返回对象的错误事件与最终结果拒绝；既不消费流也不改写事件。 */
+function observeStreamModelErrors(stream: unknown, observer: StreamModelErrorObserver): void {
+  if (stream === null || typeof stream !== 'object') return
+  const record = stream as { push?: unknown; result?: unknown }
+  if (typeof record.push === 'function') {
+    const originalPush = (record.push as (event: unknown) => void).bind(stream)
+    try {
+      record.push = (event: unknown): void => {
+        if (isPlainObject(event) && event.type === 'error' && isPlainObject(event.error)) {
+          observer.onEventError(event.error as unknown as AssistantMessage)
+        }
+        originalPush(event)
+      }
+    } catch {
+      // 不可写流的错误事件仍进入最终助手消息，由最终消息兜底提取。
+    }
+  }
+  if (typeof record.result === 'function') {
+    const originalResult = (record.result as () => Promise<unknown>).bind(stream)
+    try {
+      record.result = (): Promise<unknown> =>
+        originalResult().catch((error: unknown) => {
+          observer.onThrown(error)
+          throw error
+        })
+    } catch {
+      // 同上，最终助手消息兜底提取。
+    }
+  }
+}
+
 type BatchPlan =
   | {
       readonly disposition: 'auto_executed'
@@ -521,6 +754,8 @@ export class PiAgentSliceDriver implements AgentSliceDriver {
     let hookContractError: AgentSliceContractError | undefined
     let dispatchContractError: AgentSliceContractError | undefined
     let finalAssistant: AssistantMessage | undefined
+    let capturedThrownError: unknown
+    let capturedStreamError: AssistantMessage | undefined
     let totalToolResultMessages = 0
     let agentEnded = false
     let deltaPermanentlyClosed = false
@@ -633,11 +868,42 @@ export class PiAgentSliceDriver implements AgentSliceDriver {
       return created
     }
 
+    const recordThrownError = (error: unknown): void => {
+      if (capturedThrownError === undefined) capturedThrownError = error
+    }
+    const recordStreamError = (message: AssistantMessage): void => {
+      if (capturedStreamError === undefined) capturedStreamError = message
+    }
+    const streamErrorObserver: StreamModelErrorObserver = {
+      onEventError: recordStreamError,
+      onThrown: recordThrownError,
+    }
+    const attachStreamObserver = (stream: AssistantStream): AssistantStream => {
+      observeStreamModelErrors(stream, streamErrorObserver)
+      return stream
+    }
+
     const captureStreamFn: StreamFn = (model, context, options) => {
       const capture = captureRequest(model, context)
       requests.push(capture)
       report({ type: 'model_request', capture })
-      return command.streamFn(model, context, options)
+      let streamOrPromise: ReturnType<StreamFn>
+      try {
+        streamOrPromise = command.streamFn(model, context, options)
+      } catch (error) {
+        recordThrownError(error)
+        throw error
+      }
+      if (isPromiseLike(streamOrPromise)) {
+        return Promise.resolve(streamOrPromise).then(
+          (stream) => attachStreamObserver(stream as AssistantStream),
+          (error: unknown) => {
+            recordThrownError(error)
+            throw error
+          }
+        )
+      }
+      return attachStreamObserver(streamOrPromise as AssistantStream)
     }
 
     const agentTools: AgentTool[] = cloneTools.map((tool) => ({
@@ -784,10 +1050,20 @@ export class PiAgentSliceDriver implements AgentSliceDriver {
     if (stopReason === 'error' || stopReason === 'aborted' || stopReason === 'length') {
       const stoppedReason: 'length' | 'error' | 'aborted' = stopReason
       const errorMessage = finalAssistant.errorMessage
+      const modelError =
+        stoppedReason === 'error'
+          ? buildAgentSliceModelError({
+              thrown: capturedThrownError,
+              streamError: capturedStreamError,
+              finalAssistant,
+              message: errorMessage,
+            })
+          : undefined
       report({
         type: 'model_stopped',
         stopReason: stoppedReason,
         ...(errorMessage === undefined ? {} : { errorMessage }),
+        ...(modelError === undefined ? {} : { modelError }),
       })
       await Promise.all(pendingReports)
       return {
@@ -797,12 +1073,19 @@ export class PiAgentSliceDriver implements AgentSliceDriver {
         agentEnded,
         ...deltaStats(),
         ...(errorMessage === undefined ? {} : { errorMessage }),
+        ...(modelError === undefined ? {} : { modelError }),
       }
     }
 
     if (stopReason !== 'stop' && stopReason !== 'toolUse') {
       const errorMessage = finalAssistant.errorMessage ?? `unexpected assistant stopReason: ${stopReason}`
-      report({ type: 'model_stopped', stopReason: 'error', errorMessage })
+      const modelError = buildAgentSliceModelError({
+        thrown: capturedThrownError,
+        streamError: capturedStreamError,
+        finalAssistant,
+        message: errorMessage,
+      })
+      report({ type: 'model_stopped', stopReason: 'error', errorMessage, modelError })
       await Promise.all(pendingReports)
       return {
         status: 'model_error',
@@ -810,6 +1093,7 @@ export class PiAgentSliceDriver implements AgentSliceDriver {
         discardedPlaceholderToolResults,
         agentEnded,
         errorMessage,
+        modelError,
         ...deltaStats(),
       }
     }
