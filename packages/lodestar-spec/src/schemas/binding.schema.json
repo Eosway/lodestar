@@ -31,6 +31,27 @@
         "query": { "type": "object" },
         "body": { "type": "object" },
         "successWhen": { "$ref": "#/$defs/assertion" },
+        "businessFailure": {
+          "type": "object",
+          "additionalProperties": false,
+          "minProperties": 1,
+          "description": "明确确定性业务失败证据的声明。仅此两种成立才算：HTTP 状态命中 httpStatuses（400–499 且排除 401/403/408/429），或 2xx 合法 JSON 且 when 成立。缺省 = 没有声明证据，已出站写失败只能视为 unknown。",
+          "properties": {
+            "httpStatuses": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": {
+                "type": "integer",
+                "minimum": 400,
+                "maximum": 499,
+                "not": { "enum": [401, 403, 408, 429] }
+              }
+            },
+            "when": { "$ref": "#/$defs/assertion" }
+          },
+          "anyOf": [{ "required": ["httpStatuses"] }, { "required": ["when"] }]
+        },
         "extract": { "type": "object" }
       }
     },

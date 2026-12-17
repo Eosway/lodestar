@@ -437,7 +437,8 @@ describe('vocabularies', () => {
     expect(spec.APPROVAL_STATUSES).toEqual(['pending', 'approved', 'rejected', 'expired'])
   })
 
-  it('run statuses drop queued and incomplete', () => {
-    expect(spec.RUN_STATUSES).toEqual(['in_progress', 'completed', 'failed', 'cancelled'])
+  it('run statuses are the six runtime-redesign states, the old four-value vocabulary is gone', () => {
+    expect(spec.RUN_STATUSES).toEqual(['queued', 'running', 'waiting', 'completed', 'failed', 'cancelled'])
+    expect(spec.RUN_STATUSES).not.toContain('in_progress')
   })
 })

@@ -130,7 +130,10 @@ describe('schema enums match the TS constants', () => {
     // `CONFIRMATION_SUPERSEDED` 同理：条目层结局码（待批调用被新的表单提交取代、永远不会执行），
     // 重试没有意义；它进 ERROR_CODES 但**不进**资产可声明的 `retryableCodes`（手写枚举保持不动）。
     expect(declared).not.toContain('CONFIRMATION_SUPERSEDED')
-    expect(declared).toHaveLength(spec.ERROR_CODES.length - 3)
+    // `OPERATION_OUTCOME_UNKNOWN` 同理：结果不明写操作只能核验或人工处置，永不允许自动重发；
+    // 它进 ERROR_CODES（28）但不进资产可声明的 retryableCodes 枚举，也不进 RETRYABLE_ERROR_CODES。
+    expect(declared).not.toContain('OPERATION_OUTCOME_UNKNOWN')
+    expect(declared).toHaveLength(spec.ERROR_CODES.length - 4)
   })
 
   it('capset.sources.method', () => {
@@ -316,6 +319,15 @@ describe('tool schema conditional rules', () => {
 
 describe('binding schema', () => {
   const validate = ajv.compile(bindingSchema)
+  const withBusinessFailure = (businessFailure?: unknown): Record<string, unknown> => ({
+    tool: 'alarm.query',
+    request: {
+      type: 'http',
+      method: 'POST',
+      path: '/api/alert/data/close',
+      ...(businessFailure === undefined ? {} : { businessFailure }),
+    },
+  })
 
   it('a minimal binding passes', () => {
     expect(validate({ tool: 'alarm.query', request: { type: 'http', method: 'GET', path: '/api/alert/data/list' } })).toBe(true)
@@ -327,6 +339,59 @@ describe('binding schema', () => {
 
   it('a relative path is rejected', () => {
     expect(validate({ tool: 'alarm.query', request: { type: 'http', method: 'GET', path: 'api/list' } })).toBe(false)
+  })
+
+  it('businessFailure is optional and does not change the successWhen assertion reference', () => {
+    const request = (bindingSchema as { properties: { request: { properties: Record<string, unknown> } } }).properties.request
+    expect(request.properties.businessFailure).toBeDefined()
+    expect(request.properties.successWhen).toEqual({ $ref: '#/$defs/assertion' })
+    expect(validate(withBusinessFailure())).toBe(true)
+  })
+
+  it('businessFailure accepts declared business-rejection statuses in 400–499 and/or a 2xx when assertion', () => {
+    expect(validate(withBusinessFailure({ httpStatuses: [409, 422] }))).toBe(true)
+    expect(validate(withBusinessFailure({ httpStatuses: [400, 499] }))).toBe(true)
+    expect(validate(withBusinessFailure({ when: { path: '$.code', equals: 5001 } }))).toBe(true)
+    expect(validate(withBusinessFailure({ when: { path: '$.items[*].status', allEquals: 'rejected' } }))).toBe(true)
+    expect(validate(withBusinessFailure({ httpStatuses: [409], when: { path: '$.error', equals: 'closed' } }))).toBe(true)
+  })
+
+  it('businessFailure rejects empty arrays, empty objects and unknown keys', () => {
+    expect(validate(withBusinessFailure({}))).toBe(false)
+    expect(validate(withBusinessFailure({ httpStatuses: [] }))).toBe(false)
+    expect(validate(withBusinessFailure({ httpStatuses: [409], extra: true }))).toBe(false)
+    expect(validate(withBusinessFailure({ when: { path: '$.code', equals: 1 }, extra: true }))).toBe(false)
+    expect(validate(withBusinessFailure(null))).toBe(false)
+    expect(validate(withBusinessFailure([]))).toBe(false)
+  })
+
+  it('businessFailure.httpStatuses rejects 401/403/408/429 and statuses outside 400–499', () => {
+    for (const status of [401, 403, 408, 429, 500, 502, 399, 200, 0]) {
+      expect(validate(withBusinessFailure({ httpStatuses: [status] }))).toBe(false)
+    }
+  })
+
+  it('businessFailure.httpStatuses rejects non-integers and duplicates', () => {
+    expect(validate(withBusinessFailure({ httpStatuses: [409, 409] }))).toBe(false)
+    expect(validate(withBusinessFailure({ httpStatuses: [409.5] }))).toBe(false)
+    expect(validate(withBusinessFailure({ httpStatuses: ['409'] }))).toBe(false)
+    expect(validate(withBusinessFailure({ httpStatuses: ['409,422'] }))).toBe(false)
+  })
+
+  it('businessFailure.when uses the shared assertion definition and rejects malformed assertions', () => {
+    expect(validate(withBusinessFailure({ when: { equals: 1 } }))).toBe(false)
+    expect(validate(withBusinessFailure({ when: { path: '$.code', unknownOp: true } }))).toBe(false)
+    expect(validate(withBusinessFailure({ when: { path: '$.code', equals: 1 } }))).toBe(true)
+  })
+
+  it('successWhen keeps its original pass/fail semantics alongside businessFailure', () => {
+    const withSuccessWhen = (successWhen: unknown) => ({
+      tool: 'alarm.query',
+      request: { type: 'http', method: 'POST', path: '/api/alert/data/close', successWhen },
+    })
+    expect(validate(withSuccessWhen({ path: '$.code', equals: 0 }))).toBe(true)
+    expect(validate(withSuccessWhen({ path: '$.code', equals: 0, businessFailure: { httpStatuses: [409] } }))).toBe(false)
+    expect(validate(withSuccessWhen({ equals: 0 }))).toBe(false)
   })
 })
 

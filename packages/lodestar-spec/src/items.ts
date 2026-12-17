@@ -71,14 +71,6 @@ export const APPROVAL_STATUSES = ['pending', 'approved', 'rejected', 'expired'] 
 export type ApprovalStatus = (typeof APPROVAL_STATUSES)[number]
 
 /**
- * run 状态。四值而非 OpenAI 的六值：`queued` 我们没有队列，`incomplete` 我们没有这个语义
- * （`07` §1）。
- */
-export const RUN_STATUSES = ['in_progress', 'completed', 'failed', 'cancelled'] as const
-
-export type RunStatus = (typeof RUN_STATUSES)[number]
-
-/**
  * 按 `type` 定形的载荷。
  *
  * 这张联合**不是**用 `type` 判别的那种判别联合——`payload` 单独一个字段时无法靠它收窄，

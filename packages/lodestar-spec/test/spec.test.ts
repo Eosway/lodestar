@@ -19,7 +19,8 @@ describe('enum contract', () => {
     // 这个数故意写成字面量：它逼人每次加码抬头看一眼这份清单，而不是拿导出常量自己跟自己比。
     // 26 = 上一条清单（24）+ TOOL_NOT_FOUND 与 INVALID_ARGUMENTS（表单提交端点的两个 wire 码，S6）。
     // 27 = 26 + CONFIRMATION_SUPERSEDED（条目层结局码：待批调用被新的表单提交取代，s9a）。
-    expect(spec.ERROR_CODES).toHaveLength(27)
+    // 28 = 27 + OPERATION_OUTCOME_UNKNOWN（0.4.0 W1a：结果不明写操作的任务级结局码，非 wire 码，不可自动重试）。
+    expect(spec.ERROR_CODES).toHaveLength(28)
     // 13 = 12 + `item.appended`（同上，字面量）。
     expect(spec.SSE_EVENT_TYPES).toHaveLength(13)
   })
@@ -247,6 +248,14 @@ describe('error codes', () => {
     expect(spec.ERROR_HTTP_STATUS.CONFIRMATION_SUPERSEDED).toBe(409)
     expect(spec.isRetryable('CONFIRMATION_SUPERSEDED')).toBe(false)
     expect(spec.RETRYABLE_ERROR_CODES).not.toContain('CONFIRMATION_SUPERSEDED')
+  })
+
+  it('OPERATION_OUTCOME_UNKNOWN is a task-level verdict: 500, never retryable', () => {
+    // 任务级结局码（RunFailure/OperationOutcome/审计），不是 wire 码：只落 500 档，不进默认重试集。
+    expect(spec.ERROR_CODES).toContain('OPERATION_OUTCOME_UNKNOWN')
+    expect(spec.ERROR_HTTP_STATUS.OPERATION_OUTCOME_UNKNOWN).toBe(500)
+    expect(spec.isRetryable('OPERATION_OUTCOME_UNKNOWN')).toBe(false)
+    expect(spec.RETRYABLE_ERROR_CODES).not.toContain('OPERATION_OUTCOME_UNKNOWN')
   })
 
   it('the error body derives retryable from the code table', () => {

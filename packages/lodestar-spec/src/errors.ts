@@ -78,6 +78,14 @@ export const ERROR_CODES = [
    * 零发射点，留着只会让下一个读者以为还有第二条驳回语义。
    */
   'USER_REJECTED',
+  /**
+   * 结果不明的写操作：调用可能已出站，但没有可证明的明确业务结果。
+   *
+   * 任务级结局码（RunFailure / OperationOutcome / 审计），不是 wire 码：落 500 档，
+   * 不加入 RETRYABLE_ERROR_CODES、不进资产可声明的 retryableCodes；只能核验或人工处置，
+   * 永不允许自动重发。run 因未解决 unknown 写操作被阻断时，RunFailure.code 取此值。
+   */
+  'OPERATION_OUTCOME_UNKNOWN',
 ] as const
 
 export type ErrorCode = (typeof ERROR_CODES)[number]
@@ -124,6 +132,8 @@ export const ERROR_HTTP_STATUS: Record<ErrorCode, number> = {
   RUN_CANCELLED: 500,
   /** 条目层结局码（见 `ERROR_CODES` 里的同名注释）：与 `RUN_CANCELLED` 同理，落默认 500。 */
   USER_REJECTED: 500,
+  /** 任务级结局码（见 `ERROR_CODES` 里的同名注释）：无专用 wire 响应，落 500；不可自动重试。 */
+  OPERATION_OUTCOME_UNKNOWN: 500,
 }
 
 /**
