@@ -15,7 +15,7 @@ import {
   type SessionEntry,
   type Transport,
 } from '@eosway/lodestar-runtime'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { compose, readSettings, type LoadedCapset, type ServerLogger } from '../src/assembly/index.js'
 import type { EnvSource } from '../src/env/index.js'
@@ -39,6 +39,11 @@ const CONVERSATION = 'conv_w2b'
 const IDENTITY: RequestIdentity = {
   actor: { id: ACTOR, name: 'W2B Actor', permissions: ['alarm:read'], allowR4: false },
   authorization: 'Bearer w2b-test',
+}
+
+const WRITE_IDENTITY: RequestIdentity = {
+  actor: { ...IDENTITY.actor, permissions: ['alarm:read', 'alarm:write'] },
+  authorization: IDENTITY.authorization,
 }
 
 const ZERO_USAGE = {
@@ -356,6 +361,7 @@ function traceOf(coordinator: RunCoordinator, runId: string): CoordinatorRunTrac
 interface CoordinatorHarnessOptions {
   readonly registry?: ToolRegistry
   readonly transportData?: unknown
+  readonly transport?: TransportHarness
   readonly budgets?: CoordinatorBudgets
   readonly path?: string
   readonly maxContextBytes?: number
@@ -375,7 +381,7 @@ function createHarness(prefix: string, script: StreamHarness, options: Coordinat
   const written: SessionEntry[] = []
   const store = recordingStore(raw, written)
   const registry = options.registry ?? registryWithRead()
-  const transport = fakeTransport(options.transportData ?? { code: 0, data: { items: [{ id: 'a1' }] } })
+  const transport = options.transport ?? fakeTransport(options.transportData ?? { code: 0, data: { items: [{ id: 'a1' }] } })
   const coordinator = createRunCoordinator({
     store,
     registry,
@@ -560,11 +566,11 @@ describe('W2b coordinator: ordinary execution paths', () => {
         expect(assistantCallEntry.toolCalls).toHaveLength(1)
         expect(assistantCallEntry.toolCalls[0]).toMatchObject({
           operationId: operation.id,
-          toolCallId: 'call_1',
           toolName: 'alarm.query',
           toolKind: 'business.query',
           arguments: { q: 'smoke' },
         })
+        expect(assistantCallEntry.toolCalls[0]).not.toHaveProperty('toolCallId')
       }
       const toolResultEntry = internal[2]!
       expect(toolResultEntry.kind).toBe('tool_result')
@@ -809,7 +815,7 @@ describe('W2b coordinator: ordinary execution paths', () => {
     }
   })
 
-  it('routes confirmation-required tools to the host, never calls runTool, and fails without creating an operation', async () => {
+  it('routes confirmation-required tools to the host, discards the assistant fact, and lets a later input complete', async () => {
     const confirmTool: RegisteredTool = {
       manifest: {
         ...(READ_TOOL.manifest as unknown as Record<string, unknown>),
@@ -835,6 +841,7 @@ describe('W2b coordinator: ordinary execution paths', () => {
         content: [{ type: 'toolCall', id: 'call_confirm', name: 'device.add', arguments: { sn: 'SN-1' } }],
         stopReason: 'toolUse',
       },
+      { kind: 'message', content: [{ type: 'text', text: 'Recovered after host-required batch.' }], stopReason: 'stop' },
     ])
     const harness = createHarness('w2b-host', script, { registry })
     try {
@@ -854,10 +861,401 @@ describe('W2b coordinator: ordinary execution paths', () => {
       expect(trace.modelRequests).toHaveLength(1)
       expect(harness.raw.listOperations(ACTOR, 'run_host_required')).toHaveLength(0)
       const entries = harness.raw.listConversationEntriesInternalForActor(ACTOR, CONVERSATION).entries
-      expect(entries.map((entry) => entry.kind)).toEqual(['user_input', 'assistant_message'])
+      // B-02：host_required 批次不写不完整 assistant.toolCalls，也不伪造 tool_result。
+      expect(entries.map((entry) => entry.kind)).toEqual(['user_input'])
+      expect(entries).toEqual(harness.written)
       const events = harness.raw.readRunEvents(ACTOR, 'run_host_required').events
       expect(events.at(-1)?.type).toBe('run.finished')
       expect(events.at(-1)?.payload).toMatchObject({ status: 'failed' })
+
+      // 同会话下一次输入从无悬挂调用的历史正常投影并完成。
+      const next = harness.coordinator.submit({
+        identity: { ...IDENTITY, actor: { ...IDENTITY.actor, permissions: ['alarm:read', 'alarm:write'] } },
+        conversationId: CONVERSATION,
+        text: 'Continue after the host-required batch.',
+        runId: 'run_host_after',
+      })
+      const nextTerminal = await next.completed
+      await harness.coordinator.drain()
+      expect(nextTerminal.status).toBe('completed')
+      expect(nextTerminal.answer).toBe('Recovered after host-required batch.')
+      const after = harness.raw.listConversationEntriesInternalForActor(ACTOR, CONVERSATION).entries
+      expect(after.map((entry) => entry.kind)).toEqual(['user_input', 'user_input', 'assistant_message'])
+      expect(after).toEqual(harness.written)
+      expect(harness.transportCalls).toHaveLength(0)
+    } finally {
+      harness.raw.close()
+    }
+  })
+
+  it('creates no operation for a mixed read+confirm batch and writes no partial tool pair before a later input', async () => {
+    const confirmTool: RegisteredTool = {
+      manifest: {
+        ...(READ_TOOL.manifest as unknown as Record<string, unknown>),
+        name: 'device.confirm',
+        kind: 'device.command',
+        title: '确认设备',
+        description: '需要人工确认的写工具。',
+        permissions: ['alarm:write'],
+        riskLevel: 'R2',
+        confirmation: { required: true, ttlSeconds: 60 },
+        idempotency: { required: true },
+        audit: { logInput: true, logOutput: true },
+      } as unknown as ToolManifest,
+      binding: {
+        tool: 'device.confirm',
+        request: { type: 'http', method: 'POST', path: '/api/device/confirm' },
+      } as unknown as Binding,
+    }
+    const registry = new ToolRegistry().register(READ_TOOL).register(confirmTool)
+    const script = scriptedStream([
+      {
+        kind: 'message',
+        content: [
+          { type: 'toolCall', id: 'call_mix_read', name: 'alarm.query', arguments: { q: 'mixed' } },
+          { type: 'toolCall', id: 'call_mix_confirm', name: 'device.confirm', arguments: { sn: 'SN-MIX' } },
+        ],
+        stopReason: 'toolUse',
+      },
+      { kind: 'message', content: [{ type: 'text', text: 'Recovered after mixed batch.' }], stopReason: 'stop' },
+    ])
+    const harness = createHarness('w2b-mixed', script, { registry })
+    try {
+      const submitted = harness.coordinator.submit({
+        identity: WRITE_IDENTITY,
+        conversationId: CONVERSATION,
+        text: 'Read and confirm together.',
+        runId: 'run_mixed',
+      })
+      const terminal = await submitted.completed
+      await harness.coordinator.drain()
+      expect(terminal.status).toBe('failed')
+      expect(terminal.failure).toMatchObject({ code: 'CONFIRMATION_REQUIRED', retryable: false })
+      expect(harness.transportCalls).toHaveLength(0)
+      expect(harness.raw.listOperations(ACTOR, 'run_mixed')).toHaveLength(0)
+      const entries = harness.raw.listConversationEntriesInternalForActor(ACTOR, CONVERSATION).entries
+      expect(entries.map((entry) => entry.kind)).toEqual(['user_input'])
+      expect(entries).toEqual(harness.written)
+
+      const next = harness.coordinator.submit({
+        identity: WRITE_IDENTITY,
+        conversationId: CONVERSATION,
+        text: 'Continue after mixed batch.',
+        runId: 'run_mixed_after',
+      })
+      const nextTerminal = await next.completed
+      await harness.coordinator.drain()
+      expect(nextTerminal.status).toBe('completed')
+      expect(nextTerminal.answer).toBe('Recovered after mixed batch.')
+      const after = harness.raw.listConversationEntriesInternalForActor(ACTOR, CONVERSATION).entries
+      expect(after.map((entry) => entry.kind)).toEqual(['user_input', 'user_input', 'assistant_message'])
+      expect(after).toEqual(harness.written)
+      expect(harness.raw.listOperations(ACTOR, 'run_mixed_after')).toHaveLength(0)
+      expect(harness.transportCalls).toHaveLength(0)
+    } finally {
+      harness.raw.close()
+    }
+  })
+
+  it('discards the assistant fact for an unregistered tool call and lets the next input project normally', async () => {
+    const script = scriptedStream([
+      {
+        kind: 'message',
+        content: [{ type: 'toolCall', id: 'call_missing', name: 'missing.tool', arguments: { q: 'x' } }],
+        stopReason: 'toolUse',
+      },
+      { kind: 'message', content: [{ type: 'text', text: 'Recovered after unknown tool.' }], stopReason: 'stop' },
+    ])
+    const harness = createHarness('w2b-unknown-tool', script)
+    try {
+      const submitted = harness.coordinator.submit({
+        identity: IDENTITY,
+        conversationId: CONVERSATION,
+        text: 'Call an unregistered tool.',
+        runId: 'run_unknown_tool',
+      })
+      const terminal = await submitted.completed
+      await harness.coordinator.drain()
+      expect(terminal.status).toBe('failed')
+      expect(terminal.failure).toMatchObject({ retryable: false })
+      expect(harness.transportCalls).toHaveLength(0)
+      expect(harness.raw.listOperations(ACTOR, 'run_unknown_tool')).toHaveLength(0)
+      const entries = harness.raw.listConversationEntriesInternalForActor(ACTOR, CONVERSATION).entries
+      expect(entries.map((entry) => entry.kind)).toEqual(['user_input'])
+      expect(entries).toEqual(harness.written)
+
+      const next = harness.coordinator.submit({
+        identity: IDENTITY,
+        conversationId: CONVERSATION,
+        text: 'Continue after unknown tool.',
+        runId: 'run_unknown_tool_after',
+      })
+      const nextTerminal = await next.completed
+      await harness.coordinator.drain()
+      expect(nextTerminal.status).toBe('completed')
+      expect(nextTerminal.answer).toBe('Recovered after unknown tool.')
+      const after = harness.raw.listConversationEntriesInternalForActor(ACTOR, CONVERSATION).entries
+      expect(after.map((entry) => entry.kind)).toEqual(['user_input', 'user_input', 'assistant_message'])
+      expect(after).toEqual(harness.written)
+    } finally {
+      harness.raw.close()
+    }
+  })
+
+  it('fails with OPERATION_OUTCOME_UNKNOWN without partial entries after an auto write settles unknown and keeps the conversation usable', async () => {
+    const calls: unknown[] = []
+    const failingTransport: TransportHarness = {
+      calls,
+      transport: {
+        async request(request) {
+          calls.push(request)
+          throw new Error('socket hang up')
+        },
+      },
+    }
+    const registry = new ToolRegistry().register(writeTool)
+    const script = scriptedStream([], undefined, (index) => {
+      if (index === 0) {
+        return {
+          kind: 'message',
+          content: [{ type: 'toolCall', id: 'call_unknown_write', name: 'device.add', arguments: { sn: 'SN-UNKNOWN' } }],
+          stopReason: 'toolUse',
+        }
+      }
+      return { kind: 'message', content: [{ type: 'text', text: 'Second run after unknown outcome.' }], stopReason: 'stop' }
+    })
+    const harness = createHarness('w2b-auto-unknown', script, { registry, transport: failingTransport })
+    try {
+      const submitted = harness.coordinator.submit({
+        identity: WRITE_IDENTITY,
+        conversationId: CONVERSATION,
+        text: 'Write once with a broken connection.',
+        runId: 'run_unknown',
+      })
+      const terminal = await submitted.completed
+      await harness.coordinator.drain()
+      expect(terminal.status).toBe('failed')
+      expect(terminal.failure).toEqual({
+        code: 'OPERATION_OUTCOME_UNKNOWN',
+        message: 'unresolved unknown operation outcome blocks completion',
+        retryable: false,
+      })
+      expect(calls).toHaveLength(1)
+      const operations = harness.raw.listOperations(ACTOR, 'run_unknown')
+      expect(operations).toHaveLength(1)
+      expect(operations[0]).toMatchObject({ status: 'unknown', outcome: { kind: 'unknown', outbound: true, reason: 'transport_lost' } })
+      expect(harness.raw.listAudits(ACTOR, 'run_unknown')[0]).toMatchObject({ outbound: true, ok: false })
+      const entries = harness.raw.listConversationEntriesInternalForActor(ACTOR, CONVERSATION).entries
+      expect(entries.map((entry) => entry.kind)).toEqual(['user_input'])
+      expect(entries).toEqual(harness.written)
+
+      const next = harness.coordinator.submit({
+        identity: WRITE_IDENTITY,
+        conversationId: CONVERSATION,
+        text: 'Continue after unknown outcome.',
+        runId: 'run_after_unknown',
+      })
+      const nextTerminal = await next.completed
+      await harness.coordinator.drain()
+      expect(nextTerminal.status).toBe('completed')
+      expect(nextTerminal.answer).toBe('Second run after unknown outcome.')
+      const after = harness.raw.listConversationEntriesInternalForActor(ACTOR, CONVERSATION).entries
+      expect(after.map((entry) => entry.kind)).toEqual(['user_input', 'user_input', 'assistant_message'])
+      expect(after).toEqual(harness.written)
+      expect(calls).toHaveLength(1)
+      const trace2 = traceOf(harness.coordinator, 'run_after_unknown')
+      expectCaptureMatches(trace2.modelRequests[0]!, snapshotFor(after.slice(0, 2), registry))
+    } finally {
+      harness.raw.close()
+    }
+  })
+
+  it('keeps the whole conversation usable when the model reuses the same provider toolCallId across rounds', async () => {
+    const script = scriptedStream([
+      {
+        kind: 'message',
+        content: [{ type: 'toolCall', id: 'call_1', name: 'alarm.query', arguments: { q: 'first' } }],
+        stopReason: 'toolUse',
+      },
+      {
+        kind: 'message',
+        content: [{ type: 'toolCall', id: 'call_1', name: 'alarm.query', arguments: { q: 'second' } }],
+        stopReason: 'toolUse',
+      },
+      { kind: 'message', content: [{ type: 'text', text: 'Both rounds succeeded.' }], stopReason: 'stop' },
+    ])
+    const harness = createHarness('w2b-toolcall-reuse', script)
+    const registry = registryWithRead()
+    try {
+      const submitted = harness.coordinator.submit({
+        identity: IDENTITY,
+        conversationId: CONVERSATION,
+        text: 'Query twice with a reused provider call id.',
+        runId: 'run_call_reuse',
+      })
+      const terminal = await submitted.completed
+      await harness.coordinator.drain()
+      expect(terminal.status).toBe('completed')
+      expect(terminal.answer).toBe('Both rounds succeeded.')
+      expect(harness.transportCalls).toHaveLength(2)
+      const operations = harness.raw.listOperations(ACTOR, 'run_call_reuse')
+      expect(operations.map((operation) => operation.status)).toEqual(['succeeded', 'succeeded'])
+      expect(new Set(operations.map((operation) => operation.id)).size).toBe(2)
+      const internal = harness.raw.listConversationEntriesInternalForActor(ACTOR, CONVERSATION).entries
+      expect(internal.map((entry) => entry.kind)).toEqual([
+        'user_input',
+        'assistant_message',
+        'tool_result',
+        'assistant_message',
+        'tool_result',
+        'assistant_message',
+      ])
+      expect(internal).toEqual(harness.written)
+      for (const index of [1, 3]) {
+        const assistantEntry = internal[index]!
+        expect(assistantEntry.kind).toBe('assistant_message')
+        if (assistantEntry.kind === 'assistant_message') {
+          expect(assistantEntry.toolCalls[0]).not.toHaveProperty('toolCallId')
+        }
+      }
+      const firstAssistant = internal[1]!
+      const secondAssistant = internal[3]!
+      if (firstAssistant.kind === 'assistant_message' && secondAssistant.kind === 'assistant_message') {
+        expect(firstAssistant.toolCalls[0]?.operationId).toBe(operations[0]?.id)
+        expect(secondAssistant.toolCalls[0]?.operationId).toBe(operations[1]?.id)
+      }
+      const trace = traceOf(harness.coordinator, 'run_call_reuse')
+      expect(trace.driverRuns).toBe(3)
+      expect(trace.modelRequests).toHaveLength(3)
+      expect(JSON.stringify(trace.modelRequests[1])).not.toContain('call_1')
+      expectCaptureMatches(trace.modelRequests[2]!, snapshotFor(internal.slice(0, 5), registry))
+    } finally {
+      harness.raw.close()
+    }
+  })
+
+  it('classifies an R4 local authorization rejection as not dispatched without blocking the run as unknown', async () => {
+    const r4Tool: RegisteredTool = {
+      manifest: {
+        ...(writeTool.manifest as unknown as Record<string, unknown>),
+        name: 'device.r4',
+        title: '高危设备操作',
+        riskLevel: 'R4',
+        permissions: ['alarm:write'],
+      } as unknown as ToolManifest,
+      binding: {
+        tool: 'device.r4',
+        request: { type: 'http', method: 'POST', path: '/api/device/r4' },
+      } as unknown as Binding,
+    }
+    const registry = new ToolRegistry().register(r4Tool)
+    const script = scriptedStream([
+      {
+        kind: 'message',
+        content: [{ type: 'toolCall', id: 'call_r4', name: 'device.r4', arguments: { sn: 'SN-R4' } }],
+        stopReason: 'toolUse',
+      },
+      { kind: 'error', errorMessage: '401 unauthorized: invalid api key' },
+    ])
+    const harness = createHarness('w2b-r4', script, { registry })
+    try {
+      const submitted = harness.coordinator.submit({
+        identity: WRITE_IDENTITY,
+        conversationId: CONVERSATION,
+        text: 'Attempt an R4 write without strong auth.',
+        runId: 'run_r4',
+      })
+      const terminal = await submitted.completed
+      await harness.coordinator.drain()
+      expect(terminal.status).toBe('failed')
+      expect(terminal.failure).toMatchObject({ code: 'UPSTREAM_UNAUTHORIZED', retryable: false })
+      expect(terminal.failure?.code).not.toBe('OPERATION_OUTCOME_UNKNOWN')
+      expect(harness.transportCalls).toHaveLength(0)
+      const operations = harness.raw.listOperations(ACTOR, 'run_r4')
+      expect(operations).toHaveLength(1)
+      expect(operations[0]).toMatchObject({
+        status: 'failed',
+        outcome: {
+          kind: 'failed',
+          outbound: false,
+          code: 'PRECONDITION_FAILED',
+          reason: 'R4_REQUIRES_STRONG_AUTH',
+          retryable: false,
+        },
+      })
+      expect(harness.raw.listAudits(ACTOR, 'run_r4')[0]).toMatchObject({
+        outbound: false,
+        ok: false,
+        code: 'PRECONDITION_FAILED',
+        reason: 'R4_REQUIRES_STRONG_AUTH',
+      })
+      const entries = harness.raw.listConversationEntriesInternalForActor(ACTOR, CONVERSATION).entries
+      expect(entries.map((entry) => entry.kind)).toEqual(['user_input', 'assistant_message', 'tool_result'])
+      const toolResult = entries[2]!
+      expect(toolResult.kind).toBe('tool_result')
+      if (toolResult.kind === 'tool_result') {
+        expect(toolResult).toMatchObject({ status: 'failed', isError: true, code: 'PRECONDITION_FAILED' })
+      }
+    } finally {
+      harness.raw.close()
+    }
+  })
+
+  it('classifies a compose C1_WRITE_FORBIDDEN rejection as not dispatched with retryable false', async () => {
+    const c1Tool: RegisteredTool = {
+      manifest: {
+        ...(writeTool.manifest as unknown as Record<string, unknown>),
+        name: 'device.c1',
+        title: 'C1 写工具',
+        granularity: 'C1',
+        permissions: ['alarm:write'],
+      } as unknown as ToolManifest,
+      binding: {
+        tool: 'device.c1',
+        request: { type: 'http', method: 'POST', path: '/api/device/c1' },
+      } as unknown as Binding,
+    }
+    const registry = new ToolRegistry().register(c1Tool)
+    const script = scriptedStream([
+      {
+        kind: 'message',
+        content: [{ type: 'toolCall', id: 'call_c1', name: 'device.c1', arguments: { sn: 'SN-C1' } }],
+        stopReason: 'toolUse',
+      },
+      { kind: 'message', content: [{ type: 'text', text: 'C1 write was rejected locally.' }], stopReason: 'stop' },
+    ])
+    const harness = createHarness('w2b-c1', script, { registry })
+    try {
+      const submitted = harness.coordinator.submit({
+        identity: WRITE_IDENTITY,
+        conversationId: CONVERSATION,
+        text: 'Attempt a C1 write.',
+        runId: 'run_c1',
+      })
+      const terminal = await submitted.completed
+      await harness.coordinator.drain()
+      expect(terminal.status).toBe('completed')
+      expect(terminal.answer).toBe('C1 write was rejected locally.')
+      expect(terminal.failure?.code).not.toBe('OPERATION_OUTCOME_UNKNOWN')
+      expect(harness.transportCalls).toHaveLength(0)
+      const operations = harness.raw.listOperations(ACTOR, 'run_c1')
+      expect(operations).toHaveLength(1)
+      expect(operations[0]).toMatchObject({
+        status: 'failed',
+        outcome: {
+          kind: 'failed',
+          outbound: false,
+          code: 'PRECONDITION_FAILED',
+          reason: 'C1_WRITE_FORBIDDEN',
+          retryable: false,
+        },
+      })
+      expect(harness.raw.listAudits(ACTOR, 'run_c1')[0]).toMatchObject({
+        outbound: false,
+        ok: false,
+        code: 'PRECONDITION_FAILED',
+        reason: 'C1_WRITE_FORBIDDEN',
+      })
     } finally {
       harness.raw.close()
     }
@@ -976,6 +1374,89 @@ describe('W2b coordinator: per-conversation execution slot', () => {
     } finally {
       releaseFirst?.()
       await first.completed.catch(() => undefined)
+      await coordinator.drain().catch(() => undefined)
+      raw.close()
+    }
+  })
+
+  it('drain waits for both the active run and every input queued behind it', async () => {
+    let releaseFirst: (() => void) | undefined
+    const gate = new Promise<void>((resolve) => {
+      releaseFirst = resolve
+    })
+    let releaseSecond: (() => void) | undefined
+    const secondGate = new Promise<void>((resolve) => {
+      releaseSecond = resolve
+    })
+    let firstCallStartedResolve: (() => void) | undefined
+    const firstCallStarted = new Promise<void>((resolve) => {
+      firstCallStartedResolve = resolve
+    })
+    const script = scriptedStream(
+      [
+        { kind: 'message', content: [{ type: 'text', text: 'Drained first.' }], stopReason: 'stop', gate },
+        { kind: 'message', content: [{ type: 'text', text: 'Drained second.' }], stopReason: 'stop', gate: secondGate },
+      ],
+      (index) => {
+        if (index === 0) firstCallStartedResolve?.()
+      }
+    )
+    const path = tempDbPath('w2b-drain')
+    const raw = openRuntimeStore(path)
+    const registry = registryWithRead()
+    const transport = fakeTransport({ code: 0, data: {} })
+    const coordinator = createRunCoordinator({
+      store: raw,
+      registry,
+      createTransport: () => transport.transport,
+      model: TEST_MODEL,
+      streamFn: script.streamFn,
+      systemPrompt: SYSTEM_PROMPT,
+      maxContextBytes: MAX_CONTEXT_BYTES,
+      now: tickingClock(),
+      generateId: sequentialIds(),
+    })
+    const first = coordinator.submit({
+      identity: IDENTITY,
+      conversationId: CONVERSATION,
+      text: 'drain input one',
+      runId: 'run_drain_1',
+    })
+    const second = coordinator.submit({
+      identity: IDENTITY,
+      conversationId: CONVERSATION,
+      text: 'drain input two',
+      runId: 'run_drain_2',
+    })
+    try {
+      await firstCallStarted
+      // 不逐个 await created/completed：drain 自己必须等到排队输入也完成。
+      void firstCallStarted.then(() => releaseFirst?.())
+      // 第二轮的模型请求在稍后才被放行：只等待首个 job 快照的 drain 会在它完成前提前返回。
+      setTimeout(() => releaseSecond?.(), 50)
+      await coordinator.drain()
+      const run1 = raw.getRun(ACTOR, 'run_drain_1')
+      const run2 = raw.getRun(ACTOR, 'run_drain_2')
+      expect(run1.status).toBe('completed')
+      expect(run1.answer).toBe('Drained first.')
+      expect(run2.status).toBe('completed')
+      expect(run2.answer).toBe('Drained second.')
+      expect(run1.endedAt).toBeDefined()
+      expect(run2.startedAt).toBeDefined()
+      expect(Date.parse(run2.startedAt!)).toBeGreaterThan(Date.parse(run1.endedAt!))
+      expect(nonTerminalCount(path, CONVERSATION)).toBe(0)
+      const entries = raw.listConversationEntriesInternalForActor(ACTOR, CONVERSATION).entries
+      expect(entries.map((entry) => [entry.kind, entry.runId])).toEqual([
+        ['user_input', 'run_drain_1'],
+        ['assistant_message', 'run_drain_1'],
+        ['user_input', 'run_drain_2'],
+        ['assistant_message', 'run_drain_2'],
+      ])
+    } finally {
+      releaseFirst?.()
+      releaseSecond?.()
+      await first.completed.catch(() => undefined)
+      await second.completed.catch(() => undefined)
       await coordinator.drain().catch(() => undefined)
       raw.close()
     }
@@ -1200,6 +1681,74 @@ describe('W2b assembly: one factory, one active path, legacy tables untouched', 
       } catch {
         // 已在上方关闭。
       }
+    }
+  })
+
+  it('keeps pre-existing legacy rows untouched when the coordinator path activates before legacy reconcile', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'lodestar-w2b-b01-'))
+    tempDirs.push(dir)
+    const legacyPath = join(dir, 'legacy.db')
+    const runtimePath = join(dir, 'runtime.db')
+    const legacyStore = new SqliteRunStore(legacyPath)
+    await legacyStore.create({
+      id: 'run_legacy_active',
+      actorId: 'u1',
+      status: 'Running',
+      createdAt: '2026-12-01T00:00:00.000Z',
+      conversationId: 'conv_legacy',
+    })
+    await legacyStore.appendEvent({
+      runId: 'run_legacy_active',
+      seq: 1,
+      type: 'run.start',
+      at: '2026-12-01T00:00:00.000Z',
+      payload: { keep: 'yes' },
+    })
+    const readLegacyRows = (): { runs: unknown[]; runEvents: unknown[]; toolInvocations: unknown[] } => {
+      const db = new DatabaseSync(legacyPath)
+      try {
+        return {
+          runs: db.prepare('SELECT * FROM runs ORDER BY id').all(),
+          runEvents: db.prepare('SELECT * FROM run_events ORDER BY run_id, seq').all(),
+          toolInvocations: db.prepare('SELECT * FROM tool_invocations ORDER BY rowid').all(),
+        }
+      } finally {
+        db.close()
+      }
+    }
+    const before = readLegacyRows()
+    expect(before.runs).toHaveLength(1)
+    expect(before.runs[0]).toMatchObject({ id: 'run_legacy_active', status: 'Running' })
+    expect(before.runEvents).toHaveLength(1)
+    const finalizeSpy = vi.spyOn(legacyStore, 'finalize')
+    const runtimeStore = openRuntimeStore(runtimePath)
+    const transport = fakeTransport({ code: 0, data: {} })
+    try {
+      const settings = readSettings(env({ LODESTAR_RECONCILE_INTERVAL_MS: '0' })).settings
+      const script = scriptedStream([])
+      const composed = await compose({
+        settings,
+        capset: fakeCapset(),
+        store: legacyStore,
+        runtimePath: 'coordinator',
+        runtimeStore,
+        runtime: {
+          streamFn: script.streamFn,
+          createTransport: () => transport.transport,
+          now: tickingClock(),
+          generateId: sequentialIds(),
+        },
+        logger: new TestLogger() as unknown as ServerLogger,
+      })
+      expect(composed.runtimePath).toBe('coordinator')
+      expect(composed.activePaths).toEqual(['coordinator'])
+      expect(composed.legacyPathActive).toBe(false)
+      expect(finalizeSpy).not.toHaveBeenCalled()
+      expect(readLegacyRows()).toEqual(before)
+    } finally {
+      finalizeSpy.mockRestore()
+      runtimeStore.close()
+      legacyStore.close()
     }
   })
 })

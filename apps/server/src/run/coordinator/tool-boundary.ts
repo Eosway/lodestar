@@ -1,4 +1,4 @@
-import type { AgentSliceModelToolCallFact, AgentSliceToolBoundary, AgentSliceToolResolution, ToolRegistry } from '@eosway/lodestar-runtime'
+import type { AgentSliceModelToolCallFact, AgentSliceToolBoundary, AgentSliceToolResolution, RegisteredTool, ToolRegistry } from '@eosway/lodestar-runtime'
 import type { ToolKind } from '@eosway/lodestar-spec'
 
 import type { RuntimeStore } from '../../store/runtime/index.js'
@@ -21,6 +21,14 @@ export interface CoordinatorToolBoundaryOptions {
   readonly clock: () => string
 }
 
+type PlannedToolCall =
+  | { readonly route: 'host'; readonly reason: string }
+  | {
+      readonly route: 'dispatch'
+      readonly call: AgentSliceModelToolCallFact
+      readonly manifest: RegisteredTool['manifest']
+    }
+
 /**
  * W2b 的普通工具边界：只有注册表内、且不需要人工确认的工具才整批路由到 dispatch。
  * 需要确认的工具与未知工具路由 host（人工等待属 W3b，本阶段不执行）。
@@ -37,40 +45,57 @@ export class CoordinatorToolBoundary implements AgentSliceToolBoundary {
   }
 
   resolveBatch(calls: readonly AgentSliceModelToolCallFact[]): readonly AgentSliceToolResolution[] {
-    return calls.map((call) => this.#resolve(call))
-  }
-
-  #resolve(call: AgentSliceModelToolCallFact): AgentSliceToolResolution {
     const { store, actorId, runId, registry, newId, clock } = this.#options
-    const tool = registry.get(call.toolName)
-    if (tool === undefined) return { route: 'host', reason: 'tool_not_found' }
-    const manifest = tool.manifest
-    if (manifest.confirmation?.required === true) return { route: 'host', reason: 'approval_required' }
-
-    const operationId = newId('op')
-    const { operation } = store.createOperation(actorId, {
-      id: operationId,
-      runId,
-      toolName: manifest.name,
-      toolKind: manifest.kind,
-      riskLevel: manifest.riskLevel,
-      status: 'ready',
-      argsRaw: { ...call.arguments },
-      createdAt: clock(),
+    // 第一阶段纯分类：任一调用需要宿主（未知/需确认）则整批交还宿主，不建立任何 Operation。
+    const planned: PlannedToolCall[] = calls.map((call) => {
+      const tool = registry.get(call.toolName)
+      if (tool === undefined) return { route: 'host', reason: 'tool_not_found' }
+      if (tool.manifest.confirmation?.required === true) return { route: 'host', reason: 'approval_required' }
+      return { route: 'dispatch', call, manifest: tool.manifest }
     })
-    this.records.set(call.toolCallId, {
-      operationId: operation.id,
-      inputVersion: operation.inputVersion,
-      toolName: manifest.name,
-      toolKind: manifest.kind,
-      arguments: { ...call.arguments },
-    })
-    const request = {
-      operationId: operation.id,
-      inputVersion: operation.inputVersion,
-      caller: 'agent_slice' as const,
-      toolCallId: call.toolCallId,
+    if (planned.some((entry) => entry.route === 'host')) {
+      return planned.map((entry) => ({
+        route: 'host' as const,
+        reason: entry.route === 'host' ? entry.reason : 'batch_host_required',
+      }))
     }
-    return { route: 'dispatch', request }
+    // 第二阶段：全部调用都可自动路由，才按顺序建立 Operation。
+    // 存储没有批量事务 API，创建中途失败时已建立的行仍留在库中（不返回部分批、不填充 records）。
+    const pending: Array<{ readonly call: AgentSliceModelToolCallFact; readonly record: CreatedOperationRecord }> = []
+    for (const entry of planned) {
+      if (entry.route !== 'dispatch') continue
+      const { call, manifest } = entry
+      const operationId = newId('op')
+      const { operation } = store.createOperation(actorId, {
+        id: operationId,
+        runId,
+        toolName: manifest.name,
+        toolKind: manifest.kind,
+        riskLevel: manifest.riskLevel,
+        status: 'ready',
+        argsRaw: { ...call.arguments },
+        createdAt: clock(),
+      })
+      pending.push({
+        call,
+        record: {
+          operationId: operation.id,
+          inputVersion: operation.inputVersion,
+          toolName: manifest.name,
+          toolKind: manifest.kind,
+          arguments: { ...call.arguments },
+        },
+      })
+    }
+    for (const item of pending) this.records.set(item.call.toolCallId, item.record)
+    return pending.map((item) => ({
+      route: 'dispatch' as const,
+      request: {
+        operationId: item.record.operationId,
+        inputVersion: item.record.inputVersion,
+        caller: 'agent_slice' as const,
+        toolCallId: item.call.toolCallId,
+      },
+    }))
   }
 }

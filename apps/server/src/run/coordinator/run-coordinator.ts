@@ -5,11 +5,13 @@ import type { Api, Model } from '@earendil-works/pi-ai'
 import {
   createAgentSliceDriver,
   projectSessionEntries,
+  type AgentSliceAssistantFact,
   type AgentSliceCoordinatorPort,
   type AgentSliceDriver,
   type AgentSliceFact,
   type AgentSliceRequestCapture,
   type AgentSliceResult,
+  type AgentSliceToolResultFact,
   type ProjectionConfig,
   type ProjectionFailureSignal,
   type ProjectionSnapshot,
@@ -23,7 +25,7 @@ import { isRunTerminal, type ErrorCode, type RunFailure, type RunView } from '@e
 import type { RequestIdentity } from '../../identity.js'
 import type { RuntimeStore, SessionEntryDraft } from '../../store/runtime/index.js'
 import { createStepBudget, RuntimeOperationDispatcher, type RuntimeOperationDispatcherOptions } from './operation-dispatcher.js'
-import { CoordinatorToolBoundary } from './tool-boundary.js'
+import { CoordinatorToolBoundary, type CreatedOperationRecord } from './tool-boundary.js'
 
 export interface CoordinatorBudgets {
   /** 传给 pi-ai stream options 的传输层重试次数（仅约束支持该参数的 provider）。 */
@@ -266,7 +268,16 @@ class RuntimeRunCoordinator implements RunCoordinator {
   }
 
   async drain(): Promise<void> {
-    await Promise.allSettled([...this.#allJobs])
+    // #pump 在上一 job 的 finally 里同步启动下一条排队输入并加入 #allJobs；
+    // 因此必须反复清空执行中集合，直到没有执行中 job 且没有待排队输入。
+    while (this.#allJobs.size > 0 || [...this.#queues.values()].some((queue) => queue.length > 0)) {
+      const pending = [...this.#allJobs]
+      if (pending.length === 0) {
+        await Promise.resolve()
+        continue
+      }
+      await Promise.allSettled(pending)
+    }
   }
 
   getTrace(runId: string): CoordinatorRunTrace | undefined {
@@ -503,6 +514,7 @@ class RuntimeRunCoordinator implements RunCoordinator {
     const actorId = job.identity.actor.id
     const queue: Promise<void>[] = []
     let chain: Promise<void> = Promise.resolve()
+    let pendingAssistant: AgentSliceAssistantFact | undefined
 
     const handle = async (fact: AgentSliceFact): Promise<void> => {
       switch (fact.type) {
@@ -520,34 +532,30 @@ class RuntimeRunCoordinator implements RunCoordinator {
         case 'assistant_message': {
           state.assistantSeen = true
           state.lastAssistantText = fact.assistant.text
-          const toolCalls = []
-          for (const call of fact.assistant.toolCalls) {
-            const record = boundary.records.get(call.toolCallId)
-            if (record === undefined) continue
-            toolCalls.push({
-              operationId: record.operationId,
-              toolCallId: call.toolCallId,
-              toolName: record.toolName,
-              toolKind: record.toolKind,
-              arguments: call.arguments,
+          if (fact.assistant.toolCalls.length === 0) {
+            // 无工具调用：不存在配对问题，直接提交最终答复文本。
+            store.appendSessionEntry(actorId, {
+              id: this.#newId('entry'),
+              conversationId,
+              createdAt: this.#now(),
+              runId: job.runId,
+              kind: 'assistant_message',
+              text: fact.assistant.text,
+              toolCalls: [],
+              ...(fact.assistant.privateState === undefined ? {} : { privateState: fact.assistant.privateState }),
             })
+            state.assistantEntryCommitted = true
+            return
           }
-          const draft: SessionEntryDraft = {
-            id: this.#newId('entry'),
-            conversationId,
-            createdAt: this.#now(),
-            runId: job.runId,
-            kind: 'assistant_message',
-            text: fact.assistant.text,
-            toolCalls,
-            ...(fact.assistant.privateState === undefined ? {} : { privateState: fact.assistant.privateState }),
-          }
-          store.appendSessionEntry(actorId, draft)
-          state.assistantEntryCommitted = true
+          // 含工具调用的助手消息先缓冲到同批 tool_batch 事实再决定是否提交：
+          // 只有整批全部自动路由且有真实确定结果时才写 assistant + 紧随的 tool_result。
+          pendingAssistant = fact.assistant
           return
         }
         case 'tool_batch': {
           state.toolBatchSeen = true
+          const pending = pendingAssistant
+          pendingAssistant = undefined
           if (fact.batch.disposition === 'host_required') {
             state.hostRequired = true
             return
@@ -556,14 +564,69 @@ class RuntimeRunCoordinator implements RunCoordinator {
             state.piRejected = true
             return
           }
-          if (fact.batch.unresolvedToolCallIds.length > 0) state.unresolved = true
-          for (const result of fact.batch.results) {
-            const outcome = result.result.outcome
-            if (outcome === 'unknown') {
-              // §5.5：unknown 不生成 ToolResultEntryView，不得进入模型上下文。
-              state.unknown = true
-              continue
+          if (fact.batch.unresolvedToolCallIds.length > 0) {
+            state.unresolved = true
+            return
+          }
+          if (fact.batch.disposition !== 'auto_executed') {
+            state.piRejected = true
+            return
+          }
+          // §5.5：任一批次含 unknown 结果时不写任何不完整 assistant/tool_result 条目。
+          if (fact.batch.results.some((result) => result.result.outcome === 'unknown')) {
+            state.unknown = true
+            return
+          }
+          if (pending === undefined || pending.toolCalls.length === 0) {
+            state.unresolved = true
+            return
+          }
+          // 按完整模型调用集合与真实确定结果一一配对，任何缺口都不提交半批条目。
+          const resultByOperationId = new Map<string, AgentSliceToolResultFact>(fact.batch.results.map((result) => [result.request.operationId, result]))
+          const toolCalls: Array<{
+            operationId: string
+            toolName: string
+            toolKind: CreatedOperationRecord['toolKind']
+            arguments: Readonly<Record<string, unknown>>
+          }> = []
+          const orderedResults: AgentSliceToolResultFact[] = []
+          for (const call of pending.toolCalls) {
+            const record = boundary.records.get(call.toolCallId)
+            if (record === undefined) {
+              state.unresolved = true
+              return
             }
+            const result = resultByOperationId.get(record.operationId)
+            if (result === undefined) {
+              state.unresolved = true
+              return
+            }
+            // 持久 toolCallId 一律省略：W1b 投影回退到 operationId，跨轮复用原始 call id 也不冲突。
+            toolCalls.push({
+              operationId: record.operationId,
+              toolName: record.toolName,
+              toolKind: record.toolKind,
+              arguments: call.arguments,
+            })
+            orderedResults.push(result)
+          }
+          if (orderedResults.length !== fact.batch.results.length) {
+            state.unresolved = true
+            return
+          }
+          store.appendSessionEntry(actorId, {
+            id: this.#newId('entry'),
+            conversationId,
+            createdAt: this.#now(),
+            runId: job.runId,
+            kind: 'assistant_message',
+            text: pending.text,
+            toolCalls,
+            ...(pending.privateState === undefined ? {} : { privateState: pending.privateState }),
+          })
+          state.assistantEntryCommitted = true
+          for (const result of orderedResults) {
+            const outcome = result.result.outcome
             const status: ToolResultOutcome = outcome === 'succeeded' ? 'succeeded' : 'failed'
             const code = outcome === 'failed' || outcome === 'not_dispatched' ? result.result.code : undefined
             const chart = outcome === 'succeeded' ? result.result.chart : undefined

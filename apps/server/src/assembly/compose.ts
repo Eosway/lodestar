@@ -152,6 +152,31 @@ export async function compose(input: ComposeInput | CoordinatorComposeInput): Pr
   // 同一把密钥既用来验也用来铸：铸牌在 runtime、验签在 runner 一侧，口径由 `signConfirmation` 统一。
   const secret = settings.confirmationSecret
 
+  const createTransport = (requestIdentity: RequestIdentity): Transport =>
+    createFetchTransport({ baseUrl: settings.backendBaseUrl, authorization: () => requestIdentity.authorization })
+
+  const service = createModelService(settings.model)
+  // D3 单一工厂：路径选择只在这里发生；coordinator 分支必须先于旧路径任何写入（含启动对账），
+  // 不得构造 RunHub/旧 runner/旧审计/HTTP，也不得触发旧库 reconcile/finalize。
+  // W5c 只改这里的默认选择与参数连接，不复制装配逻辑。
+  if (input.runtimePath === 'coordinator') {
+    return composeCoordinatorPath({
+      settings,
+      logger,
+      registry: wire.registry,
+      withheld: wire.withheld,
+      writeTools: wire.writeTools,
+      capabilities: wire.capabilities,
+      identity,
+      createTransport,
+      model: service.model,
+      streamFn: service.streamFn,
+      systemPrompt: BASE_SYSTEM_PROMPT,
+      runtimeStore: input.runtimeStore,
+      ...(input.runtime === undefined ? {} : { runtime: input.runtime }),
+    })
+  }
+
   const hub = new RunHub({
     store,
     logger,
@@ -172,29 +197,6 @@ export async function compose(input: ComposeInput | CoordinatorComposeInput): Pr
   const scopeEntry = scopeLog(capset.dataScopes)
   logger[scopeEntry.level](scopeEntry.fields, scopeEntry.message)
 
-  const createTransport = (requestIdentity: RequestIdentity): Transport =>
-    createFetchTransport({ baseUrl: settings.backendBaseUrl, authorization: () => requestIdentity.authorization })
-
-  const service = createModelService(settings.model)
-  // D3 单一工厂：路径选择只在这里发生；coordinator 分支不构造 RunHub/旧 runner/旧审计/HTTP。
-  // W5c 只改这里的默认选择与参数连接，不复制装配逻辑。
-  if (input.runtimePath === 'coordinator') {
-    return composeCoordinatorPath({
-      settings,
-      logger,
-      registry: wire.registry,
-      withheld: wire.withheld,
-      writeTools: wire.writeTools,
-      capabilities: wire.capabilities,
-      identity,
-      createTransport,
-      model: service.model,
-      streamFn: service.streamFn,
-      systemPrompt: BASE_SYSTEM_PROMPT,
-      runtimeStore: input.runtimeStore,
-      ...(input.runtime === undefined ? {} : { runtime: input.runtime }),
-    })
-  }
   // 模型可见正文的回传通道：按 runId 造 recorder，runtime 在工具 settle 之后回调它，
   // 存储按 (runId, providerCallId) 回填 `tool_invocations.model_visible_*`。
   // 正文**不进**事件流、也不从审计事件取（审计写在 clamp 之前，看不到模型实际收到的那份）。

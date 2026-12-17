@@ -16,22 +16,36 @@ import type { ToolManifest } from '@eosway/lodestar-capset'
 import { isRetryable, type ErrorCode, type OperationOutcome, type OperationView, type ToolKind } from '@eosway/lodestar-spec'
 
 import type { RequestIdentity } from '../../identity.js'
-import type { RuntimeStore } from '../../store/runtime/index.js'
+import { AUDIT_DETAILS_ALLOWED_KEYS, type RuntimeStore } from '../../store/runtime/index.js'
 
-/** 工具层判定为「未出站」的确定性本地失败 reason。 */
+/**
+ * 工具层判定为「未出站」的确定性本地失败 reason。
+ * 来源：core authorize/compose、runtime exec/run 与 confirm-gate、navigate 前端分支、绑定映射。
+ */
 const LOCAL_FAILURE_REASONS = new Set<string>([
   'TOOL_NOT_FOUND',
   'EXECUTION_PLANE_NOT_SUPPORTED',
   'AUTHORIZATION_FAILED',
+  'MISSING_PERMISSION',
+  'R4_REQUIRES_STRONG_AUTH',
+  'INVALID_COMPOSITION_INPUT',
+  'STATE_NOT_ALLOWED',
+  'COMPENSATION_TOOL_REQUIRED',
+  'C1_WRITE_FORBIDDEN',
   'INPUT_SCHEMA_VIOLATION',
   'TOOL_CALL_LIMIT_EXCEEDED',
   'WRITE_IN_FLIGHT',
   'CONFIRMATION_REQUIRED',
   'CONFIRMATION_INVALID',
   'CONFIRMATION_EXPIRED',
+  'CONFIRMATION_TOKEN_REQUIRED',
+  'CONFIRMATION_SECRET_MISSING',
+  'CONFIRMATION_TOKEN_EXPIRED',
   'IDEMPOTENCY_KEY_REQUIRED',
   'NAVIGATE_SINK_MISSING',
+  'NAVIGATE_ROUTE_MISSING',
   'NAVIGATE_ROUTE_UNKNOWN',
+  'NAVIGATE_QUERY_INVALID',
   'NAVIGATE_PAYLOAD_INVALID',
   'PATH_PARAM_MISSING',
   'PATH_PARAM_INVALID',
@@ -52,11 +66,12 @@ const POST_OUTBOUND_REASONS = new Set<string>([
 ])
 
 function isPostOutboundFailure(reason: string): boolean {
-  return POST_OUTBOUND_REASONS.has(reason) || reason.startsWith('HTTP_STATUS_')
+  return POST_OUTBOUND_REASONS.has(reason) || reason.startsWith('HTTP_STATUS_') || reason.startsWith('VERIFY_')
 }
 
 function isLocalFailure(reason: string, code: ErrorCode): boolean {
   if (LOCAL_FAILURE_REASONS.has(reason)) return true
+  if (reason.startsWith('CONFIRMATION_TOKEN_')) return true
   if (reason === 'STEP_LIMIT' || code === 'STEP_LIMIT') return true
   if (code === 'PERMISSION_DENIED') return true
   if (code === 'CONFIRMATION_REQUIRED' || code === 'CONFIRMATION_INVALID' || code === 'CONFIRMATION_EXPIRED') return true
@@ -88,6 +103,8 @@ export function classifyToolFailure(tool: RegisteredTool, result: Extract<ToolRu
   }
   const postOutbound = isPostOutboundFailure(result.reason) || httpStatus !== undefined
   if (!postOutbound) {
+    // 写类遇到不在本地失败清单中的未知原因仍保持保守的 unknown；清单必须覆盖 runTool 的全部
+    // 未出站确定性失败（见 LOCAL_FAILURE_REASONS），不能靠兜底把预检拒绝当成「未出站」。
     if (isWriteToolKind(toolKind)) {
       return { outcome: 'unknown', outbound: true, unknownReason: 'transport_lost' }
     }
@@ -127,6 +144,27 @@ function createAuditCollector(): AuditCollector {
       events.push(event)
     },
   }
+}
+
+const AUDIT_DETAIL_KEYS = new Set<string>(AUDIT_DETAILS_ALLOWED_KEYS)
+
+/** runTool 审计事件的 details 带有各自模块的诊断键；W1c 审计只收白名单内的短标量，其余丢弃。 */
+function auditDetailsForStore(details: unknown): Record<string, unknown> | undefined {
+  if (typeof details !== 'object' || details === null || Array.isArray(details)) return undefined
+  const out: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(details as Record<string, unknown>)) {
+    if (!AUDIT_DETAIL_KEYS.has(key) || value === undefined) continue
+    if (typeof value === 'string' || typeof value === 'boolean' || value === null || (typeof value === 'number' && Number.isFinite(value))) {
+      out[key] = value
+    } else if (
+      Array.isArray(value) &&
+      value.length <= 32 &&
+      value.every((item) => typeof item === 'string' || typeof item === 'number' || typeof item === 'boolean')
+    ) {
+      out[key] = value
+    }
+  }
+  return Object.keys(out).length === 0 ? undefined : out
 }
 
 interface StepBudget extends StepCounter {
@@ -223,13 +261,19 @@ export class RuntimeOperationDispatcher implements OperationDispatchPort {
       args = store.readOperationExecutionArgs(actorId, runId, request.operationId)
     } catch {
       const event = this.#fallbackEvent(tool, {}, false, 'INTERNAL', 'EXECUTION_ARGS_UNAVAILABLE', createdAt)
-      await this.#appendAuditEvent(auditContext, event, true, 0)
-      const unknownReason = 'recovery_unconfirmed' as const
+      await this.#appendAuditEvent(auditContext, event, false, 0)
       store.settleOperation(actorId, runId, request.operationId, {
         at: clock(),
-        outcome: { kind: 'unknown', outbound: true, reason: unknownReason, auditId: event.id },
+        outcome: { kind: 'failed', outbound: false, code: 'INTERNAL', reason: 'EXECUTION_ARGS_UNAVAILABLE', retryable: false, auditId: event.id },
       })
-      return { outcome: 'unknown', operationId: request.operationId, inputVersion, outbound: true, reason: unknownReason, elapsedMs: 0, auditId: event.id }
+      return {
+        outcome: 'not_dispatched',
+        operationId: request.operationId,
+        inputVersion,
+        outbound: false,
+        code: 'INTERNAL',
+        reason: 'EXECUTION_ARGS_UNAVAILABLE',
+      }
     }
 
     const collector = createAuditCollector()
@@ -416,6 +460,7 @@ export class RuntimeOperationDispatcher implements OperationDispatchPort {
         capture.rawOutput = event.output.value
       }
     }
+    const details = auditDetailsForStore(event.details)
     this.#options.store.appendAudit(this.#options.actorId, {
       id: event.id,
       runId: this.#options.runId,
@@ -432,7 +477,7 @@ export class RuntimeOperationDispatcher implements OperationDispatchPort {
       ok: event.ok,
       ...(event.code === undefined ? {} : { code: event.code }),
       ...(event.reason === undefined ? {} : { reason: event.reason }),
-      ...(event.details === undefined ? {} : { details: event.details }),
+      ...(details === undefined ? {} : { details }),
       ...(event.httpStatus === undefined ? {} : { httpStatus: event.httpStatus }),
       inputHash: event.inputHash,
       elapsedMs: event.elapsedMs,
