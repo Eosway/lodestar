@@ -49,6 +49,7 @@ export const RUNTIME_TABLES = [
   'runtime_decisions',
   'runtime_input_submissions',
   'runtime_idempotency',
+  'runtime_run_submissions',
   'runtime_events',
   'runtime_session_entries',
   'runtime_session_entry_internal',
@@ -66,6 +67,7 @@ export const RUNTIME_INDEXES = [
   'idx_runtime_decisions_wait',
   'idx_runtime_decisions_operation',
   'idx_runtime_input_submissions_wait',
+  'idx_runtime_run_submissions_run',
   'idx_runtime_session_entries_conversation_seq',
   'idx_runtime_audit_operation',
   'idx_runtime_audit_run',
@@ -78,6 +80,8 @@ export const RUNTIME_TRIGGERS = [
   'trg_runtime_decisions_no_delete',
   'trg_runtime_idempotency_no_update',
   'trg_runtime_idempotency_no_delete',
+  'trg_runtime_run_submissions_no_update',
+  'trg_runtime_run_submissions_no_delete',
   'trg_runtime_input_submissions_no_update',
   'trg_runtime_input_submissions_no_delete',
   'trg_runtime_session_entries_no_update',
@@ -266,6 +270,18 @@ export const RUNTIME_SCHEMA_SQL = `
     PRIMARY KEY (wait_id, idempotency_key)
   );
 
+  -- W4：N7 提交幂等跨重启持久化；键为 (actor_id, idempotency_key)，同体摘要重放原 run。
+  CREATE TABLE IF NOT EXISTS runtime_run_submissions (
+    actor_id TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL,
+    body_digest TEXT NOT NULL,
+    run_id TEXT NOT NULL REFERENCES runtime_runs(id) ON DELETE RESTRICT,
+    conversation_id TEXT,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (actor_id, idempotency_key)
+  );
+  CREATE INDEX IF NOT EXISTS idx_runtime_run_submissions_run ON runtime_run_submissions(run_id);
+
   -- 持久事件/发件箱：PK(run_id, seq)；type 恰 10 类（无 message.delta）；payload 写前 redact + 96KiB 校验。
   CREATE TABLE IF NOT EXISTS runtime_events (
     run_id TEXT NOT NULL REFERENCES runtime_runs(id) ON DELETE RESTRICT,
@@ -386,6 +402,7 @@ export const RUNTIME_SCHEMA_SQL = `
 
   ${immutableTriggers('runtime_decisions')}
   ${immutableTriggers('runtime_idempotency')}
+  ${immutableTriggers('runtime_run_submissions')}
   ${immutableTriggers('runtime_input_submissions')}
   ${immutableTriggers('runtime_session_entries')}
   ${immutableTriggers('runtime_session_entry_internal')}

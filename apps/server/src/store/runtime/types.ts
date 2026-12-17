@@ -341,6 +341,25 @@ export interface ApprovedOperationSnapshot {
   readonly argsDigest: string
 }
 
+/** N7 提交幂等记录（跨重启持久化；列名避开 secret/token/proof 等禁用词）。 */
+export interface RuntimeRunSubmission {
+  readonly actorId: string
+  readonly idempotencyKey: string
+  readonly bodyDigest: string
+  readonly runId: string
+  readonly conversationId?: string
+  readonly createdAt: string
+}
+
+export interface RecordRunSubmissionInput {
+  readonly actorId: string
+  readonly idempotencyKey: string
+  readonly bodyDigest: string
+  readonly runId: string
+  readonly conversationId?: string
+  readonly createdAt: string
+}
+
 // ---------------------------------------------------------------------------
 // events
 // ---------------------------------------------------------------------------
@@ -511,6 +530,9 @@ export interface RuntimeStore {
   readApprovedOperation(actorId: string, runId: string, operationId: string): ApprovedOperationSnapshot | undefined
   /** M5：同事务批量创建操作/批量提交条目；任一步失败整批回滚。 */
   applyToolBatch(actorId: string, runId: string, input: ApplyToolBatchInput): ApplyToolBatchResult
+  // run submissions（N7 幂等）
+  findRunSubmission(actorId: string, idempotencyKey: string): RuntimeRunSubmission | undefined
+  recordRunSubmission(input: RecordRunSubmissionInput): RuntimeRunSubmission
   // waits
   openWait(actorId: string, input: OpenWaitInput): WaitMutationResult
   getWait(actorId: string, runId: string, waitId: string): WaitView

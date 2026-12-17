@@ -23,10 +23,18 @@ import {
   type AgentSliceFact,
   type OperationDispatchResult,
 } from '@eosway/lodestar-runtime'
-import { isRunTerminal, type ErrorCode, type RunFailure, type RunView, type OperationView } from '@eosway/lodestar-spec'
+import { isRetryable, isRunTerminal, type ErrorCode, type OperationView, type RunFailure, type RunView } from '@eosway/lodestar-spec'
 
 import type { RequestIdentity } from '../../identity.js'
-import { deriveSecretFieldPaths, type CreateOperationInput, type RuntimeStore, type SessionEntryDraft } from '../../store/runtime/index.js'
+import {
+  RuntimeStoreError,
+  deriveSecretFieldPaths,
+  type CreateOperationInput,
+  type RuntimeStore,
+  type RuntimeToolEvidenceView,
+  type SessionEntryDraft,
+} from '../../store/runtime/index.js'
+import type { RuntimeFaultHooks } from '../fault-hooks.js'
 import { createStepBudget, RuntimeOperationDispatcher, type RuntimeOperationDispatcherOptions } from './operation-dispatcher.js'
 import { CoordinatorToolBoundary, type CreatedOperationRecord } from './tool-boundary.js'
 import { buildInputWaitForm } from '../waits/wait-form.js'
@@ -62,6 +70,10 @@ export interface RunCoordinatorOptions {
   readonly approvalTtlMs?: number
   /** 缺参输入等待 TTL（毫秒）。 */
   readonly inputWaitTtlMs?: number
+  /** W4：仅测试注入的进程级故障点钩子（转发给分发器）。 */
+  readonly faultHooks?: RuntimeFaultHooks
+  /** W4：重启恢复时按归属 actorId 还原运行者身份；缺省仅还原最小 actor（权限为空）。 */
+  readonly resolveRecoveryIdentity?: (actorId: string) => RequestIdentity | undefined
 }
 
 export interface CoordinatorInput {
@@ -102,6 +114,8 @@ export interface RunCoordinator {
   getTrace(runId: string): CoordinatorRunTrace | undefined
   /** W3b：决定/补参/取消/到期后由宿主调用，从最后已提交状态继续等待中的 run。 */
   resumeRun(runId: string, options?: ResumeRunOptions): Promise<void>
+  /** W4：重启后扫描全部非终态 runtime run 并恢复/收口（只经持久状态，不重放已确定工具）。 */
+  recover(): Promise<void>
 }
 
 export interface ResumeRunOptions {
@@ -136,6 +150,7 @@ interface InternalJob {
   readonly resolveCompleted: (run: RunView) => void
   readonly rejectCompleted: (error: unknown) => void
   createdSettled: boolean
+  readonly adopted?: boolean
 }
 
 interface DriverRunState {
@@ -233,6 +248,7 @@ class RuntimeRunCoordinator implements RunCoordinator {
   readonly #active = new Map<string, InternalJob>()
   readonly #allJobs = new Set<Promise<void>>()
   readonly #waitingBlocks = new Map<string, WaitingBlock>()
+  #recovering: Promise<void> | undefined
 
   constructor(options: RunCoordinatorOptions) {
     this.#options = options
@@ -314,6 +330,167 @@ class RuntimeRunCoordinator implements RunCoordinator {
 
   getTrace(runId: string): CoordinatorRunTrace | undefined {
     return this.#traces.get(runId)
+  }
+
+  async recover(): Promise<void> {
+    if (this.#recovering !== undefined) {
+      await this.#recovering
+      return
+    }
+    const task = this.#recoverInternal().finally(() => {
+      if (this.#recovering === task) this.#recovering = undefined
+    })
+    this.#recovering = task
+    await task
+  }
+
+  async #recoverInternal(): Promise<void> {
+    const { store } = this.#options
+    const activeRuns = store.listActiveRuns()
+    for (const run of activeRuns) {
+      if (this.#terminals.has(run.id)) continue
+      const adopt = this.#reconcileActiveRun(run)
+      if (!adopt) continue
+      const identity = this.#recoveryIdentity(run.actorId)
+      const created = deferred<RunView>()
+      const completed = deferred<RunView>()
+      const job: InternalJob = {
+        runId: run.id,
+        identity,
+        ...(run.conversationId === undefined ? {} : { conversationId: run.conversationId }),
+        text: '',
+        created: created.promise,
+        completed: completed.promise,
+        resolveCreated: created.resolve,
+        rejectCreated: created.reject,
+        resolveCompleted: completed.resolve,
+        rejectCompleted: completed.reject,
+        createdSettled: false,
+        adopted: true,
+      }
+      created.promise.then(
+        () => {
+          job.createdSettled = true
+        },
+        () => {
+          job.createdSettled = true
+        }
+      )
+      this.#traces.set(run.id, {
+        runId: run.id,
+        modelRequests: [],
+        driverRuns: 0,
+        modelStepRetries: 0,
+        compressionAttempts: 0,
+        transportRetries: this.#budgets.transportRetries,
+      })
+      this.#terminals.set(run.id, completed.promise)
+      completed.promise.catch(() => undefined)
+      const key = run.conversationId === undefined ? `__single__:${run.id}` : run.conversationId
+      const queue = this.#queues.get(key) ?? []
+      queue.push(job)
+      this.#queues.set(key, queue)
+      this.#pump(key)
+    }
+    // 让已调度 adopted job 走完同步恢复前缀（登记等待块或完成收口）后返回；长模型流在后台继续。
+    await new Promise<void>((resolve) => setImmediate(resolve))
+  }
+
+  #recoveryIdentity(actorId: string): RequestIdentity {
+    const resolved = this.#options.resolveRecoveryIdentity?.(actorId)
+    if (resolved !== undefined) return resolved
+    return { actor: { id: actorId, permissions: [], allowR4: false } }
+  }
+
+  /**
+   * 同步对账一个非终态 run：dispatching 先按证据/unknown 收口，再处理取消与到期等待。
+   * 返回 true 表示需要 adopt 进会话队列继续；false 表示已在恢复阶段收口为终态。
+   */
+  #reconcileActiveRun(run: RunView): boolean {
+    const { store } = this.#options
+    const actorId = run.actorId
+    const runId = run.id
+    const operations = store.listOperations(actorId, runId)
+    for (const operation of operations) {
+      if (operation.status !== 'dispatching') continue
+      this.#reconcileDispatchingOperation(actorId, runId, operation)
+    }
+    const current = store.getRun(actorId, runId)
+    if (isRunTerminal(current.status)) return false
+    const afterOps = store.listOperations(actorId, runId)
+    if (afterOps.some((operation) => operation.status === 'unknown')) {
+      this.#failRun(actorId, runId, 'OPERATION_OUTCOME_UNKNOWN', 'unresolved unknown operation outcome blocks completion')
+      return false
+    }
+    if (current.cancelRequestedAt !== undefined) {
+      this.#cancelRun(actorId, runId)
+      return false
+    }
+    const now = this.#now()
+    const nowMs = Date.parse(now)
+    for (const wait of store.listWaits(actorId, runId)) {
+      if (wait.status !== 'open' || nowMs < Date.parse(wait.expiresAt)) continue
+      try {
+        store.closeWait(actorId, runId, wait.id, { status: 'expired', at: now })
+      } catch (error) {
+        if (error instanceof RuntimeStoreError && (error.code === 'wait_expired' || error.code === 'wait_not_open')) continue
+        throw error
+      }
+    }
+    return true
+  }
+
+  /**
+   * dispatching 中断恢复：只读持久工具证据（同 run/operation/inputVersion 的终态证据）补记结局；
+   * 无证据一律 unknown(recovery_unconfirmed)，绝不调用 runTool 或自动重投。
+   */
+  #reconcileDispatchingOperation(actorId: string, runId: string, operation: OperationView): void {
+    const { store } = this.#options
+    const evidences = store.listToolEvidence(actorId, runId, operation.id).filter((item) => item.inputVersion === operation.inputVersion)
+    const evidence = this.#selectTerminalEvidence(evidences)
+    if (evidence === undefined) {
+      store.settleOperation(actorId, runId, operation.id, {
+        at: this.#now(),
+        outcome: { kind: 'unknown', outbound: true, reason: 'recovery_unconfirmed' },
+      })
+      return
+    }
+    if (evidence.ok && evidence.outbound && evidence.kind !== 'unknown' && evidence.summary !== undefined) {
+      store.settleOperation(actorId, runId, operation.id, {
+        at: this.#now(),
+        outcome: {
+          kind: 'succeeded',
+          outbound: true,
+          ...(evidence.auditId === undefined ? {} : { auditId: evidence.auditId }),
+        },
+        result: {
+          summary: evidence.summary,
+          ...(evidence.chart === undefined ? {} : { chart: evidence.chart }),
+          ...(evidence.elapsedMs === undefined ? {} : { elapsedMs: evidence.elapsedMs }),
+          ...(evidence.waitMs === undefined ? {} : { waitMs: evidence.waitMs }),
+        },
+      })
+      return
+    }
+    const code = evidence.code ?? 'INTERNAL'
+    const reason = evidence.reason ?? 'RECOVERY_EVIDENCE_FAILED'
+    store.settleOperation(actorId, runId, operation.id, {
+      at: this.#now(),
+      outcome: {
+        kind: 'failed',
+        outbound: evidence.outbound,
+        code,
+        reason,
+        retryable: isRetryable(code),
+        ...(evidence.auditId === undefined ? {} : { auditId: evidence.auditId }),
+      },
+    })
+  }
+
+  #selectTerminalEvidence(evidences: readonly RuntimeToolEvidenceView[]): RuntimeToolEvidenceView | undefined {
+    const terminal = evidences.filter((item) => item.kind !== 'unknown')
+    if (terminal.length === 0) return undefined
+    return [...terminal].sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id))[0]
   }
 
   async resumeRun(runId: string, options: ResumeRunOptions = {}): Promise<void> {
@@ -490,7 +667,7 @@ class RuntimeRunCoordinator implements RunCoordinator {
     if (current.cancelRequestedAt !== undefined) return this.#cancelRun(actorId, job.runId)
     if (store.listWaits(actorId, job.runId).some((wait) => wait.status === 'open')) return { kind: 'waiting' }
     const operations = store.listOperations(actorId, job.runId)
-    const entries = this.#loadAllEntries(actorId, conversationId)
+    let entries = this.#loadAllEntries(actorId, conversationId)
     const resulted = new Set(
       entries.filter((entry): entry is Extract<SessionEntry, { kind: 'tool_result' }> => entry.kind === 'tool_result').map((entry) => entry.operationId)
     )
@@ -503,6 +680,40 @@ class RuntimeRunCoordinator implements RunCoordinator {
       return { kind: 'waiting' }
     }
     const pendingIds = new Set(pending.map((operation) => operation.id))
+    const referenced = new Set<string>()
+    for (const entry of entries) {
+      if (entry.kind !== 'assistant_message') continue
+      for (const call of entry.toolCalls) referenced.add(call.operationId)
+    }
+    const missingAssistant = pending.filter((operation) => !referenced.has(operation.id))
+    if (missingAssistant.length > 0) {
+      // W4：结果已持久化但 assistant_message 尚未落账时，只从持久 Operation 重建工具调用事实；
+      // 不改变任何 Operation 状态，也不重新调用业务。
+      const toolCalls = missingAssistant.map((operation) => {
+        let args: Record<string, unknown>
+        try {
+          args = store.readOperationExecutionArgs(actorId, job.runId, operation.id)
+        } catch {
+          args = {}
+        }
+        return {
+          operationId: operation.id,
+          toolName: operation.toolName,
+          toolKind: operation.toolKind,
+          arguments: args,
+        }
+      })
+      store.appendSessionEntry(actorId, {
+        id: this.#newId('entry'),
+        conversationId,
+        createdAt: this.#now(),
+        runId: job.runId,
+        kind: 'assistant_message',
+        text: '',
+        toolCalls,
+      })
+      entries = this.#loadAllEntries(actorId, conversationId)
+    }
     const assistantEntry = [...entries]
       .reverse()
       .find(
@@ -533,6 +744,7 @@ class RuntimeRunCoordinator implements RunCoordinator {
       ...(this.#options.maxToolCalls === undefined ? {} : { maxToolCalls: this.#options.maxToolCalls }),
       ...(this.#options.confirmationSecret === undefined ? {} : { confirmationSecret: this.#options.confirmationSecret }),
       resolveApprover: (approverId) => approvers.get(approverId),
+      ...(this.#options.faultHooks === undefined ? {} : { faultHooks: this.#options.faultHooks }),
     })
     const modelTexts = new Map<string, string>()
     let unknown = false
@@ -608,6 +820,38 @@ class RuntimeRunCoordinator implements RunCoordinator {
     const projectionConversationId = job.conversationId ?? `conv_local_${job.runId}`
     const trace = this.#traces.get(job.runId)!
     try {
+      if (job.adopted === true) {
+        const current = store.getRun(actorId, job.runId)
+        job.resolveCreated(current)
+        if (isRunTerminal(current.status)) {
+          job.resolveCompleted(current)
+          return
+        }
+        if (current.cancelRequestedAt !== undefined) {
+          job.resolveCompleted(this.#cancelRun(actorId, job.runId))
+          return
+        }
+        if (current.status === 'queued') {
+          store.updateRunStatus(actorId, job.runId, { status: 'running', at: this.#now() })
+        }
+        const waitingBlock: WaitingBlock = {
+          job,
+          conversationId: projectionConversationId,
+          trace,
+          approvers: new Map(),
+          resolve: () => undefined,
+        }
+        const outcome = await this.#resumeBatch(waitingBlock)
+        if ('kind' in outcome) {
+          const terminal = await new Promise<RunView>((resolve) => {
+            this.#waitingBlocks.set(job.runId, { ...waitingBlock, resolve })
+          })
+          job.resolveCompleted(terminal)
+        } else {
+          job.resolveCompleted(outcome)
+        }
+        return
+      }
       const created = store.createRun(actorId, {
         id: job.runId,
         ...(job.conversationId === undefined ? {} : { conversationId: job.conversationId }),
@@ -715,6 +959,7 @@ class RuntimeRunCoordinator implements RunCoordinator {
         clock: this.#now,
         ...(this.#options.maxToolCalls === undefined ? {} : { maxToolCalls: this.#options.maxToolCalls }),
         ...(this.#options.confirmationSecret === undefined ? {} : { confirmationSecret: this.#options.confirmationSecret }),
+        ...(this.#options.faultHooks === undefined ? {} : { faultHooks: this.#options.faultHooks }),
         onContext: () => {
           state.dispatchedCount += 1
         },

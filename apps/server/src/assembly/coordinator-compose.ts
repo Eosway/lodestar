@@ -3,6 +3,7 @@ import type { Api, Model } from '@earendil-works/pi-ai'
 import type { AgentSliceDriver, ToolRegistry, Transport } from '@eosway/lodestar-runtime'
 
 import type { RequestIdentity } from '../identity.js'
+import type { RuntimeFaultHooks } from '../run/fault-hooks.js'
 import type { RunCoordinator } from '../run/coordinator/index.js'
 import { createRunCoordinator, type CoordinatorBudgets, type RunCoordinatorOptions } from '../run/coordinator/index.js'
 import { WaitService } from '../run/waits/index.js'
@@ -24,6 +25,8 @@ export interface CoordinatorRuntimeOverrides {
   readonly now?: () => string
   readonly generateId?: (prefix: string) => string
   readonly createTransport?: (identity: RequestIdentity) => Transport
+  readonly faultHooks?: RuntimeFaultHooks
+  readonly resolveRecoveryIdentity?: (actorId: string) => RequestIdentity | undefined
 }
 
 /** 唯一装配工厂在测试开关下的新路径输入：必须显式给 runtimeStore 与开关值。 */
@@ -93,6 +96,8 @@ export function composeCoordinatorPath(args: ComposeCoordinatorPathArgs): Coordi
     ...(runtime.driver === undefined ? {} : { driver: runtime.driver }),
     ...(runtime.now === undefined ? {} : { now: runtime.now }),
     ...(runtime.generateId === undefined ? {} : { generateId: runtime.generateId }),
+    ...(runtime.faultHooks === undefined ? {} : { faultHooks: runtime.faultHooks }),
+    ...(runtime.resolveRecoveryIdentity === undefined ? {} : { resolveRecoveryIdentity: runtime.resolveRecoveryIdentity }),
     ...(args.settings.confirmationSecret === undefined ? {} : { confirmationSecret: args.settings.confirmationSecret }),
     approvalTtlMs: args.settings.approvalTtlMs,
   }
@@ -103,6 +108,7 @@ export function composeCoordinatorPath(args: ComposeCoordinatorPathArgs): Coordi
     coordinator,
     now: runtime.now,
     generateId: runtime.generateId,
+    ...(runtime.faultHooks === undefined ? {} : { faultHooks: runtime.faultHooks }),
   })
   void args.logger
   return {

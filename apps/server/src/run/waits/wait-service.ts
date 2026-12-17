@@ -6,6 +6,7 @@ import type { DecisionView, InputSubmissionView, RunSnapshot, RunView, WaitListR
 
 import type { RequestIdentity } from '../../identity.js'
 import { RuntimeStoreError, type RuntimeStore, requestBodyDigest, mergeOperationArgs, deriveSecretFieldPaths } from '../../store/runtime/index.js'
+import { triggerFault, type RuntimeFaultHooks } from '../fault-hooks.js'
 import { buildInputWaitForm } from './wait-form.js'
 
 export type WaitWireErrorCode =
@@ -60,6 +61,8 @@ export interface WaitServiceOptions {
   readonly inputWaitTtlMs?: number
   readonly approvalTtlMs?: number
   readonly defaultApprovalTtlMs?: number
+  /** W4：仅测试注入的进程级故障点钩子。 */
+  readonly faultHooks?: RuntimeFaultHooks
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -178,6 +181,7 @@ export class WaitService {
     if (keys.length !== 1 || keys[0] !== 'decision' || (action !== 'approve' && action !== 'reject')) {
       throw new WaitServiceError('invalid_decision', 400)
     }
+    triggerFault(this.#options.faultHooks, 'before_decision_persist')
     let result: ReturnType<RuntimeStore['decideWait']>
     try {
       result = this.#options.store.decideWait(actorId, runId, waitId, {
@@ -189,6 +193,7 @@ export class WaitService {
     } catch (error) {
       this.#translate('decide', error)
     }
+    triggerFault(this.#options.faultHooks, 'after_decision_persist')
     if (!result.replayed) {
       void this.#options.coordinator.resumeRun(runId, action === 'approve' ? { approver: identity.actor } : {}).catch(() => undefined)
     }
@@ -370,6 +375,16 @@ export class WaitService {
         if (existing.digest !== digest) throw new WaitServiceError('idempotency_key_conflict', 409)
         return { status: 202, body: { ...existing.body, replayed: true } }
       }
+      const persisted = this.#findPersistedSubmission(actorId, idempotencyKey)
+      if (persisted !== undefined) {
+        if (persisted.bodyDigest !== digest) throw new WaitServiceError('idempotency_key_conflict', 409)
+        const body = {
+          runId: persisted.runId,
+          ...(persisted.conversationId === undefined ? {} : { conversationId: persisted.conversationId }),
+        }
+        this.#submitIdempotency.set(mapKey, { digest, body })
+        return { status: 202, body: { ...body, replayed: true } }
+      }
       const submitted = this.#options.coordinator.submit({
         identity,
         text: rawBody.input,
@@ -379,6 +394,17 @@ export class WaitService {
       submitted.completed.catch(() => undefined)
       const body = { runId: submitted.runId, ...(conversationId === undefined ? {} : { conversationId }) }
       this.#submitIdempotency.set(mapKey, { digest, body })
+      this.#persistSubmission(
+        {
+          actorId,
+          idempotencyKey,
+          bodyDigest: digest,
+          runId: submitted.runId,
+          ...(conversationId === undefined ? {} : { conversationId }),
+          createdAt: this.#now(),
+        },
+        submitted.created
+      )
       return { status: 202, body }
     }
     const submitted = this.#options.coordinator.submit({
@@ -389,6 +415,36 @@ export class WaitService {
     submitted.created.catch(() => undefined)
     submitted.completed.catch(() => undefined)
     return { status: 202, body: { runId: submitted.runId, ...(conversationId === undefined ? {} : { conversationId }) } }
+  }
+
+  #findPersistedSubmission(actorId: string, idempotencyKey: string): ReturnType<RuntimeStore['findRunSubmission']> {
+    try {
+      return this.#options.store.findRunSubmission(actorId, idempotencyKey)
+    } catch {
+      return undefined
+    }
+  }
+
+  /**
+   * 持久化 N7 幂等记录。首个 run 的 runtime_runs 行在此同步前已由协调器建立；
+   * 同会话排队中的后续 run 要等轮到它创建后才写记录（created 兑现时重试）。
+   */
+  #persistSubmission(input: Parameters<RuntimeStore['recordRunSubmission']>[0], created: Promise<RunView>): void {
+    try {
+      this.#options.store.recordRunSubmission(input)
+      return
+    } catch {
+      // 可能是排队中的 run 尚未创建（FK runtime_runs）；等 created 后再落记录。
+    }
+    created
+      .then(() => {
+        try {
+          this.#options.store.recordRunSubmission(input)
+        } catch {
+          // created 已被其他路径记录（例如测试）或 run 已失败清理；不阻断提交回执。
+        }
+      })
+      .catch(() => undefined)
   }
 
   /** 内部时钟驱动的到期扫描：只过期 expires_at<=now 的 open wait，随后交给协调器继续处理。 */

@@ -19,6 +19,7 @@ import type { ToolManifest } from '@eosway/lodestar-capset'
 import { isRetryable, type ErrorCode, type OperationOutcome, type OperationView, type ToolKind } from '@eosway/lodestar-spec'
 
 import type { RequestIdentity } from '../../identity.js'
+import { triggerFault, type RuntimeFaultHooks } from '../fault-hooks.js'
 import { AUDIT_DETAILS_ALLOWED_KEYS, type RuntimeStore } from '../../store/runtime/index.js'
 
 export interface RuntimeOperationDispatcherOptions {
@@ -40,6 +41,8 @@ export interface RuntimeOperationDispatcherOptions {
   readonly proofTtlMinutes?: number
   /** 每次 claim 后、调用 runTool 前触发；用于 E4 测试与被用作重试安全边界。 */
   readonly onContext?: (context: RuntimeContext) => void
+  /** W4：仅测试注入的进程级故障点钩子。 */
+  readonly faultHooks?: RuntimeFaultHooks
 }
 
 interface AuditCollector extends AuditSink {
@@ -301,6 +304,7 @@ export class RuntimeOperationDispatcher implements OperationDispatchPort {
         ? {}
         : { operationProof: proof.token as ToolCall['operationProof'], operationProofBinding: proof.binding as ToolCall['operationProofBinding'] }),
     }
+    triggerFault(this.#options.faultHooks, 'before_outbound')
     let runResult: ToolRunResult | undefined
     let thrown: unknown
     try {
@@ -312,6 +316,7 @@ export class RuntimeOperationDispatcher implements OperationDispatchPort {
     const lastEvent = collector.events[collector.events.length - 1]
     const recordedAt = lastEvent?.at ?? createdAt
     const observation = observing.snapshot()
+    triggerFault(this.#options.faultHooks, 'after_outbound_before_persist')
 
     if (runResult === undefined) {
       const message = thrown instanceof Error ? thrown.message : String(thrown)
@@ -392,6 +397,7 @@ export class RuntimeOperationDispatcher implements OperationDispatchPort {
           waitMs: runResult.waitMs,
         },
       })
+      triggerFault(this.#options.faultHooks, 'after_result_before_transcript')
       return {
         outcome: 'succeeded',
         operationId: request.operationId,

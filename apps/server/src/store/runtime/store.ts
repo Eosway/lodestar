@@ -108,9 +108,11 @@ import type {
   OpenRuntimeStoreOptions,
   ReadRunEventsOptions,
   ReadRunEventsResult,
+  RecordRunSubmissionInput,
   RecordToolEvidenceInput,
   ResolveUnknownOperationInput,
   RuntimeAuditView,
+  RuntimeRunSubmission,
   RuntimeStore,
   RuntimeStoreLogger,
   RuntimeToolEvidenceView,
@@ -2128,6 +2130,88 @@ class InternalStore implements RuntimeStore {
         events.push(...appended.events)
       }
       return { operations, entries, events }
+    })
+  }
+
+  findRunSubmission(actorId: string, idempotencyKey: string): RuntimeRunSubmission | undefined {
+    requireNonEmptyString(actorId, 'actorId')
+    requireNonEmptyString(idempotencyKey, 'idempotencyKey')
+    return this.#read(() => {
+      const row = this.#db
+        .prepare(
+          'SELECT actor_id, idempotency_key, body_digest, run_id, conversation_id, created_at FROM runtime_run_submissions WHERE actor_id = ? AND idempotency_key = ?'
+        )
+        .get(actorId, idempotencyKey) as unknown as
+        | {
+            actor_id: string
+            idempotency_key: string
+            body_digest: string
+            run_id: string
+            conversation_id: string | null
+            created_at: string
+          }
+        | undefined
+      if (row === undefined) return undefined
+      return {
+        actorId: row.actor_id,
+        idempotencyKey: row.idempotency_key,
+        bodyDigest: row.body_digest,
+        runId: row.run_id,
+        ...(row.conversation_id !== null ? { conversationId: row.conversation_id } : {}),
+        createdAt: row.created_at,
+      }
+    })
+  }
+
+  recordRunSubmission(input: RecordRunSubmissionInput): RuntimeRunSubmission {
+    const rawInput: unknown = input
+    if (!isPlainObject(rawInput)) throw new RuntimeStoreError('invalid_input', 'run submission must be an object')
+    const actorId = requireNonEmptyString(input.actorId, 'runSubmission.actorId')
+    const idempotencyKey = requireNonEmptyString(input.idempotencyKey, 'runSubmission.idempotencyKey')
+    const bodyDigest = requireNonEmptyString(input.bodyDigest, 'runSubmission.bodyDigest')
+    const runId = requireNonEmptyString(input.runId, 'runSubmission.runId')
+    const createdAt = requireTimestamp(input.createdAt, 'runSubmission.createdAt')
+    const conversationId = input.conversationId === undefined ? undefined : requireNonEmptyString(input.conversationId, 'runSubmission.conversationId')
+    return this.#write('recordRunSubmission', { runId }, () => {
+      this.#ownedRun(actorId, runId)
+      const existing = this.#db
+        .prepare(
+          'SELECT actor_id, idempotency_key, body_digest, run_id, conversation_id, created_at FROM runtime_run_submissions WHERE actor_id = ? AND idempotency_key = ?'
+        )
+        .get(actorId, idempotencyKey) as unknown as
+        | {
+            actor_id: string
+            idempotency_key: string
+            body_digest: string
+            run_id: string
+            conversation_id: string | null
+            created_at: string
+          }
+        | undefined
+      if (existing !== undefined) {
+        if (existing.body_digest !== bodyDigest) {
+          throw new RuntimeStoreError('idempotency_key_conflict', 'idempotency key already used with a different body', { idempotencyKey })
+        }
+        return {
+          actorId: existing.actor_id,
+          idempotencyKey: existing.idempotency_key,
+          bodyDigest: existing.body_digest,
+          runId: existing.run_id,
+          ...(existing.conversation_id !== null ? { conversationId: existing.conversation_id } : {}),
+          createdAt: existing.created_at,
+        }
+      }
+      this.#db
+        .prepare('INSERT INTO runtime_run_submissions (actor_id, idempotency_key, body_digest, run_id, conversation_id, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+        .run(actorId, idempotencyKey, bodyDigest, runId, conversationId ?? null, createdAt)
+      return {
+        actorId,
+        idempotencyKey,
+        bodyDigest,
+        runId,
+        ...(conversationId !== undefined ? { conversationId } : {}),
+        createdAt,
+      }
     })
   }
 

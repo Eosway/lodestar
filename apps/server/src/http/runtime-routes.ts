@@ -4,6 +4,7 @@ import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest }
 
 import { IdentityError, type IdentityResolver, type RequestIdentity } from '../identity.js'
 import type { RuntimeStore } from '../store/runtime/index.js'
+import { triggerFault, type RuntimeFaultHooks } from '../run/fault-hooks.js'
 import { WaitService, WaitServiceError } from '../run/waits/wait-service.js'
 
 export interface RuntimeHttpOptions {
@@ -13,6 +14,8 @@ export interface RuntimeHttpOptions {
   readonly logger?: boolean | Record<string, unknown>
   readonly heartbeatMs?: number
   readonly pollMs?: number
+  /** W4：仅测试注入的进程级故障点钩子（发件箱投递中途/之后）。 */
+  readonly faultHooks?: RuntimeFaultHooks
 }
 
 function sendError(reply: FastifyReply, error: unknown): void {
@@ -280,10 +283,14 @@ export function createRuntimeHttpServer(options: RuntimeHttpOptions): FastifyIns
         for (const event of page.events) {
           raw.write(`id: ${event.seq}\nevent: run-event\ndata: ${JSON.stringify(event)}\n\n`)
           cursor = event.seq
+          triggerFault(options.faultHooks, 'outbox_mid_delivery')
         }
         const run = options.store.getRun(identity.actor.id, runId)
         const terminal = run.status === 'completed' || run.status === 'failed' || run.status === 'cancelled'
-        if (terminal && cursor >= page.lastEventSeq && page.events.length < 200) break
+        if (terminal && cursor >= page.lastEventSeq && page.events.length < 200) {
+          triggerFault(options.faultHooks, 'outbox_after_delivery')
+          break
+        }
         await new Promise((resolve) => setTimeout(resolve, pollMs))
       }
     } catch {
