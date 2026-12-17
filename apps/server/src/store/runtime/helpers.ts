@@ -1,0 +1,288 @@
+import { createHash } from 'node:crypto'
+
+import { redact, redactArguments, type RedactionMaskOptions } from '@eosway/lodestar-runtime'
+import type { WaitFormFieldView, WaitFormView } from '@eosway/lodestar-spec'
+
+import { RuntimeStoreError } from './errors.js'
+import type { WaitFormInput } from './types.js'
+
+/** 硬禁止进入任何列/事件/审计/日志/DTO 的键名（proof / confirmationSecret / Authorization 类）。 */
+export const HARD_FORBIDDEN_KEYS = [
+  'proofToken',
+  'proof',
+  'OperationProofBinding',
+  'operationProofBinding',
+  'confirmationSecret',
+  'authorization',
+  'Authorization',
+  'secretFormValues',
+  'credentials',
+] as const
+
+/** 审计 details 允许的键白名单：全部是短标量元数据，禁止响应体、带凭据 URL、请求头。 */
+export const AUDIT_DETAILS_ALLOWED_KEYS = [
+  'phase',
+  'action',
+  'attempt',
+  'waitId',
+  'decisionId',
+  'operationId',
+  'runId',
+  'entryId',
+  'seq',
+  'inputVersion',
+  'operationStatus',
+  'targetStatus',
+  'retryable',
+  'outbound',
+  'bytes',
+  'keys',
+  'keysTruncated',
+  'truncated',
+  'elapsedMs',
+  'waitMs',
+  'toolName',
+  'toolKind',
+  'riskLevel',
+  'httpStatus',
+  'providerCallId',
+  'capset',
+  'capsetVersion',
+  'route',
+  'code',
+] as const
+
+export const AUDIT_DETAILS_MAX_VALUE_CHARS = 512
+
+export function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
+  const proto = Object.getPrototypeOf(value)
+  return proto === Object.prototype || proto === null
+}
+
+export function requireNonEmptyString(value: unknown, field: string): string {
+  if (typeof value !== 'string' || value.trim().length === 0) {
+    throw new RuntimeStoreError('invalid_input', `${field} must be a non-empty string`)
+  }
+  return value
+}
+
+export function requirePositiveInteger(value: unknown, field: string): number {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 1) {
+    throw new RuntimeStoreError('invalid_input', `${field} must be a positive integer`)
+  }
+  return value
+}
+
+export function requireNonNegativeInteger(value: unknown, field: string): number {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+    throw new RuntimeStoreError('invalid_input', `${field} must be a non-negative integer`)
+  }
+  return value
+}
+
+export function redactText(text: string, options?: RedactionMaskOptions): string {
+  const result = redact(text, { ...options, maxBytes: Number.MAX_SAFE_INTEGER })
+  return typeof result.value === 'string' ? result.value : String(result.value)
+}
+
+/** 重新脱敏任意 JSON 值（不截断为字符串时保留结构；超限时由 redact 统一处理）。 */
+export function redactValue(value: unknown, options?: RedactionMaskOptions): unknown {
+  return redact(value, { ...options, maxBytes: Number.MAX_SAFE_INTEGER }).value
+}
+
+/** 规范化（键按字典序）JSON 序列化：用于幂等请求体摘要，键顺序不同视为同一请求体。 */
+export function canonicalJson(value: unknown): string {
+  if (value === null) return 'null'
+  if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') return JSON.stringify(value)
+  if (typeof value === 'bigint') return JSON.stringify(value.toString())
+  if (typeof value === 'undefined' || typeof value === 'function' || typeof value === 'symbol') return 'null'
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => canonicalJson(item)).join(',')}]`
+  }
+  const record = value as Record<string, unknown>
+  const keys = Object.keys(record)
+    .filter((key) => record[key] !== undefined && typeof record[key] !== 'function' && typeof record[key] !== 'symbol')
+    .sort()
+  return `{${keys.map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key])}`).join(',')}}`
+}
+
+export function sha256Hex(text: string): string {
+  return createHash('sha256').update(text, 'utf8').digest('hex')
+}
+
+export function requestBodyDigest(inputVersion: number, values: Record<string, unknown>): string {
+  return sha256Hex(canonicalJson({ inputVersion, values }))
+}
+
+/** 递归拒绝硬禁止键（proof / confirmationSecret / authorization 类）；键名大小写不敏感。 */
+export function assertNoForbiddenKeys(value: unknown, path = '$'): void {
+  const lowered = new Set(HARD_FORBIDDEN_KEYS.map((key) => key.toLowerCase()))
+  const visit = (node: unknown, at: string): void => {
+    if (Array.isArray(node)) {
+      node.forEach((item, index) => visit(item, `${at}[${index}]`))
+      return
+    }
+    if (typeof node !== 'object' || node === null) return
+    for (const [key, child] of Object.entries(node as Record<string, unknown>)) {
+      if (lowered.has(key.toLowerCase())) {
+        throw new RuntimeStoreError('invalid_input', `forbidden field is not storable: ${at}.${key}`)
+      }
+      visit(child, `${at}.${key}`)
+    }
+  }
+  visit(value, path)
+}
+
+// ---------------------------------------------------------------------------
+// 等待表单：schema 结构子集白名单（C5）
+// ---------------------------------------------------------------------------
+
+const FIELD_SCHEMA_KEYS = ['type', 'title', 'description', 'enum', 'items', 'default', 'properties', 'required', 'additionalProperties'] as const
+
+const FORM_SCHEMA_MAX_BYTES = 6 * 1024
+const FORM_TITLE_MAX_CHARS = 8
+const FORM_DESCRIPTION_MAX_CHARS = 120
+
+function clipCodePoints(text: string, max: number): string {
+  const points = Array.from(text)
+  return points.length <= max ? text : points.slice(0, max).join('')
+}
+
+function sanitizeFieldSchemaValue(raw: unknown, options: RedactionMaskOptions | undefined, depth: number): Record<string, unknown> {
+  if (!isPlainObject(raw)) throw new RuntimeStoreError('invalid_input', 'wait form field schema must be a plain object')
+  if (depth > 6) throw new RuntimeStoreError('invalid_input', 'wait form field schema is too deep')
+  const out: Record<string, unknown> = {}
+  for (const key of FIELD_SCHEMA_KEYS) {
+    if (!Object.prototype.hasOwnProperty.call(raw, key)) continue
+    const value = raw[key]
+    if (value === undefined) continue
+    switch (key) {
+      case 'type': {
+        if (typeof value === 'string') out.type = redactText(value, options)
+        break
+      }
+      case 'title': {
+        if (typeof value === 'string') out.title = redactText(clipCodePoints(value, FORM_TITLE_MAX_CHARS), options)
+        break
+      }
+      case 'description': {
+        if (typeof value === 'string') out.description = redactText(clipCodePoints(value, FORM_DESCRIPTION_MAX_CHARS), options)
+        break
+      }
+      case 'enum': {
+        if (Array.isArray(value)) {
+          out.enum = value
+            .filter((item) => item === null || typeof item === 'string' || typeof item === 'number' || typeof item === 'boolean')
+            .map((item) => (typeof item === 'string' ? redactText(item, options) : item))
+        }
+        break
+      }
+      case 'default': {
+        if (value === null || typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
+          out.default = typeof value === 'string' ? redactText(value, options) : value
+        }
+        break
+      }
+      case 'items': {
+        out.items = sanitizeFieldSchemaValue(value, options, depth + 1)
+        break
+      }
+      case 'properties': {
+        if (isPlainObject(value)) {
+          const properties: Record<string, Record<string, unknown>> = {}
+          for (const [name, child] of Object.entries(value)) {
+            properties[redactText(name, options)] = sanitizeFieldSchemaValue(child, options, depth + 1)
+          }
+          out.properties = properties
+        }
+        break
+      }
+      case 'required': {
+        if (Array.isArray(value)) {
+          out.required = value.filter((item): item is string => typeof item === 'string').map((item) => redactText(item, options))
+        }
+        break
+      }
+      case 'additionalProperties': {
+        if (typeof value === 'boolean') out.additionalProperties = value
+        break
+      }
+    }
+  }
+  return out
+}
+
+/** 表单结构子集白名单裁剪 + redact + 6KiB 上限（超限显式失败，不落库）。 */
+export function sanitizeWaitForm(form: WaitFormInput, options?: RedactionMaskOptions): WaitFormView {
+  if (!isPlainObject(form)) throw new RuntimeStoreError('invalid_input', 'wait.form must be an object')
+  if (!Array.isArray(form.missing) || !Array.isArray(form.fields)) {
+    throw new RuntimeStoreError('invalid_input', 'wait.form.missing and wait.form.fields must be arrays')
+  }
+  const missing = form.missing.map((item) => requireNonEmptyString(item, 'wait.form.missing[]'))
+  const seenPaths = new Set<string>()
+  const fields: WaitFormFieldView[] = form.fields.map((field) => {
+    if (!isPlainObject(field)) throw new RuntimeStoreError('invalid_input', 'wait.form.fields[] must be objects')
+    const path = requireNonEmptyString(field.path, 'wait.form.fields[].path')
+    if (seenPaths.has(path)) throw new RuntimeStoreError('invalid_input', `duplicate wait form field path: ${path}`)
+    seenPaths.add(path)
+    const schema = sanitizeFieldSchemaValue(field.schema, options, 0)
+    if (field.label !== undefined && typeof field.label !== 'string') {
+      throw new RuntimeStoreError('invalid_input', 'wait.form.fields[].label must be a string')
+    }
+    return {
+      path: redactText(path, options),
+      ...(field.label === undefined ? {} : { label: redactText(field.label, options) }),
+      required: true as const,
+      schema,
+      ...(field.secret === true ? { secret: true as const } : {}),
+    }
+  })
+  const view: WaitFormView = { missing, fields }
+  const bytes = Buffer.byteLength(JSON.stringify(view), 'utf8')
+  if (bytes > FORM_SCHEMA_MAX_BYTES) {
+    throw new RuntimeStoreError('invalid_input', `wait form exceeds ${FORM_SCHEMA_MAX_BYTES} bytes`)
+  }
+  return view
+}
+
+// ---------------------------------------------------------------------------
+// 审计 details 键白名单
+// ---------------------------------------------------------------------------
+
+/** details 只接受白名单键的短标量值（字符串经同一 redact 出口并截到 512 字符）。 */
+export function sanitizeAuditDetails(details: unknown, options?: RedactionMaskOptions): Record<string, unknown> | undefined {
+  if (details === undefined) return undefined
+  if (!isPlainObject(details)) throw new RuntimeStoreError('invalid_audit_details', 'audit details must be a plain object')
+  const allowed = new Set<string>(AUDIT_DETAILS_ALLOWED_KEYS)
+  const out: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(details)) {
+    if (!allowed.has(key)) throw new RuntimeStoreError('invalid_audit_details', `audit details key is not allowed: ${key}`)
+    if (value === undefined) continue
+    if (value === null || typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value))) {
+      out[key] = value
+    } else if (typeof value === 'string') {
+      out[key] = clipCodePoints(redactText(value, options), AUDIT_DETAILS_MAX_VALUE_CHARS)
+    } else if (
+      Array.isArray(value) &&
+      value.length <= 32 &&
+      value.every((item) => typeof item === 'string' || typeof item === 'number' || typeof item === 'boolean')
+    ) {
+      out[key] = value.map((item) => (typeof item === 'string' ? clipCodePoints(redactText(item, options), AUDIT_DETAILS_MAX_VALUE_CHARS) : item))
+    } else {
+      throw new RuntimeStoreError('invalid_audit_details', `audit details.${key} must be a short scalar or string list`)
+    }
+  }
+  return Object.keys(out).length === 0 ? undefined : out
+}
+
+/** 展示用 argsSummary 派生：先拒硬禁止键，再无截断脱敏（≤8KiB，超限包装 truncated）。 */
+export function deriveArgsSummary(args: Readonly<Record<string, unknown>>, options?: RedactionMaskOptions): Record<string, unknown> {
+  assertNoForbiddenKeys(args, 'args')
+  return redactArguments(args, options)
+}
+
+export function parseJsonColumn<T>(text: string | null | undefined): T | undefined {
+  if (text === null || text === undefined) return undefined
+  return JSON.parse(text) as T
+}

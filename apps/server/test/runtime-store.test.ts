@@ -1,0 +1,1814 @@
+import { createHash } from 'node:crypto'
+import { mkdtempSync, rmSync, existsSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+
+import {
+  createRuntimeStore,
+  openRuntimeStore,
+  requestBodyDigest,
+  RUNTIME_TABLES,
+  type RuntimeStore,
+  type RuntimeStoreLogger,
+  type SessionEntryDraft,
+} from '../src/store/index.js'
+import { DatabaseLockedError, acquireDatabaseLock } from '../src/db-lock.js'
+import { initSchema } from '../src/store/sqlite/schema.js'
+
+const ACTOR = 'actor_a'
+const OTHER = 'actor_b'
+const T0 = '2026-01-01T00:00:00.000Z'
+const T1 = '2026-01-01T00:00:01.000Z'
+const T2 = '2026-01-01T00:00:02.000Z'
+const T3 = '2026-01-01T00:00:03.000Z'
+const T4 = '2026-01-01T00:00:04.000Z'
+const EXPIRES = '2026-01-01T00:10:00.000Z'
+
+function codeOf(fn: () => unknown): string {
+  try {
+    fn()
+  } catch (error) {
+    return String((error as { code?: unknown }).code ?? 'NO_CODE')
+  }
+  throw new Error('expected function to throw')
+}
+
+const tempDirs: string[] = []
+function tempDbPath(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), `lodestar-${prefix}-`))
+  tempDirs.push(dir)
+  return join(dir, 'runtime.db')
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop() as string
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+  }
+})
+
+describe('runtime store: schema isolation, lock and reopen', () => {
+  it('creates only runtime_* tables on a fresh file database and never creates legacy tables', () => {
+    const path = tempDbPath('fresh')
+    const store = openRuntimeStore(path)
+    try {
+      const db = new DatabaseSync(path)
+      const tables = (db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name`).all() as unknown as { name: string }[]).map(
+        (row) => row.name
+      )
+      expect(tables.length).toBeGreaterThanOrEqual(13)
+      expect(tables.every((name) => name.startsWith('runtime_'))).toBe(true)
+      for (const legacy of ['runs', 'run_events', 'tool_invocations', 'items', 'conversations']) {
+        expect(tables).not.toContain(legacy)
+      }
+      db.close()
+    } finally {
+      store.close()
+    }
+  })
+
+  it('creates no proof/secret/authorization/confirmationSecret columns on any runtime table', () => {
+    const path = tempDbPath('columns')
+    const store = openRuntimeStore(path)
+    store.close()
+    const db = new DatabaseSync(path)
+    try {
+      const forbidden = [
+        'proof',
+        'proof_token',
+        'proofToken',
+        'operation_proof',
+        'operationProofBinding',
+        'confirmation_secret',
+        'confirmationSecret',
+        'authorization',
+        'Authorization',
+        'secret',
+        'password',
+        'token',
+        'credentials',
+        'secret_form_values',
+      ]
+      for (const table of RUNTIME_TABLES) {
+        const cols = (db.prepare(`PRAGMA table_info(${table})`).all() as unknown as { name: string }[]).map((row) => row.name)
+        expect(cols.length).toBeGreaterThan(0)
+        for (const col of cols) expect(forbidden).not.toContain(col)
+      }
+      // `secret_fields` 只存 secret:true 字段路径清单（非值）；值只在 execution_args / values_internal 两个内部列
+      const opCols = (db.prepare(`PRAGMA table_info(runtime_operations)`).all() as unknown as { name: string }[]).map((row) => row.name)
+      expect(opCols).toContain('secret_fields')
+      expect(opCols).not.toContain('secret_values')
+    } finally {
+      db.close()
+    }
+  })
+
+  it('leaves a full legacy 0.3.x database byte-identical, adds no legacy FK and never exposes old canary rows', () => {
+    const path = tempDbPath('legacy')
+    const LEGACY_TABLES = ['runs', 'run_events', 'tool_invocations', 'items', 'conversations']
+    const CANARY = 'LegacyCanary#1'
+    const OUT_CANARY = 'LegacyOutCanary#1'
+
+    // 用旧 schema 模块构造 0.3.x 形状旧库并灌入数据（含 items.payload.arguments 原文金丝雀）
+    const seed = new DatabaseSync(path)
+    initSchema(seed, 5000, () => {
+      throw new Error('onDestructive must never be called by runtime store open')
+    })
+    seed.exec(`INSERT INTO conversations (id, actor_id, title, created_at) VALUES ('legacy-conv', 'legacy-actor', '旧会话', '2025-01-01T00:00:00.000Z')`)
+    seed.exec(
+      `INSERT INTO runs (id, conversation_id, actor_id, status, created_at) VALUES ('legacy-run-1', 'legacy-conv', 'legacy-actor', 'running', '2025-01-01T00:00:00.000Z')`
+    )
+    seed.exec(
+      `INSERT INTO run_events (run_id, seq, type, at, payload) VALUES ('legacy-run-1', 1, 'run.status', '2025-01-01T00:00:01.000Z', '{"status":"running"}')`
+    )
+    seed.exec(
+      `INSERT INTO tool_invocations (id, run_id, tool, args_hash, ok, elapsed_ms, created_at, input_payload, output_payload) VALUES ('legacy-inv-1', 'legacy-run-1', 'device.restart', 'hash1', 1, 12, '2025-01-01T00:00:02.000Z', '{"password":"${CANARY}"}', '{"text":"${OUT_CANARY}"}')`
+    )
+    seed.exec(
+      `INSERT INTO items (id, conversation_id, run_id, seq, type, role, payload, created_at) VALUES ('legacy-item-1', 'legacy-conv', 'legacy-run-1', 1, 'function_call', 'assistant', '{"name":"device.restart","arguments":{"password":"${CANARY}"}}', 1735689600000)`
+    )
+    seed.close()
+
+    // 旧表逐行 hash + 行数 + 旧 sqlite_master 对象（不含 runtime_* 新对象）快照
+    const snapshot = (): Record<string, { count: number; hash: string }> => {
+      const db = new DatabaseSync(path)
+      const out: Record<string, { count: number; hash: string }> = {}
+      for (const table of LEGACY_TABLES) {
+        const rows = db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all()
+        out[table] = { count: rows.length, hash: createHash('sha256').update(JSON.stringify(rows)).digest('hex') }
+      }
+      const master = db.prepare(`SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name NOT LIKE '%runtime_%' ORDER BY type, name`).all()
+      out['legacy_objects'] = { count: master.length, hash: createHash('sha256').update(JSON.stringify(master)).digest('hex') }
+      db.close()
+      return out
+    }
+
+    const before = snapshot()
+    const store = openRuntimeStore(path)
+    try {
+      expect(codeOf(() => store.getRun(ACTOR, 'run_new'))).toBe('not_found')
+      // 旧 run 不可被新 API 读到（not_found 而非 not_owned，说明新仓储只查新表）
+      expect(codeOf(() => store.getRun('legacy-actor', 'legacy-run-1'))).toBe('not_found')
+      // 新路径写新 run + 事件 + operation + 审计
+      store.createRun(ACTOR, { id: 'run_new', conversationId: 'conv_new', createdAt: T0 })
+      store.createOperation(ACTOR, {
+        id: 'op_new',
+        runId: 'run_new',
+        toolName: 'business.query',
+        toolKind: 'business.query',
+        riskLevel: 'R0',
+        argsRaw: {},
+        createdAt: T0,
+      })
+      store.appendAudit(ACTOR, {
+        id: 'aud_new',
+        runId: 'run_new',
+        operationId: 'op_new',
+        inputVersion: 1,
+        createdAt: T0,
+        at: T0,
+        outbound: false,
+        ok: true,
+        inputHash: 'h-new',
+        elapsedMs: 1,
+      })
+      const snapshotView = store.getRunSnapshot(ACTOR, 'run_new')
+      const replay = store.readRunEvents(ACTOR, 'run_new')
+      expect(replay.events.length).toBeGreaterThan(0)
+      const serialized = JSON.stringify(snapshotView) + JSON.stringify(replay) + JSON.stringify(store.getRun(ACTOR, 'run_new'))
+      expect(serialized).not.toContain(CANARY)
+      expect(serialized).not.toContain(OUT_CANARY)
+      // 旧敏感原文也没有被复制进新表
+      expect(serialized).not.toContain('legacy-run-1')
+    } finally {
+      store.close()
+    }
+
+    // 旧表逐行/行数/旧对象与写入前完全一致
+    expect(snapshot()).toEqual(before)
+
+    const check = new DatabaseSync(path)
+    try {
+      const runtimeTables = (
+        check.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'runtime_%' ORDER BY name`).all() as unknown as { name: string }[]
+      ).map((row) => row.name)
+      expect(runtimeTables).toContain('runtime_runs')
+      // 新表 FK 全部指向新表，无一指向旧表
+      for (const table of runtimeTables) {
+        const fks = check.prepare(`PRAGMA foreign_key_list(${table})`).all() as unknown as { table: string }[]
+        for (const fk of fks) expect(LEGACY_TABLES).not.toContain(fk.table)
+      }
+      // 新表里也没有旧金丝雀原文
+      for (const table of runtimeTables) {
+        const rows = check.prepare(`SELECT * FROM ${table}`).all()
+        expect(JSON.stringify(rows)).not.toContain(CANARY)
+        expect(JSON.stringify(rows)).not.toContain(OUT_CANARY)
+      }
+    } finally {
+      check.close()
+    }
+  })
+
+  it('holds the single-instance <db>.lock for the store lifetime and releases it on close', () => {
+    const path = tempDbPath('lock')
+    const first = openRuntimeStore(path)
+    expect(existsSync(`${path}.lock`)).toBe(true)
+    try {
+      expect(codeOf(() => openRuntimeStore(path))).toBe('DATABASE_LOCKED')
+      let caught: unknown
+      try {
+        acquireDatabaseLock(path)
+      } catch (error) {
+        caught = error
+      }
+      expect(caught).toBeInstanceOf(DatabaseLockedError)
+    } finally {
+      first.close()
+    }
+    expect(existsSync(`${path}.lock`)).toBe(false)
+    const second = openRuntimeStore(path)
+    second.close()
+  })
+
+  it('persists data across close/reopen and keeps default busy_timeout on the connection', () => {
+    const path = tempDbPath('persist')
+    const first = openRuntimeStore(path)
+    first.createRun(ACTOR, { id: 'run_1', conversationId: 'conv_1', createdAt: T0 })
+    first.updateRunStatus(ACTOR, 'run_1', { status: 'running', at: T1 })
+    first.close()
+    const second = openRuntimeStore(path)
+    try {
+      const run = second.getRun(ACTOR, 'run_1')
+      expect(run.status).toBe('running')
+      expect(run.startedAt).toBe(T1)
+      expect(run.lastEventSeq).toBe(2)
+    } finally {
+      second.close()
+    }
+    const raw = new DatabaseSync(path)
+    const journal = raw.prepare('PRAGMA journal_mode').get() as unknown as { journal_mode: string }
+    // store 从不设置/改写 journal_mode（不把旧库切到 WAL）
+    expect(String(journal.journal_mode).toLowerCase()).toBe('delete')
+    raw.close()
+  })
+})
+
+describe('runtime store: runs', () => {
+  let store: RuntimeStore
+  beforeEach(() => {
+    store = openRuntimeStore(':memory:')
+  })
+  afterEach(() => {
+    store.close()
+  })
+
+  it('creates a queued run with seq 1 run.status event and no null keys', () => {
+    const { run, event } = store.createRun(ACTOR, { id: 'run_1', createdAt: T0 })
+    expect(run).toEqual({
+      id: 'run_1',
+      actorId: ACTOR,
+      status: 'queued',
+      createdAt: T0,
+      updatedAt: T0,
+      waitingCount: 0,
+      lastEventSeq: 1,
+    })
+    expect('conversationId' in run).toBe(false)
+    expect('startedAt' in run).toBe(false)
+    expect('endedAt' in run).toBe(false)
+    expect('failure' in run).toBe(false)
+    expect(event).toEqual({ v: 2, seq: 1, runId: 'run_1', type: 'run.status', at: T0, payload: { status: 'queued', waitingCount: 0 } })
+  })
+
+  it('enforces ownership with distinguishable not_found / not_owned and never leaks another actor view', () => {
+    store.createRun(ACTOR, { id: 'run_1', createdAt: T0 })
+    expect(codeOf(() => store.getRun(OTHER, 'run_1'))).toBe('not_owned')
+    expect(codeOf(() => store.getRun(ACTOR, 'run_missing'))).toBe('not_found')
+    expect(codeOf(() => store.getRunSnapshot(OTHER, 'run_1'))).toBe('not_owned')
+    expect(codeOf(() => store.updateRunStatus(OTHER, 'run_1', { status: 'running', at: T1 }))).toBe('not_owned')
+  })
+
+  it('allows only one active run per conversation and permits a new one after terminal', () => {
+    store.createRun(ACTOR, { id: 'run_1', conversationId: 'conv_1', createdAt: T0 })
+    expect(codeOf(() => store.createRun(ACTOR, { id: 'run_2', conversationId: 'conv_1', createdAt: T1 }))).toBe('active_run_exists')
+    // 不同会话互不影响
+    store.createRun(ACTOR, { id: 'run_3', conversationId: 'conv_2', createdAt: T1 })
+    expect(codeOf(() => store.createRun(OTHER, { id: 'run_x', conversationId: 'conv_1', createdAt: T1 }))).toBe('not_owned')
+    store.updateRunStatus(ACTOR, 'run_1', { status: 'completed', answer: '完成', at: T2 })
+    const next = store.createRun(ACTOR, { id: 'run_2', conversationId: 'conv_1', createdAt: T3 })
+    expect(next.run.status).toBe('queued')
+    expect(next.event.seq).toBe(1)
+  })
+
+  it('transitions non-terminal statuses, emits run.finished once and rejects terminal rewrites', () => {
+    store.createRun(ACTOR, { id: 'run_1', conversationId: 'conv_1', createdAt: T0 })
+    const running = store.updateRunStatus(ACTOR, 'run_1', { status: 'running', at: T1 })
+    expect(running.run.startedAt).toBe(T1)
+    expect(running.event.type).toBe('run.status')
+    const waiting = store.updateRunStatus(ACTOR, 'run_1', { status: 'waiting', at: T2, cancelRequestedAt: T2 })
+    expect(waiting.run.cancelRequestedAt).toBe(T2)
+    expect(waiting.event.payload).toEqual({ status: 'waiting', waitingCount: 0, cancelRequestedAt: T2 })
+    const completed = store.updateRunStatus(ACTOR, 'run_1', { status: 'completed', answer: '最终答复', at: T3 })
+    expect(completed.run.status).toBe('completed')
+    expect(completed.run.answer).toBe('最终答复')
+    expect(completed.run.endedAt).toBe(T3)
+    expect(completed.run.cancelRequestedAt).toBe(T2)
+    expect(completed.event.type).toBe('run.finished')
+    expect(completed.event.payload).toEqual({ status: 'completed', answer: '最终答复', cancelRequestedAt: T2 })
+    expect(codeOf(() => store.updateRunStatus(ACTOR, 'run_1', { status: 'cancelled', at: T4 }))).toBe('run_terminal')
+    expect(completed.run.lastEventSeq).toBe(4)
+    expect(store.readRunEvents(ACTOR, 'run_1').events.map((event) => event.seq)).toEqual([1, 2, 3, 4])
+  })
+
+  it('validates failure shape and keeps cancelRequestedAt through terminal states', () => {
+    store.createRun(ACTOR, { id: 'run_1', conversationId: 'conv_1', createdAt: T0 })
+    expect(codeOf(() => store.updateRunStatus(ACTOR, 'run_1', { status: 'failed', at: T1 }))).toBe('invalid_input')
+    expect(
+      codeOf(() => store.updateRunStatus(ACTOR, 'run_1', { status: 'completed', failure: { code: 'INTERNAL', message: 'x', retryable: false }, at: T1 }))
+    ).toBe('invalid_input')
+    expect(codeOf(() => store.updateRunStatus(ACTOR, 'run_1', { status: 'running', answer: 'x', at: T1 }))).toBe('invalid_input')
+    const failed = store.updateRunStatus(ACTOR, 'run_1', {
+      status: 'failed',
+      at: T2,
+      cancelRequestedAt: T1,
+      failure: { code: 'UPSTREAM_UNAVAILABLE', message: '上游不可达', retryable: true },
+    })
+    expect(failed.run.failure).toEqual({ code: 'UPSTREAM_UNAVAILABLE', message: '上游不可达', retryable: true })
+    expect(failed.event.payload).toEqual({
+      status: 'failed',
+      failure: { code: 'UPSTREAM_UNAVAILABLE', message: '上游不可达', retryable: true },
+      cancelRequestedAt: T1,
+    })
+  })
+})
+
+describe('runtime store: operations, CAS and unknown blocking', () => {
+  let store: RuntimeStore
+  beforeEach(() => {
+    store = openRuntimeStore(':memory:')
+  })
+  afterEach(() => {
+    store.close()
+  })
+
+  function seedRun(): void {
+    store.createRun(ACTOR, { id: 'run_1', conversationId: 'conv_1', createdAt: T0 })
+  }
+
+  it('stores raw args only internally while argsSummary, events and logs stay redacted; argsDigest is never public', () => {
+    seedRun()
+    const created = store.createOperation(ACTOR, {
+      id: 'op_1',
+      runId: 'run_1',
+      toolName: 'device.restart',
+      toolKind: 'device.command',
+      riskLevel: 'R2',
+      argsRaw: { deviceId: 'd1', password: 'RawSecret#1', note: 'call 13800138000' },
+      argsDigest: 'a'.repeat(64),
+      createdAt: T1,
+    })
+    expect(created.operation.status).toBe('ready')
+    expect(created.operation.inputVersion).toBe(1)
+    expect(created.operation.argsDigest).toBeUndefined()
+    expect(JSON.stringify(created.operation)).not.toContain('RawSecret#1')
+    expect(JSON.stringify(created.event)).not.toContain('RawSecret#1')
+    expect(JSON.stringify(created.event)).not.toContain('13800138000')
+    expect(created.operation.argsSummary?.password).toBe('***')
+    expect(String(created.operation.argsSummary?.note)).not.toContain('13800138000')
+    expect(store.readOperationExecutionArgs(ACTOR, 'run_1', 'op_1')).toEqual({
+      deviceId: 'd1',
+      password: 'RawSecret#1',
+      note: 'call 13800138000',
+    })
+    expect(codeOf(() => store.readOperationExecutionArgs(OTHER, 'run_1', 'op_1'))).toBe('not_owned')
+    expect(
+      codeOf(() =>
+        store.createOperation(ACTOR, { id: 'op_bad', runId: 'run_1', toolName: 'x', toolKind: 'business.query', argsRaw: { proof: 'p' }, createdAt: T1 })
+      )
+    ).toBe('invalid_input')
+    expect(
+      codeOf(() =>
+        store.createOperation(ACTOR, {
+          id: 'op_bad2',
+          runId: 'run_1',
+          toolName: 'x',
+          toolKind: 'business.query',
+          argsRaw: { nested: { Authorization: 'Bearer z' } },
+          createdAt: T1,
+        })
+      )
+    ).toBe('invalid_input')
+  })
+
+  it('omits riskLevel key for unknown tools and never fills R0', () => {
+    seedRun()
+    const { operation } = store.createOperation(ACTOR, {
+      id: 'op_u',
+      runId: 'run_1',
+      toolName: 'custom.thing',
+      toolKind: 'business.command',
+      argsRaw: {},
+      createdAt: T1,
+    })
+    expect('riskLevel' in operation).toBe(false)
+    const snap = store.getRunSnapshot(ACTOR, 'run_1')
+    expect('riskLevel' in (snap.operations[0] ?? {})).toBe(false)
+  })
+
+  it('claims ready -> dispatching atomically once and never re-queues dispatching or unknown', () => {
+    seedRun()
+    store.createOperation(ACTOR, { id: 'op_1', runId: 'run_1', toolName: 't', toolKind: 'business.query', riskLevel: 'R0', argsRaw: {}, createdAt: T1 })
+    const claimed = store.claimOperation(ACTOR, 'run_1', 'op_1', T1)
+    expect(claimed.operation.status).toBe('dispatching')
+    expect(claimed.event.type).toBe('operation.updated')
+    expect(codeOf(() => store.claimOperation(ACTOR, 'run_1', 'op_1', T2))).toBe('operation_not_dispatchable')
+    const settled = store.settleOperation(ACTOR, 'run_1', 'op_1', { at: T2, outcome: { kind: 'succeeded', outbound: true } })
+    expect(settled.operation.status).toBe('succeeded')
+    expect(codeOf(() => store.claimOperation(ACTOR, 'run_1', 'op_1', T3))).toBe('operation_not_dispatchable')
+  })
+
+  it('keeps dispatching and unknown operations untouched across close/reopen and never re-dispatches them', () => {
+    const path = tempDbPath('reopen-ops')
+    const first = openRuntimeStore(path)
+    first.createRun(ACTOR, { id: 'run_1', conversationId: 'conv_1', createdAt: T0 })
+    first.createOperation(ACTOR, { id: 'op_d', runId: 'run_1', toolName: 't1', toolKind: 'business.query', riskLevel: 'R0', argsRaw: {}, createdAt: T1 })
+    first.claimOperation(ACTOR, 'run_1', 'op_d', T1)
+    first.createOperation(ACTOR, {
+      id: 'op_u',
+      runId: 'run_1',
+      toolName: 'device.restart',
+      toolKind: 'device.command',
+      riskLevel: 'R3',
+      argsRaw: {},
+      createdAt: T1,
+    })
+    first.claimOperation(ACTOR, 'run_1', 'op_u', T1)
+    first.settleOperation(ACTOR, 'run_1', 'op_u', { at: T2, outcome: { kind: 'unknown', outbound: true, reason: 'transport_lost' } })
+    const seqBefore = first.getRun(ACTOR, 'run_1').lastEventSeq
+    first.close()
+
+    const second = openRuntimeStore(path)
+    try {
+      // 重启/重复打开不改写状态：dispatching 仍是 dispatching，unknown 仍是 unknown
+      expect(second.getOperation(ACTOR, 'run_1', 'op_d').status).toBe('dispatching')
+      expect(second.getOperation(ACTOR, 'run_1', 'op_u').status).toBe('unknown')
+      expect(second.getRun(ACTOR, 'run_1').lastEventSeq).toBe(seqBefore)
+      // 二者都不可被重新领取，也不产生新事件
+      expect(codeOf(() => second.claimOperation(ACTOR, 'run_1', 'op_d', T3))).toBe('operation_not_dispatchable')
+      expect(codeOf(() => second.claimOperation(ACTOR, 'run_1', 'op_u', T3))).toBe('operation_not_dispatchable')
+      expect(second.getRun(ACTOR, 'run_1').lastEventSeq).toBe(seqBefore)
+      // unknown 不可直接结算为终态，也不能让 run completed
+      expect(codeOf(() => second.settleOperation(ACTOR, 'run_1', 'op_u', { at: T3, outcome: { kind: 'succeeded', outbound: true } }))).toBe(
+        'operation_unknown_state'
+      )
+      expect(codeOf(() => second.updateRunStatus(ACTOR, 'run_1', { status: 'completed', answer: 'ok', at: T3 }))).toBe('run_blocked_by_unknown')
+      // 仍持有证据的 dispatching 操作可在重开后经正常结算落终态（不重投）
+      const settled = second.settleOperation(ACTOR, 'run_1', 'op_d', { at: T3, outcome: { kind: 'succeeded', outbound: true } })
+      expect(settled.operation.status).toBe('succeeded')
+      // unknown 只能凭同操作证据补记转终态
+      const evidence = second.recordToolEvidence(ACTOR, {
+        id: 'ev_reopen',
+        runId: 'run_1',
+        operationId: 'op_u',
+        inputVersion: 1,
+        kind: 'recovery',
+        ok: true,
+        outbound: true,
+        summary: '人工核验：设备重启已完成',
+        createdAt: T3,
+      })
+      const resolved = second.resolveUnknownOperation(ACTOR, 'run_1', 'op_u', {
+        at: T4,
+        evidenceId: evidence.id,
+        outcome: { kind: 'succeeded', outbound: true },
+      })
+      expect(resolved.operation.status).toBe('succeeded')
+    } finally {
+      second.close()
+    }
+  })
+
+  it('settles dispatching operations with sanitized bounded results and rejects invalid outcomes', () => {
+    seedRun()
+    store.createOperation(ACTOR, { id: 'op_1', runId: 'run_1', toolName: 't', toolKind: 'business.query', riskLevel: 'R0', argsRaw: {}, createdAt: T1 })
+    expect(codeOf(() => store.settleOperation(ACTOR, 'run_1', 'op_1', { at: T2, outcome: { kind: 'succeeded', outbound: true } }))).toBe(
+      'operation_not_settleable'
+    )
+    store.claimOperation(ACTOR, 'run_1', 'op_1', T1)
+    expect(
+      codeOf(() =>
+        store.settleOperation(ACTOR, 'run_1', 'op_1', {
+          at: T2,
+          outcome: { kind: 'failed', outbound: true, code: 'OPERATION_OUTCOME_UNKNOWN', reason: 'x', retryable: false },
+        })
+      )
+    ).toBe('invalid_input')
+    expect(codeOf(() => store.settleOperation(ACTOR, 'run_1', 'op_1', { at: T2, outcome: { kind: 'succeeded', outbound: false } as never }))).toBe(
+      'invalid_input'
+    )
+    const bigSummary = `${'A'.repeat(9000)} 13800138000`
+    const settled = store.settleOperation(ACTOR, 'run_1', 'op_1', {
+      at: T2,
+      outcome: { kind: 'succeeded', outbound: true, auditId: 'aud_1' },
+      result: { summary: bigSummary, elapsedMs: 15, waitMs: 3 },
+    })
+    expect(settled.operation.status).toBe('succeeded')
+    const outcome = settled.operation.outcome
+    expect(outcome?.kind).toBe('succeeded')
+    if (outcome?.kind === 'succeeded') {
+      expect(outcome.auditId).toBe('aud_1')
+      expect(Buffer.byteLength(outcome.result?.summary ?? '', 'utf8')).toBeLessThanOrEqual(8 * 1024)
+      expect(outcome.result?.summary?.endsWith('…（截断）')).toBe(true)
+      expect(outcome.result?.summary).not.toContain('13800138000')
+      expect(outcome.result?.elapsedMs).toBe(15)
+    }
+    expect(codeOf(() => store.settleOperation(ACTOR, 'run_1', 'op_1', { at: T3, outcome: { kind: 'cancelled', outbound: false } }))).toBe(
+      'operation_not_settleable'
+    )
+  })
+
+  it('blocks run completion while an unknown operation is unresolved and only accepts evidence-backed terminal outcomes', () => {
+    seedRun()
+    store.createOperation(ACTOR, {
+      id: 'op_u',
+      runId: 'run_1',
+      toolName: 'device.restart',
+      toolKind: 'device.command',
+      riskLevel: 'R3',
+      argsRaw: { deviceId: 'd1' },
+      createdAt: T1,
+    })
+    store.claimOperation(ACTOR, 'run_1', 'op_u', T1)
+    const unknown = store.settleOperation(ACTOR, 'run_1', 'op_u', { at: T2, outcome: { kind: 'unknown', outbound: true, reason: 'transport_lost' } })
+    expect(unknown.operation.status).toBe('unknown')
+    expect(unknown.operation.outcome).toEqual({ kind: 'unknown', outbound: true, reason: 'transport_lost' })
+    expect(codeOf(() => store.claimOperation(ACTOR, 'run_1', 'op_u', T3))).toBe('operation_not_dispatchable')
+    expect(
+      codeOf(() =>
+        store.settleOperation(ACTOR, 'run_1', 'op_u', { at: T3, outcome: { kind: 'failed', outbound: true, code: 'TIMEOUT', reason: 'x', retryable: false } })
+      )
+    ).toBe('operation_unknown_state')
+    expect(codeOf(() => store.updateRunStatus(ACTOR, 'run_1', { status: 'completed', answer: 'ok', at: T3 }))).toBe('run_blocked_by_unknown')
+    expect(
+      codeOf(() =>
+        store.updateRunStatus(ACTOR, 'run_1', { status: 'failed', failure: { code: 'UPSTREAM_UNAVAILABLE', message: 'x', retryable: true }, at: T3 })
+      )
+    ).toBe('run_blocked_by_unknown')
+    expect(
+      codeOf(() =>
+        store.updateRunStatus(ACTOR, 'run_1', {
+          status: 'failed',
+          failure: { code: 'OPERATION_OUTCOME_UNKNOWN', message: '无法核验', retryable: true },
+          at: T3,
+        })
+      )
+    ).toBe('invalid_input')
+
+    // 缺少证据 → 不可转终态
+    expect(
+      codeOf(() => store.resolveUnknownOperation(ACTOR, 'run_1', 'op_u', { at: T3, evidenceId: 'ev_missing', outcome: { kind: 'succeeded', outbound: true } }))
+    ).toBe('evidence_required')
+    // 其它操作的证据也不行
+    store.createOperation(ACTOR, { id: 'op_other', runId: 'run_1', toolName: 't', toolKind: 'business.query', argsRaw: {}, createdAt: T1 })
+    const otherEvidence = store.recordToolEvidence(ACTOR, {
+      id: 'ev_other',
+      runId: 'run_1',
+      operationId: 'op_other',
+      inputVersion: 1,
+      kind: 'result',
+      ok: true,
+      outbound: true,
+      createdAt: T3,
+    })
+    expect(
+      codeOf(() =>
+        store.resolveUnknownOperation(ACTOR, 'run_1', 'op_u', { at: T3, evidenceId: otherEvidence.id, outcome: { kind: 'succeeded', outbound: true } })
+      )
+    ).toBe('evidence_required')
+
+    const evidence = store.recordToolEvidence(ACTOR, {
+      id: 'ev_1',
+      runId: 'run_1',
+      operationId: 'op_u',
+      inputVersion: 1,
+      kind: 'recovery',
+      ok: true,
+      outbound: true,
+      summary: '人工核验：设备重启已完成',
+      createdAt: T3,
+    })
+    expect(evidence.truncated).toBe(false)
+    const resolved = store.resolveUnknownOperation(ACTOR, 'run_1', 'op_u', {
+      at: T4,
+      evidenceId: 'ev_1',
+      outcome: { kind: 'failed', outbound: true, code: 'TIMEOUT', reason: '核验为超时', retryable: false },
+    })
+    expect(resolved.operation.status).toBe('failed')
+    expect(resolved.operation.outcome).toEqual({ kind: 'failed', outbound: true, code: 'TIMEOUT', reason: '核验为超时', retryable: false })
+    // 二次补记被拒绝
+    expect(
+      codeOf(() => store.resolveUnknownOperation(ACTOR, 'run_1', 'op_u', { at: T4, evidenceId: 'ev_1', outcome: { kind: 'cancelled', outbound: false } }))
+    ).toBe('operation_not_settleable')
+    const completed = store.updateRunStatus(ACTOR, 'run_1', { status: 'completed', answer: '已核验', at: T4 })
+    expect(completed.run.status).toBe('completed')
+  })
+
+  it('permits the OPERATION_OUTCOME_UNKNOWN terminal failure for unresolved unknown operations', () => {
+    seedRun()
+    store.createOperation(ACTOR, {
+      id: 'op_u',
+      runId: 'run_1',
+      toolName: 'device.restart',
+      toolKind: 'device.command',
+      riskLevel: 'R3',
+      argsRaw: {},
+      createdAt: T1,
+    })
+    store.claimOperation(ACTOR, 'run_1', 'op_u', T1)
+    store.settleOperation(ACTOR, 'run_1', 'op_u', { at: T2, outcome: { kind: 'unknown', outbound: true, reason: 'response_unverifiable' } })
+    const failed = store.updateRunStatus(ACTOR, 'run_1', {
+      status: 'failed',
+      at: T3,
+      failure: { code: 'OPERATION_OUTCOME_UNKNOWN', message: '无法核验写操作结果', retryable: false },
+    })
+    expect(failed.run.status).toBe('failed')
+    expect(failed.run.failure).toEqual({ code: 'OPERATION_OUTCOME_UNKNOWN', message: '无法核验写操作结果', retryable: false })
+    // 未知操作本身仍保持 unknown（永不自动映射为 failed）
+    expect(store.getOperation(ACTOR, 'run_1', 'op_u').status).toBe('unknown')
+  })
+})
+
+describe('runtime store: approval waits and decisions', () => {
+  let store: RuntimeStore
+  beforeEach(() => {
+    store = openRuntimeStore(':memory:')
+  })
+  afterEach(() => {
+    store.close()
+  })
+
+  function seedApprovalOp(opId = 'op_1', risk: 'R2' | undefined = 'R2'): void {
+    store.createRun(ACTOR, { id: 'run_1', conversationId: 'conv_1', createdAt: T0 })
+    store.createOperation(ACTOR, {
+      id: opId,
+      runId: 'run_1',
+      toolName: 'device.restart',
+      toolKind: 'device.command',
+      ...(risk === undefined ? {} : { riskLevel: risk }),
+      status: 'awaiting_approval',
+      argsRaw: { deviceId: 'd1', password: 'ApprovalSecret#1' },
+      createdAt: T1,
+    })
+  }
+
+  function openApproval(waitId = 'wait_1', opId = 'op_1') {
+    return store.openWait(ACTOR, {
+      id: waitId,
+      runId: 'run_1',
+      operationId: opId,
+      kind: 'approval',
+      createdAt: T1,
+      expiresAt: EXPIRES,
+      summary: '将重启设备 d1，请联系 13800138000 确认',
+      argsRedacted: { deviceId: 'd1', password: 'ApprovalSecret#1' },
+      card: 'transition',
+    })
+  }
+
+  it('opens an approval wait bound to the operation version with redacted summary/args and emits wait.opened + operation.updated', () => {
+    seedApprovalOp()
+    const opened = openApproval()
+    expect(opened.wait.kind).toBe('approval')
+    if (opened.wait.kind === 'approval') {
+      expect(opened.wait.status).toBe('open')
+      expect(opened.wait.inputVersion).toBe(1)
+      expect(opened.wait.decisionRule).toBe('single_actor')
+      expect(opened.wait.card).toBe('transition')
+      expect(opened.wait.summary).not.toContain('13800138000')
+      expect(opened.wait.argsRedacted.password).toBe('***')
+      expect(JSON.stringify(opened.wait)).not.toContain('ApprovalSecret#1')
+    }
+    expect(opened.operation.status).toBe('awaiting_approval')
+    expect(opened.operation.waitId).toBe('wait_1')
+    expect(opened.events.map((event) => event.type)).toEqual(['wait.opened', 'operation.updated'])
+    expect(opened.events.map((event) => event.seq)).toEqual([3, 4])
+    expect(store.getRun(ACTOR, 'run_1').waitingCount).toBe(1)
+    expect(JSON.stringify(store.readRunEvents(ACTOR, 'run_1').events)).not.toContain('ApprovalSecret#1')
+    // 同 operation 第二个 open wait 拒绝
+    expect(codeOf(() => openApproval('wait_2'))).toBe('conflict')
+  })
+
+  it('rejects approval wait opening when the operation has no riskLevel', () => {
+    seedApprovalOp('op_1')
+    store.createRun(ACTOR, { id: 'run_2', conversationId: 'conv_2', createdAt: T0 })
+    store.createOperation(ACTOR, {
+      id: 'op_unknown_risk',
+      runId: 'run_2',
+      toolName: 'custom.thing',
+      toolKind: 'business.command',
+      status: 'awaiting_approval',
+      argsRaw: {},
+      createdAt: T1,
+    })
+    expect(
+      codeOf(() =>
+        store.openWait(ACTOR, {
+          id: 'wait_x',
+          runId: 'run_2',
+          operationId: 'op_unknown_risk',
+          kind: 'approval',
+          createdAt: T1,
+          expiresAt: EXPIRES,
+          summary: '需确认',
+          argsRedacted: {},
+        })
+      )
+    ).toBe('invalid_input')
+  })
+
+  it('records an immutable approve decision, releases the operation to ready and replays idempotently', () => {
+    seedApprovalOp()
+    openApproval()
+    expect(codeOf(() => store.decideWait(OTHER, 'run_1', 'wait_1', { decisionId: 'dec_x', action: 'approve', decidedAt: T2 }))).toBe('not_owned')
+    expect(codeOf(() => store.decideWait(ACTOR, 'run_1', 'wait_1', { decisionId: 'dec_bad', action: 'maybe' as never, decidedAt: T2 }))).toBe(
+      'invalid_decision'
+    )
+    const decided = store.decideWait(ACTOR, 'run_1', 'wait_1', { decisionId: 'dec_1', action: 'approve', actorName: '张三', decidedAt: T2 })
+    expect(decided.replayed).toBe(false)
+    expect(decided.decision).toEqual({
+      id: 'dec_1',
+      waitId: 'wait_1',
+      operationId: 'op_1',
+      inputVersion: 1,
+      action: 'approve',
+      actorId: ACTOR,
+      actorName: '张三',
+      decidedAt: T2,
+    })
+    expect('runId' in decided.decision).toBe(false)
+    expect('resumedRunId' in decided.decision).toBe(false)
+    expect(decided.wait.status).toBe('approved')
+    if (decided.wait.kind === 'approval') expect(decided.wait.decisionId).toBe('dec_1')
+    expect(decided.operation.status).toBe('ready')
+    expect(decided.operation.decisionId).toBe('dec_1')
+    expect(decided.operation.decisionActorId).toBe(ACTOR)
+    expect(decided.operation.waitId).toBeUndefined()
+    expect(decided.events.map((event) => event.type)).toEqual(['decision.recorded', 'wait.closed', 'operation.updated'])
+    expect(decided.events.map((event) => event.seq)).toEqual([5, 6, 7])
+    expect(store.getRun(ACTOR, 'run_1').waitingCount).toBe(0)
+
+    // 同决定重放：不追加事件、不重复落账
+    const replay = store.decideWait(ACTOR, 'run_1', 'wait_1', { decisionId: 'dec_1', action: 'approve', decidedAt: T3 })
+    expect(replay.replayed).toBe(true)
+    expect(replay.decision).toEqual(decided.decision)
+    expect(replay.events).toEqual([])
+    expect(store.getRun(ACTOR, 'run_1').lastEventSeq).toBe(7)
+    // 不同动作：不可变拒绝
+    expect(codeOf(() => store.decideWait(ACTOR, 'run_1', 'wait_1', { decisionId: 'dec_2', action: 'reject', decidedAt: T3 }))).toBe('wait_already_decided')
+    // 已放行的 ready 操作可领取
+    expect(store.claimOperation(ACTOR, 'run_1', 'op_1', T4).operation.status).toBe('dispatching')
+  })
+
+  it('maps reject decisions to operation rejected outcome carrying decisionId', () => {
+    seedApprovalOp()
+    openApproval()
+    const decided = store.decideWait(ACTOR, 'run_1', 'wait_1', { decisionId: 'dec_rej', action: 'reject', decidedAt: T2 })
+    expect(decided.wait.status).toBe('rejected')
+    expect(decided.operation.status).toBe('rejected')
+    expect(decided.operation.outcome).toEqual({ kind: 'rejected', outbound: false, decisionId: 'dec_rej' })
+    expect(decided.operation.decisionId).toBe('dec_rej')
+    expect(decided.operation.decisionActorId).toBe(ACTOR)
+    expect(decided.operation.waitId).toBeUndefined()
+    expect(codeOf(() => store.claimOperation(ACTOR, 'run_1', 'op_1', T3))).toBe('operation_not_dispatchable')
+    const replay = store.decideWait(ACTOR, 'run_1', 'wait_1', { decisionId: 'dec_rej', action: 'reject', decidedAt: T4 })
+    expect(replay.replayed).toBe(true)
+    expect(replay.events).toEqual([])
+  })
+
+  it('closes waits as expired/cancelled with CAS, maps operation outcomes and rejects late decisions', () => {
+    seedApprovalOp()
+    openApproval()
+    const expired = store.closeWait(ACTOR, 'run_1', 'wait_1', { status: 'expired', at: EXPIRES })
+    expect(expired.wait.status).toBe('expired')
+    expect(expired.wait.resolvedAt).toBe(EXPIRES)
+    expect(expired.operation.status).toBe('expired')
+    expect(expired.operation.outcome).toEqual({ kind: 'expired', outbound: false, waitId: 'wait_1' })
+    expect(expired.events.map((event) => event.type)).toEqual(['wait.closed', 'operation.updated'])
+    // 同终态重复 close：幂等无新事件
+    const again = store.closeWait(ACTOR, 'run_1', 'wait_1', { status: 'expired', at: T4 })
+    expect(again.events).toEqual([])
+    expect(codeOf(() => store.closeWait(ACTOR, 'run_1', 'wait_1', { status: 'cancelled', at: T4 }))).toBe('wait_expired')
+    expect(codeOf(() => store.decideWait(ACTOR, 'run_1', 'wait_1', { decisionId: 'dec_late', action: 'approve', decidedAt: T4 }))).toBe('wait_expired')
+
+    // cancelled 路径
+    store.createOperation(ACTOR, {
+      id: 'op_2',
+      runId: 'run_1',
+      toolName: 'device.restart',
+      toolKind: 'device.command',
+      riskLevel: 'R2',
+      status: 'awaiting_approval',
+      argsRaw: {},
+      createdAt: T2,
+    })
+    store.openWait(ACTOR, {
+      id: 'wait_2',
+      runId: 'run_1',
+      operationId: 'op_2',
+      kind: 'approval',
+      createdAt: T2,
+      expiresAt: EXPIRES,
+      summary: '二次确认',
+      argsRedacted: {},
+    })
+    const cancelled = store.closeWait(ACTOR, 'run_1', 'wait_2', { status: 'cancelled', at: T3 })
+    expect(cancelled.operation.status).toBe('cancelled')
+    expect(cancelled.operation.outcome).toEqual({ kind: 'cancelled', outbound: false })
+  })
+
+  it('expires approval decisions whose decidedAt is at or after expiresAt', () => {
+    seedApprovalOp()
+    openApproval()
+    expect(codeOf(() => store.decideWait(ACTOR, 'run_1', 'wait_1', { decisionId: 'dec_late', action: 'approve', decidedAt: EXPIRES }))).toBe('wait_expired')
+  })
+
+  it('rejects kind mismatches and invalid wait inputs', () => {
+    seedApprovalOp()
+    expect(
+      codeOf(() =>
+        store.openWait(ACTOR, {
+          id: 'wait_i',
+          runId: 'run_1',
+          operationId: 'op_1',
+          kind: 'input',
+          createdAt: T1,
+          expiresAt: EXPIRES,
+          form: { missing: [], fields: [] },
+        })
+      )
+    ).toBe('wait_kind_mismatch')
+    expect(
+      codeOf(() =>
+        store.openWait(ACTOR, {
+          id: 'wait_bad',
+          runId: 'run_1',
+          operationId: 'op_1',
+          kind: 'approval',
+          createdAt: T1,
+          expiresAt: T1,
+          summary: 'x',
+          argsRedacted: {},
+        })
+      )
+    ).toBe('invalid_input')
+    openApproval()
+    expect(codeOf(() => store.submitWaitInput(ACTOR, 'run_1', 'wait_1', { submissionId: 'inp_x', inputVersion: 1, values: {}, submittedAt: T2 }))).toBe(
+      'wait_kind_mismatch'
+    )
+  })
+})
+
+describe('runtime store: input waits, submissions and idempotency', () => {
+  let store: RuntimeStore
+  beforeEach(() => {
+    store = openRuntimeStore(':memory:')
+  })
+  afterEach(() => {
+    store.close()
+  })
+
+  function seedInputOp(): void {
+    store.createRun(ACTOR, { id: 'run_1', conversationId: 'conv_1', createdAt: T0 })
+    store.createOperation(ACTOR, {
+      id: 'op_1',
+      runId: 'run_1',
+      toolName: 'report.query',
+      toolKind: 'business.query',
+      riskLevel: 'R0',
+      status: 'awaiting_input',
+      argsRaw: { deviceId: 'd1' },
+      secretFieldPaths: ['password'],
+      createdAt: T1,
+    })
+  }
+
+  function openInput(waitId = 'wait_1'): void {
+    store.openWait(ACTOR, {
+      id: waitId,
+      runId: 'run_1',
+      operationId: 'op_1',
+      kind: 'input',
+      createdAt: T1,
+      expiresAt: EXPIRES,
+      form: {
+        missing: ['reportId', 'password'],
+        fields: [
+          {
+            path: 'reportId',
+            label: '报表编号',
+            schema: {
+              type: 'string',
+              title: '一二三四五六七八九十',
+              $ref: 'https://evil.example/x',
+              minimum: 1,
+              'x-internal': 'canary',
+              enum: ['a', 'b'],
+              default: 'a',
+            } as Record<string, unknown>,
+          },
+          { path: 'password', label: '口令', secret: true, schema: { type: 'string', description: 'd' } },
+        ],
+      },
+    })
+  }
+
+  it('sanitizes the wait form through the schema subset whitelist and marks required/secret flags', () => {
+    seedInputOp()
+    openInput()
+    const wait = store.getWait(ACTOR, 'run_1', 'wait_1')
+    expect(wait.kind).toBe('input')
+    if (wait.kind !== 'input') throw new Error('expected input wait')
+    expect(wait.form.missing).toEqual(['reportId', 'password'])
+    const first = wait.form.fields[0]
+    expect(first?.required).toBe(true)
+    expect(Array.from(String(first?.schema.title))).toHaveLength(8)
+    expect(first?.schema).not.toHaveProperty('$ref')
+    expect(first?.schema).not.toHaveProperty('minimum')
+    expect(first?.schema).not.toHaveProperty('x-internal')
+    expect(first?.schema).toMatchObject({ type: 'string', enum: ['a', 'b'], default: 'a' })
+    expect(wait.form.fields[1]?.secret).toBe(true)
+    expect(store.getOperation(ACTOR, 'run_1', 'op_1').waitId).toBe('wait_1')
+    const events = store.readRunEvents(ACTOR, 'run_1').events
+    expect(events.map((event) => event.type)).toEqual(['run.status', 'operation.updated', 'wait.opened', 'operation.updated'])
+  })
+
+  it('validates inputVersion, idempotency key binding and body digest rules', () => {
+    seedInputOp()
+    openInput()
+    expect(
+      codeOf(() => store.submitWaitInput(ACTOR, 'run_1', 'wait_1', { submissionId: 'inp_1', inputVersion: 2, values: { reportId: 'r1' }, submittedAt: T2 }))
+    ).toBe('wait_input_version_conflict')
+    expect(
+      codeOf(() =>
+        store.submitWaitInput(ACTOR, 'run_1', 'wait_1', { submissionId: 'inp_1', idempotencyKey: 'not-op', inputVersion: 1, values: {}, submittedAt: T2 })
+      )
+    ).toBe('invalid_idempotency_key')
+    expect(
+      codeOf(() =>
+        store.submitWaitInput(ACTOR, 'run_1', 'wait_1', {
+          submissionId: 'inp_1',
+          idempotencyKey: 'x'.repeat(129),
+          inputVersion: 1,
+          values: {},
+          submittedAt: T2,
+        })
+      )
+    ).toBe('invalid_idempotency_key')
+    expect(codeOf(() => store.submitWaitInput(OTHER, 'run_1', 'wait_1', { submissionId: 'inp_1', inputVersion: 1, values: {}, submittedAt: T2 }))).toBe(
+      'not_owned'
+    )
+    // 规范化摘要对键顺序不敏感
+    expect(requestBodyDigest(1, { a: 1, b: { c: 2, d: 3 } })).toBe(requestBodyDigest(1, { b: { d: 3, c: 2 }, a: 1 }))
+    expect(requestBodyDigest(1, { a: 1 })).not.toBe(requestBodyDigest(2, { a: 1 }))
+  })
+
+  it('submits once, bumps inputVersion, redacts secret values publicly and replays immutable idempotent requests', () => {
+    seedInputOp()
+    openInput()
+    const submitted = store.submitWaitInput(ACTOR, 'run_1', 'wait_1', {
+      submissionId: 'inp_1',
+      idempotencyKey: 'op_1',
+      inputVersion: 1,
+      values: { reportId: 'r1', password: 'TopSecret#9', note: 'Bearer abcdefghijklmnop' },
+      submittedAt: T2,
+    })
+    expect(submitted.replayed).toBe(false)
+    expect(submitted.submission).toEqual({
+      id: 'inp_1',
+      waitId: 'wait_1',
+      operationId: 'op_1',
+      inputVersion: 2,
+      operationStatus: 'ready',
+      submittedAt: T2,
+      submittedBy: ACTOR,
+    })
+    expect('runId' in submitted.submission).toBe(false)
+    expect(submitted.wait.status).toBe('submitted')
+    expect(submitted.operation.status).toBe('ready')
+    expect(submitted.operation.inputVersion).toBe(2)
+    expect(submitted.operation.waitId).toBeUndefined()
+    expect(submitted.events.map((event) => event.type)).toEqual(['input.submitted', 'wait.closed', 'operation.updated'])
+    expect(submitted.events.map((event) => event.seq)).toEqual([5, 6, 7])
+    const publicJson = JSON.stringify([submitted, store.readRunEvents(ACTOR, 'run_1'), store.getRunSnapshot(ACTOR, 'run_1')])
+    expect(publicJson).not.toContain('TopSecret#9')
+    expect(publicJson).not.toContain('abcdefghijklmnop')
+
+    // 同 key 不同键顺序、同值 → 重放同一回执
+    const replay = store.submitWaitInput(ACTOR, 'run_1', 'wait_1', {
+      submissionId: 'inp_other',
+      idempotencyKey: 'op_1',
+      inputVersion: 1,
+      values: { note: 'Bearer abcdefghijklmnop', password: 'TopSecret#9', reportId: 'r1' },
+      submittedAt: T4,
+    })
+    expect(replay.replayed).toBe(true)
+    expect(replay.submission).toEqual(submitted.submission)
+    expect(replay.events).toEqual([])
+    expect(store.getRun(ACTOR, 'run_1').lastEventSeq).toBe(7)
+    // 同 key 不同体 → 幂等冲突
+    expect(
+      codeOf(() =>
+        store.submitWaitInput(ACTOR, 'run_1', 'wait_1', {
+          submissionId: 'inp_2',
+          idempotencyKey: 'op_1',
+          inputVersion: 1,
+          values: { reportId: 'r2', password: 'TopSecret#9' },
+          submittedAt: T4,
+        })
+      )
+    ).toBe('idempotency_key_conflict')
+    // 无幂等键的再次提交 → 已提交
+    expect(
+      codeOf(() => store.submitWaitInput(ACTOR, 'run_1', 'wait_1', { submissionId: 'inp_3', inputVersion: 1, values: { reportId: 'r1' }, submittedAt: T4 }))
+    ).toBe('wait_already_submitted')
+  })
+
+  it('does not persist plaintext secret values in the redacted copy of submitted values', () => {
+    const path = tempDbPath('secret')
+    const fileStore = openRuntimeStore(path)
+    try {
+      fileStore.createRun(ACTOR, { id: 'run_1', conversationId: 'conv_1', createdAt: T0 })
+      fileStore.createOperation(ACTOR, {
+        id: 'op_1',
+        runId: 'run_1',
+        toolName: 'report.query',
+        toolKind: 'business.query',
+        riskLevel: 'R0',
+        status: 'awaiting_input',
+        argsRaw: { deviceId: 'd1' },
+        secretFieldPaths: ['password'],
+        createdAt: T1,
+      })
+      fileStore.openWait(ACTOR, {
+        id: 'wait_1',
+        runId: 'run_1',
+        operationId: 'op_1',
+        kind: 'input',
+        createdAt: T1,
+        expiresAt: EXPIRES,
+        form: { missing: ['password'], fields: [{ path: 'password', secret: true, schema: { type: 'string' } }] },
+      })
+      fileStore.submitWaitInput(ACTOR, 'run_1', 'wait_1', {
+        submissionId: 'inp_1',
+        inputVersion: 1,
+        values: { password: 'TopSecret#9', reportId: 'r1' },
+        submittedAt: T2,
+      })
+      const reader = new DatabaseSync(path)
+      const inputRow = reader
+        .prepare('SELECT values_redacted, values_internal FROM runtime_operation_inputs WHERE operation_id = ? AND input_version = 2')
+        .get('op_1') as unknown as {
+        values_redacted: string
+        values_internal: string
+      }
+      expect(JSON.parse(inputRow.values_redacted).password).toBe('***')
+      expect(inputRow.values_redacted).not.toContain('TopSecret#9')
+      expect(inputRow.values_internal).toContain('TopSecret#9')
+      const visibleCols = (reader.prepare('PRAGMA table_info(runtime_session_entries)').all() as unknown as { name: string }[]).map((row) => row.name)
+      expect(visibleCols).not.toContain('private_state')
+      expect(visibleCols).not.toContain('summary_text')
+      expect(visibleCols).not.toContain('assistant_attempt')
+      reader.close()
+    } finally {
+      fileStore.close()
+    }
+  })
+
+  it('keeps the operation awaiting_input when revalidation still reports missing fields', () => {
+    seedInputOp()
+    openInput()
+    const submitted = store.submitWaitInput(ACTOR, 'run_1', 'wait_1', {
+      submissionId: 'inp_1',
+      inputVersion: 1,
+      values: { reportId: 'r1' },
+      submittedAt: T2,
+      operationStatus: 'awaiting_input',
+      missing: ['password'],
+      validationErrors: ['password: required'],
+    })
+    expect(submitted.submission.operationStatus).toBe('awaiting_input')
+    expect(submitted.submission.missing).toEqual(['password'])
+    expect(submitted.submission.validationErrors).toEqual(['password: required'])
+    expect(submitted.operation.status).toBe('awaiting_input')
+    expect(submitted.operation.inputVersion).toBe(2)
+    // 新版本上重新开新等待，绑定 version 2
+    const reopened = store.openWait(ACTOR, {
+      id: 'wait_2',
+      runId: 'run_1',
+      operationId: 'op_1',
+      kind: 'input',
+      createdAt: T2,
+      expiresAt: EXPIRES,
+      form: { missing: ['password'], fields: [{ path: 'password', secret: true, schema: { type: 'string' } }] },
+    })
+    expect(reopened.wait.inputVersion).toBe(2)
+    expect(openedInputVersion(store)).toBe(2)
+  })
+
+  function openedInputVersion(s: RuntimeStore): number {
+    return s.getWait(ACTOR, 'run_1', 'wait_2').inputVersion
+  }
+
+  it('rejects submissions after expiry and lets expired input waits close the operation', () => {
+    seedInputOp()
+    openInput()
+    expect(
+      codeOf(() =>
+        store.submitWaitInput(ACTOR, 'run_1', 'wait_1', { submissionId: 'inp_late', inputVersion: 1, values: { reportId: 'r1' }, submittedAt: EXPIRES })
+      )
+    ).toBe('wait_expired')
+    const closed = store.closeWait(ACTOR, 'run_1', 'wait_1', { status: 'expired', at: EXPIRES })
+    expect(closed.operation.status).toBe('expired')
+    expect(closed.operation.outcome).toEqual({ kind: 'expired', outbound: false, waitId: 'wait_1' })
+    expect(
+      codeOf(() => store.submitWaitInput(ACTOR, 'run_1', 'wait_1', { submissionId: 'inp_late', inputVersion: 1, values: { reportId: 'r1' }, submittedAt: T4 }))
+    ).toBe('wait_expired')
+  })
+})
+
+describe('runtime store: session entries', () => {
+  let store: RuntimeStore
+  beforeEach(() => {
+    store = openRuntimeStore(':memory:')
+  })
+  afterEach(() => {
+    store.close()
+  })
+
+  function seedConversationRun(): void {
+    store.createRun(ACTOR, { id: 'run_1', conversationId: 'conv_1', createdAt: T0 })
+  }
+
+  it('appends user input and assistant messages with seq, internal/private separation and message.completed + entry.appended events', () => {
+    seedConversationRun()
+    const user = store.appendSessionEntry(ACTOR, {
+      id: 'entry_1',
+      conversationId: 'conv_1',
+      runId: 'run_1',
+      createdAt: T1,
+      kind: 'user_input',
+      text: '请帮我重启设备',
+    })
+    expect(user.entry).toEqual({ id: 'entry_1', conversationId: 'conv_1', runId: 'run_1', seq: 1, createdAt: T1, kind: 'user_input', text: '请帮我重启设备' })
+    expect(user.events.map((event) => event.type)).toEqual(['entry.appended'])
+    expect(user.events[0]?.seq).toBe(2)
+
+    const assistant = store.appendSessionEntry(ACTOR, {
+      id: 'entry_2',
+      conversationId: 'conv_1',
+      runId: 'run_1',
+      createdAt: T2,
+      kind: 'assistant_message',
+      attempt: 2,
+      text: '正在重启，手机 13800138000 请确认',
+      toolCalls: [
+        {
+          operationId: 'op_1',
+          toolCallId: 'tc_1',
+          toolName: 'device.restart',
+          toolKind: 'device.command',
+          arguments: { deviceId: 'd1', password: 'ToolSecret#3' },
+        },
+      ],
+      privateState: { reasoning: '隐藏推理-canary-1', thinkingSignature: 'sig', encrypted_content: 'enc' },
+    })
+    expect(assistant.entry.kind).toBe('assistant_message')
+    if (assistant.entry.kind === 'assistant_message') {
+      expect(assistant.entry.attempt).toBe(2)
+      expect(assistant.entry.privateState).toEqual({ reasoning: '隐藏推理-canary-1', thinkingSignature: 'sig', encrypted_content: 'enc' })
+      expect(assistant.entry.text).not.toContain('13800138000')
+      expect(assistant.entry.toolCalls[0]?.arguments.password).toBe('***')
+    }
+    expect(assistant.events.map((event) => event.type)).toEqual(['message.completed', 'entry.appended'])
+    expect(assistant.events[0]?.seq).toBe(3)
+    expect(assistant.events[1]?.seq).toBe(4)
+
+    // 公开读：无私有字段、无隐藏推理，投影重新脱敏
+    const page = store.listConversationEntriesForActor(ACTOR, 'conv_1')
+    expect(page.entries).toHaveLength(2)
+    expect(page.nextAfterSeq).toBeNull()
+    const pageJson = JSON.stringify(page)
+    expect(pageJson).not.toContain('隐藏推理-canary-1')
+    expect(pageJson).not.toContain('ToolSecret#3')
+    expect(pageJson).not.toContain('13800138000')
+    const assistantView = page.entries[1]
+    expect(assistantView?.kind).toBe('assistant_message')
+    if (assistantView?.kind === 'assistant_message') {
+      expect('attempt' in assistantView).toBe(false)
+      expect('privateState' in assistantView).toBe(false)
+      expect(assistantView.toolCalls[0]?.toolCallId).toBe('tc_1')
+    }
+
+    // 内部读：原样复原（含私有状态/attempt/脱敏后正文）
+    const internal = store.getSessionEntryInternalForActor(ACTOR, 'conv_1', 'entry_2')
+    expect(internal).toEqual(assistant.entry)
+    const internalPage = store.listConversationEntriesInternalForActor(ACTOR, 'conv_1')
+    expect(internalPage.entries[1]).toEqual(assistant.entry)
+    expect(codeOf(() => store.getSessionEntryInternalForActor(OTHER, 'conv_1', 'entry_2'))).toBe('not_owned')
+    expect(codeOf(() => store.listConversationEntriesForActor(OTHER, 'conv_1'))).toBe('not_owned')
+    expect(codeOf(() => store.listConversationEntriesForActor(ACTOR, 'conv_missing'))).toBe('not_found')
+  })
+
+  it('appends tool_result, system_revision and summary entries with whitelist views and internal roundtrip', () => {
+    seedConversationRun()
+    store.appendSessionEntry(ACTOR, { id: 'entry_1', conversationId: 'conv_1', runId: 'run_1', createdAt: T1, kind: 'user_input', text: 'u1' })
+    store.appendSessionEntry(ACTOR, { id: 'entry_2', conversationId: 'conv_1', runId: 'run_1', createdAt: T1, kind: 'user_input', text: 'u2' })
+    store.appendSessionEntry(ACTOR, { id: 'entry_3', conversationId: 'conv_1', runId: 'run_1', createdAt: T1, kind: 'user_input', text: 'u3' })
+
+    const longText = `${'B'.repeat(9000)} 13800138000`
+    const toolResult = store.appendSessionEntry(ACTOR, {
+      id: 'entry_4',
+      conversationId: 'conv_1',
+      runId: 'run_1',
+      createdAt: T2,
+      kind: 'tool_result',
+      operationId: 'op_1',
+      status: 'succeeded',
+      text: longText,
+      chart: { kind: 'line', title: 't', x: ['a', 'b'], series: [{ name: 's', y: [1, 2] }] },
+    })
+    expect(toolResult.entry.kind).toBe('tool_result')
+    if (toolResult.entry.kind === 'tool_result') {
+      expect(toolResult.entry.truncated).toBe(true)
+      expect(toolResult.entry.isError).toBe(false)
+      expect(toolResult.entry.text).not.toContain('13800138000')
+      expect(Buffer.byteLength(toolResult.entry.text, 'utf8')).toBeLessThanOrEqual(8 * 1024)
+    }
+    expect(toolResult.events.map((event) => event.type)).toEqual(['entry.appended'])
+    expect(
+      codeOf(() =>
+        store.appendSessionEntry(ACTOR, {
+          id: 'entry_bad',
+          conversationId: 'conv_1',
+          runId: 'run_1',
+          createdAt: T2,
+          kind: 'tool_result',
+          operationId: 'op_1',
+          status: 'succeeded',
+          text: 'x',
+          code: 'OPERATION_OUTCOME_UNKNOWN',
+        })
+      )
+    ).toBe('unknown_outcome_not_allowed')
+    expect(
+      codeOf(() =>
+        store.appendSessionEntry(ACTOR, {
+          id: 'entry_bad2',
+          conversationId: 'conv_1',
+          runId: 'run_1',
+          createdAt: T2,
+          kind: 'tool_result',
+          operationId: 'op_1',
+          status: 'unknown' as never,
+          text: 'x',
+        })
+      )
+    ).toBe('unknown_outcome_not_allowed')
+
+    const revision = store.appendSessionEntry(ACTOR, {
+      id: 'entry_5',
+      conversationId: 'conv_1',
+      runId: 'run_1',
+      createdAt: T2,
+      kind: 'system_revision',
+      revision: 3,
+      changedSections: [
+        { id: 'core', order: 1 },
+        { id: 'tools', order: 2 },
+      ],
+      toolsAdded: ['device.restart'],
+      toolsRemoved: [],
+    })
+    expect(revision.entry.kind).toBe('system_revision')
+    if (revision.entry.kind === 'system_revision') {
+      expect(revision.entry.toolsAdded).toEqual(['device.restart'])
+      expect('toolsRemoved' in revision.entry).toBe(false)
+    }
+    expect(store.getSessionEntryInternalForActor(ACTOR, 'conv_1', 'entry_5')).toEqual(revision.entry)
+
+    const summary = store.appendSessionEntry(ACTOR, {
+      id: 'entry_6',
+      conversationId: 'conv_1',
+      runId: 'run_1',
+      createdAt: T3,
+      kind: 'summary',
+      attempt: 1,
+      summaryId: 'sum_1',
+      fromSeq: 1,
+      toSeq: 3,
+      coversCount: 3,
+      strategy: 'rolling-model-v1',
+      generatedAt: T3,
+      model: 'm1',
+      budget: 2048,
+      text: '内部摘要正文-canary-2',
+    })
+    expect(summary.entry.kind).toBe('summary')
+    if (summary.entry.kind === 'summary') {
+      expect(summary.entry.attempt).toBe(1)
+      expect(summary.entry.budget).toBe(2048)
+      expect(summary.entry.text).toBe('内部摘要正文-canary-2')
+    }
+    const page = store.listConversationEntriesForActor(ACTOR, 'conv_1')
+    const summaryView = page.entries[5]
+    expect(summaryView).toEqual({
+      id: 'entry_6',
+      conversationId: 'conv_1',
+      runId: 'run_1',
+      seq: 6,
+      createdAt: T3,
+      kind: 'summary',
+      summaryId: 'sum_1',
+      fromSeq: 1,
+      toSeq: 3,
+      coversCount: 3,
+      strategy: 'rolling-model-v1',
+      generatedAt: T3,
+      model: 'm1',
+    })
+    expect(JSON.stringify(page)).not.toContain('内部摘要正文-canary-2')
+    expect(JSON.stringify(page)).not.toContain('"budget"')
+    expect(store.getSessionEntryInternalForActor(ACTOR, 'conv_1', 'entry_6')).toEqual(summary.entry)
+    expect(store.getSessionEntryInternalForActor(ACTOR, 'conv_1', 'entry_4')).toEqual(toolResult.entry)
+
+    // 覆盖范围非法 → 拒绝，不消耗 seq、不推进 lastEventSeq
+    const seqBefore = store.getRun(ACTOR, 'run_1').lastEventSeq
+    expect(
+      codeOf(() =>
+        store.appendSessionEntry(ACTOR, {
+          id: 'entry_bad_sum',
+          conversationId: 'conv_1',
+          runId: 'run_1',
+          createdAt: T4,
+          kind: 'summary',
+          attempt: 1,
+          summaryId: 'sum_bad',
+          fromSeq: 1,
+          toSeq: 3,
+          coversCount: 2,
+          strategy: 'rolling-model-v1',
+          generatedAt: T4,
+          budget: 100,
+          text: 'x',
+        })
+      )
+    ).toBe('summary_coverage_invalid')
+    expect(
+      codeOf(() =>
+        store.appendSessionEntry(ACTOR, {
+          id: 'entry_overlap',
+          conversationId: 'conv_1',
+          runId: 'run_1',
+          createdAt: T4,
+          kind: 'summary',
+          attempt: 1,
+          summaryId: 'sum_overlap',
+          fromSeq: 2,
+          toSeq: 4,
+          coversCount: 3,
+          strategy: 'rolling-model-v1',
+          generatedAt: T4,
+          budget: 100,
+          text: 'x',
+        })
+      )
+    ).toBe('summary_coverage_invalid')
+    expect(store.getRun(ACTOR, 'run_1').lastEventSeq).toBe(seqBefore)
+    expect(store.listConversationEntriesForActor(ACTOR, 'conv_1').entries).toHaveLength(6)
+  })
+
+  it('rolls back the entry and seq when the message.completed event payload exceeds 96KiB', () => {
+    seedConversationRun()
+    const bigToolCalls = Array.from({ length: 6000 }, (_, index) => ({
+      operationId: `op_${index}`,
+      toolName: 'business.query',
+      toolKind: 'business.query' as const,
+      arguments: {},
+    }))
+    const before = store.getRun(ACTOR, 'run_1').lastEventSeq
+    const draft: SessionEntryDraft = {
+      id: 'entry_big',
+      conversationId: 'conv_1',
+      runId: 'run_1',
+      createdAt: T1,
+      kind: 'assistant_message',
+      text: '你好',
+      toolCalls: bigToolCalls,
+    }
+    expect(codeOf(() => store.appendSessionEntry(ACTOR, draft))).toBe('event_payload_too_large')
+    expect(store.getRun(ACTOR, 'run_1').lastEventSeq).toBe(before)
+    expect(store.listConversationEntriesForActor(ACTOR, 'conv_1').entries).toEqual([])
+    // seq 未被占用：下一次合法写入仍得到 seq 1
+    const ok = store.appendSessionEntry(ACTOR, { id: 'entry_ok', conversationId: 'conv_1', createdAt: T1, kind: 'user_input', text: '第一条' })
+    expect(ok.entry.seq).toBe(1)
+  })
+
+  it('rejects assistant text over 64KiB with SessionEntryError and writes nothing', () => {
+    seedConversationRun()
+    expect(
+      codeOf(() =>
+        store.appendSessionEntry(ACTOR, {
+          id: 'entry_big',
+          conversationId: 'conv_1',
+          runId: 'run_1',
+          createdAt: T1,
+          kind: 'assistant_message',
+          text: 'x'.repeat(70 * 1024),
+          toolCalls: [],
+        })
+      )
+    ).toBe('assistant_text_too_large')
+    expect(store.listConversationEntriesForActor(ACTOR, 'conv_1').entries).toEqual([])
+    expect(store.getRun(ACTOR, 'run_1').lastEventSeq).toBe(1)
+    expect(codeOf(() => store.appendSessionEntry(ACTOR, { id: 'entry_empty', conversationId: 'conv_1', createdAt: T1, kind: 'user_input', text: '   ' }))).toBe(
+      'invalid_entry'
+    )
+    expect(
+      codeOf(() => store.appendSessionEntry(ACTOR, { id: 'entry_big2', conversationId: 'conv_1', createdAt: T1, kind: 'user_input', text: 'x'.repeat(2001) }))
+    ).toBe('user_input_too_large')
+  })
+
+  it('paginates entries with afterSeq/limit, computes nextAfterSeq and validates query bounds', () => {
+    seedConversationRun()
+    for (let i = 1; i <= 5; i += 1) {
+      store.appendSessionEntry(ACTOR, { id: `entry_${i}`, conversationId: 'conv_1', createdAt: T1, kind: 'user_input', text: `m${i}` })
+    }
+    const first = store.listConversationEntriesForActor(ACTOR, 'conv_1', undefined, 2)
+    expect(first.entries.map((entry) => entry.seq)).toEqual([1, 2])
+    expect(first.nextAfterSeq).toBe(2)
+    const second = store.listConversationEntriesForActor(ACTOR, 'conv_1', first.nextAfterSeq ?? 0, 2)
+    expect(second.entries.map((entry) => entry.seq)).toEqual([3, 4])
+    const third = store.listConversationEntriesForActor(ACTOR, 'conv_1', second.nextAfterSeq ?? 0, 2)
+    expect(third.entries.map((entry) => entry.seq)).toEqual([5])
+    expect(third.nextAfterSeq).toBeNull()
+    const none = store.listConversationEntriesForActor(ACTOR, 'conv_1', 5, 10)
+    expect(none.entries).toEqual([])
+    expect(none.nextAfterSeq).toBeNull()
+    for (const bad of [-1, 1.5, Number.NaN, '1' as never]) {
+      expect(codeOf(() => store.listConversationEntriesForActor(ACTOR, 'conv_1', bad, 10))).toBe('invalid_after_seq')
+      expect(codeOf(() => store.listConversationEntriesInternalForActor(ACTOR, 'conv_1', { afterSeq: bad }))).toBe('invalid_after_seq')
+    }
+    for (const bad of [0, -1, 1.5, 201, '5' as never]) {
+      expect(codeOf(() => store.listConversationEntriesForActor(ACTOR, 'conv_1', 0, bad))).toBe('invalid_limit')
+      expect(codeOf(() => store.listConversationEntriesInternalForActor(ACTOR, 'conv_1', { limit: bad }))).toBe('invalid_limit')
+    }
+  })
+
+  it('derives conversation seq in the write transaction with COALESCE(MAX(seq),0)+1 per conversation', () => {
+    store.createRun(ACTOR, { id: 'run_1', conversationId: 'conv_1', createdAt: T0 })
+    store.createRun(ACTOR, { id: 'run_2', conversationId: 'conv_2', createdAt: T0 })
+    store.appendSessionEntry(ACTOR, { id: 'e1', conversationId: 'conv_1', createdAt: T1, kind: 'user_input', text: 'a' })
+    store.appendSessionEntry(ACTOR, { id: 'e2', conversationId: 'conv_2', createdAt: T1, kind: 'user_input', text: 'b' })
+    store.appendSessionEntry(ACTOR, { id: 'e3', conversationId: 'conv_1', createdAt: T1, kind: 'user_input', text: 'c' })
+    expect(store.listConversationEntriesForActor(ACTOR, 'conv_1').entries.map((entry) => entry.seq)).toEqual([1, 2])
+    expect(store.listConversationEntriesForActor(ACTOR, 'conv_2').entries.map((entry) => entry.seq)).toEqual([1])
+    // 会话条目 seq 与 run 事件 seq 是两套独立序号
+    expect(store.getRun(ACTOR, 'run_1').lastEventSeq).toBe(1)
+    // 其它 actor 不可在同一会话里追加
+    expect(codeOf(() => store.appendSessionEntry(OTHER, { id: 'e4', conversationId: 'conv_2', createdAt: T1, kind: 'user_input', text: 'x' }))).toBe(
+      'not_owned'
+    )
+  })
+})
+
+describe('runtime store: audit log, tool evidence and logging whitelist', () => {
+  let store: RuntimeStore
+  beforeEach(() => {
+    store = openRuntimeStore(':memory:')
+  })
+  afterEach(() => {
+    store.close()
+  })
+
+  function seedOp(opId = 'op_1', withRisk = true): void {
+    store.createRun(ACTOR, { id: 'run_1', conversationId: 'conv_1', createdAt: T0 })
+    store.createOperation(ACTOR, {
+      id: opId,
+      runId: 'run_1',
+      toolName: 'device.restart',
+      toolKind: 'device.command',
+      ...(withRisk ? { riskLevel: 'R2' as const } : {}),
+      argsRaw: { deviceId: 'd1' },
+      createdAt: T1,
+    })
+  }
+
+  it('captures redacted input/full output and bounded summary output through the shared redact exit', () => {
+    seedOp()
+    const audit = store.appendAudit(ACTOR, {
+      id: 'aud_1',
+      runId: 'run_1',
+      operationId: 'op_1',
+      inputVersion: 1,
+      createdAt: T2,
+      at: T2,
+      actorName: '李四',
+      outbound: true,
+      ok: true,
+      httpStatus: 200,
+      inputHash: 'h-input',
+      argsDigest: 'a'.repeat(64),
+      elapsedMs: 23,
+      waitMs: 4,
+      capset: 'cap_1',
+      capsetVersion: '1.2.0',
+      providerCallId: 'call_1',
+      logInput: true,
+      rawInput: { deviceId: 'd1', password: 'AuditSecret#1', contact: '13800138000' },
+      logOutput: 'summary',
+      rawOutput: { ok: true, nested: { a: 1 }, Authorization: 'Bearer zzz' },
+      details: { phase: 'dispatch', outbound: true, attempt: 1, waitMs: 4, keys: 'ok,nested' },
+    })
+    expect(audit.actorId).toBe(ACTOR)
+    expect(audit.actorName).toBe('李四')
+    expect(audit.tool).toBe('device.restart')
+    expect(audit.toolKind).toBe('device.command')
+    expect(audit.riskLevel).toBe('R2')
+    expect(audit.outbound).toBe(true)
+    expect(audit.ok).toBe(true)
+    expect(audit.httpStatus).toBe(200)
+    expect(audit.inputHash).toBe('h-input')
+    expect(audit.elapsedMs).toBe(23)
+    expect(audit.waitMs).toBe(4)
+    expect(audit.capset).toBe('cap_1')
+    expect(audit.capsetVersion).toBe('1.2.0')
+    expect(audit.providerCallId).toBe('call_1')
+    expect('argsDigest' in audit).toBe(false)
+    expect(JSON.stringify(audit)).not.toContain('a'.repeat(64))
+    expect(audit.input?.value).toEqual({ deviceId: 'd1', password: '***', contact: '138****8000' })
+    expect(JSON.stringify(audit)).not.toContain('AuditSecret#1')
+    expect(JSON.stringify(audit)).not.toContain('13800138000')
+    expect(audit.output?.mode).toBe('summary')
+    expect(audit.output?.value).toEqual({
+      keys: ['ok', 'nested', 'Authorization'],
+      bytes: Buffer.byteLength(JSON.stringify({ ok: true, nested: { a: 1 }, Authorization: 'Bearer zzz' })),
+      keysTruncated: false,
+    })
+    expect(audit.details).toEqual({ phase: 'dispatch', outbound: true, attempt: 1, waitMs: 4, keys: 'ok,nested' })
+
+    const full = store.appendAudit(ACTOR, {
+      id: 'aud_2',
+      runId: 'run_1',
+      operationId: 'op_1',
+      inputVersion: 1,
+      createdAt: T3,
+      at: T3,
+      outbound: false,
+      ok: false,
+      reason: 'not_dispatched',
+      inputHash: 'h-2',
+      elapsedMs: 0,
+      logOutput: true,
+      rawOutput: { error: 'Bearer supersecrettoken', password: 'OutSecret#2' },
+    })
+    expect(full.output?.mode).toBe('full')
+    expect(JSON.stringify(full)).not.toContain('supersecrettoken')
+    expect(JSON.stringify(full)).not.toContain('OutSecret#2')
+    expect(full.actorId).toBe(ACTOR)
+
+    const listed = store.listAudits(ACTOR, 'run_1')
+    expect(listed.map((item) => item.id)).toEqual(['aud_1', 'aud_2'])
+    expect(store.getAudit(ACTOR, 'aud_1')).toEqual(audit)
+    expect(codeOf(() => store.getAudit(OTHER, 'aud_1'))).toBe('not_owned')
+    expect(codeOf(() => store.listAudits(OTHER, 'run_1'))).toBe('not_owned')
+    expect(codeOf(() => store.getAudit(ACTOR, 'aud_missing'))).toBe('not_found')
+  })
+
+  it('rejects non-whitelisted or non-scalar audit details and requires actorId/outbound/operationId/inputVersion', () => {
+    seedOp()
+    const base = {
+      id: 'aud_x',
+      runId: 'run_1',
+      operationId: 'op_1',
+      inputVersion: 1,
+      createdAt: T2,
+      at: T2,
+      ok: true,
+      outbound: true,
+      inputHash: 'h',
+      elapsedMs: 1,
+    }
+    expect(codeOf(() => store.appendAudit(ACTOR, { ...base, details: { responseBody: { secret: 'x' } } }))).toBe('invalid_audit_details')
+    expect(codeOf(() => store.appendAudit(ACTOR, { ...base, details: { phase: { nested: true } } }))).toBe('invalid_audit_details')
+    expect(codeOf(() => store.appendAudit(ACTOR, { ...base, details: { phase: ['x', { nested: true }] } }))).toBe('invalid_audit_details')
+    // 白名单键 + 超长字符串 → 截断到 512 字符并脱敏
+    const trimmed = store.appendAudit(ACTOR, { ...base, id: 'aud_y', details: { route: `${'r'.repeat(600)} 13800138000` } })
+    expect(String(trimmed.details?.route).length).toBeLessThanOrEqual(512)
+    expect(String(trimmed.details?.route)).not.toContain('13800138000')
+    // 版本不匹配拒绝
+    expect(codeOf(() => store.appendAudit(ACTOR, { ...base, id: 'aud_v', inputVersion: 2 }))).toBe('invalid_input')
+    // 未知工具审计风险级别缺键（绝不填 R0）
+    store.createRun(ACTOR, { id: 'run_2', conversationId: 'conv_2', createdAt: T0 })
+    store.createOperation(ACTOR, { id: 'op_nr', runId: 'run_2', toolName: 'custom', toolKind: 'business.command', argsRaw: {}, createdAt: T1 })
+    const audit = store.appendAudit(ACTOR, { ...base, id: 'aud_nr', runId: 'run_2', operationId: 'op_nr', toolName: undefined, toolKind: undefined })
+    expect('riskLevel' in audit).toBe(false)
+    expect(audit.tool).toBe('custom')
+    expect(audit.toolKind).toBe('business.command')
+  })
+
+  it('stores evidence summaries bounded to 8KiB, sanitizes charts, enforces ownership and audit references', () => {
+    seedOp()
+    const evidence = store.recordToolEvidence(ACTOR, {
+      id: 'ev_1',
+      runId: 'run_1',
+      operationId: 'op_1',
+      inputVersion: 1,
+      kind: 'result',
+      ok: true,
+      outbound: true,
+      summary: `${'S'.repeat(10000)} 13800138000`,
+      chart: { kind: 'bar', title: '标题', x: ['a', 'b'], series: [{ name: 's', y: [1, 2] }] },
+      elapsedMs: 12,
+      createdAt: T2,
+    })
+    expect(evidence.truncated).toBe(true)
+    expect(Buffer.byteLength(evidence.summary ?? '', 'utf8')).toBeLessThanOrEqual(8 * 1024)
+    expect(evidence.summary?.endsWith('…（截断）')).toBe(true)
+    expect(evidence.summary).not.toContain('13800138000')
+    expect(evidence.chart?.kind).toBe('bar')
+    expect(store.getToolEvidence(ACTOR, 'ev_1')).toEqual(evidence)
+    expect(codeOf(() => store.getToolEvidence(OTHER, 'ev_1'))).toBe('not_owned')
+    expect(codeOf(() => store.getToolEvidence(ACTOR, 'ev_missing'))).toBe('not_found')
+    expect(codeOf(() => store.listToolEvidence(OTHER, 'run_1'))).toBe('not_owned')
+
+    const second = store.recordToolEvidence(ACTOR, {
+      id: 'ev_2',
+      runId: 'run_1',
+      operationId: 'op_1',
+      inputVersion: 1,
+      kind: 'failure',
+      ok: false,
+      outbound: true,
+      code: 'TIMEOUT',
+      reason: '上游超时',
+      summary: '短摘要',
+      createdAt: T3,
+    })
+    expect(second.truncated).toBe(false)
+    expect(second.code).toBe('TIMEOUT')
+    expect(store.listToolEvidence(ACTOR, 'run_1', 'op_1').map((item) => item.id)).toEqual(['ev_1', 'ev_2'])
+    expect(store.listToolEvidence(ACTOR, 'run_1', 'op_other')).toEqual([])
+
+    // auditId 必须指向同操作审计
+    store.appendAudit(ACTOR, {
+      id: 'aud_ref',
+      runId: 'run_1',
+      operationId: 'op_1',
+      inputVersion: 1,
+      createdAt: T2,
+      at: T2,
+      outbound: true,
+      ok: true,
+      inputHash: 'h',
+      elapsedMs: 1,
+    })
+    const linked = store.recordToolEvidence(ACTOR, {
+      id: 'ev_3',
+      runId: 'run_1',
+      operationId: 'op_1',
+      inputVersion: 1,
+      kind: 'result',
+      ok: true,
+      outbound: true,
+      auditId: 'aud_ref',
+      createdAt: T3,
+    })
+    expect(linked.auditId).toBe('aud_ref')
+    expect(
+      codeOf(() =>
+        store.recordToolEvidence(ACTOR, {
+          id: 'ev_4',
+          runId: 'run_1',
+          operationId: 'op_1',
+          inputVersion: 1,
+          kind: 'result',
+          ok: true,
+          outbound: true,
+          auditId: 'aud_missing',
+          createdAt: T3,
+        })
+      )
+    ).toBe('invalid_input')
+    expect(
+      codeOf(() =>
+        store.recordToolEvidence(ACTOR, {
+          id: 'ev_5',
+          runId: 'run_1',
+          operationId: 'op_1',
+          inputVersion: 2,
+          kind: 'result',
+          ok: true,
+          outbound: true,
+          createdAt: T3,
+        })
+      )
+    ).toBe('invalid_input')
+  })
+
+  it('emits only whitelisted log fields on rejected writes and never leaks args into logs', () => {
+    const calls: { fields: Record<string, unknown>; message: string }[] = []
+    const logger: RuntimeStoreLogger = {
+      warn(fields, message) {
+        calls.push({ fields: fields as unknown as Record<string, unknown>, message })
+      },
+    }
+    const logged = openRuntimeStore(':memory:', { logger })
+    try {
+      logged.createRun(ACTOR, { id: 'run_1', conversationId: 'conv_1', createdAt: T0 })
+      logged.createOperation(ACTOR, {
+        id: 'op_1',
+        runId: 'run_1',
+        toolName: 'device.restart',
+        toolKind: 'device.command',
+        riskLevel: 'R2',
+        argsRaw: { password: 'LogCanary#1' },
+        createdAt: T1,
+      })
+      logged.claimOperation(ACTOR, 'run_1', 'op_1', T1)
+      expect(codeOf(() => logged.claimOperation(ACTOR, 'run_1', 'op_1', T2))).toBe('operation_not_dispatchable')
+      expect(calls.length).toBe(1)
+      const allowedKeys = new Set(['dimension', 'op', 'code', 'runId', 'operationId', 'waitId', 'decisionId', 'seq'])
+      for (const key of Object.keys(calls[0]?.fields ?? {})) expect(allowedKeys.has(key)).toBe(true)
+      expect(calls[0]?.fields).toMatchObject({
+        dimension: 'runtime-store',
+        op: 'claimOperation',
+        code: 'operation_not_dispatchable',
+        runId: 'run_1',
+        operationId: 'op_1',
+      })
+      expect(JSON.stringify(calls)).not.toContain('LogCanary#1')
+    } finally {
+      logged.close()
+    }
+  })
+})
+
+describe('runtime store: event replay', () => {
+  let store: RuntimeStore
+  beforeEach(() => {
+    store = openRuntimeStore(':memory:')
+  })
+  afterEach(() => {
+    store.close()
+  })
+
+  it('returns strictly increasing +1 events, supports afterSeq/limit replay and validates bounds', () => {
+    store.createRun(ACTOR, { id: 'run_1', conversationId: 'conv_1', createdAt: T0 })
+    store.updateRunStatus(ACTOR, 'run_1', { status: 'running', at: T1 })
+    store.updateRunStatus(ACTOR, 'run_1', { status: 'running', at: T2 })
+    store.updateRunStatus(ACTOR, 'run_1', { status: 'running', at: T3 })
+    const all = store.readRunEvents(ACTOR, 'run_1')
+    expect(all.events.map((event) => event.seq)).toEqual([1, 2, 3, 4])
+    expect(all.lastEventSeq).toBe(4)
+    expect(all.events.every((event) => event.runId === 'run_1' && event.v === 2)).toBe(true)
+    const after = store.readRunEvents(ACTOR, 'run_1', { afterSeq: 2, limit: 1 })
+    expect(after.events.map((event) => event.seq)).toEqual([3])
+    expect(after.lastEventSeq).toBe(4)
+    expect(store.readRunEvents(ACTOR, 'run_1', { afterSeq: 4 }).events).toEqual([])
+    expect(codeOf(() => store.readRunEvents(ACTOR, 'run_1', { afterSeq: -1 }))).toBe('invalid_after_seq')
+    expect(codeOf(() => store.readRunEvents(ACTOR, 'run_1', { afterSeq: 0.5 }))).toBe('invalid_after_seq')
+    expect(codeOf(() => store.readRunEvents(ACTOR, 'run_1', { limit: 0 }))).toBe('invalid_limit')
+    expect(codeOf(() => store.readRunEvents(ACTOR, 'run_1', { limit: 1001 }))).toBe('invalid_limit')
+    expect(codeOf(() => store.readRunEvents(OTHER, 'run_1'))).toBe('not_owned')
+    expect(codeOf(() => store.readRunEvents(ACTOR, 'run_missing'))).toBe('not_found')
+  })
+
+  it('snapshot returns waits and operations ordered by createdAt then id with matching lastEventSeq', () => {
+    store.createRun(ACTOR, { id: 'run_1', conversationId: 'conv_1', createdAt: T0 })
+    store.createOperation(ACTOR, { id: 'op_b', runId: 'run_1', toolName: 't', toolKind: 'business.query', argsRaw: {}, createdAt: T2 })
+    store.createOperation(ACTOR, { id: 'op_a', runId: 'run_1', toolName: 't', toolKind: 'business.query', argsRaw: {}, createdAt: T2 })
+    store.createOperation(ACTOR, { id: 'op_c', runId: 'run_1', toolName: 't', toolKind: 'business.query', argsRaw: {}, createdAt: T1 })
+    const snapshot = store.getRunSnapshot(ACTOR, 'run_1')
+    expect(snapshot.operations.map((op) => op.id)).toEqual(['op_c', 'op_a', 'op_b'])
+    expect(snapshot.lastEventSeq).toBe(store.getRun(ACTOR, 'run_1').lastEventSeq)
+    expect(snapshot.lastEventSeq).toBe(4)
+    expect(snapshot.waits).toEqual([])
+  })
+
+  it('wraps an existing connection via createRuntimeStore without touching schema when ensureSchema is false', () => {
+    const db = new DatabaseSync(':memory:')
+    const bare = createRuntimeStore(db, { ensureSchema: false })
+    expect(() => bare.getRun(ACTOR, 'run_1')).toThrow()
+    // ensureSchema 缺省 true 时同一连接可用
+    db.close()
+    const db2 = new DatabaseSync(':memory:')
+    const wrapped = createRuntimeStore(db2)
+    wrapped.createRun(ACTOR, { id: 'run_1', createdAt: T0 })
+    expect(wrapped.getRun(ACTOR, 'run_1').id).toBe('run_1')
+    wrapped.close()
+    expect(() => wrapped.getRun(ACTOR, 'run_1')).toThrow()
+  })
+})
