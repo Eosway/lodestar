@@ -303,6 +303,19 @@ describe('runtime store: runs', () => {
     expect(next.event.seq).toBe(1)
   })
 
+  it('reports duplicate run id as conflict instead of active_run_exists', () => {
+    store.createRun(ACTOR, { id: 'run_1', conversationId: 'conv_1', createdAt: T0 })
+    store.updateRunStatus(ACTOR, 'run_1', { status: 'completed', answer: 'ok', at: T1 })
+    // 终态后复用同一 run id：主键冲突 → conflict
+    expect(codeOf(() => store.createRun(ACTOR, { id: 'run_1', conversationId: 'conv_1', createdAt: T2 }))).toBe('conflict')
+    // 无会话的同 id 冲突同样是 conflict
+    store.createRun(ACTOR, { id: 'run_2', createdAt: T1 })
+    expect(codeOf(() => store.createRun(ACTOR, { id: 'run_2', createdAt: T2 }))).toBe('conflict')
+    // 同会话不同 id 的活动 run 冲突仍是 active_run_exists
+    store.createRun(ACTOR, { id: 'run_3', conversationId: 'conv_3', createdAt: T1 })
+    expect(codeOf(() => store.createRun(ACTOR, { id: 'run_4', conversationId: 'conv_3', createdAt: T2 }))).toBe('active_run_exists')
+  })
+
   it('transitions non-terminal statuses, emits run.finished once and rejects terminal rewrites', () => {
     store.createRun(ACTOR, { id: 'run_1', conversationId: 'conv_1', createdAt: T0 })
     const running = store.updateRunStatus(ACTOR, 'run_1', { status: 'running', at: T1 })
@@ -401,6 +414,200 @@ describe('runtime store: operations, CAS and unknown blocking', () => {
         })
       )
     ).toBe('invalid_input')
+  })
+
+  it('masks dot-path secretFieldPaths and pin/otp canaries across argsSummary, events, waits, submissions, audit, evidence and logs', () => {
+    const logs: string[] = []
+    const logger: RuntimeStoreLogger = { warn: (fields, message) => logs.push(JSON.stringify({ fields, message })) }
+    const db = new DatabaseSync(':memory:')
+    const s = createRuntimeStore(db, { logger })
+    try {
+      const PIN = 'PIN-CANARY-7f3a9'
+      const OTP = 'OTP-CANARY-8b2c4'
+      const CALLER = 'CALLER-CANARY-9z1'
+      s.createRun(ACTOR, { id: 'run_1', conversationId: 'conv_1', createdAt: T0 })
+      // 仅声明点分路径 profile.pin；otp 未声明，靠默认 pin/otp 键提示掩码与提取字面值
+      const created = s.createOperation(ACTOR, {
+        id: 'op_1',
+        runId: 'run_1',
+        toolName: 'device.restart',
+        toolKind: 'device.command',
+        riskLevel: 'R2',
+        status: 'awaiting_input',
+        argsRaw: { deviceId: 'd1', profile: { pin: PIN }, otp: OTP, note: `pin=${PIN} otp=${OTP}` },
+        secretFieldPaths: ['profile.pin'],
+        createdAt: T1,
+      })
+      expect(JSON.stringify(created)).not.toContain(PIN)
+      expect(JSON.stringify(created)).not.toContain(OTP)
+      expect(created.operation.argsSummary).toEqual({ deviceId: 'd1', profile: { pin: '***' }, otp: '***', note: 'pin=*** otp=***' })
+
+      // 输入等待：form.missing / schema default / form_json / wait.opened 不含 canary
+      const opened = s.openWait(ACTOR, {
+        id: 'wait_1',
+        runId: 'run_1',
+        operationId: 'op_1',
+        kind: 'input',
+        createdAt: T1,
+        expiresAt: EXPIRES,
+        form: {
+          missing: [`profile.pin (${PIN})`, `otp (${OTP})`],
+          fields: [{ path: 'profile.pin', secret: true, schema: { type: 'string', default: PIN } }],
+        },
+      })
+      expect(JSON.stringify(opened)).not.toContain(PIN)
+      expect(JSON.stringify(opened)).not.toContain(OTP)
+      if (opened.wait.kind === 'input') {
+        expect(opened.wait.form.missing).toEqual(['profile.pin (***)', 'otp (***)'])
+        expect(opened.wait.form.fields[0]?.schema.default).toBe('***')
+        expect(opened.wait.form.fields[0]?.path).toBe('profile.pin')
+      }
+      const formRow = db.prepare('SELECT form_json FROM runtime_waits WHERE id = ?').get('wait_1') as unknown as { form_json: string }
+      expect(formRow.form_json).not.toContain(PIN)
+      expect(formRow.form_json).not.toContain(OTP)
+      expect(JSON.stringify(s.getWait(ACTOR, 'run_1', 'wait_1'))).not.toContain(PIN)
+      expect(JSON.stringify(s.readRunEvents(ACTOR, 'run_1'))).not.toContain(PIN)
+
+      // 提交补参：回执 / values_redacted / 事件 / 快照不含 canary；点分路径与 otp 均掩码
+      const submitted = s.submitWaitInput(ACTOR, 'run_1', 'wait_1', {
+        submissionId: 'inp_1',
+        idempotencyKey: 'op_1',
+        inputVersion: 1,
+        values: { profile: { pin: PIN }, otp: OTP, note: `retry pin ${PIN}` },
+        submittedAt: T2,
+      })
+      expect(JSON.stringify(submitted)).not.toContain(PIN)
+      expect(JSON.stringify(submitted)).not.toContain(OTP)
+      const redactedRow = db
+        .prepare('SELECT values_redacted FROM runtime_operation_inputs WHERE operation_id = ? AND input_version = 2')
+        .get('op_1') as unknown as {
+        values_redacted: string
+      }
+      expect(redactedRow.values_redacted).not.toContain(PIN)
+      expect(redactedRow.values_redacted).not.toContain(OTP)
+      expect(JSON.parse(redactedRow.values_redacted)).toEqual({ profile: { pin: '***' }, otp: '***', note: 'retry pin ***' })
+      expect(JSON.stringify(s.readRunEvents(ACTOR, 'run_1'))).not.toContain(PIN)
+      expect(JSON.stringify(s.readRunEvents(ACTOR, 'run_1'))).not.toContain(OTP)
+
+      // 审批等待：summary / argsRedacted / wait.opened 不含 canary
+      const approvalOp = s.createOperation(ACTOR, {
+        id: 'op_2',
+        runId: 'run_1',
+        toolName: 'device.restart',
+        toolKind: 'device.command',
+        riskLevel: 'R3',
+        status: 'awaiting_approval',
+        argsRaw: { deviceId: 'd2', profile: { pin: PIN }, otp: OTP },
+        secretFieldPaths: ['profile.pin'],
+        createdAt: T1,
+      })
+      expect(JSON.stringify(approvalOp)).not.toContain(PIN)
+      const approval = s.openWait(ACTOR, {
+        id: 'wait_2',
+        runId: 'run_1',
+        operationId: 'op_2',
+        kind: 'approval',
+        createdAt: T1,
+        expiresAt: EXPIRES,
+        summary: `请确认 profile.pin=${PIN} otp=${OTP}`,
+        argsRedacted: { deviceId: 'd2', profile: { pin: PIN }, otp: OTP, note: `otp=${OTP}` },
+        card: 'transition',
+      })
+      expect(JSON.stringify(approval)).not.toContain(PIN)
+      expect(JSON.stringify(approval)).not.toContain(OTP)
+      if (approval.wait.kind === 'approval') {
+        expect(approval.wait.summary).not.toContain(PIN)
+        expect(approval.wait.summary).not.toContain(OTP)
+        expect((approval.wait.argsRedacted.profile as Record<string, unknown>).pin).toBe('***')
+        expect(approval.wait.argsRedacted.otp).toBe('***')
+        expect(String(approval.wait.argsRedacted.note)).not.toContain(OTP)
+      }
+      const snapshot = JSON.stringify(s.getRunSnapshot(ACTOR, 'run_1'))
+      expect(snapshot).not.toContain(PIN)
+      expect(snapshot).not.toContain(OTP)
+
+      // 审计：reason / actorName / decidedBy / input / output / details 与调用方 secretValues 全部脱敏
+      const audit = s.appendAudit(ACTOR, {
+        id: 'aud_1',
+        runId: 'run_1',
+        operationId: 'op_1',
+        inputVersion: 2,
+        createdAt: T3,
+        at: T3,
+        actorName: `operator ${PIN}`,
+        decidedBy: `approver ${OTP}`,
+        outbound: true,
+        ok: false,
+        code: 'TIMEOUT',
+        reason: `pin ${PIN} otp ${OTP} caller ${CALLER}`,
+        inputHash: 'h',
+        elapsedMs: 5,
+        logInput: true,
+        rawInput: { profile: { pin: PIN }, otp: OTP, note: CALLER },
+        logOutput: true,
+        rawOutput: { profile: { pin: PIN }, otp: OTP, echo: `caller ${CALLER}` },
+        details: { phase: `pin=${PIN}`, keys: `otp=${OTP}`, capset: `c=${CALLER}` },
+        redaction: { secretValues: [CALLER] },
+      })
+      for (const canary of [PIN, OTP, CALLER]) {
+        expect(JSON.stringify(audit)).not.toContain(canary)
+        expect(JSON.stringify(s.getAudit(ACTOR, 'aud_1'))).not.toContain(canary)
+        expect(JSON.stringify(s.listAudits(ACTOR, 'run_1'))).not.toContain(canary)
+      }
+      const auditRow = db
+        .prepare('SELECT reason, actor_name, decided_by, input_json, output_json, details_json FROM runtime_audit_log WHERE id = ?')
+        .get('aud_1') as unknown as Record<string, unknown>
+      for (const canary of [PIN, OTP, CALLER]) expect(JSON.stringify(auditRow)).not.toContain(canary)
+
+      // 证据：reason / summary / chart 与调用方 secretValues 全部脱敏；读出口不还原
+      const evidence = s.recordToolEvidence(ACTOR, {
+        id: 'ev_1',
+        runId: 'run_1',
+        operationId: 'op_1',
+        inputVersion: 2,
+        kind: 'recovery',
+        ok: false,
+        outbound: true,
+        reason: `核验 pin=${PIN} otp=${OTP} caller=${CALLER}`,
+        summary: `结果含 ${PIN} 与 ${OTP} 与 ${CALLER}`,
+        chart: { kind: 'bar', title: `pin ${PIN}`, x: [OTP], series: [{ name: `otp ${OTP}`, y: [1] }] },
+        elapsedMs: 1,
+        createdAt: T3,
+        redaction: { secretValues: [CALLER] },
+      })
+      for (const canary of [PIN, OTP, CALLER]) {
+        expect(JSON.stringify(evidence)).not.toContain(canary)
+        expect(JSON.stringify(s.getToolEvidence(ACTOR, 'ev_1'))).not.toContain(canary)
+        expect(JSON.stringify(s.listToolEvidence(ACTOR, 'run_1'))).not.toContain(canary)
+      }
+      const evidenceRow = db.prepare('SELECT reason, summary, chart_json FROM runtime_tool_evidence WHERE id = ?').get('ev_1') as unknown as Record<
+        string,
+        unknown
+      >
+      for (const canary of [PIN, OTP, CALLER]) expect(JSON.stringify(evidenceRow)).not.toContain(canary)
+
+      // 拒绝的写入触发日志也只含白名单字段，绝无 canary
+      expect(
+        codeOf(() =>
+          s.recordToolEvidence(ACTOR, {
+            id: 'ev_bad',
+            runId: 'run_1',
+            operationId: 'op_1',
+            inputVersion: 99,
+            kind: 'recovery',
+            ok: true,
+            outbound: true,
+            reason: PIN,
+            summary: OTP,
+            createdAt: T3,
+          })
+        )
+      ).toBe('invalid_input')
+      expect(logs.length).toBeGreaterThan(0)
+      for (const canary of [PIN, OTP, CALLER]) expect(logs.join('\n')).not.toContain(canary)
+    } finally {
+      s.close()
+    }
   })
 
   it('omits riskLevel key for unknown tools and never fills R0', () => {
@@ -601,9 +808,34 @@ describe('runtime store: operations, CAS and unknown blocking', () => {
       createdAt: T3,
     })
     expect(evidence.truncated).toBe(false)
+    // 证据 ok:true 与 failed(outbound:true) 结局不相容 → 拒绝补记且操作保持 unknown
+    expect(
+      codeOf(() =>
+        store.resolveUnknownOperation(ACTOR, 'run_1', 'op_u', {
+          at: T4,
+          evidenceId: 'ev_1',
+          outcome: { kind: 'failed', outbound: true, code: 'TIMEOUT', reason: '核验为超时', retryable: false },
+        })
+      )
+    ).toBe('evidence_required')
+    expect(store.getOperation(ACTOR, 'run_1', 'op_u').status).toBe('unknown')
+    // 确定性业务失败证据（ok:false / outbound:true / 非 UNKNOWN 码）→ 允许补记 failed(outbound:true)
+    const failureEvidence = store.recordToolEvidence(ACTOR, {
+      id: 'ev_2',
+      runId: 'run_1',
+      operationId: 'op_u',
+      inputVersion: 1,
+      kind: 'failure',
+      ok: false,
+      outbound: true,
+      code: 'TIMEOUT',
+      reason: '核验为超时',
+      createdAt: T3,
+    })
+    expect(failureEvidence.ok).toBe(false)
     const resolved = store.resolveUnknownOperation(ACTOR, 'run_1', 'op_u', {
       at: T4,
-      evidenceId: 'ev_1',
+      evidenceId: 'ev_2',
       outcome: { kind: 'failed', outbound: true, code: 'TIMEOUT', reason: '核验为超时', retryable: false },
     })
     expect(resolved.operation.status).toBe('failed')
@@ -638,6 +870,185 @@ describe('runtime store: operations, CAS and unknown blocking', () => {
     expect(failed.run.failure).toEqual({ code: 'OPERATION_OUTCOME_UNKNOWN', message: '无法核验写操作结果', retryable: false })
     // 未知操作本身仍保持 unknown（永不自动映射为 failed）
     expect(store.getOperation(ACTOR, 'run_1', 'op_u').status).toBe('unknown')
+  })
+
+  it('only accepts determined outbound evidence for unknown resolution and rejects whitewashing attempts', () => {
+    seedRun()
+    store.createOperation(ACTOR, {
+      id: 'op_u',
+      runId: 'run_1',
+      toolName: 'device.restart',
+      toolKind: 'device.command',
+      riskLevel: 'R3',
+      argsRaw: { deviceId: 'd1' },
+      createdAt: T1,
+    })
+    store.claimOperation(ACTOR, 'run_1', 'op_u', T1)
+    expect(
+      store.settleOperation(ACTOR, 'run_1', 'op_u', { at: T2, outcome: { kind: 'unknown', outbound: true, reason: 'transport_lost' } }).operation.status
+    ).toBe('unknown')
+    store.recordToolEvidence(ACTOR, {
+      id: 'ev_ok',
+      runId: 'run_1',
+      operationId: 'op_u',
+      inputVersion: 1,
+      kind: 'recovery',
+      ok: true,
+      outbound: true,
+      createdAt: T3,
+    })
+    store.recordToolEvidence(ACTOR, {
+      id: 'ev_fail',
+      runId: 'run_1',
+      operationId: 'op_u',
+      inputVersion: 1,
+      kind: 'failure',
+      ok: false,
+      outbound: true,
+      code: 'TIMEOUT',
+      createdAt: T3,
+    })
+    store.recordToolEvidence(ACTOR, {
+      id: 'ev_unknown_kind',
+      runId: 'run_1',
+      operationId: 'op_u',
+      inputVersion: 1,
+      kind: 'unknown',
+      ok: true,
+      outbound: true,
+      createdAt: T3,
+    })
+    store.recordToolEvidence(ACTOR, {
+      id: 'ev_not_outbound',
+      runId: 'run_1',
+      operationId: 'op_u',
+      inputVersion: 1,
+      kind: 'recovery',
+      ok: false,
+      outbound: false,
+      createdAt: T3,
+    })
+    const staysUnknown = (): void => {
+      const current = store.getOperation(ACTOR, 'run_1', 'op_u')
+      expect(current.status).toBe('unknown')
+      expect(current.outcome?.kind).toBe('unknown')
+    }
+    // 取消/到期/驳回/未出站失败都不得洗白 unknown
+    for (const outcome of [
+      { kind: 'cancelled', outbound: false },
+      { kind: 'expired', outbound: false },
+      { kind: 'rejected', outbound: false },
+      { kind: 'failed', outbound: false, code: 'TIMEOUT', reason: 'x', retryable: false },
+      { kind: 'failed', outbound: true, code: 'OPERATION_OUTCOME_UNKNOWN', reason: 'x', retryable: false },
+      { kind: 'succeeded', outbound: false },
+      { kind: 'unknown', outbound: true },
+    ] as const) {
+      expect(codeOf(() => store.resolveUnknownOperation(ACTOR, 'run_1', 'op_u', { at: T4, evidenceId: 'ev_ok', outcome: outcome as never }))).toBe(
+        'invalid_input'
+      )
+      staysUnknown()
+    }
+    // 证据 kind=unknown 或 ok/outbound 与结局不相容 → 拒绝
+    expect(
+      codeOf(() =>
+        store.resolveUnknownOperation(ACTOR, 'run_1', 'op_u', { at: T4, evidenceId: 'ev_unknown_kind', outcome: { kind: 'succeeded', outbound: true } })
+      )
+    ).toBe('evidence_required')
+    staysUnknown()
+    expect(
+      codeOf(() =>
+        store.resolveUnknownOperation(ACTOR, 'run_1', 'op_u', {
+          at: T4,
+          evidenceId: 'ev_not_outbound',
+          outcome: { kind: 'failed', outbound: true, code: 'TIMEOUT', reason: 'x', retryable: false },
+        })
+      )
+    ).toBe('evidence_required')
+    staysUnknown()
+    expect(
+      codeOf(() =>
+        store.resolveUnknownOperation(ACTOR, 'run_1', 'op_u', {
+          at: T4,
+          evidenceId: 'ev_ok',
+          outcome: { kind: 'failed', outbound: true, code: 'TIMEOUT', reason: 'x', retryable: false },
+        })
+      )
+    ).toBe('evidence_required')
+    staysUnknown()
+    expect(
+      codeOf(() => store.resolveUnknownOperation(ACTOR, 'run_1', 'op_u', { at: T4, evidenceId: 'ev_fail', outcome: { kind: 'succeeded', outbound: true } }))
+    ).toBe('evidence_required')
+    staysUnknown()
+    // 仍不能 completed
+    expect(codeOf(() => store.updateRunStatus(ACTOR, 'run_1', { status: 'completed', answer: 'ok', at: T4 }))).toBe('run_blocked_by_unknown')
+    // 确定成功证据 → 补记 succeeded 并带真实工具结果
+    const resolved = store.resolveUnknownOperation(ACTOR, 'run_1', 'op_u', { at: T4, evidenceId: 'ev_ok', outcome: { kind: 'succeeded', outbound: true } })
+    expect(resolved.operation.status).toBe('succeeded')
+    expect(resolved.operation.outcome).toEqual({ kind: 'succeeded', outbound: true })
+    expect(resolved.event.type).toBe('operation.updated')
+    // 终态后不再接受第二次补记
+    expect(
+      codeOf(() =>
+        store.resolveUnknownOperation(ACTOR, 'run_1', 'op_u', {
+          at: T4,
+          evidenceId: 'ev_fail',
+          outcome: { kind: 'failed', outbound: true, code: 'TIMEOUT', reason: 'x', retryable: false },
+        })
+      )
+    ).toBe('operation_not_settleable')
+  })
+
+  it('rejects evidence recorded for an older input version of the unknown operation', () => {
+    seedRun()
+    store.createOperation(ACTOR, {
+      id: 'op_v',
+      runId: 'run_1',
+      toolName: 'report.query',
+      toolKind: 'business.query',
+      riskLevel: 'R0',
+      status: 'awaiting_input',
+      argsRaw: {},
+      createdAt: T1,
+    })
+    store.openWait(ACTOR, {
+      id: 'wait_v',
+      runId: 'run_1',
+      operationId: 'op_v',
+      kind: 'input',
+      createdAt: T1,
+      expiresAt: EXPIRES,
+      form: { missing: ['x'], fields: [{ path: 'x', schema: { type: 'string' } }] },
+    })
+    store.recordToolEvidence(ACTOR, {
+      id: 'ev_v1',
+      runId: 'run_1',
+      operationId: 'op_v',
+      inputVersion: 1,
+      kind: 'recovery',
+      ok: true,
+      outbound: true,
+      createdAt: T1,
+    })
+    store.submitWaitInput(ACTOR, 'run_1', 'wait_v', { submissionId: 'inp_v', inputVersion: 1, values: { x: 'ok' }, submittedAt: T2 })
+    store.claimOperation(ACTOR, 'run_1', 'op_v', T2)
+    store.settleOperation(ACTOR, 'run_1', 'op_v', { at: T3, outcome: { kind: 'unknown', outbound: true, reason: 'transport_lost' } })
+    expect(
+      codeOf(() => store.resolveUnknownOperation(ACTOR, 'run_1', 'op_v', { at: T4, evidenceId: 'ev_v1', outcome: { kind: 'succeeded', outbound: true } }))
+    ).toBe('evidence_required')
+    expect(store.getOperation(ACTOR, 'run_1', 'op_v').status).toBe('unknown')
+    // 当前版本（inputVersion=2）的证据才可补记
+    store.recordToolEvidence(ACTOR, {
+      id: 'ev_v2',
+      runId: 'run_1',
+      operationId: 'op_v',
+      inputVersion: 2,
+      kind: 'recovery',
+      ok: true,
+      outbound: true,
+      createdAt: T3,
+    })
+    const resolved = store.resolveUnknownOperation(ACTOR, 'run_1', 'op_v', { at: T4, evidenceId: 'ev_v2', outcome: { kind: 'succeeded', outbound: true } })
+    expect(resolved.operation.status).toBe('succeeded')
   })
 })
 
@@ -869,6 +1280,24 @@ describe('runtime store: approval waits and decisions', () => {
       'wait_kind_mismatch'
     )
   })
+
+  it('checks run and wait ownership before validating the decision body (anti-enumeration)', () => {
+    seedApprovalOp()
+    openApproval()
+    const malformed = { decisionId: '', decidedAt: 'not-a-time', action: 'maybe' as never, actorName: 5 as never }
+    // OTHER actor / 不存在的资源 + 畸形 body → not_owned / not_found，而不是 invalid_decision / invalid_input
+    expect(codeOf(() => store.decideWait(OTHER, 'run_1', 'wait_1', malformed))).toBe('not_owned')
+    expect(codeOf(() => store.decideWait(ACTOR, 'run_missing', 'wait_1', malformed))).toBe('not_found')
+    expect(codeOf(() => store.decideWait(ACTOR, 'run_1', 'wait_missing', malformed))).toBe('not_found')
+    expect(codeOf(() => store.decideWait(OTHER, 'run_1', 'wait_1', { decisionId: 'dec_x', decidedAt: T2, action: 'approve' }))).toBe('not_owned')
+    // 合法归属 + 畸形 body → body 形态错误
+    expect(codeOf(() => store.decideWait(ACTOR, 'run_1', 'wait_1', { decisionId: 'dec_x', decidedAt: T2, action: 'maybe' as never }))).toBe('invalid_decision')
+    expect(codeOf(() => store.decideWait(ACTOR, 'run_1', 'wait_1', malformed))).toBe('invalid_input')
+    expect(codeOf(() => store.decideWait(ACTOR, 'run_1', 'wait_1', { decisionId: '', decidedAt: T2, action: 'approve' }))).toBe('invalid_input')
+    expect(codeOf(() => store.decideWait(ACTOR, 'run_1', 'wait_1', { decisionId: 'dec_x', decidedAt: 'bad', action: 'approve' }))).toBe('invalid_input')
+    // 畸形 body 不改变等待状态
+    expect(store.getWait(ACTOR, 'run_1', 'wait_1').status).toBe('open')
+  })
 })
 
 describe('runtime store: input waits, submissions and idempotency', () => {
@@ -1030,9 +1459,13 @@ describe('runtime store: input waits, submissions and idempotency', () => {
         })
       )
     ).toBe('idempotency_key_conflict')
-    // 无幂等键的再次提交 → 已提交
+    // 无幂等键 + 错误版本（≠ wait 绑定的 1）→ 版本冲突先于「已提交」闭合
     expect(
-      codeOf(() => store.submitWaitInput(ACTOR, 'run_1', 'wait_1', { submissionId: 'inp_3', inputVersion: 1, values: { reportId: 'r1' }, submittedAt: T4 }))
+      codeOf(() => store.submitWaitInput(ACTOR, 'run_1', 'wait_1', { submissionId: 'inp_3', inputVersion: 2, values: { reportId: 'r1' }, submittedAt: T4 }))
+    ).toBe('wait_input_version_conflict')
+    // 无幂等键 + 绑定版本 1 的另一次提交 → 已提交（wait_already_submitted）
+    expect(
+      codeOf(() => store.submitWaitInput(ACTOR, 'run_1', 'wait_1', { submissionId: 'inp_4', inputVersion: 1, values: { reportId: 'r1' }, submittedAt: T4 }))
     ).toBe('wait_already_submitted')
   })
 
@@ -1137,6 +1570,162 @@ describe('runtime store: input waits, submissions and idempotency', () => {
       codeOf(() => store.submitWaitInput(ACTOR, 'run_1', 'wait_1', { submissionId: 'inp_late', inputVersion: 1, values: { reportId: 'r1' }, submittedAt: T4 }))
     ).toBe('wait_expired')
   })
+
+  it('checks run and wait ownership before validating submission body and idempotency key (anti-enumeration)', () => {
+    seedInputOp()
+    openInput()
+    const malformed = {
+      submissionId: '',
+      submittedAt: 'not-a-time',
+      inputVersion: 0,
+      values: [] as never,
+      idempotencyKey: '',
+      operationStatus: 'bogus' as never,
+      missing: 'x' as never,
+    }
+    expect(codeOf(() => store.submitWaitInput(OTHER, 'run_1', 'wait_1', malformed))).toBe('not_owned')
+    expect(codeOf(() => store.submitWaitInput(ACTOR, 'run_missing', 'wait_1', malformed))).toBe('not_found')
+    expect(codeOf(() => store.submitWaitInput(ACTOR, 'run_1', 'wait_missing', malformed))).toBe('not_found')
+    // OTHER + 错误幂等键/畸形 body 仍返回 not_owned，不先抛 invalid_idempotency_key / invalid_wait_input
+    expect(
+      codeOf(() =>
+        store.submitWaitInput(OTHER, 'run_1', 'wait_1', { submissionId: 'inp_1', inputVersion: 1, values: {}, submittedAt: T2, idempotencyKey: 'wrong-key' })
+      )
+    ).toBe('not_owned')
+    // 合法归属 + 畸形 body/header → invalid_*
+    expect(codeOf(() => store.submitWaitInput(ACTOR, 'run_1', 'wait_1', malformed))).toBe('invalid_input')
+    expect(
+      codeOf(() => store.submitWaitInput(ACTOR, 'run_1', 'wait_1', { submissionId: 'inp_1', inputVersion: 1, values: {}, submittedAt: T2, idempotencyKey: '' }))
+    ).toBe('invalid_idempotency_key')
+    expect(
+      codeOf(() =>
+        store.submitWaitInput(ACTOR, 'run_1', 'wait_1', { submissionId: 'inp_1', inputVersion: 1, values: {}, submittedAt: T2, idempotencyKey: 'wrong-key' })
+      )
+    ).toBe('invalid_idempotency_key')
+    expect(store.getWait(ACTOR, 'run_1', 'wait_1').status).toBe('open')
+  })
+
+  it('checks inputVersion before the already-submitted closure while replaying immutable idempotent records first', () => {
+    seedInputOp()
+    openInput()
+    store.submitWaitInput(ACTOR, 'run_1', 'wait_1', {
+      submissionId: 'inp_1',
+      idempotencyKey: 'op_1',
+      inputVersion: 1,
+      values: { reportId: 'r1' },
+      submittedAt: T2,
+    })
+    // 已 submitted + 错版本（2 ≠ wait 绑定 1）→ 版本冲突，而不是 wait_already_submitted
+    expect(
+      codeOf(() => store.submitWaitInput(ACTOR, 'run_1', 'wait_1', { submissionId: 'inp_2', inputVersion: 2, values: { reportId: 'r2' }, submittedAt: T3 }))
+    ).toBe('wait_input_version_conflict')
+    // 已 submitted + 绑定版本 1 的另一次提交（无幂等记录命中）→ wait_already_submitted
+    expect(
+      codeOf(() => store.submitWaitInput(ACTOR, 'run_1', 'wait_1', { submissionId: 'inp_3', inputVersion: 1, values: { reportId: 'r2' }, submittedAt: T3 }))
+    ).toBe('wait_already_submitted')
+    // 不可变幂等记录优先于版本检查：同 key 同 body（哪怕之后又带 submittedAt/新版本）→ 200 重放；同 key 异 body → 幂等冲突
+    const replay = store.submitWaitInput(ACTOR, 'run_1', 'wait_1', {
+      submissionId: 'inp_4',
+      idempotencyKey: 'op_1',
+      inputVersion: 1,
+      values: { reportId: 'r1' },
+      submittedAt: T4,
+    })
+    expect(replay.replayed).toBe(true)
+    expect(replay.submission.id).toBe('inp_1')
+    expect(replay.events).toEqual([])
+    expect(
+      codeOf(() =>
+        store.submitWaitInput(ACTOR, 'run_1', 'wait_1', {
+          submissionId: 'inp_5',
+          idempotencyKey: 'op_1',
+          inputVersion: 2,
+          values: { reportId: 'r1' },
+          submittedAt: T3,
+        })
+      )
+    ).toBe('idempotency_key_conflict')
+  })
+
+  it('rejects expired waits before version conflicts for both open-past-expiry and closed-expired waits', () => {
+    seedInputOp()
+    openInput()
+    // open 但 submittedAt 已到/过 expiresAt + 错版本 → wait_expired（到期检查先于版本）
+    expect(
+      codeOf(() =>
+        store.submitWaitInput(ACTOR, 'run_1', 'wait_1', { submissionId: 'inp_late', inputVersion: 2, values: { reportId: 'r1' }, submittedAt: EXPIRES })
+      )
+    ).toBe('wait_expired')
+    expect(store.getWait(ACTOR, 'run_1', 'wait_1').status).toBe('open')
+    // 已结算为 expired + 错版本 → wait_expired（expired 状态先于版本）
+    store.closeWait(ACTOR, 'run_1', 'wait_1', { status: 'expired', at: EXPIRES })
+    expect(
+      codeOf(() => store.submitWaitInput(ACTOR, 'run_1', 'wait_1', { submissionId: 'inp_late2', inputVersion: 2, values: { reportId: 'r1' }, submittedAt: T4 }))
+    ).toBe('wait_expired')
+    expect(store.getOperation(ACTOR, 'run_1', 'op_1').status).toBe('expired')
+    expect(store.getRun(ACTOR, 'run_1').lastEventSeq).toBe(store.readRunEvents(ACTOR, 'run_1').events.length)
+  })
+
+  it('keeps runtime_operation_inputs immutable through schema-level UPDATE/DELETE triggers', () => {
+    const path = tempDbPath('immutable-inputs')
+    const fileStore = openRuntimeStore(path)
+    const reader = new DatabaseSync(path)
+    try {
+      fileStore.createRun(ACTOR, { id: 'run_1', conversationId: 'conv_1', createdAt: T0 })
+      fileStore.createOperation(ACTOR, {
+        id: 'op_1',
+        runId: 'run_1',
+        toolName: 'report.query',
+        toolKind: 'business.query',
+        riskLevel: 'R0',
+        status: 'awaiting_input',
+        argsRaw: { deviceId: 'd1' },
+        secretFieldPaths: ['profile.pin'],
+        createdAt: T1,
+      })
+      fileStore.openWait(ACTOR, {
+        id: 'wait_1',
+        runId: 'run_1',
+        operationId: 'op_1',
+        kind: 'input',
+        createdAt: T1,
+        expiresAt: EXPIRES,
+        form: { missing: ['profile.pin'], fields: [{ path: 'profile.pin', secret: true, schema: { type: 'string' } }] },
+      })
+      const submitted = fileStore.submitWaitInput(ACTOR, 'run_1', 'wait_1', {
+        submissionId: 'inp_1',
+        idempotencyKey: 'op_1',
+        inputVersion: 1,
+        values: { profile: { pin: 'PinSecret#5' }, reportId: 'r1' },
+        submittedAt: T2,
+      })
+      expect(() => reader.prepare("UPDATE runtime_operation_inputs SET values_redacted = '{}' WHERE operation_id = 'op_1'").run()).toThrow(
+        /runtime_operation_inputs_immutable/
+      )
+      expect(() => reader.prepare("DELETE FROM runtime_operation_inputs WHERE operation_id = 'op_1'").run()).toThrow(/runtime_operation_inputs_immutable/)
+      const row = reader
+        .prepare('SELECT values_redacted, values_internal FROM runtime_operation_inputs WHERE operation_id = ? AND input_version = 2')
+        .get('op_1') as unknown as {
+        values_redacted: string
+        values_internal: string
+      }
+      expect(JSON.parse(row.values_redacted)).toEqual({ profile: { pin: '***' }, reportId: 'r1' })
+      expect(row.values_redacted).not.toContain('PinSecret#5')
+      // 插入/幂等重放不受触发器影响
+      const replay = fileStore.submitWaitInput(ACTOR, 'run_1', 'wait_1', {
+        submissionId: 'inp_other',
+        idempotencyKey: 'op_1',
+        inputVersion: 1,
+        values: { reportId: 'r1', profile: { pin: 'PinSecret#5' } },
+        submittedAt: T4,
+      })
+      expect(replay.replayed).toBe(true)
+      expect(replay.submission).toEqual(submitted.submission)
+    } finally {
+      reader.close()
+      fileStore.close()
+    }
+  })
 })
 
 describe('runtime store: session entries', () => {
@@ -1224,6 +1813,15 @@ describe('runtime store: session entries', () => {
 
   it('appends tool_result, system_revision and summary entries with whitelist views and internal roundtrip', () => {
     seedConversationRun()
+    store.createOperation(ACTOR, {
+      id: 'op_1',
+      runId: 'run_1',
+      toolName: 'device.restart',
+      toolKind: 'device.command',
+      riskLevel: 'R2',
+      argsRaw: {},
+      createdAt: T1,
+    })
     store.appendSessionEntry(ACTOR, { id: 'entry_1', conversationId: 'conv_1', runId: 'run_1', createdAt: T1, kind: 'user_input', text: 'u1' })
     store.appendSessionEntry(ACTOR, { id: 'entry_2', conversationId: 'conv_1', runId: 'run_1', createdAt: T1, kind: 'user_input', text: 'u2' })
     store.appendSessionEntry(ACTOR, { id: 'entry_3', conversationId: 'conv_1', runId: 'run_1', createdAt: T1, kind: 'user_input', text: 'u3' })
@@ -1263,6 +1861,49 @@ describe('runtime store: session entries', () => {
         })
       )
     ).toBe('unknown_outcome_not_allowed')
+    // A-03：tool_result 必须关联存在、同 run、同归属的操作
+    expect(
+      codeOf(() =>
+        store.appendSessionEntry(ACTOR, {
+          id: 'entry_missing_op',
+          conversationId: 'conv_1',
+          runId: 'run_1',
+          createdAt: T2,
+          kind: 'tool_result',
+          operationId: 'op_missing',
+          status: 'succeeded',
+          text: 'x',
+        })
+      )
+    ).toBe('invalid_input')
+    expect(
+      codeOf(() =>
+        store.appendSessionEntry(ACTOR, {
+          id: 'entry_no_run',
+          conversationId: 'conv_1',
+          createdAt: T2,
+          kind: 'tool_result',
+          operationId: 'op_1',
+          status: 'succeeded',
+          text: 'x',
+        })
+      )
+    ).toBe('invalid_input')
+    store.createRun(OTHER, { id: 'run_b', conversationId: 'conv_b', createdAt: T0 })
+    expect(
+      codeOf(() =>
+        store.appendSessionEntry(OTHER, {
+          id: 'entry_other_op',
+          conversationId: 'conv_b',
+          runId: 'run_b',
+          createdAt: T2,
+          kind: 'tool_result',
+          operationId: 'op_1',
+          status: 'succeeded',
+          text: 'x',
+        })
+      )
+    ).toBe('not_owned')
     expect(
       codeOf(() =>
         store.appendSessionEntry(ACTOR, {
@@ -1481,6 +2122,19 @@ describe('runtime store: session entries', () => {
     expect(codeOf(() => store.appendSessionEntry(OTHER, { id: 'e4', conversationId: 'conv_2', createdAt: T1, kind: 'user_input', text: 'x' }))).toBe(
       'not_owned'
     )
+  })
+
+  it('checks conversation ownership before validating entries query bounds (anti-enumeration)', () => {
+    seedConversationRun()
+    expect(codeOf(() => store.listConversationEntriesForActor(OTHER, 'conv_1', -5, 0))).toBe('not_owned')
+    expect(codeOf(() => store.listConversationEntriesForActor(ACTOR, 'conv_missing', -5, 0))).toBe('not_found')
+    expect(codeOf(() => store.listConversationEntriesInternalForActor(OTHER, 'conv_1', { afterSeq: -1, limit: 999999 }))).toBe('not_owned')
+    expect(codeOf(() => store.listConversationEntriesInternalForActor(ACTOR, 'conv_missing', { afterSeq: -1, limit: 0 }))).toBe('not_found')
+    // 合法归属 + 畸形 query → 形态错误
+    expect(codeOf(() => store.listConversationEntriesForActor(ACTOR, 'conv_1', -5, 0))).toBe('invalid_after_seq')
+    expect(codeOf(() => store.listConversationEntriesForActor(ACTOR, 'conv_1', 0, 0))).toBe('invalid_limit')
+    expect(codeOf(() => store.listConversationEntriesInternalForActor(ACTOR, 'conv_1', { afterSeq: 0.5 }))).toBe('invalid_after_seq')
+    expect(codeOf(() => store.listConversationEntriesInternalForActor(ACTOR, 'conv_1', { limit: 1001 }))).toBe('invalid_limit')
   })
 })
 
@@ -1784,6 +2438,12 @@ describe('runtime store: event replay', () => {
     expect(codeOf(() => store.readRunEvents(ACTOR, 'run_1', { limit: 1001 }))).toBe('invalid_limit')
     expect(codeOf(() => store.readRunEvents(OTHER, 'run_1'))).toBe('not_owned')
     expect(codeOf(() => store.readRunEvents(ACTOR, 'run_missing'))).toBe('not_found')
+  })
+
+  it('checks run ownership before validating event replay bounds (anti-enumeration)', () => {
+    store.createRun(ACTOR, { id: 'run_1', conversationId: 'conv_1', createdAt: T0 })
+    expect(codeOf(() => store.readRunEvents(OTHER, 'run_1', { afterSeq: -1, limit: 0 }))).toBe('not_owned')
+    expect(codeOf(() => store.readRunEvents(ACTOR, 'run_missing', { afterSeq: -1, limit: 100000 }))).toBe('not_found')
   })
 
   it('snapshot returns waits and operations ordered by createdAt then id with matching lastEventSeq', () => {

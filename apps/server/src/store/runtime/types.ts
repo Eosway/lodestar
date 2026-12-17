@@ -109,6 +109,8 @@ export interface CreateOperationInput {
   readonly argsDigest?: string
   /** secret:true 表单字段路径（顶层名或点分路径）；值只进内部参数列。 */
   readonly secretFieldPaths?: readonly string[]
+  /** 调用方附加的脱敏选项（额外 secretValues/secretKeys）。 */
+  readonly redaction?: RedactionMaskOptions
   readonly createdAt: string
 }
 
@@ -122,6 +124,8 @@ export interface SettleOperationInput {
   readonly outcome: OperationOutcome
   /** 仅 succeeded 时可带；summary/chart 再经 W1b 脱敏有界构造。 */
   readonly result?: OperationResultView
+  /** 调用方附加的脱敏选项（额外 secretValues/secretKeys）。 */
+  readonly redaction?: RedactionMaskOptions
 }
 
 export type ResolvedOperationOutcome = Exclude<OperationOutcome, { readonly kind: 'unknown' }>
@@ -131,6 +135,8 @@ export interface ResolveUnknownOperationInput {
   /** 必须指向同一 operation 已落库的工具证据行（仅证据补记可转终态）。 */
   readonly evidenceId: string
   readonly outcome: ResolvedOperationOutcome
+  /** 调用方附加的脱敏选项（额外 secretValues/secretKeys）。 */
+  readonly redaction?: RedactionMaskOptions
 }
 
 // ---------------------------------------------------------------------------
@@ -161,6 +167,8 @@ export interface OpenWaitInput {
   readonly summary?: string
   readonly argsRedacted?: Readonly<Record<string, unknown>>
   readonly card?: ConfirmationCard
+  /** 调用方附加的脱敏选项（额外 secretValues/secretKeys）。 */
+  readonly redaction?: RedactionMaskOptions
 }
 
 export interface WaitMutationResult {
@@ -175,6 +183,8 @@ export interface DecideWaitInput {
   /** 决定者来自身份头；此处只允许 display name，actorId 取方法入参（身份头）。 */
   readonly actorName?: string
   readonly decidedAt: string
+  /** 调用方附加的脱敏选项（额外 secretValues/secretKeys）。 */
+  readonly redaction?: RedactionMaskOptions
 }
 
 export interface DecideWaitResult {
@@ -206,6 +216,8 @@ export interface SubmitWaitInputInput {
   readonly missing?: readonly string[]
   /** 重新校验失败的摘要（已脱敏，不含值原文）。 */
   readonly validationErrors?: readonly string[]
+  /** 调用方附加的脱敏选项（额外 secretValues/secretKeys）。 */
+  readonly redaction?: RedactionMaskOptions
 }
 
 export interface SubmitWaitInputResult {

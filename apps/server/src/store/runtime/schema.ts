@@ -90,6 +90,8 @@ export const RUNTIME_TRIGGERS = [
   'trg_runtime_audit_log_no_delete',
   'trg_runtime_tool_evidence_no_update',
   'trg_runtime_tool_evidence_no_delete',
+  'trg_runtime_operation_inputs_no_update',
+  'trg_runtime_operation_inputs_no_delete',
   'trg_runtime_operations_no_requeue',
 ] as const
 
@@ -390,6 +392,7 @@ export const RUNTIME_SCHEMA_SQL = `
   ${immutableTriggers('runtime_events')}
   ${immutableTriggers('runtime_audit_log')}
   ${immutableTriggers('runtime_tool_evidence')}
+  ${immutableTriggers('runtime_operation_inputs')}
 
   -- 数据库中也不允许把 dispatching/unknown 重置回 ready（无回收器、无自动重投）。
   CREATE TRIGGER IF NOT EXISTS trg_runtime_operations_no_requeue BEFORE UPDATE OF status ON runtime_operations

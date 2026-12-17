@@ -91,6 +91,88 @@ export function redactValue(value: unknown, options?: RedactionMaskOptions): unk
   return redact(value, { ...options, maxBytes: Number.MAX_SAFE_INTEGER }).value
 }
 
+/** 仓储层额外按凭据掩码的键名（不依赖 packages 的默认词表）：pin/otp 类字段即使未在 secretFieldPaths 声明也掩码。 */
+const DEFAULT_SECRET_KEY_HINTS = ['pin', 'pinField', 'otp', 'oneTimePassword', 'passcode', 'verificationCode', 'smsCode', 'totp', 'mfaCode'] as const
+
+/** 规范化 secretFieldPaths：去重、去首尾空白，点分路径每段非空（顶层名与点分路径都支持）。 */
+export function normalizeSecretPaths(paths: unknown): string[] {
+  if (paths === undefined) return []
+  if (!Array.isArray(paths)) throw new RuntimeStoreError('invalid_input', 'secretFieldPaths must be an array of non-empty strings')
+  const out: string[] = []
+  for (const raw of paths) {
+    if (typeof raw !== 'string' || raw.trim().length === 0) {
+      throw new RuntimeStoreError('invalid_input', 'secretFieldPaths must be an array of non-empty strings')
+    }
+    const path = raw.trim()
+    if (path.split('.').some((segment) => segment.length === 0)) {
+      throw new RuntimeStoreError('invalid_input', 'secretFieldPaths entries must be dot-separated non-empty segments')
+    }
+    if (!out.includes(path)) out.push(path)
+  }
+  return out
+}
+
+/** 解析库内 secret_fields 列（规范化路径清单；损坏值按空清单处理，绝不把清单当值输出）。 */
+export function parseSecretFields(text: string | null | undefined): string[] {
+  if (text === null || text === undefined) return []
+  try {
+    return normalizeSecretPaths(JSON.parse(text) as unknown)
+  } catch {
+    return []
+  }
+}
+
+function collectSecretLeaf(value: unknown, out: string[]): void {
+  if (typeof value === 'string') {
+    if (value.length > 0) out.push(value)
+    return
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) collectSecretLeaf(item, out)
+  }
+}
+
+/** 按路径（含扁平点分键与嵌套对象/字符串数组叶子）提取需要按字面值掩码的 secret 值。 */
+function traverseSecretPath(node: unknown, segments: readonly string[], out: string[]): void {
+  if (node === null || typeof node !== 'object' || Array.isArray(node)) return
+  const record = node as Record<string, unknown>
+  const rest = segments.join('.')
+  if (Object.prototype.hasOwnProperty.call(record, rest)) {
+    collectSecretLeaf(record[rest], out)
+    return
+  }
+  if (segments.length === 1) return
+  const key = segments[0]
+  if (Object.prototype.hasOwnProperty.call(record, key)) traverseSecretPath(record[key], segments.slice(1), out)
+}
+
+export function collectSecretValues(sources: readonly unknown[], secretPaths: readonly string[]): string[] {
+  const out: string[] = []
+  for (const source of sources) {
+    if (!isPlainObject(source)) continue
+    for (const path of secretPaths) traverseSecretPath(source, path.split('.'), out)
+  }
+  return out
+}
+
+/**
+ * 组合脱敏选项：默认 pin/otp 键提示 + 调用方附加选项 + 操作 secret 路径（完整路径与各段键名）+
+ * 从入参/执行参数/已提交输入中按路径提取出的字面 secret 值。
+ */
+export function composeRedaction(base?: RedactionMaskOptions, secretPaths: readonly string[] = [], sources: readonly unknown[] = []): RedactionMaskOptions {
+  // 显式 secretFieldPaths 与默认 pin/otp 提示键都按路径提取字面值，供自由文本出口（reason/summary/日志等）掩码。
+  const extractPaths = [...secretPaths, ...DEFAULT_SECRET_KEY_HINTS]
+  const secretValues = [...(base?.secretValues ?? []), ...collectSecretValues(sources, extractPaths)]
+  const secretKeys: string[] = [...DEFAULT_SECRET_KEY_HINTS, ...(base?.secretKeys ?? [])]
+  for (const path of secretPaths) {
+    secretKeys.push(path)
+    // 只登记完整路径与叶子段：登记父级段（如 profile）会把整个嵌套对象整值抹成 '***'，丢失非秘密兄弟字段。
+    const segments = path.split('.')
+    secretKeys.push(segments[segments.length - 1])
+  }
+  return { secretValues, secretKeys }
+}
+
 /** 规范化（键按字典序）JSON 序列化：用于幂等请求体摘要，键顺序不同视为同一请求体。 */
 export function canonicalJson(value: unknown): string {
   if (value === null) return 'null'
@@ -219,7 +301,7 @@ export function sanitizeWaitForm(form: WaitFormInput, options?: RedactionMaskOpt
   if (!Array.isArray(form.missing) || !Array.isArray(form.fields)) {
     throw new RuntimeStoreError('invalid_input', 'wait.form.missing and wait.form.fields must be arrays')
   }
-  const missing = form.missing.map((item) => requireNonEmptyString(item, 'wait.form.missing[]'))
+  const missing = form.missing.map((item) => redactText(requireNonEmptyString(item, 'wait.form.missing[]'), options))
   const seenPaths = new Set<string>()
   const fields: WaitFormFieldView[] = form.fields.map((field) => {
     if (!isPlainObject(field)) throw new RuntimeStoreError('invalid_input', 'wait.form.fields[] must be objects')

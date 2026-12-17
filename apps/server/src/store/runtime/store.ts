@@ -66,9 +66,12 @@ import { StoreBusyError } from '../errors.js'
 import { RuntimeStoreError, type RuntimeStoreErrorDetails } from './errors.js'
 import {
   assertNoForbiddenKeys,
+  composeRedaction,
   deriveArgsSummary,
   isPlainObject,
+  normalizeSecretPaths,
   parseJsonColumn,
+  parseSecretFields,
   redactText,
   redactValue,
   requestBodyDigest,
@@ -587,7 +590,7 @@ function submissionView(row: SubmissionRow): InputSubmissionView {
   }
 }
 
-function auditView(row: AuditRow): RuntimeAuditView {
+function auditView(row: AuditRow, redaction?: RedactionMaskOptions): RuntimeAuditView {
   const inputParsed = parseJsonColumn<{ value: unknown; truncated: boolean }>(row.input_json)
   const outputParsed = parseJsonColumn<{ mode: 'summary' | 'full'; value: unknown; truncated: boolean }>(row.output_json)
   const detailsParsed = parseJsonColumn<Record<string, unknown>>(row.details_json)
@@ -609,8 +612,8 @@ function auditView(row: AuditRow): RuntimeAuditView {
     outbound: row.outbound === 1,
     ok: row.ok === 1,
     ...(row.code === null ? {} : { code: row.code as ErrorCode }),
-    ...(row.reason === null ? {} : { reason: redactText(row.reason) }),
-    ...(detailsParsed === undefined ? {} : { details: redactValue(detailsParsed) as Record<string, unknown> }),
+    ...(row.reason === null ? {} : { reason: redactText(row.reason, redaction) }),
+    ...(detailsParsed === undefined ? {} : { details: redactValue(detailsParsed, redaction) as Record<string, unknown> }),
     ...(row.http_status === null ? {} : { httpStatus: row.http_status }),
     inputHash: row.input_hash,
     elapsedMs: row.elapsed_ms,
@@ -618,20 +621,20 @@ function auditView(row: AuditRow): RuntimeAuditView {
     ...(row.capset === null ? {} : { capset: row.capset }),
     ...(row.capset_version === null ? {} : { capsetVersion: row.capset_version }),
     ...(row.provider_call_id === null ? {} : { providerCallId: row.provider_call_id }),
-    ...(inputParsed === undefined ? {} : { input: { value: redactValue(inputParsed.value), truncated: inputParsed.truncated } }),
+    ...(inputParsed === undefined ? {} : { input: { value: redactValue(inputParsed.value, redaction), truncated: inputParsed.truncated } }),
     ...(outputParsed === undefined
       ? {}
       : {
           output: {
             mode: outputParsed.mode,
-            value: outputParsed.mode === 'summary' ? outputParsed.value : redactValue(outputParsed.value),
+            value: outputParsed.mode === 'summary' ? outputParsed.value : redactValue(outputParsed.value, redaction),
             truncated: outputParsed.truncated,
           },
         }),
   }
 }
 
-function evidenceView(row: EvidenceRow): RuntimeToolEvidenceView {
+function evidenceView(row: EvidenceRow, redaction?: RedactionMaskOptions): RuntimeToolEvidenceView {
   const chart = parseJsonColumn<ToolChartPayload>(row.chart_json)
   return {
     id: row.id,
@@ -642,7 +645,7 @@ function evidenceView(row: EvidenceRow): RuntimeToolEvidenceView {
     ok: row.ok === 1,
     outbound: row.outbound === 1,
     ...(row.code === null ? {} : { code: row.code as ErrorCode }),
-    ...(row.reason === null ? {} : { reason: redactText(row.reason) }),
+    ...(row.reason === null ? {} : { reason: redactText(row.reason, redaction) }),
     ...(row.summary === null ? {} : { summary: row.summary }),
     ...(row.truncated === null ? {} : { truncated: row.truncated === 1 }),
     ...(chart === undefined ? {} : { chart }),
@@ -978,6 +981,9 @@ class InternalStore implements RuntimeStore {
           .run(id, input.conversationId ?? null, actorId, createdAt, createdAt)
       } catch (error) {
         if (isUniqueViolation(error)) {
+          // A-04：同 id 冲突与「会话已有活动 run」区分，避免把重复 runId 误报为 active_run_exists。
+          const sameId = this.#db.prepare('SELECT id FROM runtime_runs WHERE id = ?').get(id) as unknown as { id: string } | undefined
+          if (sameId !== undefined) throw new RuntimeStoreError('conflict', 'run id already exists', { runId: id })
           throw new RuntimeStoreError('active_run_exists', 'conversation already has an active run', { conversationId: input.conversationId ?? '' })
         }
         throw error
@@ -1149,15 +1155,10 @@ class InternalStore implements RuntimeStore {
       if (!isPlainObject(input.argsSummary)) throw new RuntimeStoreError('invalid_input', 'argsSummary must be a plain object')
       assertNoForbiddenKeys(input.argsSummary, 'argsSummary')
     }
-    const argsSummary = input.argsSummary === undefined ? deriveArgsSummary(input.argsRaw) : deriveArgsSummary(input.argsSummary)
+    const secretPaths = normalizeSecretPaths(input.secretFieldPaths)
+    const redaction = composeRedaction(input.redaction, secretPaths, [input.argsRaw, input.argsSummary])
+    const argsSummary = input.argsSummary === undefined ? deriveArgsSummary(input.argsRaw, redaction) : deriveArgsSummary(input.argsSummary, redaction)
     const argsDigest = input.argsDigest === undefined ? null : requireNonEmptyString(input.argsDigest, 'argsDigest')
-    let secretPaths: string[] = []
-    if (input.secretFieldPaths !== undefined) {
-      if (!Array.isArray(input.secretFieldPaths) || !input.secretFieldPaths.every((path) => typeof path === 'string' && path.length > 0)) {
-        throw new RuntimeStoreError('invalid_input', 'secretFieldPaths must be an array of non-empty strings')
-      }
-      secretPaths = [...new Set(input.secretFieldPaths)]
-    }
     return this.#write('createOperation', { runId, operationId: id }, () => {
       const run = this.#ownedRun(actorId, runId)
       if (isRunTerminal(run.status as RunStatus)) throw new RuntimeStoreError('run_terminal', 'cannot add operation to a terminal run', { runId })
@@ -1182,7 +1183,7 @@ class InternalStore implements RuntimeStore {
           createdAt
         )
       const operation = this.#operationViewById(id)
-      const event = this.#emitEvent(runId, 'operation.updated', createdAt, { operation })
+      const event = this.#emitEvent(runId, 'operation.updated', createdAt, { operation }, redaction)
       return { operation, event }
     })
   }
@@ -1232,7 +1233,8 @@ class InternalStore implements RuntimeStore {
 
   #outcomeColumns(
     outcome: OperationOutcome,
-    result?: OperationResultView
+    result?: OperationResultView,
+    redaction?: RedactionMaskOptions
   ): {
     kind: string
     outbound: number
@@ -1274,10 +1276,10 @@ class InternalStore implements RuntimeStore {
           if (!isPlainObject(result)) throw new RuntimeStoreError('invalid_input', 'result must be an object')
           if (result.summary !== undefined) {
             if (typeof result.summary !== 'string') throw new RuntimeStoreError('invalid_input', 'result.summary must be a string')
-            resultSummary = sanitizeToolResultText(result.summary).text
+            resultSummary = sanitizeToolResultText(result.summary, redaction).text
           }
           if (result.chart !== undefined) {
-            const chart = sanitizeToolChart(result.chart as ToolChartPayload)
+            const chart = sanitizeToolChart(result.chart as ToolChartPayload, redaction)
             resultChart = chart === undefined ? null : JSON.stringify(chart)
           }
           if (result.elapsedMs !== undefined) elapsedMs = requireNonNegativeInteger(result.elapsedMs, 'result.elapsedMs')
@@ -1307,7 +1309,7 @@ class InternalStore implements RuntimeStore {
           kind: 'failed',
           outbound: outcome.outbound ? 1 : 0,
           code,
-          reason: redactText(reason),
+          reason: redactText(reason, redaction),
           retryable: outcome.retryable ? 1 : 0,
           auditId: outcome.auditId === undefined ? null : requireNonEmptyString(outcome.auditId, 'outcome.auditId'),
         }
@@ -1349,9 +1351,10 @@ class InternalStore implements RuntimeStore {
     expectedStatus: string,
     outcome: OperationOutcome,
     result: OperationResultView | undefined,
-    at: string
+    at: string,
+    redaction?: RedactionMaskOptions
   ): void {
-    const cols = this.#outcomeColumns(outcome, result)
+    const cols = this.#outcomeColumns(outcome, result, redaction)
     const update = this.#db
       .prepare(
         `UPDATE runtime_operations SET status = ?, outcome_kind = ?, outcome_outbound = ?, outcome_code = ?, outcome_reason = ?, outcome_retryable = ?,
@@ -1397,9 +1400,10 @@ class InternalStore implements RuntimeStore {
       if (op.status !== 'dispatching') {
         throw new RuntimeStoreError('operation_not_settleable', 'only a dispatching operation can be settled', { runId, operationId })
       }
-      this.#writeOutcome(operationId, runId, actorId, 'dispatching', input.outcome, input.result, at)
+      const redaction = this.#operationRedaction(operationId, input.redaction, [input.outcome, input.result])
+      this.#writeOutcome(operationId, runId, actorId, 'dispatching', input.outcome, input.result, at, redaction)
       const operation = this.#operationViewById(operationId)
-      const event = this.#emitEvent(runId, 'operation.updated', at, { operation })
+      const event = this.#emitEvent(runId, 'operation.updated', at, { operation }, redaction)
       return { operation, event }
     })
   }
@@ -1418,17 +1422,46 @@ class InternalStore implements RuntimeStore {
       if (op.status !== 'unknown') {
         throw new RuntimeStoreError('operation_not_settleable', 'only an unknown operation can be resolved from evidence', { runId, operationId })
       }
-      if ((input.outcome as { kind?: unknown }).kind === 'unknown') {
-        throw new RuntimeStoreError('invalid_input', 'evidence resolution requires a determined outcome')
+      // §5.5 #4：unknown 只能凭确定证据补记为 succeeded(outbound:true) 或 failed(outbound:true)（非 OPERATION_OUTCOME_UNKNOWN）。
+      const candidate = input.outcome as { readonly kind?: unknown; readonly outbound?: unknown; readonly code?: unknown } | undefined
+      const kind = candidate?.kind
+      if (kind !== 'succeeded' && kind !== 'failed') {
+        throw new RuntimeStoreError('invalid_input', 'evidence resolution only accepts succeeded or failed(outbound:true) outcomes')
       }
-      const evidence = this.#db.prepare('SELECT id, run_id, operation_id FROM runtime_tool_evidence WHERE id = ?').get(evidenceId) as unknown as
-        { id: string; run_id: string; operation_id: string } | undefined
-      if (evidence === undefined || evidence.run_id !== runId || evidence.operation_id !== operationId) {
-        throw new RuntimeStoreError('evidence_required', 'resolution requires recorded evidence for the same operation', { runId, operationId })
+      if (candidate?.outbound !== true) {
+        throw new RuntimeStoreError('invalid_input', 'evidence resolution requires an outbound:true outcome')
       }
-      this.#writeOutcome(operationId, runId, actorId, 'unknown', input.outcome, undefined, at)
+      if (kind === 'failed' && candidate.code === 'OPERATION_OUTCOME_UNKNOWN') {
+        throw new RuntimeStoreError('invalid_input', 'OPERATION_OUTCOME_UNKNOWN cannot be recorded as a failed operation outcome')
+      }
+      const evidence = this.#db
+        .prepare('SELECT id, run_id, operation_id, input_version, kind, ok, outbound FROM runtime_tool_evidence WHERE id = ?')
+        .get(evidenceId) as unknown as
+        { id: string; run_id: string; operation_id: string; input_version: number; kind: string; ok: number; outbound: number } | undefined
+      if (
+        evidence === undefined ||
+        evidence.run_id !== runId ||
+        evidence.operation_id !== operationId ||
+        Number(evidence.input_version) !== Number(op.input_version) ||
+        evidence.kind === 'unknown'
+      ) {
+        throw new RuntimeStoreError(
+          'evidence_required',
+          'resolution requires recorded non-unknown evidence for the same operation at the current inputVersion',
+          {
+            runId,
+            operationId,
+          }
+        )
+      }
+      const compatible = kind === 'succeeded' ? evidence.ok === 1 && evidence.outbound === 1 : evidence.ok === 0 && evidence.outbound === 1
+      if (!compatible) {
+        throw new RuntimeStoreError('evidence_required', 'recorded evidence ok/outbound is incompatible with the resolved outcome', { runId, operationId })
+      }
+      const redaction = this.#operationRedaction(operationId, input.redaction, [input.outcome])
+      this.#writeOutcome(operationId, runId, actorId, 'unknown', input.outcome, undefined, at, redaction)
       const operation = this.#operationViewById(operationId)
-      const event = this.#emitEvent(runId, 'operation.updated', at, { operation })
+      const event = this.#emitEvent(runId, 'operation.updated', at, { operation }, redaction)
       return { operation, event }
     })
   }
@@ -1457,6 +1490,7 @@ class InternalStore implements RuntimeStore {
       if (existingOpen !== undefined)
         throw new RuntimeStoreError('conflict', 'operation already has an open wait', { runId, operationId, waitId: existingOpen.id })
 
+      const redaction = this.#operationRedaction(op.id, input.redaction)
       let formJson: string | null = null
       let summary: string | null = null
       let argsRedactedJson: string | null = null
@@ -1466,7 +1500,7 @@ class InternalStore implements RuntimeStore {
         if (input.summary !== undefined || input.argsRedacted !== undefined || input.card !== undefined) {
           throw new RuntimeStoreError('invalid_input', 'input wait does not accept approval metadata')
         }
-        formJson = JSON.stringify(sanitizeWaitForm(input.form))
+        formJson = JSON.stringify(sanitizeWaitForm(input.form, redaction))
       } else {
         if (input.form !== undefined) throw new RuntimeStoreError('invalid_input', 'approval wait does not accept a form')
         if (typeof input.summary !== 'string' || input.summary.trim().length === 0) {
@@ -1475,8 +1509,8 @@ class InternalStore implements RuntimeStore {
         if (!isPlainObject(input.argsRedacted)) throw new RuntimeStoreError('invalid_input', 'approval wait requires argsRedacted')
         if (op.risk_level === null) throw new RuntimeStoreError('invalid_input', 'approval wait requires the operation riskLevel')
         assertNoForbiddenKeys(input.argsRedacted, 'argsRedacted')
-        summary = redactApprovalSummary(input.summary)
-        argsRedactedJson = JSON.stringify(redactArguments(input.argsRedacted))
+        summary = redactApprovalSummary(input.summary, redaction)
+        argsRedactedJson = JSON.stringify(redactArguments(input.argsRedacted, redaction))
         if (input.card !== undefined) cardJson = JSON.stringify(assertEnum(input.card, CONFIRMATION_CARDS, 'card'))
       }
 
@@ -1514,8 +1548,8 @@ class InternalStore implements RuntimeStore {
       const wait = this.#waitViewById(id)
       const operation = this.#operationViewById(operationId)
       const events: RunEvent[] = []
-      events.push(this.#emitEvent(runId, 'wait.opened', createdAt, { wait }))
-      events.push(this.#emitEvent(runId, 'operation.updated', createdAt, { operation }))
+      events.push(this.#emitEvent(runId, 'wait.opened', createdAt, { wait }, redaction))
+      events.push(this.#emitEvent(runId, 'operation.updated', createdAt, { operation }, redaction))
       return { wait, operation, events }
     })
   }
@@ -1525,14 +1559,16 @@ class InternalStore implements RuntimeStore {
   }
 
   decideWait(actorId: string, runId: string, waitId: string, input: DecideWaitInput): DecideWaitResult {
-    const decisionId = requireId(input.decisionId, 'decision.id')
-    const decidedAt = requireTimestamp(input.decidedAt, 'decidedAt')
-    if (typeof input.action !== 'string') throw new RuntimeStoreError('invalid_decision', 'action must be approve|reject')
-    const action = assertEnum(input.action, DECISION_ACTIONS, 'action', 'invalid_decision')
-    if (input.actorName !== undefined && typeof input.actorName !== 'string') throw new RuntimeStoreError('invalid_input', 'actorName must be a string')
-    return this.#write('decideWait', { runId, waitId, decisionId }, () => {
+    return this.#write('decideWait', { runId, waitId }, () => {
+      // N2 优先级：身份 → run 归属 → wait 归属 → body 形态 → 不可变决定记录 → run 终态/wait 状态。
       const run = this.#ownedRun(actorId, runId)
       const wait = this.#ownedWait(actorId, runId, waitId)
+      const decisionId = requireId(input.decisionId, 'decision.id')
+      const decidedAt = requireTimestamp(input.decidedAt, 'decidedAt')
+      if (typeof input.action !== 'string') throw new RuntimeStoreError('invalid_decision', 'action must be approve|reject')
+      const action = assertEnum(input.action, DECISION_ACTIONS, 'action', 'invalid_decision')
+      if (input.actorName !== undefined && typeof input.actorName !== 'string') throw new RuntimeStoreError('invalid_input', 'actorName must be a string')
+      const redaction = this.#operationRedaction(wait.operation_id, input.redaction)
       const existing = this.#db.prepare(`SELECT ${DECISION_COLS} FROM runtime_decisions WHERE wait_id = ?`).get(waitId) as unknown as DecisionRow | undefined
       if (existing !== undefined) {
         if (existing.action === action) {
@@ -1557,7 +1593,7 @@ class InternalStore implements RuntimeStore {
       if (Number(op.input_version) !== Number(wait.input_version)) {
         throw new RuntimeStoreError('wait_input_version_conflict', 'wait input version no longer matches operation', { runId, waitId })
       }
-      const actorName = input.actorName === undefined ? null : redactText(input.actorName)
+      const actorName = input.actorName === undefined ? null : redactText(input.actorName, redaction)
       this.#db
         .prepare(
           'INSERT INTO runtime_decisions (id, wait_id, operation_id, run_id, input_version, action, actor_id, actor_name, decided_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
@@ -1591,9 +1627,9 @@ class InternalStore implements RuntimeStore {
       const waitAfter = this.#waitViewById(waitId)
       const operation = this.#operationViewById(wait.operation_id)
       const events: RunEvent[] = []
-      events.push(this.#emitEvent(runId, 'decision.recorded', decidedAt, { decision }))
-      events.push(this.#emitEvent(runId, 'wait.closed', decidedAt, { wait: waitAfter }))
-      events.push(this.#emitEvent(runId, 'operation.updated', decidedAt, { operation }))
+      events.push(this.#emitEvent(runId, 'decision.recorded', decidedAt, { decision }, redaction))
+      events.push(this.#emitEvent(runId, 'wait.closed', decidedAt, { wait: waitAfter }, redaction))
+      events.push(this.#emitEvent(runId, 'operation.updated', decidedAt, { operation }, redaction))
       return { decision, wait: waitAfter, operation, events, replayed: false }
     })
   }
@@ -1649,37 +1685,41 @@ class InternalStore implements RuntimeStore {
 
   submitWaitInput(actorId: string, runId: string, waitId: string, input: SubmitWaitInputInput): SubmitWaitInputResult {
     requireNonEmptyString(actorId, 'actorId')
-    const submissionId = requireId(input.submissionId, 'submission.id')
-    const submittedAt = requireTimestamp(input.submittedAt, 'submittedAt')
-    if (typeof input.inputVersion !== 'number' || !Number.isInteger(input.inputVersion) || input.inputVersion < 1) {
-      throw new RuntimeStoreError('invalid_wait_input', 'inputVersion must be a positive integer')
-    }
-    if (!isPlainObject(input.values)) throw new RuntimeStoreError('invalid_wait_input', 'values must be a plain object')
-    assertNoForbiddenKeys(input.values, 'values')
-    if (input.idempotencyKey !== undefined) {
-      if (typeof input.idempotencyKey !== 'string' || input.idempotencyKey.length === 0 || input.idempotencyKey.length > ID_MAX_CHARS) {
-        throw new RuntimeStoreError('invalid_idempotency_key', 'idempotency key must be a non-empty string of at most 128 characters')
-      }
-    }
-    if (
-      input.operationStatus !== undefined &&
-      input.operationStatus !== 'awaiting_input' &&
-      input.operationStatus !== 'awaiting_approval' &&
-      input.operationStatus !== 'ready'
-    ) {
-      throw new RuntimeStoreError('invalid_wait_input', 'operationStatus is invalid')
-    }
-    if (input.missing !== undefined && (!Array.isArray(input.missing) || !input.missing.every((item) => typeof item === 'string'))) {
-      throw new RuntimeStoreError('invalid_wait_input', 'missing must be a string array')
-    }
-    if (input.validationErrors !== undefined && (!Array.isArray(input.validationErrors) || !input.validationErrors.every((item) => typeof item === 'string'))) {
-      throw new RuntimeStoreError('invalid_wait_input', 'validationErrors must be a string array')
-    }
-    const digest = requestBodyDigest(input.inputVersion, input.values)
     return this.#write('submitWaitInput', { runId, waitId }, () => {
+      // N3 优先级：身份 → run 归属 → wait 归属/操作归属 → body/header 400 → 不可变幂等记录 → run 终态/种类/到期/取消 → 版本 → 已闭合 → 操作状态。
       const run = this.#ownedRun(actorId, runId)
       const wait = this.#ownedWait(actorId, runId, waitId)
       const opForCheck = this.#ownedOperation(actorId, runId, wait.operation_id)
+      const submissionId = requireId(input.submissionId, 'submission.id')
+      const submittedAt = requireTimestamp(input.submittedAt, 'submittedAt')
+      if (typeof input.inputVersion !== 'number' || !Number.isInteger(input.inputVersion) || input.inputVersion < 1) {
+        throw new RuntimeStoreError('invalid_wait_input', 'inputVersion must be a positive integer')
+      }
+      if (!isPlainObject(input.values)) throw new RuntimeStoreError('invalid_wait_input', 'values must be a plain object')
+      assertNoForbiddenKeys(input.values, 'values')
+      if (input.idempotencyKey !== undefined) {
+        if (typeof input.idempotencyKey !== 'string' || input.idempotencyKey.length === 0 || input.idempotencyKey.length > ID_MAX_CHARS) {
+          throw new RuntimeStoreError('invalid_idempotency_key', 'idempotency key must be a non-empty string of at most 128 characters')
+        }
+      }
+      if (
+        input.operationStatus !== undefined &&
+        input.operationStatus !== 'awaiting_input' &&
+        input.operationStatus !== 'awaiting_approval' &&
+        input.operationStatus !== 'ready'
+      ) {
+        throw new RuntimeStoreError('invalid_wait_input', 'operationStatus is invalid')
+      }
+      if (input.missing !== undefined && (!Array.isArray(input.missing) || !input.missing.every((item) => typeof item === 'string'))) {
+        throw new RuntimeStoreError('invalid_wait_input', 'missing must be a string array')
+      }
+      if (
+        input.validationErrors !== undefined &&
+        (!Array.isArray(input.validationErrors) || !input.validationErrors.every((item) => typeof item === 'string'))
+      ) {
+        throw new RuntimeStoreError('invalid_wait_input', 'validationErrors must be a string array')
+      }
+      const digest = requestBodyDigest(input.inputVersion, input.values)
       if (input.idempotencyKey !== undefined && input.idempotencyKey !== opForCheck.id) {
         throw new RuntimeStoreError('invalid_idempotency_key', 'idempotency key must equal the wait-bound operationId')
       }
@@ -1712,10 +1752,16 @@ class InternalStore implements RuntimeStore {
       if (wait.kind !== 'input') throw new RuntimeStoreError('wait_kind_mismatch', 'wait is not an input wait', { runId, waitId })
       if (wait.status === 'expired') throw new RuntimeStoreError('wait_expired', 'wait has expired', { runId, waitId })
       if (wait.status === 'cancelled') throw new RuntimeStoreError('wait_cancelled', 'wait was cancelled', { runId, waitId })
-      if (wait.status !== 'open') throw new RuntimeStoreError('wait_already_submitted', 'wait was already submitted', { runId, waitId })
-      if (Date.parse(submittedAt) >= Date.parse(wait.expires_at)) throw new RuntimeStoreError('wait_expired', 'wait has expired', { runId, waitId })
-      if (input.inputVersion !== Number(wait.input_version) || Number(opForCheck.input_version) !== Number(wait.input_version)) {
+      if (wait.status === 'open' && Date.parse(submittedAt) >= Date.parse(wait.expires_at)) {
+        throw new RuntimeStoreError('wait_expired', 'wait has expired', { runId, waitId })
+      }
+      // N3 顺序：版本检查先于「已闭合」。
+      if (input.inputVersion !== Number(wait.input_version)) {
         throw new RuntimeStoreError('wait_input_version_conflict', 'inputVersion does not match the wait-bound operation version', { runId, waitId })
+      }
+      if (wait.status !== 'open') throw new RuntimeStoreError('wait_already_submitted', 'wait was already submitted', { runId, waitId })
+      if (Number(opForCheck.input_version) !== Number(wait.input_version)) {
+        throw new RuntimeStoreError('wait_input_version_conflict', 'operation no longer matches the wait-bound input version', { runId, waitId })
       }
       const op = opForCheck
       const opStatusNow = op.status
@@ -1723,10 +1769,15 @@ class InternalStore implements RuntimeStore {
       const newVersion = Number(wait.input_version) + 1
       const nextOperationStatus: 'awaiting_input' | 'awaiting_approval' | 'ready' =
         input.operationStatus ?? (input.missing !== undefined && input.missing.length > 0 ? 'awaiting_input' : 'ready')
-      const missing = nextOperationStatus === 'awaiting_input' ? (input.missing ?? []) : undefined
-      const validationErrors = input.validationErrors === undefined ? undefined : input.validationErrors.map((item) => redactText(item))
-      const secretFields = parseJsonColumn<readonly string[]>(this.#secretFieldsOf(op.id)) ?? []
-      const redactedResult = redact(input.values, { secretKeys: secretFields, maxBytes: TOOL_ARGUMENTS_MAX_BYTES })
+      const redaction = this.#operationRedaction(op.id, input.redaction, [input.values])
+      const missing = nextOperationStatus === 'awaiting_input' ? (input.missing ?? []).map((item) => redactText(item, redaction)) : undefined
+      // 校验错误摘要是「字段: 原因」（如 "password: required"）：只按字面 secret 值掩码，不把原因词当凭据值抹掉。
+      const errorRedaction: RedactionMaskOptions = {
+        ...(redaction.secretValues === undefined ? {} : { secretValues: redaction.secretValues }),
+        ...(input.redaction?.secretKeys === undefined ? {} : { secretKeys: input.redaction.secretKeys }),
+      }
+      const validationErrors = input.validationErrors === undefined ? undefined : input.validationErrors.map((item) => redactText(item, errorRedaction))
+      const redactedResult = redact(input.values, { ...redaction, maxBytes: TOOL_ARGUMENTS_MAX_BYTES })
       const valuesRedacted = isPlainObject(redactedResult.value)
         ? (redactedResult.value as Record<string, unknown>)
         : { truncated: true, preview: typeof redactedResult.value === 'string' ? redactedResult.value : String(redactedResult.value) }
@@ -1774,17 +1825,42 @@ class InternalStore implements RuntimeStore {
       const waitAfter = this.#waitViewById(waitId)
       const operation = this.#operationViewById(op.id)
       const events: RunEvent[] = []
-      events.push(this.#emitEvent(runId, 'input.submitted', submittedAt, { submission }))
-      events.push(this.#emitEvent(runId, 'wait.closed', submittedAt, { wait: waitAfter }))
-      events.push(this.#emitEvent(runId, 'operation.updated', submittedAt, { operation }))
+      events.push(this.#emitEvent(runId, 'input.submitted', submittedAt, { submission }, redaction))
+      events.push(this.#emitEvent(runId, 'wait.closed', submittedAt, { wait: waitAfter }, redaction))
+      events.push(this.#emitEvent(runId, 'operation.updated', submittedAt, { operation }, redaction))
       return { submission, wait: waitAfter, operation, events, replayed: false }
     })
   }
 
-  #secretFieldsOf(operationId: string): string | null {
-    const row = this.#db.prepare('SELECT secret_fields FROM runtime_operations WHERE id = ?').get(operationId) as unknown as
-      { secret_fields: string | null } | undefined
-    return row?.secret_fields ?? null
+  /**
+   * 由操作携带的 secretFieldPaths + 执行参数 + 全部已提交内部输入组合脱敏选项：
+   * 掩码键名（完整路径与各段）并提取点分路径的字面值，确保摘要/事件/审计/证据/等待视图均不含明文。
+   */
+  #operationRedaction(operationId: string, base?: RedactionMaskOptions, extraSources: readonly unknown[] = []): RedactionMaskOptions {
+    const row = this.#db.prepare('SELECT secret_fields, execution_args FROM runtime_operations WHERE id = ?').get(operationId) as unknown as
+      { secret_fields: string | null; execution_args: string } | undefined
+    const paths = parseSecretFields(row?.secret_fields)
+    const sources: unknown[] = [...extraSources]
+    if (row !== undefined) {
+      try {
+        sources.push(JSON.parse(row.execution_args) as unknown)
+      } catch {
+        // 损坏的执行参数列不阻止脱敏；仅少了字面值提取来源
+      }
+    }
+    const inputRows = this.#db
+      .prepare('SELECT values_internal FROM runtime_operation_inputs WHERE operation_id = ? ORDER BY input_version ASC')
+      .all(operationId) as unknown as {
+      values_internal: string
+    }[]
+    for (const inputRow of inputRows) {
+      try {
+        sources.push(JSON.parse(inputRow.values_internal) as unknown)
+      } catch {
+        // 同上
+      }
+    }
+    return composeRedaction(base, paths, sources)
   }
 
   // ------------------------------------------------------------------ session entries
@@ -1798,7 +1874,7 @@ class InternalStore implements RuntimeStore {
       throw new RuntimeStoreError('invalid_input', 'summary entry requires runId')
     }
     if (draft.runId !== undefined) requireId(draft.runId, 'runId')
-    const redaction = options?.redaction
+    const redaction = composeRedaction(options?.redaction)
     return this.#write(
       'appendSessionEntry',
       { runId: draft.runId, operationId: draft.kind === 'tool_result' ? draft.operationId : undefined, seq: undefined },
@@ -1813,6 +1889,21 @@ class InternalStore implements RuntimeStore {
           if (run.conversation_id !== null && run.conversation_id !== conversationId) {
             throw new RuntimeStoreError('invalid_input', 'run belongs to a different conversation', { runId: draft.runId })
           }
+        }
+        // A-03：tool_result 条目必须关联到存在、同 run 且同归属的操作；正文按该操作的 secret 路径脱敏。
+        let toolRedaction: RedactionMaskOptions | undefined
+        if (draft.kind === 'tool_result') {
+          requireId(draft.operationId, 'operationId')
+          const ownerOp = this.#db.prepare('SELECT id, run_id, actor_id FROM runtime_operations WHERE id = ?').get(draft.operationId) as unknown as
+            { id: string; run_id: string; actor_id: string } | undefined
+          if (ownerOp === undefined) {
+            throw new RuntimeStoreError('invalid_input', 'tool_result.operationId must reference an existing operation', { operationId: draft.operationId })
+          }
+          if (ownerOp.actor_id !== actorId) throw new RuntimeStoreError('not_owned', 'operation not owned', { operationId: draft.operationId })
+          if (draft.runId === undefined || ownerOp.run_id !== draft.runId) {
+            throw new RuntimeStoreError('invalid_input', 'tool_result.runId must match the operation run', { operationId: draft.operationId })
+          }
+          toolRedaction = this.#operationRedaction(draft.operationId, options?.redaction, [draft.text, draft.chart])
         }
         const maxRow = this.#db
           .prepare('SELECT COALESCE(MAX(seq), 0) AS max_seq FROM runtime_session_entries WHERE conversation_id = ?')
@@ -1849,7 +1940,7 @@ class InternalStore implements RuntimeStore {
                 ...(draft.code === undefined ? {} : { code: draft.code }),
                 ...(draft.chart === undefined ? {} : { chart: draft.chart }),
               },
-              redaction
+              toolRedaction ?? redaction
             )
             break
           case 'system_revision':
@@ -2066,9 +2157,10 @@ class InternalStore implements RuntimeStore {
   }
 
   listConversationEntriesForActor(actorId: string, conversationId: string, afterSeq?: number, limit?: number): EntriesPage {
-    const query = this.#normalizeEntriesQuery({ ...(afterSeq === undefined ? {} : { afterSeq }), ...(limit === undefined ? {} : { limit }) })
     return this.#read(() => {
       this.#assertConversationOwned(actorId, conversationId)
+      // 归属断言先于 query 形态校验：非本人/不存在的会话不因畸形 query 泄漏形态错误（N9 防枚举）。
+      const query = this.#normalizeEntriesQuery({ ...(afterSeq === undefined ? {} : { afterSeq }), ...(limit === undefined ? {} : { limit }) })
       const rows = this.#loadEntriesPage(actorId, conversationId, query.afterSeq, query.limit)
       const hasMore = rows.length > query.limit
       const pageRows = hasMore ? rows.slice(0, query.limit) : rows
@@ -2079,9 +2171,9 @@ class InternalStore implements RuntimeStore {
   }
 
   listConversationEntriesInternalForActor(actorId: string, conversationId: string, query?: EntriesPageQuery): InternalEntriesPage {
-    const normalized = this.#normalizeEntriesQuery(query)
     return this.#read(() => {
       this.#assertConversationOwned(actorId, conversationId)
+      const normalized = this.#normalizeEntriesQuery(query)
       const rows = this.#loadJoinedEntries(conversationId, normalized.afterSeq)
       const visibleRows = rows.slice(0, normalized.limit + 1)
       const hasMore = visibleRows.length > normalized.limit
@@ -2111,16 +2203,17 @@ class InternalStore implements RuntimeStore {
   // ------------------------------------------------------------------ events read
 
   readRunEvents(actorId: string, runId: string, options?: ReadRunEventsOptions): ReadRunEventsResult {
-    const afterSeq = options?.afterSeq ?? 0
-    if (typeof afterSeq !== 'number' || !Number.isInteger(afterSeq) || afterSeq < 0) {
-      throw new RuntimeStoreError('invalid_after_seq', 'afterSeq must be a non-negative integer')
-    }
-    const limit = options?.limit ?? EVENTS_LIMIT_DEFAULT
-    if (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1 || limit > EVENTS_LIMIT_MAX) {
-      throw new RuntimeStoreError('invalid_limit', `limit must be an integer between 1 and ${EVENTS_LIMIT_MAX}`)
-    }
     return this.#read(() => {
       const run = this.#ownedRun(actorId, runId)
+      // 归属断言先于 query 形态校验（防枚举）。
+      const afterSeq = options?.afterSeq ?? 0
+      if (typeof afterSeq !== 'number' || !Number.isInteger(afterSeq) || afterSeq < 0) {
+        throw new RuntimeStoreError('invalid_after_seq', 'afterSeq must be a non-negative integer')
+      }
+      const limit = options?.limit ?? EVENTS_LIMIT_DEFAULT
+      if (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1 || limit > EVENTS_LIMIT_MAX) {
+        throw new RuntimeStoreError('invalid_limit', `limit must be an integer between 1 and ${EVENTS_LIMIT_MAX}`)
+      }
       const rows = this.#db
         .prepare('SELECT seq, type, at, payload FROM runtime_events WHERE run_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?')
         .all(runId, afterSeq, limit) as unknown as EventRow[]
@@ -2158,21 +2251,29 @@ class InternalStore implements RuntimeStore {
     if (input.logOutput !== undefined && input.logOutput !== false && input.logOutput !== 'summary' && input.logOutput !== true) {
       throw new RuntimeStoreError('invalid_input', 'logOutput must be false|summary|true')
     }
-    const details = sanitizeAuditDetails(input.details, input.redaction)
-    if (details !== undefined) assertNoForbiddenKeys(details, 'details')
     return this.#write('appendAudit', { runId, operationId }, () => {
       this.#ownedRun(actorId, runId)
       const op = this.#ownedOperation(actorId, runId, operationId)
       if (Number(input.inputVersion) !== Number(op.input_version)) {
         throw new RuntimeStoreError('invalid_input', 'audit inputVersion must match the operation current inputVersion')
       }
+      // M-01：审计所有可读出口（reason/actorName/decidedBy/details/input/output）统一使用操作级脱敏（含 secret 路径字面值）。
+      const redaction = this.#operationRedaction(operationId, input.redaction, [
+        input.rawInput,
+        input.rawOutput,
+        input.reason,
+        input.actorName,
+        input.decidedBy,
+        input.details,
+      ])
+      const details = sanitizeAuditDetails(input.details, redaction)
+      if (details !== undefined) assertNoForbiddenKeys(details, 'details')
       const toolName = input.toolName ?? op.tool_name
       const toolKind = input.toolKind ?? (op.tool_kind as ToolKind)
       assertEnum(toolKind, TOOL_KINDS, 'audit.toolKind')
       const riskLevel = input.riskLevel ?? (op.risk_level === null ? null : (op.risk_level as RiskLevel))
       if (riskLevel !== null) assertEnum(riskLevel, RISK_LEVELS, 'audit.riskLevel')
-      let reason = input.reason === undefined ? null : redactText(requireNonEmptyString(input.reason, 'reason'))
-      const redaction = input.redaction
+      let reason = input.reason === undefined ? null : redactText(requireNonEmptyString(input.reason, 'reason'), redaction)
 
       // logInput / logOutput 语义与 exec/samples 同一出口；redact 失败时省略字段并在 reason 追加 redact_failed。
       let inputCapture: { value: unknown; truncated: boolean } | undefined
@@ -2200,8 +2301,8 @@ class InternalStore implements RuntimeStore {
           reason = reason === null ? 'redact_failed' : `${reason},redact_failed`
         }
       }
-      const actorName = input.actorName === undefined ? null : redactText(requireNonEmptyString(input.actorName, 'actorName'))
-      const decidedBy = input.decidedBy === undefined ? null : redactText(requireNonEmptyString(input.decidedBy, 'decidedBy'))
+      const actorName = input.actorName === undefined ? null : redactText(requireNonEmptyString(input.actorName, 'actorName'), redaction)
+      const decidedBy = input.decidedBy === undefined ? null : redactText(requireNonEmptyString(input.decidedBy, 'decidedBy'), redaction)
       const argsDigest = input.argsDigest === undefined ? null : requireNonEmptyString(input.argsDigest, 'argsDigest')
       this.#db
         .prepare(
@@ -2239,7 +2340,7 @@ class InternalStore implements RuntimeStore {
           at
         )
       const row = this.#db.prepare(`SELECT ${AUDIT_COLS} FROM runtime_audit_log WHERE id = ?`).get(id) as unknown as AuditRow
-      return auditView(row)
+      return auditView(row, redaction)
     })
   }
 
@@ -2250,7 +2351,7 @@ class InternalStore implements RuntimeStore {
       const row = this.#db.prepare(`SELECT ${AUDIT_COLS} FROM runtime_audit_log WHERE id = ?`).get(auditId) as unknown as AuditRow | undefined
       if (row === undefined) throw new RuntimeStoreError('not_found', 'audit record not found')
       if (row.actor_id !== actorId) throw new RuntimeStoreError('not_owned', 'audit record not owned')
-      return auditView(row)
+      return auditView(row, this.#operationRedaction(row.operation_id))
     })
   }
 
@@ -2260,7 +2361,7 @@ class InternalStore implements RuntimeStore {
       const rows = this.#db
         .prepare(`SELECT ${AUDIT_COLS} FROM runtime_audit_log WHERE run_id = ? AND actor_id = ? ORDER BY created_at ASC, id ASC`)
         .all(runId, actorId) as unknown as AuditRow[]
-      return rows.map(auditView)
+      return rows.map((row) => auditView(row, this.#operationRedaction(row.operation_id)))
     })
   }
 
@@ -2283,18 +2384,19 @@ class InternalStore implements RuntimeStore {
     if (input.elapsedMs !== undefined) requireNonNegativeInteger(input.elapsedMs, 'elapsedMs')
     if (input.waitMs !== undefined) requireNonNegativeInteger(input.waitMs, 'waitMs')
     if (input.summary !== undefined && typeof input.summary !== 'string') throw new RuntimeStoreError('invalid_input', 'evidence summary must be a string')
-    const redaction = input.redaction
-    const sanitizedSummary = input.summary === undefined ? undefined : sanitizeToolResultText(input.summary, redaction)
-    const sanitizedChart = input.chart === undefined ? undefined : sanitizeToolChart(input.chart, redaction)
-    const chartDropped = input.chart !== undefined && sanitizedChart === undefined
-    const truncated = sanitizedSummary?.truncated === true || chartDropped
-    const reason = input.reason === undefined ? null : redactText(requireNonEmptyString(input.reason, 'reason'))
     return this.#write('recordToolEvidence', { runId, operationId }, () => {
       this.#ownedRun(actorId, runId)
       const op = this.#ownedOperation(actorId, runId, operationId)
       if (Number(input.inputVersion) !== Number(op.input_version)) {
         throw new RuntimeStoreError('invalid_input', 'evidence inputVersion must match the operation current inputVersion')
       }
+      // M-01：证据 summary/chart/reason 与视图二次脱敏均使用操作级脱敏（含 secret 路径字面值）。
+      const redaction = this.#operationRedaction(operationId, input.redaction, [input.summary, input.chart, input.reason])
+      const sanitizedSummary = input.summary === undefined ? undefined : sanitizeToolResultText(input.summary, redaction)
+      const sanitizedChart = input.chart === undefined ? undefined : sanitizeToolChart(input.chart, redaction)
+      const chartDropped = input.chart !== undefined && sanitizedChart === undefined
+      const truncated = sanitizedSummary?.truncated === true || chartDropped
+      const reason = input.reason === undefined ? null : redactText(requireNonEmptyString(input.reason, 'reason'), redaction)
       if (input.auditId !== undefined) {
         requireId(input.auditId, 'auditId')
         const audit = this.#db.prepare('SELECT run_id, operation_id FROM runtime_audit_log WHERE id = ?').get(input.auditId) as unknown as
@@ -2327,7 +2429,7 @@ class InternalStore implements RuntimeStore {
           createdAt
         )
       const row = this.#db.prepare(`SELECT ${EVIDENCE_COLS} FROM runtime_tool_evidence WHERE id = ?`).get(id) as unknown as EvidenceRow
-      return evidenceView(row)
+      return evidenceView(row, redaction)
     })
   }
 
@@ -2345,7 +2447,7 @@ class InternalStore implements RuntimeStore {
         .get(evidenceId) as unknown as (EvidenceRow & { runner_actor_id: string }) | undefined
       if (joined === undefined) throw new RuntimeStoreError('not_found', 'tool evidence not found')
       if (joined.runner_actor_id !== actorId) throw new RuntimeStoreError('not_owned', 'tool evidence not owned')
-      return evidenceView(joined)
+      return evidenceView(joined, this.#operationRedaction(joined.operation_id))
     })
   }
 
@@ -2357,7 +2459,7 @@ class InternalStore implements RuntimeStore {
         : this.#db
             .prepare(`SELECT ${EVIDENCE_COLS} FROM runtime_tool_evidence WHERE run_id = ? AND operation_id = ? ORDER BY created_at ASC, id ASC`)
             .all(runId, requireId(operationId, 'operationId'))) as unknown as EvidenceRow[]
-      return rows.map(evidenceView)
+      return rows.map((row) => evidenceView(row, this.#operationRedaction(row.operation_id)))
     })
   }
 }
