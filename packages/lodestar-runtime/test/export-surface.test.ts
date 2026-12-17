@@ -23,6 +23,7 @@ import type {
   AgentToolDetails,
   AgentToolFailureDetails,
   AgentToolResultDetails,
+  ApprovedOperationRecords,
   AssistantMessageEntry,
   AssistantMessageEntryInput,
   AssistantPrivateState,
@@ -33,6 +34,7 @@ import type {
   AssembleResult,
   AuditEvent,
   AuditSink,
+  BusinessFailureDeclarationProblem,
   CapsetDiagnostic,
   CapsetFiles,
   CapsetIssue,
@@ -52,17 +54,35 @@ import type {
   DataScopeEndpoint,
   DataScopePolicy,
   DataScopeReport,
+  DispatchUnknownReason,
   EventPayloadValidation,
   FetchTransportOptions,
   FieldSensitivity,
   FieldSensitivityRow,
   ForbiddenSessionEntryField,
+  GovernanceBatchCallBinding,
+  GovernanceBoundaryErrorCode,
+  GovernanceDecisionRecord,
+  GovernanceOperationRecord,
+  GovernanceRunRecord,
+  GovernanceWaitRecord,
+  GovernedToolBoundaryOptions,
   InputCheck,
   InputValidator,
   MappingContext,
   MemberCompileInput,
   MissingMember,
+  IssueOperationProofInput,
   NamedSystemSection,
+  OperationDispatchQualificationDenial,
+  OperationDispatchQualificationResult,
+  OperationProofBinding,
+  OperationProofEligibilityDenial,
+  OperationProofIssuanceDenial,
+  OperationProofIssuanceResult,
+  OperationProofToken,
+  OperationProofVerdict,
+  OperationProofVerifyFailureReason,
   OutputCheck,
   OutputValidator,
   OperationDispatchPort,
@@ -100,6 +120,9 @@ import type {
   SystemSectionRef,
   ToolCall,
   ToolCallRecorder,
+  ToolDispatchClassification,
+  ToolDispatchClassificationInput,
+  ToolFailureEvidence,
   ToolLoadoutItem,
   ToolProvenance,
   ToolResultEntry,
@@ -116,6 +139,7 @@ import type {
   UserInputEntry,
   UserInputEntryInput,
   UncoveredBinding,
+  VerifyOperationProofForDispatchInput,
 } from '../src/index.js'
 
 /**
@@ -152,6 +176,7 @@ function describeSurface(input: {
   agenttooldetails?: AgentToolDetails
   agenttoolfailuredetails?: AgentToolFailureDetails
   agenttoolresultdetails?: AgentToolResultDetails
+  approvedoperationrecords?: ApprovedOperationRecords
   assistantmessageentry?: AssistantMessageEntry
   assistantmessageentryinput?: AssistantMessageEntryInput
   assistantprivatestate?: AssistantPrivateState
@@ -162,6 +187,7 @@ function describeSurface(input: {
   assembleresult?: AssembleResult
   auditevent?: AuditEvent
   auditsink?: AuditSink
+  businessfailuredeclarationproblem?: BusinessFailureDeclarationProblem
   capsetdiagnostic?: CapsetDiagnostic
   capsetfiles?: CapsetFiles
   capsetissue?: CapsetIssue
@@ -181,17 +207,35 @@ function describeSurface(input: {
   datascopeendpoint?: DataScopeEndpoint
   datascopepolicy?: DataScopePolicy
   datascopereport?: DataScopeReport
+  dispatchunknownreason?: DispatchUnknownReason
   eventpayloadvalidation?: EventPayloadValidation
   fetchtransportoptions?: FetchTransportOptions
   fieldsensitivity?: FieldSensitivity
   fieldsensitivityrow?: FieldSensitivityRow
   forbiddensessionentryfield?: ForbiddenSessionEntryField
+  governancebatchcallbinding?: GovernanceBatchCallBinding
+  governanceboundaryerrorcode?: GovernanceBoundaryErrorCode
+  governancedecisionrecord?: GovernanceDecisionRecord
+  governanceoperationrecord?: GovernanceOperationRecord
+  governancerunrecord?: GovernanceRunRecord
+  governancewaitrecord?: GovernanceWaitRecord
+  governedtoolboundaryoptions?: GovernedToolBoundaryOptions
   inputcheck?: InputCheck
   inputvalidator?: InputValidator
   mappingcontext?: MappingContext
   membercompileinput?: MemberCompileInput
   missingmember?: MissingMember
+  issueoperationproofinput?: IssueOperationProofInput
   namedsystemsession?: NamedSystemSection
+  operationdispatchqualificationdenial?: OperationDispatchQualificationDenial
+  operationdispatchqualificationresult?: OperationDispatchQualificationResult
+  operationproofbinding?: OperationProofBinding
+  operationproofeligibilitydenial?: OperationProofEligibilityDenial
+  operationproofissuancedenial?: OperationProofIssuanceDenial
+  operationproofissuanceresult?: OperationProofIssuanceResult
+  operationprooftoken?: OperationProofToken
+  operationproofverdict?: OperationProofVerdict
+  operationproofverifyfailurereason?: OperationProofVerifyFailureReason
   outputcheck?: OutputCheck
   outputvalidator?: OutputValidator
   operationdispatchport?: OperationDispatchPort
@@ -229,6 +273,9 @@ function describeSurface(input: {
   systemsectionref?: SystemSectionRef
   toolcall?: ToolCall
   toolcallrecorder?: ToolCallRecorder
+  tooldispatchclassification?: ToolDispatchClassification
+  tooldispatchclassificationinput?: ToolDispatchClassificationInput
+  toolfailureevidence?: ToolFailureEvidence
   toolloadoutitem?: ToolLoadoutItem
   toolprovenance?: ToolProvenance
   toolresultentry?: ToolResultEntry
@@ -245,6 +292,7 @@ function describeSurface(input: {
   userinputentry?: UserInputEntry
   userinputentryinput?: UserInputEntryInput
   uncoveredbinding?: UncoveredBinding
+  verifyoperationprooffordispatchinput?: VerifyOperationProofForDispatchInput
 }): string {
   return Object.keys(input).join(',')
 }
@@ -266,7 +314,9 @@ describe('package export surface', () => {
       'EventTranslator',
       'ExtractMissError',
       'FORBIDDEN_SESSION_ENTRY_FIELDS',
+      'GovernanceBoundaryError',
       'MemoryAuditSink',
+      'OPERATION_PROOF_VERSION',
       'PLACEHOLDER',
       'PathParamMissError',
       'PiAgentSliceDriver',
@@ -290,11 +340,14 @@ describe('package export surface', () => {
       'USER_INPUT_MAX_CHARS',
       'applyExtract',
       'applyMapping',
+      'approvedOperationEligibilityProblem',
       'assertOperationDispatchRequest',
       'assertOperationDispatchResult',
       'bindingLabel',
+      'businessFailureDeclarationProblem',
       'chartHintOf',
       'clampToolResult',
+      'classifyToolDispatchOutcome',
       'compileCapset',
       'compileIndex',
       'confirmationArgsDigest',
@@ -306,6 +359,7 @@ describe('package export surface', () => {
       'createAssistantMessageEntry',
       'createAutoToolBoundary',
       'createFetchTransport',
+      'createGovernedToolBoundary',
       'createSummaryEntry',
       'createSystemRevisionEntry',
       'createToolResultEntry',
@@ -315,6 +369,7 @@ describe('package export surface', () => {
       'endpointLabel',
       'fillPath',
       'hashInput',
+      'issueOperationProofForApprovedOperation',
       'mapValue',
       'measureProjectionMessagesBytes',
       'measureSerializedBytes',
@@ -324,6 +379,7 @@ describe('package export surface', () => {
       'projectSessionEntries',
       'projectToolResult',
       'readAgentToolDetails',
+      'readOperationProofExpiry',
       'redact',
       'redactApprovalSummary',
       'redactArguments',
@@ -332,6 +388,7 @@ describe('package export surface', () => {
       'sanitizeToolChart',
       'sanitizeToolResultText',
       'signConfirmation',
+      'signOperationProof',
       'summarizeOutput',
       'summaryCoverageClosure',
       'toAgentTool',
@@ -343,6 +400,8 @@ describe('package export surface', () => {
       'validateManifest',
       'validateSummaryCoverage',
       'verifyConfirmation',
+      'verifyOperationProof',
+      'verifyOperationProofForDispatch',
     ])
   })
 
@@ -371,6 +430,7 @@ describe('package export surface', () => {
       'agenttooldetails',
       'agenttoolfailuredetails',
       'agenttoolresultdetails',
+      'approvedoperationrecords',
       'assemblebudget',
       'assembleoptions',
       'assembleresult',
@@ -381,6 +441,7 @@ describe('package export surface', () => {
       'assistanttoolcallinput',
       'auditevent',
       'auditsink',
+      'businessfailuredeclarationproblem',
       'capsetdiagnostic',
       'capsetfiles',
       'capsetissue',
@@ -400,17 +461,35 @@ describe('package export surface', () => {
       'datascopeendpoint',
       'datascopepolicy',
       'datascopereport',
+      'dispatchunknownreason',
       'eventpayloadvalidation',
       'fetchtransportoptions',
       'fieldsensitivity',
       'fieldsensitivityrow',
       'forbiddensessionentryfield',
+      'governancebatchcallbinding',
+      'governanceboundaryerrorcode',
+      'governancedecisionrecord',
+      'governanceoperationrecord',
+      'governancerunrecord',
+      'governancewaitrecord',
+      'governedtoolboundaryoptions',
       'inputcheck',
       'inputvalidator',
       'mappingcontext',
       'membercompileinput',
       'missingmember',
+      'issueoperationproofinput',
       'namedsystemsession',
+      'operationdispatchqualificationdenial',
+      'operationdispatchqualificationresult',
+      'operationproofbinding',
+      'operationproofeligibilitydenial',
+      'operationproofissuancedenial',
+      'operationproofissuanceresult',
+      'operationprooftoken',
+      'operationproofverdict',
+      'operationproofverifyfailurereason',
       'outputcheck',
       'outputvalidator',
       'operationdispatchport',
@@ -448,6 +527,9 @@ describe('package export surface', () => {
       'systemsectionref',
       'toolcall',
       'toolcallrecorder',
+      'tooldispatchclassification',
+      'tooldispatchclassificationinput',
+      'toolfailureevidence',
       'toolloadoutitem',
       'toolprovenance',
       'toolresultentry',
@@ -462,10 +544,11 @@ describe('package export surface', () => {
       'transportrequest',
       'transportresponse',
       'uncoveredbinding',
+      'verifyoperationprooffordispatchinput',
       'userinputentry',
       'userinputentryinput',
     ]
-    expect(known).toHaveLength(114)
+    expect(known).toHaveLength(138)
   })
 
   it('keeps endpointKey out of the package root', () => {

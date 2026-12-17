@@ -4,6 +4,14 @@ import type { HttpMethod } from '@eosway/lodestar-spec'
 /** 绑定表达式：字面量，或 `$.path` / `$.items[*].x` / `{{ctx.x}}`。 */
 export type MappingValue = unknown
 
+/** 明确确定性业务失败证据的声明（契约 §5.2.2 / R-c）。 */
+export interface BusinessFailureDeclaration {
+  /** 仅允许 400–499 且排除 401、403、408、429；空数组/其他状态为非法声明。 */
+  readonly httpStatuses?: readonly number[]
+  /** 仅对 HTTP 2xx 且响应体为合法 JSON 求值；成立即明确确定性业务失败证据。 */
+  readonly when?: Assertion
+}
+
 export interface HttpRequestSpec {
   readonly type: 'http'
   readonly method: HttpMethod
@@ -14,6 +22,8 @@ export interface HttpRequestSpec {
   readonly query?: Record<string, MappingValue>
   readonly body?: Record<string, MappingValue>
   readonly successWhen?: Assertion
+  /** 缺省 = 没有声明证据：已出站写失败只能 `unknown(outbound:true)`。 */
+  readonly businessFailure?: BusinessFailureDeclaration
   readonly extract?: Record<string, string>
 }
 

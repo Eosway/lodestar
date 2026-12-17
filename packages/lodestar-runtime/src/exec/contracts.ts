@@ -2,6 +2,7 @@ import type { Actor } from '@eosway/lodestar-core'
 import type { ErrorCode, Granularity, RiskLevel, TaskStatus, ToolChartPayload, UiNavigatePayload } from '@eosway/lodestar-spec'
 
 import type { AuditSink } from '../audit.js'
+import type { OperationProofBinding, OperationProofToken } from '../governance/proof.js'
 import type { ToolResultProjection } from '../loop/tool-projection.js'
 import type { ToolRegistry } from '../registry.js'
 import type { Transport } from '../transport.js'
@@ -174,6 +175,13 @@ export interface ToolCall {
   readonly toolCallId?: string
   /** 已获得的确认凭据；R2 起写工具必须提供。 */
   readonly confirmationToken?: string
+  /**
+   * @internal W3a v2 治理 proof；仅宿主分发器在已校验持久 Decision/Operation 后瞬态传入，
+   * 不落日志/事件/审计/公开投影。提供时替代旧 v1 confirmationToken 走 verifyOperationProof。
+   */
+  readonly operationProof?: OperationProofToken
+  /** @internal v2 proof 的期望绑定（持久 operationId/inputVersion/argsDigest/decisionId/actorId/exp）。 */
+  readonly operationProofBinding?: OperationProofBinding
   /** 调用级幂等键；写工具必须提供并会透传给下游。 */
   readonly idempotencyKey?: string
 }

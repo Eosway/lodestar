@@ -2,7 +2,8 @@ import { authorize, compose, safeAssertion } from '@eosway/lodestar-core'
 import { describeError, ERROR_HTTP_STATUS, isWriteKind, type ErrorCode, type UiNavigatePayload } from '@eosway/lodestar-spec'
 
 import { hashInput } from '../audit.js'
-import { confirmationArgsDigest } from '../confirmation.js'
+import { confirmationArgsDigest, confirmationSecretProblem } from '../confirmation.js'
+import { verifyOperationProof } from '../governance/proof.js'
 import { applyExtract, type MappingContext } from '../mapping.js'
 import { PathParamMissError } from '../path-template.js'
 import type { RegisteredTool } from '../registry.js'
@@ -203,13 +204,67 @@ export async function runTool(ctx: RuntimeContext, call: ToolCall): Promise<Tool
     if (tool.manifest.confirmation?.required === true) {
       // 铸牌与验签必须用同一个摘要值：算一次、两处共用，各算一次只会在将来某次改动后悄悄分叉。
       const argsDigest = confirmationArgsDigest(call.args)
-      const outcome = await confirmGate(ctx, tool, call, stepIndex, argsDigest)
-      waitMs = outcome.waitMs
-      // 闸门之后重新起表：等人那段时间已经在 `waitMs` 里，再算进 `elapsedMs` 就是把两件事记成一笔。
-      started = clock()
-      if (!outcome.ok) {
-        const { code, reason, details } = outcome.failure
-        return fail(tool, code, reason, details, undefined, undefined, waitMs)
+      if (call.operationProof !== undefined || call.operationProofBinding !== undefined) {
+        const secretProblem = confirmationSecretProblem(ctx.confirmationSecret)
+        const proofBinding = call.operationProofBinding
+        let proofFailure: { code: ErrorCode; reason: string; details: Record<string, unknown> } | undefined
+        if (call.operationProof === undefined) {
+          proofFailure = { code: 'CONFIRMATION_REQUIRED', reason: 'CONFIRMATION_PROOF_REQUIRED', details: { tool: tool.manifest.name } }
+        } else if (proofBinding === undefined) {
+          proofFailure = {
+            code: 'CONFIRMATION_INVALID',
+            reason: 'CONFIRMATION_PROOF_BINDING_MISSING',
+            details: { tool: tool.manifest.name },
+          }
+        } else if (secretProblem !== undefined) {
+          proofFailure = {
+            code: 'CONFIRMATION_INVALID',
+            reason: 'CONFIRMATION_SECRET_MISSING',
+            details: { tool: tool.manifest.name },
+          }
+        } else {
+          const verdict = verifyOperationProof(call.operationProof, proofBinding, ctx.confirmationSecret ?? '', Math.floor(clock() / 60_000))
+          if (!verdict.ok) {
+            if (verdict.reason === 'expired') {
+              proofFailure = {
+                code: 'CONFIRMATION_EXPIRED',
+                reason: 'CONFIRMATION_PROOF_EXPIRED',
+                details: { tool: tool.manifest.name, exp: proofBinding.exp },
+              }
+            } else {
+              proofFailure = {
+                code: 'CONFIRMATION_INVALID',
+                reason: `CONFIRMATION_PROOF_${verdict.reason.toUpperCase()}`,
+                details: { tool: tool.manifest.name },
+              }
+            }
+          } else if (proofBinding.actorId !== ctx.actor.id) {
+            proofFailure = {
+              code: 'CONFIRMATION_INVALID',
+              reason: 'CONFIRMATION_PROOF_ACTOR_MISMATCH',
+              details: { tool: tool.manifest.name },
+            }
+          } else if (proofBinding.argsDigest !== argsDigest) {
+            proofFailure = {
+              code: 'CONFIRMATION_INVALID',
+              reason: 'CONFIRMATION_PROOF_ARGS',
+              details: { tool: tool.manifest.name },
+            }
+          }
+        }
+        started = clock()
+        if (proofFailure !== undefined) {
+          return fail(tool, proofFailure.code, proofFailure.reason, proofFailure.details, undefined, undefined, 0)
+        }
+      } else {
+        const outcome = await confirmGate(ctx, tool, call, stepIndex, argsDigest)
+        waitMs = outcome.waitMs
+        // 闸门之后重新起表：等人那段时间已经在 `waitMs` 里，再算进 `elapsedMs` 就是把两件事记成一笔。
+        started = clock()
+        if (!outcome.ok) {
+          const { code, reason, details } = outcome.failure
+          return fail(tool, code, reason, details, undefined, undefined, waitMs)
+        }
       }
     }
 

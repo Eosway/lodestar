@@ -17,6 +17,8 @@ export * from './stream/translate.js'
 export * from './stream/frame.js'
 export * from './session/index.js'
 export * from './driver/index.js'
+// @internal W3a 治理面（proof/资格/业务失败分类/治理边界）；不是 spec/client/vue 公开 DTO。
+export * from './governance/index.js'
 
 // 引擎公开契约里出现的类型，从这里透出，避免调用方再依赖 core
 export type { Actor } from '@eosway/lodestar-core'
