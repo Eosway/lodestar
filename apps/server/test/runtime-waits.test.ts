@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 
 import type { StreamFn } from '@earendil-works/pi-agent-core'
 import { createAssistantMessageEventStream, type Api, type AssistantMessage, type Model } from '@earendil-works/pi-ai'
@@ -139,6 +140,39 @@ const writeLike: RegisteredTool = {
   }) as InputValidator,
 }
 
+const confirmInputTool: RegisteredTool = {
+  manifest: {
+    name: 'device.confirm',
+    kind: 'device.command',
+    title: '确认配置设备',
+    description: '先补参再确认的设备配置工具。',
+    permissions: ['alarm:write'],
+    riskLevel: 'R2',
+    inputSchema: {
+      type: 'object',
+      properties: { deviceId: { type: 'string', title: '设备编号' } },
+      required: ['deviceId'],
+      additionalProperties: false,
+    },
+    executionPlane: 'backend',
+    granularity: 'C2',
+    timeoutMs: 1000,
+    retry: { maxAttempts: 0 },
+    idempotency: { required: true },
+    confirmation: { required: true, ttlSeconds: 300, card: 'create' },
+    audit: { logInput: true, logOutput: true },
+  } as unknown as ToolManifest,
+  binding: {
+    tool: 'device.confirm',
+    request: { type: 'http', method: 'POST', path: '/api/device/confirm' },
+  } as unknown as Binding,
+  validateInput: ((value: unknown) => {
+    const args = value as Record<string, unknown>
+    if (typeof args.deviceId !== 'string' || args.deviceId.length === 0) return { ok: false, errors: ['required'], missing: ['deviceId'] }
+    return { ok: true }
+  }) as InputValidator,
+}
+
 const readTool: RegisteredTool = {
   manifest: {
     name: 'alarm.query',
@@ -213,6 +247,7 @@ async function until<T>(fn: () => T | undefined, timeoutMs = 3000): Promise<T> {
 }
 
 interface Harness {
+  readonly dbPath: string
   readonly store: RuntimeStore
   readonly registry: ToolRegistry
   readonly coordinator: RunCoordinator
@@ -221,7 +256,8 @@ interface Harness {
 }
 
 function harness(steps: readonly Step[], transportImpl: Transport['request'] = async () => ({ status: 200, data: { ok: true } })): Harness {
-  const store = openRuntimeStore(tempDbPath(), { lock: false })
+  const dbPath = tempDbPath()
+  const store = openRuntimeStore(dbPath, { lock: false })
   const registry = new ToolRegistry().register(writeTool).register(writeLike).register(readTool).register(declaredFailureTool)
   const transportCalls: unknown[] = []
   const transport: Transport = {
@@ -242,7 +278,7 @@ function harness(steps: readonly Step[], transportImpl: Transport['request'] = a
     now: () => new Date().toISOString(),
   })
   const waits = new WaitService({ store, registry, coordinator, now: () => new Date().toISOString() })
-  return { store, registry, coordinator, waits, transportCalls }
+  return { dbPath, store, registry, coordinator, waits, transportCalls }
 }
 
 function httpFor(h: Harness) {
@@ -1130,6 +1166,132 @@ describe('W3b waits: approval, input, cancellation and expiry', () => {
         await app.close()
         h.store.close()
       }
+    }
+  })
+
+  it('replays an awaiting-approval submission by rebuilding the missing approval wait with redacted args and executes once', async () => {
+    const h = harness([{ toolCall: { id: 'call_1', name: 'device.confirm', arguments: {} } }, { text: 'Confirmed after replay.' }])
+    h.registry.register(confirmInputTool)
+    try {
+      const submitted = h.waits.submitRun(IDENTITY, { input: 'confirm device', conversationId: 'conv_w3b_m07' })
+      const runId = submitted.body.runId
+      const inputWait = await until(() => h.store.listWaits(ACTOR, runId).find((item) => item.kind === 'input' && item.status === 'open'))
+      const [op] = h.store.listOperations(ACTOR, runId)
+      if (op === undefined) throw new Error('expected operation')
+      const inputBody = { inputVersion: inputWait.inputVersion, values: { deviceId: 'd1' } }
+      const first = await h.waits.submitInput(IDENTITY, runId, inputWait.id, inputBody, op.id)
+      expect(first.status).toBe(201)
+      expect(first.submission.operationStatus).toBe('awaiting_approval')
+      const existingApproval = h.store.listWaits(ACTOR, runId).find((item) => item.kind === 'approval' && item.status === 'open')
+      if (existingApproval === undefined) throw new Error('expected approval wait')
+
+      // 模拟旧版本半提交留下的状态：op awaiting_approval、旧 input wait 已 submitted、open approval wait 缺失、run running。
+      const db = new DatabaseSync(h.dbPath)
+      try {
+        db.prepare('DELETE FROM runtime_waits WHERE id = ?').run(existingApproval.id)
+        db.prepare(`UPDATE runtime_runs SET status = 'running', updated_at = ? WHERE id = ?`).run(new Date().toISOString(), runId)
+      } finally {
+        db.close()
+      }
+      const currentOperation = h.store.listOperations(ACTOR, runId)[0]
+      if (currentOperation === undefined) throw new Error('expected operation after seeding')
+      expect(currentOperation.status).toBe('awaiting_approval')
+      expect(h.store.listWaits(ACTOR, runId).some((item) => item.status === 'open')).toBe(false)
+      expect(h.store.getRun(ACTOR, runId).status).toBe('running')
+
+      const replay = await h.waits.submitInput(IDENTITY, runId, inputWait.id, inputBody, op.id)
+      expect(replay.status).toBe(200)
+      expect(replay.submission.id).toBe(first.submission.id)
+      const rebuilt = h.store.listWaits(ACTOR, runId).find((item) => item.kind === 'approval' && item.status === 'open')
+      if (rebuilt === undefined) throw new Error('expected rebuilt approval wait')
+      expect(rebuilt.id).not.toBe(existingApproval.id)
+      expect(rebuilt.kind).toBe('approval')
+      if (rebuilt.kind !== 'approval') throw new Error('expected approval wait kind')
+      expect(rebuilt.argsRedacted).toEqual(currentOperation.argsSummary ?? {})
+      expect(rebuilt.argsRedacted).toEqual({ deviceId: 'd1' })
+
+      const decided = await h.waits.decide(IDENTITY, runId, rebuilt.id, { decision: 'approve' })
+      expect(decided.status).toBe(201)
+      const final = await Promise.race([
+        h.coordinator.waitForRun(runId),
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error('run timeout')), 3000)),
+      ])
+      expect(final.status).toBe('completed')
+      expect(final.answer).toBe('Confirmed after replay.')
+      expect(h.transportCalls).toHaveLength(1)
+      const [settled] = h.store.listOperations(ACTOR, runId)
+      expect(settled).toMatchObject({ status: 'succeeded', outcome: { kind: 'succeeded', outbound: true } })
+    } finally {
+      h.store.close()
+    }
+  })
+
+  it('serves idempotent replays and late-submission state errors before registry validation', async () => {
+    const h = harness([{ toolCall: { id: 'call_1', name: 'device.configure', arguments: {} } }, { text: 'Configured after replay.' }])
+    try {
+      const submitted = h.waits.submitRun(IDENTITY, { input: 'configure device', conversationId: 'conv_w3b_m08' })
+      const runId = submitted.body.runId
+      const firstWait = await until(() => h.store.listWaits(ACTOR, runId).find((item) => item.kind === 'input' && item.status === 'open'))
+      const [op] = h.store.listOperations(ACTOR, runId)
+      if (op === undefined) throw new Error('expected operation')
+      const body = { inputVersion: firstWait.inputVersion, values: { deviceId: 'd1' } }
+      const first = await h.waits.submitInput(IDENTITY, runId, firstWait.id, body, op.id)
+      expect(first.status).toBe(201)
+      expect(first.submission.operationStatus).toBe('awaiting_input')
+      const [opAfterFirst] = h.store.listOperations(ACTOR, runId)
+      if (opAfterFirst === undefined) throw new Error('expected operation after first submission')
+      const waitsBefore = h.store.listWaits(ACTOR, runId).map((item) => [item.id, item.status, item.inputVersion])
+
+      // M-08：同 store/coordinator，但新 WaitService 的 registry 为空——同 key/body 重放仍返回原 200 回执。
+      const emptyWaits = new WaitService({ store: h.store, registry: new ToolRegistry(), coordinator: h.coordinator, now: () => new Date().toISOString() })
+      const replay = await emptyWaits.submitInput(IDENTITY, runId, firstWait.id, body, op.id)
+      expect(replay.status).toBe(200)
+      expect(replay.submission.id).toBe(first.submission.id)
+      expect(h.store.listOperations(ACTOR, runId)[0]?.inputVersion).toBe(opAfterFirst.inputVersion)
+      expect(h.store.listWaits(ACTOR, runId).map((item) => [item.id, item.status, item.inputVersion])).toEqual(waitsBefore)
+
+      const conflict = await emptyWaits
+        .submitInput(IDENTITY, runId, firstWait.id, { inputVersion: firstWait.inputVersion, values: { deviceId: 'd2' } }, op.id)
+        .catch((error: unknown) => error)
+      expect(conflict).toMatchObject({ code: 'idempotency_key_conflict', status: 409 })
+      const wrongKey = await emptyWaits.submitInput(IDENTITY, runId, firstWait.id, body, 'op_wrong').catch((error: unknown) => error)
+      expect(wrongKey).toMatchObject({ code: 'invalid_idempotency_key', status: 400 })
+
+      const throwingRegistry = new ToolRegistry().register({
+        ...writeLike,
+        validateInput: (() => {
+          throw new Error('validator exploded')
+        }) as InputValidator,
+      })
+      const throwingWaits = new WaitService({
+        store: h.store,
+        registry: throwingRegistry,
+        coordinator: h.coordinator,
+        now: () => new Date().toISOString(),
+      })
+      const closed = await throwingWaits.submitInput(IDENTITY, runId, firstWait.id, body).catch((error: unknown) => error)
+      expect(closed).toMatchObject({ code: 'wait_already_submitted', status: 409 })
+
+      const openSecond = h.store.listWaits(ACTOR, runId).find((item) => item.status === 'open')
+      if (openSecond === undefined) throw new Error('expected second open input wait')
+      const db = new DatabaseSync(h.dbPath)
+      try {
+        db.prepare('UPDATE runtime_waits SET expires_at = ? WHERE id = ?').run('2020-01-01T00:00:00.000Z', openSecond.id)
+      } finally {
+        db.close()
+      }
+      const expiredWaits = new WaitService({
+        store: h.store,
+        registry: throwingRegistry,
+        coordinator: h.coordinator,
+        now: () => '2099-01-01T00:00:00.000Z',
+      })
+      const expired = await expiredWaits
+        .submitInput(IDENTITY, runId, openSecond.id, { inputVersion: openSecond.inputVersion, values: { token: 'S3cretTokenValue' } })
+        .catch((error: unknown) => error)
+      expect(expired).toMatchObject({ code: 'wait_expired', status: 409 })
+    } finally {
+      h.store.close()
     }
   })
 })

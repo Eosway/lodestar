@@ -136,6 +136,36 @@ const EVENTS_LIMIT_DEFAULT = 200
 const EVENTS_LIMIT_MAX = 1000
 const ID_MAX_CHARS = 128
 
+/** W3W4 fix-2：WaitService 在工具/入参校验之前读取不可变幂等记录与 wait 状态所需的最小入参。 */
+export interface WaitInputPreflightRequest {
+  readonly inputVersion: number
+  readonly values: Record<string, unknown>
+  readonly idempotencyKey?: string
+  readonly at: string
+}
+
+/** 幂等命中返回原回执；未命中则状态机前置条件已通过，可继续服务端校验后走 submitWaitInput。 */
+export type WaitInputPreflightResult =
+  | { readonly kind: 'replay'; readonly submission: InputSubmissionView; readonly wait: WaitView; readonly operation: OperationView }
+  | { readonly kind: 'proceed'; readonly wait: WaitView; readonly operation: OperationView }
+
+/** M-07：重放补建 wait 的事务入参；wait 缺省表示输入侧无法重算，交给协调器 fail-closed。 */
+export interface ReplayWaitRepairRequest {
+  readonly wait?: OpenWaitInput
+  readonly at: string
+}
+
+export interface ReplayWaitRepairResult {
+  readonly waitOpened?: WaitView
+  readonly operation: OperationView
+}
+
+/** InternalStore 的 replay 辅助方法；仅 run/waits 层使用，不进入公开包根导出面。 */
+export interface WaitInputReplayStore {
+  preflightWaitInput(actorId: string, runId: string, waitId: string, request: WaitInputPreflightRequest): WaitInputPreflightResult
+  repairReplayedWaitInput(actorId: string, runId: string, waitId: string, request: ReplayWaitRepairRequest): ReplayWaitRepairResult
+}
+
 const PERSISTED_EVENT_TYPES = RUN_EVENT_TYPES.filter((type) => type !== ('message.delta' as unknown as RunEventType))
 
 // 显式列清单：永不 SELECT *，内部列只在专用查询里出现。
@@ -1995,6 +2025,153 @@ class InternalStore implements RuntimeStore {
     })
   }
 
+  /** N3 body/header 形态校验（输入版本、表单值白名单、幂等键形态与归属），返回规范化 body 摘要。 */
+  #validateWaitInputBody(wait: WaitRow, inputVersion: unknown, values: unknown, idempotencyKey: string | undefined, operationId: string): string {
+    if (typeof inputVersion !== 'number' || !Number.isInteger(inputVersion) || inputVersion < 1) {
+      throw new RuntimeStoreError('invalid_wait_input', 'inputVersion must be a positive integer')
+    }
+    if (!isPlainObject(values)) throw new RuntimeStoreError('invalid_wait_input', 'values must be a plain object')
+    try {
+      assertNoForbiddenKeys(values, 'values')
+    } catch {
+      throw new RuntimeStoreError('invalid_wait_input', 'values contain a forbidden key')
+    }
+    if (wait.kind === 'input') {
+      // B3：表单值键白名单 = wait.form 的 missing + fields[].path（支持点分路径与嵌套对象写法）。
+      const form = parseJsonColumn<{ missing?: unknown; fields?: unknown }>(wait.form_json)
+      const allowed = new Set<string>()
+      if (form !== undefined) {
+        if (Array.isArray(form.missing)) {
+          for (const item of form.missing) if (typeof item === 'string') allowed.add(item)
+        }
+        if (Array.isArray(form.fields)) {
+          for (const field of form.fields) {
+            if (isPlainObject(field) && typeof field.path === 'string') allowed.add(field.path)
+          }
+        }
+      }
+      const leafPaths = (value: unknown, prefix: string, out: string[]): void => {
+        if (isPlainObject(value)) {
+          const entries = Object.entries(value)
+          if (entries.length === 0) {
+            out.push(prefix)
+            return
+          }
+          for (const [key, child] of entries) leafPaths(child, prefix.length === 0 ? key : `${prefix}.${key}`, out)
+          return
+        }
+        out.push(prefix)
+      }
+      for (const [key, value] of Object.entries(values)) {
+        if (allowed.has(key)) continue
+        const leaves: string[] = []
+        leafPaths(value, key, leaves)
+        if (leaves.length > 0 && leaves.every((leaf) => allowed.has(leaf))) continue
+        throw new RuntimeStoreError('invalid_wait_input', `unknown form field: ${key}`, { runId: wait.run_id, waitId: wait.id })
+      }
+    }
+    if (idempotencyKey !== undefined) {
+      if (typeof idempotencyKey !== 'string' || idempotencyKey.length === 0 || idempotencyKey.length > ID_MAX_CHARS) {
+        throw new RuntimeStoreError('invalid_idempotency_key', 'idempotency key must be a non-empty string of at most 128 characters')
+      }
+    }
+    const digest = requestBodyDigest(inputVersion, values)
+    if (idempotencyKey !== undefined && idempotencyKey !== operationId) {
+      throw new RuntimeStoreError('invalid_idempotency_key', 'idempotency key must equal the wait-bound operationId')
+    }
+    return digest
+  }
+
+  /**
+   * M-08：在 WaitService 运行工具/入参校验之前，统一完成不可变幂等记录查找与 wait 状态机前置检查。
+   * 只读；命中同 digest 返回原回执，命中异 digest 抛 idempotency_key_conflict，无记录则返回 proceed。
+   */
+  preflightWaitInput(actorId: string, runId: string, waitId: string, request: WaitInputPreflightRequest): WaitInputPreflightResult {
+    requireNonEmptyString(actorId, 'actorId')
+    return this.#read(() => {
+      const run = this.#ownedRun(actorId, runId)
+      const wait = this.#ownedWait(actorId, runId, waitId)
+      const operation = this.#ownedOperation(actorId, runId, wait.operation_id)
+      const at = requireTimestamp(request.at, 'at')
+      const digest = this.#validateWaitInputBody(wait, request.inputVersion, request.values, request.idempotencyKey, operation.id)
+      if (request.idempotencyKey !== undefined) {
+        const record = this.#db
+          .prepare(
+            'SELECT wait_id, idempotency_key, run_id, actor_id, body_digest, submission_id FROM runtime_idempotency WHERE wait_id = ? AND idempotency_key = ?'
+          )
+          .get(waitId, request.idempotencyKey) as unknown as
+          { wait_id: string; idempotency_key: string; run_id: string; actor_id: string; body_digest: string; submission_id: string } | undefined
+        if (record !== undefined) {
+          if (record.run_id !== runId || record.actor_id !== actorId)
+            throw new RuntimeStoreError('not_owned', 'idempotency record not owned', { runId, waitId })
+          if (record.body_digest !== digest)
+            throw new RuntimeStoreError('idempotency_key_conflict', 'same idempotency key with a different request body', { runId, waitId })
+          const existing = this.#db
+            .prepare(`SELECT ${SUBMISSION_COLS} FROM runtime_input_submissions WHERE id = ?`)
+            .get(record.submission_id) as unknown as SubmissionRow
+          return {
+            kind: 'replay',
+            submission: submissionView(existing),
+            wait: this.#waitViewById(waitId),
+            operation: this.#operationViewById(operation.id),
+          }
+        }
+      }
+      // N3：无不可变记录后的确定性状态前置检查，顺序与 submitWaitInput 一致（generated 字段除外）。
+      if (isRunTerminal(run.status as RunStatus)) throw new RuntimeStoreError('run_finished', 'run is already finished', { runId, waitId })
+      if (wait.kind !== 'input') throw new RuntimeStoreError('wait_kind_mismatch', 'wait is not an input wait', { runId, waitId })
+      if (wait.status === 'expired') throw new RuntimeStoreError('wait_expired', 'wait has expired', { runId, waitId })
+      if (wait.status === 'cancelled') throw new RuntimeStoreError('wait_cancelled', 'wait was cancelled', { runId, waitId })
+      if (wait.status === 'open' && Date.parse(at) >= Date.parse(wait.expires_at)) {
+        throw new RuntimeStoreError('wait_expired', 'wait has expired', { runId, waitId })
+      }
+      if (run.cancel_requested_at !== null) throw new RuntimeStoreError('wait_cancelled', 'run cancellation was accepted', { runId, waitId })
+      if (request.inputVersion !== Number(wait.input_version)) {
+        throw new RuntimeStoreError('wait_input_version_conflict', 'inputVersion does not match the wait-bound operation version', { runId, waitId })
+      }
+      if (wait.status !== 'open') throw new RuntimeStoreError('wait_already_submitted', 'wait was already submitted', { runId, waitId })
+      if (Number(operation.input_version) !== Number(wait.input_version)) {
+        throw new RuntimeStoreError('wait_input_version_conflict', 'operation no longer matches the wait-bound input version', { runId, waitId })
+      }
+      if (operation.status !== 'awaiting_input') {
+        throw new RuntimeStoreError('wait_kind_mismatch', 'operation is not awaiting input', { runId, waitId })
+      }
+      return { kind: 'proceed', wait: this.#waitViewById(waitId), operation: this.#operationViewById(operation.id) }
+    })
+  }
+
+  /**
+   * M-07：重放命中后，在同一事务内检查 open wait 并按需补建；approval 统一从持久 argsSummary 脱敏补齐 argsRedacted。
+   * 无法安全补建时保持无 wait 返回，由协调器恢复路径按 65 fail-closed 收口，而不是把内部错误暴露成客户端 400。
+   */
+  repairReplayedWaitInput(actorId: string, runId: string, waitId: string, request: ReplayWaitRepairRequest): ReplayWaitRepairResult {
+    requireNonEmptyString(actorId, 'actorId')
+    return this.#write('repairReplayedWaitInput', { runId, waitId }, () => {
+      const run = this.#ownedRun(actorId, runId)
+      const wait = this.#ownedWait(actorId, runId, waitId)
+      const operation = this.#ownedOperation(actorId, runId, wait.operation_id)
+      const current = this.#operationViewById(operation.id)
+      if (isRunTerminal(run.status as RunStatus)) return { operation: current }
+      if (operation.status !== 'awaiting_input' && operation.status !== 'awaiting_approval') return { operation: current }
+      const existingOpen = this.#db.prepare(`SELECT id FROM runtime_waits WHERE operation_id = ? AND status = 'open'`).get(operation.id) as unknown as
+        { id: string } | undefined
+      if (existingOpen !== undefined) return { operation: current }
+      const candidate = request.wait
+      if (candidate === undefined) return { operation: current }
+      if (candidate.runId !== runId || candidate.operationId !== operation.id) {
+        throw new RuntimeStoreError('invalid_input', 'replay wait must belong to the replayed run operation', { runId, waitId: candidate.id })
+      }
+      const expectedKind = operation.status === 'awaiting_input' ? 'input' : 'approval'
+      if (candidate.kind !== expectedKind) {
+        throw new RuntimeStoreError('wait_kind_mismatch', 'replay wait kind does not match the awaiting operation', { runId, operationId: operation.id })
+      }
+      const effective: OpenWaitInput =
+        candidate.kind === 'approval' && candidate.argsRedacted === undefined ? { ...candidate, argsRedacted: current.argsSummary ?? {} } : candidate
+      const opened = this.#openWaitInWrite(actorId, effective)
+      return { waitOpened: opened.wait, operation: opened.operation }
+    })
+  }
+
   submitWaitInput(actorId: string, runId: string, waitId: string, input: SubmitWaitInputInput): SubmitWaitInputResult {
     requireNonEmptyString(actorId, 'actorId')
     return this.#write('submitWaitInput', { runId, waitId }, () => {
@@ -2002,58 +2179,7 @@ class InternalStore implements RuntimeStore {
       const run = this.#ownedRun(actorId, runId)
       const wait = this.#ownedWait(actorId, runId, waitId)
       const opForCheck = this.#ownedOperation(actorId, runId, wait.operation_id)
-      if (typeof input.inputVersion !== 'number' || !Number.isInteger(input.inputVersion) || input.inputVersion < 1) {
-        throw new RuntimeStoreError('invalid_wait_input', 'inputVersion must be a positive integer')
-      }
-      if (!isPlainObject(input.values)) throw new RuntimeStoreError('invalid_wait_input', 'values must be a plain object')
-      try {
-        assertNoForbiddenKeys(input.values, 'values')
-      } catch {
-        throw new RuntimeStoreError('invalid_wait_input', 'values contain a forbidden key')
-      }
-      if (wait.kind === 'input') {
-        // B3：表单值键白名单 = wait.form 的 missing + fields[].path（支持点分路径与嵌套对象写法）。
-        const form = parseJsonColumn<{ missing?: unknown; fields?: unknown }>(wait.form_json)
-        const allowed = new Set<string>()
-        if (form !== undefined) {
-          if (Array.isArray(form.missing)) {
-            for (const item of form.missing) if (typeof item === 'string') allowed.add(item)
-          }
-          if (Array.isArray(form.fields)) {
-            for (const field of form.fields) {
-              if (isPlainObject(field) && typeof field.path === 'string') allowed.add(field.path)
-            }
-          }
-        }
-        const leafPaths = (value: unknown, prefix: string, out: string[]): void => {
-          if (isPlainObject(value)) {
-            const entries = Object.entries(value)
-            if (entries.length === 0) {
-              out.push(prefix)
-              return
-            }
-            for (const [key, child] of entries) leafPaths(child, prefix.length === 0 ? key : `${prefix}.${key}`, out)
-            return
-          }
-          out.push(prefix)
-        }
-        for (const [key, value] of Object.entries(input.values)) {
-          if (allowed.has(key)) continue
-          const leaves: string[] = []
-          leafPaths(value, key, leaves)
-          if (leaves.length > 0 && leaves.every((leaf) => allowed.has(leaf))) continue
-          throw new RuntimeStoreError('invalid_wait_input', `unknown form field: ${key}`, { runId, waitId })
-        }
-      }
-      if (input.idempotencyKey !== undefined) {
-        if (typeof input.idempotencyKey !== 'string' || input.idempotencyKey.length === 0 || input.idempotencyKey.length > ID_MAX_CHARS) {
-          throw new RuntimeStoreError('invalid_idempotency_key', 'idempotency key must be a non-empty string of at most 128 characters')
-        }
-      }
-      const digest = requestBodyDigest(input.inputVersion, input.values)
-      if (input.idempotencyKey !== undefined && input.idempotencyKey !== opForCheck.id) {
-        throw new RuntimeStoreError('invalid_idempotency_key', 'idempotency key must equal the wait-bound operationId')
-      }
+      const digest = this.#validateWaitInputBody(wait, input.inputVersion, input.values, input.idempotencyKey, opForCheck.id)
       // 不可变幂等记录优先于终态/闭合/版本检查（N3）。
       if (input.idempotencyKey !== undefined) {
         const record = this.#db

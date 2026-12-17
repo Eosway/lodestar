@@ -14,6 +14,7 @@ import {
 } from '../../store/runtime/index.js'
 import { triggerFault, type RuntimeFaultHooks } from '../fault-hooks.js'
 import { buildInputWaitForm } from './wait-form.js'
+import type { WaitInputReplayStore } from '../../store/runtime/store.js'
 
 export type WaitWireErrorCode =
   | 'run_not_found'
@@ -83,6 +84,11 @@ export interface WaitServiceOptions {
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+/** store 的 replay 辅助方法在 InternalStore 上实现；wait-service 与其在同一进程内成对使用。 */
+function replayStore(store: RuntimeStore): RuntimeStore & WaitInputReplayStore {
+  return store as RuntimeStore & WaitInputReplayStore
 }
 
 function wireStatusFor(code: string): { readonly wire: WaitWireErrorCode; readonly status: number } {
@@ -251,7 +257,7 @@ export class WaitService {
     idempotencyKey?: string
   ): Promise<{ status: 200 | 201; submission: InputSubmissionView }> {
     const actorId = identity.actor.id
-    const wait = this.#ownedWait(actorId, runId, waitId)
+    this.#ownedWait(actorId, runId, waitId)
     if (!isPlainObject(rawBody)) throw new WaitServiceError('invalid_wait_input', 400)
     const keys = Object.keys(rawBody)
     if (keys.length !== 2 || !keys.includes('inputVersion') || !keys.includes('values')) {
@@ -267,16 +273,28 @@ export class WaitService {
       throw new WaitServiceError('invalid_idempotency_key', 400)
     }
 
-    // M-05：服务端重新校验合并后的完整入参，绝不让客户端自报 operationStatus，也绝不把校验异常吞成成功默认。
-    let operation: ReturnType<RuntimeStore['getOperation']>
+    // M-08：body/header 形态校验之后，先查不可变幂等记录与 wait 状态前置条件，再做 registry/工具校验；
+    // 这样同 key 重放不依赖当前 registry/validator，且迟到提交按状态机返回 409 而非 400。
+    let preflight: ReturnType<WaitInputReplayStore['preflightWaitInput']>
     try {
-      operation = this.#options.store.getOperation(actorId, runId, wait.operationId)
+      preflight = replayStore(this.#options.store).preflightWaitInput(actorId, runId, waitId, {
+        inputVersion,
+        values,
+        ...(idempotencyKey === undefined ? {} : { idempotencyKey }),
+        at: this.#now(),
+      })
     } catch (error) {
-      if (error instanceof RuntimeStoreError && (error.code === 'not_found' || error.code === 'not_owned')) {
-        throw new WaitServiceError('wait_not_found', 404)
-      }
-      throw new WaitServiceError('invalid_wait_input', 400, { reason: 'operation_unavailable' })
+      this.#translate('submit', error)
     }
+    if (preflight.kind === 'replay') {
+      const replayTool = this.#options.registry.get(preflight.operation.toolName)
+      this.#repairReplayedWait(actorId, runId, waitId, preflight.operation, replayTool)
+      this.#afterReplay(preflight.operation, runId)
+      return { status: 200, submission: preflight.submission }
+    }
+    const operation = preflight.operation
+
+    // M-05：服务端重新校验合并后的完整入参，绝不让客户端自报 operationStatus，也绝不把校验异常吞成成功默认。
     const tool = this.#options.registry.get(operation.toolName)
     if (tool === undefined) throw new WaitServiceError('invalid_wait_input', 400, { reason: 'tool_unavailable' })
     if (typeof tool.validateInput !== 'function') throw new WaitServiceError('invalid_wait_input', 400, { reason: 'validator_unavailable' })
@@ -327,41 +345,98 @@ export class WaitService {
       this.#translate('submit', error)
     }
     if (result.replayed) {
-      // B-03：旧版本半提交可能留下 awaiting_* 但没有 open wait；重放时按持久数据补齐，仍无法补齐则交给协调器失败收口。
       const currentOperation = result.operation
-      if (currentOperation.status === 'awaiting_input' || currentOperation.status === 'awaiting_approval') {
-        const openExists = this.#options.store.listWaits(actorId, runId).some((item) => item.status === 'open' && item.operationId === currentOperation.id)
-        if (!openExists) {
-          let replayMissing: readonly string[] = []
-          if (currentOperation.status === 'awaiting_input') {
-            try {
-              const currentArgs = this.#options.store.readOperationExecutionArgs(actorId, runId, currentOperation.id)
-              const currentCheck = tool.validateInput(currentArgs)
-              if (currentCheck.ok) throw new Error('missing validation evidence')
-              replayMissing = currentCheck.missing ?? []
-            } catch {
-              void this.#options.coordinator.recover?.().catch(() => undefined)
-              return { status: 200, submission: result.submission }
-            }
-          }
-          const replayWait = this.#nextWaitInput(runId, currentOperation.id, tool, currentOperation.status, replayMissing)
-          if (replayWait !== undefined) {
-            try {
-              this.#options.store.openWait(actorId, replayWait)
-            } catch (error) {
-              if (!(error instanceof RuntimeStoreError && error.code === 'conflict')) throw error
-            }
-          }
-        }
-        void this.#options.coordinator.recover?.().catch(() => undefined)
-      } else if (currentOperation.status === 'ready') {
-        void this.#options.coordinator.resumeRun(runId).catch(() => undefined)
-        void this.#options.coordinator.recover?.().catch(() => undefined)
-      }
+      const replayTool = this.#options.registry.get(currentOperation.toolName)
+      this.#repairReplayedWait(actorId, runId, waitId, currentOperation, replayTool)
+      this.#afterReplay(currentOperation, runId)
       return { status: 200, submission: result.submission }
     }
     if (result.operation.status === 'ready') void this.#options.coordinator.resumeRun(runId).catch(() => undefined)
     return { status: result.replayed ? 200 : 201, submission: result.submission }
+  }
+
+  /** M-07：重放后按持久状态在 store 单事务内检查/补建 wait；不可补建留给协调器 fail-closed 收口。 */
+  #repairReplayedWait(
+    actorId: string,
+    runId: string,
+    waitId: string,
+    operation: ReturnType<RuntimeStore['getOperation']>,
+    tool: ReturnType<ToolRegistry['get']>
+  ): void {
+    let replayWait: OpenWaitInput | undefined
+    if (operation.status === 'awaiting_approval') {
+      // store 在同一补建事务内从持久 argsSummary 脱敏补齐 argsRedacted，与 submitWaitInput / applyToolBatch 同源。
+      replayWait = this.#approvalWaitInput(runId, operation.id, tool, operation.toolName, this.#now())
+    } else if (operation.status === 'awaiting_input') {
+      if (tool !== undefined && typeof tool.validateInput === 'function') {
+        try {
+          const currentArgs = this.#options.store.readOperationExecutionArgs(actorId, runId, operation.id)
+          const currentCheck = tool.validateInput(currentArgs)
+          if (currentCheck.ok !== true) {
+            replayWait = this.#inputWaitInput(runId, operation.id, tool.manifest, currentCheck.missing ?? [], this.#now())
+          }
+        } catch {
+          replayWait = undefined
+        }
+      }
+    } else {
+      return
+    }
+    try {
+      replayStore(this.#options.store).repairReplayedWaitInput(actorId, runId, waitId, {
+        ...(replayWait === undefined ? {} : { wait: replayWait }),
+        at: this.#now(),
+      })
+    } catch (error) {
+      if (!(error instanceof RuntimeStoreError)) throw error
+      // 不可安全补建：不向重放客户端暴露 400；交给协调器恢复路径 fail-closed。
+    }
+  }
+
+  #afterReplay(operation: ReturnType<RuntimeStore['getOperation']>, runId: string): void {
+    if (operation.status === 'ready') {
+      void this.#options.coordinator.resumeRun(runId).catch(() => undefined)
+      void this.#options.coordinator.recover?.().catch(() => undefined)
+    } else if (operation.status === 'awaiting_input' || operation.status === 'awaiting_approval') {
+      void this.#options.coordinator.recover?.().catch(() => undefined)
+    }
+  }
+
+  #inputWaitInput(
+    runId: string,
+    operationId: string,
+    manifest: NonNullable<ReturnType<ToolRegistry['get']>>['manifest'],
+    missing: readonly string[],
+    createdAt: string
+  ): OpenWaitInput {
+    const ttlMs = this.#options.inputWaitTtlMs ?? 300_000
+    return {
+      id: this.#newId('wait'),
+      runId,
+      operationId,
+      kind: 'input',
+      createdAt,
+      expiresAt: new Date(Date.parse(createdAt) + ttlMs).toISOString(),
+      form: buildInputWaitForm(manifest, missing),
+    }
+  }
+
+  #approvalWaitInput(runId: string, operationId: string, tool: ReturnType<ToolRegistry['get']>, titleFallback: string, createdAt: string): OpenWaitInput {
+    const manifest = tool?.manifest
+    const ttlMs =
+      manifest?.confirmation?.ttlSeconds !== undefined
+        ? manifest.confirmation.ttlSeconds * 1000
+        : (this.#options.approvalTtlMs ?? this.#options.defaultApprovalTtlMs ?? 300_000)
+    return {
+      id: this.#newId('wait'),
+      runId,
+      operationId,
+      kind: 'approval',
+      createdAt,
+      expiresAt: new Date(Date.parse(createdAt) + ttlMs).toISOString(),
+      summary: `确认执行工具 ${manifest?.title ?? manifest?.name ?? titleFallback}`,
+      ...(manifest?.confirmation?.card === undefined ? {} : { card: manifest.confirmation.card }),
+    }
   }
 
   /** 构造同事务提交的下一条 wait（B-03）；approval 的 argsRedacted 由 store 从本次计算的 argsSummary 补齐。 */
@@ -388,33 +463,10 @@ export class WaitService {
   ): OpenWaitInput | undefined {
     if (status === 'ready') return undefined
     const createdAt = this.#now()
-    const manifest = tool.manifest
     if (status === 'awaiting_input') {
-      const ttlMs = this.#options.inputWaitTtlMs ?? 300_000
-      return {
-        id: this.#newId('wait'),
-        runId,
-        operationId,
-        kind: 'input',
-        createdAt,
-        expiresAt: new Date(Date.parse(createdAt) + ttlMs).toISOString(),
-        form: buildInputWaitForm(manifest, missing),
-      }
+      return this.#inputWaitInput(runId, operationId, tool.manifest, missing, createdAt)
     }
-    const ttlMs =
-      manifest.confirmation?.ttlSeconds !== undefined
-        ? manifest.confirmation.ttlSeconds * 1000
-        : (this.#options.approvalTtlMs ?? this.#options.defaultApprovalTtlMs ?? 300_000)
-    return {
-      id: this.#newId('wait'),
-      runId,
-      operationId,
-      kind: 'approval',
-      createdAt,
-      expiresAt: new Date(Date.parse(createdAt) + ttlMs).toISOString(),
-      summary: `确认执行工具 ${manifest.title ?? manifest.name}`,
-      ...(manifest.confirmation?.card === undefined ? {} : { card: manifest.confirmation.card }),
-    }
+    return this.#approvalWaitInput(runId, operationId, tool, tool.manifest.name, createdAt)
   }
 
   async cancel(identity: RequestIdentity, runId: string): Promise<{ status: 202; body: { runId: string; accepted: true; cancelRequestedAt: string } }> {
