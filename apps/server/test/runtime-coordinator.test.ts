@@ -615,7 +615,7 @@ describe('W2b coordinator: ordinary execution paths', () => {
       expect(trace.driverRuns).toBe(2)
       expect(trace.modelStepRetries).toBe(1)
       expect(trace.modelRequests).toHaveLength(2)
-      expect(trace.lastModelStop).toEqual({ stopReason: 'error', errorMessage: '503 service unavailable' })
+      expect(trace.lastModelStop).toMatchObject({ stopReason: 'error', errorMessage: '503 service unavailable' })
       // 两层预算分离：pi-ai 传输重试由 stream options 约束，宿主步骤重试由协调器约束。
       expect(script.streamOptions).toHaveLength(2)
       for (const options of script.streamOptions) {

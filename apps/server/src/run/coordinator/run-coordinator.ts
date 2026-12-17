@@ -21,6 +21,8 @@ import {
   type ToolResultOutcome,
   type Transport,
   type AgentSliceFact,
+  type AgentSliceModelError,
+  type AgentSliceModelErrorKind,
   type OperationDispatchResult,
 } from '@eosway/lodestar-runtime'
 import { isRetryable, isRunTerminal, type ErrorCode, type OperationView, type RunFailure, type RunView } from '@eosway/lodestar-spec'
@@ -30,6 +32,7 @@ import {
   RuntimeStoreError,
   deriveSecretFieldPaths,
   type CreateOperationInput,
+  type OpenWaitInput,
   type RuntimeStore,
   type RuntimeToolEvidenceView,
   type SessionEntryDraft,
@@ -103,11 +106,28 @@ export interface CoordinatorRunTrace {
   modelStepRetries: number
   compressionAttempts: number
   readonly transportRetries: number
-  lastModelStop?: { readonly stopReason: 'length' | 'error' | 'aborted'; readonly errorMessage?: string }
+  lastModelStop?: {
+    readonly stopReason: 'length' | 'error' | 'aborted'
+    readonly errorMessage?: string
+    readonly modelError?: AgentSliceModelError
+  }
+}
+
+export interface SubmitIdempotentInput {
+  readonly identity: RequestIdentity
+  readonly text: string
+  readonly conversationId?: string
+  readonly idempotencyKey: string
+  readonly bodyDigest: string
 }
 
 export interface RunCoordinator {
   submit(input: CoordinatorInput): SubmittedRun
+  /** M-01：带幂等键的同步持久化受理（queued run + user_input + submission 同事务）。 */
+  submitIdempotent(input: SubmitIdempotentInput): {
+    readonly status: 202
+    readonly body: { readonly runId: string; readonly conversationId?: string; readonly replayed?: true }
+  }
   waitForRun(runId: string): Promise<RunView>
   /** 等待全部已接受输入（含排队与执行中）到达终态或失败。 */
   drain(): Promise<void>
@@ -151,6 +171,7 @@ interface InternalJob {
   readonly rejectCompleted: (error: unknown) => void
   createdSettled: boolean
   readonly adopted?: boolean
+  readonly precreated?: boolean
 }
 
 interface DriverRunState {
@@ -168,26 +189,68 @@ interface DriverRunState {
 }
 
 const DEFAULT_BUDGETS = { transportRetries: 1, maxModelStepRetries: 1, maxCompressionAttempts: 1 } as const
+const MAX_RETAINED_RUNS = 256
 
 function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
-function classifyModelFailure(message: string): { code: ErrorCode; retryable: boolean } {
-  const lower = message.toLowerCase()
-  if (/401|403|unauthorized|authentication|invalid api key|api key|permission denied/.test(lower)) {
-    return { code: 'UPSTREAM_UNAUTHORIZED', retryable: false }
-  }
-  if (/invalid request|bad request|malformed|schema|validation|422|\b400\b/.test(lower)) {
-    return { code: 'INVALID_ARGUMENT', retryable: false }
-  }
-  if (/context|token limit|too long|maximum context/.test(lower)) {
-    return { code: 'CONTEXT_OVERFLOW', retryable: false }
-  }
-  if (/429|rate limit/.test(lower)) return { code: 'RATE_LIMITED', retryable: true }
-  if (/timeout|timed out|etimedout/.test(lower)) return { code: 'TIMEOUT', retryable: true }
-  if (/503|502|504|unavailable|overload|temporary|transient|econnreset|fetch failed|network|socket/.test(lower)) {
+const MODEL_ERROR_KIND_TABLE: Readonly<Record<AgentSliceModelErrorKind, { readonly code: ErrorCode; readonly retryable: boolean } | undefined>> = {
+  auth: { code: 'UPSTREAM_UNAUTHORIZED', retryable: false },
+  rate_limit: { code: 'RATE_LIMITED', retryable: true },
+  unavailable: { code: 'UPSTREAM_UNAVAILABLE', retryable: true },
+  timeout: { code: 'TIMEOUT', retryable: true },
+  other: undefined,
+}
+
+const MODEL_ERROR_TYPE_TABLE: ReadonlyArray<{ readonly pattern: RegExp; readonly code: ErrorCode; readonly retryable: boolean }> = [
+  { pattern: /^(authentication|unauthorized|permission|invalid_api_key|auth)/i, code: 'UPSTREAM_UNAUTHORIZED', retryable: false },
+  { pattern: /^(rate_limit|rate_limit_error|ratelimit|too_many_requests)/i, code: 'RATE_LIMITED', retryable: true },
+  { pattern: /^(timeout|timeout_error|timed_out|etimedout)/i, code: 'TIMEOUT', retryable: true },
+  { pattern: /^(invalid_request|bad_request|validation|schema_error)/i, code: 'INVALID_ARGUMENT', retryable: false },
+  { pattern: /^(context_length|context_overflow|max_tokens|too_many_tokens)/i, code: 'CONTEXT_OVERFLOW', retryable: false },
+  { pattern: /^(overloaded|overload_error|server_error|api_error|unavailable|upstream)/i, code: 'UPSTREAM_UNAVAILABLE', retryable: true },
+]
+
+function classifyByStatus(status: number | undefined): { code: ErrorCode; retryable: boolean } | undefined {
+  if (status === undefined || !Number.isInteger(status)) return undefined
+  if (status === 401 || status === 403) return { code: 'UPSTREAM_UNAUTHORIZED', retryable: false }
+  if (status === 429) return { code: 'RATE_LIMITED', retryable: true }
+  if (status === 408) return { code: 'TIMEOUT', retryable: true }
+  if (status === 413) return { code: 'CONTEXT_OVERFLOW', retryable: false }
+  if (status === 400 || status === 404 || status === 405 || status === 422) return { code: 'INVALID_ARGUMENT', retryable: false }
+  if (status === 500 || status === 502 || status === 503 || status === 504 || status === 529) {
     return { code: 'UPSTREAM_UNAVAILABLE', retryable: true }
+  }
+  return undefined
+}
+
+function classifyModelFailure(modelError: AgentSliceModelError | undefined, message: string): { code: ErrorCode; retryable: boolean } {
+  if (modelError !== undefined) {
+    const direct = MODEL_ERROR_KIND_TABLE[modelError.kind]
+    if (direct !== undefined) return direct
+    const byStatus = classifyByStatus(modelError.status)
+    if (byStatus !== undefined) return byStatus
+    for (const field of [modelError.code, modelError.errorType]) {
+      if (typeof field !== 'string') continue
+      const matched = MODEL_ERROR_TYPE_TABLE.find((item) => item.pattern.test(field))
+      if (matched !== undefined) return { code: matched.code, retryable: matched.retryable }
+    }
+  }
+  // other/缺失时只做最低优先级诊断兜底：数字状态码先于文本关键词，避免混合文本误判（如 503 + invalid api key）。
+  const statusMatch = /(?:^|\D)(400|401|403|404|405|408|413|422|429|500|502|503|504|529)(?:\D|$)/.exec(message)
+  const byStatus = classifyByStatus(statusMatch === null ? undefined : Number(statusMatch[1]))
+  if (byStatus !== undefined) return byStatus
+  const lower = message.toLowerCase()
+  if (/invalid request|bad request|malformed|schema|validation|too many tokens|token limit|context|maximum context|too long/.test(lower)) {
+    return { code: /token limit|context|maximum context|too long|too many tokens/.test(lower) ? 'CONTEXT_OVERFLOW' : 'INVALID_ARGUMENT', retryable: false }
+  }
+  if (/timeout|timed out|etimedout|econnaborted/.test(lower)) return { code: 'TIMEOUT', retryable: true }
+  if (/overload|temporar|transient|econnreset|econnrefused|fetch failed|network|socket|unavailable/.test(lower)) {
+    return { code: 'UPSTREAM_UNAVAILABLE', retryable: true }
+  }
+  if (/unauthorized|authentication|invalid api key|api key|permission denied|forbidden/.test(lower)) {
+    return { code: 'UPSTREAM_UNAUTHORIZED', retryable: false }
   }
   return { code: 'INTERNAL', retryable: false }
 }
@@ -248,6 +311,8 @@ class RuntimeRunCoordinator implements RunCoordinator {
   readonly #active = new Map<string, InternalJob>()
   readonly #allJobs = new Set<Promise<void>>()
   readonly #waitingBlocks = new Map<string, WaitingBlock>()
+  readonly #retentionOrder: string[] = []
+  readonly #retentionSet = new Set<string>()
   #recovering: Promise<void> | undefined
 
   constructor(options: RunCoordinatorOptions) {
@@ -301,12 +366,104 @@ class RuntimeRunCoordinator implements RunCoordinator {
       transportRetries: this.#budgets.transportRetries,
     })
     this.#terminals.set(runId, completed.promise)
+    this.#rememberWhenFinalized(runId, completed.promise)
     const key = input.conversationId === undefined ? `__single__:${runId}` : input.conversationId
     const queue = this.#queues.get(key) ?? []
     queue.push(job)
     this.#queues.set(key, queue)
     this.#pump(key)
     return { runId, created: created.promise, completed: completed.promise }
+  }
+
+  submitIdempotent(input: SubmitIdempotentInput): {
+    readonly status: 202
+    readonly body: { readonly runId: string; readonly conversationId?: string; readonly replayed?: true }
+  } {
+    validateInput({
+      identity: input.identity,
+      text: input.text,
+      ...(input.conversationId === undefined ? {} : { conversationId: input.conversationId }),
+    })
+    if (typeof input.idempotencyKey !== 'string' || input.idempotencyKey.length === 0 || input.idempotencyKey.length > 128) {
+      throw new Error('idempotencyKey must be a non-empty string of at most 128 characters')
+    }
+    if (typeof input.bodyDigest !== 'string' || input.bodyDigest.length === 0) throw new Error('bodyDigest must be a non-empty string')
+    const runId = this.#newId('run')
+    const createdAt = this.#now()
+    const accepted = this.#options.store.acceptRunSubmission({
+      actorId: input.identity.actor.id,
+      idempotencyKey: input.idempotencyKey,
+      bodyDigest: input.bodyDigest,
+      runId,
+      ...(input.conversationId === undefined ? {} : { conversationId: input.conversationId }),
+      text: input.text,
+      entryId: this.#newId('entry'),
+      createdAt,
+    })
+    if (accepted.replayed) {
+      if (!isRunTerminal(accepted.run.status)) void this.recover().catch(() => undefined)
+      return {
+        status: 202,
+        body: {
+          runId: accepted.submission.runId,
+          ...(accepted.submission.conversationId === undefined ? {} : { conversationId: accepted.submission.conversationId }),
+          replayed: true,
+        },
+      }
+    }
+    const created = deferred<RunView>()
+    const completed = deferred<RunView>()
+    const job: InternalJob = {
+      runId,
+      identity: input.identity,
+      ...(input.conversationId === undefined ? {} : { conversationId: input.conversationId }),
+      text: input.text,
+      createdAt,
+      created: created.promise,
+      completed: completed.promise,
+      resolveCreated: created.resolve,
+      rejectCreated: created.reject,
+      resolveCompleted: completed.resolve,
+      rejectCompleted: completed.reject,
+      createdSettled: true,
+      precreated: true,
+    }
+    created.resolve(accepted.run)
+    this.#traces.set(runId, {
+      runId,
+      modelRequests: [],
+      driverRuns: 0,
+      modelStepRetries: 0,
+      compressionAttempts: 0,
+      transportRetries: this.#budgets.transportRetries,
+    })
+    this.#terminals.set(runId, completed.promise)
+    this.#rememberWhenFinalized(runId, completed.promise)
+    const key = input.conversationId === undefined ? `__single__:${runId}` : input.conversationId
+    const queue = this.#queues.get(key) ?? []
+    queue.push(job)
+    this.#queues.set(key, queue)
+    this.#pump(key)
+    return {
+      status: 202,
+      body: { runId, ...(input.conversationId === undefined ? {} : { conversationId: input.conversationId }) },
+    }
+  }
+
+  #rememberWhenFinalized(runId: string, completed: Promise<RunView>): void {
+    const retain = (): void => {
+      if (this.#retentionSet.has(runId)) return
+      this.#retentionSet.add(runId)
+      this.#retentionOrder.push(runId)
+      while (this.#retentionOrder.length > MAX_RETAINED_RUNS) {
+        const oldest = this.#retentionOrder.shift()
+        if (oldest === undefined) break
+        this.#retentionSet.delete(oldest)
+        this.#traces.delete(oldest)
+        this.#terminals.delete(oldest)
+      }
+    }
+    completed.then(retain, retain)
   }
 
   waitForRun(runId: string): Promise<RunView> {
@@ -385,6 +542,7 @@ class RuntimeRunCoordinator implements RunCoordinator {
         transportRetries: this.#budgets.transportRetries,
       })
       this.#terminals.set(run.id, completed.promise)
+      this.#rememberWhenFinalized(run.id, completed.promise)
       completed.promise.catch(() => undefined)
       const key = run.conversationId === undefined ? `__single__:${run.id}` : run.conversationId
       const queue = this.#queues.get(key) ?? []
@@ -446,16 +604,21 @@ class RuntimeRunCoordinator implements RunCoordinator {
    */
   #reconcileDispatchingOperation(actorId: string, runId: string, operation: OperationView): void {
     const { store } = this.#options
-    const evidences = store.listToolEvidence(actorId, runId, operation.id).filter((item) => item.inputVersion === operation.inputVersion)
+    const evidences = store
+      .listToolEvidence(actorId, runId, operation.id)
+      .filter((item) => item.inputVersion === operation.inputVersion && item.kind === 'recovery')
+      .filter((item) => {
+        const createdAtMs = Date.parse(item.createdAt)
+        const claimedAtMs = Date.parse(operation.updatedAt)
+        return Number.isFinite(createdAtMs) && Number.isFinite(claimedAtMs) && createdAtMs >= claimedAtMs
+      })
     const evidence = this.#selectTerminalEvidence(evidences)
     if (evidence === undefined) {
-      store.settleOperation(actorId, runId, operation.id, {
-        at: this.#now(),
-        outcome: { kind: 'unknown', outbound: true, reason: 'recovery_unconfirmed' },
-      })
+      this.#settleUnconfirmedUnknown(actorId, runId, operation.id)
       return
     }
-    if (evidence.ok && evidence.outbound && evidence.kind !== 'unknown' && evidence.summary !== undefined) {
+    const hasSummary = typeof evidence.summary === 'string' && evidence.summary.trim().length > 0
+    if (evidence.ok === true && evidence.outbound === true && hasSummary) {
       store.settleOperation(actorId, runId, operation.id, {
         at: this.#now(),
         outcome: {
@@ -464,7 +627,7 @@ class RuntimeRunCoordinator implements RunCoordinator {
           ...(evidence.auditId === undefined ? {} : { auditId: evidence.auditId }),
         },
         result: {
-          summary: evidence.summary,
+          summary: evidence.summary as string,
           ...(evidence.chart === undefined ? {} : { chart: evidence.chart }),
           ...(evidence.elapsedMs === undefined ? {} : { elapsedMs: evidence.elapsedMs }),
           ...(evidence.waitMs === undefined ? {} : { waitMs: evidence.waitMs }),
@@ -472,7 +635,11 @@ class RuntimeRunCoordinator implements RunCoordinator {
       })
       return
     }
-    const code = evidence.code ?? 'INTERNAL'
+    if (evidence.ok !== false || evidence.outbound !== true || evidence.code === undefined || evidence.code === 'OPERATION_OUTCOME_UNKNOWN') {
+      this.#settleUnconfirmedUnknown(actorId, runId, operation.id)
+      return
+    }
+    const code = evidence.code
     const reason = evidence.reason ?? 'RECOVERY_EVIDENCE_FAILED'
     store.settleOperation(actorId, runId, operation.id, {
       at: this.#now(),
@@ -487,10 +654,17 @@ class RuntimeRunCoordinator implements RunCoordinator {
     })
   }
 
+  #settleUnconfirmedUnknown(actorId: string, runId: string, operationId: string): void {
+    this.#options.store.settleOperation(actorId, runId, operationId, {
+      at: this.#now(),
+      outcome: { kind: 'unknown', outbound: true, reason: 'recovery_unconfirmed' },
+    })
+  }
+
   #selectTerminalEvidence(evidences: readonly RuntimeToolEvidenceView[]): RuntimeToolEvidenceView | undefined {
-    const terminal = evidences.filter((item) => item.kind !== 'unknown')
-    if (terminal.length === 0) return undefined
-    return [...terminal].sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id))[0]
+    // B-02：只接受唯一的 recovery 证据；多条互相竞争/矛盾时无法确认结局，回退 unknown。
+    if (evidences.length !== 1) return undefined
+    return evidences[0]
   }
 
   async resumeRun(runId: string, options: ResumeRunOptions = {}): Promise<void> {
@@ -562,13 +736,8 @@ class RuntimeRunCoordinator implements RunCoordinator {
     const plannedByCall = new Map(plan.calls.map((item) => [item.call.toolCallId, item]))
     const createdAt = this.#now()
     const operationInputs: CreateOperationInput[] = []
+    const waitInputs: OpenWaitInput[] = []
     const toolCalls = []
-    const waitMeta: Array<{
-      readonly operationId: string
-      readonly manifest: (typeof plan.calls)[number]['manifest']
-      readonly missing: readonly string[]
-      readonly status: 'ready' | 'awaiting_input' | 'awaiting_approval'
-    }> = []
     for (const call of assistant.toolCalls) {
       const planned = plannedByCall.get(call.toolCallId)
       if (planned === undefined) {
@@ -597,10 +766,33 @@ class RuntimeRunCoordinator implements RunCoordinator {
         toolKind: manifest.kind,
         arguments: call.arguments,
       })
-      waitMeta.push({ operationId, manifest, missing: planned.missing, status })
+      if (status === 'awaiting_input') {
+        const ttlMs = this.#options.inputWaitTtlMs ?? 300_000
+        waitInputs.push({
+          id: this.#newId('wait'),
+          runId: job.runId,
+          operationId,
+          kind: 'input',
+          createdAt,
+          expiresAt: new Date(Date.parse(createdAt) + ttlMs).toISOString(),
+          form: buildInputWaitForm(manifest, planned.missing),
+        })
+      } else if (status === 'awaiting_approval') {
+        const ttlMs = manifest.confirmation?.ttlSeconds !== undefined ? manifest.confirmation.ttlSeconds * 1000 : (this.#options.approvalTtlMs ?? 300_000)
+        waitInputs.push({
+          id: this.#newId('wait'),
+          runId: job.runId,
+          operationId,
+          kind: 'approval',
+          createdAt,
+          expiresAt: new Date(Date.parse(createdAt) + ttlMs).toISOString(),
+          summary: `确认执行工具 ${manifest.title ?? manifest.name}`,
+          ...(manifest.confirmation?.card === undefined ? {} : { card: manifest.confirmation.card }),
+        })
+      }
     }
-    // M5：Operation 与含全部 toolCalls 的助手条目在同一事务内落地，任一步失败整批回滚。
-    const applied = store.applyToolBatch(actorId, job.runId, {
+    // M5 + B-03：Operation、含全部 toolCalls 的助手条目与全部等待记录在同一事务内落地，任一步失败整批回滚。
+    store.applyToolBatch(actorId, job.runId, {
       operations: operationInputs,
       entries: [
         {
@@ -616,46 +808,62 @@ class RuntimeRunCoordinator implements RunCoordinator {
           },
         },
       ],
+      waits: waitInputs,
     })
     state.assistantSeen = true
     state.lastAssistantText = assistant.text
     state.assistantEntryCommitted = true
-    for (let index = 0; index < waitMeta.length; index += 1) {
-      const meta = waitMeta[index]!
-      if (meta.status === 'ready') continue
-      const operation = applied.operations[index]!
-      const waitCreatedAt = this.#now()
-      if (meta.status === 'awaiting_input') {
+    store.updateRunStatus(actorId, job.runId, { status: 'waiting', at: this.#now() })
+    return { kind: 'waiting' }
+  }
+
+  #rebuildWaitForAwaiting(job: InternalJob, operation: OperationView): { readonly ok: true } | { readonly ok: false; readonly reason: string } {
+    const { store, registry } = this.#options
+    const actorId = job.identity.actor.id
+    const tool = registry.get(operation.toolName)
+    if (tool === undefined) return { ok: false, reason: 'tool_unavailable' }
+    const manifest = tool.manifest
+    const createdAt = this.#now()
+    try {
+      if (operation.status === 'awaiting_input') {
+        if (typeof tool.validateInput !== 'function') return { ok: false, reason: 'validator_unavailable' }
+        const args = store.readOperationExecutionArgs(actorId, job.runId, operation.id)
+        const check = tool.validateInput(args)
+        if (typeof check !== 'object' || check === null || typeof check.ok !== 'boolean') return { ok: false, reason: 'validator_contract' }
+        if (check.ok) return { ok: false, reason: 'missing_validation_evidence' }
         const ttlMs = this.#options.inputWaitTtlMs ?? 300_000
-        const expiresAt = new Date(Date.parse(waitCreatedAt) + ttlMs).toISOString()
         store.openWait(actorId, {
           id: this.#newId('wait'),
           runId: job.runId,
           operationId: operation.id,
           kind: 'input',
-          createdAt: waitCreatedAt,
-          expiresAt,
-          form: buildInputWaitForm(meta.manifest, meta.missing),
+          createdAt,
+          expiresAt: new Date(Date.parse(createdAt) + ttlMs).toISOString(),
+          form: buildInputWaitForm(manifest, check.missing ?? []),
         })
-      } else {
-        const ttlMs =
-          meta.manifest.confirmation?.ttlSeconds !== undefined ? meta.manifest.confirmation.ttlSeconds * 1000 : (this.#options.approvalTtlMs ?? 300_000)
-        const expiresAt = new Date(Date.parse(waitCreatedAt) + ttlMs).toISOString()
-        store.openWait(actorId, {
-          id: this.#newId('wait'),
-          runId: job.runId,
-          operationId: operation.id,
-          kind: 'approval',
-          createdAt: waitCreatedAt,
-          expiresAt,
-          summary: `确认执行工具 ${meta.manifest.title ?? meta.manifest.name}`,
-          argsRedacted: operation.argsSummary ?? {},
-          ...(meta.manifest.confirmation?.card === undefined ? {} : { card: meta.manifest.confirmation.card }),
-        })
+        return { ok: true }
       }
+      if (manifest.confirmation?.required !== true) return { ok: false, reason: 'approval_no_longer_required' }
+      const ttlMs = manifest.confirmation.ttlSeconds !== undefined ? manifest.confirmation.ttlSeconds * 1000 : (this.#options.approvalTtlMs ?? 300_000)
+      store.openWait(actorId, {
+        id: this.#newId('wait'),
+        runId: job.runId,
+        operationId: operation.id,
+        kind: 'approval',
+        createdAt,
+        expiresAt: new Date(Date.parse(createdAt) + ttlMs).toISOString(),
+        summary: `确认执行工具 ${manifest.title ?? manifest.name}`,
+        argsRedacted: operation.argsSummary ?? {},
+        ...(manifest.confirmation.card === undefined ? {} : { card: manifest.confirmation.card }),
+      })
+      return { ok: true }
+    } catch (error) {
+      if (error instanceof RuntimeStoreError && error.code === 'conflict') {
+        const openExists = store.listWaits(actorId, job.runId).some((wait) => wait.status === 'open' && wait.operationId === operation.id)
+        if (openExists) return { ok: true }
+      }
+      return { ok: false, reason: messageOf(error) }
     }
-    store.updateRunStatus(actorId, job.runId, { status: 'waiting', at: this.#now() })
-    return { kind: 'waiting' }
   }
 
   async #resumeBatch(block: WaitingBlock): Promise<RunView | WaitingOutcome> {
@@ -665,7 +873,6 @@ class RuntimeRunCoordinator implements RunCoordinator {
     const current = store.getRun(actorId, job.runId)
     if (isRunTerminal(current.status)) return current
     if (current.cancelRequestedAt !== undefined) return this.#cancelRun(actorId, job.runId)
-    if (store.listWaits(actorId, job.runId).some((wait) => wait.status === 'open')) return { kind: 'waiting' }
     const operations = store.listOperations(actorId, job.runId)
     let entries = this.#loadAllEntries(actorId, conversationId)
     const resulted = new Set(
@@ -676,8 +883,28 @@ class RuntimeRunCoordinator implements RunCoordinator {
       if (current.status === 'waiting') store.updateRunStatus(actorId, job.runId, { status: 'running', at: this.#now() })
       return this.#executeLoop(job, conversationId, trace)
     }
-    if (pending.some((operation) => operation.status === 'awaiting_input' || operation.status === 'awaiting_approval')) {
+    const awaiting = pending.filter((operation) => operation.status === 'awaiting_input' || operation.status === 'awaiting_approval')
+    if (awaiting.length > 0) {
+      const openWaits = store.listWaits(actorId, job.runId).filter((wait) => wait.status === 'open')
+      for (const operation of awaiting) {
+        if (openWaits.some((wait) => wait.operationId === operation.id)) continue
+        // B-03 恢复兜底：持久状态里是 awaiting_* 却没有 open wait 时，只能按持久数据安全重建，或显式 fail-closed。
+        const rebuilt = this.#rebuildWaitForAwaiting(job, operation)
+        if (!rebuilt.ok) {
+          return this.#failRun(actorId, job.runId, 'PRECONDITION_FAILED', `wait state is unrecoverable for operation ${operation.id}: ${rebuilt.reason}`)
+        }
+      }
+      if (current.status !== 'waiting') store.updateRunStatus(actorId, job.runId, { status: 'waiting', at: this.#now() })
       return { kind: 'waiting' }
+    }
+    // 理论上的脏状态：open wait 已不对应任何 awaiting 操作。取消它以解除永久挂起，再继续正常恢复。
+    for (const wait of store.listWaits(actorId, job.runId)) {
+      if (wait.status !== 'open') continue
+      try {
+        store.closeWait(actorId, job.runId, wait.id, { status: 'cancelled', at: this.#now() })
+      } catch (error) {
+        if (!(error instanceof RuntimeStoreError && (error.code === 'wait_not_open' || error.code === 'wait_expired'))) throw error
+      }
     }
     const pendingIds = new Set(pending.map((operation) => operation.id))
     const referenced = new Set<string>()
@@ -813,6 +1040,37 @@ class RuntimeRunCoordinator implements RunCoordinator {
     this.#allJobs.add(task)
   }
 
+  /**
+   * M-01：排队中的 keyed run 在验收 202 时不抢写会话条目（保持对话轮次顺序）；
+   * 轮到执行时再从内部 submission 行取回原始输入与预定 entryId，补写 user_input。
+   */
+  #ensureUserEntry(job: InternalJob, conversationId: string): void {
+    const { store } = this.#options
+    const actorId = job.identity.actor.id
+    const entries = this.#loadAllEntries(actorId, conversationId)
+    if (entries.some((entry) => entry.kind === 'user_input' && entry.runId === job.runId)) return
+    let entryId = this.#newId('entry')
+    let text = job.text
+    let createdAt = job.createdAt ?? this.#now()
+    if (job.adopted === true || job.precreated === true) {
+      const submission = store.findRunSubmissionByRunId(job.runId)
+      if (submission?.inputText !== undefined && submission.entryId !== undefined) {
+        entryId = submission.entryId
+        text = submission.inputText
+        createdAt = submission.createdAt
+      }
+    }
+    if (text.length === 0) return
+    store.appendSessionEntry(actorId, {
+      id: entryId,
+      conversationId,
+      createdAt,
+      runId: job.runId,
+      kind: 'user_input',
+      text,
+    })
+  }
+
   async #runJob(job: InternalJob): Promise<void> {
     const { store } = this.#options
     const actorId = job.identity.actor.id
@@ -820,9 +1078,9 @@ class RuntimeRunCoordinator implements RunCoordinator {
     const projectionConversationId = job.conversationId ?? `conv_local_${job.runId}`
     const trace = this.#traces.get(job.runId)!
     try {
-      if (job.adopted === true) {
-        const current = store.getRun(actorId, job.runId)
-        job.resolveCreated(current)
+      if (job.adopted === true || job.precreated === true) {
+        let current = store.getRun(actorId, job.runId)
+        if (job.precreated !== true) job.resolveCreated(current)
         if (isRunTerminal(current.status)) {
           job.resolveCompleted(current)
           return
@@ -831,8 +1089,12 @@ class RuntimeRunCoordinator implements RunCoordinator {
           job.resolveCompleted(this.#cancelRun(actorId, job.runId))
           return
         }
+        if (job.conversationId !== undefined) {
+          current = store.bindRunConversation(actorId, job.runId, job.conversationId, this.#now())
+        }
+        this.#ensureUserEntry(job, projectionConversationId)
         if (current.status === 'queued') {
-          store.updateRunStatus(actorId, job.runId, { status: 'running', at: this.#now() })
+          current = store.updateRunStatus(actorId, job.runId, { status: 'running', at: this.#now() }).run
         }
         const waitingBlock: WaitingBlock = {
           job,
@@ -997,8 +1259,8 @@ class RuntimeRunCoordinator implements RunCoordinator {
         return this.#failRun(actorId, job.runId, 'CONTEXT_OVERFLOW', result.errorMessage ?? 'model stopped due to length')
       }
       if (result.status === 'model_error') {
-        const message = result.errorMessage ?? 'model error'
-        const classified = classifyModelFailure(message)
+        const message = result.errorMessage ?? result.modelError?.message ?? 'model error'
+        const classified = classifyModelFailure(result.modelError, message)
         if (state.dispatchedCount === 0 && classified.retryable && modelStepRetries < this.#budgets.maxModelStepRetries) {
           modelStepRetries += 1
           trace.modelStepRetries = modelStepRetries
@@ -1085,6 +1347,7 @@ class RuntimeRunCoordinator implements RunCoordinator {
           trace.lastModelStop = {
             stopReason: fact.stopReason,
             ...(fact.errorMessage === undefined ? {} : { errorMessage: fact.errorMessage }),
+            ...(fact.modelError === undefined ? {} : { modelError: fact.modelError }),
           }
           return
         }
@@ -1247,8 +1510,27 @@ class RuntimeRunCoordinator implements RunCoordinator {
 
   #cancelRun(actorId: string, runId: string): RunView {
     const { store } = this.#options
-    const current = store.getRun(actorId, runId)
+    let current = store.getRun(actorId, runId)
     if (isRunTerminal(current.status)) return current
+    try {
+      // M-06：取消接受必须走单事务取消闭环（闭合 open waits、级联 ready/awaiting 操作、保留 dispatching），
+      // 清理完遗留状态后才允许把 run 置为 cancelled。
+      store.requestCancel(actorId, runId, this.#now())
+    } catch (error) {
+      if (error instanceof RuntimeStoreError && (error.code === 'run_finished' || error.code === 'run_terminal')) {
+        current = store.getRun(actorId, runId)
+        if (isRunTerminal(current.status)) return current
+        return current
+      }
+      throw error
+    }
+    current = store.getRun(actorId, runId)
+    if (isRunTerminal(current.status)) return current
+    const operations = store.listOperations(actorId, runId)
+    if (operations.some((operation) => operation.status === 'unknown' || operation.outcome?.kind === 'unknown')) {
+      return this.#failRun(actorId, runId, 'OPERATION_OUTCOME_UNKNOWN', 'unresolved unknown operation outcome blocks completion')
+    }
+    if (operations.some((operation) => operation.status === 'dispatching')) return current
     return store.updateRunStatus(actorId, runId, { status: 'cancelled', at: this.#now() }).run
   }
 

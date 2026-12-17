@@ -9,7 +9,15 @@ import type { AddressInfo } from 'node:net'
 import type { StreamFn } from '@earendil-works/pi-agent-core'
 import { createAssistantMessageEventStream, type Api, type AssistantMessage, type Model } from '@earendil-works/pi-ai'
 import type { Binding, ToolManifest } from '@eosway/lodestar-capset'
-import { ToolRegistry, createFetchTransport, type InputValidator, type RegisteredTool } from '@eosway/lodestar-runtime'
+import {
+  ToolRegistry,
+  confirmationArgsDigest,
+  createFetchTransport,
+  type AgentSliceDriver,
+  type AgentSliceModelError,
+  type InputValidator,
+  type RegisteredTool,
+} from '@eosway/lodestar-runtime'
 import { afterEach, describe, expect, it } from 'vitest'
 
 import { createDevIdentityResolver, type RequestIdentity } from '../src/identity.js'
@@ -131,6 +139,43 @@ const writeTool: RegisteredTool = {
   validateInput: (() => ({ ok: true })) as InputValidator,
 }
 
+const configTool: RegisteredTool = {
+  manifest: {
+    name: 'device.configure',
+    kind: 'device.command',
+    title: '配置设备',
+    description: '配置设备参数。',
+    permissions: ['alarm:write'],
+    riskLevel: 'R2',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        deviceId: { type: 'string', title: '设备编号' },
+        token: { type: 'string', title: '口令', secret: true },
+      },
+      required: ['deviceId', 'token'],
+      additionalProperties: false,
+    },
+    executionPlane: 'backend',
+    granularity: 'C2',
+    timeoutMs: 1000,
+    retry: { maxAttempts: 0 },
+    idempotency: { required: true },
+    audit: { logInput: true, logOutput: true },
+  } as unknown as ToolManifest,
+  binding: {
+    tool: 'device.configure',
+    request: { type: 'http', method: 'POST', path: '/api/device/configure' },
+  } as unknown as Binding,
+  validateInput: ((value: unknown) => {
+    const args = value as Record<string, unknown>
+    const missing: string[] = []
+    if (typeof args.deviceId !== 'string' || args.deviceId.length === 0) missing.push('deviceId')
+    if (typeof args.token !== 'string' || args.token.length === 0) missing.push('token')
+    return missing.length > 0 ? { ok: false, errors: ['required'], missing } : { ok: true }
+  }) as InputValidator,
+}
+
 function registry(): ToolRegistry {
   return new ToolRegistry().register(readTool).register(writeTool)
 }
@@ -190,9 +235,14 @@ interface CoordinatorFixture {
   readonly close: () => void
 }
 
-function recoveryCoordinator(dbPath: string, baseUrl: string, steps: readonly Step[] = []): CoordinatorFixture {
+function recoveryCoordinator(
+  dbPath: string,
+  baseUrl: string,
+  steps: readonly Step[] = [],
+  tools: ToolRegistry = registry(),
+  streamFn: StreamFn = scriptedStream(steps)
+): CoordinatorFixture {
   const store = openRuntimeStore(dbPath)
-  const tools = registry()
   const now = (): string => new Date().toISOString()
   const coordinator = createRunCoordinator({
     store,
@@ -203,7 +253,7 @@ function recoveryCoordinator(dbPath: string, baseUrl: string, steps: readonly St
         authorization: () => IDENTITY.authorization,
       }),
     model: MODEL,
-    streamFn: scriptedStream(steps),
+    streamFn,
     systemPrompt: SYSTEM_PROMPT,
     maxContextBytes: 128_000,
     confirmationSecret: SECRET,
@@ -425,13 +475,13 @@ describe('W4 recovery: durable N7 idempotency and startup reconciliation', () =>
       runId: 'run_evidence',
       operationId: 'op_evidence',
       inputVersion: 1,
-      kind: 'result',
+      kind: 'recovery',
       ok: true,
       outbound: true,
       summary: '业务已完成并持久化',
       elapsedMs: 12,
       waitMs: 0,
-      createdAt: T0,
+      createdAt: new Date(Date.parse(T0) + 1000).toISOString(),
     })
     seed.close()
     const rec = recoveryCoordinator(dbPath, backend.baseUrl, [{ text: 'Evidence recovered.' }])
@@ -1023,6 +1073,813 @@ describe('W4 recovery: restart expiry and first-transition-wins races', () => {
       expect(store.readRunEvents(ACTOR, 'run_batch', { afterSeq: 0, limit: 1000 }).events).toHaveLength(beforeEvents)
     } finally {
       store.close()
+    }
+  })
+})
+
+describe('W3W4 fix-1: evidence contract, atomic wait recovery, structured model errors and durable N7 queue', () => {
+  function toolsWithConfig(): ToolRegistry {
+    return new ToolRegistry().register(readTool).register(writeTool).register(configTool)
+  }
+
+  function seedDispatching(dbPath: string, runId: string, conversationId: string, evidences: readonly Record<string, unknown>[]): void {
+    const seed = openRuntimeStore(dbPath)
+    try {
+      seed.createRun(ACTOR, { id: runId, conversationId, createdAt: T0 })
+      seed.appendSessionEntry(ACTOR, {
+        id: `entry_user_${runId}`,
+        conversationId,
+        createdAt: T0,
+        runId,
+        kind: 'user_input',
+        text: 'seed dispatching',
+      })
+      seed.updateRunStatus(ACTOR, runId, { status: 'running', at: T0 })
+      seed.createOperation(ACTOR, {
+        id: `op_${runId}`,
+        runId,
+        toolName: 'alarm.query',
+        toolKind: 'business.query',
+        riskLevel: 'R0',
+        status: 'ready',
+        argsRaw: { q: 'evidence' },
+        argsSummary: { q: 'evidence' },
+        createdAt: T0,
+      })
+      // claim 发生在 T1，早于或等于 claim 时刻的证据不合法（测试 T0 即旧值）。
+      seed.claimOperation(ACTOR, runId, `op_${runId}`, '2026-12-18T05:00:01.000Z')
+      for (const [index, evidence] of evidences.entries()) {
+        seed.recordToolEvidence(ACTOR, {
+          id: `ev_${runId}_${index}`,
+          runId,
+          operationId: `op_${runId}`,
+          inputVersion: 1,
+          ...(evidence as object),
+        } as never)
+      }
+    } finally {
+      seed.close()
+    }
+  }
+
+  it('rejects non-contract dispatching evidence and settles unknown(recovery_unconfirmed) without backend calls', async () => {
+    const invalid: readonly (readonly Record<string, unknown>[])[] = [
+      [{ kind: 'result', ok: true, outbound: true, summary: 'not recovery', createdAt: '2026-12-18T05:00:02.000Z' }],
+      [{ kind: 'unknown', ok: false, outbound: true, code: 'INTERNAL', reason: 'unresolved', createdAt: '2026-12-18T05:00:02.000Z' }],
+      [{ kind: 'recovery', ok: true, outbound: true, summary: 'stale', createdAt: T0 }],
+      [{ kind: 'recovery', ok: true, outbound: false, summary: 'not outbound', createdAt: '2026-12-18T05:00:02.000Z' }],
+      [{ kind: 'recovery', ok: true, outbound: true, createdAt: '2026-12-18T05:00:02.000Z' }],
+      [{ kind: 'recovery', ok: false, outbound: true, code: 'OPERATION_OUTCOME_UNKNOWN', reason: 'u', createdAt: '2026-12-18T05:00:02.000Z' }],
+      [{ kind: 'recovery', ok: false, outbound: false, code: 'TIMEOUT', reason: 'x', createdAt: '2026-12-18T05:00:02.000Z' }],
+      [
+        { kind: 'recovery', ok: true, outbound: true, summary: 'one', createdAt: '2026-12-18T05:00:02.000Z' },
+        { kind: 'recovery', ok: true, outbound: true, summary: 'two', createdAt: '2026-12-18T05:00:03.000Z' },
+      ],
+    ]
+    for (const [index, evidences] of invalid.entries()) {
+      const runId = `run_ev_bad_${index}`
+      const dbPath = tempDbPath()
+      seedDispatching(dbPath, runId, `conv_ev_bad_${index}`, evidences)
+      const rec = recoveryCoordinator(dbPath, 'http://127.0.0.1:1', [{ text: 'must not run' }])
+      try {
+        await rec.coordinator.recover()
+        const final = rec.store.getRun(ACTOR, runId)
+        expect(final.status).toBe('failed')
+        expect(final.failure).toMatchObject({ code: 'OPERATION_OUTCOME_UNKNOWN', retryable: false })
+        const [op] = rec.store.listOperations(ACTOR, runId)
+        expect(op).toMatchObject({ status: 'unknown', outcome: { kind: 'unknown', outbound: true, reason: 'recovery_unconfirmed' } })
+        const entries = rec.store.listConversationEntriesForActor(ACTOR, `conv_ev_bad_${index}`, 0, 100).entries
+        expect(entries.map((entry) => entry.kind)).toEqual(['user_input'])
+      } finally {
+        rec.close()
+      }
+    }
+  })
+
+  it('reconciles dispatching from contract-conformant recovery evidence without calling the backend', async () => {
+    const successRun = 'run_ev_ok'
+    const dbSuccess = tempDbPath()
+    seedDispatching(dbSuccess, successRun, 'conv_ev_ok', [
+      { kind: 'recovery', ok: true, outbound: true, summary: 'Recovered summary', elapsedMs: 12, createdAt: '2026-12-18T05:00:02.000Z' },
+    ])
+    const recSuccess = recoveryCoordinator(dbSuccess, 'http://127.0.0.1:1', [{ text: 'After reconcile.' }])
+    try {
+      await recSuccess.coordinator.recover()
+      const final = await waitForRun(recSuccess.coordinator, successRun)
+      expect(final.status).toBe('completed')
+      expect(final.answer).toBe('After reconcile.')
+      const [op] = recSuccess.store.listOperations(ACTOR, successRun)
+      expect(op).toMatchObject({ status: 'succeeded', outcome: { kind: 'succeeded', outbound: true } })
+      if (op?.outcome?.kind === 'succeeded') expect(op.outcome.result?.summary).toBe('Recovered summary')
+      const entries = recSuccess.store.listConversationEntriesForActor(ACTOR, 'conv_ev_ok', 0, 100).entries
+      expect(entries.map((entry) => entry.kind)).toEqual(['user_input', 'assistant_message', 'tool_result', 'assistant_message'])
+    } finally {
+      recSuccess.close()
+    }
+
+    const failureRun = 'run_ev_fail'
+    const dbFailure = tempDbPath()
+    seedDispatching(dbFailure, failureRun, 'conv_ev_fail', [
+      {
+        kind: 'recovery',
+        ok: false,
+        outbound: true,
+        code: 'TIMEOUT',
+        reason: 'upstream confirmed timeout',
+        createdAt: '2026-12-18T05:00:02.000Z',
+      },
+    ])
+    const recFailure = recoveryCoordinator(dbFailure, 'http://127.0.0.1:1', [{ text: 'After failed reconcile.' }])
+    try {
+      await recFailure.coordinator.recover()
+      const final = await waitForRun(recFailure.coordinator, failureRun)
+      expect(final.status).toBe('completed')
+      expect(final.answer).toBe('After failed reconcile.')
+      const [op] = recFailure.store.listOperations(ACTOR, failureRun)
+      expect(op).toMatchObject({ status: 'failed', outcome: { kind: 'failed', outbound: true, code: 'TIMEOUT' } })
+    } finally {
+      recFailure.close()
+    }
+  })
+
+  it('rebuilds a missing input wait for an awaiting operation during recovery and completes through normal submit', async () => {
+    const dbPath = tempDbPath()
+    const backend = await startBackend()
+    const seed = openRuntimeStore(dbPath)
+    try {
+      seed.createRun(ACTOR, { id: 'run_rebuild_in', conversationId: 'conv_rebuild_in', createdAt: T0 })
+      seed.appendSessionEntry(ACTOR, {
+        id: 'entry_user_rebuild_in',
+        conversationId: 'conv_rebuild_in',
+        createdAt: T0,
+        runId: 'run_rebuild_in',
+        kind: 'user_input',
+        text: 'configure after restart',
+      })
+      seed.updateRunStatus(ACTOR, 'run_rebuild_in', { status: 'running', at: T0 })
+      seed.createOperation(ACTOR, {
+        id: 'op_rebuild_in',
+        runId: 'run_rebuild_in',
+        toolName: 'device.configure',
+        toolKind: 'device.command',
+        riskLevel: 'R2',
+        status: 'awaiting_input',
+        argsRaw: {},
+        createdAt: T0,
+      })
+      seed.appendSessionEntry(ACTOR, {
+        id: 'entry_asst_rebuild_in',
+        conversationId: 'conv_rebuild_in',
+        createdAt: T0,
+        runId: 'run_rebuild_in',
+        kind: 'assistant_message',
+        text: '',
+        toolCalls: [{ operationId: 'op_rebuild_in', toolName: 'device.configure', toolKind: 'device.command', arguments: {} }],
+      })
+    } finally {
+      seed.close()
+    }
+    const rec = recoveryCoordinator(dbPath, backend.baseUrl, [{ text: 'Configured after rebuild.' }], toolsWithConfig())
+    try {
+      await rec.coordinator.recover()
+      const wait = await until(() => rec.store.listWaits(ACTOR, 'run_rebuild_in').find((item) => item.status === 'open'))
+      expect(wait.kind).toBe('input')
+      if (wait.kind !== 'input') throw new Error('expected input wait')
+      expect(wait.form.missing).toEqual(['deviceId', 'token'])
+      expect(rec.store.getRun(ACTOR, 'run_rebuild_in').status).toBe('waiting')
+      const submitted = await rec.waits.submitInput(
+        IDENTITY,
+        'run_rebuild_in',
+        wait.id,
+        { inputVersion: wait.inputVersion, values: { deviceId: 'd1', token: 'tok' } },
+        'op_rebuild_in'
+      )
+      expect(submitted.status).toBe(201)
+      expect(submitted.submission.operationStatus).toBe('ready')
+      const final = await waitForRun(rec.coordinator, 'run_rebuild_in')
+      expect(final.status).toBe('completed')
+      expect(final.answer).toBe('Configured after rebuild.')
+      expect(backend.count()).toBe(1)
+      expect(rec.store.listWaits(ACTOR, 'run_rebuild_in').filter((item) => item.status === 'open')).toHaveLength(0)
+    } finally {
+      rec.close()
+      await backend.close()
+    }
+  })
+
+  it('rebuilds a missing approval wait during recovery and resumes exactly once after approval', async () => {
+    const dbPath = tempDbPath()
+    const backend = await startBackend()
+    const seed = openRuntimeStore(dbPath)
+    try {
+      seed.createRun(ACTOR, { id: 'run_rebuild_ap', conversationId: 'conv_rebuild_ap', createdAt: T0 })
+      seed.appendSessionEntry(ACTOR, {
+        id: 'entry_user_rebuild_ap',
+        conversationId: 'conv_rebuild_ap',
+        createdAt: T0,
+        runId: 'run_rebuild_ap',
+        kind: 'user_input',
+        text: 'approve after restart',
+      })
+      seed.updateRunStatus(ACTOR, 'run_rebuild_ap', { status: 'running', at: T0 })
+      seed.createOperation(ACTOR, {
+        id: 'op_rebuild_ap',
+        runId: 'run_rebuild_ap',
+        toolName: 'device.add',
+        toolKind: 'device.command',
+        riskLevel: 'R2',
+        status: 'awaiting_approval',
+        argsRaw: { deviceId: 'd1' },
+        argsSummary: { deviceId: 'd1' },
+        argsDigest: confirmationArgsDigest({ deviceId: 'd1' }),
+        createdAt: T0,
+      })
+      seed.appendSessionEntry(ACTOR, {
+        id: 'entry_asst_rebuild_ap',
+        conversationId: 'conv_rebuild_ap',
+        createdAt: T0,
+        runId: 'run_rebuild_ap',
+        kind: 'assistant_message',
+        text: '',
+        toolCalls: [{ operationId: 'op_rebuild_ap', toolName: 'device.add', toolKind: 'device.command', arguments: { deviceId: 'd1' } }],
+      })
+    } finally {
+      seed.close()
+    }
+    const rec = recoveryCoordinator(dbPath, backend.baseUrl, [{ text: 'Approved after rebuild.' }])
+    try {
+      await rec.coordinator.recover()
+      const wait = await until(() => rec.store.listWaits(ACTOR, 'run_rebuild_ap').find((item) => item.status === 'open'))
+      expect(wait.kind).toBe('approval')
+      const decided = await rec.waits.decide(IDENTITY, 'run_rebuild_ap', wait.id, { decision: 'approve' })
+      expect(decided.status).toBe(201)
+      const final = await waitForRun(rec.coordinator, 'run_rebuild_ap')
+      expect(final.status).toBe('completed')
+      expect(final.answer).toBe('Approved after rebuild.')
+      expect(backend.count()).toBe(1)
+    } finally {
+      rec.close()
+      await backend.close()
+    }
+  })
+
+  it('resumes a run that crashed after its wait was persisted while the run row still says running', async () => {
+    const dbPath = tempDbPath()
+    const backend = await startBackend()
+    const seed = openRuntimeStore(dbPath)
+    try {
+      seed.createRun(ACTOR, { id: 'run_wait_half', conversationId: 'conv_wait_half', createdAt: T0 })
+      seed.appendSessionEntry(ACTOR, {
+        id: 'entry_user_wait_half',
+        conversationId: 'conv_wait_half',
+        createdAt: T0,
+        runId: 'run_wait_half',
+        kind: 'user_input',
+        text: 'approve half committed wait',
+      })
+      seed.updateRunStatus(ACTOR, 'run_wait_half', { status: 'running', at: T0 })
+      seed.createOperation(ACTOR, {
+        id: 'op_wait_half',
+        runId: 'run_wait_half',
+        toolName: 'device.add',
+        toolKind: 'device.command',
+        riskLevel: 'R2',
+        status: 'awaiting_approval',
+        argsRaw: { deviceId: 'd1' },
+        argsSummary: { deviceId: 'd1' },
+        argsDigest: confirmationArgsDigest({ deviceId: 'd1' }),
+        createdAt: T0,
+      })
+      seed.appendSessionEntry(ACTOR, {
+        id: 'entry_asst_wait_half',
+        conversationId: 'conv_wait_half',
+        createdAt: T0,
+        runId: 'run_wait_half',
+        kind: 'assistant_message',
+        text: '',
+        toolCalls: [{ operationId: 'op_wait_half', toolName: 'device.add', toolKind: 'device.command', arguments: { deviceId: 'd1' } }],
+      })
+      seed.openWait(ACTOR, {
+        id: 'wait_half',
+        runId: 'run_wait_half',
+        operationId: 'op_wait_half',
+        kind: 'approval',
+        createdAt: T0,
+        expiresAt: '2026-12-18T06:00:00.000Z',
+        summary: '确认执行工具 新增设备',
+        argsRedacted: { deviceId: 'd1' },
+      })
+    } finally {
+      seed.close()
+    }
+    const rec = recoveryCoordinator(dbPath, backend.baseUrl, [{ text: 'Half wait recovered.' }])
+    try {
+      await rec.coordinator.recover()
+      expect(rec.store.getRun(ACTOR, 'run_wait_half')).toMatchObject({ status: 'waiting', waitingCount: 1 })
+      expect(rec.store.getRun(ACTOR, 'run_wait_half').failure).toBeUndefined()
+      const decided = await rec.waits.decide(IDENTITY, 'run_wait_half', 'wait_half', { decision: 'approve' })
+      expect(decided.status).toBe(201)
+      const final = await waitForRun(rec.coordinator, 'run_wait_half')
+      expect(final.status).toBe('completed')
+      expect(final.answer).toBe('Half wait recovered.')
+      expect(backend.count()).toBe(1)
+    } finally {
+      rec.close()
+      await backend.close()
+    }
+  })
+
+  it('fails closed without hanging when an awaiting operation cannot be rebuilt during recovery', async () => {
+    const dbPath = tempDbPath()
+    const backend = await startBackend()
+    const seed = openRuntimeStore(dbPath)
+    try {
+      seed.createRun(ACTOR, { id: 'run_unrecoverable', conversationId: 'conv_unrecoverable', createdAt: T0 })
+      seed.appendSessionEntry(ACTOR, {
+        id: 'entry_user_unrecoverable',
+        conversationId: 'conv_unrecoverable',
+        createdAt: T0,
+        runId: 'run_unrecoverable',
+        kind: 'user_input',
+        text: 'unrecoverable',
+      })
+      seed.updateRunStatus(ACTOR, 'run_unrecoverable', { status: 'running', at: T0 })
+      seed.createOperation(ACTOR, {
+        id: 'op_unrecoverable',
+        runId: 'run_unrecoverable',
+        toolName: 'device.configure',
+        toolKind: 'device.command',
+        riskLevel: 'R2',
+        status: 'awaiting_input',
+        argsRaw: {},
+        createdAt: T0,
+      })
+      seed.appendSessionEntry(ACTOR, {
+        id: 'entry_asst_unrecoverable',
+        conversationId: 'conv_unrecoverable',
+        createdAt: T0,
+        runId: 'run_unrecoverable',
+        kind: 'assistant_message',
+        text: '',
+        toolCalls: [{ operationId: 'op_unrecoverable', toolName: 'device.configure', toolKind: 'device.command', arguments: {} }],
+      })
+    } finally {
+      seed.close()
+    }
+    const rec = recoveryCoordinator(dbPath, backend.baseUrl, [{ text: 'must not run' }])
+    try {
+      await rec.coordinator.recover()
+      const final = await waitForRun(rec.coordinator, 'run_unrecoverable')
+      expect(final.status).toBe('failed')
+      expect(final.failure).toMatchObject({ code: 'PRECONDITION_FAILED', retryable: false })
+      expect(rec.store.listWaits(ACTOR, 'run_unrecoverable').filter((item) => item.status === 'open')).toHaveLength(0)
+      expect(backend.count()).toBe(0)
+    } finally {
+      rec.close()
+      await backend.close()
+    }
+  })
+
+  it('repairs a half-submitted input wait during idempotent replay and completes normally afterwards', async () => {
+    const dbPath = tempDbPath()
+    const backend = await startBackend()
+    const seed = openRuntimeStore(dbPath)
+    try {
+      seed.createRun(ACTOR, { id: 'run_replay_wait', conversationId: 'conv_replay_wait', createdAt: T0 })
+      seed.appendSessionEntry(ACTOR, {
+        id: 'entry_user_replay_wait',
+        conversationId: 'conv_replay_wait',
+        createdAt: T0,
+        runId: 'run_replay_wait',
+        kind: 'user_input',
+        text: 'configure replay',
+      })
+      seed.updateRunStatus(ACTOR, 'run_replay_wait', { status: 'running', at: T0 })
+      seed.createOperation(ACTOR, {
+        id: 'op_replay_wait',
+        runId: 'run_replay_wait',
+        toolName: 'device.configure',
+        toolKind: 'device.command',
+        riskLevel: 'R2',
+        status: 'awaiting_input',
+        argsRaw: {},
+        createdAt: T0,
+      })
+      seed.appendSessionEntry(ACTOR, {
+        id: 'entry_asst_replay_wait',
+        conversationId: 'conv_replay_wait',
+        createdAt: T0,
+        runId: 'run_replay_wait',
+        kind: 'assistant_message',
+        text: '',
+        toolCalls: [{ operationId: 'op_replay_wait', toolName: 'device.configure', toolKind: 'device.command', arguments: {} }],
+      })
+      seed.openWait(ACTOR, {
+        id: 'wait_old',
+        runId: 'run_replay_wait',
+        operationId: 'op_replay_wait',
+        kind: 'input',
+        createdAt: T0,
+        expiresAt: '2026-12-18T06:00:00.000Z',
+        form: {
+          missing: ['deviceId', 'token'],
+          fields: [
+            { path: 'deviceId', required: true, schema: { type: 'string' } },
+            { path: 'token', required: true, schema: { type: 'string' }, secret: true },
+          ],
+        },
+      })
+      // 旧实现的半提交：提交与关闭旧 wait 已落库，但未创建下一条 wait。
+      seed.submitWaitInput(ACTOR, 'run_replay_wait', 'wait_old', {
+        operationStatus: 'awaiting_input',
+        submissionId: 'inp_old',
+        idempotencyKey: 'op_replay_wait',
+        inputVersion: 1,
+        values: { token: 'tok' },
+        missing: ['deviceId'],
+        submittedAt: T0,
+      })
+    } finally {
+      seed.close()
+    }
+    const rec = recoveryCoordinator(dbPath, backend.baseUrl, [{ text: 'Configured after replay.' }], toolsWithConfig())
+    try {
+      const replay = await rec.waits.submitInput(IDENTITY, 'run_replay_wait', 'wait_old', { inputVersion: 1, values: { token: 'tok' } }, 'op_replay_wait')
+      expect(replay.status).toBe(200)
+      expect(replay.submission.id).toBe('inp_old')
+      const rebuilt = await until(() => rec.store.listWaits(ACTOR, 'run_replay_wait').find((item) => item.status === 'open'))
+      expect(rebuilt.kind).toBe('input')
+      if (rebuilt.kind !== 'input') throw new Error('expected rebuilt input wait')
+      expect(rebuilt.form.missing).toEqual(['deviceId'])
+      expect(rebuilt.inputVersion).toBe(2)
+      await rec.coordinator.recover()
+      const submitted = await rec.waits.submitInput(
+        IDENTITY,
+        'run_replay_wait',
+        rebuilt.id,
+        { inputVersion: rebuilt.inputVersion, values: { deviceId: 'd1' } },
+        'op_replay_wait'
+      )
+      expect(submitted.status).toBe(201)
+      const final = await waitForRun(rec.coordinator, 'run_replay_wait')
+      expect(final.status).toBe('completed')
+      expect(final.answer).toBe('Configured after replay.')
+      expect(backend.count()).toBe(1)
+      expect(rec.store.readOperationExecutionArgs(ACTOR, 'run_replay_wait', 'op_replay_wait')).toEqual({ deviceId: 'd1', token: 'tok' })
+    } finally {
+      rec.close()
+      await backend.close()
+    }
+  })
+
+  it('settles a dirty cancel_requested_at run during recovery by closing its waits and operations before cancelling', async () => {
+    const dbPath = tempDbPath()
+    const seed = openRuntimeStore(dbPath)
+    try {
+      await seedRun(seed, 'run_dirty_cancel', 'conv_dirty_cancel', 'running')
+      seed.createOperation(ACTOR, {
+        id: 'op_dirty_wait',
+        runId: 'run_dirty_cancel',
+        toolName: 'device.add',
+        toolKind: 'device.command',
+        riskLevel: 'R2',
+        status: 'awaiting_approval',
+        argsRaw: { deviceId: 'd1' },
+        argsSummary: { deviceId: 'd1' },
+        createdAt: T0,
+      })
+      seed.openWait(ACTOR, {
+        id: 'wait_dirty',
+        runId: 'run_dirty_cancel',
+        operationId: 'op_dirty_wait',
+        kind: 'approval',
+        createdAt: T0,
+        expiresAt: '2026-12-18T06:00:00.000Z',
+        summary: '确认执行工具 新增设备',
+        argsRedacted: { deviceId: 'd1' },
+      })
+      seed.createOperation(ACTOR, {
+        id: 'op_dirty_ready',
+        runId: 'run_dirty_cancel',
+        toolName: 'alarm.query',
+        toolKind: 'business.query',
+        riskLevel: 'R0',
+        status: 'ready',
+        argsRaw: { q: 'dirty' },
+        argsSummary: { q: 'dirty' },
+        createdAt: T0,
+      })
+    } finally {
+      seed.close()
+    }
+    const raw = new DatabaseSync(dbPath)
+    try {
+      raw.prepare('UPDATE runtime_runs SET cancel_requested_at = ? WHERE id = ?').run(T0, 'run_dirty_cancel')
+    } finally {
+      raw.close()
+    }
+    const rec = recoveryCoordinator(dbPath, 'http://127.0.0.1:1', [{ text: 'must not run' }])
+    try {
+      await rec.coordinator.recover()
+      const final = await rec.store.getRun(ACTOR, 'run_dirty_cancel')
+      expect(final.status).toBe('cancelled')
+      expect(final.cancelRequestedAt).toBe(T0)
+      expect(rec.store.listWaits(ACTOR, 'run_dirty_cancel')).toMatchObject([{ id: 'wait_dirty', status: 'cancelled' }])
+      const ops = rec.store.listOperations(ACTOR, 'run_dirty_cancel')
+      expect(ops).toHaveLength(2)
+      for (const op of ops) expect(op).toMatchObject({ status: 'cancelled', outcome: { kind: 'cancelled', outbound: false } })
+      const events = rec.store.readRunEvents(ACTOR, 'run_dirty_cancel', { afterSeq: 0, limit: 1000 }).events
+      expect(events.some((event) => event.type === 'wait.closed')).toBe(true)
+      const cancelledUpdates = events.filter(
+        (event) => event.type === 'operation.updated' && (event.payload as { operation?: { status?: string } }).operation?.status === 'cancelled'
+      )
+      expect(cancelledUpdates).toHaveLength(2)
+      expect(events.at(-1)).toMatchObject({ type: 'run.finished', payload: { status: 'cancelled', cancelRequestedAt: T0 } })
+      expect(events.map((event) => event.seq)).toEqual(events.map((_, index) => index + 1))
+    } finally {
+      rec.close()
+    }
+  })
+
+  it('fails a dispatching operation with a durable cancellation request as unknown when no evidence exists', async () => {
+    const dbPath = tempDbPath()
+    seedDispatching(dbPath, 'run_cancel_disp', 'conv_cancel_disp', [])
+    const raw = new DatabaseSync(dbPath)
+    try {
+      raw.prepare('UPDATE runtime_runs SET cancel_requested_at = ? WHERE id = ?').run(T0, 'run_cancel_disp')
+    } finally {
+      raw.close()
+    }
+    const rec = recoveryCoordinator(dbPath, 'http://127.0.0.1:9', [{ text: 'must not run' }])
+    try {
+      await rec.coordinator.recover()
+      const final = rec.store.getRun(ACTOR, 'run_cancel_disp')
+      expect(final.status).toBe('failed')
+      expect(final.failure).toMatchObject({ code: 'OPERATION_OUTCOME_UNKNOWN', retryable: false })
+      const [op] = rec.store.listOperations(ACTOR, 'run_cancel_disp')
+      expect(op).toMatchObject({ status: 'unknown', outcome: { kind: 'unknown', outbound: true, reason: 'recovery_unconfirmed' } })
+    } finally {
+      rec.close()
+    }
+  })
+
+  it('persists a second keyed submission in the same conversation as a queued run and recovers both in order after reopen', async () => {
+    const dbPath = tempDbPath()
+    let releaseRequested: (() => void) | undefined
+    const firstRequested = new Promise<void>((resolve) => {
+      releaseRequested = resolve
+    })
+    let gatedCalls = 0
+    const gatedStream: StreamFn = (model) => {
+      gatedCalls += 1
+      if (gatedCalls === 1) {
+        releaseRequested?.()
+        // 第一次模型请求永不返回，模拟进程在首个 run 中断时的持久状态。
+        return createAssistantMessageEventStream()
+      }
+      const stream = createAssistantMessageEventStream()
+      const message = assistantMessage(model, [{ type: 'text', text: 'unexpected' }], 'stop')
+      stream.push({ type: 'start', partial: message })
+      stream.push({ type: 'done', reason: 'stop', message })
+      return stream
+    }
+    const first = recoveryCoordinator(dbPath, 'http://127.0.0.1:1', [], registry(), gatedStream)
+    let runId1: string
+    let runId2: string
+    try {
+      const one = first.waits.submitRun(IDENTITY, { input: 'first queued input', conversationId: 'conv_durable_q' }, 'key_durable_q1')
+      expect(one.status).toBe(202)
+      runId1 = one.body.runId
+      await firstRequested
+      const two = first.waits.submitRun(IDENTITY, { input: 'second queued input', conversationId: 'conv_durable_q' }, 'key_durable_q2')
+      expect(two.status).toBe(202)
+      runId2 = two.body.runId
+      expect(runId2).not.toBe(runId1)
+      const secondView = first.store.getRun(ACTOR, runId2)
+      expect(secondView).toMatchObject({ status: 'queued', conversationId: 'conv_durable_q' })
+      expect(first.store.findRunSubmission(ACTOR, 'key_durable_q2')).toMatchObject({ runId: runId2, conversationId: 'conv_durable_q' })
+      // 同步返回 202 之前，run 行、user_input 与 submission 已经同事务落库。
+      expect(first.store.listActiveRuns().find((run) => run.id === runId2)?.conversationId).toBe('conv_durable_q')
+    } finally {
+      // 关闭首个 store 模拟硬崩溃后的重启；未决模型流不会再访问已关闭的 store。
+      first.close()
+    }
+    const raw = new DatabaseSync(dbPath)
+    try {
+      const row = raw.prepare('SELECT conversation_id, status FROM runtime_runs WHERE id = ?').get(runId2) as unknown as {
+        conversation_id: string | null
+        status: string
+      }
+      expect(row).toEqual({ conversation_id: null, status: 'queued' })
+      const entry = raw.prepare('SELECT COUNT(*) AS count FROM runtime_session_entries WHERE run_id = ?').get(runId2) as unknown as { count: number }
+      expect(Number(entry.count)).toBe(0)
+      const submission = raw
+        .prepare('SELECT run_id, conversation_id, input_text, entry_id FROM runtime_run_submissions WHERE actor_id = ? AND idempotency_key = ?')
+        .get(ACTOR, 'key_durable_q2') as unknown as { run_id: string; conversation_id: string; input_text: string; entry_id: string }
+      expect(submission).toMatchObject({ run_id: runId2, conversation_id: 'conv_durable_q', input_text: 'second queued input' })
+      expect(typeof submission.entry_id === 'string' && submission.entry_id.length > 0).toBe(true)
+    } finally {
+      raw.close()
+    }
+
+    const rec = recoveryCoordinator(dbPath, 'http://127.0.0.1:1', [{ text: 'First recovered.' }, { text: 'Second recovered.' }])
+    try {
+      await rec.coordinator.recover()
+      const finalOne = await waitForRun(rec.coordinator, runId1)
+      const finalTwo = await waitForRun(rec.coordinator, runId2)
+      expect(finalOne.status).toBe('completed')
+      expect(finalOne.answer).toBe('First recovered.')
+      expect(finalTwo.status).toBe('completed')
+      expect(finalTwo.answer).toBe('Second recovered.')
+      expect(finalTwo.conversationId).toBe('conv_durable_q')
+      expect(finalTwo.startedAt !== undefined && finalOne.endedAt !== undefined && finalTwo.startedAt >= finalOne.endedAt).toBe(true)
+      const binds = new DatabaseSync(dbPath)
+      try {
+        const row = binds.prepare('SELECT conversation_id, status FROM runtime_runs WHERE id = ?').get(runId2) as unknown as {
+          conversation_id: string
+          status: string
+        }
+        expect(row).toEqual({ conversation_id: 'conv_durable_q', status: 'completed' })
+      } finally {
+        binds.close()
+      }
+      const entries = rec.store.listConversationEntriesForActor(ACTOR, 'conv_durable_q', 0, 100).entries
+      expect(entries.map((entry) => entry.kind)).toEqual(['user_input', 'assistant_message', 'user_input', 'assistant_message'])
+      const replay = rec.waits.submitRun(IDENTITY, { input: 'second queued input', conversationId: 'conv_durable_q' }, 'key_durable_q2')
+      expect(replay).toEqual({ status: 202, body: { runId: runId2, conversationId: 'conv_durable_q', replayed: true } })
+      expect(() => rec.waits.submitRun(IDENTITY, { input: 'different', conversationId: 'conv_durable_q' }, 'key_durable_q2')).toThrowError(
+        expect.objectContaining({ code: 'idempotency_key_conflict', status: 409 })
+      )
+    } finally {
+      rec.close()
+    }
+  })
+
+  it('retries unavailable structured model errors even when their text mentions an api key and classifies structured auth without retry', async () => {
+    const runWith = async (
+      modelError: AgentSliceModelError,
+      retries: number
+    ): Promise<{ status: string; failureCode?: string; calls: number; trace?: unknown }> => {
+      const store = openRuntimeStore(tempDbPath())
+      let calls = 0
+      const driver: AgentSliceDriver = {
+        async run(command) {
+          calls += 1
+          if (calls === 1) {
+            await command.coordinator.reportFact({
+              type: 'model_stopped',
+              stopReason: 'error',
+              errorMessage: modelError.message,
+              modelError,
+            })
+            return {
+              status: 'model_error',
+              requests: [],
+              discardedPlaceholderToolResults: 0,
+              agentEnded: true,
+              errorMessage: modelError.message,
+              modelError,
+            }
+          }
+          return {
+            status: 'turn',
+            assistant: { text: 'Recovered after structured 503.', toolCalls: [], stopReason: 'stop' },
+            requests: [],
+            discardedPlaceholderToolResults: 0,
+            agentEnded: true,
+          }
+        },
+      }
+      const coordinator = createRunCoordinator({
+        store,
+        registry: registry(),
+        createTransport: () => createFetchTransport({ baseUrl: 'http://127.0.0.1:1' }),
+        model: MODEL,
+        streamFn: scriptedStream([{ text: 'unused' }]),
+        systemPrompt: SYSTEM_PROMPT,
+        maxContextBytes: 128_000,
+        budgets: { maxModelStepRetries: retries },
+        driver,
+        now: () => new Date().toISOString(),
+      })
+      try {
+        const submitted = coordinator.submit({ identity: IDENTITY, text: 'structured model error', conversationId: `conv_struct_${modelError.kind}` })
+        submitted.created.catch(() => undefined)
+        submitted.completed.catch(() => undefined)
+        const final = await waitForRun(coordinator, submitted.runId)
+        return {
+          status: final.status,
+          ...(final.failure === undefined ? {} : { failureCode: final.failure.code }),
+          calls,
+          trace: coordinator.getTrace(submitted.runId)?.lastModelStop,
+        }
+      } finally {
+        store.close()
+      }
+    }
+
+    const unavailable = await runWith(
+      {
+        status: 503,
+        code: 'server_error',
+        errorType: 'upstream_error',
+        retryable: true,
+        kind: 'unavailable',
+        message: '503 Service Unavailable: invalid api key pool',
+      },
+      1
+    )
+    expect(unavailable).toMatchObject({
+      status: 'completed',
+      calls: 2,
+      trace: { stopReason: 'error', modelError: { kind: 'unavailable', status: 503 } },
+    })
+
+    const auth = await runWith(
+      { status: 503, code: 'invalid_api_key', errorType: 'authentication_error', retryable: false, kind: 'auth', message: '503 upstream: invalid api key' },
+      1
+    )
+    expect(auth).toMatchObject({ status: 'failed', failureCode: 'UPSTREAM_UNAUTHORIZED', calls: 1 })
+
+    const rateLimited = await runWith(
+      { status: 429, code: 'rate_limit_exceeded', errorType: 'rate_limit_error', retryable: true, kind: 'rate_limit', message: 'slow down' },
+      1
+    )
+    expect(rateLimited).toMatchObject({ status: 'completed', calls: 2 })
+  })
+
+  it('bounds retained traces and terminals for finalized runs', async () => {
+    const store = openRuntimeStore(tempDbPath())
+    const driver: AgentSliceDriver = {
+      async run() {
+        return {
+          status: 'turn',
+          assistant: { text: 'ok', toolCalls: [], stopReason: 'stop' },
+          requests: [],
+          discardedPlaceholderToolResults: 0,
+          agentEnded: true,
+        }
+      },
+    }
+    const coordinator = createRunCoordinator({
+      store,
+      registry: registry(),
+      createTransport: () => createFetchTransport({ baseUrl: 'http://127.0.0.1:1' }),
+      model: MODEL,
+      streamFn: scriptedStream([]),
+      systemPrompt: SYSTEM_PROMPT,
+      maxContextBytes: 128_000,
+      driver,
+      now: () => new Date().toISOString(),
+    })
+    try {
+      const runIds: string[] = []
+      for (let index = 0; index < 258; index += 1) {
+        const submitted = coordinator.submit({ identity: IDENTITY, text: `bounded ${index}` })
+        submitted.created.catch(() => undefined)
+        submitted.completed.catch(() => undefined)
+        runIds.push(submitted.runId)
+        await submitted.completed
+      }
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      expect(coordinator.getTrace(runIds[0] as string)).toBeUndefined()
+      expect(coordinator.getTrace(runIds[1] as string)).toBeUndefined()
+      expect(coordinator.getTrace(runIds[257] as string)).toBeDefined()
+      await expect(coordinator.waitForRun(runIds[0] as string)).rejects.toThrow(/unknown run/)
+    } finally {
+      store.close()
+    }
+  })
+
+  it('lets exactly one of a truly concurrent approval and expiry attempt succeed using Promise.allSettled', async () => {
+    const dbPath = tempDbPath()
+    const backend = await startBackend()
+    const rec = recoveryCoordinator(dbPath, backend.baseUrl, [
+      { toolCall: { id: 'call_1', name: 'device.add', arguments: { deviceId: 'd1' } } },
+      { text: 'Concurrent winner.' },
+    ])
+    try {
+      const submitted = rec.coordinator.submit({ identity: IDENTITY, text: 'concurrent race', conversationId: 'conv_race_concurrent' })
+      submitted.created.catch(() => undefined)
+      submitted.completed.catch(() => undefined)
+      const wait = await until(() => rec.store.listWaits(ACTOR, submitted.runId).find((item) => item.status === 'open'))
+      const afterExpiry = new Date(Date.parse(wait.expiresAt) + 1000).toISOString()
+      const outcomes = await Promise.allSettled([
+        rec.waits.decide(IDENTITY, submitted.runId, wait.id, { decision: 'approve' }),
+        rec.waits.sweepExpired(afterExpiry),
+      ])
+      const [decidedOutcome, expiredOutcome] = outcomes
+      const approvedWon = decidedOutcome?.status === 'fulfilled' && expiredOutcome?.status === 'fulfilled' && expiredOutcome.value === 0
+      const expiredWon = decidedOutcome?.status === 'rejected' && expiredOutcome?.status === 'fulfilled' && expiredOutcome.value === 1
+      expect(approvedWon || expiredWon).toBe(true)
+      const final = await waitForRun(rec.coordinator, submitted.runId)
+      expect(final.status).toBe('completed')
+      const [op] = rec.store.listOperations(ACTOR, submitted.runId)
+      expect(op?.status).toBe(approvedWon ? 'succeeded' : 'expired')
+      expect(backend.count()).toBeLessThanOrEqual(1)
+    } finally {
+      rec.close()
+      await backend.close()
     }
   })
 })

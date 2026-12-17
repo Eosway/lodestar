@@ -116,6 +116,8 @@ import type {
   RuntimeStore,
   RuntimeStoreLogger,
   RuntimeToolEvidenceView,
+  AcceptRunSubmissionInput,
+  AcceptRunSubmissionResult,
   SessionEntryDraft,
   SettleOperationInput,
   SubmitWaitInputInput,
@@ -278,6 +280,17 @@ interface SubmissionRow {
   validation_errors_json: string | null
   submitted_at: string
   submitted_by: string
+}
+
+interface RunSubmissionRow {
+  actor_id: string
+  idempotency_key: string
+  body_digest: string
+  run_id: string
+  conversation_id: string | null
+  input_text: string | null
+  entry_id: string | null
+  created_at: string
 }
 
 interface EventRow {
@@ -789,6 +802,8 @@ class InternalStore implements RuntimeStore {
   readonly #db: DatabaseSync
   readonly #logger: RuntimeStoreLogger | undefined
   readonly #close: () => void
+  /** 嵌套事务深度：最外层持 BEGIN/COMMIT，内部公共方法直接复用同一事务。 */
+  #writeDepth = 0
   #closed = false
 
   constructor(db: DatabaseSync, logger: RuntimeStoreLogger | undefined, close: () => void) {
@@ -837,12 +852,21 @@ class InternalStore implements RuntimeStore {
 
   #write<T>(op: string, ids: { runId?: string; operationId?: string; waitId?: string; decisionId?: string; seq?: number }, fn: () => T): T {
     const db = this.#db
+    if (this.#writeDepth > 0) {
+      this.#writeDepth += 1
+      try {
+        return fn()
+      } finally {
+        this.#writeDepth -= 1
+      }
+    }
     try {
       db.exec('BEGIN IMMEDIATE')
     } catch (error) {
       if (isSqliteBusy(error)) throw new StoreBusyError(op, error)
       throw error
     }
+    this.#writeDepth = 1
     try {
       const result = fn()
       db.exec('COMMIT')
@@ -857,10 +881,13 @@ class InternalStore implements RuntimeStore {
       this.#log(op, ids, code)
       if (isSqliteBusy(error)) throw new StoreBusyError(op, error)
       throw error
+    } finally {
+      this.#writeDepth = 0
     }
   }
 
   #read<T>(fn: () => T): T {
+    if (this.#writeDepth > 0) return fn()
     const db = this.#db
     db.exec('BEGIN')
     try {
@@ -908,7 +935,19 @@ class InternalStore implements RuntimeStore {
   #runViewById(runId: string): RunView {
     const row = this.#db.prepare(`SELECT ${RUN_COLS} FROM runtime_runs WHERE id = ?`).get(runId) as unknown as RunRow | undefined
     if (row === undefined) throw new RuntimeStoreError('not_found', 'run not found', { runId })
-    return runView(row, this.#waitingCount(runId))
+    return this.#runViewFromRow(row)
+  }
+
+  /** keyed 排队 run 的 conversation_id 暂存为 NULL（避免同会话活动唯一索引），公开视图从 submission 记录回填。 */
+  #runViewFromRow(row: RunRow): RunView {
+    let effective = row
+    if (row.conversation_id === null) {
+      const derived = this.#db
+        .prepare('SELECT conversation_id FROM runtime_run_submissions WHERE run_id = ? AND conversation_id IS NOT NULL ORDER BY created_at ASC LIMIT 1')
+        .get(row.id) as unknown as { conversation_id: string } | undefined
+      if (derived !== undefined) effective = { ...row, conversation_id: derived.conversation_id }
+    }
+    return runView(effective, this.#waitingCount(row.id))
   }
 
   #operationViewById(operationId: string): OperationView {
@@ -1002,6 +1041,111 @@ class InternalStore implements RuntimeStore {
       }
       const event = this.#emitEvent(id, 'run.status', createdAt, { status: 'queued', waitingCount: 0 })
       return { run: this.#runViewById(id), event }
+    })
+  }
+
+  bindRunConversation(actorId: string, runId: string, conversationId: string, at: string): RunView {
+    requireNonEmptyString(actorId, 'actorId')
+    const id = requireId(runId, 'runId')
+    const conversation = requireId(conversationId, 'conversationId')
+    const updatedAt = requireTimestamp(at, 'at')
+    return this.#write('bindRunConversation', { runId: id }, () => {
+      const row = this.#ownedRun(actorId, id)
+      if (isRunTerminal(row.status as RunStatus)) throw new RuntimeStoreError('run_terminal', 'run is already terminal', { runId: id })
+      if (row.conversation_id === conversation) return this.#runViewFromRow(row)
+      if (row.conversation_id !== null && row.conversation_id !== conversation) {
+        throw new RuntimeStoreError('invalid_input', 'run already belongs to a different conversation', { runId: id })
+      }
+      const other = this.#db
+        .prepare(
+          `SELECT id FROM runtime_runs WHERE conversation_id = ? AND id <> ? AND status NOT IN (${RUN_TERMINAL_STATUSES.map((value) => `'${value}'`).join(', ')}) LIMIT 1`
+        )
+        .get(conversation, id) as unknown as { id: string } | undefined
+      if (other !== undefined) throw new RuntimeStoreError('active_run_exists', 'conversation already has an active run', { conversationId: conversation })
+      this.#ensureConversationOwned(actorId, conversation, updatedAt)
+      const changed = this.#db
+        .prepare('UPDATE runtime_runs SET conversation_id = ?, updated_at = ? WHERE id = ? AND actor_id = ? AND conversation_id IS NULL')
+        .run(conversation, updatedAt, id, actorId)
+      if (changesOf(changed) !== 1) throw new RuntimeStoreError('conflict', 'run changed before conversation binding', { runId: id })
+      return this.#runViewById(id)
+    })
+  }
+
+  /**
+   * M-01：带幂等键的提交受理。同事务完成 queued run 落库、用户输入条目与 submission 幂等记录；
+   * 同会话已有活动 run 时 run 行的 conversation_id 暂存 NULL（绕过活动唯一索引），激活时再绑定。
+   */
+  acceptRunSubmission(input: AcceptRunSubmissionInput): AcceptRunSubmissionResult {
+    const rawInput: unknown = input
+    if (!isPlainObject(rawInput)) throw new RuntimeStoreError('invalid_input', 'run submission must be an object')
+    const actorId = requireNonEmptyString(input.actorId, 'runSubmission.actorId')
+    const idempotencyKey = requireNonEmptyString(input.idempotencyKey, 'runSubmission.idempotencyKey')
+    const bodyDigest = requireNonEmptyString(input.bodyDigest, 'runSubmission.bodyDigest')
+    const createdAt = requireTimestamp(input.createdAt, 'runSubmission.createdAt')
+    return this.#write('acceptRunSubmission', {}, () => {
+      const existing = this.findRunSubmission(actorId, idempotencyKey)
+      if (existing !== undefined) {
+        if (existing.bodyDigest !== bodyDigest) {
+          throw new RuntimeStoreError('idempotency_key_conflict', 'idempotency key already used with a different body', { idempotencyKey })
+        }
+        return { replayed: true, submission: existing, run: this.getRun(actorId, existing.runId) }
+      }
+      const runId = requireId(input.runId, 'runId')
+      const entryId = requireId(input.entryId, 'entry.id')
+      if (typeof input.text !== 'string' || input.text.trim().length === 0) {
+        throw new RuntimeStoreError('invalid_input', 'run submission text must be a non-empty string')
+      }
+      if (input.conversationId !== undefined) requireId(input.conversationId, 'conversationId')
+      const sameId = this.#db.prepare('SELECT id FROM runtime_runs WHERE id = ?').get(runId) as unknown as { id: string } | undefined
+      if (sameId !== undefined) throw new RuntimeStoreError('conflict', 'run id already exists', { runId })
+      const conversationId = input.conversationId
+      let storedConversationId: string | null = null
+      let queuedBehindActive = false
+      if (conversationId !== undefined) {
+        this.#ensureConversationOwned(actorId, conversationId, createdAt)
+        const active = this.#db
+          .prepare(
+            `SELECT r.id FROM runtime_runs r LEFT JOIN runtime_run_submissions s ON s.run_id = r.id
+             WHERE r.status NOT IN (${RUN_TERMINAL_STATUSES.map((value) => `'${value}'`).join(', ')})
+               AND (r.conversation_id = ? OR s.conversation_id = ?) LIMIT 1`
+          )
+          .get(conversationId, conversationId) as unknown as { id: string } | undefined
+        queuedBehindActive = active !== undefined
+        storedConversationId = queuedBehindActive ? null : conversationId
+      }
+      try {
+        this.#db
+          .prepare(
+            `INSERT INTO runtime_runs (id, conversation_id, actor_id, status, last_event_seq, created_at, updated_at) VALUES (?, ?, ?, 'queued', 0, ?, ?)`
+          )
+          .run(runId, storedConversationId, actorId, createdAt, createdAt)
+      } catch (error) {
+        if (isUniqueViolation(error))
+          throw new RuntimeStoreError('active_run_exists', 'conversation already has an active run', { conversationId: conversationId ?? '' })
+        throw error
+      }
+      this.#emitEvent(runId, 'run.status', createdAt, { status: 'queued', waitingCount: 0 })
+      if (!queuedBehindActive) {
+        const projectionConversationId = conversationId ?? `conv_local_${runId}`
+        this.appendSessionEntry(actorId, {
+          id: entryId,
+          conversationId: projectionConversationId,
+          createdAt,
+          runId,
+          kind: 'user_input',
+          text: input.text,
+        })
+      }
+      const submission = this.recordRunSubmission({
+        actorId,
+        idempotencyKey,
+        bodyDigest,
+        runId,
+        ...(conversationId === undefined ? {} : { conversationId }),
+        ...(queuedBehindActive ? { inputText: input.text, entryId } : {}),
+        createdAt,
+      })
+      return { replayed: false, submission, run: this.getRun(actorId, runId) }
     })
   }
 
@@ -1127,7 +1271,7 @@ class InternalStore implements RuntimeStore {
   getRun(actorId: string, runId: string): RunView {
     return this.#read(() => {
       const row = this.#ownedRun(actorId, runId)
-      return runView(row, this.#waitingCount(runId))
+      return this.#runViewFromRow(row)
     })
   }
 
@@ -1136,9 +1280,8 @@ class InternalStore implements RuntimeStore {
     return this.#write('requestCancel', { runId }, () => {
       const run = this.#ownedRun(actorId, runId)
       if (isRunTerminal(run.status as RunStatus)) throw new RuntimeStoreError('run_finished', 'run is already finished', { runId })
-      if (run.cancel_requested_at !== null) {
-        return { run: this.#runViewById(runId), accepted: true as const, cancelRequestedAt: run.cancel_requested_at, events: [] }
-      }
+      const alreadyRequested = run.cancel_requested_at !== null
+      const effectiveAt = alreadyRequested ? (run.cancel_requested_at as string) : atText
       const events: RunEvent[] = []
       const openWaits = this.#db
         .prepare(`SELECT ${WAIT_COLS} FROM runtime_waits WHERE run_id = ? AND status = 'open' ORDER BY created_at ASC, id ASC`)
@@ -1146,9 +1289,9 @@ class InternalStore implements RuntimeStore {
       for (const wait of openWaits) {
         const closed = this.#db
           .prepare(`UPDATE runtime_waits SET status = 'cancelled', resolved_at = ? WHERE id = ? AND run_id = ? AND status = 'open'`)
-          .run(atText, wait.id, runId)
+          .run(effectiveAt, wait.id, runId)
         if (changesOf(closed) !== 1) throw new RuntimeStoreError('conflict', 'wait changed before cancellation', { runId, waitId: wait.id })
-        events.push(this.#emitEvent(runId, 'wait.closed', atText, { wait: this.#waitViewById(wait.id) }))
+        events.push(this.#emitEvent(runId, 'wait.closed', effectiveAt, { wait: this.#waitViewById(wait.id) }))
       }
       const cancelableOps = this.#db
         .prepare(
@@ -1163,18 +1306,21 @@ class InternalStore implements RuntimeStore {
                outcome_result_chart = NULL, outcome_elapsed_ms = NULL, outcome_wait_ms = NULL, current_wait_id = NULL, updated_at = ?
              WHERE id = ? AND run_id = ? AND actor_id = ? AND status = ?`
           )
-          .run(atText, op.id, runId, actorId, op.status)
+          .run(effectiveAt, op.id, runId, actorId, op.status)
         if (changesOf(updated) !== 1) throw new RuntimeStoreError('conflict', 'operation changed before cancellation', { runId, operationId: op.id })
-        events.push(this.#emitEvent(runId, 'operation.updated', atText, { operation: this.#operationViewById(op.id) }))
+        events.push(this.#emitEvent(runId, 'operation.updated', effectiveAt, { operation: this.#operationViewById(op.id) }))
+      }
+      if (alreadyRequested) {
+        return { run: this.#runViewById(runId), accepted: true as const, cancelRequestedAt: effectiveAt, events }
       }
       const update = this.#db
         .prepare(`UPDATE runtime_runs SET cancel_requested_at = ?, updated_at = ? WHERE id = ? AND actor_id = ? AND cancel_requested_at IS NULL`)
-        .run(atText, atText, runId, actorId)
+        .run(effectiveAt, effectiveAt, runId, actorId)
       if (changesOf(update) !== 1) throw new RuntimeStoreError('conflict', 'run changed before cancellation', { runId })
       const waitingCount = this.#waitingCount(runId)
       const runAfter = this.#runViewById(runId)
-      events.push(this.#emitEvent(runId, 'run.status', atText, { status: runAfter.status, waitingCount, cancelRequestedAt: atText }))
-      return { run: runAfter, accepted: true as const, cancelRequestedAt: atText, events }
+      events.push(this.#emitEvent(runId, 'run.status', effectiveAt, { status: runAfter.status, waitingCount, cancelRequestedAt: effectiveAt }))
+      return { run: runAfter, accepted: true as const, cancelRequestedAt: effectiveAt, events }
     })
   }
 
@@ -1182,17 +1328,17 @@ class InternalStore implements RuntimeStore {
     return this.#read(() => {
       const rows = this.#db
         .prepare(
-          `SELECT ${RUN_COLS} FROM runtime_runs WHERE status NOT IN (${RUN_TERMINAL_STATUSES.map((value) => `'${value}'`).join(', ')}) ORDER BY created_at ASC, id ASC`
+          `SELECT ${RUN_COLS} FROM runtime_runs WHERE status NOT IN (${RUN_TERMINAL_STATUSES.map((value) => `'${value}'`).join(', ')}) ORDER BY created_at ASC, rowid ASC`
         )
         .all() as unknown as RunRow[]
-      return rows.map((row) => runView(row, this.#waitingCount(row.id)))
+      return rows.map((row) => this.#runViewFromRow(row))
     })
   }
 
   getRunSnapshot(actorId: string, runId: string): RunSnapshot {
     return this.#read(() => {
       const row = this.#ownedRun(actorId, runId)
-      const run = runView(row, this.#waitingCount(runId))
+      const run = this.#runViewFromRow(row)
       const waitRows = this.#db
         .prepare(`SELECT ${WAIT_COLS} FROM runtime_waits WHERE run_id = ? AND actor_id = ? ORDER BY created_at ASC, id ASC`)
         .all(runId, actorId) as unknown as WaitRow[]
@@ -1627,6 +1773,11 @@ class InternalStore implements RuntimeStore {
   // ------------------------------------------------------------------ waits
 
   openWait(actorId: string, input: OpenWaitInput): WaitMutationResult {
+    return this.#write('openWait', { runId: input.runId, operationId: input.operationId, waitId: input.id }, () => this.#openWaitInWrite(actorId, input))
+  }
+
+  /** 等待创建事务内核：openWait / applyToolBatch / submitWaitInput 复用，调用方负责事务边界。 */
+  #openWaitInWrite(actorId: string, input: OpenWaitInput): WaitMutationResult {
     requireNonEmptyString(actorId, 'actorId')
     const id = requireId(input.id, 'wait.id')
     const runId = requireId(input.runId, 'runId')
@@ -1635,81 +1786,79 @@ class InternalStore implements RuntimeStore {
     const createdAt = requireTimestamp(input.createdAt, 'createdAt')
     const expiresAt = requireTimestamp(input.expiresAt, 'expiresAt')
     if (Date.parse(expiresAt) <= Date.parse(createdAt)) throw new RuntimeStoreError('invalid_input', 'expiresAt must be after createdAt')
-    return this.#write('openWait', { runId, operationId, waitId: id }, () => {
-      const run = this.#ownedRun(actorId, runId)
-      if (isRunTerminal(run.status as RunStatus)) throw new RuntimeStoreError('run_terminal', 'cannot open wait on a terminal run', { runId })
-      const op = this.#ownedOperation(actorId, runId, operationId)
-      const expectedOpStatus = kind === 'input' ? 'awaiting_input' : 'awaiting_approval'
-      if (op.status !== expectedOpStatus) {
-        throw new RuntimeStoreError('wait_kind_mismatch', 'operation status does not accept this wait kind', { runId, operationId })
-      }
-      const existingOpen = this.#db.prepare(`SELECT id FROM runtime_waits WHERE operation_id = ? AND status = 'open'`).get(operationId) as unknown as
-        { id: string } | undefined
-      if (existingOpen !== undefined)
-        throw new RuntimeStoreError('conflict', 'operation already has an open wait', { runId, operationId, waitId: existingOpen.id })
+    const run = this.#ownedRun(actorId, runId)
+    if (isRunTerminal(run.status as RunStatus)) throw new RuntimeStoreError('run_terminal', 'cannot open wait on a terminal run', { runId })
+    const op = this.#ownedOperation(actorId, runId, operationId)
+    const expectedOpStatus = kind === 'input' ? 'awaiting_input' : 'awaiting_approval'
+    if (op.status !== expectedOpStatus) {
+      throw new RuntimeStoreError('wait_kind_mismatch', 'operation status does not accept this wait kind', { runId, operationId })
+    }
+    const existingOpen = this.#db.prepare(`SELECT id FROM runtime_waits WHERE operation_id = ? AND status = 'open'`).get(operationId) as unknown as
+      { id: string } | undefined
+    if (existingOpen !== undefined)
+      throw new RuntimeStoreError('conflict', 'operation already has an open wait', { runId, operationId, waitId: existingOpen.id })
 
-      const redaction = this.#operationRedaction(op.id, input.redaction)
-      let formJson: string | null = null
-      let summary: string | null = null
-      let argsRedactedJson: string | null = null
-      let cardJson: string | null = null
-      if (kind === 'input') {
-        if (input.form === undefined) throw new RuntimeStoreError('invalid_input', 'input wait requires a form')
-        if (input.summary !== undefined || input.argsRedacted !== undefined || input.card !== undefined) {
-          throw new RuntimeStoreError('invalid_input', 'input wait does not accept approval metadata')
-        }
-        formJson = JSON.stringify(sanitizeWaitForm(input.form, redaction))
-      } else {
-        if (input.form !== undefined) throw new RuntimeStoreError('invalid_input', 'approval wait does not accept a form')
-        if (typeof input.summary !== 'string' || input.summary.trim().length === 0) {
-          throw new RuntimeStoreError('invalid_input', 'approval wait requires a non-empty summary')
-        }
-        if (!isPlainObject(input.argsRedacted)) throw new RuntimeStoreError('invalid_input', 'approval wait requires argsRedacted')
-        if (op.risk_level === null) throw new RuntimeStoreError('invalid_input', 'approval wait requires the operation riskLevel')
-        assertNoForbiddenKeys(input.argsRedacted, 'argsRedacted')
-        summary = redactText(input.summary, redaction)
-        argsRedactedJson = JSON.stringify(redactArgumentsSafe(input.argsRedacted, redaction))
-        if (input.card !== undefined) cardJson = JSON.stringify(assertEnum(input.card, CONFIRMATION_CARDS, 'card'))
+    const redaction = this.#operationRedaction(op.id, input.redaction)
+    let formJson: string | null = null
+    let summary: string | null = null
+    let argsRedactedJson: string | null = null
+    let cardJson: string | null = null
+    if (kind === 'input') {
+      if (input.form === undefined) throw new RuntimeStoreError('invalid_input', 'input wait requires a form')
+      if (input.summary !== undefined || input.argsRedacted !== undefined || input.card !== undefined) {
+        throw new RuntimeStoreError('invalid_input', 'input wait does not accept approval metadata')
       }
+      formJson = JSON.stringify(sanitizeWaitForm(input.form, redaction))
+    } else {
+      if (input.form !== undefined) throw new RuntimeStoreError('invalid_input', 'approval wait does not accept a form')
+      if (typeof input.summary !== 'string' || input.summary.trim().length === 0) {
+        throw new RuntimeStoreError('invalid_input', 'approval wait requires a non-empty summary')
+      }
+      if (!isPlainObject(input.argsRedacted)) throw new RuntimeStoreError('invalid_input', 'approval wait requires argsRedacted')
+      if (op.risk_level === null) throw new RuntimeStoreError('invalid_input', 'approval wait requires the operation riskLevel')
+      assertNoForbiddenKeys(input.argsRedacted, 'argsRedacted')
+      summary = redactText(input.summary, redaction)
+      argsRedactedJson = JSON.stringify(redactArgumentsSafe(input.argsRedacted, redaction))
+      if (input.card !== undefined) cardJson = JSON.stringify(assertEnum(input.card, CONFIRMATION_CARDS, 'card'))
+    }
 
-      try {
-        this.#db
-          .prepare(
-            `INSERT INTO runtime_waits (id, run_id, operation_id, actor_id, kind, status, input_version, tool_name, tool_kind, risk_level, created_at, expires_at, resolved_at, form_json, summary, args_redacted, card_json, decision_id)
+    try {
+      this.#db
+        .prepare(
+          `INSERT INTO runtime_waits (id, run_id, operation_id, actor_id, kind, status, input_version, tool_name, tool_kind, risk_level, created_at, expires_at, resolved_at, form_json, summary, args_redacted, card_json, decision_id)
              VALUES (?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, NULL)`
-          )
-          .run(
-            id,
-            runId,
-            operationId,
-            actorId,
-            kind,
-            op.input_version,
-            op.tool_name,
-            op.tool_kind,
-            op.risk_level,
-            createdAt,
-            expiresAt,
-            formJson,
-            summary,
-            argsRedactedJson,
-            cardJson
-          )
-      } catch (error) {
-        if (isUniqueViolation(error)) throw new RuntimeStoreError('conflict', 'wait id or open-wait constraint conflicted', { runId, operationId, waitId: id })
-        throw error
-      }
-      const bind = this.#db
-        .prepare('UPDATE runtime_operations SET current_wait_id = ?, updated_at = ? WHERE id = ? AND run_id = ? AND actor_id = ? AND status = ?')
-        .run(id, createdAt, operationId, runId, actorId, expectedOpStatus)
-      if (changesOf(bind) !== 1) throw new RuntimeStoreError('conflict', 'operation changed before wait binding', { runId, operationId })
-      const wait = this.#waitViewById(id)
-      const operation = this.#operationViewById(operationId)
-      const events: RunEvent[] = []
-      events.push(this.#emitEvent(runId, 'wait.opened', createdAt, { wait }))
-      events.push(this.#emitEvent(runId, 'operation.updated', createdAt, { operation }))
-      return { wait, operation, events }
-    })
+        )
+        .run(
+          id,
+          runId,
+          operationId,
+          actorId,
+          kind,
+          op.input_version,
+          op.tool_name,
+          op.tool_kind,
+          op.risk_level,
+          createdAt,
+          expiresAt,
+          formJson,
+          summary,
+          argsRedactedJson,
+          cardJson
+        )
+    } catch (error) {
+      if (isUniqueViolation(error)) throw new RuntimeStoreError('conflict', 'wait id or open-wait constraint conflicted', { runId, operationId, waitId: id })
+      throw error
+    }
+    const bind = this.#db
+      .prepare('UPDATE runtime_operations SET current_wait_id = ?, updated_at = ? WHERE id = ? AND run_id = ? AND actor_id = ? AND status = ?')
+      .run(id, createdAt, operationId, runId, actorId, expectedOpStatus)
+    if (changesOf(bind) !== 1) throw new RuntimeStoreError('conflict', 'operation changed before wait binding', { runId, operationId })
+    const wait = this.#waitViewById(id)
+    const operation = this.#operationViewById(operationId)
+    const events: RunEvent[] = []
+    events.push(this.#emitEvent(runId, 'wait.opened', createdAt, { wait }))
+    events.push(this.#emitEvent(runId, 'operation.updated', createdAt, { operation }))
+    return { wait, operation, events }
   }
 
   getWait(actorId: string, runId: string, waitId: string): WaitView {
@@ -1721,15 +1870,9 @@ class InternalStore implements RuntimeStore {
       // N2 优先级：身份 → run 归属 → wait 归属 → body 形态 → 不可变决定记录 → run 终态/wait 状态。
       const run = this.#ownedRun(actorId, runId)
       const wait = this.#ownedWait(actorId, runId, waitId)
-      const decisionId = requireId(input.decisionId, 'decision.id')
-      const decidedAt = requireTimestamp(input.decidedAt, 'decidedAt')
-      if (typeof input.action !== 'string') throw new RuntimeStoreError('invalid_decision', 'action must be approve|reject')
-      const action = assertEnum(input.action, DECISION_ACTIONS, 'action', 'invalid_decision')
-      if (input.actorName !== undefined && typeof input.actorName !== 'string') throw new RuntimeStoreError('invalid_input', 'actorName must be a string')
-      const redaction = this.#operationRedaction(wait.operation_id, input.redaction)
       const existing = this.#db.prepare(`SELECT ${DECISION_COLS} FROM runtime_decisions WHERE wait_id = ?`).get(waitId) as unknown as DecisionRow | undefined
       if (existing !== undefined) {
-        if (existing.action === action) {
+        if (typeof input.action === 'string' && existing.action === input.action) {
           return {
             decision: decisionView(existing),
             wait: this.#waitViewById(waitId),
@@ -1740,6 +1883,13 @@ class InternalStore implements RuntimeStore {
         }
         throw new RuntimeStoreError('wait_already_decided', 'wait already decided with a different action', { runId, waitId })
       }
+      // A-03：不可变决定重放先查记录；仅新建决定校验服务器生成字段。
+      const decisionId = requireId(input.decisionId, 'decision.id')
+      const decidedAt = requireTimestamp(input.decidedAt, 'decidedAt')
+      if (input.actorName !== undefined && typeof input.actorName !== 'string') throw new RuntimeStoreError('invalid_input', 'actorName must be a string')
+      if (typeof input.action !== 'string') throw new RuntimeStoreError('invalid_decision', 'action must be approve|reject')
+      const action = assertEnum(input.action, DECISION_ACTIONS, 'action', 'invalid_decision')
+      const redaction = this.#operationRedaction(wait.operation_id, input.redaction)
       if (isRunTerminal(run.status as RunStatus)) throw new RuntimeStoreError('run_finished', 'run is already finished', { runId, waitId })
       if (wait.kind !== 'approval') throw new RuntimeStoreError('wait_kind_mismatch', 'wait is not an approval wait', { runId, waitId })
       if (wait.status === 'expired') throw new RuntimeStoreError('wait_expired', 'wait has expired', { runId, waitId })
@@ -1852,8 +2002,6 @@ class InternalStore implements RuntimeStore {
       const run = this.#ownedRun(actorId, runId)
       const wait = this.#ownedWait(actorId, runId, waitId)
       const opForCheck = this.#ownedOperation(actorId, runId, wait.operation_id)
-      const submissionId = requireId(input.submissionId, 'submission.id')
-      const submittedAt = requireTimestamp(input.submittedAt, 'submittedAt')
       if (typeof input.inputVersion !== 'number' || !Number.isInteger(input.inputVersion) || input.inputVersion < 1) {
         throw new RuntimeStoreError('invalid_wait_input', 'inputVersion must be a positive integer')
       }
@@ -1902,29 +2050,6 @@ class InternalStore implements RuntimeStore {
           throw new RuntimeStoreError('invalid_idempotency_key', 'idempotency key must be a non-empty string of at most 128 characters')
         }
       }
-      if (
-        input.operationStatus !== undefined &&
-        input.operationStatus !== 'awaiting_input' &&
-        input.operationStatus !== 'awaiting_approval' &&
-        input.operationStatus !== 'ready'
-      ) {
-        throw new RuntimeStoreError('invalid_wait_input', 'operationStatus is invalid')
-      }
-      if (input.missing !== undefined && (!Array.isArray(input.missing) || !input.missing.every((item) => typeof item === 'string'))) {
-        throw new RuntimeStoreError('invalid_wait_input', 'missing must be a string array')
-      }
-      if (
-        input.validationErrors !== undefined &&
-        (!Array.isArray(input.validationErrors) || !input.validationErrors.every((item) => typeof item === 'string'))
-      ) {
-        throw new RuntimeStoreError('invalid_wait_input', 'validationErrors must be a string array')
-      }
-      if (input.needsApproval !== undefined && typeof input.needsApproval !== 'boolean') {
-        throw new RuntimeStoreError('invalid_wait_input', 'needsApproval must be a boolean')
-      }
-      if (input.secretFieldPaths !== undefined && !Array.isArray(input.secretFieldPaths)) {
-        throw new RuntimeStoreError('invalid_wait_input', 'secretFieldPaths must be a string array')
-      }
       const digest = requestBodyDigest(input.inputVersion, input.values)
       if (input.idempotencyKey !== undefined && input.idempotencyKey !== opForCheck.id) {
         throw new RuntimeStoreError('invalid_idempotency_key', 'idempotency key must equal the wait-bound operationId')
@@ -1954,6 +2079,9 @@ class InternalStore implements RuntimeStore {
           }
         }
       }
+      // A-03：以上幂等重放先于生成字段校验；首次提交才校验生成值与确定性校验结论。
+      const submissionId = requireId(input.submissionId, 'submission.id')
+      const submittedAt = requireTimestamp(input.submittedAt, 'submittedAt')
       if (isRunTerminal(run.status as RunStatus)) throw new RuntimeStoreError('run_finished', 'run is already finished', { runId, waitId })
       if (wait.kind !== 'input') throw new RuntimeStoreError('wait_kind_mismatch', 'wait is not an input wait', { runId, waitId })
       if (wait.status === 'expired') throw new RuntimeStoreError('wait_expired', 'wait has expired', { runId, waitId })
@@ -1973,6 +2101,31 @@ class InternalStore implements RuntimeStore {
       const op = opForCheck
       const opStatusNow = op.status
       if (opStatusNow !== 'awaiting_input') throw new RuntimeStoreError('wait_kind_mismatch', 'operation is not awaiting input', { runId, waitId })
+      // M-05：首次写入前必须看到服务端明确给出的确定性校验结论；无结论默认 ready 一律 fail-closed。
+      if (input.operationStatus === undefined) {
+        throw new RuntimeStoreError('invalid_wait_input', 'operationStatus is required from server-side validation')
+      }
+      if (input.operationStatus !== 'awaiting_input' && input.operationStatus !== 'awaiting_approval' && input.operationStatus !== 'ready') {
+        throw new RuntimeStoreError('invalid_wait_input', 'operationStatus is invalid')
+      }
+      if (input.missing !== undefined && (!Array.isArray(input.missing) || !input.missing.every((item) => typeof item === 'string'))) {
+        throw new RuntimeStoreError('invalid_wait_input', 'missing must be a string array')
+      }
+      if (
+        input.validationErrors !== undefined &&
+        (!Array.isArray(input.validationErrors) || !input.validationErrors.every((item) => typeof item === 'string'))
+      ) {
+        throw new RuntimeStoreError('invalid_wait_input', 'validationErrors must be a string array')
+      }
+      if (input.needsApproval !== undefined && typeof input.needsApproval !== 'boolean') {
+        throw new RuntimeStoreError('invalid_wait_input', 'needsApproval must be a boolean')
+      }
+      if (input.secretFieldPaths !== undefined && !Array.isArray(input.secretFieldPaths)) {
+        throw new RuntimeStoreError('invalid_wait_input', 'secretFieldPaths must be a string array')
+      }
+      if (input.nextWait !== undefined && !isPlainObject(input.nextWait)) {
+        throw new RuntimeStoreError('invalid_input', 'nextWait must be an object')
+      }
       const newVersion = Number(wait.input_version) + 1
       const stillInvalid = (input.missing?.length ?? 0) > 0 || (input.validationErrors?.length ?? 0) > 0
       const requestedStatus: 'awaiting_input' | 'awaiting_approval' | 'ready' = stillInvalid
@@ -1981,7 +2134,7 @@ class InternalStore implements RuntimeStore {
           ? 'awaiting_input'
           : input.needsApproval === true
             ? 'awaiting_approval'
-            : (input.operationStatus ?? 'ready')
+            : input.operationStatus
       const nextOperationStatus: 'awaiting_input' | 'awaiting_approval' | 'ready' =
         requestedStatus === 'ready' && input.needsApproval === true ? 'awaiting_approval' : requestedStatus
       const opRaw = this.#db.prepare('SELECT execution_args, secret_fields FROM runtime_operations WHERE id = ?').get(op.id) as unknown as
@@ -2055,12 +2208,24 @@ class InternalStore implements RuntimeStore {
         .get(submissionId) as unknown as SubmissionRow
       const submission = submissionView(submissionRow)
       const waitAfter = this.#waitViewById(waitId)
-      const operation = this.#operationViewById(op.id)
+      let operation = this.#operationViewById(op.id)
       const events: RunEvent[] = []
       events.push(this.#emitEvent(runId, 'input.submitted', submittedAt, { submission }))
       events.push(this.#emitEvent(runId, 'wait.closed', submittedAt, { wait: waitAfter }))
       events.push(this.#emitEvent(runId, 'operation.updated', submittedAt, { operation }))
-      return { submission, wait: waitAfter, operation, events, replayed: false }
+      let waitOpened: WaitView | undefined
+      if (input.nextWait !== undefined) {
+        const next = input.nextWait
+        if (next.runId !== runId || next.operationId !== op.id) {
+          throw new RuntimeStoreError('invalid_input', 'nextWait must belong to the submitted run operation', { runId, waitId: next.id })
+        }
+        const effective = next.kind === 'approval' && next.argsRedacted === undefined ? { ...next, argsRedacted: argsSummary } : next
+        const opened = this.#openWaitInWrite(actorId, effective)
+        waitOpened = opened.wait
+        operation = opened.operation
+        events.push(...opened.events)
+      }
+      return { submission, wait: waitAfter, operation, events, replayed: false, ...(waitOpened === undefined ? {} : { waitOpened }) }
     })
   }
 
@@ -2090,7 +2255,7 @@ class InternalStore implements RuntimeStore {
         operation: this.#operationViewById(operationId),
         decision: decisionView(decision),
         wait: waitView(wait),
-        run: runView(run, this.#waitingCount(runId)),
+        run: this.#runViewFromRow(run),
         argsDigest: digestRow.args_digest,
       }
     })
@@ -2111,10 +2276,14 @@ class InternalStore implements RuntimeStore {
     if (input.entries !== undefined && !Array.isArray(input.entries)) {
       throw new RuntimeStoreError('invalid_input', 'tool batch entries must be an array')
     }
+    if (input.waits !== undefined && !Array.isArray(input.waits)) {
+      throw new RuntimeStoreError('invalid_input', 'tool batch waits must be an array')
+    }
     return this.#write('applyToolBatch', { runId }, () => {
       this.#ownedRun(actorId, runId)
       const operations: OperationView[] = []
       const entries: SessionEntry[] = []
+      const waits: WaitView[] = []
       const events: RunEvent[] = []
       for (const operationInput of input.operations ?? []) {
         if (operationInput.runId !== runId) {
@@ -2129,7 +2298,22 @@ class InternalStore implements RuntimeStore {
         entries.push(appended.entry)
         events.push(...appended.events)
       }
-      return { operations, entries, events }
+      const byOperation = new Map(operations.map((operation) => [operation.id, operation]))
+      for (const waitInput of input.waits ?? []) {
+        if (waitInput.runId !== runId) {
+          throw new RuntimeStoreError('invalid_input', 'tool batch wait must belong to the batch run', { runId, waitId: waitInput.id })
+        }
+        const target = byOperation.get(waitInput.operationId)
+        const effective: OpenWaitInput =
+          waitInput.kind === 'approval' && waitInput.argsRedacted === undefined && target !== undefined
+            ? { ...waitInput, argsRedacted: target.argsSummary ?? {} }
+            : waitInput
+        const opened = this.#openWaitInWrite(actorId, effective)
+        waits.push(opened.wait)
+        events.push(...opened.events)
+      }
+      // 等待绑定后重新读取操作视图，保证返回值反映 current_wait_id，而不是建批时的旧快照。
+      return { operations: operations.map((operation) => this.#operationViewById(operation.id)), entries, waits, events }
     })
   }
 
@@ -2139,28 +2323,39 @@ class InternalStore implements RuntimeStore {
     return this.#read(() => {
       const row = this.#db
         .prepare(
-          'SELECT actor_id, idempotency_key, body_digest, run_id, conversation_id, created_at FROM runtime_run_submissions WHERE actor_id = ? AND idempotency_key = ?'
+          `SELECT actor_id, idempotency_key, body_digest, run_id, conversation_id, input_text, entry_id, created_at
+           FROM runtime_run_submissions WHERE actor_id = ? AND idempotency_key = ?`
         )
-        .get(actorId, idempotencyKey) as unknown as
-        | {
-            actor_id: string
-            idempotency_key: string
-            body_digest: string
-            run_id: string
-            conversation_id: string | null
-            created_at: string
-          }
-        | undefined
+        .get(actorId, idempotencyKey) as unknown as RunSubmissionRow | undefined
       if (row === undefined) return undefined
-      return {
-        actorId: row.actor_id,
-        idempotencyKey: row.idempotency_key,
-        bodyDigest: row.body_digest,
-        runId: row.run_id,
-        ...(row.conversation_id !== null ? { conversationId: row.conversation_id } : {}),
-        createdAt: row.created_at,
-      }
+      return this.#runSubmissionView(row)
     })
+  }
+
+  findRunSubmissionByRunId(runId: string): RuntimeRunSubmission | undefined {
+    const id = requireId(runId, 'runId')
+    return this.#read(() => {
+      const row = this.#db
+        .prepare(
+          `SELECT actor_id, idempotency_key, body_digest, run_id, conversation_id, input_text, entry_id, created_at
+           FROM runtime_run_submissions WHERE run_id = ? ORDER BY created_at ASC, rowid ASC LIMIT 1`
+        )
+        .get(id) as unknown as RunSubmissionRow | undefined
+      return row === undefined ? undefined : this.#runSubmissionView(row)
+    })
+  }
+
+  #runSubmissionView(row: RunSubmissionRow): RuntimeRunSubmission {
+    return {
+      actorId: row.actor_id,
+      idempotencyKey: row.idempotency_key,
+      bodyDigest: row.body_digest,
+      runId: row.run_id,
+      ...(row.conversation_id !== null ? { conversationId: row.conversation_id } : {}),
+      ...(row.input_text !== null && row.input_text !== undefined ? { inputText: row.input_text } : {}),
+      ...(row.entry_id !== null && row.entry_id !== undefined ? { entryId: row.entry_id } : {}),
+      createdAt: row.created_at,
+    }
   }
 
   recordRunSubmission(input: RecordRunSubmissionInput): RuntimeRunSubmission {
@@ -2172,44 +2367,36 @@ class InternalStore implements RuntimeStore {
     const runId = requireNonEmptyString(input.runId, 'runSubmission.runId')
     const createdAt = requireTimestamp(input.createdAt, 'runSubmission.createdAt')
     const conversationId = input.conversationId === undefined ? undefined : requireNonEmptyString(input.conversationId, 'runSubmission.conversationId')
+    const inputText = input.inputText === undefined ? undefined : requireNonEmptyString(input.inputText, 'runSubmission.inputText')
+    const entryId = input.entryId === undefined ? undefined : requireId(input.entryId, 'runSubmission.entryId')
     return this.#write('recordRunSubmission', { runId }, () => {
       this.#ownedRun(actorId, runId)
       const existing = this.#db
         .prepare(
-          'SELECT actor_id, idempotency_key, body_digest, run_id, conversation_id, created_at FROM runtime_run_submissions WHERE actor_id = ? AND idempotency_key = ?'
+          `SELECT actor_id, idempotency_key, body_digest, run_id, conversation_id, input_text, entry_id, created_at
+           FROM runtime_run_submissions WHERE actor_id = ? AND idempotency_key = ?`
         )
-        .get(actorId, idempotencyKey) as unknown as
-        | {
-            actor_id: string
-            idempotency_key: string
-            body_digest: string
-            run_id: string
-            conversation_id: string | null
-            created_at: string
-          }
-        | undefined
+        .get(actorId, idempotencyKey) as unknown as RunSubmissionRow | undefined
       if (existing !== undefined) {
         if (existing.body_digest !== bodyDigest) {
           throw new RuntimeStoreError('idempotency_key_conflict', 'idempotency key already used with a different body', { idempotencyKey })
         }
-        return {
-          actorId: existing.actor_id,
-          idempotencyKey: existing.idempotency_key,
-          bodyDigest: existing.body_digest,
-          runId: existing.run_id,
-          ...(existing.conversation_id !== null ? { conversationId: existing.conversation_id } : {}),
-          createdAt: existing.created_at,
-        }
+        return this.#runSubmissionView(existing)
       }
       this.#db
-        .prepare('INSERT INTO runtime_run_submissions (actor_id, idempotency_key, body_digest, run_id, conversation_id, created_at) VALUES (?, ?, ?, ?, ?, ?)')
-        .run(actorId, idempotencyKey, bodyDigest, runId, conversationId ?? null, createdAt)
+        .prepare(
+          `INSERT INTO runtime_run_submissions (actor_id, idempotency_key, body_digest, run_id, conversation_id, input_text, entry_id, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(actorId, idempotencyKey, bodyDigest, runId, conversationId ?? null, inputText ?? null, entryId ?? null, createdAt)
       return {
         actorId,
         idempotencyKey,
         bodyDigest,
         runId,
         ...(conversationId !== undefined ? { conversationId } : {}),
+        ...(inputText !== undefined ? { inputText } : {}),
+        ...(entryId !== undefined ? { entryId } : {}),
         createdAt,
       }
     })

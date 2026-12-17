@@ -411,6 +411,7 @@ describe('runtime store: fix-3 bounded secret masking and structural field prese
         },
       })
       s.submitWaitInput(ACTOR, 'run_1', 'wait_submit', {
+        operationStatus: 'ready',
         submissionId: 'inp_big',
         idempotencyKey: 'op_submit',
         inputVersion: 1,
@@ -762,6 +763,250 @@ describe('runtime store: fix-3 bounded secret masking and structural field prese
   })
 })
 
+describe('runtime store: W3W4 fix-1 atomic waits and replay order', () => {
+  let store: RuntimeStore
+  beforeEach(() => {
+    store = openRuntimeStore(':memory:')
+  })
+  afterEach(() => {
+    store.close()
+  })
+
+  function seedInputOperation(runId = 'run_1', operationId = 'op_1'): void {
+    store.createRun(ACTOR, { id: runId, conversationId: `conv_${runId}`, createdAt: T0 })
+    store.createOperation(ACTOR, {
+      id: operationId,
+      runId,
+      toolName: 'device.configure',
+      toolKind: 'device.command',
+      riskLevel: 'R2',
+      status: 'awaiting_input',
+      argsRaw: { deviceId: 'd1' },
+      createdAt: T1,
+    })
+    store.openWait(ACTOR, {
+      id: `wait_${runId}`,
+      runId,
+      operationId,
+      kind: 'input',
+      createdAt: T1,
+      expiresAt: EXPIRES,
+      form: { missing: ['reportId'], fields: [{ path: 'reportId', required: true, schema: { type: 'string' } }] },
+    })
+  }
+
+  it('submits an input and opens the next wait in one transaction, rolling back both on an invalid next wait', () => {
+    seedInputOperation()
+    const before = store.readRunEvents(ACTOR, 'run_1').events.length
+    expect(
+      codeOf(() =>
+        store.submitWaitInput(ACTOR, 'run_1', 'wait_run_1', {
+          operationStatus: 'awaiting_input',
+          submissionId: 'inp_bad',
+          idempotencyKey: 'op_1',
+          inputVersion: 1,
+          values: { reportId: 'r1' },
+          submittedAt: T2,
+          nextWait: {
+            id: 'wait_bad',
+            runId: 'run_1',
+            operationId: 'op_1',
+            kind: 'input',
+            createdAt: T2,
+            expiresAt: T1,
+            form: { missing: ['pin'], fields: [{ path: 'pin', required: true, schema: { type: 'string' } }] },
+          },
+        })
+      )
+    ).toBe('invalid_input')
+    expect(store.getWait(ACTOR, 'run_1', 'wait_run_1')).toMatchObject({ status: 'open', inputVersion: 1 })
+    expect(store.listWaits(ACTOR, 'run_1')).toHaveLength(1)
+    expect(store.getOperation(ACTOR, 'run_1', 'op_1')).toMatchObject({ status: 'awaiting_input', inputVersion: 1, waitId: 'wait_run_1' })
+    expect(store.readRunEvents(ACTOR, 'run_1').events).toHaveLength(before)
+
+    const submitted = store.submitWaitInput(ACTOR, 'run_1', 'wait_run_1', {
+      operationStatus: 'awaiting_input',
+      submissionId: 'inp_1',
+      idempotencyKey: 'op_1',
+      inputVersion: 1,
+      values: { reportId: 'r1' },
+      submittedAt: T2,
+      nextWait: {
+        id: 'wait_2',
+        runId: 'run_1',
+        operationId: 'op_1',
+        kind: 'input',
+        createdAt: T2,
+        expiresAt: EXPIRES,
+        form: { missing: ['pin'], fields: [{ path: 'pin', required: true, schema: { type: 'string' } }] },
+      },
+    })
+    expect(submitted.replayed).toBe(false)
+    expect(submitted.waitOpened).toMatchObject({ id: 'wait_2', status: 'open', inputVersion: 2 })
+    expect(store.getWait(ACTOR, 'run_1', 'wait_run_1').status).toBe('submitted')
+    expect(store.getOperation(ACTOR, 'run_1', 'op_1')).toMatchObject({ status: 'awaiting_input', inputVersion: 2, waitId: 'wait_2' })
+    expect(store.listWaits(ACTOR, 'run_1').map((wait) => `${wait.id}:${wait.status}`)).toEqual(['wait_run_1:submitted', 'wait_2:open'])
+    expect(store.readRunEvents(ACTOR, 'run_1').events.map((event) => event.type)).toEqual(expect.arrayContaining(['input.submitted', 'wait.opened']))
+  })
+
+  it('commits operations, assistant entry and waits in one applyToolBatch transaction, rolling back everything if a wait is invalid', () => {
+    store.createRun(ACTOR, { id: 'run_b', conversationId: 'conv_b', createdAt: T0 })
+    store.updateRunStatus(ACTOR, 'run_b', { status: 'running', at: T1 })
+    const operation = {
+      id: 'op_a',
+      runId: 'run_b',
+      toolName: 'device.configure',
+      toolKind: 'device.command' as const,
+      riskLevel: 'R2' as const,
+      status: 'awaiting_input' as const,
+      argsRaw: {},
+      createdAt: T1,
+    }
+    const applied = store.applyToolBatch(ACTOR, 'run_b', {
+      operations: [operation],
+      entries: [
+        {
+          draft: {
+            id: 'entry_a',
+            conversationId: 'conv_b',
+            createdAt: T1,
+            runId: 'run_b',
+            kind: 'assistant_message' as const,
+            text: '',
+            toolCalls: [{ operationId: 'op_a', toolName: 'device.configure', toolKind: 'device.command' as const, arguments: {} }],
+          },
+        },
+      ],
+      waits: [
+        {
+          id: 'wait_a',
+          runId: 'run_b',
+          operationId: 'op_a',
+          kind: 'input' as const,
+          createdAt: T1,
+          expiresAt: EXPIRES,
+          form: { missing: ['token'], fields: [{ path: 'token', required: true as const, schema: { type: 'string' } }] },
+        },
+      ],
+    })
+    expect(applied.waits).toMatchObject([{ id: 'wait_a', status: 'open' }])
+    expect(applied.operations).toMatchObject([{ id: 'op_a', waitId: 'wait_a' }])
+    expect(applied.entries).toMatchObject([{ id: 'entry_a', kind: 'assistant_message' }])
+    const eventsBefore = store.readRunEvents(ACTOR, 'run_b').events.length
+
+    expect(
+      codeOf(() =>
+        store.applyToolBatch(ACTOR, 'run_b', {
+          operations: [
+            {
+              ...operation,
+              id: 'op_b',
+              argsRaw: {},
+            },
+          ],
+          entries: [
+            {
+              draft: {
+                id: 'entry_b',
+                conversationId: 'conv_b',
+                createdAt: T1,
+                runId: 'run_b',
+                kind: 'assistant_message',
+                text: 'partial',
+                toolCalls: [{ operationId: 'op_b', toolName: 'device.configure', toolKind: 'device.command', arguments: {} }],
+              },
+            },
+          ],
+          waits: [
+            {
+              id: 'wait_b',
+              runId: 'run_b',
+              operationId: 'op_b',
+              kind: 'input',
+              createdAt: T1,
+              expiresAt: T0,
+              form: { missing: ['token'], fields: [{ path: 'token', required: true, schema: { type: 'string' } }] },
+            },
+          ],
+        })
+      )
+    ).toBe('invalid_input')
+    expect(store.listOperations(ACTOR, 'run_b').map((item) => item.id)).toEqual(['op_a'])
+    expect(store.listWaits(ACTOR, 'run_b').map((item) => item.id)).toEqual(['wait_a'])
+    const entries = store.listConversationEntriesInternalForActor(ACTOR, 'conv_b', { limit: 100 }).entries
+    expect(entries.map((entry) => entry.id)).toEqual(['entry_a'])
+    expect(store.readRunEvents(ACTOR, 'run_b').events).toHaveLength(eventsBefore)
+  })
+
+  it('replays decideWait and submitWaitInput before validating server-generated fields', () => {
+    store.createRun(ACTOR, { id: 'run_ap', conversationId: 'conv_ap', createdAt: T0 })
+    store.createOperation(ACTOR, {
+      id: 'op_ap',
+      runId: 'run_ap',
+      toolName: 'device.add',
+      toolKind: 'device.command',
+      riskLevel: 'R2',
+      status: 'awaiting_approval',
+      argsRaw: { deviceId: 'd1' },
+      createdAt: T1,
+    })
+    store.openWait(ACTOR, {
+      id: 'wait_ap',
+      runId: 'run_ap',
+      operationId: 'op_ap',
+      kind: 'approval',
+      createdAt: T1,
+      expiresAt: EXPIRES,
+      summary: '确认执行工具 新增设备',
+      argsRedacted: { deviceId: 'd1' },
+    })
+    const first = store.decideWait(ACTOR, 'run_ap', 'wait_ap', { decisionId: 'dec_1', action: 'approve', decidedAt: T2 })
+    expect(first.replayed).toBe(false)
+    const replay = store.decideWait(ACTOR, 'run_ap', 'wait_ap', { decisionId: '', action: 'approve', decidedAt: 'bad-time' })
+    expect(replay.replayed).toBe(true)
+    expect(replay.decision.id).toBe('dec_1')
+    expect(replay.events).toEqual([])
+
+    seedInputOperation('run_in', 'op_in')
+    const submitted = store.submitWaitInput(ACTOR, 'run_in', 'wait_run_in', {
+      operationStatus: 'ready',
+      submissionId: 'inp_1',
+      idempotencyKey: 'op_in',
+      inputVersion: 1,
+      values: { reportId: 'r1' },
+      submittedAt: T2,
+    })
+    expect(submitted.replayed).toBe(false)
+    const replayInput = store.submitWaitInput(ACTOR, 'run_in', 'wait_run_in', {
+      submissionId: '',
+      idempotencyKey: 'op_in',
+      inputVersion: 1,
+      values: { reportId: 'r1' },
+      submittedAt: 'not-a-time',
+    })
+    expect(replayInput.replayed).toBe(true)
+    expect(replayInput.submission.id).toBe('inp_1')
+    expect(replayInput.events).toEqual([])
+  })
+
+  it('requires explicit server-side validation status for a new ready submission', () => {
+    seedInputOperation('run_req', 'op_req')
+    expect(
+      codeOf(() =>
+        store.submitWaitInput(ACTOR, 'run_req', 'wait_run_req', {
+          operationId: 'ignored',
+          submissionId: 'inp_req',
+          inputVersion: 1,
+          values: { reportId: 'r1' },
+          submittedAt: T2,
+        } as never)
+      )
+    ).toBe('invalid_wait_input')
+    expect(store.getWait(ACTOR, 'run_req', 'wait_run_req').status).toBe('open')
+    expect(store.getOperation(ACTOR, 'run_req', 'op_req').inputVersion).toBe(1)
+  })
+})
+
 describe('runtime store: runs', () => {
   let store: RuntimeStore
   beforeEach(() => {
@@ -980,6 +1225,7 @@ describe('runtime store: operations, CAS and unknown blocking', () => {
 
       // 提交补参：回执 / values_redacted / 事件 / 快照不含 canary；点分路径与 otp 均掩码
       const submitted = s.submitWaitInput(ACTOR, 'run_1', 'wait_1', {
+        operationStatus: 'ready',
         submissionId: 'inp_1',
         idempotencyKey: 'op_1',
         inputVersion: 1,
@@ -1542,7 +1788,7 @@ describe('runtime store: operations, CAS and unknown blocking', () => {
       outbound: true,
       createdAt: T1,
     })
-    store.submitWaitInput(ACTOR, 'run_1', 'wait_v', { submissionId: 'inp_v', inputVersion: 1, values: { x: 'ok' }, submittedAt: T2 })
+    store.submitWaitInput(ACTOR, 'run_1', 'wait_v', { operationStatus: 'ready', submissionId: 'inp_v', inputVersion: 1, values: { x: 'ok' }, submittedAt: T2 })
     claimOnRunning(store, ACTOR, 'run_1', 'op_v', T2)
     store.settleOperation(ACTOR, 'run_1', 'op_v', { at: T3, outcome: { kind: 'unknown', outbound: true, reason: 'transport_lost' } })
     expect(
@@ -1790,9 +2036,11 @@ describe('runtime store: approval waits and decisions', () => {
       )
     ).toBe('invalid_input')
     openApproval()
-    expect(codeOf(() => store.submitWaitInput(ACTOR, 'run_1', 'wait_1', { submissionId: 'inp_x', inputVersion: 1, values: {}, submittedAt: T2 }))).toBe(
-      'wait_kind_mismatch'
-    )
+    expect(
+      codeOf(() =>
+        store.submitWaitInput(ACTOR, 'run_1', 'wait_1', { operationStatus: 'ready', submissionId: 'inp_x', inputVersion: 1, values: {}, submittedAt: T2 })
+      )
+    ).toBe('wait_kind_mismatch')
   })
 
   it('checks run and wait ownership before validating the decision body (anti-enumeration)', () => {
@@ -1893,16 +2141,32 @@ describe('runtime store: input waits, submissions and idempotency', () => {
     seedInputOp()
     openInput()
     expect(
-      codeOf(() => store.submitWaitInput(ACTOR, 'run_1', 'wait_1', { submissionId: 'inp_1', inputVersion: 2, values: { reportId: 'r1' }, submittedAt: T2 }))
+      codeOf(() =>
+        store.submitWaitInput(ACTOR, 'run_1', 'wait_1', {
+          operationStatus: 'ready',
+          submissionId: 'inp_1',
+          inputVersion: 2,
+          values: { reportId: 'r1' },
+          submittedAt: T2,
+        })
+      )
     ).toBe('wait_input_version_conflict')
     expect(
       codeOf(() =>
-        store.submitWaitInput(ACTOR, 'run_1', 'wait_1', { submissionId: 'inp_1', idempotencyKey: 'not-op', inputVersion: 1, values: {}, submittedAt: T2 })
+        store.submitWaitInput(ACTOR, 'run_1', 'wait_1', {
+          operationStatus: 'ready',
+          submissionId: 'inp_1',
+          idempotencyKey: 'not-op',
+          inputVersion: 1,
+          values: {},
+          submittedAt: T2,
+        })
       )
     ).toBe('invalid_idempotency_key')
     expect(
       codeOf(() =>
         store.submitWaitInput(ACTOR, 'run_1', 'wait_1', {
+          operationStatus: 'ready',
           submissionId: 'inp_1',
           idempotencyKey: 'x'.repeat(129),
           inputVersion: 1,
@@ -1911,9 +2175,11 @@ describe('runtime store: input waits, submissions and idempotency', () => {
         })
       )
     ).toBe('invalid_idempotency_key')
-    expect(codeOf(() => store.submitWaitInput(OTHER, 'run_1', 'wait_1', { submissionId: 'inp_1', inputVersion: 1, values: {}, submittedAt: T2 }))).toBe(
-      'not_owned'
-    )
+    expect(
+      codeOf(() =>
+        store.submitWaitInput(OTHER, 'run_1', 'wait_1', { operationStatus: 'ready', submissionId: 'inp_1', inputVersion: 1, values: {}, submittedAt: T2 })
+      )
+    ).toBe('not_owned')
     // 规范化摘要对键顺序不敏感
     expect(requestBodyDigest(1, { a: 1, b: { c: 2, d: 3 } })).toBe(requestBodyDigest(1, { b: { d: 3, c: 2 }, a: 1 }))
     expect(requestBodyDigest(1, { a: 1 })).not.toBe(requestBodyDigest(2, { a: 1 }))
@@ -1923,6 +2189,7 @@ describe('runtime store: input waits, submissions and idempotency', () => {
     seedInputOp()
     openInput()
     const submitted = store.submitWaitInput(ACTOR, 'run_1', 'wait_1', {
+      operationStatus: 'ready',
       submissionId: 'inp_1',
       idempotencyKey: 'op_1',
       inputVersion: 1,
@@ -1952,6 +2219,7 @@ describe('runtime store: input waits, submissions and idempotency', () => {
 
     // 同 key 不同键顺序、同值 → 重放同一回执
     const replay = store.submitWaitInput(ACTOR, 'run_1', 'wait_1', {
+      operationStatus: 'ready',
       submissionId: 'inp_other',
       idempotencyKey: 'op_1',
       inputVersion: 1,
@@ -1966,6 +2234,7 @@ describe('runtime store: input waits, submissions and idempotency', () => {
     expect(
       codeOf(() =>
         store.submitWaitInput(ACTOR, 'run_1', 'wait_1', {
+          operationStatus: 'ready',
           submissionId: 'inp_2',
           idempotencyKey: 'op_1',
           inputVersion: 1,
@@ -1976,11 +2245,27 @@ describe('runtime store: input waits, submissions and idempotency', () => {
     ).toBe('idempotency_key_conflict')
     // 无幂等键 + 错误版本（≠ wait 绑定的 1）→ 版本冲突先于「已提交」闭合
     expect(
-      codeOf(() => store.submitWaitInput(ACTOR, 'run_1', 'wait_1', { submissionId: 'inp_3', inputVersion: 2, values: { reportId: 'r1' }, submittedAt: T4 }))
+      codeOf(() =>
+        store.submitWaitInput(ACTOR, 'run_1', 'wait_1', {
+          operationStatus: 'ready',
+          submissionId: 'inp_3',
+          inputVersion: 2,
+          values: { reportId: 'r1' },
+          submittedAt: T4,
+        })
+      )
     ).toBe('wait_input_version_conflict')
     // 无幂等键 + 绑定版本 1 的另一次提交 → 已提交（wait_already_submitted）
     expect(
-      codeOf(() => store.submitWaitInput(ACTOR, 'run_1', 'wait_1', { submissionId: 'inp_4', inputVersion: 1, values: { reportId: 'r1' }, submittedAt: T4 }))
+      codeOf(() =>
+        store.submitWaitInput(ACTOR, 'run_1', 'wait_1', {
+          operationStatus: 'ready',
+          submissionId: 'inp_4',
+          inputVersion: 1,
+          values: { reportId: 'r1' },
+          submittedAt: T4,
+        })
+      )
     ).toBe('wait_already_submitted')
   })
 
@@ -2016,6 +2301,7 @@ describe('runtime store: input waits, submissions and idempotency', () => {
         },
       })
       fileStore.submitWaitInput(ACTOR, 'run_1', 'wait_1', {
+        operationStatus: 'ready',
         submissionId: 'inp_1',
         inputVersion: 1,
         values: { password: 'TopSecret#9', reportId: 'r1' },
@@ -2081,14 +2367,28 @@ describe('runtime store: input waits, submissions and idempotency', () => {
     openInput()
     expect(
       codeOf(() =>
-        store.submitWaitInput(ACTOR, 'run_1', 'wait_1', { submissionId: 'inp_late', inputVersion: 1, values: { reportId: 'r1' }, submittedAt: EXPIRES })
+        store.submitWaitInput(ACTOR, 'run_1', 'wait_1', {
+          operationStatus: 'ready',
+          submissionId: 'inp_late',
+          inputVersion: 1,
+          values: { reportId: 'r1' },
+          submittedAt: EXPIRES,
+        })
       )
     ).toBe('wait_expired')
     const closed = store.closeWait(ACTOR, 'run_1', 'wait_1', { status: 'expired', at: EXPIRES })
     expect(closed.operation.status).toBe('expired')
     expect(closed.operation.outcome).toEqual({ kind: 'expired', outbound: false, waitId: 'wait_1' })
     expect(
-      codeOf(() => store.submitWaitInput(ACTOR, 'run_1', 'wait_1', { submissionId: 'inp_late', inputVersion: 1, values: { reportId: 'r1' }, submittedAt: T4 }))
+      codeOf(() =>
+        store.submitWaitInput(ACTOR, 'run_1', 'wait_1', {
+          operationStatus: 'ready',
+          submissionId: 'inp_late',
+          inputVersion: 1,
+          values: { reportId: 'r1' },
+          submittedAt: T4,
+        })
+      )
     ).toBe('wait_expired')
   })
 
@@ -2110,17 +2410,40 @@ describe('runtime store: input waits, submissions and idempotency', () => {
     // OTHER + 错误幂等键/畸形 body 仍返回 not_owned，不先抛 invalid_idempotency_key / invalid_wait_input
     expect(
       codeOf(() =>
-        store.submitWaitInput(OTHER, 'run_1', 'wait_1', { submissionId: 'inp_1', inputVersion: 1, values: {}, submittedAt: T2, idempotencyKey: 'wrong-key' })
+        store.submitWaitInput(OTHER, 'run_1', 'wait_1', {
+          operationStatus: 'ready',
+          submissionId: 'inp_1',
+          inputVersion: 1,
+          values: {},
+          submittedAt: T2,
+          idempotencyKey: 'wrong-key',
+        })
       )
     ).toBe('not_owned')
     // 合法归属 + 畸形 body/header → invalid_*
-    expect(codeOf(() => store.submitWaitInput(ACTOR, 'run_1', 'wait_1', malformed))).toBe('invalid_input')
+    expect(codeOf(() => store.submitWaitInput(ACTOR, 'run_1', 'wait_1', malformed))).toBe('invalid_wait_input')
     expect(
-      codeOf(() => store.submitWaitInput(ACTOR, 'run_1', 'wait_1', { submissionId: 'inp_1', inputVersion: 1, values: {}, submittedAt: T2, idempotencyKey: '' }))
+      codeOf(() =>
+        store.submitWaitInput(ACTOR, 'run_1', 'wait_1', {
+          operationStatus: 'ready',
+          submissionId: 'inp_1',
+          inputVersion: 1,
+          values: {},
+          submittedAt: T2,
+          idempotencyKey: '',
+        })
+      )
     ).toBe('invalid_idempotency_key')
     expect(
       codeOf(() =>
-        store.submitWaitInput(ACTOR, 'run_1', 'wait_1', { submissionId: 'inp_1', inputVersion: 1, values: {}, submittedAt: T2, idempotencyKey: 'wrong-key' })
+        store.submitWaitInput(ACTOR, 'run_1', 'wait_1', {
+          operationStatus: 'ready',
+          submissionId: 'inp_1',
+          inputVersion: 1,
+          values: {},
+          submittedAt: T2,
+          idempotencyKey: 'wrong-key',
+        })
       )
     ).toBe('invalid_idempotency_key')
     expect(store.getWait(ACTOR, 'run_1', 'wait_1').status).toBe('open')
@@ -2130,6 +2453,7 @@ describe('runtime store: input waits, submissions and idempotency', () => {
     seedInputOp()
     openInput()
     store.submitWaitInput(ACTOR, 'run_1', 'wait_1', {
+      operationStatus: 'ready',
       submissionId: 'inp_1',
       idempotencyKey: 'op_1',
       inputVersion: 1,
@@ -2138,14 +2462,31 @@ describe('runtime store: input waits, submissions and idempotency', () => {
     })
     // 已 submitted + 错版本（2 ≠ wait 绑定 1）→ 版本冲突，而不是 wait_already_submitted
     expect(
-      codeOf(() => store.submitWaitInput(ACTOR, 'run_1', 'wait_1', { submissionId: 'inp_2', inputVersion: 2, values: { reportId: 'r2' }, submittedAt: T3 }))
+      codeOf(() =>
+        store.submitWaitInput(ACTOR, 'run_1', 'wait_1', {
+          operationStatus: 'ready',
+          submissionId: 'inp_2',
+          inputVersion: 2,
+          values: { reportId: 'r2' },
+          submittedAt: T3,
+        })
+      )
     ).toBe('wait_input_version_conflict')
     // 已 submitted + 绑定版本 1 的另一次提交（无幂等记录命中）→ wait_already_submitted
     expect(
-      codeOf(() => store.submitWaitInput(ACTOR, 'run_1', 'wait_1', { submissionId: 'inp_3', inputVersion: 1, values: { reportId: 'r2' }, submittedAt: T3 }))
+      codeOf(() =>
+        store.submitWaitInput(ACTOR, 'run_1', 'wait_1', {
+          operationStatus: 'ready',
+          submissionId: 'inp_3',
+          inputVersion: 1,
+          values: { reportId: 'r2' },
+          submittedAt: T3,
+        })
+      )
     ).toBe('wait_already_submitted')
     // 不可变幂等记录优先于版本检查：同 key 同 body（哪怕之后又带 submittedAt/新版本）→ 200 重放；同 key 异 body → 幂等冲突
     const replay = store.submitWaitInput(ACTOR, 'run_1', 'wait_1', {
+      operationStatus: 'ready',
       submissionId: 'inp_4',
       idempotencyKey: 'op_1',
       inputVersion: 1,
@@ -2158,6 +2499,7 @@ describe('runtime store: input waits, submissions and idempotency', () => {
     expect(
       codeOf(() =>
         store.submitWaitInput(ACTOR, 'run_1', 'wait_1', {
+          operationStatus: 'ready',
           submissionId: 'inp_5',
           idempotencyKey: 'op_1',
           inputVersion: 2,
@@ -2174,14 +2516,28 @@ describe('runtime store: input waits, submissions and idempotency', () => {
     // open 但 submittedAt 已到/过 expiresAt + 错版本 → wait_expired（到期检查先于版本）
     expect(
       codeOf(() =>
-        store.submitWaitInput(ACTOR, 'run_1', 'wait_1', { submissionId: 'inp_late', inputVersion: 2, values: { reportId: 'r1' }, submittedAt: EXPIRES })
+        store.submitWaitInput(ACTOR, 'run_1', 'wait_1', {
+          operationStatus: 'ready',
+          submissionId: 'inp_late',
+          inputVersion: 2,
+          values: { reportId: 'r1' },
+          submittedAt: EXPIRES,
+        })
       )
     ).toBe('wait_expired')
     expect(store.getWait(ACTOR, 'run_1', 'wait_1').status).toBe('open')
     // 已结算为 expired + 错版本 → wait_expired（expired 状态先于版本）
     store.closeWait(ACTOR, 'run_1', 'wait_1', { status: 'expired', at: EXPIRES })
     expect(
-      codeOf(() => store.submitWaitInput(ACTOR, 'run_1', 'wait_1', { submissionId: 'inp_late2', inputVersion: 2, values: { reportId: 'r1' }, submittedAt: T4 }))
+      codeOf(() =>
+        store.submitWaitInput(ACTOR, 'run_1', 'wait_1', {
+          operationStatus: 'ready',
+          submissionId: 'inp_late2',
+          inputVersion: 2,
+          values: { reportId: 'r1' },
+          submittedAt: T4,
+        })
+      )
     ).toBe('wait_expired')
     expect(store.getOperation(ACTOR, 'run_1', 'op_1').status).toBe('expired')
     expect(store.getRun(ACTOR, 'run_1').lastEventSeq).toBe(store.readRunEvents(ACTOR, 'run_1').events.length)
@@ -2220,6 +2576,7 @@ describe('runtime store: input waits, submissions and idempotency', () => {
         },
       })
       const submitted = fileStore.submitWaitInput(ACTOR, 'run_1', 'wait_1', {
+        operationStatus: 'ready',
         submissionId: 'inp_1',
         idempotencyKey: 'op_1',
         inputVersion: 1,
@@ -2240,6 +2597,7 @@ describe('runtime store: input waits, submissions and idempotency', () => {
       expect(row.values_redacted).not.toContain('PinSecret#5')
       // 插入/幂等重放不受触发器影响
       const replay = fileStore.submitWaitInput(ACTOR, 'run_1', 'wait_1', {
+        operationStatus: 'ready',
         submissionId: 'inp_other',
         idempotencyKey: 'op_1',
         inputVersion: 1,
@@ -3102,6 +3460,7 @@ describe('runtime store: fix-2 short/numeric secret masking and tool_result stat
       }
 
       const submitted = s.submitWaitInput(ACTOR, 'run_1', 'wait_1', {
+        operationStatus: 'ready',
         submissionId: 'inp_1',
         idempotencyKey: 'op_1',
         inputVersion: 1,
@@ -3447,6 +3806,7 @@ describe('runtime store: fix-2 short/numeric secret masking and tool_result stat
         note: 'retry pin 2468 otp 666666 flag false codes 93 94 at 2026-01-01T00:00:01.000Z',
       }
       const submitted = s.submitWaitInput(ACTOR, 'run_1', 'wait_i', {
+        operationStatus: 'ready',
         submissionId: 'inp_i',
         idempotencyKey: 'op_i',
         inputVersion: 1,
@@ -3786,6 +4146,7 @@ describe('runtime store: fix-4 literal masking coverage and form masking order',
         },
       })
       const submitted = s.submitWaitInput(ACTOR, 'run_1', 'wait_3', {
+        operationStatus: 'ready',
         submissionId: 'inp_1',
         idempotencyKey: 'op_3',
         inputVersion: 1,

@@ -20,6 +20,8 @@ export {
   mergeOperationArgs,
 } from './helpers.js'
 export type {
+  AcceptRunSubmissionInput,
+  AcceptRunSubmissionResult,
   AppendAuditInput,
   AppendSessionEntryOptions,
   AppendSessionEntryResult,

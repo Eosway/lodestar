@@ -277,6 +277,8 @@ export const RUNTIME_SCHEMA_SQL = `
     body_digest TEXT NOT NULL,
     run_id TEXT NOT NULL REFERENCES runtime_runs(id) ON DELETE RESTRICT,
     conversation_id TEXT,
+    input_text TEXT,
+    entry_id TEXT,
     created_at TEXT NOT NULL,
     PRIMARY KEY (actor_id, idempotency_key)
   );
@@ -425,4 +427,9 @@ export const RUNTIME_SCHEMA_SQL = `
 export function ensureRuntimeSchema(db: DatabaseSync): void {
   db.exec('PRAGMA foreign_keys = ON')
   db.exec(RUNTIME_SCHEMA_SQL)
+  // M-01：排队中的 keyed run 需要把尚未写入会话的用户输入暂存在内部 submission 行，
+  // 兼容 W4 初版已建库：只在缺失时补列（不改旧表/既有列）。
+  const columns = new Set((db.prepare('PRAGMA table_info(runtime_run_submissions)').all() as unknown as { name: string }[]).map((row) => row.name))
+  if (!columns.has('input_text')) db.exec('ALTER TABLE runtime_run_submissions ADD COLUMN input_text TEXT')
+  if (!columns.has('entry_id')) db.exec('ALTER TABLE runtime_run_submissions ADD COLUMN entry_id TEXT')
 }

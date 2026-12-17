@@ -172,6 +172,7 @@ export interface OpenWaitInput {
   readonly expiresAt: string
   readonly form?: WaitFormInput
   readonly summary?: string
+  /** 审批等待的脱敏参数摘要；公开 openWait 必须显式提供，内部事务化 nextWait/waits 可由 store 以操作 argsSummary 补齐。 */
   readonly argsRedacted?: Readonly<Record<string, unknown>>
   readonly card?: ConfirmationCard
   /** 调用方附加的脱敏选项（额外 secretValues/secretKeys）。 */
@@ -227,6 +228,8 @@ export interface SubmitWaitInputInput {
   readonly needsApproval?: boolean
   /** 新提交字段带来的 secret 路径，与操作既有 secret_fields 取并集。 */
   readonly secretFieldPaths?: readonly string[]
+  /** B-03：下一次等待（仍缺参或需人工确认时）与本次提交同事务创建。 */
+  readonly nextWait?: OpenWaitInput
   /** 调用方附加的脱敏选项（额外 secretValues/secretKeys）。 */
   readonly redaction?: RedactionMaskOptions
 }
@@ -237,6 +240,8 @@ export interface SubmitWaitInputResult {
   readonly operation: OperationView
   readonly events: readonly RunEvent[]
   readonly replayed: boolean
+  /** 同事务创建的新等待（若 nextWait 已提交）。 */
+  readonly waitOpened?: WaitView
 }
 
 // ---------------------------------------------------------------------------
@@ -324,11 +329,14 @@ export interface ApplyToolBatchEntry {
 export interface ApplyToolBatchInput {
   readonly operations?: readonly CreateOperationInput[]
   readonly entries?: readonly ApplyToolBatchEntry[]
+  /** B-03：与操作/条目同事务创建的等待列表。 */
+  readonly waits?: readonly OpenWaitInput[]
 }
 
 export interface ApplyToolBatchResult {
   readonly operations: readonly OperationView[]
   readonly entries: readonly SessionEntry[]
+  readonly waits: readonly WaitView[]
   readonly events: readonly RunEvent[]
 }
 
@@ -348,6 +356,9 @@ export interface RuntimeRunSubmission {
   readonly bodyDigest: string
   readonly runId: string
   readonly conversationId?: string
+  /** 仅排队中尚未写入会话的 keyed run 保留待落账的用户输入文本。 */
+  readonly inputText?: string
+  readonly entryId?: string
   readonly createdAt: string
 }
 
@@ -357,7 +368,27 @@ export interface RecordRunSubmissionInput {
   readonly bodyDigest: string
   readonly runId: string
   readonly conversationId?: string
+  readonly inputText?: string
+  readonly entryId?: string
   readonly createdAt: string
+}
+
+/** M-01：带幂等键的提交受理（同步持久 queued run + 用户输入 + 幂等记录，同事务）。 */
+export interface AcceptRunSubmissionInput {
+  readonly actorId: string
+  readonly idempotencyKey: string
+  readonly bodyDigest: string
+  readonly runId: string
+  readonly conversationId?: string
+  readonly text: string
+  readonly entryId: string
+  readonly createdAt: string
+}
+
+export interface AcceptRunSubmissionResult {
+  readonly replayed: boolean
+  readonly submission: RuntimeRunSubmission
+  readonly run: RunView
 }
 
 // ---------------------------------------------------------------------------
@@ -509,6 +540,10 @@ export interface RuntimeStore {
   close(): void
   // runs
   createRun(actorId: string, input: CreateRunInput): RunMutationResult
+  /** 激活排队中的 keyed run：把提交时暂存的 conversationId 绑定到 run 行。 */
+  bindRunConversation(actorId: string, runId: string, conversationId: string, at: string): RunView
+  /** M-01：带幂等键的提交受理（同事务写 queued run、用户输入条目、submission 记录）。 */
+  acceptRunSubmission(input: AcceptRunSubmissionInput): AcceptRunSubmissionResult
   updateRunStatus(actorId: string, runId: string, input: UpdateRunStatusInput): UpdateRunStatusResult
   /** B1：原子接受取消请求；重复取消幂等返回同一时间戳与空事件。 */
   requestCancel(actorId: string, runId: string, at: string): CancelRunResult
@@ -532,6 +567,7 @@ export interface RuntimeStore {
   applyToolBatch(actorId: string, runId: string, input: ApplyToolBatchInput): ApplyToolBatchResult
   // run submissions（N7 幂等）
   findRunSubmission(actorId: string, idempotencyKey: string): RuntimeRunSubmission | undefined
+  findRunSubmissionByRunId(runId: string): RuntimeRunSubmission | undefined
   recordRunSubmission(input: RecordRunSubmissionInput): RuntimeRunSubmission
   // waits
   openWait(actorId: string, input: OpenWaitInput): WaitMutationResult

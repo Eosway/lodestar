@@ -71,6 +71,10 @@ function wireErrorPayload(code: string): { error: string } {
       return { error: 'invalid_limit' }
     case 'invalid_input':
       return { error: 'invalid_input' }
+    case 'invalid_routes':
+      return { error: 'invalid_routes' }
+    case 'routes_too_large':
+      return { error: 'routes_too_large' }
     default:
       return { error: 'invalid_input' }
   }
@@ -109,6 +113,48 @@ export function createRuntimeHttpServer(options: RuntimeHttpOptions): FastifyIns
     streams.clear()
   })
   app.setNotFoundHandler((_request, reply) => reply.code(404).send({ error: 'not_found' }))
+  // M-03：Fastify 在进入 handler 前就会对畸形 JSON 抛 400；这里补回 identity → 归属 404 → 400 的顺序。
+  app.setErrorHandler((error, request, reply) => {
+    const statusCode = (error as { statusCode?: unknown }).statusCode
+    const fastifyCode = (error as { code?: unknown }).code
+    const isBodyParseError =
+      fastifyCode === 'FST_ERR_CTP_INVALID_JSON_BODY' ||
+      fastifyCode === 'FST_ERR_CTP_EMPTY_JSON_BODY' ||
+      (statusCode === 400 && typeof fastifyCode === 'string' && fastifyCode.startsWith('FST_ERR_CTP'))
+    if (!isBodyParseError) {
+      sendError(reply, error)
+      return
+    }
+    try {
+      const identity = resolveIdentity(options.identity, request)
+      const path = (request.raw.url ?? '').split('?')[0] ?? ''
+      const segments = path
+        .split('/')
+        .filter((segment) => segment.length > 0)
+        .map((segment) => {
+          try {
+            return decodeURIComponent(segment)
+          } catch {
+            return segment
+          }
+        })
+      let wire: 'invalid_decision' | 'invalid_wait_input' | 'invalid_input' = 'invalid_input'
+      if (segments[0] === 'runs' && segments[1] !== undefined) {
+        const runId = segments[1]
+        if (segments[2] === 'waits' && segments[3] !== undefined && (segments[4] === 'decision' || segments[4] === 'input')) {
+          options.waits.assertWaitOwned(identity, runId, segments[3])
+          wire = segments[4] === 'decision' ? 'invalid_decision' : 'invalid_wait_input'
+        } else if (segments[2] === 'cancel') {
+          options.waits.assertRunOwned(identity, runId)
+        }
+      } else if (segments[0] === 'conversations' && segments[1] !== undefined && segments[2] === 'entries') {
+        options.waits.assertConversationOwned(identity, segments[1])
+      }
+      reply.code(400).send(wireErrorPayload(wire))
+    } catch (inner) {
+      sendError(reply, inner)
+    }
+  })
 
   app.get('/runs/:runId/waits', async (request, reply) => {
     try {
@@ -155,6 +201,7 @@ export function createRuntimeHttpServer(options: RuntimeHttpOptions): FastifyIns
     try {
       const identity = resolveIdentity(options.identity, request)
       const { runId, waitId } = request.params as { runId: string; waitId: string }
+      options.waits.assertWaitOwned(identity, runId, waitId)
       let key: string | undefined
       try {
         key = headerString(request, 'idempotency-key')
@@ -190,6 +237,7 @@ export function createRuntimeHttpServer(options: RuntimeHttpOptions): FastifyIns
     try {
       const identity = resolveIdentity(options.identity, request)
       const { runId } = request.params as { runId: string }
+      options.waits.assertRunOwned(identity, runId)
       const body = request.body as unknown
       if (body !== undefined && (typeof body !== 'object' || body === null || Array.isArray(body) || Object.keys(body as object).length > 0)) {
         throw new WaitServiceError('invalid_input', 400)
@@ -205,6 +253,7 @@ export function createRuntimeHttpServer(options: RuntimeHttpOptions): FastifyIns
     try {
       const identity = resolveIdentity(options.identity, request)
       const { conversationId } = request.params as { conversationId: string }
+      options.waits.assertConversationOwned(identity, conversationId)
       const query = request.query as Record<string, unknown>
       const afterSeq = parseIntegerQuery(query.afterSeq, 'invalid_after_seq', 0)
       const limit = parseIntegerQuery(query.limit, 'invalid_limit', 50)
@@ -243,21 +292,24 @@ export function createRuntimeHttpServer(options: RuntimeHttpOptions): FastifyIns
       return
     }
     const query = request.query as Record<string, unknown>
-    let cursor = 0
+    let headerCursor: number | undefined
+    let queryCursor: number | undefined
     const lastEventId = request.headers['last-event-id']
     try {
       if (lastEventId !== undefined) {
         const value = Array.isArray(lastEventId) ? lastEventId[0] : lastEventId
         if (value === undefined || !/^\d+$/.test(value) || !Number.isSafeInteger(Number(value))) throw new Error('bad')
-        cursor = Number(value)
-      } else if (query.after !== undefined) {
+        headerCursor = Number(value)
+      }
+      if (query.after !== undefined) {
         if (typeof query.after !== 'string' || !/^\d+$/.test(query.after) || !Number.isSafeInteger(Number(query.after))) throw new Error('bad')
-        cursor = Number(query.after)
+        queryCursor = Number(query.after)
       }
     } catch {
       reply.code(400).send({ error: 'invalid_after' })
       return
     }
+    let cursor = headerCursor ?? queryCursor ?? 0
     reply.hijack()
     const raw = reply.raw
     raw.writeHead(200, {
