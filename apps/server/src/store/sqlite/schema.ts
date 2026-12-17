@@ -134,10 +134,9 @@ export function initSchema(db: DatabaseSync, busyTimeoutMs: number, onDestructiv
       -- 待办审批的查询路径：只索引还在等的那几行。
       CREATE INDEX IF NOT EXISTS idx_items_approval_pending
         ON items(conversation_id, seq) WHERE approval_status = 'pending';
-      -- 表单提交的幂等锚：同一个 source_item_id 在同一会话里至多一条。
-      -- 部分索引（WHERE ... IS NOT NULL）：绝大多数条目没有来源，不该进索引。
-      CREATE UNIQUE INDEX IF NOT EXISTS idx_items_source
-        ON items(conversation_id, source_item_id) WHERE source_item_id IS NOT NULL;
+      -- 注意：idx_items_source 不在这一段建——索引必须在补列之后建，老库（0.3.4/0.3.5 形状）
+      -- 的 items 还没有 source_item_id 列，在这里建会当场报 no such column: source_item_id。
+      -- 它是 ensureItemColumns 在 ALTER TABLE items ADD COLUMN source_item_id 之后建的。
     `)
   ensureRunColumns(db)
   ensureInvocationColumns(db, onDestructive)
