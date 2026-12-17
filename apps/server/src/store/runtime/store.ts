@@ -108,6 +108,7 @@ import type {
   OpenRuntimeStoreOptions,
   ReadRunEventsOptions,
   ReadRunEventsResult,
+  ReadRunEventsSnapshotResult,
   RecordRunSubmissionInput,
   RecordToolEvidenceInput,
   ResolveUnknownOperationInput,
@@ -834,6 +835,7 @@ class InternalStore implements RuntimeStore {
   readonly #close: () => void
   /** 嵌套事务深度：最外层持 BEGIN/COMMIT，内部公共方法直接复用同一事务。 */
   #writeDepth = 0
+  #readDepth = 0
   #closed = false
 
   constructor(db: DatabaseSync, logger: RuntimeStoreLogger | undefined, close: () => void) {
@@ -917,9 +919,10 @@ class InternalStore implements RuntimeStore {
   }
 
   #read<T>(fn: () => T): T {
-    if (this.#writeDepth > 0) return fn()
+    if (this.#writeDepth > 0 || this.#readDepth > 0) return fn()
     const db = this.#db
     db.exec('BEGIN')
+    this.#readDepth = 1
     try {
       const result = fn()
       db.exec('COMMIT')
@@ -932,6 +935,8 @@ class InternalStore implements RuntimeStore {
       }
       if (isSqliteBusy(error)) throw new StoreBusyError('runtime-store-read', error)
       throw error
+    } finally {
+      this.#readDepth = 0
     }
   }
 
@@ -1214,7 +1219,7 @@ class InternalStore implements RuntimeStore {
         let answer: string | undefined
         if (status === 'completed' && input.answer !== undefined) {
           if (typeof input.answer !== 'string') throw new RuntimeStoreError('invalid_input', 'answer must be a string')
-          answer = input.answer
+          answer = redactText(input.answer, composeRedaction())
         }
         const unknownRow = this.#db
           .prepare(`SELECT COUNT(*) AS count FROM runtime_operations WHERE run_id = ? AND status = 'unknown'`)
@@ -2944,6 +2949,14 @@ class InternalStore implements RuntimeStore {
     })
   }
 
+  readRunEventsSnapshot(actorId: string, runId: string, options?: ReadRunEventsOptions): ReadRunEventsSnapshotResult {
+    return this.#read(() => {
+      const run = this.getRun(actorId, runId)
+      const page = this.readRunEvents(actorId, runId, options)
+      return { ...page, run }
+    })
+  }
+
   // ------------------------------------------------------------------ audit
 
   appendAudit(actorId: string, input: AppendAuditInput): RuntimeAuditView {
@@ -3202,7 +3215,7 @@ function closeDbQuietly(db: DatabaseSync): void {
  * 包装一个已打开的 SQLite 连接（不抢锁、不建锁文件）；`close()` 会关闭该连接。
  * 缺省在包装时幂等执行 `ensureRuntimeSchema`（只发 CREATE ... IF NOT EXISTS，不触碰旧表）。
  */
-export function createRuntimeStore(db: DatabaseSync, options: CreateRuntimeStoreOptions = {}): RuntimeStore {
+export function createRuntimeStore(db: DatabaseSync, options: CreateRuntimeStoreOptions = {}): RuntimeStore & WaitInputReplayStore {
   if (options.ensureSchema !== false) ensureRuntimeSchema(db)
   return new InternalStore(db, options.logger, () => closeDbQuietly(db))
 }
@@ -3211,7 +3224,7 @@ export function createRuntimeStore(db: DatabaseSync, options: CreateRuntimeStore
  * 打开（或创建）一个运行时聚合库：先抢 `<db>.lock` 单写锁（除非 `lock:false` 或 `:memory:`），
  * 再设 busy_timeout、幂等建立新表（只建新表，绝不调用旧 initSchema/rebuild），不设置/改写 journal_mode。
  */
-export function openRuntimeStore(path: string, options: OpenRuntimeStoreOptions = {}): RuntimeStore {
+export function openRuntimeStore(path: string, options: OpenRuntimeStoreOptions = {}): RuntimeStore & WaitInputReplayStore {
   ensureParent(path)
   const lock: DbLock | undefined = options.lock === false || path === ':memory:' ? undefined : acquireDatabaseLock(path)
   let db: DatabaseSync

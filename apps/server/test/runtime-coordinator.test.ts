@@ -6,16 +6,8 @@ import { DatabaseSync } from 'node:sqlite'
 import type { StreamFn } from '@earendil-works/pi-agent-core'
 import { createAssistantMessageEventStream, type Api, type AssistantMessage, type Model } from '@earendil-works/pi-ai'
 import type { Binding, ToolManifest } from '@eosway/lodestar-capset'
-import {
-  ToolRegistry,
-  projectSessionEntries,
-  type RegisteredTool,
-  type ProjectionSnapshot,
-  type RuntimeContext,
-  type SessionEntry,
-  type Transport,
-} from '@eosway/lodestar-runtime'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { ToolRegistry, projectSessionEntries, type RegisteredTool, type ProjectionSnapshot, type SessionEntry, type Transport } from '@eosway/lodestar-runtime'
+import { afterEach, describe, expect, it } from 'vitest'
 
 import { compose, readSettings, type LoadedCapset, type ServerLogger } from '../src/assembly/index.js'
 import type { EnvSource } from '../src/env/index.js'
@@ -26,9 +18,10 @@ import {
   RuntimeOperationDispatcher,
   type CoordinatorBudgets,
   type CoordinatorRunTrace,
+  type OperationDispatchObservation,
   type RunCoordinator,
 } from '../src/run/coordinator/index.js'
-import { MemoryRunStore, SqliteRunStore, openRuntimeStore, type RuntimeStore } from '../src/store/index.js'
+import { SqliteRunStore, openRuntimeStore, type RuntimeStore } from '../src/store/index.js'
 
 const ACTOR = 'actor_w2b'
 const T0 = '2026-12-18T00:00:00.000Z'
@@ -1484,7 +1477,7 @@ describe('W2b dispatcher: E4 strategy mapping and ordinary classification', () =
     try {
       makeOperation(store, 'run_e4_queued', 'op_e4_queued')
       const transport = fakeTransport({ code: 0, data: { items: [{ id: 'a1' }] } })
-      const observed: RuntimeContext[] = []
+      const observed: OperationDispatchObservation[] = []
       const makeDispatcher = (runId: string): RuntimeOperationDispatcher =>
         new RuntimeOperationDispatcher({
           store,
@@ -1539,10 +1532,15 @@ describe('W2b dispatcher: E4 strategy mapping and ordinary classification', () =
       expect(runningResult.outcome).toBe('succeeded')
       expect(transport.calls).toHaveLength(1)
       expect(observed).toHaveLength(1)
-      const context = observed[0]!
-      expect(context.task.status).toBe('Running')
-      expect(context.statusProvider?.()).toBe('Running')
-      expect(context.task.id).toBe('run_e4_running')
+      expect(observed[0]).toEqual({
+        runId: 'run_e4_running',
+        operationId: 'op_e4_running',
+        toolName: 'alarm.query',
+        actorId: ACTOR,
+      })
+      expect(observed[0]).not.toHaveProperty('confirmationSecret')
+      expect(observed[0]).not.toHaveProperty('actor')
+      expect(observed[0]).not.toHaveProperty('task')
       expect(store.getRun(ACTOR, 'run_e4_running').status).toBe('running')
       expect(store.getOperation(ACTOR, 'run_e4_running', 'op_e4_running').status).toBe('succeeded')
     } finally {
@@ -1585,32 +1583,45 @@ describe('W2b dispatcher: E4 strategy mapping and ordinary classification', () =
   })
 })
 
-describe('W2b assembly: one factory, one active path, legacy tables untouched', () => {
-  it('keeps the legacy path as the default and reports exactly one active path', async () => {
-    const settings = readSettings(env({ LODESTAR_RECONCILE_INTERVAL_MS: '0' })).settings
-    const composed = await compose({
-      settings,
-      capset: fakeCapset(),
-      store: new MemoryRunStore(),
-      logger: new TestLogger() as unknown as ServerLogger,
-    })
-    expect(composed.runtimePath).toBe('legacy')
-    expect(composed.activePaths).toEqual(['legacy'])
-    expect(composed.legacyPathActive).toBe(true)
-    expect(composed.hub).toBeDefined()
-    expect(composed.runnerOptions).toBeDefined()
-    expect('coordinator' in composed).toBe(false)
-    composed.reconcileLoop.stop()
-    composed.approvalSweeper.stop()
+describe('W5c single assembly: coordinator only, legacy tables untouched', () => {
+  it('exposes only the coordinator path from the single compose factory', async () => {
+    const path = tempDbPath('w5c-assembly')
+    const store = openRuntimeStore(path)
+    try {
+      const settings = readSettings(env({ LODESTAR_RECONCILE_INTERVAL_MS: '0' })).settings
+      const composed = await compose({
+        settings,
+        capset: fakeCapset(),
+        store,
+        logger: new TestLogger() as unknown as ServerLogger,
+        runtime: { recoveryIntervalMs: 0 },
+      })
+      expect(composed.activePaths).toEqual(['coordinator'])
+      expect(composed.coordinator).toBeDefined()
+      expect(composed.waits).toBeDefined()
+      expect(composed.deltaBus).toBeDefined()
+      expect(composed.app).toBeDefined()
+      expect('runtimePath' in composed).toBe(false)
+      expect('legacyPathActive' in composed).toBe(false)
+      expect('hub' in composed).toBe(false)
+      expect('runnerOptions' in composed).toBe(false)
+      expect('audit' in composed).toBe(false)
+      expect('reconcileLoop' in composed).toBe(false)
+      expect('approvalSweeper' in composed).toBe(false)
+      await composed.close()
+    } finally {
+      // close 已释放；此处幂等兜底。
+      try {
+        store.close()
+      } catch {
+        // 已关闭。
+      }
+    }
   })
 
-  it('activates only the coordinator path under the explicit test switch and writes nothing to legacy tables', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'lodestar-w2b-assembly-'))
-    tempDirs.push(dir)
-    const legacyPath = join(dir, 'legacy.db')
-    const runtimePath = join(dir, 'runtime.db')
-    const legacyStore = new SqliteRunStore(legacyPath)
-    const runtimeStore = openRuntimeStore(runtimePath)
+  it('runs a tool through the single factory and writes audits only to runtime aggregates', async () => {
+    const path = tempDbPath('w5c-assembly-run')
+    const store = openRuntimeStore(path)
     const script = scriptedStream([
       {
         kind: 'message',
@@ -1625,25 +1636,16 @@ describe('W2b assembly: one factory, one active path, legacy tables untouched', 
       const composed = await compose({
         settings,
         capset: fakeCapset(),
-        store: legacyStore,
-        runtimePath: 'coordinator',
-        runtimeStore,
+        store,
         runtime: {
           streamFn: script.streamFn,
           createTransport: () => transport.transport,
           now: tickingClock(),
           generateId: sequentialIds(),
+          recoveryIntervalMs: 0,
         },
         logger: new TestLogger() as unknown as ServerLogger,
       })
-      expect(composed.runtimePath).toBe('coordinator')
-      expect(composed.activePaths).toEqual(['coordinator'])
-      expect(composed.legacyPathActive).toBe(false)
-      expect(composed.coordinator).toBeDefined()
-      expect('hub' in composed).toBe(false)
-      expect('runnerOptions' in composed).toBe(false)
-      expect('audit' in composed).toBe(false)
-      // 写工具开关默认 off：写工具被扣下，读工具留在注册表。
       expect(composed.registry.has('alarm.query')).toBe(true)
       expect(composed.registry.has('device.add')).toBe(false)
       expect(composed.withheld.map((entry) => entry.tool)).toContain('device.add')
@@ -1659,37 +1661,21 @@ describe('W2b assembly: one factory, one active path, legacy tables untouched', 
       expect(terminal.status).toBe('completed')
       expect(terminal.answer).toBe('Assembly answer.')
       expect(transport.calls).toHaveLength(1)
-
-      // 新路径审计落 W1c 聚合表 runtime_audit_log。
-      expect(runtimeStore.listAudits(ACTOR, 'run_assembly')).toHaveLength(1)
-      expect(runtimeStore.listOperations(ACTOR, 'run_assembly')).toHaveLength(1)
-
-      legacyStore.close()
-      const legacyDb = new DatabaseSync(legacyPath)
-      try {
-        for (const table of ['runs', 'run_events', 'tool_invocations']) {
-          const row = legacyDb.prepare(`SELECT COUNT(*) AS c FROM ${table}`).get() as { c: number }
-          expect(row.c).toBe(0)
-        }
-      } finally {
-        legacyDb.close()
-      }
+      expect(store.listAudits(ACTOR, 'run_assembly')).toHaveLength(1)
+      expect(store.listOperations(ACTOR, 'run_assembly')).toHaveLength(1)
+      await composed.close()
     } finally {
-      runtimeStore.close()
       try {
-        legacyStore.close()
+        store.close()
       } catch {
-        // 已在上方关闭。
+        // 已关闭。
       }
     }
   })
 
-  it('keeps pre-existing legacy rows untouched when the coordinator path activates before legacy reconcile', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'lodestar-w2b-b01-'))
-    tempDirs.push(dir)
-    const legacyPath = join(dir, 'legacy.db')
-    const runtimePath = join(dir, 'runtime.db')
-    const legacyStore = new SqliteRunStore(legacyPath)
+  it('keeps pre-existing legacy rows untouched when the coordinator path uses the same database file', async () => {
+    const path = tempDbPath('w5c-legacy-untouched')
+    const legacyStore = new SqliteRunStore(path)
     await legacyStore.create({
       id: 'run_legacy_active',
       actorId: 'u1',
@@ -1704,13 +1690,13 @@ describe('W2b assembly: one factory, one active path, legacy tables untouched', 
       at: '2026-12-01T00:00:00.000Z',
       payload: { keep: 'yes' },
     })
-    const readLegacyRows = (): { runs: unknown[]; runEvents: unknown[]; toolInvocations: unknown[] } => {
-      const db = new DatabaseSync(legacyPath)
+    legacyStore.close()
+    const readLegacyRows = (): { runs: unknown[]; runEvents: unknown[] } => {
+      const db = new DatabaseSync(path)
       try {
         return {
           runs: db.prepare('SELECT * FROM runs ORDER BY id').all(),
           runEvents: db.prepare('SELECT * FROM run_events ORDER BY run_id, seq').all(),
-          toolInvocations: db.prepare('SELECT * FROM tool_invocations ORDER BY rowid').all(),
         }
       } finally {
         db.close()
@@ -1718,37 +1704,33 @@ describe('W2b assembly: one factory, one active path, legacy tables untouched', 
     }
     const before = readLegacyRows()
     expect(before.runs).toHaveLength(1)
-    expect(before.runs[0]).toMatchObject({ id: 'run_legacy_active', status: 'Running' })
     expect(before.runEvents).toHaveLength(1)
-    const finalizeSpy = vi.spyOn(legacyStore, 'finalize')
-    const runtimeStore = openRuntimeStore(runtimePath)
-    const transport = fakeTransport({ code: 0, data: {} })
+    const store = openRuntimeStore(path)
     try {
       const settings = readSettings(env({ LODESTAR_RECONCILE_INTERVAL_MS: '0' })).settings
-      const script = scriptedStream([])
+      const script = scriptedStream([{ kind: 'message', content: [{ type: 'text', text: 'No legacy writes.' }], stopReason: 'stop' }])
       const composed = await compose({
         settings,
         capset: fakeCapset(),
-        store: legacyStore,
-        runtimePath: 'coordinator',
-        runtimeStore,
-        runtime: {
-          streamFn: script.streamFn,
-          createTransport: () => transport.transport,
-          now: tickingClock(),
-          generateId: sequentialIds(),
-        },
+        store,
+        runtime: { streamFn: script.streamFn, now: tickingClock(), generateId: sequentialIds(), recoveryIntervalMs: 0 },
         logger: new TestLogger() as unknown as ServerLogger,
       })
-      expect(composed.runtimePath).toBe('coordinator')
-      expect(composed.activePaths).toEqual(['coordinator'])
-      expect(composed.legacyPathActive).toBe(false)
-      expect(finalizeSpy).not.toHaveBeenCalled()
+      const terminal = await composed.coordinator.submit({
+        identity: IDENTITY,
+        conversationId: 'conv_new',
+        text: 'New path only.',
+        runId: 'run_new_only',
+      }).completed
+      expect(terminal.status).toBe('completed')
       expect(readLegacyRows()).toEqual(before)
+      await composed.close()
     } finally {
-      finalizeSpy.mockRestore()
-      runtimeStore.close()
-      legacyStore.close()
+      try {
+        store.close()
+      } catch {
+        // 已关闭。
+      }
     }
   })
 })

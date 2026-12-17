@@ -126,7 +126,7 @@ function scriptedStream(steps: readonly Step[]): StreamFn {
 }
 
 export interface CrashScenario {
-  readonly kind: 'tool_crash' | 'decision_crash' | 'outbox_crash'
+  readonly kind: 'tool_crash' | 'decision_crash' | 'outbox_crash' | 'queued_keyed_crash'
   readonly dbPath: string
   readonly baseUrl?: string
   readonly crashPoint: RuntimeFaultPoint
@@ -205,6 +205,41 @@ export async function runCrashScenario(scenario: CrashScenario): Promise<void> {
       process.stderr.write('DID_NOT_CRASH\n')
       process.exit(2)
     }, 15_000)
+    return
+  }
+
+  if (scenario.kind === 'queued_keyed_crash') {
+    coordinator = createRunCoordinator({
+      store,
+      registry,
+      createTransport: () => transport,
+      model: MODEL,
+      // 永不结束的首个模型流，让首个 run 保持执行位；排队 run 的幂等受理后由外部强杀进程。
+      streamFn: () => createAssistantMessageEventStream(),
+      systemPrompt: SYSTEM_PROMPT,
+      maxContextBytes: 128_000,
+      confirmationSecret: SECRET,
+      now,
+      generateId,
+    })
+    waits = new WaitService({ store, registry, coordinator, now, generateId })
+    const conversationId = scenario.conversationId ?? 'conv_queued_keyed'
+    const first = waits.submitRun(IDENTITY, { input: 'first queued run', conversationId })
+    const started = Date.now()
+    for (;;) {
+      let status: string | undefined
+      try {
+        status = store.getRun(ACTOR, first.body.runId).status
+      } catch {
+        status = undefined
+      }
+      if (status === 'running') break
+      if (Date.now() - started > 8000) throw new Error(`active run did not start: ${String(status)}`)
+      await new Promise<void>((resolve) => setTimeout(resolve, 10))
+    }
+    const second = waits.submitRun(IDENTITY, { input: 'second queued run', conversationId }, 'key_queued_e11')
+    await new Promise<void>((resolve) => process.stdout.write(`FIRST:${first.body.runId}\nRUN:${second.body.runId}\n`, () => resolve()))
+    process.kill(process.pid, 'SIGKILL')
     return
   }
 

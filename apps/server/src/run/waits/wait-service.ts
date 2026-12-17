@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 
 import type { Actor, ToolRegistry } from '@eosway/lodestar-runtime'
-import type { DecisionView, InputSubmissionView, RunSnapshot, RunView, WaitListResponse } from '@eosway/lodestar-spec'
+import type { DecisionView, InputSubmissionView, RouteHint, RunSnapshot, RunView, WaitListResponse } from '@eosway/lodestar-spec'
 
 import type { RequestIdentity } from '../../identity.js'
 import {
@@ -55,7 +55,13 @@ export class WaitServiceError extends Error {
 export interface CoordinatorResumePort {
   resumeRun(runId: string, options?: { readonly approver?: Actor }): Promise<void>
   recover?(): Promise<void>
-  submit(input: { readonly identity: RequestIdentity; readonly conversationId?: string; readonly text: string; readonly runId?: string }): {
+  submit(input: {
+    readonly identity: RequestIdentity
+    readonly conversationId?: string
+    readonly text: string
+    readonly runId?: string
+    readonly routes?: readonly RouteHint[]
+  }): {
     readonly runId: string
     readonly created: Promise<RunView>
     readonly completed: Promise<RunView>
@@ -66,11 +72,13 @@ export interface CoordinatorResumePort {
     readonly conversationId?: string
     readonly idempotencyKey: string
     readonly bodyDigest: string
+    readonly routes?: readonly RouteHint[]
   }): { readonly status: 202; readonly body: { readonly runId: string; readonly conversationId?: string; readonly replayed?: true } }
 }
 
 export interface WaitServiceOptions {
-  readonly store: RuntimeStore
+  /** A-09：必须有 replay 辅助能力；构造期由此类型保证，运行期不再做不安全 cast。 */
+  readonly store: RuntimeStore & WaitInputReplayStore
   readonly registry: ToolRegistry
   readonly coordinator: CoordinatorResumePort
   readonly now?: () => string
@@ -86,9 +94,59 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-/** store 的 replay 辅助方法在 InternalStore 上实现；wait-service 与其在同一进程内成对使用。 */
-function replayStore(store: RuntimeStore): RuntimeStore & WaitInputReplayStore {
-  return store as RuntimeStore & WaitInputReplayStore
+const MAX_CONVERSATION_ID = 128
+const MAX_ROUTES = 512
+const MAX_ROUTES_BYTES = 65_536
+const MAX_ROUTE_PATH = 120
+const MAX_ROUTE_TITLE = 40
+const MAX_ROUTE_QUERY_KEYS = 8
+const MAX_ROUTE_QUERY_KEY = 40
+// eslint-disable-next-line no-control-regex -- 控制字符正是这里要拒掉的东西
+const ROUTE_PATH_PATTERN = /^\/[^\s\u0000-\u001F\u007F-\u009F\u2028\u2029（）()]*$/
+
+/** 解析并规范化本轮运行期页面白名单；多余字段、错误类型/超限一律明确拒绝。 */
+function parseRouteHints(value: unknown): readonly RouteHint[] | undefined {
+  if (value === undefined) return undefined
+  let items: readonly unknown[]
+  if (Array.isArray(value)) items = value
+  else if (isPlainObject(value) && Object.keys(value).length === 0) items = []
+  else throw new WaitServiceError('invalid_routes', 400)
+  if (items.length > MAX_ROUTES) throw new WaitServiceError('routes_too_large', 413)
+  const routes: RouteHint[] = []
+  for (const item of items) {
+    if (!isPlainObject(item)) throw new WaitServiceError('invalid_routes', 400)
+    for (const key of Object.keys(item)) {
+      if (key !== 'path' && key !== 'title' && key !== 'query') throw new WaitServiceError('invalid_routes', 400)
+    }
+    const path = item.path
+    if (typeof path !== 'string' || path.length > MAX_ROUTE_PATH || !ROUTE_PATH_PATTERN.test(path)) {
+      throw new WaitServiceError('invalid_routes', 400)
+    }
+    const title = item.title
+    if (title !== undefined && (typeof title !== 'string' || title.length > MAX_ROUTE_TITLE)) {
+      throw new WaitServiceError('invalid_routes', 400)
+    }
+    let query: string[] | undefined
+    if (item.query !== undefined) {
+      if (!Array.isArray(item.query) || item.query.length > MAX_ROUTE_QUERY_KEYS) {
+        throw new WaitServiceError('invalid_routes', 400)
+      }
+      query = []
+      for (const key of item.query) {
+        if (typeof key !== 'string' || key.length > MAX_ROUTE_QUERY_KEY) throw new WaitServiceError('invalid_routes', 400)
+        query.push(key)
+      }
+    }
+    routes.push({
+      path,
+      ...(title === undefined ? {} : { title }),
+      ...(query === undefined ? {} : { query }),
+    })
+  }
+  if (Buffer.byteLength(JSON.stringify(routes), 'utf8') > MAX_ROUTES_BYTES) {
+    throw new WaitServiceError('routes_too_large', 413)
+  }
+  return routes
 }
 
 function wireStatusFor(code: string): { readonly wire: WaitWireErrorCode; readonly status: number } {
@@ -146,6 +204,26 @@ export class WaitService {
     if (error instanceof RuntimeStoreError) {
       if (method === 'decide' && error.code === 'wait_not_open') throw new WaitServiceError('wait_already_decided', 409, error.details)
       if (method === 'submit' && error.code === 'wait_not_open') throw new WaitServiceError('wait_already_submitted', 409, error.details)
+      const translatable = new Set([
+        'invalid_decision',
+        'wait_already_decided',
+        'wait_already_submitted',
+        'wait_expired',
+        'wait_cancelled',
+        'wait_kind_mismatch',
+        'wait_input_version_conflict',
+        'invalid_wait_input',
+        'invalid_idempotency_key',
+        'idempotency_key_conflict',
+        'run_finished',
+        'run_terminal',
+        'not_found',
+        'not_owned',
+        'invalid_routes',
+        'routes_too_large',
+        'invalid_input',
+      ])
+      if (!translatable.has(error.code)) throw error
       const mapped = wireStatusFor(error.code)
       throw new WaitServiceError(mapped.wire, mapped.status, error.details)
     }
@@ -155,14 +233,20 @@ export class WaitService {
   #ownedWait(actorId: string, runId: string, waitId: string): ReturnType<RuntimeStore['listWaits']>[number] {
     try {
       this.#options.store.getRun(actorId, runId)
-    } catch {
-      throw new WaitServiceError('run_not_found', 404)
+    } catch (error) {
+      if (error instanceof RuntimeStoreError && (error.code === 'not_found' || error.code === 'not_owned')) {
+        throw new WaitServiceError('run_not_found', 404)
+      }
+      throw error
     }
     let waits
     try {
       waits = this.#options.store.listWaits(actorId, runId)
-    } catch {
-      throw new WaitServiceError('wait_not_found', 404)
+    } catch (error) {
+      if (error instanceof RuntimeStoreError && (error.code === 'not_found' || error.code === 'not_owned')) {
+        throw new WaitServiceError('wait_not_found', 404)
+      }
+      throw error
     }
     const wait = waits.find((item) => item.id === waitId)
     if (wait === undefined) throw new WaitServiceError('wait_not_found', 404)
@@ -174,10 +258,21 @@ export class WaitService {
     let run: RunView
     try {
       run = this.#options.store.getRun(actorId, runId)
-    } catch {
-      throw new WaitServiceError('run_not_found', 404)
+    } catch (error) {
+      if (error instanceof RuntimeStoreError && (error.code === 'not_found' || error.code === 'not_owned')) {
+        throw new WaitServiceError('run_not_found', 404)
+      }
+      throw error
     }
-    const waits = [...this.#options.store.listWaits(actorId, runId)].sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id))
+    let waits
+    try {
+      waits = [...this.#options.store.listWaits(actorId, runId)].sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id))
+    } catch (error) {
+      if (error instanceof RuntimeStoreError && (error.code === 'not_found' || error.code === 'not_owned')) {
+        throw new WaitServiceError('wait_not_found', 404)
+      }
+      throw error
+    }
     return { lastEventSeq: run.lastEventSeq, waits }
   }
 
@@ -185,8 +280,11 @@ export class WaitService {
   assertRunOwned(identity: RequestIdentity, runId: string): void {
     try {
       this.#options.store.getRun(identity.actor.id, runId)
-    } catch {
-      throw new WaitServiceError('run_not_found', 404)
+    } catch (error) {
+      if (error instanceof RuntimeStoreError && (error.code === 'not_found' || error.code === 'not_owned')) {
+        throw new WaitServiceError('run_not_found', 404)
+      }
+      throw error
     }
   }
 
@@ -208,16 +306,22 @@ export class WaitService {
   getRun(identity: RequestIdentity, runId: string): RunView {
     try {
       return this.#options.store.getRun(identity.actor.id, runId)
-    } catch {
-      throw new WaitServiceError('run_not_found', 404)
+    } catch (error) {
+      if (error instanceof RuntimeStoreError && (error.code === 'not_found' || error.code === 'not_owned')) {
+        throw new WaitServiceError('run_not_found', 404)
+      }
+      throw error
     }
   }
 
   getSnapshot(identity: RequestIdentity, runId: string): RunSnapshot {
     try {
       return this.#options.store.getRunSnapshot(identity.actor.id, runId)
-    } catch {
-      throw new WaitServiceError('run_not_found', 404)
+    } catch (error) {
+      if (error instanceof RuntimeStoreError && (error.code === 'not_found' || error.code === 'not_owned')) {
+        throw new WaitServiceError('run_not_found', 404)
+      }
+      throw error
     }
   }
 
@@ -277,7 +381,7 @@ export class WaitService {
     // 这样同 key 重放不依赖当前 registry/validator，且迟到提交按状态机返回 409 而非 400。
     let preflight: ReturnType<WaitInputReplayStore['preflightWaitInput']>
     try {
-      preflight = replayStore(this.#options.store).preflightWaitInput(actorId, runId, waitId, {
+      preflight = this.#options.store.preflightWaitInput(actorId, runId, waitId, {
         inputVersion,
         values,
         ...(idempotencyKey === undefined ? {} : { idempotencyKey }),
@@ -383,7 +487,7 @@ export class WaitService {
       return
     }
     try {
-      replayStore(this.#options.store).repairReplayedWaitInput(actorId, runId, waitId, {
+      this.#options.store.repairReplayedWaitInput(actorId, runId, waitId, {
         ...(replayWait === undefined ? {} : { wait: replayWait }),
         at: this.#now(),
       })
@@ -474,8 +578,11 @@ export class WaitService {
     let result: ReturnType<RuntimeStore['requestCancel']>
     try {
       this.#options.store.getRun(actorId, runId)
-    } catch {
-      throw new WaitServiceError('run_not_found', 404)
+    } catch (error) {
+      if (error instanceof RuntimeStoreError && (error.code === 'not_found' || error.code === 'not_owned')) {
+        throw new WaitServiceError('run_not_found', 404)
+      }
+      throw error
     }
     try {
       result = this.#options.store.requestCancel(actorId, runId, this.#now())
@@ -508,36 +615,37 @@ export class WaitService {
     if (typeof rawBody.input !== 'string' || rawBody.input.trim().length === 0 || rawBody.input.length > 2000) {
       throw new WaitServiceError('invalid_input', 400)
     }
-    if (rawBody.conversationId !== undefined && (typeof rawBody.conversationId !== 'string' || rawBody.conversationId.trim().length === 0)) {
-      throw new WaitServiceError('invalid_input', 400)
-    }
-    if (rawBody.routes !== undefined && !isPlainObject(rawBody.routes) && !Array.isArray(rawBody.routes)) {
-      throw new WaitServiceError('invalid_input', 400)
-    }
     if (
-      rawBody.routes !== undefined &&
-      ((Array.isArray(rawBody.routes) && rawBody.routes.length > 0) || (isPlainObject(rawBody.routes) && Object.keys(rawBody.routes).length > 0))
+      rawBody.conversationId !== undefined &&
+      (typeof rawBody.conversationId !== 'string' || rawBody.conversationId.trim().length === 0 || rawBody.conversationId.length > MAX_CONVERSATION_ID)
     ) {
-      // W5c 之前协调器不支持路由；空清单等价于未提供，非空清单必须明确拒绝。
-      throw new WaitServiceError('invalid_routes', 400)
+      throw new WaitServiceError('invalid_input', 400)
     }
+    const routes = parseRouteHints(rawBody.routes)
     const conversationId = rawBody.conversationId as string | undefined
     if (idempotencyKey !== undefined) {
       if (typeof idempotencyKey !== 'string' || idempotencyKey.length === 0 || idempotencyKey.length > 128) {
         throw new WaitServiceError('invalid_idempotency_key', 400)
       }
-      const digest = requestBodyDigest(1, { input: rawBody.input, routes: rawBody.routes, conversationId })
+      const digest = requestBodyDigest(1, { input: rawBody.input, routes, conversationId })
       try {
         return this.#options.coordinator.submitIdempotent({
           identity,
           text: rawBody.input,
           ...(conversationId === undefined ? {} : { conversationId }),
+          ...(routes === undefined ? {} : { routes }),
           idempotencyKey,
           bodyDigest: digest,
         })
       } catch (error) {
         if (error instanceof RuntimeStoreError && error.code === 'idempotency_key_conflict') {
           throw new WaitServiceError('idempotency_key_conflict', 409, error.details)
+        }
+        if (error instanceof RuntimeStoreError && (error.code === 'not_found' || error.code === 'not_owned')) {
+          throw new WaitServiceError('conversation_not_found', 404, error.details)
+        }
+        if (error instanceof RuntimeStoreError && error.code === 'invalid_input') {
+          throw new WaitServiceError('invalid_input', 400, error.details)
         }
         throw error
       }
@@ -546,6 +654,7 @@ export class WaitService {
       identity,
       text: rawBody.input,
       ...(conversationId === undefined ? {} : { conversationId }),
+      ...(routes === undefined ? {} : { routes }),
     })
     submitted.created.catch(() => undefined)
     submitted.completed.catch(() => undefined)

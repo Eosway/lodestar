@@ -61,7 +61,6 @@ export interface ServerSettings {
   /** 一轮上下文的上限（字节）：组装与 HTTP 预检共用的同一个数。 */
   readonly contextMaxBytes: number
   /** 是否允许在旧 schema 上整库重建：默认否，默认路径上遇到旧库**拒绝启动**。 */
-  readonly dbReset: boolean
   readonly logLevel: string
   readonly devIdentity: DevIdentitySettings
   readonly model: ModelConfig
@@ -122,15 +121,6 @@ export function isLoopbackHost(host: string): boolean {
 const DEV_ALLOW_PUBLIC = 'LODESTAR_DEV_ALLOW_PUBLIC'
 
 /**
- * 允许在旧库上整库重建的显式 opt-in。
- *
- * `0.3.0` 是破坏性重构（无迁移），默认路径上遇到旧库必须**拒绝启动**：`latest` 上仍是 `0.2.0`，
- * 升级用户的会话与审批记录不能被一次启动悄悄清空。要重建得自己写这个开关，而且它不持久化——
- * 下次启动旧库已经没了，走的是正常路径。
- */
-const DB_RESET = 'LODESTAR_DB_RESET'
-
-/**
  * `setInterval` 能吃下的最大延迟（2^31-1 毫秒）。
  *
  * 超过它 Node 会把延迟**静默钳成 1ms**，只在 stderr 留一条 `TimeoutOverflowWarning`：
@@ -155,11 +145,6 @@ function readOptIn(variable: string, raw: string | undefined, offMeaning: string
 
 function readDevAllowPublic(env: EnvSource): boolean {
   return readOptIn(DEV_ALLOW_PUBLIC, env[DEV_ALLOW_PUBLIC], '不开启')
-}
-
-/** 旧库重建开关：`true` 才允许删表重建，其它一切取值都走「拒绝启动」那条路。 */
-function readDbReset(env: EnvSource): boolean {
-  return readOptIn(DB_RESET, env[DB_RESET], '不重置旧库')
 }
 
 /**
@@ -297,7 +282,6 @@ export function readSettings(env: EnvSource): ParsedSettings {
       approvalTtlMs,
       approvalSweepMs,
       contextMaxBytes,
-      dbReset: readDbReset(env),
       logLevel,
       devIdentity: {
         // 未设置才用默认；显式写成空白等于「配了一个没有名字的身份」，属于配置错误。

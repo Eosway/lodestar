@@ -114,14 +114,8 @@
     }
   },
   "boundary": {
-    "allowedFiles": [
-      "src/model.ts",
-      "src/dev/smoke.ts",
-      "src/agent-runner.ts",
-      "src/run/coordinator/run-coordinator.ts",
-      "src/assembly/coordinator-compose.ts"
-    ],
-    "note": "pi 实现只允许出现在 src/model.ts；src/dev/smoke.ts 仅用于本地连通性测试。src/run/coordinator/run-coordinator.ts 仅类型引用 StreamFn、ThinkingLevel、Api、Model（模型流函数与思考等级选项、模型类型），src/assembly/coordinator-compose.ts 仅类型引用 StreamFn、Api、Model（装配覆盖项与返回值的模型/流函数类型），两处均不调用 pi 运行时导出。"
+    "allowedFiles": ["src/model.ts", "src/dev/smoke.ts", "src/run/coordinator/run-coordinator.ts"],
+    "note": "pi 实现只允许出现在 src/model.ts；src/dev/smoke.ts 仅用于本地连通性测试。src/run/coordinator/run-coordinator.ts 仅类型引用 StreamFn、ThinkingLevel、Api、Model（模型流函数与思考等级选项、模型类型），不调用 pi 运行时导出；装配层通过 RunCoordinatorOptions 派生类型，W5c 已删除旧 agent-runner 与 coordinator-compose 落点。"
   },
   "symbols": [
     {
@@ -150,7 +144,7 @@
       "kind": "type",
       "status": "used",
       "purpose": "模型描述对象",
-      "usedAt": ["src/model.ts", "src/run/coordinator/run-coordinator.ts", "src/assembly/coordinator-compose.ts"],
+      "usedAt": ["src/model.ts", "src/run/coordinator/run-coordinator.ts"],
       "impact": "字段变更会影响模型构造",
       "replaceable": "中"
     },
@@ -160,7 +154,7 @@
       "kind": "type",
       "status": "used",
       "purpose": "模型 API 泛型参数",
-      "usedAt": ["src/model.ts", "src/run/coordinator/run-coordinator.ts", "src/assembly/coordinator-compose.ts"],
+      "usedAt": ["src/model.ts", "src/run/coordinator/run-coordinator.ts"],
       "impact": "泛型约束变更会影响类型推导",
       "replaceable": "中"
     },
@@ -180,7 +174,7 @@
       "kind": "type",
       "status": "used",
       "purpose": "流函数签名",
-      "usedAt": ["src/model.ts", "src/agent-runner.ts", "src/run/coordinator/run-coordinator.ts", "src/assembly/coordinator-compose.ts"],
+      "usedAt": ["src/model.ts", "src/run/coordinator/run-coordinator.ts"],
       "impact": "签名变更会影响与引擎的衔接",
       "replaceable": "中"
     },

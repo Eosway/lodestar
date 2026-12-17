@@ -7,6 +7,7 @@
 export { RuntimeStoreError } from './errors.js'
 export type { RuntimeStoreErrorCode, RuntimeStoreErrorDetails } from './errors.js'
 export { createRuntimeStore, openRuntimeStore } from './store.js'
+export type { WaitInputReplayStore } from './store.js'
 export { ensureRuntimeSchema, RUNTIME_TABLES, RUNTIME_INDEXES, RUNTIME_TRIGGERS, LEGACY_STORE_TABLES, RUNTIME_SCHEMA_SQL } from './schema.js'
 export {
   HARD_FORBIDDEN_KEYS,
@@ -18,6 +19,8 @@ export {
   sanitizeAuditDetails,
   deriveSecretFieldPaths,
   mergeOperationArgs,
+  composeRedaction,
+  redactText,
 } from './helpers.js'
 export type {
   AcceptRunSubmissionInput,
@@ -46,6 +49,7 @@ export type {
   OperationMutationResult,
   ReadRunEventsOptions,
   ReadRunEventsResult,
+  ReadRunEventsSnapshotResult,
   RecordRunSubmissionInput,
   RecordToolEvidenceInput,
   ResolveUnknownOperationInput,

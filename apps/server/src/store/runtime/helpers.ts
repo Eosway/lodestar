@@ -199,7 +199,23 @@ export function redactText(text: string, options?: RedactionMaskOptions): string
   const pre = maskSecretLiterals(text, secretValues)
   const redacted = redactUnlimitedKeyOnly(pre, options)
   const base = typeof redacted === 'string' ? redacted : String(redacted)
-  return maskSecretLiterals(base, secretValues)
+  return maskSecretLiterals(maskSensitiveAssignments(base), secretValues)
+}
+
+/**
+ * 自由文本里的敏感键值形态（`密码：Abc12345` / `password=...`）：包的 maskText 只按调用方传入的
+ * secretKeys 做正则，默认词表仅作用于对象键；这里补一层与持久文本/delta 共用的文本边界。
+ */
+const SENSITIVE_CHINESE_ASSIGNMENT = /((?:密码|口令|密钥|秘钥|私钥|凭据|凭证|令牌)\s*[:=：]\s*)(["']?)([^\s"'，,;；}&]+)\2/g
+const SENSITIVE_ASCII_ASSIGNMENT =
+  /((?<![A-Za-z0-9_])(?:password|passwd|passcode|secret|token|api[_-]?key|authorization|pin|otp)\s*[:=：]\s*)(["']?)([^\s"'，,;；}&]+)\2/gi
+
+function maskSensitiveAssignments(text: string): string {
+  return text.replace(SENSITIVE_CHINESE_ASSIGNMENT, '$1$2***$2').replace(SENSITIVE_ASCII_ASSIGNMENT, (match, prefix: string, quote: string, value: string) => {
+    // 英文键的校验提示（如 `password: required`）不是键值；只掩更像凭据的值。
+    const looksLikeCredential = value.length >= 12 || /[0-9A-Z_+/=~-]/.test(value)
+    return looksLikeCredential ? `${prefix}${quote}***${quote}` : match
+  })
 }
 
 /** 重新脱敏任意 JSON 值（不截断为字符串时保留对象形状）：掩码 → key 级/手机号/Bearer 掩码 → 再掩码。 */

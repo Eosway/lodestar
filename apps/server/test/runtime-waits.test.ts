@@ -13,7 +13,7 @@ import { createDevIdentityResolver, type IdentityResolver } from '../src/identit
 import { createRunCoordinator, createRuntimeOperationDispatcher, createStepBudget, type RunCoordinator } from '../src/run/coordinator/index.js'
 import { WaitService } from '../src/run/waits/index.js'
 import { createRuntimeHttpServer } from '../src/http/runtime-routes.js'
-import { openRuntimeStore, type RuntimeStore } from '../src/store/index.js'
+import { openRuntimeStore, type RuntimeStore, type WaitInputReplayStore } from '../src/store/index.js'
 
 const ACTOR = 'actor_w3b'
 const SYSTEM_PROMPT = 'You are the W3b scripted assistant.'
@@ -248,7 +248,7 @@ async function until<T>(fn: () => T | undefined, timeoutMs = 3000): Promise<T> {
 
 interface Harness {
   readonly dbPath: string
-  readonly store: RuntimeStore
+  readonly store: RuntimeStore & WaitInputReplayStore
   readonly registry: ToolRegistry
   readonly coordinator: RunCoordinator
   readonly waits: WaitService
@@ -775,7 +775,7 @@ describe('W3b waits: approval, input, cancellation and expiry', () => {
         return { status: 200, data: { ok: true } }
       },
     }
-    let contextSeen: { taskStatus?: string; statusProvider?: string } = {}
+    let contextSeen: Record<string, unknown> = {}
     try {
       const t0 = '2026-12-18T00:00:00.000Z'
       store.createRun(ACTOR, { id: 'run_e4', conversationId: 'conv_e4', createdAt: t0 })
@@ -811,8 +811,8 @@ describe('W3b waits: approval, input, cancellation and expiry', () => {
         steps: createStepBudget(),
         newId: (prefix) => `${prefix}_e4`,
         clock: () => t0,
-        onContext: (context) => {
-          contextSeen = { taskStatus: context.task.status, statusProvider: context.statusProvider?.() }
+        onContext: (observation) => {
+          contextSeen = { ...observation }
         },
       })
       const awaiting = await dispatcher.dispatch({ operationId: 'op_await', inputVersion: 1, caller: 'agent_slice' })
@@ -837,7 +837,14 @@ describe('W3b waits: approval, input, cancellation and expiry', () => {
       const ok = await dispatcher.dispatch({ operationId: 'op_ok', inputVersion: 1, caller: 'host_dispatch' })
       expect(ok.outcome).toBe('succeeded')
       expect(transportCalls).toHaveLength(1)
-      expect(contextSeen).toEqual({ taskStatus: 'Running', statusProvider: 'Running' })
+      expect(contextSeen).toEqual({
+        runId: 'run_e4',
+        operationId: 'op_ok',
+        toolName: 'alarm.query',
+        actorId: ACTOR,
+      })
+      expect(contextSeen).not.toHaveProperty('task')
+      expect(contextSeen).not.toHaveProperty('statusProvider')
       expect(store.getRun(ACTOR, 'run_e4').status).toBe('running')
 
       // queued run 不可 dispatch。
@@ -999,8 +1006,8 @@ describe('W3b waits: approval, input, cancellation and expiry', () => {
     }
   })
 
-  it('rejects non-empty routes on N7 submissions while accepting empty object and array routes', async () => {
-    const h = harness([{ text: 'First.' }, { text: 'Second.' }])
+  it('validates N7 routes whitelist and accepts valid or empty declarations', async () => {
+    const h = harness([{ text: 'Array route.' }, { text: 'empty object routes.' }, { text: 'empty array routes.' }])
     const app = httpFor(h)
     try {
       const objectRoutes = await app.inject({
@@ -1010,13 +1017,27 @@ describe('W3b waits: approval, input, cancellation and expiry', () => {
       })
       expect(objectRoutes.statusCode).toBe(400)
       expect(objectRoutes.json().error).toBe('invalid_routes')
+      const malformedArray = await app.inject({
+        method: 'POST',
+        url: '/runs',
+        payload: { input: 'unsupported', conversationId: 'conv_routes', routes: [{ path: '/devices', extra: true }] },
+      })
+      expect(malformedArray.statusCode).toBe(400)
+      expect(malformedArray.json().error).toBe('invalid_routes')
+      expect(h.store.listActiveRuns()).toHaveLength(0)
+
       const arrayRoutes = await app.inject({
         method: 'POST',
         url: '/runs',
-        payload: { input: 'unsupported', conversationId: 'conv_routes', routes: [{ path: '/devices' }] },
+        payload: { input: 'route run', conversationId: 'conv_routes', routes: [{ path: '/devices', title: '设备', query: ['id'] }] },
       })
-      expect(arrayRoutes.statusCode).toBe(400)
-      expect(arrayRoutes.json().error).toBe('invalid_routes')
+      expect(arrayRoutes.statusCode).toBe(202)
+      const routed = await Promise.race([
+        h.coordinator.waitForRun(arrayRoutes.json().runId as string),
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error('run timeout')), 3000)),
+      ])
+      expect(routed.status).toBe('completed')
+      expect(routed.answer).toBe('Array route.')
       expect(h.store.listActiveRuns()).toHaveLength(0)
 
       const emptyObject = await app.inject({

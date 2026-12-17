@@ -11,15 +11,15 @@
  *
  * 1. **字面量**：`apps/server/src/**\/*.ts` 里 `error: '<snake_case>'`。
  * 2. **联合类型**：`apps/server/src/identity.ts` 的 `IdentityErrorCode` 成员。这些码不走字面量，
- *    而是 `throw new IdentityError(...)` 再由 `apps/server/src/http/guard.ts:42` 的
- *    `send({ error: error.code })` 发出——只扫字面量会漏掉它们，反向还会把客户端表里那四条误报成 STALE。
+ *    而是 `throw new IdentityError(...)` 再由 `http/runtime-routes.ts` 的 401 出口发出——
+ *    只扫字面量会漏掉它们，反向还会把客户端表里那四条误报成 STALE。
  * 3. **裸标识符值**：`send({ … error: <标识符> … })` 的调用点。这些点在静态上求不出具体码，
  *    必须逐条列进 `UNSCANNED` 并写清理由；**出现新的、没登记的调用点就 exit 1**（fail closed，
  *    宁可怕吵——漏一个码的代价是消费方在运行时才发现）。
  *
- * 负例（别改这个判据）：**不能**拿「裸 `error:` 键」当「无法求值的调用点」的判据。
- * `apps/server/src/run/terminal.ts:47` 里 `error:` 的值是一个对象，按裸键扫会把它误报成 UNSCANNED。
- * 所以判定顺序是：先定位 `send(` 的实参范围，再在实参里找 `error:` 的**标识符**值。
+ * 负例（别改这个判据）：**不能**拿「裸 `error:` 键」当「无法求值的调用点」的判据；
+ * 判定顺序仍是先定位 `send(` 的实参范围，再在实参里找 `error:` 的**标识符**值。
+ * W5c 起新 N1–N9 全部使用显式字面量出口，UNSCANNED 为空表。
  *
  * 出口是结构化的：`collectFromSources(sources)` 与 `evaluate(…)` 是纯函数，主流程只负责读盘与打印。
  * `--self-test` 用四组内存夹具跑它们，不依赖真实树。
@@ -50,7 +50,7 @@ const CLIENT_CODES_CONST = 'WIRE_ERROR_CODES'
  * `client` 只在**删码**时同步下调（删掉几个码就减几个，否则「变少」会红）；加码不吃它：
  * 新的业务码一律先由服务端发出来、`client` 表跟着补齐，这里不用动——那正是这道守卫要抓的漂移。
  */
-const GOLDEN = { server: 42, literal: 38, identity: 4, unscanned: 2, client: 41 }
+const GOLDEN = { server: 25, literal: 21, identity: 4, unscanned: 0, client: 24 }
 
 /**
  * 服务端能发、客户端**故意**不认识的码。
@@ -60,9 +60,9 @@ const GOLDEN = { server: 42, literal: 38, identity: 4, unscanned: 2, client: 41 
 const ALLOWLIST = [
   {
     code: 'not_found',
-    // fastify 的 404 兜底（`apps/server/src/http/index.ts:23` 的 `setNotFoundHandler`）：
+    // fastify 的 404 兜底（`apps/server/src/http/runtime-routes.ts` 的 `setNotFoundHandler`）：
     // 请求打到不存在的路由时发出，不对应任何业务语义，消费方本来就只能按状态码处理。
-    reason: 'setNotFoundHandler 的框架级 404，不是业务码（apps/server/src/http/index.ts:23）',
+    reason: 'setNotFoundHandler 的框架级 404，不是业务码（apps/server/src/http/runtime-routes.ts）',
   },
 ]
 
@@ -72,22 +72,8 @@ const ALLOWLIST = [
  * 匹配键是「文件 + 表达式」而不是行号：行号会随重构漂移，那样守卫每天报假警。
  * 同一个文件里出现第二个同类调用点时，匹配会被第一个吃掉，多出来的那条自然变成「未登记」→ exit 1。
  */
-const UNSCANNED = [
-  {
-    path: 'apps/server/src/http/guard.ts',
-    expression: 'error.code',
-    // 类型是 `IdentityErrorCode`，由源 2 覆盖；这里登记只是为了说明「标识符本身求不出值」，
-    // 真正的码集合来自 `identity.ts` 的联合类型。
-    reason: '取值类型是 IdentityErrorCode，由源 2（联合类型）覆盖；标识符本身静态求不出字面量',
-  },
-  {
-    path: 'apps/server/src/http/routes-runs.ts',
-    expression: 'routes.error',
-    // 上游 `parse.ts` 的 readRoutes 返回 `{ ok: false; status; error: string }`——**裸 string，没有类型兜底**。
-    // 今天能覆盖，纯属同文件另有四个字面量碰巧相同；所以这条必须留下来报账，不能当「已覆盖」删掉。
-    reason: 'readRoutes 的 error 是裸 string（apps/server/src/http/parse.ts:82），无类型兜底，静态无法枚举',
-  },
-]
+// W5c：旧 http/guard.ts 与旧 routes-runs.ts 已随旧路由退场删除；新 N1–N9 全部走显式字面量。
+const UNSCANNED = []
 
 const LITERAL_PATTERN = /error:\s*'([a-z][a-z0-9_]*)'/g
 const IDENTIFIER_VALUE_PATTERN = /error:\s*([A-Za-z_$][\w$]*(?:\s*\.\s*[A-Za-z_$][\w$]*)*)\s*(?=[,}\n])/g

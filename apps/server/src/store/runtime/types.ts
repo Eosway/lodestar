@@ -405,6 +405,11 @@ export interface ReadRunEventsResult {
   readonly lastEventSeq: number
 }
 
+/** A-07：同一读事务内取事件页、lastEventSeq 与 run 视图，SSE 以此判断终帧不会漏读。 */
+export interface ReadRunEventsSnapshotResult extends ReadRunEventsResult {
+  readonly run: RunView
+}
+
 // ---------------------------------------------------------------------------
 // audit / tool evidence
 // ---------------------------------------------------------------------------
@@ -582,6 +587,7 @@ export interface RuntimeStore {
   getSessionEntryInternalForActor(actorId: string, conversationId: string, entryId: string): SessionEntry
   // events
   readRunEvents(actorId: string, runId: string, options?: ReadRunEventsOptions): ReadRunEventsResult
+  readRunEventsSnapshot(actorId: string, runId: string, options?: ReadRunEventsOptions): ReadRunEventsSnapshotResult
   // audit & tool evidence
   appendAudit(actorId: string, input: AppendAuditInput): RuntimeAuditView
   getAudit(actorId: string, auditId: string): RuntimeAuditView

@@ -39,10 +39,21 @@ export interface RuntimeOperationDispatcherOptions {
   readonly resolveApprover?: (actorId: string) => Actor | undefined
   /** 审批 proof 的短期 TTL（分钟）。 */
   readonly proofTtlMinutes?: number
-  /** 每次 claim 后、调用 runTool 前触发；用于 E4 测试与被用作重试安全边界。 */
-  readonly onContext?: (context: RuntimeContext) => void
+  /** 每次 claim 后、调用 runTool 前触发的安全观察副本；绝不暴露 secret/权限/RuntimeContext。 */
+  readonly onContext?: (view: OperationDispatchObservation) => void
+  /** 本次 run 的运行期页面白名单（不落库、不跨 run 继承）。 */
+  readonly routes?: readonly string[]
   /** W4：仅测试注入的进程级故障点钩子。 */
   readonly faultHooks?: RuntimeFaultHooks
+}
+
+/** M-1：onContext 的唯一可见形状（无 headers、无 secret、无权限对象）。 */
+export interface OperationDispatchObservation {
+  readonly runId: string
+  readonly operationId: string
+  readonly toolName: string
+  readonly actorId: string
+  readonly decidedBy?: string
 }
 
 interface AuditCollector extends AuditSink {
@@ -292,8 +303,15 @@ export class RuntimeOperationDispatcher implements OperationDispatchPort {
       statusProvider: () => 'Running',
       ...(this.#options.confirmationSecret === undefined ? {} : { confirmationSecret: this.#options.confirmationSecret }),
       ...(this.#options.maxToolCalls === undefined ? {} : { maxToolCalls: this.#options.maxToolCalls }),
+      ...(this.#options.routes === undefined ? {} : { routes: this.#options.routes }),
     }
-    this.#options.onContext?.(context)
+    this.#options.onContext?.({
+      runId,
+      operationId: operation.id,
+      toolName: operation.toolName,
+      actorId,
+      ...(approver === undefined ? {} : { decidedBy: approver.id }),
+    })
 
     const call: ToolCall = {
       tool: operation.toolName,
@@ -519,7 +537,7 @@ export class RuntimeOperationDispatcher implements OperationDispatchPort {
       id: this.#options.newId('audit'),
       at,
       actorId: this.#options.actorId,
-      actorName: this.#options.identity.actor.name ?? '',
+      actorName: this.#options.identity.actor.name ?? this.#options.actorId,
       taskId: this.#options.runId,
       tool: tool.manifest.name,
       ...(tool.manifest.riskLevel === undefined ? {} : { riskLevel: tool.manifest.riskLevel }),

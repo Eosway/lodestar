@@ -18,6 +18,7 @@ export {
   createStepBudget,
   isWriteManifest,
   RuntimeOperationDispatcher,
+  type OperationDispatchObservation,
   type RuntimeOperationDispatcherOptions,
 } from './operation-dispatcher.js'
 export { CoordinatorToolBoundary, type CoordinatorToolBoundaryOptions, type CreatedOperationRecord } from './tool-boundary.js'

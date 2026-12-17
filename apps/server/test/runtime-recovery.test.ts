@@ -1882,4 +1882,73 @@ describe('W3W4 fix-1: evidence contract, atomic wait recovery, structured model 
       await backend.close()
     }
   })
+
+  it('recovers a queued keyed run after process death and replays the original run id', async () => {
+    const dbPath = tempDbPath()
+    const conversationId = 'conv_e11_process'
+    const crash = await spawnCrash({
+      kind: 'queued_keyed_crash',
+      dbPath,
+      crashPoint: 'before_outbound',
+      conversationId,
+    })
+    expect(crash.code).not.toBe(0)
+    const firstRunId = /FIRST:(run_[^\s]+)/.exec(crash.stdout)?.[1]
+    const secondRunId = /RUN:(run_[^\s]+)/.exec(crash.stdout)?.[1]
+    expect(firstRunId).toBeDefined()
+    expect(secondRunId).toBeDefined()
+    if (firstRunId === undefined || secondRunId === undefined) return
+
+    // 进程被强杀后：排队 run 行存在但 conversation_id 临时为 NULL；user_input 尚未落账；幂等记录已持久。
+    const raw = new DatabaseSync(dbPath)
+    try {
+      const runRow = raw.prepare('SELECT conversation_id, status FROM runtime_runs WHERE id = ?').get(secondRunId) as
+        { readonly conversation_id: string | null; readonly status: string } | undefined
+      expect(runRow).toEqual({ conversation_id: null, status: 'queued' })
+      const submissionRow = raw
+        .prepare('SELECT run_id, conversation_id, input_text FROM runtime_run_submissions WHERE actor_id = ? AND idempotency_key = ?')
+        .get(ACTOR, 'key_queued_e11') as { readonly run_id: string; readonly conversation_id: string | null; readonly input_text: string | null } | undefined
+      expect(submissionRow).toEqual({ run_id: secondRunId, conversation_id: conversationId, input_text: 'second queued run' })
+      const queuedEntryCount = raw.prepare('SELECT COUNT(*) AS count FROM runtime_session_entries WHERE run_id = ?').get(secondRunId) as {
+        readonly count: number
+      }
+      expect(Number(queuedEntryCount.count)).toBe(0)
+    } finally {
+      raw.close()
+    }
+
+    const rec = recoveryCoordinator(dbPath, 'http://127.0.0.1:1', [{ text: 'First recovered.' }, { text: 'Second recovered.' }])
+    try {
+      await rec.coordinator.recover()
+      const [firstFinal, secondFinal] = await Promise.all([waitForRun(rec.coordinator, firstRunId), waitForRun(rec.coordinator, secondRunId)])
+      expect(firstFinal.status).toBe('completed')
+      expect(firstFinal.answer).toBe('First recovered.')
+      expect(secondFinal.status).toBe('completed')
+      expect(secondFinal.answer).toBe('Second recovered.')
+
+      const verify = new DatabaseSync(dbPath)
+      try {
+        const bound = verify.prepare('SELECT conversation_id FROM runtime_runs WHERE id = ?').get(secondRunId) as
+          { readonly conversation_id: string | null } | undefined
+        expect(bound?.conversation_id).toBe(conversationId)
+      } finally {
+        verify.close()
+      }
+      const entries = rec.store.listConversationEntriesInternalForActor(ACTOR, conversationId, { afterSeq: 0, limit: 50 }).entries
+      expect(entries.map((entry) => `${entry.kind}:${entry.runId ?? ''}`)).toEqual([
+        `user_input:${firstRunId}`,
+        `assistant_message:${firstRunId}`,
+        `user_input:${secondRunId}`,
+        `assistant_message:${secondRunId}`,
+      ])
+
+      const replay = rec.waits.submitRun(IDENTITY, { input: 'second queued run', conversationId }, 'key_queued_e11')
+      expect(replay.status).toBe(202)
+      expect(replay.body).toMatchObject({ runId: secondRunId, conversationId, replayed: true })
+      const afterReplay = rec.store.listConversationEntriesInternalForActor(ACTOR, conversationId, { afterSeq: 0, limit: 50 }).entries
+      expect(afterReplay.length).toBe(4)
+    } finally {
+      rec.close()
+    }
+  })
 })

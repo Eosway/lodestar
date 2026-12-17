@@ -4,18 +4,24 @@ import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest }
 
 import { IdentityError, type IdentityResolver, type RequestIdentity } from '../identity.js'
 import type { RuntimeStore } from '../store/runtime/index.js'
+import { RuntimeStoreError } from '../store/runtime/errors.js'
 import { triggerFault, type RuntimeFaultHooks } from '../run/fault-hooks.js'
 import { WaitService, WaitServiceError } from '../run/waits/wait-service.js'
+import type { DeltaBus } from '../run/delta-bus.js'
+import type { ServerLogger } from '../logging.js'
+import type { TransientDeltaFrame } from '@eosway/lodestar-spec'
 
 export interface RuntimeHttpOptions {
   readonly identity: IdentityResolver
   readonly store: RuntimeStore
   readonly waits: WaitService
-  readonly logger?: boolean | Record<string, unknown>
+  readonly logger?: boolean | ServerLogger
   readonly heartbeatMs?: number
   readonly pollMs?: number
   /** W4：仅测试注入的进程级故障点钩子（发件箱投递中途/之后）。 */
   readonly faultHooks?: RuntimeFaultHooks
+  /** W5c：进程内瞬态 message.delta 总线（N6 按 actorId+runId 订阅，不广播）。 */
+  readonly deltaBus?: DeltaBus
 }
 
 function sendError(reply: FastifyReply, error: unknown): void {
@@ -105,7 +111,10 @@ function parseIntegerQuery(raw: unknown, wireCode: 'invalid_after_seq' | 'invali
 export function createRuntimeHttpServer(options: RuntimeHttpOptions): FastifyInstance {
   const heartbeatMs = options.heartbeatMs ?? 15000
   const pollMs = options.pollMs ?? 25
-  const app = Fastify({ logger: options.logger ?? false })
+  const app =
+    typeof options.logger === 'object' && options.logger !== null
+      ? Fastify({ loggerInstance: options.logger, disableRequestLogging: true })
+      : Fastify({ logger: options.logger ?? false })
   const streams = new Set<ServerResponse>()
 
   app.addHook('onClose', async () => {
@@ -287,8 +296,12 @@ export function createRuntimeHttpServer(options: RuntimeHttpOptions): FastifyIns
     const { runId } = request.params as { runId: string }
     try {
       options.store.getRun(identity.actor.id, runId)
-    } catch {
-      reply.code(404).send({ error: 'run_not_found' })
+    } catch (error) {
+      if (error instanceof RuntimeStoreError && (error.code === 'not_found' || error.code === 'not_owned')) {
+        reply.code(404).send({ error: 'run_not_found' })
+      } else {
+        sendError(reply, error)
+      }
       return
     }
     const query = request.query as Record<string, unknown>
@@ -328,17 +341,45 @@ export function createRuntimeHttpServer(options: RuntimeHttpOptions): FastifyIns
     const heartbeat = setInterval(() => {
       if (!closed) raw.write(': ping\n\n')
     }, heartbeatMs)
+    const MAX_DELTA_FRAMES = 256
+    const MAX_DELTA_BYTES = 64 * 1024
+    const deltaQueue: Array<{ readonly frame: TransientDeltaFrame; readonly bytes: number }> = []
+    let deltaQueuedBytes = 0
+    let unsubscribe: (() => void) | undefined
+    const drainDeltas = (): void => {
+      while (deltaQueue.length > 0 && !closed && !raw.writableEnded) {
+        const item = deltaQueue.shift()
+        if (item === undefined) break
+        deltaQueuedBytes -= item.bytes
+        raw.write(`event: message.delta\ndata: ${JSON.stringify(item.frame)}\n\n`)
+      }
+    }
+    if (options.deltaBus !== undefined) {
+      unsubscribe = options.deltaBus.subscribe(identity.actor.id, runId, (frame) => {
+        if (closed || raw.writableEnded) return
+        const bytes = Buffer.byteLength(JSON.stringify(frame), 'utf8')
+        if (bytes > MAX_DELTA_BYTES) return
+        while (deltaQueue.length > 0 && (deltaQueue.length >= MAX_DELTA_FRAMES || deltaQueuedBytes + bytes > MAX_DELTA_BYTES)) {
+          const dropped = deltaQueue.shift()
+          if (dropped !== undefined) deltaQueuedBytes -= dropped.bytes
+        }
+        if (deltaQueue.length >= MAX_DELTA_FRAMES || deltaQueuedBytes + bytes > MAX_DELTA_BYTES) return
+        deltaQueue.push({ frame, bytes })
+        deltaQueuedBytes += bytes
+      })
+    }
     try {
       for (;;) {
         if (closed) break
-        const page = options.store.readRunEvents(identity.actor.id, runId, { afterSeq: cursor, limit: 200 })
+        drainDeltas()
+        const page = options.store.readRunEventsSnapshot(identity.actor.id, runId, { afterSeq: cursor, limit: 200 })
         for (const event of page.events) {
           raw.write(`id: ${event.seq}\nevent: run-event\ndata: ${JSON.stringify(event)}\n\n`)
           cursor = event.seq
           triggerFault(options.faultHooks, 'outbox_mid_delivery')
         }
-        const run = options.store.getRun(identity.actor.id, runId)
-        const terminal = run.status === 'completed' || run.status === 'failed' || run.status === 'cancelled'
+        drainDeltas()
+        const terminal = page.run.status === 'completed' || page.run.status === 'failed' || page.run.status === 'cancelled'
         if (terminal && cursor >= page.lastEventSeq && page.events.length < 200) {
           triggerFault(options.faultHooks, 'outbox_after_delivery')
           break
@@ -349,6 +390,7 @@ export function createRuntimeHttpServer(options: RuntimeHttpOptions): FastifyIns
       // 连接/读取失败直接结束流，不发送半截帧。
     } finally {
       clearInterval(heartbeat)
+      unsubscribe?.()
       streams.delete(raw)
       if (!raw.writableEnded) raw.end()
     }

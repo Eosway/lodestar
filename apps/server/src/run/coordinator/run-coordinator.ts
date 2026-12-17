@@ -25,7 +25,7 @@ import {
   type AgentSliceModelErrorKind,
   type OperationDispatchResult,
 } from '@eosway/lodestar-runtime'
-import { isRetryable, isRunTerminal, type ErrorCode, type OperationView, type RunFailure, type RunView } from '@eosway/lodestar-spec'
+import { isRetryable, isRunTerminal, type ErrorCode, type OperationView, type RouteHint, type RunFailure, type RunView } from '@eosway/lodestar-spec'
 
 import type { RequestIdentity } from '../../identity.js'
 import {
@@ -41,6 +41,9 @@ import type { RuntimeFaultHooks } from '../fault-hooks.js'
 import { createStepBudget, RuntimeOperationDispatcher, type RuntimeOperationDispatcherOptions } from './operation-dispatcher.js'
 import { CoordinatorToolBoundary, type CreatedOperationRecord } from './tool-boundary.js'
 import { buildInputWaitForm } from '../waits/wait-form.js'
+import type { DeltaBus } from '../delta-bus.js'
+import { createRedactingDeltaObserver } from '../delta-bus.js'
+import { withRouteSection } from '../../prompt.js'
 
 export interface CoordinatorBudgets {
   /** 传给 pi-ai stream options 的传输层重试次数（仅约束支持该参数的 provider）。 */
@@ -77,6 +80,8 @@ export interface RunCoordinatorOptions {
   readonly faultHooks?: RuntimeFaultHooks
   /** W4：重启恢复时按归属 actorId 还原运行者身份；缺省仅还原最小 actor（权限为空）。 */
   readonly resolveRecoveryIdentity?: (actorId: string) => RequestIdentity | undefined
+  /** 进程内瞬态 delta 总线；缺省不下发 message.delta（持久事件不受影响）。 */
+  readonly deltaBus?: DeltaBus
 }
 
 export interface CoordinatorInput {
@@ -87,6 +92,8 @@ export interface CoordinatorInput {
   readonly runId?: string
   readonly createdAt?: string
   readonly signal?: AbortSignal
+  /** 本轮运行期页面白名单（只进本轮 prompt 与 dispatcher，不落库、不跨 run 继承）。 */
+  readonly routes?: readonly RouteHint[]
 }
 
 export interface SubmittedRun {
@@ -119,6 +126,7 @@ export interface SubmitIdempotentInput {
   readonly conversationId?: string
   readonly idempotencyKey: string
   readonly bodyDigest: string
+  readonly routes?: readonly RouteHint[]
 }
 
 export interface RunCoordinator {
@@ -163,6 +171,7 @@ interface InternalJob {
   readonly text: string
   readonly createdAt?: string
   readonly signal?: AbortSignal
+  readonly routes?: readonly RouteHint[]
   readonly created: Promise<RunView>
   readonly completed: Promise<RunView>
   readonly resolveCreated: (run: RunView) => void
@@ -311,6 +320,8 @@ class RuntimeRunCoordinator implements RunCoordinator {
   readonly #active = new Map<string, InternalJob>()
   readonly #allJobs = new Set<Promise<void>>()
   readonly #waitingBlocks = new Map<string, WaitingBlock>()
+  /** M-5：重启后首次 approve 时本次请求的真实审批身份，仅内存、只在该 run 恢复前暂存。 */
+  readonly #pendingApprovers = new Map<string, Map<string, Actor>>()
   readonly #retentionOrder: string[] = []
   readonly #retentionSet = new Set<string>()
   #recovering: Promise<void> | undefined
@@ -341,6 +352,7 @@ class RuntimeRunCoordinator implements RunCoordinator {
       text: input.text,
       ...(input.createdAt === undefined ? {} : { createdAt: input.createdAt }),
       ...(input.signal === undefined ? {} : { signal: input.signal }),
+      ...(input.routes === undefined ? {} : { routes: [...input.routes] }),
       created: created.promise,
       completed: completed.promise,
       resolveCreated: created.resolve,
@@ -419,6 +431,7 @@ class RuntimeRunCoordinator implements RunCoordinator {
       ...(input.conversationId === undefined ? {} : { conversationId: input.conversationId }),
       text: input.text,
       createdAt,
+      ...(input.routes === undefined ? {} : { routes: [...input.routes] }),
       created: created.promise,
       completed: completed.promise,
       resolveCreated: created.resolve,
@@ -557,7 +570,7 @@ class RuntimeRunCoordinator implements RunCoordinator {
   #recoveryIdentity(actorId: string): RequestIdentity {
     const resolved = this.#options.resolveRecoveryIdentity?.(actorId)
     if (resolved !== undefined) return resolved
-    return { actor: { id: actorId, permissions: [], allowR4: false } }
+    return { actor: { id: actorId, name: actorId, permissions: [], allowR4: false } }
   }
 
   /**
@@ -668,8 +681,21 @@ class RuntimeRunCoordinator implements RunCoordinator {
   }
 
   async resumeRun(runId: string, options: ResumeRunOptions = {}): Promise<void> {
-    const block = this.#waitingBlocks.get(runId)
-    if (block === undefined) return
+    let block = this.#waitingBlocks.get(runId)
+    if (block === undefined) {
+      if (options.approver === undefined) return
+      // M-5：重启后首次 decide-approve 尚无等待块：先把本次请求的真实审批身份暂存到内存，
+      // 再 recover 该 run；恢复建块时只合并这一份内存身份，不持久化、不从 env 重建。
+      let pending = this.#pendingApprovers.get(runId)
+      if (pending === undefined) {
+        pending = new Map()
+        this.#pendingApprovers.set(runId, pending)
+      }
+      pending.set(options.approver.id, options.approver)
+      await this.recover()
+      block = this.#waitingBlocks.get(runId)
+      if (block === undefined) return
+    }
     if (options.approver !== undefined) block.approvers.set(options.approver.id, options.approver)
     if (block.resuming !== undefined) {
       await block.resuming
@@ -680,6 +706,13 @@ class RuntimeRunCoordinator implements RunCoordinator {
     })
     block.resuming = task
     await task
+  }
+
+  #takePendingApprovers(runId: string): Map<string, Actor> {
+    const pending = this.#pendingApprovers.get(runId)
+    if (pending === undefined) return new Map()
+    this.#pendingApprovers.delete(runId)
+    return pending
   }
 
   async #resumeWaiting(block: WaitingBlock): Promise<void> {
@@ -1082,6 +1115,7 @@ class RuntimeRunCoordinator implements RunCoordinator {
         let current = store.getRun(actorId, job.runId)
         if (job.precreated !== true) job.resolveCreated(current)
         if (isRunTerminal(current.status)) {
+          this.#options.deltaBus?.closeRun(actorId, job.runId)
           job.resolveCompleted(current)
           return
         }
@@ -1100,7 +1134,7 @@ class RuntimeRunCoordinator implements RunCoordinator {
           job,
           conversationId: projectionConversationId,
           trace,
-          approvers: new Map(),
+          approvers: this.#takePendingApprovers(job.runId),
           resolve: () => undefined,
         }
         const outcome = await this.#resumeBatch(waitingBlock)
@@ -1136,7 +1170,7 @@ class RuntimeRunCoordinator implements RunCoordinator {
             job,
             conversationId: projectionConversationId,
             trace,
-            approvers: new Map(),
+            approvers: this.#takePendingApprovers(job.runId),
             resolve,
           })
         })
@@ -1172,7 +1206,7 @@ class RuntimeRunCoordinator implements RunCoordinator {
       if (isRunTerminal(currentRun.status)) return currentRun
       if (currentRun.cancelRequestedAt !== undefined) return this.#cancelRun(actorId, job.runId)
       const entries = this.#loadAllEntries(actorId, projectionConversationId)
-      const projection = projectSessionEntries(entries, this.#projectionConfig())
+      const projection = projectSessionEntries(entries, this.#projectionConfig(job))
 
       if (projection.kind === 'needs_summary') {
         compressionAttempts += 1
@@ -1222,6 +1256,7 @@ class RuntimeRunCoordinator implements RunCoordinator {
         ...(this.#options.maxToolCalls === undefined ? {} : { maxToolCalls: this.#options.maxToolCalls }),
         ...(this.#options.confirmationSecret === undefined ? {} : { confirmationSecret: this.#options.confirmationSecret }),
         ...(this.#options.faultHooks === undefined ? {} : { faultHooks: this.#options.faultHooks }),
+        ...(job.routes === undefined ? {} : { routes: job.routes.map((route) => route.path) }),
         onContext: () => {
           state.dispatchedCount += 1
         },
@@ -1230,6 +1265,8 @@ class RuntimeRunCoordinator implements RunCoordinator {
       const factPort = this.#createFactPort(job, projectionConversationId, boundary, state, trace)
 
       trace.driverRuns += 1
+      const deltaBus = this.#options.deltaBus
+      const redactingDelta = deltaBus === undefined ? undefined : createRedactingDeltaObserver(deltaBus, actorId, job.runId)
       let result: AgentSliceResult
       try {
         result = await this.#driver.run({
@@ -1239,10 +1276,14 @@ class RuntimeRunCoordinator implements RunCoordinator {
           dispatcher,
           toolBoundary: boundary,
           coordinator: factPort.port,
+          runId: job.runId,
+          ...(redactingDelta === undefined ? {} : { deltaObserver: redactingDelta.observer }),
           ...(job.signal === undefined ? {} : { signal: job.signal }),
           ...(this.#options.thinkingLevel === undefined ? {} : { thinkingLevel: this.#options.thinkingLevel }),
         })
+        redactingDelta?.flush()
       } catch (error) {
+        redactingDelta?.flush()
         await factPort.settled().catch(() => undefined)
         return this.#failRun(actorId, job.runId, 'INTERNAL', `driver contract failure: ${messageOf(error)}`)
       }
@@ -1305,7 +1346,7 @@ class RuntimeRunCoordinator implements RunCoordinator {
     return all
   }
 
-  #projectionConfig(): ProjectionConfig {
+  #projectionConfig(job: InternalJob): ProjectionConfig {
     const toolLoadout = this.#options.registry.values().map((tool) => ({
       name: tool.manifest.name,
       kind: tool.manifest.kind,
@@ -1313,7 +1354,13 @@ class RuntimeRunCoordinator implements RunCoordinator {
       parameters: tool.manifest.inputSchema,
     }))
     return {
-      systemSections: [{ id: 'base', order: 0, content: this.#options.systemPrompt }],
+      systemSections: [
+        {
+          id: 'base',
+          order: 0,
+          content: withRouteSection(this.#options.systemPrompt, job.routes, this.#options.registry.has('ui.navigate')),
+        },
+      ],
       toolLoadout,
       budget: { maxContextBytes: this.#options.maxContextBytes },
       model: {
@@ -1501,11 +1548,13 @@ class RuntimeRunCoordinator implements RunCoordinator {
     if (unknown.length > 0) {
       return this.#failRun(actorId, runId, 'OPERATION_OUTCOME_UNKNOWN', 'unresolved unknown operation outcome blocks completion')
     }
-    return store.updateRunStatus(actorId, runId, {
+    const finished = store.updateRunStatus(actorId, runId, {
       status: 'completed',
       at: this.#now(),
       ...(answer.length > 0 ? { answer } : {}),
     }).run
+    this.#options.deltaBus?.closeRun(actorId, runId)
+    return finished
   }
 
   #cancelRun(actorId: string, runId: string): RunView {
@@ -1525,13 +1574,18 @@ class RuntimeRunCoordinator implements RunCoordinator {
       throw error
     }
     current = store.getRun(actorId, runId)
-    if (isRunTerminal(current.status)) return current
+    if (isRunTerminal(current.status)) {
+      this.#options.deltaBus?.closeRun(actorId, runId)
+      return current
+    }
     const operations = store.listOperations(actorId, runId)
     if (operations.some((operation) => operation.status === 'unknown' || operation.outcome?.kind === 'unknown')) {
       return this.#failRun(actorId, runId, 'OPERATION_OUTCOME_UNKNOWN', 'unresolved unknown operation outcome blocks completion')
     }
     if (operations.some((operation) => operation.status === 'dispatching')) return current
-    return store.updateRunStatus(actorId, runId, { status: 'cancelled', at: this.#now() }).run
+    const finished = store.updateRunStatus(actorId, runId, { status: 'cancelled', at: this.#now() }).run
+    this.#options.deltaBus?.closeRun(actorId, runId)
+    return finished
   }
 
   #failRun(actorId: string, runId: string, code: ErrorCode, message: string): RunView {
@@ -1550,7 +1604,9 @@ class RuntimeRunCoordinator implements RunCoordinator {
       // 读取操作列表失败时仍尝试用原码收口；下面 update 若被拒绝会由调用方兜底。
     }
     const failure: RunFailure = { code: failureCode, message: failureMessage, retryable: false }
-    return store.updateRunStatus(actorId, runId, { status: 'failed', at: this.#now(), failure }).run
+    const finished = store.updateRunStatus(actorId, runId, { status: 'failed', at: this.#now(), failure }).run
+    this.#options.deltaBus?.closeRun(actorId, runId)
+    return finished
   }
 }
 
