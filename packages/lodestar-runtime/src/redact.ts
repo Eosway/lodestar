@@ -130,6 +130,33 @@ export interface RedactResult {
   readonly truncated: boolean
 }
 
+/** 只做掩码、不改变体积口径的附加脱敏选项。 */
+export interface RedactionMaskOptions {
+  /** 额外按字面值掩码的 secret（如 secret:true 表单值）；空串忽略。 */
+  readonly secretValues?: readonly string[]
+  /** 额外整键掩码的字段名（如 secret:true 表单字段名）。 */
+  readonly secretKeys?: readonly string[]
+}
+
+/** `redact()` 的可选参数；全部缺省时与旧行为逐字节一致。 */
+export interface RedactionOptions extends RedactionMaskOptions {
+  /** 序列化后 UTF-8 字节上限；默认 `REDACT_MAX_BYTES`。 */
+  readonly maxBytes?: number
+}
+
+interface MaskContext {
+  readonly secretValues: readonly string[]
+  readonly secretKeys: ReadonlySet<string>
+}
+
+function maskContextOf(options: RedactionMaskOptions): MaskContext {
+  const secretValues = [...new Set((options.secretValues ?? []).filter((value) => value.length > 0))].sort(
+    (left, right) => right.length - left.length || (left < right ? -1 : left > right ? 1 : 0)
+  )
+  const secretKeys = new Set((options.secretKeys ?? []).filter((key) => key.length > 0).map((key) => key.toLowerCase()))
+  return { secretValues, secretKeys }
+}
+
 /**
  * 键名切词：先按 `_`/`-`/`.`/空白切段，再按 camelCase 边界切词，最后统一小写。
  *
@@ -180,8 +207,17 @@ function isSensitiveKey(key: string): boolean {
  * **故意不盖**邮箱、银行卡、16–19 位长数字：设备编号/资产编码这类纯数字长 ID 会被一刀切打掉，
  * 丢的信息比盖住的多。要盖这些得靠字段级标注，不是靠通用正则猜。
  */
-function maskText(text: string): string {
-  return text
+function maskText(text: string, context: MaskContext): string {
+  let masked = text
+  for (const secret of context.secretValues) masked = masked.split(secret).join(MASK)
+  for (const key of context.secretKeys) {
+    const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    // JSON/引号键值形态：`"secretField":"value"` → `"secretField":"***"`。
+    masked = masked.replace(new RegExp(`(["']${escaped}["']\\s*[:=]\\s*)(["'])(?:(?!\\2).)*?\\2`, 'gi'), `$1$2${MASK}$2`)
+    // 纯文本/表单渲染形态：`secretField=value` / `secretField: value`。
+    masked = masked.replace(new RegExp(`(\\b${escaped}\\b\\s*[:=]\\s*)(["']?)([^"'\\s,;&}]+)\\2`, 'gi'), `$1$2${MASK}$2`)
+  }
+  return masked
     .replace(PHONE_PATTERN, (match) => `${match.slice(0, 3)}****${match.slice(7)}`)
     .replace(ID_CARD_PATTERN, (match) => `${match.slice(0, 6)}********${match.slice(16)}`)
     .replace(CREDENTIAL_PATTERN, maskCredential)
@@ -193,19 +229,19 @@ function maskText(text: string): string {
  * 只处理 JSON 能表达的结构；`Date`、函数、`undefined` 等原样保留（交给序列化定夺）。
  * 环引用打印成 `[循环引用]`，避免无限递归。
  */
-function walk(value: unknown, seen: WeakSet<object>): unknown {
-  if (typeof value === 'string') return maskText(value)
+function walk(value: unknown, seen: WeakSet<object>, context: MaskContext): unknown {
+  if (typeof value === 'string') return maskText(value, context)
   if (value === null || typeof value !== 'object') return value
   if (value instanceof Date) return value
 
   if (seen.has(value)) return '[循环引用]'
   seen.add(value)
 
-  if (Array.isArray(value)) return value.map((item) => walk(item, seen))
+  if (Array.isArray(value)) return value.map((item) => walk(item, seen, context))
 
   const result: Record<string, unknown> = {}
   for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
-    result[key] = isSensitiveKey(key) ? MASK : walk(item, seen)
+    result[key] = isSensitiveKey(key) || context.secretKeys.has(key.toLowerCase()) ? MASK : walk(item, seen, context)
   }
   return result
 }
@@ -241,14 +277,16 @@ function truncateToBytes(text: string, maxBytes: number): string {
  * `toJSON`（或 `BigInt`），序列化本身就会失败。**调用方必须自己 try/catch**：审计不能因为
  * 脱敏失败而缺失（见 `execute.ts` 的 `redact_failed` 退化）。
  */
-export function redact(value: unknown): RedactResult {
-  const redacted = walk(value, new WeakSet())
+export function redact(value: unknown, options: RedactionOptions = {}): RedactResult {
+  const context = maskContextOf(options)
+  const redacted = walk(value, new WeakSet(), context)
+  const maxBytes = options.maxBytes ?? REDACT_MAX_BYTES
 
   const text = JSON.stringify(redacted)
   const serialized = text === undefined ? 'null' : text
-  if (byteLength(serialized) <= REDACT_MAX_BYTES) return { value: redacted, truncated: false }
+  if (byteLength(serialized) <= maxBytes) return { value: redacted, truncated: false }
 
-  return { value: truncateToBytes(serialized, REDACT_MAX_BYTES), truncated: true }
+  return { value: truncateToBytes(serialized, maxBytes), truncated: true }
 }
 
 /**

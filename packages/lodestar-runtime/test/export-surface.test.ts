@@ -6,6 +6,11 @@ import type {
   AgentToolDetails,
   AgentToolFailureDetails,
   AgentToolResultDetails,
+  AssistantMessageEntry,
+  AssistantMessageEntryInput,
+  AssistantPrivateState,
+  AssistantToolCall,
+  AssistantToolCallInput,
   AssembleBudget,
   AssembleOptions,
   AssembleResult,
@@ -30,25 +35,57 @@ import type {
   DataScopeEndpoint,
   DataScopePolicy,
   DataScopeReport,
+  EventPayloadValidation,
   FetchTransportOptions,
+  FieldSensitivity,
+  FieldSensitivityRow,
+  ForbiddenSessionEntryField,
   InputCheck,
   InputValidator,
   MappingContext,
   MemberCompileInput,
   MissingMember,
+  NamedSystemSection,
   OutputCheck,
   OutputValidator,
   PendingVerify,
+  ProjectionBudget,
+  ProjectionConfig,
+  ProjectionFailureSignal,
+  ProjectionModelConfig,
+  ProjectionResult,
+  ProjectionSnapshot,
+  RedactionMaskOptions,
+  RedactionOptions,
   RedactResult,
   RegisteredTool,
   RuntimeContext,
   RuntimeTask,
   SchemaSet,
+  SessionEntry,
+  SessionEntryBase,
+  SessionEntryErrorCode,
+  SessionEntryKind,
   StepCounter,
+  SummaryCoverageCandidate,
+  SummaryCoverageValidation,
+  SummaryCoverageViolation,
+  SummaryEntry,
+  SummaryEntryInput,
+  SummaryStrategy,
+  SystemPolicyView,
+  SystemRevisionDiff,
+  SystemRevisionEntry,
+  SystemRevisionEntryInput,
+  SystemSectionRef,
   ToolCall,
   ToolCallRecorder,
+  ToolLoadoutItem,
   ToolProvenance,
+  ToolResultEntry,
+  ToolResultEntryInput,
   ToolResultLimits,
+  ToolResultOutcome,
   ToolResultProjection,
   ToolResultRecorder,
   ToolRunResult,
@@ -56,6 +93,8 @@ import type {
   Transport,
   TransportRequest,
   TransportResponse,
+  UserInputEntry,
+  UserInputEntryInput,
   UncoveredBinding,
 } from '../src/index.js'
 
@@ -76,6 +115,11 @@ function describeSurface(input: {
   agenttooldetails?: AgentToolDetails
   agenttoolfailuredetails?: AgentToolFailureDetails
   agenttoolresultdetails?: AgentToolResultDetails
+  assistantmessageentry?: AssistantMessageEntry
+  assistantmessageentryinput?: AssistantMessageEntryInput
+  assistantprivatestate?: AssistantPrivateState
+  assistanttoolcall?: AssistantToolCall
+  assistanttoolcallinput?: AssistantToolCallInput
   assemblebudget?: AssembleBudget
   assembleoptions?: AssembleOptions
   assembleresult?: AssembleResult
@@ -100,25 +144,57 @@ function describeSurface(input: {
   datascopeendpoint?: DataScopeEndpoint
   datascopepolicy?: DataScopePolicy
   datascopereport?: DataScopeReport
+  eventpayloadvalidation?: EventPayloadValidation
   fetchtransportoptions?: FetchTransportOptions
+  fieldsensitivity?: FieldSensitivity
+  fieldsensitivityrow?: FieldSensitivityRow
+  forbiddensessionentryfield?: ForbiddenSessionEntryField
   inputcheck?: InputCheck
   inputvalidator?: InputValidator
   mappingcontext?: MappingContext
   membercompileinput?: MemberCompileInput
   missingmember?: MissingMember
+  namedsystemsession?: NamedSystemSection
   outputcheck?: OutputCheck
   outputvalidator?: OutputValidator
   pendingverify?: PendingVerify
+  projectionbudget?: ProjectionBudget
+  projectionconfig?: ProjectionConfig
+  projectionfailuresignal?: ProjectionFailureSignal
+  projectionmodelconfig?: ProjectionModelConfig
+  projectionresult?: ProjectionResult
+  projectionsnapshot?: ProjectionSnapshot
+  redactionmaskoptions?: RedactionMaskOptions
+  redactionoptions?: RedactionOptions
   redactresult?: RedactResult
   registeredtool?: RegisteredTool
   runtimecontext?: RuntimeContext
   runtimetask?: RuntimeTask
   schemaset?: SchemaSet
+  sessionentry?: SessionEntry
+  sessionentrybase?: SessionEntryBase
+  sessionentryerrorcode?: SessionEntryErrorCode
+  sessionentrykind?: SessionEntryKind
   stepcounter?: StepCounter
+  summarycoveragecandidate?: SummaryCoverageCandidate
+  summarycoveragevalidation?: SummaryCoverageValidation
+  summarycoverageviolation?: SummaryCoverageViolation
+  summaryentry?: SummaryEntry
+  summaryentryinput?: SummaryEntryInput
+  summarystrategy?: SummaryStrategy
+  systempolicyview?: SystemPolicyView
+  systemrevisiondiff?: SystemRevisionDiff
+  systemrevisionentry?: SystemRevisionEntry
+  systemrevisionentryinput?: SystemRevisionEntryInput
+  systemsectionref?: SystemSectionRef
   toolcall?: ToolCall
   toolcallrecorder?: ToolCallRecorder
+  toolloadoutitem?: ToolLoadoutItem
   toolprovenance?: ToolProvenance
+  toolresultentry?: ToolResultEntry
+  toolresultentryinput?: ToolResultEntryInput
   toolresultlimits?: ToolResultLimits
+  toolresultoutcome?: ToolResultOutcome
   toolresultprojection?: ToolResultProjection
   toolresultrecorder?: ToolResultRecorder
   toolrunresult?: ToolRunResult
@@ -126,6 +202,8 @@ function describeSurface(input: {
   transport?: Transport
   transportrequest?: TransportRequest
   transportresponse?: TransportResponse
+  userinputentry?: UserInputEntry
+  userinputentryinput?: UserInputEntryInput
   uncoveredbinding?: UncoveredBinding
 }): string {
   return Object.keys(input).join(',')
@@ -134,6 +212,7 @@ function describeSurface(input: {
 describe('package export surface', () => {
   it('keeps exactly the runtime values the package root promises', () => {
     expect(Object.keys(runtime).sort()).toEqual([
+      'ASSISTANT_TEXT_MAX_BYTES',
       'CHART_MAX_BYTES',
       'CHART_MAX_POINTS',
       'CHART_MAX_POINT_CHARS',
@@ -142,15 +221,31 @@ describe('package export surface', () => {
       'CapsetLoadError',
       'DEFAULT_ASSEMBLE_BUDGET',
       'DEFAULT_RESULT_LIMITS',
+      'EVENT_PAYLOAD_MAX_BYTES',
       'EventTranslator',
       'ExtractMissError',
+      'FORBIDDEN_SESSION_ENTRY_FIELDS',
       'MemoryAuditSink',
       'PLACEHOLDER',
       'PathParamMissError',
       'REDACT_MAX_BYTES',
+      'SESSION_ENTRY_FIELD_SENSITIVITY',
+      'SESSION_ENTRY_KINDS',
       'SSE_HEARTBEAT',
+      'SUMMARY_BOUNDARY_CLOSE',
+      'SUMMARY_BOUNDARY_OPEN',
       'SUMMARY_MAX_KEYS',
+      'SUMMARY_STRATEGIES',
+      'SUMMARY_TEXT_MAX_BYTES',
+      'SessionEntryError',
+      'TOOL_ARGUMENTS_MAX_BYTES',
+      'TOOL_RESULT_CHART_MAX_BYTES',
+      'TOOL_RESULT_CHART_MAX_POINTS',
+      'TOOL_RESULT_CHART_MAX_SERIES',
+      'TOOL_RESULT_OUTCOMES',
+      'TOOL_RESULT_TEXT_MAX_BYTES',
       'ToolRegistry',
+      'USER_INPUT_MAX_CHARS',
       'applyExtract',
       'applyMapping',
       'bindingLabel',
@@ -163,25 +258,44 @@ describe('package export surface', () => {
       'confirmationSecretProblem',
       'confirmationSecretState',
       'createAgent',
+      'createAssistantMessageEntry',
       'createFetchTransport',
+      'createSummaryEntry',
+      'createSystemRevisionEntry',
+      'createToolResultEntry',
+      'createUserInputEntry',
       'dataScopeReport',
+      'diffSystemRevision',
       'endpointLabel',
       'fillPath',
       'hashInput',
       'mapValue',
+      'measureProjectionMessagesBytes',
+      'measureSerializedBytes',
       'normalizeConfirmationSecret',
       'placeholdersOf',
       'projectChart',
+      'projectSessionEntries',
       'projectToolResult',
       'readAgentToolDetails',
       'redact',
+      'redactApprovalSummary',
+      'redactArguments',
+      'redactToolProjection',
       'runTool',
+      'sanitizeToolChart',
+      'sanitizeToolResultText',
       'signConfirmation',
       'summarizeOutput',
+      'summaryCoverageClosure',
       'toAgentTool',
       'toModelItems',
+      'toSessionEntryView',
+      'toSessionEntryViews',
       'toSseFrame',
+      'validateEventPayload',
       'validateManifest',
+      'validateSummaryCoverage',
       'verifyConfirmation',
     ])
   })
@@ -197,6 +311,11 @@ describe('package export surface', () => {
       'assemblebudget',
       'assembleoptions',
       'assembleresult',
+      'assistantmessageentry',
+      'assistantmessageentryinput',
+      'assistantprivatestate',
+      'assistanttoolcall',
+      'assistanttoolcallinput',
       'auditevent',
       'auditsink',
       'capsetdiagnostic',
@@ -218,25 +337,57 @@ describe('package export surface', () => {
       'datascopeendpoint',
       'datascopepolicy',
       'datascopereport',
+      'eventpayloadvalidation',
       'fetchtransportoptions',
+      'fieldsensitivity',
+      'fieldsensitivityrow',
+      'forbiddensessionentryfield',
       'inputcheck',
       'inputvalidator',
       'mappingcontext',
       'membercompileinput',
       'missingmember',
+      'namedsystemsession',
       'outputcheck',
       'outputvalidator',
       'pendingverify',
+      'projectionbudget',
+      'projectionconfig',
+      'projectionfailuresignal',
+      'projectionmodelconfig',
+      'projectionresult',
+      'projectionsnapshot',
+      'redactionmaskoptions',
+      'redactionoptions',
       'redactresult',
       'registeredtool',
       'runtimecontext',
       'runtimetask',
       'schemaset',
+      'sessionentry',
+      'sessionentrybase',
+      'sessionentryerrorcode',
+      'sessionentrykind',
       'stepcounter',
+      'summarycoveragecandidate',
+      'summarycoveragevalidation',
+      'summarycoverageviolation',
+      'summaryentry',
+      'summaryentryinput',
+      'summarystrategy',
+      'systempolicyview',
+      'systemrevisiondiff',
+      'systemrevisionentry',
+      'systemrevisionentryinput',
+      'systemsectionref',
       'toolcall',
       'toolcallrecorder',
+      'toolloadoutitem',
       'toolprovenance',
+      'toolresultentry',
+      'toolresultentryinput',
       'toolresultlimits',
+      'toolresultoutcome',
       'toolresultprojection',
       'toolresultrecorder',
       'toolrunresult',
@@ -245,8 +396,10 @@ describe('package export surface', () => {
       'transportrequest',
       'transportresponse',
       'uncoveredbinding',
+      'userinputentry',
+      'userinputentryinput',
     ]
-    expect(known).toHaveLength(55)
+    expect(known).toHaveLength(94)
   })
 
   it('keeps endpointKey out of the package root', () => {
