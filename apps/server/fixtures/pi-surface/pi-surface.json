@@ -1,12 +1,12 @@
 {
   "version": 1,
-  "updatedAt": "2026-12-06",
+  "updatedAt": "2026-12-18",
   "owner": "@eosway/lodestar-server",
   "purpose": "登记服务外壳对 @earendil-works/pi-* 的使用。引擎侧台账见 @eosway/lodestar-runtime。",
   "packages": {
     "@earendil-works/pi-agent-core": {
       "version": "1.10.0",
-      "role": "仅类型：StreamFn",
+      "role": "仅类型：StreamFn、ThinkingLevel",
       "knownRuntimeExports": [
         "Agent",
         "DEFAULT_AGENT_IDENTITY",
@@ -114,8 +114,14 @@
     }
   },
   "boundary": {
-    "allowedFiles": ["src/model.ts", "src/dev/smoke.ts", "src/agent-runner.ts"],
-    "note": "pi 实现只允许出现在 src/model.ts；src/dev/smoke.ts 仅用于本地连通性测试。"
+    "allowedFiles": [
+      "src/model.ts",
+      "src/dev/smoke.ts",
+      "src/agent-runner.ts",
+      "src/run/coordinator/run-coordinator.ts",
+      "src/assembly/coordinator-compose.ts"
+    ],
+    "note": "pi 实现只允许出现在 src/model.ts；src/dev/smoke.ts 仅用于本地连通性测试。src/run/coordinator/run-coordinator.ts 仅类型引用 StreamFn、ThinkingLevel、Api、Model（模型流函数与思考等级选项、模型类型），src/assembly/coordinator-compose.ts 仅类型引用 StreamFn、Api、Model（装配覆盖项与返回值的模型/流函数类型），两处均不调用 pi 运行时导出。"
   },
   "symbols": [
     {
@@ -144,7 +150,7 @@
       "kind": "type",
       "status": "used",
       "purpose": "模型描述对象",
-      "usedAt": ["src/model.ts"],
+      "usedAt": ["src/model.ts", "src/run/coordinator/run-coordinator.ts", "src/assembly/coordinator-compose.ts"],
       "impact": "字段变更会影响模型构造",
       "replaceable": "中"
     },
@@ -154,7 +160,7 @@
       "kind": "type",
       "status": "used",
       "purpose": "模型 API 泛型参数",
-      "usedAt": ["src/model.ts"],
+      "usedAt": ["src/model.ts", "src/run/coordinator/run-coordinator.ts", "src/assembly/coordinator-compose.ts"],
       "impact": "泛型约束变更会影响类型推导",
       "replaceable": "中"
     },
@@ -174,8 +180,18 @@
       "kind": "type",
       "status": "used",
       "purpose": "流函数签名",
-      "usedAt": ["src/model.ts", "src/agent-runner.ts"],
+      "usedAt": ["src/model.ts", "src/agent-runner.ts", "src/run/coordinator/run-coordinator.ts", "src/assembly/coordinator-compose.ts"],
       "impact": "签名变更会影响与引擎的衔接",
+      "replaceable": "中"
+    },
+    {
+      "package": "@earendil-works/pi-agent-core",
+      "symbol": "ThinkingLevel",
+      "kind": "type",
+      "status": "used",
+      "purpose": "思考等级选项类型（协调器透传的 thinkingLevel）",
+      "usedAt": ["src/run/coordinator/run-coordinator.ts"],
+      "impact": "枚举变更会影响思考等级透传与类型推导",
       "replaceable": "中"
     },
     {
