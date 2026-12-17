@@ -1,0 +1,1205 @@
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+
+import type { StreamFn } from '@earendil-works/pi-agent-core'
+import { createAssistantMessageEventStream, type Api, type AssistantMessage, type Model } from '@earendil-works/pi-ai'
+import type { Binding, ToolManifest } from '@eosway/lodestar-capset'
+import {
+  ToolRegistry,
+  projectSessionEntries,
+  type RegisteredTool,
+  type ProjectionSnapshot,
+  type RuntimeContext,
+  type SessionEntry,
+  type Transport,
+} from '@eosway/lodestar-runtime'
+import { afterEach, describe, expect, it } from 'vitest'
+
+import { compose, readSettings, type LoadedCapset, type ServerLogger } from '../src/assembly/index.js'
+import type { EnvSource } from '../src/env/index.js'
+import type { RequestIdentity } from '../src/identity.js'
+import {
+  createRunCoordinator,
+  createStepBudget,
+  RuntimeOperationDispatcher,
+  type CoordinatorBudgets,
+  type CoordinatorRunTrace,
+  type RunCoordinator,
+} from '../src/run/coordinator/index.js'
+import { MemoryRunStore, SqliteRunStore, openRuntimeStore, type RuntimeStore } from '../src/store/index.js'
+
+const ACTOR = 'actor_w2b'
+const T0 = '2026-12-18T00:00:00.000Z'
+const SYSTEM_PROMPT = 'You are the W2b scripted assistant.'
+const MAX_CONTEXT_BYTES = 128_000
+const CONVERSATION = 'conv_w2b'
+
+const IDENTITY: RequestIdentity = {
+  actor: { id: ACTOR, name: 'W2B Actor', permissions: ['alarm:read'], allowR4: false },
+  authorization: 'Bearer w2b-test',
+}
+
+const ZERO_USAGE = {
+  input: 0,
+  output: 0,
+  cacheRead: 0,
+  cacheWrite: 0,
+  totalTokens: 0,
+  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+} as const
+
+const TEST_MODEL: Model<Api> = {
+  id: 'gpt-w2a-scripted',
+  name: 'W2B Scripted Model',
+  api: 'w2a-test-api',
+  provider: 'w2a-test-provider',
+  baseUrl: 'http://127.0.0.1:0',
+  input: ['text'],
+  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+  reasoning: false,
+  contextWindow: MAX_CONTEXT_BYTES,
+  maxTokens: 4096,
+}
+
+const READ_TOOL: RegisteredTool = {
+  manifest: {
+    name: 'alarm.query',
+    kind: 'business.query',
+    title: '查询报警',
+    description: '按条件查询报警列表。',
+    permissions: ['alarm:read'],
+    riskLevel: 'R0',
+    inputSchema: {
+      type: 'object',
+      properties: { q: { type: 'string' } },
+      additionalProperties: true,
+    },
+    executionPlane: 'backend',
+    granularity: 'C2',
+    timeoutMs: 1000,
+    retry: { maxAttempts: 0 },
+    audit: { logInput: true, logOutput: true },
+  } as unknown as ToolManifest,
+  binding: {
+    tool: 'alarm.query',
+    request: { type: 'http', method: 'POST', path: '/api/alert/data/list' },
+  } as unknown as Binding,
+}
+
+const writeTool = {
+  manifest: {
+    name: 'device.add',
+    kind: 'device.command',
+    title: '新增设备',
+    description: '登记一台设备。',
+    permissions: ['alarm:write'],
+    riskLevel: 'R2',
+    inputSchema: { type: 'object' },
+    executionPlane: 'backend',
+    granularity: 'C2',
+    timeoutMs: 1000,
+    retry: { maxAttempts: 0 },
+    audit: { logInput: true, logOutput: true },
+  } as unknown as ToolManifest,
+  binding: {
+    tool: 'device.add',
+    request: { type: 'http', method: 'POST', path: '/api/device/add' },
+  } as unknown as Binding,
+}
+
+function registryWithRead(): ToolRegistry {
+  return new ToolRegistry().register(READ_TOOL)
+}
+
+function fakeCapset(): LoadedCapset {
+  return {
+    kind: 'index',
+    manifest: { name: 'demo', version: '1.0.0' },
+    registry: registryWithRead().register(writeTool),
+    diagnostics: [],
+    members: [{ dir: 'alarm', manifest: { name: 'alarm', version: '1.0.0' }, toolCount: 2 }],
+    dataScopes: { endpoints: [], undeclared: [], global: [], unsourced: [] },
+  } as unknown as LoadedCapset
+}
+
+class TestLogger {
+  level = 'info'
+
+  trace(): void {}
+
+  debug(): void {}
+
+  info(): void {}
+
+  warn(): void {}
+
+  error(): void {}
+
+  fatal(): void {}
+
+  silent(): void {}
+
+  child(): TestLogger {
+    return this
+  }
+}
+
+const baseEnv: EnvSource = {
+  BACKEND_BASE_URL: 'http://backend.test',
+  CAPSET_DIR: '/tmp/capset',
+  MODEL_BASE_URL: 'http://model.test',
+  MODEL_API_KEY: 'model-key',
+  MODEL_ID: TEST_MODEL.id,
+  LODESTAR_SCOPE_POLICY: 'off',
+}
+
+function env(overrides: EnvSource = {}): EnvSource {
+  return { ...baseEnv, ...overrides }
+}
+
+const tempDirs: string[] = []
+
+function tempDbPath(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), `lodestar-${prefix}-`))
+  tempDirs.push(dir)
+  return join(dir, 'runtime.db')
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop() as string
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+  }
+})
+
+function tickingClock(startMs = Date.parse(T0)): () => string {
+  let tick = 0
+  return () => new Date(startMs + tick++ * 1000).toISOString()
+}
+
+function sequentialIds(): (prefix: string) => string {
+  let counter = 0
+  return (prefix) => `${prefix}_${counter++}`
+}
+
+interface TransportHarness {
+  readonly transport: Transport
+  readonly calls: unknown[]
+}
+
+function fakeTransport(data: unknown): TransportHarness {
+  const calls: unknown[] = []
+  const transport: Transport = {
+    async request(request) {
+      calls.push(request)
+      return { status: 200, data }
+    },
+  }
+  return { transport, calls }
+}
+
+type ScriptedStep =
+  | {
+      readonly kind: 'message'
+      readonly content: readonly unknown[]
+      readonly stopReason?: AssistantMessage['stopReason']
+      readonly errorMessage?: string
+      readonly gate?: Promise<void>
+    }
+  | { readonly kind: 'error'; readonly errorMessage: string; readonly gate?: Promise<void> }
+
+interface StreamHarness {
+  readonly streamFn: StreamFn
+  readonly contexts: Array<Record<string, unknown>>
+  readonly streamOptions: unknown[]
+}
+
+function assistantMessage(
+  model: Model<Api>,
+  content: AssistantMessage['content'],
+  stopReason: AssistantMessage['stopReason'],
+  errorMessage?: string
+): AssistantMessage {
+  return {
+    role: 'assistant',
+    content,
+    api: model.api,
+    provider: model.provider,
+    model: model.id,
+    usage: ZERO_USAGE,
+    stopReason,
+    ...(errorMessage === undefined ? {} : { errorMessage }),
+    timestamp: 1_700_000_000_000,
+  }
+}
+
+function scriptedStream(
+  steps: readonly ScriptedStep[],
+  onCall?: (index: number, context: Record<string, unknown>, options: unknown) => void,
+  resolveStep?: (index: number, context: Record<string, unknown>) => ScriptedStep | undefined
+): StreamHarness {
+  const contexts: Array<Record<string, unknown>> = []
+  const streamOptions: unknown[] = []
+  let index = 0
+  const streamFn: StreamFn = (model, context, options) => {
+    const callIndex = index
+    index += 1
+    const contextCopy = JSON.parse(JSON.stringify(context)) as Record<string, unknown>
+    contexts.push(contextCopy)
+    streamOptions.push(options)
+    onCall?.(callIndex, contextCopy, options)
+    const step = resolveStep === undefined ? steps[callIndex] : resolveStep(callIndex, contextCopy)
+    const stream = createAssistantMessageEventStream()
+    const emit = (): void => {
+      if (step === undefined) {
+        const errorMessage = 'scripted stream ran out of steps'
+        const message = assistantMessage(model, [], 'error', errorMessage)
+        stream.push({ type: 'start', partial: message })
+        stream.push({ type: 'error', reason: 'error', error: message })
+        return
+      }
+      if (step.kind === 'error') {
+        const message = assistantMessage(model, [], 'error', step.errorMessage)
+        stream.push({ type: 'start', partial: message })
+        stream.push({ type: 'error', reason: 'error', error: message })
+        return
+      }
+      const stopReason = step.stopReason ?? 'stop'
+      const message = assistantMessage(model, step.content as AssistantMessage['content'], stopReason, step.errorMessage)
+      stream.push({ type: 'start', partial: message })
+      if (stopReason === 'error' || stopReason === 'aborted') {
+        stream.push({ type: 'error', reason: stopReason, error: message })
+        return
+      }
+      stream.push({
+        type: 'done',
+        reason: stopReason === 'length' ? 'length' : stopReason === 'toolUse' ? 'toolUse' : 'stop',
+        message,
+      })
+    }
+    if (step !== undefined && step.gate !== undefined) {
+      void step.gate.then(emit)
+    } else {
+      emit()
+    }
+    return stream
+  }
+  return { streamFn, contexts, streamOptions }
+}
+
+function recordingStore(store: RuntimeStore, written: SessionEntry[]): RuntimeStore {
+  return new Proxy(store, {
+    get(target, prop) {
+      if (prop === 'appendSessionEntry') {
+        return (...args: Parameters<RuntimeStore['appendSessionEntry']>) => {
+          const result = target.appendSessionEntry(...args)
+          written.push(result.entry)
+          return result
+        }
+      }
+      const value = Reflect.get(target, prop, target)
+      return typeof value === 'function' ? (value as (...args: unknown[]) => unknown).bind(target) : value
+    },
+  })
+}
+
+function projectionConfigFor(
+  registry: ToolRegistry,
+  options: { readonly systemPrompt?: string; readonly maxContextBytes?: number } = {}
+): Parameters<typeof projectSessionEntries>[1] {
+  return {
+    systemSections: [{ id: 'base', order: 0, content: options.systemPrompt ?? SYSTEM_PROMPT }],
+    toolLoadout: registry.values().map((tool) => ({
+      name: tool.manifest.name,
+      kind: tool.manifest.kind,
+      description: tool.manifest.description,
+      parameters: tool.manifest.inputSchema,
+    })),
+    budget: { maxContextBytes: options.maxContextBytes ?? MAX_CONTEXT_BYTES },
+    model: { model: TEST_MODEL.id, provider: String(TEST_MODEL.provider), api: String(TEST_MODEL.api) },
+  }
+}
+
+function snapshotFor(entries: readonly SessionEntry[], registry: ToolRegistry): ProjectionSnapshot {
+  const projected = projectSessionEntries(entries, projectionConfigFor(registry))
+  if (projected.kind !== 'complete') throw new Error(`projection failed: ${projected.kind}`)
+  return projected.snapshot
+}
+
+function expectCaptureMatches(
+  capture: {
+    readonly messages: readonly unknown[]
+    readonly tools: readonly unknown[]
+    readonly system: string
+    readonly model: { readonly id: string; readonly provider: string; readonly api: string }
+  },
+  snapshot: ProjectionSnapshot
+): void {
+  expect(capture.messages).toEqual(snapshot.messages)
+  expect(capture.tools).toEqual(snapshot.tools)
+  expect(capture.system).toBe(snapshot.system)
+  expect(capture.model).toEqual({
+    id: snapshot.model.model,
+    provider: snapshot.model.provider,
+    api: snapshot.model.api,
+  })
+}
+
+function traceOf(coordinator: RunCoordinator, runId: string): CoordinatorRunTrace {
+  const trace = coordinator.getTrace(runId)
+  if (trace === undefined) throw new Error(`missing trace for ${runId}`)
+  return trace
+}
+
+interface CoordinatorHarnessOptions {
+  readonly registry?: ToolRegistry
+  readonly transportData?: unknown
+  readonly budgets?: CoordinatorBudgets
+  readonly path?: string
+  readonly maxContextBytes?: number
+}
+
+interface CoordinatorHarness {
+  readonly raw: RuntimeStore
+  readonly store: RuntimeStore
+  readonly written: SessionEntry[]
+  readonly coordinator: RunCoordinator
+  readonly transportCalls: unknown[]
+}
+
+function createHarness(prefix: string, script: StreamHarness, options: CoordinatorHarnessOptions = {}): CoordinatorHarness {
+  const path = options.path ?? tempDbPath(prefix)
+  const raw = openRuntimeStore(path)
+  const written: SessionEntry[] = []
+  const store = recordingStore(raw, written)
+  const registry = options.registry ?? registryWithRead()
+  const transport = fakeTransport(options.transportData ?? { code: 0, data: { items: [{ id: 'a1' }] } })
+  const coordinator = createRunCoordinator({
+    store,
+    registry,
+    createTransport: () => transport.transport,
+    model: TEST_MODEL,
+    streamFn: script.streamFn,
+    systemPrompt: SYSTEM_PROMPT,
+    maxContextBytes: options.maxContextBytes ?? MAX_CONTEXT_BYTES,
+    now: tickingClock(),
+    generateId: sequentialIds(),
+    ...(options.budgets === undefined ? {} : { budgets: options.budgets }),
+  })
+  return { raw, store, written, coordinator, transportCalls: transport.calls }
+}
+
+function nonTerminalCount(path: string, conversationId: string): number {
+  const db = new DatabaseSync(path)
+  try {
+    const row = db
+      .prepare(`SELECT COUNT(*) AS c FROM runtime_runs WHERE conversation_id = ? AND status NOT IN ('completed', 'failed', 'cancelled')`)
+      .get(conversationId) as { c: number }
+    return row.c
+  } finally {
+    db.close()
+  }
+}
+
+describe('W2b coordinator: ordinary execution paths', () => {
+  it('commits one completed run for a plain question and round-trips every written entry', async () => {
+    const script = scriptedStream([{ kind: 'message', content: [{ type: 'text', text: 'Hello from the scripted model.' }], stopReason: 'stop' }])
+    const harness = createHarness('w2b-qa', script)
+    try {
+      const submitted = harness.coordinator.submit({
+        identity: IDENTITY,
+        conversationId: CONVERSATION,
+        text: 'Hello?',
+        runId: 'run_qa',
+      })
+      const created = await submitted.created
+      expect(created.status).toBe('queued')
+      const terminal = await submitted.completed
+      expect(terminal.status).toBe('completed')
+      expect(terminal.answer).toBe('Hello from the scripted model.')
+      await harness.coordinator.drain()
+
+      const internal = harness.raw.listConversationEntriesInternalForActor(ACTOR, CONVERSATION)
+      expect(internal.entries.map((entry) => entry.kind)).toEqual(['user_input', 'assistant_message'])
+      expect(harness.written).toHaveLength(2)
+      expect(internal.entries).toEqual(harness.written)
+      expect(harness.raw.listOperations(ACTOR, 'run_qa')).toHaveLength(0)
+      expect(harness.raw.listAudits(ACTOR, 'run_qa')).toHaveLength(0)
+
+      const trace = traceOf(harness.coordinator, 'run_qa')
+      expect(trace.driverRuns).toBe(1)
+      expect(trace.modelStepRetries).toBe(0)
+      expect(trace.modelRequests).toHaveLength(1)
+      expectCaptureMatches(trace.modelRequests[0]!, snapshotFor([internal.entries[0]!], registryWithRead()))
+
+      const events = harness.raw.readRunEvents(ACTOR, 'run_qa').events
+      expect(events.map((event) => event.seq)).toEqual(events.map((_, index) => index + 1))
+      expect(events[0]?.type).toBe('run.status')
+      expect(events.at(-1)?.type).toBe('run.finished')
+      expect(events.at(-1)?.payload).toMatchObject({ status: 'completed', answer: 'Hello from the scripted model.' })
+      const snapshot = harness.raw.getRunSnapshot(ACTOR, 'run_qa')
+      expect(snapshot.run.status).toBe('completed')
+      expect(snapshot.lastEventSeq).toBe(events.length)
+    } finally {
+      harness.raw.close()
+    }
+  })
+
+  it('runs multiple ordinary tool rounds in one run and matches every pi model request to the pure projection', async () => {
+    const path = tempDbPath('w2b-tools')
+    const rawRef = openRuntimeStore(path)
+    let statusDuringSecondRequest: string | undefined
+    const script = scriptedStream(
+      [
+        {
+          kind: 'message',
+          content: [
+            { type: 'thinking', thinking: 'hidden-chain-should-not-reach-model-request' },
+            { type: 'text', text: 'Let me check the alarms.' },
+            { type: 'toolCall', id: 'call_1', name: 'alarm.query', arguments: { q: 'smoke' } },
+          ],
+          stopReason: 'toolUse',
+        },
+        { kind: 'message', content: [{ type: 'text', text: 'Final answer from tool.' }], stopReason: 'stop' },
+      ],
+      (index) => {
+        if (index === 1) statusDuringSecondRequest = rawRef.getRun(ACTOR, 'run_multi').status
+      }
+    )
+    const written: SessionEntry[] = []
+    const store = recordingStore(rawRef, written)
+    const registry = registryWithRead()
+    const transport = fakeTransport({ code: 0, data: { items: [{ id: 'a1' }] } })
+    const coordinator = createRunCoordinator({
+      store,
+      registry,
+      createTransport: () => transport.transport,
+      model: TEST_MODEL,
+      streamFn: script.streamFn,
+      systemPrompt: SYSTEM_PROMPT,
+      maxContextBytes: MAX_CONTEXT_BYTES,
+      now: tickingClock(),
+      generateId: sequentialIds(),
+    })
+    try {
+      const submitted = coordinator.submit({
+        identity: IDENTITY,
+        conversationId: CONVERSATION,
+        text: 'Check the smoke alarm.',
+        runId: 'run_multi',
+      })
+      const terminal = await submitted.completed
+      await coordinator.drain()
+
+      expect(terminal.status).toBe('completed')
+      expect(terminal.answer).toBe('Final answer from tool.')
+      expect(statusDuringSecondRequest).toBe('running')
+      const trace = traceOf(coordinator, 'run_multi')
+      expect(trace.driverRuns).toBe(2)
+      expect(trace.modelStepRetries).toBe(0)
+      expect(trace.modelRequests).toHaveLength(2)
+      expect(script.contexts).toHaveLength(2)
+
+      // 多轮：driver 首个 turn 返回后 run 仍 running，终态只由协调器在最后一个 turn 提交。
+      const events = rawRef.readRunEvents(ACTOR, 'run_multi').events
+      expect(events.map((event) => event.seq)).toEqual(events.map((_, index) => index + 1))
+      const finished = events.filter((event) => event.type === 'run.finished')
+      expect(finished).toHaveLength(1)
+      expect(finished[0]).toBe(events.at(-1))
+      expect(finished[0]?.payload).toMatchObject({ status: 'completed', answer: 'Final answer from tool.' })
+
+      // 普通工具经统一分发器执行一次，Operation 走 W1c CAS 领取/结算。
+      expect(transport.calls).toHaveLength(1)
+      const operations = rawRef.listOperations(ACTOR, 'run_multi')
+      expect(operations).toHaveLength(1)
+      const operation = operations[0]!
+      expect(operation.toolName).toBe('alarm.query')
+      expect(operation.toolKind).toBe('business.query')
+      expect(operation.riskLevel).toBe('R0')
+      expect(operation.status).toBe('succeeded')
+      expect(operation.outcome?.kind).toBe('succeeded')
+      if (operation.outcome?.kind === 'succeeded') {
+        expect(operation.outcome.outbound).toBe(true)
+        expect(operation.outcome.auditId).toBeDefined()
+        expect(operation.outcome.result?.summary).toContain('a1')
+      }
+
+      // 新审计只写 W1c 聚合审计表，带 outbound/ok 与采样输入输出。
+      const audits = rawRef.listAudits(ACTOR, 'run_multi')
+      expect(audits).toHaveLength(1)
+      const audit = audits[0]!
+      expect(audit).toMatchObject({
+        runId: 'run_multi',
+        operationId: operation.id,
+        inputVersion: 1,
+        actorId: ACTOR,
+        tool: 'alarm.query',
+        toolKind: 'business.query',
+        riskLevel: 'R0',
+        outbound: true,
+        ok: true,
+        providerCallId: 'call_1',
+      })
+      expect(audit.input?.value).toEqual({ q: 'smoke' })
+      expect(audit.output?.mode).toBe('full')
+      expect(JSON.stringify(audit.output?.value)).toContain('a1')
+      if (operation.outcome?.kind === 'succeeded') expect(audit.id).toBe(operation.outcome.auditId)
+
+      // D2：协调器写入的每一条 SessionEntry 与内部读回深度相等；隐藏推理仅留在内部条目。
+      const internal = rawRef.listConversationEntriesInternalForActor(ACTOR, CONVERSATION).entries
+      expect(written.map((entry) => entry.kind)).toEqual(['user_input', 'assistant_message', 'tool_result', 'assistant_message'])
+      expect(internal).toEqual(written)
+      expect(internal).toHaveLength(4)
+      const assistantCallEntry = internal[1]!
+      expect(assistantCallEntry.kind).toBe('assistant_message')
+      if (assistantCallEntry.kind === 'assistant_message') {
+        expect(assistantCallEntry.text).toBe('Let me check the alarms.')
+        expect(assistantCallEntry.privateState?.reasoning).toBe('hidden-chain-should-not-reach-model-request')
+        expect(assistantCallEntry.toolCalls).toHaveLength(1)
+        expect(assistantCallEntry.toolCalls[0]).toMatchObject({
+          operationId: operation.id,
+          toolCallId: 'call_1',
+          toolName: 'alarm.query',
+          toolKind: 'business.query',
+          arguments: { q: 'smoke' },
+        })
+      }
+      const toolResultEntry = internal[2]!
+      expect(toolResultEntry.kind).toBe('tool_result')
+      if (toolResultEntry.kind === 'tool_result') {
+        expect(toolResultEntry.operationId).toBe(operation.id)
+        expect(toolResultEntry.status).toBe('succeeded')
+        expect(toolResultEntry.isError).toBe(false)
+        expect(toolResultEntry.text).toContain('a1')
+      }
+
+      // D.5③：真实进入 pi 的请求输入（messages/tools/system/model）与 W1b 纯投影快照逐字一致。
+      expectCaptureMatches(trace.modelRequests[0]!, snapshotFor([internal[0]!], registry))
+      expectCaptureMatches(trace.modelRequests[1]!, snapshotFor([internal[0]!, internal[1]!, internal[2]!], registry))
+      const secondRequestJson = JSON.stringify(trace.modelRequests[1])
+      expect(secondRequestJson).not.toContain('hidden-chain-should-not-reach-model-request')
+    } finally {
+      rawRef.close()
+    }
+  })
+
+  it('retries a transient model error from the last committed state within the host step budget', async () => {
+    const script = scriptedStream([
+      { kind: 'error', errorMessage: '503 service unavailable' },
+      { kind: 'message', content: [{ type: 'text', text: 'Recovered after transient error.' }], stopReason: 'stop' },
+    ])
+    const harness = createHarness('w2b-retry', script, {
+      budgets: { transportRetries: 2, maxModelStepRetries: 1, maxCompressionAttempts: 1 },
+    })
+    try {
+      const submitted = harness.coordinator.submit({
+        identity: IDENTITY,
+        conversationId: CONVERSATION,
+        text: 'Retry once.',
+        runId: 'run_retry',
+      })
+      const terminal = await submitted.completed
+      await harness.coordinator.drain()
+
+      expect(terminal.status).toBe('completed')
+      expect(terminal.answer).toBe('Recovered after transient error.')
+      const trace = traceOf(harness.coordinator, 'run_retry')
+      expect(trace.driverRuns).toBe(2)
+      expect(trace.modelStepRetries).toBe(1)
+      expect(trace.modelRequests).toHaveLength(2)
+      expect(trace.lastModelStop).toEqual({ stopReason: 'error', errorMessage: '503 service unavailable' })
+      // 两层预算分离：pi-ai 传输重试由 stream options 约束，宿主步骤重试由协调器约束。
+      expect(script.streamOptions).toHaveLength(2)
+      for (const options of script.streamOptions) {
+        expect(options).toMatchObject({ maxRetries: 2 })
+      }
+      // 重试从最后已提交状态继续：两次请求的上下文完全相同，用户输入不重复写入，也无未提交的半成品助手条目。
+      expect(script.contexts[1]).toEqual(script.contexts[0])
+      const internal = harness.raw.listConversationEntriesInternalForActor(ACTOR, CONVERSATION).entries
+      expect(internal.map((entry) => entry.kind)).toEqual(['user_input', 'assistant_message'])
+      expect(internal).toEqual(harness.written)
+      expect(harness.transportCalls).toHaveLength(0)
+    } finally {
+      harness.raw.close()
+    }
+  })
+
+  it('does not treat a tool-free retryable error as completed when the host retry budget is zero', async () => {
+    const script = scriptedStream([{ kind: 'error', errorMessage: '429 rate limit exceeded' }])
+    const harness = createHarness('w2b-retry-zero', script, {
+      budgets: { transportRetries: 0, maxModelStepRetries: 0, maxCompressionAttempts: 1 },
+    })
+    try {
+      const submitted = harness.coordinator.submit({
+        identity: IDENTITY,
+        conversationId: CONVERSATION,
+        text: 'Fail now.',
+        runId: 'run_retry_zero',
+      })
+      const terminal = await submitted.completed
+      await harness.coordinator.drain()
+      expect(terminal.status).toBe('failed')
+      expect(terminal.failure).toEqual({ code: 'RATE_LIMITED', message: '429 rate limit exceeded', retryable: false })
+      const trace = traceOf(harness.coordinator, 'run_retry_zero')
+      expect(trace.driverRuns).toBe(1)
+      expect(trace.modelStepRetries).toBe(0)
+    } finally {
+      harness.raw.close()
+    }
+  })
+
+  it('fails non-retryable authorization errors without spending the host retry budget', async () => {
+    const script = scriptedStream([{ kind: 'error', errorMessage: '401 unauthorized: invalid api key' }])
+    const harness = createHarness('w2b-auth', script, {
+      budgets: { transportRetries: 1, maxModelStepRetries: 3, maxCompressionAttempts: 1 },
+    })
+    try {
+      const submitted = harness.coordinator.submit({
+        identity: IDENTITY,
+        conversationId: CONVERSATION,
+        text: 'Auth fail.',
+        runId: 'run_auth',
+      })
+      const terminal = await submitted.completed
+      await harness.coordinator.drain()
+      expect(terminal.status).toBe('failed')
+      expect(terminal.failure).toMatchObject({ code: 'UPSTREAM_UNAUTHORIZED', retryable: false })
+      const trace = traceOf(harness.coordinator, 'run_auth')
+      expect(trace.driverRuns).toBe(1)
+      expect(trace.modelStepRetries).toBe(0)
+    } finally {
+      harness.raw.close()
+    }
+  })
+
+  it('never replays a determined tool result when a later model step fails with a retryable error', async () => {
+    const script = scriptedStream([], undefined, (index, context) => {
+      if (index === 0) {
+        return {
+          kind: 'message',
+          content: [{ type: 'toolCall', id: 'call_1', name: 'alarm.query', arguments: { q: 'smoke' } }],
+          stopReason: 'toolUse',
+        }
+      }
+      if (index === 1) return { kind: 'error', errorMessage: '503 service unavailable' }
+      // 只有从「最后已提交状态」（含 assistant toolCall + tool_result）重试的请求才看得到 a1；
+      // 若重试回到旧投影、丢失已确定结果，模型会再次要求同一个工具。
+      if (JSON.stringify(context.messages).includes('a1')) {
+        return { kind: 'message', content: [{ type: 'text', text: 'Recovered after committed tool.' }], stopReason: 'stop' }
+      }
+      return {
+        kind: 'message',
+        content: [{ type: 'toolCall', id: 'call_2', name: 'alarm.query', arguments: { q: 'smoke' } }],
+        stopReason: 'toolUse',
+      }
+    })
+    const harness = createHarness('w2b-no-replay', script, {
+      budgets: { transportRetries: 0, maxModelStepRetries: 2, maxCompressionAttempts: 1 },
+    })
+    try {
+      const submitted = harness.coordinator.submit({
+        identity: IDENTITY,
+        conversationId: CONVERSATION,
+        text: 'Use a tool, then fail.',
+        runId: 'run_no_replay',
+      })
+      const terminal = await submitted.completed
+      await harness.coordinator.drain()
+      expect(terminal.status).toBe('completed')
+      expect(terminal.answer).toBe('Recovered after committed tool.')
+      const trace = traceOf(harness.coordinator, 'run_no_replay')
+      expect(trace.driverRuns).toBe(3)
+      expect(trace.modelStepRetries).toBe(1)
+      expect(trace.modelRequests).toHaveLength(3)
+      expect(harness.transportCalls).toHaveLength(1)
+      expect(harness.raw.listOperations(ACTOR, 'run_no_replay')).toHaveLength(1)
+      const internal = harness.raw.listConversationEntriesInternalForActor(ACTOR, CONVERSATION).entries
+      expect(internal.map((entry) => entry.kind)).toEqual(['user_input', 'assistant_message', 'tool_result', 'assistant_message'])
+      // 重试请求与「最后已提交状态」的纯投影逐字一致（含已确定工具结果），因此不会重放工具。
+      expectCaptureMatches(trace.modelRequests[2]!, snapshotFor(internal.slice(0, 3), registryWithRead()))
+    } finally {
+      harness.raw.close()
+    }
+  })
+
+  it('fails explicitly with CONTEXT_OVERFLOW when projection needs a summary and records the compression attempt', async () => {
+    const path = tempDbPath('w2b-compress')
+    const raw = openRuntimeStore(path)
+    const script = scriptedStream([{ kind: 'message', content: [{ type: 'text', text: 'must not be called' }] }])
+    const transport = fakeTransport({ code: 0, data: {} })
+    const coordinator = createRunCoordinator({
+      store: raw,
+      registry: registryWithRead(),
+      createTransport: () => transport.transport,
+      model: TEST_MODEL,
+      streamFn: script.streamFn,
+      systemPrompt: SYSTEM_PROMPT,
+      maxContextBytes: 200,
+      now: tickingClock(),
+      generateId: sequentialIds(),
+    })
+    try {
+      // 已有历史 user 输入足以让下一次投影超预算：W2b 没有摘要器，只能记账并显式失败。
+      raw.appendSessionEntry(ACTOR, {
+        id: 'entry_seed_1',
+        conversationId: CONVERSATION,
+        createdAt: T0,
+        kind: 'user_input',
+        text: `seeded history ${'x'.repeat(240)}`,
+      })
+      const submitted = coordinator.submit({
+        identity: IDENTITY,
+        conversationId: CONVERSATION,
+        text: 'new input that exceeds the tiny budget',
+        runId: 'run_compress',
+      })
+      const terminal = await submitted.completed
+      await coordinator.drain()
+      expect(terminal.status).toBe('failed')
+      expect(terminal.failure).toMatchObject({ code: 'CONTEXT_OVERFLOW', retryable: false })
+      expect(terminal.failure?.message).toContain('context requires summary')
+      const trace = traceOf(coordinator, 'run_compress')
+      expect(trace.compressionAttempts).toBe(1)
+      expect(trace.driverRuns).toBe(0)
+      expect(trace.modelRequests).toHaveLength(0)
+      expect(script.contexts).toHaveLength(0)
+      const entries = raw.listConversationEntriesInternalForActor(ACTOR, CONVERSATION).entries
+      expect(entries.map((entry) => entry.kind)).toEqual(['user_input', 'user_input'])
+      const events = raw.readRunEvents(ACTOR, 'run_compress').events
+      expect(events.map((event) => event.seq)).toEqual(events.map((_, index) => index + 1))
+      expect(events.at(-1)?.type).toBe('run.finished')
+      expect(events.at(-1)?.payload).toMatchObject({ status: 'failed' })
+    } finally {
+      raw.close()
+    }
+  })
+
+  it('cancels a run whose signal is already aborted without calling the driver or writing an answer', async () => {
+    const script = scriptedStream([{ kind: 'message', content: [{ type: 'text', text: 'must not be called' }] }])
+    const harness = createHarness('w2b-aborted', script)
+    try {
+      const controller = new AbortController()
+      controller.abort()
+      const submitted = harness.coordinator.submit({
+        identity: IDENTITY,
+        conversationId: CONVERSATION,
+        text: 'Cancel me before starting.',
+        runId: 'run_aborted',
+        signal: controller.signal,
+      })
+      const terminal = await submitted.completed
+      await harness.coordinator.drain()
+      expect(terminal.status).toBe('cancelled')
+      expect(terminal.answer).toBeUndefined()
+      const trace = traceOf(harness.coordinator, 'run_aborted')
+      expect(trace.driverRuns).toBe(0)
+      expect(trace.modelRequests).toHaveLength(0)
+      expect(script.contexts).toHaveLength(0)
+      expect(harness.transportCalls).toHaveLength(0)
+      const internal = harness.raw.listConversationEntriesInternalForActor(ACTOR, CONVERSATION).entries
+      expect(internal.map((entry) => entry.kind)).toEqual(['user_input'])
+      expect(internal).toEqual(harness.written)
+      const events = harness.raw.readRunEvents(ACTOR, 'run_aborted').events
+      expect(events.at(-1)?.type).toBe('run.finished')
+      expect(events.at(-1)?.payload).toMatchObject({ status: 'cancelled' })
+    } finally {
+      harness.raw.close()
+    }
+  })
+
+  it('routes confirmation-required tools to the host, never calls runTool, and fails without creating an operation', async () => {
+    const confirmTool: RegisteredTool = {
+      manifest: {
+        ...(READ_TOOL.manifest as unknown as Record<string, unknown>),
+        name: 'device.add',
+        kind: 'device.command',
+        title: '新增设备',
+        description: '需要人工确认的写工具。',
+        permissions: ['alarm:write'],
+        riskLevel: 'R2',
+        confirmation: { required: true, ttlSeconds: 60 },
+        idempotency: { required: true },
+        audit: { logInput: true, logOutput: true },
+      } as unknown as ToolManifest,
+      binding: {
+        tool: 'device.add',
+        request: { type: 'http', method: 'POST', path: '/api/device/add' },
+      } as unknown as Binding,
+    }
+    const registry = new ToolRegistry().register(confirmTool)
+    const script = scriptedStream([
+      {
+        kind: 'message',
+        content: [{ type: 'toolCall', id: 'call_confirm', name: 'device.add', arguments: { sn: 'SN-1' } }],
+        stopReason: 'toolUse',
+      },
+    ])
+    const harness = createHarness('w2b-host', script, { registry })
+    try {
+      const submitted = harness.coordinator.submit({
+        identity: { ...IDENTITY, actor: { ...IDENTITY.actor, permissions: ['alarm:read', 'alarm:write'] } },
+        conversationId: CONVERSATION,
+        text: 'Add a device.',
+        runId: 'run_host_required',
+      })
+      const terminal = await submitted.completed
+      await harness.coordinator.drain()
+      expect(terminal.status).toBe('failed')
+      expect(terminal.failure).toMatchObject({ code: 'CONFIRMATION_REQUIRED', retryable: false })
+      expect(harness.transportCalls).toHaveLength(0)
+      const trace = traceOf(harness.coordinator, 'run_host_required')
+      expect(trace.driverRuns).toBe(1)
+      expect(trace.modelRequests).toHaveLength(1)
+      expect(harness.raw.listOperations(ACTOR, 'run_host_required')).toHaveLength(0)
+      const entries = harness.raw.listConversationEntriesInternalForActor(ACTOR, CONVERSATION).entries
+      expect(entries.map((entry) => entry.kind)).toEqual(['user_input', 'assistant_message'])
+      const events = harness.raw.readRunEvents(ACTOR, 'run_host_required').events
+      expect(events.at(-1)?.type).toBe('run.finished')
+      expect(events.at(-1)?.payload).toMatchObject({ status: 'failed' })
+    } finally {
+      harness.raw.close()
+    }
+  })
+})
+
+describe('W2b coordinator: per-conversation execution slot', () => {
+  it('queues a second input as an independent run until the active run reaches a terminal state', async () => {
+    let releaseFirst: (() => void) | undefined
+    const gate = new Promise<void>((resolve) => {
+      releaseFirst = resolve
+    })
+    let firstCallStartedResolve: (() => void) | undefined
+    const firstCallStarted = new Promise<void>((resolve) => {
+      firstCallStartedResolve = resolve
+    })
+    const script = scriptedStream(
+      [
+        { kind: 'message', content: [{ type: 'text', text: 'Answer one.' }], stopReason: 'stop', gate },
+        { kind: 'message', content: [{ type: 'text', text: 'Answer two.' }], stopReason: 'stop' },
+      ],
+      (index) => {
+        if (index === 0) firstCallStartedResolve?.()
+      }
+    )
+    const path = tempDbPath('w2b-queue')
+    const raw = openRuntimeStore(path)
+    const registry = registryWithRead()
+    const transport = fakeTransport({ code: 0, data: {} })
+    const coordinator = createRunCoordinator({
+      store: raw,
+      registry,
+      createTransport: () => transport.transport,
+      model: TEST_MODEL,
+      streamFn: script.streamFn,
+      systemPrompt: SYSTEM_PROMPT,
+      maxContextBytes: MAX_CONTEXT_BYTES,
+      now: tickingClock(),
+      generateId: sequentialIds(),
+    })
+    const first = coordinator.submit({
+      identity: IDENTITY,
+      conversationId: CONVERSATION,
+      text: 'first input',
+      runId: 'run_q1',
+    })
+    try {
+      await first.created
+      await firstCallStarted
+      expect(raw.getRun(ACTOR, 'run_q1').status).toBe('running')
+
+      const second = coordinator.submit({
+        identity: IDENTITY,
+        conversationId: CONVERSATION,
+        text: 'second input',
+        runId: 'run_q2',
+      })
+      let secondCreated = false
+      void second.created.then(
+        () => {
+          secondCreated = true
+        },
+        () => {
+          secondCreated = true
+        }
+      )
+      await new Promise((resolve) => setTimeout(resolve, 25))
+      expect(secondCreated).toBe(false)
+      expect(() => raw.getRun(ACTOR, 'run_q2')).toThrow()
+      expect(nonTerminalCount(path, CONVERSATION)).toBe(1)
+      expect(raw.getRun(ACTOR, 'run_q1').status).toBe('running')
+
+      releaseFirst?.()
+      const firstTerminal = await first.completed
+      expect(firstTerminal.status).toBe('completed')
+      expect(firstTerminal.answer).toBe('Answer one.')
+      const secondCreatedRun = await second.created
+      expect(secondCreatedRun.id).toBe('run_q2')
+      const secondTerminal = await second.completed
+      expect(secondTerminal.status).toBe('completed')
+      expect(secondTerminal.answer).toBe('Answer two.')
+      await coordinator.drain()
+
+      expect(nonTerminalCount(path, CONVERSATION)).toBe(0)
+      const run1 = raw.getRun(ACTOR, 'run_q1')
+      const run2 = raw.getRun(ACTOR, 'run_q2')
+      expect(run1.id).toBe('run_q1')
+      expect(run2.id).toBe('run_q2')
+      expect(run1.endedAt).toBeDefined()
+      expect(run2.createdAt).toBeDefined()
+      expect(Date.parse(run2.createdAt)).toBeGreaterThanOrEqual(Date.parse(run1.endedAt!))
+
+      const internal = raw.listConversationEntriesInternalForActor(ACTOR, CONVERSATION).entries
+      expect(internal.map((entry) => [entry.kind, entry.runId])).toEqual([
+        ['user_input', 'run_q1'],
+        ['assistant_message', 'run_q1'],
+        ['user_input', 'run_q2'],
+        ['assistant_message', 'run_q2'],
+      ])
+
+      // 第二个 run 从完整会话投影：能看到前一个 run 的已提交问答，且模型输入仍与纯投影逐字一致。
+      const trace2 = traceOf(coordinator, 'run_q2')
+      expect(trace2.driverRuns).toBe(1)
+      expectCaptureMatches(trace2.modelRequests[0]!, snapshotFor(internal.slice(0, 3), registry))
+      const requestText = JSON.stringify(trace2.modelRequests[0]?.messages)
+      expect(requestText).toContain('Answer one.')
+      expect(requestText).toContain('second input')
+
+      const events1 = raw.readRunEvents(ACTOR, 'run_q1').events
+      const events2 = raw.readRunEvents(ACTOR, 'run_q2').events
+      for (const events of [events1, events2]) {
+        expect(events.map((event) => event.seq)).toEqual(events.map((_, index) => index + 1))
+        expect(events.filter((event) => event.type === 'run.finished')).toHaveLength(1)
+        expect(events.at(-1)?.type).toBe('run.finished')
+      }
+    } finally {
+      releaseFirst?.()
+      await first.completed.catch(() => undefined)
+      await coordinator.drain().catch(() => undefined)
+      raw.close()
+    }
+  })
+})
+
+describe('W2b dispatcher: E4 strategy mapping and ordinary classification', () => {
+  function makeOperation(store: RuntimeStore, runId: string, opId: string): void {
+    store.createRun(ACTOR, { id: runId, createdAt: T0 })
+    store.createOperation(ACTOR, {
+      id: opId,
+      runId,
+      toolName: 'alarm.query',
+      toolKind: 'business.query',
+      riskLevel: 'R0',
+      status: 'ready',
+      argsRaw: { q: 'smoke' },
+      createdAt: T0,
+    })
+  }
+
+  it('maps only a running run to TaskStatus Running and never calls runTool for a non-running run', async () => {
+    const path = tempDbPath('w2b-e4')
+    const store = openRuntimeStore(path)
+    try {
+      makeOperation(store, 'run_e4_queued', 'op_e4_queued')
+      const transport = fakeTransport({ code: 0, data: { items: [{ id: 'a1' }] } })
+      const observed: RuntimeContext[] = []
+      const makeDispatcher = (runId: string): RuntimeOperationDispatcher =>
+        new RuntimeOperationDispatcher({
+          store,
+          actorId: ACTOR,
+          identity: IDENTITY,
+          runId,
+          registry: registryWithRead(),
+          transport: transport.transport,
+          steps: createStepBudget(),
+          newId: (prefix) => `${prefix}_e4`,
+          clock: tickingClock(),
+          onContext: (context) => observed.push(context),
+        })
+
+      const queuedResult = await makeDispatcher('run_e4_queued').dispatch({
+        operationId: 'op_e4_queued',
+        inputVersion: 1,
+        caller: 'host_dispatch',
+        toolCallId: 'call_e4_queued',
+      })
+      expect(queuedResult.outcome).toBe('not_dispatched')
+      if (queuedResult.outcome === 'not_dispatched') {
+        expect(queuedResult.outbound).toBe(false)
+        expect(queuedResult.reason).toBe('NOT_ELIGIBLE')
+      }
+      expect(transport.calls).toHaveLength(0)
+      expect(observed).toHaveLength(0)
+      expect(store.getOperation(ACTOR, 'run_e4_queued', 'op_e4_queued').status).toBe('ready')
+
+      // 终态 run 同样不得进入 runTool。
+      makeOperation(store, 'run_e4_done', 'op_e4_done')
+      store.updateRunStatus(ACTOR, 'run_e4_done', { status: 'cancelled', at: T0 })
+      const doneResult = await makeDispatcher('run_e4_done').dispatch({
+        operationId: 'op_e4_done',
+        inputVersion: 1,
+        caller: 'host_dispatch',
+      })
+      expect(doneResult.outcome).toBe('not_dispatched')
+      expect(transport.calls).toHaveLength(0)
+      expect(observed).toHaveLength(0)
+      expect(store.getOperation(ACTOR, 'run_e4_done', 'op_e4_done').status).toBe('ready')
+
+      // 只有 running → Running：任务适配入参是 Running，且不回写 run.status。
+      makeOperation(store, 'run_e4_running', 'op_e4_running')
+      store.updateRunStatus(ACTOR, 'run_e4_running', { status: 'running', at: T0 })
+      const runningResult = await makeDispatcher('run_e4_running').dispatch({
+        operationId: 'op_e4_running',
+        inputVersion: 1,
+        caller: 'host_dispatch',
+        toolCallId: 'call_e4_running',
+      })
+      expect(runningResult.outcome).toBe('succeeded')
+      expect(transport.calls).toHaveLength(1)
+      expect(observed).toHaveLength(1)
+      const context = observed[0]!
+      expect(context.task.status).toBe('Running')
+      expect(context.statusProvider?.()).toBe('Running')
+      expect(context.task.id).toBe('run_e4_running')
+      expect(store.getRun(ACTOR, 'run_e4_running').status).toBe('running')
+      expect(store.getOperation(ACTOR, 'run_e4_running', 'op_e4_running').status).toBe('succeeded')
+    } finally {
+      store.close()
+    }
+  })
+
+  it('does not dispatch a stale inputVersion or an already claimed operation', async () => {
+    const path = tempDbPath('w2b-e4-cas')
+    const store = openRuntimeStore(path)
+    try {
+      makeOperation(store, 'run_e4_cas', 'op_e4_cas')
+      store.updateRunStatus(ACTOR, 'run_e4_cas', { status: 'running', at: T0 })
+      const transport = fakeTransport({ code: 0, data: {} })
+      const dispatcher = new RuntimeOperationDispatcher({
+        store,
+        actorId: ACTOR,
+        identity: IDENTITY,
+        runId: 'run_e4_cas',
+        registry: registryWithRead(),
+        transport: transport.transport,
+        steps: createStepBudget(),
+        newId: (prefix) => `${prefix}_cas`,
+        clock: tickingClock(),
+      })
+      const stale = await dispatcher.dispatch({ operationId: 'op_e4_cas', inputVersion: 2, caller: 'host_dispatch' })
+      expect(stale.outcome).toBe('not_dispatched')
+      if (stale.outcome === 'not_dispatched') expect(stale.reason).toBe('INPUT_VERSION_MISMATCH')
+      expect(transport.calls).toHaveLength(0)
+      expect(store.getOperation(ACTOR, 'run_e4_cas', 'op_e4_cas').status).toBe('ready')
+
+      store.claimOperation(ACTOR, 'run_e4_cas', 'op_e4_cas', T0)
+      const claimed = await dispatcher.dispatch({ operationId: 'op_e4_cas', inputVersion: 1, caller: 'host_dispatch' })
+      expect(claimed.outcome).toBe('not_dispatched')
+      if (claimed.outcome === 'not_dispatched') expect(claimed.reason).toBe('NOT_ELIGIBLE')
+      expect(transport.calls).toHaveLength(0)
+    } finally {
+      store.close()
+    }
+  })
+})
+
+describe('W2b assembly: one factory, one active path, legacy tables untouched', () => {
+  it('keeps the legacy path as the default and reports exactly one active path', async () => {
+    const settings = readSettings(env({ LODESTAR_RECONCILE_INTERVAL_MS: '0' })).settings
+    const composed = await compose({
+      settings,
+      capset: fakeCapset(),
+      store: new MemoryRunStore(),
+      logger: new TestLogger() as unknown as ServerLogger,
+    })
+    expect(composed.runtimePath).toBe('legacy')
+    expect(composed.activePaths).toEqual(['legacy'])
+    expect(composed.legacyPathActive).toBe(true)
+    expect(composed.hub).toBeDefined()
+    expect(composed.runnerOptions).toBeDefined()
+    expect('coordinator' in composed).toBe(false)
+    composed.reconcileLoop.stop()
+    composed.approvalSweeper.stop()
+  })
+
+  it('activates only the coordinator path under the explicit test switch and writes nothing to legacy tables', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'lodestar-w2b-assembly-'))
+    tempDirs.push(dir)
+    const legacyPath = join(dir, 'legacy.db')
+    const runtimePath = join(dir, 'runtime.db')
+    const legacyStore = new SqliteRunStore(legacyPath)
+    const runtimeStore = openRuntimeStore(runtimePath)
+    const script = scriptedStream([
+      {
+        kind: 'message',
+        content: [{ type: 'toolCall', id: 'call_a', name: 'alarm.query', arguments: { q: 'assembly' } }],
+        stopReason: 'toolUse',
+      },
+      { kind: 'message', content: [{ type: 'text', text: 'Assembly answer.' }], stopReason: 'stop' },
+    ])
+    const transport = fakeTransport({ code: 0, data: { items: [{ id: 'asm-1' }] } })
+    try {
+      const settings = readSettings(env({ LODESTAR_RECONCILE_INTERVAL_MS: '0' })).settings
+      const composed = await compose({
+        settings,
+        capset: fakeCapset(),
+        store: legacyStore,
+        runtimePath: 'coordinator',
+        runtimeStore,
+        runtime: {
+          streamFn: script.streamFn,
+          createTransport: () => transport.transport,
+          now: tickingClock(),
+          generateId: sequentialIds(),
+        },
+        logger: new TestLogger() as unknown as ServerLogger,
+      })
+      expect(composed.runtimePath).toBe('coordinator')
+      expect(composed.activePaths).toEqual(['coordinator'])
+      expect(composed.legacyPathActive).toBe(false)
+      expect(composed.coordinator).toBeDefined()
+      expect('hub' in composed).toBe(false)
+      expect('runnerOptions' in composed).toBe(false)
+      expect('audit' in composed).toBe(false)
+      // 写工具开关默认 off：写工具被扣下，读工具留在注册表。
+      expect(composed.registry.has('alarm.query')).toBe(true)
+      expect(composed.registry.has('device.add')).toBe(false)
+      expect(composed.withheld.map((entry) => entry.tool)).toContain('device.add')
+
+      const submitted = composed.coordinator.submit({
+        identity: IDENTITY,
+        conversationId: 'conv_assembly',
+        text: 'Run through the factory.',
+        runId: 'run_assembly',
+      })
+      const terminal = await submitted.completed
+      await composed.coordinator.drain()
+      expect(terminal.status).toBe('completed')
+      expect(terminal.answer).toBe('Assembly answer.')
+      expect(transport.calls).toHaveLength(1)
+
+      // 新路径审计落 W1c 聚合表 runtime_audit_log。
+      expect(runtimeStore.listAudits(ACTOR, 'run_assembly')).toHaveLength(1)
+      expect(runtimeStore.listOperations(ACTOR, 'run_assembly')).toHaveLength(1)
+
+      legacyStore.close()
+      const legacyDb = new DatabaseSync(legacyPath)
+      try {
+        for (const table of ['runs', 'run_events', 'tool_invocations']) {
+          const row = legacyDb.prepare(`SELECT COUNT(*) AS c FROM ${table}`).get() as { c: number }
+          expect(row.c).toBe(0)
+        }
+      } finally {
+        legacyDb.close()
+      }
+    } finally {
+      runtimeStore.close()
+      try {
+        legacyStore.close()
+      } catch {
+        // 已在上方关闭。
+      }
+    }
+  })
+})

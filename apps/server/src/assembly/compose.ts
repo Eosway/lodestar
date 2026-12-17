@@ -23,6 +23,7 @@ import type { RunStore } from '../store/index.js'
 import { createItemsRecorder, createToolResultRecorder } from '../store/index.js'
 import { RunStoreAuditSink } from '../store-audit.js'
 import { wireWriteTools, type WithheldTool } from '../write-tools.js'
+import { composeCoordinatorPath, type CoordinatorComposeInput, type CoordinatorComposed } from './coordinator-compose.js'
 import type { ServerSettings } from './settings.js'
 
 export type { ServerLogger }
@@ -37,10 +38,16 @@ export interface ComposeInput {
   readonly scheduler?: ReconcileScheduler
   /** 注入时钟：审批到期判据是绝对时刻，用例要能直接把它拨过去。 */
   readonly now?: () => number
+  /** 运行路径开关：缺省 / 'legacy' 走旧路径；仅测试装配显式传 'coordinator'。 */
+  readonly runtimePath?: 'legacy'
 }
 
 /** 装配产物：全部依赖都在这里，测试不需要起端口也不需要模型。 */
 export interface Composed {
+  readonly runtimePath: 'legacy'
+  /** 当前激活的运行路径集合（单一工厂始终只激活一条）。 */
+  readonly activePaths: readonly ['legacy']
+  readonly legacyPathActive: true
   readonly settings: ServerSettings
   readonly store: RunStore
   readonly hub: RunHub
@@ -72,7 +79,9 @@ export interface Composed {
  * 不读 `process.env`、不建库、不 listen、不注册信号——这样测试才能造出
  * 「含写工具 / 含 degraded 诊断 / 预置非终态 run」的夹具，并直接断言接线。
  */
-export async function compose(input: ComposeInput): Promise<Composed> {
+export function compose(input: CoordinatorComposeInput): Promise<CoordinatorComposed>
+export function compose(input: ComposeInput): Promise<Composed>
+export async function compose(input: ComposeInput | CoordinatorComposeInput): Promise<Composed | CoordinatorComposed> {
   const { settings, capset, store, logger } = input
 
   // 扣下发生在注册表交给模型之前：注册表、写类清单、能力面三处都取自 `wire`，这是唯一入口。
@@ -167,6 +176,25 @@ export async function compose(input: ComposeInput): Promise<Composed> {
     createFetchTransport({ baseUrl: settings.backendBaseUrl, authorization: () => requestIdentity.authorization })
 
   const service = createModelService(settings.model)
+  // D3 单一工厂：路径选择只在这里发生；coordinator 分支不构造 RunHub/旧 runner/旧审计/HTTP。
+  // W5c 只改这里的默认选择与参数连接，不复制装配逻辑。
+  if (input.runtimePath === 'coordinator') {
+    return composeCoordinatorPath({
+      settings,
+      logger,
+      registry: wire.registry,
+      withheld: wire.withheld,
+      writeTools: wire.writeTools,
+      capabilities: wire.capabilities,
+      identity,
+      createTransport,
+      model: service.model,
+      streamFn: service.streamFn,
+      systemPrompt: BASE_SYSTEM_PROMPT,
+      runtimeStore: input.runtimeStore,
+      ...(input.runtime === undefined ? {} : { runtime: input.runtime }),
+    })
+  }
   // 模型可见正文的回传通道：按 runId 造 recorder，runtime 在工具 settle 之后回调它，
   // 存储按 (runId, providerCallId) 回填 `tool_invocations.model_visible_*`。
   // 正文**不进**事件流、也不从审计事件取（审计写在 clamp 之前，看不到模型实际收到的那份）。
@@ -311,6 +339,9 @@ export async function compose(input: ComposeInput): Promise<Composed> {
   logger.info({ dimension: 'approval', intervalMs: settings.approvalSweepMs, ttlMs: settings.approvalTtlMs }, '审批到期扫描已启用')
 
   return {
+    runtimePath: 'legacy',
+    activePaths: ['legacy'],
+    legacyPathActive: true,
     settings,
     store,
     hub,
