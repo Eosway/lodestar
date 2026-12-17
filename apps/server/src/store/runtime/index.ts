@@ -8,13 +8,28 @@ export { RuntimeStoreError } from './errors.js'
 export type { RuntimeStoreErrorCode, RuntimeStoreErrorDetails } from './errors.js'
 export { createRuntimeStore, openRuntimeStore } from './store.js'
 export { ensureRuntimeSchema, RUNTIME_TABLES, RUNTIME_INDEXES, RUNTIME_TRIGGERS, LEGACY_STORE_TABLES, RUNTIME_SCHEMA_SQL } from './schema.js'
-export { HARD_FORBIDDEN_KEYS, AUDIT_DETAILS_ALLOWED_KEYS, canonicalJson, requestBodyDigest, sanitizeWaitForm, sanitizeAuditDetails } from './helpers.js'
+export {
+  HARD_FORBIDDEN_KEYS,
+  AUDIT_DETAILS_ALLOWED_KEYS,
+  FORM_LABEL_MAX_CHARS,
+  canonicalJson,
+  requestBodyDigest,
+  sanitizeWaitForm,
+  sanitizeAuditDetails,
+  deriveSecretFieldPaths,
+  mergeOperationArgs,
+} from './helpers.js'
 export type {
   AppendAuditInput,
   AppendSessionEntryOptions,
   AppendSessionEntryResult,
+  ApplyToolBatchEntry,
+  ApplyToolBatchInput,
+  ApplyToolBatchResult,
+  ApprovedOperationSnapshot,
   AuditInputCapture,
   AuditOutputCapture,
+  CancelRunResult,
   CloseWaitInput,
   CreateOperationInput,
   CreateRunInput,

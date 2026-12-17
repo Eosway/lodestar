@@ -8,12 +8,12 @@ export {
   type CoordinatorBudgets,
   type CoordinatorInput,
   type CoordinatorRunTrace,
+  type ResumeRunOptions,
   type RunCoordinator,
   type RunCoordinatorOptions,
   type SubmittedRun,
 } from './run-coordinator.js'
 export {
-  classifyToolFailure,
   createRuntimeOperationDispatcher,
   createStepBudget,
   isWriteManifest,

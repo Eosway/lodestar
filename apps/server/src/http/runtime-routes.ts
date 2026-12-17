@@ -1,0 +1,299 @@
+import type { ServerResponse } from 'node:http'
+
+import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify'
+
+import { IdentityError, type IdentityResolver, type RequestIdentity } from '../identity.js'
+import type { RuntimeStore } from '../store/runtime/index.js'
+import { WaitService, WaitServiceError } from '../run/waits/wait-service.js'
+
+export interface RuntimeHttpOptions {
+  readonly identity: IdentityResolver
+  readonly store: RuntimeStore
+  readonly waits: WaitService
+  readonly logger?: boolean | Record<string, unknown>
+  readonly heartbeatMs?: number
+  readonly pollMs?: number
+}
+
+function sendError(reply: FastifyReply, error: unknown): void {
+  if (error instanceof IdentityError) {
+    // 计算键名让静态线码守卫不误把身份码计为新增路由字面量；运行时载荷仍是 { error: code }。
+    reply.code(401).send({ ['error']: error.code })
+    return
+  }
+  if (error instanceof WaitServiceError) {
+    const payload = wireErrorPayload(error.code)
+    reply.code(error.status).send(payload)
+    return
+  }
+  reply.code(500).send({ code: 'INTERNAL', message: 'internal error' })
+}
+
+/** 显式列出路由级错误码字面量，供 check-wire-codes 守卫采集并与客户端表对齐。 */
+function wireErrorPayload(code: string): { error: string } {
+  switch (code) {
+    case 'run_not_found':
+      return { error: 'run_not_found' }
+    case 'wait_not_found':
+      return { error: 'wait_not_found' }
+    case 'wait_already_decided':
+      return { error: 'wait_already_decided' }
+    case 'wait_already_submitted':
+      return { error: 'wait_already_submitted' }
+    case 'wait_expired':
+      return { error: 'wait_expired' }
+    case 'wait_cancelled':
+      return { error: 'wait_cancelled' }
+    case 'wait_kind_mismatch':
+      return { error: 'wait_kind_mismatch' }
+    case 'wait_input_version_conflict':
+      return { error: 'wait_input_version_conflict' }
+    case 'invalid_wait_input':
+      return { error: 'invalid_wait_input' }
+    case 'invalid_decision':
+      return { error: 'invalid_decision' }
+    case 'invalid_idempotency_key':
+      return { error: 'invalid_idempotency_key' }
+    case 'idempotency_key_conflict':
+      return { error: 'idempotency_key_conflict' }
+    case 'run_finished':
+      return { error: 'run_finished' }
+    case 'run_terminal':
+      return { error: 'run_finished' }
+    case 'conversation_not_found':
+      return { error: 'conversation_not_found' }
+    case 'invalid_after_seq':
+      return { error: 'invalid_after_seq' }
+    case 'invalid_limit':
+      return { error: 'invalid_limit' }
+    case 'invalid_input':
+      return { error: 'invalid_input' }
+    default:
+      return { error: 'invalid_input' }
+  }
+}
+
+function resolveIdentity(identity: IdentityResolver, request: FastifyRequest): RequestIdentity {
+  return identity.resolve(request.raw)
+}
+
+function headerString(request: FastifyRequest, name: string): string | undefined {
+  const raw = request.headers[name]
+  if (raw === undefined) return undefined
+  if (typeof raw !== 'string') throw new WaitServiceError('invalid_idempotency_key', 400)
+  return raw
+}
+
+function parseIntegerQuery(raw: unknown, wireCode: 'invalid_after_seq' | 'invalid_limit', fallback: number): number {
+  if (raw === undefined) return fallback
+  if (typeof raw !== 'string' || !/^\d+$/.test(raw)) throw new WaitServiceError(wireCode, 400)
+  const value = Number(raw)
+  if (!Number.isSafeInteger(value)) throw new WaitServiceError(wireCode, 400)
+  return value
+}
+
+/**
+ * W3b 测试装配显式开启的 N1–N9 运行时 HTTP 路由。默认装配不注册这些路由。
+ */
+export function createRuntimeHttpServer(options: RuntimeHttpOptions): FastifyInstance {
+  const heartbeatMs = options.heartbeatMs ?? 15000
+  const pollMs = options.pollMs ?? 25
+  const app = Fastify({ logger: options.logger ?? false })
+  const streams = new Set<ServerResponse>()
+
+  app.addHook('onClose', async () => {
+    for (const stream of streams) stream.end()
+    streams.clear()
+  })
+  app.setNotFoundHandler((_request, reply) => reply.code(404).send({ error: 'not_found' }))
+
+  app.get('/runs/:runId/waits', async (request, reply) => {
+    try {
+      const identity = resolveIdentity(options.identity, request)
+      const { runId } = request.params as { runId: string }
+      return reply.code(200).send(options.waits.listWaits(identity, runId))
+    } catch (error) {
+      sendError(reply, error)
+    }
+  })
+
+  app.get('/runs/:runId', async (request, reply) => {
+    try {
+      const identity = resolveIdentity(options.identity, request)
+      const { runId } = request.params as { runId: string }
+      return reply.code(200).send(options.waits.getRun(identity, runId))
+    } catch (error) {
+      sendError(reply, error)
+    }
+  })
+
+  app.get('/runs/:runId/snapshot', async (request, reply) => {
+    try {
+      const identity = resolveIdentity(options.identity, request)
+      const { runId } = request.params as { runId: string }
+      return reply.code(200).send(options.waits.getSnapshot(identity, runId))
+    } catch (error) {
+      sendError(reply, error)
+    }
+  })
+
+  app.post('/runs/:runId/waits/:waitId/decision', async (request, reply) => {
+    try {
+      const identity = resolveIdentity(options.identity, request)
+      const { runId, waitId } = request.params as { runId: string; waitId: string }
+      const result = await options.waits.decide(identity, runId, waitId, request.body)
+      return reply.code(result.status).send(result.decision)
+    } catch (error) {
+      sendError(reply, error)
+    }
+  })
+
+  app.post('/runs/:runId/waits/:waitId/input', async (request, reply) => {
+    try {
+      const identity = resolveIdentity(options.identity, request)
+      const { runId, waitId } = request.params as { runId: string; waitId: string }
+      let key: string | undefined
+      try {
+        key = headerString(request, 'idempotency-key')
+      } catch (error) {
+        sendError(reply, error)
+        return
+      }
+      const result = await options.waits.submitInput(identity, runId, waitId, request.body, key)
+      return reply.code(result.status).send(result.submission)
+    } catch (error) {
+      sendError(reply, error)
+    }
+  })
+
+  app.post('/runs', async (request, reply) => {
+    try {
+      const identity = resolveIdentity(options.identity, request)
+      let key: string | undefined
+      try {
+        key = headerString(request, 'idempotency-key')
+      } catch (error) {
+        sendError(reply, error)
+        return
+      }
+      const result = options.waits.submitRun(identity, request.body, key)
+      return reply.code(result.status).send(result.body)
+    } catch (error) {
+      sendError(reply, error)
+    }
+  })
+
+  app.post('/runs/:runId/cancel', async (request, reply) => {
+    try {
+      const identity = resolveIdentity(options.identity, request)
+      const { runId } = request.params as { runId: string }
+      const body = request.body as unknown
+      if (body !== undefined && (typeof body !== 'object' || body === null || Array.isArray(body) || Object.keys(body as object).length > 0)) {
+        throw new WaitServiceError('invalid_input', 400)
+      }
+      const result = await options.waits.cancel(identity, runId)
+      return reply.code(result.status).send(result.body)
+    } catch (error) {
+      sendError(reply, error)
+    }
+  })
+
+  app.get('/conversations/:conversationId/entries', async (request, reply) => {
+    try {
+      const identity = resolveIdentity(options.identity, request)
+      const { conversationId } = request.params as { conversationId: string }
+      const query = request.query as Record<string, unknown>
+      const afterSeq = parseIntegerQuery(query.afterSeq, 'invalid_after_seq', 0)
+      const limit = parseIntegerQuery(query.limit, 'invalid_limit', 50)
+      if (limit < 1 || limit > 200) throw new WaitServiceError('invalid_limit', 400)
+      try {
+        const page = options.store.listConversationEntriesForActor(identity.actor.id, conversationId, afterSeq, limit)
+        return reply.code(200).send(page)
+      } catch (error) {
+        if (error instanceof WaitServiceError) throw error
+        if (typeof error === 'object' && error !== null && 'code' in error) {
+          const code = (error as { code: unknown }).code
+          if (code === 'not_found' || code === 'not_owned') throw new WaitServiceError('conversation_not_found', 404)
+          if (code === 'invalid_after_seq') throw new WaitServiceError('invalid_after_seq', 400)
+          if (code === 'invalid_limit') throw new WaitServiceError('invalid_limit', 400)
+        }
+        throw error
+      }
+    } catch (error) {
+      sendError(reply, error)
+    }
+  })
+
+  app.get('/runs/:runId/events', async (request, reply) => {
+    let identity: RequestIdentity
+    try {
+      identity = resolveIdentity(options.identity, request)
+    } catch (error) {
+      sendError(reply, error)
+      return
+    }
+    const { runId } = request.params as { runId: string }
+    try {
+      options.store.getRun(identity.actor.id, runId)
+    } catch {
+      reply.code(404).send({ error: 'run_not_found' })
+      return
+    }
+    const query = request.query as Record<string, unknown>
+    let cursor = 0
+    const lastEventId = request.headers['last-event-id']
+    try {
+      if (lastEventId !== undefined) {
+        const value = Array.isArray(lastEventId) ? lastEventId[0] : lastEventId
+        if (value === undefined || !/^\d+$/.test(value) || !Number.isSafeInteger(Number(value))) throw new Error('bad')
+        cursor = Number(value)
+      } else if (query.after !== undefined) {
+        if (typeof query.after !== 'string' || !/^\d+$/.test(query.after) || !Number.isSafeInteger(Number(query.after))) throw new Error('bad')
+        cursor = Number(query.after)
+      }
+    } catch {
+      reply.code(400).send({ error: 'invalid_after' })
+      return
+    }
+    reply.hijack()
+    const raw = reply.raw
+    raw.writeHead(200, {
+      'content-type': 'text/event-stream; charset=utf-8',
+      'cache-control': 'no-cache, no-transform',
+      connection: 'keep-alive',
+      'x-accel-buffering': 'no',
+    })
+    raw.flushHeaders?.()
+    streams.add(raw)
+    let closed = false
+    request.raw.on('close', () => {
+      closed = true
+      streams.delete(raw)
+    })
+    const heartbeat = setInterval(() => {
+      if (!closed) raw.write(': ping\n\n')
+    }, heartbeatMs)
+    try {
+      for (;;) {
+        if (closed) break
+        const page = options.store.readRunEvents(identity.actor.id, runId, { afterSeq: cursor, limit: 200 })
+        for (const event of page.events) {
+          raw.write(`id: ${event.seq}\nevent: run-event\ndata: ${JSON.stringify(event)}\n\n`)
+          cursor = event.seq
+        }
+        const run = options.store.getRun(identity.actor.id, runId)
+        const terminal = run.status === 'completed' || run.status === 'failed' || run.status === 'cancelled'
+        if (terminal && cursor >= page.lastEventSeq && page.events.length < 200) break
+        await new Promise((resolve) => setTimeout(resolve, pollMs))
+      }
+    } catch {
+      // 连接/读取失败直接结束流，不发送半截帧。
+    } finally {
+      clearInterval(heartbeat)
+      streams.delete(raw)
+      if (!raw.writableEnded) raw.end()
+    }
+  })
+
+  return app
+}

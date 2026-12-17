@@ -50,7 +50,7 @@ const CLIENT_CODES_CONST = 'WIRE_ERROR_CODES'
  * `client` 只在**删码**时同步下调（删掉几个码就减几个，否则「变少」会红）；加码不吃它：
  * 新的业务码一律先由服务端发出来、`client` 表跟着补齐，这里不用动——那正是这道守卫要抓的漂移。
  */
-const GOLDEN = { server: 33, literal: 29, identity: 4, unscanned: 2, client: 32 }
+const GOLDEN = { server: 42, literal: 38, identity: 4, unscanned: 2, client: 41 }
 
 /**
  * 服务端能发、客户端**故意**不认识的码。

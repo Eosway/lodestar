@@ -13,6 +13,7 @@ export type RuntimeStoreErrorCode =
   | 'run_terminal'
   | 'run_blocked_by_unknown'
   | 'run_finished'
+  | 'run_blocked_by_pending_operation'
   | 'operation_not_dispatchable'
   | 'operation_not_settleable'
   | 'operation_unknown_state'

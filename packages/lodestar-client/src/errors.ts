@@ -103,6 +103,16 @@ export const WIRE_ERROR_CODES = [
   // ── 能力 ──
   // 服务端拿不到能力快照：提示「能力暂不可用」并允许稍后重试（5xx，可重试）。
   'capabilities_unavailable',
+  // ── W3b 等待/决定/补参（N1–N9）──
+  'wait_not_found',
+  'wait_already_decided',
+  'wait_already_submitted',
+  'wait_expired',
+  'wait_cancelled',
+  'wait_kind_mismatch',
+  'wait_input_version_conflict',
+  'invalid_wait_input',
+  'idempotency_key_conflict',
 ] as const
 
 export type WireErrorCode = (typeof WIRE_ERROR_CODES)[number]

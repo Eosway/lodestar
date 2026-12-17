@@ -36,6 +36,12 @@ function codeOf(fn: () => unknown): string {
   throw new Error('expected function to throw')
 }
 
+function claimOnRunning(s: RuntimeStore, actorId: string, runId: string, opId: string, at: string) {
+  const run = s.getRun(actorId, runId)
+  if (run.status === 'queued') s.updateRunStatus(actorId, runId, { status: 'running', at })
+  return s.claimOperation(actorId, runId, opId, at)
+}
+
 const tempDirs: string[] = []
 function tempDbPath(prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), `lodestar-${prefix}-`))
@@ -278,7 +284,7 @@ describe('runtime store: fix-3 bounded secret masking and structural field prese
       expect(String(argsSummary.preview)).toContain('***')
       expect(String(argsSummary.preview)).not.toContain('"pin":"1"')
 
-      s.claimOperation(ACTOR, 'run_1', 'op_1', T1)
+      claimOnRunning(s, ACTOR, 'run_1', 'op_1', T1)
       const bigX = Array.from({ length: 200 }, () => `1 ${'x'.repeat(70)}`)
       const bigChart = {
         kind: 'bar' as const,
@@ -396,7 +402,13 @@ describe('runtime store: fix-3 bounded secret masking and structural field prese
         kind: 'input',
         createdAt: T3,
         expiresAt: EXPIRES,
-        form: { missing: ['pin'], fields: [{ path: 'pin', secret: true, schema: { type: 'string' } }] },
+        form: {
+          missing: ['pin'],
+          fields: [
+            { path: 'pin', secret: true, schema: { type: 'string' } },
+            { path: 'note', schema: { type: 'string' } },
+          ],
+        },
       })
       s.submitWaitInput(ACTOR, 'run_1', 'wait_submit', {
         submissionId: 'inp_big',
@@ -436,7 +448,7 @@ describe('runtime store: fix-3 bounded secret masking and structural field prese
         createdAt: T1,
       })
       expect(created.operation.argsSummary).toEqual({ pin: '***', note: '*** payload' })
-      s.claimOperation(ACTOR, 'run_1', 'op_bar', T1)
+      claimOnRunning(s, ACTOR, 'run_1', 'op_bar', T1)
       const settled = s.settleOperation(ACTOR, 'run_1', 'op_bar', {
         at: T2,
         outcome: { kind: 'succeeded', outbound: true },
@@ -569,7 +581,7 @@ describe('runtime store: fix-3 bounded secret masking and structural field prese
         expect(call?.arguments).toEqual({ kind: 'status', status: 'pending', note: 'run *** for *** now' })
       }
 
-      s.claimOperation(ACTOR, 'run_1', 'op_1', T1)
+      claimOnRunning(s, ACTOR, 'run_1', 'op_1', T1)
       s.settleOperation(ACTOR, 'run_1', 'op_1', { at: T2, outcome: { kind: 'succeeded', outbound: true } })
       const toolResult = s.appendSessionEntry(ACTOR, {
         id: 'tr_1',
@@ -692,7 +704,7 @@ describe('runtime store: fix-3 bounded secret masking and structural field prese
         expect(field?.path).toBe('string')
         expect(field?.label).toBe('*** label')
         expect(field?.schema.type).toBe('string')
-        expect(field?.schema.enum).toEqual(['bar', 'string', 'ok'])
+        expect(field?.schema.enum).toEqual(['bar', '***', 'ok'])
         expect(field?.schema.default).toBe('***')
         expect(field?.schema.required).toEqual(['string'])
         expect(field?.schema.title).toBe('*** titl')
@@ -946,7 +958,11 @@ describe('runtime store: operations, CAS and unknown blocking', () => {
         expiresAt: EXPIRES,
         form: {
           missing: [`profile.pin (${PIN})`, `otp (${OTP})`],
-          fields: [{ path: 'profile.pin', secret: true, schema: { type: 'string', default: PIN } }],
+          fields: [
+            { path: 'profile.pin', secret: true, schema: { type: 'string', default: PIN } },
+            { path: 'otp', schema: { type: 'string' } },
+            { path: 'note', schema: { type: 'string' } },
+          ],
         },
       })
       expect(JSON.stringify(opened)).not.toContain(PIN)
@@ -1122,13 +1138,13 @@ describe('runtime store: operations, CAS and unknown blocking', () => {
   it('claims ready -> dispatching atomically once and never re-queues dispatching or unknown', () => {
     seedRun()
     store.createOperation(ACTOR, { id: 'op_1', runId: 'run_1', toolName: 't', toolKind: 'business.query', riskLevel: 'R0', argsRaw: {}, createdAt: T1 })
-    const claimed = store.claimOperation(ACTOR, 'run_1', 'op_1', T1)
+    const claimed = claimOnRunning(store, ACTOR, 'run_1', 'op_1', T1)
     expect(claimed.operation.status).toBe('dispatching')
     expect(claimed.event.type).toBe('operation.updated')
-    expect(codeOf(() => store.claimOperation(ACTOR, 'run_1', 'op_1', T2))).toBe('operation_not_dispatchable')
+    expect(codeOf(() => claimOnRunning(store, ACTOR, 'run_1', 'op_1', T2))).toBe('operation_not_dispatchable')
     const settled = store.settleOperation(ACTOR, 'run_1', 'op_1', { at: T2, outcome: { kind: 'succeeded', outbound: true } })
     expect(settled.operation.status).toBe('succeeded')
-    expect(codeOf(() => store.claimOperation(ACTOR, 'run_1', 'op_1', T3))).toBe('operation_not_dispatchable')
+    expect(codeOf(() => claimOnRunning(store, ACTOR, 'run_1', 'op_1', T3))).toBe('operation_not_dispatchable')
   })
 
   it('keeps dispatching and unknown operations untouched across close/reopen and never re-dispatches them', () => {
@@ -1136,7 +1152,7 @@ describe('runtime store: operations, CAS and unknown blocking', () => {
     const first = openRuntimeStore(path)
     first.createRun(ACTOR, { id: 'run_1', conversationId: 'conv_1', createdAt: T0 })
     first.createOperation(ACTOR, { id: 'op_d', runId: 'run_1', toolName: 't1', toolKind: 'business.query', riskLevel: 'R0', argsRaw: {}, createdAt: T1 })
-    first.claimOperation(ACTOR, 'run_1', 'op_d', T1)
+    claimOnRunning(first, ACTOR, 'run_1', 'op_d', T1)
     first.createOperation(ACTOR, {
       id: 'op_u',
       runId: 'run_1',
@@ -1146,7 +1162,7 @@ describe('runtime store: operations, CAS and unknown blocking', () => {
       argsRaw: {},
       createdAt: T1,
     })
-    first.claimOperation(ACTOR, 'run_1', 'op_u', T1)
+    claimOnRunning(first, ACTOR, 'run_1', 'op_u', T1)
     first.settleOperation(ACTOR, 'run_1', 'op_u', { at: T2, outcome: { kind: 'unknown', outbound: true, reason: 'transport_lost' } })
     const seqBefore = first.getRun(ACTOR, 'run_1').lastEventSeq
     first.close()
@@ -1158,8 +1174,8 @@ describe('runtime store: operations, CAS and unknown blocking', () => {
       expect(second.getOperation(ACTOR, 'run_1', 'op_u').status).toBe('unknown')
       expect(second.getRun(ACTOR, 'run_1').lastEventSeq).toBe(seqBefore)
       // 二者都不可被重新领取，也不产生新事件
-      expect(codeOf(() => second.claimOperation(ACTOR, 'run_1', 'op_d', T3))).toBe('operation_not_dispatchable')
-      expect(codeOf(() => second.claimOperation(ACTOR, 'run_1', 'op_u', T3))).toBe('operation_not_dispatchable')
+      expect(codeOf(() => claimOnRunning(second, ACTOR, 'run_1', 'op_d', T3))).toBe('operation_not_dispatchable')
+      expect(codeOf(() => claimOnRunning(second, ACTOR, 'run_1', 'op_u', T3))).toBe('operation_not_dispatchable')
       expect(second.getRun(ACTOR, 'run_1').lastEventSeq).toBe(seqBefore)
       // unknown 不可直接结算为终态，也不能让 run completed
       expect(codeOf(() => second.settleOperation(ACTOR, 'run_1', 'op_u', { at: T3, outcome: { kind: 'succeeded', outbound: true } }))).toBe(
@@ -1198,7 +1214,7 @@ describe('runtime store: operations, CAS and unknown blocking', () => {
     expect(codeOf(() => store.settleOperation(ACTOR, 'run_1', 'op_1', { at: T2, outcome: { kind: 'succeeded', outbound: true } }))).toBe(
       'operation_not_settleable'
     )
-    store.claimOperation(ACTOR, 'run_1', 'op_1', T1)
+    claimOnRunning(store, ACTOR, 'run_1', 'op_1', T1)
     expect(
       codeOf(() =>
         store.settleOperation(ACTOR, 'run_1', 'op_1', {
@@ -1242,11 +1258,11 @@ describe('runtime store: operations, CAS and unknown blocking', () => {
       argsRaw: { deviceId: 'd1' },
       createdAt: T1,
     })
-    store.claimOperation(ACTOR, 'run_1', 'op_u', T1)
+    claimOnRunning(store, ACTOR, 'run_1', 'op_u', T1)
     const unknown = store.settleOperation(ACTOR, 'run_1', 'op_u', { at: T2, outcome: { kind: 'unknown', outbound: true, reason: 'transport_lost' } })
     expect(unknown.operation.status).toBe('unknown')
     expect(unknown.operation.outcome).toEqual({ kind: 'unknown', outbound: true, reason: 'transport_lost' })
-    expect(codeOf(() => store.claimOperation(ACTOR, 'run_1', 'op_u', T3))).toBe('operation_not_dispatchable')
+    expect(codeOf(() => claimOnRunning(store, ACTOR, 'run_1', 'op_u', T3))).toBe('operation_not_dispatchable')
     expect(
       codeOf(() =>
         store.settleOperation(ACTOR, 'run_1', 'op_u', { at: T3, outcome: { kind: 'failed', outbound: true, code: 'TIMEOUT', reason: 'x', retryable: false } })
@@ -1319,7 +1335,7 @@ describe('runtime store: operations, CAS and unknown blocking', () => {
       runId: 'run_1',
       operationId: 'op_u',
       inputVersion: 1,
-      kind: 'failure',
+      kind: 'recovery',
       ok: false,
       outbound: true,
       code: 'TIMEOUT',
@@ -1338,6 +1354,8 @@ describe('runtime store: operations, CAS and unknown blocking', () => {
     expect(
       codeOf(() => store.resolveUnknownOperation(ACTOR, 'run_1', 'op_u', { at: T4, evidenceId: 'ev_1', outcome: { kind: 'cancelled', outbound: false } }))
     ).toBe('operation_not_settleable')
+    claimOnRunning(store, ACTOR, 'run_1', 'op_other', T4)
+    store.settleOperation(ACTOR, 'run_1', 'op_other', { at: T4, outcome: { kind: 'succeeded', outbound: true }, result: { summary: 'ok' } })
     const completed = store.updateRunStatus(ACTOR, 'run_1', { status: 'completed', answer: '已核验', at: T4 })
     expect(completed.run.status).toBe('completed')
   })
@@ -1353,7 +1371,7 @@ describe('runtime store: operations, CAS and unknown blocking', () => {
       argsRaw: {},
       createdAt: T1,
     })
-    store.claimOperation(ACTOR, 'run_1', 'op_u', T1)
+    claimOnRunning(store, ACTOR, 'run_1', 'op_u', T1)
     store.settleOperation(ACTOR, 'run_1', 'op_u', { at: T2, outcome: { kind: 'unknown', outbound: true, reason: 'response_unverifiable' } })
     const failed = store.updateRunStatus(ACTOR, 'run_1', {
       status: 'failed',
@@ -1377,7 +1395,7 @@ describe('runtime store: operations, CAS and unknown blocking', () => {
       argsRaw: { deviceId: 'd1' },
       createdAt: T1,
     })
-    store.claimOperation(ACTOR, 'run_1', 'op_u', T1)
+    claimOnRunning(store, ACTOR, 'run_1', 'op_u', T1)
     expect(
       store.settleOperation(ACTOR, 'run_1', 'op_u', { at: T2, outcome: { kind: 'unknown', outbound: true, reason: 'transport_lost' } }).operation.status
     ).toBe('unknown')
@@ -1389,6 +1407,7 @@ describe('runtime store: operations, CAS and unknown blocking', () => {
       kind: 'recovery',
       ok: true,
       outbound: true,
+      summary: '人工核验：已完成',
       createdAt: T3,
     })
     store.recordToolEvidence(ACTOR, {
@@ -1396,7 +1415,7 @@ describe('runtime store: operations, CAS and unknown blocking', () => {
       runId: 'run_1',
       operationId: 'op_u',
       inputVersion: 1,
-      kind: 'failure',
+      kind: 'recovery',
       ok: false,
       outbound: true,
       code: 'TIMEOUT',
@@ -1478,7 +1497,7 @@ describe('runtime store: operations, CAS and unknown blocking', () => {
     // 确定成功证据 → 补记 succeeded 并带真实工具结果
     const resolved = store.resolveUnknownOperation(ACTOR, 'run_1', 'op_u', { at: T4, evidenceId: 'ev_ok', outcome: { kind: 'succeeded', outbound: true } })
     expect(resolved.operation.status).toBe('succeeded')
-    expect(resolved.operation.outcome).toEqual({ kind: 'succeeded', outbound: true })
+    expect(resolved.operation.outcome).toMatchObject({ kind: 'succeeded', outbound: true, result: { summary: '人工核验：已完成' } })
     expect(resolved.event.type).toBe('operation.updated')
     // 终态后不再接受第二次补记
     expect(
@@ -1524,7 +1543,7 @@ describe('runtime store: operations, CAS and unknown blocking', () => {
       createdAt: T1,
     })
     store.submitWaitInput(ACTOR, 'run_1', 'wait_v', { submissionId: 'inp_v', inputVersion: 1, values: { x: 'ok' }, submittedAt: T2 })
-    store.claimOperation(ACTOR, 'run_1', 'op_v', T2)
+    claimOnRunning(store, ACTOR, 'run_1', 'op_v', T2)
     store.settleOperation(ACTOR, 'run_1', 'op_v', { at: T3, outcome: { kind: 'unknown', outbound: true, reason: 'transport_lost' } })
     expect(
       codeOf(() => store.resolveUnknownOperation(ACTOR, 'run_1', 'op_v', { at: T4, evidenceId: 'ev_v1', outcome: { kind: 'succeeded', outbound: true } }))
@@ -1539,6 +1558,7 @@ describe('runtime store: operations, CAS and unknown blocking', () => {
       kind: 'recovery',
       ok: true,
       outbound: true,
+      summary: '人工核验：设备重启已完成',
       createdAt: T3,
     })
     const resolved = store.resolveUnknownOperation(ACTOR, 'run_1', 'op_v', { at: T4, evidenceId: 'ev_v2', outcome: { kind: 'succeeded', outbound: true } })
@@ -1674,7 +1694,7 @@ describe('runtime store: approval waits and decisions', () => {
     // 不同动作：不可变拒绝
     expect(codeOf(() => store.decideWait(ACTOR, 'run_1', 'wait_1', { decisionId: 'dec_2', action: 'reject', decidedAt: T3 }))).toBe('wait_already_decided')
     // 已放行的 ready 操作可领取
-    expect(store.claimOperation(ACTOR, 'run_1', 'op_1', T4).operation.status).toBe('dispatching')
+    expect(claimOnRunning(store, ACTOR, 'run_1', 'op_1', T4).operation.status).toBe('dispatching')
   })
 
   it('maps reject decisions to operation rejected outcome carrying decisionId', () => {
@@ -1687,7 +1707,7 @@ describe('runtime store: approval waits and decisions', () => {
     expect(decided.operation.decisionId).toBe('dec_rej')
     expect(decided.operation.decisionActorId).toBe(ACTOR)
     expect(decided.operation.waitId).toBeUndefined()
-    expect(codeOf(() => store.claimOperation(ACTOR, 'run_1', 'op_1', T3))).toBe('operation_not_dispatchable')
+    expect(codeOf(() => claimOnRunning(store, ACTOR, 'run_1', 'op_1', T3))).toBe('operation_not_dispatchable')
     const replay = store.decideWait(ACTOR, 'run_1', 'wait_1', { decisionId: 'dec_rej', action: 'reject', decidedAt: T4 })
     expect(replay.replayed).toBe(true)
     expect(replay.events).toEqual([])
@@ -1843,6 +1863,7 @@ describe('runtime store: input waits, submissions and idempotency', () => {
             } as Record<string, unknown>,
           },
           { path: 'password', label: '口令', secret: true, schema: { type: 'string', description: 'd' } },
+          { path: 'note', label: '备注', schema: { type: 'string' } },
         ],
       },
     })
@@ -1986,7 +2007,13 @@ describe('runtime store: input waits, submissions and idempotency', () => {
         kind: 'input',
         createdAt: T1,
         expiresAt: EXPIRES,
-        form: { missing: ['password'], fields: [{ path: 'password', secret: true, schema: { type: 'string' } }] },
+        form: {
+          missing: ['password'],
+          fields: [
+            { path: 'password', secret: true, schema: { type: 'string' } },
+            { path: 'reportId', schema: { type: 'string' } },
+          ],
+        },
       })
       fileStore.submitWaitInput(ACTOR, 'run_1', 'wait_1', {
         submissionId: 'inp_1',
@@ -2184,7 +2211,13 @@ describe('runtime store: input waits, submissions and idempotency', () => {
         kind: 'input',
         createdAt: T1,
         expiresAt: EXPIRES,
-        form: { missing: ['profile.pin'], fields: [{ path: 'profile.pin', secret: true, schema: { type: 'string' } }] },
+        form: {
+          missing: ['profile.pin'],
+          fields: [
+            { path: 'profile.pin', secret: true, schema: { type: 'string' } },
+            { path: 'reportId', schema: { type: 'string' } },
+          ],
+        },
       })
       const submitted = fileStore.submitWaitInput(ACTOR, 'run_1', 'wait_1', {
         submissionId: 'inp_1',
@@ -2317,7 +2350,7 @@ describe('runtime store: session entries', () => {
       createdAt: T1,
     })
     // A-03-r1：tool_result 只能绑定到已确定终态且状态一致的操作。
-    store.claimOperation(ACTOR, 'run_1', 'op_1', T1)
+    claimOnRunning(store, ACTOR, 'run_1', 'op_1', T1)
     store.settleOperation(ACTOR, 'run_1', 'op_1', { at: T2, outcome: { kind: 'succeeded', outbound: true } })
     store.appendSessionEntry(ACTOR, { id: 'entry_1', conversationId: 'conv_1', runId: 'run_1', createdAt: T1, kind: 'user_input', text: 'u1' })
     store.appendSessionEntry(ACTOR, { id: 'entry_2', conversationId: 'conv_1', runId: 'run_1', createdAt: T1, kind: 'user_input', text: 'u2' })
@@ -2888,8 +2921,8 @@ describe('runtime store: audit log, tool evidence and logging whitelist', () => 
         argsRaw: { password: 'LogCanary#1' },
         createdAt: T1,
       })
-      logged.claimOperation(ACTOR, 'run_1', 'op_1', T1)
-      expect(codeOf(() => logged.claimOperation(ACTOR, 'run_1', 'op_1', T2))).toBe('operation_not_dispatchable')
+      claimOnRunning(logged, ACTOR, 'run_1', 'op_1', T1)
+      expect(codeOf(() => claimOnRunning(logged, ACTOR, 'run_1', 'op_1', T2))).toBe('operation_not_dispatchable')
       expect(calls.length).toBe(1)
       const allowedKeys = new Set(['dimension', 'op', 'code', 'runId', 'operationId', 'waitId', 'decisionId', 'seq'])
       for (const key of Object.keys(calls[0]?.fields ?? {})) expect(allowedKeys.has(key)).toBe(true)
@@ -3037,7 +3070,11 @@ describe('runtime store: fix-2 short/numeric secret masking and tool_result stat
         expiresAt: EXPIRES,
         form: {
           missing: ['pin (1)'],
-          fields: [{ path: 'pin', secret: true, schema: { type: 'string', default: '1' } }],
+          fields: [
+            { path: 'pin', secret: true, schema: { type: 'string', default: '1' } },
+            { path: 'device', schema: { type: 'string' } },
+            { path: 'note', schema: { type: 'string' } },
+          ],
         },
       })
       expect(opened.wait.id).toBe('wait_1')
@@ -3220,7 +3257,7 @@ describe('runtime store: fix-2 short/numeric secret masking and tool_result stat
       expect(JSON.parse(opRow.secret_fields)).toEqual(['profile.pin', 'otp', 'flag', 'codes'])
       expect(s.readOperationExecutionArgs(ACTOR, 'run_1', 'op_f')).toEqual(rawArgs)
 
-      s.claimOperation(ACTOR, 'run_1', 'op_f', T1)
+      claimOnRunning(s, ACTOR, 'run_1', 'op_f', T1)
       const reason = 'bad pin 1234 otp 123456 flag true codes 77 88 at 2026-01-01T00:00:01.000Z'
       const settled = s.settleOperation(ACTOR, 'run_1', 'op_f', {
         at: T2,
@@ -3385,7 +3422,17 @@ describe('runtime store: fix-2 short/numeric secret masking and tool_result stat
         kind: 'input',
         createdAt: T2,
         expiresAt: EXPIRES,
-        form: { missing: ['profile.pin (4321)'], fields: [{ path: 'profile.pin', secret: true, schema: { type: 'number' } }] },
+        form: {
+          missing: ['profile.pin (4321)'],
+          fields: [
+            { path: 'profile.pin', secret: true, schema: { type: 'number' } },
+            { path: 'otp', schema: { type: 'array' } },
+            { path: 'flag', schema: { type: 'boolean' } },
+            { path: 'codes', schema: { type: 'array' } },
+            { path: 'device', schema: { type: 'string' } },
+            { path: 'note', schema: { type: 'string' } },
+          ],
+        },
       })
       if (inputWait.wait.kind === 'input') {
         expect(inputWait.wait.form.missing).toEqual(['profile.pin (***)'])
@@ -3459,7 +3506,7 @@ describe('runtime store: fix-2 short/numeric secret masking and tool_result stat
 
       // unknown：任何已确定终态 draft 均拒绝，且不写条目、不产生 entry.appended。
       s.createOperation(ACTOR, { id: 'op_unknown', runId: 'run_1', toolName: 't', toolKind: 'business.command', riskLevel: 'R3', argsRaw: {}, createdAt: T1 })
-      s.claimOperation(ACTOR, 'run_1', 'op_unknown', T1)
+      claimOnRunning(s, ACTOR, 'run_1', 'op_unknown', T1)
       s.settleOperation(ACTOR, 'run_1', 'op_unknown', { at: T2, outcome: { kind: 'unknown', outbound: true, reason: 'transport_lost' } })
       expect(codeOfToolResult('tr_u1', 'op_unknown', 'succeeded')).toBe('invalid_input')
       expect(codeOfToolResult('tr_u2', 'op_unknown', 'failed')).toBe('invalid_input')
@@ -3471,7 +3518,7 @@ describe('runtime store: fix-2 short/numeric secret masking and tool_result stat
       s.createOperation(ACTOR, { id: 'op_ready', runId: 'run_1', toolName: 't', toolKind: 'business.query', riskLevel: 'R0', argsRaw: {}, createdAt: T1 })
       expect(codeOfToolResult('tr_ready', 'op_ready', 'succeeded')).toBe('invalid_input')
       s.createOperation(ACTOR, { id: 'op_disp', runId: 'run_1', toolName: 't', toolKind: 'business.command', riskLevel: 'R2', argsRaw: {}, createdAt: T1 })
-      s.claimOperation(ACTOR, 'run_1', 'op_disp', T1)
+      claimOnRunning(s, ACTOR, 'run_1', 'op_disp', T1)
       expect(codeOfToolResult('tr_disp', 'op_disp', 'succeeded')).toBe('invalid_input')
       s.createOperation(ACTOR, {
         id: 'op_aw_input',
@@ -3498,7 +3545,7 @@ describe('runtime store: fix-2 short/numeric secret masking and tool_result stat
 
       // succeeded：状态不匹配拒绝，匹配允许。
       s.createOperation(ACTOR, { id: 'op_succ', runId: 'run_1', toolName: 't', toolKind: 'business.command', riskLevel: 'R1', argsRaw: {}, createdAt: T1 })
-      s.claimOperation(ACTOR, 'run_1', 'op_succ', T1)
+      claimOnRunning(s, ACTOR, 'run_1', 'op_succ', T1)
       s.settleOperation(ACTOR, 'run_1', 'op_succ', { at: T2, outcome: { kind: 'succeeded', outbound: true } })
       expect(codeOfToolResult('tr_succ_bad', 'op_succ', 'failed')).toBe('invalid_input')
       const succEntry = appendToolResult('tr_succ_ok', 'op_succ', 'succeeded')
@@ -3507,7 +3554,7 @@ describe('runtime store: fix-2 short/numeric secret masking and tool_result stat
 
       // failed：状态不匹配拒绝，匹配允许。
       s.createOperation(ACTOR, { id: 'op_fail', runId: 'run_1', toolName: 't', toolKind: 'business.command', riskLevel: 'R1', argsRaw: {}, createdAt: T1 })
-      s.claimOperation(ACTOR, 'run_1', 'op_fail', T1)
+      claimOnRunning(s, ACTOR, 'run_1', 'op_fail', T1)
       s.settleOperation(ACTOR, 'run_1', 'op_fail', {
         at: T2,
         outcome: { kind: 'failed', outbound: true, code: 'TIMEOUT', reason: 'x', retryable: false },
@@ -3564,7 +3611,7 @@ describe('runtime store: fix-2 short/numeric secret masking and tool_result stat
         summary: 's',
         argsRedacted: {},
       })
-      s.closeWait(ACTOR, 'run_1', 'wait_exp', { status: 'expired', at: T2 })
+      s.closeWait(ACTOR, 'run_1', 'wait_exp', { status: 'expired', at: EXPIRES })
       expect(codeOfToolResult('tr_exp_bad', 'op_exp', 'cancelled')).toBe('invalid_input')
       const expEntry = appendToolResult('tr_exp_ok', 'op_exp', 'expired')
       if (expEntry.entry.kind === 'tool_result') expect(expEntry.entry.status).toBe('expired')
@@ -3726,7 +3773,17 @@ describe('runtime store: fix-4 literal masking coverage and form masking order',
         kind: 'input',
         createdAt: T1,
         expiresAt: EXPIRES,
-        form: { missing: ['token'], fields: [{ path: 'token', label: 'token', secret: true, schema: { type: 'string' } }] },
+        form: {
+          missing: ['token'],
+          fields: [
+            { path: 'token', label: 'token', secret: true, schema: { type: 'string' } },
+            { path: 'path', schema: { type: 'string' } },
+            { path: 'device', schema: { type: 'string' } },
+            { path: 'status', schema: { type: 'string' } },
+            { path: 'note', schema: { type: 'string' } },
+            { path: 'kind', schema: { type: 'string' } },
+          ],
+        },
       })
       const submitted = s.submitWaitInput(ACTOR, 'run_1', 'wait_3', {
         submissionId: 'inp_1',

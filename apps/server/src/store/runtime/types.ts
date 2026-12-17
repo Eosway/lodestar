@@ -75,6 +75,13 @@ export interface RunMutationResult {
   readonly event: RunEvent
 }
 
+export interface CancelRunResult {
+  readonly run: RunView
+  readonly accepted: true
+  readonly cancelRequestedAt: string
+  readonly events: readonly RunEvent[]
+}
+
 export interface UpdateRunStatusInput {
   readonly status: RunStatus
   readonly at: string
@@ -216,6 +223,10 @@ export interface SubmitWaitInputInput {
   readonly missing?: readonly string[]
   /** 重新校验失败的摘要（已脱敏，不含值原文）。 */
   readonly validationErrors?: readonly string[]
+  /** 内部校验结论：操作是否仍需人工确认；为 true 时服务端强制落 awaiting_approval，绝不落 ready。 */
+  readonly needsApproval?: boolean
+  /** 新提交字段带来的 secret 路径，与操作既有 secret_fields 取并集。 */
+  readonly secretFieldPaths?: readonly string[]
   /** 调用方附加的脱敏选项（额外 secretValues/secretKeys）。 */
   readonly redaction?: RedactionMaskOptions
 }
@@ -302,6 +313,32 @@ export interface EntriesPage {
 export interface InternalEntriesPage {
   readonly entries: readonly SessionEntry[]
   readonly nextAfterSeq: number | null
+}
+
+export interface ApplyToolBatchEntry {
+  readonly draft: SessionEntryDraft
+  readonly options?: AppendSessionEntryOptions
+}
+
+/** M5：同一事务内批量创建操作或批量提交条目；任一步失败整批回滚。 */
+export interface ApplyToolBatchInput {
+  readonly operations?: readonly CreateOperationInput[]
+  readonly entries?: readonly ApplyToolBatchEntry[]
+}
+
+export interface ApplyToolBatchResult {
+  readonly operations: readonly OperationView[]
+  readonly entries: readonly SessionEntry[]
+  readonly events: readonly RunEvent[]
+}
+
+/** 宿主审批执行所需的持久记录快照（含内部 argsDigest，绝不经公开 DTO 暴露）。 */
+export interface ApprovedOperationSnapshot {
+  readonly operation: OperationView
+  readonly decision: DecisionView
+  readonly wait: WaitView
+  readonly run: RunView
+  readonly argsDigest: string
 }
 
 // ---------------------------------------------------------------------------
@@ -454,8 +491,12 @@ export interface RuntimeStore {
   // runs
   createRun(actorId: string, input: CreateRunInput): RunMutationResult
   updateRunStatus(actorId: string, runId: string, input: UpdateRunStatusInput): UpdateRunStatusResult
+  /** B1：原子接受取消请求；重复取消幂等返回同一时间戳与空事件。 */
+  requestCancel(actorId: string, runId: string, at: string): CancelRunResult
   getRun(actorId: string, runId: string): RunView
   getRunSnapshot(actorId: string, runId: string): RunSnapshot
+  /** 仅供宿主恢复扫描；按 created_at, id 升序返回全部非终态 run。 */
+  listActiveRuns(): readonly RunView[]
   listWaits(actorId: string, runId: string): readonly WaitView[]
   listOperations(actorId: string, runId: string): readonly OperationView[]
   // operations
@@ -466,6 +507,10 @@ export interface RuntimeStore {
   claimOperation(actorId: string, runId: string, operationId: string, at: string): OperationMutationResult
   settleOperation(actorId: string, runId: string, operationId: string, input: SettleOperationInput): OperationMutationResult
   resolveUnknownOperation(actorId: string, runId: string, operationId: string, input: ResolveUnknownOperationInput): OperationMutationResult
+  /** 读取已批准操作及其持久 Decision/Wait/Run/argsDigest；未批准返回 undefined。 */
+  readApprovedOperation(actorId: string, runId: string, operationId: string): ApprovedOperationSnapshot | undefined
+  /** M5：同事务批量创建操作/批量提交条目；任一步失败整批回滚。 */
+  applyToolBatch(actorId: string, runId: string, input: ApplyToolBatchInput): ApplyToolBatchResult
   // waits
   openWait(actorId: string, input: OpenWaitInput): WaitMutationResult
   getWait(actorId: string, runId: string, waitId: string): WaitView

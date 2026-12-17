@@ -5,6 +5,7 @@ import type { AgentSliceDriver, ToolRegistry, Transport } from '@eosway/lodestar
 import type { RequestIdentity } from '../identity.js'
 import type { RunCoordinator } from '../run/coordinator/index.js'
 import { createRunCoordinator, type CoordinatorBudgets, type RunCoordinatorOptions } from '../run/coordinator/index.js'
+import { WaitService } from '../run/waits/index.js'
 import type { RuntimeStore } from '../store/runtime/index.js'
 import type { WriteToolsMode } from '../env/index.js'
 import type { CapabilitiesView } from '../capabilities.js'
@@ -41,6 +42,7 @@ export interface CoordinatorComposed {
   readonly settings: ServerSettings
   readonly runtimeStore: RuntimeStore
   readonly coordinator: RunCoordinator
+  readonly waits: WaitService
   readonly registry: ToolRegistry
   readonly withheld: readonly WithheldTool[]
   readonly writeTools: readonly RegisteredTool[]
@@ -91,8 +93,17 @@ export function composeCoordinatorPath(args: ComposeCoordinatorPathArgs): Coordi
     ...(runtime.driver === undefined ? {} : { driver: runtime.driver }),
     ...(runtime.now === undefined ? {} : { now: runtime.now }),
     ...(runtime.generateId === undefined ? {} : { generateId: runtime.generateId }),
+    ...(args.settings.confirmationSecret === undefined ? {} : { confirmationSecret: args.settings.confirmationSecret }),
+    approvalTtlMs: args.settings.approvalTtlMs,
   }
   const coordinator = createRunCoordinator(coordinatorOptions)
+  const waits = new WaitService({
+    store: args.runtimeStore,
+    registry: args.registry,
+    coordinator,
+    now: runtime.now,
+    generateId: runtime.generateId,
+  })
   void args.logger
   return {
     runtimePath: 'coordinator',
@@ -101,6 +112,7 @@ export function composeCoordinatorPath(args: ComposeCoordinatorPathArgs): Coordi
     settings: args.settings,
     runtimeStore: args.runtimeStore,
     coordinator,
+    waits,
     registry: args.registry,
     withheld: args.withheld,
     writeTools: args.writeTools,

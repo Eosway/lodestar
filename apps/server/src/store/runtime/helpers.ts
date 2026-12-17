@@ -27,6 +27,9 @@ export const HARD_FORBIDDEN_KEYS = [
   'Authorization',
   'secretFormValues',
   'credentials',
+  '__proto__',
+  'constructor',
+  'prototype',
 ] as const
 
 /** 审计 details 允许的键白名单：全部是短标量元数据，禁止响应体、带凭据 URL、请求头。 */
@@ -548,7 +551,7 @@ function sanitizeFieldSchemaValue(raw: unknown, options: RedactionMaskOptions | 
         if (Array.isArray(value)) {
           out.enum = value
             .filter((item) => item === null || typeof item === 'string' || typeof item === 'number' || typeof item === 'boolean')
-            .map((item) => item)
+            .map((item) => (typeof item === 'string' ? redactText(item, options) : item))
         }
         break
       }
@@ -564,10 +567,16 @@ function sanitizeFieldSchemaValue(raw: unknown, options: RedactionMaskOptions | 
       }
       case 'properties': {
         if (isPlainObject(value)) {
-          const properties: Record<string, Record<string, unknown>> = {}
+          // M1：属性名由资产决定，必须按自有属性安全定义，不能经 `obj[name] = ...` 触发 __proto__ 污染。
+          const properties: Record<string, Record<string, unknown>> = Object.create(null) as Record<string, Record<string, unknown>>
           for (const [name, child] of Object.entries(value)) {
             // 属性名是字段结构标识，不改写；其下的自由文本值仍按字段定义脱敏。
-            properties[name] = sanitizeFieldSchemaValue(child, options, depth + 1)
+            Object.defineProperty(properties, name, {
+              value: sanitizeFieldSchemaValue(child, options, depth + 1),
+              enumerable: true,
+              writable: true,
+              configurable: true,
+            })
           }
           out.properties = properties
         }
@@ -608,7 +617,7 @@ export function sanitizeWaitForm(form: WaitFormInput, options?: RedactionMaskOpt
     return {
       // 字段路径是表单结构标识（与 missing/submit 键对齐），不改写。
       path,
-      ...(field.label === undefined ? {} : { label: redactText(field.label, options) }),
+      ...(field.label === undefined ? {} : { label: clipCodePoints(redactText(field.label, options), FORM_LABEL_MAX_CHARS) }),
       required: true as const,
       schema,
       ...(field.secret === true ? { secret: true as const } : {}),
@@ -620,6 +629,94 @@ export function sanitizeWaitForm(form: WaitFormInput, options?: RedactionMaskOpt
     throw new RuntimeStoreError('invalid_input', `wait form exceeds ${FORM_SCHEMA_MAX_BYTES} bytes`)
   }
   return view
+}
+
+export const FORM_LABEL_MAX_CHARS = 120
+
+const SENSITIVE_SCHEMA_KEY_HINTS = [
+  'password',
+  'passwd',
+  'pin',
+  'pinfeld',
+  'otp',
+  'passcode',
+  'secret',
+  'token',
+  'credential',
+  'apikey',
+  'verificationcode',
+  'smscode',
+  'totp',
+  'privatekey',
+  'accesstoken',
+  'refreshtoken',
+] as const
+
+function isSensitiveSchemaName(name: string): boolean {
+  const lower = name.toLowerCase()
+  return SENSITIVE_SCHEMA_KEY_HINTS.some((hint) => lower === hint || lower.includes(hint))
+}
+
+function schemaPropertySecret(name: string, schema: Record<string, unknown>): boolean {
+  return isSensitiveSchemaName(name) || schema.secret === true || schema.writeOnly === true || schema.format === 'password' || schema['x-secret'] === true
+}
+
+/** 从工具 inputSchema 递归推导 secret 字段路径（secret/writeOnly/format=password 或敏感字段名）。 */
+export function deriveSecretFieldPaths(inputSchema: unknown, prefix = ''): string[] {
+  const out: string[] = []
+  if (!isPlainObject(inputSchema)) return out
+  const properties = inputSchema.properties
+  if (!isPlainObject(properties)) return out
+  for (const [name, rawChild] of Object.entries(properties)) {
+    if (!isPlainObject(rawChild)) continue
+    const path = prefix.length === 0 ? name : `${prefix}.${name}`
+    if (schemaPropertySecret(name, rawChild)) out.push(path)
+    if (isPlainObject(rawChild.properties)) out.push(...deriveSecretFieldPaths(rawChild, path))
+    if (isPlainObject(rawChild.items)) out.push(...deriveSecretFieldPaths({ properties: rawChild.items.properties }, path))
+  }
+  return [...new Set(out)]
+}
+
+function defineOwn(target: Record<string, unknown>, key: string, value: unknown): void {
+  Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true })
+}
+
+function cloneJsonValue(value: unknown): unknown {
+  if (value === undefined) return undefined
+  return JSON.parse(JSON.stringify(value)) as unknown
+}
+
+function setDottedValue(target: Record<string, unknown>, dotted: string, value: unknown): void {
+  const segments = dotted.split('.')
+  let cursor = target
+  for (let index = 0; index < segments.length - 1; index += 1) {
+    const segment = segments[index] as string
+    const existing = Object.prototype.hasOwnProperty.call(cursor, segment) ? cursor[segment] : undefined
+    if (!isPlainObject(existing)) {
+      const child: Record<string, unknown> = {}
+      defineOwn(cursor, segment, child)
+      cursor = child
+    } else {
+      cursor = existing
+    }
+  }
+  defineOwn(cursor, segments[segments.length - 1] as string, value)
+}
+
+/**
+ * B3：把补参 values 合并进持久执行参数（返回新对象，不修改入参）。
+ * 键必须在调用方完成白名单校验；点分键按嵌套路径写入，且在顶层已有同名键时覆盖该顶层键。
+ */
+export function mergeOperationArgs(base: Readonly<Record<string, unknown>>, values: Readonly<Record<string, unknown>>): Record<string, unknown> {
+  assertNoForbiddenKeys(values, 'values')
+  const baseCopy = cloneJsonValue(base)
+  const merged: Record<string, unknown> = isPlainObject(baseCopy) ? (baseCopy as Record<string, unknown>) : {}
+  for (const [key, rawValue] of Object.entries(values)) {
+    const value = cloneJsonValue(rawValue)
+    if (key.includes('.') && !Object.prototype.hasOwnProperty.call(merged, key)) setDottedValue(merged, key, value)
+    else defineOwn(merged, key, value)
+  }
+  return merged
 }
 
 // ---------------------------------------------------------------------------

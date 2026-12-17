@@ -394,9 +394,10 @@ export const RUNTIME_SCHEMA_SQL = `
   ${immutableTriggers('runtime_tool_evidence')}
   ${immutableTriggers('runtime_operation_inputs')}
 
-  -- 数据库中也不允许把 dispatching/unknown 重置回 ready（无回收器、无自动重投）。
+  -- B6：dispatching 只能落到 succeeded/failed/unknown；unknown 只能由证据补记为 succeeded/failed（无回收器、无自动重投）。
   CREATE TRIGGER IF NOT EXISTS trg_runtime_operations_no_requeue BEFORE UPDATE OF status ON runtime_operations
-  WHEN OLD.status IN ('dispatching', 'unknown') AND NEW.status = 'ready'
+  WHEN (OLD.status = 'dispatching' AND NEW.status NOT IN ('dispatching', 'succeeded', 'failed', 'unknown'))
+    OR (OLD.status = 'unknown' AND NEW.status NOT IN ('unknown', 'succeeded', 'failed'))
   BEGIN SELECT RAISE(ABORT, 'runtime_operation_no_requeue'); END;
 `
 

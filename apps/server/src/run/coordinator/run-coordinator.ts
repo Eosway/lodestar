@@ -4,11 +4,12 @@ import type { StreamFn, ThinkingLevel } from '@earendil-works/pi-agent-core'
 import type { Api, Model } from '@earendil-works/pi-ai'
 import {
   createAgentSliceDriver,
+  confirmationArgsDigest,
   projectSessionEntries,
+  type Actor,
   type AgentSliceAssistantFact,
   type AgentSliceCoordinatorPort,
   type AgentSliceDriver,
-  type AgentSliceFact,
   type AgentSliceRequestCapture,
   type AgentSliceResult,
   type AgentSliceToolResultFact,
@@ -19,13 +20,16 @@ import {
   type ToolRegistry,
   type ToolResultOutcome,
   type Transport,
+  type AgentSliceFact,
+  type OperationDispatchResult,
 } from '@eosway/lodestar-runtime'
-import { isRunTerminal, type ErrorCode, type RunFailure, type RunView } from '@eosway/lodestar-spec'
+import { isRunTerminal, type ErrorCode, type RunFailure, type RunView, type OperationView } from '@eosway/lodestar-spec'
 
 import type { RequestIdentity } from '../../identity.js'
-import type { RuntimeStore, SessionEntryDraft } from '../../store/runtime/index.js'
+import { deriveSecretFieldPaths, type CreateOperationInput, type RuntimeStore, type SessionEntryDraft } from '../../store/runtime/index.js'
 import { createStepBudget, RuntimeOperationDispatcher, type RuntimeOperationDispatcherOptions } from './operation-dispatcher.js'
 import { CoordinatorToolBoundary, type CreatedOperationRecord } from './tool-boundary.js'
+import { buildInputWaitForm } from '../waits/wait-form.js'
 
 export interface CoordinatorBudgets {
   /** 传给 pi-ai stream options 的传输层重试次数（仅约束支持该参数的 provider）。 */
@@ -52,6 +56,12 @@ export interface RunCoordinatorOptions {
   readonly driver?: AgentSliceDriver
   readonly now?: () => string
   readonly generateId?: (prefix: string) => string
+  /** 审批 proof 的瞬时 secret（只传 runTool，不进任何持久或日志）。 */
+  readonly confirmationSecret?: string
+  /** 审批等待默认 TTL（毫秒）；工具 manifest 的 ttlSeconds 优先。 */
+  readonly approvalTtlMs?: number
+  /** 缺参输入等待 TTL（毫秒）。 */
+  readonly inputWaitTtlMs?: number
 }
 
 export interface CoordinatorInput {
@@ -90,6 +100,26 @@ export interface RunCoordinator {
   /** 等待全部已接受输入（含排队与执行中）到达终态或失败。 */
   drain(): Promise<void>
   getTrace(runId: string): CoordinatorRunTrace | undefined
+  /** W3b：决定/补参/取消/到期后由宿主调用，从最后已提交状态继续等待中的 run。 */
+  resumeRun(runId: string, options?: ResumeRunOptions): Promise<void>
+}
+
+export interface ResumeRunOptions {
+  /** 处理批准请求时的内存身份；重启后不可还原时缺省，由分发器 fail-closed。 */
+  readonly approver?: Actor
+}
+
+interface WaitingOutcome {
+  readonly kind: 'waiting'
+}
+
+interface WaitingBlock {
+  readonly job: InternalJob
+  readonly conversationId: string
+  readonly trace: CoordinatorRunTrace
+  readonly approvers: Map<string, Actor>
+  readonly resolve: (run: RunView) => void
+  resuming?: Promise<void>
 }
 
 interface InternalJob {
@@ -119,6 +149,7 @@ interface DriverRunState {
   toolBatchSeen: boolean
   toolBatchCommitted: boolean
   lastAssistantText?: string
+  hostAssistant?: AgentSliceAssistantFact
 }
 
 const DEFAULT_BUDGETS = { transportRetries: 1, maxModelStepRetries: 1, maxCompressionAttempts: 1 } as const
@@ -201,6 +232,7 @@ class RuntimeRunCoordinator implements RunCoordinator {
   readonly #queues = new Map<string, InternalJob[]>()
   readonly #active = new Map<string, InternalJob>()
   readonly #allJobs = new Set<Promise<void>>()
+  readonly #waitingBlocks = new Map<string, WaitingBlock>()
 
   constructor(options: RunCoordinatorOptions) {
     this.#options = options
@@ -284,6 +316,274 @@ class RuntimeRunCoordinator implements RunCoordinator {
     return this.#traces.get(runId)
   }
 
+  async resumeRun(runId: string, options: ResumeRunOptions = {}): Promise<void> {
+    const block = this.#waitingBlocks.get(runId)
+    if (block === undefined) return
+    if (options.approver !== undefined) block.approvers.set(options.approver.id, options.approver)
+    if (block.resuming !== undefined) {
+      await block.resuming
+      return
+    }
+    const task = this.#resumeWaiting(block).finally(() => {
+      if (block.resuming === task) block.resuming = undefined
+    })
+    block.resuming = task
+    await task
+  }
+
+  async #resumeWaiting(block: WaitingBlock): Promise<void> {
+    const { job } = block
+    const actorId = job.identity.actor.id
+    try {
+      const outcome = await this.#resumeBatch(block)
+      if ('kind' in outcome) return
+      this.#waitingBlocks.delete(job.runId)
+      block.resolve(outcome)
+    } catch (error) {
+      let finalRun: RunView | undefined
+      try {
+        const current = this.#options.store.getRun(actorId, job.runId)
+        finalRun = isRunTerminal(current.status) ? current : this.#failRun(actorId, job.runId, 'INTERNAL', messageOf(error))
+      } catch {
+        finalRun = undefined
+      }
+      if (finalRun !== undefined) {
+        this.#waitingBlocks.delete(job.runId)
+        block.resolve(finalRun)
+      } else if (this.#waitingBlocks.get(job.runId) === block) {
+        // run 无法读取时保持等待，避免静默吞掉错误。
+      }
+    }
+  }
+
+  async #handleWaitBatch(
+    job: InternalJob,
+    conversationId: string,
+    boundary: CoordinatorToolBoundary,
+    state: DriverRunState,
+    _trace: CoordinatorRunTrace
+  ): Promise<RunView | WaitingOutcome> {
+    const { store } = this.#options
+    const actorId = job.identity.actor.id
+    const assistant = state.hostAssistant
+    const plan = boundary.hostPlan
+    if (assistant === undefined || assistant.toolCalls.length === 0 || plan === undefined) {
+      return this.#failRun(actorId, job.runId, 'INTERNAL', 'host tool batch is missing its plan or assistant message')
+    }
+    if (plan.kind === 'unresolvable') {
+      return this.#failRun(actorId, job.runId, 'INTERNAL', `tool batch cannot be routed: ${plan.reason}`)
+    }
+    // 未配置确认密钥时无法签发审批 proof：保持 W2b 的保守行为（整批不落库、明确失败）。
+    if (this.#options.confirmationSecret === undefined && plan.calls.some((item) => item.requiresApproval)) {
+      return this.#failRun(
+        actorId,
+        job.runId,
+        'CONFIRMATION_REQUIRED',
+        'tool batch requires host dispatch (approval or unbound tool); confirmation secret is not configured'
+      )
+    }
+    const plannedByCall = new Map(plan.calls.map((item) => [item.call.toolCallId, item]))
+    const createdAt = this.#now()
+    const operationInputs: CreateOperationInput[] = []
+    const toolCalls = []
+    const waitMeta: Array<{
+      readonly operationId: string
+      readonly manifest: (typeof plan.calls)[number]['manifest']
+      readonly missing: readonly string[]
+      readonly status: 'ready' | 'awaiting_input' | 'awaiting_approval'
+    }> = []
+    for (const call of assistant.toolCalls) {
+      const planned = plannedByCall.get(call.toolCallId)
+      if (planned === undefined) {
+        return this.#failRun(actorId, job.runId, 'INTERNAL', 'host tool batch plan does not match assistant tool calls')
+      }
+      const manifest = planned.manifest
+      const secretPaths = deriveSecretFieldPaths(manifest.inputSchema)
+      const status: 'ready' | 'awaiting_input' | 'awaiting_approval' =
+        planned.missing.length > 0 ? 'awaiting_input' : planned.requiresApproval ? 'awaiting_approval' : 'ready'
+      const operationId = this.#newId('op')
+      operationInputs.push({
+        id: operationId,
+        runId: job.runId,
+        toolName: manifest.name,
+        toolKind: manifest.kind,
+        ...(manifest.riskLevel === undefined ? {} : { riskLevel: manifest.riskLevel }),
+        status,
+        argsRaw: { ...call.arguments },
+        ...(status === 'awaiting_approval' ? { argsDigest: confirmationArgsDigest(call.arguments) } : {}),
+        ...(secretPaths.length === 0 ? {} : { secretFieldPaths: secretPaths }),
+        createdAt,
+      })
+      toolCalls.push({
+        operationId,
+        toolName: manifest.name,
+        toolKind: manifest.kind,
+        arguments: call.arguments,
+      })
+      waitMeta.push({ operationId, manifest, missing: planned.missing, status })
+    }
+    // M5：Operation 与含全部 toolCalls 的助手条目在同一事务内落地，任一步失败整批回滚。
+    const applied = store.applyToolBatch(actorId, job.runId, {
+      operations: operationInputs,
+      entries: [
+        {
+          draft: {
+            id: this.#newId('entry'),
+            conversationId,
+            createdAt,
+            runId: job.runId,
+            kind: 'assistant_message',
+            text: assistant.text,
+            toolCalls,
+            ...(assistant.privateState === undefined ? {} : { privateState: assistant.privateState }),
+          },
+        },
+      ],
+    })
+    state.assistantSeen = true
+    state.lastAssistantText = assistant.text
+    state.assistantEntryCommitted = true
+    for (let index = 0; index < waitMeta.length; index += 1) {
+      const meta = waitMeta[index]!
+      if (meta.status === 'ready') continue
+      const operation = applied.operations[index]!
+      const waitCreatedAt = this.#now()
+      if (meta.status === 'awaiting_input') {
+        const ttlMs = this.#options.inputWaitTtlMs ?? 300_000
+        const expiresAt = new Date(Date.parse(waitCreatedAt) + ttlMs).toISOString()
+        store.openWait(actorId, {
+          id: this.#newId('wait'),
+          runId: job.runId,
+          operationId: operation.id,
+          kind: 'input',
+          createdAt: waitCreatedAt,
+          expiresAt,
+          form: buildInputWaitForm(meta.manifest, meta.missing),
+        })
+      } else {
+        const ttlMs =
+          meta.manifest.confirmation?.ttlSeconds !== undefined ? meta.manifest.confirmation.ttlSeconds * 1000 : (this.#options.approvalTtlMs ?? 300_000)
+        const expiresAt = new Date(Date.parse(waitCreatedAt) + ttlMs).toISOString()
+        store.openWait(actorId, {
+          id: this.#newId('wait'),
+          runId: job.runId,
+          operationId: operation.id,
+          kind: 'approval',
+          createdAt: waitCreatedAt,
+          expiresAt,
+          summary: `确认执行工具 ${meta.manifest.title ?? meta.manifest.name}`,
+          argsRedacted: operation.argsSummary ?? {},
+          ...(meta.manifest.confirmation?.card === undefined ? {} : { card: meta.manifest.confirmation.card }),
+        })
+      }
+    }
+    store.updateRunStatus(actorId, job.runId, { status: 'waiting', at: this.#now() })
+    return { kind: 'waiting' }
+  }
+
+  async #resumeBatch(block: WaitingBlock): Promise<RunView | WaitingOutcome> {
+    const { store } = this.#options
+    const { job, conversationId, trace, approvers } = block
+    const actorId = job.identity.actor.id
+    const current = store.getRun(actorId, job.runId)
+    if (isRunTerminal(current.status)) return current
+    if (current.cancelRequestedAt !== undefined) return this.#cancelRun(actorId, job.runId)
+    if (store.listWaits(actorId, job.runId).some((wait) => wait.status === 'open')) return { kind: 'waiting' }
+    const operations = store.listOperations(actorId, job.runId)
+    const entries = this.#loadAllEntries(actorId, conversationId)
+    const resulted = new Set(
+      entries.filter((entry): entry is Extract<SessionEntry, { kind: 'tool_result' }> => entry.kind === 'tool_result').map((entry) => entry.operationId)
+    )
+    const pending = operations.filter((operation) => !resulted.has(operation.id))
+    if (pending.length === 0) {
+      if (current.status === 'waiting') store.updateRunStatus(actorId, job.runId, { status: 'running', at: this.#now() })
+      return this.#executeLoop(job, conversationId, trace)
+    }
+    if (pending.some((operation) => operation.status === 'awaiting_input' || operation.status === 'awaiting_approval')) {
+      return { kind: 'waiting' }
+    }
+    const pendingIds = new Set(pending.map((operation) => operation.id))
+    const assistantEntry = [...entries]
+      .reverse()
+      .find(
+        (entry): entry is Extract<SessionEntry, { kind: 'assistant_message' }> =>
+          entry.kind === 'assistant_message' && entry.toolCalls.some((call) => pendingIds.has(call.operationId))
+      )
+    if (assistantEntry === undefined) {
+      return { kind: 'waiting' }
+    }
+    const orderedIds = assistantEntry.toolCalls.filter((call) => pendingIds.has(call.operationId)).map((call) => call.operationId)
+    if (orderedIds.length !== pending.length) {
+      throw new Error('pending operations do not match the committed assistant tool calls')
+    }
+    // 等待结束：run 回到 running 才能领取操作；后续若仍缺参/需确认会再次转 waiting。
+    store.updateRunStatus(actorId, job.runId, { status: 'running', at: this.#now() })
+    const steps = createStepBudget()
+    const transport = this.#options.createTransport(job.identity)
+    const dispatcher = new RuntimeOperationDispatcher({
+      store,
+      actorId,
+      identity: job.identity,
+      runId: job.runId,
+      registry: this.#options.registry,
+      transport,
+      steps,
+      newId: this.#newId,
+      clock: this.#now,
+      ...(this.#options.maxToolCalls === undefined ? {} : { maxToolCalls: this.#options.maxToolCalls }),
+      ...(this.#options.confirmationSecret === undefined ? {} : { confirmationSecret: this.#options.confirmationSecret }),
+      resolveApprover: (approverId) => approvers.get(approverId),
+    })
+    const modelTexts = new Map<string, string>()
+    let unknown = false
+    for (const operationId of orderedIds) {
+      const operation = store.getOperation(actorId, job.runId, operationId)
+      if (operation.status === 'ready') {
+        const result = await dispatcher.dispatch({ operationId, inputVersion: operation.inputVersion, caller: 'host_dispatch' }, job.signal)
+        if (result.outcome === 'unknown') {
+          unknown = true
+          break
+        }
+        modelTexts.set(operationId, modelTextForDispatchResult(result))
+      } else {
+        if (operation.outcome?.kind === 'unknown' || operation.status === 'unknown') {
+          unknown = true
+          break
+        }
+        modelTexts.set(operationId, modelTextForOperation(operation))
+      }
+    }
+    if (unknown) {
+      return this.#failRun(actorId, job.runId, 'OPERATION_OUTCOME_UNKNOWN', 'unresolved unknown operation outcome blocks completion')
+    }
+    const drafts: SessionEntryDraft[] = []
+    for (const operationId of orderedIds) {
+      const latest = store.getOperation(actorId, job.runId, operationId)
+      if (latest.outcome === undefined || latest.status === 'unknown') {
+        return this.#failRun(actorId, job.runId, 'OPERATION_OUTCOME_UNKNOWN', 'unresolved unknown operation outcome blocks completion')
+      }
+      const status = latest.status as ToolResultOutcome
+      const code = latest.outcome.kind === 'failed' ? latest.outcome.code : undefined
+      const chart = latest.outcome.kind === 'succeeded' ? latest.outcome.result?.chart : undefined
+      drafts.push({
+        id: this.#newId('entry'),
+        conversationId,
+        createdAt: this.#now(),
+        runId: job.runId,
+        kind: 'tool_result',
+        operationId,
+        status,
+        text: modelTexts.get(operationId) ?? modelTextForOperation(latest),
+        truncated: false,
+        isError: status !== 'succeeded',
+        ...(code === undefined ? {} : { code }),
+        ...(chart === undefined ? {} : { chart }),
+      })
+    }
+    store.applyToolBatch(actorId, job.runId, { entries: drafts.map((draft) => ({ draft })) })
+    return this.#executeLoop(job, conversationId, trace)
+  }
+
   #pump(key: string): void {
     if (this.#active.has(key)) return
     const queue = this.#queues.get(key)
@@ -323,8 +623,21 @@ class RuntimeRunCoordinator implements RunCoordinator {
         text: job.text,
       })
       store.updateRunStatus(actorId, job.runId, { status: 'running', at: this.#now() })
-      const terminal = await this.#executeLoop(job, projectionConversationId, trace)
-      job.resolveCompleted(terminal)
+      const outcome = await this.#executeLoop(job, projectionConversationId, trace)
+      if ('kind' in outcome) {
+        const terminal = await new Promise<RunView>((resolve) => {
+          this.#waitingBlocks.set(job.runId, {
+            job,
+            conversationId: projectionConversationId,
+            trace,
+            approvers: new Map(),
+            resolve,
+          })
+        })
+        job.resolveCompleted(terminal)
+      } else {
+        job.resolveCompleted(outcome)
+      }
     } catch (error) {
       let finalRun: RunView | undefined
       try {
@@ -340,7 +653,7 @@ class RuntimeRunCoordinator implements RunCoordinator {
     }
   }
 
-  async #executeLoop(job: InternalJob, projectionConversationId: string, trace: CoordinatorRunTrace): Promise<RunView> {
+  async #executeLoop(job: InternalJob, projectionConversationId: string, trace: CoordinatorRunTrace): Promise<RunView | WaitingOutcome> {
     const { store, registry, model } = this.#options
     const actorId = job.identity.actor.id
     const steps = createStepBudget()
@@ -349,6 +662,9 @@ class RuntimeRunCoordinator implements RunCoordinator {
 
     for (;;) {
       if (signalAborted(job.signal)) return this.#cancelRun(actorId, job.runId)
+      const currentRun = store.getRun(actorId, job.runId)
+      if (isRunTerminal(currentRun.status)) return currentRun
+      if (currentRun.cancelRequestedAt !== undefined) return this.#cancelRun(actorId, job.runId)
       const entries = this.#loadAllEntries(actorId, projectionConversationId)
       const projection = projectSessionEntries(entries, this.#projectionConfig())
 
@@ -398,6 +714,7 @@ class RuntimeRunCoordinator implements RunCoordinator {
         newId: this.#newId,
         clock: this.#now,
         ...(this.#options.maxToolCalls === undefined ? {} : { maxToolCalls: this.#options.maxToolCalls }),
+        ...(this.#options.confirmationSecret === undefined ? {} : { confirmationSecret: this.#options.confirmationSecret }),
         onContext: () => {
           state.dispatchedCount += 1
         },
@@ -429,6 +746,8 @@ class RuntimeRunCoordinator implements RunCoordinator {
       }
 
       if (result.status === 'aborted' || signalAborted(job.signal)) return this.#cancelRun(actorId, job.runId)
+      const afterDriverRun = store.getRun(actorId, job.runId)
+      if (afterDriverRun.cancelRequestedAt !== undefined && !state.unknown) return this.#cancelRun(actorId, job.runId)
       if (result.status === 'model_length') {
         return this.#failRun(actorId, job.runId, 'CONTEXT_OVERFLOW', result.errorMessage ?? 'model stopped due to length')
       }
@@ -448,12 +767,7 @@ class RuntimeRunCoordinator implements RunCoordinator {
         return this.#failRun(actorId, job.runId, 'OPERATION_OUTCOME_UNKNOWN', 'unresolved unknown operation outcome blocks completion')
       }
       if (state.hostRequired) {
-        return this.#failRun(
-          actorId,
-          job.runId,
-          'CONFIRMATION_REQUIRED',
-          'tool batch requires host dispatch (approval or unbound tool); W2b does not handle waits'
-        )
+        return this.#handleWaitBatch(job, projectionConversationId, boundary, state, trace)
       }
       if (state.piRejected || state.unresolved) {
         return this.#failRun(actorId, job.runId, 'INTERNAL', 'tool batch was not fully resolved to executed operations')
@@ -558,6 +872,7 @@ class RuntimeRunCoordinator implements RunCoordinator {
           pendingAssistant = undefined
           if (fact.batch.disposition === 'host_required') {
             state.hostRequired = true
+            state.hostAssistant = pending
             return
           }
           if (fact.batch.disposition === 'pi_rejected') {
@@ -735,4 +1050,36 @@ function validateInput(input: CoordinatorInput): void {
 
 function signalAborted(signal: AbortSignal | undefined): boolean {
   return signal?.aborted === true
+}
+
+function modelTextForDispatchResult(result: OperationDispatchResult): string {
+  switch (result.outcome) {
+    case 'succeeded':
+      return typeof result.data === 'string' ? result.data : JSON.stringify(result.data ?? null)
+    case 'failed':
+      return JSON.stringify({ outcome: 'failed', outbound: true, reason: result.reason, code: result.code })
+    case 'not_dispatched':
+      return JSON.stringify({ outcome: 'not_dispatched', outbound: false, reason: result.reason, code: result.code })
+    case 'unknown':
+      return JSON.stringify({ outcome: 'unknown', outbound: true, reason: result.reason })
+  }
+}
+
+function modelTextForOperation(operation: OperationView): string {
+  const outcome = operation.outcome
+  if (outcome === undefined) return JSON.stringify({ outcome: operation.status })
+  switch (outcome.kind) {
+    case 'succeeded':
+      return outcome.result?.summary ?? JSON.stringify({ outcome: 'succeeded', outbound: true })
+    case 'failed':
+      return JSON.stringify({ outcome: 'failed', outbound: outcome.outbound, reason: outcome.reason, code: outcome.code })
+    case 'rejected':
+      return JSON.stringify({ outcome: 'rejected', outbound: false, reason: 'USER_REJECTED' })
+    case 'expired':
+      return JSON.stringify({ outcome: 'expired', outbound: false, reason: 'WAIT_EXPIRED' })
+    case 'cancelled':
+      return JSON.stringify({ outcome: 'cancelled', outbound: false, reason: 'RUN_CANCELLED' })
+    case 'unknown':
+      return JSON.stringify({ outcome: 'unknown', outbound: true, reason: outcome.reason })
+  }
 }
