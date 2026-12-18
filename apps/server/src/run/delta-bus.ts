@@ -87,6 +87,13 @@ function stableRedactedPrefix(redacted: string, redaction: RedactionMaskOptions)
   return redacted.slice(0, cut)
 }
 
+function hasActiveSecretValues(redaction: RedactionMaskOptions): boolean {
+  for (const value of redaction.secretValues ?? []) {
+    if (typeof value === 'string' && value.length > 0) return true
+  }
+  return false
+}
+
 interface MessageDeltaState {
   readonly messageId: string
   raw: string
@@ -121,13 +128,20 @@ export function createRedactingDeltaObserver(bus: DeltaBus, actorId: string, run
 
   const emitStable = (state: MessageDeltaState, final: boolean): void => {
     const redaction = resolveRedaction()
+    // H-02-r1：短 secret 的替换会扩张 redacted 文本，任何按 redacted 长度做的 holdback 都可能右移越过 raw 安全边界。
+    // 判定存在非空 secretValues 时，该消息只累积 raw，非 final 不释放任何字符，flush 时一次输出完整 redacted。
+    if (!final && hasActiveSecretValues(redaction)) return
     const redacted = redactText(state.raw, redaction)
-    if (!redacted.startsWith(state.emitted)) return
-    // H-02：不能从 redacted 里搜索 `***` 推断脱敏边界（字面/未完成 secret 也可能含 `***`）；
-    // 非 final 只发动态 holdback 下的稳定前缀，需要截断 secret 的尾部延到 flush 完整输出。
+    let base = state.emitted
+    if (!redacted.startsWith(base)) {
+      if (!final) return
+      // 同一条消息中途新引入 secretValues 时已发前缀不可撤回：不继续输出未脱敏内容，也不静默丢弃最终文本；
+      // 保守补发完整 redacted（可能与此前已发的普通前缀重复，但不能让 flush 无输出）。
+      base = ''
+    }
     const stable = final ? redacted : stableRedactedPrefix(redacted, redaction)
-    if (stable.length <= state.emitted.length) return
-    const text = stable.slice(state.emitted.length)
+    if (stable.length <= base.length) return
+    const text = stable.slice(base.length)
     state.emitted = stable
     const frame: TransientDeltaFrame = {
       v: 2,

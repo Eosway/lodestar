@@ -46,7 +46,7 @@ function expectNoSecretPrefix(emitted: string, secret: string, arrived: number):
 }
 
 describe('runtime delta secret holdback (H-02)', () => {
-  it('never emits a prefix of a long bare secret fed one character at a time and emits only *** once complete', () => {
+  it('buffers a long bare secret fed one character at a time and flushes the exact redacted text', () => {
     const redaction: RedactionMaskOptions = { secretValues: [LONG_PIN] }
     const h = harness(redaction)
     const prefix = 'naked echo: '
@@ -58,7 +58,7 @@ describe('runtime delta secret holdback (H-02)', () => {
       expectNoSecretPrefix(h.emitted(), LONG_PIN, arrived.length - 1)
       expect(h.emitted()).not.toContain(LONG_PIN)
     }
-    // 动态 holdback 长于缩短后的 redacted 文本时，*** 延到 flush 输出，中途不得泄漏前缀。
+    // 存在 secretValues 时整条消息缓冲到 flush，中途不得泄漏前缀。
     expect(h.emitted()).not.toContain(LONG_PIN)
     h.feed(' tail')
     expect(h.emitted()).not.toContain(LONG_PIN)
@@ -185,5 +185,80 @@ describe('runtime delta secret holdback (H-02)', () => {
     const expected = redactText(`marker *** ordinary ${LONG_PIN} end`, redaction)
     expect(expected).toBe('marker *** ordinary *** end')
     expect(h.emitted()).toBe(expected)
+  })
+
+  it('buffers the whole message when a one-character short secret expands a long bare secret', () => {
+    const longSecret = 'AB!X!CDEFGHIJKLMNOPQRSTUVWXYZ'
+    const redaction: RedactionMaskOptions = { secretValues: [longSecret, 'X'] }
+    for (const mode of ['char-by-char', 'chunks'] as const) {
+      const h = harness(redaction)
+      const prefix = 'echo: '
+      h.feed(prefix)
+      expect(h.emitted()).toBe('')
+      let arrived = 0
+      if (mode === 'char-by-char') {
+        for (const ch of longSecret) {
+          arrived += ch.length
+          h.feed(ch)
+          expect(h.emitted()).toBe('')
+          expectNoSecretPrefix(h.emitted(), longSecret, arrived - 1)
+        }
+      } else {
+        for (const chunk of [longSecret.slice(0, 5), longSecret.slice(5, 11), longSecret.slice(11, 20), longSecret.slice(20)]) {
+          arrived += chunk.length
+          h.feed(chunk)
+          expect(h.emitted()).toBe('')
+          expectNoSecretPrefix(h.emitted(), longSecret, arrived - 1)
+        }
+      }
+      expect(h.emitted()).toBe('')
+      h.flush()
+      const expected = redactText(`${prefix}${longSecret}`, redaction)
+      expect(expected).toBe('echo: ***')
+      expect(h.emitted()).toBe(expected)
+      expect(h.emitted()).not.toContain(longSecret.slice(0, 2))
+    }
+  })
+
+  it('buffers the whole message when a two-character short secret inside a spaced long secret expands text', () => {
+    const longSecret = 'AB 42 CDEFGHIJKLMNOPQRSTUVWX'
+    const redaction: RedactionMaskOptions = { secretValues: [longSecret, '42'] }
+    for (const mode of ['char-by-char', 'chunks'] as const) {
+      const h = harness(redaction)
+      const prefix = 'echo: '
+      h.feed(prefix)
+      let arrived = 0
+      if (mode === 'char-by-char') {
+        for (const ch of longSecret) {
+          arrived += ch.length
+          h.feed(ch)
+          expect(h.emitted()).toBe('')
+          expectNoSecretPrefix(h.emitted(), longSecret, arrived - 1)
+        }
+      } else {
+        for (const chunk of [longSecret.slice(0, 3), longSecret.slice(3, 9), longSecret.slice(9, 17), longSecret.slice(17)]) {
+          arrived += chunk.length
+          h.feed(chunk)
+          expect(h.emitted()).toBe('')
+          expectNoSecretPrefix(h.emitted(), longSecret, arrived - 1)
+        }
+      }
+      expect(h.emitted()).toBe('')
+      h.flush()
+      const expected = redactText(`${prefix}${longSecret}`, redaction)
+      expect(expected).toBe('echo: ***')
+      expect(h.emitted()).toBe(expected)
+      expect(h.emitted()).not.toContain(longSecret.slice(0, 2))
+    }
+  })
+
+  it('treats empty secretValues as no secrets and keeps incremental output', () => {
+    const h = harness({ secretValues: [''] })
+    const chunks = ['empty secret ', 'values still ', 'stream normally.']
+    for (const chunk of chunks) h.feed(chunk)
+    expect(h.emitted().length).toBeGreaterThan(0)
+    expect(h.emitted().length).toBeLessThan(chunks.join('').length)
+    h.flush()
+    expect(h.emitted()).toBe(chunks.join(''))
   })
 })
