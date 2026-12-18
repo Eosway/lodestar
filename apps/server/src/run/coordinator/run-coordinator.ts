@@ -401,6 +401,28 @@ class RuntimeRunCoordinator implements RunCoordinator {
     }
   }
 
+  /**
+   * B-1(b)：无键 job 激活前复检会话可提交性；任何归档/归属/来源失败都返回 drop 错误，
+   * 由 #runJob 在任何持久写或模型调用之前 fail-closed 丢弃。
+   */
+  #conversationDropError(actorId: string, conversationId: string): Error | undefined {
+    try {
+      const detail = this.#options.store.getConversationDetail(actorId, conversationId)
+      if (detail.conversation.archivedAt !== undefined) {
+        return new RuntimeStoreError('conversation_archived', 'conversation is archived', { conversationId })
+      }
+      return undefined
+    } catch (error) {
+      if (error instanceof RuntimeStoreError) {
+        if (error.code === 'not_found' || error.code === 'not_owned') {
+          return new RuntimeStoreError('not_found', 'conversation not found', { conversationId })
+        }
+        return error
+      }
+      return error instanceof Error ? error : new Error('conversation is not submittable')
+    }
+  }
+
   submit(input: CoordinatorInput): SubmittedRun {
     if (this.#closing) throw new Error('coordinator is closed')
     validateInput(input)
@@ -1270,6 +1292,14 @@ class RuntimeRunCoordinator implements RunCoordinator {
         job.rejectCompleted(error)
         return
       }
+      if (job.adopted !== true && job.precreated !== true && job.conversationId !== undefined) {
+        const dropError = this.#conversationDropError(actorId, job.conversationId)
+        if (dropError !== undefined) {
+          if (!job.createdSettled) job.rejectCreated(dropError)
+          job.rejectCompleted(dropError)
+          return
+        }
+      }
       if (job.adopted === true || job.precreated === true) {
         let current = store.getRun(actorId, job.runId)
         if (job.precreated !== true) job.resolveCreated(current)
@@ -1315,11 +1345,21 @@ class RuntimeRunCoordinator implements RunCoordinator {
         }
         return
       }
-      const created = store.createRun(actorId, {
-        id: job.runId,
-        ...(job.conversationId === undefined ? {} : { conversationId: job.conversationId }),
-        createdAt,
-      })
+      let created
+      try {
+        created = store.createRun(actorId, {
+          id: job.runId,
+          ...(job.conversationId === undefined ? {} : { conversationId: job.conversationId }),
+          createdAt,
+        })
+      } catch (error) {
+        if (error instanceof RuntimeStoreError && (error.code === 'conversation_archived' || error.code === 'not_found' || error.code === 'not_owned')) {
+          if (!job.createdSettled) job.rejectCreated(error)
+          job.rejectCompleted(error)
+          return
+        }
+        throw error
+      }
       job.resolveCreated(created.run)
       store.appendSessionEntry(actorId, {
         id: this.#newId('entry'),

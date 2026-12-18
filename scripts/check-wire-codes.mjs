@@ -19,7 +19,7 @@
  *
  * 负例（别改这个判据）：**不能**拿「裸 `error:` 键」当「无法求值的调用点」的判据；
  * 判定顺序仍是先定位 `send(` 的实参范围，再在实参里找 `error:` 的**标识符**值。
- * W5c 起新 N1–N9 全部使用显式字面量出口，UNSCANNED 为空表。
+ * W6c 起 N1–N14 全部使用显式字面量出口，UNSCANNED 为空表。
  *
  * 出口是结构化的：`collectFromSources(sources)` 与 `evaluate(…)` 是纯函数，主流程只负责读盘与打印。
  * `--self-test` 用四组内存夹具跑它们，不依赖真实树。
@@ -50,7 +50,7 @@ const CLIENT_CODES_CONST = 'WIRE_ERROR_CODES'
  * `client` 只在**删码**时同步下调（删掉几个码就减几个，否则「变少」会红）；加码不吃它：
  * 新的业务码一律先由服务端发出来、`client` 表跟着补齐，这里不用动——那正是这道守卫要抓的漂移。
  */
-const GOLDEN = { server: 25, literal: 21, identity: 4, unscanned: 0, client: 24 }
+const GOLDEN = { server: 31, literal: 27, identity: 4, unscanned: 0, client: 30 }
 
 /**
  * 服务端能发、客户端**故意**不认识的码。
@@ -72,7 +72,7 @@ const ALLOWLIST = [
  * 匹配键是「文件 + 表达式」而不是行号：行号会随重构漂移，那样守卫每天报假警。
  * 同一个文件里出现第二个同类调用点时，匹配会被第一个吃掉，多出来的那条自然变成「未登记」→ exit 1。
  */
-// W5c：旧 http/guard.ts 与旧 routes-runs.ts 已随旧路由退场删除；新 N1–N9 全部走显式字面量。
+// W6c：旧 http/guard.ts 与旧 routes-runs.ts 已随旧路由退场删除；N1–N14 全部走显式字面量。
 const UNSCANNED = []
 
 const LITERAL_PATTERN = /error:\s*'([a-z][a-z0-9_]*)'/g

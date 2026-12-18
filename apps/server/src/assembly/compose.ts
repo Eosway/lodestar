@@ -177,6 +177,9 @@ export async function compose(input: ComposeInput): Promise<Composed> {
     waits,
     logger,
     deltaBus,
+    capabilities: wire.capabilities,
+    ...(runtime.now === undefined ? {} : { now: runtime.now }),
+    ...(runtime.generateId === undefined ? {} : { generateId: runtime.generateId }),
     ...(runtime.faultHooks === undefined ? {} : { faultHooks: runtime.faultHooks }),
   })
 

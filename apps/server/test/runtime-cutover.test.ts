@@ -14,6 +14,7 @@ import type { EnvSource } from '../src/env/index.js'
 import { createRunCoordinator, type CoordinatorBudgets } from '../src/run/coordinator/index.js'
 import { WaitService } from '../src/run/waits/index.js'
 import { openRuntimeStore, type RuntimeStore } from '../src/store/index.js'
+import { RuntimeStoreError } from '../src/store/runtime/errors.js'
 import { createLegacySchema } from './helpers/legacy-db.js'
 
 const ACTOR = 'actor_w5'
@@ -203,6 +204,17 @@ afterEach(() => {
     rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
   }
 })
+
+/** W6c：显式会话必须是本人未归档 product 会话；为既有 W5 场景幂等预置。 */
+function ensureProductConversation(store: RuntimeStore, conversationId: string): void {
+  try {
+    store.getConversationDetail(ACTOR, conversationId)
+    return
+  } catch (error) {
+    if (!(error instanceof RuntimeStoreError) || (error.code !== 'not_found' && error.code !== 'not_owned')) throw error
+  }
+  store.createConversation(ACTOR, { id: conversationId, title: `W5 ${conversationId}`, createdAt: T0 })
+}
 
 function assistantMessage(model: Model<Api>, content: AssistantMessage['content'], stopReason: AssistantMessage['stopReason'] = 'stop'): AssistantMessage {
   return {
@@ -405,10 +417,16 @@ describe('W5c cutover: single default path, legacy preservation and runtime-only
     )
     try {
       const base = booted.address
+      const capabilities = await fetch(`${base}/capabilities`)
+      expect(capabilities.status).toBe(200)
+      const catalog = (await capabilities.json()) as { tools: Array<Record<string, unknown>> }
+      expect(catalog.tools.map((tool) => tool.name)).toEqual(['alarm.query'])
+      expect(Object.keys(catalog)).toEqual(['tools'])
+      expect(catalog).not.toHaveProperty('withheld')
+      expect(capabilities.headers.get('cache-control')).toBe('no-store')
       const expectations: Array<[string, string, number, string]> = [
-        ['GET', '/capabilities', 404, 'not_found'],
         ['GET', '/conversations/conv_legacy/items', 404, 'not_found'],
-        ['PATCH', '/conversations/conv_legacy', 404, 'not_found'],
+        ['PATCH', '/conversations/conv_legacy', 404, 'conversation_not_found'],
         ['POST', '/conversations/conv_legacy/items/item_legacy/approval', 404, 'not_found'],
         ['GET', '/runs/run_legacy_active', 404, 'run_not_found'],
         ['GET', '/runs/run_legacy_active/events', 404, 'run_not_found'],
@@ -425,7 +443,7 @@ describe('W5c cutover: single default path, legacy preservation and runtime-only
         expect(await response.json(), `${method} ${url}`).toEqual({ error })
       }
       expect(booted.composed.activePaths).toEqual(['coordinator'])
-      expect(booted.composed.app.hasRoute({ method: 'GET', url: '/capabilities' })).toBe(false)
+      expect(booted.composed.app.hasRoute({ method: 'GET', url: '/capabilities' })).toBe(true)
       expect(booted.composed.app.hasRoute({ method: 'GET', url: '/conversations/:conversationId/items' })).toBe(false)
     } finally {
       await booted.close()
@@ -441,6 +459,7 @@ describe('W5c cutover: single default path, legacy preservation and runtime-only
   it('recovers durable dispatching operations before listening', async () => {
     const path = tempDbPath('w5c-boot-recover')
     const seed = openRuntimeStore(path)
+    ensureProductConversation(seed, 'conv_boot')
     seed.createRun(ACTOR, { id: 'run_boot', conversationId: 'conv_boot', createdAt: T0 })
     seed.appendSessionEntry(ACTOR, {
       kind: 'user_input',
@@ -489,6 +508,7 @@ describe('W5c cutover: single default path, legacy preservation and runtime-only
   it('drives queued recovery from the in-process timer and stops it on close', async () => {
     const path = tempDbPath('w5c-periodic')
     const store = openRuntimeStore(path)
+    ensureProductConversation(store, 'conv_periodic')
     store.createRun(ACTOR, { id: 'run_periodic', conversationId: 'conv_periodic', createdAt: T0 })
     store.appendSessionEntry(ACTOR, {
       kind: 'user_input',
@@ -529,6 +549,7 @@ describe('W5 fix-3: per-step assistant identity and per-attempt delta identity',
   it('streams retried attempts on one SSE message id with distinct attempt ids and commits one assistant', async () => {
     const path = tempDbPath('w5fix3-retry-sse')
     const store = openRuntimeStore(path)
+    ensureProductConversation(store, 'conv_fix3_retry')
     let releaseFirst: (() => void) | undefined
     const firstGate = new Promise<void>((resolve) => {
       releaseFirst = resolve
@@ -647,6 +668,7 @@ describe('W5 fix-3: per-step assistant identity and per-attempt delta identity',
   it('emits no message.completed when a partial-delta attempt ends in a non-retryable run.finished failure', async () => {
     const path = tempDbPath('w5fix3-final-fail-sse')
     const store = openRuntimeStore(path)
+    ensureProductConversation(store, 'conv_fix3_fail')
     let releaseFirst: (() => void) | undefined
     const firstGate = new Promise<void>((resolve) => {
       releaseFirst = resolve
@@ -731,6 +753,7 @@ describe('W5c cutover: transient deltas, runtime routes and restart approval', (
   it('streams redacted transient text deltas over SSE without touching the durable outbox', async () => {
     const path = tempDbPath('w5c-delta')
     const store = openRuntimeStore(path)
+    ensureProductConversation(store, 'conv_delta')
     const raw = '开场白，' + '密码：Abc12345 已记录，' + 'Bearer top-secret-token-12345。\n' + '第二行 😀 结束'
     const chunks = ['开场', '白，', '密', '码：Ab', 'c12345', ' 已记录，', 'Bear', 'er top-secret-token-12345', '。\n第二行 ', '😀 结束']
     expect(chunks.join('')).toBe(raw)
@@ -837,6 +860,7 @@ describe('W5c cutover: transient deltas, runtime routes and restart approval', (
   it('validates and passes per-run routes into the projection and rejects invalid route batches', async () => {
     const path = tempDbPath('w5c-routes')
     const store = openRuntimeStore(path)
+    ensureProductConversation(store, 'conv_routes')
     const script = scriptedStream([
       { kind: 'message', content: [{ type: 'text', text: 'Routed answer.' }] },
       { kind: 'message', content: [{ type: 'text', text: 'Second answer.' }] },
@@ -934,6 +958,7 @@ describe('W5c cutover: transient deltas, runtime routes and restart approval', (
   it('does not write request headers, bodies or SSE canaries to the server logger', async () => {
     const path = tempDbPath('w5c-logger')
     const store = openRuntimeStore(path)
+    ensureProductConversation(store, 'conv_logger')
     const entries: string[] = []
     const logger = {
       level: 'info',
@@ -1034,6 +1059,7 @@ describe('W5c cutover: transient deltas, runtime routes and restart approval', (
     }
     const runId = 'run_restart_approval'
     const firstStore = openRuntimeStore(path)
+    ensureProductConversation(firstStore, 'conv_restart')
     const first = makeCoordinator(firstStore, [
       {
         kind: 'message',
@@ -1090,6 +1116,7 @@ describe('W5 fix-1: assistant identity, bounded close, run-level redaction and H
   it('aligns transient delta message ids with each persisted assistant entry across tool rounds', async () => {
     const path = tempDbPath('w5fix-ids-rounds')
     const store = openRuntimeStore(path)
+    ensureProductConversation(store, 'conv_ids_rounds')
     const transport: Transport = {
       async request() {
         return { status: 200, data: { ok: true, devices: [] } }
@@ -1170,6 +1197,7 @@ describe('W5 fix-1: assistant identity, bounded close, run-level redaction and H
   it('keeps one message id across a failed and retried attempt with distinct attempt ids', async () => {
     const path = tempDbPath('w5fix-ids-retry')
     const store = openRuntimeStore(path)
+    ensureProductConversation(store, 'conv_ids_retry')
     const script = chunkedStream([
       { kind: 'error', chunks: ['first attempt partial text long enough'], errorMessage: '503 service unavailable' },
       {
@@ -1247,6 +1275,7 @@ describe('W5 fix-1: assistant identity, bounded close, run-level redaction and H
   it('redacts runtime secret field values from transient deltas, persisted entries, events, audits and the run answer', async () => {
     const path = tempDbPath('w5fix-run-redaction')
     const store = openRuntimeStore(path)
+    ensureProductConversation(store, 'conv_secret_echo')
     const PIN_CODE = 'P1nCodeSecret-9472'
     const DEVICE_CODE = 'DevCodeSecret-8831'
     const PROFILE_PIN = '445566'
@@ -1326,6 +1355,7 @@ describe('W5 fix-1: assistant identity, bounded close, run-level redaction and H
   it('applies run-level secret redaction to direct store appendSessionEntry without caller options', () => {
     const path = tempDbPath('w5fix-store-run-redaction')
     const store = openRuntimeStore(path)
+    ensureProductConversation(store, 'conv_store_redact')
     const PIN_CODE = 'P1nCodeSecret-9472'
     const DEVICE_CODE = 'DevCodeSecret-8831'
     const PROFILE_PIN = '445566'
@@ -1375,6 +1405,7 @@ describe('W5 fix-1: assistant identity, bounded close, run-level redaction and H
   it('bounds close while an SSE stream and model call are active, and performs no late writes', async () => {
     const path = tempDbPath('w5fix-close')
     const store = openRuntimeStore(path)
+    ensureProductConversation(store, 'conv_close')
     let releaseGate: (() => void) | undefined
     const gate = new Promise<void>((resolve) => {
       releaseGate = resolve
@@ -1454,6 +1485,7 @@ describe('W5 fix-1: assistant identity, bounded close, run-level redaction and H
   it('preserves an open approval wait and its deadline across close, reopen, and recover', async () => {
     const path = tempDbPath('w5fix-close-wait')
     const store = openRuntimeStore(path)
+    ensureProductConversation(store, 'conv_close_approval')
     const script = chunkedStream([
       {
         kind: 'message',
@@ -1538,6 +1570,7 @@ describe('W5 fix-1: assistant identity, bounded close, run-level redaction and H
   it('keeps a queued run persisted as queued on close and processes it from durable state after reopen', async () => {
     const path = tempDbPath('w5fix2-close-queued')
     const store = openRuntimeStore(path)
+    ensureProductConversation(store, 'conv_close_queue')
     let releaseGate: (() => void) | undefined
     const gate = new Promise<void>((resolve) => {
       releaseGate = resolve
@@ -1634,6 +1667,7 @@ describe('W5 fix-1: assistant identity, bounded close, run-level redaction and H
   it('preserves a dispatching operation until reopen recovery records it unknown without a late write', async () => {
     const path = tempDbPath('w5fix2-close-dispatch')
     const store = openRuntimeStore(path)
+    ensureProductConversation(store, 'conv_close_dispatch')
     const script = scriptedStream([
       {
         kind: 'message',

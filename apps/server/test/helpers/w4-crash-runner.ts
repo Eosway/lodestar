@@ -12,6 +12,7 @@ import type { RuntimeFaultPoint, RuntimeFaultHooks } from '../../src/run/fault-h
 import { WaitService } from '../../src/run/waits/index.js'
 import { createRuntimeHttpServer } from '../../src/http/runtime-routes.js'
 import { openRuntimeStore, type RuntimeStore } from '../../src/store/index.js'
+import { RuntimeStoreError } from '../../src/store/runtime/errors.js'
 
 const ACTOR = 'actor_w4'
 const SYSTEM_PROMPT = 'You are the W4 crash-test scripted assistant.'
@@ -143,6 +144,17 @@ function makeFaultHooks(crashPoint: RuntimeFaultPoint): RuntimeFaultHooks {
   }
 }
 
+/** W6c：显式会话必须是本人未归档 product 会话；崩溃子进程在提交前幂等预置。 */
+function ensureProductConversation(store: RuntimeStore, conversationId: string, createdAt: string): void {
+  try {
+    store.getConversationDetail(ACTOR, conversationId)
+    return
+  } catch (error) {
+    if (!(error instanceof RuntimeStoreError) || (error.code !== 'not_found' && error.code !== 'not_owned')) throw error
+  }
+  store.createConversation(ACTOR, { id: conversationId, title: `W4 ${conversationId}`, createdAt })
+}
+
 function waitForOpenWait(store: RuntimeStore, runId: string): Promise<{ readonly id: string }> {
   return new Promise((resolve, reject) => {
     const started = Date.now()
@@ -199,7 +211,9 @@ export async function runCrashScenario(scenario: CrashScenario): Promise<void> {
     })
     await app.listen({ port: 0, host: '127.0.0.1' })
     const port = (app.server.address() as AddressInfo).port
-    const submitted = waits.submitRun(IDENTITY, { input: 'outbox replay', conversationId: scenario.conversationId ?? 'conv_outbox' }, 'key_outbox')
+    const outboxConversation = scenario.conversationId ?? 'conv_outbox'
+    ensureProductConversation(store, outboxConversation, now())
+    const submitted = waits.submitRun(IDENTITY, { input: 'outbox replay', conversationId: outboxConversation }, 'key_outbox')
     process.stdout.write(`PORT:${port}\nRUN:${submitted.body.runId}\n`)
     setTimeout(() => {
       process.stderr.write('DID_NOT_CRASH\n')
@@ -224,6 +238,7 @@ export async function runCrashScenario(scenario: CrashScenario): Promise<void> {
     })
     waits = new WaitService({ store, registry, coordinator, now, generateId })
     const conversationId = scenario.conversationId ?? 'conv_queued_keyed'
+    ensureProductConversation(store, conversationId, now())
     const first = waits.submitRun(IDENTITY, { input: 'first queued run', conversationId })
     const started = Date.now()
     for (;;) {
@@ -260,10 +275,12 @@ export async function runCrashScenario(scenario: CrashScenario): Promise<void> {
     })
     waits = new WaitService({ store, registry, coordinator, now, generateId, faultHooks: hooks })
     const runId = scenario.runId ?? `run_dec_${randomUUID().slice(0, 8)}`
+    const decisionConversation = scenario.conversationId ?? `conv_${runId}`
+    ensureProductConversation(store, decisionConversation, now())
     const submitted = coordinator.submit({
       identity: IDENTITY,
       text: 'approve device add',
-      conversationId: scenario.conversationId ?? `conv_${runId}`,
+      conversationId: decisionConversation,
       runId,
     })
     submitted.created.catch(() => undefined)
@@ -292,10 +309,12 @@ export async function runCrashScenario(scenario: CrashScenario): Promise<void> {
     faultHooks: hooks,
   })
   const runId = scenario.runId ?? `run_tool_${randomUUID().slice(0, 8)}`
+  const toolConversation = scenario.conversationId ?? `conv_${runId}`
+  ensureProductConversation(store, toolConversation, now())
   const submitted = coordinator.submit({
     identity: IDENTITY,
     text: 'crash tool scenario',
-    conversationId: scenario.conversationId ?? `conv_${runId}`,
+    conversationId: toolConversation,
     runId,
   })
   submitted.created.catch(() => undefined)

@@ -1,11 +1,11 @@
 import { ERROR_CODES, isRetryable, type ErrorCode } from '@eosway/lodestar-spec'
 
 /**
- * 服务端 v0.4 运行时路由级错误码（N1–N9 + 身份头校验）。
+ * 服务端 v0.4 运行时路由级错误码（N1–N14 + 身份头校验）。
  *
  * W5c 切到唯一协调器路径后按最终树一次性重算：旧会话/表单/旧审批/归档/能力路由已退场，
  * 对应码不再发射，也不再列在这里。码表由 `scripts/check-wire-codes.mjs` 守卫：
- * 服务端 N1–N9 能发出的码必须 ⊆ 本表（框架 404 `not_found` 走 ALLOWLIST）。
+ * 服务端 N1–N14 能发出的码必须 ⊆ 本表（框架 404 `not_found` 走 ALLOWLIST）。
  */
 export const WIRE_ERROR_CODES = [
   'run_finished',
@@ -32,6 +32,12 @@ export const WIRE_ERROR_CODES = [
   'wait_input_version_conflict',
   'invalid_wait_input',
   'idempotency_key_conflict',
+  'invalid_title',
+  'invalid_body',
+  'invalid_archived',
+  'invalid_include_archived',
+  'conversation_busy',
+  'conversation_archived',
 ] as const
 
 export type WireErrorCode = (typeof WIRE_ERROR_CODES)[number]

@@ -37,6 +37,12 @@ export type WaitWireErrorCode =
   | 'invalid_input'
   | 'invalid_routes'
   | 'routes_too_large'
+  | 'invalid_title'
+  | 'invalid_body'
+  | 'invalid_archived'
+  | 'invalid_include_archived'
+  | 'conversation_busy'
+  | 'conversation_archived'
 
 export class WaitServiceError extends Error {
   readonly code: WaitWireErrorCode
@@ -183,6 +189,18 @@ function wireStatusFor(code: string): { readonly wire: WaitWireErrorCode; readon
       return { wire: 'invalid_routes', status: 400 }
     case 'routes_too_large':
       return { wire: 'routes_too_large', status: 413 }
+    case 'invalid_title':
+      return { wire: 'invalid_title', status: 400 }
+    case 'invalid_body':
+      return { wire: 'invalid_body', status: 400 }
+    case 'invalid_archived':
+      return { wire: 'invalid_archived', status: 400 }
+    case 'invalid_include_archived':
+      return { wire: 'invalid_include_archived', status: 400 }
+    case 'conversation_busy':
+      return { wire: 'conversation_busy', status: 409 }
+    case 'conversation_archived':
+      return { wire: 'conversation_archived', status: 409 }
     default:
       return { wire: 'invalid_input', status: 400 }
   }
@@ -221,6 +239,12 @@ export class WaitService {
         'not_owned',
         'invalid_routes',
         'routes_too_large',
+        'invalid_title',
+        'invalid_body',
+        'invalid_archived',
+        'invalid_include_archived',
+        'conversation_busy',
+        'conversation_archived',
         'invalid_input',
       ])
       if (!translatable.has(error.code)) throw error
@@ -300,6 +324,22 @@ export class WaitService {
         throw new WaitServiceError('conversation_not_found', 404)
       }
       throw error
+    }
+  }
+
+  /** N7 无键同步只读校验：仅本人未归档 product 会话可提交；不产生任何写入。 */
+  #assertSubmittableConversation(identity: RequestIdentity, conversationId: string): void {
+    let detail: ReturnType<RuntimeStore['getConversationDetail']>
+    try {
+      detail = this.#options.store.getConversationDetail(identity.actor.id, conversationId)
+    } catch (error) {
+      if (error instanceof RuntimeStoreError && (error.code === 'not_found' || error.code === 'not_owned')) {
+        throw new WaitServiceError('conversation_not_found', 404)
+      }
+      throw error
+    }
+    if (detail.conversation.archivedAt !== undefined) {
+      throw new WaitServiceError('conversation_archived', 409)
     }
   }
 
@@ -638,18 +678,27 @@ export class WaitService {
           bodyDigest: digest,
         })
       } catch (error) {
-        if (error instanceof RuntimeStoreError && error.code === 'idempotency_key_conflict') {
-          throw new WaitServiceError('idempotency_key_conflict', 409, error.details)
-        }
-        if (error instanceof RuntimeStoreError && (error.code === 'not_found' || error.code === 'not_owned')) {
-          throw new WaitServiceError('conversation_not_found', 404, error.details)
-        }
-        if (error instanceof RuntimeStoreError && error.code === 'invalid_input') {
-          throw new WaitServiceError('invalid_input', 400, error.details)
+        if (error instanceof RuntimeStoreError) {
+          switch (error.code) {
+            case 'idempotency_key_conflict':
+              throw new WaitServiceError('idempotency_key_conflict', 409, error.details)
+            case 'conversation_archived':
+              throw new WaitServiceError('conversation_archived', 409, error.details)
+            case 'conversation_busy':
+              throw new WaitServiceError('conversation_busy', 409, error.details)
+            case 'not_found':
+            case 'not_owned':
+              throw new WaitServiceError('conversation_not_found', 404, error.details)
+            case 'invalid_input':
+              throw new WaitServiceError('invalid_input', 400, error.details)
+            default:
+              throw error
+          }
         }
         throw error
       }
     }
+    if (conversationId !== undefined) this.#assertSubmittableConversation(identity, conversationId)
     const submitted = this.#options.coordinator.submit({
       identity,
       text: rawBody.input,

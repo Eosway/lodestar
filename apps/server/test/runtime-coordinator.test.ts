@@ -372,6 +372,8 @@ interface CoordinatorHarness {
 function createHarness(prefix: string, script: StreamHarness, options: CoordinatorHarnessOptions = {}): CoordinatorHarness {
   const path = options.path ?? tempDbPath(prefix)
   const raw = openRuntimeStore(path)
+  // W6c：显式产品会话必须先存在（N7/N9 收紧后，显式 conversationId 不再隐式建会话）。
+  raw.createConversation(ACTOR, { id: CONVERSATION, title: 'W2b test conversation', createdAt: T0 })
   const written: SessionEntry[] = []
   const store = recordingStore(raw, written)
   const registry = options.registry ?? registryWithRead()
@@ -450,6 +452,7 @@ describe('W2b coordinator: ordinary execution paths', () => {
   it('runs multiple ordinary tool rounds in one run and matches every pi model request to the pure projection', async () => {
     const path = tempDbPath('w2b-tools')
     const rawRef = openRuntimeStore(path)
+    rawRef.createConversation(ACTOR, { id: CONVERSATION, title: 'W2b multi tool', createdAt: T0 })
     let statusDuringSecondRequest: string | undefined
     const script = scriptedStream(
       [
@@ -727,6 +730,7 @@ describe('W2b coordinator: ordinary execution paths', () => {
   it('fails explicitly with CONTEXT_OVERFLOW when projection needs a summary and records the compression attempt', async () => {
     const path = tempDbPath('w2b-compress')
     const raw = openRuntimeStore(path)
+    raw.createConversation(ACTOR, { id: CONVERSATION, title: 'W2b compression', createdAt: T0 })
     const script = scriptedStream([{ kind: 'message', content: [{ type: 'text', text: 'must not be called' }] }])
     const transport = fakeTransport({ code: 0, data: {} })
     const coordinator = createRunCoordinator({
@@ -1277,6 +1281,7 @@ describe('W2b coordinator: per-conversation execution slot', () => {
     )
     const path = tempDbPath('w2b-queue')
     const raw = openRuntimeStore(path)
+    raw.createConversation(ACTOR, { id: CONVERSATION, title: 'W2b queue', createdAt: T0 })
     const registry = registryWithRead()
     const transport = fakeTransport({ code: 0, data: {} })
     const coordinator = createRunCoordinator({
@@ -1397,6 +1402,7 @@ describe('W2b coordinator: per-conversation execution slot', () => {
     )
     const path = tempDbPath('w2b-drain')
     const raw = openRuntimeStore(path)
+    raw.createConversation(ACTOR, { id: CONVERSATION, title: 'W2b drain', createdAt: T0 })
     const registry = registryWithRead()
     const transport = fakeTransport({ code: 0, data: {} })
     const coordinator = createRunCoordinator({
@@ -1651,6 +1657,7 @@ describe('W5c single assembly: coordinator only, legacy tables untouched', () =>
       expect(composed.registry.has('device.add')).toBe(false)
       expect(composed.withheld.map((entry) => entry.tool)).toContain('device.add')
 
+      store.createConversation(ACTOR, { id: 'conv_assembly', title: 'Assembly', createdAt: T0 })
       const submitted = composed.coordinator.submit({
         identity: IDENTITY,
         conversationId: 'conv_assembly',
@@ -1713,6 +1720,7 @@ describe('W5c single assembly: coordinator only, legacy tables untouched', () =>
         runtime: { streamFn: script.streamFn, now: tickingClock(), generateId: sequentialIds(), recoveryIntervalMs: 0 },
         logger: new TestLogger() as unknown as ServerLogger,
       })
+      store.createConversation(ACTOR, { id: 'conv_new', title: 'New path only', createdAt: T0 })
       const terminal = await composed.coordinator.submit({
         identity: IDENTITY,
         conversationId: 'conv_new',

@@ -25,6 +25,7 @@ import { createRunCoordinator, type RunCoordinator } from '../src/run/coordinato
 import { WaitService } from '../src/run/waits/index.js'
 import { createRuntimeHttpServer } from '../src/http/runtime-routes.js'
 import { openRuntimeStore, type RuntimeStore } from '../src/store/index.js'
+import { RuntimeStoreError } from '../src/store/runtime/errors.js'
 
 const ACTOR = 'actor_w4'
 const SYSTEM_PROMPT = 'You are the W4 recovery scripted assistant.'
@@ -50,6 +51,17 @@ const ZERO_USAGE = {
 } as const
 const SECRET = 'w4-confirmation-secret-0123456789abcdef'
 const T0 = '2026-12-18T05:00:00.000Z'
+
+/** W6c：显式会话必须是本人未归档 product 会话；为既有恢复夹具幂等预置。 */
+function ensureProductConversation(store: RuntimeStore, conversationId: string, actorId: string = ACTOR, createdAt: string = T0): void {
+  try {
+    store.getConversationDetail(actorId, conversationId)
+    return
+  } catch (error) {
+    if (!(error instanceof RuntimeStoreError) || (error.code !== 'not_found' && error.code !== 'not_owned')) throw error
+  }
+  store.createConversation(actorId, { id: conversationId, title: `W4 ${conversationId}`, createdAt })
+}
 const IDENTITY: RequestIdentity = {
   actor: { id: ACTOR, name: 'W4 Actor', permissions: ['alarm:read', 'alarm:write'], allowR4: false },
   authorization: 'Bearer w4',
@@ -265,6 +277,7 @@ function recoveryCoordinator(
 }
 
 async function seedRun(store: RuntimeStore, runId: string, conversationId: string, status: 'queued' | 'running'): Promise<void> {
+  ensureProductConversation(store, conversationId)
   store.createRun(ACTOR, { id: runId, conversationId, createdAt: T0 })
   store.appendSessionEntry(ACTOR, {
     id: `entry_user_${runId}`,
@@ -339,6 +352,7 @@ describe('W4 recovery: durable N7 idempotency and startup reconciliation', () =>
   it('replays N7 submit idempotency across reopen without creating another run or writing legacy tables', async () => {
     const dbPath = tempDbPath()
     const first = recoveryCoordinator(dbPath, 'http://127.0.0.1:1', [{ text: 'First answer.' }])
+    ensureProductConversation(first.store, 'conv_n7')
     const submitted = first.waits.submitRun(IDENTITY, { input: 'remember me', conversationId: 'conv_n7' }, 'key_n7')
     expect(submitted.status).toBe(202)
     const runId = submitted.body.runId
@@ -932,6 +946,7 @@ describe('W4 recovery: restart expiry and first-transition-wins races', () => {
       { text: 'never reached' },
     ])
     try {
+      ensureProductConversation(rec.store, 'conv_race_cancel')
       const submitted = rec.coordinator.submit({ identity: IDENTITY, text: 'race cancel', conversationId: 'conv_race_cancel', runId: 'run_race_cancel' })
       submitted.created.catch(() => undefined)
       submitted.completed.catch(() => undefined)
@@ -961,6 +976,8 @@ describe('W4 recovery: restart expiry and first-transition-wins races', () => {
       { text: 'Expired once.' },
     ])
     try {
+      ensureProductConversation(rec.store, 'conv_race_a')
+      ensureProductConversation(rec.store, 'conv_race_e')
       const submitted = rec.coordinator.submit({ identity: IDENTITY, text: 'approve race', conversationId: 'conv_race_a', runId: 'run_race_a' })
       submitted.created.catch(() => undefined)
       submitted.completed.catch(() => undefined)
@@ -1085,6 +1102,7 @@ describe('W3W4 fix-1: evidence contract, atomic wait recovery, structured model 
   function seedDispatching(dbPath: string, runId: string, conversationId: string, evidences: readonly Record<string, unknown>[]): void {
     const seed = openRuntimeStore(dbPath)
     try {
+      ensureProductConversation(seed, conversationId)
       seed.createRun(ACTOR, { id: runId, conversationId, createdAt: T0 })
       seed.appendSessionEntry(ACTOR, {
         id: `entry_user_${runId}`,
@@ -1207,6 +1225,7 @@ describe('W3W4 fix-1: evidence contract, atomic wait recovery, structured model 
     const backend = await startBackend()
     const seed = openRuntimeStore(dbPath)
     try {
+      ensureProductConversation(seed, 'conv_rebuild_in')
       seed.createRun(ACTOR, { id: 'run_rebuild_in', conversationId: 'conv_rebuild_in', createdAt: T0 })
       seed.appendSessionEntry(ACTOR, {
         id: 'entry_user_rebuild_in',
@@ -1272,6 +1291,7 @@ describe('W3W4 fix-1: evidence contract, atomic wait recovery, structured model 
     const backend = await startBackend()
     const seed = openRuntimeStore(dbPath)
     try {
+      ensureProductConversation(seed, 'conv_rebuild_ap')
       seed.createRun(ACTOR, { id: 'run_rebuild_ap', conversationId: 'conv_rebuild_ap', createdAt: T0 })
       seed.appendSessionEntry(ACTOR, {
         id: 'entry_user_rebuild_ap',
@@ -1328,6 +1348,7 @@ describe('W3W4 fix-1: evidence contract, atomic wait recovery, structured model 
     const backend = await startBackend()
     const seed = openRuntimeStore(dbPath)
     try {
+      ensureProductConversation(seed, 'conv_wait_half')
       seed.createRun(ACTOR, { id: 'run_wait_half', conversationId: 'conv_wait_half', createdAt: T0 })
       seed.appendSessionEntry(ACTOR, {
         id: 'entry_user_wait_half',
@@ -1365,7 +1386,7 @@ describe('W3W4 fix-1: evidence contract, atomic wait recovery, structured model 
         operationId: 'op_wait_half',
         kind: 'approval',
         createdAt: T0,
-        expiresAt: '2026-12-18T06:00:00.000Z',
+        expiresAt: '2099-01-01T00:00:00.000Z',
         summary: '确认执行工具 新增设备',
         argsRedacted: { deviceId: 'd1' },
       })
@@ -1394,6 +1415,7 @@ describe('W3W4 fix-1: evidence contract, atomic wait recovery, structured model 
     const backend = await startBackend()
     const seed = openRuntimeStore(dbPath)
     try {
+      ensureProductConversation(seed, 'conv_unrecoverable')
       seed.createRun(ACTOR, { id: 'run_unrecoverable', conversationId: 'conv_unrecoverable', createdAt: T0 })
       seed.appendSessionEntry(ACTOR, {
         id: 'entry_user_unrecoverable',
@@ -1445,6 +1467,7 @@ describe('W3W4 fix-1: evidence contract, atomic wait recovery, structured model 
     const backend = await startBackend()
     const seed = openRuntimeStore(dbPath)
     try {
+      ensureProductConversation(seed, 'conv_replay_wait')
       seed.createRun(ACTOR, { id: 'run_replay_wait', conversationId: 'conv_replay_wait', createdAt: T0 })
       seed.appendSessionEntry(ACTOR, {
         id: 'entry_user_replay_wait',
@@ -1647,6 +1670,7 @@ describe('W3W4 fix-1: evidence contract, atomic wait recovery, structured model 
     let runId1: string
     let runId2: string
     try {
+      ensureProductConversation(first.store, 'conv_durable_q')
       const one = first.waits.submitRun(IDENTITY, { input: 'first queued input', conversationId: 'conv_durable_q' }, 'key_durable_q1')
       expect(one.status).toBe(202)
       runId1 = one.body.runId
@@ -1763,6 +1787,7 @@ describe('W3W4 fix-1: evidence contract, atomic wait recovery, structured model 
         now: () => new Date().toISOString(),
       })
       try {
+        ensureProductConversation(store, `conv_struct_${modelError.kind}`, ACTOR, T0)
         const submitted = coordinator.submit({ identity: IDENTITY, text: 'structured model error', conversationId: `conv_struct_${modelError.kind}` })
         submitted.created.catch(() => undefined)
         submitted.completed.catch(() => undefined)
@@ -1859,6 +1884,7 @@ describe('W3W4 fix-1: evidence contract, atomic wait recovery, structured model 
       { text: 'Concurrent winner.' },
     ])
     try {
+      ensureProductConversation(rec.store, 'conv_race_concurrent')
       const submitted = rec.coordinator.submit({ identity: IDENTITY, text: 'concurrent race', conversationId: 'conv_race_concurrent' })
       submitted.created.catch(() => undefined)
       submitted.completed.catch(() => undefined)

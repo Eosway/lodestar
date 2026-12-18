@@ -1,5 +1,8 @@
+import { randomUUID } from 'node:crypto'
+
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify'
 
+import type { CapabilitiesView } from '../capabilities.js'
 import { IdentityError, type IdentityResolver, type RequestIdentity } from '../identity.js'
 import type { RuntimeStore } from '../store/runtime/index.js'
 import { RuntimeStoreError } from '../store/runtime/errors.js'
@@ -8,6 +11,12 @@ import { WaitService, WaitServiceError } from '../run/waits/wait-service.js'
 import type { DeltaBus } from '../run/delta-bus.js'
 import type { ServerLogger } from '../logging.js'
 import type { TransientDeltaFrame } from '@eosway/lodestar-spec'
+import {
+  formatDefaultConversationTitle,
+  parseCreateConversationBody,
+  parsePatchConversationBody,
+  projectCapabilitiesCatalog,
+} from './conversation-validation.js'
 
 export interface RuntimeHttpOptions {
   readonly identity: IdentityResolver
@@ -20,6 +29,12 @@ export interface RuntimeHttpOptions {
   readonly faultHooks?: RuntimeFaultHooks
   /** W5c：进程内瞬态 message.delta 总线（N6 按 actorId+runId 订阅，不广播）。 */
   readonly deltaBus?: DeltaBus
+  /** W6c：N14 的内部能力视图（只投影最小 tools 目录；缺省视为空目录）。 */
+  readonly capabilities?: CapabilitiesView
+  /** W6c：N10 默认标题时间与 N13 archivedAt 的可注入时钟。 */
+  readonly now?: () => string
+  /** W6c：N10 conversationId 生成器。 */
+  readonly generateId?: (prefix: string) => string
 }
 
 function sendError(reply: FastifyReply, error: unknown): void {
@@ -79,6 +94,18 @@ function wireErrorPayload(code: string): { error: string } {
       return { error: 'invalid_routes' }
     case 'routes_too_large':
       return { error: 'routes_too_large' }
+    case 'invalid_title':
+      return { error: 'invalid_title' }
+    case 'invalid_body':
+      return { error: 'invalid_body' }
+    case 'invalid_archived':
+      return { error: 'invalid_archived' }
+    case 'invalid_include_archived':
+      return { error: 'invalid_include_archived' }
+    case 'conversation_busy':
+      return { error: 'conversation_busy' }
+    case 'conversation_archived':
+      return { error: 'conversation_archived' }
     default:
       return { error: 'invalid_input' }
   }
@@ -103,16 +130,33 @@ function parseIntegerQuery(raw: unknown, wireCode: 'invalid_after_seq' | 'invali
   return value
 }
 
+function mappedConversationError(error: unknown): WaitServiceError | undefined {
+  if (!(error instanceof RuntimeStoreError)) return undefined
+  switch (error.code) {
+    case 'not_found':
+    case 'not_owned':
+      return new WaitServiceError('conversation_not_found', 404)
+    case 'conversation_busy':
+      return new WaitServiceError('conversation_busy', 409)
+    case 'conversation_archived':
+      return new WaitServiceError('conversation_archived', 409)
+    default:
+      return undefined
+  }
+}
+
 /**
  * W3b 测试装配显式开启的 N1–N9 运行时 HTTP 路由。默认装配不注册这些路由。
  */
 export function createRuntimeHttpServer(options: RuntimeHttpOptions): FastifyInstance {
   const heartbeatMs = options.heartbeatMs ?? 15000
   const pollMs = options.pollMs ?? 25
+  const now = options.now ?? (() => new Date().toISOString())
+  const newId = options.generateId ?? ((prefix: string) => `${prefix}_${randomUUID()}`)
   const app =
     typeof options.logger === 'object' && options.logger !== null
-      ? Fastify({ loggerInstance: options.logger, disableRequestLogging: true })
-      : Fastify({ logger: options.logger ?? false })
+      ? Fastify({ loggerInstance: options.logger, disableRequestLogging: true, routerOptions: { maxParamLength: 2048 } })
+      : Fastify({ logger: options.logger ?? false, routerOptions: { maxParamLength: 2048 } })
   const streamClosers = new Set<() => void>()
 
   app.addHook('preClose', async () => {
@@ -123,6 +167,12 @@ export function createRuntimeHttpServer(options: RuntimeHttpOptions): FastifyIns
   app.addHook('onClose', async () => {
     for (const stop of [...streamClosers]) stop()
     streamClosers.clear()
+  })
+  app.addHook('onSend', async (_request, reply, payload) => {
+    // A-1：已认证 JSON 响应统一禁缓存；SSE 是 hijacked 长连接，不经此 JSON 路径。
+    const contentType = String(reply.getHeader('content-type') ?? '')
+    if (!contentType.startsWith('text/event-stream')) reply.header('cache-control', 'no-store')
+    return payload
   })
   app.setNotFoundHandler((_request, reply) => reply.code(404).send({ error: 'not_found' }))
   // M-03：Fastify 在进入 handler 前就会对畸形 JSON 抛 400；这里补回 identity → 归属 404 → 400 的顺序。
@@ -150,7 +200,7 @@ export function createRuntimeHttpServer(options: RuntimeHttpOptions): FastifyIns
             return segment
           }
         })
-      let wire: 'invalid_decision' | 'invalid_wait_input' | 'invalid_input' = 'invalid_input'
+      let wire: 'invalid_decision' | 'invalid_wait_input' | 'invalid_input' | 'invalid_body' = 'invalid_input'
       if (segments[0] === 'runs' && segments[1] !== undefined) {
         const runId = segments[1]
         if (segments[2] === 'waits' && segments[3] !== undefined && (segments[4] === 'decision' || segments[4] === 'input')) {
@@ -161,6 +211,13 @@ export function createRuntimeHttpServer(options: RuntimeHttpOptions): FastifyIns
         }
       } else if (segments[0] === 'conversations' && segments[1] !== undefined && segments[2] === 'entries') {
         options.waits.assertConversationOwned(identity, segments[1])
+      } else if (segments[0] === 'conversations' && segments[1] === undefined && request.method === 'POST') {
+        // N10：坏 JSON 在 body 校验层归 invalid_body，但仍先过身份 401。
+        wire = 'invalid_body'
+      } else if (segments[0] === 'conversations' && segments[1] !== undefined && segments[2] === undefined && request.method === 'PATCH') {
+        // N13：先 product-only 归属 404，再判坏 JSON 的 invalid_body。
+        options.waits.assertConversationOwned(identity, segments[1])
+        wire = 'invalid_body'
       }
       if (isBodyTooLarge) {
         reply.code(413).send(wireErrorPayload('routes_too_large'))
@@ -260,6 +317,76 @@ export function createRuntimeHttpServer(options: RuntimeHttpOptions): FastifyIns
       }
       const result = await options.waits.cancel(identity, runId)
       return reply.code(result.status).send(result.body)
+    } catch (error) {
+      sendError(reply, error)
+    }
+  })
+
+  app.post('/conversations', async (request, reply) => {
+    try {
+      const identity = resolveIdentity(options.identity, request)
+      const parsed = parseCreateConversationBody(request.body)
+      const createdAt = now()
+      if (Number.isNaN(Date.parse(createdAt))) throw new WaitServiceError('invalid_input', 400)
+      const title = parsed.title ?? formatDefaultConversationTitle(createdAt)
+      const summary = options.store.createConversation(identity.actor.id, { id: newId('conv'), title, createdAt })
+      return reply.code(201).send({ conversationId: summary.id, title: summary.title, createdAt: summary.createdAt })
+    } catch (error) {
+      sendError(reply, mappedConversationError(error) ?? error)
+    }
+  })
+
+  app.get('/conversations', async (request, reply) => {
+    try {
+      const identity = resolveIdentity(options.identity, request)
+      const query = request.query as Record<string, unknown>
+      const limit = parseIntegerQuery(query.limit, 'invalid_limit', 50)
+      if (limit < 1 || limit > 200) throw new WaitServiceError('invalid_limit', 400)
+      const includeRaw = query.includeArchived
+      let includeArchived = false
+      if (includeRaw !== undefined) {
+        if (includeRaw !== 'true' && includeRaw !== 'false') throw new WaitServiceError('invalid_include_archived', 400)
+        includeArchived = includeRaw === 'true'
+      }
+      return reply.code(200).send(options.store.listConversations(identity.actor.id, { limit, includeArchived }))
+    } catch (error) {
+      sendError(reply, error)
+    }
+  })
+
+  app.get('/conversations/:conversationId', async (request, reply) => {
+    try {
+      const identity = resolveIdentity(options.identity, request)
+      const { conversationId } = request.params as { conversationId: string }
+      options.waits.assertConversationOwned(identity, conversationId)
+      return reply.code(200).send(options.store.getConversationDetail(identity.actor.id, conversationId))
+    } catch (error) {
+      sendError(reply, mappedConversationError(error) ?? error)
+    }
+  })
+
+  app.patch('/conversations/:conversationId', async (request, reply) => {
+    try {
+      const identity = resolveIdentity(options.identity, request)
+      const { conversationId } = request.params as { conversationId: string }
+      options.waits.assertConversationOwned(identity, conversationId)
+      const patch = parsePatchConversationBody(request.body)
+      if (patch.kind === 'title') {
+        const summary = options.store.renameConversation(identity.actor.id, conversationId, patch.title)
+        return reply.code(200).send({ conversationId: summary.id, title: summary.title })
+      }
+      const summary = options.store.archiveConversation(identity.actor.id, conversationId, patch.archived, now())
+      return reply.code(200).send({ conversationId: summary.id, ...(summary.archivedAt === undefined ? {} : { archivedAt: summary.archivedAt }) })
+    } catch (error) {
+      sendError(reply, mappedConversationError(error) ?? error)
+    }
+  })
+
+  app.get('/capabilities', async (request, reply) => {
+    try {
+      resolveIdentity(options.identity, request)
+      const catalog = projectCapabilitiesCatalog(options.capabilities?.tools ?? [])
+      return reply.code(200).send(catalog)
     } catch (error) {
       sendError(reply, error)
     }

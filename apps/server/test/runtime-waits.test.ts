@@ -258,6 +258,29 @@ interface Harness {
 function harness(steps: readonly Step[], transportImpl: Transport['request'] = async () => ({ status: 200, data: { ok: true } })): Harness {
   const dbPath = tempDbPath()
   const store = openRuntimeStore(dbPath, { lock: false })
+  // W6c：N7 显式会话只接受本人未归档 product 会话；为既有场景预置产品会话（测试主体仍用原断言）。
+  const seededConversations = [
+    'conv_w3b_a',
+    'conv_w3b_r',
+    'conv_w3b_i',
+    'conv_w3b_c',
+    'conv_w3b_e',
+    'conv_w3b_p',
+    'conv_w3b_n',
+    'conv_w3b_m',
+    'conv_w3b_b',
+    'conv_order',
+    'conv_routes',
+    'conv_cursor',
+    'conv_validator',
+    'conv_w3b_m07',
+    'conv_w3b_m08',
+    'conv_fault_findRunSubmission',
+    'conv_fault_recordRunSubmission',
+  ]
+  for (const conversationId of seededConversations) {
+    store.createConversation(ACTOR, { id: conversationId, title: `W3b ${conversationId}`, createdAt: '2026-12-18T00:00:00.000Z' })
+  }
   const registry = new ToolRegistry().register(writeTool).register(writeLike).register(readTool).register(declaredFailureTool)
   const transportCalls: unknown[] = []
   const transport: Transport = {
@@ -655,6 +678,7 @@ describe('W3b waits: approval, input, cancellation and expiry', () => {
 
   it('holds a mixed ready+approval batch until approval and then commits both tool results in call order', async () => {
     const store = openRuntimeStore(tempDbPath(), { lock: false })
+    store.createConversation(ACTOR, { id: 'conv_w3b_m', title: 'W3b mixed batch', createdAt: '2026-12-18T00:00:00.000Z' })
     const registry = new ToolRegistry().register(writeTool).register(writeLike).register(readTool).register(declaredFailureTool)
     const transportCalls: unknown[] = []
     const transport: Transport = {
@@ -767,6 +791,9 @@ describe('W3b waits: approval, input, cancellation and expiry', () => {
 
   it('maps only running+ready operations into runTool and never dispatches awaiting_approval, dispatching or non-running states', async () => {
     const store = openRuntimeStore(tempDbPath(), { lock: false })
+    const t0 = '2026-12-18T00:00:00.000Z'
+    store.createConversation(ACTOR, { id: 'conv_e4', title: 'W3b E4', createdAt: t0 })
+    store.createConversation(ACTOR, { id: 'conv_e4_q', title: 'W3b E4 queued', createdAt: t0 })
     const registry = new ToolRegistry().register(writeTool).register(writeLike).register(readTool).register(declaredFailureTool)
     const transportCalls: unknown[] = []
     const transport: Transport = {
@@ -777,7 +804,6 @@ describe('W3b waits: approval, input, cancellation and expiry', () => {
     }
     let contextSeen: Record<string, unknown> = {}
     try {
-      const t0 = '2026-12-18T00:00:00.000Z'
       store.createRun(ACTOR, { id: 'run_e4', conversationId: 'conv_e4', createdAt: t0 })
       store.updateRunStatus(ACTOR, 'run_e4', { status: 'running', at: t0 })
       store.createOperation(ACTOR, {
