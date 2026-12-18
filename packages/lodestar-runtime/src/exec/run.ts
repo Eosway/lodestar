@@ -1,4 +1,4 @@
-import { authorize, compose, safeAssertion } from '@eosway/lodestar-core'
+import { authorize, safeAssertion } from '@eosway/lodestar-core'
 import { describeError, ERROR_HTTP_STATUS, isWriteKind, type ErrorCode, type UiNavigatePayload } from '@eosway/lodestar-spec'
 
 import { hashInput } from '../audit.js'
@@ -8,8 +8,8 @@ import { applyExtract, type MappingContext } from '../mapping.js'
 import { PathParamMissError } from '../path-template.js'
 import type { RegisteredTool } from '../registry.js'
 import type { TransportRequest, TransportResponse } from '../transport.js'
-import { confirmGate } from './confirm-gate.js'
 import { chartHintOf, projectChart } from './chart.js'
+import { compose } from './compose.js'
 import { admitWrite } from './write-slot.js'
 import type { RuntimeContext, ToolCall, ToolRunResult } from './contracts.js'
 import { nextAuditId } from './audit-id.js'
@@ -199,8 +199,8 @@ export async function runTool(ctx: RuntimeContext, call: ToolCall): Promise<Tool
   }
 
   try {
-    // 确认等待时长：只在这一处累加，成功/失败都带出去，tool.end 才有「其中多少时间在等人」。
-    let waitMs = 0
+    // 旧确认闸门退场后，宿主执行缝内不再有等待分支；保留 0 供 tool.end 字段兼容。
+    const waitMs = 0
     if (tool.manifest.confirmation?.required === true) {
       // 铸牌与验签必须用同一个摘要值：算一次、两处共用，各算一次只会在将来某次改动后悄悄分叉。
       const argsDigest = confirmationArgsDigest(call.args)
@@ -257,14 +257,9 @@ export async function runTool(ctx: RuntimeContext, call: ToolCall): Promise<Tool
           return fail(tool, proofFailure.code, proofFailure.reason, proofFailure.details, undefined, undefined, 0)
         }
       } else {
-        const outcome = await confirmGate(ctx, tool, call, stepIndex, argsDigest)
-        waitMs = outcome.waitMs
-        // 闸门之后重新起表：等人那段时间已经在 `waitMs` 里，再算进 `elapsedMs` 就是把两件事记成一笔。
+        // 旧 v1 confirmationToken 路径已退场：无 v2 proof/binding 一律拒绝，不验签、不放行。
         started = clock()
-        if (!outcome.ok) {
-          const { code, reason, details } = outcome.failure
-          return fail(tool, code, reason, details, undefined, undefined, waitMs)
-        }
+        return fail(tool, 'CONFIRMATION_REQUIRED', 'CONFIRMATION_TOKEN_REQUIRED', { tool: tool.manifest.name }, undefined, undefined, 0)
       }
     }
 

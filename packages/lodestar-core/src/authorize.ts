@@ -26,7 +26,7 @@ export interface AuthorizationInput {
 /**
  * 授权判定：功能权限 ∩ 风险策略。
  *
- * 只回答「这个身份能不能调这个工具」，不判断「这个计划允不允许这样组合」——后者由 compose 负责。
+ * 只回答「这个身份能不能调这个工具」，不判断「这个计划允不允许这样组合」——后者由运行时内部策略负责。
  * 结果集是否按调用者收窄由业务后端自己判定（见 decision-log/34），这里不做范围比对。
  */
 export function authorize(input: AuthorizationInput): Decision {

@@ -1,4 +1,4 @@
-import { authorize, compose, safeAssertion } from '@eosway/lodestar-core'
+import { authorize, safeAssertion } from '@eosway/lodestar-core'
 import { describeError, isWriteKind, type ErrorCode } from '@eosway/lodestar-spec'
 
 import { hashInput } from '../audit.js'
@@ -7,6 +7,7 @@ import { PathParamMissError } from '../path-template.js'
 import type { RegisteredTool } from '../registry.js'
 import type { TransportResponse } from '../transport.js'
 import type { RuntimeContext } from './contracts.js'
+import { compose } from './compose.js'
 import { nextAuditId } from './audit-id.js'
 import { httpErrorCode, transportErrorCode } from './errors.js'
 import { auditHead, auditTail } from './record.js'

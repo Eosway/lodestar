@@ -28,7 +28,7 @@ export interface AuditEvent {
   /**
    * `logInput: true` 时落**脱敏后**的工具入参；`false` / 缺省时不存在。
    *
-   * 采的是模型给出的入参（与 `inputHash` 同一对象），不是 compose 之后的出站请求。
+   * 采的是模型给出的入参（与 `inputHash` 同一对象），不是组合判定之后的出站请求。
    * `truncated` 表示 `value` 已因超过 `REDACT_MAX_BYTES` 退化成字符串，消费方不必靠后缀猜。
    */
   readonly input?: { readonly value: unknown; readonly truncated: boolean }

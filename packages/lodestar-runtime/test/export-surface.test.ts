@@ -1,3 +1,7 @@
+import { readdirSync, readFileSync } from 'node:fs'
+import { join, relative } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
 import { describe, expect, it } from 'vitest'
 
 import * as runtime from '../src/index.js'
@@ -23,18 +27,12 @@ import type {
   AgentSliceToolRequestResolver,
   AgentSliceToolResolution,
   AgentSliceToolResultFact,
-  AgentToolDetails,
-  AgentToolFailureDetails,
-  AgentToolResultDetails,
   ApprovedOperationRecords,
   AssistantMessageEntry,
   AssistantMessageEntryInput,
   AssistantPrivateState,
   AssistantToolCall,
   AssistantToolCallInput,
-  AssembleBudget,
-  AssembleOptions,
-  AssembleResult,
   AuditEvent,
   AuditSink,
   BusinessFailureDeclarationProblem,
@@ -42,18 +40,12 @@ import type {
   CapsetFiles,
   CapsetIssue,
   CapsetLoadErrorOptions,
-  ClampedResult,
   CompileCapsetOptions,
   CompiledCapset,
   CompiledIndex,
   CompiledLeaf,
   CompiledMember,
-  ConfirmationBinding,
-  ConfirmationInvalidReason,
-  ConfirmationPayload,
   ConfirmationSecretState,
-  ConfirmationVerdict,
-  CreateAgentOptions,
   DataScopeEndpoint,
   DataScopePolicy,
   DataScopeReport,
@@ -103,7 +95,6 @@ import type {
   RedactResult,
   RegisteredTool,
   RuntimeContext,
-  RuntimeTask,
   SchemaSet,
   SessionEntry,
   SessionEntryBase,
@@ -122,7 +113,6 @@ import type {
   SystemRevisionEntryInput,
   SystemSectionRef,
   ToolCall,
-  ToolCallRecorder,
   ToolDispatchClassification,
   ToolDispatchClassificationInput,
   ToolFailureEvidence,
@@ -130,12 +120,8 @@ import type {
   ToolProvenance,
   ToolResultEntry,
   ToolResultEntryInput,
-  ToolResultLimits,
   ToolResultOutcome,
-  ToolResultProjection,
-  ToolResultRecorder,
   ToolRunResult,
-  TranslateOptions,
   Transport,
   TransportRequest,
   TransportResponse,
@@ -179,18 +165,12 @@ function describeSurface(input: {
   agentslicetoolrequestresolver?: AgentSliceToolRequestResolver
   agentslicetoolresolution?: AgentSliceToolResolution
   agentslicetoolresultfact?: AgentSliceToolResultFact
-  agenttooldetails?: AgentToolDetails
-  agenttoolfailuredetails?: AgentToolFailureDetails
-  agenttoolresultdetails?: AgentToolResultDetails
   approvedoperationrecords?: ApprovedOperationRecords
   assistantmessageentry?: AssistantMessageEntry
   assistantmessageentryinput?: AssistantMessageEntryInput
   assistantprivatestate?: AssistantPrivateState
   assistanttoolcall?: AssistantToolCall
   assistanttoolcallinput?: AssistantToolCallInput
-  assemblebudget?: AssembleBudget
-  assembleoptions?: AssembleOptions
-  assembleresult?: AssembleResult
   auditevent?: AuditEvent
   auditsink?: AuditSink
   businessfailuredeclarationproblem?: BusinessFailureDeclarationProblem
@@ -198,18 +178,12 @@ function describeSurface(input: {
   capsetfiles?: CapsetFiles
   capsetissue?: CapsetIssue
   capsetloaderroroptions?: CapsetLoadErrorOptions
-  clampedresult?: ClampedResult
   compilecapsetoptions?: CompileCapsetOptions
   compiledcapset?: CompiledCapset
   compiledindex?: CompiledIndex
   compiledleaf?: CompiledLeaf
   compiledmember?: CompiledMember
-  confirmationbinding?: ConfirmationBinding
-  confirmationinvalidreason?: ConfirmationInvalidReason
-  confirmationpayload?: ConfirmationPayload
   confirmationsecretstate?: ConfirmationSecretState
-  confirmationverdict?: ConfirmationVerdict
-  createagentoptions?: CreateAgentOptions
   datascopeendpoint?: DataScopeEndpoint
   datascopepolicy?: DataScopePolicy
   datascopereport?: DataScopeReport
@@ -259,7 +233,6 @@ function describeSurface(input: {
   redactresult?: RedactResult
   registeredtool?: RegisteredTool
   runtimecontext?: RuntimeContext
-  runtimetask?: RuntimeTask
   schemaset?: SchemaSet
   sessionentry?: SessionEntry
   sessionentrybase?: SessionEntryBase
@@ -278,7 +251,6 @@ function describeSurface(input: {
   systemrevisionentryinput?: SystemRevisionEntryInput
   systemsectionref?: SystemSectionRef
   toolcall?: ToolCall
-  toolcallrecorder?: ToolCallRecorder
   tooldispatchclassification?: ToolDispatchClassification
   tooldispatchclassificationinput?: ToolDispatchClassificationInput
   toolfailureevidence?: ToolFailureEvidence
@@ -286,12 +258,8 @@ function describeSurface(input: {
   toolprovenance?: ToolProvenance
   toolresultentry?: ToolResultEntry
   toolresultentryinput?: ToolResultEntryInput
-  toolresultlimits?: ToolResultLimits
   toolresultoutcome?: ToolResultOutcome
-  toolresultprojection?: ToolResultProjection
-  toolresultrecorder?: ToolResultRecorder
   toolrunresult?: ToolRunResult
-  translateoptions?: TranslateOptions
   transport?: Transport
   transportrequest?: TransportRequest
   transportresponse?: TransportResponse
@@ -314,10 +282,7 @@ describe('package export surface', () => {
       'CHART_MAX_SERIES',
       'CONFIRMATION_SECRET_MAX_BYTES',
       'CapsetLoadError',
-      'DEFAULT_ASSEMBLE_BUDGET',
-      'DEFAULT_RESULT_LIMITS',
       'EVENT_PAYLOAD_MAX_BYTES',
-      'EventTranslator',
       'ExtractMissError',
       'FORBIDDEN_SESSION_ENTRY_FIELDS',
       'GovernanceBoundaryError',
@@ -329,7 +294,6 @@ describe('package export surface', () => {
       'REDACT_MAX_BYTES',
       'SESSION_ENTRY_FIELD_SENSITIVITY',
       'SESSION_ENTRY_KINDS',
-      'SSE_HEARTBEAT',
       'SUMMARY_BOUNDARY_CLOSE',
       'SUMMARY_BOUNDARY_OPEN',
       'SUMMARY_MAX_KEYS',
@@ -352,7 +316,6 @@ describe('package export surface', () => {
       'bindingLabel',
       'businessFailureDeclarationProblem',
       'chartHintOf',
-      'clampToolResult',
       'classifyToolDispatchOutcome',
       'compileCapset',
       'compileIndex',
@@ -360,7 +323,6 @@ describe('package export surface', () => {
       'confirmationExpiry',
       'confirmationSecretProblem',
       'confirmationSecretState',
-      'createAgent',
       'createAgentSliceDriver',
       'createAssistantMessageEntry',
       'createAutoToolBoundary',
@@ -383,8 +345,6 @@ describe('package export surface', () => {
       'placeholdersOf',
       'projectChart',
       'projectSessionEntries',
-      'projectToolResult',
-      'readAgentToolDetails',
       'readOperationProofExpiry',
       'redact',
       'redactApprovalSummary',
@@ -393,19 +353,14 @@ describe('package export surface', () => {
       'runTool',
       'sanitizeToolChart',
       'sanitizeToolResultText',
-      'signConfirmation',
       'signOperationProof',
       'summarizeOutput',
       'summaryCoverageClosure',
-      'toAgentTool',
-      'toModelItems',
       'toSessionEntryView',
       'toSessionEntryViews',
-      'toSseFrame',
       'validateEventPayload',
       'validateManifest',
       'validateSummaryCoverage',
-      'verifyConfirmation',
       'verifyOperationProof',
       'verifyOperationProofForDispatch',
     ])
@@ -436,13 +391,7 @@ describe('package export surface', () => {
       'agentslicetoolrequestresolver',
       'agentslicetoolresolution',
       'agentslicetoolresultfact',
-      'agenttooldetails',
-      'agenttoolfailuredetails',
-      'agenttoolresultdetails',
       'approvedoperationrecords',
-      'assemblebudget',
-      'assembleoptions',
-      'assembleresult',
       'assistantmessageentry',
       'assistantmessageentryinput',
       'assistantprivatestate',
@@ -455,18 +404,12 @@ describe('package export surface', () => {
       'capsetfiles',
       'capsetissue',
       'capsetloaderroroptions',
-      'clampedresult',
       'compilecapsetoptions',
       'compiledcapset',
       'compiledindex',
       'compiledleaf',
       'compiledmember',
-      'confirmationbinding',
-      'confirmationinvalidreason',
-      'confirmationpayload',
       'confirmationsecretstate',
-      'confirmationverdict',
-      'createagentoptions',
       'datascopeendpoint',
       'datascopepolicy',
       'datascopereport',
@@ -516,7 +459,6 @@ describe('package export surface', () => {
       'redactresult',
       'registeredtool',
       'runtimecontext',
-      'runtimetask',
       'schemaset',
       'sessionentry',
       'sessionentrybase',
@@ -535,7 +477,6 @@ describe('package export surface', () => {
       'systemrevisionentryinput',
       'systemsectionref',
       'toolcall',
-      'toolcallrecorder',
       'tooldispatchclassification',
       'tooldispatchclassificationinput',
       'toolfailureevidence',
@@ -543,12 +484,8 @@ describe('package export surface', () => {
       'toolprovenance',
       'toolresultentry',
       'toolresultentryinput',
-      'toolresultlimits',
       'toolresultoutcome',
-      'toolresultprojection',
-      'toolresultrecorder',
       'toolrunresult',
-      'translateoptions',
       'transport',
       'transportrequest',
       'transportresponse',
@@ -557,7 +494,7 @@ describe('package export surface', () => {
       'userinputentry',
       'userinputentryinput',
     ]
-    expect(known).toHaveLength(141)
+    expect(known).toHaveLength(123)
   })
 
   it('keeps endpointKey out of the package root', () => {
@@ -566,5 +503,104 @@ describe('package export surface', () => {
     expect(forbidden).toBeUndefined()
     expect(Object.keys(runtime)).not.toContain('endpointKey')
     expect(typeof (runtime as Record<string, unknown>).endpointKey).toBe('undefined')
+  })
+
+  it('retires old public symbols from runtime/spec/core/client/vue sources (internal exec allowlist only)', () => {
+    const runtimeRoot = fileURLToPath(new URL('..', import.meta.url))
+    const repoRoot = join(runtimeRoot, '..', '..')
+    const files = (dir: string): string[] => {
+      const out: string[] = []
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const full = join(dir, entry.name)
+        if (entry.isDirectory()) {
+          out.push(...files(full))
+        } else if (entry.name.endsWith('.ts')) out.push(full)
+      }
+      return out
+    }
+    const retiredRuntime = [
+      'DEFAULT_ASSEMBLE_BUDGET',
+      'DEFAULT_RESULT_LIMITS',
+      'EventTranslator',
+      'clampToolResult',
+      'createAgent',
+      'projectToolResult',
+      'readAgentToolDetails',
+      'signConfirmation',
+      'toAgentTool',
+      'toModelItems',
+      'toSseFrame',
+      'verifyConfirmation',
+      'ConfirmationBinding',
+      'ConfirmationPayload',
+      'ConfirmationVerdict',
+      'AgentToolDetails',
+      'AssembleBudget',
+      'ToolCallRecorder',
+      'ToolResultRecorder',
+      'ToolResultProjection',
+      'TranslateOptions',
+    ]
+    const allow = new Set(['src/exec/policy.ts', 'src/exec/compose.ts', 'src/exec/contracts.ts', 'src/exec/run.ts', 'src/exec/verify.ts'])
+    const runtimeFindings = files(join(runtimeRoot, 'src'))
+      .map((file) => ({ rel: relative(runtimeRoot, file).replaceAll('\\', '/'), text: readFileSync(file, 'utf8') }))
+      .filter((entry) => !allow.has(entry.rel))
+      .flatMap((entry) => retiredRuntime.filter((name) => new RegExp(`\\b${name}\\b`).test(entry.text)).map((name) => `${entry.rel}: ${name}`))
+    expect(runtimeFindings).toEqual([])
+
+    const retiredSpec = [
+      'TaskStatus',
+      'TASK_STATUSES',
+      'TERMINAL_STATUSES',
+      'isTaskStatus',
+      'isTerminal',
+      'POLICY_CLASSES',
+      'POLICY_CLASS_OF',
+      'policyClassOf',
+      'TASK_TRANSITIONS',
+      'canTransition',
+      'TOOL_POLICIES',
+      'ToolPolicy',
+      'policyFor',
+      'STATE_TOOL_MATRIX',
+      'canInvoke',
+      'RUN_END_STATUSES',
+      'RunEndStatus',
+      'SSE_PROTOCOL_VERSION',
+      'SSE_EVENT_TYPES',
+      'SseEnvelope',
+      'SseEventType',
+      'SsePayloadMap',
+      'LodestarEvent',
+      'ItemPayload',
+      'ItemType',
+      'ItemAppendedPayload',
+      'parseItem',
+      'newItemId',
+      'Item',
+    ]
+    const specFindings = files(join(repoRoot, 'packages/lodestar-spec/src')).flatMap((file) => {
+      const rel = relative(repoRoot, file).replaceAll('\\', '/')
+      const text = readFileSync(file, 'utf8')
+      return retiredSpec.filter((name) => new RegExp(`\\b${name}\\b`).test(text)).map((name) => `${rel}: ${name}`)
+    })
+    expect(specFindings).toEqual([])
+
+    const coreFindings = files(join(repoRoot, 'packages/lodestar-core/src')).flatMap((file) => {
+      const rel = relative(repoRoot, file).replaceAll('\\', '/')
+      const text = readFileSync(file, 'utf8')
+      return ['compose', 'PlanContext', 'ToolRef', 'TaskStatus', 'policyFor', 'isTaskStatus']
+        .filter((name) => new RegExp(`\\b${name}\\b`).test(text))
+        .map((name) => `${rel}: ${name}`)
+    })
+    expect(coreFindings).toEqual([])
+
+    const hostSeam = /\b(RuntimeContext|StepCounter|ToolRunResult|runTool|ToolCall)\b/
+    const publicFindings = ['packages/lodestar-spec/src', 'packages/lodestar-client/src', 'packages/lodestar-vue/src'].flatMap((dir) =>
+      files(join(repoRoot, dir))
+        .filter((file) => hostSeam.test(readFileSync(file, 'utf8')))
+        .map((file) => relative(repoRoot, file))
+    )
+    expect(publicFindings).toEqual([])
   })
 })

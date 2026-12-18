@@ -30,7 +30,7 @@ export function isRunStatus(value: unknown): value is RunStatus {
   return typeof value === 'string' && (RUN_STATUSES as readonly string[]).includes(value)
 }
 
-/** 独立谓词：只认 RUN_TERMINAL_STATUSES，不转调旧 `isTerminal`/`TASK_TRANSITIONS`。 */
+/** 独立谓词：只认 RUN_TERMINAL_STATUSES，不复用旧任务状态机。 */
 export function isRunTerminal(status: RunStatus): status is RunTerminalStatus {
   return (RUN_TERMINAL_STATUSES as readonly string[]).includes(status)
 }

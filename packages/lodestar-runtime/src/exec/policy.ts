@@ -1,10 +1,10 @@
-/**
- * 任务状态机：18 个状态、5 个策略类、状态迁移表。
- *
- * 约束：状态只能由服务端状态机写入，模型不得直接设置。
- */
+import { isToolKind, isWriteKind, TOOL_KINDS, type ToolKind } from '@eosway/lodestar-spec'
 
-/** 任务状态，共 18 个。 */
+/**
+ * 旧任务状态词表与策略矩阵，仅供 `runTool` 内部策略判定使用。
+ *
+ * W5d 内部化：不再从 spec / runtime 根导出，不作为新运行契约（见 decision 66 D4）。
+ */
 export const TASK_STATUSES = [
   'Draft',
   'Created',
@@ -28,26 +28,18 @@ export const TASK_STATUSES = [
 
 export type TaskStatus = (typeof TASK_STATUSES)[number]
 
-/**
- * 词表在哪，守卫就在哪：`TASK_STATUSES` 增删时这行跟着它走。
- *
- * 曾经它住在 `matrix.ts`——那是「谁在用」而不是「谁拥有」，改词表的人不会去矩阵文件里找守卫。
- */
 export function isTaskStatus(value: unknown): value is TaskStatus {
   return typeof value === 'string' && (TASK_STATUSES as readonly string[]).includes(value)
 }
 
-/** 终态：不可回退，继续操作应新建任务。 */
 export const TERMINAL_STATUSES = ['Completed', 'Failed', 'Cancelled', 'Expired'] as const
 
 export type TerminalStatus = (typeof TERMINAL_STATUSES)[number]
 
-/** 策略类：状态到允许工具形态的归并，用于实现与测试。 */
 export const POLICY_CLASSES = ['READONLY', 'FROZEN', 'EXECUTING', 'COMPENSATING', 'TERMINAL'] as const
 
 export type PolicyClass = (typeof POLICY_CLASSES)[number]
 
-/** 状态归属的策略类，覆盖全部 18 个状态。 */
 export const POLICY_CLASS_OF: Record<TaskStatus, PolicyClass> = {
   Draft: 'READONLY',
   Created: 'FROZEN',
@@ -77,7 +69,6 @@ export function isTerminal(status: TaskStatus): status is TerminalStatus {
   return (TERMINAL_STATUSES as readonly string[]).includes(status)
 }
 
-/** 状态迁移表；空数组表示终态。 */
 export const TASK_TRANSITIONS: Record<TaskStatus, readonly TaskStatus[]> = {
   Draft: ['Created', 'Cancelled'],
   Created: ['Planning', 'Cancelled'],
@@ -101,4 +92,39 @@ export const TASK_TRANSITIONS: Record<TaskStatus, readonly TaskStatus[]> = {
 
 export function canTransition(from: TaskStatus, to: TaskStatus): boolean {
   return TASK_TRANSITIONS[from].includes(to)
+}
+
+export const TOOL_POLICIES = ['allow', 'conditional', 'deny'] as const
+
+export type ToolPolicy = (typeof TOOL_POLICIES)[number]
+
+const READONLY_KINDS: readonly ToolKind[] = ['business.query', 'knowledge.retrieve', 'ui.navigate']
+
+const ALLOWED_BY_CLASS: Record<PolicyClass, readonly ToolKind[]> = {
+  READONLY: READONLY_KINDS,
+  FROZEN: [],
+  EXECUTING: TOOL_KINDS,
+  COMPENSATING: TOOL_KINDS,
+  TERMINAL: [],
+}
+
+export function policyFor(status: TaskStatus, kind: ToolKind): ToolPolicy {
+  if (!isTaskStatus(status) || !isToolKind(kind)) return 'deny'
+  const policyClass = POLICY_CLASS_OF[status]
+  if (!ALLOWED_BY_CLASS[policyClass].includes(kind)) return 'deny'
+  return policyClass === 'COMPENSATING' && isWriteKind(kind) ? 'conditional' : 'allow'
+}
+
+function buildMatrix(): Record<TaskStatus, Record<ToolKind, ToolPolicy>> {
+  const rows = TASK_STATUSES.map((status) => {
+    const row = Object.fromEntries(TOOL_KINDS.map((kind) => [kind, policyFor(status, kind)])) as Record<ToolKind, ToolPolicy>
+    return [status, row] as const
+  })
+  return Object.fromEntries(rows) as Record<TaskStatus, Record<ToolKind, ToolPolicy>>
+}
+
+export const STATE_TOOL_MATRIX: Record<TaskStatus, Record<ToolKind, ToolPolicy>> = buildMatrix()
+
+export function canInvoke(status: TaskStatus, kind: ToolKind): boolean {
+  return policyFor(status, kind) !== 'deny'
 }

@@ -1,16 +1,16 @@
-import { GRANULARITIES, isTaskStatus, isToolKind, isWriteKind, policyFor, type Granularity, type TaskStatus, type ToolKind } from '@eosway/lodestar-spec'
+import { deny, type Decision } from '@eosway/lodestar-core'
+import { GRANULARITIES, isToolKind, isWriteKind, type Granularity, type ToolKind } from '@eosway/lodestar-spec'
 
-import { deny, type Decision } from './decision.js'
+import { isTaskStatus, policyFor, type TaskStatus } from './policy.js'
 
-/** 任务级上下文：当前状态与计划粒度。 */
+/** @internal 旧计划上下文，仅由 runTool 内部使用；不是公开运行契约。 */
 export interface PlanContext {
   readonly status: TaskStatus
   readonly granularity: Granularity
-  /** 补偿状态下允许调用的工具白名单。 */
   readonly compensationTools?: readonly string[]
 }
 
-/** 被调用的工具。 */
+/** @internal 旧工具引用，仅由 runTool 内部使用。 */
 export interface ToolRef {
   readonly name: string
   readonly kind: ToolKind
@@ -18,9 +18,7 @@ export interface ToolRef {
 }
 
 /**
- * 组合合法性：粒度白名单 ∩ 状态策略。
- *
- * 只回答「这个计划允不允许这样组合工具」，不判断「用户有没有权限」——后者由 authorize 负责。
+ * @internal 组合合法性：粒度白名单 ∩ 状态策略。仅供 runTool 旧策略判定。
  */
 export function compose(plan: PlanContext, tool: ToolRef): Decision {
   if (
@@ -41,7 +39,6 @@ export function compose(plan: PlanContext, tool: ToolRef): Decision {
     return deny('PRECONDITION_FAILED', 'COMPENSATION_TOOL_REQUIRED', { tool: tool.name, status: plan.status })
   }
 
-  // 通用写禁止暴露给 Agent：C1 只能读。
   if (isWriteKind(tool.kind) && tool.granularity === 'C1') {
     return deny('PRECONDITION_FAILED', 'C1_WRITE_FORBIDDEN', { tool: tool.name, granularity: tool.granularity })
   }
