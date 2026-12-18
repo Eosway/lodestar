@@ -1,16 +1,17 @@
 /**
- * 跑批执行与判分：把「一条 case」变成「起 server → 建会话 → 跑轮 → 轮询终态 → 取条目 → 判分 → 失败留证」。
+ * 跑批执行与判分：把「一条 case」变成「起 server → 跑轮次 → 处理等待/决定/补参 → 取会话条目 → 判分 → 失败留证」。
  *
- * 三条设计取舍，都是被真机坑出来的：
+ * 现行 HTTP 契约是 Runtime W5 的 N1–N9：
  *
- * 1. **终态只认 `GET /runs/:id`**。`run.end` 是事件流里的通知，它到得早、也到得晚；拿它当终态，
- *    迟到的 `tool.end` 会被算到下一轮，而「超时」会被误判成「断言失败」——两者的处理完全不同。
- * 2. **每个 case 一个临时库、一个随机端口、一个 stub**。共用库会让「第二次跑」读到上一次的会话，
- *    于是并发与重复都在测同一份状态，看着全绿其实什么都没验。
- * 3. **`stub.misses`/`exhausts` 是非零就判失败**。后端 404 时模型往往还能编出一段像样的答复，
- *    「run completed」根本不能证明工具跑通了；夹具没配上必须红，且把 `fixture_missing: GET /xxx` 打出来。
+ * - 提交 run 用 N7，等待列表用 N1，决定用 N2，补参用 N3，run/snapshot 用 N4/N5，事件流用 N6，取消用 N8，会话条目用 N9。
+ * - 审批与补参都在**同一个 run** 内继续，不再有「拍板另起 run + previousRunId 链」。
+ * - 身份走 header 模式：`x-lodestar-user`、`authorization`、`x-lodestar-permissions` 三头齐全。
  *
- * 判分是纯函数（`judgeCase`），起 server 与轮询是副作用——这样判分逻辑可以在没有模型的情况下被测。
+ * 三条设计取舍：
+ *
+ * 1. **终态只认 N4 RunView**。事件流只作补充，不拿它当终态；但等待态（`waiting`）不是终态，要接着读 N1 并处理等待。
+ * 2. **每个 case 一个临时库、一个随机端口、一个 stub**。共用库会让「第二次跑」读到上一次的会话。
+ * 3. **`stub.misses`/`exhausts` 是非零就判失败**。run completed 不能证明工具跑通了，夹具漏配必须红。
  */
 
 import { spawn, spawnSync } from 'node:child_process'
@@ -21,14 +22,14 @@ import { tmpdir } from 'node:os'
 
 import { createStub } from './eval-stub.mjs'
 
-/**
- * 线上状态值是首字母大写的（`packages/lodestar-spec/src/status.ts:41` 的 `TERMINAL_STATUSES`），
- * 用例里写的是小写（`lint` 只认 `completed|failed|cancelled`）。两边都留着不是重复：
- * 前者是 wire 值，后者是人写进 JSON 的词——判分时统一按小写比。
- */
-export const RUN_TERMINAL_STATUSES = ['Completed', 'Failed', 'Cancelled', 'Expired']
+/** Runtime RunStatus 六值；终态三值（`waiting` 不是终态）。 */
+export const RUN_STATUSES = ['queued', 'running', 'waiting', 'completed', 'failed', 'cancelled']
+export const RUN_TERMINAL_STATUSES = ['completed', 'failed', 'cancelled']
 
-/** dev 身份默认权限：跑写类用例需要 `device:write`，只给 `alarm:read` 会让工具调用直接 PERMISSION_DENIED。 */
+export const DEFAULT_ACTOR_ID = 'eval-runner'
+export const DEFAULT_ACTOR_NAME = 'eval-runner'
+
+/** 本地跑批身份默认权限：跑写类用例需要 `device:write`，只给 `alarm:read` 会让工具调用直接 PERMISSION_DENIED。 */
 export const DEFAULT_ACTOR_PERMISSIONS = [
   'alarm:read',
   'pipe:read',
@@ -52,16 +53,17 @@ const DEFAULT_TURN_TIMEOUT_MS = 120_000
  * 轮询超时：默认 120s，`LODESTAR_EVAL_TURN_TIMEOUT_MS` 可覆盖。
  *
  * 为什么要有这个开关：换到自建模型后单轮常常 20–60s，而内核自己的 `LODESTAR_RUN_TIMEOUT_MS` 是 180s——
- * 轮询比内核先放弃，会把「跑得慢」记成「超时失败」，判据就变成了在测探针的耐心。
- * 这里让轮询至少跟内核一样宽，慢模型才不会被误杀。
+ * 轮询比内核先放弃，会把「跑得慢」记成「超时失败」。
  */
 function turnTimeoutFromEnv() {
   const raw = (process.env.LODESTAR_EVAL_TURN_TIMEOUT_MS ?? '').trim()
   const value = Number(raw)
   return Number.isFinite(value) && value > 0 ? value : DEFAULT_TURN_TIMEOUT_MS
 }
+
 const READY_TIMEOUT_MS = 30_000
 const STDERR_TAIL_LINES = 200
+const STDERR_LINES_EVIDENCE = 200
 
 function sleep(ms) {
   return new Promise((done) => setTimeout(done, ms))
@@ -116,11 +118,21 @@ export async function freePort() {
   return port
 }
 
+/** header 身份模式的三件套；测试假内核会校验缺一即 401。 */
+export function actorHeaders(extra = {}) {
+  return {
+    'x-lodestar-user': `v1;id=${encodeURIComponent(DEFAULT_ACTOR_ID)};u=${encodeURIComponent(DEFAULT_ACTOR_NAME)}`,
+    authorization: `Bearer ${process.env.LODESTAR_EVAL_AUTHORIZATION ?? 'eval-local-token'}`,
+    'x-lodestar-permissions': process.env.ACTOR_PERMISSIONS ?? DEFAULT_ACTOR_PERMISSIONS,
+    ...extra,
+  }
+}
+
 async function requestJson(url, init = {}, timeoutMs = 10_000) {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), timeoutMs)
   try {
-    const response = await fetch(url, { ...init, signal: controller.signal })
+    const response = await fetch(url, { ...init, headers: actorHeaders(init.headers ?? {}), signal: controller.signal })
     const text = await response.text()
     let body
     try {
@@ -134,35 +146,43 @@ async function requestJson(url, init = {}, timeoutMs = 10_000) {
   }
 }
 
-/** 轮询 `/capabilities` 直到 200；超时把服务端 stderr 尾部带出来（否则只看到「起不来」）。 */
+/**
+ * 现行就绪探测：N1 `GET /runs/__eval_ready__/waits` 存在时，未带该 run 会返回 404 `run_not_found`；
+ * 旧服务或旧路由只回 404 `not_found`，据此区分「新契约 server 已起」与「起的还是旧路由」。
+ */
 export async function waitForReady({ baseUrl, timeoutMs = READY_TIMEOUT_MS, getStderr = () => '', intervalMs = 100, isAlive = () => true }) {
   const deadline = Date.now() + timeoutMs
   let lastError = 'not attempted'
   while (Date.now() < deadline) {
-    // 进程已经退出就别再等到超时：起不来与起得慢是两件事，前者要立刻报 stderr。
     if (!isAlive()) {
       throw new Error(`服务进程已退出（最后一次探测：${lastError}）`)
     }
     try {
-      const probe = await requestJson(`${baseUrl}/capabilities`, {}, 2000)
-      if (probe.status === 200) return probe.body
-      lastError = `HTTP ${probe.status}`
+      const probe = await requestJson(`${baseUrl}/runs/__eval_ready__/waits`, {}, 2000)
+      if (probe.status === 404 && probe.body?.error === 'run_not_found') {
+        return { status: 404, error: 'run_not_found', readiness: 'N1' }
+      }
+      lastError = `HTTP ${probe.status}${typeof probe.body?.error === 'string' ? ` ${probe.body.error}` : ''}`
     } catch (error) {
       lastError = String(error?.message ?? error)
     }
     await sleep(intervalMs)
   }
   const tail = getStderr().split('\n').slice(-20).join('\n')
-  throw new Error(`服务 30s 内没有就绪（最后一次：${lastError}）\n--- server stderr（末 20 行）---\n${tail}`)
+  throw new Error(`服务 ${timeoutMs}ms 内没有就绪（最后一次：${lastError}）\n--- server stderr（末 20 行）---\n${tail}`)
 }
 
 /**
  * dist 新鲜度：缺入口或任一 src 更新就构建。
  *
- * 放在 runner 里而不是 CLI 里：任何调用方（测试、将来的 `--full`）起 server 前都该过这一关，
- * 否则「跑了半天的其实是三天前的产物」这种事故只会由报告上的数字来揭发。
+ * 测试门禁通过 `LODESTAR_EVAL_SKIP_BUILD=1` 明确跳过构建，避免 `eval:selftest` 改写 `apps/server/dist`；
+ * 默认 CLI 仍保持起 server 前检查产物新鲜度。
  */
 export function ensureBuilt({ root, onLog = () => {} }) {
+  if (process.env.LODESTAR_EVAL_SKIP_BUILD === '1') {
+    onLog('LODESTAR_EVAL_SKIP_BUILD=1，跳过 dist 构建检查')
+    return false
+  }
   if (!needsBuild({ root })) return false
   onLog('dist 比 src 旧，先构建：pnpm --filter @eosway/lodestar-server build')
   const build = spawnSync('pnpm', ['--filter', '@eosway/lodestar-server', 'build'], { cwd: root, stdio: 'inherit', shell: true })
@@ -173,8 +193,8 @@ export function ensureBuilt({ root, onLog = () => {} }) {
 /**
  * 起一个内核进程：独立临时库 + 随机端口 + 指向 stub 的后端。
  *
- * 临时库路径启动前**断言不存在**；存在就删整个目录（不复用，并在日志写 `fresh db`）——
- * 复用会让「第二次跑」读到上一次的会话，重复与并发就都测不出东西了。
+ * 临时库路径启动前**断言不存在**；存在就删整个目录（不复用，并在日志写 `fresh db`）。
+ * 身份固定为 header 模式；runner 每个请求带三件套。
  */
 export async function startServer(options) {
   const {
@@ -186,13 +206,10 @@ export async function startServer(options) {
     model,
     env = {},
     onLog = () => {},
-    // `LODESTAR_EVAL_SERVER_ENTRY` 给测试/隔离环境一个覆写入口的通道（相对 root 或绝对路径）。
     entry = process.env.LODESTAR_EVAL_SERVER_ENTRY ?? 'apps/server/dist/main.js',
     cleanOnFailure = true,
   } = options
 
-  // 入口不存在时先给一句人话：否则上层只能看到 Node 的 `Cannot find module '…/dist/main.js'`，
-  // 分不清是「没 build」「路径写错」还是「server 自己起不来」。
   const resolvedEntry = resolve(root, entry)
   if (!existsSync(resolvedEntry)) {
     throw new Error(`服务入口不存在：${resolvedEntry}（先 \`pnpm --filter @eosway/lodestar-server build\`，或用 LODESTAR_EVAL_SERVER_ENTRY 指向可执行入口）`)
@@ -223,11 +240,10 @@ export async function startServer(options) {
       LODESTAR_DB_PATH: dbPath,
       BACKEND_BASE_URL: stubUrl,
       PORT: String(port),
-      IDENTITY_MODE: 'dev',
+      IDENTITY_MODE: 'header',
       CAPSET_DIR: capsetDir,
       LODESTAR_WRITE_TOOLS: 'on',
       LODESTAR_RUN_TIMEOUT_MS: '180000',
-      ACTOR_PERMISSIONS: process.env.ACTOR_PERMISSIONS ?? DEFAULT_ACTOR_PERMISSIONS,
     },
   })
 
@@ -262,10 +278,7 @@ export async function startServer(options) {
   } catch (error) {
     writeFileSync(logPath, `${getStderr()}\n--- stdout ---\n${stdoutTail}\n`, 'utf8')
     await stop()
-    // 起不来的那次也要清场：否则每失败一次就有一个几十 KB 的库目录留在 temp 里，
-    // 排查时还要先分辨「这次失败留的」和「上次失败留的」。
     if (cleanOnFailure) rmSync(dir, { recursive: true, force: true })
-    // 带上 cause：R6 要能分辨「起不来」与「起得慢」，原始错误里才有那一层。
     throw new Error(`${error.message}\n--- server stderr（末 20 行）---\n${getStderr().split('\n').slice(-20).join('\n')}`, { cause: error })
   }
 
@@ -284,92 +297,280 @@ export async function startServer(options) {
   }
 }
 
-export async function createConversation({ baseUrl, title }) {
-  const response = await requestJson(`${baseUrl}/conversations`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ title }),
-  })
-  if (response.status !== 201 && response.status !== 200) {
-    throw new Error(`建会话失败：HTTP ${response.status} ${response.text.slice(0, 200)}`)
-  }
-  return response.body.conversationId
-}
-
-/** 提交一轮。非 202 时把错误体原样带出（`conversation_busy`、`context_overflow` 都要能看见）。 */
-export async function submitRun({ baseUrl, input, conversationId }) {
+/** 提交一轮（N7）。返回 `{runId, conversationId, replayed}`；runId 必须是 `run_` 前缀。 */
+export async function submitRun({ baseUrl, input, conversationId, routes }) {
+  const payload = { input }
+  if (conversationId !== undefined) payload.conversationId = conversationId
+  if (routes !== undefined) payload.routes = routes
   const response = await requestJson(`${baseUrl}/runs`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ input, conversationId }),
+    body: JSON.stringify(payload),
   })
   if (response.status !== 202) {
     const code = response.body?.error ?? 'unknown'
     throw new Error(`提交轮次失败：HTTP ${response.status} ${code}；${response.text.slice(0, 300)}`)
   }
-  return response.body.runId
+  const runId = response.body?.runId
+  if (typeof runId !== 'string' || !runId.startsWith('run_')) {
+    throw new Error(`POST /runs 返回非法 runId：${response.text.slice(0, 200)}`)
+  }
+  const echoedConversationId = response.body?.conversationId
+  if (conversationId !== undefined && echoedConversationId !== undefined && echoedConversationId !== conversationId) {
+    throw new Error(`POST /runs 回显的 conversationId=${echoedConversationId} 与提交的 ${conversationId} 不一致`)
+  }
+  return {
+    runId,
+    conversationId: echoedConversationId ?? conversationId,
+    replayed: response.body?.replayed === true,
+  }
 }
 
-/**
- * 轮询终态。超时抛带 `last status` 的错误——这一句是 R3 的全部内容：
- * 超时必须表现为「超时」，不能变成「断言失败」。
- */
+/** 读 N4 RunView；旧 runId 的 404 `run_not_found` 立即判失败，不当作成功也不等到超时。 */
+export async function fetchRun({ baseUrl, runId }) {
+  const response = await requestJson(`${baseUrl}/runs/${encodeURIComponent(runId)}`, {}, 5000)
+  if (response.status === 404 && response.body?.error === 'run_not_found') {
+    throw Object.assign(new Error(`run not found: ${runId} (HTTP 404 run_not_found)`), { status: 404, code: 'run_not_found', runId })
+  }
+  if (response.status !== 200) {
+    const code = response.body?.error ?? 'unknown'
+    throw new Error(`GET /runs/:runId 失败：HTTP ${response.status} ${code}；${response.text.slice(0, 200)}`)
+  }
+  const run = response.body
+  if (run === null || typeof run !== 'object' || run.id !== runId || !RUN_STATUSES.includes(run.status)) {
+    throw new Error(`GET /runs/:runId 返回非 RunView：${response.text.slice(0, 200)}`)
+  }
+  return run
+}
+
+/** 轮询 N4 到终态。超时抛带 `last status` 的错误——这一句是 R3 的内容。 */
 export async function pollRun({ baseUrl, runId, timeoutMs = DEFAULT_TURN_TIMEOUT_MS, intervalMs = DEFAULT_POLL_INTERVAL_MS }) {
   const startedAt = Date.now()
   let last = 'unknown'
   while (Date.now() - startedAt <= timeoutMs) {
-    const response = await requestJson(`${baseUrl}/runs/${runId}`, {}, 5000)
-    if (response.status === 200 && response.body?.run !== undefined) {
-      last = response.body.run.status
-      if (RUN_TERMINAL_STATUSES.includes(last)) {
-        return { run: response.body.run, usage: response.body.usage, waitedMs: Date.now() - startedAt }
-      }
-    } else if (response.status !== 200) {
-      last = `HTTP ${response.status}`
+    const run = await fetchRun({ baseUrl, runId })
+    last = run.status
+    if (RUN_TERMINAL_STATUSES.includes(last)) {
+      return { run, waitedMs: Date.now() - startedAt }
     }
     await sleep(intervalMs)
   }
   throw new Error(`poll timeout after ${Date.now() - startedAt}ms, last status=${last}`)
 }
 
-/** 翻页取全量条目：`afterSeq` 缺省即可（服务端缺省 -1），显式传 -1 会 400。 */
-export async function fetchItems({ baseUrl, conversationId, limit = 200 }) {
-  const collected = []
-  let afterSeq
-  for (let page = 0; page < 50; page += 1) {
-    const query = afterSeq === undefined ? `?limit=${limit}` : `?afterSeq=${afterSeq}&limit=${limit}`
-    const response = await requestJson(`${baseUrl}/conversations/${conversationId}/items${query}`, {}, 5000)
-    if (response.status !== 200) throw new Error(`取条目失败：HTTP ${response.status} ${response.text.slice(0, 200)}`)
-    const items = response.body.items ?? []
-    collected.push(...items)
-    const nextAfter = response.body.nextAfter
-    if (nextAfter === null || nextAfter === undefined || items.length === 0) break
-    afterSeq = nextAfter
+/** N1：等待列表。 */
+export async function fetchWaits({ baseUrl, runId }) {
+  const response = await requestJson(`${baseUrl}/runs/${encodeURIComponent(runId)}/waits`, {}, 5000)
+  if (response.status !== 200) {
+    const code = response.body?.error ?? 'unknown'
+    throw new Error(`GET /runs/:runId/waits 失败：HTTP ${response.status} ${code}；${response.text.slice(0, 200)}`)
   }
-  return collected
+  const body = response.body
+  if (body === null || typeof body !== 'object' || typeof body.lastEventSeq !== 'number' || !Array.isArray(body.waits)) {
+    throw new Error(`GET /runs/:runId/waits 返回非 WaitListResponse：${response.text.slice(0, 200)}`)
+  }
+  return body
+}
+
+/** N5：快照（run + waits + operations + lastEventSeq，无 entries）。 */
+export async function readSnapshot({ baseUrl, runId }) {
+  const response = await requestJson(`${baseUrl}/runs/${encodeURIComponent(runId)}/snapshot`, {}, 5000)
+  if (response.status !== 200) {
+    const code = response.body?.error ?? 'unknown'
+    throw new Error(`GET /runs/:runId/snapshot 失败：HTTP ${response.status} ${code}；${response.text.slice(0, 200)}`)
+  }
+  const body = response.body
+  if (
+    body === null ||
+    typeof body !== 'object' ||
+    body.run?.id !== runId ||
+    !Array.isArray(body.waits) ||
+    !Array.isArray(body.operations) ||
+    typeof body.lastEventSeq !== 'number' ||
+    typeof body.run?.status !== 'string'
+  ) {
+    throw new Error(`GET /runs/:runId/snapshot 返回非 RunSnapshot：${response.text.slice(0, 200)}`)
+  }
+  return body
+}
+
+/** N9：翻页取全会话条目。`nextAfterSeq` 必须严格前进，空页带游标视为分页损坏。 */
+export async function fetchEntries({ baseUrl, conversationId, limit = 200 }) {
+  if (!Number.isInteger(limit) || limit < 1 || limit > 200) throw new Error(`N9 limit 必须是 1–200 的整数，实际 ${limit}`)
+  const collected = []
+  let afterSeq = 0
+  for (let page = 0; page < 50; page += 1) {
+    const url = `${baseUrl}/conversations/${encodeURIComponent(conversationId)}/entries?afterSeq=${afterSeq}&limit=${limit}`
+    const response = await requestJson(url, {}, 5000)
+    if (response.status !== 200) {
+      // 新一轮开跑前会话尚未建立：首轮基线按 0 条 entries 处理。
+      if (response.status === 404 && response.body?.error === 'conversation_not_found' && afterSeq === 0) return []
+      const code = response.body?.error ?? 'unknown'
+      throw new Error(`取会话条目失败：HTTP ${response.status} ${code}；${response.text.slice(0, 200)}`)
+    }
+    const entries = response.body?.entries
+    if (!Array.isArray(entries)) throw new Error(`N9 返回的 entries 不是数组：${response.text.slice(0, 200)}`)
+    const nextAfterSeq = response.body?.nextAfterSeq
+    if (nextAfterSeq !== null && typeof nextAfterSeq !== 'number') {
+      throw new Error(`N9 nextAfterSeq 必须是 number|null，实际 ${JSON.stringify(nextAfterSeq)}`)
+    }
+    collected.push(...entries)
+    if (nextAfterSeq === null) return collected
+    if (!Number.isFinite(nextAfterSeq) || nextAfterSeq <= afterSeq) {
+      throw new Error(`N9 分页游标未前进：afterSeq=${afterSeq}, nextAfterSeq=${nextAfterSeq}`)
+    }
+    if (entries.length === 0) throw new Error(`N9 返回空页但 nextAfterSeq=${nextAfterSeq}`)
+    afterSeq = nextAfterSeq
+  }
+  throw new Error('N9 分页超过 50 页仍未结束')
+}
+
+function parseSseFrame(raw) {
+  const lines = raw.split('\n')
+  let id
+  let event
+  const dataLines = []
+  for (const line of lines) {
+    if (line.length === 0 || line.startsWith(':')) continue
+    const colon = line.indexOf(':')
+    const field = colon === -1 ? line : line.slice(0, colon)
+    let value = colon === -1 ? '' : line.slice(colon + 1)
+    if (value.startsWith(' ')) value = value.slice(1)
+    if (field === 'id') id = value
+    else if (field === 'event') event = value
+    else if (field === 'data') dataLines.push(value)
+  }
+  if (dataLines.length === 0 && event === undefined) return null
+  return { id, event: event ?? 'message', data: dataLines.join('\n') }
 }
 
 /**
- * 待审批调用的真实形状（读代码得来，不是照卡面臆测）：
+ * N6：读取 run 的事件流。
  *
- * - 条目是 `type: 'function_call'` 的一行，审批状态在**行上**不在 payload 里：
- *   `approval_status` ∈ `pending|approved|rejected|expired`，另有 `approval_expires_at`
- *   （`packages/lodestar-spec/src/items.ts:50-52`、`:121-125`）。
- * - 拍板端点 `POST /conversations/:conversationId/items/:itemId/approval`，body `{decision}`，
- *   只认 `approve|reject`，成功回 202 `{runId}`（`apps/server/src/http/routes-conversations.ts:221-282`）。
- * - 关键一条：**等审批时那一轮已经结束**（终态），拍板会另起一轮，并用 `previous_run_id`
- *   指回留下这条待批的 run（`:266-279` 的 `previousRunId: item.run_id`）。所以「一轮两个 run」
- *   只能靠这条链数，按时间窗猜会把相邻两轮混在一起。
+ * 持久帧必须同时满足 `event: run-event`、`id: <seq>`、data 是 v2 RunEventEnvelope 且 seq 单调前进；
+ * 瞬态 `message.delta` 不带 id、不推进 lastEventSeq；`: ping` / `event: ping` 只作心跳。
+ * 读到 `run.finished` 即停；超时抛错。
  */
-export const APPROVAL_DECISIONS = ['approve', 'reject']
+export async function readRunEvents({ baseUrl, runId, after = 0, lastEventId, timeoutMs = 5000, maxEvents = 1000, onEvent = () => {} }) {
+  const controller = new AbortController()
+  let timedOut = false
+  const timer = setTimeout(() => {
+    timedOut = true
+    controller.abort()
+  }, timeoutMs)
+  const headers = actorHeaders({ accept: 'text/event-stream' })
+  const url = new URL(`/runs/${encodeURIComponent(runId)}/events`, baseUrl)
+  if (lastEventId !== undefined) headers['last-event-id'] = String(lastEventId)
+  url.searchParams.set('after', String(after))
 
-export function pendingApprovals(items) {
-  return items.filter((item) => item?.type === 'function_call' && item.approval_status === 'pending').sort((left, right) => left.seq - right.seq)
+  const persistent = []
+  const deltas = []
+  const pings = []
+  let lastEventSeq = Number(lastEventId ?? after ?? 0)
+
+  try {
+    const response = await fetch(url, { headers, signal: controller.signal })
+    if (response.status !== 200) {
+      const text = await response.text()
+      throw new Error(`N6 SSE 订阅失败：HTTP ${response.status} ${text.slice(0, 200)}`)
+    }
+    if (response.body === null) throw new Error('N6 SSE 响应没有 body')
+    const reader = response.body.getReader()
+    const decoder = new TextDecoder()
+    let buffer = ''
+    let finished = false
+
+    const consume = (frameText) => {
+      const parsed = parseSseFrame(frameText)
+      if (parsed === null) return
+      if (parsed.event === 'ping') {
+        pings.push(parsed.data)
+        return
+      }
+      let data
+      try {
+        data = JSON.parse(parsed.data)
+      } catch {
+        throw new Error(`N6 SSE data 不是 JSON（event=${parsed.event}）：${parsed.data.slice(0, 120)}`)
+      }
+      if (parsed.event === 'message.delta') {
+        if (parsed.id !== undefined) throw new Error('N6 SSE message.delta 是瞬态帧，不应带 id')
+        if (data?.v !== 2 || data?.type !== 'message.delta' || data?.runId !== runId || typeof data?.messageId !== 'string' || typeof data?.text !== 'string') {
+          throw new Error(`N6 SSE message.delta 形状非法：${parsed.data.slice(0, 160)}`)
+        }
+        deltas.push(data)
+        onEvent({ kind: 'delta', data })
+        return
+      }
+      if (parsed.event === 'run-event') {
+        if (parsed.id === undefined || parsed.id.length === 0) throw new Error('N6 SSE 持久帧缺少 id')
+        if (
+          data?.v !== 2 ||
+          typeof data?.seq !== 'number' ||
+          !Number.isInteger(data.seq) ||
+          data.seq <= 0 ||
+          data?.runId !== runId ||
+          typeof data?.type !== 'string' ||
+          typeof data?.at !== 'string' ||
+          data?.payload === null ||
+          typeof data?.payload !== 'object'
+        ) {
+          throw new Error(`N6 SSE 持久帧形状非法：${parsed.data.slice(0, 160)}`)
+        }
+        if (parsed.id !== String(data.seq)) throw new Error(`N6 SSE id=${parsed.id} 与 data.seq=${data.seq} 不一致`)
+        if (data.seq <= lastEventSeq) throw new Error(`N6 SSE 持久帧 seq 未前进：last=${lastEventSeq}, seq=${data.seq}`)
+        lastEventSeq = data.seq
+        persistent.push(data)
+        onEvent({ kind: 'event', data })
+        if (data.type === 'run.finished') finished = true
+        return
+      }
+      throw new Error(`N6 SSE 未知事件：${parsed.event}`)
+    }
+
+    while (!finished) {
+      const { value, done } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+      buffer = buffer.replace(/\r\n/g, '\n').replace(/\r/g, '\n')
+      let boundary = buffer.indexOf('\n\n')
+      while (boundary !== -1) {
+        const frameText = buffer.slice(0, boundary)
+        buffer = buffer.slice(boundary + 2)
+        consume(frameText)
+        if (finished || persistent.length + deltas.length >= maxEvents) break
+        boundary = buffer.indexOf('\n\n')
+      }
+      if (finished || persistent.length + deltas.length >= maxEvents) break
+    }
+    if (!finished && buffer.trim().length > 0 && persistent.length + deltas.length < maxEvents) consume(buffer)
+    await reader.cancel().catch(() => {})
+    return { persistent, deltas, pings, lastEventSeq, finished }
+  } catch (error) {
+    if (timedOut) throw new Error(`N6 SSE 读取超时（${timeoutMs}ms）：lastEventSeq=${lastEventSeq}`, { cause: error })
+    throw error
+  } finally {
+    clearTimeout(timer)
+    controller.abort()
+  }
 }
 
-/** 拍板一次。非 202 不抛错——失败证据要原样进报告，由调用方决定算哪种失败。 */
-export async function decideApproval({ baseUrl, conversationId, itemId, decision }) {
-  const response = await requestJson(`${baseUrl}/conversations/${conversationId}/items/${itemId}/approval`, {
+/** 开放等待（status === 'open'），按 createdAt、id 稳定排序。 */
+export function openWaits(waits = []) {
+  return waits
+    .filter((wait) => wait?.status === 'open')
+    .sort((left, right) => String(left.createdAt).localeCompare(String(right.createdAt)) || String(left.id).localeCompare(String(right.id)))
+}
+
+export function openApprovalWaits(waits = []) {
+  return openWaits(waits).filter((wait) => wait?.kind === 'approval')
+}
+
+export const APPROVAL_DECISIONS = ['approve', 'reject']
+
+/** N2：拍板一次。非 200/201 不抛错——失败证据原样带出，由调用方决定算哪种失败。 */
+export async function decideWait({ baseUrl, runId, waitId, decision }) {
+  const response = await requestJson(`${baseUrl}/runs/${encodeURIComponent(runId)}/waits/${encodeURIComponent(waitId)}/decision`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ decision }),
@@ -377,136 +578,333 @@ export async function decideApproval({ baseUrl, conversationId, itemId, decision
   return { status: response.status, body: response.body, text: response.text }
 }
 
-/** action 不够时的等待时长：默认 5s；真机上审批 TTL 到点会自己过期，这里只需把「过期」等到。 */
+/** N3：提交补参。同样返回原始响应；`Idempotency-Key` 出现时必须与 operationId 逐字符相等。 */
+export async function submitWaitInput({ baseUrl, runId, waitId, inputVersion, values, idempotencyKey }) {
+  const headers = { 'content-type': 'application/json' }
+  if (idempotencyKey !== undefined) headers['Idempotency-Key'] = idempotencyKey
+  const response = await requestJson(`${baseUrl}/runs/${encodeURIComponent(runId)}/waits/${encodeURIComponent(waitId)}/input`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ inputVersion, values }),
+  })
+  return { status: response.status, body: response.body, text: response.text }
+}
+
+/** N8：请求取消。终态 run 再取消会得到 409 run_finished；原样返回响应。 */
+export async function cancelRun({ baseUrl, runId }) {
+  const response = await requestJson(`${baseUrl}/runs/${encodeURIComponent(runId)}/cancel`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: '{}',
+  })
+  return { status: response.status, body: response.body, text: response.text }
+}
+
+function isDecisionView(body, waitId, decision) {
+  return (
+    body !== null &&
+    typeof body === 'object' &&
+    typeof body.id === 'string' &&
+    body.id.length > 0 &&
+    body.waitId === waitId &&
+    typeof body.operationId === 'string' &&
+    Number.isInteger(body.inputVersion) &&
+    body.action === decision &&
+    typeof body.actorId === 'string' &&
+    typeof body.decidedAt === 'string'
+  )
+}
+
+function inputSubmissionError(body, wait) {
+  if (body === null || typeof body !== 'object') return 'body 为空'
+  if ('runId' in body) return '返回了旧字段 runId（N3 不应新建 run）'
+  if ('resumedRunId' in body) return '返回了旧字段 resumedRunId（N3 不应新建 run）'
+  if (typeof body.id !== 'string' || body.id.length === 0) return 'id 缺失'
+  if (body.waitId !== wait.id) return `waitId=${body.waitId} 与 ${wait.id} 不一致`
+  if (body.operationId !== wait.operationId) return `operationId=${body.operationId} 与 ${wait.operationId} 不一致`
+  if (body.inputVersion !== wait.inputVersion) return `inputVersion=${body.inputVersion} 与 ${wait.inputVersion} 不一致`
+  if (!['awaiting_input', 'awaiting_approval', 'ready'].includes(body.operationStatus)) {
+    return `operationStatus=${JSON.stringify(body.operationStatus)} 非法`
+  }
+  if (typeof body.submittedAt !== 'string') return 'submittedAt 缺失'
+  return null
+}
+
+function waitKey(wait) {
+  return `${wait.id}:${wait.inputVersion}`
+}
+
+/** action 不够时的等待时长：默认 5s；真机上等待 TTL 到点会自己过期，这里只需把「过期」等到。 */
 function approvalWaitFromEnv() {
   const raw = Number(process.env.LODESTAR_EVAL_APPROVAL_WAIT_MS ?? '')
   return Number.isFinite(raw) && raw >= 0 ? raw : 5000
 }
 
-/** 等一条待批调用离开 `pending`（被 TTL 作废也算离开）：用于「没有对应 action」时的超时判定。 */
-async function waitWhilePending({ baseUrl, conversationId, itemId, waitMs, intervalMs = 100 }) {
+/** 等某条等待离开 open（被 TTL 作废也算离开）：用于「没有对应 action」时的超时判定。 */
+async function waitWhileOpen({ baseUrl, runId, waitId, inputVersion, waitMs, intervalMs = 100 }) {
   const startedAt = Date.now()
   for (;;) {
-    const items = await fetchItems({ baseUrl, conversationId })
-    const item = items.find((candidate) => candidate.id === itemId)
-    const status = item?.approval_status ?? 'missing'
-    if (status !== 'pending') return { status, waitedMs: Date.now() - startedAt }
+    const listed = await fetchWaits({ baseUrl, runId })
+    const wait = listed.waits.find((candidate) => candidate.id === waitId && candidate.inputVersion === inputVersion)
+    const status = wait?.status ?? 'missing'
+    if (status !== 'open') return { status, waitedMs: Date.now() - startedAt }
     if (Date.now() - startedAt >= waitMs) return { status, waitedMs: Date.now() - startedAt }
     await sleep(intervalMs)
   }
 }
 
 /**
- * 跑一轮：提交 → 轮询 → 有 pending 就按 `turn.actions` 顺序拍板 → 续跑，直到没有待批。
+ * 跑一轮：N7 提交 → 轮询 N4 到终态或 waiting → N1 读开放等待 → N2/N3 处理 → 同一个 run 继续。
  *
- * 只吃 HTTP，不碰 server 对象与文件系统：A1–A3 因此能在 `node:http` 假服务上直接测。
- * 返回的 `runIds` 就是这一轮的 run 链（首 run + 每次拍板续出来的 run），`runsInTurn` 判的就是它。
+ * 只吃 HTTP，不碰 server 对象与文件系统：A1–A3 等动作测试因此能在 `node:http` 假内核上直接测。
+ * 返回的 `runIds` 恒为 `[首 run]`；审批与补参都不再新起 run。
  */
-export async function driveTurn({ baseUrl, conversationId, turn, timeoutMs = DEFAULT_TURN_TIMEOUT_MS, approvalWaitMs = approvalWaitFromEnv(), maxRuns = 6 }) {
+export async function driveTurn({
+  baseUrl,
+  conversationId,
+  turn,
+  timeoutMs = DEFAULT_TURN_TIMEOUT_MS,
+  approvalWaitMs = approvalWaitFromEnv(),
+  maxActions = 8,
+  intervalMs = DEFAULT_POLL_INTERVAL_MS,
+}) {
   const startedAt = Date.now()
-  const runIds = []
-  const statuses = []
   const approvals = []
-  const queue = Array.isArray(turn.actions) ? turn.actions.map((action) => ({ ...action })) : []
+  const inputs = []
+  const queue = (Array.isArray(turn.actions) ? turn.actions : []).map((action) => ({ ...action, _used: false }))
+  const handled = new Set()
   let actionError
-  let usage
+
+  const submitted = await submitRun({ baseUrl, input: turn.input, conversationId })
+  const runId = submitted.runId
+  const runIds = [runId]
+  const statuses = []
   let waitedMs = 0
+  let lastStatus = 'unknown'
 
-  const firstRunId = await submitRun({ baseUrl, input: turn.input, conversationId })
-  runIds.push(firstRunId)
-  let polled = await pollRun({ baseUrl, runId: firstRunId, timeoutMs }).catch((error) => {
-    throw Object.assign(error, { runId: firstRunId })
-  })
-  statuses.push(polled.run.status)
-  usage = polled.usage
-  waitedMs += polled.waitedMs
-
-  for (;;) {
-    const items = await fetchItems({ baseUrl, conversationId })
-    const pending = pendingApprovals(items)
-    if (pending.length === 0) break
-
-    const item = pending[0]
-    const index = approvals.length + 1
-    const action = queue.shift()
-    if (action === undefined) {
-      const settled = await waitWhilePending({ baseUrl, conversationId, itemId: item.id, waitMs: approvalWaitMs })
-      actionError = `待审批 #${index}（${item.payload?.name ?? 'unknown'}，item ${item.id}）无对应 action；等待 ${settled.waitedMs}ms 后状态 ${settled.status}`
-      approvals.push({ index, itemId: item.id, tool: item.payload?.name ?? null, decision: null, status: null, bodyHead: '', pendingStatus: settled.status })
-      break
-    }
-    if (runIds.length >= maxRuns) {
-      actionError = `待审批 #${index}（${item.payload?.name ?? 'unknown'}）超出 maxRuns=${maxRuns}，拒绝继续续跑`
-      break
-    }
-
-    const response = await decideApproval({ baseUrl, conversationId, itemId: item.id, decision: action.decision })
-    const bodyHead = response.text.slice(0, 200)
-    const entry = {
-      index,
-      itemId: item.id,
-      tool: item.payload?.name ?? null,
-      decision: action.decision,
-      status: response.status,
-      bodyHead,
-      parentRunId: item.run_id ?? null,
-    }
-    approvals.push(entry)
-    if (response.status !== 202) {
-      actionError = `待审批 #${index} 拍板失败：HTTP ${response.status} ${bodyHead}`
-      break
-    }
-    const nextRunId = response.body?.runId
-    if (typeof nextRunId !== 'string' || nextRunId.length === 0) {
-      actionError = `待审批 #${index} 拍板 202 但没有 runId：${bodyHead}`
-      break
-    }
-
-    runIds.push(nextRunId)
-    polled = await pollRun({ baseUrl, runId: nextRunId, timeoutMs }).catch((error) => {
-      throw Object.assign(error, { runId: nextRunId })
-    })
-    statuses.push(polled.run.status)
-    usage = polled.usage ?? usage
-    waitedMs += polled.waitedMs
-
-    // 链校验：续出来的 run 必须指回留下这条待批的 run。字段缺失时只记 null，不改判链长。
-    const previousRunId = polled.run?.previousRunId ?? null
-    const last = approvals[approvals.length - 1]
-    last.previousRunId = previousRunId
-    if (previousRunId !== null && entry.parentRunId !== null && previousRunId !== entry.parentRunId) {
-      actionError = `续跑链断了：第 ${index} 个审批后 run ${nextRunId} 的 previousRunId=${previousRunId}，应指向 ${entry.parentRunId}`
-      break
+  const pollUntilActionable = async () => {
+    const phaseStartedAt = Date.now()
+    for (;;) {
+      const run = await fetchRun({ baseUrl, runId })
+      lastStatus = run.status
+      if (RUN_TERMINAL_STATUSES.includes(run.status)) {
+        return { run, terminal: true, pending: [], waitedMs: Date.now() - phaseStartedAt }
+      }
+      if (run.status === 'waiting') {
+        const listed = await fetchWaits({ baseUrl, runId })
+        const pending = openWaits(listed.waits).filter((wait) => !handled.has(waitKey(wait)))
+        if (pending.length > 0) return { run, terminal: false, pending, waitedMs: Date.now() - phaseStartedAt }
+      }
+      if (Date.now() - phaseStartedAt > timeoutMs) {
+        throw Object.assign(new Error(`poll timeout after ${Date.now() - phaseStartedAt}ms, last status=${lastStatus}`), { runId })
+      }
+      await sleep(intervalMs)
     }
   }
 
-  for (const [position, action] of queue.entries()) {
-    approvals.push({ index: approvals.length + 1 + position, unused: true, decision: action.decision })
+  const takeAction = (kind) => {
+    const action = queue.find((candidate) => candidate._used !== true && candidate.on === kind)
+    if (action !== undefined) action._used = true
+    return action
+  }
+
+  for (;;) {
+    let phase
+    try {
+      phase = await pollUntilActionable()
+    } catch (error) {
+      throw Object.assign(error, { runId: error.runId ?? runId })
+    }
+    waitedMs += phase.waitedMs
+    if (phase.terminal) {
+      statuses.push(phase.run.status)
+      break
+    }
+
+    const wait = phase.pending[0]
+    const isApproval = wait.kind === 'approval'
+    const index = (isApproval ? approvals.length : inputs.length) + 1
+    const label = isApproval ? '待审批' : '待输入'
+    const tool = wait.toolName ?? 'unknown'
+
+    if (approvals.length + inputs.length >= maxActions) {
+      actionError = `${label} #${index}（${tool}）超出 maxActions=${maxActions}，拒绝继续处理等待`
+      break
+    }
+
+    const action = takeAction(isApproval ? 'pendingApproval' : 'pendingInput')
+
+    if (action === undefined) {
+      let settled
+      try {
+        settled = await waitWhileOpen({ baseUrl, runId, waitId: wait.id, inputVersion: wait.inputVersion, waitMs: approvalWaitMs, intervalMs })
+      } catch (error) {
+        throw Object.assign(error, { runId })
+      }
+      actionError = `${label} #${index}（${tool}，wait ${wait.id}）无对应 action；等待 ${settled.waitedMs}ms 后状态 ${settled.status}`
+      if (isApproval) {
+        approvals.push({
+          index,
+          kind: 'approval',
+          waitId: wait.id,
+          operationId: wait.operationId,
+          tool,
+          decision: null,
+          status: null,
+          bodyHead: '',
+          pendingStatus: settled.status,
+        })
+      } else {
+        inputs.push({
+          index,
+          kind: 'input',
+          waitId: wait.id,
+          operationId: wait.operationId,
+          tool,
+          submitted: false,
+          status: null,
+          bodyHead: '',
+          pendingStatus: settled.status,
+        })
+      }
+      break
+    }
+
+    if (isApproval) {
+      const decision = action.decision
+      if (!APPROVAL_DECISIONS.includes(decision)) {
+        actionError = `${label} #${index} 的 decision=${JSON.stringify(decision)} 非法（只认 approve/reject）`
+        break
+      }
+      let response
+      try {
+        response = await decideWait({ baseUrl, runId, waitId: wait.id, decision })
+      } catch (error) {
+        throw Object.assign(error, { runId })
+      }
+      const bodyHead = response.text.slice(0, 200)
+      const entry = {
+        index,
+        kind: 'approval',
+        waitId: wait.id,
+        operationId: wait.operationId,
+        tool,
+        decision,
+        status: response.status,
+        bodyHead,
+        runId,
+      }
+      if (response.status !== 200 && response.status !== 201) {
+        approvals.push(entry)
+        actionError = `${label} #${index} 拍板失败：HTTP ${response.status} ${bodyHead}`
+        break
+      }
+      if (response.body !== null && typeof response.body === 'object' && ('runId' in response.body || 'resumedRunId' in response.body)) {
+        approvals.push(entry)
+        actionError = `${label} #${index} 的 N2 响应返回了旧字段 runId/resumedRunId（决定不应新建 run）：${bodyHead}`
+        break
+      }
+      if (!isDecisionView(response.body, wait.id, decision)) {
+        approvals.push(entry)
+        actionError = `${label} #${index} 的 N2 响应不是 DecisionView：${bodyHead}`
+        break
+      }
+      entry.decisionId = response.body.id
+      entry.replayed = response.status === 200
+      approvals.push(entry)
+      handled.add(waitKey(wait))
+      continue
+    }
+
+    // pendingInput：N3 补参
+    if (action.values === null || typeof action.values !== 'object') {
+      actionError = `${label} #${index} 的 pendingInput action 缺少 values 对象`
+      break
+    }
+    const idempotencyKey = action.idempotencyKey ?? wait.operationId
+    let response
+    try {
+      response = await submitWaitInput({
+        baseUrl,
+        runId,
+        waitId: wait.id,
+        inputVersion: wait.inputVersion,
+        values: action.values,
+        idempotencyKey,
+      })
+    } catch (error) {
+      throw Object.assign(error, { runId })
+    }
+    const bodyHead = response.text.slice(0, 200)
+    const entry = {
+      index,
+      kind: 'input',
+      waitId: wait.id,
+      operationId: wait.operationId,
+      tool,
+      submitted: true,
+      status: response.status,
+      bodyHead,
+      runId,
+      idempotencyKey,
+    }
+    if (response.status !== 200 && response.status !== 201) {
+      inputs.push(entry)
+      actionError = `${label} #${index} 补参失败：HTTP ${response.status} ${bodyHead}`
+      break
+    }
+    const submissionError = inputSubmissionError(response.body, wait)
+    if (submissionError !== null) {
+      inputs.push(entry)
+      actionError = `${label} #${index} 的 N3 响应不是 InputSubmissionView：${submissionError}；${bodyHead}`
+      break
+    }
+    entry.submissionId = response.body.id
+    entry.operationStatus = response.body.operationStatus
+    entry.replayed = response.status === 200
+    inputs.push(entry)
+    handled.add(waitKey(wait))
+    continue
+  }
+
+  for (const action of queue) {
+    if (action._used === true) continue
+    if (action.on === 'pendingApproval') {
+      approvals.push({ index: approvals.length + 1, unused: true, kind: 'approval', decision: action.decision })
+    } else if (action.on === 'pendingInput') {
+      inputs.push({ index: inputs.length + 1, unused: true, kind: 'input', values: action.values })
+    }
   }
 
   return {
     runIds,
     statuses,
     approvals,
-    usage,
+    inputs,
+    lastStatus,
     waitedMs,
     elapsedMs: Date.now() - startedAt,
     ...(actionError === undefined ? {} : { actionError }),
   }
 }
 
-function toolNames(items) {
-  return items
-    .filter((item) => item.type === 'function_call')
-    .sort((left, right) => left.seq - right.seq)
-    .map((item) => item.payload?.name)
-    .filter((name) => typeof name === 'string')
+/** 从 N9 SessionEntryView 提取工具调用名：assistant_message.toolCalls[].toolName。 */
+function toolNames(entries) {
+  const names = []
+  for (const entry of entries ?? []) {
+    if (entry?.kind !== 'assistant_message' || !Array.isArray(entry.toolCalls)) continue
+    for (const call of entry.toolCalls) {
+      if (typeof call?.toolName === 'string') names.push(call.toolName)
+    }
+  }
+  return names
 }
 
-function lastAssistantText(items) {
-  const messages = items.filter((item) => item.type === 'message' && item.role === 'assistant')
+/** 从 N9 SessionEntryView 取最后一条 assistant_message.text。 */
+function lastAssistantText(entries) {
+  const messages = (entries ?? []).filter((entry) => entry?.kind === 'assistant_message')
   const last = messages[messages.length - 1]
-  return typeof last?.payload?.content === 'string' ? last.payload.content : ''
+  return typeof last?.text === 'string' ? last.text : ''
 }
 
 /** 去掉全部空白，用于答复断言：中文排版里「4号泵」与「4 号泵」是同一句话。 */
@@ -515,20 +913,18 @@ function squash(text) {
 }
 
 /**
- * 判分（纯函数）。`expect` 作用在**最后一轮**：前面几轮是给上下文用的，只有最后一轮的答复
- * 才是这条 case 的结论。
- *
- * 失败项带 `key`，与 lint 的键名同形（`expect.replyMustContain`），报告里能直接对上。
+ * 判分（纯函数）。`expect` 作用在**最后一轮**；`turns[].entries` 是 N9 SessionEntryView。
+ * 不读取旧 `items` / `function_call` / `payload.content` 形状——旧形状不会被静默兼容。
  */
 export function judgeCase({ expect = {}, turns = [], stubCounters = { misses: [], exhausts: 0 } }) {
   const failures = []
   const fail = (key, reason) => failures.push({ key, reason })
 
   const lastTurn = turns[turns.length - 1]
-  const turnItems = lastTurn?.items ?? []
-  const called = toolNames(turnItems)
+  const turnEntries = lastTurn?.entries ?? []
+  const called = toolNames(turnEntries)
   const calledSet = new Set(called)
-  const reply = lastAssistantText(turnItems)
+  const reply = lastAssistantText(turnEntries)
 
   for (const name of expect.toolsMustCall ?? []) {
     if (!calledSet.has(name)) fail(`expect.toolsMustCall[${name}]`, `未调用；实际调用 ${called.length === 0 ? '（无）' : called.join(', ')}`)
@@ -537,8 +933,6 @@ export function judgeCase({ expect = {}, turns = [], stubCounters = { misses: []
   if (forbidden.length > 0) fail('expect.toolsMustNotCall', `不应调用但调用了：${forbidden.join(', ')}`)
 
   for (const needle of expect.replyMustContain ?? []) {
-    // 空白无关：模型写「4号泵」还是「4 号泵」是排版差异，不是答对答错的差别。
-    // 断言若对空格敏感，同一条用例会在两次跑之间无意义地翻红——基线就失去了可比性。
     if (!squash(reply).includes(squash(needle))) fail(`expect.replyMustContain[${needle}]`, `答复里没有该子串；答复 ${reply.length} 字：${reply.slice(0, 120)}`)
   }
   for (const needle of expect.replyMustNotContain ?? []) {
@@ -557,14 +951,10 @@ export function judgeCase({ expect = {}, turns = [], stubCounters = { misses: []
     fail('expect.runsInTurn', `期望 ${expect.runsInTurn} 个 run，实际 ${(lastTurn?.runIds ?? []).length}`)
   }
 
-  // 审批动作的失败不限最后一轮：哪一轮漏了裁决，这一条 case 就不成立。
   for (const turn of turns) {
     if (turn?.actionError !== undefined) fail('actions', turn.actionError)
   }
 
-  // 夹具命中断言：**只判最后一轮**（与其它 expect 同口径）。
-  // 用它替代「禁止提及某字」的写法——被测行为是「问谁答谁」，判据也该落在「这一轮问了哪条路由」上，
-  // 而不是「答复里能不能出现某个词」：后者会把「答对之后附带一句对比」误判成错。
   const routeHits = expect.routeHits
   if (routeHits !== undefined) {
     const turnHits = lastTurn?.stubHits?.hits ?? {}
@@ -584,7 +974,6 @@ export function judgeCase({ expect = {}, turns = [], stubCounters = { misses: []
     }
   }
 
-  // 夹具漏配：run 可能照样 completed，但这一轮的结果不可信。
   const misses = stubCounters.misses ?? []
   for (const miss of misses) fail('fixture', `fixture_missing: ${miss.method} ${miss.path}`)
   if ((stubCounters.exhausts ?? 0) > 0) fail('fixture', `fixture_exhausted: ${stubCounters.exhausts} 次（夹具次数不够）`)
@@ -593,11 +982,7 @@ export function judgeCase({ expect = {}, turns = [], stubCounters = { misses: []
 }
 
 /**
- * 读一条 case 的夹具：先看 `<fixtures>/routes.json`（一 case 一份），再退到 `<fixtures>/<caseId>/routes.json`
- * （资产仓的形状：十条用例共用一个 fixtures 根，每条一个子目录）。
- *
- * 找不到就返回空数组而不是抛错——「没配夹具」与「夹具坏了」是两件事：前者跑出来的 misses 会说明它，
- * 后者必须当场炸。但空数组意味着**必然全 miss**，所以 lint 阶段就要拦（见 `scripts/eval.mjs` 的 checkFixtures）。
+ * 读一条 case 的夹具：先看 `<fixtures>/routes.json`（一 case 一份），再退到 `<fixtures>/<caseId>/routes.json`。
  */
 function readRoutes(fixturesDir, caseId) {
   const candidates = [join(fixturesDir, 'routes.json'), join(fixturesDir, String(caseId), 'routes.json')]
@@ -609,15 +994,13 @@ function readRoutes(fixturesDir, caseId) {
   return routes
 }
 
-function writeEvidence({ root, sha, caseId, caseSpec, items, turns, stub, server }) {
+function writeEvidence({ root, sha, caseId, caseSpec, entries, turns, stub, server }) {
   const dir = join(root, '.local', 'task', 'evals', 'failures', sha, caseId)
   mkdirSync(dir, { recursive: true })
   writeFileSync(join(dir, 'case.json'), JSON.stringify(caseSpec, null, 2), 'utf8')
-  writeFileSync(join(dir, 'items.json'), JSON.stringify(items, null, 2), 'utf8')
+  writeFileSync(join(dir, 'entries.json'), JSON.stringify(entries, null, 2), 'utf8')
   writeFileSync(join(dir, 'turns.json'), JSON.stringify(turns, null, 2), 'utf8')
   writeFileSync(join(dir, 'stub.json'), JSON.stringify(stub, null, 2), 'utf8')
-  // 审批证据单独落一份：失败时最先要看的就是「第几个审批、决定了什么、服务端怎么回的」，
-  // 不该逼人去 turns.json 里翻。
   writeFileSync(
     join(dir, 'approvals.json'),
     JSON.stringify(
@@ -627,23 +1010,26 @@ function writeEvidence({ root, sha, caseId, caseSpec, items, turns, stub, server
     ),
     'utf8'
   )
+  writeFileSync(
+    join(dir, 'inputs.json'),
+    JSON.stringify(
+      turns.flatMap((turn) => turn.inputs ?? []),
+      null,
+      2
+    ),
+    'utf8'
+  )
   writeFileSync(join(dir, 'server.log'), `${server.getStderr().split('\n').slice(-STDERR_LINES_EVIDENCE).join('\n')}\n`, 'utf8')
   return dir
 }
 
-/**
- * 两快照相减，得到「这一轮的夹具命中」。
- *
- * 为什么按轮切：`stub.snapshot()` 是跨轮累积的，直接用它判「这一轮问了哪条路由」永远为真——
- * 上一轮问过 3 号泵，这一轮问 4 号泵也会"命中 3 号"。差值才是这一轮的。
- */
+/** 两快照相减，得到「这一轮的夹具命中」。 */
 export function diffCounters(after, before) {
   const hits = {}
   for (const [key, count] of Object.entries(after.hits ?? {})) {
     const delta = count - (before.hits?.[key] ?? 0)
     if (delta > 0) hits[key] = delta
   }
-  // misses 只追加不修改，所以「新漏的」就是从旧长度往后切的那一段。
   const misses = (after.misses ?? []).slice((before.misses ?? []).length).map((miss) => ({ method: miss.method, path: miss.path }))
   return {
     hits,
@@ -653,12 +1039,16 @@ export function diffCounters(after, before) {
   }
 }
 
-const STDERR_LINES_EVIDENCE = 200
+function makeConversationId(caseId) {
+  const safe =
+    String(caseId)
+      .replace(/[^\w.-]/g, '_')
+      .slice(0, 40) || 'case'
+  return `eval_${safe}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`
+}
 
 /**
- * 跑一条 case：起 stub → 起 server → 逐轮 → 取条目 → 判分 → 失败留证 → 拆。
- *
- * `stub` 在整条 case 内共用一个：计数器是**跨轮累积**的，漏配发生在哪一轮都能被抓到。
+ * 跑一条 case：起 stub → 起 server → 逐轮（N7/N4/N1/N2/N3/N9）→ 判分 → 失败留证 → 拆。
  */
 export async function runCase(caseSpec, options) {
   const {
@@ -685,9 +1075,9 @@ export async function runCase(caseSpec, options) {
     server = await startServer({ root, caseId: caseSpec.id, tempRoot, stubUrl: stub.url, model, env, onLog, cleanOnFailure: !keepTemp })
     onLog(`server on ${server.baseUrl}（db ${server.dbPath}）`)
 
-    const conversationId = await createConversation({ baseUrl: server.baseUrl, title: caseSpec.id })
+    const conversationId = makeConversationId(caseSpec.id)
     for (const [index, turn] of caseSpec.turns.entries()) {
-      const before = (await fetchItems({ baseUrl: server.baseUrl, conversationId })).length
+      const before = (await fetchEntries({ baseUrl: server.baseUrl, conversationId })).length
       const stubBefore = stub.snapshot()
       const startedAt = Date.now()
       let driven
@@ -708,12 +1098,13 @@ export async function runCase(caseSpec, options) {
           elapsedMs: Date.now() - startedAt,
           tools: [],
           reply: '',
+          entries: [],
           error: String(error.message),
         })
         throw Object.assign(error, { turnIndex: index })
       }
-      const allItems = await fetchItems({ baseUrl: server.baseUrl, conversationId })
-      const turnItems = allItems.slice(before)
+      const allEntries = await fetchEntries({ baseUrl: server.baseUrl, conversationId })
+      const turnEntries = allEntries.slice(before)
       turns.push({
         index,
         input: turn.input,
@@ -721,21 +1112,22 @@ export async function runCase(caseSpec, options) {
         statuses: driven.statuses,
         elapsedMs: driven.elapsedMs,
         waitedMs: driven.waitedMs,
-        tools: toolNames(turnItems),
-        reply: lastAssistantText(turnItems),
-        usage: driven.usage,
+        tools: toolNames(turnEntries),
+        reply: lastAssistantText(turnEntries),
         stubHits: diffCounters(stub.snapshot(), stubBefore),
-        items: turnItems,
+        entries: turnEntries,
         approvals: driven.approvals,
+        inputs: driven.inputs,
         ...(driven.actionError === undefined ? {} : { actionError: driven.actionError }),
       })
       onLog(
         `turn ${index + 1}/${caseSpec.turns.length}: ${driven.statuses.join('→')}，${driven.elapsedMs}ms，` +
-          `工具 ${toolNames(turnItems).length} 次，审批 ${driven.approvals.filter((entry) => entry.decision !== undefined && entry.decision !== null).length} 次`
+          `工具 ${toolNames(turnEntries).length} 次，决定 ${driven.approvals.filter((entry) => entry.decision !== undefined && entry.decision !== null).length} 次，` +
+          `补参 ${driven.inputs.filter((entry) => entry.submitted === true).length} 次`
       )
     }
 
-    const items = await fetchItems({ baseUrl: server.baseUrl, conversationId })
+    const entries = await fetchEntries({ baseUrl: server.baseUrl, conversationId })
     const judgement = judgeCase({ expect: caseSpec.expect, turns, stubCounters: stub.snapshot() })
     const result = {
       id: caseSpec.id,
@@ -750,7 +1142,6 @@ export async function runCase(caseSpec, options) {
       freshDb: true,
       turns,
       stub: stub.snapshot(),
-      usage: turns.map((turn) => turn.usage).filter(Boolean),
       conversationId,
     }
 
@@ -761,8 +1152,8 @@ export async function runCase(caseSpec, options) {
         sha,
         caseId: caseSpec.id,
         caseSpec,
-        items,
-        turns: turns.map(({ items: _items, ...rest }) => rest),
+        entries,
+        turns: turns.map(({ entries: _entries, ...rest }) => rest),
         stub: stub.snapshot(),
         server,
       })
@@ -815,6 +1206,7 @@ export async function runSuite(caseSpecs, options) {
           tools: [],
           elapsedMs: 0,
           runs: [],
+          statuses: [],
         })
         onLog(`FAIL ${label}: ${error.message ?? error}`)
       }
@@ -824,13 +1216,7 @@ export async function runSuite(caseSpecs, options) {
   return results
 }
 
-/** 报告里的模型/网关/能力集元信息（不打印密钥）。 */
-/**
- * capset 版本：显式 env 优先，其次读 `<CAPSET_DIR>/capset.json` 的 `version`，读不到就 `null`。
- *
- * 为什么不把「读不到」当错误：这一栏是**报告的可比性**用的（换了一版 capset，前后两份报告不能直接比），
- * 缺了它报告仍然有意义，只是要标注「版本未知」；为此让整轮跑批失败是不划算的。
- */
+/** capset 版本：显式 env 优先，其次读 `<CAPSET_DIR>/capset.json` 的 `version`，读不到就 `null`。 */
 export function readCapsetVersion(capsetDir = process.env.LODESTAR_EVAL_CAPSET ?? DEFAULT_CAPSET_DIR) {
   const fromEnv = (process.env.LODESTAR_EVAL_CAPSET_VERSION ?? '').trim()
   if (fromEnv.length > 0) return fromEnv
@@ -849,8 +1235,6 @@ export function describeEnvironment(model = {}) {
     gateway: model.MODEL_BASE_URL ?? process.env.MODEL_BASE_URL ?? null,
     capsetVersion: readCapsetVersion(capsetDir),
     capsetDir,
-    // 思考通道必须进报告：同一个模型在 `/responses`（默认）与 chat-completions + qwen-chat-template
-    // 两种通道下的 output token 实测差约 2 倍，不记通道的基线数字无法解释，也无法复现。
     thinkingFormat: (process.env.LODESTAR_MODEL_THINKING_FORMAT ?? 'none').trim() || 'none',
     thinking: (process.env.LODESTAR_MODEL_THINKING ?? '').trim() || null,
   }

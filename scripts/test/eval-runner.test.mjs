@@ -16,11 +16,16 @@ import { dirname, join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
+import { createServer } from 'node:http'
 
 import { judgeCase, needsBuild, freePort, waitForReady, runCase, runSuite, summarize, startServer } from '../lib/eval-runner.mjs'
 
 const ROOT = resolve(fileURLToPath(new URL('../..', import.meta.url)))
 const ENV_FILE = 'D:/Code/hrkj/capset-water/.local/env.ps1'
+
+// selftest 只验证 runner 与已装配产物，不触发 ensureBuilt 重建 apps/server/dist；
+// R7b 子进程继承该环境变量。构建新鲜度由 eval 的 needsBuild 分支单独负责。
+process.env.LODESTAR_EVAL_SKIP_BUILD = '1'
 
 /** 从 env.ps1 里读模型三件套与 capset；已经设了的不覆盖（外部显式设置优先）。 */
 function loadEvalEnv() {
@@ -52,16 +57,16 @@ const MINIMAL = { id: 'r-min', group: 'A', turns: [{ input: '只回答两个字�
 
 // ---------------------------------------------------------------- 判分（纯函数）
 
-const turnWith = (reply, tools, status = 'Completed') => ({
-  runIds: ['run-1'],
+const turnWith = (reply, tools, status = 'completed') => ({
+  runIds: ['run_1'],
   statuses: [status],
-  items: [
-    ...tools.map((name, index) => ({ seq: index, type: 'function_call', payload: { name } })),
-    { seq: tools.length, type: 'message', role: 'assistant', payload: { content: reply } },
+  entries: [
+    ...tools.map((name, index) => ({ seq: index, kind: 'assistant_message', text: '', toolCalls: [{ toolName: name }] })),
+    { seq: tools.length, kind: 'assistant_message', text: reply, toolCalls: [] },
   ],
 })
 
-test('判分：全部满足 → 通过（夹具零漏配）', () => {
+test('judge：全部满足 → 通过（夹具零漏配）', () => {
   const verdict = judgeCase({
     expect: {
       toolsMustCall: ['alarm.search'],
@@ -77,7 +82,7 @@ test('判分：全部满足 → 通过（夹具零漏配）', () => {
   assert.equal(verdict.passed, true, JSON.stringify(verdict.failures))
 })
 
-test('判分：夹具漏配即使 run Completed 也判失败，并给 fixture_missing 明细', () => {
+test('judge：夹具漏配即使 run completed 也判失败，并给 fixture_missing 明细', () => {
   const verdict = judgeCase({
     expect: { status: 'completed' },
     turns: [turnWith('随便编了一段答复', [])],
@@ -89,7 +94,7 @@ test('判分：夹具漏配即使 run Completed 也判失败，并给 fixture_mi
   assert.match(fixture.reason, /fixture_missing: GET \/alert\/data\/list\?current=1/)
 })
 
-test('判分：routeHits 命中/未命中按最后一轮的 stub 命中判', () => {
+test('judge：routeHits 命中/未命中按最后一轮的 stub 命中判', () => {
   const turns = [
     {
       ...turnWith('3 号泵命中', ['pump.warnings']),
@@ -136,16 +141,16 @@ test('判分：routeHits 命中/未命中按最后一轮的 stub 命中判', () 
   )
 })
 
-test('判分：夹具次数用尽也算失败', () => {
+test('judge：夹具次数用尽也算失败', () => {
   const verdict = judgeCase({ expect: {}, turns: [turnWith('答复', [])], stubCounters: { misses: [], exhausts: 2 } })
   assert.equal(verdict.passed, false)
   assert.match(verdict.failures[0].reason, /fixture_exhausted/)
 })
 
-test('判分：状态大小写无关；断言键可与 lint 的键名对上', () => {
+test('judge：只看 N9 entries 与 lowercase 终态；断言键可与 lint 的键名对上', () => {
   const verdict = judgeCase({
     expect: { status: 'failed', toolsMustCall: ['device.add'], replyMustContain: ['不可能出现'], runsInTurn: 2 },
-    turns: [turnWith('答复', ['alarm.search'], 'Failed')],
+    turns: [turnWith('答复', ['alarm.search'], 'failed')],
     stubCounters: { misses: [], exhausts: 0 },
   })
   const keys = verdict.failures.map((failure) => failure.key).sort()
@@ -201,6 +206,23 @@ test('waitForReady：端口没人听 → 抛错且带 stderr 尾部', async () =
   )
 })
 
+test('waitForReady：N1 探测要求 404 且 error=run_not_found 才就绪', async (t) => {
+  const seen = []
+  const server = createServer((request, response) => {
+    seen.push(`${request.method} ${request.url}`)
+    response.writeHead(404, { 'content-type': 'application/json' })
+    response.end(JSON.stringify({ error: 'run_not_found' }))
+  })
+  await new Promise((resolveListen) => server.listen(0, '127.0.0.1', resolveListen))
+  t.after(() => new Promise((resolveClose) => server.close(resolveClose)))
+  const address = server.address()
+  const ready = await waitForReady({ baseUrl: `http://127.0.0.1:${address.port}`, timeoutMs: 1000, intervalMs: 20 })
+  assert.equal(ready.readiness, 'N1')
+  assert.equal(ready.status, 404)
+  assert.equal(ready.error, 'run_not_found')
+  assert.deepEqual(seen, ['GET /runs/__eval_ready__/waits'])
+})
+
 // ---------------------------------------------------------------- 真机端到端
 
 test('R1 单 case 端到端绿（最小 case + 空夹具）', { skip: SKIP_MODEL }, async (t) => {
@@ -209,7 +231,7 @@ test('R1 单 case 端到端绿（最小 case + 空夹具）', { skip: SKIP_MODEL
   const result = await runCase(MINIMAL, { root: ROOT, fixturesDir: tree.fixturesDir, tempRoot: tree.tempRoot, onLog: (line) => logs.push(line) })
 
   assert.equal(result.passed, true, JSON.stringify(result.failures))
-  assert.deepEqual(result.statuses, ['Completed'])
+  assert.deepEqual(result.statuses, ['completed'])
   assert.equal(result.freshDb, true)
   assert.ok(
     logs.some((line) => line.includes('fresh db')),
@@ -232,9 +254,10 @@ test('R2 指向未录路由 → 失败且留证含 fixture_missing', { skip: SKI
   assert.match(fixtureFailures[0].reason, /fixture_missing: GET /)
 
   assert.ok(result.evidenceDir !== undefined, '失败必须留证')
-  for (const name of ['case.json', 'items.json', 'turns.json', 'stub.json', 'server.log']) {
+  for (const name of ['case.json', 'entries.json', 'turns.json', 'stub.json', 'approvals.json', 'inputs.json', 'server.log']) {
     assert.ok(existsSync(join(result.evidenceDir, name)), `证据缺 ${name}`)
   }
+  assert.equal(existsSync(join(result.evidenceDir, 'items.json')), false, '不再写旧 items.json')
   const stub = JSON.parse(readFileSync(join(result.evidenceDir, 'stub.json'), 'utf8'))
   assert.ok(stub.misses.length > 0)
 })

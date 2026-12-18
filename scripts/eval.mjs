@@ -35,8 +35,8 @@ export const TERMINAL_STATUSES = ['completed', 'failed', 'cancelled']
 export const CASE_KEYS = ['id', 'group', 'holdout', 'turns', 'expect', 'timeoutMs', 'approvalWaitMs']
 export const TURN_KEYS = ['input', 'actions']
 
-/** `actions[].on` 目前只有一种触发点。 */
-export const ACTION_TRIGGERS = ['pendingApproval']
+/** `actions[].on` 触发点：批准/驳回待批，或给 input wait 补齐参数。 */
+export const ACTION_TRIGGERS = ['pendingApproval', 'pendingInput']
 export const ACTION_DECISIONS = ['approve', 'reject']
 
 function isPlainObject(value) {
@@ -125,14 +125,22 @@ function checkCase(fileName, raw, seenIds) {
               add(at, '必须是对象')
               return
             }
-            for (const key of Object.keys(action)) {
-              if (key !== 'on' && key !== 'decision') add(`${at}.${key}`, '只允许 on / decision')
-            }
             if (!ACTION_TRIGGERS.includes(action.on)) {
               add(`${at}.on`, `必须是 ${ACTION_TRIGGERS.join('/')} 之一，实际 ${JSON.stringify(action.on)}`)
-            }
-            if (!ACTION_DECISIONS.includes(action.decision)) {
-              add(`${at}.decision`, `必须是 ${ACTION_DECISIONS.join('/')} 之一，实际 ${JSON.stringify(action.decision)}`)
+            } else if (action.on === 'pendingApproval') {
+              for (const key of Object.keys(action)) {
+                if (key !== 'on' && key !== 'decision') add(`${at}.${key}`, 'pendingApproval 只允许 on / decision')
+              }
+              if (!ACTION_DECISIONS.includes(action.decision)) {
+                add(`${at}.decision`, `必须是 ${ACTION_DECISIONS.join('/')} 之一，实际 ${JSON.stringify(action.decision)}`)
+              }
+            } else {
+              for (const key of Object.keys(action)) {
+                if (key !== 'on' && key !== 'values') add(`${at}.${key}`, 'pendingInput 只允许 on / values')
+              }
+              if (!isPlainObject(action.values)) {
+                add(`${at}.values`, '必须是对象（N3 补参的 values）')
+              }
             }
           })
         }
@@ -199,9 +207,18 @@ function checkCase(fileName, raw, seenIds) {
         }
         if (!ACTION_TRIGGERS.includes(action.on)) {
           add(`actions[${index}].on`, `必须是 ${ACTION_TRIGGERS.join('/')} 之一，实际 ${JSON.stringify(action.on)}`)
-        }
-        if (!ACTION_DECISIONS.includes(action.decision)) {
-          add(`actions[${index}].decision`, `必须是 ${ACTION_DECISIONS.join('/')} 之一，实际 ${JSON.stringify(action.decision)}`)
+        } else if (action.on === 'pendingApproval') {
+          for (const key of Object.keys(action)) {
+            if (key !== 'on' && key !== 'decision') add(`actions[${index}].${key}`, 'pendingApproval 只允许 on / decision')
+          }
+          if (!ACTION_DECISIONS.includes(action.decision)) {
+            add(`actions[${index}].decision`, `必须是 ${ACTION_DECISIONS.join('/')} 之一，实际 ${JSON.stringify(action.decision)}`)
+          }
+        } else {
+          for (const key of Object.keys(action)) {
+            if (key !== 'on' && key !== 'values') add(`actions[${index}].${key}`, 'pendingInput 只允许 on / values')
+          }
+          if (!isPlainObject(action.values)) add(`actions[${index}].values`, '必须是对象（N3 补参的 values）')
         }
       })
     }
@@ -445,7 +462,7 @@ async function runCli({ argv, casesDir, fixturesDir }) {
     return 1
   }
 
-  if (needsBuild({ root })) {
+  if (process.env.LODESTAR_EVAL_SKIP_BUILD !== '1' && needsBuild({ root })) {
     console.log('dist 比 src 旧，先构建：pnpm --filter @eosway/lodestar-server build')
     const build = spawnSync('pnpm', ['--filter', '@eosway/lodestar-server', 'build'], { cwd: root, stdio: 'inherit', shell: true })
     if (build.status !== 0) {
