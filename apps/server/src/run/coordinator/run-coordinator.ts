@@ -207,6 +207,27 @@ interface DriverRunState {
 const DEFAULT_BUDGETS = { transportRetries: 1, maxModelStepRetries: 1, maxCompressionAttempts: 1 } as const
 const MAX_RETAINED_RUNS = 256
 const CLOSE_WAIT_TIMEOUT_MS = 1000
+/** 关闭后禁止后台 job 经 store 代理触发的持久写方法；读方法保持可用。 */
+const CLOSING_BLOCKED_STORE_METHODS = new Set<string>([
+  'createRun',
+  'bindRunConversation',
+  'acceptRunSubmission',
+  'updateRunStatus',
+  'requestCancel',
+  'createOperation',
+  'claimOperation',
+  'settleOperation',
+  'resolveUnknownOperation',
+  'applyToolBatch',
+  'recordRunSubmission',
+  'openWait',
+  'decideWait',
+  'closeWait',
+  'submitWaitInput',
+  'appendSessionEntry',
+  'appendAudit',
+  'recordToolEvidence',
+])
 
 function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
@@ -335,6 +356,7 @@ class RuntimeRunCoordinator implements RunCoordinator {
   #recovering: Promise<void> | undefined
   #closing = false
   #closePromise: Promise<void> | undefined
+  #guardedRuntimeStore: RuntimeStore | undefined
 
   constructor(options: RunCoordinatorOptions) {
     this.#options = options
@@ -348,6 +370,35 @@ class RuntimeRunCoordinator implements RunCoordinator {
     this.#newId = options.generateId ?? ((prefix) => `${prefix}_${randomUUID()}`)
     this.#driver = options.driver ?? createAgentSliceDriver()
     this.#streamFn = (model, context, streamOptions) => options.streamFn(model, context, { ...streamOptions, maxRetries: this.#budgets.transportRetries })
+  }
+
+  /** B-02：后台 job 专用的 store 视图；close 之后任何持久写都会在触达存储前被拒绝。 */
+  #storeForBackgroundJob(): RuntimeStore {
+    if (this.#guardedRuntimeStore !== undefined) return this.#guardedRuntimeStore
+    const target = this.#options.store
+    const guarded = new Proxy(target, {
+      get: (object, property) => {
+        const value = Reflect.get(object, property, object)
+        if (typeof value !== 'function') return value
+        if (typeof property === 'string' && CLOSING_BLOCKED_STORE_METHODS.has(property) && this.#closing) {
+          return (): never => {
+            throw new Error('coordinator is closed')
+          }
+        }
+        return value.bind(object)
+      },
+    }) as RuntimeStore
+    this.#guardedRuntimeStore = guarded
+    return guarded
+  }
+
+  /** B-02：关闭后被唤醒/迟到回调读取当前持久视图；若 store 已关闭则返回仅用于内部收尾的非终态占位视图。 */
+  #closingView(actorId: string, runId: string): RunView {
+    try {
+      return this.#options.store.getRun(actorId, runId)
+    } catch {
+      return { id: runId, actorId, status: 'running', createdAt: '', updatedAt: '', waitingCount: 0, lastEventSeq: 0 }
+    }
   }
 
   submit(input: CoordinatorInput): SubmittedRun {
@@ -527,54 +578,35 @@ class RuntimeRunCoordinator implements RunCoordinator {
 
   async #closeInternal(): Promise<void> {
     const { store } = this.#options
-    // 1) 等待块：取消并唤醒挂起的 job，避免 close 永久等待。
+    // 1) 等待块：只释放进程内等待者与瞬态订阅，不改持久 run/wait 语义状态。
     for (const [runId, block] of [...this.#waitingBlocks]) {
       this.#waitingBlocks.delete(runId)
       this.#pendingApprovers.delete(runId)
       const actorId = block.job.identity.actor.id
       try {
         const current = store.getRun(actorId, runId)
-        const terminal = isRunTerminal(current.status) ? current : this.#cancelRun(actorId, runId)
         this.#options.deltaBus?.closeRun(actorId, runId)
-        block.resolve(terminal)
+        block.resolve(current)
       } catch {
-        // 关闭路径尽力清理；错误由后续 store.close 或调用方处理，不阻塞其它资源释放。
+        // 读失败时不伪造终态；等待者由活动 job 的有界清理兜底。
       }
     }
-    // 2) 尚未执行的排队输入：keyed 已持久化的 run 终止为 cancelled；否则直接拒绝等待者。
+    // 2) 尚未执行的排队输入：只清内存队列并拒绝等待者；已持久化 queued 行保持 queued。
     for (const [key, queue] of [...this.#queues]) {
       this.#queues.delete(key)
       for (const job of queue) {
         const actorId = job.identity.actor.id
-        try {
-          if (job.precreated === true) {
-            const current = store.getRun(actorId, job.runId)
-            const terminal = isRunTerminal(current.status) ? current : this.#cancelRun(actorId, job.runId)
-            this.#options.deltaBus?.closeRun(actorId, job.runId)
-            job.resolveCompleted(terminal)
-          } else {
-            const error = new Error('coordinator is closed')
-            if (!job.createdSettled) job.rejectCreated(error)
-            job.rejectCompleted(error)
-          }
-        } catch (error) {
-          job.rejectCompleted(error)
-        }
+        this.#options.deltaBus?.closeRun(actorId, job.runId)
+        const error = new Error('coordinator is closed')
+        if (job.precreated !== true && !job.createdSettled) job.rejectCreated(error)
+        job.rejectCompleted(error)
       }
       queue.length = 0
     }
-    // 3) 活动 job：best-effort 接受取消并中止模型/工具信号，再等待有界时间。
+    // 3) 活动 job：只中止进程内信号，不写取消/失败/过期等任何持久状态；由下次 recover 按 W4 恢复表收口。
     for (const job of this.#active.values()) {
       job.abort.abort()
-      const actorId = job.identity.actor.id
-      try {
-        const current = store.getRun(actorId, job.runId)
-        if (!isRunTerminal(current.status) && current.cancelRequestedAt === undefined) {
-          store.requestCancel(actorId, job.runId, this.#now())
-        }
-      } catch {
-        // run 可能尚未创建或已终态；继续 abort。
-      }
+      this.#options.deltaBus?.closeRun(job.identity.actor.id, job.runId)
     }
     const activeJobs = [...this.#allJobs]
     if (activeJobs.length > 0) {
@@ -824,10 +856,12 @@ class RuntimeRunCoordinator implements RunCoordinator {
     const actorId = job.identity.actor.id
     try {
       const outcome = await this.#resumeBatch(block)
+      if (this.#closing) return
       if ('kind' in outcome) return
       this.#waitingBlocks.delete(job.runId)
       block.resolve(outcome)
     } catch (error) {
+      if (this.#closing) return
       let finalRun: RunView | undefined
       try {
         const current = this.#options.store.getRun(actorId, job.runId)
@@ -851,6 +885,7 @@ class RuntimeRunCoordinator implements RunCoordinator {
     state: DriverRunState,
     _trace: CoordinatorRunTrace
   ): Promise<RunView | WaitingOutcome> {
+    if (this.#closing) return this.#closingView(job.identity.actor.id, job.runId)
     const { store } = this.#options
     const actorId = job.identity.actor.id
     const assistant = state.hostAssistant
@@ -1008,6 +1043,7 @@ class RuntimeRunCoordinator implements RunCoordinator {
     const { store } = this.#options
     const { job, conversationId, trace, approvers } = block
     const actorId = job.identity.actor.id
+    if (this.#closing) return this.#closingView(actorId, job.runId)
     const current = store.getRun(actorId, job.runId)
     if (isRunTerminal(current.status)) return current
     if (signalAborted(job.signal)) return this.#cancelRun(actorId, job.runId)
@@ -1022,6 +1058,7 @@ class RuntimeRunCoordinator implements RunCoordinator {
       if (current.status === 'waiting') store.updateRunStatus(actorId, job.runId, { status: 'running', at: this.#now() })
       return this.#executeLoop(job, conversationId, trace)
     }
+    if (this.#closing) return this.#closingView(actorId, job.runId)
     const awaiting = pending.filter((operation) => operation.status === 'awaiting_input' || operation.status === 'awaiting_approval')
     if (awaiting.length > 0) {
       const openWaits = store.listWaits(actorId, job.runId).filter((wait) => wait.status === 'open')
@@ -1098,11 +1135,12 @@ class RuntimeRunCoordinator implements RunCoordinator {
       throw new Error('pending operations do not match the committed assistant tool calls')
     }
     // 等待结束：run 回到 running 才能领取操作；后续若仍缺参/需确认会再次转 waiting。
+    if (this.#closing) return this.#closingView(actorId, job.runId)
     store.updateRunStatus(actorId, job.runId, { status: 'running', at: this.#now() })
     const steps = createStepBudget()
     const transport = this.#options.createTransport(job.identity)
     const dispatcher = new RuntimeOperationDispatcher({
-      store,
+      store: this.#storeForBackgroundJob(),
       actorId,
       identity: job.identity,
       runId: job.runId,
@@ -1122,6 +1160,7 @@ class RuntimeRunCoordinator implements RunCoordinator {
       const operation = store.getOperation(actorId, job.runId, operationId)
       if (operation.status === 'ready') {
         const result = await dispatcher.dispatch({ operationId, inputVersion: operation.inputVersion, caller: 'host_dispatch' }, job.signal)
+        if (this.#closing) return this.#closingView(actorId, job.runId)
         if (result.outcome === 'unknown') {
           unknown = true
           break
@@ -1135,6 +1174,7 @@ class RuntimeRunCoordinator implements RunCoordinator {
         modelTexts.set(operationId, modelTextForOperation(operation))
       }
     }
+    if (this.#closing) return this.#closingView(actorId, job.runId)
     if (unknown) {
       return this.#failRun(actorId, job.runId, 'OPERATION_OUTCOME_UNKNOWN', 'unresolved unknown operation outcome blocks completion')
     }
@@ -1162,11 +1202,13 @@ class RuntimeRunCoordinator implements RunCoordinator {
         ...(chart === undefined ? {} : { chart }),
       })
     }
+    if (this.#closing) return this.#closingView(actorId, job.runId)
     store.applyToolBatch(actorId, job.runId, { entries: drafts.map((draft) => ({ draft })) })
     return this.#executeLoop(job, conversationId, trace)
   }
 
   #pump(key: string): void {
+    if (this.#closing) return
     if (this.#active.has(key)) return
     const queue = this.#queues.get(key)
     if (queue === undefined || queue.length === 0) {
@@ -1188,6 +1230,7 @@ class RuntimeRunCoordinator implements RunCoordinator {
    * 轮到执行时再从内部 submission 行取回原始输入与预定 entryId，补写 user_input。
    */
   #ensureUserEntry(job: InternalJob, conversationId: string): void {
+    if (this.#closing) return
     const { store } = this.#options
     const actorId = job.identity.actor.id
     const entries = this.#loadAllEntries(actorId, conversationId)
@@ -1221,6 +1264,12 @@ class RuntimeRunCoordinator implements RunCoordinator {
     const projectionConversationId = job.conversationId ?? `conv_local_${job.runId}`
     const trace = this.#traces.get(job.runId)!
     try {
+      if (this.#closing) {
+        const error = new Error('coordinator is closed')
+        if (!job.createdSettled) job.rejectCreated(error)
+        job.rejectCompleted(error)
+        return
+      }
       if (job.adopted === true || job.precreated === true) {
         let current = store.getRun(actorId, job.runId)
         if (job.precreated !== true) job.resolveCreated(current)
@@ -1237,6 +1286,10 @@ class RuntimeRunCoordinator implements RunCoordinator {
           current = store.bindRunConversation(actorId, job.runId, job.conversationId, this.#now())
         }
         this.#ensureUserEntry(job, projectionConversationId)
+        if (this.#closing) {
+          job.resolveCompleted(store.getRun(actorId, job.runId))
+          return
+        }
         if (current.status === 'queued') {
           current = store.updateRunStatus(actorId, job.runId, { status: 'running', at: this.#now() }).run
         }
@@ -1249,6 +1302,10 @@ class RuntimeRunCoordinator implements RunCoordinator {
         }
         const outcome = await this.#resumeBatch(waitingBlock)
         if ('kind' in outcome) {
+          if (this.#closing) {
+            job.rejectCompleted(new Error('coordinator is closed'))
+            return
+          }
           const terminal = await new Promise<RunView>((resolve) => {
             this.#waitingBlocks.set(job.runId, { ...waitingBlock, resolve })
           })
@@ -1275,6 +1332,10 @@ class RuntimeRunCoordinator implements RunCoordinator {
       store.updateRunStatus(actorId, job.runId, { status: 'running', at: this.#now() })
       const outcome = await this.#executeLoop(job, projectionConversationId, trace)
       if ('kind' in outcome) {
+        if (this.#closing) {
+          job.rejectCompleted(new Error('coordinator is closed'))
+          return
+        }
         const terminal = await new Promise<RunView>((resolve) => {
           this.#waitingBlocks.set(job.runId, {
             job,
@@ -1289,6 +1350,11 @@ class RuntimeRunCoordinator implements RunCoordinator {
         job.resolveCompleted(outcome)
       }
     } catch (error) {
+      if (this.#closing) {
+        if (!job.createdSettled) job.rejectCreated(error)
+        job.rejectCompleted(error)
+        return
+      }
       let finalRun: RunView | undefined
       try {
         const current = store.getRun(actorId, job.runId)
@@ -1311,6 +1377,7 @@ class RuntimeRunCoordinator implements RunCoordinator {
     let compressionAttempts = 0
 
     for (;;) {
+      if (this.#closing) return this.#closingView(actorId, job.runId)
       if (signalAborted(job.signal)) return this.#cancelRun(actorId, job.runId)
       const currentRun = store.getRun(actorId, job.runId)
       if (isRunTerminal(currentRun.status)) return currentRun
@@ -1345,8 +1412,9 @@ class RuntimeRunCoordinator implements RunCoordinator {
         toolBatchSeen: false,
         toolBatchCommitted: false,
       }
+      const jobStore = this.#storeForBackgroundJob()
       const boundary = new CoordinatorToolBoundary({
-        store,
+        store: jobStore,
         actorId,
         runId: job.runId,
         registry,
@@ -1355,7 +1423,7 @@ class RuntimeRunCoordinator implements RunCoordinator {
       })
       const transport = this.#options.createTransport(job.identity)
       const dispatcherOptions: RuntimeOperationDispatcherOptions = {
-        store,
+        store: jobStore,
         actorId,
         identity: job.identity,
         runId: job.runId,
@@ -1396,19 +1464,24 @@ class RuntimeRunCoordinator implements RunCoordinator {
           ...(this.#options.thinkingLevel === undefined ? {} : { thinkingLevel: this.#options.thinkingLevel }),
         }
         result = await this.#driver.run(driverCommand)
+        if (this.#closing) return this.#closingView(actorId, job.runId)
         redactingDelta?.flush()
       } catch (error) {
+        if (this.#closing) return this.#closingView(actorId, job.runId)
         redactingDelta?.flush()
         await factPort.settled().catch(() => undefined)
+        if (this.#closing) return this.#closingView(actorId, job.runId)
         if (signalAborted(job.signal)) return this.#cancelRun(actorId, job.runId)
         return this.#failRun(actorId, job.runId, 'INTERNAL', `driver contract failure: ${messageOf(error)}`)
       }
       try {
         await factPort.settled()
       } catch (error) {
+        if (this.#closing) return this.#closingView(actorId, job.runId)
         return this.#failRun(actorId, job.runId, 'INTERNAL', `fact processing failed: ${messageOf(error)}`)
       }
 
+      if (this.#closing) return this.#closingView(actorId, job.runId)
       if (result.status === 'aborted' || signalAborted(job.signal)) return this.#cancelRun(actorId, job.runId)
       const afterDriverRun = store.getRun(actorId, job.runId)
       if (afterDriverRun.cancelRequestedAt !== undefined && !state.unknown) return this.#cancelRun(actorId, job.runId)
@@ -1510,6 +1583,7 @@ class RuntimeRunCoordinator implements RunCoordinator {
     let pendingAssistant: AgentSliceAssistantFact | undefined
 
     const handle = async (fact: AgentSliceFact): Promise<void> => {
+      if (this.#closing) return
       switch (fact.type) {
         case 'model_request': {
           trace.modelRequests.push(fact.capture)
@@ -1676,6 +1750,7 @@ class RuntimeRunCoordinator implements RunCoordinator {
   }
 
   #completeRun(actorId: string, runId: string, answer: string): RunView {
+    if (this.#closing) return this.#closingView(actorId, runId)
     const { store } = this.#options
     const unknown = store.listOperations(actorId, runId).filter((operation) => operation.status === 'unknown')
     if (unknown.length > 0) {
@@ -1691,6 +1766,7 @@ class RuntimeRunCoordinator implements RunCoordinator {
   }
 
   #cancelRun(actorId: string, runId: string): RunView {
+    if (this.#closing) return this.#closingView(actorId, runId)
     const { store } = this.#options
     let current = store.getRun(actorId, runId)
     if (isRunTerminal(current.status)) return current
@@ -1722,6 +1798,7 @@ class RuntimeRunCoordinator implements RunCoordinator {
   }
 
   #failRun(actorId: string, runId: string, code: ErrorCode, message: string): RunView {
+    if (this.#closing) return this.#closingView(actorId, runId)
     const { store } = this.#options
     const current = store.getRun(actorId, runId)
     if (isRunTerminal(current.status)) return current

@@ -1202,10 +1202,16 @@ describe('W5 fix-1: assistant identity, bounded close, run-level redaction and H
       expect(sseText).not.toContain('Late answer after close.')
       const reopened = openRuntimeStore(path)
       try {
+        const runAfterClose = reopened.getRun(ACTOR, runId)
+        expect(runAfterClose.status).toBe('running')
+        expect(runAfterClose.cancelRequestedAt).toBeUndefined()
         const entriesBefore = reopened.listConversationEntriesInternalForActor(ACTOR, 'conv_close', { afterSeq: 0, limit: 100 }).entries
         const eventsBefore = reopened.readRunEvents(ACTOR, runId, { afterSeq: 0, limit: 500 }).events
         releaseGate?.()
         await new Promise((resolve) => setTimeout(resolve, 150))
+        const runAfterLateCallback = reopened.getRun(ACTOR, runId)
+        expect(runAfterLateCallback.status).toBe('running')
+        expect(runAfterLateCallback.cancelRequestedAt).toBeUndefined()
         const entriesAfter = reopened.listConversationEntriesInternalForActor(ACTOR, 'conv_close', { afterSeq: 0, limit: 100 }).entries
         const eventsAfter = reopened.readRunEvents(ACTOR, runId, { afterSeq: 0, limit: 500 }).events
         expect(entriesAfter).toEqual(entriesBefore)
@@ -1220,7 +1226,7 @@ describe('W5 fix-1: assistant identity, bounded close, run-level redaction and H
     }
   })
 
-  it('cancels an in-process approval wait promptly on close and releases the store lock', async () => {
+  it('preserves an open approval wait and its deadline across close, reopen, and recover', async () => {
     const path = tempDbPath('w5fix-close-wait')
     const store = openRuntimeStore(path)
     const script = chunkedStream([
@@ -1260,17 +1266,232 @@ describe('W5 fix-1: assistant identity, bounded close, run-level redaction and H
       await composed.close()
       expect(Date.now() - startedClose).toBeLessThan(3000)
       const reopened = openRuntimeStore(path)
+      let revived: Awaited<ReturnType<typeof compose>> | undefined
       try {
         const run = reopened.getRun(ACTOR, runId)
-        expect(run.status).toBe('cancelled')
-        expect(reopened.listWaits(ACTOR, runId).find((item) => item.id === wait.id)?.status).toBe('cancelled')
-        expect(reopened.getOperation(ACTOR, runId, wait.operationId).status).toBe('cancelled')
+        expect(run.status).toBe('waiting')
+        expect(run.cancelRequestedAt).toBeUndefined()
+        const storedWait = reopened.listWaits(ACTOR, runId).find((item) => item.id === wait.id)
+        expect(storedWait?.status).toBe('open')
+        expect(storedWait?.expiresAt).toBe(wait.expiresAt)
+        expect(storedWait?.resolvedAt).toBeUndefined()
+        expect(reopened.getOperation(ACTOR, runId, wait.operationId).status).toBe('awaiting_approval')
         const entries = reopened.listConversationEntriesInternalForActor(ACTOR, 'conv_close_approval', { afterSeq: 0, limit: 100 }).entries
         expect(entries.map((entry) => entry.kind)).toEqual(['user_input', 'assistant_message'])
+        revived = await compose({
+          settings: readSettings(
+            env({
+              LODESTAR_DB_PATH: path,
+              LODESTAR_CONFIRMATION_SECRET: SECRET,
+              LODESTAR_WRITE_TOOLS: 'on',
+              LODESTAR_APPROVAL_SWEEP_MS: '60000',
+            })
+          ).settings,
+          capset: fakeCapset(false, [WRITE_TOOL]),
+          store: reopened,
+          runtime: { streamFn: script.streamFn, recoveryIntervalMs: 0 },
+          logger: new TestLogger() as unknown as ServerLogger,
+        })
+        await revived.coordinator.recover()
+        const recoveredRun = reopened.getRun(ACTOR, runId)
+        expect(recoveredRun.status).toBe('waiting')
+        expect(recoveredRun.cancelRequestedAt).toBeUndefined()
+        const recoveredWait = reopened.listWaits(ACTOR, runId).find((item) => item.id === wait.id)
+        expect(recoveredWait?.status).toBe('open')
+        expect(recoveredWait?.expiresAt).toBe(wait.expiresAt)
+        expect(recoveredWait?.resolvedAt).toBeUndefined()
+        expect(reopened.getOperation(ACTOR, runId, wait.operationId).status).toBe('awaiting_approval')
       } finally {
-        reopened.close()
+        if (revived !== undefined) await revived.close().catch(() => undefined)
+        else reopened.close()
       }
     } finally {
+      await composed.close().catch(() => undefined)
+    }
+  })
+
+  it('keeps a queued run persisted as queued on close and processes it from durable state after reopen', async () => {
+    const path = tempDbPath('w5fix2-close-queued')
+    const store = openRuntimeStore(path)
+    let releaseGate: (() => void) | undefined
+    const gate = new Promise<void>((resolve) => {
+      releaseGate = resolve
+    })
+    let signalStarted: (() => void) | undefined
+    const started = new Promise<void>((resolve) => {
+      signalStarted = resolve
+    })
+    const gatedStream: StreamFn = (model) => {
+      const stream = createAssistantMessageEventStream()
+      const first = assistantMessage(model, [{ type: 'text', text: '' }])
+      stream.push({ type: 'start', partial: first })
+      signalStarted?.()
+      void gate.then(() => {
+        const message = assistantMessage(model, [{ type: 'text', text: 'Stale answer after close.' }])
+        stream.push({ type: 'text_delta', contentIndex: 0, delta: 'Stale answer after close.', partial: message })
+        stream.push({ type: 'done', reason: 'stop', message })
+      })
+      return stream
+    }
+    const composed = await compose({
+      settings: readSettings(env({ LODESTAR_DB_PATH: path })).settings,
+      capset: fakeCapset(),
+      store,
+      runtime: { streamFn: gatedStream, recoveryIntervalMs: 0 },
+      logger: new TestLogger() as unknown as ServerLogger,
+    })
+    const activeRunId = 'run_close_queue_active'
+    try {
+      const active = composed.coordinator.submit({
+        identity: IDENTITY,
+        conversationId: 'conv_close_queue',
+        text: 'First active run.',
+        runId: activeRunId,
+      })
+      void active.completed.catch(() => undefined)
+      await started
+      const queued = composed.coordinator.submitIdempotent({
+        identity: IDENTITY,
+        conversationId: 'conv_close_queue',
+        text: 'Second queued run.',
+        idempotencyKey: 'key_close_queue',
+        bodyDigest: 'a'.repeat(64),
+      })
+      const queuedRunId = queued.body.runId
+      expect(store.getRun(ACTOR, queuedRunId).status).toBe('queued')
+      await composed.close()
+      await expect(active.completed).rejects.toThrow('coordinator is closed')
+      const reopened = openRuntimeStore(path)
+      let revived: Awaited<ReturnType<typeof compose>> | undefined
+      try {
+        expect(reopened.getRun(ACTOR, queuedRunId).status).toBe('queued')
+        const activeBefore = reopened.getRun(ACTOR, activeRunId)
+        expect(activeBefore.status).toBe('running')
+        expect(activeBefore.cancelRequestedAt).toBeUndefined()
+        const recoveryScript = scriptedStream([
+          { kind: 'message', content: [{ type: 'text', text: 'Recovered active.' }] },
+          { kind: 'message', content: [{ type: 'text', text: 'Recovered queued.' }] },
+        ])
+        revived = await compose({
+          settings: readSettings(env({ LODESTAR_DB_PATH: path })).settings,
+          capset: fakeCapset(),
+          store: reopened,
+          runtime: { streamFn: recoveryScript.streamFn, recoveryIntervalMs: 0 },
+          logger: new TestLogger() as unknown as ServerLogger,
+        })
+        await revived.coordinator.recover()
+        await Promise.race([
+          revived.coordinator.drain(),
+          new Promise<never>((_, reject) => setTimeout(() => reject(new Error('reopen recovery did not drain queued run')), 5000)),
+        ])
+        const activeAfter = reopened.getRun(ACTOR, activeRunId)
+        const queuedAfter = reopened.getRun(ACTOR, queuedRunId)
+        expect(activeAfter.status).toBe('completed')
+        expect(activeAfter.answer).toBe('Recovered active.')
+        expect(queuedAfter.status).toBe('completed')
+        expect(queuedAfter.answer).toBe('Recovered queued.')
+        const entries = reopened.listConversationEntriesInternalForActor(ACTOR, 'conv_close_queue', { afterSeq: 0, limit: 100 }).entries
+        expect(entries.map((entry) => entry.kind)).toEqual(['user_input', 'assistant_message', 'user_input', 'assistant_message'])
+        releaseGate?.()
+        await new Promise((resolve) => setTimeout(resolve, 100))
+        expect(reopened.getRun(ACTOR, activeRunId).answer).toBe('Recovered active.')
+        expect(reopened.listConversationEntriesInternalForActor(ACTOR, 'conv_close_queue', { afterSeq: 0, limit: 100 }).entries).toEqual(entries)
+      } finally {
+        if (revived !== undefined) await revived.close().catch(() => undefined)
+        else reopened.close()
+      }
+    } finally {
+      releaseGate?.()
+      await composed.close().catch(() => undefined)
+    }
+  })
+
+  it('preserves a dispatching operation until reopen recovery records it unknown without a late write', async () => {
+    const path = tempDbPath('w5fix2-close-dispatch')
+    const store = openRuntimeStore(path)
+    const script = scriptedStream([
+      {
+        kind: 'message',
+        stopReason: 'toolUse',
+        content: [{ type: 'toolCall', id: 'call_close_dispatch', name: 'alarm.query', arguments: { q: 'x' } }],
+      },
+      { kind: 'message', content: [{ type: 'text', text: 'Never reached.' }] },
+    ])
+    let releaseTransport: (() => void) | undefined
+    const transportGate = new Promise<void>((resolve) => {
+      releaseTransport = resolve
+    })
+    let signalTransport: (() => void) | undefined
+    const transportCalled = new Promise<void>((resolve) => {
+      signalTransport = resolve
+    })
+    const transport: Transport = {
+      request: async () => {
+        signalTransport?.()
+        await transportGate
+        return { status: 200, data: { ok: true }, contentType: 'application/json' }
+      },
+    }
+    const composed = await compose({
+      settings: readSettings(env({ LODESTAR_DB_PATH: path })).settings,
+      capset: fakeCapset(),
+      store,
+      runtime: { streamFn: script.streamFn, createTransport: () => transport, recoveryIntervalMs: 0 },
+      logger: new TestLogger() as unknown as ServerLogger,
+    })
+    const runId = 'run_close_dispatching'
+    try {
+      const submitted = composed.coordinator.submit({
+        identity: IDENTITY,
+        conversationId: 'conv_close_dispatch',
+        text: 'Call a tool while closing.',
+        runId,
+      })
+      void submitted.completed.catch(() => undefined)
+      await transportCalled
+      await until(() => store.listOperations(ACTOR, runId).find((operation) => operation.status === 'dispatching'), 3000, 'dispatching operation before close')
+      await composed.close()
+      const reopened = openRuntimeStore(path)
+      let revived: Awaited<ReturnType<typeof compose>> | undefined
+      try {
+        const runAfterClose = reopened.getRun(ACTOR, runId)
+        expect(runAfterClose.status).toBe('running')
+        expect(runAfterClose.cancelRequestedAt).toBeUndefined()
+        const opAfterClose = reopened.listOperations(ACTOR, runId)[0]
+        expect(opAfterClose?.status).toBe('dispatching')
+        const entriesBefore = reopened.listConversationEntriesInternalForActor(ACTOR, 'conv_close_dispatch', { afterSeq: 0, limit: 100 }).entries
+        expect(entriesBefore.map((entry) => entry.kind)).toEqual(['user_input'])
+        const reviveScript = scriptedStream([{ kind: 'message', content: [{ type: 'text', text: 'unused' }] }])
+        revived = await compose({
+          settings: readSettings(env({ LODESTAR_DB_PATH: path })).settings,
+          capset: fakeCapset(),
+          store: reopened,
+          runtime: { streamFn: reviveScript.streamFn, recoveryIntervalMs: 0 },
+          logger: new TestLogger() as unknown as ServerLogger,
+        })
+        await revived.coordinator.recover()
+        const failedRun = reopened.getRun(ACTOR, runId)
+        expect(failedRun.status).toBe('failed')
+        expect(failedRun.failure).toEqual({
+          code: 'OPERATION_OUTCOME_UNKNOWN',
+          message: 'unresolved unknown operation outcome blocks completion',
+          retryable: false,
+        })
+        const unknownOp = reopened.listOperations(ACTOR, runId)[0]
+        expect(unknownOp?.status).toBe('unknown')
+        expect(unknownOp?.outcome).toMatchObject({ kind: 'unknown', outbound: true, reason: 'recovery_unconfirmed' })
+        const eventsAfterRecovery = reopened.readRunEvents(ACTOR, runId, { afterSeq: 0, limit: 100 }).events
+        releaseTransport?.()
+        await new Promise((resolve) => setTimeout(resolve, 100))
+        expect(reopened.listConversationEntriesInternalForActor(ACTOR, 'conv_close_dispatch', { afterSeq: 0, limit: 100 }).entries).toEqual(entriesBefore)
+        expect(reopened.readRunEvents(ACTOR, runId, { afterSeq: 0, limit: 100 }).events).toEqual(eventsAfterRecovery)
+        expect(reopened.listOperations(ACTOR, runId)[0]?.status).toBe('unknown')
+      } finally {
+        if (revived !== undefined) await revived.close().catch(() => undefined)
+        else reopened.close()
+      }
+    } finally {
+      releaseTransport?.()
       await composed.close().catch(() => undefined)
     }
   })
