@@ -222,6 +222,12 @@ export interface AgentSliceCommand {
   readonly runId?: string
   /** 可选本次 driver 片段 attempt 标识；仅用于瞬态诊断帧。 */
   readonly attemptId?: string
+  /**
+   * 可选本次调用的助手条目 id（通常由 server coordinator 生成的 `entry_` 前缀 id）。
+   * 提供时本次 driver 调用的全部瞬态 `message.delta.messageId` 逐字符等于它；
+   * 未提供时使用进程内唯一的 fallback，避免重试/下一工具轮复用同一 messageId。
+   */
+  readonly assistantEntryId?: string
   /** 可选瞬态 delta 观察端口；未配置时行为与 W2a 默认完全一致。 */
   readonly deltaObserver?: AgentSliceDeltaObserver
 }
@@ -729,6 +735,9 @@ type BatchPlan =
       readonly dispatchByCallId: ReadonlyMap<string, OperationDispatchRequest>
     }
 
+/** 无 assistantEntryId 时用于区分不同 driver 调用的进程内单调序号；仅影响瞬态 fallback id。 */
+let fallbackDeltaCallSequence = 0
+
 /** 临时 Agent 片段：每次 run 创建全新 Agent，不保留任何磁盘/内存持久状态。 */
 export class PiAgentSliceDriver implements AgentSliceDriver {
   async run(command: AgentSliceCommand): Promise<AgentSliceResult> {
@@ -736,6 +745,8 @@ export class PiAgentSliceDriver implements AgentSliceDriver {
     const deltaObserver = command.deltaObserver
     const deltaRunId = command.runId
     const deltaAttemptId = command.attemptId
+    const deltaAssistantEntryId = command.assistantEntryId
+    let fallbackDeltaCallToken: number | undefined
     let deltaObserverErrors = 0
     const deltaStats = (): { readonly deltaObserverErrors?: number } => (deltaObserver === undefined ? {} : { deltaObserverErrors })
     if (command.signal?.aborted === true) {
@@ -992,10 +1003,15 @@ export class PiAgentSliceDriver implements AgentSliceDriver {
       if (event.type === 'message_start') {
         if (event.message.role === 'assistant' && deltaObserver !== undefined && !deltaPermanentlyClosed) {
           assistantMessageOrdinal += 1
-          activeDeltaMessageId =
-            deltaAttemptId === undefined
-              ? `${deltaRunId ?? ''}:message:${assistantMessageOrdinal}`
-              : `${deltaRunId ?? ''}:${deltaAttemptId}:message:${assistantMessageOrdinal}`
+          if (deltaAssistantEntryId !== undefined) {
+            activeDeltaMessageId = deltaAssistantEntryId
+          } else {
+            fallbackDeltaCallToken ??= fallbackDeltaCallSequence += 1
+            activeDeltaMessageId =
+              deltaAttemptId === undefined
+                ? `${deltaRunId ?? ''}:message:${fallbackDeltaCallToken}:${assistantMessageOrdinal}`
+                : `${deltaRunId ?? ''}:${deltaAttemptId}:message:${fallbackDeltaCallToken}:${assistantMessageOrdinal}`
+          }
           deltaOpen = true
         }
       }
@@ -1194,6 +1210,12 @@ function validateCommand(command: AgentSliceCommand): void {
   }
   if (command.attemptId !== undefined && (typeof command.attemptId !== 'string' || command.attemptId.trim().length === 0)) {
     throw new AgentSliceContractError('invalid_delta_port', 'command.attemptId must be a non-empty string when present')
+  }
+  if (
+    command.assistantEntryId !== undefined &&
+    (typeof command.assistantEntryId !== 'string' || command.assistantEntryId.trim().length === 0 || command.assistantEntryId.length > 128)
+  ) {
+    throw new AgentSliceContractError('invalid_delta_port', 'command.assistantEntryId must be a non-empty string of at most 128 characters when present')
   }
   if (command.deltaObserver !== undefined) {
     if (typeof command.runId !== 'string' || command.runId.trim().length === 0) {
