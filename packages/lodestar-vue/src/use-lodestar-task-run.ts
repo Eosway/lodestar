@@ -111,6 +111,11 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
     streaming.value = {}
   }
 
+  function clearStreamingForRun(targetRunId: string): void {
+    const remaining = Object.fromEntries(Object.entries(streaming.value).filter(([, message]) => message.runId !== targetRunId))
+    if (Object.keys(remaining).length !== Object.keys(streaming.value).length) streaming.value = remaining
+  }
+
   function clearWaitFeedback(): void {
     decisions.value = {}
     submissions.value = {}
@@ -157,6 +162,7 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
       }
     }
     run.value = snapshot.run
+    if (isRunTerminal(snapshot.run.status)) clearStreamingForRun(snapshot.run.id)
     waits.value = [...snapshot.waits]
     operations.value = [...snapshot.operations]
   }
@@ -301,6 +307,7 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
       // run.finished 已经给出终态时，不允许更旧的 RunView 把它降回非终态。
       if (currentStatus !== undefined && isRunTerminal(currentStatus) && !isRunTerminal(view.status)) return
       run.value = view
+      if (isRunTerminal(view.status)) clearStreamingForRun(targetRunId)
     } catch (caught) {
       if (exposeError && !stale(myGeneration) && !isAborted(caught)) error.value = uiError(caught)
     }
@@ -350,6 +357,8 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
             ...(payload.cancelRequestedAt === undefined ? {} : { cancelRequestedAt: payload.cancelRequestedAt }),
           }
         }
+        // run.finished 是终态边界：该 run 未落定的瞬态气泡一律作废，其他 run 的气泡不受影响。
+        clearStreamingForRun(session.runId)
         void reconcileAfterFinish(session.generation, session.runId)
         break
       }
