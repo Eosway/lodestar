@@ -1,5 +1,39 @@
 # Changelog
 
+## [0.4.0](https://github.com/Eosway/lodestar/compare/lodestar-spec@0.3.8...lodestar-spec@0.4.0) (2026-12-18)
+
+_`@eosway/lodestar-spec` 0.4.0 replaces the legacy task and SSE vocabulary with the runtime v0.4 contract: six-state runs, ten-state operations, waits, decisions, input submissions, durable session entries and v2 run events. It adds the W6 product conversation and capability-catalog DTOs, `OPERATION_OUTCOME_UNKNOWN` and the optional `businessFailure` binding declaration. It ships as part of the lockstep v0.4.0 release (runtime refactor W0–W5e, W6 product conversation surface and B-69 redacted-delta chunking)._
+
+**中文摘要**：`@eosway/lodestar-spec` 0.4.0 用运行时 v0.4 契约替换旧任务与 SSE 词表，新增 W6 会话与能力目录 DTO、`OPERATION_OUTCOME_UNKNOWN` 与 `businessFailure` 绑定声明；六包同步发布，整条版本线包含运行层重构（W0–W5e）、W6 产品面与 B-69 分块修复。
+
+### ⚠ BREAKING CHANGES
+
+- **retire the legacy task, item and v1 SSE contract**: `TaskStatus`, `Item`/`ItemType`, the task-state matrix and the v1 `SseEnvelope`/`LodestarEvent` payload types are removed. `RunStatus`/`RUN_STATUSES` now carry six lowercase states (`queued`, `running`, `waiting`, `completed`, `failed`, `cancelled`), and the event contract is v2: ten durable `RunEvent` types plus the transient `message.delta` frame ([e0f04b5](https://github.com/Eosway/lodestar/commit/e0f04b516a2c8af27955262529a72668cbb50399))
+- **narrow the public capability response**: N14 returns `CapabilitiesCatalogView` with only `tools`; `CapabilitiesView` remains an internal diagnostic shape and is no longer the `/capabilities` response ([0d68c69](https://github.com/Eosway/lodestar/commit/0d68c694a855310673bbe3e7f3bf2da6f1c795d1))
+
+### Features
+
+- add the runtime v0.4 contract types and vocabularies: run, operation, wait, decision, input and session views, v2 event payloads, HTTP DTOs and wait wire-error codes ([61c0e89](https://github.com/Eosway/lodestar/commit/61c0e8905e88688299f40d4db5c8e8c3e5c17860))
+- add `OPERATION_OUTCOME_UNKNOWN` as a task-level outcome code that is never automatically retried ([61c0e89](https://github.com/Eosway/lodestar/commit/61c0e8905e88688299f40d4db5c8e8c3e5c17860))
+- accept an optional `businessFailure` declaration (`httpStatuses`/`when`) on HTTP binding schemas ([61c0e89](https://github.com/Eosway/lodestar/commit/61c0e8905e88688299f40d4db5c8e8c3e5c17860))
+- add W6 product conversation DTOs (summary, detail, list, create, rename and archive) and `CapabilitiesCatalogView` ([0d68c69](https://github.com/Eosway/lodestar/commit/0d68c694a855310673bbe3e7f3bf2da6f1c795d1))
+
+### Release notes and migration
+
+- **Database**: v0.4 runtime state lives in new `runtime_*` tables. The five legacy 0.3.8 tables are frozen read-only: not written, not migrated and not deleted. Pre-W6 runtime conversation rows have `origin='internal'`; they are hidden but retained. `runtime_conversations` only adds three columns — `title`, `archived_at` and `origin` — idempotently, without rebuilding the table, `UPDATE`-ing old rows or changing `journal_mode`.
+- **HTTP and clients**: only N1–N14 are served; the legacy `/capabilities`, legacy conversation/run/approval/form routes and old runIds are no longer served and return 404. `/capabilities` returns the N14 minimal catalog. `@eosway/lodestar-client` and `@eosway/lodestar-vue` must be upgraded with the kernel in the same batch; the old 0.3.8 panel and old runtime state are incompatible. Panel migration is tracked separately in `v40-post-panel`.
+- **Rollback**: stop the service and back up the database (including `-wal` and `-shm`, or use `VACUUM INTO`) before upgrading; to roll back, revert the whole batch and restore the backup. Legacy 0.3.8 data is not modified by the upgrade.
+- **B-69 SSE fix (private `apps/server` host, included in the v0.4.0 line)**: after assistant deltas are fully redacted, large redacted messages are split into `message.delta` frames within `MAX_DELTA_BYTES` instead of losing streaming ([a080af9](https://github.com/Eosway/lodestar/commit/a080af9cac5eb21a28ae6705486d8a609720f387)). The complete text remains available through `message.completed`/N9. There is no token-level real-time streaming. This host package is private and is not part of any publishable tarball.
+
+### Known limitations in 0.4.0
+
+- **Automatic context compression is not wired**: the persistent compression model, coverage validation and projection exist, but long context explicitly returns `CONTEXT_OVERFLOW` and is not auto-summarized. Do not claim the context-compression goal is complete.
+- **Capabilities consumption is not closed**: the N14 minimal tool catalog and `client.capabilities()` are restored, but `lodestar-vue` does not consume it and the panel repo still pins 0.3.8. The original missing authoritative Chinese tool names and form schema issue closes only after `v40-post-panel`; it is a follow-up delivery, not solved here.
+- **Keyless queued runs are memory-bound**: a queued run with `conversationId` but no idempotency key is only bound in coordinator memory. Before activation it does not appear in N12/`activeRunId`, and it may become undiscoverable or unowned after a refresh or crash. Follow-up work will require idempotency keys or persistent bindings for all queued runs.
+- **Real environments are unverified**: acceptance is sandboxed and scripted (scripted model, fake business backend, temporary SQLite, real HTTP/client; Vue is Node-driven hooks without a real browser DOM). Real models, real business backends and real browser DOM are not verified. The v0.4.0 conclusion is only "sandboxed/scripted acceptance passed", not "production behavior verified".
+- **Usage is deferred**: usage DTOs, accumulation and queries are not implemented in 0.4.0 and are deferred to v0.4.1; do not claim usage statistics are available.
+- **Legacy conversations and panel**: old 0.3.8 conversations are not displayed, migrated or deleted; the panel repo still pins 0.3.8 and migration is tracked in `v40-post-panel`, not blocking 0.4.0.
+
 ## [0.3.8](https://github.com/Eosway/lodestar/compare/lodestar-spec@0.3.6...lodestar-spec@0.3.8) (2026-12-17)
 
 _`ERROR_CODES` grows by `CONFIRMATION_SUPERSEDED` (HTTP 409): the terminal outcome for a pending call replaced by a newer form submission. The `function_call_output` payload whitelist now accepts `missing` — the list of required arguments a schema violation left unfilled, so a refreshed conversation can rebuild the form._

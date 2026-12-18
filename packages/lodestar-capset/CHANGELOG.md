@@ -1,5 +1,31 @@
 # Changelog
 
+## [0.4.0](https://github.com/Eosway/lodestar/compare/lodestar-capset@0.3.8...lodestar-capset@0.4.0) (2026-12-18)
+
+_`@eosway/lodestar-capset` 0.4.0 adds an optional `businessFailure` declaration to HTTP tool bindings so write tools can state deterministic business-failure evidence. The field is additive: assets that do not declare it load unchanged and are treated as having no declared failure evidence. The package ships as part of the lockstep v0.4.0 release (runtime refactor W0–W5e, W6 product conversation surface and B-69 redacted-delta chunking)._
+
+**中文摘要**：`@eosway/lodestar-capset` 0.4.0 为 HTTP 工具绑定新增可选的 `businessFailure` 声明，用于声明写操作可判定的业务失败证据；该字段为加性变更，既有未声明资产加载行为不变。本包随六包同步发布，整条版本线包含 W0–W5e 运行层重构、W6 产品面与 B-69 分块修复。
+
+### Features
+
+- add `BusinessFailureDeclaration` and optional `HttpRequestSpec.businessFailure` so write tools can declare deterministic business-failure evidence through `httpStatuses` and/or `when` ([20fc143](https://github.com/Eosway/lodestar/commit/20fc14327d6c754acdc4a5489dd28f74e82b6bd5))
+
+### Release notes and migration
+
+- **Database**: v0.4 runtime state lives in new `runtime_*` tables. The five legacy 0.3.8 tables are frozen read-only: not written, not migrated and not deleted. Pre-W6 runtime conversation rows have `origin='internal'`; they are hidden but retained. `runtime_conversations` only adds three columns — `title`, `archived_at` and `origin` — idempotently, without rebuilding the table, `UPDATE`-ing old rows or changing `journal_mode`.
+- **HTTP and clients**: only N1–N14 are served; the legacy `/capabilities`, legacy conversation/run/approval/form routes and old runIds are no longer served and return 404. `/capabilities` returns the N14 minimal catalog. `@eosway/lodestar-client` and `@eosway/lodestar-vue` must be upgraded with the kernel in the same batch; the old 0.3.8 panel and old runtime state are incompatible. Panel migration is tracked separately in `v40-post-panel`.
+- **Rollback**: stop the service and back up the database (including `-wal` and `-shm`, or use `VACUUM INTO`) before upgrading; to roll back, revert the whole batch and restore the backup. Legacy 0.3.8 data is not modified by the upgrade.
+- **B-69 SSE fix (private `apps/server` host, included in the v0.4.0 line)**: after assistant deltas are fully redacted, large redacted messages are split into `message.delta` frames within `MAX_DELTA_BYTES` instead of losing streaming ([a080af9](https://github.com/Eosway/lodestar/commit/a080af9cac5eb21a28ae6705486d8a609720f387)). The complete text remains available through `message.completed`/N9. There is no token-level real-time streaming. This host package is private and is not part of any publishable tarball.
+
+### Known limitations in 0.4.0
+
+- **Automatic context compression is not wired**: the persistent compression model, coverage validation and projection exist, but long context explicitly returns `CONTEXT_OVERFLOW` and is not auto-summarized. Do not claim the context-compression goal is complete.
+- **Capabilities consumption is not closed**: the N14 minimal tool catalog and `client.capabilities()` are restored, but `lodestar-vue` does not consume it and the panel repo still pins 0.3.8. The original missing authoritative Chinese tool names and form schema issue closes only after `v40-post-panel`; it is a follow-up delivery, not solved here.
+- **Keyless queued runs are memory-bound**: a queued run with `conversationId` but no idempotency key is only bound in coordinator memory. Before activation it does not appear in N12/`activeRunId`, and it may become undiscoverable or unowned after a refresh or crash. Follow-up work will require idempotency keys or persistent bindings for all queued runs.
+- **Real environments are unverified**: acceptance is sandboxed and scripted (scripted model, fake business backend, temporary SQLite, real HTTP/client; Vue is Node-driven hooks without a real browser DOM). Real models, real business backends and real browser DOM are not verified. The v0.4.0 conclusion is only "sandboxed/scripted acceptance passed", not "production behavior verified".
+- **Usage is deferred**: usage DTOs, accumulation and queries are not implemented in 0.4.0 and are deferred to v0.4.1; do not claim usage statistics are available.
+- **Legacy conversations and panel**: old 0.3.8 conversations are not displayed, migrated or deleted; the panel repo still pins 0.3.8 and migration is tracked in `v40-post-panel`, not blocking 0.4.0.
+
 ## [0.3.8](https://github.com/Eosway/lodestar/compare/lodestar-capset@0.3.6...lodestar-capset@0.3.8) (2026-12-17)
 
 _No public changes this cycle: the capability assets and the tool declaration types in capset's `src/` are untouched since 0.3.6, and capset republishes at 0.3.8 only to keep the six-package line in lockstep._

@@ -1,5 +1,40 @@
 # Changelog
 
+## [0.4.0](https://github.com/Eosway/lodestar/compare/lodestar-client@0.3.8...lodestar-client@0.4.0) (2026-12-18)
+
+_`@eosway/lodestar-client` 0.4.0 migrates the HTTP/SSE binding to the runtime v0.4 contract, restores the W6 conversation and capability methods, and replaces legacy run/event DTOs with typed snapshots, waits, decisions, input submissions and durable run events. It ships as part of the lockstep v0.4.0 release (runtime refactor W0–W5e, W6 product conversation surface and B-69 redacted-delta chunking)._
+
+**中文摘要**：`@eosway/lodestar-client` 0.4.0 将 HTTP/SSE 绑定迁移到运行时 v0.4 契约，恢复 W6 会话与能力目录方法，并以新的快照、等待、裁决、补参提交与持久事件类型替换旧运行接口。本包随六包同步发布，整条版本线包含 W0–W5e 运行层重构、W6 产品面与 B-69 分块修复。
+
+### ⚠ BREAKING CHANGES
+
+- **migrate the client API to runtime v0.4**: `createRun` now takes a `CreateRunRequest` instead of a bare string and accepts `idempotencyKey`; `cancelRun` returns `CancelRunResponse`; `getRun` returns `RunView`; `findRunByIdempotencyKey` returns `CreateRunResponse`; `getRunInvocations` returns operation views; `getRunEvents` returns `RunEvent[]`; `listRuns` is removed; and `capabilities()` returns the minimal `CapabilitiesCatalogView` ([f55cb42](https://github.com/Eosway/lodestar/commit/f55cb42d059a50d8fd41b701b92052d07f89b22e))
+- **key approvals and forms by run and wait**: `decideApproval(runId, waitId, { decision })` and `submitForm(runId, waitId, { inputVersion, values, idempotencyKey? })` replace the conversation-scoped form submission; `subscribeEvents` now exposes v2 cursors (`EventCursor`, `snapshotLastEventSeq`, `alignTo`), persistent `onEvent`, transient `onDelta` and `onEnd`. Legacy run/event/terminal DTOs and v1 SSE shapes are removed ([f55cb42](https://github.com/Eosway/lodestar/commit/f55cb42d059a50d8fd41b701b92052d07f89b22e))
+- **replace the wire error vocabulary**: `WIRE_ERROR_CODES` now carries the 30-code v0.4 set, including wait/decision/input errors and conversation lifecycle/conflict errors; legacy wire codes are removed ([67167d7](https://github.com/Eosway/lodestar/commit/67167d7c0bd731bd1cf2fcb1f44c0fd14cdd6ad0), [c966b1c](https://github.com/Eosway/lodestar/commit/c966b1ce990f8394339b91c7caea668bb538561f), [881976c](https://github.com/Eosway/lodestar/commit/881976c0015fea200e5e53fc29f87b5c5b900234))
+
+### Features
+
+- add typed v0.4 HTTP and SSE bindings for runs, snapshots, waits, decisions, input submissions and durable run events, including reconnect and snapshot-cursor deduplication ([f55cb42](https://github.com/Eosway/lodestar/commit/f55cb42d059a50d8fd41b701b92052d07f89b22e))
+- expose wait/decision/input wire error codes for the v0.4 boundary ([67167d7](https://github.com/Eosway/lodestar/commit/67167d7c0bd731bd1cf2fcb1f44c0fd14cdd6ad0))
+- restore W6 product conversation and capability bindings: `capabilities()`, create/list/get/rename/archive conversation, `listConversationItems` backed by the N9 entries page, and `{ limit, includeArchived }` list options ([03352db](https://github.com/Eosway/lodestar/commit/03352db41e46c2dfa1b1587de74f4139a2edb38c))
+- add conversation lifecycle and conflict wire error codes (`invalid_title`, `invalid_body`, `invalid_archived`, `invalid_include_archived`, `conversation_busy`, `conversation_archived`) ([881976c](https://github.com/Eosway/lodestar/commit/881976c0015fea200e5e53fc29f87b5c5b900234), [c966b1c](https://github.com/Eosway/lodestar/commit/c966b1ce990f8394339b91c7caea668bb538561f))
+
+### Release notes and migration
+
+- **Database**: v0.4 runtime state lives in new `runtime_*` tables. The five legacy 0.3.8 tables are frozen read-only: not written, not migrated and not deleted. Pre-W6 runtime conversation rows have `origin='internal'`; they are hidden but retained. `runtime_conversations` only adds three columns — `title`, `archived_at` and `origin` — idempotently, without rebuilding the table, `UPDATE`-ing old rows or changing `journal_mode`.
+- **HTTP and clients**: only N1–N14 are served; the legacy `/capabilities`, legacy conversation/run/approval/form routes and old runIds are no longer served and return 404. `/capabilities` returns the N14 minimal catalog. `@eosway/lodestar-client` and `@eosway/lodestar-vue` must be upgraded with the kernel in the same batch; the old 0.3.8 panel and old runtime state are incompatible. Panel migration is tracked separately in `v40-post-panel`.
+- **Rollback**: stop the service and back up the database (including `-wal` and `-shm`, or use `VACUUM INTO`) before upgrading; to roll back, revert the whole batch and restore the backup. Legacy 0.3.8 data is not modified by the upgrade.
+- **B-69 SSE fix (private `apps/server` host, included in the v0.4.0 line)**: after assistant deltas are fully redacted, large redacted messages are split into `message.delta` frames within `MAX_DELTA_BYTES` instead of losing streaming ([a080af9](https://github.com/Eosway/lodestar/commit/a080af9cac5eb21a28ae6705486d8a609720f387)). The complete text remains available through `message.completed`/N9. There is no token-level real-time streaming. This host package is private and is not part of any publishable tarball.
+
+### Known limitations in 0.4.0
+
+- **Automatic context compression is not wired**: the persistent compression model, coverage validation and projection exist, but long context explicitly returns `CONTEXT_OVERFLOW` and is not auto-summarized. Do not claim the context-compression goal is complete.
+- **Capabilities consumption is not closed**: the N14 minimal tool catalog and `client.capabilities()` are restored, but `lodestar-vue` does not consume it and the panel repo still pins 0.3.8. The original missing authoritative Chinese tool names and form schema issue closes only after `v40-post-panel`; it is a follow-up delivery, not solved here.
+- **Keyless queued runs are memory-bound**: a queued run with `conversationId` but no idempotency key is only bound in coordinator memory. Before activation it does not appear in N12/`activeRunId`, and it may become undiscoverable or unowned after a refresh or crash. Follow-up work will require idempotency keys or persistent bindings for all queued runs.
+- **Real environments are unverified**: acceptance is sandboxed and scripted (scripted model, fake business backend, temporary SQLite, real HTTP/client; Vue is Node-driven hooks without a real browser DOM). Real models, real business backends and real browser DOM are not verified. The v0.4.0 conclusion is only "sandboxed/scripted acceptance passed", not "production behavior verified".
+- **Usage is deferred**: usage DTOs, accumulation and queries are not implemented in 0.4.0 and are deferred to v0.4.1; do not claim usage statistics are available.
+- **Legacy conversations and panel**: old 0.3.8 conversations are not displayed, migrated or deleted; the panel repo still pins 0.3.8 and migration is tracked in `v40-post-panel`, not blocking 0.4.0.
+
 ## [0.3.8](https://github.com/Eosway/lodestar/compare/lodestar-client@0.3.7...lodestar-client@0.3.8) (2026-12-17)
 
 _No public changes this cycle: client's source is identical to 0.3.7, and it is republished at 0.3.8 simply to keep all six packages on one version line._

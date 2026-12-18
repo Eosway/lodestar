@@ -1,5 +1,47 @@
 # Changelog
 
+## [0.4.0](https://github.com/Eosway/lodestar/compare/lodestar-runtime@0.3.8...lodestar-runtime@0.4.0) (2026-12-18)
+
+_`@eosway/lodestar-runtime` 0.4.0 is the runtime refactor release: it replaces legacy agent-loop assembly and the v1 confirmation-token path with a persistent session-entry domain and projection, an `AgentSliceDriver` dispatch port, operation proof v2, governance boundary/eligibility checks and deterministic failure classification, while keeping `runTool` as the only write path. It also upgrades `pi-agent-core` and `pi-ai` to 1.10.0. The lockstep release line adds the W6 product conversation surface in the private host and bindings, and the B-69 redacted-delta chunking fix._
+
+**中文摘要**：`@eosway/lodestar-runtime` 0.4.0 完成运行层重构：以持久会话条目域与上下文投影、`AgentSliceDriver` 分发端口、v2 操作证明、治理边界/资格校验与确定性失败分类替代旧循环装配与 v1 确认令牌，`runTool` 仍是唯一写入路径，并将 `pi-agent-core`/`pi-ai` 升到 1.10.0。整条版本线包含私有宿主与绑定层的 W6 产品面以及 B-69 分块修复。
+
+### ⚠ BREAKING CHANGES
+
+- **retire the legacy loop, stream and tool-details exports**: the `loop/*` assembly helpers (`toModelItems`, `createAgent`, `toAgentTool`, `projectToolResult`, `clampToolResult`), `stream/translate` (`EventTranslator`), `stream/frame` (`toSseFrame`, `SSE_HEARTBEAT`) and `tool-details` (`readAgentToolDetails`, `AgentToolResultDetails`) are removed from the runtime root. `RuntimeContext` drops `RuntimeTask`, `ApprovalRequester`, `ToolCallRecorder`, `ToolResultRecorder` and the `approvalRequester`/`toolCallRecorder`/`toolResultRecorder` seams ([e0f04b5](https://github.com/Eosway/lodestar/commit/e0f04b516a2c8af27955262529a72668cbb50399))
+- **replace confirmation tokens with operation proof v2**: `ToolCall.confirmationToken` is replaced by `operationProof`/`operationProofBinding`; the v1 `signConfirmation`, `verifyConfirmation` and their binding/verdict types are removed (`confirmationArgsDigest`, secret validation and expiry remain). `runTool` now verifies an HMAC proof bound to `operationId`, `inputVersion`, `argsDigest`, `decisionId`, `actorId` and `exp` through the governance chain ([20fc143](https://github.com/Eosway/lodestar/commit/20fc14327d6c754acdc4a5489dd28f74e82b6bd5), [e0f04b5](https://github.com/Eosway/lodestar/commit/e0f04b516a2c8af27955262529a72668cbb50399))
+
+### Features
+
+- add the persistent session-entry domain, field-sensitivity/forbidden-field guards, entry sanitization and byte limits. Add summary-coverage validation and pure context projection with summary boundaries, system-revision diffs and projection byte measurement; `redact` accepts `secretValues`, `secretKeys` and `maxBytes` ([2b02c40](https://github.com/Eosway/lodestar/commit/2b02c40e410c22070a13a42c72aeff8b32992604))
+- add `AgentSliceDriver` and the frozen dispatch port: `OperationDispatchRequest` carries only `operationId` and `inputVersion`, results have exclusive succeeded/failed(outbound)/unknown/not_dispatched arms, and `createAutoToolBoundary` separates automatic tool batches from host-required ones ([09cb739](https://github.com/Eosway/lodestar/commit/09cb7396a8279e1cfa840a261b6755b065f6a85e))
+- add a transient delta observer to `AgentSliceDriver` so message deltas are observed without entering durable session or event storage ([42305f2](https://github.com/Eosway/lodestar/commit/42305f235753429a07b0f20e309d0e5d27f03f67))
+- add operation proof v2 with signing, expiry reading and verification, plus eligibility checks for issuing and accepting a proof only for the approved operation/input version or earlier immutable decisions ([20fc143](https://github.com/Eosway/lodestar/commit/20fc14327d6c754acdc4a5489dd28f74e82b6bd5))
+- add `createGovernedToolBoundary`, which binds each model call to an operation created in the current run and hands any human-boundary batch to the host, and deterministic dispatch classification: outbound writes without declared `businessFailure` evidence become `unknown(outbound:true)` and are never auto-resent ([20fc143](https://github.com/Eosway/lodestar/commit/20fc14327d6c754acdc4a5489dd28f74e82b6bd5))
+- upgrade `@earendil-works/pi-agent-core` and `@earendil-works/pi-ai` from 1.8.0 to 1.10.0 ([3ed501f](https://github.com/Eosway/lodestar/commit/3ed501fb631e2da08351a2cf9e1982aea094c1db))
+
+### Bug Fixes
+
+- expose structured model error metadata (`kind`: `auth`, `rate_limit`, `unavailable`, `timeout`, `other`) on driver results ([922b43e](https://github.com/Eosway/lodestar/commit/922b43e7723baefec80622d68dfdc90215f961c5))
+- tighten operation dispatch result validation so a malformed port result cannot be accepted as a valid outcome ([2e6ff90](https://github.com/Eosway/lodestar/commit/2e6ff905439b7075116d2f0b0388e9970c0b6d08))
+- bind transient delta ids to the assistant entries that produced them ([f528048](https://github.com/Eosway/lodestar/commit/f528048d3394bab1bcba4b08f66210a7eb313f73))
+
+### Release notes and migration
+
+- **Database**: v0.4 runtime state lives in new `runtime_*` tables. The five legacy 0.3.8 tables are frozen read-only: not written, not migrated and not deleted. Pre-W6 runtime conversation rows have `origin='internal'`; they are hidden but retained. `runtime_conversations` only adds three columns — `title`, `archived_at` and `origin` — idempotently, without rebuilding the table, `UPDATE`-ing old rows or changing `journal_mode`.
+- **HTTP and clients**: only N1–N14 are served; the legacy `/capabilities`, legacy conversation/run/approval/form routes and old runIds are no longer served and return 404. `/capabilities` returns the N14 minimal catalog. `@eosway/lodestar-client` and `@eosway/lodestar-vue` must be upgraded with the kernel in the same batch; the old 0.3.8 panel and old runtime state are incompatible. Panel migration is tracked separately in `v40-post-panel`.
+- **Rollback**: stop the service and back up the database (including `-wal` and `-shm`, or use `VACUUM INTO`) before upgrading; to roll back, revert the whole batch and restore the backup. Legacy 0.3.8 data is not modified by the upgrade.
+- **B-69 SSE fix (private `apps/server` host, included in the v0.4.0 line)**: after assistant deltas are fully redacted, large redacted messages are split into `message.delta` frames within `MAX_DELTA_BYTES` instead of losing streaming ([a080af9](https://github.com/Eosway/lodestar/commit/a080af9cac5eb21a28ae6705486d8a609720f387)). The complete text remains available through `message.completed`/N9. There is no token-level real-time streaming. This host package is private and is not part of any publishable tarball.
+
+### Known limitations in 0.4.0
+
+- **Automatic context compression is not wired**: the persistent compression model, coverage validation and projection exist, but long context explicitly returns `CONTEXT_OVERFLOW` and is not auto-summarized. Do not claim the context-compression goal is complete.
+- **Capabilities consumption is not closed**: the N14 minimal tool catalog and `client.capabilities()` are restored, but `lodestar-vue` does not consume it and the panel repo still pins 0.3.8. The original missing authoritative Chinese tool names and form schema issue closes only after `v40-post-panel`; it is a follow-up delivery, not solved here.
+- **Keyless queued runs are memory-bound**: a queued run with `conversationId` but no idempotency key is only bound in coordinator memory. Before activation it does not appear in N12/`activeRunId`, and it may become undiscoverable or unowned after a refresh or crash. Follow-up work will require idempotency keys or persistent bindings for all queued runs.
+- **Real environments are unverified**: acceptance is sandboxed and scripted (scripted model, fake business backend, temporary SQLite, real HTTP/client; Vue is Node-driven hooks without a real browser DOM). Real models, real business backends and real browser DOM are not verified. The v0.4.0 conclusion is only "sandboxed/scripted acceptance passed", not "production behavior verified".
+- **Usage is deferred**: usage DTOs, accumulation and queries are not implemented in 0.4.0 and are deferred to v0.4.1; do not claim usage statistics are available.
+- **Legacy conversations and panel**: old 0.3.8 conversations are not displayed, migrated or deleted; the panel repo still pins 0.3.8 and migration is tracked in `v40-post-panel`, not blocking 0.4.0.
+
 ## [0.3.8](https://github.com/Eosway/lodestar/compare/lodestar-runtime@0.3.6...lodestar-runtime@0.3.8) (2026-12-17)
 
 _`precheckCall` now runs the deterministic authorization, state and argument checks before any confirmation card is requested, so a call bound to fail falls through to its normal failure path. Behaviour changes: a permission refusal no longer carries `tool.end.missing`, a call without permission no longer produces an approval card, and the schema-check detail key is renamed `details.missing` → `details.missingArgs` (the public `tool.end.missing` field is unchanged). The tool result recorder also accepts an optional eighth parameter carrying the missing argument list._
