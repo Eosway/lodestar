@@ -58,9 +58,21 @@ await check('spec: 发布的 tool schema 里审计只剩 logInput/logOutput（au
   assert.equal(audit.required, undefined, '$defs.audit 不应有 required：读类不强制表态')
 })
 
-await check('core: 治理两段式可调用', () => {
-  assert.equal(typeof core.authorize, 'function')
-  assert.equal(typeof core.compose, 'function')
+await check('core: 授权与断言求值函数可调用，已退役的 compose 不再导出', () => {
+  for (const name of ['authorize', 'deny', 'evaluateAssertion', 'safeAssertion', 'resolvePath']) {
+    assert.equal(typeof core[name], 'function', `${name} 不是函数`)
+  }
+  // 0.4.0 起组合判定收回运行时内部治理，core 只发布授权与断言求值原语。
+  assert.equal('compose' in core, false, 'compose 已在 0.4.0 退役，不应再从 core 导出')
+  assert.deepEqual(
+    core.authorize({
+      actor: { id: 'u-core', permissions: ['smoke:read'] },
+      tool: { name: 'smoke.query', permissions: ['smoke:read'], riskLevel: 'R0' },
+    }),
+    { ok: true }
+  )
+  assert.equal(core.evaluateAssertion({ code: 0 }, { path: '$.code', equals: 0 }), true)
+  assert.equal(core.safeAssertion({ code: 1 }, { path: '$.code', equals: 0 }), false)
 })
 
 await check('capset: 定义工具的三件套存在', () => {
