@@ -1739,6 +1739,152 @@ describe('W3W4 fix-1: evidence contract, atomic wait recovery, structured model 
     }
   })
 
+  it('binds and activates two keyed runs behind a waiting first run without treating queued submissions as conflicts', async () => {
+    const dbPath = tempDbPath()
+    const backend = await startBackend()
+    let markR2Started: (() => void) | undefined
+    const r2Started = new Promise<void>((resolveStarted) => {
+      markR2Started = resolveStarted
+    })
+    let markR3Started: (() => void) | undefined
+    const r3Started = new Promise<void>((resolveStarted) => {
+      markR3Started = resolveStarted
+    })
+    let releaseR2: (() => void) | undefined
+    const r2Gate = new Promise<void>((resolveGate) => {
+      releaseR2 = resolveGate
+    })
+    let releaseR3: (() => void) | undefined
+    const r3Gate = new Promise<void>((resolveGate) => {
+      releaseR3 = resolveGate
+    })
+    let callIndex = 0
+    const heldStream: StreamFn = (model) => {
+      callIndex += 1
+      const call = callIndex
+      const stream = createAssistantMessageEventStream()
+      if (call === 1) {
+        const message = assistantMessage(model, [{ type: 'toolCall', id: 'call_h01_r1', name: 'device.add', arguments: { deviceId: 'd1' } }], 'toolUse')
+        stream.push({ type: 'start', partial: message })
+        stream.push({ type: 'done', reason: 'toolUse', message })
+        return stream
+      }
+      if (call === 2) {
+        const message = assistantMessage(model, [{ type: 'text', text: 'R1 done.' }], 'stop')
+        stream.push({ type: 'start', partial: message })
+        stream.push({ type: 'done', reason: 'stop', message })
+        return stream
+      }
+      if (call === 3) {
+        const message = assistantMessage(model, [{ type: 'text', text: 'R2 done.' }], 'stop')
+        stream.push({ type: 'start', partial: message })
+        markR2Started?.()
+        void r2Gate.then(() => stream.push({ type: 'done', reason: 'stop', message }))
+        return stream
+      }
+      if (call === 4) {
+        const message = assistantMessage(model, [{ type: 'text', text: 'R3 done.' }], 'stop')
+        stream.push({ type: 'start', partial: message })
+        markR3Started?.()
+        void r3Gate.then(() => stream.push({ type: 'done', reason: 'stop', message }))
+        return stream
+      }
+      const errorMessage = assistantMessage(model, [], 'error')
+      stream.push({ type: 'start', partial: errorMessage })
+      stream.push({ type: 'error', reason: 'error', error: errorMessage })
+      return stream
+    }
+    const rec = recoveryCoordinator(dbPath, backend.baseUrl, [], registry(), heldStream)
+    try {
+      ensureProductConversation(rec.store, 'conv_h01_three')
+      const first = rec.waits.submitRun(IDENTITY, { input: 'R1 input', conversationId: 'conv_h01_three' }, 'key_h01_r1')
+      expect(first.status).toBe(202)
+      const run1 = first.body.runId
+      const wait = await until(() => rec.store.listWaits(ACTOR, run1).find((item) => item.status === 'open'))
+      expect(wait.kind).toBe('approval')
+      expect(rec.store.getConversationDetail(ACTOR, 'conv_h01_three').conversation.activeRunId).toBe(run1)
+      const second = rec.waits.submitRun(IDENTITY, { input: 'R2 input', conversationId: 'conv_h01_three' }, 'key_h01_r2')
+      const third = rec.waits.submitRun(IDENTITY, { input: 'R3 input', conversationId: 'conv_h01_three' }, 'key_h01_r3')
+      expect(second.status).toBe(202)
+      expect(third.status).toBe(202)
+      const run2 = second.body.runId
+      const run3 = third.body.runId
+      expect(new Set([run1, run2, run3]).size).toBe(3)
+      expect(rec.store.getConversationDetail(ACTOR, 'conv_h01_three').conversation.activeRunId).toBe(run1)
+      const raw = new DatabaseSync(dbPath)
+      try {
+        const rows = raw.prepare('SELECT id, conversation_id, status FROM runtime_runs WHERE id IN (?, ?, ?)').all(run1, run2, run3) as unknown as Array<{
+          id: string
+          conversation_id: string | null
+          status: string
+        }>
+        expect(rows.sort((a, b) => a.id.localeCompare(b.id))).toEqual(
+          [
+            { id: run1, conversation_id: 'conv_h01_three', status: 'waiting' },
+            { id: run2, conversation_id: null, status: 'queued' },
+            { id: run3, conversation_id: null, status: 'queued' },
+          ].sort((a, b) => a.id.localeCompare(b.id))
+        )
+      } finally {
+        raw.close()
+      }
+
+      const decided = await rec.waits.decide(IDENTITY, run1, wait.id, { decision: 'approve' })
+      expect(decided.status).toBe(201)
+      const final1 = await waitForRun(rec.coordinator, run1)
+      expect(final1).toMatchObject({ status: 'completed', answer: 'R1 done.' })
+      await r2Started
+      expect(rec.store.getConversationDetail(ACTOR, 'conv_h01_three').conversation.activeRunId).toBe(run2)
+      releaseR2?.()
+      const final2 = await waitForRun(rec.coordinator, run2)
+      expect(final2).toMatchObject({ status: 'completed', answer: 'R2 done.', conversationId: 'conv_h01_three' })
+      await r3Started
+      expect(rec.store.getConversationDetail(ACTOR, 'conv_h01_three').conversation.activeRunId).toBe(run3)
+      releaseR3?.()
+      const final3 = await waitForRun(rec.coordinator, run3)
+      expect(final3).toMatchObject({ status: 'completed', answer: 'R3 done.', conversationId: 'conv_h01_three' })
+      expect(rec.store.getConversationDetail(ACTOR, 'conv_h01_three').conversation).not.toHaveProperty('activeRunId')
+
+      for (const [runId, expected] of [
+        [run1, final1],
+        [run2, final2],
+        [run3, final3],
+      ] as const) {
+        expect(rec.store.getRun(ACTOR, runId)).toEqual(expected)
+        expect(rec.store.getRun(ACTOR, runId).status).not.toBe('failed')
+        expect(rec.store.getRun(ACTOR, runId).failure).toBeUndefined()
+      }
+      expect(rec.store.findRunSubmission(ACTOR, 'key_h01_r1')).toMatchObject({ runId: run1, conversationId: 'conv_h01_three' })
+      expect(rec.store.findRunSubmission(ACTOR, 'key_h01_r2')).toMatchObject({ runId: run2, conversationId: 'conv_h01_three' })
+      expect(rec.store.findRunSubmission(ACTOR, 'key_h01_r3')).toMatchObject({ runId: run3, conversationId: 'conv_h01_three' })
+      const entries = rec.store.listConversationEntriesForActor(ACTOR, 'conv_h01_three', 0, 100).entries
+      expect(entries.filter((entry) => entry.kind === 'user_input').map((entry) => entry.text)).toEqual(['R1 input', 'R2 input', 'R3 input'])
+      const assistantTexts = entries
+        .filter((entry): entry is Extract<(typeof entries)[number], { kind: 'assistant_message' }> => entry.kind === 'assistant_message')
+        .map((entry) => entry.text)
+        .filter((text) => text.length > 0)
+      expect(assistantTexts).toEqual(['R1 done.', 'R2 done.', 'R3 done.'])
+      const rawAfter = new DatabaseSync(dbPath)
+      try {
+        const rows = rawAfter.prepare('SELECT id, conversation_id, status FROM runtime_runs WHERE id IN (?, ?, ?)').all(run1, run2, run3) as unknown as Array<{
+          id: string
+          conversation_id: string | null
+          status: string
+        }>
+        expect(rows).toHaveLength(3)
+        for (const row of rows) expect(row).toMatchObject({ conversation_id: 'conv_h01_three', status: 'completed' })
+      } finally {
+        rawAfter.close()
+      }
+      expect(backend.count()).toBe(1)
+    } finally {
+      releaseR2?.()
+      releaseR3?.()
+      rec.close()
+      await backend.close()
+    }
+  })
+
   it('retries unavailable structured model errors even when their text mentions an api key and classifies structured auth without retry', async () => {
     const runWith = async (
       modelError: AgentSliceModelError,

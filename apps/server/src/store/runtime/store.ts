@@ -1347,11 +1347,26 @@ class InternalStore implements RuntimeStore {
       if (row.conversation_id !== null && row.conversation_id !== conversation) {
         throw new RuntimeStoreError('invalid_input', 'run already belongs to a different conversation', { runId: id })
       }
-      const other = this.#findEarliestActiveRunId(actorId, conversation, id)
-      if (other !== undefined) throw new RuntimeStoreError('active_run_exists', 'conversation already has an active run', { conversationId: conversation })
-      const changed = this.#db
-        .prepare('UPDATE runtime_runs SET conversation_id = ?, updated_at = ? WHERE id = ? AND actor_id = ? AND conversation_id IS NULL')
-        .run(conversation, updatedAt, id, actorId)
+      // H-01：绑定冲突只看已实际绑定到同一 conversation_id 的其它非终态 run；尚未绑定的排队 submission 映射 run 不构成冲突。
+      const terminalList = RUN_TERMINAL_STATUSES.map((value) => `'${value}'`).join(', ')
+      const boundOther = this.#db
+        .prepare(
+          `SELECT id FROM runtime_runs
+           WHERE conversation_id = ? AND actor_id = ? AND id <> ? AND status NOT IN (${terminalList})
+           LIMIT 1`
+        )
+        .get(conversation, actorId, id) as unknown as { id: string } | undefined
+      if (boundOther !== undefined) throw new RuntimeStoreError('active_run_exists', 'conversation already has an active run', { conversationId: conversation })
+      let changed: { changes: number | bigint }
+      try {
+        changed = this.#db
+          .prepare('UPDATE runtime_runs SET conversation_id = ?, updated_at = ? WHERE id = ? AND actor_id = ? AND conversation_id IS NULL')
+          .run(conversation, updatedAt, id, actorId) as unknown as { changes: number | bigint }
+      } catch (error) {
+        if (isUniqueViolation(error))
+          throw new RuntimeStoreError('active_run_exists', 'conversation already has an active run', { conversationId: conversation })
+        throw error
+      }
       if (changesOf(changed) !== 1) throw new RuntimeStoreError('conflict', 'run changed before conversation binding', { runId: id })
       return this.#runViewById(id)
     })

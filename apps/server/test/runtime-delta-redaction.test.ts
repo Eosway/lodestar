@@ -1,0 +1,189 @@
+import { describe, expect, it } from 'vitest'
+import type { RedactionMaskOptions } from '@eosway/lodestar-runtime'
+import type { TransientDeltaFrame } from '@eosway/lodestar-spec'
+
+import { DeltaBus, createRedactingDeltaObserver } from '../src/run/delta-bus.js'
+import { redactText } from '../src/store/runtime/helpers.js'
+
+const ACTOR = 'actor_h02'
+const RUN = 'run_h02'
+const MESSAGE = 'entry_assistant_h02'
+const LONG_PIN = 'A1B2C3D4E5F6G7H8I9J0KLMNOPQRSTUVWXYZ'
+
+interface Harness {
+  readonly frames: TransientDeltaFrame[]
+  readonly bus: DeltaBus
+  readonly feed: (text: string) => void
+  readonly flush: () => void
+  readonly emitted: () => string
+}
+
+function harness(redaction?: RedactionMaskOptions | (() => RedactionMaskOptions)): Harness {
+  const bus = new DeltaBus()
+  const frames: TransientDeltaFrame[] = []
+  bus.subscribe(ACTOR, RUN, (frame) => frames.push(frame))
+  const observer = createRedactingDeltaObserver(bus, ACTOR, RUN, redaction)
+  return {
+    frames,
+    bus,
+    feed(text) {
+      observer.observer.onDelta({ v: 2, type: 'message.delta', runId: RUN, messageId: MESSAGE, text })
+    },
+    flush() {
+      observer.flush()
+    },
+    emitted() {
+      return frames.map((frame) => frame.text).join('')
+    },
+  }
+}
+
+function expectNoSecretPrefix(emitted: string, secret: string, arrived: number): void {
+  // 前缀必须由大写字母/数字组成，前缀普通文本为小写，避免把无关字符误当成本 secret 的前缀。
+  for (let size = 1; size <= arrived; size += 1) {
+    expect(emitted).not.toContain(secret.slice(0, size))
+  }
+}
+
+describe('runtime delta secret holdback (H-02)', () => {
+  it('never emits a prefix of a long bare secret fed one character at a time and emits only *** once complete', () => {
+    const redaction: RedactionMaskOptions = { secretValues: [LONG_PIN] }
+    const h = harness(redaction)
+    const prefix = 'naked echo: '
+    for (const ch of prefix) h.feed(ch)
+    let arrived = ''
+    for (const ch of LONG_PIN) {
+      arrived += ch
+      h.feed(ch)
+      expectNoSecretPrefix(h.emitted(), LONG_PIN, arrived.length - 1)
+      expect(h.emitted()).not.toContain(LONG_PIN)
+    }
+    // 动态 holdback 长于缩短后的 redacted 文本时，*** 延到 flush 输出，中途不得泄漏前缀。
+    expect(h.emitted()).not.toContain(LONG_PIN)
+    h.feed(' tail')
+    expect(h.emitted()).not.toContain(LONG_PIN)
+    h.flush()
+    const expected = redactText(`${prefix}${LONG_PIN} tail`, redaction)
+    expect(expected).toBe(`${prefix}*** tail`)
+    expect(h.emitted()).toBe(expected)
+    for (const frame of h.frames) {
+      expect(Object.keys(frame).sort()).toEqual(['messageId', 'runId', 'text', 'type', 'v'])
+      expect(frame.runId).toBe(RUN)
+      expect(frame.messageId).toBe(MESSAGE)
+      expect(frame.type).toBe('message.delta')
+      expect(frame.v).toBe(2)
+    }
+  })
+
+  it('never emits a prefix of a long bare secret fed in multiple chunks until the full value arrives', () => {
+    const redaction: RedactionMaskOptions = { secretValues: [LONG_PIN] }
+    const h = harness(redaction)
+    const prefix = 'chunk echo: '
+    const chunks = [prefix, LONG_PIN.slice(0, 7), LONG_PIN.slice(7, 19), LONG_PIN.slice(19, 30), LONG_PIN.slice(30)]
+    let raw = ''
+    for (const chunk of chunks) {
+      raw += chunk
+      h.feed(chunk)
+      const arrivedInsideSecret = raw.includes(prefix) ? Math.min(LONG_PIN.length, Math.max(0, raw.length - prefix.length)) : 0
+      expectNoSecretPrefix(h.emitted(), LONG_PIN, arrivedInsideSecret)
+      if (!raw.includes(LONG_PIN)) expect(h.emitted()).not.toContain(LONG_PIN.slice(0, 4))
+    }
+    h.feed(' tail')
+    h.flush()
+    expect(h.emitted()).toBe(redactText(`${prefix}${LONG_PIN} tail`, redaction))
+    expect(h.emitted()).toContain('***')
+    expect(h.emitted()).not.toContain(LONG_PIN)
+  })
+
+  it('holds labeled, short, and mixed-length secrets safely and flushes the exact redacted text', () => {
+    const shortSecret = 'Zx9'
+    const mediumSecret = 'M3D1U4MQ7W8E2R5T9Y0U'
+    const redaction: RedactionMaskOptions = { secretValues: [shortSecret, LONG_PIN, mediumSecret] }
+    const labeled = harness(redaction)
+    const labeledPrefix = 'password='
+    for (const ch of labeledPrefix) labeled.feed(ch)
+    for (const ch of LONG_PIN) {
+      labeled.feed(ch)
+      expect(labeled.emitted()).not.toContain(LONG_PIN.slice(0, 4))
+      expect(labeled.emitted()).not.toContain(LONG_PIN)
+    }
+    labeled.feed(' ok')
+    labeled.flush()
+    const labeledExpected = redactText(`${labeledPrefix}${LONG_PIN} ok`, redaction)
+    expect(labeledExpected).not.toContain(LONG_PIN)
+    expect(labeledExpected).toContain('***')
+    expect(labeled.emitted()).toBe(labeledExpected)
+
+    const bare = harness(redaction)
+    bare.feed('mixed: ')
+    let mixedRaw = 'mixed: '
+    for (let offset = 0; offset < LONG_PIN.length; offset += 1) {
+      const ch = LONG_PIN[offset] ?? ''
+      bare.feed(ch)
+      mixedRaw += ch
+      expectNoSecretPrefix(bare.emitted(), LONG_PIN, offset)
+      expect(bare.emitted()).not.toContain(LONG_PIN)
+    }
+    bare.feed(`, ${mediumSecret}, ${shortSecret} end`)
+    mixedRaw += `, ${mediumSecret}, ${shortSecret} end`
+    bare.flush()
+    const mixedExpected = redactText(mixedRaw, redaction)
+    expect(mixedExpected).toContain('***')
+    expect(mixedExpected).not.toContain(LONG_PIN)
+    expect(mixedExpected).not.toContain(mediumSecret)
+    expect(mixedExpected).not.toContain(shortSecret)
+    expect(bare.emitted()).toBe(mixedExpected)
+  })
+
+  it('keeps the ordinary 16-character holdback and incremental output when no secretValues are present', () => {
+    const h = harness()
+    const chunks = ['hello ', 'world, ', 'this is a ', 'normal streaming ', 'answer without secrets.']
+    for (const chunk of chunks) h.feed(chunk)
+    const beforeFlush = h.emitted()
+    expect(beforeFlush.length).toBeGreaterThan(0)
+    expect(beforeFlush.length).toBeLessThan(chunks.join('').length)
+    expect(h.frames.length).toBeGreaterThan(1)
+    h.flush()
+    expect(h.emitted()).toBe(chunks.join(''))
+  })
+
+  it('does not treat literal *** inside a secret prefix as a completed mask boundary', () => {
+    const secret = 'ABC***DEFGHIJKLMNOPQRSTUVWXYZ'
+    const redaction: RedactionMaskOptions = { secretValues: [secret] }
+    const h = harness(redaction)
+    h.feed('secret: ')
+    let arrived = ''
+    for (const ch of secret) {
+      arrived += ch
+      h.feed(ch)
+      expectNoSecretPrefix(h.emitted(), secret, arrived.length - 1)
+      expect(h.emitted()).not.toContain(secret)
+      if (arrived === 'ABC***') expect(h.emitted()).not.toContain(arrived)
+    }
+    expect(h.emitted()).not.toContain('ABC***')
+    h.feed(' done')
+    h.flush()
+    const expected = redactText(`secret: ${secret} done`, redaction)
+    expect(expected).toBe('secret: *** done')
+    expect(h.emitted()).toBe(expected)
+  })
+
+  it('does not release text past literal *** in ordinary content while a secret is incomplete', () => {
+    const redaction: RedactionMaskOptions = { secretValues: [LONG_PIN] }
+    const h = harness(redaction)
+    h.feed('marker *** ordinary ')
+    let arrived = ''
+    for (const ch of LONG_PIN) {
+      arrived += ch
+      h.feed(ch)
+      expectNoSecretPrefix(h.emitted(), LONG_PIN, arrived.length - 1)
+      expect(h.emitted()).not.toContain(LONG_PIN)
+      expect(h.emitted().length).toBeLessThanOrEqual('marker *** ordinary '.length)
+    }
+    h.feed(' end')
+    h.flush()
+    const expected = redactText(`marker *** ordinary ${LONG_PIN} end`, redaction)
+    expect(expected).toBe('marker *** ordinary *** end')
+    expect(h.emitted()).toBe(expected)
+  })
+})

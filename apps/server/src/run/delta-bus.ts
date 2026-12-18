@@ -70,8 +70,14 @@ export class DeltaBus {
 const STABLE_TAIL_HOLD_BACK = 16
 const SENSITIVE_MARKER = /(?:Bearer|password|passwd|passcode|secret|token|api[_-]?key|authorization|cookie|密码|口令|密钥|秘钥|私钥|凭据|凭证|令牌)/gi
 
-function stableRedactedPrefix(redacted: string): string {
-  let cut = Math.max(0, redacted.length - STABLE_TAIL_HOLD_BACK)
+function stableRedactedPrefix(redacted: string, redaction: RedactionMaskOptions): string {
+  let longestSecret = 0
+  for (const value of redaction.secretValues ?? []) {
+    if (typeof value === 'string' && value.length > longestSecret) longestSecret = value.length
+  }
+  // H-02：裸回显的 secretValues 完整匹配前不能把任何前缀移出 holdback；长度按 redactText 使用的 UTF-16 计量。
+  const holdBack = Math.max(STABLE_TAIL_HOLD_BACK, longestSecret - 1)
+  let cut = Math.max(0, redacted.length - holdBack)
   SENSITIVE_MARKER.lastIndex = 0
   let match = SENSITIVE_MARKER.exec(redacted)
   while (match !== null) {
@@ -114,9 +120,13 @@ export function createRedactingDeltaObserver(bus: DeltaBus, actorId: string, run
   let activeMessageId: string | undefined
 
   const emitStable = (state: MessageDeltaState, final: boolean): void => {
-    const redacted = redactText(state.raw, resolveRedaction())
-    const stable = final ? redacted : stableRedactedPrefix(redacted)
-    if (!stable.startsWith(state.emitted) || stable.length <= state.emitted.length) return
+    const redaction = resolveRedaction()
+    const redacted = redactText(state.raw, redaction)
+    if (!redacted.startsWith(state.emitted)) return
+    // H-02：不能从 redacted 里搜索 `***` 推断脱敏边界（字面/未完成 secret 也可能含 `***`）；
+    // 非 final 只发动态 holdback 下的稳定前缀，需要截断 secret 的尾部延到 flush 完整输出。
+    const stable = final ? redacted : stableRedactedPrefix(redacted, redaction)
+    if (stable.length <= state.emitted.length) return
     const text = stable.slice(state.emitted.length)
     state.emitted = stable
     const frame: TransientDeltaFrame = {
