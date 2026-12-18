@@ -16,7 +16,7 @@ import {
   type SessionEntryDraft,
 } from '../src/store/index.js'
 import { DatabaseLockedError, acquireDatabaseLock } from '../src/db-lock.js'
-import { initSchema } from '../src/store/sqlite/schema.js'
+import { createLegacySchema } from './helpers/legacy-db.js'
 
 const ACTOR = 'actor_a'
 const OTHER = 'actor_b'
@@ -118,11 +118,9 @@ describe('runtime store: schema isolation, lock and reopen', () => {
     const CANARY = 'LegacyCanary#1'
     const OUT_CANARY = 'LegacyOutCanary#1'
 
-    // 用旧 schema 模块构造 0.3.x 形状旧库并灌入数据（含 items.payload.arguments 原文金丝雀）
+    // 用测试内旧 DDL 夹具构造 0.3.x 形状旧库并灌入数据（含 items.payload.arguments 原文金丝雀）
     const seed = new DatabaseSync(path)
-    initSchema(seed, 5000, () => {
-      throw new Error('onDestructive must never be called by runtime store open')
-    })
+    createLegacySchema(seed)
     seed.exec(`INSERT INTO conversations (id, actor_id, title, created_at) VALUES ('legacy-conv', 'legacy-actor', '旧会话', '2025-01-01T00:00:00.000Z')`)
     seed.exec(
       `INSERT INTO runs (id, conversation_id, actor_id, status, created_at) VALUES ('legacy-run-1', 'legacy-conv', 'legacy-actor', 'running', '2025-01-01T00:00:00.000Z')`

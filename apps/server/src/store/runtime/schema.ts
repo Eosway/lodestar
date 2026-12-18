@@ -21,7 +21,7 @@ import { TOOL_EVIDENCE_KINDS } from './types.js'
  * W1c：运行时聚合存储的独立新迁移。
  *
  * 只做 `CREATE TABLE IF NOT EXISTS` / `CREATE INDEX IF NOT EXISTS` / `CREATE TRIGGER IF NOT EXISTS`；
- * 绝不调用旧 `initSchema` / `ensureInvocationColumns` / `rebuildLegacyDatabase`，也绝不 ALTER/DROP/UPDATE
+ * 绝不调用旧建表/补列/重建路径，也绝不 ALTER/DROP/UPDATE
  * 任何旧表（runs / run_events / tool_invocations / items / conversations）。全部新表以 `runtime_` 前缀命名，
  * 所有外键只指向新表并采用 `ON DELETE RESTRICT`（不 CASCADE 删除审计/证据/发件箱/条目）。
  */

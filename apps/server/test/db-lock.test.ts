@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 
 import { acquireDatabaseLock, DatabaseLockedError, lockPathFor, type DbLockLogger } from '../src/db-lock.js'
-import { SqliteRunStore } from '../src/store/index.js'
+import { openRuntimeStore } from '../src/store/index.js'
 
 const dirs: string[] = []
 
@@ -221,23 +221,23 @@ describe('database lock: claim at startup and refuse when the claim fails', () =
     expect(logger.warnings.map((entry) => entry.message).join('\n')).toContain('放回原位')
   })
 
-  it('SqliteRunStore claims the lock by default: a second instance is refused until the first closes', () => {
+  it('openRuntimeStore claims the lock by default: a second instance is refused until the first closes', () => {
     const dir = tempDir()
     const dbPath = join(dir, 'runs.db')
-    const first = new SqliteRunStore(dbPath)
+    const first = openRuntimeStore(dbPath)
 
-    expect(() => new SqliteRunStore(dbPath)).toThrow(/已被进程/)
+    expect(() => openRuntimeStore(dbPath)).toThrow(/已被进程/)
     first.close()
 
-    const again = new SqliteRunStore(dbPath)
+    const again = openRuntimeStore(dbPath)
     again.close()
   })
 
   it('an explicit lock: false opts out so in-memory wiring and some tests can open the same database side by side', () => {
     const dir = tempDir()
     const dbPath = join(dir, 'runs.db')
-    const first = new SqliteRunStore(dbPath, { lock: false })
-    const second = new SqliteRunStore(dbPath, { lock: false })
+    const first = openRuntimeStore(dbPath, { lock: false })
+    const second = openRuntimeStore(dbPath, { lock: false })
     first.close()
     second.close()
     expect(existsSync(lockPathFor(dbPath))).toBe(false)

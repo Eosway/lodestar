@@ -2,7 +2,7 @@
  * `@eosway/lodestar-server` 的公开面：在自有进程里挂起 v0.4 运行时 API。
  *
  * W5c 起只有一条默认路径：RuntimeStore + RunCoordinator + WaitService + N1–N9 HTTP。
- * 不再导出 RunHub / MemoryRunStore / SqliteRunStore / 旧 createHttpServer：旧路径已退场。
+ * 不再导出旧 Hub / 旧内存与 SQLite 仓储 / 旧 HTTP 工厂：旧路径已退场。
  *
  * 最小用法（`createRuntimeHttpServer` 返回 Fastify 实例，不自建、也不吃外部实例）：
  *

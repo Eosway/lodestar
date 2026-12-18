@@ -59,7 +59,7 @@ import {
 } from '@eosway/lodestar-runtime'
 
 import { acquireDatabaseLock, type DbLock } from '../../db-lock.js'
-import { StoreBusyError } from '../errors.js'
+import { StoreBusyError } from './errors.js'
 import { RuntimeStoreError, type RuntimeStoreErrorDetails } from './errors.js'
 import {
   assertNoForbiddenKeys,
@@ -3222,7 +3222,7 @@ export function createRuntimeStore(db: DatabaseSync, options: CreateRuntimeStore
 
 /**
  * 打开（或创建）一个运行时聚合库：先抢 `<db>.lock` 单写锁（除非 `lock:false` 或 `:memory:`），
- * 再设 busy_timeout、幂等建立新表（只建新表，绝不调用旧 initSchema/rebuild），不设置/改写 journal_mode。
+ * 再设 busy_timeout、幂等建立新表（只建新表，绝不调用旧建表/重建路径），不设置/改写 journal_mode。
  */
 export function openRuntimeStore(path: string, options: OpenRuntimeStoreOptions = {}): RuntimeStore & WaitInputReplayStore {
   ensureParent(path)

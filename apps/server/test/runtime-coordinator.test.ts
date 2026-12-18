@@ -21,7 +21,8 @@ import {
   type OperationDispatchObservation,
   type RunCoordinator,
 } from '../src/run/coordinator/index.js'
-import { SqliteRunStore, openRuntimeStore, type RuntimeStore } from '../src/store/index.js'
+import { openRuntimeStore, type RuntimeStore } from '../src/store/index.js'
+import { createLegacySchema } from './helpers/legacy-db.js'
 
 const ACTOR = 'actor_w2b'
 const T0 = '2026-12-18T00:00:00.000Z'
@@ -1471,7 +1472,7 @@ describe('W2b dispatcher: E4 strategy mapping and ordinary classification', () =
     })
   }
 
-  it('maps only a running run to TaskStatus Running and never calls runTool for a non-running run', async () => {
+  it('maps only a running run to the Running adapter status and never calls runTool for a non-running run', async () => {
     const path = tempDbPath('w2b-e4')
     const store = openRuntimeStore(path)
     try {
@@ -1675,22 +1676,18 @@ describe('W5c single assembly: coordinator only, legacy tables untouched', () =>
 
   it('keeps pre-existing legacy rows untouched when the coordinator path uses the same database file', async () => {
     const path = tempDbPath('w5c-legacy-untouched')
-    const legacyStore = new SqliteRunStore(path)
-    await legacyStore.create({
-      id: 'run_legacy_active',
-      actorId: 'u1',
-      status: 'Running',
-      createdAt: '2026-12-01T00:00:00.000Z',
-      conversationId: 'conv_legacy',
-    })
-    await legacyStore.appendEvent({
-      runId: 'run_legacy_active',
-      seq: 1,
-      type: 'run.start',
-      at: '2026-12-01T00:00:00.000Z',
-      payload: { keep: 'yes' },
-    })
-    legacyStore.close()
+    const legacyDb = new DatabaseSync(path)
+    try {
+      createLegacySchema(legacyDb)
+      legacyDb
+        .prepare('INSERT INTO runs (id, conversation_id, actor_id, status, created_at) VALUES (?, ?, ?, ?, ?)')
+        .run('run_legacy_active', 'conv_legacy', 'u1', 'Running', '2026-12-01T00:00:00.000Z')
+      legacyDb
+        .prepare('INSERT INTO run_events (run_id, seq, type, at, payload) VALUES (?, ?, ?, ?, ?)')
+        .run('run_legacy_active', 1, 'run.start', '2026-12-01T00:00:00.000Z', JSON.stringify({ keep: 'yes' }))
+    } finally {
+      legacyDb.close()
+    }
     const readLegacyRows = (): { runs: unknown[]; runEvents: unknown[] } => {
       const db = new DatabaseSync(path)
       try {

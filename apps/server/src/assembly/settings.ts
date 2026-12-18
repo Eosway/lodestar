@@ -150,7 +150,7 @@ function readDevAllowPublic(env: EnvSource): boolean {
 /**
  * 纯配置解析：只读传入的 env，不做任何 I/O，也不退出进程。
  *
- * 这是「非法配置必须死在开库之前」的落点：`new SqliteRunStore(path)` 一构造就建表落盘，
+ * 这是「非法配置必须死在开库之前」的落点：旧仓储构造即建表落盘，
  * 校验晚于它就会留下一个建好表的空库。启动边界先调它，再建库。
  *
  * 空白与缺省是两件事（decision 35 的既有约定：空密钥等于公开密钥）：
@@ -298,7 +298,7 @@ export function readSettings(env: EnvSource): ParsedSettings {
         contextWindow: readOptionalBoundedInteger(env, 'MODEL_CONTEXT_WINDOW'),
         maxTokens: readOptionalBoundedInteger(env, 'MODEL_MAX_TOKENS'),
         // 档位只在真正要思考时才出现这个键：写 `thinking: 'off'` 与不写语义相同，
-        // 但「不写」才是下游能逐字节复述的事实（见 `createAgent` 的条件展开）。
+        // 但「不写」才是下游能逐字节复述的事实（见旧装配的条件展开）。
         ...(modelThinking === 'off' ? {} : { thinking: modelThinking }),
         ...(modelThinkingFormat === 'none' ? {} : { thinkingFormat: modelThinkingFormat }),
       },

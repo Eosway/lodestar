@@ -9,10 +9,8 @@
     "build": "tsdown",
     "typecheck": "tsc -b --force",
     "smoke": "tsdown && node dist/dev/smoke.js",
-    "smoke:agent": "tsdown && node dist/dev/smoke-agent.js",
     "start": "node dist/main.js",
     "test": "vitest run",
-    "prune": "node scripts/prune-runs.mjs",
     "sweep": "rimraf dist node_modules/.tmp",
     "test:unit": "vitest run --project unit",
     "test:contract": "vitest run --project contract"

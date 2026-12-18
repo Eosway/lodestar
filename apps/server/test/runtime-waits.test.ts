@@ -823,7 +823,7 @@ describe('W3b waits: approval, input, cancellation and expiry', () => {
       expect(store.listOperations(ACTOR, 'run_e4').map((op) => op.status)).toEqual(['awaiting_approval', 'dispatching'])
       expect(contextSeen).toEqual({})
 
-      // 切到 running+ready 后才会进入 runTool，且 TaskStatus 只作为适配入参，不回写 run.status。
+      // 切到 running+ready 后才会进入 runTool，且 Running 适配态只作入参，不回写 run.status。
       store.createOperation(ACTOR, {
         id: 'op_ok',
         runId: 'run_e4',

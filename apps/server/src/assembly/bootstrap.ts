@@ -22,7 +22,7 @@ export interface BootstrapDeps {
   readonly listen?: ListenFn
   /** 注入装载结果：启动链路的测试不该依赖磁盘上的 capset 夹具。 */
   readonly loadCapset?: (settings: ServerSettings) => Promise<LoadedCapset>
-  /** 注入运行时仓储工厂（W5c 不再构造旧 SqliteRunStore，也不接收 runtime 覆盖）。 */
+  /** 注入运行时仓储工厂（W5c 不再构造旧仓储实现，也不接收 runtime 覆盖）。 */
   readonly openStore?: (databasePath: string) => RuntimeStore & WaitInputReplayStore
   /** 测试里关掉信号注册：`process.once` 会挂住句柄。 */
   readonly signals?: boolean

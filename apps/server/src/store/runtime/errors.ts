@@ -51,3 +51,18 @@ export class RuntimeStoreError extends Error {
     this.details = details
   }
 }
+
+/**
+ * 存储层可判别错误：写锁等待超时（SQLITE_BUSY / SQLITE_LOCKED）。
+ * 旧错误模块已退场，运行时聚合存储保留该错误供上层区分存储繁忙与业务拒绝。
+ */
+export class StoreBusyError extends Error {
+  readonly code = 'STORE_BUSY'
+  readonly operation: string
+
+  constructor(operation: string, cause: unknown) {
+    super(`存储繁忙：${operation} 在 busy_timeout 内未获得写锁`, { cause })
+    this.name = 'StoreBusyError'
+    this.operation = operation
+  }
+}

@@ -13,7 +13,8 @@ import { bootstrap, compose, readSettings, type LoadedCapset, type ServerLogger 
 import type { EnvSource } from '../src/env/index.js'
 import { createRunCoordinator, type CoordinatorBudgets } from '../src/run/coordinator/index.js'
 import { WaitService } from '../src/run/waits/index.js'
-import { openRuntimeStore, SqliteRunStore, type RuntimeStore } from '../src/store/index.js'
+import { openRuntimeStore, type RuntimeStore } from '../src/store/index.js'
+import { createLegacySchema } from './helpers/legacy-db.js'
 
 const ACTOR = 'actor_w5'
 const ZERO_USAGE = {
@@ -245,10 +246,9 @@ function legacySnapshot(path: string): { rows: Record<string, unknown[]>; ddl: u
 }
 
 function seedLegacyDatabase(path: string): void {
-  const legacy = new SqliteRunStore(path, { lock: false })
-  legacy.close()
   const db = new DatabaseSync(path)
   try {
+    createLegacySchema(db)
     db.prepare('INSERT INTO runs (id, conversation_id, actor_id, status, created_at, started_at) VALUES (?, ?, ?, ?, ?, ?)').run(
       'run_legacy_active',
       'conv_legacy',

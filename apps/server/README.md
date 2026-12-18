@@ -2,6 +2,8 @@
 
 可部署的服务外壳：模型装配、HTTP 路由与 SSE 推送。
 
+> **文档状态**：W5c 起默认装配为协调器 + `runtime_*` 聚合存储 + N1–N9 HTTP/SSE；旧 `RunHub`/旧 store/旧事件路由已删除。本文多数 API 细节段落仍在旧口径，完整重写由 doc-keeper 收口；本轮只清理已删除脚本/命令与明确的旧架构过时描述。
+
 ## 模型连通性测试
 
 必需三个参数：接口地址、密钥、模型名称。
@@ -24,7 +26,7 @@ pnpm --filter @eosway/lodestar-server run smoke
 | `MODEL_COST_INPUT` / `MODEL_COST_OUTPUT`           | 每百万 token 单价                                    | 0（成本统计不可用） |
 | `MODEL_COST_CACHE_READ` / `MODEL_COST_CACHE_WRITE` | 缓存读写单价                                         | 0                   |
 
-> 成本四项目前**只有 `scripts/smoke*.ts` 读**：服务端装配不带 `cost`，运行期恒按 0 计，runs 与事件里也不落成本。空白视为「未配置」（`undefined`），不视为 0。
+> 成本四项目前**只有 `src/dev/smoke.ts`（经 `src/dev/smoke-cost.ts`）读**：服务端装配不带 `cost`，运行期恒按 0 计，runs 与事件里也不落成本。空白视为「未配置」（`undefined`），不视为 0。该 `smoke` 仅做模型连通性测试；旧 agent 冒烟脚本已退场。
 
 单价不给时 `usage.cost.total` 恒为 0，成本治理无法生效。
 
@@ -34,11 +36,13 @@ pnpm --filter @eosway/lodestar-server run smoke
 
 ## 分工
 
-| 层                                 | 职责                                         |
-| ---------------------------------- | -------------------------------------------- |
-| `src/model.ts`                     | provider 注册、`Model` 构造、`StreamFn` 绑定 |
-| `src/agent-runner.ts`              | 把模型流交给 pi 的循环，并把确认闸门接进去   |
-| 引擎（`@eosway/lodestar-runtime`） | 只接收 `StreamFn`，不关心模型来源            |
+| 层                                 | 职责                                                                  |
+| ---------------------------------- | --------------------------------------------------------------------- |
+| `src/model.ts`                     | provider 注册、`Model` 构造、`StreamFn` 绑定                          |
+| `src/assembly/compose.ts`          | 唯一装配工厂：运行时存储、协调器、等待服务、N1–N9 HTTP/SSE 与周期驱动 |
+| `src/run/coordinator/**`           | 逻辑 run 状态机、pi AgentSliceDriver 调度、工具分发、等待恢复         |
+| `src/run/waits/**`                 | 等待/决定/补参/取消/到期服务                                          |
+| 引擎（`@eosway/lodestar-runtime`） | 只接收 `StreamFn`，不关心模型来源                                     |
 
 pi 的使用登记见 `fixtures/pi-surface/`。
 
@@ -79,17 +83,11 @@ bindings/*.json
 
 `MODEL_CONTEXT_WINDOW` / `MODEL_MAX_TOKENS` 走与端口同一套整数解析：`0`、负数、`1e3`、`0x10`、`0b101` 一律拒绝。原因不是洁癖——pi 把 `contextWindow <= 0` 解释成「不限制」（上下文压缩永不触发），`maxTokens: 0` 会原样变成 `max_tokens: 0`。
 
-### 周期对账默认关（`LODESTAR_RECONCILE_INTERVAL_MS`）
+### 后台恢复与到期驱动
 
-启动时会把库里所有非终态 run 收口成 `Failed`/`INTERNAL`（上一个进程崩溃遗留的）。周期对账把同一动作按间隔重复，用于收口「创建阶段被中止、客户端连 runId 都没拿到」的孤儿 run。
+默认装配在 `listen` 前执行一次 `coordinator.recover()`：恢复持久化中的 queued/running/waiting run；`dispatching` 无证据收口为 `unknown(recovery_unconfirmed)`，绝不自动重投；审批权限不可还原时 fail-closed。此后由 `unref()` 周期计时器（间隔取 `LODESTAR_APPROVAL_SWEEP_MS`，默认 60000ms）驱动恢复与开放等待到期；一轮未结束会跳过下一 tick，`close()` 先停计时器再关 HTTP/SSE 与存储。旧 `LODESTAR_RECONCILE_INTERVAL_MS` 对默认协调器装配不再驱动旧对账循环。
 
-**默认 `0`＝只跑启动那一次**。默认关的理由不是保守：进程之间没有标识，共享同一个库的**另一个实例**正在执行的 run 会被收成 `Failed`（本进程自己的 run 已经按 id 排除，不会被误伤）。启动那次本来也有这个风险，但只发生一瞬间，周期化会变成每轮都可能。
-
-「一个库只有一个实例」现在由启动时的 `<db>.lock` 强制（见「数据库路径在哪」）：第二个实例会直接退出，而不是安静地与本实例共享库。但锁只能挡住**同时启动**的第二个进程，挡不住有人绕过服务直接用 sqlite 客户端写同一个文件。
-
-排除只看得到本进程：`RunFilter.excludeIds` 传的是 `RunHub` 内存里在跑的 run id，别的进程的 run 不在其中。这也是 `<db>.lock` 存在的理由——它把「多实例共享一库」从「功能的硬限制」变成「启动即失败」。
-
-设置后：`unref()` 的定时器，一轮没跑完时下一个 tick 跳过并记 `skipped`；`close()` 最先停它；非法值（`abc`/`-1`/`1e3`）在解析期 `EnvError` 并点名变量。
+「一个库只有一个实例」由启动时的 `<db>.lock` 强制（见「数据库路径在哪」）。周期恢复只读 `runtime_*` 新表；旧库与旧表保持原样不写（旧库只增不毁）。
 
 ### dev 身份只能绑回环地址
 
@@ -111,7 +109,7 @@ bindings/*.json
 - `pnpm --filter @eosway/lodestar-server start` → cwd 是 `apps/server/`，库在 `apps/server/.data/lodestar.db`；
 - 在仓库根跑 `node apps/server/dist/main.js` → cwd 是仓库根，库在 `.data/lodestar.db`。
 
-所以启动行同时打印**绝对路径、原样配置值、cwd** 三样（`databasePath` / `configuredDatabasePath` / `cwd`），`prune-runs.mjs` 也用同一个 `databaseLocation()` 解析并打印这三行——清理错库比跑错库严重。生产环境建议直接给绝对路径。
+所以启动行同时打印**绝对路径、原样配置值、cwd** 三样（`databasePath` / `configuredDatabasePath` / `cwd`）——配错库比跑错库严重。生产环境建议直接给绝对路径。
 
 ### 一个库只允许一个实例写（`<db>.lock`）
 
@@ -193,7 +191,7 @@ $env:BACKEND_AUTHORIZATION="Bearer dev-backend-token"
 
 默认 `off` 是基线的一部分：写类工具背后往往是「后端没有端点级授权」这种事实，开关的默认值决定了默认暴露面。非法取值启动即失败并在报错里列出允许值（把非法值当 `on` 是最坏的一种宽容）。
 
-被扣下的工具不会从 `/capabilities` 里消失，而是进 `withheld`（`reason: WRITE_TOOLS_DISABLED`），与资产层面的 `diagnostics` 分列——「工具少了」有两种原因，运维要能分辨是哪一种。
+被扣下的工具进入装配结果的 `withheld`（`reason: WRITE_TOOLS_DISABLED`），与资产层面的 `diagnostics` 分列——「工具少了」有两种原因，运维要能分辨是哪一种（旧 `GET /capabilities` 路由已退场，统一 404）。
 
 `diagnostics` 同时包含两类资产诊断，都原样回出：
 
@@ -210,7 +208,7 @@ $env:BACKEND_AUTHORIZATION="Bearer dev-backend-token"
 
 `confirmation.strategy` 与 `confirmation.secondApprovalAbove` 已从契约中移除（决策 29）：审计不可关闭，也不存在「严格程度」这种轴。旧能力集若仍写着这两个字段，装载会直接失败（schema 的 `additionalProperties: false`），需删掉这两个键；发布包里也不再导出 `CONFIRMATION_STRATEGIES`。
 
-当前只接了验签，没有铸令牌的入口：没有审批界面时，任何令牌都不可信，所以写工具调用会停在 `CONFIRMATION_REQUIRED`（无令牌）或 `CONFIRMATION_INVALID`（令牌验不过/缺密钥）。铸牌端点在写侧解冻后一并接入。
+审批令牌由协调器在 `POST /runs/:runId/waits/:waitId/decision` 批准落地后，按持久决定/等待/操作记录签发短期审批证明并在分发时校验；未批准操作不会进入 `runTool`，重启丢失审批者身份时 fail-closed。
 
 ## 墙钟预算
 
