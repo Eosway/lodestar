@@ -1375,6 +1375,9 @@ class RuntimeRunCoordinator implements RunCoordinator {
     const steps = createStepBudget()
     let modelStepRetries = 0
     let compressionAttempts = 0
+    // B-01-r1：每个逻辑模型步骤只生成一次 assistantEntryId；同一步骤内的可重试模型错误复用，
+    // 进入下一工具步骤后才生成新的 assistant 条目身份。
+    let assistantEntryId = this.#newId('entry')
 
     for (;;) {
       if (this.#closing) return this.#closingView(actorId, job.runId)
@@ -1401,7 +1404,7 @@ class RuntimeRunCoordinator implements RunCoordinator {
       }
       const snapshot: ProjectionSnapshot = projection.snapshot
       const state: DriverRunState = {
-        assistantEntryId: this.#newId('entry'),
+        assistantEntryId,
         unknown: false,
         hostRequired: false,
         piRejected: false,
@@ -1447,10 +1450,12 @@ class RuntimeRunCoordinator implements RunCoordinator {
       const deltaBus = this.#options.deltaBus
       const redactingDelta =
         deltaBus === undefined ? undefined : createRedactingDeltaObserver(deltaBus, actorId, job.runId, () => this.#readRunRedaction(actorId, job.runId))
+      // 每次实际 driver.run 都是一个独立尝试，attemptId 仅供瞬态 delta 在重试时重置同 messageId 的文本。
+      const attemptId = this.#newId('attempt').slice(0, 128)
       let result: AgentSliceResult
       try {
-        // 兼容尚未重新构建的 runtime 声明：driver 运行时已支持 assistantEntryId，字段由 coordinator 必填。
-        const driverCommand: AgentSliceCommand & { readonly assistantEntryId: string } = {
+        // 兼容尚未重新构建的 runtime 声明：driver 运行时已支持 assistantEntryId/attemptId，字段由 coordinator 必填。
+        const driverCommand: AgentSliceCommand & { readonly assistantEntryId: string; readonly attemptId: string } = {
           projection: snapshot,
           model,
           streamFn: this.#streamFn,
@@ -1459,6 +1464,7 @@ class RuntimeRunCoordinator implements RunCoordinator {
           coordinator: factPort.port,
           runId: job.runId,
           assistantEntryId: state.assistantEntryId,
+          attemptId,
           ...(redactingDelta === undefined ? {} : { deltaObserver: redactingDelta.observer }),
           signal: job.signal,
           ...(this.#options.thinkingLevel === undefined ? {} : { thinkingLevel: this.#options.thinkingLevel }),
@@ -1518,6 +1524,7 @@ class RuntimeRunCoordinator implements RunCoordinator {
         return this.#failRun(actorId, job.runId, 'INTERNAL', 'assistant requested tools but driver reported no executed results')
       }
       // 多轮普通工具：下一模型步骤从刚提交的 assistant/tool_result 条目重新投影。
+      assistantEntryId = this.#newId('entry')
       continue
     }
   }
