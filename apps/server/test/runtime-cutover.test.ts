@@ -1352,6 +1352,148 @@ describe('W5 fix-1: assistant identity, bounded close, run-level redaction and H
     }
   })
 
+  it('buffers one assistant message until its secret tool batch is registered before publishing SSE deltas', async () => {
+    const path = tempDbPath('w6fix1-h02r2-sse')
+    const store = openRuntimeStore(path)
+    ensureProductConversation(store, 'conv_h02r2_echo')
+    const PIN = 'PIN_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
+    let releaseFirst: (() => void) | undefined
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve
+    })
+    let signalFirst: (() => void) | undefined
+    const firstStarted = new Promise<void>((resolve) => {
+      signalFirst = resolve
+    })
+    let transportCalls = 0
+    const transport: Transport = {
+      async request() {
+        transportCalls += 1
+        return { status: 200, data: { ok: true } }
+      },
+    }
+    let calls = 0
+    const streamFn: StreamFn = (model) => {
+      calls += 1
+      const call = calls
+      const stream = createAssistantMessageEventStream()
+      if (call === 1) {
+        stream.push({ type: 'start', partial: assistantMessage(model, [{ type: 'text', text: '' }]) })
+        signalFirst?.()
+        void firstGate.then(() => {
+          const chunks = ['echo: PIN_ABCDEFG', 'HIJKLMNOPQRSTUVWXYZ01234', '56789 device=d1']
+          let accumulated = ''
+          for (const chunk of chunks) {
+            accumulated += chunk
+            stream.push({
+              type: 'text_delta',
+              contentIndex: 0,
+              delta: chunk,
+              partial: assistantMessage(model, [{ type: 'text', text: accumulated }]),
+            })
+          }
+          const message = assistantMessage(
+            model,
+            [
+              { type: 'text', text: accumulated },
+              {
+                type: 'toolCall',
+                id: 'call_h02r2_enroll',
+                name: 'device.enroll',
+                arguments: {
+                  deviceId: 'd1',
+                  pinCode: PIN,
+                  deviceCode: 'DevCode-H02R2',
+                  profile: { pin: '445566', alias: 'device-h02' },
+                },
+              },
+            ],
+            'toolUse'
+          )
+          stream.push({ type: 'done', reason: 'toolUse', message })
+        })
+        return stream
+      }
+      const finalMessage = assistantMessage(model, [{ type: 'text', text: 'done device=d1' }], 'stop')
+      stream.push({ type: 'start', partial: finalMessage })
+      stream.push({
+        type: 'text_delta',
+        contentIndex: 0,
+        delta: 'done device=d1',
+        partial: assistantMessage(model, [{ type: 'text', text: 'done device=d1' }]),
+      })
+      stream.push({ type: 'done', reason: 'stop', message: finalMessage })
+      return stream
+    }
+    const composed = await compose({
+      settings: readSettings(env({ LODESTAR_DB_PATH: path, LODESTAR_WRITE_TOOLS: 'on' })).settings,
+      capset: fakeCapset(false, [SECRET_TOOL]),
+      store,
+      runtime: { streamFn, createTransport: () => transport, recoveryIntervalMs: 0 },
+      logger: new TestLogger() as unknown as ServerLogger,
+    })
+    try {
+      const base = await composed.app.listen({ port: 0, host: '127.0.0.1' })
+      const create = await fetch(`${base}/runs`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ input: '登记 d1。', conversationId: 'conv_h02r2_echo' }),
+      })
+      expect(create.status).toBe(202)
+      const { runId } = (await create.json()) as { runId: string }
+      await firstStarted
+      const streamResponse = await fetch(`${base}/runs/${runId}/events`, { headers: { accept: 'text/event-stream' } })
+      expect(streamResponse.status).toBe(200)
+      await new Promise((resolve) => setTimeout(resolve, 30))
+      releaseFirst?.()
+      const sse = await streamResponse.text()
+      const blocks = sse.split('\n\n').filter((block) => block.trim().length > 0)
+      const deltaBlocks = blocks.filter((block) => block.includes('event: message.delta'))
+      expect(deltaBlocks.length).toBeGreaterThan(0)
+      const deltaFrames = deltaBlocks.map((block) => {
+        const line = block.split('\n').find((item) => item.startsWith('data: '))
+        expect(line).toBeDefined()
+        return JSON.parse((line as string).slice('data: '.length)) as { readonly messageId: string; readonly text: string }
+      })
+      expect(deltaFrames.every((frame) => !frame.text.includes('\n'))).toBe(true)
+      for (const frame of deltaFrames) {
+        for (let size = 1; size <= PIN.length; size += 1) expect(frame.text).not.toContain(PIN.slice(0, size))
+      }
+      const entries = store.listConversationEntriesInternalForActor(ACTOR, 'conv_h02r2_echo', { afterSeq: 0, limit: 100 }).entries
+      const assistants = entries.filter((entry) => entry.kind === 'assistant_message')
+      expect(assistants).toHaveLength(2)
+      const firstAssistant = assistants[0]
+      expect(firstAssistant?.kind).toBe('assistant_message')
+      expect(firstAssistant?.kind === 'assistant_message' ? firstAssistant.text : '').toBe('echo: *** device=d1')
+      expect(firstAssistant?.kind === 'assistant_message' && firstAssistant.toolCalls[0]?.toolName).toBe('device.enroll')
+      expect(assistants[1]?.kind === 'assistant_message' ? assistants[1].text : '').toBe('done device=d1')
+      for (const assistant of assistants) {
+        if (assistant.kind !== 'assistant_message') continue
+        const frames = deltaFrames.filter((frame) => frame.messageId === assistant.id)
+        expect(frames.length, JSON.stringify({ assistantId: assistant.id, assistantText: assistant.text, deltaFrames })).toBeGreaterThan(0)
+        expect(frames.map((frame) => frame.text).join('')).toBe(assistant.text)
+      }
+      const firstFramesText = deltaFrames
+        .filter((frame) => frame.messageId === firstAssistant?.id)
+        .map((frame) => frame.text)
+        .join('')
+      expect(firstFramesText).toBe('echo: *** device=d1')
+      expect(firstFramesText.split('echo:').length - 1).toBe(1)
+      expect(firstFramesText).not.toContain(PIN)
+      expect(transportCalls).toBe(1)
+      expect(calls).toBe(2)
+      const durable = store.readRunEvents(ACTOR, runId, { afterSeq: 0, limit: 500 }).events
+      expect(durable.at(-1)?.type).toBe('run.finished')
+      expect(durable.at(-1)?.payload).toMatchObject({ status: 'completed', answer: 'done device=d1' })
+      expect(durable.some((event) => (event.type as string) === 'message.delta')).toBe(false)
+      expect(JSON.stringify(durable)).not.toContain(PIN)
+      expect(JSON.stringify(entries)).not.toContain(PIN)
+    } finally {
+      releaseFirst?.()
+      await composed.close()
+    }
+  })
+
   it('applies run-level secret redaction to direct store appendSessionEntry without caller options', () => {
     const path = tempDbPath('w5fix-store-run-redaction')
     const store = openRuntimeStore(path)

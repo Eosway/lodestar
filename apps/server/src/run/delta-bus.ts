@@ -66,34 +66,6 @@ export class DeltaBus {
   }
 }
 
-/** 脱敏稳定前缀的固定尾部 holdback：覆盖手机号/身份证/未完成敏感键前缀。 */
-const STABLE_TAIL_HOLD_BACK = 16
-const SENSITIVE_MARKER = /(?:Bearer|password|passwd|passcode|secret|token|api[_-]?key|authorization|cookie|密码|口令|密钥|秘钥|私钥|凭据|凭证|令牌)/gi
-
-function stableRedactedPrefix(redacted: string, redaction: RedactionMaskOptions): string {
-  let longestSecret = 0
-  for (const value of redaction.secretValues ?? []) {
-    if (typeof value === 'string' && value.length > longestSecret) longestSecret = value.length
-  }
-  // H-02：裸回显的 secretValues 完整匹配前不能把任何前缀移出 holdback；长度按 redactText 使用的 UTF-16 计量。
-  const holdBack = Math.max(STABLE_TAIL_HOLD_BACK, longestSecret - 1)
-  let cut = Math.max(0, redacted.length - holdBack)
-  SENSITIVE_MARKER.lastIndex = 0
-  let match = SENSITIVE_MARKER.exec(redacted)
-  while (match !== null) {
-    if (match.index < cut) cut = match.index
-    match = SENSITIVE_MARKER.exec(redacted)
-  }
-  return redacted.slice(0, cut)
-}
-
-function hasActiveSecretValues(redaction: RedactionMaskOptions): boolean {
-  for (const value of redaction.secretValues ?? []) {
-    if (typeof value === 'string' && value.length > 0) return true
-  }
-  return false
-}
-
 interface MessageDeltaState {
   readonly messageId: string
   raw: string
@@ -107,8 +79,9 @@ export interface RedactingDeltaObserver {
 }
 
 /**
- * B-6：把 driver 的原始 text_delta 照持久 assistant 文本同一 redactText 边界脱敏，
- * 只发稳定前缀；尾部可能形成敏感模式的字符留在 holdback，消息结束时 flush 补齐。
+ * B-6/H-02-r2：按 messageId 缓冲整条消息的原始 text_delta，直到协调器在安全点调用 flush 时
+ * 一次性用 redactText 全量脱敏输出。不得在 redaction 集合仍可能变化时提前释放任何前缀
+ * （同消息稍后创建含 secret:true 字段的 Operation 会补登记 secretValues）。
  */
 export type DeltaRedactionSource = RedactionMaskOptions | (() => RedactionMaskOptions)
 
@@ -127,19 +100,16 @@ export function createRedactingDeltaObserver(bus: DeltaBus, actorId: string, run
   let activeMessageId: string | undefined
 
   const emitStable = (state: MessageDeltaState, final: boolean): void => {
+    // H-02-r2：本轮后续可能在 tool boundary 登记新的 secret，非 final 一律不释放任何字符。
+    if (!final) return
     const redaction = resolveRedaction()
-    // H-02-r1：短 secret 的替换会扩张 redacted 文本，任何按 redacted 长度做的 holdback 都可能右移越过 raw 安全边界。
-    // 判定存在非空 secretValues 时，该消息只累积 raw，非 final 不释放任何字符，flush 时一次输出完整 redacted。
-    if (!final && hasActiveSecretValues(redaction)) return
     const redacted = redactText(state.raw, redaction)
     let base = state.emitted
     if (!redacted.startsWith(base)) {
-      if (!final) return
-      // 同一条消息中途新引入 secretValues 时已发前缀不可撤回：不继续输出未脱敏内容，也不静默丢弃最终文本；
-      // 保守补发完整 redacted（可能与此前已发的普通前缀重复，但不能让 flush 无输出）。
+      // 防御性 fail-closed：若调用方在外部改写过 emitted，不能因前缀不匹配而静默丢弃最终脱敏文本。
       base = ''
     }
-    const stable = final ? redacted : stableRedactedPrefix(redacted, redaction)
+    const stable = redacted
     if (stable.length <= base.length) return
     const text = stable.slice(base.length)
     state.emitted = stable

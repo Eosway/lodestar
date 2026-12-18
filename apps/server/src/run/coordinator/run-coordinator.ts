@@ -905,7 +905,8 @@ class RuntimeRunCoordinator implements RunCoordinator {
     conversationId: string,
     boundary: CoordinatorToolBoundary,
     state: DriverRunState,
-    _trace: CoordinatorRunTrace
+    _trace: CoordinatorRunTrace,
+    beforeTerminal?: () => void
   ): Promise<RunView | WaitingOutcome> {
     if (this.#closing) return this.#closingView(job.identity.actor.id, job.runId)
     const { store } = this.#options
@@ -913,13 +914,16 @@ class RuntimeRunCoordinator implements RunCoordinator {
     const assistant = state.hostAssistant
     const plan = boundary.hostPlan
     if (assistant === undefined || assistant.toolCalls.length === 0 || plan === undefined) {
+      beforeTerminal?.()
       return this.#failRun(actorId, job.runId, 'INTERNAL', 'host tool batch is missing its plan or assistant message')
     }
     if (plan.kind === 'unresolvable') {
+      beforeTerminal?.()
       return this.#failRun(actorId, job.runId, 'INTERNAL', `tool batch cannot be routed: ${plan.reason}`)
     }
     // 未配置确认密钥时无法签发审批 proof：保持 W2b 的保守行为（整批不落库、明确失败）。
     if (this.#options.confirmationSecret === undefined && plan.calls.some((item) => item.requiresApproval)) {
+      beforeTerminal?.()
       return this.#failRun(
         actorId,
         job.runId,
@@ -935,6 +939,7 @@ class RuntimeRunCoordinator implements RunCoordinator {
     for (const call of assistant.toolCalls) {
       const planned = plannedByCall.get(call.toolCallId)
       if (planned === undefined) {
+        beforeTerminal?.()
         return this.#failRun(actorId, job.runId, 'INTERNAL', 'host tool batch plan does not match assistant tool calls')
       }
       const manifest = planned.manifest
@@ -1511,7 +1516,6 @@ class RuntimeRunCoordinator implements RunCoordinator {
         }
         result = await this.#driver.run(driverCommand)
         if (this.#closing) return this.#closingView(actorId, job.runId)
-        redactingDelta?.flush()
       } catch (error) {
         if (this.#closing) return this.#closingView(actorId, job.runId)
         redactingDelta?.flush()
@@ -1524,10 +1528,14 @@ class RuntimeRunCoordinator implements RunCoordinator {
         await factPort.settled()
       } catch (error) {
         if (this.#closing) return this.#closingView(actorId, job.runId)
+        redactingDelta?.flush()
         return this.#failRun(actorId, job.runId, 'INTERNAL', `fact processing failed: ${messageOf(error)}`)
       }
 
       if (this.#closing) return this.#closingView(actorId, job.runId)
+      // H-02-r2：无工具/错误/完成等路径此时 secret 登记已完成；host_required 要等 #handleWaitBatch
+      // 在一个事务里创建 Operation/等待并补登记 secretFieldPaths 之后才能 flush。
+      if (!state.hostRequired) redactingDelta?.flush()
       if (result.status === 'aborted' || signalAborted(job.signal)) return this.#cancelRun(actorId, job.runId)
       const afterDriverRun = store.getRun(actorId, job.runId)
       if (afterDriverRun.cancelRequestedAt !== undefined && !state.unknown) return this.#cancelRun(actorId, job.runId)
@@ -1550,7 +1558,14 @@ class RuntimeRunCoordinator implements RunCoordinator {
         return this.#failRun(actorId, job.runId, 'OPERATION_OUTCOME_UNKNOWN', 'unresolved unknown operation outcome blocks completion')
       }
       if (state.hostRequired) {
-        return this.#handleWaitBatch(job, projectionConversationId, boundary, state, trace)
+        const flushDelta = (): void => {
+          redactingDelta?.flush()
+        }
+        try {
+          return await this.#handleWaitBatch(job, projectionConversationId, boundary, state, trace, flushDelta)
+        } finally {
+          flushDelta()
+        }
       }
       if (state.piRejected || state.unresolved) {
         return this.#failRun(actorId, job.runId, 'INTERNAL', 'tool batch was not fully resolved to executed operations')

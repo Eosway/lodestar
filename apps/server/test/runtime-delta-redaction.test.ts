@@ -135,16 +135,15 @@ describe('runtime delta secret holdback (H-02)', () => {
     expect(bare.emitted()).toBe(mixedExpected)
   })
 
-  it('keeps the ordinary 16-character holdback and incremental output when no secretValues are present', () => {
+  it('buffers an ordinary message without secretValues until flush and then emits the exact text once', () => {
     const h = harness()
     const chunks = ['hello ', 'world, ', 'this is a ', 'normal streaming ', 'answer without secrets.']
     for (const chunk of chunks) h.feed(chunk)
-    const beforeFlush = h.emitted()
-    expect(beforeFlush.length).toBeGreaterThan(0)
-    expect(beforeFlush.length).toBeLessThan(chunks.join('').length)
-    expect(h.frames.length).toBeGreaterThan(1)
+    expect(h.emitted()).toBe('')
+    expect(h.frames).toHaveLength(0)
     h.flush()
     expect(h.emitted()).toBe(chunks.join(''))
+    expect(h.frames).toHaveLength(1)
   })
 
   it('does not treat literal *** inside a secret prefix as a completed mask boundary', () => {
@@ -252,13 +251,66 @@ describe('runtime delta secret holdback (H-02)', () => {
     }
   })
 
-  it('treats empty secretValues as no secrets and keeps incremental output', () => {
+  it('buffers an empty-secretValues message until flush without emitting a partial message', () => {
     const h = harness({ secretValues: [''] })
     const chunks = ['empty secret ', 'values still ', 'stream normally.']
     for (const chunk of chunks) h.feed(chunk)
-    expect(h.emitted().length).toBeGreaterThan(0)
-    expect(h.emitted().length).toBeLessThan(chunks.join('').length)
+    expect(h.emitted()).toBe('')
+    expect(h.frames).toHaveLength(0)
     h.flush()
     expect(h.emitted()).toBe(chunks.join(''))
+  })
+
+  it('buffers until flush when a dynamic source learns a long secret after text was streamed', () => {
+    const secret = 'PIN_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
+    let current: RedactionMaskOptions = {}
+    const h = harness(() => current)
+    const prefix = 'echo: '
+    h.feed(prefix)
+    let arrived = ''
+    for (let index = 0; index < secret.length - 1; index += 1) {
+      const ch = secret[index] ?? ''
+      arrived += ch
+      h.feed(ch)
+      expect(h.emitted()).toBe('')
+      expectNoSecretPrefix(h.emitted(), secret, arrived.length)
+      if (index === 34) expect(h.emitted()).toBe('')
+      // 复现 reviewer：source 仍是 {} 时绝不发出前缀；中途动态升级 secretValues。
+      if (index === 34) current = { secretValues: [secret] }
+    }
+    const lastCh = secret.at(-1) ?? ''
+    h.feed(lastCh)
+    expect(h.emitted()).toBe('')
+    expectNoSecretPrefix(h.emitted(), secret, secret.length - 1)
+    h.flush()
+    const fullText = `${prefix}${secret}`
+    const expected = redactText(fullText, current)
+    expect(expected).toBe('echo: ***')
+    expect(h.emitted()).toBe(expected)
+    expect(h.emitted()).not.toContain(secret)
+    expect(h.emitted()).not.toContain(secret.slice(0, 5))
+  })
+
+  it('buffers until flush when a dynamic source adds short and multiple secrets after streaming', () => {
+    const shortSecret = 'Q7'
+    const mediumSecret = 'M4D1U4MQ7W8E2R5T9Y0U'
+    const longSecret = 'PIN_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
+    const text = `echo: ${longSecret} short=${shortSecret} medium=${mediumSecret}`
+    let current: RedactionMaskOptions = {}
+    const h = harness(() => current)
+    for (const chunk of ['echo: PIN_ABCDEFG', 'HIJKLMNOPQRSTUVWXYZ01234', '56789 short=Q7 medium=M4D1U4MQ7W8E2R5T9Y0U']) {
+      h.feed(chunk)
+      expect(h.emitted()).toBe('')
+      expect(h.frames).toHaveLength(0)
+    }
+    for (const secret of [shortSecret, mediumSecret, longSecret]) {
+      for (let size = 1; size <= secret.length; size += 1) expect(h.emitted()).not.toContain(secret.slice(0, size))
+    }
+    current = { secretValues: [shortSecret, mediumSecret, longSecret] }
+    h.flush()
+    const expected = redactText(text, current)
+    expect(expected).toBe('echo: *** short=*** medium=***')
+    expect(h.emitted()).toBe(expected)
+    for (const secret of [shortSecret, mediumSecret, longSecret]) expect(h.emitted()).not.toContain(secret)
   })
 })
