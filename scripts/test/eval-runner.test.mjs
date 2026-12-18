@@ -233,9 +233,14 @@ test('R1 单 case 端到端绿（最小 case + 空夹具）', { skip: SKIP_MODEL
   assert.equal(result.passed, true, JSON.stringify(result.failures))
   assert.deepEqual(result.statuses, ['completed'])
   assert.equal(result.freshDb, true)
+  assert.match(result.conversationId, /^conv_/, 'conversationId 必须由 N10 创建并返回')
   assert.ok(
     logs.some((line) => line.includes('fresh db')),
     '必须记 fresh db'
+  )
+  assert.ok(
+    logs.some((line) => line.includes('N10')),
+    '必须经 N10 创建产品会话'
   )
 })
 
@@ -281,6 +286,7 @@ test('R4 同一 case 连跑 2 次：两次都是 fresh db，库路径不同', { 
   const second = await runCase(MINIMAL, { root: ROOT, fixturesDir: tree.fixturesDir, tempRoot: tree.tempRoot, onLog: (line) => logs.push(line) })
 
   assert.notEqual(first.dbPath, second.dbPath)
+  assert.notEqual(first.conversationId, second.conversationId, '两次运行各自经 N10 新建产品会话')
   assert.equal(logs.filter((line) => line.includes('fresh db')).length, 2)
   assert.equal(first.freshDb && second.freshDb, true)
   // keepTemp=false 时临时目录已删：下一次绝不会读到上一次的库。

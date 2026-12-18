@@ -297,6 +297,30 @@ export async function startServer(options) {
   }
 }
 
+/** 创建产品会话（N10）。返回 `{conversationId,title,createdAt}`；后续 N7/N9 必须使用这里的 id。 */
+export async function createConversation({ baseUrl, title }) {
+  const payload = {}
+  if (title !== undefined) payload.title = title
+  const response = await requestJson(`${baseUrl}/conversations`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+  if (response.status !== 201) {
+    const code = response.body?.error ?? 'unknown'
+    throw new Error(`创建会话失败：HTTP ${response.status} ${code}；${response.text.slice(0, 300)}`)
+  }
+  const body = response.body
+  const conversationId = body?.conversationId
+  if (typeof conversationId !== 'string' || conversationId.length === 0) {
+    throw new Error(`POST /conversations 返回非法 conversationId：${response.text.slice(0, 200)}`)
+  }
+  if (typeof body?.title !== 'string' || typeof body?.createdAt !== 'string') {
+    throw new Error(`POST /conversations 返回非会话摘要：${response.text.slice(0, 200)}`)
+  }
+  return { conversationId, title: body.title, createdAt: body.createdAt }
+}
+
 /** 提交一轮（N7）。返回 `{runId, conversationId, replayed}`；runId 必须是 `run_` 前缀。 */
 export async function submitRun({ baseUrl, input, conversationId, routes }) {
   const payload = { input }
@@ -403,8 +427,6 @@ export async function fetchEntries({ baseUrl, conversationId, limit = 200 }) {
     const url = `${baseUrl}/conversations/${encodeURIComponent(conversationId)}/entries?afterSeq=${afterSeq}&limit=${limit}`
     const response = await requestJson(url, {}, 5000)
     if (response.status !== 200) {
-      // 新一轮开跑前会话尚未建立：首轮基线按 0 条 entries 处理。
-      if (response.status === 404 && response.body?.error === 'conversation_not_found' && afterSeq === 0) return []
       const code = response.body?.error ?? 'unknown'
       throw new Error(`取会话条目失败：HTTP ${response.status} ${code}；${response.text.slice(0, 200)}`)
     }
@@ -1039,14 +1061,6 @@ export function diffCounters(after, before) {
   }
 }
 
-function makeConversationId(caseId) {
-  const safe =
-    String(caseId)
-      .replace(/[^\w.-]/g, '_')
-      .slice(0, 40) || 'case'
-  return `eval_${safe}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`
-}
-
 /**
  * 跑一条 case：起 stub → 起 server → 逐轮（N7/N4/N1/N2/N3/N9）→ 判分 → 失败留证 → 拆。
  */
@@ -1075,7 +1089,9 @@ export async function runCase(caseSpec, options) {
     server = await startServer({ root, caseId: caseSpec.id, tempRoot, stubUrl: stub.url, model, env, onLog, cleanOnFailure: !keepTemp })
     onLog(`server on ${server.baseUrl}（db ${server.dbPath}）`)
 
-    const conversationId = makeConversationId(caseSpec.id)
+    const created = await createConversation({ baseUrl: server.baseUrl, title: `eval:${caseSpec.id}` })
+    const conversationId = created.conversationId
+    onLog(`conversation ${conversationId}（N10 创建，title=${created.title}）`)
     for (const [index, turn] of caseSpec.turns.entries()) {
       const before = (await fetchEntries({ baseUrl: server.baseUrl, conversationId })).length
       const stubBefore = stub.snapshot()

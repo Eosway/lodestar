@@ -6,7 +6,7 @@
  *
  * 1. 身份是 header 模式三件套，缺一即 401。
  * 2. N2 决定与 N3 补参都在**同一个 run** 内继续，响应是 DecisionView / InputSubmissionView，没有 runId。
- * 3. 旧路由（/capabilities、POST /conversations、/items、/items/:id/approval、/forms）只回 404 `not_found`。
+ * 3. 旧路由（/capabilities、/items、/items/:id/approval、/forms）只回 404 `not_found`；N10 POST /conversations 是现行产品会话入口。
  */
 
 import { test } from 'node:test'
@@ -16,6 +16,7 @@ import { createServer } from 'node:http'
 import {
   actorHeaders,
   cancelRun,
+  createConversation,
   decideWait,
   driveTurn,
   fetchEntries,
@@ -61,9 +62,11 @@ function createFakeKernel(options = {}) {
     waits: new Map(),
     operations: new Map(),
     entries: [],
+    conversations: new Map(),
     decisions: new Map(),
     submissions: new Map(),
     runSeq: 0,
+    conversationSeq: 0,
     waitSeq: 0,
     opSeq: 0,
     entrySeq: 0,
@@ -80,6 +83,16 @@ function createFakeKernel(options = {}) {
   const now = () => new Date().toISOString()
   const expiresAt = () => new Date(Date.now() + 60_000).toISOString()
   const openWaitsFor = (runId) => [...state.waits.values()].filter((wait) => wait.runId === runId && wait.status === 'open')
+  const createConversationRecord = (body) => {
+    state.conversationSeq += 1
+    const conversation = {
+      id: `conv_${state.conversationSeq}`,
+      title: typeof body.title === 'string' ? body.title.trim() : '测试会话',
+      createdAt: now(),
+    }
+    state.conversations.set(conversation.id, conversation)
+    return conversation
+  }
 
   const addEntry = (run, fields) => {
     state.entrySeq += 1
@@ -180,8 +193,11 @@ function createFakeKernel(options = {}) {
   const createRun = (body) => {
     state.runSeq += 1
     const runId = `run_${state.runSeq}`
-    const conversationId = typeof body.conversationId === 'string' && body.conversationId.length > 0 ? body.conversationId : `conv_local_${runId}`
     const createdAt = now()
+    const conversationId = typeof body.conversationId === 'string' && body.conversationId.length > 0 ? body.conversationId : `conv_local_${runId}`
+    if (!state.conversations.has(conversationId)) {
+      state.conversations.set(conversationId, { id: conversationId, title: '测试会话', createdAt })
+    }
     const run = { id: runId, conversationId, status: 'queued', createdAt, updatedAt: createdAt, startedAt: createdAt, lastEventSeq: 0 }
     state.runs.set(runId, run)
     addEntry(run, { kind: 'user_input', text: String(body.input ?? '') })
@@ -289,11 +305,7 @@ function createFakeKernel(options = {}) {
       }
 
       const isOldRoute =
-        path === '/capabilities' ||
-        path === '/forms' ||
-        /^\/conversations\/[^/]+\/forms$/.test(path) ||
-        (method === 'POST' && path === '/conversations') ||
-        /^\/conversations\/[^/]+\/items(?:\/|$)/.test(path)
+        path === '/capabilities' || path === '/forms' || /^\/conversations\/[^/]+\/forms$/.test(path) || /^\/conversations\/[^/]+\/items(?:\/|$)/.test(path)
       if (isOldRoute) {
         state.oldRouteHits.push(`${method} ${path}`)
         return send(404, { error: 'not_found' })
@@ -308,8 +320,24 @@ function createFakeKernel(options = {}) {
         }
       }
 
+      if (method === 'POST' && path === '/conversations') {
+        if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return send(400, { error: 'invalid_body' })
+        if (Object.keys(parsed).some((key) => key !== 'title')) return send(400, { error: 'invalid_body' })
+        if (parsed.title !== undefined) {
+          if (typeof parsed.title !== 'string') return send(400, { error: 'invalid_title' })
+          const trimmed = parsed.title.trim()
+          if (trimmed.length === 0 || Array.from(trimmed).length > 100) return send(400, { error: 'invalid_title' })
+        }
+        const conversation = createConversationRecord(parsed)
+        return send(201, { conversationId: conversation.id, title: conversation.title, createdAt: conversation.createdAt })
+      }
+
       if (method === 'POST' && path === '/runs') {
         state.runsPosted += 1
+        if (parsed.conversationId !== undefined) {
+          if (typeof parsed.conversationId !== 'string' || parsed.conversationId.length === 0) return send(400, { error: 'invalid_input' })
+          if (!state.conversations.has(parsed.conversationId)) return send(404, { error: 'conversation_not_found' })
+        }
         const run = createRun(parsed)
         return send(202, parsed.conversationId === undefined ? { runId: run.id } : { runId: run.id, conversationId: run.conversationId })
       }
@@ -465,6 +493,7 @@ function createFakeKernel(options = {}) {
       const entriesMatch = /^\/conversations\/([^/]+)\/entries$/.exec(path)
       if (method === 'GET' && entriesMatch !== null) {
         const conversationId = decodeURIComponent(entriesMatch[1])
+        if (!state.conversations.has(conversationId)) return send(404, { error: 'conversation_not_found' })
         const afterSeq = Number(url.searchParams.get('afterSeq') ?? 0)
         const limit = Number(url.searchParams.get('limit') ?? 50)
         if (!Number.isInteger(afterSeq) || afterSeq < 0) return send(400, { error: 'invalid_after_seq' })
@@ -493,6 +522,8 @@ async function startKernel(t, options) {
     kernel.server.closeAllConnections?.()
     await new Promise((resolve) => kernel.server.close(resolve))
   })
+  // 每个假内核先经 N10 建立产品会话，后续测试沿用 conv_1。
+  await createConversation({ baseUrl, title: 'fixture' })
   return { baseUrl, state: kernel.state }
 }
 
@@ -539,6 +570,28 @@ test('A0：无等待的一轮走 N7→N4→N9，状态 lowercase 且 runsInTurn=
     turns: [turnFromState(state, { runIds: driven.runIds })],
   })
   assert.equal(judged.passed, true, JSON.stringify(judged.failures))
+})
+
+test('A14: N10 creates a product conversation; N7/N9 reject unknown conversationId', async (t) => {
+  const { baseUrl, state } = await startKernel(t)
+  assert.equal(state.conversations.size, 1, 'startKernel 已通过 N10 建立 conv_1')
+
+  const created = await createConversation({ baseUrl, title: 'eval:custom' })
+  assert.match(created.conversationId, /^conv_/)
+  assert.equal(created.title, 'eval:custom')
+  assert.equal(typeof created.createdAt, 'string')
+  assert.equal(state.conversations.has(created.conversationId), true)
+
+  await assert.rejects(() => createConversation({ baseUrl, title: '' }), /HTTP 400 invalid_title/)
+  const missing = 'eval_fabricated_1'
+  await assert.rejects(() => submitRun({ baseUrl, input: 'x', conversationId: missing }), /HTTP 404 conversation_not_found/)
+  await assert.rejects(() => fetchEntries({ baseUrl, conversationId: missing }), /HTTP 404 conversation_not_found/)
+
+  const submitted = await submitRun({ baseUrl, input: '只回答两个字：收到', conversationId: created.conversationId })
+  assert.equal(submitted.conversationId, created.conversationId)
+  const entries = await fetchEntries({ baseUrl, conversationId: created.conversationId })
+  assert.equal(entries.length, 2)
+  assert.equal(state.requests.filter((line) => line.startsWith('POST /conversations')).length, 3, 'startKernel 1 + 成功创建 1 + 坏标题 1')
 })
 
 test('A1：批准后同 run 继续完成，不再新起 run，runsInTurn=1 通过', async (t) => {
@@ -942,7 +995,6 @@ test('A11：旧路由全 404 not_found，就绪探测走 N1 且旧 /capabilities
   const { baseUrl, state } = await startKernel(t)
   for (const [method, path] of [
     ['GET', '/capabilities'],
-    ['POST', '/conversations'],
     ['GET', '/conversations/conv_1/items'],
     ['POST', '/conversations/conv_1/items/i1/approval'],
     ['POST', '/conversations/conv_1/forms'],
@@ -955,11 +1007,11 @@ test('A11：旧路由全 404 not_found，就绪探测走 N1 且旧 /capabilities
     assert.equal(response.status, 404, `${method} ${path}`)
     assert.deepEqual(await response.json(), { error: 'not_found' })
   }
-  assert.equal(state.oldRouteHits.length, 5)
+  assert.equal(state.oldRouteHits.length, 4)
 
   const ready = await waitForReady({ baseUrl, timeoutMs: 1000, intervalMs: 20 })
   assert.equal(ready.readiness, 'N1')
-  assert.equal(state.oldRouteHits.length, 5, 'waitForReady 不得再打旧路由')
+  assert.equal(state.oldRouteHits.length, 4, 'waitForReady 不得再打旧路由')
   assert.equal(state.requests.filter((line) => line.includes('/capabilities')).length, 1, '只有负向探针打过一次旧路由')
 
   const oldServer = createServer((request, response) => {
