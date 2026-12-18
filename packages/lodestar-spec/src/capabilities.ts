@@ -5,9 +5,9 @@ import type { UiHint } from './ui.js'
 /**
  * 能力面诊断的一条：资产声明了但能力缺失、可用但受接口限制、索引里的成员包缺文件。
  *
- * 定义在 spec 而不是 runtime，是因为它出现在 `GET /capabilities` 的**响应体**里——跨进程的线上形状
- * 属于契约。runtime 的 `CapsetDiagnostic` 是它的类型别名（那边加了 `kind` 联合，值域一致），
- * 服务端与 client 都用这一份，别再各自手抄。
+ * 它是服务端内部诊断形状的一部分：`CapabilitiesView` 不再作为 N14 的公开响应体，
+ * N14 返回 `CapabilitiesCatalogView`（见 `conversations.ts`）。runtime 的 `CapsetDiagnostic`
+ * 是它的类型别名（那边加了 `kind` 联合，值域一致），服务端内部沿用这一份，别再各自手抄。
  */
 export interface CapsetDiagnosticView {
   readonly kind: 'degraded' | 'missing' | 'member-missing'
@@ -41,7 +41,9 @@ export interface WithheldCapabilityView {
 }
 
 /**
- * `GET /capabilities` 的响应。
+ * 服务端内部诊断形状，**不是** N14 的公开响应体：N14 返回 `CapabilitiesCatalogView`
+ * （见 `conversations.ts`），只含最小 `tools` 目录，不带本接口的
+ * `capset`/`writeTools`/`withheld`/`diagnostics`。
  *
  * 注意 `writeTools` 是**启动配置**（`off`/`on`），不是这次请求的开关——同一进程内它不会变。
  */
