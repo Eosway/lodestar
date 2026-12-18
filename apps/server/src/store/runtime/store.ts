@@ -18,6 +18,9 @@ import {
   isRunStatus,
   isRunTerminal,
   type ConfirmationCard,
+  type ConversationDetail,
+  type ConversationListResponse,
+  type ConversationSummary,
   type DecisionAction,
   type DecisionView,
   type ErrorCode,
@@ -96,6 +99,7 @@ import type {
   ApprovedOperationSnapshot,
   CancelRunResult,
   CloseWaitInput,
+  CreateConversationInput,
   CreateOperationInput,
   CreateRunInput,
   CreateRuntimeStoreOptions,
@@ -104,6 +108,7 @@ import type {
   EntriesPage,
   EntriesPageQuery,
   InternalEntriesPage,
+  ListConversationsQuery,
   OpenWaitInput,
   OpenRuntimeStoreOptions,
   ReadRunEventsOptions,
@@ -833,6 +838,42 @@ function entryFromJoinedRow(row: EntryJoinedRow): SessionEntry {
   }
 }
 
+interface ConversationRow {
+  readonly id: string
+  readonly actor_id: string
+  readonly created_at: string
+  readonly title: string | null
+  readonly archived_at: string | null
+  readonly origin: string
+}
+
+interface ConversationSummaryRow {
+  readonly id: string
+  readonly title: string | null
+  readonly created_at: string
+  readonly archived_at: string | null
+  readonly updated_at: string
+  readonly pending_approval_count: number
+  readonly pending_input_count: number
+}
+
+function conversationSummaryView(row: ConversationSummaryRow): ConversationSummary {
+  const pendingApprovalCount = Number(row.pending_approval_count)
+  const pendingInputCount = Number(row.pending_input_count)
+  return {
+    id: row.id,
+    title: row.title ?? '',
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    pendingApprovalCount,
+    pendingInputCount,
+    pendingWaitCount: pendingApprovalCount + pendingInputCount,
+    ...(row.archived_at === null ? {} : { archivedAt: row.archived_at }),
+  }
+}
+
+const CONVERSATION_SELECT_COLS = 'id, actor_id, created_at, title, archived_at, origin'
+
 // ---------------------------------------------------------------------------
 // store 实现
 // ---------------------------------------------------------------------------
@@ -1050,12 +1091,219 @@ class InternalStore implements RuntimeStore {
 
   // ------------------------------------------------------------------ conversations
 
-  #ensureConversationOwned(actorId: string, conversationId: string, createdAt: string): void {
-    this.#db.prepare('INSERT OR IGNORE INTO runtime_conversations (id, actor_id, created_at) VALUES (?, ?, ?)').run(conversationId, actorId, createdAt)
+  /** B-8：会话有效 run 归属谓词单源（含 keyed 排队 submission 映射与同 actor 约束）。 */
+  #effectiveRunPredicate(rAlias = 'r', cAlias = 'c', sAlias = 's'): string {
+    return `(${rAlias}.conversation_id = ${cAlias}.id OR (${rAlias}.conversation_id IS NULL AND ${sAlias}.conversation_id = ${cAlias}.id)) AND ${rAlias}.actor_id = ${cAlias}.actor_id AND (${sAlias}.actor_id IS NULL OR ${sAlias}.actor_id = ${rAlias}.actor_id)`
+  }
+
+  /** M-1：公共产品会话 id 的空/超长/非法形态统一归为 not_found，不泄出 invalid_input/500。 */
+  #normalizePublicConversationId(conversationId: unknown): string {
+    try {
+      return requireId(conversationId, 'conversationId')
+    } catch {
+      throw new RuntimeStoreError('not_found', 'conversation not found')
+    }
+  }
+
+  /** 产品面断言：只查不建；非本人 / internal / 不存在一律 not_found，防枚举且不碰旧行。 */
+  #assertProductConversation(actorId: string, conversationId: unknown): ConversationRow {
+    requireNonEmptyString(actorId, 'actorId')
+    const id = this.#normalizePublicConversationId(conversationId)
+    const row = this.#db.prepare(`SELECT ${CONVERSATION_SELECT_COLS} FROM runtime_conversations WHERE id = ?`).get(id) as unknown as ConversationRow | undefined
+    if (row === undefined || row.origin !== 'product') throw new RuntimeStoreError('not_found', 'conversation not found')
+    if (row.actor_id !== actorId) throw new RuntimeStoreError('not_owned', 'conversation not owned')
+    return row
+  }
+
+  #assertSubmittable(actorId: string, conversationId: unknown): ConversationRow {
+    const row = this.#assertProductConversation(actorId, conversationId)
+    if (row.archived_at !== null) {
+      throw new RuntimeStoreError('conversation_archived', 'conversation is archived', { conversationId: row.id })
+    }
+    return row
+  }
+
+  /** 内部路径专用：无键 conv_local_* 与内部条目追加可隐式建 internal 会话；绝不对已存在行 UPDATE。 */
+  #ensureInternalConversation(actorId: string, conversationId: string, createdAt: string): void {
+    requireNonEmptyString(actorId, 'actorId')
+    requireId(conversationId, 'conversationId')
+    requireTimestamp(createdAt, 'createdAt')
+    this.#db
+      .prepare(`INSERT OR IGNORE INTO runtime_conversations (id, actor_id, created_at, title, archived_at, origin) VALUES (?, ?, ?, NULL, NULL, 'internal')`)
+      .run(conversationId, actorId, createdAt)
     const row = this.#db.prepare('SELECT actor_id FROM runtime_conversations WHERE id = ?').get(conversationId) as unknown as { actor_id: string } | undefined
     if (row === undefined || row.actor_id !== actorId) {
       throw new RuntimeStoreError('not_owned', 'conversation not owned', { conversationId } as RuntimeStoreErrorDetails)
     }
+  }
+
+  /** 有效归属谓词命中的最早非终态 run（created_at ASC, id ASC）；keyed 排队 run 经 submission 映射。 */
+  #findEarliestActiveRunId(actorId: string, conversationId: string, excludeRunId?: string): string | undefined {
+    const predicate = this.#effectiveRunPredicate('r', 'c', 's')
+    const terminalList = RUN_TERMINAL_STATUSES.map((value) => `'${value}'`).join(', ')
+    const exclude = excludeRunId === undefined ? '' : 'AND r.id <> ?'
+    const params: string[] = [conversationId, actorId]
+    if (excludeRunId !== undefined) params.push(excludeRunId)
+    const row = this.#db
+      .prepare(
+        `SELECT r.id AS id FROM runtime_conversations c
+         JOIN runtime_runs r ON r.actor_id = c.actor_id
+         LEFT JOIN runtime_run_submissions s ON s.run_id = r.id
+         WHERE c.id = ? AND c.actor_id = ? AND c.origin = 'product'
+           AND ${predicate}
+           AND r.status NOT IN (${terminalList}) ${exclude}
+         ORDER BY r.created_at ASC, r.id ASC LIMIT 1`
+      )
+      .get(...params) as unknown as { id: string } | undefined
+    return row?.id
+  }
+
+  /** 单读语句/单快照聚合：会话摘要 + 最后条目录入时间 + 三类 pending 计数（共享归属谓词）。 */
+  #queryConversationSummaries(actorId: string, includeArchived: boolean, conversationId: string | undefined, limit: number): readonly ConversationSummary[] {
+    const predicate = this.#effectiveRunPredicate('r', 'c', 's')
+    const archivedFilter = includeArchived ? '' : 'AND c.archived_at IS NULL'
+    const idFilter = conversationId === undefined ? '' : 'AND c.id = ?'
+    const params: (string | number)[] = [actorId]
+    if (conversationId !== undefined) params.push(conversationId)
+    params.push(limit)
+    const rows = this.#db
+      .prepare(
+        `WITH owned AS (
+           SELECT c.id AS id, c.actor_id AS actor_id, c.title AS title, c.created_at AS created_at, c.archived_at AS archived_at
+           FROM runtime_conversations c
+           WHERE c.actor_id = ? AND c.origin = 'product' ${archivedFilter} ${idFilter}
+         ),
+         effective_runs AS (
+           SELECT DISTINCT c.id AS conversation_id, r.id AS run_id
+           FROM owned c
+           JOIN runtime_runs r ON r.actor_id = c.actor_id
+           LEFT JOIN runtime_run_submissions s ON s.run_id = r.id
+           WHERE ${predicate}
+         ),
+         wait_counts AS (
+           SELECT w.run_id AS run_id,
+             SUM(CASE WHEN w.kind = 'approval' THEN 1 ELSE 0 END) AS approval_count,
+             SUM(CASE WHEN w.kind = 'input' THEN 1 ELSE 0 END) AS input_count
+           FROM runtime_waits w
+           WHERE w.status = 'open'
+           GROUP BY w.run_id
+         )
+         SELECT c.id AS id, c.title AS title, c.created_at AS created_at, c.archived_at AS archived_at,
+           COALESCE((SELECT e.created_at FROM runtime_session_entries e WHERE e.conversation_id = c.id AND e.actor_id = c.actor_id ORDER BY e.seq DESC LIMIT 1), c.created_at) AS updated_at,
+           COALESCE(SUM(wc.approval_count), 0) AS pending_approval_count,
+           COALESCE(SUM(wc.input_count), 0) AS pending_input_count
+         FROM owned c
+         LEFT JOIN effective_runs er ON er.conversation_id = c.id
+         LEFT JOIN wait_counts wc ON wc.run_id = er.run_id
+         GROUP BY c.id, c.title, c.created_at, c.archived_at, c.actor_id
+         ORDER BY updated_at DESC, c.created_at DESC, c.id DESC
+         LIMIT ?`
+      )
+      .all(...params) as unknown as ConversationSummaryRow[]
+    return rows.map(conversationSummaryView)
+  }
+
+  #loadConversationSummary(actorId: string, conversationId: string): ConversationSummary {
+    const summary = this.#queryConversationSummaries(actorId, true, conversationId, 1)[0]
+    if (summary === undefined) throw new RuntimeStoreError('not_found', 'conversation not found')
+    return summary
+  }
+
+  createConversation(actorId: string, input: CreateConversationInput): ConversationSummary {
+    const rawInput: unknown = input
+    if (!isPlainObject(rawInput)) throw new RuntimeStoreError('invalid_input', 'conversation input must be an object')
+    for (const key of Object.keys(rawInput)) {
+      if (key !== 'id' && key !== 'title' && key !== 'createdAt') {
+        throw new RuntimeStoreError('invalid_input', 'unsupported conversation input field')
+      }
+    }
+    const actor = requireNonEmptyString(actorId, 'actorId')
+    const id = requireId(rawInput.id, 'conversation.id')
+    if (typeof rawInput.title !== 'string') throw new RuntimeStoreError('invalid_input', 'conversation.title must be a string')
+    const createdAt = requireTimestamp(rawInput.createdAt, 'conversation.createdAt')
+    return this.#write('createConversation', {}, () => {
+      try {
+        this.#db
+          .prepare(`INSERT INTO runtime_conversations (id, actor_id, created_at, title, archived_at, origin) VALUES (?, ?, ?, ?, NULL, 'product')`)
+          .run(id, actor, createdAt, rawInput.title as string)
+      } catch (error) {
+        if (isUniqueViolation(error)) throw new RuntimeStoreError('conflict', 'conversation id already exists', { conversationId: id })
+        throw error
+      }
+      return this.#loadConversationSummary(actor, id)
+    })
+  }
+
+  listConversations(actorId: string, query?: ListConversationsQuery): ConversationListResponse {
+    const actor = requireNonEmptyString(actorId, 'actorId')
+    if (query !== undefined && !isPlainObject(query)) throw new RuntimeStoreError('invalid_input', 'conversation query must be an object')
+    const limit = query?.limit ?? ENTRIES_LIMIT_DEFAULT
+    if (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1 || limit > ENTRIES_LIMIT_MAX) {
+      throw new RuntimeStoreError('invalid_limit', `limit must be an integer between 1 and ${ENTRIES_LIMIT_MAX}`)
+    }
+    const includeArchived = query?.includeArchived ?? false
+    if (typeof includeArchived !== 'boolean') throw new RuntimeStoreError('invalid_input', 'includeArchived must be a boolean')
+    return this.#read(() => ({ items: this.#queryConversationSummaries(actor, includeArchived, undefined, limit) }))
+  }
+
+  getConversationDetail(actorId: string, conversationId: string): ConversationDetail {
+    const actor = requireNonEmptyString(actorId, 'actorId')
+    return this.#read(() => {
+      const row = this.#assertProductConversation(actor, conversationId)
+      const summary = this.#loadConversationSummary(actor, row.id)
+      const activeRunId = this.#findEarliestActiveRunId(actor, row.id)
+      const conversation: ConversationSummary & { activeRunId?: string } = {
+        id: summary.id,
+        title: summary.title,
+        createdAt: summary.createdAt,
+        updatedAt: summary.updatedAt,
+        pendingApprovalCount: summary.pendingApprovalCount,
+        pendingInputCount: summary.pendingInputCount,
+        pendingWaitCount: summary.pendingWaitCount,
+        ...(summary.archivedAt === undefined ? {} : { archivedAt: summary.archivedAt }),
+        ...(activeRunId === undefined ? {} : { activeRunId }),
+      }
+      return { conversation }
+    })
+  }
+
+  renameConversation(actorId: string, conversationId: string, title: string): ConversationSummary {
+    const actor = requireNonEmptyString(actorId, 'actorId')
+    if (typeof title !== 'string') throw new RuntimeStoreError('invalid_input', 'conversation.title must be a string')
+    return this.#write('renameConversation', {}, () => {
+      const row = this.#assertProductConversation(actor, conversationId)
+      if (row.title !== title) {
+        this.#db.prepare("UPDATE runtime_conversations SET title = ? WHERE id = ? AND actor_id = ? AND origin = 'product'").run(title, row.id, actor)
+      }
+      return this.#loadConversationSummary(actor, row.id)
+    })
+  }
+
+  archiveConversation(actorId: string, conversationId: string, archived: boolean, at?: string): ConversationSummary {
+    const actor = requireNonEmptyString(actorId, 'actorId')
+    if (typeof archived !== 'boolean') throw new RuntimeStoreError('invalid_input', 'archived must be a boolean')
+    const archivedAt = at === undefined ? new Date().toISOString() : requireTimestamp(at, 'at')
+    return this.#write('archiveConversation', {}, () => {
+      const row = this.#assertProductConversation(actor, conversationId)
+      if (archived) {
+        const activeRunId = this.#findEarliestActiveRunId(actor, row.id)
+        if (activeRunId !== undefined) {
+          throw new RuntimeStoreError('conversation_busy', 'conversation has an active run', { conversationId: row.id })
+        }
+        if (row.archived_at === null) {
+          this.#db
+            .prepare("UPDATE runtime_conversations SET archived_at = COALESCE(archived_at, ?) WHERE id = ? AND actor_id = ? AND origin = 'product'")
+            .run(archivedAt, row.id, actor)
+        }
+      } else {
+        this.#db.prepare("UPDATE runtime_conversations SET archived_at = NULL WHERE id = ? AND actor_id = ? AND origin = 'product'").run(row.id, actor)
+      }
+      return this.#loadConversationSummary(actor, row.id)
+    })
+  }
+
+  setConversationArchived(actorId: string, conversationId: string, archived: boolean, at?: string): ConversationSummary {
+    return this.archiveConversation(actorId, conversationId, archived, at)
   }
 
   // ------------------------------------------------------------------ runs
@@ -1064,9 +1312,8 @@ class InternalStore implements RuntimeStore {
     requireNonEmptyString(actorId, 'actorId')
     const id = requireId(input.id, 'run.id')
     const createdAt = requireTimestamp(input.createdAt, 'createdAt')
-    if (input.conversationId !== undefined) requireId(input.conversationId, 'conversationId')
     return this.#write('createRun', { runId: id }, () => {
-      if (input.conversationId !== undefined) this.#ensureConversationOwned(actorId, input.conversationId, createdAt)
+      if (input.conversationId !== undefined) this.#assertSubmittable(actorId, input.conversationId)
       try {
         this.#db
           .prepare(
@@ -1090,22 +1337,18 @@ class InternalStore implements RuntimeStore {
   bindRunConversation(actorId: string, runId: string, conversationId: string, at: string): RunView {
     requireNonEmptyString(actorId, 'actorId')
     const id = requireId(runId, 'runId')
-    const conversation = requireId(conversationId, 'conversationId')
     const updatedAt = requireTimestamp(at, 'at')
     return this.#write('bindRunConversation', { runId: id }, () => {
       const row = this.#ownedRun(actorId, id)
       if (isRunTerminal(row.status as RunStatus)) throw new RuntimeStoreError('run_terminal', 'run is already terminal', { runId: id })
+      const product = this.#assertSubmittable(actorId, conversationId)
+      const conversation = product.id
       if (row.conversation_id === conversation) return this.#runViewFromRow(row)
       if (row.conversation_id !== null && row.conversation_id !== conversation) {
         throw new RuntimeStoreError('invalid_input', 'run already belongs to a different conversation', { runId: id })
       }
-      const other = this.#db
-        .prepare(
-          `SELECT id FROM runtime_runs WHERE conversation_id = ? AND id <> ? AND status NOT IN (${RUN_TERMINAL_STATUSES.map((value) => `'${value}'`).join(', ')}) LIMIT 1`
-        )
-        .get(conversation, id) as unknown as { id: string } | undefined
+      const other = this.#findEarliestActiveRunId(actorId, conversation, id)
       if (other !== undefined) throw new RuntimeStoreError('active_run_exists', 'conversation already has an active run', { conversationId: conversation })
-      this.#ensureConversationOwned(actorId, conversation, updatedAt)
       const changed = this.#db
         .prepare('UPDATE runtime_runs SET conversation_id = ?, updated_at = ? WHERE id = ? AND actor_id = ? AND conversation_id IS NULL')
         .run(conversation, updatedAt, id, actorId)
@@ -1138,21 +1381,14 @@ class InternalStore implements RuntimeStore {
       if (typeof input.text !== 'string' || input.text.trim().length === 0) {
         throw new RuntimeStoreError('invalid_input', 'run submission text must be a non-empty string')
       }
-      if (input.conversationId !== undefined) requireId(input.conversationId, 'conversationId')
+      const conversationId = input.conversationId
+      if (conversationId !== undefined) this.#assertSubmittable(actorId, conversationId)
       const sameId = this.#db.prepare('SELECT id FROM runtime_runs WHERE id = ?').get(runId) as unknown as { id: string } | undefined
       if (sameId !== undefined) throw new RuntimeStoreError('conflict', 'run id already exists', { runId })
-      const conversationId = input.conversationId
       let storedConversationId: string | null = null
       let queuedBehindActive = false
       if (conversationId !== undefined) {
-        this.#ensureConversationOwned(actorId, conversationId, createdAt)
-        const active = this.#db
-          .prepare(
-            `SELECT r.id FROM runtime_runs r LEFT JOIN runtime_run_submissions s ON s.run_id = r.id
-             WHERE r.status NOT IN (${RUN_TERMINAL_STATUSES.map((value) => `'${value}'`).join(', ')})
-               AND (r.conversation_id = ? OR s.conversation_id = ?) LIMIT 1`
-          )
-          .get(conversationId, conversationId) as unknown as { id: string } | undefined
+        const active = this.#findEarliestActiveRunId(actorId, conversationId)
         queuedBehindActive = active !== undefined
         storedConversationId = queuedBehindActive ? null : conversationId
       }
@@ -2608,7 +2844,7 @@ class InternalStore implements RuntimeStore {
     if (draft.runId !== undefined) requireId(draft.runId, 'runId')
     const runRedaction = draft.runId === undefined ? undefined : this.#runRedaction(draft.runId)
     const redaction = mergeRedactionOptions(composeRedaction(options?.redaction), runRedaction)
-    this.#ensureConversationOwned(actorId, conversationId, createdAt)
+    this.#ensureInternalConversation(actorId, conversationId, createdAt)
     if (draft.runId !== undefined) {
       const run = this.#db.prepare('SELECT id, conversation_id FROM runtime_runs WHERE id = ?').get(draft.runId) as unknown as
         { id: string; conversation_id: string | null } | undefined
@@ -2912,7 +3148,7 @@ class InternalStore implements RuntimeStore {
 
   listConversationEntriesForActor(actorId: string, conversationId: string, afterSeq?: number, limit?: number): EntriesPage {
     return this.#read(() => {
-      this.#assertConversationOwned(actorId, conversationId)
+      this.#assertProductConversation(actorId, conversationId)
       // 归属断言先于 query 形态校验：非本人/不存在的会话不因畸形 query 泄漏形态错误（N9 防枚举）。
       const query = this.#normalizeEntriesQuery({ ...(afterSeq === undefined ? {} : { afterSeq }), ...(limit === undefined ? {} : { limit }) })
       const rows = this.#loadEntriesPage(actorId, conversationId, query.afterSeq, query.limit)

@@ -116,7 +116,10 @@ export const RUNTIME_SCHEMA_SQL = `
   CREATE TABLE IF NOT EXISTS runtime_conversations (
     id TEXT PRIMARY KEY,
     actor_id TEXT NOT NULL,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    title TEXT,
+    archived_at TEXT,
+    origin TEXT NOT NULL DEFAULT 'internal' CHECK (origin IN ('product', 'internal'))
   );
 
   -- 逻辑 runs：六态（无 cancelling）；failure 仅 failed；ended_at 仅终态；answer 仅 completed。
@@ -432,4 +435,11 @@ export function ensureRuntimeSchema(db: DatabaseSync): void {
   const columns = new Set((db.prepare('PRAGMA table_info(runtime_run_submissions)').all() as unknown as { name: string }[]).map((row) => row.name))
   if (!columns.has('input_text')) db.exec('ALTER TABLE runtime_run_submissions ADD COLUMN input_text TEXT')
   if (!columns.has('entry_id')) db.exec('ALTER TABLE runtime_run_submissions ADD COLUMN entry_id TEXT')
+  // W6b：产品会话元数据只增量补列；旧行保持 title/archived_at NULL、origin='internal'，绝不 UPDATE/重建。
+  const conversationColumns = new Set((db.prepare('PRAGMA table_info(runtime_conversations)').all() as unknown as { name: string }[]).map((row) => row.name))
+  if (!conversationColumns.has('title')) db.exec('ALTER TABLE runtime_conversations ADD COLUMN title TEXT')
+  if (!conversationColumns.has('archived_at')) db.exec('ALTER TABLE runtime_conversations ADD COLUMN archived_at TEXT')
+  if (!conversationColumns.has('origin')) {
+    db.exec("ALTER TABLE runtime_conversations ADD COLUMN origin TEXT NOT NULL DEFAULT 'internal' CHECK (origin IN ('product', 'internal'))")
+  }
 }

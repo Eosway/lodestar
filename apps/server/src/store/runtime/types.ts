@@ -1,5 +1,8 @@
 import type {
   ConfirmationCard,
+  ConversationDetail,
+  ConversationListResponse,
+  ConversationSummary,
   DecisionAction,
   DecisionView,
   ErrorCode,
@@ -68,6 +71,19 @@ export interface CreateRunInput {
   readonly id: string
   readonly conversationId?: string
   readonly createdAt: string
+}
+
+/** W6b：产品会话创建入参（origin 由 store 硬编码为 product，绝不接受调用方覆盖）。 */
+export interface CreateConversationInput {
+  readonly id: string
+  readonly title: string
+  readonly createdAt: string
+}
+
+export interface ListConversationsQuery {
+  readonly limit?: number
+  /** 缺省 false：默认不返回已归档会话。 */
+  readonly includeArchived?: boolean
 }
 
 export interface RunMutationResult {
@@ -543,6 +559,13 @@ export interface RuntimeToolEvidenceView {
 export interface RuntimeStore {
   /** 释放连接并归还库锁（幂等）。 */
   close(): void
+  // W6b conversations（产品面与内部投影严格分流）
+  createConversation(actorId: string, input: CreateConversationInput): ConversationSummary
+  listConversations(actorId: string, query?: ListConversationsQuery): ConversationListResponse
+  getConversationDetail(actorId: string, conversationId: string): ConversationDetail
+  renameConversation(actorId: string, conversationId: string, title: string): ConversationSummary
+  archiveConversation(actorId: string, conversationId: string, archived: boolean, at?: string): ConversationSummary
+  setConversationArchived(actorId: string, conversationId: string, archived: boolean, at?: string): ConversationSummary
   // runs
   createRun(actorId: string, input: CreateRunInput): RunMutationResult
   /** 激活排队中的 keyed run：把提交时暂存的 conversationId 绑定到 run 行。 */

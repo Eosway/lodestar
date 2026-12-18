@@ -10,6 +10,8 @@ export type RuntimeStoreErrorCode =
   | 'not_owned'
   | 'conflict'
   | 'active_run_exists'
+  | 'conversation_busy'
+  | 'conversation_archived'
   | 'run_terminal'
   | 'run_blocked_by_unknown'
   | 'run_finished'
