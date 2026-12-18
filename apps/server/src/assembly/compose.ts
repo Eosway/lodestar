@@ -59,7 +59,7 @@ export interface Composed {
   readonly coordinator: RunCoordinator
   readonly waits: WaitService
   readonly deltaBus: DeltaBus
-  /** 已装配、未 listen 的服务（只注册 N1–N9）。 */
+  /** 已装配、未 listen 的服务（默认注册 N1–N14 运行时产品面路由；旧路由不注册/404）。 */
   readonly app: FastifyInstance
   readonly registry: ToolRegistry
   readonly withheld: readonly WithheldTool[]

@@ -1,7 +1,7 @@
 /**
  * `@eosway/lodestar-server` 的公开面：在自有进程里挂起 v0.4 运行时 API。
  *
- * W5c 起只有一条默认路径：RuntimeStore + RunCoordinator + WaitService + N1–N9 HTTP。
+ * W5c 起只有一条默认路径：RuntimeStore + RunCoordinator + WaitService + N1–N14 HTTP。
  * 不再导出旧 Hub / 旧内存与 SQLite 仓储 / 旧 HTTP 工厂：旧路径已退场。
  *
  * 最小用法（`createRuntimeHttpServer` 返回 Fastify 实例，不自建、也不吃外部实例）：
@@ -10,7 +10,7 @@
  * import { createDevIdentityResolver, createRuntimeHttpServer, openRuntimeStore } from '@eosway/lodestar-server'
  *
  * const store = openRuntimeStore('./lodestar.db')
- * // 通过 compose 或自建 coordinator / waits 后装配 N1–N9；生产入口是 main.ts/bootstrap。
+ * // 通过 compose（默认注册 N1–N14）或自建 coordinator / waits 后装配 N1–N14；生产入口是 main.ts/bootstrap。
  * ```
  */
 

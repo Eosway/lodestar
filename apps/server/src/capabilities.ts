@@ -1,11 +1,12 @@
 import type { CapabilitiesView as CapabilitiesViewOfSpec, CapabilityToolView, WithheldCapabilityView } from '@eosway/lodestar-spec'
 
 /**
- * `GET /capabilities` 的响应形状住在 spec 里（`packages/lodestar-spec/src/capabilities.ts`）。
+ * 内部能力诊断形状仍定义在 spec（`packages/lodestar-spec/src/capabilities.ts`），这里只保留
+ * 历史上的三个别名，让既有 import 不必动。
  *
- * 它是跨进程的线上形状，服务端与客户端必须读同一份定义——手抄一份在这里，
- * 两边就会各自漂移，而且没有任何东西钉得住。这里只保留历史上的三个名字，
- * 让既有 import 不必动。
+ * `CapabilitiesView` 仅用于服务端内部诊断，不是 N14 公开响应体；`GET /capabilities`（N14）
+ * 返回 `CapabilitiesCatalogView` 最小 `{ tools }` 目录（见 `packages/lodestar-spec/src/conversations.ts`），
+ * 不含 `capset`/`writeTools`/`withheld`/`diagnostics`。
  */
 export type CapabilitiesView = CapabilitiesViewOfSpec
 

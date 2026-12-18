@@ -146,7 +146,8 @@ function mappedConversationError(error: unknown): WaitServiceError | undefined {
 }
 
 /**
- * W3b 测试装配显式开启的 N1–N9 运行时 HTTP 路由。默认装配不注册这些路由。
+ * 默认装配注册的 N1–N14 运行时 HTTP 产品面路由；旧路由不注册，未匹配请求统一返回 404。
+ * N14 `GET /capabilities` 只投影 `CapabilitiesCatalogView` 最小工具目录（不含 withheld/内部诊断）。
  */
 export function createRuntimeHttpServer(options: RuntimeHttpOptions): FastifyInstance {
   const heartbeatMs = options.heartbeatMs ?? 15000

@@ -1,204 +1,114 @@
 # @eosway/lodestar-vue
 
-Vue 3 headless 绑定：只提供 `useLodestarTaskRun` 组合函数与类型面，不含任何渲染组件，也不绑定 Element Plus 等组件库。仓库里的 `examples/` 放了三个最小的示例组件（输入框、消息流、工具卡），**不随包发布**（`files: ["dist"]`），复制出去自己改即可。
+Vue 3 headless 绑定：只提供 `useLodestarTaskRun` 组合函数与类型面，不提供渲染组件，也不绑定 Pinia、Router、业务 store 或组件库。仓库内 `examples/` 是复制用的最小源码示例，不随包发布（`files: ["dist"]`）。
 
-## 0.3.0 迁移（从 0.2.0）
+> 口径：本文件对齐当前主仓 W6 源码（0.4.0 开发线）。**完整接入用法与 usage 明确留到 v0.4.1（v0.4.0 已知缺口）**，本版只记录已落地的公开 API、状态语义与迁移边界；不要参考旧版 README 的 `LodestarRunStatus` / `pendingApproval` / `terminal` 示例。
 
-五处破坏性改动，前四处都是「确认面整个删除」的后果，第五处跟着多轮来：
+## 公开面
 
-1. **确认面整个删除**：`pendingConfirmation` / `confirmationResult` / `confirmationRemainingMs` / `decide()` / `LodestarConfirmationResult` 全部移除，`confirmation.required` 与 `confirmation.expired` 两个事件本包不再处理。人工拍板只剩一条路——**条目审批**（`pendingApproval` + `decideApproval('approve' | 'reject')`）：原来接 `decide('confirm')` 的按钮改成 `decideApproval('approve')`，接 `decide('reject')` 的改成 `decideApproval('reject')`。**拒绝的理由跟着 `comment` 字段一起消失**：拒绝就结束这一轮，想说明理由由用户发下一条普通消息（那是下一轮对话，不是这次裁决的附言）。
-2. **「结束本任务」改走 `stop()`**：`stop()` 语义是**整轮结束**（停订阅并 `cancelRun`），替换 0.2.0 的 `decide('cancel')`。
-3. **client 面同步收窄**：`client.confirmRun()` 与 `client.listConversationMessages()` 删除，连同 `ConversationMessage` / `ConversationMessagesQuery` / `ConversationMessagesResponse` 三个类型。读历史只有一个入口 `client.listConversationItems(conversationId, { limit })`——条目带 `type` / `payload` / `approval_status`，消息页只是它的一个投影。`WireErrorCode` 同时少三个 `confirmation_*` 码。
-4. **审批上行 `body` 只有 `{ decision }` 一个键**：`decision` 只有 `approve` / `reject`，别的值一律 400 `invalid_decision`。
-5. **`reset()` 不再清屏**（vue 面）：多轮让 `messages` 与 `conversationId` 成了**会话**的东西，`reset()` 只停止并复位**这一轮**——**不清 `messages`、不清 `conversationId`**。这条是**静默的行为变更**：依赖「`reset()` 顺手清屏」的调用点不会编译失败，只会留下旧消息。改法：换 `newConversation()`（开新会话，屏自然空，返回新会话 id）或 `restoreConversation(id)`（切到已有会话并重建历史）；只想清空消息列表、仍留在当前会话时直接清 `messages.value`。见下文「多轮：一个会话里连续问」。
+- 根入口导出 `useLodestarTaskRun`，并再导出 `@eosway/lodestar-client/contract` 的稳定运行时面：`createLodestarClient`、`identityHeaders`、`LodestarClient`、`LodestarError`、`WIRE_ERROR_CODES`、`errorForStatus`、`formatIdentityHeader`、`formatPermissionsHeader`、`IdentityEncodingError`。
+- 本包自有类型（10 个）：`AttachRunOptions`、`LodestarMessage`、`LodestarStreamingMessage`、`LodestarToolState`、`LodestarUiError`、`RestoreConversationOptions`、`StartRunOptions`、`SubmitFormOptions`、`UseLodestarTaskRun`、`UseLodestarTaskRunOptions`。
+- 额外从根入口类型导出：`ApprovalWaitView`、`DecisionView`、`InputSubmissionView`、`RunStatus`、`RunTerminalStatus`、`UiNavigateView`；其余 client/spec 契约类型经 client contract 再导出。`RunStatus` / `RunTerminalStatus` 直接取自 spec，不在本包重复定义。
+- `useLodestarTaskRun(client: LodestarClient, options?: UseLodestarTaskRunOptions): UseLodestarTaskRun`；`UseLodestarTaskRunOptions` 当前只有 `onNavigate?: (view: UiNavigateView) => void`。
 
-## 0.2.0 迁移（从 0.1.0）
+### 返回状态
 
-四处破坏性改动，都在公共面上，改名或删除后旧调用会立刻报错——除第三项，它是**静默**的：
+| 字段                                     | 类型                                                                                   | 来源与约束                                                                                                      |
+| ---------------------------------------- | -------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| `client`                                 | `LodestarClient`                                                                       | 构造时传入的 client                                                                                             |
+| `status`                                 | `ComputedRef<RunStatus \| undefined>`                                                  | 只取六态；`undefined` 表示尚未接入任何 run，不是第七态                                                          |
+| `terminalStatus`                         | `ComputedRef<RunTerminalStatus \| undefined>`                                          | 仅 `completed` / `failed` / `cancelled`，由 `isRunTerminal(status)` 推导                                        |
+| `isTerminal`                             | `ComputedRef<boolean>`                                                                 | `terminalStatus !== undefined`                                                                                  |
+| `run`                                    | `ShallowRef<RunView \| undefined>`                                                     | 服务端 `RunView`（N4/N5/N6 更新）                                                                               |
+| `runId` / `conversationId`               | `Ref<string \| undefined>`                                                             | 会话 id 只使用服务端 N7 返回的不透明 id，本包不生成                                                             |
+| `cancelling`                             | `ComputedRef<boolean>`                                                                 | `run.cancelRequestedAt !== undefined && status !== undefined && !isRunTerminal(status)`；不是第七个 `RunStatus` |
+| `failure`                                | `ComputedRef<RunFailure \| undefined>`                                                 | `run.failure`                                                                                                   |
+| `lastEventSeq`                           | `ComputedRef<number>`                                                                  | `run.lastEventSeq ?? 0`，只随持久事件推进                                                                       |
+| `messages`                               | `Ref<LodestarMessage[]>`                                                               | 只放持久消息：N9 条目与 `message.completed`（另有本地 `pending` 用户回显）                                      |
+| `streamingMessages`                      | `ComputedRef<LodestarStreamingMessage[]>`                                              | 只放按 `messageId` 键控的瞬态 delta 气泡                                                                        |
+| `tools`                                  | `ComputedRef<LodestarToolState[]>`                                                     | `operations`、`waits` 与 N9 `tool_result` 正文的合并视图                                                        |
+| `waits` / `approvalWaits` / `inputWaits` | `Ref<WaitView[]>` / `ComputedRef<ApprovalWaitView[]>` / `ComputedRef<InputWaitView[]>` | 来自 N1/N5 与 `wait.opened` / `wait.closed`                                                                     |
+| `operations`                             | `Ref<OperationView[]>`                                                                 | 来自 N5 与 `operation.updated`；工具执行状态权威                                                                |
+| `decisions` / `submissions`              | `Ref<Record<string, DecisionView>>` / `Ref<Record<string, InputSubmissionView>>`       | 以 `waitId` 为键的 N2/N3 回执及事件回执                                                                         |
+| `waitErrors`                             | `Ref<Record<string, LodestarUiError>>`                                                 | 以 `waitId` 为键的失败详情                                                                                      |
+| `error`                                  | `Ref<LodestarUiError \| undefined>`                                                    | 最近一次操作/流失败；`LodestarUiError` 为 `{ code?: string; message: string }`                                  |
 
-1. `options.onEvent` 已删除。它原有的三种用途改由库直接投影：失败码读 `tool.code`，本轮错误读 `error.value.code`，`run.end` 时还挂着的卡读 `confirmationResult.origin === 'abandoned'`。
-2. `confirm()` / `reject(comment)` / `cancel()` 合并为 `decide(kind, comment?)`：`decide('confirm')`、`decide('cancel')`、`decide('reject', '理由')`（理由必填）。`decide('cancel')` 只取消这一次调用，要结束整轮仍用 `stop()`。`kind` 拼错会**同步抛** `INVALID_ARGUMENT`——那是调用方的编程错误，别用 `try/catch` 把它当成一次「确认失败」处理。**（0.3.0 起 `cancel` 与整个理由字段都已移除，`decide` 只收 kind，见上一节。）**
-3. `tool.end` 的 `elapsedMs` **不再包含**确认等待，只算出站与核验；等人那段时间在 `waitMs`。要显示「这次调用总共多久」，把两者相加。
-4. `useLodestarClient` 已移除，改用 `createLodestarClient` + `identityHeaders(identity)` + `onUnauthorized`（0.1.0 之后的新形态）。
+### 返回方法
 
-## 使用
+| 方法                  | 签名                                                                                                                                    |
+| --------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| `start`               | `(input: string, options?: StartRunOptions) => Promise<void>`                                                                           |
+| `attachRun`           | `(runId: string, options?: AttachRunOptions) => Promise<void>`                                                                          |
+| `restoreConversation` | `(conversationId: string, options?: RestoreConversationOptions) => Promise<void>`                                                       |
+| `newConversation`     | `() => Promise<string \| undefined>`                                                                                                    |
+| `renameConversation`  | `(conversationId: string, title: string) => Promise<RenameConversationResponse \| undefined>`                                           |
+| `archiveConversation` | `(conversationId: string, archived: boolean) => Promise<ArchiveConversationResponse \| undefined>`                                      |
+| `decideApproval`      | `(waitId: string, decision: DecisionAction) => Promise<DecisionView \| undefined>`                                                      |
+| `submitForm`          | `(waitId: string, values: Readonly<Record<string, unknown>>, options?: SubmitFormOptions) => Promise<InputSubmissionView \| undefined>` |
+| `cancel`              | `() => Promise<CancelRunResponse \| undefined>`                                                                                         |
+| `stop`                | `() => void`（只触发 `cancel()`，不伪造终态）                                                                                           |
+| `reset`               | `() => void`（中止当前订阅并清空本地状态）                                                                                              |
+| `reconcile`           | `() => Promise<void>`                                                                                                                   |
 
-装 `@eosway/lodestar-vue` 就同时得到 `@eosway/lodestar-client` 的对外面（构造函数、请求/响应类型、错误类型与身份头编码），**不需要再装 client**：client 的稳定面经 `@eosway/lodestar-client/contract` 从这里一并转出。
+## 六态、终态与取消中
 
-```vue
-<script setup lang="ts">
-import { createLodestarClient, identityHeaders, useLodestarTaskRun } from '@eosway/lodestar-vue'
+- `RunStatus` 只有六个值：`queued`、`running`、`waiting`、`completed`、`failed`、`cancelled`。`completed` / `failed` / `cancelled` 是终态；`queued` / `running` / `waiting` 都是非终态，等待中不得显示为完成。
+- `status` 为 `undefined` 表示尚未接入 run；`terminalStatus` / `isTerminal` 只依据 `isRunTerminal(status)`。终态只来自持久事件 `run.finished` 的载荷或 `RunView.status`（N4 核对 / N5 快照）；不凭 `tool.start` / `tool.end`、delta 或本地超时猜终态。
+- 收到 `run.finished` 后更新当前 run 的终态字段，并触发 N4 `getRun` 权威核对与 N9 同步；N4 返回终态时以 N4 的 `RunView` 为准，但不允许更旧的非终态 `RunView` 把已终态降回非终态。未收到终态就断流时只写 `error` 并触发核对，不把 run 判为 `failed`。
+- **取消中**由 `cancelling` 布尔值表达：`cancel()` 成功（N8）后只把 `CancelRunResponse.cancelRequestedAt` 写入当前 run，`cancelling` 随即为 true（若 run 仍非终态）；不新增 `cancelling` 状态值。N8 返回 409 `run_finished` 等错误不会被吞掉：写入 `error`，并触发 N4 核对，不伪造 `cancelled`。`stop()` 只是触发 `cancel()` 的同步入口，不会立即在本地落下终态。
+- **`unknown` 可见且不是普通失败/不是成功**：`tools[].status` 保留 `OperationStatus` 的 `unknown`（来自 `OperationView.status === 'unknown'` 或 `outcome.kind === 'unknown'`，不映射为 `failed`）；`run.failure?.code === 'OPERATION_OUTCOME_UNKNOWN'` 经 `failure` 暴露。`unknown` 不是六个 `RunStatus` 之一，不会让 `isTerminal` 变 true，也不会被当作成功结果。没有对应 Operation/工具结果的纯历史工具调用在 `tools` 中默认 `unknown`，不猜成 `running`。
 
-const client = createLodestarClient({
-  baseUrl: '/api/lodestar',
-  // 身份三件事（Authorization、X-Lodestar-User、X-Lodestar-Permissions）由库里拼：
-  // 每次请求重读身份，缺令牌本地就报 UNAUTHENTICATED，空权限不发头。
-  headers: identityHeaders(() => ({
-    // 业务系统的登录态原样作 Authorization：不假设 JWT，也不加 `Bearer`。
-    token,
-    id: userId,
-    name: userName,
-    permissions,
-  })),
-  // 401 只通知：跳页、清登录态由业务方决定；回调抛错不会影响这次请求的结果。
-  onUnauthorized: () => notifyUnauthorized(),
-})
+## 等待、批准、驳回与补参
 
-const { status, messages, tools, start } = useLodestarTaskRun(client, {
-  onNavigate(payload) {
-    // payload 带 toolCallId（与同轮 tool.start 同一个值），需要按卡定位就用它。
-    router.push({ name: payload.route, query: payload.query })
-  },
-})
-</script>
+- 当前 run 可同时有多个等待：`waits` 是全量，`approvalWaits` / `inputWaits` 按 `kind` 过滤。批准/驳回/补参/到期/取消都只更新匹配的等待与反馈，**全程保持同一个 `runId` 与当前 run**；N2/N3 回执类型 `DecisionView` / `InputSubmissionView` 不含 `runId` / `resumedRunId`，本包不会因回执切换 run 或清空当前屏。
+- `decideApproval(waitId, decision)`：`decision` 为 `'approve' | 'reject'`。成功时把回执写入 `decisions[waitId]`，并把匹配的 open approval wait 标为 `approved` / `rejected`、补 `decisionId` / `resolvedAt`；返回 `DecisionView`。失败时写 `error` 与 `waitErrors[waitId]`，不把等待假装已决，返回 `undefined`。
+- `submitForm(waitId, values, options?)`：`SubmitFormOptions` 为 `{ inputVersion?: number; idempotencyKey?: string }`；`inputVersion` 缺省取当前 `waits` 中的版本，若仍缺失则写 `INVALID_ARGUMENT` 到 `error` 并返回 `undefined`。成功回执写入 `submissions[waitId]`；若回执带 `validationErrors` 或 `missing`，保留等待为 open（表单可据回执展示缺项/校验错误），不标记为已提交；否则把匹配的 open input wait 标为 `submitted`。返回 `InputSubmissionView`。
+- 失败（包括 N3 的 409 `idempotency_key_conflict` 与 N2/N3 的 409 `run_finished`）写入 `error` 与 `waitErrors[waitId]`，返回 `undefined`；冲突不会被当作已提交成功，也不写 `submissions`。多个等待按 `waitId` 独立：可以乱序批准/驳回/补参，互不覆盖；`decisions`、`submissions`、`waitErrors` 都以 `waitId` 为键。N2/N3 不再有 `runId` 返回值，也没有 `followRun`。
+- `expiresAt` / `waitStatus` 来自等待快照与事件（含到期/取消）；等待到期或取消后仍是同一 run，不触发换 run。
 
-<template>
-  <!-- 渲染层由你自己写：消息、工具卡、输入框各是什么样子，只有业务方知道。 -->
-  <MyMessageList :messages="messages" :tools="tools">
-    <template #tool="{ tool }">
-      <MyToolCard :tool="tool" />
-    </template>
-  </MyMessageList>
+## 历史恢复、N9 分页与流式气泡
 
-  <MyComposer :loading="status === 'streaming'" @submit="start" />
-</template>
-```
+- **`restoreConversation(conversationId, options?)`**：`conversationId` 必须是非空字符串；`RestoreConversationOptions` 为 `{ resume?: boolean }`。默认 `resume !== false`：
+  1. 先读 N12 `getConversation`；若返回 `activeRunId`，在私有 staging 中取 N5 `getSnapshot`、建立 N6 `subscribeEvents`、按 N9 分页读该会话历史，全部就绪后同步 commit，自动 attach 该活跃 run。
+  2. 若首读没有活跃 run，先读 N9 全量历史，再读一次 N12；此时若出现新的 `activeRunId`，attach 并 commit 一次；若仍空闲且最后条目 seq 已知，则按该 seq 做一次增量 N9。
+  3. 显式 `{ resume: false }`：只读 N12 元数据与 N9 分页历史并 commit，不调用 `getSnapshot`、不建立订阅、不 follow；之后 `runId` / `status` 为 `undefined`。
+  - 所有阶段先进入私有 staging，不触碰公开屏幕；读历史、快照或 N12 失败，或调用被更新的操作取代时，丢弃 staging、中止新订阅，保留旧 `conversationId` / `runId` / `messages` / `waits` / `cancelling` / `streamingMessages` 等公开字段，并把失败（非主动中止/过期）写入 `error`。后发起的切换胜出，迟到响应不得覆盖新状态。
+- **N9 分页**：内部 `fetchAllEntries` 调 `client.listConversationItems(id, { limit: 100, afterSeq? })`，按 `nextAfterSeq` 翻到 `null` 为止，最多 50 页；游标不前进或超过页数上限抛 `LodestarError('HTTP_ERROR', ...)`，由当前操作写入 `error`，不替换旧屏。历史投影按 `seq` 排序：`user_input` / `assistant_message` 进入持久 `messages`，`tool_result` 进入 `tools` 的持久正文；`system_revision` / `summary` 不显示为聊天消息。`entry.appended`、`message.completed`、终态核对等按当前代触发 N9 重新同步，不依赖 SSE 缓存来重建历史。
+- **持久 `messages` vs 瞬态 `streamingMessages`**：`message.completed` 落为持久消息并清除同 `messageId` 的 delta 气泡；N9 已包含该消息时也会清理临时气泡并去重，竞态下不会丢失或重复追加。delta 只按 `messageId` 累加/更新 `streamingMessages`，同 `messageId` 的 `attemptId` 改变时从头开始该尝试文本；`message.delta` 不读写 `lastEventSeq` / 期间游标 / history token / `messages`。run 终态时清除该 run 尚未落定的临时气泡。最终答复只来自 `message.completed` 或 N9。
+- **持久事件游标**：`subscribeEvents` 的持久事件 `run-event` 带 `seq`，只有它能推进 `lastAppliedSeq` 与 `lastEventSeq`；重连 `Last-Event-ID` 使用最后持久 seq。重复/被快照覆盖的持久事件（`seq <= snapshot.lastEventSeq` 或 `seq <= lastAppliedSeq`）被丢弃，不重复追加消息或二次结算；delta 不参与游标比较。
 
-想省事的起点是仓库里的 `examples/composer.ts`、`examples/message-list.ts`、`examples/tool-card.ts`：三个 `defineComponent` 渲染组件，样式类名留着、不注入 CSS，复制到自己工程里改。
+## `attachRun`、`start`、`reconcile` 与 follow
 
-`<script setup>` 中从 composable 解构出的 ref 会在模板里自动解包。
+- **`attachRun(runId, options?)`**：`AttachRunOptions` 为 `{ lastEventId?: string | number; after?: number; reconnect?: boolean | ReconnectOptions }`；空 `runId` 写 `INVALID_ARGUMENT` 到 `error`。不要求先有会话：通过 N6 订阅 + N5 快照（目标 run 的 `conversationId`）+ N9 历史 staging 后 commit；若目标属于另一个会话会在 commit 时替换会话视图，同会话内切换则保留会话消息、替换当前 run 作用域。失败保留旧屏并写 `error`。不隐式 `resume`。
+- **`start(input, options?)`**：入口先领代并中止旧订阅；`StartRunOptions` 为 `{ routes?: CreateRunRequest['routes']; conversationId?: string; idempotencyKey?: string }`；目标会话取 `options.conversationId ?? conversationId`。会提交 N7 `createRun`，只有 `NETWORK_ERROR` 才用同一 `idempotencyKey` 与同一请求体调用 `findRunByIdempotencyKey` 重放；HTTP 冲突等错误直接写 `error`、不重放。成功后才按 N5/N6/N9 staging commit，并显示本地 `pending: true` 的用户回显，N9 确认后移除 pending 回显；`conversationId` 只取 N7 响应的不透明值，N7 未返回时保持无会话（不生成 id，不做 N9 同步）。失败时旧屏字段保持不变并写 `error`。
+- **`reconcile()`**：按 N5 快照→N9 同步→N4 `getRun` 核对当前 run；若 N5 返回的 `lastEventSeq` 小于本地当前会话已应用的持久游标，则直接返回，不倒退快照与状态。错误写 `error`。N4 确认当前 run 已终态时，会按 follow 规则检查是否已有后继 run。SSE `run.finished` 自动触发同一权威核对路径；即使 `run.finished` 丢失，手动 `reconcile()` 仍可确认终态并触发 follow。
+- **follow 后继 run**：对 `resume !== false` 的恢复以及 `attachRun` / `start` 建立的跟踪，在当前 run 经 N4 确认终态后重读 N12 `getConversation`；若 `conversation.activeRunId` 存在且不等于刚结束的 run，则经 staging attach 后继 run。同一 `(generation, finishedRunId)` 最多一次 N12 重读、至多一次后继 attach（`followInFlight` 单飞），不因 `run.finished` 与 `reconcile` 双重触发而重复跟随；成功跟随后是新一代状态。N12 读取失败会写 `error`、停止本次 follow 并保留终态屏幕，不清空当前会话；过期响应不写新会话状态、不 attach。
 
-## 多轮：一个会话里连续问
+## 会话生命周期
 
-会话 id 按**三级优先**取：
+- **`newConversation(): Promise<string | undefined>`**：入口先领代并中止当前订阅；随后调用 client N10 `createConversation()`（不创建 run，也不传标题）。N10 成功后仅本地清空当前会话屏与 run 作用域，把 `conversationId` 设为 N10 返回的 id 并返回它；**不调用 `cancelRun`、不隐藏/终止服务端旧 run**，旧 run 继续在服务端运行，旧会话仍可在服务端找回。失败写入 `error` 并返回 `undefined`，旧 `conversationId` 与旧屏字段保持不变（已中止的旧订阅不会恢复）；如果响应晚于后续 `restoreConversation` 等新一代操作到达，直接忽略。
+- **`renameConversation(conversationId, title): Promise<RenameConversationResponse | undefined>`**：只转发 client N13；成功返回 `{ conversationId, title }`，失败写入 `error` 并返回 `undefined`。不修改当前 `run`、订阅、`conversationId` 或 generation。
+- **`archiveConversation(conversationId, archived): Promise<ArchiveConversationResponse | undefined>`**：只转发 client N13；成功返回 `{ conversationId, archivedAt? }`（取消归档时可能没有 `archivedAt`），失败写入 `error` 并返回 `undefined`。不修改当前 `run`、订阅、`conversationId` 或 generation。归档/取消归档不是删除，也不取消服务端 run。
+- 本包不维护会话列表或会话管理界面状态；会话列表/详情/能力目录的客户端方法在 `LodestarClient` 上（由 `client` 暴露），面板自行管理列表与标题回写。`reset()` 是纯本地复位：中止订阅并清空 run、会话 id、消息、工具卡、等待、反馈与 `error`；**不调用服务端 `cancelRun`**。要请求取消服务端 run，先调用 `cancel()` / `stop()`。
 
-1. `start()` 第二参给了 `conversationId` → 用它（切会话是明确意图，哪怕与当前会话不同）；
-2. 没给 → **续在当前会话**（上一轮 `run.start` 给的那个）；
-3. 当前也没有会话 → 不带这个键，服务端按独立的一轮处理（与 0.2.0 的单轮行为一致）。
+## 工具卡与工具标题边界
 
-```ts
-const { conversationId, messages, start, newConversation, restoreConversation } = useLodestarTaskRun(client)
+- `tools` 是真实 `Operation`（执行状态权威）、等待 `waits` 与 N9 `assistant_message.toolCalls` / `tool_result` 的合并视图。`OperationView.status` 覆盖等待、执行、成功、失败、拒绝、取消、到期与 `unknown`；`tool_result` 只为卡片补持久正文 `resultText` 及其状态/截断/错误码/图表等字段，历史工具调用没有对应 Operation/结果时为 `unknown`。不以 pi 原始事件或 `tool.start`/`tool.end` 猜测执行状态。
+- **本批 Vue 不调用 `capabilities()`，不新增 `toolTitle?`，不缓存/渲染中文工具标题，也不维护硬编码工具名称字典**；`tools[].toolName` 保持服务端/条目中的原名。工具目录（N14）归 client/server 所有，面板接入与标题渲染留到 `v40-post-panel`。
 
-await start('先看看 P-9 的报警') // 第一轮：没有当前会话 → 独立提交，服务端建会话并在 run.start 里回 id
-await start('把 3 号阀门关掉') // 第二轮：自动续得上——第一轮的问答还在 messages 里，上下文也接上了
-await start('换个话题', { conversationId: 'c2' }) // 显式切会话：用 c2，不用当前会话
-```
+## 迁移（从 0.3.8 到当前 W6 公开面）
 
-**为什么不是「粘住一个常量」**：会话可切换（`restoreConversation` / `newConversation` / 显式传参），把 id 固定在构造时的配置里，切走之后还会往旧会话里发。
+本次有破坏性变更，接入方必须调整调用：
 
-**会话 id 的真源是服务端**：`run.start` 载荷里的 `conversationId` 落在 `run.conversationId` 上。载荷**没有这个键**就是「这一轮不属于任何会话」，此时它是 `undefined`——不是 `runId`，也不是空串；本包不拿别的 id 顶替，也不会把上一轮的会话留在那里假装续写。
-
-**复位分三层：这一轮 / 新会话 / 已有会话，不要混用**：
-
-- `start()` 每轮复位的是「这一轮」的东西（`status`、终态、`pendingApproval`、工具卡、`error`…），**不清 `messages`**——会话里的问答要跨轮累积；
-- `reset()` 停止并复位这一轮，**不清 `messages`、不清 `conversationId`**（0.3.0 起；要清屏见下一条）；
-- `newConversation()` 开新会话：先建会话（`POST /conversations`），成功后作废在飞的一轮、清空 `messages`/工具卡、把 `conversationId` 换成新 id，返回新 id。**它不发消息**，建完接着 `start()` 就是新会话的第一轮。失败（网络 / 4xx）不抛给调用方：写进 `error` 并返回 `undefined`，会话与在飞的一轮原样不动（宁可留在旧会话，也不挂一个不存在的 id）。**它只作废本地这一轮**（`generation` 与 SSE 订阅）——服务端那一轮会继续跑完、把消息落在**旧会话**里；要连服务端一起停，先调 `stop()`；
-- `archiveConversation(id, archived)` 也只转发（软删，同一根 `PATCH`）：成功返回 `{ conversationId, archivedAt? }`——归档时有 `archivedAt`，取消归档时**没有**这个键；失败同样写进 `error` 并返回 `undefined`。不改本地状态、不动 `conversationId`，列表要不要摘掉那一项由面板自己决定。
-- `renameConversation(id, title)` 只转发：`PATCH /conversations/:id`，成功返回 `{ conversationId, title }`，失败写进 `error` 并返回 `undefined`（不抛给调用方）。本包没有会话列表状态，**不改**任何本地列表，也**不动** `conversationId`——列表里那一项的标题由面板拿到返回值后自己改写。
-- `restoreConversation(id)` 是会话复位 + 重建：先作废在飞的一轮（旧流的事件写不进来），再读这个会话的**全部条目**（`GET /conversations/:id/items`，每页 200 条、按 `afterSeq` 翻到没有下一页为止，最多 50 页即 10000 条——到顶停下并 `console.warn` 一次，不清屏；不读 `/messages`），按 `seq` 铺进 `messages` 与 `tools`；有条目还在等审批时顺带填 `pendingApproval`。`conversationId` 换成它，`status` 回 `idle`、`runId` 清空（恢复的是历史，不是一条正在跟踪的 run）。失败（404 / 网络）写进 `error`、不抛给调用方；更早的历史自己翻页，本包不做无限滚动。
-
-**409 `conversation_busy`**：同一会话同一时刻只允许一轮在跑（服务端靠部分唯一索引兜底）。本包**不重试**，把 `conversation_busy` 写进 `error`、`status` 回 `idle`——这一轮根本没开始，界面上不该出现一条「执行失败」的结论；要处理的是那一轮（`details.activeRunId`，或它在等审批时的 `details.pendingApprovalCount`），或者等它结束。
-
-气泡 id 由库生成，**跨轮不会重复**（同一轮内稳定），面板可以直接拿 `LodestarMessage.id` 当 `v-for` 的 `:key`。
-
-## 切走再回来：`attachRun` 和 `restoreConversation(id, { resume })`
-
-产品口径是**一次只看一个会话**：切走就断开 SSE（不做多会话并行直播、不保活连接），
-但「这条 run 读到哪了」按会话记着，切回来从断点重新订阅。
-
-```ts
-const { restoreConversation, attachRun } = useLodestarTaskRun(client)
-await restoreConversation('c1', { resume: true }) // 复原历史，若它在跑就接着看直播
-await attachRun('run-9', { lastEventId: 41 }) // 或显式把屏切到某条 run 上
-```
-
-- 游标按会话存在内部（上限 20 个会话，超出按插入顺序丢最旧；**切会话不清空**）。它记的是 `SseEnvelope.seq`，只在「记下的正是这条 run」时才用来续读——拿 A 轮的游标去续 B 轮，等于把 B 的前半段剪掉。
-- `attachRun(runId, options?)` 把**当前屏**切到这条 run 并订阅，**不换会话**：屏上还没有会话时直接抛 `Error('attachRun 需要屏上已有一个会话')`，面板应先 `restoreConversation`。
-- `restoreConversation(id, { resume: true })` 在复原屏幕之后读一次 `GET /conversations/:id`：`conversation.activeRunId` 存在才 attach，**没有这个键就一次都不订阅**（会话说「空闲」）。取详情或 attach 失败**不动已经复原的屏**，只写 `error`、不抛。
-- 切回来时那条 run 可能早就跑完了：订阅会立刻结束且**没有 `run.end`**。这走既有的「事件流在 `run.end` 前结束」路径做一次权威校正——`status` 落库里的终态（通常是 `completed`），不会停在 `streaming`，也不会留下一条「流丢了」的假故障。
-- 每次 attach 都是新的一代：上一轮的权威终态与错误会被丢掉，否则新 run 的收口会被旧结论挡住。
-
-## 终态校正：事件是视图，库是权威
-
-收到 `run.end`（实时收到与重连补发都算）后 `useLodestarTaskRun` **不立即宣布终态**：`status` 落 `verifying`（服务端 `#finalizeRun` 的真实相位），展示收口但权威性待定，随后异步调用一次 `GET /runs/:runId` 校正，展示不等这次请求。
-
-**不变式**：`status` 只表示「已经过权威确认的状态」。
-
-- `completed | failed | cancelled | expired` 这四个终态只会由校正写入；`run.end` 本身不会让 `status` 变成终态——事件流只说「结束了」，不说「成功还是失败」；
-- 校正前 `status === 'verifying'` 且 `terminal.authoritative === false`；校正成功后才 `status === terminal.status`，即 `terminal.authoritative === true` 时恒有 `status === terminal.status`；
-- 库里有终态时以库为准，`terminal.status` 可以当事实用；
-- 读库失败时 `reason: 'record-unavailable'`，`status` 停在 `verifying`；库里还是非终态（例如仍是 `Running`）时先做**一次**退避重试（300ms），仍非终态才 `reason: 'record-pending'`，`status` 继续停在 `verifying`。**只重试一次，绝不轮询**——收敛是服务端 `reconcile` 的职责，客户端只负责别撒谎；
-- 非终态响应属**正常竞态**（终态写入略晚于 `run.end`），不回调 `onDivergence`；只有「库里已落终态且与事件终态不同」才回调 `onDivergence({ runId, eventStatus, recordStatus })`，缺省落一条 `console.warn`，回调抛错不影响收敛；
-- **连接断了也走校正**：事件流在 `run.end` 之前结束（`STREAM_ERROR`）或订阅抛错时，`status` 同样落 `verifying`、保留 `error`，并发起一次校正——此时没有事件终态可比对，因此不判 divergence、不写 `provisionalStatus`。拿不到终态就停在 `verifying`，**不退回 `failed`**：连不上不等于任务失败，宣布失败本身就是撒谎。只有连 `runId` 都还没有（提交阶段就失败）才落 `failed`；
-- `reconcile()` 供上层再校正（重连补发的 `run.end` 会自动走同一条路径）；
-- 校正**不阻塞** `start()`：`start()` 的语义是「提交并开始跟踪」，`run.end` 一到就收口事件，校正结果落在 `terminal` 上。`await run.start()` 返回时 `terminal` 可能还是 `read-in-flight`、`status` 是 `verifying`；需要确定结果就 `await run.reconcile()`。
-
-`terminal` 是判别联合：`authoritative: true` 才有 `status`，未校正时只有 `provisionalStatus`。任何「据此行动」（关面板、上报成功、通知用户）的判断都必须先窄化 `authoritative`；仅渲染取展示值时写 `terminal.authoritative ? terminal.status : terminal.provisionalStatus`——**它不区分权威性，禁止用于判断「是否已确认」**。
-
-```ts
-const run = useLodestarTaskRun(client, {
-  onDivergence({ runId, eventStatus, recordStatus }) {
-    // 是否重新拉取历史事件、是否告警，由上层决定
-    console.info('终态不一致', { runId, eventStatus, recordStatus })
-  },
-})
-
-// 可跳页面清单是**这一次提交的正文数据**，所以放在调用点（菜单异步加载时，加载完再给）：
-// await run.start('查报警', { routes: [{ path: '/alarm/allAlarm', title: '报警查询' }] })
-await run.start('查报警') // 只保证已开始跟踪
-await run.reconcile() // 需要确定终态时再 await 一次校正
-const terminal = run.terminal.value
-if (terminal?.authoritative === true && terminal.status === 'failed') {
-  // 已由库确认失败
-}
-```
-
-## 条目审批：`pendingApproval` 与 `decideApproval`
-
-0.3.0 起工具调用的人工拍板**只有这一条路**：走**条目**（`GET /conversations/:id/items` + `POST /conversations/:id/items/:itemId/approval`），不走 `confirmation.required` 事件——那套（`pendingConfirmation` / `decide()` / 倒计时）已整个删除，事件流只剩 `item.appended` 用来通知「有新条目落库」。条目里带着 `approval_status` / `approval_expires_at`，一次读全，界面不必靠事件流猜「哪张卡还在等」。
-
-```ts
-const { pendingApproval, decideApproval, tools } = useLodestarTaskRun(client)
-
-// 弹窗里：pendingApproval.value → { itemId, tool, arguments, expiresAtMs }
-await decideApproval('approve') // 放行：服务端继续跑，本包自动订阅新 run
-await decideApproval('reject') // 拒绝：这一轮同样由服务端收口
-```
-
-- `pendingApproval` 取**最早**一条还是 `pending` 的 `function_call`（`seq` 最小）；后面到期的卡排在它之后，不会抢焦点。
-- 还等着拍板的工具卡在 `tools` 里 `status: 'running'` 且 `awaitingApproval: true`——**没有**为「等批准」新增一个状态值，那张按结局取色的表不用改。
-- 工具卡的 `itemId` 是**条目** id（`function_call` 那一行的 `id`），审批端点锚定的就是它；`id` 是 `call_id ?? 条目 id`（列表键、配 `tool.end` 用）。实时由 `tool.start` 建出的卡没有 `itemId`（事件里没有条目 id），条目补读回来之后才补上。
-- `decideApproval` 上行 body 恰为 `{ decision }` 一个键；成功（202）后 `pendingApproval` 清空，包自己订阅服务端继续跑的那一轮（`runId` 换成它、`status` 回 `streaming`，事件照常落 `messages` / `tools`）。
-- **409 `approval_already_decided` 不是错误**：别人先决了、或已经到期，静默清卡并补一次条目同步，让工具卡的结局跟上库里的结论。
-- **404 `approval_not_found`**：卡已失效（run 被清理 / 不属于你），清卡并把原因写进 `error`。
-- 倒计时用 `expiresAtMs`，到 0 停表但**不改状态**：到期是服务端 sweeper 的事，下次同步会看到 `expired`。
-- `item.appended` 只是「有新条目落库」的通知（载荷不含正文）：一轮里连来几条会**合并成一次**增量补读，游标是手上最大的 `seq`；`run.end` 后也会补一次（按条目 `id` 去重，不整表替换——整表替换会打断正在流式的气泡）。
-
-## 溯源字段：把工具卡插回时间轴
-
-`messages` 与 `tools` 是两条独立数组。要把它们排成一条时间轴（按轮分组、把工具卡插回对话中间），两个接口都带三个可选字段：
-
-- `runId`：所属 run（来自条目 `run_id`）。条目不属于任何一轮时**这个键不出现**——不是空串，空串会被面板当成一个真有名字的组；
-- `seq`：源序（会话内单调递增）。消息与条目投影出的工具卡取条目 `seq`；事件流实时建的卡取**事件信封**的 `seq`；
-- `createdAtMs`：落库时间（epoch 毫秒，来自条目 `created_at`），本包不转 ISO 字符串。事件流实时建的卡**没有**它——事件不带落库时间，此时面板用本地时钟。
-
-实时 `tool.start` 命中一张已由条目画出的卡（刷新后打开一条正在跑的会话）时，`seq` / `createdAtMs` 保留**条目侧**的值：事件的 `seq` 只是回放位置，不是这张卡的源序。
-
-工具卡的结局与耗时也从条目来（收口 output 落库之后就有）：
-
-- output 载荷带 `RUN_` 开头的 `code`（如 `RUN_CANCELLED`）→ `status: 'cancelled'`，`code` 一并搬到卡上；`is_error === true` 且没有该码才是 `'error'`；还没有 output 就是 `'running'`；
-- `elapsedMs` 直接搬到卡上；`waitMs` **只在真的等过人时**出现（载荷里没这个键 = 没等过，不是 0）。
+1. `restoreConversation({ conversationId: id })` → **`restoreConversation(id, { resume?: boolean })`**；`RestoreConversationOptions` 从 `{ conversationId }` 变为 `{ resume?: boolean }`。
+2. `resume` 缺省为 `true`（判断条件是 `resume !== false`）：只要 N12 发现该会话有 `activeRunId`，就会自动取快照并订阅跟踪，不再只是只读历史。需要「只挂 N9 历史、不自动接入 run」时显式传 `restoreConversation(id, { resume: false })`。`restoreConversation` 返回 `Promise<void>`，失败写 `error` 不向调用方抛出；它不隐式把任意旧 run 接进来。
+3. `newConversation()` / `renameConversation(conversationId, title)` / `archiveConversation(conversationId, archived)` 已恢复；`newConversation` 不取消旧 run，`reset()` 当前是清空全部本地状态的本地复位（与旧 README 的 0.3.0 描述不同），需要服务端取消请用 `cancel()`/`stop()`。
+4. 旧文档里的 `LodestarRunStatus`、`terminal`/`authoritative`、`pendingApproval`、`followRun`、`resumedRunId`、旧状态值 `expired`/`idle`/`streaming` 等已移除或不再是当前 API；状态以 `RunStatus` 六值、`terminalStatus`/`isTerminal`、`cancelling`、`approvalWaits`/`inputWaits` 与 `error`/`waitErrors` 为准。`restoreConversation(id, { resume: false })` 不会订阅、快照或 follow。
+5. **旧 0.3.8 会话**：W6 新列表只展示新的产品会话，旧 0.3.8 会话不在新列表/本包展示；**不做迁移、不做删除**，也不提供旧表只读适配或导入入口。
+6. **usage / 示例**：v0.4.0 不提供新的接入 usage，完整用法与示例留到 v0.4.1；本 README 不复制旧版渲染示例，避免把旧方式误当当前 API。仓库 `examples/` 不随包发布。
 
 ## 范围
 
-- `useLodestarTaskRun`：创建 run、订阅 SSE、合并消息与工具状态。**它跟踪一条 run；`LodestarRunStatus` 是那条 run 的相位**——名字里的 `TaskRun` 指「一次任务执行」，不是任务级 API（没有任务列表、没有审批工作台）。多轮只做到「续在当前会话里」「新建会话」「读回某个会话的全部条目（每页 200、最多 50 页）」「改会话标题与归档会话（都只转发）」，不做历史分页、不做会话管理界面
-- 类型面：`LodestarRunStatus`、`LodestarTerminal*`、`LodestarMessage`、`LodestarToolState`、`UseLodestarTaskRunOptions` 等，以及经 `@eosway/lodestar-client/contract` 转出的 client 契约
-
-不提供：
-
-- 渲染组件（示例在 `examples/`，不随包发布）；
-- Element Plus / Ant Design Vue 主题；
-- 完整聊天面板；
-- 任务列表；
-- 审批工作台；
-- 业务专用工具卡。
+- 提供：`useLodestarTaskRun`（一次跟踪一个 run、同会话恢复/接入、等待交互、历史与临时气泡投影、会话新建/改名/归档转发）及其类型面；不提供渲染组件、主题、完整聊天面板、会话列表状态管理、审批工作台或业务工具卡。
+- 不依赖也不绑定 Pinia/Router/业务 store；身份来源由应用通过 client 的 headers provider 提供（每次请求重读，空权限不发权限头，不发匿名请求）。
+- 本包不消费 N14 工具目录；不实现 `capabilities` / `toolTitle`，面板工具标题与目录渲染属于后续 `v40-post-panel`。完整接入用法属于 v0.4.1 的后续文档范围。
