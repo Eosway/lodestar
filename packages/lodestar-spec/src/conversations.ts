@@ -66,7 +66,7 @@ export interface ArchiveConversationResponse {
  * N14 公开工具目录：最小只读目录，响应只含 `tools`。
  *
  * 它是服务端工具目录，不是当前 actor 的授权声明，也不是某个 run 的实际工具 loadout；
- * 权限、风险、确认仍只由 `runTool` 判定。不携带 `withheld`/`diagnostics`/`writeTools`/`capset`。
+ * 权限、风险、确认仍只由运行时治理边界判定。不携带 `withheld`/`diagnostics`/`writeTools`/`capset`。
  */
 export interface CapabilitiesCatalogView {
   readonly tools: readonly CapabilityToolView[]
