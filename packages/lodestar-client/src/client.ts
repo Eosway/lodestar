@@ -2,12 +2,24 @@ import { createParser } from 'eventsource-parser'
 import {
   RUN_EVENT_TYPES,
   describeError,
+  isToolKind,
+  type ArchiveConversationResponse,
   type CancelRunResponse,
+  type CapabilitiesCatalogView,
+  type CapabilityToolView,
+  type ConversationDetail,
+  type ConversationListResponse,
+  type ConversationSummary,
+  type CreateConversationOptions,
+  type CreateConversationResponse,
   type CreateRunRequest,
   type CreateRunResponse,
   type DecisionView,
   type EntriesPageResponse,
+  type InputSchemaFieldView,
+  type InputSchemaView,
   type InputSubmissionView,
+  type RenameConversationResponse,
   type RunEvent,
   type RunSnapshot,
   type RunView,
@@ -119,6 +131,155 @@ function optionalStringArray(value: unknown, field: string, what: string): reado
     throw new LodestarError('HTTP_ERROR', `${what}响应的 ${field} 不是字符串数组`, { details: value })
   }
   return value as readonly string[]
+}
+
+function requireText(record: Record<string, unknown>, field: string, what: string): string {
+  const value = record[field]
+  if (typeof value !== 'string') throw new LodestarError('HTTP_ERROR', `${what}响应缺少 ${field}`, { details: record })
+  return value
+}
+
+function optionalNonEmptyString(record: Record<string, unknown>, field: string, what: string): string | undefined {
+  const value = record[field]
+  if (value === undefined) return undefined
+  if (typeof value !== 'string' || value.length === 0) {
+    throw new LodestarError('HTTP_ERROR', `${what}响应的 ${field} 不是非空字符串`, { details: record })
+  }
+  return value
+}
+
+type Mutable<T> = { -readonly [K in keyof T]: T[K] }
+
+function requireStringList(value: unknown, field: string, what: string): string[] {
+  if (!Array.isArray(value) || !value.every((item) => typeof item === 'string')) {
+    throw new LodestarError('HTTP_ERROR', `${what}响应的 ${field} 不是字符串数组`, { details: value })
+  }
+  return [...(value as string[])]
+}
+
+function sanitizeInputSchemaField(value: unknown, what: string): InputSchemaFieldView {
+  const record = requireRecord(value, what)
+  const field: Mutable<InputSchemaFieldView> = {}
+  if (record.type !== undefined) {
+    if (typeof record.type !== 'string') throw new LodestarError('HTTP_ERROR', `${what}响应的 type 不是字符串`, { details: value })
+    field.type = record.type
+  }
+  if (record.title !== undefined) {
+    if (typeof record.title !== 'string') throw new LodestarError('HTTP_ERROR', `${what}响应的 title 不是字符串`, { details: value })
+    field.title = record.title
+  }
+  if (record.description !== undefined) {
+    if (typeof record.description !== 'string') throw new LodestarError('HTTP_ERROR', `${what}响应的 description 不是字符串`, { details: value })
+    field.description = record.description
+  }
+  if (record.enum !== undefined) {
+    if (!Array.isArray(record.enum)) throw new LodestarError('HTTP_ERROR', `${what}响应的 enum 不是数组`, { details: value })
+    field.enum = JSON.parse(JSON.stringify(record.enum)) as unknown[]
+  }
+  if ('default' in record) field.default = record.default === undefined ? undefined : (JSON.parse(JSON.stringify(record.default)) as unknown)
+  if (record.items !== undefined) field.items = sanitizeInputSchemaField(record.items, `${what}.items`)
+  if (record.properties !== undefined) {
+    const properties = requireRecord(record.properties, `${what}.properties`)
+    field.properties = Object.fromEntries(Object.entries(properties).map(([name, schema]) => [name, sanitizeInputSchemaField(schema, `${what}.${name}`)]))
+  }
+  if (record.required !== undefined) field.required = requireStringList(record.required, 'required', what)
+  if (record.additionalProperties !== undefined) {
+    if (typeof record.additionalProperties !== 'boolean') {
+      throw new LodestarError('HTTP_ERROR', `${what}响应的 additionalProperties 不是布尔值`, { details: value })
+    }
+    field.additionalProperties = record.additionalProperties
+  }
+  return field
+}
+
+function sanitizeInputSchema(value: unknown, what: string): InputSchemaView {
+  const record = requireRecord(value, what)
+  const schema: Mutable<InputSchemaView> = {}
+  if (record.type !== undefined) {
+    if (typeof record.type !== 'string') throw new LodestarError('HTTP_ERROR', `${what}响应的 type 不是字符串`, { details: value })
+    schema.type = record.type
+  }
+  if (record.properties !== undefined) {
+    const properties = requireRecord(record.properties, `${what}.properties`)
+    schema.properties = Object.fromEntries(Object.entries(properties).map(([name, field]) => [name, sanitizeInputSchemaField(field, `${what}.${name}`)]))
+  }
+  if (record.required !== undefined) schema.required = requireStringList(record.required, 'required', what)
+  if (record.additionalProperties !== undefined) {
+    if (typeof record.additionalProperties !== 'boolean') {
+      throw new LodestarError('HTTP_ERROR', `${what}响应的 additionalProperties 不是布尔值`, { details: value })
+    }
+    schema.additionalProperties = record.additionalProperties
+  }
+  return schema
+}
+
+function sanitizeCapabilityTool(value: unknown): CapabilityToolView {
+  const what = '工具目录项'
+  const record = requireRecord(value, what)
+  const name = requireString(record, 'name', what)
+  const title = requireText(record, 'title', what)
+  if (!isToolKind(record.kind)) throw new LodestarError('HTTP_ERROR', `${what}响应的 kind 不合法`, { details: record })
+  const tool: Mutable<CapabilityToolView> = { name, title, kind: record.kind }
+  if (record.ui !== undefined) {
+    const ui = requireRecord(record.ui, `${what}.ui`)
+    tool.ui = { ...ui } as CapabilityToolView['ui']
+  }
+  if (record.inputSchema !== undefined) tool.inputSchema = sanitizeInputSchema(record.inputSchema, `${what}.inputSchema`)
+  return tool
+}
+
+function requireCapabilitiesCatalog(body: unknown): CapabilitiesCatalogView {
+  const record = requireRecord(body, '能力目录')
+  if (!Array.isArray(record.tools)) throw new LodestarError('HTTP_ERROR', '能力目录响应缺少 tools 数组', { details: record })
+  return { tools: record.tools.map(sanitizeCapabilityTool) }
+}
+
+function requireConversationSummary(value: unknown, what: string): ConversationSummary {
+  const record = requireRecord(value, what)
+  const archivedAt = optionalNonEmptyString(record, 'archivedAt', what)
+  return {
+    id: requireString(record, 'id', what),
+    title: requireText(record, 'title', what),
+    createdAt: requireString(record, 'createdAt', what),
+    updatedAt: requireString(record, 'updatedAt', what),
+    pendingApprovalCount: requireNonNegativeInteger(record.pendingApprovalCount, 'pendingApprovalCount', what),
+    pendingInputCount: requireNonNegativeInteger(record.pendingInputCount, 'pendingInputCount', what),
+    pendingWaitCount: requireNonNegativeInteger(record.pendingWaitCount, 'pendingWaitCount', what),
+    ...(archivedAt === undefined ? {} : { archivedAt }),
+  }
+}
+
+function requireConversationDetail(body: unknown): ConversationDetail {
+  const record = requireRecord(body, '会话详情')
+  const summary = requireConversationSummary(record.conversation, '会话详情 conversation')
+  const activeRunId = optionalNonEmptyString(record.conversation as Record<string, unknown>, 'activeRunId', '会话详情 conversation')
+  return { conversation: { ...summary, ...(activeRunId === undefined ? {} : { activeRunId }) } }
+}
+
+function requireConversationList(body: unknown): ConversationListResponse {
+  const record = requireRecord(body, '会话列表')
+  if (!Array.isArray(record.items)) throw new LodestarError('HTTP_ERROR', '会话列表响应缺少 items 数组', { details: record })
+  return { items: record.items.map((item) => requireConversationSummary(item, '会话列表项')) }
+}
+
+function requireCreateConversationResponse(body: unknown): CreateConversationResponse {
+  const record = requireRecord(body, '新建会话')
+  return {
+    conversationId: requireString(record, 'conversationId', '新建会话'),
+    title: requireText(record, 'title', '新建会话'),
+    createdAt: requireString(record, 'createdAt', '新建会话'),
+  }
+}
+
+function requireRenameConversationResponse(body: unknown): RenameConversationResponse {
+  const record = requireRecord(body, '重命名会话')
+  return { conversationId: requireString(record, 'conversationId', '重命名会话'), title: requireText(record, 'title', '重命名会话') }
+}
+
+function requireArchiveConversationResponse(body: unknown): ArchiveConversationResponse {
+  const record = requireRecord(body, '归档会话')
+  const archivedAt = optionalNonEmptyString(record, 'archivedAt', '归档会话')
+  return { conversationId: requireString(record, 'conversationId', '归档会话'), ...(archivedAt === undefined ? {} : { archivedAt }) }
 }
 
 function requireCreateRunResponse(body: unknown): CreateRunResponse {
@@ -320,6 +481,64 @@ export class LodestarClient {
             }
             return response
           }
+  }
+
+  /** N14：每次实时读取最小工具目录，不缓存响应。 */
+  async capabilities(): Promise<CapabilitiesCatalogView> {
+    const raw = await this.#request<unknown>('/capabilities', { method: 'GET' }, {})
+    return requireCapabilitiesCatalog(raw)
+  }
+
+  /** N10：新建会话，响应只保留公开的回执字段。 */
+  async createConversation(options: CreateConversationOptions = {}): Promise<CreateConversationResponse> {
+    const title = options.title
+    if (title !== undefined && typeof title !== 'string') throw new LodestarError('INVALID_ARGUMENT', 'title must be a string')
+    const raw = await this.#request<unknown>('/conversations', { method: 'POST', body: JSON.stringify(title === undefined ? {} : { title }) })
+    return requireCreateConversationResponse(raw)
+  }
+
+  /** N11：列出会话，query 只发调用方显式给出的 limit 与 includeArchived。 */
+  async listConversations(options: { readonly limit?: number; readonly includeArchived?: boolean } = {}): Promise<ConversationListResponse> {
+    const search = new URLSearchParams()
+    if (options.limit !== undefined) {
+      if (!Number.isSafeInteger(options.limit) || options.limit < 1 || options.limit > 200) {
+        throw new LodestarError('INVALID_ARGUMENT', 'limit must be an integer between 1 and 200')
+      }
+      search.set('limit', String(options.limit))
+    }
+    if (options.includeArchived !== undefined) {
+      if (typeof options.includeArchived !== 'boolean') throw new LodestarError('INVALID_ARGUMENT', 'includeArchived must be a boolean')
+      search.set('includeArchived', options.includeArchived ? 'true' : 'false')
+    }
+    const suffix = search.toString()
+    const raw = await this.#request<unknown>(`/conversations${suffix.length > 0 ? `?${suffix}` : ''}`, { method: 'GET' }, {})
+    return requireConversationList(raw)
+  }
+
+  /** N12：会话详情；`activeRunId` 只在服务端给出时保留。 */
+  async getConversation(conversationId: string): Promise<ConversationDetail> {
+    const raw = await this.#request<unknown>(`/conversations/${encodeURIComponent(conversationId)}`, { method: 'GET' }, {})
+    return requireConversationDetail(raw)
+  }
+
+  /** N13：重命名会话，body 只含 `title`。 */
+  async renameConversation(conversationId: string, title: string): Promise<RenameConversationResponse> {
+    if (typeof title !== 'string') throw new LodestarError('INVALID_ARGUMENT', 'title must be a string')
+    const raw = await this.#request<unknown>(`/conversations/${encodeURIComponent(conversationId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ title }),
+    })
+    return requireRenameConversationResponse(raw)
+  }
+
+  /** N13：归档或取消归档，body 只含 `archived`。 */
+  async archiveConversation(conversationId: string, archived: boolean): Promise<ArchiveConversationResponse> {
+    if (typeof archived !== 'boolean') throw new LodestarError('INVALID_ARGUMENT', 'archived must be a boolean')
+    const raw = await this.#request<unknown>(`/conversations/${encodeURIComponent(conversationId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ archived }),
+    })
+    return requireArchiveConversationResponse(raw)
   }
 
   /** N7：`POST /runs`，请求体是 `CreateRunRequest`，返回 202 `CreateRunResponse`。 */

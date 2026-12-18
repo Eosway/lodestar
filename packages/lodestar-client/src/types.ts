@@ -4,10 +4,18 @@ import type { DecisionAction, InputSubmitRequest, RunEvent, TransientDeltaFrame 
  * 公开 DTO 一律转出 spec 新契约（`packages/lodestar-spec/src/run.ts`），client 不另写第二份形状。
  */
 export type {
+  ArchiveConversationResponse,
   ApprovalWaitView,
   AssistantToolCallView,
   AssistantMessageEntryView,
   CancelRunResponse,
+  CapabilitiesCatalogView,
+  CapabilityToolView,
+  ConversationDetail,
+  ConversationListResponse,
+  ConversationSummary,
+  CreateConversationOptions,
+  CreateConversationResponse,
   CreateRunRequest,
   CreateRunResponse,
   DecisionAction,
@@ -25,6 +33,7 @@ export type {
   OperationStatus,
   OperationUpdatedView,
   OperationView,
+  RenameConversationResponse,
   RunEvent,
   RunEventEnvelope,
   RunEventType,

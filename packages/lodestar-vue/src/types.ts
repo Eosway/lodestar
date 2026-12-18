@@ -1,4 +1,5 @@
 import type {
+  ArchiveConversationResponse,
   ApprovalWaitView,
   AssistantToolCallView,
   CancelRunResponse,
@@ -12,6 +13,7 @@ import type {
   OperationStatus,
   OperationView,
   ReconnectOptions,
+  RenameConversationResponse,
   RunFailure,
   RunStatus,
   RunTerminalStatus,
@@ -92,9 +94,9 @@ export interface StartRunOptions {
   readonly idempotencyKey?: string
 }
 
-/** 只复原历史：不自动 attach、不隐式续跑；持有 runId 时另行调用 `attachRun`。 */
+/** 恢复会话；`resume` 缺省为 true，只有与会话 active run 建立新一轮订阅。 */
 export interface RestoreConversationOptions {
-  readonly conversationId: string
+  readonly resume?: boolean
 }
 
 export interface AttachRunOptions {
@@ -145,7 +147,10 @@ export interface UseLodestarTaskRun {
   readonly cancel: () => Promise<CancelRunResponse | undefined>
   readonly reset: () => void
   readonly attachRun: (runId: string, options?: AttachRunOptions) => Promise<void>
-  readonly restoreConversation: (options: RestoreConversationOptions) => Promise<void>
+  readonly newConversation: () => Promise<string | undefined>
+  readonly restoreConversation: (conversationId: string, options?: RestoreConversationOptions) => Promise<void>
+  readonly renameConversation: (conversationId: string, title: string) => Promise<RenameConversationResponse | undefined>
+  readonly archiveConversation: (conversationId: string, archived: boolean) => Promise<ArchiveConversationResponse | undefined>
   readonly decideApproval: (waitId: string, decision: DecisionAction) => Promise<DecisionView | undefined>
   readonly submitForm: (waitId: string, values: Readonly<Record<string, unknown>>, options?: SubmitFormOptions) => Promise<InputSubmissionView | undefined>
   readonly reconcile: () => Promise<void>

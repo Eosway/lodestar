@@ -511,15 +511,18 @@ describe('starting and restoring', () => {
     )
     mock.listConversationItems.mockImplementation(async (_conversationId, query = {}) => {
       expect(_conversationId).toBe(conversationId)
+      if (query.afterSeq === 4) return entriesPage([])
       return query.afterSeq === undefined ? firstPage : secondPage
     })
     const task = useLodestarTaskRun(mock.client)
 
-    await task.restoreConversation({ conversationId })
+    await task.restoreConversation(conversationId)
 
+    expect(mock.getConversation.mock.calls).toEqual([[conversationId], [conversationId]])
     expect(mock.listConversationItems.mock.calls).toEqual([
       [conversationId, { limit: 100 }],
       [conversationId, { afterSeq: 2, limit: 100 }],
+      [conversationId, { afterSeq: 4, limit: 100 }],
     ])
     expect(mock.subscribeEvents).not.toHaveBeenCalled()
     expect(mock.getSnapshot).not.toHaveBeenCalled()
@@ -554,7 +557,7 @@ describe('starting and restoring', () => {
     expect(task.messages.value.map((message) => message.text)).toEqual(['旧会话'])
 
     mock.listConversationItems.mockRejectedValueOnce(new LodestarError('NETWORK_ERROR', 'history unavailable'))
-    await task.restoreConversation({ conversationId: 'conv-broken' })
+    await task.restoreConversation('conv-broken')
 
     expect(task.error.value).toMatchObject({ code: 'NETWORK_ERROR' })
     expect(task.conversationId.value).toBe('conv-1')
@@ -562,7 +565,7 @@ describe('starting and restoring', () => {
     expect(task.status.value).toBe('waiting')
     expect(task.messages.value.map((message) => message.text)).toEqual(['旧会话'])
 
-    await task.restoreConversation({ conversationId: '   ' })
+    await task.restoreConversation('   ')
     expect(task.error.value).toEqual({ code: 'INVALID_ARGUMENT', message: 'conversationId must not be blank' })
     expect(task.runId.value).toBe('run-1')
   })
@@ -888,7 +891,8 @@ describe('N6 stream alignment, transient deltas, and idempotency', () => {
     await flushPromises()
 
     options?.onDelta?.({ v: 2, type: 'message.delta', runId: 'run-1', messageId: 'msg-early', text: '快照前的半截', attemptId: 'attempt-A' })
-    expect(task.streamingMessages.value).toHaveLength(1)
+    // staging 阶段只缓冲，快照未提交前公开气泡必须保持为空。
+    expect(task.streamingMessages.value).toHaveLength(0)
 
     snapshot.resolve(runSnapshot({ run: runView({ status: 'failed', endedAt: T1, waitingCount: 0, lastEventSeq: 3 }), lastEventSeq: 3 }))
     await attaching

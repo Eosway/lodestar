@@ -27,11 +27,19 @@ export { identityHeaders } from './identity-headers.js'
 export { LodestarError, WIRE_ERROR_CODES, errorForStatus, type LodestarErrorCode, type LodestarErrorOptions, type WireErrorCode } from './errors.js'
 
 export type {
+  ArchiveConversationResponse,
   ApprovalWaitView,
   AssistantToolCallView,
   AssistantMessageEntryView,
   CancelRunResponse,
+  CapabilitiesCatalogView,
+  CapabilityToolView,
   ConversationEntriesQuery,
+  ConversationDetail,
+  ConversationListResponse,
+  ConversationSummary,
+  CreateConversationOptions,
+  CreateConversationResponse,
   CreateRunRequest,
   CreateRunOptions,
   CreateRunResponse,
@@ -57,6 +65,7 @@ export type {
   OperationUpdatedView,
   OperationView,
   ReconnectOptions,
+  RenameConversationResponse,
   RequestOptions,
   RunEvent,
   RunEventEnvelope,

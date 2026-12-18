@@ -525,6 +525,32 @@ describe('LodestarClient N6 framing, cursor, and reconnect', () => {
     expect(events).toEqual([1, 2])
   })
 
+  it('reconnects with Last-Event-ID equal to the last persistent seq even after transient deltas', async () => {
+    const e1 = persistent(1, 'run.status', { status: 'running', waitingCount: 0 })
+    const firstChunk = [frame('run-event', e1, 1), frame('message.delta', deltaFrame('临时甲')), frame('message.delta', deltaFrame('临时乙'))].join('')
+    const secondChunk = [frame('run-event', e1, 1), frame('run-event', RUN_FINISHED, 2)].join('')
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(sseResponse([firstChunk]))
+      .mockResolvedValueOnce(sseResponse([secondChunk]))
+    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock as unknown as typeof fetch })
+    const events: number[] = []
+    const deltas: string[] = []
+
+    await client.subscribeEvents(RUN_ID, {
+      after: 0,
+      reconnect: { maxAttempts: 2, initialDelayMs: 0, maxDelayMs: 0 },
+      onEvent: (event) => events.push(event.seq),
+      onDelta: (delta) => deltas.push(delta.text),
+    })
+
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(headersOf(fetchMock.mock.calls[0][1]).has('last-event-id')).toBe(false)
+    expect(headersOf(fetchMock.mock.calls[1][1]).get('last-event-id')).toBe('1')
+    expect(events).toEqual([1, 2])
+    expect(deltas).toEqual(['临时甲', '临时乙'])
+  })
+
   it('does not report a non-terminal EOF as a run failure and throws retryable STREAM_ERROR without reconnect', async () => {
     const e1 = persistent(1, 'run.status', { status: 'running', waitingCount: 0 })
     const fetchMock = vi.fn<typeof fetch>(async () => sseResponse([frame('run-event', e1, 1)]))

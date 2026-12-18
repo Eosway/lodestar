@@ -192,6 +192,24 @@ export function makeClient() {
     .spyOn(client, 'submitForm')
     .mockImplementation(async (_runId, waitId, input) => submissionFor(inputWait({ id: waitId, inputVersion: input.inputVersion })))
   const cancelRun = vi.spyOn(client, 'cancelRun').mockImplementation(async (runId) => cancelReceipt(runId))
+  const createConversation = vi.spyOn(client, 'createConversation').mockResolvedValue({ conversationId: 'conv-created', title: '新会话', createdAt: T1 })
+  const listConversations = vi.spyOn(client, 'listConversations').mockResolvedValue({ items: [] })
+  const getConversation = vi.spyOn(client, 'getConversation').mockImplementation(async (conversationId) => ({
+    conversation: {
+      id: conversationId,
+      title: '测试会话',
+      createdAt: T0,
+      updatedAt: T1,
+      pendingApprovalCount: 0,
+      pendingInputCount: 0,
+      pendingWaitCount: 0,
+    },
+  }))
+  const renameConversation = vi.spyOn(client, 'renameConversation').mockImplementation(async (conversationId, title) => ({ conversationId, title }))
+  const archiveConversation = vi
+    .spyOn(client, 'archiveConversation')
+    .mockImplementation(async (conversationId, archived) => ({ conversationId, ...(archived ? { archivedAt: T1 } : {}) }))
+  const capabilities = vi.spyOn(client, 'capabilities').mockResolvedValue({ tools: [] })
 
   return {
     client,
@@ -205,6 +223,12 @@ export function makeClient() {
     decideApproval,
     submitForm,
     cancelRun,
+    createConversation,
+    listConversations,
+    getConversation,
+    renameConversation,
+    archiveConversation,
+    capabilities,
   }
 }
 

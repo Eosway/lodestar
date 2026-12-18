@@ -58,14 +58,19 @@ const noDecisionResumedRunId: HasKey<NonNullable<Awaited<ReturnType<UseLodestarT
 const noSubmissionRunId: HasKey<NonNullable<Awaited<ReturnType<UseLodestarTaskRun['submitForm']>>>, 'runId'> = false
 const noSubmissionResumedRunId: HasKey<NonNullable<Awaited<ReturnType<UseLodestarTaskRun['submitForm']>>>, 'resumedRunId'> = false
 const noFollowRun: HasKey<UseLodestarTaskRun, 'followRun'> = false
-const noNewConversation: HasKey<UseLodestarTaskRun, 'newConversation'> = false
+const hasNewConversation: HasKey<UseLodestarTaskRun, 'newConversation'> = true
 const noPendingApproval: HasKey<UseLodestarTaskRun, 'pendingApproval'> = false
-const noRenameConversation: HasKey<UseLodestarTaskRun, 'renameConversation'> = false
-const noArchiveConversation: HasKey<UseLodestarTaskRun, 'archiveConversation'> = false
+const hasRenameConversation: HasKey<UseLodestarTaskRun, 'renameConversation'> = true
+const hasArchiveConversation: HasKey<UseLodestarTaskRun, 'archiveConversation'> = true
 const noActiveRunId: HasKey<UseLodestarTaskRun, 'activeRunId'> = false
 const noAttachResume: HasKey<AttachRunOptions, 'resume'> = false
-const noRestoreResume: HasKey<RestoreConversationOptions, 'resume'> = false
-const restoreOnlyConversationId: SameValues<keyof RestoreConversationOptions, 'conversationId'> = true
+const hasRestoreResume: HasKey<RestoreConversationOptions, 'resume'> = true
+const restoreOnlyResume: SameValues<keyof RestoreConversationOptions, 'resume'> = true
+type RestoreParameters = Parameters<UseLodestarTaskRun['restoreConversation']>
+const restoreFirstIsString: RestoreParameters[0] extends string ? true : false = true
+const restoreSecondHasResume: HasKey<NonNullable<RestoreParameters[1]>, 'resume'> = true
+const restoreReturnsVoid: SameValues<Awaited<ReturnType<UseLodestarTaskRun['restoreConversation']>>, void> = true
+const newConversationReturnsId: SameValues<Awaited<ReturnType<UseLodestarTaskRun['newConversation']>>, string | undefined> = true
 const sameRunStatus: SameValues<RunStatus, SpecRunStatus> = true
 const sameTerminalStatus: SameValues<RunTerminalStatus, SpecRunTerminalStatus> = true
 
@@ -122,15 +127,12 @@ describe('package export surface', () => {
       noSubmissionRunId,
       noSubmissionResumedRunId,
       noFollowRun,
-      noNewConversation,
       noPendingApproval,
-      noRenameConversation,
-      noArchiveConversation,
       noActiveRunId,
       noAttachResume,
-      noRestoreResume,
-    ]).toEqual(new Array(12).fill(false))
-    expect(restoreOnlyConversationId).toBe(true)
+    ]).toEqual(new Array(8).fill(false))
+    expect([hasNewConversation, hasRenameConversation, hasArchiveConversation, hasRestoreResume, restoreOnlyResume]).toEqual(new Array(5).fill(true))
+    expect([restoreFirstIsString, restoreSecondHasResume, restoreReturnsVoid, newConversationReturnsId]).toEqual([true, true, true, true])
   })
 
   it('keeps removed legacy symbols out of every vue source file', () => {
@@ -147,13 +149,23 @@ describe('package export surface', () => {
     }
   })
 
-  it('keeps removed legacy methods and implicit resume words out of vue sources and examples', () => {
-    const banned = /\b(followRun|newConversation|pendingApproval|renameConversation|archiveConversation|activeRunId|resumedRunId|resume)\b/
+  it('keeps removed legacy methods and run-switching words out of vue sources and examples', () => {
+    const banned = /\b(followRun|pendingApproval|resumedRunId)\b/
     const root = packageRoot()
     const files = [...sourceFiles(join(root, 'src')), ...sourceFiles(join(root, 'examples'))]
     for (const file of files) {
       const text = readFileSync(file, 'utf8')
-      expect(banned.test(text), `${file.slice(root.length + 1)} 仍出现已删除/禁用的方法或续跑词`).toBe(false)
+      expect(banned.test(text), `${file.slice(root.length + 1)} 仍出现已删除/禁用的旧方法或换 run 词`).toBe(false)
+    }
+  })
+
+  it('keeps Vue sources free of tool catalog consumption and HTML injection sinks', () => {
+    const root = packageRoot()
+    const files = [...sourceFiles(join(root, 'src')), ...sourceFiles(join(root, 'examples'))]
+    for (const file of files) {
+      const text = readFileSync(file, 'utf8')
+      expect(text, `${file.slice(root.length + 1)} 不得消费工具目录或缓存工具标题`).not.toMatch(/\b(capabilities|toolTitle)\b/)
+      expect(text, `${file.slice(root.length + 1)} 不得写入原始 HTML`).not.toMatch(/v-html|innerHTML|outerHTML|insertAdjacentHTML/)
     }
   })
 })

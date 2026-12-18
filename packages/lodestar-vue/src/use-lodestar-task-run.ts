@@ -1,6 +1,7 @@
 import {
   LodestarError,
   type ApprovalWaitView,
+  type ArchiveConversationResponse,
   type CancelRunResponse,
   type CreateRunRequest,
   type DecisionAction,
@@ -10,6 +11,7 @@ import {
   type InputWaitView,
   type LodestarClient,
   type OperationView,
+  type RenameConversationResponse,
   type RunEvent,
   type RunFailure,
   type RunSnapshot,
@@ -51,16 +53,33 @@ function isAborted(caught: unknown): boolean {
   return (caught instanceof LodestarError && caught.code === 'ABORTED') || (caught instanceof Error && caught.name === 'AbortError')
 }
 
+function lastEntrySeq(entries: readonly SessionEntryView[]): number | undefined {
+  let last: number | undefined
+  for (const entry of entries) {
+    if (last === undefined || entry.seq > last) last = entry.seq
+  }
+  return last
+}
+
 interface ActiveSession {
   readonly generation: number
-  readonly runId: string
+  conversationId?: string
+  runId: string
   readonly controller: AbortController
-  readonly preserveConversation: boolean
   cursor?: EventStreamCursor
   snapshotReady: boolean
-  buffer: RunEvent[]
+  committed: boolean
+  cancelled: boolean
+  readonly follow: boolean
+  readonly buffer: RunEvent[]
+  readonly deltas: TransientDeltaFrame[]
   lastAppliedSeq: number
+  snapshot?: RunSnapshot
+  entries: SessionEntryView[]
+  streamError?: LodestarUiError
 }
+
+type CommitMode = 'replace' | 'attach' | 'start'
 
 export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarTaskRunOptions = {}): UseLodestarTaskRun {
   const run = shallowRef<RunView | undefined>()
@@ -78,12 +97,15 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
 
   let generation = 0
   let active: ActiveSession | undefined
+  let staging: ActiveSession | undefined
   let pendingEcho: LodestarMessage | undefined
   const completedMessages = new Map<string, LodestarMessage>()
   let pendingEchoCounter = 0
   let historyToken = 0
   let historyAppliedToken = 0
   const entryMessageIds = new Map<string, string>()
+  let followInFlight: { readonly generation: number; promise: Promise<void> } | undefined
+  const followHandled = new Set<string>()
 
   const status = computed<RunStatus | undefined>(() => run.value?.status)
   const terminalStatus = computed<RunTerminalStatus | undefined>(() => {
@@ -122,10 +144,62 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
     waitErrors.value = {}
   }
 
+  function abortSessions(): void {
+    if (staging !== undefined) {
+      staging.cancelled = true
+      staging.controller.abort()
+      staging = undefined
+    }
+    if (active !== undefined) {
+      active.cancelled = true
+      active.controller.abort()
+      active = undefined
+    }
+  }
+
   function stopActive(): void {
     generation += 1
-    active?.controller.abort()
-    active = undefined
+    abortSessions()
+    followInFlight = undefined
+  }
+
+  // 入口先领代并中止上一轮订阅；公开屏幕保留到 commit 成功后才替换。
+  function beginGeneration(): number {
+    const next = (generation += 1)
+    abortSessions()
+    if (followInFlight !== undefined && followInFlight.generation !== next) followInFlight = undefined
+    return next
+  }
+
+  function createStaging(myGeneration: number, targetConversationId: string | undefined, follow: boolean): ActiveSession {
+    const session: ActiveSession = {
+      generation: myGeneration,
+      ...(targetConversationId === undefined ? {} : { conversationId: targetConversationId }),
+      runId: '',
+      controller: new AbortController(),
+      snapshotReady: false,
+      committed: false,
+      cancelled: false,
+      follow,
+      buffer: [],
+      deltas: [],
+      lastAppliedSeq: 0,
+      entries: [],
+    }
+    staging = session
+    return session
+  }
+
+  function isCurrentStaging(session: ActiveSession): boolean {
+    return staging === session && !session.cancelled && !stale(session.generation)
+  }
+
+  function releaseStaging(session: ActiveSession): void {
+    if (staging === session) staging = undefined
+    if (!session.committed) {
+      session.cancelled = true
+      session.controller.abort()
+    }
   }
 
   function dropConversationView(): void {
@@ -150,6 +224,7 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
     conversationId.value = undefined
     clearRunScoped()
     dropConversationView()
+    followHandled.clear()
     error.value = undefined
   }
 
@@ -200,9 +275,9 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
     streaming.value = remaining
   }
 
-  async function fetchAllEntries(targetConversationId: string): Promise<SessionEntryView[]> {
+  async function fetchAllEntries(targetConversationId: string, startAfterSeq?: number): Promise<SessionEntryView[]> {
     const entries: SessionEntryView[] = []
-    let afterSeq: number | undefined
+    let afterSeq = startAfterSeq
     for (let pageNumber = 0; pageNumber < HISTORY_MAX_PAGES; pageNumber += 1) {
       const page = await client.listConversationItems(targetConversationId, {
         ...(afterSeq === undefined ? {} : { afterSeq }),
@@ -238,6 +313,7 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
 
   function applyDelta(frame: TransientDeltaFrame): void {
     if (frame.runId !== runId.value) return
+    if (run.value !== undefined && isRunTerminal(run.value.status)) return
     const settled = messages.value.some((message) => message.role === 'assistant' && (message.id === frame.messageId || message.messageId === frame.messageId))
     if (settled) return
     const existing = streaming.value[frame.messageId]
@@ -299,6 +375,39 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
     }
   }
 
+  function scheduleFollow(myGeneration: number, finishedRunId: string): Promise<void> | undefined {
+    const session = active
+    if (session === undefined || session.runId !== finishedRunId || !session.follow) return undefined
+    if (followInFlight !== undefined) return followInFlight.promise
+    const key = `${myGeneration}:${finishedRunId}`
+    if (followHandled.has(key)) return undefined
+    const targetConversationId = conversationId.value ?? run.value?.conversationId
+    if (targetConversationId === undefined) return undefined
+    followHandled.add(key)
+    const flight: { readonly generation: number; promise: Promise<void> } = { generation: myGeneration, promise: Promise.resolve() }
+    const promise = (async () => {
+      try {
+        if (stale(myGeneration) || active !== session) return
+        let detail
+        try {
+          detail = await client.getConversation(targetConversationId)
+        } catch (caught) {
+          if (!stale(myGeneration) && active === session && !isAborted(caught)) error.value = uiError(caught)
+          return
+        }
+        if (stale(myGeneration) || active !== session) return
+        const nextRunId = detail.conversation.activeRunId
+        if (nextRunId === undefined || nextRunId === finishedRunId) return
+        await attachFollowedRun(nextRunId)
+      } finally {
+        if (followInFlight === flight) followInFlight = undefined
+      }
+    })()
+    flight.promise = promise
+    followInFlight = flight
+    return promise
+  }
+
   async function refreshRunAuthority(myGeneration: number, targetRunId: string, exposeError: boolean): Promise<void> {
     try {
       const view = await client.getRun(targetRunId)
@@ -307,7 +416,10 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
       // run.finished 已经给出终态时，不允许更旧的 RunView 把它降回非终态。
       if (currentStatus !== undefined && isRunTerminal(currentStatus) && !isRunTerminal(view.status)) return
       run.value = view
-      if (isRunTerminal(view.status)) clearStreamingForRun(targetRunId)
+      if (isRunTerminal(view.status)) {
+        clearStreamingForRun(targetRunId)
+        void scheduleFollow(myGeneration, targetRunId)
+      }
     } catch (caught) {
       if (exposeError && !stale(myGeneration) && !isAborted(caught)) error.value = uiError(caught)
     }
@@ -320,8 +432,8 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
   }
 
   function applyPersistent(session: ActiveSession, event: RunEvent): void {
-    if (stale(session.generation) || session.runId !== runId.value) return
-    // 客户端已按游标去重；这里再守一层，保证重复持久帧不能重复追加或二次结算。
+    if (session.cancelled || !session.committed || active !== session || session.runId !== runId.value) return
+    // 持久事件只按自己的 seq 推进游标；重复事件不重复追加、不二次结算。
     if (event.seq <= session.lastAppliedSeq) return
     session.lastAppliedSeq = event.seq
     if (run.value !== undefined && event.seq > run.value.lastEventSeq) {
@@ -359,6 +471,7 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
         }
         // run.finished 是终态边界：该 run 未落定的瞬态气泡一律作废，其他 run 的气泡不受影响。
         clearStreamingForRun(session.runId)
+        // SSE 只作触发信号；终态与跟随由 N4 权威确认。
         void reconcileAfterFinish(session.generation, session.runId)
         break
       }
@@ -421,76 +534,136 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
     }
   }
 
-  async function bootstrap(targetRunId: string, attachOptions: AttachRunOptions, preserveConversation: boolean): Promise<void> {
-    const myGeneration = (generation += 1)
-    active?.controller.abort()
-    clearRunScoped()
-    const controller = new AbortController()
-    const session: ActiveSession = {
-      generation: myGeneration,
-      runId: targetRunId,
-      controller,
-      preserveConversation,
-      snapshotReady: false,
-      buffer: [],
-      lastAppliedSeq: 0,
+  function commitStaged(session: ActiveSession, mode: CommitMode, pendingEchoCandidate?: LodestarMessage): void {
+    if (!isCurrentStaging(session)) return
+    const snapshot = session.snapshot
+    staging = undefined
+    if (mode === 'replace') {
+      dropConversationView()
+      clearRunScoped()
+    } else if (mode === 'attach') {
+      const snapshotConversation = snapshot?.run.conversationId
+      if (snapshotConversation !== conversationId.value) {
+        dropConversationView()
+        clearRunScoped()
+      } else {
+        // 同一会话内切换到另一个 run：保留会话视图，只替换 run 作用域。
+        clearRunScoped()
+      }
+    } else {
+      const sameConversation = session.conversationId !== undefined && session.conversationId === conversationId.value
+      clearRunScoped()
+      if (sameConversation) clearStreaming()
+      else dropConversationView()
     }
-    active = session
-    runId.value = targetRunId
 
-    const streamPromise = client
+    session.committed = true
+    session.snapshotReady = true
+    active = snapshot === undefined ? undefined : session
+    conversationId.value = session.conversationId
+    run.value = snapshot?.run
+    runId.value = snapshot === undefined ? undefined : session.runId
+    if (snapshot !== undefined) {
+      waits.value = [...snapshot.waits]
+      operations.value = [...snapshot.operations]
+      session.lastAppliedSeq = snapshot.lastEventSeq
+      session.cursor?.alignTo(snapshot.lastEventSeq)
+    }
+    if (pendingEchoCandidate !== undefined) pendingEcho = pendingEchoCandidate
+    const token = (historyToken += 1)
+    historyAppliedToken = token
+    applyHistory(session.entries)
+    const buffered = [...session.buffer]
+    session.buffer.length = 0
+    for (const event of buffered) applyPersistent(session, event)
+    const deltas = [...session.deltas]
+    session.deltas.length = 0
+    for (const frame of deltas) applyDelta(frame)
+    if (session.streamError !== undefined) {
+      error.value = session.streamError
+      void reconcileAfterFinish(session.generation, session.runId)
+    }
+  }
+
+  function startSubscription(session: ActiveSession, targetRunId: string, attachOptions: AttachRunOptions): void {
+    void client
       .subscribeEvents(targetRunId, {
         ...(attachOptions.lastEventId === undefined ? {} : { lastEventId: attachOptions.lastEventId }),
         ...(attachOptions.after === undefined ? {} : { after: attachOptions.after }),
         ...(attachOptions.reconnect === undefined ? {} : { reconnect: attachOptions.reconnect }),
-        signal: controller.signal,
+        signal: session.controller.signal,
         onCursorReady: (cursor) => {
+          if (session.cancelled) return
           session.cursor = cursor
-          if (session.snapshotReady) cursor.alignTo(session.lastAppliedSeq)
+          if (session.committed && session.snapshotReady) cursor.alignTo(session.lastAppliedSeq)
         },
         onDelta: (frame) => {
-          if (stale(myGeneration)) return
+          if (session.cancelled) return
+          if (!session.committed) {
+            if (stale(session.generation) || staging !== session || frame.runId !== targetRunId) return
+            session.deltas.push(frame)
+            return
+          }
+          if (active !== session || frame.runId !== targetRunId) return
           applyDelta(frame)
         },
         onEvent: (event) => {
-          if (stale(myGeneration)) return
-          if (!session.snapshotReady) {
+          if (session.cancelled) return
+          if (!session.committed) {
+            if (stale(session.generation) || staging !== session || event.runId !== targetRunId) return
             session.buffer.push(event)
             return
           }
+          if (active !== session || event.runId !== targetRunId) return
           applyPersistent(session, event)
         },
       })
       .catch((caught: unknown) => {
-        if (stale(myGeneration) || active !== session || isAborted(caught)) return
+        if (session.cancelled) return
+        if (!session.committed) {
+          if (stale(session.generation) || staging !== session || isAborted(caught)) return
+          session.streamError = uiError(caught)
+          return
+        }
+        if (active !== session || isAborted(caught)) return
         error.value = uiError(caught)
-        void reconcileAfterFinish(myGeneration, targetRunId)
+        void reconcileAfterFinish(session.generation, targetRunId)
       })
+  }
 
-    try {
-      const snapshot = await client.getSnapshot(targetRunId)
-      if (stale(myGeneration) || active !== session) return
-      applySnapshot(snapshot, session.preserveConversation)
-      session.lastAppliedSeq = snapshot.lastEventSeq
-      session.snapshotReady = true
-      session.cursor?.alignTo(snapshot.lastEventSeq)
-      const buffered = session.buffer
-      session.buffer = []
-      for (const event of buffered) applyPersistent(session, event)
-      await syncEntries(myGeneration)
-    } catch (caught) {
-      if (stale(myGeneration) || active !== session || isAborted(caught)) return
-      error.value = uiError(caught)
-      session.snapshotReady = true
-      const buffered = session.buffer
-      session.buffer = []
-      for (const event of buffered) applyPersistent(session, event)
+  async function stageRun(
+    session: ActiveSession,
+    targetRunId: string,
+    attachOptions: AttachRunOptions,
+    conversationSource?: { readonly conversationId: string | undefined },
+    prefetchedEntries?: readonly SessionEntryView[]
+  ): Promise<void> {
+    session.runId = targetRunId
+    startSubscription(session, targetRunId, attachOptions)
+    const snapshot = await client.getSnapshot(targetRunId)
+    if (!isCurrentStaging(session)) return
+    session.snapshot = snapshot
+    session.lastAppliedSeq = snapshot.lastEventSeq
+    const targetConversationId = conversationSource !== undefined ? conversationSource.conversationId : snapshot.run.conversationId
+    if (targetConversationId === undefined) delete session.conversationId
+    else session.conversationId = targetConversationId
+    if (targetConversationId !== undefined) {
+      let entries: SessionEntryView[]
+      const lastPrefetched = prefetchedEntries === undefined ? undefined : lastEntrySeq(prefetchedEntries)
+      if (prefetchedEntries !== undefined && lastPrefetched !== undefined) {
+        const extra = await fetchAllEntries(targetConversationId, lastPrefetched)
+        const extraLast = lastEntrySeq(extra)
+        entries = extraLast !== undefined && extraLast > lastPrefetched ? [...prefetchedEntries, ...extra] : [...prefetchedEntries]
+      } else {
+        entries = await fetchAllEntries(targetConversationId)
+      }
+      if (!isCurrentStaging(session)) return
+      session.entries = entries
     }
-    // 事件流在后台继续；attach 不等待 run 结束。
-    void streamPromise
   }
 
   async function start(input: string, startOptions: StartRunOptions = {}): Promise<void> {
+    const myGeneration = beginGeneration()
     error.value = undefined
     const targetConversationId = startOptions.conversationId ?? conversationId.value
     const request: CreateRunRequest = {
@@ -506,73 +679,158 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
       } catch (caught) {
         // 只有「没拿到 HTTP 响应」才用同 key 同 body 走 N7 重放；4xx/5xx 是服务端明确表态。
         if (!(caught instanceof LodestarError) || caught.code !== 'NETWORK_ERROR') throw caught
+        if (stale(myGeneration)) return
         created = await client.findRunByIdempotencyKey(key, request)
       }
     } catch (caught) {
+      if (stale(myGeneration) || isAborted(caught)) return
       error.value = uiError(caught)
       return
     }
+    if (stale(myGeneration)) return
 
-    const previousConversationId = conversationId.value
-    stopActive()
-    clearRunScoped()
-    clearWaitFeedback()
-    const createdConversationId = created.conversationId
-    if (createdConversationId === undefined || createdConversationId !== previousConversationId) {
-      dropConversationView()
-    } else {
-      clearStreaming()
+    const session = createStaging(myGeneration, created.conversationId, true)
+    try {
+      await stageRun(session, created.runId, {}, { conversationId: created.conversationId })
+      if (!isCurrentStaging(session)) return
+      pendingEchoCounter += 1
+      const echo: LodestarMessage = {
+        id: `pending_user_${pendingEchoCounter}`,
+        role: 'user',
+        text: input,
+        runId: created.runId,
+        pending: true,
+        ...(created.conversationId === undefined ? {} : { conversationId: created.conversationId }),
+      }
+      commitStaged(session, 'start', echo)
+    } catch (caught) {
+      if (stale(myGeneration) || session.cancelled) return
+      releaseStaging(session)
+      if (!isAborted(caught)) error.value = uiError(caught)
     }
-    conversationId.value = createdConversationId
-    runId.value = created.runId
-    pendingEchoCounter += 1
-    pendingEcho = {
-      id: `pending_user_${pendingEchoCounter}`,
-      role: 'user',
-      text: input,
-      runId: created.runId,
-      pending: true,
-      ...(createdConversationId === undefined ? {} : { conversationId: createdConversationId }),
-    }
-    messages.value = [...messages.value, pendingEcho]
-    await bootstrap(created.runId, {}, true)
   }
 
   async function attachRun(targetRunId: string, attachOptions: AttachRunOptions = {}): Promise<void> {
+    const myGeneration = beginGeneration()
     error.value = undefined
-    if (targetRunId.trim().length === 0) {
+    if (typeof targetRunId !== 'string' || targetRunId.trim().length === 0) {
       error.value = { code: 'INVALID_ARGUMENT', message: 'runId must not be blank' }
       return
     }
-    await bootstrap(targetRunId, attachOptions, false)
+    const session = createStaging(myGeneration, undefined, true)
+    try {
+      await stageRun(session, targetRunId, attachOptions)
+      if (!isCurrentStaging(session)) return
+      commitStaged(session, 'attach')
+    } catch (caught) {
+      if (stale(myGeneration) || session.cancelled) return
+      releaseStaging(session)
+      if (!isAborted(caught)) error.value = uiError(caught)
+    }
   }
 
-  async function restoreConversation(restoreOptions: RestoreConversationOptions): Promise<void> {
+  async function attachFollowedRun(nextRunId: string): Promise<void> {
+    const myGeneration = beginGeneration()
     error.value = undefined
-    const targetConversationId = restoreOptions?.conversationId
+    const targetConversationId = conversationId.value ?? run.value?.conversationId
+    const session = createStaging(myGeneration, targetConversationId, true)
+    try {
+      await stageRun(session, nextRunId, {}, targetConversationId === undefined ? undefined : { conversationId: targetConversationId })
+      if (!isCurrentStaging(session)) return
+      commitStaged(session, 'attach')
+    } catch (caught) {
+      if (stale(myGeneration) || session.cancelled) return
+      releaseStaging(session)
+      if (!isAborted(caught)) error.value = uiError(caught)
+    }
+  }
+
+  async function restoreConversation(targetConversationId: string, restoreOptions: RestoreConversationOptions = {}): Promise<void> {
+    const myGeneration = beginGeneration()
+    error.value = undefined
     if (typeof targetConversationId !== 'string' || targetConversationId.trim().length === 0) {
       error.value = { code: 'INVALID_ARGUMENT', message: 'conversationId must not be blank' }
       return
     }
-    const myGeneration = generation
-    let entries: SessionEntryView[]
+    const resume = restoreOptions.resume !== false
+    const session = createStaging(myGeneration, targetConversationId, resume)
     try {
-      entries = await fetchAllEntries(targetConversationId)
+      const first = await client.getConversation(targetConversationId)
+      if (!isCurrentStaging(session)) return
+      const firstActive = first.conversation.activeRunId
+      if (resume && firstActive !== undefined) {
+        await stageRun(session, firstActive, {}, { conversationId: targetConversationId })
+        if (!isCurrentStaging(session)) return
+        commitStaged(session, 'replace')
+        return
+      }
+      const entries = await fetchAllEntries(targetConversationId)
+      if (!isCurrentStaging(session)) return
+      session.entries = entries
+      if (resume) {
+        const second = await client.getConversation(targetConversationId)
+        if (!isCurrentStaging(session)) return
+        const nextActive = second.conversation.activeRunId
+        if (nextActive !== undefined) {
+          await stageRun(session, nextActive, {}, { conversationId: targetConversationId }, session.entries)
+          if (!isCurrentStaging(session)) return
+          commitStaged(session, 'replace')
+          return
+        }
+        const lastSeq = lastEntrySeq(session.entries)
+        if (lastSeq !== undefined) {
+          const extra = await fetchAllEntries(targetConversationId, lastSeq)
+          if (!isCurrentStaging(session)) return
+          const extraLast = lastEntrySeq(extra)
+          if (extraLast !== undefined && extraLast > lastSeq) session.entries = [...session.entries, ...extra]
+        }
+      }
+      commitStaged(session, 'replace')
     } catch (caught) {
-      if (!stale(myGeneration) && !isAborted(caught)) error.value = uiError(caught)
-      return
+      if (stale(myGeneration) || session.cancelled) return
+      releaseStaging(session)
+      if (!isAborted(caught)) error.value = uiError(caught)
     }
-    // 读取成功后才替换屏幕：失败时旧会话和屏幕原样保留；期间被别的切换抢走则放弃写入。
-    if (stale(myGeneration)) return
-    stopActive()
-    clearRunScoped()
-    clearWaitFeedback()
-    dropConversationView()
-    runId.value = undefined
-    conversationId.value = targetConversationId
-    historyToken += 1
-    historyAppliedToken = historyToken
-    applyHistory(entries)
+  }
+
+  async function newConversation(): Promise<string | undefined> {
+    const myGeneration = beginGeneration()
+    error.value = undefined
+    try {
+      const created = await client.createConversation()
+      if (stale(myGeneration)) return undefined
+      dropConversationView()
+      clearRunScoped()
+      runId.value = undefined
+      conversationId.value = created.conversationId
+      historyToken += 1
+      historyAppliedToken = historyToken
+      return created.conversationId
+    } catch (caught) {
+      if (stale(myGeneration) || isAborted(caught)) return undefined
+      error.value = uiError(caught)
+      return undefined
+    }
+  }
+
+  async function renameConversation(targetConversationId: string, title: string): Promise<RenameConversationResponse | undefined> {
+    error.value = undefined
+    try {
+      return await client.renameConversation(targetConversationId, title)
+    } catch (caught) {
+      error.value = uiError(caught)
+      return undefined
+    }
+  }
+
+  async function archiveConversation(targetConversationId: string, archived: boolean): Promise<ArchiveConversationResponse | undefined> {
+    error.value = undefined
+    try {
+      return await client.archiveConversation(targetConversationId, archived)
+    } catch (caught) {
+      error.value = uiError(caught)
+      return undefined
+    }
   }
 
   async function decideApproval(waitId: string, decision: DecisionAction): Promise<DecisionView | undefined> {
@@ -687,6 +945,8 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
         applySnapshot(snapshot, true)
       }
       await syncEntries(myGeneration)
+      if (stale(myGeneration) || runId.value !== targetRunId) return
+      await refreshRunAuthority(myGeneration, targetRunId, true)
     } catch (caught) {
       if (!stale(myGeneration) && runId.value === targetRunId && !isAborted(caught)) error.value = uiError(caught)
     }
@@ -729,7 +989,10 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
     cancel,
     reset,
     attachRun,
+    newConversation,
     restoreConversation,
+    renameConversation,
+    archiveConversation,
     decideApproval,
     submitForm,
     reconcile,

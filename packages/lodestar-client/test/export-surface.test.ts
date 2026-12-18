@@ -5,7 +5,17 @@ import { describe, expect, expectTypeOf, it } from 'vitest'
 
 import * as contract from '../src/contract.js'
 import * as index from '../src/index.js'
-import type { DecisionView, InputSubmissionView, LodestarClient } from '../src/index.js'
+import type {
+  ArchiveConversationResponse,
+  CapabilitiesCatalogView,
+  ConversationDetail,
+  ConversationListResponse,
+  CreateConversationResponse,
+  DecisionView,
+  InputSubmissionView,
+  LodestarClient,
+  RenameConversationResponse,
+} from '../src/index.js'
 
 function sourceFiles(): Array<{ path: string; text: string }> {
   const root = fileURLToPath(new URL('../src/', import.meta.url))
@@ -49,20 +59,22 @@ describe('lodestar-client public surface', () => {
     expectTypeOf<InputSubmissionView>().not.toHaveProperty('resumedRunId')
   })
 
-  it('removes old public client capabilities from src', () => {
+  it('restores the six W6 methods with spec DTO result types', () => {
+    expectTypeOf<Awaited<ReturnType<LodestarClient['capabilities']>>>().toEqualTypeOf<CapabilitiesCatalogView>()
+    expectTypeOf<Awaited<ReturnType<LodestarClient['createConversation']>>>().toEqualTypeOf<CreateConversationResponse>()
+    expectTypeOf<Awaited<ReturnType<LodestarClient['listConversations']>>>().toEqualTypeOf<ConversationListResponse>()
+    expectTypeOf<Awaited<ReturnType<LodestarClient['getConversation']>>>().toEqualTypeOf<ConversationDetail>()
+    expectTypeOf<Awaited<ReturnType<LodestarClient['renameConversation']>>>().toEqualTypeOf<RenameConversationResponse>()
+    expectTypeOf<Awaited<ReturnType<LodestarClient['archiveConversation']>>>().toEqualTypeOf<ArchiveConversationResponse>()
+    expectTypeOf<ConversationDetail['conversation']>().toHaveProperty('activeRunId')
+    expectTypeOf<LodestarClient>().not.toHaveProperty('request')
+  })
+
+  it('keeps only permanently removed client methods out of src', () => {
     const text = sourceFiles()
       .map((file) => file.text)
       .join('\n')
-    for (const method of [
-      'capabilities',
-      'listRuns',
-      'listConversations',
-      'getConversation',
-      'renameConversation',
-      'archiveConversation',
-      'createConversation',
-      'newConversation',
-    ]) {
+    for (const method of ['listRuns', 'newConversation']) {
       expect(text).not.toMatch(new RegExp(`\\b${method}\\b`))
     }
   })
@@ -70,14 +82,19 @@ describe('lodestar-client public surface', () => {
   it('has no legacy terminal, SSE envelope, item, approval-status, or payload types in src', () => {
     for (const file of sourceFiles()) {
       expect(file.text, file.path).not.toMatch(
-        /\b(?:RunEndStatus|TaskStatus|TerminalStatus|SseEnvelope|Item|ItemPayload|ApprovalStatus|UiNavigatePayload)\b|needsInput|activeRunId/
+        /\b(?:RunEndStatus|TaskStatus|TerminalStatus|SseEnvelope|Item|ItemPayload|ApprovalStatus|UiNavigatePayload)\b|needsInput/
       )
     }
   })
 
-  it('does not reference removed legacy routes from src', () => {
+  it('uses the N10-N14 routes and keeps removed legacy routes out of src', () => {
+    const text = sourceFiles()
+      .map((file) => file.text)
+      .join('\n')
+    for (const route of ['/capabilities', '/conversations']) expect(text).toContain(route)
+    expect(text).toMatch(/`\/conversations\/\$\{encodeURIComponent\(conversationId\)\}`/)
     for (const file of sourceFiles()) {
-      expect(file.text, file.path).not.toMatch(/\/events\/history|\/invocations|\/capabilities|\/items\b|by-idempotency-key/)
+      expect(file.text, file.path).not.toMatch(/\/events\/history|\/invocations|\/items\b|by-idempotency-key|\/runs\/by-idempotency-key/)
     }
   })
 })
