@@ -1,4 +1,4 @@
-import type { AgentSliceDeltaObserver } from '@eosway/lodestar-runtime'
+import type { AgentSliceDeltaObserver, RedactionMaskOptions } from '@eosway/lodestar-runtime'
 import type { TransientDeltaFrame } from '@eosway/lodestar-spec'
 
 import { composeRedaction, redactText } from '../store/runtime/helpers.js'
@@ -97,13 +97,24 @@ export interface RedactingDeltaObserver {
  * B-6：把 driver 的原始 text_delta 照持久 assistant 文本同一 redactText 边界脱敏，
  * 只发稳定前缀；尾部可能形成敏感模式的字符留在 holdback，消息结束时 flush 补齐。
  */
-export function createRedactingDeltaObserver(bus: DeltaBus, actorId: string, runId: string): RedactingDeltaObserver {
-  const redaction = composeRedaction()
+export type DeltaRedactionSource = RedactionMaskOptions | (() => RedactionMaskOptions)
+
+export function createRedactingDeltaObserver(bus: DeltaBus, actorId: string, runId: string, redactionSource?: DeltaRedactionSource): RedactingDeltaObserver {
+  // M-01：瞬态 delta 与持久 assistant 共用 run 级 redaction（含运行期 secretFieldPaths 的字面值）；
+  // 每次发布重新解析，覆盖同一 driver 调用内新建立 Operation/补参后才出现的 secret。
+  const resolveRedaction = (): RedactionMaskOptions => {
+    try {
+      if (typeof redactionSource === 'function') return redactionSource()
+      return redactionSource ?? composeRedaction()
+    } catch {
+      return composeRedaction()
+    }
+  }
   const states = new Map<string, MessageDeltaState>()
   let activeMessageId: string | undefined
 
   const emitStable = (state: MessageDeltaState, final: boolean): void => {
-    const redacted = redactText(state.raw, redaction)
+    const redacted = redactText(state.raw, resolveRedaction())
     const stable = final ? redacted : stableRedactedPrefix(redacted)
     if (!stable.startsWith(state.emitted) || stable.length <= state.emitted.length) return
     const text = stable.slice(state.emitted.length)

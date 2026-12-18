@@ -183,12 +183,13 @@ export async function compose(input: ComposeInput): Promise<Composed> {
   const intervalMs = runtime.recoveryIntervalMs ?? settings.approvalSweepMs
   let ticking = false
   let closed = false
+  let activeTick: Promise<unknown> | undefined
   const timer =
     intervalMs > 0
       ? setInterval(() => {
           if (ticking || closed) return
           ticking = true
-          void coordinator
+          const tick = coordinator
             .recover()
             .then(() => waits.sweepExpired())
             .catch(() => {
@@ -196,7 +197,9 @@ export async function compose(input: ComposeInput): Promise<Composed> {
             })
             .finally(() => {
               ticking = false
+              if (activeTick === tick) activeTick = undefined
             })
+          activeTick = tick
         }, intervalMs)
       : undefined
   timer?.unref?.()
@@ -208,10 +211,24 @@ export async function compose(input: ComposeInput): Promise<Composed> {
     closePromise = (async () => {
       if (timer !== undefined) clearInterval(timer)
       let failure: unknown
+      // B-02：先等待在途周期 tick，再停/等协调器（abort 活动模型与工具信号、关闭等待块），
+      // 随后 app.close() 通过 preClose 结束所有 SSE 连接，最后才释放 store 锁。
+      if (activeTick !== undefined) {
+        try {
+          await activeTick
+        } catch (error) {
+          failure ??= error
+        }
+      }
+      try {
+        await coordinator.close()
+      } catch (error) {
+        failure ??= error
+      }
       try {
         await app.close()
       } catch (error) {
-        failure = error
+        failure ??= error
       }
       try {
         runtimeStore.close()

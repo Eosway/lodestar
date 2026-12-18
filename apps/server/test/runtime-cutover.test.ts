@@ -115,9 +115,42 @@ const WRITE_TOOL = {
   binding: { tool: 'device.add', request: { type: 'http', method: 'POST', path: '/api/device/add' } } as unknown as Binding,
 }
 
-function fakeCapset(includeNavigate = false): LoadedCapset {
+const SECRET_TOOL = {
+  manifest: {
+    name: 'device.enroll',
+    version: '1.0.0',
+    title: '登记凭证',
+    description: '登记带敏感凭据的设备。',
+    domain: 'device',
+    kind: 'device.command',
+    granularity: 'C2',
+    riskLevel: 'R2',
+    executionPlane: 'backend',
+    reversibility: 'irreversible',
+    permissions: ['alarm:write'],
+    inputSchema: {
+      type: 'object',
+      properties: {
+        deviceId: { type: 'string' },
+        pinCode: { type: 'string' },
+        deviceCode: { type: 'string', writeOnly: true },
+        profile: { type: 'object', properties: { pin: { type: 'string' }, alias: { type: 'string' } } },
+      },
+      required: ['deviceId', 'pinCode', 'deviceCode', 'profile'],
+    },
+    outputSchema: { type: 'object' },
+    timeoutMs: 1000,
+    retry: { maxAttempts: 0 },
+    audit: { logInput: true, logOutput: true },
+    idempotency: { required: true },
+  } as unknown as ToolManifest,
+  binding: { tool: 'device.enroll', request: { type: 'http', method: 'POST', path: '/api/device/enroll' } } as unknown as Binding,
+}
+
+function fakeCapset(includeNavigate = false, extraTools: readonly (typeof READ_TOOL)[] = []): LoadedCapset {
   const registry = new ToolRegistry().register(READ_TOOL)
   if (includeNavigate) registry.register(NAV_TOOL)
+  for (const tool of extraTools) registry.register(tool)
   return {
     kind: 'index',
     manifest: { name: 'demo', version: '1.0.0' },
@@ -211,6 +244,65 @@ function scriptedStream(steps: readonly Step[]): { streamFn: StreamFn; calls: nu
   const wrapper: StreamFn = (model, context, options) => streamFn(model, context, options)
   return {
     streamFn: wrapper,
+    get calls() {
+      return calls
+    },
+  }
+}
+
+type ChunkedStep =
+  | {
+      kind: 'message'
+      chunks?: readonly string[]
+      content: readonly unknown[]
+      stopReason?: AssistantMessage['stopReason']
+    }
+  | { kind: 'error'; chunks?: readonly string[]; errorMessage: string }
+
+/** 流式脚本化模型：按 text_delta 分片推送，用于核对瞬态 delta 与持久 assistant 的对应关系。 */
+function chunkedStream(steps: readonly ChunkedStep[]): { streamFn: StreamFn; readonly calls: number } {
+  let calls = 0
+  const inner: StreamFn = (model) => {
+    const step = steps[calls]
+    calls += 1
+    const stream = createAssistantMessageEventStream()
+    if (step === undefined) {
+      const message = assistantMessage(model, [], 'error')
+      const withError = { ...message, errorMessage: 'script out of steps' }
+      stream.push({ type: 'start', partial: withError })
+      stream.push({ type: 'error', reason: 'error', error: withError })
+      return stream
+    }
+    stream.push({ type: 'start', partial: assistantMessage(model, [{ type: 'text', text: '' }]) })
+    let accumulated = ''
+    for (const chunk of step.chunks ?? []) {
+      accumulated += chunk
+      stream.push({
+        type: 'text_delta',
+        contentIndex: 0,
+        delta: chunk,
+        partial: assistantMessage(model, [{ type: 'text', text: accumulated }]),
+      })
+    }
+    if (step.kind === 'error') {
+      const withError = {
+        ...assistantMessage(model, accumulated.length > 0 ? [{ type: 'text', text: accumulated }] : [], 'error'),
+        errorMessage: step.errorMessage,
+      }
+      stream.push({ type: 'error', reason: 'error', error: withError })
+      return stream
+    }
+    const stopReason = step.stopReason ?? 'stop'
+    const message = assistantMessage(model, step.content as AssistantMessage['content'], stopReason)
+    stream.push({
+      type: 'done',
+      reason: stopReason === 'length' ? 'length' : stopReason === 'toolUse' ? 'toolUse' : 'stop',
+      message,
+    })
+    return stream
+  }
+  return {
+    streamFn: (model, context, options) => inner(model, context, options),
     get calls() {
       return calls
     },
@@ -789,5 +881,474 @@ describe('W5c cutover: transient deltas, runtime routes and restart approval', (
     }
     // First coordinator's in-memory job never resolves after its store was closed; nothing else can execute it.
     void submitted.completed.catch(() => undefined)
+  })
+})
+
+describe('W5 fix-1: assistant identity, bounded close, run-level redaction and HTTP client errors', () => {
+  it('aligns transient delta message ids with each persisted assistant entry across tool rounds', async () => {
+    const path = tempDbPath('w5fix-ids-rounds')
+    const store = openRuntimeStore(path)
+    const transport: Transport = {
+      async request() {
+        return { status: 200, data: { ok: true, devices: [] } }
+      },
+    }
+    const script = chunkedStream([
+      {
+        kind: 'message',
+        stopReason: 'toolUse',
+        chunks: ['正在', '查询。'],
+        content: [
+          { type: 'text', text: '正在查询。' },
+          { type: 'toolCall', id: 'call_align', name: 'alarm.query', arguments: { q: 'align' } },
+        ],
+      },
+      { kind: 'message', chunks: ['查到', '结果。'], content: [{ type: 'text', text: '查到结果。' }] },
+    ])
+    const composed = await compose({
+      settings: readSettings(env({ LODESTAR_DB_PATH: path })).settings,
+      capset: fakeCapset(),
+      store,
+      runtime: { streamFn: script.streamFn, createTransport: () => transport, recoveryIntervalMs: 0 },
+      logger: new TestLogger() as unknown as ServerLogger,
+    })
+    const runId = 'run_ids_rounds'
+    const frames: Array<{ readonly messageId: string; readonly text: string }> = []
+    const unsubscribe = composed.deltaBus.subscribe(ACTOR, runId, (frame) => frames.push(frame))
+    try {
+      const submitted = composed.coordinator.submit({
+        identity: IDENTITY,
+        conversationId: 'conv_ids_rounds',
+        text: '请查询两次。',
+        runId,
+      })
+      await submitted.completed
+      const entries = store.listConversationEntriesInternalForActor(ACTOR, 'conv_ids_rounds', { afterSeq: 0, limit: 100 }).entries
+      const assistants = entries.filter((entry) => entry.kind === 'assistant_message')
+      expect(assistants).toHaveLength(2)
+      const assistantIds = assistants.map((entry) => entry.id)
+      expect(new Set(assistantIds).size).toBe(2)
+      expect(assistants[0]?.kind === 'assistant_message' && assistants[0].text).toBe('正在查询。')
+      expect(assistants[1]?.kind === 'assistant_message' && assistants[1].text).toBe('查到结果。')
+      const durable = store.readRunEvents(ACTOR, runId, { afterSeq: 0, limit: 500 }).events
+      const messageCompleted = durable
+        .filter((event) => event.type === 'message.completed')
+        .map((event) => event.payload as { entryId: string; messageId: string })
+      expect(messageCompleted).toHaveLength(2)
+      for (let index = 0; index < assistants.length; index += 1) {
+        expect(messageCompleted[index]).toMatchObject({ entryId: assistantIds[index], messageId: assistantIds[index] })
+      }
+      const byMessage = new Map<string, string>()
+      for (const frame of frames) {
+        expect(assistantIds).toContain(frame.messageId)
+        byMessage.set(frame.messageId, (byMessage.get(frame.messageId) ?? '') + frame.text)
+      }
+      expect([...byMessage.keys()].sort()).toEqual([...assistantIds].sort())
+      expect(byMessage.get(assistantIds[0] as string)).toBe('正在查询。')
+      expect(byMessage.get(assistantIds[1] as string)).toBe('查到结果。')
+    } finally {
+      unsubscribe()
+      await composed.close()
+    }
+  })
+
+  it('does not reuse a failed attempt message id for the retried persisted assistant', async () => {
+    const path = tempDbPath('w5fix-ids-retry')
+    const store = openRuntimeStore(path)
+    const script = chunkedStream([
+      { kind: 'error', chunks: ['first attempt partial text long enough'], errorMessage: '503 service unavailable' },
+      {
+        kind: 'message',
+        chunks: ['Recovered ', 'after retry successfully.'],
+        content: [{ type: 'text', text: 'Recovered after retry successfully.' }],
+      },
+    ])
+    const composed = await compose({
+      settings: readSettings(env({ LODESTAR_DB_PATH: path })).settings,
+      capset: fakeCapset(),
+      store,
+      runtime: {
+        streamFn: script.streamFn,
+        recoveryIntervalMs: 0,
+        budgets: { transportRetries: 0, maxModelStepRetries: 1, maxCompressionAttempts: 0 },
+      },
+      logger: new TestLogger() as unknown as ServerLogger,
+    })
+    const runId = 'run_ids_retry'
+    const frames: Array<{ readonly messageId: string; readonly text: string }> = []
+    const unsubscribe = composed.deltaBus.subscribe(ACTOR, runId, (frame) => frames.push(frame))
+    try {
+      const submitted = composed.coordinator.submit({
+        identity: IDENTITY,
+        conversationId: 'conv_ids_retry',
+        text: '请重试。',
+        runId,
+      })
+      const terminal = await submitted.completed
+      expect(terminal.status, JSON.stringify(terminal.failure)).toBe('completed')
+      expect(terminal.answer).toBe('Recovered after retry successfully.')
+      expect(script.calls).toBe(2)
+      expect(composed.coordinator.getTrace(runId)?.modelStepRetries).toBe(1)
+      const entries = store.listConversationEntriesInternalForActor(ACTOR, 'conv_ids_retry', { afterSeq: 0, limit: 100 }).entries
+      const assistant = entries.find((entry) => entry.kind === 'assistant_message')
+      expect(assistant?.kind).toBe('assistant_message')
+      const persistedId = assistant?.id
+      expect(persistedId).toBeDefined()
+      const ids = [...new Set(frames.map((frame) => frame.messageId))]
+      expect(ids).toHaveLength(2)
+      const failedAttemptId = ids.find((id) => id !== persistedId)
+      expect(failedAttemptId).toBeDefined()
+      expect(ids).toContain(persistedId)
+      const persistedText = frames
+        .filter((frame) => frame.messageId === persistedId)
+        .map((frame) => frame.text)
+        .join('')
+      expect(persistedText).toBe('Recovered after retry successfully.')
+      expect(
+        frames
+          .filter((frame) => frame.messageId === failedAttemptId)
+          .map((frame) => frame.text)
+          .join('')
+      ).toContain('first attempt')
+      const durable = store.readRunEvents(ACTOR, runId, { afterSeq: 0, limit: 500 }).events
+      const completedEvent = durable.find((event) => event.type === 'message.completed')
+      expect(completedEvent?.payload).toMatchObject({ entryId: persistedId, messageId: persistedId })
+    } finally {
+      unsubscribe()
+      await composed.close()
+    }
+  })
+
+  it('redacts runtime secret field values from transient deltas, persisted entries, events, audits and the run answer', async () => {
+    const path = tempDbPath('w5fix-run-redaction')
+    const store = openRuntimeStore(path)
+    const PIN_CODE = 'P1nCodeSecret-9472'
+    const DEVICE_CODE = 'DevCodeSecret-8831'
+    const PROFILE_PIN = '445566'
+    const transport: Transport = {
+      async request() {
+        return { status: 200, data: { ok: true } }
+      },
+    }
+    const echoed = `设备 d1 已登记：pinCode=${PIN_CODE} deviceCode=${DEVICE_CODE} profile.pin=${PROFILE_PIN} alias=device-one`
+    const script = chunkedStream([
+      {
+        kind: 'message',
+        stopReason: 'toolUse',
+        content: [
+          {
+            type: 'toolCall',
+            id: 'call_secret',
+            name: 'device.enroll',
+            arguments: {
+              deviceId: 'd1',
+              pinCode: PIN_CODE,
+              deviceCode: DEVICE_CODE,
+              profile: { pin: PROFILE_PIN, alias: 'device-one' },
+            },
+          },
+        ],
+      },
+      {
+        kind: 'message',
+        chunks: ['设备 d1 已登记：pinCode=P1n', 'CodeSecret-9472 deviceCode=DevCodeSecret-8831 profile.pin=445', '566 alias=device-one'],
+        content: [{ type: 'text', text: echoed }],
+      },
+    ])
+    const composed = await compose({
+      settings: readSettings(env({ LODESTAR_DB_PATH: path, LODESTAR_WRITE_TOOLS: 'on' })).settings,
+      capset: fakeCapset(false, [SECRET_TOOL]),
+      store,
+      runtime: { streamFn: script.streamFn, createTransport: () => transport, recoveryIntervalMs: 0 },
+      logger: new TestLogger() as unknown as ServerLogger,
+    })
+    const runId = 'run_secret_echo'
+    const frames: Array<{ readonly messageId: string; readonly text: string }> = []
+    const unsubscribe = composed.deltaBus.subscribe(ACTOR, runId, (frame) => frames.push(frame))
+    try {
+      const submitted = composed.coordinator.submit({
+        identity: IDENTITY,
+        conversationId: 'conv_secret_echo',
+        text: '登记设备 d1。',
+        runId,
+      })
+      const terminal = await submitted.completed
+      expect(terminal.status, JSON.stringify(terminal.failure)).toBe('completed')
+      expect(terminal.answer).toBeDefined()
+      const entries = store.listConversationEntriesInternalForActor(ACTOR, 'conv_secret_echo', { afterSeq: 0, limit: 100 }).entries
+      const assistant = entries.filter((entry) => entry.kind === 'assistant_message').at(-1)
+      expect(assistant?.kind).toBe('assistant_message')
+      const persistedText = assistant?.kind === 'assistant_message' ? assistant.text : ''
+      const deltaText = frames.map((frame) => frame.text).join('')
+      expect(deltaText).toBe(persistedText)
+      expect(persistedText).toContain('device-one')
+      expect(persistedText).toContain('d1')
+      expect(persistedText).toContain('***')
+      for (const canary of [PIN_CODE, DEVICE_CODE, PROFILE_PIN]) {
+        expect(deltaText).not.toContain(canary)
+        expect(persistedText).not.toContain(canary)
+        expect(terminal.answer ?? '').not.toContain(canary)
+        expect(JSON.stringify(store.readRunEvents(ACTOR, runId, { afterSeq: 0, limit: 500 }).events)).not.toContain(canary)
+        expect(JSON.stringify(entries)).not.toContain(canary)
+        expect(JSON.stringify(store.listAudits(ACTOR, runId))).not.toContain(canary)
+      }
+    } finally {
+      unsubscribe()
+      await composed.close()
+    }
+  })
+
+  it('applies run-level secret redaction to direct store appendSessionEntry without caller options', () => {
+    const path = tempDbPath('w5fix-store-run-redaction')
+    const store = openRuntimeStore(path)
+    const PIN_CODE = 'P1nCodeSecret-9472'
+    const DEVICE_CODE = 'DevCodeSecret-8831'
+    const PROFILE_PIN = '445566'
+    try {
+      store.createRun(ACTOR, { id: 'run_store_redact', conversationId: 'conv_store_redact', createdAt: T0 })
+      store.updateRunStatus(ACTOR, 'run_store_redact', { status: 'running', at: T0 })
+      store.createOperation(ACTOR, {
+        id: 'op_store_redact',
+        runId: 'run_store_redact',
+        toolName: 'device.enroll',
+        toolKind: 'device.command',
+        riskLevel: 'R2',
+        status: 'ready',
+        argsRaw: {
+          deviceId: 'd1',
+          pinCode: PIN_CODE,
+          deviceCode: DEVICE_CODE,
+          profile: { pin: PROFILE_PIN },
+        },
+        secretFieldPaths: ['pinCode', 'deviceCode', 'profile.pin'],
+        createdAt: T0,
+      })
+      const raw = `直接写入回显 pinCode=${PIN_CODE} deviceCode=${DEVICE_CODE} profile.pin=${PROFILE_PIN} d1`
+      store.appendSessionEntry(ACTOR, {
+        id: 'entry_store_redact',
+        kind: 'assistant_message',
+        conversationId: 'conv_store_redact',
+        createdAt: T0,
+        runId: 'run_store_redact',
+        text: raw,
+        toolCalls: [],
+      })
+      const entries = store.listConversationEntriesInternalForActor(ACTOR, 'conv_store_redact', { afterSeq: 0, limit: 100 }).entries
+      const assistant = entries.find((entry) => entry.kind === 'assistant_message')
+      expect(assistant?.kind).toBe('assistant_message')
+      const text = assistant?.kind === 'assistant_message' ? assistant.text : ''
+      expect(text).toContain('***')
+      expect(text).toContain('d1')
+      for (const canary of [PIN_CODE, DEVICE_CODE, PROFILE_PIN]) {
+        expect(text).not.toContain(canary)
+      }
+    } finally {
+      store.close()
+    }
+  })
+
+  it('bounds close while an SSE stream and model call are active, and performs no late writes', async () => {
+    const path = tempDbPath('w5fix-close')
+    const store = openRuntimeStore(path)
+    let releaseGate: (() => void) | undefined
+    const gate = new Promise<void>((resolve) => {
+      releaseGate = resolve
+    })
+    let signalStarted: (() => void) | undefined
+    const started = new Promise<void>((resolve) => {
+      signalStarted = resolve
+    })
+    const streamFn: StreamFn = (model) => {
+      const stream = createAssistantMessageEventStream()
+      const first = assistantMessage(model, [{ type: 'text', text: '' }])
+      stream.push({ type: 'start', partial: first })
+      signalStarted?.()
+      void gate.then(() => {
+        const message = assistantMessage(model, [{ type: 'text', text: 'Late answer after close.' }])
+        stream.push({ type: 'text_delta', contentIndex: 0, delta: 'Late answer after close.', partial: message })
+        stream.push({ type: 'done', reason: 'stop', message })
+      })
+      return stream
+    }
+    const composed = await compose({
+      settings: readSettings(env({ LODESTAR_DB_PATH: path })).settings,
+      capset: fakeCapset(),
+      store,
+      runtime: { streamFn, recoveryIntervalMs: 0 },
+      logger: new TestLogger() as unknown as ServerLogger,
+    })
+    let base: string | undefined
+    try {
+      base = await composed.app.listen({ port: 0, host: '127.0.0.1' })
+      const create = await fetch(`${base}/runs`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ input: 'Close while active.', conversationId: 'conv_close' }),
+      })
+      expect(create.status).toBe(202)
+      const { runId } = (await create.json()) as { runId: string }
+      await started
+      const sse = await fetch(`${base}/runs/${runId}/events`, { headers: { accept: 'text/event-stream' } })
+      expect(sse.status).toBe(200)
+      const sseTextPromise = sse.text()
+      const startedClose = Date.now()
+      await Promise.all([composed.close(), composed.close()])
+      const closeElapsed = Date.now() - startedClose
+      expect(closeElapsed).toBeLessThan(4000)
+      const sseText = await Promise.race([
+        sseTextPromise,
+        new Promise<string>((_, reject) => setTimeout(() => reject(new Error('SSE stream stayed open after close')), 1500)),
+      ])
+      expect(sseText).not.toContain('Late answer after close.')
+      const reopened = openRuntimeStore(path)
+      try {
+        const entriesBefore = reopened.listConversationEntriesInternalForActor(ACTOR, 'conv_close', { afterSeq: 0, limit: 100 }).entries
+        const eventsBefore = reopened.readRunEvents(ACTOR, runId, { afterSeq: 0, limit: 500 }).events
+        releaseGate?.()
+        await new Promise((resolve) => setTimeout(resolve, 150))
+        const entriesAfter = reopened.listConversationEntriesInternalForActor(ACTOR, 'conv_close', { afterSeq: 0, limit: 100 }).entries
+        const eventsAfter = reopened.readRunEvents(ACTOR, runId, { afterSeq: 0, limit: 500 }).events
+        expect(entriesAfter).toEqual(entriesBefore)
+        expect(eventsAfter).toEqual(eventsBefore)
+        expect(JSON.stringify(entriesAfter)).not.toContain('Late answer after close.')
+      } finally {
+        reopened.close()
+      }
+    } finally {
+      releaseGate?.()
+      await composed.close().catch(() => undefined)
+    }
+  })
+
+  it('cancels an in-process approval wait promptly on close and releases the store lock', async () => {
+    const path = tempDbPath('w5fix-close-wait')
+    const store = openRuntimeStore(path)
+    const script = chunkedStream([
+      {
+        kind: 'message',
+        stopReason: 'toolUse',
+        content: [{ type: 'toolCall', id: 'call_close_approval', name: 'device.add', arguments: { deviceId: 'd-close' } }],
+      },
+      { kind: 'message', content: [{ type: 'text', text: 'Should not run.' }] },
+    ])
+    const composed = await compose({
+      settings: readSettings(
+        env({
+          LODESTAR_DB_PATH: path,
+          LODESTAR_CONFIRMATION_SECRET: SECRET,
+          LODESTAR_WRITE_TOOLS: 'on',
+          LODESTAR_APPROVAL_SWEEP_MS: '60000',
+        })
+      ).settings,
+      capset: fakeCapset(false, [WRITE_TOOL]),
+      store,
+      runtime: { streamFn: script.streamFn, recoveryIntervalMs: 0 },
+      logger: new TestLogger() as unknown as ServerLogger,
+    })
+    const runId = 'run_close_approval'
+    try {
+      const submitted = composed.coordinator.submit({
+        identity: IDENTITY,
+        conversationId: 'conv_close_approval',
+        text: '请新增设备。',
+        runId,
+      })
+      void submitted.completed.catch(() => undefined)
+      const wait = await until(() => store.listWaits(ACTOR, runId).find((item) => item.status === 'open'), 3000, 'approval wait before close')
+      expect(wait.kind).toBe('approval')
+      const startedClose = Date.now()
+      await composed.close()
+      expect(Date.now() - startedClose).toBeLessThan(3000)
+      const reopened = openRuntimeStore(path)
+      try {
+        const run = reopened.getRun(ACTOR, runId)
+        expect(run.status).toBe('cancelled')
+        expect(reopened.listWaits(ACTOR, runId).find((item) => item.id === wait.id)?.status).toBe('cancelled')
+        expect(reopened.getOperation(ACTOR, runId, wait.operationId).status).toBe('cancelled')
+        const entries = reopened.listConversationEntriesInternalForActor(ACTOR, 'conv_close_approval', { afterSeq: 0, limit: 100 }).entries
+        expect(entries.map((entry) => entry.kind)).toEqual(['user_input', 'assistant_message'])
+      } finally {
+        reopened.close()
+      }
+    } finally {
+      await composed.close().catch(() => undefined)
+    }
+  })
+
+  it('classifies Fastify client errors after identity and ownership checks instead of returning 500', async () => {
+    const path = tempDbPath('w5fix-http-errors')
+    const store = openRuntimeStore(path)
+    const script = scriptedStream([{ kind: 'message', content: [{ type: 'text', text: 'ok' }] }])
+    const composed = await compose({
+      settings: readSettings(env({ LODESTAR_DB_PATH: path, IDENTITY_MODE: 'header' })).settings,
+      capset: fakeCapset(),
+      store,
+      runtime: { streamFn: script.streamFn, recoveryIntervalMs: 0 },
+      logger: new TestLogger() as unknown as ServerLogger,
+    })
+    const HEADERS = {
+      'x-lodestar-user': 'v1;id=10086;u=zhangsan',
+      'x-lodestar-permissions': 'alarm:read,alarm:write',
+      authorization: 'Bearer w5-header-test',
+    }
+    try {
+      const malformed = (headers: Record<string, string>) =>
+        composed.app.inject({
+          method: 'POST',
+          url: '/runs/run_missing/waits/wait_missing/decision',
+          headers: { 'content-type': 'application/json', ...headers },
+          payload: '{"decision":"approve" BAD_JSON',
+        })
+      const noIdentity = await malformed({})
+      expect(noIdentity.statusCode).toBe(401)
+      expect(noIdentity.json()).toEqual({ error: 'missing_identity' })
+      const badJson = await malformed(HEADERS)
+      expect(badJson.statusCode).toBe(404)
+      expect(badJson.json()).toEqual({ error: 'run_not_found' })
+
+      const badType = await composed.app.inject({
+        method: 'POST',
+        url: '/runs',
+        headers: { 'content-type': 'text/plain', ...HEADERS },
+        payload: 'not json',
+      })
+      expect(badType.statusCode).toBe(400)
+      expect(badType.json()).toEqual({ error: 'invalid_input' })
+
+      const giant = JSON.stringify({ input: 'x'.repeat(1_200_000), conversationId: 'conv_giant' })
+      const tooLargeNoIdentity = await composed.app.inject({
+        method: 'POST',
+        url: '/runs',
+        headers: { 'content-type': 'application/json' },
+        payload: giant,
+      })
+      expect(tooLargeNoIdentity.statusCode).toBe(401)
+      expect(tooLargeNoIdentity.json()).toEqual({ error: 'missing_identity' })
+      const tooLarge = await composed.app.inject({
+        method: 'POST',
+        url: '/runs',
+        headers: { 'content-type': 'application/json', ...HEADERS },
+        payload: giant,
+      })
+      expect(tooLarge.statusCode).toBe(413)
+      expect(tooLarge.json()).toEqual({ error: 'routes_too_large' })
+
+      const badPercent = await composed.app.inject({
+        method: 'GET',
+        url: '/runs/%ZZ/waits/w',
+        headers: HEADERS,
+      })
+      expect(badPercent.statusCode).not.toBe(500)
+      expect([400, 404]).toContain(badPercent.statusCode)
+      const badEncoding = await composed.app.inject({
+        method: 'GET',
+        url: '/runs/%C0%AF/waits/w',
+        headers: HEADERS,
+      })
+      expect(badEncoding.statusCode).not.toBe(500)
+      expect([400, 404]).toContain(badEncoding.statusCode)
+    } finally {
+      await composed.close()
+    }
   })
 })

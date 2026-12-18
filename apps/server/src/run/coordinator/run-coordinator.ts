@@ -8,6 +8,7 @@ import {
   projectSessionEntries,
   type Actor,
   type AgentSliceAssistantFact,
+  type AgentSliceCommand,
   type AgentSliceCoordinatorPort,
   type AgentSliceDriver,
   type AgentSliceRequestCapture,
@@ -24,11 +25,13 @@ import {
   type AgentSliceModelError,
   type AgentSliceModelErrorKind,
   type OperationDispatchResult,
+  type RedactionMaskOptions,
 } from '@eosway/lodestar-runtime'
 import { isRetryable, isRunTerminal, type ErrorCode, type OperationView, type RouteHint, type RunFailure, type RunView } from '@eosway/lodestar-spec'
 
 import type { RequestIdentity } from '../../identity.js'
 import {
+  composeRedaction,
   RuntimeStoreError,
   deriveSecretFieldPaths,
   type CreateOperationInput,
@@ -144,6 +147,8 @@ export interface RunCoordinator {
   resumeRun(runId: string, options?: ResumeRunOptions): Promise<void>
   /** W4：重启后扫描全部非终态 runtime run 并恢复/收口（只经持久状态，不重放已确定工具）。 */
   recover(): Promise<void>
+  /** B-02：停止定时/等待 job 与瞬态订阅，幂等且有界；关闭后不再接受新输入或写入。 */
+  close(): Promise<void>
 }
 
 export interface ResumeRunOptions {
@@ -170,7 +175,8 @@ interface InternalJob {
   readonly conversationId?: string
   readonly text: string
   readonly createdAt?: string
-  readonly signal?: AbortSignal
+  readonly signal: AbortSignal
+  readonly abort: AbortController
   readonly routes?: readonly RouteHint[]
   readonly created: Promise<RunView>
   readonly completed: Promise<RunView>
@@ -184,6 +190,7 @@ interface InternalJob {
 }
 
 interface DriverRunState {
+  readonly assistantEntryId: string
   unknown: boolean
   hostRequired: boolean
   piRejected: boolean
@@ -199,6 +206,7 @@ interface DriverRunState {
 
 const DEFAULT_BUDGETS = { transportRetries: 1, maxModelStepRetries: 1, maxCompressionAttempts: 1 } as const
 const MAX_RETAINED_RUNS = 256
+const CLOSE_WAIT_TIMEOUT_MS = 1000
 
 function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
@@ -325,6 +333,8 @@ class RuntimeRunCoordinator implements RunCoordinator {
   readonly #retentionOrder: string[] = []
   readonly #retentionSet = new Set<string>()
   #recovering: Promise<void> | undefined
+  #closing = false
+  #closePromise: Promise<void> | undefined
 
   constructor(options: RunCoordinatorOptions) {
     this.#options = options
@@ -341,17 +351,22 @@ class RuntimeRunCoordinator implements RunCoordinator {
   }
 
   submit(input: CoordinatorInput): SubmittedRun {
+    if (this.#closing) throw new Error('coordinator is closed')
     validateInput(input)
     const runId = input.runId ?? this.#newId('run')
     const created = deferred<RunView>()
     const completed = deferred<RunView>()
+    created.promise.catch(() => undefined)
+    completed.promise.catch(() => undefined)
+    const abort = createJobAbort(input.signal)
     const job: InternalJob = {
       runId,
       identity: input.identity,
       ...(input.conversationId === undefined ? {} : { conversationId: input.conversationId }),
       text: input.text,
       ...(input.createdAt === undefined ? {} : { createdAt: input.createdAt }),
-      ...(input.signal === undefined ? {} : { signal: input.signal }),
+      signal: abort.signal,
+      abort: abort.abort,
       ...(input.routes === undefined ? {} : { routes: [...input.routes] }),
       created: created.promise,
       completed: completed.promise,
@@ -391,6 +406,7 @@ class RuntimeRunCoordinator implements RunCoordinator {
     readonly status: 202
     readonly body: { readonly runId: string; readonly conversationId?: string; readonly replayed?: true }
   } {
+    if (this.#closing) throw new Error('coordinator is closed')
     validateInput({
       identity: input.identity,
       text: input.text,
@@ -425,12 +441,16 @@ class RuntimeRunCoordinator implements RunCoordinator {
     }
     const created = deferred<RunView>()
     const completed = deferred<RunView>()
+    completed.promise.catch(() => undefined)
+    const abort = createJobAbort()
     const job: InternalJob = {
       runId,
       identity: input.identity,
       ...(input.conversationId === undefined ? {} : { conversationId: input.conversationId }),
       text: input.text,
       createdAt,
+      signal: abort.signal,
+      abort: abort.abort,
       ...(input.routes === undefined ? {} : { routes: [...input.routes] }),
       created: created.promise,
       completed: completed.promise,
@@ -498,11 +518,89 @@ class RuntimeRunCoordinator implements RunCoordinator {
     }
   }
 
+  close(): Promise<void> {
+    if (this.#closePromise !== undefined) return this.#closePromise
+    this.#closing = true
+    this.#closePromise = this.#closeInternal()
+    return this.#closePromise
+  }
+
+  async #closeInternal(): Promise<void> {
+    const { store } = this.#options
+    // 1) 等待块：取消并唤醒挂起的 job，避免 close 永久等待。
+    for (const [runId, block] of [...this.#waitingBlocks]) {
+      this.#waitingBlocks.delete(runId)
+      this.#pendingApprovers.delete(runId)
+      const actorId = block.job.identity.actor.id
+      try {
+        const current = store.getRun(actorId, runId)
+        const terminal = isRunTerminal(current.status) ? current : this.#cancelRun(actorId, runId)
+        this.#options.deltaBus?.closeRun(actorId, runId)
+        block.resolve(terminal)
+      } catch {
+        // 关闭路径尽力清理；错误由后续 store.close 或调用方处理，不阻塞其它资源释放。
+      }
+    }
+    // 2) 尚未执行的排队输入：keyed 已持久化的 run 终止为 cancelled；否则直接拒绝等待者。
+    for (const [key, queue] of [...this.#queues]) {
+      this.#queues.delete(key)
+      for (const job of queue) {
+        const actorId = job.identity.actor.id
+        try {
+          if (job.precreated === true) {
+            const current = store.getRun(actorId, job.runId)
+            const terminal = isRunTerminal(current.status) ? current : this.#cancelRun(actorId, job.runId)
+            this.#options.deltaBus?.closeRun(actorId, job.runId)
+            job.resolveCompleted(terminal)
+          } else {
+            const error = new Error('coordinator is closed')
+            if (!job.createdSettled) job.rejectCreated(error)
+            job.rejectCompleted(error)
+          }
+        } catch (error) {
+          job.rejectCompleted(error)
+        }
+      }
+      queue.length = 0
+    }
+    // 3) 活动 job：best-effort 接受取消并中止模型/工具信号，再等待有界时间。
+    for (const job of this.#active.values()) {
+      job.abort.abort()
+      const actorId = job.identity.actor.id
+      try {
+        const current = store.getRun(actorId, job.runId)
+        if (!isRunTerminal(current.status) && current.cancelRequestedAt === undefined) {
+          store.requestCancel(actorId, job.runId, this.#now())
+        }
+      } catch {
+        // run 可能尚未创建或已终态；继续 abort。
+      }
+    }
+    const activeJobs = [...this.#allJobs]
+    if (activeJobs.length > 0) {
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const timeout = new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, CLOSE_WAIT_TIMEOUT_MS)
+        timer.unref?.()
+      })
+      await Promise.race([Promise.allSettled(activeJobs).then(() => undefined), timeout])
+      if (timer !== undefined) clearTimeout(timer)
+      // 超时仍未结束的 job：拒绝其等待者，避免调用方永久挂起；后台 job 之后不得再写入（store 即将关闭）。
+      for (const job of [...this.#active.values()]) {
+        const error = new Error('coordinator is closed before the job finished')
+        if (!job.createdSettled) job.rejectCreated(error)
+        job.rejectCompleted(error)
+        this.#options.deltaBus?.closeRun(job.identity.actor.id, job.runId)
+      }
+    }
+  }
+
   getTrace(runId: string): CoordinatorRunTrace | undefined {
     return this.#traces.get(runId)
   }
 
   async recover(): Promise<void> {
+    if (this.#closing) return
     if (this.#recovering !== undefined) {
       await this.#recovering
       return
@@ -524,11 +622,16 @@ class RuntimeRunCoordinator implements RunCoordinator {
       const identity = this.#recoveryIdentity(run.actorId)
       const created = deferred<RunView>()
       const completed = deferred<RunView>()
+      created.promise.catch(() => undefined)
+      completed.promise.catch(() => undefined)
+      const abort = createJobAbort()
       const job: InternalJob = {
         runId: run.id,
         identity,
         ...(run.conversationId === undefined ? {} : { conversationId: run.conversationId }),
         text: '',
+        signal: abort.signal,
+        abort: abort.abort,
         created: created.promise,
         completed: completed.promise,
         resolveCreated: created.resolve,
@@ -681,6 +784,7 @@ class RuntimeRunCoordinator implements RunCoordinator {
   }
 
   async resumeRun(runId: string, options: ResumeRunOptions = {}): Promise<void> {
+    if (this.#closing) return
     let block = this.#waitingBlocks.get(runId)
     if (block === undefined) {
       if (options.approver === undefined) return
@@ -830,7 +934,7 @@ class RuntimeRunCoordinator implements RunCoordinator {
       entries: [
         {
           draft: {
-            id: this.#newId('entry'),
+            id: state.assistantEntryId,
             conversationId,
             createdAt,
             runId: job.runId,
@@ -839,6 +943,7 @@ class RuntimeRunCoordinator implements RunCoordinator {
             toolCalls,
             ...(assistant.privateState === undefined ? {} : { privateState: assistant.privateState }),
           },
+          options: { redaction: this.#readRunRedaction(actorId, job.runId) },
         },
       ],
       waits: waitInputs,
@@ -905,6 +1010,7 @@ class RuntimeRunCoordinator implements RunCoordinator {
     const actorId = job.identity.actor.id
     const current = store.getRun(actorId, job.runId)
     if (isRunTerminal(current.status)) return current
+    if (signalAborted(job.signal)) return this.#cancelRun(actorId, job.runId)
     if (current.cancelRequestedAt !== undefined) return this.#cancelRun(actorId, job.runId)
     const operations = store.listOperations(actorId, job.runId)
     let entries = this.#loadAllEntries(actorId, conversationId)
@@ -963,15 +1069,19 @@ class RuntimeRunCoordinator implements RunCoordinator {
           arguments: args,
         }
       })
-      store.appendSessionEntry(actorId, {
-        id: this.#newId('entry'),
-        conversationId,
-        createdAt: this.#now(),
-        runId: job.runId,
-        kind: 'assistant_message',
-        text: '',
-        toolCalls,
-      })
+      store.appendSessionEntry(
+        actorId,
+        {
+          id: this.#newId('entry'),
+          conversationId,
+          createdAt: this.#now(),
+          runId: job.runId,
+          kind: 'assistant_message',
+          text: '',
+          toolCalls,
+        },
+        { redaction: this.#readRunRedaction(actorId, job.runId) }
+      )
       entries = this.#loadAllEntries(actorId, conversationId)
     }
     const assistantEntry = [...entries]
@@ -1068,7 +1178,7 @@ class RuntimeRunCoordinator implements RunCoordinator {
     const task = this.#runJob(job).finally(() => {
       this.#active.delete(key)
       this.#allJobs.delete(task)
-      this.#pump(key)
+      if (!this.#closing) this.#pump(key)
     })
     this.#allJobs.add(task)
   }
@@ -1224,6 +1334,7 @@ class RuntimeRunCoordinator implements RunCoordinator {
       }
       const snapshot: ProjectionSnapshot = projection.snapshot
       const state: DriverRunState = {
+        assistantEntryId: this.#newId('entry'),
         unknown: false,
         hostRequired: false,
         piRejected: false,
@@ -1266,10 +1377,12 @@ class RuntimeRunCoordinator implements RunCoordinator {
 
       trace.driverRuns += 1
       const deltaBus = this.#options.deltaBus
-      const redactingDelta = deltaBus === undefined ? undefined : createRedactingDeltaObserver(deltaBus, actorId, job.runId)
+      const redactingDelta =
+        deltaBus === undefined ? undefined : createRedactingDeltaObserver(deltaBus, actorId, job.runId, () => this.#readRunRedaction(actorId, job.runId))
       let result: AgentSliceResult
       try {
-        result = await this.#driver.run({
+        // 兼容尚未重新构建的 runtime 声明：driver 运行时已支持 assistantEntryId，字段由 coordinator 必填。
+        const driverCommand: AgentSliceCommand & { readonly assistantEntryId: string } = {
           projection: snapshot,
           model,
           streamFn: this.#streamFn,
@@ -1277,14 +1390,17 @@ class RuntimeRunCoordinator implements RunCoordinator {
           toolBoundary: boundary,
           coordinator: factPort.port,
           runId: job.runId,
+          assistantEntryId: state.assistantEntryId,
           ...(redactingDelta === undefined ? {} : { deltaObserver: redactingDelta.observer }),
-          ...(job.signal === undefined ? {} : { signal: job.signal }),
+          signal: job.signal,
           ...(this.#options.thinkingLevel === undefined ? {} : { thinkingLevel: this.#options.thinkingLevel }),
-        })
+        }
+        result = await this.#driver.run(driverCommand)
         redactingDelta?.flush()
       } catch (error) {
         redactingDelta?.flush()
         await factPort.settled().catch(() => undefined)
+        if (signalAborted(job.signal)) return this.#cancelRun(actorId, job.runId)
         return this.#failRun(actorId, job.runId, 'INTERNAL', `driver contract failure: ${messageOf(error)}`)
       }
       try {
@@ -1346,6 +1462,15 @@ class RuntimeRunCoordinator implements RunCoordinator {
     return all
   }
 
+  /** M-01：运行期 run 级脱敏选项；读取失败时退回默认词表，绝不把原始异常或 secret 写入输出。 */
+  #readRunRedaction(actorId: string, runId: string): RedactionMaskOptions {
+    try {
+      return this.#options.store.readRunRedaction(actorId, runId)
+    } catch {
+      return composeRedaction()
+    }
+  }
+
   #projectionConfig(job: InternalJob): ProjectionConfig {
     const toolLoadout = this.#options.registry.values().map((tool) => ({
       name: tool.manifest.name,
@@ -1403,16 +1528,20 @@ class RuntimeRunCoordinator implements RunCoordinator {
           state.lastAssistantText = fact.assistant.text
           if (fact.assistant.toolCalls.length === 0) {
             // 无工具调用：不存在配对问题，直接提交最终答复文本。
-            store.appendSessionEntry(actorId, {
-              id: this.#newId('entry'),
-              conversationId,
-              createdAt: this.#now(),
-              runId: job.runId,
-              kind: 'assistant_message',
-              text: fact.assistant.text,
-              toolCalls: [],
-              ...(fact.assistant.privateState === undefined ? {} : { privateState: fact.assistant.privateState }),
-            })
+            store.appendSessionEntry(
+              actorId,
+              {
+                id: state.assistantEntryId,
+                conversationId,
+                createdAt: this.#now(),
+                runId: job.runId,
+                kind: 'assistant_message',
+                text: fact.assistant.text,
+                toolCalls: [],
+                ...(fact.assistant.privateState === undefined ? {} : { privateState: fact.assistant.privateState }),
+              },
+              { redaction: this.#readRunRedaction(actorId, job.runId) }
+            )
             state.assistantEntryCommitted = true
             return
           }
@@ -1484,16 +1613,20 @@ class RuntimeRunCoordinator implements RunCoordinator {
             state.unresolved = true
             return
           }
-          store.appendSessionEntry(actorId, {
-            id: this.#newId('entry'),
-            conversationId,
-            createdAt: this.#now(),
-            runId: job.runId,
-            kind: 'assistant_message',
-            text: pending.text,
-            toolCalls,
-            ...(pending.privateState === undefined ? {} : { privateState: pending.privateState }),
-          })
+          store.appendSessionEntry(
+            actorId,
+            {
+              id: state.assistantEntryId,
+              conversationId,
+              createdAt: this.#now(),
+              runId: job.runId,
+              kind: 'assistant_message',
+              text: pending.text,
+              toolCalls,
+              ...(pending.privateState === undefined ? {} : { privateState: pending.privateState }),
+            },
+            { redaction: this.#readRunRedaction(actorId, job.runId) }
+          )
           state.assistantEntryCommitted = true
           for (const result of orderedResults) {
             const outcome = result.result.outcome
@@ -1633,6 +1766,17 @@ function validateInput(input: CoordinatorInput): void {
 
 function signalAborted(signal: AbortSignal | undefined): boolean {
   return signal?.aborted === true
+}
+
+function createJobAbort(external?: AbortSignal): { readonly abort: AbortController; readonly signal: AbortSignal } {
+  const abort = new AbortController()
+  if (external === undefined) return { abort, signal: abort.signal }
+  const merged = new AbortController()
+  const forward = (): void => merged.abort()
+  if (external.aborted) merged.abort()
+  else external.addEventListener('abort', forward, { once: true })
+  abort.signal.addEventListener('abort', forward, { once: true })
+  return { abort, signal: merged.signal }
 }
 
 function modelTextForDispatchResult(result: OperationDispatchResult): string {

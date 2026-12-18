@@ -644,6 +644,14 @@ function submissionView(row: SubmissionRow): InputSubmissionView {
   }
 }
 
+function mergeRedactionOptions(base: RedactionMaskOptions, extra: RedactionMaskOptions | undefined): RedactionMaskOptions {
+  if (extra === undefined) return base
+  return {
+    secretValues: [...(base.secretValues ?? []), ...(extra.secretValues ?? [])],
+    secretKeys: [...(base.secretKeys ?? []), ...(extra.secretKeys ?? [])],
+  }
+}
+
 function auditView(row: AuditRow, redaction?: RedactionMaskOptions): RuntimeAuditView {
   const inputParsed = parseJsonColumn<{ value: unknown; truncated: boolean }>(row.input_json)
   const outputParsed = parseJsonColumn<{ mode: 'summary' | 'full'; value: unknown; truncated: boolean }>(row.output_json)
@@ -1214,12 +1222,12 @@ class InternalStore implements RuntimeStore {
           if (code === 'OPERATION_OUTCOME_UNKNOWN' && raw.retryable !== false) {
             throw new RuntimeStoreError('invalid_input', 'OPERATION_OUTCOME_UNKNOWN failure must be retryable:false')
           }
-          failure = { code, message: redactText(raw.message), retryable: raw.retryable }
+          failure = { code, message: redactText(raw.message, this.#runRedaction(runId)), retryable: raw.retryable }
         }
         let answer: string | undefined
         if (status === 'completed' && input.answer !== undefined) {
           if (typeof input.answer !== 'string') throw new RuntimeStoreError('invalid_input', 'answer must be a string')
-          answer = redactText(input.answer, composeRedaction())
+          answer = redactText(input.answer, this.#runRedaction(runId))
         }
         const unknownRow = this.#db
           .prepare(`SELECT COUNT(*) AS count FROM runtime_operations WHERE run_id = ? AND status = 'unknown'`)
@@ -1479,6 +1487,14 @@ class InternalStore implements RuntimeStore {
       const parsed = JSON.parse(row.execution_args) as unknown
       if (!isPlainObject(parsed)) throw new RuntimeStoreError('invalid_input', 'stored execution args are invalid')
       return parsed
+    })
+  }
+
+  /** 内部安全：汇总该 run 全部操作的脱敏选项（仅返回掩码键/值，不返回原始入参）。 */
+  readRunRedaction(actorId: string, runId: string): RedactionMaskOptions {
+    return this.#read(() => {
+      this.#ownedRun(actorId, runId)
+      return this.#runRedaction(runId)
     })
   }
 
@@ -2564,6 +2580,21 @@ class InternalStore implements RuntimeStore {
     return composeRedaction(base, paths, sources)
   }
 
+  /**
+   * M-01：run 级脱敏选项 = 该 run 全部 Operation 的 secretFieldPaths/执行参数/已提交内部输入之和。
+   * 仅以掩码选项形式在内部流转，不暴露原始值，不写日志/DTO/事件。
+   */
+  #runRedaction(runId: string): RedactionMaskOptions {
+    let merged = composeRedaction()
+    const rows = this.#db.prepare('SELECT id FROM runtime_operations WHERE run_id = ? ORDER BY created_at ASC, id ASC').all(runId) as unknown as {
+      id: string
+    }[]
+    for (const row of rows) {
+      merged = mergeRedactionOptions(merged, this.#operationRedaction(row.id))
+    }
+    return merged
+  }
+
   // ------------------------------------------------------------------ session entries
 
   #appendEntryInWrite(actorId: string, draft: SessionEntryDraft, options?: AppendSessionEntryOptions): AppendSessionEntryResult {
@@ -2575,7 +2606,8 @@ class InternalStore implements RuntimeStore {
       throw new RuntimeStoreError('invalid_input', 'summary entry requires runId')
     }
     if (draft.runId !== undefined) requireId(draft.runId, 'runId')
-    const redaction = composeRedaction(options?.redaction)
+    const runRedaction = draft.runId === undefined ? undefined : this.#runRedaction(draft.runId)
+    const redaction = mergeRedactionOptions(composeRedaction(options?.redaction), runRedaction)
     this.#ensureConversationOwned(actorId, conversationId, createdAt)
     if (draft.runId !== undefined) {
       const run = this.#db.prepare('SELECT id, conversation_id FROM runtime_runs WHERE id = ?').get(draft.runId) as unknown as

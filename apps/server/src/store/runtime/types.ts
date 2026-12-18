@@ -563,6 +563,8 @@ export interface RuntimeStore {
   getOperation(actorId: string, runId: string, operationId: string): OperationView
   /** 内部专用：返回原始执行入参（可能含 secret 表单值）。永不进 DTO/事件/审计/日志。 */
   readOperationExecutionArgs(actorId: string, runId: string, operationId: string): Record<string, unknown>
+  /** 内部安全：汇总该 run 全部操作的 secretFieldPaths/execution_args/内部输入供 assistant/delta 脱敏；不返回明文。 */
+  readRunRedaction(actorId: string, runId: string): RedactionMaskOptions
   claimOperation(actorId: string, runId: string, operationId: string, at: string): OperationMutationResult
   settleOperation(actorId: string, runId: string, operationId: string, input: SettleOperationInput): OperationMutationResult
   resolveUnknownOperation(actorId: string, runId: string, operationId: string, input: ResolveUnknownOperationInput): OperationMutationResult

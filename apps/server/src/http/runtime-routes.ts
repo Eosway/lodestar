@@ -1,5 +1,3 @@
-import type { ServerResponse } from 'node:http'
-
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify'
 
 import { IdentityError, type IdentityResolver, type RequestIdentity } from '../identity.js'
@@ -115,25 +113,30 @@ export function createRuntimeHttpServer(options: RuntimeHttpOptions): FastifyIns
     typeof options.logger === 'object' && options.logger !== null
       ? Fastify({ loggerInstance: options.logger, disableRequestLogging: true })
       : Fastify({ logger: options.logger ?? false })
-  const streams = new Set<ServerResponse>()
+  const streamClosers = new Set<() => void>()
 
+  app.addHook('preClose', async () => {
+    // B-02：hijacked SSE 连接必须早于 server.close() 结束，否则 app.close() 会一直等待连接关闭。
+    for (const stop of [...streamClosers]) stop()
+    streamClosers.clear()
+  })
   app.addHook('onClose', async () => {
-    for (const stream of streams) stream.end()
-    streams.clear()
+    for (const stop of [...streamClosers]) stop()
+    streamClosers.clear()
   })
   app.setNotFoundHandler((_request, reply) => reply.code(404).send({ error: 'not_found' }))
   // M-03：Fastify 在进入 handler 前就会对畸形 JSON 抛 400；这里补回 identity → 归属 404 → 400 的顺序。
   app.setErrorHandler((error, request, reply) => {
     const statusCode = (error as { statusCode?: unknown }).statusCode
     const fastifyCode = (error as { code?: unknown }).code
-    const isBodyParseError =
-      fastifyCode === 'FST_ERR_CTP_INVALID_JSON_BODY' ||
-      fastifyCode === 'FST_ERR_CTP_EMPTY_JSON_BODY' ||
-      (statusCode === 400 && typeof fastifyCode === 'string' && fastifyCode.startsWith('FST_ERR_CTP'))
-    if (!isBodyParseError) {
+    const isFastifyClientError =
+      typeof fastifyCode === 'string' && fastifyCode.startsWith('FST_ERR_') && typeof statusCode === 'number' && statusCode >= 400 && statusCode < 500
+    const isClientError = isFastifyClientError || (typeof statusCode === 'number' && statusCode >= 400 && statusCode < 500)
+    if (!isClientError) {
       sendError(reply, error)
       return
     }
+    const isBodyTooLarge = fastifyCode === 'FST_ERR_CTP_BODY_TOO_LARGE' || statusCode === 413
     try {
       const identity = resolveIdentity(options.identity, request)
       const path = (request.raw.url ?? '').split('?')[0] ?? ''
@@ -159,7 +162,11 @@ export function createRuntimeHttpServer(options: RuntimeHttpOptions): FastifyIns
       } else if (segments[0] === 'conversations' && segments[1] !== undefined && segments[2] === 'entries') {
         options.waits.assertConversationOwned(identity, segments[1])
       }
-      reply.code(400).send(wireErrorPayload(wire))
+      if (isBodyTooLarge) {
+        reply.code(413).send(wireErrorPayload('routes_too_large'))
+      } else {
+        reply.code(400).send(wireErrorPayload(wire))
+      }
     } catch (inner) {
       sendError(reply, inner)
     }
@@ -332,20 +339,31 @@ export function createRuntimeHttpServer(options: RuntimeHttpOptions): FastifyIns
       'x-accel-buffering': 'no',
     })
     raw.flushHeaders?.()
-    streams.add(raw)
     let closed = false
-    request.raw.on('close', () => {
-      closed = true
-      streams.delete(raw)
-    })
     const heartbeat = setInterval(() => {
       if (!closed) raw.write(': ping\n\n')
     }, heartbeatMs)
+    let unsubscribe: (() => void) | undefined
+    const stop = (): void => {
+      if (closed && raw.writableEnded) return
+      closed = true
+      streamClosers.delete(stop)
+      clearInterval(heartbeat)
+      unsubscribe?.()
+      if (!raw.writableEnded) raw.end()
+      raw.socket?.end()
+    }
+    streamClosers.add(stop)
+    request.raw.on('close', () => {
+      closed = true
+      streamClosers.delete(stop)
+      clearInterval(heartbeat)
+      unsubscribe?.()
+    })
     const MAX_DELTA_FRAMES = 256
     const MAX_DELTA_BYTES = 64 * 1024
     const deltaQueue: Array<{ readonly frame: TransientDeltaFrame; readonly bytes: number }> = []
     let deltaQueuedBytes = 0
-    let unsubscribe: (() => void) | undefined
     const drainDeltas = (): void => {
       while (deltaQueue.length > 0 && !closed && !raw.writableEnded) {
         const item = deltaQueue.shift()
@@ -391,7 +409,7 @@ export function createRuntimeHttpServer(options: RuntimeHttpOptions): FastifyIns
     } finally {
       clearInterval(heartbeat)
       unsubscribe?.()
-      streams.delete(raw)
+      streamClosers.delete(stop)
       if (!raw.writableEnded) raw.end()
     }
   })
