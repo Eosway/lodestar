@@ -6,6 +6,19 @@ import { composeRedaction, redactText } from '../store/runtime/helpers.js'
 /** 瞬态助手文本帧的订阅者；回调不得阻塞或回写持久通道。 */
 export type DeltaSubscriber = (frame: TransientDeltaFrame) => void
 
+/** N6 SSE 单帧字节上限（含 `event:`/`data:` 外壳与 JSON 转义后的实际 UTF-8 字节）。 */
+export const MAX_SSE_DELTA_FRAME_BYTES = 64 * 1024
+
+/** 统一序列化 `message.delta` SSE 帧；脱敏与大小判定共用同一表示。 */
+export function serializeMessageDeltaEvent(frame: TransientDeltaFrame): string {
+  return `event: message.delta\ndata: ${JSON.stringify(frame)}\n\n`
+}
+
+/** 单帧按实际 SSE 线上字节计量（含事件名、data 前缀、JSON 与空行）。 */
+export function measureMessageDeltaEventBytes(frame: TransientDeltaFrame): number {
+  return Buffer.byteLength(serializeMessageDeltaEvent(frame), 'utf8')
+}
+
 interface Subscription {
   readonly actorId: string
   readonly callback: DeltaSubscriber
@@ -99,6 +112,61 @@ export function createRedactingDeltaObserver(bus: DeltaBus, actorId: string, run
   const states = new Map<string, MessageDeltaState>()
   let activeMessageId: string | undefined
 
+  const buildFrame = (state: MessageDeltaState, text: string): TransientDeltaFrame => ({
+    v: 2,
+    type: 'message.delta',
+    runId,
+    messageId: state.messageId,
+    text,
+    ...(state.lastFrame.attemptId === undefined ? {} : { attemptId: state.lastFrame.attemptId }),
+  })
+
+  const isHighSurrogate = (code: number): boolean => code >= 0xd800 && code <= 0xdbff
+  const isLowSurrogate = (code: number): boolean => code >= 0xdc00 && code <= 0xdfff
+  const alignDown = (text: string, index: number): number => {
+    if (index > 0 && index < text.length && isLowSurrogate(text.charCodeAt(index)) && isHighSurrogate(text.charCodeAt(index - 1))) {
+      return index - 1
+    }
+    return index
+  }
+
+  const splitRedactedText = (state: MessageDeltaState, text: string): string[] => {
+    const parts: string[] = []
+    let start = 0
+    const fits = (end: number): boolean => measureMessageDeltaEventBytes(buildFrame(state, text.slice(start, end))) <= MAX_SSE_DELTA_FRAME_BYTES
+    while (start < text.length) {
+      if (fits(text.length)) {
+        parts.push(text.slice(start))
+        break
+      }
+      let low = start + 1
+      let high = text.length
+      let best = start
+      while (low <= high) {
+        const mid = Math.floor((low + high) / 2)
+        const end = alignDown(text, mid)
+        if (end <= start) {
+          low = mid + 1
+          continue
+        }
+        if (fits(end)) {
+          best = end
+          low = mid + 1
+        } else {
+          high = mid - 1
+        }
+      }
+      if (best <= start) {
+        // 单个码点连同帧外壳必然远小于 64KiB；若元数据异常超大导致无法容下，按完整码点发一帧而不拆坏 UTF-16。
+        const codePoint = text.codePointAt(start)
+        best = start + (codePoint !== undefined && codePoint > 0xffff ? 2 : 1)
+      }
+      parts.push(text.slice(start, best))
+      start = best
+    }
+    return parts
+  }
+
   const emitStable = (state: MessageDeltaState, final: boolean): void => {
     // H-02-r2：本轮后续可能在 tool boundary 登记新的 secret，非 final 一律不释放任何字符。
     if (!final) return
@@ -113,15 +181,10 @@ export function createRedactingDeltaObserver(bus: DeltaBus, actorId: string, run
     if (stable.length <= base.length) return
     const text = stable.slice(base.length)
     state.emitted = stable
-    const frame: TransientDeltaFrame = {
-      v: 2,
-      type: 'message.delta',
-      runId,
-      messageId: state.messageId,
-      text,
-      ...(state.lastFrame.attemptId === undefined ? {} : { attemptId: state.lastFrame.attemptId }),
+    // B-69：只在完整脱敏后的 final 文本上按实际 SSE 帧字节保守分块；不恢复任何脱敏前增量。
+    for (const part of splitRedactedText(state, text)) {
+      bus.publish(actorId, runId, buildFrame(state, part))
     }
-    bus.publish(actorId, runId, frame)
   }
 
   const flushMessage = (messageId: string): void => {

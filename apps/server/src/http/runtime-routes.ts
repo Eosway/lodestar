@@ -8,7 +8,7 @@ import type { RuntimeStore } from '../store/runtime/index.js'
 import { RuntimeStoreError } from '../store/runtime/errors.js'
 import { triggerFault, type RuntimeFaultHooks } from '../run/fault-hooks.js'
 import { WaitService, WaitServiceError } from '../run/waits/wait-service.js'
-import type { DeltaBus } from '../run/delta-bus.js'
+import { MAX_SSE_DELTA_FRAME_BYTES, measureMessageDeltaEventBytes, serializeMessageDeltaEvent, type DeltaBus } from '../run/delta-bus.js'
 import type { ServerLogger } from '../logging.js'
 import type { TransientDeltaFrame } from '@eosway/lodestar-spec'
 import {
@@ -489,7 +489,7 @@ export function createRuntimeHttpServer(options: RuntimeHttpOptions): FastifyIns
       unsubscribe?.()
     })
     const MAX_DELTA_FRAMES = 256
-    const MAX_DELTA_BYTES = 64 * 1024
+    const MAX_DELTA_BYTES = MAX_SSE_DELTA_FRAME_BYTES
     const deltaQueue: Array<{ readonly frame: TransientDeltaFrame; readonly bytes: number }> = []
     let deltaQueuedBytes = 0
     const drainDeltas = (): void => {
@@ -497,13 +497,13 @@ export function createRuntimeHttpServer(options: RuntimeHttpOptions): FastifyIns
         const item = deltaQueue.shift()
         if (item === undefined) break
         deltaQueuedBytes -= item.bytes
-        raw.write(`event: message.delta\ndata: ${JSON.stringify(item.frame)}\n\n`)
+        raw.write(serializeMessageDeltaEvent(item.frame))
       }
     }
     if (options.deltaBus !== undefined) {
       unsubscribe = options.deltaBus.subscribe(identity.actor.id, runId, (frame) => {
         if (closed || raw.writableEnded) return
-        const bytes = Buffer.byteLength(JSON.stringify(frame), 'utf8')
+        const bytes = measureMessageDeltaEventBytes(frame)
         if (bytes > MAX_DELTA_BYTES) return
         while (deltaQueue.length > 0 && (deltaQueue.length >= MAX_DELTA_FRAMES || deltaQueuedBytes + bytes > MAX_DELTA_BYTES)) {
           const dropped = deltaQueue.shift()
@@ -512,6 +512,9 @@ export function createRuntimeHttpServer(options: RuntimeHttpOptions): FastifyIns
         if (deltaQueue.length >= MAX_DELTA_FRAMES || deltaQueuedBytes + bytes > MAX_DELTA_BYTES) return
         deltaQueue.push({ frame, bytes })
         deltaQueuedBytes += bytes
+        // B-69：同一条 final 消息可能连续发布多个合规分块；立即排空使每连接队列仍受字节/帧数上限约束，
+        // 又不会因单次 flush 的多个分块总字节超过队列容量而丢掉前序分块。
+        drainDeltas()
       })
     }
     try {

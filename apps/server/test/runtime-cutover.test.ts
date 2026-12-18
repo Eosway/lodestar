@@ -1494,6 +1494,123 @@ describe('W5 fix-1: assistant identity, bounded close, run-level redaction and H
     }
   })
 
+  it('chunks a large secret-bearing assistant message into SSE frames that reassemble to the persisted text', async () => {
+    const path = tempDbPath('b69-large-sse')
+    const store = openRuntimeStore(path)
+    ensureProductConversation(store, 'conv_b69_large')
+    const PIN = 'SECRET_PIN_123456'
+    const filler = '密😀'.repeat(9357)
+    const rawText = `echo: ${PIN} ${filler}`
+    const expectedText = `echo: *** ${filler}`
+    const transport: Transport = {
+      async request() {
+        return { status: 200, data: { ok: true } }
+      },
+    }
+    let releaseFirst: (() => void) | undefined
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve
+    })
+    let signalFirst: (() => void) | undefined
+    const firstStarted = new Promise<void>((resolve) => {
+      signalFirst = resolve
+    })
+    let calls = 0
+    const streamFn: StreamFn = (model) => {
+      calls += 1
+      const stream = createAssistantMessageEventStream()
+      if (calls === 1) {
+        const message = assistantMessage(
+          model,
+          [
+            {
+              type: 'toolCall',
+              id: 'call_b69_enroll',
+              name: 'device.enroll',
+              arguments: { deviceId: 'd1', pinCode: PIN, deviceCode: 'DevCode-B69', profile: { pin: '445566', alias: 'device-b69' } },
+            },
+          ],
+          'toolUse'
+        )
+        stream.push({ type: 'start', partial: message })
+        signalFirst?.()
+        void firstGate.then(() => stream.push({ type: 'done', reason: 'toolUse', message }))
+        return stream
+      }
+      const finalMessage = assistantMessage(model, [{ type: 'text', text: rawText }], 'stop')
+      stream.push({ type: 'start', partial: finalMessage })
+      stream.push({ type: 'text_delta', contentIndex: 0, delta: rawText, partial: finalMessage })
+      stream.push({ type: 'done', reason: 'stop', message: finalMessage })
+      return stream
+    }
+    const composed = await compose({
+      settings: readSettings(env({ LODESTAR_DB_PATH: path, LODESTAR_WRITE_TOOLS: 'on' })).settings,
+      capset: fakeCapset(false, [SECRET_TOOL]),
+      store,
+      runtime: { streamFn, createTransport: () => transport, recoveryIntervalMs: 0 },
+      logger: new TestLogger() as unknown as ServerLogger,
+    })
+    try {
+      const base = await composed.app.listen({ port: 0, host: '127.0.0.1' })
+      const create = await fetch(`${base}/runs`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ input: '回显大消息。', conversationId: 'conv_b69_large' }),
+      })
+      expect(create.status).toBe(202)
+      const { runId } = (await create.json()) as { runId: string }
+      await firstStarted
+      const streamResponse = await fetch(`${base}/runs/${runId}/events`, { headers: { accept: 'text/event-stream' } })
+      expect(streamResponse.status).toBe(200)
+      await new Promise((resolve) => setTimeout(resolve, 30))
+      releaseFirst?.()
+      const sse = await streamResponse.text()
+      const blocks = sse.split('\n\n').filter((block) => block.trim().length > 0)
+      const deltaBlocks = blocks.filter((block) => block.includes('event: message.delta'))
+      expect(deltaBlocks.length).toBeGreaterThan(1)
+      const loneSurrogate = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/
+      const deltaFrames = deltaBlocks.map((block) => {
+        expect(Buffer.byteLength(`${block}\n\n`, 'utf8')).toBeLessThanOrEqual(64 * 1024)
+        const line = block.split('\n').find((item) => item.startsWith('data: '))
+        expect(line).toBeDefined()
+        return JSON.parse((line as string).slice('data: '.length)) as { readonly messageId: string; readonly text: string }
+      })
+      const entries = store.listConversationEntriesInternalForActor(ACTOR, 'conv_b69_large', { afterSeq: 0, limit: 100 }).entries
+      const assistants = entries.filter((entry) => entry.kind === 'assistant_message')
+      expect(assistants).toHaveLength(2)
+      const second = assistants[1]
+      expect(second?.kind).toBe('assistant_message')
+      const persistedText = second?.kind === 'assistant_message' ? second.text : ''
+      expect(persistedText).toBe(expectedText)
+      expect(Buffer.byteLength(persistedText, 'utf8')).toBeGreaterThan(65_000)
+      const secondFrames = deltaFrames.filter((frame) => frame.messageId === second?.id)
+      expect(secondFrames.length).toBeGreaterThan(1)
+      expect(secondFrames.map((frame) => frame.text).join('')).toBe(persistedText)
+      expect(secondFrames[0]?.text.startsWith('echo: *** ')).toBe(true)
+      expect(secondFrames.at(-1)?.text.endsWith('😀')).toBe(true)
+      expect(
+        secondFrames
+          .map((frame) => frame.text)
+          .join('')
+          .split('echo:').length - 1
+      ).toBe(1)
+      for (const frame of secondFrames) {
+        expect(frame.text).not.toMatch(loneSurrogate)
+        for (let size = 1; size <= PIN.length; size += 1) expect(frame.text).not.toContain(PIN.slice(0, size))
+      }
+      expect(calls).toBe(2)
+      const durable = store.readRunEvents(ACTOR, runId, { afterSeq: 0, limit: 500 }).events
+      expect(durable.at(-1)?.type).toBe('run.finished')
+      expect(durable.at(-1)?.payload).toMatchObject({ status: 'completed', answer: expectedText })
+      expect(durable.some((event) => (event.type as string) === 'message.delta')).toBe(false)
+      expect(JSON.stringify(durable)).not.toContain(PIN)
+      expect(JSON.stringify(entries)).not.toContain(PIN)
+    } finally {
+      releaseFirst?.()
+      await composed.close()
+    }
+  })
+
   it('applies run-level secret redaction to direct store appendSessionEntry without caller options', () => {
     const path = tempDbPath('w5fix-store-run-redaction')
     const store = openRuntimeStore(path)

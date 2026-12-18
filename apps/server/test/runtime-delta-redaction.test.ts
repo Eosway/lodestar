@@ -2,7 +2,13 @@ import { describe, expect, it } from 'vitest'
 import type { RedactionMaskOptions } from '@eosway/lodestar-runtime'
 import type { TransientDeltaFrame } from '@eosway/lodestar-spec'
 
-import { DeltaBus, createRedactingDeltaObserver } from '../src/run/delta-bus.js'
+import {
+  DeltaBus,
+  MAX_SSE_DELTA_FRAME_BYTES,
+  createRedactingDeltaObserver,
+  measureMessageDeltaEventBytes,
+  serializeMessageDeltaEvent,
+} from '../src/run/delta-bus.js'
 import { redactText } from '../src/store/runtime/helpers.js'
 
 const ACTOR = 'actor_h02'
@@ -312,5 +318,46 @@ describe('runtime delta secret holdback (H-02)', () => {
     expect(expected).toBe('echo: *** short=*** medium=***')
     expect(h.emitted()).toBe(expected)
     for (const secret of [shortSecret, mediumSecret, longSecret]) expect(h.emitted()).not.toContain(secret)
+  })
+
+  it('chunks a large redacted message within the actual SSE frame byte limit without splitting code points or leaking secrets', () => {
+    const secret = 'SECRET_PIN_123456'
+    const redaction: RedactionMaskOptions = { secretValues: [secret] }
+    const filler = '密😀'.repeat(9357)
+    const fullText = `echo: ${secret} ${filler}`
+    const h = harness(redaction)
+    for (const chunk of [fullText.slice(0, 500), fullText.slice(500, 30000), fullText.slice(30000)]) h.feed(chunk)
+    expect(h.emitted()).toBe('')
+    h.flush()
+    const expected = redactText(fullText, redaction)
+    expect(expected).toBe(`echo: *** ${filler}`)
+    expect(Buffer.byteLength(expected, 'utf8')).toBeGreaterThan(65_000)
+    expect(h.emitted()).toBe(expected)
+    expect(h.frames.length).toBeGreaterThan(1)
+    const loneSurrogate = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/
+    const fullFrameBytes = measureMessageDeltaEventBytes({ v: 2, type: 'message.delta', runId: RUN, messageId: MESSAGE, text: expected })
+    expect(fullFrameBytes).toBeGreaterThan(MAX_SSE_DELTA_FRAME_BYTES)
+    for (const frame of h.frames) {
+      expect(frame.messageId).toBe(MESSAGE)
+      expect(frame.runId).toBe(RUN)
+      expect(frame.v).toBe(2)
+      expect(frame.type).toBe('message.delta')
+      expect(measureMessageDeltaEventBytes(frame)).toBe(Buffer.byteLength(serializeMessageDeltaEvent(frame), 'utf8'))
+      expect(measureMessageDeltaEventBytes(frame)).toBeLessThanOrEqual(MAX_SSE_DELTA_FRAME_BYTES)
+      expect(frame.text).not.toMatch(loneSurrogate)
+      expect(frame.text.length).toBeGreaterThan(0)
+      for (let size = 1; size <= secret.length; size += 1) expect(frame.text).not.toContain(secret.slice(0, size))
+    }
+    expect(h.frames[0]?.text.startsWith('echo: *** ')).toBe(true)
+    expect(h.frames.at(-1)?.text.endsWith('😀')).toBe(true)
+    expect(h.emitted()).not.toContain(secret)
+    expect(h.emitted().split('echo: *** ').length - 1).toBe(1)
+  })
+
+  it('emits no frames for an empty assistant message', () => {
+    const h = harness()
+    h.flush()
+    expect(h.frames).toHaveLength(0)
+    expect(h.emitted()).toBe('')
   })
 })
