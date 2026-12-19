@@ -188,6 +188,60 @@ describe('LodestarClient W6 product surface N10-N14', () => {
     expect(properties?.unlabelled).not.toHaveProperty('enumLabels')
   })
 
+  it('drops empty and whitespace-only enumLabels while preserving valid original labels', async () => {
+    const fetchMock = vi.fn<typeof fetch>(async () =>
+      json({
+        tools: [
+          {
+            name: 'alarm.query',
+            title: '查询报警',
+            kind: 'business.query',
+            inputSchema: {
+              type: 'object',
+              properties: {
+                level: {
+                  type: 'integer',
+                  enum: [1, 2, 0],
+                  enumLabels: { '1': '正常', '2': '   ', '0': '' },
+                },
+                spaced: {
+                  type: 'string',
+                  enum: ['a', 'b'],
+                  enumLabels: { a: '\u3000', b: '\t' },
+                },
+                allInvalid: {
+                  type: 'string',
+                  enum: ['x', 'y'],
+                  enumLabels: { x: 'x'.repeat(65), y: '零\u200b宽' },
+                },
+                labelled: {
+                  type: 'string',
+                  enum: ['a', 'b'],
+                  enumLabels: { a: '普通', b: '  普通  ' },
+                },
+              },
+            },
+          },
+        ],
+      })
+    )
+    const client = createLodestarClient({ baseUrl: 'http://lodestar.test', fetch: fetchMock })
+
+    const properties = (await client.capabilities()).tools[0]?.inputSchema?.properties
+    const level = properties?.level?.enumLabels
+    const labelled = properties?.labelled?.enumLabels
+
+    expect(Object.keys(level ?? {})).toEqual(['1'])
+    expect(level?.['1']).toBe('正常')
+    expect(properties?.spaced).not.toHaveProperty('enumLabels')
+    expect(properties?.allInvalid).not.toHaveProperty('enumLabels')
+    expect(Object.keys(labelled ?? {})).toEqual(['a', 'b'])
+    expect(labelled?.a).toBe('普通')
+    expect(labelled?.b).toBe('  普通  ')
+    expect(Object.getPrototypeOf(level)).toBeNull()
+    expect(Object.isFrozen(level)).toBe(true)
+  })
+
   it('reads identity headers fresh for every product-surface method instead of caching them', async () => {
     let headerCall = 0
     const fetchMock = vi
