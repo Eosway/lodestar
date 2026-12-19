@@ -547,6 +547,17 @@ describe('W3b waits: approval, input, cancellation and expiry', () => {
       expect(h.store.listWaits(ACTOR, runId)).toMatchObject([{ id: wait.id, status: 'cancelled' }])
       const [op] = h.store.listOperations(ACTOR, runId)
       expect(op).toMatchObject({ status: 'cancelled', outcome: { kind: 'cancelled', outbound: false } })
+      const entries = h.store.listConversationEntriesForActor(ACTOR, 'conv_w3b_c', 0, 100).entries
+      expect(entries.map((entry) => entry.seq)).toEqual(entries.map((_, index) => index + 1))
+      const toolResult = entries.find((entry) => entry.kind === 'tool_result')
+      expect(toolResult).toMatchObject({
+        kind: 'tool_result',
+        operationId: op.id,
+        status: 'cancelled',
+        isError: true,
+        code: 'RUN_CANCELLED',
+        text: '已取消，未执行',
+      })
       const late = await app.inject({ method: 'POST', url: `/runs/${runId}/waits/${wait.id}/decision`, payload: { decision: 'approve' } })
       expect(late.statusCode).toBe(409)
       expect(late.json().error).toBe('run_finished')

@@ -1,4 +1,5 @@
 import { mkdirSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
 import { dirname } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 
@@ -1626,6 +1627,35 @@ class InternalStore implements RuntimeStore {
           `SELECT ${OP_COLS} FROM runtime_operations WHERE run_id = ? AND status IN ('awaiting_input','awaiting_approval','ready') ORDER BY created_at ASC, id ASC`
         )
         .all(runId) as unknown as OperationRow[]
+      // B-10：取消投影只认同一 run 已持久化的 assistant 工具调用锚点（operationId + 规范 toolCallId 同值绑定）。
+      const assistantAnchors = this.#db
+        .prepare(
+          `SELECT id, conversation_id, assistant_tool_calls FROM runtime_session_entries
+           WHERE actor_id = ? AND run_id = ? AND kind = 'assistant_message' AND assistant_tool_calls IS NOT NULL
+           ORDER BY seq ASC`
+        )
+        .all(actorId, runId) as unknown as Array<{ id: string; conversation_id: string; assistant_tool_calls: string }>
+      const existingResultStatement = this.#db.prepare(
+        `SELECT 1 AS found FROM runtime_session_entries
+         WHERE actor_id = ? AND run_id = ? AND kind = 'tool_result' AND tool_operation_id = ? LIMIT 1`
+      )
+      const findAnchorConversation = (operationId: string, toolCallId: string): string | undefined => {
+        for (const row of assistantAnchors) {
+          if (run.conversation_id !== null && row.conversation_id !== run.conversation_id) continue
+          let toolCalls: unknown
+          try {
+            toolCalls = JSON.parse(row.assistant_tool_calls) as unknown
+          } catch {
+            continue
+          }
+          if (!Array.isArray(toolCalls)) continue
+          for (const call of toolCalls) {
+            if (!isPlainObject(call)) continue
+            if (call.operationId === operationId && call.toolCallId === toolCallId) return row.conversation_id
+          }
+        }
+        return undefined
+      }
       for (const op of cancelableOps) {
         const updated = this.#db
           .prepare(
@@ -1637,6 +1667,29 @@ class InternalStore implements RuntimeStore {
           .run(effectiveAt, op.id, runId, actorId, op.status)
         if (changesOf(updated) !== 1) throw new RuntimeStoreError('conflict', 'operation changed before cancellation', { runId, operationId: op.id })
         events.push(this.#emitEvent(runId, 'operation.updated', effectiveAt, { operation: this.#operationViewById(op.id) }))
+        // B-10：仅对本次从未出站状态取消、tool_call_id 已绑定、存在 assistant 锚点且尚无结果的工具调用追加一条确定性取消结果。
+        if (op.tool_call_id !== null) {
+          const existingResult = existingResultStatement.get(actorId, runId, op.id) as unknown as { found: number } | undefined
+          if (existingResult === undefined) {
+            const anchorConversationId = findAnchorConversation(op.id, op.tool_call_id)
+            if (anchorConversationId !== undefined) {
+              const appended = this.#appendEntryInWrite(actorId, {
+                id: `entry_cancel_${randomUUID()}`,
+                conversationId: anchorConversationId,
+                createdAt: effectiveAt,
+                runId,
+                kind: 'tool_result',
+                operationId: op.id,
+                status: 'cancelled',
+                text: '已取消，未执行',
+                truncated: false,
+                isError: true,
+                code: 'RUN_CANCELLED',
+              })
+              events.push(...appended.events)
+            }
+          }
+        }
       }
       if (alreadyRequested) {
         return { run: this.#runViewById(runId), accepted: true as const, cancelRequestedAt: effectiveAt, events }
