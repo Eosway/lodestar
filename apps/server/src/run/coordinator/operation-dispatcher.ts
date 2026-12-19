@@ -1,3 +1,5 @@
+import { randomBytes } from 'node:crypto'
+
 import type {
   Actor,
   AuditEvent,
@@ -13,12 +15,33 @@ import type {
   ToolRunResult,
   Transport,
   TransportResponse,
+  UiCommand,
+  UiCommandDraft,
+  UiCommandSink,
+  UiCommandSinkResult,
 } from '@eosway/lodestar-runtime'
-import { classifyToolDispatchOutcome, hashInput, issueOperationProofForApprovedOperation, runTool } from '@eosway/lodestar-runtime'
+import {
+  classifyToolDispatchOutcome,
+  hashInput,
+  isUiCommand,
+  isUiToolKind,
+  issueOperationProofForApprovedOperation,
+  runTool,
+  UI_COMMAND_ISSUED_TEXT,
+} from '@eosway/lodestar-runtime'
 import type { ToolManifest } from '@eosway/lodestar-capset'
-import { isRetryable, type ErrorCode, type OperationOutcome, type OperationView, type ToolKind } from '@eosway/lodestar-spec'
+import {
+  isRetryable,
+  type ErrorCode,
+  type OperationOutcome,
+  type OperationView,
+  type ToolKind,
+  type TransientDeltaFrame,
+  type UiNavigateIssuedView,
+} from '@eosway/lodestar-spec'
 
 import type { RequestIdentity } from '../../identity.js'
+import type { DeltaBus, DeltaTransientReservation } from '../delta-bus.js'
 import { triggerFault, type RuntimeFaultHooks } from '../fault-hooks.js'
 import { AUDIT_DETAILS_ALLOWED_KEYS, type RuntimeStore } from '../../store/runtime/index.js'
 
@@ -45,6 +68,10 @@ export interface RuntimeOperationDispatcherOptions {
   readonly routes?: readonly string[]
   /** W4：仅测试注入的进程级故障点钩子。 */
   readonly faultHooks?: RuntimeFaultHooks
+  /** v41-ui-server：瞬态总线（highlight/toast 在线消费者预留；navigate 不要求在线）。 */
+  readonly deltaBus?: DeltaBus
+  /** 模型 driver 本次执行的 attemptId 解析（由协调器 observer 记录）；无则 UI 瞬态失败关闭。 */
+  readonly resolveAttemptId?: (toolCallId?: string) => string | undefined
 }
 
 /** M-1：onContext 的唯一可见形状（无 headers、无 secret、无权限对象）。 */
@@ -156,6 +183,13 @@ function businessFailureOf(tool: RegisteredTool): unknown {
   return binding?.request?.businessFailure
 }
 
+function uiCommandKind(kind: ToolKind): UiCommand['command'] | undefined {
+  if (kind === 'ui.location') return 'navigate'
+  if (kind === 'ui.target') return 'highlight'
+  if (kind === 'ui.notice') return 'toast'
+  return undefined
+}
+
 /**
  * W3b 宿主分发器：唯一调用 runTool 的组件。
  *
@@ -265,97 +299,311 @@ export class RuntimeOperationDispatcher implements OperationDispatchPort {
     } catch {
       return notDispatched('PRECONDITION_FAILED', 'CLAIM_FAILED')
     }
-    const inputVersion = claimed.operation.inputVersion
-    const auditContext = this.#auditContext(request, claimed.operation, clock(), approver?.id)
-    const createdAt = clock()
-
-    let args: Record<string, unknown>
+    const hostDispatch = request.caller === 'host_dispatch'
+    let attemptId: string | undefined
+    if (hostDispatch) {
+      attemptId = `dispatch_${randomBytes(16).toString('base64url')}`
+      this.#options.deltaBus?.beginAttempt(actorId, runId, attemptId)
+    } else {
+      attemptId = this.#options.resolveAttemptId?.(request.toolCallId ?? claimed.operation.toolCallId)
+    }
     try {
-      args = store.readOperationExecutionArgs(actorId, runId, request.operationId)
-    } catch {
-      const event = this.#fallbackEvent(tool, {}, false, 'INTERNAL', 'EXECUTION_ARGS_UNAVAILABLE', createdAt)
-      await this.#appendAuditEvent(auditContext, event, false, 0)
-      store.settleOperation(actorId, runId, request.operationId, {
-        at: clock(),
-        outcome: { kind: 'failed', outbound: false, code: 'INTERNAL', reason: 'EXECUTION_ARGS_UNAVAILABLE', retryable: false, auditId: event.id },
-      })
-      return {
-        outcome: 'not_dispatched',
-        operationId: request.operationId,
-        inputVersion,
-        outbound: false,
-        code: 'INTERNAL',
-        reason: 'EXECUTION_ARGS_UNAVAILABLE',
+      const inputVersion = claimed.operation.inputVersion
+      const auditContext = this.#auditContext(request, claimed.operation, clock(), approver?.id)
+      const createdAt = clock()
+      const canonicalToolCallId = claimed.operation.toolCallId ?? request.toolCallId
+      const isUiOperation = isUiToolKind(claimed.operation.toolKind)
+      let stagedUi:
+        | {
+            readonly command: UiCommand
+            readonly reservation?: DeltaTransientReservation
+          }
+        | undefined
+
+      let args: Record<string, unknown>
+      try {
+        args = store.readOperationExecutionArgs(actorId, runId, request.operationId)
+      } catch {
+        const event = this.#fallbackEvent(tool, {}, false, 'INTERNAL', 'EXECUTION_ARGS_UNAVAILABLE', createdAt)
+        await this.#appendAuditEvent(auditContext, event, false, 0)
+        store.settleOperation(actorId, runId, request.operationId, {
+          at: clock(),
+          outcome: { kind: 'failed', outbound: false, code: 'INTERNAL', reason: 'EXECUTION_ARGS_UNAVAILABLE', retryable: false, auditId: event.id },
+        })
+        return {
+          outcome: 'not_dispatched',
+          operationId: request.operationId,
+          inputVersion,
+          outbound: false,
+          code: 'INTERNAL',
+          reason: 'EXECUTION_ARGS_UNAVAILABLE',
+        }
       }
-    }
 
-    const observing = createObservingTransport(this.#options.transport)
-    const collector = createAuditCollector()
-    const context: RuntimeContext = {
-      registry: this.#options.registry,
-      transport: observing.transport,
-      audit: collector,
-      actor: approver ?? this.#options.identity.actor,
-      task: { id: runId, status: 'Running', granularity: 'C2' },
-      signal,
-      now: () => Date.parse(clock()),
-      steps: this.#options.steps,
-      statusProvider: () => 'Running',
-      ...(this.#options.confirmationSecret === undefined ? {} : { confirmationSecret: this.#options.confirmationSecret }),
-      ...(this.#options.maxToolCalls === undefined ? {} : { maxToolCalls: this.#options.maxToolCalls }),
-      ...(this.#options.routes === undefined ? {} : { routes: this.#options.routes }),
-    }
-    this.#options.onContext?.({
-      runId,
-      operationId: operation.id,
-      toolName: operation.toolName,
-      actorId,
-      ...(approver === undefined ? {} : { decidedBy: approver.id }),
-    })
+      const observing = createObservingTransport(this.#options.transport)
+      const collector = createAuditCollector()
+      const uiToolCallId = canonicalToolCallId
+      const uiSink: UiCommandSink = (draft: UiCommandDraft): UiCommandSinkResult => {
+        if (!isUiOperation) return { status: 'unavailable', reason: 'ui_attempt_unavailable' }
+        const toolCallId = draft.toolCallId ?? uiToolCallId
+        const identity = {
+          operationId: operation.id,
+          ...(toolCallId === undefined ? {} : { toolCallId }),
+        }
+        let command: UiCommand
+        if (draft.command === 'navigate') {
+          command = { ...identity, command: 'navigate', route: draft.route, ...(draft.query === undefined ? {} : { query: draft.query }) }
+        } else if (draft.command === 'highlight') {
+          command = { ...identity, command: 'highlight', target: draft.target }
+        } else {
+          command = { ...identity, command: 'toast', text: draft.text }
+        }
+        if (draft.command === 'navigate') {
+          stagedUi = { command }
+          return { status: 'prepared', operationId: operation.id, ...(toolCallId === undefined ? {} : { toolCallId }) }
+        }
+        const deltaBus = this.#options.deltaBus
+        if (attemptId === undefined || deltaBus === undefined || !deltaBus.isAttemptActive(actorId, runId, attemptId)) {
+          return { status: 'unavailable', reason: 'ui_attempt_unavailable' }
+        }
+        const frame: TransientDeltaFrame =
+          draft.command === 'highlight'
+            ? {
+                v: 2,
+                type: 'ui.highlight.issued',
+                runId,
+                attemptId,
+                operationId: operation.id,
+                ...(toolCallId === undefined ? {} : { toolCallId }),
+                target: draft.target,
+              }
+            : {
+                v: 2,
+                type: 'ui.toast.issued',
+                runId,
+                attemptId,
+                operationId: operation.id,
+                ...(toolCallId === undefined ? {} : { toolCallId }),
+                text: draft.text,
+              }
+        const reservation = deltaBus.reserveTransient(actorId, runId, frame)
+        if (reservation === undefined) return { status: 'unavailable', reason: 'ui_consumer_unavailable' }
+        stagedUi = { command, reservation }
+        return { status: 'prepared', operationId: operation.id, ...(toolCallId === undefined ? {} : { toolCallId }) }
+      }
+      const context: RuntimeContext = {
+        registry: this.#options.registry,
+        transport: observing.transport,
+        audit: collector,
+        actor: approver ?? this.#options.identity.actor,
+        task: { id: runId, status: 'Running', granularity: 'C2' },
+        signal,
+        now: () => Date.parse(clock()),
+        steps: this.#options.steps,
+        statusProvider: () => 'Running',
+        uiSink,
+        ...(uiToolCallId === undefined ? {} : { toolCallId: uiToolCallId }),
+        ...(this.#options.confirmationSecret === undefined ? {} : { confirmationSecret: this.#options.confirmationSecret }),
+        ...(this.#options.maxToolCalls === undefined ? {} : { maxToolCalls: this.#options.maxToolCalls }),
+        ...(this.#options.routes === undefined ? {} : { routes: this.#options.routes }),
+      }
+      this.#options.onContext?.({
+        runId,
+        operationId: operation.id,
+        toolName: operation.toolName,
+        actorId,
+        ...(approver === undefined ? {} : { decidedBy: approver.id }),
+      })
 
-    const call: ToolCall = {
-      tool: operation.toolName,
-      args,
-      ...(request.toolCallId === undefined ? {} : { toolCallId: request.toolCallId }),
-      idempotencyKey: request.operationId,
-      ...(proof === undefined
-        ? {}
-        : { operationProof: proof.token as ToolCall['operationProof'], operationProofBinding: proof.binding as ToolCall['operationProofBinding'] }),
-    }
-    triggerFault(this.#options.faultHooks, 'before_outbound')
-    let runResult: ToolRunResult | undefined
-    let thrown: unknown
-    try {
-      runResult = await runTool(context, call)
-    } catch (error) {
-      thrown = error
-    }
+      const call: ToolCall = {
+        tool: operation.toolName,
+        args,
+        ...(uiToolCallId === undefined ? {} : { toolCallId: uiToolCallId }),
+        idempotencyKey: request.operationId,
+        ...(proof === undefined
+          ? {}
+          : { operationProof: proof.token as ToolCall['operationProof'], operationProofBinding: proof.binding as ToolCall['operationProofBinding'] }),
+      }
+      triggerFault(this.#options.faultHooks, 'before_outbound')
+      let runResult: ToolRunResult | undefined
+      let thrown: unknown
+      try {
+        runResult = await runTool(context, call)
+      } catch (error) {
+        thrown = error
+      }
 
-    const lastEvent = collector.events[collector.events.length - 1]
-    const recordedAt = lastEvent?.at ?? createdAt
-    const observation = observing.snapshot()
-    triggerFault(this.#options.faultHooks, 'after_outbound_before_persist')
+      const lastEvent = collector.events[collector.events.length - 1]
+      const recordedAt = lastEvent?.at ?? createdAt
+      const observation = observing.snapshot()
+      triggerFault(this.#options.faultHooks, 'after_outbound_before_persist')
 
-    if (runResult === undefined) {
-      const message = thrown instanceof Error ? thrown.message : String(thrown)
-      const reason = 'RUN_TOOL_THREW'
-      const event = this.#fallbackEvent(tool, args, false, 'INTERNAL', `${reason}: ${message}`.slice(0, 512), recordedAt)
+      if (runResult === undefined) {
+        stagedUi?.reservation?.cancel()
+        stagedUi = undefined
+        const message = thrown instanceof Error ? thrown.message : String(thrown)
+        const reason = 'RUN_TOOL_THREW'
+        const event = this.#fallbackEvent(tool, args, false, 'INTERNAL', `${reason}: ${message}`.slice(0, 512), recordedAt)
+        const evidence =
+          observation.response !== undefined
+            ? {
+                outbound: observation.called,
+                code: 'INTERNAL' as ErrorCode,
+                reason,
+                response: { status: observation.response.status, bodyIsJson: bodyIsJson(observation.response.data), data: observation.response.data },
+              }
+            : { outbound: observation.called, code: 'INTERNAL' as ErrorCode, reason }
+        const classified = classifyToolDispatchOutcome({ toolKind: operation.toolKind, result: { ok: false, code: 'INTERNAL', reason }, evidence })
+        await this.#appendAuditEvent(auditContext, event, classified.outbound, 0)
+        const at = clock()
+        if (classified.outcome === 'unknown') {
+          store.settleOperation(actorId, runId, request.operationId, {
+            at,
+            outcome: { kind: 'unknown', outbound: true, reason: classified.reason, auditId: event.id },
+          })
+          return {
+            outcome: 'unknown',
+            operationId: request.operationId,
+            inputVersion,
+            outbound: true,
+            reason: classified.reason,
+            elapsedMs: 0,
+            auditId: event.id,
+          }
+        }
+        const code =
+          classified.outcome === 'failed' && classified.code !== undefined
+            ? classified.code
+            : classified.outcome === 'not_dispatched'
+              ? classified.code
+              : ('INTERNAL' as ErrorCode)
+        const classifiedReason =
+          classified.outcome === 'failed' && classified.reason !== undefined
+            ? classified.reason
+            : classified.outcome === 'not_dispatched'
+              ? classified.reason
+              : reason
+        store.settleOperation(actorId, runId, request.operationId, {
+          at,
+          outcome: { kind: 'failed', outbound: classified.outbound, code, reason: classifiedReason, retryable: isRetryable(code), auditId: event.id },
+        })
+        if (classified.outcome === 'not_dispatched') {
+          return { outcome: 'not_dispatched', operationId: request.operationId, inputVersion, outbound: false, code, reason: classifiedReason }
+        }
+        return {
+          outcome: 'failed',
+          operationId: request.operationId,
+          inputVersion,
+          outbound: true,
+          code,
+          reason: classifiedReason,
+          elapsedMs: 0,
+          waitMs: 0,
+          auditId: event.id,
+        }
+      }
+
+      if (runResult.ok) {
+        const events = collector.events.length > 0 ? collector.events : [this.#fallbackEvent(tool, args, true, undefined, undefined, recordedAt)]
+        for (const event of events) await this.#appendAuditEvent(auditContext, event, true, runResult.waitMs)
+        const auditId = events[events.length - 1]!.id
+        let uiCommand: UiCommand | undefined
+        if (isUiOperation) {
+          const candidate = runResult.data
+          if (!isUiCommand(candidate) || candidate.operationId !== operation.id || candidate.command !== uiCommandKind(operation.toolKind)) {
+            stagedUi?.reservation?.cancel()
+            stagedUi = undefined
+            store.settleOperation(actorId, runId, request.operationId, {
+              at: clock(),
+              outcome: { kind: 'failed', outbound: false, code: 'INTERNAL', reason: 'UI_COMMAND_INVALID', retryable: false, auditId },
+            })
+            return {
+              outcome: 'not_dispatched',
+              operationId: request.operationId,
+              inputVersion,
+              outbound: false,
+              code: 'INTERNAL',
+              reason: 'UI_COMMAND_INVALID',
+            }
+          }
+          uiCommand = candidate
+        }
+        const summary = isUiOperation ? UI_COMMAND_ISSUED_TEXT : typeof runResult.data === 'string' ? runResult.data : JSON.stringify(runResult.data ?? null)
+        const outcome: OperationOutcome = { kind: 'succeeded', outbound: true, auditId }
+        const followUpEvent =
+          isUiOperation && uiCommand !== undefined && uiCommand.command === 'navigate'
+            ? {
+                type: 'ui.navigate.issued' as const,
+                payload: {
+                  operationId: operation.id,
+                  ...(uiToolCallId === undefined ? {} : { toolCallId: uiToolCallId }),
+                  route: uiCommand.route,
+                  ...(uiCommand.query === undefined ? {} : { query: { ...uiCommand.query } as Record<string, string | number> }),
+                } satisfies UiNavigateIssuedView,
+              }
+            : undefined
+        try {
+          store.settleOperation(actorId, runId, request.operationId, {
+            at: clock(),
+            outcome,
+            result: {
+              summary,
+              ...(isUiOperation || runResult.chart === undefined ? {} : { chart: runResult.chart }),
+              elapsedMs: runResult.elapsedMs,
+              waitMs: runResult.waitMs,
+            },
+            ...(followUpEvent === undefined ? {} : { followUpEvent }),
+          })
+          if (isUiOperation) stagedUi?.reservation?.commit()
+        } catch (error) {
+          if (isUiOperation) stagedUi?.reservation?.cancel()
+          throw error
+        }
+        triggerFault(this.#options.faultHooks, 'after_result_before_transcript')
+        return {
+          outcome: 'succeeded',
+          operationId: request.operationId,
+          inputVersion,
+          outbound: true,
+          data: isUiOperation ? UI_COMMAND_ISSUED_TEXT : runResult.data,
+          ...(isUiOperation || runResult.chart === undefined ? {} : { chart: runResult.chart }),
+          elapsedMs: runResult.elapsedMs,
+          waitMs: runResult.waitMs,
+          auditId,
+        }
+      }
+
+      stagedUi?.reservation?.cancel()
+      stagedUi = undefined
+      const events = collector.events.length > 0 ? collector.events : [this.#fallbackEvent(tool, args, false, runResult.code, runResult.reason, recordedAt)]
       const evidence =
         observation.response !== undefined
           ? {
               outbound: observation.called,
-              code: 'INTERNAL' as ErrorCode,
-              reason,
+              code: runResult.code,
+              reason: runResult.reason,
               response: { status: observation.response.status, bodyIsJson: bodyIsJson(observation.response.data), data: observation.response.data },
+              ...(runResult.reason === 'TRANSPORT_ERROR' ? { unknownReason: 'transport_lost' as const } : {}),
             }
-          : { outbound: observation.called, code: 'INTERNAL' as ErrorCode, reason }
-      const classified = classifyToolDispatchOutcome({ toolKind: operation.toolKind, result: { ok: false, code: 'INTERNAL', reason }, evidence })
-      await this.#appendAuditEvent(auditContext, event, classified.outbound, 0)
+          : {
+              outbound: observation.called,
+              code: runResult.code,
+              reason: runResult.reason,
+              ...(runResult.reason === 'TRANSPORT_ERROR' || runResult.code === 'TIMEOUT' ? { unknownReason: 'transport_lost' as const } : {}),
+            }
+      const classified = classifyToolDispatchOutcome({
+        toolKind: operation.toolKind,
+        businessFailure: businessFailureOf(tool) as never,
+        result: { ok: false, code: runResult.code, reason: runResult.reason },
+        evidence,
+      })
+      for (const event of events) await this.#appendAuditEvent(auditContext, event, classified.outbound, runResult.waitMs)
+      const auditId = events[events.length - 1]!.id
       const at = clock()
       if (classified.outcome === 'unknown') {
         store.settleOperation(actorId, runId, request.operationId, {
           at,
-          outcome: { kind: 'unknown', outbound: true, reason: classified.reason, auditId: event.id },
+          outcome: { kind: 'unknown', outbound: true, reason: classified.reason, auditId },
         })
         return {
           outcome: 'unknown',
@@ -363,8 +611,9 @@ export class RuntimeOperationDispatcher implements OperationDispatchPort {
           inputVersion,
           outbound: true,
           reason: classified.reason,
-          elapsedMs: 0,
-          auditId: event.id,
+          ...(runResult.details === undefined ? {} : { details: runResult.details }),
+          elapsedMs: runResult.elapsedMs,
+          auditId,
         }
       }
       const code =
@@ -372,19 +621,27 @@ export class RuntimeOperationDispatcher implements OperationDispatchPort {
           ? classified.code
           : classified.outcome === 'not_dispatched'
             ? classified.code
-            : ('INTERNAL' as ErrorCode)
-      const classifiedReason =
+            : evidence.code
+      const reason =
         classified.outcome === 'failed' && classified.reason !== undefined
           ? classified.reason
           : classified.outcome === 'not_dispatched'
             ? classified.reason
-            : reason
+            : evidence.reason
       store.settleOperation(actorId, runId, request.operationId, {
         at,
-        outcome: { kind: 'failed', outbound: classified.outbound, code, reason: classifiedReason, retryable: isRetryable(code), auditId: event.id },
+        outcome: { kind: 'failed', outbound: classified.outbound, code, reason, retryable: isRetryable(code), auditId },
       })
       if (classified.outcome === 'not_dispatched') {
-        return { outcome: 'not_dispatched', operationId: request.operationId, inputVersion, outbound: false, code, reason: classifiedReason }
+        return {
+          outcome: 'not_dispatched',
+          operationId: request.operationId,
+          inputVersion,
+          outbound: false,
+          code,
+          reason,
+          ...(runResult.details === undefined ? {} : { details: runResult.details }),
+        }
       }
       return {
         outcome: 'failed',
@@ -392,122 +649,16 @@ export class RuntimeOperationDispatcher implements OperationDispatchPort {
         inputVersion,
         outbound: true,
         code,
-        reason: classifiedReason,
-        elapsedMs: 0,
-        waitMs: 0,
-        auditId: event.id,
-      }
-    }
-
-    if (runResult.ok) {
-      const events = collector.events.length > 0 ? collector.events : [this.#fallbackEvent(tool, args, true, undefined, undefined, recordedAt)]
-      for (const event of events) await this.#appendAuditEvent(auditContext, event, true, runResult.waitMs)
-      const auditId = events[events.length - 1]!.id
-      const summary = typeof runResult.data === 'string' ? runResult.data : JSON.stringify(runResult.data ?? null)
-      const outcome: OperationOutcome = { kind: 'succeeded', outbound: true, auditId }
-      store.settleOperation(actorId, runId, request.operationId, {
-        at: clock(),
-        outcome,
-        result: {
-          summary,
-          ...(runResult.chart === undefined ? {} : { chart: runResult.chart }),
-          elapsedMs: runResult.elapsedMs,
-          waitMs: runResult.waitMs,
-        },
-      })
-      triggerFault(this.#options.faultHooks, 'after_result_before_transcript')
-      return {
-        outcome: 'succeeded',
-        operationId: request.operationId,
-        inputVersion,
-        outbound: true,
-        data: runResult.data,
-        ...(runResult.chart === undefined ? {} : { chart: runResult.chart }),
+        reason,
+        ...(runResult.details === undefined ? {} : { details: runResult.details }),
         elapsedMs: runResult.elapsedMs,
         waitMs: runResult.waitMs,
         auditId,
       }
-    }
-
-    const events = collector.events.length > 0 ? collector.events : [this.#fallbackEvent(tool, args, false, runResult.code, runResult.reason, recordedAt)]
-    const evidence =
-      observation.response !== undefined
-        ? {
-            outbound: observation.called,
-            code: runResult.code,
-            reason: runResult.reason,
-            response: { status: observation.response.status, bodyIsJson: bodyIsJson(observation.response.data), data: observation.response.data },
-            ...(runResult.reason === 'TRANSPORT_ERROR' ? { unknownReason: 'transport_lost' as const } : {}),
-          }
-        : {
-            outbound: observation.called,
-            code: runResult.code,
-            reason: runResult.reason,
-            ...(runResult.reason === 'TRANSPORT_ERROR' || runResult.code === 'TIMEOUT' ? { unknownReason: 'transport_lost' as const } : {}),
-          }
-    const classified = classifyToolDispatchOutcome({
-      toolKind: operation.toolKind,
-      businessFailure: businessFailureOf(tool) as never,
-      result: { ok: false, code: runResult.code, reason: runResult.reason },
-      evidence,
-    })
-    for (const event of events) await this.#appendAuditEvent(auditContext, event, classified.outbound, runResult.waitMs)
-    const auditId = events[events.length - 1]!.id
-    const at = clock()
-    if (classified.outcome === 'unknown') {
-      store.settleOperation(actorId, runId, request.operationId, {
-        at,
-        outcome: { kind: 'unknown', outbound: true, reason: classified.reason, auditId },
-      })
-      return {
-        outcome: 'unknown',
-        operationId: request.operationId,
-        inputVersion,
-        outbound: true,
-        reason: classified.reason,
-        ...(runResult.details === undefined ? {} : { details: runResult.details }),
-        elapsedMs: runResult.elapsedMs,
-        auditId,
+    } finally {
+      if (hostDispatch && attemptId !== undefined) {
+        this.#options.deltaBus?.clearAttempt(actorId, runId, attemptId)
       }
-    }
-    const code =
-      classified.outcome === 'failed' && classified.code !== undefined
-        ? classified.code
-        : classified.outcome === 'not_dispatched'
-          ? classified.code
-          : evidence.code
-    const reason =
-      classified.outcome === 'failed' && classified.reason !== undefined
-        ? classified.reason
-        : classified.outcome === 'not_dispatched'
-          ? classified.reason
-          : evidence.reason
-    store.settleOperation(actorId, runId, request.operationId, {
-      at,
-      outcome: { kind: 'failed', outbound: classified.outbound, code, reason, retryable: isRetryable(code), auditId },
-    })
-    if (classified.outcome === 'not_dispatched') {
-      return {
-        outcome: 'not_dispatched',
-        operationId: request.operationId,
-        inputVersion,
-        outbound: false,
-        code,
-        reason,
-        ...(runResult.details === undefined ? {} : { details: runResult.details }),
-      }
-    }
-    return {
-      outcome: 'failed',
-      operationId: request.operationId,
-      inputVersion,
-      outbound: true,
-      code,
-      reason,
-      ...(runResult.details === undefined ? {} : { details: runResult.details }),
-      elapsedMs: runResult.elapsedMs,
-      waitMs: runResult.waitMs,
-      auditId,
     }
   }
 

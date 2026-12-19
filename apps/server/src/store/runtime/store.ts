@@ -119,6 +119,7 @@ import type {
   RecordToolEvidenceInput,
   ResolveUnknownOperationInput,
   RuntimeAuditView,
+  RuntimeEventsCommittedListener,
   RuntimeRunSubmission,
   RuntimeStore,
   RuntimeStoreLogger,
@@ -892,21 +893,48 @@ class InternalStore implements RuntimeStore {
   readonly #db: DatabaseSync
   readonly #logger: RuntimeStoreLogger | undefined
   readonly #close: () => void
+  readonly #onEventsCommitted: RuntimeEventsCommittedListener | undefined
+  readonly #eventsCommittedListeners = new Set<RuntimeEventsCommittedListener>()
   /** 嵌套事务深度：最外层持 BEGIN/COMMIT，内部公共方法直接复用同一事务。 */
   #writeDepth = 0
   #readDepth = 0
   #closed = false
+  /** 当前最外层写事务涉及且有持久事件提交的 run（commit 成功后一次性通知）。 */
+  #txTouchedRuns: Map<string, { readonly actorId: string; lastSeq: number }> | undefined
 
-  constructor(db: DatabaseSync, logger: RuntimeStoreLogger | undefined, close: () => void) {
+  constructor(db: DatabaseSync, logger: RuntimeStoreLogger | undefined, close: () => void, onEventsCommitted?: RuntimeEventsCommittedListener) {
     this.#db = db
     this.#logger = logger
     this.#close = close
+    this.#onEventsCommitted = onEventsCommitted
   }
 
   close(): void {
     if (this.#closed) return
     this.#closed = true
     this.#close()
+  }
+
+  subscribeEventsCommitted(listener: RuntimeEventsCommittedListener): () => void {
+    this.#eventsCommittedListeners.add(listener)
+    return () => {
+      this.#eventsCommittedListeners.delete(listener)
+    }
+  }
+
+  #notifyEventsCommitted(touched: ReadonlyMap<string, { readonly actorId: string; lastSeq: number }>): void {
+    for (const [runId, info] of touched) {
+      const listeners: RuntimeEventsCommittedListener[] = []
+      if (this.#onEventsCommitted !== undefined) listeners.push(this.#onEventsCommitted)
+      for (const listener of this.#eventsCommittedListeners) listeners.push(listener)
+      for (const listener of listeners) {
+        try {
+          listener(info.actorId, runId, info.lastSeq)
+        } catch {
+          // 唤醒/观察者异常不能影响已提交事务的返回值。
+        }
+      }
+    }
   }
 
   // ------------------------------------------------------------------ infra
@@ -958,9 +986,13 @@ class InternalStore implements RuntimeStore {
       throw error
     }
     this.#writeDepth = 1
+    const touched = new Map<string, { readonly actorId: string; lastSeq: number }>()
+    this.#txTouchedRuns = touched
     try {
       const result = fn()
       db.exec('COMMIT')
+      // B-7：只有最外层事务 COMMIT 成功后才通知（ROLLBACK/嵌套内层不通知）。
+      this.#notifyEventsCommitted(touched)
       return result
     } catch (error) {
       try {
@@ -974,6 +1006,7 @@ class InternalStore implements RuntimeStore {
       throw error
     } finally {
       this.#writeDepth = 0
+      this.#txTouchedRuns = undefined
     }
   }
 
@@ -1105,7 +1138,8 @@ class InternalStore implements RuntimeStore {
       }
       throw new RuntimeStoreError('event_payload_unserializable', 'event payload is not serializable')
     }
-    const row = this.#db.prepare('SELECT last_event_seq FROM runtime_runs WHERE id = ?').get(runId) as unknown as { last_event_seq: number } | undefined
+    const row = this.#db.prepare('SELECT actor_id, last_event_seq FROM runtime_runs WHERE id = ?').get(runId) as unknown as
+      { readonly actor_id: string; readonly last_event_seq: number } | undefined
     if (row === undefined) throw new RuntimeStoreError('not_found', 'run not found', { runId })
     const last = Number(row.last_event_seq)
     const maxRow = this.#db.prepare('SELECT COALESCE(MAX(seq), 0) AS max_seq FROM runtime_events WHERE run_id = ?').get(runId) as unknown as { max_seq: number }
@@ -1117,6 +1151,7 @@ class InternalStore implements RuntimeStore {
       .prepare('INSERT INTO runtime_events (run_id, seq, type, at, payload) VALUES (?, ?, ?, ?, ?)')
       .run(runId, seq, type, at, JSON.stringify(validated.payload))
     this.#db.prepare('UPDATE runtime_runs SET last_event_seq = ? WHERE id = ?').run(seq, runId)
+    this.#txTouchedRuns?.set(runId, { actorId: row.actor_id, lastSeq: seq })
     return runEvent(runId, seq, type, at, validated.payload)
   }
 
@@ -2071,7 +2106,43 @@ class InternalStore implements RuntimeStore {
       this.#writeOutcome(operationId, runId, actorId, 'dispatching', input.outcome, input.result, at, redaction)
       const operation = this.#operationViewById(operationId)
       const event = this.#emitEvent(runId, 'operation.updated', at, { operation })
-      return { operation, event }
+      let followUpEvent: RunEvent | undefined
+      if (input.followUpEvent !== undefined) {
+        if (input.followUpEvent.type !== 'ui.navigate.issued' || input.outcome.kind !== 'succeeded' || op.tool_kind !== 'ui.location') {
+          throw new RuntimeStoreError('invalid_input', 'ui.navigate.issued is only valid for a succeeded ui.location operation')
+        }
+        const payload = input.followUpEvent.payload as unknown
+        if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) {
+          throw new RuntimeStoreError('invalid_input', 'ui.navigate.issued payload must be an object')
+        }
+        const record = payload as Record<string, unknown>
+        const allowedKeys = new Set(['operationId', 'toolCallId', 'route', 'query'])
+        for (const key of Object.keys(record)) {
+          if (!allowedKeys.has(key)) throw new RuntimeStoreError('invalid_input', 'ui.navigate.issued payload contains an unexpected field')
+        }
+        if (record.operationId !== operationId) {
+          throw new RuntimeStoreError('invalid_input', 'ui.navigate.issued payload operationId does not match the settled operation')
+        }
+        const expectedToolCallId = op.tool_call_id ?? undefined
+        if (record.toolCallId !== expectedToolCallId) {
+          throw new RuntimeStoreError('invalid_input', 'ui.navigate.issued payload toolCallId does not match the settled operation')
+        }
+        if (typeof record.route !== 'string' || record.route.length === 0) {
+          throw new RuntimeStoreError('invalid_input', 'ui.navigate.issued payload requires a route')
+        }
+        if (record.query !== undefined) {
+          if (typeof record.query !== 'object' || record.query === null || Array.isArray(record.query)) {
+            throw new RuntimeStoreError('invalid_input', 'ui.navigate.issued payload query must be a plain object')
+          }
+          for (const [key, value] of Object.entries(record.query as Record<string, unknown>)) {
+            if (key.length === 0 || !(typeof value === 'string' || (typeof value === 'number' && Number.isFinite(value)))) {
+              throw new RuntimeStoreError('invalid_input', 'ui.navigate.issued payload query values must be strings or finite numbers')
+            }
+          }
+        }
+        followUpEvent = this.#emitEvent(runId, 'ui.navigate.issued', at, payload)
+      }
+      return followUpEvent === undefined ? { operation, event } : { operation, event, followUpEvent }
     })
   }
 
@@ -3626,7 +3697,7 @@ function closeDbQuietly(db: DatabaseSync): void {
  */
 export function createRuntimeStore(db: DatabaseSync, options: CreateRuntimeStoreOptions = {}): RuntimeStore & WaitInputReplayStore {
   if (options.ensureSchema !== false) ensureRuntimeSchema(db)
-  return new InternalStore(db, options.logger, () => closeDbQuietly(db))
+  return new InternalStore(db, options.logger, () => closeDbQuietly(db), options.onEventsCommitted)
 }
 
 /**
@@ -3652,8 +3723,13 @@ export function openRuntimeStore(path: string, options: OpenRuntimeStoreOptions 
     lock?.release()
     throw error
   }
-  return new InternalStore(db, options.logger, () => {
-    closeDbQuietly(db)
-    lock?.release()
-  })
+  return new InternalStore(
+    db,
+    options.logger,
+    () => {
+      closeDbQuietly(db)
+      lock?.release()
+    },
+    options.onEventsCommitted
+  )
 }

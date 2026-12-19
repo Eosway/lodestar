@@ -19,6 +19,7 @@ import type {
   SessionEntryView,
   ToolChartPayload,
   ToolKind,
+  UiNavigateIssuedView,
   WaitKind,
   WaitView,
 } from '@eosway/lodestar-spec'
@@ -52,11 +53,19 @@ export interface RuntimeStoreLogger {
   warn(fields: RuntimeLogFields, message: string): void
 }
 
+/** B-7：顶层写事务 COMMIT 成功后通知本事务涉及的 (actorId, runId, lastSeq)；回滚不通知。 */
+export type RuntimeEventsCommittedListener = (actorId: string, runId: string, lastSeq: number) => void
+
 export interface CreateRuntimeStoreOptions {
   readonly logger?: RuntimeStoreLogger
   /** 缺省 true：创建 store 时幂等执行 `ensureRuntimeSchema`（只建新表/索引）。 */
   readonly ensureSchema?: boolean
+  /** 仅最外层写事务 COMMIT 成功后同步调用；回调异常不影响已提交结果。 */
+  readonly onEventsCommitted?: RuntimeEventsCommittedListener
 }
+
+/** 兼容别名：构造期事件提交信号选项。 */
+export type RuntimeStoreOptions = CreateRuntimeStoreOptions
 
 export interface OpenRuntimeStoreOptions extends CreateRuntimeStoreOptions {
   readonly busyTimeoutMs?: number
@@ -145,6 +154,8 @@ export interface CreateOperationInput {
 export interface OperationMutationResult {
   readonly operation: OperationView
   readonly event: RunEvent
+  /** 同事务追加的持久事件（如 `ui.navigate.issued`）；无则缺省。 */
+  readonly followUpEvent?: RunEvent
 }
 
 export interface SettleOperationInput {
@@ -154,6 +165,14 @@ export interface SettleOperationInput {
   readonly result?: OperationResultView
   /** 调用方附加的脱敏选项（额外 secretValues/secretKeys）。 */
   readonly redaction?: RedactionMaskOptions
+  /**
+   * 与 Operation 结算同一 `#write` 事务写入的持久页面命令事件。
+   * 仅允许 `ui.navigate.issued`，且只能用于 succeeded 的 `ui.location` 操作。
+   */
+  readonly followUpEvent?: {
+    readonly type: 'ui.navigate.issued'
+    readonly payload: UiNavigateIssuedView
+  }
 }
 
 export type ResolvedOperationOutcome = Exclude<OperationOutcome, { readonly kind: 'unknown' }>
@@ -570,6 +589,8 @@ export interface RuntimeToolEvidenceView {
 export interface RuntimeStore {
   /** 释放连接并归还库锁（幂等）。 */
   close(): void
+  /** 追加“事件已提交”监听器（COMMIT 成功后回调）；返回取消订阅函数。 */
+  subscribeEventsCommitted?(listener: RuntimeEventsCommittedListener): () => void
   // W6b conversations（产品面与内部投影严格分流）
   createConversation(actorId: string, input: CreateConversationInput): ConversationSummary
   listConversations(actorId: string, query?: ListConversationsQuery): ConversationListResponse

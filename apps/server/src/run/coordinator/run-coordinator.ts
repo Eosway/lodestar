@@ -213,6 +213,7 @@ interface DriverRunState {
 const DEFAULT_BUDGETS = { transportRetries: 1, maxModelStepRetries: 1, maxCompressionAttempts: 1 } as const
 const MAX_RETAINED_RUNS = 256
 const CLOSE_WAIT_TIMEOUT_MS = 1000
+
 /** 关闭后禁止后台 job 经 store 代理触发的持久写方法；读方法保持可用。 */
 const CLOSING_BLOCKED_STORE_METHODS = new Set<string>([
   'createRun',
@@ -1335,6 +1336,8 @@ class RuntimeRunCoordinator implements RunCoordinator {
       ...(this.#options.confirmationSecret === undefined ? {} : { confirmationSecret: this.#options.confirmationSecret }),
       resolveApprover: (approverId) => approvers.get(approverId),
       ...(this.#options.faultHooks === undefined ? {} : { faultHooks: this.#options.faultHooks }),
+      ...(this.#options.deltaBus === undefined ? {} : { deltaBus: this.#options.deltaBus }),
+      ...(job.routes === undefined ? {} : { routes: job.routes.map((route) => route.path) }),
     })
     const modelTexts = new Map<string, string>()
     let unknown = false
@@ -1629,6 +1632,24 @@ class RuntimeRunCoordinator implements RunCoordinator {
         clock: this.#now,
       })
       const transport = this.#options.createTransport(job.identity)
+      const deltaBus = this.#options.deltaBus
+      const knownTools = new Map(this.#options.registry.values().map((tool) => [tool.manifest.name, normalizedToolTitle(tool.manifest.title)] as const))
+      const redactingDelta =
+        deltaBus === undefined
+          ? undefined
+          : createRedactingDeltaObserver(deltaBus, actorId, job.runId, () => this.#readRunRedaction(actorId, job.runId), {
+              knownTools,
+            })
+      let driverAttemptId: string | undefined
+      const finishDriverDelta = (): void => {
+        redactingDelta?.flush()
+        const attemptIds = new Set<string>()
+        const resolved = driverAttemptId ?? redactingDelta?.currentAttemptId()
+        if (resolved !== undefined) attemptIds.add(resolved)
+        const observed = redactingDelta?.currentAttemptId()
+        if (observed !== undefined) attemptIds.add(observed)
+        for (const attempt of attemptIds) deltaBus?.clearAttempt(actorId, job.runId, attempt)
+      }
       const dispatcherOptions: RuntimeOperationDispatcherOptions = {
         store: jobStore,
         actorId,
@@ -1643,6 +1664,8 @@ class RuntimeRunCoordinator implements RunCoordinator {
         ...(this.#options.confirmationSecret === undefined ? {} : { confirmationSecret: this.#options.confirmationSecret }),
         ...(this.#options.faultHooks === undefined ? {} : { faultHooks: this.#options.faultHooks }),
         ...(job.routes === undefined ? {} : { routes: job.routes.map((route) => route.path) }),
+        ...(deltaBus === undefined ? {} : { deltaBus }),
+        ...(redactingDelta === undefined ? {} : { resolveAttemptId: (toolCallId?: string) => redactingDelta.resolveAttemptId(toolCallId) }),
         onContext: () => {
           state.dispatchedCount += 1
         },
@@ -1651,9 +1674,6 @@ class RuntimeRunCoordinator implements RunCoordinator {
       const factPort = this.#createFactPort(job, projectionConversationId, boundary, state, trace)
 
       trace.driverRuns += 1
-      const deltaBus = this.#options.deltaBus
-      const redactingDelta =
-        deltaBus === undefined ? undefined : createRedactingDeltaObserver(deltaBus, actorId, job.runId, () => this.#readRunRedaction(actorId, job.runId))
       let result: AgentSliceResult
       try {
         // attemptId 由 runtime driver 按每次调用内部生成并回传到瞬态帧；协调器只提供 assistantEntryId。
@@ -1671,10 +1691,11 @@ class RuntimeRunCoordinator implements RunCoordinator {
           ...(this.#options.thinkingLevel === undefined ? {} : { thinkingLevel: this.#options.thinkingLevel }),
         }
         result = await this.#driver.run(driverCommand)
+        driverAttemptId = result.attemptId ?? redactingDelta?.currentAttemptId()
         if (this.#closing) return this.#closingView(actorId, job.runId)
       } catch (error) {
         if (this.#closing) return this.#closingView(actorId, job.runId)
-        redactingDelta?.flush()
+        finishDriverDelta()
         await factPort.settled().catch(() => undefined)
         if (this.#closing) return this.#closingView(actorId, job.runId)
         if (signalAborted(job.signal)) return this.#cancelRun(actorId, job.runId)
@@ -1684,14 +1705,14 @@ class RuntimeRunCoordinator implements RunCoordinator {
         await factPort.settled()
       } catch (error) {
         if (this.#closing) return this.#closingView(actorId, job.runId)
-        redactingDelta?.flush()
+        finishDriverDelta()
         return this.#failRun(actorId, job.runId, 'INTERNAL', `fact processing failed: ${messageOf(error)}`)
       }
 
       if (this.#closing) return this.#closingView(actorId, job.runId)
       // H-02-r2：无工具/错误/完成等路径此时 secret 登记已完成；host_required 要等 #handleWaitBatch
       // 在一个事务里创建 Operation/等待并补登记 secretFieldPaths 之后才能 flush。
-      if (!state.hostRequired) redactingDelta?.flush()
+      if (!state.hostRequired) finishDriverDelta()
       if (result.status === 'aborted' || signalAborted(job.signal)) return this.#cancelRun(actorId, job.runId)
       const afterDriverRun = store.getRun(actorId, job.runId)
       if (afterDriverRun.cancelRequestedAt !== undefined && !state.unknown) return this.#cancelRun(actorId, job.runId)
@@ -1715,7 +1736,7 @@ class RuntimeRunCoordinator implements RunCoordinator {
       }
       if (state.hostRequired) {
         const flushDelta = (): void => {
-          redactingDelta?.flush()
+          finishDriverDelta()
         }
         try {
           if (boundary.hostPlan?.kind === 'invalid') {
@@ -1771,6 +1792,7 @@ class RuntimeRunCoordinator implements RunCoordinator {
   #projectionConfig(job: InternalJob): ProjectionConfig {
     const toolLoadout = this.#options.registry.values().map((tool) => ({
       name: tool.manifest.name,
+      ...(typeof tool.manifest.title === 'string' && tool.manifest.title.length > 0 ? { title: tool.manifest.title } : {}),
       kind: tool.manifest.kind,
       description: tool.manifest.description,
       parameters: tool.manifest.inputSchema,
@@ -2135,4 +2157,34 @@ function modelTextForOperation(operation: OperationView): string {
     case 'unknown':
       return JSON.stringify({ outcome: 'unknown', outbound: true, reason: outcome.reason })
   }
+}
+
+function isTitleControlCodePoint(codePoint: number): boolean {
+  return (
+    codePoint <= 0x1f ||
+    codePoint === 0x7f ||
+    (codePoint >= 0x80 && codePoint <= 0x9f) ||
+    codePoint === 0x00ad ||
+    (codePoint >= 0x200b && codePoint <= 0x200f) ||
+    codePoint === 0x2028 ||
+    codePoint === 0x2029 ||
+    (codePoint >= 0x202a && codePoint <= 0x202e) ||
+    codePoint === 0x2060 ||
+    (codePoint >= 0x2066 && codePoint <= 0x206f) ||
+    codePoint === 0xfeff
+  )
+}
+
+/** 与 runtime driver 对 tool.call.generated 权威标题的规范化保持一致（同源规则本地独立实现）。 */
+function normalizedToolTitle(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  let singleLine = ''
+  for (const character of raw) {
+    const codePoint = character.codePointAt(0) ?? 0
+    singleLine += isTitleControlCodePoint(codePoint) ? ' ' : character
+  }
+  const normalized = singleLine.replace(/\s+/g, ' ').trim()
+  if (normalized.length === 0) return undefined
+  const bounded = Array.from(normalized).slice(0, 40).join('').trimEnd()
+  return bounded.length === 0 ? undefined : bounded
 }

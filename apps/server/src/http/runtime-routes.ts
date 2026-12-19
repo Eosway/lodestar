@@ -8,7 +8,15 @@ import type { RuntimeStore } from '../store/runtime/index.js'
 import { RuntimeStoreError } from '../store/runtime/errors.js'
 import { triggerFault, type RuntimeFaultHooks } from '../run/fault-hooks.js'
 import { WaitService, WaitServiceError } from '../run/waits/wait-service.js'
-import { MAX_SSE_DELTA_FRAME_BYTES, measureMessageDeltaEventBytes, serializeMessageDeltaEvent, type DeltaBus } from '../run/delta-bus.js'
+import {
+  MAX_SSE_DELTA_FRAME_BYTES,
+  MAX_SSE_PENDING_BYTES,
+  MAX_SSE_PENDING_FRAMES,
+  serializeTransientEvent,
+  type DeltaBus,
+  type DeltaChannel,
+  type DeltaChannelReservation,
+} from '../run/delta-bus.js'
 import type { ServerLogger } from '../logging.js'
 import type { TransientDeltaFrame } from '@eosway/lodestar-spec'
 import {
@@ -482,7 +490,7 @@ export function createRuntimeHttpServer(options: RuntimeHttpOptions): FastifyIns
       reply.code(400).send({ error: 'invalid_after' })
       return
     }
-    let cursor = headerCursor ?? queryCursor ?? 0
+    const cursor = headerCursor ?? queryCursor ?? 0
     reply.hijack()
     const raw = reply.raw
     raw.writeHead(200, {
@@ -493,80 +501,220 @@ export function createRuntimeHttpServer(options: RuntimeHttpOptions): FastifyIns
     })
     raw.flushHeaders?.()
     let closed = false
-    const heartbeat = setInterval(() => {
-      if (!closed) raw.write(': ping\n\n')
-    }, heartbeatMs)
+    let overflowScheduled = false
+    let backpressured = false
     let unsubscribe: (() => void) | undefined
-    const stop = (): void => {
-      if (closed && raw.writableEnded) return
-      closed = true
-      streamClosers.delete(stop)
-      clearInterval(heartbeat)
-      unsubscribe?.()
-      if (!raw.writableEnded) raw.end()
-      raw.socket?.end()
-    }
-    streamClosers.add(stop)
-    request.raw.on('close', () => {
-      closed = true
-      streamClosers.delete(stop)
-      clearInterval(heartbeat)
-      unsubscribe?.()
-    })
-    const MAX_DELTA_FRAMES = 256
-    const MAX_DELTA_BYTES = MAX_SSE_DELTA_FRAME_BYTES
-    const deltaQueue: Array<{ readonly frame: TransientDeltaFrame; readonly bytes: number }> = []
+    let heartbeat: ReturnType<typeof setInterval> | undefined
+    const abortController = new AbortController()
+    const drainResolvers: Array<() => void> = []
+    const deltaQueue: Array<{ readonly frame: TransientDeltaFrame; readonly data: string; readonly bytes: number }> = []
     let deltaQueuedBytes = 0
+    let reservedBytes = 0
+    let reservedFrames = 0
+    const pendingBytes = (): number => deltaQueuedBytes + reservedBytes + Math.max(0, raw.writableLength ?? 0)
+    const pendingFrames = (): number => deltaQueue.length + reservedFrames
+
+    const writeChunk = (data: string): boolean => {
+      if (closed || raw.writableEnded || raw.destroyed) return false
+      try {
+        if (!raw.write(data)) backpressured = true
+        return true
+      } catch {
+        return false
+      }
+    }
+
     const drainDeltas = (): void => {
-      while (deltaQueue.length > 0 && !closed && !raw.writableEnded) {
+      while (!closed && !backpressured && !raw.writableEnded && !raw.destroyed && deltaQueue.length > 0) {
         const item = deltaQueue.shift()
         if (item === undefined) break
         deltaQueuedBytes -= item.bytes
-        raw.write(serializeMessageDeltaEvent(item.frame))
+        if (!writeChunk(item.data)) {
+          scheduleOverflowClose()
+          break
+        }
       }
     }
-    if (options.deltaBus !== undefined) {
-      unsubscribe = options.deltaBus.subscribe(identity.actor.id, runId, (frame) => {
-        if (closed || raw.writableEnded) return
-        const bytes = measureMessageDeltaEventBytes(frame)
-        if (bytes > MAX_DELTA_BYTES) return
-        while (deltaQueue.length > 0 && (deltaQueue.length >= MAX_DELTA_FRAMES || deltaQueuedBytes + bytes > MAX_DELTA_BYTES)) {
-          const dropped = deltaQueue.shift()
-          if (dropped !== undefined) deltaQueuedBytes -= dropped.bytes
-        }
-        if (deltaQueue.length >= MAX_DELTA_FRAMES || deltaQueuedBytes + bytes > MAX_DELTA_BYTES) return
-        deltaQueue.push({ frame, bytes })
-        deltaQueuedBytes += bytes
-        // B-69：同一条 final 消息可能连续发布多个合规分块；立即排空使每连接队列仍受字节/帧数上限约束，
-        // 又不会因单次 flush 的多个分块总字节超过队列容量而丢掉前序分块。
-        drainDeltas()
+
+    const wakeDrain = (): void => {
+      if (closed) return
+      backpressured = false
+      drainDeltas()
+      if (backpressured) return
+      while (drainResolvers.length > 0) drainResolvers.shift()?.()
+    }
+    raw.on('drain', wakeDrain)
+
+    const awaitDrain = (): Promise<void> => {
+      if (!backpressured || closed) return Promise.resolve()
+      return new Promise<void>((resolve) => {
+        drainResolvers.push(resolve)
       })
+    }
+
+    function scheduleOverflowClose(): void {
+      if (overflowScheduled || closed) return
+      overflowScheduled = true
+      queueMicrotask(() => {
+        overflowScheduled = false
+        if (closed) return
+        cleanup(true)
+      })
+    }
+
+    function cleanup(forceDestroy = false): void {
+      if (closed) return
+      closed = true
+      streamClosers.delete(stop)
+      if (heartbeat !== undefined) clearInterval(heartbeat)
+      heartbeat = undefined
+      unsubscribe?.()
+      unsubscribe = undefined
+      abortController.abort()
+      raw.off('drain', wakeDrain)
+      while (drainResolvers.length > 0) drainResolvers.shift()?.()
+      deltaQueue.length = 0
+      deltaQueuedBytes = 0
+      if (forceDestroy) raw.destroy()
+      else {
+        if (!raw.writableEnded) raw.end()
+        raw.socket?.end()
+      }
+    }
+
+    const stop = (): void => cleanup(false)
+    streamClosers.add(stop)
+    request.raw.on('close', () => cleanup(false))
+
+    const enqueueTransient = (frame: TransientDeltaFrame, bytes: number): boolean => {
+      if (closed || raw.writableEnded || raw.destroyed) return false
+      if (bytes > MAX_SSE_DELTA_FRAME_BYTES) return false
+      if (pendingFrames() >= MAX_SSE_PENDING_FRAMES) return false
+      if (pendingBytes() + bytes > MAX_SSE_PENDING_BYTES) return false
+      const data = serializeTransientEvent(frame)
+      const actualBytes = Buffer.byteLength(data, 'utf8')
+      if (actualBytes !== bytes || actualBytes > MAX_SSE_DELTA_FRAME_BYTES) return false
+      deltaQueue.push({ frame, data, bytes: actualBytes })
+      deltaQueuedBytes += actualBytes
+      drainDeltas()
+      return true
+    }
+
+    const channel: DeltaChannel = {
+      deliver: (frame, bytes) => enqueueTransient(frame, bytes),
+      reserve: (bytes): DeltaChannelReservation | undefined => {
+        if (closed || raw.writableEnded || raw.destroyed) return undefined
+        if (bytes > MAX_SSE_DELTA_FRAME_BYTES) return undefined
+        if (pendingFrames() >= MAX_SSE_PENDING_FRAMES) return undefined
+        if (pendingBytes() + bytes > MAX_SSE_PENDING_BYTES) return undefined
+        reservedBytes += bytes
+        reservedFrames += 1
+        let active = true
+        return {
+          commit: (frame, commitBytes) => {
+            if (!active) return
+            active = false
+            reservedBytes = Math.max(0, reservedBytes - bytes)
+            reservedFrames = Math.max(0, reservedFrames - 1)
+            if (!enqueueTransient(frame, commitBytes)) scheduleOverflowClose()
+          },
+          cancel: () => {
+            if (!active) return
+            active = false
+            reservedBytes = Math.max(0, reservedBytes - bytes)
+            reservedFrames = Math.max(0, reservedFrames - 1)
+          },
+        }
+      },
+      // 已通过 attempt-active 校验并入队的瞬态帧必须按序送达（B-69 大消息分块在背压下同样不得丢失）；
+      // attempt 结束后仅由总线拒绝新的迟到发布，连接关闭/溢出时统一丢弃未发队列。
+      clearAttempt: () => {},
+      overflow: () => scheduleOverflowClose(),
+    }
+
+    if (options.deltaBus !== undefined) {
+      unsubscribe = options.deltaBus.subscribeChannel(identity.actor.id, runId, channel)
+    }
+    heartbeat = setInterval(() => {
+      if (closed || backpressured || raw.writableEnded || raw.destroyed) return
+      try {
+        if (!raw.write(': ping\n\n')) backpressured = true
+      } catch {
+        scheduleOverflowClose()
+      }
+    }, heartbeatMs)
+
+    let currentCursor = cursor
+    let catchUpTarget: number | undefined
+    let streamReady = false
+    const sendStreamReady = (): void => {
+      const payload = JSON.stringify({ v: 2, type: 'stream-ready', runId })
+      if (!writeChunk(`event: stream-ready\ndata: ${payload}\n\n`)) scheduleOverflowClose()
+      streamReady = true
     }
     try {
       for (;;) {
-        if (closed) break
+        if (closed || raw.writableEnded || raw.destroyed) break
         drainDeltas()
-        const page = options.store.readRunEventsSnapshot(identity.actor.id, runId, { afterSeq: cursor, limit: 200 })
+        if (backpressured) {
+          await awaitDrain()
+          continue
+        }
+        if (!streamReady && catchUpTarget !== undefined && currentCursor >= catchUpTarget) {
+          sendStreamReady()
+          continue
+        }
+        const version = options.deltaBus?.eventVersion(identity.actor.id, runId)
+        const limit = !streamReady && catchUpTarget !== undefined ? Math.min(200, Math.max(1, catchUpTarget - currentCursor)) : 200
+        const page = options.store.readRunEventsSnapshot(identity.actor.id, runId, { afterSeq: currentCursor, limit })
+        if (catchUpTarget === undefined) catchUpTarget = page.lastEventSeq
+        let interrupted = false
         for (const event of page.events) {
-          raw.write(`id: ${event.seq}\nevent: run-event\ndata: ${JSON.stringify(event)}\n\n`)
-          cursor = event.seq
+          if (closed || raw.writableEnded || raw.destroyed) {
+            interrupted = true
+            break
+          }
+          if (backpressured) await awaitDrain()
+          if (closed || raw.writableEnded || raw.destroyed) {
+            interrupted = true
+            break
+          }
+          drainDeltas()
+          if (backpressured) await awaitDrain()
+          if (closed || raw.writableEnded || raw.destroyed) {
+            interrupted = true
+            break
+          }
+          if (!writeChunk(`id: ${event.seq}\nevent: run-event\ndata: ${JSON.stringify(event)}\n\n`)) {
+            scheduleOverflowClose()
+            interrupted = true
+            break
+          }
+          currentCursor = event.seq
           triggerFault(options.faultHooks, 'outbox_mid_delivery')
         }
+        if (interrupted) continue
         drainDeltas()
+        if (backpressured) await awaitDrain()
+        if (closed || raw.writableEnded || raw.destroyed) break
         const terminal = page.run.status === 'completed' || page.run.status === 'failed' || page.run.status === 'cancelled'
-        if (terminal && cursor >= page.lastEventSeq && page.events.length < 200) {
+        if (streamReady && terminal && currentCursor >= page.lastEventSeq && page.events.length < 200) {
           triggerFault(options.faultHooks, 'outbox_after_delivery')
           break
         }
-        await new Promise((resolve) => setTimeout(resolve, pollMs))
+        if (currentCursor < page.lastEventSeq || page.events.length === 200) continue
+        if (streamReady) {
+          if (options.deltaBus !== undefined) {
+            await options.deltaBus.waitForEvents(identity.actor.id, runId, version ?? 0, 1000, abortController.signal)
+          } else {
+            await new Promise((resolve) => setTimeout(resolve, pollMs))
+          }
+        }
       }
     } catch {
       // 连接/读取失败直接结束流，不发送半截帧。
     } finally {
-      clearInterval(heartbeat)
-      unsubscribe?.()
-      streamClosers.delete(stop)
-      if (!raw.writableEnded) raw.end()
+      cleanup(false)
     }
   })
 

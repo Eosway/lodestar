@@ -136,6 +136,9 @@ export async function compose(input: ComposeInput): Promise<Composed> {
   const service = createModelService(settings.model)
   const streamFn = runtime.streamFn ?? service.streamFn
   const deltaBus = new DeltaBus()
+  const unsubscribeEventsCommitted = runtimeStore.subscribeEventsCommitted?.((actorId, runId, lastSeq) => {
+    deltaBus.notifyEventsCommitted(actorId, runId, lastSeq)
+  })
 
   const coordinatorOptions: RunCoordinatorOptions = {
     store: runtimeStore,
@@ -230,6 +233,11 @@ export async function compose(input: ComposeInput): Promise<Composed> {
       }
       try {
         await app.close()
+      } catch (error) {
+        failure ??= error
+      }
+      try {
+        unsubscribeEventsCommitted?.()
       } catch (error) {
         failure ??= error
       }

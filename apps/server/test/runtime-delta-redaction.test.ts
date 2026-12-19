@@ -17,7 +17,7 @@ const MESSAGE = 'entry_assistant_h02'
 const LONG_PIN = 'A1B2C3D4E5F6G7H8I9J0KLMNOPQRSTUVWXYZ'
 
 interface Harness {
-  readonly frames: TransientDeltaFrame[]
+  readonly frames: Array<Extract<TransientDeltaFrame, { type: 'message.delta' }>>
   readonly bus: DeltaBus
   readonly feed: (text: string) => void
   readonly flush: () => void
@@ -26,8 +26,10 @@ interface Harness {
 
 function harness(redaction?: RedactionMaskOptions | (() => RedactionMaskOptions)): Harness {
   const bus = new DeltaBus()
-  const frames: TransientDeltaFrame[] = []
-  bus.subscribe(ACTOR, RUN, (frame) => frames.push(frame))
+  const frames: Array<Extract<TransientDeltaFrame, { type: 'message.delta' }>> = []
+  bus.subscribe(ACTOR, RUN, (frame) => {
+    if (frame.type === 'message.delta') frames.push(frame)
+  })
   const observer = createRedactingDeltaObserver(bus, ACTOR, RUN, redaction)
   return {
     frames,

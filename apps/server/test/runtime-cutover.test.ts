@@ -1149,7 +1149,9 @@ describe('W5 fix-1: assistant identity, bounded close, run-level redaction and H
     })
     const runId = 'run_ids_rounds'
     const frames: Array<{ readonly messageId: string; readonly text: string; readonly attemptId?: string }> = []
-    const unsubscribe = composed.deltaBus.subscribe(ACTOR, runId, (frame) => frames.push(frame))
+    const unsubscribe = composed.deltaBus.subscribe(ACTOR, runId, (frame) => {
+      if (frame.type === 'message.delta') frames.push(frame)
+    })
     try {
       const submitted = composed.coordinator.submit({
         idempotencyKey: 'w41-cutover-1',
@@ -1226,7 +1228,9 @@ describe('W5 fix-1: assistant identity, bounded close, run-level redaction and H
     })
     const runId = 'run_ids_retry'
     const frames: Array<{ readonly messageId: string; readonly text: string; readonly attemptId?: string }> = []
-    const unsubscribe = composed.deltaBus.subscribe(ACTOR, runId, (frame) => frames.push(frame))
+    const unsubscribe = composed.deltaBus.subscribe(ACTOR, runId, (frame) => {
+      if (frame.type === 'message.delta') frames.push(frame)
+    })
     try {
       const submitted = composed.coordinator.submit({
         idempotencyKey: 'w41-cutover-2',
@@ -1326,7 +1330,9 @@ describe('W5 fix-1: assistant identity, bounded close, run-level redaction and H
     })
     const runId = 'run_secret_echo'
     const frames: Array<{ readonly messageId: string; readonly text: string }> = []
-    const unsubscribe = composed.deltaBus.subscribe(ACTOR, runId, (frame) => frames.push(frame))
+    const unsubscribe = composed.deltaBus.subscribe(ACTOR, runId, (frame) => {
+      if (frame.type === 'message.delta') frames.push(frame)
+    })
     try {
       const submitted = composed.coordinator.submit({
         idempotencyKey: 'w41-cutover-3',
