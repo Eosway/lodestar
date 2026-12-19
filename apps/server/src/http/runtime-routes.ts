@@ -45,10 +45,35 @@ function sendError(reply: FastifyReply, error: unknown): void {
   }
   if (error instanceof WaitServiceError) {
     const payload = wireErrorPayload(error.code)
+    if (error.code === 'invalid_wait_input' && isStructuredWaitInputDetails(error.details)) {
+      reply.code(error.status).send({ error: 'invalid_wait_input', details: error.details })
+      return
+    }
     reply.code(error.status).send(payload)
     return
   }
   reply.code(500).send({ code: 'INTERNAL', message: 'internal error' })
+}
+
+function isStructuredWaitInputDetails(
+  details: unknown
+): details is { missing: readonly string[]; errors: readonly { path: string; message: string; keyword?: string }[] } {
+  if (typeof details !== 'object' || details === null || Array.isArray(details)) return false
+  const value = details as { missing?: unknown; errors?: unknown }
+  return (
+    Array.isArray(value.missing) &&
+    value.missing.every((item) => typeof item === 'string') &&
+    Array.isArray(value.errors) &&
+    value.errors.every(
+      (item) =>
+        typeof item === 'object' &&
+        item !== null &&
+        !Array.isArray(item) &&
+        typeof (item as { path?: unknown }).path === 'string' &&
+        typeof (item as { message?: unknown }).message === 'string' &&
+        ((item as { keyword?: unknown }).keyword === undefined || typeof (item as { keyword?: unknown }).keyword === 'string')
+    )
+  )
 }
 
 /** 显式列出路由级错误码字面量，供 check-wire-codes 守卫采集并与客户端表对齐。 */

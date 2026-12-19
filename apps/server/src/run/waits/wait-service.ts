@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 
 import type { Actor, ToolRegistry } from '@eosway/lodestar-runtime'
-import type { DecisionView, InputSubmissionView, RouteHint, RunSnapshot, RunView, WaitListResponse } from '@eosway/lodestar-spec'
+import type { DecisionView, InvalidWaitInputDetails, InputSubmissionView, RouteHint, RunSnapshot, RunView, WaitListResponse } from '@eosway/lodestar-spec'
 
 import type { RequestIdentity } from '../../identity.js'
 import {
@@ -14,6 +14,7 @@ import {
 } from '../../store/runtime/index.js'
 import { triggerFault, type RuntimeFaultHooks } from '../fault-hooks.js'
 import { buildInputWaitForm } from './wait-form.js'
+import { normalizeInputCheck } from './wait-input-errors.js'
 import type { WaitInputReplayStore } from '../../store/runtime/store.js'
 
 export type WaitWireErrorCode =
@@ -47,9 +48,9 @@ export type WaitWireErrorCode =
 export class WaitServiceError extends Error {
   readonly code: WaitWireErrorCode
   readonly status: number
-  readonly details: Readonly<Record<string, string | number | boolean>> | undefined
+  readonly details: Readonly<Record<string, string | number | boolean>> | InvalidWaitInputDetails | undefined
 
-  constructor(code: WaitWireErrorCode, status: number, details?: Readonly<Record<string, string | number | boolean>>) {
+  constructor(code: WaitWireErrorCode, status: number, details?: Readonly<Record<string, string | number | boolean>> | InvalidWaitInputDetails) {
     super(code)
     this.name = 'WaitServiceError'
     this.code = code
@@ -249,7 +250,10 @@ export class WaitService {
       ])
       if (!translatable.has(error.code)) throw error
       const mapped = wireStatusFor(error.code)
-      throw new WaitServiceError(mapped.wire, mapped.status, error.details)
+      if (error.code === 'invalid_wait_input' && error.waitInputDetails !== undefined) {
+        throw new WaitServiceError(mapped.wire, mapped.status, error.waitInputDetails)
+      }
+      throw new WaitServiceError(mapped.wire, mapped.status, error.details as Readonly<Record<string, string | number | boolean>> | undefined)
     }
     throw error
   }
@@ -440,35 +444,48 @@ export class WaitService {
 
     // M-05：服务端重新校验合并后的完整入参，绝不让客户端自报 operationStatus，也绝不把校验异常吞成成功默认。
     const tool = this.#options.registry.get(operation.toolName)
-    if (tool === undefined) throw new WaitServiceError('invalid_wait_input', 400, { reason: 'tool_unavailable' })
-    if (typeof tool.validateInput !== 'function') throw new WaitServiceError('invalid_wait_input', 400, { reason: 'validator_unavailable' })
+    if (tool === undefined) throw new WaitServiceError('invalid_wait_input', 400)
+    if (typeof tool.validateInput !== 'function') throw new WaitServiceError('invalid_wait_input', 400)
     let base: Record<string, unknown>
     try {
       base = this.#options.store.readOperationExecutionArgs(actorId, runId, operation.id)
     } catch {
-      throw new WaitServiceError('invalid_wait_input', 400, { reason: 'arguments_unavailable' })
+      throw new WaitServiceError('invalid_wait_input', 400)
     }
     let merged: Record<string, unknown>
     try {
       merged = mergeOperationArgs(base, values)
     } catch {
-      throw new WaitServiceError('invalid_wait_input', 400, { reason: 'arguments_merge_failed' })
+      throw new WaitServiceError('invalid_wait_input', 400)
     }
-    let check: ReturnType<NonNullable<typeof tool.validateInput>>
+    let rawCheck: unknown
     try {
-      check = tool.validateInput(merged)
+      rawCheck = tool.validateInput(merged)
     } catch {
-      throw new WaitServiceError('invalid_wait_input', 400, { reason: 'validator_failed' })
+      throw new WaitServiceError('invalid_wait_input', 400)
     }
-    if (typeof check !== 'object' || check === null || typeof check.ok !== 'boolean') {
-      throw new WaitServiceError('invalid_wait_input', 400, { reason: 'validator_contract' })
+    let check: ReturnType<typeof normalizeInputCheck>
+    try {
+      check = normalizeInputCheck(rawCheck)
+    } catch {
+      throw new WaitServiceError('invalid_wait_input', 400)
     }
-    const missing: readonly string[] = check.ok ? [] : (check.missing ?? [])
-    const validationErrors: readonly string[] = check.ok ? [] : (check.errors ?? [])
+    if (!check.ok && check.errors.length === 0 && check.missing.length === 0) {
+      throw new WaitServiceError('invalid_wait_input', 400)
+    }
+    const missing: readonly string[] = check.ok ? [] : check.missing
+    const schemaErrors: readonly InvalidWaitInputDetails['errors'][number][] = check.ok ? [] : check.errors
     const needsApproval = tool.manifest.confirmation?.required === true
     const secretFieldPaths = deriveSecretFieldPaths(tool.manifest.inputSchema)
-    const operationStatus: 'awaiting_input' | 'awaiting_approval' | 'ready' = !check.ok ? 'awaiting_input' : needsApproval ? 'awaiting_approval' : 'ready'
-    const nextWait = this.#nextWaitInput(runId, operation.id, tool, operationStatus, missing)
+    const hasSchemaErrors = schemaErrors.length > 0
+    const operationStatus: 'awaiting_input' | 'awaiting_approval' | 'ready' = hasSchemaErrors
+      ? 'awaiting_input'
+      : !check.ok
+        ? 'awaiting_input'
+        : needsApproval
+          ? 'awaiting_approval'
+          : 'ready'
+    const nextWait = hasSchemaErrors ? undefined : this.#nextWaitInput(runId, operation.id, tool, operationStatus, missing)
 
     let result: ReturnType<RuntimeStore['submitWaitInput']>
     try {
@@ -480,7 +497,7 @@ export class WaitService {
         submittedAt: this.#now(),
         operationStatus,
         ...(missing.length === 0 ? {} : { missing }),
-        ...(validationErrors.length === 0 ? {} : { validationErrors }),
+        ...(schemaErrors.length === 0 ? {} : { schemaErrors }),
         needsApproval,
         ...(secretFieldPaths.length === 0 ? {} : { secretFieldPaths }),
         ...(nextWait === undefined ? {} : { nextWait }),

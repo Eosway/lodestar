@@ -1477,6 +1477,7 @@ describe('runtime store: W3W4 fix-1 atomic waits and replay order', () => {
       codeOf(() =>
         store.submitWaitInput(ACTOR, 'run_1', 'wait_run_1', {
           operationStatus: 'awaiting_input',
+          missing: ['pin'],
           submissionId: 'inp_bad',
           idempotencyKey: 'op_1',
           inputVersion: 1,
@@ -1501,6 +1502,7 @@ describe('runtime store: W3W4 fix-1 atomic waits and replay order', () => {
 
     const submitted = store.submitWaitInput(ACTOR, 'run_1', 'wait_run_1', {
       operationStatus: 'awaiting_input',
+      missing: ['pin'],
       submissionId: 'inp_1',
       idempotencyKey: 'op_1',
       inputVersion: 1,
@@ -3002,9 +3004,35 @@ describe('runtime store: input waits, submissions and idempotency', () => {
     }
   })
 
-  it('keeps the operation awaiting_input when revalidation still reports missing fields', () => {
+  it('rejects structured schema errors atomically and still advances only for missing-only revalidation', () => {
     seedInputOp()
     openInput()
+    const eventsBefore = store.readRunEvents(ACTOR, 'run_1', { limit: 100 }).lastEventSeq
+    let failed: unknown
+    try {
+      store.submitWaitInput(ACTOR, 'run_1', 'wait_1', {
+        submissionId: 'inp_bad',
+        inputVersion: 1,
+        values: { reportId: 'r1' },
+        submittedAt: T2,
+        operationStatus: 'awaiting_input',
+        missing: ['password'],
+        schemaErrors: [{ path: '/password', message: '长度低于允许下限', keyword: 'minLength' }],
+      })
+    } catch (error) {
+      failed = error
+    }
+    expect(failed).toMatchObject({
+      code: 'invalid_wait_input',
+      waitInputDetails: {
+        missing: ['password'],
+        errors: [{ path: '/password', message: '长度低于允许下限', keyword: 'minLength' }],
+      },
+    })
+    expect(store.getOperation(ACTOR, 'run_1', 'op_1')).toMatchObject({ status: 'awaiting_input', inputVersion: 1 })
+    expect(store.getWait(ACTOR, 'run_1', 'wait_1')).toMatchObject({ status: 'open', inputVersion: 1 })
+    expect(store.readRunEvents(ACTOR, 'run_1', { limit: 100 }).lastEventSeq).toBe(eventsBefore)
+
     const submitted = store.submitWaitInput(ACTOR, 'run_1', 'wait_1', {
       submissionId: 'inp_1',
       inputVersion: 1,
@@ -3012,11 +3040,10 @@ describe('runtime store: input waits, submissions and idempotency', () => {
       submittedAt: T2,
       operationStatus: 'awaiting_input',
       missing: ['password'],
-      validationErrors: ['password: required'],
     })
     expect(submitted.submission.operationStatus).toBe('awaiting_input')
     expect(submitted.submission.missing).toEqual(['password'])
-    expect(submitted.submission.validationErrors).toEqual(['password: required'])
+    expect(submitted.submission).not.toHaveProperty('validationErrors')
     expect(submitted.operation.status).toBe('awaiting_input')
     expect(submitted.operation.inputVersion).toBe(2)
     // 新版本上重新开新等待，绑定 version 2

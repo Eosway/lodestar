@@ -5,7 +5,7 @@
  * 仅经 `store/index.ts` 增量导出；包根导出面（export-surface.test.ts）保持不变。
  */
 export { RuntimeStoreError } from './errors.js'
-export type { RuntimeStoreErrorCode, RuntimeStoreErrorDetails } from './errors.js'
+export type { RuntimeStoreErrorCode, RuntimeStoreErrorDetails, RuntimeWaitInputDetails } from './errors.js'
 export { createRuntimeStore, openRuntimeStore } from './store.js'
 export type { WaitInputReplayStore } from './store.js'
 export {

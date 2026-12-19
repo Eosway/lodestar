@@ -635,7 +635,6 @@ function decisionView(row: DecisionRow): DecisionView {
 /** 白名单 InputSubmissionView：不含 runId。 */
 function submissionView(row: SubmissionRow): InputSubmissionView {
   const missing = parseJsonColumn<readonly string[]>(row.missing_json)
-  const validationErrors = parseJsonColumn<readonly string[]>(row.validation_errors_json)
   return {
     id: row.id,
     waitId: row.wait_id,
@@ -643,7 +642,6 @@ function submissionView(row: SubmissionRow): InputSubmissionView {
     inputVersion: Number(row.input_version),
     operationStatus: row.operation_status as 'awaiting_input' | 'awaiting_approval' | 'ready',
     ...(missing === undefined ? {} : { missing }),
-    ...(validationErrors === undefined ? {} : { validationErrors }),
     submittedAt: row.submitted_at,
     submittedBy: row.submitted_by,
   }
@@ -2297,10 +2295,10 @@ class InternalStore implements RuntimeStore {
     })
   }
 
-  /** N3 body/header 形态校验（输入版本、表单值白名单、幂等键形态与归属），返回规范化 body 摘要。 */
-  #validateWaitInputBody(wait: WaitRow, inputVersion: unknown, values: unknown, idempotencyKey: string | undefined, operationId: string): string {
-    if (typeof inputVersion !== 'number' || !Number.isInteger(inputVersion) || inputVersion < 1) {
-      throw new RuntimeStoreError('invalid_wait_input', 'inputVersion must be a positive integer')
+  /** N3 body/header 形态校验（输入版本、values 形态、幂等键形态与归属），返回规范化 body 摘要；字段白名单延后到状态检查之后。 */
+  #validateWaitInputBody(_wait: WaitRow, inputVersion: unknown, values: unknown, idempotencyKey: string | undefined, operationId: string): string {
+    if (typeof inputVersion !== 'number' || !Number.isSafeInteger(inputVersion) || inputVersion < 1) {
+      throw new RuntimeStoreError('invalid_wait_input', 'inputVersion must be a positive safe integer')
     }
     if (!isPlainObject(values)) throw new RuntimeStoreError('invalid_wait_input', 'values must be a plain object')
     try {
@@ -2308,6 +2306,20 @@ class InternalStore implements RuntimeStore {
     } catch {
       throw new RuntimeStoreError('invalid_wait_input', 'values contain a forbidden key')
     }
+    if (idempotencyKey !== undefined) {
+      if (typeof idempotencyKey !== 'string' || idempotencyKey.length === 0 || idempotencyKey.length > ID_MAX_CHARS) {
+        throw new RuntimeStoreError('invalid_idempotency_key', 'idempotency key must be a non-empty string of at most 128 characters')
+      }
+    }
+    const digest = requestBodyDigest(inputVersion, values)
+    if (idempotencyKey !== undefined && idempotencyKey !== operationId) {
+      throw new RuntimeStoreError('invalid_idempotency_key', 'idempotency key must equal the wait-bound operationId')
+    }
+    return digest
+  }
+
+  /** 字段级白名单校验：在幂等记录与状态/版本检查之后执行，故不影响重放或状态机错误优先级。 */
+  #validateWaitInputFields(wait: WaitRow, values: Readonly<Record<string, unknown>>): void {
     if (wait.kind === 'input') {
       // B3：表单值键白名单 = wait.form 的 missing + fields[].path（支持点分路径与嵌套对象写法）。
       const form = parseJsonColumn<{ missing?: unknown; fields?: unknown }>(wait.form_json)
@@ -2342,16 +2354,6 @@ class InternalStore implements RuntimeStore {
         throw new RuntimeStoreError('invalid_wait_input', `unknown form field: ${key}`, { runId: wait.run_id, waitId: wait.id })
       }
     }
-    if (idempotencyKey !== undefined) {
-      if (typeof idempotencyKey !== 'string' || idempotencyKey.length === 0 || idempotencyKey.length > ID_MAX_CHARS) {
-        throw new RuntimeStoreError('invalid_idempotency_key', 'idempotency key must be a non-empty string of at most 128 characters')
-      }
-    }
-    const digest = requestBodyDigest(inputVersion, values)
-    if (idempotencyKey !== undefined && idempotencyKey !== operationId) {
-      throw new RuntimeStoreError('invalid_idempotency_key', 'idempotency key must equal the wait-bound operationId')
-    }
-    return digest
   }
 
   /**
@@ -2408,6 +2410,7 @@ class InternalStore implements RuntimeStore {
       if (operation.status !== 'awaiting_input') {
         throw new RuntimeStoreError('wait_kind_mismatch', 'operation is not awaiting input', { runId, waitId })
       }
+      this.#validateWaitInputFields(wait, request.values)
       return { kind: 'proceed', wait: this.#waitViewById(waitId), operation: this.#operationViewById(operation.id) }
     })
   }
@@ -2499,21 +2502,40 @@ class InternalStore implements RuntimeStore {
       const op = opForCheck
       const opStatusNow = op.status
       if (opStatusNow !== 'awaiting_input') throw new RuntimeStoreError('wait_kind_mismatch', 'operation is not awaiting input', { runId, waitId })
+      this.#validateWaitInputFields(wait, input.values)
+      if (input.missing !== undefined && (!Array.isArray(input.missing) || !input.missing.every((item) => typeof item === 'string'))) {
+        throw new RuntimeStoreError('invalid_wait_input', 'missing must be a string array')
+      }
+      if (
+        input.schemaErrors !== undefined &&
+        (!Array.isArray(input.schemaErrors) ||
+          !input.schemaErrors.every(
+            (item) =>
+              isPlainObject(item) &&
+              typeof item.path === 'string' &&
+              typeof item.message === 'string' &&
+              (item.keyword === undefined || typeof item.keyword === 'string')
+          ))
+      ) {
+        throw new RuntimeStoreError('invalid_wait_input', 'schemaErrors must be structured field errors')
+      }
+      if ((input.schemaErrors?.length ?? 0) > 0) {
+        const errors = input.schemaErrors!.slice(0, 100).map((item) => ({
+          path: item.path.slice(0, 256),
+          message: item.message.slice(0, 500),
+          ...(item.keyword === undefined ? {} : { keyword: item.keyword }),
+        }))
+        throw new RuntimeStoreError('invalid_wait_input', 'wait input failed schema validation', undefined, {
+          missing: input.missing ?? [],
+          errors,
+        })
+      }
       // M-05：首次写入前必须看到服务端明确给出的确定性校验结论；无结论默认 ready 一律 fail-closed。
       if (input.operationStatus === undefined) {
         throw new RuntimeStoreError('invalid_wait_input', 'operationStatus is required from server-side validation')
       }
       if (input.operationStatus !== 'awaiting_input' && input.operationStatus !== 'awaiting_approval' && input.operationStatus !== 'ready') {
         throw new RuntimeStoreError('invalid_wait_input', 'operationStatus is invalid')
-      }
-      if (input.missing !== undefined && (!Array.isArray(input.missing) || !input.missing.every((item) => typeof item === 'string'))) {
-        throw new RuntimeStoreError('invalid_wait_input', 'missing must be a string array')
-      }
-      if (
-        input.validationErrors !== undefined &&
-        (!Array.isArray(input.validationErrors) || !input.validationErrors.every((item) => typeof item === 'string'))
-      ) {
-        throw new RuntimeStoreError('invalid_wait_input', 'validationErrors must be a string array')
       }
       if (input.needsApproval !== undefined && typeof input.needsApproval !== 'boolean') {
         throw new RuntimeStoreError('invalid_wait_input', 'needsApproval must be a boolean')
@@ -2525,14 +2547,15 @@ class InternalStore implements RuntimeStore {
         throw new RuntimeStoreError('invalid_input', 'nextWait must be an object')
       }
       const newVersion = Number(wait.input_version) + 1
-      const stillInvalid = (input.missing?.length ?? 0) > 0 || (input.validationErrors?.length ?? 0) > 0
+      const stillInvalid = (input.missing?.length ?? 0) > 0
+      if (!stillInvalid && input.operationStatus === 'awaiting_input') {
+        throw new RuntimeStoreError('invalid_wait_input', 'awaiting_input requires at least one missing field')
+      }
       const requestedStatus: 'awaiting_input' | 'awaiting_approval' | 'ready' = stillInvalid
         ? 'awaiting_input'
-        : input.operationStatus === 'awaiting_input'
-          ? 'awaiting_input'
-          : input.needsApproval === true
-            ? 'awaiting_approval'
-            : input.operationStatus
+        : input.needsApproval === true
+          ? 'awaiting_approval'
+          : input.operationStatus
       const nextOperationStatus: 'awaiting_input' | 'awaiting_approval' | 'ready' =
         requestedStatus === 'ready' && input.needsApproval === true ? 'awaiting_approval' : requestedStatus
       const opRaw = this.#db.prepare('SELECT execution_args, secret_fields FROM runtime_operations WHERE id = ?').get(op.id) as unknown as
@@ -2541,12 +2564,6 @@ class InternalStore implements RuntimeStore {
       const secretPaths = [...new Set<string>([...parseSecretFields(opRaw?.secret_fields), ...normalizeSecretPaths(input.secretFieldPaths)])]
       const redaction = composeRedaction(this.#operationRedaction(op.id, input.redaction, [input.values, mergedArgs]), secretPaths, [mergedArgs])
       const missing = nextOperationStatus === 'awaiting_input' ? (input.missing ?? []).map((item) => redactText(item, redaction)) : undefined
-      // 校验错误摘要是「字段: 原因」（如 "password: required"）：只按字面 secret 值掩码，不把原因词当凭据值抹掉。
-      const errorRedaction: RedactionMaskOptions = {
-        ...(redaction.secretValues === undefined ? {} : { secretValues: redaction.secretValues }),
-        ...(input.redaction?.secretKeys === undefined ? {} : { secretKeys: input.redaction.secretKeys }),
-      }
-      const validationErrors = input.validationErrors === undefined ? undefined : input.validationErrors.map((item) => redactText(item, errorRedaction))
       const valuesRedacted = redactArgumentsSafe(input.values, redaction)
       const argsSummary = redactArgumentsSafe(mergedArgs, redaction)
       const argsDigest = confirmationArgsDigest(mergedArgs)
@@ -2566,7 +2583,7 @@ class InternalStore implements RuntimeStore {
           newVersion,
           nextOperationStatus,
           missing === undefined ? null : JSON.stringify(missing),
-          validationErrors === undefined || validationErrors.length === 0 ? null : JSON.stringify(validationErrors),
+          null,
           submittedAt,
           actorId
         )
@@ -2875,25 +2892,37 @@ class InternalStore implements RuntimeStore {
     let toolRedaction: RedactionMaskOptions | undefined
     if (draft.kind === 'tool_result') {
       requireId(draft.operationId, 'operationId')
-      const ownerOp = this.#db.prepare('SELECT id, run_id, actor_id, status FROM runtime_operations WHERE id = ?').get(draft.operationId) as unknown as
-        { id: string; run_id: string; actor_id: string; status: string } | undefined
-      if (ownerOp === undefined) {
-        throw new RuntimeStoreError('invalid_input', 'tool_result.operationId must reference an existing operation', { operationId: draft.operationId })
+      if (draft.syntheticFailure === true) {
+        if (
+          draft.runId === undefined ||
+          draft.status !== 'failed' ||
+          draft.isError !== true ||
+          draft.chart !== undefined ||
+          (draft.code !== 'INVALID_ARGUMENT' && draft.code !== 'PRECONDITION_FAILED')
+        ) {
+          throw new RuntimeStoreError('invalid_input', 'syntheticFailure tool_result must be a failed run-bound argument rejection')
+        }
+      } else {
+        const ownerOp = this.#db.prepare('SELECT id, run_id, actor_id, status FROM runtime_operations WHERE id = ?').get(draft.operationId) as unknown as
+          { id: string; run_id: string; actor_id: string; status: string } | undefined
+        if (ownerOp === undefined) {
+          throw new RuntimeStoreError('invalid_input', 'tool_result.operationId must reference an existing operation', { operationId: draft.operationId })
+        }
+        if (ownerOp.actor_id !== actorId) throw new RuntimeStoreError('not_owned', 'operation not owned', { operationId: draft.operationId })
+        if (draft.runId === undefined || ownerOp.run_id !== draft.runId) {
+          throw new RuntimeStoreError('invalid_input', 'tool_result.runId must match the operation run', { operationId: draft.operationId })
+        }
+        const determinedStatuses: readonly string[] = ['succeeded', 'failed', 'rejected', 'expired', 'cancelled']
+        if (!determinedStatuses.includes(ownerOp.status)) {
+          throw new RuntimeStoreError('invalid_input', 'tool_result requires an operation in a determined terminal status', {
+            operationId: draft.operationId,
+          })
+        }
+        if (ownerOp.status !== draft.status) {
+          throw new RuntimeStoreError('invalid_input', 'tool_result.status must match the operation status', { operationId: draft.operationId })
+        }
+        toolRedaction = this.#operationRedaction(draft.operationId, options?.redaction, [draft.text, draft.chart])
       }
-      if (ownerOp.actor_id !== actorId) throw new RuntimeStoreError('not_owned', 'operation not owned', { operationId: draft.operationId })
-      if (draft.runId === undefined || ownerOp.run_id !== draft.runId) {
-        throw new RuntimeStoreError('invalid_input', 'tool_result.runId must match the operation run', { operationId: draft.operationId })
-      }
-      const determinedStatuses: readonly string[] = ['succeeded', 'failed', 'rejected', 'expired', 'cancelled']
-      if (!determinedStatuses.includes(ownerOp.status)) {
-        throw new RuntimeStoreError('invalid_input', 'tool_result requires an operation in a determined terminal status', {
-          operationId: draft.operationId,
-        })
-      }
-      if (ownerOp.status !== draft.status) {
-        throw new RuntimeStoreError('invalid_input', 'tool_result.status must match the operation status', { operationId: draft.operationId })
-      }
-      toolRedaction = this.#operationRedaction(draft.operationId, options?.redaction, [draft.text, draft.chart])
     }
     const maxRow = this.#db
       .prepare('SELECT COALESCE(MAX(seq), 0) AS max_seq FROM runtime_session_entries WHERE conversation_id = ?')

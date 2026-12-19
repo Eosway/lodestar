@@ -238,8 +238,12 @@ export interface SubmitWaitInputInput {
   readonly operationStatus?: 'awaiting_input' | 'awaiting_approval' | 'ready'
   /** 重新校验后仍缺的字段（仅 operationStatus === 'awaiting_input' 时有意义）。 */
   readonly missing?: readonly string[]
-  /** 重新校验失败的摘要（已脱敏，不含值原文）。 */
-  readonly validationErrors?: readonly string[]
+  /** 字段级 schema 校验失败（已脱敏、有界）；非空时 store 在事务内原子拒绝，不写任何新版本。 */
+  readonly schemaErrors?: readonly {
+    readonly path: string
+    readonly message: string
+    readonly keyword?: string
+  }[]
   /** 内部校验结论：操作是否仍需人工确认；为 true 时服务端强制落 awaiting_approval，绝不落 ready。 */
   readonly needsApproval?: boolean
   /** 新提交字段带来的 secret 路径，与操作既有 secret_fields 取并集。 */
@@ -289,6 +293,8 @@ export type SessionEntryDraft =
       readonly isError?: boolean
       readonly code?: ErrorCode
       readonly chart?: ToolChartPayload
+      /** 模型入参非法时的合成失败结果：没有持久 Operation，仍写入同一批次的 tool_result。 */
+      readonly syntheticFailure?: true
     })
   | (SessionEntryDraftBase & {
       readonly kind: 'system_revision'

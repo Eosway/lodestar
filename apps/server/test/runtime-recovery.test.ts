@@ -184,7 +184,7 @@ const configTool: RegisteredTool = {
     const missing: string[] = []
     if (typeof args.deviceId !== 'string' || args.deviceId.length === 0) missing.push('deviceId')
     if (typeof args.token !== 'string' || args.token.length === 0) missing.push('token')
-    return missing.length > 0 ? { ok: false, errors: ['required'], missing } : { ok: true }
+    return missing.length > 0 ? { ok: false, errors: [], missing } : { ok: true }
   }) as InputValidator,
 }
 

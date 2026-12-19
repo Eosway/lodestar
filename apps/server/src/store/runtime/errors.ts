@@ -42,15 +42,27 @@ export type RuntimeStoreErrorCode =
 /** 允许随错误携带的安全细节：只放 id / 码 / 序号，绝不放请求体、DB 行或 secret。 */
 export type RuntimeStoreErrorDetails = Readonly<Record<string, string | number | boolean>>
 
+/** 等待输入校验失败时返回给调用方的结构化细节（仅 path/message/keyword，无原值）。 */
+export interface RuntimeWaitInputDetails {
+  readonly missing: readonly string[]
+  readonly errors: readonly {
+    readonly path: string
+    readonly message: string
+    readonly keyword?: string
+  }[]
+}
+
 export class RuntimeStoreError extends Error {
   readonly code: RuntimeStoreErrorCode
   readonly details: RuntimeStoreErrorDetails | undefined
+  readonly waitInputDetails: RuntimeWaitInputDetails | undefined
 
-  constructor(code: RuntimeStoreErrorCode, message: string, details?: RuntimeStoreErrorDetails) {
+  constructor(code: RuntimeStoreErrorCode, message: string, details?: RuntimeStoreErrorDetails, waitInputDetails?: RuntimeWaitInputDetails) {
     super(message)
     this.name = 'RuntimeStoreError'
     this.code = code
     this.details = details
+    this.waitInputDetails = waitInputDetails
   }
 }
 

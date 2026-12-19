@@ -42,7 +42,7 @@ import {
 } from '../../store/runtime/index.js'
 import type { RuntimeFaultHooks } from '../fault-hooks.js'
 import { createStepBudget, RuntimeOperationDispatcher, type RuntimeOperationDispatcherOptions } from './operation-dispatcher.js'
-import { CoordinatorToolBoundary, type CreatedOperationRecord } from './tool-boundary.js'
+import { CoordinatorToolBoundary, type CreatedOperationRecord, type PlannedInvalidCall } from './tool-boundary.js'
 import { buildInputWaitForm } from '../waits/wait-form.js'
 import type { DeltaBus } from '../delta-bus.js'
 import { createRedactingDeltaObserver } from '../delta-bus.js'
@@ -921,6 +921,10 @@ class RuntimeRunCoordinator implements RunCoordinator {
       beforeTerminal?.()
       return this.#failRun(actorId, job.runId, 'INTERNAL', `tool batch cannot be routed: ${plan.reason}`)
     }
+    if (plan.kind !== 'wait') {
+      beforeTerminal?.()
+      return this.#failRun(actorId, job.runId, 'INTERNAL', 'invalid tool batch was routed to wait handling')
+    }
     // 未配置确认密钥时无法签发审批 proof：保持 W2b 的保守行为（整批不落库、明确失败）。
     if (this.#options.confirmationSecret === undefined && plan.calls.some((item) => item.requiresApproval)) {
       beforeTerminal?.()
@@ -1015,6 +1019,92 @@ class RuntimeRunCoordinator implements RunCoordinator {
     state.assistantEntryCommitted = true
     store.updateRunStatus(actorId, job.runId, { status: 'waiting', at: this.#now() })
     return { kind: 'waiting' }
+  }
+
+  /** 模型入参 schema 非法：整批不建 Operation/wait，只写助手原样调用与固定脱敏的合成失败 tool_result，进入下一轮自纠。 */
+  async #handleInvalidBatch(
+    job: InternalJob,
+    conversationId: string,
+    boundary: CoordinatorToolBoundary,
+    state: DriverRunState,
+    _trace: CoordinatorRunTrace,
+    beforeTerminal?: () => void
+  ): Promise<RunView | undefined> {
+    if (this.#closing) return this.#closingView(job.identity.actor.id, job.runId)
+    const { store } = this.#options
+    const actorId = job.identity.actor.id
+    const assistant = state.hostAssistant
+    const plan = boundary.hostPlan
+    if (assistant === undefined || assistant.toolCalls.length === 0 || plan === undefined || plan.kind !== 'invalid') {
+      beforeTerminal?.()
+      return this.#failRun(actorId, job.runId, 'INTERNAL', 'invalid tool batch is missing its plan or assistant message')
+    }
+    const plannedByCall = new Map(plan.calls.map((item) => [item.call.toolCallId, item]))
+    if (plan.calls.length !== assistant.toolCalls.length) {
+      beforeTerminal?.()
+      return this.#failRun(actorId, job.runId, 'INTERNAL', 'invalid tool batch plan does not match assistant tool calls')
+    }
+    const createdAt = this.#now()
+    const toolCalls: Array<{
+      operationId: string
+      toolName: string
+      toolKind: PlannedInvalidCall['manifest']['kind']
+      arguments: Readonly<Record<string, unknown>>
+    }> = []
+    const results: SessionEntryDraft[] = []
+    for (const call of assistant.toolCalls) {
+      const planned = plannedByCall.get(call.toolCallId)
+      if (planned === undefined) {
+        beforeTerminal?.()
+        return this.#failRun(actorId, job.runId, 'INTERNAL', 'invalid tool batch plan does not match assistant tool calls')
+      }
+      const syntheticOperationId = this.#newId('invalid')
+      toolCalls.push({
+        operationId: syntheticOperationId,
+        toolName: planned.manifest.name,
+        toolKind: planned.manifest.kind,
+        arguments: call.arguments,
+      })
+      results.push({
+        id: this.#newId('entry'),
+        conversationId,
+        createdAt,
+        runId: job.runId,
+        kind: 'tool_result',
+        operationId: syntheticOperationId,
+        status: 'failed',
+        text: planned.message,
+        truncated: false,
+        isError: true,
+        code: planned.code,
+        syntheticFailure: true,
+      })
+    }
+    const redaction = this.#readRunRedaction(actorId, job.runId)
+    store.applyToolBatch(actorId, job.runId, {
+      entries: [
+        {
+          draft: {
+            id: state.assistantEntryId,
+            conversationId,
+            createdAt,
+            runId: job.runId,
+            kind: 'assistant_message',
+            text: assistant.text,
+            toolCalls,
+            ...(assistant.privateState === undefined ? {} : { privateState: assistant.privateState }),
+          },
+          options: { redaction },
+        },
+        ...results.map((draft) => ({ draft, options: { redaction } })),
+      ],
+    })
+    state.assistantSeen = true
+    state.lastAssistantText = assistant.text
+    state.assistantEntryCommitted = true
+    state.toolBatchSeen = true
+    state.toolBatchCommitted = true
+    return undefined
   }
 
   #rebuildWaitForAwaiting(job: InternalJob, operation: OperationView): { readonly ok: true } | { readonly ok: false; readonly reason: string } {
@@ -1495,12 +1585,10 @@ class RuntimeRunCoordinator implements RunCoordinator {
       const deltaBus = this.#options.deltaBus
       const redactingDelta =
         deltaBus === undefined ? undefined : createRedactingDeltaObserver(deltaBus, actorId, job.runId, () => this.#readRunRedaction(actorId, job.runId))
-      // 每次实际 driver.run 都是一个独立尝试，attemptId 仅供瞬态 delta 在重试时重置同 messageId 的文本。
-      const attemptId = this.#newId('attempt').slice(0, 128)
       let result: AgentSliceResult
       try {
-        // 兼容尚未重新构建的 runtime 声明：driver 运行时已支持 assistantEntryId/attemptId，字段由 coordinator 必填。
-        const driverCommand: AgentSliceCommand & { readonly assistantEntryId: string; readonly attemptId: string } = {
+        // attemptId 由 runtime driver 按每次调用内部生成并回传到瞬态帧；协调器只提供 assistantEntryId。
+        const driverCommand: AgentSliceCommand & { readonly assistantEntryId: string } = {
           projection: snapshot,
           model,
           streamFn: this.#streamFn,
@@ -1509,7 +1597,6 @@ class RuntimeRunCoordinator implements RunCoordinator {
           coordinator: factPort.port,
           runId: job.runId,
           assistantEntryId: state.assistantEntryId,
-          attemptId,
           ...(redactingDelta === undefined ? {} : { deltaObserver: redactingDelta.observer }),
           signal: job.signal,
           ...(this.#options.thinkingLevel === undefined ? {} : { thinkingLevel: this.#options.thinkingLevel }),
@@ -1562,6 +1649,12 @@ class RuntimeRunCoordinator implements RunCoordinator {
           redactingDelta?.flush()
         }
         try {
+          if (boundary.hostPlan?.kind === 'invalid') {
+            const handled = await this.#handleInvalidBatch(job, projectionConversationId, boundary, state, trace, flushDelta)
+            if (handled !== undefined) return handled
+            assistantEntryId = this.#newId('entry')
+            continue
+          }
           return await this.#handleWaitBatch(job, projectionConversationId, boundary, state, trace, flushDelta)
         } finally {
           flushDelta()
