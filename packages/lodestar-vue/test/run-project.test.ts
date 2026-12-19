@@ -59,8 +59,47 @@ describe('conversation projection', () => {
     ])
   })
 
-  it('maps UI errors without losing the client error code', () => {
+  it('maps UI errors and extracts inner invalid_wait_input details only when their shape is valid', () => {
     expect(uiError(new LodestarError('HTTP_ERROR', '请求失败', { status: 500 }))).toEqual({ code: 'HTTP_ERROR', message: '请求失败' })
+    const details = {
+      missing: ['params.host'],
+      errors: [
+        { path: 'params.host', message: '必填', keyword: 'required' },
+        { path: 'params.port', message: '应为整数' },
+      ],
+    }
+    expect(
+      uiError(
+        new LodestarError('invalid_wait_input', '补参校验失败', {
+          status: 400,
+          details: { error: 'invalid_wait_input', details: { ...details, diagnostic: 'drop me' } },
+        })
+      )
+    ).toEqual({ code: 'invalid_wait_input', message: '补参校验失败', details })
+    expect(
+      uiError(
+        new LodestarError('invalid_wait_input', '补参校验失败', {
+          status: 400,
+          details: { error: 'invalid_wait_input', details: { missing: 'params.host', errors: [] } },
+        })
+      )
+    ).toEqual({ code: 'invalid_wait_input', message: '补参校验失败' })
+    expect(
+      uiError(
+        new LodestarError('invalid_wait_input', '补参校验失败', {
+          status: 400,
+          details: { error: 'invalid_wait_input', details: { missing: [], errors: [{ path: 'x', message: 'bad', keyword: 1 }] } },
+        })
+      )
+    ).toEqual({ code: 'invalid_wait_input', message: '补参校验失败' })
+    expect(
+      uiError(
+        new LodestarError('invalid_idempotency_key', 'invalid key', {
+          status: 400,
+          details: { error: 'invalid_idempotency_key', details },
+        })
+      )
+    ).toEqual({ code: 'invalid_idempotency_key', message: 'invalid key' })
     expect(uiError(new Error('boom'))).toEqual({ message: 'boom' })
     expect(uiError('plain')).toEqual({ message: 'plain' })
   })

@@ -157,6 +157,57 @@ function requireStringList(value: unknown, field: string, what: string): string[
   return [...(value as string[])]
 }
 
+const ENUM_LABEL_MAX_CHARS = 64
+const FORBIDDEN_ENUM_LABEL_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+
+function isForbiddenTextCodePoint(code: number): boolean {
+  return (
+    code <= 0x1f ||
+    (code >= 0x7f && code <= 0x9f) ||
+    code === 0xad ||
+    code === 0x61c ||
+    (code >= 0x200b && code <= 0x200f) ||
+    (code >= 0x2028 && code <= 0x202e) ||
+    (code >= 0x2060 && code <= 0x206f) ||
+    code === 0xfeff ||
+    (code >= 0xfe00 && code <= 0xfe0f) ||
+    (code >= 0xe0000 && code <= 0xe007f)
+  )
+}
+
+function isValidEnumLabel(value: unknown): value is string {
+  if (typeof value !== 'string') return false
+  const points = Array.from(value)
+  if (points.length > ENUM_LABEL_MAX_CHARS) return false
+  for (const point of points) {
+    const code = point.codePointAt(0) ?? 0
+    if (isForbiddenTextCodePoint(code)) return false
+  }
+  return true
+}
+
+function buildEnumLabels(rawLabels: unknown, enumValues: readonly unknown[] | undefined): Readonly<Record<string, string>> | undefined {
+  if (enumValues === undefined || typeof rawLabels !== 'object' || rawLabels === null || Array.isArray(rawLabels)) return undefined
+  const source = rawLabels as Record<string, unknown>
+  const labels: Record<string, string> = Object.create(null) as Record<string, string>
+  const seen = new Set<string>()
+  let count = 0
+  for (const value of enumValues) {
+    const kind = typeof value
+    if (kind !== 'string' && kind !== 'number' && kind !== 'boolean') continue
+    const canonical = String(value)
+    if (seen.has(canonical)) continue
+    seen.add(canonical)
+    if (FORBIDDEN_ENUM_LABEL_KEYS.has(canonical)) continue
+    if (!Object.prototype.hasOwnProperty.call(source, canonical)) continue
+    const label = source[canonical]
+    if (!isValidEnumLabel(label)) continue
+    Object.defineProperty(labels, canonical, { value: label, enumerable: true, writable: false, configurable: false })
+    count += 1
+  }
+  return count === 0 ? undefined : Object.freeze(labels)
+}
+
 function sanitizeInputSchemaField(value: unknown, what: string): InputSchemaFieldView {
   const record = requireRecord(value, what)
   const field: Mutable<InputSchemaFieldView> = {}
@@ -175,6 +226,10 @@ function sanitizeInputSchemaField(value: unknown, what: string): InputSchemaFiel
   if (record.enum !== undefined) {
     if (!Array.isArray(record.enum)) throw new LodestarError('HTTP_ERROR', `${what}响应的 enum 不是数组`, { details: value })
     field.enum = JSON.parse(JSON.stringify(record.enum)) as unknown[]
+  }
+  if (record.enumLabels !== undefined) {
+    const enumLabels = buildEnumLabels(record.enumLabels, field.enum)
+    if (enumLabels !== undefined) field.enumLabels = enumLabels
   }
   if ('default' in record) field.default = record.default === undefined ? undefined : (JSON.parse(JSON.stringify(record.default)) as unknown)
   if (record.items !== undefined) field.items = sanitizeInputSchemaField(record.items, `${what}.items`)
@@ -397,7 +452,6 @@ function requireInputSubmissionView(body: unknown): InputSubmissionView {
     throw new LodestarError('HTTP_ERROR', '补参响应的 operationStatus 不合法', { details: record })
   }
   const missing = optionalStringArray(record.missing, 'missing', '补参')
-  const validationErrors = optionalStringArray(record.validationErrors, 'validationErrors', '补参')
   const submittedAt = requireString(record, 'submittedAt', '补参')
   const submittedBy = requireString(record, 'submittedBy', '补参')
   return {
@@ -407,7 +461,6 @@ function requireInputSubmissionView(body: unknown): InputSubmissionView {
     inputVersion,
     operationStatus: status,
     ...(missing === undefined ? {} : { missing }),
-    ...(validationErrors === undefined ? {} : { validationErrors }),
     submittedAt,
     submittedBy,
   }
@@ -423,16 +476,113 @@ function requireEntriesPage(body: unknown): EntriesPageResponse {
   return { entries: record.entries as EntriesPageResponse['entries'], nextAfterSeq: next }
 }
 
-function isTransientDeltaFrame(value: unknown): value is TransientDeltaFrame {
-  if (!isRecord(value)) return false
-  return (
-    value.v === 2 &&
-    value.type === 'message.delta' &&
-    typeof value.runId === 'string' &&
-    typeof value.messageId === 'string' &&
-    typeof value.text === 'string' &&
-    (value.attemptId === undefined || typeof value.attemptId === 'string')
-  )
+const TOOL_CALL_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/
+const ATTEMPT_ID_PATTERN = /^(?:attempt|dispatch)_[A-Za-z0-9_-]{1,120}$/
+const TOOL_NAME_PATTERN = /^[a-z][a-zA-Z0-9]*\.[a-z][a-zA-Z0-9]*$/
+const HIGHLIGHT_TARGET_PATTERN = /^[a-z][a-z0-9_-]{0,63}$/
+
+function hasOnlyKeys(record: Record<string, unknown>, allowed: readonly string[]): boolean {
+  return Object.keys(record).every((key) => allowed.includes(key))
+}
+
+function isBoundedId(value: unknown): value is string {
+  if (typeof value !== 'string' || value.length === 0 || value.length > 256) return false
+  for (const point of value) {
+    if (isForbiddenTextCodePoint(point.codePointAt(0) ?? 0)) return false
+  }
+  return true
+}
+
+function isAttemptId(value: unknown): value is string {
+  return typeof value === 'string' && value.length <= 128 && ATTEMPT_ID_PATTERN.test(value)
+}
+
+function isToolCallId(value: unknown): value is string {
+  return typeof value === 'string' && TOOL_CALL_ID_PATTERN.test(value)
+}
+
+function isToolName(value: unknown): value is string {
+  return typeof value === 'string' && value.length <= 128 && TOOL_NAME_PATTERN.test(value)
+}
+
+function isToolTitle(value: unknown): value is string {
+  if (typeof value !== 'string' || value.trim().length === 0) return false
+  const points = Array.from(value)
+  if (points.length === 0 || points.length > 40) return false
+  for (const point of points) {
+    if (isForbiddenTextCodePoint(point.codePointAt(0) ?? 0)) return false
+  }
+  return true
+}
+
+function isToastText(value: unknown): value is string {
+  if (typeof value !== 'string' || value.trim().length === 0) return false
+  const points = Array.from(value)
+  if (points.length > 200) return false
+  for (const point of points) {
+    if (isForbiddenTextCodePoint(point.codePointAt(0) ?? 0)) return false
+  }
+  return true
+}
+
+function utf8ByteLength(text: string): number {
+  let bytes = 0
+  for (const character of text) {
+    const code = character.codePointAt(0) ?? 0
+    bytes += code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4
+  }
+  return bytes
+}
+
+const TRANSIENT_FRAME_MAX_BYTES = 64 * 1024
+
+function isTransientDeltaFrame(value: unknown, runId: string): value is TransientDeltaFrame {
+  if (!isRecord(value) || value.v !== 2 || typeof value.type !== 'string' || value.runId !== runId) return false
+  switch (value.type) {
+    case 'message.delta':
+      return (
+        hasOnlyKeys(value, ['v', 'type', 'runId', 'messageId', 'text', 'attemptId']) &&
+        isBoundedId(value.messageId) &&
+        typeof value.text === 'string' &&
+        utf8ByteLength(value.text) <= TRANSIENT_FRAME_MAX_BYTES &&
+        (value.attemptId === undefined || isAttemptId(value.attemptId))
+      )
+    case 'tool.call.generated':
+      return (
+        hasOnlyKeys(value, ['v', 'type', 'runId', 'attemptId', 'messageId', 'toolCallId', 'index', 'toolName', 'title']) &&
+        isAttemptId(value.attemptId) &&
+        isBoundedId(value.messageId) &&
+        isToolCallId(value.toolCallId) &&
+        typeof value.index === 'number' &&
+        Number.isSafeInteger(value.index) &&
+        value.index >= 0 &&
+        isToolName(value.toolName) &&
+        (value.title === undefined || isToolTitle(value.title))
+      )
+    case 'ui.highlight.issued':
+      return (
+        hasOnlyKeys(value, ['v', 'type', 'runId', 'attemptId', 'operationId', 'toolCallId', 'target']) &&
+        isAttemptId(value.attemptId) &&
+        isBoundedId(value.operationId) &&
+        (value.toolCallId === undefined || isToolCallId(value.toolCallId)) &&
+        typeof value.target === 'string' &&
+        HIGHLIGHT_TARGET_PATTERN.test(value.target)
+      )
+    case 'ui.toast.issued':
+      return (
+        hasOnlyKeys(value, ['v', 'type', 'runId', 'attemptId', 'operationId', 'toolCallId', 'text']) &&
+        isAttemptId(value.attemptId) &&
+        isBoundedId(value.operationId) &&
+        (value.toolCallId === undefined || isToolCallId(value.toolCallId)) &&
+        isToastText(value.text)
+      )
+    default:
+      return false
+  }
+}
+
+function isStreamReadyControl(value: unknown, runId: string): boolean {
+  return isRecord(value) && hasOnlyKeys(value, ['v', 'type', 'runId']) && value.v === 2 && value.type === 'stream-ready' && value.runId === runId
 }
 
 function isRunEventEnvelope(value: unknown, runId: string): value is RunEvent {
@@ -657,8 +807,9 @@ export class LodestarClient {
   /**
    * N6：订阅 `/runs/:runId/events`。
    *
-   * `event: run-event` 才推进游标并回调 `onEvent`；`event: message.delta` 是瞬态帧，
-   * 只进 `onDelta`，既不推进游标也不参与 `seq <= snapshot.lastEventSeq` 的持久去重。
+   * 只有 `event: run-event` 推进游标并回调 `onEvent`。四类瞬态帧只进 `onDelta`，
+   * 既不推进游标也不参与 `seq <= snapshot.lastEventSeq` 的持久去重；`stream-ready`
+   * 只通过 `onStreamReady` 标记实时窗口开始，不是持久事件。
    */
   async subscribeEvents(runId: string, options: SubscribeEventsOptions): Promise<void> {
     const reconnect = reconnectConfig(options.reconnect)
@@ -681,8 +832,20 @@ export class LodestarClient {
       },
     }
     options.onCursorReady?.(cursor)
+    const reportDiagnostic = (code: 'invalid_transient_frame' | 'invalid_stream_control', event: string, reason: string): void => {
+      try {
+        options.onDiagnostic?.({ code, event, reason })
+      } catch {
+        // 诊断回调失败不影响持久流。
+      }
+    }
 
     for (;;) {
+      try {
+        options.onStreamReset?.()
+      } catch {
+        // 实时窗口复位失败不影响连接建立。
+      }
       const headers = new Headers(await this.#headers?.())
       headers.set('accept', 'text/event-stream')
       if ((attempt === 0 && headerForced) || (attempt > 0 && lastSeq > 0)) headers.set('last-event-id', String(lastSeq))
@@ -720,12 +883,61 @@ export class LodestarClient {
 
       let parseError: LodestarError | undefined
       let terminalSeen = false
+      let sawRetry = false
       const parser = createParser({
         onEvent(message) {
-          if (message.event === 'ping' || message.data.length === 0) return
-          if (message.event !== 'run-event' && message.event !== 'message.delta') return
+          const event = message.event ?? ''
+          const hadRetry = sawRetry
+          sawRetry = false
+          if (event === 'ping') return
           if (terminalSeen) return
 
+          if (event === 'message.delta' || event === 'tool.call.generated' || event === 'ui.highlight.issued' || event === 'ui.toast.issued') {
+            // 瞬态帧无 id/retry，严格形状与 runId 校验失败只诊断丢弃，不推进游标也不中断持久流。
+            if (message.data.length === 0 || message.id !== undefined || hadRetry || utf8ByteLength(message.data) > TRANSIENT_FRAME_MAX_BYTES) {
+              reportDiagnostic('invalid_transient_frame', event, '瞬态帧不得携带 id/retry、为空或超过 64KiB 上限')
+              return
+            }
+            let parsed: unknown
+            try {
+              parsed = JSON.parse(message.data) as unknown
+            } catch {
+              reportDiagnostic('invalid_transient_frame', event, '瞬态帧不是合法 JSON')
+              return
+            }
+            if (!isTransientDeltaFrame(parsed, runId)) {
+              reportDiagnostic('invalid_transient_frame', event, '瞬态帧形状、字符集、上限或 runId 不合法')
+              return
+            }
+            options.onDelta?.(parsed)
+            return
+          }
+
+          if (event === 'stream-ready') {
+            if (message.data.length === 0 || message.id !== undefined || hadRetry || utf8ByteLength(message.data) > TRANSIENT_FRAME_MAX_BYTES) {
+              reportDiagnostic('invalid_stream_control', event, '控制标记不得携带 id/retry、为空或超过 64KiB 上限')
+              return
+            }
+            let parsed: unknown
+            try {
+              parsed = JSON.parse(message.data) as unknown
+            } catch {
+              reportDiagnostic('invalid_stream_control', event, '控制标记不是合法 JSON')
+              return
+            }
+            if (!isStreamReadyControl(parsed, runId)) {
+              reportDiagnostic('invalid_stream_control', event, '控制标记形状或 runId 不合法')
+              return
+            }
+            try {
+              options.onStreamReady?.()
+            } catch {
+              // 上层实时窗口回调失败不改写流状态。
+            }
+            return
+          }
+
+          if (event !== 'run-event' || message.data.length === 0) return
           let parsed: unknown
           try {
             parsed = JSON.parse(message.data) as unknown
@@ -733,18 +945,6 @@ export class LodestarClient {
             parseError = new LodestarError('STREAM_ERROR', 'SSE 事件不是合法 JSON', { cause: error })
             return
           }
-
-          if (message.event === 'message.delta') {
-            if (terminalSeen) return
-            if (!isTransientDeltaFrame(parsed)) {
-              parseError = new LodestarError('STREAM_ERROR', 'SSE 瞬态增量帧形状不合法', { details: parsed })
-              return
-            }
-            // 瞬态帧不比较 seq、不推进游标；runId 不匹配的帧不交给本订阅。
-            if (parsed.runId === runId) options.onDelta?.(parsed)
-            return
-          }
-
           if (!isRunEventEnvelope(parsed, runId)) {
             parseError = new LodestarError('STREAM_ERROR', 'SSE 持久事件形状或 runId 不合法', { details: parsed })
             return
@@ -755,6 +955,9 @@ export class LodestarClient {
           if (parsed.seq <= lastSeq) return
           lastSeq = parsed.seq
           options.onEvent(parsed)
+        },
+        onRetry() {
+          sawRetry = true
         },
         onError(error) {
           parseError = new LodestarError('STREAM_ERROR', `SSE 解析失败：${error.message}`, { cause: error })

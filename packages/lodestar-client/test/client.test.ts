@@ -122,6 +122,55 @@ function deltaFrame(text: string, messageId = 'msg_tmp'): TransientDeltaFrame {
   return { v: 2, type: 'message.delta', runId: RUN_ID, messageId, text, attemptId: 'attempt_1' }
 }
 
+function toolCallGenerated(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    v: 2,
+    type: 'tool.call.generated',
+    runId: RUN_ID,
+    attemptId: 'attempt_1',
+    messageId: 'msg_tmp',
+    toolCallId: 'call_1',
+    index: 0,
+    toolName: 'alarm.query',
+    title: '查询报警',
+    ...overrides,
+  }
+}
+
+function highlightIssued(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    v: 2,
+    type: 'ui.highlight.issued',
+    runId: RUN_ID,
+    attemptId: 'attempt_1',
+    operationId: 'op_highlight',
+    toolCallId: 'call_1',
+    target: 'latest-answer',
+    ...overrides,
+  }
+}
+
+function toastIssued(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    v: 2,
+    type: 'ui.toast.issued',
+    runId: RUN_ID,
+    attemptId: 'attempt_1',
+    operationId: 'op_toast',
+    toolCallId: 'call_1',
+    text: '查询完成',
+    ...overrides,
+  }
+}
+
+function streamReady(runId = RUN_ID): Record<string, unknown> {
+  return { v: 2, type: 'stream-ready', runId }
+}
+
+function deltaText(frame: TransientDeltaFrame): string {
+  return frame.type === 'message.delta' ? frame.text : ''
+}
+
 function frame(event: string, data: unknown, id?: number, rawData?: string): string {
   return `${id === undefined ? '' : `id: ${id}\n`}event: ${event}\ndata: ${rawData ?? JSON.stringify(data)}\n\n`
 }
@@ -174,6 +223,22 @@ describe('LodestarClient N1-N9 HTTP surface', () => {
     await expect(client.createRun({ input: '你好' })).resolves.toEqual({ runId: RUN_ID })
     expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toEqual({ input: '你好' })
     expect(headersOf(fetchMock.mock.calls[0][1]).has('idempotency-key')).toBe(false)
+  })
+
+  it('keeps N7 conversationId without a generated key and surfaces invalid_idempotency_key as pure error', async () => {
+    const fetchMock = vi.fn<typeof fetch>(async () => json({ error: 'invalid_idempotency_key' }, 400))
+    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock })
+
+    const error = await client.createRun({ input: '继续', conversationId: CONVERSATION_ID }).then(
+      () => undefined,
+      (caught: unknown) => caught
+    )
+
+    expect(error).toBeInstanceOf(LodestarError)
+    expect(error).toMatchObject({ code: 'invalid_idempotency_key', status: 400 })
+    expect((error as LodestarError).details).toEqual({ error: 'invalid_idempotency_key' })
+    expect(headersOf(fetchMock.mock.calls[0][1]).has('idempotency-key')).toBe(false)
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toEqual({ input: '继续', conversationId: CONVERSATION_ID })
   })
 
   it('replays same-key N7 via POST /runs and surfaces same-key-different-body conflicts', async () => {
@@ -248,12 +313,19 @@ describe('LodestarClient N1-N9 HTTP surface', () => {
     expect(JSON.parse(String((fetchMock.mock.calls[0][1] as RequestInit).body))).toEqual({ decision: 'approve' })
   })
 
-  it('uses N3 InputSubmissionView, keeps validation details, and rejects idempotency conflicts as errors', async () => {
-    const receipt = inputSubmission({ operationStatus: 'awaiting_input', missing: ['params.host'], validationErrors: ['host required'] })
+  it('uses N3 InputSubmissionView without legacy validationErrors and surfaces structured 400 details', async () => {
+    const receipt = inputSubmission({ operationStatus: 'awaiting_input', missing: ['params.host'] })
+    const waitDetails = {
+      missing: ['params.host'],
+      errors: [{ path: 'params.host', message: '必填', keyword: 'required' }],
+    }
     const fetchMock = vi
       .fn()
-      .mockResolvedValueOnce(json({ ...receipt, runId: 'run_new_should_be_dropped', resumedRunId: 'run_new_should_be_dropped' }, 201))
-      .mockResolvedValueOnce(json({ error: 'idempotency_key_conflict' }, 409))
+      .mockResolvedValueOnce(
+        json({ ...receipt, validationErrors: ['legacy must drop'], runId: 'run_new_should_be_dropped', resumedRunId: 'run_new_should_be_dropped' }, 201)
+      )
+      .mockResolvedValueOnce(json({ error: 'invalid_idempotency_key' }, 400))
+      .mockResolvedValueOnce(json({ error: 'invalid_wait_input', details: waitDetails }, 400))
     const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock as unknown as typeof fetch })
 
     const result = await client.submitForm(
@@ -266,17 +338,28 @@ describe('LodestarClient N1-N9 HTTP surface', () => {
     expect(result).toEqual(receipt)
     expect(result).not.toHaveProperty('runId')
     expect(result).not.toHaveProperty('resumedRunId')
+    expect(result).not.toHaveProperty('validationErrors')
     expect(String(fetchMock.mock.calls[0][0])).toBe(`https://example.test/runs/${RUN_ID}/waits/wait_input/input`)
     expect((fetchMock.mock.calls[0][1] as RequestInit).method).toBe('POST')
     expect(JSON.parse(String((fetchMock.mock.calls[0][1] as RequestInit).body))).toEqual({ inputVersion: 2, values: { host: '10.0.0.1' } })
     expect(headersOf(fetchMock.mock.calls[0][1] as RequestInit).get('idempotency-key')).toBe('idem-input')
 
-    const conflict = await client.submitForm(RUN_ID, 'wait_input', { inputVersion: 2, values: { host: '10.0.0.2' }, idempotencyKey: 'idem-input' }).then(
+    const missingKey = await client.submitForm(RUN_ID, 'wait_input', { inputVersion: 2, values: { host: '10.0.0.2' } }).then(
       () => undefined,
       (caught: unknown) => caught
     )
-    expect(conflict).toBeInstanceOf(LodestarError)
-    expect(conflict).toMatchObject({ code: 'idempotency_key_conflict', status: 409 })
+    expect(missingKey).toBeInstanceOf(LodestarError)
+    expect(missingKey).toMatchObject({ code: 'invalid_idempotency_key', status: 400, details: { error: 'invalid_idempotency_key' } })
+    expect((missingKey as LodestarError).details).toEqual({ error: 'invalid_idempotency_key' })
+    expect(headersOf(fetchMock.mock.calls[1][1]).has('idempotency-key')).toBe(false)
+
+    const invalidInput = await client.submitForm(RUN_ID, 'wait_input', { inputVersion: 2, values: { host: '' }, idempotencyKey: 'idem-input' }).then(
+      () => undefined,
+      (caught: unknown) => caught
+    )
+    expect(invalidInput).toBeInstanceOf(LodestarError)
+    expect(invalidInput).toMatchObject({ code: 'invalid_wait_input', status: 400 })
+    expect((invalidInput as LodestarError).details).toEqual({ error: 'invalid_wait_input', details: waitDetails })
   })
 
   it('pages conversation entries through N9 and returns EntriesPageResponse untouched', async () => {
@@ -292,6 +375,47 @@ describe('LodestarClient N1-N9 HTTP surface', () => {
 
     await expect(client.listConversationItems(CONVERSATION_ID, { afterSeq: 2, limit: 2 })).resolves.toEqual(page)
     expect(String(fetchMock.mock.calls[0][0])).toBe(`https://example.test/conversations/${CONVERSATION_ID}/entries?afterSeq=2&limit=2`)
+  })
+
+  it('keeps operation toolCallId and message toolCalls references in snapshot and N9 views', async () => {
+    const operation = {
+      id: 'op_1',
+      runId: RUN_ID,
+      toolName: 'alarm.query',
+      toolKind: 'business.query',
+      toolCallId: 'call_1',
+      status: 'running',
+      inputVersion: 1,
+      createdAt: T0,
+      updatedAt: T1,
+    }
+    const snapshotView = snapshot({ operations: [operation] as unknown as RunSnapshot['operations'] })
+    const page = {
+      entries: [
+        {
+          id: 'entry_1',
+          conversationId: CONVERSATION_ID,
+          runId: RUN_ID,
+          seq: 2,
+          createdAt: T1,
+          kind: 'assistant_message',
+          messageId: 'msg_1',
+          text: '完成',
+          toolCalls: [{ operationId: 'op_1', toolCallId: 'call_1' }],
+        },
+      ],
+      nextAfterSeq: null,
+    }
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(json(snapshotView)).mockResolvedValueOnce(json(page))
+    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock })
+
+    const snap = await client.getSnapshot(RUN_ID)
+    const entries = await client.listConversationItems(CONVERSATION_ID, { afterSeq: 1 })
+
+    expect(snap.operations[0]?.toolCallId).toBe('call_1')
+    expect(entries).toEqual(page)
+    expect(String(fetchMock.mock.calls[0][0])).toBe(`https://example.test/runs/${RUN_ID}/snapshot`)
+    expect(String(fetchMock.mock.calls[1][0])).toBe(`https://example.test/conversations/${CONVERSATION_ID}/entries?afterSeq=1`)
   })
 
   it('omits the N9 query string when no paging cursor is supplied', async () => {
@@ -436,7 +560,7 @@ describe('LodestarClient N6 framing, cursor, and reconnect', () => {
       },
       onDelta: (delta) => {
         if (cursorAtFirstDelta === undefined) cursorAtFirstDelta = handleCursor?.()
-        deltas.push(delta.text)
+        deltas.push(deltaText(delta))
       },
       onEvent: (event) => {
         persistentSeqs.push(event.seq)
@@ -456,7 +580,7 @@ describe('LodestarClient N6 framing, cursor, and reconnect', () => {
     const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock as unknown as typeof fetch })
     const deltas: string[] = []
 
-    await client.subscribeEvents(RUN_ID, { onDelta: (delta) => deltas.push(delta.text), onEvent: () => {} })
+    await client.subscribeEvents(RUN_ID, { onDelta: (delta) => deltas.push(deltaText(delta)), onEvent: () => {} })
     expect(deltas).toEqual([])
   })
 
@@ -541,7 +665,7 @@ describe('LodestarClient N6 framing, cursor, and reconnect', () => {
       after: 0,
       reconnect: { maxAttempts: 2, initialDelayMs: 0, maxDelayMs: 0 },
       onEvent: (event) => events.push(event.seq),
-      onDelta: (delta) => deltas.push(delta.text),
+      onDelta: (delta) => deltas.push(deltaText(delta)),
     })
 
     expect(fetchMock).toHaveBeenCalledTimes(2)
@@ -567,12 +691,15 @@ describe('LodestarClient N6 framing, cursor, and reconnect', () => {
   it('rejects malformed persistent frames and runId mismatches as STREAM_ERROR', async () => {
     const badShape = frame('run-event', { v: 2, seq: 1, runId: RUN_ID, type: 'not.a.real.event', at: T0, payload: {} }, 1)
     const mismatched = frame('run-event', { ...RUN_FINISHED, runId: 'run_other' }, 2)
+    const legacyNavigate = frame('run-event', { v: 2, seq: 1, runId: RUN_ID, type: 'ui.navigate', at: T0, payload: { target: '/old' } }, 1)
     const fetchMock = vi
       .fn<typeof fetch>()
       .mockResolvedValueOnce(sseResponse([badShape]))
       .mockResolvedValueOnce(sseResponse([mismatched]))
+      .mockResolvedValueOnce(sseResponse([legacyNavigate]))
     const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock as unknown as typeof fetch })
 
+    await expect(client.subscribeEvents(RUN_ID, { onEvent: () => {} })).rejects.toMatchObject({ code: 'STREAM_ERROR' })
     await expect(client.subscribeEvents(RUN_ID, { onEvent: () => {} })).rejects.toMatchObject({ code: 'STREAM_ERROR' })
     await expect(client.subscribeEvents(RUN_ID, { onEvent: () => {} })).rejects.toMatchObject({ code: 'STREAM_ERROR' })
   })
@@ -598,5 +725,284 @@ describe('LodestarClient N6 framing, cursor, and reconnect', () => {
     const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock as unknown as typeof fetch })
 
     await expect(client.subscribeEvents(RUN_ID, { signal: controller.signal, onEvent: () => {} })).rejects.toMatchObject({ code: 'ABORTED' })
+  })
+})
+
+describe('LodestarClient v41 SSE transient frames and stream controls', () => {
+  it('delivers all four transient kinds without advancing the cursor or counting stream-ready as data', async () => {
+    const e1 = persistent(1, 'run.status', { status: 'running', waitingCount: 0 })
+    const parts: Array<{ event: string; payload: unknown }> = [
+      { event: 'message.delta', payload: deltaFrame('你') },
+      { event: 'tool.call.generated', payload: toolCallGenerated() },
+      { event: 'ui.highlight.issued', payload: highlightIssued() },
+      { event: 'ui.toast.issued', payload: toastIssued() },
+    ]
+    const stream = [
+      frame('run-event', e1, 1),
+      frame('stream-ready', streamReady()),
+      ...parts.map((part) => frame(part.event, part.payload)),
+      frame('run-event', RUN_FINISHED, 2),
+    ].join('')
+    const fetchMock = vi.fn<typeof fetch>(async () => sseResponse([stream]))
+    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock })
+    const received: TransientDeltaFrame[] = []
+    const events: number[] = []
+    let handle: { readonly cursor: number } | undefined
+    let cursorAtFirstTransient: number | undefined
+    let resets = 0
+    let readys = 0
+
+    await client.subscribeEvents(RUN_ID, {
+      onCursorReady: (cursor) => {
+        handle = cursor
+      },
+      onStreamReset: () => {
+        resets += 1
+      },
+      onStreamReady: () => {
+        readys += 1
+      },
+      onDelta: (frameValue) => {
+        if (cursorAtFirstTransient === undefined) cursorAtFirstTransient = handle?.cursor
+        received.push(frameValue)
+      },
+      onEvent: (event) => events.push(event.seq),
+    })
+
+    expect(received.map((item) => item.type)).toEqual(['message.delta', 'tool.call.generated', 'ui.highlight.issued', 'ui.toast.issued'])
+    const byType = Object.fromEntries(received.map((item) => [item.type, item]))
+    expect(byType['message.delta']).toMatchObject({ messageId: 'msg_tmp', text: '你', attemptId: 'attempt_1' })
+    expect(byType['tool.call.generated']).toMatchObject({
+      attemptId: 'attempt_1',
+      messageId: 'msg_tmp',
+      toolCallId: 'call_1',
+      index: 0,
+      toolName: 'alarm.query',
+      title: '查询报警',
+    })
+    expect(byType['ui.highlight.issued']).toMatchObject({
+      attemptId: 'attempt_1',
+      operationId: 'op_highlight',
+      toolCallId: 'call_1',
+      target: 'latest-answer',
+    })
+    expect(byType['ui.toast.issued']).toMatchObject({
+      attemptId: 'attempt_1',
+      operationId: 'op_toast',
+      toolCallId: 'call_1',
+      text: '查询完成',
+    })
+    expect(cursorAtFirstTransient).toBe(1)
+    expect(handle?.cursor).toBe(2)
+    expect(events).toEqual([1, 2])
+    expect(resets).toBe(1)
+    expect(readys).toBe(1)
+  })
+
+  it('drops each malformed transient frame with diagnostics while keeping the persistent stream alive', async () => {
+    const e1 = persistent(1, 'run.status', { status: 'running', waitingCount: 0 })
+    const toolWithoutTitle = toolCallGenerated()
+    delete toolWithoutTitle.title
+    const highlightWithoutAttempt = highlightIssued()
+    delete highlightWithoutAttempt.attemptId
+    const badChunks = [
+      frame('message.delta', undefined, undefined, '{oops'),
+      frame('message.delta', { ...deltaFrame('extra'), seq: 1 }),
+      frame('message.delta', { ...deltaFrame('foreign'), runId: 'run_other' }),
+      frame('message.delta', deltaFrame('with-id'), 7),
+      frame('message.delta', deltaFrame('a'.repeat(64 * 1024))),
+      frame('message.delta', { ...deltaFrame('control-id'), messageId: 'msg\u0007' }),
+      `retry: 1000\nevent: message.delta\ndata: ${JSON.stringify(deltaFrame('with-retry'))}\n\n`,
+      'event: message.delta\ndata:\n\n',
+      frame('tool.call.generated', toolCallGenerated({ attemptId: 'not-an-attempt' })),
+      frame('tool.call.generated', toolCallGenerated({ toolCallId: 'bad call id' })),
+      frame('tool.call.generated', toolCallGenerated({ index: -1 })),
+      frame('tool.call.generated', toolCallGenerated({ messageId: '' })),
+      frame('tool.call.generated', toolCallGenerated({ toolName: 'Not Valid!' })),
+      frame('tool.call.generated', { ...toolWithoutTitle, arguments: { secret: 'x' } }),
+      frame('tool.call.generated', toolCallGenerated({ title: '标'.repeat(41) })),
+      frame('tool.call.generated', toolCallGenerated({ title: '两行\n标题' })),
+      frame('tool.call.generated', toolCallGenerated({ title: '   ' })),
+      frame('tool.call.generated', toolCallGenerated({ title: '标\u202e题' })),
+      frame('tool.call.generated', toolCallGenerated({ title: '标\u200b题' })),
+      frame('ui.highlight.issued', highlightWithoutAttempt),
+      frame('ui.highlight.issued', highlightIssued({ target: 'Latest' })),
+      frame('ui.toast.issued', toastIssued({ text: '两行\n提示' })),
+      frame('ui.toast.issued', toastIssued({ text: ` ${'x'.repeat(200)}` })),
+      frame('ui.toast.issued', toastIssued({ text: '提示\u202e' })),
+      frame('ui.toast.issued', toastIssued({ text: '\u200b提示' })),
+      frame('ui.toast.issued', toastIssued({ text: 'x'.repeat(201) })),
+      frame('ui.toast.issued', toastIssued({ text: '   ' })),
+      frame('ui.toast.issued', { ...toastIssued(), probe: true }),
+      frame('ui.toast.issued', undefined, undefined, '{bad'),
+    ]
+    const stream = [frame('run-event', e1, 1), ...badChunks, frame('message.delta', deltaFrame('仍然送达')), frame('run-event', RUN_FINISHED, 2)].join('')
+    const fetchMock = vi.fn<typeof fetch>(async () => sseResponse([stream]))
+    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock })
+    const diagnostics: Array<{ code: string; event: string; reason: string }> = []
+    const deltas: string[] = []
+    const events: number[] = []
+    let handle: { readonly cursor: number } | undefined
+    let cursorAtDelta: number | undefined
+
+    await client.subscribeEvents(RUN_ID, {
+      onCursorReady: (cursor) => {
+        handle = cursor
+      },
+      onDiagnostic: (diagnostic) => diagnostics.push(diagnostic),
+      onDelta: (frameValue) => {
+        if (cursorAtDelta === undefined) cursorAtDelta = handle?.cursor
+        deltas.push(deltaText(frameValue))
+      },
+      onEvent: (event) => events.push(event.seq),
+    })
+
+    expect(diagnostics).toHaveLength(badChunks.length)
+    expect(diagnostics.every((item) => item.code === 'invalid_transient_frame')).toBe(true)
+    expect(new Set(diagnostics.map((item) => item.event))).toEqual(new Set(['message.delta', 'tool.call.generated', 'ui.highlight.issued', 'ui.toast.issued']))
+    expect(diagnostics.every((item) => item.reason.length > 0)).toBe(true)
+    expect(deltas).toEqual(['仍然送达'])
+    expect(cursorAtDelta).toBe(1)
+    expect(events).toEqual([1, 2])
+    expect(handle?.cursor).toBe(2)
+  })
+
+  it('keeps the persistent stream alive when the diagnostic callback throws', async () => {
+    const stream = [frame('ui.toast.issued', toastIssued({ text: '' })), frame('run-event', RUN_FINISHED, 2)].join('')
+    const fetchMock = vi.fn<typeof fetch>(async () => sseResponse([stream]))
+    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock })
+    const events: number[] = []
+
+    await expect(
+      client.subscribeEvents(RUN_ID, {
+        onDiagnostic: () => {
+          throw new Error('diagnostic observer failed')
+        },
+        onEvent: (event) => events.push(event.seq),
+      })
+    ).resolves.toBeUndefined()
+    expect(events).toEqual([2])
+  })
+
+  it('resets before every connection and exposes stream-ready only after a strict valid control', async () => {
+    const e1 = persistent(1, 'run.status', { status: 'running', waitingCount: 0 })
+    const badControls = [
+      frame('stream-ready', { ...streamReady(), extra: true }),
+      frame('stream-ready', streamReady(), 9),
+      `retry: 500\nevent: stream-ready\ndata: ${JSON.stringify(streamReady())}\n\n`,
+      frame('stream-ready', undefined, undefined, '{bad'),
+      frame('stream-ready', streamReady('run_other')),
+      'event: stream-ready\ndata:\n\n',
+    ]
+    const first = [frame('stream-ready', streamReady()), ...badControls, frame('run-event', e1, 1)].join('')
+    const second = [frame('stream-ready', streamReady()), frame('run-event', RUN_FINISHED, 2)].join('')
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(sseResponse([first]))
+      .mockResolvedValueOnce(sseResponse([second]))
+    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock })
+    const order: string[] = []
+    const diagnostics: Array<{ code: string; event: string }> = []
+    const events: number[] = []
+    let handle: { readonly cursor: number } | undefined
+
+    await client.subscribeEvents(RUN_ID, {
+      after: 0,
+      reconnect: { maxAttempts: 2, initialDelayMs: 0, maxDelayMs: 0 },
+      onCursorReady: (cursor) => {
+        handle = cursor
+      },
+      onStreamReset: () => order.push('reset'),
+      onStreamReady: () => order.push('ready'),
+      onDiagnostic: (diagnostic) => diagnostics.push(diagnostic),
+      onEvent: (event) => events.push(event.seq),
+    })
+
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(order).toEqual(['reset', 'ready', 'reset', 'ready'])
+    expect(diagnostics).toHaveLength(badControls.length)
+    expect(diagnostics.every((item) => item.code === 'invalid_stream_control' && item.event === 'stream-ready')).toBe(true)
+    expect(events).toEqual([1, 2])
+    expect(handle?.cursor).toBe(2)
+    expect(headersOf(fetchMock.mock.calls[0]?.[1]).get('last-event-id')).toBeNull()
+    expect(headersOf(fetchMock.mock.calls[1]?.[1]).get('last-event-id')).toBe('1')
+  })
+
+  it('ignores unknown SSE event names without parsing, diagnosing, or moving the cursor', async () => {
+    const e1 = persistent(1, 'run.status', { status: 'running', waitingCount: 0 })
+    const stream = [
+      frame('future.event', undefined, undefined, 'not-json'),
+      frame('ui.navigate.issued', { operationId: 'op_nav', route: '/alarm' }),
+      frame('ui.navigate', { target: '/legacy' }, 3),
+      frame('run-event', e1, 1),
+      frame('run-event', RUN_FINISHED, 2),
+    ].join('')
+    const fetchMock = vi.fn<typeof fetch>(async () => sseResponse([stream]))
+    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock })
+    const diagnostics: unknown[] = []
+    const deltas: unknown[] = []
+    const events: number[] = []
+    let handle: { readonly cursor: number } | undefined
+
+    await client.subscribeEvents(RUN_ID, {
+      onCursorReady: (cursor) => {
+        handle = cursor
+      },
+      onDiagnostic: (diagnostic) => diagnostics.push(diagnostic),
+      onDelta: (frameValue) => deltas.push(frameValue),
+      onEvent: (event) => events.push(event.seq),
+    })
+
+    expect(diagnostics).toEqual([])
+    expect(deltas).toEqual([])
+    expect(events).toEqual([1, 2])
+    expect(handle?.cursor).toBe(2)
+  })
+
+  it('delivers persistent ui.navigate.issued and message toolCalls references without reclassifying them as transient', async () => {
+    const nav = persistent(1, 'ui.navigate.issued', {
+      operationId: 'op_nav',
+      toolCallId: 'call_1',
+      route: '/alarm',
+      query: { page: 2 },
+    })
+    const completed = persistent(2, 'message.completed', {
+      entryId: 'entry_1',
+      messageId: 'msg_1',
+      text: '完成',
+      toolCalls: [{ operationId: 'op_1', toolCallId: 'call_1' }],
+    })
+    const finished = persistent(3, 'run.finished', { status: 'completed', answer: '完成' })
+    const stream = [frame('stream-ready', streamReady()), frame('run-event', nav, 1), frame('run-event', completed, 2), frame('run-event', finished, 3)].join(
+      ''
+    )
+    const fetchMock = vi.fn<typeof fetch>(async () => sseResponse([stream]))
+    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock })
+    const events: RunEventEnvelope[] = []
+    const deltas: unknown[] = []
+    let handle: { readonly cursor: number } | undefined
+
+    await client.subscribeEvents(RUN_ID, {
+      onCursorReady: (cursor) => {
+        handle = cursor
+      },
+      onDelta: (frameValue) => deltas.push(frameValue),
+      onEvent: (event) => events.push(event),
+    })
+
+    expect(deltas).toEqual([])
+    expect(events.map((event) => [event.seq, event.type])).toEqual([
+      [1, 'ui.navigate.issued'],
+      [2, 'message.completed'],
+      [3, 'run.finished'],
+    ])
+    expect(events[0]?.payload).toEqual({ operationId: 'op_nav', toolCallId: 'call_1', route: '/alarm', query: { page: 2 } })
+    expect(events[1]?.payload).toEqual({
+      entryId: 'entry_1',
+      messageId: 'msg_1',
+      text: '完成',
+      toolCalls: [{ operationId: 'op_1', toolCallId: 'call_1' }],
+    })
+    expect(handle?.cursor).toBe(3)
   })
 })

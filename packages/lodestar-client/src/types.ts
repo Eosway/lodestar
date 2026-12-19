@@ -24,6 +24,7 @@ export type {
   DecisionView,
   EntriesPageResponse,
   EntryAppendedView,
+  InvalidWaitInputDetails,
   InputSubmissionView,
   InputSubmitRequest,
   InputSubmittedView,
@@ -50,7 +51,9 @@ export type {
   SystemRevisionEntryView,
   ToolResultEntryView,
   TransientDeltaFrame,
-  UiNavigateView,
+  UiHighlightIssuedView,
+  UiNavigateIssuedView,
+  UiToastIssuedView,
   UserInputEntryView,
   WaitClosedView,
   WaitFormFieldView,
@@ -142,12 +145,25 @@ export interface SubscribeEventsOptions {
   readonly reconnect?: boolean | ReconnectOptions
   /** 每次只收持久事件（`event: run-event`）；重复/已被快照覆盖的帧不会走到这里。 */
   readonly onEvent: (event: RunEvent) => void
-  /** 只收 `event: message.delta` 瞬态帧；它不推进游标。 */
+  /** 只收 `message.delta` / `tool.call.generated` / `ui.highlight.issued` / `ui.toast.issued` 瞬态帧；它不推进游标。 */
   readonly onDelta?: (frame: TransientDeltaFrame) => void
+  /** 每次建立连接（首连或重连）读流前调用：实时窗口复位，直到收到合法 `stream-ready`。 */
+  readonly onStreamReset?: () => void
+  /** 只在收到合法无 id 控制标记 `stream-ready` 后调用；此后到达的持久导航才是实时。 */
+  readonly onStreamReady?: () => void
+  /** 已知瞬态帧或控制标记畸形时报告诊断；不中断持久流，也不推进游标。 */
+  readonly onDiagnostic?: (diagnostic: StreamDiagnostic) => void
   /** 流建立前收到游标句柄；快照晚到时可调用 `alignTo(snapshot.lastEventSeq)`。 */
   readonly onCursorReady?: (cursor: EventStreamCursor) => void
   /** 只在收到持久终态事件 `run.finished` 后调用一次。 */
   readonly onEnd?: () => void
+}
+
+/** SSE 已知非持久帧的诊断；未知事件名安全忽略，不产生诊断。 */
+export interface StreamDiagnostic {
+  readonly code: 'invalid_transient_frame' | 'invalid_stream_control'
+  readonly event: string
+  readonly reason: string
 }
 
 export interface LodestarClientOptions {

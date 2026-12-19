@@ -2,36 +2,37 @@
 
 Vue 3 headless 绑定：只提供 `useLodestarTaskRun` 组合函数与类型面，不提供渲染组件，也不绑定 Pinia、Router、业务 store 或组件库。仓库内 `examples/` 是复制用的最小源码示例，不随包发布（`files: ["dist"]`）。
 
-> 口径：本文件对齐当前主仓 W6 源码（0.4.0 开发线）。**完整接入用法与 usage 明确留到 v0.4.1（v0.4.0 已知缺口）**，本版只记录已落地的公开 API、状态语义与迁移边界；不要参考旧版 README 的 `LodestarRunStatus` / `pendingApproval` / `terminal` 示例。
+> 口径：本文件对齐当前主仓 v41-bindings-core 绑定面（0.4.1 开发线）。**完整面板接入用法仍留到后续 v0.4.1 文档**，本版只记录已落地的公开 API、状态语义与迁移边界；不要参考旧版 README 的 `LodestarRunStatus` / `pendingApproval` / `terminal` 示例。
 
 ## 公开面
 
 - 根入口导出 `useLodestarTaskRun`，并再导出 `@eosway/lodestar-client/contract` 的稳定运行时面：`createLodestarClient`、`identityHeaders`、`LodestarClient`、`LodestarError`、`WIRE_ERROR_CODES`、`errorForStatus`、`formatIdentityHeader`、`formatPermissionsHeader`、`IdentityEncodingError`。
-- 本包自有类型（10 个）：`AttachRunOptions`、`LodestarMessage`、`LodestarStreamingMessage`、`LodestarToolState`、`LodestarUiError`、`RestoreConversationOptions`、`StartRunOptions`、`SubmitFormOptions`、`UseLodestarTaskRun`、`UseLodestarTaskRunOptions`。
-- 额外从根入口类型导出：`ApprovalWaitView`、`DecisionView`、`InputSubmissionView`、`RunStatus`、`RunTerminalStatus`、`UiNavigateView`；其余 client/spec 契约类型经 client contract 再导出。`RunStatus` / `RunTerminalStatus` 直接取自 spec，不在本包重复定义。
-- `useLodestarTaskRun(client: LodestarClient, options?: UseLodestarTaskRunOptions): UseLodestarTaskRun`；`UseLodestarTaskRunOptions` 当前只有 `onNavigate?: (view: UiNavigateView) => void`。
+- 本包自有类型（11 个）：`AttachRunOptions`、`LodestarMessage`、`LodestarPendingToolCall`、`LodestarStreamingMessage`、`LodestarToolState`、`LodestarUiError`、`RestoreConversationOptions`、`StartRunOptions`、`SubmitFormOptions`、`UseLodestarTaskRun`、`UseLodestarTaskRunOptions`。
+- 额外从根入口类型导出：`ApprovalWaitView`、`DecisionView`、`InputSubmissionView`、`RunStatus`、`RunTerminalStatus`、`UiHighlightIssuedView`、`UiNavigateIssuedView`、`UiToastIssuedView`；其余 client/spec 契约类型（含 `InvalidWaitInputDetails`、`TransientDeltaFrame`）经 client contract 再导出。`RunStatus` / `RunTerminalStatus` 直接取自 spec，不在本包重复定义。
+- `useLodestarTaskRun(client: LodestarClient, options?: UseLodestarTaskRunOptions): UseLodestarTaskRun`；`UseLodestarTaskRunOptions` 为 `onNavigate?: (view: UiNavigateIssuedView) => void`、`onHighlight?: (view: UiHighlightIssuedView) => void`、`onToast?: (view: UiToastIssuedView) => void`。
 
 ### 返回状态
 
-| 字段                                     | 类型                                                                                   | 来源与约束                                                                                                      |
-| ---------------------------------------- | -------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
-| `client`                                 | `LodestarClient`                                                                       | 构造时传入的 client                                                                                             |
-| `status`                                 | `ComputedRef<RunStatus \| undefined>`                                                  | 只取六态；`undefined` 表示尚未接入任何 run，不是第七态                                                          |
-| `terminalStatus`                         | `ComputedRef<RunTerminalStatus \| undefined>`                                          | 仅 `completed` / `failed` / `cancelled`，由 `isRunTerminal(status)` 推导                                        |
-| `isTerminal`                             | `ComputedRef<boolean>`                                                                 | `terminalStatus !== undefined`                                                                                  |
-| `run`                                    | `ShallowRef<RunView \| undefined>`                                                     | 服务端 `RunView`（N4/N5/N6 更新）                                                                               |
-| `runId` / `conversationId`               | `Ref<string \| undefined>`                                                             | 会话 id 只使用服务端 N7 返回的不透明 id，本包不生成                                                             |
-| `cancelling`                             | `ComputedRef<boolean>`                                                                 | `run.cancelRequestedAt !== undefined && status !== undefined && !isRunTerminal(status)`；不是第七个 `RunStatus` |
-| `failure`                                | `ComputedRef<RunFailure \| undefined>`                                                 | `run.failure`                                                                                                   |
-| `lastEventSeq`                           | `ComputedRef<number>`                                                                  | `run.lastEventSeq ?? 0`，只随持久事件推进                                                                       |
-| `messages`                               | `Ref<LodestarMessage[]>`                                                               | 只放持久消息：N9 条目与 `message.completed`（另有本地 `pending` 用户回显）                                      |
-| `streamingMessages`                      | `ComputedRef<LodestarStreamingMessage[]>`                                              | 只放按 `messageId` 键控的瞬态 delta 气泡                                                                        |
-| `tools`                                  | `ComputedRef<LodestarToolState[]>`                                                     | `operations`、`waits` 与 N9 `tool_result` 正文的合并视图                                                        |
-| `waits` / `approvalWaits` / `inputWaits` | `Ref<WaitView[]>` / `ComputedRef<ApprovalWaitView[]>` / `ComputedRef<InputWaitView[]>` | 来自 N1/N5 与 `wait.opened` / `wait.closed`                                                                     |
-| `operations`                             | `Ref<OperationView[]>`                                                                 | 来自 N5 与 `operation.updated`；工具执行状态权威                                                                |
-| `decisions` / `submissions`              | `Ref<Record<string, DecisionView>>` / `Ref<Record<string, InputSubmissionView>>`       | 以 `waitId` 为键的 N2/N3 回执及事件回执                                                                         |
-| `waitErrors`                             | `Ref<Record<string, LodestarUiError>>`                                                 | 以 `waitId` 为键的失败详情                                                                                      |
-| `error`                                  | `Ref<LodestarUiError \| undefined>`                                                    | 最近一次操作/流失败；`LodestarUiError` 为 `{ code?: string; message: string }`                                  |
+| 字段                                     | 类型                                                                                   | 来源与约束                                                                                                        |
+| ---------------------------------------- | -------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `client`                                 | `LodestarClient`                                                                       | 构造时传入的 client                                                                                               |
+| `status`                                 | `ComputedRef<RunStatus \| undefined>`                                                  | 只取六态；`undefined` 表示尚未接入任何 run，不是第七态                                                            |
+| `terminalStatus`                         | `ComputedRef<RunTerminalStatus \| undefined>`                                          | 仅 `completed` / `failed` / `cancelled`，由 `isRunTerminal(status)` 推导                                          |
+| `isTerminal`                             | `ComputedRef<boolean>`                                                                 | `terminalStatus !== undefined`                                                                                    |
+| `run`                                    | `ShallowRef<RunView \| undefined>`                                                     | 服务端 `RunView`（N4/N5/N6 更新）                                                                                 |
+| `runId` / `conversationId`               | `Ref<string \| undefined>`                                                             | 会话 id 只使用服务端 N7 返回的不透明 id，本包不生成                                                               |
+| `cancelling`                             | `ComputedRef<boolean>`                                                                 | `run.cancelRequestedAt !== undefined && status !== undefined && !isRunTerminal(status)`；不是第七个 `RunStatus`   |
+| `failure`                                | `ComputedRef<RunFailure \| undefined>`                                                 | `run.failure`                                                                                                     |
+| `lastEventSeq`                           | `ComputedRef<number>`                                                                  | `run.lastEventSeq ?? 0`，只随持久事件推进                                                                         |
+| `messages`                               | `Ref<LodestarMessage[]>`                                                               | 只放持久消息：N9 条目与 `message.completed`（另有本地 `pending` 用户回显）                                        |
+| `streamingMessages`                      | `ComputedRef<LodestarStreamingMessage[]>`                                              | 只放按 `messageId` 键控的瞬态 delta 气泡                                                                          |
+| `tools`                                  | `ComputedRef<LodestarToolState[]>`                                                     | `operations`、`waits` 与 N9 `tool_result` 正文的合并视图                                                          |
+| `pendingToolCalls`                       | `ComputedRef<LodestarPendingToolCall[]>`                                               | 只放 `tool.call.generated` 建立、尚未被同 `toolCallId` 的权威 Operation/历史接管的临时占位                        |
+| `waits` / `approvalWaits` / `inputWaits` | `Ref<WaitView[]>` / `ComputedRef<ApprovalWaitView[]>` / `ComputedRef<InputWaitView[]>` | 来自 N1/N5 与 `wait.opened` / `wait.closed`                                                                       |
+| `operations`                             | `Ref<OperationView[]>`                                                                 | 来自 N5 与 `operation.updated`；工具执行状态权威                                                                  |
+| `decisions` / `submissions`              | `Ref<Record<string, DecisionView>>` / `Ref<Record<string, InputSubmissionView>>`       | 以 `waitId` 为键的 N2/N3 回执及事件回执                                                                           |
+| `waitErrors`                             | `Ref<Record<string, LodestarUiError>>`                                                 | 以 `waitId` 为键的失败详情                                                                                        |
+| `error`                                  | `Ref<LodestarUiError \| undefined>`                                                    | 最近一次操作/流失败；`LodestarUiError` 为 `{ code?: string; message: string; details?: InvalidWaitInputDetails }` |
 
 ### 返回方法
 
@@ -62,7 +63,8 @@ Vue 3 headless 绑定：只提供 `useLodestarTaskRun` 组合函数与类型面�
 
 - 当前 run 可同时有多个等待：`waits` 是全量，`approvalWaits` / `inputWaits` 按 `kind` 过滤。批准/驳回/补参/到期/取消都只更新匹配的等待与反馈，**全程保持同一个 `runId` 与当前 run**；N2/N3 回执类型 `DecisionView` / `InputSubmissionView` 不含 `runId` / `resumedRunId`，本包不会因回执切换 run 或清空当前屏。
 - `decideApproval(waitId, decision)`：`decision` 为 `'approve' | 'reject'`。成功时把回执写入 `decisions[waitId]`，并把匹配的 open approval wait 标为 `approved` / `rejected`、补 `decisionId` / `resolvedAt`；返回 `DecisionView`。失败时写 `error` 与 `waitErrors[waitId]`，不把等待假装已决，返回 `undefined`。
-- `submitForm(waitId, values, options?)`：`SubmitFormOptions` 为 `{ inputVersion?: number; idempotencyKey?: string }`；`inputVersion` 缺省取当前 `waits` 中的版本，若仍缺失则写 `INVALID_ARGUMENT` 到 `error` 并返回 `undefined`。成功回执写入 `submissions[waitId]`；若回执带 `validationErrors` 或 `missing`，保留等待为 open（表单可据回执展示缺项/校验错误），不标记为已提交；否则把匹配的 open input wait 标为 `submitted`。返回 `InputSubmissionView`。
+- `submitForm(waitId, values, options?)`：`SubmitFormOptions` 为 `{ inputVersion?: number; idempotencyKey?: string }`；`inputVersion` 缺省取当前 `waits` 中的版本，若仍缺失则写 `INVALID_ARGUMENT` 到 `error` 并返回 `undefined`。`idempotencyKey` 显式优先；缺省取当前匹配等待的 `operationId` 并逐字符原样发送（不改写、不做 UUID/URL 编码），未知 wait 且无显式 key 时不补字段。201 回执写入 `submissions[waitId]`，不再含 `validationErrors`；`missing` 非空时保留等待为 open，否则把匹配的 open input wait 标为 `submitted`。返回 `InputSubmissionView`。
+- N3 字段非法返回 400 `invalid_wait_input` 时，`LodestarError.details` 仍保留整包响应体；本包 `uiError` 仅在该错误码且内层形状合法时，把 `details.details` 的 `{ missing, errors }` 复制到 `error.value.details` 与 `waitErrors[waitId].details`。`invalid_idempotency_key` 等其它错误只保留 `{ code, message }`，不伪装成可字段标注的 details；等待保持 open。
 - 失败（包括 N3 的 409 `idempotency_key_conflict` 与 N2/N3 的 409 `run_finished`）写入 `error` 与 `waitErrors[waitId]`，返回 `undefined`；冲突不会被当作已提交成功，也不写 `submissions`。多个等待按 `waitId` 独立：可以乱序批准/驳回/补参，互不覆盖；`decisions`、`submissions`、`waitErrors` 都以 `waitId` 为键。N2/N3 不再有 `runId` 返回值，也没有 `followRun`。
 - `expiresAt` / `waitStatus` 来自等待快照与事件（含到期/取消）；等待到期或取消后仍是同一 run，不触发换 run。
 
@@ -76,6 +78,13 @@ Vue 3 headless 绑定：只提供 `useLodestarTaskRun` 组合函数与类型面�
 - **N9 分页**：内部 `fetchAllEntries` 调 `client.listConversationItems(id, { limit: 100, afterSeq? })`，按 `nextAfterSeq` 翻到 `null` 为止，最多 50 页；游标不前进或超过页数上限抛 `LodestarError('HTTP_ERROR', ...)`，由当前操作写入 `error`，不替换旧屏。历史投影按 `seq` 排序：`user_input` / `assistant_message` 进入持久 `messages`，`tool_result` 进入 `tools` 的持久正文；`system_revision` / `summary` 不显示为聊天消息。`entry.appended`、`message.completed`、终态核对等按当前代触发 N9 重新同步，不依赖 SSE 缓存来重建历史。
 - **持久 `messages` vs 瞬态 `streamingMessages`**：`message.completed` 落为持久消息并清除同 `messageId` 的 delta 气泡；N9 已包含该消息时也会清理临时气泡并去重，竞态下不会丢失或重复追加。delta 只按 `messageId` 累加/更新 `streamingMessages`，同 `messageId` 的 `attemptId` 改变时从头开始该尝试文本；`message.delta` 不读写 `lastEventSeq` / 期间游标 / history token / `messages`。run 终态时清除该 run 尚未落定的临时气泡。最终答复只来自 `message.completed` 或 N9。
 - **持久事件游标**：`subscribeEvents` 的持久事件 `run-event` 带 `seq`，只有它能推进 `lastAppliedSeq` 与 `lastEventSeq`；重连 `Last-Event-ID` 使用最后持久 seq。重复/被快照覆盖的持久事件（`seq <= snapshot.lastEventSeq` 或 `seq <= lastAppliedSeq`）被丢弃，不重复追加消息或二次结算；delta 不参与游标比较。
+
+## UI 回调、stream-ready 门控与临时占位
+
+- `onHighlight(view: UiHighlightIssuedView)` 与 `onToast(view: UiToastIssuedView)` 只来自对应瞬态帧；`onNavigate(view: UiNavigateIssuedView)` 只来自持久 `ui.navigate.issued`，且必须是当前连接收到 `stream-ready` 后新到达的事件。`stream-ready` 之前（含首轮 catch-up、重连回放、staging 缓冲）的导航只更新历史/Operation，不调用回调；旧 `ui.navigate` 不再解析。
+- 三个回调按 `operationId` 分动作幂等：同 run 的重复帧或重连回放至多触发一次；新订阅 commit、新 attempt 或新 run 会复位幂等集合。回调同步抛错被吞掉，不影响订阅与投影；`issued` 只代表服务端已发布命令，不代表页面完成或业务动作成功。
+- `tool.call.generated` 按 `toolCallId` 建立或更新 `pendingToolCalls` 占位，`index` / `messageId` 只用于展示排序与归属，不用于绑定 Operation。新 `attemptId` 会清掉本 run 旧 attempt 的占位并忽略其迟到帧；`OperationView`（快照、N9 历史、`operation.updated`）与 `MessageCompletedView.toolCalls[]` 以同 `toolCallId` 接管并移除占位，之后迟到帧不会重建。run 终态、快照/重连、`reset`、切换 run 或切换订阅都会清理占位。
+- `pendingToolCalls` 是新增的独立只读字段，不并入 `tools` / `operations`（后者仍是执行状态权威），既有字段合同不变。`LodestarStreamingMessage` / `messages` / `operations` 等字段名与语义保持。
 
 ## `attachRun`、`start`、`reconcile` 与 follow
 
@@ -106,6 +115,12 @@ Vue 3 headless 绑定：只提供 `useLodestarTaskRun` 组合函数与类型面�
 4. 旧文档里的 `LodestarRunStatus`、`terminal`/`authoritative`、`pendingApproval`、`followRun`、`resumedRunId`、旧状态值 `expired`/`idle`/`streaming` 等已移除或不再是当前 API；状态以 `RunStatus` 六值、`terminalStatus`/`isTerminal`、`cancelling`、`approvalWaits`/`inputWaits` 与 `error`/`waitErrors` 为准。`restoreConversation(id, { resume: false })` 不会订阅、快照或 follow。
 5. **旧 0.3.8 会话**：W6 新列表只展示新的产品会话，旧 0.3.8 会话不在新列表/本包展示；**不做迁移、不做删除**，也不提供旧表只读适配或导入入口。
 6. **usage / 示例**：v0.4.0 不提供新的接入 usage，完整用法与示例留到 v0.4.1；本 README 不复制旧版渲染示例，避免把旧方式误当当前 API。仓库 `examples/` 不随包发布。
+
+### 0.4.1 绑定面破坏性变更
+
+1. `UiNavigateView` / `UiNavigatePayload` 零导出、类型编译失败；`onNavigate` 参数改为 `UiNavigateIssuedView`，持久事件名改为 `ui.navigate.issued`，且只在 `stream-ready` 后实时触发。接入方需把 `useLodestarTaskRun` 的 `onNavigate` 改成读取 `view.route` / `view.query` / `view.operationId`，并移除对旧事件名的判断。
+2. 新增 `onHighlight` / `onToast`（参数为 `UiHighlightIssuedView` / `UiToastIssuedView`）与 `pendingToolCalls` 字段；没有新增 client 级 `onNavigate` / `onHighlight` / `onToast`，统一只有 `onDelta(frame)`。
+3. `LodestarUiError` 新增可选 `details`（仅在 400 `invalid_wait_input` 内层形状合法时出现）；`InputSubmissionView.validationErrors` 已从类型与读取中删除，表单错误改看 400 details，201 缺项仍看 `missing`。`submitForm` 缺省键由随机 UUID 改为绑定等待的 `operationId`，请勿再依赖旧随机键。
 
 ## 范围
 

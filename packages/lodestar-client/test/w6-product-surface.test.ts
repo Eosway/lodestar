@@ -123,6 +123,71 @@ describe('LodestarClient W6 product surface N10-N14', () => {
     expect(JSON.stringify(first)).not.toMatch(/capset|writeTools|withheld|diagnostics|internalFlag|evilRoot|secretField/)
   })
 
+  it('keeps valid enumLabels with safe own keys and drops invalid or unlisted labels', async () => {
+    const levelLabels = Object.fromEntries([
+      ['low', '低'],
+      ['high', '高 <b>纯文本</b>'],
+      ['2', '数字二'],
+      ['true', '布尔真'],
+      ['constructor', '不得写入'],
+      ['__proto__', '不得写入'],
+      ['prototype', '不得写入'],
+      ['ghost', '不在枚举'],
+      ['bad-newline', '换\n行'],
+      ['bad-long', 'x'.repeat(65)],
+      ['bad-zero-width', '零\u200b宽'],
+    ])
+    const modeLabels = Object.fromEntries([
+      ['ok', '可用'],
+      ['constructor', '构造器标签'],
+    ])
+    const fetchMock = vi.fn<typeof fetch>(async () =>
+      json({
+        tools: [
+          {
+            name: 'alarm.query',
+            title: '查询报警',
+            kind: 'business.query',
+            inputSchema: {
+              type: 'object',
+              properties: {
+                level: {
+                  type: 'string',
+                  enum: ['low', 'high', 2, true, 'constructor', '__proto__', 'prototype', 'bad-newline', 'bad-long', 'bad-zero-width'],
+                  enumLabels: levelLabels,
+                },
+                mode: { type: 'string', enum: ['ok', 'constructor'], enumLabels: modeLabels },
+                unlabelled: { type: 'string', enum: ['x'], enumLabels: { missing: '不在枚举', x: 'x'.repeat(65) } },
+              },
+              required: ['level'],
+            },
+          },
+        ],
+      })
+    )
+    const client = createLodestarClient({ baseUrl: 'http://lodestar.test', fetch: fetchMock })
+
+    const catalogView = await client.capabilities()
+    const properties = catalogView.tools[0]?.inputSchema?.properties
+    const level = properties?.level?.enumLabels
+    const mode = properties?.mode?.enumLabels
+
+    expect(level).toBeDefined()
+    expect(Object.keys(level ?? {}).sort()).toEqual(['2', 'high', 'low', 'true'])
+    expect(level?.low).toBe('低')
+    expect(level?.high).toBe('高 <b>纯文本</b>')
+    expect(level?.['2']).toBe('数字二')
+    expect(level?.true).toBe('布尔真')
+    expect(Object.prototype.hasOwnProperty.call(level, 'constructor')).toBe(false)
+    expect(Object.prototype.hasOwnProperty.call(level, '__proto__')).toBe(false)
+    expect(Object.getPrototypeOf(level)).toBeNull()
+    expect(Object.isFrozen(level)).toBe(true)
+    expect(Object.getOwnPropertyDescriptor(level, 'low')).toMatchObject({ writable: false, configurable: false, enumerable: true })
+    expect(Object.keys(mode ?? {})).toEqual(['ok'])
+    expect(mode?.ok).toBe('可用')
+    expect(properties?.unlabelled).not.toHaveProperty('enumLabels')
+  })
+
   it('reads identity headers fresh for every product-surface method instead of caching them', async () => {
     let headerCall = 0
     const fetchMock = vi

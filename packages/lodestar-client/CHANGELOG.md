@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### ⚠ BREAKING CHANGES
+
+- **replace the legacy navigation surface with v0.4.1 UI issued events**: `UiNavigateView` and `UiNavigatePayload` are removed from every entry point; use `UiNavigateIssuedView`, `UiHighlightIssuedView` and `UiToastIssuedView`. `subscribeEvents.onDelta` receives the four-member transient union `TransientDeltaFrame`, and durable `ui.navigate.issued` arrives through `onEvent`; legacy durable `ui.navigate` is rejected. See README migration/stream-control notes for the required caller changes.
+- **drop `InputSubmissionView.validationErrors`**: 201 input receipts only carry `missing`; field errors arrive as HTTP 400 `invalid_wait_input` with structured `details` inside the response body retained by `LodestarError.details`.
+
+### Features
+
+- parse and strictly guard `message.delta`, `tool.call.generated`, `ui.highlight.issued` and `ui.toast.issued`; malformed known transient frames are diagnosed and dropped without killing the durable stream, unknown event names are ignored, and transient frames never advance cursors
+- deliver the non-persistent `stream-ready` control marker through `onStreamReset` / `onStreamReady` so callers can separate catch-up from live commands
+- preserve and validate N14 `inputSchema.enumLabels` with own scalar keys, safe prototype-free objects and bounded text; keep N3 default guidance on the exact wait `operationId`
+
 ## [0.4.0](https://github.com/Eosway/lodestar/compare/lodestar-client@0.3.8...lodestar-client@0.4.0) (2026-12-18)
 
 _`@eosway/lodestar-client` 0.4.0 migrates the HTTP/SSE binding to the runtime v0.4 contract, restores the W6 conversation and capability methods, and replaces legacy run/event DTOs with typed snapshots, waits, decisions, input submissions and durable run events. It ships as part of the lockstep v0.4.0 release (runtime refactor W0–W5e, W6 product conversation surface and B-69 redacted-delta chunking)._

@@ -1,4 +1,11 @@
-import type { AssistantToolCallView, OperationView, SessionEntryView, ToolResultEntryView, WaitView } from '@eosway/lodestar-client/contract'
+import type {
+  AssistantToolCallView,
+  InvalidWaitInputDetails,
+  OperationView,
+  SessionEntryView,
+  ToolResultEntryView,
+  WaitView,
+} from '@eosway/lodestar-client/contract'
 import { LodestarError } from '@eosway/lodestar-client/contract'
 
 import type { LodestarMessage, LodestarToolState, LodestarUiError } from '../types.js'
@@ -27,8 +34,37 @@ export interface ConversationProjection {
   readonly results: ToolHistoryResult[]
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function invalidWaitInputDetails(body: unknown): InvalidWaitInputDetails | undefined {
+  if (!isRecord(body) || !isRecord(body.details)) return undefined
+  const inner = body.details
+  if (!Array.isArray(inner.missing) || !inner.missing.every((item) => typeof item === 'string')) return undefined
+  if (!Array.isArray(inner.errors)) return undefined
+  const errors: Array<{ readonly path: string; readonly message: string; readonly keyword?: string }> = []
+  for (const item of inner.errors) {
+    if (!isRecord(item) || typeof item.path !== 'string' || typeof item.message !== 'string') return undefined
+    if (item.keyword !== undefined && typeof item.keyword !== 'string') return undefined
+    errors.push({
+      path: item.path,
+      message: item.message,
+      ...(item.keyword === undefined ? {} : { keyword: item.keyword }),
+    })
+  }
+  return { missing: [...inner.missing], errors }
+}
+
 export function uiError(caught: unknown): LodestarUiError {
-  if (caught instanceof LodestarError) return { code: caught.code, message: caught.message }
+  if (caught instanceof LodestarError) {
+    const details = caught.code === 'invalid_wait_input' ? invalidWaitInputDetails(caught.details) : undefined
+    return {
+      code: caught.code,
+      message: caught.message,
+      ...(details === undefined ? {} : { details }),
+    }
+  }
   if (caught instanceof Error) return { message: caught.message }
   return { message: String(caught) }
 }

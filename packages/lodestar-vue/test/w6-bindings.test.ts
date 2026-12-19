@@ -631,7 +631,8 @@ describe('W6 cursor isolation and delta reconciliation', () => {
 
     streams.delta('run-1', deltaFrame('run-1', 'msg-a', 'he', 'attempt-A'))
     streams.delta('run-1', deltaFrame('run-1', 'msg-a', 'llo', 'attempt-A'))
-    streams.delta('run-1', deltaFrame('run-1', 'msg-b', 'other', 'attempt-B'))
+    // v41 新 attempt 退役旧 attempt，独立消息同时保留时共用当前 attempt。
+    streams.delta('run-1', deltaFrame('run-1', 'msg-b', 'other', 'attempt-A'))
 
     expect(task.lastEventSeq.value).toBe(0)
     expect(task.messages.value.map((message) => message.text)).toEqual(['问'])

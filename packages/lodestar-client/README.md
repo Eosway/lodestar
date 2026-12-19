@@ -40,6 +40,18 @@ const list = await client.listRuns({ status: 'Completed', limit: 20 })
 await client.subscribeEvents(runId, {
   lastEventId,
   reconnect: { maxAttempts: 3 },
+  onStreamReset() {
+    // 每次建立连接（含重连）开始读取前：此前的实时窗口已结束
+  },
+  onStreamReady() {
+    // 首轮 catch-up 完成；此后到达的 ui.navigate.issued 才算实时
+  },
+  onDelta(frame) {
+    // message.delta / tool.call.generated / ui.highlight.issued / ui.toast.issued
+  },
+  onDiagnostic(diagnostic) {
+    console.warn(diagnostic.code, diagnostic.event, diagnostic.reason)
+  },
   onEvent(event) {
     lastEventId = String(event.seq)
     console.log(event.type, event.payload)
@@ -49,6 +61,21 @@ await client.subscribeEvents(runId, {
 ```
 
 SSE 使用 `fetch` + `ReadableStream`，不使用原生 `EventSource`，因此可以携带身份 Header 和 `Last-Event-ID`。
+
+### 瞬态帧与流控制
+
+- `onDelta` 只接收 `v: 2` 的 `message.delta`、`tool.call.generated`、`ui.highlight.issued`、`ui.toast.issued` 判别联合帧；没有单独的 `onNavigate` / `onHighlight` / `onToast`。
+- 已知瞬态事件必须与订阅的 `runId`、事件名一致，字段类型、字符集、上限与精确键集全部合法才交付；带 `seq` / `at` / `id` / `retry` 或多余字段的帧只触发 `onDiagnostic` 并丢弃，不终止持久流。
+- `event: stream-ready` 是服务端 catch-up 完成后的无 id 控制标记：它只触发 `onStreamReady`，不进入 `onEvent` / `onDelta`，不占 `seq`、不推进游标。`onStreamReset` 在每次连接开始读流前调用。
+- 瞬态帧不推进 `lastAppliedSeq` / `lastEventSeq`，不参与快照去重，不可回放，也不会清空游标；未知事件名被安全忽略，既不解析也不动游标。
+- 持久 `ui.navigate.issued` 仍作为 `run-event` 经 `onEvent` 交付，带 `seq` 且可回放；旧 `ui.navigate` 持久事件与 `UiNavigateView` / `UiNavigatePayload` 已移除。上层只有在本连接收到 `onStreamReady` 后才把新到达的 `ui.navigate.issued` 当作实时命令。
+- 持久 `run-event` 的畸形帧仍 fail-closed；观察诊断或流控回调抛错不会打断订阅。
+
+### 输入校验与 N14
+
+- `capabilities()` 每次调用实时读取并动态带上身份 Header；`inputSchema.enumLabels` 只保留 `enum` 内规范字符串标量的自有标签，剔除原型键（`__proto__` / `constructor` / `prototype`）、非法文本与超长标签，结果对象无原型且冻结。
+- N3 `submitForm` 的 `idempotencyKey` 原样作为 `Idempotency-Key` 发送；带 `conversationId` 的 N7 `createRun` 缺键时由服务端返回纯 `invalid_idempotency_key`，client 不自动补键。
+- N3 的 201 `InputSubmissionView` 不再含 `validationErrors`，缺项看 `missing`；字段非法由服务端返回 400 `invalid_wait_input`，结构化 `details` 位于 `LodestarError.details` 的响应包内（Vue 绑定提取到 `LodestarUiError.details`）。
 
 ## 会话（多轮）
 

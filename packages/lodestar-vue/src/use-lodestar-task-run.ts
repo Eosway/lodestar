@@ -20,7 +20,6 @@ import {
   type RunView,
   type SessionEntryView,
   type TransientDeltaFrame,
-  type UiNavigateView,
   type WaitView,
 } from '@eosway/lodestar-client/contract'
 import { isRunTerminal } from '@eosway/lodestar-spec'
@@ -29,6 +28,7 @@ import { computed, getCurrentScope, onScopeDispose, ref, shallowRef } from 'vue'
 import type {
   AttachRunOptions,
   LodestarMessage,
+  LodestarPendingToolCall,
   LodestarStreamingMessage,
   LodestarToolState,
   LodestarUiError,
@@ -71,15 +71,21 @@ interface ActiveSession {
   committed: boolean
   cancelled: boolean
   readonly follow: boolean
-  readonly buffer: RunEvent[]
+  readonly buffer: Array<{ readonly event: RunEvent; readonly live: boolean }>
   readonly deltas: TransientDeltaFrame[]
   lastAppliedSeq: number
   snapshot?: RunSnapshot
   entries: SessionEntryView[]
   streamError?: LodestarUiError
+  live: boolean
+  activeAttemptId?: string
+  readonly retiredAttempts: Set<string>
+  readonly takenOverToolCalls: Set<string>
+  readonly seenActions: { readonly navigate: Set<string>; readonly highlight: Set<string>; readonly toast: Set<string> }
 }
 
 type CommitMode = 'replace' | 'attach' | 'start'
+type UiActionKind = 'navigate' | 'highlight' | 'toast'
 
 export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarTaskRunOptions = {}): UseLodestarTaskRun {
   const run = shallowRef<RunView | undefined>()
@@ -94,6 +100,7 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
   const submissions = ref<Record<string, InputSubmissionView>>({})
   const waitErrors = ref<Record<string, LodestarUiError>>({})
   const error = ref<LodestarUiError | undefined>()
+  const pendingToolMap = ref<Record<string, LodestarPendingToolCall>>({})
 
   let generation = 0
   let active: ActiveSession | undefined
@@ -122,6 +129,11 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
   const streamingMessages = computed<LodestarStreamingMessage[]>(() => Object.values(streaming.value))
   const projection = computed(() => projectEntries(historyEntries.value))
   const tools = computed<LodestarToolState[]>(() => buildToolStates(operations.value, waits.value, projection.value))
+  const pendingToolCalls = computed<LodestarPendingToolCall[]>(() =>
+    Object.values(pendingToolMap.value).sort(
+      (left, right) => left.index - right.index || left.messageId.localeCompare(right.messageId) || left.toolCallId.localeCompare(right.toolCallId)
+    )
+  )
   const approvalWaits = computed<ApprovalWaitView[]>(() => waits.value.filter((wait): wait is ApprovalWaitView => wait.kind === 'approval'))
   const inputWaits = computed<InputWaitView[]>(() => waits.value.filter((wait): wait is InputWaitView => wait.kind === 'input'))
 
@@ -136,6 +148,50 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
   function clearStreamingForRun(targetRunId: string): void {
     const remaining = Object.fromEntries(Object.entries(streaming.value).filter(([, message]) => message.runId !== targetRunId))
     if (Object.keys(remaining).length !== Object.keys(streaming.value).length) streaming.value = remaining
+  }
+
+  function clearPendingToolCalls(): void {
+    pendingToolMap.value = {}
+  }
+
+  function removePendingToolCall(toolCallId: string): void {
+    if (!Object.prototype.hasOwnProperty.call(pendingToolMap.value, toolCallId)) return
+    const next = { ...pendingToolMap.value }
+    delete next[toolCallId]
+    pendingToolMap.value = next
+  }
+
+  function markTakenOver(session: ActiveSession, toolCallId: string | undefined): void {
+    if (toolCallId === undefined) return
+    session.takenOverToolCalls.add(toolCallId)
+    removePendingToolCall(toolCallId)
+  }
+
+  function resetSeenActions(session: ActiveSession): void {
+    session.seenActions.navigate.clear()
+    session.seenActions.highlight.clear()
+    session.seenActions.toast.clear()
+  }
+
+  function emitUiAction(session: ActiveSession, kind: UiActionKind, operationId: string, invoke: () => void): void {
+    const seen = session.seenActions[kind]
+    if (seen.has(operationId)) return
+    seen.add(operationId)
+    try {
+      invoke()
+    } catch {
+      // 应用回调失败不能打断事件流处理。
+    }
+  }
+
+  function activateToolAttempt(session: ActiveSession, attemptId: string): boolean {
+    if (session.activeAttemptId === attemptId) return true
+    if (session.retiredAttempts.has(attemptId)) return false
+    if (session.activeAttemptId !== undefined) session.retiredAttempts.add(session.activeAttemptId)
+    session.activeAttemptId = attemptId
+    clearPendingToolCalls()
+    resetSeenActions(session)
+    return true
   }
 
   function clearWaitFeedback(): void {
@@ -185,6 +241,10 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
       deltas: [],
       lastAppliedSeq: 0,
       entries: [],
+      live: false,
+      retiredAttempts: new Set<string>(),
+      takenOverToolCalls: new Set<string>(),
+      seenActions: { navigate: new Set<string>(), highlight: new Set<string>(), toast: new Set<string>() },
     }
     staging = session
     return session
@@ -209,6 +269,7 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
     completedMessages.clear()
     entryMessageIds.clear()
     clearStreaming()
+    clearPendingToolCalls()
   }
 
   function clearRunScoped(): void {
@@ -216,6 +277,7 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
     operations.value = []
     waits.value = []
     clearWaitFeedback()
+    clearPendingToolCalls()
   }
 
   function clearAll(): void {
@@ -240,11 +302,16 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
     if (isRunTerminal(snapshot.run.status)) clearStreamingForRun(snapshot.run.id)
     waits.value = [...snapshot.waits]
     operations.value = [...snapshot.operations]
+    if (active !== undefined) {
+      for (const operation of snapshot.operations) markTakenOver(active, operation.toolCallId)
+    }
+    clearPendingToolCalls()
   }
 
   function applyHistory(entries: readonly SessionEntryView[]): void {
     historyEntries.value = [...entries]
-    const projected = projectEntries(entries).messages.map((message) => {
+    const projectedConversation = projectEntries(entries)
+    const projected = projectedConversation.messages.map((message) => {
       if (message.role !== 'assistant') return message
       const known = entryMessageIds.get(message.id)
       return known === undefined ? message : { ...message, messageId: known }
@@ -273,6 +340,9 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
     }
     const remaining = Object.fromEntries(Object.entries(streaming.value).filter(([key]) => !settled.has(key)))
     streaming.value = remaining
+    if (active !== undefined) {
+      for (const call of projectedConversation.calls) markTakenOver(active, call.toolCallId)
+    }
   }
 
   async function fetchAllEntries(targetConversationId: string, startAfterSeq?: number): Promise<SessionEntryView[]> {
@@ -311,23 +381,58 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
     }
   }
 
-  function applyDelta(frame: TransientDeltaFrame): void {
+  function applyDelta(session: ActiveSession, frame: TransientDeltaFrame): void {
     if (frame.runId !== runId.value) return
     if (run.value !== undefined && isRunTerminal(run.value.status)) return
-    const settled = messages.value.some((message) => message.role === 'assistant' && (message.id === frame.messageId || message.messageId === frame.messageId))
-    if (settled) return
-    const existing = streaming.value[frame.messageId]
-    const resetForAttempt =
-      existing !== undefined && frame.attemptId !== undefined && existing.attemptId !== undefined && frame.attemptId !== existing.attemptId
-    const attemptId = frame.attemptId ?? existing?.attemptId
-    streaming.value = {
-      ...streaming.value,
-      [frame.messageId]: {
-        messageId: frame.messageId,
-        runId: frame.runId,
-        text: `${resetForAttempt ? '' : (existing?.text ?? '')}${frame.text}`,
-        ...(attemptId === undefined ? {} : { attemptId }),
-      },
+    if (frame.type === 'message.delta') {
+      if (frame.attemptId !== undefined && !activateToolAttempt(session, frame.attemptId)) return
+      const settled = messages.value.some(
+        (message) => message.role === 'assistant' && (message.id === frame.messageId || message.messageId === frame.messageId)
+      )
+      if (settled) return
+      const existing = streaming.value[frame.messageId]
+      const resetForAttempt =
+        existing !== undefined && frame.attemptId !== undefined && existing.attemptId !== undefined && frame.attemptId !== existing.attemptId
+      const attemptId = frame.attemptId ?? existing?.attemptId
+      streaming.value = {
+        ...streaming.value,
+        [frame.messageId]: {
+          messageId: frame.messageId,
+          runId: frame.runId,
+          text: `${resetForAttempt ? '' : (existing?.text ?? '')}${frame.text}`,
+          ...(attemptId === undefined ? {} : { attemptId }),
+        },
+      }
+      return
+    }
+    if (!activateToolAttempt(session, frame.attemptId)) return
+    switch (frame.type) {
+      case 'tool.call.generated': {
+        if (session.takenOverToolCalls.has(frame.toolCallId)) return
+        if (operations.value.some((operation) => operation.toolCallId === frame.toolCallId)) {
+          markTakenOver(session, frame.toolCallId)
+          return
+        }
+        const placeholder: LodestarPendingToolCall = {
+          toolCallId: frame.toolCallId,
+          runId: frame.runId,
+          attemptId: frame.attemptId,
+          messageId: frame.messageId,
+          index: frame.index,
+          toolName: frame.toolName,
+          ...(frame.title === undefined ? {} : { title: frame.title }),
+        }
+        pendingToolMap.value = { ...pendingToolMap.value, [frame.toolCallId]: placeholder }
+        return
+      }
+      case 'ui.highlight.issued': {
+        emitUiAction(session, 'highlight', frame.operationId, () => options.onHighlight?.(frame))
+        return
+      }
+      case 'ui.toast.issued': {
+        emitUiAction(session, 'toast', frame.operationId, () => options.onToast?.(frame))
+        return
+      }
     }
   }
 
@@ -346,7 +451,7 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
 
   function applySubmissionReceipt(receipt: InputSubmissionView): void {
     submissions.value = { ...submissions.value, [receipt.waitId]: receipt }
-    const validationFailed = (receipt.validationErrors?.length ?? 0) > 0 || (receipt.missing?.length ?? 0) > 0
+    const validationFailed = (receipt.missing?.length ?? 0) > 0
     if (validationFailed) return
     waits.value = waits.value.map((wait): WaitView =>
       wait.kind === 'input' && wait.id === receipt.waitId && wait.status === 'open' ? { ...wait, status: 'submitted', resolvedAt: receipt.submittedAt } : wait
@@ -418,6 +523,7 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
       run.value = view
       if (isRunTerminal(view.status)) {
         clearStreamingForRun(targetRunId)
+        clearPendingToolCalls()
         void scheduleFollow(myGeneration, targetRunId)
       }
     } catch (caught) {
@@ -431,7 +537,7 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
     await syncEntries(myGeneration)
   }
 
-  function applyPersistent(session: ActiveSession, event: RunEvent): void {
+  function applyPersistent(session: ActiveSession, event: RunEvent, live: boolean): void {
     if (session.cancelled || !session.committed || active !== session || session.runId !== runId.value) return
     // 持久事件只按自己的 seq 推进游标；重复事件不重复追加、不二次结算。
     if (event.seq <= session.lastAppliedSeq) return
@@ -471,6 +577,7 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
         }
         // run.finished 是终态边界：该 run 未落定的瞬态气泡一律作废，其他 run 的气泡不受影响。
         clearStreamingForRun(session.runId)
+        clearPendingToolCalls()
         // SSE 只作触发信号；终态与跟随由 N4 权威确认。
         void reconcileAfterFinish(session.generation, session.runId)
         break
@@ -487,6 +594,7 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
           createdAt: event.at,
           ...(conversationId.value === undefined ? {} : { conversationId: conversationId.value }),
         }
+        for (const call of payload.toolCalls ?? []) markTakenOver(session, call.toolCallId)
         completedMessages.set(payload.entryId, message)
         const index = messages.value.findIndex((candidate) => candidate.id === payload.entryId)
         if (index >= 0) {
@@ -504,6 +612,7 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
       }
       case 'operation.updated': {
         upsertOperation(event.payload.operation)
+        markTakenOver(session, event.payload.operation.toolCallId)
         break
       }
       case 'wait.opened':
@@ -523,12 +632,9 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
         void syncEntries(session.generation)
         break
       }
-      case 'ui.navigate': {
-        try {
-          options.onNavigate?.(event.payload as UiNavigateView)
-        } catch {
-          // 导航回调是应用侧代码，失败不能打断事件流处理。
-        }
+      case 'ui.navigate.issued': {
+        if (!live) break
+        emitUiAction(session, 'navigate', event.payload.operationId, () => options.onNavigate?.(event.payload))
         break
       }
     }
@@ -560,12 +666,14 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
     session.committed = true
     session.snapshotReady = true
     active = snapshot === undefined ? undefined : session
+    resetSeenActions(session)
     conversationId.value = session.conversationId
     run.value = snapshot?.run
     runId.value = snapshot === undefined ? undefined : session.runId
     if (snapshot !== undefined) {
       waits.value = [...snapshot.waits]
       operations.value = [...snapshot.operations]
+      for (const operation of snapshot.operations) markTakenOver(session, operation.toolCallId)
       session.lastAppliedSeq = snapshot.lastEventSeq
       session.cursor?.alignTo(snapshot.lastEventSeq)
     }
@@ -575,10 +683,10 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
     applyHistory(session.entries)
     const buffered = [...session.buffer]
     session.buffer.length = 0
-    for (const event of buffered) applyPersistent(session, event)
+    for (const entry of buffered) applyPersistent(session, entry.event, entry.live)
     const deltas = [...session.deltas]
     session.deltas.length = 0
-    for (const frame of deltas) applyDelta(frame)
+    for (const frame of deltas) applyDelta(session, frame)
     if (session.streamError !== undefined) {
       error.value = session.streamError
       void reconcileAfterFinish(session.generation, session.runId)
@@ -592,6 +700,15 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
         ...(attachOptions.after === undefined ? {} : { after: attachOptions.after }),
         ...(attachOptions.reconnect === undefined ? {} : { reconnect: attachOptions.reconnect }),
         signal: session.controller.signal,
+        onStreamReset: () => {
+          if (session.cancelled) return
+          session.live = false
+          if (session.committed && active === session) clearPendingToolCalls()
+        },
+        onStreamReady: () => {
+          if (session.cancelled) return
+          session.live = true
+        },
         onCursorReady: (cursor) => {
           if (session.cancelled) return
           session.cursor = cursor
@@ -605,17 +722,17 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
             return
           }
           if (active !== session || frame.runId !== targetRunId) return
-          applyDelta(frame)
+          applyDelta(session, frame)
         },
         onEvent: (event) => {
           if (session.cancelled) return
           if (!session.committed) {
             if (stale(session.generation) || staging !== session || event.runId !== targetRunId) return
-            session.buffer.push(event)
+            session.buffer.push({ event, live: session.live })
             return
           }
           if (active !== session || event.runId !== targetRunId) return
-          applyPersistent(session, event)
+          applyPersistent(session, event, session.live)
         },
       })
       .catch((caught: unknown) => {
@@ -879,11 +996,12 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
       error.value = { code: 'INVALID_ARGUMENT', message: 'No inputVersion available for this wait' }
       return undefined
     }
+    const idempotencyKey = submitOptions.idempotencyKey ?? wait?.operationId
     try {
       const receipt = await client.submitForm(targetRunId, waitId, {
         inputVersion,
         values,
-        ...(submitOptions.idempotencyKey === undefined ? {} : { idempotencyKey: submitOptions.idempotencyKey }),
+        ...(idempotencyKey === undefined ? {} : { idempotencyKey }),
       })
       if (stale(myGeneration) || runId.value !== targetRunId) return undefined
       applySubmissionReceipt(receipt)
@@ -976,6 +1094,7 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
     messages,
     streamingMessages,
     tools,
+    pendingToolCalls,
     waits,
     approvalWaits,
     inputWaits,

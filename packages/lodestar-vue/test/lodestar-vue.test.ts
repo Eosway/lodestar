@@ -342,7 +342,7 @@ describe('waits and run identity', () => {
     expect(task.submissions.value['wait-i1']?.inputVersion).toBe(6)
   })
 
-  it('keeps validation feedback on the open form and treats 409 idempotency_key_conflict as a programming error', async () => {
+  it('keeps missing feedback on the open form and exposes structured invalid_wait_input details', async () => {
     const input = inputWait({ id: 'wait-i1', operationId: 'op-i1', inputVersion: 1 })
     const mock = makeClient()
     mock.getSnapshot.mockResolvedValue(runSnapshot({ run: runView({ status: 'waiting', waitingCount: 1 }), waits: [input] }))
@@ -350,7 +350,6 @@ describe('waits and run identity', () => {
       operationStatus: 'awaiting_input',
       inputVersion: 2,
       missing: ['deviceId'],
-      validationErrors: ['deviceId must be a string'],
     })
     mock.submitForm.mockResolvedValueOnce(validationReceipt)
     const task = useLodestarTaskRun(mock.client)
@@ -361,7 +360,7 @@ describe('waits and run identity', () => {
     expect(task.error.value).toBeUndefined()
     expect(task.runId.value).toBe('run-1')
     expect(task.waits.value[0]?.status).toBe('open')
-    expect(task.submissions.value['wait-i1']?.validationErrors).toEqual(['deviceId must be a string'])
+    expect(task.submissions.value['wait-i1']).not.toHaveProperty('validationErrors')
     expect(task.submissions.value['wait-i1']?.missing).toEqual(['deviceId'])
 
     mock.submitForm.mockRejectedValueOnce(new LodestarError('idempotency_key_conflict', 'same key with a different body', { status: 409 }))
@@ -377,6 +376,18 @@ describe('waits and run identity', () => {
     expect(task.waits.value[0]?.status).toBe('open')
     expect(task.submissions.value['wait-i1']).toEqual(validationReceipt)
     expect(task.runId.value).toBe('run-1')
+
+    const waitDetails = { missing: ['deviceId'], errors: [{ path: 'deviceId', message: '必须为字符串', keyword: 'type' }] }
+    mock.submitForm.mockRejectedValueOnce(
+      new LodestarError('invalid_wait_input', '补参校验失败', {
+        status: 400,
+        details: { error: 'invalid_wait_input', details: waitDetails },
+      })
+    )
+    expect(await task.submitForm('wait-i1', { deviceId: 42 })).toBeUndefined()
+    expect(task.error.value).toEqual({ code: 'invalid_wait_input', message: '补参校验失败', details: waitDetails })
+    expect(task.waitErrors.value['wait-i1']).toEqual({ code: 'invalid_wait_input', message: '补参校验失败', details: waitDetails })
+    expect(task.waits.value[0]?.status).toBe('open')
   })
 
   it('does not swallow a 409 run_finished decision conflict or switch the active run', async () => {

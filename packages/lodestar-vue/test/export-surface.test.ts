@@ -8,6 +8,7 @@ import * as vue from '../src/index.js'
 import type {
   AttachRunOptions,
   LodestarMessage,
+  LodestarPendingToolCall,
   LodestarStreamingMessage,
   LodestarToolState,
   LodestarUiError,
@@ -23,6 +24,7 @@ import type {
 function describeSurface(input: {
   attachrunoptions?: AttachRunOptions
   lodestarmessage?: LodestarMessage
+  lodestarpendingtoolcall?: LodestarPendingToolCall
   lodestarstreamingmessage?: LodestarStreamingMessage
   lodestartoolstate?: LodestarToolState
   lodestarerror?: LodestarUiError
@@ -73,6 +75,14 @@ const restoreReturnsVoid: SameValues<Awaited<ReturnType<UseLodestarTaskRun['rest
 const newConversationReturnsId: SameValues<Awaited<ReturnType<UseLodestarTaskRun['newConversation']>>, string | undefined> = true
 const sameRunStatus: SameValues<RunStatus, SpecRunStatus> = true
 const sameTerminalStatus: SameValues<RunTerminalStatus, SpecRunTerminalStatus> = true
+const hasPendingToolCalls: HasKey<UseLodestarTaskRun, 'pendingToolCalls'> = true
+const uiErrorHasDetails: HasKey<LodestarUiError, 'details'> = true
+type NavigateView = Parameters<NonNullable<UseLodestarTaskRunOptions['onNavigate']>>[0]
+type HighlightView = Parameters<NonNullable<UseLodestarTaskRunOptions['onHighlight']>>[0]
+type ToastView = Parameters<NonNullable<UseLodestarTaskRunOptions['onToast']>>[0]
+const navigateHasRoute: HasKey<NavigateView, 'route'> = true
+const highlightHasTarget: HasKey<HighlightView, 'target'> = true
+const toastHasText: HasKey<ToastView, 'text'> = true
 
 describe('package export surface', () => {
   it('keeps exactly the runtime values the package root promises', () => {
@@ -97,6 +107,7 @@ describe('package export surface', () => {
     const known: Array<keyof Parameters<typeof describeSurface>[0]> = [
       'attachrunoptions',
       'lodestarmessage',
+      'lodestarpendingtoolcall',
       'lodestarstreamingmessage',
       'lodestartoolstate',
       'lodestarerror',
@@ -106,7 +117,7 @@ describe('package export surface', () => {
       'uselodestartaskrun',
       'uselodestartaskrunoptions',
     ]
-    expect(known).toHaveLength(10)
+    expect(known).toHaveLength(11)
   })
 
   it('takes the six-value run vocabulary from spec instead of restating it', () => {
@@ -117,7 +128,7 @@ describe('package export surface', () => {
   it('keeps the list itself honest by counting the interfaces it claims to cover', () => {
     const source = readFileSync(join(packageRoot(), 'src/types.ts'), 'utf8')
     const declared = source.match(/^export interface (\w+)/gm) ?? []
-    expect(declared).toHaveLength(10)
+    expect(declared).toHaveLength(11)
   })
 
   it('forbids legacy task methods and run-switching receipt fields at the type level', () => {
@@ -133,10 +144,22 @@ describe('package export surface', () => {
     ]).toEqual(new Array(8).fill(false))
     expect([hasNewConversation, hasRenameConversation, hasArchiveConversation, hasRestoreResume, restoreOnlyResume]).toEqual(new Array(5).fill(true))
     expect([restoreFirstIsString, restoreSecondHasResume, restoreReturnsVoid, newConversationReturnsId]).toEqual([true, true, true, true])
+    expect([hasPendingToolCalls, uiErrorHasDetails, navigateHasRoute, highlightHasTarget, toastHasText]).toEqual(new Array(5).fill(true))
   })
 
   it('keeps removed legacy symbols out of every vue source file', () => {
-    const banned = ['RunEndStatus', 'TaskStatus', 'TerminalStatus', 'SseEnvelope', 'Item', 'ItemPayload', 'ApprovalStatus', 'UiNavigatePayload', 'needsInput']
+    const banned = [
+      'RunEndStatus',
+      'TaskStatus',
+      'TerminalStatus',
+      'SseEnvelope',
+      'Item',
+      'ItemPayload',
+      'ApprovalStatus',
+      'UiNavigatePayload',
+      'UiNavigateView',
+      'needsInput',
+    ]
     const files = sourceFiles(join(packageRoot(), 'src'))
     expect(files.length).toBeGreaterThan(0)
     for (const file of files) {
@@ -146,6 +169,7 @@ describe('package export surface', () => {
         expect(pattern.test(text), `${file.slice(packageRoot().length + 1)} 仍引用旧符号 ${symbol}`).toBe(false)
       }
       expect(text, `${file.slice(packageRoot().length + 1)} 仍含旧路由`).not.toMatch(/\/invocations|\/by-idempotency-key|\/items\b/)
+      expect(text, `${file.slice(packageRoot().length + 1)} 仍含旧 ui.navigate 事件`).not.toMatch(/['"]ui\.navigate['"]/)
     }
   })
 

@@ -6,6 +6,7 @@ import type {
   CreateRunRequest,
   DecisionAction,
   DecisionView,
+  InvalidWaitInputDetails,
   InputSubmissionView,
   InputWaitView,
   LodestarClient,
@@ -19,7 +20,9 @@ import type {
   RunTerminalStatus,
   RunView,
   ToolResultEntryView,
-  UiNavigateView,
+  UiHighlightIssuedView,
+  UiNavigateIssuedView,
+  UiToastIssuedView,
   WaitFormView,
   WaitStatus,
   WaitView,
@@ -85,6 +88,18 @@ export interface LodestarToolState {
 export interface LodestarUiError {
   readonly code?: string
   readonly message: string
+  readonly details?: InvalidWaitInputDetails
+}
+
+/** `tool.call.generated` 建立的临时工具占位；只由同 toolCallId 的权威 Operation 接管。 */
+export interface LodestarPendingToolCall {
+  readonly toolCallId: string
+  readonly runId: string
+  readonly attemptId: string
+  readonly messageId: string
+  readonly index: number
+  readonly toolName: string
+  readonly title?: string
 }
 
 export interface StartRunOptions {
@@ -112,7 +127,9 @@ export interface SubmitFormOptions {
 }
 
 export interface UseLodestarTaskRunOptions {
-  readonly onNavigate?: (view: UiNavigateView) => void
+  readonly onNavigate?: (view: UiNavigateIssuedView) => void
+  readonly onHighlight?: (view: UiHighlightIssuedView) => void
+  readonly onToast?: (view: UiToastIssuedView) => void
 }
 
 export interface UseLodestarTaskRun {
@@ -134,6 +151,7 @@ export interface UseLodestarTaskRun {
   /** 只含按 messageId 键控的 delta 临时气泡。 */
   readonly streamingMessages: ComputedRef<LodestarStreamingMessage[]>
   readonly tools: ComputedRef<LodestarToolState[]>
+  readonly pendingToolCalls: ComputedRef<LodestarPendingToolCall[]>
   readonly waits: Ref<WaitView[]>
   readonly approvalWaits: ComputedRef<ApprovalWaitView[]>
   readonly inputWaits: ComputedRef<InputWaitView[]>
@@ -156,4 +174,13 @@ export interface UseLodestarTaskRun {
   readonly reconcile: () => Promise<void>
 }
 
-export type { ApprovalWaitView, DecisionView, InputSubmissionView, RunStatus, RunTerminalStatus, UiNavigateView }
+export type {
+  ApprovalWaitView,
+  DecisionView,
+  InputSubmissionView,
+  RunStatus,
+  RunTerminalStatus,
+  UiHighlightIssuedView,
+  UiNavigateIssuedView,
+  UiToastIssuedView,
+}

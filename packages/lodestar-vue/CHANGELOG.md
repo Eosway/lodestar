@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### ⚠ BREAKING CHANGES
+
+- **replace the legacy navigation callback surface**: `UiNavigateView` and `UiNavigatePayload` are removed; `onNavigate` now receives `UiNavigateIssuedView` and fires only for live `ui.navigate.issued` after `stream-ready`. Add the new `onHighlight(view: UiHighlightIssuedView)` and `onToast(view: UiToastIssuedView)` callbacks; callers migrating from 0.4.0 must switch their view types and stop expecting replay to navigate.
+- **remove `validationErrors` form handling**: 201 receipts are judged by `missing`, and HTTP 400 `invalid_wait_input` details are exposed through `LodestarUiError.details`. `submitForm` now defaults its idempotency key to the matching wait `operationId` instead of a random UUID (explicit keys still win; unknown waits receive no key).
+
+### Features
+
+- add read-only `pendingToolCalls` placeholders keyed by `toolCallId`, taken over by authoritative Operations / completed tool calls, cleared on new attempt, terminal state, snapshot/reconnect, reset or run switch
+- make `onNavigate` / `onHighlight` / `onToast` idempotent per `operationId` within a live subscription and isolate callback failures from stream projection
+
 ## [0.4.0](https://github.com/Eosway/lodestar/compare/lodestar-vue@0.3.8...lodestar-vue@0.4.0) (2026-12-18)
 
 _`@eosway/lodestar-vue` 0.4.0 migrates `useLodestarTaskRun` to the runtime v0.4 contract and restores the W6 conversation lifecycle, restore and follow capabilities. It exposes durable messages and transient streaming messages separately, merges real operations with session tool entries, and lets a caller attach to or resume the active run of a conversation. It ships as part of the lockstep v0.4.0 release (runtime refactor W0–W5e, W6 product conversation surface and B-69 redacted-delta chunking)._

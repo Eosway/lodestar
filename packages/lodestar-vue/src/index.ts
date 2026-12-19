@@ -6,6 +6,7 @@ export * from '@eosway/lodestar-client/contract'
 export type {
   AttachRunOptions,
   LodestarMessage,
+  LodestarPendingToolCall,
   LodestarStreamingMessage,
   LodestarToolState,
   LodestarUiError,
