@@ -18,12 +18,12 @@ import { SUMMARY_STRATEGIES, TOOL_RESULT_OUTCOMES } from '@eosway/lodestar-runti
 import { TOOL_EVIDENCE_KINDS } from './types.js'
 
 /**
- * W1c：运行时聚合存储的独立新迁移。
+ * v0.4.1：运行时聚合存储的版本化迁移与建表。
  *
- * 只做 `CREATE TABLE IF NOT EXISTS` / `CREATE INDEX IF NOT EXISTS` / `CREATE TRIGGER IF NOT EXISTS`；
- * 绝不调用旧建表/补列/重建路径，也绝不 ALTER/DROP/UPDATE
- * 任何旧表（runs / run_events / tool_invocations / items / conversations）。全部新表以 `runtime_` 前缀命名，
- * 所有外键只指向新表并采用 `ON DELETE RESTRICT`（不 CASCADE 删除审计/证据/发件箱/条目）。
+ * 新库直接建当前 CHECK；0.4.0 旧库按 `PRAGMA user_version` 在单事务内重建
+ * runtime_operations / runtime_waits / runtime_audit_log / runtime_events 四表，
+ * 新 CHECK 同时接受历史 `ui.navigate` 旧值以保留旧行，旧行绝不重写为新语义。
+ * 不调用旧 0.3.x 建表/补列/重建路径，也不触碰旧五表。
  */
 
 function sqlList(values: readonly string[]): string {
@@ -39,6 +39,16 @@ const PERSISTED_EVENT_TYPES = RUN_EVENT_TYPES.filter((type) => type !== ('messag
 if (PERSISTED_EVENT_TYPES.length !== 10 || (PERSISTED_EVENT_TYPES as readonly string[]).includes('message.delta')) {
   throw new Error('W1c runtime schema expects exactly 10 persisted event types without message.delta')
 }
+
+/** v0.4.1 当前 schema 版本（由 `PRAGMA user_version` 记录）。 */
+export const RUNTIME_SCHEMA_VERSION = 1
+
+/**
+ * SQL CHECK 同时接受历史旧值（0.4.0 的 ui.navigate）与当前值；旧值仅用于读取旧行，
+ * 新代码只写当前 TOOL_KINDS / RUN_EVENT_TYPES（旧值不会由当前公开类型接受）。
+ */
+const ACCEPTED_TOOL_KINDS = [...new Set([...TOOL_KINDS, 'ui.navigate'])]
+const ACCEPTED_EVENT_TYPES = [...new Set([...PERSISTED_EVENT_TYPES, 'ui.navigate'])]
 
 export const RUNTIME_TABLES = [
   'runtime_conversations',
@@ -62,6 +72,7 @@ export const RUNTIME_INDEXES = [
   'idx_runtime_runs_conversation',
   'idx_runtime_runs_conversation_active',
   'idx_runtime_operations_run_created',
+  'idx_runtime_operations_run_tool_call',
   'idx_runtime_waits_run_created',
   'idx_runtime_waits_operation_open',
   'idx_runtime_decisions_wait',
@@ -111,6 +122,133 @@ function immutableTriggers(table: string): string {
   `
 }
 
+function createTablePrefix(tableName: string, ifNotExists: boolean): string {
+  return `CREATE TABLE ${ifNotExists ? 'IF NOT EXISTS ' : ''}${tableName}`
+}
+
+function operationsTableSql(tableName: string, ifNotExists: boolean): string {
+  return `${createTablePrefix(tableName, ifNotExists)} (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL REFERENCES runtime_runs(id) ON DELETE RESTRICT,
+    actor_id TEXT NOT NULL,
+    tool_name TEXT NOT NULL,
+    tool_kind TEXT NOT NULL CHECK (tool_kind IN (${sqlList(ACCEPTED_TOOL_KINDS)})),
+    risk_level TEXT CHECK (risk_level IS NULL OR risk_level IN (${sqlList(RISK_LEVELS)})),
+    status TEXT NOT NULL CHECK (status IN (${sqlList(OPERATION_STATUSES)})),
+    input_version INTEGER NOT NULL CHECK (input_version >= 1),
+    args_summary TEXT,
+    args_digest TEXT,
+    execution_args TEXT NOT NULL,
+    secret_fields TEXT,
+    outcome_kind TEXT CHECK (outcome_kind IS NULL OR outcome_kind IN ('succeeded', 'failed', 'rejected', 'expired', 'cancelled', 'unknown')),
+    outcome_outbound INTEGER CHECK (outcome_outbound IS NULL OR outcome_outbound IN (0, 1)),
+    outcome_code TEXT,
+    outcome_reason TEXT,
+    outcome_retryable INTEGER CHECK (outcome_retryable IS NULL OR outcome_retryable IN (0, 1)),
+    outcome_audit_id TEXT,
+    outcome_decision_id TEXT,
+    outcome_wait_id TEXT,
+    outcome_result_summary TEXT,
+    outcome_result_chart TEXT,
+    outcome_elapsed_ms INTEGER,
+    outcome_wait_ms INTEGER,
+    current_wait_id TEXT,
+    decision_id TEXT,
+    decision_actor_id TEXT,
+    tool_call_id TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    CHECK ((status IN ('succeeded', 'failed', 'rejected', 'expired', 'cancelled', 'unknown')) = (outcome_kind IS NOT NULL)),
+    CHECK (outcome_kind IS NULL OR outcome_kind = status)
+  )`
+}
+
+function waitsTableSql(tableName: string, ifNotExists: boolean): string {
+  return `${createTablePrefix(tableName, ifNotExists)} (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL REFERENCES runtime_runs(id) ON DELETE RESTRICT,
+    operation_id TEXT NOT NULL REFERENCES runtime_operations(id) ON DELETE RESTRICT,
+    actor_id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN (${sqlList(WAIT_KINDS)})),
+    status TEXT NOT NULL CHECK (status IN (${sqlList(WAIT_STATUSES)})),
+    input_version INTEGER NOT NULL CHECK (input_version >= 1),
+    tool_name TEXT NOT NULL,
+    tool_kind TEXT NOT NULL CHECK (tool_kind IN (${sqlList(ACCEPTED_TOOL_KINDS)})),
+    risk_level TEXT CHECK (risk_level IS NULL OR risk_level IN (${sqlList(RISK_LEVELS)})),
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    resolved_at TEXT,
+    form_json TEXT,
+    summary TEXT,
+    args_redacted TEXT,
+    card_json TEXT CHECK (card_json IS NULL OR card_json IN (${sqlList(CONFIRMATION_CARDS.map((card) => JSON.stringify(card)))})),
+    decision_id TEXT,
+    CHECK ((status = 'open') = (resolved_at IS NULL)),
+    CHECK (
+      (kind = 'input' AND status IN ('open', 'submitted', 'expired', 'cancelled'))
+      OR (kind = 'approval' AND status IN ('open', 'approved', 'rejected', 'expired', 'cancelled'))
+    )
+  )`
+}
+
+function eventsTableSql(tableName: string, ifNotExists: boolean): string {
+  return `${createTablePrefix(tableName, ifNotExists)} (
+    run_id TEXT NOT NULL REFERENCES runtime_runs(id) ON DELETE RESTRICT,
+    seq INTEGER NOT NULL CHECK (seq >= 1),
+    type TEXT NOT NULL CHECK (type IN (${sqlList(ACCEPTED_EVENT_TYPES)})),
+    at TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    PRIMARY KEY (run_id, seq)
+  )`
+}
+
+function auditLogTableSql(tableName: string, ifNotExists: boolean): string {
+  return `${createTablePrefix(tableName, ifNotExists)} (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL REFERENCES runtime_runs(id) ON DELETE RESTRICT,
+    operation_id TEXT NOT NULL REFERENCES runtime_operations(id) ON DELETE RESTRICT,
+    input_version INTEGER NOT NULL CHECK (input_version >= 1),
+    decision_id TEXT,
+    attempt INTEGER,
+    actor_id TEXT NOT NULL,
+    actor_name TEXT,
+    decided_by TEXT,
+    tool_name TEXT NOT NULL,
+    tool_kind TEXT NOT NULL CHECK (tool_kind IN (${sqlList(ACCEPTED_TOOL_KINDS)})),
+    risk_level TEXT CHECK (risk_level IS NULL OR risk_level IN (${sqlList(RISK_LEVELS)})),
+    outbound INTEGER NOT NULL CHECK (outbound IN (0, 1)),
+    ok INTEGER NOT NULL CHECK (ok IN (0, 1)),
+    code TEXT,
+    reason TEXT,
+    http_status INTEGER,
+    input_hash TEXT NOT NULL,
+    args_digest TEXT,
+    input_json TEXT,
+    output_json TEXT,
+    details_json TEXT,
+    elapsed_ms INTEGER NOT NULL CHECK (elapsed_ms >= 0),
+    wait_ms INTEGER CHECK (wait_ms IS NULL OR wait_ms >= 0),
+    capset TEXT,
+    capset_version TEXT,
+    provider_call_id TEXT,
+    created_at TEXT NOT NULL,
+    at TEXT NOT NULL
+  )`
+}
+
+const OPERATIONS_RUN_CREATED_INDEX_SQL = `CREATE INDEX IF NOT EXISTS idx_runtime_operations_run_created ON runtime_operations(run_id, created_at, id)`
+const OPERATIONS_RUN_TOOL_CALL_INDEX_SQL = `CREATE UNIQUE INDEX IF NOT EXISTS idx_runtime_operations_run_tool_call ON runtime_operations(run_id, tool_call_id) WHERE tool_call_id IS NOT NULL`
+const WAITS_RUN_CREATED_INDEX_SQL = `CREATE INDEX IF NOT EXISTS idx_runtime_waits_run_created ON runtime_waits(run_id, created_at, id)`
+const WAITS_OPERATION_OPEN_INDEX_SQL = `CREATE UNIQUE INDEX IF NOT EXISTS idx_runtime_waits_operation_open ON runtime_waits(operation_id) WHERE status = 'open'`
+const AUDIT_OPERATION_INDEX_SQL = `CREATE INDEX IF NOT EXISTS idx_runtime_audit_operation ON runtime_audit_log(operation_id, created_at, id)`
+const AUDIT_RUN_INDEX_SQL = `CREATE INDEX IF NOT EXISTS idx_runtime_audit_run ON runtime_audit_log(run_id, created_at, id)`
+const OPERATIONS_NO_REQUEUE_TRIGGER_SQL = `
+  CREATE TRIGGER IF NOT EXISTS trg_runtime_operations_no_requeue BEFORE UPDATE OF status ON runtime_operations
+  WHEN (OLD.status = 'dispatching' AND NEW.status NOT IN ('dispatching', 'succeeded', 'failed', 'unknown'))
+    OR (OLD.status = 'unknown' AND NEW.status NOT IN ('unknown', 'succeeded', 'failed'))
+  BEGIN SELECT RAISE(ABORT, 'runtime_operation_no_requeue'); END;
+`
+
 export const RUNTIME_SCHEMA_SQL = `
   -- 会话归属（仅新运行态的会话；旧 conversations 表保持只读不复制）。
   CREATE TABLE IF NOT EXISTS runtime_conversations (
@@ -154,41 +292,10 @@ export const RUNTIME_SCHEMA_SQL = `
     WHERE conversation_id IS NOT NULL AND status IN (${sqlList(ACTIVE_RUN_STATUSES)});
 
   -- 操作：原始执行参数只放内部 execution_args / secret_fields；公开列只有已脱敏 args_summary。
-  CREATE TABLE IF NOT EXISTS runtime_operations (
-    id TEXT PRIMARY KEY,
-    run_id TEXT NOT NULL REFERENCES runtime_runs(id) ON DELETE RESTRICT,
-    actor_id TEXT NOT NULL,
-    tool_name TEXT NOT NULL,
-    tool_kind TEXT NOT NULL CHECK (tool_kind IN (${sqlList(TOOL_KINDS)})),
-    risk_level TEXT CHECK (risk_level IS NULL OR risk_level IN (${sqlList(RISK_LEVELS)})),
-    status TEXT NOT NULL CHECK (status IN (${sqlList(OPERATION_STATUSES)})),
-    input_version INTEGER NOT NULL CHECK (input_version >= 1),
-    args_summary TEXT,
-    args_digest TEXT,
-    execution_args TEXT NOT NULL,
-    secret_fields TEXT,
-    outcome_kind TEXT CHECK (outcome_kind IS NULL OR outcome_kind IN ('succeeded', 'failed', 'rejected', 'expired', 'cancelled', 'unknown')),
-    outcome_outbound INTEGER CHECK (outcome_outbound IS NULL OR outcome_outbound IN (0, 1)),
-    outcome_code TEXT,
-    outcome_reason TEXT,
-    outcome_retryable INTEGER CHECK (outcome_retryable IS NULL OR outcome_retryable IN (0, 1)),
-    outcome_audit_id TEXT,
-    outcome_decision_id TEXT,
-    outcome_wait_id TEXT,
-    outcome_result_summary TEXT,
-    outcome_result_chart TEXT,
-    outcome_elapsed_ms INTEGER,
-    outcome_wait_ms INTEGER,
-    current_wait_id TEXT,
-    decision_id TEXT,
-    decision_actor_id TEXT,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL,
-    CHECK ((status IN ('succeeded', 'failed', 'rejected', 'expired', 'cancelled', 'unknown')) = (outcome_kind IS NOT NULL)),
-    CHECK (outcome_kind IS NULL OR outcome_kind = status)
-  );
+  ${operationsTableSql('runtime_operations', true)};
 
-  CREATE INDEX IF NOT EXISTS idx_runtime_operations_run_created ON runtime_operations(run_id, created_at, id);
+  ${OPERATIONS_RUN_CREATED_INDEX_SQL};
+  ${OPERATIONS_RUN_TOOL_CALL_INDEX_SQL};
 
   -- 每个操作输入版本唯一：operationId + inputVersion 主键（等价于“版本不重复”，与 run 无关）。
   CREATE TABLE IF NOT EXISTS runtime_operation_inputs (
@@ -201,35 +308,11 @@ export const RUNTIME_SCHEMA_SQL = `
   );
 
   -- 等待：表单 schema 白名单裁剪后落库；secret 表单值绝不进此表。
-  CREATE TABLE IF NOT EXISTS runtime_waits (
-    id TEXT PRIMARY KEY,
-    run_id TEXT NOT NULL REFERENCES runtime_runs(id) ON DELETE RESTRICT,
-    operation_id TEXT NOT NULL REFERENCES runtime_operations(id) ON DELETE RESTRICT,
-    actor_id TEXT NOT NULL,
-    kind TEXT NOT NULL CHECK (kind IN (${sqlList(WAIT_KINDS)})),
-    status TEXT NOT NULL CHECK (status IN (${sqlList(WAIT_STATUSES)})),
-    input_version INTEGER NOT NULL CHECK (input_version >= 1),
-    tool_name TEXT NOT NULL,
-    tool_kind TEXT NOT NULL CHECK (tool_kind IN (${sqlList(TOOL_KINDS)})),
-    risk_level TEXT CHECK (risk_level IS NULL OR risk_level IN (${sqlList(RISK_LEVELS)})),
-    created_at TEXT NOT NULL,
-    expires_at TEXT NOT NULL,
-    resolved_at TEXT,
-    form_json TEXT,
-    summary TEXT,
-    args_redacted TEXT,
-    card_json TEXT CHECK (card_json IS NULL OR card_json IN (${sqlList(CONFIRMATION_CARDS.map((card) => JSON.stringify(card)))})),
-    decision_id TEXT,
-    CHECK ((status = 'open') = (resolved_at IS NULL)),
-    CHECK (
-      (kind = 'input' AND status IN ('open', 'submitted', 'expired', 'cancelled'))
-      OR (kind = 'approval' AND status IN ('open', 'approved', 'rejected', 'expired', 'cancelled'))
-    )
-  );
+  ${waitsTableSql('runtime_waits', true)};
 
-  CREATE INDEX IF NOT EXISTS idx_runtime_waits_run_created ON runtime_waits(run_id, created_at, id);
+  ${WAITS_RUN_CREATED_INDEX_SQL};
   -- 同一操作同一时刻至多一个 open 等待。
-  CREATE UNIQUE INDEX IF NOT EXISTS idx_runtime_waits_operation_open ON runtime_waits(operation_id) WHERE status = 'open';
+  ${WAITS_OPERATION_OPEN_INDEX_SQL};
 
   -- 不可变决定：每 wait 唯一（显式唯一索引，去掉即测试红）。
   CREATE TABLE IF NOT EXISTS runtime_decisions (
@@ -287,15 +370,8 @@ export const RUNTIME_SCHEMA_SQL = `
   );
   CREATE INDEX IF NOT EXISTS idx_runtime_run_submissions_run ON runtime_run_submissions(run_id);
 
-  -- 持久事件/发件箱：PK(run_id, seq)；type 恰 10 类（无 message.delta）；payload 写前 redact + 96KiB 校验。
-  CREATE TABLE IF NOT EXISTS runtime_events (
-    run_id TEXT NOT NULL REFERENCES runtime_runs(id) ON DELETE RESTRICT,
-    seq INTEGER NOT NULL CHECK (seq >= 1),
-    type TEXT NOT NULL CHECK (type IN (${sqlList(PERSISTED_EVENT_TYPES)})),
-    at TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    PRIMARY KEY (run_id, seq)
-  );
+  -- 持久事件/发件箱：PK(run_id, seq)；type 含当前 10 类与历史 ui.navigate（无 message.delta）；payload 写前 redact + 96KiB 校验。
+  ${eventsTableSql('runtime_events', true)};
 
   -- 会话条目可见列（只放 W1b 敏感性表 owner-visible 字段）；私有/内部字段在 runtime_session_entry_internal。
   CREATE TABLE IF NOT EXISTS runtime_session_entries (
@@ -349,39 +425,9 @@ export const RUNTIME_SCHEMA_SQL = `
   );
 
   -- 新审计：全部只指向新 run/operation 表；RESTRICT 保留。
-  CREATE TABLE IF NOT EXISTS runtime_audit_log (
-    id TEXT PRIMARY KEY,
-    run_id TEXT NOT NULL REFERENCES runtime_runs(id) ON DELETE RESTRICT,
-    operation_id TEXT NOT NULL REFERENCES runtime_operations(id) ON DELETE RESTRICT,
-    input_version INTEGER NOT NULL CHECK (input_version >= 1),
-    decision_id TEXT,
-    attempt INTEGER,
-    actor_id TEXT NOT NULL,
-    actor_name TEXT,
-    decided_by TEXT,
-    tool_name TEXT NOT NULL,
-    tool_kind TEXT NOT NULL CHECK (tool_kind IN (${sqlList(TOOL_KINDS)})),
-    risk_level TEXT CHECK (risk_level IS NULL OR risk_level IN (${sqlList(RISK_LEVELS)})),
-    outbound INTEGER NOT NULL CHECK (outbound IN (0, 1)),
-    ok INTEGER NOT NULL CHECK (ok IN (0, 1)),
-    code TEXT,
-    reason TEXT,
-    http_status INTEGER,
-    input_hash TEXT NOT NULL,
-    args_digest TEXT,
-    input_json TEXT,
-    output_json TEXT,
-    details_json TEXT,
-    elapsed_ms INTEGER NOT NULL CHECK (elapsed_ms >= 0),
-    wait_ms INTEGER CHECK (wait_ms IS NULL OR wait_ms >= 0),
-    capset TEXT,
-    capset_version TEXT,
-    provider_call_id TEXT,
-    created_at TEXT NOT NULL,
-    at TEXT NOT NULL
-  );
-  CREATE INDEX IF NOT EXISTS idx_runtime_audit_operation ON runtime_audit_log(operation_id, created_at, id);
-  CREATE INDEX IF NOT EXISTS idx_runtime_audit_run ON runtime_audit_log(run_id, created_at, id);
+  ${auditLogTableSql('runtime_audit_log', true)};
+  ${AUDIT_OPERATION_INDEX_SQL};
+  ${AUDIT_RUN_INDEX_SQL};
 
   -- 新工具证据：只存脱敏有界的 summary/chart，不存上游原始响应体；RESTRICT 保留。
   CREATE TABLE IF NOT EXISTS runtime_tool_evidence (
@@ -417,18 +463,190 @@ export const RUNTIME_SCHEMA_SQL = `
   ${immutableTriggers('runtime_operation_inputs')}
 
   -- B6：dispatching 只能落到 succeeded/failed/unknown；unknown 只能由证据补记为 succeeded/failed（无回收器、无自动重投）。
-  CREATE TRIGGER IF NOT EXISTS trg_runtime_operations_no_requeue BEFORE UPDATE OF status ON runtime_operations
-  WHEN (OLD.status = 'dispatching' AND NEW.status NOT IN ('dispatching', 'succeeded', 'failed', 'unknown'))
-    OR (OLD.status = 'unknown' AND NEW.status NOT IN ('unknown', 'succeeded', 'failed'))
-  BEGIN SELECT RAISE(ABORT, 'runtime_operation_no_requeue'); END;
+  ${OPERATIONS_NO_REQUEUE_TRIGGER_SQL}
 `
 
+const RUNTIME_MIGRATION_TABLES = ['runtime_operations', 'runtime_waits', 'runtime_audit_log', 'runtime_events'] as const
+type RuntimeMigrationTable = (typeof RUNTIME_MIGRATION_TABLES)[number]
+
+const RUNTIME_MIGRATION_COLUMNS: Record<RuntimeMigrationTable, readonly string[]> = {
+  runtime_operations: [
+    'id',
+    'run_id',
+    'actor_id',
+    'tool_name',
+    'tool_kind',
+    'risk_level',
+    'status',
+    'input_version',
+    'args_summary',
+    'args_digest',
+    'execution_args',
+    'secret_fields',
+    'outcome_kind',
+    'outcome_outbound',
+    'outcome_code',
+    'outcome_reason',
+    'outcome_retryable',
+    'outcome_audit_id',
+    'outcome_decision_id',
+    'outcome_wait_id',
+    'outcome_result_summary',
+    'outcome_result_chart',
+    'outcome_elapsed_ms',
+    'outcome_wait_ms',
+    'current_wait_id',
+    'decision_id',
+    'decision_actor_id',
+    'created_at',
+    'updated_at',
+  ],
+  runtime_waits: [
+    'id',
+    'run_id',
+    'operation_id',
+    'actor_id',
+    'kind',
+    'status',
+    'input_version',
+    'tool_name',
+    'tool_kind',
+    'risk_level',
+    'created_at',
+    'expires_at',
+    'resolved_at',
+    'form_json',
+    'summary',
+    'args_redacted',
+    'card_json',
+    'decision_id',
+  ],
+  runtime_audit_log: [
+    'id',
+    'run_id',
+    'operation_id',
+    'input_version',
+    'decision_id',
+    'attempt',
+    'actor_id',
+    'actor_name',
+    'decided_by',
+    'tool_name',
+    'tool_kind',
+    'risk_level',
+    'outbound',
+    'ok',
+    'code',
+    'reason',
+    'http_status',
+    'input_hash',
+    'args_digest',
+    'input_json',
+    'output_json',
+    'details_json',
+    'elapsed_ms',
+    'wait_ms',
+    'capset',
+    'capset_version',
+    'provider_call_id',
+    'created_at',
+    'at',
+  ],
+  runtime_events: ['run_id', 'seq', 'type', 'at', 'payload'],
+}
+
+function migrationTableSql(table: RuntimeMigrationTable, tempName: string): string {
+  switch (table) {
+    case 'runtime_operations':
+      return operationsTableSql(tempName, false)
+    case 'runtime_waits':
+      return waitsTableSql(tempName, false)
+    case 'runtime_audit_log':
+      return auditLogTableSql(tempName, false)
+    case 'runtime_events':
+      return eventsTableSql(tempName, false)
+  }
+}
+
+const RUNTIME_MIGRATION_OBJECTS_SQL: Record<RuntimeMigrationTable, string> = {
+  runtime_operations: `${OPERATIONS_RUN_CREATED_INDEX_SQL};
+${OPERATIONS_RUN_TOOL_CALL_INDEX_SQL};
+${OPERATIONS_NO_REQUEUE_TRIGGER_SQL}`,
+  runtime_waits: `${WAITS_RUN_CREATED_INDEX_SQL};
+${WAITS_OPERATION_OPEN_INDEX_SQL}`,
+  runtime_audit_log: `${AUDIT_OPERATION_INDEX_SQL};
+${AUDIT_RUN_INDEX_SQL};
+${immutableTriggers('runtime_audit_log')}`,
+  runtime_events: immutableTriggers('runtime_events'),
+}
+
+function readUserVersion(db: DatabaseSync): number {
+  const row = db.prepare('PRAGMA user_version').get() as { user_version?: unknown } | undefined
+  return typeof row?.user_version === 'number' ? row.user_version : 0
+}
+
+function existingRuntimeTables(db: DatabaseSync): Set<string> {
+  const rows = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'runtime_%'").all() as unknown as {
+    name: string
+  }[]
+  return new Set(rows.map((row) => row.name))
+}
+
+function rebuildRuntimeTable(db: DatabaseSync, table: RuntimeMigrationTable, tempName: string): void {
+  db.exec(migrationTableSql(table, tempName))
+  const columns = RUNTIME_MIGRATION_COLUMNS[table].join(', ')
+  db.exec(`INSERT INTO ${tempName} (${columns}) SELECT ${columns} FROM ${table}`)
+  db.exec(`DROP TABLE ${table}`)
+  db.exec(`ALTER TABLE ${tempName} RENAME TO ${table}`)
+  db.exec(RUNTIME_MIGRATION_OBJECTS_SQL[table])
+}
+
+function migrateRuntimeSchema(db: DatabaseSync, existingTables: Set<string>): void {
+  // SQLite 推荐的外键表重建流程：关闭外键校验（只能在事务外切换），事务内重建，
+  // 提交前用 PRAGMA foreign_key_check 验证所有引用表；任何失败 ROLLBACK 并恢复 foreign_keys。
+  db.exec('PRAGMA foreign_keys = OFF')
+  try {
+    db.exec('BEGIN IMMEDIATE')
+    try {
+      for (const table of RUNTIME_MIGRATION_TABLES) {
+        if (!existingTables.has(table)) continue
+        rebuildRuntimeTable(db, table, `${table}__v${RUNTIME_SCHEMA_VERSION}_new`)
+      }
+      const violations = db.prepare('PRAGMA foreign_key_check').all()
+      if (violations.length > 0) {
+        throw new Error(`runtime schema migration failed foreign_key_check (${violations.length} violation(s))`)
+      }
+      db.exec(`PRAGMA user_version = ${RUNTIME_SCHEMA_VERSION}`)
+      db.exec('COMMIT')
+    } catch (error) {
+      try {
+        db.exec('ROLLBACK')
+      } catch {
+        // 保留原始迁移失败
+      }
+      throw error
+    }
+  } finally {
+    db.exec('PRAGMA foreign_keys = ON')
+  }
+}
+
 /**
- * 幂等建立新运行时聚合表/索引/触发器。只发 CREATE ... IF NOT EXISTS；不触碰任何旧表。
- * 不设置 journal_mode（不因打开旧库改写其持久模式）；调用方可自行设置 busy_timeout。
+ * 幂等建立/迁移运行时聚合表/索引/触发器。新库直接建当前 schema；0.4.0 旧库按
+ * `PRAGMA user_version` 单事务重建带 CHECK 的四张表并补 `runtime_operations.tool_call_id`。
+ * 不触碰旧 0.3.x 五表，不设置/改写 journal_mode（调用方可自行设置 busy_timeout）。
  */
 export function ensureRuntimeSchema(db: DatabaseSync): void {
   db.exec('PRAGMA foreign_keys = ON')
+  const version = readUserVersion(db)
+  if (version > RUNTIME_SCHEMA_VERSION) {
+    throw new Error(`unsupported runtime schema version ${version} (expected <= ${RUNTIME_SCHEMA_VERSION})`)
+  }
+  if (version < RUNTIME_SCHEMA_VERSION) {
+    const existingTables = existingRuntimeTables(db)
+    const hasCoreTable = RUNTIME_MIGRATION_TABLES.some((table) => existingTables.has(table))
+    if (hasCoreTable) migrateRuntimeSchema(db, existingTables)
+  }
   db.exec(RUNTIME_SCHEMA_SQL)
   // M-01：排队中的 keyed run 需要把尚未写入会话的用户输入暂存在内部 submission 行，
   // 兼容 W4 初版已建库：只在缺失时补列（不改旧表/既有列）。
@@ -442,4 +660,5 @@ export function ensureRuntimeSchema(db: DatabaseSync): void {
   if (!conversationColumns.has('origin')) {
     db.exec("ALTER TABLE runtime_conversations ADD COLUMN origin TEXT NOT NULL DEFAULT 'internal' CHECK (origin IN ('product', 'internal'))")
   }
+  if (version < RUNTIME_SCHEMA_VERSION) db.exec(`PRAGMA user_version = ${RUNTIME_SCHEMA_VERSION}`)
 }
