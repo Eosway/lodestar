@@ -182,7 +182,11 @@ describe('compileCapset', () => {
     const validate = capset.registry.get('alarm.query')?.validateInput
 
     expect(validate?.({ station: 'phase-1' })).toEqual({ ok: true })
-    expect(validate?.({})).toMatchObject({ ok: false })
+    expect(validate?.({})).toEqual({
+      ok: false,
+      errors: [{ path: '/station', message: '必填字段缺失', keyword: 'required' }],
+      missing: ['station'],
+    })
   })
 
   it('startup fails when inputSchema cannot be compiled', () => {
@@ -307,9 +311,9 @@ describe('compileCapset', () => {
     })
 
     it('a frontend plane tool needs no source: its binding path is a placeholder, not an outbound endpoint', () => {
-      // `ui.navigate` 不出站，`request.path` 只用来让装载器把工具和 binding 对上。
+      // `ui.location` 不出站，`request.path` 只用来让装载器把工具和 binding 对上。
       // 把它算成「未声明的出站端点」，`require` 策略下每个导航工具都会要求一份不存在的 source。
-      const navigateTool = { ...queryTool, name: 'alarm.openDetail', kind: 'ui.navigate', executionPlane: 'frontend', permissions: ['alarm:read'] }
+      const navigateTool = { ...queryTool, name: 'alarm.openDetail', kind: 'ui.location', executionPlane: 'frontend', permissions: ['alarm:read'] }
       const navigateBinding = { tool: 'alarm.openDetail', request: { type: 'http', method: 'GET', path: '/ui/navigate' } }
       const onlyNavigate = {
         manifest: { ...manifest, capabilities: { supported: ['alarm.openDetail'] } },

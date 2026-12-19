@@ -132,6 +132,162 @@ export function uiChartIssues(tool: ToolManifest, file: string): CapsetIssue[] {
   return issues
 }
 
+const INPUT_ERROR_LIMIT = 100
+const INPUT_ERROR_MESSAGE_MAX_CODE_POINTS = 500
+const INPUT_ERROR_PATH_MAX_CODE_POINTS = 256
+
+const INPUT_ERROR_MESSAGES: Readonly<Record<string, string>> = {
+  type: '类型不符',
+  required: '必填字段缺失',
+  additionalProperties: '字段不允许',
+  enum: '取值不在允许范围内',
+  const: '取值不符合要求',
+  minLength: '长度不足',
+  maxLength: '超出长度',
+  pattern: '格式不符',
+  format: '格式不符',
+  minimum: '数值小于最小值',
+  maximum: '数值超过最大值',
+  exclusiveMinimum: '数值小于最小值',
+  exclusiveMaximum: '数值超过最大值',
+  multipleOf: '数值不符合要求',
+  minItems: '数量不足',
+  maxItems: '数量超出',
+  uniqueItems: '存在重复项',
+  minProperties: '字段数量不足',
+  maxProperties: '字段数量超出',
+  propertyNames: '字段名不符合要求',
+}
+const DEFAULT_INPUT_ERROR_MESSAGE = '字段校验失败'
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function hasOwn(object: object, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(object, key)
+}
+
+function clipCodePoints(text: string, max: number): string {
+  const points = Array.from(text)
+  return points.length <= max ? text : points.slice(0, max).join('')
+}
+
+/** RFC 6901：先转义 `~` 再转义 `/`，避免把前者产生的 `~` 再编码。 */
+function escapePointerSegment(segment: string): string {
+  return segment.replaceAll('~', '~0').replaceAll('/', '~1')
+}
+
+function decodePointerSegment(segment: string): string {
+  return segment.replaceAll('~1', '/').replaceAll('~0', '~')
+}
+
+function pointerSegments(pointer: string): string[] {
+  if (pointer.length === 0) return []
+  return pointer.slice(1).split('/').map(decodePointerSegment)
+}
+
+/** 截断超长指针时保留完整码点与 `~0`/`~1` 转义对，截断后的结果仍是合法 JSON Pointer。 */
+function clipPointer(pointer: string): string {
+  const points = Array.from(pointer)
+  if (points.length <= INPUT_ERROR_PATH_MAX_CODE_POINTS) return pointer
+  let length = INPUT_ERROR_PATH_MAX_CODE_POINTS
+  if (points[length - 1] === '~') length -= 1
+  return points.slice(0, length).join('')
+}
+
+function pointerOfError(error: JsonError): string {
+  const base = typeof error.instancePath === 'string' ? error.instancePath : ''
+  const params = error.params
+  if (error.keyword === 'required') {
+    const property = params?.missingProperty
+    if (typeof property === 'string') return `${base}/${escapePointerSegment(property)}`
+  }
+  if (error.keyword === 'additionalProperties') {
+    const property = params?.additionalProperty
+    if (typeof property === 'string') return `${base}/${escapePointerSegment(property)}`
+  }
+  return base
+}
+
+function schemaOrderKey(schema: unknown, segments: readonly string[]): readonly number[] {
+  const key: number[] = []
+  let node: unknown = schema
+  for (const segment of segments) {
+    if (!isRecord(node)) {
+      key.push(Number.MAX_SAFE_INTEGER)
+      continue
+    }
+    const properties = node.properties
+    if (isRecord(properties) && hasOwn(properties, segment)) {
+      key.push(Object.keys(properties).indexOf(segment))
+      node = properties[segment]
+      continue
+    }
+    const required = Array.isArray(node.required) ? node.required : undefined
+    if (required !== undefined && required.includes(segment)) {
+      const declared = isRecord(properties) ? Object.keys(properties).length : 0
+      key.push(declared + required.indexOf(segment))
+      node = undefined
+      continue
+    }
+    if (/^(?:0|[1-9]\d*)$/.test(segment)) {
+      const index = Number(segment)
+      const items = node.items
+      if (Array.isArray(items)) {
+        key.push(index)
+        node = items[index]
+        continue
+      }
+      if (isRecord(items)) {
+        key.push(index)
+        node = items
+        continue
+      }
+    }
+    key.push(Number.MAX_SAFE_INTEGER)
+    node = undefined
+  }
+  return key
+}
+
+function compareOrderKeys(left: readonly number[], right: readonly number[]): number {
+  const length = Math.max(left.length, right.length)
+  for (let index = 0; index < length; index += 1) {
+    const leftValue = left[index]
+    const rightValue = right[index]
+    if (leftValue === undefined && rightValue === undefined) return 0
+    if (leftValue === undefined) return -1
+    if (rightValue === undefined) return 1
+    if (leftValue !== rightValue) return leftValue - rightValue
+  }
+  return 0
+}
+
+/** 以 schema 声明顺序走一遍入参与 `required`；调用方再用 Ajv 的 required 错误集合过滤。 */
+function collectMissingPaths(schema: unknown, value: unknown): string[] {
+  const paths: string[] = []
+  const visit = (node: unknown, current: unknown, prefix: string): void => {
+    if (!isRecord(node)) return
+    if (isRecord(current) && Array.isArray(node.required)) {
+      for (const property of node.required) {
+        if (typeof property !== 'string' || hasOwn(current, property)) continue
+        paths.push(prefix.length === 0 ? property : `${prefix}.${property}`)
+      }
+    }
+    if (Array.isArray(current) && isRecord(node.items)) {
+      current.forEach((item, index) => visit(node.items, item, prefix.length === 0 ? String(index) : `${prefix}.${index}`))
+    }
+    if (isRecord(current) && isRecord(node.properties)) {
+      for (const [property, childSchema] of Object.entries(node.properties)) {
+        if (hasOwn(current, property)) visit(childSchema, current[property], prefix.length === 0 ? property : `${prefix}.${property}`)
+      }
+    }
+  }
+  visit(schema, value, '')
+  return paths
+}
+
 /** 按工具自己的 inputSchema 编译入参校验器，启动期一次完成。 */
 export function compileInput(ajv: Ajv2020, tool: ToolManifest): InputValidator {
   const validate = ajv.compile(tool.inputSchema)
@@ -139,26 +295,59 @@ export function compileInput(ajv: Ajv2020, tool: ToolManifest): InputValidator {
   return (value) => {
     if (validate(value)) return { ok: true }
 
-    const found = validate.errors ?? []
+    const found: readonly JsonError[] = validate.errors ?? []
     // 「缺必填字段」只从 Ajv 的结构化信息里取：`keyword === 'required'` 的 `params.missingProperty`。
     // **不许**从 `message` 里正则抠字段名——类型错的消息里也有字段名，抠出来的「缺参」会把
     // 「传错类型」误判成「没填」，那在用户眼里就是「明明填了却说我没填」。
-    const missing: string[] = []
+    const ajvMissing = new Map<string, true>()
     for (const error of found) {
       if (error.keyword !== 'required') continue
-      const property = (error.params as { missingProperty?: unknown } | undefined)?.missingProperty
-      if (typeof property === 'string' && !missing.includes(property)) missing.push(property)
+      const property = error.params?.missingProperty
+      if (typeof property !== 'string') continue
+      const parent = pointerSegments(typeof error.instancePath === 'string' ? error.instancePath : '').join('.')
+      const dotted = parent.length === 0 ? property : `${parent}.${property}`
+      ajvMissing.set(dotted, true)
     }
+    const missing: string[] = []
+    for (const dotted of collectMissingPaths(tool.inputSchema, value)) {
+      if (ajvMissing.has(dotted) && !missing.includes(dotted)) missing.push(dotted)
+    }
+    for (const dotted of ajvMissing.keys()) {
+      if (!missing.includes(dotted)) missing.push(dotted)
+    }
+
+    const ordered = found.map((error, index) => {
+      const pointer = pointerOfError(error)
+      const keyword = typeof error.keyword === 'string' && error.keyword.length > 0 ? error.keyword : undefined
+      const template = keyword === undefined ? undefined : INPUT_ERROR_MESSAGES[keyword]
+      return {
+        index,
+        keyword,
+        segments: pointerSegments(pointer),
+        path: clipPointer(pointer),
+        message: clipCodePoints(template ?? DEFAULT_INPUT_ERROR_MESSAGE, INPUT_ERROR_MESSAGE_MAX_CODE_POINTS),
+      }
+    })
+    ordered.sort((left, right) => {
+      const leftUnknown = left.keyword === 'additionalProperties'
+      const rightUnknown = right.keyword === 'additionalProperties'
+      if (leftUnknown !== rightUnknown) return leftUnknown ? 1 : -1
+      if (!leftUnknown) {
+        const order = compareOrderKeys(schemaOrderKey(tool.inputSchema, left.segments), schemaOrderKey(tool.inputSchema, right.segments))
+        if (order !== 0) return order
+      }
+      return left.index - right.index
+    })
+    const errors = ordered.slice(0, INPUT_ERROR_LIMIT).map(({ path, message, keyword }) => ({
+      path,
+      message,
+      ...(keyword === undefined ? {} : { keyword }),
+    }))
 
     return {
       ok: false,
-      errors: found.map((error) => {
-        const where = error.instancePath.length > 0 ? error.instancePath : '/'
-        const extra = (error.params as { additionalProperty?: string } | undefined)?.additionalProperty
-        return extra === undefined ? `${where} ${error.message ?? 'invalid'}` : `${where} 不允许未知字段 ${extra}`
-      }),
-      // 没有缺参就**不设键**：空数组会让读端看见一个「有值但没内容」的字段（与 `reason` 同一取舍）。
-      ...(missing.length === 0 ? {} : { missing }),
+      errors,
+      missing,
     }
   }
 }

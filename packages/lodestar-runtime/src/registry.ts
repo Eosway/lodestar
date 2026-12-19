@@ -8,13 +8,19 @@ export interface ToolProvenance {
 }
 
 /**
- * 入参校验结果；`errors` 用于回填到错误详情。
+ * 入参校验结果；失败臂的 `errors` 是回填到 400 details 的结构化字段错误。
  *
- * `missing` 只在「必填字段没给」时出现，且只从 Ajv 的结构化信息（`keyword === 'required'` 的
- * `params.missingProperty`）取——类型错的消息里也带字段名，从散文里抠会把「传错类型」说成「没填」。
- * 没有缺参时**不设这个键**（不是空数组）：读端据此区分「没缺」与「缺了但没记住」。
+ * `path` 是相对本次入参的 RFC 6901 JSON Pointer（根为空串），`message` 是服务端固定模板，
+ * 不回显提交值。`missing` 列出未提供的必填字段（点分路径、按 schema `required` 声明顺序去重），
+ * 没有缺参时是空数组。只从 Ajv 的结构化信息取，不从消息散文里抠字段名。
  */
-export type InputCheck = { readonly ok: true } | { readonly ok: false; readonly errors: readonly string[]; readonly missing?: readonly string[] }
+export type InputCheck =
+  | { readonly ok: true }
+  | {
+      readonly ok: false
+      readonly errors: readonly { readonly path: string; readonly message: string; readonly keyword?: string }[]
+      readonly missing: readonly string[]
+    }
 
 /** 启动期按工具 inputSchema 编译出的校验器。 */
 export type InputValidator = (value: unknown) => InputCheck
