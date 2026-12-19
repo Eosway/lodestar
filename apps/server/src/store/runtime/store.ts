@@ -1657,12 +1657,14 @@ class InternalStore implements RuntimeStore {
         if (changesOf(closed) !== 1) throw new RuntimeStoreError('conflict', 'wait changed before cancellation', { runId, waitId: wait.id })
         events.push(this.#emitEvent(runId, 'wait.closed', effectiveAt, { wait: this.#waitViewById(wait.id) }))
       }
-      const cancelableOps = this.#db
-        .prepare(
-          `SELECT ${OP_COLS} FROM runtime_operations WHERE run_id = ? AND status IN ('awaiting_input','awaiting_approval','ready') ORDER BY created_at ASC, id ASC`
-        )
-        .all(runId) as unknown as OperationRow[]
-      // B-10：取消投影只认同一 run 已持久化的 assistant 工具调用锚点（operationId + 规范 toolCallId 同值绑定）。
+      const cancelableStatuses = new Set(['awaiting_input', 'awaiting_approval', 'ready'])
+      const terminalResultStatuses = new Set(['succeeded', 'failed', 'rejected', 'expired', 'cancelled'])
+      const allOps = this.#db
+        .prepare(`SELECT ${OP_COLS} FROM runtime_operations WHERE run_id = ? AND actor_id = ? ORDER BY created_at ASC, id ASC`)
+        .all(runId, actorId) as unknown as OperationRow[]
+      const opsById = new Map(allOps.map((op) => [op.id, op]))
+      // B-10/H-01/H-02：取消投影只认同一 run 已持久化的 assistant 工具调用锚点（operationId + 规范 toolCallId 同值绑定），
+      // 并按 assistant anchor 的 toolCalls 原序配对；终态但缺结果的已成对调用补写对应真实结果。
       const assistantAnchors = this.#db
         .prepare(
           `SELECT id, conversation_id, assistant_tool_calls FROM runtime_session_entries
@@ -1674,24 +1676,7 @@ class InternalStore implements RuntimeStore {
         `SELECT 1 AS found FROM runtime_session_entries
          WHERE actor_id = ? AND run_id = ? AND kind = 'tool_result' AND tool_operation_id = ? LIMIT 1`
       )
-      const findAnchorConversation = (operationId: string, toolCallId: string): string | undefined => {
-        for (const row of assistantAnchors) {
-          if (run.conversation_id !== null && row.conversation_id !== run.conversation_id) continue
-          let toolCalls: unknown
-          try {
-            toolCalls = JSON.parse(row.assistant_tool_calls) as unknown
-          } catch {
-            continue
-          }
-          if (!Array.isArray(toolCalls)) continue
-          for (const call of toolCalls) {
-            if (!isPlainObject(call)) continue
-            if (call.operationId === operationId && call.toolCallId === toolCallId) return row.conversation_id
-          }
-        }
-        return undefined
-      }
-      for (const op of cancelableOps) {
+      const cancelOperation = (op: OperationRow): void => {
         const updated = this.#db
           .prepare(
             `UPDATE runtime_operations SET status = 'cancelled', outcome_kind = 'cancelled', outcome_outbound = 0, outcome_code = NULL, outcome_reason = NULL,
@@ -1701,30 +1686,135 @@ class InternalStore implements RuntimeStore {
           )
           .run(effectiveAt, op.id, runId, actorId, op.status)
         if (changesOf(updated) !== 1) throw new RuntimeStoreError('conflict', 'operation changed before cancellation', { runId, operationId: op.id })
+        opsById.set(op.id, { ...op, status: 'cancelled', outcome_kind: 'cancelled', outcome_outbound: 0 })
         events.push(this.#emitEvent(runId, 'operation.updated', effectiveAt, { operation: this.#operationViewById(op.id) }))
-        // B-10：仅对本次从未出站状态取消、tool_call_id 已绑定、存在 assistant 锚点且尚无结果的工具调用追加一条确定性取消结果。
-        if (op.tool_call_id !== null) {
-          const existingResult = existingResultStatement.get(actorId, runId, op.id) as unknown as { found: number } | undefined
-          if (existingResult === undefined) {
-            const anchorConversationId = findAnchorConversation(op.id, op.tool_call_id)
-            if (anchorConversationId !== undefined) {
-              const appended = this.#appendEntryInWrite(actorId, {
-                id: `entry_cancel_${randomUUID()}`,
-                conversationId: anchorConversationId,
-                createdAt: effectiveAt,
-                runId,
-                kind: 'tool_result',
-                operationId: op.id,
-                status: 'cancelled',
-                text: '已取消，未执行',
-                truncated: false,
-                isError: true,
-                code: 'RUN_CANCELLED',
-              })
-              events.push(...appended.events)
+      }
+      const appendResultIfMissing = (op: OperationRow, conversationId: string): void => {
+        if (op.tool_call_id === null) return
+        const existingResult = existingResultStatement.get(actorId, runId, op.id) as unknown as { found: number } | undefined
+        if (existingResult !== undefined) return
+        let draft: SessionEntryDraft
+        if (op.status === 'cancelled') {
+          draft = {
+            id: `entry_cancel_${randomUUID()}`,
+            conversationId,
+            createdAt: effectiveAt,
+            runId,
+            kind: 'tool_result',
+            operationId: op.id,
+            status: 'cancelled',
+            text: '已取消，未执行',
+            truncated: false,
+            isError: true,
+            code: 'RUN_CANCELLED',
+          }
+        } else if (op.status === 'rejected') {
+          draft = {
+            id: `entry_cancel_${randomUUID()}`,
+            conversationId,
+            createdAt: effectiveAt,
+            runId,
+            kind: 'tool_result',
+            operationId: op.id,
+            status: 'rejected',
+            text: JSON.stringify({ outcome: 'rejected', outbound: false, reason: 'USER_REJECTED' }),
+            truncated: false,
+            isError: true,
+            code: 'USER_REJECTED',
+          }
+        } else if (op.status === 'expired') {
+          draft = {
+            id: `entry_cancel_${randomUUID()}`,
+            conversationId,
+            createdAt: effectiveAt,
+            runId,
+            kind: 'tool_result',
+            operationId: op.id,
+            status: 'expired',
+            text: JSON.stringify({ outcome: 'expired', outbound: false, reason: 'WAIT_EXPIRED' }),
+            truncated: false,
+            isError: true,
+          }
+        } else if (op.status === 'succeeded') {
+          const outcome = outcomeFromRow(op)
+          const summary = outcome?.kind === 'succeeded' ? outcome.result?.summary : undefined
+          const chart = outcome?.kind === 'succeeded' ? outcome.result?.chart : undefined
+          draft = {
+            id: `entry_terminal_${randomUUID()}`,
+            conversationId,
+            createdAt: effectiveAt,
+            runId,
+            kind: 'tool_result',
+            operationId: op.id,
+            status: 'succeeded',
+            text: summary ?? JSON.stringify({ outcome: 'succeeded', outbound: true }),
+            truncated: false,
+            isError: false,
+            ...(chart === undefined ? {} : { chart }),
+          }
+        } else if (op.status === 'failed') {
+          const outcome = outcomeFromRow(op)
+          if (outcome?.kind === 'failed') {
+            draft = {
+              id: `entry_terminal_${randomUUID()}`,
+              conversationId,
+              createdAt: effectiveAt,
+              runId,
+              kind: 'tool_result',
+              operationId: op.id,
+              status: 'failed',
+              text: JSON.stringify({ outcome: 'failed', outbound: outcome.outbound, reason: outcome.reason, code: outcome.code }),
+              truncated: false,
+              isError: true,
+              code: outcome.code,
+            }
+          } else {
+            draft = {
+              id: `entry_terminal_${randomUUID()}`,
+              conversationId,
+              createdAt: effectiveAt,
+              runId,
+              kind: 'tool_result',
+              operationId: op.id,
+              status: 'failed',
+              text: JSON.stringify({ outcome: 'failed', outbound: false }),
+              truncated: false,
+              isError: true,
             }
           }
+        } else {
+          return
         }
+        const appended = this.#appendEntryInWrite(actorId, draft)
+        events.push(...appended.events)
+      }
+      const handledOpIds = new Set<string>()
+      for (const row of assistantAnchors) {
+        if (run.conversation_id !== null && row.conversation_id !== run.conversation_id) continue
+        let toolCalls: unknown
+        try {
+          toolCalls = JSON.parse(row.assistant_tool_calls) as unknown
+        } catch {
+          continue
+        }
+        if (!Array.isArray(toolCalls)) continue
+        for (const call of toolCalls) {
+          if (!isPlainObject(call) || typeof call.operationId !== 'string' || typeof call.toolCallId !== 'string') continue
+          const op = opsById.get(call.operationId)
+          if (op === undefined || handledOpIds.has(op.id)) continue
+          if (op.tool_call_id === null || op.tool_call_id !== call.toolCallId) continue
+          handledOpIds.add(op.id)
+          if (cancelableStatuses.has(op.status)) {
+            cancelOperation(op)
+            appendResultIfMissing(opsById.get(op.id) ?? op, row.conversation_id)
+          } else if (terminalResultStatuses.has(op.status)) {
+            appendResultIfMissing(op, row.conversation_id)
+          }
+        }
+      }
+      for (const op of allOps) {
+        if (handledOpIds.has(op.id) || !cancelableStatuses.has(op.status)) continue
+        cancelOperation(op)
       }
       if (alreadyRequested) {
         return { run: this.#runViewById(runId), accepted: true as const, cancelRequestedAt: effectiveAt, events }

@@ -288,13 +288,23 @@ function scriptedStream(
   return { streamFn, contexts, streamOptions }
 }
 
-function recordingStore(store: RuntimeStore, written: SessionEntry[]): RuntimeStore {
+function recordingStore(store: RuntimeStore, written: SessionEntry[], batches: (readonly SessionEntry[])[]): RuntimeStore {
   return new Proxy(store, {
     get(target, prop) {
       if (prop === 'appendSessionEntry') {
         return (...args: Parameters<RuntimeStore['appendSessionEntry']>) => {
           const result = target.appendSessionEntry(...args)
           written.push(result.entry)
+          return result
+        }
+      }
+      if (prop === 'applyToolBatch') {
+        return (...args: Parameters<RuntimeStore['applyToolBatch']>) => {
+          const result = target.applyToolBatch(...args)
+          batches.push(result.entries)
+          for (const entry of result.entries) {
+            if (!written.some((candidate) => candidate.id === entry.id)) written.push(entry)
+          }
           return result
         }
       }
@@ -381,6 +391,7 @@ interface CoordinatorHarness {
   readonly written: SessionEntry[]
   readonly coordinator: RunCoordinator
   readonly transportCalls: unknown[]
+  readonly batches: (readonly SessionEntry[])[]
 }
 
 function createHarness(prefix: string, script: StreamHarness, options: CoordinatorHarnessOptions = {}): CoordinatorHarness {
@@ -389,7 +400,8 @@ function createHarness(prefix: string, script: StreamHarness, options: Coordinat
   // W6c：显式产品会话必须先存在（N7/N9 收紧后，显式 conversationId 不再隐式建会话）。
   raw.createConversation(ACTOR, { id: CONVERSATION, title: 'W2b test conversation', createdAt: T0 })
   const written: SessionEntry[] = []
-  const store = recordingStore(raw, written)
+  const batches: (readonly SessionEntry[])[] = []
+  const store = recordingStore(raw, written, batches)
   const registry = options.registry ?? registryWithRead()
   const transport = options.transport ?? fakeTransport(options.transportData ?? { code: 0, data: { items: [{ id: 'a1' }] } })
   const coordinator = createRunCoordinator({
@@ -404,7 +416,7 @@ function createHarness(prefix: string, script: StreamHarness, options: Coordinat
     generateId: sequentialIds(),
     ...(options.budgets === undefined ? {} : { budgets: options.budgets }),
   })
-  return { raw, store, written, coordinator, transportCalls: transport.calls }
+  return { raw, store, written, coordinator, transportCalls: transport.calls, batches }
 }
 
 function nonTerminalCount(path: string, conversationId: string): number {
@@ -494,7 +506,7 @@ describe('W2b coordinator: ordinary execution paths', () => {
       }
     )
     const written: SessionEntry[] = []
-    const store = recordingStore(rawRef, written)
+    const store = recordingStore(rawRef, written, [])
     const registry = registryWithRead()
     const transport = fakeTransport({ code: 0, data: { items: [{ id: 'a1' }] } })
     const coordinator = createRunCoordinator({
@@ -2003,6 +2015,150 @@ describe('v41 Operation toolCallId binding', () => {
       }
     } finally {
       store.close()
+    }
+  })
+})
+
+describe('v41-b5 server fixes', () => {
+  it('settles an automatic batch as cancelled when cancellation races the dispatch claim', async () => {
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const script = scriptedStream([
+      {
+        kind: 'message',
+        content: [{ type: 'toolCall', id: 'call_auto_cancel', name: 'alarm.query', arguments: { q: 'cancel-me' } }],
+        stopReason: 'toolUse',
+        gate,
+      },
+      { kind: 'message', content: [{ type: 'text', text: 'must not be requested' }], stopReason: 'stop' },
+    ])
+    const harness = createHarness('h03-cancel-race', script)
+    try {
+      const submitted = harness.coordinator.submit({
+        idempotencyKey: 'w41-h03-cancel-race',
+        identity: IDENTITY,
+        conversationId: CONVERSATION,
+        text: 'Query then cancel.',
+        runId: 'run_h03_cancel_race',
+      })
+      for (let attempt = 0; attempt < 200 && script.contexts.length === 0; attempt += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 5))
+      }
+      expect(script.contexts).toHaveLength(1)
+      const accepted = harness.raw.requestCancel(ACTOR, 'run_h03_cancel_race', T0)
+      expect(accepted.accepted).toBe(true)
+      release()
+      const terminal = await submitted.completed
+      await harness.coordinator.drain()
+      expect(terminal.status).toBe('cancelled')
+      expect(script.contexts).toHaveLength(1)
+      expect(harness.transportCalls).toHaveLength(0)
+      const operations = harness.raw.listOperations(ACTOR, 'run_h03_cancel_race')
+      expect(operations).toHaveLength(1)
+      expect(operations[0]).toMatchObject({ status: 'cancelled', outcome: { kind: 'cancelled', outbound: false } })
+      const entries = harness.raw.listConversationEntriesInternalForActor(ACTOR, CONVERSATION).entries
+      expect(entries.map((entry) => entry.kind)).toEqual(['user_input', 'assistant_message', 'tool_result'])
+      const assistant = entries[1]!
+      const toolResult = entries[2]!
+      expect(harness.batches.some((batch) => batch.some((entry) => entry.id === assistant.id) && batch.some((entry) => entry.id === toolResult.id))).toBe(true)
+      const result = entries[2] as Extract<SessionEntry, { kind: 'tool_result' }>
+      expect(result).toMatchObject({
+        operationId: operations[0]!.id,
+        status: 'cancelled',
+        isError: true,
+        code: 'RUN_CANCELLED',
+        text: '已取消，未执行',
+      })
+      const events = harness.raw.readRunEvents(ACTOR, 'run_h03_cancel_race').events
+      expect(events.map((event) => event.seq)).toEqual(events.map((_, index) => index + 1))
+      expect(events.at(-1)).toMatchObject({ type: 'run.finished', payload: { status: 'cancelled' } })
+      const projection = projectSessionEntries(entries, projectionConfigFor(registryWithRead(), { systemPrompt: SYSTEM_PROMPT }))
+      expect(projection.kind).toBe('complete')
+    } finally {
+      await harness.coordinator.close()
+      harness.raw.close()
+    }
+  })
+
+  it('redacts secret sibling arguments when a whole invalid model batch is rejected without operations', async () => {
+    const CANARY = 'VALIDATION_SECRET_CANARY_9f7e'
+    const secretTool: RegisteredTool = {
+      manifest: {
+        name: 'device.enroll',
+        kind: 'device.command',
+        title: '登记设备',
+        description: '登记设备并写入凭证。',
+        permissions: ['alarm:write'],
+        riskLevel: 'R2',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            sn: { type: 'string' },
+            unlockCode: { type: 'string', secret: true },
+            note: { type: 'string' },
+          },
+          required: ['sn', 'unlockCode'],
+          additionalProperties: false,
+        },
+        executionPlane: 'backend',
+        granularity: 'C2',
+        timeoutMs: 1000,
+        retry: { maxAttempts: 0 },
+        audit: { logInput: true, logOutput: true },
+      } as unknown as ToolManifest,
+      binding: {
+        tool: 'device.enroll',
+        request: { type: 'http', method: 'POST', path: '/api/device/enroll' },
+      } as unknown as Binding,
+      validateInput: (value) => {
+        const args = (value ?? {}) as Record<string, unknown>
+        if (typeof args.sn !== 'string') return { ok: false, errors: [{ path: 'sn', message: 'sn must be a string', keyword: 'type' }], missing: [] }
+        return { ok: true }
+      },
+    }
+    const registry = new ToolRegistry().register(secretTool)
+    const script = scriptedStream([
+      {
+        kind: 'message',
+        content: [
+          { type: 'text', text: '登记并修好参数。' },
+          { type: 'toolCall', id: 'call_invalid_secret', name: 'device.enroll', arguments: { sn: 123, unlockCode: CANARY, note: 'keep sibling' } },
+        ],
+        stopReason: 'toolUse',
+      },
+      { kind: 'message', content: [{ type: 'text', text: '已自纠。' }], stopReason: 'stop' },
+    ])
+    const harness = createHarness('h06-invalid-secret', script, { registry })
+    try {
+      const submitted = harness.coordinator.submit({
+        idempotencyKey: 'w41-h06-secret',
+        identity: WRITE_IDENTITY,
+        conversationId: CONVERSATION,
+        text: '登记设备。',
+        runId: 'run_h06_secret',
+      })
+      const terminal = await submitted.completed
+      await harness.coordinator.drain()
+      expect(terminal.status).toBe('completed')
+      expect(terminal.answer).toBe('已自纠。')
+      expect(harness.raw.listOperations(ACTOR, 'run_h06_secret')).toHaveLength(0)
+      expect(harness.transportCalls).toHaveLength(0)
+      const entries = harness.raw.listConversationEntriesInternalForActor(ACTOR, CONVERSATION).entries
+      expect(entries.map((entry) => entry.kind)).toEqual(['user_input', 'assistant_message', 'tool_result', 'assistant_message'])
+      const assistant = entries[1] as Extract<SessionEntry, { kind: 'assistant_message' }>
+      expect(assistant.toolCalls[0]?.arguments).toMatchObject({ unlockCode: '***', note: 'keep sibling' })
+      const result = entries[2] as Extract<SessionEntry, { kind: 'tool_result' }>
+      expect(result).toMatchObject({ status: 'failed', isError: true, code: 'INVALID_ARGUMENT' })
+      expect(JSON.stringify(entries)).not.toContain(CANARY)
+      expect(JSON.stringify(harness.written)).not.toContain(CANARY)
+      expect(JSON.stringify(harness.raw.readRunEvents(ACTOR, 'run_h06_secret').events)).not.toContain(CANARY)
+      expect(JSON.stringify(script.contexts)).not.toContain(CANARY)
+      expect(JSON.stringify(script.contexts[1])).toContain('keep sibling')
+    } finally {
+      await harness.coordinator.close()
+      harness.raw.close()
     }
   })
 })

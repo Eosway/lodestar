@@ -441,10 +441,10 @@ describe('runtime store: B-10 cancelled tool_result projection', () => {
       expect(cancelled.events.filter((event) => event.type === 'entry.appended')).toHaveLength(1)
       expect(cancelled.events.map((event) => event.type)).toEqual([
         'operation.updated',
-        'operation.updated',
-        'operation.updated',
-        'operation.updated',
         'entry.appended',
+        'operation.updated',
+        'operation.updated',
+        'operation.updated',
         'run.status',
       ])
     } finally {
@@ -535,6 +535,116 @@ describe('runtime store: B-10 cancelled tool_result projection', () => {
       expect(failed.failure).toEqual({ code: 'OPERATION_OUTCOME_UNKNOWN', message: 'unresolved unknown operation outcome', retryable: false })
       expect(readAllEntries(store, conv)).toEqual(beforeEntries)
       expect(toolResults(beforeEntries)).toHaveLength(0)
+    } finally {
+      store.close()
+    }
+  })
+
+  it('projects cancelled results in assistant anchor toolCalls order rather than operation creation order', () => {
+    const store = createRuntimeStore(new DatabaseSync(':memory:'))
+    const runId = 'run_cancel_anchor_order'
+    const conv = 'conv_cancel_anchor_order'
+    try {
+      seedRun(store, runId, conv)
+      const base = { runId, createdAt: T1, toolKind: 'device.command' as const }
+      store.createOperation(ACTOR, { ...base, id: 'op_a', toolCallId: 'tc_a', toolName: 'device.enroll', argsRaw: { id: 'a' } })
+      store.createOperation(ACTOR, { ...base, id: 'op_b', toolCallId: 'tc_b', toolName: 'device.enroll', argsRaw: { id: 'b' } })
+      store.createOperation(ACTOR, { ...base, id: 'op_c', toolCallId: 'tc_c', toolName: 'device.enroll', argsRaw: { id: 'c' } })
+      appendAnchor(store, runId, conv, [
+        { operationId: 'op_c', toolCallId: 'tc_c', toolName: 'device.enroll', arguments: { id: 'c' } },
+        { operationId: 'op_a', toolCallId: 'tc_a', toolName: 'device.enroll', arguments: { id: 'a' } },
+        { operationId: 'op_b', toolCallId: 'tc_b', toolName: 'device.enroll', arguments: { id: 'b' } },
+      ])
+      store.requestCancel(ACTOR, runId, T3)
+      const entries = readAllEntries(store, conv)
+      expect(toolResults(entries).map((entry) => entry.operationId)).toEqual(['op_c', 'op_a', 'op_b'])
+      expect(entries.map((entry) => entry.kind)).toEqual(['user_input', 'assistant_message', 'tool_result', 'tool_result', 'tool_result'])
+    } finally {
+      store.close()
+    }
+  })
+
+  it('backfills missing tool_result rows for determined terminal operations when cancellation closes the run', () => {
+    const store = createRuntimeStore(new DatabaseSync(':memory:'))
+    const runId = 'run_cancel_backfill'
+    const conv = 'conv_cancel_backfill'
+    try {
+      seedRun(store, runId, conv)
+      const base = { runId, createdAt: T1, toolKind: 'device.command' as const, riskLevel: 'R2' as const }
+      store.createOperation(ACTOR, { ...base, id: 'op_succeeded', toolCallId: 'tc_succeeded', toolName: 'device.enroll', argsRaw: { id: 's' } })
+      store.createOperation(ACTOR, { ...base, id: 'op_failed', toolCallId: 'tc_failed', toolName: 'device.enroll', argsRaw: { id: 'f' } })
+      store.createOperation(ACTOR, {
+        ...base,
+        id: 'op_rejected',
+        toolCallId: 'tc_rejected',
+        toolName: 'device.enroll',
+        status: 'awaiting_approval',
+        argsRaw: { id: 'r' },
+        argsDigest: 'digest-r',
+      })
+      store.createOperation(ACTOR, {
+        ...base,
+        id: 'op_expired',
+        toolCallId: 'tc_expired',
+        toolName: 'device.enroll',
+        status: 'awaiting_input',
+        argsRaw: { id: 'e' },
+      })
+      appendAnchor(store, runId, conv, [
+        { operationId: 'op_rejected', toolCallId: 'tc_rejected', toolName: 'device.enroll', arguments: { id: 'r' } },
+        { operationId: 'op_expired', toolCallId: 'tc_expired', toolName: 'device.enroll', arguments: { id: 'e' } },
+        { operationId: 'op_succeeded', toolCallId: 'tc_succeeded', toolName: 'device.enroll', arguments: { id: 's' } },
+        { operationId: 'op_failed', toolCallId: 'tc_failed', toolName: 'device.enroll', arguments: { id: 'f' } },
+      ])
+      store.claimOperation(ACTOR, runId, 'op_succeeded', T2)
+      store.settleOperation(ACTOR, runId, 'op_succeeded', { at: T2, outcome: { kind: 'succeeded', outbound: true }, result: { summary: 'real success' } })
+      store.claimOperation(ACTOR, runId, 'op_failed', T2)
+      store.settleOperation(ACTOR, runId, 'op_failed', {
+        at: T2,
+        outcome: { kind: 'failed', outbound: false, code: 'PRECONDITION_FAILED', reason: 'real failure', retryable: false },
+      })
+      store.openWait(ACTOR, {
+        id: 'wait_rejected',
+        runId,
+        operationId: 'op_rejected',
+        kind: 'approval',
+        createdAt: T2,
+        expiresAt: EXPIRES,
+        summary: '确认执行',
+        argsRedacted: { id: 'r' },
+      })
+      store.decideWait(ACTOR, runId, 'wait_rejected', { decisionId: 'dec_rejected', action: 'reject', decidedAt: T2 })
+      store.openWait(ACTOR, {
+        id: 'wait_expired',
+        runId,
+        operationId: 'op_expired',
+        kind: 'input',
+        createdAt: T2,
+        expiresAt: EXPIRES,
+        form: { missing: ['id'], fields: [{ path: 'id', required: true, schema: { type: 'string' } }] },
+      })
+      store.closeWait(ACTOR, runId, 'wait_expired', { status: 'expired', at: EXPIRES })
+      expect(readAllEntries(store, conv).filter((entry) => entry.kind === 'tool_result')).toHaveLength(0)
+
+      const cancelled = store.requestCancel(ACTOR, runId, T3)
+      const results = toolResults(readAllEntries(store, conv))
+      expect(results.map((entry) => [entry.operationId, entry.status, entry.isError])).toEqual([
+        ['op_rejected', 'rejected', true],
+        ['op_expired', 'expired', true],
+        ['op_succeeded', 'succeeded', false],
+        ['op_failed', 'failed', true],
+      ])
+      expect(results[0]).toMatchObject({ code: 'USER_REJECTED' })
+      expect(results[0]!.text).toContain('USER_REJECTED')
+      expect(results[1]!.text).toContain('WAIT_EXPIRED')
+      expect(results[2]).toMatchObject({ text: 'real success' })
+      expect(results[3]).toMatchObject({ code: 'PRECONDITION_FAILED' })
+      expect(results[3]!.text).toContain('real failure')
+      expect(cancelled.events.filter((event) => event.type === 'entry.appended')).toHaveLength(4)
+      expect(cancelled.events.map((event) => event.type)).toEqual(['entry.appended', 'entry.appended', 'entry.appended', 'entry.appended', 'run.status'])
+      const repeat = store.requestCancel(ACTOR, runId, T4)
+      expect(repeat.events).toEqual([])
+      expect(toolResults(readAllEntries(store, conv))).toHaveLength(4)
     } finally {
       store.close()
     }

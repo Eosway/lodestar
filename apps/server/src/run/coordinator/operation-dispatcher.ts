@@ -214,6 +214,21 @@ export class RuntimeOperationDispatcher implements OperationDispatchPort {
       code,
       reason,
     })
+    // H-03：取消已受理但尚未收口的 ready Operation 无法 claim 时，就地按取消结算该批，
+    // 让协调器写出成对的 cancelled tool_result，而不是留下 ready 孤儿并让整批失败。
+    const settleCancelRace = (): boolean => {
+      try {
+        if (store.getRun(actorId, runId).cancelRequestedAt === undefined) return false
+        try {
+          store.requestCancel(actorId, runId, clock())
+        } catch {
+          // 状态已并发变化时由后续读取判定；这里仍按取消返回，交由协调器收口。
+        }
+        return true
+      } catch {
+        return false
+      }
+    }
 
     let operation: OperationView
     try {
@@ -247,6 +262,7 @@ export class RuntimeOperationDispatcher implements OperationDispatchPort {
         try {
           claimed = store.claimOperation(actorId, runId, request.operationId, clock())
         } catch {
+          if (settleCancelRace()) return notDispatched('PRECONDITION_FAILED', 'RUN_CANCELLED')
           return notDispatched('PRECONDITION_FAILED', 'CLAIM_FAILED')
         }
         const createdAt = clock()
@@ -297,6 +313,7 @@ export class RuntimeOperationDispatcher implements OperationDispatchPort {
     try {
       claimed = store.claimOperation(actorId, runId, request.operationId, clock())
     } catch {
+      if (settleCancelRace()) return notDispatched('PRECONDITION_FAILED', 'RUN_CANCELLED')
       return notDispatched('PRECONDITION_FAILED', 'CLAIM_FAILED')
     }
     const hostDispatch = request.caller === 'host_dispatch'

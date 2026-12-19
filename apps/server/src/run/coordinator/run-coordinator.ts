@@ -1145,7 +1145,16 @@ class RuntimeRunCoordinator implements RunCoordinator {
         syntheticFailure: true,
       })
     }
-    const redaction = this.#readRunRedaction(actorId, job.runId)
+    // H-06：非法整批没有 Operation 可登记 secretFieldPaths，必须从各 planned manifest 派生路径，
+    // 并以整批合法/非法 sibling 调用的原始参数作为字面值来源，避免助手调用参数泄漏 secret。
+    const secretPaths = new Set<string>()
+    const redactionSources: unknown[] = []
+    for (const planned of plan.calls) {
+      for (const path of deriveSecretFieldPaths(planned.manifest.inputSchema)) secretPaths.add(path)
+      redactionSources.push(planned.call.arguments)
+    }
+    for (const call of assistant.toolCalls) redactionSources.push(call.arguments)
+    const redaction = composeRedaction(this.#readRunRedaction(actorId, job.runId), [...secretPaths], redactionSources)
     store.applyToolBatch(actorId, job.runId, {
       entries: [
         {
@@ -1706,6 +1715,8 @@ class RuntimeRunCoordinator implements RunCoordinator {
       } catch (error) {
         if (this.#closing) return this.#closingView(actorId, job.runId)
         finishDriverDelta()
+        const afterFactError = store.getRun(actorId, job.runId)
+        if (afterFactError.cancelRequestedAt !== undefined) return this.#cancelRun(actorId, job.runId)
         return this.#failRun(actorId, job.runId, 'INTERNAL', `fact processing failed: ${messageOf(error)}`)
       }
 
@@ -1938,8 +1949,8 @@ class RuntimeRunCoordinator implements RunCoordinator {
             state.unresolved = true
             return
           }
-          store.appendSessionEntry(
-            actorId,
+          const redaction = this.#readRunRedaction(actorId, job.runId)
+          const drafts: SessionEntryDraft[] = [
             {
               id: state.assistantEntryId,
               conversationId,
@@ -1950,15 +1961,20 @@ class RuntimeRunCoordinator implements RunCoordinator {
               toolCalls,
               ...(pending.privateState === undefined ? {} : { privateState: pending.privateState }),
             },
-            { redaction: this.#readRunRedaction(actorId, job.runId) }
-          )
-          state.assistantEntryCommitted = true
+          ]
           for (const result of orderedResults) {
             const outcome = result.result.outcome
-            const status: ToolResultOutcome = outcome === 'succeeded' ? 'succeeded' : 'failed'
-            const code = outcome === 'failed' || outcome === 'not_dispatched' ? result.result.code : undefined
+            let operationStatus: string | undefined
+            try {
+              operationStatus = store.getOperation(actorId, job.runId, result.request.operationId).status
+            } catch {
+              operationStatus = undefined
+            }
+            const cancelled = outcome === 'not_dispatched' && (result.result.reason === 'RUN_CANCELLED' || operationStatus === 'cancelled')
+            const status: ToolResultOutcome = cancelled ? 'cancelled' : outcome === 'succeeded' ? 'succeeded' : 'failed'
+            const code = cancelled ? 'RUN_CANCELLED' : outcome === 'failed' || outcome === 'not_dispatched' ? result.result.code : undefined
             const chart = outcome === 'succeeded' ? result.result.chart : undefined
-            const draft: SessionEntryDraft = {
+            drafts.push({
               id: this.#newId('entry'),
               conversationId,
               createdAt: this.#now(),
@@ -1966,14 +1982,18 @@ class RuntimeRunCoordinator implements RunCoordinator {
               kind: 'tool_result',
               operationId: result.request.operationId,
               status,
-              text: result.modelText,
+              text: cancelled ? '已取消，未执行' : result.modelText,
               truncated: false,
-              isError: result.isError,
+              isError: cancelled ? true : result.isError,
               ...(code === undefined ? {} : { code }),
               ...(chart === undefined ? {} : { chart }),
-            }
-            store.appendSessionEntry(actorId, draft)
+            })
           }
+          // H-03：助手消息与整批 tool_result 必须在同一事务提交，取消/崩溃不能留下半批孤立条目。
+          store.applyToolBatch(actorId, job.runId, {
+            entries: drafts.map((draft) => ({ draft, options: { redaction } })),
+          })
+          state.assistantEntryCommitted = true
           state.toolBatchCommitted = true
           return
         }
