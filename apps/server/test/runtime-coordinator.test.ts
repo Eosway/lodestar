@@ -298,6 +298,20 @@ function recordingStore(store: RuntimeStore, written: SessionEntry[]): RuntimeSt
           return result
         }
       }
+      if (prop === 'acceptRunSubmission') {
+        return (...args: Parameters<RuntimeStore['acceptRunSubmission']>) => {
+          const result = target.acceptRunSubmission(...args)
+          if (!result.replayed) {
+            const actorId = args[0].actorId
+            const conversationId = result.submission.conversationId ?? `conv_local_${result.run.id}`
+            const entry = target
+              .listConversationEntriesInternalForActor(actorId, conversationId)
+              .entries.find((candidate) => candidate.kind === 'user_input' && candidate.runId === result.run.id)
+            if (entry !== undefined && !written.some((candidate) => candidate.id === entry.id)) written.push(entry)
+          }
+          return result
+        }
+      }
       const value = Reflect.get(target, prop, target)
       return typeof value === 'function' ? (value as (...args: unknown[]) => unknown).bind(target) : value
     },
@@ -397,8 +411,15 @@ function nonTerminalCount(path: string, conversationId: string): number {
   const db = new DatabaseSync(path)
   try {
     const row = db
-      .prepare(`SELECT COUNT(*) AS c FROM runtime_runs WHERE conversation_id = ? AND status NOT IN ('completed', 'failed', 'cancelled')`)
-      .get(conversationId) as { c: number }
+      .prepare(
+        `SELECT COUNT(*) AS c FROM runtime_runs r
+         WHERE (r.conversation_id = ?
+           OR (r.conversation_id IS NULL AND EXISTS (
+             SELECT 1 FROM runtime_run_submissions s
+             WHERE s.run_id = r.id AND s.actor_id = r.actor_id AND s.conversation_id = ?)))
+           AND r.status NOT IN ('completed', 'failed', 'cancelled')`
+      )
+      .get(conversationId, conversationId) as { c: number }
     return row.c
   } finally {
     db.close()
@@ -411,6 +432,7 @@ describe('W2b coordinator: ordinary execution paths', () => {
     const harness = createHarness('w2b-qa', script)
     try {
       const submitted = harness.coordinator.submit({
+        idempotencyKey: 'w41-coord-1',
         identity: IDENTITY,
         conversationId: CONVERSATION,
         text: 'Hello?',
@@ -488,6 +510,7 @@ describe('W2b coordinator: ordinary execution paths', () => {
     })
     try {
       const submitted = coordinator.submit({
+        idempotencyKey: 'w41-coord-2',
         identity: IDENTITY,
         conversationId: CONVERSATION,
         text: 'Check the smoke alarm.',
@@ -605,6 +628,7 @@ describe('W2b coordinator: ordinary execution paths', () => {
     })
     try {
       const submitted = harness.coordinator.submit({
+        idempotencyKey: 'w41-coord-3',
         identity: IDENTITY,
         conversationId: CONVERSATION,
         text: 'Retry once.',
@@ -643,6 +667,7 @@ describe('W2b coordinator: ordinary execution paths', () => {
     })
     try {
       const submitted = harness.coordinator.submit({
+        idempotencyKey: 'w41-coord-4',
         identity: IDENTITY,
         conversationId: CONVERSATION,
         text: 'Fail now.',
@@ -667,6 +692,7 @@ describe('W2b coordinator: ordinary execution paths', () => {
     })
     try {
       const submitted = harness.coordinator.submit({
+        idempotencyKey: 'w41-coord-5',
         identity: IDENTITY,
         conversationId: CONVERSATION,
         text: 'Auth fail.',
@@ -710,6 +736,7 @@ describe('W2b coordinator: ordinary execution paths', () => {
     })
     try {
       const submitted = harness.coordinator.submit({
+        idempotencyKey: 'w41-coord-6',
         identity: IDENTITY,
         conversationId: CONVERSATION,
         text: 'Use a tool, then fail.',
@@ -761,6 +788,7 @@ describe('W2b coordinator: ordinary execution paths', () => {
         text: `seeded history ${'x'.repeat(240)}`,
       })
       const submitted = coordinator.submit({
+        idempotencyKey: 'w41-coord-7',
         identity: IDENTITY,
         conversationId: CONVERSATION,
         text: 'new input that exceeds the tiny budget',
@@ -794,6 +822,7 @@ describe('W2b coordinator: ordinary execution paths', () => {
       const controller = new AbortController()
       controller.abort()
       const submitted = harness.coordinator.submit({
+        idempotencyKey: 'w41-coord-8',
         identity: IDENTITY,
         conversationId: CONVERSATION,
         text: 'Cancel me before starting.',
@@ -851,6 +880,7 @@ describe('W2b coordinator: ordinary execution paths', () => {
     const harness = createHarness('w2b-host', script, { registry })
     try {
       const submitted = harness.coordinator.submit({
+        idempotencyKey: 'w41-coord-9',
         identity: { ...IDENTITY, actor: { ...IDENTITY.actor, permissions: ['alarm:read', 'alarm:write'] } },
         conversationId: CONVERSATION,
         text: 'Add a device.',
@@ -875,6 +905,7 @@ describe('W2b coordinator: ordinary execution paths', () => {
 
       // 同会话下一次输入从无悬挂调用的历史正常投影并完成。
       const next = harness.coordinator.submit({
+        idempotencyKey: 'w41-coord-10',
         identity: { ...IDENTITY, actor: { ...IDENTITY.actor, permissions: ['alarm:read', 'alarm:write'] } },
         conversationId: CONVERSATION,
         text: 'Continue after the host-required batch.',
@@ -927,6 +958,7 @@ describe('W2b coordinator: ordinary execution paths', () => {
     const harness = createHarness('w2b-mixed', script, { registry })
     try {
       const submitted = harness.coordinator.submit({
+        idempotencyKey: 'w41-coord-11',
         identity: WRITE_IDENTITY,
         conversationId: CONVERSATION,
         text: 'Read and confirm together.',
@@ -943,6 +975,7 @@ describe('W2b coordinator: ordinary execution paths', () => {
       expect(entries).toEqual(harness.written)
 
       const next = harness.coordinator.submit({
+        idempotencyKey: 'w41-coord-12',
         identity: WRITE_IDENTITY,
         conversationId: CONVERSATION,
         text: 'Continue after mixed batch.',
@@ -974,6 +1007,7 @@ describe('W2b coordinator: ordinary execution paths', () => {
     const harness = createHarness('w2b-unknown-tool', script)
     try {
       const submitted = harness.coordinator.submit({
+        idempotencyKey: 'w41-coord-13',
         identity: IDENTITY,
         conversationId: CONVERSATION,
         text: 'Call an unregistered tool.',
@@ -990,6 +1024,7 @@ describe('W2b coordinator: ordinary execution paths', () => {
       expect(entries).toEqual(harness.written)
 
       const next = harness.coordinator.submit({
+        idempotencyKey: 'w41-coord-14',
         identity: IDENTITY,
         conversationId: CONVERSATION,
         text: 'Continue after unknown tool.',
@@ -1032,6 +1067,7 @@ describe('W2b coordinator: ordinary execution paths', () => {
     const harness = createHarness('w2b-auto-unknown', script, { registry, transport: failingTransport })
     try {
       const submitted = harness.coordinator.submit({
+        idempotencyKey: 'w41-coord-15',
         identity: WRITE_IDENTITY,
         conversationId: CONVERSATION,
         text: 'Write once with a broken connection.',
@@ -1055,6 +1091,7 @@ describe('W2b coordinator: ordinary execution paths', () => {
       expect(entries).toEqual(harness.written)
 
       const next = harness.coordinator.submit({
+        idempotencyKey: 'w41-coord-16',
         identity: WRITE_IDENTITY,
         conversationId: CONVERSATION,
         text: 'Continue after unknown outcome.',
@@ -1093,6 +1130,7 @@ describe('W2b coordinator: ordinary execution paths', () => {
     const registry = registryWithRead()
     try {
       const submitted = harness.coordinator.submit({
+        idempotencyKey: 'w41-coord-17',
         identity: IDENTITY,
         conversationId: CONVERSATION,
         text: 'Query twice with a reused provider call id.',
@@ -1168,6 +1206,7 @@ describe('W2b coordinator: ordinary execution paths', () => {
     const harness = createHarness('w2b-r4', script, { registry })
     try {
       const submitted = harness.coordinator.submit({
+        idempotencyKey: 'w41-coord-18',
         identity: WRITE_IDENTITY,
         conversationId: CONVERSATION,
         text: 'Attempt an R4 write without strong auth.',
@@ -1235,6 +1274,7 @@ describe('W2b coordinator: ordinary execution paths', () => {
     const harness = createHarness('w2b-c1', script, { registry })
     try {
       const submitted = harness.coordinator.submit({
+        idempotencyKey: 'w41-coord-19',
         identity: WRITE_IDENTITY,
         conversationId: CONVERSATION,
         text: 'Attempt a C1 write.',
@@ -1305,43 +1345,42 @@ describe('W2b coordinator: per-conversation execution slot', () => {
       now: tickingClock(),
       generateId: sequentialIds(),
     })
-    const first = coordinator.submit({
-      identity: IDENTITY,
-      conversationId: CONVERSATION,
-      text: 'first input',
-      runId: 'run_q1',
-    })
+    const first = coordinator.submit({ idempotencyKey: 'w41-coord-20', identity: IDENTITY, conversationId: CONVERSATION, text: 'first input', runId: 'run_q1' })
     try {
       await first.created
       await firstCallStarted
       expect(raw.getRun(ACTOR, 'run_q1').status).toBe('running')
 
       const second = coordinator.submit({
+        idempotencyKey: 'w41-coord-21',
         identity: IDENTITY,
         conversationId: CONVERSATION,
         text: 'second input',
         runId: 'run_q2',
       })
-      let secondCreated = false
-      void second.created.then(
-        () => {
-          secondCreated = true
-        },
-        () => {
-          secondCreated = true
+      const secondCreatedRun = await second.created
+      expect(secondCreatedRun).toMatchObject({ id: 'run_q2', status: 'queued', conversationId: CONVERSATION })
+      expect(raw.getRun(ACTOR, 'run_q2')).toMatchObject({ status: 'queued', conversationId: CONVERSATION })
+      const rawDb = new DatabaseSync(path)
+      try {
+        rawDb.exec('PRAGMA busy_timeout = 5000')
+        const queuedRow = rawDb.prepare('SELECT status, conversation_id FROM runtime_runs WHERE id = ?').get('run_q2') as {
+          status: string
+          conversation_id: string | null
         }
-      )
-      await new Promise((resolve) => setTimeout(resolve, 25))
-      expect(secondCreated).toBe(false)
-      expect(() => raw.getRun(ACTOR, 'run_q2')).toThrow()
-      expect(nonTerminalCount(path, CONVERSATION)).toBe(1)
+        expect(queuedRow).toEqual({ status: 'queued', conversation_id: null })
+      } finally {
+        rawDb.close()
+      }
+      expect(nonTerminalCount(path, CONVERSATION)).toBe(2)
+      expect(raw.getConversationDetail(ACTOR, CONVERSATION).conversation.activeRunId).toBe('run_q1')
+      expect(() => raw.archiveConversation(ACTOR, CONVERSATION, true)).toThrowError(expect.objectContaining({ code: 'conversation_busy' }))
       expect(raw.getRun(ACTOR, 'run_q1').status).toBe('running')
 
       releaseFirst?.()
       const firstTerminal = await first.completed
       expect(firstTerminal.status).toBe('completed')
       expect(firstTerminal.answer).toBe('Answer one.')
-      const secondCreatedRun = await second.created
       expect(secondCreatedRun.id).toBe('run_q2')
       const secondTerminal = await second.completed
       expect(secondTerminal.status).toBe('completed')
@@ -1355,7 +1394,8 @@ describe('W2b coordinator: per-conversation execution slot', () => {
       expect(run2.id).toBe('run_q2')
       expect(run1.endedAt).toBeDefined()
       expect(run2.createdAt).toBeDefined()
-      expect(Date.parse(run2.createdAt)).toBeGreaterThanOrEqual(Date.parse(run1.endedAt!))
+      expect(run2.startedAt).toBeDefined()
+      expect(Date.parse(run2.startedAt!)).toBeGreaterThanOrEqual(Date.parse(run1.endedAt!))
 
       const internal = raw.listConversationEntriesInternalForActor(ACTOR, CONVERSATION).entries
       expect(internal.map((entry) => [entry.kind, entry.runId])).toEqual([
@@ -1427,12 +1467,14 @@ describe('W2b coordinator: per-conversation execution slot', () => {
       generateId: sequentialIds(),
     })
     const first = coordinator.submit({
+      idempotencyKey: 'w41-coord-22',
       identity: IDENTITY,
       conversationId: CONVERSATION,
       text: 'drain input one',
       runId: 'run_drain_1',
     })
     const second = coordinator.submit({
+      idempotencyKey: 'w41-coord-23',
       identity: IDENTITY,
       conversationId: CONVERSATION,
       text: 'drain input two',
@@ -1669,6 +1711,7 @@ describe('W5c single assembly: coordinator only, legacy tables untouched', () =>
 
       store.createConversation(ACTOR, { id: 'conv_assembly', title: 'Assembly', createdAt: T0 })
       const submitted = composed.coordinator.submit({
+        idempotencyKey: 'w41-coord-24',
         identity: IDENTITY,
         conversationId: 'conv_assembly',
         text: 'Run through the factory.',
@@ -1732,6 +1775,7 @@ describe('W5c single assembly: coordinator only, legacy tables untouched', () =>
       })
       store.createConversation(ACTOR, { id: 'conv_new', title: 'New path only', createdAt: T0 })
       const terminal = await composed.coordinator.submit({
+        idempotencyKey: 'w41-coord-25',
         identity: IDENTITY,
         conversationId: 'conv_new',
         text: 'New path only.',
@@ -1766,6 +1810,7 @@ describe('v41 Operation toolCallId binding', () => {
     const harness = createHarness('v41-tc-multi', script)
     try {
       const terminal = await harness.coordinator.submit({
+        idempotencyKey: 'w41-coord-26',
         identity: IDENTITY,
         conversationId: CONVERSATION,
         text: 'Query both alarms.',
@@ -1851,6 +1896,7 @@ describe('v41 Operation toolCallId binding', () => {
     const harness = createHarness('v41-tc-wait', script, { registry })
     try {
       const submitted = harness.coordinator.submit({
+        idempotencyKey: 'w41-coord-27',
         identity: IDENTITY,
         conversationId: CONVERSATION,
         text: 'Fix missing device.',

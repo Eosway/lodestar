@@ -947,7 +947,13 @@ describe('W4 recovery: restart expiry and first-transition-wins races', () => {
     ])
     try {
       ensureProductConversation(rec.store, 'conv_race_cancel')
-      const submitted = rec.coordinator.submit({ identity: IDENTITY, text: 'race cancel', conversationId: 'conv_race_cancel', runId: 'run_race_cancel' })
+      const submitted = rec.coordinator.submit({
+        idempotencyKey: 'w41-recov-1',
+        identity: IDENTITY,
+        text: 'race cancel',
+        conversationId: 'conv_race_cancel',
+        runId: 'run_race_cancel',
+      })
       submitted.created.catch(() => undefined)
       submitted.completed.catch(() => undefined)
       await until(() => (backend.count() === 1 ? true : undefined))
@@ -978,7 +984,13 @@ describe('W4 recovery: restart expiry and first-transition-wins races', () => {
     try {
       ensureProductConversation(rec.store, 'conv_race_a')
       ensureProductConversation(rec.store, 'conv_race_e')
-      const submitted = rec.coordinator.submit({ identity: IDENTITY, text: 'approve race', conversationId: 'conv_race_a', runId: 'run_race_a' })
+      const submitted = rec.coordinator.submit({
+        idempotencyKey: 'w41-recov-2',
+        identity: IDENTITY,
+        text: 'approve race',
+        conversationId: 'conv_race_a',
+        runId: 'run_race_a',
+      })
       submitted.created.catch(() => undefined)
       submitted.completed.catch(() => undefined)
       const wait = await until(() => rec.store.listWaits(ACTOR, 'run_race_a').find((item) => item.status === 'open'))
@@ -992,7 +1004,13 @@ describe('W4 recovery: restart expiry and first-transition-wins races', () => {
       expect(backend.count()).toBe(1)
       expect(rec.store.listOperations(ACTOR, 'run_race_a')[0]).toMatchObject({ status: 'succeeded', outcome: { kind: 'succeeded', outbound: true } })
 
-      const submittedSecond = rec.coordinator.submit({ identity: IDENTITY, text: 'expire race', conversationId: 'conv_race_e', runId: 'run_race_e' })
+      const submittedSecond = rec.coordinator.submit({
+        idempotencyKey: 'w41-recov-3',
+        identity: IDENTITY,
+        text: 'expire race',
+        conversationId: 'conv_race_e',
+        runId: 'run_race_e',
+      })
       submittedSecond.created.catch(() => undefined)
       submittedSecond.completed.catch(() => undefined)
       const waitSecond = await until(() => rec.store.listWaits(ACTOR, 'run_race_e').find((item) => item.status === 'open'))
@@ -1934,7 +1952,12 @@ describe('W3W4 fix-1: evidence contract, atomic wait recovery, structured model 
       })
       try {
         ensureProductConversation(store, `conv_struct_${modelError.kind}`, ACTOR, T0)
-        const submitted = coordinator.submit({ identity: IDENTITY, text: 'structured model error', conversationId: `conv_struct_${modelError.kind}` })
+        const submitted = coordinator.submit({
+          idempotencyKey: 'w41-recov-4',
+          identity: IDENTITY,
+          text: 'structured model error',
+          conversationId: `conv_struct_${modelError.kind}`,
+        })
         submitted.created.catch(() => undefined)
         submitted.completed.catch(() => undefined)
         const final = await waitForRun(coordinator, submitted.runId)
@@ -2031,7 +2054,12 @@ describe('W3W4 fix-1: evidence contract, atomic wait recovery, structured model 
     ])
     try {
       ensureProductConversation(rec.store, 'conv_race_concurrent')
-      const submitted = rec.coordinator.submit({ identity: IDENTITY, text: 'concurrent race', conversationId: 'conv_race_concurrent' })
+      const submitted = rec.coordinator.submit({
+        idempotencyKey: 'w41-recov-5',
+        identity: IDENTITY,
+        text: 'concurrent race',
+        conversationId: 'conv_race_concurrent',
+      })
       submitted.created.catch(() => undefined)
       submitted.completed.catch(() => undefined)
       const wait = await until(() => rec.store.listWaits(ACTOR, submitted.runId).find((item) => item.status === 'open'))

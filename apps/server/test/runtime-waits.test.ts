@@ -336,7 +336,12 @@ describe('W3b waits: approval, input, cancellation and expiry', () => {
     const h = harness([{ toolCall: { id: 'call_1', name: 'device.add', arguments: { deviceId: 'd1' } } }, { text: 'Device added.' }])
     const app = httpFor(h)
     try {
-      const submitted = await app.inject({ method: 'POST', url: '/runs', payload: { input: 'add device d1', conversationId: 'conv_w3b_a' } })
+      const submitted = await app.inject({
+        method: 'POST',
+        url: '/runs',
+        headers: { 'idempotency-key': 'w3a-approve' },
+        payload: { input: 'add device d1', conversationId: 'conv_w3b_a' },
+      })
       expect(submitted.statusCode).toBe(202)
       const runId = submitted.json().runId as string
       const wait = await until(() => h.store.listWaits(ACTOR, runId).find((item) => item.status === 'open'))
@@ -380,7 +385,12 @@ describe('W3b waits: approval, input, cancellation and expiry', () => {
     const h = harness([{ toolCall: { id: 'call_1', name: 'device.add', arguments: { deviceId: 'd1' } } }, { text: 'Cancelled by user.' }])
     const app = httpFor(h)
     try {
-      const submitted = await app.inject({ method: 'POST', url: '/runs', payload: { input: 'add device d1', conversationId: 'conv_w3b_r' } })
+      const submitted = await app.inject({
+        method: 'POST',
+        url: '/runs',
+        headers: { 'idempotency-key': 'w3b-reject' },
+        payload: { input: 'add device d1', conversationId: 'conv_w3b_r' },
+      })
       const runId = submitted.json().runId as string
       const wait = await until(() => h.store.listWaits(ACTOR, runId).find((item) => item.status === 'open'))
       const decided = await app.inject({ method: 'POST', url: `/runs/${runId}/waits/${wait.id}/decision`, payload: { decision: 'reject' } })
@@ -410,7 +420,12 @@ describe('W3b waits: approval, input, cancellation and expiry', () => {
     const h = harness([{ toolCall: { id: 'call_1', name: 'device.configure', arguments: {} } }, { text: 'Configured.' }])
     const app = httpFor(h)
     try {
-      const submitted = await app.inject({ method: 'POST', url: '/runs', payload: { input: 'configure device', conversationId: 'conv_w3b_i' } })
+      const submitted = await app.inject({
+        method: 'POST',
+        url: '/runs',
+        headers: { 'idempotency-key': 'w3b-input' },
+        payload: { input: 'configure device', conversationId: 'conv_w3b_i' },
+      })
       const runId = submitted.json().runId as string
       const wait = await until(() => h.store.listWaits(ACTOR, runId).find((item) => item.status === 'open'))
       expect(wait.kind).toBe('input')
@@ -505,7 +520,12 @@ describe('W3b waits: approval, input, cancellation and expiry', () => {
     const h = harness([{ toolCall: { id: 'call_1', name: 'device.add', arguments: { deviceId: 'd1' } } }])
     const app = httpFor(h)
     try {
-      const submitted = await app.inject({ method: 'POST', url: '/runs', payload: { input: 'add device d1', conversationId: 'conv_w3b_c' } })
+      const submitted = await app.inject({
+        method: 'POST',
+        url: '/runs',
+        headers: { 'idempotency-key': 'w3b-cancel' },
+        payload: { input: 'add device d1', conversationId: 'conv_w3b_c' },
+      })
       const runId = submitted.json().runId as string
       const wait = await until(() => h.store.listWaits(ACTOR, runId).find((item) => item.status === 'open'))
       const first = await app.inject({ method: 'POST', url: `/runs/${runId}/cancel`, payload: {} })
@@ -540,7 +560,7 @@ describe('W3b waits: approval, input, cancellation and expiry', () => {
   it('expires an open approval wait at its deadline, settles the operation expired and resumes the run', async () => {
     const h = harness([{ toolCall: { id: 'call_1', name: 'device.add', arguments: { deviceId: 'd1' } } }, { text: 'Approval expired.' }])
     try {
-      const submitted = h.waits.submitRun(IDENTITY, { input: 'add device d1', conversationId: 'conv_w3b_e' })
+      const submitted = h.waits.submitRun(IDENTITY, { input: 'add device d1', conversationId: 'conv_w3b_e' }, 'w3b-expire')
       const runId = submitted.body.runId
       const wait = await until(() => h.store.listWaits(ACTOR, runId).find((item) => item.status === 'open'))
       const early = await h.waits.sweepExpired(new Date(Date.parse(wait.expiresAt) - 1000).toISOString())
@@ -566,7 +586,12 @@ describe('W3b waits: approval, input, cancellation and expiry', () => {
     const h = harness([{ toolCall: { id: 'call_1', name: 'device.configure', arguments: {} } }, { text: 'Configured in two steps.' }])
     const app = httpFor(h)
     try {
-      const submitted = await app.inject({ method: 'POST', url: '/runs', payload: { input: 'configure device', conversationId: 'conv_w3b_p' } })
+      const submitted = await app.inject({
+        method: 'POST',
+        url: '/runs',
+        headers: { 'idempotency-key': 'w3b-partial' },
+        payload: { input: 'configure device', conversationId: 'conv_w3b_p' },
+      })
       const runId = submitted.json().runId as string
       const firstWait = await until(() => h.store.listWaits(ACTOR, runId).find((item) => item.status === 'open'))
       const [op] = h.store.listOperations(ACTOR, runId)
@@ -732,7 +757,12 @@ describe('W3b waits: approval, input, cancellation and expiry', () => {
     const identity = createDevIdentityResolver({ id: ACTOR, name: 'W3B Actor', permissions: ['alarm:read', 'alarm:write'], authorization: 'Bearer w3b' })
     const app = createRuntimeHttpServer({ identity, store, waits, pollMs: 10, heartbeatMs: 1000 })
     try {
-      const submitted = await app.inject({ method: 'POST', url: '/runs', payload: { input: 'run mixed batch', conversationId: 'conv_w3b_m' } })
+      const submitted = await app.inject({
+        method: 'POST',
+        url: '/runs',
+        headers: { 'idempotency-key': 'w3b-mixed' },
+        payload: { input: 'run mixed batch', conversationId: 'conv_w3b_m' },
+      })
       const runId = submitted.json().runId as string
       const wait = await until(() => store.listWaits(ACTOR, runId).find((item) => item.status === 'open'))
       expect(wait.kind).toBe('approval')
@@ -774,7 +804,12 @@ describe('W3b waits: approval, input, cancellation and expiry', () => {
     )
     const app = httpFor(h)
     try {
-      const submitted = await app.inject({ method: 'POST', url: '/runs', payload: { input: 'biz fail', conversationId: 'conv_w3b_b' } })
+      const submitted = await app.inject({
+        method: 'POST',
+        url: '/runs',
+        headers: { 'idempotency-key': 'w3b-bizfail' },
+        payload: { input: 'biz fail', conversationId: 'conv_w3b_b' },
+      })
       const runId = submitted.json().runId as string
       const wait = await until(() => h.store.listWaits(ACTOR, runId).find((item) => item.status === 'open'))
       const decided = await app.inject({ method: 'POST', url: `/runs/${runId}/waits/${wait.id}/decision`, payload: { decision: 'approve' } })
@@ -917,7 +952,12 @@ describe('W3b waits: approval, input, cancellation and expiry', () => {
     const h = harness([{ toolCall: { id: 'call_1', name: 'device.add', arguments: { deviceId: 'd1' } } }, { text: 'Approved.' }])
     const app = createRuntimeHttpServer({ identity: otherAwareIdentity, store: h.store, waits: h.waits, pollMs: 10, heartbeatMs: 1000 })
     try {
-      const submitted = await app.inject({ method: 'POST', url: '/runs', payload: { input: 'add device', conversationId: 'conv_order' } })
+      const submitted = await app.inject({
+        method: 'POST',
+        url: '/runs',
+        headers: { 'idempotency-key': 'w3b-order' },
+        payload: { input: 'add device', conversationId: 'conv_order' },
+      })
       const runId = submitted.json().runId as string
       const wait = await until(() => h.store.listWaits(ACTOR, runId).find((item) => item.status === 'open'))
       const other = { authorization: 'Bearer other' }
@@ -1064,6 +1104,7 @@ describe('W3b waits: approval, input, cancellation and expiry', () => {
       const arrayRoutes = await app.inject({
         method: 'POST',
         url: '/runs',
+        headers: { 'idempotency-key': 'w3b-routes-array' },
         payload: { input: 'route run', conversationId: 'conv_routes', routes: [{ path: '/devices', title: '设备', query: ['id'] }] },
       })
       expect(arrayRoutes.statusCode).toBe(202)
@@ -1078,6 +1119,7 @@ describe('W3b waits: approval, input, cancellation and expiry', () => {
       const emptyObject = await app.inject({
         method: 'POST',
         url: '/runs',
+        headers: { 'idempotency-key': 'w3b-routes-empty-object' },
         payload: { input: 'empty object routes', conversationId: 'conv_routes', routes: {} },
       })
       expect(emptyObject.statusCode).toBe(202)
@@ -1089,6 +1131,7 @@ describe('W3b waits: approval, input, cancellation and expiry', () => {
       const emptyArray = await app.inject({
         method: 'POST',
         url: '/runs',
+        headers: { 'idempotency-key': 'w3b-routes-empty-array' },
         payload: { input: 'empty array routes', conversationId: 'conv_routes', routes: [] },
       })
       expect(emptyArray.statusCode).toBe(202)
@@ -1107,7 +1150,12 @@ describe('W3b waits: approval, input, cancellation and expiry', () => {
     const h = harness([{ text: 'Cursor answer.' }])
     const app = httpFor(h)
     try {
-      const submitted = await app.inject({ method: 'POST', url: '/runs', payload: { input: 'cursor', conversationId: 'conv_cursor' } })
+      const submitted = await app.inject({
+        method: 'POST',
+        url: '/runs',
+        headers: { 'idempotency-key': 'w3b-cursor' },
+        payload: { input: 'cursor', conversationId: 'conv_cursor' },
+      })
       const runId = submitted.json().runId as string
       await Promise.race([h.coordinator.waitForRun(runId), new Promise<never>((_, reject) => setTimeout(() => reject(new Error('run timeout')), 3000))])
       const badHeaderGoodAfter = await app.inject({
@@ -1141,7 +1189,12 @@ describe('W3b waits: approval, input, cancellation and expiry', () => {
     const h = harness([{ toolCall: { id: 'call_1', name: 'device.configure', arguments: {} } }, { text: 'never' }])
     const app = httpFor(h)
     try {
-      const submitted = await app.inject({ method: 'POST', url: '/runs', payload: { input: 'configure', conversationId: 'conv_validator' } })
+      const submitted = await app.inject({
+        method: 'POST',
+        url: '/runs',
+        headers: { 'idempotency-key': 'w3b-validator' },
+        payload: { input: 'configure', conversationId: 'conv_validator' },
+      })
       const runId = submitted.json().runId as string
       const wait = await until(() => h.store.listWaits(ACTOR, runId).find((item) => item.status === 'open'))
       const [op] = h.store.listOperations(ACTOR, runId)
@@ -1229,7 +1282,7 @@ describe('W3b waits: approval, input, cancellation and expiry', () => {
     const h = harness([{ toolCall: { id: 'call_1', name: 'device.confirm', arguments: {} } }, { text: 'Confirmed after replay.' }])
     h.registry.register(confirmInputTool)
     try {
-      const submitted = h.waits.submitRun(IDENTITY, { input: 'confirm device', conversationId: 'conv_w3b_m07' })
+      const submitted = h.waits.submitRun(IDENTITY, { input: 'confirm device', conversationId: 'conv_w3b_m07' }, 'w3b-m07')
       const runId = submitted.body.runId
       const inputWait = await until(() => h.store.listWaits(ACTOR, runId).find((item) => item.kind === 'input' && item.status === 'open'))
       const [op] = h.store.listOperations(ACTOR, runId)
@@ -1285,7 +1338,7 @@ describe('W3b waits: approval, input, cancellation and expiry', () => {
   it('serves idempotent replays and late-submission state errors before registry validation', async () => {
     const h = harness([{ toolCall: { id: 'call_1', name: 'device.configure', arguments: {} } }, { text: 'Configured after replay.' }])
     try {
-      const submitted = h.waits.submitRun(IDENTITY, { input: 'configure device', conversationId: 'conv_w3b_m08' })
+      const submitted = h.waits.submitRun(IDENTITY, { input: 'configure device', conversationId: 'conv_w3b_m08' }, 'w3b-m08')
       const runId = submitted.body.runId
       const firstWait = await until(() => h.store.listWaits(ACTOR, runId).find((item) => item.kind === 'input' && item.status === 'open'))
       const [op] = h.store.listOperations(ACTOR, runId)
@@ -1433,7 +1486,12 @@ describe('v41 wait input hardening', () => {
     h.registry.register(schemaInputTool)
     const app = createRuntimeHttpServer({ identity: selectiveIdentity, store: h.store, waits: h.waits, pollMs: 10, heartbeatMs: 1000 })
     try {
-      const submitted = await app.inject({ method: 'POST', url: '/runs', payload: { input: 'configure', conversationId: 'conv_w3b_i' } })
+      const submitted = await app.inject({
+        method: 'POST',
+        url: '/runs',
+        headers: { 'idempotency-key': 'w3b-replay-repair' },
+        payload: { input: 'configure', conversationId: 'conv_w3b_i' },
+      })
       const runId = submitted.json().runId as string
       const wait = await until(() => h.store.listWaits(ACTOR, runId).find((item) => item.status === 'open'))
       const [op] = h.store.listOperations(ACTOR, runId)
@@ -1519,7 +1577,12 @@ describe('v41 wait input hardening', () => {
     h.registry.register(schemaInputTool)
     const app = httpFor(h)
     try {
-      const submitted = await app.inject({ method: 'POST', url: '/runs', payload: { input: 'configure schema', conversationId: 'conv_w3b_p' } })
+      const submitted = await app.inject({
+        method: 'POST',
+        url: '/runs',
+        headers: { 'idempotency-key': 'w3b-schema' },
+        payload: { input: 'configure schema', conversationId: 'conv_w3b_p' },
+      })
       const runId = submitted.json().runId as string
       const wait = await until(() => h.store.listWaits(ACTOR, runId).find((item) => item.status === 'open'))
       const [op] = h.store.listOperations(ACTOR, runId)
@@ -1658,16 +1721,25 @@ describe('v41 wait input hardening', () => {
       confirmationSecret: SECRET,
       now: () => new Date().toISOString(),
     })
-    const submitted = coordinator.submit({ identity: IDENTITY, conversationId: 'conv_w3b_m', text: 'configure schema' })
+    const submitted = coordinator.submitIdempotent({
+      identity: IDENTITY,
+      conversationId: 'conv_w3b_m',
+      text: 'configure schema',
+      idempotencyKey: 'w3b-self-correct',
+      bodyDigest: 'digest-w3b-self-correct',
+    })
     try {
-      const final = await Promise.race([submitted.completed, new Promise<never>((_, reject) => setTimeout(() => reject(new Error('run timeout')), 3000))])
+      const final = await Promise.race([
+        coordinator.waitForRun(submitted.body.runId),
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error('run timeout')), 3000)),
+      ])
       expect(final.status).toBe('completed')
       expect(final.answer).toBe('Corrected with valid arguments.')
       expect(h.transportCalls).toHaveLength(1)
-      const operations = h.store.listOperations(ACTOR, submitted.runId)
+      const operations = h.store.listOperations(ACTOR, submitted.body.runId)
       expect(operations).toHaveLength(1)
       expect(operations[0]).toMatchObject({ status: 'succeeded', toolName: 'device.schema' })
-      expect(h.store.listWaits(ACTOR, submitted.runId)).toHaveLength(0)
+      expect(h.store.listWaits(ACTOR, submitted.body.runId)).toHaveLength(0)
       const entries = h.store.listConversationEntriesInternalForActor(ACTOR, 'conv_w3b_m', { limit: 100 }).entries
       expect(entries.map((entry) => entry.kind)).toEqual([
         'user_input',
@@ -1736,15 +1808,24 @@ describe('v41 wait input hardening', () => {
       confirmationSecret: SECRET,
       now: () => new Date().toISOString(),
     })
-    const submitted = coordinator.submit({ identity: IDENTITY, conversationId: 'conv_w3b_m', text: 'configure schema' })
+    const submitted = coordinator.submitIdempotent({
+      identity: IDENTITY,
+      conversationId: 'conv_w3b_m',
+      text: 'configure schema',
+      idempotencyKey: 'w3b-validator-throws',
+      bodyDigest: 'digest-w3b-validator-throws',
+    })
     try {
-      const final = await Promise.race([submitted.completed, new Promise<never>((_, reject) => setTimeout(() => reject(new Error('run timeout')), 3000))])
+      const final = await Promise.race([
+        coordinator.waitForRun(submitted.body.runId),
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error('run timeout')), 3000)),
+      ])
       expect(final.status).toBe('failed')
       expect(final.failure).toMatchObject({ code: 'INTERNAL', retryable: false })
       expect(final.failure?.message).not.toContain('S3cretCanary')
       expect(h.transportCalls).toHaveLength(0)
-      expect(h.store.listOperations(ACTOR, submitted.runId)).toHaveLength(0)
-      expect(h.store.listWaits(ACTOR, submitted.runId)).toHaveLength(0)
+      expect(h.store.listOperations(ACTOR, submitted.body.runId)).toHaveLength(0)
+      expect(h.store.listWaits(ACTOR, submitted.body.runId)).toHaveLength(0)
       expect(h.store.listConversationEntriesInternalForActor(ACTOR, 'conv_w3b_m', { limit: 100 }).entries.map((entry) => entry.kind)).toEqual(['user_input'])
     } finally {
       await coordinator.close()

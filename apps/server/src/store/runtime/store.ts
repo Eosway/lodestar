@@ -1000,13 +1000,39 @@ class InternalStore implements RuntimeStore {
 
   // ------------------------------------------------------------------ ownership
 
-  #ownedRun(actorId: string, runId: string): RunRow {
+  #rawOwnedRun(actorId: string, runId: string): RunRow {
     requireNonEmptyString(actorId, 'actorId')
     requireId(runId, 'runId')
     const row = this.#db.prepare(`SELECT ${RUN_COLS} FROM runtime_runs WHERE id = ?`).get(runId) as unknown as RunRow | undefined
     if (row === undefined) throw new RuntimeStoreError('not_found', 'run not found', { runId })
     if (row.actor_id !== actorId) throw new RuntimeStoreError('not_owned', 'run not owned', { runId })
     return row
+  }
+
+  /**
+   * B-9：run 的有效会话归属唯一来源——活跃执行槽优先，其次同 actor 的 submission 持久映射。
+   * 任何产品归属、视图与恢复路径都经此 helper，禁止在别处裸用 runtime_runs.conversation_id 推断会话。
+   */
+  #effectiveConversationIdForRun(actorId: string, runId: string): string | undefined {
+    const row = this.#db
+      .prepare(
+        `SELECT COALESCE(
+           r.conversation_id,
+           (SELECT s.conversation_id FROM runtime_run_submissions s
+             WHERE s.run_id = r.id AND s.actor_id = r.actor_id AND s.conversation_id IS NOT NULL
+             ORDER BY s.created_at ASC, s.rowid ASC LIMIT 1)
+         ) AS conversation_id
+         FROM runtime_runs r WHERE r.id = ? AND r.actor_id = ?`
+      )
+      .get(runId, actorId) as unknown as { conversation_id: string | null } | undefined
+    return row?.conversation_id ?? undefined
+  }
+
+  #ownedRun(actorId: string, runId: string): RunRow {
+    const raw = this.#rawOwnedRun(actorId, runId)
+    if (raw.conversation_id !== null) return raw
+    const effective = this.#effectiveConversationIdForRun(actorId, runId)
+    return effective === undefined ? raw : { ...raw, conversation_id: effective }
   }
 
   #ownedOperation(actorId: string, runId: string, operationId: string): OperationRow {
@@ -1031,15 +1057,10 @@ class InternalStore implements RuntimeStore {
     return this.#runViewFromRow(row)
   }
 
-  /** keyed 排队 run 的 conversation_id 暂存为 NULL（避免同会话活动唯一索引），公开视图从 submission 记录回填。 */
+  /** keyed 排队 run 的 conversation_id 暂存为 NULL（避免同会话活动唯一索引），公开视图经统一有效归属 helper 回填。 */
   #runViewFromRow(row: RunRow): RunView {
-    let effective = row
-    if (row.conversation_id === null) {
-      const derived = this.#db
-        .prepare('SELECT conversation_id FROM runtime_run_submissions WHERE run_id = ? AND conversation_id IS NOT NULL ORDER BY created_at ASC LIMIT 1')
-        .get(row.id) as unknown as { conversation_id: string } | undefined
-      if (derived !== undefined) effective = { ...row, conversation_id: derived.conversation_id }
-    }
+    const effectiveConversationId = row.conversation_id ?? this.#effectiveConversationIdForRun(row.actor_id, row.id)
+    const effective = effectiveConversationId === undefined ? row : { ...row, conversation_id: effectiveConversationId }
     return runView(effective, this.#waitingCount(row.id))
   }
 
@@ -1157,11 +1178,11 @@ class InternalStore implements RuntimeStore {
       .prepare(
         `SELECT r.id AS id FROM runtime_conversations c
          JOIN runtime_runs r ON r.actor_id = c.actor_id
-         LEFT JOIN runtime_run_submissions s ON s.run_id = r.id
+         LEFT JOIN runtime_run_submissions s ON s.run_id = r.id AND s.actor_id = r.actor_id
          WHERE c.id = ? AND c.actor_id = ? AND c.origin = 'product'
            AND ${predicate}
            AND r.status NOT IN (${terminalList}) ${exclude}
-         ORDER BY r.created_at ASC, r.id ASC LIMIT 1`
+         ORDER BY r.created_at ASC, r.rowid ASC LIMIT 1`
       )
       .get(...params) as unknown as { id: string } | undefined
     return row?.id
@@ -1186,7 +1207,7 @@ class InternalStore implements RuntimeStore {
            SELECT DISTINCT c.id AS conversation_id, r.id AS run_id
            FROM owned c
            JOIN runtime_runs r ON r.actor_id = c.actor_id
-           LEFT JOIN runtime_run_submissions s ON s.run_id = r.id
+           LEFT JOIN runtime_run_submissions s ON s.run_id = r.id AND s.actor_id = r.actor_id
            WHERE ${predicate}
          ),
          wait_counts AS (
@@ -1322,7 +1343,14 @@ class InternalStore implements RuntimeStore {
     const id = requireId(input.id, 'run.id')
     const createdAt = requireTimestamp(input.createdAt, 'createdAt')
     return this.#write('createRun', { runId: id }, () => {
-      if (input.conversationId !== undefined) this.#assertSubmittable(actorId, input.conversationId)
+      if (input.conversationId !== undefined) {
+        this.#assertSubmittable(actorId, input.conversationId)
+        const existingId = this.#db.prepare('SELECT id FROM runtime_runs WHERE id = ?').get(id) as unknown as { id: string } | undefined
+        if (existingId !== undefined) throw new RuntimeStoreError('conflict', 'run id already exists', { runId: id })
+        const active = this.#findEarliestActiveRunId(actorId, input.conversationId)
+        if (active !== undefined)
+          throw new RuntimeStoreError('active_run_exists', 'conversation already has an active run', { conversationId: input.conversationId })
+      }
       try {
         this.#db
           .prepare(
@@ -1348,24 +1376,21 @@ class InternalStore implements RuntimeStore {
     const id = requireId(runId, 'runId')
     const updatedAt = requireTimestamp(at, 'at')
     return this.#write('bindRunConversation', { runId: id }, () => {
-      const row = this.#ownedRun(actorId, id)
+      const row = this.#rawOwnedRun(actorId, id)
       if (isRunTerminal(row.status as RunStatus)) throw new RuntimeStoreError('run_terminal', 'run is already terminal', { runId: id })
       const product = this.#assertSubmittable(actorId, conversationId)
       const conversation = product.id
       if (row.conversation_id === conversation) return this.#runViewFromRow(row)
-      if (row.conversation_id !== null && row.conversation_id !== conversation) {
+      const effectiveConversationId = row.conversation_id ?? this.#effectiveConversationIdForRun(actorId, id)
+      if (effectiveConversationId !== undefined && effectiveConversationId !== conversation) {
         throw new RuntimeStoreError('invalid_input', 'run already belongs to a different conversation', { runId: id })
       }
-      // H-01：绑定冲突只看已实际绑定到同一 conversation_id 的其它非终态 run；尚未绑定的排队 submission 映射 run 不构成冲突。
-      const terminalList = RUN_TERMINAL_STATUSES.map((value) => `'${value}'`).join(', ')
-      const boundOther = this.#db
-        .prepare(
-          `SELECT id FROM runtime_runs
-           WHERE conversation_id = ? AND actor_id = ? AND id <> ? AND status NOT IN (${terminalList})
-           LIMIT 1`
-        )
-        .get(conversation, actorId, id) as unknown as { id: string } | undefined
-      if (boundOther !== undefined) throw new RuntimeStoreError('active_run_exists', 'conversation already has an active run', { conversationId: conversation })
+      // H-01/B-9：绑定冲突走统一有效归属谓词；本 run 由 submission 映射时若为最早活动 run 则允许绑定，
+      // 后续排队 run 不得反过来阻塞它激活。
+      const earliestActive = this.#findEarliestActiveRunId(actorId, conversation)
+      if (earliestActive !== undefined && earliestActive !== id) {
+        throw new RuntimeStoreError('active_run_exists', 'conversation already has an active run', { conversationId: conversation })
+      }
       let changed: { changes: number | bigint }
       try {
         changed = this.#db
@@ -2899,17 +2924,13 @@ class InternalStore implements RuntimeStore {
     if (draft.runId !== undefined) requireId(draft.runId, 'runId')
     const runRedaction = draft.runId === undefined ? undefined : this.#runRedaction(draft.runId)
     const redaction = mergeRedactionOptions(composeRedaction(options?.redaction), runRedaction)
-    this.#ensureInternalConversation(actorId, conversationId, createdAt)
     if (draft.runId !== undefined) {
-      const run = this.#db.prepare('SELECT id, conversation_id FROM runtime_runs WHERE id = ?').get(draft.runId) as unknown as
-        { id: string; conversation_id: string | null } | undefined
-      if (run === undefined) throw new RuntimeStoreError('not_found', 'run not found', { runId: draft.runId })
-      const fullRun = this.#db.prepare('SELECT actor_id FROM runtime_runs WHERE id = ?').get(draft.runId) as unknown as { actor_id: string }
-      if (fullRun.actor_id !== actorId) throw new RuntimeStoreError('not_owned', 'run not owned', { runId: draft.runId })
+      const run = this.#ownedRun(actorId, draft.runId)
       if (run.conversation_id !== null && run.conversation_id !== conversationId) {
         throw new RuntimeStoreError('invalid_input', 'run belongs to a different conversation', { runId: draft.runId })
       }
     }
+    this.#ensureInternalConversation(actorId, conversationId, createdAt)
     // A-03：tool_result 条目必须关联到存在、同 run、同归属且已处于五个确定终态的操作，且状态一致；
     // unknown / ready / dispatching / awaiting_* 一律拒绝（§5.5 #3：unknown 不生成 ToolResultEntryView）。
     let toolRedaction: RedactionMaskOptions | undefined

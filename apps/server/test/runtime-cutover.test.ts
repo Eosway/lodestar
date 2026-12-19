@@ -77,7 +77,7 @@ const NAV_TOOL = {
     title: '跳转页面',
     description: '让界面跳到指定路由。',
     domain: 'nav',
-    kind: 'ui.navigate',
+    kind: 'ui.location',
     granularity: 'C1',
     riskLevel: 'R0',
     executionPlane: 'frontend',
@@ -598,7 +598,7 @@ describe('W5 fix-3: per-step assistant identity and per-attempt delta identity',
       const base = await composed.app.listen({ port: 0, host: '127.0.0.1' })
       const create = await fetch(`${base}/runs`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: { 'content-type': 'application/json', 'idempotency-key': 'cutover-fix3-retry' },
         body: JSON.stringify({ input: 'Retry over SSE.', conversationId: 'conv_fix3_retry' }),
       })
       expect(create.status).toBe(202)
@@ -706,7 +706,7 @@ describe('W5 fix-3: per-step assistant identity and per-attempt delta identity',
       const base = await composed.app.listen({ port: 0, host: '127.0.0.1' })
       const create = await fetch(`${base}/runs`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: { 'content-type': 'application/json', 'idempotency-key': 'cutover-fix3-fail' },
         body: JSON.stringify({ input: 'Fail over SSE.', conversationId: 'conv_fix3_fail' }),
       })
       expect(create.status).toBe(202)
@@ -796,7 +796,7 @@ describe('W5c cutover: transient deltas, runtime routes and restart approval', (
       base = await composed.app.listen({ port: 0, host: '127.0.0.1' })
       const create = await fetch(`${base}/runs`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: { 'content-type': 'application/json', 'idempotency-key': 'cutover-delta' },
         body: JSON.stringify({ input: 'Stream this.', conversationId: 'conv_delta' }),
       })
       expect(create.status).toBe(202)
@@ -936,7 +936,7 @@ describe('W5c cutover: transient deltas, runtime routes and restart approval', (
       expect(conflict.status).toBe(409)
       expect(conflict.body).toEqual({ error: 'idempotency_key_conflict' })
 
-      const second = await postRun({ input: 'No routes this time.', conversationId: 'conv_routes' })
+      const second = await postRun({ input: 'No routes this time.', conversationId: 'conv_routes' }, 'key_routes_second')
       expect(second.status).toBe(202)
       const secondId = second.body.runId as string
       await until(
@@ -1068,7 +1068,13 @@ describe('W5c cutover: transient deltas, runtime routes and restart approval', (
       },
       { kind: 'message', content: [{ type: 'text', text: 'Approved once.' }] },
     ])
-    const submitted = first.submit({ identity: IDENTITY, conversationId: 'conv_restart', text: 'Approve me.', runId })
+    const submitted = first.submit({
+      identity: IDENTITY,
+      conversationId: 'conv_restart',
+      text: 'Approve me.',
+      runId,
+      idempotencyKey: 'cutover-restart-approval',
+    })
     await submitted.created
     const wait = await until(() => firstStore.listWaits(ACTOR, runId).find((item) => item.status === 'open'), 3000, 'approval wait')
     expect(wait.kind).toBe('approval')
@@ -1146,6 +1152,7 @@ describe('W5 fix-1: assistant identity, bounded close, run-level redaction and H
     const unsubscribe = composed.deltaBus.subscribe(ACTOR, runId, (frame) => frames.push(frame))
     try {
       const submitted = composed.coordinator.submit({
+        idempotencyKey: 'w41-cutover-1',
         identity: IDENTITY,
         conversationId: 'conv_ids_rounds',
         text: '请查询两次。',
@@ -1222,6 +1229,7 @@ describe('W5 fix-1: assistant identity, bounded close, run-level redaction and H
     const unsubscribe = composed.deltaBus.subscribe(ACTOR, runId, (frame) => frames.push(frame))
     try {
       const submitted = composed.coordinator.submit({
+        idempotencyKey: 'w41-cutover-2',
         identity: IDENTITY,
         conversationId: 'conv_ids_retry',
         text: '请重试。',
@@ -1321,6 +1329,7 @@ describe('W5 fix-1: assistant identity, bounded close, run-level redaction and H
     const unsubscribe = composed.deltaBus.subscribe(ACTOR, runId, (frame) => frames.push(frame))
     try {
       const submitted = composed.coordinator.submit({
+        idempotencyKey: 'w41-cutover-3',
         identity: IDENTITY,
         conversationId: 'conv_secret_echo',
         text: '登记设备 d1。',
@@ -1436,7 +1445,7 @@ describe('W5 fix-1: assistant identity, bounded close, run-level redaction and H
       const base = await composed.app.listen({ port: 0, host: '127.0.0.1' })
       const create = await fetch(`${base}/runs`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: { 'content-type': 'application/json', 'idempotency-key': 'cutover-h02r2-echo' },
         body: JSON.stringify({ input: '登记 d1。', conversationId: 'conv_h02r2_echo' }),
       })
       expect(create.status).toBe(202)
@@ -1554,7 +1563,7 @@ describe('W5 fix-1: assistant identity, bounded close, run-level redaction and H
       const base = await composed.app.listen({ port: 0, host: '127.0.0.1' })
       const create = await fetch(`${base}/runs`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: { 'content-type': 'application/json', 'idempotency-key': 'cutover-b69-large' },
         body: JSON.stringify({ input: '回显大消息。', conversationId: 'conv_b69_large' }),
       })
       expect(create.status).toBe(202)
@@ -1697,7 +1706,7 @@ describe('W5 fix-1: assistant identity, bounded close, run-level redaction and H
       base = await composed.app.listen({ port: 0, host: '127.0.0.1' })
       const create = await fetch(`${base}/runs`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: { 'content-type': 'application/json', 'idempotency-key': 'cutover-close-active' },
         body: JSON.stringify({ input: 'Close while active.', conversationId: 'conv_close' }),
       })
       expect(create.status).toBe(202)
@@ -1770,6 +1779,7 @@ describe('W5 fix-1: assistant identity, bounded close, run-level redaction and H
     const runId = 'run_close_approval'
     try {
       const submitted = composed.coordinator.submit({
+        idempotencyKey: 'w41-cutover-4',
         identity: IDENTITY,
         conversationId: 'conv_close_approval',
         text: '请新增设备。',
@@ -1860,6 +1870,7 @@ describe('W5 fix-1: assistant identity, bounded close, run-level redaction and H
     const activeRunId = 'run_close_queue_active'
     try {
       const active = composed.coordinator.submit({
+        idempotencyKey: 'w41-cutover-5',
         identity: IDENTITY,
         conversationId: 'conv_close_queue',
         text: 'First active run.',
@@ -1960,6 +1971,7 @@ describe('W5 fix-1: assistant identity, bounded close, run-level redaction and H
     const runId = 'run_close_dispatching'
     try {
       const submitted = composed.coordinator.submit({
+        idempotencyKey: 'w41-cutover-6',
         identity: IDENTITY,
         conversationId: 'conv_close_dispatch',
         text: 'Call a tool while closing.',

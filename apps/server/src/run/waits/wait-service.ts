@@ -331,22 +331,6 @@ export class WaitService {
     }
   }
 
-  /** N7 无键同步只读校验：仅本人未归档 product 会话可提交；不产生任何写入。 */
-  #assertSubmittableConversation(identity: RequestIdentity, conversationId: string): void {
-    let detail: ReturnType<RuntimeStore['getConversationDetail']>
-    try {
-      detail = this.#options.store.getConversationDetail(identity.actor.id, conversationId)
-    } catch (error) {
-      if (error instanceof RuntimeStoreError && (error.code === 'not_found' || error.code === 'not_owned')) {
-        throw new WaitServiceError('conversation_not_found', 404)
-      }
-      throw error
-    }
-    if (detail.conversation.archivedAt !== undefined) {
-      throw new WaitServiceError('conversation_archived', 409)
-    }
-  }
-
   getRun(identity: RequestIdentity, runId: string): RunView {
     try {
       return this.#options.store.getRun(identity.actor.id, runId)
@@ -680,8 +664,12 @@ export class WaitService {
     }
     const routes = parseRouteHints(rawBody.routes)
     const conversationId = rawBody.conversationId as string | undefined
+    // B-9：带 conversationId 的 N7 必须在 body/header 形状校验后、任何写库/入队前强制幂等键。
+    if (conversationId !== undefined && idempotencyKey === undefined) {
+      throw new WaitServiceError('invalid_idempotency_key', 400)
+    }
     if (idempotencyKey !== undefined) {
-      if (typeof idempotencyKey !== 'string' || idempotencyKey.length === 0 || idempotencyKey.length > 128) {
+      if (typeof idempotencyKey !== 'string' || idempotencyKey.trim().length === 0 || idempotencyKey.length > 128 || hasAsciiControl(idempotencyKey)) {
         throw new WaitServiceError('invalid_idempotency_key', 400)
       }
       const digest = requestBodyDigest(1, { input: rawBody.input, routes, conversationId })
@@ -715,7 +703,6 @@ export class WaitService {
         throw error
       }
     }
-    if (conversationId !== undefined) this.#assertSubmittableConversation(identity, conversationId)
     const submitted = this.#options.coordinator.submit({
       identity,
       text: rawBody.input,
@@ -747,4 +734,12 @@ export class WaitService {
     }
     return expired
   }
+}
+
+function hasAsciiControl(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index)
+    if (code < 0x20 || code === 0x7f) return true
+  }
+  return false
 }

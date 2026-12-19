@@ -239,7 +239,7 @@ export async function runCrashScenario(scenario: CrashScenario): Promise<void> {
     waits = new WaitService({ store, registry, coordinator, now, generateId })
     const conversationId = scenario.conversationId ?? 'conv_queued_keyed'
     ensureProductConversation(store, conversationId, now())
-    const first = waits.submitRun(IDENTITY, { input: 'first queued run', conversationId })
+    const first = waits.submitRun(IDENTITY, { input: 'first queued run', conversationId }, 'key_queued_e11_first')
     const started = Date.now()
     for (;;) {
       let status: string | undefined
@@ -282,6 +282,7 @@ export async function runCrashScenario(scenario: CrashScenario): Promise<void> {
       text: 'approve device add',
       conversationId: decisionConversation,
       runId,
+      idempotencyKey: `key_${runId}`,
     })
     submitted.created.catch(() => undefined)
     submitted.completed.catch(() => undefined)
@@ -316,6 +317,7 @@ export async function runCrashScenario(scenario: CrashScenario): Promise<void> {
     text: 'crash tool scenario',
     conversationId: toolConversation,
     runId,
+    idempotencyKey: `key_${runId}`,
   })
   submitted.created.catch(() => undefined)
   submitted.completed.catch(() => undefined)

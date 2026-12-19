@@ -34,8 +34,10 @@ import {
   composeRedaction,
   RuntimeStoreError,
   deriveSecretFieldPaths,
+  requestBodyDigest,
   type CreateOperationInput,
   type OpenWaitInput,
+  type AcceptRunSubmissionResult,
   type RuntimeStore,
   type RuntimeToolEvidenceView,
   type SessionEntryDraft,
@@ -97,6 +99,10 @@ export interface CoordinatorInput {
   readonly signal?: AbortSignal
   /** 本轮运行期页面白名单（只进本轮 prompt 与 dispatcher，不落库、不跨 run 继承）。 */
   readonly routes?: readonly RouteHint[]
+  /** B-9：带 conversationId 时必须提供的幂等键；缺省仅无会话独立 run 可用。 */
+  readonly idempotencyKey?: string
+  /** 内部可选摘要覆写（测试/回放）；缺省按规范化 {input,routes,conversationId} 计算。 */
+  readonly bodyDigest?: string
 }
 
 export interface SubmittedRun {
@@ -426,6 +432,39 @@ class RuntimeRunCoordinator implements RunCoordinator {
   submit(input: CoordinatorInput): SubmittedRun {
     if (this.#closing) throw new Error('coordinator is closed')
     validateInput(input)
+    if (input.conversationId !== undefined) {
+      // B-9：带会话的内部提交必须经持久幂等受理；无键不得入内存队列或写入任何行。
+      if (!isUsableIdempotencyKey(input.idempotencyKey)) throw invalidIdempotencyKeyError()
+      const runId = input.runId ?? this.#newId('run')
+      const createdAt = input.createdAt ?? this.#now()
+      const bodyDigest = input.bodyDigest ?? requestBodyDigest(1, { input: input.text, routes: input.routes, conversationId: input.conversationId })
+      const accepted = this.#options.store.acceptRunSubmission({
+        actorId: input.identity.actor.id,
+        idempotencyKey: input.idempotencyKey,
+        bodyDigest,
+        runId,
+        conversationId: input.conversationId,
+        text: input.text,
+        entryId: this.#newId('entry'),
+        createdAt,
+      })
+      if (accepted.replayed) {
+        if (!isRunTerminal(accepted.run.status)) void this.recover().catch(() => undefined)
+        const created = Promise.resolve(accepted.run)
+        const completed = isRunTerminal(accepted.run.status) ? Promise.resolve(accepted.run) : this.waitForRun(accepted.submission.runId)
+        return { runId: accepted.submission.runId, created, completed }
+      }
+      return this.#registerPrecreatedSubmission({
+        runId,
+        identity: input.identity,
+        text: input.text,
+        createdAt,
+        conversationId: input.conversationId,
+        ...(input.routes === undefined ? {} : { routes: input.routes }),
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+        accepted,
+      })
+    }
     const runId = input.runId ?? this.#newId('run')
     const created = deferred<RunView>()
     const completed = deferred<RunView>()
@@ -485,9 +524,7 @@ class RuntimeRunCoordinator implements RunCoordinator {
       text: input.text,
       ...(input.conversationId === undefined ? {} : { conversationId: input.conversationId }),
     })
-    if (typeof input.idempotencyKey !== 'string' || input.idempotencyKey.length === 0 || input.idempotencyKey.length > 128) {
-      throw new Error('idempotencyKey must be a non-empty string of at most 128 characters')
-    }
+    if (!isUsableIdempotencyKey(input.idempotencyKey)) throw invalidIdempotencyKeyError()
     if (typeof input.bodyDigest !== 'string' || input.bodyDigest.length === 0) throw new Error('bodyDigest must be a non-empty string')
     const runId = this.#newId('run')
     const createdAt = this.#now()
@@ -512,19 +549,45 @@ class RuntimeRunCoordinator implements RunCoordinator {
         },
       }
     }
+    const submitted = this.#registerPrecreatedSubmission({
+      runId,
+      identity: input.identity,
+      text: input.text,
+      createdAt,
+      ...(input.conversationId === undefined ? {} : { conversationId: input.conversationId }),
+      ...(input.routes === undefined ? {} : { routes: input.routes }),
+      accepted,
+    })
+    return {
+      status: 202,
+      body: { runId: submitted.runId, ...(input.conversationId === undefined ? {} : { conversationId: input.conversationId }) },
+    }
+  }
+
+  #registerPrecreatedSubmission(input: {
+    readonly runId: string
+    readonly identity: RequestIdentity
+    readonly text: string
+    readonly createdAt: string
+    readonly conversationId?: string
+    readonly routes?: readonly RouteHint[]
+    readonly signal?: AbortSignal
+    readonly accepted: AcceptRunSubmissionResult
+  }): SubmittedRun {
+    const { runId, identity, text, createdAt, conversationId, routes, signal, accepted } = input
     const created = deferred<RunView>()
     const completed = deferred<RunView>()
     completed.promise.catch(() => undefined)
-    const abort = createJobAbort()
+    const abort = createJobAbort(signal)
     const job: InternalJob = {
       runId,
-      identity: input.identity,
-      ...(input.conversationId === undefined ? {} : { conversationId: input.conversationId }),
-      text: input.text,
+      identity,
+      ...(conversationId === undefined ? {} : { conversationId }),
+      text,
       createdAt,
       signal: abort.signal,
       abort: abort.abort,
-      ...(input.routes === undefined ? {} : { routes: [...input.routes] }),
+      ...(routes === undefined ? {} : { routes: [...routes] }),
       created: created.promise,
       completed: completed.promise,
       resolveCreated: created.resolve,
@@ -545,15 +608,12 @@ class RuntimeRunCoordinator implements RunCoordinator {
     })
     this.#terminals.set(runId, completed.promise)
     this.#rememberWhenFinalized(runId, completed.promise)
-    const key = input.conversationId === undefined ? `__single__:${runId}` : input.conversationId
+    const key = conversationId === undefined ? `__single__:${runId}` : conversationId
     const queue = this.#queues.get(key) ?? []
     queue.push(job)
     this.#queues.set(key, queue)
     this.#pump(key)
-    return {
-      status: 202,
-      body: { runId, ...(input.conversationId === undefined ? {} : { conversationId: input.conversationId }) },
-    }
+    return { runId, created: created.promise, completed: completed.promise }
   }
 
   #rememberWhenFinalized(runId: string, completed: Promise<RunView>): void {
@@ -1412,10 +1472,14 @@ class RuntimeRunCoordinator implements RunCoordinator {
           job.resolveCompleted(this.#cancelRun(actorId, job.runId))
           return
         }
-        if (job.conversationId !== undefined) {
-          current = store.bindRunConversation(actorId, job.runId, job.conversationId, this.#now())
+        // B-9：排队/恢复 run 的归属来自有效会话单源（RunView 已合并 submission 映射，submission 再兜底）。
+        const submission = store.findRunSubmissionByRunId(job.runId)
+        const effectiveConversationId = job.conversationId ?? current.conversationId ?? submission?.conversationId
+        if (effectiveConversationId !== undefined) {
+          current = store.bindRunConversation(actorId, job.runId, effectiveConversationId, this.#now())
         }
-        this.#ensureUserEntry(job, projectionConversationId)
+        const effectiveProjectionConversationId = effectiveConversationId ?? `conv_local_${job.runId}`
+        this.#ensureUserEntry(job, effectiveProjectionConversationId)
         if (this.#closing) {
           job.resolveCompleted(store.getRun(actorId, job.runId))
           return
@@ -1425,7 +1489,7 @@ class RuntimeRunCoordinator implements RunCoordinator {
         }
         const waitingBlock: WaitingBlock = {
           job,
-          conversationId: projectionConversationId,
+          conversationId: effectiveProjectionConversationId,
           trace,
           approvers: this.#takePendingApprovers(job.runId),
           resolve: () => undefined,
@@ -2004,6 +2068,26 @@ function validateInput(input: CoordinatorInput): void {
   if (input.runId !== undefined && (typeof input.runId !== 'string' || input.runId.trim().length === 0)) {
     throw new Error('coordinator input runId must be a non-empty string when present')
   }
+}
+
+function isUsableIdempotencyKey(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && value.length <= 128 && value.trim().length > 0 && !hasAsciiControl(value)
+}
+
+function hasAsciiControl(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index)
+    if (code < 0x20 || code === 0x7f) return true
+  }
+  return false
+}
+
+function invalidIdempotencyKeyError(): Error & { readonly code: 'invalid_idempotency_key' } {
+  const error = new Error('invalid_idempotency_key: conversationId requires a non-empty idempotencyKey of at most 128 characters') as Error & {
+    readonly code: 'invalid_idempotency_key'
+  }
+  Object.defineProperty(error, 'code', { value: 'invalid_idempotency_key', enumerable: true })
+  return error
 }
 
 function signalAborted(signal: AbortSignal | undefined): boolean {
