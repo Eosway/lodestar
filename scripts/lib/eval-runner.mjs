@@ -15,6 +15,7 @@
  */
 
 import { spawn, spawnSync } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import { createServer } from 'node:net'
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
@@ -322,13 +323,16 @@ export async function createConversation({ baseUrl, title }) {
 }
 
 /** 提交一轮（N7）。返回 `{runId, conversationId, replayed}`；runId 必须是 `run_` 前缀。 */
-export async function submitRun({ baseUrl, input, conversationId, routes }) {
+export async function submitRun({ baseUrl, input, conversationId, routes, idempotencyKey }) {
   const payload = { input }
   if (conversationId !== undefined) payload.conversationId = conversationId
   if (routes !== undefined) payload.routes = routes
+  const headers = { 'content-type': 'application/json' }
+  const key = idempotencyKey ?? (conversationId !== undefined ? `eval-${randomUUID()}` : undefined)
+  if (key !== undefined) headers['Idempotency-Key'] = key
   const response = await requestJson(`${baseUrl}/runs`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers,
     body: JSON.stringify(payload),
   })
   if (response.status !== 202) {
@@ -1065,6 +1069,13 @@ export function diffCounters(after, before) {
  * 跑一条 case：起 stub → 起 server → 逐轮（N7/N4/N1/N2/N3/N9）→ 判分 → 失败留证 → 拆。
  */
 export async function runCase(caseSpec, options) {
+  if (caseSpec?.gate === 'natural-missing-args') {
+    const { runNaturalGateCase } = await import('./eval-gate.mjs')
+    return runNaturalGateCase(caseSpec, options)
+  }
+  if (caseSpec?.gate !== undefined) {
+    throw new Error(`不支持的 gate：${JSON.stringify(caseSpec.gate)}`)
+  }
   const {
     root,
     fixturesDir,
@@ -1195,7 +1206,69 @@ export function summarize(results) {
 
 /** 并发跑多条 case；`--concurrency 1` 与 `n` 的结果集必须一致（顺序可以不同）。 */
 export async function runSuite(caseSpecs, options) {
-  const { concurrency = 4, repeat = 1, onLog = () => {} } = options
+  const { concurrency = 4, repeat = 1, onLog = () => {}, mode = 'fast', evidenceRunId: providedEvidenceRunId } = options
+  const hasGate = caseSpecs.some((spec) => spec?.gate === 'natural-missing-args')
+  let evidenceRunId = providedEvidenceRunId
+  if (hasGate) {
+    const { createEvidenceRunId, gateAttemptsForMode } = await import('./eval-gate.mjs')
+    if (evidenceRunId === undefined) evidenceRunId = createEvidenceRunId()
+    const { resolveEvidenceRunDir } = await import('./eval-evidence.mjs')
+    resolveEvidenceRunDir(options.root, evidenceRunId)
+    const gateRepeats = gateAttemptsForMode(mode)
+    const jobs = []
+    for (const spec of caseSpecs) {
+      const count = spec?.gate === 'natural-missing-args' ? gateRepeats : repeat
+      for (let round = 0; round < count; round += 1) jobs.push({ spec, round })
+    }
+    const results = []
+    let cursor = 0
+    const worker = async () => {
+      while (cursor < jobs.length) {
+        const job = jobs[cursor]
+        cursor += 1
+        const count = job.spec?.gate === 'natural-missing-args' ? gateRepeats : repeat
+        const label = count > 1 ? `${job.spec.id}#${job.round + 1}` : job.spec.id
+        try {
+          const result = await runCase(job.spec, { ...options, onLog, mode, evidenceRunId, sampleIndex: job.round })
+          results.push({ ...result, round: job.round, label, headSha: options.sha ?? result.headSha ?? null })
+          onLog(`${result.passed ? 'PASS' : 'FAIL'} ${label}`)
+        } catch (error) {
+          results.push({
+            id: job.spec.id,
+            group: job.spec.group,
+            gate: job.spec.gate,
+            passed: false,
+            round: job.round,
+            label,
+            failures: [{ key: 'run', reason: String(error.message ?? error) }],
+            tools: [],
+            elapsedMs: 0,
+            runs: [],
+            statuses: [],
+          })
+          onLog(`FAIL ${label}: ${error.message ?? error}`)
+        }
+      }
+    }
+    await Promise.all(Array.from({ length: Math.max(1, Math.min(concurrency, jobs.length)) }, () => worker()))
+    try {
+      const { finalizeNaturalGateRun } = await import('./eval-gate.mjs')
+      finalizeNaturalGateRun({ root: options.root, evidenceRunId, results, mode, startedAt: options.gateStartedAt, headSha: options.sha ?? null })
+    } catch (error) {
+      results.push({
+        id: '__gate_evidence__',
+        group: 'D',
+        passed: false,
+        failures: [{ key: 'gate.evidence', reason: String(error?.message ?? error) }],
+        tools: [],
+        elapsedMs: 0,
+        runs: [],
+        statuses: [],
+      })
+      onLog(`FAIL gate evidence: ${error?.message ?? error}`)
+    }
+    return results
+  }
   const jobs = []
   for (const spec of caseSpecs) {
     for (let round = 0; round < repeat; round += 1) jobs.push({ spec, round })

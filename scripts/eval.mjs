@@ -18,6 +18,7 @@ import { fileURLToPath } from 'node:url'
 import { spawnSync } from 'node:child_process'
 
 import { describeEnvironment, headSha, needsBuild, readCapsetVersion, runSuite, summarize } from './lib/eval-runner.mjs'
+import { NATURAL_MISSING_ARGS_GATE, checkNaturalGateEnvironment, createEvidenceRunId, validateNaturalMissingArgsSpec } from './lib/eval-gate.mjs'
 
 /** `group` 是对照组的维度：A 基础、B 上下文、C 写操作、D 异常、E 留出集。 */
 export const CASE_GROUPS = ['A', 'B', 'C', 'D', 'E']
@@ -32,7 +33,7 @@ export const TERMINAL_STATUSES = ['completed', 'failed', 'cancelled']
  * 跑批器根本不读它——那一轮会挂到审计超时，看着像「模型卡住」，实则是用例写错位置。
  * 这类错在 JSON 里完全合法，只有白名单能在跑之前抓住它。
  */
-export const CASE_KEYS = ['id', 'group', 'holdout', 'turns', 'expect', 'timeoutMs', 'approvalWaitMs']
+export const CASE_KEYS = ['id', 'group', 'holdout', 'turns', 'expect', 'timeoutMs', 'approvalWaitMs', 'gate', 'naturalMissingArgs']
 export const TURN_KEYS = ['input', 'actions']
 
 /** `actions[].on` 触发点：批准/驳回待批，或给 input wait 补齐参数。 */
@@ -94,6 +95,10 @@ function checkCase(fileName, raw, seenIds) {
 
   if (parsed.holdout !== undefined && typeof parsed.holdout !== 'boolean') {
     add('holdout', `必须是布尔，实际 ${JSON.stringify(parsed.holdout)}`)
+  }
+
+  if (parsed.gate !== undefined || parsed.naturalMissingArgs !== undefined) {
+    for (const error of validateNaturalMissingArgsSpec(parsed)) add(error.key, error.reason)
   }
 
   if (!Array.isArray(parsed.turns) || parsed.turns.length === 0) {
@@ -372,16 +377,17 @@ export function lintCases({ casesDir, fixturesDir }) {
 const USAGE = [
   '用法：',
   '  node scripts/eval.mjs --lint --cases <dir> [--fixtures <dir>]',
-  '  node scripts/eval.mjs --fast --cases <dir> [--only a,b] [--repeat n] [--concurrency n] [--no-clean]',
+  '  node scripts/eval.mjs --fast --cases <dir> [--only a,b] [--repeat n] [--concurrency n] [--no-clean] [--evidence-run-id id]',
   '  --lint        只做静态校验，不连网、不读 capset',
-  '  --fast        真机跑批：跑非 holdout 的 case，每条 1 次',
-  '  --full        真机跑批：跑全部 case（含 holdout）',
+  '  --fast        真机跑批：跑非 holdout 的 case；普通 case 缺省 1 次，natural-missing-args 门禁用例每例固定 3 次',
+  '  --full        真机跑批：跑全部 case（含 holdout）；natural-missing-args 门禁用例每例固定 5 次',
   '  --only        只跑这些 id（逗号分隔）',
-  '  --repeat      每条跑几次，缺省 1',
+  '  --repeat      普通 case 每条跑几次（缺省 1）；natural-missing-args 固定 fast 3/full 5，不受此参数影响',
   '  --concurrency 并发 case 数，缺省 4',
   '  --no-clean    保留临时库（排查用）',
   '  --fixtures    夹具目录，缺省 <cases>/../fixtures',
   '  --tag         报告文件名后缀（同一天跑两次同模式时用，例如 run1/run2）',
+  '  --evidence-run-id  natural 门禁证据目录名（^[a-z0-9][a-z0-9._-]{0,63}$；缺省自动生成）',
 ].join('\n')
 
 function readFlag(argv, name) {
@@ -439,6 +445,7 @@ async function runCli({ argv, casesDir, fixturesDir }) {
   const keepTemp = argv.includes('--no-clean')
   // 同一天跑两次同样的模式要能留两份报告（基线要连跑两次比差值），所以允许加后缀。
   const tag = readFlag(argv, '--tag')
+  const requestedEvidenceRunId = readFlag(argv, '--evidence-run-id')
 
   const missing = ['MODEL_BASE_URL', 'MODEL_API_KEY', 'MODEL_ID'].filter((name) => (process.env[name] ?? '').length === 0)
   if (missing.length > 0) {
@@ -461,6 +468,26 @@ async function runCli({ argv, casesDir, fixturesDir }) {
     console.error('没有可跑的 case（--fast 跳过 holdout、--full 全跑；--only 是否写错了？）')
     return 1
   }
+  const fullMode = full ? 'full' : 'fast'
+  const hasGate = selected.some((spec) => spec.gate === NATURAL_MISSING_ARGS_GATE)
+  let evidenceRunId
+  if (hasGate) {
+    evidenceRunId = requestedEvidenceRunId ?? createEvidenceRunId()
+    const modelEnv = { MODEL_BASE_URL: process.env.MODEL_BASE_URL, MODEL_API_KEY: process.env.MODEL_API_KEY, MODEL_ID: process.env.MODEL_ID }
+    const gateEnv = checkNaturalGateEnvironment({ model: modelEnv, env: process.env, root })
+    if (!gateEnv.ok) {
+      for (const error of gateEnv.errors) console.error(`natural gate environment: ${error.code}: ${error.message}`)
+      console.error('natural-missing-args 门禁环境不满足，拒绝运行（不产生 PASS 证据）')
+      return 1
+    }
+    const { resolveEvidenceRunDir } = await import('./lib/eval-evidence.mjs')
+    try {
+      resolveEvidenceRunDir(root, evidenceRunId)
+    } catch (error) {
+      console.error(`natural gate evidence run-id 非法：${error?.message ?? error}`)
+      return 1
+    }
+  }
 
   if (process.env.LODESTAR_EVAL_SKIP_BUILD !== '1' && needsBuild({ root })) {
     console.log('dist 比 src 旧，先构建：pnpm --filter @eosway/lodestar-server build')
@@ -475,7 +502,7 @@ async function runCli({ argv, casesDir, fixturesDir }) {
   const buildAt = new Date(statSync(join(root, 'apps/server/dist/main.js')).mtime).toISOString()
   const model = { MODEL_BASE_URL: process.env.MODEL_BASE_URL, MODEL_API_KEY: process.env.MODEL_API_KEY, MODEL_ID: process.env.MODEL_ID }
   console.log(
-    `headSha=${sha} buildAt=${buildAt} model=${model.MODEL_ID} capset=${readCapsetVersion() ?? 'unknown'} 模式=${full ? 'full' : 'fast'} 并发=${concurrency} 重复=${repeat}`
+    `headSha=${sha} buildAt=${buildAt} model=${model.MODEL_ID} capset=${readCapsetVersion() ?? 'unknown'} 模式=${fullMode} 并发=${concurrency} 重复=${repeat}${hasGate ? ` naturalGate每例=${fullMode === 'full' ? 5 : 3} evidenceRunId=${evidenceRunId}` : ''}`
   )
 
   const startedAt = Date.now()
@@ -487,6 +514,8 @@ async function runCli({ argv, casesDir, fixturesDir }) {
     keepTemp,
     sha,
     model,
+    mode: fullMode,
+    ...(evidenceRunId === undefined ? {} : { evidenceRunId, gateStartedAt: new Date(startedAt).toISOString() }),
     onLog: (line) => console.log(`  ${line}`),
   })
 
