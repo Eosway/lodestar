@@ -9,7 +9,7 @@ import {
   type SubscribeEventsOptions,
   type TransientDeltaFrame,
 } from '../src/index.js'
-import { T0, entriesPage, inputWait, makeClient, operationView, runEvent, runSnapshot, runView, type MockClient } from './support.js'
+import { T0, assistantEntry, entriesPage, inputWait, makeClient, operationView, runEvent, runSnapshot, runView, userEntry, type MockClient } from './support.js'
 
 function deferred<T>() {
   let resolve!: (value: T | PromiseLike<T>) => void
@@ -314,6 +314,59 @@ describe('v41 live UI callbacks', () => {
     await flushPromises()
     expect(task.pendingToolCalls.value).toEqual([])
     expect(task.isTerminal.value).toBe(true)
+  })
+
+  it('takes over dispatch_* placeholders through N9 history without mixing same-name, same-index calls', async () => {
+    const mock = makeClient()
+    const streams = controlStreams(mock)
+    const task = useLodestarTaskRun(mock.client)
+    await task.attachRun('run-1')
+
+    streams.delta('run-1', toolFrame({ attemptId: 'dispatch_7', toolCallId: 'call_dispatch_a' }))
+    streams.delta('run-1', toolFrame({ attemptId: 'dispatch_7', toolCallId: 'call_dispatch_b', title: '读取设备' }))
+    expect(task.pendingToolCalls.value).toEqual([
+      {
+        toolCallId: 'call_dispatch_a',
+        runId: 'run-1',
+        attemptId: 'dispatch_7',
+        messageId: 'msg_1',
+        index: 0,
+        toolName: 'device.get',
+      },
+      {
+        toolCallId: 'call_dispatch_b',
+        runId: 'run-1',
+        attemptId: 'dispatch_7',
+        messageId: 'msg_1',
+        index: 0,
+        toolName: 'device.get',
+        title: '读取设备',
+      },
+    ])
+
+    mock.listConversationItems.mockResolvedValue(
+      entriesPage([
+        userEntry(1, '查报警'),
+        assistantEntry(
+          2,
+          '答复',
+          [{ operationId: 'op_n9', toolCallId: 'call_dispatch_a', toolName: 'device.get', toolKind: 'business.query', arguments: {} }],
+          { id: 'entry_n9', runId: 'run-1' }
+        ),
+      ])
+    )
+    streams.emit('run-1', runEvent(1, 'entry.appended', { entryId: 'entry_n9', seq: 2, kind: 'assistant_message' }))
+    await vi.waitFor(() => expect(mock.listConversationItems).toHaveBeenCalled())
+    await flushPromises()
+    expect(task.pendingToolCalls.value.map((call) => call.toolCallId)).toEqual(['call_dispatch_b'])
+
+    streams.delta('run-1', toolFrame({ attemptId: 'dispatch_7', toolCallId: 'call_dispatch_a', index: 1 }))
+    expect(task.pendingToolCalls.value.map((call) => call.toolCallId)).toEqual(['call_dispatch_b'])
+
+    streams.delta('run-1', toolFrame({ attemptId: 'dispatch_8', toolCallId: 'call_dispatch_c' }))
+    expect(task.pendingToolCalls.value.map((call) => call.toolCallId)).toEqual(['call_dispatch_c'])
+    streams.delta('run-1', toolFrame({ attemptId: 'dispatch_7', toolCallId: 'call_dispatch_d' }))
+    expect(task.pendingToolCalls.value.map((call) => call.toolCallId)).toEqual(['call_dispatch_c'])
   })
 })
 
