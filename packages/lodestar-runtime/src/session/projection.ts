@@ -33,6 +33,8 @@ export interface ToolLoadoutItem {
   readonly kind: ToolKind
   readonly description: string
   readonly parameters: Readonly<Record<string, unknown>>
+  /** 可选的权威 manifest 标题；只作瞬态进度卡展示，不进入模型可见 schema。 */
+  readonly title?: string
 }
 
 export interface ProjectionModelConfig {
@@ -68,6 +70,8 @@ export interface ProjectionSnapshot {
   /** 模型消息：首条可为 system（sections + toolsAdded），其后为 user/assistant/toolResult。 */
   readonly messages: readonly Message[]
   readonly model: ProjectionModelConfig
+  /** 权威 manifest 标题（按工具名）；仅用于服务端签发的瞬态进度帧，不进入模型请求。 */
+  readonly toolTitles?: Readonly<Record<string, string>>
 }
 
 export interface SummaryCoverageCandidate {
@@ -176,6 +180,7 @@ interface PreparedConfig {
   readonly tools: readonly Tool[]
   readonly model: ProjectionModelConfig
   readonly maxContextBytes: number
+  readonly toolTitles: Readonly<Record<string, string>> | undefined
 }
 
 function prepareConfig(config: ProjectionConfig): PreparedConfig | string {
@@ -216,12 +221,14 @@ function prepareConfig(config: ProjectionConfig): PreparedConfig | string {
 
   const toolNames = new Set<string>()
   const tools: Tool[] = []
+  const toolTitleEntries: Array<[string, string]> = []
   for (const raw of config.toolLoadout as readonly unknown[]) {
     if (!isPlainObject(raw)) return 'every tool loadout item needs { name, kind in TOOL_KINDS, description, parameters plain object }'
     const name = raw.name
     const kind = raw.kind
     const description = raw.description
     const rawParameters = raw.parameters
+    const rawTitle = raw.title
     if (
       !isNonEmptyString(name) ||
       typeof kind !== 'string' ||
@@ -230,6 +237,9 @@ function prepareConfig(config: ProjectionConfig): PreparedConfig | string {
       !isPlainObject(rawParameters)
     ) {
       return 'every tool loadout item needs { name, kind in TOOL_KINDS, description, parameters plain object }'
+    }
+    if (rawTitle !== undefined && !isNonEmptyString(rawTitle)) {
+      return `tool ${name} title must be a non-empty string when present`
     }
     if (toolNames.has(name)) return `duplicate tool loadout name: ${name}`
     toolNames.add(name)
@@ -243,6 +253,7 @@ function prepareConfig(config: ProjectionConfig): PreparedConfig | string {
     // 模型可见工具 schema：仅摘除顶层 required，让缺参到达 Lodestar 治理边界（D.2）；深层规则原样保留。
     if (Object.hasOwn(parameters, 'required')) delete parameters.required
     tools.push({ name, description, parameters })
+    if (rawTitle !== undefined) toolTitleEntries.push([name, rawTitle])
   }
   tools.sort((left, right) => compareStrings(left.name, right.name))
 
@@ -257,6 +268,7 @@ function prepareConfig(config: ProjectionConfig): PreparedConfig | string {
       ...(config.model.api === undefined ? {} : { api: config.model.api }),
     },
     maxContextBytes: config.budget.maxContextBytes,
+    toolTitles: toolTitleEntries.length === 0 ? undefined : Object.freeze(Object.fromEntries(toolTitleEntries)),
   }
 }
 
@@ -579,6 +591,7 @@ export function projectSessionEntries(entries: readonly SessionEntry[], config: 
       tools: prepared.tools,
       messages,
       model: prepared.model,
+      ...(prepared.toolTitles === undefined ? {} : { toolTitles: prepared.toolTitles }),
     }
     return { kind: 'complete', signal: 'projected', snapshot, bytes, maxContextBytes: prepared.maxContextBytes }
   }

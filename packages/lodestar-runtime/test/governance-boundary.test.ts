@@ -286,14 +286,13 @@ describe('D.1 governed tool boundary with real pi-agent-core', () => {
     const dispatcherCalls: OperationDispatchRequest[] = []
     const facts: AgentSliceFact[] = []
     const persisted: string[] = []
-    const byCall = new Map<string, { operationId: string; inputVersion: number }>([
-      ['call_a', { operationId: 'op_get_a', inputVersion: 1 }],
-      ['call_b', { operationId: 'op_get_b', inputVersion: 2 }],
-    ])
+    const observedCallIds: string[] = []
     const boundary = boundaryWith((calls) =>
-      calls.map((call): GovernanceBatchCallBinding => {
-        const target = byCall.get(call.toolCallId)
-        if (target === undefined) throw new Error('missing fixture binding')
+      calls.map((call, index): GovernanceBatchCallBinding => {
+        // provider 原始 call id 不进入协调器；绑定使用 runtime 签发的规范 tc_ id。
+        expect(call.toolCallId).toMatch(/^tc_[A-Za-z0-9_-]{22,}$/)
+        observedCallIds.push(call.toolCallId)
+        const target = index === 0 ? { operationId: 'op_get_a', inputVersion: 1 } : { operationId: 'op_get_b', inputVersion: 2 }
         return {
           toolCallId: call.toolCallId,
           toolName: call.toolName,
@@ -324,9 +323,11 @@ describe('D.1 governed tool boundary with real pi-agent-core', () => {
     )
     const result = await run
     expect(dispatcherCalls).toEqual([
-      { operationId: 'op_get_a', inputVersion: 1, caller: 'agent_slice', toolCallId: 'call_a' },
-      { operationId: 'op_get_b', inputVersion: 2, caller: 'agent_slice', toolCallId: 'call_b' },
+      { operationId: 'op_get_a', inputVersion: 1, caller: 'agent_slice', toolCallId: observedCallIds[0] },
+      { operationId: 'op_get_b', inputVersion: 2, caller: 'agent_slice', toolCallId: observedCallIds[1] },
     ])
+    expect(observedCallIds).toHaveLength(2)
+    expect(observedCallIds[0]).not.toBe(observedCallIds[1])
     expect(result.toolBatch?.disposition).toBe('auto_executed')
     expect(result.toolBatch?.results.map((item) => item.modelText)).toEqual(['RESULT_FOR_A', 'RESULT_FOR_B'])
     expect(result.toolBatch?.results.map((item) => item.request.operationId)).toEqual(['op_get_a', 'op_get_b'])

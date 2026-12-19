@@ -1,6 +1,8 @@
+import { randomBytes } from 'node:crypto'
+
 import { Agent, type AgentEvent, type AgentTool, type StreamFn, type ThinkingLevel } from '@earendil-works/pi-agent-core'
 import { getCurrentSystemPrompt, getCurrentTools } from '@earendil-works/pi-ai'
-import type { Api, AssistantMessage, Message, Model, Tool, TranscriptContext } from '@earendil-works/pi-ai'
+import type { Api, AssistantMessage, AssistantMessageEvent, Message, Model, Tool, ToolCall, TranscriptContext } from '@earendil-works/pi-ai'
 import { ERROR_CODES, type ErrorCode, type ToolChartPayload, type TransientDeltaFrame } from '@eosway/lodestar-spec'
 
 import { isUiCommand, UI_COMMAND_ISSUED_TEXT } from '../exec/ui.js'
@@ -200,11 +202,11 @@ export interface AgentSliceCoordinatorPort {
 }
 
 /**
- * W3d 可选瞬态 delta 观察端口：只接收真实 pi text_delta 的逐字增量，
- * 不进入协调器事实链、不落库、不产生持久条目。
+ * W3d 可选瞬态观察端口：接收真实 pi text_delta 的 message.delta 与每个
+ * toolcall_end 的 tool.call.generated；不进入协调器事实链、不落库、不产生持久条目。
  */
 export interface AgentSliceDeltaObserver {
-  /** 观察一次文本增量；同步抛错由 Driver 捕获并计数，不得影响循环/持久化。 */
+  /** 观察一次瞬态帧；同步抛错由 Driver 捕获并计数，不得影响循环/持久化。 */
   onDelta(frame: TransientDeltaFrame): void
 }
 
@@ -226,8 +228,6 @@ export interface AgentSliceCommand {
   readonly thinkingLevel?: ThinkingLevel
   /** run 上下文标识；配置 deltaObserver 时必填，只用于瞬态帧，不写回持久事实。 */
   readonly runId?: string
-  /** 可选本次 driver 片段 attempt 标识；仅用于瞬态诊断帧。 */
-  readonly attemptId?: string
   /**
    * 可选本次调用的助手条目 id（通常由 server coordinator 生成的 `entry_` 前缀 id）。
    * 提供时本次 driver 调用的全部瞬态 `message.delta.messageId` 逐字符等于它；
@@ -254,6 +254,8 @@ export interface AgentSliceResult {
   readonly modelError?: AgentSliceModelError
   /** 仅配置 deltaObserver 时出现：观察者抛错被隔离的次数（不影响循环/持久化）。 */
   readonly deltaObserverErrors?: number
+  /** 仅配置 deltaObserver 时出现：本次 driver.run 内部生成的 attempt 标识，供 server 清理/关联瞬态帧。 */
+  readonly attemptId?: string
 }
 
 export type AgentSliceContractErrorCode =
@@ -475,12 +477,66 @@ function renderToolOutcomeText(result: OperationDispatchResult): string {
   return JSON.stringify(payload)
 }
 
-function extractModelToolCalls(message: AssistantMessage): AgentSliceModelToolCallFact[] {
+const ATTEMPT_ID_PATTERN = /^(?:attempt|dispatch)_[A-Za-z0-9_-]{1,120}$/
+const TOOL_CALL_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/
+const TOOL_TITLE_MAX_CODE_POINTS = 40
+
+type ToolCallIdentityResolver = (contentIndex: number, block: ToolCall) => string
+type ToolCallEndEvent = Extract<AssistantMessageEvent, { type: 'toolcall_end' }>
+
+function generateAttemptId(): string {
+  const attemptId = `attempt_${randomBytes(16).toString('base64url')}`
+  if (!ATTEMPT_ID_PATTERN.test(attemptId)) throw new Error('failed to generate a valid attemptId')
+  return attemptId
+}
+
+function generateCanonicalToolCallId(issued: Set<string>): string {
+  let candidate: string
+  do {
+    candidate = `tc_${randomBytes(16).toString('base64url')}`
+  } while (issued.has(candidate))
+  if (!TOOL_CALL_ID_PATTERN.test(candidate)) throw new Error('failed to generate a valid canonical toolCallId')
+  issued.add(candidate)
+  return candidate
+}
+
+function isTitleControlCodePoint(codePoint: number): boolean {
+  return (
+    codePoint <= 0x1f ||
+    codePoint === 0x7f ||
+    (codePoint >= 0x80 && codePoint <= 0x9f) ||
+    codePoint === 0x00ad ||
+    (codePoint >= 0x200b && codePoint <= 0x200f) ||
+    codePoint === 0x2028 ||
+    codePoint === 0x2029 ||
+    (codePoint >= 0x202a && codePoint <= 0x202e) ||
+    codePoint === 0x2060 ||
+    (codePoint >= 0x2066 && codePoint <= 0x206f) ||
+    codePoint === 0xfeff
+  )
+}
+
+function sanitizeToolTitle(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  let singleLine = ''
+  for (const character of raw) {
+    const codePoint = character.codePointAt(0) ?? 0
+    singleLine += isTitleControlCodePoint(codePoint) ? ' ' : character
+  }
+  const normalized = singleLine.replace(/\s+/g, ' ').trim()
+  if (normalized.length === 0) return undefined
+  const bounded = Array.from(normalized).slice(0, TOOL_TITLE_MAX_CODE_POINTS).join('').trimEnd()
+  return bounded.length === 0 ? undefined : bounded
+}
+
+function extractModelToolCalls(message: AssistantMessage, resolveToolCallId: ToolCallIdentityResolver): AgentSliceModelToolCallFact[] {
   const calls: AgentSliceModelToolCallFact[] = []
-  for (const block of message.content) {
+  for (let contentIndex = 0; contentIndex < message.content.length; contentIndex += 1) {
+    const block = message.content[contentIndex]
+    if (block === undefined) continue
     if (block.type !== 'toolCall') continue
     calls.push({
-      toolCallId: block.id,
+      toolCallId: resolveToolCallId(contentIndex, block),
       toolName: block.name,
       arguments: cloneJson(block.arguments) as Readonly<Record<string, unknown>>,
     })
@@ -488,13 +544,15 @@ function extractModelToolCalls(message: AssistantMessage): AgentSliceModelToolCa
   return calls
 }
 
-function extractAssistantFact(message: AssistantMessage): AgentSliceAssistantFact {
+function extractAssistantFact(message: AssistantMessage, resolveToolCallId: ToolCallIdentityResolver): AgentSliceAssistantFact {
   const textParts: string[] = []
   const thinkingParts: string[] = []
   let thinkingSignature: string | undefined
   let encryptedContent: string | undefined
   const toolCalls: AgentSliceModelToolCallFact[] = []
-  for (const block of message.content) {
+  for (let contentIndex = 0; contentIndex < message.content.length; contentIndex += 1) {
+    const block = message.content[contentIndex]
+    if (block === undefined) continue
     if (block.type === 'text') {
       textParts.push(block.text)
     } else if (block.type === 'thinking') {
@@ -505,7 +563,7 @@ function extractAssistantFact(message: AssistantMessage): AgentSliceAssistantFac
       if (typeof extension === 'string' && extension.length > 0) encryptedContent = extension
     } else if (block.type === 'toolCall') {
       toolCalls.push({
-        toolCallId: block.id,
+        toolCallId: resolveToolCallId(contentIndex, block),
         toolName: block.name,
         arguments: cloneJson(block.arguments) as Readonly<Record<string, unknown>>,
       })
@@ -757,11 +815,12 @@ export class PiAgentSliceDriver implements AgentSliceDriver {
     validateCommand(command)
     const deltaObserver = command.deltaObserver
     const deltaRunId = command.runId
-    const deltaAttemptId = command.attemptId
+    const deltaAttemptId = generateAttemptId()
     const deltaAssistantEntryId = command.assistantEntryId
     let fallbackDeltaCallToken: number | undefined
     let deltaObserverErrors = 0
-    const deltaStats = (): { readonly deltaObserverErrors?: number } => (deltaObserver === undefined ? {} : { deltaObserverErrors })
+    const deltaStats = (): { readonly deltaObserverErrors?: number; readonly attemptId?: string } =>
+      deltaObserver === undefined ? {} : { attemptId: deltaAttemptId, deltaObserverErrors }
     if (command.signal?.aborted === true) {
       return { status: 'aborted', requests: [], discardedPlaceholderToolResults: 0, agentEnded: false, ...deltaStats() }
     }
@@ -769,6 +828,25 @@ export class PiAgentSliceDriver implements AgentSliceDriver {
     const projection = command.projection
     const cloneMessages = cloneJson(projection.messages) as Message[]
     const cloneTools = cloneJson(projection.tools) as Tool[]
+    const knownToolNames = new Set(cloneTools.map((tool) => tool.name))
+    const rawToolTitles = projection.toolTitles ?? {}
+    const issuedToolCallIds = new Set<string>()
+    const canonicalByContentIndex = new Map<number, string>()
+    const pendingCanonicalByProviderId = new Map<string, string[]>()
+    const latestCanonicalByProviderId = new Map<string, string>()
+    const announcedToolContentIndexes = new Set<number>()
+    let nextToolCallIndex = 0
+    const resolveToolCallIdentity: ToolCallIdentityResolver = (contentIndex, block) => {
+      const existing = canonicalByContentIndex.get(contentIndex)
+      if (existing !== undefined) return existing
+      const generated = generateCanonicalToolCallId(issuedToolCallIds)
+      canonicalByContentIndex.set(contentIndex, generated)
+      const pending = pendingCanonicalByProviderId.get(block.id) ?? []
+      pending.push(generated)
+      pendingCanonicalByProviderId.set(block.id, pending)
+      latestCanonicalByProviderId.set(block.id, generated)
+      return generated
+    }
     const requests: AgentSliceRequestCapture[] = []
     const plans = new WeakMap<AssistantMessage, Promise<BatchPlan>>()
     const resolvedPlans = new WeakMap<AssistantMessage, BatchPlan>()
@@ -792,26 +870,8 @@ export class PiAgentSliceDriver implements AgentSliceDriver {
       if (pending !== undefined) pendingReports.push(Promise.resolve(pending))
     }
 
-    const emitTransientDelta = (text: unknown): void => {
-      if (
-        deltaObserver === undefined ||
-        deltaRunId === undefined ||
-        deltaPermanentlyClosed ||
-        !deltaOpen ||
-        activeDeltaMessageId === undefined ||
-        typeof text !== 'string' ||
-        text.length === 0
-      ) {
-        return
-      }
-      const frame: TransientDeltaFrame = {
-        v: 2,
-        type: 'message.delta',
-        runId: deltaRunId,
-        messageId: activeDeltaMessageId,
-        text,
-        ...(deltaAttemptId === undefined ? {} : { attemptId: deltaAttemptId }),
-      }
+    const emitObserverFrame = (frame: TransientDeltaFrame): void => {
+      if (deltaObserver === undefined) return
       Object.freeze(frame)
       try {
         const maybePending = deltaObserver.onDelta(frame) as unknown
@@ -829,10 +889,81 @@ export class PiAgentSliceDriver implements AgentSliceDriver {
       }
     }
 
+    const emitTransientDelta = (text: unknown): void => {
+      if (
+        deltaObserver === undefined ||
+        deltaRunId === undefined ||
+        deltaPermanentlyClosed ||
+        !deltaOpen ||
+        activeDeltaMessageId === undefined ||
+        typeof text !== 'string' ||
+        text.length === 0
+      ) {
+        return
+      }
+      emitObserverFrame({
+        v: 2,
+        type: 'message.delta',
+        runId: deltaRunId,
+        messageId: activeDeltaMessageId,
+        text,
+        attemptId: deltaAttemptId,
+      })
+    }
+
+    /**
+     * pi 1.10.0 的 message_update 事件在助手消息流中依次携带 toolcall_start /
+     * toolcall_delta / toolcall_end；只有 toolcall_end 拥有完整 ToolCall 与稳定 contentIndex，
+     * 因此只在每个 toolcall_end 签发一个规范 toolCallId 并至多发一条瞬态帧。
+     */
+    const handleToolCallEnd = (event: ToolCallEndEvent): void => {
+      const toolCall = event.toolCall
+      if (!isPlainObject(toolCall) || typeof toolCall.id !== 'string' || typeof toolCall.name !== 'string') return
+      const contentIndex = event.contentIndex
+      if (typeof contentIndex !== 'number' || !Number.isSafeInteger(contentIndex) || contentIndex < 0) return
+      let canonicalId = canonicalByContentIndex.get(contentIndex)
+      if (canonicalId === undefined) {
+        canonicalId = generateCanonicalToolCallId(issuedToolCallIds)
+        canonicalByContentIndex.set(contentIndex, canonicalId)
+      }
+      if (announcedToolContentIndexes.has(contentIndex)) return
+      announcedToolContentIndexes.add(contentIndex)
+      const pending = pendingCanonicalByProviderId.get(toolCall.id) ?? []
+      pending.push(canonicalId)
+      pendingCanonicalByProviderId.set(toolCall.id, pending)
+      latestCanonicalByProviderId.set(toolCall.id, canonicalId)
+      const index = nextToolCallIndex
+      if (!Number.isSafeInteger(index) || index < 0) return
+      nextToolCallIndex += 1
+      if (
+        deltaObserver === undefined ||
+        deltaRunId === undefined ||
+        deltaPermanentlyClosed ||
+        !deltaOpen ||
+        activeDeltaMessageId === undefined ||
+        !knownToolNames.has(toolCall.name)
+      ) {
+        return
+      }
+      const rawTitle = Object.hasOwn(rawToolTitles, toolCall.name) ? rawToolTitles[toolCall.name] : undefined
+      const title = sanitizeToolTitle(rawTitle)
+      emitObserverFrame({
+        v: 2,
+        type: 'tool.call.generated',
+        runId: deltaRunId,
+        attemptId: deltaAttemptId,
+        messageId: activeDeltaMessageId,
+        toolCallId: canonicalId,
+        index,
+        toolName: toolCall.name,
+        ...(title === undefined ? {} : { title }),
+      })
+    }
+
     command.toolBoundary.bindLoadout?.(cloneTools.map((tool) => tool.name))
 
     const buildPlan = async (assistantMessage: AssistantMessage): Promise<BatchPlan> => {
-      const modelCalls = extractModelToolCalls(assistantMessage)
+      const modelCalls = extractModelToolCalls(assistantMessage, resolveToolCallIdentity)
       const seenCallIds = new Set<string>()
       for (const call of modelCalls) {
         if (seenCallIds.has(call.toolCallId)) {
@@ -936,10 +1067,12 @@ export class PiAgentSliceDriver implements AgentSliceDriver {
       parameters: tool.parameters,
       label: tool.name,
       // D.2：模型可见 schema 已在 W1b 投影中仅摘除顶层 required；此处不重复加工，确保与快照逐字一致。
-      execute: async (toolCallId: string, params: unknown, signal?: AbortSignal) => {
+      execute: async (providerToolCallId: string, params: unknown, signal?: AbortSignal) => {
         void params
-        const request = sharedDispatchByCallId.get(toolCallId)
-        if (request === undefined) {
+        const pending = pendingCanonicalByProviderId.get(providerToolCallId)
+        const toolCallId = pending?.shift() ?? latestCanonicalByProviderId.get(providerToolCallId)
+        const request = toolCallId === undefined ? undefined : sharedDispatchByCallId.get(toolCallId)
+        if (request === undefined || toolCallId === undefined) {
           return {
             content: [{ type: 'text', text: 'tool call was not routed to the operation dispatcher' }],
             details: {},
@@ -1014,22 +1147,31 @@ export class PiAgentSliceDriver implements AgentSliceDriver {
     // 仅观察生命周期事实；agent_end 不写任何 run 终态、不调用协调器结算。
     const unsubscribe = agent.subscribe((event: AgentEvent) => {
       if (event.type === 'message_start') {
-        if (event.message.role === 'assistant' && deltaObserver !== undefined && !deltaPermanentlyClosed) {
-          assistantMessageOrdinal += 1
-          if (deltaAssistantEntryId !== undefined) {
-            activeDeltaMessageId = deltaAssistantEntryId
-          } else {
-            fallbackDeltaCallToken ??= fallbackDeltaCallSequence += 1
-            activeDeltaMessageId =
-              deltaAttemptId === undefined
-                ? `${deltaRunId ?? ''}:message:${fallbackDeltaCallToken}:${assistantMessageOrdinal}`
-                : `${deltaRunId ?? ''}:${deltaAttemptId}:message:${fallbackDeltaCallToken}:${assistantMessageOrdinal}`
+        if (event.message.role === 'assistant') {
+          canonicalByContentIndex.clear()
+          pendingCanonicalByProviderId.clear()
+          latestCanonicalByProviderId.clear()
+          announcedToolContentIndexes.clear()
+          nextToolCallIndex = 0
+          if (deltaObserver !== undefined && !deltaPermanentlyClosed) {
+            assistantMessageOrdinal += 1
+            if (deltaAssistantEntryId !== undefined) {
+              activeDeltaMessageId = deltaAssistantEntryId
+            } else {
+              fallbackDeltaCallToken ??= fallbackDeltaCallSequence += 1
+              activeDeltaMessageId = `${deltaRunId ?? ''}:${deltaAttemptId}:message:${fallbackDeltaCallToken}:${assistantMessageOrdinal}`
+            }
+            deltaOpen = true
           }
-          deltaOpen = true
         }
       }
-      if (event.type === 'message_update' && event.assistantMessageEvent.type === 'text_delta') {
-        emitTransientDelta(event.assistantMessageEvent.delta)
+      if (event.type === 'message_update') {
+        const assistantMessageEvent = event.assistantMessageEvent
+        if (assistantMessageEvent.type === 'text_delta') {
+          emitTransientDelta(assistantMessageEvent.delta)
+        } else if (assistantMessageEvent.type === 'toolcall_end') {
+          handleToolCallEnd(assistantMessageEvent)
+        }
       }
       if (event.type === 'message_end' && event.message.role === 'assistant') {
         deltaOpen = false
@@ -1127,11 +1269,11 @@ export class PiAgentSliceDriver implements AgentSliceDriver {
       }
     }
 
-    const assistant = extractAssistantFact(finalAssistant)
+    const assistant = extractAssistantFact(finalAssistant, resolveToolCallIdentity)
     report({ type: 'assistant_message', assistant })
 
     let toolBatch: AgentSliceToolBatchFact | undefined
-    const modelCalls = extractModelToolCalls(finalAssistant)
+    const modelCalls = extractModelToolCalls(finalAssistant, resolveToolCallIdentity)
     if (modelCalls.length > 0) {
       const resolvedPlan = resolvedPlans.get(finalAssistant)
       if (resolvedPlan === undefined) {
@@ -1200,6 +1342,13 @@ function validateCommand(command: AgentSliceCommand): void {
   if (!Array.isArray(command.projection.tools)) throw new AgentSliceContractError('invalid_projection', 'projection.tools must be an array')
   if (!isPlainObject(command.projection.model)) throw new AgentSliceContractError('invalid_projection', 'projection.model is required')
   if (typeof command.projection.system !== 'string') throw new AgentSliceContractError('invalid_projection', 'projection.system must be a string')
+  if (command.projection.toolTitles !== undefined) {
+    if (!isPlainObject(command.projection.toolTitles))
+      throw new AgentSliceContractError('invalid_projection', 'projection.toolTitles must be an object when present')
+    for (const value of Object.values(command.projection.toolTitles)) {
+      if (typeof value !== 'string') throw new AgentSliceContractError('invalid_projection', 'projection.toolTitles values must be strings')
+    }
+  }
   if (!isPlainObject(command.model)) throw new AgentSliceContractError('invalid_projection', 'command.model is required')
   const expected = command.projection.model
   if (command.model.id !== expected.model || String(command.model.provider) !== expected.provider) {
@@ -1221,8 +1370,8 @@ function validateCommand(command: AgentSliceCommand): void {
   if (command.runId !== undefined && (typeof command.runId !== 'string' || command.runId.trim().length === 0)) {
     throw new AgentSliceContractError('invalid_delta_port', 'command.runId must be a non-empty string when present')
   }
-  if (command.attemptId !== undefined && (typeof command.attemptId !== 'string' || command.attemptId.trim().length === 0)) {
-    throw new AgentSliceContractError('invalid_delta_port', 'command.attemptId must be a non-empty string when present')
+  if (Object.hasOwn(command, 'attemptId')) {
+    throw new AgentSliceContractError('invalid_delta_port', 'command.attemptId is generated internally and cannot be supplied')
   }
   if (
     command.assistantEntryId !== undefined &&

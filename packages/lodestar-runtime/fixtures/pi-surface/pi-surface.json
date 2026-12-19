@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updatedAt": "2026-12-10",
+  "updatedAt": "2026-12-19",
   "purpose": "登记本仓库对 @earendil-works/pi-* 的全部使用，保证可追踪、可知落点、上游可定位。",
   "packages": {
     "@earendil-works/pi-agent-core": {
@@ -115,7 +115,13 @@
   "boundary": {
     "allowedFiles": ["src/driver/agent-slice.ts", "src/session/projection.ts"],
     "note": "pi 只允许出现在 allowedFiles（生产）与 allowedTestFiles（测试替身）；其他包一律不得 import @earendil-works/*。",
-    "allowedTestFiles": ["test/driver-contract.test.ts", "test/driver-delta.test.ts", "test/governance-boundary.test.ts", "test/session-projection.test.ts"]
+    "allowedTestFiles": [
+      "test/driver-contract.test.ts",
+      "test/driver-delta.test.ts",
+      "test/driver-progress.test.ts",
+      "test/governance-boundary.test.ts",
+      "test/session-projection.test.ts"
+    ]
   },
   "symbols": [
     {
@@ -244,8 +250,78 @@
       "kind": "type",
       "status": "used",
       "purpose": "assistant 消息里的工具调用部件；function_call 条目映射成它",
-      "usedAt": ["src/session/projection.ts"],
-      "impact": "`arguments` 必须是 JSON 对象：入参串解析失败时整块交换被丢弃",
+      "usedAt": ["src/session/projection.ts", "src/driver/agent-slice.ts"],
+      "impact": "`arguments` 必须是 JSON 对象：入参串解析失败时整块交换被丢弃；toolcall_end 的 toolCall.id 仅作 provider 内部配对，不冒充规范 id",
+      "replaceable": "中"
+    },
+    {
+      "package": "@earendil-works/pi-ai",
+      "symbol": "AssistantMessageEvent",
+      "kind": "type",
+      "status": "used",
+      "purpose": "message_update 的 assistantMessageEvent 联合；runtime 只消费 text_delta 与 toolcall_end 两个分支",
+      "usedAt": ["src/driver/agent-slice.ts"],
+      "impact": "事件联合字段变化会影响瞬态 message.delta / tool.call.generated 的提取",
+      "replaceable": "中"
+    },
+    {
+      "package": "@earendil-works/pi-ai",
+      "symbol": "toolcall_start",
+      "kind": "event",
+      "status": "used",
+      "purpose": "pi 工具调用流开始事件；仅作为协议边界登记，不触发瞬态帧",
+      "usedAt": ["src/driver/agent-slice.ts"],
+      "impact": "若上游改变工具调用事件顺序需同步 driver 观察逻辑",
+      "replaceable": "中"
+    },
+    {
+      "package": "@earendil-works/pi-ai",
+      "symbol": "toolcall_delta",
+      "kind": "event",
+      "status": "used",
+      "purpose": "pi 工具调用参数增量事件；不按 delta 连发瞬态帧",
+      "usedAt": ["src/driver/agent-slice.ts"],
+      "impact": "若上游改变工具调用事件顺序需同步 driver 观察逻辑",
+      "replaceable": "中"
+    },
+    {
+      "package": "@earendil-works/pi-ai",
+      "symbol": "toolcall_end",
+      "kind": "event",
+      "status": "used",
+      "purpose": "每个工具调用完成事件；在此签发规范 toolCallId 并至多发一条 tool.call.generated",
+      "usedAt": ["src/driver/agent-slice.ts"],
+      "impact": "缺少该事件会丢失瞬态工具卡；字段变化会影响 toolCall/index 提取",
+      "replaceable": "中"
+    },
+    {
+      "package": "@earendil-works/pi-ai",
+      "symbol": "contentIndex",
+      "kind": "field",
+      "status": "used",
+      "purpose": "toolcall_end 在助手消息内容中的下标，用于按调用槽关联规范 toolCallId",
+      "usedAt": ["src/driver/agent-slice.ts"],
+      "impact": "下标语义变化会影响工具调用身份关联",
+      "replaceable": "中"
+    },
+    {
+      "package": "@earendil-works/pi-ai",
+      "symbol": "toolCall",
+      "kind": "field",
+      "status": "used",
+      "purpose": "toolcall_end 携带的完整工具调用（provider raw id/name/arguments）；raw id 仅用于 pi tool result 配对",
+      "usedAt": ["src/driver/agent-slice.ts"],
+      "impact": "字段变化会影响规范 id 签发与工具批事实",
+      "replaceable": "中"
+    },
+    {
+      "package": "@earendil-works/pi-agent-core",
+      "symbol": "assistantMessageEvent",
+      "kind": "field",
+      "status": "used",
+      "purpose": "AgentEvent.message_update 上的 pi-ai 助手流事件载体",
+      "usedAt": ["src/driver/agent-slice.ts"],
+      "impact": "载体字段变化会影响 text_delta/toolcall_end 观察",
       "replaceable": "中"
     },
     {
@@ -283,9 +359,9 @@
       "symbol": "AgentEvent",
       "kind": "type",
       "status": "used",
-      "purpose": "循环事件，转换为运行时事件；W3d 驱动从 message_update 的 assistantMessageEvent.text_delta 提取瞬态 delta",
+      "purpose": "循环事件，转换为运行时事件；W3d/v41 驱动从 message_update 的 assistantMessageEvent 提取 text_delta 与 toolcall_end 瞬态帧",
       "usedAt": ["src/driver/agent-slice.ts"],
-      "impact": "用于把 pi 事件映射为 SSE 事件；事件形状或 message_update/text_delta 语义变化会影响 W3d 瞬态增量映射",
+      "impact": "用于把 pi 事件映射为 SSE/瞬态帧；事件形状或 message_update/text_delta/toolcall_end 语义变化会影响瞬态映射",
       "replaceable": "中"
     },
     {

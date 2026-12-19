@@ -761,8 +761,10 @@ describe('PiAgentSliceDriver real pi-agent-core slice contract', () => {
 
     // pi 的预检放行了缺参调用；真实分发器收到了按持久键定位的请求。
     expect(boundaryCalls).toHaveLength(1)
-    expect(boundaryCalls[0]).toStrictEqual({ toolCallId: 'call-missing-arg', toolName: 'device.get', arguments: {} })
-    expect(dispatcherCalls).toStrictEqual([{ operationId: 'op-missing-arg', inputVersion: 4, caller: 'agent_slice', toolCallId: 'call-missing-arg' }])
+    const canonicalCallId = boundaryCalls[0]!.toolCallId
+    expect(canonicalCallId).toMatch(/^tc_[A-Za-z0-9_-]{22,}$/)
+    expect(boundaryCalls[0]).toStrictEqual({ toolCallId: canonicalCallId, toolName: 'device.get', arguments: {} })
+    expect(dispatcherCalls).toStrictEqual([{ operationId: 'op-missing-arg', inputVersion: 4, caller: 'agent_slice', toolCallId: canonicalCallId }])
     expect(result.status).toBe('turn')
     expect(result.requests).toHaveLength(1)
     expect(result.toolBatch?.disposition).toBe('auto_executed')
@@ -773,7 +775,7 @@ describe('PiAgentSliceDriver real pi-agent-core slice contract', () => {
     expect(result.toolBatch?.unresolvedToolCallIds).toStrictEqual([])
     expect(result.agentEnded).toBe(true)
     expect(result.assistant?.text).toBe('')
-    expect(result.assistant?.toolCalls).toStrictEqual([{ toolCallId: 'call-missing-arg', toolName: 'device.get', arguments: {} }])
+    expect(result.assistant?.toolCalls).toStrictEqual([{ toolCallId: canonicalCallId, toolName: 'device.get', arguments: {} }])
     // 一个批次结束后交还控制权：只有第一次模型请求，没有自动续发的第二次请求；agent_end 未触发任何结算。
     expect(h.terminals).toStrictEqual([])
     expect(h.facts.map((fact) => fact.type)).toStrictEqual(['model_request', 'assistant_message', 'tool_batch'])
@@ -784,9 +786,13 @@ describe('PiAgentSliceDriver real pi-agent-core slice contract', () => {
     const h = harness(snapshot, async (request) => succeededFor(request, { shouldNotBeCalled: true }))
     const boundary: AgentSliceToolBoundary = {
       resolveBatch(calls) {
-        expect(calls.map((call) => call.toolCallId)).toStrictEqual(['call-auto', 'call-host'])
+        const canonicalIds = calls.map((call) => call.toolCallId)
+        expect(canonicalIds).toHaveLength(2)
+        expect(new Set(canonicalIds).size).toBe(2)
+        for (const id of canonicalIds) expect(id).toMatch(/^tc_[A-Za-z0-9_-]{22,}$/)
+        expect(calls.map((call) => call.toolName)).toStrictEqual(['device.get', 'device.command'])
         return calls.map((call) =>
-          call.toolCallId === 'call-host'
+          call.toolName === 'device.command'
             ? { route: 'host' as const, reason: 'approval_required' }
             : { route: 'dispatch' as const, request: { operationId: 'op-auto', inputVersion: 1, caller: 'agent_slice' as const, toolCallId: call.toolCallId } }
         )
@@ -828,13 +834,21 @@ describe('PiAgentSliceDriver real pi-agent-core slice contract', () => {
 
   it('keeps same-name tool calls distinguishable by operationId + inputVersion and refuses interchanged results', async () => {
     const snapshot = snapshotOf([userEntry(1, 'Read two devices')])
-    const requestsById: Record<string, OperationDispatchRequest> = {
-      'call-a': { operationId: 'op-A', inputVersion: 1, caller: 'agent_slice', toolCallId: 'call-a' },
-      'call-b': { operationId: 'op-B', inputVersion: 7, caller: 'agent_slice', toolCallId: 'call-b' },
-    }
+    const resolvedRequests: OperationDispatchRequest[] = []
     const h = harness(snapshot, async (request) => succeededFor(request, { device: request.operationId, version: request.inputVersion }))
     const boundary: AgentSliceToolBoundary = {
-      resolveBatch: (calls) => calls.map((call) => ({ route: 'dispatch' as const, request: requestsById[call.toolCallId]! })),
+      resolveBatch: (calls) => {
+        // 模型只给出 provider 内部 call id；边界与分发器看到的是由 runtime 签发的规范 tc_ id。
+        expect(calls.map((call) => call.toolName)).toStrictEqual(['device.get', 'device.get'])
+        const requests = calls.map((call, index) => ({
+          operationId: index === 0 ? 'op-A' : 'op-B',
+          inputVersion: index === 0 ? 1 : 7,
+          caller: 'agent_slice' as const,
+          toolCallId: call.toolCallId,
+        }))
+        resolvedRequests.splice(0, resolvedRequests.length, ...requests)
+        return requests.map((request) => ({ route: 'dispatch' as const, request }))
+      },
     }
 
     const result = await h.run(boundary, [
@@ -845,8 +859,11 @@ describe('PiAgentSliceDriver real pi-agent-core slice contract', () => {
       },
     ])
 
-    expect(h.dispatcherCalls).toStrictEqual([requestsById['call-a'], requestsById['call-b']])
-    expect(result.toolBatch?.results.map((entry) => entry.request)).toStrictEqual([requestsById['call-a'], requestsById['call-b']])
+    expect(h.dispatcherCalls).toStrictEqual([resolvedRequests[0], resolvedRequests[1]])
+    expect(result.toolBatch?.results.map((entry) => entry.request)).toStrictEqual([resolvedRequests[0], resolvedRequests[1]])
+    expect(new Set(resolvedRequests.map((request) => request.toolCallId)).size).toBe(2)
+    expect(resolvedRequests.map((request) => request.operationId)).toStrictEqual(['op-A', 'op-B'])
+    expect(resolvedRequests.map((request) => request.inputVersion)).toStrictEqual([1, 7])
     expect(result.toolBatch?.results.map((entry) => entry.modelText)).toStrictEqual([
       JSON.stringify({ device: 'op-A', version: 1 }),
       JSON.stringify({ device: 'op-B', version: 7 }),
@@ -854,7 +871,7 @@ describe('PiAgentSliceDriver real pi-agent-core slice contract', () => {
     const resultB = result.toolBatch?.results[1]?.result
     expect(resultB?.outcome).toBe('succeeded')
     // 把 op-B 的结果挂回 op-A 请求必须被契约拒绝：同工具名不能掩盖身份互换。
-    expect(() => assertOperationDispatchResult(resultB, requestsById['call-a'])).toThrowError(AgentSliceContractError)
+    expect(() => assertOperationDispatchResult(resultB, resolvedRequests[0])).toThrowError(AgentSliceContractError)
   })
 
   it('returns model_error from a scripted provider error without reporting an assistant fact or settling the run', async () => {
