@@ -1,4 +1,5 @@
 import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -739,11 +740,45 @@ describe('v41-enum-labels: server schema projection, wait forms and model contex
       toolCallStep([{ id: 'call_enum_add', name: 'device.add', arguments: { sn: 'SN-ENUM-1' } }]),
       textStep('请补充设备类型、状态与名称。'),
     ])
+    const backendServer = createServer((request, response) => {
+      const pathname = new URL(request.url ?? '/', 'http://127.0.0.1').pathname
+      const respond = (payload: unknown) => {
+        response.writeHead(200, { 'content-type': 'application/json' })
+        response.end(JSON.stringify(payload))
+      }
+      if (request.method === 'POST' && pathname === '/device/add') {
+        request.resume()
+        request.on('end', () => respond({ error: 0, errMsg: '', result: null }))
+        return
+      }
+      if (request.method === 'GET' && pathname === '/device') {
+        respond({
+          error: 0,
+          result: {
+            list: [{ id: 1, sn: 'SN-ENUM-1', type: 1, state: 1, description: '枚举标签测试设备' }],
+            pagination: { total: 1 },
+          },
+        })
+        return
+      }
+      request.resume()
+      response.writeHead(404, { 'content-type': 'application/json' })
+      response.end(JSON.stringify({ error: 1, errMsg: 'not found' }))
+    })
+    await new Promise<void>((resolveListen) => backendServer.listen(0, '127.0.0.1', resolveListen))
+    const backendAddress = backendServer.address()
+    if (backendAddress === null || typeof backendAddress === 'string') {
+      backendServer.close()
+      throw new Error('enum test backend server did not expose a TCP address')
+    }
+    const backendBaseUrl = `http://127.0.0.1:${backendAddress.port}`
     const composed = await compose({
       settings: readSettings({
         ...baseEnv,
+        BACKEND_BASE_URL: backendBaseUrl,
         CAPSET_DIR: CAPSET_WATER_DIR,
         LODESTAR_WRITE_TOOLS: 'on',
+        LODESTAR_CONFIRMATION_SECRET: 'enum-test-confirmation-secret',
         LODESTAR_DB_PATH: path,
       }).settings,
       capset: loaded as LoadedCapset,
@@ -796,6 +831,51 @@ describe('v41-enum-labels: server schema projection, wait forms and model contex
         text: '新增设备 SN-ENUM-1。',
         runId,
       })
+      type RealWait = {
+        id: string
+        operationId: string
+        kind: string
+        status: string
+        inputVersion: number
+        form?: { missing: string[]; fields: Array<{ path: string; schema: Record<string, unknown> }> }
+      }
+      const waitList = async (): Promise<RealWait[]> => {
+        const response = await fetch(`${base}/runs/${runId}/waits`, {
+          headers: { authorization: 'Bearer enum-test-token' },
+        })
+        expect(response.status).toBe(200)
+        return ((await response.json()) as { waits: RealWait[] }).waits
+      }
+      const inputWait = await waitFor(
+        async () => (await waitList()).find((candidate) => candidate.kind === 'input' && candidate.status === 'open'),
+        10000,
+        'enum real input wait'
+      )
+      expect([...(inputWait.form?.missing ?? [])].sort()).toEqual(['description', 'state', 'type'])
+      const inputResponse = await fetch(`${base}/runs/${runId}/waits/${inputWait.id}/input`, {
+        method: 'POST',
+        headers: {
+          authorization: 'Bearer enum-test-token',
+          'content-type': 'application/json',
+          'idempotency-key': inputWait.operationId,
+        },
+        body: JSON.stringify({
+          inputVersion: inputWait.inputVersion,
+          values: { type: 1, state: 1, description: '枚举标签测试设备' },
+        }),
+      })
+      expect(inputResponse.status).toBe(201)
+      const approvalWait = await waitFor(
+        async () => (await waitList()).find((candidate) => candidate.kind === 'approval' && candidate.status === 'open'),
+        10000,
+        'enum real approval wait'
+      )
+      const decisionResponse = await fetch(`${base}/runs/${runId}/waits/${approvalWait.id}/decision`, {
+        method: 'POST',
+        headers: { authorization: 'Bearer enum-test-token', 'content-type': 'application/json' },
+        body: JSON.stringify({ decision: 'approve' }),
+      })
+      expect(decisionResponse.status).toBe(201)
       const terminal = await submitted.completed
       expect(terminal.status).toBe('completed')
 
@@ -834,6 +914,7 @@ describe('v41-enum-labels: server schema projection, wait forms and model contex
     } finally {
       await composed.coordinator.close()
       await composed.app.close()
+      await new Promise<void>((resolveClose) => backendServer.close(() => resolveClose()))
       store.close()
     }
   })
