@@ -1687,7 +1687,12 @@ describe('v41 wait input hardening', () => {
       }
       expect(firstAssistant.toolCalls).toHaveLength(2)
       expect(firstAssistant.toolCalls[0]?.operationId.startsWith('invalid_')).toBe(true)
-      expect(firstAssistant.toolCalls[0]).not.toHaveProperty('toolCallId')
+      for (const call of firstAssistant.toolCalls) {
+        expect(call.toolCallId).toMatch(/^tc_[A-Za-z0-9_-]+$/)
+        expect(call.toolCallId).not.toBe('call_bad')
+        expect(call.toolCallId).not.toBe('call_sibling')
+      }
+      expect(firstAssistant.toolCalls[0]?.toolCallId).not.toBe(firstAssistant.toolCalls[1]?.toolCallId)
       expect(firstResult.operationId).toBe(firstAssistant.toolCalls[0]?.operationId)
       expect(firstResult).toMatchObject({ status: 'failed', isError: true, code: 'INVALID_ARGUMENT' })
       expect(firstResult.text).toContain('入参不合法')
@@ -1695,6 +1700,8 @@ describe('v41 wait input hardening', () => {
       expect(siblingResult).toMatchObject({ kind: 'tool_result', status: 'failed', isError: true, code: 'PRECONDITION_FAILED' })
       if (siblingResult?.kind === 'tool_result') expect(siblingResult.text).toContain('整批未执行')
       expect(operations[0]?.id).toBe(secondAssistant.toolCalls[0]?.operationId)
+      expect(operations[0]?.toolCallId).toMatch(/^tc_[A-Za-z0-9_-]+$/)
+      expect(secondAssistant.toolCalls[0]?.toolCallId).toBe(operations[0]?.toolCallId)
       expect(firstResult.operationId).not.toBe(operations[0]?.id)
       expect(secondAssistant.toolCalls).toHaveLength(1)
       const allJson = JSON.stringify(entries)

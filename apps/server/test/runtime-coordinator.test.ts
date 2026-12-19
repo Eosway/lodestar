@@ -522,6 +522,8 @@ describe('W2b coordinator: ordinary execution paths', () => {
       expect(operation.toolKind).toBe('business.query')
       expect(operation.riskLevel).toBe('R0')
       expect(operation.status).toBe('succeeded')
+      const canonicalToolCallId = operation.toolCallId
+      expect(canonicalToolCallId).toMatch(/^tc_[A-Za-z0-9_-]+$/)
       expect(operation.outcome?.kind).toBe('succeeded')
       if (operation.outcome?.kind === 'succeeded') {
         expect(operation.outcome.outbound).toBe(true)
@@ -543,7 +545,7 @@ describe('W2b coordinator: ordinary execution paths', () => {
         riskLevel: 'R0',
         outbound: true,
         ok: true,
-        providerCallId: 'call_1',
+        providerCallId: canonicalToolCallId,
       })
       expect(audit.input?.value).toEqual({ q: 'smoke' })
       expect(audit.output?.mode).toBe('full')
@@ -563,12 +565,17 @@ describe('W2b coordinator: ordinary execution paths', () => {
         expect(assistantCallEntry.toolCalls).toHaveLength(1)
         expect(assistantCallEntry.toolCalls[0]).toMatchObject({
           operationId: operation.id,
+          toolCallId: canonicalToolCallId,
           toolName: 'alarm.query',
           toolKind: 'business.query',
           arguments: { q: 'smoke' },
         })
-        expect(assistantCallEntry.toolCalls[0]).not.toHaveProperty('toolCallId')
       }
+      const messageCompleted = events.filter((event) => event.type === 'message.completed')
+      expect(messageCompleted).toHaveLength(2)
+      expect(messageCompleted[0]?.payload).toMatchObject({
+        toolCalls: [{ operationId: operation.id, toolCallId: canonicalToolCallId }],
+      })
       const toolResultEntry = internal[2]!
       expect(toolResultEntry.kind).toBe('tool_result')
       if (toolResultEntry.kind === 'tool_result') {
@@ -1099,6 +1106,13 @@ describe('W2b coordinator: ordinary execution paths', () => {
       const operations = harness.raw.listOperations(ACTOR, 'run_call_reuse')
       expect(operations.map((operation) => operation.status)).toEqual(['succeeded', 'succeeded'])
       expect(new Set(operations.map((operation) => operation.id)).size).toBe(2)
+      const firstCanonical = operations[0]?.toolCallId
+      const secondCanonical = operations[1]?.toolCallId
+      expect(firstCanonical).toMatch(/^tc_[A-Za-z0-9_-]+$/)
+      expect(secondCanonical).toMatch(/^tc_[A-Za-z0-9_-]+$/)
+      expect(firstCanonical).not.toBe(secondCanonical)
+      expect(firstCanonical).not.toBe('call_1')
+      expect(secondCanonical).not.toBe('call_1')
       const internal = harness.raw.listConversationEntriesInternalForActor(ACTOR, CONVERSATION).entries
       expect(internal.map((entry) => entry.kind)).toEqual([
         'user_input',
@@ -1109,23 +1123,19 @@ describe('W2b coordinator: ordinary execution paths', () => {
         'assistant_message',
       ])
       expect(internal).toEqual(harness.written)
-      for (const index of [1, 3]) {
-        const assistantEntry = internal[index]!
-        expect(assistantEntry.kind).toBe('assistant_message')
-        if (assistantEntry.kind === 'assistant_message') {
-          expect(assistantEntry.toolCalls[0]).not.toHaveProperty('toolCallId')
-        }
-      }
       const firstAssistant = internal[1]!
       const secondAssistant = internal[3]!
       if (firstAssistant.kind === 'assistant_message' && secondAssistant.kind === 'assistant_message') {
         expect(firstAssistant.toolCalls[0]?.operationId).toBe(operations[0]?.id)
         expect(secondAssistant.toolCalls[0]?.operationId).toBe(operations[1]?.id)
+        expect(firstAssistant.toolCalls[0]?.toolCallId).toBe(firstCanonical)
+        expect(secondAssistant.toolCalls[0]?.toolCallId).toBe(secondCanonical)
       }
       const trace = traceOf(harness.coordinator, 'run_call_reuse')
       expect(trace.driverRuns).toBe(3)
       expect(trace.modelRequests).toHaveLength(3)
       expect(JSON.stringify(trace.modelRequests[1])).not.toContain('call_1')
+      expect(JSON.stringify(trace.modelRequests[1])).toContain(firstCanonical)
       expectCaptureMatches(trace.modelRequests[2]!, snapshotFor(internal.slice(0, 5), registry))
     } finally {
       harness.raw.close()
@@ -1736,6 +1746,217 @@ describe('W5c single assembly: coordinator only, legacy tables untouched', () =>
       } catch {
         // 已关闭。
       }
+    }
+  })
+})
+
+describe('v41 Operation toolCallId binding', () => {
+  it('persists distinct canonical ids for same-name calls and exposes them through events, snapshots and entries', async () => {
+    const script = scriptedStream([
+      {
+        kind: 'message',
+        content: [
+          { type: 'toolCall', id: 'call_A', name: 'alarm.query', arguments: { q: 'one' } },
+          { type: 'toolCall', id: 'call_B', name: 'alarm.query', arguments: { q: 'two' } },
+        ],
+        stopReason: 'toolUse',
+      },
+      { kind: 'message', content: [{ type: 'text', text: 'Both queried.' }], stopReason: 'stop' },
+    ])
+    const harness = createHarness('v41-tc-multi', script)
+    try {
+      const terminal = await harness.coordinator.submit({
+        identity: IDENTITY,
+        conversationId: CONVERSATION,
+        text: 'Query both alarms.',
+        runId: 'run_tc_multi',
+      }).completed
+      await harness.coordinator.drain()
+      expect(terminal.status).toBe('completed')
+      expect(terminal.answer).toBe('Both queried.')
+      expect(harness.transportCalls).toHaveLength(2)
+
+      const operations = harness.raw.listOperations(ACTOR, 'run_tc_multi')
+      expect(operations).toHaveLength(2)
+      const ids = operations.map((operation) => operation.toolCallId)
+      for (const id of ids) expect(id).toMatch(/^tc_[A-Za-z0-9_-]+$/)
+      expect(new Set(ids).size).toBe(2)
+      expect(ids).not.toContain('call_A')
+      expect(ids).not.toContain('call_B')
+
+      const snapshot = harness.raw.getRunSnapshot(ACTOR, 'run_tc_multi')
+      expect(snapshot.operations.map((operation) => operation.toolCallId)).toEqual(ids)
+      const events = harness.raw.readRunEvents(ACTOR, 'run_tc_multi').events
+      for (const operation of operations) {
+        const updates = events.filter(
+          (event) => event.type === 'operation.updated' && (event.payload as { operation?: { id?: string } }).operation?.id === operation.id
+        )
+        expect(updates.length).toBeGreaterThan(0)
+        for (const update of updates) {
+          expect((update.payload as { operation?: { toolCallId?: string } }).operation?.toolCallId).toBe(operation.toolCallId)
+        }
+      }
+
+      const internal = harness.raw.listConversationEntriesInternalForActor(ACTOR, CONVERSATION).entries
+      const assistantEntries = internal.filter((entry): entry is Extract<SessionEntry, { kind: 'assistant_message' }> => entry.kind === 'assistant_message')
+      expect(assistantEntries).toHaveLength(2)
+      expect(assistantEntries[0]!.toolCalls.map((call) => call.operationId)).toEqual(operations.map((operation) => operation.id))
+      expect(assistantEntries[0]!.toolCalls.map((call) => call.toolCallId)).toEqual(ids)
+      const completed = events.filter((event) => event.type === 'message.completed')
+      expect(completed).toHaveLength(2)
+      expect((completed[0]!.payload as { toolCalls?: unknown }).toolCalls).toEqual(
+        operations.map((operation) => ({ operationId: operation.id, toolCallId: operation.toolCallId }))
+      )
+
+      const audits = harness.raw.listAudits(ACTOR, 'run_tc_multi')
+      expect(audits.map((audit) => audit.providerCallId).sort()).toEqual([...ids].sort())
+      const trace = traceOf(harness.coordinator, 'run_tc_multi')
+      const secondRequest = JSON.stringify(trace.modelRequests[1])
+      expect(secondRequest).toContain(ids[0])
+      expect(secondRequest).toContain(ids[1])
+      expect(secondRequest).not.toContain('call_A')
+      expect(secondRequest).not.toContain('call_B')
+      const publicJson = JSON.stringify({ terminal, snapshot, events, entries: internal, audits })
+      expect(publicJson).not.toContain('call_A')
+      expect(publicJson).not.toContain('call_B')
+    } finally {
+      harness.raw.close()
+    }
+  })
+
+  it('persists canonical toolCallId for awaiting operations and their assistant anchor', async () => {
+    const inputTool: RegisteredTool = {
+      ...READ_TOOL,
+      manifest: {
+        ...(READ_TOOL.manifest as unknown as Record<string, unknown>),
+        name: 'device.fix',
+        title: '登记缺失设备',
+        inputSchema: {
+          type: 'object',
+          properties: { deviceId: { type: 'string' }, token: { type: 'string', format: 'password' } },
+          required: ['deviceId', 'token'],
+        },
+      } as unknown as ToolManifest,
+      validateInput: () => ({ ok: false, errors: [], missing: ['deviceId', 'token'] }),
+    }
+    const registry = new ToolRegistry().register(inputTool)
+    const script = scriptedStream([
+      {
+        kind: 'message',
+        content: [{ type: 'toolCall', id: 'call_wait', name: 'device.fix', arguments: {} }],
+        stopReason: 'toolUse',
+      },
+      { kind: 'message', content: [{ type: 'text', text: 'Never reached.' }], stopReason: 'stop' },
+    ])
+    const harness = createHarness('v41-tc-wait', script, { registry })
+    try {
+      const submitted = harness.coordinator.submit({
+        identity: IDENTITY,
+        conversationId: CONVERSATION,
+        text: 'Fix missing device.',
+        runId: 'run_tc_wait',
+      })
+      await submitted.created
+      for (let attempt = 0; attempt < 100; attempt += 1) {
+        if (harness.raw.getRun(ACTOR, 'run_tc_wait').status === 'waiting') break
+        await new Promise((resolve) => setTimeout(resolve, 10))
+      }
+      expect(harness.raw.getRun(ACTOR, 'run_tc_wait').status).toBe('waiting')
+      const operations = harness.raw.listOperations(ACTOR, 'run_tc_wait')
+      expect(operations).toHaveLength(1)
+      const operation = operations[0]!
+      expect(operation.status).toBe('awaiting_input')
+      expect(operation.toolCallId).toMatch(/^tc_[A-Za-z0-9_-]+$/)
+      expect(operation.toolCallId).not.toBe('call_wait')
+      const internal = harness.raw.listConversationEntriesInternalForActor(ACTOR, CONVERSATION).entries
+      const assistantEntry = internal.find((entry) => entry.kind === 'assistant_message')
+      expect(assistantEntry?.kind).toBe('assistant_message')
+      if (assistantEntry?.kind === 'assistant_message') {
+        expect(assistantEntry.toolCalls[0]).toMatchObject({
+          operationId: operation.id,
+          toolCallId: operation.toolCallId,
+        })
+      }
+      const events = harness.raw.readRunEvents(ACTOR, 'run_tc_wait').events
+      const created = events.find((event) => event.type === 'operation.updated')
+      expect((created?.payload as { operation?: { toolCallId?: string } }).operation?.toolCallId).toBe(operation.toolCallId)
+      expect(JSON.stringify({ operations, entries: internal, events })).not.toContain('call_wait')
+      await harness.coordinator.close()
+    } finally {
+      harness.raw.close()
+    }
+  })
+
+  it('keeps canonical toolCallId when recovery rebuilds the missing assistant anchor and executes a ready operation', async () => {
+    const path = tempDbPath('v41-tc-recover')
+    const store = openRuntimeStore(path)
+    const conversationId = 'conv_tc_recover'
+    const runId = 'run_tc_recover'
+    try {
+      store.createConversation(ACTOR, { id: conversationId, title: 'Recovery', createdAt: T0 })
+      store.createRun(ACTOR, { id: runId, conversationId, createdAt: T0 })
+      store.updateRunStatus(ACTOR, runId, { status: 'running', at: T0 })
+      store.appendSessionEntry(ACTOR, {
+        id: 'entry_user_tc',
+        conversationId,
+        createdAt: T0,
+        runId,
+        kind: 'user_input',
+        text: 'Recover canonical binding.',
+      })
+      const created = store.createOperation(ACTOR, {
+        id: 'op_tc_recover',
+        runId,
+        toolCallId: 'tc_recover_123',
+        toolName: 'alarm.query',
+        toolKind: 'business.query',
+        riskLevel: 'R0',
+        status: 'ready',
+        argsRaw: { q: 'recover' },
+        createdAt: T0,
+      })
+      expect(created.operation.toolCallId).toBe('tc_recover_123')
+      const script = scriptedStream([{ kind: 'message', content: [{ type: 'text', text: 'Recovered canonical.' }], stopReason: 'stop' }])
+      const transport = fakeTransport({ code: 0, data: { items: [{ id: 'a1' }] } })
+      const coordinator = createRunCoordinator({
+        store,
+        registry: registryWithRead(),
+        createTransport: () => transport.transport,
+        model: TEST_MODEL,
+        streamFn: script.streamFn,
+        systemPrompt: SYSTEM_PROMPT,
+        maxContextBytes: MAX_CONTEXT_BYTES,
+        now: tickingClock(),
+        generateId: sequentialIds(),
+        resolveRecoveryIdentity: (actorId) => (actorId === ACTOR ? IDENTITY : undefined),
+      })
+      try {
+        await coordinator.recover()
+        await coordinator.drain()
+        expect(store.getRun(ACTOR, runId).status).toBe('completed')
+        expect(transport.calls).toHaveLength(1)
+        const operation = store.getOperation(ACTOR, runId, 'op_tc_recover')
+        expect(operation.status).toBe('succeeded')
+        expect(operation.toolCallId).toBe('tc_recover_123')
+        const internal = store.listConversationEntriesInternalForActor(ACTOR, conversationId).entries
+        const assistantEntries = internal.filter((entry): entry is Extract<SessionEntry, { kind: 'assistant_message' }> => entry.kind === 'assistant_message')
+        expect(assistantEntries).toHaveLength(2)
+        expect(assistantEntries[0]!.toolCalls).toHaveLength(1)
+        expect(assistantEntries[0]!.toolCalls[0]).toMatchObject({
+          operationId: 'op_tc_recover',
+          toolCallId: 'tc_recover_123',
+          toolName: 'alarm.query',
+          toolKind: 'business.query',
+          arguments: { q: 'recover' },
+        })
+        expect(JSON.stringify(script.contexts[0])).toContain('tc_recover_123')
+        const snapshot = store.getRunSnapshot(ACTOR, runId)
+        expect(snapshot.operations[0]?.toolCallId).toBe('tc_recover_123')
+      } finally {
+        await coordinator.close()
+      }
+    } finally {
+      store.close()
     }
   })
 })

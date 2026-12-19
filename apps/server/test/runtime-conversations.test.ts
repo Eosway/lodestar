@@ -683,4 +683,33 @@ describe('W6c runtime conversations: N10-N14 routes and product surface', () => 
       await h.composed.close()
     }
   })
+
+  it('rejects HTTP attempts to supply toolCallId and never persists a run', async () => {
+    const h = await harness('v41-tc-http')
+    try {
+      const created = await inject(h, 'POST', '/conversations', { title: 'Forged binding' })
+      const conversationId = created.json.conversationId as string
+      const response = await inject(h, 'POST', '/runs', {
+        input: 'Try to forge a toolCallId.',
+        conversationId,
+        toolCallId: 'tc_forged_from_http',
+      })
+      expect(response.status).toBe(400)
+      expect(response.json).toEqual({ error: 'invalid_input' })
+      const db = new DatabaseSync(h.path)
+      try {
+        const runs = db.prepare('SELECT COUNT(*) AS count FROM runtime_runs').get() as { count: number }
+        expect(runs.count).toBe(0)
+        const operations = db.prepare('SELECT COUNT(*) AS count FROM runtime_operations').get() as { count: number }
+        expect(operations.count).toBe(0)
+      } finally {
+        db.close()
+      }
+      const detail = await inject(h, 'GET', `/conversations/${conversationId}`)
+      expect(detail.status).toBe(200)
+      expect((detail.json.conversation as Record<string, unknown>).activeRunId).toBeUndefined()
+    } finally {
+      await h.composed.close()
+    }
+  })
 })

@@ -9,6 +9,7 @@ import { normalizeInputCheck } from '../waits/wait-input-errors.js'
 export interface CreatedOperationRecord {
   readonly operationId: string
   readonly inputVersion: number
+  readonly toolCallId: string
   readonly toolName: string
   readonly toolKind: ToolKind
   readonly arguments: Readonly<Record<string, unknown>>
@@ -202,6 +203,7 @@ export class CoordinatorToolBoundary implements AgentSliceToolBoundary {
       operationInputs.push({
         id: newId('op'),
         runId,
+        toolCallId: call.toolCallId,
         toolName: manifest.name,
         toolKind: manifest.kind,
         ...(manifest.riskLevel === undefined ? {} : { riskLevel: manifest.riskLevel }),
@@ -219,6 +221,7 @@ export class CoordinatorToolBoundary implements AgentSliceToolBoundary {
       return {
         operationId: operation.id,
         inputVersion: operation.inputVersion,
+        toolCallId: entry.call.toolCallId,
         toolName: entry.manifest.name,
         toolKind: entry.manifest.kind,
         arguments: { ...entry.call.arguments },

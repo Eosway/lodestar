@@ -954,6 +954,7 @@ class RuntimeRunCoordinator implements RunCoordinator {
       operationInputs.push({
         id: operationId,
         runId: job.runId,
+        toolCallId: call.toolCallId,
         toolName: manifest.name,
         toolKind: manifest.kind,
         ...(manifest.riskLevel === undefined ? {} : { riskLevel: manifest.riskLevel }),
@@ -965,6 +966,7 @@ class RuntimeRunCoordinator implements RunCoordinator {
       })
       toolCalls.push({
         operationId,
+        toolCallId: call.toolCallId,
         toolName: manifest.name,
         toolKind: manifest.kind,
         arguments: call.arguments,
@@ -1047,6 +1049,7 @@ class RuntimeRunCoordinator implements RunCoordinator {
     const createdAt = this.#now()
     const toolCalls: Array<{
       operationId: string
+      toolCallId: string
       toolName: string
       toolKind: PlannedInvalidCall['manifest']['kind']
       arguments: Readonly<Record<string, unknown>>
@@ -1061,6 +1064,7 @@ class RuntimeRunCoordinator implements RunCoordinator {
       const syntheticOperationId = this.#newId('invalid')
       toolCalls.push({
         operationId: syntheticOperationId,
+        toolCallId: call.toolCallId,
         toolName: planned.manifest.name,
         toolKind: planned.manifest.kind,
         arguments: call.arguments,
@@ -1218,6 +1222,7 @@ class RuntimeRunCoordinator implements RunCoordinator {
         }
         return {
           operationId: operation.id,
+          ...(operation.toolCallId === undefined ? {} : { toolCallId: operation.toolCallId }),
           toolName: operation.toolName,
           toolKind: operation.toolKind,
           arguments: args,
@@ -1813,6 +1818,7 @@ class RuntimeRunCoordinator implements RunCoordinator {
           const resultByOperationId = new Map<string, AgentSliceToolResultFact>(fact.batch.results.map((result) => [result.request.operationId, result]))
           const toolCalls: Array<{
             operationId: string
+            toolCallId: string
             toolName: string
             toolKind: CreatedOperationRecord['toolKind']
             arguments: Readonly<Record<string, unknown>>
@@ -1829,9 +1835,13 @@ class RuntimeRunCoordinator implements RunCoordinator {
               state.unresolved = true
               return
             }
-            // 持久 toolCallId 一律省略：W1b 投影回退到 operationId，跨轮复用原始 call id 也不冲突。
+            if (record.toolCallId !== call.toolCallId) {
+              state.unresolved = true
+              return
+            }
             toolCalls.push({
               operationId: record.operationId,
+              toolCallId: record.toolCallId,
               toolName: record.toolName,
               toolKind: record.toolKind,
               arguments: call.arguments,

@@ -120,6 +120,11 @@ export interface CreateOperationInput {
   readonly runId: string
   readonly toolName: string
   readonly toolKind: ToolKind
+  /**
+   * 规范稳定 toolCallId：仅来自可信 runtime facts/宿主计划，run 内唯一。
+   * 宿主内部无模型调用的 Operation 可缺；HTTP/模型参数永不设置。
+   */
+  readonly toolCallId?: string
   /** 未知工具缺键；仓储绝不补 'R0'。 */
   readonly riskLevel?: RiskLevel
   /** 初始状态只允许 ready / awaiting_input / awaiting_approval；缺省 ready。 */

@@ -141,6 +141,7 @@ const ENTRIES_LIMIT_MAX = 200
 const EVENTS_LIMIT_DEFAULT = 200
 const EVENTS_LIMIT_MAX = 1000
 const ID_MAX_CHARS = 128
+const TOOL_CALL_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/
 
 /** W3W4 fix-2：WaitService 在工具/入参校验之前读取不可变幂等记录与 wait 状态所需的最小入参。 */
 export interface WaitInputPreflightRequest {
@@ -178,7 +179,7 @@ const PERSISTED_EVENT_TYPES = RUN_EVENT_TYPES.filter((type) => type !== ('messag
 const RUN_COLS =
   'id, conversation_id, actor_id, status, failure_code, failure_message, failure_retryable, cancel_requested_at, last_event_seq, answer, started_at, ended_at, created_at, updated_at'
 const OP_COLS =
-  'id, run_id, actor_id, tool_name, tool_kind, risk_level, status, input_version, args_summary, outcome_kind, outcome_outbound, outcome_code, outcome_reason, outcome_retryable, outcome_audit_id, outcome_decision_id, outcome_wait_id, outcome_result_summary, outcome_result_chart, outcome_elapsed_ms, outcome_wait_ms, current_wait_id, decision_id, decision_actor_id, created_at, updated_at'
+  'id, run_id, actor_id, tool_name, tool_kind, risk_level, status, input_version, args_summary, outcome_kind, outcome_outbound, outcome_code, outcome_reason, outcome_retryable, outcome_audit_id, outcome_decision_id, outcome_wait_id, outcome_result_summary, outcome_result_chart, outcome_elapsed_ms, outcome_wait_ms, current_wait_id, decision_id, decision_actor_id, tool_call_id, created_at, updated_at'
 const WAIT_COLS =
   'id, run_id, operation_id, actor_id, kind, status, input_version, tool_name, tool_kind, risk_level, created_at, expires_at, resolved_at, form_json, summary, args_redacted, card_json, decision_id'
 const DECISION_COLS = 'id, wait_id, operation_id, input_version, action, actor_id, actor_name, decided_at'
@@ -270,6 +271,7 @@ interface OperationRow {
   current_wait_id: string | null
   decision_id: string | null
   decision_actor_id: string | null
+  tool_call_id: string | null
   created_at: string
   updated_at: string
 }
@@ -458,6 +460,14 @@ function requireTimestamp(value: unknown, field: string): string {
   return text
 }
 
+/** 规范 toolCallId：服务端签发的受限不透明串；不接受 provider 原串拼接或外部注入。 */
+function requireToolCallId(value: unknown): string {
+  if (typeof value !== 'string' || !TOOL_CALL_ID_PATTERN.test(value)) {
+    throw new RuntimeStoreError('invalid_input', 'toolCallId must match ^[A-Za-z0-9_-]{1,128}$')
+  }
+  return value
+}
+
 function assertEnum<T extends string>(value: unknown, allowed: readonly T[], field: string, code: 'invalid_input' | 'invalid_decision' = 'invalid_input'): T {
   if (typeof value !== 'string' || !(allowed as readonly string[]).includes(value)) {
     throw new RuntimeStoreError(code, `${field} must be one of ${allowed.join('|')}`)
@@ -564,6 +574,7 @@ function operationView(row: OperationRow): OperationView {
     runId: row.run_id,
     toolName: row.tool_name,
     toolKind: row.tool_kind as ToolKind,
+    ...(row.tool_call_id === null ? {} : { toolCallId: row.tool_call_id }),
     ...(row.risk_level === null ? {} : { riskLevel: row.risk_level as RiskLevel }),
     status,
     inputVersion: Number(row.input_version),
@@ -1675,6 +1686,7 @@ class InternalStore implements RuntimeStore {
     const createdAt = requireTimestamp(input.createdAt, 'createdAt')
     const toolName = requireNonEmptyString(input.toolName, 'toolName')
     const toolKind = assertEnum(input.toolKind, TOOL_KINDS, 'toolKind')
+    const toolCallId = input.toolCallId === undefined ? null : requireToolCallId(input.toolCallId)
     const riskLevel = input.riskLevel === undefined ? undefined : assertEnum(input.riskLevel, RISK_LEVELS, 'riskLevel')
     const status = input.status ?? 'ready'
     if (status !== 'ready' && status !== 'awaiting_input' && status !== 'awaiting_approval') {
@@ -1692,26 +1704,37 @@ class InternalStore implements RuntimeStore {
     const argsDigest = input.argsDigest === undefined ? null : requireNonEmptyString(input.argsDigest, 'argsDigest')
     const run = this.#ownedRun(actorId, runId)
     if (isRunTerminal(run.status as RunStatus)) throw new RuntimeStoreError('run_terminal', 'cannot add operation to a terminal run', { runId })
-    this.#db
-      .prepare(
-        `INSERT INTO runtime_operations (id, run_id, actor_id, tool_name, tool_kind, risk_level, status, input_version, args_summary, args_digest, execution_args, secret_fields, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(
-        id,
-        runId,
-        actorId,
-        toolName,
-        toolKind,
-        riskLevel ?? null,
-        status,
-        JSON.stringify(argsSummary),
-        argsDigest,
-        JSON.stringify(input.argsRaw),
-        JSON.stringify(secretPaths),
-        createdAt,
-        createdAt
-      )
+    try {
+      this.#db
+        .prepare(
+          `INSERT INTO runtime_operations (id, run_id, actor_id, tool_name, tool_kind, risk_level, status, input_version, args_summary, args_digest, execution_args, secret_fields, tool_call_id, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          id,
+          runId,
+          actorId,
+          toolName,
+          toolKind,
+          riskLevel ?? null,
+          status,
+          JSON.stringify(argsSummary),
+          argsDigest,
+          JSON.stringify(input.argsRaw),
+          JSON.stringify(secretPaths),
+          toolCallId,
+          createdAt,
+          createdAt
+        )
+    } catch (error) {
+      if (isUniqueViolation(error)) {
+        throw new RuntimeStoreError('conflict', 'operation id or toolCallId already exists in this run', {
+          runId,
+          ...(toolCallId === null ? {} : { toolCallId }),
+        })
+      }
+      throw error
+    }
     const operation = this.#operationViewById(id)
     const event = this.#emitEvent(runId, 'operation.updated', createdAt, { operation })
     return { operation, event }
