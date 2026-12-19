@@ -1,4 +1,5 @@
 import { WaitServiceError } from '../run/waits/wait-service.js'
+import { projectPublicInputSchema } from '../store/runtime/helpers.js'
 
 const TITLE_MAX_CODE_POINTS = 100
 // B-6 标题禁字符集必须覆盖控制与不可见字符。
@@ -86,7 +87,7 @@ function cloneAndFreezeJsonLike(value: unknown): unknown {
     return Object.freeze(value.map((item) => cloneAndFreezeJsonLike(item)))
   }
   if (typeof value === 'object' && value !== null) {
-    const clone: Record<string, unknown> = {}
+    const clone: Record<string, unknown> = Object.getPrototypeOf(value) === null ? (Object.create(null) as Record<string, unknown>) : {}
     for (const key of Object.keys(value)) {
       Object.defineProperty(clone, key, {
         value: cloneAndFreezeJsonLike((value as Record<string, unknown>)[key]),
@@ -105,7 +106,7 @@ export function projectCapabilitiesCatalog(tools: readonly PublicCapabilityToolS
 } {
   const projected = tools.map((tool) => {
     const ui = tool.ui === undefined ? undefined : cloneAndFreezeJsonLike(tool.ui)
-    const inputSchema = tool.inputSchema === undefined ? undefined : cloneAndFreezeJsonLike(tool.inputSchema)
+    const inputSchema = tool.inputSchema === undefined ? undefined : cloneAndFreezeJsonLike(projectPublicInputSchema(tool.inputSchema).schema)
     return Object.freeze({
       name: tool.name,
       title: tool.title,
