@@ -18,7 +18,7 @@ import { spawn, spawnSync } from 'node:child_process'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { createServer } from 'node:net'
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
 
 import { createStub } from './eval-stub.mjs'
@@ -49,6 +49,46 @@ export const DEFAULT_ACTOR_PERMISSIONS = [
 const DEFAULT_CAPSET_DIR = 'D:\\Code\\hrkj\\capset-water'
 const DEFAULT_POLL_INTERVAL_MS = 200
 const DEFAULT_TURN_TIMEOUT_MS = 120_000
+
+/** 生成 selftest 专用的唯一报告 tag；pid/时间/随机数同时隔离并发与历史遗留文件。 */
+export function createSelftestReportTag({ pid = process.pid, now = Date.now(), nonce = randomBytes(6).toString('hex') } = {}) {
+  return `selftest-${pid}-${now}-${nonce}`
+}
+
+/** 构造 eval 报告路径；未传 tag 时保持正式 eval:fast / eval:full 的既有路径语义。 */
+export function buildEvalReportPath({ root, day, sha, mode = 'fast', tag }) {
+  const suffix = tag === undefined ? '' : `-${String(tag).replace(/[^\w.-]/g, '_')}`
+  return join(root, '.local', 'task', 'evals', `${day}-${sha}-${mode === 'full' ? 'full' : 'fast'}${suffix}.json`)
+}
+
+/** 校验路径只指向本次 selftest 的唯一 tag 报告；拒绝未带 tag 的正式报告及任何其它目录。 */
+export function assertIsolatedSelftestReportPath(reportPath, { root, tag } = {}) {
+  if (typeof root !== 'string' || typeof tag !== 'string' || !/^selftest-[0-9]+-[0-9]+-[0-9a-f]+$/i.test(tag)) {
+    throw new Error('isolated selftest report requires a unique selftest tag')
+  }
+  const evalsDir = resolve(root, '.local', 'task', 'evals')
+  const actual = resolve(String(reportPath ?? ''))
+  if (dirname(actual) !== evalsDir) {
+    throw new Error(`refusing report path outside the eval reports directory: ${actual}`)
+  }
+  const base = basename(actual)
+  const suffix = `-${tag}.json`
+  if (!base.endsWith(suffix)) {
+    throw new Error(`refusing report path without the current selftest tag: ${actual}`)
+  }
+  const stem = base.slice(0, -suffix.length)
+  if (!/^[0-9]{4}-[0-9]{2}-[0-9]{2}-[A-Za-z0-9._-]+-(?:fast|full)$/.test(stem)) {
+    throw new Error(`refusing malformed isolated selftest report path: ${actual}`)
+  }
+  return actual
+}
+
+/** 只删除已校验为本次 selftest 精确生成的报告文件；校验失败会在删除前抛错。 */
+export function removeIsolatedSelftestReport(reportPath, context) {
+  const target = assertIsolatedSelftestReportPath(reportPath, context)
+  rmSync(target, { force: true })
+  return target
+}
 
 /**
  * 轮询超时：默认 120s，`LODESTAR_EVAL_TURN_TIMEOUT_MS` 可覆盖。
@@ -180,6 +220,9 @@ export async function waitForReady({ baseUrl, timeoutMs = READY_TIMEOUT_MS, getS
  * 默认 CLI 仍保持起 server 前检查产物新鲜度。
  */
 export function ensureBuilt({ root, onLog = () => {} }) {
+  if (process.env.LODESTAR_EVAL_SELFTEST_OFFLINE === '1') {
+    throw new Error('offline selftest guard: real eval build/server is disabled; use `pnpm eval:selftest:live` explicitly')
+  }
   if (process.env.LODESTAR_EVAL_SKIP_BUILD === '1') {
     onLog('LODESTAR_EVAL_SKIP_BUILD=1，跳过 dist 构建检查')
     return false
@@ -212,6 +255,13 @@ export async function startServer(options) {
   } = options
 
   const resolvedEntry = resolve(root, entry)
+  if (process.env.LODESTAR_EVAL_SELFTEST_OFFLINE === '1') {
+    const explicitEntry = options?.entry
+    const realEntry = resolve(root, 'apps/server/dist/main.js')
+    if (explicitEntry === undefined || resolvedEntry === realEntry) {
+      throw new Error('offline selftest guard: refusing to start the real eval server or use the network; use `pnpm eval:selftest:live` explicitly')
+    }
+  }
   if (!existsSync(resolvedEntry)) {
     throw new Error(`服务入口不存在：${resolvedEntry}（先 \`pnpm --filter @eosway/lodestar-server build\`，或用 LODESTAR_EVAL_SERVER_ENTRY 指向可执行入口）`)
   }

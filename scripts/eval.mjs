@@ -17,7 +17,7 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { spawnSync } from 'node:child_process'
 
-import { describeEnvironment, headSha, needsBuild, readCapsetVersion, runSuite, summarize } from './lib/eval-runner.mjs'
+import { buildEvalReportPath, describeEnvironment, headSha, needsBuild, readCapsetVersion, runSuite, summarize } from './lib/eval-runner.mjs'
 import { NATURAL_MISSING_ARGS_GATE, checkNaturalGateEnvironment, createEvidenceRunId, validateNaturalMissingArgsSpec } from './lib/eval-gate.mjs'
 
 /** `group` 是对照组的维度：A 基础、B 上下文、C 写操作、D 异常、E 留出集。 */
@@ -531,8 +531,7 @@ async function runCli({ argv, casesDir, fixturesDir }) {
   const date = new Date()
   const day = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
   // 文件名带上模式：同一天跑 fast 与 full 是两份不同的报告，撞名会互相覆盖。
-  const suffix = tag === undefined ? '' : `-${tag.replace(/[^\w.-]/g, '_')}`
-  const reportPath = join(root, '.local', 'task', 'evals', `${day}-${sha}-${full ? 'full' : 'fast'}${suffix}.json`)
+  const reportPath = buildEvalReportPath({ root, day, sha, mode: full ? 'full' : 'fast', tag })
   mkdirSync(dirname(reportPath), { recursive: true })
   writeFileSync(
     reportPath,

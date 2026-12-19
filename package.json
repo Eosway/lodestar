@@ -26,6 +26,7 @@
     "eval:fast": "node scripts/eval.mjs --fast --cases ../capset-water/evals/cases",
     "eval:full": "node scripts/eval.mjs --full --cases ../capset-water/evals/cases --concurrency 2",
     "eval:selftest": "node --test \"scripts/test/**/*.test.mjs\"",
+    "eval:selftest:live": "node --test \"scripts/test/**/*.test.mjs\" scripts/test/eval-runner.live.mjs",
     "prepare": "husky",
     "test:unit": "pnpm -r --if-present run test:unit",
     "test:contract": "pnpm -r --if-present run test:contract",

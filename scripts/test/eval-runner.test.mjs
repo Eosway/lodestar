@@ -1,21 +1,17 @@
 /**
- * runner 的判据 R1–R7。分两层：
+ * runner 的离线判据：判分、新鲜度、端口、就绪超时、失败探针与脱敏探针。
  *
- * - **不依赖模型的**（判分、新鲜度、端口、就绪超时）：永远跑，任何机器上都能给结论。
- * - **真机端到端**（R1–R7 的主体）：需要 `MODEL_BASE_URL`/`MODEL_API_KEY`/`MODEL_ID`。
- *   缺失时**跳过并写明原因**，不伪装成通过——`node --test` 的输出里 skip 与 pass 是两件事。
- *
- * 真机用例的最小输入刻意选「零工具」的短句：R1 验的是流水线跑通，不是模型水平；
- * 让它调用工具只会把 5 秒的用例拖成 15 秒，并且引入「模型今天想调什么」的不可控。
+ * 真机端到端用例（R1–R5、R7b）及其环境加载位于 eval-runner.live.mjs，只有显式
+ * `pnpm eval:selftest:live` 才会运行；默认离线 glob 不匹配 `.live.mjs`，也不以本机或继承的
+ * MODEL_* 决定是否执行任何真机测试。
  */
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
-import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { createServer } from 'node:http'
 
@@ -27,44 +23,18 @@ import {
   needsBuild,
   freePort,
   waitForReady,
-  runCase,
-  runSuite,
   summarize,
   startServer,
+  assertIsolatedSelftestReportPath,
+  buildEvalReportPath,
+  createSelftestReportTag,
+  removeIsolatedSelftestReport,
 } from '../lib/eval-runner.mjs'
 
 const ROOT = resolve(fileURLToPath(new URL('../..', import.meta.url)))
-const ENV_FILE = 'D:/Code/hrkj/capset-water/.local/env.ps1'
 
-// selftest 只验证 runner 与已装配产物，不触发 ensureBuilt 重建 apps/server/dist；
-// R7b 子进程继承该环境变量。构建新鲜度由 eval 的 needsBuild 分支单独负责。
-process.env.LODESTAR_EVAL_SKIP_BUILD = '1'
-
-/** 从 env.ps1 里读模型三件套与 capset；已经设了的不覆盖（外部显式设置优先）。 */
-function loadEvalEnv() {
-  if (!existsSync(ENV_FILE)) return
-  for (const match of readFileSync(ENV_FILE, 'utf8').matchAll(/^\s*\$env:([A-Za-z0-9_]+)\s*=\s*(.+)$/gm)) {
-    const key = match[1]
-    if ((process.env[key] ?? '').length === 0) process.env[key] = match[2].trim().replace(/^'(.*)'$/, '$1')
-  }
-}
-loadEvalEnv()
-
-const MODEL_READY = ['MODEL_BASE_URL', 'MODEL_API_KEY', 'MODEL_ID'].every((name) => (process.env[name] ?? '').length > 0)
-const SKIP_MODEL = MODEL_READY ? false : '缺少 MODEL_BASE_URL/MODEL_API_KEY/MODEL_ID：真机判据未跑'
-
-/** 造一个 case 目录 + 夹具目录（都在临时根下）。 */
-function makeCaseTree(t, { cases, routes }) {
-  const root = mkdtempSync(join(tmpdir(), 'lodestar-eval-run-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
-  const casesDir = join(root, 'cases')
-  const fixturesDir = join(root, 'fixtures')
-  mkdirSync(casesDir)
-  mkdirSync(fixturesDir)
-  writeFileSync(join(fixturesDir, 'routes.json'), JSON.stringify({ routes }, null, 2))
-  for (const spec of cases) writeFileSync(join(casesDir, `${spec.id}.json`), JSON.stringify(spec, null, 2))
-  return { root, casesDir, fixturesDir, tempRoot: join(root, 'db') }
-}
+// 默认离线集合的进程级守卫：阻止 startServer 使用真实入口/真实网络，即便外层 MODEL_* 非空。
+process.env.LODESTAR_EVAL_SELFTEST_OFFLINE = '1'
 
 function writeConfirmationSecretProbe(dir) {
   const probePath = join(dir, 'confirmation-secret-probe.mjs')
@@ -105,8 +75,6 @@ function writeConfirmationSecretProbe(dir) {
   )
   return probePath
 }
-
-const MINIMAL = { id: 'r-min', group: 'A', turns: [{ input: '只回答两个字：收到' }], expect: { status: 'completed', runsInTurn: 1 } }
 
 // ---------------------------------------------------------------- 判分（纯函数）
 
@@ -377,86 +345,6 @@ test('waitForReady：N1 探测要求 404 且 error=run_not_found 才就绪', asy
   assert.deepEqual(seen, ['GET /runs/__eval_ready__/waits'])
 })
 
-// ---------------------------------------------------------------- 真机端到端
-
-test('R1 单 case 端到端绿（最小 case + 空夹具）', { skip: SKIP_MODEL }, async (t) => {
-  const tree = makeCaseTree(t, { cases: [MINIMAL], routes: [] })
-  const logs = []
-  const result = await runCase(MINIMAL, { root: ROOT, fixturesDir: tree.fixturesDir, tempRoot: tree.tempRoot, onLog: (line) => logs.push(line) })
-
-  assert.equal(result.passed, true, JSON.stringify(result.failures))
-  assert.deepEqual(result.statuses, ['completed'])
-  assert.equal(result.freshDb, true)
-  assert.match(result.conversationId, /^conv_/, 'conversationId 必须由 N10 创建并返回')
-  assert.ok(
-    logs.some((line) => line.includes('fresh db')),
-    '必须记 fresh db'
-  )
-  assert.ok(
-    logs.some((line) => line.includes('N10')),
-    '必须经 N10 创建产品会话'
-  )
-})
-
-test('R2 指向未录路由 → 失败且留证含 fixture_missing', { skip: SKIP_MODEL }, async (t) => {
-  const spec = { id: 'r-miss', group: 'A', turns: [{ input: '查一下 3 号泵站的报警' }], expect: { toolsMustCall: ['alarm.search'] } }
-  // 只录一条永远对不上的路由：模型必然发出别的 query，于是必然 miss。
-  const tree = makeCaseTree(t, {
-    cases: [spec],
-    routes: [{ method: 'GET', path: '/device?current=1&pageSize=1', times: 1, response: { status: 200, body: { error: 0 } } }],
-  })
-  const result = await runCase(spec, { root: ROOT, fixturesDir: tree.fixturesDir, tempRoot: tree.tempRoot })
-
-  assert.equal(result.passed, false, '夹具漏配不许判绿')
-  const fixtureFailures = result.failures.filter((failure) => failure.key === 'fixture')
-  assert.ok(fixtureFailures.length > 0, JSON.stringify(result.failures))
-  assert.match(fixtureFailures[0].reason, /fixture_missing: GET /)
-
-  assert.ok(result.evidenceDir !== undefined, '失败必须留证')
-  for (const name of ['case.json', 'entries.json', 'turns.json', 'stub.json', 'approvals.json', 'inputs.json', 'server.log']) {
-    assert.ok(existsSync(join(result.evidenceDir, name)), `证据缺 ${name}`)
-  }
-  assert.equal(existsSync(join(result.evidenceDir, 'items.json')), false, '不再写旧 items.json')
-  const stub = JSON.parse(readFileSync(join(result.evidenceDir, 'stub.json'), 'utf8'))
-  assert.ok(stub.misses.length > 0)
-})
-
-test('R3 timeoutMs: 1 → 失败原因是轮询超时，不是断言失败', { skip: SKIP_MODEL }, async (t) => {
-  const spec = { ...MINIMAL, id: 'r-timeout', timeoutMs: 1 }
-  const tree = makeCaseTree(t, { cases: [spec], routes: [] })
-  const [result] = await runSuite([spec], { root: ROOT, fixturesDir: tree.fixturesDir, tempRoot: tree.tempRoot, concurrency: 1 })
-
-  assert.equal(result.passed, false)
-  const failure = result.failures[0]
-  assert.equal(failure.key, 'run', `超时必须是 run 级失败，实际 ${JSON.stringify(result.failures)}`)
-  assert.match(failure.reason, /poll timeout after \d+ms, last status=/)
-  assert.doesNotMatch(failure.reason, /expect\./)
-})
-
-test('R4 同一 case 连跑 2 次：两次都是 fresh db，库路径不同', { skip: SKIP_MODEL }, async (t) => {
-  const tree = makeCaseTree(t, { cases: [MINIMAL], routes: [] })
-  const logs = []
-  const first = await runCase(MINIMAL, { root: ROOT, fixturesDir: tree.fixturesDir, tempRoot: tree.tempRoot, onLog: (line) => logs.push(line) })
-  const second = await runCase(MINIMAL, { root: ROOT, fixturesDir: tree.fixturesDir, tempRoot: tree.tempRoot, onLog: (line) => logs.push(line) })
-
-  assert.notEqual(first.dbPath, second.dbPath)
-  assert.notEqual(first.conversationId, second.conversationId, '两次运行各自经 N10 新建产品会话')
-  assert.equal(logs.filter((line) => line.includes('fresh db')).length, 2)
-  assert.equal(first.freshDb && second.freshDb, true)
-  // keepTemp=false 时临时目录已删：下一次绝不会读到上一次的库。
-  assert.equal(existsSync(dirname(first.dbPath)), false, 'keepTemp=false 时临时库目录必须删掉')
-})
-
-test('R5 --concurrency 2 与 1 的结果集一致', { skip: SKIP_MODEL }, async (t) => {
-  const specs = [MINIMAL, { ...MINIMAL, id: 'r-min-2' }]
-  const tree = makeCaseTree(t, { cases: specs, routes: [] })
-  const serial = await runSuite(specs, { root: ROOT, fixturesDir: tree.fixturesDir, tempRoot: tree.tempRoot, concurrency: 1 })
-  const parallel = await runSuite(specs, { root: ROOT, fixturesDir: tree.fixturesDir, tempRoot: join(tree.tempRoot, 'p'), concurrency: 2 })
-
-  const shape = (results) => results.map((result) => `${result.id}:${result.passed}`).sort()
-  assert.deepEqual(shape(parallel), shape(serial))
-})
-
 test('R6 server 起不来 → 抛错且带 stderr 尾部（夹具进程，不依赖 dist）', async (t) => {
   const logDir = mkdtempSync(join(tmpdir(), 'lodestar-start-fail-'))
   t.after(() => rmSync(logDir, { recursive: true, force: true }))
@@ -633,26 +521,93 @@ test('R7 metrics 四个数都在（成功率 0/1 也算）', () => {
   assert.equal(empty.passRate, 0)
 })
 
-test('R7b CLI --fast 写出含 metrics 与 cases 的报告 JSON，exit 0', { skip: SKIP_MODEL }, async (t) => {
-  const tree = makeCaseTree(t, { cases: [MINIMAL], routes: [] })
-  const cli = spawnSync(process.execPath, [join(ROOT, 'scripts/eval.mjs'), '--fast', '--cases', tree.casesDir, '--only', 'r-min', '--concurrency', '1'], {
-    cwd: ROOT,
-    encoding: 'utf8',
-    env: { ...process.env },
-    timeout: 240_000,
-  })
-  assert.equal(cli.status, 0, `${cli.stdout}\n${cli.stderr}`)
+test('offline selftest guard excludes live suite and forbids real server even with model env set', async (t) => {
+  const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'))
+  const offlineScript = pkg.scripts['eval:selftest']
+  const liveScript = pkg.scripts['eval:selftest:live']
+  assert.equal(typeof offlineScript, 'string')
+  assert.equal(typeof liveScript, 'string')
+  assert.match(offlineScript, /scripts\/test\/\*\*\/\*\.test\.mjs/)
+  assert.doesNotMatch(offlineScript, /eval-runner\.live\.mjs/)
+  assert.match(liveScript, /eval-runner\.live\.mjs/)
+  assert.equal('scripts/test/eval-runner.live.mjs'.endsWith('.test.mjs'), false)
 
-  const match = /汇总已写入 (.+\.json)/.exec(cli.stdout)
-  assert.ok(match, cli.stdout)
-  t.after(() => rmSync(match[1], { force: true }))
-  const report = JSON.parse(readFileSync(match[1], 'utf8'))
-  assert.equal(report.headSha.length > 0, true)
-  assert.equal(typeof report.buildAt, 'string')
-  assert.equal(report.metrics.total, 1)
-  assert.equal(report.metrics.passed, 1)
-  assert.equal(report.metrics.failed, 0)
-  assert.equal(report.metrics.passRate, 1)
-  assert.equal(report.cases[0].passed, true)
-  assert.equal(statSync(match[1]).size > 100, true)
+  const offlineSource = readFileSync(fileURLToPath(import.meta.url), 'utf8')
+  const forbiddenEnvAccess = new RegExp(['env\\.ps1', ['ENV', 'FILE'].join('_'), ['load', 'Eval', 'Env'].join('')].join('|'))
+  assert.doesNotMatch(offlineSource, forbiddenEnvAccess, '默认离线测试不得加载真机环境或启动真机')
+  assert.equal(process.env.LODESTAR_EVAL_SELFTEST_OFFLINE, '1')
+
+  const previousModel = { MODEL_BASE_URL: process.env.MODEL_BASE_URL, MODEL_API_KEY: process.env.MODEL_API_KEY, MODEL_ID: process.env.MODEL_ID }
+  t.after(() => {
+    for (const [name, value] of Object.entries(previousModel)) {
+      if (value === undefined) delete process.env[name]
+      else process.env[name] = value
+    }
+  })
+  process.env.MODEL_BASE_URL = 'http://127.0.0.1:1/v1'
+  process.env.MODEL_API_KEY = 'dummy'
+  process.env.MODEL_ID = 'dummy'
+  const model = { MODEL_BASE_URL: 'http://127.0.0.1:1/v1', MODEL_API_KEY: 'dummy', MODEL_ID: 'dummy' }
+  const tempRoot = mkdtempSync(join(tmpdir(), 'lodestar-offline-guard-'))
+  t.after(() => rmSync(tempRoot, { recursive: true, force: true }))
+
+  await assert.rejects(() => startServer({ root: ROOT, caseId: 'offline-guard', tempRoot, stubUrl: 'http://127.0.0.1:1', model }), /offline selftest guard/)
+  await assert.rejects(
+    () =>
+      startServer({
+        root: ROOT,
+        caseId: 'offline-guard-explicit',
+        tempRoot,
+        entry: 'apps/server/dist/main.js',
+        stubUrl: 'http://127.0.0.1:1',
+        model,
+      }),
+    /offline selftest guard/
+  )
+  assert.deepEqual(readdirSync(tempRoot), [])
+})
+
+test('isolated selftest report paths require a unique tag and cleanup never removes formal eval reports', (t) => {
+  const liveSource = readFileSync(join(ROOT, 'scripts/test/eval-runner.live.mjs'), 'utf8')
+  assert.match(liveSource, /'--tag',\s*tag/)
+  assert.match(liveSource, /assertIsolatedSelftestReportPath\(match\[1\], \{ root: ROOT, tag \}\)/)
+  assert.match(liveSource, /removeIsolatedSelftestReport\(reportPath, \{ root: ROOT, tag \}\)/)
+
+  const tempRoot = mkdtempSync(join(tmpdir(), 'lodestar-report-isolation-'))
+  t.after(() => rmSync(tempRoot, { recursive: true, force: true }))
+  const day = '2026-12-20'
+  const sha = '435eef0'
+  const mode = 'fast'
+  const tagA = createSelftestReportTag({ pid: 4242, now: 1000, nonce: 'aa' })
+  const tagB = createSelftestReportTag({ pid: 4242, now: 1000, nonce: 'bb' })
+  assert.notEqual(tagA, tagB)
+  assert.match(tagA, /^selftest-4242-1000-[0-9a-f]+$/)
+
+  const formalPath = buildEvalReportPath({ root: tempRoot, day, sha, mode })
+  const isolatedA = buildEvalReportPath({ root: tempRoot, day, sha, mode, tag: tagA })
+  const isolatedB = buildEvalReportPath({ root: tempRoot, day, sha, mode, tag: tagB })
+  assert.notEqual(isolatedA, formalPath)
+  assert.notEqual(isolatedA, isolatedB)
+  assert.equal(formalPath.endsWith(`${day}-${sha}-${mode}.json`), true)
+  assert.equal(isolatedA.endsWith(`${day}-${sha}-${mode}-${tagA}.json`), true)
+  assert.equal(isolatedB.endsWith(`${day}-${sha}-${mode}-${tagB}.json`), true)
+
+  mkdirSync(join(tempRoot, '.local', 'task', 'evals'), { recursive: true })
+  writeFileSync(formalPath, '{"formal":true}', 'utf8')
+  writeFileSync(isolatedA, '{"isolated":true}', 'utf8')
+  writeFileSync(isolatedB, '{"isolated":true}', 'utf8')
+
+  assert.equal(assertIsolatedSelftestReportPath(isolatedA, { root: tempRoot, tag: tagA }), resolve(isolatedA))
+  assert.throws(() => assertIsolatedSelftestReportPath(formalPath, { root: tempRoot, tag: tagA }), /refusing report path/)
+  assert.throws(() => assertIsolatedSelftestReportPath(isolatedB, { root: tempRoot, tag: tagA }), /refusing report path/)
+  assert.throws(() => removeIsolatedSelftestReport(formalPath, { root: tempRoot, tag: tagA }), /refusing report path/)
+  assert.throws(() => removeIsolatedSelftestReport(isolatedB, { root: tempRoot, tag: tagA }), /refusing report path/)
+  assert.equal(existsSync(formalPath), true, 'formal fast report must never be deleted')
+  assert.equal(existsSync(isolatedB), true, 'another selftest report must never be deleted')
+
+  removeIsolatedSelftestReport(isolatedA, { root: tempRoot, tag: tagA })
+  assert.equal(existsSync(isolatedA), false)
+  assert.equal(existsSync(formalPath), true)
+  assert.equal(readFileSync(formalPath, 'utf8'), '{"formal":true}')
+  assert.equal(existsSync(isolatedB), true)
 })
