@@ -125,6 +125,12 @@ import type {
   Transport,
   TransportRequest,
   TransportResponse,
+  UiCommand,
+  UiCommandDraft,
+  UiCommandSink,
+  UiCommandSinkResult,
+  UiCommandSinkUnavailableReason,
+  UiToolKind,
   UserInputEntry,
   UserInputEntryInput,
   UncoveredBinding,
@@ -263,6 +269,12 @@ function describeSurface(input: {
   transport?: Transport
   transportrequest?: TransportRequest
   transportresponse?: TransportResponse
+  uicommand?: UiCommand
+  uicommanddraft?: UiCommandDraft
+  uicommandsink?: UiCommandSink
+  uicommandsinkresult?: UiCommandSinkResult
+  uicommandsinkunavailablereason?: UiCommandSinkUnavailableReason
+  uitoolkind?: UiToolKind
   userinputentry?: UserInputEntry
   userinputentryinput?: UserInputEntryInput
   uncoveredbinding?: UncoveredBinding
@@ -307,6 +319,8 @@ describe('package export surface', () => {
       'TOOL_RESULT_OUTCOMES',
       'TOOL_RESULT_TEXT_MAX_BYTES',
       'ToolRegistry',
+      'UI_COMMAND_ISSUED_TEXT',
+      'UI_TOOL_KINDS',
       'USER_INPUT_MAX_CHARS',
       'applyExtract',
       'applyMapping',
@@ -337,6 +351,8 @@ describe('package export surface', () => {
       'endpointLabel',
       'fillPath',
       'hashInput',
+      'isUiCommand',
+      'isUiToolKind',
       'issueOperationProofForApprovedOperation',
       'mapValue',
       'measureProjectionMessagesBytes',
@@ -489,12 +505,18 @@ describe('package export surface', () => {
       'transport',
       'transportrequest',
       'transportresponse',
+      'uicommand',
+      'uicommanddraft',
+      'uicommandsink',
+      'uicommandsinkresult',
+      'uicommandsinkunavailablereason',
+      'uitoolkind',
       'uncoveredbinding',
       'verifyoperationprooffordispatchinput',
       'userinputentry',
       'userinputentryinput',
     ]
-    expect(known).toHaveLength(123)
+    expect(known).toHaveLength(129)
   })
 
   it('keeps endpointKey out of the package root', () => {

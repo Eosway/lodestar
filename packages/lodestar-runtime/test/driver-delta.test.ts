@@ -21,6 +21,15 @@ import {
 const CONVERSATION = 'conv-w3d'
 const CREATED_AT = '2026-12-18T00:00:00.000Z'
 
+type MessageDeltaFrame = Extract<TransientDeltaFrame, { type: 'message.delta' }>
+
+function messageDeltas(frames: readonly TransientDeltaFrame[]): MessageDeltaFrame[] {
+  for (const frame of frames) {
+    if (frame.type !== 'message.delta') throw new Error(`expected message.delta, got ${frame.type}`)
+  }
+  return frames as MessageDeltaFrame[]
+}
+
 const ZERO_USAGE = {
   input: 0,
   output: 0,
@@ -203,10 +212,11 @@ describe('AgentSliceDriver transient delta observation port (W3d)', () => {
 
     expect(result.status).toBe('turn')
     expect(result.deltaObserverErrors).toBe(0)
-    expect(frames.map((frame) => frame.text)).toStrictEqual(['Hel', 'lo', '!'])
-    const messageId = frames[0]!.messageId
+    const deltas = messageDeltas(frames)
+    expect(deltas.map((frame) => frame.text)).toStrictEqual(['Hel', 'lo', '!'])
+    const messageId = deltas[0]!.messageId
     expect(messageId).toMatch(/^run_delta_1:attempt-7:message:\d+:1$/)
-    for (const frame of frames) {
+    for (const frame of deltas) {
       expect(frame).toStrictEqual({
         v: 2,
         type: 'message.delta',
@@ -249,15 +259,16 @@ describe('AgentSliceDriver transient delta observation port (W3d)', () => {
     const plain = await plainHarness.driver.run(baseRun(plainHarness, snapshot, stream()))
 
     expect(observedFrames).toHaveLength(2)
-    expect(observedFrames[0]!.messageId).toMatch(/^run_delta_2:message:\d+:1$/)
-    expect(observedFrames[0]).toStrictEqual({
+    const observedDeltas = messageDeltas(observedFrames)
+    expect(observedDeltas[0]!.messageId).toMatch(/^run_delta_2:message:\d+:1$/)
+    expect(observedDeltas[0]).toStrictEqual({
       v: 2,
       type: 'message.delta',
       runId: 'run_delta_2',
-      messageId: observedFrames[0]!.messageId,
+      messageId: observedDeltas[0]!.messageId,
       text: 'A',
     })
-    expect(Object.keys(observedFrames[0]!)).toStrictEqual(['v', 'type', 'runId', 'messageId', 'text'])
+    expect(Object.keys(observedDeltas[0]!)).toStrictEqual(['v', 'type', 'runId', 'messageId', 'text'])
     expect(observed.deltaObserverErrors).toBe(0)
     expect('deltaObserverErrors' in plain).toBe(false)
     expect(observedHarness.facts).toStrictEqual(plainHarness.facts)
@@ -303,6 +314,7 @@ describe('AgentSliceDriver transient delta observation port (W3d)', () => {
       runId: 'run_delta_3',
       deltaObserver: {
         onDelta(frame) {
+          if (frame.type !== 'message.delta') throw new Error('expected message.delta')
           observedTexts.push(frame.text)
           throw new Error('observer_down_canary')
         },
@@ -355,7 +367,7 @@ describe('AgentSliceDriver transient delta observation port (W3d)', () => {
     expect(result.toolBatch?.disposition).toBe('auto_executed')
     expect(h.dispatcherCalls).toHaveLength(1)
     expect(framesDuringDispatch).toBe(1)
-    expect(frames.map((frame) => frame.text)).toStrictEqual(['Checking.'])
+    expect(messageDeltas(frames).map((frame) => frame.text)).toStrictEqual(['Checking.'])
     expect(result.assistant?.text).toBe('Checking.')
     expect(h.facts.map((fact) => fact.type)).toStrictEqual(['model_request', 'assistant_message', 'tool_batch'])
     expect(result.requests).toHaveLength(1)
@@ -381,8 +393,9 @@ describe('AgentSliceDriver transient delta observation port (W3d)', () => {
 
     expect(result.status).toBe('turn')
     expect(frames).toHaveLength(3)
-    expect(frames.map((frame) => frame.messageId)).toStrictEqual([assistantEntryId, assistantEntryId, assistantEntryId])
-    for (const frame of frames) {
+    const deltaFrames = messageDeltas(frames)
+    expect(deltaFrames.map((frame) => frame.messageId)).toStrictEqual([assistantEntryId, assistantEntryId, assistantEntryId])
+    for (const frame of deltaFrames) {
       expect(frame.messageId).toBe(assistantEntryId)
       expect(frame.runId).toBe('run_delta_5')
       expect(frame.attemptId).toBe('attempt-9')
@@ -413,8 +426,8 @@ describe('AgentSliceDriver transient delta observation port (W3d)', () => {
 
     expect(first.status).toBe('turn')
     expect(second.status).toBe('turn')
-    const firstIds = new Set(firstFrames.map((frame) => frame.messageId))
-    const secondIds = new Set(secondFrames.map((frame) => frame.messageId))
+    const firstIds = new Set(messageDeltas(firstFrames).map((frame) => frame.messageId))
+    const secondIds = new Set(messageDeltas(secondFrames).map((frame) => frame.messageId))
     expect(firstIds.size).toBe(1)
     expect(secondIds.size).toBe(1)
     expect([...firstIds][0]).toMatch(/^run_delta_same:attempt-same:message:\d+:1$/)
@@ -448,6 +461,6 @@ describe('AgentSliceDriver transient delta observation port (W3d)', () => {
       deltaObserver: { onDelta: (frame) => frames.push(frame) },
     })
     expect(result.status).toBe('turn')
-    expect(frames.map((frame) => frame.messageId)).toStrictEqual([maxLengthId])
+    expect(messageDeltas(frames).map((frame) => frame.messageId)).toStrictEqual([maxLengthId])
   })
 })

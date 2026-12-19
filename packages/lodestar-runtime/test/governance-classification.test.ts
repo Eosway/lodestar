@@ -102,21 +102,23 @@ describe('businessFailure declaration validation (E7/R-c)', () => {
 })
 
 describe('E1/E7 dispatch classification table (decision 60 R-c)', () => {
-  it('classifies success arms, including frontend ui.navigate', () => {
+  it('classifies success arms, including the three frontend UI kinds', () => {
     expect(classifyToolDispatchOutcome({ toolKind: 'business.query', result: { ok: true } })).toEqual({
       outcome: 'succeeded',
       outbound: true,
       basis: 'tool_success',
     })
-    expect(classifyToolDispatchOutcome({ toolKind: 'ui.navigate', result: { ok: true } })).toEqual({
-      outcome: 'succeeded',
-      outbound: true,
-      basis: 'frontend_dispatched',
-    })
+    for (const toolKind of ['ui.location', 'ui.target', 'ui.notice'] as const) {
+      expect(classifyToolDispatchOutcome({ toolKind, result: { ok: true } })).toEqual({
+        outcome: 'succeeded',
+        outbound: true,
+        basis: 'frontend_dispatched',
+      })
+    }
   })
 
   it('keeps deterministic pre-outbound failures as not_dispatched for reads and writes', () => {
-    for (const toolKind of ['business.query', 'business.command', 'device.command', 'ui.navigate'] as const) {
+    for (const toolKind of ['business.query', 'business.command', 'device.command', 'ui.location', 'ui.target', 'ui.notice'] as const) {
       expect(
         classifyToolDispatchOutcome({
           toolKind,
@@ -124,6 +126,23 @@ describe('E1/E7 dispatch classification table (decision 60 R-c)', () => {
           evidence: { outbound: false, code: 'PERMISSION_DENIED', reason: 'PERMISSION_DENIED' },
         })
       ).toEqual({ outcome: 'not_dispatched', outbound: false, code: 'PERMISSION_DENIED', reason: 'PERMISSION_DENIED' })
+    }
+  })
+
+  it('keeps every UI failure un-dispatched even when evidence claims outbound', () => {
+    for (const toolKind of ['ui.location', 'ui.target', 'ui.notice'] as const) {
+      expect(
+        classifyToolDispatchOutcome({
+          toolKind,
+          result: { ok: false, code: 'PRECONDITION_FAILED', reason: 'ui_consumer_unavailable' },
+          evidence: { outbound: true, code: 'PRECONDITION_FAILED', reason: 'ui_consumer_unavailable' },
+        })
+      ).toEqual({
+        outcome: 'not_dispatched',
+        outbound: false,
+        code: 'PRECONDITION_FAILED',
+        reason: 'ui_consumer_unavailable',
+      })
     }
   })
 

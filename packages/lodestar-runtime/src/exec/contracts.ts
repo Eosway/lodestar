@@ -1,11 +1,12 @@
 import type { Actor } from '@eosway/lodestar-core'
-import type { ErrorCode, Granularity, ToolChartPayload, UiNavigatePayload } from '@eosway/lodestar-spec'
+import type { ErrorCode, Granularity, ToolChartPayload } from '@eosway/lodestar-spec'
 
 import type { AuditSink } from '../audit.js'
 import type { OperationProofBinding, OperationProofToken } from '../governance/proof.js'
 import type { ToolRegistry } from '../registry.js'
 import type { Transport } from '../transport.js'
 import type { TaskStatus } from './policy.js'
+import type { UiCommandSink } from './ui.js'
 
 /**
  * @internal 每次 run 一个计数器；runTool 每次调用递增一次。不是 spec/client/vue 公开 DTO。
@@ -39,8 +40,16 @@ export interface RuntimeContext {
   readonly maxToolCalls?: number
   /** @internal 瞬态确认密钥；仅用于 v2 proof 验签，不落日志/事件/审计/公开投影。 */
   readonly confirmationSecret?: string
-  /** 前端平面出口：`ui.navigate` 产出的界面执行指令。 */
-  readonly navigate?: (payload: UiNavigatePayload) => void
+  /**
+   * @internal 本次执行的规范工具调用标识；只用于内部命令/回执关联，
+   * 不参与授权、幂等或 proof；缺省表示宿主内部操作未提供，绝不合成。
+   */
+  readonly toolCallId?: string
+  /**
+   * @internal UI 命令 sink：只产出待提交的内部命令，不直接外发/不写 store/SSE。
+   * 缺省时 UI 工具一律确定性失败（PRECONDITION_FAILED / ui_sink_unavailable）。
+   */
+  readonly uiSink?: UiCommandSink
   /** 本次运行允许跳转的页面白名单（只放 path）。 */
   readonly routes?: readonly string[]
 }

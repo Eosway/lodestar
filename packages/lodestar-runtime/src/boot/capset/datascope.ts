@@ -104,7 +104,7 @@ function uncoveredOf(
   return (
     bindingEndpoints(bindings)
       // 前端平面没有出站请求：`request.path` 只是个占位，用来让装载器把工具与 binding 对上。
-      // 把它算进去，`require` 策略下每个 `ui.navigate` 都会要求一份根本不存在的 source。
+      // 把它算进去，`require` 策略下每个 UI 工具都会要求一份根本不存在的 source。
       .filter((binding) => !binding.tools.every((tool) => frontendTools.has(tool)))
       .filter((binding) => !declared.has(scopeKey(binding.method, binding.path)))
       .map((binding) => {

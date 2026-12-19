@@ -23,6 +23,7 @@ import {
   type ProjectionConfig,
   type ProjectionSnapshot,
   type SessionEntry,
+  UI_COMMAND_ISSUED_TEXT,
   type UserInputEntry,
 } from '../src/index.js'
 
@@ -612,6 +613,47 @@ describe('AgentSliceDriver port contract (D4)', () => {
     expect(dispatcherCalled).toBe(false)
     expect(h.facts.map((fact) => fact.type)).toStrictEqual(['model_request'])
     expect(h.terminals).toStrictEqual([])
+  })
+})
+
+describe('UI internal command model text (v41-ui-runtime)', () => {
+  const uiCommand = {
+    command: 'navigate',
+    operationId: 'op-ui',
+    toolCallId: 'call-ui',
+    route: '/devices/P-01',
+  } as const
+  const boundary = createAutoToolBoundary((call) => ({
+    operationId: 'op-ui',
+    inputVersion: 1,
+    caller: 'agent_slice',
+    toolCallId: call.toolCallId,
+  }))
+
+  it('renders the fixed issued text instead of serializing internal UI command data', async () => {
+    const snapshot = snapshotOf([userEntry(1, 'Open the device page')])
+    const h = harness(snapshot, async (request) => succeededFor(request, uiCommand))
+    const result = await h.run(boundary, [{ kind: 'message', content: [toolCallBlock('call-ui', 'device.get', { sn: 'P-01' })], stopReason: 'toolUse' }])
+    expect(result.toolBatch?.results[0]?.modelText).toBe(UI_COMMAND_ISSUED_TEXT)
+    expect(JSON.stringify(result.toolBatch?.results[0]?.modelText)).not.toContain('/devices/P-01')
+    const executed = result.toolBatch?.results[0]
+    expect(executed?.result.outcome).toBe('succeeded')
+    if (executed?.result.outcome === 'succeeded') expect(executed.result.data).toStrictEqual(uiCommand)
+    expect(executed?.isError).toBe(false)
+  })
+
+  it('prefers explicit non-empty modelText on generic results and rejects empty modelText', async () => {
+    const snapshot = snapshotOf([userEntry(1, 'Query the device')])
+    const h = harness(snapshot, async (request) => ({
+      ...succeededFor(request, { status: 'running' }),
+      modelText: 'device is running',
+    }))
+    const result = await h.run(boundary, [{ kind: 'message', content: [toolCallBlock('call-ui', 'device.get', { sn: 'P-01' })], stopReason: 'toolUse' }])
+    expect(result.toolBatch?.results[0]?.modelText).toBe('device is running')
+
+    const request: OperationDispatchRequest = { operationId: 'op-ui', inputVersion: 1, caller: 'agent_slice' }
+    expect(() => assertOperationDispatchResult({ ...succeededFor(request, { ok: true }), modelText: '' }, request)).toThrowError(AgentSliceContractError)
+    expect(assertOperationDispatchResult({ ...succeededFor(request, { ok: true }), modelText: 'stable' }, request).modelText).toBe('stable')
   })
 })
 

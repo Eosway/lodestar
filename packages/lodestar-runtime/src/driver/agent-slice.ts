@@ -3,6 +3,7 @@ import { getCurrentSystemPrompt, getCurrentTools } from '@earendil-works/pi-ai'
 import type { Api, AssistantMessage, Message, Model, Tool, TranscriptContext } from '@earendil-works/pi-ai'
 import { ERROR_CODES, type ErrorCode, type ToolChartPayload, type TransientDeltaFrame } from '@eosway/lodestar-spec'
 
+import { isUiCommand, UI_COMMAND_ISSUED_TEXT } from '../exec/ui.js'
 import type { AssistantPrivateState, ProjectionSnapshot } from '../session/index.js'
 
 /**
@@ -33,6 +34,8 @@ export type OperationDispatchResult =
       readonly elapsedMs: number
       readonly waitMs: number
       readonly auditId: string
+      /** 可选：server 为 UI/恢复路径提供的固定模型可见文本；不携带内部命令字段。 */
+      readonly modelText?: string
     }
   | {
       readonly outcome: 'failed'
@@ -46,6 +49,7 @@ export type OperationDispatchResult =
       readonly elapsedMs: number
       readonly waitMs: number
       readonly auditId?: string
+      readonly modelText?: string
     }
   | {
       readonly outcome: 'unknown'
@@ -56,6 +60,7 @@ export type OperationDispatchResult =
       readonly details?: Record<string, unknown>
       readonly elapsedMs: number
       readonly auditId?: string
+      readonly modelText?: string
     }
   | {
       readonly outcome: 'not_dispatched'
@@ -66,6 +71,7 @@ export type OperationDispatchResult =
       readonly code: ErrorCode
       readonly reason: string
       readonly details?: Record<string, unknown>
+      readonly modelText?: string
     }
 
 export interface OperationDispatchPort {
@@ -285,10 +291,10 @@ const REQUEST_KEYS = new Set(['operationId', 'inputVersion', 'caller', 'toolCall
 const UNKNOWN_RESULT_REASONS = new Set(['transport_lost', 'recovery_unconfirmed', 'response_unverifiable'])
 const ERROR_CODE_SET = new Set<string>(ERROR_CODES)
 const RESULT_ARM_ALLOWED_KEYS: Record<OperationDispatchResult['outcome'], ReadonlySet<string>> = {
-  succeeded: new Set(['outcome', 'operationId', 'inputVersion', 'outbound', 'data', 'chart', 'elapsedMs', 'waitMs', 'auditId']),
-  failed: new Set(['outcome', 'operationId', 'inputVersion', 'outbound', 'code', 'reason', 'details', 'elapsedMs', 'waitMs', 'auditId']),
-  unknown: new Set(['outcome', 'operationId', 'inputVersion', 'outbound', 'reason', 'details', 'elapsedMs', 'auditId']),
-  not_dispatched: new Set(['outcome', 'operationId', 'inputVersion', 'outbound', 'code', 'reason', 'details']),
+  succeeded: new Set(['outcome', 'operationId', 'inputVersion', 'outbound', 'data', 'chart', 'elapsedMs', 'waitMs', 'auditId', 'modelText']),
+  failed: new Set(['outcome', 'operationId', 'inputVersion', 'outbound', 'code', 'reason', 'details', 'elapsedMs', 'waitMs', 'auditId', 'modelText']),
+  unknown: new Set(['outcome', 'operationId', 'inputVersion', 'outbound', 'reason', 'details', 'elapsedMs', 'auditId', 'modelText']),
+  not_dispatched: new Set(['outcome', 'operationId', 'inputVersion', 'outbound', 'code', 'reason', 'details', 'modelText']),
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -380,6 +386,9 @@ export function assertOperationDispatchResult(
   if (request !== undefined && (operationId !== request.operationId || inputVersion !== request.inputVersion)) {
     throw new AgentSliceContractError('dispatch_result_contract_violation', 'dispatch result keys do not match the dispatched request')
   }
+  if (!isOptionalNonEmptyString(candidate.modelText)) {
+    throw new AgentSliceContractError('dispatch_result_contract_violation', 'modelText must be a non-empty string when present')
+  }
   switch (outcome) {
     case 'succeeded': {
       assertResultArmKeys(candidate, outcome)
@@ -446,6 +455,9 @@ export function assertOperationDispatchResult(
 
 function renderToolOutcomeText(result: OperationDispatchResult): string {
   if (result.outcome === 'succeeded') {
+    // UI 内部命令数据绝不直接回显给模型：成功只表示命令已发出，无页面效果 ACK。
+    if (result.modelText !== undefined) return result.modelText
+    if (isUiCommand(result.data)) return UI_COMMAND_ISSUED_TEXT
     if (typeof result.data === 'string') return result.data
     try {
       return JSON.stringify(result.data ?? null)
@@ -453,6 +465,7 @@ function renderToolOutcomeText(result: OperationDispatchResult): string {
       return 'null'
     }
   }
+  if (result.modelText !== undefined) return result.modelText
   const payload: Record<string, unknown> = {
     outcome: result.outcome,
     outbound: result.outbound,

@@ -2,11 +2,14 @@ import { safeAssertion, type Assertion } from '@eosway/lodestar-core'
 import { isWriteKind, type ErrorCode, type ToolKind } from '@eosway/lodestar-spec'
 
 import type { BusinessFailureDeclaration } from '@eosway/lodestar-capset'
+import { isUiToolKind } from '../exec/ui.js'
 
 /**
  * E1 / E7 / R-c 分发分类：写操作只有在命中声明的明确业务失败证据时才可 `failed(outbound:true)`；
  * 其余已出站写失败一律 `unknown(outbound:true)`，未出站走 `not_dispatched(outbound:false)`。
  * 读操作无副作用，已出站失败仍按确定失败分类（不进入写保护 unknown 分支）。
+ * UI 三 kind 不出站：成功 basis 为 `frontend_dispatched`，任何失败（即使 evidence 标了 outbound）
+ * 都必须落 `not_dispatched(outbound:false)`，绝不进入 read_failure / unknown。
  */
 
 export type BusinessFailureDeclarationProblem =
@@ -125,11 +128,14 @@ export function classifyToolDispatchOutcome(input: ToolDispatchClassificationInp
     return {
       outcome: 'succeeded',
       outbound: true,
-      basis: input.toolKind === 'ui.navigate' ? 'frontend_dispatched' : 'tool_success',
+      basis: isUiToolKind(input.toolKind) ? 'frontend_dispatched' : 'tool_success',
     }
   }
 
   const evidence = (input as Extract<ToolDispatchClassificationInput, { result: { ok: false } }>).evidence
+  if (isUiToolKind(input.toolKind)) {
+    return { outcome: 'not_dispatched', outbound: false, code: evidence.code, reason: evidence.reason }
+  }
   if (!evidence.outbound) {
     return { outcome: 'not_dispatched', outbound: false, code: evidence.code, reason: evidence.reason }
   }

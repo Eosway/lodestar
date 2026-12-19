@@ -51,7 +51,7 @@ export function compileCapset(files: CapsetFiles, schemas: SchemaSet, options: C
 
   const manifest = files.manifest as AssetManifest
   // 前端平面的工具不出站，它们的 binding 路径只是占位；盘点时要先把这些工具名摘出去，
-  // 否则 `require` 策略会要求为每个 `ui.navigate` 声明一份不存在的 source。
+  // 否则 `require` 策略会要求为每个 UI 工具声明一份不存在的 source。
   const frontendTools = new Set(
     Object.values(files.tools)
       .filter((raw): raw is Record<string, unknown> => typeof raw === 'object' && raw !== null)

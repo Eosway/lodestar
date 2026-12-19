@@ -1,5 +1,5 @@
 import { authorize, safeAssertion } from '@eosway/lodestar-core'
-import { describeError, ERROR_HTTP_STATUS, isWriteKind, type ErrorCode, type UiNavigatePayload } from '@eosway/lodestar-spec'
+import { describeError, ERROR_HTTP_STATUS, isWriteKind, type ErrorCode } from '@eosway/lodestar-spec'
 
 import { hashInput } from '../audit.js'
 import { confirmationArgsDigest, confirmationSecretProblem } from '../confirmation.js'
@@ -18,27 +18,8 @@ import { auditHead, auditTail, recordFailure } from './record.js'
 import { buildRequest } from './request.js'
 import { retryableCodesOf } from './retry.js'
 import { sampleInput, sampleOutput, withRedactFlag } from './samples.js'
+import { isUiToolKind, validateUiDraft, type UiCommand } from './ui.js'
 import { verify } from './verify.js'
-
-/**
- * 把 `ui.navigate` 的 query 参数收成可序列化的键值对。
- *
- * `undefined` 表示「没传」，返回 `undefined` 是「形状不对」——两者必须分开：没传就不出现
- * `query` 键，传了却不合法则整条调用失败。把对象塞进 URL 会变成 `[object Object]`，
- * 面板拿到的是一个能跳但参数全错的地址，比报错难查得多。
- */
-function navigateQuery(value: unknown): Record<string, string | number> | undefined {
-  if (value === undefined) return undefined
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined
-
-  const query: Record<string, string | number> = {}
-  for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
-    if (typeof item === 'string') query[key] = item
-    else if (typeof item === 'number' && Number.isFinite(item)) query[key] = item
-    else return undefined
-  }
-  return query
-}
 
 /**
  * 这个 `Content-Type` 是不是 JSON 家族。
@@ -91,11 +72,9 @@ export function precheckCall(ctx: RuntimeContext, call: { tool: string; args: Re
   if (!tool) return { ok: false, code: 'NOT_FOUND', reason: 'TOOL_NOT_FOUND' }
 
   if (tool.manifest.executionPlane !== 'backend') {
-    // 按 **kind** 白名单放行，不按 `executionPlane` 字段本身放行：目前只有 `ui.navigate` 认识
-    // 「交给前端执行」这件事。将来别的 frontend kind 要进来，必须显式改这里一行——
-    // 用 `plane === 'frontend'` 当通行证等于宣布「任何声明成 frontend 的工具都能跑」，
-    // 而声明是资产写的，不是运行时校验过的能力。
-    if (tool.manifest.kind !== 'ui.navigate') {
+    // 按 **kind** 白名单放行，不按 `executionPlane` 字段本身放行：只认识三个 UI kind，
+    // 且它们必须声明为 frontend 平面。声明是资产写的，不是运行时校验过的能力。
+    if (!isUiToolKind(tool.manifest.kind) || tool.manifest.executionPlane !== 'frontend') {
       return {
         ok: false,
         tool,
@@ -103,6 +82,14 @@ export function precheckCall(ctx: RuntimeContext, call: { tool: string; args: Re
         reason: 'EXECUTION_PLANE_NOT_SUPPORTED',
         details: { plane: tool.manifest.executionPlane },
       }
+    }
+  } else if (isUiToolKind(tool.manifest.kind)) {
+    return {
+      ok: false,
+      tool,
+      code: 'PRECONDITION_FAILED',
+      reason: 'EXECUTION_PLANE_NOT_SUPPORTED',
+      details: { plane: tool.manifest.executionPlane },
     }
   }
 
@@ -121,18 +108,14 @@ export function precheckCall(ctx: RuntimeContext, call: { tool: string; args: Re
 
   const inputCheck = tool.validateInput?.(call.args)
   if (inputCheck !== undefined && !inputCheck.ok) {
-    // 缺参清单单独透传：面板要按它出填表卡，模型要按它补参。没有缺参时连键都不给
-    // ——`missingArgs: []` 会被读成「查过了，没缺」，与「这次失败不是缺参」是两件事。
-    // 键名是 `missingArgs` 而不是 `missing`：`details.missing` 已经是授权层「缺的权限名」的口径
-    // （`packages/lodestar-core/src/authorize.ts:35`），同名会让翻译层把权限名当成缺的入参
-    // （0.3.7 线上事故：权限被拒被报成缺参，`run.end.needsInput: true`）。
-    const missingArgs = inputCheck.missing
+    // 结构化 errors 与 missing 一一透传；missing 恒为数组（pinned by v41-input-validator）。
+    // 键名保持 `missingArgs`，与授权层 `details.missing`（缺的权限名）区分。
     return {
       ok: false,
       tool,
       code: 'INVALID_ARGUMENT',
       reason: 'INPUT_SCHEMA_VIOLATION',
-      details: { errors: inputCheck.errors, ...(missingArgs === undefined ? {} : { missingArgs }) },
+      details: { errors: inputCheck.errors, missingArgs: inputCheck.missing },
     }
   }
 
@@ -269,41 +252,65 @@ export async function runTool(ctx: RuntimeContext, call: ToolCall): Promise<Tool
     }
 
     // 前端平面在这里与后端分手：上面那一段（授权、组合、入参、确认、幂等）两边同路，
-    // 下面每一行都是「准备把请求发出去」。前端平面不出站、不核验，产出的是给界面执行的指令。
+    // 下面每一行都是「准备把请求发出去」。UI 三 kind 不出站、不核验，只产出等待 server
+    // 结算后持久化/发布的内部命令；参数语义只在本分支（经 UI 校验器）执法。
     if (tool.manifest.executionPlane === 'frontend') {
-      const route = call.args.route
-      if (typeof route !== 'string' || route.length === 0) {
-        return fail(tool, 'INVALID_ARGUMENT', 'NAVIGATE_ROUTE_MISSING', { tool: tool.manifest.name })
+      const callToolCallId = call.toolCallId !== undefined && call.toolCallId.length > 0 ? call.toolCallId : undefined
+      const contextToolCallId = ctx.toolCallId !== undefined && ctx.toolCallId.length > 0 ? ctx.toolCallId : undefined
+      const inputToolCallId = callToolCallId ?? contextToolCallId
+      const validated = validateUiDraft(tool, call.args, ctx.routes, inputToolCallId)
+      if (!validated.ok) {
+        // 失败详情只带工具名，不回显 route/query/target/text 原文或 secret。
+        return fail(tool, validated.code, validated.reason, { tool: tool.manifest.name })
       }
 
-      // 白名单只在 prompt 里等于没有白名单：模型完全可能拼出一个「看起来合理」的路径。
-      // 没声明（`undefined`）就不校验，声明的运行与今天的行为完全一致。
-      if (ctx.routes !== undefined && !ctx.routes.includes(route)) {
-        return fail(tool, 'INVALID_ARGUMENT', 'NAVIGATE_ROUTE_UNKNOWN', { route })
+      if (ctx.uiSink === undefined) {
+        // 没有受治理 sink 等于命令无人接收；不得合成成功，也不得在这里发布/写库。
+        return fail(tool, 'PRECONDITION_FAILED', 'ui_sink_unavailable', { tool: tool.manifest.name })
       }
-
-      const query = navigateQuery(call.args.query)
-      if (call.args.query !== undefined && query === undefined) {
-        return fail(tool, 'INVALID_ARGUMENT', 'NAVIGATE_QUERY_INVALID', { tool: tool.manifest.name })
+      let prepared: ReturnType<typeof ctx.uiSink>
+      try {
+        prepared = ctx.uiSink(validated.draft)
+      } catch {
+        return fail(tool, 'PRECONDITION_FAILED', 'ui_sink_unavailable', { tool: tool.manifest.name })
       }
-
-      if (ctx.navigate === undefined) {
-        // 没有出口等于这条指令谁也收不到。此时报成功，审计与事件流会一起说「跳转了」，
-        // 而界面什么都没发生——比一次明确的失败难查得多。
-        return fail(tool, 'INTERNAL', 'NAVIGATE_SINK_MISSING', { tool: tool.manifest.name })
+      if (prepared.status !== 'prepared') {
+        return fail(
+          tool,
+          'PRECONDITION_FAILED',
+          prepared.reason === 'ui_consumer_unavailable' || prepared.reason === 'ui_attempt_unavailable' ? prepared.reason : 'ui_sink_unavailable',
+          { tool: tool.manifest.name }
+        )
       }
-
-      /**
-       * 载荷里的调用 id：面板按它把跳转挂到工具卡上，也是「同轮跳同一页两次」的唯一区分依据。
-       *
-       * pi 那条通道会把调用 id 交进来；直接调 `runTool` 的嵌入方没有，用步号合成一个
-       * 同 run 内唯一的值——「缺一个 id」不该让指令发不出去，但也不能留空。
-       */
-      const toolCallId = call.toolCallId !== undefined && call.toolCallId.length > 0 ? call.toolCallId : `step-${stepIndex}`
-
-      const payload: UiNavigatePayload = { toolCallId, route, ...(query === undefined ? {} : { query }) }
-      // `ok` 的含义是「指令已下发」，不是「页面已打开」：跳转发生在前端，内核无从得知。
-      ctx.navigate(payload)
+      if (typeof prepared.operationId !== 'string' || prepared.operationId.length === 0) {
+        return fail(tool, 'PRECONDITION_FAILED', 'ui_sink_unavailable', { tool: tool.manifest.name })
+      }
+      const sinkToolCallId = typeof prepared.toolCallId === 'string' && prepared.toolCallId.length > 0 ? prepared.toolCallId : undefined
+      const toolCallId = sinkToolCallId ?? inputToolCallId
+      let command: UiCommand
+      if (validated.draft.command === 'navigate') {
+        command = {
+          command: 'navigate',
+          operationId: prepared.operationId,
+          ...(toolCallId === undefined ? {} : { toolCallId }),
+          route: validated.draft.route,
+          ...(validated.draft.query === undefined ? {} : { query: validated.draft.query }),
+        }
+      } else if (validated.draft.command === 'highlight') {
+        command = {
+          command: 'highlight',
+          operationId: prepared.operationId,
+          ...(toolCallId === undefined ? {} : { toolCallId }),
+          target: validated.draft.target,
+        }
+      } else {
+        command = {
+          command: 'toast',
+          operationId: prepared.operationId,
+          ...(toolCallId === undefined ? {} : { toolCallId }),
+          text: validated.draft.text,
+        }
+      }
 
       const elapsedMs = clock() - started
       const auditId = nextAuditId()
@@ -315,9 +322,8 @@ export async function runTool(ctx: RuntimeContext, call: ToolCall): Promise<Tool
         tool: tool.manifest.name,
         riskLevel: tool.manifest.riskLevel,
         ok: true,
-        // 「已下发」不是「已渲染」：前端崩了也不会有人回报，所以这里不等 ack——
-        // 等 ack 会把前端崩溃变成一条永远悬挂的 run。
-        reason: withRedactFlag('NAVIGATE_DISPATCHED', input.redactFailed),
+        // prepared 只表示已交给 server 待结算；是否持久化/发布由 server 结算事务决定，这里不等 ack。
+        reason: withRedactFlag('UI_COMMAND_PREPARED', input.redactFailed),
         inputHash: hashInput(call.args),
         elapsedMs,
         stepIndex,
@@ -325,7 +331,7 @@ export async function runTool(ctx: RuntimeContext, call: ToolCall): Promise<Tool
         ...auditTail(tool),
       })
 
-      return { ok: true, tool: tool.manifest.name, data: payload, elapsedMs, auditId, waitMs }
+      return { ok: true, tool: tool.manifest.name, data: command, elapsedMs, auditId, waitMs }
     }
 
     const mapping: MappingContext = {

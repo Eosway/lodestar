@@ -1,5 +1,7 @@
 import { isToolKind, isWriteKind, TOOL_KINDS, type ToolKind } from '@eosway/lodestar-spec'
 
+import { UI_TOOL_KINDS } from './ui.js'
+
 /**
  * 旧任务状态词表与策略矩阵，仅供 `runTool` 内部策略判定使用。
  *
@@ -98,7 +100,7 @@ export const TOOL_POLICIES = ['allow', 'conditional', 'deny'] as const
 
 export type ToolPolicy = (typeof TOOL_POLICIES)[number]
 
-const READONLY_KINDS: readonly ToolKind[] = ['business.query', 'knowledge.retrieve', 'ui.navigate']
+const READONLY_KINDS: readonly ToolKind[] = ['business.query', 'knowledge.retrieve', ...UI_TOOL_KINDS]
 
 const ALLOWED_BY_CLASS: Record<PolicyClass, readonly ToolKind[]> = {
   READONLY: READONLY_KINDS,

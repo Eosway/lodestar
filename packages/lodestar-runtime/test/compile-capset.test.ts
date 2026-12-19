@@ -314,7 +314,7 @@ describe('compileCapset', () => {
       // `ui.location` 不出站，`request.path` 只用来让装载器把工具和 binding 对上。
       // 把它算成「未声明的出站端点」，`require` 策略下每个导航工具都会要求一份不存在的 source。
       const navigateTool = { ...queryTool, name: 'alarm.openDetail', kind: 'ui.location', executionPlane: 'frontend', permissions: ['alarm:read'] }
-      const navigateBinding = { tool: 'alarm.openDetail', request: { type: 'http', method: 'GET', path: '/ui/navigate' } }
+      const navigateBinding = { tool: 'alarm.openDetail', request: { type: 'http', method: 'GET', path: '/ui/location' } }
       const onlyNavigate = {
         manifest: { ...manifest, capabilities: { supported: ['alarm.openDetail'] } },
         tools: { 'alarm.openDetail.json': navigateTool },
