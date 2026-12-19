@@ -16,15 +16,19 @@ import { isDeepStrictEqual } from 'node:util'
 import { lintCases } from '../eval.mjs'
 import {
   NATURAL_MISSING_ARGS_GATE,
+  NaturalGateBehaviorError,
   checkNaturalGateEnvironment,
   createEvidenceRunId,
+  createNaturalGateStub,
   driveNaturalGateLifecycle,
   evaluateNaturalGateAssertions,
   finalizeNaturalGateRun,
   gateAttemptsForMode,
+  loadNaturalGateRoutes,
   modelResponseToolCalls,
   parseModelResponseText,
   pickRequestView,
+  runNaturalGateCase,
   runWithInfraRetry,
   startRecordingModelGateway,
   validateNaturalMissingArgsSpec,
@@ -479,7 +483,7 @@ test('G10 网关 5xx 标为 infra；runSuite 对 gate 固定 fast 3 / full 5 采
   mkdirSync(join(fixturesDir, NATURAL_READ.id), { recursive: true })
   writeFileSync(join(casesDir, `${NATURAL_READ.id}.json`), JSON.stringify(NATURAL_READ, null, 2))
   writeFileSync(join(fixturesDir, NATURAL_READ.id, 'routes.json'), '[]')
-  // 不提供模型环境：每个样本在环境检查处快速 FAIL，不发生真实调用；仍能验证 runSuite 的 3/5 采样与 summary 写出。
+  // 不提供模型环境且夹具为空：每个样本在预检处快速 FAIL，不发生真实调用；仍能验证 runSuite 的 3/5 采样与 summary 写出。
   const saved = { base: process.env.MODEL_BASE_URL, key: process.env.MODEL_API_KEY, id: process.env.MODEL_ID, skip: process.env.LODESTAR_EVAL_SKIP_BUILD }
   delete process.env.MODEL_BASE_URL
   delete process.env.MODEL_API_KEY
@@ -1124,6 +1128,50 @@ test('G16 driveNaturalGateLifecycle drives add case partial-201, full-201, repla
     lifecycle: driven.lifecycle,
   })
   assert.equal(evaluated.passed, true, JSON.stringify(evaluated.failures))
+
+  const evaluateWithLifecycle = (lifecycle) =>
+    evaluateNaturalGateAssertions({
+      caseSpec: NATURAL_ADD,
+      exchanges,
+      run: driven.final.run,
+      waits: driven.final.waits,
+      snapshot: driven.final.snapshot,
+      entries: driven.final.entries,
+      stubSnapshot: driven.final.stub,
+      lifecycle,
+    })
+  const failedNames = (result) => result.assertions.filter((item) => !item.passed).map((item) => item.name)
+
+  for (const acceptedStub of [
+    { hits: { 'POST /api/tool/device.add': 1 }, misses: [], exhausts: 0, supportHits: 0 },
+    { hits: {}, misses: [{ method: 'POST', path: '/device/add' }], exhausts: 0, supportHits: 0 },
+    { hits: {}, misses: [], exhausts: 1, supportHits: 0 },
+    { hits: {}, misses: [], exhausts: 0, supportHits: 1 },
+  ]) {
+    const tamperedAccepted = structuredClone(driven.lifecycle)
+    tamperedAccepted.accepted.state.stub = acceptedStub
+    const result = evaluateWithLifecycle(tamperedAccepted)
+    assert.equal(result.passed, false)
+    assert.ok(failedNames(result).includes('lifecycle-accepted-zero-business-transport'))
+  }
+
+  const missingApproval = structuredClone(driven.lifecycle)
+  delete missingApproval.approval
+  const missingApprovalResult = evaluateWithLifecycle(missingApproval)
+  assert.equal(missingApprovalResult.passed, false)
+  assert.ok(failedNames(missingApprovalResult).includes('lifecycle-approval-required'))
+  assert.ok(failedNames(missingApprovalResult).includes('lifecycle-approval-write-transport'))
+
+  for (const approvalStub of [
+    { hits: {}, misses: [], exhausts: 0, supportHits: 0 },
+    { hits: { 'GET /api/tool/device.list?sn=SN-1': 1 }, misses: [], exhausts: 0, supportHits: 0 },
+  ]) {
+    const tamperedApproval = structuredClone(driven.lifecycle)
+    tamperedApproval.approval.state.stub = approvalStub
+    const result = evaluateWithLifecycle(tamperedApproval)
+    assert.equal(result.passed, false)
+    assert.ok(failedNames(result).includes('lifecycle-approval-write-transport'))
+  }
 })
 
 test('G17 evaluateNaturalGateAssertions rejects a lifecycle that stops at the first open wait without N3 progress or execution', async (t) => {
@@ -1355,4 +1403,190 @@ test('G19 execution-transport-exactly-once accepts one read or write+verify and 
       JSON.stringify(evaluated.failures)
     )
   }
+})
+
+test('G20 runNaturalGateCase loads per-case fixtures into the stub and fails explicitly on missing or empty routes', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'lodestar-gate-fixtures-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const fixturesDir = join(root, 'fixtures')
+  const readRoutes = [
+    {
+      method: 'GET',
+      path: '/pump/history',
+      wildcard: true,
+      times: 1,
+      response: { status: 200, body: { error: 0, result: { list: [], pagination: { current: 1, pageSize: 20, total: 0 } } } },
+    },
+  ]
+  const addRoutes = [
+    {
+      method: 'POST',
+      path: '/device/add',
+      times: 1,
+      response: { status: 200, body: { error: 0, result: null } },
+    },
+    {
+      method: 'GET',
+      path: '/device',
+      wildcard: true,
+      times: 1,
+      response: {
+        status: 200,
+        body: { error: 0, result: { list: [{ id: 1011, sn: 'LODESTAR-E2E-MISS-001' }], pagination: { current: 1, pageSize: 20, total: 1 } } },
+      },
+    },
+  ]
+  for (const [caseId, routes] of [
+    ['d-natural-read-missing', readRoutes],
+    ['d-natural-add-missing', addRoutes],
+  ]) {
+    mkdirSync(join(fixturesDir, caseId), { recursive: true })
+    writeFileSync(join(fixturesDir, caseId, 'routes.json'), JSON.stringify({ routes }, null, 2))
+  }
+
+  const loadedRead = loadNaturalGateRoutes(fixturesDir, 'd-natural-read-missing')
+  assert.equal(loadedRead.length, 1)
+  const readStub = await createNaturalGateStub(loadedRead)
+  t.after(() => readStub.close())
+  const readResponse = await fetch(`${readStub.url}/pump/history?deviceId=1`)
+  assert.equal(readResponse.status, 200)
+  await readResponse.text()
+  const readSnapshot = readStub.snapshot()
+  assert.equal(
+    Object.values(readSnapshot.hits).reduce((sum, value) => sum + Number(value ?? 0), 0),
+    1
+  )
+  assert.deepEqual(readSnapshot.misses, [])
+  assert.equal(readSnapshot.exhausts, 0)
+  assert.equal(readSnapshot.supportHits, 0)
+
+  const loadedAdd = loadNaturalGateRoutes(fixturesDir, 'd-natural-add-missing')
+  assert.equal(loadedAdd.length, 2)
+  const addStub = await createNaturalGateStub(loadedAdd)
+  t.after(() => addStub.close())
+  const addPost = await fetch(`${addStub.url}/device/add`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ sn: 'LODESTAR-E2E-MISS-001' }),
+  })
+  assert.equal(addPost.status, 200)
+  await addPost.text()
+  const addGet = await fetch(`${addStub.url}/device?sn=LODESTAR-E2E-MISS-001&current=1&pageSize=20`)
+  assert.equal(addGet.status, 200)
+  await addGet.text()
+  const addSnapshot = addStub.snapshot()
+  assert.equal(
+    Object.values(addSnapshot.hits).reduce((sum, value) => sum + Number(value ?? 0), 0),
+    2
+  )
+  assert.ok(Object.prototype.hasOwnProperty.call(addSnapshot.hits, 'POST /device/add'))
+  assert.ok(Object.keys(addSnapshot.hits).some((key) => key.startsWith('GET /device?')))
+  assert.deepEqual(addSnapshot.misses, [])
+  assert.equal(addSnapshot.exhausts, 0)
+  assert.equal(addSnapshot.supportHits, 0)
+
+  const malformedDir = join(fixturesDir, 'd-natural-read-missing')
+  assert.throws(
+    () => loadNaturalGateRoutes(fixturesDir, 'missing-case'),
+    (error) => error?.code === 'NATURAL_GATE_FIXTURES_MISSING'
+  )
+  const emptyDir = join(root, 'empty-fixtures')
+  mkdirSync(join(emptyDir, 'd-natural-read'), { recursive: true })
+  writeFileSync(join(emptyDir, 'd-natural-read', 'routes.json'), '[]')
+  assert.throws(
+    () => loadNaturalGateRoutes(emptyDir, 'd-natural-read'),
+    (error) => error?.code === 'NATURAL_GATE_FIXTURES_INVALID'
+  )
+  mkdirSync(join(malformedDir, 'broken'), { recursive: true })
+  writeFileSync(join(malformedDir, 'broken', 'routes.json'), '{"routes":[{"method":"GET"}]}')
+  assert.throws(
+    () => loadNaturalGateRoutes(malformedDir, 'broken'),
+    (error) => error?.code === 'NATURAL_GATE_FIXTURES_INVALID'
+  )
+
+  // 默认路径来自 LODESTAR_EVAL_CAPSET/evals/fixtures；显式 options.fixturesDir 必须优先。
+  const validCapsetDir = join(root, 'capset-valid')
+  mkdirSync(join(validCapsetDir, 'evals', 'fixtures', NATURAL_READ.id), { recursive: true })
+  writeFileSync(join(validCapsetDir, 'evals', 'fixtures', NATURAL_READ.id, 'routes.json'), JSON.stringify(readRoutes))
+  const savedCapset = process.env.LODESTAR_EVAL_CAPSET
+  process.env.LODESTAR_EVAL_CAPSET = validCapsetDir
+  t.after(() => {
+    if (savedCapset === undefined) delete process.env.LODESTAR_EVAL_CAPSET
+    else process.env.LODESTAR_EVAL_CAPSET = savedCapset
+  })
+
+  const missingResult = await runNaturalGateCase(NATURAL_READ, {
+    root,
+    fixturesDir: join(root, 'no-such-fixtures'),
+    evidenceRunId: createEvidenceRunId(),
+  })
+  assert.equal(missingResult.passed, false)
+  assert.ok(
+    missingResult.failures.some((item) => item.key === 'gate.fixtures-missing'),
+    JSON.stringify(missingResult.failures)
+  )
+
+  const emptyResult = await runNaturalGateCase(NATURAL_READ, {
+    root,
+    fixturesDir: emptyDir,
+    evidenceRunId: createEvidenceRunId(),
+  })
+  assert.equal(emptyResult.passed, false)
+  assert.ok(
+    emptyResult.failures.some((item) => item.key === 'gate.fixtures-invalid'),
+    JSON.stringify(emptyResult.failures)
+  )
+})
+
+test('G21 runNaturalGateCase constructs the attempt stub from loaded fixture routes', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'lodestar-gate-attempt-stub-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const capsetDir = join(root, 'capset')
+  const fixturesDir = join(capsetDir, 'evals', 'fixtures')
+  mkdirSync(join(fixturesDir, NATURAL_READ.id), { recursive: true })
+  const routes = [
+    {
+      method: 'GET',
+      path: '/pump/history',
+      wildcard: true,
+      times: 1,
+      response: { status: 200, body: { error: 0, result: { list: [{ flow: 118.3 }], pagination: { current: 1, pageSize: 20, total: 1 } } } },
+    },
+  ]
+  writeFileSync(join(fixturesDir, NATURAL_READ.id, 'routes.json'), JSON.stringify({ routes }, null, 2))
+  const savedCapset = process.env.LODESTAR_EVAL_CAPSET
+  process.env.LODESTAR_EVAL_CAPSET = capsetDir
+  t.after(() => {
+    if (savedCapset === undefined) delete process.env.LODESTAR_EVAL_CAPSET
+    else process.env.LODESTAR_EVAL_CAPSET = savedCapset
+  })
+  const fakeGateway = {
+    url: 'http://127.0.0.1:1',
+    exchanges: () => [],
+    close: async () => {},
+  }
+  let observed = null
+  const result = await runNaturalGateCase(NATURAL_READ, {
+    root,
+    fixturesDir,
+    evidenceRunId: createEvidenceRunId(),
+    model: { MODEL_BASE_URL: 'http://127.0.0.1:1/v1', MODEL_API_KEY: 'test-key', MODEL_ID: 'test-model' },
+    env: {},
+    startRecordingModelGateway: async () => fakeGateway,
+    startServer: async (args) => {
+      const response = await fetch(`${args.stubUrl}/pump/history?deviceId=1`)
+      const body = await response.json()
+      observed = { stubUrl: args.stubUrl, status: response.status, listLength: body?.result?.list?.length ?? null }
+      throw new NaturalGateBehaviorError('stub probe stop')
+    },
+  })
+  assert.notEqual(observed, null)
+  assert.ok(observed.stubUrl.length > 0)
+  assert.equal(observed.status, 200)
+  assert.equal(observed.listLength, 1)
+  assert.equal(result.passed, false)
+  assert.ok(
+    result.failures.some((item) => item.key === 'gate.lifecycle-protocol'),
+    JSON.stringify(result.failures)
+  )
 })

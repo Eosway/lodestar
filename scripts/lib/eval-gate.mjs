@@ -7,8 +7,8 @@
 
 import { randomBytes } from 'node:crypto'
 import { createServer as createHttpServer } from 'node:http'
-import { existsSync, rmSync } from 'node:fs'
-import { resolve } from 'node:path'
+import { existsSync, readFileSync, rmSync } from 'node:fs'
+import { join, resolve } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 
 import { createStub } from './eval-stub.mjs'
@@ -1288,8 +1288,8 @@ export function evaluateNaturalGateAssertions({
     const initialHits = Object.values(initialStub.hits).reduce((sum, value) => sum + Number(value ?? 0), 0)
     assert(
       'zero-business-transport',
-      initialHits === 0 && initialStub.misses.length === 0 && initialStub.exhausts === 0,
-      `initial hits=${initialHits}, misses=${initialStub.misses.length}, exhausts=${initialStub.exhausts}`
+      initialHits === 0 && initialStub.misses.length === 0 && initialStub.exhausts === 0 && initialStub.supportHits === 0,
+      `initial hits=${initialHits}, misses=${initialStub.misses.length}, exhausts=${initialStub.exhausts}, supportHits=${initialStub.supportHits}`
     )
 
     const invalid = lifecycle.invalid
@@ -1366,6 +1366,16 @@ export function evaluateNaturalGateAssertions({
         acceptedWaits.some((item) => item.operationId === operation?.id && item.id !== accepted.waitId && item.inputVersion === acceptedBody?.inputVersion),
       `accepted waits=${JSON.stringify(acceptedWaits)}`
     )
+    const requiresApproval = acceptedBody?.operationStatus === 'awaiting_approval'
+    if (requiresApproval) {
+      const acceptedStub = normalizeStubSnapshot(acceptedState.stub)
+      const acceptedHits = Object.values(acceptedStub.hits).reduce((sum, value) => sum + Number(value ?? 0), 0)
+      assert(
+        'lifecycle-accepted-zero-business-transport',
+        acceptedHits === 0 && acceptedStub.misses.length === 0 && acceptedStub.exhausts === 0 && acceptedStub.supportHits === 0,
+        `accepted hits=${acceptedHits}, misses=${acceptedStub.misses.length}, exhausts=${acceptedStub.exhausts}, supportHits=${acceptedStub.supportHits}`
+      )
+    }
 
     const replay = lifecycle.replay
     assert(
@@ -1393,6 +1403,20 @@ export function evaluateNaturalGateAssertions({
           approval.body?.operationId === operation?.id &&
           approval.body?.inputVersion === approval.inputVersion,
         `approval status=${approval.status}, body=${JSON.stringify(approval.body ?? null)}`
+      )
+    }
+    if (requiresApproval) {
+      assert(
+        'lifecycle-approval-required',
+        approval !== undefined && approval.attempted === true,
+        `approval=${approval === undefined ? 'missing' : JSON.stringify({ attempted: approval.attempted ?? null })}`
+      )
+      const approvalStub = normalizeStubSnapshot(approval?.state?.stub)
+      const approvalTransport = summarizeExecutionTransportHits(approvalStub.hits)
+      assert(
+        'lifecycle-approval-write-transport',
+        approval !== undefined && approvalTransport.writeHits > 0,
+        `approval writeHits=${approvalTransport.writeHits}, hits=${JSON.stringify(approvalStub.hits)}`
       )
     }
 
@@ -1569,6 +1593,60 @@ export function buildNaturalEvidenceSample({
   return sanitizeEvidenceValue(view, secrets)
 }
 
+const NATURAL_GATE_FIXTURES_MISSING = 'NATURAL_GATE_FIXTURES_MISSING'
+const NATURAL_GATE_FIXTURES_INVALID = 'NATURAL_GATE_FIXTURES_INVALID'
+
+function naturalGateFixturesError(code, message) {
+  const error = new Error(message)
+  error.code = code
+  return error
+}
+
+/** 读取并校验一条 natural gate case 的专属夹具；缺失/空/畸形必须显式失败。 */
+export function loadNaturalGateRoutes(fixturesDir, caseId) {
+  if (typeof fixturesDir !== 'string' || fixturesDir.length === 0) {
+    throw naturalGateFixturesError(NATURAL_GATE_FIXTURES_MISSING, 'natural gate fixturesDir is missing')
+  }
+  const routesPath = join(fixturesDir, String(caseId), 'routes.json')
+  if (!existsSync(routesPath)) {
+    throw naturalGateFixturesError(NATURAL_GATE_FIXTURES_MISSING, `natural gate routes.json missing: ${routesPath}`)
+  }
+  let parsed
+  try {
+    parsed = JSON.parse(readFileSync(routesPath, 'utf8'))
+  } catch (error) {
+    throw naturalGateFixturesError(NATURAL_GATE_FIXTURES_INVALID, `natural gate routes.json unreadable: ${routesPath}: ${String(error?.message ?? error)}`)
+  }
+  const routes = Array.isArray(parsed) ? parsed : parsed?.routes
+  if (!Array.isArray(routes) || routes.length === 0) {
+    throw naturalGateFixturesError(NATURAL_GATE_FIXTURES_INVALID, `natural gate routes.json empty or invalid: ${routesPath}`)
+  }
+  for (const [index, route] of routes.entries()) {
+    const valid =
+      isPlainObject(route) &&
+      typeof route.method === 'string' &&
+      /^[A-Za-z]+$/.test(route.method) &&
+      typeof route.path === 'string' &&
+      route.path.startsWith('/') &&
+      isPlainObject(route.response) &&
+      Number.isInteger(route.response.status) &&
+      (route.times === undefined || (Number.isInteger(route.times) && route.times > 0)) &&
+      (route.wildcard === undefined || typeof route.wildcard === 'boolean') &&
+      (route.query === undefined || isPlainObject(route.query))
+    if (!valid) {
+      throw naturalGateFixturesError(NATURAL_GATE_FIXTURES_INVALID, `natural gate routes.json invalid route at index ${index}: ${routesPath}`)
+    }
+  }
+  return routes
+}
+
+/** natural gate 专用的 stub 构造入口：必须装填真实夹具路由，不能静默退化为空路由。 */
+export async function createNaturalGateStub(routes) {
+  const stub = createStub(routes)
+  await stub.ready
+  return stub
+}
+
 /**
  * 执行一个自然门禁样本（含仅 infra 失败同样本重试一次，两次记录均留证）。
  * options 与 runCase 一致；evidenceRunId/sampleIndex 由 runSuite 传入以便整个 run 汇总。
@@ -1584,6 +1662,9 @@ export async function runNaturalGateCase(caseSpec, options = {}) {
     turnTimeoutMs = caseSpec.timeoutMs ?? 120_000,
     evidenceRunId: providedRunId,
     sampleIndex = 0,
+    fixturesDir: providedFixturesDir,
+    startRecordingModelGateway: startGatewayFn = startRecordingModelGateway,
+    startServer: startServerFn = startServer,
   } = options
   const evidenceRunId = providedRunId ?? createEvidenceRunId()
   try {
@@ -1616,6 +1697,26 @@ export async function runNaturalGateCase(caseSpec, options = {}) {
       evidenceRunId,
     }
   }
+  const capsetDir = process.env.LODESTAR_EVAL_CAPSET ?? 'D:\\Code\\hrkj\\capset-water'
+  const fixturesDir = providedFixturesDir ?? join(capsetDir, 'evals', 'fixtures')
+  let fixtureRoutes
+  try {
+    fixtureRoutes = loadNaturalGateRoutes(fixturesDir, caseSpec.id)
+  } catch (error) {
+    const missing = error?.code === NATURAL_GATE_FIXTURES_MISSING
+    return {
+      id: caseSpec.id,
+      group: caseSpec.group,
+      gate: NATURAL_MISSING_ARGS_GATE,
+      passed: false,
+      failures: [{ key: missing ? 'gate.fixtures-missing' : 'gate.fixtures-invalid', reason: String(error?.message ?? error) }],
+      tools: [],
+      elapsedMs: 0,
+      runs: [],
+      statuses: [],
+      evidenceRunId,
+    }
+  }
   const envCheck = checkNaturalGateEnvironment({ model, env, root })
   if (!envCheck.ok) {
     return {
@@ -1631,7 +1732,6 @@ export async function runNaturalGateCase(caseSpec, options = {}) {
       evidenceRunId,
     }
   }
-  const capsetDir = process.env.LODESTAR_EVAL_CAPSET ?? 'D:\\Code\\hrkj\\capset-water'
   const suiteStartedAt = Date.now()
   const attemptRecords = []
   const runAttempt = async (attempt) => {
@@ -1647,14 +1747,13 @@ export async function runNaturalGateCase(caseSpec, options = {}) {
     let entries = []
     let assertions = []
     try {
-      gateway = await startRecordingModelGateway({ upstreamBaseUrl: model.MODEL_BASE_URL, timeoutMs: turnTimeoutMs + 5000, onLog })
-      stub = createStub([])
-      await stub.ready
+      gateway = await startGatewayFn({ upstreamBaseUrl: model.MODEL_BASE_URL, timeoutMs: turnTimeoutMs + 5000, onLog })
+      stub = await createNaturalGateStub(fixtureRoutes)
       const childEnv = { ...env }
       delete childEnv.MODEL_BASE_URL
       delete childEnv.MODEL_API_KEY
       delete childEnv.MODEL_ID
-      server = await startServer({
+      server = await startServerFn({
         root,
         caseId: `${caseSpec.id}-${sampleIndex + 1}-a${attempt}`,
         tempRoot,
