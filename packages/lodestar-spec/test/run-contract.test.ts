@@ -388,6 +388,24 @@ describe('OperationOutcome / OperationView DTOs', () => {
     const badOutcome: spec.OperationView = { ...awaiting, outcome: { kind: 'done', outbound: true } }
     expect([badRisk.riskLevel, badOutcome.status]).toEqual(['R9', 'awaiting_approval'])
   })
+
+  it('OperationView carries canonical toolCallId optionally and never exposes provider or attempt internals', () => {
+    const withToolCallId: spec.OperationView = { ...operation, toolCallId: 'tc_0123456789abcdef' }
+    expect(withToolCallId.toolCallId).toBe('tc_0123456789abcdef')
+    const updated: spec.OperationUpdatedView = { operation: withToolCallId }
+    expect(updated.operation.toolCallId).toBe('tc_0123456789abcdef')
+    const hasToolCallId: HasKey<spec.OperationView, 'toolCallId'> = true
+    const hasProviderToolCallId: HasKey<spec.OperationView, 'providerToolCallId'> = false
+    const hasAttemptId: HasKey<spec.OperationView, 'attemptId'> = false
+    expect([hasToolCallId, hasProviderToolCallId, hasAttemptId]).toEqual([true, false, false])
+    const hostInternal: spec.OperationView = { ...operation }
+    expect(Object.hasOwn(hostInternal, 'toolCallId')).toBe(false)
+    // @ts-expect-error toolCallId 只接受 string
+    const badToolCallId: spec.OperationView = { ...operation, toolCallId: 42 }
+    // @ts-expect-error provider 原始 id 属内部字段，不进 OperationView
+    const withProvider: spec.OperationView = { ...operation, providerToolCallId: 'call_1' }
+    expect([badToolCallId.status, withProvider.status]).toEqual(['awaiting_approval', 'awaiting_approval'])
+  })
 })
 
 describe('WaitView / DecisionView / InputSubmissionView DTOs', () => {
@@ -490,7 +508,6 @@ describe('WaitView / DecisionView / InputSubmissionView DTOs', () => {
       ...submission,
       operationStatus: 'awaiting_input',
       missing: ['reason'],
-      validationErrors: ['reason: expected string'],
     }
     const ready: spec.InputSubmissionView = { ...submission, operationStatus: 'ready' }
     expect(stillMissing.missing).toEqual(['reason'])
@@ -500,6 +517,31 @@ describe('WaitView / DecisionView / InputSubmissionView DTOs', () => {
     // @ts-expect-error decision 只能是 approve/reject
     const badDecision: spec.DecisionRequest = { decision: 'approved' }
     expect([executing.operationStatus, badDecision.decision]).toEqual(['dispatching', 'approved'])
+  })
+
+  it('InputSubmissionView has no validationErrors; InvalidWaitInputDetails is the only structured error shape', () => {
+    const hasValidationErrors: HasKey<spec.InputSubmissionView, 'validationErrors'> = false
+    expect(hasValidationErrors).toBe(false)
+    expect(Object.keys(submission)).not.toContain('validationErrors')
+    const details: spec.InvalidWaitInputDetails = {
+      missing: ['reason'],
+      errors: [
+        { path: '/count', message: '类型不符', keyword: 'type' },
+        { path: '', message: '根必须为对象' },
+      ],
+    }
+    expect(Object.keys(details).sort()).toEqual(['errors', 'missing'])
+    expect(details.errors[0]?.keyword).toBe('type')
+    expect(Object.hasOwn(details.errors[1] ?? {}, 'keyword')).toBe(false)
+    const noKeyword: spec.InvalidWaitInputDetails = { missing: [], errors: [{ path: '/a~1b', message: '字段不允许' }] }
+    expect(noKeyword.errors[0]?.path).toBe('/a~1b')
+    // @ts-expect-error InputSubmissionView 已删除 validationErrors
+    const withErrors: spec.InputSubmissionView = { ...submission, validationErrors: ['x'] }
+    // @ts-expect-error InvalidWaitInputDetails.errors[].path 必填
+    const badDetails: spec.InvalidWaitInputDetails = { missing: [], errors: [{ message: 'x' }] }
+    // @ts-expect-error InvalidWaitInputDetails 只含 missing 与 errors，不带 reason
+    const withReason: spec.InvalidWaitInputDetails = { missing: [], errors: [], reason: 'x' }
+    expect([withErrors.id, badDetails.missing, withReason.missing]).toEqual(['inp_1', [], []])
   })
 
   it('N1 WaitListResponse has lastEventSeq and waits only (no outer runId)', () => {
@@ -643,7 +685,7 @@ describe('persistent events (exactly ten types) and transient frame', () => {
       'decision.recorded',
       'input.submitted',
       'entry.appended',
-      'ui.navigate',
+      'ui.navigate.issued',
     ])
     const exact: Equal<
       spec.RunEventType,
@@ -656,7 +698,7 @@ describe('persistent events (exactly ten types) and transient frame', () => {
       | 'decision.recorded'
       | 'input.submitted'
       | 'entry.appended'
-      | 'ui.navigate'
+      | 'ui.navigate.issued'
     > = true
     expect(exact).toBe(true)
     expect(spec.RUN_EVENT_TYPES).toHaveLength(10)
@@ -673,6 +715,10 @@ describe('persistent events (exactly ten types) and transient frame', () => {
       'confirmation.expired',
       'item.appended',
       'error',
+      'ui.navigate',
+      'ui.highlight.issued',
+      'ui.toast.issued',
+      'tool.call.generated',
     ]) {
       expect(spec.RUN_EVENT_TYPES as readonly string[]).not.toContain(old)
     }
@@ -689,7 +735,7 @@ describe('persistent events (exactly ten types) and transient frame', () => {
       'decision.recorded': { decision },
       'input.submitted': { submission },
       'entry.appended': { entryId: 'entry_1', seq: 1, kind: 'user_input' },
-      'ui.navigate': { operationId: 'op_1', toolCallId: 'call_1', route: '/alarm', query: { id: 'A1' } },
+      'ui.navigate.issued': { operationId: 'op_1', toolCallId: 'tc_1', route: '/alarm', query: { id: 'A1' } },
     }
     expect(Object.keys(payloadMap).sort()).toEqual([...spec.RUN_EVENT_TYPES].sort())
     const toolCallsEvent: spec.MessageCompletedView = {
@@ -702,9 +748,31 @@ describe('persistent events (exactly ten types) and transient frame', () => {
     // @ts-expect-error message.completed.toolCalls 每项必须有 operationId
     const badToolCalls: spec.MessageCompletedView = { entryId: 'entry_2', messageId: 'msg_2', text: 'done', toolCalls: [{ toolCallId: 'call_1' }] }
     expect(badToolCalls.text).toBe('done')
-    // @ts-expect-error UiNavigateView 必须带稳定关联的 operationId
-    const navigateWithoutOperation: spec.UiNavigateView = { route: '/alarm' }
-    expect(navigateWithoutOperation.route).toBe('/alarm')
+    const navigateView: spec.UiNavigateIssuedView = { operationId: 'op_1', route: '/alarm', query: { id: 'A1' } }
+    const highlightView: spec.UiHighlightIssuedView = { operationId: 'op_2', target: 'latest-answer' }
+    const toastView: spec.UiToastIssuedView = { operationId: 'op_3', text: '已处理' }
+    const withToolCall: spec.UiNavigateIssuedView = { ...navigateView, toolCallId: 'tc_1' }
+    expect([withToolCall.toolCallId, Object.hasOwn(highlightView, 'toolCallId'), Object.hasOwn(toastView, 'toolCallId')]).toEqual(['tc_1', false, false])
+    expect(Object.keys(navigateView).sort()).toEqual(['operationId', 'query', 'route'])
+    expect(Object.keys(highlightView).sort()).toEqual(['operationId', 'target'])
+    expect(Object.keys(toastView).sort()).toEqual(['operationId', 'text'])
+    // @ts-expect-error UiNavigateIssuedView 必须带稳定关联的 operationId
+    const navigateWithoutOperation: spec.UiNavigateIssuedView = { route: '/alarm' }
+    // @ts-expect-error UiHighlightIssuedView 必须带 target
+    const highlightWithoutTarget: spec.UiHighlightIssuedView = { operationId: 'op_2' }
+    // @ts-expect-error UiToastIssuedView 必须带 text
+    const toastWithoutText: spec.UiToastIssuedView = { operationId: 'op_3' }
+    // @ts-expect-error 旧 UiNavigateView 已删除，无兼容别名
+    const oldNavigateView: spec.UiNavigateView = { operationId: 'op_1', route: '/alarm' }
+    // @ts-expect-error 旧 UiNavigatePayload 已从 spec 删除
+    const oldNavigatePayload: spec.UiNavigatePayload = { toolCallId: 'tc_1', route: '/alarm' }
+    expect([
+      navigateWithoutOperation.route,
+      highlightWithoutTarget.operationId,
+      toastWithoutText.operationId,
+      oldNavigateView.route,
+      oldNavigatePayload.route,
+    ]).toEqual(['/alarm', 'op_2', 'op_3', '/alarm', '/alarm'])
   })
 
   it('RunEvent is a discriminated union over envelope type and narrows payload by type', () => {
@@ -773,25 +841,166 @@ describe('persistent events (exactly ten types) and transient frame', () => {
     expect([v1.v, deltaEnvelope.type]).toEqual([1, 'message.delta'])
   })
 
-  it('TransientDeltaFrame has type message.delta and no seq/at', () => {
-    const frame: spec.TransientDeltaFrame = { v: 2, type: 'message.delta', runId: 'run_1', messageId: 'msg_1', text: '你' }
-    const withAttempt: spec.TransientDeltaFrame = { ...frame, attemptId: 'att_1' }
-    expect(Object.keys(frame).sort()).toEqual(['messageId', 'runId', 'text', 'type', 'v'])
-    expect(withAttempt.attemptId).toBe('att_1')
+  it('TransientDeltaFrame is exactly a four-member union with precise fields and no seq/at/id/retry', () => {
+    const delta: spec.TransientDeltaFrame = { v: 2, type: 'message.delta', runId: 'run_1', messageId: 'msg_1', text: '你' }
+    const deltaWithAttempt: spec.TransientDeltaFrame = { ...delta, type: 'message.delta', attemptId: 'attempt_1' }
+    const generated: spec.TransientDeltaFrame = {
+      v: 2,
+      type: 'tool.call.generated',
+      runId: 'run_1',
+      attemptId: 'attempt_1',
+      messageId: 'msg_1',
+      toolCallId: 'tc_0123456789abcdef',
+      index: 0,
+      toolName: 'ui.navigate',
+    }
+    const generatedWithTitle: spec.TransientDeltaFrame = { ...generated, type: 'tool.call.generated', title: '打开页面' }
+    const highlight: spec.TransientDeltaFrame = {
+      v: 2,
+      type: 'ui.highlight.issued',
+      runId: 'run_1',
+      attemptId: 'dispatch_1',
+      operationId: 'op_1',
+      target: 'latest-answer',
+    }
+    const highlightWithCall: spec.TransientDeltaFrame = {
+      ...highlight,
+      type: 'ui.highlight.issued',
+      toolCallId: 'tc_0123456789abcdef',
+    }
+    const toast: spec.TransientDeltaFrame = {
+      v: 2,
+      type: 'ui.toast.issued',
+      runId: 'run_1',
+      attemptId: 'attempt_2',
+      operationId: 'op_2',
+      text: '完成',
+    }
+    const toastWithCall: spec.TransientDeltaFrame = { ...toast, type: 'ui.toast.issued', toolCallId: 'tc_fedcba9876543210' }
+
+    expect(Object.keys(delta).sort()).toEqual(['messageId', 'runId', 'text', 'type', 'v'])
+    expect(Object.keys(generated).sort()).toEqual(['attemptId', 'index', 'messageId', 'runId', 'toolCallId', 'toolName', 'type', 'v'])
+    expect(Object.keys(generatedWithTitle).sort()).toEqual(['attemptId', 'index', 'messageId', 'runId', 'title', 'toolCallId', 'toolName', 'type', 'v'])
+    expect(Object.keys(highlight).sort()).toEqual(['attemptId', 'operationId', 'runId', 'target', 'type', 'v'])
+    expect(Object.keys(toast).sort()).toEqual(['attemptId', 'operationId', 'runId', 'text', 'type', 'v'])
+    expect([
+      (deltaWithAttempt as { attemptId?: string }).attemptId,
+      (generatedWithTitle as { title?: string }).title,
+      (highlightWithCall as { toolCallId?: string }).toolCallId,
+      (toastWithCall as { toolCallId?: string }).toolCallId,
+    ]).toEqual(['attempt_1', '打开页面', 'tc_0123456789abcdef', 'tc_fedcba9876543210'])
+
+    const exactFrameTypes: Equal<spec.TransientDeltaFrame['type'], 'message.delta' | 'tool.call.generated' | 'ui.highlight.issued' | 'ui.toast.issued'> = true
+    const exactDelta: Equal<
+      Extract<spec.TransientDeltaFrame, { type: 'message.delta' }>,
+      {
+        readonly v: 2
+        readonly type: 'message.delta'
+        readonly runId: string
+        readonly messageId: string
+        readonly text: string
+        readonly attemptId?: string
+      }
+    > = true
+    const exactGenerated: Equal<
+      Extract<spec.TransientDeltaFrame, { type: 'tool.call.generated' }>,
+      {
+        readonly v: 2
+        readonly type: 'tool.call.generated'
+        readonly runId: string
+        readonly attemptId: string
+        readonly messageId: string
+        readonly toolCallId: string
+        readonly index: number
+        readonly toolName: string
+        readonly title?: string
+      }
+    > = true
+    const exactHighlight: Equal<
+      Extract<spec.TransientDeltaFrame, { type: 'ui.highlight.issued' }>,
+      {
+        readonly v: 2
+        readonly type: 'ui.highlight.issued'
+        readonly runId: string
+        readonly attemptId: string
+        readonly operationId: string
+        readonly toolCallId?: string
+        readonly target: string
+      }
+    > = true
+    const exactToast: Equal<
+      Extract<spec.TransientDeltaFrame, { type: 'ui.toast.issued' }>,
+      {
+        readonly v: 2
+        readonly type: 'ui.toast.issued'
+        readonly runId: string
+        readonly attemptId: string
+        readonly operationId: string
+        readonly toolCallId?: string
+        readonly text: string
+      }
+    > = true
+    expect([exactFrameTypes, exactDelta, exactGenerated, exactHighlight, exactToast]).toEqual([true, true, true, true, true])
+
     const hasSeq: HasKey<spec.TransientDeltaFrame, 'seq'> = false
     const hasAt: HasKey<spec.TransientDeltaFrame, 'at'> = false
-    expect([hasSeq, hasAt]).toEqual([false, false])
+    const hasId: HasKey<spec.TransientDeltaFrame, 'id'> = false
+    const hasRetry: HasKey<spec.TransientDeltaFrame, 'retry'> = false
+    const generatedHasArguments: HasKey<Extract<spec.TransientDeltaFrame, { type: 'tool.call.generated' }>, 'arguments'> = false
+    const generatedHasResult: HasKey<Extract<spec.TransientDeltaFrame, { type: 'tool.call.generated' }>, 'result'> = false
+    expect([hasSeq, hasAt, hasId, hasRetry, generatedHasArguments, generatedHasResult]).toEqual([false, false, false, false, false, false])
+
     // @ts-expect-error 瞬态帧无 seq
-    const frameWithSeq: spec.TransientDeltaFrame = { ...frame, seq: 1 }
+    const frameWithSeq: spec.TransientDeltaFrame = { ...delta, seq: 1 }
     // @ts-expect-error 瞬态帧无 at
-    const frameWithAt: spec.TransientDeltaFrame = { ...frame, at: AT }
-    // @ts-expect-error 瞬态帧 type 只能是 message.delta
-    const wrongType: spec.TransientDeltaFrame = { ...frame, type: 'run.status' }
+    const frameWithAt: spec.TransientDeltaFrame = { ...generated, type: 'tool.call.generated', at: AT }
+    // @ts-expect-error 瞬态帧无 id
+    const frameWithId: spec.TransientDeltaFrame = { ...toast, type: 'ui.toast.issued', id: 'x' }
+    // @ts-expect-error tool.call.generated 必须带 attemptId
+    const generatedWithoutAttempt: spec.TransientDeltaFrame = {
+      v: 2,
+      type: 'tool.call.generated',
+      runId: 'run_1',
+      messageId: 'msg_1',
+      toolCallId: 'tc_1',
+      index: 0,
+      toolName: 'ui.navigate',
+    }
+    // @ts-expect-error ui.highlight.issued 必须带 attemptId
+    const highlightWithoutAttempt: spec.TransientDeltaFrame = {
+      v: 2,
+      type: 'ui.highlight.issued',
+      runId: 'run_1',
+      operationId: 'op_1',
+      target: 'latest-answer',
+    }
+    // @ts-expect-error ui.toast.issued 必须带 attemptId
+    const toastWithoutAttempt: spec.TransientDeltaFrame = { v: 2, type: 'ui.toast.issued', runId: 'run_1', operationId: 'op_2', text: '完成' }
+    // @ts-expect-error index 必须为非负整数类型 number
+    const generatedBadIndex: spec.TransientDeltaFrame = { ...generated, type: 'tool.call.generated', index: '0' }
+    // @ts-expect-error attemptId 只能 string
+    const highlightBadAttempt: spec.TransientDeltaFrame = { ...highlight, type: 'ui.highlight.issued', attemptId: 1 }
+    // @ts-expect-error 旧 ui.navigate 不是瞬态帧类型
+    const oldUiFrame: spec.TransientDeltaFrame = { v: 2, type: 'ui.navigate', runId: 'run_1', operationId: 'op_1', route: '/alarm' }
+    // @ts-expect-error 旧 ui.navigate 不是持久事件类型
+    const oldUiEvent: spec.RunEventEnvelope = { v: 2, seq: 1, runId: 'run_1', type: 'ui.navigate', at: AT, payload: {} }
     expect(Object.hasOwn(frameWithSeq, 'seq')).toBe(true)
     expect(Object.hasOwn(frameWithAt, 'at')).toBe(true)
-    expect((frameWithSeq as unknown as Record<string, unknown>).seq).toBe(1)
-    expect((frameWithAt as unknown as Record<string, unknown>).at).toBe(AT)
-    expect(wrongType.type).toBe('run.status')
+    expect(Object.hasOwn(frameWithId, 'id')).toBe(true)
+    expect([
+      (frameWithSeq as unknown as Record<string, unknown>).seq,
+      (frameWithAt as unknown as Record<string, unknown>).at,
+      (frameWithId as unknown as Record<string, unknown>).id,
+    ]).toEqual([1, AT, 'x'])
+    expect([
+      generatedWithoutAttempt.type,
+      highlightWithoutAttempt.type,
+      toastWithoutAttempt.type,
+      generatedBadIndex.type,
+      highlightBadAttempt.type,
+      oldUiFrame.type,
+      oldUiEvent.type,
+    ]).toEqual(['tool.call.generated', 'ui.highlight.issued', 'ui.toast.issued', 'tool.call.generated', 'ui.highlight.issued', 'ui.navigate', 'ui.navigate'])
   })
 })
 
@@ -902,6 +1111,8 @@ describe('public surface hygiene', () => {
       'SessionEntry',
       'WIRE_ERROR_CODES',
       'AgentEvent',
+      'UiNavigateView',
+      'UiNavigatePayload',
     ]) {
       expect(keys).not.toContain(banned)
     }

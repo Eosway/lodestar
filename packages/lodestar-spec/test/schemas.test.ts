@@ -282,9 +282,24 @@ describe('tool schema conditional rules', () => {
     expect(validate(withBase({ kind: 'knowledge.retrieve', granularity: 'C2', evidencePolicy: { required: true } }))).toBe(true)
   })
 
-  it('ui.navigate must run on the frontend plane as R0', () => {
-    expect(validate(withBase({ kind: 'ui.navigate', executionPlane: 'backend' }))).toBe(false)
-    expect(validate(withBase({ kind: 'ui.navigate', executionPlane: 'frontend' }))).toBe(true)
+  it('ui.* kinds must run on the frontend plane as R0 and the old ui.navigate kind is rejected', () => {
+    for (const kind of ['ui.location', 'ui.target', 'ui.notice']) {
+      expect(validate(withBase({ kind, executionPlane: 'backend' }))).toBe(false)
+      expect(validate(withBase({ kind, executionPlane: 'frontend' }))).toBe(true)
+      expect(validate(withBase({ kind, executionPlane: 'frontend', riskLevel: 'R1' }))).toBe(false)
+      expect(
+        validate(
+          withBase({
+            kind,
+            executionPlane: 'frontend',
+            riskLevel: 'R2',
+            confirmation: { required: true },
+          })
+        )
+      ).toBe(false)
+    }
+    expect(validate(withBase({ kind: 'ui.navigate', executionPlane: 'frontend' }))).toBe(false)
+    expect(enumAt(toolSchema, 'properties', 'kind', 'enum')).not.toContain('ui.navigate')
   })
 
   it('ui is optional and open, while a chart must declare a known kind plus both axes', () => {

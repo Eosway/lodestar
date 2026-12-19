@@ -34,7 +34,7 @@
     "title": { "type": "string", "minLength": 1, "maxLength": 40 },
     "description": { "type": "string", "minLength": 1, "maxLength": 400 },
     "kind": {
-      "enum": ["business.query", "business.command", "device.command", "knowledge.retrieve", "ui.navigate", "external.notify"]
+      "enum": ["business.query", "business.command", "device.command", "knowledge.retrieve", "ui.location", "ui.target", "ui.notice", "external.notify"]
     },
     "granularity": { "enum": ["C1", "C2", "C3"] },
     "domain": { "type": "string", "pattern": "^[a-z][a-zA-Z0-9]*$" },
@@ -103,7 +103,7 @@
       "then": { "required": ["evidencePolicy"] }
     },
     {
-      "if": { "required": ["kind"], "properties": { "kind": { "const": "ui.navigate" } } },
+      "if": { "required": ["kind"], "properties": { "kind": { "enum": ["ui.location", "ui.target", "ui.notice"] } } },
       "then": {
         "properties": {
           "$schema": { "type": "string", "description": "编辑器校验用，运行期忽略" },

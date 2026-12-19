@@ -2,8 +2,17 @@
  * 工具形态、能力粒度、风险等级与执行平面。
  */
 
-/** 六类工具形态：执行契约的原型，不是语义分类。 */
-export const TOOL_KINDS = ['business.query', 'business.command', 'device.command', 'knowledge.retrieve', 'ui.navigate', 'external.notify'] as const
+/** 八类工具形态：执行契约的原型，不是语义分类。 */
+export const TOOL_KINDS = [
+  'business.query',
+  'business.command',
+  'device.command',
+  'knowledge.retrieve',
+  'ui.location',
+  'ui.target',
+  'ui.notice',
+  'external.notify',
+] as const
 
 export type ToolKind = (typeof TOOL_KINDS)[number]
 
@@ -48,7 +57,9 @@ export const DEFAULT_EXECUTION_PLANE: Record<ToolKind, ExecutionPlane> = {
   'business.command': 'backend',
   'device.command': 'device_gateway',
   'knowledge.retrieve': 'backend',
-  'ui.navigate': 'frontend',
+  'ui.location': 'frontend',
+  'ui.target': 'frontend',
+  'ui.notice': 'frontend',
   'external.notify': 'backend',
 }
 
@@ -62,7 +73,9 @@ export const CHANNEL_OF: Record<ToolKind, Channel> = {
   'business.command': 'action',
   'device.command': 'action',
   'knowledge.retrieve': 'knowledge',
-  'ui.navigate': 'action',
+  'ui.location': 'action',
+  'ui.target': 'action',
+  'ui.notice': 'action',
   'external.notify': 'action',
 }
 

@@ -34,3 +34,9 @@ export type _NoConfirmationSecret = typeof import('../src/index.js').confirmatio
 
 // @ts-expect-error pi 类型不得进入 spec 公开面
 export type _NoAgentEvent = import('../src/index.js').AgentEvent
+
+// @ts-expect-error 旧 UiNavigateView 已删除，无兼容别名
+export type _NoUiNavigateView = import('../src/index.js').UiNavigateView
+
+// @ts-expect-error 旧 UiNavigatePayload 已从 spec 公开面删除
+export type _NoUiNavigatePayload = import('../src/index.js').UiNavigatePayload

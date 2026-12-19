@@ -174,6 +174,12 @@ export interface OperationView {
   readonly runId: string
   readonly toolName: string
   readonly toolKind: ToolKind
+  /**
+   * 规范稳定 toolCallId（服务端签发、run 内唯一）。
+   * 只用于工具卡与模型调用槽的严格绑定；不参与资格、幂等或 proof。
+   * 模型工具调用产生的 Operation 必有，宿主内部无模型调用的 Operation 可缺。
+   */
+  readonly toolCallId?: string
   /** 未知工具缺键；不得填 'R0'。 */
   readonly riskLevel?: RiskLevel
   readonly status: OperationStatus
@@ -296,8 +302,6 @@ export interface InputSubmissionView {
   readonly operationStatus: 'awaiting_input' | 'awaiting_approval' | 'ready'
   /** 仅 operationStatus === 'awaiting_input' 时出现：重新校验后仍缺的字段（去重、原序）。 */
   readonly missing?: readonly string[]
-  /** 仅重新校验不通过时出现：校验错误摘要（字符串化、已脱敏；不包含值原文）。 */
-  readonly validationErrors?: readonly string[]
   readonly submittedAt: string
   /** actorId（来自身份头）。 */
   readonly submittedBy: string
@@ -308,6 +312,21 @@ export interface InputSubmitRequest {
   readonly inputVersion: number
   /** 要补/覆盖的字段值（顶层字段名 → 值）；允许部分字段；只产生操作输入版本，不直接执行。 */
   readonly values: Readonly<Record<string, unknown>>
+}
+
+/**
+ * N3 400 `invalid_wait_input` 的唯一结构化 details：仅 schema 字段校验产出 errors 非空时出现，
+ * 不携带 reason/runId/waitId；shape 错误保持纯 `{error}`。
+ */
+export interface InvalidWaitInputDetails {
+  /** 缺失字段点分路径（与 WaitFormFieldView.path 同口径，按 required 声明顺序去重）。 */
+  readonly missing: readonly string[]
+  /** 字段错误（RFC 6901 JSON Pointer 相对本次 values；固定/脱敏短文本，不回显提交值）。 */
+  readonly errors: readonly {
+    readonly path: string
+    readonly message: string
+    readonly keyword?: string
+  }[]
 }
 
 // ---------------------------------------------------------------------------
@@ -420,8 +439,8 @@ export const RUN_EVENT_TYPES = [
   'input.submitted',
   /** 会话条目追加的元数据通知（不带工具正文）。 */
   'entry.appended',
-  /** 前端平面工具产出的跳转指令。 */
-  'ui.navigate',
+  /** 前端平面工具产出的跳转指令已发布（持久；与 Operation 成功同事务）。 */
+  'ui.navigate.issued',
 ] as const
 
 export type RunEventType = (typeof RUN_EVENT_TYPES)[number]
@@ -491,13 +510,29 @@ export interface EntryAppendedView {
   readonly kind: SessionEntryViewKind
 }
 
-export interface UiNavigateView {
-  /** 稳定关联操作；比旧 UiNavigatePayload 多这一项。 */
+export interface UiNavigateIssuedView {
+  /** 稳定关联操作。 */
   readonly operationId: string
   /** 仅用于挂卡。 */
   readonly toolCallId?: string
   readonly route: string
   readonly query?: Record<string, string | number>
+}
+
+export interface UiHighlightIssuedView {
+  readonly operationId: string
+  /** 仅用于挂卡。 */
+  readonly toolCallId?: string
+  /** 前端注册的稳定目标键。 */
+  readonly target: string
+}
+
+export interface UiToastIssuedView {
+  readonly operationId: string
+  /** 仅用于挂卡。 */
+  readonly toolCallId?: string
+  /** 已校验的纯文本。 */
+  readonly text: string
 }
 
 export interface RunEventPayloadMap {
@@ -510,7 +545,7 @@ export interface RunEventPayloadMap {
   'decision.recorded': DecisionRecordedView
   'input.submitted': InputSubmittedView
   'entry.appended': EntryAppendedView
-  'ui.navigate': UiNavigateView
+  'ui.navigate.issued': UiNavigateIssuedView
 }
 
 export type RunEvent = {
@@ -518,18 +553,56 @@ export type RunEvent = {
 }[keyof RunEventPayloadMap]
 
 /**
- * 瞬态增量帧：不属于 RunEventEnvelope 特例，不在 RUN_EVENT_TYPES/RunEventPayloadMap/RunEvent 中；
- * 无 seq、无 at，不经发件箱、不落库、不进快照与回放、不推进 lastEventSeq。
+ * 瞬态帧四成员判别联合：不属于 RunEventEnvelope，不在 RUN_EVENT_TYPES/RunEventPayloadMap/RunEvent 中；
+ * 无 seq/at/id/retry，不经发件箱、不落库、不进快照与回放、不推进 lastEventSeq。
+ * 不含参数、结果、thinking、secret 或 proof。
  */
-export interface TransientDeltaFrame {
-  readonly v: 2
-  readonly type: 'message.delta'
-  readonly runId: string
-  readonly messageId: string
-  readonly text: string
-  /** 可选：仅瞬态诊断，不入持久空间。 */
-  readonly attemptId?: string
-}
+export type TransientDeltaFrame =
+  | {
+      readonly v: 2
+      readonly type: 'message.delta'
+      readonly runId: string
+      readonly messageId: string
+      readonly text: string
+      /** 可选：仅模型 driver 的瞬态诊断，不入持久空间。 */
+      readonly attemptId?: string
+    }
+  | {
+      readonly v: 2
+      readonly type: 'tool.call.generated'
+      readonly runId: string
+      /** 服务端签发的真实执行尝试 id（模型 attempt_* / host_dispatch dispatch_*）。 */
+      readonly attemptId: string
+      readonly messageId: string
+      /** 规范稳定值，严格等于 OperationView.toolCallId；不是 provider 原始 id。 */
+      readonly toolCallId: string
+      /** 助手消息内非负整数顺序，仅作占位排序。 */
+      readonly index: number
+      /** 必须命中本次 loadout 的已登记工具名。 */
+      readonly toolName: string
+      /** 可选：仅来自服务端权威目录的标题。 */
+      readonly title?: string
+    }
+  | {
+      readonly v: 2
+      readonly type: 'ui.highlight.issued'
+      readonly runId: string
+      /** 服务端签发的真实执行尝试 id；无真实尝试上下文不得发布。 */
+      readonly attemptId: string
+      readonly operationId: string
+      readonly toolCallId?: string
+      readonly target: string
+    }
+  | {
+      readonly v: 2
+      readonly type: 'ui.toast.issued'
+      readonly runId: string
+      /** 服务端签发的真实执行尝试 id；无真实尝试上下文不得发布。 */
+      readonly attemptId: string
+      readonly operationId: string
+      readonly toolCallId?: string
+      readonly text: string
+    }
 
 // ---------------------------------------------------------------------------
 // 8. HTTP 路由的响应/请求 DTO（N1–N9 的路由实现属 W3b）

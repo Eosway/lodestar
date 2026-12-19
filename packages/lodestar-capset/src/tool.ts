@@ -95,7 +95,7 @@ interface ToolBase {
 
 /** 只读形态：不要求幂等与确认。 */
 export interface ReadTool extends ToolBase {
-  readonly kind: Extract<ToolKind, 'business.query' | 'knowledge.retrieve' | 'ui.navigate'>
+  readonly kind: Extract<ToolKind, 'business.query' | 'knowledge.retrieve' | 'ui.location' | 'ui.target' | 'ui.notice'>
   readonly granularity: Granularity
 }
 

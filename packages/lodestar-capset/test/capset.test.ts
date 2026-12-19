@@ -59,6 +59,23 @@ describe('defineTool', () => {
     expect(closeTool.audit.logInput).toBe(true)
     expect(closeTool.audit.logOutput).toBe(true)
   })
+
+  it('accepts the three ui.* kinds as read tools and rejects the removed ui.navigate kind at type level', () => {
+    const uiBase = {
+      ...queryTool,
+      name: 'ui.navigate',
+      executionPlane: 'frontend' as const,
+      riskLevel: 'R0' as const,
+      permissions: ['ui:dispatch'],
+    }
+    const location = defineTool({ ...uiBase, kind: 'ui.location' as const })
+    const target = defineTool({ ...uiBase, kind: 'ui.target' as const })
+    const notice = defineTool({ ...uiBase, kind: 'ui.notice' as const })
+    expect([location.kind, target.kind, notice.kind]).toEqual(['ui.location', 'ui.target', 'ui.notice'])
+    // @ts-expect-error 旧 ui.navigate kind 已删除，不再属于 ToolKind
+    const removed = defineTool({ ...uiBase, kind: 'ui.navigate' as const })
+    expect(removed.kind).toBe('ui.navigate')
+  })
 })
 
 describe('defineBinding', () => {

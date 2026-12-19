@@ -40,8 +40,8 @@ const tools: ToolFile[] = existsSync(capsetDir)
 describe.skipIf(tools.length === 0)('projectInputSchema over the real capset', () => {
   const projected = tools.map((tool) => ({ tool, ...spec.projectInputSchema(tool.inputSchema) }))
 
-  it('projects all 38 tools, and today not one of them needs cutting', () => {
-    expect(tools).toHaveLength(38)
+  it('projects all 40 tools, and today not one of them needs cutting', () => {
+    expect(tools).toHaveLength(40)
     expect(projected.every((entry) => typeof entry.view === 'object')).toBe(true)
     expect(projected.filter((entry) => entry.truncated)).toHaveLength(0)
   })
@@ -159,5 +159,126 @@ describe('projectInputSchema', () => {
     expect(spec.INPUT_SCHEMA_MAX_BYTES).toBe(6144)
     expect(spec.INPUT_SCHEMA_TITLE_MAX_CHARS).toBe(8)
     expect(spec.INPUT_SCHEMA_DESC_MAX_CHARS).toBe(120)
+    expect(spec.INPUT_SCHEMA_ENUM_LABEL_MAX_CHARS).toBe(64)
+  })
+
+  it('keeps field and root whitelists as the single source of projected keys', () => {
+    expect(spec.INPUT_SCHEMA_ROOT_KEYS).toEqual(['type', 'properties', 'required', 'additionalProperties'])
+    expect(spec.INPUT_SCHEMA_FIELD_KEYS).toEqual([
+      'type',
+      'title',
+      'description',
+      'enum',
+      'enumLabels',
+      'default',
+      'items',
+      'properties',
+      'required',
+      'additionalProperties',
+    ])
+    const { view } = spec.projectInputSchema({
+      type: 'object',
+      additionalProperties: false,
+      required: ['a'],
+      properties: {
+        a: {
+          type: 'object',
+          title: '甲',
+          description: '说明',
+          enum: ['x'],
+          enumLabels: { x: '叉' },
+          default: 'x',
+          required: ['b'],
+          additionalProperties: false,
+          items: { type: 'string' },
+          properties: { b: { type: 'string' } },
+        },
+      },
+    })
+    expect(Object.keys(view).sort()).toEqual([...spec.INPUT_SCHEMA_ROOT_KEYS].sort())
+    const field = Object.values(view.properties ?? {})[0]
+    expect(field).toBeDefined()
+    expect(Object.keys(field ?? {}).sort()).toEqual([...spec.INPUT_SCHEMA_FIELD_KEYS].sort())
+    for (const key of Object.keys(view.properties?.a?.items ?? {})) expect(spec.INPUT_SCHEMA_FIELD_KEYS).toContain(key)
+  })
+
+  it('projects enumLabels only for enum scalar values with a frozen null-prototype record', () => {
+    const rawCountLabels = JSON.parse(
+      '{"__proto__":"polluted","constructor":"bad","prototype":"bad","1":"一","2":"二","x":"not-in-enum","extra":"drop"}'
+    ) as Record<string, unknown>
+    const rawDangerous = JSON.parse('{"__proto__":"polluted","constructor":"bad","prototype":"bad","ok":"好"}') as Record<string, unknown>
+    const { view } = spec.projectInputSchema({
+      type: 'object',
+      properties: {
+        count: { type: 'integer', enum: [1, 2, 3], enumLabels: rawCountLabels },
+        flag: { type: 'boolean', enum: [true, false], enumLabels: { true: '是', false: '否' } },
+        text: { type: 'string', enum: ['x'], enumLabels: { x: '甲', y: '乙' } },
+        dangerous: { type: 'string', enum: ['__proto__', 'constructor', 'prototype', 'ok'], enumLabels: rawDangerous },
+      },
+    })
+    const countLabels = view.properties?.count?.enumLabels
+    expect(countLabels).toBeDefined()
+    expect(Object.getPrototypeOf(countLabels)).toBeNull()
+    expect(Object.isFrozen(countLabels)).toBe(true)
+    expect(Object.keys(countLabels ?? {})).toEqual(['1', '2'])
+    expect(countLabels?.['1']).toBe('一')
+    expect(Object.prototype.hasOwnProperty.call(countLabels, 'x')).toBe(false)
+    expect(Object.prototype.hasOwnProperty.call(countLabels, '__proto__')).toBe(false)
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined()
+    expect(view.properties?.flag?.enumLabels).toEqual({ true: '是', false: '否' })
+    expect(Object.keys(view.properties?.text?.enumLabels ?? {})).toEqual(['x'])
+    expect(view.properties?.text?.enumLabels?.x).toBe('甲')
+    expect(Object.keys(view.properties?.dangerous?.enumLabels ?? {})).toEqual(['ok'])
+    expect(view.properties?.dangerous?.enumLabels?.ok).toBe('好')
+  })
+
+  it('keeps only string labels within 64 code points without control, bidi, zero-width or newline characters', () => {
+    const maxLabel = '🔧'.repeat(64)
+    expect(Array.from(maxLabel)).toHaveLength(64)
+    const { view } = spec.projectInputSchema({
+      type: 'object',
+      properties: {
+        status: {
+          type: 'string',
+          enum: ['max', 'long', 'newline', 'bidi', 'zero', 'number', 'ok'],
+          enumLabels: {
+            max: maxLabel,
+            long: '中'.repeat(65),
+            newline: 'line\nbreak',
+            bidi: 'bad\u202Ebid',
+            zero: 'zero\u200Bwidth',
+            number: 42,
+            ok: '正常',
+          },
+        },
+      },
+    })
+    expect(Object.keys(view.properties?.status?.enumLabels ?? {})).toEqual(['max', 'ok'])
+    expect(view.properties?.status?.enumLabels?.max).toBe(maxLabel)
+    expect(view.properties?.status?.enumLabels?.ok).toBe('正常')
+  })
+
+  it('drops enumLabels from the tail only when the whole schema exceeds 6 KiB, keeping structure intact', () => {
+    const properties: Record<string, unknown> = {}
+    for (let index = 0; index < 30; index += 1) {
+      properties[`field${index}`] = {
+        type: 'string',
+        enum: ['a', 'b', 'c', 'd'],
+        enumLabels: { a: '甲'.repeat(64), b: '乙'.repeat(64), c: '丙'.repeat(64), d: '丁'.repeat(64) },
+      }
+    }
+    const input = { type: 'object', additionalProperties: false, required: ['field0'], properties }
+    const { view, bytes, truncated } = spec.projectInputSchema(input)
+    expect(bytes).toBeLessThanOrEqual(spec.INPUT_SCHEMA_MAX_BYTES)
+    expect(truncated).toBe(true)
+    expect(bytes).toBe(new TextEncoder().encode(JSON.stringify(view)).length)
+    expect(Object.keys(view.properties ?? {})).toHaveLength(30)
+    expect(view.additionalProperties).toBe(false)
+    expect(view.required).toEqual(['field0'])
+    for (let index = 0; index < 30; index += 1) {
+      expect(view.properties?.[`field${index}`]?.enum).toEqual(['a', 'b', 'c', 'd'])
+    }
+    expect(view.properties?.field0?.enumLabels).toBeDefined()
+    expect(view.properties?.field29?.enumLabels).toBeUndefined()
   })
 })

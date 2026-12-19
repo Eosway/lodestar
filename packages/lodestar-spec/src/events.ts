@@ -1,9 +1,9 @@
 import type { UiChartKind } from './ui.js'
 
 /**
- * 保留的事件载荷类型：图表投影与页面跳转指令。
+ * 保留的事件载荷类型：图表投影。
  *
- * 旧 v1 SSE 事件协议/信封已随 W5d 退场；事件契约见 `run.ts` 的 `RunEvent`。
+ * 页面跳转指令已改为 `ui.navigate.issued`（payload 见 `run.ts` 的 `UiNavigateIssuedView`）。
  */
 
 export interface ToolChartPayload {
@@ -14,11 +14,4 @@ export interface ToolChartPayload {
   readonly xLabel?: string
   readonly yLabel?: string
   readonly truncated?: true
-}
-
-/** 页面跳转指令；由前端执行，运行时只下发。 */
-export interface UiNavigatePayload {
-  toolCallId: string
-  route: string
-  query?: Record<string, string | number>
 }
