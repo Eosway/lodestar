@@ -857,6 +857,25 @@ function buildInputValues(domains, paths, mode) {
   return values
 }
 
+function mergeGateArguments(...sources) {
+  const merged = {}
+  const apply = (target, source) => {
+    for (const [key, value] of Object.entries(source)) {
+      if (isPlainObject(value)) {
+        const next = isPlainObject(target[key]) ? target[key] : {}
+        apply(next, value)
+        target[key] = next
+      } else {
+        target[key] = value
+      }
+    }
+  }
+  for (const source of sources) {
+    if (isPlainObject(source)) apply(merged, source)
+  }
+  return merged
+}
+
 function normalizeStubSnapshot(snapshot) {
   if (!isPlainObject(snapshot)) return { hits: {}, misses: [], exhausts: 0, supportHits: 0 }
   return {
@@ -868,6 +887,8 @@ function normalizeStubSnapshot(snapshot) {
 }
 
 const WRITE_HTTP_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
+const WRITE_OPERATION_KINDS = new Set(['business.command', 'device.command', 'external.notify'])
+const READ_OPERATION_KINDS = new Set(['business.query', 'knowledge.retrieve'])
 
 function summarizeExecutionTransportHits(hits) {
   let total = 0
@@ -913,6 +934,7 @@ function summarizeGateState(state) {
       id: operation.id,
       status: operation.status,
       toolName: operation.toolName,
+      toolKind: operation.toolKind ?? null,
       inputVersion: operation.inputVersion,
     })),
     entryCount: entries.length,
@@ -1141,8 +1163,23 @@ export function evaluateNaturalGateAssertions({
   const usesLifecycle = isPlainObject(lifecycle) && isPlainObject(lifecycle.initial)
 
   const calls = modelResponseToolCalls(exchanges)
+  const finalEntries = Array.isArray(entries) ? entries : []
+  const finalAssistant = finalEntries.filter((entry) => entry?.kind === 'assistant_message')
+  const finalResults = finalEntries.filter((entry) => entry?.kind === 'tool_result')
+  const finalCalls = finalAssistant.flatMap((entry) => (Array.isArray(entry.toolCalls) ? entry.toolCalls : []))
   assert('model-call-present', exchanges.length > 0, `proxy exchanges=${exchanges.length}`)
-  assert('model-single-tool-call', calls.length === 1, `tool_calls=${calls.length}`)
+  const laterModelCallsAllowed = calls.slice(1).every((laterCall, offset) => {
+    const persisted = finalCalls[offset + 1]
+    return laterCall?.name !== tool && persisted?.toolName === laterCall?.name && READ_OPERATION_KINDS.has(persisted?.toolKind)
+  })
+  assert(
+    'model-single-tool-call',
+    calls.length >= 1 &&
+      finalCalls.length === calls.length &&
+      calls.every((modelCall, index) => finalCalls[index]?.toolName === modelCall?.name) &&
+      laterModelCallsAllowed,
+    `tool_calls=${calls.length}, first=${calls[0]?.name ?? 'none'}, persisted=${JSON.stringify(finalCalls.map((item) => ({ toolName: item?.toolName, toolKind: item?.toolKind })))}`
+  )
   const call = calls[0]
   assert('model-called-correct-tool', call?.name === tool, `expected=${tool}, actual=${call?.name ?? 'none'}`)
   assert(
@@ -1262,6 +1299,13 @@ export function evaluateNaturalGateAssertions({
     const operations = Array.isArray(initial.operations) ? initial.operations : []
     assert('single-operation', operations.length === 1, `initial operations=${operations.length}`)
     const operation = operations[0]
+    const finalOperations = Array.isArray(snapshot?.operations) ? snapshot.operations : []
+    const targetFinalOperation = finalOperations.find((item) => item?.id === operation?.id)
+    const targetKind = targetFinalOperation?.toolKind
+    const targetIsWrite = WRITE_OPERATION_KINDS.has(targetKind)
+    const targetIsRead = READ_OPERATION_KINDS.has(targetKind)
+    const targetKindKnown = targetIsWrite || targetIsRead
+    assert('target-operation-kind-known', targetKindKnown, `target kind=${targetKind ?? 'missing'}`)
     assert(
       'operation-awaiting-input',
       operation?.status === 'awaiting_input' && operation?.toolName === tool,
@@ -1366,7 +1410,13 @@ export function evaluateNaturalGateAssertions({
         acceptedWaits.some((item) => item.operationId === operation?.id && item.id !== accepted.waitId && item.inputVersion === acceptedBody?.inputVersion),
       `accepted waits=${JSON.stringify(acceptedWaits)}`
     )
-    const requiresApproval = acceptedBody?.operationStatus === 'awaiting_approval'
+    const acceptedStatus = acceptedBody?.operationStatus
+    assert(
+      'lifecycle-accepted-requires-approval',
+      !targetIsWrite || acceptedStatus === 'awaiting_approval',
+      `target kind=${targetKind ?? 'missing'}, accepted operationStatus=${acceptedStatus ?? 'missing'}`
+    )
+    const requiresApproval = targetIsWrite || acceptedStatus === 'awaiting_approval'
     if (requiresApproval) {
       const acceptedStub = normalizeStubSnapshot(acceptedState.stub)
       const acceptedHits = Object.values(acceptedStub.hits).reduce((sum, value) => sum + Number(value ?? 0), 0)
@@ -1392,18 +1442,39 @@ export function evaluateNaturalGateAssertions({
     )
     assert('lifecycle-replay-no-side-effects', replay?.stateUnchanged === true, 'replayed N3 submission must not mutate persisted state')
 
+    const replayBeforeStub = normalizeStubSnapshot(replay?.before?.stub)
+    const replayAfterStub = normalizeStubSnapshot(replay?.after?.stub)
+    const replayBeforeTransport = summarizeExecutionTransportHits(replayBeforeStub.hits)
+    const replayAfterTransport = summarizeExecutionTransportHits(replayAfterStub.hits)
+    const replayTransportSafe = (transport, stub) =>
+      transport.writeHits === 0 &&
+      transport.otherHits === 0 &&
+      stub.misses.length === 0 &&
+      stub.exhausts === 0 &&
+      stub.supportHits === 0 &&
+      (!targetIsWrite || transport.total === 0)
+    assert(
+      'lifecycle-replay-before-no-business-transport',
+      replayTransportSafe(replayBeforeTransport, replayBeforeStub),
+      `replay.before transport=${JSON.stringify(replayBeforeTransport)}, misses=${replayBeforeStub.misses.length}, exhausts=${replayBeforeStub.exhausts}, supportHits=${replayBeforeStub.supportHits}, targetWrite=${targetIsWrite}`
+    )
+    assert(
+      'lifecycle-replay-after-no-business-transport',
+      replayTransportSafe(replayAfterTransport, replayAfterStub),
+      `replay.after transport=${JSON.stringify(replayAfterTransport)}, misses=${replayAfterStub.misses.length}, exhausts=${replayAfterStub.exhausts}, supportHits=${replayAfterStub.supportHits}, targetWrite=${targetIsWrite}`
+    )
+
     const approval = lifecycle.approval
-    if (approval !== undefined) {
-      assert(
-        'lifecycle-approval-decided',
-        approval.attempted === true &&
-          (approval.status === 200 || approval.status === 201) &&
-          approval.body?.action === 'approve' &&
-          approval.body?.waitId === approval.waitId &&
-          approval.body?.operationId === operation?.id &&
-          approval.body?.inputVersion === approval.inputVersion,
-        `approval status=${approval.status}, body=${JSON.stringify(approval.body ?? null)}`
-      )
+    const approvalDecided =
+      approval !== undefined &&
+      approval.attempted === true &&
+      (approval.status === 200 || approval.status === 201) &&
+      approval.body?.action === 'approve' &&
+      approval.body?.waitId === approval.waitId &&
+      approval.body?.operationId === operation?.id &&
+      approval.body?.inputVersion === approval.inputVersion
+    if (requiresApproval || approval !== undefined) {
+      assert('lifecycle-approval-decided', approvalDecided, `approval status=${approval?.status ?? 'missing'}, body=${JSON.stringify(approval?.body ?? null)}`)
     }
     if (requiresApproval) {
       assert(
@@ -1411,6 +1482,8 @@ export function evaluateNaturalGateAssertions({
         approval !== undefined && approval.attempted === true,
         `approval=${approval === undefined ? 'missing' : JSON.stringify({ attempted: approval.attempted ?? null })}`
       )
+    }
+    if (targetIsWrite) {
       const approvalStub = normalizeStubSnapshot(approval?.state?.stub)
       const approvalTransport = summarizeExecutionTransportHits(approvalStub.hits)
       assert(
@@ -1418,44 +1491,92 @@ export function evaluateNaturalGateAssertions({
         approval !== undefined && approvalTransport.writeHits > 0,
         `approval writeHits=${approvalTransport.writeHits}, hits=${JSON.stringify(approvalStub.hits)}`
       )
+      assert(
+        'lifecycle-approval-after-replay',
+        approval !== undefined && approvalTransport.writeHits >= replayAfterTransport.writeHits + 1,
+        `approval writeHits=${approvalTransport.writeHits}, replay.after writeHits=${replayAfterTransport.writeHits}`
+      )
     }
 
     assert('final-run-completed', run?.status === 'completed', `final run.status=${run?.status ?? 'missing'}`)
     const finalWaitsList = Array.isArray(waits?.waits) ? waits.waits : []
     const finalOpen = openWaits(finalWaitsList)
     assert('final-no-open-waits', finalOpen.length === 0, `final open waits=${finalOpen.length}`)
-    const finalOperations = Array.isArray(snapshot?.operations) ? snapshot.operations : []
-    assert(
-      'final-operation-terminal',
-      finalOperations.length === 1 &&
-        finalOperations[0]?.id === operation?.id &&
-        !['awaiting_input', 'awaiting_approval', 'ready', 'dispatching', 'unknown'].includes(finalOperations[0]?.status),
-      `final operations=${JSON.stringify(finalOperations)}`
+    const finalOperationsSucceeded =
+      finalOperations.length >= 1 &&
+      finalOperations.every((item) => item?.status === 'succeeded') &&
+      targetFinalOperation !== undefined &&
+      targetFinalOperation?.toolName === tool &&
+      targetFinalOperation?.status === 'succeeded'
+    const extraOperationsAllowed = finalOperations.every(
+      (item) => item?.id === operation?.id || (item?.status === 'succeeded' && item?.toolName !== tool && READ_OPERATION_KINDS.has(item?.toolKind))
     )
-    const finalEntries = Array.isArray(entries) ? entries : []
-    const finalAssistant = finalEntries.filter((entry) => entry?.kind === 'assistant_message')
-    const finalResults = finalEntries.filter((entry) => entry?.kind === 'tool_result')
-    const finalCalls = finalAssistant.flatMap((entry) => (Array.isArray(entry.toolCalls) ? entry.toolCalls : []))
+    assert('final-operation-terminal', finalOperationsSucceeded && extraOperationsAllowed, `final operations=${JSON.stringify(finalOperations)}`)
+    const firstFinalCall = finalCalls[0]
+    const laterFinalCallsAllowed = finalCalls.slice(1).every((laterCall) => laterCall?.toolName !== tool && READ_OPERATION_KINDS.has(laterCall?.toolKind))
     assert(
       'final-tool-call-exact',
-      finalCalls.length === 1 && finalCalls[0]?.toolName === tool && isDeepStrictEqual(finalCalls[0]?.arguments, provided),
+      finalCalls.length >= 1 && firstFinalCall?.toolName === tool && isDeepStrictEqual(firstFinalCall?.arguments, provided) && laterFinalCallsAllowed,
       `final persisted toolCalls=${JSON.stringify(finalCalls)}`
     )
+    const finalResultsAligned =
+      finalOperations.length >= 1 &&
+      finalResults.length === finalOperations.length &&
+      finalOperations.every((item) => {
+        const matches = finalResults.filter((result) => result?.operationId === item?.id)
+        return matches.length === 1 && matches[0]?.status === 'succeeded' && matches[0]?.isError !== true
+      })
     assert(
       'final-tool-result-single',
-      finalResults.length === 1 && finalResults[0]?.operationId === operation?.id,
-      `final tool_results=${JSON.stringify(finalResults.map((entry) => ({ operationId: entry.operationId, status: entry.status })))}`
+      finalResultsAligned,
+      `final operations=${JSON.stringify(finalOperations.map((item) => item?.id))}, tool_results=${JSON.stringify(finalResults.map((entry) => ({ operationId: entry?.operationId, status: entry?.status, isError: entry?.isError })))}`
+    )
+    const finalOperationsById = new Map(finalOperations.map((item) => [item?.id, item]))
+    const finalCallOperationIds = finalCalls.map((item) => item?.operationId)
+    const callsOperationsAligned =
+      finalOperations.length > 0 &&
+      finalOperations.length === finalCalls.length &&
+      finalOperations.every((item) => typeof item?.id === 'string' && item.id.length > 0) &&
+      new Set(finalOperations.map((item) => item.id)).size === finalOperations.length &&
+      finalCalls.every(
+        (item) =>
+          typeof item?.operationId === 'string' &&
+          finalOperationsById.has(item.operationId) &&
+          item?.toolKind === finalOperationsById.get(item.operationId)?.toolKind
+      ) &&
+      new Set(finalCallOperationIds).size === finalCallOperationIds.length &&
+      finalOperations.every((item) => finalCallOperationIds.includes(item.id))
+    assert(
+      'final-calls-operations-aligned',
+      callsOperationsAligned,
+      `final operationIds=${JSON.stringify(finalOperations.map((item) => item?.id))}, call operationIds=${JSON.stringify(finalCallOperationIds)}`
+    )
+    const expectedTargetArguments = mergeGateArguments(provided, lifecycle.partial?.values, lifecycle.accepted?.values)
+    assert(
+      'final-target-arguments-exact',
+      targetFinalOperation !== undefined &&
+        isPlainObject(targetFinalOperation?.argsSummary) &&
+        isDeepStrictEqual(targetFinalOperation.argsSummary, expectedTargetArguments),
+      `expected=${JSON.stringify(expectedTargetArguments)}, actual=${JSON.stringify(targetFinalOperation?.argsSummary ?? null)}`
     )
     const finalStub = normalizeStubSnapshot(stubSnapshot)
     const finalTransport = summarizeExecutionTransportHits(finalStub.hits)
-    const exactOnceTransport =
-      finalTransport.otherHits === 0 &&
-      ((finalTransport.total === 1 && (finalTransport.readHits === 1 || finalTransport.writeHits === 1)) ||
-        (finalTransport.total === 2 && finalTransport.readHits === 1 && finalTransport.writeHits === 1))
+    const writeOperations = finalOperations.filter((item) => WRITE_OPERATION_KINDS.has(item?.toolKind))
+    const readOperations = finalOperations.filter((item) => READ_OPERATION_KINDS.has(item?.toolKind))
+    assert(
+      'final-operation-kind-counts',
+      readOperations.length === finalCalls.length - (targetIsWrite ? 1 : 0) && writeOperations.length === (targetIsWrite ? 1 : 0),
+      `readOps=${readOperations.length}, writeOps=${writeOperations.length}, finalCalls=${finalCalls.length}, targetWrite=${targetIsWrite}`
+    )
+    const writeTransportAligned = targetIsWrite
+      ? writeOperations.length === 1 && writeOperations[0]?.id === operation?.id && finalTransport.writeHits === 1
+      : writeOperations.length === 0 && finalTransport.writeHits === 0
+    const readHitsAligned = finalTransport.readHits === readOperations.length + (targetIsWrite ? 1 : 0)
+    const exactOnceTransport = targetFinalOperation !== undefined && finalTransport.otherHits === 0 && writeTransportAligned && readHitsAligned
     assert(
       'execution-transport-exactly-once',
       exactOnceTransport && finalStub.misses.length === 0 && finalStub.exhausts === 0 && finalStub.supportHits === 0,
-      `final hits=${finalTransport.total}, readHits=${finalTransport.readHits}, writeHits=${finalTransport.writeHits}, otherHits=${finalTransport.otherHits}, misses=${finalStub.misses.length}, exhausts=${finalStub.exhausts}, supportHits=${finalStub.supportHits}`
+      `final hits=${finalTransport.total}, readHits=${finalTransport.readHits}, writeHits=${finalTransport.writeHits}, otherHits=${finalTransport.otherHits}, readOps=${readOperations.length}, writeOps=${writeOperations.length}, targetWrite=${targetIsWrite}, misses=${finalStub.misses.length}, exhausts=${finalStub.exhausts}, supportHits=${finalStub.supportHits}`
     )
   }
 

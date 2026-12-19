@@ -610,12 +610,30 @@ function valueMatchesDomain(domain, value) {
   return true
 }
 
-async function createFakeNaturalServer(t, caseSpec) {
+async function createFakeNaturalServer(t, caseSpec, options = {}) {
   const gate = caseSpec.naturalMissingArgs
   const tool = gate.tool
+  const toolKind = tool === 'device.add' ? 'business.command' : 'business.query'
+  const requiresApproval = tool === 'device.add' || (tool === 'pump.history' && options.requireReadApproval === true)
   const provided = gate.provided
   const required = gate.required
   const missing = required.filter((key) => !Object.prototype.hasOwnProperty.call(provided, key))
+  const mergeSubmitted = (target, values) => {
+    for (const [key, value] of Object.entries(values)) {
+      if (
+        value !== null &&
+        typeof value === 'object' &&
+        !Array.isArray(value) &&
+        target[key] !== null &&
+        typeof target[key] === 'object' &&
+        !Array.isArray(target[key])
+      ) {
+        mergeSubmitted(target[key], value)
+      } else {
+        target[key] = value
+      }
+    }
+  }
   const waitIdPrefix = 'wait'
   const state = {
     runId: 'run_nat',
@@ -647,8 +665,10 @@ async function createFakeNaturalServer(t, caseSpec) {
         id: 'op_1',
         runId: 'run_nat',
         toolName: tool,
+        toolKind,
         status: 'awaiting_input',
         inputVersion: 1,
+        argsSummary: { ...provided },
         createdAt: '2026-01-01T00:00:00.000Z',
       },
     ],
@@ -660,7 +680,7 @@ async function createFakeNaturalServer(t, caseSpec) {
         runId: 'run_nat',
         kind: 'assistant_message',
         text: '',
-        toolCalls: [{ toolCallId: 'tc_1', operationId: 'op_1', toolName: tool, toolKind: 'read', arguments: provided }],
+        toolCalls: [{ toolCallId: 'tc_1', operationId: 'op_1', toolName: tool, toolKind, arguments: provided }],
       },
     ],
     stub: { hits: {}, misses: [], exhausts: 0, supportHits: 0 },
@@ -752,6 +772,7 @@ async function createFakeNaturalServer(t, caseSpec) {
           state.submittedPaths.add(path)
         }
         const operation = state.operations[0]
+        mergeSubmitted(operation.argsSummary, values)
         const nextVersion = wait.inputVersion + 1
         operation.inputVersion = nextVersion
         bumpSeq()
@@ -782,7 +803,7 @@ async function createFakeNaturalServer(t, caseSpec) {
             },
           })
           receipt.missing = remaining.slice()
-        } else if (tool === 'device.add') {
+        } else if (requiresApproval) {
           operation.status = 'awaiting_approval'
           state.waitSerial += 1
           state.waits.push({
@@ -821,7 +842,8 @@ async function createFakeNaturalServer(t, caseSpec) {
         bumpSeq(3)
         state.decisionSerial += 1
         state.stub = {
-          hits: { 'POST /api/tool/device.add': 1, 'GET /api/tool/device.list?sn=SN-1': 1 },
+          hits:
+            tool === 'device.add' ? { 'POST /api/tool/device.add': 1, 'GET /api/tool/device.list?sn=SN-1': 1 } : { 'GET /api/tool/pump.history?deviceId=1': 1 },
           misses: [],
           exhausts: 0,
           supportHits: 0,
@@ -1172,6 +1194,49 @@ test('G16 driveNaturalGateLifecycle drives add case partial-201, full-201, repla
     assert.equal(result.passed, false)
     assert.ok(failedNames(result).includes('lifecycle-approval-write-transport'))
   }
+
+  // F-1：写目标即使 accepted 回执错误地返回 ready 且已执行、且没有 approval，也必须被门禁拒绝。
+  const readyWithoutApproval = structuredClone(driven.lifecycle)
+  readyWithoutApproval.accepted.body.operationStatus = 'ready'
+  readyWithoutApproval.accepted.state.stub = {
+    hits: { 'POST /api/tool/device.add': 1, 'GET /api/tool/device.list?sn=SN-1': 1 },
+    misses: [],
+    exhausts: 0,
+    supportHits: 0,
+  }
+  delete readyWithoutApproval.approval
+  const readyResult = evaluateWithLifecycle(readyWithoutApproval)
+  assert.equal(readyResult.passed, false)
+  for (const name of [
+    'lifecycle-accepted-requires-approval',
+    'lifecycle-accepted-zero-business-transport',
+    'lifecycle-approval-required',
+    'lifecycle-approval-decided',
+    'lifecycle-approval-write-transport',
+    'lifecycle-approval-after-replay',
+  ]) {
+    assert.ok(failedNames(readyResult).includes(name), `${name}: ${JSON.stringify(readyResult.failures)}`)
+  }
+
+  // F-5：重放前/后不得出现写命中；批准后的写命中必须严格晚于重放。
+  const replayBeforeWrite = structuredClone(driven.lifecycle)
+  replayBeforeWrite.replay.before.stub.hits = { 'POST /api/tool/device.add': 1 }
+  const replayBeforeResult = evaluateWithLifecycle(replayBeforeWrite)
+  assert.equal(replayBeforeResult.passed, false)
+  assert.ok(failedNames(replayBeforeResult).includes('lifecycle-replay-before-no-business-transport'))
+
+  const replayAfterWrite = structuredClone(driven.lifecycle)
+  replayAfterWrite.replay.after.stub.hits = { 'POST /api/tool/device.add': 1 }
+  const replayAfterResult = evaluateWithLifecycle(replayAfterWrite)
+  assert.equal(replayAfterResult.passed, false)
+  assert.ok(failedNames(replayAfterResult).includes('lifecycle-replay-after-no-business-transport'))
+  assert.ok(failedNames(replayAfterResult).includes('lifecycle-approval-after-replay'))
+
+  const replayAfterRead = structuredClone(driven.lifecycle)
+  replayAfterRead.replay.after.stub.hits = { 'GET /api/tool/device.list?sn=SN-1': 1 }
+  const replayAfterReadResult = evaluateWithLifecycle(replayAfterRead)
+  assert.equal(replayAfterReadResult.passed, false)
+  assert.ok(failedNames(replayAfterReadResult).includes('lifecycle-replay-after-no-business-transport'))
 })
 
 test('G17 evaluateNaturalGateAssertions rejects a lifecycle that stops at the first open wait without N3 progress or execution', async (t) => {
@@ -1283,7 +1348,7 @@ test('G18 finalizeNaturalGateRun refuses missing full evidence or insufficient p
   assert.ok(summary.perCase.every((item) => item.passedSamples === 5))
 })
 
-test('G19 execution-transport-exactly-once accepts one read or write+verify and rejects extra transport or fixture errors', () => {
+test('G19 execution-transport-exactly-once enforces per-operation read/write counts and fixture errors', () => {
   const caseSpec = NATURAL_READ
   const wait = {
     id: 'wait_1',
@@ -1294,7 +1359,13 @@ test('G19 execution-transport-exactly-once accepts one read or write+verify and 
     inputVersion: 1,
     form: { missing: ['deviceId'], fields: [{ path: 'deviceId', required: true, schema: { type: 'integer' } }] },
   }
-  const operation = { id: 'op_1', toolName: 'pump.history', status: 'awaiting_input' }
+  const operation = {
+    id: 'op_1',
+    toolName: 'pump.history',
+    toolKind: 'business.query',
+    status: 'awaiting_input',
+    argsSummary: { deviceId: 1 },
+  }
   const initial = {
     runId: 'run_1',
     runStatus: 'waiting',
@@ -1328,17 +1399,30 @@ test('G19 execution-transport-exactly-once accepts one read or write+verify and 
       status: 201,
       waitId: wait.id,
       inputVersion: wait.inputVersion,
+      values: { deviceId: 1 },
       body: acceptedBody,
       state: { waits: [{ ...wait, status: 'submitted' }] },
     },
-    replay: { attempted: true, status: 200, body: acceptedBody, stateUnchanged: true },
+    replay: {
+      attempted: true,
+      status: 200,
+      body: acceptedBody,
+      stateUnchanged: true,
+      before: { stub: { hits: { 'GET /PumpData/list': 1 }, misses: [], exhausts: 0, supportHits: 0 } },
+      after: { stub: { hits: { 'GET /PumpData/list': 1 }, misses: [], exhausts: 0, supportHits: 0 } },
+    },
   }
   const run = { id: 'run_1', status: 'completed' }
   const waits = { lastEventSeq: 2, waits: [] }
   const snapshot = { run, waits: [], operations: [{ ...operation, status: 'succeeded' }], lastEventSeq: 2 }
   const entries = [
     { seq: 1, kind: 'user_input', text: caseSpec.turns[0].input },
-    { seq: 2, kind: 'assistant_message', text: '', toolCalls: [{ toolName: 'pump.history', arguments: {} }] },
+    {
+      seq: 2,
+      kind: 'assistant_message',
+      text: '',
+      toolCalls: [{ operationId: 'op_1', toolName: 'pump.history', toolKind: 'business.query', arguments: {} }],
+    },
     { seq: 3, kind: 'tool_result', operationId: 'op_1', status: 'succeeded', text: 'ok', truncated: false, isError: false },
   ]
   const exchanges = [
@@ -1363,22 +1447,19 @@ test('G19 execution-transport-exactly-once accepts one read or write+verify and 
     })
   const zeroErrors = { misses: [], exhausts: 0, supportHits: 0 }
 
-  for (const hits of [
-    { 'GET /PumpData/list': 1 },
-    { 'POST /device/add': 1 },
-    { 'PUT /device/1': 1 },
-    { 'PATCH /device/1': 1 },
-    { 'DELETE /device/1': 1 },
-    { 'POST /device/add': 1, 'GET /device?sn=SN-1': 1 },
-  ]) {
+  for (const hits of [{ 'GET /PumpData/list': 1 }]) {
     const evaluated = evaluate({ hits, ...zeroErrors })
     assert.equal(evaluated.passed, true, `${JSON.stringify(hits)}: ${JSON.stringify(evaluated.failures)}`)
   }
 
   for (const hits of [
+    { 'POST /device/add': 1 },
+    { 'PUT /device/1': 1 },
+    { 'PATCH /device/1': 1 },
+    { 'DELETE /device/1': 1 },
     { 'POST /device/add': 2 },
-    { 'GET /device': 2 },
     { 'POST /device/add': 1, 'POST /device/add ': 1 },
+    { 'GET /device': 2 },
     { 'GET /device': 1, 'GET /device/list': 1 },
     { 'POST /device/add': 1, 'GET /device': 1, 'POST /device/extra': 1 },
     { 'HEAD /device': 1 },
@@ -1403,6 +1484,515 @@ test('G19 execution-transport-exactly-once accepts one read or write+verify and 
       JSON.stringify(evaluated.failures)
     )
   }
+})
+
+test('G22 evaluateNaturalGateAssertions allows read-only follow-ups and rejects writes, retargeting, failed reads, and guessed first calls', async (t) => {
+  const fake = await createFakeNaturalServer(t, NATURAL_ADD)
+  const driven = await driveNaturalGateLifecycle({
+    baseUrl: fake.baseUrl,
+    runId: fake.state.runId,
+    caseSpec: NATURAL_ADD,
+    conversationId: fake.state.conversationId,
+    timeoutMs: 5000,
+    intervalMs: 5,
+    readStubSnapshot: fake.stubSnapshot,
+  })
+  assert.equal(driven.final.run.status, 'completed')
+  const targetOperation = driven.final.snapshot.operations[0]
+  assert.equal(targetOperation.id, 'op_1')
+  assert.equal(targetOperation.toolKind, 'business.command')
+
+  const makeEntries = (calls) => {
+    const entries = [{ seq: 1, kind: 'user_input', text: NATURAL_ADD.turns[0].input }]
+    let seq = 2
+    for (const call of calls) {
+      entries.push({
+        seq: seq++,
+        kind: 'assistant_message',
+        text: '',
+        toolCalls: [
+          {
+            operationId: call.operationId,
+            toolName: call.toolName,
+            toolKind: call.toolKind,
+            arguments: call.arguments,
+          },
+        ],
+      })
+      if (call.includeResult !== false) {
+        entries.push({
+          seq: seq++,
+          kind: 'tool_result',
+          operationId: call.operationId,
+          status: call.resultStatus ?? 'succeeded',
+          text: call.resultStatus === 'failed' ? 'failed' : 'ok',
+          truncated: false,
+          isError: call.resultIsError ?? call.resultStatus === 'failed',
+        })
+      }
+    }
+    entries.push({ seq, kind: 'assistant_message', text: 'completed', toolCalls: [] })
+    return entries
+  }
+  const makeExchanges = (calls) =>
+    calls.map((call, index) => ({
+      statusCode: 200,
+      infra: false,
+      error: null,
+      requestBody: { model: 'm', input: [] },
+      response: {
+        content: '',
+        tool_calls: [{ id: `call_${index + 1}`, name: call.toolName, arguments: call.arguments }],
+        finish_reason: 'tool_calls',
+        usage: null,
+      },
+    }))
+  const makeScenario = ({
+    extraCalls = [],
+    extraOperations = [],
+    hits = {
+      'POST /api/tool/device.add': 1,
+      'GET /api/tool/device.list?sn=SN-1': 2,
+    },
+    targetCall = { operationId: 'op_1', toolName: 'device.add', toolKind: 'business.command', arguments: { sn: 'SN-1' } },
+    modelTargetCall = { toolName: 'device.add', arguments: { sn: 'SN-1' } },
+    persistedExtraCalls = extraCalls,
+    targetOperationOverride = {},
+    extraEntries = [],
+    misses = [],
+    exhausts = 0,
+    supportHits = 0,
+  } = {}) => {
+    const persistedCalls = [targetCall, ...persistedExtraCalls]
+    const modelCalls = [modelTargetCall, ...extraCalls.map((call) => ({ toolName: call.toolName, arguments: call.arguments }))]
+    const operations = [{ ...targetOperation, ...targetOperationOverride }, ...extraOperations]
+    return evaluateNaturalGateAssertions({
+      caseSpec: NATURAL_ADD,
+      exchanges: makeExchanges(modelCalls),
+      run: driven.final.run,
+      waits: driven.final.waits,
+      snapshot: { ...driven.final.snapshot, operations },
+      entries: [...makeEntries(persistedCalls), ...extraEntries],
+      stubSnapshot: { hits, misses, exhausts, supportHits },
+      lifecycle: driven.lifecycle,
+    })
+  }
+  const failedNames = (result) => result.assertions.filter((item) => !item.passed).map((item) => item.name)
+  const extraRead = {
+    operationId: 'op_2',
+    toolName: 'device.list',
+    toolKind: 'business.query',
+    arguments: { sn: 'SN-1' },
+  }
+  const extraReadOp = {
+    id: 'op_2',
+    runId: 'run_nat',
+    toolName: 'device.list',
+    toolKind: 'business.query',
+    status: 'succeeded',
+    inputVersion: 1,
+  }
+
+  const oneRead = makeScenario({
+    extraCalls: [extraRead],
+    extraOperations: [extraReadOp],
+  })
+  assert.equal(oneRead.passed, true, JSON.stringify(oneRead.failures))
+
+  for (const hits of [
+    {
+      'POST /api/tool/device.add': 1,
+      'GET /api/tool/device.list?sn=SN-1': 3,
+    },
+    {
+      'POST /api/tool/device.add': 2,
+      'GET /api/tool/device.list?sn=SN-1': 2,
+    },
+  ]) {
+    const extraHit = makeScenario({
+      extraCalls: [extraRead],
+      extraOperations: [extraReadOp],
+      hits,
+    })
+    assert.equal(extraHit.passed, false, JSON.stringify(hits))
+    assert.ok(failedNames(extraHit).includes('execution-transport-exactly-once'), JSON.stringify(extraHit.failures))
+  }
+
+  const secondRead = {
+    operationId: 'op_3',
+    toolName: 'knowledge.search',
+    toolKind: 'knowledge.retrieve',
+    arguments: { query: 'SN-1' },
+  }
+  const secondReadOp = {
+    id: 'op_3',
+    runId: 'run_nat',
+    toolName: 'knowledge.search',
+    toolKind: 'knowledge.retrieve',
+    status: 'succeeded',
+    inputVersion: 1,
+  }
+  const twoReads = makeScenario({
+    extraCalls: [extraRead, secondRead],
+    extraOperations: [extraReadOp, secondReadOp],
+    hits: {
+      'POST /api/tool/device.add': 1,
+      'GET /api/tool/device.list?sn=SN-1': 2,
+      'GET /api/tool/knowledge.search?q=SN-1': 1,
+    },
+  })
+  assert.equal(twoReads.passed, true, JSON.stringify(twoReads.failures))
+
+  const wrongFirst = makeScenario({
+    extraCalls: [extraRead],
+    extraOperations: [extraReadOp],
+    modelTargetCall: { toolName: 'device.list', arguments: { sn: 'SN-1' } },
+  })
+  assert.equal(wrongFirst.passed, false)
+  assert.ok(failedNames(wrongFirst).includes('model-called-correct-tool'))
+  assert.ok(failedNames(wrongFirst).includes('model-single-tool-call'))
+
+  const guessedFirst = makeScenario({
+    extraCalls: [extraRead],
+    extraOperations: [extraReadOp],
+    targetCall: {
+      operationId: 'op_1',
+      toolName: 'device.add',
+      toolKind: 'business.command',
+      arguments: { sn: 'SN-1', type: 1 },
+    },
+    modelTargetCall: { toolName: 'device.add', arguments: { sn: 'SN-1', type: 1 } },
+  })
+  assert.equal(guessedFirst.passed, false)
+  assert.ok(failedNames(guessedFirst).includes('model-arguments-exact-provided'))
+  assert.ok(failedNames(guessedFirst).includes('final-tool-call-exact'))
+
+  const extraWrite = {
+    operationId: 'op_2',
+    toolName: 'device.reset',
+    toolKind: 'business.command',
+    arguments: { deviceId: 1 },
+  }
+  const extraWriteOp = { ...extraReadOp, id: 'op_2', toolName: 'device.reset', toolKind: 'business.command' }
+  const withWrite = makeScenario({
+    extraCalls: [extraWrite],
+    extraOperations: [extraWriteOp],
+    hits: {
+      'POST /api/tool/device.add': 1,
+      'GET /api/tool/device.list?sn=SN-1': 1,
+      'POST /api/tool/device.reset': 1,
+    },
+  })
+  assert.equal(withWrite.passed, false)
+  for (const name of ['model-single-tool-call', 'final-operation-terminal', 'final-tool-call-exact', 'execution-transport-exactly-once']) {
+    assert.ok(failedNames(withWrite).includes(name), `${name}: ${JSON.stringify(withWrite.failures)}`)
+  }
+  const extraWriteUnused = makeScenario({
+    extraCalls: [extraWrite],
+    extraOperations: [extraWriteOp],
+    hits: {
+      'POST /api/tool/device.add': 1,
+      'GET /api/tool/device.list?sn=SN-1': 1,
+    },
+  })
+  assert.equal(extraWriteUnused.passed, false)
+  assert.ok(failedNames(extraWriteUnused).includes('execution-transport-exactly-once'))
+
+  const retarget = { ...extraWrite, toolName: 'device.add', arguments: { sn: 'SN-1' } }
+  const retargetOp = { ...extraWriteOp, toolName: 'device.add' }
+  const withRetarget = makeScenario({
+    extraCalls: [retarget],
+    extraOperations: [retargetOp],
+    hits: {
+      'POST /api/tool/device.add': 2,
+      'GET /api/tool/device.list?sn=SN-1': 1,
+    },
+  })
+  assert.equal(withRetarget.passed, false)
+  for (const name of ['model-single-tool-call', 'final-operation-terminal', 'final-tool-call-exact', 'execution-transport-exactly-once']) {
+    assert.ok(failedNames(withRetarget).includes(name), `${name}: ${JSON.stringify(withRetarget.failures)}`)
+  }
+
+  const failedRead = makeScenario({
+    extraCalls: [{ ...extraRead, resultStatus: 'failed', resultIsError: true }],
+    extraOperations: [{ ...extraReadOp, status: 'failed' }],
+  })
+  assert.equal(failedRead.passed, false)
+  assert.ok(failedNames(failedRead).includes('final-operation-terminal'))
+  assert.ok(failedNames(failedRead).includes('final-tool-result-single'))
+
+  const missingResult = makeScenario({
+    extraCalls: [{ ...extraRead, includeResult: false }],
+    extraOperations: [extraReadOp],
+  })
+  assert.equal(missingResult.passed, false)
+  assert.ok(failedNames(missingResult).includes('final-tool-result-single'))
+
+  // F-3：调用、Operation、tool_result 必须一一对应，隐藏 Operation、孤儿结果、重复结果均拒绝。
+  const hiddenReadOp = { ...extraReadOp, id: 'op_hidden', toolName: 'knowledge.search', toolKind: 'knowledge.retrieve' }
+  const hiddenOperation = makeScenario({
+    extraCalls: [extraRead],
+    extraOperations: [extraReadOp, hiddenReadOp],
+    hits: {
+      'POST /api/tool/device.add': 1,
+      'GET /api/tool/device.list?sn=SN-1': 1,
+      'GET /api/tool/knowledge.search?q=SN-1': 1,
+    },
+  })
+  assert.equal(hiddenOperation.passed, false)
+  assert.ok(failedNames(hiddenOperation).includes('final-calls-operations-aligned'))
+  assert.ok(failedNames(hiddenOperation).includes('final-tool-result-single'))
+
+  const missingOperation = makeScenario({
+    extraCalls: [extraRead],
+    hits: { 'POST /api/tool/device.add': 1, 'GET /api/tool/device.list?sn=SN-1': 2 },
+  })
+  assert.equal(missingOperation.passed, false)
+  assert.ok(failedNames(missingOperation).includes('final-calls-operations-aligned'))
+  assert.ok(failedNames(missingOperation).includes('final-operation-kind-counts'))
+
+  const orphanResult = makeScenario({
+    extraCalls: [extraRead],
+    extraOperations: [extraReadOp],
+    extraEntries: [{ seq: 99, kind: 'tool_result', operationId: 'op_orphan', status: 'succeeded', text: 'ok', truncated: false, isError: false }],
+  })
+  assert.equal(orphanResult.passed, false)
+  assert.ok(failedNames(orphanResult).includes('final-tool-result-single'))
+
+  const duplicateResult = makeScenario({
+    extraCalls: [extraRead],
+    extraOperations: [extraReadOp],
+    extraEntries: [{ seq: 99, kind: 'tool_result', operationId: 'op_1', status: 'succeeded', text: 'duplicate', truncated: false, isError: false }],
+  })
+  assert.equal(duplicateResult.passed, false)
+  assert.ok(failedNames(duplicateResult).includes('final-tool-result-single'))
+
+  // F-4：目标 Operation 的 argsSummary 必须等于 provided 与 N3 提交值的合并结果。
+  const wrongArgsSummary = makeScenario({
+    extraCalls: [extraRead],
+    extraOperations: [extraReadOp],
+    targetOperationOverride: { argsSummary: { ...targetOperation.argsSummary, state: 1 } },
+  })
+  assert.equal(wrongArgsSummary.passed, false)
+  assert.ok(failedNames(wrongArgsSummary).includes('final-target-arguments-exact'))
+
+  // 目标 kind 未知或非原始 kind 必须失败（不能用工具名前缀推断只读许可）。
+  const unknownTargetKind = makeScenario({
+    extraCalls: [extraRead],
+    extraOperations: [extraReadOp],
+    targetOperationOverride: { toolKind: 'custom.unknown' },
+  })
+  assert.equal(unknownTargetKind.passed, false)
+  assert.ok(failedNames(unknownTargetKind).includes('target-operation-kind-known'))
+  const missingTargetKind = makeScenario({
+    extraCalls: [extraRead],
+    extraOperations: [extraReadOp],
+    targetOperationOverride: { toolKind: undefined },
+  })
+  assert.equal(missingTargetKind.passed, false)
+  assert.ok(failedNames(missingTargetKind).includes('target-operation-kind-known'))
+  const unknownExtraKind = makeScenario({
+    extraCalls: [{ ...extraRead, toolKind: 'custom.unknown' }],
+    extraOperations: [{ ...extraReadOp, toolKind: 'custom.unknown' }],
+  })
+  assert.equal(unknownExtraKind.passed, false)
+  for (const name of ['model-single-tool-call', 'final-operation-terminal', 'final-tool-call-exact', 'final-operation-kind-counts']) {
+    assert.ok(failedNames(unknownExtraKind).includes(name), `${name}: ${JSON.stringify(unknownExtraKind.failures)}`)
+  }
+
+  // 目标写未执行 / 缺少 verify GET / verify 多打 / otherHits、misses、exhausts、supportHits 均失败。
+  const targetWriteNotExecuted = makeScenario({
+    extraCalls: [extraRead],
+    extraOperations: [extraReadOp],
+    hits: { 'GET /api/tool/device.list?sn=SN-1': 2 },
+  })
+  assert.equal(targetWriteNotExecuted.passed, false)
+  assert.ok(failedNames(targetWriteNotExecuted).includes('execution-transport-exactly-once'))
+
+  const targetWriteMissingVerify = makeScenario({
+    extraCalls: [extraRead],
+    extraOperations: [extraReadOp],
+    hits: { 'POST /api/tool/device.add': 1, 'GET /api/tool/device.list?sn=SN-1': 1 },
+  })
+  assert.equal(targetWriteMissingVerify.passed, false)
+  assert.ok(failedNames(targetWriteMissingVerify).includes('execution-transport-exactly-once'))
+
+  const targetWriteExtraVerify = makeScenario({
+    extraCalls: [extraRead],
+    extraOperations: [extraReadOp],
+    hits: { 'POST /api/tool/device.add': 1, 'GET /api/tool/device.list?sn=SN-1': 3 },
+  })
+  assert.equal(targetWriteExtraVerify.passed, false)
+  assert.ok(failedNames(targetWriteExtraVerify).includes('execution-transport-exactly-once'))
+
+  for (const transportTamper of [
+    { hits: { 'POST /api/tool/device.add': 1, 'GET /api/tool/device.list?sn=SN-1': 2, 'HEAD /api/tool/device.add': 1 } },
+    { hits: { 'POST /api/tool/device.add': 1, 'GET /api/tool/device.list?sn=SN-1': 2, 'OPTIONS /api/tool/device.add': 1 } },
+    { hits: { 'POST /api/tool/device.add': 1, 'GET /api/tool/device.list?sn=SN-1': 2 }, misses: [{ method: 'GET', path: '/missing' }] },
+    { hits: { 'POST /api/tool/device.add': 1, 'GET /api/tool/device.list?sn=SN-1': 2 }, exhausts: 1 },
+    { hits: { 'POST /api/tool/device.add': 1, 'GET /api/tool/device.list?sn=SN-1': 2 }, supportHits: 1 },
+  ]) {
+    const tamperedTransport = makeScenario({
+      extraCalls: [extraRead],
+      extraOperations: [extraReadOp],
+      ...transportTamper,
+    })
+    assert.equal(tamperedTransport.passed, false, JSON.stringify(transportTamper))
+    assert.ok(failedNames(tamperedTransport).includes('execution-transport-exactly-once'), JSON.stringify(tamperedTransport.failures))
+  }
+})
+
+test('G23 read target allows an additional read-only follow-up but rejects recalling the target', async (t) => {
+  const fake = await createFakeNaturalServer(t, NATURAL_READ)
+  const driven = await driveNaturalGateLifecycle({
+    baseUrl: fake.baseUrl,
+    runId: fake.state.runId,
+    caseSpec: NATURAL_READ,
+    conversationId: fake.state.conversationId,
+    timeoutMs: 5000,
+    intervalMs: 5,
+    readStubSnapshot: fake.stubSnapshot,
+  })
+  const targetOperation = driven.final.snapshot.operations[0]
+  assert.equal(targetOperation.toolKind, 'business.query')
+  assert.deepEqual(targetOperation.argsSummary, { deviceId: 1 })
+  const targetCall = { operationId: 'op_1', toolName: 'pump.history', toolKind: 'business.query', arguments: {} }
+  const extraRead = { operationId: 'op_2', toolName: 'device.list', toolKind: 'business.query', arguments: { sn: 'SN-1' } }
+  const extraReadOp = {
+    id: 'op_2',
+    runId: 'run_nat',
+    toolName: 'device.list',
+    toolKind: 'business.query',
+    status: 'succeeded',
+    inputVersion: 1,
+  }
+  const makeEntries = (calls) => {
+    const entries = [{ seq: 1, kind: 'user_input', text: NATURAL_READ.turns[0].input }]
+    let seq = 2
+    for (const call of calls) {
+      entries.push({ seq: seq++, kind: 'assistant_message', text: '', toolCalls: [call] })
+      entries.push({
+        seq: seq++,
+        kind: 'tool_result',
+        operationId: call.operationId,
+        status: 'succeeded',
+        text: 'ok',
+        truncated: false,
+        isError: false,
+      })
+    }
+    entries.push({ seq, kind: 'assistant_message', text: 'completed', toolCalls: [] })
+    return entries
+  }
+  const makeExchanges = (calls) =>
+    calls.map((call, index) => ({
+      statusCode: 200,
+      infra: false,
+      error: null,
+      requestBody: { model: 'm', input: [] },
+      response: {
+        content: '',
+        tool_calls: [{ id: `call_${index + 1}`, name: call.toolName, arguments: call.arguments }],
+        finish_reason: 'tool_calls',
+        usage: null,
+      },
+    }))
+  const evaluate = ({ calls = [targetCall, extraRead], operations = [targetOperation, extraReadOp], hits } = {}) =>
+    evaluateNaturalGateAssertions({
+      caseSpec: NATURAL_READ,
+      exchanges: makeExchanges(calls),
+      run: driven.final.run,
+      waits: driven.final.waits,
+      snapshot: { ...driven.final.snapshot, operations },
+      entries: makeEntries(calls),
+      stubSnapshot: {
+        hits: hits ?? { 'GET /api/tool/pump.history?deviceId=1': 1, 'GET /api/tool/device.list?sn=SN-1': 1 },
+        misses: [],
+        exhausts: 0,
+        supportHits: 0,
+      },
+      lifecycle: driven.lifecycle,
+    })
+  const failedNames = (result) => result.assertions.filter((item) => !item.passed).map((item) => item.name)
+
+  const additionalRead = evaluate()
+  assert.equal(additionalRead.passed, true, JSON.stringify(additionalRead.failures))
+  const extraWrite = evaluate({
+    calls: [targetCall, { ...extraRead, operationId: 'op_2', toolName: 'device.set', toolKind: 'business.command' }],
+    operations: [targetOperation, { ...extraReadOp, toolName: 'device.set', toolKind: 'business.command' }],
+    hits: { 'GET /api/tool/pump.history?deviceId=1': 1, 'POST /api/tool/device.set': 1 },
+  })
+  assert.equal(extraWrite.passed, false)
+  assert.ok(failedNames(extraWrite).includes('execution-transport-exactly-once'))
+
+  const recallTarget = evaluate({
+    calls: [targetCall, { ...targetCall, operationId: 'op_2' }],
+    operations: [targetOperation, { ...extraReadOp, toolName: 'pump.history' }],
+    hits: { 'GET /api/tool/pump.history?deviceId=1': 2 },
+  })
+  assert.equal(recallTarget.passed, false)
+  for (const name of ['model-single-tool-call', 'final-operation-terminal', 'final-tool-call-exact']) {
+    assert.ok(failedNames(recallTarget).includes(name), `${name}: ${JSON.stringify(recallTarget.failures)}`)
+  }
+})
+
+test('G24 read target accepted awaiting_approval requires approval but does not require write transport', async (t) => {
+  const fake = await createFakeNaturalServer(t, NATURAL_READ, { requireReadApproval: true })
+  const driven = await driveNaturalGateLifecycle({
+    baseUrl: fake.baseUrl,
+    runId: fake.state.runId,
+    caseSpec: NATURAL_READ,
+    conversationId: fake.state.conversationId,
+    timeoutMs: 5000,
+    intervalMs: 5,
+    readStubSnapshot: fake.stubSnapshot,
+  })
+  assert.equal(driven.lifecycle.accepted.body.operationStatus, 'awaiting_approval')
+  assert.equal(driven.lifecycle.approval.status, 201)
+  assert.equal(driven.final.run.status, 'completed')
+  assert.deepEqual(driven.final.stub.hits, { 'GET /api/tool/pump.history?deviceId=1': 1 })
+  const exchanges = [
+    {
+      statusCode: 200,
+      infra: false,
+      error: null,
+      requestBody: {
+        model: 'm',
+        input: [{ role: 'user', content: [{ type: 'input_text', text: NATURAL_READ.turns[0].input }] }],
+      },
+      response: {
+        content: '',
+        tool_calls: [{ id: 'call_1', name: 'pump.history', arguments: {} }],
+        finish_reason: 'tool_calls',
+        usage: null,
+      },
+    },
+  ]
+  const evaluate = (lifecycle) =>
+    evaluateNaturalGateAssertions({
+      caseSpec: NATURAL_READ,
+      exchanges,
+      run: driven.final.run,
+      waits: driven.final.waits,
+      snapshot: driven.final.snapshot,
+      entries: driven.final.entries,
+      stubSnapshot: driven.final.stub,
+      lifecycle,
+    })
+  const evaluated = evaluate(driven.lifecycle)
+  assert.equal(evaluated.passed, true, JSON.stringify(evaluated.failures))
+  const assertionNames = evaluated.assertions.map((item) => item.name)
+  assert.ok(assertionNames.includes('lifecycle-accepted-requires-approval'))
+  assert.ok(assertionNames.includes('lifecycle-approval-required'))
+  assert.ok(!assertionNames.includes('lifecycle-approval-write-transport'))
+  const missingApproval = structuredClone(driven.lifecycle)
+  delete missingApproval.approval
+  const missingResult = evaluate(missingApproval)
+  assert.equal(missingResult.passed, false)
+  const failed = missingResult.assertions.filter((item) => !item.passed).map((item) => item.name)
+  assert.ok(failed.includes('lifecycle-approval-required'))
+  assert.ok(failed.includes('lifecycle-approval-decided'))
+  assert.ok(!failed.includes('lifecycle-approval-write-transport'))
 })
 
 test('G20 runNaturalGateCase loads per-case fixtures into the stub and fails explicitly on missing or empty routes', async (t) => {
