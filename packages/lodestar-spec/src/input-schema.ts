@@ -156,7 +156,11 @@ function utf8Length(text: string): number {
   return bytes
 }
 
-function isValidEnumLabel(value: unknown): value is string {
+/**
+ * 校验单个 enumLabels 标签：非空/非全空白的纯文本字符串，最多 64 码点，且不含控制、双向、零宽、换行字符。
+ * 投影与装载期校验共用这一判定，避免两处禁字符集漂移。
+ */
+export function isValidEnumLabel(value: unknown): value is string {
   if (typeof value !== 'string') return false
   if (value.trim().length === 0) return false
   const points = Array.from(value)

@@ -1,7 +1,7 @@
 import Ajv2020 from 'ajv/dist/2020.js'
 import type { Binding, ToolManifest } from '@eosway/lodestar-capset'
 import { resolvePath } from '@eosway/lodestar-core'
-import { describeError, isWriteKind } from '@eosway/lodestar-spec'
+import { describeError, isValidEnumLabel, isWriteKind } from '@eosway/lodestar-spec'
 
 import { placeholdersOf } from '../../path-template.js'
 import type { InputValidator, OutputValidator } from '../../registry.js'
@@ -129,6 +129,104 @@ export function uiChartIssues(tool: ToolManifest, file: string): CapsetIssue[] {
     })
   }
 
+  return issues
+}
+
+const ENUM_LABEL_FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+const ENUM_LABEL_SCHEMA_RECORD_KEYWORDS = ['properties', 'patternProperties', '$defs', 'definitions', 'dependentSchemas'] as const
+const ENUM_LABEL_SCHEMA_SINGLE_KEYWORDS = [
+  'additionalProperties',
+  'propertyNames',
+  'contains',
+  'if',
+  'then',
+  'else',
+  'not',
+  'unevaluatedProperties',
+  'unevaluatedItems',
+] as const
+const ENUM_LABEL_SCHEMA_ARRAY_KEYWORDS = ['allOf', 'anyOf', 'oneOf', 'prefixItems'] as const
+
+function isPlainEnumLabelSchemaNode(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
+  const prototype: unknown = Object.getPrototypeOf(value)
+  return prototype === Object.prototype || prototype === null
+}
+
+/**
+ * 装载期 fail-closed 校验 inputSchema 各层级的 enumLabels（含嵌套 properties/items/combinators）。
+ *
+ * 合法 enumLabels 原样保留；非法不是静默丢弃，而是抛出 CapsetIssue 让 capset 装载失败。
+ * 标签判定与 spec 投影共用 `isValidEnumLabel`，禁字符集不会两处漂移。
+ */
+export function enumLabelsIssues(tool: ToolManifest, file: string): CapsetIssue[] {
+  const issues: CapsetIssue[] = []
+  const prefix = `工具 ${tool.name}（${tool.kind}）的 inputSchema enumLabels 非法`
+
+  const visit = (node: unknown, path: string): void => {
+    if (!isPlainEnumLabelSchemaNode(node)) return
+
+    if (Object.hasOwn(node, 'enumLabels')) {
+      const labelsPath = `${path}/enumLabels`
+      const rawLabels = node['enumLabels']
+      if (!isPlainEnumLabelSchemaNode(rawLabels)) {
+        issues.push({ file, path: labelsPath, message: `${prefix}：enumLabels 必须是普通对象` })
+      } else if (!Array.isArray(node['enum'])) {
+        issues.push({ file, path: labelsPath, message: `${prefix}：enumLabels 只能出现在声明了 enum 的字段上` })
+      } else {
+        const allowedKeys = new Set<string>()
+        for (const value of node['enum']) {
+          if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') allowedKeys.add(String(value))
+        }
+        for (const key of Object.keys(rawLabels)) {
+          const entryPath = `${labelsPath}/${escapePointerSegment(key)}`
+          if (ENUM_LABEL_FORBIDDEN_KEYS.has(key)) {
+            issues.push({ file, path: entryPath, message: `${prefix}：键不能是原型敏感键 ${JSON.stringify(key)}` })
+            continue
+          }
+          if (!allowedKeys.has(key)) {
+            issues.push({ file, path: entryPath, message: `${prefix}：键 ${JSON.stringify(key)} 不是对应 enum 内标量的规范字符串` })
+            continue
+          }
+          const label = rawLabels[key]
+          if (typeof label !== 'string') {
+            issues.push({ file, path: entryPath, message: `${prefix}：键 ${JSON.stringify(key)} 的标签必须是字符串` })
+            continue
+          }
+          if (!isValidEnumLabel(label)) {
+            issues.push({
+              file,
+              path: entryPath,
+              message: `${prefix}：键 ${JSON.stringify(key)} 的标签必须是非空纯文本、至多 64 码点且不含控制/双向/零宽/换行字符`,
+            })
+          }
+        }
+      }
+    }
+
+    for (const keyword of ENUM_LABEL_SCHEMA_RECORD_KEYWORDS) {
+      const children = node[keyword]
+      if (!isPlainEnumLabelSchemaNode(children)) continue
+      for (const [name, child] of Object.entries(children)) visit(child, `${path}/${keyword}/${escapePointerSegment(name)}`)
+    }
+    if (Object.hasOwn(node, 'items')) {
+      const items = node['items']
+      if (Array.isArray(items)) {
+        items.forEach((child, index) => visit(child, `${path}/items/${index}`))
+      } else {
+        visit(items, `${path}/items`)
+      }
+    }
+    for (const keyword of ENUM_LABEL_SCHEMA_SINGLE_KEYWORDS) {
+      if (Object.hasOwn(node, keyword)) visit(node[keyword], `${path}/${keyword}`)
+    }
+    for (const keyword of ENUM_LABEL_SCHEMA_ARRAY_KEYWORDS) {
+      const children = node[keyword]
+      if (Array.isArray(children)) children.forEach((child, index) => visit(child, `${path}/${keyword}/${index}`))
+    }
+  }
+
+  visit(tool.inputSchema, '/inputSchema')
   return issues
 }
 
@@ -316,7 +414,10 @@ export function compileInput(ajv: Ajv2020, tool: ToolManifest): InputValidator {
       if (!missing.includes(dotted)) missing.push(dotted)
     }
 
-    const ordered = found.map((error, index) => {
+    // 缺失必填已全部进入 `missing`，不能再列为字段错误：上层只有「errors 为空且 missing 非空」
+    // 才会创建补参等待；把 required 塞回 errors 会把自然缺参误路由成整批非法调用。
+    const fieldErrors = found.filter((error) => error.keyword !== 'required')
+    const ordered = fieldErrors.map((error, index) => {
       const pointer = pointerOfError(error)
       const keyword = typeof error.keyword === 'string' && error.keyword.length > 0 ? error.keyword : undefined
       const template = keyword === undefined ? undefined : INPUT_ERROR_MESSAGES[keyword]

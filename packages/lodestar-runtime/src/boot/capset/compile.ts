@@ -13,7 +13,17 @@ import {
   type PendingVerify,
   type SchemaSet,
 } from './contracts.js'
-import { compileInput, compileOutput, createValidators, extractPathProblem, issuesOf, pathParamIssues, uiChartIssues, verifyIssues } from './validators.js'
+import {
+  compileInput,
+  compileOutput,
+  createValidators,
+  enumLabelsIssues,
+  extractPathProblem,
+  issuesOf,
+  pathParamIssues,
+  uiChartIssues,
+  verifyIssues,
+} from './validators.js'
 
 /**
  * 只校验清单形态，不编译。
@@ -78,6 +88,8 @@ export function compileCapset(files: CapsetFiles, schemas: SchemaSet, options: C
     }
 
     const tool = raw as ToolManifest
+    // enumLabels 是资产输入的展示标签：非法必须在装载期拒绝，不能静默丢弃或带病启动。
+    issues.push(...enumLabelsIssues(tool, `tools/${file}`))
     if (missing.has(tool.name)) {
       const reason = manifest.capabilities.missing?.find((entry) => entry.tool === tool.name)?.reason ?? 'missing'
       diagnostics.push({ kind: 'missing', tool: tool.name, reason })

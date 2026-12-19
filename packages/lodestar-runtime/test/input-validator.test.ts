@@ -42,7 +42,7 @@ describe('compileInput structured validation', () => {
     })
   })
 
-  it('orders missing paths by required declaration and errors by property declaration', () => {
+  it('keeps required-only missing paths out of errors and orders missing by declaration', () => {
     const validate = compileInput(
       ajv,
       toolWith({
@@ -58,10 +58,7 @@ describe('compileInput structured validation', () => {
 
     expect(validate({ beta: 'ok' })).toEqual({
       ok: false,
-      errors: [
-        { path: '/alpha', message: '必填字段缺失', keyword: 'required' },
-        { path: '/zeta', message: '必填字段缺失', keyword: 'required' },
-      ],
+      errors: [],
       missing: ['zeta', 'alpha'],
     })
   })
@@ -85,15 +82,12 @@ describe('compileInput structured validation', () => {
 
     expect(validate({ a: {} })).toEqual({
       ok: false,
-      errors: [
-        { path: '/a/first', message: '必填字段缺失', keyword: 'required' },
-        { path: '/a/second', message: '必填字段缺失', keyword: 'required' },
-      ],
+      errors: [],
       missing: ['a.second', 'a.first'],
     })
     expect(validate({})).toEqual({
       ok: false,
-      errors: [{ path: '/a', message: '必填字段缺失', keyword: 'required' }],
+      errors: [],
       missing: ['a'],
     })
   })
@@ -118,7 +112,7 @@ describe('compileInput structured validation', () => {
 
     expect(validate({ items: [{ id: 'ok' }, {}] })).toEqual({
       ok: false,
-      errors: [{ path: '/items/1/id', message: '必填字段缺失', keyword: 'required' }],
+      errors: [],
       missing: ['items.1.id'],
     })
   })
@@ -219,10 +213,7 @@ describe('compileInput structured validation', () => {
 
     expect(validate({ a: 5 })).toEqual({
       ok: false,
-      errors: [
-        { path: '/a', message: '类型不符', keyword: 'type' },
-        { path: '/b', message: '必填字段缺失', keyword: 'required' },
-      ],
+      errors: [{ path: '/a', message: '类型不符', keyword: 'type' }],
       missing: ['b'],
     })
   })
