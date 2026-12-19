@@ -124,7 +124,7 @@ export function actorHeaders(extra = {}) {
   return {
     'x-lodestar-user': `v1;id=${encodeURIComponent(DEFAULT_ACTOR_ID)};u=${encodeURIComponent(DEFAULT_ACTOR_NAME)}`,
     authorization: `Bearer ${process.env.LODESTAR_EVAL_AUTHORIZATION ?? 'eval-local-token'}`,
-    'x-lodestar-permissions': process.env.ACTOR_PERMISSIONS ?? DEFAULT_ACTOR_PERMISSIONS,
+    'x-lodestar-permissions': process.env.LODESTAR_EVAL_ACTOR_PERMISSIONS ?? DEFAULT_ACTOR_PERMISSIONS,
     ...extra,
   }
 }
@@ -655,7 +655,9 @@ function inputSubmissionError(body, wait) {
   if (typeof body.id !== 'string' || body.id.length === 0) return 'id 缺失'
   if (body.waitId !== wait.id) return `waitId=${body.waitId} 与 ${wait.id} 不一致`
   if (body.operationId !== wait.operationId) return `operationId=${body.operationId} 与 ${wait.operationId} 不一致`
-  if (body.inputVersion !== wait.inputVersion) return `inputVersion=${body.inputVersion} 与 ${wait.inputVersion} 不一致`
+  if (body.inputVersion !== wait.inputVersion + 1) {
+    return `inputVersion=${body.inputVersion} 与期望 ${wait.inputVersion + 1}（提交前 ${wait.inputVersion} + 1）不一致`
+  }
   if (!['awaiting_input', 'awaiting_approval', 'ready'].includes(body.operationStatus)) {
     return `operationStatus=${JSON.stringify(body.operationStatus)} 非法`
   }

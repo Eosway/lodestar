@@ -249,7 +249,7 @@ function createFakeKernel(options = {}) {
       id: `sub_${state.submissionSeq}`,
       waitId: wait.id,
       operationId: wait.operationId,
-      inputVersion: wait.inputVersion,
+      inputVersion: wait.inputVersion + 1,
       operationStatus: 'ready',
       submittedAt: now(),
       submittedBy: 'eval-runner',

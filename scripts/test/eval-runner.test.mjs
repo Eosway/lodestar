@@ -19,7 +19,19 @@ import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { createServer } from 'node:http'
 
-import { judgeCase, needsBuild, freePort, waitForReady, runCase, runSuite, summarize, startServer } from '../lib/eval-runner.mjs'
+import {
+  actorHeaders,
+  DEFAULT_ACTOR_PERMISSIONS,
+  driveTurn,
+  judgeCase,
+  needsBuild,
+  freePort,
+  waitForReady,
+  runCase,
+  runSuite,
+  summarize,
+  startServer,
+} from '../lib/eval-runner.mjs'
 
 const ROOT = resolve(fileURLToPath(new URL('../..', import.meta.url)))
 const ENV_FILE = 'D:/Code/hrkj/capset-water/.local/env.ps1'
@@ -97,6 +109,107 @@ function writeConfirmationSecretProbe(dir) {
 const MINIMAL = { id: 'r-min', group: 'A', turns: [{ input: '只回答两个字：收到' }], expect: { status: 'completed', runsInTurn: 1 } }
 
 // ---------------------------------------------------------------- 判分（纯函数）
+
+test('actorHeaders ignores dev ACTOR_PERMISSIONS and honors the dedicated eval override', (t) => {
+  const previousDev = process.env.ACTOR_PERMISSIONS
+  const previousEval = process.env.LODESTAR_EVAL_ACTOR_PERMISSIONS
+  t.after(() => {
+    if (previousDev === undefined) delete process.env.ACTOR_PERMISSIONS
+    else process.env.ACTOR_PERMISSIONS = previousDev
+    if (previousEval === undefined) delete process.env.LODESTAR_EVAL_ACTOR_PERMISSIONS
+    else process.env.LODESTAR_EVAL_ACTOR_PERMISSIONS = previousEval
+  })
+
+  process.env.ACTOR_PERMISSIONS = 'alarm:read'
+  delete process.env.LODESTAR_EVAL_ACTOR_PERMISSIONS
+  const defaultHeaders = actorHeaders()
+  assert.equal(defaultHeaders['x-lodestar-permissions'], DEFAULT_ACTOR_PERMISSIONS)
+  assert.match(defaultHeaders['x-lodestar-permissions'], /(?:^|,)device:write(?:,|$)/)
+
+  process.env.LODESTAR_EVAL_ACTOR_PERMISSIONS = 'eval:custom,device:read'
+  const overrideHeaders = actorHeaders()
+  assert.equal(overrideHeaders['x-lodestar-permissions'], 'eval:custom,device:read')
+})
+
+async function startInputVersionKernel(t, { returnedInputVersion }) {
+  let runStatus = 'waiting'
+  const wait = {
+    id: 'wait_input_version',
+    runId: 'run_input_version',
+    operationId: 'op_input_version',
+    kind: 'input',
+    status: 'open',
+    inputVersion: 1,
+    createdAt: '2026-01-01T00:00:00.000Z',
+  }
+  const server = createServer((request, response) => {
+    let raw = ''
+    request.on('data', (chunk) => {
+      raw += chunk
+    })
+    request.on('end', () => {
+      const send = (status, payload) => {
+        response.writeHead(status, { 'content-type': 'application/json' })
+        response.end(JSON.stringify(payload))
+      }
+      if (request.method === 'POST' && request.url === '/runs') return send(202, { runId: wait.runId, conversationId: 'conv_input_version' })
+      if (request.method === 'GET' && request.url === `/runs/${wait.runId}`) return send(200, { id: wait.runId, status: runStatus })
+      if (request.method === 'GET' && request.url === `/runs/${wait.runId}/waits`) {
+        return send(200, { lastEventSeq: 1, waits: wait.status === 'open' ? [{ ...wait }] : [] })
+      }
+      if (request.method === 'POST' && request.url === `/runs/${wait.runId}/waits/${wait.id}/input`) {
+        const parsed = JSON.parse(raw)
+        assert.equal(parsed.inputVersion, 1)
+        wait.status = 'submitted'
+        runStatus = 'completed'
+        return send(201, {
+          id: 'inp_input_version',
+          waitId: wait.id,
+          operationId: wait.operationId,
+          inputVersion: returnedInputVersion,
+          operationStatus: 'ready',
+          submittedAt: '2026-01-01T00:00:00.000Z',
+          submittedBy: 'eval-runner',
+        })
+      }
+      send(404, { error: 'not_found' })
+    })
+  })
+  await new Promise((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', resolve)
+  })
+  t.after(() => new Promise((resolve) => server.close(resolve)))
+  const address = server.address()
+  return `http://127.0.0.1:${address.port}`
+}
+
+test('driveTurn accepts the N3 receipt inputVersion produced by the incrementing server contract', async (t) => {
+  const baseUrl = await startInputVersionKernel(t, { returnedInputVersion: 2 })
+  const driven = await driveTurn({
+    baseUrl,
+    conversationId: 'conv_input_version',
+    turn: { input: '补齐缺参', actions: [{ on: 'pendingInput', values: { deviceId: 1 } }] },
+    timeoutMs: 5000,
+    intervalMs: 10,
+  })
+  assert.equal(driven.actionError, undefined, driven.actionError)
+  assert.deepEqual(driven.statuses, ['completed'])
+  assert.equal(driven.inputs[0].status, 201)
+  assert.equal(driven.inputs[0].operationStatus, 'ready')
+})
+
+test('driveTurn rejects an N3 receipt that echoes the pre-submit inputVersion', async (t) => {
+  const baseUrl = await startInputVersionKernel(t, { returnedInputVersion: 1 })
+  const driven = await driveTurn({
+    baseUrl,
+    conversationId: 'conv_input_version',
+    turn: { input: '补齐缺参', actions: [{ on: 'pendingInput', values: { deviceId: 1 } }] },
+    timeoutMs: 5000,
+    intervalMs: 10,
+  })
+  assert.match(driven.actionError ?? '', /inputVersion=1 与期望 2（提交前 1 \+ 1）不一致/)
+})
 
 const turnWith = (reply, tools, status = 'completed') => ({
   runIds: ['run_1'],
