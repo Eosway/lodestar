@@ -15,7 +15,7 @@
  */
 
 import { spawn, spawnSync } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
+import { randomBytes, randomUUID } from 'node:crypto'
 import { createServer } from 'node:net'
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
@@ -230,6 +230,12 @@ export async function startServer(options) {
   const port = await freePort()
   const baseUrl = `http://127.0.0.1:${port}`
   const logPath = join(dir, 'server.log')
+  const suppliedConfirmationSecret =
+    env.LODESTAR_CONFIRMATION_SECRET !== undefined ? env.LODESTAR_CONFIRMATION_SECRET : process.env.LODESTAR_CONFIRMATION_SECRET
+  const confirmationSecret =
+    typeof suppliedConfirmationSecret === 'string' && suppliedConfirmationSecret.trim().length > 0
+      ? suppliedConfirmationSecret
+      : randomBytes(32).toString('hex')
 
   const child = spawn(process.execPath, [resolvedEntry], {
     cwd: root,
@@ -245,6 +251,7 @@ export async function startServer(options) {
       CAPSET_DIR: capsetDir,
       LODESTAR_WRITE_TOOLS: 'on',
       LODESTAR_RUN_TIMEOUT_MS: '180000',
+      LODESTAR_CONFIRMATION_SECRET: confirmationSecret,
     },
   })
 

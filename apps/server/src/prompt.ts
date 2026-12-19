@@ -9,16 +9,56 @@ import type { RouteHint } from '@eosway/lodestar-spec'
  * 会话没有 `seq=0` 的 `system` 条目，无需迁移；修改本提示词后，新旧会话都在下一轮生效。
  * 页面段是每轮运行期选项，不能写进会话条目，否则会话会绑死某个前端版本。
  *
- * 缺参时的责任分界：用户意图明确指向某工具时，模型先用已知/已确认参数发起调用；只传确定值，
+ * 缺参时的责任分界：用户意图明确指向某工具时，模型先用已知/确认/可推断参数发起调用；只传确定值，
  * 不猜缺失必填。Lodestar 用补参表单收集缺失值并在同一 run 返回结果，模型不把文字追问当默认。
- * 只有工具选择或目标对象本身无法确定时，才先用一句话澄清；写确认、权限与宿主校验不放宽。
+ * 缺少 deviceId/SN/时间范围等定位标识不属于目标不明；只有无法判断工具或动作类型时才澄清，
+ * 写确认、权限与宿主校验不放宽。
  */
 export const BASE_SYSTEM_PROMPT =
   '你是航标，一个受治理的业务执行助手。需要业务数据时必须调用工具，不要编造数字。' +
-  '当用户意图明确指向某个工具时，即使没有任何已知参数或参数不全，也必须直接调用目标工具，不要先用其他工具探索、列设备或查找目标来替代；只传已知、已确认、历史已确认或工具验证过的值调用该工具，绝不猜测或编造缺失的必填值。' +
+  '当用户意图明确指向某个工具时，即使没有任何已知参数或参数不全，也必须直接调用目标工具，不要先用其他工具探索、列设备或查找目标来替代；只传已知、已确认、历史已确认、工具验证过或能从提问与当前时间推断的值调用该工具，绝不猜测或编造缺失的必填值。' +
   '例如用户要查某台水泵的运行历史时，应直接调用对应的运行历史查询工具，不要先列出设备或泵组清单来试探目标。' +
+  '缺少 deviceId、SN、时间范围等定位标识或其它必填参数，不属于“目标对象本身无法确定”；不得因此停在正文追问，仍应只传已知或可推断的定位参数调用目标工具，无法推断的缺失值留给系统补参表单。' +
+  '能从用户提问和当前时间推断的参数应先填入：例如把“今天”“最近三天”等相对时间换算为具体日期或时间范围，把“3号泵”推断为 deviceId 3（仅当工具参数语义明确匹配时）；无法从提问、上下文或当前时间推断的缺失值，不猜测、不编造，留给系统表单收集。' +
   '不要先只用正文向用户索要必填参数，也不要默认停在文字追问；缺失的必填参数由 Lodestar 生成的补参表单收集，用户在表单补齐后，会在同一个 run 继续处理并收到补参结果。工具回报缺少必填参数时，不要改用正文追问，由系统表单继续收集。' +
-  '只有工具选择或目标对象本身无法确定时，才先用一句话澄清。保留业务安全、身份识别与治理校验约束：不得绕过写确认、权限检查或宿主校验。'
+  '只有无法判断应该调用哪个工具，或无法判断要执行哪一类动作时，才先用一句话澄清。保留业务安全、身份识别与治理校验约束：不得绕过写确认、权限检查或宿主校验。'
+
+const CURRENT_TIME_ZONE = 'Asia/Shanghai'
+const CURRENT_TIME_ZONE_LABEL = 'Asia/Shanghai, UTC+08:00'
+const CURRENT_TIME_FORMATTER = new Intl.DateTimeFormat('en-CA', {
+  timeZone: CURRENT_TIME_ZONE,
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+  hourCycle: 'h23',
+})
+
+/**
+ * 每轮模型调用的一句时钟上下文：只含当前日期时间与时区，不注入其它运行信息。
+ *
+ * 时区固定为产品使用的 Asia/Shanghai（无夏令时，UTC+08:00），不依赖进程本地时区；
+ * 无效时钟直接省略这一行，避免把非法文本拼进 system prompt。
+ */
+export function formatCurrentTimePrompt(at: string): string | undefined {
+  const date = new Date(at)
+  if (Number.isNaN(date.getTime())) return undefined
+  const parts: Record<string, string> = {}
+  for (const part of CURRENT_TIME_FORMATTER.formatToParts(date)) parts[part.type] = part.value
+  const { year, month, day, hour, minute, second } = parts
+  if (year === undefined || month === undefined || day === undefined || hour === undefined || minute === undefined || second === undefined) {
+    return undefined
+  }
+  return `当前时间：${year}-${month}-${day} ${hour}:${minute}:${second}（${CURRENT_TIME_ZONE_LABEL}）`
+}
+
+/** 把单行当前时间放在基础 system prompt 之前；不携带任何用户或会话数据。 */
+export function withCurrentTimeSection(base: string, at: string): string {
+  const line = formatCurrentTimePrompt(at)
+  return line === undefined ? base : `${line}\n${base}`
+}
 
 /** 标题进 prompt 前的上限：与 `POST /runs` 的校验同值，防止绕过 HTTP 直接调 runner 时撑爆上下文。 */
 const MAX_TITLE = 40

@@ -12,6 +12,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { compose, readSettings, type LoadedCapset, type ServerLogger } from '../src/assembly/index.js'
 import type { EnvSource } from '../src/env/index.js'
 import type { RequestIdentity } from '../src/identity.js'
+import { BASE_SYSTEM_PROMPT } from '../src/prompt.js'
 import {
   createRunCoordinator,
   createStepBudget,
@@ -351,6 +352,36 @@ function snapshotFor(entries: readonly SessionEntry[], registry: ToolRegistry): 
   return projected.snapshot
 }
 
+function stripClockLine(text: string): string {
+  return text.replace(/^当前时间：[^\n]*\n/, '')
+}
+
+function stripClockLineFromSystemMessage(message: unknown): unknown {
+  if (message === null || typeof message !== 'object' || (message as { role?: unknown }).role !== 'system') return message
+  const content = (message as { content?: unknown }).content
+  const normalized: Record<string, unknown> = { ...message }
+  if (typeof content === 'string') normalized.content = stripClockLine(content)
+  if (Array.isArray(content)) {
+    normalized.content = content.map((part) =>
+      part !== null && typeof part === 'object' && typeof (part as { text?: unknown }).text === 'string'
+        ? { ...part, text: stripClockLine((part as { text: string }).text) }
+        : part
+    )
+  }
+  const sections = (message as { sections?: unknown }).sections
+  if (sections !== null && typeof sections === 'object' && typeof (sections as { base?: unknown }).base === 'string') {
+    normalized.sections = { ...sections, base: stripClockLine((sections as { base: string }).base) }
+  }
+  return normalized
+}
+
+function stripClockLineFromContextMessages(context: unknown): unknown {
+  if (context === null || typeof context !== 'object') return context
+  const normalized: Record<string, unknown> = { ...context }
+  if (Array.isArray(normalized.messages)) normalized.messages = normalized.messages.map(stripClockLineFromSystemMessage)
+  return normalized
+}
+
 function expectCaptureMatches(
   capture: {
     readonly messages: readonly unknown[]
@@ -360,9 +391,10 @@ function expectCaptureMatches(
   },
   snapshot: ProjectionSnapshot
 ): void {
-  expect(capture.messages).toEqual(snapshot.messages)
+  const messagesWithoutClock = capture.messages.map(stripClockLineFromSystemMessage)
+  expect(messagesWithoutClock).toEqual(snapshot.messages)
   expect(capture.tools).toEqual(snapshot.tools)
-  expect(capture.system).toBe(snapshot.system)
+  expect(stripClockLine(capture.system)).toBe(snapshot.system)
   expect(capture.model).toEqual({
     id: snapshot.model.model,
     provider: snapshot.model.provider,
@@ -383,6 +415,8 @@ interface CoordinatorHarnessOptions {
   readonly budgets?: CoordinatorBudgets
   readonly path?: string
   readonly maxContextBytes?: number
+  readonly now?: () => string
+  readonly systemPrompt?: string
 }
 
 interface CoordinatorHarness {
@@ -410,9 +444,9 @@ function createHarness(prefix: string, script: StreamHarness, options: Coordinat
     createTransport: () => transport.transport,
     model: TEST_MODEL,
     streamFn: script.streamFn,
-    systemPrompt: SYSTEM_PROMPT,
+    systemPrompt: options.systemPrompt ?? SYSTEM_PROMPT,
     maxContextBytes: options.maxContextBytes ?? MAX_CONTEXT_BYTES,
-    now: tickingClock(),
+    now: options.now ?? tickingClock(),
     generateId: sequentialIds(),
     ...(options.budgets === undefined ? {} : { budgets: options.budgets }),
   })
@@ -662,7 +696,7 @@ describe('W2b coordinator: ordinary execution paths', () => {
         expect(options).toMatchObject({ maxRetries: 2 })
       }
       // 重试从最后已提交状态继续：两次请求的上下文完全相同，用户输入不重复写入，也无未提交的半成品助手条目。
-      expect(script.contexts[1]).toEqual(script.contexts[0])
+      expect(stripClockLineFromContextMessages(script.contexts[1])).toEqual(stripClockLineFromContextMessages(script.contexts[0]))
       const internal = harness.raw.listConversationEntriesInternalForActor(ACTOR, CONVERSATION).entries
       expect(internal.map((entry) => entry.kind)).toEqual(['user_input', 'assistant_message'])
       expect(internal).toEqual(harness.written)
@@ -2156,6 +2190,35 @@ describe('v41-b5 server fixes', () => {
       expect(JSON.stringify(harness.raw.readRunEvents(ACTOR, 'run_h06_secret').events)).not.toContain(CANARY)
       expect(JSON.stringify(script.contexts)).not.toContain(CANARY)
       expect(JSON.stringify(script.contexts[1])).toContain('keep sibling')
+    } finally {
+      await harness.coordinator.close()
+      harness.raw.close()
+    }
+  })
+
+  it('injects one current-time line in Asia/Shanghai before the base system prompt', async () => {
+    const script = scriptedStream([{ kind: 'message', content: [{ type: 'text', text: '好的。' }], stopReason: 'stop' }])
+    const harness = createHarness('natural-current-time-prompt', script, {
+      systemPrompt: BASE_SYSTEM_PROMPT,
+      now: () => '2026-07-01T01:30:00.000Z',
+    })
+    try {
+      const submitted = harness.coordinator.submit({
+        idempotencyKey: 'w41-natural-fix-3-time',
+        identity: IDENTITY,
+        conversationId: CONVERSATION,
+        text: '查一下3号泵最近三天的运行历史。',
+        runId: 'run_natural_time_prompt',
+      })
+      const terminal = await submitted.completed
+      await harness.coordinator.drain()
+      expect(terminal.status).toBe('completed')
+      const system = traceOf(harness.coordinator, 'run_natural_time_prompt').modelRequests[0]?.system ?? ''
+      const lines = system.split('\n')
+      expect(lines[0]).toBe('当前时间：2026-07-01 09:30:00（Asia/Shanghai, UTC+08:00）')
+      expect(system.match(/当前时间：/g)).toHaveLength(1)
+      expect(system).toContain('能从用户提问和当前时间推断的参数应先填入')
+      expect(system).toContain('只有无法判断应该调用哪个工具，或无法判断要执行哪一类动作时')
     } finally {
       await harness.coordinator.close()
       harness.raw.close()

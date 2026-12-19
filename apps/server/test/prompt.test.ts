@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { BASE_SYSTEM_PROMPT, renderRouteSection, withRouteSection } from '../src/prompt.js'
+import { BASE_SYSTEM_PROMPT, formatCurrentTimePrompt, renderRouteSection, withCurrentTimeSection, withRouteSection } from '../src/prompt.js'
 
 const base = '你是航标，一个受治理的业务执行助手。'
 
@@ -40,15 +40,45 @@ describe('the base prompt routes missing arguments through Lodestar forms', () =
     expect(BASE_SYSTEM_PROMPT).not.toContain('不要调用')
   })
 
-  it('allows a single clarifying sentence only when the tool choice or target object itself is unclear', () => {
-    expect(BASE_SYSTEM_PROMPT).toContain('只有工具选择或目标对象本身无法确定时')
+  it('treats missing identifying arguments as form input rather than target ambiguity', () => {
+    expect(BASE_SYSTEM_PROMPT).toContain('缺少 deviceId、SN、时间范围等定位标识或其它必填参数')
+    expect(BASE_SYSTEM_PROMPT).toContain('不属于“目标对象本身无法确定”')
+    expect(BASE_SYSTEM_PROMPT).toContain('不得因此停在正文追问')
+    expect(BASE_SYSTEM_PROMPT).toContain('无法推断的缺失值留给系统补参表单')
+  })
+
+  it('fills inferable parameters from the request and current time before leaving gaps to the form', () => {
+    expect(BASE_SYSTEM_PROMPT).toContain('能从用户提问和当前时间推断的参数应先填入')
+    expect(BASE_SYSTEM_PROMPT).toContain('今天')
+    expect(BASE_SYSTEM_PROMPT).toContain('最近三天')
+    expect(BASE_SYSTEM_PROMPT).toContain('换算为具体日期或时间范围')
+    expect(BASE_SYSTEM_PROMPT).toContain('3号泵')
+    expect(BASE_SYSTEM_PROMPT).toContain('deviceId 3')
+    expect(BASE_SYSTEM_PROMPT).toContain('无法从提问、上下文或当前时间推断的缺失值')
+    expect(BASE_SYSTEM_PROMPT).toContain('不猜测、不编造')
+    expect(BASE_SYSTEM_PROMPT).toContain('留给系统表单收集')
+  })
+
+  it('allows a single clarifying sentence only when the tool or action type itself is unclear', () => {
+    expect(BASE_SYSTEM_PROMPT).toContain('只有无法判断应该调用哪个工具，或无法判断要执行哪一类动作时')
     expect(BASE_SYSTEM_PROMPT).toContain('先用一句话澄清')
+    expect(BASE_SYSTEM_PROMPT).not.toContain('只有工具选择或目标对象本身无法确定时')
   })
 
   it('keeps write confirmation, permission, and host validation constraints in the base prompt', () => {
     expect(BASE_SYSTEM_PROMPT).toContain('不得绕过写确认')
     expect(BASE_SYSTEM_PROMPT).toContain('权限检查')
     expect(BASE_SYSTEM_PROMPT).toContain('宿主校验')
+  })
+})
+
+describe('the current-time context is a single safe line', () => {
+  it('renders Asia/Shanghai time from an injected clock and omits invalid timestamps', () => {
+    expect(formatCurrentTimePrompt('2026-07-01T01:30:00.000Z')).toBe('当前时间：2026-07-01 09:30:00（Asia/Shanghai, UTC+08:00）')
+    expect(formatCurrentTimePrompt('2026-12-31T16:00:00.000Z')).toBe('当前时间：2027-01-01 00:00:00（Asia/Shanghai, UTC+08:00）')
+    expect(formatCurrentTimePrompt('not-a-date')).toBeUndefined()
+    expect(withCurrentTimeSection(base, '2026-07-01T01:30:00.000Z')).toBe('当前时间：2026-07-01 09:30:00（Asia/Shanghai, UTC+08:00）\n' + base)
+    expect(withCurrentTimeSection(base, 'not-a-date')).toBe(base)
   })
 })
 

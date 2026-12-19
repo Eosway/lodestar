@@ -11,6 +11,7 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -51,6 +52,46 @@ function makeCaseTree(t, { cases, routes }) {
   writeFileSync(join(fixturesDir, 'routes.json'), JSON.stringify({ routes }, null, 2))
   for (const spec of cases) writeFileSync(join(casesDir, `${spec.id}.json`), JSON.stringify(spec, null, 2))
   return { root, casesDir, fixturesDir, tempRoot: join(root, 'db') }
+}
+
+function writeConfirmationSecretProbe(dir) {
+  const probePath = join(dir, 'confirmation-secret-probe.mjs')
+  writeFileSync(
+    probePath,
+    [
+      "import { createHash } from 'node:crypto'",
+      "import { writeFileSync } from 'node:fs'",
+      "import { createServer } from 'node:http'",
+      '',
+      "const secret = process.env.LODESTAR_CONFIRMATION_SECRET ?? ''",
+      'const probePath = process.env.EVAL_CONFIRMATION_SECRET_PROBE_PATH',
+      "if (typeof probePath === 'string' && probePath.length > 0) {",
+      '  writeFileSync(',
+      '    probePath,',
+      '    JSON.stringify({',
+      '      present: secret.length > 0,',
+      '      length: secret.length,',
+      '      hex: /^[0-9a-f]{64}$/i.test(secret),',
+      "      sha256: createHash('sha256').update(secret).digest('hex'),",
+      '    }),',
+      "    'utf8'",
+      '  )',
+      '}',
+      'const server = createServer((_request, response) => {',
+      "  response.writeHead(404, { 'content-type': 'application/json' })",
+      "  response.end(JSON.stringify({ error: 'run_not_found' }))",
+      '})',
+      "server.listen(Number(process.env.PORT), '127.0.0.1')",
+      'const close = () => {',
+      '  server.close(() => process.exit(0))',
+      '}',
+      "process.on('SIGTERM', close)",
+      "process.on('SIGINT', close)",
+      '',
+    ].join('\n'),
+    'utf8'
+  )
+  return probePath
 }
 
 const MINIMAL = { id: 'r-min', group: 'A', turns: [{ input: '只回答两个字：收到' }], expect: { status: 'completed', runsInTurn: 1 } }
@@ -358,6 +399,116 @@ test('R6b 入口不存在 → 可读错误点名入口路径与构建提示，�
   )
   // 入口缺失在造临时目录之前就判掉：tempRoot 下不该多出任何东西。
   assert.deepEqual(readdirSync(tempRoot), [])
+})
+
+test('startServer injects a fresh isolated confirmation secret per server when none is supplied', async (t) => {
+  const tempRoot = mkdtempSync(join(tmpdir(), 'lodestar-secret-isolation-'))
+  t.after(() => rmSync(tempRoot, { recursive: true, force: true }))
+  const previous = process.env.LODESTAR_CONFIRMATION_SECRET
+  delete process.env.LODESTAR_CONFIRMATION_SECRET
+  const fixture = writeConfirmationSecretProbe(tempRoot)
+  const logs = []
+  const startProbe = async (name) => {
+    const probePath = join(tempRoot, `${name}.json`)
+    const server = await startServer({
+      root: ROOT,
+      caseId: `secret-${name}`,
+      tempRoot,
+      entry: fixture,
+      stubUrl: 'http://127.0.0.1:1',
+      model: {},
+      env: { EVAL_CONFIRMATION_SECRET_PROBE_PATH: probePath },
+      onLog: (line) => logs.push(line),
+    })
+    try {
+      return JSON.parse(readFileSync(probePath, 'utf8'))
+    } finally {
+      await server.stop()
+      rmSync(server.dir, { recursive: true, force: true })
+    }
+  }
+  try {
+    const first = await startProbe('one')
+    const second = await startProbe('two')
+    for (const probe of [first, second]) {
+      assert.equal(probe.present, true)
+      assert.equal(probe.length, 64)
+      assert.equal(probe.hex, true)
+    }
+    assert.notEqual(first.sha256, second.sha256, 'each spawned server must receive a different random secret')
+    assert.equal(
+      logs.some((line) => line.includes('LODESTAR_CONFIRMATION_SECRET')),
+      false
+    )
+  } finally {
+    if (previous === undefined) delete process.env.LODESTAR_CONFIRMATION_SECRET
+    else process.env.LODESTAR_CONFIRMATION_SECRET = previous
+  }
+})
+
+test('startServer preserves explicit confirmation secrets and never writes them to logs, probes, or metadata', async (t) => {
+  const tempRoot = mkdtempSync(join(tmpdir(), 'lodestar-secret-explicit-'))
+  t.after(() => rmSync(tempRoot, { recursive: true, force: true }))
+  const previous = process.env.LODESTAR_CONFIRMATION_SECRET
+  const inherited = 'parent-confirmation-secret-4c2a'
+  const explicit = 'eval-explicit-confirmation-secret-9f7e'
+  process.env.LODESTAR_CONFIRMATION_SECRET = inherited
+  const fixture = writeConfirmationSecretProbe(tempRoot)
+  const startProbe = async (name, env) => {
+    const probePath = join(tempRoot, `${name}.json`)
+    const logs = []
+    const server = await startServer({
+      root: ROOT,
+      caseId: `secret-${name}`,
+      tempRoot,
+      entry: fixture,
+      stubUrl: 'http://127.0.0.1:1',
+      model: {},
+      env: { EVAL_CONFIRMATION_SECRET_PROBE_PATH: probePath, ...env },
+      onLog: (line) => logs.push(line),
+    })
+    try {
+      await server.flushLog()
+      return {
+        probeText: readFileSync(probePath, 'utf8'),
+        probe: JSON.parse(readFileSync(probePath, 'utf8')),
+        logText: readFileSync(server.logPath, 'utf8'),
+        stderr: server.getStderr(),
+        metadata: JSON.stringify(server),
+        logs,
+      }
+    } finally {
+      await server.stop()
+      rmSync(server.dir, { recursive: true, force: true })
+    }
+  }
+  try {
+    const explicitRun = await startProbe('explicit', { LODESTAR_CONFIRMATION_SECRET: explicit })
+    assert.equal(explicitRun.probe.present, true)
+    assert.equal(explicitRun.probe.length, explicit.length)
+    assert.equal(explicitRun.probe.sha256, createHash('sha256').update(explicit).digest('hex'))
+    assert.notEqual(explicitRun.probe.sha256, createHash('sha256').update(inherited).digest('hex'))
+    for (const text of [explicitRun.probeText, explicitRun.logText, explicitRun.stderr, explicitRun.metadata]) {
+      assert.equal(text.includes(explicit), false)
+    }
+    assert.equal(
+      explicitRun.logs.some((line) => line.includes(explicit)),
+      false
+    )
+
+    const inheritedRun = await startProbe('inherited', {})
+    assert.equal(inheritedRun.probe.sha256, createHash('sha256').update(inherited).digest('hex'))
+    for (const text of [inheritedRun.probeText, inheritedRun.logText, inheritedRun.stderr, inheritedRun.metadata]) {
+      assert.equal(text.includes(inherited), false)
+    }
+    assert.equal(
+      inheritedRun.logs.some((line) => line.includes(inherited)),
+      false
+    )
+  } finally {
+    if (previous === undefined) delete process.env.LODESTAR_CONFIRMATION_SECRET
+    else process.env.LODESTAR_CONFIRMATION_SECRET = previous
+  }
 })
 
 test('R7 metrics 四个数都在（成功率 0/1 也算）', () => {

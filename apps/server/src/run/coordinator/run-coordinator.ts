@@ -48,7 +48,7 @@ import { CoordinatorToolBoundary, type CreatedOperationRecord, type PlannedInval
 import { buildInputWaitForm } from '../waits/wait-form.js'
 import type { DeltaBus } from '../delta-bus.js'
 import { createRedactingDeltaObserver } from '../delta-bus.js'
-import { withRouteSection } from '../../prompt.js'
+import { withCurrentTimeSection, withRouteSection } from '../../prompt.js'
 
 export interface CoordinatorBudgets {
   /** 传给 pi-ai stream options 的传输层重试次数（仅约束支持该参数的 provider）。 */
@@ -1813,7 +1813,7 @@ class RuntimeRunCoordinator implements RunCoordinator {
         {
           id: 'base',
           order: 0,
-          content: withRouteSection(this.#options.systemPrompt, job.routes, this.#options.registry.has('ui.navigate')),
+          content: withRouteSection(withCurrentTimeSection(this.#options.systemPrompt, this.#now()), job.routes, this.#options.registry.has('ui.navigate')),
         },
       ],
       toolLoadout,
