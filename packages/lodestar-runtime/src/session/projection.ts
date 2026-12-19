@@ -168,6 +168,22 @@ function cloneJson<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T
 }
 
+// 模型可见工具 schema 不携带 UI 展示标签：在克隆体上递归删除任意深度的 enumLabels 自有键。
+function stripEnumLabels(value: unknown): void {
+  if (Array.isArray(value)) {
+    for (const item of value) stripEnumLabels(item)
+    return
+  }
+  if (!isPlainObject(value)) return
+  for (const key of Object.keys(value)) {
+    if (key === 'enumLabels') {
+      delete value[key]
+      continue
+    }
+    stripEnumLabels(value[key])
+  }
+}
+
 function redactMaskedString(text: string, options?: RedactionMaskOptions): string {
   const result = redact(text, { ...options, maxBytes: Number.MAX_SAFE_INTEGER })
   return typeof result.value === 'string' ? result.value : String(result.value)
@@ -250,6 +266,7 @@ function prepareConfig(config: ProjectionConfig): PreparedConfig | string {
       return `tool ${name} parameters must be JSON-serializable`
     }
     if (!isPlainObject(parameters)) return `tool ${name} parameters must be a JSON object`
+    stripEnumLabels(parameters)
     // 模型可见工具 schema：仅摘除顶层 required，让缺参到达 Lodestar 治理边界（D.2）；深层规则原样保留。
     if (Object.hasOwn(parameters, 'required')) delete parameters.required
     tools.push({ name, description, parameters })

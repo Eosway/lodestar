@@ -258,6 +258,38 @@ describe('projectInputSchema', () => {
     expect(view.properties?.status?.enumLabels?.ok).toBe('正常')
   })
 
+  it('drops empty and all-whitespace enum labels while keeping valid labels verbatim', () => {
+    const rawLabels = JSON.parse(
+      '{"__proto__":"polluted","constructor":"bad","prototype":"bad","empty":"","space":"   ","tab":"\\t\\t","ideographic":"\\u3000","mixed":" \\t\\u3000 ","padded":"  中文1  ","valid":"正常42","outside":"外面"}'
+    ) as Record<string, unknown>
+    const { view } = spec.projectInputSchema({
+      type: 'object',
+      properties: {
+        status: {
+          type: 'string',
+          enum: ['__proto__', 'constructor', 'prototype', 'empty', 'space', 'tab', 'ideographic', 'mixed', 'padded', 'valid'],
+          enumLabels: rawLabels,
+        },
+        allWhitespace: {
+          type: 'string',
+          enum: ['empty', 'space', 'tab', 'ideographic'],
+          enumLabels: { empty: '', space: '   ', tab: '\t\t', ideographic: '\u3000' },
+        },
+      },
+    })
+    const labels = view.properties?.status?.enumLabels
+    expect(labels).toBeDefined()
+    expect(Object.keys(labels ?? {})).toEqual(['padded', 'valid'])
+    expect(labels?.padded).toBe('  中文1  ')
+    expect(labels?.valid).toBe('正常42')
+    expect(Object.prototype.hasOwnProperty.call(labels ?? {}, '__proto__')).toBe(false)
+    expect(Object.prototype.hasOwnProperty.call(labels ?? {}, 'constructor')).toBe(false)
+    expect(Object.prototype.hasOwnProperty.call(labels ?? {}, 'prototype')).toBe(false)
+    expect(Object.prototype.hasOwnProperty.call(labels ?? {}, 'outside')).toBe(false)
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined()
+    expect(view.properties?.allWhitespace?.enumLabels).toBeUndefined()
+  })
+
   it('drops enumLabels from the tail only when the whole schema exceeds 6 KiB, keeping structure intact', () => {
     const properties: Record<string, unknown> = {}
     for (let index = 0; index < 30; index += 1) {

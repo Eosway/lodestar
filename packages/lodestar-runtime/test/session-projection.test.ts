@@ -345,6 +345,113 @@ describe('W1b deterministic pure projection snapshot', () => {
       expect(withRevision.snapshot.system).toBe(without.snapshot.system)
     }
   })
+
+  it('strips enumLabels recursively from model-visible tool parameters without mutating config', () => {
+    const enumLabelCanaries = [
+      'ENUM_LABEL_CANARY_ROOT',
+      'ENUM_LABEL_CANARY_TYPE',
+      'ENUM_LABEL_CANARY_NESTED',
+      'ENUM_LABEL_CANARY_ITEMS',
+      'ENUM_LABEL_CANARY_ALLOF',
+    ] as const
+    const parameters: Record<string, unknown> = {
+      type: 'object',
+      enumLabels: { top: 'ENUM_LABEL_CANARY_ROOT' },
+      required: ['type', 'nested'],
+      additionalProperties: false,
+      properties: {
+        type: {
+          type: 'string',
+          enum: ['a', 'b'],
+          enumLabels: { a: 'ENUM_LABEL_CANARY_TYPE', b: '另一标签' },
+          description: 'type description',
+        },
+        nested: {
+          type: 'object',
+          required: ['mode'],
+          additionalProperties: false,
+          properties: {
+            mode: { type: 'string', enum: ['x'], enumLabels: { x: 'ENUM_LABEL_CANARY_NESTED' } },
+            rows: {
+              type: 'array',
+              items: {
+                type: 'object',
+                required: ['kind'],
+                properties: {
+                  kind: { type: 'string', enum: ['k'], enumLabels: { k: 'ENUM_LABEL_CANARY_ITEMS' } },
+                },
+              },
+            },
+          },
+        },
+      },
+      allOf: [
+        {
+          type: 'object',
+          properties: {
+            extra: { type: 'string', enum: ['e'], enumLabels: { e: 'ENUM_LABEL_CANARY_ALLOF' } },
+          },
+        },
+      ],
+    }
+    const config = makeConfig({
+      toolLoadout: [{ name: 'device.query', kind: 'business.query', description: '查询设备', parameters }],
+    })
+    const entries = [userEntry(1, '请检查设备')]
+    const beforeConfig = JSON.stringify(config)
+    const beforeParameters = JSON.stringify(parameters)
+
+    const result = projectSessionEntries(entries, config)
+
+    expect(result.kind).toBe('complete')
+    if (result.kind !== 'complete') return
+    const { snapshot } = result
+    const tool = snapshot.tools.find((candidate) => candidate.name === 'device.query')
+    expect(tool).toBeDefined()
+    const modelParameters = tool?.parameters as Record<string, unknown>
+    expect(Object.hasOwn(modelParameters, 'required')).toBe(false)
+    expect(modelParameters.additionalProperties).toBe(false)
+    expect(modelParameters.properties).toEqual({
+      type: { type: 'string', enum: ['a', 'b'], description: 'type description' },
+      nested: {
+        type: 'object',
+        required: ['mode'],
+        additionalProperties: false,
+        properties: {
+          mode: { type: 'string', enum: ['x'] },
+          rows: {
+            type: 'array',
+            items: {
+              type: 'object',
+              required: ['kind'],
+              properties: { kind: { type: 'string', enum: ['k'] } },
+            },
+          },
+        },
+      },
+    })
+    expect(modelParameters.allOf).toEqual([{ type: 'object', properties: { extra: { type: 'string', enum: ['e'] } } }])
+
+    const serializedSnapshot = JSON.stringify(snapshot)
+    expect(serializedSnapshot).not.toContain('enumLabels')
+    for (const canary of enumLabelCanaries) expect(serializedSnapshot).not.toContain(canary)
+    expect(snapshot.system).not.toContain('enumLabels')
+    const systemMessage = snapshot.messages[0] as SystemMessage
+    expect(systemMessage.toolsAdded).toEqual(snapshot.tools)
+    expect(JSON.stringify(systemMessage.toolsAdded)).not.toContain('enumLabels')
+    for (const canary of enumLabelCanaries) {
+      expect(JSON.stringify(systemMessage.toolsAdded)).not.toContain(canary)
+      expect(JSON.stringify(snapshot.messages)).not.toContain(canary)
+    }
+    expect(JSON.stringify(snapshot.messages)).not.toContain('enumLabels')
+
+    expect(JSON.stringify(config)).toBe(beforeConfig)
+    expect(JSON.stringify(parameters)).toBe(beforeParameters)
+    expect((parameters.properties as Record<string, Record<string, unknown>>).type?.enumLabels).toEqual({
+      a: 'ENUM_LABEL_CANARY_TYPE',
+      b: '另一标签',
+    })
+  })
 })
 
 describe('W1b tool pairing invariants and unknown outcome isolation', () => {

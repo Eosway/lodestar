@@ -158,6 +158,7 @@ function utf8Length(text: string): number {
 
 function isValidEnumLabel(value: unknown): value is string {
   if (typeof value !== 'string') return false
+  if (value.trim().length === 0) return false
   const points = Array.from(value)
   if (points.length > INPUT_SCHEMA_ENUM_LABEL_MAX_CHARS) return false
   for (const point of points) {
