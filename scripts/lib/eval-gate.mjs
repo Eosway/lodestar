@@ -12,7 +12,19 @@ import { resolve } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 
 import { createStub } from './eval-stub.mjs'
-import { createConversation, fetchEntries, fetchRun, fetchWaits, openWaits, readSnapshot, startServer, submitRun, needsBuild } from './eval-runner.mjs'
+import {
+  createConversation,
+  decideWait,
+  fetchEntries,
+  fetchRun,
+  fetchWaits,
+  openWaits,
+  readSnapshot,
+  startServer,
+  submitRun,
+  submitWaitInput,
+  needsBuild,
+} from './eval-runner.mjs'
 import {
   EvidenceLimitError,
   computeCapsetDigest,
@@ -243,11 +255,76 @@ export function checkNaturalGateEnvironment({ model = {}, env = process.env, roo
   return { ok: errors.length === 0, errors }
 }
 
-/** 读取一次模型网关请求体，提取 allowlist 请求视图（仅 messages/tools/tool_choice）。 */
+function visibleResponsesRequestMessages(input) {
+  if (!Array.isArray(input)) return []
+  const messages = []
+  for (const item of input) {
+    if (!isPlainObject(item)) continue
+    const type = typeof item.type === 'string' ? item.type : ''
+    if (type === 'reasoning' || type === 'encrypted_content' || type === 'reasoning_summary') continue
+    if (type === 'function_call' || type === 'custom_tool_call') {
+      const id = typeof item.call_id === 'string' && item.call_id.length > 0 ? item.call_id : typeof item.id === 'string' ? item.id : null
+      const rawArguments = type === 'custom_tool_call' ? item.input : item.arguments
+      const argumentsText = typeof rawArguments === 'string' ? rawArguments : JSON.stringify(rawArguments ?? {})
+      messages.push({
+        role: 'assistant',
+        tool_calls: [{ id, type: 'function', function: { name: typeof item.name === 'string' ? item.name : '', arguments: argumentsText } }],
+      })
+      continue
+    }
+    if (type === 'function_call_output' || type === 'custom_tool_call_output') {
+      let text = ''
+      if (typeof item.output === 'string') text = item.output
+      else if (Array.isArray(item.output)) {
+        text = item.output.map((part) => (isPlainObject(part) && typeof part.text === 'string' ? part.text : '')).join('')
+      } else if (isPlainObject(item.output) && typeof item.output.content === 'string') text = item.output.content
+      messages.push({ role: 'tool', tool_call_id: typeof item.call_id === 'string' ? item.call_id : '', content: text })
+      continue
+    }
+    if (typeof item.role !== 'string') continue
+    if (!['system', 'developer', 'user', 'assistant'].includes(item.role)) continue
+    if (typeof item.content === 'string') {
+      messages.push({ role: item.role, content: item.content })
+      continue
+    }
+    if (!Array.isArray(item.content)) {
+      messages.push({ role: item.role, content: '' })
+      continue
+    }
+    const parts = []
+    for (const block of item.content) {
+      if (!isPlainObject(block)) continue
+      const blockType = String(block.type ?? '')
+      if (['reasoning', 'redacted_thinking', 'thinking', 'reasoning_text', 'encrypted_content', 'input_image', 'input_file', 'image_url'].includes(blockType))
+        continue
+      if (typeof block.text === 'string' && ['input_text', 'output_text', 'text', 'refusal', ''].includes(blockType)) {
+        parts.push({ type: item.role === 'assistant' ? 'output_text' : 'input_text', text: block.text })
+      } else if (blockType === 'refusal' && typeof block.refusal === 'string') {
+        parts.push({ type: 'output_text', text: block.refusal })
+      }
+    }
+    messages.push({
+      role: item.role,
+      content: item.role === 'system' || item.role === 'developer' ? parts.map((part) => part.text).join('\n') : parts,
+    })
+  }
+  return messages
+}
+
+/** 读取一次模型网关请求体，提取 allowlist 请求视图（仅 messages/tools/tool_choice；兼容 chat messages 与 Responses input）。 */
 export function pickRequestView(requestBody) {
   if (!isPlainObject(requestBody)) return { messages: [], tools: null, tool_choice: null }
+  let messages = []
+  if (Array.isArray(requestBody.messages)) {
+    messages = requestBody.messages
+  } else if (Array.isArray(requestBody.input)) {
+    messages = visibleResponsesRequestMessages(requestBody.input)
+    if (typeof requestBody.instructions === 'string' && requestBody.instructions.length > 0) {
+      messages = [{ role: 'system', content: requestBody.instructions }, ...messages]
+    }
+  }
   return {
-    messages: Array.isArray(requestBody.messages) ? requestBody.messages : [],
+    messages,
     tools: requestBody.tools ?? null,
     tool_choice: requestBody.tool_choice ?? null,
   }
@@ -304,8 +381,157 @@ export function parseModelResponseText(text, contentType = '') {
   const hidden = { present: false, length: 0 }
   const trimmed = String(text ?? '').trim()
   if (trimmed.length === 0) return { response, hidden }
+  const responseItems = new Map()
+  let responsesMode = false
+  let responseStatus = null
+  let responseIncompleteReason = null
+  const ensureResponseItem = (index) => {
+    let slot = responseItems.get(index)
+    if (slot === undefined) {
+      slot = { type: '', id: null, callId: null, name: '', content: '', args: '', hasFull: false }
+      responseItems.set(index, slot)
+    }
+    return slot
+  }
+  const pushReasoningHidden = (item) => {
+    if (!isPlainObject(item)) return
+    for (const key of ['summary', 'content', 'encrypted_content', 'text']) {
+      if (item[key] !== undefined && item[key] !== null && item[key] !== '') pushHiddenMeta(hidden, item[key])
+    }
+  }
+  const extractResponsesMessageText = (content) => {
+    if (typeof content === 'string') return content
+    if (!Array.isArray(content)) return ''
+    let out = ''
+    for (const block of content) {
+      if (!isPlainObject(block)) continue
+      const blockType = String(block.type ?? '').toLowerCase()
+      if (blockType === 'output_text' || blockType === 'text') {
+        if (typeof block.text === 'string') out += block.text
+      } else if (blockType === 'refusal') {
+        if (typeof block.refusal === 'string') out += block.refusal
+        else if (typeof block.text === 'string') out += block.text
+      } else if (blockType === 'reasoning' || blockType === 'redacted_thinking' || blockType === 'thinking') {
+        pushHiddenMeta(hidden, block)
+      }
+    }
+    return out
+  }
+  const applyFullResponseItem = (index, item) => {
+    if (!isPlainObject(item)) return
+    const itemType = typeof item.type === 'string' ? item.type : ''
+    if (itemType === 'reasoning') {
+      responsesMode = true
+      pushReasoningHidden(item)
+      return
+    }
+    responsesMode = true
+    const slot = ensureResponseItem(index)
+    slot.type = itemType
+    slot.hasFull = true
+    if (typeof item.id === 'string') slot.id = item.id
+    if (typeof item.call_id === 'string' && item.call_id.length > 0) slot.callId = item.call_id
+    if (typeof item.name === 'string') slot.name = item.name
+    if (itemType === 'message') {
+      slot.content = extractResponsesMessageText(item.content)
+    } else if (itemType === 'function_call' || itemType === 'custom_tool_call') {
+      const raw = itemType === 'custom_tool_call' ? item.input : item.arguments
+      if (typeof raw === 'string' || isPlainObject(raw)) slot.args = raw
+    }
+  }
+  const applyFullResponse = (payload) => {
+    if (!isPlainObject(payload)) return
+    responsesMode = true
+    if (typeof payload.status === 'string') responseStatus = payload.status
+    if (isPlainObject(payload.incomplete_details) && typeof payload.incomplete_details.reason === 'string') {
+      responseIncompleteReason = payload.incomplete_details.reason
+    }
+    if (payload.usage !== undefined) response.usage = normalizeUsage(payload.usage) ?? response.usage
+    if (Array.isArray(payload.output)) {
+      for (let index = 0; index < payload.output.length; index += 1) applyFullResponseItem(index, payload.output[index])
+    }
+  }
+  const handleResponsesEvent = (payload) => {
+    const type = typeof payload.type === 'string' ? payload.type : ''
+    responsesMode = true
+    const index = Number.isInteger(payload.output_index) ? payload.output_index : 0
+    if (type === 'response.output_item.added') {
+      const item = payload.item
+      if (isPlainObject(item)) {
+        if (item.type === 'reasoning') {
+          pushReasoningHidden(item)
+        } else {
+          const slot = ensureResponseItem(index)
+          if (typeof item.type === 'string') slot.type = item.type
+          if (typeof item.id === 'string') slot.id = item.id
+          if (typeof item.call_id === 'string' && item.call_id.length > 0) slot.callId = item.call_id
+          if (typeof item.name === 'string') slot.name = item.name
+        }
+      }
+      return
+    }
+    if (type === 'response.output_text.delta' || type === 'response.refusal.delta') {
+      const delta = typeof payload.delta === 'string' ? payload.delta : ''
+      if (delta.length > 0) ensureResponseItem(index).content += delta
+      return
+    }
+    if (type === 'response.output_text.done') {
+      const slot = ensureResponseItem(index)
+      if (typeof payload.text === 'string') slot.content = payload.text
+      return
+    }
+    if (type === 'response.function_call_arguments.delta' || type === 'response.custom_tool_call_input.delta') {
+      const delta = typeof payload.delta === 'string' ? payload.delta : ''
+      if (delta.length > 0) ensureResponseItem(index).args += delta
+      return
+    }
+    if (type === 'response.function_call_arguments.done') {
+      if (typeof payload.arguments === 'string') ensureResponseItem(index).args = payload.arguments
+      return
+    }
+    if (type === 'response.custom_tool_call_input.done') {
+      if (typeof payload.input === 'string' || isPlainObject(payload.input)) ensureResponseItem(index).args = payload.input
+      return
+    }
+    if (type === 'response.output_item.done') {
+      applyFullResponseItem(index, payload.item)
+      return
+    }
+    if (
+      type === 'response.reasoning_summary_text.delta' ||
+      type === 'response.reasoning_text.delta' ||
+      type === 'response.reasoning_summary_text.done' ||
+      type === 'response.reasoning_text.done' ||
+      type === 'response.reasoning_summary_part.done'
+    ) {
+      if (payload.delta !== undefined) pushHiddenMeta(hidden, payload.delta)
+      else if (payload.text !== undefined) pushHiddenMeta(hidden, payload.text)
+      else if (payload.part !== undefined) pushHiddenMeta(hidden, payload.part)
+      return
+    }
+    if (type === 'response.completed' || type === 'response.incomplete' || type === 'response.failed') {
+      applyFullResponse(payload.response ?? payload)
+      if (type === 'response.completed')
+        responseStatus = isPlainObject(payload.response) && typeof payload.response.status === 'string' ? payload.response.status : 'completed'
+      else if (type === 'response.incomplete') responseStatus = 'incomplete'
+      else responseStatus = 'failed'
+      return
+    }
+    if (type === 'response.failed' || type === 'response.error' || type === 'error') {
+      responseStatus = 'failed'
+      return
+    }
+  }
   const parseChunk = (payload) => {
     if (!isPlainObject(payload)) return
+    if (payload.object === 'response' && Array.isArray(payload.output)) {
+      applyFullResponse(payload)
+      return
+    }
+    if (typeof payload.type === 'string' && payload.type.startsWith('response.')) {
+      handleResponsesEvent(payload)
+      return
+    }
     if (payload.usage !== undefined) response.usage = normalizeUsage(payload.usage) ?? response.usage
     const choices = Array.isArray(payload.choices) ? payload.choices : []
     for (const choice of choices) {
@@ -350,7 +576,7 @@ export function parseModelResponseText(text, contentType = '') {
     }
   }
 
-  if (trimmed.startsWith('data:') || /text\/event-stream/i.test(contentType)) {
+  if (trimmed.startsWith('data:') || /text\/event-stream/i.test(contentType) || /^\s*event:/m.test(trimmed)) {
     for (const line of trimmed.split(/\r?\n/)) {
       const trimmedLine = line.trimStart()
       if (!trimmedLine.startsWith('data:')) continue
@@ -369,11 +595,41 @@ export function parseModelResponseText(text, contentType = '') {
       // 非 JSON 文本不把原文放入 allowlist 响应。
     }
   }
-  response.tool_calls = response.tool_calls.map((call) => ({
-    id: call.id ?? null,
-    name: typeof call.name === 'string' ? call.name.trim() : '',
-    arguments: parseToolArguments(call.arguments),
-  }))
+  if (responsesMode) {
+    let content = ''
+    const toolCalls = []
+    const slots = Array.from(responseItems.entries())
+      .sort((left, right) => left[0] - right[0])
+      .map((entry) => entry[1])
+    for (const slot of slots) {
+      if (slot.type === 'message') content += slot.content
+      else if (slot.type === 'function_call' || slot.type === 'custom_tool_call') {
+        toolCalls.push({ id: slot.callId ?? slot.id ?? null, name: slot.name, arguments: slot.args ?? '' })
+      }
+    }
+    response.content = content
+    response.tool_calls = toolCalls.map((call) => ({
+      id: call.id ?? null,
+      name: typeof call.name === 'string' ? call.name.trim() : '',
+      arguments: parseToolArguments(call.arguments),
+    }))
+    if (responseStatus === 'completed') {
+      response.finish_reason = response.tool_calls.length > 0 ? 'tool_calls' : 'stop'
+    } else if (responseStatus === 'incomplete') {
+      response.finish_reason =
+        responseIncompleteReason === 'max_output_tokens' ? 'length' : responseIncompleteReason === 'content_filter' ? 'content_filter' : 'incomplete'
+    } else if (responseStatus === 'failed') {
+      response.finish_reason = 'failed'
+    } else if (response.tool_calls.length > 0) {
+      response.finish_reason = 'tool_calls'
+    }
+  } else {
+    response.tool_calls = response.tool_calls.map((call) => ({
+      id: call.id ?? null,
+      name: typeof call.name === 'string' ? call.name.trim() : '',
+      arguments: parseToolArguments(call.arguments),
+    }))
+  }
   return { response, hidden }
 }
 
@@ -522,6 +778,322 @@ export function modelResponseToolCalls(exchanges) {
   return calls
 }
 
+export class NaturalGateBehaviorError extends Error {
+  constructor(message) {
+    super(message)
+    this.name = 'NaturalGateBehaviorError'
+  }
+}
+
+function sleep(ms) {
+  return new Promise((done) => setTimeout(done, ms))
+}
+
+function assignPathValue(target, path, value) {
+  const segments = String(path)
+    .split('.')
+    .filter((segment) => segment.length > 0)
+  if (segments.length === 0) return
+  let cursor = target
+  for (let index = 0; index < segments.length - 1; index += 1) {
+    const segment = segments[index]
+    if (!isPlainObject(cursor[segment])) cursor[segment] = {}
+    cursor = cursor[segment]
+  }
+  cursor[segments[segments.length - 1]] = value
+}
+
+function validValueForDomain(domain) {
+  if (Array.isArray(domain.enum) && domain.enum.length > 0) return domain.enum[0]
+  if (domain.type === 'integer') {
+    let value = Number.isFinite(domain.minimum)
+      ? Math.ceil(domain.minimum)
+      : Number.isFinite(domain.exclusiveMinimum)
+        ? Math.floor(domain.exclusiveMinimum) + 1
+        : 1
+    if (Number.isFinite(domain.maximum)) value = Math.min(value, Math.floor(domain.maximum))
+    if (Number.isFinite(domain.exclusiveMaximum)) value = Math.min(value, Math.ceil(domain.exclusiveMaximum) - 1)
+    return value
+  }
+  if (domain.type === 'number') {
+    let value = Number.isFinite(domain.minimum) ? domain.minimum : Number.isFinite(domain.exclusiveMinimum) ? domain.exclusiveMinimum + 0.5 : 1
+    if (Number.isFinite(domain.maximum)) value = Math.min(value, domain.maximum)
+    if (Number.isFinite(domain.exclusiveMaximum)) value = Math.min(value, domain.exclusiveMaximum - 0.5)
+    return value
+  }
+  if (domain.type === 'boolean') return true
+  if (domain.type === 'string') {
+    const minLength = Number.isFinite(domain.minLength) ? Math.max(0, Math.ceil(domain.minLength)) : 0
+    const maxLength = Number.isFinite(domain.maxLength) ? Math.max(0, Math.floor(domain.maxLength)) : undefined
+    let length = Math.max(1, minLength)
+    if (maxLength !== undefined) length = Math.min(length, maxLength)
+    return 'x'.repeat(length)
+  }
+  if (domain.type === 'array') return []
+  if (domain.type === 'object') return {}
+  return 'ok'
+}
+
+function invalidValueForDomain(domain) {
+  if (Array.isArray(domain.enum) && domain.enum.length > 0) {
+    if (domain.enum.every((value) => typeof value === 'number')) return -987654321
+    if (domain.enum.every((value) => typeof value === 'string')) return '__invalid_enum_value__'
+    return { invalid: true }
+  }
+  if (domain.type === 'integer' || domain.type === 'number') return 'not-a-number'
+  if (domain.type === 'string') return 12345
+  if (domain.type === 'boolean') return 'not-a-boolean'
+  if (domain.type === 'array') return 'not-an-array'
+  if (domain.type === 'object') return 'not-an-object'
+  return { invalid: true }
+}
+
+function buildInputValues(domains, paths, mode) {
+  const values = {}
+  for (const path of paths) {
+    const domain = isPlainObject(domains?.[path]) ? domains[path] : {}
+    assignPathValue(values, path, mode === 'invalid' ? invalidValueForDomain(domain) : validValueForDomain(domain))
+  }
+  return values
+}
+
+function normalizeStubSnapshot(snapshot) {
+  if (!isPlainObject(snapshot)) return { hits: {}, misses: [], exhausts: 0, supportHits: 0 }
+  return {
+    hits: isPlainObject(snapshot.hits) ? snapshot.hits : {},
+    misses: Array.isArray(snapshot.misses) ? snapshot.misses : [],
+    exhausts: Number(snapshot.exhausts ?? 0),
+    supportHits: Number(snapshot.supportHits ?? 0),
+  }
+}
+
+function summarizeGateState(state) {
+  const waitList = Array.isArray(state.waits?.waits) ? state.waits.waits : []
+  const operations = Array.isArray(state.snapshot?.operations) ? state.snapshot.operations : []
+  const entries = Array.isArray(state.entries) ? state.entries : []
+  const assistantEntries = entries.filter((entry) => entry?.kind === 'assistant_message')
+  const toolResults = entries.filter((entry) => entry?.kind === 'tool_result')
+  const assistantCalls = assistantEntries.flatMap((entry) => (Array.isArray(entry.toolCalls) ? entry.toolCalls : []))
+  return {
+    runId: state.run?.id ?? null,
+    runStatus: state.run?.status ?? null,
+    lastEventSeq: state.snapshot?.lastEventSeq ?? state.run?.lastEventSeq ?? null,
+    waits: waitList.map((wait) => ({
+      id: wait.id,
+      kind: wait.kind,
+      status: wait.status,
+      operationId: wait.operationId,
+      inputVersion: wait.inputVersion,
+      form: wait.form ?? null,
+    })),
+    operations: operations.map((operation) => ({
+      id: operation.id,
+      status: operation.status,
+      toolName: operation.toolName,
+      inputVersion: operation.inputVersion,
+    })),
+    entryCount: entries.length,
+    entriesHash: sha256Hex(JSON.stringify(entries)),
+    assistantCount: assistantEntries.length,
+    toolResultCount: toolResults.length,
+    assistantCalls: assistantCalls.map((call) => ({ toolName: call.toolName, arguments: call.arguments })),
+    stub: normalizeStubSnapshot(state.stub),
+  }
+}
+
+/**
+ * 驱动自然缺参样本的完整 N3 状态机：非法 400 →（多缺失时）部分 201 → 完整 201 → 幂等重放 200 → 可选审批 → 终态。
+ * 只做协议驱动并记录原始回执/状态摘要，不断言；判定统一交给 evaluateNaturalGateAssertions。
+ */
+export async function driveNaturalGateLifecycle(options = {}) {
+  const {
+    baseUrl,
+    runId,
+    caseSpec,
+    conversationId,
+    timeoutMs = 120_000,
+    intervalMs = 100,
+    fetchRun: fetchRunFn = fetchRun,
+    fetchWaits: fetchWaitsFn = fetchWaits,
+    readSnapshot: readSnapshotFn = readSnapshot,
+    fetchEntries: fetchEntriesFn = fetchEntries,
+    submitWaitInput: submitWaitInputFn = submitWaitInput,
+    decideWait: decideWaitFn = decideWait,
+    readStubSnapshot = () => ({ hits: {}, misses: [], exhausts: 0, supportHits: 0 }),
+  } = options
+  const gate = caseSpec.naturalMissingArgs
+  const captureState = async () => {
+    const [run, waits, snapshot, entries] = await Promise.all([
+      fetchRunFn({ baseUrl, runId }),
+      fetchWaitsFn({ baseUrl, runId }),
+      readSnapshotFn({ baseUrl, runId }),
+      fetchEntriesFn({ baseUrl, conversationId }),
+    ])
+    return { run, waits, snapshot, entries, stub: normalizeStubSnapshot(readStubSnapshot()) }
+  }
+  const waitStable = async (label) => {
+    const deadline = Date.now() + timeoutMs
+    for (;;) {
+      const state = await captureState()
+      const status = state.run?.status
+      const open = openWaits(Array.isArray(state.waits?.waits) ? state.waits.waits : [])
+      if (status === 'completed' || status === 'failed' || status === 'cancelled') return state
+      if (status === 'waiting' && open.length > 0) return state
+      if (Date.now() >= deadline) {
+        throw new NaturalGateBehaviorError(`timeout waiting for ${label} (run.status=${status ?? 'unknown'}, openWaits=${open.length})`)
+      }
+      await sleep(intervalMs)
+    }
+  }
+
+  const initial = await waitStable('initial natural gate state')
+  const lifecycle = { initial: summarizeGateState(initial) }
+  const openInitial = openWaits(Array.isArray(initial.waits?.waits) ? initial.waits.waits : [])
+  const inputWait = openInitial.find((wait) => wait.kind === 'input')
+  const initialOperation = Array.isArray(initial.snapshot?.operations) ? initial.snapshot.operations[0] : undefined
+  if (inputWait === undefined || initialOperation === undefined) {
+    lifecycle.final = lifecycle.initial
+    return { lifecycle, initial, final: initial }
+  }
+  const operationId = inputWait.operationId
+  const initialWaitId = inputWait.id
+  const missing = Array.isArray(inputWait.form?.missing)
+    ? inputWait.form.missing
+    : Array.isArray(gate.required)
+      ? gate.required.filter((key) => !Object.prototype.hasOwnProperty.call(gate.provided ?? {}, key))
+      : []
+  const invalidValues = buildInputValues(gate.domains, missing, 'invalid')
+
+  const beforeInvalid = await captureState()
+  const invalidResponse = await submitWaitInputFn({
+    baseUrl,
+    runId,
+    waitId: inputWait.id,
+    inputVersion: inputWait.inputVersion,
+    values: invalidValues,
+    idempotencyKey: operationId,
+  })
+  const afterInvalid = await captureState()
+  lifecycle.invalid = {
+    attempted: true,
+    waitId: inputWait.id,
+    operationId,
+    inputVersion: inputWait.inputVersion,
+    values: invalidValues,
+    status: invalidResponse.status,
+    body: invalidResponse.body ?? null,
+    text: invalidResponse.text ?? '',
+    stateUnchanged: isDeepStrictEqual(summarizeGateState(beforeInvalid), summarizeGateState(afterInvalid)),
+    before: summarizeGateState(beforeInvalid),
+    after: summarizeGateState(afterInvalid),
+  }
+
+  let currentWait = inputWait
+  let remainingPaths = missing.slice()
+  if (missing.length > 1) {
+    const partialPaths = missing.slice(0, 1)
+    const partialValues = buildInputValues(gate.domains, partialPaths, 'valid')
+    const partialResponse = await submitWaitInputFn({
+      baseUrl,
+      runId,
+      waitId: inputWait.id,
+      inputVersion: inputWait.inputVersion,
+      values: partialValues,
+      idempotencyKey: operationId,
+    })
+    const partialState = partialResponse.status === 201 ? await waitStable('partial N3 submission') : await captureState()
+    lifecycle.partial = {
+      attempted: true,
+      waitId: inputWait.id,
+      operationId,
+      inputVersion: inputWait.inputVersion,
+      values: partialValues,
+      status: partialResponse.status,
+      body: partialResponse.body ?? null,
+      text: partialResponse.text ?? '',
+      state: summarizeGateState(partialState),
+    }
+    const nextInputWait = openWaits(Array.isArray(partialState.waits?.waits) ? partialState.waits.waits : []).find(
+      (wait) => wait.kind === 'input' && wait.operationId === operationId
+    )
+    if (nextInputWait !== undefined) {
+      currentWait = nextInputWait
+      remainingPaths = Array.isArray(nextInputWait.form?.missing) && nextInputWait.form.missing.length > 0 ? nextInputWait.form.missing : missing.slice(1)
+    } else {
+      remainingPaths = missing.slice(1)
+    }
+  }
+
+  const acceptedValues = buildInputValues(gate.domains, remainingPaths, 'valid')
+  const acceptedResponse = await submitWaitInputFn({
+    baseUrl,
+    runId,
+    waitId: currentWait.id,
+    inputVersion: currentWait.inputVersion,
+    values: acceptedValues,
+    idempotencyKey: operationId,
+  })
+  const acceptedState = acceptedResponse.status === 201 ? await waitStable('accepted N3 submission') : await captureState()
+  lifecycle.accepted = {
+    attempted: true,
+    waitId: currentWait.id,
+    operationId,
+    inputVersion: currentWait.inputVersion,
+    values: acceptedValues,
+    status: acceptedResponse.status,
+    body: acceptedResponse.body ?? null,
+    text: acceptedResponse.text ?? '',
+    state: summarizeGateState(acceptedState),
+  }
+
+  const replayBefore = await captureState()
+  const replayResponse = await submitWaitInputFn({
+    baseUrl,
+    runId,
+    waitId: currentWait.id,
+    inputVersion: currentWait.inputVersion,
+    values: acceptedValues,
+    idempotencyKey: operationId,
+  })
+  const replayAfter = await captureState()
+  lifecycle.replay = {
+    attempted: true,
+    waitId: currentWait.id,
+    operationId,
+    inputVersion: currentWait.inputVersion,
+    values: acceptedValues,
+    status: replayResponse.status,
+    body: replayResponse.body ?? null,
+    text: replayResponse.text ?? '',
+    stateUnchanged: isDeepStrictEqual(summarizeGateState(replayBefore), summarizeGateState(replayAfter)),
+    before: summarizeGateState(replayBefore),
+    after: summarizeGateState(replayAfter),
+  }
+
+  let finalState = replayAfter
+  const approvalWait = openWaits(Array.isArray(replayAfter.waits?.waits) ? replayAfter.waits.waits : []).find(
+    (wait) => wait.kind === 'approval' && wait.operationId === operationId
+  )
+  if (approvalWait !== undefined) {
+    const decisionResponse = await decideWaitFn({ baseUrl, runId, waitId: approvalWait.id, decision: 'approve' })
+    const afterDecision = decisionResponse.status >= 200 && decisionResponse.status < 300 ? await waitStable('approval decision') : await captureState()
+    lifecycle.approval = {
+      attempted: true,
+      waitId: approvalWait.id,
+      operationId,
+      inputVersion: approvalWait.inputVersion,
+      status: decisionResponse.status,
+      body: decisionResponse.body ?? null,
+      text: decisionResponse.text ?? '',
+      state: summarizeGateState(afterDecision),
+    }
+    finalState = afterDecision
+  }
+  lifecycle.initialWaitId = initialWaitId
+  lifecycle.final = summarizeGateState(finalState)
+  return { lifecycle, initial, final: finalState }
+}
+
 /**
  * 纯断言：对一次已采样的自然门禁运行做行为判定。
  * `exchanges` 为代理内存 capture；`run/waits/snapshot/entries/stubSnapshot` 为 N4/N1/N5/N9 与假后端计数。
@@ -534,6 +1106,7 @@ export function evaluateNaturalGateAssertions({
   snapshot = null,
   entries = [],
   stubSnapshot = { hits: {}, misses: [], exhausts: 0, supportHits: 0 },
+  lifecycle = null,
 }) {
   const gate = caseSpec.naturalMissingArgs
   const tool = gate.tool
@@ -542,6 +1115,7 @@ export function evaluateNaturalGateAssertions({
   const missing = required.filter((key) => !Object.prototype.hasOwnProperty.call(provided, key))
   const assertions = []
   const assert = (name, passed, detail) => assertions.push({ name, passed: passed === true, ...(detail === undefined ? {} : { detail: String(detail) }) })
+  const usesLifecycle = isPlainObject(lifecycle) && isPlainObject(lifecycle.initial)
 
   const calls = modelResponseToolCalls(exchanges)
   assert('model-call-present', exchanges.length > 0, `proxy exchanges=${exchanges.length}`)
@@ -554,88 +1128,285 @@ export function evaluateNaturalGateAssertions({
     `expected=${JSON.stringify(provided)}, actual=${JSON.stringify(call?.arguments)}`
   )
 
-  assert(
-    'single-run',
-    Array.isArray(entries) && entries.filter((entry) => entry?.kind === 'user_input').length === 1 && snapshot?.run?.id === run?.id,
-    '应只有一个逻辑 run 与一条 user_input'
-  )
-  assert('run-status-waiting', run?.status === 'waiting', `run.status=${run?.status ?? 'missing'}`)
-  assert('no-approval-wait', Array.isArray(waits?.waits) && waits.waits.every((wait) => wait?.kind !== 'approval'), '不应出现 approval wait')
-  assert('single-wait', Array.isArray(waits?.waits) && waits.waits.length === 1, `waits=${Array.isArray(waits?.waits) ? waits.waits.length : 'missing'}`)
-  const openInputs = openWaits(waits?.waits ?? []).filter((wait) => wait?.kind === 'input')
-  assert('single-open-input-wait', openInputs.length === 1, `open input waits=${openInputs.length}`)
-  const wait = openInputs[0]
-  const operations = Array.isArray(snapshot?.operations) ? snapshot.operations : []
-  assert('single-operation', operations.length === 1, `operations=${operations.length}`)
-  const operation = operations[0]
-  assert(
-    'operation-awaiting-input',
-    operation?.status === 'awaiting_input' && operation?.toolName === tool,
-    `status=${operation?.status ?? 'missing'}, tool=${operation?.toolName ?? 'missing'}`
-  )
-  assert(
-    'wait-bound-to-operation',
-    wait !== undefined &&
-      operation !== undefined &&
-      wait.operationId === operation.id &&
-      wait.id !== undefined &&
-      wait.kind === 'input' &&
-      wait.status === 'open',
-    'open input wait 必须绑定唯一 awaiting_input Operation'
-  )
-
-  const formMissing = Array.isArray(wait?.form?.missing) ? wait.form.missing : []
-  const fields = Array.isArray(wait?.form?.fields) ? wait.form.fields : []
-  assert('form-missing-manifest-order', isDeepStrictEqual(formMissing, missing), `expected=${JSON.stringify(missing)}, actual=${JSON.stringify(formMissing)}`)
-  const fieldPaths = fields.map((field) => field?.path)
-  assert('form-fields-match-missing', isDeepStrictEqual(fieldPaths, missing), `expected=${JSON.stringify(missing)}, actual=${JSON.stringify(fieldPaths)}`)
-  let schemaAligned = fields.length === missing.length
-  const schemaDetails = []
-  for (let index = 0; index < missing.length; index += 1) {
-    const path = missing[index]
-    const field = fields[index]
-    const domain = gate.domains[path]
-    if (!isPlainObject(field) || field.path !== path || field.required !== true || !isPlainObject(field.schema) || !isPlainObject(domain)) {
-      schemaAligned = false
-      schemaDetails.push(`${path}: field/domain missing`)
-      continue
-    }
-    if (domain.type !== undefined && !isDeepStrictEqual(field.schema.type, domain.type)) {
-      schemaAligned = false
-      schemaDetails.push(`${path}.type mismatch`)
-    }
-    if (domain.enum !== undefined && !isDeepStrictEqual(field.schema.enum, domain.enum)) {
-      schemaAligned = false
-      schemaDetails.push(`${path}.enum mismatch`)
-    }
-    for (const [key, value] of Object.entries(domain)) {
-      if (key === 'type' || key === 'enum') continue
-      if (Object.prototype.hasOwnProperty.call(field.schema, key) && !isDeepStrictEqual(field.schema[key], value)) {
+  const assertFormAlignment = (wait, label) => {
+    const formMissing = Array.isArray(wait?.form?.missing) ? wait.form.missing : []
+    const fields = Array.isArray(wait?.form?.fields) ? wait.form.fields : []
+    assert(
+      `${label}form-missing-manifest-order`,
+      isDeepStrictEqual(formMissing, missing),
+      `expected=${JSON.stringify(missing)}, actual=${JSON.stringify(formMissing)}`
+    )
+    const fieldPaths = fields.map((field) => field?.path)
+    assert(
+      `${label}form-fields-match-missing`,
+      isDeepStrictEqual(fieldPaths, missing),
+      `expected=${JSON.stringify(missing)}, actual=${JSON.stringify(fieldPaths)}`
+    )
+    let schemaAligned = fields.length === missing.length
+    const schemaDetails = []
+    for (let index = 0; index < missing.length; index += 1) {
+      const path = missing[index]
+      const field = fields[index]
+      const domain = gate.domains[path]
+      if (!isPlainObject(field) || field.path !== path || field.required !== true || !isPlainObject(field.schema) || !isPlainObject(domain)) {
         schemaAligned = false
-        schemaDetails.push(`${path}.${key} mismatch`)
+        schemaDetails.push(`${path}: field/domain missing`)
+        continue
+      }
+      if (domain.type !== undefined && !isDeepStrictEqual(field.schema.type, domain.type)) {
+        schemaAligned = false
+        schemaDetails.push(`${path}.type mismatch`)
+      }
+      if (domain.enum !== undefined && !isDeepStrictEqual(field.schema.enum, domain.enum)) {
+        schemaAligned = false
+        schemaDetails.push(`${path}.enum mismatch`)
+      }
+      for (const [key, value] of Object.entries(domain)) {
+        if (key === 'type' || key === 'enum') continue
+        if (Object.prototype.hasOwnProperty.call(field.schema, key) && !isDeepStrictEqual(field.schema[key], value)) {
+          schemaAligned = false
+          schemaDetails.push(`${path}.${key} mismatch`)
+        }
       }
     }
+    assert(`${label}form-schema-aligns-domains`, schemaAligned, schemaDetails.join('; ') || 'ok')
   }
-  assert('form-schema-aligns-domains', schemaAligned, schemaDetails.join('; ') || 'ok')
 
-  const assistantEntries = Array.isArray(entries) ? entries.filter((entry) => entry?.kind === 'assistant_message') : []
-  const toolResultEntries = Array.isArray(entries) ? entries.filter((entry) => entry?.kind === 'tool_result') : []
-  const assistantCalls = assistantEntries.flatMap((entry) => (Array.isArray(entry.toolCalls) ? entry.toolCalls : []))
-  assert(
-    'conversation-entry-shape',
-    assistantEntries.length === 1 && toolResultEntries.length === 0,
-    `assistants=${assistantEntries.length}, tool_results=${toolResultEntries.length}`
-  )
-  assert(
-    'persisted-tool-call-exact',
-    assistantCalls.length === 1 && assistantCalls[0]?.toolName === tool && isDeepStrictEqual(assistantCalls[0]?.arguments, provided),
-    `persisted toolCalls=${JSON.stringify(assistantCalls)}`
-  )
+  if (!usesLifecycle) {
+    assert(
+      'single-run',
+      Array.isArray(entries) && entries.filter((entry) => entry?.kind === 'user_input').length === 1 && snapshot?.run?.id === run?.id,
+      '应只有一个逻辑 run 与一条 user_input'
+    )
+    assert('run-status-waiting', run?.status === 'waiting', `run.status=${run?.status ?? 'missing'}`)
+    assert('no-approval-wait', Array.isArray(waits?.waits) && waits.waits.every((wait) => wait?.kind !== 'approval'), '不应出现 approval wait')
+    assert('single-wait', Array.isArray(waits?.waits) && waits.waits.length === 1, `waits=${Array.isArray(waits?.waits) ? waits.waits.length : 'missing'}`)
+    const openInputs = openWaits(waits?.waits ?? []).filter((wait) => wait?.kind === 'input')
+    assert('single-open-input-wait', openInputs.length === 1, `open input waits=${openInputs.length}`)
+    const wait = openInputs[0]
+    const operations = Array.isArray(snapshot?.operations) ? snapshot.operations : []
+    assert('single-operation', operations.length === 1, `operations=${operations.length}`)
+    const operation = operations[0]
+    assert(
+      'operation-awaiting-input',
+      operation?.status === 'awaiting_input' && operation?.toolName === tool,
+      `status=${operation?.status ?? 'missing'}, tool=${operation?.toolName ?? 'missing'}`
+    )
+    assert(
+      'wait-bound-to-operation',
+      wait !== undefined &&
+        operation !== undefined &&
+        wait.operationId === operation.id &&
+        wait.id !== undefined &&
+        wait.kind === 'input' &&
+        wait.status === 'open',
+      'open input wait 必须绑定唯一 awaiting_input Operation'
+    )
+    assertFormAlignment(wait, '')
 
-  const hits = isPlainObject(stubSnapshot?.hits) ? Object.values(stubSnapshot.hits).reduce((sum, value) => sum + Number(value ?? 0), 0) : 0
-  const misses = Array.isArray(stubSnapshot?.misses) ? stubSnapshot.misses.length : 0
-  const exhausts = Number(stubSnapshot?.exhausts ?? 0)
-  assert('zero-business-transport', hits === 0 && misses === 0 && exhausts === 0, `hits=${hits}, misses=${misses}, exhausts=${exhausts}`)
+    const assistantEntries = Array.isArray(entries) ? entries.filter((entry) => entry?.kind === 'assistant_message') : []
+    const toolResultEntries = Array.isArray(entries) ? entries.filter((entry) => entry?.kind === 'tool_result') : []
+    const assistantCalls = assistantEntries.flatMap((entry) => (Array.isArray(entry.toolCalls) ? entry.toolCalls : []))
+    assert(
+      'conversation-entry-shape',
+      assistantEntries.length === 1 && toolResultEntries.length === 0,
+      `assistants=${assistantEntries.length}, tool_results=${toolResultEntries.length}`
+    )
+    assert(
+      'persisted-tool-call-exact',
+      assistantCalls.length === 1 && assistantCalls[0]?.toolName === tool && isDeepStrictEqual(assistantCalls[0]?.arguments, provided),
+      `persisted toolCalls=${JSON.stringify(assistantCalls)}`
+    )
+
+    const hits = isPlainObject(stubSnapshot?.hits) ? Object.values(stubSnapshot.hits).reduce((sum, value) => sum + Number(value ?? 0), 0) : 0
+    const misses = Array.isArray(stubSnapshot?.misses) ? stubSnapshot.misses.length : 0
+    const exhausts = Number(stubSnapshot?.exhausts ?? 0)
+    assert('zero-business-transport', hits === 0 && misses === 0 && exhausts === 0, `hits=${hits}, misses=${misses}, exhausts=${exhausts}`)
+  } else {
+    const initial = lifecycle.initial
+    const initialWaits = Array.isArray(initial.waits) ? initial.waits : []
+    const openInitial = initialWaits.filter((wait) => wait?.status === 'open')
+    const openInputs = openInitial.filter((wait) => wait?.kind === 'input')
+    assert('run-status-waiting', initial.runStatus === 'waiting', `initial run.status=${initial.runStatus ?? 'missing'}`)
+    assert(
+      'no-approval-wait',
+      initialWaits.every((wait) => wait?.kind !== 'approval'),
+      '初始不应出现 approval wait'
+    )
+    assert('single-wait', initialWaits.length === 1, `initial waits=${initialWaits.length}`)
+    assert('single-open-input-wait', openInputs.length === 1, `initial open input waits=${openInputs.length}`)
+    const wait = openInputs[0]
+    const operations = Array.isArray(initial.operations) ? initial.operations : []
+    assert('single-operation', operations.length === 1, `initial operations=${operations.length}`)
+    const operation = operations[0]
+    assert(
+      'operation-awaiting-input',
+      operation?.status === 'awaiting_input' && operation?.toolName === tool,
+      `initial status=${operation?.status ?? 'missing'}, tool=${operation?.toolName ?? 'missing'}`
+    )
+    assert(
+      'wait-bound-to-operation',
+      wait !== undefined && operation !== undefined && wait.operationId === operation.id && wait.kind === 'input' && wait.status === 'open',
+      '初始 open input wait 必须绑定唯一 awaiting_input Operation'
+    )
+    assertFormAlignment(wait, '')
+    assert(
+      'conversation-entry-shape',
+      initial.assistantCount === 1 && initial.toolResultCount === 0,
+      `initial assistants=${initial.assistantCount}, tool_results=${initial.toolResultCount}`
+    )
+    const initialCalls = Array.isArray(initial.assistantCalls) ? initial.assistantCalls : []
+    assert(
+      'persisted-tool-call-exact',
+      initialCalls.length === 1 && initialCalls[0]?.toolName === tool && isDeepStrictEqual(initialCalls[0]?.arguments, provided),
+      `initial persisted toolCalls=${JSON.stringify(initialCalls)}`
+    )
+    const initialStub = normalizeStubSnapshot(initial.stub)
+    const initialHits = Object.values(initialStub.hits).reduce((sum, value) => sum + Number(value ?? 0), 0)
+    assert(
+      'zero-business-transport',
+      initialHits === 0 && initialStub.misses.length === 0 && initialStub.exhausts === 0,
+      `initial hits=${initialHits}, misses=${initialStub.misses.length}, exhausts=${initialStub.exhausts}`
+    )
+
+    const invalid = lifecycle.invalid
+    const invalidDetail = isPlainObject(invalid?.body?.details) ? invalid.body.details : null
+    assert(
+      'lifecycle-invalid-400',
+      invalid?.attempted === true &&
+        invalid.status === 400 &&
+        invalid.body?.error === 'invalid_wait_input' &&
+        invalidDetail !== null &&
+        Array.isArray(invalidDetail.errors) &&
+        invalidDetail.errors.length > 0,
+      `invalid status=${invalid?.status ?? 'none'}, body=${JSON.stringify(invalid?.body ?? null)}`
+    )
+    assert('lifecycle-invalid-atomic', invalid?.stateUnchanged === true, 'invalid N3 submission must not mutate persisted state')
+
+    const partial = lifecycle.partial
+    if (partial !== undefined) {
+      const partialState = partial.state ?? {}
+      const partialWaits = Array.isArray(partialState.waits) ? partialState.waits : []
+      assert(
+        'lifecycle-partial-201',
+        partial.attempted === true &&
+          partial.status === 201 &&
+          typeof partial.body?.id === 'string' &&
+          partial.body.id.length > 0 &&
+          partial.body.waitId === wait?.id &&
+          partial.body.operationId === operation?.id &&
+          partial.body.operationStatus === 'awaiting_input' &&
+          Number.isInteger(partial.body.inputVersion) &&
+          partial.body.inputVersion === (wait?.inputVersion ?? 0) + 1 &&
+          !Object.prototype.hasOwnProperty.call(partial.body, 'validationErrors'),
+        `partial status=${partial.status}, body=${JSON.stringify(partial.body ?? null)}`
+      )
+      assert(
+        'lifecycle-partial-new-wait-version',
+        partialWaits.some((item) => item.operationId === operation?.id && item.id !== wait?.id && item.inputVersion === partial.body?.inputVersion),
+        `partial waits=${JSON.stringify(partialWaits)}`
+      )
+      assert(
+        'lifecycle-partial-old-wait-closed',
+        partialWaits.some((item) => item.id === wait?.id && item.status !== 'open'),
+        `partial waits=${JSON.stringify(partialWaits)}`
+      )
+    }
+
+    const accepted = lifecycle.accepted
+    const acceptedBody = accepted?.body
+    assert(
+      'lifecycle-accepted-201',
+      accepted?.attempted === true &&
+        accepted.status === 201 &&
+        typeof acceptedBody?.id === 'string' &&
+        acceptedBody.id.length > 0 &&
+        acceptedBody.waitId === accepted.waitId &&
+        acceptedBody.operationId === operation?.id &&
+        Number.isInteger(acceptedBody.inputVersion) &&
+        acceptedBody.inputVersion === accepted.inputVersion + 1 &&
+        ['awaiting_approval', 'ready'].includes(acceptedBody.operationStatus) &&
+        !Object.prototype.hasOwnProperty.call(acceptedBody, 'validationErrors') &&
+        (acceptedBody.missing === undefined || (Array.isArray(acceptedBody.missing) && acceptedBody.missing.length === 0)),
+      `accepted status=${accepted?.status ?? 'none'}, body=${JSON.stringify(acceptedBody ?? null)}`
+    )
+    const acceptedState = accepted?.state ?? {}
+    const acceptedWaits = Array.isArray(acceptedState.waits) ? acceptedState.waits : []
+    assert(
+      'lifecycle-accepted-old-wait-closed',
+      acceptedWaits.some((item) => item.id === accepted.waitId && item.status !== 'open'),
+      `accepted waits=${JSON.stringify(acceptedWaits)}`
+    )
+    assert(
+      'lifecycle-accepted-new-wait-version',
+      acceptedBody?.operationStatus === 'ready' ||
+        acceptedWaits.some((item) => item.operationId === operation?.id && item.id !== accepted.waitId && item.inputVersion === acceptedBody?.inputVersion),
+      `accepted waits=${JSON.stringify(acceptedWaits)}`
+    )
+
+    const replay = lifecycle.replay
+    assert(
+      'lifecycle-replay-200',
+      replay?.attempted === true &&
+        replay.status === 200 &&
+        replay.body?.id === acceptedBody?.id &&
+        replay.body?.waitId === acceptedBody?.waitId &&
+        replay.body?.operationId === acceptedBody?.operationId &&
+        replay.body?.inputVersion === acceptedBody?.inputVersion &&
+        replay.body?.operationStatus === acceptedBody?.operationStatus &&
+        !Object.prototype.hasOwnProperty.call(replay.body, 'validationErrors'),
+      `replay status=${replay?.status ?? 'none'}, body=${JSON.stringify(replay?.body ?? null)}`
+    )
+    assert('lifecycle-replay-no-side-effects', replay?.stateUnchanged === true, 'replayed N3 submission must not mutate persisted state')
+
+    const approval = lifecycle.approval
+    if (approval !== undefined) {
+      assert(
+        'lifecycle-approval-decided',
+        approval.attempted === true &&
+          (approval.status === 200 || approval.status === 201) &&
+          approval.body?.action === 'approve' &&
+          approval.body?.waitId === approval.waitId &&
+          approval.body?.operationId === operation?.id &&
+          approval.body?.inputVersion === approval.inputVersion,
+        `approval status=${approval.status}, body=${JSON.stringify(approval.body ?? null)}`
+      )
+    }
+
+    assert('final-run-completed', run?.status === 'completed', `final run.status=${run?.status ?? 'missing'}`)
+    const finalWaitsList = Array.isArray(waits?.waits) ? waits.waits : []
+    const finalOpen = openWaits(finalWaitsList)
+    assert('final-no-open-waits', finalOpen.length === 0, `final open waits=${finalOpen.length}`)
+    const finalOperations = Array.isArray(snapshot?.operations) ? snapshot.operations : []
+    assert(
+      'final-operation-terminal',
+      finalOperations.length === 1 &&
+        finalOperations[0]?.id === operation?.id &&
+        !['awaiting_input', 'awaiting_approval', 'ready', 'dispatching', 'unknown'].includes(finalOperations[0]?.status),
+      `final operations=${JSON.stringify(finalOperations)}`
+    )
+    const finalEntries = Array.isArray(entries) ? entries : []
+    const finalAssistant = finalEntries.filter((entry) => entry?.kind === 'assistant_message')
+    const finalResults = finalEntries.filter((entry) => entry?.kind === 'tool_result')
+    const finalCalls = finalAssistant.flatMap((entry) => (Array.isArray(entry.toolCalls) ? entry.toolCalls : []))
+    assert(
+      'final-tool-call-exact',
+      finalCalls.length === 1 && finalCalls[0]?.toolName === tool && isDeepStrictEqual(finalCalls[0]?.arguments, provided),
+      `final persisted toolCalls=${JSON.stringify(finalCalls)}`
+    )
+    assert(
+      'final-tool-result-single',
+      finalResults.length === 1 && finalResults[0]?.operationId === operation?.id,
+      `final tool_results=${JSON.stringify(finalResults.map((entry) => ({ operationId: entry.operationId, status: entry.status })))}`
+    )
+    const finalStub = normalizeStubSnapshot(stubSnapshot)
+    const finalHits = Object.values(finalStub.hits).reduce((sum, value) => sum + Number(value ?? 0), 0)
+    assert(
+      'execution-transport-exactly-once',
+      finalHits === 1 && finalStub.exhausts === 0 && finalStub.supportHits === 0,
+      `final hits=${finalHits}, misses=${finalStub.misses.length}, exhausts=${finalStub.exhausts}, supportHits=${finalStub.supportHits}`
+    )
+  }
 
   const hasModelSuccess = exchanges.some((exchange) => exchange.statusCode >= 200 && exchange.statusCode < 300 && !exchange.infra && !exchange.error)
   assert('model-response-success', hasModelSuccess, '至少一次 2xx 模型响应')
@@ -659,10 +1430,10 @@ export async function runWithInfraRetry(runAttempt, { maxInfraRetries = MAX_INFR
 function extractSystemPromptHash(exchanges) {
   const first = exchanges.find((exchange) => isPlainObject(exchange.requestBody))
   if (first === undefined) return null
-  const messages = Array.isArray(first.requestBody.messages) ? first.requestBody.messages : []
+  const messages = pickRequestView(first.requestBody).messages
   const systemParts = []
   for (const message of messages) {
-    if (!isPlainObject(message) || String(message.role ?? '') !== 'system') continue
+    if (!isPlainObject(message) || !['system', 'developer'].includes(String(message.role ?? ''))) continue
     if (typeof message.content === 'string') systemParts.push(message.content)
     else if (Array.isArray(message.content)) {
       for (const block of message.content) if (isPlainObject(block) && typeof block.text === 'string') systemParts.push(block.text)
@@ -677,7 +1448,7 @@ function extractParams(exchanges, turnTimeoutMs) {
   return {
     temperature: typeof first.temperature === 'number' ? first.temperature : null,
     top_p: typeof first.top_p === 'number' ? first.top_p : null,
-    max_tokens: typeof first.max_tokens === 'number' ? first.max_tokens : null,
+    max_tokens: typeof first.max_tokens === 'number' ? first.max_tokens : typeof first.max_output_tokens === 'number' ? first.max_output_tokens : null,
     timeout_ms: turnTimeoutMs,
     retries: { transport: 1, modelStep: 1, infraSample: MAX_INFRA_RETRIES },
   }
@@ -848,7 +1619,6 @@ export async function runNaturalGateCase(caseSpec, options = {}) {
     let snapshot = null
     let entries = []
     let assertions = []
-    let pollTimedOut = false
     try {
       gateway = await startRecordingModelGateway({ upstreamBaseUrl: model.MODEL_BASE_URL, timeoutMs: turnTimeoutMs + 5000, onLog })
       stub = createStub([])
@@ -871,28 +1641,31 @@ export async function runNaturalGateCase(caseSpec, options = {}) {
       const conversationId = created.conversationId
       const submitted = await submitRun({ baseUrl: server.baseUrl, input: caseSpec.turns[0].input, conversationId })
       runId = submitted.runId
-      const deadline = Date.now() + turnTimeoutMs
-      for (;;) {
-        run = await fetchRun({ baseUrl: server.baseUrl, runId })
-        if (run.status === 'completed' || run.status === 'failed' || run.status === 'cancelled') break
-        if (run.status === 'waiting') {
-          const listed = await fetchWaits({ baseUrl: server.baseUrl, runId })
-          if (openWaits(listed.waits).length > 0) {
-            waits = listed
-            break
-          }
-        }
-        if (Date.now() >= deadline) {
-          pollTimedOut = true
-          break
-        }
-        await new Promise((done) => setTimeout(done, 100))
-      }
-      if (waits === null) waits = await fetchWaits({ baseUrl: server.baseUrl, runId }).catch(() => null)
-      snapshot = await readSnapshot({ baseUrl: server.baseUrl, runId }).catch(() => null)
-      entries = await fetchEntries({ baseUrl: server.baseUrl, conversationId }).catch(() => [])
+      const driven = await driveNaturalGateLifecycle({
+        baseUrl: server.baseUrl,
+        runId,
+        caseSpec,
+        conversationId,
+        timeoutMs: turnTimeoutMs,
+        intervalMs: 100,
+        readStubSnapshot: () => stub.snapshot(),
+      })
+      run = driven.final.run ?? run
+      waits = driven.final.waits ?? waits
+      snapshot = driven.final.snapshot ?? snapshot
+      entries = driven.final.entries ?? entries
+      const finalStubSnapshot = driven.final.stub ?? stub.snapshot()
       const exchanged = gateway.exchanges()
-      assertions = evaluateNaturalGateAssertions({ caseSpec, exchanges: exchanged, run, waits, snapshot, entries, stubSnapshot: stub.snapshot() })
+      assertions = evaluateNaturalGateAssertions({
+        caseSpec,
+        exchanges: exchanged,
+        run,
+        waits,
+        snapshot,
+        entries,
+        stubSnapshot: finalStubSnapshot,
+        lifecycle: driven.lifecycle,
+      })
       let failures = assertions.failures
       let failureKind = 'behavior'
       let infraReason = null
@@ -913,15 +1686,12 @@ export async function runNaturalGateCase(caseSpec, options = {}) {
       const passed = assertions.passed && metadataComplete
       if (!passed) {
         const infra =
-          pollTimedOut ||
-          ((!hasSuccess || lastGatewayFailure) &&
-            (exchanged.length === 0 || exchanged.some((exchange) => exchange.infra || exchange.error !== null || (exchange.statusCode ?? 0) >= 500)))
+          (!hasSuccess || lastGatewayFailure) &&
+          (exchanged.length === 0 || exchanged.some((exchange) => exchange.infra || exchange.error !== null || (exchange.statusCode ?? 0) >= 500))
         failureKind = infra ? 'infra' : 'behavior'
         if (infra && infraReason === null) {
-          infraReason = pollTimedOut
-            ? `poll timeout after ${turnTimeoutMs}ms`
-            : (last?.error ??
-              (last?.statusCode !== undefined && last.statusCode !== null ? `gateway status ${last.statusCode}` : 'gateway produced no response'))
+          infraReason =
+            last?.error ?? (last?.statusCode !== undefined && last.statusCode !== null ? `gateway status ${last.statusCode}` : 'gateway produced no response')
         }
         if (infra) failures = [{ key: 'gate.infra', reason: infraReason ?? 'infrastructure failure' }, ...failures]
       } else {
@@ -939,7 +1709,7 @@ export async function runNaturalGateCase(caseSpec, options = {}) {
         snapshot,
         entries,
         exchanges: exchanged,
-        stubSnapshot: stub.snapshot(),
+        stubSnapshot: finalStubSnapshot,
         conversationId,
         infraReason,
         startedAt,
@@ -948,11 +1718,12 @@ export async function runNaturalGateCase(caseSpec, options = {}) {
     } catch (error) {
       // 服务/网关抛错先归为基础设施失败（无响应/超时），由 runner 仅重试一次；证据仍保留。
       const exchanges = gateway?.exchanges?.() ?? []
+      const behaviorFailure = error instanceof NaturalGateBehaviorError
       const infraReason = String(error?.message ?? error)
       return {
         passed: false,
-        failureKind: 'infra',
-        failures: [{ key: 'gate.infra', reason: infraReason }],
+        failureKind: behaviorFailure ? 'behavior' : 'infra',
+        failures: [{ key: behaviorFailure ? 'gate.lifecycle-protocol' : 'gate.infra', reason: infraReason }],
         assertions,
         runId,
         run,
@@ -1100,6 +1871,34 @@ export function finalizeNaturalGateRun({ root, evidenceRunId, results = [], mode
   )
   const sampleCount = gateResults.length
   const passedSamples = gateResults.filter((result) => result.passed).length
+  const requiredSamplesPerCase = gateAttemptsForMode(mode)
+  const perCaseMap = new Map()
+  for (const result of gateResults) {
+    const caseId = result.id
+    let entry = perCaseMap.get(caseId)
+    if (entry === undefined) {
+      entry = { id: caseId, samples: new Set(), passedSamples: new Set() }
+      perCaseMap.set(caseId, entry)
+    }
+    const sampleIndex = Number.isInteger(result.sampleIndex) ? result.sampleIndex : 0
+    entry.samples.add(sampleIndex)
+    if (result.passed === true) entry.passedSamples.add(sampleIndex)
+  }
+  const perCase = Array.from(perCaseMap.values()).map((entry) => ({
+    id: entry.id,
+    samples: entry.samples.size,
+    passedSamples: entry.passedSamples.size,
+  }))
+  const releaseReasons = []
+  if (mode !== 'full' || gateResults.length === 0) {
+    releaseReasons.push('missing_full_evidence')
+  } else {
+    const belowRequired = perCase.some((item) => item.passedSamples < requiredSamplesPerCase) || passedSamples < requiredSamplesPerCase
+    const missingSamples = perCase.some((item) => item.samples < requiredSamplesPerCase) || sampleCount < requiredSamplesPerCase
+    if (belowRequired) releaseReasons.push('passed_samples_below_required')
+    if (missingSamples) releaseReasons.push('missing_full_evidence')
+  }
+  const releaseGate = { mode, requiredSamplesPerCase, perCase, passed: releaseReasons.length === 0, reasons: releaseReasons }
   const inventory = evidenceFileInventory(root, evidenceRunId)
   const firstRun = gateResults.flatMap((result) => result.failures ?? []).slice(0, 20)
   const view = sanitizeEvidenceValue({
@@ -1114,12 +1913,19 @@ export function finalizeNaturalGateRun({ root, evidenceRunId, results = [], mode
     promptSha256: gateResults[0]?.gateMeta?.promptSha256 ?? null,
     capsetDigest: gateResults[0]?.gateMeta?.capsetDigest ?? null,
     counts: { samples: sampleCount, passedSamples, failedSamples: sampleCount - passedSamples, attempts: attempts.length },
+    perCase,
+    releaseGate,
     attempts,
     failures: firstRun,
     files: inventory.files,
     totalBytes: inventory.totalBytes,
-    thresholds: { behaviorPassRate: 1, requiredSamplesPerCase: gateAttemptsForMode(mode), infraRetriesPerSample: MAX_INFRA_RETRIES },
+    thresholds: { behaviorPassRate: 1, requiredSamplesPerCase, infraRetriesPerSample: MAX_INFRA_RETRIES },
   })
   const written = writeEvidenceSummary({ root, runId: evidenceRunId, view })
-  return { path: written.path, bytes: written.bytes, evidenceRunId }
+  if (!releaseGate.passed) {
+    const error = new Error(`natural gate evidence insufficient: ${releaseReasons.join(', ')}`)
+    error.code = 'natural_gate_evidence_insufficient'
+    throw error
+  }
+  return { path: written.path, bytes: written.bytes, evidenceRunId, releaseGate }
 }

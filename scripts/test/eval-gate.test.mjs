@@ -11,14 +11,18 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
+import { isDeepStrictEqual } from 'node:util'
 
 import { lintCases } from '../eval.mjs'
 import {
   NATURAL_MISSING_ARGS_GATE,
   checkNaturalGateEnvironment,
   createEvidenceRunId,
+  driveNaturalGateLifecycle,
   evaluateNaturalGateAssertions,
+  finalizeNaturalGateRun,
   gateAttemptsForMode,
+  modelResponseToolCalls,
   parseModelResponseText,
   pickRequestView,
   runWithInfraRetry,
@@ -577,4 +581,648 @@ test('G11 CLI natural gate 缺真实模型环境 / stub / skip_build 时 exit �
   })
   assert.notEqual(skip.status, 0, skip.stdout)
   assert.match(skip.stderr, /skip_build/)
+})
+
+function valueMatchesDomain(domain, value) {
+  if (!domain || typeof domain !== 'object') return true
+  if (domain.type === 'integer' && !Number.isInteger(value)) return false
+  if (domain.type === 'number' && !(typeof value === 'number' && Number.isFinite(value))) return false
+  if (domain.type === 'boolean' && typeof value !== 'boolean') return false
+  if (domain.type === 'string' && typeof value !== 'string') return false
+  if (domain.type === 'array' && !Array.isArray(value)) return false
+  if (domain.type === 'object' && (value === null || typeof value !== 'object' || Array.isArray(value))) return false
+  if (Array.isArray(domain.enum) && !domain.enum.some((candidate) => isDeepStrictEqual(candidate, value))) return false
+  if (typeof value === 'number') {
+    if (Number.isFinite(domain.minimum) && value < domain.minimum) return false
+    if (Number.isFinite(domain.maximum) && value > domain.maximum) return false
+    if (Number.isFinite(domain.exclusiveMinimum) && value <= domain.exclusiveMinimum) return false
+    if (Number.isFinite(domain.exclusiveMaximum) && value >= domain.exclusiveMaximum) return false
+  }
+  if (typeof value === 'string') {
+    const length = [...value].length
+    if (Number.isFinite(domain.minLength) && length < domain.minLength) return false
+    if (Number.isFinite(domain.maxLength) && length > domain.maxLength) return false
+  }
+  return true
+}
+
+async function createFakeNaturalServer(t, caseSpec) {
+  const gate = caseSpec.naturalMissingArgs
+  const tool = gate.tool
+  const provided = gate.provided
+  const required = gate.required
+  const missing = required.filter((key) => !Object.prototype.hasOwnProperty.call(provided, key))
+  const waitIdPrefix = 'wait'
+  const state = {
+    runId: 'run_nat',
+    conversationId: 'conv_nat',
+    opId: 'op_1',
+    runStatus: 'waiting',
+    lastEventSeq: 2,
+    waitSerial: 1,
+    decisionSerial: 0,
+    submittedPaths: new Set(Object.keys(provided)),
+    submissions: new Map(),
+    waits: [
+      {
+        id: `${waitIdPrefix}_1`,
+        runId: 'run_nat',
+        operationId: 'op_1',
+        kind: 'input',
+        status: 'open',
+        inputVersion: 1,
+        createdAt: '2026-01-01T00:00:00.000Z',
+        form: {
+          missing: missing.slice(),
+          fields: missing.map((path) => ({ path, required: true, schema: gate.domains[path] ?? {} })),
+        },
+      },
+    ],
+    operations: [
+      {
+        id: 'op_1',
+        runId: 'run_nat',
+        toolName: tool,
+        status: 'awaiting_input',
+        inputVersion: 1,
+        createdAt: '2026-01-01T00:00:00.000Z',
+      },
+    ],
+    entries: [
+      { seq: 1, conversationId: 'conv_nat', runId: 'run_nat', kind: 'user_input', text: caseSpec.turns[0].input },
+      {
+        seq: 2,
+        conversationId: 'conv_nat',
+        runId: 'run_nat',
+        kind: 'assistant_message',
+        text: '',
+        toolCalls: [{ toolCallId: 'tc_1', operationId: 'op_1', toolName: tool, toolKind: 'read', arguments: provided }],
+      },
+    ],
+    stub: { hits: {}, misses: [], exhausts: 0, supportHits: 0 },
+  }
+  const runView = () => ({ id: state.runId, conversationId: state.conversationId, status: state.runStatus })
+  const bumpSeq = (count = 1) => {
+    state.lastEventSeq += count
+  }
+  const appendResultAndFinal = () => {
+    state.entries.push({
+      seq: state.entries.length + 1,
+      conversationId: state.conversationId,
+      runId: state.runId,
+      kind: 'tool_result',
+      operationId: state.opId,
+      status: 'succeeded',
+      text: 'ok',
+      isError: false,
+    })
+    state.entries.push({
+      seq: state.entries.length + 1,
+      conversationId: state.conversationId,
+      runId: state.runId,
+      kind: 'assistant_message',
+      text: 'completed',
+      toolCalls: [],
+    })
+  }
+  const server = createServer((req, res) => {
+    const chunks = []
+    req.on('data', (chunk) => chunks.push(chunk))
+    req.on('end', () => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+      let body
+      try {
+        const raw = Buffer.concat(chunks).toString('utf8')
+        body = raw.length > 0 ? JSON.parse(raw) : null
+      } catch {
+        body = null
+      }
+      const send = (status, payload) => {
+        res.writeHead(status, { 'content-type': 'application/json' })
+        res.end(JSON.stringify(payload))
+      }
+      if (req.method === 'GET' && url.pathname === `/runs/${state.runId}`) return send(200, runView())
+      if (req.method === 'GET' && url.pathname === `/runs/${state.runId}/waits`) {
+        return send(200, { lastEventSeq: state.lastEventSeq, waits: state.waits.map((wait) => ({ ...wait })) })
+      }
+      if (req.method === 'GET' && url.pathname === `/runs/${state.runId}/snapshot`) {
+        return send(200, {
+          run: runView(),
+          waits: state.waits.map((wait) => ({ ...wait })),
+          operations: state.operations.map((operation) => ({ ...operation })),
+          lastEventSeq: state.lastEventSeq,
+        })
+      }
+      if (req.method === 'GET' && url.pathname === `/conversations/${state.conversationId}/entries`) {
+        return send(200, { entries: state.entries.map((entry) => ({ ...entry })), nextAfterSeq: null })
+      }
+      const inputMatch = url.pathname.match(/^\/runs\/([^/]+)\/waits\/([^/]+)\/input$/)
+      if (req.method === 'POST' && inputMatch) {
+        const wait = state.waits.find((item) => item.id === inputMatch[2])
+        if (wait === undefined || wait.kind !== 'input') return send(404, { error: 'wait_not_found' })
+        const key = String(req.headers['idempotency-key'] ?? '')
+        if (key !== state.opId) return send(400, { error: 'invalid_idempotency_key' })
+        const requestBody = { inputVersion: body?.inputVersion, values: body?.values }
+        const digest = JSON.stringify(requestBody)
+        const recordKey = `${wait.id}|${key}`
+        const existing = state.submissions.get(recordKey)
+        if (existing !== undefined) {
+          if (existing.digest === digest) return send(200, existing.receipt)
+          return send(409, { error: 'idempotency_key_conflict' })
+        }
+        if (wait.status !== 'open' || body?.inputVersion !== wait.inputVersion) {
+          return send(409, { error: 'wait_not_open_or_version_conflict' })
+        }
+        const values = body?.values ?? {}
+        if (values === null || typeof values !== 'object' || Array.isArray(values)) return send(400, { error: 'invalid_request' })
+        const allowedPaths = Array.isArray(wait.form?.missing) ? wait.form.missing : []
+        const errors = []
+        for (const [path, value] of Object.entries(values)) {
+          if (!allowedPaths.includes(path)) errors.push({ path, message: 'unexpected field' })
+          else if (!valueMatchesDomain(gate.domains[path] ?? {}, value)) errors.push({ path, message: 'invalid value', keyword: 'type' })
+        }
+        const missingNow = allowedPaths.filter((path) => !Object.prototype.hasOwnProperty.call(values, path))
+        if (errors.length > 0) return send(400, { error: 'invalid_wait_input', details: { missing: missingNow, errors } })
+        wait.status = 'submitted'
+        for (const path of Object.keys(values)) {
+          state.submittedPaths.add(path)
+        }
+        const operation = state.operations[0]
+        const nextVersion = wait.inputVersion + 1
+        operation.inputVersion = nextVersion
+        bumpSeq()
+        const remaining = required.filter((path) => !state.submittedPaths.has(path))
+        const receipt = {
+          id: `sub_${state.submissions.size + 1}`,
+          waitId: wait.id,
+          operationId: state.opId,
+          inputVersion: nextVersion,
+          operationStatus: 'awaiting_input',
+          submittedAt: '2026-01-01T00:00:00.000Z',
+          submittedBy: 'actor',
+        }
+        if (remaining.length > 0) {
+          operation.status = 'awaiting_input'
+          state.waitSerial += 1
+          state.waits.push({
+            id: `${waitIdPrefix}_${state.waitSerial}`,
+            runId: state.runId,
+            operationId: state.opId,
+            kind: 'input',
+            status: 'open',
+            inputVersion: nextVersion,
+            createdAt: '2026-01-01T00:00:00.000Z',
+            form: {
+              missing: remaining.slice(),
+              fields: remaining.map((path) => ({ path, required: true, schema: gate.domains[path] ?? {} })),
+            },
+          })
+          receipt.missing = remaining.slice()
+        } else if (tool === 'device.add') {
+          operation.status = 'awaiting_approval'
+          state.waitSerial += 1
+          state.waits.push({
+            id: `${waitIdPrefix}_${state.waitSerial}`,
+            runId: state.runId,
+            operationId: state.opId,
+            kind: 'approval',
+            status: 'open',
+            inputVersion: nextVersion,
+            createdAt: '2026-01-01T00:00:00.000Z',
+          })
+          receipt.operationStatus = 'awaiting_approval'
+        } else {
+          operation.status = 'succeeded'
+          state.runStatus = 'completed'
+          appendResultAndFinal()
+          bumpSeq(2)
+          state.stub = { hits: { [tool]: 1 }, misses: [`${tool}:404`], exhausts: 0, supportHits: 0 }
+          receipt.operationStatus = 'ready'
+          delete receipt.missing
+        }
+        state.submissions.set(recordKey, { digest, receipt })
+        return send(201, receipt)
+      }
+      const decisionMatch = url.pathname.match(/^\/runs\/([^/]+)\/waits\/([^/]+)\/decision$/)
+      if (req.method === 'POST' && decisionMatch) {
+        const wait = state.waits.find((item) => item.id === decisionMatch[2])
+        if (wait === undefined || wait.kind !== 'approval') return send(404, { error: 'wait_not_found' })
+        if (wait.status !== 'open') return send(409, { error: 'wait_closed' })
+        if (body?.decision !== 'approve') return send(400, { error: 'invalid_decision' })
+        wait.status = 'approved'
+        const operation = state.operations[0]
+        operation.status = 'succeeded'
+        state.runStatus = 'completed'
+        appendResultAndFinal()
+        bumpSeq(3)
+        state.decisionSerial += 1
+        state.stub = { hits: { [tool]: 1 }, misses: [`${tool}:404`], exhausts: 0, supportHits: 0 }
+        return send(201, {
+          id: `dec_${state.decisionSerial}`,
+          waitId: wait.id,
+          operationId: operation.id,
+          inputVersion: wait.inputVersion,
+          action: 'approve',
+          actorId: 'actor',
+          decidedAt: '2026-01-01T00:00:00.000Z',
+        })
+      }
+      return send(404, { error: 'not_found' })
+    })
+  })
+  await new Promise((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', resolve)
+  })
+  t.after(() => new Promise((resolve) => server.close(resolve)))
+  const address = server.address()
+  const baseUrl = `http://127.0.0.1:${address.port}`
+  return {
+    baseUrl,
+    state,
+    stubSnapshot: () => ({
+      hits: { ...state.stub.hits },
+      misses: state.stub.misses.slice(),
+      exhausts: state.stub.exhausts,
+      supportHits: state.stub.supportHits,
+    }),
+  }
+}
+
+test('G12 parseModelResponseText normalizes Responses API SSE and JSON into allowlisted response views', () => {
+  const sse = [
+    'event: response.created',
+    'data: {"type":"response.created","response":{"id":"resp_1","status":"in_progress"}}',
+    '',
+    'event: response.reasoning_summary_text.delta',
+    'data: {"type":"response.reasoning_summary_text.delta","output_index":0,"delta":"CANARY-REASONING"}',
+    '',
+    'event: response.output_item.added',
+    'data: {"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"pump.history","arguments":""}}',
+    '',
+    'event: response.function_call_arguments.delta',
+    'data: {"type":"response.function_call_arguments.delta","output_index":1,"item_id":"fc_1","delta":"{\\"deviceId\\":"}',
+    '',
+    'event: response.function_call_arguments.delta',
+    'data: {"type":"response.function_call_arguments.delta","output_index":1,"item_id":"fc_1","delta":"1}"}',
+    '',
+    'event: response.output_text.delta',
+    'data: {"type":"response.output_text.delta","output_index":2,"delta":"done"}',
+    '',
+    'event: response.completed',
+    'data: {"type":"response.completed","response":{"id":"resp_1","status":"completed","output":[{"type":"reasoning","summary":[{"type":"summary_text","text":"CANARY-REASONING"}]},{"type":"function_call","id":"fc_1","call_id":"call_1","name":"pump.history","arguments":"{\\"deviceId\\":1}","status":"completed"},{"type":"message","id":"msg_1","role":"assistant","content":[{"type":"output_text","text":"done"}]}],"usage":{"input_tokens":12,"output_tokens":3,"total_tokens":15,"input_tokens_details":{"cached_tokens":4}}}}',
+  ].join('\n')
+  const parsed = parseModelResponseText(sse, 'text/event-stream')
+  assert.deepEqual(parsed.response, {
+    content: 'done',
+    tool_calls: [{ id: 'call_1', name: 'pump.history', arguments: { deviceId: 1 } }],
+    finish_reason: 'tool_calls',
+    usage: { input_tokens: 12, output_tokens: 3, total_tokens: 15 },
+  })
+  assert.equal(parsed.hidden.present, true)
+  assert.ok(parsed.hidden.length > 0)
+  assert.equal(typeof parsed.hidden.firstHash, 'string')
+  assert.ok(!JSON.stringify(parsed.response).includes('CANARY-REASONING'))
+
+  const nonStream = parseModelResponseText(
+    JSON.stringify({
+      id: 'resp_2',
+      object: 'response',
+      status: 'completed',
+      output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'hello' }] }],
+      usage: { input_tokens: 5, output_tokens: 2, total_tokens: 7 },
+    }),
+    'application/json'
+  )
+  assert.deepEqual(nonStream.response, {
+    content: 'hello',
+    tool_calls: [],
+    finish_reason: 'stop',
+    usage: { input_tokens: 5, output_tokens: 2, total_tokens: 7 },
+  })
+  const incomplete = parseModelResponseText(
+    JSON.stringify({
+      object: 'response',
+      status: 'incomplete',
+      incomplete_details: { reason: 'max_output_tokens' },
+      output: [{ type: 'message', content: [{ type: 'output_text', text: 'part' }] }],
+      usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+    }),
+    'application/json'
+  )
+  assert.equal(incomplete.response.finish_reason, 'length')
+  assert.equal(incomplete.response.content, 'part')
+  const malformed = parseModelResponseText('data: {not json', 'text/event-stream')
+  assert.deepEqual(malformed.response, { content: '', tool_calls: [], finish_reason: null, usage: null })
+})
+
+test('G13 pickRequestView normalizes Responses API input and drops hidden reasoning', () => {
+  const view = pickRequestView({
+    instructions: 'sys-instructions',
+    input: [
+      { role: 'system', content: 'sys-input' },
+      { role: 'user', content: [{ type: 'input_text', text: 'hello' }] },
+      {
+        type: 'reasoning',
+        id: 'rs_1',
+        summary: [{ type: 'summary_text', text: 'CANARY-REASONING' }],
+        encrypted_content: 'CANARY-ENCRYPTED',
+      },
+      { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'pump.history', arguments: '{"deviceId":1}' },
+      { type: 'function_call_output', call_id: 'call_1', output: 'result-text' },
+    ],
+    tools: [{ type: 'function', name: 'pump.history' }],
+    tool_choice: 'auto',
+    max_output_tokens: 800,
+  })
+  assert.equal(view.messages[0].role, 'system')
+  assert.equal(view.messages[0].content, 'sys-instructions')
+  assert.ok(view.messages.some((message) => message.role === 'user' && JSON.stringify(message.content).includes('hello')))
+  const assistant = view.messages.find((message) => message.role === 'assistant')
+  assert.equal(assistant.tool_calls[0].function.name, 'pump.history')
+  assert.equal(assistant.tool_calls[0].function.arguments, '{"deviceId":1}')
+  const toolMessage = view.messages.find((message) => message.role === 'tool')
+  assert.equal(toolMessage.content, 'result-text')
+  assert.ok(!JSON.stringify(view).includes('CANARY'))
+  assert.deepEqual(view.tools, [{ type: 'function', name: 'pump.history' }])
+  assert.equal(view.tool_choice, 'auto')
+  const chat = pickRequestView({ messages: [{ role: 'system', content: 's' }], tools: null, tool_choice: null })
+  assert.deepEqual(chat, { messages: [{ role: 'system', content: 's' }], tools: null, tool_choice: null })
+})
+
+test('G14 recording gateway captures Responses API SSE tool calls in allowlisted exchanges', async (t) => {
+  const upstream = createServer((req, res) => {
+    req.resume()
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.end(
+        [
+          'event: response.output_item.added',
+          'data: {"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"pump.history","arguments":""}}',
+          '',
+          'event: response.function_call_arguments.delta',
+          'data: {"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\\"deviceId\\":7}"}',
+          '',
+          'event: response.completed',
+          'data: {"type":"response.completed","response":{"id":"resp_1","status":"completed","output":[{"type":"function_call","id":"fc_1","call_id":"call_1","name":"pump.history","arguments":"{\\"deviceId\\":7}"}],"usage":{"input_tokens":4,"output_tokens":2,"total_tokens":6}}}',
+        ].join('\n')
+      )
+    })
+  })
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise((resolve) => upstream.close(resolve)))
+  const upstreamUrl = `http://127.0.0.1:${upstream.address().port}`
+  const gateway = await startRecordingModelGateway({ upstreamBaseUrl: upstreamUrl })
+  t.after(() => gateway.close())
+  const response = await fetch(`${gateway.url}/v1/responses`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'm', input: [{ role: 'user', content: [{ type: 'input_text', text: 'ping' }] }], stream: true }),
+  })
+  assert.equal(response.status, 200)
+  await response.text()
+  for (let index = 0; index < 50; index += 1) {
+    if (gateway.exchanges()[0]?.response?.finish_reason !== null) break
+    await new Promise((done) => setTimeout(done, 10))
+  }
+  const exchanges = gateway.exchanges()
+  assert.equal(exchanges.length, 1)
+  assert.equal(exchanges[0].requestBody.model, 'm')
+  assert.equal(exchanges[0].response.finish_reason, 'tool_calls')
+  assert.equal(modelResponseToolCalls(exchanges).length, 1)
+  assert.deepEqual(modelResponseToolCalls(exchanges)[0], { id: 'call_1', name: 'pump.history', arguments: { deviceId: 7 } })
+})
+
+test('G15 driveNaturalGateLifecycle drives read case N3 invalid-400, accepted-201, replay-200, and terminal assertions', async (t) => {
+  const fake = await createFakeNaturalServer(t, NATURAL_READ)
+  const driven = await driveNaturalGateLifecycle({
+    baseUrl: fake.baseUrl,
+    runId: fake.state.runId,
+    caseSpec: NATURAL_READ,
+    conversationId: fake.state.conversationId,
+    timeoutMs: 5000,
+    intervalMs: 5,
+    readStubSnapshot: fake.stubSnapshot,
+  })
+  assert.equal(driven.lifecycle.invalid.status, 400)
+  assert.equal(driven.lifecycle.invalid.stateUnchanged, true)
+  assert.equal(driven.lifecycle.accepted.status, 201)
+  assert.equal(driven.lifecycle.accepted.body.operationStatus, 'ready')
+  assert.equal(driven.lifecycle.replay.status, 200)
+  assert.equal(driven.lifecycle.replay.stateUnchanged, true)
+  assert.equal(driven.final.run.status, 'completed')
+  assert.equal(driven.final.stub.hits[NATURAL_READ.naturalMissingArgs.tool], 1)
+  const exchanges = [
+    {
+      statusCode: 200,
+      infra: false,
+      error: null,
+      requestBody: {
+        model: 'm',
+        input: [{ role: 'user', content: [{ type: 'input_text', text: NATURAL_READ.turns[0].input }] }],
+      },
+      response: {
+        content: '',
+        tool_calls: [{ id: 'call_1', name: 'pump.history', arguments: {} }],
+        finish_reason: 'tool_calls',
+        usage: null,
+      },
+    },
+  ]
+  const evaluated = evaluateNaturalGateAssertions({
+    caseSpec: NATURAL_READ,
+    exchanges,
+    run: driven.final.run,
+    waits: driven.final.waits,
+    snapshot: driven.final.snapshot,
+    entries: driven.final.entries,
+    stubSnapshot: driven.final.stub,
+    lifecycle: driven.lifecycle,
+  })
+  assert.equal(evaluated.passed, true, JSON.stringify(evaluated.failures))
+  const tampered = structuredClone(driven.lifecycle)
+  tampered.invalid.status = 200
+  tampered.invalid.stateUnchanged = false
+  tampered.accepted.body.inputVersion = 99
+  tampered.replay.status = 409
+  tampered.replay.stateUnchanged = false
+  const negative = evaluateNaturalGateAssertions({
+    caseSpec: NATURAL_READ,
+    exchanges,
+    run: driven.final.run,
+    waits: driven.final.waits,
+    snapshot: driven.final.snapshot,
+    entries: driven.final.entries,
+    stubSnapshot: driven.final.stub,
+    lifecycle: tampered,
+  })
+  assert.equal(negative.passed, false)
+  const failedNames = negative.assertions.filter((item) => !item.passed).map((item) => item.name)
+  assert.ok(failedNames.includes('lifecycle-invalid-400'))
+  assert.ok(failedNames.includes('lifecycle-invalid-atomic'))
+  assert.ok(failedNames.includes('lifecycle-accepted-201'))
+  assert.ok(failedNames.includes('lifecycle-replay-200'))
+  assert.ok(failedNames.includes('lifecycle-replay-no-side-effects'))
+})
+
+test('G16 driveNaturalGateLifecycle drives add case partial-201, full-201, replay, and approval approval exactly once', async (t) => {
+  const fake = await createFakeNaturalServer(t, NATURAL_ADD)
+  const driven = await driveNaturalGateLifecycle({
+    baseUrl: fake.baseUrl,
+    runId: fake.state.runId,
+    caseSpec: NATURAL_ADD,
+    conversationId: fake.state.conversationId,
+    timeoutMs: 5000,
+    intervalMs: 5,
+    readStubSnapshot: fake.stubSnapshot,
+  })
+  assert.equal(driven.lifecycle.invalid.status, 400)
+  assert.equal(driven.lifecycle.partial.status, 201)
+  assert.equal(driven.lifecycle.partial.body.operationStatus, 'awaiting_input')
+  assert.equal(driven.lifecycle.partial.body.inputVersion, 2)
+  assert.equal(driven.lifecycle.accepted.status, 201)
+  assert.equal(driven.lifecycle.accepted.body.operationStatus, 'awaiting_approval')
+  assert.equal(driven.lifecycle.accepted.body.inputVersion, 3)
+  assert.equal(driven.lifecycle.replay.status, 200)
+  assert.equal(driven.lifecycle.replay.stateUnchanged, true)
+  assert.equal(driven.lifecycle.approval.status, 201)
+  assert.equal(driven.final.run.status, 'completed')
+  assert.equal(driven.final.stub.hits[NATURAL_ADD.naturalMissingArgs.tool], 1)
+  const exchanges = [
+    {
+      statusCode: 200,
+      infra: false,
+      error: null,
+      requestBody: {
+        model: 'm',
+        input: [{ role: 'user', content: [{ type: 'input_text', text: NATURAL_ADD.turns[0].input }] }],
+      },
+      response: {
+        content: '',
+        tool_calls: [{ id: 'call_1', name: 'device.add', arguments: { sn: 'SN-1' } }],
+        finish_reason: 'tool_calls',
+        usage: null,
+      },
+    },
+  ]
+  const evaluated = evaluateNaturalGateAssertions({
+    caseSpec: NATURAL_ADD,
+    exchanges,
+    run: driven.final.run,
+    waits: driven.final.waits,
+    snapshot: driven.final.snapshot,
+    entries: driven.final.entries,
+    stubSnapshot: driven.final.stub,
+    lifecycle: driven.lifecycle,
+  })
+  assert.equal(evaluated.passed, true, JSON.stringify(evaluated.failures))
+})
+
+test('G17 evaluateNaturalGateAssertions rejects a lifecycle that stops at the first open wait without N3 progress or execution', async (t) => {
+  const fake = await createFakeNaturalServer(t, NATURAL_READ)
+  const run = { id: fake.state.runId, conversationId: fake.state.conversationId, status: 'waiting' }
+  const waits = { lastEventSeq: fake.state.lastEventSeq, waits: fake.state.waits }
+  const snapshot = { run, waits: fake.state.waits, operations: fake.state.operations, lastEventSeq: fake.state.lastEventSeq }
+  const lifecycle = {
+    initial: {
+      runId: run.id,
+      runStatus: 'waiting',
+      lastEventSeq: waits.lastEventSeq,
+      waits: fake.state.waits.map((wait) => ({ ...wait })),
+      operations: fake.state.operations.map((operation) => ({ ...operation })),
+      entryCount: fake.state.entries.length,
+      entriesHash: 'x',
+      assistantCount: 1,
+      toolResultCount: 0,
+      assistantCalls: [{ toolName: 'pump.history', arguments: {} }],
+      stub: { hits: {}, misses: [], exhausts: 0, supportHits: 0 },
+    },
+  }
+  const exchanges = [
+    {
+      statusCode: 200,
+      infra: false,
+      error: null,
+      requestBody: { model: 'm', input: [] },
+      response: {
+        content: '',
+        tool_calls: [{ id: 'call_1', name: 'pump.history', arguments: {} }],
+        finish_reason: 'tool_calls',
+        usage: null,
+      },
+    },
+  ]
+  const evaluated = evaluateNaturalGateAssertions({
+    caseSpec: NATURAL_READ,
+    exchanges,
+    run,
+    waits,
+    snapshot,
+    entries: fake.state.entries,
+    stubSnapshot: { hits: {}, misses: [], exhausts: 0, supportHits: 0 },
+    lifecycle,
+  })
+  assert.equal(evaluated.passed, false)
+  const failedNames = evaluated.assertions.filter((item) => !item.passed).map((item) => item.name)
+  assert.ok(failedNames.includes('lifecycle-invalid-400'))
+  assert.ok(failedNames.includes('lifecycle-replay-200'))
+  assert.ok(failedNames.includes('final-run-completed'))
+  assert.ok(failedNames.includes('final-tool-result-single'))
+  assert.ok(failedNames.includes('execution-transport-exactly-once'))
+})
+
+function finalizeResult(id, passed, sampleIndex) {
+  return {
+    id,
+    gate: NATURAL_MISSING_ARGS_GATE,
+    passed,
+    sampleIndex,
+    gateAttempts: [
+      {
+        attempt: 1,
+        passed,
+        failureKind: passed ? 'none' : 'behavior',
+        failures: passed ? [] : [{ key: 'gate.x', reason: 'x' }],
+        evidenceFile: null,
+        runId: `r_${id}_${sampleIndex}`,
+      },
+    ],
+    gateMeta: {
+      model: { id: 'm', provider: 'openai', gateway: 'http://x' },
+      gateway: 'http://x',
+      promptSha256: 'a'.repeat(64),
+      capsetDigest: 'b'.repeat(64),
+    },
+  }
+}
+
+test('G18 finalizeNaturalGateRun refuses missing full evidence or insufficient passed samples and passes full 5/5 per case', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'lodestar-eval-finalize-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const fastRunId = createEvidenceRunId()
+  const fastResults = ['d-natural-read', 'd-natural-add'].flatMap((id) => [0, 1, 2].map((index) => finalizeResult(id, true, index)))
+  assert.throws(() => finalizeNaturalGateRun({ root, evidenceRunId: fastRunId, results: fastResults, mode: 'fast' }), /missing_full_evidence/)
+  const fastSummary = JSON.parse(readFileSync(join(resolveEvidenceRunDir(root, fastRunId).dir, 'summary.json'), 'utf8'))
+  assert.equal(fastSummary.releaseGate.passed, false)
+  assert.ok(fastSummary.releaseGate.reasons.includes('missing_full_evidence'))
+
+  const fullFailRunId = createEvidenceRunId()
+  const fullFailResults = [0, 1, 2, 3, 4].flatMap((index) => [finalizeResult('d-natural-read', true, index), finalizeResult('d-natural-add', index < 4, index)])
+  assert.throws(() => finalizeNaturalGateRun({ root, evidenceRunId: fullFailRunId, results: fullFailResults, mode: 'full' }), /passed_samples_below_required/)
+  const failSummary = JSON.parse(readFileSync(join(resolveEvidenceRunDir(root, fullFailRunId).dir, 'summary.json'), 'utf8'))
+  assert.equal(failSummary.releaseGate.passed, false)
+  assert.equal(failSummary.perCase.find((item) => item.id === 'd-natural-add').passedSamples, 4)
+
+  const missingRunId = createEvidenceRunId()
+  const missingResults = [0, 1, 2].flatMap((index) => [finalizeResult('d-natural-read', true, index), finalizeResult('d-natural-add', true, index)])
+  assert.throws(() => finalizeNaturalGateRun({ root, evidenceRunId: missingRunId, results: missingResults, mode: 'full' }), /missing_full_evidence/)
+
+  const fullRunId = createEvidenceRunId()
+  const fullResults = [0, 1, 2, 3, 4].flatMap((index) => [finalizeResult('d-natural-read', true, index), finalizeResult('d-natural-add', true, index)])
+  const ok = finalizeNaturalGateRun({ root, evidenceRunId: fullRunId, results: fullResults, mode: 'full' })
+  assert.equal(ok.releaseGate.passed, true)
+  const summary = JSON.parse(readFileSync(ok.path, 'utf8'))
+  assert.equal(summary.releaseGate.passed, true)
+  assert.equal(summary.perCase.length, 2)
+  assert.ok(summary.perCase.every((item) => item.passedSamples === 5))
 })

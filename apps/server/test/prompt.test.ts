@@ -5,11 +5,20 @@ import { BASE_SYSTEM_PROMPT, renderRouteSection, withRouteSection } from '../src
 const base = '你是航标，一个受治理的业务执行助手。'
 
 describe('the base prompt routes missing arguments through Lodestar forms', () => {
-  it('asks the model to call the intended tool with known values even when arguments are incomplete', () => {
+  it('asks the model to call the intended tool directly with known values even when no or incomplete arguments are known', () => {
     expect(BASE_SYSTEM_PROMPT).toContain('当用户意图明确指向某个工具时')
-    expect(BASE_SYSTEM_PROMPT).toContain('即使参数不全')
-    expect(BASE_SYSTEM_PROMPT).toContain('先用已知')
+    expect(BASE_SYSTEM_PROMPT).toContain('即使没有任何已知参数或参数不全')
+    expect(BASE_SYSTEM_PROMPT).toContain('必须直接调用目标工具')
+    expect(BASE_SYSTEM_PROMPT).toContain('只传已知')
     expect(BASE_SYSTEM_PROMPT).toContain('调用该工具')
+  })
+
+  it('forbids replacing the direct target call with exploratory tool calls', () => {
+    expect(BASE_SYSTEM_PROMPT).toContain('不要先用其他工具探索')
+    expect(BASE_SYSTEM_PROMPT).toContain('列设备')
+    expect(BASE_SYSTEM_PROMPT).toContain('查找目标来替代')
+    expect(BASE_SYSTEM_PROMPT).toContain('运行历史查询工具')
+    expect(BASE_SYSTEM_PROMPT).toContain('不要先列出设备或泵组清单来试探目标')
   })
 
   it('forbids guessing missing values and limits arguments to known, confirmed, or validated values', () => {
@@ -24,6 +33,8 @@ describe('the base prompt routes missing arguments through Lodestar forms', () =
     expect(BASE_SYSTEM_PROMPT).toContain('Lodestar')
     expect(BASE_SYSTEM_PROMPT).toContain('补参表单')
     expect(BASE_SYSTEM_PROMPT).toContain('同一个 run 继续处理')
+    expect(BASE_SYSTEM_PROMPT).toContain('工具回报缺少必填参数时，不要改用正文追问')
+    expect(BASE_SYSTEM_PROMPT).toContain('由系统表单继续收集')
     expect(BASE_SYSTEM_PROMPT).not.toContain('把缺少的字段原样列给用户并停下')
     expect(BASE_SYSTEM_PROMPT).not.toContain('列字段并停下')
     expect(BASE_SYSTEM_PROMPT).not.toContain('不要调用')
