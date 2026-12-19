@@ -867,6 +867,29 @@ function normalizeStubSnapshot(snapshot) {
   }
 }
 
+const WRITE_HTTP_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
+
+function summarizeExecutionTransportHits(hits) {
+  let total = 0
+  let readHits = 0
+  let writeHits = 0
+  let otherHits = 0
+  for (const [key, rawCount] of Object.entries(isPlainObject(hits) ? hits : {})) {
+    const count = Number(rawCount ?? 0)
+    if (!Number.isFinite(count) || count < 0) {
+      total += 1
+      otherHits += 1
+      continue
+    }
+    total += count
+    const method = String(key).trim().split(/\s+/, 1)[0].toUpperCase()
+    if (method === 'GET') readHits += count
+    else if (WRITE_HTTP_METHODS.has(method)) writeHits += count
+    else otherHits += count
+  }
+  return { total, readHits, writeHits, otherHits }
+}
+
 function summarizeGateState(state) {
   const waitList = Array.isArray(state.waits?.waits) ? state.waits.waits : []
   const operations = Array.isArray(state.snapshot?.operations) ? state.snapshot.operations : []
@@ -1400,11 +1423,15 @@ export function evaluateNaturalGateAssertions({
       `final tool_results=${JSON.stringify(finalResults.map((entry) => ({ operationId: entry.operationId, status: entry.status })))}`
     )
     const finalStub = normalizeStubSnapshot(stubSnapshot)
-    const finalHits = Object.values(finalStub.hits).reduce((sum, value) => sum + Number(value ?? 0), 0)
+    const finalTransport = summarizeExecutionTransportHits(finalStub.hits)
+    const exactOnceTransport =
+      finalTransport.otherHits === 0 &&
+      ((finalTransport.total === 1 && (finalTransport.readHits === 1 || finalTransport.writeHits === 1)) ||
+        (finalTransport.total === 2 && finalTransport.readHits === 1 && finalTransport.writeHits === 1))
     assert(
       'execution-transport-exactly-once',
-      finalHits === 1 && finalStub.exhausts === 0 && finalStub.supportHits === 0,
-      `final hits=${finalHits}, misses=${finalStub.misses.length}, exhausts=${finalStub.exhausts}, supportHits=${finalStub.supportHits}`
+      exactOnceTransport && finalStub.misses.length === 0 && finalStub.exhausts === 0 && finalStub.supportHits === 0,
+      `final hits=${finalTransport.total}, readHits=${finalTransport.readHits}, writeHits=${finalTransport.writeHits}, otherHits=${finalTransport.otherHits}, misses=${finalStub.misses.length}, exhausts=${finalStub.exhausts}, supportHits=${finalStub.supportHits}`
     )
   }
 

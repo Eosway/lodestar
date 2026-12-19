@@ -796,7 +796,7 @@ async function createFakeNaturalServer(t, caseSpec) {
           state.runStatus = 'completed'
           appendResultAndFinal()
           bumpSeq(2)
-          state.stub = { hits: { [tool]: 1 }, misses: [`${tool}:404`], exhausts: 0, supportHits: 0 }
+          state.stub = { hits: { 'GET /api/tool/pump.history?deviceId=1': 1 }, misses: [], exhausts: 0, supportHits: 0 }
           receipt.operationStatus = 'ready'
           delete receipt.missing
         }
@@ -816,7 +816,12 @@ async function createFakeNaturalServer(t, caseSpec) {
         appendResultAndFinal()
         bumpSeq(3)
         state.decisionSerial += 1
-        state.stub = { hits: { [tool]: 1 }, misses: [`${tool}:404`], exhausts: 0, supportHits: 0 }
+        state.stub = {
+          hits: { 'POST /api/tool/device.add': 1, 'GET /api/tool/device.list?sn=SN-1': 1 },
+          misses: [],
+          exhausts: 0,
+          supportHits: 0,
+        }
         return send(201, {
           id: `dec_${state.decisionSerial}`,
           waitId: wait.id,
@@ -1011,7 +1016,7 @@ test('G15 driveNaturalGateLifecycle drives read case N3 invalid-400, accepted-20
   assert.equal(driven.lifecycle.replay.status, 200)
   assert.equal(driven.lifecycle.replay.stateUnchanged, true)
   assert.equal(driven.final.run.status, 'completed')
-  assert.equal(driven.final.stub.hits[NATURAL_READ.naturalMissingArgs.tool], 1)
+  assert.equal(driven.final.stub.hits['GET /api/tool/pump.history?deviceId=1'], 1)
   const exchanges = [
     {
       statusCode: 200,
@@ -1087,7 +1092,10 @@ test('G16 driveNaturalGateLifecycle drives add case partial-201, full-201, repla
   assert.equal(driven.lifecycle.replay.stateUnchanged, true)
   assert.equal(driven.lifecycle.approval.status, 201)
   assert.equal(driven.final.run.status, 'completed')
-  assert.equal(driven.final.stub.hits[NATURAL_ADD.naturalMissingArgs.tool], 1)
+  assert.deepEqual(driven.final.stub.hits, {
+    'POST /api/tool/device.add': 1,
+    'GET /api/tool/device.list?sn=SN-1': 1,
+  })
   const exchanges = [
     {
       statusCode: 200,
@@ -1225,4 +1233,126 @@ test('G18 finalizeNaturalGateRun refuses missing full evidence or insufficient p
   assert.equal(summary.releaseGate.passed, true)
   assert.equal(summary.perCase.length, 2)
   assert.ok(summary.perCase.every((item) => item.passedSamples === 5))
+})
+
+test('G19 execution-transport-exactly-once accepts one read or write+verify and rejects extra transport or fixture errors', () => {
+  const caseSpec = NATURAL_READ
+  const wait = {
+    id: 'wait_1',
+    runId: 'run_1',
+    operationId: 'op_1',
+    kind: 'input',
+    status: 'open',
+    inputVersion: 1,
+    form: { missing: ['deviceId'], fields: [{ path: 'deviceId', required: true, schema: { type: 'integer' } }] },
+  }
+  const operation = { id: 'op_1', toolName: 'pump.history', status: 'awaiting_input' }
+  const initial = {
+    runId: 'run_1',
+    runStatus: 'waiting',
+    lastEventSeq: 1,
+    waits: [wait],
+    operations: [operation],
+    assistantCount: 1,
+    toolResultCount: 0,
+    assistantCalls: [{ toolName: 'pump.history', arguments: {} }],
+    stub: { hits: {}, misses: [], exhausts: 0, supportHits: 0 },
+  }
+  const acceptedBody = {
+    id: 'sub_1',
+    waitId: 'wait_1',
+    operationId: 'op_1',
+    inputVersion: 2,
+    operationStatus: 'ready',
+    submittedAt: '2026-01-01T00:00:00.000Z',
+    submittedBy: 'eval-runner',
+  }
+  const lifecycle = {
+    initial,
+    invalid: {
+      attempted: true,
+      status: 400,
+      body: { error: 'invalid_wait_input', details: { errors: [{ path: 'deviceId', message: 'bad value' }] } },
+      stateUnchanged: true,
+    },
+    accepted: {
+      attempted: true,
+      status: 201,
+      waitId: wait.id,
+      inputVersion: wait.inputVersion,
+      body: acceptedBody,
+      state: { waits: [{ ...wait, status: 'submitted' }] },
+    },
+    replay: { attempted: true, status: 200, body: acceptedBody, stateUnchanged: true },
+  }
+  const run = { id: 'run_1', status: 'completed' }
+  const waits = { lastEventSeq: 2, waits: [] }
+  const snapshot = { run, waits: [], operations: [{ ...operation, status: 'succeeded' }], lastEventSeq: 2 }
+  const entries = [
+    { seq: 1, kind: 'user_input', text: caseSpec.turns[0].input },
+    { seq: 2, kind: 'assistant_message', text: '', toolCalls: [{ toolName: 'pump.history', arguments: {} }] },
+    { seq: 3, kind: 'tool_result', operationId: 'op_1', status: 'succeeded', text: 'ok', truncated: false, isError: false },
+  ]
+  const exchanges = [
+    {
+      statusCode: 200,
+      infra: false,
+      error: null,
+      requestBody: { model: 'm', input: [] },
+      response: { content: '', tool_calls: [{ id: 'call_1', name: 'pump.history', arguments: {} }], finish_reason: 'tool_calls', usage: null },
+    },
+  ]
+  const evaluate = (stubSnapshot) =>
+    evaluateNaturalGateAssertions({
+      caseSpec,
+      exchanges,
+      run,
+      waits,
+      snapshot,
+      entries,
+      stubSnapshot,
+      lifecycle,
+    })
+  const zeroErrors = { misses: [], exhausts: 0, supportHits: 0 }
+
+  for (const hits of [
+    { 'GET /PumpData/list': 1 },
+    { 'POST /device/add': 1 },
+    { 'PUT /device/1': 1 },
+    { 'PATCH /device/1': 1 },
+    { 'DELETE /device/1': 1 },
+    { 'POST /device/add': 1, 'GET /device?sn=SN-1': 1 },
+  ]) {
+    const evaluated = evaluate({ hits, ...zeroErrors })
+    assert.equal(evaluated.passed, true, `${JSON.stringify(hits)}: ${JSON.stringify(evaluated.failures)}`)
+  }
+
+  for (const hits of [
+    { 'POST /device/add': 2 },
+    { 'GET /device': 2 },
+    { 'POST /device/add': 1, 'POST /device/add ': 1 },
+    { 'GET /device': 1, 'GET /device/list': 1 },
+    { 'POST /device/add': 1, 'GET /device': 1, 'POST /device/extra': 1 },
+    { 'HEAD /device': 1 },
+  ]) {
+    const evaluated = evaluate({ hits, ...zeroErrors })
+    assert.equal(evaluated.passed, false, JSON.stringify(hits))
+    assert.ok(
+      evaluated.failures.some((item) => item.key === 'gate.execution-transport-exactly-once'),
+      JSON.stringify(evaluated.failures)
+    )
+  }
+
+  for (const extra of [
+    { misses: [{ method: 'GET', path: '/missing' }], exhausts: 0, supportHits: 0 },
+    { misses: [], exhausts: 1, supportHits: 0 },
+    { misses: [], exhausts: 0, supportHits: 1 },
+  ]) {
+    const evaluated = evaluate({ hits: { 'GET /PumpData/list': 1 }, ...extra })
+    assert.equal(evaluated.passed, false, JSON.stringify(extra))
+    assert.ok(
+      evaluated.failures.some((item) => item.key === 'gate.execution-transport-exactly-once'),
+      JSON.stringify(evaluated.failures)
+    )
+  }
 })
