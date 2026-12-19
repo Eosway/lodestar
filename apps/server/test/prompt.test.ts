@@ -1,8 +1,45 @@
 import { describe, expect, it } from 'vitest'
 
-import { renderRouteSection, withRouteSection } from '../src/prompt.js'
+import { BASE_SYSTEM_PROMPT, renderRouteSection, withRouteSection } from '../src/prompt.js'
 
 const base = '你是航标，一个受治理的业务执行助手。'
+
+describe('the base prompt routes missing arguments through Lodestar forms', () => {
+  it('asks the model to call the intended tool with known values even when arguments are incomplete', () => {
+    expect(BASE_SYSTEM_PROMPT).toContain('当用户意图明确指向某个工具时')
+    expect(BASE_SYSTEM_PROMPT).toContain('即使参数不全')
+    expect(BASE_SYSTEM_PROMPT).toContain('先用已知')
+    expect(BASE_SYSTEM_PROMPT).toContain('调用该工具')
+  })
+
+  it('forbids guessing missing values and limits arguments to known, confirmed, or validated values', () => {
+    expect(BASE_SYSTEM_PROMPT).toContain('已确认')
+    expect(BASE_SYSTEM_PROMPT).toContain('历史已确认')
+    expect(BASE_SYSTEM_PROMPT).toContain('工具验证过')
+    expect(BASE_SYSTEM_PROMPT).toContain('绝不猜测或编造缺失的必填值')
+  })
+
+  it('does not default to a text-only question and delegates collection to a Lodestar input form', () => {
+    expect(BASE_SYSTEM_PROMPT).toContain('不要先只用正文向用户索要必填参数')
+    expect(BASE_SYSTEM_PROMPT).toContain('Lodestar')
+    expect(BASE_SYSTEM_PROMPT).toContain('补参表单')
+    expect(BASE_SYSTEM_PROMPT).toContain('同一个 run 继续处理')
+    expect(BASE_SYSTEM_PROMPT).not.toContain('把缺少的字段原样列给用户并停下')
+    expect(BASE_SYSTEM_PROMPT).not.toContain('列字段并停下')
+    expect(BASE_SYSTEM_PROMPT).not.toContain('不要调用')
+  })
+
+  it('allows a single clarifying sentence only when the tool choice or target object itself is unclear', () => {
+    expect(BASE_SYSTEM_PROMPT).toContain('只有工具选择或目标对象本身无法确定时')
+    expect(BASE_SYSTEM_PROMPT).toContain('先用一句话澄清')
+  })
+
+  it('keeps write confirmation, permission, and host validation constraints in the base prompt', () => {
+    expect(BASE_SYSTEM_PROMPT).toContain('不得绕过写确认')
+    expect(BASE_SYSTEM_PROMPT).toContain('权限检查')
+    expect(BASE_SYSTEM_PROMPT).toContain('宿主校验')
+  })
+})
 
 describe('the route section is a whitelist the model can read', () => {
   it('stays out of the prompt when this run declared no pages', () => {

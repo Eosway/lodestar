@@ -516,6 +516,47 @@ describe('W3b waits: approval, input, cancellation and expiry', () => {
     }
   })
 
+  it('routes a model call with missing arguments to one input wait before confirmation, with no transport or approval wait', async () => {
+    const h = harness([{ toolCall: { id: 'call_natural_missing', name: 'device.confirm', arguments: {} } }, { text: 'Never reached.' }])
+    h.registry.register(confirmInputTool)
+    const app = httpFor(h)
+    try {
+      const submitted = await app.inject({
+        method: 'POST',
+        url: '/runs',
+        headers: { 'idempotency-key': 'natural-missing-args' },
+        payload: { input: '帮我把这个设备确认配置好。', conversationId: 'conv_w3b_i' },
+      })
+      expect(submitted.statusCode).toBe(202)
+      const runId = submitted.json().runId as string
+      const wait = await until(() => h.store.listWaits(ACTOR, runId).find((item) => item.status === 'open'))
+      expect(wait.kind).toBe('input')
+      if (wait.kind !== 'input') throw new Error('expected input wait')
+      expect(wait.form.missing).toEqual(['deviceId'])
+      expect(wait.form.fields.map((field) => field.path)).toEqual(['deviceId'])
+      const waits = h.store.listWaits(ACTOR, runId)
+      expect(waits).toHaveLength(1)
+      expect(waits.some((item) => item.kind === 'approval')).toBe(false)
+      const operations = h.store.listOperations(ACTOR, runId)
+      expect(operations).toHaveLength(1)
+      expect(operations[0]?.status).toBe('awaiting_input')
+      expect(h.store.getRun(ACTOR, runId).status).toBe('waiting')
+      expect(h.transportCalls).toHaveLength(0)
+      expect(h.store.listActiveRuns().filter((run) => run.actorId === ACTOR && run.id === runId)).toHaveLength(1)
+      const entries = h.store.listConversationEntriesInternalForActor(ACTOR, 'conv_w3b_i').entries
+      const assistant = entries.find((entry) => entry.kind === 'assistant_message')
+      expect(assistant?.kind).toBe('assistant_message')
+      if (assistant?.kind === 'assistant_message') {
+        expect(assistant.toolCalls).toHaveLength(1)
+        expect(assistant.toolCalls[0]).toMatchObject({ toolName: 'device.confirm' })
+      }
+    } finally {
+      await app.close()
+      await h.coordinator.close()
+      h.store.close()
+    }
+  })
+
   it('cancels a waiting run atomically, closes its open wait and blocks late decisions', async () => {
     const h = harness([{ toolCall: { id: 'call_1', name: 'device.add', arguments: { deviceId: 'd1' } } }])
     const app = httpFor(h)
