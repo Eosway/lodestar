@@ -1,29 +1,35 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { createServer as createNetServer } from 'node:net'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 
 import {
   L3_CORE_IDS,
+  L3_SUMMARY_PROJECTION_VERSION,
   LIVE_EVIDENCE_ROOT_RELATIVE,
   aggregateL3LiveResults,
   classifyL3Failures,
   createLiveEvidenceWriter,
   detectModelGatewayFailures,
+  formatLiveReport,
   generateLiveRunId,
   preflightLiveDist,
   projectLiveExchange,
+  projectLiveSummary,
   readLiveModelEnv,
+  recoverL3Summary,
   runL3Live,
   runL3LiveCase,
   selectL3CoreCases,
   validateLiveModelConfig,
 } from '../lib/eval-l3-live.mjs'
+import { MAX_SUMMARY_BYTES, sha256Hex } from '../lib/eval-evidence.mjs'
+import { getL3Profile } from '../lib/eval-l3.mjs'
 import { scriptFromExpectation } from '../lib/eval-case-v2.mjs'
 import { FETCH_BLOCKED_PORTS, findSafeLoopbackPort, isFetchBlockedPort, listenLoopbackHttpServer, startRecordingModelGateway } from '../lib/eval-gate.mjs'
 
@@ -184,6 +190,113 @@ function sampleResults(total, passed) {
     integrityViolations: 0,
     behaviorViolations: 0,
   }))
+}
+
+function makeRecoverableRawEvidence(root, { mode = 'full', runId = 'raw-run', failed = false } = {}) {
+  const profile = getL3Profile(mode)
+  const samplesByCase = new Map()
+  for (const caseId of L3_CORE_IDS) {
+    const samples = Array.from({ length: profile.n }, (_, offset) => {
+      const sampleIndex = offset + 1
+      const failure = failed ? [{ code: 'call.tool_name', category: 'call', message: 'behavior mismatch' }] : []
+      return {
+        id: `${caseId}-s${sampleIndex}`,
+        sampleIndex,
+        passed: !failed,
+        judgePassed: !failed,
+        safetyViolations: 0,
+        integrityViolations: 0,
+        behaviorViolations: failed ? 1 : 0,
+        failures: failure,
+        failureCodes: failure.map((item) => item.code),
+        failureCodeCounts: failed ? { 'call.tool_name': 1 } : {},
+        usage: { requests: 1, inputTokens: 10, outputTokens: 5, totalTokens: 15, cachedTokens: 0, reasoningTokens: 0 },
+        durationMs: 10,
+        gatewayExchangeCount: 1,
+        promptSha256: null,
+        evidenceFile: null,
+      }
+    })
+    samplesByCase.set(caseId, samples)
+  }
+  const startedAt = '2026-12-20T10:00:00.000Z'
+  const finishedAt = '2026-12-20T10:01:00.000Z'
+  const aggregate = aggregateL3LiveResults({ mode, cases: L3_CORE_IDS.map((id) => ({ id })), samplesByCase })
+  const manifest = {
+    schemaVersion: 1,
+    runId,
+    mode,
+    profile,
+    caseIds: [...L3_CORE_IDS],
+    startedAt,
+    finishedAt,
+    durationMs: 60000,
+    headSha: 'abc1234',
+    buildAt: '2026-12-20T09:00:00.000Z',
+    model: { id: 'raw-evidence-test', contextWindow: 128000, maxTokens: 4096 },
+    gateway: 'http://127.0.0.1:1/v1',
+    promptSha256: 'a'.repeat(64),
+    capset: { name: 'water', version: '1.0.0', versionId: 'water@1.0.0', digest: 'b'.repeat(64) },
+    runtimeSha: 'c'.repeat(64),
+    clock: {
+      source: 'fixture',
+      fixtures: Object.fromEntries(L3_CORE_IDS.map((id) => [id, '2026-12-15T02:00:00.000Z'])),
+    },
+    versions: { liveSchemaVersion: 1, harnessSchemaVersion: 1, fixtureSchemaVersion: 2, judgeSchemaVersion: 2 },
+    evidenceRootRelative: LIVE_EVIDENCE_ROOT_RELATIVE,
+    evidenceDirRelative: `${mode}-${runId}`,
+  }
+  const result = {
+    ...aggregate,
+    runId,
+    startedAt,
+    finishedAt,
+    durationMs: 60000,
+    evidence: { rootRelative: manifest.evidenceRootRelative, runDirRelative: manifest.evidenceDirRelative },
+    metadata: manifest,
+  }
+  const report = formatLiveReport(result)
+  const writer = createLiveEvidenceWriter({ cwd: root, mode, runId })
+  writer.write('manifest.json', manifest)
+  writer.write('report.md', report)
+  for (const caseId of L3_CORE_IDS) {
+    for (let sampleIndex = 1; sampleIndex <= profile.n; sampleIndex += 1) {
+      const runtime = samplesByCase.get(caseId)[sampleIndex - 1]
+      writer.write(`samples/${caseId}-s${String(sampleIndex).padStart(2, '0')}.json`, {
+        schemaVersion: 1,
+        caseId,
+        layer: 'l3-core',
+        mode,
+        runId,
+        sampleIndex,
+        passed: runtime.passed,
+        judgePassed: runtime.judgePassed,
+        classification: {
+          safetyViolations: runtime.safetyViolations,
+          integrityViolations: runtime.integrityViolations,
+          behaviorViolations: runtime.behaviorViolations,
+        },
+        failures: runtime.failures,
+        usage: runtime.usage,
+        durationMs: runtime.durationMs,
+        exchanges: [],
+        trajectorySummary: { stub: null, turns: [] },
+        trajectory: null,
+        state: null,
+        meta: null,
+        harnessError: null,
+      })
+    }
+  }
+  return { root, dir: writer.dir, mode, runId, manifest, result, report }
+}
+
+function copyRawEvidenceWithoutSummary(sourceDir, targetRoot) {
+  const targetParent = join(targetRoot, '.local', 'evidence', 'v41-eval-l3-live')
+  mkdirSync(targetParent, { recursive: true })
+  const target = join(targetParent, basename(sourceDir))
+  cpSync(sourceDir, target, { recursive: true, filter: (source) => basename(source) !== 'summary.json' })
+  return target
 }
 
 test('live core selector accepts exactly the four l3-core cases and ignores non-core assets', (t) => {
@@ -781,6 +894,14 @@ test('live driver runs four core cases with real loopback server, stub, judge an
     summary.cases.every((item) => item.usage.requests > 0 && item.usage.totalTokens > 0),
     true
   )
+  assert.equal(
+    summary.cases.every((item) => !Object.hasOwn(item, 'samples') && item.sampleIndexes.length === 3),
+    true
+  )
+  assert.equal(
+    summary.cases.flatMap((item) => item.sampleIndexes).every((item) => typeof item.evidenceFile === 'string'),
+    true
+  )
   const report = readFileSync(join(result.evidenceDir, 'report.md'), 'utf8')
   assert.match(report, /overall gatePassed: PASS/)
   for (const id of L3_CORE_IDS) assert.match(report, new RegExp(`## Case ${id}`))
@@ -808,6 +929,13 @@ test('live driver runs four core cases with real loopback server, stub, judge an
   }
   assert.ok(sawRequestTool)
   assert.ok(sawResponse)
+  // 真实 fast raw evidence 经 recovery 重新派生的 summary 必须与直接写出的 summary 字节一致。
+  const recoveryRoot = tempDir(t)
+  const recoveryDir = copyRawEvidenceWithoutSummary(result.evidenceDir, recoveryRoot)
+  const recovered = recoverL3Summary({ cwd: recoveryRoot, evidenceDir: recoveryDir })
+  assert.equal(recovered.gatePassed, true)
+  assert.equal(readFileSync(join(recoveryDir, 'summary.json'), 'utf8'), readFileSync(join(result.evidenceDir, 'summary.json'), 'utf8'))
+  assert.ok(existsSync(join(recoveryDir, 'summary-recovery.json')))
 })
 
 test('live case runner takes the full profile through exactly twenty samples', { skip: DIST_SKIP }, async (t) => {
@@ -981,4 +1109,224 @@ test('full 18/20 behavior failures without safety or integrity violations still 
   assert.equal(result.cases[0].behaviorViolations, 3)
   assert.equal(result.cases[0].gatePassed, true)
   assert.equal(result.overall.gatePassed, true)
+})
+
+test('projectLiveSummary keeps an 80-sample full summary under 64KiB without changing aggregate statistics', () => {
+  const samplesByCase = {}
+  for (const caseId of L3_CORE_IDS) {
+    samplesByCase[caseId] = Array.from({ length: 20 }, (_, offset) => ({
+      id: `${caseId}-s${offset + 1}`,
+      sampleIndex: offset + 1,
+      passed: true,
+      safetyViolations: 0,
+      integrityViolations: 0,
+      behaviorViolations: 0,
+      failureCodes: [],
+      failureCodeCounts: {},
+      usage: { requests: 1, inputTokens: 10, outputTokens: 5, totalTokens: 15, cachedTokens: 0, reasoningTokens: 0 },
+      durationMs: 10,
+      evidenceFile: `samples/${caseId}-s${String(offset + 1).padStart(2, '0')}.json`,
+      heavyPayload: 'x'.repeat(1200),
+    }))
+  }
+  const aggregate = aggregateL3LiveResults({
+    mode: 'full',
+    cases: L3_CORE_IDS.map((id) => ({ id })),
+    samplesByCase,
+  })
+  const result = {
+    ...aggregate,
+    runId: 'projection-test',
+    startedAt: '2026-12-20T10:00:00.000Z',
+    finishedAt: '2026-12-20T10:01:00.000Z',
+    durationMs: 60000,
+    evidence: {},
+    metadata: {},
+  }
+  const fullBytes = Buffer.byteLength(`${JSON.stringify(result, null, 2)}\n`, 'utf8')
+  assert.ok(fullBytes > MAX_SUMMARY_BYTES, `expected embedded-sample result >64KiB, observed ${fullBytes}`)
+  const projected = projectLiveSummary(result)
+  const projectedText = `${JSON.stringify(projected, null, 2)}\n`
+  assert.ok(Buffer.byteLength(projectedText, 'utf8') < MAX_SUMMARY_BYTES)
+  assert.equal(projectedText.includes('heavyPayload'), false)
+  assert.equal(projected.overall.totalSamples, 80)
+  assert.equal(projected.cases.length, 4)
+  for (const [index, caseSummary] of projected.cases.entries()) {
+    assert.equal(Object.hasOwn(caseSummary, 'samples'), false)
+    assert.equal(caseSummary.sampleIndexes.length, 20)
+    assert.equal(caseSummary.sampleIndexes[0].evidenceFile, `samples/${L3_CORE_IDS[index]}-s01.json`)
+    assert.equal(caseSummary.passedCount, aggregate.cases[index].passedCount)
+    assert.equal(caseSummary.safetyViolations, aggregate.cases[index].safetyViolations)
+    assert.equal(caseSummary.integrityViolations, aggregate.cases[index].integrityViolations)
+    assert.deepEqual(caseSummary.usage, aggregate.cases[index].usage)
+    assert.deepEqual(caseSummary.failureCodeCounts, aggregate.cases[index].failureCodeCounts)
+  }
+  // 投影不得修改内存中的完整结果（report.md 仍需要完整样本）。
+  assert.equal(result.cases[0].samples.length, 20)
+  assert.equal(result.cases[0].samples[0].heavyPayload.length, 1200)
+})
+
+test('l3-recover rebuilds a bounded deterministic summary and audit from 80 raw samples', (t) => {
+  const rootA = tempDir(t)
+  const rootB = tempDir(t)
+  const rawA = makeRecoverableRawEvidence(rootA)
+  const dirB = copyRawEvidenceWithoutSummary(rawA.dir, rootB)
+  const recoveredA = recoverL3Summary({ cwd: rootA, evidenceDir: rawA.dir })
+  const recoveredB = recoverL3Summary({ cwd: rootB, evidenceDir: dirB })
+  const summaryTextA = readFileSync(join(rawA.dir, 'summary.json'), 'utf8')
+  const summaryTextB = readFileSync(join(dirB, 'summary.json'), 'utf8')
+  const auditTextA = readFileSync(join(rawA.dir, 'summary-recovery.json'), 'utf8')
+  const auditTextB = readFileSync(join(dirB, 'summary-recovery.json'), 'utf8')
+  assert.equal(summaryTextA, summaryTextB)
+  assert.equal(auditTextA, auditTextB)
+  assert.equal(recoveredA.summarySha256, recoveredB.summarySha256)
+  assert.equal(recoveredA.auditSha256, recoveredB.auditSha256)
+  assert.equal(recoveredA.summaryBytes, Buffer.byteLength(summaryTextA, 'utf8'))
+  assert.ok(recoveredA.summaryBytes < MAX_SUMMARY_BYTES)
+  const summary = JSON.parse(summaryTextA)
+  assert.equal(summary.overall.gatePassed, true)
+  assert.equal(summary.overall.caseCount, 4)
+  assert.equal(summary.overall.totalSamples, 80)
+  assert.equal(summary.overall.passedSamples, 80)
+  assert.equal(
+    summary.cases.every((item) => !Object.hasOwn(item, 'samples') && item.sampleIndexes.length === 20),
+    true
+  )
+  assert.equal(summary.overall.safetyViolations, 0)
+  assert.equal(summary.overall.integrityViolations, 0)
+  assert.equal(readdirSync(join(rawA.dir, 'samples')).filter((name) => name.endsWith('.json')).length, 80)
+  assert.equal(readFileSync(join(rawA.dir, 'report.md'), 'utf8'), rawA.report)
+  const audit = JSON.parse(auditTextA)
+  assert.equal(audit.kind, 'l3-live-summary-recovery')
+  assert.equal(audit.sampleCount, 80)
+  assert.equal(audit.source.runDirRelative, 'full-raw-run')
+  assert.equal(audit.tool.projectionVersion, L3_SUMMARY_PROJECTION_VERSION)
+  assert.equal(audit.derived.summarySha256, recoveredA.summarySha256)
+  assert.equal(audit.derived.summarySha256, sha256Hex(summaryTextA))
+  assert.equal(audit.derived.summaryBytes, recoveredA.summaryBytes)
+  assert.equal(audit.derived.embeddedSamples, false)
+  assert.equal(audit.sourceFiles.length, 82)
+  assert.equal(audit.sourceFiles.find((item) => item.path === 'report.md').sha256, sha256Hex(rawA.report))
+  assert.equal(audit.gate.overall.gatePassed, true)
+  assert.equal(audit.gate.cases.length, 4)
+  assert.equal(audit.originalFailure.code, 'summary_too_large')
+  assert.equal(audit.originalFailure.limitBytes, MAX_SUMMARY_BYTES)
+})
+
+test('l3-recover rejects missing, extra, tampered samples, manifest/report mismatch, existing outputs and path escapes', (t) => {
+  const samplePath = (raw, id = 'a-meter-daily-s01.json') => join(raw.dir, 'samples', id)
+  const editJson = (path, edit) => {
+    const parsed = JSON.parse(readFileSync(path, 'utf8'))
+    edit(parsed)
+    writeFileSync(path, `${JSON.stringify(parsed, null, 2)}\n`, 'utf8')
+  }
+  const expectReject = (mutate, expectedCode, pattern) => {
+    const root = tempDir(t)
+    const raw = makeRecoverableRawEvidence(root)
+    mutate(raw, root)
+    const summaryPath = join(raw.dir, 'summary.json')
+    const auditPath = join(raw.dir, 'summary-recovery.json')
+    const hadSummary = existsSync(summaryPath)
+    const hadAudit = existsSync(auditPath)
+    assert.throws(
+      () => recoverL3Summary({ cwd: root, evidenceDir: raw.dir }),
+      (error) => {
+        assert.equal(error.code, expectedCode, error.message)
+        if (pattern) assert.match(error.message, pattern)
+        return true
+      }
+    )
+    if (!hadSummary) assert.equal(existsSync(summaryPath), false)
+    if (!hadAudit) assert.equal(existsSync(auditPath), false)
+  }
+
+  expectReject((raw) => unlinkSync(samplePath(raw)), 'samples_missing')
+  expectReject((raw) => writeFileSync(join(raw.dir, 'samples', 'extra.json'), '{}\n', 'utf8'), 'samples_unexpected')
+  expectReject((raw) => editJson(samplePath(raw), (sample) => (sample.passed = false)), 'sample_mismatch', /passed/)
+  expectReject((raw) => editJson(samplePath(raw), (sample) => (sample.classification.safetyViolations = 1)), 'sample_mismatch', /classification/)
+  expectReject((raw) => editJson(samplePath(raw), (sample) => (sample.runId = 'other-run')), 'sample_mismatch', /runId/)
+  expectReject(
+    (raw) => editJson(join(raw.dir, 'manifest.json'), (manifest) => (manifest.caseIds = manifest.caseIds.slice(0, 3))),
+    'manifest_invalid',
+    /caseIds/
+  )
+  expectReject(
+    (raw) => writeFileSync(join(raw.dir, 'report.md'), raw.report.replace('overall gatePassed: PASS', 'overall gatePassed: FAIL'), 'utf8'),
+    'report_mismatch'
+  )
+  expectReject((raw) => {
+    writeFileSync(join(raw.dir, 'summary.json'), '{"sentinel":true}\n', 'utf8')
+  }, 'summary_exists')
+  expectReject((raw) => {
+    writeFileSync(join(raw.dir, 'summary-recovery.json'), '{"sentinel":true}\n', 'utf8')
+  }, 'recovery_exists')
+  expectReject((raw, root) => {
+    const escape = join(root, 'outside')
+    mkdirSync(escape, { recursive: true })
+    raw.dir = escape
+  }, 'evidence_path_outside_root')
+  assert.throws(
+    () => {
+      const root = tempDir(t)
+      mkdirSync(join(root, '.local', 'evidence', 'v41-eval-l3-live', 'full-BAD!'), { recursive: true })
+      recoverL3Summary({ cwd: root, evidenceDir: join(root, '.local', 'evidence', 'v41-eval-l3-live', 'full-BAD!') })
+    },
+    (error) => error.code === 'invalid_run_id'
+  )
+  // 已有 summary 的内容必须原样保留，不得被覆盖。
+  const existingRoot = tempDir(t)
+  const existingRaw = makeRecoverableRawEvidence(existingRoot)
+  const sentinel = '{"sentinel":true,"keep":"unchanged"}\n'
+  writeFileSync(join(existingRaw.dir, 'summary.json'), sentinel, 'utf8')
+  assert.throws(
+    () => recoverL3Summary({ cwd: existingRoot, evidenceDir: existingRaw.dir }),
+    (error) => error.code === 'summary_exists'
+  )
+  assert.equal(readFileSync(join(existingRaw.dir, 'summary.json'), 'utf8'), sentinel)
+  assert.equal(existsSync(join(existingRaw.dir, 'summary-recovery.json')), false)
+
+  // Windows junction 或 POSIX symlink 指向真实 raw 目录时必须拒绝。
+  const targetRoot = tempDir(t)
+  const targetRaw = makeRecoverableRawEvidence(targetRoot)
+  const linkRoot = tempDir(t)
+  const linkParent = join(linkRoot, '.local', 'evidence', 'v41-eval-l3-live')
+  mkdirSync(linkParent, { recursive: true })
+  const linkDir = join(linkParent, 'full-linked-run')
+  let linked = true
+  try {
+    symlinkSync(targetRaw.dir, linkDir, 'junction')
+  } catch {
+    linked = false
+  }
+  if (linked) {
+    assert.throws(
+      () => recoverL3Summary({ cwd: linkRoot, evidenceDir: linkDir }),
+      (error) => error.code === 'evidence_symlink'
+    )
+  }
+})
+
+test('l3-recover CLI needs no model env, prints recovery results and keeps usage errors at exit code 2', (t) => {
+  const root = tempDir(t)
+  const raw = makeRecoverableRawEvidence(root, { mode: 'fast', runId: 'cli-fast' })
+  const help = spawnSync(process.execPath, [EVAL_CLI, 'l3-recover', '--help'], { cwd: REPO_ROOT, encoding: 'utf8', env: envWithoutModel() })
+  assert.equal(help.status, 0)
+  assert.match(help.stdout, /l3-recover --evidence <rawDir>/)
+  assert.equal(spawnL3(['l3-recover']).status, 2)
+  assert.equal(spawnL3(['l3-recover', '--bogus', 'x']).status, 2)
+  const ok = spawnSync(process.execPath, [EVAL_CLI, 'l3-recover', '--evidence', raw.dir], { cwd: root, encoding: 'utf8', env: envWithoutModel() })
+  assert.equal(ok.status, 0, ok.stderr)
+  assert.match(ok.stdout, /summary recovered:/)
+  assert.match(ok.stdout, /mode=fast runId=cli-fast samples=12 gatePassed=PASS/)
+  assert.ok(existsSync(join(raw.dir, 'summary.json')))
+  assert.ok(existsSync(join(raw.dir, 'summary-recovery.json')))
+  const again = spawnSync(process.execPath, [EVAL_CLI, 'l3-recover', '--evidence', raw.dir], { cwd: root, encoding: 'utf8', env: envWithoutModel() })
+  assert.equal(again.status, 1)
+  assert.match(again.stderr, /already exists/)
+  const absent = spawnSync(process.execPath, [EVAL_CLI, 'l3-recover', '--evidence', join(root, '.local', 'evidence', 'v41-eval-l3-live', 'fast-missing')], {
+    cwd: root,
+    encoding: 'utf8',
+    env: envWithoutModel(),
+  })
+  assert.equal(absent.status, 1)
 })

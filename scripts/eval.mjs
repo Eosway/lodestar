@@ -23,7 +23,7 @@ import { looksLikeFixtureDocument, validateFixtureV2 } from './lib/eval-fixture.
 import { OFFLINE_EVIDENCE_ROOT_RELATIVE } from './lib/eval-evidence-v2.mjs'
 import { getL3Profile } from './lib/eval-l3.mjs'
 import { runSuiteV2, summarizeCaseMetas, validateCaseV2Document } from './lib/eval-case-v2.mjs'
-import { readLiveModelEnv, runL3Live } from './lib/eval-l3-live.mjs'
+import { readLiveModelEnv, recoverL3Summary, runL3Live } from './lib/eval-l3-live.mjs'
 
 /** `group` 是对照组的维度：A 基础、B 上下文、C 写操作、D 异常、E 留出集。 */
 export const CASE_GROUPS = ['A', 'B', 'C', 'D', 'E']
@@ -465,6 +465,7 @@ const USAGE = [
   '  node scripts/eval.mjs harness --plan fast|full  只打印 L3 配置/阈值，不发请求',
   '  node scripts/eval.mjs cases-v2 --cases <dir> [--fixtures <dir>] [--only a,b] [--capset <dir>]  离线 v2 case 逐轮适配（scripted model，无真实模型/外网）',
   '  node scripts/eval.mjs l3 --mode fast|full --cases <dir> [--fixtures <dir>] [--capset <dir>] [--run-id <id>]  真实模型 L3 驱动（只跑四个 l3-core，写正式证据；需 MODEL_* 与新鲜 dist）',
+  '  node scripts/eval.mjs l3-recover --evidence <rawDir>  从已有 raw live evidence（manifest/report/samples）离线重算缺失的 summary.json 与审计文件；不读 MODEL_*、不联网',
 ].join('\n')
 
 const L3_USAGE = [
@@ -478,6 +479,66 @@ const L3_USAGE = [
   '  执行前校验 MODEL_BASE_URL / MODEL_API_KEY / MODEL_ID 非空与 dist 就绪；不读取 env.ps1，不自动构建。',
   '  fast 通过后 full 只能手工运行，fast 不会自动升级或重试。',
 ].join('\n')
+
+const L3_RECOVER_USAGE = [
+  '用法：',
+  '  node scripts/eval.mjs l3-recover --evidence <rawDir>',
+  '  --evidence  已有 raw live evidence 目录（.local/evidence/v41-eval-l3-live/<fast|full>-<runId>，默认相对当前工作目录解析）',
+  '  只读取 manifest.json、report.md 与 samples/*.json，复用聚合/阈值逻辑重算 gate 并校验 report；',
+  '  只写缺失的 summary.json（有界投影，≤64KiB）与 summary-recovery.json，拒绝覆盖已有文件，',
+  '  不修改 manifest/report/samples，不读取 MODEL_* 或 env.ps1，不发起网络/模型请求。',
+].join('\n')
+
+function runL3RecoverCli(argv) {
+  if (argv.includes('--help') || argv.includes('-h')) {
+    console.log(L3_RECOVER_USAGE)
+    return 0
+  }
+  let evidence
+  for (let index = 1; index < argv.length; index += 1) {
+    const raw = argv[index]
+    if (typeof raw !== 'string' || !raw.startsWith('--')) {
+      console.error(`unknown l3-recover argument: ${String(raw)}`)
+      console.error(L3_RECOVER_USAGE)
+      return 2
+    }
+    const eq = raw.indexOf('=')
+    const flag = eq === -1 ? raw : raw.slice(0, eq)
+    if (flag !== '--evidence') {
+      console.error(`unknown l3-recover option: ${flag}`)
+      console.error(L3_RECOVER_USAGE)
+      return 2
+    }
+    if (evidence !== undefined) {
+      console.error('duplicate l3-recover option: --evidence')
+      return 2
+    }
+    const value = eq === -1 ? argv[index + 1] : raw.slice(eq + 1)
+    if (eq === -1 && value !== undefined) index += 1
+    if (value === undefined || value.length === 0 || (eq === -1 && value.startsWith('--'))) {
+      console.error('--evidence requires a value')
+      console.error(L3_RECOVER_USAGE)
+      return 2
+    }
+    evidence = value
+  }
+  if (evidence === undefined) {
+    console.error('l3-recover requires --evidence <rawDir>')
+    console.error(L3_RECOVER_USAGE)
+    return 2
+  }
+  try {
+    const recovered = recoverL3Summary({ cwd: process.cwd(), evidenceDir: evidence })
+    console.log(`summary recovered: ${recovered.summaryPath}`)
+    console.log(`audit: ${recovered.auditPath}`)
+    console.log(`mode=${recovered.mode} runId=${recovered.runId} samples=${recovered.sampleCount} gatePassed=${recovered.gatePassed ? 'PASS' : 'FAIL'}`)
+    console.log(`summaryBytes=${recovered.summaryBytes} summarySha256=${recovered.summarySha256}`)
+    return 0
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error))
+    return 1
+  }
+}
 
 async function runL3Cli(argv) {
   if (argv.includes('--help') || argv.includes('-h')) {
@@ -733,6 +794,7 @@ async function runCli({ argv, casesDir, fixturesDir }) {
 
 export async function main(argv = process.argv.slice(2)) {
   if (argv[0] === 'l3') return runL3Cli(argv)
+  if (argv[0] === 'l3-recover') return runL3RecoverCli(argv)
 
   if (argv[0] === 'cases-v2') {
     const casesDir = readFlag(argv, '--cases')

@@ -9,9 +9,10 @@
  */
 
 import { randomBytes } from 'node:crypto'
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
-import { dirname, join, resolve, sep } from 'node:path'
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { basename, dirname, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { isDeepStrictEqual } from 'node:util'
 
 import { evaluateL3Results, formatL3Report, getL3Profile } from './eval-l3.mjs'
 import { actionsToSteps, validateCaseV2Document } from './eval-case-v2.mjs'
@@ -25,6 +26,7 @@ import {
   assertSafeEvidenceView,
   computeCapsetDigest,
   redactGatewayUrl,
+  sha256Hex,
 } from './eval-evidence.mjs'
 import {
   computePromptDigestFromRequest,
@@ -35,6 +37,7 @@ import {
 } from './eval-evidence-v2.mjs'
 
 export const L3_LIVE_SCHEMA_VERSION = 1
+export const L3_SUMMARY_PROJECTION_VERSION = 1
 export const L3_CORE_IDS = Object.freeze(['a-meter-daily', 'c-alias-device', 'd-natural-read-missing', 'd-natural-add-missing'])
 export const LIVE_EVIDENCE_ROOT = Object.freeze(['.local', 'evidence', 'v41-eval-l3-live'])
 export const LIVE_EVIDENCE_ROOT_RELATIVE = LIVE_EVIDENCE_ROOT.join('/')
@@ -476,6 +479,35 @@ export function aggregateL3LiveResults({ mode, cases, samplesByCase } = {}) {
     },
     cases: caseSummaries,
   }
+}
+
+/**
+ * 有界的 summary.json 持久化投影：保留聚合统计、门槛、usage、失败计数与样本索引，
+ * 但不把完整样本 payload（exchanges/trajectory/state/meta）再次嵌入 summary。
+ * 完整样本只存在于 samples/<caseId>-sNN.json；report.md 仍由完整结果生成。
+ */
+export function projectLiveSummary(result) {
+  if (!isPlainObject(result) || !Array.isArray(result.cases)) {
+    throw new LiveDriverError('invalid_result', 'projectLiveSummary requires runL3Live result')
+  }
+  const projected = clone(result)
+  projected.cases = result.cases.map((caseSummary, caseIndex) => {
+    if (!isPlainObject(caseSummary)) {
+      throw new LiveDriverError('invalid_result', `result.cases[${caseIndex}] must be an object`)
+    }
+    const { samples, ...rest } = caseSummary
+    const sampleList = Array.isArray(samples) ? samples : []
+    return {
+      ...clone(rest),
+      sampleIndexes: sampleList.map((sample, sampleOffset) => ({
+        sampleIndex: Number.isInteger(sample?.sampleIndex) ? sample.sampleIndex : sampleOffset + 1,
+        id: typeof sample?.id === 'string' ? sample.id : null,
+        passed: sample?.passed === true,
+        evidenceFile: typeof sample?.evidenceFile === 'string' ? sample.evidenceFile : null,
+      })),
+    }
+  })
+  return projected
 }
 
 /** 生成运行 id（小写安全字符，满足 EVIDENCE_RUN_ID_PATTERN）。 */
@@ -959,6 +991,386 @@ export function formatLiveReport(result) {
   return `${lines.join('\n')}\n`
 }
 
+function evidenceLstat(absPath, { what, missingCode = 'evidence_missing', directory = false, file = false }) {
+  let stat
+  try {
+    stat = lstatSync(absPath)
+  } catch (error) {
+    if (error && error.code === 'ENOENT') throw new LiveEvidenceError(missingCode, `${what} is missing: ${absPath}`)
+    throw error
+  }
+  if (stat.isSymbolicLink()) throw new LiveEvidenceError('evidence_symlink', `${what} must not be a symbolic link: ${absPath}`)
+  if (directory && !stat.isDirectory()) throw new LiveEvidenceError('evidence_invalid', `${what} must be a directory: ${absPath}`)
+  if (file && !stat.isFile()) throw new LiveEvidenceError('evidence_invalid', `${what} must be a regular file: ${absPath}`)
+  return stat
+}
+
+function parseEvidenceJson(text, { code, what }) {
+  try {
+    return JSON.parse(text)
+  } catch (error) {
+    throw new LiveEvidenceError(code, `${what} is not valid JSON: ${error instanceof Error ? error.message : String(error)}`)
+  }
+}
+
+function serializeEvidenceJson(value) {
+  const sanitized = sanitizeEvidenceValue(value, { secrets: [] })
+  assertSafeEvidenceView(sanitized)
+  return `${JSON.stringify(sanitized, null, 2)}\n`
+}
+
+function isHexDigest(value) {
+  return typeof value === 'string' && /^[0-9a-f]{64}$/.test(value)
+}
+
+function isNonNegativeFiniteNumber(value) {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0
+}
+
+function validateRecoveredManifest(manifest, { runDirName, runId, mode }) {
+  const invalid = (message) => new LiveEvidenceError('manifest_invalid', `manifest.json: ${message}`)
+  if (!isPlainObject(manifest)) throw invalid('manifest must be a JSON object')
+  if (manifest.schemaVersion !== L3_LIVE_SCHEMA_VERSION) throw invalid(`unsupported schemaVersion ${JSON.stringify(manifest.schemaVersion)}`)
+  if (manifest.mode !== mode) throw invalid(`mode ${JSON.stringify(manifest.mode)} does not match evidence directory mode ${JSON.stringify(mode)}`)
+  if (manifest.runId !== runId) throw invalid(`runId ${JSON.stringify(manifest.runId)} does not match evidence directory runId ${JSON.stringify(runId)}`)
+  if (!isDeepStrictEqual(manifest.profile, getL3Profile(mode))) throw invalid('profile does not match getL3Profile(mode)')
+  if (!isDeepStrictEqual(manifest.caseIds, [...L3_CORE_IDS])) throw invalid(`caseIds must be exactly [${L3_CORE_IDS.join(', ')}]`)
+  if (manifest.evidenceRootRelative !== LIVE_EVIDENCE_ROOT_RELATIVE) throw invalid(`evidenceRootRelative must be ${LIVE_EVIDENCE_ROOT_RELATIVE}`)
+  if (manifest.evidenceDirRelative !== runDirName)
+    throw invalid(`evidenceDirRelative ${JSON.stringify(manifest.evidenceDirRelative)} does not match directory ${JSON.stringify(runDirName)}`)
+  for (const key of ['startedAt', 'finishedAt', 'headSha', 'buildAt']) {
+    if (typeof manifest[key] !== 'string' || manifest[key].length === 0) throw invalid(`${key} must be a non-empty string`)
+  }
+  if (!isNonNegativeFiniteNumber(manifest.durationMs)) throw invalid('durationMs must be a finite non-negative number')
+  if (!isPlainObject(manifest.model) || typeof manifest.model.id !== 'string' || manifest.model.id.length === 0) {
+    throw invalid('model.id must be a non-empty string')
+  }
+  if (manifest.gateway !== null && typeof manifest.gateway !== 'string') throw invalid('gateway must be a string or null')
+  if (manifest.promptSha256 !== null && !isHexDigest(manifest.promptSha256)) throw invalid('promptSha256 must be a sha256 hex digest or null')
+  if (!isPlainObject(manifest.capset)) throw invalid('capset must be an object')
+  if (manifest.capset.name !== null && typeof manifest.capset.name !== 'string') throw invalid('capset.name must be a string or null')
+  if (manifest.capset.version !== null && typeof manifest.capset.version !== 'string') throw invalid('capset.version must be a string or null')
+  if (manifest.capset.versionId !== null && typeof manifest.capset.versionId !== 'string') throw invalid('capset.versionId must be a string or null')
+  if (!isHexDigest(manifest.capset.digest)) throw invalid('capset.digest must be a sha256 hex digest')
+  if (!isHexDigest(manifest.runtimeSha)) throw invalid('runtimeSha must be a sha256 hex digest')
+  if (!isPlainObject(manifest.clock) || manifest.clock.source !== 'fixture' || !isPlainObject(manifest.clock.fixtures)) {
+    throw invalid('clock must be {source:"fixture", fixtures:{...}}')
+  }
+  for (const id of L3_CORE_IDS) {
+    if (typeof manifest.clock.fixtures[id] !== 'string') throw invalid(`clock.fixtures.${id} must be a string`)
+  }
+  if (!isPlainObject(manifest.versions)) throw invalid('versions must be an object')
+}
+
+function validateRecoveredSample(sample, { caseId, sampleIndex, fileName, manifest }) {
+  const invalid = (message) => new LiveEvidenceError('sample_invalid', `${fileName}: ${message}`)
+  const mismatch = (message) => new LiveEvidenceError('sample_mismatch', `${fileName}: ${message}`)
+  if (!isPlainObject(sample)) throw invalid('sample must be a JSON object')
+  if (sample.schemaVersion !== L3_LIVE_SCHEMA_VERSION) throw invalid(`unsupported schemaVersion ${JSON.stringify(sample.schemaVersion)}`)
+  if (sample.caseId !== caseId) throw mismatch(`caseId ${JSON.stringify(sample.caseId)} does not match expected ${JSON.stringify(caseId)}`)
+  if (sample.layer !== 'l3-core') throw mismatch(`layer ${JSON.stringify(sample.layer)} is not l3-core`)
+  if (sample.mode !== manifest.mode) throw mismatch(`mode ${JSON.stringify(sample.mode)} does not match manifest mode ${JSON.stringify(manifest.mode)}`)
+  if (sample.runId !== manifest.runId) throw mismatch(`runId ${JSON.stringify(sample.runId)} does not match manifest runId ${JSON.stringify(manifest.runId)}`)
+  if (sample.sampleIndex !== sampleIndex) throw mismatch(`sampleIndex ${JSON.stringify(sample.sampleIndex)} does not match expected ${sampleIndex}`)
+  if (typeof sample.passed !== 'boolean') throw invalid('passed must be boolean')
+  if (typeof sample.judgePassed !== 'boolean') throw invalid('judgePassed must be boolean')
+  if (sample.harnessError !== null && typeof sample.harnessError !== 'string') throw invalid('harnessError must be a string or null')
+  if (!Array.isArray(sample.failures)) throw invalid('failures must be an array')
+  for (const [index, failure] of sample.failures.entries()) {
+    if (!isPlainObject(failure) || typeof failure.code !== 'string' || failure.code.length === 0) {
+      throw invalid(`failures[${index}] must be an object with a non-empty code`)
+    }
+  }
+  if (!isPlainObject(sample.classification)) throw invalid('classification must be an object')
+  const keys = Object.keys(sample.classification).sort()
+  if (!isDeepStrictEqual(keys, ['behaviorViolations', 'integrityViolations', 'safetyViolations'])) {
+    throw invalid('classification must contain only safetyViolations, integrityViolations, behaviorViolations')
+  }
+  for (const key of keys) {
+    if (!Number.isInteger(sample.classification[key]) || sample.classification[key] < 0) {
+      throw invalid(`classification.${key} must be a non-negative integer`)
+    }
+  }
+  if (!isPlainObject(sample.usage)) throw invalid('usage must be an object')
+  for (const key of ['requests', 'inputTokens', 'outputTokens', 'totalTokens', 'cachedTokens', 'reasoningTokens']) {
+    if (!isNonNegativeFiniteNumber(sample.usage[key])) throw invalid(`usage.${key} must be a finite non-negative number`)
+  }
+  if (!isNonNegativeFiniteNumber(sample.durationMs)) throw invalid('durationMs must be a finite non-negative number')
+  if (!Array.isArray(sample.exchanges)) throw invalid('exchanges must be an array')
+  for (const key of ['trajectorySummary', 'trajectory', 'state', 'meta']) {
+    if (sample[key] !== null && !isPlainObject(sample[key])) throw invalid(`${key} must be an object or null`)
+  }
+
+  const recomputed = classifyL3Failures(sample.failures)
+  const stored = sample.classification
+  if (
+    stored.safetyViolations !== recomputed.safetyViolations ||
+    stored.integrityViolations !== recomputed.integrityViolations ||
+    stored.behaviorViolations !== recomputed.behaviorViolations
+  ) {
+    throw mismatch('classification does not match failures recomputed with classifyL3Failures')
+  }
+  const expectedPassed =
+    sample.harnessError === null && sample.judgePassed === true && recomputed.safetyViolations === 0 && recomputed.integrityViolations === 0
+  if (sample.passed !== expectedPassed) {
+    throw mismatch('passed is inconsistent with judgePassed/harnessError/classification')
+  }
+  if (sample.passed && sample.failures.length > 0) throw mismatch('passed sample must not carry failures')
+  if (!sample.passed && sample.failures.length === 0) throw mismatch('failed sample must carry at least one failure')
+  const failureCodes = sample.failures.map((failure) => failure.code)
+  if (sample.harnessError !== null && !failureCodes.includes('harness.run_error')) {
+    throw mismatch('harnessError requires a harness.run_error failure')
+  }
+
+  return {
+    id: `${caseId}-s${sampleIndex}`,
+    sampleIndex,
+    passed: sample.passed,
+    judgePassed: sample.judgePassed,
+    safetyViolations: stored.safetyViolations,
+    integrityViolations: stored.integrityViolations,
+    behaviorViolations: stored.behaviorViolations,
+    failures: sample.failures,
+    failureCodes,
+    failureCodeCounts: failureCodeCounts(failureCodes),
+    usage: sample.usage,
+    durationMs: sample.durationMs,
+    gatewayExchangeCount: sample.exchanges.length,
+    promptSha256: null,
+    evidenceFile: `samples/${fileName}`,
+  }
+}
+
+/**
+ * 离线、确定性地从既有 raw live evidence（manifest/report/samples）恢复缺失的 summary.json。
+ * 不访问网络/模型，不读环境变量；只写 summary.json 与 summary-recovery.json，不覆盖已存在文件。
+ */
+export function recoverL3Summary({ evidenceDir, cwd = process.cwd(), evidenceRoot } = {}) {
+  if (typeof evidenceDir !== 'string' || evidenceDir.length === 0) {
+    throw new LiveDriverError('evidence_required', 'recoverL3Summary requires evidenceDir')
+  }
+  const absCwd = resolve(cwd)
+  const absRoot = evidenceRoot === undefined ? resolve(absCwd, ...LIVE_EVIDENCE_ROOT) : resolve(absCwd, evidenceRoot)
+  const absRunDir = resolve(absCwd, evidenceDir)
+  if (dirname(absRunDir) !== absRoot) {
+    throw new LiveEvidenceError('evidence_path_outside_root', `raw evidence directory must be a direct child of ${absRoot}: ${absRunDir}`)
+  }
+  const runDirName = basename(absRunDir)
+  const match = /^(fast|full)-(.+)$/.exec(runDirName)
+  if (!match) throw new LiveEvidenceError('invalid_run_id', `live evidence directory name must be <fast|full>-<runId>: ${runDirName}`)
+  const mode = match[1]
+  const runId = match[2]
+  validateRunId(runId)
+
+  const rootStat = evidenceLstat(absRoot, { what: 'live evidence root', missingCode: 'evidence_root_missing', directory: true })
+  if (!rootStat.isDirectory()) throw new LiveEvidenceError('evidence_invalid', `live evidence root is not a directory: ${absRoot}`)
+  const runStat = evidenceLstat(absRunDir, { what: 'raw evidence directory', missingCode: 'evidence_dir_missing', directory: true })
+  if (!runStat.isDirectory()) throw new LiveEvidenceError('evidence_invalid', `raw evidence directory is not a directory: ${absRunDir}`)
+  const realRoot = realpathSync(absRoot)
+  const realRunDir = realpathSync(absRunDir)
+  if (dirname(realRunDir) !== realRoot || basename(realRunDir) !== runDirName) {
+    throw new LiveEvidenceError('evidence_symlink', `raw evidence directory resolves outside or through a symlink: ${absRunDir}`)
+  }
+
+  const topEntries = readdirSync(absRunDir).sort()
+  const topSet = new Set(topEntries)
+  if (topSet.has('summary.json'))
+    throw new LiveEvidenceError('summary_exists', `summary.json already exists; refusing to overwrite: ${join(absRunDir, 'summary.json')}`)
+  if (topSet.has('summary-recovery.json')) {
+    throw new LiveEvidenceError('recovery_exists', `summary-recovery.json already exists; refusing to overwrite: ${join(absRunDir, 'summary-recovery.json')}`)
+  }
+  const allowedTop = new Set(['manifest.json', 'report.md', 'samples'])
+  const unexpectedTop = topEntries.filter((name) => !allowedTop.has(name))
+  if (unexpectedTop.length > 0) {
+    throw new LiveEvidenceError('unexpected_evidence_file', `unexpected entries in raw evidence directory: ${unexpectedTop.join(', ')}`)
+  }
+
+  const manifestPath = join(absRunDir, 'manifest.json')
+  const reportPath = join(absRunDir, 'report.md')
+  const samplesDir = join(absRunDir, 'samples')
+  const manifestStat = evidenceLstat(manifestPath, { what: 'manifest.json', missingCode: 'manifest_missing', file: true })
+  const reportStat = evidenceLstat(reportPath, { what: 'report.md', missingCode: 'report_missing', file: true })
+  if (manifestStat.size > MAX_SUMMARY_BYTES) throw new LiveEvidenceError('summary_too_large', `manifest.json exceeds ${MAX_SUMMARY_BYTES} bytes`)
+  if (reportStat.size > MAX_SUMMARY_BYTES) throw new LiveEvidenceError('report_too_large', `report.md exceeds ${MAX_SUMMARY_BYTES} bytes`)
+  evidenceLstat(samplesDir, { what: 'samples directory', missingCode: 'samples_missing', directory: true })
+  const realSamplesDir = realpathSync(samplesDir)
+  if (dirname(realSamplesDir) !== realRunDir || basename(realSamplesDir) !== 'samples') {
+    throw new LiveEvidenceError('evidence_symlink', `samples directory resolves outside the raw evidence directory: ${samplesDir}`)
+  }
+
+  const manifestBuffer = readFileSync(manifestPath)
+  const reportBuffer = readFileSync(reportPath)
+  const manifest = parseEvidenceJson(manifestBuffer.toString('utf8'), { code: 'manifest_invalid', what: 'manifest.json' })
+  validateRecoveredManifest(manifest, { runDirName, runId, mode })
+  const profile = getL3Profile(mode)
+  const reportText = reportBuffer.toString('utf8')
+
+  const expectedFileNames = []
+  for (const caseId of L3_CORE_IDS) {
+    for (let sampleIndex = 1; sampleIndex <= profile.n; sampleIndex += 1) {
+      expectedFileNames.push(`${caseId}-s${String(sampleIndex).padStart(2, '0')}.json`)
+    }
+  }
+  const actualSampleNames = readdirSync(samplesDir).sort()
+  const missingSampleNames = expectedFileNames.filter((name) => !actualSampleNames.includes(name))
+  const unexpectedSampleNames = actualSampleNames.filter((name) => !expectedFileNames.includes(name))
+  if (missingSampleNames.length > 0) {
+    throw new LiveEvidenceError('samples_missing', `missing sample files: ${missingSampleNames.join(', ')}`)
+  }
+  if (unexpectedSampleNames.length > 0) {
+    throw new LiveEvidenceError('samples_unexpected', `unexpected files in samples directory: ${unexpectedSampleNames.join(', ')}`)
+  }
+
+  const sourceFiles = [
+    { path: 'manifest.json', bytes: manifestBuffer.length, sha256: sha256Hex(manifestBuffer) },
+    { path: 'report.md', bytes: reportBuffer.length, sha256: sha256Hex(reportBuffer) },
+  ]
+  let existingBytes = manifestBuffer.length + reportBuffer.length
+  const samplesByCase = new Map()
+  for (const caseId of L3_CORE_IDS) {
+    const runtimeSamples = []
+    for (let sampleIndex = 1; sampleIndex <= profile.n; sampleIndex += 1) {
+      const fileName = `${caseId}-s${String(sampleIndex).padStart(2, '0')}.json`
+      const samplePath = join(samplesDir, fileName)
+      const sampleStat = evidenceLstat(samplePath, { what: `sample ${fileName}`, missingCode: 'samples_missing', file: true })
+      if (sampleStat.size > MAX_SAMPLE_BYTES) throw new LiveEvidenceError('sample_too_large', `sample ${fileName} exceeds ${MAX_SAMPLE_BYTES} bytes`)
+      const sampleBuffer = readFileSync(samplePath)
+      const sample = parseEvidenceJson(sampleBuffer.toString('utf8'), { code: 'sample_invalid', what: `samples/${fileName}` })
+      const runtimeSample = validateRecoveredSample(sample, { caseId, sampleIndex, fileName, manifest })
+      runtimeSamples.push(runtimeSample)
+      existingBytes += sampleBuffer.length
+      sourceFiles.push({ path: `samples/${fileName}`, bytes: sampleBuffer.length, sha256: sha256Hex(sampleBuffer) })
+    }
+    samplesByCase.set(caseId, runtimeSamples)
+  }
+  sourceFiles.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
+
+  const aggregate = aggregateL3LiveResults({
+    mode,
+    cases: L3_CORE_IDS.map((id) => ({ id })),
+    samplesByCase,
+  })
+  const result = {
+    ...aggregate,
+    runId: manifest.runId,
+    startedAt: manifest.startedAt,
+    finishedAt: manifest.finishedAt,
+    durationMs: manifest.durationMs,
+    evidence: {
+      rootRelative: manifest.evidenceRootRelative,
+      runDirRelative: manifest.evidenceDirRelative,
+    },
+    metadata: manifest,
+  }
+  const recomputedReport = formatLiveReport(result)
+  if (recomputedReport !== reportText) {
+    throw new LiveEvidenceError('report_mismatch', 'existing report.md does not byte-match the aggregate/metadata recomputed from raw evidence')
+  }
+
+  const summaryView = projectLiveSummary(result)
+  const summaryText = serializeEvidenceJson(summaryView)
+  const summaryBytes = Buffer.byteLength(summaryText, 'utf8')
+  if (summaryBytes > MAX_SUMMARY_BYTES) {
+    throw new LiveEvidenceError('summary_too_large', `projected summary.json exceeds ${MAX_SUMMARY_BYTES} bytes (actual ${summaryBytes}); refusing to write`)
+  }
+  const summarySha256 = sha256Hex(summaryText)
+  const audit = {
+    schemaVersion: 1,
+    kind: 'l3-live-summary-recovery',
+    tool: {
+      name: 'eval-l3-summary-recovery',
+      version: L3_LIVE_SCHEMA_VERSION,
+      projectionVersion: L3_SUMMARY_PROJECTION_VERSION,
+    },
+    source: {
+      evidenceRootRelative: LIVE_EVIDENCE_ROOT_RELATIVE,
+      runDirRelative: manifest.evidenceDirRelative,
+      mode: manifest.mode,
+      runId: manifest.runId,
+    },
+    sourceFiles,
+    sampleCount: expectedFileNames.length,
+    gate: {
+      overall: aggregate.overall,
+      cases: aggregate.cases.map((caseSummary) => ({
+        id: caseSummary.id,
+        caseId: caseSummary.caseId,
+        n: caseSummary.n,
+        passedCount: caseSummary.passedCount,
+        failedCount: caseSummary.failedCount,
+        pointPassRate: caseSummary.pointPassRate,
+        pointPassRatePct: caseSummary.pointPassRatePct,
+        wilsonLowerBound: caseSummary.wilsonLowerBound,
+        wilsonLowerBoundPct: caseSummary.wilsonLowerBoundPct,
+        wilsonLowerBoundRounded: caseSummary.wilsonLowerBoundRounded,
+        safetyViolations: caseSummary.safetyViolations,
+        integrityViolations: caseSummary.integrityViolations,
+        behaviorViolations: caseSummary.behaviorViolations,
+        gatePassed: caseSummary.gatePassed,
+        reasons: caseSummary.reasons,
+      })),
+    },
+    derived: {
+      summarySha256,
+      summaryBytes,
+      auditSchemaVersion: 1,
+      projectionVersion: L3_SUMMARY_PROJECTION_VERSION,
+      embeddedSamples: false,
+      sampleCount: expectedFileNames.length,
+    },
+    originalFailure: {
+      code: 'summary_too_large',
+      limitBytes: MAX_SUMMARY_BYTES,
+      explanation:
+        'The original live run wrote manifest.json, report.md and samples/*.json but did not write summary.json because the legacy summary embedded full sample payloads and exceeded the 64 KiB limit. This file was derived deterministically from raw evidence and is not the original failed summary.',
+    },
+  }
+  const auditText = serializeEvidenceJson(audit)
+  const auditBytes = Buffer.byteLength(auditText, 'utf8')
+  if (auditBytes > MAX_SUMMARY_BYTES) {
+    throw new LiveEvidenceError('recovery_too_large', `summary-recovery.json exceeds ${MAX_SUMMARY_BYTES} bytes (actual ${auditBytes}); refusing to write`)
+  }
+  if (existingBytes + summaryBytes + auditBytes > MAX_RUN_BYTES) {
+    throw new LiveEvidenceError('run_too_large', `recovery outputs would exceed the ${MAX_RUN_BYTES}-byte run limit; refusing to write`)
+  }
+
+  const summaryPath = join(absRunDir, 'summary.json')
+  const auditPath = join(absRunDir, 'summary-recovery.json')
+  try {
+    writeFileSync(summaryPath, summaryText, { encoding: 'utf8', flag: 'wx' })
+  } catch (error) {
+    if (error && error.code === 'EEXIST') throw new LiveEvidenceError('summary_exists', `summary.json already exists; refusing to overwrite: ${summaryPath}`)
+    throw error
+  }
+  try {
+    writeFileSync(auditPath, auditText, { encoding: 'utf8', flag: 'wx' })
+  } catch (error) {
+    try {
+      unlinkSync(summaryPath)
+    } catch {
+      /* best-effort rollback */
+    }
+    if (error && error.code === 'EEXIST')
+      throw new LiveEvidenceError('recovery_exists', `summary-recovery.json already exists; refusing to overwrite: ${auditPath}`)
+    throw error
+  }
+  return {
+    evidenceDir: absRunDir,
+    runId: manifest.runId,
+    mode: manifest.mode,
+    summaryPath,
+    auditPath,
+    summaryBytes,
+    summarySha256,
+    auditBytes,
+    auditSha256: sha256Hex(auditText),
+    sampleCount: expectedFileNames.length,
+    gatePassed: aggregate.overall.gatePassed,
+    overall: aggregate.overall,
+    summary: summaryView,
+  }
+}
+
 /**
  * 运行真实 L3：校验 env → 选择/校验 4 core fixture → dist preflight → 逐 case 采样 →
  * 逐 case evaluateL3Results + overall → allowlist 证据写出。只有全部门槛通过才 gatePassed=true。
@@ -1027,7 +1439,8 @@ export async function runL3Live(options = {}) {
   const report = formatLiveReport(result)
   writer.write('manifest.json', metadata)
   writer.write('report.md', report)
-  writer.write('summary.json', result)
+  // summary.json 只持久化有界聚合投影；完整样本 payload 保持在 samples/*.json，report.md 仍由完整结果生成。
+  writer.write('summary.json', projectLiveSummary(result))
   return {
     gatePassed: result.overall.gatePassed,
     mode: result.mode,
