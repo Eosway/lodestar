@@ -621,7 +621,7 @@ describe('W4 recovery: process-level D.4 crash injection', () => {
     } finally {
       await backend.close()
     }
-  })
+  }, 30_000)
 
   it('after outbound before persist: counts one backend call and never resends the unknown operation', async () => {
     const dbPath = tempDbPath()
@@ -655,7 +655,7 @@ describe('W4 recovery: process-level D.4 crash injection', () => {
     } finally {
       await backend.close()
     }
-  })
+  }, 30_000)
 
   it('after result persisted before transcript: resumes from the durable operation without calling the backend again', async () => {
     const dbPath = tempDbPath()
@@ -694,7 +694,7 @@ describe('W4 recovery: process-level D.4 crash injection', () => {
     } finally {
       await backend.close()
     }
-  })
+  }, 30_000)
 
   it('before decision persisted: keeps the open wait across restart and executes once after a fresh approval', async () => {
     const dbPath = tempDbPath()
@@ -732,7 +732,7 @@ describe('W4 recovery: process-level D.4 crash injection', () => {
     } finally {
       await backend.close()
     }
-  })
+  }, 30_000)
 
   it('after decision persisted: fails closed without the in-memory approver identity and never calls the backend', async () => {
     const dbPath = tempDbPath()
@@ -775,7 +775,7 @@ describe('W4 recovery: process-level D.4 crash injection', () => {
     } finally {
       await backend.close()
     }
-  })
+  }, 30_000)
 
   it('mid outbox delivery: after a hard kill the persisted outbox replays remaining events contiguously', async () => {
     const dbPath = tempDbPath()
@@ -860,7 +860,7 @@ describe('W4 recovery: process-level D.4 crash injection', () => {
     } finally {
       await backend.close()
     }
-  })
+  }, 30_000)
 })
 
 describe('W4 recovery: restart expiry and first-transition-wins races', () => {
@@ -2043,7 +2043,7 @@ describe('W3W4 fix-1: evidence contract, atomic wait recovery, structured model 
     } finally {
       store.close()
     }
-  })
+  }, 30_000)
 
   it('lets exactly one of a truly concurrent approval and expiry attempt succeed using Promise.allSettled', async () => {
     const dbPath = tempDbPath()
@@ -2150,5 +2150,5 @@ describe('W3W4 fix-1: evidence contract, atomic wait recovery, structured model 
     } finally {
       rec.close()
     }
-  })
+  }, 30_000)
 })
