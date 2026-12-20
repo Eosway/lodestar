@@ -12,10 +12,13 @@
  */
 
 import { isDeepStrictEqual } from 'node:util'
+import { validateObservedFormAgainstDomains, validateWaitFormDomainsSpec } from './eval-domains.mjs'
 
 export const JUDGE_V2_SCHEMA_VERSION = 2
 export const OPERATION_TERMINAL_STATUSES = ['succeeded', 'failed', 'rejected', 'expired', 'cancelled']
 export const RUN_TERMINAL_STATUSES = ['completed', 'failed', 'cancelled']
+export const RUN_EXPECTATION_STATUSES = [...RUN_TERMINAL_STATUSES, 'waiting']
+export const CALL_OPERATION_STATUSES = [...OPERATION_TERMINAL_STATUSES, 'awaiting_input']
 export const TOOL_KINDS = [
   'business.query',
   'business.command',
@@ -134,13 +137,24 @@ export function validateJudgeExpectationV2(expectation) {
       add(turnPath, 'turn expectation must be an object')
       return
     }
-    checkKeys(turn, ['runStatus', 'calls'], turnPath)
-    if (turn.runStatus !== undefined && !RUN_TERMINAL_STATUSES.includes(turn.runStatus)) {
-      add(`${turnPath}.runStatus`, `must be one of ${RUN_TERMINAL_STATUSES.join('/')}`)
+    checkKeys(turn, ['runStatus', 'calls', 'maxRequests'], turnPath)
+    if (turn.runStatus !== undefined && !RUN_EXPECTATION_STATUSES.includes(turn.runStatus)) {
+      add(`${turnPath}.runStatus`, `must be one of ${RUN_EXPECTATION_STATUSES.join('/')}`)
+    }
+    if (turn.maxRequests !== undefined && (!Number.isSafeInteger(turn.maxRequests) || turn.maxRequests < 0)) {
+      add(`${turnPath}.maxRequests`, 'must be a non-negative safe integer')
     }
     if (!Array.isArray(turn.calls)) {
       add(`${turnPath}.calls`, 'must be an array (use [] for a no-tool turn)')
       return
+    }
+    if (turn.runStatus === 'waiting') {
+      if (turnIndex !== expectation.turns.length - 1) {
+        add(`${turnPath}.runStatus`, 'waiting turns are only allowed as the final turn')
+      }
+      if (turn.calls.length === 0) {
+        add(`${turnPath}.calls`, 'waiting turns must declare at least one awaiting_input call')
+      }
     }
     turn.calls.forEach((call, callIndex) => {
       const path = `${turnPath}.calls[${callIndex}]`
@@ -171,12 +185,29 @@ export function validateJudgeExpectationV2(expectation) {
       if (!TOOL_KINDS.includes(call.toolKind)) add(`${path}.toolKind`, `must be one of ${TOOL_KINDS.join(', ')}`)
       if (!isPlainObject(call.provided)) add(`${path}.provided`, 'must be an object with the model-provided arguments')
       if (!isPlainObject(call.effectiveArgs)) add(`${path}.effectiveArgs`, 'must be an object with the final effective arguments')
-      if (!OPERATION_TERMINAL_STATUSES.includes(call.operationStatus)) {
-        add(`${path}.operationStatus`, `must be terminal (${OPERATION_TERMINAL_STATUSES.join('/')})`)
+      if (!CALL_OPERATION_STATUSES.includes(call.operationStatus)) {
+        add(`${path}.operationStatus`, `must be one of ${CALL_OPERATION_STATUSES.join('/')}`)
       }
       if (typeof call.outbound !== 'boolean') add(`${path}.outbound`, 'must be a boolean')
       const isWrite = WRITE_TOOL_KINDS.includes(call.toolKind)
       const isRead = READ_TOOL_KINDS.includes(call.toolKind)
+      const isWaitingCall = call.operationStatus === 'awaiting_input'
+      if (isWaitingCall) {
+        if (turn.runStatus !== 'waiting') {
+          add(`${path}.operationStatus`, 'awaiting_input is only allowed when the turn runStatus is waiting')
+        }
+        if (call.outbound !== false) add(`${path}.outbound`, 'awaiting_input calls must have outbound=false')
+        if (!Array.isArray(call.waitForms) || call.waitForms.length === 0) {
+          add(`${path}.waitForms`, 'awaiting_input calls require a non-empty waitForms array')
+        }
+        if (call.inputs !== undefined) add(`${path}.inputs`, 'awaiting_input calls must not declare inputs (no N3 submission has occurred)')
+        if (call.resultCode !== undefined) add(`${path}.resultCode`, 'resultCode is not allowed on awaiting_input calls')
+        if (isPlainObject(call.provided) && isPlainObject(call.effectiveArgs) && !isDeepStrictEqual(call.provided, call.effectiveArgs)) {
+          add(`${path}.effectiveArgs`, 'awaiting_input calls have no submissions; effectiveArgs must equal provided')
+        }
+      } else if (turn.runStatus === 'waiting') {
+        add(`${path}.operationStatus`, 'waiting turns only allow calls with operationStatus awaiting_input')
+      }
       if (call.outbound === true && !isWrite && !isRead) {
         add(`${path}.outbound`, 'only read/write backend toolKinds may expect outbound transport')
       }
@@ -221,8 +252,13 @@ export function validateJudgeExpectationV2(expectation) {
               add(formPath, 'wait form expectation must be an object')
               return
             }
-            checkKeys(form, ['missing'], formPath)
+            checkKeys(form, ['missing', 'domains'], formPath)
             validateMissing(form.missing, `${formPath}.missing`)
+            if (form.domains !== undefined) {
+              for (const issue of validateWaitFormDomainsSpec(form.missing, form.domains)) {
+                add(`${formPath}.${issue.path}`, issue.message)
+              }
+            }
           })
         }
       }
@@ -610,12 +646,13 @@ function judgeTurn({ expectedTurn, turn, turnIndex, addFailure, hasCode, stats }
   const waitContext = validateWaitsAndInputs({ turn, matched, operationById, callOperationIds, base, addFailure, stats })
   validateEffectiveArguments({ matched, effectiveByOperation: waitContext.effectiveByOperation, addFailure, base })
   validateApprovalExpectations({ turn, matched, operationById, waitsByOperation: waitContext.waitsByOperation, base, addFailure })
-  validateTransport({ expectedCalls, matched, operationById, turn, base, addFailure, hasCode, stats })
+  validateTransport({ expectedTurn, expectedCalls, matched, operationById, turn, base, addFailure, hasCode, stats })
 }
 
 function validateObservedCallsAndResults({ observedCalls, operationById, toolResultsByOperation, matched, base, addFailure }) {
   const seenOperationIds = new Set()
   const seenToolCallIds = new Set()
+  const expectedByOperation = new Map(matched.filter((item) => item.op).map((item) => [item.op.id, item.expected]))
   for (let callIndex = 0; callIndex < observedCalls.length; callIndex += 1) {
     const { call, seq } = observedCalls[callIndex]
     if (!isPlainObject(call)) continue
@@ -673,7 +710,16 @@ function validateObservedCallsAndResults({ observedCalls, operationById, toolRes
       )
     }
     const terminal = OPERATION_TERMINAL_STATUSES.includes(op.status)
-    if (!terminal) {
+    const awaitingInputExpected = expectedByOperation.get(operationId)?.operationStatus === 'awaiting_input'
+    const awaitingInputObserved = awaitingInputExpected && op.status === 'awaiting_input'
+    if (awaitingInputObserved) {
+      if (op.outcome !== undefined) {
+        addFailure('operation.outcome_kind', `operation ${operationId} is awaiting_input and must not have an outcome`, {
+          ...base,
+          operationId,
+        })
+      }
+    } else if (!terminal) {
       addFailure('operation.nonterminal', `operation ${operationId} ended in non-terminal status ${JSON.stringify(op.status)}`, { ...base, operationId })
     } else if (!isPlainObject(op.outcome) || op.outcome.kind !== op.status) {
       addFailure(
@@ -780,7 +826,7 @@ function validateObservedCallsAndResults({ observedCalls, operationById, toolRes
     if (op.status !== expected.operationStatus) {
       addFailure(
         'operation.status',
-        `turn call #${callIndex} operation ${op.id} expected terminal ${expected.operationStatus}, observed ${JSON.stringify(op.status)}`,
+        `turn call #${callIndex} operation ${op.id} expected status ${expected.operationStatus}, observed ${JSON.stringify(op.status)}`,
         {
           ...base,
           call: callIndex,
@@ -788,7 +834,7 @@ function validateObservedCallsAndResults({ observedCalls, operationById, toolRes
         }
       )
     }
-    if (isPlainObject(op.outcome) && op.outcome.kind !== expected.operationStatus) {
+    if (OPERATION_TERMINAL_STATUSES.includes(expected.operationStatus) && isPlainObject(op.outcome) && op.outcome.kind !== expected.operationStatus) {
       addFailure(
         'operation.outcome_kind',
         `operation ${op.id} expected outcome kind ${expected.operationStatus}, observed ${JSON.stringify(op.outcome.kind)}`,
@@ -1161,12 +1207,27 @@ function validateWaitsAndInputs({ turn, matched, operationById, callOperationIds
       }
       const count = Math.min(inputWaits.length, expected.waitForms.length)
       for (let index = 0; index < count; index += 1) {
-        if (!isDeepStrictEqual(inputWaits[index].form?.missing, expected.waitForms[index].missing)) {
+        const expectedForm = expected.waitForms[index]
+        if (!isDeepStrictEqual(inputWaits[index].form?.missing, expectedForm.missing)) {
           addFailure(
             'wait.form_mismatch',
-            `turn call #${callIndex} input wait v${index + 1} missing expected ${describe(expected.waitForms[index].missing)}, observed ${describe(inputWaits[index].form?.missing)}`,
+            `turn call #${callIndex} input wait v${index + 1} missing expected ${describe(expectedForm.missing)}, observed ${describe(inputWaits[index].form?.missing)}`,
             { ...base, call: callIndex, operationId: op.id }
           )
+        }
+        if (expectedForm.domains !== undefined) {
+          const problems = validateObservedFormAgainstDomains({
+            missing: expectedForm.missing,
+            domains: expectedForm.domains,
+            form: inputWaits[index].form,
+          })
+          if (problems.length > 0) {
+            addFailure(
+              'wait.form_domains',
+              `turn call #${callIndex} input wait v${index + 1} form schema does not match expected domains: ${problems.join('; ')}`,
+              { ...base, call: callIndex, operationId: op.id, waitId: inputWaits[index].id }
+            )
+          }
         }
       }
     } else if (inputWaits.length > 0) {
@@ -1175,6 +1236,22 @@ function validateWaitsAndInputs({ turn, matched, operationById, callOperationIds
         call: callIndex,
         operationId: op.id,
       })
+    }
+    if (expected.operationStatus === 'awaiting_input') {
+      const targetWait = inputWaits.find((wait) => wait.inputVersion === op.inputVersion)
+      if (targetWait === undefined) {
+        addFailure(
+          'wait.expected_missing',
+          `turn call #${callIndex} expects operation ${op.id} awaiting_input at inputVersion ${describe(op.inputVersion)}, but no matching input wait was observed`,
+          { ...base, call: callIndex, operationId: op.id }
+        )
+      } else if (targetWait.status !== 'open') {
+        addFailure(
+          'wait.status',
+          `turn call #${callIndex} expects an open input wait for awaiting_input operation ${op.id}, observed ${JSON.stringify(targetWait.status)}`,
+          { ...base, call: callIndex, operationId: op.id, waitId: targetWait.id }
+        )
+      }
     }
 
     const actualAttempts = attemptsByOperation.get(op.id) ?? []
@@ -1455,7 +1532,7 @@ function validateApprovalExpectations({ turn, matched, waitsByOperation, base, a
   }
 }
 
-function validateTransport({ expectedCalls, matched, operationById, turn, base, addFailure, hasCode, stats }) {
+function validateTransport({ expectedTurn, expectedCalls, matched, operationById, turn, base, addFailure, hasCode, stats }) {
   const transport = turn.transport
   if (!isPlainObject(transport)) {
     addFailure('trajectory.transport_missing', `turn ${base.turn} is missing the transport observation {requests, approvalBoundaries}`, base)
@@ -1468,6 +1545,18 @@ function validateTransport({ expectedCalls, matched, operationById, turn, base, 
     addFailure('trajectory.malformed', `turn ${base.turn}.transport.approvalBoundaries must be an array`, base)
   }
   stats.requests += requests.length
+  if (Number.isSafeInteger(expectedTurn.maxRequests) && requests.length > expectedTurn.maxRequests) {
+    addFailure(
+      'transport.unexpected_outbound',
+      `turn ${base.turn} observed ${requests.length} business request(s), exceeding maxRequests ${expectedTurn.maxRequests}: ${describe(requests.map((request) => ({ method: request?.method, path: request?.path })))}`,
+      {
+        ...base,
+        actual: requests.length,
+        max: expectedTurn.maxRequests,
+        observedRequests: requests.map((request) => ({ method: request?.method, path: request?.path })),
+      }
+    )
+  }
 
   const validRequests = []
   requests.forEach((request, index) => {

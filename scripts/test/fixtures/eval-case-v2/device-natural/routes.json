@@ -1,0 +1,54 @@
+{
+  "schemaVersion": 2,
+  "fixtureId": "eval-case-v2-device-natural",
+  "clock": { "now": "2026-12-20T02:00:00.000Z" },
+  "resources": {
+    "devices": [{ "id": 1, "sn": "SN-BASE", "type": 1, "state": 0, "description": "基线设备" }]
+  },
+  "routes": [
+    {
+      "id": "add-device",
+      "operation": "insert",
+      "method": "POST",
+      "path": "/device/add",
+      "resource": "devices",
+      "record": {
+        "id": { "generate": "increment", "start": 100 },
+        "sn": { "from": "body", "name": "sn", "type": "string", "required": true },
+        "type": { "from": "body", "name": "type", "type": "integer", "required": true },
+        "state": { "from": "body", "name": "state", "type": "integer", "required": true },
+        "description": { "from": "body", "name": "description", "type": "string", "required": true }
+      },
+      "unique": ["id", "sn"],
+      "response": {
+        "status": 201,
+        "body": { "error": 0, "msg": "ok", "result": { "device": { "$record": true }, "serverTime": { "$clock": true } } }
+      }
+    },
+    {
+      "id": "list-device",
+      "operation": "query",
+      "method": "GET",
+      "path": "/device",
+      "resource": "devices",
+      "filter": {
+        "sn": { "field": "sn", "type": "string", "required": false },
+        "type": { "field": "type", "type": "integer", "required": false },
+        "state": { "field": "state", "type": "integer", "required": false },
+        "description": { "field": "description", "type": "string", "required": false }
+      },
+      "pagination": { "pageParam": "current", "sizeParam": "pageSize", "defaultPage": 1, "defaultSize": 20, "maxSize": 200 },
+      "response": {
+        "status": 200,
+        "body": {
+          "error": 0,
+          "result": {
+            "list": { "$items": true },
+            "pagination": { "current": { "$page": true }, "pageSize": { "$pageSize": true }, "total": { "$total": true } },
+            "serverTime": { "$clock": true }
+          }
+        }
+      }
+    }
+  ]
+}

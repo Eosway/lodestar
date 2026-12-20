@@ -1071,8 +1071,8 @@ export function judgeCase({ expect = {}, turns = [], stubCounters = { misses: []
  * 读一条 case 的夹具：先看 `<fixtures>/routes.json`（一 case 一份），再退到 `<fixtures>/<caseId>/routes.json`。
  * v2 文档经共享加载器校验后交给 createStub 的状态引擎；缺少夹具沿用空 v1 路由的旧行为。
  */
-export function loadCaseFixture(fixturesDir, caseId) {
-  const candidates = [join(fixturesDir, 'routes.json'), join(fixturesDir, String(caseId), 'routes.json')]
+export function loadCaseFixture(fixturesDir, caseId, fixtureRef) {
+  const candidates = [join(fixturesDir, 'routes.json'), join(fixturesDir, String(fixtureRef ?? caseId), 'routes.json')]
   const routesPath = candidates.find((candidate) => existsSync(candidate))
   if (routesPath === undefined) return { format: 'v1', value: [], routeCount: 0 }
   const parsed = JSON.parse(readFileSync(routesPath, 'utf8'))

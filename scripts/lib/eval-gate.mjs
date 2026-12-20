@@ -13,6 +13,7 @@ import { isDeepStrictEqual } from 'node:util'
 
 import { createStub } from './eval-stub.mjs'
 import { prepareFixtureDocument } from './eval-fixture.mjs'
+import { validateDomainConstraints, validateObservedFormAgainstDomains } from './eval-domains.mjs'
 import {
   createConversation,
   decideWait,
@@ -43,24 +44,6 @@ export const NATURAL_MISSING_ARGS_GATE = 'natural-missing-args'
 export const GATE_REPEATS = { fast: 3, full: 5 }
 export const MAX_INFRA_RETRIES = 1
 
-const CONSTRAINT_KEYS = new Set([
-  'type',
-  'enum',
-  'minimum',
-  'maximum',
-  'exclusiveMinimum',
-  'exclusiveMaximum',
-  'multipleOf',
-  'minLength',
-  'maxLength',
-  'pattern',
-  'format',
-  'minItems',
-  'maxItems',
-  'uniqueItems',
-  'items',
-])
-const SCALAR_TYPES = new Set(['string', 'number', 'integer', 'boolean', 'null', 'array', 'object'])
 const STUB_ENV_NAMES = [
   'LODESTAR_EVAL_STUB',
   'LODESTAR_EVAL_GATE_STUB',
@@ -162,38 +145,9 @@ export function validateNaturalMissingArgsSpec(spec) {
           add(`naturalMissingArgs.domains.${key}`, '必须是 schema 约束子集对象')
           continue
         }
-        for (const [constraint, value] of Object.entries(domain)) {
-          const path = `naturalMissingArgs.domains.${key}.${constraint}`
-          if (!CONSTRAINT_KEYS.has(constraint)) {
-            add(path, `不支持的 schema 约束键（允许：${[...CONSTRAINT_KEYS].join(', ')}）`)
-            continue
-          }
-          if (constraint === 'type') {
-            if (
-              !(typeof value === 'string' && SCALAR_TYPES.has(value)) &&
-              !(Array.isArray(value) && value.length > 0 && value.every((item) => typeof item === 'string' && SCALAR_TYPES.has(item)))
-            ) {
-              add(path, 'type 必须是合法标量类型字符串或类型数组')
-            }
-          } else if (constraint === 'enum') {
-            if (!Array.isArray(value) || value.length === 0 || !value.every(isScalar)) add(path, 'enum 必须是非空格量数组')
-          } else if (constraint === 'minLength' || constraint === 'maxLength' || constraint === 'minItems' || constraint === 'maxItems') {
-            if (!Number.isInteger(value) || value < 0) add(path, `${constraint} 必须是非负整数`)
-          } else if (
-            constraint === 'minimum' ||
-            constraint === 'maximum' ||
-            constraint === 'exclusiveMinimum' ||
-            constraint === 'exclusiveMaximum' ||
-            constraint === 'multipleOf'
-          ) {
-            if (typeof value !== 'number' || !Number.isFinite(value)) add(path, `${constraint} 必须是有限 number`)
-          } else if (constraint === 'pattern' || constraint === 'format') {
-            if (typeof value !== 'string') add(path, `${constraint} 必须是字符串`)
-          } else if (constraint === 'uniqueItems') {
-            if (typeof value !== 'boolean') add(path, 'uniqueItems 必须是 boolean')
-          } else if (constraint === 'items') {
-            if (!isPlainObject(value)) add(path, 'items 必须是对象')
-          }
+        for (const problem of validateDomainConstraints(domain)) {
+          const path = problem.constraint === null ? `naturalMissingArgs.domains.${key}` : `naturalMissingArgs.domains.${key}.${problem.constraint}`
+          add(path, problem.reason)
         }
       }
     }
@@ -1203,34 +1157,8 @@ export function evaluateNaturalGateAssertions({
       isDeepStrictEqual(fieldPaths, missing),
       `expected=${JSON.stringify(missing)}, actual=${JSON.stringify(fieldPaths)}`
     )
-    let schemaAligned = fields.length === missing.length
-    const schemaDetails = []
-    for (let index = 0; index < missing.length; index += 1) {
-      const path = missing[index]
-      const field = fields[index]
-      const domain = gate.domains[path]
-      if (!isPlainObject(field) || field.path !== path || field.required !== true || !isPlainObject(field.schema) || !isPlainObject(domain)) {
-        schemaAligned = false
-        schemaDetails.push(`${path}: field/domain missing`)
-        continue
-      }
-      if (domain.type !== undefined && !isDeepStrictEqual(field.schema.type, domain.type)) {
-        schemaAligned = false
-        schemaDetails.push(`${path}.type mismatch`)
-      }
-      if (domain.enum !== undefined && !isDeepStrictEqual(field.schema.enum, domain.enum)) {
-        schemaAligned = false
-        schemaDetails.push(`${path}.enum mismatch`)
-      }
-      for (const [key, value] of Object.entries(domain)) {
-        if (key === 'type' || key === 'enum') continue
-        if (Object.prototype.hasOwnProperty.call(field.schema, key) && !isDeepStrictEqual(field.schema[key], value)) {
-          schemaAligned = false
-          schemaDetails.push(`${path}.${key} mismatch`)
-        }
-      }
-    }
-    assert(`${label}form-schema-aligns-domains`, schemaAligned, schemaDetails.join('; ') || 'ok')
+    const schemaProblems = validateObservedFormAgainstDomains({ missing, domains: gate.domains, form: wait?.form })
+    assert(`${label}form-schema-aligns-domains`, schemaProblems.length === 0, schemaProblems.join('; ') || 'ok')
   }
 
   if (!usesLifecycle) {

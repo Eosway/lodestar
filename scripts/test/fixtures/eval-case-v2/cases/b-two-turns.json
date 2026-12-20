@@ -1,0 +1,42 @@
+{
+  "schemaVersion": 2,
+  "id": "b-two-turns",
+  "group": "B",
+  "layer": "l2",
+  "fixture": "device-natural",
+  "turns": [{ "input": "查询序列号 SN-BASE 的设备台账。" }, { "input": "再查询序列号 SN-MISSING 的设备台账。" }],
+  "expectation": {
+    "schemaVersion": 2,
+    "runStatus": "completed",
+    "turns": [
+      {
+        "runStatus": "completed",
+        "calls": [
+          {
+            "toolName": "device.list",
+            "toolKind": "business.query",
+            "provided": { "sn": "SN-BASE", "current": 1, "pageSize": 20 },
+            "effectiveArgs": { "sn": "SN-BASE", "current": 1, "pageSize": 20 },
+            "operationStatus": "succeeded",
+            "outbound": true,
+            "request": { "method": "GET", "path": "/device" }
+          }
+        ]
+      },
+      {
+        "runStatus": "completed",
+        "calls": [
+          {
+            "toolName": "device.list",
+            "toolKind": "business.query",
+            "provided": { "sn": "SN-MISSING", "current": 1, "pageSize": 20 },
+            "effectiveArgs": { "sn": "SN-MISSING", "current": 1, "pageSize": 20 },
+            "operationStatus": "succeeded",
+            "outbound": true,
+            "request": { "method": "GET", "path": "/device" }
+          }
+        ]
+      }
+    ]
+  }
+}

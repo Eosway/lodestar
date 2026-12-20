@@ -22,6 +22,7 @@ import { NATURAL_MISSING_ARGS_GATE, checkNaturalGateEnvironment, createEvidenceR
 import { looksLikeFixtureDocument, validateFixtureV2 } from './lib/eval-fixture.mjs'
 import { OFFLINE_EVIDENCE_ROOT_RELATIVE } from './lib/eval-evidence-v2.mjs'
 import { getL3Profile } from './lib/eval-l3.mjs'
+import { runSuiteV2, summarizeCaseMetas, validateCaseV2Document } from './lib/eval-case-v2.mjs'
 
 /** `group` 是对照组的维度：A 基础、B 上下文、C 写操作、D 异常、E 留出集。 */
 export const CASE_GROUPS = ['A', 'B', 'C', 'D', 'E']
@@ -242,7 +243,7 @@ function checkRoutesFile(routesPath, label, add) {
     parsed = JSON.parse(readFileSync(routesPath, 'utf8'))
   } catch (error) {
     add('fixtures', `routes.json 不是合法 JSON（${describe(error)}）：${routesPath}`)
-    return { errors: [], routeCount: 0 }
+    return { errors: [], routeCount: 0, v1Routes: 0, v2Routes: 0, resources: 0, resourceRecords: 0 }
   }
 
   if (looksLikeFixtureDocument(parsed)) {
@@ -252,13 +253,18 @@ function checkRoutesFile(routesPath, label, add) {
       const key = issue.path === '$' ? 'fixture' : issue.path.startsWith('$.') ? issue.path.slice(2) : issue.path
       add(`${label}${key}`, issue.message)
     }
-    return { routeCount: Array.isArray(parsed.routes) ? parsed.routes.length : 0 }
+    const routeCount = Array.isArray(parsed.routes) ? parsed.routes.length : 0
+    const resources = isPlainObject(parsed.resources) ? Object.keys(parsed.resources).length : 0
+    const resourceRecords = isPlainObject(parsed.resources)
+      ? Object.values(parsed.resources).reduce((total, list) => total + (Array.isArray(list) ? list.length : 0), 0)
+      : 0
+    return { routeCount, v1Routes: 0, v2Routes: routeCount, resources, resourceRecords }
   }
 
   const routes = Array.isArray(parsed) ? parsed : parsed?.routes
   if (!Array.isArray(routes)) {
     add('fixtures', 'routes.json 顶层必须是数组或 { routes: [...] }')
-    return { errors: [], routeCount: 0 }
+    return { errors: [], routeCount: 0, v1Routes: 0, v2Routes: 0, resources: 0, resourceRecords: 0 }
   }
 
   routes.forEach((route, index) => {
@@ -304,7 +310,7 @@ function checkRoutesFile(routesPath, label, add) {
     }
   })
 
-  return { routeCount: routes.length }
+  return { routeCount: routes.length, v1Routes: routes.length, v2Routes: 0, resources: 0, resourceRecords: 0 }
 }
 
 /**
@@ -317,33 +323,51 @@ function checkRoutesFile(routesPath, label, add) {
  * 按 case 布局下缺哪条 case 的夹具就报哪条：缺夹具的 case 会以空夹具跑，得到一堆 `fixture_missing`，
  * 那是**跑起来以后**才发现的浪费，lint 阶段就该拦。
  */
-function checkFixtures(fixturesDir, caseIds = []) {
+function checkFixtures(fixturesDir, targets = []) {
   const errors = []
   const add = (key, reason) => errors.push({ file: 'fixtures', key, reason })
+  const emptyStats = { routeCount: 0, v1Routes: 0, v2Routes: 0, resources: 0, resourceRecords: 0, fixtureFiles: 0 }
 
   if (!existsSync(fixturesDir) || !statSync(fixturesDir).isDirectory()) {
     add('fixtures', `目录不存在：${fixturesDir}`)
-    return { errors, routeCount: 0 }
+    return { errors, ...emptyStats }
   }
 
   const routesPath = join(fixturesDir, 'routes.json')
   if (existsSync(routesPath)) {
     // checkRoutesFile 通过 add 回调把错误写进同一个 errors 数组，只回报 routeCount。
     const single = checkRoutesFile(routesPath, '', add)
-    return { errors, routeCount: single.routeCount }
+    return {
+      errors,
+      routeCount: single.routeCount,
+      v1Routes: single.v1Routes,
+      v2Routes: single.v2Routes,
+      resources: single.resources,
+      resourceRecords: single.resourceRecords,
+      fixtureFiles: 1,
+    }
   }
 
-  let routeCount = 0
-  for (const caseId of caseIds) {
-    const caseRoutesPath = join(fixturesDir, caseId, 'routes.json')
+  const totals = { ...emptyStats }
+  const seen = new Set()
+  for (const target of targets) {
+    const key = typeof target === 'string' ? target : target?.key
+    if (typeof key !== 'string' || key.length === 0 || seen.has(key)) continue
+    seen.add(key)
+    const caseRoutesPath = join(fixturesDir, key, 'routes.json')
     if (!existsSync(caseRoutesPath)) {
-      add(`${caseId}.routes`, `缺少夹具：${caseRoutesPath}`)
+      add(`${key}.routes`, `缺少夹具：${caseRoutesPath}`)
       continue
     }
-    const result = checkRoutesFile(caseRoutesPath, `${caseId}.`, add)
-    routeCount += result.routeCount
+    const result = checkRoutesFile(caseRoutesPath, `${key}.`, add)
+    totals.fixtureFiles += 1
+    totals.routeCount += result.routeCount
+    totals.v1Routes += result.v1Routes
+    totals.v2Routes += result.v2Routes
+    totals.resources += result.resources
+    totals.resourceRecords += result.resourceRecords
   }
-  return { errors, routeCount }
+  return { errors, ...totals }
 }
 
 /**
@@ -353,7 +377,7 @@ function checkFixtures(fixturesDir, caseIds = []) {
  *
  * @param {{casesDir: string, fixturesDir?: string}} options
  *   `fixturesDir` 缺省为 `<casesDir>/../fixtures`。
- * @returns {{errors: Array<{file: string, key: string, reason: string}>, caseCount: number, fixtureCount: number}}
+ * @returns {{errors: Array<{file: string, key: string, reason: string}>, caseCount: number, fixtureCount: number, summary: object}}
  */
 export function lintCases({ casesDir, fixturesDir }) {
   const errors = []
@@ -362,7 +386,7 @@ export function lintCases({ casesDir, fixturesDir }) {
 
   if (!existsSync(resolvedCases) || !statSync(resolvedCases).isDirectory()) {
     errors.push({ file: 'cases', key: 'dir', reason: `目录不存在：${resolvedCases}` })
-    return { errors, caseCount: 0, fixtureCount: 0 }
+    return { errors, caseCount: 0, fixtureCount: 0, summary: summarizeCaseMetas([], {}) }
   }
 
   const files = readdirSync(resolvedCases)
@@ -373,23 +397,58 @@ export function lintCases({ casesDir, fixturesDir }) {
   }
 
   const seenIds = new Map()
+  const metas = []
   for (const fileName of files) {
     const raw = readFileSync(join(resolvedCases, fileName), 'utf8')
-    errors.push(...checkCase(fileName, raw, seenIds))
+    const baseId = fileName.replace(/\.json$/, '')
+    let parsed
+    try {
+      parsed = JSON.parse(raw)
+    } catch {
+      errors.push(...checkCase(fileName, raw, seenIds))
+      metas.push({ version: 'v1', id: baseId, holdout: false, gate: null, fixture: null })
+      continue
+    }
+    if (isPlainObject(parsed) && Object.prototype.hasOwnProperty.call(parsed, 'schemaVersion')) {
+      const result = validateCaseV2Document(parsed, {
+        fileName,
+        seenIds,
+        groups: CASE_GROUPS,
+        actionTriggers: ACTION_TRIGGERS,
+        actionDecisions: ACTION_DECISIONS,
+      })
+      errors.push(...result.errors)
+      metas.push(result.meta)
+    } else {
+      errors.push(...checkCase(fileName, raw, seenIds))
+      metas.push({
+        version: 'v1',
+        id: isPlainObject(parsed) && typeof parsed.id === 'string' ? parsed.id : baseId,
+        holdout: isPlainObject(parsed) && parsed.holdout === true,
+        gate: isPlainObject(parsed) && typeof parsed.gate === 'string' ? parsed.gate : null,
+        fixture: null,
+      })
+    }
   }
 
   const fixtureResult = checkFixtures(
     resolvedFixtures,
-    files.map((name) => name.replace(/\.json$/, ''))
+    metas.map((meta) => ({ key: meta.version === 'v2' ? (meta.fixture ?? meta.id) : meta.id }))
   )
   errors.push(...fixtureResult.errors)
 
-  return { errors, caseCount: files.length, fixtureCount: fixtureResult.routeCount }
+  return {
+    errors,
+    caseCount: files.length,
+    fixtureCount: fixtureResult.routeCount,
+    summary: summarizeCaseMetas(metas, fixtureResult),
+  }
 }
 
 const USAGE = [
   '用法：',
   '  node scripts/eval.mjs --lint --cases <dir> [--fixtures <dir>]',
+  '  --summary     与 --lint 搭配：对纯 v1 目录也打印分类/计数摘要（含任一 v2 case 时默认打印）',
   '  node scripts/eval.mjs --fast --cases <dir> [--only a,b] [--repeat n] [--concurrency n] [--no-clean] [--evidence-run-id id]',
   '  --lint        只做静态校验，不连网、不读 capset',
   '  --fast        真机跑批：跑非 holdout 的 case；普通 case 缺省 1 次，natural-missing-args 门禁用例每例固定 3 次',
@@ -403,6 +462,7 @@ const USAGE = [
   '  --evidence-run-id  natural 门禁证据目录名（^[a-z0-9][a-z0-9._-]{0,63}$；缺省自动生成）',
   '  node scripts/eval.mjs harness  [--evidence-root <dir>]  离线 L1/L2 回环矩阵（真实 server，无真实模型/外网）',
   '  node scripts/eval.mjs harness --plan fast|full  只打印 L3 配置/阈值，不发请求',
+  '  node scripts/eval.mjs cases-v2 --cases <dir> [--fixtures <dir>] [--only a,b] [--capset <dir>]  离线 v2 case 逐轮适配（scripted model，无真实模型/外网）',
 ].join('\n')
 
 function readFlag(argv, name) {
@@ -590,6 +650,37 @@ async function runCli({ argv, casesDir, fixturesDir }) {
 }
 
 export async function main(argv = process.argv.slice(2)) {
+  if (argv[0] === 'cases-v2') {
+    const casesDir = readFlag(argv, '--cases')
+    if (casesDir === undefined) {
+      console.error('cases-v2 requires --cases <dir>')
+      return 2
+    }
+    try {
+      const summary = await runSuiteV2({
+        casesDir,
+        fixturesDir: readFlag(argv, '--fixtures'),
+        only: readFlag(argv, '--only'),
+        capsetDir: readFlag(argv, '--capset'),
+        evidenceRoot: readFlag(argv, '--evidence-root'),
+      })
+      for (const result of summary.results) {
+        const detail =
+          result.error !== null && result.error !== undefined
+            ? `error=${result.error}`
+            : result.failures.length > 0
+              ? `failures=${result.failures.map((item) => item.code).join(',')}`
+              : ''
+        console.log(`${result.passed ? 'ok' : 'FAIL'} ${result.layer} ${result.id} verdict=${result.summary} ${detail}`.trim())
+      }
+      console.log(`cases-v2: total=${summary.total} passed=${summary.passed} failed=${summary.failed} skipped=${summary.skipped}`)
+      return summary.failed === 0 ? 0 : 1
+    } catch (error) {
+      console.error(error instanceof Error ? error.message : String(error))
+      return 1
+    }
+  }
+
   if (argv[0] === 'harness') {
     if (argv.includes('--plan')) {
       const planMode = readFlag(argv, '--plan')
@@ -636,7 +727,7 @@ export async function main(argv = process.argv.slice(2)) {
 
   if (fast || full) return runCli({ argv, casesDir, fixturesDir })
 
-  const { errors, caseCount, fixtureCount } = lintCases({ casesDir, fixturesDir })
+  const { errors, caseCount, fixtureCount, summary } = lintCases({ casesDir, fixturesDir })
   if (errors.length > 0) {
     for (const error of errors) console.error(`case ${error.file}: ${error.key}: ${error.reason}`)
     console.error(`eval lint failed: ${errors.length} 个问题（${caseCount} cases）`)
@@ -644,6 +735,9 @@ export async function main(argv = process.argv.slice(2)) {
   }
 
   console.log(`eval lint ok: ${caseCount} cases, ${fixtureCount} fixtures`)
+  if (summary.versions.v2 > 0 || argv.includes('--summary')) {
+    console.log(`eval lint summary: ${JSON.stringify(summary)}`)
+  }
   return 0
 }
 

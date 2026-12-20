@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -338,6 +338,7 @@ test('eval CLI lint and harness --plan load without dist dependencies in an isol
   for (const entry of evalTestFiles) copyFileSync(join(REPO_ROOT, 'scripts', 'test', entry), join(isolated, 'scripts', 'test', entry))
   copyFileSync(join(REPO_ROOT, 'scripts', 'test', 'eval-runner.live.mjs'), join(isolated, 'scripts', 'test', 'eval-runner.live.mjs'))
   copyFileSync(join(REPO_ROOT, 'scripts', 'test', 'fixtures', 'fake-server-fails.mjs'), join(isolated, 'scripts', 'test', 'fixtures', 'fake-server-fails.mjs'))
+  cpSync(join(REPO_ROOT, 'scripts', 'test', 'fixtures', 'eval-case-v2'), join(isolated, 'scripts', 'test', 'fixtures', 'eval-case-v2'), { recursive: true })
   // 隔离树故意不包含 apps/、packages/ 或 node_modules；只有真正执行矩阵时才会去解析 dist。
   writeFileSync(join(isolated, 'cases', 'node-dist-free.json'), JSON.stringify({ id: 'node-dist-free', group: 'A', turns: [{ input: 'hello' }], expect: {} }))
   writeFileSync(

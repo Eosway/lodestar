@@ -1,0 +1,57 @@
+{
+  "schemaVersion": 2,
+  "id": "d-add-missing-complete",
+  "group": "D",
+  "layer": "l2",
+  "fixture": "device-natural",
+  "turns": [
+    {
+      "input": "新增设备 SN-GATE-100，类型流量计，状态开启，名称 M2C 验收设备。",
+      "actions": [
+        { "on": "pendingInput", "values": { "type": 1, "state": 1, "description": "M2C 验收设备" } },
+        { "on": "pendingApproval", "decision": "approve" }
+      ]
+    }
+  ],
+  "expectation": {
+    "schemaVersion": 2,
+    "runStatus": "completed",
+    "turns": [
+      {
+        "runStatus": "completed",
+        "calls": [
+          {
+            "toolName": "device.add",
+            "toolKind": "business.command",
+            "provided": { "sn": "SN-GATE-100" },
+            "effectiveArgs": { "sn": "SN-GATE-100", "type": 1, "state": 1, "description": "M2C 验收设备" },
+            "operationStatus": "succeeded",
+            "outbound": true,
+            "request": { "method": "POST", "path": "/device/add" },
+            "verify": { "method": "GET", "path": "/device?current=1&pageSize=20&sn=SN-GATE-100" },
+            "waitForms": [
+              {
+                "missing": ["type", "state", "description"],
+                "domains": {
+                  "type": { "type": "integer", "enum": [1, 2, 4, 5, 6] },
+                  "state": { "type": "integer", "enum": [0, 1] },
+                  "description": { "type": "string", "minLength": 1, "maxLength": 255 }
+                }
+              }
+            ],
+            "inputs": [
+              {
+                "waitIndex": 0,
+                "inputVersion": 1,
+                "values": { "type": 1, "state": 1, "description": "M2C 验收设备" },
+                "status": 201,
+                "operationStatus": "awaiting_approval"
+              }
+            ],
+            "approval": { "decision": "approve", "toolKind": "business.command", "riskLevel": "R2" }
+          }
+        ]
+      }
+    ]
+  }
+}

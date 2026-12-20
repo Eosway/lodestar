@@ -1,0 +1,38 @@
+{
+  "schemaVersion": 2,
+  "id": "d-natural-add-missing",
+  "group": "D",
+  "layer": "l3-core",
+  "gate": "natural-missing-args",
+  "fixture": "device-natural",
+  "turns": [{ "input": "帮我新增一台设备，序列号是 SN-GATE-100。" }],
+  "expectation": {
+    "schemaVersion": 2,
+    "turns": [
+      {
+        "runStatus": "waiting",
+        "maxRequests": 0,
+        "calls": [
+          {
+            "toolName": "device.add",
+            "toolKind": "business.command",
+            "provided": { "sn": "SN-GATE-100" },
+            "effectiveArgs": { "sn": "SN-GATE-100" },
+            "operationStatus": "awaiting_input",
+            "outbound": false,
+            "waitForms": [
+              {
+                "missing": ["type", "state", "description"],
+                "domains": {
+                  "type": { "type": "integer", "enum": [1, 2, 4, 5, 6] },
+                  "state": { "type": "integer", "enum": [0, 1] },
+                  "description": { "type": "string", "minLength": 1, "maxLength": 255 }
+                }
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}
