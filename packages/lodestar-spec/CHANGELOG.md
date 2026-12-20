@@ -1,5 +1,44 @@
 # Changelog
 
+## [0.4.1](https://github.com/Eosway/lodestar/compare/lodestar-spec@0.4.0...lodestar-spec@0.4.1) (2026-12-20)
+
+_`@eosway/lodestar-spec` 0.4.1 freezes the runtime v0.4.1 UI and wait contracts: it retires the legacy `ui.navigate` kinds and views in favour of three UI command kinds and issued views, extends `TransientDeltaFrame` to four variants, adds canonical `toolCallId` linkage and validated `enumLabels`, and separates missing inputs from structured validation errors. It ships in the lockstep six-package release and requires matching runtime, client and Vue upgrades; legacy protocol aliases are not provided._
+
+**中文摘要**：`@eosway/lodestar-spec` 0.4.1 冻结运行时 v0.4.1 的 UI 与等待契约：以三类 UI 命令种类和 issued 视图替换旧 `ui.navigate` 种类与视图，将 `TransientDeltaFrame` 扩为四成员，增加规范 `toolCallId` 关联与受校验的 `enumLabels`，并区分缺失输入和结构化校验错误。本包随六包同步发布，需与 runtime、client、Vue 配套升级，不提供旧协议别名。
+
+### ⚠ BREAKING CHANGES
+
+- **retire the legacy navigation kinds, event and view types**: `ToolKind` no longer accepts `ui.navigate`; use `ui.location`, `ui.target` or `ui.notice`. The durable `ui.navigate` event and `UiNavigateView`/`UiNavigatePayload` exports are removed; `RUN_EVENT_TYPES` replaces them with `ui.navigate.issued` and the new issued views. `TransientDeltaFrame` now requires consumers to handle all four variants: `message.delta`, `tool.call.generated`, `ui.highlight.issued` and `ui.toast.issued` ([bb9a79c](https://github.com/Eosway/lodestar/commit/bb9a79c28ae1fe5932c8cc1ed1ebe61bd60404c9))
+- **replace the input receipt and validation-error shape**: `InputSubmissionView.validationErrors` is removed. Field-level validation failures are reported as HTTP 400 `invalid_wait_input` with structured `details` described by the exported `InvalidWaitInputDetails` type; a 201 `InputSubmissionView` carries only `missing` for valid values that still need input ([bb9a79c](https://github.com/Eosway/lodestar/commit/bb9a79c28ae1fe5932c8cc1ed1ebe61bd60404c9), [32ad6fd](https://github.com/Eosway/lodestar/commit/32ad6fdc47cb375e6ba086ece52ae7006a6e91ea))
+
+### Features
+
+- add the typed `UiNavigateIssuedView`, `UiHighlightIssuedView` and `UiToastIssuedView` payloads, the three `ui.location`/`ui.target`/`ui.notice` kinds, and the four-member `TransientDeltaFrame` union for durable and transient runtime channels ([bb9a79c](https://github.com/Eosway/lodestar/commit/bb9a79c28ae1fe5932c8cc1ed1ebe61bd60404c9))
+- add optional `toolCallId` linkage to `OperationView`, `AssistantToolCallView`, completed-message tool-call summaries and issued UI views; it identifies the canonical server tool call for display binding and does not participate in authority, idempotency or proof ([bb9a79c](https://github.com/Eosway/lodestar/commit/bb9a79c28ae1fe5932c8cc1ed1ebe61bd60404c9))
+- add optional `InputSchemaFieldView.enumLabels` for validated, display-only enum labels with own scalar keys, prototype-safe copies, text bounds and a shared 6 KiB projection budget ([bb9a79c](https://github.com/Eosway/lodestar/commit/bb9a79c28ae1fe5932c8cc1ed1ebe61bd60404c9))
+
+### Bug Fixes
+
+- keep enum labels out of model-visible schemas while retaining them for human-facing wait and capability views ([89e809b](https://github.com/Eosway/lodestar/commit/89e809bc173ee7d77f5dd76df9cdfb845f335c71))
+- report missing required inputs separately from structured validation errors, including nested-field missing paths and field errors with safe JSON Pointer paths ([32ad6fd](https://github.com/Eosway/lodestar/commit/32ad6fdc47cb375e6ba086ece52ae7006a6e91ea))
+
+### Release notes and migration
+
+- **Mixed 0.4.0 / 0.4.1 clients are not compatible**: the 0.4.1 kernel retires the legacy durable `ui.navigate` event and its DTO/callback surface. Upgrade `@eosway/lodestar-spec`, `@eosway/lodestar-runtime`, `@eosway/lodestar-client` and `@eosway/lodestar-vue` as one batch; a 0.4.0 panel is incompatible with a 0.4.1 kernel. Keep the kernel on 0.4.0 or move the panel with the consumer follow-up `v41-panel-consumes-041`; no legacy protocol alias or compatibility switch is provided.
+- **UI `issued` is not a page acknowledgement**: `ui.navigate.issued` means the server has decided and published the command; Operation `succeeded` does not mean a page opened. Durable navigate events are not replayed as live navigation, while `ui.highlight.issued` and `ui.toast.issued` are transient, are never replayed, and fail closed when no online consumer can receive them. Vue command callbacks fire only for live commands after `stream-ready` and are idempotent per `operationId`; client consumers must handle all four transient frame variants.
+- **N7 conversation-scoped runs require an idempotency key**: a run-submission request carrying `conversationId` must include `Idempotency-Key`; a missing key is rejected with HTTP 400 `invalid_idempotency_key` before any write or enqueue. Replaying the same key and body returns the original receipt, a different body conflicts, and an independent run without `conversationId` may still omit the key.
+- **N3 and wait-input errors are atomic**: the N3 `Idempotency-Key` must equal the bound `operationId`, and a same-key replay returns the original receipt. Any field validation error returns HTTP 400 `invalid_wait_input` with structured `details` (`missing` plus `errors`) without advancing the wait/input version or creating an empty wait; only valid values with missing fields receive a 201 receipt and a new input wait. Error details never echo submitted values.
+- **Database migration**: an existing 0.4.0 SQLite database receives a versioned in-transaction migration on upgrade. The `runtime_operations`, `runtime_waits`, `runtime_audit_log` and `runtime_events` CHECK constraints are rebuilt while preserving old row content and sequence numbers, and `runtime_operations` gains nullable `tool_call_id` plus a partial unique index; historical `ui.navigate` values remain readable but are never written by new code. Stop the service and back up the database, including `-wal`/`-shm` or a `VACUUM INTO` copy, before upgrading; rollback means stopping the service, reverting the whole batch and restoring that backup.
+
+### Known limitations in 0.4.1
+
+- **Automatic context compression is not wired (B-70)**: the persistent compression model, coverage validation and projection exist, but the executor is not included in 0.4.1, so long context returns `CONTEXT_OVERFLOW` instead of being auto-summarized. Do not claim the context-compression goal is complete.
+- **Usage is not included (B-67)**: usage DTOs, accumulation and queries are not implemented in 0.4.1 and are deferred to follow-up work; usage statistics must not be presented as available.
+- **Test-suite governance is deferred (B-76)**: the broad Windows/Node 24 test-suite reliability and test-governance work remains planned for 0.4.2. Only a narrow, test-only timeout stabilization for the final gate is included; B-76 is not claimed fixed.
+- **The real-model L3 gate is partial**: live `fast` passed 12/12 and `full` passed 80/80, but the natural-missing read/add samples prove only the initial natural missing-argument → correct tool → `waiting`/`awaiting_input` with zero transport requests. They are single-turn samples and do not re-verify N3 input supplementation → N2 approval → successful write; that generic downstream lifecycle is covered by the offline `eval:harness` (including L1), not by new live evidence.
+- **One c-alias branch is not live-covered**: in `c-alias-device`, live `fast` 3/3 and `full` 20/20 all took the zero-call direct-answer branch; no sample took the second-turn `device.list` branch, so its real-model stability cannot be judged from this gate.
+- **No real business backend or full UI validation**: the L3 gate ran only the four `l3-core` cases against a controlled stub/recording gateway, not a real business backend, and does not prove real backend data side effects. Legacy `eval:fast`/`eval:full`, real browser/Vue panel behavior and other case families were not run in this gate.
+
 ## [0.4.0](https://github.com/Eosway/lodestar/compare/lodestar-spec@0.3.8...lodestar-spec@0.4.0) (2026-12-18)
 
 _`@eosway/lodestar-spec` 0.4.0 replaces the legacy task and SSE vocabulary with the runtime v0.4 contract: six-state runs, ten-state operations, waits, decisions, input submissions, durable session entries and v2 run events. It adds the W6 product conversation and capability-catalog DTOs, `OPERATION_OUTCOME_UNKNOWN` and the optional `businessFailure` binding declaration. It ships as part of the lockstep v0.4.0 release (runtime refactor W0–W5e, W6 product conversation surface and B-69 redacted-delta chunking)._

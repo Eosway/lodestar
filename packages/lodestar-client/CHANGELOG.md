@@ -1,17 +1,43 @@
 # Changelog
 
-## Unreleased
+## [0.4.1](https://github.com/Eosway/lodestar/compare/lodestar-client@0.4.0...lodestar-client@0.4.1) (2026-12-20)
+
+_`@eosway/lodestar-client` 0.4.1 adopts the runtime v0.4.1 streams and UI command callbacks: it replaces the legacy navigation DTOs with issued views, strictly parses the four-member transient delta union and stream control markers, exposes validated display-only enum labels, and requires idempotency keys for conversation-scoped run submission. It ships in the lockstep six-package release and requires matching spec and runtime packages._
+
+**中文摘要**：`@eosway/lodestar-client` 0.4.1 采用运行时 v0.4.1 流与 UI 命令回调：以 issued 视图替换旧导航 DTO，严格解析四成员瞬态增量并分离 stream-ready 控制标记，校验仅用于展示的枚举标签，并要求带会话的 run 提交提供幂等键。本包随六包同步发布，需与 spec、runtime 配套升级。
 
 ### ⚠ BREAKING CHANGES
 
-- **replace the legacy navigation surface with v0.4.1 UI issued events**: `UiNavigateView` and `UiNavigatePayload` are removed from every entry point; use `UiNavigateIssuedView`, `UiHighlightIssuedView` and `UiToastIssuedView`. `subscribeEvents.onDelta` receives the four-member transient union `TransientDeltaFrame`, and durable `ui.navigate.issued` arrives through `onEvent`; legacy durable `ui.navigate` is rejected. See README migration/stream-control notes for the required caller changes.
-- **drop `InputSubmissionView.validationErrors`**: 201 input receipts only carry `missing`; field errors arrive as HTTP 400 `invalid_wait_input` with structured `details` inside the response body retained by `LodestarError.details`.
+- **replace the legacy navigation surface with v0.4.1 UI issued events**: `UiNavigateView` and `UiNavigatePayload` are removed from every entry point; use `UiNavigateIssuedView`, `UiHighlightIssuedView` and `UiToastIssuedView`. `subscribeEvents.onDelta` receives the four-member transient union `TransientDeltaFrame`, and durable `ui.navigate.issued` arrives through `onEvent`; legacy durable `ui.navigate` is rejected. See the README migration and stream-control notes for the required caller changes ([d21a25d](https://github.com/Eosway/lodestar/commit/d21a25d8ea9833eace51aef8613d2deb20d0c00c))
+- **drop `InputSubmissionView.validationErrors`**: 201 input receipts only carry `missing`; field errors arrive as HTTP 400 `invalid_wait_input` with structured `details` inside the response body retained by `LodestarError.details` ([d21a25d](https://github.com/Eosway/lodestar/commit/d21a25d8ea9833eace51aef8613d2deb20d0c00c))
+- **require an idempotency key for conversation-scoped run submission**: a run request carrying `conversationId` must include an idempotency key; otherwise the server rejects it with HTTP 400 `invalid_idempotency_key` before any write or enqueue. An independent run without `conversationId` may still omit the key ([d21a25d](https://github.com/Eosway/lodestar/commit/d21a25d8ea9833eace51aef8613d2deb20d0c00c))
 
 ### Features
 
-- parse and strictly guard `message.delta`, `tool.call.generated`, `ui.highlight.issued` and `ui.toast.issued`; malformed known transient frames are diagnosed and dropped without killing the durable stream, unknown event names are ignored, and transient frames never advance cursors
-- deliver the non-persistent `stream-ready` control marker through `onStreamReset` / `onStreamReady` so callers can separate catch-up from live commands
-- preserve and validate N14 `inputSchema.enumLabels` with own scalar keys, safe prototype-free objects and bounded text; keep N3 default guidance on the exact wait `operationId`
+- parse and strictly guard `message.delta`, `tool.call.generated`, `ui.highlight.issued` and `ui.toast.issued`; malformed known transient frames are diagnosed and dropped without killing the durable stream, unknown event names are ignored, and transient frames never advance cursors ([d21a25d](https://github.com/Eosway/lodestar/commit/d21a25d8ea9833eace51aef8613d2deb20d0c00c))
+- deliver the non-persistent `stream-ready` control marker through `onStreamReset` / `onStreamReady` so callers can separate catch-up from live commands ([d21a25d](https://github.com/Eosway/lodestar/commit/d21a25d8ea9833eace51aef8613d2deb20d0c00c))
+- preserve and validate N14 `inputSchema.enumLabels` with own scalar keys, safe prototype-free objects and bounded text; keep N3 default guidance on the exact wait `operationId` ([d21a25d](https://github.com/Eosway/lodestar/commit/d21a25d8ea9833eace51aef8613d2deb20d0c00c))
+
+### Bug Fixes
+
+- ignore blank enum labels while preserving valid labels for display ([5d2c5e9](https://github.com/Eosway/lodestar/commit/5d2c5e9b7b608c58ac7c4afe367ec2bf2cbd42fb))
+
+### Release notes and migration
+
+- **Mixed 0.4.0 / 0.4.1 clients are not compatible**: the 0.4.1 runtime retires the legacy durable `ui.navigate` event and its DTO/callback surface. Upgrade the six packages as one batch; a 0.4.0 panel is incompatible with a 0.4.1 kernel. Keep the kernel on 0.4.0 or move the panel with `v41-panel-consumes-041`; no legacy protocol alias or compatibility switch is provided.
+- **UI `issued` is not a page acknowledgement**: `ui.navigate.issued` means the server has decided and published the command; Operation `succeeded` does not mean a page opened. Durable navigate events are not replayed as live navigation, while `ui.highlight.issued` and `ui.toast.issued` are transient, never replayed, and fail closed without an online consumer. Vue command callbacks fire only for live commands after `stream-ready` and are idempotent per `operationId`; client consumers must handle all four transient frame variants.
+- **N7 conversation-scoped runs require an idempotency key**: a run-submission request carrying `conversationId` must include `Idempotency-Key`; a missing key is rejected with HTTP 400 `invalid_idempotency_key` before any write or enqueue. Replaying the same key and body returns the original receipt, a different body conflicts, and an independent run without `conversationId` may still omit the key.
+- **N3 and wait-input errors are atomic**: the N3 `Idempotency-Key` must equal the bound `operationId`, and a same-key replay returns the original receipt. Any field validation error returns HTTP 400 `invalid_wait_input` with structured `details` (`missing` plus `errors`) without advancing the wait/input version or creating an empty wait; only valid values with missing fields receive a 201 receipt and a new input wait. Error details never echo submitted values.
+- **Database migration**: an existing 0.4.0 SQLite database receives a versioned in-transaction migration on upgrade. The `runtime_operations`, `runtime_waits`, `runtime_audit_log` and `runtime_events` CHECK constraints are rebuilt while preserving old row content and sequence numbers, and `runtime_operations` gains nullable `tool_call_id` plus a partial unique index; historical `ui.navigate` values remain readable but are never written by new code. Back up the database, including `-wal`/`-shm` or a `VACUUM INTO` copy, before upgrading; rollback means stopping the service, reverting the whole batch and restoring that backup.
+
+### Known limitations in 0.4.1
+
+- **Automatic context compression is not wired (B-70)**: the persistent compression model, coverage validation and projection exist, but the executor is not included in 0.4.1, so long context returns `CONTEXT_OVERFLOW` instead of being auto-summarized. Do not claim the context-compression goal is complete.
+- **Usage is not included (B-67)**: usage DTOs, accumulation and queries are not implemented in 0.4.1 and are deferred to follow-up work; usage statistics must not be presented as available.
+- **Test-suite governance is deferred (B-76)**: the broad Windows/Node 24 test-suite reliability and test-governance work remains planned for 0.4.2. Only a narrow, test-only timeout stabilization for the final gate is included; B-76 is not claimed fixed.
+- **The real-model L3 gate is partial**: live `fast` passed 12/12 and `full` passed 80/80, but the natural-missing read/add samples prove only the initial natural missing-argument → correct tool → `waiting`/`awaiting_input` with zero transport requests. They do not re-verify N3 input supplementation → N2 approval → successful write; that generic downstream lifecycle is covered by the offline `eval:harness` (including L1), not by new live evidence.
+- **One c-alias branch is not live-covered**: in `c-alias-device`, live `fast` 3/3 and `full` 20/20 all took the zero-call direct-answer branch; no sample took the second-turn `device.list` branch, so its real-model stability cannot be judged from this gate.
+- **No real business backend or full UI validation**: the L3 gate ran only the four `l3-core` cases against a controlled stub/recording gateway, not a real business backend, and does not prove real backend data side effects. Legacy `eval:fast`/`eval:full`, real browser/Vue panel behavior and other case families were not run in this gate.
 
 ## [0.4.0](https://github.com/Eosway/lodestar/compare/lodestar-client@0.3.8...lodestar-client@0.4.0) (2026-12-18)
 

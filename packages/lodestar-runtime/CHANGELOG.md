@@ -1,5 +1,44 @@
 # Changelog
 
+## [0.4.1](https://github.com/Eosway/lodestar/compare/lodestar-runtime@0.4.0...lodestar-runtime@0.4.1) (2026-12-20)
+
+_`@eosway/lodestar-runtime` 0.4.1 delivers the server-side execution of the v0.4.1 UI and progress contracts: validated UI command drafts are issued through a fail-closed sink, canonical `tool.call.generated` progress identifies tool calls without exposing inputs or results, and input validation reports structured field errors separately from missing inputs. Display-only enum labels are kept out of model-visible schemas._
+
+**中文摘要**：`@eosway/lodestar-runtime` 0.4.1 交付运行时 v0.4.1 的 UI 与调用进度契约：经校验的 UI 命令草案通过失败关闭的 sink 发出，规范 `tool.call.generated` 进度仅标识工具调用而不暴露入参或结果，输入校验将结构化字段错误与缺失输入分通道返回，并使仅展示的枚举标签不进入模型可见 schema。
+
+### ⚠ BREAKING CHANGES
+
+- **retire the legacy `ui.navigate` tool kind and event**: `ToolKind` accepts `ui.location`, `ui.target` and `ui.notice`; `ui.navigate` is no longer a valid kind. Issued UI commands produce durable `ui.navigate.issued` or transient `ui.highlight.issued`/`ui.toast.issued` frames instead of the removed durable `ui.navigate` event ([bb9a79c](https://github.com/Eosway/lodestar/commit/bb9a79c28ae1fe5932c8cc1ed1ebe61bd60404c9))
+- **replace the public `InputCheck` failure shape**: an invalid input now returns `{ ok: false, errors: readonly { path: string; message: string; keyword?: string }[]; missing: readonly string[] }` instead of `errors: string[]` with optional `missing`. Missing inputs and field validation errors are separate channels ([ab400c7](https://github.com/Eosway/lodestar/commit/ab400c7daa61ad9768789ef92bc675f6345c991b), [32ad6fd](https://github.com/Eosway/lodestar/commit/32ad6fdc47cb375e6ba086ece52ae7006a6e91ea))
+
+### Features
+
+- add validated `UiCommandDraft` construction and the `UiCommandSink` boundary for `ui.location`, `ui.target` and `ui.notice`: unavailable consumers or attempts fail closed as `PRECONDITION_FAILED` with `outbound:false`, and an issued command uses the fixed outcome `命令已发出，实际页面效果未确认` so success never claims a page effect ([db62ecd](https://github.com/Eosway/lodestar/commit/db62ecd3dfdb372e23e3ac488edd3c60b7eeac2b))
+- emit canonical `tool.call.generated` progress at `toolcall_end` with the server-issued opaque `toolCallId`, `attemptId`, `messageId`, index, tool identity and optional title; progress carries no arguments, results or thinking and is never persisted ([a3dc975](https://github.com/Eosway/lodestar/commit/a3dc975f721875aa22b39180deece23f11f1912f))
+- structure input validation errors with safe field paths and messages, and return separate ordered missing-input paths for nested schemas ([ab400c7](https://github.com/Eosway/lodestar/commit/ab400c7daa61ad9768789ef92bc675f6345c991b))
+
+### Bug Fixes
+
+- keep validated enum labels out of model-visible schemas while retaining them for human-facing views ([89e809b](https://github.com/Eosway/lodestar/commit/89e809bc173ee7d77f5dd76df9cdfb845f335c71))
+- separate missing required inputs from validation errors so invalid values do not create an empty input wait ([32ad6fd](https://github.com/Eosway/lodestar/commit/32ad6fdc47cb375e6ba086ece52ae7006a6e91ea))
+
+### Release notes and migration
+
+- **Mixed 0.4.0 / 0.4.1 clients are not compatible**: the 0.4.1 kernel retires the legacy durable `ui.navigate` event and its DTO/callback surface. Upgrade the six packages as one batch; a 0.4.0 panel is incompatible with a 0.4.1 kernel. Keep the kernel on 0.4.0 or move the panel with `v41-panel-consumes-041`; no legacy protocol alias or compatibility switch is provided.
+- **UI `issued` is not a page acknowledgement**: `ui.navigate.issued` means the server has decided and published the command; Operation `succeeded` does not mean a page opened. Durable navigate events are not replayed as live navigation, while `ui.highlight.issued` and `ui.toast.issued` are transient, never replayed, and fail closed without an online consumer. Vue command callbacks fire only for live commands after `stream-ready` and are idempotent per `operationId`; client consumers must handle all four transient frame variants.
+- **N7 conversation-scoped runs require an idempotency key**: a run-submission request carrying `conversationId` must include `Idempotency-Key`; a missing key is rejected with HTTP 400 `invalid_idempotency_key` before any write or enqueue. Replaying the same key and body returns the original receipt, a different body conflicts, and an independent run without `conversationId` may still omit the key.
+- **N3 and wait-input errors are atomic**: the N3 `Idempotency-Key` must equal the bound `operationId`, and a same-key replay returns the original receipt. Any field validation error returns HTTP 400 `invalid_wait_input` with structured `details` (`missing` plus `errors`) without advancing the wait/input version or creating an empty wait; only valid values with missing fields receive a 201 receipt and a new input wait. Error details never echo submitted values.
+- **Database migration**: an existing 0.4.0 SQLite database receives a versioned in-transaction migration on upgrade. The `runtime_operations`, `runtime_waits`, `runtime_audit_log` and `runtime_events` CHECK constraints are rebuilt while preserving old row content and sequence numbers, and `runtime_operations` gains nullable `tool_call_id` plus a partial unique index; historical `ui.navigate` values remain readable but are never written by new code. Stop the service and back up the database, including `-wal`/`-shm` or a `VACUUM INTO` copy, before upgrading; rollback means stopping the service, reverting the whole batch and restoring that backup.
+
+### Known limitations in 0.4.1
+
+- **Automatic context compression is not wired (B-70)**: the persistent compression model, coverage validation and projection exist, but the executor is not included in 0.4.1, so long context returns `CONTEXT_OVERFLOW` instead of being auto-summarized. Do not claim the context-compression goal is complete.
+- **Usage is not included (B-67)**: usage DTOs, accumulation and queries are not implemented in 0.4.1 and are deferred to follow-up work; usage statistics must not be presented as available.
+- **Test-suite governance is deferred (B-76)**: the broad Windows/Node 24 test-suite reliability and test-governance work remains planned for 0.4.2. Only a narrow, test-only timeout stabilization for the final gate is included; B-76 is not claimed fixed.
+- **The real-model L3 gate is partial**: live `fast` passed 12/12 and `full` passed 80/80, but the natural-missing read/add samples prove only the initial natural missing-argument → correct tool → `waiting`/`awaiting_input` with zero transport requests. They are single-turn samples and do not re-verify N3 input supplementation → N2 approval → successful write; that generic downstream lifecycle is covered by the offline `eval:harness` (including L1), not by new live evidence.
+- **One c-alias branch is not live-covered**: in `c-alias-device`, live `fast` 3/3 and `full` 20/20 all took the zero-call direct-answer branch; no sample took the second-turn `device.list` branch, so its real-model stability cannot be judged from this gate.
+- **No real business backend or full UI validation**: the L3 gate ran only the four `l3-core` cases against a controlled stub/recording gateway, not a real business backend, and does not prove real backend data side effects. Legacy `eval:fast`/`eval:full`, real browser/Vue panel behavior and other case families were not run in this gate.
+
 ## [0.4.0](https://github.com/Eosway/lodestar/compare/lodestar-runtime@0.3.8...lodestar-runtime@0.4.0) (2026-12-18)
 
 _`@eosway/lodestar-runtime` 0.4.0 is the runtime refactor release: it replaces legacy agent-loop assembly and the v1 confirmation-token path with a persistent session-entry domain and projection, an `AgentSliceDriver` dispatch port, operation proof v2, governance boundary/eligibility checks and deterministic failure classification, while keeping `runTool` as the only write path. It also upgrades `pi-agent-core` and `pi-ai` to 1.10.0. The lockstep release line adds the W6 product conversation surface in the private host and bindings, and the B-69 redacted-delta chunking fix._
