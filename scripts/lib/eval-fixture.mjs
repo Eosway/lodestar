@@ -359,6 +359,22 @@ export function normalizeFixtureV2(document) {
   }
 }
 
+/**
+ * 共享的 fixture 文件值加载器：根据文档形状选择 v2 校验或 v1 路由数组。
+ * - v2：`looksLikeFixtureDocument(parsed)` 后立即 assertFixtureV2，返回原文档供 createStub 状态引擎消费；
+ * - v1：数组或 `{routes: []}`，原样返回路由数组；
+ * - invalid：其余形状由调用方按各自的旧错误码/文案拒绝，避免 runner/gate 各自复制 v2 分支。
+ */
+export function prepareFixtureDocument(parsed) {
+  if (looksLikeFixtureDocument(parsed)) {
+    assertFixtureV2(parsed)
+    return { format: 'v2', value: parsed, routeCount: parsed.routes.length }
+  }
+  const routes = Array.isArray(parsed) ? parsed : parsed?.routes
+  if (!Array.isArray(routes)) return { format: 'invalid', value: undefined, routeCount: 0 }
+  return { format: 'v1', value: routes, routeCount: routes.length }
+}
+
 function normalizeRoute(route) {
   const parsed = parsePathPattern(route.path)
   const base = {
@@ -509,7 +525,18 @@ function parsePathPattern(pathValue) {
       segments.push({ kind: 'param', name })
     } else {
       if (part.includes(':')) return { problem: '":" is only allowed as the first character of a whole path segment' }
-      segments.push({ kind: 'static', value: part })
+      let decoded
+      try {
+        decoded = decodeURIComponent(part)
+      } catch {
+        return { problem: `static path segment ${JSON.stringify(part)} has invalid percent-encoding` }
+      }
+      if (decoded.length === 0) return { problem: 'must not contain empty path segments' }
+      if (decoded === '.' || decoded === '..') return { problem: `static path segment ${JSON.stringify(part)} must not be . or ..` }
+      if (/[\\/]/.test(decoded)) return { problem: `static path segment ${JSON.stringify(part)} must not contain path separators` }
+      if (/[?#*\s]/.test(decoded)) return { problem: 'must not contain ?, #, *, or whitespace' }
+      if (decoded.includes(':')) return { problem: '":" is only allowed as the first character of a whole path segment' }
+      segments.push({ kind: 'static', value: decoded })
     }
   }
   return { segments, params }

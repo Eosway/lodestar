@@ -12,6 +12,7 @@ import { join, resolve } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 
 import { createStub } from './eval-stub.mjs'
+import { prepareFixtureDocument } from './eval-fixture.mjs'
 import {
   createConversation,
   decideWait,
@@ -1738,27 +1739,37 @@ export function loadNaturalGateRoutes(fixturesDir, caseId) {
   } catch (error) {
     throw naturalGateFixturesError(NATURAL_GATE_FIXTURES_INVALID, `natural gate routes.json unreadable: ${routesPath}: ${String(error?.message ?? error)}`)
   }
-  const routes = Array.isArray(parsed) ? parsed : parsed?.routes
-  if (!Array.isArray(routes) || routes.length === 0) {
+  let prepared
+  try {
+    prepared = prepareFixtureDocument(parsed)
+  } catch (error) {
+    throw naturalGateFixturesError(
+      NATURAL_GATE_FIXTURES_INVALID,
+      `natural gate routes.json invalid fixture document: ${routesPath}: ${String(error?.message ?? error)}`
+    )
+  }
+  if (prepared.format === 'invalid' || prepared.routeCount === 0) {
     throw naturalGateFixturesError(NATURAL_GATE_FIXTURES_INVALID, `natural gate routes.json empty or invalid: ${routesPath}`)
   }
-  for (const [index, route] of routes.entries()) {
-    const valid =
-      isPlainObject(route) &&
-      typeof route.method === 'string' &&
-      /^[A-Za-z]+$/.test(route.method) &&
-      typeof route.path === 'string' &&
-      route.path.startsWith('/') &&
-      isPlainObject(route.response) &&
-      Number.isInteger(route.response.status) &&
-      (route.times === undefined || (Number.isInteger(route.times) && route.times > 0)) &&
-      (route.wildcard === undefined || typeof route.wildcard === 'boolean') &&
-      (route.query === undefined || isPlainObject(route.query))
-    if (!valid) {
-      throw naturalGateFixturesError(NATURAL_GATE_FIXTURES_INVALID, `natural gate routes.json invalid route at index ${index}: ${routesPath}`)
+  if (prepared.format === 'v1') {
+    for (const [index, route] of prepared.value.entries()) {
+      const valid =
+        isPlainObject(route) &&
+        typeof route.method === 'string' &&
+        /^[A-Za-z]+$/.test(route.method) &&
+        typeof route.path === 'string' &&
+        route.path.startsWith('/') &&
+        isPlainObject(route.response) &&
+        Number.isInteger(route.response.status) &&
+        (route.times === undefined || (Number.isInteger(route.times) && route.times > 0)) &&
+        (route.wildcard === undefined || typeof route.wildcard === 'boolean') &&
+        (route.query === undefined || isPlainObject(route.query))
+      if (!valid) {
+        throw naturalGateFixturesError(NATURAL_GATE_FIXTURES_INVALID, `natural gate routes.json invalid route at index ${index}: ${routesPath}`)
+      }
     }
   }
-  return routes
+  return prepared.value
 }
 
 /** natural gate 专用的 stub 构造入口：必须装填真实夹具路由，不能静默退化为空路由。 */

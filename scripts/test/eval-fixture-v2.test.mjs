@@ -2,6 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
+import { request as httpRequest } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -99,6 +100,22 @@ async function requestJson(stub, path, init) {
 
 function jsonBody(method, value) {
   return { method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(value) }
+}
+
+function rawRequest(stub, rawPath, method = 'GET') {
+  return new Promise((resolve, reject) => {
+    const target = new URL(stub.url)
+    const req = httpRequest({ hostname: target.hostname, port: target.port, path: rawPath, method }, (res) => {
+      const chunks = []
+      res.on('data', (chunk) => chunks.push(chunk))
+      res.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8')
+        resolve({ status: res.statusCode, body: text.length === 0 ? undefined : JSON.parse(text) })
+      })
+    })
+    req.on('error', reject)
+    req.end()
+  })
 }
 
 test('V2-fixture: valid document passes and normalizes into independent state', () => {
@@ -476,4 +493,48 @@ test('V2-lint: malformed fixture v2 reports every issue with stable paths instea
   const cli = spawnSync(process.execPath, [EVAL_CLI, '--lint', '--cases', casesDir, '--fixtures', fixturesDir], { encoding: 'utf8' })
   assert.equal(cli.status, 1)
   assert.match(cli.stderr, /unexpectedRoot: unknown field/)
+})
+
+test('V2-path: encoded/Unicode static paths normalize consistently, while dot segments and bad percent are rejected as malformed requests', async (t) => {
+  for (const badPath of ['/device/%ZZ', '/device/../list', '/device/%2e%2e/list', '/device/.']) {
+    const document = makeFixture()
+    document.routes[0].path = badPath
+    const validated = validateFixtureV2(document)
+    assert.equal(validated.ok, false, badPath)
+    assert.ok(
+      validated.issues.some((issue) => issue.path === 'routes[0].path'),
+      `expected routes[0].path issue for ${badPath}: ${JSON.stringify(validated.issues)}`
+    )
+  }
+
+  const document = makeFixture()
+  const cnRoute = structuredClone(document.routes[0])
+  cnRoute.id = 'device.list.cn'
+  cnRoute.path = '/设备/list'
+  const encodedRoute = structuredClone(document.routes[0])
+  encodedRoute.id = 'device.list.encoded'
+  encodedRoute.path = '/devices/%6cist'
+  document.routes.push(cnRoute, encodedRoute)
+  assert.deepEqual(validateFixtureV2(document), { ok: true, issues: [] })
+
+  const stub = await startV2(t, document)
+  const validPaths = [`/${encodeURIComponent('设备')}/list?type=2`, `/${encodeURI('设备')}/list?type=2`, '/设备/list?type=2', '/devices/list?type=2']
+  for (const path of validPaths) {
+    const response = await requestJson(stub, path)
+    assert.equal(response.status, 200, `${path}: ${JSON.stringify(response.body)}`)
+    assert.equal(response.body.error, 0, path)
+    assert.equal(response.body.result.list.length, 2, path)
+  }
+
+  const malformedPaths = ['/device/../device/list?type=2', '/device/.', '/device/%2e%2e/device/list', '/device/%ZZ/list']
+  for (const rawPath of malformedPaths) {
+    const response = await rawRequest(stub, rawPath)
+    assert.equal(response.status, 400, rawPath)
+    assert.equal(response.body.error, 'fixture_invalid_request', rawPath)
+    assert.equal(typeof response.body.reason, 'string', rawPath)
+    assert.ok(response.body.reason.length > 0, rawPath)
+  }
+  const snapshot = stub.snapshot()
+  assert.equal(snapshot.invalidRequests.length, malformedPaths.length)
+  assert.deepEqual(snapshot.misses, [])
 })

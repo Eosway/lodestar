@@ -19,16 +19,12 @@ import {
   sanitizeModelRequestEvidence,
 } from '../lib/eval-evidence-v2.mjs'
 import { computeCapsetDigest, sha256Hex } from '../lib/eval-evidence.mjs'
-import {
-  createOfflineMatrix,
-  runOfflineScenario,
-  DEFAULT_EVAL_CLOCK,
-  DEFAULT_HARNESS_CAPSET_DIR,
-  EVAL_CAPSET_FIXTURE_ID,
-  HARNESS_SCHEMA_VERSION,
-} from '../lib/eval-harness.mjs'
-
 const REPO_ROOT = fileURLToPath(new URL('../..', import.meta.url))
+const HAS_DIST =
+  existsSync(join(REPO_ROOT, 'apps', 'server', 'dist', 'index.js')) &&
+  existsSync(join(REPO_ROOT, 'packages', 'lodestar-runtime', 'dist', 'index.js')) &&
+  existsSync(join(REPO_ROOT, 'packages', 'lodestar-runtime', 'dist', 'node', 'index.js'))
+const DIST_SKIP = HAS_DIST ? false : 'apps/server and lodestar-runtime dist are not built'
 const ALLOWED_ROOT = resolve(REPO_ROOT, OFFLINE_EVIDENCE_ROOT_RELATIVE)
 const CANARY = 'CANARY-evidence-secret-7f3a'
 const HIDDEN_CANARY = 'HIDDEN-reasoning-chain-9b1c'
@@ -232,7 +228,7 @@ test('concurrent evidence run directories are unique and never reuse an existing
   )
 })
 
-test('runtime and prompt metadata digests reflect real dist and system prompt content', (t) => {
+test('runtime and prompt metadata digests reflect real dist and system prompt content', { skip: DIST_SKIP }, (t) => {
   const runtimeSha = computeRuntimeDigest({ cwd: REPO_ROOT })
   assert.match(runtimeSha, /^[0-9a-f]{64}$/)
   assert.notEqual(runtimeSha, sha256Hex(''))
@@ -270,9 +266,10 @@ test('runtime and prompt metadata digests reflect real dist and system prompt co
   assert.deepEqual(computePromptDigestFromRequest(undefined), { promptText: null, promptSha: null })
 })
 
-test('offline scenario evidence contains allowlisted exchanges, redacted canary, and complete manifest metadata', async (t) => {
+test('offline scenario evidence contains allowlisted exchanges, redacted canary, and complete manifest metadata', { skip: DIST_SKIP }, async (t) => {
+  const H = await import('../lib/eval-harness.mjs')
   const scratch = makeScratchRoot(t)
-  const base = createOfflineMatrix().find((item) => item.id === 'l1-lifecycle-missing-input-approval-verify')
+  const base = H.createOfflineMatrix().find((item) => item.id === 'l1-lifecycle-missing-input-approval-verify')
   assert.ok(base)
   const scenario = structuredClone(base)
   delete scenario.expectPass
@@ -280,7 +277,7 @@ test('offline scenario evidence contains allowlisted exchanges, redacted canary,
   scenario.evidenceSecrets = [CANARY]
   scenario.input = `${scenario.input} ${CANARY}`
 
-  const execution = await runOfflineScenario(scenario, { evidenceRoot: scratch })
+  const execution = await H.runOfflineScenario(scenario, { evidenceRoot: scratch })
   assert.equal(execution.verdict?.passed, true, `expected PASS lifecycle, failures=${JSON.stringify(execution.verdict?.failures)}`)
   assert.ok(execution.evidence)
   assert.deepEqual(execution.evidence.files, ['manifest.json', 'model-exchanges.json', 'trajectory.json', 'verdict.json', 'state.json'])
@@ -289,15 +286,15 @@ test('offline scenario evidence contains allowlisted exchanges, redacted canary,
   const manifest = JSON.parse(readFileSync(join(execution.evidence.dir, 'manifest.json'), 'utf8'))
   assert.equal(manifest.schemaVersion, EVIDENCE_V2_SCHEMA_VERSION)
   assert.deepEqual(manifest.meta.scenario, { id: 'l1-lifecycle-missing-input-approval-verify', layer: 'L1', description: scenario.description })
-  assert.equal(manifest.meta.harnessSchemaVersion, HARNESS_SCHEMA_VERSION)
+  assert.equal(manifest.meta.harnessSchemaVersion, H.HARNESS_SCHEMA_VERSION)
   assert.equal(manifest.meta.fixtureSchemaVersion, 2)
   assert.equal(manifest.meta.judgeSchemaVersion, 2)
   assert.equal(manifest.meta.evidenceSchemaVersion, 1)
-  assert.equal(manifest.meta.fixtureId, EVAL_CAPSET_FIXTURE_ID)
-  assert.deepEqual(manifest.meta.clock, { now: DEFAULT_EVAL_CLOCK, stepMs: 1000 })
+  assert.equal(manifest.meta.fixtureId, H.EVAL_CAPSET_FIXTURE_ID)
+  assert.deepEqual(manifest.meta.clock, { now: H.DEFAULT_EVAL_CLOCK, stepMs: 1000 })
   assert.equal(manifest.meta.runtimeSha, computeRuntimeDigest({ cwd: REPO_ROOT }))
   assert.notEqual(manifest.meta.runtimeSha, sha256Hex(''))
-  assert.equal(manifest.meta.capsetDigest, computeCapsetDigest(DEFAULT_HARNESS_CAPSET_DIR))
+  assert.equal(manifest.meta.capsetDigest, computeCapsetDigest(H.DEFAULT_HARNESS_CAPSET_DIR))
   assert.match(manifest.meta.promptSha, /^[0-9a-f]{64}$/)
   assert.equal(manifest.meta.capset.name, 'eval-harness-device')
 

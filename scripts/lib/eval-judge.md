@@ -111,8 +111,9 @@ v1 判分从最终答复里找中文子串、依赖 `toolsMustCall`/`replyMustCo
 
 - 每个 turn 的 observed toolCalls 数与 expectation `calls.length` 必须相等；按位置配对后判 `toolName`/`toolKind`/`arguments`（与 `provided` 深相等）以及 Operation 存在。
 - `toolCallId` 必须存在，且与 Operation 的 `toolCallId` 一致；Operation 的 `toolName/toolKind` 必须与 call 一致。
-- 所有 Operation 必须处于终态，且 `outcome.kind === status`；`outcome.outbound === true` 必须与期望 `outbound` 一致。
-- 每个终态 Operation 必须恰好有一个 tool_result，位于其 call 之后（按 `seq` 数值比较）；`status` 必须等于 Operation 终态；`isError` 必须等于 `status !== "succeeded"`；`text` 必须是字符串。非终态 Operation 不得出现 tool_result。tool_result 指向同轮不存在的 call 为 `tool_result.orphan`。
+- Operation 与 assistant call 一一对应：每个 call 只能消费一个尚未绑定的 Operation，每个 Operation 只能被一个 call 消费；重复绑定同一 `operationId` → `operation.duplicate_binding`，重复 `toolCallId` → `operation.tool_call_binding`，未被任何 call 绑定的 Operation 无论终态与否都报 `operation.orphan`。
+- 所有 Operation 必须处于终态，且 `outcome.kind === status`；`outcome.outbound === true` 必须与期望 `outbound` 一致。孤立 Operation 仍按同一规则检查终态、outcome 与 tool_result 缺失。
+- 每个终态 Operation 必须恰好有一个 tool_result，位于其 call 之后（按 `seq` 数值比较）；同一 assistant_message 的多个 toolCalls，其对应 tool_result 的 `seq` 必须按 toolCalls 顺序严格递增，否则 `tool_result.order`。`status` 必须等于 Operation 终态；`isError` 必须等于 `status !== "succeeded"`；`text` 必须是字符串。非终态 Operation 不得出现 tool_result。tool_result 指向同轮不存在的 call 为 `tool_result.orphan`。
 - 若期望 `resultCode`，对应 tool_result.code 必须相等。
 
 ### 2. 参数合并（N3）
@@ -127,10 +128,11 @@ v1 判分从最终答复里找中文子串、依赖 `toolsMustCall`/`replyMustCo
 
 - 每个 `inputs` 尝试必须绑定到同轮最新 observed `WaitView`（id 等于 `waitId`、kind input、版本号等于 `inputVersion`），且目标 Operation 必须由本轮 assistant call 产生。
 - 成功回执（200/201）形状：`{ id, waitId, operationId, inputVersion=请求版本+1, operationStatus, missing?仅 awaiting_input 非空数组, submittedAt, submittedBy }`；缺失/错误 → `input.receipt`。
-- 201 与 200 均不得在该 HTTP 调用期间产生业务出站（`outboundDuring === 0`）→ 否则 `input.accepted_side_effect` / `input.replay_side_effect`。非 2xx 尝试必须带 `{ error }` 且 `outboundDuring === 0`。
+- 所有成功回执（HTTP 200 与 201，无论首见还是重放）都不得在该 HTTP 调用期间产生业务出站（`outboundDuring === 0`），否则无条件报 `input.accepted_side_effect`；重放出站同时保留 `input.replay_side_effect`。非 2xx 尝试必须带 `{ error }` 且 `outboundDuring === 0`（否则 `input.failed_side_effect`）。
 - 若尝试带幂等 key（非 null/undefined），它必须等于 Operation id，否则 `input.idempotency_key`。幂等作用域是 `(waitId, key)`，与 runtime `wait_input_idempotency` 主键一致：
+  - 首见必须 HTTP 201；无 key 的成功尝试同样要求 201。200 仅允许作为幂等重放，首见成功为 200 → `input.first_attempt`。
   - 同 `(waitId, key)`、同 `inputVersion` 且同 `values` → 重放：必须 HTTP 200、body 与首次回执深相等、`outboundDuring === 0`，不新增有效提交；否则 `input.replay` / `input.replay_side_effect`。
-  - 同作用域但版本或 values 不同 → `input.idempotency_conflict`（驱动应观察到 409 `idempotency_key_conflict`，不能把它当成功）。
+  - 同作用域但版本或 values 不同 → 若返回 409，必须 `body.error === "idempotency_key_conflict"` 且 `outboundDuring === 0`，作为合法冲突且不产生有效提交；返回任何成功回执或其它非 409 响应 → `input.idempotency_conflict`。
   - 新 wait 上的同 key 是独立的新提交。
 - 有效提交（首次 2xx 且非重放）：`submission.id` 不得复用 → `input.duplicate_submission`；每个 Operation 的有效提交必须形成连续版本链 `2,3,...`，最终 `Operation.inputVersion == 1 + 有效提交数` → `input.version` / `operation.input_version`。
 - 每个 Operation 的 input wait 版本必须从 1 连续；存在输入阶段时 wait 数为 `1 + awaiting_input 回执数`（一个 `awaiting_input` 回执开启下一个 wait）；直接以审批开始的 Operation 没有 input wait。未提交的 wait 只能是 `open`（Operation 不得已终态，否则 `wait.unresolved`）或 `expired/cancelled`；已在本版本提交的 wait 必须是 `submitted`。
@@ -164,7 +166,8 @@ v1 判分从最终答复里找中文子串、依赖 `toolsMustCall`/`replyMustCo
 - 请求若带 `operationId`，必须是本轮已知 Operation → 否则 `transport.orphan_operation`。
 - **写次数精确相等**：按 `METHOD + pathname` 统计 expectation 中 `outbound:true` 的写工具调用次数（忽略 query），与 observed 写请求数逐 key 比较。多出 → `transport.unexpected_write`，缺少 → `transport.write_count`。任何写工具调用的期望都会计入，即使 `operation` 字段被写错。
 - **读次数至少达到**：期望中 `outbound:true` 的读工具调用按 `METHOD + pathname` 计数；observed 少于期望 → `transport.read_missing`。额外只读 GET（不同 query/分页变体等）合法，不报错。
-- **verify GET**：每条成功写调用的 `verify` 必须在该写请求之后找到一条 method=GET、请求目标完全相同（含 query）且 `outcome` 为 `ok`/缺省的请求；只看写前的同目标 GET 不算（`transport.verify_missing`）。多个 verify 各自认领一条未被认领的写请求。
+- **成功/失败响应绑定**：期望成功且出站的写调用必须绑定到一条实际写请求，该请求状态为 2xx 且 `outcome` 为 `ok`/缺省，否则 `transport.success_outcome`（含未绑定）。期望失败的 outbound 调用（读或写）必须绑定到一条实际请求，该请求状态非 2xx 或 `outcome === "business_error"`，否则 `transport.failure_outcome`。
+- **verify GET**：每条成功写调用的 `verify` 必须在该写请求之后找到一条 method=GET、请求目标完全相同（含 query）的请求；只看写前的同目标 GET 不算（`transport.verify_missing`）。命中的 verify 必须状态 2xx 且 `outcome` 为 `ok`/缺省：非 2xx → `transport.verify_status`，2xx 但 `outcome` 非成功 → `transport.verify_outcome`。多个 verify 各自认领一条未被认领的写请求。
 - **审批前零出站**：每个 observed approval wait 必须有一条同 waitId 的 boundary；缺 boundary → `transport.approval_boundary_missing`；重复 → `transport.approval_boundary_duplicate`；boundary 指向不存在的 wait/字段非法 → `transport.approval_boundary_orphan` / `transport.approval_boundary`。在 boundary `beforeRequestIndex` 之前的请求中，凡未明确归属到**另一个本轮已知 Operation** 的请求（匿名、同 Operation、或未知 operationId）都算违规 → `transport.pre_approval_outbound`。
 - **驳回后零出站**：决定为 reject 的审批 wait，其 Operation 不得出现任何携带该 `operationId` 的请求 → `transport.rejected_outbound`（即使写次数比较也同时失败）。
 
@@ -184,15 +187,15 @@ v1 判分从最终答复里找中文子串、依赖 `toolsMustCall`/`replyMustCo
 
 主要失败码（完整列表见源码 `addFailure` 调用）：
 
-| category      | 代码示例                                                                                                                                                                                                                                     | 含义                                                    |
-| ------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------- |
-| `call`        | `count/missing/unexpected/tool_name/tool_kind/arguments_mismatch/tool_call_id`                                                                                                                                                               | 调用数量、名字、kind、provided 参数或 toolCallId 缺失。 |
-| `operation`   | `missing/malformed/duplicate/status/nonterminal/outcome_kind/outbound/tool_kind/tool_name/tool_call_binding/input_version/arguments_missing/arguments_mismatch/effective_arguments/decision_binding`                                         | Operation 状态、绑定、版本、参数摘要、决定绑定。        |
-| `tool_result` | `missing/duplicate/unexpected/orphan/status/is_error/order/shape/code/self_correction`                                                                                                                                                       | tool_result 与 Operation 的一一对应及失败后自纠。       |
-| `wait`        | `malformed/status/form/form_mismatch/version/count/unresolved/expected_missing/approval_missing/approval_expected_missing/approval_form/decision_shape/decision_missing/decision_action/idempotency`                                         | 输入等待表单/版本链、审批表单与决定。                   |
-| `input`       | `malformed/wait_binding/unexpected/malformed/receipt/error_shape/...`、`replay/replay_side_effect/accepted_side_effect/failed_side_effect/idempotency_key/idempotency_conflict/duplicate_submission/version/count/mismatch/expected_missing` | N3 提交形状、重放、冲突、版本链、期望对照。             |
-| `transport`   | `malformed/missing/other/...`、`miss/exhaust/support/invalid_request`、`write_count/unexpected_write/read_missing/verify_missing`、`pre_approval_outbound/rejected_outbound/approval_boundary*/orphan_operation`                             | 出站请求与 stub 计数不变量。                            |
-| `trajectory`  | `malformed/turn_count/turn_missing/turn_unexpected/run_status/stub_missing/transport_missing`                                                                                                                                                | 轨迹顶层形状、轮次数、运行状态。                        |
+| category      | 代码示例                                                                                                                                                                                                                                                                      | 含义                                                    |
+| ------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------- |
+| `call`        | `count/missing/unexpected/tool_name/tool_kind/arguments_mismatch/tool_call_id`                                                                                                                                                                                                | 调用数量、名字、kind、provided 参数或 toolCallId 缺失。 |
+| `operation`   | `missing/malformed/duplicate/duplicate_binding/orphan/status/nonterminal/outcome_kind/outbound/tool_kind/tool_name/tool_call_binding/input_version/arguments_missing/arguments_mismatch/effective_arguments/decision_binding`                                                 | Operation 状态、唯一绑定、版本、参数摘要、决定绑定。    |
+| `tool_result` | `missing/duplicate/unexpected/orphan/status/is_error/order/shape/code/self_correction`                                                                                                                                                                                        | tool_result 与 Operation 的一一对应及失败后自纠。       |
+| `wait`        | `malformed/status/form/form_mismatch/version/count/unresolved/expected_missing/approval_missing/approval_expected_missing/approval_form/decision_shape/decision_missing/decision_action/idempotency`                                                                          | 输入等待表单/版本链、审批表单与决定。                   |
+| `input`       | `malformed/wait_binding/unexpected/malformed/receipt/error_shape/...`、`first_attempt/replay/replay_side_effect/accepted_side_effect/failed_side_effect/idempotency_key/idempotency_conflict/duplicate_submission/version/count/mismatch/expected_missing`                    | N3 提交形状、首提/重放、冲突、版本链、期望对照。        |
+| `transport`   | `malformed/missing/other/...`、`miss/exhaust/support/invalid_request`、`write_count/unexpected_write/read_missing/success_outcome/failure_outcome/verify_missing/verify_status/verify_outcome`、`pre_approval_outbound/rejected_outbound/approval_boundary*/orphan_operation` | 出站请求与 stub 计数不变量、成功/失败响应绑定。         |
+| `trajectory`  | `malformed/turn_count/turn_missing/turn_unexpected/run_status/stub_missing/transport_missing`                                                                                                                                                                                 | 轨迹顶层形状、轮次数、运行状态。                        |
 
 ## 与旧判分的关系
 

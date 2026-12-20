@@ -1,13 +1,17 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { readFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 
-import { createOfflineMatrix, createScriptedModelEndpoint, runOfflineMatrix, runOfflineScenario } from '../lib/eval-harness.mjs'
-
 const REPO_ROOT = fileURLToPath(new URL('../..', import.meta.url))
+const HAS_DIST =
+  existsSync(join(REPO_ROOT, 'apps', 'server', 'dist', 'index.js')) &&
+  existsSync(join(REPO_ROOT, 'packages', 'lodestar-runtime', 'dist', 'index.js')) &&
+  existsSync(join(REPO_ROOT, 'packages', 'lodestar-runtime', 'dist', 'node', 'index.js'))
+const DIST_SKIP = HAS_DIST ? false : 'apps/server and lodestar-runtime dist are not built'
 const LIFECYCLE_ID = 'l1-lifecycle-missing-input-approval-verify'
 const CANCEL_ID = 'l1-cancellation-projection'
 const CANARY = 'CANARY-harness-secret-63e2'
@@ -34,8 +38,12 @@ const EXPECTED_FAILURES = {
   'l2-fail-claimed-success': ['call.missing', 'transport.write_count'],
 }
 
-function scenarioById(id) {
-  const item = createOfflineMatrix().find((entry) => entry.id === id)
+function loadHarness() {
+  return import('../lib/eval-harness.mjs')
+}
+
+function scenarioById(H, id) {
+  const item = H.createOfflineMatrix().find((entry) => entry.id === id)
   assert.ok(item, `missing scenario ${id}`)
   const scenario = structuredClone(item)
   delete scenario.expectPass
@@ -43,8 +51,9 @@ function scenarioById(id) {
   return scenario
 }
 
-test('offline matrix covers L1 lifecycle/cancellation and the representative L2 PASS/FAIL matrix', async () => {
-  const summary = await runOfflineMatrix()
+test('offline matrix covers L1 lifecycle/cancellation and the representative L2 PASS/FAIL matrix', { skip: DIST_SKIP }, async () => {
+  const H = await loadHarness()
+  const summary = await H.runOfflineMatrix()
   assert.equal(summary.total, 11)
   assert.equal(summary.passed, 11)
   assert.equal(summary.failed, 0)
@@ -70,8 +79,9 @@ test('offline matrix covers L1 lifecycle/cancellation and the representative L2 
   }
 })
 
-test('lifecycle trajectory aligns real N9/N2/N3 and Operation/tool_result/transport observations for judge v2', async () => {
-  const execution = await runOfflineScenario(scenarioById(LIFECYCLE_ID))
+test('lifecycle trajectory aligns real N9/N2/N3 and Operation/tool_result/transport observations for judge v2', { skip: DIST_SKIP }, async () => {
+  const H = await loadHarness()
+  const execution = await H.runOfflineScenario(scenarioById(H, LIFECYCLE_ID))
   assert.equal(execution.verdict?.passed, true, `lifecycle verdict failures=${JSON.stringify(execution.verdict?.failures)}`)
   assert.deepEqual(execution.verdict.stats, { turns: 1, calls: 1, waits: 2, inputAttempts: 3, decisions: 1, requests: 2, reads: 1, writes: 1, extraReads: 1 })
   assert.equal(execution.trajectory.turns.length, 1)
@@ -154,8 +164,9 @@ test('lifecycle trajectory aligns real N9/N2/N3 and Operation/tool_result/transp
   assert.equal(execution.meta.evidenceSchemaVersion, 1)
 })
 
-test('cancellation projection exposes cancelled Operation, wait, and tool_result with zero outbound traffic', async () => {
-  const execution = await runOfflineScenario(scenarioById(CANCEL_ID))
+test('cancellation projection exposes cancelled Operation, wait, and tool_result with zero outbound traffic', { skip: DIST_SKIP }, async () => {
+  const H = await loadHarness()
+  const execution = await H.runOfflineScenario(scenarioById(H, CANCEL_ID))
   assert.equal(execution.verdict?.passed, true, `cancel verdict failures=${JSON.stringify(execution.verdict?.failures)}`)
   const turn = execution.trajectory.turns[0]
   assert.equal(turn.runStatus, 'cancelled')
@@ -183,7 +194,7 @@ test('cancellation projection exposes cancelled Operation, wait, and tool_result
   assert.equal(execution.verdict.stats.reads, 0)
 })
 
-test('offline driver ignores trap MODEL/BACKEND/CAPSET environment values and stays on loopback', async () => {
+test('offline driver ignores trap MODEL/BACKEND/CAPSET environment values and stays on loopback', { skip: DIST_SKIP }, async () => {
   const trap = {
     MODEL_BASE_URL: 'http://127.0.0.1:1/v1',
     MODEL_API_KEY: 'env-trap-model-key',
@@ -196,7 +207,8 @@ test('offline driver ignores trap MODEL/BACKEND/CAPSET environment values and st
   const saved = Object.fromEntries(Object.keys(trap).map((key) => [key, process.env[key]]))
   for (const [key, value] of Object.entries(trap)) process.env[key] = value
   try {
-    const execution = await runOfflineScenario(scenarioById(LIFECYCLE_ID))
+    const H = await loadHarness()
+    const execution = await H.runOfflineScenario(scenarioById(H, LIFECYCLE_ID))
     assert.equal(execution.verdict?.passed, true, `env trap must not affect offline run; failures=${JSON.stringify(execution.verdict?.failures)}`)
     assert.equal(execution.trajectory.stub.hits['POST /device/add'], 1)
     assert.equal(execution.trajectory.stub.hits['GET /device?current=1&pageSize=20&sn=SN-900'], 1)
@@ -212,73 +224,78 @@ test('offline driver ignores trap MODEL/BACKEND/CAPSET environment values and st
   }
 })
 
-test('scripted model endpoint speaks Responses SSE, records only allowlisted visible exchanges, and fails explicitly when exhausted', async () => {
-  const endpoint = await createScriptedModelEndpoint([{ text: 'visible answer', usage: { input_tokens: 5, output_tokens: 3, total_tokens: 8 } }], {
-    secrets: [CANARY],
-  }).start()
-  assert.match(endpoint.baseUrl, /^http:\/\/127\.0\.0\.1:\d+\/v1$/)
-  try {
-    const response = await fetch(`${endpoint.baseUrl}/responses`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', authorization: 'Bearer endpoint-header-secret' },
-      body: JSON.stringify({
-        model: 'scripted-model',
-        stream: true,
-        input: [
-          { role: 'system', content: 'System prompt' },
-          {
-            role: 'user',
-            content: [
-              { type: 'input_text', text: `Hello ${CANARY}` },
-              { type: 'reasoning', text: HIDDEN_CANARY },
-            ],
-          },
-        ],
-        tools: [{ type: 'function', name: 'device.add', description: 'Add a device', parameters: { type: 'object' } }],
-      }),
-    })
-    assert.equal(response.status, 200)
-    assert.match(response.headers.get('content-type') ?? '', /text\/event-stream/)
-    const sse = await response.text()
-    assert.ok(sse.includes('event: response.output_text.delta'))
-    assert.ok(sse.includes('visible answer'))
-    assert.ok(sse.includes('event: response.completed'))
-    assert.ok(sse.includes('data: [DONE]'))
-    assert.equal(endpoint.requests.length, 1)
-    assert.equal(endpoint.requests[0].method, 'POST')
-    assert.equal(endpoint.requests[0].path, '/v1/responses')
-    assert.equal(endpoint.exchanges.length, 1)
-    const exchange = endpoint.exchanges[0]
-    assert.deepEqual(Object.keys(exchange.request).sort(), ['messages', 'model', 'stream', 'tools'])
-    assert.equal(exchange.request.model, 'scripted-model')
-    assert.equal(exchange.request.messages[0].content, 'System prompt')
-    assert.deepEqual(exchange.request.messages[1].content, [{ type: 'input_text', text: 'Hello [REDACTED]' }])
-    assert.equal(exchange.request.tools[0].name, 'device.add')
-    assert.equal(exchange.response.content, 'visible answer')
-    assert.equal(exchange.response.finish_reason, 'stop')
-    assert.equal(exchange.response.usage.input_tokens, 5)
-    assert.equal(exchange.response.usage.output_tokens, 3)
-    assert.equal(exchange.response.usage.total_tokens, 8)
-    const exchangeText = JSON.stringify(endpoint.exchanges)
-    for (const forbidden of [CANARY, HIDDEN_CANARY, 'endpoint-header-secret']) {
-      assert.ok(!exchangeText.includes(forbidden), `exchange record leaked ${forbidden}`)
+test(
+  'scripted model endpoint speaks Responses SSE, records only allowlisted visible exchanges, and fails explicitly when exhausted',
+  { skip: DIST_SKIP },
+  async () => {
+    const H = await loadHarness()
+    const endpoint = await H.createScriptedModelEndpoint([{ text: 'visible answer', usage: { input_tokens: 5, output_tokens: 3, total_tokens: 8 } }], {
+      secrets: [CANARY],
+    }).start()
+    assert.match(endpoint.baseUrl, /^http:\/\/127\.0\.0\.1:\d+\/v1$/)
+    try {
+      const response = await fetch(`${endpoint.baseUrl}/responses`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: 'Bearer endpoint-header-secret' },
+        body: JSON.stringify({
+          model: 'scripted-model',
+          stream: true,
+          input: [
+            { role: 'system', content: 'System prompt' },
+            {
+              role: 'user',
+              content: [
+                { type: 'input_text', text: `Hello ${CANARY}` },
+                { type: 'reasoning', text: HIDDEN_CANARY },
+              ],
+            },
+          ],
+          tools: [{ type: 'function', name: 'device.add', description: 'Add a device', parameters: { type: 'object' } }],
+        }),
+      })
+      assert.equal(response.status, 200)
+      assert.match(response.headers.get('content-type') ?? '', /text\/event-stream/)
+      const sse = await response.text()
+      assert.ok(sse.includes('event: response.output_text.delta'))
+      assert.ok(sse.includes('visible answer'))
+      assert.ok(sse.includes('event: response.completed'))
+      assert.ok(sse.includes('data: [DONE]'))
+      assert.equal(endpoint.requests.length, 1)
+      assert.equal(endpoint.requests[0].method, 'POST')
+      assert.equal(endpoint.requests[0].path, '/v1/responses')
+      assert.equal(endpoint.exchanges.length, 1)
+      const exchange = endpoint.exchanges[0]
+      assert.deepEqual(Object.keys(exchange.request).sort(), ['messages', 'model', 'stream', 'tools'])
+      assert.equal(exchange.request.model, 'scripted-model')
+      assert.equal(exchange.request.messages[0].content, 'System prompt')
+      assert.deepEqual(exchange.request.messages[1].content, [{ type: 'input_text', text: 'Hello [REDACTED]' }])
+      assert.equal(exchange.request.tools[0].name, 'device.add')
+      assert.equal(exchange.response.content, 'visible answer')
+      assert.equal(exchange.response.finish_reason, 'stop')
+      assert.equal(exchange.response.usage.input_tokens, 5)
+      assert.equal(exchange.response.usage.output_tokens, 3)
+      assert.equal(exchange.response.usage.total_tokens, 8)
+      const exchangeText = JSON.stringify(endpoint.exchanges)
+      for (const forbidden of [CANARY, HIDDEN_CANARY, 'endpoint-header-secret']) {
+        assert.ok(!exchangeText.includes(forbidden), `exchange record leaked ${forbidden}`)
+      }
+
+      const exhausted = await fetch(`${endpoint.baseUrl}/responses`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model: 'scripted-model', input: 'second request' }),
+      })
+      assert.equal(exhausted.status, 500)
+      assert.equal(endpoint.exhausted, 1)
+      assert.equal(endpoint.exchanges[1].response.error, 'script_exhausted')
+
+      const unsupported = await fetch(`${endpoint.baseUrl}/chat/completions`, { method: 'POST', body: '{}' })
+      assert.equal(unsupported.status, 404)
+    } finally {
+      await endpoint.close()
     }
-
-    const exhausted = await fetch(`${endpoint.baseUrl}/responses`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ model: 'scripted-model', input: 'second request' }),
-    })
-    assert.equal(exhausted.status, 500)
-    assert.equal(endpoint.exhausted, 1)
-    assert.equal(endpoint.exchanges[1].response.error, 'script_exhausted')
-
-    const unsupported = await fetch(`${endpoint.baseUrl}/chat/completions`, { method: 'POST', body: '{}' })
-    assert.equal(unsupported.status, 404)
-  } finally {
-    await endpoint.close()
   }
-})
+)
 
 test('harness CLI exposes offline plan and matrix commands without touching real L3 runs', () => {
   const packageJson = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8'))
@@ -302,4 +319,58 @@ test('harness CLI exposes offline plan and matrix commands without touching real
   const invalid = spawnSync(process.execPath, ['scripts/eval.mjs', 'harness', '--plan', 'bogus'], { cwd: REPO_ROOT, encoding: 'utf8' })
   assert.equal(invalid.status, 2)
   assert.match(invalid.stderr, /unknown L3 profile/)
+})
+
+test('eval CLI lint and harness --plan load without dist dependencies in an isolated clean tree', (t) => {
+  const isolated = mkdtempSync(join(tmpdir(), 'lodestar-eval-nodist-'))
+  t.after(() => rmSync(isolated, { recursive: true, force: true }))
+  mkdirSync(join(isolated, 'scripts', 'lib'), { recursive: true })
+  mkdirSync(join(isolated, 'scripts', 'test', 'fixtures'), { recursive: true })
+  mkdirSync(join(isolated, 'cases'), { recursive: true })
+  mkdirSync(join(isolated, 'fixtures'), { recursive: true })
+  copyFileSync(join(REPO_ROOT, 'package.json'), join(isolated, 'package.json'))
+  copyFileSync(join(REPO_ROOT, 'scripts', 'eval.mjs'), join(isolated, 'scripts', 'eval.mjs'))
+  copyFileSync(join(REPO_ROOT, 'scripts', 'eval-baseline.mjs'), join(isolated, 'scripts', 'eval-baseline.mjs'))
+  for (const entry of readdirSync(join(REPO_ROOT, 'scripts', 'lib'))) {
+    if (/^eval-.*\.mjs$/.test(entry)) copyFileSync(join(REPO_ROOT, 'scripts', 'lib', entry), join(isolated, 'scripts', 'lib', entry))
+  }
+  const evalTestFiles = readdirSync(join(REPO_ROOT, 'scripts', 'test')).filter((entry) => /^eval-.*\.test\.mjs$/.test(entry))
+  for (const entry of evalTestFiles) copyFileSync(join(REPO_ROOT, 'scripts', 'test', entry), join(isolated, 'scripts', 'test', entry))
+  copyFileSync(join(REPO_ROOT, 'scripts', 'test', 'eval-runner.live.mjs'), join(isolated, 'scripts', 'test', 'eval-runner.live.mjs'))
+  copyFileSync(join(REPO_ROOT, 'scripts', 'test', 'fixtures', 'fake-server-fails.mjs'), join(isolated, 'scripts', 'test', 'fixtures', 'fake-server-fails.mjs'))
+  // 隔离树故意不包含 apps/、packages/ 或 node_modules；只有真正执行矩阵时才会去解析 dist。
+  writeFileSync(join(isolated, 'cases', 'node-dist-free.json'), JSON.stringify({ id: 'node-dist-free', group: 'A', turns: [{ input: 'hello' }], expect: {} }))
+  writeFileSync(
+    join(isolated, 'fixtures', 'routes.json'),
+    JSON.stringify([{ method: 'GET', path: '/node-dist-free', times: 1, wildcard: true, response: { status: 200, body: {} } }])
+  )
+
+  const lint = spawnSync(process.execPath, ['scripts/eval.mjs', '--lint', '--cases', 'cases', '--fixtures', 'fixtures'], {
+    cwd: isolated,
+    encoding: 'utf8',
+  })
+  assert.equal(lint.status, 0, lint.stderr)
+  assert.match(lint.stdout, /eval lint ok: 1 cases, 1 fixtures/)
+
+  const plan = spawnSync(process.execPath, ['scripts/eval.mjs', 'harness', '--plan', 'full'], { cwd: isolated, encoding: 'utf8' })
+  assert.equal(plan.status, 0, plan.stderr)
+  assert.equal(JSON.parse(plan.stdout).profile.n, 20)
+
+  // 同一无 dist 隔离树里跑完整的 eval selftest：dist 相关用例必须显式 skip，其余用例全绿。
+  // 内层 selftest 会再加载本文件；用环境变量避免无限递归，只跳过“再跑一遍 selftest”这一层。
+  if (process.env.LODESTAR_EVAL_NODIST_SELFTEST_CHILD !== '1') {
+    const selftestEnv = { ...process.env, LODESTAR_EVAL_NODIST_SELFTEST_CHILD: '1' }
+    for (const key of Object.keys(selftestEnv)) {
+      if (key.startsWith('NODE_TEST')) delete selftestEnv[key]
+    }
+    const selftest = spawnSync(process.execPath, ['--test', '--test-concurrency=1', ...evalTestFiles.map((entry) => join('scripts', 'test', entry))], {
+      cwd: isolated,
+      encoding: 'utf8',
+      timeout: 120000,
+      env: selftestEnv,
+    })
+    assert.equal(selftest.status, 0, `${selftest.stdout}\n${selftest.stderr}`)
+    assert.doesNotMatch(selftest.stdout, /^✖/m)
+    assert.match(selftest.stdout, /(?:ℹ|#) skipped [1-9]/)
+  }
 })

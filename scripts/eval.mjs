@@ -20,7 +20,6 @@ import { spawnSync } from 'node:child_process'
 import { buildEvalReportPath, describeEnvironment, headSha, needsBuild, readCapsetVersion, runSuite, summarize } from './lib/eval-runner.mjs'
 import { NATURAL_MISSING_ARGS_GATE, checkNaturalGateEnvironment, createEvidenceRunId, validateNaturalMissingArgsSpec } from './lib/eval-gate.mjs'
 import { looksLikeFixtureDocument, validateFixtureV2 } from './lib/eval-fixture.mjs'
-import { runOfflineMatrix } from './lib/eval-harness.mjs'
 import { OFFLINE_EVIDENCE_ROOT_RELATIVE } from './lib/eval-evidence-v2.mjs'
 import { getL3Profile } from './lib/eval-l3.mjs'
 
@@ -608,6 +607,8 @@ export async function main(argv = process.argv.slice(2)) {
       }
     }
     const evidenceRoot = readFlag(argv, '--evidence-root') ?? OFFLINE_EVIDENCE_ROOT_RELATIVE
+    // 只有真正执行离线矩阵时才解析 harness：其依赖 apps/server 与 runtime 的 dist，clean clone 未 build 时不应阻断 lint/--plan。
+    const { runOfflineMatrix } = await import('./lib/eval-harness.mjs')
     const summary = await runOfflineMatrix({ evidenceRoot })
     for (const result of summary.results) {
       const detail = result.error ? `error=${result.error}` : result.failures.length > 0 ? `failures=${result.failures.join(',')}` : ''

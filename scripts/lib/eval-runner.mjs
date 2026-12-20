@@ -22,6 +22,7 @@ import { basename, dirname, join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
 
 import { createStub } from './eval-stub.mjs'
+import { prepareFixtureDocument } from './eval-fixture.mjs'
 
 /** Runtime RunStatus 六值；终态三值（`waiting` 不是终态）。 */
 export const RUN_STATUSES = ['queued', 'running', 'waiting', 'completed', 'failed', 'cancelled']
@@ -1068,15 +1069,16 @@ export function judgeCase({ expect = {}, turns = [], stubCounters = { misses: []
 
 /**
  * 读一条 case 的夹具：先看 `<fixtures>/routes.json`（一 case 一份），再退到 `<fixtures>/<caseId>/routes.json`。
+ * v2 文档经共享加载器校验后交给 createStub 的状态引擎；缺少夹具沿用空 v1 路由的旧行为。
  */
-function readRoutes(fixturesDir, caseId) {
+export function loadCaseFixture(fixturesDir, caseId) {
   const candidates = [join(fixturesDir, 'routes.json'), join(fixturesDir, String(caseId), 'routes.json')]
   const routesPath = candidates.find((candidate) => existsSync(candidate))
-  if (routesPath === undefined) return []
+  if (routesPath === undefined) return { format: 'v1', value: [], routeCount: 0 }
   const parsed = JSON.parse(readFileSync(routesPath, 'utf8'))
-  const routes = Array.isArray(parsed) ? parsed : parsed?.routes
-  if (!Array.isArray(routes)) throw new Error(`routes.json 形状不对：${routesPath}`)
-  return routes
+  const prepared = prepareFixtureDocument(parsed)
+  if (prepared.format === 'invalid') throw new Error(`routes.json 形状不对：${routesPath}`)
+  return prepared
 }
 
 function writeEvidence({ root, sha, caseId, caseSpec, entries, turns, stub, server }) {
@@ -1147,11 +1149,12 @@ export async function runCase(caseSpec, options) {
     turnTimeoutMs = caseSpec.timeoutMs ?? turnTimeoutFromEnv(),
   } = options
 
-  const routes = readRoutes(fixturesDir, caseSpec.id)
+  const fixture = loadCaseFixture(fixturesDir, caseSpec.id)
+  const routes = fixture.value
   ensureBuilt({ root, onLog })
   const stub = createStub(routes)
   await stub.ready
-  onLog(`stub on ${stub.url}（${routes.length} 条路由）`)
+  onLog(`stub on ${stub.url}（${fixture.routeCount} 条路由）`)
 
   let server
   const turns = []

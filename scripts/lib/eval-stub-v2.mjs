@@ -67,8 +67,31 @@ export function createStatefulStub(document, options = {}) {
   const hits = []
   let sequence = 0
 
-  function findRouteMatches(method, pathname) {
-    const parts = pathname === '/' ? [] : pathname.slice(1).split('/')
+  /**
+   * 入站 pathname 逐段安全解码。调用方必须传原始 pathname（不能用 new URL(...).pathname，
+   * WHATWG URL 会把 . / .. 段归一化，从而把 /device/../device/list 误当成合法 /device/list）。
+   */
+  function decodeRequestPathname(pathname) {
+    if (pathname === '/') return { ok: true, segments: [] }
+    if (!pathname.startsWith('/')) return { ok: false, reason: 'request path must start with /' }
+    if (pathname.endsWith('/')) return { ok: false, reason: 'request path must not end with /' }
+    const segments = []
+    for (const part of pathname.slice(1).split('/')) {
+      if (part.length === 0) return { ok: false, reason: 'request path must not contain empty segments' }
+      let decoded
+      try {
+        decoded = decodeURIComponent(part)
+      } catch {
+        return { ok: false, reason: `invalid percent-encoding in path segment ${JSON.stringify(part)}` }
+      }
+      if (decoded === '.' || decoded === '..') return { ok: false, reason: `dot path segment ${JSON.stringify(decoded)} is not allowed` }
+      if (/[\\/]/.test(decoded)) return { ok: false, reason: `decoded path segment ${JSON.stringify(part)} must not contain path separators` }
+      segments.push(decoded)
+    }
+    return { ok: true, segments }
+  }
+
+  function findRouteMatches(method, parts) {
     const matches = []
     for (const route of fixture.routes) {
       if (route.method !== method || route.segments.length !== parts.length) continue
@@ -83,12 +106,7 @@ export function createStatefulStub(document, options = {}) {
           }
           continue
         }
-        try {
-          params[segment.name] = decodeURIComponent(parts[index])
-        } catch {
-          matched = false
-          break
-        }
+        params[segment.name] = parts[index]
       }
       if (matched) matches.push({ route, params })
     }
@@ -325,27 +343,38 @@ export function createStatefulStub(document, options = {}) {
     const rawPath = req.url ?? '/'
     let result
     try {
-      const url = new URL(rawPath, 'http://stub.invalid')
-      const matches = findRouteMatches(method, url.pathname)
-      if (matches.length === 0) {
+      const rawPathname = rawPath.split('?')[0] || '/'
+      const decodedPath = decodeRequestPathname(rawPathname)
+      if (!decodedPath.ok) {
         result = {
-          status: 404,
-          body: { error: 'fixture_unknown_route', method, path: rawPath },
-          outcome: 'missing',
-          miss: true,
-        }
-      } else if (matches.length > 1) {
-        result = {
-          status: 500,
-          body: { error: 'fixture_ambiguous_route', method, path: rawPath },
-          outcome: 'ambiguous_route',
-          invalidReason: `ambiguous route match: ${matches.map((item) => item.route.id).join(', ')}`,
+          status: 400,
+          body: { error: 'fixture_invalid_request', reason: decodedPath.reason },
+          outcome: 'invalid_request',
+          invalidReason: decodedPath.reason,
         }
       } else {
-        const { route, params } = matches[0]
-        if (route.operation === 'query') result = handleQuery(route, url.searchParams)
-        else if (route.operation === 'insert') result = await handleInsert(route, url.searchParams, req)
-        else result = handleDelete(route, url.searchParams, params)
+        const url = new URL(rawPath, 'http://stub.invalid')
+        const matches = findRouteMatches(method, decodedPath.segments)
+        if (matches.length === 0) {
+          result = {
+            status: 404,
+            body: { error: 'fixture_unknown_route', method, path: rawPath },
+            outcome: 'missing',
+            miss: true,
+          }
+        } else if (matches.length > 1) {
+          result = {
+            status: 500,
+            body: { error: 'fixture_ambiguous_route', method, path: rawPath },
+            outcome: 'ambiguous_route',
+            invalidReason: `ambiguous route match: ${matches.map((item) => item.route.id).join(', ')}`,
+          }
+        } else {
+          const { route, params } = matches[0]
+          if (route.operation === 'query') result = handleQuery(route, url.searchParams)
+          else if (route.operation === 'insert') result = await handleInsert(route, url.searchParams, req)
+          else result = handleDelete(route, url.searchParams, params)
+        }
       }
     } catch (error) {
       result = {

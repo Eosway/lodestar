@@ -1063,3 +1063,311 @@ test('J13 stats count decision attempts and reject GET/POST spoofing and ghost a
   assert.equal(boundaryResult.passed, false)
   assert.ok(boundaryResult.failures.some((item) => item.code === 'transport.approval_boundary_duplicate'))
 })
+
+test('J14 N3 200/201 success receipts require zero outbound and enforce the 201/200/409 idempotency state machine', () => {
+  const first200 = makeScenario()
+  first200.trajectory.turns[1].inputs[0].status = 200
+  first200.trajectory.turns[1].inputs[0].outboundDuring = 1
+  const first200Result = judgeV2(first200)
+  assert.equal(first200Result.passed, false)
+  assert.ok(first200Result.failures.some((item) => item.code === 'input.accepted_side_effect'))
+  assert.ok(first200Result.failures.some((item) => item.code === 'input.first_attempt'))
+
+  const accepted201 = makeScenario()
+  accepted201.trajectory.turns[1].inputs[0].outboundDuring = 1
+  const accepted201Result = judgeV2(accepted201)
+  assert.equal(accepted201Result.passed, false)
+  assert.ok(accepted201Result.failures.some((item) => item.code === 'input.accepted_side_effect'))
+
+  const replay200 = makeScenario()
+  replay200.trajectory.turns[1].inputs[1].outboundDuring = 1
+  const replay200Result = judgeV2(replay200)
+  assert.equal(replay200Result.passed, false)
+  assert.ok(replay200Result.failures.some((item) => item.code === 'input.accepted_side_effect'))
+  assert.ok(replay200Result.failures.some((item) => item.code === 'input.replay_side_effect'))
+
+  const first200Clean = makeScenario()
+  first200Clean.trajectory.turns[1].inputs[0].status = 200
+  const first200CleanResult = judgeV2(first200Clean)
+  assert.equal(first200CleanResult.passed, false)
+  assert.ok(first200CleanResult.failures.some((item) => item.code === 'input.first_attempt'))
+  assert.ok(!first200CleanResult.failures.some((item) => item.code === 'input.accepted_side_effect'))
+
+  const wrongConflict = makeScenario()
+  wrongConflict.trajectory.turns[1].inputs[1].values = { type: 9 }
+  wrongConflict.trajectory.turns[1].inputs[1].status = 409
+  wrongConflict.trajectory.turns[1].inputs[1].body = { error: 'not_idempotency_key_conflict' }
+  const wrongConflictResult = judgeV2(wrongConflict)
+  assert.equal(wrongConflictResult.passed, false)
+  assert.ok(wrongConflictResult.failures.some((item) => item.code === 'input.idempotency_conflict'))
+
+  const legalConflict = makeScenario()
+  legalConflict.trajectory.turns[1].inputs[1] = {
+    key: 'op_add',
+    waitId: 'wait_in_1',
+    inputVersion: 1,
+    values: { type: 9 },
+    status: 409,
+    outboundDuring: 0,
+    body: { error: 'idempotency_key_conflict' },
+  }
+  legalConflict.expectation.turns[1].calls[0].inputs[1] = {
+    waitIndex: 0,
+    inputVersion: 1,
+    values: { type: 9 },
+    status: 409,
+    error: 'idempotency_key_conflict',
+  }
+  const legalConflictResult = judgeV2(legalConflict)
+  assert.equal(legalConflictResult.passed, true, JSON.stringify(legalConflictResult.failures, null, 2))
+})
+
+test('J15 successful writes and verify GETs must bind to 2xx ok responses while failed outbound calls require failure responses', () => {
+  const write500 = makeScenario()
+  write500.trajectory.turns[1].transport.requests[0].status = 500
+  write500.trajectory.turns[1].transport.requests[0].outcome = 'business_error'
+  const write500Result = judgeV2(write500)
+  assert.equal(write500Result.passed, false)
+  assert.ok(write500Result.failures.some((item) => item.code === 'transport.success_outcome'))
+
+  const verify500 = makeScenario()
+  verify500.trajectory.turns[1].transport.requests[1].status = 500
+  const verify500Result = judgeV2(verify500)
+  assert.equal(verify500Result.passed, false)
+  assert.ok(verify500Result.failures.some((item) => item.code === 'transport.verify_status'))
+
+  const verifyBusinessError = makeScenario()
+  verifyBusinessError.trajectory.turns[1].transport.requests[1].outcome = 'business_error'
+  const verifyBusinessResult = judgeV2(verifyBusinessError)
+  assert.equal(verifyBusinessResult.passed, false)
+  assert.ok(verifyBusinessResult.failures.some((item) => item.code === 'transport.verify_outcome'))
+
+  const write500NoVerify = makeScenario()
+  delete write500NoVerify.expectation.turns[1].calls[0].verify
+  write500NoVerify.trajectory.turns[1].transport.requests[0].status = 500
+  write500NoVerify.trajectory.turns[1].transport.requests[0].outcome = 'business_error'
+  const write500NoVerifyResult = judgeV2(write500NoVerify)
+  assert.equal(write500NoVerifyResult.passed, false)
+  assert.ok(write500NoVerifyResult.failures.some((item) => item.code === 'transport.success_outcome'))
+
+  const failedControl = makeSingleWriteScenario({ operationStatus: 'failed', requestStatus: 500, requestOutcome: 'business_error' })
+  const failedControlResult = judgeV2(failedControl)
+  assert.equal(failedControlResult.passed, true, JSON.stringify(failedControlResult.failures, null, 2))
+
+  const failedSuccessResponse = makeSingleWriteScenario({ operationStatus: 'failed', requestStatus: 201, requestOutcome: 'ok' })
+  const failedSuccessResult = judgeV2(failedSuccessResponse)
+  assert.equal(failedSuccessResult.passed, false)
+  assert.ok(failedSuccessResult.failures.some((item) => item.code === 'transport.failure_outcome'))
+})
+
+function makeSingleWriteScenario({ operationStatus = 'succeeded', requestStatus = 201, requestOutcome = 'ok' } = {}) {
+  const failed = operationStatus === 'failed'
+  return {
+    expectation: {
+      schemaVersion: 2,
+      turns: [
+        {
+          calls: [
+            {
+              toolName: 'device.add',
+              toolKind: 'device.command',
+              provided: { sn: 'SN-F' },
+              effectiveArgs: { sn: 'SN-F' },
+              operationStatus,
+              outbound: true,
+              request: { method: 'POST', path: '/device/add' },
+              ...(failed ? { resultCode: 'UPSTREAM_ERROR' } : {}),
+            },
+          ],
+        },
+      ],
+    },
+    trajectory: {
+      stub: structuredClone(STUB_OK),
+      turns: [
+        {
+          runStatus: 'completed',
+          entries: [
+            {
+              id: 'w1',
+              seq: 1,
+              kind: 'assistant_message',
+              text: '',
+              toolCalls: [{ operationId: 'op_write', toolCallId: 'tc_write', toolName: 'device.add', toolKind: 'device.command', arguments: { sn: 'SN-F' } }],
+            },
+            {
+              id: 'w2',
+              seq: 2,
+              kind: 'tool_result',
+              operationId: 'op_write',
+              status: operationStatus,
+              text: failed ? 'upstream failed' : '{}',
+              isError: failed,
+              truncated: false,
+              ...(failed ? { code: 'UPSTREAM_ERROR' } : {}),
+            },
+          ],
+          operations: [
+            {
+              id: 'op_write',
+              toolName: 'device.add',
+              toolKind: 'device.command',
+              toolCallId: 'tc_write',
+              status: operationStatus,
+              inputVersion: 1,
+              argsSummary: { sn: 'SN-F' },
+              outcome: failed ? { kind: 'failed', outbound: true, code: 'UPSTREAM_ERROR' } : { kind: 'succeeded', outbound: true },
+            },
+          ],
+          waits: [],
+          inputs: [],
+          decisions: [],
+          transport: {
+            requests: [{ operationId: 'op_write', method: 'POST', path: '/device/add', status: requestStatus, outcome: requestOutcome }],
+            approvalBoundaries: [],
+          },
+        },
+      ],
+    },
+  }
+}
+
+test('J16 multiple tool_results for one assistant_message must follow assistant toolCalls order by seq', () => {
+  const observation = (resultSeqA, resultSeqB) => ({
+    expectation: {
+      schemaVersion: 2,
+      turns: [
+        {
+          calls: [
+            {
+              toolName: 'pump.history',
+              toolKind: 'business.query',
+              provided: {},
+              effectiveArgs: {},
+              operationStatus: 'succeeded',
+              outbound: true,
+              request: { method: 'GET', path: '/pump/history' },
+            },
+            {
+              toolName: 'alarm.list',
+              toolKind: 'business.query',
+              provided: {},
+              effectiveArgs: {},
+              operationStatus: 'succeeded',
+              outbound: true,
+              request: { method: 'GET', path: '/alarm/list' },
+            },
+          ],
+        },
+      ],
+    },
+    trajectory: {
+      stub: structuredClone(STUB_OK),
+      turns: [
+        {
+          runStatus: 'completed',
+          entries: [
+            {
+              id: 'm1',
+              seq: 1,
+              kind: 'assistant_message',
+              text: '',
+              toolCalls: [
+                { operationId: 'op_a', toolCallId: 'tc_a', toolName: 'pump.history', toolKind: 'business.query', arguments: {} },
+                { operationId: 'op_b', toolCallId: 'tc_b', toolName: 'alarm.list', toolKind: 'business.query', arguments: {} },
+              ],
+            },
+            { id: 'm2', seq: resultSeqA, kind: 'tool_result', operationId: 'op_a', status: 'succeeded', text: '{}', isError: false, truncated: false },
+            { id: 'm3', seq: resultSeqB, kind: 'tool_result', operationId: 'op_b', status: 'succeeded', text: '{}', isError: false, truncated: false },
+          ],
+          operations: [
+            {
+              id: 'op_a',
+              toolName: 'pump.history',
+              toolKind: 'business.query',
+              toolCallId: 'tc_a',
+              status: 'succeeded',
+              inputVersion: 1,
+              argsSummary: {},
+              outcome: { kind: 'succeeded', outbound: true },
+            },
+            {
+              id: 'op_b',
+              toolName: 'alarm.list',
+              toolKind: 'business.query',
+              toolCallId: 'tc_b',
+              status: 'succeeded',
+              inputVersion: 1,
+              argsSummary: {},
+              outcome: { kind: 'succeeded', outbound: true },
+            },
+          ],
+          waits: [],
+          inputs: [],
+          decisions: [],
+          transport: {
+            requests: [
+              { operationId: 'op_a', method: 'GET', path: '/pump/history', status: 200, outcome: 'ok' },
+              { operationId: 'op_b', method: 'GET', path: '/alarm/list', status: 200, outcome: 'ok' },
+            ],
+            approvalBoundaries: [],
+          },
+        },
+      ],
+    },
+  })
+  const pass = judgeV2(observation(2, 3))
+  assert.equal(pass.passed, true, JSON.stringify(pass.failures, null, 2))
+  const reversed = judgeV2(observation(3, 2))
+  assert.equal(reversed.passed, false)
+  assert.ok(reversed.failures.some((item) => item.code === 'tool_result.order'))
+})
+
+test('J17 every Operation must bind exactly once to an assistant call and cannot be orphaned', () => {
+  const nonterminalGhost = makeScenario()
+  nonterminalGhost.trajectory.turns[0].operations.push({
+    id: 'op_ghost',
+    toolName: 'device.list',
+    toolKind: 'business.query',
+    toolCallId: 'tc_ghost',
+    status: 'awaiting_input',
+    inputVersion: 1,
+    argsSummary: {},
+    outcome: { kind: 'awaiting_input', outbound: false },
+  })
+  const nonterminalResult = judgeV2(nonterminalGhost)
+  assert.equal(nonterminalResult.passed, false)
+  assert.ok(nonterminalResult.failures.some((item) => item.code === 'operation.orphan'))
+  assert.ok(nonterminalResult.failures.some((item) => item.code === 'operation.nonterminal'))
+
+  const terminalGhost = makeScenario()
+  terminalGhost.trajectory.turns[0].operations.push({
+    id: 'op_ghost_done',
+    toolName: 'device.list',
+    toolKind: 'business.query',
+    toolCallId: 'tc_ghost_done',
+    status: 'succeeded',
+    inputVersion: 1,
+    argsSummary: {},
+    outcome: { kind: 'succeeded', outbound: false },
+  })
+  const terminalResult = judgeV2(terminalGhost)
+  assert.equal(terminalResult.passed, false)
+  assert.ok(terminalResult.failures.some((item) => item.code === 'operation.orphan'))
+  assert.ok(terminalResult.failures.some((item) => item.code === 'tool_result.missing'))
+
+  const duplicate = makeScenario()
+  duplicate.expectation.turns[0].calls.push(structuredClone(duplicate.expectation.turns[0].calls[0]))
+  duplicate.trajectory.turns[0].entries[0].toolCalls.push(structuredClone(duplicate.trajectory.turns[0].entries[0].toolCalls[0]))
+  duplicate.trajectory.turns[0].transport.requests.push({
+    operationId: 'op_read',
+    method: 'GET',
+    path: '/device/list?type=2',
+    status: 200,
+    outcome: 'ok',
+    operation: 'query',
+  })
+  const duplicateResult = judgeV2(duplicate)
+  assert.equal(duplicateResult.passed, false)
+  assert.ok(duplicateResult.failures.some((item) => item.code === 'operation.duplicate_binding'))
+})

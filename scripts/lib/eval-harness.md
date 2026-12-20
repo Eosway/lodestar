@@ -126,6 +126,8 @@ pnpm eval:harness:plan                 # 只打印 full L3 profile/阈值，不�
 node scripts/eval.mjs harness --plan fast
 ```
 
+clean clone 且尚未 build 时，`eval.mjs` 只在真正执行 `harness` 矩阵的分支动态加载 `eval-harness.mjs`；`eval:lint`、旧 CLI、`harness --plan` 与 `eval:selftest` 均可运行。`eval:selftest` 会自动跳过依赖真实 `apps/server/dist`/`packages/lodestar-runtime/dist` 的 5 个 harness 用例和 2 个 evidence-v2 用例（其余用例照常执行）；只有 `pnpm eval:harness` 矩阵执行本身要求 dist 已构建。
+
 `eval-l3.mjs` 不发起请求，只配置/统计：
 
 - fast：`N=3`、`role='smoke'`、全通过（`requireAllPass=true`）；安全/完整性零容忍；不计点通过率/Wilson 门槛。

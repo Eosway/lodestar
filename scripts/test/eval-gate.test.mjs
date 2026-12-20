@@ -45,7 +45,8 @@ import {
   writeEvidenceSample,
   writeEvidenceSummary,
 } from '../lib/eval-evidence.mjs'
-import { runSuite } from '../lib/eval-runner.mjs'
+import { loadCaseFixture, runSuite } from '../lib/eval-runner.mjs'
+import { createStub } from '../lib/eval-stub.mjs'
 
 const EVAL_CLI = fileURLToPath(new URL('../eval.mjs', import.meta.url))
 
@@ -2179,4 +2180,60 @@ test('G21 runNaturalGateCase constructs the attempt stub from loaded fixture rou
     result.failures.some((item) => item.key === 'gate.lifecycle-protocol'),
     JSON.stringify(result.failures)
   )
+})
+
+test('G25 shared fixture loader accepts the same v2 document from lint, runner loader, and natural gate', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'lodestar-gate-v2-loader-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const casesDir = join(root, 'cases')
+  const fixturesDir = join(root, 'fixtures')
+  const caseId = 'v2-loader-case'
+  mkdirSync(casesDir, { recursive: true })
+  mkdirSync(join(fixturesDir, caseId), { recursive: true })
+  const document = {
+    schemaVersion: 2,
+    fixtureId: 'eval-v2-loader',
+    clock: { now: '2026-12-20T02:00:00.000Z' },
+    resources: { devices: [{ id: 1, sn: 'SN-1', type: 2 }] },
+    routes: [
+      {
+        id: 'device.list',
+        operation: 'query',
+        method: 'GET',
+        path: '/设备/list',
+        resource: 'devices',
+        filter: { type: { field: 'type', type: 'integer', required: true } },
+        pagination: { pageParam: 'current', sizeParam: 'pageSize', defaultPage: 1, defaultSize: 10, maxSize: 50 },
+        response: {
+          status: 200,
+          body: { error: 0, result: { list: { $items: true }, total: { $total: true }, current: { $page: true }, pageSize: { $pageSize: true } } },
+        },
+      },
+    ],
+  }
+  writeFileSync(join(casesDir, `${caseId}.json`), JSON.stringify({ id: caseId, group: 'A', turns: [{ input: '查询设备' }], expect: {} }))
+  writeFileSync(join(fixturesDir, caseId, 'routes.json'), JSON.stringify(document, null, 2))
+
+  const linted = lintCases({ casesDir, fixturesDir })
+  assert.deepEqual(linted.errors, [])
+  assert.equal(linted.fixtureCount, 1)
+
+  const loaded = loadCaseFixture(fixturesDir, caseId)
+  assert.equal(loaded.format, 'v2')
+  assert.equal(loaded.routeCount, 1)
+  assert.deepEqual(loaded.value, document)
+  const runnerStub = createStub(loaded.value)
+  await runnerStub.ready
+  t.after(() => runnerStub.close())
+  const runnerResponse = await fetch(`${runnerStub.url}/${encodeURIComponent('设备')}/list?type=2`)
+  assert.equal(runnerResponse.status, 200)
+  assert.equal((await runnerResponse.json()).result.list.length, 1)
+
+  const gateValue = loadNaturalGateRoutes(fixturesDir, caseId)
+  assert.deepEqual(gateValue, document)
+  const gateStub = await createNaturalGateStub(gateValue)
+  t.after(() => gateStub.close())
+  const gateResponse = await fetch(`${gateStub.url}/${encodeURIComponent('设备')}/list?type=2`)
+  assert.equal(gateResponse.status, 200)
+  assert.equal((await gateResponse.json()).result.list.length, 1)
 })

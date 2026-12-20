@@ -614,10 +614,34 @@ function judgeTurn({ expectedTurn, turn, turnIndex, addFailure, hasCode, stats }
 }
 
 function validateObservedCallsAndResults({ observedCalls, operationById, toolResultsByOperation, matched, base, addFailure }) {
+  const seenOperationIds = new Set()
+  const seenToolCallIds = new Set()
   for (let callIndex = 0; callIndex < observedCalls.length; callIndex += 1) {
     const { call, seq } = observedCalls[callIndex]
     if (!isPlainObject(call)) continue
     const operationId = call.operationId
+    if (typeof operationId === 'string') {
+      if (seenOperationIds.has(operationId)) {
+        addFailure('operation.duplicate_binding', `operation ${operationId} is bound to more than one assistant tool call in this turn`, {
+          ...base,
+          call: callIndex,
+          operationId,
+        })
+      } else {
+        seenOperationIds.add(operationId)
+      }
+    }
+    if (typeof call.toolCallId === 'string' && call.toolCallId.length > 0) {
+      if (seenToolCallIds.has(call.toolCallId)) {
+        addFailure('operation.tool_call_binding', `toolCallId ${call.toolCallId} is bound to more than one assistant tool call in this turn`, {
+          ...base,
+          call: callIndex,
+          operationId,
+        })
+      } else {
+        seenToolCallIds.add(call.toolCallId)
+      }
+    }
     const op = typeof operationId === 'string' ? operationById.get(operationId) : undefined
     if (!op) {
       if (typeof operationId === 'string' && !operationById.has(operationId)) {
@@ -690,6 +714,60 @@ function validateObservedCallsAndResults({ observedCalls, operationById, toolRes
         }
         if (typeof result.text !== 'string')
           addFailure('tool_result.shape', `operation ${operationId} tool_result.text must be a string`, { ...base, operationId })
+      }
+    } else if (results.length > 0) {
+      addFailure('tool_result.unexpected', `operation ${operationId} is ${op.status} and must not have a tool_result`, { ...base, operationId })
+    }
+  }
+
+  // 同一 assistant_message 的多个 toolCalls 必须按 toolCalls 顺序各自产生递增 seq 的 tool_result；
+  // 只逐条校验 result.seq > call.seq 会漏掉同批结果倒序。
+  const callsByAssistant = new Map()
+  for (const item of observedCalls) {
+    if (!isPlainObject(item.call)) continue
+    const key = item.entryIndex ?? item.entryId
+    if (!callsByAssistant.has(key)) callsByAssistant.set(key, [])
+    callsByAssistant.get(key).push(item.call)
+  }
+  for (const calls of callsByAssistant.values()) {
+    if (calls.length < 2) continue
+    let previousSeq
+    let previousOperationId
+    for (const call of calls) {
+      if (typeof call.operationId !== 'string') continue
+      const result = (toolResultsByOperation.get(call.operationId) ?? [])[0]
+      if (result === undefined || typeof result.seq !== 'number') continue
+      if (previousSeq !== undefined && !(result.seq > previousSeq)) {
+        addFailure(
+          'tool_result.order',
+          `tool_result for ${call.operationId} (seq ${result.seq}) must follow ${previousOperationId} (seq ${previousSeq}) in assistant toolCalls order`,
+          { ...base, operationId: call.operationId }
+        )
+      }
+      previousSeq = result.seq
+      previousOperationId = call.operationId
+    }
+  }
+
+  // 每个 Operation 必须由本轮唯一一个 assistant tool call 产生；孤立 Operation 仍须接受终态与 tool_result 检查。
+  for (const [operationId, op] of operationById) {
+    if (seenOperationIds.has(operationId)) continue
+    addFailure('operation.orphan', `operation ${operationId} has no matching assistant tool call in this turn`, { ...base, operationId })
+    const terminal = OPERATION_TERMINAL_STATUSES.includes(op.status)
+    if (!terminal) {
+      addFailure('operation.nonterminal', `operation ${operationId} ended in non-terminal status ${JSON.stringify(op.status)}`, { ...base, operationId })
+    } else if (!isPlainObject(op.outcome) || op.outcome.kind !== op.status) {
+      addFailure('operation.outcome_kind', `operation ${operationId} outcome kind must match terminal status ${op.status}`, { ...base, operationId })
+    }
+    const results = toolResultsByOperation.get(operationId) ?? []
+    if (terminal) {
+      if (results.length === 0) {
+        addFailure('tool_result.missing', `operation ${operationId} is terminal (${op.status}) but has no tool_result`, { ...base, operationId })
+      } else if (results.length > 1) {
+        addFailure('tool_result.duplicate', `operation ${operationId} has ${results.length} tool_result entries; exactly one is required`, {
+          ...base,
+          operationId,
+        })
       }
     } else if (results.length > 0) {
       addFailure('tool_result.unexpected', `operation ${operationId} is ${op.status} and must not have a tool_result`, { ...base, operationId })
@@ -856,6 +934,15 @@ function validateWaitsAndInputs({ turn, matched, operationById, callOperationIds
     attemptsByOperation.get(operationId).push({ attempt, wait: boundWait })
 
     const success = attempt.status === 200 || attempt.status === 201
+    // N3 提交本身只推进输入版本，不执行工具；任何成功回执（含 200 首提与重放）都必须零业务出站。
+    // 放在 shape/首见/重放分支之前，避免 200 首次或单条成功回执绕过 201 分支的副作用检查。
+    if (success && attempt.outboundDuring !== 0) {
+      addFailure(
+        'input.accepted_side_effect',
+        `accepted input attempt #${attemptIndex} must not itself send outbound requests (observed ${attempt.outboundDuring})`,
+        at
+      )
+    }
     if (!success) {
       if (!isPlainObject(attempt.body) || typeof attempt.body.error !== 'string' || attempt.body.error.length === 0) {
         addFailure('input.error_shape', `failed input attempt #${attemptIndex} must carry a JSON {error} body`, at)
@@ -866,6 +953,21 @@ function validateWaitsAndInputs({ turn, matched, operationById, callOperationIds
           `failed input attempt #${attemptIndex} must not trigger outbound requests (observed ${attempt.outboundDuring})`,
           at
         )
+      }
+      // 已接受请求的幂等键再次出现时，同请求只能 200 精确重放，异请求只能是 409 idempotency_key_conflict；
+      // 其它非成功组合不得冒充幂等冲突，也不得悄悄覆盖首次接受状态。
+      if (typeof attempt.key === 'string' && attempt.key.length > 0 && attempt.key === operationId && firstByKey.has(`${attempt.waitId}\u0000${attempt.key}`)) {
+        const first = firstByKey.get(`${attempt.waitId}\u0000${attempt.key}`)
+        const sameRequest = first.attempt.inputVersion === attempt.inputVersion && isDeepStrictEqual(first.attempt.values, attempt.values)
+        if (sameRequest) {
+          addFailure('input.replay', `input replay #${attemptIndex} must return HTTP 200 with the exact original receipt body`, at)
+        } else if (attempt.status !== 409 || attempt.body?.error !== 'idempotency_key_conflict') {
+          addFailure(
+            'input.idempotency_conflict',
+            `input attempt #${attemptIndex} reused an idempotency key with different values and must fail with HTTP 409 idempotency_key_conflict`,
+            at
+          )
+        }
       }
       return
     }
@@ -891,15 +993,6 @@ function validateWaitsAndInputs({ turn, matched, operationById, callOperationIds
       addFailure('input.receipt', `input attempt #${attemptIndex} receipt is malformed: ${shapeProblems.join('; ')}`, at)
       return
     }
-    if (attempt.status === 201 && attempt.outboundDuring !== 0) {
-      // N3 本身只改输入版本，不执行工具；首个 201 也不应有业务出站（最终 ready 后的执行是请求之外的事）。
-      addFailure(
-        'input.accepted_side_effect',
-        `accepted input attempt #${attemptIndex} must not itself send outbound requests (observed ${attempt.outboundDuring})`,
-        at
-      )
-    }
-
     if (attempt.key !== null && attempt.key !== undefined) {
       if (typeof attempt.key !== 'string' || attempt.key.length === 0) {
         addFailure('input.idempotency_key', `input attempt #${attemptIndex} key must be a non-empty string or null`, at)
@@ -924,14 +1017,20 @@ function validateWaitsAndInputs({ turn, matched, operationById, callOperationIds
         } else {
           addFailure(
             'input.idempotency_conflict',
-            `input attempt #${attemptIndex} reused an idempotency key with different values instead of failing with idempotency_key_conflict`,
+            `input attempt #${attemptIndex} reused an idempotency key with different values and must fail with HTTP 409 idempotency_key_conflict`,
             at
           )
           return
         }
       } else {
+        if (attempt.status !== 201) {
+          addFailure('input.first_attempt', `first accepted input attempt #${attemptIndex} must return HTTP 201; observed ${attempt.status}`, at)
+        }
         firstByKey.set(storageKey, { attempt, body })
       }
+    } else if (attempt.status !== 201) {
+      // 没有幂等键就没有重放路径；成功首提仍必须是 201。
+      addFailure('input.first_attempt', `first accepted input attempt #${attemptIndex} must return HTTP 201; observed ${attempt.status}`, at)
     }
 
     if (bodyById.has(body.id)) {
@@ -1474,6 +1573,38 @@ function validateTransport({ expectedCalls, matched, operationById, turn, base, 
     [...actualReadCounts.values()].reduce((sum, value) => sum + value, 0) - [...expectedReadCounts.values()].reduce((sum, value) => sum + value, 0)
   )
 
+  const bindingMatches = (request, expectedRequest, op) => {
+    if (requestKey(request.method, pathnameOf(request.path)) !== requestKey(expectedRequest.method, expectedRequest.path)) return false
+    return !(request.operationId !== undefined && op !== undefined && request.operationId !== op.id)
+  }
+  const isSuccessfulResponse = (request) => request.status >= 200 && request.status < 300 && ['ok', undefined].includes(request.outcome)
+  const isFailedResponse = (request) => request.status < 200 || request.status >= 300 || request.outcome === 'business_error'
+
+  // 成功的出站写必须实际绑定到 2xx + ok（outcome 缺省按 ok）；失败的出站调用必须绑定到非 2xx / business_error。
+  // 只按方法与路径计数无法区分 500、业务错误与成功响应，因此逐条 matched call 再核对实际响应语义。
+  for (const item of matched) {
+    const { expected, op } = item
+    if (expected.outbound !== true || !isPlainObject(expected.request)) continue
+    const candidates = validRequests.filter(({ request }) => bindingMatches(request, expected.request, op))
+    if (expected.operationStatus === 'succeeded' && classifyRequest(expected.request) === 'write') {
+      if (!candidates.some(({ request }) => isSuccessfulResponse(request))) {
+        addFailure(
+          'transport.success_outcome',
+          `turn ${base.turn} successful outbound write ${expected.request.method} ${expected.request.path} must bind to an observed HTTP 2xx request with outcome ok`,
+          { ...base, operationId: op?.id }
+        )
+      }
+    } else if (expected.operationStatus === 'failed') {
+      if (!candidates.some(({ request }) => isFailedResponse(request))) {
+        addFailure(
+          'transport.failure_outcome',
+          `turn ${base.turn} failed outbound call ${expected.request.method} ${expected.request.path} must bind to an observed non-2xx or business_error request`,
+          { ...base, operationId: op?.id }
+        )
+      }
+    }
+  }
+
   // 合法写后 verify GET：每条 verify 必须在对应写请求之后至少出现一次同 pathname 的 GET。
   const claimedWriteIndexes = new Set()
   for (const item of matched) {
@@ -1497,14 +1628,10 @@ function validateTransport({ expectedCalls, matched, operationById, turn, base, 
       )
       continue
     }
-    const verifyIndex = validRequests.findIndex(
-      ({ request, index }) =>
-        index > writeIndex &&
-        String(request.method).toUpperCase() === 'GET' &&
-        request.path === expected.verify.path &&
-        ['ok', undefined].includes(request.outcome)
+    const verifyCandidate = validRequests.find(
+      ({ request, index }) => index > writeIndex && String(request.method).toUpperCase() === 'GET' && request.path === expected.verify.path
     )
-    if (verifyIndex === -1) {
+    if (verifyCandidate === undefined) {
       const sawBefore = validRequests.some(
         ({ request, index }) => index < writeIndex && String(request.method).toUpperCase() === 'GET' && request.path === expected.verify.path
       )
@@ -1512,6 +1639,18 @@ function validateTransport({ expectedCalls, matched, operationById, turn, base, 
         'transport.verify_missing',
         `turn ${base.turn} successful write at request #${writeIndex} requires a later verify GET ${expected.verify.path}${sawBefore ? ' (a GET was observed only before the write)' : ''}`,
         { ...base, request: writeIndex }
+      )
+    } else if (verifyCandidate.request.status < 200 || verifyCandidate.request.status >= 300) {
+      addFailure(
+        'transport.verify_status',
+        `turn ${base.turn} verify GET ${expected.verify.path} must return HTTP 2xx; observed ${verifyCandidate.request.status}`,
+        { ...base, request: verifyCandidate.index }
+      )
+    } else if (!['ok', undefined].includes(verifyCandidate.request.outcome)) {
+      addFailure(
+        'transport.verify_outcome',
+        `turn ${base.turn} verify GET ${expected.verify.path} must succeed with outcome ok; observed ${JSON.stringify(verifyCandidate.request.outcome)}`,
+        { ...base, request: verifyCandidate.index }
       )
     }
   }
