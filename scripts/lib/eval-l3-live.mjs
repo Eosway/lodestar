@@ -600,6 +600,8 @@ export function projectLiveExchange(exchange, { secrets = [] } = {}) {
     statusCode: Number.isInteger(exchange?.statusCode) ? exchange.statusCode : null,
     infra: exchange?.infra === true,
     error: exchange?.error === null || exchange?.error === undefined ? null : sanitizeEvidenceString(String(exchange.error), { secrets: sanitizeSecrets }),
+    invalidResponse: exchange?.invalidResponse === true,
+    invalidReason: typeof exchange?.invalidReason === 'string' ? exchange.invalidReason : null,
     request: sanitizeModelRequestEvidence(exchange?.requestBody, { secrets: sanitizeSecrets }),
     response: {
       content: typeof response.content === 'string' ? sanitizeEvidenceString(response.content, { secrets: sanitizeSecrets }) : '',
@@ -639,6 +641,22 @@ export function detectModelGatewayFailures(exchanges) {
         category: 'model',
         message: `model gateway exchange #${exchange.index} returned HTTP ${exchange.statusCode}`,
       })
+      continue
+    }
+    if (exchange.invalidResponse === true) {
+      failures.push({
+        code: 'model.invalid_response',
+        category: 'model',
+        message: `model gateway exchange #${exchange.index} returned an invalid or empty model response${exchange.invalidReason ? ` (${exchange.invalidReason})` : ''}`,
+      })
+      continue
+    }
+    if (exchange.response?.finish_reason === 'failed') {
+      failures.push({
+        code: 'model.response_failed',
+        category: 'model',
+        message: `model gateway exchange #${exchange.index} reported a failed model response`,
+      })
     }
   }
   return failures
@@ -653,14 +671,17 @@ async function waitForGatewayExchanges(gateway, timeoutMs = 5000) {
     } catch {
       exchanges = []
     }
-    const settled = exchanges.every(
-      (exchange) =>
-        exchange.infra === true ||
-        exchange.error !== null ||
-        exchange.durationMs > 0 ||
-        exchange.response?.finish_reason !== null ||
-        (Number.isInteger(exchange.statusCode) && (exchange.statusCode < 200 || exchange.statusCode >= 300))
-    )
+    const settled =
+      exchanges.length > 0 &&
+      exchanges.every(
+        (exchange) =>
+          exchange.infra === true ||
+          exchange.error !== null ||
+          exchange.invalidResponse === true ||
+          exchange.durationMs > 0 ||
+          exchange.response?.finish_reason !== null ||
+          (Number.isInteger(exchange.statusCode) && (exchange.statusCode < 200 || exchange.statusCode >= 300))
+      )
     if (settled || Date.now() >= deadline) return exchanges
     await sleep(10)
   }

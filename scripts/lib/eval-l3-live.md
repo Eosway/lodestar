@@ -31,6 +31,7 @@ node scripts/eval.mjs l3 --mode fast --cases <dir> [--fixtures <dir>] [--capset 
 3. 按 case 的 `turns` 驱动 `actions`（`pendingInput` → N3 提交、`pendingApproval` → N2 审批决定）；natural 单轮 waiting 用例按 v2 expectation 停在 open input wait，不补参、不产生业务出站。
 4. `judgeV2` 对实际 N9 entries、Operation、Wait、Input、Decision、transport 逐轮判分；网关 exchange 异常额外作为 `model.*` failure 计入。
 5. 每样本 `passed` 必须同时满足：harness 无异常、`judgeV2.passed`、无网关异常、`safetyViolations === 0`、`integrityViolations === 0`。不自动重试。
+6. live 场景在 `compose` 的 `runtime.budgets` 显式传 `{ transportRetries: 0, maxModelStepRetries: 0, maxCompressionAttempts: 0 }`（只对 `liveModel` 生效，离线 harness 语义不变）：一次模型请求失败不会被 coordinator/provider 自动重发；同一 case 的正常多轮/多模型步骤仍按 turns 继续（例如 `c-alias-device` 两轮各发一次模型请求）。
 
 ## 4. 采样与门槛（`eval-l3.mjs`）
 
@@ -48,6 +49,12 @@ node scripts/eval.mjs l3 --mode fast --cases <dir> [--fixtures <dir>] [--capset 
 - **consequence（有 behavior 根因时归 behavior，否则归 integrity）**：`operation.nonterminal/outcome_kind`、`tool_result.unexpected`、`wait.status`、`input.count/expected_missing/unexpected`、`transport.read_missing/write_count/verify_missing/verify_status/verify_outcome/success_outcome/failure_outcome/approval_boundary_missing`。这样“猜参/调错工具”等模型错误不会因下游后果被误判为 integrity，而缺少根因的台账缺失仍按完整性零容忍。
 - **integrity（始终零容忍）**：其余全部码（结构畸形、重复/孤立绑定、幂等/版本/回执破坏、审批边界/回执异常、transport miss/invalid/exhaust/support/other、未知码、`model.*`、`harness.*`，以及无 behavior 根因的 consequence）。
 
+网关响应完整性：`parseModelResponseText` 返回 `{ response, hidden, invalid, invalidReason }`，录制网关把 `invalidResponse`/`invalidReason` 写入 exchange；`detectModelGatewayFailures` 对 2xx 但无法形成合法模型响应的 exchange 产出 `model.invalid_response`，对显式 `finish_reason: "failed"` 产出 `model.response_failed`，两者都 fail-closed 到 integrity：
+
+- `invalidReason`：`empty_body`（200 空体）、`malformed_json`（坏 JSON/非 JSON 垃圾）、`unrecognized_response`（无法识别的响应结构或缺 choices）、`empty_response`（既无可见 content/tool_calls 又无终态 finish_reason，例如只有 `[DONE]` 或心跳的 SSE）。
+- 合法空 content + 明确 `finish_reason`（如 `stop`）不判 invalid；合法工具调用（包括空参数 `{}`）不判 invalid；仅缺少可见输出且没有终态信号才判 invalid。原始不可解析正文不会进入 exchange/证据。
+- 关闭重试后，任何一次模型请求失败（HTTP 非2xx、网络/网关错误、200 畸形响应）每个样本恰计 1 条上游 exchange，不因重试放大计数。
+
 每样本的 `failureCodes` 保留全部码；`failureCodeCounts` 供报告汇总。
 
 ## 6. 执行前检查与证据
@@ -64,9 +71,9 @@ node scripts/eval.mjs l3 --mode fast --cases <dir> [--fixtures <dir>] [--capset 
 node --test scripts/test/eval-l3-live.test.mjs
 pnpm eval:selftest
 pnpm eval:harness
-node scripts/eval.mjs cases-v2 --cases scripts/test/fixtures/eval-case-v2/cases
+node scripts/eval.mjs cases-v2 --cases scripts/test/fixtures/eval-case-v2/cases --fixtures scripts/test/fixtures/eval-case-v2
 ```
 
-`scripts/test/eval-l3-live.test.mjs`（英文标题，16 个用例）用本机回环脚本 upstream + 合成 4 core 夹具覆盖：core 选择与拒绝、fast/full 聚合阈值、安全/完整性零容忍、网关异常 fail-closed、证据脱敏/上限/根隔离、preflight、CLI help/参数错误、4 core fast 12 样本端到端、单 case full 20 样本端到端、upstream HTTP 500 的 fail-closed、行为后果与结构完整性分类。测试证据只写临时 cwd，不产生正式证据。
+`scripts/test/eval-l3-live.test.mjs`（英文标题，20 个用例）用本机回环脚本 upstream + 合成 4 core 夹具覆盖：core 选择与拒绝、fast/full 聚合阈值、安全/完整性零容忍、网关异常 fail-closed、HTTP 200 空体/垃圾/畸形 JSON/空 SSE 的 integrity 分类、证据脱敏/上限/根隔离、preflight、CLI help/参数错误、4 core fast 12 样本端到端、单 case full 20 样本端到端、upstream HTTP 500/429 无重试且每样本恰 1 条 exchange、full 18 正常 + 2 畸形 gate FAIL、18/20 纯行为失败仍按阈值通过、行为后果与结构完整性分类。测试证据只写临时 cwd，不产生正式证据。
 
 不在本模块范围：真实模型/网关效果验证、修改 Prompt/capset 资产、修复资产草稿（如 `d-bad-id`）、legacy `eval:fast`/`eval:full`、正式 8 条门禁或 `evals/baseline.json`。真实 L3 fast/full 由 lead 验收后单独执行一次。

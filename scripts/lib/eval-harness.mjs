@@ -434,6 +434,9 @@ export async function createOfflineStack(scenario = {}) {
       },
       runtime: {
         recoveryIntervalMs: 0,
+        // Live L3 samples must represent one model attempt each: disable coordinator/provider
+        // retries only for liveModel so offline harness scenarios keep their existing semantics.
+        ...(liveModel ? { budgets: { transportRetries: 0, maxModelStepRetries: 0, maxCompressionAttempts: 0 } } : {}),
         now: (() => {
           let tick = 0
           const baseMillis = Date.parse(clockNow)

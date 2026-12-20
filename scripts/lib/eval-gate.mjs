@@ -335,7 +335,9 @@ export function parseModelResponseText(text, contentType = '') {
   const response = { content: '', tool_calls: [], finish_reason: null, usage: null }
   const hidden = { present: false, length: 0 }
   const trimmed = String(text ?? '').trim()
-  if (trimmed.length === 0) return { response, hidden }
+  if (trimmed.length === 0) return { response, hidden, invalid: true, invalidReason: 'empty_body' }
+  let invalidReason = null
+  let parsedChunkCount = 0
   const responseItems = new Map()
   let responsesMode = false
   let responseStatus = null
@@ -478,17 +480,18 @@ export function parseModelResponseText(text, contentType = '') {
     }
   }
   const parseChunk = (payload) => {
-    if (!isPlainObject(payload)) return
+    if (!isPlainObject(payload)) return false
     if (payload.object === 'response' && Array.isArray(payload.output)) {
       applyFullResponse(payload)
-      return
+      return true
     }
-    if (typeof payload.type === 'string' && payload.type.startsWith('response.')) {
+    if (typeof payload.type === 'string' && (payload.type.startsWith('response.') || payload.type === 'error')) {
       handleResponsesEvent(payload)
-      return
+      return true
     }
+    if (!Array.isArray(payload.choices)) return false
     if (payload.usage !== undefined) response.usage = normalizeUsage(payload.usage) ?? response.usage
-    const choices = Array.isArray(payload.choices) ? payload.choices : []
+    const choices = payload.choices
     for (const choice of choices) {
       if (!isPlainObject(choice)) continue
       if (typeof choice.finish_reason === 'string') response.finish_reason = choice.finish_reason
@@ -529,25 +532,34 @@ export function parseModelResponseText(text, contentType = '') {
         }
       }
     }
+    return true
   }
 
   if (trimmed.startsWith('data:') || /text\/event-stream/i.test(contentType) || /^\s*event:/m.test(trimmed)) {
+    let parseFailed = false
+    let sawDataPayload = false
     for (const line of trimmed.split(/\r?\n/)) {
       const trimmedLine = line.trimStart()
       if (!trimmedLine.startsWith('data:')) continue
       const payload = trimmedLine.slice(5).trim()
       if (payload.length === 0 || payload === '[DONE]') continue
+      sawDataPayload = true
       try {
-        parseChunk(JSON.parse(payload))
+        if (parseChunk(JSON.parse(payload))) parsedChunkCount += 1
       } catch {
-        // 非 JSON 的 SSE data（心跳/注释）忽略，不进入证据。
+        // 不保留原文，但必须把解析失败传给上层 fail-closed。
+        parseFailed = true
       }
     }
+    if (parseFailed) invalidReason = 'malformed_json'
+    else if (parsedChunkCount === 0) invalidReason = sawDataPayload ? 'unrecognized_response' : 'empty_response'
   } else {
     try {
-      parseChunk(JSON.parse(trimmed))
+      if (parseChunk(JSON.parse(trimmed))) parsedChunkCount += 1
+      else invalidReason = 'unrecognized_response'
     } catch {
-      // 非 JSON 文本不把原文放入 allowlist 响应。
+      // 非 JSON 文本不把原文放入 allowlist 响应，但标记为无法解析。
+      invalidReason = 'malformed_json'
     }
   }
   if (responsesMode) {
@@ -585,7 +597,13 @@ export function parseModelResponseText(text, contentType = '') {
       arguments: parseToolArguments(call.arguments),
     }))
   }
-  return { response, hidden }
+  if (invalidReason === null) {
+    const hasVisibleOutput = response.content.length > 0 || response.tool_calls.length > 0
+    // A legal empty assistant message is distinguishable from a broken stream by an explicit
+    // terminal finish_reason; neither content, tool_calls nor finish_reason means no response.
+    if (!hasVisibleOutput && response.finish_reason === null) invalidReason = 'empty_response'
+  }
+  return { response, hidden, invalid: invalidReason !== null, invalidReason }
 }
 
 function sanitizeGatewayPath(rawUrl) {
@@ -627,6 +645,8 @@ export async function startRecordingModelGateway({ upstreamBaseUrl, timeoutMs = 
         requestBody: null,
         response: { content: '', tool_calls: [], finish_reason: null, usage: null },
         hiddenReasoning: { present: false, length: 0 },
+        invalidResponse: false,
+        invalidReason: null,
         infra: false,
         error: null,
       }
@@ -695,6 +715,8 @@ export async function startRecordingModelGateway({ upstreamBaseUrl, timeoutMs = 
           const parsed = parseModelResponseText(text, upstreamResponse.headers.get('content-type') ?? '')
           exchange.response = parsed.response
           exchange.hiddenReasoning = parsed.hidden
+          exchange.invalidResponse = parsed.invalid === true
+          exchange.invalidReason = parsed.invalidReason ?? null
           exchange.durationMs = Date.now() - startedAt
         } catch (error) {
           const timedOut = controller.signal.aborted

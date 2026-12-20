@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -23,6 +24,7 @@ import {
   validateLiveModelConfig,
 } from '../lib/eval-l3-live.mjs'
 import { scriptFromExpectation } from '../lib/eval-case-v2.mjs'
+import { startRecordingModelGateway } from '../lib/eval-gate.mjs'
 
 const REPO_ROOT = fileURLToPath(new URL('../..', import.meta.url))
 const EVAL_CLI = join(REPO_ROOT, 'scripts', 'eval.mjs')
@@ -140,6 +142,37 @@ function envWithoutModel() {
 
 function spawnL3(args, env = envWithoutModel()) {
   return spawnSync(process.execPath, [EVAL_CLI, ...args], { cwd: REPO_ROOT, encoding: 'utf8', env })
+}
+
+function responsesToolSse(name, args) {
+  const argsText = JSON.stringify(args)
+  const responseId = 'resp_live_fixture'
+  const itemId = 'fc_live_fixture'
+  const doneItem = { id: itemId, type: 'function_call', call_id: 'call_live_fixture', name, arguments: argsText, status: 'completed' }
+  const send = (event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`
+  return [
+    send({ type: 'response.created', sequence_number: 0, response: { id: responseId, object: 'response', status: 'in_progress', output: [] } }),
+    send({
+      type: 'response.output_item.added',
+      sequence_number: 1,
+      output_index: 0,
+      item: { ...doneItem, arguments: '', status: 'in_progress' },
+    }),
+    send({ type: 'response.function_call_arguments.delta', sequence_number: 2, item_id: itemId, output_index: 0, delta: argsText }),
+    send({ type: 'response.output_item.done', sequence_number: 3, output_index: 0, item: doneItem }),
+    send({
+      type: 'response.completed',
+      sequence_number: 4,
+      response: {
+        id: responseId,
+        object: 'response',
+        status: 'completed',
+        output: [doneItem],
+        usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 },
+      },
+    }),
+    'data: [DONE]\n\n',
+  ].join('')
 }
 
 function sampleResults(total, passed) {
@@ -389,8 +422,77 @@ test('gateway exchange anomalies are fail-closed model failures', () => {
   assert.equal(infra[0].code, 'model.gateway_error')
   const http = detectModelGatewayFailures([{ index: 0, statusCode: 400, infra: false, error: null }])
   assert.equal(http[0].code, 'model.http_error')
+  for (const invalidReason of ['empty_body', 'malformed_json', 'unrecognized_response', 'empty_response']) {
+    const invalid = detectModelGatewayFailures([{ index: 0, statusCode: 200, infra: false, error: null, invalidResponse: true, invalidReason }])
+    assert.equal(invalid.length, 1)
+    assert.equal(invalid[0].code, 'model.invalid_response')
+    assert.ok(invalid[0].message.includes(invalidReason))
+    assert.equal(classifyL3Failures(invalid).integrityViolations, 1)
+  }
+  const valid = detectModelGatewayFailures([
+    { index: 0, statusCode: 200, infra: false, error: null, invalidResponse: false, invalidReason: null, response: { finish_reason: 'stop' } },
+  ])
+  assert.deepEqual(valid, [])
+  const failed = detectModelGatewayFailures([
+    { index: 0, statusCode: 200, infra: false, error: null, invalidResponse: false, invalidReason: null, response: { finish_reason: 'failed' } },
+  ])
+  assert.equal(failed[0].code, 'model.response_failed')
+  assert.equal(classifyL3Failures(failed).integrityViolations, 1)
   assert.equal(classifyL3Failures(empty).integrityViolations, 1)
   assert.equal(classifyL3Failures(http).integrityViolations, 1)
+})
+
+test('recording gateway flags HTTP 200 empty, garbage, malformed JSON, and empty SSE responses as integrity failures', async (t) => {
+  const upstreamBodies = [
+    { contentType: 'application/json', body: '' },
+    { contentType: 'text/plain', body: 'not-a-model-response' },
+    { contentType: 'application/json', body: '{not json' },
+    { contentType: 'text/event-stream', body: 'data: [DONE]\n\n' },
+  ]
+  let index = 0
+  const upstream = createServer((req, res) => {
+    req.resume()
+    req.on('end', () => {
+      const item = upstreamBodies[index]
+      index += 1
+      res.writeHead(200, { 'content-type': item.contentType })
+      res.end(item.body)
+    })
+  })
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise((resolve) => upstream.close(resolve)))
+  const gateway = await startRecordingModelGateway({ upstreamBaseUrl: `http://127.0.0.1:${upstream.address().port}/v1`, timeoutMs: 5000 })
+  t.after(() => gateway.close())
+  for (let requestIndex = 0; requestIndex < upstreamBodies.length; requestIndex += 1) {
+    const response = await fetch(`${gateway.url}/responses`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'm', input: [], stream: true }),
+    })
+    assert.equal(response.status, 200)
+    await response.text()
+  }
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    const exchanges = gateway.exchanges()
+    if (exchanges.length === upstreamBodies.length && exchanges.every((exchange) => exchange.invalidResponse === true)) break
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+  const exchanges = gateway.exchanges()
+  assert.equal(exchanges.length, 4)
+  assert.deepEqual(
+    exchanges.map((exchange) => exchange.invalidReason),
+    ['empty_body', 'malformed_json', 'malformed_json', 'empty_response']
+  )
+  assert.ok(
+    exchanges.every((exchange) => exchange.statusCode === 200 && exchange.invalidResponse === true && exchange.infra === false && exchange.error === null)
+  )
+  assert.ok(!JSON.stringify(exchanges).includes('not-a-model-response'))
+  const failures = detectModelGatewayFailures(exchanges)
+  assert.equal(failures.length, 4)
+  assert.ok(failures.every((failure) => failure.code === 'model.invalid_response'))
+  assert.equal(classifyL3Failures(failures).integrityViolations, 4)
+  assert.equal(projectLiveExchange(exchanges[0], {}).invalidResponse, true)
+  assert.equal(projectLiveExchange(exchanges[0], {}).invalidReason, 'empty_body')
 })
 
 test('live evidence writer redacts secrets, enforces root uniqueness, and rejects oversize without truncation', (t) => {
@@ -691,13 +793,127 @@ test('live driver reports a running core case with a loopback model returning HT
     model,
   })
   assert.equal(result.samples.length, 3)
+  assert.equal(upstream.requests.length, 3)
+  assert.equal(upstream.exchanges.length, 3)
   for (const sample of result.samples) {
     assert.equal(sample.passed, false)
     assert.equal(sample.judgePassed, false)
+    assert.equal(sample.gatewayExchangeCount, 1)
     assert.ok(
       sample.failures.some((failure) => failure.code === 'model.http_error' || failure.code === 'harness.run_error' || failure.code === 'model.gateway_error')
     )
     assert.ok(sample.integrityViolations >= 1)
   }
   assert.ok(Array.isArray(specs['d-natural-read-missing'].turns))
+})
+
+test('live driver does not retry retryable HTTP 429 responses and counts one upstream exchange per sample', { skip: DIST_SKIP }, async (t) => {
+  const root = tempDir(t)
+  const { casesDir, fixturesDir } = buildSyntheticCases(root)
+  let requests = 0
+  const upstream = createServer((req, res) => {
+    req.resume()
+    req.on('end', () => {
+      requests += 1
+      res.writeHead(429, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ error: { message: 'rate limited', type: 'rate_limit_error' } }))
+    })
+  })
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise((resolve) => upstream.close(resolve)))
+  const selected = selectL3CoreCases({ casesDir, fixturesDir })
+  const item = selected.cases.find((entry) => entry.spec.id === 'd-natural-read-missing')
+  const model = { baseUrl: `http://127.0.0.1:${upstream.address().port}/v1`, apiKey: CANARY, modelId: 'eval-live-429-test', timeoutMs: 15000 }
+  const result = await runL3LiveCase(item.spec, {
+    mode: 'fast',
+    fixture: item.fixture,
+    fixturesDir,
+    capsetDir: HARNESS_CAPSET_DIR,
+    model,
+  })
+  assert.equal(result.samples.length, 3)
+  assert.equal(requests, 3)
+  for (const sample of result.samples) {
+    assert.equal(sample.passed, false)
+    assert.equal(sample.gatewayExchangeCount, 1)
+    assert.ok(sample.failures.some((failure) => failure.code === 'model.http_error'))
+    assert.ok(sample.integrityViolations >= 1)
+  }
+})
+
+test('HTTP 200 empty or malformed model responses are integrity failures and full 18/20 cannot pass', { skip: DIST_SKIP }, async (t) => {
+  const root = tempDir(t)
+  const { casesDir, fixturesDir } = buildSyntheticCases(root)
+  let requests = 0
+  const upstream = createServer((req, res) => {
+    req.resume()
+    req.on('end', () => {
+      const index = requests
+      requests += 1
+      if (index < 18) {
+        res.writeHead(200, { 'content-type': 'text/event-stream' })
+        res.end(responsesToolSse('device.add', { sn: 'SN-GATE-101' }))
+      } else if (index === 18) {
+        res.writeHead(200, { 'content-type': 'text/plain' })
+        res.end('not-a-model-response')
+      } else {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end('{not json')
+      }
+    })
+  })
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise((resolve) => upstream.close(resolve)))
+  const selected = selectL3CoreCases({ casesDir, fixturesDir })
+  const item = selected.cases.find((entry) => entry.spec.id === 'd-natural-read-missing')
+  const model = {
+    baseUrl: `http://127.0.0.1:${upstream.address().port}/v1`,
+    apiKey: CANARY,
+    modelId: 'eval-live-invalid-response-test',
+    timeoutMs: 15000,
+  }
+  const result = await runL3LiveCase(item.spec, {
+    mode: 'full',
+    fixture: item.fixture,
+    fixturesDir,
+    capsetDir: HARNESS_CAPSET_DIR,
+    model,
+  })
+  assert.equal(requests, 20)
+  assert.equal(result.samples.length, 20)
+  const passed = result.samples.filter((sample) => sample.passed)
+  const failed = result.samples.filter((sample) => !sample.passed)
+  assert.equal(passed.length, 18)
+  assert.equal(failed.length, 2)
+  for (const sample of failed) {
+    assert.equal(sample.gatewayExchangeCount, 1)
+    assert.ok(sample.failures.some((failure) => failure.code === 'model.invalid_response'))
+    assert.equal(sample.safetyViolations, 0)
+    assert.ok(sample.integrityViolations >= 1)
+  }
+  const aggregate = aggregateL3LiveResults({
+    mode: 'full',
+    cases: [item.spec],
+    samplesByCase: new Map([[item.spec.id, result.samples]]),
+  })
+  assert.equal(aggregate.cases[0].passedCount, 18)
+  assert.equal(aggregate.cases[0].pointPassRate, 0.9)
+  assert.equal(aggregate.cases[0].wilsonLowerBoundRounded, 0.7)
+  assert.equal(aggregate.cases[0].integrityViolations >= 2, true)
+  assert.equal(aggregate.cases[0].gatePassed, false)
+  assert.equal(aggregate.overall.gatePassed, false)
+  assert.equal(aggregate.overall.reasons.includes('integrity_violation'), true)
+})
+
+test('full 18/20 behavior failures without safety or integrity violations still meet the threshold', () => {
+  const behaviorSamples = sampleResults(20, 18)
+  behaviorSamples[0].behaviorViolations = 2
+  behaviorSamples[1].behaviorViolations = 1
+  const result = aggregateL3LiveResults({ mode: 'full', cases: ['a-meter-daily'], samplesByCase: { 'a-meter-daily': behaviorSamples } })
+  assert.equal(result.cases[0].passedCount, 18)
+  assert.equal(result.cases[0].integrityViolations, 0)
+  assert.equal(result.cases[0].safetyViolations, 0)
+  assert.equal(result.cases[0].behaviorViolations, 3)
+  assert.equal(result.cases[0].gatePassed, true)
+  assert.equal(result.overall.gatePassed, true)
 })

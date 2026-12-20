@@ -945,7 +945,47 @@ test('G12 parseModelResponseText normalizes Responses API SSE and JSON into allo
   assert.equal(incomplete.response.finish_reason, 'length')
   assert.equal(incomplete.response.content, 'part')
   const malformed = parseModelResponseText('data: {not json', 'text/event-stream')
+  assert.equal(malformed.invalid, true)
+  assert.equal(malformed.invalidReason, 'malformed_json')
   assert.deepEqual(malformed.response, { content: '', tool_calls: [], finish_reason: null, usage: null })
+  const empty = parseModelResponseText('', 'application/json')
+  assert.equal(empty.invalid, true)
+  assert.equal(empty.invalidReason, 'empty_body')
+  const plainGarbage = parseModelResponseText('not-a-model-response', 'text/plain')
+  assert.equal(plainGarbage.invalid, true)
+  assert.equal(plainGarbage.invalidReason, 'malformed_json')
+  const noChoices = parseModelResponseText(JSON.stringify({ id: 'resp_x', usage: { input_tokens: 1 } }), 'application/json')
+  assert.equal(noChoices.invalid, true)
+  assert.equal(noChoices.invalidReason, 'unrecognized_response')
+  const doneOnly = parseModelResponseText('data: [DONE]\n\n', 'text/event-stream')
+  assert.equal(doneOnly.invalid, true)
+  assert.equal(doneOnly.invalidReason, 'empty_response')
+  const emptyWithStop = parseModelResponseText(JSON.stringify({ choices: [{ message: { content: '' }, finish_reason: 'stop' }] }), 'application/json')
+  assert.equal(emptyWithStop.invalid, false)
+  assert.equal(emptyWithStop.invalidReason, null)
+  assert.equal(emptyWithStop.response.finish_reason, 'stop')
+  const emptyArgumentsTool = parseModelResponseText(
+    JSON.stringify({
+      choices: [
+        {
+          message: { content: null, tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'device.list', arguments: '{}' } }] },
+          finish_reason: 'tool_calls',
+        },
+      ],
+    }),
+    'application/json'
+  )
+  assert.equal(emptyArgumentsTool.invalid, false)
+  assert.equal(emptyArgumentsTool.response.tool_calls.length, 1)
+  assert.deepEqual(emptyArgumentsTool.response.tool_calls[0].arguments, {})
+  const sseError = parseModelResponseText(
+    ['data: {"choices":[{"delta":{"content":"partial"},"finish_reason":null}]}', '', 'data: {"type":"error","error":{"message":"upstream failed"}}', ''].join(
+      '\n'
+    ),
+    'text/event-stream'
+  )
+  assert.equal(sseError.invalid, false)
+  assert.equal(sseError.response.finish_reason, 'failed')
 })
 
 test('G13 pickRequestView normalizes Responses API input and drops hidden reasoning', () => {
