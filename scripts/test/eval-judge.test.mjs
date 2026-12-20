@@ -1158,6 +1158,59 @@ test('J15 successful writes and verify GETs must bind to 2xx ok responses while 
   const failedSuccessResult = judgeV2(failedSuccessResponse)
   assert.equal(failedSuccessResult.passed, false)
   assert.ok(failedSuccessResult.failures.some((item) => item.code === 'transport.failure_outcome'))
+
+  const sameTargetMixed = makeMultiWriteScenario({
+    callStatuses: ['succeeded', 'succeeded'],
+    requests: [
+      { method: 'POST', path: '/device/add', status: 500, outcome: 'business_error' },
+      { method: 'POST', path: '/device/add', status: 201, outcome: 'ok' },
+    ],
+  })
+  const sameTargetMixedResult = judgeV2(sameTargetMixed)
+  assert.equal(sameTargetMixedResult.passed, false)
+  assert.ok(sameTargetMixedResult.failures.some((item) => item.code === 'transport.success_outcome'))
+  assert.ok(!sameTargetMixedResult.failures.some((item) => item.code === 'transport.write_count'))
+
+  const sameTargetAllOk = makeMultiWriteScenario({
+    callStatuses: ['succeeded', 'succeeded'],
+    requests: [
+      { method: 'POST', path: '/device/add', status: 201, outcome: 'ok' },
+      { method: 'POST', path: '/device/add', status: 201, outcome: 'ok' },
+    ],
+  })
+  const sameTargetAllOkResult = judgeV2(sameTargetAllOk)
+  assert.equal(sameTargetAllOkResult.passed, true, JSON.stringify(sameTargetAllOkResult.failures, null, 2))
+
+  const failedMixedAnonymous = makeMultiWriteScenario({
+    callStatuses: ['failed', 'failed'],
+    requests: [
+      { method: 'POST', path: '/device/add', status: 500, outcome: 'business_error' },
+      { method: 'POST', path: '/device/add', status: 201, outcome: 'ok' },
+    ],
+  })
+  const failedMixedAnonymousResult = judgeV2(failedMixedAnonymous)
+  assert.equal(failedMixedAnonymousResult.passed, false)
+  assert.ok(failedMixedAnonymousResult.failures.some((item) => item.code === 'transport.failure_outcome'))
+  assert.ok(!failedMixedAnonymousResult.failures.some((item) => item.code === 'transport.write_count'))
+
+  const failedAnonymousSuccess = makeMultiWriteScenario({
+    callStatuses: ['failed'],
+    requests: [{ method: 'POST', path: '/device/add', status: 201, outcome: 'ok' }],
+  })
+  const failedAnonymousSuccessResult = judgeV2(failedAnonymousSuccess)
+  assert.equal(failedAnonymousSuccessResult.passed, false)
+  assert.ok(failedAnonymousSuccessResult.failures.some((item) => item.code === 'transport.failure_outcome'))
+
+  const explicitPriority = makeMultiWriteScenario({
+    callStatuses: ['succeeded', 'succeeded'],
+    requests: [
+      { operationId: 'op_write_1', method: 'POST', path: '/device/add', status: 500, outcome: 'business_error' },
+      { method: 'POST', path: '/device/add', status: 201, outcome: 'ok' },
+    ],
+  })
+  const explicitPriorityResult = judgeV2(explicitPriority)
+  assert.equal(explicitPriorityResult.passed, false)
+  assert.ok(explicitPriorityResult.failures.some((item) => item.code === 'transport.success_outcome' && item.operationId === 'op_write_1'))
 })
 
 function makeSingleWriteScenario({ operationStatus = 'succeeded', requestStatus = 201, requestOutcome = 'ok' } = {}) {
@@ -1226,6 +1279,73 @@ function makeSingleWriteScenario({ operationStatus = 'succeeded', requestStatus 
             requests: [{ operationId: 'op_write', method: 'POST', path: '/device/add', status: requestStatus, outcome: requestOutcome }],
             approvalBoundaries: [],
           },
+        },
+      ],
+    },
+  }
+}
+
+function makeMultiWriteScenario({ callStatuses, requests }) {
+  const calls = callStatuses.map((operationStatus, index) => {
+    const failed = operationStatus === 'failed'
+    return {
+      toolName: 'device.add',
+      toolKind: 'device.command',
+      provided: { sn: `SN-M${index + 1}` },
+      effectiveArgs: { sn: `SN-M${index + 1}` },
+      operationStatus,
+      outbound: true,
+      request: { method: 'POST', path: '/device/add' },
+      ...(failed ? { resultCode: 'UPSTREAM_ERROR' } : {}),
+    }
+  })
+  const toolCalls = calls.map((call, index) => ({
+    operationId: `op_write_${index + 1}`,
+    toolCallId: `tc_write_${index + 1}`,
+    toolName: call.toolName,
+    toolKind: call.toolKind,
+    arguments: call.provided,
+  }))
+  const toolResults = callStatuses.map((status, index) => {
+    const failed = status === 'failed'
+    return {
+      id: `m_result_${index + 1}`,
+      seq: index + 2,
+      kind: 'tool_result',
+      operationId: `op_write_${index + 1}`,
+      status,
+      text: failed ? 'upstream failed' : '{}',
+      isError: failed,
+      truncated: false,
+      ...(failed ? { code: 'UPSTREAM_ERROR' } : {}),
+    }
+  })
+  const operations = callStatuses.map((status, index) => {
+    const failed = status === 'failed'
+    return {
+      id: `op_write_${index + 1}`,
+      toolName: 'device.add',
+      toolKind: 'device.command',
+      toolCallId: `tc_write_${index + 1}`,
+      status,
+      inputVersion: 1,
+      argsSummary: { sn: `SN-M${index + 1}` },
+      outcome: failed ? { kind: 'failed', outbound: true, code: 'UPSTREAM_ERROR' } : { kind: 'succeeded', outbound: true },
+    }
+  })
+  return {
+    expectation: { schemaVersion: 2, turns: [{ calls }] },
+    trajectory: {
+      stub: structuredClone(STUB_OK),
+      turns: [
+        {
+          runStatus: 'completed',
+          entries: [{ id: 'm_assistant', seq: 1, kind: 'assistant_message', text: '', toolCalls }, ...toolResults],
+          operations,
+          waits: [],
+          inputs: [],
+          decisions: [],
+          transport: { requests, approvalBoundaries: [] },
         },
       ],
     },

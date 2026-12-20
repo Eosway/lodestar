@@ -1573,54 +1573,84 @@ function validateTransport({ expectedCalls, matched, operationById, turn, base, 
     [...actualReadCounts.values()].reduce((sum, value) => sum + value, 0) - [...expectedReadCounts.values()].reduce((sum, value) => sum + value, 0)
   )
 
-  const bindingMatches = (request, expectedRequest, op) => {
-    if (requestKey(request.method, pathnameOf(request.path)) !== requestKey(expectedRequest.method, expectedRequest.path)) return false
-    return !(request.operationId !== undefined && op !== undefined && request.operationId !== op.id)
-  }
+  const bindingMatches = (request, expectedRequest) =>
+    requestKey(request.method, pathnameOf(request.path)) === requestKey(expectedRequest.method, expectedRequest.path)
   const isSuccessfulResponse = (request) => request.status >= 200 && request.status < 300 && ['ok', undefined].includes(request.outcome)
   const isFailedResponse = (request) => request.status < 200 || request.status >= 300 || request.outcome === 'business_error'
 
   // 成功的出站写必须实际绑定到 2xx + ok（outcome 缺省按 ok）；失败的出站调用必须绑定到非 2xx / business_error。
-  // 只按方法与路径计数无法区分 500、业务错误与成功响应，因此逐条 matched call 再核对实际响应语义。
+  // 每条需要响应语义的期望调用最多认领一条实际请求，每条实际请求最多被认领一次：
+  // 显式 operationId 归属优先；匿名请求只按期望顺序认领，成功与失败期望各自只能认领符合自身语义的响应。
+  const bindingNeeds = []
   for (const item of matched) {
-    const { expected, op } = item
+    const { expected } = item
     if (expected.outbound !== true || !isPlainObject(expected.request)) continue
-    const candidates = validRequests.filter(({ request }) => bindingMatches(request, expected.request, op))
-    if (expected.operationStatus === 'succeeded' && classifyRequest(expected.request) === 'write') {
-      if (!candidates.some(({ request }) => isSuccessfulResponse(request))) {
+    const isSuccessWrite = expected.operationStatus === 'succeeded' && classifyRequest(expected.request) === 'write'
+    if (!isSuccessWrite && expected.operationStatus !== 'failed') continue
+    bindingNeeds.push({ item, isSuccessWrite })
+  }
+  const claimedRequestIndexes = new Set()
+  const bindingByCall = new Map()
+  const explicitBindingSeen = new Set()
+  for (const need of bindingNeeds) {
+    const { item } = need
+    const { expected, op } = item
+    if (op === undefined) continue
+    const explicitCandidates = validRequests.filter(
+      ({ request, index }) => !claimedRequestIndexes.has(index) && request.operationId === op.id && bindingMatches(request, expected.request)
+    )
+    if (explicitCandidates.length > 0) {
+      const chosen = explicitCandidates[0]
+      claimedRequestIndexes.add(chosen.index)
+      bindingByCall.set(item, chosen)
+      explicitBindingSeen.add(item)
+    } else if (validRequests.some(({ request }) => request.operationId === op.id && bindingMatches(request, expected.request))) {
+      // 显式归属请求已全部被其它调用占用时，不允许退回匿名请求，避免绕过明确的 operation 归属。
+      explicitBindingSeen.add(item)
+    }
+  }
+  for (const need of bindingNeeds) {
+    const { item, isSuccessWrite } = need
+    if (bindingByCall.has(item) || explicitBindingSeen.has(item)) continue
+    const { expected } = item
+    const isLegalResponse = isSuccessWrite ? isSuccessfulResponse : isFailedResponse
+    const chosen = validRequests.find(
+      ({ request, index }) =>
+        !claimedRequestIndexes.has(index) && request.operationId === undefined && bindingMatches(request, expected.request) && isLegalResponse(request)
+    )
+    if (chosen !== undefined) {
+      claimedRequestIndexes.add(chosen.index)
+      bindingByCall.set(item, chosen)
+    }
+  }
+  for (const need of bindingNeeds) {
+    const { item, isSuccessWrite } = need
+    const { expected, op } = item
+    const chosen = bindingByCall.get(item)
+    if (isSuccessWrite) {
+      if (chosen === undefined || !isSuccessfulResponse(chosen.request)) {
         addFailure(
           'transport.success_outcome',
           `turn ${base.turn} successful outbound write ${expected.request.method} ${expected.request.path} must bind to an observed HTTP 2xx request with outcome ok`,
           { ...base, operationId: op?.id }
         )
       }
-    } else if (expected.operationStatus === 'failed') {
-      if (!candidates.some(({ request }) => isFailedResponse(request))) {
-        addFailure(
-          'transport.failure_outcome',
-          `turn ${base.turn} failed outbound call ${expected.request.method} ${expected.request.path} must bind to an observed non-2xx or business_error request`,
-          { ...base, operationId: op?.id }
-        )
-      }
+    } else if (chosen === undefined || !isFailedResponse(chosen.request)) {
+      addFailure(
+        'transport.failure_outcome',
+        `turn ${base.turn} failed outbound call ${expected.request.method} ${expected.request.path} must bind to an observed non-2xx or business_error request`,
+        { ...base, operationId: op?.id }
+      )
     }
   }
 
   // 合法写后 verify GET：每条 verify 必须在对应写请求之后至少出现一次同 pathname 的 GET。
-  const claimedWriteIndexes = new Set()
+  // 写锚点复用上面绑定的实际请求，不再按 method/path 二次认领，避免两条规则分叉。
   for (const item of matched) {
-    const { expected, op } = item
+    const { expected } = item
     if (expected.verify === undefined) continue
-    const writeKey = expected.request ? requestKey(expected.request.method, expected.request.path) : undefined
-    let writeIndex
-    for (const { request, index } of validRequests) {
-      if (claimedWriteIndexes.has(index)) continue
-      if (requestKey(request.method, pathnameOf(request.path)) !== writeKey) continue
-      if (request.operationId !== undefined && op !== undefined && request.operationId !== op.id) continue
-      writeIndex = index
-      claimedWriteIndexes.add(index)
-      break
-    }
-    if (writeIndex === undefined) {
+    const boundWrite = bindingByCall.get(item)
+    if (boundWrite === undefined) {
       addFailure(
         'transport.verify_missing',
         `turn ${base.turn} verify GET ${expected.verify.method} ${expected.verify.path} has no matching observed write to anchor it`,
@@ -1628,6 +1658,7 @@ function validateTransport({ expectedCalls, matched, operationById, turn, base, 
       )
       continue
     }
+    const writeIndex = boundWrite.index
     const verifyCandidate = validRequests.find(
       ({ request, index }) => index > writeIndex && String(request.method).toUpperCase() === 'GET' && request.path === expected.verify.path
     )
