@@ -294,7 +294,7 @@ export function summarizeCaseMetas(metas, fixtureStats = {}) {
   }
 }
 
-function actionsToSteps(actions) {
+export function actionsToSteps(actions) {
   if (!Array.isArray(actions)) return []
   return actions.map((action) => {
     if (action.on === 'pendingApproval') return { type: 'decide', decision: action.decision }

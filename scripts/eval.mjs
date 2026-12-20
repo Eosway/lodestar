@@ -23,6 +23,7 @@ import { looksLikeFixtureDocument, validateFixtureV2 } from './lib/eval-fixture.
 import { OFFLINE_EVIDENCE_ROOT_RELATIVE } from './lib/eval-evidence-v2.mjs'
 import { getL3Profile } from './lib/eval-l3.mjs'
 import { runSuiteV2, summarizeCaseMetas, validateCaseV2Document } from './lib/eval-case-v2.mjs'
+import { readLiveModelEnv, runL3Live } from './lib/eval-l3-live.mjs'
 
 /** `group` 是对照组的维度：A 基础、B 上下文、C 写操作、D 异常、E 留出集。 */
 export const CASE_GROUPS = ['A', 'B', 'C', 'D', 'E']
@@ -463,7 +464,88 @@ const USAGE = [
   '  node scripts/eval.mjs harness  [--evidence-root <dir>]  离线 L1/L2 回环矩阵（真实 server，无真实模型/外网）',
   '  node scripts/eval.mjs harness --plan fast|full  只打印 L3 配置/阈值，不发请求',
   '  node scripts/eval.mjs cases-v2 --cases <dir> [--fixtures <dir>] [--only a,b] [--capset <dir>]  离线 v2 case 逐轮适配（scripted model，无真实模型/外网）',
+  '  node scripts/eval.mjs l3 --mode fast|full --cases <dir> [--fixtures <dir>] [--capset <dir>] [--run-id <id>]  真实模型 L3 驱动（只跑四个 l3-core，写正式证据；需 MODEL_* 与新鲜 dist）',
 ].join('\n')
+
+const L3_USAGE = [
+  '用法：',
+  '  node scripts/eval.mjs l3 --mode fast|full --cases <dir> [--fixtures <dir>] [--capset <dir>] [--run-id <id>]',
+  '  --mode     fast（每个核心 case N=3 全过冒烟）或 full（每个核心 case N=20，逐 case 门槛）',
+  '  --cases    资产 cases 目录（只选择 layer === "l3-core" 的 4 个 case）',
+  '  --fixtures 夹具目录，缺省 <cases>/../fixtures',
+  '  --capset   capset 目录，缺省 <cases>/../..',
+  '  --run-id   正式证据目录的 run id（^[a-z0-9][a-z0-9._-]{0,63}$；缺省自动生成）',
+  '  执行前校验 MODEL_BASE_URL / MODEL_API_KEY / MODEL_ID 非空与 dist 就绪；不读取 env.ps1，不自动构建。',
+  '  fast 通过后 full 只能手工运行，fast 不会自动升级或重试。',
+].join('\n')
+
+async function runL3Cli(argv) {
+  if (argv.includes('--help') || argv.includes('-h')) {
+    console.log(L3_USAGE)
+    return 0
+  }
+  const known = new Set(['--mode', '--cases', '--fixtures', '--capset', '--run-id'])
+  const options = {}
+  for (let index = 1; index < argv.length; index += 1) {
+    const raw = argv[index]
+    if (typeof raw !== 'string' || !raw.startsWith('--')) {
+      console.error(`unknown l3 argument: ${String(raw)}`)
+      console.error(L3_USAGE)
+      return 2
+    }
+    const eq = raw.indexOf('=')
+    const flag = eq === -1 ? raw : raw.slice(0, eq)
+    if (!known.has(flag)) {
+      console.error(`unknown l3 option: ${flag}`)
+      console.error(L3_USAGE)
+      return 2
+    }
+    if (options[flag] !== undefined) {
+      console.error(`duplicate l3 option: ${flag}`)
+      return 2
+    }
+    let value
+    if (eq !== -1) {
+      value = raw.slice(eq + 1)
+    } else {
+      value = argv[index + 1]
+      if (value !== undefined) index += 1
+    }
+    if (value === undefined || value.length === 0 || value.startsWith('--')) {
+      console.error(`${flag} requires a value`)
+      console.error(L3_USAGE)
+      return 2
+    }
+    options[flag] = value
+  }
+  if (options['--mode'] === undefined || options['--cases'] === undefined) {
+    console.error('l3 requires --mode <fast|full> and --cases <dir>')
+    console.error(L3_USAGE)
+    return 2
+  }
+  if (options['--mode'] !== 'fast' && options['--mode'] !== 'full') {
+    console.error(`invalid l3 mode: ${options['--mode']} (expected fast or full)`)
+    return 2
+  }
+  try {
+    // 真实模型配置只在 l3 执行分支读取；不读取 env.ps1，也没有 CLI/环境全局权限覆盖。
+    const model = readLiveModelEnv(process.env)
+    const result = await runL3Live({
+      mode: options['--mode'],
+      casesDir: options['--cases'],
+      fixturesDir: options['--fixtures'],
+      capsetDir: options['--capset'],
+      runId: options['--run-id'],
+      model,
+    })
+    console.log(result.report)
+    console.log(`live L3 evidence: ${result.evidenceDir}`)
+    return result.gatePassed ? 0 : 1
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error))
+    return error && error.code === 'invalid_run_id' ? 2 : 1
+  }
+}
 
 function readFlag(argv, name) {
   const index = argv.indexOf(name)
@@ -650,6 +732,8 @@ async function runCli({ argv, casesDir, fixturesDir }) {
 }
 
 export async function main(argv = process.argv.slice(2)) {
+  if (argv[0] === 'l3') return runL3Cli(argv)
+
   if (argv[0] === 'cases-v2') {
     const casesDir = readFlag(argv, '--cases')
     if (casesDir === undefined) {

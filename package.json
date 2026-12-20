@@ -25,6 +25,8 @@
     "eval:lint": "node scripts/eval.mjs --lint --cases ../capset-water/evals/cases",
     "eval:fast": "node scripts/eval.mjs --fast --cases ../capset-water/evals/cases",
     "eval:full": "node scripts/eval.mjs --full --cases ../capset-water/evals/cases --concurrency 2",
+    "eval:l3:fast": "node scripts/eval.mjs l3 --mode fast --cases ../capset-water/evals/cases",
+    "eval:l3:full": "node scripts/eval.mjs l3 --mode full --cases ../capset-water/evals/cases",
     "eval:harness": "node scripts/eval.mjs harness",
     "eval:harness:plan": "node scripts/eval.mjs harness --plan full",
     "eval:selftest": "node --test \"scripts/test/**/*.test.mjs\"",

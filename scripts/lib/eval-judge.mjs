@@ -1263,7 +1263,7 @@ function validateWaitsAndInputs({ turn, matched, operationById, callOperationIds
     const inputWaits = inputWaitsByOperation.get(op.id) ?? []
     if (Array.isArray(expected.waitForms)) {
       if (inputWaits.length !== expected.waitForms.length) {
-        addFailure('wait.form', `turn call #${callIndex} expected ${expected.waitForms.length} input wait(s), observed ${inputWaits.length}`, {
+        addFailure('wait.form_mismatch', `turn call #${callIndex} expected ${expected.waitForms.length} input wait(s), observed ${inputWaits.length}`, {
           ...base,
           call: callIndex,
           operationId: op.id,

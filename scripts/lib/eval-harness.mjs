@@ -298,7 +298,12 @@ export async function createOfflineStack(scenario = {}) {
   const clockNow = scenario.clockNow ?? fixtureDocument.clock?.now ?? DEFAULT_EVAL_CLOCK
   const confirmationSecret = scenario.confirmationSecret ?? DEFAULT_CONFIRMATION_SECRET
   const backendToken = scenario.backendToken ?? DEFAULT_BACKEND_TOKEN
-  const modelApiKey = scenario.modelApiKey ?? DEFAULT_MODEL_API_KEY
+  const liveModel = isPlainObject(scenario.liveModel) ? scenario.liveModel : null
+  const externalGateway = liveModel?.gateway
+  if (liveModel && (!externalGateway || typeof externalGateway.url !== 'string' || typeof externalGateway.exchanges !== 'function')) {
+    throw new Error('liveModel requires a recording model gateway with url and exchanges()')
+  }
+  const modelApiKey = scenario.modelApiKey ?? liveModel?.apiKey ?? DEFAULT_MODEL_API_KEY
   const permissions = scenario.permissions ?? ['device:read', 'device:write']
   const gatewaysSecrets = [confirmationSecret, backendToken, modelApiKey, ...(scenario.evidenceSecrets ?? [])]
 
@@ -309,7 +314,21 @@ export async function createOfflineStack(scenario = {}) {
   let store
   const tmpDir = mkdtempSync(join(tmpdir(), 'lodestar-eval-harness-'))
   try {
-    gateway = await createScriptedModelEndpoint(scenario.script ?? [], { secrets: gatewaysSecrets }).start()
+    if (liveModel) {
+      // The live recording gateway is owned by the caller (eval-l3-live) so it can
+      // project exchanges after the stack has closed. Expose it through the same
+      // read-only surface used by buildMeta/runOfflineScenario, but never close it here.
+      gateway = {
+        baseUrl: externalGateway.url,
+        requests: [],
+        exchanges: [],
+        rawGateway: externalGateway,
+        exhausted: 0,
+        async close() {},
+      }
+    } else {
+      gateway = await createScriptedModelEndpoint(scenario.script ?? [], { secrets: gatewaysSecrets }).start()
+    }
     const capset = await loadCapset({ dir: capsetDir, schemas: loadRealSchemas(), dataScopePolicy: 'off' })
     const dbPath = join(tmpDir, 'runtime.db')
     store = openRuntimeStore(dbPath)
@@ -381,7 +400,7 @@ export async function createOfflineStack(scenario = {}) {
         writeToolsMode: 'on',
         confirmationSecret,
         confirmationSecretState: 'configured',
-        runTimeoutMs: 20000,
+        runTimeoutMs: scenario.runTimeoutMs ?? liveModel?.timeoutMs ?? 20000,
         maxToolCalls: scenario.maxToolCalls ?? 20,
         reconcileIntervalMs: 0,
         approvalTtlMs: 120000,
@@ -392,10 +411,10 @@ export async function createOfflineStack(scenario = {}) {
         model: {
           baseUrl: gateway.baseUrl,
           apiKey: modelApiKey,
-          modelId: scenario.modelId ?? DEFAULT_MODEL_ID,
-          reasoning: false,
-          contextWindow: 128000,
-          maxTokens: 4096,
+          modelId: scenario.modelId ?? liveModel?.modelId ?? DEFAULT_MODEL_ID,
+          reasoning: liveModel?.reasoning === true,
+          contextWindow: liveModel?.contextWindow ?? 128000,
+          maxTokens: liveModel?.maxTokens ?? 4096,
         },
       },
       capset,
@@ -770,7 +789,8 @@ async function executeStep(stack, runId, snapshot, step, records) {
 }
 
 function buildMeta({ stack, scenario, clockNow }) {
-  const { promptSha } = computePromptDigestFromRequest(stack.gateway.requests[0]?.body)
+  const rawLiveRequest = stack.gateway.rawGateway?.exchanges?.().find((exchange) => isPlainObject(exchange.requestBody))?.requestBody
+  const { promptSha } = computePromptDigestFromRequest(stack.gateway.requests[0]?.body ?? rawLiveRequest)
   return {
     harnessSchemaVersion: HARNESS_SCHEMA_VERSION,
     fixtureSchemaVersion: 2,
@@ -852,12 +872,12 @@ export async function runOfflineScenario(scenario, options = {}) {
     }
     const verdict = scenario.expectation ? judgeV2({ expectation: scenario.expectation, trajectory }) : null
     const meta = buildMeta({ stack, scenario, clockNow })
-    const exchanges = clone(stack.gateway.exchanges)
+    const exchanges = scenario.liveModel ? [] : clone(stack.gateway.exchanges)
     const state = {
       stubCounters,
       stubState: stack.stub.state(),
       turnRuns: finalSnapshots,
-      modelExhausted: stack.gateway.exhausted,
+      modelExhausted: scenario.liveModel ? 0 : stack.gateway.exhausted,
     }
     let evidence = null
     if (options.evidenceRoot) {

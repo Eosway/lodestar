@@ -24,6 +24,8 @@
 
 模型端点只把 allowlist 后的请求/响应写入内存 `exchanges`：请求字段仅 `model/messages/tools/stream/store/max_output_tokens`（`input` 归一为 `messages`，`reasoning`/`thinking` 块丢弃，headers/凭据不进入记录），响应仅 `content/tool_calls/finish_reason/usage`。原始请求体只保留在进程内 `requests` 供脚本串联，不落盘。
 
+`scenario.liveModel`（P5a 真实模型 L3 驱动使用）可替换脚本端点：传入 `{gateway,apiKey,modelId,reasoning?,contextWindow?,maxTokens?,timeoutMs?}`，其中 `gateway` 是外部启动的本地 OpenAI-compatible 代理（不归 `runOfflineScenario` 所有、结束时不会关闭）。其余真实 server/stub/SQLite/固定时钟/身份头/transport 观测保持不变；`settings.model.baseUrl` 指向 `gateway.url`，`buildMeta.promptSha` 从真实模型请求读取；live 模式不把原始 `exchanges` 放回结果（由调用方投影为 allowlist 证据）。`runTimeoutMs`/`timeoutMs` 可由场景覆盖。
+
 ## 2. Trajectory 归一化
 
 `runOfflineScenario` 把每轮真实观测映射为 judge v2 的 Trajectory：

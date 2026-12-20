@@ -203,7 +203,7 @@ v1 判分从最终答复里找中文子串、依赖 `toolsMustCall`/`replyMustCo
 - 下一个 wait 的 `form.missing` 必须等于上一个 `awaiting_input` 回执的 `missing`。
 - expectation 声明 `waitForms[].domains` 时，对应 observed input wait 的 `form.missing`、`fields[].path/required` 仍严格对齐，`fields[].schema` 仅按公开 wait.form 约束子集 `type/enum/items` 对齐（非公开 validator 约束不要求出现），否则 `wait.form_domains`。
 - `awaiting_input` 的 call 必须观察到同 Operation、同 `inputVersion` 的 input wait 且 `status === "open"`；缺少 → `wait.expected_missing` / `wait.status`，不得出现 tool_result 或成功回执。
-- expectation 中声明的 `waitForms` 必须数量、顺序、每个 `missing` 深相等；observed 存在 wait/尝试但 expectation 未声明 → `wait.expected_missing` / `input.expected_missing`；数量不符 → `wait.form` / `input.count`；逐条版本/状态/values/回执字段不符 → `input.mismatch` / `input.receipt_mismatch` / `input.error_mismatch`。
+- expectation 中声明的 `waitForms` 必须数量、顺序、每个 `missing` 深相等；observed 存在 wait/尝试但 expectation 未声明 → `wait.expected_missing` / `input.expected_missing`；`waitForms` 数量或 `missing` 不符 → `wait.form_mismatch`（`wait.form` 仅用于 observed 表单结构本身畸形）；N3 `inputs` 数量不符 → `input.count`；逐条版本/状态/values/回执字段不符 → `input.mismatch` / `input.receipt_mismatch` / `input.error_mismatch`。
 
 ### 4. N2 审批
 

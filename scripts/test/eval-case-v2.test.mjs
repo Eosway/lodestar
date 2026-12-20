@@ -447,6 +447,13 @@ test('judge decision 102: waiting/awaiting_input PASS, maxRequests/domains/ordin
   assert.equal(judgeV2(scenario).passed, true)
 
   scenario = makeWaitingScenario()
+  const waitForm = scenario.expectation.turns[0].calls[0].waitForms[0]
+  scenario.expectation.turns[0].calls[0].waitForms.push(structuredClone(waitForm))
+  let countVerdict = judgeV2(scenario)
+  assert.ok(failureCodes(countVerdict).includes('wait.form_mismatch'))
+  assert.ok(!failureCodes(countVerdict).includes('wait.form'))
+
+  scenario = makeWaitingScenario()
   scenario.trajectory.turns[0].transport.requests = [{ method: 'GET', path: '/device', status: 200, outcome: 'ok' }]
   let verdict = judgeV2(scenario)
   assert.equal(verdict.passed, false)

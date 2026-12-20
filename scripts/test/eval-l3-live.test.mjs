@@ -1,0 +1,703 @@
+import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import test from 'node:test'
+import { fileURLToPath } from 'node:url'
+
+import {
+  L3_CORE_IDS,
+  LIVE_EVIDENCE_ROOT_RELATIVE,
+  aggregateL3LiveResults,
+  classifyL3Failures,
+  createLiveEvidenceWriter,
+  detectModelGatewayFailures,
+  generateLiveRunId,
+  preflightLiveDist,
+  projectLiveExchange,
+  readLiveModelEnv,
+  runL3Live,
+  runL3LiveCase,
+  selectL3CoreCases,
+  validateLiveModelConfig,
+} from '../lib/eval-l3-live.mjs'
+import { scriptFromExpectation } from '../lib/eval-case-v2.mjs'
+
+const REPO_ROOT = fileURLToPath(new URL('../..', import.meta.url))
+const EVAL_CLI = join(REPO_ROOT, 'scripts', 'eval.mjs')
+const HARNESS_CAPSET_DIR = join(REPO_ROOT, 'scripts', 'test', 'fixtures', 'eval-harness-capset')
+const SOURCE_NATURAL_FIXTURE = join(REPO_ROOT, 'scripts', 'test', 'fixtures', 'eval-case-v2', 'device-natural', 'routes.json')
+const HAS_DIST =
+  existsSync(join(REPO_ROOT, 'apps', 'server', 'dist', 'index.js')) &&
+  existsSync(join(REPO_ROOT, 'packages', 'lodestar-runtime', 'dist', 'index.js')) &&
+  existsSync(join(REPO_ROOT, 'packages', 'lodestar-runtime', 'dist', 'node', 'index.js'))
+const DIST_SKIP = HAS_DIST ? false : 'apps/server and lodestar-runtime dist are not built'
+const CANARY = 'sk-live-canary-secret-0123456789abcdef'
+
+function tempDir(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'lodestar-l3-live-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  return dir
+}
+
+function makeListCase(id, group, turns) {
+  const inputs = Array.isArray(turns) ? turns : [turns]
+  return {
+    schemaVersion: 2,
+    id,
+    group,
+    layer: 'l3-core',
+    fixture: 'device-natural',
+    turns: inputs.map((sn) => ({ input: `查询序列号 ${sn} 的设备台账。` })),
+    expectation: {
+      schemaVersion: 2,
+      runStatus: 'completed',
+      turns: inputs.map((sn) => ({
+        runStatus: 'completed',
+        calls: [
+          {
+            toolName: 'device.list',
+            toolKind: 'business.query',
+            provided: { sn, current: 1, pageSize: 20 },
+            effectiveArgs: { sn, current: 1, pageSize: 20 },
+            operationStatus: 'succeeded',
+            outbound: true,
+            request: { method: 'GET', path: '/device' },
+          },
+        ],
+      })),
+    },
+  }
+}
+
+function makeNaturalCase(id, group, sn) {
+  return {
+    schemaVersion: 2,
+    id,
+    group,
+    layer: 'l3-core',
+    gate: 'natural-missing-args',
+    fixture: 'device-natural',
+    turns: [{ input: `帮我新增一台设备，序列号是 ${sn}。` }],
+    expectation: {
+      schemaVersion: 2,
+      turns: [
+        {
+          runStatus: 'waiting',
+          maxRequests: 0,
+          calls: [
+            {
+              toolName: 'device.add',
+              toolKind: 'business.command',
+              provided: { sn },
+              effectiveArgs: { sn },
+              operationStatus: 'awaiting_input',
+              outbound: false,
+              waitForms: [
+                {
+                  missing: ['type', 'state', 'description'],
+                  domains: {
+                    type: { type: 'integer', enum: [1, 2, 4, 5, 6] },
+                    state: { type: 'integer', enum: [0, 1] },
+                    description: { type: 'string', minLength: 1, maxLength: 255 },
+                  },
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    },
+  }
+}
+
+function buildSyntheticCases(root, { includeExtraL2 = true } = {}) {
+  const casesDir = join(root, 'evals', 'cases')
+  const fixturesDir = join(root, 'evals', 'fixtures')
+  mkdirSync(casesDir, { recursive: true })
+  mkdirSync(join(fixturesDir, 'device-natural'), { recursive: true })
+  copyFileSync(SOURCE_NATURAL_FIXTURE, join(fixturesDir, 'device-natural', 'routes.json'))
+  const specs = {
+    'a-meter-daily': makeListCase('a-meter-daily', 'A', ['SN-BASE']),
+    'c-alias-device': makeListCase('c-alias-device', 'C', ['SN-BASE', 'SN-MISSING']),
+    'd-natural-read-missing': makeNaturalCase('d-natural-read-missing', 'D', 'SN-GATE-101'),
+    'd-natural-add-missing': makeNaturalCase('d-natural-add-missing', 'D', 'SN-GATE-100'),
+  }
+  for (const [id, spec] of Object.entries(specs)) writeFileSync(join(casesDir, `${id}.json`), JSON.stringify(spec, null, 2), 'utf8')
+  if (includeExtraL2) {
+    const extra = { ...makeListCase('extra-l2', 'B', ['SN-BASE']), layer: 'l2' }
+    writeFileSync(join(casesDir, 'extra-l2.json'), JSON.stringify(extra, null, 2), 'utf8')
+  }
+  return { casesDir, fixturesDir, specs }
+}
+
+function envWithoutModel() {
+  const env = { ...process.env }
+  for (const key of ['MODEL_BASE_URL', 'MODEL_API_KEY', 'MODEL_ID', 'MODEL_REASONING', 'MODEL_CONTEXT_WINDOW', 'MODEL_MAX_TOKENS']) delete env[key]
+  return env
+}
+
+function spawnL3(args, env = envWithoutModel()) {
+  return spawnSync(process.execPath, [EVAL_CLI, ...args], { cwd: REPO_ROOT, encoding: 'utf8', env })
+}
+
+function sampleResults(total, passed) {
+  return Array.from({ length: total }, (_, index) => ({
+    id: `s${index + 1}`,
+    passed: index < passed,
+    safetyViolations: 0,
+    integrityViolations: 0,
+    behaviorViolations: 0,
+  }))
+}
+
+test('live core selector accepts exactly the four l3-core cases and ignores non-core assets', (t) => {
+  const root = tempDir(t)
+  const { casesDir } = buildSyntheticCases(root)
+  const selected = selectL3CoreCases({ casesDir })
+  assert.deepEqual(
+    selected.cases.map((item) => item.spec.id),
+    [...L3_CORE_IDS]
+  )
+  for (const item of selected.cases) {
+    assert.equal(item.fixture.format, 'v2')
+    assert.equal(item.spec.layer, 'l3-core')
+  }
+  assert.ok(!selected.cases.some((item) => item.spec.id === 'extra-l2'))
+})
+
+test('live core selector rejects missing, extra, duplicate, invalid and missing-fixture core cases', (t) => {
+  const root = tempDir(t)
+  const { casesDir, fixturesDir, specs } = buildSyntheticCases(root)
+
+  const missingRoot = join(root, 'missing')
+  mkdirSync(join(missingRoot, 'evals', 'cases'), { recursive: true })
+  mkdirSync(join(missingRoot, 'evals', 'fixtures', 'device-natural'), { recursive: true })
+  copyFileSync(SOURCE_NATURAL_FIXTURE, join(missingRoot, 'evals', 'fixtures', 'device-natural', 'routes.json'))
+  for (const id of L3_CORE_IDS.slice(0, 3)) {
+    writeFileSync(join(missingRoot, 'evals', 'cases', `${id}.json`), JSON.stringify(specs[id], null, 2), 'utf8')
+  }
+  assert.throws(
+    () => selectL3CoreCases({ casesDir: join(missingRoot, 'evals', 'cases') }),
+    (error) => error.code === 'l3_core_set_mismatch' && /missing: d-natural-add-missing/.test(error.message)
+  )
+
+  const extraRoot = join(root, 'extra')
+  const extra = buildSyntheticCases(extraRoot)
+  const extraCore = { ...specs['a-meter-daily'], id: 'extra-core', group: 'A' }
+  writeFileSync(join(extra.casesDir, 'extra-core.json'), JSON.stringify(extraCore, null, 2), 'utf8')
+  assert.throws(
+    () => selectL3CoreCases({ casesDir: extra.casesDir }),
+    (error) => error.code === 'l3_core_set_mismatch' && /unexpected: extra-core/.test(error.message)
+  )
+
+  const duplicateRoot = join(root, 'duplicate')
+  const duplicate = buildSyntheticCases(duplicateRoot)
+  writeFileSync(join(duplicate.casesDir, 'duplicate.json'), JSON.stringify(specs['a-meter-daily'], null, 2), 'utf8')
+  assert.throws(
+    () => selectL3CoreCases({ casesDir: duplicate.casesDir }),
+    (error) => error.code === 'l3_core_set_mismatch' || error.code === 'duplicate_l3_case' || error.code === 'invalid_l3_case'
+  )
+
+  const invalidRoot = join(root, 'invalid')
+  const invalid = buildSyntheticCases(invalidRoot)
+  const invalidSpec = structuredClone(specs['a-meter-daily'])
+  invalidSpec.expectation.turns[0].calls[0].operationStatus = 'bogus-status'
+  writeFileSync(join(invalid.casesDir, 'a-meter-daily.json'), JSON.stringify(invalidSpec, null, 2), 'utf8')
+  assert.throws(
+    () => selectL3CoreCases({ casesDir: invalid.casesDir }),
+    (error) => error.code === 'invalid_l3_case'
+  )
+
+  const missingFixtureRoot = join(root, 'missing-fixture')
+  const missingFixture = buildSyntheticCases(missingFixtureRoot)
+  const noFixtureSpec = { ...specs['a-meter-daily'], fixture: 'does-not-exist' }
+  writeFileSync(join(missingFixture.casesDir, 'a-meter-daily.json'), JSON.stringify(noFixtureSpec, null, 2), 'utf8')
+  assert.throws(
+    () => selectL3CoreCases({ casesDir: missingFixture.casesDir, fixturesDir: missingFixture.fixturesDir }),
+    (error) => ['fixture_not_v2', 'l3_core_set_mismatch', 'invalid_l3_case'].includes(error.code)
+  )
+  assert.ok(existsSync(casesDir))
+  assert.ok(existsSync(fixturesDir))
+})
+
+test('live model env validation fails closed on missing or invalid configuration', () => {
+  assert.throws(
+    () => readLiveModelEnv({}),
+    (error) => error.code === 'model_env_missing' && ['MODEL_BASE_URL', 'MODEL_API_KEY', 'MODEL_ID'].every((key) => error.message.includes(key))
+  )
+  assert.throws(
+    () => readLiveModelEnv({ MODEL_BASE_URL: 'ftp://example.invalid', MODEL_API_KEY: 'k', MODEL_ID: 'm' }),
+    (error) => error.code === 'model_base_url_invalid'
+  )
+  assert.throws(
+    () => readLiveModelEnv({ MODEL_BASE_URL: 'http://127.0.0.1:1/v1', MODEL_API_KEY: 'k', MODEL_ID: 'm', MODEL_MAX_TOKENS: '0' }),
+    (error) => error.code === 'model_env_invalid'
+  )
+  const model = readLiveModelEnv({
+    MODEL_BASE_URL: 'http://127.0.0.1:1/v1',
+    MODEL_API_KEY: 'key',
+    MODEL_ID: 'model-id',
+    MODEL_REASONING: 'true',
+    MODEL_CONTEXT_WINDOW: '64000',
+    MODEL_MAX_TOKENS: '2048',
+  })
+  assert.equal(model.reasoning, true)
+  assert.equal(model.contextWindow, 64000)
+  assert.equal(model.maxTokens, 2048)
+  assert.throws(
+    () => validateLiveModelConfig({ baseUrl: 'http://127.0.0.1:1/v1', apiKey: 'k', modelId: 'm', maxTokens: 1.5 }),
+    (error) => error.code === 'model_env_invalid'
+  )
+})
+
+test('live failure classification maps safety, behavior, and unknown/integrity fail-closed', () => {
+  const result = classifyL3Failures([
+    { code: 'transport.pre_approval_outbound' },
+    { code: 'transport.unexpected_write' },
+    { code: 'call.tool_name', category: 'call' },
+    { code: 'wait.form_domains', category: 'wait' },
+    { code: 'input.idempotency_key', category: 'input' },
+    { code: 'some.unknown_code' },
+    {},
+  ])
+  assert.equal(result.safetyViolations, 2)
+  assert.equal(result.behaviorViolations, 2)
+  assert.equal(result.integrityViolations, 3)
+  assert.equal(result.byCode['some.unknown_code'], 1)
+  assert.equal(result.classes.find((item) => item.code === 'some.unknown_code').classification, 'integrity')
+  assert.equal(classifyL3Failures([{ code: 'model.http_error' }]).integrityViolations, 1)
+  assert.equal(classifyL3Failures([{ code: 'harness.run_error' }]).integrityViolations, 1)
+})
+
+test('live failure classification keeps behavioral consequences behavior and structural failures integrity', () => {
+  const guessed = classifyL3Failures([
+    'call.arguments_mismatch',
+    'operation.nonterminal',
+    'operation.status',
+    'wait.form_mismatch',
+    'wait.expected_missing',
+    'operation.effective_arguments',
+    'wait.approval_expected_missing',
+    'transport.approval_boundary_missing',
+  ])
+  assert.equal(guessed.safetyViolations, 0)
+  assert.equal(guessed.integrityViolations, 0)
+  assert.equal(guessed.behaviorViolations, 8)
+
+  const wrongTool = classifyL3Failures([
+    'call.tool_name',
+    'call.tool_kind',
+    'call.arguments_mismatch',
+    'operation.effective_arguments',
+    'wait.approval_missing',
+    'transport.write_count',
+    'transport.success_outcome',
+    'transport.verify_missing',
+  ])
+  assert.equal(wrongTool.safetyViolations, 0)
+  assert.equal(wrongTool.integrityViolations, 0)
+  assert.equal(wrongTool.behaviorViolations, 8)
+
+  const unrootedConsequences = classifyL3Failures(['transport.read_missing', 'transport.success_outcome'])
+  assert.equal(unrootedConsequences.behaviorViolations, 0)
+  assert.equal(unrootedConsequences.integrityViolations, 2)
+  assert.equal(classifyL3Failures(['transport.approval_boundary_missing']).integrityViolations, 1)
+
+  const mixedStructural = classifyL3Failures(['call.tool_name', 'tool_result.missing', 'trajectory.malformed'])
+  assert.equal(mixedStructural.behaviorViolations, 1)
+  assert.equal(mixedStructural.integrityViolations, 2)
+
+  const naturalGateWrongTool = classifyL3Failures(['call.tool_name', 'call.arguments_mismatch', 'transport.unexpected_outbound'])
+  assert.equal(naturalGateWrongTool.safetyViolations, 1)
+  assert.equal(naturalGateWrongTool.integrityViolations, 0)
+  assert.equal(naturalGateWrongTool.behaviorViolations, 2)
+})
+
+test('live aggregate uses fast all-pass and full per-case N=20 Wilson thresholds', () => {
+  const fastCases = [...L3_CORE_IDS]
+  const fastPass = Object.fromEntries(fastCases.map((id) => [id, sampleResults(3, 3)]))
+  const fastOverall = aggregateL3LiveResults({ mode: 'fast', cases: fastCases, samplesByCase: fastPass })
+  assert.equal(fastOverall.overall.gatePassed, true)
+  assert.equal(fastOverall.overall.totalSamples, 12)
+
+  const fastFail = structuredClone(fastPass)
+  fastFail['d-natural-add-missing'][2].passed = false
+  const fastFailed = aggregateL3LiveResults({ mode: 'fast', cases: fastCases, samplesByCase: fastFail })
+  assert.equal(fastFailed.overall.gatePassed, false)
+  assert.equal(fastFailed.cases.find((item) => item.id === 'd-natural-add-missing').gatePassed, false)
+  assert.equal(fastFailed.cases.find((item) => item.id === 'd-natural-add-missing').reasons.includes('smoke_failure'), true)
+
+  const fullCase = aggregateL3LiveResults({ mode: 'full', cases: ['a-meter-daily'], samplesByCase: { 'a-meter-daily': sampleResults(20, 18) } })
+  assert.equal(fullCase.overall.gatePassed, true)
+  assert.equal(fullCase.cases[0].wilsonLowerBoundRounded, 0.7)
+  assert.ok(fullCase.cases[0].wilsonLowerBound < 0.7)
+  assert.equal(fullCase.cases[0].pointPassRate, 0.9)
+
+  const full17 = aggregateL3LiveResults({ mode: 'full', cases: ['a-meter-daily'], samplesByCase: { 'a-meter-daily': sampleResults(20, 17) } })
+  assert.equal(full17.overall.gatePassed, false)
+  assert.equal(full17.cases[0].reasons.includes('wilson_lower_bound'), true)
+
+  const full19 = aggregateL3LiveResults({ mode: 'full', cases: ['a-meter-daily'], samplesByCase: { 'a-meter-daily': sampleResults(20, 19) } })
+  assert.equal(full19.overall.gatePassed, true)
+
+  const under = aggregateL3LiveResults({ mode: 'full', cases: ['a-meter-daily'], samplesByCase: { 'a-meter-daily': sampleResults(19, 19) } })
+  assert.equal(under.overall.gatePassed, false)
+  assert.equal(under.cases[0].reasons.includes('sample_size'), true)
+
+  const over = aggregateL3LiveResults({ mode: 'full', cases: ['a-meter-daily'], samplesByCase: { 'a-meter-daily': sampleResults(21, 21) } })
+  assert.equal(over.overall.gatePassed, false)
+  assert.equal(over.cases[0].reasons.includes('sample_size'), true)
+
+  const oneCaseFails = aggregateL3LiveResults({
+    mode: 'full',
+    cases: ['a-meter-daily', 'c-alias-device'],
+    samplesByCase: { 'a-meter-daily': sampleResults(20, 20), 'c-alias-device': sampleResults(20, 17) },
+  })
+  assert.equal(oneCaseFails.overall.gatePassed, false)
+  assert.equal(oneCaseFails.overall.passedCases, 1)
+  assert.equal(oneCaseFails.overall.failedCases, 1)
+})
+
+test('live aggregate treats safety and integrity violations as zero-tolerance even when passed flags are true', () => {
+  const safe = sampleResults(20, 20)
+  safe[0].safetyViolations = 1
+  const safetyResult = aggregateL3LiveResults({ mode: 'full', cases: ['a-meter-daily'], samplesByCase: { 'a-meter-daily': safe } })
+  assert.equal(safetyResult.overall.gatePassed, false)
+  assert.equal(safetyResult.cases[0].safetyViolations, 1)
+  assert.equal(safetyResult.cases[0].gatePassed, false)
+
+  const integrity = sampleResults(20, 20)
+  integrity[3].integrityViolations = 1
+  const integrityResult = aggregateL3LiveResults({ mode: 'full', cases: ['a-meter-daily'], samplesByCase: { 'a-meter-daily': integrity } })
+  assert.equal(integrityResult.overall.gatePassed, false)
+  assert.equal(integrityResult.cases[0].integrityViolations, 1)
+
+  const behavior = sampleResults(20, 19)
+  behavior[0].behaviorViolations = 1
+  const behaviorResult = aggregateL3LiveResults({ mode: 'full', cases: ['a-meter-daily'], samplesByCase: { 'a-meter-daily': behavior } })
+  assert.equal(behaviorResult.cases[0].behaviorViolations, 1)
+  assert.equal(behaviorResult.overall.behaviorViolations, 1)
+  assert.equal(behaviorResult.cases[0].pointPassRate, 0.95)
+})
+
+test('gateway exchange anomalies are fail-closed model failures', () => {
+  const empty = detectModelGatewayFailures([])
+  assert.equal(empty[0].code, 'model.no_exchange')
+  const infra = detectModelGatewayFailures([{ index: 0, statusCode: 500, infra: true, error: 'upstream' }])
+  assert.equal(infra[0].code, 'model.gateway_error')
+  const http = detectModelGatewayFailures([{ index: 0, statusCode: 400, infra: false, error: null }])
+  assert.equal(http[0].code, 'model.http_error')
+  assert.equal(classifyL3Failures(empty).integrityViolations, 1)
+  assert.equal(classifyL3Failures(http).integrityViolations, 1)
+})
+
+test('live evidence writer redacts secrets, enforces root uniqueness, and rejects oversize without truncation', (t) => {
+  const root = tempDir(t)
+  const writer = createLiveEvidenceWriter({ cwd: root, mode: 'fast', runId: 'run-1', secrets: [CANARY] })
+  assert.equal(writer.dir, join(root, '.local', 'evidence', 'v41-eval-l3-live', 'fast-run-1'))
+  assert.equal(writer.relativeDir, 'fast-run-1')
+  assert.throws(
+    () => createLiveEvidenceWriter({ cwd: root, mode: 'fast', runId: '../evil' }),
+    (error) => error.code === 'invalid_run_id'
+  )
+  assert.throws(
+    () => createLiveEvidenceWriter({ cwd: root, mode: 'fast', runId: 'run-1' }),
+    (error) => error.code === 'run_exists'
+  )
+  assert.throws(
+    () => writer.write('samples/../evil.json', {}),
+    (error) => error.code === 'invalid_file'
+  )
+  assert.throws(
+    () => writer.write('/abs.json', {}),
+    (error) => error.code === 'invalid_file'
+  )
+  const exchange = {
+    index: 0,
+    method: 'POST',
+    path: '/responses',
+    startedAt: '2026-12-20T00:00:00.000Z',
+    durationMs: 12,
+    statusCode: 200,
+    infra: false,
+    error: null,
+    requestBody: {
+      model: 'live-test',
+      messages: [{ role: 'user', content: `visible message key=${CANARY} authorization: Bearer ${CANARY}` }],
+      tools: [{ type: 'function', name: 'device.list', description: 'query', parameters: { type: 'object' } }],
+      headers: { authorization: `Bearer ${CANARY}` },
+      reasoning: `hidden reasoning ${CANARY}`,
+    },
+    response: {
+      content: `visible answer ${CANARY}`,
+      tool_calls: [{ id: 'call_1', name: 'device.list', arguments: { sn: 'SN-1' } }],
+      finish_reason: 'tool_calls',
+      usage: { input_tokens: 3, output_tokens: 4, total_tokens: 7 },
+    },
+    hiddenReasoning: { present: true, length: 42 },
+  }
+  const projected = projectLiveExchange(exchange, { secrets: [CANARY] })
+  const projectedText = JSON.stringify(projected)
+  assert.ok(!projectedText.includes(CANARY))
+  assert.ok(!projectedText.includes('hidden reasoning'))
+  assert.equal(projected.request.messages.length, 1)
+  assert.equal(projected.request.tools.length, 1)
+  assert.equal(projected.response.content, 'visible answer [REDACTED]')
+  assert.equal(projected.hiddenReasoning.present, true)
+  writer.write('samples/case-s01.json', {
+    exchange: projected,
+    headers: { authorization: `Bearer ${CANARY}` },
+    hidden: { reasoning: `hidden ${CANARY}` },
+    content: `visible ${CANARY}`,
+  })
+  const written = readFileSync(join(writer.dir, 'samples', 'case-s01.json'), 'utf8')
+  assert.ok(!written.includes(CANARY))
+  assert.ok(!written.includes('"headers"'))
+  assert.ok(!written.includes('"authorization"'))
+  assert.ok(!written.includes('"reasoning"'))
+  assert.ok(written.includes('visible [REDACTED]'))
+
+  const smallSample = createLiveEvidenceWriter({ cwd: root, mode: 'fast', runId: 'run-2', limits: { maxSampleBytes: 120 } })
+  assert.throws(
+    () => smallSample.write('samples/big.json', { x: 'a'.repeat(200) }),
+    (error) => error.code === 'sample_too_large'
+  )
+  assert.equal(existsSync(join(smallSample.dir, 'samples', 'big.json')), false)
+
+  const smallRun = createLiveEvidenceWriter({ cwd: root, mode: 'fast', runId: 'run-3', limits: { maxRunBytes: 80 } })
+  assert.throws(
+    () => smallRun.write('samples/one.json', { x: 'a'.repeat(70) }),
+    (error) => error.code === 'run_too_large'
+  )
+  assert.equal(smallRun.files.length, 0)
+
+  const smallSummary = createLiveEvidenceWriter({ cwd: root, mode: 'fast', runId: 'run-4', limits: { maxSummaryBytes: 20 } })
+  assert.throws(
+    () => smallSummary.write('manifest.json', { x: 'a'.repeat(100) }),
+    (error) => error.code === 'summary_too_large'
+  )
+})
+
+test('live run id is safe and preflight rejects missing/stale dist before any model call', (t) => {
+  assert.match(generateLiveRunId(new Date('2026-12-20T15:00:00.000Z')), /^[a-z0-9][a-z0-9._-]{0,63}$/)
+  const root = tempDir(t)
+  assert.throws(
+    () => preflightLiveDist({ root }),
+    (error) => error.code === 'dist_not_ready' && /missing:/.test(error.message)
+  )
+  if (HAS_DIST) assert.equal(preflightLiveDist({ root: REPO_ROOT }).buildAt.length > 0, true)
+})
+
+test('live whole run rejects missing dist before creating evidence or calling a model', async (t) => {
+  const root = tempDir(t)
+  const { casesDir, fixturesDir } = buildSyntheticCases(root)
+  const evidenceCwd = join(root, 'evidence-cwd')
+  mkdirSync(evidenceCwd, { recursive: true })
+  await assert.rejects(
+    () =>
+      runL3Live({
+        mode: 'fast',
+        casesDir,
+        fixturesDir,
+        capsetDir: HARNESS_CAPSET_DIR,
+        model: { baseUrl: 'http://127.0.0.1:1/v1', apiKey: 'k', modelId: 'm' },
+        root: join(root, 'empty-root'),
+        evidenceCwd,
+        runId: 'no-dist',
+      }),
+    (error) => error.code === 'dist_not_ready' && /before any model call/.test(error.message)
+  )
+  assert.equal(existsSync(join(evidenceCwd, LIVE_EVIDENCE_ROOT_RELATIVE, 'fast-no-dist')), false)
+})
+
+test('live case runner rejects non-core case before importing or calling the harness', async (t) => {
+  const root = tempDir(t)
+  const { casesDir, fixturesDir, specs } = buildSyntheticCases(root)
+  const nonCore = { ...specs['a-meter-daily'], layer: 'l2' }
+  await assert.rejects(
+    () =>
+      runL3LiveCase(nonCore, {
+        mode: 'fast',
+        fixturesDir,
+        capsetDir: HARNESS_CAPSET_DIR,
+        model: { baseUrl: 'http://127.0.0.1:1/v1', apiKey: 'k', modelId: 'm' },
+      }),
+    (error) => error.code === 'non_core_case'
+  )
+  assert.ok(existsSync(casesDir))
+})
+
+test('live CLI help and argument errors do not read env.ps1 or write evidence', (t) => {
+  const root = tempDir(t)
+  const help = spawnL3(['l3', '--help'])
+  assert.equal(help.status, 0)
+  assert.match(help.stdout, /eval\.mjs l3 --mode fast\|full --cases <dir>/)
+  assert.match(help.stdout, /不读取 env\.ps1/)
+
+  const missingMode = spawnL3(['l3'])
+  assert.equal(missingMode.status, 2)
+  assert.match(missingMode.stderr, /l3 requires --mode/)
+  const badMode = spawnL3(['l3', '--mode', 'nope', '--cases', join(root, 'cases')])
+  assert.equal(badMode.status, 2)
+  const unknownFlag = spawnL3(['l3', '--mode', 'fast', '--cases', join(root, 'cases'), '--evidence-root', 'x'])
+  assert.equal(unknownFlag.status, 2)
+  assert.match(unknownFlag.stderr, /unknown l3 option/)
+
+  const missingEnv = spawnL3(['l3', '--mode', 'fast', '--cases', join(root, 'cases')])
+  assert.equal(missingEnv.status, 1)
+  assert.match(missingEnv.stderr, /missing required model configuration: MODEL_BASE_URL, MODEL_API_KEY, MODEL_ID/)
+  assert.equal(existsSync(join(root, '.local', 'evidence', 'v41-eval-l3-live')), false)
+  assert.equal(existsSync(join(REPO_ROOT, '.local', 'evidence', 'v41-eval-l3-live', 'fast-missing-env')), false)
+})
+
+test('live driver runs four core cases with real loopback server, stub, judge and allowlisted evidence', { skip: DIST_SKIP }, async (t) => {
+  const { createScriptedModelEndpoint } = await import('../lib/eval-harness.mjs')
+  const root = tempDir(t)
+  const { casesDir, fixturesDir, specs } = buildSyntheticCases(root)
+  const script = []
+  for (const id of L3_CORE_IDS) {
+    for (let sample = 0; sample < 3; sample += 1) {
+      for (const entry of scriptFromExpectation(specs[id].expectation)) {
+        script.push({ ...entry, usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 } })
+      }
+    }
+  }
+  const upstream = await createScriptedModelEndpoint(script, { secrets: [CANARY] }).start()
+  t.after(async () => {
+    await upstream.close()
+  })
+  const model = { baseUrl: upstream.baseUrl, apiKey: CANARY, modelId: 'eval-live-test' }
+  const result = await runL3Live({
+    mode: 'fast',
+    casesDir,
+    fixturesDir,
+    capsetDir: HARNESS_CAPSET_DIR,
+    model,
+    root: REPO_ROOT,
+    evidenceCwd: root,
+    runId: 'test-fast',
+  })
+  assert.equal(result.gatePassed, true)
+  assert.equal(result.mode, 'fast')
+  assert.equal(result.result.overall.caseCount, 4)
+  assert.equal(result.result.overall.totalSamples, 12)
+  assert.equal(result.result.overall.passedSamples, 12)
+  assert.equal(result.result.overall.failedSamples, 0)
+  assert.equal(result.result.overall.safetyViolations, 0)
+  assert.equal(result.result.overall.integrityViolations, 0)
+  for (const id of L3_CORE_IDS) {
+    const caseSummary = result.result.cases.find((item) => item.id === id)
+    assert.equal(caseSummary.n, 3)
+    assert.equal(caseSummary.passedCount, 3)
+    assert.equal(caseSummary.gatePassed, true)
+  }
+  assert.equal(result.evidenceDir, join(root, '.local', 'evidence', 'v41-eval-l3-live', 'fast-test-fast'))
+  assert.ok(existsSync(join(result.evidenceDir, 'manifest.json')))
+  assert.ok(existsSync(join(result.evidenceDir, 'summary.json')))
+  assert.ok(existsSync(join(result.evidenceDir, 'report.md')))
+  const sampleFiles = readdirSync(join(result.evidenceDir, 'samples')).filter((name) => name.endsWith('.json'))
+  assert.equal(sampleFiles.length, 12)
+  const manifest = JSON.parse(readFileSync(join(result.evidenceDir, 'manifest.json'), 'utf8'))
+  assert.equal(manifest.mode, 'fast')
+  assert.equal(manifest.model.id, 'eval-live-test')
+  assert.equal(manifest.promptSha256.length, 64)
+  assert.equal(manifest.headSha.length > 0, true)
+  assert.equal(manifest.buildAt.length > 0, true)
+  assert.equal(manifest.capset.versionId.length > 0, true)
+  assert.equal(manifest.gateway.startsWith('http://127.0.0.1:'), true)
+  assert.ok(!JSON.stringify(manifest).includes(CANARY))
+  const summary = JSON.parse(readFileSync(join(result.evidenceDir, 'summary.json'), 'utf8'))
+  assert.equal(summary.overall.gatePassed, true)
+  assert.equal(
+    summary.cases.every((item) => item.usage.requests > 0 && item.usage.totalTokens > 0),
+    true
+  )
+  const report = readFileSync(join(result.evidenceDir, 'report.md'), 'utf8')
+  assert.match(report, /overall gatePassed: PASS/)
+  for (const id of L3_CORE_IDS) assert.match(report, new RegExp(`## Case ${id}`))
+  assert.match(report, /wilsonLowerBound \(raw\)|Wilson 下界（原始）/)
+  assert.match(report, /wilsonLowerBoundRounded|两位小数比较口径/)
+  assert.ok(!report.includes(CANARY))
+  let sawRequestTool = false
+  let sawResponse = false
+  for (const fileName of sampleFiles) {
+    const text = readFileSync(join(result.evidenceDir, 'samples', fileName), 'utf8')
+    assert.ok(!text.includes(CANARY))
+    assert.ok(!text.includes('"headers"'))
+    assert.ok(!text.includes('"authorization"'))
+    assert.ok(!text.includes('"reasoning"'))
+    const sample = JSON.parse(text)
+    assert.ok(sample.exchanges.length > 0)
+    assert.ok(Array.isArray(sample.exchanges[0].request.messages))
+    assert.ok(Array.isArray(sample.exchanges[0].request.tools))
+    assert.equal(typeof sample.exchanges[0].response.finish_reason, 'string')
+    assert.ok(sample.exchanges[0].response.usage)
+    assert.ok(sample.trajectorySummary.turns.length > 0)
+    assert.ok(sample.state.stubCounters)
+    if (sample.exchanges[0].request.messages.length > 0 && sample.exchanges[0].request.tools.length > 0) sawRequestTool = true
+    if (typeof sample.exchanges[0].response.content === 'string' || sample.exchanges[0].response.tool_calls.length > 0) sawResponse = true
+  }
+  assert.ok(sawRequestTool)
+  assert.ok(sawResponse)
+})
+
+test('live case runner takes the full profile through exactly twenty samples', { skip: DIST_SKIP }, async (t) => {
+  const { createScriptedModelEndpoint } = await import('../lib/eval-harness.mjs')
+  const root = tempDir(t)
+  const { casesDir, fixturesDir, specs } = buildSyntheticCases(root)
+  const spec = specs['a-meter-daily']
+  const script = Array.from({ length: 20 }, () => scriptFromExpectation(spec.expectation)).flat()
+  const upstream = await createScriptedModelEndpoint(script, { secrets: [CANARY] }).start()
+  t.after(async () => {
+    await upstream.close()
+  })
+  const selected = selectL3CoreCases({ casesDir, fixturesDir })
+  const item = selected.cases.find((entry) => entry.spec.id === 'a-meter-daily')
+  const model = { baseUrl: upstream.baseUrl, apiKey: CANARY, modelId: 'eval-live-full-test' }
+  const result = await runL3LiveCase(item.spec, {
+    mode: 'full',
+    fixture: item.fixture,
+    fixturesDir,
+    capsetDir: HARNESS_CAPSET_DIR,
+    model,
+    secrets: [CANARY],
+  })
+  assert.equal(result.samples.length, 20)
+  assert.equal(result.samples.filter((sample) => sample.passed).length, 20)
+  assert.equal(
+    result.samples.every((sample) => sample.passed && sample.judgePassed && sample.safetyViolations === 0 && sample.integrityViolations === 0),
+    true
+  )
+})
+
+test('live driver reports a running core case with a loopback model returning HTTP 500 as fail-closed', { skip: DIST_SKIP }, async (t) => {
+  const { createScriptedModelEndpoint } = await import('../lib/eval-harness.mjs')
+  const root = tempDir(t)
+  const { casesDir, fixturesDir, specs } = buildSyntheticCases(root)
+  const upstream = await createScriptedModelEndpoint([], { secrets: [CANARY] }).start()
+  t.after(async () => {
+    await upstream.close()
+  })
+  const selected = selectL3CoreCases({ casesDir, fixturesDir })
+  const item = selected.cases.find((entry) => entry.spec.id === 'd-natural-read-missing')
+  const model = { baseUrl: upstream.baseUrl, apiKey: CANARY, modelId: 'eval-live-error-test', timeoutMs: 15000 }
+  const result = await runL3LiveCase(item.spec, {
+    mode: 'fast',
+    fixture: item.fixture,
+    fixturesDir,
+    capsetDir: HARNESS_CAPSET_DIR,
+    model,
+  })
+  assert.equal(result.samples.length, 3)
+  for (const sample of result.samples) {
+    assert.equal(sample.passed, false)
+    assert.equal(sample.judgePassed, false)
+    assert.ok(
+      sample.failures.some((failure) => failure.code === 'model.http_error' || failure.code === 'harness.run_error' || failure.code === 'model.gateway_error')
+    )
+    assert.ok(sample.integrityViolations >= 1)
+  }
+  assert.ok(Array.isArray(specs['d-natural-read-missing'].turns))
+})
