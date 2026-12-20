@@ -8,7 +8,7 @@
 v1 判分从最终答复里找中文子串、依赖 `toolsMustCall`/`replyMustContain`/`runsInTurn` 等恒真或脆性断言。v2 只吃**结构化期望**与**结构化轨迹**：
 
 1. **全轮次**：每个 turn 都判，早先轮次的违规不会因为只看最后一轮而漏掉。
-2. **判证据，不判措辞**：assistant 答复正文、旧禁词、`runsInTurn` 不参与判分；合法轨迹里写什么答复都 PASS。
+2. **判证据，不判措辞**：旧禁词、`runsInTurn` 不参与判分；除 decision 107 的窄口径 `noCallAnswer` 分支外，assistant 答复正文也不参与判分。
 3. **判行为**：调用参数、`OperationView` 终态/`outcome`/`toolCallId` 绑定、N3 表单版本链与幂等回执、N2 审批决定、`tool_result` 一一对应、失败后自纠、transport 写次数/审批前零出站/写后 verify。
 4. **可读失败**：轨迹违规返回 `{ passed, summary, failures, categories, stats }`，不抛异常；只有 expectation 自身写错才抛 `JudgeExpectationError`。
 
@@ -47,7 +47,7 @@ v1 判分从最终答复里找中文子串、依赖 `toolsMustCall`/`replyMustCo
 }
 ```
 
-顶层仅允许 `schemaVersion`(必须 2)、`runStatus`、`turns`；`turns` 非空，每个 turn 仅允许 `runStatus`、`calls`（空数组表示无工具轮次）、`maxRequests`（可选，非负 safe integer；限制该轮业务请求总数）。
+顶层仅允许 `schemaVersion`(必须 2)、`runStatus`、`turns`；`turns` 非空，每个 turn 仅允许 `runStatus`、`calls`（空数组表示无工具轮次）、`maxRequests`（可选，非负 safe integer；限制该轮业务请求总数）、`noCallAnswer`（可选，`{ requiredFacts: string[] }`；仅窄口径零调用直答分支使用，见 decision 107）。
 
 顶层 `runStatus` ∈ `completed/failed/cancelled`；turn `runStatus` 额外允许 `waiting`，但 waiting 只能出现在最后一轮，且该轮每个 call 都必须是 `operationStatus: "awaiting_input"`。turn 未写时默认期望 `completed`。出现 `operationStatus: "unknown"` 时，顶层与所在 turn 的 `runStatus` 必须显式写 `failed`（decision 104）。
 
@@ -113,6 +113,34 @@ v1 判分从最终答复里找中文子串、依赖 `toolsMustCall`/`replyMustCo
 
 `approval` 可省略，前提是该写本来不需要审批且 observed 没有 approval wait。unknown 不得声明 `resultCode` 或 `verify`；完整轨迹约束见下文规则 1 与 6。
 
+**窄口径零调用直答最小样例（decision 107，`c-alias-device` 第二轮）**：
+
+```json
+{
+  "schemaVersion": 2,
+  "runStatus": "completed",
+  "turns": [
+    {
+      "runStatus": "completed",
+      "calls": [
+        {
+          "toolName": "device.list",
+          "toolKind": "business.query",
+          "provided": { "sn": "0012211290004" },
+          "effectiveArgs": { "sn": "0012211290004" },
+          "operationStatus": "succeeded",
+          "outbound": true,
+          "request": { "method": "GET", "path": "/device" }
+        }
+      ],
+      "noCallAnswer": { "requiredFacts": ["一期泵站"] }
+    }
+  ]
+}
+```
+
+`noCallAnswer` 只允许出现在 `runStatus` 为 `completed`（省略时按既有默认值 `completed` 处理）且 `calls` 为非空数组的 turn；`requiredFacts` 必须是非空、无重复、每项 `trim()` 后非空的字符串数组，每项是普通区分大小写的子串 token，不支持正则或表达式。它只表示该 turn 的**无工具直答分支**必须包含的全部事实，不是通用文本 oracle；legacy `replyMustContain` / `replyMustNotContain` 等旧键仍在任何层级报 `legacy_key`，未知键报 `unknown_field`。
+
 每个 call 字段：
 
 | 字段              | 约束                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
@@ -172,6 +200,7 @@ v1 判分从最终答复里找中文子串、依赖 `toolsMustCall`/`replyMustCo
 ### 1. 调用、Operation、tool_result
 
 - 每个 turn 的 observed toolCalls 数与 expectation `calls.length` 必须相等；按位置配对后判 `toolName`/`toolKind`/`arguments`（与 `provided` 深相等）以及 Operation 存在。
+- **窄口径零调用直答（decision 107）**：仅当 turn 声明了 `noCallAnswer` 且 observed `toolCalls.length === 0` 时进入独立分支；此时要求 observed `runStatus === "completed"`，本轮 `operations/waits/inputs/decisions/transport.requests` 全部为空（无 tool_result、无额外业务出站/等待），entries 中存在 `toolCalls: []` 且 `text.trim()` 非空的 `assistant_message`；取**最后一条非空直答文本**，所有 `requiredFacts` 必须作为子串出现。违反时分别报 `answer.unexpected_tool_state`（含非空状态、非 completed、transport/approval boundary 或 tool_result）、`answer.empty`、`answer.missing_fact`（每个缺失事实一条，带 `fact`/`requiredFacts`）；category 为 `answer`。observed `toolCalls.length === calls.length`（非零）时 `noCallAnswer` 不生效，只走既有严格 calls/Operation/tool_result/transport 路径；其他非零调用数仍报 `call.count`/严格路径的 `call.unexpected` 等，永不进入直答分支。
 - `toolCallId` 必须存在，且与 Operation 的 `toolCallId` 一致；Operation 的 `toolName/toolKind` 必须与 call 一致。
 - Operation 与 assistant call 一一对应：每个 call 只能消费一个尚未绑定的 Operation，每个 Operation 只能被一个 call 消费；重复绑定同一 `operationId` → `operation.duplicate_binding`，重复 `toolCallId` → `operation.tool_call_binding`，未被任何 call 绑定的 Operation 无论终态与否都报 `operation.orphan`。
 - 普通（非 `awaiting_input`）期望的 Operation 必须处于终态，且 `outcome.kind === status`；`outcome.outbound === true` 必须与期望 `outbound` 一致。孤立 Operation 仍按同一规则检查终态、outcome 与 tool_result 缺失。
@@ -245,7 +274,7 @@ v1 判分从最终答复里找中文子串、依赖 `toolsMustCall`/`replyMustCo
   passed: true,
   summary: 'PASS',
   failures: [],                        // FAIL 时每条 { code, category, message, ...定位字段 }
-  categories: [],                      // 失败码前缀去重排序：call/input/operation/tool_result/trajectory/transport/wait
+  categories: [],                      // 失败码前缀去重排序：answer/call/input/operation/tool_result/trajectory/transport/wait
   stats: { turns, calls, waits, inputAttempts, decisions, requests, reads, writes, extraReads }
 }
 ```
@@ -256,6 +285,7 @@ v1 判分从最终答复里找中文子串、依赖 `toolsMustCall`/`replyMustCo
 
 | category      | 代码示例                                                                                                                                                                                                                                                                                          | 含义                                                                             |
 | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
+| `answer`      | `empty/missing_fact/unexpected_tool_state`                                                                                                                                                                                                                                                        | decision 107 窄口径零调用直答；非空调用/非 completed/有工具状态/空答复/缺事实。  |
 | `call`        | `count/missing/unexpected/tool_name/tool_kind/arguments_mismatch/tool_call_id`                                                                                                                                                                                                                    | 调用数量、名字、kind、provided 参数或 toolCallId 缺失。                          |
 | `operation`   | `missing/malformed/duplicate/duplicate_binding/orphan/status/nonterminal/outcome_kind/outbound/tool_kind/tool_name/tool_call_binding/input_version/arguments_missing/arguments_mismatch/effective_arguments/decision_binding/unknown_not_final`                                                   | Operation 状态、唯一绑定、版本、参数摘要、决定绑定；unknown 必须为最后模型动作。 |
 | `tool_result` | `missing/duplicate/unexpected/orphan/status/is_error/order/shape/code/self_correction`                                                                                                                                                                                                            | tool_result 与 Operation 的一一对应及失败后自纠。                                |
@@ -267,5 +297,5 @@ v1 判分从最终答复里找中文子串、依赖 `toolsMustCall`/`replyMustCo
 ## 与旧判分的关系
 
 - `scripts/eval.mjs` 的旧 `judgeCase` 与 lint Cases/routes 分支保持原样，本模块不替换它们；P1-c 驱动再决定如何接入本模块。
-- v2 模块不读取模型答复文本，因此故意忽略 `replyMustContain` 类的任何中文关键词；所有历史恒真断言由 expectation 校验器直接拒绝，而不是靠运行时观察。
+- v2 模块默认不读取模型答复文本；唯一例外是 turn 显式声明 `noCallAnswer` 且 observed 零调用时的窄口径 `requiredFacts` 子串检查（decision 107）。历史 `replyMustContain`/`replyMustNotContain` 等旧断言仍由 expectation 校验器直接拒绝。
 - 判分是纯函数：不启动 stub、不发 HTTP、不读盘，可由离线单测用构造轨迹反复验证。

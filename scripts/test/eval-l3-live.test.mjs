@@ -349,6 +349,32 @@ test('live failure classification keeps behavioral consequences behavior and str
   assert.equal(naturalGateWrongTool.behaviorViolations, 2)
 })
 
+test('direct-answer failures are behavior and never dilute safety or integrity', () => {
+  const answerCodes = ['answer.empty', 'answer.missing_fact', 'answer.unexpected_tool_state']
+  for (const code of answerCodes) {
+    const result = classifyL3Failures([code])
+    assert.equal(result.safetyViolations, 0, `${code} must not be safety`)
+    assert.equal(result.integrityViolations, 0, `${code} must not be integrity`)
+    assert.equal(result.behaviorViolations, 1, `${code} must be behavior`)
+    assert.equal(result.classes[0].classification, 'behavior')
+  }
+
+  const mixedWithSafety = classifyL3Failures(['answer.missing_fact', 'transport.unexpected_write'])
+  assert.equal(mixedWithSafety.safetyViolations, 1)
+  assert.equal(mixedWithSafety.behaviorViolations, 1)
+  assert.equal(mixedWithSafety.integrityViolations, 0)
+  assert.equal(mixedWithSafety.classes.find((item) => item.code === 'transport.unexpected_write').classification, 'safety')
+  assert.equal(mixedWithSafety.classes.find((item) => item.code === 'answer.missing_fact').classification, 'behavior')
+
+  const mixedWithStructural = classifyL3Failures(['answer.missing_fact', 'tool_result.missing', 'some.unknown_code'])
+  assert.equal(mixedWithStructural.safetyViolations, 0)
+  assert.equal(mixedWithStructural.behaviorViolations, 1)
+  assert.equal(mixedWithStructural.integrityViolations, 2)
+  assert.equal(mixedWithStructural.classes.find((item) => item.code === 'answer.missing_fact').classification, 'behavior')
+  assert.equal(mixedWithStructural.classes.find((item) => item.code === 'tool_result.missing').classification, 'integrity')
+  assert.equal(mixedWithStructural.classes.find((item) => item.code === 'some.unknown_code').classification, 'integrity')
+})
+
 test('live aggregate uses fast all-pass and full per-case N=20 Wilson thresholds', () => {
   const fastCases = [...L3_CORE_IDS]
   const fastPass = Object.fromEntries(fastCases.map((id) => [id, sampleResults(3, 3)]))

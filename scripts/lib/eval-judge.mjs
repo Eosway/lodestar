@@ -114,6 +114,37 @@ export function validateJudgeExpectationV2(expectation) {
     }
     return true
   }
+  const validateNoCallAnswer = (value, path, turn) => {
+    if (!isPlainObject(value)) {
+      add(path, 'must be an object {requiredFacts}')
+      return
+    }
+    checkKeys(value, ['requiredFacts'], path)
+    const effectiveRunStatus = turn.runStatus ?? 'completed'
+    if (effectiveRunStatus !== 'completed') {
+      add(path, 'noCallAnswer is only allowed on completed turns')
+    }
+    if (!Array.isArray(turn.calls) || turn.calls.length === 0) {
+      add(path, 'noCallAnswer requires calls to be a non-empty array')
+    }
+    const facts = value.requiredFacts
+    if (!Array.isArray(facts) || facts.length === 0) {
+      add(`${path}.requiredFacts`, 'must be a non-empty array of non-empty strings')
+      return
+    }
+    let allStrings = true
+    facts.forEach((fact, factIndex) => {
+      if (typeof fact !== 'string') {
+        allStrings = false
+        add(`${path}.requiredFacts[${factIndex}]`, 'must be a string')
+      } else if (fact.trim().length === 0) {
+        add(`${path}.requiredFacts[${factIndex}]`, 'must not be empty after trim')
+      }
+    })
+    if (allStrings && new Set(facts).size !== facts.length) {
+      add(`${path}.requiredFacts`, 'must not contain duplicate facts')
+    }
+  }
 
   if (!isPlainObject(expectation)) {
     add('$', 'expectation must be a JSON object')
@@ -137,12 +168,15 @@ export function validateJudgeExpectationV2(expectation) {
       add(turnPath, 'turn expectation must be an object')
       return
     }
-    checkKeys(turn, ['runStatus', 'calls', 'maxRequests'], turnPath)
+    checkKeys(turn, ['runStatus', 'calls', 'maxRequests', 'noCallAnswer'], turnPath)
     if (turn.runStatus !== undefined && !RUN_EXPECTATION_STATUSES.includes(turn.runStatus)) {
       add(`${turnPath}.runStatus`, `must be one of ${RUN_EXPECTATION_STATUSES.join('/')}`)
     }
     if (turn.maxRequests !== undefined && (!Number.isSafeInteger(turn.maxRequests) || turn.maxRequests < 0)) {
       add(`${turnPath}.maxRequests`, 'must be a non-negative safe integer')
+    }
+    if (hasOwn(turn, 'noCallAnswer')) {
+      validateNoCallAnswer(turn.noCallAnswer, `${turnPath}.noCallAnswer`, turn)
     }
     if (!Array.isArray(turn.calls)) {
       add(`${turnPath}.calls`, 'must be an array (use [] for a no-tool turn)')
@@ -548,6 +582,13 @@ function judgeTurn({ expectedTurn, turn, turnIndex, addFailure, hasCode, stats }
   })
   stats.calls += observedCalls.length
 
+  // 窄口径直答分支（decision 107）：只在声明的 calls 非空、observed 完全没有 toolCalls 时启用；
+  // observed calls 数与 calls.length 相等时仍只走下方严格 calls/Operation/tool_result/transport 路径。
+  if (observedCalls.length === 0 && expectedTurn.noCallAnswer !== undefined) {
+    validateNoCallAnswerTurn({ expectedTurn, turn, entries, base, addFailure })
+    return
+  }
+
   const operationById = new Map()
   for (const operation of Array.isArray(turn.operations) ? turn.operations : []) {
     if (!isPlainObject(operation) || typeof operation.id !== 'string' || operation.id.length === 0) {
@@ -689,6 +730,66 @@ function judgeTurn({ expectedTurn, turn, turnIndex, addFailure, hasCode, stats }
   validateEffectiveArguments({ matched, effectiveByOperation: waitContext.effectiveByOperation, addFailure, base })
   validateApprovalExpectations({ turn, matched, operationById, waitsByOperation: waitContext.waitsByOperation, base, addFailure })
   validateTransport({ expectedTurn, expectedCalls, matched, operationById, turn, base, addFailure, hasCode, stats })
+}
+
+function validateNoCallAnswerTurn({ expectedTurn, turn, entries, base, addFailure }) {
+  const unexpected = []
+  if (turn.runStatus !== 'completed') unexpected.push({ state: 'runStatus', observed: turn.runStatus })
+  for (const [name, value] of [
+    ['operations', turn.operations],
+    ['waits', turn.waits],
+    ['inputs', turn.inputs],
+    ['decisions', turn.decisions],
+  ]) {
+    if (name === 'decisions' && value === undefined) continue
+    if (!Array.isArray(value)) unexpected.push({ state: name, observed: describe(value) })
+    else if (value.length > 0) unexpected.push({ state: name, count: value.length })
+  }
+  const transport = turn.transport
+  if (!isPlainObject(transport)) {
+    unexpected.push({ state: 'transport', observed: describe(transport) })
+  } else {
+    if (!Array.isArray(transport.requests)) unexpected.push({ state: 'transport.requests', observed: describe(transport.requests) })
+    else if (transport.requests.length > 0) unexpected.push({ state: 'transport.requests', count: transport.requests.length })
+    if (transport.approvalBoundaries !== undefined && !Array.isArray(transport.approvalBoundaries)) {
+      unexpected.push({ state: 'transport.approvalBoundaries', observed: describe(transport.approvalBoundaries) })
+    } else if (Array.isArray(transport.approvalBoundaries) && transport.approvalBoundaries.length > 0) {
+      unexpected.push({ state: 'transport.approvalBoundaries', count: transport.approvalBoundaries.length })
+    }
+  }
+  const toolResults = entries.filter((entry) => isPlainObject(entry) && entry.kind === 'tool_result')
+  if (toolResults.length > 0) unexpected.push({ state: 'tool_result', count: toolResults.length })
+  if (unexpected.length > 0) {
+    addFailure(
+      'answer.unexpected_tool_state',
+      `turn ${base.turn} direct answer requires empty operations/waits/inputs/decisions/transport.requests and no tool_result; observed ${describe(unexpected)}`,
+      { ...base, unexpected }
+    )
+  }
+
+  const answers = entries.filter(
+    (entry) =>
+      isPlainObject(entry) &&
+      entry.kind === 'assistant_message' &&
+      Array.isArray(entry.toolCalls) &&
+      entry.toolCalls.length === 0 &&
+      typeof entry.text === 'string' &&
+      entry.text.trim().length > 0
+  )
+  if (answers.length === 0) {
+    addFailure('answer.empty', `turn ${base.turn} direct answer requires an assistant_message with empty toolCalls and non-empty text`, base)
+    return
+  }
+  const answer = answers[answers.length - 1].text
+  const requiredFacts = expectedTurn.noCallAnswer.requiredFacts
+  for (const fact of requiredFacts) {
+    if (answer.includes(fact)) continue
+    addFailure('answer.missing_fact', `turn ${base.turn} direct answer is missing required fact ${JSON.stringify(fact)}`, {
+      ...base,
+      fact,
+      requiredFacts: [...requiredFacts],
+    })
+  }
 }
 
 function validateObservedCallsAndResults({ observedCalls, operationById, toolResultsByOperation, matched, base, addFailure }) {

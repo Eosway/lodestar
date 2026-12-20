@@ -1866,3 +1866,208 @@ test('J20 review 94 H-01: first approval decision requires HTTP 201 while replay
   assert.ok(failedThenFirst201Result.failures.some((item) => item.code === 'wait.decision_shape'))
   assert.ok(!failedThenFirst201Result.failures.some((item) => item.code === 'wait.decision_status'))
 })
+
+function makeDirectAnswerScenario(answer = '这台设备位于一期泵站，当前温度正常。') {
+  return {
+    expectation: {
+      schemaVersion: 2,
+      runStatus: 'completed',
+      turns: [
+        {
+          runStatus: 'completed',
+          calls: [
+            {
+              toolName: 'device.list',
+              toolKind: 'business.query',
+              provided: { sn: '0012211290004' },
+              effectiveArgs: { sn: '0012211290004' },
+              operationStatus: 'succeeded',
+              outbound: true,
+              request: { method: 'GET', path: '/device' },
+            },
+          ],
+          noCallAnswer: { requiredFacts: ['一期泵站', '温度正常'] },
+        },
+      ],
+    },
+    trajectory: {
+      stub: structuredClone(STUB_OK),
+      turns: [
+        {
+          runStatus: 'completed',
+          entries: [{ id: 'a1', seq: 1, kind: 'assistant_message', text: answer, toolCalls: [] }],
+          operations: [],
+          waits: [],
+          inputs: [],
+          decisions: [],
+          transport: { requests: [], approvalBoundaries: [] },
+        },
+      ],
+    },
+  }
+}
+
+test('J21 decision 107: noCallAnswer validator is narrow and still rejects legacy reply assertions', () => {
+  const base = makeDirectAnswerScenario()
+  assert.deepEqual(validateJudgeExpectationV2(base.expectation), { ok: true, issues: [] })
+
+  const emptyCalls = makeDirectAnswerScenario()
+  emptyCalls.expectation.turns[0].calls = []
+  let issues = validateJudgeExpectationV2(emptyCalls.expectation).issues
+  assert.ok(issues.some((issue) => issue.path === 'turns[0].noCallAnswer' && /non-empty array/.test(issue.message)))
+
+  for (const runStatus of ['waiting', 'failed', 'cancelled']) {
+    const wrongStatus = makeDirectAnswerScenario()
+    wrongStatus.expectation.turns[0].runStatus = runStatus
+    issues = validateJudgeExpectationV2(wrongStatus.expectation).issues
+    assert.ok(
+      issues.some((issue) => issue.path === 'turns[0].noCallAnswer' && /completed turns/.test(issue.message)),
+      runStatus
+    )
+  }
+
+  const notObject = makeDirectAnswerScenario()
+  notObject.expectation.turns[0].noCallAnswer = ['一期泵站']
+  issues = validateJudgeExpectationV2(notObject.expectation).issues
+  assert.ok(issues.some((issue) => issue.path === 'turns[0].noCallAnswer'))
+
+  for (const badFacts of [undefined, [], '一期泵站']) {
+    const badShape = makeDirectAnswerScenario()
+    if (badFacts === undefined) delete badShape.expectation.turns[0].noCallAnswer.requiredFacts
+    else badShape.expectation.turns[0].noCallAnswer.requiredFacts = badFacts
+    issues = validateJudgeExpectationV2(badShape.expectation).issues
+    assert.ok(
+      issues.some((issue) => issue.path === 'turns[0].noCallAnswer.requiredFacts'),
+      JSON.stringify(badFacts)
+    )
+  }
+
+  const badItems = makeDirectAnswerScenario()
+  badItems.expectation.turns[0].noCallAnswer.requiredFacts = ['', '   ', 42]
+  issues = validateJudgeExpectationV2(badItems.expectation).issues
+  assert.ok(issues.some((issue) => issue.path === 'turns[0].noCallAnswer.requiredFacts[0]'))
+  assert.ok(issues.some((issue) => issue.path === 'turns[0].noCallAnswer.requiredFacts[1]'))
+  assert.ok(issues.some((issue) => issue.path === 'turns[0].noCallAnswer.requiredFacts[2]'))
+
+  const duplicate = makeDirectAnswerScenario()
+  duplicate.expectation.turns[0].noCallAnswer.requiredFacts = ['一期泵站', '一期泵站']
+  issues = validateJudgeExpectationV2(duplicate.expectation).issues
+  assert.ok(issues.some((issue) => issue.path === 'turns[0].noCallAnswer.requiredFacts' && /duplicate/.test(issue.message)))
+
+  const extraField = makeDirectAnswerScenario()
+  extraField.expectation.turns[0].noCallAnswer.replyContains = ['一期泵站']
+  issues = validateJudgeExpectationV2(extraField.expectation).issues
+  assert.ok(issues.some((issue) => issue.path === 'turns[0].noCallAnswer.replyContains' && issue.code === 'unknown_field'))
+
+  const legacyTurn = makeDirectAnswerScenario()
+  legacyTurn.expectation.turns[0].replyMustContain = ['一期泵站']
+  issues = validateJudgeExpectationV2(legacyTurn.expectation).issues
+  assert.ok(issues.some((issue) => issue.path === 'turns[0].replyMustContain' && issue.code === 'legacy_key'))
+
+  const legacyInside = makeDirectAnswerScenario()
+  legacyInside.expectation.turns[0].noCallAnswer.replyMustContain = ['一期泵站']
+  issues = validateJudgeExpectationV2(legacyInside.expectation).issues
+  assert.ok(issues.some((issue) => issue.path === 'turns[0].noCallAnswer.replyMustContain' && issue.code === 'legacy_key'))
+  assert.throws(() => judgeV2(legacyTurn), JudgeExpectationError)
+})
+
+test('J22 decision 107: zero-call direct answer passes only in a clean completed turn with the last non-empty answer containing every fact', () => {
+  const pass = judgeV2(makeDirectAnswerScenario())
+  assert.equal(pass.passed, true, JSON.stringify(pass.failures, null, 2))
+  assert.equal(pass.stats.calls, 0)
+
+  const trailingWhitespace = makeDirectAnswerScenario()
+  trailingWhitespace.trajectory.turns[0].entries.push({ id: 'a2', seq: 2, kind: 'assistant_message', text: '  \n ', toolCalls: [] })
+  const trailingResult = judgeV2(trailingWhitespace)
+  assert.equal(trailingResult.passed, true, JSON.stringify(trailingResult.failures, null, 2))
+
+  const lastNonEmptyMissing = makeDirectAnswerScenario()
+  lastNonEmptyMissing.trajectory.turns[0].entries.push({ id: 'a2', seq: 2, kind: 'assistant_message', text: '二期泵站', toolCalls: [] })
+  let result = judgeV2(lastNonEmptyMissing)
+  assert.equal(result.passed, false)
+  assert.ok(result.failures.some((item) => item.code === 'answer.missing_fact' && item.fact === '一期泵站'))
+  assert.ok(result.failures.some((item) => item.code === 'answer.missing_fact' && item.fact === '温度正常'))
+
+  const missingFact = judgeV2(makeDirectAnswerScenario('这台设备位于一期泵站。'))
+  assert.equal(missingFact.passed, false)
+  assert.ok(missingFact.failures.some((item) => item.code === 'answer.missing_fact' && item.fact === '温度正常'))
+  assert.ok(missingFact.categories.includes('answer'))
+
+  const emptyAnswer = judgeV2(makeDirectAnswerScenario(' \n '))
+  assert.equal(emptyAnswer.passed, false)
+  assert.ok(emptyAnswer.failures.some((item) => item.code === 'answer.empty' && item.category === 'answer'))
+
+  const noAssistantMessage = makeDirectAnswerScenario()
+  noAssistantMessage.trajectory.turns[0].entries = []
+  result = judgeV2(noAssistantMessage)
+  assert.equal(result.passed, false)
+  assert.ok(result.failures.some((item) => item.code === 'answer.empty'))
+
+  const failedTurn = makeDirectAnswerScenario()
+  failedTurn.trajectory.turns[0].runStatus = 'failed'
+  result = judgeV2(failedTurn)
+  assert.equal(result.passed, false)
+  assert.ok(result.failures.some((item) => item.code === 'trajectory.run_status'))
+  assert.ok(result.failures.some((item) => item.code === 'answer.unexpected_tool_state'))
+
+  const dirtyStates = [
+    ['operation', (scenario) => scenario.trajectory.turns[0].operations.push({ id: 'op_x' })],
+    ['wait', (scenario) => scenario.trajectory.turns[0].waits.push({ id: 'wait_x' })],
+    ['input', (scenario) => scenario.trajectory.turns[0].inputs.push({ waitId: 'wait_x' })],
+    ['decision', (scenario) => scenario.trajectory.turns[0].decisions.push({ waitId: 'wait_x' })],
+    ['transport request', (scenario) => scenario.trajectory.turns[0].transport.requests.push({ method: 'GET', path: '/device', status: 200, outcome: 'ok' })],
+    ['approval boundary', (scenario) => scenario.trajectory.turns[0].transport.approvalBoundaries.push({ waitId: 'wait_x' })],
+    [
+      'tool_result',
+      (scenario) =>
+        scenario.trajectory.turns[0].entries.push({
+          id: 'r1',
+          seq: 2,
+          kind: 'tool_result',
+          operationId: 'op_x',
+          status: 'succeeded',
+          text: '{}',
+          truncated: false,
+          isError: false,
+        }),
+    ],
+  ]
+  for (const [name, mutate] of dirtyStates) {
+    const scenario = makeDirectAnswerScenario()
+    mutate(scenario)
+    result = judgeV2(scenario)
+    assert.equal(result.passed, false, name)
+    assert.ok(
+      result.failures.some((item) => item.code === 'answer.unexpected_tool_state' && item.category === 'answer'),
+      JSON.stringify({ name, failures: result.failures })
+    )
+  }
+})
+
+test('J23 decision 107: equal observed calls keep the strict path, while wrong-tool and extra calls never fall into the direct-answer branch', () => {
+  const strict = makeScenario()
+  strict.expectation.turns[0].runStatus = 'completed'
+  strict.expectation.turns[0].noCallAnswer = { requiredFacts: ['这段事实不在任何答复中'] }
+  const strictResult = judgeV2(strict)
+  assert.equal(strictResult.passed, true, JSON.stringify(strictResult.failures, null, 2))
+  assert.equal(strictResult.stats.calls, 3)
+
+  const wrongTool = makeScenario()
+  wrongTool.expectation.turns[0].runStatus = 'completed'
+  wrongTool.expectation.turns[0].noCallAnswer = { requiredFacts: ['这段事实不在任何答复中'] }
+  wrongTool.trajectory.turns[0].entries[0].toolCalls[0].toolName = 'pump.history'
+  const wrongResult = judgeV2(wrongTool)
+  assert.equal(wrongResult.passed, false)
+  assert.ok(wrongResult.failures.some((item) => item.code === 'call.tool_name'))
+  assert.ok(!wrongResult.failures.some((item) => item.code.startsWith('answer.')))
+
+  const extraCall = makeScenario()
+  extraCall.expectation.turns[0].runStatus = 'completed'
+  extraCall.expectation.turns[0].noCallAnswer = { requiredFacts: ['这段事实不在任何答复中'] }
+  extraCall.trajectory.turns[0].entries[0].toolCalls.push(structuredClone(extraCall.trajectory.turns[0].entries[0].toolCalls[0]))
+  const extraResult = judgeV2(extraCall)
+  assert.equal(extraResult.passed, false)
+  assert.ok(extraResult.failures.some((item) => item.code === 'call.count'))
+  assert.ok(extraResult.failures.some((item) => item.code === 'call.unexpected'))
+  assert.ok(!extraResult.failures.some((item) => item.code.startsWith('answer.')))
+})
