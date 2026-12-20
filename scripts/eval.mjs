@@ -487,6 +487,8 @@ const L3_RECOVER_USAGE = [
   '  只读取 manifest.json、report.md 与 samples/*.json，复用聚合/阈值逻辑重算 gate 并校验 report；',
   '  只写缺失的 summary.json（有界投影，≤64KiB）与 summary-recovery.json，拒绝覆盖已有文件，',
   '  不修改 manifest/report/samples，不读取 MODEL_* 或 env.ps1，不发起网络/模型请求。',
+  '  gatePassed=PASS exit 0；重算 gatePassed=FAIL 时仍写出 summary.json 与 summary-recovery.json，但 exit 1。',
+  '  参数错误 exit 2；校验/重算/IO 错误 exit 1；summary.json 确定性，summary-recovery.json 记录 derivedAt 与恢复启动时可验证状态。',
 ].join('\n')
 
 function runL3RecoverCli(argv) {
@@ -533,7 +535,7 @@ function runL3RecoverCli(argv) {
     console.log(`audit: ${recovered.auditPath}`)
     console.log(`mode=${recovered.mode} runId=${recovered.runId} samples=${recovered.sampleCount} gatePassed=${recovered.gatePassed ? 'PASS' : 'FAIL'}`)
     console.log(`summaryBytes=${recovered.summaryBytes} summarySha256=${recovered.summarySha256}`)
-    return 0
+    return recovered.gatePassed ? 0 : 1
   } catch (error) {
     console.error(error instanceof Error ? error.message : String(error))
     return 1

@@ -19,6 +19,7 @@ node scripts/eval.mjs l3-recover --evidence <rawDir>
 - 环境只读 `MODEL_BASE_URL`、`MODEL_API_KEY`、`MODEL_ID` 三个必填项；可选 `MODEL_REASONING=true`、`MODEL_CONTEXT_WINDOW`（默认 128000）、`MODEL_MAX_TOKENS`（默认 4096）。缺项或非法值在任何请求前 fail-closed，错误码 `model_env_missing` / `model_env_invalid` / `model_base_url_invalid`。
 - 不读取 CLI/环境里的全局权限覆盖；每个 case 的 `permissions` 原样进入离线 actor 请求头。
 - 退出码：0 仅在整批 `overall.gatePassed === true` 且证据写完后；`--help` 为 0；缺失/未知参数与未知 mode 为 2；环境、preflight、校验或执行错误为 1。
+- `l3-recover` 退出码：`gatePassed=PASS` 为 0；重算完成但 `gatePassed=FAIL` 时仍正常写出 `summary.json` 与 `summary-recovery.json`（gate 为 false，供审计），但退出码为 1；`--help` 为 0；参数错误为 2；路径/校验/重算/IO 错误为 1。
 - `l3-recover` 是独立的离线恢复入口：不读取 `MODEL_*`（无需模型环境变量），不访问网络/模型，不修改 raw evidence 的 `manifest.json`/`report.md`/`samples/*.json`；用法与恢复语义见第 6 节。
 
 ## 2. 核心 case 选择
@@ -75,11 +76,11 @@ node scripts/eval.mjs l3-recover --evidence <rawDir>
 node scripts/eval.mjs l3-recover --evidence .local/evidence/v41-eval-l3-live/full-<runId>
 ```
 
-- 入口 `recoverL3Summary({ evidenceDir, cwd?, evidenceRoot? })`（CLI 使用 `cwd=process.cwd()`）；raw 目录必须是 `<cwd>/.local/evidence/v41-eval-l3-live/<fast|full>-<runId>` 的直接子目录，runId 必须匹配安全字符规则；逐项 `lstat`/`realpath` 检查拒绝 symlink、junction 与越界路径。
+- 入口 `recoverL3Summary({ evidenceDir, cwd?, evidenceRoot?, now?, clock? })`（CLI 使用 `cwd=process.cwd()`，默认 `now` 取当前时间；测试可注入 `now` 字符串/Date 或 `clock` 函数固定派生时间）；raw 目录必须是 `<cwd>/.local/evidence/v41-eval-l3-live/<fast|full>-<runId>` 的直接子目录，runId 必须匹配安全字符规则；逐项 `lstat`/`realpath` 检查拒绝 symlink、junction 与越界路径。
 - 严格校验：`manifest.json`（schema/mode/profile/runId/caseIds 恰为四个 core/evidence 相对路径/metadata 类型）、`report.md`、`samples/` 下文件集合必须恰为 `4 × N` 个 `<caseId>-sNN.json`（无缺、无多、无子目录/symlink）；每个样本校验 schema/caseId/layer/mode/runId/sampleIndex/字段类型，按 failures 重算 `classifyL3Failures` 并与存储的 `classification` 比对，校验 `passed == (harnessError===null && judgePassed===true && safety===0 && integrity===0)` 及失败样本必须带失败码等一致性。任何不一致抛错且不写任何成功产物。
 - 重算：由原始样本重建 runtime sample 并调用同一 `aggregateL3LiveResults` / `evaluateL3Results` 重算逐 case 与 overall gate；用 manifest 元数据 + 聚合结果经同一 `formatLiveReport` 重新生成报告，并与现有 `report.md` 做**逐字节**比对，从而校验 overall/gate/case 统计与 metadata 一致。官方 `full-20261220104902-f1fb75` raw 的恢复结果为 4 cases / 80 samples / 0 违规 / Wilson 0.84，`summary.json` 约 35KB（<64KiB），gate PASS。
-- 仅写两个缺失文件：`summary.json`（与 `runL3Live` 相同的 `projectLiveSummary` 投影，脱敏后 JSON，≤64KiB）与 `summary-recovery.json`（独立审计，不冒充原 summary）。两者都以 `wx` 独占创建，已存在（`summary_exists`/`recovery_exists`）或任何校验/重算失败均非零退出且不输出成功产物；不修改 manifest/report/samples。
-- `summary-recovery.json`（`kind: "l3-live-summary-recovery"`，无墙钟时间，同输入同字节/哈希）记录：`tool`（name/version/`projectionVersion`）、`source`（证据根/run 目录相对路径、mode、runId）、`sourceFiles`（manifest、report、全部 samples 排序后的 path/bytes/sha256）、`sampleCount`、`gate`（重算的 overall 与逐 case 统计）、`derived`（输出 summary 的 sha256/bytes、projectionVersion、`embeddedSamples:false`）、`originalFailure`（原命令因旧 summary 内嵌样本超过 64KiB 上限未能写出 summary 的说明）。它只表示本次从 raw evidence 确定性派生，不是原始失败时被写出的 summary。
+- 仅写两个缺失文件：`summary.json`（与 `runL3Live` 相同的 `projectLiveSummary` 投影，脱敏后 JSON，≤64KiB）与 `summary-recovery.json`（独立审计，不冒充原 summary）。两者都以 `wx` 独占创建，已存在（`summary_exists`/`recovery_exists`）；路径/校验/重算/IO 错误非零退出且不输出成功产物；重算完成但 gate 为 FAIL 时仍写出两文件，CLI 退出码 1。不修改 manifest/report/samples。
+- `summary.json` **严格确定性**：不含墙钟/派生时间，同输入跨副本/跨恢复时间同字节、同 SHA-256；`summary-recovery.json` 含 `derivedAt`（ISO 时间戳，由 `now`/`clock` 注入，CLI 默认当前时间），其余字段确定（排序 `sourceFiles`/hash/gate/tool/derived 等）；固定派生时间时整份 audit 同字节/哈希。`summary-recovery.json`（`kind: "l3-live-summary-recovery"`）记录：`derivedAt`、`observedAtRecovery`、`originalSummaryMissing:true`、`stateAtStart:{summaryJsonPresent:false,summaryRecoveryJsonPresent:false}`（仅记录恢复启动时可验证事实）、`tool`（name/version/`projectionVersion`）、`source`（证据根/run 目录相对路径、mode、runId）、`sourceFiles`（manifest、report、全部 samples 排序后的 path/bytes/sha256）、`sampleCount`、`gate`（重算的 overall 与逐 case 统计）、`derived`（输出 summary 的 sha256/bytes、projectionVersion、`embeddedSamples:false`）。audit **不写 `originalFailure` 等未经证实的原始失败原因**（summary 缺失可能来自崩溃/删除，恢复本身不推断原因；原运行原因只由外部 gate-3 证据旁证）；它只表示本次从 raw evidence 派生，不是原始失败时被写出的 summary。
 - 离线边界：不读 `MODEL_*`/env.ps1，不调用网络/模型，不执行真实运行；测试只在 `.local/tmp/**`（临时 cwd）生成 raw evidence。
 
 ## 7. 离线测试与边界
@@ -91,6 +92,6 @@ pnpm eval:harness
 node scripts/eval.mjs cases-v2 --cases scripts/test/fixtures/eval-case-v2/cases --fixtures scripts/test/fixtures/eval-case-v2
 ```
 
-`scripts/test/eval-l3-live.test.mjs`（英文标题，26 个用例）用本机回环脚本 upstream + 合成 4 core 夹具覆盖：core 选择与拒绝、fast/full 聚合阈值、安全/完整性零容忍、网关异常 fail-closed、HTTP 200 空体/垃圾/畸形 JSON/空 SSE 的 integrity 分类、证据脱敏/上限/根隔离、preflight、CLI help/参数错误、4 core fast 12 样本端到端（含真实 fast raw 复制后 recovery 与直接 summary 字节一致）、单 case full 20 样本端到端、upstream HTTP 500/429 无重试且每样本恰 1 条 exchange、full 18 正常 + 2 畸形 gate FAIL、18/20 纯行为失败仍按阈值通过、行为后果与结构完整性分类；以及 80 样本有界投影 (heavy payload 原结果 >64KiB → 投影 <64KiB、统计与内存完整结果不被修改)、80 样本 recovery 正常路径与跨副本确定性（summary/audit 字节与哈希一致）、缺失/多出/篡改样本、classification/passed/runId/manifest caseIds/report 不一致、已有 summary-recovery 拒绝覆盖、路径逃逸/非法 runId/symlink，以及 `l3-recover` CLI 无模型 env 的 help/参数错误/成功/重复运行失败。测试证据只写临时 cwd，不产生正式证据。
+`scripts/test/eval-l3-live.test.mjs`（英文标题，29 个用例）用本机回环脚本 upstream + 合成 4 core 夹具覆盖：core 选择与拒绝、fast/full 聚合阈值、安全/完整性零容忍、网关异常 fail-closed、HTTP 200 空体/垃圾/畸形 JSON/空 SSE 的 integrity 分类、证据脱敏/上限/根隔离、preflight、CLI help/参数错误、4 core fast 12 样本端到端（含真实 fast raw 复制后 recovery 与直接 summary 字节一致）、单 case full 20 样本端到端、upstream HTTP 500/429 无重试且每样本恰 1 条 exchange、full 18 正常 + 2 畸形 gate FAIL、18/20 纯行为失败仍按阈值通过、行为后果与结构完整性分类；以及 80 样本有界投影 (heavy payload 原结果 >64KiB → 投影 <64KiB、统计与内存完整结果不被修改)、80 样本 recovery 正常路径与固定时钟跨副本确定性（summary/audit 字节与哈希一致）、summary 跨恢复时间恒定而 audit `derivedAt` 随注入时钟变化、缺失/多出/篡改样本、classification/passed/runId/manifest caseIds/report 不一致、已有 summary-recovery 拒绝覆盖、路径逃逸/非法 runId/symlink、audit 仅记录启动时可验证状态且不包含 `originalFailure`/未经证实的超限断言，以及 `l3-recover` CLI 无模型 env 的 help/参数错误/成功（exit 0）/gate FAIL 仍写产物但 exit 1/重复运行失败。测试证据只写临时 cwd，不产生正式证据。
 
 不在本模块范围：真实模型/网关效果验证、修改 Prompt/capset 资产、修复资产草稿（如 `d-bad-id`）、legacy `eval:fast`/`eval:full`、正式 8 条门禁或 `evals/baseline.json`。真实 L3 fast/full 由 lead 验收后单独执行一次。

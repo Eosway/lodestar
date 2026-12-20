@@ -43,6 +43,7 @@ const HAS_DIST =
   existsSync(join(REPO_ROOT, 'packages', 'lodestar-runtime', 'dist', 'node', 'index.js'))
 const DIST_SKIP = HAS_DIST ? false : 'apps/server and lodestar-runtime dist are not built'
 const CANARY = 'sk-live-canary-secret-0123456789abcdef'
+const RECOVERY_DERIVED_AT = '2026-12-20T12:00:00.000Z'
 
 function tempDir(t) {
   const dir = mkdtempSync(join(tmpdir(), 'lodestar-l3-live-'))
@@ -1171,8 +1172,8 @@ test('l3-recover rebuilds a bounded deterministic summary and audit from 80 raw 
   const rootB = tempDir(t)
   const rawA = makeRecoverableRawEvidence(rootA)
   const dirB = copyRawEvidenceWithoutSummary(rawA.dir, rootB)
-  const recoveredA = recoverL3Summary({ cwd: rootA, evidenceDir: rawA.dir })
-  const recoveredB = recoverL3Summary({ cwd: rootB, evidenceDir: dirB })
+  const recoveredA = recoverL3Summary({ cwd: rootA, evidenceDir: rawA.dir, now: RECOVERY_DERIVED_AT })
+  const recoveredB = recoverL3Summary({ cwd: rootB, evidenceDir: dirB, clock: () => new Date(RECOVERY_DERIVED_AT) })
   const summaryTextA = readFileSync(join(rawA.dir, 'summary.json'), 'utf8')
   const summaryTextB = readFileSync(join(dirB, 'summary.json'), 'utf8')
   const auditTextA = readFileSync(join(rawA.dir, 'summary-recovery.json'), 'utf8')
@@ -1181,9 +1182,12 @@ test('l3-recover rebuilds a bounded deterministic summary and audit from 80 raw 
   assert.equal(auditTextA, auditTextB)
   assert.equal(recoveredA.summarySha256, recoveredB.summarySha256)
   assert.equal(recoveredA.auditSha256, recoveredB.auditSha256)
+  assert.equal(recoveredA.derivedAt, RECOVERY_DERIVED_AT)
+  assert.equal(recoveredB.derivedAt, RECOVERY_DERIVED_AT)
   assert.equal(recoveredA.summaryBytes, Buffer.byteLength(summaryTextA, 'utf8'))
   assert.ok(recoveredA.summaryBytes < MAX_SUMMARY_BYTES)
   const summary = JSON.parse(summaryTextA)
+  assert.equal(Object.hasOwn(summary, 'derivedAt'), false)
   assert.equal(summary.overall.gatePassed, true)
   assert.equal(summary.overall.caseCount, 4)
   assert.equal(summary.overall.totalSamples, 80)
@@ -1198,6 +1202,10 @@ test('l3-recover rebuilds a bounded deterministic summary and audit from 80 raw 
   assert.equal(readFileSync(join(rawA.dir, 'report.md'), 'utf8'), rawA.report)
   const audit = JSON.parse(auditTextA)
   assert.equal(audit.kind, 'l3-live-summary-recovery')
+  assert.equal(audit.derivedAt, RECOVERY_DERIVED_AT)
+  assert.equal(audit.observedAtRecovery, RECOVERY_DERIVED_AT)
+  assert.equal(audit.originalSummaryMissing, true)
+  assert.deepEqual(audit.stateAtStart, { summaryJsonPresent: false, summaryRecoveryJsonPresent: false })
   assert.equal(audit.sampleCount, 80)
   assert.equal(audit.source.runDirRelative, 'full-raw-run')
   assert.equal(audit.tool.projectionVersion, L3_SUMMARY_PROJECTION_VERSION)
@@ -1209,8 +1217,9 @@ test('l3-recover rebuilds a bounded deterministic summary and audit from 80 raw 
   assert.equal(audit.sourceFiles.find((item) => item.path === 'report.md').sha256, sha256Hex(rawA.report))
   assert.equal(audit.gate.overall.gatePassed, true)
   assert.equal(audit.gate.cases.length, 4)
-  assert.equal(audit.originalFailure.code, 'summary_too_large')
-  assert.equal(audit.originalFailure.limitBytes, MAX_SUMMARY_BYTES)
+  assert.equal(Object.hasOwn(audit, 'originalFailure'), false)
+  assert.equal(auditTextA.includes('summary_too_large'), false)
+  assert.equal(auditTextA.includes('legacy summary'), false)
 })
 
 test('l3-recover rejects missing, extra, tampered samples, manifest/report mismatch, existing outputs and path escapes', (t) => {
@@ -1329,4 +1338,88 @@ test('l3-recover CLI needs no model env, prints recovery results and keeps usage
     env: envWithoutModel(),
   })
   assert.equal(absent.status, 1)
+})
+
+test('l3-recover CLI exits 1 when the recomputed gate fails and still writes summary and audit', (t) => {
+  const root = tempDir(t)
+  const raw = makeRecoverableRawEvidence(root, { mode: 'fast', runId: 'cli-fast-fail', failed: true })
+  const result = spawnSync(process.execPath, [EVAL_CLI, 'l3-recover', '--evidence', raw.dir], {
+    cwd: root,
+    encoding: 'utf8',
+    env: envWithoutModel(),
+  })
+  assert.equal(result.status, 1, result.stderr)
+  assert.match(result.stdout, /summary recovered:/)
+  assert.match(result.stdout, /mode=fast runId=cli-fast-fail samples=12 gatePassed=FAIL/)
+  assert.match(result.stdout, /audit: /)
+  assert.match(result.stdout, /summaryBytes=\d+ summarySha256=[0-9a-f]{64}/)
+  const summaryPath = join(raw.dir, 'summary.json')
+  const auditPath = join(raw.dir, 'summary-recovery.json')
+  assert.equal(existsSync(summaryPath), true)
+  assert.equal(existsSync(auditPath), true)
+  const summary = JSON.parse(readFileSync(summaryPath, 'utf8'))
+  const audit = JSON.parse(readFileSync(auditPath, 'utf8'))
+  assert.equal(summary.overall.gatePassed, false)
+  assert.equal(audit.gate.overall.gatePassed, false)
+  assert.equal(audit.originalSummaryMissing, true)
+  assert.deepEqual(audit.stateAtStart, { summaryJsonPresent: false, summaryRecoveryJsonPresent: false })
+  assert.match(audit.derivedAt, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/)
+  assert.equal(Number.isNaN(Date.parse(audit.derivedAt)), false)
+  assert.equal(Object.hasOwn(audit, 'originalFailure'), false)
+})
+
+test('l3-recover keeps summary deterministic across recovery clocks while audit records injected derivedAt', (t) => {
+  const rootA = tempDir(t)
+  const rootB = tempDir(t)
+  const rootC = tempDir(t)
+  const rawA = makeRecoverableRawEvidence(rootA, { mode: 'fast', runId: 'clock-raw' })
+  const dirB = copyRawEvidenceWithoutSummary(rawA.dir, rootB)
+  const dirC = copyRawEvidenceWithoutSummary(rawA.dir, rootC)
+  const later = '2026-12-21T03:04:05.678Z'
+  const recoveredA = recoverL3Summary({ cwd: rootA, evidenceDir: rawA.dir, now: RECOVERY_DERIVED_AT })
+  const recoveredB = recoverL3Summary({ cwd: rootB, evidenceDir: dirB, now: new Date(RECOVERY_DERIVED_AT) })
+  const recoveredC = recoverL3Summary({ cwd: rootC, evidenceDir: dirC, clock: () => later })
+  const summaryA = readFileSync(join(rawA.dir, 'summary.json'), 'utf8')
+  const summaryB = readFileSync(join(dirB, 'summary.json'), 'utf8')
+  const summaryC = readFileSync(join(dirC, 'summary.json'), 'utf8')
+  assert.equal(summaryA, summaryB)
+  assert.equal(summaryA, summaryC)
+  assert.equal(recoveredA.summarySha256, recoveredC.summarySha256)
+  assert.equal(recoveredB.summarySha256, recoveredA.summarySha256)
+  assert.equal(recoveredB.derivedAt, RECOVERY_DERIVED_AT)
+  assert.equal(Object.hasOwn(JSON.parse(summaryA), 'derivedAt'), false)
+  const auditB = JSON.parse(readFileSync(join(dirB, 'summary-recovery.json'), 'utf8'))
+  const auditC = JSON.parse(readFileSync(join(dirC, 'summary-recovery.json'), 'utf8'))
+  assert.equal(auditB.derivedAt, RECOVERY_DERIVED_AT)
+  assert.equal(auditB.observedAtRecovery, RECOVERY_DERIVED_AT)
+  assert.equal(auditC.derivedAt, later)
+  assert.equal(auditC.observedAtRecovery, later)
+  const withoutTimes = (audit) => {
+    const clone = structuredClone(audit)
+    delete clone.derivedAt
+    delete clone.observedAtRecovery
+    return clone
+  }
+  assert.deepEqual(withoutTimes(auditB), withoutTimes(auditC))
+})
+
+test('l3-recover records only observed start state and never claims an unverified original failure cause', (t) => {
+  const root = tempDir(t)
+  const raw = makeRecoverableRawEvidence(root, { mode: 'fast', runId: 'missing-only' })
+  assert.equal(existsSync(join(raw.dir, 'summary.json')), false)
+  const recovered = recoverL3Summary({ cwd: root, evidenceDir: raw.dir, now: RECOVERY_DERIVED_AT })
+  const auditText = readFileSync(join(raw.dir, 'summary-recovery.json'), 'utf8')
+  const audit = JSON.parse(auditText)
+  assert.equal(audit.derivedAt, RECOVERY_DERIVED_AT)
+  assert.equal(audit.observedAtRecovery, RECOVERY_DERIVED_AT)
+  assert.equal(audit.originalSummaryMissing, true)
+  assert.deepEqual(audit.stateAtStart, { summaryJsonPresent: false, summaryRecoveryJsonPresent: false })
+  assert.equal(Object.hasOwn(audit, 'originalFailure'), false)
+  assert.equal(auditText.includes('originalFailure'), false)
+  assert.equal(auditText.includes('summary_too_large'), false)
+  assert.equal(auditText.includes('legacy summary'), false)
+  assert.equal(auditText.includes('exceeded the 64 KiB'), false)
+  assert.equal(Object.hasOwn(recovered.summary, 'derivedAt'), false)
+  const manifestHash = sha256Hex(readFileSync(join(raw.dir, 'manifest.json')))
+  assert.equal(audit.sourceFiles.find((item) => item.path === 'manifest.json').sha256, manifestHash)
 })

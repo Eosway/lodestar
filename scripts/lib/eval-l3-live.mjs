@@ -1141,14 +1141,30 @@ function validateRecoveredSample(sample, { caseId, sampleIndex, fileName, manife
   }
 }
 
+function resolveRecoveryTimestamp({ now, clock } = {}) {
+  let value
+  if (now !== undefined) value = now
+  else if (clock !== undefined) {
+    if (typeof clock !== 'function') throw new LiveDriverError('invalid_recovery_time', 'recoverL3Summary clock must be a function')
+    value = clock()
+  } else {
+    value = Date.now()
+  }
+  const date = value instanceof Date ? value : new Date(value)
+  if (Number.isNaN(date.getTime())) throw new LiveDriverError('invalid_recovery_time', 'recoverL3Summary now/clock must resolve to a valid time')
+  return date.toISOString()
+}
+
 /**
- * 离线、确定性地从既有 raw live evidence（manifest/report/samples）恢复缺失的 summary.json。
+ * 离线从既有 raw live evidence（manifest/report/samples）恢复缺失的 summary.json。
+ * summary.json 保持确定性（同输入同字节/哈希）；summary-recovery.json 记录 derivedAt 与恢复启动时可验证事实。
  * 不访问网络/模型，不读环境变量；只写 summary.json 与 summary-recovery.json，不覆盖已存在文件。
  */
-export function recoverL3Summary({ evidenceDir, cwd = process.cwd(), evidenceRoot } = {}) {
+export function recoverL3Summary({ evidenceDir, cwd = process.cwd(), evidenceRoot, now, clock } = {}) {
   if (typeof evidenceDir !== 'string' || evidenceDir.length === 0) {
     throw new LiveDriverError('evidence_required', 'recoverL3Summary requires evidenceDir')
   }
+  const derivedAt = resolveRecoveryTimestamp({ now, clock })
   const absCwd = resolve(cwd)
   const absRoot = evidenceRoot === undefined ? resolve(absCwd, ...LIVE_EVIDENCE_ROOT) : resolve(absCwd, evidenceRoot)
   const absRunDir = resolve(absCwd, evidenceDir)
@@ -1174,9 +1190,11 @@ export function recoverL3Summary({ evidenceDir, cwd = process.cwd(), evidenceRoo
 
   const topEntries = readdirSync(absRunDir).sort()
   const topSet = new Set(topEntries)
-  if (topSet.has('summary.json'))
+  const summaryJsonPresent = topSet.has('summary.json')
+  const summaryRecoveryJsonPresent = topSet.has('summary-recovery.json')
+  if (summaryJsonPresent)
     throw new LiveEvidenceError('summary_exists', `summary.json already exists; refusing to overwrite: ${join(absRunDir, 'summary.json')}`)
-  if (topSet.has('summary-recovery.json')) {
+  if (summaryRecoveryJsonPresent) {
     throw new LiveEvidenceError('recovery_exists', `summary-recovery.json already exists; refusing to overwrite: ${join(absRunDir, 'summary-recovery.json')}`)
   }
   const allowedTop = new Set(['manifest.json', 'report.md', 'samples'])
@@ -1277,6 +1295,13 @@ export function recoverL3Summary({ evidenceDir, cwd = process.cwd(), evidenceRoo
   const audit = {
     schemaVersion: 1,
     kind: 'l3-live-summary-recovery',
+    derivedAt,
+    observedAtRecovery: derivedAt,
+    originalSummaryMissing: !summaryJsonPresent,
+    stateAtStart: {
+      summaryJsonPresent,
+      summaryRecoveryJsonPresent,
+    },
     tool: {
       name: 'eval-l3-summary-recovery',
       version: L3_LIVE_SCHEMA_VERSION,
@@ -1318,12 +1343,6 @@ export function recoverL3Summary({ evidenceDir, cwd = process.cwd(), evidenceRoo
       embeddedSamples: false,
       sampleCount: expectedFileNames.length,
     },
-    originalFailure: {
-      code: 'summary_too_large',
-      limitBytes: MAX_SUMMARY_BYTES,
-      explanation:
-        'The original live run wrote manifest.json, report.md and samples/*.json but did not write summary.json because the legacy summary embedded full sample payloads and exceeded the 64 KiB limit. This file was derived deterministically from raw evidence and is not the original failed summary.',
-    },
   }
   const auditText = serializeEvidenceJson(audit)
   const auditBytes = Buffer.byteLength(auditText, 'utf8')
@@ -1364,6 +1383,7 @@ export function recoverL3Summary({ evidenceDir, cwd = process.cwd(), evidenceRoo
     summarySha256,
     auditBytes,
     auditSha256: sha256Hex(auditText),
+    derivedAt,
     sampleCount: expectedFileNames.length,
     gatePassed: aggregate.overall.gatePassed,
     overall: aggregate.overall,
