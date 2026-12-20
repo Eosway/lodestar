@@ -4,10 +4,10 @@ import { describe, expect, it, vi } from 'vitest'
 import {
   createLodestarClient,
   useLodestarTaskRun,
-  type EventStreamCursor,
   type RunSnapshot,
   type SubscribeEventsOptions,
   type TransientDeltaFrame,
+  type UiHighlightIssuedView,
 } from '../src/index.js'
 import { T0, assistantEntry, entriesPage, inputWait, makeClient, operationView, runEvent, runSnapshot, runView, userEntry, type MockClient } from './support.js'
 
@@ -23,7 +23,7 @@ function controlStreams(mock: MockClient) {
   const options = new Map<string, SubscribeEventsOptions>()
   mock.subscribeEvents.mockImplementation(async (runId, subscribeOptions) => {
     options.set(runId, subscribeOptions)
-    const cursor: EventStreamCursor = {
+    const cursor = {
       cursor: 0,
       alignTo(snapshotLastEventSeq: number) {
         this.cursor = Math.max(this.cursor, snapshotLastEventSeq)
@@ -137,7 +137,7 @@ describe('v41 live UI callbacks', () => {
     const mock = makeClient()
     const streams = controlStreams(mock)
     const onNavigate = vi.fn()
-    const onHighlight = vi.fn((view: Extract<TransientDeltaFrame, { type: 'ui.highlight.issued' }>) => {
+    const onHighlight = vi.fn((view: UiHighlightIssuedView) => {
       if (view.operationId === 'op_h1') throw new Error('application callback failed')
     })
     const onToast = vi.fn()

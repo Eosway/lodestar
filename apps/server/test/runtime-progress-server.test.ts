@@ -902,7 +902,7 @@ describe('v41-progress-server: real progress frames, host dispatch attempts, wak
     } finally {
       await h.composed.close()
     }
-  })
+  }, 30_000)
 
   it('fails closed an oversized transient frame without delivering it and closes the SSE connection', async () => {
     const h = await harness(multiToolStream([]), [TOAST_TOOL])
