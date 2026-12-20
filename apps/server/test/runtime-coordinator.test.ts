@@ -2217,8 +2217,8 @@ describe('v41-b5 server fixes', () => {
       const lines = system.split('\n')
       expect(lines[0]).toBe('当前时间：2026-07-01 09:30:00（Asia/Shanghai, UTC+08:00）')
       expect(system.match(/当前时间：/g)).toHaveLength(1)
-      expect(system).toContain('能从用户提问和当前时间推断的参数应先填入')
-      expect(system).toContain('只有无法判断应该调用哪个工具，或无法判断要执行哪一类动作时')
+      expect(system).toContain('不得沿用其他对象或旧任务')
+      expect(system).toContain('只有无法判断工具或动作类型，或目标对象确实无法识别时')
     } finally {
       await harness.coordinator.close()
       harness.raw.close()
