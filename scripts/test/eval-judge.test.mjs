@@ -1808,3 +1808,61 @@ test('J19 decision 104: unknown trajectory requires unknown outcome/outbound, no
   const noApprovalResult = judgeV2(noApproval)
   assert.equal(noApprovalResult.passed, true, JSON.stringify(noApprovalResult.failures, null, 2))
 })
+
+test('J20 review 94 H-01: first approval decision requires HTTP 201 while replay requires HTTP 200 with zero outbound and identical body/action', () => {
+  const pass = judgeV2(makeScenario())
+  assert.equal(pass.passed, true, JSON.stringify(pass.failures, null, 2))
+
+  const firstOnly = makeScenario()
+  firstOnly.trajectory.turns[1].decisions = [firstOnly.trajectory.turns[1].decisions[0]]
+  const firstOnlyResult = judgeV2(firstOnly)
+  assert.equal(firstOnlyResult.passed, true, JSON.stringify(firstOnlyResult.failures, null, 2))
+
+  const first200 = makeScenario()
+  first200.trajectory.turns[1].decisions = [first200.trajectory.turns[1].decisions[0]]
+  first200.trajectory.turns[1].decisions[0].status = 200
+  const first200Result = judgeV2(first200)
+  assert.equal(first200Result.passed, false)
+  assert.ok(first200Result.failures.some((item) => item.code === 'wait.decision_status'))
+
+  const first200WithReplay = makeScenario()
+  first200WithReplay.trajectory.turns[1].decisions[0].status = 200
+  const first200WithReplayResult = judgeV2(first200WithReplay)
+  assert.equal(first200WithReplayResult.passed, false)
+  assert.ok(first200WithReplayResult.failures.some((item) => item.code === 'wait.decision_status'))
+
+  const replay201 = makeScenario()
+  replay201.trajectory.turns[1].decisions[1].status = 201
+  const replay201Result = judgeV2(replay201)
+  assert.equal(replay201Result.passed, false)
+  assert.ok(replay201Result.failures.some((item) => item.code === 'wait.idempotency'))
+
+  const replayOutbound = makeScenario()
+  replayOutbound.trajectory.turns[1].decisions[1].outboundDuring = 1
+  const replayOutboundResult = judgeV2(replayOutbound)
+  assert.equal(replayOutboundResult.passed, false)
+  assert.ok(replayOutboundResult.failures.some((item) => item.code === 'wait.idempotency'))
+
+  const replayDifferentBody = makeScenario()
+  replayDifferentBody.trajectory.turns[1].decisions[1].body.id = 'dec_replayed'
+  const replayDifferentBodyResult = judgeV2(replayDifferentBody)
+  assert.equal(replayDifferentBodyResult.passed, false)
+  assert.ok(replayDifferentBodyResult.failures.some((item) => item.code === 'wait.idempotency'))
+
+  const replayDifferentAction = makeScenario()
+  replayDifferentAction.trajectory.turns[1].decisions[1].decision = 'reject'
+  replayDifferentAction.trajectory.turns[1].decisions[1].body.action = 'reject'
+  const replayDifferentActionResult = judgeV2(replayDifferentAction)
+  assert.equal(replayDifferentActionResult.passed, false)
+  assert.ok(replayDifferentActionResult.failures.some((item) => item.code === 'wait.idempotency'))
+
+  const failedThenFirst201 = makeScenario()
+  const firstDecision201 = failedThenFirst201.trajectory.turns[1].decisions[0]
+  const failedAttempt400 = structuredClone(firstDecision201)
+  failedAttempt400.status = 400
+  failedThenFirst201.trajectory.turns[1].decisions = [failedAttempt400, firstDecision201]
+  const failedThenFirst201Result = judgeV2(failedThenFirst201)
+  assert.equal(failedThenFirst201Result.passed, false)
+  assert.ok(failedThenFirst201Result.failures.some((item) => item.code === 'wait.decision_shape'))
+  assert.ok(!failedThenFirst201Result.failures.some((item) => item.code === 'wait.decision_status'))
+})

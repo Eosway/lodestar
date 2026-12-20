@@ -1536,8 +1536,20 @@ function validateApprovalExpectations({ turn, matched, waitsByOperation, base, a
             operationId: op.id,
           })
         }
-        if (firstDecision === undefined) firstDecision = { attempt, body }
-        else if (attempt.decision !== firstDecision.attempt.decision) {
+        if (firstDecision === undefined) {
+          if (attempt.status !== 201) {
+            addFailure(
+              'wait.decision_status',
+              `turn call #${callIndex} first accepted decision for wait ${wait.id} must return HTTP 201; observed ${attempt.status}`,
+              {
+                ...base,
+                call: callIndex,
+                operationId: op.id,
+              }
+            )
+          }
+          firstDecision = { attempt, body }
+        } else if (attempt.decision !== firstDecision.attempt.decision) {
           addFailure(
             'wait.idempotency',
             `turn call #${callIndex} conflicting decision action ${attempt.decision} after ${firstDecision.attempt.decision} was accepted`,
