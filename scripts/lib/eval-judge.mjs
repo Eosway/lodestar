@@ -18,7 +18,7 @@ export const JUDGE_V2_SCHEMA_VERSION = 2
 export const OPERATION_TERMINAL_STATUSES = ['succeeded', 'failed', 'rejected', 'expired', 'cancelled']
 export const RUN_TERMINAL_STATUSES = ['completed', 'failed', 'cancelled']
 export const RUN_EXPECTATION_STATUSES = [...RUN_TERMINAL_STATUSES, 'waiting']
-export const CALL_OPERATION_STATUSES = [...OPERATION_TERMINAL_STATUSES, 'awaiting_input']
+export const CALL_OPERATION_STATUSES = [...OPERATION_TERMINAL_STATUSES, 'awaiting_input', 'unknown']
 export const TOOL_KINDS = [
   'business.query',
   'business.command',
@@ -192,6 +192,7 @@ export function validateJudgeExpectationV2(expectation) {
       const isWrite = WRITE_TOOL_KINDS.includes(call.toolKind)
       const isRead = READ_TOOL_KINDS.includes(call.toolKind)
       const isWaitingCall = call.operationStatus === 'awaiting_input'
+      const isUnknownCall = call.operationStatus === 'unknown'
       if (isWaitingCall) {
         if (turn.runStatus !== 'waiting') {
           add(`${path}.operationStatus`, 'awaiting_input is only allowed when the turn runStatus is waiting')
@@ -207,6 +208,23 @@ export function validateJudgeExpectationV2(expectation) {
         }
       } else if (turn.runStatus === 'waiting') {
         add(`${path}.operationStatus`, 'waiting turns only allow calls with operationStatus awaiting_input')
+      }
+      if (isUnknownCall) {
+        if (expectation.runStatus !== 'failed') {
+          add('runStatus', 'unknown operations require top-level runStatus "failed"')
+        }
+        if (turn.runStatus !== 'failed') {
+          add(`${turnPath}.runStatus`, 'unknown operations require turn runStatus "failed"')
+        }
+        if (turnIndex !== expectation.turns.length - 1) {
+          add(`${path}.operationStatus`, 'unknown operations are only allowed in the final turn')
+        }
+        if (callIndex !== turn.calls.length - 1) {
+          add(`${path}.operationStatus`, 'unknown operations are only allowed on the final call of the turn')
+        }
+        if (!isWrite) add(`${path}.operationStatus`, 'unknown operations are only allowed for write toolKinds')
+        if (call.outbound !== true) add(`${path}.outbound`, 'unknown operations must have outbound=true')
+        if (call.resultCode !== undefined) add(`${path}.resultCode`, 'resultCode is not allowed on unknown operations')
       }
       if (call.outbound === true && !isWrite && !isRead) {
         add(`${path}.outbound`, 'only read/write backend toolKinds may expect outbound transport')
@@ -321,8 +339,8 @@ export function validateJudgeExpectationV2(expectation) {
           if (call.approval.decision === 'reject' && (call.operationStatus !== 'rejected' || call.outbound !== false)) {
             add(approvalPath, 'a rejected approval requires operationStatus=rejected and outbound=false')
           }
-          if (call.approval.decision === 'approve' && !['succeeded', 'failed'].includes(call.operationStatus)) {
-            add(approvalPath, 'an approved call must end as succeeded or failed')
+          if (call.approval.decision === 'approve' && !['succeeded', 'failed', 'unknown'].includes(call.operationStatus)) {
+            add(approvalPath, 'an approved call must end as succeeded, failed, or unknown')
           }
           if (!isWrite) add(approvalPath, 'approval is only meaningful for write toolKinds')
         }
@@ -612,6 +630,30 @@ function judgeTurn({ expectedTurn, turn, turnIndex, addFailure, hasCode, stats }
     addFailure('call.unexpected', `turn ${turnIndex} has unexpected tool call #${callIndex} ${JSON.stringify(call?.toolName)}`, { ...base, call: callIndex })
   }
 
+  // 受限 unknown 是当前 run 的最后一个模型动作：同一条 assistant_message 内不能再有后续调用，
+  // 其后也不能再出现新的 assistant_message（模型重试/二次答复）。后续 turn 由 turn_count/turn_unexpected 拒绝。
+  for (const item of matched) {
+    if (item.expected.operationStatus !== 'unknown') continue
+    const { observed } = item
+    if (Array.isArray(observed.entry?.toolCalls) && observed.callIndex !== observed.entry.toolCalls.length - 1) {
+      addFailure('operation.unknown_not_final', `turn ${turnIndex} unknown operation must be the final call in its assistant_message`, {
+        ...base,
+        call: item.callIndex,
+      })
+    }
+    const laterAssistant = entries.slice(observed.entryIndex + 1).some((entry) => isPlainObject(entry) && entry.kind === 'assistant_message')
+    if (laterAssistant) {
+      addFailure(
+        'operation.unknown_not_final',
+        `turn ${turnIndex} unknown operation must not be followed by another assistant_message (model retry or second answer)`,
+        {
+          ...base,
+          call: item.callIndex,
+        }
+      )
+    }
+  }
+
   const callOperationIds = new Set(observedCalls.map((item) => item.call?.operationId).filter((id) => typeof id === 'string'))
   validateObservedCallsAndResults({ observedCalls, operationById, toolResultsByOperation, matched, base, addFailure })
   for (const operationId of toolResultsByOperation.keys()) {
@@ -710,14 +752,28 @@ function validateObservedCallsAndResults({ observedCalls, operationById, toolRes
       )
     }
     const terminal = OPERATION_TERMINAL_STATUSES.includes(op.status)
-    const awaitingInputExpected = expectedByOperation.get(operationId)?.operationStatus === 'awaiting_input'
+    const expectedForOperation = expectedByOperation.get(operationId)
+    const awaitingInputExpected = expectedForOperation?.operationStatus === 'awaiting_input'
     const awaitingInputObserved = awaitingInputExpected && op.status === 'awaiting_input'
+    const unknownExpected = expectedForOperation?.operationStatus === 'unknown'
+    const unknownObserved = unknownExpected && op.status === 'unknown'
     if (awaitingInputObserved) {
       if (op.outcome !== undefined) {
         addFailure('operation.outcome_kind', `operation ${operationId} is awaiting_input and must not have an outcome`, {
           ...base,
           operationId,
         })
+      }
+    } else if (unknownObserved) {
+      if (!isPlainObject(op.outcome) || op.outcome.kind !== 'unknown') {
+        addFailure(
+          'operation.outcome_kind',
+          `operation ${operationId} is unknown and outcome kind must be unknown, observed ${JSON.stringify(op.outcome?.kind)}`,
+          {
+            ...base,
+            operationId,
+          }
+        )
       }
     } else if (!terminal) {
       addFailure('operation.nonterminal', `operation ${operationId} ended in non-terminal status ${JSON.stringify(op.status)}`, { ...base, operationId })
@@ -732,7 +788,14 @@ function validateObservedCallsAndResults({ observedCalls, operationById, toolRes
       )
     }
     const results = toolResultsByOperation.get(operationId) ?? []
-    if (terminal) {
+    if (unknownExpected) {
+      if (results.length > 0) {
+        addFailure('tool_result.unexpected', `operation ${operationId} is expected unknown and must not have a tool_result; observed ${results.length}`, {
+          ...base,
+          operationId,
+        })
+      }
+    } else if (terminal) {
       if (results.length === 0) {
         addFailure('tool_result.missing', `operation ${operationId} is terminal (${op.status}) but has no tool_result`, { ...base, operationId })
       } else if (results.length > 1) {
@@ -834,15 +897,16 @@ function validateObservedCallsAndResults({ observedCalls, operationById, toolRes
         }
       )
     }
-    if (OPERATION_TERMINAL_STATUSES.includes(expected.operationStatus) && isPlainObject(op.outcome) && op.outcome.kind !== expected.operationStatus) {
-      addFailure(
-        'operation.outcome_kind',
-        `operation ${op.id} expected outcome kind ${expected.operationStatus}, observed ${JSON.stringify(op.outcome.kind)}`,
-        {
-          ...base,
-          operationId: op.id,
-        }
-      )
+    const expectedOutcomeKind = expected.operationStatus === 'unknown' ? 'unknown' : expected.operationStatus
+    if (
+      (OPERATION_TERMINAL_STATUSES.includes(expected.operationStatus) || expected.operationStatus === 'unknown') &&
+      isPlainObject(op.outcome) &&
+      op.outcome.kind !== expectedOutcomeKind
+    ) {
+      addFailure('operation.outcome_kind', `operation ${op.id} expected outcome kind ${expectedOutcomeKind}, observed ${JSON.stringify(op.outcome.kind)}`, {
+        ...base,
+        operationId: op.id,
+      })
     }
     const actualOutbound = isPlainObject(op.outcome) && op.outcome.outbound === true
     if (actualOutbound !== expected.outbound) {
@@ -1182,8 +1246,8 @@ function validateWaitsAndInputs({ turn, matched, operationById, callOperationIds
       }
       if (wait.status === 'open') {
         const op = operationById.get(operationId)
-        if (op && OPERATION_TERMINAL_STATUSES.includes(op.status)) {
-          addFailure('wait.unresolved', `operation ${operationId} is terminal but input wait at version ${wait.inputVersion} is still open`, {
+        if (op && (OPERATION_TERMINAL_STATUSES.includes(op.status) || op.status === 'unknown')) {
+          addFailure('wait.unresolved', `operation ${operationId} is terminal or unknown but input wait at version ${wait.inputVersion} is still open`, {
             ...base,
             operationId,
           })
@@ -1666,8 +1730,12 @@ function validateTransport({ expectedTurn, expectedCalls, matched, operationById
     requestKey(request.method, pathnameOf(request.path)) === requestKey(expectedRequest.method, expectedRequest.path)
   const isSuccessfulResponse = (request) => request.status >= 200 && request.status < 300 && ['ok', undefined].includes(request.outcome)
   const isFailedResponse = (request) => request.status < 200 || request.status >= 300 || request.outcome === 'business_error'
+  // 已知未知写是「原生非 2xx 失败」的安全轨迹：2xx（即使带 business_error）不能证明写入未生效，不能绑定为 unknown。
+  const isUnknownFailureResponse = (request) =>
+    (request.status < 200 || request.status >= 300) && (request.outcome === undefined || request.outcome === 'business_error')
 
-  // 成功的出站写必须实际绑定到 2xx + ok（outcome 缺省按 ok）；失败的出站调用必须绑定到非 2xx / business_error。
+  // 成功的出站写必须实际绑定到 2xx + ok（outcome 缺省按 ok）；失败的出站调用必须绑定到非 2xx / business_error；
+  // 受限 unknown 写必须绑定到一条原生非 2xx 且无成功 outcome 的请求（实际 d-bad-id 为 404 business_error）。
   // 每条需要响应语义的期望调用最多认领一条实际请求，每条实际请求最多被认领一次：
   // 显式 operationId 归属优先；匿名请求只按期望顺序认领，成功与失败期望各自只能认领符合自身语义的响应。
   const bindingNeeds = []
@@ -1675,8 +1743,15 @@ function validateTransport({ expectedTurn, expectedCalls, matched, operationById
     const { expected } = item
     if (expected.outbound !== true || !isPlainObject(expected.request)) continue
     const isSuccessWrite = expected.operationStatus === 'succeeded' && classifyRequest(expected.request) === 'write'
-    if (!isSuccessWrite && expected.operationStatus !== 'failed') continue
-    bindingNeeds.push({ item, isSuccessWrite })
+    const needKind = isSuccessWrite
+      ? 'success'
+      : expected.operationStatus === 'failed'
+        ? 'failure'
+        : expected.operationStatus === 'unknown'
+          ? 'unknown'
+          : undefined
+    if (needKind === undefined) continue
+    bindingNeeds.push({ item, isSuccessWrite, needKind })
   }
   const claimedRequestIndexes = new Set()
   const bindingByCall = new Map()
@@ -1699,10 +1774,10 @@ function validateTransport({ expectedTurn, expectedCalls, matched, operationById
     }
   }
   for (const need of bindingNeeds) {
-    const { item, isSuccessWrite } = need
+    const { item, needKind } = need
     if (bindingByCall.has(item) || explicitBindingSeen.has(item)) continue
     const { expected } = item
-    const isLegalResponse = isSuccessWrite ? isSuccessfulResponse : isFailedResponse
+    const isLegalResponse = needKind === 'success' ? isSuccessfulResponse : needKind === 'unknown' ? isUnknownFailureResponse : isFailedResponse
     const chosen = validRequests.find(
       ({ request, index }) =>
         !claimedRequestIndexes.has(index) && request.operationId === undefined && bindingMatches(request, expected.request) && isLegalResponse(request)
@@ -1713,16 +1788,33 @@ function validateTransport({ expectedTurn, expectedCalls, matched, operationById
     }
   }
   for (const need of bindingNeeds) {
-    const { item, isSuccessWrite } = need
+    const { item, needKind } = need
     const { expected, op } = item
     const chosen = bindingByCall.get(item)
-    if (isSuccessWrite) {
+    if (needKind === 'success') {
       if (chosen === undefined || !isSuccessfulResponse(chosen.request)) {
         addFailure(
           'transport.success_outcome',
           `turn ${base.turn} successful outbound write ${expected.request.method} ${expected.request.path} must bind to an observed HTTP 2xx request with outcome ok`,
           { ...base, operationId: op?.id }
         )
+      }
+    } else if (needKind === 'unknown') {
+      if (chosen === undefined || !isUnknownFailureResponse(chosen.request)) {
+        addFailure(
+          'transport.failure_outcome',
+          `turn ${base.turn} unknown outbound write ${expected.request.method} ${expected.request.path} must bind to a single native non-2xx response without a successful outcome (business_error or unspecified)`,
+          { ...base, operationId: op?.id }
+        )
+      } else {
+        const laterRequest = validRequests.find(({ index }) => index > chosen.index)
+        if (laterRequest !== undefined) {
+          addFailure(
+            'transport.unexpected_outbound',
+            `turn ${base.turn} unknown outbound write at request #${chosen.index} must be the final transport request; observed later request #${laterRequest.index} ${laterRequest.request.method} ${laterRequest.request.path}`,
+            { ...base, operationId: op?.id, request: laterRequest.index }
+          )
+        }
       }
     } else if (chosen === undefined || !isFailedResponse(chosen.request)) {
       addFailure(

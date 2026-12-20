@@ -602,3 +602,109 @@ test('runCaseV2 rejects an invalid case before attempting to load harness', asyn
     (error) => error?.name === 'CaseV2ValidationError' && Array.isArray(error.errors)
   )
 })
+
+test('decision 104: v2 case permissions are optional, bounded, unique, and lint-rejected when unsafe', () => {
+  const base = readCase('b-two-turns')
+  assert.deepEqual(validateCaseV2Document(base, { fileName: 'b-two-turns.json' }).errors, [])
+
+  const allowed = { ...base, permissions: ['device:read', 'alarm:read'] }
+  assert.deepEqual(validateCaseV2Document(allowed, { fileName: 'b-two-turns.json' }).errors, [])
+
+  const max = { ...base, permissions: Array.from({ length: 64 }, (_, index) => `p${index}`) }
+  assert.deepEqual(validateCaseV2Document(max, { fileName: 'b-two-turns.json' }).errors, [])
+
+  const invalidValues = ['device:read', [], null, { read: true }, Array.from({ length: 65 }, (_, index) => `p${index}`)]
+  for (const permissions of invalidValues) {
+    const bad = { ...base, permissions }
+    const keys = validateCaseV2Document(bad, { fileName: 'b-two-turns.json' }).errors.map((error) => error.key)
+    assert.ok(keys.includes('permissions'), `permissions=${JSON.stringify(permissions)} errors=${keys.join(',')}`)
+  }
+
+  const badEntries = ['', 'device read', 'device,write', 'device:read\t', '1read', ':read', 'a'.repeat(65)]
+  for (const permission of badEntries) {
+    const bad = { ...base, permissions: [permission] }
+    const keys = validateCaseV2Document(bad, { fileName: 'b-two-turns.json' }).errors.map((error) => error.key)
+    assert.ok(keys.includes('permissions[0]'), `permission=${JSON.stringify(permission)} errors=${keys.join(',')}`)
+  }
+
+  const duplicate = { ...base, permissions: ['device:read', 'device:read'] }
+  const duplicateErrors = validateCaseV2Document(duplicate, { fileName: 'b-two-turns.json' }).errors
+  assert.ok(duplicateErrors.some((error) => error.key === 'permissions[1]' && /重复权限/.test(error.reason)))
+})
+
+function permissionCase(id, permissions, denied) {
+  const args = { sn: 'SN-BASE', current: 1, pageSize: 20 }
+  const call = denied
+    ? {
+        toolName: 'device.list',
+        toolKind: 'business.query',
+        provided: args,
+        effectiveArgs: args,
+        operationStatus: 'failed',
+        outbound: false,
+        resultCode: 'PERMISSION_DENIED',
+      }
+    : {
+        toolName: 'device.list',
+        toolKind: 'business.query',
+        provided: args,
+        effectiveArgs: args,
+        operationStatus: 'succeeded',
+        outbound: true,
+        request: { method: 'GET', path: '/device' },
+      }
+  return {
+    schemaVersion: 2,
+    id,
+    group: 'B',
+    layer: 'l2',
+    fixture: 'device-natural',
+    ...(permissions === undefined ? {} : { permissions }),
+    turns: [{ input: '查询序列号 SN-BASE 的设备台账。' }],
+    expectation: {
+      schemaVersion: 2,
+      runStatus: 'completed',
+      turns: [{ runStatus: 'completed', calls: [call] }],
+    },
+  }
+}
+
+test('decision 104: custom permissions reach the offline actor headers and replace defaults', { skip: DIST_SKIP }, async () => {
+  // 仅授予 alarm:read 时，device.list 在到达业务后端前被拒绝且零出站；若权限没有透传，默认的 device:read 会成功。
+  const denied = await runCaseV2(permissionCase('custom-permission-denied', ['alarm:read'], true))
+  assert.equal(denied.passed, true, JSON.stringify(denied.failures))
+  const deniedTurn = denied.trajectory.turns[0]
+  assert.equal(deniedTurn.runStatus, 'completed')
+  assert.equal(deniedTurn.operations[0].status, 'failed')
+  assert.equal(deniedTurn.operations[0].outcome.code, 'PERMISSION_DENIED')
+  assert.equal(deniedTurn.operations[0].outcome.outbound, false)
+  assert.deepEqual(deniedTurn.transport.requests, [])
+  assert.deepEqual(denied.state.stubCounters.hits, {})
+
+  // 显式授予 device:read 时同一调用成功出站；省略 permissions 的现有写用例仍由默认权限通过。
+  const allowed = await runCaseV2(permissionCase('custom-permission-allowed', ['device:read'], false))
+  assert.equal(allowed.passed, true, JSON.stringify(allowed.failures))
+  assert.equal(allowed.trajectory.turns[0].operations[0].status, 'succeeded')
+  assert.equal(allowed.trajectory.turns[0].transport.requests.length, 1)
+  assert.equal(allowed.state.stubCounters.hits['GET /device?current=1&pageSize=20&sn=SN-BASE'], 1)
+})
+
+test('decision 104: runSuiteV2 forwards per-case permissions without any global override', { skip: DIST_SKIP }, async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'eval-case-v2-permissions-'))
+  try {
+    cpSync(join(FIXTURES_ROOT, 'device-natural'), join(tmp, 'fixtures', 'device-natural'), { recursive: true })
+    const casesDir = join(tmp, 'cases')
+    cpSync(CASES_DIR, casesDir, { recursive: true })
+    writeFileSync(join(casesDir, 'custom-permission-suite.json'), JSON.stringify(permissionCase('custom-permission-suite', ['alarm:read'], true), null, 2))
+    const suite = await runSuiteV2({
+      casesDir,
+      fixturesDir: join(tmp, 'fixtures'),
+      only: 'custom-permission-suite',
+    })
+    assert.equal(suite.total, 1)
+    assert.equal(suite.passed, 1, JSON.stringify(suite.results[0]?.failures))
+    assert.equal(suite.results[0].trajectory.turns[0].operations[0].outcome.code, 'PERMISSION_DENIED')
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
+})

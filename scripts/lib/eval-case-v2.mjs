@@ -14,12 +14,14 @@ import { loadCaseFixture } from './eval-runner.mjs'
 
 export const CASE_V2_SCHEMA_VERSION = 2
 export const CASE_V2_LAYERS = ['l2', 'l3-core', 'observation', 'holdout']
-export const CASE_V2_KEYS = ['schemaVersion', 'id', 'group', 'layer', 'fixture', 'turns', 'expectation', 'timeoutMs', 'approvalWaitMs', 'gate']
+export const CASE_V2_KEYS = ['schemaVersion', 'id', 'group', 'layer', 'fixture', 'permissions', 'turns', 'expectation', 'timeoutMs', 'approvalWaitMs', 'gate']
 export const CASE_V2_TURN_KEYS = ['input', 'actions']
 export const CASE_V2_GATE = 'natural-missing-args'
 export const DEFAULT_CASE_GROUPS = ['A', 'B', 'C', 'D', 'E']
 export const DEFAULT_ACTION_TRIGGERS = ['pendingApproval', 'pendingInput']
 export const DEFAULT_ACTION_DECISIONS = ['approve', 'reject']
+export const CASE_V2_PERMISSIONS_LIMIT = 64
+export const CASE_V2_PERMISSION_PATTERN = /^[A-Za-z][A-Za-z0-9:._-]*$/
 
 /** decision 101：4 个冻结 holdout + 2 个观察项允许继续保留旧 v1 资产。 */
 export const P2_LEGACY_ALLOWED_IDS = {
@@ -131,6 +133,33 @@ export function validateCaseV2Document(input, options = {}) {
       add('fixture', '必须是不含路径分隔符/.. 的夹具目录名（[A-Za-z0-9][A-Za-z0-9._-]*）')
     } else {
       meta.fixture = input.fixture
+    }
+  }
+
+  if (input.permissions !== undefined) {
+    if (!Array.isArray(input.permissions)) {
+      add('permissions', '必须是字符串数组（每项为工具权限标识）')
+    } else {
+      if (input.permissions.length === 0) add('permissions', '不能是空数组；省略时沿用离线栈默认权限')
+      if (input.permissions.length > CASE_V2_PERMISSIONS_LIMIT) {
+        add('permissions', `最多允许 ${CASE_V2_PERMISSIONS_LIMIT} 项，实际 ${input.permissions.length} 项`)
+      }
+      const seenPermissions = new Set()
+      input.permissions.forEach((permission, index) => {
+        const path = `permissions[${index}]`
+        if (typeof permission !== 'string' || permission.length === 0) {
+          add(path, '必须是非空权限字符串')
+          return
+        }
+        if (permission.length > CASE_V2_PERMISSIONS_LIMIT) {
+          add(path, `单权限长度不得超过 ${CASE_V2_PERMISSIONS_LIMIT} 个字符`)
+        }
+        if (!CASE_V2_PERMISSION_PATTERN.test(permission)) {
+          add(path, '只允许以字母开头并由字母、数字、冒号、点、下划线、连字符组成；不得含逗号、空白或控制字符')
+        }
+        if (seenPermissions.has(permission)) add(path, `重复权限：${JSON.stringify(permission)}`)
+        else seenPermissions.add(permission)
+      })
     }
   }
 
@@ -321,6 +350,7 @@ export async function runCaseV2(caseSpec, options = {}) {
     layer: caseSpec.layer,
     fixtureDocument: fixture.value,
     clockNow: fixture.value.clock?.now,
+    ...(caseSpec.permissions === undefined ? {} : { permissions: [...caseSpec.permissions] }),
     turns: caseSpec.turns.map((turn) => ({ input: turn.input, steps: actionsToSteps(turn.actions) })),
     script: options.script ?? scriptFromExpectation(caseSpec.expectation),
     expectation: caseSpec.expectation,

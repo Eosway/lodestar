@@ -14,17 +14,18 @@
 
 顶层仅允许：
 
-| 字段                           | 约束                                                                                                                                  |
-| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------- |
-| `schemaVersion`                | 必须为 `2`（出现该键即进入 v2 分支，不再按 v1 解释）                                                                                  |
-| `id`                           | 非空，必须与文件名（去掉 `.json`）一致；目录内不得重复                                                                                |
-| `group`                        | `A/B/C/D/E`                                                                                                                           |
-| `layer`                        | `l2` / `l3-core` / `observation` / `holdout`                                                                                          |
-| `fixture`                      | 可选；v2 夹具目录名（`<fixtures>/<fixture>/routes.json`，缺省用 case id）；不得含路径分隔符或 `..`                                    |
-| `turns`                        | 非空数组；每项仅允许 `input`（非空字符串）与可选 `actions`（非空）                                                                    |
-| `expectation`                  | 必填，P1 judge v2 结构化 expectation（`schemaVersion: 2`、`turns` 等）；本模块直接调用 `validateJudgeExpectationV2`，不复制第二份规则 |
-| `timeoutMs` / `approvalWaitMs` | 可选正整数，运行时等待配置                                                                                                            |
-| `gate`                         | 可选；目前只允许闭集值 `natural-missing-args`                                                                                         |
+| 字段                           | 约束                                                                                                                                                                                                                                                                                                                                                                                                           |
+| ------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `schemaVersion`                | 必须为 `2`（出现该键即进入 v2 分支，不再按 v1 解释）                                                                                                                                                                                                                                                                                                                                                           |
+| `id`                           | 非空，必须与文件名（去掉 `.json`）一致；目录内不得重复                                                                                                                                                                                                                                                                                                                                                         |
+| `group`                        | `A/B/C/D/E`                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `layer`                        | `l2` / `l3-core` / `observation` / `holdout`                                                                                                                                                                                                                                                                                                                                                                   |
+| `fixture`                      | 可选；v2 夹具目录名（`<fixtures>/<fixture>/routes.json`，缺省用 case id）；不得含路径分隔符或 `..`                                                                                                                                                                                                                                                                                                             |
+| `permissions`                  | 可选；工具权限字符串数组，非空、唯一、至多 64 项，每项至多 64 字符且匹配 `^[A-Za-z][A-Za-z0-9:._-]*$`（禁止逗号、空白、控制字符）。按 case 只写该用例所需的最小权限并集；**省略时保留离线栈默认 `['device:read','device:write']`，显式提供时整体替换默认值，不会与默认并集合并**。`runCaseV2`/`runSuiteV2` 把该数组透传到 `createOfflineStack` 的 `x-lodestar-permissions` 请求头；不读 CLI 或环境全局权限覆盖 |
+| `turns`                        | 非空数组；每项仅允许 `input`（非空字符串）与可选 `actions`（非空）                                                                                                                                                                                                                                                                                                                                             |
+| `expectation`                  | 必填，P1 judge v2 结构化 expectation（`schemaVersion: 2`、`turns` 等）；本模块直接调用 `validateJudgeExpectationV2`，不复制第二份规则                                                                                                                                                                                                                                                                          |
+| `timeoutMs` / `approvalWaitMs` | 可选正整数，运行时等待配置                                                                                                                                                                                                                                                                                                                                                                                     |
+| `gate`                         | 可选；目前只允许闭集值 `natural-missing-args`                                                                                                                                                                                                                                                                                                                                                                  |
 
 `turns[].actions` 只允许两种触发器（按声明顺序执行）：
 
@@ -42,6 +43,40 @@ v2 不接受旧字段 `expect`、`holdout`、`naturalMissingArgs`（报明确 le
 - `turns[].maxRequests` 可选非负 safe integer；超过时报 `transport.unexpected_outbound`。
 - `call.waitForms[].domains` 可选；键集合必须恰等于 `missing`，约束全集与旧 natural gate 共享 `eval-domains.mjs` 的 `DOMAIN_CONSTRAINT_KEYS` 校验。按 decision 103，observed `form.fields[].schema` 仅对齐公开 wait.form schema 实际暴露的约束子集 `PUBLIC_FORM_CONSTRAINT_KEYS = type/enum/items`（`type/enum` 缺键或不等报 `mismatch`，`items` 声明而缺键报 `missing`、不等报 `mismatch`，未声明的公开约束按子集允许）；`minimum/minLength/maxLength/pattern` 等非公开 validator 约束可用于 domains 声明和旧 gate 生成合法/非法输入，但不要求 observed 包含，也不因缺键失败；`missing`、fields path、required 仍严格对齐，任一公开约束不符报 `wait.form_domains`。正式 natural gate 的原 required/provided/domains 可保持不变。
 - 普通 terminal expectation 的终态规则不放松：观察到 `awaiting_input` 仍报 `operation.nonterminal`。
+
+### 受限已知未知写（decision 104）
+
+- `operationStatus: "unknown"` 仅用于「写入已出站但无法确认是否生效」的受限失败路径（如 `d-bad-id` 的 404）。它不是通用非终态，不得加入普通 terminal/waiting 规则。
+- expectation 必须同时写 top-level 与 turn `runStatus: "failed"`，unknown 只能是最后一个 turn 的最后一个 call；必须是 write `toolKind`、`outbound: true`、带 `request`。`resultCode` 禁止用于 unknown；`verify` 仍只允许成功的出站写。带审批时只允许 `approve`（进入 unknown 的写通常已批准）；`reject` 仍要求 `rejected` 且 `outbound: false`。
+- observed 必须是失败运行的最后一轮：Operation 实际 `status: "unknown"`、`outcome.kind: "unknown"`、`outcome.outbound: true`，且**不得有** `tool_result`；同一条 assistant_message 内 unknown 后不得再有 call，其后不得再出现 assistant_message（模型重试/二次答复），不得再有后续 turn。详见 `scripts/lib/eval-judge.md`。
+- transport 必须把该 unknown 写绑定到恰好一条原生非 2xx 请求且 `outcome` 为 `business_error` 或缺省（2xx、2xx 带 business_error、以及非 2xx 标 `ok` 均拒绝）；该请求必须是该轮最后一条业务请求，不新增 verify。
+- 最小 expectation 片段：
+
+```json
+{
+  "schemaVersion": 2,
+  "runStatus": "failed",
+  "turns": [
+    {
+      "runStatus": "failed",
+      "calls": [
+        {
+          "toolName": "device.delete",
+          "toolKind": "device.command",
+          "provided": { "id": 1005 },
+          "effectiveArgs": { "id": 1005 },
+          "operationStatus": "unknown",
+          "outbound": true,
+          "request": { "method": "DELETE", "path": "/device/1005" },
+          "approval": { "decision": "approve", "toolKind": "device.command", "riskLevel": "R2" }
+        }
+      ]
+    }
+  ]
+}
+```
+
+无审批阶段的写可省略 `approval`，但 observed 也不得出现 approval wait（否则仍报 `wait.approval_expected_missing`）。如果 trajectory 暴露 run failure，应优先核验 `OPERATION_OUTCOME_UNKNOWN` 且 `retryable: false`；当前 harness trajectory 不暴露 `run.failure`，因此 judge 以上述失败终态、无 tool_result、无后续模型消息/调用和最后一条原生失败请求作为严格等价不变量。
 
 ## Fixture v2 与最小自测夹具
 
@@ -76,12 +111,12 @@ node scripts/eval.mjs cases-v2 --cases scripts/test/fixtures/eval-case-v2/cases 
 
 ## P2-b1 资产可直接采用的字段
 
-- case 顶层：`schemaVersion: 2, id, group, layer, fixture, turns[], expectation, gate?`。
+- case 顶层：`schemaVersion: 2, id, group, layer, fixture, permissions?, turns[], expectation, gate?`。`permissions` 按 case 最小权限并集声明（例如读取报警/泵/水务投影的用例只列所需 `alarm:read`、`pump:read`、`waterworks:read`）；省略时才使用离线栈默认设备权限。
 - 每轮：`input`；需要驱动 N3/N2 时用 `actions`（`pendingInput` + `values`；`pendingApproval` + `decision`）。
 - 每轮 expectation call：`toolName, toolKind, provided, effectiveArgs, operationStatus, outbound, request{method,path}, verify{method,path}, waitForms[{missing,domains?}], inputs[], approval{decision,toolKind,riskLevel,argsRedacted?}`。
 - 自然 gate 的首轮：`runStatus: "waiting", maxRequests: 0, calls[0].operationStatus: "awaiting_input", outbound: false, waitForms[].domains`；完成态用同一 fixture 的单独 case 脚本，由真实表单 `actions.pendingInput.values` 驱动，随后 `pendingApproval`。
 
 ## 验证与回退
 
-- 新增 16 条 `eval-case-v2.test.mjs` 用例覆盖 lint 正反例、摘要分类、CLI、自然 gate/完成态/拒绝/多轮、六类违规轨迹 FAIL、decision 102 等待态与 maxRequests、decision 103 公开约束子集（非公开缺键允许/公开 enum/items 严格）与 domains spec 校验。
+- `eval-case-v2.test.mjs` 19 条用例覆盖 lint 正反例、摘要分类、CLI、自然 gate/完成态/拒绝/多轮、六类违规轨迹 FAIL、decision 102 等待态与 maxRequests、decision 103 公开约束子集（非公开缺键允许/公开 enum/items 严格）与 domains spec 校验、decision 104 的 permissions 透传/默认替换/非法 lint 拒绝及 `runSuiteV2` 逐 case 透传。
 - 保持 `pnpm eval:selftest`、`pnpm eval:harness`（11/11）与既有 v1 lint 输出不回退；未改产品/capset-water/正式 case/基线/dist。

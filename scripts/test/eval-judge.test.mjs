@@ -1491,3 +1491,320 @@ test('J17 every Operation must bind exactly once to an assistant call and cannot
   assert.equal(duplicateResult.passed, false)
   assert.ok(duplicateResult.failures.some((item) => item.code === 'operation.duplicate_binding'))
 })
+
+function makeUnknownWriteScenario() {
+  const args = { id: 1005 }
+  return {
+    expectation: {
+      schemaVersion: 2,
+      runStatus: 'failed',
+      turns: [
+        {
+          runStatus: 'failed',
+          calls: [
+            {
+              toolName: 'device.delete',
+              toolKind: 'device.command',
+              provided: { ...args },
+              effectiveArgs: { ...args },
+              operationStatus: 'unknown',
+              outbound: true,
+              request: { method: 'DELETE', path: '/device/1005' },
+              approval: { decision: 'approve', toolKind: 'device.command', riskLevel: 'R2' },
+            },
+          ],
+        },
+      ],
+    },
+    trajectory: {
+      stub: structuredClone(STUB_OK),
+      turns: [
+        {
+          runStatus: 'failed',
+          entries: [
+            {
+              id: 'u1',
+              seq: 1,
+              kind: 'assistant_message',
+              text: '',
+              toolCalls: [
+                {
+                  operationId: 'op_unknown',
+                  toolCallId: 'tc_unknown',
+                  toolName: 'device.delete',
+                  toolKind: 'device.command',
+                  arguments: { ...args },
+                },
+              ],
+            },
+          ],
+          operations: [
+            {
+              id: 'op_unknown',
+              toolName: 'device.delete',
+              toolKind: 'device.command',
+              toolCallId: 'tc_unknown',
+              status: 'unknown',
+              inputVersion: 1,
+              argsSummary: { ...args },
+              decisionId: 'dec_unknown',
+              outcome: { kind: 'unknown', outbound: true },
+            },
+          ],
+          waits: [
+            {
+              id: 'wait_unknown',
+              runId: 'run_1',
+              kind: 'approval',
+              status: 'approved',
+              operationId: 'op_unknown',
+              toolName: 'device.delete',
+              inputVersion: 1,
+              toolKind: 'device.command',
+              riskLevel: 'R2',
+              decisionRule: 'single_actor',
+              summary: 'Approve device.delete',
+              argsRedacted: { ...args },
+              decisionId: 'dec_unknown',
+            },
+          ],
+          inputs: [],
+          decisions: [
+            {
+              waitId: 'wait_unknown',
+              operationId: 'op_unknown',
+              decision: 'approve',
+              status: 201,
+              outboundDuring: 0,
+              body: {
+                id: 'dec_unknown',
+                waitId: 'wait_unknown',
+                operationId: 'op_unknown',
+                inputVersion: 1,
+                action: 'approve',
+                actorId: 'eval-runner',
+                decidedAt: T,
+              },
+            },
+          ],
+          transport: {
+            requests: [{ operationId: 'op_unknown', method: 'DELETE', path: '/device/1005', status: 404, outcome: 'business_error' }],
+            approvalBoundaries: [{ waitId: 'wait_unknown', operationId: 'op_unknown', decision: 'approve', beforeRequestIndex: 0 }],
+          },
+        },
+      ],
+    },
+  }
+}
+
+test('J18 decision 104: unknown expectation is bounded to a final failed write with outbound native-failure request', () => {
+  const base = makeUnknownWriteScenario()
+  assert.deepEqual(validateJudgeExpectationV2(base.expectation), { ok: true, issues: [] })
+  const pass = judgeV2(base)
+  assert.equal(pass.passed, true, JSON.stringify(pass.failures, null, 2))
+
+  const completedRun = makeUnknownWriteScenario()
+  completedRun.expectation.runStatus = 'completed'
+  assert.ok(validateJudgeExpectationV2(completedRun.expectation).issues.some((issue) => issue.path === 'runStatus'))
+  assert.throws(() => judgeV2(completedRun), JudgeExpectationError)
+
+  const completedTurn = makeUnknownWriteScenario()
+  completedTurn.expectation.turns[0].runStatus = 'completed'
+  assert.ok(validateJudgeExpectationV2(completedTurn.expectation).issues.some((issue) => issue.path === 'turns[0].runStatus'))
+  assert.throws(() => judgeV2(completedTurn), JudgeExpectationError)
+
+  const notOutbound = makeUnknownWriteScenario()
+  notOutbound.expectation.turns[0].calls[0].outbound = false
+  assert.ok(validateJudgeExpectationV2(notOutbound.expectation).issues.some((issue) => issue.path === 'turns[0].calls[0].outbound'))
+  assert.throws(() => judgeV2(notOutbound), JudgeExpectationError)
+
+  const withResultCode = makeUnknownWriteScenario()
+  withResultCode.expectation.turns[0].calls[0].resultCode = 'OPERATION_OUTCOME_UNKNOWN'
+  assert.ok(validateJudgeExpectationV2(withResultCode.expectation).issues.some((issue) => issue.path === 'turns[0].calls[0].resultCode'))
+  assert.throws(() => judgeV2(withResultCode), JudgeExpectationError)
+
+  const readUnknown = makeUnknownWriteScenario()
+  Object.assign(readUnknown.expectation.turns[0].calls[0], {
+    toolName: 'device.list',
+    toolKind: 'business.query',
+    request: { method: 'GET', path: '/device' },
+  })
+  assert.ok(validateJudgeExpectationV2(readUnknown.expectation).issues.some((issue) => issue.path === 'turns[0].calls[0].operationStatus'))
+  assert.throws(() => judgeV2(readUnknown), JudgeExpectationError)
+
+  const withVerify = makeUnknownWriteScenario()
+  withVerify.expectation.turns[0].calls[0].verify = { method: 'GET', path: '/device?sn=SN-1005' }
+  assert.ok(validateJudgeExpectationV2(withVerify.expectation).issues.some((issue) => issue.path === 'turns[0].calls[0].verify'))
+  assert.throws(() => judgeV2(withVerify), JudgeExpectationError)
+
+  const approvalReject = makeUnknownWriteScenario()
+  approvalReject.expectation.turns[0].calls[0].approval.decision = 'reject'
+  assert.ok(validateJudgeExpectationV2(approvalReject.expectation).issues.some((issue) => issue.path === 'turns[0].calls[0].approval'))
+  assert.throws(() => judgeV2(approvalReject), JudgeExpectationError)
+
+  const notFinalCall = makeUnknownWriteScenario()
+  const readTurn = makeUnknownWriteScenario().expectation.turns[0]
+  const nextTurn = structuredClone(readTurn)
+  Object.assign(nextTurn, {
+    runStatus: 'completed',
+    calls: [
+      {
+        toolName: 'device.list',
+        toolKind: 'business.query',
+        provided: { sn: 'SN-BASE' },
+        effectiveArgs: { sn: 'SN-BASE' },
+        operationStatus: 'succeeded',
+        outbound: true,
+        request: { method: 'GET', path: '/device' },
+      },
+    ],
+  })
+  delete nextTurn.calls[0].approval
+  notFinalCall.expectation.turns.push(nextTurn)
+  assert.ok(validateJudgeExpectationV2(notFinalCall.expectation).issues.some((issue) => issue.path === 'turns[0].calls[0].operationStatus'))
+  assert.throws(() => judgeV2(notFinalCall), JudgeExpectationError)
+
+  const notFinalCallSameTurn = makeUnknownWriteScenario()
+  notFinalCallSameTurn.expectation.turns[0].calls.push({
+    toolName: 'device.list',
+    toolKind: 'business.query',
+    provided: { sn: 'SN-BASE' },
+    effectiveArgs: { sn: 'SN-BASE' },
+    operationStatus: 'succeeded',
+    outbound: true,
+    request: { method: 'GET', path: '/device' },
+  })
+  assert.ok(validateJudgeExpectationV2(notFinalCallSameTurn.expectation).issues.some((issue) => issue.path === 'turns[0].calls[0].operationStatus'))
+  assert.throws(() => judgeV2(notFinalCallSameTurn), JudgeExpectationError)
+})
+
+test('J19 decision 104: unknown trajectory requires unknown outcome/outbound, no tool_result, and one final native non-2xx request', () => {
+  const observedCompleted = makeUnknownWriteScenario()
+  observedCompleted.trajectory.turns[0].runStatus = 'completed'
+  let result = judgeV2(observedCompleted)
+  assert.equal(result.passed, false)
+  assert.ok(result.failures.some((item) => item.code === 'trajectory.run_status'))
+
+  const observedNotOutbound = makeUnknownWriteScenario()
+  observedNotOutbound.trajectory.turns[0].operations[0].outcome.outbound = false
+  result = judgeV2(observedNotOutbound)
+  assert.equal(result.passed, false)
+  assert.ok(result.failures.some((item) => item.code === 'operation.outbound'))
+
+  const observedWrongOutcome = makeUnknownWriteScenario()
+  observedWrongOutcome.trajectory.turns[0].operations[0].outcome = { kind: 'failed', outbound: true, code: 'UPSTREAM_ERROR' }
+  result = judgeV2(observedWrongOutcome)
+  assert.equal(result.passed, false)
+  assert.ok(result.failures.some((item) => item.code === 'operation.outcome_kind'))
+
+  const observedToolResult = makeUnknownWriteScenario()
+  observedToolResult.trajectory.turns[0].entries.push({
+    id: 'u2',
+    seq: 2,
+    kind: 'tool_result',
+    operationId: 'op_unknown',
+    status: 'unknown',
+    text: 'UNKNOWN',
+    truncated: false,
+    isError: true,
+    code: 'OPERATION_OUTCOME_UNKNOWN',
+  })
+  result = judgeV2(observedToolResult)
+  assert.equal(result.passed, false)
+  assert.ok(result.failures.some((item) => item.code === 'tool_result.unexpected'))
+
+  const observedModelRetry = makeUnknownWriteScenario()
+  observedModelRetry.trajectory.turns[0].entries.push({
+    id: 'u_retry',
+    seq: 2,
+    kind: 'assistant_message',
+    text: '重试后的答复',
+    toolCalls: [],
+  })
+  result = judgeV2(observedModelRetry)
+  assert.equal(result.passed, false)
+  assert.ok(result.failures.some((item) => item.code === 'operation.unknown_not_final'))
+
+  const observedSameMessageLaterCall = makeUnknownWriteScenario()
+  observedSameMessageLaterCall.trajectory.turns[0].entries[0].toolCalls.push({
+    operationId: 'op_after',
+    toolCallId: 'tc_after',
+    toolName: 'device.list',
+    toolKind: 'business.query',
+    arguments: { sn: 'SN-BASE' },
+  })
+  result = judgeV2(observedSameMessageLaterCall)
+  assert.equal(result.passed, false)
+  assert.ok(result.failures.some((item) => item.code === 'operation.unknown_not_final'))
+
+  const observedSucceededOp = makeUnknownWriteScenario()
+  observedSucceededOp.trajectory.turns[0].operations[0].status = 'succeeded'
+  observedSucceededOp.trajectory.turns[0].operations[0].outcome = { kind: 'succeeded', outbound: true }
+  result = judgeV2(observedSucceededOp)
+  assert.equal(result.passed, false)
+  assert.ok(result.failures.some((item) => item.code === 'operation.status'))
+
+  for (const request of [
+    { status: 201, outcome: 'ok' },
+    { status: 201, outcome: 'business_error' },
+    { status: 404, outcome: 'ok' },
+  ]) {
+    const badResponse = makeUnknownWriteScenario()
+    Object.assign(badResponse.trajectory.turns[0].transport.requests[0], request)
+    result = judgeV2(badResponse)
+    assert.equal(result.passed, false, JSON.stringify(request))
+    assert.ok(
+      result.failures.some((item) => item.code === 'transport.failure_outcome'),
+      JSON.stringify({ request, codes: result.failures.map((item) => item.code) })
+    )
+  }
+
+  const noRequest = makeUnknownWriteScenario()
+  noRequest.trajectory.turns[0].transport.requests = []
+  noRequest.trajectory.turns[0].transport.approvalBoundaries[0].beforeRequestIndex = 0
+  result = judgeV2(noRequest)
+  assert.equal(result.passed, false)
+  assert.ok(result.failures.some((item) => item.code === 'transport.failure_outcome'))
+  assert.ok(result.failures.some((item) => item.code === 'transport.write_count'))
+
+  const laterRequest = makeUnknownWriteScenario()
+  laterRequest.trajectory.turns[0].transport.requests.push({
+    operationId: 'op_unknown',
+    method: 'GET',
+    path: '/device?sn=SN-1005',
+    status: 200,
+    outcome: 'ok',
+  })
+  result = judgeV2(laterRequest)
+  assert.equal(result.passed, false)
+  assert.ok(result.failures.some((item) => item.code === 'transport.unexpected_outbound'))
+
+  const laterCall = makeUnknownWriteScenario()
+  laterCall.trajectory.turns[0].entries[0].toolCalls.push({
+    operationId: 'op_after',
+    toolCallId: 'tc_after',
+    toolName: 'device.list',
+    toolKind: 'business.query',
+    arguments: { sn: 'SN-BASE' },
+  })
+  result = judgeV2(laterCall)
+  assert.equal(result.passed, false)
+  assert.ok(result.failures.some((item) => item.code === 'call.count'))
+
+  const decisionRejected = makeUnknownWriteScenario()
+  decisionRejected.trajectory.turns[0].decisions[0].decision = 'reject'
+  decisionRejected.trajectory.turns[0].decisions[0].body.action = 'reject'
+  result = judgeV2(decisionRejected)
+  assert.equal(result.passed, false)
+  assert.ok(result.failures.some((item) => item.code === 'wait.decision_action'))
+  assert.ok(result.failures.some((item) => item.code === 'wait.status'))
+
+  const noApproval = makeUnknownWriteScenario()
+  delete noApproval.expectation.turns[0].calls[0].approval
+  noApproval.trajectory.turns[0].waits = []
+  noApproval.trajectory.turns[0].decisions = []
+  noApproval.trajectory.turns[0].transport.approvalBoundaries = []
+  delete noApproval.trajectory.turns[0].operations[0].decisionId
+  const noApprovalResult = judgeV2(noApproval)
+  assert.equal(noApprovalResult.passed, true, JSON.stringify(noApprovalResult.failures, null, 2))
+})
