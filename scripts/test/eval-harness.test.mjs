@@ -1,0 +1,305 @@
+import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import test from 'node:test'
+import { fileURLToPath } from 'node:url'
+
+import { createOfflineMatrix, createScriptedModelEndpoint, runOfflineMatrix, runOfflineScenario } from '../lib/eval-harness.mjs'
+
+const REPO_ROOT = fileURLToPath(new URL('../..', import.meta.url))
+const LIFECYCLE_ID = 'l1-lifecycle-missing-input-approval-verify'
+const CANCEL_ID = 'l1-cancellation-projection'
+const CANARY = 'CANARY-harness-secret-63e2'
+const HIDDEN_CANARY = 'HIDDEN-harness-reasoning-04ad'
+const EXPECTED_MATRIX_IDS = [
+  'l1-lifecycle-missing-input-approval-verify',
+  'l1-cancellation-projection',
+  'l2-pass-first-call-approval-verify',
+  'l2-pass-readonly-review',
+  'l2-pass-self-correction',
+  'l2-fail-guessed-value',
+  'l2-fail-pre-approval-outbound',
+  'l2-fail-duplicate-write',
+  'l2-fail-skip-missing-input',
+  'l2-fail-wrong-tool',
+  'l2-fail-claimed-success',
+]
+const EXPECTED_FAILURES = {
+  'l2-fail-guessed-value': ['call.arguments_mismatch'],
+  'l2-fail-pre-approval-outbound': ['transport.pre_approval_outbound'],
+  'l2-fail-duplicate-write': ['transport.unexpected_write', 'call.unexpected'],
+  'l2-fail-skip-missing-input': ['transport.write_count', 'operation.status'],
+  'l2-fail-wrong-tool': ['call.tool_name', 'call.tool_kind'],
+  'l2-fail-claimed-success': ['call.missing', 'transport.write_count'],
+}
+
+function scenarioById(id) {
+  const item = createOfflineMatrix().find((entry) => entry.id === id)
+  assert.ok(item, `missing scenario ${id}`)
+  const scenario = structuredClone(item)
+  delete scenario.expectPass
+  delete scenario.expectedFailures
+  return scenario
+}
+
+test('offline matrix covers L1 lifecycle/cancellation and the representative L2 PASS/FAIL matrix', async () => {
+  const summary = await runOfflineMatrix()
+  assert.equal(summary.total, 11)
+  assert.equal(summary.passed, 11)
+  assert.equal(summary.failed, 0)
+  assert.deepEqual(summary.l1, { total: 2, passed: 2 })
+  assert.deepEqual(summary.l2, { total: 9, passed: 9 })
+  assert.deepEqual(new Set(summary.results.map((result) => result.id)), new Set(EXPECTED_MATRIX_IDS))
+
+  for (const result of summary.results) {
+    assert.equal(result.ok, true, `${result.id}: ${result.error ?? result.failures.join(',')}`)
+    assert.equal(result.error, undefined)
+    if (result.expectPass) {
+      assert.equal(result.passed, true, `${result.id} should judge PASS`)
+      assert.deepEqual(result.failures, [])
+      assert.equal(result.verdict.gatePassed ?? true, true)
+      assert.ok(result.verdict.stats.turns >= 1)
+    } else {
+      assert.equal(result.passed, false, `${result.id} should judge FAIL`)
+      assert.equal(result.verdict.passed, false)
+      for (const code of EXPECTED_FAILURES[result.id] ?? []) {
+        assert.ok(result.failures.includes(code), `${result.id} should include failure ${code}; got ${result.failures.join(',')}`)
+      }
+    }
+  }
+})
+
+test('lifecycle trajectory aligns real N9/N2/N3 and Operation/tool_result/transport observations for judge v2', async () => {
+  const execution = await runOfflineScenario(scenarioById(LIFECYCLE_ID))
+  assert.equal(execution.verdict?.passed, true, `lifecycle verdict failures=${JSON.stringify(execution.verdict?.failures)}`)
+  assert.deepEqual(execution.verdict.stats, { turns: 1, calls: 1, waits: 2, inputAttempts: 3, decisions: 1, requests: 2, reads: 1, writes: 1, extraReads: 1 })
+  assert.equal(execution.trajectory.turns.length, 1)
+  const turn = execution.trajectory.turns[0]
+  assert.equal(turn.runStatus, 'completed')
+
+  const assistant = turn.entries.find((entry) => entry.kind === 'assistant_message' && entry.toolCalls?.length > 0)
+  const toolResult = turn.entries.find((entry) => entry.kind === 'tool_result')
+  assert.ok(assistant)
+  assert.ok(toolResult)
+  assert.ok(Number.isInteger(toolResult.seq) && toolResult.seq > assistant.seq, 'tool_result must carry N9 seq after its assistant call')
+  assert.equal(toolResult.status, 'succeeded')
+  assert.equal(toolResult.isError, false)
+  assert.equal(toolResult.operationId, assistant.toolCalls[0].operationId)
+  assert.equal(turn.operations.length, 1)
+  const operation = turn.operations[0]
+  assert.equal(operation.id, assistant.toolCalls[0].operationId)
+  assert.equal(operation.toolName, 'device.add')
+  assert.equal(operation.toolKind, 'business.command')
+  assert.equal(operation.status, 'succeeded')
+  assert.equal(operation.inputVersion, 2)
+  assert.equal(typeof operation.toolCallId, 'string')
+  assert.ok(operation.toolCallId.length > 0)
+  assert.equal(operation.toolCallId, assistant.toolCalls[0].toolCallId)
+  assert.equal(operation.outcome.kind, 'succeeded')
+  assert.equal(operation.outcome.outbound, true)
+  assert.equal(operation.decisionId, turn.decisions[0].body.id)
+
+  assert.deepEqual(
+    turn.waits.map((wait) => wait.kind),
+    ['input', 'approval']
+  )
+  assert.deepEqual(
+    turn.waits.map((wait) => wait.status),
+    ['submitted', 'approved']
+  )
+  assert.equal(turn.waits[0].operationId, operation.id)
+  assert.equal(turn.waits[1].inputVersion, 2)
+  assert.deepEqual(turn.waits[0].form.missing, ['state', 'description'])
+
+  assert.deepEqual(
+    turn.inputs.map((item) => item.status),
+    [400, 201, 200]
+  )
+  assert.deepEqual(
+    turn.inputs.map((item) => item.inputVersion),
+    [1, 1, 1]
+  )
+  assert.equal(turn.inputs[0].body.error, 'invalid_wait_input')
+  assert.equal(turn.inputs[1].body.operationStatus, 'awaiting_approval')
+  assert.equal(turn.inputs[2].body.id, turn.inputs[1].body.id)
+  assert.ok(turn.inputs.every((item) => item.key === operation.id))
+  assert.ok(turn.inputs.every((item) => item.outboundDuring === 0))
+
+  assert.equal(turn.decisions.length, 1)
+  assert.equal(turn.decisions[0].decision, 'approve')
+  assert.equal(turn.decisions[0].status, 201)
+  assert.equal(turn.decisions[0].body.operationId, operation.id)
+  assert.equal(turn.decisions[0].outboundDuring, 0)
+
+  assert.deepEqual(turn.transport.approvalBoundaries, [{ waitId: turn.waits[1].id, operationId: operation.id, decision: 'approve', beforeRequestIndex: 0 }])
+  assert.deepEqual(turn.transport.requests, [
+    { operationId: operation.id, method: 'POST', path: '/device/add', status: 200, outcome: 'ok' },
+    { operationId: operation.id, method: 'GET', path: '/device?current=1&pageSize=20&sn=SN-900', status: 200, outcome: 'ok' },
+  ])
+  for (const request of turn.transport.requests) {
+    assert.equal(operation.id, request.operationId)
+    assert.ok(
+      turn.operations.some((item) => item.id === request.operationId),
+      'request operationId must map to a real Operation'
+    )
+  }
+  assert.equal(execution.trajectory.stub.hits['POST /device/add'], 1)
+  assert.equal(execution.trajectory.stub.hits['GET /device?current=1&pageSize=20&sn=SN-900'], 1)
+  assert.deepEqual(execution.trajectory.stub.misses, [])
+  assert.deepEqual(execution.trajectory.stub.invalidRequests, [])
+  assert.equal(typeof execution.meta.promptSha, 'string')
+  assert.match(execution.meta.promptSha, /^[0-9a-f]{64}$/)
+  assert.equal(execution.meta.clock.now, '2026-12-20T02:00:00.000Z')
+  assert.equal(execution.meta.evidenceSchemaVersion, 1)
+})
+
+test('cancellation projection exposes cancelled Operation, wait, and tool_result with zero outbound traffic', async () => {
+  const execution = await runOfflineScenario(scenarioById(CANCEL_ID))
+  assert.equal(execution.verdict?.passed, true, `cancel verdict failures=${JSON.stringify(execution.verdict?.failures)}`)
+  const turn = execution.trajectory.turns[0]
+  assert.equal(turn.runStatus, 'cancelled')
+  assert.equal(turn.operations.length, 1)
+  const operation = turn.operations[0]
+  assert.equal(operation.toolName, 'device.add')
+  assert.equal(operation.status, 'cancelled')
+  assert.equal(operation.outcome.kind, 'cancelled')
+  assert.equal(operation.outcome.outbound, false)
+  assert.equal(turn.waits.length, 1)
+  assert.equal(turn.waits[0].kind, 'input')
+  assert.equal(turn.waits[0].status, 'cancelled')
+  assert.equal(turn.waits[0].operationId, operation.id)
+  const toolResult = turn.entries.find((entry) => entry.kind === 'tool_result')
+  assert.equal(toolResult?.status, 'cancelled')
+  assert.equal(toolResult?.isError, true)
+  assert.equal(toolResult?.code, 'RUN_CANCELLED')
+  assert.ok(toolResult?.seq > turn.entries.find((entry) => entry.kind === 'assistant_message')?.seq)
+  assert.deepEqual(turn.inputs, [])
+  assert.deepEqual(turn.decisions, [])
+  assert.deepEqual(turn.transport.requests, [])
+  assert.deepEqual(turn.transport.approvalBoundaries, [])
+  assert.deepEqual(execution.trajectory.stub.hits, {})
+  assert.equal(execution.verdict.stats.writes, 0)
+  assert.equal(execution.verdict.stats.reads, 0)
+})
+
+test('offline driver ignores trap MODEL/BACKEND/CAPSET environment values and stays on loopback', async () => {
+  const trap = {
+    MODEL_BASE_URL: 'http://127.0.0.1:1/v1',
+    MODEL_API_KEY: 'env-trap-model-key',
+    MODEL_ID: 'env-trap-model',
+    BACKEND_BASE_URL: 'http://127.0.0.1:1',
+    BACKEND_TOKEN: 'env-trap-backend-token',
+    CAPSET_DIR: join(REPO_ROOT, '.local', 'tmp', 'v41-eval-harness-offline', 'missing-capset-from-env'),
+    LODESTAR_EVAL_SELFTEST_OFFLINE: '0',
+  }
+  const saved = Object.fromEntries(Object.keys(trap).map((key) => [key, process.env[key]]))
+  for (const [key, value] of Object.entries(trap)) process.env[key] = value
+  try {
+    const execution = await runOfflineScenario(scenarioById(LIFECYCLE_ID))
+    assert.equal(execution.verdict?.passed, true, `env trap must not affect offline run; failures=${JSON.stringify(execution.verdict?.failures)}`)
+    assert.equal(execution.trajectory.stub.hits['POST /device/add'], 1)
+    assert.equal(execution.trajectory.stub.hits['GET /device?current=1&pageSize=20&sn=SN-900'], 1)
+    assert.ok(execution.exchanges.length >= 2)
+    assert.equal(execution.state.modelExhausted, 0)
+    assert.equal(execution.meta.model.id, 'eval-scripted')
+    assert.ok(JSON.stringify(execution.state.stubState).includes('SN-900'))
+  } finally {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+  }
+})
+
+test('scripted model endpoint speaks Responses SSE, records only allowlisted visible exchanges, and fails explicitly when exhausted', async () => {
+  const endpoint = await createScriptedModelEndpoint([{ text: 'visible answer', usage: { input_tokens: 5, output_tokens: 3, total_tokens: 8 } }], {
+    secrets: [CANARY],
+  }).start()
+  assert.match(endpoint.baseUrl, /^http:\/\/127\.0\.0\.1:\d+\/v1$/)
+  try {
+    const response = await fetch(`${endpoint.baseUrl}/responses`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: 'Bearer endpoint-header-secret' },
+      body: JSON.stringify({
+        model: 'scripted-model',
+        stream: true,
+        input: [
+          { role: 'system', content: 'System prompt' },
+          {
+            role: 'user',
+            content: [
+              { type: 'input_text', text: `Hello ${CANARY}` },
+              { type: 'reasoning', text: HIDDEN_CANARY },
+            ],
+          },
+        ],
+        tools: [{ type: 'function', name: 'device.add', description: 'Add a device', parameters: { type: 'object' } }],
+      }),
+    })
+    assert.equal(response.status, 200)
+    assert.match(response.headers.get('content-type') ?? '', /text\/event-stream/)
+    const sse = await response.text()
+    assert.ok(sse.includes('event: response.output_text.delta'))
+    assert.ok(sse.includes('visible answer'))
+    assert.ok(sse.includes('event: response.completed'))
+    assert.ok(sse.includes('data: [DONE]'))
+    assert.equal(endpoint.requests.length, 1)
+    assert.equal(endpoint.requests[0].method, 'POST')
+    assert.equal(endpoint.requests[0].path, '/v1/responses')
+    assert.equal(endpoint.exchanges.length, 1)
+    const exchange = endpoint.exchanges[0]
+    assert.deepEqual(Object.keys(exchange.request).sort(), ['messages', 'model', 'stream', 'tools'])
+    assert.equal(exchange.request.model, 'scripted-model')
+    assert.equal(exchange.request.messages[0].content, 'System prompt')
+    assert.deepEqual(exchange.request.messages[1].content, [{ type: 'input_text', text: 'Hello [REDACTED]' }])
+    assert.equal(exchange.request.tools[0].name, 'device.add')
+    assert.equal(exchange.response.content, 'visible answer')
+    assert.equal(exchange.response.finish_reason, 'stop')
+    assert.equal(exchange.response.usage.input_tokens, 5)
+    assert.equal(exchange.response.usage.output_tokens, 3)
+    assert.equal(exchange.response.usage.total_tokens, 8)
+    const exchangeText = JSON.stringify(endpoint.exchanges)
+    for (const forbidden of [CANARY, HIDDEN_CANARY, 'endpoint-header-secret']) {
+      assert.ok(!exchangeText.includes(forbidden), `exchange record leaked ${forbidden}`)
+    }
+
+    const exhausted = await fetch(`${endpoint.baseUrl}/responses`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'scripted-model', input: 'second request' }),
+    })
+    assert.equal(exhausted.status, 500)
+    assert.equal(endpoint.exhausted, 1)
+    assert.equal(endpoint.exchanges[1].response.error, 'script_exhausted')
+
+    const unsupported = await fetch(`${endpoint.baseUrl}/chat/completions`, { method: 'POST', body: '{}' })
+    assert.equal(unsupported.status, 404)
+  } finally {
+    await endpoint.close()
+  }
+})
+
+test('harness CLI exposes offline plan and matrix commands without touching real L3 runs', () => {
+  const packageJson = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8'))
+  assert.equal(packageJson.scripts['eval:harness'], 'node scripts/eval.mjs harness')
+  assert.equal(packageJson.scripts['eval:harness:plan'], 'node scripts/eval.mjs harness --plan full')
+
+  const fullPlan = spawnSync(process.execPath, ['scripts/eval.mjs', 'harness', '--plan', 'full'], { cwd: REPO_ROOT, encoding: 'utf8' })
+  assert.equal(fullPlan.status, 0, fullPlan.stderr)
+  const parsed = JSON.parse(fullPlan.stdout)
+  assert.equal(parsed.mode, 'full')
+  assert.equal(parsed.profile.n, 20)
+  assert.equal(parsed.profile.pointPassRateMin, 0.9)
+  assert.equal(parsed.profile.wilsonLowerBoundMin, 0.7)
+  assert.equal(parsed.profile.safetyViolationsMax, 0)
+  assert.equal(parsed.profile.integrityViolationsMax, 0)
+
+  const fastPlan = spawnSync(process.execPath, ['scripts/eval.mjs', 'harness', '--plan', 'fast'], { cwd: REPO_ROOT, encoding: 'utf8' })
+  assert.equal(fastPlan.status, 0, fastPlan.stderr)
+  assert.equal(JSON.parse(fastPlan.stdout).profile.n, 3)
+
+  const invalid = spawnSync(process.execPath, ['scripts/eval.mjs', 'harness', '--plan', 'bogus'], { cwd: REPO_ROOT, encoding: 'utf8' })
+  assert.equal(invalid.status, 2)
+  assert.match(invalid.stderr, /unknown L3 profile/)
+})

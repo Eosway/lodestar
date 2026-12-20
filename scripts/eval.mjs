@@ -20,6 +20,9 @@ import { spawnSync } from 'node:child_process'
 import { buildEvalReportPath, describeEnvironment, headSha, needsBuild, readCapsetVersion, runSuite, summarize } from './lib/eval-runner.mjs'
 import { NATURAL_MISSING_ARGS_GATE, checkNaturalGateEnvironment, createEvidenceRunId, validateNaturalMissingArgsSpec } from './lib/eval-gate.mjs'
 import { looksLikeFixtureDocument, validateFixtureV2 } from './lib/eval-fixture.mjs'
+import { runOfflineMatrix } from './lib/eval-harness.mjs'
+import { OFFLINE_EVIDENCE_ROOT_RELATIVE } from './lib/eval-evidence-v2.mjs'
+import { getL3Profile } from './lib/eval-l3.mjs'
 
 /** `group` 是对照组的维度：A 基础、B 上下文、C 写操作、D 异常、E 留出集。 */
 export const CASE_GROUPS = ['A', 'B', 'C', 'D', 'E']
@@ -399,6 +402,8 @@ const USAGE = [
   '  --fixtures    夹具目录，缺省 <cases>/../fixtures',
   '  --tag         报告文件名后缀（同一天跑两次同模式时用，例如 run1/run2）',
   '  --evidence-run-id  natural 门禁证据目录名（^[a-z0-9][a-z0-9._-]{0,63}$；缺省自动生成）',
+  '  node scripts/eval.mjs harness  [--evidence-root <dir>]  离线 L1/L2 回环矩阵（真实 server，无真实模型/外网）',
+  '  node scripts/eval.mjs harness --plan fast|full  只打印 L3 配置/阈值，不发请求',
 ].join('\n')
 
 function readFlag(argv, name) {
@@ -586,6 +591,37 @@ async function runCli({ argv, casesDir, fixturesDir }) {
 }
 
 export async function main(argv = process.argv.slice(2)) {
+  if (argv[0] === 'harness') {
+    if (argv.includes('--plan')) {
+      const planMode = readFlag(argv, '--plan')
+      if (planMode === undefined) {
+        console.error('--plan requires a mode: fast or full')
+        return 2
+      }
+      try {
+        const profile = getL3Profile(planMode)
+        console.log(JSON.stringify({ mode: planMode, profile }, null, 2))
+        return 0
+      } catch (error) {
+        console.error(error instanceof Error ? error.message : String(error))
+        return 2
+      }
+    }
+    const evidenceRoot = readFlag(argv, '--evidence-root') ?? OFFLINE_EVIDENCE_ROOT_RELATIVE
+    const summary = await runOfflineMatrix({ evidenceRoot })
+    for (const result of summary.results) {
+      const detail = result.error ? `error=${result.error}` : result.failures.length > 0 ? `failures=${result.failures.join(',')}` : ''
+      console.log(
+        `${result.ok ? 'ok' : 'FAIL'} ${result.layer} ${result.id} expect=${result.expectPass ? 'PASS' : 'FAIL'} actual=${result.passed ? 'PASS' : 'FAIL'} ${detail}`.trim()
+      )
+    }
+    console.log(
+      `offline harness: total=${summary.total} matched=${summary.passed} mismatched=${summary.failed} (L1 ${summary.l1.passed}/${summary.l1.total}, L2 ${summary.l2.passed}/${summary.l2.total})`
+    )
+    console.log(`evidence root: ${resolve(evidenceRoot)}`)
+    return summary.failed === 0 ? 0 : 1
+  }
+
   const casesDir = readFlag(argv, '--cases')
   const fixturesDir = readFlag(argv, '--fixtures')
   const lint = argv.includes('--lint')

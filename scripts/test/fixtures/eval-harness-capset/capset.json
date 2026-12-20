@@ -1,0 +1,23 @@
+{
+  "$schema": "https://eosway.dev/lodestar/schemas/capset.schema.json",
+  "name": "eval-harness-device",
+  "version": "0.1.0",
+  "instance": "offline",
+  "requiresKernel": ">=0.0.0",
+  "description": "最小离线评测能力集：设备分页查询与新增。",
+  "sources": {
+    "deviceList": {
+      "method": "GET",
+      "path": "/device",
+      "dataScope": "global"
+    },
+    "deviceAdd": {
+      "method": "POST",
+      "path": "/device/add",
+      "dataScope": "global"
+    }
+  },
+  "capabilities": {
+    "supported": ["device.list", "device.add"]
+  }
+}

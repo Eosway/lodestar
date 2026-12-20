@@ -1,0 +1,60 @@
+{
+  "$schema": "https://eosway.dev/lodestar/schemas/tool.schema.json",
+  "name": "device.add",
+  "version": "0.1.0",
+  "title": "新增设备",
+  "description": "在设备台账新增一条设备记录，写入 sn、类型、状态与名称。名称与 sn、类型、状态同为必填。上游返回空数据，不回新建设备的 id；需要 id 时按 sn 从 device.list 取。",
+  "kind": "business.command",
+  "granularity": "C2",
+  "domain": "device",
+  "riskLevel": "R2",
+  "executionPlane": "backend",
+  "reversibility": "compensatable",
+  "permissions": ["device:write"],
+  "inputSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["sn", "type", "state", "description"],
+    "properties": {
+      "sn": { "type": "string", "description": "设备序列号，全局唯一。" },
+      "type": {
+        "type": "integer",
+        "enum": [1, 2, 4, 5, 6],
+        "enumLabels": { "1": "流量计", "2": "水质监测仪", "4": "水泵", "5": "阀井终端机", "6": "压力监测RTU" },
+        "description": "设备类型编码（整数）。"
+      },
+      "state": {
+        "type": "integer",
+        "enum": [0, 1],
+        "enumLabels": { "0": "关闭", "1": "开启" },
+        "description": "设备状态：0 关闭，1 开启。"
+      },
+      "description": { "type": "string", "minLength": 1, "maxLength": 255, "description": "设备名称，必填。" }
+    }
+  },
+  "outputSchema": {
+    "type": "object",
+    "required": ["error"],
+    "properties": {
+      "error": { "type": "integer", "description": "0 表示成功" },
+      "errMsg": { "type": "string" },
+      "result": { "description": "上游返回空数据，不回 id" }
+    }
+  },
+  "semantics": {
+    "effect": "在设备台账新增一条设备记录，上游不回 id",
+    "requires": ["device:write"],
+    "postcondition": "按 sn 可查询到该新增设备；返回体不含 id，需要 id 时通过 device.list 按 sn 取得"
+  },
+  "confirmation": {
+    "required": true,
+    "card": "create",
+    "ttlSeconds": 120,
+    "summaryTemplate": "将新增设备：sn={{sn}}，名称={{description}}，type={{type}}，state={{state}}"
+  },
+  "idempotency": { "required": true, "ttlSeconds": 86400 },
+  "timeoutMs": 10000,
+  "retry": { "maxAttempts": 0 },
+  "audit": { "logInput": true, "logOutput": true },
+  "ui": { "card": "kv", "title": "新建设备" }
+}
