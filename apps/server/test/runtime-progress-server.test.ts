@@ -373,6 +373,49 @@ function sizedFrame(runId: string, messageId: string, attemptId: string, targetB
   return frame
 }
 
+interface SlowSseWriteProbe {
+  readonly state: { last?: { raw: ServerResponse; returned: boolean } }
+  setSlowPort: (port: number | undefined) => void
+  restore: () => void
+}
+
+/** 观测慢连接上的 SSE 写入：只有 write 返回 false 且可写缓冲仍有残留，才视为进入真实背压。 */
+function createSlowSseWriteProbe(): SlowSseWriteProbe {
+  const originalWrite = ServerResponse.prototype.write
+  let slowPort: number | undefined
+  const state: { last?: { raw: ServerResponse; returned: boolean } } = {}
+  const writeSpy = vi.spyOn(ServerResponse.prototype, 'write').mockImplementation(function (this: ServerResponse, chunk: unknown, ...args: unknown[]): boolean {
+    const returned = Reflect.apply(originalWrite, this, [chunk, ...args]) as boolean
+    if (typeof chunk === 'string' && chunk.startsWith('event: message.delta') && slowPort !== undefined && this.socket?.remotePort === slowPort) {
+      state.last = { raw: this, returned }
+    }
+    return returned
+  })
+  return {
+    state,
+    setSlowPort: (port) => {
+      slowPort = port
+    },
+    restore: () => {
+      writeSpy.mockRestore()
+    },
+  }
+}
+
+async function fillSlowSocketBackpressure(probe: SlowSseWriteProbe, publish: (index: number) => void, label: string): Promise<void> {
+  probe.state.last = undefined
+  for (let index = 0; index < 200; index += 1) {
+    publish(index)
+    await delay(15)
+    const last = probe.state.last as { raw: ServerResponse; returned: boolean } | undefined
+    if (last !== undefined && last.returned === false && last.raw.writableLength > 0) {
+      await delay(30)
+      if (last.raw.writableLength > 0) return
+    }
+  }
+  throw new Error(`could not fill the slow socket send buffer (${label})`)
+}
+
 async function httpJson<T>(url: string, init?: RequestInit): Promise<{ status: number; body: T }> {
   const response = await fetch(url, init)
   return { status: response.status, body: (await response.json()) as T }
@@ -778,6 +821,7 @@ describe('v41-progress-server: real progress frames, host dispatch attempts, wak
     const h = await harness(multiToolStream([]), [TOAST_TOOL])
     const base = await h.composed.app.listen({ port: 0, host: '127.0.0.1' })
     const runId = 'run_prog_bp'
+    const slowWrites = createSlowSseWriteProbe()
     try {
       h.store.createConversation(ACTOR, { id: 'conv_bp', title: '背压', createdAt: T0 })
       h.store.createRun(ACTOR, { id: runId, conversationId: 'conv_bp', createdAt: T0 })
@@ -785,6 +829,7 @@ describe('v41-progress-server: real progress frames, host dispatch attempts, wak
       const healthy = await openSse(base, runId)
       const slow = openSlowSse(base, runId)
       try {
+        slowWrites.setSlowPort(await waitFor(() => slow.localPort() ?? undefined, 2000, 'slow local port'))
         await waitFor(() => (slow.text().includes('event: stream-ready') ? true : undefined), 3000, 'slow stream ready')
         await waitFor(() => (healthy.text().includes('event: stream-ready') ? true : undefined), 3000, 'healthy stream ready')
         expect(h.composed.deltaBus.beginAttempt(ACTOR, runId, 'attempt_bp_1')).toBe(true)
@@ -800,6 +845,14 @@ describe('v41-progress-server: real progress frames, host dispatch attempts, wak
         expect(slow.isClosed()).toBe(false)
         await delay(100)
         slow.pause()
+        // 预热到慢连接真实写背压：raw.writableLength 持续大于 0 才继续，避免依赖内核缓冲区大小猜测。
+        await fillSlowSocketBackpressure(
+          slowWrites,
+          (index) => {
+            h.composed.deltaBus.publish(ACTOR, runId, sizedFrame(runId, `bp_prefill_over_${index}`, 'attempt_bp_1', 40_000))
+          },
+          'over'
+        )
         for (let i = 0; i < 20; i += 1) {
           h.composed.deltaBus.publish(ACTOR, runId, sizedFrame(runId, `bp_over_${i}`, 'attempt_bp_1', 58_000))
           await delay(5)
@@ -816,41 +869,16 @@ describe('v41-progress-server: real progress frames, host dispatch attempts, wak
         healthy.close()
       }
     } finally {
+      slowWrites.restore()
       await h.composed.close()
     }
-  })
+  }, 30_000)
 
   it('enforces the 256-frame pending limit for a slow subscriber without closing a healthy subscriber', async () => {
     const h = await harness(multiToolStream([]), [TOAST_TOOL])
     const base = await h.composed.app.listen({ port: 0, host: '127.0.0.1' })
     const runId = 'run_prog_frames'
-    const originalWrite = ServerResponse.prototype.write
-    let slowPort: number | undefined
-    const slowWriteState: { last?: { raw: ServerResponse; returned: boolean } } = {}
-    const writeSpy = vi.spyOn(ServerResponse.prototype, 'write').mockImplementation(function (
-      this: ServerResponse,
-      chunk: unknown,
-      ...args: unknown[]
-    ): boolean {
-      const returned = Reflect.apply(originalWrite, this, [chunk, ...args]) as boolean
-      if (typeof chunk === 'string' && chunk.startsWith('event: message.delta') && slowPort !== undefined && this.socket?.remotePort === slowPort) {
-        slowWriteState.last = { raw: this, returned }
-      }
-      return returned
-    })
-    async function fillBackpressure(label: string): Promise<void> {
-      slowWriteState.last = undefined
-      for (let index = 0; index < 200; index += 1) {
-        h.composed.deltaBus.publish(ACTOR, runId, sizedFrame(runId, `bf_prefill_${label}_${index}`, 'attempt_bp_frames', 40_000))
-        await delay(15)
-        const last = slowWriteState.last as { raw: ServerResponse; returned: boolean } | undefined
-        if (last !== undefined && last.returned === false && last.raw.writableLength > 0) {
-          await delay(30)
-          if (last.raw.writableLength > 0) return
-        }
-      }
-      throw new Error(`could not fill the slow socket send buffer (${label})`)
-    }
+    const slowWrites = createSlowSseWriteProbe()
     try {
       h.store.createConversation(ACTOR, { id: 'conv_frames', title: '帧上限', createdAt: T0 })
       h.store.createRun(ACTOR, { id: runId, conversationId: 'conv_frames', createdAt: T0 })
@@ -858,12 +886,18 @@ describe('v41-progress-server: real progress frames, host dispatch attempts, wak
       const healthy = await openSse(base, runId)
       const slow = openSlowSse(base, runId)
       try {
-        slowPort = await waitFor(() => slow.localPort() ?? undefined, 2000, 'slow local port')
+        slowWrites.setSlowPort(await waitFor(() => slow.localPort() ?? undefined, 2000, 'slow local port'))
         await waitFor(() => (slow.text().includes('event: stream-ready') ? true : undefined), 3000, 'slow stream ready')
         await waitFor(() => (healthy.text().includes('event: stream-ready') ? true : undefined), 3000, 'healthy stream ready')
         expect(h.composed.deltaBus.beginAttempt(ACTOR, runId, 'attempt_bp_frames')).toBe(true)
         // 预热到慢连接真实写背压：raw.writableLength 持续大于 0 才继续，避免依赖内核缓冲区大小猜测。
-        await fillBackpressure('within')
+        await fillSlowSocketBackpressure(
+          slowWrites,
+          (index) => {
+            h.composed.deltaBus.publish(ACTOR, runId, sizedFrame(runId, `bf_prefill_within_${index}`, 'attempt_bp_frames', 40_000))
+          },
+          'within'
+        )
         for (let i = 0; i < 256; i += 1) {
           h.composed.deltaBus.publish(ACTOR, runId, messageFrame(runId, `bf_in_${i}`, 't', 'attempt_bp_frames'))
           await delay(1)
@@ -878,7 +912,13 @@ describe('v41-progress-server: real progress frames, host dispatch attempts, wak
         await waitFor(() => (healthy.text().includes('bf_in_255') ? true : undefined), 5000, 'healthy within-frame limit')
         await delay(150)
         slow.pause()
-        await fillBackpressure('over')
+        await fillSlowSocketBackpressure(
+          slowWrites,
+          (index) => {
+            h.composed.deltaBus.publish(ACTOR, runId, sizedFrame(runId, `bf_prefill_over_${index}`, 'attempt_bp_frames', 40_000))
+          },
+          'over'
+        )
         for (let i = 0; i < 256; i += 1) {
           h.composed.deltaBus.publish(ACTOR, runId, messageFrame(runId, `bf_over_${i}`, 't', 'attempt_bp_frames'))
           await delay(1)
@@ -895,11 +935,11 @@ describe('v41-progress-server: real progress frames, host dispatch attempts, wak
         await waitFor(() => (healthy.text().includes('bf_after') ? true : undefined), 5000, 'healthy after frame overflow')
         expect(slow.text().includes('bf_after')).toBe(false)
       } finally {
-        writeSpy.mockRestore()
         slow.abort()
         healthy.close()
       }
     } finally {
+      slowWrites.restore()
       await h.composed.close()
     }
   }, 30_000)
