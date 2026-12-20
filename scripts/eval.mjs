@@ -19,6 +19,7 @@ import { spawnSync } from 'node:child_process'
 
 import { buildEvalReportPath, describeEnvironment, headSha, needsBuild, readCapsetVersion, runSuite, summarize } from './lib/eval-runner.mjs'
 import { NATURAL_MISSING_ARGS_GATE, checkNaturalGateEnvironment, createEvidenceRunId, validateNaturalMissingArgsSpec } from './lib/eval-gate.mjs'
+import { looksLikeFixtureDocument, validateFixtureV2 } from './lib/eval-fixture.mjs'
 
 /** `group` 是对照组的维度：A 基础、B 上下文、C 写操作、D 异常、E 留出集。 */
 export const CASE_GROUPS = ['A', 'B', 'C', 'D', 'E']
@@ -240,6 +241,16 @@ function checkRoutesFile(routesPath, label, add) {
   } catch (error) {
     add('fixtures', `routes.json 不是合法 JSON（${describe(error)}）：${routesPath}`)
     return { errors: [], routeCount: 0 }
+  }
+
+  if (looksLikeFixtureDocument(parsed)) {
+    // 带 schemaVersion 的文档只按 v2 校验：v1 的 times/support/wildcard 在 v2 里都是硬错误，不能退回旧规则。
+    const validated = validateFixtureV2(parsed)
+    for (const issue of validated.issues) {
+      const key = issue.path === '$' ? 'fixture' : issue.path.startsWith('$.') ? issue.path.slice(2) : issue.path
+      add(`${label}${key}`, issue.message)
+    }
+    return { routeCount: Array.isArray(parsed.routes) ? parsed.routes.length : 0 }
   }
 
   const routes = Array.isArray(parsed) ? parsed : parsed?.routes

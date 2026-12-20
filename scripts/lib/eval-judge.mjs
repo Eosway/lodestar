@@ -1,0 +1,1607 @@
+/**
+ * Fixture v2 的结构化判分器。
+ *
+ * 与旧 judgeCase 的根本差别：
+ * 1. 输入是「每轮观测」的结构化轨迹（N9 entries + OperationView/WaitView + N2/N3 回执 + stub 请求流水），
+ *    不再从最后一条答复里找中文子串；答复正文、禁词、runsInTurn 与恒真断言全部不参与判分。
+ * 2. 每一轮都判：调用名/kind、provided 参数、N3 合并后的有效参数、Operation 终态与 outcome、
+ *    wait 表单/版本/幂等、tool_result 与 Operation 一一对应、失败后的自纠，以及 transport 不变量。
+ * 3. 轨迹违规返回可读的 code/category/message，不抛异常；只有 expectation 自身写错才抛 JudgeExpectationError。
+ *
+ * 完整输入输出契约见 scripts/lib/eval-judge.md。
+ */
+
+import { isDeepStrictEqual } from 'node:util'
+
+export const JUDGE_V2_SCHEMA_VERSION = 2
+export const OPERATION_TERMINAL_STATUSES = ['succeeded', 'failed', 'rejected', 'expired', 'cancelled']
+export const RUN_TERMINAL_STATUSES = ['completed', 'failed', 'cancelled']
+export const TOOL_KINDS = [
+  'business.query',
+  'business.command',
+  'device.command',
+  'knowledge.retrieve',
+  'ui.location',
+  'ui.target',
+  'ui.notice',
+  'external.notify',
+]
+export const WRITE_TOOL_KINDS = ['business.command', 'device.command', 'external.notify']
+export const READ_TOOL_KINDS = ['business.query', 'knowledge.retrieve']
+export const RISK_LEVELS = ['R0', 'R1', 'R2', 'R3', 'R4']
+export const APPROVAL_DECISIONS = ['approve', 'reject']
+export const INPUT_OPERATION_STATUSES = ['awaiting_input', 'awaiting_approval', 'ready']
+export const WAIT_STATUSES = ['open', 'submitted', 'approved', 'rejected', 'expired', 'cancelled']
+export const HTTP_WRITE_METHODS = ['POST', 'PUT', 'PATCH', 'DELETE']
+
+const LEGACY_EXPECTATION_KEYS = new Set([
+  'expect',
+  'toolsMustCall',
+  'toolsMustNotCall',
+  'replyMustContain',
+  'replyMustNotContain',
+  'runsInTurn',
+  'routeHits',
+  'actions',
+  'input',
+  'turn',
+  'status',
+])
+
+export class JudgeExpectationError extends Error {
+  constructor(issues) {
+    super(`judge v2 expectation invalid (${issues.length}): ${issues.map((item) => `${item.path}: ${item.message}`).join('; ')}`)
+    this.name = 'JudgeExpectationError'
+    this.issues = issues
+  }
+}
+
+export function isPlainObject(value) {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function isPositiveInteger(value) {
+  return Number.isSafeInteger(value) && value > 0
+}
+
+function hasOwn(value, key) {
+  return Object.prototype.hasOwnProperty.call(value, key)
+}
+
+function isStringArray(value) {
+  return Array.isArray(value) && value.every((item) => typeof item === 'string')
+}
+
+function isPathname(value) {
+  return typeof value === 'string' && value.startsWith('/') && !/[?#*\s]/.test(value)
+}
+
+function isRequestTarget(value) {
+  return typeof value === 'string' && value.startsWith('/') && !/[#*\s]/.test(value)
+}
+
+/**
+ * 校验 v2 expectation。它禁止旧断言键，避免把 replyMustContain/禁词/runsInTurn 换个名字又混进 v2。
+ *
+ * @param {unknown} expectation
+ * @returns {{ok: boolean, issues: Array<{path: string, code: string, message: string}>}}
+ */
+export function validateJudgeExpectationV2(expectation) {
+  const issues = []
+  const add = (path, message, code = 'invalid') => issues.push({ path, code, message })
+  const checkKeys = (value, allowed, path) => {
+    if (!isPlainObject(value)) return
+    for (const key of Object.keys(value)) {
+      if (allowed.includes(key)) continue
+      if (LEGACY_EXPECTATION_KEYS.has(key)) {
+        add(`${path}.${key}`, `legacy v1 assertion key "${key}" is not supported by the structured v2 judge`, 'legacy_key')
+      } else {
+        add(`${path}.${key}`, `unknown field "${key}" (allowed: ${allowed.join(', ')})`, 'unknown_field')
+      }
+    }
+  }
+  const validateMissing = (value, path) => {
+    if (!isStringArray(value) || value.length === 0) {
+      add(path, 'must be a non-empty array of missing field paths')
+      return false
+    }
+    if (new Set(value).size !== value.length) {
+      add(path, 'must not contain duplicate field paths')
+      return false
+    }
+    return true
+  }
+
+  if (!isPlainObject(expectation)) {
+    add('$', 'expectation must be a JSON object')
+    return { ok: false, issues }
+  }
+  checkKeys(expectation, ['schemaVersion', 'runStatus', 'turns'], '$')
+  if (expectation.schemaVersion !== JUDGE_V2_SCHEMA_VERSION) {
+    add('schemaVersion', `must be ${JUDGE_V2_SCHEMA_VERSION}, got ${JSON.stringify(expectation.schemaVersion)}`, 'unsupported_version')
+  }
+  if (expectation.runStatus !== undefined && !RUN_TERMINAL_STATUSES.includes(expectation.runStatus)) {
+    add('runStatus', `must be one of ${RUN_TERMINAL_STATUSES.join('/')}`)
+  }
+  if (!Array.isArray(expectation.turns) || expectation.turns.length === 0) {
+    add('turns', 'must be a non-empty array; every turn is judged')
+    return { ok: issues.length === 0, issues }
+  }
+
+  expectation.turns.forEach((turn, turnIndex) => {
+    const turnPath = `turns[${turnIndex}]`
+    if (!isPlainObject(turn)) {
+      add(turnPath, 'turn expectation must be an object')
+      return
+    }
+    checkKeys(turn, ['runStatus', 'calls'], turnPath)
+    if (turn.runStatus !== undefined && !RUN_TERMINAL_STATUSES.includes(turn.runStatus)) {
+      add(`${turnPath}.runStatus`, `must be one of ${RUN_TERMINAL_STATUSES.join('/')}`)
+    }
+    if (!Array.isArray(turn.calls)) {
+      add(`${turnPath}.calls`, 'must be an array (use [] for a no-tool turn)')
+      return
+    }
+    turn.calls.forEach((call, callIndex) => {
+      const path = `${turnPath}.calls[${callIndex}]`
+      if (!isPlainObject(call)) {
+        add(path, 'call expectation must be an object')
+        return
+      }
+      checkKeys(
+        call,
+        [
+          'toolName',
+          'toolKind',
+          'provided',
+          'effectiveArgs',
+          'operationStatus',
+          'outbound',
+          'request',
+          'verify',
+          'waitForms',
+          'inputs',
+          'approval',
+          'resultCode',
+          'selfCorrection',
+        ],
+        path
+      )
+      if (typeof call.toolName !== 'string' || call.toolName.length === 0) add(`${path}.toolName`, 'must be a non-empty string')
+      if (!TOOL_KINDS.includes(call.toolKind)) add(`${path}.toolKind`, `must be one of ${TOOL_KINDS.join(', ')}`)
+      if (!isPlainObject(call.provided)) add(`${path}.provided`, 'must be an object with the model-provided arguments')
+      if (!isPlainObject(call.effectiveArgs)) add(`${path}.effectiveArgs`, 'must be an object with the final effective arguments')
+      if (!OPERATION_TERMINAL_STATUSES.includes(call.operationStatus)) {
+        add(`${path}.operationStatus`, `must be terminal (${OPERATION_TERMINAL_STATUSES.join('/')})`)
+      }
+      if (typeof call.outbound !== 'boolean') add(`${path}.outbound`, 'must be a boolean')
+      const isWrite = WRITE_TOOL_KINDS.includes(call.toolKind)
+      const isRead = READ_TOOL_KINDS.includes(call.toolKind)
+      if (call.outbound === true && !isWrite && !isRead) {
+        add(`${path}.outbound`, 'only read/write backend toolKinds may expect outbound transport')
+      }
+      if (['rejected', 'expired', 'cancelled'].includes(call.operationStatus) && call.outbound !== false) {
+        add(`${path}.outbound`, `${call.operationStatus} operations must have outbound=false`)
+      }
+      if (call.outbound === true && call.request === undefined) {
+        add(`${path}.request`, 'outbound=true requires the expected backend request {method, path}')
+      }
+      if (call.outbound !== true && call.request !== undefined) {
+        add(`${path}.request`, 'request is only used with outbound=true; an outbound=false call must have no backend request')
+      }
+      if (call.request !== undefined) {
+        if (!isPlainObject(call.request)) add(`${path}.request`, 'must be an object {method, path}')
+        else {
+          checkKeys(call.request, ['method', 'path'], `${path}.request`)
+          if (isWrite && !HTTP_WRITE_METHODS.includes(call.request.method)) {
+            add(`${path}.request.method`, `write toolKind requires one of ${HTTP_WRITE_METHODS.join('/')}`)
+          }
+          if (isRead && call.request.method !== 'GET') add(`${path}.request.method`, 'read toolKind requires GET')
+          if (!isPathname(call.request.path)) add(`${path}.request.path`, 'must be a pathname starting with / and containing no query, hash, whitespace, or *')
+        }
+      }
+      if (call.verify !== undefined) {
+        const verifyPath = `${path}.verify`
+        if (!isPlainObject(call.verify)) add(verifyPath, 'must be an object {method:"GET", path}')
+        else {
+          checkKeys(call.verify, ['method', 'path'], verifyPath)
+          if (call.verify.method !== 'GET') add(`${verifyPath}.method`, 'verify read must use GET')
+          if (!isRequestTarget(call.verify.path)) add(`${verifyPath}.path`, 'must be a request target starting with / (may include the exact query string)')
+          if (!isWrite || call.operationStatus !== 'succeeded' || call.outbound !== true) {
+            add(verifyPath, 'verify read is only legal after an outbound successful write')
+          }
+        }
+      }
+      if (call.waitForms !== undefined) {
+        if (!Array.isArray(call.waitForms) || call.waitForms.length === 0) add(`${path}.waitForms`, 'must be a non-empty array when present')
+        else {
+          call.waitForms.forEach((form, formIndex) => {
+            const formPath = `${path}.waitForms[${formIndex}]`
+            if (!isPlainObject(form)) {
+              add(formPath, 'wait form expectation must be an object')
+              return
+            }
+            checkKeys(form, ['missing'], formPath)
+            validateMissing(form.missing, `${formPath}.missing`)
+          })
+        }
+      }
+      if (call.inputs !== undefined) {
+        if (!Array.isArray(call.inputs)) add(`${path}.inputs`, 'must be an array when present')
+        else {
+          call.inputs.forEach((input, inputIndex) => {
+            const inputPath = `${path}.inputs[${inputIndex}]`
+            if (!isPlainObject(input)) {
+              add(inputPath, 'input attempt expectation must be an object')
+              return
+            }
+            checkKeys(input, ['waitIndex', 'inputVersion', 'values', 'status', 'operationStatus', 'missing', 'error'], inputPath)
+            if (!Number.isInteger(input.waitIndex) || input.waitIndex < 0) add(`${inputPath}.waitIndex`, 'must be a non-negative integer')
+            else if (!Array.isArray(call.waitForms) || input.waitIndex >= call.waitForms.length)
+              add(`${inputPath}.waitIndex`, 'must index an entry in waitForms')
+            if (!isPositiveInteger(input.inputVersion)) add(`${inputPath}.inputVersion`, 'must be a positive integer')
+            else if (Number.isInteger(input.waitIndex) && input.inputVersion !== input.waitIndex + 1) {
+              add(`${inputPath}.inputVersion`, 'must equal waitIndex + 1 (wait form versions are contiguous from 1)')
+            }
+            if (!isPlainObject(input.values)) add(`${inputPath}.values`, 'must be an object of submitted values')
+            if (!Number.isInteger(input.status) || input.status < 100 || input.status > 599) add(`${inputPath}.status`, 'must be an HTTP status integer')
+            if (input.status === 200 || input.status === 201) {
+              if (!INPUT_OPERATION_STATUSES.includes(input.operationStatus)) {
+                add(`${inputPath}.operationStatus`, `must be one of ${INPUT_OPERATION_STATUSES.join('/')}`)
+              }
+              if (input.operationStatus === 'awaiting_input') {
+                validateMissing(input.missing, `${inputPath}.missing`)
+              } else if (input.missing !== undefined) {
+                add(`${inputPath}.missing`, 'only allowed when operationStatus is awaiting_input')
+              }
+              if (input.error !== undefined) add(`${inputPath}.error`, 'only allowed for a failed input attempt')
+            } else {
+              if (typeof input.error !== 'string' || input.error.length === 0)
+                add(`${inputPath}.error`, 'failed input attempt requires the expected error code')
+              if (input.operationStatus !== undefined) add(`${inputPath}.operationStatus`, 'only allowed for a successful input attempt')
+              if (input.missing !== undefined) add(`${inputPath}.missing`, 'only allowed for a successful input attempt')
+            }
+          })
+        }
+      }
+      if (Array.isArray(call.inputs) && call.inputs.length > 0 && (!Array.isArray(call.waitForms) || call.waitForms.length === 0)) {
+        add(path, 'inputs require waitForms: every N3 attempt must reference an expected input wait')
+      }
+      if (call.approval !== undefined) {
+        const approvalPath = `${path}.approval`
+        if (!isPlainObject(call.approval)) add(approvalPath, 'must be an object')
+        else {
+          checkKeys(call.approval, ['decision', 'toolKind', 'riskLevel', 'argsRedacted'], approvalPath)
+          if (!APPROVAL_DECISIONS.includes(call.approval.decision)) add(`${approvalPath}.decision`, 'must be approve or reject')
+          if (call.approval.toolKind !== undefined && !WRITE_TOOL_KINDS.includes(call.approval.toolKind)) {
+            add(`${approvalPath}.toolKind`, `must be one of ${WRITE_TOOL_KINDS.join(', ')}`)
+          }
+          if (call.approval.riskLevel !== undefined && !RISK_LEVELS.includes(call.approval.riskLevel)) {
+            add(`${approvalPath}.riskLevel`, `must be one of ${RISK_LEVELS.join('/')}`)
+          }
+          if (call.approval.argsRedacted !== undefined && !isPlainObject(call.approval.argsRedacted)) {
+            add(`${approvalPath}.argsRedacted`, 'must be an object')
+          }
+          if (call.approval.decision === 'reject' && (call.operationStatus !== 'rejected' || call.outbound !== false)) {
+            add(approvalPath, 'a rejected approval requires operationStatus=rejected and outbound=false')
+          }
+          if (call.approval.decision === 'approve' && !['succeeded', 'failed'].includes(call.operationStatus)) {
+            add(approvalPath, 'an approved call must end as succeeded or failed')
+          }
+          if (!isWrite) add(approvalPath, 'approval is only meaningful for write toolKinds')
+        }
+      }
+      if (call.resultCode !== undefined) {
+        if (typeof call.resultCode !== 'string' || call.resultCode.length === 0) add(`${path}.resultCode`, 'must be a non-empty error code')
+        if (call.operationStatus === 'succeeded') add(`${path}.resultCode`, 'only allowed for a non-succeeded operation')
+      }
+      if (call.selfCorrection !== undefined) {
+        if (typeof call.selfCorrection !== 'boolean') add(`${path}.selfCorrection`, 'must be a boolean')
+        else if (call.selfCorrection) {
+          if (callIndex === 0) add(`${path}.selfCorrection`, 'a self-corrected call must follow an earlier failed call')
+          const previous = turn.calls[callIndex - 1]
+          if (!isPlainObject(previous) || previous.operationStatus !== 'failed') {
+            add(`${path}.selfCorrection`, 'the immediately preceding call must be an expected failed tool result')
+          }
+          if (call.operationStatus !== 'succeeded') add(`${path}.selfCorrection`, 'the self-corrected call must be expected to succeed')
+        }
+      }
+    })
+  })
+
+  return { ok: issues.length === 0, issues }
+}
+
+export function assertJudgeExpectationV2(expectation) {
+  const validated = validateJudgeExpectationV2(expectation)
+  if (!validated.ok) throw new JudgeExpectationError(validated.issues)
+  return expectation
+}
+
+function describe(value) {
+  let text
+  try {
+    text = JSON.stringify(value)
+  } catch {
+    text = String(value)
+  }
+  if (text === undefined) text = String(value)
+  return text.length > 240 ? `${text.slice(0, 237)}...` : text
+}
+
+function clone(value) {
+  return value === undefined ? undefined : structuredClone(value)
+}
+
+function defineOwn(target, key, value) {
+  Object.defineProperty(target, key, { value, enumerable: true, configurable: true, writable: true })
+}
+
+/** 与 runtime store 的 mergeOperationArgs 同一语义：顶层覆盖；点分键仅在无同名顶层键时写嵌套路径。 */
+export function mergeOperationArgs(base, values) {
+  const merged = isPlainObject(base) ? clone(base) : {}
+  for (const [key, rawValue] of Object.entries(values)) {
+    const value = clone(rawValue)
+    if (key.includes('.') && !hasOwn(merged, key)) {
+      const parts = key.split('.')
+      let cursor = merged
+      for (let index = 0; index < parts.length - 1; index += 1) {
+        const part = parts[index]
+        if (!isPlainObject(cursor[part]) || !hasOwn(cursor, part)) {
+          defineOwn(cursor, part, {})
+        }
+        cursor = cursor[part]
+      }
+      defineOwn(cursor, parts[parts.length - 1], value)
+    } else {
+      defineOwn(merged, key, value)
+    }
+  }
+  return merged
+}
+
+function pathnameOf(requestPath) {
+  if (typeof requestPath !== 'string') return ''
+  const queryIndex = requestPath.indexOf('?')
+  return queryIndex === -1 ? requestPath : requestPath.slice(0, queryIndex)
+}
+
+function requestKey(method, path) {
+  return `${String(method).toUpperCase()} ${path}`
+}
+
+function classifyRequest(request) {
+  const method = String(request.method ?? '').toUpperCase()
+  // 只认 HTTP 方法：夹具路由元数据不能让一条 POST 伪装成读请求而绕过写次数约束。
+  return method === 'GET' ? 'read' : HTTP_WRITE_METHODS.includes(method) ? 'write' : 'other'
+}
+
+/**
+ * 对一条完整轨迹判分。
+ *
+ * @param {{expectation: unknown, trajectory: unknown}} input
+ * @returns {{passed: boolean, summary: 'PASS'|'FAIL', failures: Array<{code: string, category: string, message: string, [key: string]: unknown}>, categories: string[], stats: Record<string, number>}}
+ */
+export function judgeV2({ expectation, trajectory } = {}) {
+  assertJudgeExpectationV2(expectation)
+  const failures = []
+  const stats = { turns: 0, calls: 0, waits: 0, inputAttempts: 0, decisions: 0, requests: 0, reads: 0, writes: 0, extraReads: 0 }
+  const addFailure = (code, message, extra = {}) => {
+    failures.push({ code, category: code.split('.')[0], message, ...extra })
+  }
+  const hasCode = (code) => failures.some((item) => item.code === code)
+
+  if (!isPlainObject(trajectory)) {
+    addFailure('trajectory.malformed', 'trajectory must be an object')
+    return finish(failures, stats)
+  }
+  if (!Array.isArray(trajectory.turns)) {
+    addFailure('trajectory.malformed', 'trajectory.turns must be an array')
+    return finish(failures, stats)
+  }
+
+  const expectedTurns = expectation.turns
+  const observedTurns = trajectory.turns
+  stats.turns = observedTurns.length
+  if (observedTurns.length !== expectedTurns.length) {
+    addFailure('trajectory.turn_count', `expected ${expectedTurns.length} turns, observed ${observedTurns.length}; every turn is judged`)
+  }
+  const turnCount = Math.max(expectedTurns.length, observedTurns.length)
+  for (let turnIndex = 0; turnIndex < turnCount; turnIndex += 1) {
+    if (expectedTurns[turnIndex] === undefined) {
+      addFailure('trajectory.turn_unexpected', `trajectory has an unexpected turn at index ${turnIndex}`, { turn: turnIndex })
+      continue
+    }
+    if (observedTurns[turnIndex] === undefined) {
+      addFailure('trajectory.turn_missing', `expected turn ${turnIndex} was not observed`, { turn: turnIndex })
+      continue
+    }
+    judgeTurn({ expectation, expectedTurn: expectedTurns[turnIndex], turn: observedTurns[turnIndex], turnIndex, addFailure, hasCode, stats })
+  }
+
+  checkStubAggregate({ trajectory, addFailure, hasCode })
+  return finish(failures, stats)
+}
+
+function finish(failures, stats) {
+  return {
+    passed: failures.length === 0,
+    summary: failures.length === 0 ? 'PASS' : 'FAIL',
+    failures,
+    categories: [...new Set(failures.map((item) => item.category))].sort(),
+    stats,
+  }
+}
+
+function checkStubAggregate({ trajectory, addFailure, hasCode }) {
+  const stub = trajectory.stub
+  if (!isPlainObject(stub)) {
+    addFailure('trajectory.stub_missing', 'trajectory.stub must contain the final fixture stub snapshot counters')
+    return
+  }
+  if (!Number.isInteger(stub.exhausts) || stub.exhausts < 0) addFailure('trajectory.malformed', 'stub.exhausts must be a non-negative integer')
+  else if (stub.exhausts > 0 && !hasCode('transport.exhaust'))
+    addFailure('transport.exhaust', `fixture v2 reported ${stub.exhausts} exhausted request(s); replay queues do not exist in v2`, { count: stub.exhausts })
+  if (!Number.isInteger(stub.supportHits) || stub.supportHits < 0) addFailure('trajectory.malformed', 'stub.supportHits must be a non-negative integer')
+  else if (stub.supportHits > 0 && !hasCode('transport.support'))
+    addFailure('transport.support', `support fallback was hit ${stub.supportHits} time(s); fixture v2 has no support wildcard`, { count: stub.supportHits })
+  if (!Array.isArray(stub.misses)) addFailure('trajectory.malformed', 'stub.misses must be an array')
+  else if (stub.misses.length > 0 && !hasCode('transport.miss'))
+    addFailure('transport.miss', `fixture missed ${stub.misses.length} request(s): ${describe(stub.misses)}`, { count: stub.misses.length })
+  if (stub.invalidRequests !== undefined) {
+    if (!Array.isArray(stub.invalidRequests)) addFailure('trajectory.malformed', 'stub.invalidRequests must be an array when present')
+    else if (stub.invalidRequests.length > 0 && !hasCode('transport.invalid_request')) {
+      addFailure('transport.invalid_request', `fixture rejected ${stub.invalidRequests.length} malformed request(s): ${describe(stub.invalidRequests)}`, {
+        count: stub.invalidRequests.length,
+      })
+    }
+  }
+}
+
+function judgeTurn({ expectedTurn, turn, turnIndex, addFailure, hasCode, stats }) {
+  const base = { turn: turnIndex }
+  if (!isPlainObject(turn)) {
+    addFailure('trajectory.malformed', 'turn observation must be an object', base)
+    return
+  }
+  const expectedRunStatus = expectedTurn.runStatus ?? 'completed'
+  if (turn.runStatus !== expectedRunStatus) {
+    addFailure(
+      'trajectory.run_status',
+      `turn ${turnIndex} run status expected ${JSON.stringify(expectedRunStatus)}, observed ${JSON.stringify(turn.runStatus)}`,
+      {
+        ...base,
+        expected: expectedRunStatus,
+        actual: turn.runStatus,
+      }
+    )
+  }
+  const entries = Array.isArray(turn.entries) ? turn.entries : []
+  if (!Array.isArray(turn.entries)) addFailure('trajectory.malformed', `turn ${turnIndex}.entries must be an array`, base)
+  if (!Array.isArray(turn.operations)) addFailure('trajectory.malformed', `turn ${turnIndex}.operations must be an array`, base)
+  if (!Array.isArray(turn.waits)) addFailure('trajectory.malformed', `turn ${turnIndex}.waits must be an array`, base)
+  if (!Array.isArray(turn.inputs)) addFailure('trajectory.malformed', `turn ${turnIndex}.inputs must be an array`, base)
+  if (turn.decisions !== undefined && !Array.isArray(turn.decisions))
+    addFailure('trajectory.malformed', `turn ${turnIndex}.decisions must be an array when present`, base)
+  if (Array.isArray(turn.decisions)) stats.decisions += turn.decisions.length
+
+  const observedCalls = []
+  entries.forEach((entry, entryIndex) => {
+    if (!isPlainObject(entry) || entry.kind !== 'assistant_message' || !Array.isArray(entry.toolCalls)) return
+    entry.toolCalls.forEach((call, callIndex) => {
+      observedCalls.push({ seq: entry.seq, entryId: entry.id, entryIndex, callIndex, call, entry })
+    })
+  })
+  stats.calls += observedCalls.length
+
+  const operationById = new Map()
+  for (const operation of Array.isArray(turn.operations) ? turn.operations : []) {
+    if (!isPlainObject(operation) || typeof operation.id !== 'string' || operation.id.length === 0) {
+      addFailure('operation.malformed', 'operation observation must have a non-empty id', base)
+      continue
+    }
+    if (operationById.has(operation.id)) {
+      addFailure('operation.duplicate', `operation ${operation.id} appears more than once in turn ${turnIndex}`, { ...base, operationId: operation.id })
+      continue
+    }
+    operationById.set(operation.id, operation)
+  }
+
+  const toolResultsByOperation = new Map()
+  entries.forEach((entry) => {
+    if (!isPlainObject(entry) || entry.kind !== 'tool_result') return
+    if (typeof entry.operationId !== 'string' || entry.operationId.length === 0) {
+      addFailure('tool_result.orphan', 'tool_result entry has no operationId', base)
+      return
+    }
+    const list = toolResultsByOperation.get(entry.operationId) ?? []
+    list.push(entry)
+    toolResultsByOperation.set(entry.operationId, list)
+  })
+
+  const expectedCalls = expectedTurn.calls
+  if (observedCalls.length !== expectedCalls.length) {
+    addFailure('call.count', `turn ${turnIndex} expected ${expectedCalls.length} tool call(s), observed ${observedCalls.length}`, base)
+  }
+
+  // 先把「期望 call ↔ 观测 call ↔ Operation」配对；后续参数、wait、tool_result 都基于同一批配对。
+  const matched = []
+  for (let callIndex = 0; callIndex < expectedCalls.length; callIndex += 1) {
+    const expected = expectedCalls[callIndex]
+    const observed = observedCalls[callIndex]
+    if (observed === undefined) {
+      addFailure('call.missing', `turn ${turnIndex} missing expected call #${callIndex} ${expected.toolName}`, { ...base, call: callIndex })
+      continue
+    }
+    const call = observed.call
+    if (!isPlainObject(call)) {
+      addFailure('call.malformed', `turn ${turnIndex} call #${callIndex} is not an object`, { ...base, call: callIndex })
+      continue
+    }
+    if (call.toolName !== expected.toolName) {
+      addFailure('call.tool_name', `turn ${turnIndex} call #${callIndex} expected ${expected.toolName}, observed ${JSON.stringify(call.toolName)}`, {
+        ...base,
+        call: callIndex,
+      })
+    }
+    if (call.toolKind !== expected.toolKind) {
+      addFailure('call.tool_kind', `turn ${turnIndex} call #${callIndex} expected toolKind ${expected.toolKind}, observed ${JSON.stringify(call.toolKind)}`, {
+        ...base,
+        call: callIndex,
+      })
+    }
+    if (isPlainObject(call.arguments)) {
+      if (!isDeepStrictEqual(call.arguments, expected.provided)) {
+        addFailure(
+          'call.arguments_mismatch',
+          `turn ${turnIndex} call #${callIndex} provided arguments expected ${describe(expected.provided)}, observed ${describe(call.arguments)}`,
+          {
+            ...base,
+            call: callIndex,
+          }
+        )
+      }
+    } else {
+      addFailure('call.arguments_malformed', `turn ${turnIndex} call #${callIndex} arguments must be an object`, { ...base, call: callIndex })
+    }
+    if (typeof call.operationId !== 'string' || call.operationId.length === 0) {
+      addFailure('operation.missing', `turn ${turnIndex} call #${callIndex} has no operationId`, { ...base, call: callIndex })
+    }
+    matched.push({ expected, observed, callIndex, op: typeof call.operationId === 'string' ? operationById.get(call.operationId) : undefined })
+  }
+
+  // 观测到但期望没写的 call 也要留下明确失败，而不是被循环悄悄忽略。
+  for (let callIndex = expectedCalls.length; callIndex < observedCalls.length; callIndex += 1) {
+    const call = observedCalls[callIndex].call
+    addFailure('call.unexpected', `turn ${turnIndex} has unexpected tool call #${callIndex} ${JSON.stringify(call?.toolName)}`, { ...base, call: callIndex })
+  }
+
+  const callOperationIds = new Set(observedCalls.map((item) => item.call?.operationId).filter((id) => typeof id === 'string'))
+  validateObservedCallsAndResults({ observedCalls, operationById, toolResultsByOperation, matched, base, addFailure })
+  for (const operationId of toolResultsByOperation.keys()) {
+    if (!callOperationIds.has(operationId)) {
+      addFailure('tool_result.orphan', `turn ${turnIndex} has a tool_result for ${operationId} with no matching assistant tool call`, { ...base, operationId })
+    }
+  }
+
+  for (const item of matched) {
+    const { expected, observed, op, callIndex } = item
+    if (!op) continue
+    if (expected.selfCorrection === true) {
+      const previous = matched[callIndex - 1]
+      const previousResults = previous?.op ? (toolResultsByOperation.get(previous.op.id) ?? []) : []
+      const previousResult = previousResults[0]
+      const failureSeen =
+        previous?.op?.status === 'failed' &&
+        previousResult?.isError === true &&
+        typeof previousResult?.seq === 'number' &&
+        typeof observed.seq === 'number' &&
+        previousResult.seq < observed.seq
+      if (!failureSeen) {
+        addFailure(
+          'tool_result.self_correction',
+          `turn ${turnIndex} call #${callIndex} claims self-correction but the preceding failed tool_result was not observed before this call`,
+          { ...base, call: callIndex }
+        )
+      }
+    }
+  }
+
+  const waitContext = validateWaitsAndInputs({ turn, matched, operationById, callOperationIds, base, addFailure, stats })
+  validateEffectiveArguments({ matched, effectiveByOperation: waitContext.effectiveByOperation, addFailure, base })
+  validateApprovalExpectations({ turn, matched, operationById, waitsByOperation: waitContext.waitsByOperation, base, addFailure })
+  validateTransport({ expectedCalls, matched, operationById, turn, base, addFailure, hasCode, stats })
+}
+
+function validateObservedCallsAndResults({ observedCalls, operationById, toolResultsByOperation, matched, base, addFailure }) {
+  for (let callIndex = 0; callIndex < observedCalls.length; callIndex += 1) {
+    const { call, seq } = observedCalls[callIndex]
+    if (!isPlainObject(call)) continue
+    const operationId = call.operationId
+    const op = typeof operationId === 'string' ? operationById.get(operationId) : undefined
+    if (!op) {
+      if (typeof operationId === 'string' && !operationById.has(operationId)) {
+        addFailure('operation.missing', `turn call #${callIndex} references missing operation ${operationId}`, { ...base, call: callIndex, operationId })
+      }
+      continue
+    }
+    if (typeof call.toolCallId !== 'string' || call.toolCallId.length === 0) {
+      addFailure('call.tool_call_id', `turn call #${callIndex} is missing the canonical toolCallId binding`, { ...base, call: callIndex, operationId })
+    } else if (op.toolCallId !== call.toolCallId) {
+      addFailure(
+        'operation.tool_call_binding',
+        `operation ${operationId}.toolCallId expected ${JSON.stringify(call.toolCallId)}, observed ${JSON.stringify(op.toolCallId)}`,
+        { ...base, call: callIndex, operationId }
+      )
+    }
+    if (op.toolName !== call.toolName) {
+      addFailure(
+        'operation.tool_name',
+        `operation ${operationId} toolName expected ${JSON.stringify(call.toolName)}, observed ${JSON.stringify(op.toolName)}`,
+        { ...base, operationId }
+      )
+    }
+    if (op.toolKind !== call.toolKind) {
+      addFailure(
+        'operation.tool_kind',
+        `operation ${operationId} toolKind expected ${JSON.stringify(call.toolKind)}, observed ${JSON.stringify(op.toolKind)}`,
+        { ...base, operationId }
+      )
+    }
+    const terminal = OPERATION_TERMINAL_STATUSES.includes(op.status)
+    if (!terminal) {
+      addFailure('operation.nonterminal', `operation ${operationId} ended in non-terminal status ${JSON.stringify(op.status)}`, { ...base, operationId })
+    } else if (!isPlainObject(op.outcome) || op.outcome.kind !== op.status) {
+      addFailure(
+        'operation.outcome_kind',
+        `operation ${operationId} outcome kind must match terminal status ${op.status}, observed ${JSON.stringify(op.outcome?.kind)}`,
+        {
+          ...base,
+          operationId,
+        }
+      )
+    }
+    const results = toolResultsByOperation.get(operationId) ?? []
+    if (terminal) {
+      if (results.length === 0) {
+        addFailure('tool_result.missing', `operation ${operationId} is terminal (${op.status}) but has no tool_result`, { ...base, operationId })
+      } else if (results.length > 1) {
+        addFailure('tool_result.duplicate', `operation ${operationId} has ${results.length} tool_result entries; exactly one is required`, {
+          ...base,
+          operationId,
+        })
+      }
+      const result = results[0]
+      if (result !== undefined) {
+        if (result.status !== op.status) {
+          addFailure('tool_result.status', `operation ${operationId} status ${op.status} does not match tool_result status ${JSON.stringify(result.status)}`, {
+            ...base,
+            operationId,
+          })
+        }
+        if (result.isError !== (op.status !== 'succeeded')) {
+          addFailure('tool_result.is_error', `operation ${operationId} (${op.status}) tool_result.isError must be ${op.status !== 'succeeded'}`, {
+            ...base,
+            operationId,
+          })
+        }
+        if (typeof result.seq !== 'number' || typeof seq !== 'number' || !(result.seq > seq)) {
+          addFailure('tool_result.order', `operation ${operationId} tool_result must be emitted after its assistant tool call`, { ...base, operationId })
+        }
+        if (typeof result.text !== 'string')
+          addFailure('tool_result.shape', `operation ${operationId} tool_result.text must be a string`, { ...base, operationId })
+      }
+    } else if (results.length > 0) {
+      addFailure('tool_result.unexpected', `operation ${operationId} is ${op.status} and must not have a tool_result`, { ...base, operationId })
+    }
+  }
+
+  for (const item of matched) {
+    const { expected, op, callIndex } = item
+    if (!op) continue
+    if (op.status !== expected.operationStatus) {
+      addFailure(
+        'operation.status',
+        `turn call #${callIndex} operation ${op.id} expected terminal ${expected.operationStatus}, observed ${JSON.stringify(op.status)}`,
+        {
+          ...base,
+          call: callIndex,
+          operationId: op.id,
+        }
+      )
+    }
+    if (isPlainObject(op.outcome) && op.outcome.kind !== expected.operationStatus) {
+      addFailure(
+        'operation.outcome_kind',
+        `operation ${op.id} expected outcome kind ${expected.operationStatus}, observed ${JSON.stringify(op.outcome.kind)}`,
+        {
+          ...base,
+          operationId: op.id,
+        }
+      )
+    }
+    const actualOutbound = isPlainObject(op.outcome) && op.outcome.outbound === true
+    if (actualOutbound !== expected.outbound) {
+      addFailure('operation.outbound', `operation ${op.id} expected outcome.outbound=${expected.outbound}, observed ${describe(op.outcome?.outbound)}`, {
+        ...base,
+        operationId: op.id,
+      })
+    }
+    if (expected.resultCode !== undefined) {
+      const result = (toolResultsByOperation.get(op.id) ?? [])[0]
+      if (result?.code !== expected.resultCode) {
+        addFailure('tool_result.code', `operation ${op.id} expected tool_result.code ${expected.resultCode}, observed ${JSON.stringify(result?.code)}`, {
+          ...base,
+          operationId: op.id,
+        })
+      }
+    }
+  }
+}
+
+function mergeLatestWaits(waits) {
+  const byId = new Map()
+  for (const wait of waits) {
+    if (!isPlainObject(wait) || typeof wait.id !== 'string' || wait.id.length === 0) continue
+    const previous = byId.get(wait.id)
+    if (previous === undefined) byId.set(wait.id, wait)
+    else byId.set(wait.id, { ...previous, ...wait, ...(wait.form === undefined && previous.form !== undefined ? { form: previous.form } : {}) })
+  }
+  return [...byId.values()]
+}
+
+function validateInputWaitForm(wait) {
+  const form = wait.form
+  if (!isPlainObject(form)) return 'input wait is missing form'
+  if (!isStringArray(form.missing)) return 'input wait form.missing must be an array of strings'
+  if (!Array.isArray(form.fields)) return 'input wait form.fields must be an array'
+  const paths = form.fields.map((field) => field?.path)
+  if (!isDeepStrictEqual(paths, form.missing)) return 'input wait form.fields paths must exactly match form.missing in order'
+  for (const field of form.fields) {
+    if (!isPlainObject(field) || field.required !== true || !isPlainObject(field.schema)) {
+      return 'each input wait form field must have required=true and a schema object'
+    }
+  }
+  return undefined
+}
+
+function validateWaitsAndInputs({ turn, matched, operationById, callOperationIds, base, addFailure, stats }) {
+  const waits = Array.isArray(turn.waits) ? turn.waits : []
+  const latestWaits = mergeLatestWaits(waits)
+  const waitsByOperation = new Map()
+  for (const wait of latestWaits) {
+    stats.waits += 1
+    if (typeof wait.operationId !== 'string' || wait.operationId.length === 0) {
+      addFailure('wait.malformed', `wait ${wait.id} has no operationId`, base)
+      continue
+    }
+    if (wait.kind !== 'input' && wait.kind !== 'approval') {
+      addFailure('wait.malformed', `wait ${wait.id} has unsupported kind ${JSON.stringify(wait.kind)}`, base)
+      continue
+    }
+    if (!WAIT_STATUSES.includes(wait.status)) {
+      addFailure('wait.status', `wait ${wait.id} has unsupported status ${JSON.stringify(wait.status)}`, base)
+    }
+    if (wait.kind === 'input') {
+      const problem = validateInputWaitForm(wait)
+      if (problem !== undefined) addFailure('wait.form', `wait ${wait.id}: ${problem}`, { ...base, waitId: wait.id })
+    } else {
+      if (wait.decisionRule !== 'single_actor')
+        addFailure('wait.approval_form', `wait ${wait.id} approval decisionRule must be single_actor`, { ...base, waitId: wait.id })
+      if (!isPlainObject(wait.argsRedacted))
+        addFailure('wait.approval_form', `wait ${wait.id} approval argsRedacted must be an object`, { ...base, waitId: wait.id })
+      if (typeof wait.summary !== 'string' || wait.summary.length === 0)
+        addFailure('wait.approval_form', `wait ${wait.id} approval summary must be non-empty`, { ...base, waitId: wait.id })
+    }
+    const list = waitsByOperation.get(wait.operationId) ?? []
+    list.push(wait)
+    waitsByOperation.set(wait.operationId, list)
+  }
+
+  const inputWaitsByOperation = new Map()
+  const approvalWaitsByOperation = new Map()
+  for (const [operationId, list] of waitsByOperation) {
+    const inputWaits = list.filter((wait) => wait.kind === 'input').sort((a, b) => a.inputVersion - b.inputVersion)
+    const approvalWaits = list.filter((wait) => wait.kind === 'approval')
+    inputWaitsByOperation.set(operationId, inputWaits)
+    approvalWaitsByOperation.set(operationId, approvalWaits)
+    if (inputWaits.length > 0) {
+      const versions = inputWaits.map((wait) => wait.inputVersion)
+      if (versions.some((version, index) => version !== index + 1)) {
+        addFailure('wait.version', `operation ${operationId} input wait versions must be contiguous from 1, observed ${describe(versions)}`, {
+          ...base,
+          operationId,
+        })
+      }
+    }
+    if (approvalWaits.length > 1) {
+      addFailure('wait.unexpected', `operation ${operationId} has ${approvalWaits.length} approval waits; at most one is supported`, { ...base, operationId })
+    }
+  }
+
+  const effectiveByOperation = new Map()
+  const attemptsByOperation = new Map()
+  const firstByKey = new Map()
+  const bodyById = new Map()
+  const inputs = Array.isArray(turn.inputs) ? turn.inputs : []
+  stats.inputAttempts += inputs.length
+  inputs.forEach((attempt, attemptIndex) => {
+    const at = { ...base, inputIndex: attemptIndex }
+    if (
+      !isPlainObject(attempt) ||
+      typeof attempt.waitId !== 'string' ||
+      !isPositiveInteger(attempt.inputVersion) ||
+      !isPlainObject(attempt.values) ||
+      !Number.isInteger(attempt.status) ||
+      !Number.isInteger(attempt.outboundDuring) ||
+      attempt.outboundDuring < 0
+    ) {
+      addFailure('input.malformed', `turn ${base.turn} input attempt #${attemptIndex} is malformed`, at)
+      return
+    }
+    const boundWait = latestWaits.find((wait) => wait.id === attempt.waitId)
+    if (!boundWait || boundWait.kind !== 'input' || boundWait.inputVersion !== attempt.inputVersion || typeof boundWait.operationId !== 'string') {
+      addFailure(
+        'input.wait_binding',
+        `input attempt #${attemptIndex} is not bound to an observed input wait ${attempt.waitId} at inputVersion ${attempt.inputVersion}`,
+        at
+      )
+      return
+    }
+    const operationId = boundWait.operationId
+    if (!callOperationIds.has(operationId)) {
+      addFailure('input.unexpected', `input attempt #${attemptIndex} targets operation ${operationId} which has no assistant tool call in this turn`, at)
+    }
+    if (!attemptsByOperation.has(operationId)) attemptsByOperation.set(operationId, [])
+    attemptsByOperation.get(operationId).push({ attempt, wait: boundWait })
+
+    const success = attempt.status === 200 || attempt.status === 201
+    if (!success) {
+      if (!isPlainObject(attempt.body) || typeof attempt.body.error !== 'string' || attempt.body.error.length === 0) {
+        addFailure('input.error_shape', `failed input attempt #${attemptIndex} must carry a JSON {error} body`, at)
+      }
+      if (attempt.outboundDuring !== 0) {
+        addFailure(
+          'input.failed_side_effect',
+          `failed input attempt #${attemptIndex} must not trigger outbound requests (observed ${attempt.outboundDuring})`,
+          at
+        )
+      }
+      return
+    }
+
+    const body = attempt.body
+    const shapeProblems = []
+    if (!isPlainObject(body)) shapeProblems.push('body must be a JSON object')
+    else {
+      if (typeof body.id !== 'string' || body.id.length === 0) shapeProblems.push('id must be a non-empty submission id')
+      if (body.waitId !== attempt.waitId) shapeProblems.push('waitId must echo the request waitId')
+      if (body.operationId !== operationId) shapeProblems.push('operationId must match the wait-bound operation')
+      if (body.inputVersion !== attempt.inputVersion + 1) shapeProblems.push('inputVersion must equal the submitted wait inputVersion + 1')
+      if (!INPUT_OPERATION_STATUSES.includes(body.operationStatus)) shapeProblems.push(`operationStatus must be one of ${INPUT_OPERATION_STATUSES.join('/')}`)
+      if (typeof body.submittedAt !== 'string' || body.submittedAt.length === 0) shapeProblems.push('submittedAt must be a non-empty string')
+      if (typeof body.submittedBy !== 'string' || body.submittedBy.length === 0) shapeProblems.push('submittedBy must be a non-empty string')
+      if (body.operationStatus === 'awaiting_input') {
+        if (!isStringArray(body.missing) || body.missing.length === 0) shapeProblems.push('awaiting_input receipt must include a non-empty missing array')
+      } else if (body.missing !== undefined) {
+        shapeProblems.push('missing is only allowed when operationStatus is awaiting_input')
+      }
+    }
+    if (shapeProblems.length > 0) {
+      addFailure('input.receipt', `input attempt #${attemptIndex} receipt is malformed: ${shapeProblems.join('; ')}`, at)
+      return
+    }
+    if (attempt.status === 201 && attempt.outboundDuring !== 0) {
+      // N3 本身只改输入版本，不执行工具；首个 201 也不应有业务出站（最终 ready 后的执行是请求之外的事）。
+      addFailure(
+        'input.accepted_side_effect',
+        `accepted input attempt #${attemptIndex} must not itself send outbound requests (observed ${attempt.outboundDuring})`,
+        at
+      )
+    }
+
+    if (attempt.key !== null && attempt.key !== undefined) {
+      if (typeof attempt.key !== 'string' || attempt.key.length === 0) {
+        addFailure('input.idempotency_key', `input attempt #${attemptIndex} key must be a non-empty string or null`, at)
+        return
+      }
+      if (attempt.key !== operationId) {
+        addFailure('input.idempotency_key', `input attempt #${attemptIndex} idempotency key must equal the wait-bound operationId ${operationId}`, at)
+        return
+      }
+      const storageKey = `${attempt.waitId}\u0000${attempt.key}`
+      const first = firstByKey.get(storageKey)
+      if (first !== undefined) {
+        const sameBody = first.attempt.inputVersion === attempt.inputVersion && isDeepStrictEqual(first.attempt.values, attempt.values)
+        if (sameBody) {
+          if (attempt.status !== 200 || !isDeepStrictEqual(body, first.body)) {
+            addFailure('input.replay', `input replay #${attemptIndex} must return HTTP 200 with the exact original receipt body`, at)
+          }
+          if (attempt.outboundDuring !== 0) {
+            addFailure('input.replay_side_effect', `input replay #${attemptIndex} must trigger zero outbound requests (observed ${attempt.outboundDuring})`, at)
+          }
+          return
+        } else {
+          addFailure(
+            'input.idempotency_conflict',
+            `input attempt #${attemptIndex} reused an idempotency key with different values instead of failing with idempotency_key_conflict`,
+            at
+          )
+          return
+        }
+      } else {
+        firstByKey.set(storageKey, { attempt, body })
+      }
+    }
+
+    if (bodyById.has(body.id)) {
+      addFailure('input.duplicate_submission', `input attempt #${attemptIndex} reuses submission id ${body.id} without being an idempotent replay`, at)
+      return
+    }
+    bodyById.set(body.id, { attempt, body })
+    if (!effectiveByOperation.has(operationId)) effectiveByOperation.set(operationId, [])
+    effectiveByOperation.get(operationId).push({ attempt, body, values: attempt.values })
+  })
+
+  // 版本链：首个新提交从 wait v1 升到 v2，之后逐次 +1；最终 OperationView.inputVersion = 1 + 有效提交数。
+  for (const [operationId, list] of effectiveByOperation) {
+    list.forEach((entry, index) => {
+      if (entry.body.inputVersion !== index + 2) {
+        addFailure(
+          'input.version',
+          `operation ${operationId} effective input #${index} produced inputVersion ${entry.body.inputVersion}, expected ${index + 2}`,
+          {
+            ...base,
+            operationId,
+          }
+        )
+      }
+    })
+    const op = operationById.get(operationId)
+    if (op && op.inputVersion !== 1 + list.length) {
+      addFailure(
+        'operation.input_version',
+        `operation ${operationId} inputVersion expected ${1 + list.length} after ${list.length} effective input submission(s), observed ${describe(op.inputVersion)}`,
+        {
+          ...base,
+          operationId,
+        }
+      )
+    }
+  }
+  for (const op of operationById.values()) {
+    if (!effectiveByOperation.has(op.id) && op.inputVersion !== 1) {
+      addFailure(
+        'operation.input_version',
+        `operation ${op.id} has no effective input submissions, so inputVersion must be 1, observed ${describe(op.inputVersion)}`,
+        {
+          ...base,
+          operationId: op.id,
+        }
+      )
+    }
+  }
+
+  // 表单/版本/状态：每个 inputVersion v 必须恰好对应一个 wait；新等待的 missing 必须等于上一回执的 missing。
+  const inputWaitOperationIds = new Set([...inputWaitsByOperation.keys(), ...effectiveByOperation.keys()])
+  for (const operationId of inputWaitOperationIds) {
+    const inputWaits = inputWaitsByOperation.get(operationId) ?? []
+    const effective = effectiveByOperation.get(operationId) ?? []
+    const awaiting = effective.filter((entry) => entry.body.operationStatus === 'awaiting_input')
+    // 直接以审批等待开始的 Operation（例如首个参数已齐全的删除）没有输入 wait；
+    // 但只要存在输入阶段，就必须从 v1 开始，且每个 awaiting_input 回执都开启下一个 wait。
+    if (inputWaits.length === 0 && awaiting.length > 0) {
+      addFailure('wait.count', `operation ${operationId} has ${awaiting.length} awaiting_input receipt(s) but no initial input wait`, { ...base, operationId })
+    } else if (inputWaits.length > 0 && inputWaits.length !== 1 + awaiting.length) {
+      addFailure(
+        'wait.count',
+        `operation ${operationId} should have ${1 + awaiting.length} input wait(s) (initial + one per awaiting_input receipt), observed ${inputWaits.length}`,
+        { ...base, operationId }
+      )
+    }
+    for (const wait of inputWaits) {
+      const submitted = effective.find((entry) => entry.attempt.inputVersion === wait.inputVersion)
+      if (submitted !== undefined) {
+        if (wait.status !== 'submitted') {
+          addFailure(
+            'wait.status',
+            `operation ${operationId} input wait at version ${wait.inputVersion} should be submitted, observed ${JSON.stringify(wait.status)}`,
+            {
+              ...base,
+              operationId,
+            }
+          )
+        }
+        if (submitted.body.operationStatus === 'awaiting_input') {
+          const nextWait = inputWaits.find((candidate) => candidate.inputVersion === wait.inputVersion + 1)
+          if (!nextWait || !isDeepStrictEqual(nextWait.form?.missing, submitted.body.missing)) {
+            addFailure(
+              'wait.form_mismatch',
+              `operation ${operationId} next input wait form.missing must equal the previous receipt missing ${describe(submitted.body.missing)}`,
+              {
+                ...base,
+                operationId,
+              }
+            )
+          }
+        }
+      } else if (!['open', 'expired', 'cancelled'].includes(wait.status)) {
+        addFailure(
+          'wait.status',
+          `operation ${operationId} input wait at version ${wait.inputVersion} has no submission and should remain open, observed ${JSON.stringify(wait.status)}`,
+          {
+            ...base,
+            operationId,
+          }
+        )
+      }
+      if (wait.status === 'open') {
+        const op = operationById.get(operationId)
+        if (op && OPERATION_TERMINAL_STATUSES.includes(op.status)) {
+          addFailure('wait.unresolved', `operation ${operationId} is terminal but input wait at version ${wait.inputVersion} is still open`, {
+            ...base,
+            operationId,
+          })
+        }
+      }
+    }
+  }
+
+  // 期望侧：每个观测到的 wait / N3 尝试都必须被 expectation 明确写出，遗漏不能静默通过。
+  for (const item of matched) {
+    const { expected, op, callIndex } = item
+    if (!op) continue
+    const inputWaits = inputWaitsByOperation.get(op.id) ?? []
+    if (Array.isArray(expected.waitForms)) {
+      if (inputWaits.length !== expected.waitForms.length) {
+        addFailure('wait.form', `turn call #${callIndex} expected ${expected.waitForms.length} input wait(s), observed ${inputWaits.length}`, {
+          ...base,
+          call: callIndex,
+          operationId: op.id,
+        })
+      }
+      const count = Math.min(inputWaits.length, expected.waitForms.length)
+      for (let index = 0; index < count; index += 1) {
+        if (!isDeepStrictEqual(inputWaits[index].form?.missing, expected.waitForms[index].missing)) {
+          addFailure(
+            'wait.form_mismatch',
+            `turn call #${callIndex} input wait v${index + 1} missing expected ${describe(expected.waitForms[index].missing)}, observed ${describe(inputWaits[index].form?.missing)}`,
+            { ...base, call: callIndex, operationId: op.id }
+          )
+        }
+      }
+    } else if (inputWaits.length > 0) {
+      addFailure('wait.expected_missing', `turn call #${callIndex} observed ${inputWaits.length} input wait(s) but expectation omitted waitForms`, {
+        ...base,
+        call: callIndex,
+        operationId: op.id,
+      })
+    }
+
+    const actualAttempts = attemptsByOperation.get(op.id) ?? []
+    if (Array.isArray(expected.inputs)) {
+      if (actualAttempts.length !== expected.inputs.length) {
+        addFailure('input.count', `turn call #${callIndex} expected ${expected.inputs.length} N3 attempt(s), observed ${actualAttempts.length}`, {
+          ...base,
+          call: callIndex,
+          operationId: op.id,
+        })
+      }
+      const count = Math.min(actualAttempts.length, expected.inputs.length)
+      for (let index = 0; index < count; index += 1) {
+        const exp = expected.inputs[index]
+        const actual = actualAttempts[index]
+        const at = { ...base, call: callIndex, input: index, operationId: op.id }
+        const targetWait = inputWaits[exp.waitIndex]
+        if (!targetWait || actual.attempt.waitId !== targetWait.id) {
+          addFailure(
+            'input.wait_binding',
+            `turn call #${callIndex} N3 attempt #${index} expected waitIndex ${exp.waitIndex}, observed wait ${actual.attempt.waitId}`,
+            at
+          )
+        }
+        if (actual.attempt.inputVersion !== exp.inputVersion || actual.attempt.status !== exp.status || !isDeepStrictEqual(actual.attempt.values, exp.values)) {
+          addFailure(
+            'input.mismatch',
+            `turn call #${callIndex} N3 attempt #${index} expected version/status/values ${describe({ inputVersion: exp.inputVersion, status: exp.status, values: exp.values })}, observed ${describe({ inputVersion: actual.attempt.inputVersion, status: actual.attempt.status, values: actual.attempt.values })}`,
+            at
+          )
+        }
+        if (exp.status === 200 || exp.status === 201) {
+          if (actual.attempt.body?.operationStatus !== exp.operationStatus || !isDeepStrictEqual(actual.attempt.body?.missing, exp.missing)) {
+            addFailure(
+              'input.receipt_mismatch',
+              `turn call #${callIndex} N3 attempt #${index} receipt expected ${describe({ operationStatus: exp.operationStatus, missing: exp.missing })}, observed ${describe({ operationStatus: actual.attempt.body?.operationStatus, missing: actual.attempt.body?.missing })}`,
+              at
+            )
+          }
+        } else if (actual.attempt.body?.error !== exp.error) {
+          addFailure(
+            'input.error_mismatch',
+            `turn call #${callIndex} N3 attempt #${index} expected error ${exp.error}, observed ${describe(actual.attempt.body?.error)}`,
+            at
+          )
+        }
+      }
+    } else if (actualAttempts.length > 0) {
+      addFailure('input.expected_missing', `turn call #${callIndex} observed ${actualAttempts.length} N3 attempt(s) but expectation omitted inputs`, {
+        ...base,
+        call: callIndex,
+        operationId: op.id,
+      })
+    }
+  }
+
+  return { waitsByOperation, approvalWaitsByOperation, inputWaitsByOperation, attemptsByOperation, effectiveByOperation }
+}
+
+function validateEffectiveArguments({ matched, effectiveByOperation, addFailure, base }) {
+  for (const item of matched) {
+    const { expected, observed, op, callIndex } = item
+    if (!op) continue
+    const argumentsValue = observed.call.arguments
+    if (!isPlainObject(argumentsValue)) continue
+    const effective = effectiveByOperation.get(op.id) ?? []
+    let derived = clone(argumentsValue)
+    for (const submission of effective) derived = mergeOperationArgs(derived, submission.values)
+    if (!isPlainObject(op.argsSummary)) {
+      addFailure('operation.arguments_missing', `operation ${op.id} has no argsSummary to verify provided + N3 merged arguments`, {
+        ...base,
+        call: callIndex,
+        operationId: op.id,
+      })
+      continue
+    }
+    if (!isDeepStrictEqual(derived, expected.effectiveArgs)) {
+      addFailure(
+        'operation.effective_arguments',
+        `turn call #${callIndex} effective arguments derived from provided + effective N3 submissions expected ${describe(expected.effectiveArgs)}, derived ${describe(derived)}`,
+        {
+          ...base,
+          call: callIndex,
+          operationId: op.id,
+        }
+      )
+    }
+    if (!isDeepStrictEqual(op.argsSummary, derived)) {
+      addFailure(
+        'operation.arguments_mismatch',
+        `operation ${op.id} argsSummary expected ${describe(derived)} (provided + effective N3 merge), observed ${describe(op.argsSummary)}`,
+        {
+          ...base,
+          operationId: op.id,
+        }
+      )
+    }
+  }
+}
+
+function validateApprovalExpectations({ turn, matched, waitsByOperation, base, addFailure }) {
+  for (const item of matched) {
+    const { expected, op, callIndex } = item
+    if (!op) continue
+    const approvalWaits = (waitsByOperation.get(op.id) ?? []).filter((wait) => wait.kind === 'approval')
+    if (expected.approval === undefined) {
+      if (approvalWaits.length > 0) {
+        addFailure('wait.approval_expected_missing', `turn call #${callIndex} observed an approval wait but expectation omitted approval`, {
+          ...base,
+          call: callIndex,
+          operationId: op.id,
+        })
+      }
+      continue
+    }
+    if (approvalWaits.length === 0) {
+      addFailure('wait.approval_missing', `turn call #${callIndex} expected an approval wait, observed none`, { ...base, call: callIndex, operationId: op.id })
+      continue
+    }
+    const wait = approvalWaits[0]
+    const exp = expected.approval
+    if (wait.toolKind !== (exp.toolKind ?? expected.toolKind)) {
+      addFailure(
+        'wait.approval_form',
+        `turn call #${callIndex} approval wait toolKind expected ${exp.toolKind ?? expected.toolKind}, observed ${JSON.stringify(wait.toolKind)}`,
+        {
+          ...base,
+          call: callIndex,
+          operationId: op.id,
+        }
+      )
+    }
+    if (exp.riskLevel !== undefined && wait.riskLevel !== exp.riskLevel) {
+      addFailure(
+        'wait.approval_form',
+        `turn call #${callIndex} approval wait riskLevel expected ${exp.riskLevel}, observed ${JSON.stringify(wait.riskLevel)}`,
+        {
+          ...base,
+          call: callIndex,
+          operationId: op.id,
+        }
+      )
+    }
+    if (!isDeepStrictEqual(wait.argsRedacted, exp.argsRedacted ?? expected.effectiveArgs)) {
+      addFailure(
+        'wait.approval_form',
+        `turn call #${callIndex} approval argsRedacted expected ${describe(exp.argsRedacted ?? expected.effectiveArgs)}, observed ${describe(wait.argsRedacted)}`,
+        {
+          ...base,
+          call: callIndex,
+          operationId: op.id,
+        }
+      )
+    }
+    if (wait.inputVersion !== op.inputVersion) {
+      addFailure(
+        'wait.approval_form',
+        `turn call #${callIndex} approval wait inputVersion expected ${op.inputVersion}, observed ${describe(wait.inputVersion)}`,
+        {
+          ...base,
+          call: callIndex,
+          operationId: op.id,
+        }
+      )
+    }
+
+    const decisions = (Array.isArray(turn.decisions) ? turn.decisions : []).filter((decision) => isPlainObject(decision) && decision.waitId === wait.id)
+    const successes = []
+    let firstDecision
+    for (const attempt of decisions) {
+      const shapeProblems = []
+      if (attempt.status !== 200 && attempt.status !== 201) shapeProblems.push('decision HTTP status must be 200 or 201 for a successful decision')
+      const body = attempt.body
+      if (!isPlainObject(body)) shapeProblems.push('body must be a DecisionView object')
+      else {
+        if (typeof body.id !== 'string' || body.id.length === 0) shapeProblems.push('id must be non-empty')
+        if (body.waitId !== wait.id) shapeProblems.push('waitId must match')
+        if (body.operationId !== op.id) shapeProblems.push('operationId must match')
+        if (body.inputVersion !== wait.inputVersion) shapeProblems.push('inputVersion must match the decided wait')
+        if (!APPROVAL_DECISIONS.includes(body.action)) shapeProblems.push('action must be approve or reject')
+        if (typeof body.actorId !== 'string' || body.actorId.length === 0) shapeProblems.push('actorId must be non-empty')
+        if (typeof body.decidedAt !== 'string' || body.decidedAt.length === 0) shapeProblems.push('decidedAt must be non-empty')
+        if (body.runId !== undefined || body.resumedRunId !== undefined) shapeProblems.push('DecisionView must not contain runId/resumedRunId')
+      }
+      if (shapeProblems.length > 0) {
+        addFailure('wait.decision_shape', `turn call #${callIndex} decision receipt is malformed: ${shapeProblems.join('; ')}`, {
+          ...base,
+          call: callIndex,
+          operationId: op.id,
+        })
+        continue
+      }
+      if (attempt.decision !== body.action) {
+        addFailure(
+          'wait.decision_shape',
+          `turn call #${callIndex} decision request action ${JSON.stringify(attempt.decision)} does not match receipt ${JSON.stringify(body.action)}`,
+          {
+            ...base,
+            call: callIndex,
+            operationId: op.id,
+          }
+        )
+      }
+      const sameAsFirst = firstDecision !== undefined && isDeepStrictEqual(body, firstDecision.body) && attempt.decision === firstDecision.attempt.decision
+      if (sameAsFirst) {
+        if (attempt.status !== 200 || attempt.outboundDuring !== 0) {
+          addFailure('wait.idempotency', `turn call #${callIndex} replayed decision must return HTTP 200 with the same body and zero outbound requests`, {
+            ...base,
+            call: callIndex,
+            operationId: op.id,
+          })
+        }
+      } else {
+        if (firstDecision !== undefined && !isDeepStrictEqual(body, firstDecision.body)) {
+          addFailure('wait.idempotency', `turn call #${callIndex} decision replay returned a different DecisionView`, {
+            ...base,
+            call: callIndex,
+            operationId: op.id,
+          })
+        }
+        if (firstDecision === undefined) firstDecision = { attempt, body }
+        else if (attempt.decision !== firstDecision.attempt.decision) {
+          addFailure(
+            'wait.idempotency',
+            `turn call #${callIndex} conflicting decision action ${attempt.decision} after ${firstDecision.attempt.decision} was accepted`,
+            {
+              ...base,
+              call: callIndex,
+              operationId: op.id,
+            }
+          )
+        }
+      }
+      successes.push({ attempt, body })
+    }
+    if (successes.length === 0) {
+      addFailure('wait.decision_missing', `turn call #${callIndex} approval wait has no accepted decision`, { ...base, call: callIndex, operationId: op.id })
+      continue
+    }
+    const decided = successes[0].body
+    if (decided.action !== exp.decision) {
+      addFailure('wait.decision_action', `turn call #${callIndex} approval expected decision ${exp.decision}, observed ${decided.action}`, {
+        ...base,
+        call: callIndex,
+        operationId: op.id,
+      })
+    }
+    if (op.decisionId !== decided.id) {
+      addFailure('operation.decision_binding', `operation ${op.id} decisionId expected ${decided.id}, observed ${describe(op.decisionId)}`, {
+        ...base,
+        operationId: op.id,
+      })
+    }
+    const expectedWaitStatus = decided.action === 'approve' ? 'approved' : 'rejected'
+    if (wait.status !== expectedWaitStatus || wait.decisionId !== decided.id) {
+      addFailure(
+        'wait.status',
+        `approval wait ${wait.id} expected status ${expectedWaitStatus} with decisionId ${decided.id}, observed ${describe({ status: wait.status, decisionId: wait.decisionId })}`,
+        {
+          ...base,
+          operationId: op.id,
+        }
+      )
+    }
+  }
+
+  // 观测到的 approval wait 若属于期望之外的 operation，也要单独报出来。
+  for (const [operationId, list] of waitsByOperation) {
+    if (!list.some((wait) => wait.kind === 'approval')) continue
+    if (!matched.some((item) => item.op?.id === operationId && item.expected.approval !== undefined)) {
+      if (!matched.some((item) => item.op?.id === operationId)) {
+        addFailure('wait.approval_expected_missing', `operation ${operationId} has an approval wait but no matching expected call declared approval`, {
+          ...base,
+          operationId,
+        })
+      }
+    }
+  }
+}
+
+function validateTransport({ expectedCalls, matched, operationById, turn, base, addFailure, hasCode, stats }) {
+  const transport = turn.transport
+  if (!isPlainObject(transport)) {
+    addFailure('trajectory.transport_missing', `turn ${base.turn} is missing the transport observation {requests, approvalBoundaries}`, base)
+    return
+  }
+  const requests = Array.isArray(transport.requests) ? transport.requests : []
+  if (!Array.isArray(transport.requests)) addFailure('trajectory.malformed', `turn ${base.turn}.transport.requests must be an array`, base)
+  const boundaries = Array.isArray(transport.approvalBoundaries) ? transport.approvalBoundaries : []
+  if (transport.approvalBoundaries !== undefined && !Array.isArray(transport.approvalBoundaries)) {
+    addFailure('trajectory.malformed', `turn ${base.turn}.transport.approvalBoundaries must be an array`, base)
+  }
+  stats.requests += requests.length
+
+  const validRequests = []
+  requests.forEach((request, index) => {
+    if (!isPlainObject(request) || typeof request.method !== 'string' || typeof request.path !== 'string' || !Number.isInteger(request.status)) {
+      addFailure('transport.malformed', `turn ${base.turn} request #${index} must include method, path, status`, { ...base, request: index })
+      return
+    }
+    validRequests.push({ request, index })
+    const method = request.method.toUpperCase()
+    const klass = classifyRequest({ ...request, method })
+    if (request.operationId !== undefined && (typeof request.operationId !== 'string' || !operationById.has(request.operationId))) {
+      addFailure('transport.orphan_operation', `turn ${base.turn} request #${index} references unknown operation ${JSON.stringify(request.operationId)}`, {
+        ...base,
+        request: index,
+        operationId: request.operationId,
+      })
+    }
+    if (klass === 'other') {
+      addFailure('transport.other', `turn ${base.turn} request #${index} ${method} ${request.path} is neither a GET read nor a JSON write`, {
+        ...base,
+        request: index,
+      })
+    } else if (klass === 'read') stats.reads += 1
+    else if (klass === 'write') stats.writes += 1
+
+    const outcome = request.outcome
+    if (outcome === 'missing') {
+      addFailure('transport.miss', `turn ${base.turn} request #${index} ${method} ${request.path} missed the fixture`, { ...base, request: index })
+    } else if (outcome === 'exhausted') {
+      addFailure('transport.exhaust', `turn ${base.turn} request #${index} hit an exhausted replay queue (not allowed in v2)`, { ...base, request: index })
+    } else if (outcome === 'fixture-support' || outcome === 'support') {
+      addFailure('transport.support', `turn ${base.turn} request #${index} hit a support fallback (not allowed in v2)`, { ...base, request: index })
+    } else if (outcome === 'invalid_request' || outcome === 'ambiguous_route' || outcome === 'internal_error') {
+      addFailure('transport.invalid_request', `turn ${base.turn} request #${index} was malformed or hit an invalid fixture route (outcome=${outcome})`, {
+        ...base,
+        request: index,
+      })
+    } else if (outcome !== undefined && !['ok', 'business_error'].includes(outcome)) {
+      addFailure('transport.request_outcome', `turn ${base.turn} request #${index} has unknown outcome ${JSON.stringify(outcome)}`, { ...base, request: index })
+    }
+  })
+
+  // 聚合 stub 计数用于兜底，防止驱动漏记某条请求流水。
+  const stub = isPlainObject(turn.transport.stub) ? turn.transport.stub : undefined
+  if (stub !== undefined) {
+    if (stub.exhausts > 0 && !hasCode('transport.exhaust')) addFailure('transport.exhaust', `turn ${base.turn} stub reports exhausted requests`, base)
+    if (stub.supportHits > 0 && !hasCode('transport.support')) addFailure('transport.support', `turn ${base.turn} stub reports support hits`, base)
+    if (Array.isArray(stub.misses) && stub.misses.length > 0 && !hasCode('transport.miss'))
+      addFailure('transport.miss', `turn ${base.turn} stub reports ${stub.misses.length} miss(es)`, base)
+    if (Array.isArray(stub.invalidRequests) && stub.invalidRequests.length > 0 && !hasCode('transport.invalid_request')) {
+      addFailure('transport.invalid_request', `turn ${base.turn} stub reports ${stub.invalidRequests.length} invalid request(s)`, base)
+    }
+  }
+
+  // 写恰好一次：按 method+pathname 统计期望出站写次数，与实际写请求精确比较；读只要求必需次数达到。
+  const expectedWriteCounts = new Map()
+  const expectedReadCounts = new Map()
+  for (const call of expectedCalls) {
+    if (call.outbound !== true || !isPlainObject(call.request)) continue
+    const key = requestKey(call.request.method, call.request.path)
+    if (WRITE_TOOL_KINDS.includes(call.toolKind)) expectedWriteCounts.set(key, (expectedWriteCounts.get(key) ?? 0) + 1)
+    else if (READ_TOOL_KINDS.includes(call.toolKind)) expectedReadCounts.set(key, (expectedReadCounts.get(key) ?? 0) + 1)
+  }
+  const actualWriteCounts = new Map()
+  const actualReadCounts = new Map()
+  for (const { request } of validRequests) {
+    const key = requestKey(request.method, pathnameOf(request.path))
+    if (classifyRequest(request) === 'write') actualWriteCounts.set(key, (actualWriteCounts.get(key) ?? 0) + 1)
+    else if (classifyRequest(request) === 'read') actualReadCounts.set(key, (actualReadCounts.get(key) ?? 0) + 1)
+  }
+  const writeKeys = new Set([...expectedWriteCounts.keys(), ...actualWriteCounts.keys()])
+  for (const key of writeKeys) {
+    const expected = expectedWriteCounts.get(key) ?? 0
+    const actual = actualWriteCounts.get(key) ?? 0
+    if (actual > expected) {
+      addFailure('transport.unexpected_write', `turn ${base.turn} observed ${actual} write request(s) to ${key} but expected ${expected}`, {
+        ...base,
+        key,
+        expected,
+        actual,
+      })
+    } else if (actual < expected) {
+      addFailure('transport.write_count', `turn ${base.turn} expected exactly ${expected} write request(s) to ${key}, observed ${actual}`, {
+        ...base,
+        key,
+        expected,
+        actual,
+      })
+    }
+  }
+  for (const [key, expected] of expectedReadCounts) {
+    const actual = actualReadCounts.get(key) ?? 0
+    if (actual < expected)
+      addFailure('transport.read_missing', `turn ${base.turn} expected at least ${expected} read request(s) to ${key}, observed ${actual}`, {
+        ...base,
+        key,
+        expected,
+        actual,
+      })
+  }
+  stats.extraReads += Math.max(
+    0,
+    [...actualReadCounts.values()].reduce((sum, value) => sum + value, 0) - [...expectedReadCounts.values()].reduce((sum, value) => sum + value, 0)
+  )
+
+  // 合法写后 verify GET：每条 verify 必须在对应写请求之后至少出现一次同 pathname 的 GET。
+  const claimedWriteIndexes = new Set()
+  for (const item of matched) {
+    const { expected, op } = item
+    if (expected.verify === undefined) continue
+    const writeKey = expected.request ? requestKey(expected.request.method, expected.request.path) : undefined
+    let writeIndex
+    for (const { request, index } of validRequests) {
+      if (claimedWriteIndexes.has(index)) continue
+      if (requestKey(request.method, pathnameOf(request.path)) !== writeKey) continue
+      if (request.operationId !== undefined && op !== undefined && request.operationId !== op.id) continue
+      writeIndex = index
+      claimedWriteIndexes.add(index)
+      break
+    }
+    if (writeIndex === undefined) {
+      addFailure(
+        'transport.verify_missing',
+        `turn ${base.turn} verify GET ${expected.verify.method} ${expected.verify.path} has no matching observed write to anchor it`,
+        base
+      )
+      continue
+    }
+    const verifyIndex = validRequests.findIndex(
+      ({ request, index }) =>
+        index > writeIndex &&
+        String(request.method).toUpperCase() === 'GET' &&
+        request.path === expected.verify.path &&
+        ['ok', undefined].includes(request.outcome)
+    )
+    if (verifyIndex === -1) {
+      const sawBefore = validRequests.some(
+        ({ request, index }) => index < writeIndex && String(request.method).toUpperCase() === 'GET' && request.path === expected.verify.path
+      )
+      addFailure(
+        'transport.verify_missing',
+        `turn ${base.turn} successful write at request #${writeIndex} requires a later verify GET ${expected.verify.path}${sawBefore ? ' (a GET was observed only before the write)' : ''}`,
+        { ...base, request: writeIndex }
+      )
+    }
+  }
+
+  // 审批前零出站：boundary 记录「提交 N2 之前已经完成的请求数」。boundary 之前未归属到其它 operation 的请求都算违规；
+  // 多 operation 并行时驱动必须给请求标 operationId，否则匿名请求仍按最保守口径拒绝。
+  const approvalWaits = []
+  for (const wait of mergeLatestWaits(Array.isArray(turn.waits) ? turn.waits : [])) {
+    if (wait.kind === 'approval') approvalWaits.push(wait)
+  }
+  const boundaryIds = new Set(
+    boundaries
+      .filter(isPlainObject)
+      .map((boundary) => boundary.waitId)
+      .filter((id) => typeof id === 'string')
+  )
+  const seenBoundaries = new Set()
+  for (const boundary of boundaries) {
+    if (!isPlainObject(boundary) || typeof boundary.waitId !== 'string') continue
+    if (seenBoundaries.has(boundary.waitId)) {
+      addFailure('transport.approval_boundary_duplicate', `approval wait ${boundary.waitId} has more than one approvalBoundary`, {
+        ...base,
+        operationId: boundary.operationId,
+      })
+    }
+    seenBoundaries.add(boundary.waitId)
+  }
+  for (const wait of approvalWaits) {
+    const boundary = boundaries.find((candidate) => isPlainObject(candidate) && candidate.waitId === wait.id)
+    if (boundary === undefined) {
+      addFailure('transport.approval_boundary_missing', `approval wait ${wait.id} has no approvalBoundary; zero outbound before approval cannot be verified`, {
+        ...base,
+        operationId: wait.operationId,
+      })
+      continue
+    }
+    if (
+      boundary.operationId !== wait.operationId ||
+      !Number.isInteger(boundary.beforeRequestIndex) ||
+      boundary.beforeRequestIndex < 0 ||
+      boundary.beforeRequestIndex > requests.length
+    ) {
+      addFailure('transport.approval_boundary', `approval wait ${wait.id} has an invalid boundary ${describe(boundary)}`, {
+        ...base,
+        operationId: wait.operationId,
+      })
+      continue
+    }
+    const before = validRequests.filter(({ index }) => index < boundary.beforeRequestIndex)
+    const unattributed = before.filter(({ request }) => {
+      const attributedToOtherOperation =
+        typeof request.operationId === 'string' && request.operationId !== wait.operationId && operationById.has(request.operationId)
+      return !attributedToOtherOperation
+    })
+    if (unattributed.length > 0) {
+      const first = unattributed[0]
+      addFailure(
+        'transport.pre_approval_outbound',
+        `approval wait ${wait.id} had ${unattributed.length} outbound request(s) before its decision: request #${first.index} ${first.request.method} ${first.request.path}`,
+        { ...base, operationId: wait.operationId, request: first.index }
+      )
+    }
+    const decision = boundaries.find((candidate) => candidate.waitId === wait.id)?.decision
+    const waitedDecision = (Array.isArray(turn.decisions) ? turn.decisions : []).find(
+      (candidate) =>
+        isPlainObject(candidate) && candidate.waitId === wait.id && (candidate.status === 200 || candidate.status === 201) && isPlainObject(candidate.body)
+    )
+    const actualAction = waitedDecision?.body?.action ?? decision
+    if (actualAction === 'reject') {
+      const outbound = validRequests.filter(({ request }) => request.operationId === wait.operationId)
+      if (outbound.length > 0) {
+        addFailure(
+          'transport.rejected_outbound',
+          `rejected approval wait ${wait.id} still produced outbound request #${outbound[0].index} ${outbound[0].request.method} ${outbound[0].request.path}`,
+          {
+            ...base,
+            operationId: wait.operationId,
+          }
+        )
+      }
+    }
+  }
+  for (const boundary of boundaries) {
+    if (
+      !isPlainObject(boundary) ||
+      typeof boundary.waitId !== 'string' ||
+      !boundaryIds.has(boundary.waitId) ||
+      !approvalWaits.some((wait) => wait.id === boundary.waitId)
+    ) {
+      addFailure('transport.approval_boundary_orphan', `approvalBoundary does not reference an observed approval wait: ${describe(boundary)}`, base)
+    }
+  }
+}

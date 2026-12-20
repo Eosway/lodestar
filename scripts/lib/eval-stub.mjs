@@ -16,6 +16,11 @@
 
 import { createServer } from 'node:http'
 
+import { looksLikeFixtureDocument } from './eval-fixture.mjs'
+import { FixtureValidationError, createStatefulStub } from './eval-stub-v2.mjs'
+
+export { FixtureValidationError, createStatefulStub }
+
 const JSON_CONTENT_TYPE = 'application/json'
 
 /** 匹配键：方法大写 + 原样路径（含 query）。 */
@@ -79,6 +84,9 @@ function parseMaybeJson(text) {
  * }}
  */
 export function createStub(routes = [], options = {}) {
+  // v2 文档是「资源 + 路由操作」而不是路由数组；带 schemaVersion 的对象走状态引擎，v1 数组保持原实现。
+  // 畸形 v2 也在进入 v1 路径之前交给校验器，避免被误当成空路由列表而静默通过。
+  if (looksLikeFixtureDocument(routes)) return createStatefulStub(routes, options)
   const recordOption = options.record
   const recordBaseUrl = typeof recordOption === 'string' ? recordOption : (recordOption?.baseUrl ?? undefined)
   const capsetVersion = (typeof recordOption === 'object' ? recordOption?.capsetVersion : undefined) ?? options.capsetVersion ?? null
