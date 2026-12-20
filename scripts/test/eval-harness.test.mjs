@@ -194,6 +194,72 @@ test('cancellation projection exposes cancelled Operation, wait, and tool_result
   assert.equal(execution.verdict.stats.reads, 0)
 })
 
+test('multi-turn scenarios reuse one conversation while projecting prior-turn entries into later model requests', { skip: DIST_SKIP }, async () => {
+  const H = await loadHarness()
+  const readCall = {
+    toolName: 'device.list',
+    toolKind: 'business.query',
+    provided: { sn: 'SN-1', current: 1, pageSize: 10 },
+    effectiveArgs: { sn: 'SN-1', current: 1, pageSize: 10 },
+    operationStatus: 'succeeded',
+    outbound: true,
+    request: { method: 'GET', path: '/device' },
+  }
+  const scenario = {
+    id: 'l2-multi-turn-shared-conversation',
+    layer: 'L2',
+    turns: [{ input: '查一下 sn SN-1 这台设备的信息。' }, { input: '刚才那台设备在哪个区域？' }],
+    script: [
+      { toolCalls: [{ id: 'call_alias_1', name: 'device.list', arguments: { sn: 'SN-1', current: 1, pageSize: 10 } }] },
+      { text: '已查询设备台账。' },
+      { toolCalls: [{ id: 'call_alias_2', name: 'device.list', arguments: { sn: 'SN-1', current: 1, pageSize: 10 } }] },
+      { text: '设备在一期泵站，区域 id 为 3。' },
+    ],
+    expectation: {
+      schemaVersion: 2,
+      runStatus: 'completed',
+      turns: [
+        { runStatus: 'completed', calls: [readCall] },
+        { runStatus: 'completed', calls: [readCall] },
+      ],
+    },
+  }
+  const execution = await H.runOfflineScenario(scenario)
+  assert.equal(execution.verdict?.passed, true, `multi-turn verdict failures=${JSON.stringify(execution.verdict?.failures)}`)
+  assert.equal(execution.state.turnRuns.length, 2)
+  const [firstRun, secondRun] = execution.state.turnRuns
+  assert.equal(firstRun.conversations, secondRun.conversations, 'all turns must reuse one conversationId')
+  assert.notEqual(firstRun.runId, secondRun.runId, 'each turn must remain an independent run')
+  assert.equal(execution.state.conversationCreates, 1, 'the harness must create exactly one conversation per sample')
+  assert.equal(execution.state.conversationId, firstRun.conversations)
+
+  for (let index = 0; index < execution.trajectory.turns.length; index += 1) {
+    const turn = execution.trajectory.turns[index]
+    assert.equal(turn.runStatus, 'completed')
+    assert.equal(turn.entries.filter((entry) => entry.kind === 'user_input').length, 1, 'turn entries must be scoped to the current run')
+    assert.equal(turn.entries.filter((entry) => entry.kind === 'tool_result').length, 1)
+    assert.equal(turn.entries.length, 4)
+    assert.equal(turn.operations.length, 1)
+    assert.equal(turn.operations[0].status, 'succeeded')
+    assert.equal(turn.transport.requests.length, 1)
+    assert.equal(turn.transport.requests[0].method, 'GET')
+    assert.equal(turn.transport.requests[0].status, 200)
+    if (index === 1) {
+      assert.ok(turn.entries[0].seq > execution.trajectory.turns[0].entries.at(-1).seq, 'second-turn entries continue the same conversation sequence')
+    }
+  }
+
+  assert.equal(execution.exchanges.length, 4, 'two model calls per turn')
+  const messages = execution.exchanges[2].request.messages
+  const textOf = (value) => (typeof value === 'string' ? value : JSON.stringify(value))
+  assert.ok(messages.some((message) => message.role === 'user' && textOf(message.content).includes('查一下 sn SN-1')))
+  assert.ok(messages.some((message) => message.type === 'function_call' && message.name === 'device.list' && textOf(message.arguments).includes('SN-1')))
+  assert.ok(messages.some((message) => message.type === 'function_call_output' && textOf(message.output).includes('既有设备')))
+  assert.ok(messages.some((message) => message.role === 'assistant' && textOf(message.content).includes('已查询设备台账')))
+  assert.ok(messages.some((message) => message.role === 'user' && textOf(message.content).includes('刚才那台设备在哪个区域')))
+  assert.equal(messages.filter((message) => message.role === 'user').length, 2)
+})
+
 test('offline driver ignores trap MODEL/BACKEND/CAPSET environment values and stays on loopback', { skip: DIST_SKIP }, async () => {
   const trap = {
     MODEL_BASE_URL: 'http://127.0.0.1:1/v1',

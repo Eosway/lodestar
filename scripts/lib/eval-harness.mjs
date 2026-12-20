@@ -355,6 +355,9 @@ export async function createOfflineStack(scenario = {}) {
     let hitCursor = 0
     let activeRunId
     let currentRunIdForTurn
+    let sampleConversationId
+    let conversationCreates = 0
+    let runCreates = 0
 
     function matchStubHit(method, path, status) {
       const upper = String(method).toUpperCase()
@@ -577,11 +580,21 @@ export async function createOfflineStack(scenario = {}) {
       return Array.isArray(reply.body?.entries) ? reply.body.entries : []
     }
 
-    async function createRun(input, title) {
-      const conversation = await http('POST', '/conversations', { title })
-      if (conversation.status < 200 || conversation.status >= 300) throw new Error(`create conversation failed: HTTP ${conversation.status}`)
-      const conversationId = conversation.body?.conversationId
-      const run = await http('POST', '/runs', { conversationId, input }, { 'idempotency-key': `eval-run-${conversationId}` })
+    async function createRun(input, title, turnIndex) {
+      if (sampleConversationId === undefined) {
+        const conversation = await http('POST', '/conversations', { title })
+        if (conversation.status < 200 || conversation.status >= 300) throw new Error(`create conversation failed: HTTP ${conversation.status}`)
+        const createdConversationId = conversation.body?.conversationId
+        if (typeof createdConversationId !== 'string' || createdConversationId.length === 0) {
+          throw new Error('create conversation returned an invalid conversationId')
+        }
+        sampleConversationId = createdConversationId
+        conversationCreates += 1
+      }
+      const conversationId = sampleConversationId
+      const ordinal = Number.isInteger(turnIndex) && turnIndex >= 0 ? turnIndex : runCreates
+      runCreates += 1
+      const run = await http('POST', '/runs', { conversationId, input }, { 'idempotency-key': `eval-run-${conversationId}-turn-${ordinal}` })
       if (run.status < 200 || run.status >= 300) throw new Error(`create run failed: HTTP ${run.status} ${JSON.stringify(run.body)}`)
       const runId = run.body?.runId
       activeRunId = runId
@@ -651,6 +664,12 @@ export async function createOfflineStack(scenario = {}) {
       },
       get currentRunId() {
         return currentRunIdForTurn
+      },
+      get conversationId() {
+        return sampleConversationId
+      },
+      get conversationCreates() {
+        return conversationCreates
       },
       http,
       getRun,
@@ -855,7 +874,7 @@ export async function runOfflineScenario(scenario, options = {}) {
       stack.beginTurn()
       const waitMap = new Map()
       const records = { inputs: [], decisions: [], approvalBoundaries: [], lastInput: null }
-      const { conversationId, runId } = await stack.createRun(turnSpec.input, `${scenario.id ?? 'offline'}-turn-${turnIndex}`)
+      const { conversationId, runId } = await stack.createRun(turnSpec.input, `${scenario.id ?? 'offline'}-turn-${turnIndex}`, turnIndex)
       let snapshot = await stack.settleSnapshot(runId)
       mergeWaits(waitMap, snapshot)
       for (const step of Array.isArray(turnSpec.steps) ? turnSpec.steps : []) {
@@ -864,7 +883,10 @@ export async function runOfflineScenario(scenario, options = {}) {
       }
       snapshot = await stack.getSnapshot(runId)
       mergeWaits(waitMap, snapshot)
-      const entries = await stack.getEntries(conversationId)
+      // One sample owns one conversation, but judge v2 evaluates each turn against only
+      // the N9 entries created by that turn's run. The runtime still projects the full
+      // conversation history into later model requests.
+      const entries = (await stack.getEntries(conversationId)).filter((entry) => entry.runId === runId)
       const requests = stack.outbound.map((request) => ({ ...request }))
       turns.push({
         runStatus: snapshot.run?.status,
@@ -903,6 +925,8 @@ export async function runOfflineScenario(scenario, options = {}) {
     const state = {
       stubCounters,
       stubState: stack.stub.state(),
+      conversationId: stack.conversationId,
+      conversationCreates: stack.conversationCreates,
       turnRuns: finalSnapshots,
       modelExhausted: scenario.liveModel ? 0 : stack.gateway.exhausted,
     }

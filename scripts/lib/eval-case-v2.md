@@ -107,7 +107,7 @@ node scripts/eval.mjs cases-v2 --cases scripts/test/fixtures/eval-case-v2/cases 
 
 `runSuiteV2({ casesDir, fixturesDir?, only?, capsetDir?, evidenceRoot?, modelId?, script? })`：只跑 `schemaVersion: 2` 文档；v1 文档被跳过并计入 `skipped`。`runCaseV2(caseSpec, options)` 在真正执行时才动态 `import('./eval-harness.mjs')`，因此无 dist 的 clean clone 下 lint/测试模块加载不受影响。默认脚本 `scriptFromExpectation(expectation)` 把每轮 `calls[].provided` 翻译为唯一一次 Responses toolCalls，并在非 waiting 轮追加一条 text 完成响应；`options.script` 可覆盖（用于负向轨迹测试）。
 
-每轮 `runOfflineScenario` 使用 `stack.beginTurn()` 新建独立 conversation/run（与 P1 harness 矩阵一致），因此多个 input turns 在离线 scripted 模式下是**独立 run 的逐轮判定**，不模拟同一会话的上下文续接；这是 L2 离线生命周期冒烟的已知边界。返回结果包含 `verdict/trajectory/state/exchanges/meta`，`state.stubState.resources` 可用于断言写后资源与拒绝/取消后的零变更。
+多轮 case 的每个样本只创建一个产品会话：`runOfflineScenario` 首次 turn 创建 conversation，后续 turns 通过 `POST /runs` 复用同一 `conversationId`，每轮仍是独立 run 并按轮独立判分；运行时把此前轮的 N9 条目投影进后续模型请求，stateful stub 的状态/资源跨轮累计。为避免把旧轮历史误当成本轮观测，`trajectory.turns[].entries` 按当前 `runId` 过滤，仅包含本轮条目。返回结果包含 `verdict/trajectory/state/exchanges/meta`，`state.turnRuns` 可确认所有轮共享同一会话，`state.conversationId`/`state.conversationCreates` 用于确认每样本只创建一次会话，`state.stubState.resources` 可用于断言写后资源与拒绝/取消后的零变更。
 
 ## P2-b1 资产可直接采用的字段
 

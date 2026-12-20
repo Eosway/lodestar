@@ -86,7 +86,7 @@
 - N3 输入提交保留三次真实 HTTP 观测（400 非法提交、201 接受、200 幂等重放），`key` 为 `Idempotency-Key`（等于 `operationId`），`outboundDuring` 取提交前后的 transport 请求数差。
 - N2 决定保留 `waitId/operationId/decision/status/body/outboundDuring`，`approvalBoundaries.beforeRequestIndex` 是提交决定前已完成的真实出站请求数（合法生命周期为 0）。
 - `transport.requests[]` 带真实 `operationId`（store 中 `dispatching` 的 Operation），方法/路径/状态/outcome 来自真实 transport 与 stub hit；judge 据此判审批前出站、写次数、只读复核与 verify。
-- 多轮场景：`scenario.turns = [{input, steps}]` 每轮独立驱动并追加到 `turns[]`；单轮可使用 `scenario.input` + `scenario.steps`。
+- 多轮场景：`scenario.turns = [{input, steps}]`。每个场景（样本）只创建**一个**产品会话并缓存其 `conversationId`，所有轮次复用该会话；每轮仍是独立 run（每轮单独调用 `POST /runs`，使用按轮唯一的 idempotency key，并在上一轮 settle 后再创建下一轮）。运行时会把同一会话的历史条目投影进后续模型请求，stateful stub 资源跨轮累计不重置；`trajectory.turns[]` 的 `entries` 则按当前 `runId` 过滤，只保留本轮 N9 条目供 judge v2 逐轮判定。`state.turnRuns[]` 记录各轮 `{runStatus, conversations: conversationId, runId}`，`state.conversationId` 与 `state.conversationCreates`（合法样本应为 1）用于确认没有重复创建会话。单轮可使用 `scenario.input` + `scenario.steps`。
 
 ## 3. L1/L2 离线矩阵
 
