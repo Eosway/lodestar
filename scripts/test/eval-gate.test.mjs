@@ -24,6 +24,7 @@ import {
   evaluateNaturalGateAssertions,
   finalizeNaturalGateRun,
   gateAttemptsForMode,
+  listenLoopbackHttpServer,
   loadNaturalGateRoutes,
   modelResponseToolCalls,
   parseModelResponseText,
@@ -448,7 +449,7 @@ test('G9 记录型模型网关：转发真实字节不变、捕获 allowlist 响
       response.end()
     })
   })
-  await new Promise((resolveListen) => upstream.listen(0, '127.0.0.1', resolveListen))
+  await listenLoopbackHttpServer(upstream)
   t.after(() => new Promise((resolveClose) => upstream.close(resolveClose)))
   const upstreamPort = upstream.address().port
   const gateway = await startRecordingModelGateway({ upstreamBaseUrl: `http://127.0.0.1:${upstreamPort}/v1`, timeoutMs: 5000 })
@@ -538,7 +539,7 @@ test('G10 网关 5xx 标为 infra；runSuite 对 gate 固定 fast 3 / full 5 采
     response.writeHead(503, { 'content-type': 'application/json' })
     response.end(JSON.stringify({ error: 'overloaded' }))
   })
-  await new Promise((resolveListen) => failing.listen(0, '127.0.0.1', resolveListen))
+  await listenLoopbackHttpServer(failing)
   t.after(() => new Promise((resolveClose) => failing.close(resolveClose)))
   const port = failing.address().port
   const gateway = await startRecordingModelGateway({ upstreamBaseUrl: `http://127.0.0.1:${port}/v1`, timeoutMs: 3000 })
@@ -862,10 +863,7 @@ async function createFakeNaturalServer(t, caseSpec, options = {}) {
       return send(404, { error: 'not_found' })
     })
   })
-  await new Promise((resolve, reject) => {
-    server.once('error', reject)
-    server.listen(0, '127.0.0.1', resolve)
-  })
+  await listenLoopbackHttpServer(server)
   t.after(() => new Promise((resolve) => server.close(resolve)))
   const address = server.address()
   const baseUrl = `http://127.0.0.1:${address.port}`
@@ -1041,7 +1039,7 @@ test('G14 recording gateway captures Responses API SSE tool calls in allowlisted
       )
     })
   })
-  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve))
+  await listenLoopbackHttpServer(upstream)
   t.after(() => new Promise((resolve) => upstream.close(resolve)))
   const upstreamUrl = `http://127.0.0.1:${upstream.address().port}`
   const gateway = await startRecordingModelGateway({ upstreamBaseUrl: upstreamUrl })

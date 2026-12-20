@@ -16,13 +16,13 @@
 
 import { spawn, spawnSync } from 'node:child_process'
 import { randomBytes, randomUUID } from 'node:crypto'
-import { createServer } from 'node:net'
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
 
 import { createStub } from './eval-stub.mjs'
 import { prepareFixtureDocument } from './eval-fixture.mjs'
+import { findSafeLoopbackPort } from './eval-loopback.mjs'
 
 /** Runtime RunStatus 六值；终态三值（`waiting` 不是终态）。 */
 export const RUN_STATUSES = ['queued', 'running', 'waiting', 'completed', 'failed', 'cancelled']
@@ -148,16 +148,9 @@ export function needsBuild({ root, entry = 'apps/server/dist/main.js', srcDir = 
   return false
 }
 
-/** 让内核自己挑一个空闲端口：先 listen(0) 再立刻关掉，避免与并发 case 抢同一个号。 */
+/** 让内核挑一个空闲且不会触发 Node fetch WHATWG bad-port 拒绝的本地端口。 */
 export async function freePort() {
-  const probe = createServer()
-  await new Promise((done, fail) => {
-    probe.once('error', fail)
-    probe.listen(0, '127.0.0.1', done)
-  })
-  const { port } = probe.address()
-  await new Promise((done) => probe.close(done))
-  return port
+  return findSafeLoopbackPort()
 }
 
 /** header 身份模式的三件套；测试假内核会校验缺一即 401。 */

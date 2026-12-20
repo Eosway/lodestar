@@ -15,6 +15,7 @@ import { createServer } from 'node:http'
 import { isDeepStrictEqual } from 'node:util'
 
 import { FixtureValidationError, coerceFixtureScalar, isPlainObject, normalizeFixtureV2 } from './eval-fixture.mjs'
+import { listenLoopbackHttpServer } from './eval-loopback.mjs'
 
 const JSON_CONTENT_TYPE = 'application/json'
 const WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
@@ -503,10 +504,7 @@ export function createStatefulStub(document, options = {}) {
     writeJson(res, result.status, result.body)
   })
 
-  const listening = new Promise((resolve, reject) => {
-    server.once('error', reject)
-    server.listen(0, '127.0.0.1', () => resolve(server.address()))
-  })
+  const listening = listenLoopbackHttpServer(server)
 
   return {
     get url() {

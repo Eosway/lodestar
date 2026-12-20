@@ -30,6 +30,7 @@ import {
   createSelftestReportTag,
   removeIsolatedSelftestReport,
 } from '../lib/eval-runner.mjs'
+import { listenLoopbackHttpServer } from '../lib/eval-loopback.mjs'
 
 const ROOT = resolve(fileURLToPath(new URL('../..', import.meta.url)))
 
@@ -143,10 +144,7 @@ async function startInputVersionKernel(t, { returnedInputVersion }) {
       send(404, { error: 'not_found' })
     })
   })
-  await new Promise((resolve, reject) => {
-    server.once('error', reject)
-    server.listen(0, '127.0.0.1', resolve)
-  })
+  await listenLoopbackHttpServer(server)
   t.after(() => new Promise((resolve) => server.close(resolve)))
   const address = server.address()
   return `http://127.0.0.1:${address.port}`
@@ -335,7 +333,7 @@ test('waitForReady：N1 探测要求 404 且 error=run_not_found 才就绪', asy
     response.writeHead(404, { 'content-type': 'application/json' })
     response.end(JSON.stringify({ error: 'run_not_found' }))
   })
-  await new Promise((resolveListen) => server.listen(0, '127.0.0.1', resolveListen))
+  await listenLoopbackHttpServer(server)
   t.after(() => new Promise((resolveClose) => server.close(resolveClose)))
   const address = server.address()
   const ready = await waitForReady({ baseUrl: `http://127.0.0.1:${address.port}`, timeoutMs: 1000, intervalMs: 20 })

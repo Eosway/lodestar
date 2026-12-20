@@ -15,6 +15,7 @@ import { fileURLToPath } from 'node:url'
 import { compose, openRuntimeStore } from '../../apps/server/dist/index.js'
 import { createFetchTransport } from '../../packages/lodestar-runtime/dist/index.js'
 import { loadCapset } from '../../packages/lodestar-runtime/dist/node/index.js'
+import { findSafeLoopbackPort, isFetchBlockedPort, listenLoopbackHttpServer } from './eval-loopback.mjs'
 import { createStatefulStub } from './eval-stub-v2.mjs'
 import { judgeV2 } from './eval-judge.mjs'
 import {
@@ -180,10 +181,7 @@ export function createScriptedModelEndpoint(script = [], options = {}) {
       return exhausted
     },
     async start() {
-      await new Promise((resolveListen, rejectListen) => {
-        server.once('error', rejectListen)
-        server.listen(0, '127.0.0.1', resolveListen)
-      })
+      await listenLoopbackHttpServer(server)
       return this
     },
     get port() {
@@ -289,6 +287,22 @@ function requestPathWithQuery(path, query) {
   return text.length > 0 ? `${path}?${text}` : path
 }
 
+async function createFetchSafeStatefulStub(fixtureDocument) {
+  for (let attempt = 0; attempt < 64; attempt += 1) {
+    const candidate = createStatefulStub(fixtureDocument)
+    try {
+      await candidate.ready
+      const port = Number(new URL(candidate.url).port)
+      if (!isFetchBlockedPort(port)) return candidate
+    } catch (error) {
+      await candidate.close()
+      throw error
+    }
+    await candidate.close()
+  }
+  throw new Error('could not bind fixture stub on a loopback port outside the WHATWG fetch blocked-port list')
+}
+
 /**
  * 启动离线回环栈。所有端口随机绑定 127.0.0.1；不读 process.env。
  */
@@ -307,13 +321,14 @@ export async function createOfflineStack(scenario = {}) {
   const permissions = scenario.permissions ?? ['device:read', 'device:write']
   const gatewaysSecrets = [confirmationSecret, backendToken, modelApiKey, ...(scenario.evidenceSecrets ?? [])]
 
-  const stub = createStatefulStub(fixtureDocument)
-  await stub.ready
+  let stub
   let gateway
   let composed
   let store
-  const tmpDir = mkdtempSync(join(tmpdir(), 'lodestar-eval-harness-'))
+  let tmpDir
   try {
+    stub = await createFetchSafeStatefulStub(fixtureDocument)
+    tmpDir = mkdtempSync(join(tmpdir(), 'lodestar-eval-harness-'))
     if (liveModel) {
       // The live recording gateway is owned by the caller (eval-l3-live) so it can
       // project exchanges after the stack has closed. Expose it through the same
@@ -493,8 +508,17 @@ export async function createOfflineStack(scenario = {}) {
       },
     })
 
-    await composed.app.listen({ host: '127.0.0.1', port: 0 })
-    const address = composed.app.server.address()
+    let address
+    for (let attempt = 0; attempt < 16 && !address; attempt += 1) {
+      const port = await findSafeLoopbackPort()
+      try {
+        await composed.app.listen({ host: '127.0.0.1', port })
+        address = composed.app.server.address()
+      } catch (error) {
+        if (error?.code !== 'EADDRINUSE') throw error
+      }
+    }
+    if (!address || isFetchBlockedPort(address.port)) throw new Error('offline server failed to bind a fetch-safe loopback port')
     const port = address && typeof address === 'object' ? address.port : undefined
     const base = `http://127.0.0.1:${port}`
     const actorHeaders = buildActorHeaders(permissions)
@@ -646,11 +670,11 @@ export async function createOfflineStack(scenario = {}) {
       /* ignore cleanup error while rethrowing the original */
     }
     try {
-      await stub.close()
+      await stub?.close?.()
     } catch {
       /* ignore cleanup error while rethrowing the original */
     }
-    rmSync(tmpDir, { recursive: true, force: true })
+    if (tmpDir) rmSync(tmpDir, { recursive: true, force: true })
     throw error
   }
 }

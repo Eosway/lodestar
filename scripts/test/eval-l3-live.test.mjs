@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
+import { createServer as createNetServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -24,7 +25,7 @@ import {
   validateLiveModelConfig,
 } from '../lib/eval-l3-live.mjs'
 import { scriptFromExpectation } from '../lib/eval-case-v2.mjs'
-import { startRecordingModelGateway } from '../lib/eval-gate.mjs'
+import { FETCH_BLOCKED_PORTS, findSafeLoopbackPort, isFetchBlockedPort, listenLoopbackHttpServer, startRecordingModelGateway } from '../lib/eval-gate.mjs'
 
 const REPO_ROOT = fileURLToPath(new URL('../..', import.meta.url))
 const EVAL_CLI = join(REPO_ROOT, 'scripts', 'eval.mjs')
@@ -459,10 +460,11 @@ test('recording gateway flags HTTP 200 empty, garbage, malformed JSON, and empty
       res.end(item.body)
     })
   })
-  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve))
+  await listenLoopbackHttpServer(upstream)
   t.after(() => new Promise((resolve) => upstream.close(resolve)))
   const gateway = await startRecordingModelGateway({ upstreamBaseUrl: `http://127.0.0.1:${upstream.address().port}/v1`, timeoutMs: 5000 })
   t.after(() => gateway.close())
+  assert.equal(isFetchBlockedPort(Number(new URL(gateway.url).port)), false)
   for (let requestIndex = 0; requestIndex < upstreamBodies.length; requestIndex += 1) {
     const response = await fetch(`${gateway.url}/responses`, {
       method: 'POST',
@@ -493,6 +495,43 @@ test('recording gateway flags HTTP 200 empty, garbage, malformed JSON, and empty
   assert.equal(classifyL3Failures(failures).integrityViolations, 4)
   assert.equal(projectLiveExchange(exchanges[0], {}).invalidResponse, true)
   assert.equal(projectLiveExchange(exchanges[0], {}).invalidReason, 'empty_body')
+})
+
+test('loopback listeners skip WHATWG fetch blocked ports and rebind forced blocked candidates', async (t) => {
+  for (const port of [6000, 6667, 10080, 0, 65536, NaN, -1]) assert.equal(isFetchBlockedPort(port), true)
+  for (const port of [1024, 49152, 65535]) assert.equal(isFetchBlockedPort(port), false)
+  const candidates = FETCH_BLOCKED_PORTS.filter((port) => port >= 1024 && port <= 65535)
+  let forcedPort = null
+  for (const candidate of candidates) {
+    const probe = createNetServer()
+    try {
+      await new Promise((resolve, reject) => {
+        probe.once('error', reject)
+        probe.listen(candidate, '127.0.0.1', resolve)
+      })
+      forcedPort = candidate
+    } catch {
+      // candidate is in use; try the next blocked port
+    } finally {
+      if (probe.listening) await new Promise((resolve) => probe.close(resolve))
+    }
+    if (forcedPort !== null) break
+  }
+  assert.notEqual(forcedPort, null, 'expected at least one locally bindable WHATWG blocked port')
+  await assert.rejects(
+    () => fetch(`http://127.0.0.1:${forcedPort}`),
+    (error) => error?.cause?.message === 'bad port' || error?.cause?.code === 'bad port'
+  )
+  const server = createServer((req, res) => res.end('ok'))
+  t.after(async () => {
+    if (server.listening) await new Promise((resolve) => server.close(resolve))
+  })
+  const address = await listenLoopbackHttpServer(server, { ports: [forcedPort, 0] })
+  assert.equal(isFetchBlockedPort(address.port), false)
+  assert.notEqual(address.port, forcedPort)
+  const picked = await findSafeLoopbackPort({ ports: [forcedPort, 0] })
+  assert.equal(isFetchBlockedPort(picked), false)
+  assert.notEqual(picked, forcedPort)
 })
 
 test('live evidence writer redacts secrets, enforces root uniqueness, and rejects oversize without truncation', (t) => {
@@ -819,7 +858,7 @@ test('live driver does not retry retryable HTTP 429 responses and counts one ups
       res.end(JSON.stringify({ error: { message: 'rate limited', type: 'rate_limit_error' } }))
     })
   })
-  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve))
+  await listenLoopbackHttpServer(upstream)
   t.after(() => new Promise((resolve) => upstream.close(resolve)))
   const selected = selectL3CoreCases({ casesDir, fixturesDir })
   const item = selected.cases.find((entry) => entry.spec.id === 'd-natural-read-missing')
@@ -862,7 +901,7 @@ test('HTTP 200 empty or malformed model responses are integrity failures and ful
       }
     })
   })
-  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve))
+  await listenLoopbackHttpServer(upstream)
   t.after(() => new Promise((resolve) => upstream.close(resolve)))
   const selected = selectL3CoreCases({ casesDir, fixturesDir })
   const item = selected.cases.find((entry) => entry.spec.id === 'd-natural-read-missing')

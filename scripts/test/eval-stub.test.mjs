@@ -8,6 +8,7 @@ import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 
 import { createStub } from '../lib/eval-stub.mjs'
+import { listenLoopbackHttpServer } from '../lib/eval-loopback.mjs'
 
 /** 起 stub 并保证用完后关掉；返回 `{ stub, base }`。 */
 async function startStub(t, routes, options) {
@@ -96,7 +97,7 @@ test('S6 record() 产物可 JSON.parse 且含 recordedAt/backendBaseUrl/routes',
     response.writeHead(200, { 'content-type': 'application/json' })
     response.end(JSON.stringify({ error: 0, echo: request.url, method: request.method }))
   })
-  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve))
+  await listenLoopbackHttpServer(upstream)
   const upstreamUrl = `http://127.0.0.1:${upstream.address().port}`
   t.after(async () => {
     await new Promise((resolve) => upstream.close(resolve))
@@ -128,7 +129,7 @@ test('S6b 录制出的 routes 可直接喂回 createStub（回放与录制同一
     response.writeHead(200, { 'content-type': 'application/json' })
     response.end(JSON.stringify({ error: 0, echo: request.url }))
   })
-  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve))
+  await listenLoopbackHttpServer(upstream)
   const upstreamUrl = `http://127.0.0.1:${upstream.address().port}`
   t.after(async () => {
     await new Promise((resolve) => upstream.close(resolve))

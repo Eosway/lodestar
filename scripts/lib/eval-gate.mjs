@@ -14,6 +14,9 @@ import { isDeepStrictEqual } from 'node:util'
 import { createStub } from './eval-stub.mjs'
 import { prepareFixtureDocument } from './eval-fixture.mjs'
 import { validateDomainConstraints, validateObservedFormAgainstDomains } from './eval-domains.mjs'
+import { listenLoopbackHttpServer } from './eval-loopback.mjs'
+
+export { FETCH_BLOCKED_PORTS, findSafeLoopbackPort, isFetchBlockedPort, listenLoopbackHttpServer } from './eval-loopback.mjs'
 import {
   createConversation,
   decideWait,
@@ -727,12 +730,9 @@ export async function startRecordingModelGateway({ upstreamBaseUrl, timeoutMs = 
       })()
     })
   })
-  await new Promise((resolveListen, reject) => {
-    server.once('error', reject)
-    server.listen(0, '127.0.0.1', resolveListen)
-  })
-  const address = server.address()
+  const address = await listenLoopbackHttpServer(server)
   const port = typeof address === 'object' && address !== null ? address.port : 0
+  if (!Number.isInteger(port) || port <= 0) throw new Error('recording model gateway failed to bind a loopback port')
   onLog(`recording model gateway on http://127.0.0.1:${port}`)
   return {
     url: `http://127.0.0.1:${port}`,

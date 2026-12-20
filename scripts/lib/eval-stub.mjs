@@ -18,6 +18,7 @@ import { createServer } from 'node:http'
 
 import { looksLikeFixtureDocument } from './eval-fixture.mjs'
 import { FixtureValidationError, createStatefulStub } from './eval-stub-v2.mjs'
+import { listenLoopbackHttpServer } from './eval-loopback.mjs'
 
 export { FixtureValidationError, createStatefulStub }
 
@@ -237,13 +238,10 @@ export function createStub(routes = [], options = {}) {
     writeJson(res, 404, { error: 'fixture_missing', method, path })
   })
 
-  const listening = new Promise((resolve, reject) => {
-    server.once('error', reject)
-    server.listen(0, '127.0.0.1', () => resolve(server.address()))
-  })
+  const listening = listenLoopbackHttpServer(server)
 
   return {
-    // `listen(0)` 是异步的，`url` 只有在拿到端口后才有值：先 `await stub.ready`，再读 `stub.url`。
+    // 监听是异步的，`url` 只有在拿到端口后才有值：先 `await stub.ready`，再读 `stub.url`。
     // 返回 getter 而不是快照值，因此两个顺序都对（提前读是空串，等 ready 后读是真地址），不会拿到写死的旧端口。
     get url() {
       const address = server.address()

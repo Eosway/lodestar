@@ -32,6 +32,7 @@ import {
   submitWaitInput,
   waitForReady,
 } from '../lib/eval-runner.mjs'
+import { listenLoopbackHttpServer } from '../lib/eval-loopback.mjs'
 
 const APPROVAL_TURN = {
   input: '新增一台设备',
@@ -515,7 +516,7 @@ function createFakeKernel(options = {}) {
 
 async function startKernel(t, options) {
   const kernel = createFakeKernel(options)
-  await new Promise((resolve) => kernel.server.listen(0, '127.0.0.1', resolve))
+  await listenLoopbackHttpServer(kernel.server)
   const { port } = kernel.server.address()
   const baseUrl = `http://127.0.0.1:${port}`
   t.after(async () => {
@@ -1018,7 +1019,7 @@ test('A11：旧路由全 404 not_found，就绪探测走 N1 且旧 /capabilities
     response.writeHead(404, { 'content-type': 'application/json' })
     response.end(JSON.stringify({ error: 'not_found' }))
   })
-  await new Promise((resolve) => oldServer.listen(0, '127.0.0.1', resolve))
+  await listenLoopbackHttpServer(oldServer)
   t.after(async () => {
     oldServer.closeAllConnections?.()
     await new Promise((resolve) => oldServer.close(resolve))
