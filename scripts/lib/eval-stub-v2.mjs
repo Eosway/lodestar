@@ -41,6 +41,71 @@ function clone(value) {
   return value === undefined ? undefined : structuredClone(value)
 }
 
+function applyProjection(record, projection) {
+  if (projection === null || projection === undefined) return clone(record)
+  const include = projection.include === null ? null : new Set(projection.include)
+  const omit = new Set(projection.omit)
+  const result = {}
+  for (const [key, value] of Object.entries(record)) {
+    if (include !== null && !include.has(key)) continue
+    if (omit.has(key)) continue
+    const outputKey = hasOwn(projection.rename, key) ? projection.rename[key] : key
+    Object.defineProperty(result, outputKey, { value: clone(value), enumerable: true, configurable: true, writable: true })
+  }
+  return result
+}
+
+function isAggregateScalar(value) {
+  return value === null || typeof value === 'string' || typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value))
+}
+
+function matchesFilter(record, descriptor, value) {
+  if (!hasOwn(record, descriptor.field)) return false
+  const actual = record[descriptor.field]
+  switch (descriptor.op) {
+    case 'eq':
+      return isDeepStrictEqual(actual, value)
+    case 'contains':
+      return typeof actual === 'string' && typeof value === 'string' && actual.includes(value)
+    case 'lte':
+    case 'gte': {
+      const ordered =
+        descriptor.type === 'string'
+          ? typeof actual === 'string'
+          : descriptor.type === 'integer'
+            ? Number.isSafeInteger(actual)
+            : descriptor.type === 'number' && typeof actual === 'number' && Number.isFinite(actual)
+      if (!ordered) return false
+      return descriptor.op === 'lte' ? actual <= value : actual >= value
+    }
+    default:
+      throw new Error(`unsupported filter operator ${JSON.stringify(descriptor.op)}`)
+  }
+}
+
+function computeAggregate(spec, records) {
+  if (spec.op === 'count') return records.length
+  if (spec.op === 'groupCount') {
+    const groups = new Map()
+    for (const record of records) {
+      if (!hasOwn(record, spec.field) || !isAggregateScalar(record[spec.field])) {
+        throw new Error(`aggregate ${JSON.stringify(spec.name)} field ${JSON.stringify(spec.field)} must exist and be a JSON scalar on every filtered record`)
+      }
+      const value = record[spec.field]
+      let bucket = groups.get(value)
+      if (bucket === undefined) {
+        bucket = {}
+        Object.defineProperty(bucket, spec.as, { value: clone(value), enumerable: true, configurable: true, writable: true })
+        bucket.count = 0
+        groups.set(value, bucket)
+      }
+      bucket.count += 1
+    }
+    return [...groups.values()]
+  }
+  throw new Error(`unsupported aggregate operator ${JSON.stringify(spec.op)}`)
+}
+
 function cloneCounters(counters) {
   return {
     hits: { ...counters.hits },
@@ -146,6 +211,16 @@ export function createStatefulStub(document, options = {}) {
           return clone(context.record)
         case '$deleted':
           return clone(context.deleted)
+        case '$snapshot':
+          if (!hasOwn(context, 'snapshot')) throw new Error('$snapshot is only available on snapshot routes')
+          return clone(context.snapshot)
+        case '$aggregate': {
+          const name = node[keys[0]]
+          if (!isPlainObject(context.aggregates) || !hasOwn(context.aggregates, name)) {
+            throw new Error(`unsupported aggregate placeholder ${JSON.stringify(name)}`)
+          }
+          return clone(context.aggregates[name])
+        }
         default:
           throw new Error(`unsupported response placeholder ${keys[0]}`)
       }
@@ -179,21 +254,43 @@ export function createStatefulStub(document, options = {}) {
   }
 
   function handleQuery(route, searchParams) {
+    const records = fixture.resources.get(route.resource)
+    if (route.snapshot) {
+      const query = parseQuery(searchParams, new Set(), [])
+      if (!query.ok) return invalid(route, query.reason)
+      if (records.length !== 1) {
+        throw new Error(`snapshot resource ${JSON.stringify(route.resource)} must contain exactly one record, got ${records.length}`)
+      }
+      return ok(route, { snapshot: applyProjection(records[0], route.projection) })
+    }
     const allowed = new Set(route.filter.map((item) => item.name))
     const required = route.filter.filter((item) => item.required).map((item) => item.name)
     if (route.pagination !== null) {
       allowed.add(route.pagination.pageParam)
       allowed.add(route.pagination.sizeParam)
     }
+    for (const param of route.fixedParams) {
+      allowed.add(param.name)
+      if (param.required) required.push(param.name)
+    }
     const query = parseQuery(searchParams, allowed, required)
     if (!query.ok) return invalid(route, query.reason)
+
+    for (const param of route.fixedParams) {
+      if (!query.values.has(param.name)) continue
+      const coerced = coerceFixtureScalar(query.values.get(param.name), param.type, 'query')
+      if (!coerced.ok) return invalid(route, `query parameter ${JSON.stringify(param.name)} must be ${param.type}`)
+      if (param.kind === 'const' && !isDeepStrictEqual(coerced.value, param.value)) {
+        return invalid(route, `query parameter ${JSON.stringify(param.name)} must equal ${JSON.stringify(param.value)}`)
+      }
+    }
 
     const comparisons = []
     for (const descriptor of route.filter) {
       if (!query.values.has(descriptor.name)) continue
       const coerced = coerceFixtureScalar(query.values.get(descriptor.name), descriptor.type, 'query')
       if (!coerced.ok) return invalid(route, `query parameter ${JSON.stringify(descriptor.name)} must be ${descriptor.type}`)
-      comparisons.push({ field: descriptor.field, value: coerced.value })
+      comparisons.push({ descriptor, value: coerced.value })
     }
 
     let page
@@ -218,14 +315,16 @@ export function createStatefulStub(document, options = {}) {
       }
     }
 
-    const records = fixture.resources.get(route.resource)
-    const filtered = records.filter((record) => comparisons.every(({ field, value }) => hasOwn(record, field) && isDeepStrictEqual(record[field], value)))
+    const filtered = records.filter((record) => comparisons.every(({ descriptor, value }) => matchesFilter(record, descriptor, value)))
     const items = route.pagination === null ? filtered : filtered.slice((page - 1) * pageSize, page * pageSize)
+    const aggregates = {}
+    for (const spec of route.aggregate) aggregates[spec.name] = computeAggregate(spec, filtered)
     return ok(route, {
-      items: clone(items),
+      items: route.projection === null ? clone(items) : items.map((record) => applyProjection(record, route.projection)),
       total: filtered.length,
       page,
       pageSize,
+      aggregates,
     })
   }
 
@@ -288,7 +387,7 @@ export function createStatefulStub(document, options = {}) {
     }
 
     // 先算出成功响应（模板已在校验期固定），再提交生成器与记录；任何失败路径都不会走到这里。
-    const response = ok(route, { record: clone(record) })
+    const response = ok(route, { record: applyProjection(record, route.projection) })
     for (const [key, value] of pendingGenerators) generators.set(key, value + 1)
     records.push(record)
     return response
@@ -335,7 +434,7 @@ export function createStatefulStub(document, options = {}) {
     }
 
     const [removed] = records.splice(matchedIndexes[0], 1)
-    return ok(route, { deleted: clone(removed) })
+    return ok(route, { deleted: applyProjection(removed, route.projection) })
   }
 
   const server = createServer(async (req, res) => {

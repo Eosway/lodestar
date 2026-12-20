@@ -538,3 +538,789 @@ test('V2-path: encoded/Unicode static paths normalize consistently, while dot se
   assert.equal(snapshot.invalidRequests.length, malformedPaths.length)
   assert.deepEqual(snapshot.misses, [])
 })
+
+function makeProjectionFixture() {
+  return {
+    schemaVersion: 2,
+    fixtureId: 'eval-fixture-v2-projection',
+    clock: { now: FIXED_NOW },
+    resources: {
+      devices: [
+        { id: 1001, sn: 'SN-1', type: 2, state: 0, secretKey: 'internal-1', description: '一期1号泵' },
+        { id: 1002, sn: 'SN-2', type: 2, state: 1, secretKey: 'internal-2', description: '二期2号泵' },
+      ],
+    },
+    routes: [
+      {
+        id: 'projection.omit-list',
+        operation: 'query',
+        method: 'GET',
+        path: '/projection/list',
+        resource: 'devices',
+        filter: { key: { field: 'secretKey', type: 'string', required: true } },
+        projection: { omit: ['secretKey'] },
+        response: { status: 200, body: { error: 0, result: { list: { $items: true }, total: { $total: true } } } },
+      },
+      {
+        id: 'projection.rename-list',
+        operation: 'query',
+        method: 'GET',
+        path: '/projection/renamed',
+        resource: 'devices',
+        projection: { include: ['id', 'sn', 'type'], omit: ['type'], rename: { sn: 'serial' } },
+        response: { status: 200, body: { error: 0, result: { list: { $items: true } } } },
+      },
+      {
+        id: 'projection.insert',
+        operation: 'insert',
+        method: 'POST',
+        path: '/projection/add',
+        resource: 'devices',
+        record: {
+          id: { generate: 'increment', start: 1003 },
+          sn: { from: 'body', name: 'sn', type: 'string' },
+          type: { from: 'body', name: 'type', type: 'integer' },
+          state: { from: 'body', name: 'state', type: 'integer' },
+          secretKey: { from: 'body', name: 'secretKey', type: 'string' },
+          createdAt: { from: 'clock' },
+        },
+        unique: ['id', 'sn'],
+        projection: { omit: ['secretKey', 'createdAt'] },
+        response: { status: 201, body: { error: 0, result: { device: { $record: true }, serverTime: { $clock: true } } } },
+      },
+      {
+        id: 'projection.delete',
+        operation: 'delete',
+        method: 'DELETE',
+        path: '/projection/:id',
+        resource: 'devices',
+        match: { id: { from: 'path', name: 'id', type: 'integer' } },
+        projection: { omit: ['secretKey'] },
+        response: { status: 200, body: { error: 0, result: { deleted: { $deleted: true } } } },
+      },
+    ],
+  }
+}
+
+test('V2-projection: query/insert/delete project output without changing filter matching or resource state', async (t) => {
+  const document = makeProjectionFixture()
+  assert.deepEqual(validateFixtureV2(document), { ok: true, issues: [] })
+  const stub = await startV2(t, document)
+
+  const filtered = await requestJson(stub, '/projection/list?key=internal-1')
+  assert.equal(filtered.status, 200)
+  assert.deepEqual(filtered.body.result.list, [{ id: 1001, sn: 'SN-1', type: 2, state: 0, description: '一期1号泵' }])
+  assert.equal(filtered.body.result.list[0].secretKey, undefined)
+  assert.equal(filtered.body.result.total, 1)
+  assert.equal(stub.state().resources.devices[0].secretKey, 'internal-1')
+
+  const renamed = await requestJson(stub, '/projection/renamed')
+  assert.equal(renamed.status, 200)
+  assert.deepEqual(renamed.body.result.list, [
+    { id: 1001, serial: 'SN-1' },
+    { id: 1002, serial: 'SN-2' },
+  ])
+  assert.deepEqual(
+    stub.state().resources.devices.map((item) => item.sn),
+    ['SN-1', 'SN-2']
+  )
+  assert.ok(stub.state().resources.devices.every((item) => item.secretKey && item.type === 2))
+
+  const created = await requestJson(stub, '/projection/add', jsonBody('POST', { sn: 'SN-3', type: 2, state: 0, secretKey: 'internal-3' }))
+  assert.equal(created.status, 201)
+  assert.deepEqual(created.body, {
+    error: 0,
+    result: { device: { id: 1003, sn: 'SN-3', type: 2, state: 0 }, serverTime: FIXED_NOW },
+  })
+  const stored = stub.state().resources.devices.find((item) => item.id === 1003)
+  assert.deepEqual(stored, { id: 1003, sn: 'SN-3', type: 2, state: 0, secretKey: 'internal-3', createdAt: FIXED_NOW })
+
+  const hiddenStillFilters = await requestJson(stub, '/projection/list?key=internal-3')
+  assert.equal(hiddenStillFilters.status, 200)
+  assert.deepEqual(hiddenStillFilters.body.result.list, [{ id: 1003, sn: 'SN-3', type: 2, state: 0, createdAt: FIXED_NOW }])
+
+  const removed = await requestJson(stub, '/projection/1003', { method: 'DELETE' })
+  assert.equal(removed.status, 200)
+  assert.deepEqual(removed.body.result.deleted, { id: 1003, sn: 'SN-3', type: 2, state: 0, createdAt: FIXED_NOW })
+  assert.equal(
+    stub.state().resources.devices.some((item) => item.id === 1003),
+    false
+  )
+})
+
+test('V2-projection: unknown, conflicting, duplicated, empty, reserved, and ineffective projections are rejected', () => {
+  const cases = [
+    {
+      name: 'unknown include field',
+      mutate: (document) => {
+        document.routes[0].projection = { include: ['id', 'missingField'] }
+      },
+      path: 'routes[0].projection.include[1]',
+      pattern: /unknown field "missingField"/,
+    },
+    {
+      name: 'duplicate rename target',
+      mutate: (document) => {
+        document.routes[0].projection = { include: ['sn', 'state'], rename: { sn: 'same', state: 'same' } }
+      },
+      path: 'routes[0].projection.rename.state',
+      pattern: /duplicate rename target "same"/,
+    },
+    {
+      name: 'rename target collides with passthrough field',
+      mutate: (document) => {
+        document.routes[0].projection = { rename: { sn: 'id' } }
+      },
+      path: 'routes[0].projection.rename.sn',
+      pattern: /collides with output field "id"/,
+    },
+    {
+      name: 'omit outside include',
+      mutate: (document) => {
+        document.routes[0].projection = { include: ['id'], omit: ['sn'] }
+      },
+      path: 'routes[0].projection.omit[0]',
+      pattern: /conflicts with include/,
+    },
+    {
+      name: 'rename omitted source',
+      mutate: (document) => {
+        document.routes[0].projection = { omit: ['sn'], rename: { sn: 'serial' } }
+      },
+      path: 'routes[0].projection.rename.sn',
+      pattern: /conflicts with omit/,
+    },
+    {
+      name: 'rename source outside include',
+      mutate: (document) => {
+        document.routes[0].projection = { include: ['id'], rename: { sn: 'serial' } }
+      },
+      path: 'routes[0].projection.rename.sn',
+      pattern: /conflicts with include/,
+    },
+    {
+      name: 'reserved placeholder target',
+      mutate: (document) => {
+        document.routes[0].projection = { rename: { sn: '$items' } }
+      },
+      path: 'routes[0].projection.rename.sn',
+      pattern: /reserved\/\$ placeholder/,
+    },
+    {
+      name: 'empty projection',
+      mutate: (document) => {
+        document.routes[0].projection = {}
+      },
+      path: 'routes[0].projection',
+      pattern: /must declare at least one/,
+    },
+    {
+      name: 'unknown projection key',
+      mutate: (document) => {
+        document.routes[0].projection = { hidden: ['sn'] }
+      },
+      path: 'routes[0].projection.hidden',
+      pattern: /unknown field "hidden"/,
+    },
+    {
+      name: 'projection without record placeholder',
+      mutate: (document) => {
+        document.routes[2].response.body = { error: 0 }
+      },
+      path: 'routes[2].projection',
+      pattern: /projection has no effect/,
+    },
+  ]
+  for (const item of cases) {
+    const document = makeProjectionFixture()
+    item.mutate(document)
+    const result = validateFixtureV2(document)
+    assert.equal(result.ok, false, item.name)
+    const issue = result.issues.find((entry) => entry.path === item.path)
+    assert.ok(issue, `${item.name}: expected ${item.path}, got ${JSON.stringify(result.issues)}`)
+    assert.match(issue.message, item.pattern, item.name)
+  }
+})
+
+function makeAggregateFixture() {
+  const alarms = Array.from({ length: 10 }, (_, index) => ({
+    id: 8801 + index,
+    stateCode: index % 2 === 0 ? 1 : 0,
+    state: index % 2 === 0 ? '已恢复' : '未恢复',
+    deviceName: '一期3号泵站',
+    occurTime: `2026-12-${String(13 + index).padStart(2, '0')} 00:12:31`,
+    content: '报警内容',
+  }))
+  const lifecycle = [
+    { id: 1, durability: '正常', use: '在役', region: '一期泵站' },
+    { id: 2, durability: '正常', use: '在役', region: '二期泵站' },
+    { id: 3, durability: '需关注', use: '停用', region: '三期泵站' },
+    { id: 4, durability: '正常', use: '在役', region: '一期泵站' },
+  ]
+  return {
+    schemaVersion: 2,
+    fixtureId: 'eval-fixture-v2-aggregate',
+    clock: { now: FIXED_NOW },
+    resources: {
+      alarms,
+      lifecycle,
+      deviceLifeStatistics: [
+        {
+          deviceCount: 4,
+          deviceCountDurabilityStatusList: [
+            { status: '正常', count: 3 },
+            { status: '需关注', count: 1 },
+          ],
+          deviceCountUseStatusList: [
+            { status: '在役', count: 3 },
+            { status: '停用', count: 1 },
+          ],
+          deviceCountRegionList: [
+            { regionName: '一期泵站', count: 2 },
+            { regionName: '二期泵站', count: 1 },
+            { regionName: '三期泵站', count: 1 },
+          ],
+        },
+      ],
+    },
+    routes: [
+      {
+        id: 'aggregate.alarms',
+        operation: 'query',
+        method: 'GET',
+        path: '/aggregate/alarms',
+        resource: 'alarms',
+        filter: { state: { field: 'stateCode', type: 'integer' } },
+        pagination: { pageParam: 'current', sizeParam: 'pageSize', defaultPage: 1, defaultSize: 10, maxSize: 10 },
+        projection: { omit: ['stateCode'] },
+        aggregate: { totalCount: { op: 'count' } },
+        response: {
+          status: 200,
+          body: {
+            error: 0,
+            result: {
+              list: { $items: true },
+              pagination: { current: { $page: true }, pageSize: { $pageSize: true }, total: { $total: true } },
+              counted: { $aggregate: 'totalCount' },
+            },
+          },
+        },
+      },
+      {
+        id: 'aggregate.lifecycle',
+        operation: 'query',
+        method: 'GET',
+        path: '/aggregate/lifecycle',
+        resource: 'lifecycle',
+        aggregate: {
+          deviceCount: { op: 'count' },
+          durability: { op: 'groupCount', field: 'durability', as: 'status' },
+          use: { op: 'groupCount', field: 'use', as: 'status' },
+          region: { op: 'groupCount', field: 'region', as: 'regionName' },
+        },
+        response: {
+          status: 200,
+          body: {
+            error: 0,
+            result: {
+              deviceCount: { $aggregate: 'deviceCount' },
+              deviceCountDurabilityStatusList: { $aggregate: 'durability' },
+              deviceCountUseStatusList: { $aggregate: 'use' },
+              deviceCountRegionList: { $aggregate: 'region' },
+            },
+          },
+        },
+      },
+      {
+        id: 'aggregate.lifecycle.filtered',
+        operation: 'query',
+        method: 'GET',
+        path: '/aggregate/lifecycle/filtered',
+        resource: 'lifecycle',
+        filter: { durability: { field: 'durability', type: 'string', required: true } },
+        aggregate: { filteredCount: { op: 'count' } },
+        response: { status: 200, body: { error: 0, result: { count: { $aggregate: 'filteredCount' } } } },
+      },
+      {
+        id: 'aggregate.lifecycle.add',
+        operation: 'insert',
+        method: 'POST',
+        path: '/aggregate/lifecycle',
+        resource: 'lifecycle',
+        record: {
+          id: { generate: 'increment', start: 5 },
+          durability: { from: 'body', name: 'durability', type: 'string' },
+          use: { from: 'body', name: 'use', type: 'string' },
+          region: { from: 'body', name: 'region', type: 'string' },
+        },
+        unique: ['id'],
+        response: { status: 201, body: { error: 0, result: { record: { $record: true } } } },
+      },
+      {
+        id: 'aggregate.lifecycle.remove',
+        operation: 'delete',
+        method: 'DELETE',
+        path: '/aggregate/lifecycle/:id',
+        resource: 'lifecycle',
+        match: { id: { from: 'path', name: 'id', type: 'integer' } },
+        response: { status: 200, body: { error: 0, result: { deleted: { $deleted: true } } } },
+      },
+      {
+        id: 'aggregate.statistics',
+        operation: 'query',
+        method: 'GET',
+        path: '/aggregate/statistics',
+        resource: 'deviceLifeStatistics',
+        snapshot: true,
+        response: { status: 200, body: { error: 0, result: { $snapshot: true } } },
+      },
+    ],
+  }
+}
+
+const AGGREGATE_LIFECYCLE_EXPECTED = {
+  deviceCount: 4,
+  deviceCountDurabilityStatusList: [
+    { status: '正常', count: 3 },
+    { status: '需关注', count: 1 },
+  ],
+  deviceCountUseStatusList: [
+    { status: '在役', count: 3 },
+    { status: '停用', count: 1 },
+  ],
+  deviceCountRegionList: [
+    { regionName: '一期泵站', count: 2 },
+    { regionName: '二期泵站', count: 1 },
+    { regionName: '三期泵站', count: 1 },
+  ],
+}
+
+test('V2-aggregate: count/total are derived from real filtered records and snapshots read current state', async (t) => {
+  const document = makeAggregateFixture()
+  assert.deepEqual(validateFixtureV2(document), { ok: true, issues: [] })
+  const stub = await startV2(t, document)
+
+  const alarms = await requestJson(stub, '/aggregate/alarms')
+  assert.equal(alarms.status, 200)
+  assert.equal(alarms.body.result.list.length, 10)
+  assert.equal(alarms.body.result.pagination.total, 10)
+  assert.equal(alarms.body.result.counted, 10)
+  assert.deepEqual(
+    alarms.body.result.list.map((item) => item.id),
+    Array.from({ length: 10 }, (_, index) => 8801 + index)
+  )
+  assert.ok(alarms.body.result.list.every((item) => !('stateCode' in item)))
+
+  const pagedAlarms = await requestJson(stub, '/aggregate/alarms?pageSize=1')
+  assert.equal(pagedAlarms.status, 200)
+  assert.equal(pagedAlarms.body.result.list.length, 1)
+  assert.equal(pagedAlarms.body.result.pagination.total, 10)
+  assert.equal(pagedAlarms.body.result.counted, 10)
+
+  const filteredAlarms = await requestJson(stub, '/aggregate/alarms?state=1')
+  assert.equal(filteredAlarms.status, 200)
+  assert.equal(filteredAlarms.body.result.list.length, 5)
+  assert.equal(filteredAlarms.body.result.pagination.total, 5)
+  assert.equal(filteredAlarms.body.result.counted, 5)
+  assert.ok(filteredAlarms.body.result.list.every((item) => item.state === '已恢复' && !('stateCode' in item)))
+
+  const lifecycle = await requestJson(stub, '/aggregate/lifecycle')
+  assert.equal(lifecycle.status, 200)
+  assert.deepEqual(lifecycle.body.result, AGGREGATE_LIFECYCLE_EXPECTED)
+
+  const filteredLifecycle = await requestJson(stub, '/aggregate/lifecycle/filtered?durability=%E6%AD%A3%E5%B8%B8')
+  assert.equal(filteredLifecycle.status, 200)
+  assert.equal(filteredLifecycle.body.result.count, 3)
+
+  const statistics = await requestJson(stub, '/aggregate/statistics')
+  assert.equal(statistics.status, 200)
+  assert.equal(statistics.body.error, 0)
+  assert.deepEqual(statistics.body.result, document.resources.deviceLifeStatistics[0])
+  statistics.body.result.deviceCount = 999
+  statistics.body.result.deviceCountDurabilityStatusList[0].count = 999
+  const statisticsAgain = await requestJson(stub, '/aggregate/statistics')
+  assert.deepEqual(statisticsAgain.body.result, document.resources.deviceLifeStatistics[0])
+  assert.deepEqual(stub.state().resources.deviceLifeStatistics, document.resources.deviceLifeStatistics)
+})
+
+test('V2-aggregate: write and delete immediately update derived counts and grouped snapshots', async (t) => {
+  const document = makeAggregateFixture()
+  const stub = await startV2(t, document)
+  const read = async () => (await requestJson(stub, '/aggregate/lifecycle')).body.result
+
+  assert.deepEqual(await read(), AGGREGATE_LIFECYCLE_EXPECTED)
+  const created = await requestJson(stub, '/aggregate/lifecycle', jsonBody('POST', { durability: '正常', use: '在役', region: '一期泵站' }))
+  assert.equal(created.status, 201)
+  assert.equal(created.body.result.record.id, 5)
+  assert.deepEqual(await read(), {
+    deviceCount: 5,
+    deviceCountDurabilityStatusList: [
+      { status: '正常', count: 4 },
+      { status: '需关注', count: 1 },
+    ],
+    deviceCountUseStatusList: [
+      { status: '在役', count: 4 },
+      { status: '停用', count: 1 },
+    ],
+    deviceCountRegionList: [
+      { regionName: '一期泵站', count: 3 },
+      { regionName: '二期泵站', count: 1 },
+      { regionName: '三期泵站', count: 1 },
+    ],
+  })
+
+  const removed = await requestJson(stub, '/aggregate/lifecycle/5', { method: 'DELETE' })
+  assert.equal(removed.status, 200)
+  assert.deepEqual(await read(), AGGREGATE_LIFECYCLE_EXPECTED)
+  assert.deepEqual(
+    stub.state().resources.lifecycle.map((item) => item.id),
+    [1, 2, 3, 4]
+  )
+})
+
+test('V2-aggregate: invalid aggregate specifications, placeholders, snapshots, and non-scalar records fail closed', async (t) => {
+  const cases = [
+    {
+      name: 'unknown aggregate operator',
+      mutate: (document) => {
+        document.routes[1].aggregate.deviceCount.op = 'avg'
+      },
+      path: 'routes[1].aggregate.deviceCount.op',
+      pattern: /must be one of count\/groupCount/,
+    },
+    {
+      name: 'unknown groupCount field',
+      mutate: (document) => {
+        document.routes[1].aggregate.durability.field = 'missing'
+      },
+      path: 'routes[1].aggregate.durability.field',
+      pattern: /unknown field "missing"/,
+    },
+    {
+      name: 'groupCount label collides with count',
+      mutate: (document) => {
+        document.routes[1].aggregate.durability.as = 'count'
+      },
+      path: 'routes[1].aggregate.durability.as',
+      pattern: /must not be "count"/,
+    },
+    {
+      name: 'unknown aggregate descriptor key',
+      mutate: (document) => {
+        document.routes[1].aggregate.deviceCount.where = { field: 'use', eq: '在役' }
+      },
+      path: 'routes[1].aggregate.deviceCount.where',
+      pattern: /unknown field "where"/,
+    },
+    {
+      name: 'undeclared aggregate reference',
+      mutate: (document) => {
+        document.routes[1].response.body.result.deviceCount = { $aggregate: 'missing' }
+      },
+      path: 'routes[1].response.body.result.deviceCount.$aggregate',
+      pattern: /must name an aggregate declared/,
+    },
+    {
+      name: 'aggregate placeholder without declaration',
+      mutate: (document) => {
+        delete document.routes[1].aggregate
+      },
+      path: 'routes[1].response.body.result.deviceCount.$aggregate',
+      pattern: /must name an aggregate declared/,
+    },
+    {
+      name: 'snapshot conflicts with filter',
+      mutate: (document) => {
+        document.routes[5].filter = { x: { field: 'deviceCount', type: 'integer' } }
+      },
+      path: 'routes[5].snapshot',
+      pattern: /must not declare filter/,
+    },
+    {
+      name: 'snapshot flag must be true',
+      mutate: (document) => {
+        document.routes[5].snapshot = false
+      },
+      path: 'routes[5].snapshot',
+      pattern: /must be true when present/,
+    },
+    {
+      name: '$snapshot requires snapshot true',
+      mutate: (document) => {
+        delete document.routes[5].snapshot
+      },
+      path: 'routes[5].response.body.result.$snapshot',
+      pattern: /placeholder requires snapshot: true/,
+    },
+    {
+      name: 'snapshot route forbids $items',
+      mutate: (document) => {
+        document.routes[5].response.body.result = { $items: true }
+      },
+      path: 'routes[5].response.body.result.$items',
+      pattern: /snapshot query response may only use/,
+    },
+    {
+      name: 'query route needs a live placeholder',
+      mutate: (document) => {
+        document.routes[0].response.body.result = { static: 'value' }
+      },
+      path: 'routes[0].response.body',
+      pattern: /must contain at least one \{"\$items": true\} or \{"\$aggregate":"name"\}/,
+    },
+  ]
+  for (const item of cases) {
+    const document = makeAggregateFixture()
+    item.mutate(document)
+    const result = validateFixtureV2(document)
+    assert.equal(result.ok, false, item.name)
+    const issue = result.issues.find((entry) => entry.path === item.path)
+    assert.ok(issue, `${item.name}: expected ${item.path}, got ${JSON.stringify(result.issues)}`)
+    assert.match(issue.message, item.pattern, item.name)
+  }
+
+  const emptySnapshot = makeAggregateFixture()
+  emptySnapshot.resources.deviceLifeStatistics = []
+  const emptyStub = await startV2(t, emptySnapshot)
+  const emptyResponse = await requestJson(emptyStub, '/aggregate/statistics')
+  assert.equal(emptyResponse.status, 500)
+  assert.equal(emptyResponse.body.error, 'fixture_internal_error')
+  assert.match(emptyResponse.body.message, /must contain exactly one record, got 0/)
+  assert.equal(emptyStub.snapshot().invalidRequests.length, 1)
+
+  const multiSnapshot = makeAggregateFixture()
+  multiSnapshot.resources.deviceLifeStatistics.push({ deviceCount: 1 })
+  const multiStub = await startV2(t, multiSnapshot)
+  const multiResponse = await requestJson(multiStub, '/aggregate/statistics')
+  assert.equal(multiResponse.status, 500)
+  assert.equal(multiResponse.body.error, 'fixture_internal_error')
+  assert.match(multiResponse.body.message, /must contain exactly one record, got 2/)
+  assert.equal(multiStub.snapshot().invalidRequests.length, 1)
+
+  const badGroup = makeAggregateFixture()
+  badGroup.resources.lifecycle.push({ id: 99, use: '在役', region: '一期泵站' })
+  const badStub = await startV2(t, badGroup)
+  const badResponse = await requestJson(badStub, '/aggregate/lifecycle')
+  assert.equal(badResponse.status, 500)
+  assert.equal(badResponse.body.error, 'fixture_internal_error')
+  assert.match(badResponse.body.message, /aggregate "durability" field "durability" must exist and be a JSON scalar/)
+  assert.equal(badStub.state().resources.lifecycle.length, 5)
+})
+
+function makeFilterFixture() {
+  return {
+    schemaVersion: 2,
+    fixtureId: 'eval-fixture-v2-filters',
+    clock: { now: FIXED_NOW },
+    resources: {
+      items: [
+        { id: 1, level: 1, score: 10, occurTime: '2026-12-13 00:12:31', deviceName: '一期3号泵站', description: '泵体振动' },
+        { id: 2, level: 2, score: 20, occurTime: '2026-12-14 01:12:31', deviceName: '一期3号泵站', description: '出口压力低' },
+        { id: 3, level: 3, score: 30, occurTime: '2026-12-15 02:12:31', deviceName: '二期1号泵站', description: '振动值短时超限' },
+        { id: 4, level: 1, score: 20, occurTime: '2026-12-16 03:12:31', deviceName: '一期3号泵站', description: null },
+        { id: 5, level: 2, score: 25, occurTime: '2026-12-17 04:12:31', deviceName: '一期3号泵站' },
+        { id: 6, level: 3, occurTime: '2026-12-18 05:12:31', deviceName: '三期1号泵站', description: '正常' },
+      ],
+    },
+    routes: [
+      {
+        id: 'filters.items',
+        operation: 'query',
+        method: 'GET',
+        path: '/filters/items',
+        resource: 'items',
+        filter: {
+          minScore: { field: 'score', type: 'number', op: 'gte' },
+          maxScore: { field: 'score', type: 'number', op: 'lte' },
+          minLevel: { field: 'level', type: 'integer', op: 'gte' },
+          maxLevel: { field: 'level', type: 'integer', op: 'lte' },
+          from: { field: 'occurTime', type: 'string', op: 'gte' },
+          to: { field: 'occurTime', type: 'string', op: 'lte' },
+          name: { field: 'deviceName', type: 'string', op: 'contains' },
+          desc: { field: 'description', type: 'string', op: 'contains' },
+        },
+        params: {
+          isAsc: { const: 'desc' },
+          orderByColumn: { const: 'id', required: true },
+          ignoreCursor: { ignore: true, type: 'integer' },
+          flag: { const: true },
+        },
+        response: { status: 200, body: { error: 0, result: { list: { $items: true }, total: { $total: true } } } },
+      },
+    ],
+  }
+}
+
+function filterPath(query) {
+  const params = new URLSearchParams({ orderByColumn: 'id', ...query })
+  return `/filters/items?${params.toString()}`
+}
+
+test('V2-filters: lte/gte ranges, contains, const, and ignore behave with explicit boundaries and fail-closed types', async (t) => {
+  const document = makeFilterFixture()
+  assert.deepEqual(validateFixtureV2(document), { ok: true, issues: [] })
+  const stub = await startV2(t, document)
+  const ids = async (query) => {
+    const response = await requestJson(stub, filterPath(query))
+    assert.equal(response.status, 200, `${JSON.stringify(query)}: ${JSON.stringify(response.body)}`)
+    assert.equal(response.body.result.total, response.body.result.list.length)
+    return response.body.result.list.map((item) => item.id)
+  }
+
+  assert.deepEqual(await ids({}), [1, 2, 3, 4, 5, 6])
+  assert.deepEqual(await ids({ minScore: '15', maxScore: '30' }), [2, 3, 4, 5])
+  assert.deepEqual(await ids({ minScore: '20', maxScore: '20' }), [2, 4])
+  assert.deepEqual(await ids({ maxScore: '19' }), [1])
+  assert.deepEqual(await ids({ minLevel: '2', maxLevel: '2' }), [2, 5])
+  assert.deepEqual(await ids({ minLevel: '2' }), [2, 3, 5, 6])
+  assert.deepEqual(await ids({ maxLevel: '2' }), [1, 2, 4, 5])
+  assert.deepEqual(await ids({ from: '2026-12-14 00:00:00', to: '2026-12-15 23:59:59' }), [2, 3])
+  assert.deepEqual(await ids({ name: '一期' }), [1, 2, 4, 5])
+  assert.deepEqual(await ids({ name: '一期3号' }), [1, 2, 4, 5])
+  assert.deepEqual(await ids({ name: '一期 3号' }), [])
+  assert.deepEqual(await ids({ desc: '振动' }), [1, 3])
+  assert.deepEqual(await ids({ desc: '' }), [1, 2, 3, 6])
+  // params.const only verifies the literal; it never filters or sorts records.
+  assert.deepEqual(await ids({ isAsc: 'desc', flag: 'true', ignoreCursor: '42' }), [1, 2, 3, 4, 5, 6])
+  assert.deepEqual(await ids({ minScore: '15', maxScore: '30', ignoreCursor: '999' }), [2, 3, 4, 5])
+
+  const badRequests = [
+    ['/filters/items', /missing required query parameter "orderByColumn"/],
+    [filterPath({ orderByColumn: 'wrong' }), /query parameter "orderByColumn" must equal "id"/],
+    [filterPath({ isAsc: 'asc' }), /query parameter "isAsc" must equal "desc"/],
+    [filterPath({ flag: 'false' }), /query parameter "flag" must equal true/],
+    [filterPath({ flag: '1' }), /query parameter "flag" must be boolean/],
+    [filterPath({ ignoreCursor: 'abc' }), /query parameter "ignoreCursor" must be integer/],
+    [filterPath({ minScore: 'abc' }), /query parameter "minScore" must be number/],
+    [filterPath({ minLevel: '2.5' }), /query parameter "minLevel" must be integer/],
+    [`${filterPath({})}&bogus=1`, /unexpected query parameter "bogus"/],
+    [`${filterPath({})}&ignoreCursor=1&ignoreCursor=2`, /duplicate query parameter "ignoreCursor"/],
+    [`${filterPath({})}&name=a&name=b`, /duplicate query parameter "name"/],
+  ]
+  for (const [path, pattern] of badRequests) {
+    const response = await requestJson(stub, path)
+    assert.equal(response.status, 400, path)
+    assert.equal(response.body.error, 'fixture_invalid_request', path)
+    assert.equal(response.body.routeId, 'filters.items', path)
+    assert.match(response.body.reason, pattern, path)
+  }
+  assert.equal(stub.snapshot().invalidRequests.length, badRequests.length)
+  assert.equal(stub.state().resources.items.length, 6)
+})
+
+test('V2-filters: invalid operators, field names, const/ignore shapes, and parameter collisions are rejected', () => {
+  const cases = [
+    {
+      name: 'unknown filter operator',
+      mutate: (document) => {
+        document.routes[0].filter.minScore.op = 'gt'
+      },
+      path: 'routes[0].filter.minScore.op',
+      pattern: /must be one of eq\/lte\/gte\/contains/,
+    },
+    {
+      name: 'contains requires string type',
+      mutate: (document) => {
+        document.routes[0].filter.name.type = 'integer'
+      },
+      path: 'routes[0].filter.name.op',
+      pattern: /contains requires type "string"/,
+    },
+    {
+      name: 'range rejects boolean type',
+      mutate: (document) => {
+        document.routes[0].filter.maxLevel.type = 'boolean'
+      },
+      path: 'routes[0].filter.maxLevel.op',
+      pattern: /lte requires type "string", "integer", or "number"/,
+    },
+    {
+      name: 'unknown filter field',
+      mutate: (document) => {
+        document.routes[0].filter.name.field = 'missingField'
+      },
+      path: 'routes[0].filter.name.field',
+      pattern: /unknown field "missingField"/,
+    },
+    {
+      name: 'const and ignore are mutually exclusive',
+      mutate: (document) => {
+        document.routes[0].params.isAsc.ignore = true
+        document.routes[0].params.isAsc.type = 'string'
+      },
+      path: 'routes[0].params.isAsc',
+      pattern: /must declare either const or ignore, not both/,
+    },
+    {
+      name: 'const must be scalar',
+      mutate: (document) => {
+        document.routes[0].params.flag = { const: null }
+      },
+      path: 'routes[0].params.flag.const',
+      pattern: /must be a JSON scalar/,
+    },
+    {
+      name: 'ignore must be true',
+      mutate: (document) => {
+        document.routes[0].params.ignoreCursor.ignore = false
+      },
+      path: 'routes[0].params.ignoreCursor.ignore',
+      pattern: /must be true/,
+    },
+    {
+      name: 'ignore requires scalar type',
+      mutate: (document) => {
+        document.routes[0].params.ignoreCursor.type = 'decimal'
+      },
+      path: 'routes[0].params.ignoreCursor.type',
+      pattern: /must be one of string\/integer\/number\/boolean/,
+    },
+    {
+      name: 'unknown fixed parameter key',
+      mutate: (document) => {
+        document.routes[0].params.ignoreCursor.bogus = 1
+      },
+      path: 'routes[0].params.ignoreCursor.bogus',
+      pattern: /unknown field "bogus"/,
+    },
+    {
+      name: 'empty fixed params object',
+      mutate: (document) => {
+        document.routes[0].params = {}
+      },
+      path: 'routes[0].params',
+      pattern: /must be a non-empty object/,
+    },
+    {
+      name: 'fixed parameter collides with filter',
+      mutate: (document) => {
+        document.routes[0].params.name = { const: 'fixed' }
+      },
+      path: 'routes[0].params.name',
+      pattern: /collides with filter parameter "name"/,
+    },
+    {
+      name: 'pagination parameter collides with fixed parameter',
+      mutate: (document) => {
+        document.routes[0].pagination = {
+          pageParam: 'ignoreCursor',
+          sizeParam: 'pageSize',
+          defaultPage: 1,
+          defaultSize: 10,
+          maxSize: 20,
+        }
+      },
+      path: 'routes[0].pagination.pageParam',
+      pattern: /collides with fixed parameter "ignoreCursor"/,
+    },
+  ]
+  for (const item of cases) {
+    const document = makeFilterFixture()
+    item.mutate(document)
+    const result = validateFixtureV2(document)
+    assert.equal(result.ok, false, item.name)
+    const issue = result.issues.find((entry) => entry.path === item.path)
+    assert.ok(issue, `${item.name}: expected ${item.path}, got ${JSON.stringify(result.issues)}`)
+    assert.match(issue.message, item.pattern, item.name)
+  }
+})
