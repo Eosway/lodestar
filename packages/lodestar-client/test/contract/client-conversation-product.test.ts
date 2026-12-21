@@ -21,7 +21,7 @@ describe('LodestarClient W6 product surface N10-N14', () => {
     expect(fetchMock.mock.calls[1]?.[1]?.body).toBe(JSON.stringify({ title: '带标题' }))
     expect(headersOf(fetchMock.mock.calls[1]?.[1]).get('content-type')).toBe('application/json')
     expect(bare).toEqual({ conversationId: CONVERSATION_ID, title: '新会话', createdAt: T0 })
-    expect(Object.keys(bare)).toEqual(['conversationId', 'title', 'createdAt'])
+    expect(Object.keys(bare).sort()).toEqual(['conversationId', 'createdAt', 'title'])
     expect(titled.title).toBe('带标题')
   })
 
@@ -114,7 +114,7 @@ describe('LodestarClient W6 product surface N10-N14', () => {
     expect(fetchMock.mock.calls[0]?.[1]?.body).toBe(JSON.stringify({ archived: true }))
     expect(fetchMock.mock.calls[1]?.[1]?.body).toBe(JSON.stringify({ archived: false }))
     expect(archived).toEqual({ conversationId: CONVERSATION_ID, archivedAt: T1 })
-    expect(Object.keys(archived)).toEqual(['conversationId', 'archivedAt'])
+    expect(Object.keys(archived).sort()).toEqual(['archivedAt', 'conversationId'])
   })
 
   it('passes through 401 and 404/409 errors and exposes no generic request method', async () => {

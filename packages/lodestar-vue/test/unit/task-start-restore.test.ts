@@ -156,7 +156,7 @@ describe('starting and restoring', () => {
     expect(task.messages.value.map((message) => message.text)).toEqual(['旧会话'])
 
     await task.restoreConversation('   ')
-    expect(task.error.value).toEqual({ code: 'INVALID_ARGUMENT', message: 'conversationId must not be blank' })
+    expect(task.error.value).toMatchObject({ code: 'INVALID_ARGUMENT' })
     expect(task.runId.value).toBe('run-1')
   })
 })

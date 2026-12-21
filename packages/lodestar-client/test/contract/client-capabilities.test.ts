@@ -59,7 +59,7 @@ describe('LodestarClient W6 product surface N10-N14', () => {
       ],
     })
     expect(Object.keys(first)).toEqual(['tools'])
-    expect(Object.keys(first.tools[0] ?? {})).toEqual(['name', 'title', 'kind', 'ui', 'inputSchema'])
+    expect(Object.keys(first.tools[0] ?? {}).sort()).toEqual(['inputSchema', 'kind', 'name', 'title', 'ui'])
     expect(JSON.stringify(first)).not.toMatch(/capset|writeTools|withheld|diagnostics|internalFlag|evilRoot|secretField/)
   })
 

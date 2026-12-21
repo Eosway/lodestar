@@ -29,10 +29,12 @@ describe('W6 cursor isolation and delta reconciliation', () => {
 
     expect(task.lastEventSeq.value).toBe(0)
     expect(task.messages.value.map((message) => message.text)).toEqual(['问'])
-    expect(task.streamingMessages.value.map((message) => [message.messageId, message.text])).toEqual([
-      ['msg-a', 'hello'],
-      ['msg-b', 'other'],
-    ])
+    const streaming = task.streamingMessages.value
+    expect(streaming).toHaveLength(2)
+    expect(Object.fromEntries(streaming.map((message) => [`${message.runId}/${message.messageId}`, message]))).toEqual({
+      'run-1/msg-a': { messageId: 'msg-a', runId: 'run-1', text: 'hello', attemptId: 'attempt-A' },
+      'run-1/msg-b': { messageId: 'msg-b', runId: 'run-1', text: 'other', attemptId: 'attempt-A' },
+    })
     expect(mock.listConversationItems).toHaveBeenCalledTimes(n9CallsAfterAttach)
     expect(streams.alignments('run-1')).toEqual([0])
 

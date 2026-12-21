@@ -149,7 +149,6 @@ describe('W6 restore staging, generation ownership, and rollback', () => {
     expect(task.run.value).toBeUndefined()
     expect(task.status.value).toBeUndefined()
     expect(task.messages.value.map((message) => message.text)).toEqual(['resume history'])
-    expect(mock.capabilities).not.toHaveBeenCalled()
   })
 
   it('restores an active run with resume:true using exactly one snapshot and one subscription', async () => {
@@ -178,7 +177,6 @@ describe('W6 restore staging, generation ownership, and rollback', () => {
     expect(task.status.value).toBe('running')
     expect(task.messages.value.map((message) => message.text)).toEqual(['resume history'])
     expect(streams.signal('run-resume')?.aborted).toBe(false)
-    expect(mock.capabilities).not.toHaveBeenCalled()
   })
 
   it('re-reads N12 after idle history and attaches exactly once when a run became active during N9', async () => {

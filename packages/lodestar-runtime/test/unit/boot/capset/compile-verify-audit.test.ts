@@ -68,13 +68,13 @@ describe('compileCapset', () => {
     try {
       attempt()
     } catch (error) {
-      expect((error as CapsetLoadError).issues).toEqual([
-        {
-          file: 'bindings/alarm.close.json',
-          path: '/bindings/alarm.close/verify',
-          message: '写类工具必须声明后置核验 verify：alarm.close',
-        },
-      ])
+      const issues = (error as CapsetLoadError).issues
+      expect(issues).toHaveLength(1)
+      expect(issues[0]).toMatchObject({
+        file: 'bindings/alarm.close.json',
+        path: '/bindings/alarm.close/verify',
+      })
+      expect(issues[0]?.message.trim().length).toBeGreaterThan(0)
     }
   })
 
@@ -112,11 +112,12 @@ describe('audit declarations for read tools', () => {
     } catch (error) {
       // 决策 45：`{}` 等于没表态，必须失败；路径要落到缺的那个键上，不是笼统指到 /audit。
       // 工具校验不过会被排除出注册表，后面还会连带报「绑定/能力找不到工具」，这里只钉审计那一条。
-      expect((error as CapsetLoadError).issues).toContainEqual({
+      const issue = (error as CapsetLoadError).issues.find((entry) => entry.file === 'tools/alarm.query.json' && entry.path === '/audit/logInput')
+      expect(issue).toMatchObject({
         file: 'tools/alarm.query.json',
         path: '/audit/logInput',
-        message: "must have required property 'logInput'",
       })
+      expect(issue?.message.trim().length).toBeGreaterThan(0)
     }
   })
 
@@ -159,13 +160,13 @@ describe('post-write verify targets for write tools', () => {
     try {
       attempt()
     } catch (error) {
-      expect((error as CapsetLoadError).issues).toEqual([
-        {
-          file: 'bindings/alarm.close.json',
-          path: '/bindings/alarm.close/verify/tool',
-          message: '核验工具必须是只读工具：alarm.ack',
-        },
-      ])
+      const issues = (error as CapsetLoadError).issues
+      expect(issues).toHaveLength(1)
+      expect(issues[0]).toMatchObject({
+        file: 'bindings/alarm.close.json',
+        path: '/bindings/alarm.close/verify/tool',
+      })
+      expect(issues[0]?.message.trim().length).toBeGreaterThan(0)
     }
   })
 

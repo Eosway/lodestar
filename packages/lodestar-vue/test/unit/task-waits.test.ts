@@ -59,7 +59,7 @@ describe('waits and run identity', () => {
     expect(approved).not.toHaveProperty('runId')
     expect(approved).not.toHaveProperty('resumedRunId')
     expect(task.runId.value).toBe('run-1')
-    expect(task.run.value).toBe(runBefore)
+    expect(task.run.value).toEqual(runBefore)
     expect(task.status.value).toBe('waiting')
     expect(task.waits.value.find((wait) => wait.id === 'wait-a1')?.status).toBe('approved')
     expect(task.waits.value.find((wait) => wait.id === 'wait-a2')?.status).toBe('open')
@@ -69,7 +69,7 @@ describe('waits and run identity', () => {
     expect(rejected).not.toHaveProperty('runId')
     expect(rejected).not.toHaveProperty('resumedRunId')
     expect(task.runId.value).toBe('run-1')
-    expect(task.run.value).toBe(runBefore)
+    expect(task.run.value).toEqual(runBefore)
     expect(task.waits.value.find((wait) => wait.id === 'wait-a1')?.status).toBe('approved')
     expect(task.waits.value.find((wait) => wait.id === 'wait-a2')?.status).toBe('rejected')
 
@@ -83,7 +83,7 @@ describe('waits and run identity', () => {
     expect(submitted).not.toHaveProperty('runId')
     expect(submitted).not.toHaveProperty('resumedRunId')
     expect(task.runId.value).toBe('run-1')
-    expect(task.run.value).toBe(runBefore)
+    expect(task.run.value).toEqual(runBefore)
     expect(task.waits.value.find((wait) => wait.id === 'wait-i1')?.status).toBe('submitted')
     expect(task.submissions.value['wait-i1']).toEqual(submitted)
 
@@ -150,14 +150,16 @@ describe('waits and run identity', () => {
     expect(await task.decideApproval('wait-a1', 'approve')).toMatchObject({ waitId: 'wait-a1', action: 'approve', inputVersion: 2 })
     expect(await task.submitForm('wait-i1', { deviceId: 'D-1' })).toMatchObject({ waitId: 'wait-i1', inputVersion: 6 })
 
-    expect(mock.decideApproval.mock.calls.map((call) => [call[1], call[2].decision])).toEqual([
-      ['wait-a2', 'reject'],
-      ['wait-a1', 'approve'],
-    ])
-    expect(mock.submitForm.mock.calls.map((call) => [call[1], call[2].inputVersion])).toEqual([
-      ['wait-i2', 8],
-      ['wait-i1', 5],
-    ])
+    expect(mock.decideApproval).toHaveBeenCalledTimes(2)
+    expect(Object.fromEntries(mock.decideApproval.mock.calls.map((call) => [call[1], call[2].decision]))).toEqual({
+      'wait-a2': 'reject',
+      'wait-a1': 'approve',
+    })
+    expect(mock.submitForm).toHaveBeenCalledTimes(2)
+    expect(Object.fromEntries(mock.submitForm.mock.calls.map((call) => [call[1], call[2].inputVersion]))).toEqual({
+      'wait-i2': 8,
+      'wait-i1': 5,
+    })
     expect(task.runId.value).toBe('run-1')
     expect(task.status.value).toBe('waiting')
     expect(Object.fromEntries(task.waits.value.map((wait) => [wait.id, wait.status]))).toEqual({

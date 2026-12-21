@@ -27,11 +27,13 @@ describe('N6 stream alignment, transient deltas, and idempotency', () => {
     stream.delta({ v: 2, type: 'message.delta', runId: 'run-1', messageId: 'msg-legacy', text: '片段一' })
     stream.delta({ v: 2, type: 'message.delta', runId: 'run-1', messageId: 'msg-legacy', text: '片段二' })
     stream.delta({ v: 2, type: 'message.delta', runId: 'run-1', messageId: 'msg-other', text: '互不串流', attemptId: 'attempt-X' })
-    expect(task.streamingMessages.value).toEqual([
-      { messageId: 'msg-retry', runId: 'run-1', text: '重试成功-完整答复', attemptId: 'attempt-B' },
-      { messageId: 'msg-legacy', runId: 'run-1', text: '片段一片段二' },
-      { messageId: 'msg-other', runId: 'run-1', text: '互不串流', attemptId: 'attempt-X' },
-    ])
+    const streaming = task.streamingMessages.value
+    expect(streaming).toHaveLength(3)
+    expect(Object.fromEntries(streaming.map((message) => [`${message.runId}/${message.messageId}`, message]))).toEqual({
+      'run-1/msg-retry': { messageId: 'msg-retry', runId: 'run-1', text: '重试成功-完整答复', attemptId: 'attempt-B' },
+      'run-1/msg-legacy': { messageId: 'msg-legacy', runId: 'run-1', text: '片段一片段二' },
+      'run-1/msg-other': { messageId: 'msg-other', runId: 'run-1', text: '互不串流', attemptId: 'attempt-X' },
+    })
   })
 
   it('drops every incomplete streaming bubble for the run when run.finished reports failure', async () => {
@@ -104,10 +106,12 @@ describe('N6 stream alignment, transient deltas, and idempotency', () => {
     await task.attachRun('run-2')
     expect(mock.subscribeEvents).toHaveBeenCalledTimes(2)
     stream.delta({ v: 2, type: 'message.delta', runId: 'run-2', messageId: 'msg-run-2', text: '当前 run 的草稿', attemptId: 'attempt-B' })
-    expect(task.streamingMessages.value).toEqual([
-      { messageId: 'msg-run-1', runId: 'run-1', text: '另一个 run 的草稿', attemptId: 'attempt-A' },
-      { messageId: 'msg-run-2', runId: 'run-2', text: '当前 run 的草稿', attemptId: 'attempt-B' },
-    ])
+    const streaming = task.streamingMessages.value
+    expect(streaming).toHaveLength(2)
+    expect(Object.fromEntries(streaming.map((message) => [`${message.runId}/${message.messageId}`, message]))).toEqual({
+      'run-1/msg-run-1': { messageId: 'msg-run-1', runId: 'run-1', text: '另一个 run 的草稿', attemptId: 'attempt-A' },
+      'run-2/msg-run-2': { messageId: 'msg-run-2', runId: 'run-2', text: '当前 run 的草稿', attemptId: 'attempt-B' },
+    })
 
     stream.emit(runEvent(1, 'run.finished', { status: 'failed', failure }, { runId: 'run-2' }))
     expect(task.streamingMessages.value).toEqual([{ messageId: 'msg-run-1', runId: 'run-1', text: '另一个 run 的草稿', attemptId: 'attempt-A' }])

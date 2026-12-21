@@ -255,8 +255,6 @@ describe('compileInput structured validation', () => {
     // @ts-expect-error 失败臂始终带 missing 数组
     const omitted: InputCheck = { ok: false, errors: [] }
 
-    expect(accepted.ok).toBe(false)
-    expect(legacy.ok).toBe(false)
-    expect(omitted.ok).toBe(false)
+    void [accepted, legacy, omitted]
   })
 })

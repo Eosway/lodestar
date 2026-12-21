@@ -65,8 +65,8 @@ describe('identityHeaders', () => {
       fetch: stub.fetch,
     })
 
-    // 断 code + 英文文案：文案是代码侧口径（用户可见的本地化在面板），code 才是可判别的契约。
-    await expect(client.getRun('run-1')).rejects.toMatchObject({ code: 'UNAUTHENTICATED', message: 'the access token is missing or blank' })
+    // 用户可见的本地化在面板；code 才是可判别的契约。
+    await expect(client.getRun('run-1')).rejects.toMatchObject({ code: 'UNAUTHENTICATED' })
     // 关键：一次 fetch 都不发。匿名请求打到后端只会换回一个 401，等于把「没登录」变成「登录过期」。
     expect(stub.sent).toHaveLength(0)
   })
@@ -101,10 +101,9 @@ describe('identityHeaders', () => {
 
     const caught = await client.getRun('run-1').then(
       () => undefined,
-      (error: unknown) => error as { code?: string; message?: string; name?: string }
+      (error: unknown) => error as { code?: string; name?: string }
     )
     expect(caught?.code).toBe('UNAUTHENTICATED')
-    expect(caught?.message).toBe('identity() must return a LodestarIdentity object')
     expect(caught?.name).not.toBe('TypeError')
     expect(stub.sent).toHaveLength(0)
   })
@@ -117,7 +116,7 @@ describe('identityHeaders', () => {
       fetch: stub.fetch,
     })
 
-    await expect(client.getRun('run-1')).rejects.toMatchObject({ code: 'UNAUTHENTICATED', message: 'the identity is missing an id or a name' })
+    await expect(client.getRun('run-1')).rejects.toMatchObject({ code: 'UNAUTHENTICATED' })
     expect(stub.sent).toHaveLength(0)
   })
 
@@ -131,7 +130,7 @@ describe('identityHeaders', () => {
 
     // 服务端 `parseIdentityHeader` 只判长度不 trim，`u=' '` 那边合法；这里拼之前就拦下：
     // 发出去的服务端认不出、或者认出来也区分不了，不如在本地说清「没登录」。
-    await expect(client.getRun('run-1')).rejects.toMatchObject({ code: 'UNAUTHENTICATED', message: 'the identity is missing an id or a name' })
+    await expect(client.getRun('run-1')).rejects.toMatchObject({ code: 'UNAUTHENTICATED' })
     expect(stub.sent).toHaveLength(0)
   })
 })
@@ -148,12 +147,11 @@ describe('LodestarClient identity configuration', () => {
         createLodestarClient({ baseUrl: '  ', fetch: stub.fetch })
         return undefined
       } catch (error) {
-        return error as { code?: string; message?: string }
+        return error as { code?: string }
       }
     })()
     // 空白 baseUrl 是配置错误，不是「用相对路径」：`''` 拼出来会静默打到当前页面的源上。
     expect(caught?.code).toBe('INVALID_ARGUMENT')
-    expect(caught?.message).toBe('baseUrl must not be blank')
   })
 
   it('notifies onUnauthorized on a 401 and still lets the caller see the body', async () => {

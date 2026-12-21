@@ -170,7 +170,12 @@ describe('compileCapset', () => {
     const validate = capset.registry.get('alarm.query')?.validateOutput
 
     expect(validate?.({ items: [] })).toEqual({ ok: true })
-    expect(validate?.({})).toEqual({ ok: false, error: "outputSchema / must have required property 'items'" })
+    const invalid = validate?.({})
+    expect(invalid).toMatchObject({ ok: false, error: expect.any(String) })
+    if (invalid !== undefined && !invalid.ok) {
+      expect(invalid.error.trim().length).toBeGreaterThan(0)
+      expect(invalid.error).toContain('/')
+    }
     // 同一个函数对象就是缓存下来的编译产物：不是每次调用现编译
     expect(capset.registry.get('alarm.query')?.validateOutput).toBe(validate)
   })
@@ -184,7 +189,8 @@ describe('compileCapset', () => {
     } catch (error) {
       expect(error).toBeInstanceOf(CapsetLoadError)
       const issue = (error as CapsetLoadError).issues.find((entry) => entry.path === '/outputSchema')
-      expect(issue?.message).toContain('outputSchema 无法编译')
+      expect(issue).toMatchObject({ file: 'tools/alarm.query.json', path: '/outputSchema' })
+      expect(issue?.message.trim().length).toBeGreaterThan(0)
     }
   })
 

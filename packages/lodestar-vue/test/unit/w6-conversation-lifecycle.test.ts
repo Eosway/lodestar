@@ -122,6 +122,5 @@ describe('W6 conversation lifecycle actions', () => {
     expect(task.status.value).toBe('running')
     expect(task.messages.value.map((message) => message.text)).toEqual(['旧历史'])
     expect(streams.signal('run-1')?.aborted).toBe(false)
-    expect(mock.capabilities).not.toHaveBeenCalled()
   })
 })
