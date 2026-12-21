@@ -5,6 +5,11 @@
   "description": "可部署的服务外壳：模型装配、HTTP 路由与 SSE 推送。",
   "type": "module",
   "license": "Apache-2.0",
+  "exports": {
+    "./testing": {
+      "import": "./dist/testing.js"
+    }
+  },
   "scripts": {
     "build": "tsdown",
     "typecheck": "tsc -b --force",
@@ -15,6 +20,7 @@
     "test:unit": "vitest run --project unit",
     "test:contract": "pnpm run test:contract:source",
     "test:contract:source": "vitest run --project contract-source",
+    "test:contract:dist": "node ../../scripts/check-dist-fresh.mjs @eosway/lodestar-server && vitest run --project contract-artifact",
     "test:integration": "vitest run --project integration"
   },
   "dependencies": {

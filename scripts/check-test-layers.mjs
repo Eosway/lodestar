@@ -46,11 +46,16 @@ const PACKAGES = [
     name: '@eosway/lodestar-server',
     projects: {
       unit: { name: 'unit', include: ['test/unit/**/*.test.ts'], exclude: [] },
-      contractSource: { name: 'contract-source', include: ['test/contract/**/*.test.ts'], exclude: ['test/contract/dist/**'] },
+      contractSource: { name: 'contract-source', include: ['test/contract/**/*.test.ts'], exclude: ['test/contract/artifact/**'] },
+      contractArtifact: {
+        name: 'contract-artifact',
+        include: ['test/contract/artifact/**/*.test.ts'],
+        exclude: [],
+        distDeps: ['@eosway/lodestar-server'],
+      },
       integration: { name: 'integration', include: ['test/integration/**/*.test.ts'], exclude: ['test/integration/external/**'] },
     },
     notApplicable: {
-      contractArtifact: 'Phase 1 无构建产物契约；D2 批 @eosway/lodestar-server/testing 与 test/contract/artifact/** 落地后新增',
       examples: 'server 无仓库内复制示例（src/dev 是开发脚本；smoke-cost 纯辅助归 unit）',
     },
   },

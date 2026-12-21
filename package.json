@@ -34,7 +34,7 @@
     "prepare": "husky",
     "test:unit": "pnpm --filter @eosway/lodestar-server run test:unit && pnpm --filter @eosway/lodestar-spec run test:unit && pnpm --filter @eosway/lodestar-core run test:unit && pnpm --filter @eosway/lodestar-capset run test:unit && pnpm --filter @eosway/lodestar-runtime run test:unit && pnpm --filter @eosway/lodestar-client run test:unit && pnpm --filter @eosway/lodestar-vue run test:unit",
     "test:contract:source": "pnpm --filter @eosway/lodestar-server run test:contract:source && pnpm --filter @eosway/lodestar-spec run test:contract:source && pnpm --filter @eosway/lodestar-runtime run test:contract:source && pnpm --filter @eosway/lodestar-client run test:contract:source && pnpm --filter @eosway/lodestar-vue run test:contract:source",
-    "test:contract:dist": "pnpm --filter @eosway/lodestar-runtime run test:contract:dist",
+    "test:contract:dist": "pnpm --filter @eosway/lodestar-runtime run test:contract:dist && pnpm --filter @eosway/lodestar-server run test:contract:dist",
     "test:integration": "pnpm --filter @eosway/lodestar-server run test:integration && pnpm --filter @eosway/lodestar-runtime run test:integration && pnpm --filter @eosway/lodestar-vue run test:integration",
     "test:examples": "pnpm --filter @eosway/lodestar-vue run test:examples",
     "test:contract": "pnpm -r --if-present run test:contract",

@@ -31,8 +31,16 @@ export default defineConfig({
           name: 'contract-source',
           environment: 'node',
           include: ['test/contract/**/*.test.ts'],
-          exclude: ['test/contract/dist/**'],
+          exclude: ['test/contract/artifact/**'],
           testTimeout: 20_000,
+        },
+      },
+      {
+        resolve: { alias },
+        test: {
+          name: 'contract-artifact',
+          environment: 'node',
+          include: ['test/contract/artifact/**/*.test.ts'],
         },
       },
       {
