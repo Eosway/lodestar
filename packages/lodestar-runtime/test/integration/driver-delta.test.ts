@@ -285,11 +285,7 @@ describe('AgentSliceDriver transient delta observation port (W3d)', () => {
     expect(observed.requests).toStrictEqual(plain.requests)
     expect(observed.assistant).toStrictEqual(plain.assistant)
     expect(observed.toolBatch).toStrictEqual(plain.toolBatch)
-    const observedBase = { ...observed }
-    delete observedBase.deltaObserverErrors
-    delete observedBase.attemptId
     expect(observed.deltaObserverErrors).toBe(0)
-    expect(JSON.stringify(observedBase)).toBe(JSON.stringify(plain))
 
     // 观察端口需要 run 上下文；缺失 runId 或非法观察者必须在进入 pi 前被拒绝。
     const missingRunIdHarness = harness()

@@ -116,8 +116,11 @@ describe('compileIndex', () => {
     } catch (error) {
       const issues = (error as CapsetLoadError).issues
       expect(issues).toHaveLength(1)
-      expect(issues[0]).toEqual(expect.objectContaining({ source: 'other' }))
-      expect(issues[0].message).toContain('alarm 与 other')
+      expect(issues[0]).toMatchObject({ source: 'other', file: 'tools/', path: '/name' })
+      expect(issues[0]?.message.trim().length).toBeGreaterThan(0)
+      expect(issues[0]?.message).toContain('alarm.query')
+      expect(issues[0]?.message).toContain('alarm')
+      expect(issues[0]?.message).toContain('other')
     }
   })
 
@@ -235,14 +238,15 @@ describe('compileIndex', () => {
       try {
         indexOf('ghost.read')
       } catch (error) {
-        expect((error as CapsetLoadError).issues).toEqual([
-          {
-            source: 'alarm',
-            file: 'bindings/alarm.close.json',
-            path: '/bindings/alarm.close/verify/tool',
-            message: '核验工具不存在：ghost.read',
-          },
-        ])
+        const issues = (error as CapsetLoadError).issues
+        expect(issues).toHaveLength(1)
+        expect(issues[0]).toMatchObject({
+          source: 'alarm',
+          file: 'bindings/alarm.close.json',
+          path: '/bindings/alarm.close/verify/tool',
+        })
+        expect(issues[0]?.message.trim().length).toBeGreaterThan(0)
+        expect(issues[0]?.message).toContain('ghost.read')
       }
     })
 
@@ -251,14 +255,15 @@ describe('compileIndex', () => {
       try {
         indexOf('data.sync')
       } catch (error) {
-        expect((error as CapsetLoadError).issues).toEqual([
-          {
-            source: 'alarm',
-            file: 'bindings/alarm.close.json',
-            path: '/bindings/alarm.close/verify/tool',
-            message: '核验工具必须是只读工具：data.sync',
-          },
-        ])
+        const issues = (error as CapsetLoadError).issues
+        expect(issues).toHaveLength(1)
+        expect(issues[0]).toMatchObject({
+          source: 'alarm',
+          file: 'bindings/alarm.close.json',
+          path: '/bindings/alarm.close/verify/tool',
+        })
+        expect(issues[0]?.message.trim().length).toBeGreaterThan(0)
+        expect(issues[0]?.message).toContain('data.sync')
       }
     })
 
@@ -272,10 +277,17 @@ describe('compileIndex', () => {
       try {
         attempt()
       } catch (error) {
-        const [issue] = (error as CapsetLoadError).issues
-        expect(issue.message).toContain('pump.read')
-        expect(issue.message).toContain('pump')
-        expect(issue.message).toContain('因为核验依赖，它事实上是必需的')
+        const issues = (error as CapsetLoadError).issues
+        const [issue] = issues
+        expect(issues).toHaveLength(1)
+        expect(issue).toMatchObject({
+          source: 'alarm',
+          file: 'bindings/alarm.close.json',
+          path: '/bindings/alarm.close/verify/tool',
+        })
+        expect(issue?.message.trim().length).toBeGreaterThan(0)
+        expect(issue?.message).toContain('pump.read')
+        expect(issue?.message).toContain('pump')
       }
     })
   })

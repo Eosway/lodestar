@@ -651,6 +651,7 @@ describe('v41 wait input hardening', () => {
       }
       expect(firstAssistant.toolCalls).toHaveLength(2)
       expect(firstAssistant.toolCalls[0]?.operationId.startsWith('invalid_')).toBe(true)
+      expect(firstAssistant.toolCalls[0]?.arguments.token).toBe('***')
       for (const call of firstAssistant.toolCalls) {
         expect(call.toolCallId).toMatch(/^tc_[A-Za-z0-9_-]+$/)
         expect(call.toolCallId).not.toBe('call_bad')
@@ -661,6 +662,7 @@ describe('v41 wait input hardening', () => {
       expect(firstResult).toMatchObject({ status: 'failed', isError: true, code: 'INVALID_ARGUMENT' })
       expect(firstResult.text).toContain('入参不合法')
       expect(firstResult.text).not.toContain('canary-validator-message')
+      expect(firstResult.text).not.toContain('canary-secret-value')
       expect(siblingResult).toMatchObject({ kind: 'tool_result', status: 'failed', isError: true, code: 'PRECONDITION_FAILED' })
       if (siblingResult?.kind === 'tool_result') expect(siblingResult.text).toContain('整批未执行')
       expect(operations[0]?.id).toBe(secondAssistant.toolCalls[0]?.operationId)
@@ -670,6 +672,7 @@ describe('v41 wait input hardening', () => {
       expect(secondAssistant.toolCalls).toHaveLength(1)
       const allJson = JSON.stringify(entries)
       expect(allJson).not.toContain('canary-validator-message')
+      expect(allJson).not.toContain('canary-secret-value')
     } finally {
       await coordinator.close()
       h.store.close()

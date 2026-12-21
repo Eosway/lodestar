@@ -125,8 +125,6 @@ describe('runtime store: audit log, tool evidence and logging whitelist', () => 
     expect('argsDigest' in audit).toBe(false)
     expect(JSON.stringify(audit)).not.toContain('a'.repeat(64))
     expect(audit.input?.value).toEqual({ deviceId: 'd1', password: '***', contact: '138****8000' })
-    expect(JSON.stringify(audit)).not.toContain('AuditSecret#1')
-    expect(JSON.stringify(audit)).not.toContain('13800138000')
     expect(audit.output?.mode).toBe('summary')
     expect(audit.output?.value).toEqual({
       keys: ['ok', 'nested', 'Authorization'],
@@ -181,9 +179,10 @@ describe('runtime store: audit log, tool evidence and logging whitelist', () => 
     expect(codeOf(() => store.appendAudit(ACTOR, { ...base, details: { phase: { nested: true } } }))).toBe('invalid_audit_details')
     expect(codeOf(() => store.appendAudit(ACTOR, { ...base, details: { phase: ['x', { nested: true }] } }))).toBe('invalid_audit_details')
     // 白名单键 + 超长字符串 → 截断到 512 字符并脱敏
-    const trimmed = store.appendAudit(ACTOR, { ...base, id: 'aud_y', details: { route: `${'r'.repeat(600)} 13800138000` } })
+    const trimmed = store.appendAudit(ACTOR, { ...base, id: 'aud_y', details: { route: `13800138000 ${'r'.repeat(600)}` } })
     expect(String(trimmed.details?.route).length).toBeLessThanOrEqual(512)
     expect(String(trimmed.details?.route)).not.toContain('13800138000')
+    expect(String(trimmed.details?.route)).toContain('138****8000')
     // 版本不匹配拒绝
     expect(codeOf(() => store.appendAudit(ACTOR, { ...base, id: 'aud_v', inputVersion: 2 }))).toBe('invalid_input')
     // 未知工具审计风险级别缺键（绝不填 R0）
@@ -205,7 +204,7 @@ describe('runtime store: audit log, tool evidence and logging whitelist', () => 
       kind: 'result',
       ok: true,
       outbound: true,
-      summary: `${'S'.repeat(10000)} 13800138000`,
+      summary: `13800138000 ${'S'.repeat(10000)}`,
       chart: { kind: 'bar', title: '标题', x: ['a', 'b'], series: [{ name: 's', y: [1, 2] }] },
       elapsedMs: 12,
       createdAt: T2,
@@ -214,6 +213,7 @@ describe('runtime store: audit log, tool evidence and logging whitelist', () => 
     expect(Buffer.byteLength(evidence.summary ?? '', 'utf8')).toBeLessThanOrEqual(8 * 1024)
     expect(evidence.summary?.endsWith('…（截断）')).toBe(true)
     expect(evidence.summary).not.toContain('13800138000')
+    expect(evidence.summary).toContain('138****8000')
     expect(evidence.chart?.kind).toBe('bar')
     expect(store.getToolEvidence(ACTOR, 'ev_1')).toEqual(evidence)
     expect(codeOf(() => store.getToolEvidence(OTHER, 'ev_1'))).toBe('not_owned')

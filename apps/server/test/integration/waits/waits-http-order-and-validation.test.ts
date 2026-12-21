@@ -2,6 +2,7 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import type { StreamFn } from '@earendil-works/pi-agent-core'
 import { createAssistantMessageEventStream, type Api, type AssistantMessage, type Model } from '@earendil-works/pi-ai'
 import type { Binding, ToolManifest } from '@eosway/lodestar-capset'
@@ -219,6 +220,7 @@ async function until<T>(fn: () => T | undefined, timeoutMs = 3000): Promise<T> {
 
 interface Harness {
   readonly dbPath: string
+  readonly loggerLines: string[]
   readonly store: RuntimeStore & WaitInputReplayStore
   readonly registry: ToolRegistry
   readonly coordinator: RunCoordinator
@@ -228,7 +230,11 @@ interface Harness {
 
 function harness(steps: readonly Step[], transportImpl: Transport['request'] = async () => ({ status: 200, data: { ok: true } })): Harness {
   const dbPath = tempDbPath()
-  const store = openRuntimeStore(dbPath, { lock: false })
+  const loggerLines: string[] = []
+  const store = openRuntimeStore(dbPath, {
+    lock: false,
+    logger: { warn: (fields, message) => loggerLines.push(JSON.stringify({ fields, message })) },
+  })
   // W6c：N7 显式会话只接受本人未归档 product 会话；为既有场景预置产品会话（测试主体仍用原断言）。
   const seededConversations = [
     'conv_w3b_a',
@@ -272,7 +278,7 @@ function harness(steps: readonly Step[], transportImpl: Transport['request'] = a
     now: () => new Date().toISOString(),
   })
   const waits = new WaitService({ store, registry, coordinator, now: () => new Date().toISOString() })
-  return { dbPath, store, registry, coordinator, waits, transportCalls }
+  return { dbPath, loggerLines, store, registry, coordinator, waits, transportCalls }
 }
 
 function httpFor(h: Harness) {
@@ -581,6 +587,18 @@ describe('W3b waits: approval, input, cancellation and expiry', () => {
       expect(h.transportCalls).toHaveLength(0)
       const internal = h.store.listConversationEntriesInternalForActor(ACTOR, 'conv_validator', { limit: 100 }).entries
       expect(internal.map((entry) => entry.kind)).toEqual(['user_input', 'assistant_message'])
+      expect(JSON.stringify(failed.json())).not.toContain('S3cretTokenValue')
+      expect(JSON.stringify(internal)).not.toContain('S3cretTokenValue')
+      expect(h.loggerLines.join('\n')).not.toContain('S3cretTokenValue')
+      expect(JSON.stringify(h.store.listAudits(ACTOR, runId))).not.toContain('S3cretTokenValue')
+      const reader = new DatabaseSync(h.dbPath)
+      try {
+        const inputs = reader.prepare('SELECT * FROM runtime_operation_inputs').all()
+        expect(inputs).toEqual([])
+        expect(JSON.stringify(inputs)).not.toContain('S3cretTokenValue')
+      } finally {
+        reader.close()
+      }
     } finally {
       await app.close()
       h.store.close()

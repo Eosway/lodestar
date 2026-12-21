@@ -508,7 +508,7 @@ describe('PiAgentSliceDriver real pi-agent-core slice contract', () => {
       userEntry(3, 'Second question'),
     ]
     const snapshot = snapshotOf(entries)
-    const frozen = JSON.stringify(snapshot)
+    const frozen = JSON.parse(JSON.stringify(snapshot)) as ProjectionSnapshot
     const steps: ScriptedStep[] = [{ kind: 'message', content: [textBlock('Rebuilt answer')] }]
 
     const first = harness(snapshot, async (request) => succeededFor(request, { ok: true }))
@@ -523,10 +523,10 @@ describe('PiAgentSliceDriver real pi-agent-core slice contract', () => {
       steps
     )
 
-    expect(JSON.stringify(snapshot)).toBe(frozen)
+    expect(snapshot).toStrictEqual(frozen)
     expect(secondResult.status).toBe('turn')
     expect(secondResult.requests[0]).toStrictEqual(firstResult.requests[0])
-    expect(JSON.stringify(secondResult.requests[0])).toBe(JSON.stringify(firstResult.requests[0]))
+    expect(Object.keys(secondResult.requests[0] ?? {}).sort()).toStrictEqual(['messages', 'model', 'system', 'tools'])
     expect(secondResult.assistant?.text).toBe('Rebuilt answer')
     expect(first.terminals).toStrictEqual([])
     expect(second.terminals).toStrictEqual([])

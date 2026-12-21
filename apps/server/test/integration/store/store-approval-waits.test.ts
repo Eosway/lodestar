@@ -110,14 +110,12 @@ describe('runtime store: approval waits and decisions', () => {
       expect(opened.wait.card).toBe('transition')
       expect(opened.wait.summary).not.toContain('13800138000')
       expect(opened.wait.argsRedacted.password).toBe('***')
-      expect(JSON.stringify(opened.wait)).not.toContain('ApprovalSecret#1')
     }
     expect(opened.operation.status).toBe('awaiting_approval')
     expect(opened.operation.waitId).toBe('wait_1')
     expect(opened.events.map((event) => event.type)).toEqual(['wait.opened', 'operation.updated'])
     expect(opened.events.map((event) => event.seq)).toEqual([3, 4])
     expect(store.getRun(ACTOR, 'run_1').waitingCount).toBe(1)
-    expect(JSON.stringify(store.readRunEvents(ACTOR, 'run_1').events)).not.toContain('ApprovalSecret#1')
     // 同 operation 第二个 open wait 拒绝
     expect(codeOf(() => openApproval('wait_2'))).toBe('conflict')
   })

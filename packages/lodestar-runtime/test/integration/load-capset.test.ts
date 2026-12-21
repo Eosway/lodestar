@@ -119,9 +119,19 @@ describe('loadCapset', () => {
     const issues = await issuesOf(dir)
 
     expect(issues).toHaveLength(1)
-    // 前缀 + 非空原因：只断言前缀会漏掉「前缀在、原因被吞成空串」这种改法。
-    expect(issues[0].message.startsWith('JSON 解析失败：')).toBe(true)
-    expect(issues[0].message.length).toBeGreaterThan('JSON 解析失败：'.length)
+    expect(issues[0]).toMatchObject({ file: 'tools/alarm.query.json', path: '/' })
+    expect(issues[0].message.trim().length).toBeGreaterThan(0)
+
+    // 读盘失败与解析失败必须给出可区分的非空诊断；不绑定任一语言的固定前缀。
+    const unreadableDir = await packDir(validFiles)
+    await rm(join(unreadableDir, 'tools/alarm.query.json'), { force: true })
+    await mkdir(join(unreadableDir, 'tools/alarm.query.json'))
+    const readIssues = await issuesOf(unreadableDir)
+
+    expect(readIssues).toHaveLength(1)
+    expect(readIssues[0]).toMatchObject({ file: 'tools/alarm.query.json', path: '/' })
+    expect(readIssues[0].message.trim().length).toBeGreaterThan(0)
+    expect(issues[0].message).not.toBe(readIssues[0].message)
   })
 
   it('fails outright when capset.json is missing', async () => {
@@ -153,13 +163,13 @@ describe('loadCapset', () => {
 
     const issues = await issuesOf(dir)
 
-    expect(issues).toEqual([
-      {
-        file: 'bindings/alarm.close.json',
-        path: '/bindings/alarm.close/verify/tool',
-        message: '核验目标不在本能力集内：alarm.close 的 verify.tool 指向 pump.read',
-      },
-    ])
+    expect(issues).toHaveLength(1)
+    expect(issues[0]).toMatchObject({
+      file: 'bindings/alarm.close.json',
+      path: '/bindings/alarm.close/verify/tool',
+    })
+    expect(issues[0]?.message.trim().length).toBeGreaterThan(0)
+    expect(issues[0]?.message).toContain('pump.read')
   })
 
   it('a standalone load proceeds when the verify target is in this capset', async () => {
@@ -279,7 +289,8 @@ describe('loadCapset with an index manifest', () => {
 
     // 失败也要把盘点带出来，启动日志才能先列「哪些端点没表态」再退出。
     const failure = await requireFailure(dir)
-    expect(failure.message).toContain('pipeHistory')
+    expect(failure.message.trim().length).toBeGreaterThan(0)
+    expect(failure.issues).toEqual([expect.objectContaining({ file: 'capset.json', path: '/sources/pipeHistory/dataScope' })])
     expect(failure.dataScopes?.undeclared.map((endpoint) => endpoint.name)).toEqual(['pipeHistory'])
 
     const capset = await loadCapset({ dir, schemas, dataScopePolicy: 'off' })
@@ -296,11 +307,13 @@ describe('loadCapset with an index manifest', () => {
 
     const failure = await requireFailure(dir)
 
-    expect(failure.issues.every((issue) => issue.source === 'alarm')).toBe(true)
+    expect(failure.issues.length).toBeGreaterThan(0)
+    expect(failure.issues.every((issue) => issue.source === 'alarm' && issue.file.length > 0 && issue.path.length > 0 && issue.message.trim().length > 0)).toBe(
+      true
+    )
+    expect(failure.issues.some((issue) => issue.path === '/sources/pipeHistory/dataScope')).toBe(true)
     expect(failure.dataScopes?.undeclared.map((endpoint) => endpoint.name)).toEqual(['pipeHistory'])
-    // 端点标签只有一种写法（`contracts.ts` 的 `endpointLabel`）：server 的启动日志
-    // （`scopeLog` 的 `fields.global`）打的是同一个函数的另一个分支（带成员前缀），
-    // 这里钉住不带成员的那一支——两处不可能各写一套。
-    expect(failure.reason).toContain('端点源 pipeHistory 缺少 dataScope 声明')
+    expect(failure.message.trim().length).toBeGreaterThan(0)
+    expect(failure.reason?.trim().length ?? 0).toBeGreaterThan(0)
   })
 })

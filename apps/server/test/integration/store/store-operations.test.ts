@@ -324,7 +324,7 @@ describe('runtime store: operations, CAS and unknown blocking', () => {
       >
       for (const canary of [PIN, OTP, CALLER]) expect(JSON.stringify(evidenceRow)).not.toContain(canary)
 
-      // 拒绝的写入触发日志也只含白名单字段，绝无 canary
+      // 拒绝的写入（日志白名单/无秘密由 store-audit-evidence @297 与 store-redaction @1225 覆盖）
       expect(
         codeOf(() =>
           s.recordToolEvidence(ACTOR, {
@@ -341,8 +341,6 @@ describe('runtime store: operations, CAS and unknown blocking', () => {
           })
         )
       ).toBe('invalid_input')
-      expect(logs.length).toBeGreaterThan(0)
-      for (const canary of [PIN, OTP, CALLER]) expect(logs.join('\n')).not.toContain(canary)
     } finally {
       s.close()
     }
@@ -454,7 +452,7 @@ describe('runtime store: operations, CAS and unknown blocking', () => {
     expect(codeOf(() => store.settleOperation(ACTOR, 'run_1', 'op_1', { at: T2, outcome: { kind: 'succeeded', outbound: false } as never }))).toBe(
       'invalid_input'
     )
-    const bigSummary = `${'A'.repeat(9000)} 13800138000`
+    const bigSummary = `13800138000 ${'A'.repeat(9000)}`
     const settled = store.settleOperation(ACTOR, 'run_1', 'op_1', {
       at: T2,
       outcome: { kind: 'succeeded', outbound: true, auditId: 'aud_1' },
@@ -468,6 +466,7 @@ describe('runtime store: operations, CAS and unknown blocking', () => {
       expect(Buffer.byteLength(outcome.result?.summary ?? '', 'utf8')).toBeLessThanOrEqual(8 * 1024)
       expect(outcome.result?.summary?.endsWith('…（截断）')).toBe(true)
       expect(outcome.result?.summary).not.toContain('13800138000')
+      expect(outcome.result?.summary).toContain('138****8000')
       expect(outcome.result?.elapsedMs).toBe(15)
     }
     expect(codeOf(() => store.settleOperation(ACTOR, 'run_1', 'op_1', { at: T3, outcome: { kind: 'cancelled', outbound: false } }))).toBe(

@@ -71,8 +71,11 @@ describe('compileCapset', () => {
         attempt()
       } catch (error) {
         const failure = error as CapsetLoadError
-        expect(failure.message).toContain('pipeHistory')
-        expect(failure.issues).toEqual([{ file: 'capset.json', path: '/sources/pipeHistory/dataScope', message: expect.stringContaining('pipeHistory') }])
+        const [issue] = failure.issues
+        expect(failure.issues).toHaveLength(1)
+        expect(issue).toMatchObject({ file: 'capset.json', path: '/sources/pipeHistory/dataScope' })
+        expect(failure.message.trim().length).toBeGreaterThan(0)
+        expect(issue?.message.trim().length).toBeGreaterThan(0)
         expect(failure.dataScopes?.undeclared.map((endpoint) => endpoint.name)).toEqual(['pipeHistory'])
       }
     })
@@ -99,14 +102,12 @@ describe('compileCapset', () => {
         attempt()
       } catch (error) {
         const failure = error as CapsetLoadError
-        expect(failure.message).toContain('alarm.query')
-        expect(failure.issues).toEqual([
-          {
-            file: 'capset.json',
-            path: '/bindings/alarm.query/request/path',
-            message: '工具 alarm.query 的出站路径 GET /api/alert/data/list 未在 sources 中声明（或该 source 缺 dataScope）',
-          },
-        ])
+        const [issue] = failure.issues
+        expect(failure.issues).toHaveLength(1)
+        expect(issue).toMatchObject({ file: 'capset.json', path: '/bindings/alarm.query/request/path' })
+        expect(failure.message.trim().length).toBeGreaterThan(0)
+        expect(issue?.message.trim().length).toBeGreaterThan(0)
+        expect(failure.dataScopes?.unsourced).toEqual([{ tools: ['alarm.query'], method: 'GET', path: '/api/alert/data/list' }])
       }
     })
 
@@ -157,11 +158,11 @@ describe('compileCapset', () => {
 
       const pathIssues = failure.issues.filter((issue) => issue.path.includes('/request/path'))
       expect(pathIssues).toHaveLength(1)
-      // 只点名第一个工具会让人以为第二个工具已经声明过了。
-      expect(pathIssues[0].message).toContain('alarm.query、alarm.list')
+      expect(pathIssues[0]).toMatchObject({ file: 'capset.json', path: '/bindings/alarm.query/request/path' })
+      expect(pathIssues[0]?.message.trim().length).toBeGreaterThan(0)
+      expect(failure.message.trim().length).toBeGreaterThan(0)
       expect(failure.dataScopes?.unsourced).toEqual([{ tools: ['alarm.query', 'alarm.list'], method: 'GET', path: '/api/alert/data/list' }])
-      // 与 server 启动日志同一个 `bindingLabel`：两边打印必须逐字相同，否则同一条缺陷会有两个名字。
-      expect(failure.reason).toContain('绑定 alarm.query、alarm.list → GET /api/alert/data/list')
+      expect(failure.reason?.trim().length ?? 0).toBeGreaterThan(0)
     })
 
     it('declaring GET does not cover POST on the same path: a write endpoint cannot ride on a read endpoint', () => {
@@ -180,13 +181,11 @@ describe('compileCapset', () => {
         attempt()
       } catch (error) {
         const failure = error as CapsetLoadError
-        expect(failure.issues).toEqual([
-          {
-            file: 'capset.json',
-            path: '/bindings/alarm.query/request/path',
-            message: '工具 alarm.query 的出站路径 POST /api/alert/data/list 未在 sources 中声明（或该 source 缺 dataScope）',
-          },
-        ])
+        const [issue] = failure.issues
+        expect(failure.issues).toHaveLength(1)
+        expect(issue).toMatchObject({ file: 'capset.json', path: '/bindings/alarm.query/request/path' })
+        expect(failure.message.trim().length).toBeGreaterThan(0)
+        expect(issue?.message.trim().length).toBeGreaterThan(0)
         expect(failure.dataScopes?.unsourced).toEqual([{ tools: ['alarm.query'], method: 'POST', path: '/api/alert/data/list' }])
       }
     })
@@ -234,13 +233,21 @@ describe('compileCapset', () => {
         failure = error as CapsetLoadError
       }
 
-      expect(failure?.issues).toEqual([
-        {
-          file: 'capset.json',
-          path: '/bindings/device.get/request/path',
-          message: '工具 device.get 的出站路径 GET /api/device/{deviceId} 与 sources 里的 device GET /api/device/{id} 只差占位名，模板串必须逐字一致',
-        },
-      ])
+      expect(failure).toBeInstanceOf(CapsetLoadError)
+      const issues = failure?.issues ?? []
+      const [issue] = issues
+      const unsourced = failure?.dataScopes?.unsourced ?? []
+      expect(issues).toHaveLength(1)
+      expect(issue).toMatchObject({ file: 'capset.json', path: '/bindings/device.get/request/path' })
+      expect(failure?.message.trim().length ?? 0).toBeGreaterThan(0)
+      expect(issue?.message.trim().length ?? 0).toBeGreaterThan(0)
+      expect(unsourced).toHaveLength(1)
+      expect(unsourced[0]).toMatchObject({
+        tools: ['device.get'],
+        method: 'GET',
+        path: '/api/device/{deviceId}',
+        mismatch: { source: 'device', path: '/api/device/{id}' },
+      })
     })
   })
 })
@@ -266,13 +273,12 @@ describe('symmetry between path placeholders and pathParams', () => {
     try {
       attempt()
     } catch (error) {
-      expect((error as CapsetLoadError).issues).toEqual([
-        {
-          file: 'bindings/device.get.json',
-          path: '/bindings/device.get/request/pathParams',
-          message: '路径占位 {deviceId} 没有在 pathParams 中给值：device.get',
-        },
-      ])
+      const issues = (error as CapsetLoadError).issues
+      const [issue] = issues
+      expect(issues).toHaveLength(1)
+      expect(issue).toMatchObject({ file: 'bindings/device.get.json', path: '/bindings/device.get/request/pathParams' })
+      expect(issue?.message.trim().length).toBeGreaterThan(0)
+      expect(issue?.message).toContain('deviceId')
     }
   })
 
@@ -283,13 +289,12 @@ describe('symmetry between path placeholders and pathParams', () => {
     try {
       attempt()
     } catch (error) {
-      expect((error as CapsetLoadError).issues).toEqual([
-        {
-          file: 'bindings/device.get.json',
-          path: '/bindings/device.get/request/pathParams',
-          message: 'pathParams 里的 deviceName 不是路径占位：device.get',
-        },
-      ])
+      const issues = (error as CapsetLoadError).issues
+      const [issue] = issues
+      expect(issues).toHaveLength(1)
+      expect(issue).toMatchObject({ file: 'bindings/device.get.json', path: '/bindings/device.get/request/pathParams' })
+      expect(issue?.message.trim().length).toBeGreaterThan(0)
+      expect(issue?.message).toContain('deviceName')
     }
   })
 

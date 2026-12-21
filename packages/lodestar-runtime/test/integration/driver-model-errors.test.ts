@@ -470,7 +470,7 @@ describe('AgentSliceDriver structured model error metadata (W3+W4 M-04 runtime)'
     const second = await runOnce()
     const expectedError: AgentSliceModelError | undefined = undefined
 
-    expect(JSON.stringify(first.result)).toBe(JSON.stringify(second.result))
+    expect(first.result).toEqual(second.result)
     expect('modelError' in first.result).toBe(false)
     expect(Object.keys(first.result)).not.toContain('modelError')
     expect(JSON.stringify(first.h.facts)).not.toContain('modelError')

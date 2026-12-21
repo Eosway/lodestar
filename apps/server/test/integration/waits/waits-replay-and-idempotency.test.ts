@@ -431,6 +431,27 @@ describe('W3b waits: approval, input, cancellation and expiry', () => {
         .submitInput(IDENTITY, runId, openSecond.id, { inputVersion: openSecond.inputVersion, values: { token: 'S3cretTokenValue' } })
         .catch((error: unknown) => error)
       expect(expired).toMatchObject({ code: 'wait_expired', status: 409 })
+      const publicExpired = expired as { code?: unknown; status?: unknown; message?: unknown; details?: unknown }
+      expect(
+        JSON.stringify({
+          code: publicExpired.code,
+          status: publicExpired.status,
+          message: publicExpired.message,
+          details: publicExpired.details,
+        })
+      ).not.toContain('S3cretTokenValue')
+      const reader = new DatabaseSync(h.dbPath)
+      try {
+        const rows = reader.prepare('SELECT values_redacted, values_internal FROM runtime_operation_inputs ORDER BY operation_id, input_version').all()
+        expect(rows.length).toBeGreaterThan(0)
+        expect(JSON.stringify(rows)).not.toContain('S3cretTokenValue')
+      } finally {
+        reader.close()
+      }
+      const internal = h.store.listConversationEntriesInternalForActor(ACTOR, 'conv_w3b_m08', { limit: 100 }).entries
+      expect(internal.length).toBeGreaterThan(0)
+      expect(JSON.stringify(internal)).not.toContain('S3cretTokenValue')
+      expect(JSON.stringify(h.store.listAudits(ACTOR, runId))).not.toContain('S3cretTokenValue')
     } finally {
       h.store.close()
     }

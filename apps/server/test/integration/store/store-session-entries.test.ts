@@ -162,7 +162,7 @@ describe('runtime store: session entries', () => {
     store.appendSessionEntry(ACTOR, { id: 'entry_2', conversationId: 'conv_1', runId: 'run_1', createdAt: T1, kind: 'user_input', text: 'u2' })
     store.appendSessionEntry(ACTOR, { id: 'entry_3', conversationId: 'conv_1', runId: 'run_1', createdAt: T1, kind: 'user_input', text: 'u3' })
 
-    const longText = `${'B'.repeat(9000)} 13800138000`
+    const longText = `13800138000 ${'B'.repeat(9000)}`
     const toolResult = store.appendSessionEntry(ACTOR, {
       id: 'entry_4',
       conversationId: 'conv_1',
@@ -179,6 +179,7 @@ describe('runtime store: session entries', () => {
       expect(toolResult.entry.truncated).toBe(true)
       expect(toolResult.entry.isError).toBe(false)
       expect(toolResult.entry.text).not.toContain('13800138000')
+      expect(toolResult.entry.text).toContain('138****8000')
       expect(Buffer.byteLength(toolResult.entry.text, 'utf8')).toBeLessThanOrEqual(8 * 1024)
     }
     expect(toolResult.events.map((event) => event.type)).toEqual(['entry.appended'])
