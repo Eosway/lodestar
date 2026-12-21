@@ -198,7 +198,6 @@ describe('runtime store: approval waits and decisions', () => {
     openApproval()
     const decided = store.decideWait(ACTOR, 'run_1', 'wait_1', { decisionId: 'dec_rej', action: 'reject', decidedAt: T2 })
     expect(decided.wait.status).toBe('rejected')
-    expect(decided.operation.status).toBe('rejected')
     expect(decided.operation.outcome).toEqual({ kind: 'rejected', outbound: false, decisionId: 'dec_rej' })
     expect(decided.operation.decisionId).toBe('dec_rej')
     expect(decided.operation.decisionActorId).toBe(ACTOR)

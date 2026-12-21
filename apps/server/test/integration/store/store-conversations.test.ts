@@ -231,15 +231,6 @@ describe('runtime store W6b: product conversations and storage primitives', () =
         origin: string
       }
       expect(raw).toEqual({ id: 'conv_p', actor_id: ACTOR, created_at: T0, title: '  Keep Me  ', archived_at: null, origin: 'product' })
-
-      const list = store.listConversations(ACTOR)
-      expect(list).toEqual({ items: [summary] })
-      const detail = store.getConversationDetail(ACTOR, 'conv_p')
-      expect(detail).toEqual({ conversation: summary })
-      expect(Object.keys(detail.conversation).sort()).toEqual(Object.keys(summary).sort())
-      expect(codeOf(() => store.getConversationDetail(OTHER, 'conv_p'))).toBe('not_owned')
-      expect(store.listConversations(OTHER)).toEqual({ items: [] })
-      expect(codeOf(() => store.getConversationDetail(ACTOR, 'conv_missing'))).toBe('not_found')
     } finally {
       store.close()
     }

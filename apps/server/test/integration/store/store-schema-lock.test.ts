@@ -84,9 +84,6 @@ describe('runtime store: schema isolation, lock and reopen', () => {
       )
       expect(tables.length).toBeGreaterThanOrEqual(13)
       expect(tables.every((name) => name.startsWith('runtime_'))).toBe(true)
-      for (const legacy of ['runs', 'run_events', 'tool_invocations', 'items', 'conversations']) {
-        expect(tables).not.toContain(legacy)
-      }
       db.close()
     } finally {
       store.close()

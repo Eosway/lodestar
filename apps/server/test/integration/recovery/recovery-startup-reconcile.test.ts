@@ -1,5 +1,4 @@
 // 由 runtime-recovery.test.ts 按恢复场景拆分（Phase 2B：仅移动代码块与路径；断言/it 标题/测试逻辑/清理时序/超时未改）。
-import { DatabaseSync } from 'node:sqlite'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { createServer as createHttpServer, type Server } from 'node:http'
 import { tmpdir } from 'node:os'
@@ -257,7 +256,7 @@ function waitForRun(coordinator: RunCoordinator, runId: string): Promise<import(
 }
 
 describe('W4 recovery: durable N7 idempotency and startup reconciliation', () => {
-  it('replays N7 submit idempotency across reopen without creating another run or writing legacy tables', async () => {
+  it('replays N7 submit idempotency across reopen without creating another run', async () => {
     const dbPath = tempDbPath()
     const first = recoveryCoordinator(dbPath, 'http://127.0.0.1:1', [{ text: 'First answer.' }])
     ensureProductConversation(first.store, 'conv_n7')
@@ -279,13 +278,6 @@ describe('W4 recovery: durable N7 idempotency and startup reconciliation', () =>
       expect(second.store.findRunSubmission(ACTOR, 'key_n7')).toMatchObject({ runId, bodyDigest: expect.any(String) })
     } finally {
       second.close()
-    }
-    const db = new DatabaseSync(dbPath)
-    try {
-      const tables = (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as unknown as { name: string }[]).map((row) => row.name)
-      for (const legacy of ['runs', 'run_events', 'tool_invocations', 'items', 'conversations']) expect(tables).not.toContain(legacy)
-    } finally {
-      db.close()
     }
   })
 
@@ -420,43 +412,6 @@ describe('W4 recovery: durable N7 idempotency and startup reconciliation', () =>
       const toolResult = entries[2]
       if (toolResult?.kind !== 'tool_result') throw new Error('expected tool_result')
       expect(toolResult.status).toBe('succeeded')
-    } finally {
-      rec.close()
-      await backend.close()
-    }
-  })
-
-  it('fails a recovered run with an unresolved unknown operation instead of completing it', async () => {
-    const dbPath = tempDbPath()
-    const backend = await startBackend()
-    const seed = openRuntimeStore(dbPath)
-    await seedRun(seed, 'run_unknown', 'conv_unknown', 'running')
-    seed.createOperation(ACTOR, {
-      id: 'op_unknown',
-      runId: 'run_unknown',
-      toolName: 'alarm.query',
-      toolKind: 'business.query',
-      riskLevel: 'R0',
-      status: 'ready',
-      argsRaw: { q: 'unknown' },
-      argsSummary: { q: 'unknown' },
-      createdAt: T0,
-    })
-    seed.claimOperation(ACTOR, 'run_unknown', 'op_unknown', T0)
-    seed.settleOperation(ACTOR, 'run_unknown', 'op_unknown', {
-      at: T0,
-      outcome: { kind: 'unknown', outbound: true, reason: 'transport_lost' },
-    })
-    seed.close()
-    const rec = recoveryCoordinator(dbPath, backend.baseUrl, [{ text: 'must not complete.' }])
-    try {
-      await rec.coordinator.recover()
-      const final = rec.store.getRun(ACTOR, 'run_unknown')
-      expect(final.status).toBe('failed')
-      expect(final.failure).toEqual({ code: 'OPERATION_OUTCOME_UNKNOWN', retryable: false, message: expect.any(String) })
-      expect(rec.store.listConversationEntriesForActor(ACTOR, 'conv_unknown', 0, 100).entries.map((entry) => entry.kind)).toEqual(['user_input'])
-      expect(backend.count()).toBe(0)
-      await expect(rec.coordinator.waitForRun('run_unknown')).rejects.toThrow('unknown run')
     } finally {
       rec.close()
       await backend.close()

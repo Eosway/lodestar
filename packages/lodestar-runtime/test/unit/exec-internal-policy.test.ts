@@ -60,7 +60,7 @@ function context(status: RuntimeContext['task']['status'], compensationTools?: r
   }
 }
 
-describe('exec internal policy/compose behavior (W5d)', () => {
+describe('exec internal policy/compose behavior', () => {
   it('Queued freezes every tool; Running allows read and C2 write', async () => {
     const frozen = await runTool(context('Queued'), { tool: 'alarm.query', args: {} })
     expect(frozen).toMatchObject({ ok: false, code: 'PRECONDITION_FAILED', reason: 'STATE_NOT_ALLOWED' })

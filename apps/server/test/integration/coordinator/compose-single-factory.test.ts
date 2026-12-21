@@ -2,7 +2,6 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { DatabaseSync } from 'node:sqlite'
 import type { StreamFn } from '@earendil-works/pi-agent-core'
 import { createAssistantMessageEventStream, type Api, type AssistantMessage, type Model } from '@earendil-works/pi-ai'
 import type { Binding, ToolManifest } from '@eosway/lodestar-capset'
@@ -12,7 +11,6 @@ import { compose, readSettings, type LoadedCapset, type ServerLogger } from '../
 import type { EnvSource } from '../../../src/env/index.js'
 import type { RequestIdentity } from '../../../src/identity.js'
 import { openRuntimeStore } from '../../../src/store/index.js'
-import { createLegacySchema } from '../../support/integration/legacy-db.js'
 
 const ACTOR = 'actor_w2b'
 
@@ -273,7 +271,7 @@ function scriptedStream(
   return { streamFn, contexts, streamOptions }
 }
 
-describe('W5c single assembly: coordinator only, legacy tables untouched', () => {
+describe('W5c single assembly: coordinator only', () => {
   it('exposes only the coordinator path from the single compose factory', async () => {
     const path = tempDbPath('w5c-assembly')
     const store = openRuntimeStore(path)
@@ -355,65 +353,6 @@ describe('W5c single assembly: coordinator only, legacy tables untouched', () =>
       expect(transport.calls).toHaveLength(1)
       expect(store.listAudits(ACTOR, 'run_assembly')).toHaveLength(1)
       expect(store.listOperations(ACTOR, 'run_assembly')).toHaveLength(1)
-      await composed.close()
-    } finally {
-      try {
-        store.close()
-      } catch {
-        // 已关闭。
-      }
-    }
-  })
-
-  it('keeps pre-existing legacy rows untouched when the coordinator path uses the same database file', async () => {
-    const path = tempDbPath('w5c-legacy-untouched')
-    const legacyDb = new DatabaseSync(path)
-    try {
-      createLegacySchema(legacyDb)
-      legacyDb
-        .prepare('INSERT INTO runs (id, conversation_id, actor_id, status, created_at) VALUES (?, ?, ?, ?, ?)')
-        .run('run_legacy_active', 'conv_legacy', 'u1', 'Running', '2026-12-01T00:00:00.000Z')
-      legacyDb
-        .prepare('INSERT INTO run_events (run_id, seq, type, at, payload) VALUES (?, ?, ?, ?, ?)')
-        .run('run_legacy_active', 1, 'run.start', '2026-12-01T00:00:00.000Z', JSON.stringify({ keep: 'yes' }))
-    } finally {
-      legacyDb.close()
-    }
-    const readLegacyRows = (): { runs: unknown[]; runEvents: unknown[] } => {
-      const db = new DatabaseSync(path)
-      try {
-        return {
-          runs: db.prepare('SELECT * FROM runs ORDER BY id').all(),
-          runEvents: db.prepare('SELECT * FROM run_events ORDER BY run_id, seq').all(),
-        }
-      } finally {
-        db.close()
-      }
-    }
-    const before = readLegacyRows()
-    expect(before.runs).toHaveLength(1)
-    expect(before.runEvents).toHaveLength(1)
-    const store = openRuntimeStore(path)
-    try {
-      const settings = readSettings(env({ LODESTAR_RECONCILE_INTERVAL_MS: '0' })).settings
-      const script = scriptedStream([{ kind: 'message', content: [{ type: 'text', text: 'No legacy writes.' }], stopReason: 'stop' }])
-      const composed = await compose({
-        settings,
-        capset: fakeCapset(),
-        store,
-        runtime: { streamFn: script.streamFn, now: tickingClock(), generateId: sequentialIds(), recoveryIntervalMs: 0 },
-        logger: new TestLogger() as unknown as ServerLogger,
-      })
-      store.createConversation(ACTOR, { id: 'conv_new', title: 'New path only', createdAt: T0 })
-      const terminal = await composed.coordinator.submit({
-        idempotencyKey: 'w41-coord-25',
-        identity: IDENTITY,
-        conversationId: 'conv_new',
-        text: 'New path only.',
-        runId: 'run_new_only',
-      }).completed
-      expect(terminal.status).toBe('completed')
-      expect(readLegacyRows()).toEqual(before)
       await composed.close()
     } finally {
       try {
