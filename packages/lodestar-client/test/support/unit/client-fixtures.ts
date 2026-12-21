@@ -180,3 +180,55 @@ export const RUN_FINISHED = persistent(2, 'run.finished', {
   answer: '完成',
   endedAt: T1,
 })
+
+export const W6_CONVERSATION_ID = 'conv_opaque_w6'
+
+export function summary(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    id: W6_CONVERSATION_ID,
+    title: '设备巡检',
+    createdAt: T0,
+    updatedAt: T1,
+    pendingApprovalCount: 1,
+    pendingInputCount: 2,
+    pendingWaitCount: 3,
+    ...overrides,
+  }
+}
+
+export function catalog(toolTitle = '查询报警'): Record<string, unknown> {
+  return {
+    capset: 'internal-capset-must-not-leak',
+    writeTools: 'on',
+    withheld: [{ tool: 'secret.tool', reason: 'internal' }],
+    diagnostics: [{ kind: 'degraded', reason: 'internal' }],
+    tools: [
+      {
+        name: 'alarm.query',
+        title: toolTitle,
+        kind: 'business.query',
+        internalFlag: 'must-not-leak',
+        ui: { card: 'table', title: '报警卡片', anyDisplayKey: 'kept-by-ui-contract' },
+        inputSchema: {
+          type: 'object',
+          title: 'root-unknown-field',
+          evilRoot: true,
+          properties: {
+            alarmId: {
+              type: 'string',
+              title: '报警编号',
+              secretField: 'must-not-leak',
+              enum: ['A-1', 'B-2'],
+              default: 'A-1',
+              additionalProperties: false,
+              required: ['nested'],
+              properties: { nested: { type: 'string', extraNested: 'drop' } },
+            },
+          },
+          required: ['alarmId'],
+          additionalProperties: false,
+        },
+      },
+    ],
+  }
+}
