@@ -1,0 +1,7 @@
+{
+  "name": "@eosway/lodestar-eval",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Internal, unpublished offline evaluation toolchain for Lodestar"
+}
