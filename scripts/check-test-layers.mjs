@@ -142,12 +142,12 @@ const PACKAGES = [
 /** 显式 external（非必需，不属任何 project、不计覆盖；允许条件 skip/realCapsetTest 仅在此清单内）。 */
 const EXTERNAL_FILES = [
   {
-    path: 'apps/server/test/integration/external/runtime-enum-labels.test.ts',
-    reason: '2 条 realCapsetTest 依赖兄弟仓 capset-water 真实资产；Phase 2 拆纯投影 6 条回 unit，资产组留 external/后续 eval',
+    path: 'apps/server/test/integration/external/runtime-enum-labels-assets.test.ts',
+    reason: '包含 2 条 realCapsetTest + 3 条静态闭包经 I/O barrel 的纯逻辑测试，非必需 external，后续 Phase 3/src 清理再回迁',
   },
   {
-    path: 'packages/lodestar-spec/test/integration/external/input-schema.test.ts',
-    reason: '含真实 capset-water 外部资产条件 skip 组；Phase 2 纯函数组回 unit，资产组留 external/后续 eval',
+    path: 'packages/lodestar-spec/test/integration/external/input-schema-assets.test.ts',
+    reason: '真实 capset-water 外部资产条件 skip 组，纯函数 11 tests 已回 unit，资产组留 external/后续 eval',
   },
 ]
 
