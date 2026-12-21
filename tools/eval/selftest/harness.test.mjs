@@ -363,8 +363,8 @@ test('scripted model endpoint speaks Responses SSE, records only allowlisted vis
 
 test('harness CLI exposes offline plan and matrix commands without touching real L3 runs', () => {
   const packageJson = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8'))
-  assert.equal(packageJson.scripts['eval:harness'], 'node scripts/eval.mjs harness')
-  assert.equal(packageJson.scripts['eval:harness:plan'], 'node scripts/eval.mjs harness --plan full')
+  assert.equal(packageJson.scripts['eval:harness'], 'node tools/eval/cli/index.mjs harness')
+  assert.equal(packageJson.scripts['eval:harness:plan'], 'node tools/eval/cli/index.mjs harness --plan full')
 
   const fullPlan = spawnSync(process.execPath, ['tools/eval/cli/index.mjs', 'harness', '--plan', 'full'], { cwd: REPO_ROOT, encoding: 'utf8' })
   assert.equal(fullPlan.status, 0, fullPlan.stderr)

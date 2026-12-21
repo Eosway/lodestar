@@ -15,6 +15,7 @@ import { fileURLToPath } from 'node:url'
 
 import { assertIsolatedSelftestReportPath, createSelftestReportTag, removeIsolatedSelftestReport, runCase, runSuite } from '../legacy/v1/runner.mjs'
 import { LEGACY_FAILURE_DUMP_ENV } from '../legacy/v1/failure-dump-gate.mjs'
+import { cleanupLiveFailureEvidence } from './live-failure-cleanup.mjs'
 
 const ROOT = resolve(fileURLToPath(new URL('../../..', import.meta.url)))
 
@@ -69,6 +70,11 @@ test('R2 hitting an unrecorded route fails with fixture_missing evidence', { ski
     routes: [{ method: 'GET', path: '/device?current=1&pageSize=1', times: 1, response: { status: 200, body: { error: 0 } } }],
   })
   const result = await runCase(spec, { root: ROOT, fixturesDir: tree.fixturesDir, tempRoot: tree.tempRoot, env: { [LEGACY_FAILURE_DUMP_ENV]: '1' } })
+  // P4 live R2 口径：仅此显式 live R2 在显式本地开关下写真实 repo 的 gated 安全失败留证，
+  // 测试结束清理本次生成的 evidenceDir，不留下真实 .local/task/evals/failures 残留。
+  t.after(() => {
+    cleanupLiveFailureEvidence({ root: ROOT, evidenceDir: result.evidenceDir, caseId: 'r-miss' })
+  })
 
   assert.equal(result.passed, false, '夹具漏配不许判绿')
   const fixtureFailures = result.failures.filter((failure) => failure.key === 'fixture')

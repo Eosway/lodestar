@@ -516,7 +516,7 @@ test('R7 metrics 四个数都在（成功率 0/1 也算）', () => {
   assert.equal(empty.passRate, 0)
 })
 
-test('P3 root eval:selftest points new tools selftest, excludes live suite, and has no implicit env-file loader', () => {
+test('P4 root eval:* points new tools CLI/selftest, excludes live suite from default, and has no implicit env-file loader', () => {
   const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'))
   const offlineScript = pkg.scripts['eval:selftest']
   const liveScript = pkg.scripts['eval:selftest:live']
@@ -526,6 +526,17 @@ test('P3 root eval:selftest points new tools selftest, excludes live suite, and 
   assert.doesNotMatch(offlineScript, /runner\.live\.mjs/)
   assert.match(liveScript, /runner\.live\.mjs/)
   assert.equal(pkg.scripts['eval:selftest:with-build'], 'pnpm build && pnpm eval:selftest')
+  for (const [name, expected] of Object.entries({
+    'eval:lint': 'node tools/eval/cli/index.mjs --lint --cases ../capset-water/evals/cases',
+    'eval:fast': 'node tools/eval/cli/index.mjs --fast --cases ../capset-water/evals/cases',
+    'eval:full': 'node tools/eval/cli/index.mjs --full --cases ../capset-water/evals/cases --concurrency 2',
+    'eval:l3:fast': 'node tools/eval/cli/index.mjs l3 --mode fast --cases ../capset-water/evals/cases',
+    'eval:l3:full': 'node tools/eval/cli/index.mjs l3 --mode full --cases ../capset-water/evals/cases',
+    'eval:harness': 'node tools/eval/cli/index.mjs harness',
+    'eval:harness:plan': 'node tools/eval/cli/index.mjs harness --plan full',
+  })) {
+    assert.equal(pkg.scripts[name], expected, `${name} must point to new tools CLI with unchanged args`)
+  }
   assert.equal('tools/eval/selftest/runner.live.mjs'.endsWith('.test.mjs'), false)
 
   const offlineSource = readFileSync(fileURLToPath(import.meta.url), 'utf8')
