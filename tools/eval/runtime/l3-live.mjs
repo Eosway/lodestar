@@ -5,7 +5,7 @@
  * 与真实 OpenAI-compatible 模型网关（通过本机透明记录代理）。判定复用同一个 judge v2，
  * 统计复用 eval-l3.mjs。本模块顶层不导入 eval-harness / dist，只有真正执行样本时才动态加载。
  *
- * 测试只使用本机回环脚本化 upstream；本卡不执行真实模型，也不读取 env.ps1。
+ * 测试只使用本机回环脚本化 upstream；本卡不执行真实模型，也不读取隐式环境脚本。
  */
 
 import { randomBytes } from 'node:crypto'
@@ -164,6 +164,45 @@ function sleep(ms) {
   return new Promise((done) => setTimeout(done, ms))
 }
 
+/**
+ * OS 无关的 containment 规范化：存在路径/最近存在祖先使用 realpath（解析 /var↔/private/var 与 junction/symlink），
+ * 对不存在的尾部按词法规范化后拼回。只用于安全比较，不改变对外返回的调用方路径字符串。
+ */
+export function canonicalizeEvalPath(target) {
+  const absolute = resolve(target)
+  const tail = []
+  let current = absolute
+  while (!existsSync(current)) {
+    const parent = dirname(current)
+    if (parent === current) return absolute
+    tail.unshift(basename(current))
+    current = parent
+  }
+  try {
+    return resolve(realpathSync(current), ...tail)
+  } catch {
+    throw new LiveEvidenceError('evidence_symlink', `cannot canonicalize path safely: ${current}`)
+  }
+}
+
+function canonicalPathKey(target) {
+  return process.platform === 'win32' ? target.toLowerCase() : target
+}
+
+function sameCanonicalPath(left, right) {
+  return canonicalPathKey(left) === canonicalPathKey(right)
+}
+
+function isCanonicalDescendant(path, base) {
+  const baseKey = canonicalPathKey(base)
+  const prefix = baseKey.endsWith(sep) ? baseKey : `${baseKey}${sep}`
+  return canonicalPathKey(path).startsWith(prefix)
+}
+
+function isCanonicalWithinOrEqual(path, base) {
+  return sameCanonicalPath(path, base) || isCanonicalDescendant(path, base)
+}
+
 function isHttpUrl(value) {
   try {
     const parsed = new URL(value)
@@ -211,7 +250,7 @@ export function validateLiveModelConfig(input) {
   }
 }
 
-/** 只从显式 env 对象读取 MODEL_*（不读 env.ps1，不触碰其他变量）。 */
+/** 只从显式 env 对象读取 MODEL_*（不读隐式环境脚本，不触碰其他变量）。 */
 export function readLiveModelEnv(env = process.env) {
   const source = isPlainObject(env) ? env : {}
   return validateLiveModelConfig({
@@ -562,12 +601,23 @@ export function createLiveEvidenceWriter({ cwd = process.cwd(), mode, runId, sec
   const prefix = `${baseDir}${sep}`
   if (dir === baseDir || !dir.startsWith(prefix)) throw new LiveEvidenceError('invalid_run_id', `evidence run directory escapes evidence root: ${runId}`)
   const max = normalizeLimits(limits)
+  const canonicalCwd = canonicalizeEvalPath(absCwd)
+  const plannedBase = canonicalizeEvalPath(baseDir)
+  const plannedDir = canonicalizeEvalPath(dir)
+  if (!sameCanonicalPath(dirname(plannedDir), plannedBase) || !isCanonicalWithinOrEqual(plannedBase, canonicalCwd)) {
+    throw new LiveEvidenceError('evidence_symlink', `live evidence root resolves outside the trusted cwd through a symlink: ${baseDir}`)
+  }
   mkdirSync(baseDir, { recursive: true })
   try {
     mkdirSync(dir, { recursive: false })
   } catch (error) {
     if (error && error.code === 'EEXIST') throw new LiveEvidenceError('run_exists', `live evidence run directory already exists: ${dir}`)
     throw error
+  }
+  const canonicalBase = canonicalizeEvalPath(baseDir)
+  const canonicalDir = canonicalizeEvalPath(dir)
+  if (!sameCanonicalPath(dirname(canonicalDir), canonicalBase) || !isCanonicalWithinOrEqual(canonicalBase, canonicalCwd)) {
+    throw new LiveEvidenceError('evidence_symlink', `live evidence root resolves outside the trusted cwd through a symlink: ${baseDir}`)
   }
   const files = []
   let totalBytes = 0
@@ -763,7 +813,7 @@ export async function runL3LiveCase(caseSpec, options = {}) {
   const mode = options.mode ?? 'fast'
   const profile = options.profile ?? getL3Profile(mode)
   const model = options.model === undefined ? readLiveModelEnv(options.env ?? process.env) : validateLiveModelConfig(options.model)
-  const fixturesDir = resolve(options.fixturesDir ?? join(DEFAULT_REPO_ROOT, 'scripts', 'test', 'fixtures', 'eval-case-v2'))
+  const fixturesDir = resolve(options.fixturesDir ?? join(MODULE_DIR, '..', 'selftest', 'fixtures', 'eval-case-v2'))
   const fixture = options.fixture ?? loadCaseFixture(fixturesDir, caseSpec.id, caseSpec.fixture ?? caseSpec.id)
   if (fixture.format !== 'v2') throw new LiveDriverError('fixture_not_v2', `l3-core case ${caseSpec.id} requires a v2 fixture; loaded format=${fixture.format}`)
   const capsetDir = options.capsetDir ?? undefined
@@ -1169,7 +1219,17 @@ export function recoverL3Summary({ evidenceDir, cwd = process.cwd(), evidenceRoo
   const absCwd = resolve(cwd)
   const absRoot = evidenceRoot === undefined ? resolve(absCwd, ...LIVE_EVIDENCE_ROOT) : resolve(absCwd, evidenceRoot)
   const absRunDir = resolve(absCwd, evidenceDir)
-  if (dirname(absRunDir) !== absRoot) {
+  const lexicalDirectChild = dirname(absRunDir) === absRoot
+  const canonicalCwd = canonicalizeEvalPath(absCwd)
+  const canonicalRoot = canonicalizeEvalPath(absRoot)
+  const canonicalRunDir = canonicalizeEvalPath(absRunDir)
+  if (!isCanonicalWithinOrEqual(canonicalRoot, canonicalCwd)) {
+    throw new LiveEvidenceError('evidence_symlink', `live evidence root resolves outside the trusted cwd through an ancestor symlink: ${absRoot}`)
+  }
+  if (!sameCanonicalPath(dirname(canonicalRunDir), canonicalRoot)) {
+    if (lexicalDirectChild && existsSync(absRunDir)) {
+      throw new LiveEvidenceError('evidence_symlink', `raw evidence directory resolves outside or through a symlink: ${absRunDir}`)
+    }
     throw new LiveEvidenceError('evidence_path_outside_root', `raw evidence directory must be a direct child of ${absRoot}: ${absRunDir}`)
   }
   const runDirName = basename(absRunDir)
@@ -1185,7 +1245,7 @@ export function recoverL3Summary({ evidenceDir, cwd = process.cwd(), evidenceRoo
   if (!runStat.isDirectory()) throw new LiveEvidenceError('evidence_invalid', `raw evidence directory is not a directory: ${absRunDir}`)
   const realRoot = realpathSync(absRoot)
   const realRunDir = realpathSync(absRunDir)
-  if (dirname(realRunDir) !== realRoot || basename(realRunDir) !== runDirName) {
+  if (!sameCanonicalPath(dirname(realRunDir), realRoot) || basename(realRunDir) !== runDirName) {
     throw new LiveEvidenceError('evidence_symlink', `raw evidence directory resolves outside or through a symlink: ${absRunDir}`)
   }
 
@@ -1213,7 +1273,7 @@ export function recoverL3Summary({ evidenceDir, cwd = process.cwd(), evidenceRoo
   if (reportStat.size > MAX_SUMMARY_BYTES) throw new LiveEvidenceError('report_too_large', `report.md exceeds ${MAX_SUMMARY_BYTES} bytes`)
   evidenceLstat(samplesDir, { what: 'samples directory', missingCode: 'samples_missing', directory: true })
   const realSamplesDir = realpathSync(samplesDir)
-  if (dirname(realSamplesDir) !== realRunDir || basename(realSamplesDir) !== 'samples') {
+  if (!sameCanonicalPath(dirname(realSamplesDir), realRunDir) || basename(realSamplesDir) !== 'samples') {
     throw new LiveEvidenceError('evidence_symlink', `samples directory resolves outside the raw evidence directory: ${samplesDir}`)
   }
 

@@ -14,10 +14,10 @@ import { tmpdir } from 'node:os'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 
-import { buildSlot, compareReportIdentity, compareSlots, emptyBaseline, median, mergeSlot, percentile, readBaseline } from '../eval-baseline.mjs'
+import { buildSlot, compareReportIdentity, compareSlots, emptyBaseline, median, mergeSlot, percentile, readBaseline } from '../legacy/v1/baseline.mjs'
 
 /** 仓根：CLI 用例要按仓库位置执行脚本，不能依赖跑测试时的 cwd。 */
-const REPO_ROOT = fileURLToPath(new URL('../..', import.meta.url))
+const REPO_ROOT = fileURLToPath(new URL('../../..', import.meta.url))
 
 /** 一份最小 full 报告：字段只保留 buildSlot 会读的那些。 */
 function report(overrides = {}) {

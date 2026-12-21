@@ -8,8 +8,9 @@
 import { randomBytes } from 'node:crypto'
 import { createServer as createHttpServer } from 'node:http'
 import { existsSync, readFileSync, rmSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
+import { fileURLToPath } from 'node:url'
 
 import { createStub } from './stub.mjs'
 import { prepareFixtureDocument } from '../../domain/fixture-v2.mjs'
@@ -1332,7 +1333,7 @@ export async function runNaturalGateCase(caseSpec, options = {}) {
       evidenceRunId,
     }
   }
-  const capsetDir = process.env.LODESTAR_EVAL_CAPSET ?? 'D:\\Code\\hrkj\\capset-water'
+  const capsetDir = process.env.LODESTAR_EVAL_CAPSET ?? resolve(dirname(fileURLToPath(import.meta.url)), '../../selftest/fixtures/eval-harness-capset')
   const fixturesDir = providedFixturesDir ?? join(capsetDir, 'evals', 'fixtures')
   let fixtureRoutes
   try {

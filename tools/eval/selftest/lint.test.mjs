@@ -14,9 +14,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { lintCases } from '../eval.mjs'
+import { lintCases } from '../cli/index.mjs'
 
-const EVAL_CLI = fileURLToPath(new URL('../eval.mjs', import.meta.url))
+const EVAL_CLI = fileURLToPath(new URL('../cli/index.mjs', import.meta.url))
 
 /** 造一个临时根目录：`<root>/cases/*.json` + `<root>/fixtures/routes.json`。 */
 function makeTree(t, { cases, routes }) {

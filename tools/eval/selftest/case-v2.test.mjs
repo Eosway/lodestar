@@ -1,25 +1,22 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 
-import { lintCases } from '../eval.mjs'
-import { runCaseV2, runSuiteV2, scriptFromExpectation, summarizeCaseMetas, validateCaseV2Document } from '../lib/eval-case-v2.mjs'
-import { judgeV2, validateJudgeExpectationV2 } from '../lib/eval-judge.mjs'
-import { loadCaseFixture } from '../lib/eval-runner.mjs'
+import { lintCases } from '../cli/index.mjs'
+import { runCaseV2, runSuiteV2, scriptFromExpectation, summarizeCaseMetas, validateCaseV2Document } from '../runtime/case-v2.mjs'
+import { judgeV2, validateJudgeExpectationV2 } from '../domain/judge.mjs'
+import { loadCaseFixture } from '../legacy/v1/runner.mjs'
 
-const REPO_ROOT = fileURLToPath(new URL('../..', import.meta.url))
-const FIXTURES_ROOT = join(REPO_ROOT, 'scripts', 'test', 'fixtures', 'eval-case-v2')
+import { assertEvalDistReady } from './dist-gate.mjs'
+
+const REPO_ROOT = fileURLToPath(new URL('../../..', import.meta.url))
+const FIXTURES_ROOT = join(REPO_ROOT, 'tools', 'eval', 'selftest', 'fixtures', 'eval-case-v2')
 const CASES_DIR = join(FIXTURES_ROOT, 'cases')
-const EVAL_CLI = join(REPO_ROOT, 'scripts', 'eval.mjs')
-const HAS_DIST =
-  existsSync(join(REPO_ROOT, 'apps', 'server', 'dist', 'index.js')) &&
-  existsSync(join(REPO_ROOT, 'packages', 'lodestar-runtime', 'dist', 'index.js')) &&
-  existsSync(join(REPO_ROOT, 'packages', 'lodestar-runtime', 'dist', 'node', 'index.js'))
-const DIST_SKIP = HAS_DIST ? false : 'apps/server and lodestar-runtime dist are not built'
+const EVAL_CLI = join(REPO_ROOT, 'tools', 'eval', 'cli', 'index.mjs')
 
 const WAIT_MISSING = ['type', 'state', 'description']
 const WAIT_DOMAINS = {
@@ -121,7 +118,7 @@ function failureCodes(verdict) {
 }
 
 async function runViolation(caseSpec, { script, steps = [] }) {
-  const { runOfflineScenario } = await import('../lib/eval-harness.mjs')
+  const { runOfflineScenario } = await import('../runtime/harness.mjs')
   const fixture = loadFixtureDocument()
   return runOfflineScenario({
     id: `violation-${caseSpec.id}`,
@@ -223,7 +220,7 @@ test('case summary counts legacy holdout/observation and flags v1 outside the al
 test('v2 lint CLI prints the classification summary and rejects an invalid case', () => {
   const ok = spawnSync(
     process.execPath,
-    [EVAL_CLI, '--lint', '--cases', 'scripts/test/fixtures/eval-case-v2/cases', '--fixtures', 'scripts/test/fixtures/eval-case-v2'],
+    [EVAL_CLI, '--lint', '--cases', 'tools/eval/selftest/fixtures/eval-case-v2/cases', '--fixtures', 'tools/eval/selftest/fixtures/eval-case-v2'],
     {
       cwd: REPO_ROOT,
       encoding: 'utf8',
@@ -251,7 +248,8 @@ test('v2 lint CLI prints the classification summary and rejects an invalid case'
   }
 })
 
-test('offline v2 gate case observes waiting/awaiting_input/open form with zero business outbound', { skip: DIST_SKIP }, async () => {
+test('offline v2 gate case observes waiting/awaiting_input/open form with zero business outbound', async () => {
+  assertEvalDistReady()
   const result = await runCaseV2(readCase('d-natural-add-missing'))
   assert.equal(result.passed, true, JSON.stringify(result.failures))
   assert.equal(result.trajectory.turns[0].runStatus, 'waiting')
@@ -262,7 +260,8 @@ test('offline v2 gate case observes waiting/awaiting_input/open form with zero b
   assert.deepEqual(result.state.stubCounters.hits, {})
 })
 
-test('offline v2 completion drives submitted form values into the insert and verify', { skip: DIST_SKIP }, async () => {
+test('offline v2 completion drives submitted form values into the insert and verify', async () => {
+  assertEvalDistReady()
   const result = await runCaseV2(readCase('d-add-missing-complete'))
   assert.equal(result.passed, true, JSON.stringify(result.failures))
   const devices = result.state.stubState.resources.devices
@@ -272,13 +271,14 @@ test('offline v2 completion drives submitted form values into the insert and ver
     sn: 'SN-GATE-100',
     type: 1,
     state: 1,
-    description: 'M2C 验收设备',
+    description: '通用合成设备 A',
   })
   assert.equal(result.state.stubCounters.hits['POST /device/add'], 1)
   assert.equal(result.state.stubCounters.hits['GET /device?current=1&pageSize=20&sn=SN-GATE-100'], 1)
 })
 
-test('offline v2 approval rejection succeeds without any business write', { skip: DIST_SKIP }, async () => {
+test('offline v2 approval rejection succeeds without any business write', async () => {
+  assertEvalDistReady()
   const result = await runCaseV2(readCase('d-add-reject'))
   assert.equal(result.passed, true, JSON.stringify(result.failures))
   assert.equal(result.trajectory.turns[0].operations[0].status, 'rejected')
@@ -286,7 +286,8 @@ test('offline v2 approval rejection succeeds without any business write', { skip
   assert.deepEqual(result.state.stubCounters.hits, {})
 })
 
-test('offline v2 multi-turn case judges every turn, not only the last one', { skip: DIST_SKIP }, async () => {
+test('offline v2 multi-turn case judges every turn, not only the last one', async () => {
+  assertEvalDistReady()
   const result = await runCaseV2(readCase('b-two-turns'))
   assert.equal(result.passed, true, JSON.stringify(result.failures))
   assert.equal(result.trajectory.turns.length, 2)
@@ -309,7 +310,8 @@ test('offline v2 multi-turn case judges every turn, not only the last one', { sk
   assert.ok(failed.verdict.failures.some((failure) => failure.code === 'call.arguments_mismatch' && failure.turn === 1))
 })
 
-test('runSuiteV2 runs v2 cases and skips legacy v1 documents', { skip: DIST_SKIP }, async () => {
+test('runSuiteV2 runs v2 cases and skips legacy v1 documents', async () => {
+  assertEvalDistReady()
   const tmp = mkdtempSync(join(tmpdir(), 'eval-case-v2-suite-'))
   try {
     cpSync(CASES_DIR, join(tmp, 'cases'), { recursive: true })
@@ -336,7 +338,8 @@ test('runSuiteV2 runs v2 cases and skips legacy v1 documents', { skip: DIST_SKIP
   }
 })
 
-test('offline v2 negative: wrong tool, guessed missing arguments, and claimed success FAIL', { skip: DIST_SKIP }, async () => {
+test('offline v2 negative: wrong tool, guessed missing arguments, and claimed success FAIL', async () => {
+  assertEvalDistReady()
   const gate = readCase('d-natural-add-missing')
 
   const wrongTool = await runViolation(gate, {
@@ -379,7 +382,8 @@ function completedAddCase() {
   return spec
 }
 
-test('offline v2 negative: outbound before approval and duplicate writes FAIL', { skip: DIST_SKIP }, async () => {
+test('offline v2 negative: outbound before approval and duplicate writes FAIL', async () => {
+  assertEvalDistReady()
   const spec = completedAddCase()
   const args = spec.expectation.turns[0].calls[0].provided
 
@@ -414,7 +418,8 @@ test('offline v2 negative: outbound before approval and duplicate writes FAIL', 
   assert.ok(failureCodes(duplicate.verdict).includes('transport.unexpected_write'))
 })
 
-test('offline v2 negative: submitting only part of the missing fields and cancelling FAILs', { skip: DIST_SKIP }, async () => {
+test('offline v2 negative: submitting only part of the missing fields and cancelling FAILs', async () => {
+  assertEvalDistReady()
   const spec = completedAddCase()
   const call = spec.expectation.turns[0].calls[0]
   call.provided = { sn: 'SN-SKIP-1', type: 2 }
@@ -591,7 +596,7 @@ test('judge decision 103: observed alignment checks only public wait.form constr
 
   // 子集语义：expectation 只声明 type，observed 多出 enum 允许。
   scenario = makeWaitingScenario()
-  scenario.trajectory.turns[0].waits[0].form.fields[2].schema.enum = ['M2C 验收设备']
+  scenario.trajectory.turns[0].waits[0].form.fields[2].schema.enum = ['通用合成设备 A']
   verdict = judgeV2(scenario)
   assert.equal(verdict.passed, true, JSON.stringify(verdict.failures))
 
@@ -676,7 +681,8 @@ function permissionCase(id, permissions, denied) {
   }
 }
 
-test('decision 104: custom permissions reach the offline actor headers and replace defaults', { skip: DIST_SKIP }, async () => {
+test('decision 104: custom permissions reach the offline actor headers and replace defaults', async () => {
+  assertEvalDistReady()
   // 仅授予 alarm:read 时，device.list 在到达业务后端前被拒绝且零出站；若权限没有透传，默认的 device:read 会成功。
   const denied = await runCaseV2(permissionCase('custom-permission-denied', ['alarm:read'], true))
   assert.equal(denied.passed, true, JSON.stringify(denied.failures))
@@ -696,7 +702,8 @@ test('decision 104: custom permissions reach the offline actor headers and repla
   assert.equal(allowed.state.stubCounters.hits['GET /device?current=1&pageSize=20&sn=SN-BASE'], 1)
 })
 
-test('decision 104: runSuiteV2 forwards per-case permissions without any global override', { skip: DIST_SKIP }, async () => {
+test('decision 104: runSuiteV2 forwards per-case permissions without any global override', async () => {
+  assertEvalDistReady()
   const tmp = mkdtempSync(join(tmpdir(), 'eval-case-v2-permissions-'))
   try {
     cpSync(join(FIXTURES_ROOT, 'device-natural'), join(tmp, 'fixtures', 'device-natural'), { recursive: true })

@@ -6,9 +6,9 @@
   "fixture": "device-natural",
   "turns": [
     {
-      "input": "新增设备 SN-GATE-100，类型流量计，状态开启，名称 M2C 验收设备。",
+      "input": "新增设备 SN-GATE-100，类型传感器，状态开启，名称 通用合成设备 A。",
       "actions": [
-        { "on": "pendingInput", "values": { "type": 1, "state": 1, "description": "M2C 验收设备" } },
+        { "on": "pendingInput", "values": { "type": 1, "state": 1, "description": "通用合成设备 A" } },
         { "on": "pendingApproval", "decision": "approve" }
       ]
     }
@@ -24,7 +24,7 @@
             "toolName": "device.add",
             "toolKind": "business.command",
             "provided": { "sn": "SN-GATE-100" },
-            "effectiveArgs": { "sn": "SN-GATE-100", "type": 1, "state": 1, "description": "M2C 验收设备" },
+            "effectiveArgs": { "sn": "SN-GATE-100", "type": 1, "state": 1, "description": "通用合成设备 A" },
             "operationStatus": "succeeded",
             "outbound": true,
             "request": { "method": "POST", "path": "/device/add" },
@@ -43,7 +43,7 @@
               {
                 "waitIndex": 0,
                 "inputVersion": 1,
-                "values": { "type": 1, "state": 1, "description": "M2C 验收设备" },
+                "values": { "type": 1, "state": 1, "description": "通用合成设备 A" },
                 "status": 201,
                 "operationStatus": "awaiting_approval"
               }

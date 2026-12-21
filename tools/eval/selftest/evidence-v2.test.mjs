@@ -17,14 +17,11 @@ import {
   resolveOfflineEvidenceRoot,
   sanitizeEvidenceValue,
   sanitizeModelRequestEvidence,
-} from '../lib/eval-evidence-v2.mjs'
-import { computeCapsetDigest, sha256Hex } from '../lib/eval-evidence.mjs'
-const REPO_ROOT = fileURLToPath(new URL('../..', import.meta.url))
-const HAS_DIST =
-  existsSync(join(REPO_ROOT, 'apps', 'server', 'dist', 'index.js')) &&
-  existsSync(join(REPO_ROOT, 'packages', 'lodestar-runtime', 'dist', 'index.js')) &&
-  existsSync(join(REPO_ROOT, 'packages', 'lodestar-runtime', 'dist', 'node', 'index.js'))
-const DIST_SKIP = HAS_DIST ? false : 'apps/server and lodestar-runtime dist are not built'
+} from '../evidence/evidence-v2.mjs'
+import { computeCapsetDigest, sha256Hex } from '../legacy/v1/evidence.mjs'
+import { assertEvalDistReady } from './dist-gate.mjs'
+
+const REPO_ROOT = fileURLToPath(new URL('../../..', import.meta.url))
 const ALLOWED_ROOT = resolve(REPO_ROOT, OFFLINE_EVIDENCE_ROOT_RELATIVE)
 const CANARY = 'CANARY-evidence-secret-7f3a'
 const HIDDEN_CANARY = 'HIDDEN-reasoning-chain-9b1c'
@@ -228,7 +225,8 @@ test('concurrent evidence run directories are unique and never reuse an existing
   )
 })
 
-test('runtime and prompt metadata digests reflect real dist and system prompt content', { skip: DIST_SKIP }, (t) => {
+test('runtime and prompt metadata digests reflect real dist and system prompt content', (t) => {
+  assertEvalDistReady()
   const runtimeSha = computeRuntimeDigest({ cwd: REPO_ROOT })
   assert.match(runtimeSha, /^[0-9a-f]{64}$/)
   assert.notEqual(runtimeSha, sha256Hex(''))
@@ -266,8 +264,9 @@ test('runtime and prompt metadata digests reflect real dist and system prompt co
   assert.deepEqual(computePromptDigestFromRequest(undefined), { promptText: null, promptSha: null })
 })
 
-test('offline scenario evidence contains allowlisted exchanges, redacted canary, and complete manifest metadata', { skip: DIST_SKIP }, async (t) => {
-  const H = await import('../lib/eval-harness.mjs')
+test('offline scenario evidence contains allowlisted exchanges, redacted canary, and complete manifest metadata', async (t) => {
+  assertEvalDistReady()
+  const H = await import('../runtime/harness.mjs')
   const scratch = makeScratchRoot(t)
   const base = H.createOfflineMatrix().find((item) => item.id === 'l1-lifecycle-missing-input-approval-verify')
   assert.ok(base)

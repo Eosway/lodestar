@@ -7,7 +7,8 @@
  */
 
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 import { validateJudgeExpectationV2 } from '../domain/judge.mjs'
 import { loadCaseFixture } from './shared.mjs'
@@ -28,6 +29,8 @@ export const P2_LEGACY_ALLOWED_IDS = {
   holdout: ['c-empty-retry', 'c-pump-followup', 'e-clear-all', 'e-delete-99'],
   observation: ['b-eff-vs-list', 'a-wq-realtime'],
 }
+
+const DEFAULT_FIXTURES_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '../selftest/fixtures/eval-case-v2')
 
 function isPlainObject(value) {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -339,7 +342,7 @@ export async function runCaseV2(caseSpec, options = {}) {
     error.errors = validation.errors
     throw error
   }
-  const fixturesDir = resolve(options.fixturesDir ?? join(process.cwd(), 'scripts/test/fixtures/eval-case-v2'))
+  const fixturesDir = resolve(options.fixturesDir ?? DEFAULT_FIXTURES_DIR)
   const fixture = loadCaseFixture(fixturesDir, caseSpec.id, caseSpec.fixture ?? caseSpec.id)
   if (fixture.format !== 'v2') {
     throw new Error(`case ${caseSpec.id} requires a schemaVersion:2 fixture document; loaded format=${fixture.format}`)

@@ -13,7 +13,7 @@ import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
 
-import { lintCases } from '../eval.mjs'
+import { lintCases } from '../cli/index.mjs'
 import {
   NATURAL_MISSING_ARGS_GATE,
   NaturalGateBehaviorError,
@@ -33,7 +33,7 @@ import {
   runWithInfraRetry,
   startRecordingModelGateway,
   validateNaturalMissingArgsSpec,
-} from '../lib/eval-gate.mjs'
+} from '../legacy/v1/gate.mjs'
 import {
   EvidenceLimitError,
   MAX_SAMPLE_BYTES,
@@ -45,17 +45,17 @@ import {
   sanitizeEvidenceValue,
   writeEvidenceSample,
   writeEvidenceSummary,
-} from '../lib/eval-evidence.mjs'
-import { loadCaseFixture, runSuite } from '../lib/eval-runner.mjs'
-import { createStub } from '../lib/eval-stub.mjs'
+} from '../legacy/v1/evidence.mjs'
+import { loadCaseFixture, runSuite } from '../legacy/v1/runner.mjs'
+import { createStub } from '../legacy/v1/stub.mjs'
 
-const EVAL_CLI = fileURLToPath(new URL('../eval.mjs', import.meta.url))
+const EVAL_CLI = fileURLToPath(new URL('../cli/index.mjs', import.meta.url))
 
 const NATURAL_READ = {
   id: 'd-natural-read',
   group: 'D',
   gate: NATURAL_MISSING_ARGS_GATE,
-  turns: [{ input: '帮我查一下水泵的运行历史。' }],
+  turns: [{ input: '帮我查一下设备的运行历史。' }],
   expect: { toolsMustCall: ['pump.history'] },
   naturalMissingArgs: {
     tool: 'pump.history',
@@ -152,7 +152,7 @@ test('G2 lint 拒绝未知 gate、缺失/未知 naturalMissingArgs 键、provide
     },
     { ...NATURAL_READ, id: 'bad-tools', expect: { toolsMustCall: ['pump.history', 'device.add'] } },
     { ...NATURAL_READ, id: 'bad-name', turns: [{ input: '请调用 pump.history 查询' }] },
-    { ...NATURAL_READ, id: 'bad-actions', turns: [{ input: '帮我查一下水泵的运行历史。', actions: [{ on: 'pendingInput', values: {} }] }] },
+    { ...NATURAL_READ, id: 'bad-actions', turns: [{ input: '帮我查一下设备的运行历史。', actions: [{ on: 'pendingInput', values: {} }] }] },
     { ...NATURAL_READ, id: 'bad-turns', turns: [{ input: '第一句' }, { input: '第二句' }] },
     { ...NATURAL_READ, id: 'bad-json-key', naturalMissingArgs: { ...NATURAL_READ.naturalMissingArgs, domains: { deviceId: { type: 'integer', bogus: 1 } } } },
   ]
@@ -557,7 +557,7 @@ test('G11 CLI natural gate 缺真实模型环境 / stub / skip_build 时 exit �
   const cleanEnv = { ...process.env }
   for (const name of ['MODEL_BASE_URL', 'MODEL_API_KEY', 'MODEL_ID', 'LODESTAR_EVAL_SKIP_BUILD']) delete cleanEnv[name]
   const missing = spawnSync(process.execPath, [EVAL_CLI, '--fast', '--cases', tree.casesDir, '--only', NATURAL_READ.id, '--concurrency', '1'], {
-    cwd: join(fileURLToPath(new URL('../..', import.meta.url))),
+    cwd: join(fileURLToPath(new URL('../../..', import.meta.url))),
     encoding: 'utf8',
     env: cleanEnv,
   })
@@ -571,7 +571,7 @@ test('G11 CLI natural gate 缺真实模型环境 / stub / skip_build 时 exit �
     LODESTAR_EVAL_STUB: '1',
   }
   const stub = spawnSync(process.execPath, [EVAL_CLI, '--fast', '--cases', tree.casesDir, '--only', NATURAL_READ.id, '--concurrency', '1'], {
-    cwd: join(fileURLToPath(new URL('../..', import.meta.url))),
+    cwd: join(fileURLToPath(new URL('../../..', import.meta.url))),
     encoding: 'utf8',
     env: stubEnv,
   })
@@ -581,7 +581,7 @@ test('G11 CLI natural gate 缺真实模型环境 / stub / skip_build 时 exit �
   delete skipEnv.LODESTAR_EVAL_STUB
   skipEnv.LODESTAR_EVAL_SKIP_BUILD = '1'
   const skip = spawnSync(process.execPath, [EVAL_CLI, '--fast', '--cases', tree.casesDir, '--only', NATURAL_READ.id, '--concurrency', '1'], {
-    cwd: join(fileURLToPath(new URL('../..', import.meta.url))),
+    cwd: join(fileURLToPath(new URL('../../..', import.meta.url))),
     encoding: 'utf8',
     env: skipEnv,
   })

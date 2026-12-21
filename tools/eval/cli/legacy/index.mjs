@@ -477,7 +477,7 @@ const L3_USAGE = [
   '  --fixtures 夹具目录，缺省 <cases>/../fixtures',
   '  --capset   capset 目录，缺省 <cases>/../..',
   '  --run-id   正式证据目录的 run id（^[a-z0-9][a-z0-9._-]{0,63}$；缺省自动生成）',
-  '  执行前校验 MODEL_BASE_URL / MODEL_API_KEY / MODEL_ID 非空与 dist 就绪；不读取 env.ps1，不自动构建。',
+  '  执行前校验 MODEL_BASE_URL / MODEL_API_KEY / MODEL_ID 非空与 dist 就绪；不读取隐式环境脚本，不自动构建。',
   '  fast 通过后 full 只能手工运行，fast 不会自动升级或重试。',
 ].join('\n')
 
@@ -487,7 +487,7 @@ const L3_RECOVER_USAGE = [
   '  --evidence  已有 raw live evidence 目录（.local/evidence/v41-eval-l3-live/<fast|full>-<runId>，默认相对当前工作目录解析）',
   '  只读取 manifest.json、report.md 与 samples/*.json，复用聚合/阈值逻辑重算 gate 并校验 report；',
   '  只写缺失的 summary.json（有界投影，≤64KiB）与 summary-recovery.json，拒绝覆盖已有文件，',
-  '  不修改 manifest/report/samples，不读取 MODEL_* 或 env.ps1，不发起网络/模型请求。',
+  '  不修改 manifest/report/samples，不读取 MODEL_* 或隐式环境脚本，不发起网络/模型请求。',
   '  gatePassed=PASS exit 0；重算 gatePassed=FAIL 时仍写出 summary.json 与 summary-recovery.json，但 exit 1。',
   '  参数错误 exit 2；校验/重算/IO 错误 exit 1；summary.json 确定性，summary-recovery.json 记录 derivedAt 与恢复启动时可验证状态。',
 ].join('\n')
@@ -592,7 +592,7 @@ async function runL3Cli(argv) {
     return 2
   }
   try {
-    // 真实模型配置只在 l3 执行分支读取；不读取 env.ps1，也没有 CLI/环境全局权限覆盖。
+    // 真实模型配置只在 l3 执行分支读取；不读取隐式环境脚本，也没有 CLI/环境全局权限覆盖。
     const model = readLiveModelEnv(process.env)
     const result = await runL3Live({
       mode: options['--mode'],
@@ -670,7 +670,7 @@ async function runCli({ argv, casesDir, fixturesDir }) {
 
   const missing = ['MODEL_BASE_URL', 'MODEL_API_KEY', 'MODEL_ID'].filter((name) => (process.env[name] ?? '').length === 0)
   if (missing.length > 0) {
-    console.error(`缺少 ${missing.join(', ')}：请先 dot-source 环境（D:\\Code\\hrkj\\capset-water\\.local\\env.ps1）`)
+    console.error(`缺少 ${missing.join(', ')}：请显式设置对应环境变量（MODEL_BASE_URL / MODEL_API_KEY / MODEL_ID）`)
     return 1
   }
 

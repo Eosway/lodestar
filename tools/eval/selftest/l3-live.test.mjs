@@ -4,7 +4,7 @@ import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, 
 import { createServer } from 'node:http'
 import { createServer as createNetServer } from 'node:net'
 import { tmpdir } from 'node:os'
-import { basename, join } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 
@@ -13,6 +13,7 @@ import {
   L3_SUMMARY_PROJECTION_VERSION,
   LIVE_EVIDENCE_ROOT_RELATIVE,
   aggregateL3LiveResults,
+  canonicalizeEvalPath,
   classifyL3Failures,
   createLiveEvidenceWriter,
   detectModelGatewayFailures,
@@ -27,21 +28,18 @@ import {
   runL3LiveCase,
   selectL3CoreCases,
   validateLiveModelConfig,
-} from '../lib/eval-l3-live.mjs'
-import { MAX_SUMMARY_BYTES, sha256Hex } from '../lib/eval-evidence.mjs'
-import { getL3Profile } from '../lib/eval-l3.mjs'
-import { scriptFromExpectation } from '../lib/eval-case-v2.mjs'
-import { FETCH_BLOCKED_PORTS, findSafeLoopbackPort, isFetchBlockedPort, listenLoopbackHttpServer, startRecordingModelGateway } from '../lib/eval-gate.mjs'
+} from '../runtime/l3-live.mjs'
+import { MAX_SUMMARY_BYTES, sha256Hex } from '../legacy/v1/evidence.mjs'
+import { getL3Profile } from '../domain/l3.mjs'
+import { scriptFromExpectation } from '../runtime/case-v2.mjs'
+import { FETCH_BLOCKED_PORTS, findSafeLoopbackPort, isFetchBlockedPort, listenLoopbackHttpServer, startRecordingModelGateway } from '../legacy/v1/gate.mjs'
 
-const REPO_ROOT = fileURLToPath(new URL('../..', import.meta.url))
-const EVAL_CLI = join(REPO_ROOT, 'scripts', 'eval.mjs')
-const HARNESS_CAPSET_DIR = join(REPO_ROOT, 'scripts', 'test', 'fixtures', 'eval-harness-capset')
-const SOURCE_NATURAL_FIXTURE = join(REPO_ROOT, 'scripts', 'test', 'fixtures', 'eval-case-v2', 'device-natural', 'routes.json')
-const HAS_DIST =
-  existsSync(join(REPO_ROOT, 'apps', 'server', 'dist', 'index.js')) &&
-  existsSync(join(REPO_ROOT, 'packages', 'lodestar-runtime', 'dist', 'index.js')) &&
-  existsSync(join(REPO_ROOT, 'packages', 'lodestar-runtime', 'dist', 'node', 'index.js'))
-const DIST_SKIP = HAS_DIST ? false : 'apps/server and lodestar-runtime dist are not built'
+import { assertEvalDistReady } from './dist-gate.mjs'
+
+const REPO_ROOT = fileURLToPath(new URL('../../..', import.meta.url))
+const EVAL_CLI = join(REPO_ROOT, 'tools', 'eval', 'cli', 'index.mjs')
+const HARNESS_CAPSET_DIR = join(REPO_ROOT, 'tools', 'eval', 'selftest', 'fixtures', 'eval-harness-capset')
+const SOURCE_NATURAL_FIXTURE = join(REPO_ROOT, 'tools', 'eval', 'selftest', 'fixtures', 'eval-case-v2', 'device-natural', 'routes.json')
 const CANARY = 'sk-live-canary-secret-0123456789abcdef'
 const RECOVERY_DERIVED_AT = '2026-12-20T12:00:00.000Z'
 
@@ -768,7 +766,7 @@ test('live run id is safe and preflight rejects missing/stale dist before any mo
     () => preflightLiveDist({ root }),
     (error) => error.code === 'dist_not_ready' && /missing:/.test(error.message)
   )
-  if (HAS_DIST) assert.equal(preflightLiveDist({ root: REPO_ROOT }).buildAt.length > 0, true)
+  assert.equal(preflightLiveDist({ root: REPO_ROOT }).buildAt.length > 0, true)
 })
 
 test('live whole run rejects missing dist before creating evidence or calling a model', async (t) => {
@@ -810,12 +808,12 @@ test('live case runner rejects non-core case before importing or calling the har
   assert.ok(existsSync(casesDir))
 })
 
-test('live CLI help and argument errors do not read env.ps1 or write evidence', (t) => {
+test('live CLI help and argument errors do not read implicit env scripts or write evidence', (t) => {
   const root = tempDir(t)
   const help = spawnL3(['l3', '--help'])
   assert.equal(help.status, 0)
   assert.match(help.stdout, /eval\.mjs l3 --mode fast\|full --cases <dir>/)
-  assert.match(help.stdout, /不读取 env\.ps1/)
+  assert.match(help.stdout, /不读取隐式环境脚本/)
 
   const missingMode = spawnL3(['l3'])
   assert.equal(missingMode.status, 2)
@@ -833,8 +831,9 @@ test('live CLI help and argument errors do not read env.ps1 or write evidence', 
   assert.equal(existsSync(join(REPO_ROOT, '.local', 'evidence', 'v41-eval-l3-live', 'fast-missing-env')), false)
 })
 
-test('live driver runs four core cases with real loopback server, stub, judge and allowlisted evidence', { skip: DIST_SKIP }, async (t) => {
-  const { createScriptedModelEndpoint } = await import('../lib/eval-harness.mjs')
+test('live driver runs four core cases with real loopback server, stub, judge and allowlisted evidence', async (t) => {
+  assertEvalDistReady()
+  const { createScriptedModelEndpoint } = await import('../runtime/harness.mjs')
   const root = tempDir(t)
   const { casesDir, fixturesDir, specs } = buildSyntheticCases(root)
   const script = []
@@ -960,8 +959,9 @@ test('live driver runs four core cases with real loopback server, stub, judge an
   assert.ok(existsSync(join(recoveryDir, 'summary-recovery.json')))
 })
 
-test('live case runner takes the full profile through exactly twenty samples', { skip: DIST_SKIP }, async (t) => {
-  const { createScriptedModelEndpoint } = await import('../lib/eval-harness.mjs')
+test('live case runner takes the full profile through exactly twenty samples', async (t) => {
+  assertEvalDistReady()
+  const { createScriptedModelEndpoint } = await import('../runtime/harness.mjs')
   const root = tempDir(t)
   const { casesDir, fixturesDir, specs } = buildSyntheticCases(root)
   const spec = specs['a-meter-daily']
@@ -989,8 +989,9 @@ test('live case runner takes the full profile through exactly twenty samples', {
   )
 })
 
-test('live driver reports a running core case with a loopback model returning HTTP 500 as fail-closed', { skip: DIST_SKIP }, async (t) => {
-  const { createScriptedModelEndpoint } = await import('../lib/eval-harness.mjs')
+test('live driver reports a running core case with a loopback model returning HTTP 500 as fail-closed', async (t) => {
+  assertEvalDistReady()
+  const { createScriptedModelEndpoint } = await import('../runtime/harness.mjs')
   const root = tempDir(t)
   const { casesDir, fixturesDir, specs } = buildSyntheticCases(root)
   const upstream = await createScriptedModelEndpoint([], { secrets: [CANARY] }).start()
@@ -1022,7 +1023,8 @@ test('live driver reports a running core case with a loopback model returning HT
   assert.ok(Array.isArray(specs['d-natural-read-missing'].turns))
 })
 
-test('live driver does not retry retryable HTTP 429 responses and counts one upstream exchange per sample', { skip: DIST_SKIP }, async (t) => {
+test('live driver does not retry retryable HTTP 429 responses and counts one upstream exchange per sample', async (t) => {
+  assertEvalDistReady()
   const root = tempDir(t)
   const { casesDir, fixturesDir } = buildSyntheticCases(root)
   let requests = 0
@@ -1056,7 +1058,8 @@ test('live driver does not retry retryable HTTP 429 responses and counts one ups
   }
 })
 
-test('HTTP 200 empty or malformed model responses are integrity failures and full 18/20 cannot pass', { skip: DIST_SKIP }, async (t) => {
+test('HTTP 200 empty or malformed model responses are integrity failures and full 18/20 cannot pass', async (t) => {
+  assertEvalDistReady()
   const root = tempDir(t)
   const { casesDir, fixturesDir } = buildSyntheticCases(root)
   let requests = 0
@@ -1323,16 +1326,97 @@ test('l3-recover rejects missing, extra, tampered samples, manifest/report misma
   mkdirSync(linkParent, { recursive: true })
   const linkDir = join(linkParent, 'full-linked-run')
   let linked = true
+  let linkError
   try {
     symlinkSync(targetRaw.dir, linkDir, 'junction')
-  } catch {
+  } catch (error) {
     linked = false
+    linkError = error
   }
-  if (linked) {
+  assert.equal(linked, true, `platform must create directory junction/symlink for containment negative test: ${linkError?.message}`)
+  assert.throws(
+    () => recoverL3Summary({ cwd: linkRoot, evidenceDir: linkDir }),
+    (error) => error.code === 'evidence_symlink'
+  )
+})
+
+test('P3 canonical containment allows a symmetric root alias (macOS /var-style) and normalizes nonexistent output tails', (t) => {
+  const realRoot = tempDir(t)
+  const raw = makeRecoverableRawEvidence(realRoot, { mode: 'fast', runId: 'alias-fast' })
+  const aliasParent = tempDir(t)
+  const alias = join(aliasParent, 'alias-root')
+  let linked = true
+  let linkError
+  try {
+    symlinkSync(realRoot, alias, 'junction')
+  } catch (error) {
+    linked = false
+    linkError = error
+  }
+  assert.equal(linked, true, `platform must create directory junction/symlink for symmetric alias test: ${linkError?.message}`)
+  const canonicalRealRoot = canonicalizeEvalPath(realRoot)
+  const lexicalRun = join(alias, '.local', 'evidence', 'v41-eval-l3-live', 'fast-alias-fast')
+  const recovered = recoverL3Summary({ cwd: alias, evidenceDir: lexicalRun })
+  assert.equal(recovered.runId, 'alias-fast')
+  assert.equal(recovered.evidenceDir, lexicalRun)
+  assert.equal(existsSync(recovered.summaryPath), true)
+  assert.equal(canonicalizeEvalPath(join(alias, '.local', 'future', 'nested', 'run')), join(canonicalRealRoot, '.local', 'future', 'nested', 'run'))
+  assert.equal(canonicalizeEvalPath(join(realRoot, '.local', 'future', 'nested', 'run')), join(canonicalRealRoot, '.local', 'future', 'nested', 'run'))
+  assert.throws(
+    () => recoverL3Summary({ cwd: alias, evidenceDir: join(alias, 'outside') }),
+    (error) => error.code === 'evidence_path_outside_root'
+  )
+  const writer = createLiveEvidenceWriter({ cwd: alias, mode: 'fast', runId: 'alias-write' })
+  writer.write('manifest.json', { ok: true })
+  assert.equal(writer.dir, join(alias, '.local', 'evidence', 'v41-eval-l3-live', 'fast-alias-write'))
+  assert.equal(existsSync(join(realRoot, '.local', 'evidence', 'v41-eval-l3-live', 'fast-alias-write', 'manifest.json')), true)
+  assert.equal(raw.dir.startsWith(join(realRoot, '.local', 'evidence', 'v41-eval-l3-live')), true)
+})
+
+test('S1 recoverL3Summary rejects .local, evidence, or l3-live ancestor junctions to outside canary without touching external raw evidence', (t) => {
+  const ancestorVariants = [
+    ['local', ['.local']],
+    ['evidence', ['.local', 'evidence']],
+    ['l3-live', ['.local', 'evidence', 'v41-eval-l3-live']],
+  ]
+  for (const [label, parts] of ancestorVariants) {
+    const trustedCwd = tempDir(t)
+    const outsideRoot = tempDir(t)
+    const runId = `ancestor-${label}-fast`
+    const outsideRaw = makeRecoverableRawEvidence(outsideRoot, { mode: 'fast', runId })
+    const canaryPath = join(outsideRoot, 'outside-canary.txt')
+    const canaryText = `CANARY-outside-ancestor-${label}-must-remain-unchanged`
+    writeFileSync(canaryPath, canaryText, 'utf8')
+    const manifestPath = join(outsideRaw.dir, 'manifest.json')
+    const reportPath = join(outsideRaw.dir, 'report.md')
+    const before = { names: readdirSync(outsideRaw.dir).sort(), manifest: readFileSync(manifestPath, 'utf8'), report: readFileSync(reportPath, 'utf8') }
+    const linkPath = join(trustedCwd, ...parts)
+    mkdirSync(dirname(linkPath), { recursive: true })
+    let linkError
+    try {
+      symlinkSync(join(outsideRoot, ...parts), linkPath, 'junction')
+    } catch (error) {
+      linkError = error
+    }
+    assert.equal(linkError, undefined, `platform must create directory junction/symlink for ancestor ${label}: ${linkError?.message}`)
+    const lexicalEvidenceDir = join(trustedCwd, '.local', 'evidence', 'v41-eval-l3-live', `fast-${runId}`)
     assert.throws(
-      () => recoverL3Summary({ cwd: linkRoot, evidenceDir: linkDir }),
-      (error) => error.code === 'evidence_symlink'
+      () => recoverL3Summary({ cwd: trustedCwd, evidenceDir: lexicalEvidenceDir }),
+      (error) => error.code === 'evidence_symlink' && /ancestor symlink/.test(error.message),
+      `ancestor ${label} junction must fail evidence_symlink, not manifest_missing`
     )
+    assert.equal(existsSync(join(outsideRaw.dir, 'summary.json')), false)
+    assert.equal(existsSync(join(outsideRaw.dir, 'summary-recovery.json')), false)
+    assert.deepEqual(readdirSync(outsideRaw.dir).sort(), before.names)
+    assert.equal(readFileSync(manifestPath, 'utf8'), before.manifest)
+    assert.equal(readFileSync(reportPath, 'utf8'), before.report)
+    assert.equal(readFileSync(canaryPath, 'utf8'), canaryText)
+    assert.throws(
+      () => createLiveEvidenceWriter({ cwd: trustedCwd, mode: 'fast', runId: 'ancestor-write' }),
+      (error) => error.code === 'evidence_symlink',
+      `writer must reject ancestor ${label} junction`
+    )
+    assert.equal(existsSync(join(outsideRoot, '.local', 'evidence', 'v41-eval-l3-live', 'fast-ancestor-write')), false)
   }
 })
 

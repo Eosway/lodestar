@@ -7,12 +7,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { FixtureValidationError, normalizeFixtureV2, validateFixtureV2 } from '../lib/eval-fixture.mjs'
-import { createStub, createStatefulStub } from '../lib/eval-stub.mjs'
-import { lintCases } from '../eval.mjs'
+import { FixtureValidationError, normalizeFixtureV2, validateFixtureV2 } from '../domain/fixture-v2.mjs'
+import { createStub, createStatefulStub } from '../legacy/v1/stub.mjs'
+import { lintCases } from '../cli/index.mjs'
 
 const FIXED_NOW = '2026-12-20T02:00:00.000Z'
-const EVAL_CLI = fileURLToPath(new URL('../eval.mjs', import.meta.url))
+const EVAL_CLI = fileURLToPath(new URL('../cli/index.mjs', import.meta.url))
 
 function makeFixture() {
   return {

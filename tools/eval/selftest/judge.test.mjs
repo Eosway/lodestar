@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
-import { JudgeExpectationError, assertJudgeExpectationV2, judgeV2, mergeOperationArgs, validateJudgeExpectationV2 } from '../lib/eval-judge.mjs'
+import { JudgeExpectationError, assertJudgeExpectationV2, judgeV2, mergeOperationArgs, validateJudgeExpectationV2 } from '../domain/judge.mjs'
 
 const T = '2026-12-20T02:00:00.000Z'
 const STUB_OK = { hits: {}, exhausts: 0, supportHits: 0, misses: [], invalidRequests: [] }

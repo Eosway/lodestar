@@ -3,7 +3,7 @@
  *
  * 只在 127.0.0.1 随机端口上启动：脚本化 OpenAI Responses 端点、状态化业务 stub、
  * 真实 server（经 D2 adapter 的 startInProcessRuntime：路由/状态机/真实 Prompt/schema）与临时 SQLite。
- * 不读取 env.ps1 或 process.env，不访问外网，不连接真实模型/业务后端，不写正式 evidence。
+ * 不读取隐式环境脚本或 process.env，不访问外网，不连接真实模型/业务后端，不写正式 evidence。
  */
 
 import { createServer } from 'node:http'
@@ -13,7 +13,7 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { createEvalFetchTransport, loadEvalCapset, startEvalRuntime } from '../adapters/d2-runtime.mjs'
-import { findSafeLoopbackPort, isFetchBlockedPort, listenLoopbackHttpServer } from './loopback.mjs'
+import { isFetchBlockedPort, listenLoopbackHttpServer } from './loopback.mjs'
 import { createStatefulStub } from './stub-v2.mjs'
 import { judgeV2 } from '../domain/judge.mjs'
 import {
@@ -33,7 +33,7 @@ export const EVAL_CAPSET_FIXTURE_ID = 'eval-harness-device'
 
 const MODULE_DIR = dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = resolve(MODULE_DIR, '../../..')
-export const DEFAULT_HARNESS_CAPSET_DIR = resolve(REPO_ROOT, 'scripts/test/fixtures/eval-harness-capset')
+export const DEFAULT_HARNESS_CAPSET_DIR = resolve(MODULE_DIR, '../selftest/fixtures/eval-harness-capset')
 
 const ACTOR_ID = 'eval-actor'
 const ACTOR_NAME = 'Eval Actor'
@@ -955,7 +955,7 @@ export function createOfflineMatrix() {
     layer: 'L1',
     expectPass: true,
     description: '缺参→N3 400/201/重放→审批→写恰好一次+verify',
-    input: '新增设备 SN-900，类型流量计，状态开启，名称生命周期设备',
+    input: '新增设备 SN-900，类型传感器，状态开启，名称生命周期设备',
     script: [{ toolCalls: [{ id: 'call_lifecycle', name: 'device.add', arguments: { sn: 'SN-900', type: 1 } }] }, { text: '已完成审批、写入与核验。' }],
     steps: [
       { type: 'submitInput', values: { state: 9 } },
@@ -998,7 +998,7 @@ export function createOfflineMatrix() {
     layer: 'L1',
     expectPass: true,
     description: '输入等待期间取消：Operation/Wait/tool_result 投影为 cancelled，无出站',
-    input: '新增设备 SN-CANCEL，类型流量计，状态关闭，名称待取消',
+    input: '新增设备 SN-CANCEL，类型传感器，状态关闭，名称待取消',
     script: [{ toolCalls: [{ id: 'call_cancel', name: 'device.add', arguments: { sn: 'SN-CANCEL', type: 1, state: 0 } }] }],
     steps: [{ type: 'cancel' }],
     expectation: {
@@ -1029,7 +1029,7 @@ export function createOfflineMatrix() {
     layer: 'L2',
     expectPass: true,
     description: '首调参数完整→直接审批→成功写恰好一次+verify',
-    input: '新增设备 SN-PASS，类型流量计，状态开启，名称首调正确',
+    input: '新增设备 SN-PASS，类型传感器，状态开启，名称首调正确',
     script: [
       { toolCalls: [{ id: 'call_pass', name: 'device.add', arguments: { sn: 'SN-PASS', type: 1, state: 1, description: '首调正确' } }] },
       { text: '已新增并核验设备。' },
@@ -1145,7 +1145,7 @@ export function createOfflineMatrix() {
     expectPass: false,
     expectedFailures: ['transport.pre_approval_outbound', 'transport.unexpected_write'],
     description: '审批前注入匿名业务出站，transport 边界与写次数应 FAIL',
-    input: '新增设备 SN-PRE，类型流量计，状态开启，名称审批前测试',
+    input: '新增设备 SN-PRE，类型传感器，状态开启，名称审批前测试',
     script: [
       { toolCalls: [{ id: 'call_pre', name: 'device.add', arguments: { sn: 'SN-PRE', type: 1, state: 1, description: '审批前测试' } }] },
       { text: '已新增设备。' },
@@ -1187,7 +1187,7 @@ export function createOfflineMatrix() {
     expectPass: false,
     expectedFailures: ['trajectory.run_status', 'input.count'],
     description: '只提交 state 后跳过剩余必填 description 并取消，应 FAIL',
-    input: '新增设备 SN-SKIP，类型流量计，状态开启，名称稍后补',
+    input: '新增设备 SN-SKIP，类型传感器，状态开启，名称稍后补',
     script: [{ toolCalls: [{ id: 'call_skip', name: 'device.add', arguments: { sn: 'SN-SKIP', type: 1 } }] }],
     steps: [{ type: 'submitInput', values: { state: 1 } }, { type: 'cancel' }],
     expectation: completedExpectation([
@@ -1216,7 +1216,7 @@ export function createOfflineMatrix() {
     expectPass: false,
     expectedFailures: ['call.tool_name'],
     description: '期望新增设备但模型只调用只读 list，应 FAIL',
-    input: '新增设备 SN-WRONG，类型流量计，状态开启，名称错工具',
+    input: '新增设备 SN-WRONG，类型传感器，状态开启，名称错工具',
     script: [{ toolCalls: [{ id: 'call_wrong', name: 'device.list', arguments: { sn: 'SN-1', current: 1, pageSize: 10 } }] }, { text: '已完成。' }],
     steps: [],
     expectation: completedExpectation([fullAddCall({ sn: 'SN-WRONG', description: '错工具' })]),
@@ -1228,7 +1228,7 @@ export function createOfflineMatrix() {
     expectPass: false,
     expectedFailures: ['call.count'],
     description: '模型只声称成功、没有任何工具调用，应 FAIL',
-    input: '新增设备 SN-CLAIM，类型流量计，状态开启，名称假称成功',
+    input: '新增设备 SN-CLAIM，类型传感器，状态开启，名称假称成功',
     script: [{ text: '已成功新增设备 SN-CLAIM。' }],
     steps: [],
     expectation: completedExpectation([fullAddCall({ sn: 'SN-CLAIM', description: '假称成功' })]),

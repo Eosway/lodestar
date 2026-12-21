@@ -19,6 +19,7 @@ import { randomBytes, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
+import { fileURLToPath } from 'node:url'
 
 import { createStub } from './stub.mjs'
 import { findSafeLoopbackPort } from '../../runtime/loopback.mjs'
@@ -51,7 +52,9 @@ export const DEFAULT_ACTOR_PERMISSIONS = [
   'ui:navigate',
 ].join(',')
 
-const DEFAULT_CAPSET_DIR = 'D:\\Code\\hrkj\\capset-water'
+const MODULE_DIR = dirname(fileURLToPath(import.meta.url))
+// 无隐式机器路径：默认使用包内通用合成设备 fixture；真实资产由调用方显式 LODESTAR_EVAL_CAPSET/参数给出。
+export const DEFAULT_CAPSET_DIR = resolve(MODULE_DIR, '../../selftest/fixtures/eval-harness-capset')
 const DEFAULT_POLL_INTERVAL_MS = 200
 const DEFAULT_TURN_TIMEOUT_MS = 120_000
 
@@ -109,7 +112,6 @@ function turnTimeoutFromEnv() {
 
 const READY_TIMEOUT_MS = 30_000
 const STDERR_TAIL_LINES = 200
-const STDERR_LINES_EVIDENCE = 200
 
 function sleep(ms) {
   return new Promise((done) => setTimeout(done, ms))
@@ -185,9 +187,6 @@ export async function waitForReady({ baseUrl, timeoutMs = READY_TIMEOUT_MS, getS
  * 默认 CLI 仍保持起 server 前检查产物新鲜度。
  */
 export function ensureBuilt({ root, onLog = () => {} }) {
-  if (process.env.LODESTAR_EVAL_SELFTEST_OFFLINE === '1') {
-    throw new Error('offline selftest guard: real eval build/server is disabled; use `pnpm eval:selftest:live` explicitly')
-  }
   if (process.env.LODESTAR_EVAL_SKIP_BUILD === '1') {
     onLog('LODESTAR_EVAL_SKIP_BUILD=1，跳过 dist 构建检查')
     return false
@@ -220,13 +219,6 @@ export async function startServer(options) {
   } = options
 
   const resolvedEntry = resolve(root, entry)
-  if (process.env.LODESTAR_EVAL_SELFTEST_OFFLINE === '1') {
-    const explicitEntry = options?.entry
-    const realEntry = resolve(root, 'apps/server/dist/main.js')
-    if (explicitEntry === undefined || resolvedEntry === realEntry) {
-      throw new Error('offline selftest guard: refusing to start the real eval server or use the network; use `pnpm eval:selftest:live` explicitly')
-    }
-  }
   if (!existsSync(resolvedEntry)) {
     throw new Error(`服务入口不存在：${resolvedEntry}（先 \`pnpm --filter @eosway/lodestar-server build\`，或用 LODESTAR_EVAL_SERVER_ENTRY 指向可执行入口）`)
   }

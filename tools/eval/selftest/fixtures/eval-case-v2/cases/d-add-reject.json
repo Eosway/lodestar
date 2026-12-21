@@ -6,7 +6,7 @@
   "fixture": "device-natural",
   "turns": [
     {
-      "input": "新增设备 SN-REJECT-1，类型水质监测仪，状态开启，名称驳回设备。",
+      "input": "新增设备 SN-REJECT-1，类型控制器，状态开启，名称驳回设备。",
       "actions": [{ "on": "pendingApproval", "decision": "reject" }]
     }
   ],

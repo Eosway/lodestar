@@ -1,8 +1,8 @@
 /**
  * runner 的离线判据：判分、新鲜度、端口、就绪超时、失败探针与脱敏探针。
  *
- * 真机端到端用例（R1–R5、R7b）及其环境加载位于 eval-runner.live.mjs，只有显式
- * `pnpm eval:selftest:live` 才会运行；默认离线 glob 不匹配 `.live.mjs`，也不以本机或继承的
+ * 真机端到端用例（R1–R5、R7b）位于 runner.live.mjs（仅读显式 MODEL_*），只有显式
+ * `pnpm eval:selftest:live` 才会运行；默认离线 glob 只匹配 `*.test.mjs`，也不以本机或继承的
  * MODEL_* 决定是否执行任何真机测试。
  */
 
@@ -29,13 +29,10 @@ import {
   buildEvalReportPath,
   createSelftestReportTag,
   removeIsolatedSelftestReport,
-} from '../lib/eval-runner.mjs'
-import { listenLoopbackHttpServer } from '../lib/eval-loopback.mjs'
+} from '../legacy/v1/runner.mjs'
+import { listenLoopbackHttpServer } from '../runtime/loopback.mjs'
 
-const ROOT = resolve(fileURLToPath(new URL('../..', import.meta.url)))
-
-// 默认离线集合的进程级守卫：阻止 startServer 使用真实入口/真实网络，即便外层 MODEL_* 非空。
-process.env.LODESTAR_EVAL_SELFTEST_OFFLINE = '1'
+const ROOT = resolve(fileURLToPath(new URL('../../..', import.meta.url)))
 
 function writeConfirmationSecretProbe(dir) {
   const probePath = join(dir, 'confirmation-secret-probe.mjs')
@@ -346,7 +343,7 @@ test('waitForReady：N1 探测要求 404 且 error=run_not_found 才就绪', asy
 test('R6 server 起不来 → 抛错且带 stderr 尾部（夹具进程，不依赖 dist）', async (t) => {
   const logDir = mkdtempSync(join(tmpdir(), 'lodestar-start-fail-'))
   t.after(() => rmSync(logDir, { recursive: true, force: true }))
-  const fixture = join(ROOT, 'scripts/test/fixtures/fake-server-fails.mjs')
+  const fixture = join(ROOT, 'tools/eval/selftest/fixtures/fake-server-fails.mjs')
   // 先钉住 R6 测的是什么：入口就是夹具进程，不在 apps/server/dist 下——CI 没有 build 也成立。
   assert.equal(fixture.includes('apps/server/dist'), false)
 
@@ -519,54 +516,25 @@ test('R7 metrics 四个数都在（成功率 0/1 也算）', () => {
   assert.equal(empty.passRate, 0)
 })
 
-test('offline selftest guard excludes live suite and forbids real server even with model env set', async (t) => {
+test('P3 root eval:selftest points new tools selftest, excludes live suite, and has no implicit env-file loader', () => {
   const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'))
   const offlineScript = pkg.scripts['eval:selftest']
   const liveScript = pkg.scripts['eval:selftest:live']
   assert.equal(typeof offlineScript, 'string')
   assert.equal(typeof liveScript, 'string')
-  assert.match(offlineScript, /scripts\/test\/\*\*\/\*\.test\.mjs/)
-  assert.doesNotMatch(offlineScript, /eval-runner\.live\.mjs/)
-  assert.match(liveScript, /eval-runner\.live\.mjs/)
-  assert.equal('scripts/test/eval-runner.live.mjs'.endsWith('.test.mjs'), false)
+  assert.match(offlineScript, /tools\/eval\/selftest\/\*\*\/\*\.test\.mjs/)
+  assert.doesNotMatch(offlineScript, /runner\.live\.mjs/)
+  assert.match(liveScript, /runner\.live\.mjs/)
+  assert.equal(pkg.scripts['eval:selftest:with-build'], 'pnpm build && pnpm eval:selftest')
+  assert.equal('tools/eval/selftest/runner.live.mjs'.endsWith('.test.mjs'), false)
 
   const offlineSource = readFileSync(fileURLToPath(import.meta.url), 'utf8')
   const forbiddenEnvAccess = new RegExp(['env\\.ps1', ['ENV', 'FILE'].join('_'), ['load', 'Eval', 'Env'].join('')].join('|'))
   assert.doesNotMatch(offlineSource, forbiddenEnvAccess, '默认离线测试不得加载真机环境或启动真机')
-  assert.equal(process.env.LODESTAR_EVAL_SELFTEST_OFFLINE, '1')
-
-  const previousModel = { MODEL_BASE_URL: process.env.MODEL_BASE_URL, MODEL_API_KEY: process.env.MODEL_API_KEY, MODEL_ID: process.env.MODEL_ID }
-  t.after(() => {
-    for (const [name, value] of Object.entries(previousModel)) {
-      if (value === undefined) delete process.env[name]
-      else process.env[name] = value
-    }
-  })
-  process.env.MODEL_BASE_URL = 'http://127.0.0.1:1/v1'
-  process.env.MODEL_API_KEY = 'dummy'
-  process.env.MODEL_ID = 'dummy'
-  const model = { MODEL_BASE_URL: 'http://127.0.0.1:1/v1', MODEL_API_KEY: 'dummy', MODEL_ID: 'dummy' }
-  const tempRoot = mkdtempSync(join(tmpdir(), 'lodestar-offline-guard-'))
-  t.after(() => rmSync(tempRoot, { recursive: true, force: true }))
-
-  await assert.rejects(() => startServer({ root: ROOT, caseId: 'offline-guard', tempRoot, stubUrl: 'http://127.0.0.1:1', model }), /offline selftest guard/)
-  await assert.rejects(
-    () =>
-      startServer({
-        root: ROOT,
-        caseId: 'offline-guard-explicit',
-        tempRoot,
-        entry: 'apps/server/dist/main.js',
-        stubUrl: 'http://127.0.0.1:1',
-        model,
-      }),
-    /offline selftest guard/
-  )
-  assert.deepEqual(readdirSync(tempRoot), [])
 })
 
 test('isolated selftest report paths require a unique tag and cleanup never removes formal eval reports', (t) => {
-  const liveSource = readFileSync(join(ROOT, 'scripts/test/eval-runner.live.mjs'), 'utf8')
+  const liveSource = readFileSync(join(ROOT, 'tools/eval/selftest/runner.live.mjs'), 'utf8')
   assert.match(liveSource, /'--tag',\s*tag/)
   assert.match(liveSource, /assertIsolatedSelftestReportPath\(match\[1\], \{ root: ROOT, tag \}\)/)
   assert.match(liveSource, /removeIsolatedSelftestReport\(reportPath, \{ root: ROOT, tag \}\)/)

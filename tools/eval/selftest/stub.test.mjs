@@ -7,8 +7,8 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 
-import { createStub } from '../lib/eval-stub.mjs'
-import { listenLoopbackHttpServer } from '../lib/eval-loopback.mjs'
+import { createStub } from '../legacy/v1/stub.mjs'
+import { listenLoopbackHttpServer } from '../runtime/loopback.mjs'
 
 /** 起 stub 并保证用完后关掉；返回 `{ stub, base }`。 */
 async function startStub(t, routes, options) {

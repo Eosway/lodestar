@@ -31,8 +31,8 @@ import {
   submitRun,
   submitWaitInput,
   waitForReady,
-} from '../lib/eval-runner.mjs'
-import { listenLoopbackHttpServer } from '../lib/eval-loopback.mjs'
+} from '../legacy/v1/runner.mjs'
+import { listenLoopbackHttpServer } from '../runtime/loopback.mjs'
 
 const APPROVAL_TURN = {
   input: '新增一台设备',

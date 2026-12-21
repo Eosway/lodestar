@@ -1,8 +1,8 @@
 /**
  * 真机端到端判据 R1–R5、R7b：仅在显式 `pnpm eval:selftest:live` 时加载并运行。
  *
- * 默认离线 selftest 的 glob 只匹配 `*.test.mjs`，不会加载本文件；本文件顶层的 env 加载与
- * 真实 server/模型调用不属于离线集合。缺少模型三件套时用例明确 skip，不伪装成通过。
+ * 默认离线 selftest 不会加载本文件；只有显式 MODEL_* 环境变量的 live 入口执行真实调用。
+ * 不读取任何隐式环境脚本；缺少模型三件套时用例明确 skip，不伪装成通过。
  */
 
 import { test } from 'node:test'
@@ -13,29 +13,14 @@ import { tmpdir } from 'node:os'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 
-import { assertIsolatedSelftestReportPath, createSelftestReportTag, removeIsolatedSelftestReport, runCase, runSuite } from '../lib/eval-runner.mjs'
+import { assertIsolatedSelftestReportPath, createSelftestReportTag, removeIsolatedSelftestReport, runCase, runSuite } from '../legacy/v1/runner.mjs'
+import { LEGACY_FAILURE_DUMP_ENV } from '../legacy/v1/failure-dump-gate.mjs'
 
-if (process.env.LODESTAR_EVAL_SELFTEST_OFFLINE === '1') {
-  throw new Error('live selftest cannot run under the offline selftest guard')
-}
-delete process.env.LODESTAR_EVAL_SELFTEST_OFFLINE
-
-const ROOT = resolve(fileURLToPath(new URL('../..', import.meta.url)))
-const ENV_FILE = 'D:/Code/hrkj/capset-water/.local/env.ps1'
+const ROOT = resolve(fileURLToPath(new URL('../../..', import.meta.url)))
 
 // selftest:live 只验证 runner 与已装配产物，不触发 ensureBuilt 重建 apps/server/dist；
 // R7b 子进程继承该环境变量。构建新鲜度由 eval 的 needsBuild 分支单独负责。
 process.env.LODESTAR_EVAL_SKIP_BUILD = '1'
-
-/** 从 env 文件里读模型三件套与 capset；已经设了的不覆盖（外部显式设置优先）。 */
-function loadEvalEnv() {
-  if (!existsSync(ENV_FILE)) return
-  for (const match of readFileSync(ENV_FILE, 'utf8').matchAll(/^\s*\$env:([A-Za-z0-9_]+)\s*=\s*(.+)$/gm)) {
-    const key = match[1]
-    if ((process.env[key] ?? '').length === 0) process.env[key] = match[2].trim().replace(/^'(.*)'$/, '$1')
-  }
-}
-loadEvalEnv()
 
 const MODEL_READY = ['MODEL_BASE_URL', 'MODEL_API_KEY', 'MODEL_ID'].every((name) => (process.env[name] ?? '').length > 0)
 const SKIP_MODEL = MODEL_READY ? false : '缺少 MODEL_BASE_URL/MODEL_API_KEY/MODEL_ID：真机判据未跑'
@@ -83,7 +68,7 @@ test('R2 hitting an unrecorded route fails with fixture_missing evidence', { ski
     cases: [spec],
     routes: [{ method: 'GET', path: '/device?current=1&pageSize=1', times: 1, response: { status: 200, body: { error: 0 } } }],
   })
-  const result = await runCase(spec, { root: ROOT, fixturesDir: tree.fixturesDir, tempRoot: tree.tempRoot })
+  const result = await runCase(spec, { root: ROOT, fixturesDir: tree.fixturesDir, tempRoot: tree.tempRoot, env: { [LEGACY_FAILURE_DUMP_ENV]: '1' } })
 
   assert.equal(result.passed, false, '夹具漏配不许判绿')
   const fixtureFailures = result.failures.filter((failure) => failure.key === 'fixture')
@@ -91,12 +76,11 @@ test('R2 hitting an unrecorded route fails with fixture_missing evidence', { ski
   assert.match(fixtureFailures[0].reason, /fixture_missing: GET /)
 
   assert.ok(result.evidenceDir !== undefined, '失败必须留证')
-  for (const name of ['case.json', 'entries.json', 'turns.json', 'stub.json', 'approvals.json', 'inputs.json', 'server.log']) {
+  for (const name of ['meta.json', 'entries.json', 'turns.json', 'stats.json', 'approvals.json', 'inputs.json', 'server.log']) {
     assert.ok(existsSync(join(result.evidenceDir, name)), `证据缺 ${name}`)
   }
-  assert.equal(existsSync(join(result.evidenceDir, 'items.json')), false, '不再写旧 items.json')
-  const stub = JSON.parse(readFileSync(join(result.evidenceDir, 'stub.json'), 'utf8'))
-  assert.ok(stub.misses.length > 0)
+  assert.equal(existsSync(join(result.evidenceDir, 'case.json')), false, '旧未脱敏 case.json 不再写出')
+  assert.equal(JSON.parse(readFileSync(join(result.evidenceDir, 'stats.json'), 'utf8')).redacted, true)
 })
 
 test('R3 timeoutMs 1 fails by poll timeout rather than assertion failure', { skip: SKIP_MODEL }, async (t) => {
@@ -140,7 +124,7 @@ test('R7b CLI fast writes isolated tagged report JSON with metrics and cases, ex
   const tag = createSelftestReportTag()
   const cli = spawnSync(
     process.execPath,
-    [join(ROOT, 'scripts/eval.mjs'), '--fast', '--cases', tree.casesDir, '--only', 'r-min', '--concurrency', '1', '--tag', tag],
+    [join(ROOT, 'tools/eval/cli/index.mjs'), '--fast', '--cases', tree.casesDir, '--only', 'r-min', '--concurrency', '1', '--tag', tag],
     {
       cwd: ROOT,
       encoding: 'utf8',

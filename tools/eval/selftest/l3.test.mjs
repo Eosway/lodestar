@@ -12,7 +12,7 @@ import {
   getL3Profile,
   wilsonInterval,
   wilsonLowerBound,
-} from '../lib/eval-l3.mjs'
+} from '../domain/l3.mjs'
 
 function results(passCount, total, overrides = {}) {
   return Array.from({ length: total }, (_, index) => ({

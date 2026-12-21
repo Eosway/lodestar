@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url'
 import { startEvalRuntime } from '../adapters/d2-runtime.mjs'
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('../../..', import.meta.url)))
-const CAPSET_DIR = join(REPO_ROOT, 'scripts', 'test', 'fixtures', 'eval-harness-capset')
+const CAPSET_DIR = join(REPO_ROOT, 'tools', 'eval', 'selftest', 'fixtures', 'eval-harness-capset')
 
 function runtimeOptions(dbPath) {
   return {

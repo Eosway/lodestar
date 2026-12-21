@@ -10,7 +10,7 @@ import { runSuite, tryLegacyFailureDump } from '../legacy/v1/runner.mjs'
 import { createScriptedModelEndpoint } from '../runtime/harness.mjs'
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('../../..', import.meta.url)))
-const CAPSET_DIR = join(REPO_ROOT, 'scripts', 'test', 'fixtures', 'eval-harness-capset')
+const CAPSET_DIR = join(REPO_ROOT, 'tools', 'eval', 'selftest', 'fixtures', 'eval-harness-capset')
 const SERVER_ENTRY = join(REPO_ROOT, 'apps', 'server', 'dist', 'main.js')
 const SHA = 'abcdef1234567'
 const MODEL_SECRET = 'CANARY-legacy-runner-model-api-key-p2'
@@ -32,7 +32,7 @@ const CI_VARIABLES = [
   'DRONE',
 ]
 const HOST_KEYS = [LEGACY_FAILURE_DUMP_ENV, ...CI_VARIABLES]
-const RUNNER_HOST_KEYS = [...HOST_KEYS, 'LODESTAR_EVAL_SKIP_BUILD', 'LODESTAR_EVAL_SELFTEST_OFFLINE', 'LODESTAR_EVAL_SERVER_ENTRY', 'LODESTAR_EVAL_CAPSET']
+const RUNNER_HOST_KEYS = [...HOST_KEYS, 'LODESTAR_EVAL_SKIP_BUILD', 'LODESTAR_EVAL_SERVER_ENTRY', 'LODESTAR_EVAL_CAPSET']
 const DUMP_FILES = ['approvals.json', 'entries.json', 'inputs.json', 'meta.json', 'server.log', 'stats.json', 'turns.json']
 
 function prepareSandbox(t, prefix) {
@@ -67,7 +67,6 @@ async function withRunnerHostEnv(fn) {
   try {
     for (const key of HOST_KEYS) delete process.env[key]
     process.env.LODESTAR_EVAL_SKIP_BUILD = '1'
-    delete process.env.LODESTAR_EVAL_SELFTEST_OFFLINE
     process.env.LODESTAR_EVAL_SERVER_ENTRY = SERVER_ENTRY
     process.env.LODESTAR_EVAL_CAPSET = CAPSET_DIR
     return await fn()
