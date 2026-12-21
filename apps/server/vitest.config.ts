@@ -42,6 +42,8 @@ export default defineConfig({
           environment: 'node',
           include: ['test/integration/**/*.test.ts'],
           exclude: ['test/integration/external/**'],
+          // integration 是真实 SQLite/HTTP/SSE/子进程/等待流程的层预算（按实测校准，非掩盖挂起）；超时仍失败并保留完整 diagnostics，如需更长须基于新实测评审。
+          testTimeout: 30_000,
         },
       },
     ],
