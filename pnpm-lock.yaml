@@ -429,6 +429,18 @@ importers:
         specifier: ^3.5.46
         version: 3.5.46(typescript@6.0.3)
 
+  tools/eval:
+    dependencies:
+      '@eosway/lodestar-runtime':
+        specifier: workspace:*
+        version: link:../../packages/lodestar-runtime
+      '@eosway/lodestar-server':
+        specifier: workspace:*
+        version: link:../../apps/server
+      '@eosway/lodestar-spec':
+        specifier: workspace:*
+        version: link:../../packages/lodestar-spec
+
 packages:
 
   '@anthropic-ai/sdk@0.129.0':

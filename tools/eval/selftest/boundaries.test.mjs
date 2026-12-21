@@ -41,14 +41,16 @@ test('repository eval skeleton satisfies all P1a boundary guards', async () => {
   assert.ok(report.isolationCheckedConfigFiles > 0)
 })
 
-test('eval package is private ESM without recursive scripts, dependencies, tsconfig or test directory', () => {
+test('eval package is private ESM with only P1b workspace dependencies and no recursive scripts, tsconfig or test directory', () => {
   const pkg = JSON.parse(readFileSync(join(EVAL_ROOT, 'package.json'), 'utf8'))
   assert.equal(pkg.name, EVAL_PACKAGE_NAME)
   assert.equal(pkg.private, true)
   assert.equal(pkg.type, 'module')
   assert.equal(pkg.scripts, undefined)
-  for (const field of ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies']) {
-    assert.equal(pkg[field], undefined, `${field} must stay empty until P1b`)
+  assert.deepEqual(Object.keys(pkg.dependencies ?? {}).sort(), ['@eosway/lodestar-runtime', '@eosway/lodestar-server', '@eosway/lodestar-spec'])
+  for (const specifier of Object.values(pkg.dependencies ?? {})) assert.equal(specifier, 'workspace:*')
+  for (const field of ['devDependencies', 'peerDependencies', 'optionalDependencies']) {
+    assert.equal(pkg[field], undefined, `${field} must stay empty`)
   }
   assert.equal(existsSync(join(EVAL_ROOT, 'tsconfig.test.json')), false)
   assert.equal(existsSync(join(EVAL_ROOT, 'test')), false)

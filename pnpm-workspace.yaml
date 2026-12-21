@@ -1,6 +1,8 @@
 packages:
   - packages/*
   - apps/*
+  # 私有内部评测工具链（不发布、不进入 tarball 六包）
+  - tools/*
   # 排除资产仓库（submodule）：capsets 不能解析内核依赖，admin 只消费已发布的 SDK
   - '!apps/admin'
   # capsets/* 本就不在匹配范围内，无需显式排除
