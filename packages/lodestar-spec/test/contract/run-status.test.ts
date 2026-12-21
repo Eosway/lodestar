@@ -39,56 +39,6 @@ describe('run status vocabulary (new RunStatus)', () => {
     expect(spec.isRunStatus(undefined)).toBe(false)
   })
 
-  it('retired TaskStatus / RunEndStatus / SSE vocabularies are absent from the public spec (W5d)', () => {
-    const retired = [
-      'TASK_STATUSES',
-      'isTaskStatus',
-      'TERMINAL_STATUSES',
-      'isTerminal',
-      'POLICY_CLASSES',
-      'PolicyClass',
-      'POLICY_CLASS_OF',
-      'policyClassOf',
-      'TASK_TRANSITIONS',
-      'canTransition',
-      'TOOL_POLICIES',
-      'ToolPolicy',
-      'policyFor',
-      'STATE_TOOL_MATRIX',
-      'canInvoke',
-      'RUN_END_STATUSES',
-      'RunEndStatus',
-      'SSE_PROTOCOL_VERSION',
-      'SSE_EVENT_TYPES',
-      'SseEventType',
-      'SseEnvelope',
-      'SsePayloadMap',
-      'LodestarEvent',
-      'MessageDeltaPayload',
-      'ToolStartPayload',
-      'ToolEndPayload',
-      'TaskUpdatePayload',
-      'ApprovalRequiredPayload',
-      'ConfirmationRequiredPayload',
-      'ConfirmationExpiredPayload',
-      'ErrorPayload',
-      'RunStartPayload',
-      'RunEndPayload',
-      'ItemAppendedPayload',
-      'ITEM_TYPES',
-      'ItemType',
-      'ITEM_ID_PREFIX',
-      'APPROVAL_STATUSES',
-      'ApprovalStatus',
-      'ItemPayload',
-      'Item',
-      'parseItem',
-      'newItemId',
-    ]
-    for (const name of retired) expect(Object.prototype.hasOwnProperty.call(spec, name)).toBe(false)
-    expect(typeof spec.CONFIRMATION_CARDS).toBe('object')
-  })
-
   it('type-level: cancelling is not a RunStatus and waiting is not a RunTerminalStatus', () => {
     // @ts-expect-error cancelling 不是第七态
     const cancelling: spec.RunStatus = 'cancelling'

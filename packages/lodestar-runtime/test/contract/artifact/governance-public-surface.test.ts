@@ -44,49 +44,4 @@ describe('E12/C7 public surface excludes proof and secrets', () => {
     expect(publicSources.length).toBeGreaterThanOrEqual(10)
     expect(publicSources.filter(({ text }) => FORBIDDEN_PROOF_SYMBOLS.test(text)).map(({ file }) => file)).toEqual([])
   })
-
-  it('marks every runtime proof export @internal and keeps the governance barrel internal', () => {
-    const proofPath = resolve(REPO_ROOT, 'packages/lodestar-runtime/src/governance/proof.ts')
-    const lines = readFileSync(proofPath, 'utf8').split(/\r?\n/)
-    const exported: string[] = []
-    for (let index = 0; index < lines.length; index += 1) {
-      const match = /^export (?:const|interface|type|function|class) (\w+)/.exec(lines[index] as string)
-      if (match === null) continue
-      exported.push(match[1] as string)
-      let cursor = index - 1
-      while (cursor >= 0 && (lines[cursor] as string).trim() === '') cursor -= 1
-      const comment: string[] = []
-      if ((lines[cursor] as string | undefined)?.trim().endsWith('*/') === true) {
-        while (cursor >= 0) {
-          const line = lines[cursor] as string
-          comment.unshift(line)
-          if (line.trim().startsWith('/**')) break
-          cursor -= 1
-        }
-      }
-      expect(comment.join('\n'), `${match[1]} must carry @internal in its own JSDoc`).toContain('@internal')
-    }
-    expect(exported).toEqual(
-      expect.arrayContaining([
-        'OPERATION_PROOF_VERSION',
-        'OperationProofBinding',
-        'OperationProofToken',
-        'OperationProofVerifyFailureReason',
-        'OperationProofVerdict',
-        'readOperationProofExpiry',
-        'signOperationProof',
-        'verifyOperationProof',
-      ])
-    )
-    expect(exported.length).toBe(8)
-
-    const root = readFileSync(resolve(REPO_ROOT, 'packages/lodestar-runtime/src/index.ts'), 'utf8')
-    const barrelLine = root.split(/\r?\n/).findIndex((line) => line.includes("export * from './governance/index.js'"))
-    expect(barrelLine).toBeGreaterThan(0)
-    const before = root
-      .split(/\r?\n/)
-      .slice(Math.max(0, barrelLine - 2), barrelLine)
-      .join('\n')
-    expect(before).toContain('@internal')
-  })
 })

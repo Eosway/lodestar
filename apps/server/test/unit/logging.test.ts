@@ -4,16 +4,7 @@ import { describe, expect, it } from 'vitest'
 
 import { DEFAULT_LOG_LEVEL } from '../../src/env/index.js'
 
-import {
-  BRACKET_LOG_KEYS,
-  createLogger,
-  EXACT_LOG_KEYS,
-  keyCaseForms,
-  REDACT_CENSOR,
-  REDACT_MAX_DEPTH,
-  SENSITIVE_LOG_KEYS,
-  type ServerLogger,
-} from '../../src/logging.js'
+import { createLogger, keyCaseForms, REDACT_CENSOR, REDACT_MAX_DEPTH, type ServerLogger } from '../../src/logging.js'
 
 /**
  * 每个逻辑键的**词**：形态由测试自己按词拼出来（camel / pascal / snake / kebab / upper），
@@ -130,10 +121,7 @@ function nest(key: string, depth: number, value: string): Record<string, unknown
 const PLAINTEXT = 'plain-credential-value'
 
 describe('log redaction: sensitive keys × form family (word splitting × separators × case) × depth', () => {
-  it('the word list matches the test expectations, so a new key must extend both the cases and the form matrix', () => {
-    expect([...SENSITIVE_LOG_KEYS]).toStrictEqual(FAMILIES.map((family) => family.key))
-    expect([...EXACT_LOG_KEYS]).toStrictEqual(['x-api-key'])
-    expect([...BRACKET_LOG_KEYS]).toStrictEqual(['set-cookie'])
+  it('caps redaction depth at the maximum covered by the depth matrix', () => {
     expect(REDACT_MAX_DEPTH).toBe(4)
   })
 

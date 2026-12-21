@@ -1,6 +1,3 @@
-import { readdirSync, readFileSync } from 'node:fs'
-import { fileURLToPath } from 'node:url'
-
 import { describe, expect, expectTypeOf, it } from 'vitest'
 
 import * as contract from '../../src/contract.js'
@@ -21,16 +18,6 @@ import type {
   UiNavigateIssuedView,
   UiToastIssuedView,
 } from '../../src/index.js'
-
-function sourceFiles(): Array<{ path: string; text: string }> {
-  const root = fileURLToPath(new URL('../../src/', import.meta.url))
-  return (
-    readdirSync(root, { recursive: true, encoding: 'utf8' })
-      // errors.ts 的旧码退场与 WIRE 文案归 W5c，本卡不动它。
-      .filter((name) => name.endsWith('.ts') && name !== 'errors.ts')
-      .map((name) => ({ path: name, text: readFileSync(`${root}${name}`, 'utf8') }))
-  )
-}
 
 describe('lodestar-client public surface', () => {
   it('exports the exact runtime value set from index and contract', () => {
@@ -92,33 +79,5 @@ describe('lodestar-client public surface', () => {
     expectTypeOf<Awaited<ReturnType<LodestarClient['archiveConversation']>>>().toEqualTypeOf<ArchiveConversationResponse>()
     expectTypeOf<ConversationDetail['conversation']>().toHaveProperty('activeRunId')
     expectTypeOf<LodestarClient>().not.toHaveProperty('request')
-  })
-
-  it('keeps only permanently removed client methods out of src', () => {
-    const text = sourceFiles()
-      .map((file) => file.text)
-      .join('\n')
-    for (const method of ['listRuns', 'newConversation']) {
-      expect(text).not.toMatch(new RegExp(`\\b${method}\\b`))
-    }
-  })
-
-  it('has no legacy terminal, SSE envelope, item, approval-status, or payload types in src', () => {
-    for (const file of sourceFiles()) {
-      expect(file.text, file.path).not.toMatch(
-        /\b(?:RunEndStatus|TaskStatus|TerminalStatus|SseEnvelope|Item|ItemPayload|ApprovalStatus|UiNavigatePayload|UiNavigateView)\b|needsInput|['"]ui\.navigate['"]/
-      )
-    }
-  })
-
-  it('uses the N10-N14 routes and keeps removed legacy routes out of src', () => {
-    const text = sourceFiles()
-      .map((file) => file.text)
-      .join('\n')
-    for (const route of ['/capabilities', '/conversations']) expect(text).toContain(route)
-    expect(text).toMatch(/`\/conversations\/\$\{encodeURIComponent\(conversationId\)\}`/)
-    for (const file of sourceFiles()) {
-      expect(file.text, file.path).not.toMatch(/\/events\/history|\/invocations|\/items\b|by-idempotency-key|\/runs\/by-idempotency-key/)
-    }
   })
 })

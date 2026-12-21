@@ -151,17 +151,8 @@ const EXTERNAL_FILES = [
   },
 ]
 
-/** 显式 legacy 非运行（不属任何 project、不计通过数；Phase 3 再裁）。 */
-const LEGACY_FILES = [
-  {
-    path: 'packages/lodestar-runtime/test/legacy/assemble-retired.test.ts',
-    reason: 'node:fs 扫描 runtime/src 旧路径/退役符号（E12）；Phase 3 删除并附 A 锚点依据',
-  },
-  {
-    path: 'packages/lodestar-vue/test/legacy/run-boundary.test.ts',
-    reason: 'node:fs 扫描内部目录布局/import 形状；Phase 3 改 lint 或删除并附 A 锚点依据',
-  },
-]
+/** 显式 legacy 非运行（不属任何 project、不计通过数；Phase 3A 收口后当前无登记）。 */
+const LEGACY_FILES = []
 
 /** 显式 typecheck-only（仅 tsc 编译 @ts-expect-error 探针，不被 Vitest 收集）。 */
 const TYPECHECK_ONLY = [
@@ -171,13 +162,8 @@ const TYPECHECK_ONLY = [
   },
 ]
 
-/** 非运行 fixture（不属任何 project，不删除）。 */
-const NON_RUNNING_FIXTURES = [
-  {
-    path: 'packages/lodestar-spec/test/legacy/state-tool-matrix.json',
-    reason: '未被引用的旧矩阵 fixture；Phase 3 确认仓外引用后处置',
-  },
-]
+/** 非运行 fixture（当前无登记；Phase 3A 已移除 spec 旧矩阵 fixture）。 */
+const NON_RUNNING_FIXTURES = []
 
 /** support 文件（不匹配 *.test.ts；逐条列出，新增必须登记）。 */
 const SUPPORT_FILES = [

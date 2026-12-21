@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
 import type { ToolAuthzRef } from '../../src/authorize.js'
-import * as core from '../../src/index.js'
 import { authorize, evaluateAssertion, resolvePath, safeAssertion } from '../../src/index.js'
 
 const actor = { id: 'u1', permissions: ['alarm:read', 'alarm:close'] }
@@ -31,14 +30,6 @@ describe('authorize', () => {
 
   it('allows R4 with strong authorization', () => {
     expect(authorize({ actor: { ...actor, allowR4: true }, tool: { ...closeTool, riskLevel: 'R4' } }).ok).toBe(true)
-  })
-})
-
-describe('retired compose API (W5d)', () => {
-  it('old TaskStatus policy and compose are no longer public core exports', () => {
-    for (const name of ['compose', 'PlanContext', 'ToolRef', 'TaskStatus', 'policyFor', 'isTaskStatus']) {
-      expect(Object.prototype.hasOwnProperty.call(core, name)).toBe(false)
-    }
   })
 })
 

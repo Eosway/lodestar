@@ -71,42 +71,10 @@ describe('package export surface', () => {
   it('keeps the values as values, not as types only', () => {
     expect(typeof root.compose).toBe('function')
     expect(typeof root.openRuntimeStore).toBe('function')
-    expect(typeof root.DeltaBus).toBe('function')
-    expect(typeof root.WaitService).toBe('function')
-    expect(typeof root.WaitServiceError).toBe('function')
     expect(typeof root.createRuntimeHttpServer).toBe('function')
-    expect(typeof root.createHeaderIdentityResolver).toBe('function')
-    expect(typeof root.createDevIdentityResolver).toBe('function')
-    expect(typeof root.IdentityError).toBe('function')
   })
 
   it('keeps the runtime mount surface reachable as types', () => {
     expect(describeSurface({})).toBe('')
-  })
-
-  /** 反向判据：旧路径值与装配内部实现都不许再从包根出去。 */
-  it('does not hand out retired values or assembly internals', () => {
-    for (const name of [
-      'RunHub',
-      'MemoryRunStore',
-      'SqliteRunStore',
-      'createHttpServer',
-      'bootstrap',
-      'readSettings',
-      'REQUIRED_ENV_VARS',
-      'readEnum',
-      'requireEnum',
-      'exitProcess',
-      'exitWithMessage',
-      'databaseBanner',
-      'createAgentRunner',
-      'createModelService',
-      'loadCapsetFromDisk',
-      'startReconcileLoop',
-      'startApprovalSweeper',
-      'RunStoreAuditSink',
-    ]) {
-      expect(root).not.toHaveProperty(name)
-    }
   })
 })

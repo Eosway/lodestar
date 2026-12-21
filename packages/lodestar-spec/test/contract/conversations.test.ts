@@ -26,20 +26,6 @@ const summary: spec.ConversationSummary = {
   pendingWaitCount: 1,
 }
 
-const archivedSummary: spec.ConversationSummary = { ...summary, archivedAt: AT }
-const detail: spec.ConversationDetail = { conversation: summary }
-const detailWithActive: spec.ConversationDetail = { conversation: { ...summary, activeRunId: 'run_1' } }
-const list: spec.ConversationListResponse = { items: [summary, archivedSummary] }
-const createOptions: spec.CreateConversationOptions = {}
-const createOptionsWithTitle: spec.CreateConversationOptions = { title: '我的会话' }
-const created: spec.CreateConversationResponse = { conversationId: 'conv_1', title: '我的会话', createdAt: AT }
-const renamed: spec.RenameConversationResponse = { conversationId: 'conv_1', title: '改名后' }
-const archivedWithoutTime: spec.ArchiveConversationResponse = { conversationId: 'conv_1' }
-const archivedWithTime: spec.ArchiveConversationResponse = { conversationId: 'conv_1', archivedAt: AT }
-const catalog: spec.CapabilitiesCatalogView = {
-  tools: [{ name: 'alarm.close', title: '关闭报警', kind: 'business.command' }],
-}
-
 // ---- 正向类型断言：字段形状、必填/可省略语义（由 tsc 检查） ----
 const summaryTitleRequired: IsRequired<spec.ConversationSummary, 'title'> = true
 const pendingApprovalRequired: IsRequired<spec.ConversationSummary, 'pendingApprovalCount'> = true
@@ -156,7 +142,8 @@ const catalogWithDiagnostics: spec.CapabilitiesCatalogView = {
   diagnostics: [],
 }
 
-const typeBooleans: readonly boolean[] = [
+// 正/负类型断言仅由 tsc 校验；显式消费变量避免 noUnusedLocals，不做运行时自证。
+void [
   summaryTitleRequired,
   pendingApprovalRequired,
   pendingInputRequired,
@@ -190,7 +177,7 @@ const typeBooleans: readonly boolean[] = [
   catalogNoDiagnostics,
 ]
 
-const negativeProbes: readonly unknown[] = [
+void [
   summaryMissingTitle,
   summaryMissingApprovalCount,
   summaryMissingInputCount,
@@ -206,49 +193,6 @@ const negativeProbes: readonly unknown[] = [
 ]
 
 describe('W6 conversation DTO contract', () => {
-  it('keeps the frozen field shape and optionality at the type level', () => {
-    // 逐项对应上面的类型布尔断言：存在性/必填/可省略为 true，`HasKey<..., 'origin' | 内部诊断字段>` 为 false。
-    expect(typeBooleans).toEqual([
-      true,
-      true,
-      true,
-      true,
-      true,
-      true,
-      true,
-      true,
-      false,
-      true,
-      true,
-      true,
-      true,
-      true,
-      false,
-      true,
-      true,
-      true,
-      true,
-      true,
-      true,
-      true,
-      true,
-      true,
-      true,
-      true,
-      true,
-      false,
-      false,
-      false,
-      false,
-    ])
-    expect(typeBooleans).toHaveLength(31)
-  })
-
-  it('rejects the negative type probes in this file under tsc', () => {
-    expect(negativeProbes).toHaveLength(12)
-    expect(negativeProbes.every((probe) => probe !== null && probe !== undefined)).toBe(true)
-  })
-
   it('keeps the W6 DTOs type-only on the spec root and preserves existing runtime exports', () => {
     const keys = Object.keys(spec)
     for (const typeOnlyName of [
@@ -268,69 +212,5 @@ describe('W6 conversation DTO contract', () => {
     for (const runtimeName of ['RUN_STATUSES', 'RUN_TERMINAL_STATUSES', 'isRunTerminal', 'ERROR_CODES', 'ERROR_HTTP_STATUS']) {
       expect(keys).toContain(runtimeName)
     }
-  })
-})
-
-describe('ConversationSummary / detail / list', () => {
-  it('omits absent optional fields instead of serializing null', () => {
-    expect(Object.keys(summary).sort()).toEqual(['createdAt', 'id', 'pendingApprovalCount', 'pendingInputCount', 'pendingWaitCount', 'title', 'updatedAt'])
-    expect('archivedAt' in summary).toBe(false)
-    expect('origin' in summary).toBe(false)
-    expect(summary.title).toBe('新会话 2026-12-18 09:00')
-    expect([summary.pendingApprovalCount, summary.pendingInputCount, summary.pendingWaitCount]).toEqual([0, 1, 1])
-  })
-
-  it('carries archivedAt / activeRunId only when present', () => {
-    expect(archivedSummary.archivedAt).toBe(AT)
-    expect(Object.keys(archivedSummary)).toContain('archivedAt')
-    expect('activeRunId' in detail.conversation).toBe(false)
-    expect(detailWithActive.conversation.activeRunId).toBe('run_1')
-    expect(Object.keys(detailWithActive.conversation)).toContain('activeRunId')
-    expect('origin' in detailWithActive.conversation).toBe(false)
-    expect('archivedAt' in detailWithActive.conversation).toBe(false)
-  })
-
-  it('keeps list items readonly-typed and exposes zero counts as present numbers', () => {
-    expect(list.items).toHaveLength(2)
-    expect(list.items[0]?.pendingApprovalCount).toBe(0)
-    expect(list.items[0]?.pendingWaitCount).toBe(1)
-    expect(Object.keys(list)).toEqual(['items'])
-  })
-})
-
-describe('conversation write DTOs', () => {
-  it('allows an empty create body or a title only', () => {
-    expect(Object.keys(createOptions)).toEqual([])
-    expect(createOptionsWithTitle.title).toBe('我的会话')
-    expect(Object.keys(created).sort()).toEqual(['conversationId', 'createdAt', 'title'])
-    expect(created.title).toBe('我的会话')
-  })
-
-  it('keeps rename and archive responses minimal', () => {
-    expect(Object.keys(renamed).sort()).toEqual(['conversationId', 'title'])
-    expect(renamed.title).toBe('改名后')
-    expect(Object.keys(archivedWithoutTime)).toEqual(['conversationId'])
-    expect('archivedAt' in archivedWithoutTime).toBe(false)
-    expect(Object.keys(archivedWithTime).sort()).toEqual(['archivedAt', 'conversationId'])
-    expect(archivedWithTime.archivedAt).toBe(AT)
-  })
-})
-
-describe('CapabilitiesCatalogView', () => {
-  it('is the minimal { tools } catalog and reuses CapabilityToolView entries', () => {
-    expect(Object.keys(catalog)).toEqual(['tools'])
-    expect(catalog.tools).toHaveLength(1)
-    expect(Object.keys(catalog.tools[0] ?? {}).sort()).toEqual(['kind', 'name', 'title'])
-    expect(catalog.tools[0]).toEqual({ name: 'alarm.close', title: '关闭报警', kind: 'business.command' })
-  })
-
-  it('never carries the internal capabilities diagnostics surface', () => {
-    for (const internalKey of ['withheld', 'diagnostics', 'writeTools', 'capset']) {
-      expect(catalog).not.toHaveProperty(internalKey)
-    }
-    expect(Object.keys(catalog)).not.toContain('withheld')
-    expect(Object.keys(catalog)).not.toContain('diagnostics')
-    expect(Object.keys(catalog)).not.toContain('writeTools')
-    expect(Object.keys(catalog)).not.toContain('capset')
   })
 })

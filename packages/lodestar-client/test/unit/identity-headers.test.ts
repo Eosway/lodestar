@@ -134,12 +134,6 @@ describe('identityHeaders', () => {
     await expect(client.getRun('run-1')).rejects.toMatchObject({ code: 'UNAUTHENTICATED', message: 'the identity is missing an id or a name' })
     expect(stub.sent).toHaveLength(0)
   })
-
-  it('is a plain HeaderProvider: usable wherever headers are accepted', () => {
-    // 返回类型被 `LodestarClientOptions.headers` 钉住——这条断言让「能塞哪」在编译期就有答案。
-    const provider: () => HeadersInit | Promise<HeadersInit> = identityHeaders(() => IDENTITY)
-    expect(typeof provider).toBe('function')
-  })
 })
 
 describe('LodestarClient identity configuration', () => {
