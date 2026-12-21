@@ -9,7 +9,7 @@
 运行方式：
 
 ```bash
-pnpm --filter @eosway/lodestar-runtime run test:contract
+pnpm --filter @eosway/lodestar-runtime run test:contract:source
 ```
 
 ## 1. 边界契约
@@ -82,10 +82,12 @@ pnpm --filter @eosway/lodestar-runtime run test:contract
 pnpm install
 
 # 3. 跑契约测试
-pnpm --filter @eosway/lodestar-runtime run test:contract
+pnpm --filter @eosway/lodestar-runtime run test:contract:source
 
 # 4. 跑测试
-pnpm --filter @eosway/lodestar-runtime run test
+pnpm --filter @eosway/lodestar-runtime run test:unit
+pnpm --filter @eosway/lodestar-runtime run test:contract:source
+pnpm --filter @eosway/lodestar-runtime run test:integration
 ```
 
 契约测试失败时报告 problems；`新增运行时导出` 只作为 notes，不导致失败：

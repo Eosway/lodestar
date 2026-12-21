@@ -16,11 +16,16 @@
  *      能收顶层 `test/*.test.ts` 或 legacy/external 文件。
  *   4. 非空层在包 `package.json` 有对应脚本且命令精确指向该 project；根 `package.json`
  *      的层脚本显式列出每个非空包（`pnpm --filter <pkg> run <layer-script>`），
- *      禁止 `--passWithNoTests` 与在层脚本里用 `--if-present` 吞缺失。
+ *      禁止 `--passWithNoTests` 与在层脚本里用 `--if-present` 吞缺失。D3 根 typecheck 仅
+ *      test-projects → test-layers → tsc（不得内置 check-wire-codes，第 8 条单独跑）。
  *   5. 必需测试文件禁止 `.skip/.only/.todo/.skipIf/realCapsetTest`；仅显式 external 清单允许。
  *   6. unit 测试与 `test/support/unit/**` 的传递依赖闭包禁止真实 I/O 与外部资产；
  *      工作区包名/子路径 bare import 按与 Vitest/tsconfig 源码 alias 一致的映射解析到源码入口并继续递归，
  *      无法解析的 `@eosway/lodestar-*` bare import 直接失败；没有任何边级例外白名单。
+ *   7. D3 聚合口径：根 `test` 必须精确 `test:unit && build && test:contract && test:integration`
+ *      （不含 eval，禁止 `--if-present`/`--passWithNoTests`/缺 build）；根 `test:contract`
+ *      必须精确 `test:contract:source && test:contract:dist`，产物层保持 runtime→server；
+ *      七包禁止包级通用 `test` 与旧 `test:contract` 别名，只保留显式层脚本。
  */
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
 import { dirname, join, relative, resolve, sep } from 'node:path'
@@ -38,6 +43,10 @@ const LAYER_SCRIPTS = {
   integration: 'test:integration',
   examples: 'test:examples',
 }
+const EXPECTED_ROOT_TEST = 'pnpm run test:unit && pnpm run build && pnpm run test:contract && pnpm run test:integration'
+const EXPECTED_ROOT_TEST_CONTRACT = 'pnpm run test:contract:source && pnpm run test:contract:dist'
+const EXPECTED_ROOT_CONTRACT_DIST =
+  'pnpm --filter @eosway/lodestar-runtime run test:contract:dist && pnpm --filter @eosway/lodestar-server run test:contract:dist'
 
 /** package × layer 矩阵：每个层要么在 projects（非空），要么在 notApplicable（显式理由）。 */
 const PACKAGES = [
@@ -392,14 +401,18 @@ function main() {
   const typecheck = rootScripts.typecheck ?? ''
   const iProjects = typecheck.indexOf('node scripts/check-test-projects.mjs')
   const iLayers = typecheck.indexOf('node scripts/check-test-layers.mjs')
-  const iWire = typecheck.indexOf('node scripts/check-wire-codes.mjs')
   const iTsc = typecheck.indexOf('tsc -b')
   if (iProjects < 0) fail('[root] typecheck 缺少 node scripts/check-test-projects.mjs（→ 保留原测试项目守卫）')
   if (iLayers < 0) fail('[root] typecheck 未接入 node scripts/check-test-layers.mjs（→ 加在 check-test-projects.mjs 之后、tsc 之前）')
   if (iLayers >= 0 && iProjects >= 0 && iLayers < iProjects)
     fail('[root] typecheck 中 check-test-layers.mjs 必须排在 check-test-projects.mjs 之后（→ 调整顺序）')
   if (iLayers >= 0 && iTsc >= 0 && iLayers > iTsc) fail('[root] typecheck 中 check-test-layers.mjs 必须在 tsc -b 之前运行（→ 调整顺序）')
-  if (iWire < 0) fail('[root] typecheck 缺少 node scripts/check-wire-codes.mjs（→ 保留既有线码守卫）')
+  if (typecheck.includes('check-wire-codes') || typecheck.includes('check:wire-codes')) {
+    fail('[root] typecheck 不得包含 check-wire-codes（→ D3 第 8 条单独运行 node scripts/check-wire-codes.mjs，typecheck 只保留 projects/layers/tsc）')
+  }
+  if (rootScripts['check:wire-codes'] !== 'node scripts/check-wire-codes.mjs') {
+    fail('[root] 必须保留 check:wire-codes = "node scripts/check-wire-codes.mjs"（→ 供 D3 第 8 条单独调用）')
+  }
 
   for (const layer of LAYER_ORDER) {
     const rootScriptName = LAYER_SCRIPTS[layer]
@@ -436,14 +449,19 @@ function main() {
       )
     }
   }
-  // 迁移期别名：根 test / test:contract 暂保留递归 --if-present，只验证存在且无空跑标志。
-  for (const legacyRoot of ['test', 'test:contract']) {
-    const command = rootScripts[legacyRoot]
-    if (typeof command !== 'string' || command.trim() === '') {
-      fail(`[root] 迁移期脚本 ${legacyRoot} 缺失（→ Phase 5 前保留旧门禁可用；Phase 5 统一切换）`)
-    } else if (!command.includes('--if-present')) {
-      fail(`[root] 迁移期脚本 ${legacyRoot} 应保留旧递归语义（当前预期含 --if-present；→ 若已进入 Phase 5 切换请同步更新守卫）`)
-    }
+  // D3：根 test / test:contract 为显式聚合，不允许任何递归吞缺失、空跑标志或缺失 build。
+  if (rootScripts.test !== EXPECTED_ROOT_TEST) {
+    fail(
+      `[root] D3 test 必须精确为 "${EXPECTED_ROOT_TEST}"（实际 "${String(rootScripts.test)}"；禁止 --if-present/--passWithNoTests、必须显式 unit→build→contract→integration、不含 eval）`
+    )
+  }
+  if (rootScripts['test:contract'] !== EXPECTED_ROOT_TEST_CONTRACT) {
+    fail(
+      `[root] D3 test:contract 必须精确为 "${EXPECTED_ROOT_TEST_CONTRACT}"（实际 "${String(rootScripts['test:contract'])}"；禁止 pnpm -r --if-present，产物层在 build 后显式校验 dist 新鲜度）`
+    )
+  }
+  if (rootScripts['test:contract:dist'] !== EXPECTED_ROOT_CONTRACT_DIST) {
+    fail(`[root] D3 test:contract:dist 必须保持 runtime→server 顺序 "${EXPECTED_ROOT_CONTRACT_DIST}"（实际 "${String(rootScripts['test:contract:dist'])}"）`)
   }
 
   // 2. 逐包：脚本、配置、文件归属、skip 扫描。
@@ -459,6 +477,13 @@ function main() {
       }
       if (name.startsWith('test') && typeof command === 'string' && command.includes('--if-present')) {
         fail(`[${pkg.dir}] 包测试脚本 ${name} 含 --if-present（→ 包内脚本不得靠 --if-present 吞缺失）`)
+      }
+    }
+    for (const forbidden of ['test', 'test:contract']) {
+      if (Object.hasOwn(scripts, forbidden)) {
+        fail(
+          `[${pkg.dir}] 不得存在包级通用脚本 ${forbidden}（→ D3 只保留显式层脚本 test:unit/test:contract:source/test:contract:dist/test:integration/test:examples；本地聚合由根 pnpm test 负责 build 前置）`
+        )
       }
     }
     for (const [layer, project] of Object.entries(pkg.projects)) {
@@ -477,34 +502,6 @@ function main() {
         fail(`[${pkg.dir}] [${layer}] 矩阵为不适用（${reason}），却存在脚本 ${scriptName}（→ 删除脚本，或若确需该层则更新矩阵）`)
       }
     }
-    if (scripts['test:contract'] !== undefined) {
-      if (!pkg.projects.contractSource) {
-        fail(`[${pkg.dir}] 存在 test:contract 但矩阵无 contractSource（→ 删除脚本或更新矩阵）`)
-      } else if (scripts['test:contract'] !== 'pnpm run test:contract:source') {
-        fail(
-          `[${pkg.dir}] test:contract 必须是迁移期 source-only 别名 "pnpm run test:contract:source"（实际 "${scripts['test:contract']}"；→ 不得包含 test:contract:dist/contract-artifact）`
-        )
-      }
-    }
-    if (pkg.projects.unit) {
-      const aggregate = scripts.test
-      if (typeof aggregate !== 'string' || aggregate.trim() === '') {
-        fail(`[${pkg.dir}] 迁移期聚合脚本 test 缺失（→ 恢复非产物层聚合，例如 pnpm run test:unit && …）`)
-      } else {
-        if (aggregate.includes('contract-artifact') || aggregate.includes('test:contract:dist')) {
-          fail(`[${pkg.dir}] 迁移期 test 聚合不得包含产物层 test:contract:dist/contract-artifact（→ 保持非产物层聚合）`)
-        }
-        if (pkg.projects.contractArtifact || pkg.projects.integration || pkg.projects.examples) {
-          for (const layer of ['contractSource', 'integration', 'examples']) {
-            const scriptName = LAYER_SCRIPTS[layer]
-            if (pkg.projects[layer] && !aggregate.includes(`pnpm run ${scriptName}`)) {
-              fail(`[${pkg.dir}] 迁移期 test 聚合漏掉非空层脚本 ${scriptName}（→ 加入聚合，避免迁移期隐身漏收）`)
-            }
-          }
-        }
-      }
-    }
-
     // 2.1 vitest.config.ts 实际 project 与矩阵逐项一致
     const configPath = join(pkgDir, 'vitest.config.ts')
     if (!existsSync(configPath)) {
@@ -847,7 +844,7 @@ function main() {
     return
   }
 
-  console.log('测试分层守卫通过（七包矩阵 / projects / 脚本 / 文件归属 / unit 传递闭包 / skip 扫描）：')
+  console.log('测试分层守卫通过（七包矩阵 / projects / D3 显式聚合与层脚本 / 文件归属 / unit 传递闭包 / skip 扫描）：')
   for (const { pkg, layerFiles, allFilesCount } of summaries) {
     const parts = LAYER_ORDER.map((layer) => (pkg.projects[layer] ? `${layer}=${layerFiles[layer].length}` : `${layer}=不适用`)).join('，')
     console.log(`  - ${pkg.dir}: ${parts}；test/** 文件共 ${allFilesCount}`)

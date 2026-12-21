@@ -24,7 +24,7 @@
  * 出口是结构化的：`collectFromSources(sources)` 与 `evaluate(…)` 是纯函数，主流程只负责读盘与打印。
  * `--self-test` 用四组内存夹具跑它们，不依赖真实树。
  *
- * 用法：`node scripts/check-wire-codes.mjs`（由根 `typecheck` 脚本调用）、`--self-test`。
+ * 用法：`node scripts/check-wire-codes.mjs`（由 D3 新门禁第 8 条/根 `pnpm run check:wire-codes` 单独调用）、`--self-test`。
  */
 import { readdir, readFile } from 'node:fs/promises'
 import { join, sep } from 'node:path'

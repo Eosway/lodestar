@@ -16,11 +16,11 @@
   },
   "scripts": {
     "build": "pnpm -r --if-present build",
-    "test": "pnpm -r --if-present test",
+    "test": "pnpm run test:unit && pnpm run build && pnpm run test:contract && pnpm run test:integration",
     "sweep": "pnpm -r --if-present sweep",
     "format": "prettier --write --experimental-cli .",
     "lint": "eslint . --cache",
-    "typecheck": "node scripts/check-test-projects.mjs && node scripts/check-test-layers.mjs && node scripts/check-wire-codes.mjs && tsc -b --force && tsc -b --force packages/lodestar-spec/tsconfig.test.json packages/lodestar-core/tsconfig.test.json packages/lodestar-capset/tsconfig.test.json packages/lodestar-client/tsconfig.test.json packages/lodestar-vue/tsconfig.test.json packages/lodestar-runtime/tsconfig.test.json apps/server/tsconfig.test.json",
+    "typecheck": "node scripts/check-test-projects.mjs && node scripts/check-test-layers.mjs && tsc -b --force && tsc -b --force packages/lodestar-spec/tsconfig.test.json packages/lodestar-core/tsconfig.test.json packages/lodestar-capset/tsconfig.test.json packages/lodestar-client/tsconfig.test.json packages/lodestar-vue/tsconfig.test.json packages/lodestar-runtime/tsconfig.test.json apps/server/tsconfig.test.json",
     "check:wire-codes": "node scripts/check-wire-codes.mjs",
     "eval:lint": "node tools/eval/cli/index.mjs --lint --cases ../capset-water/evals/cases",
     "eval:fast": "node tools/eval/cli/index.mjs --fast --cases ../capset-water/evals/cases",
@@ -39,7 +39,7 @@
     "test:contract:dist": "pnpm --filter @eosway/lodestar-runtime run test:contract:dist && pnpm --filter @eosway/lodestar-server run test:contract:dist",
     "test:integration": "pnpm --filter @eosway/lodestar-server run test:integration && pnpm --filter @eosway/lodestar-runtime run test:integration && pnpm --filter @eosway/lodestar-vue run test:integration",
     "test:examples": "pnpm --filter @eosway/lodestar-vue run test:examples",
-    "test:contract": "pnpm -r --if-present run test:contract",
+    "test:contract": "pnpm run test:contract:source && pnpm run test:contract:dist",
     "lint:fix": "eslint . --fix --cache",
     "format:check": "prettier --check .",
     "test:tarball": "node scripts/tarball-smoke.mjs"

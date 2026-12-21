@@ -31,7 +31,7 @@
 
 ```bash
 pnpm install
-pnpm --filter @eosway/lodestar-server run test:contract
+pnpm --filter @eosway/lodestar-server run test:contract:source
 ```
 
 校验项与引擎侧一致：越界引用、禁止符号、落点缺失、上游导出移除、版本漂移。

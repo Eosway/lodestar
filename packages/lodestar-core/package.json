@@ -26,7 +26,6 @@
     "build": "tsdown",
     "release": "commit-and-tag-version --path . -t lodestar-core@",
     "typecheck": "tsc -b --force",
-    "test": "pnpm run test:unit",
     "sweep": "rimraf dist node_modules/.tmp",
     "test:unit": "vitest run --project unit"
   },

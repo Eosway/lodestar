@@ -28,10 +28,8 @@
     "build": "tsdown",
     "release": "commit-and-tag-version --path . -t lodestar-spec@",
     "typecheck": "tsc -b --force",
-    "test": "pnpm run test:unit && pnpm run test:contract:source",
     "sweep": "rimraf dist node_modules/.tmp",
     "test:unit": "vitest run --project unit",
-    "test:contract": "pnpm run test:contract:source",
     "test:contract:source": "vitest run --project contract"
   },
   "devDependencies": {

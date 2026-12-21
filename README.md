@@ -30,14 +30,19 @@ Lodestar 定位是治理与翻译层，而非业务底座：业务规则、数�
 ## Workspace 命令
 
 ```bash
-pnpm run build
-pnpm run test
+pnpm run typecheck
+pnpm run lint
+pnpm run format:check
 pnpm run test:unit
+pnpm run build
 pnpm run test:contract
+pnpm run test:integration
+pnpm run check:wire-codes
+pnpm run test # 本地显式聚合：test:unit → build → test:contract → test:integration（不含 eval）
+pnpm run eval:selftest # 默认离线自测，需先 build
+pnpm run test:tarball # 仅发版追加的六包打包 smoke
 pnpm run sweep
 pnpm run format
-pnpm run lint
-pnpm run typecheck
 ```
 
 ## 文档
