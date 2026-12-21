@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 
@@ -397,6 +397,11 @@ test('eval CLI lint and harness --plan load without dist dependencies in an isol
   copyFileSync(join(REPO_ROOT, 'package.json'), join(isolated, 'package.json'))
   copyFileSync(join(REPO_ROOT, 'scripts', 'eval.mjs'), join(isolated, 'scripts', 'eval.mjs'))
   copyFileSync(join(REPO_ROOT, 'scripts', 'eval-baseline.mjs'), join(isolated, 'scripts', 'eval-baseline.mjs'))
+  // P2：旧入口是薄 shim，隔离树必须带新私有包源码（纯 JS，不含 node_modules/dist/产品产物）。
+  cpSync(join(REPO_ROOT, 'tools', 'eval'), join(isolated, 'tools', 'eval'), {
+    recursive: true,
+    filter: (source) => basename(source) !== 'node_modules',
+  })
   for (const entry of readdirSync(join(REPO_ROOT, 'scripts', 'lib'))) {
     if (/^eval-.*\.mjs$/.test(entry)) copyFileSync(join(REPO_ROOT, 'scripts', 'lib', entry), join(isolated, 'scripts', 'lib', entry))
   }

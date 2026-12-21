@@ -37,6 +37,16 @@ const PUBLIC_PRODUCT_ROOTS = [
   '@eosway/lodestar-cli',
 ]
 const SERVER_PUBLIC_TESTING = '@eosway/lodestar-server/testing'
+// O-1：legacy/v1 只可向下依赖已审定的共享纯模块，不能经 runtime/harness 间接触达 adapters/product。
+const LEGACY_SHARED_TARGETS = new Set([
+  'domain/fixture-v2.mjs',
+  'domain/domains.mjs',
+  'runtime/loopback.mjs',
+  'runtime/stub-v2.mjs',
+  'runtime/recording-gateway.mjs',
+  'runtime/shared.mjs',
+  'evidence/shared.mjs',
+])
 const BUILTIN_SET = new Set([...builtinModules, ...builtinModules.map((name) => `node:${name}`), 'node:test'])
 const REGEX_PREFIX_KEYWORDS = new Set(['return', 'throw', 'case', 'delete', 'void', 'typeof', 'instanceof', 'in', 'of', 'new', 'yield', 'await', 'else', 'do'])
 const REGEX_PREFIX_PUNCT = new Set(['(', '[', '{', ',', ';', ':', '=', '!', '?', '&', '|', '+', '-', '*', '%', '^', '~', '<', '>'])
@@ -428,7 +438,17 @@ export function validateModuleReference(fromFile, reference) {
     return [violation('adapter_imports_eval_layer', fromFile, specifier, 'adapters may only import adapters-relative modules')]
   }
   if (fromLayer === 'legacy/v1' && targetLayer !== 'legacy/v1') {
-    return [violation('legacy_imports_outside_v1', fromFile, specifier, 'legacy/v1 is self-contained and frozen')]
+    const evalTarget = resolved.slice('tools/eval/'.length)
+    if (!LEGACY_SHARED_TARGETS.has(evalTarget)) {
+      return [
+        violation(
+          'legacy_imports_outside_v1',
+          fromFile,
+          specifier,
+          'legacy/v1 may only depend on frozen legacy or the reviewed shared allowlist (no harness/adapters/product reachability)'
+        ),
+      ]
+    }
   }
   if (fromLayer === 'cli') {
     if (targetLayer === 'legacy/v1') {
