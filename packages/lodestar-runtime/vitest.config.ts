@@ -9,6 +9,7 @@ const alias = {
   '@eosway/lodestar-spec': src('../lodestar-spec/src/index.ts'),
   '@eosway/lodestar-core': src('../lodestar-core/src/index.ts'),
   '@eosway/lodestar-capset': src('../lodestar-capset/src/index.ts'),
+  '@eosway/lodestar-runtime': src('./src/index.ts'),
 }
 
 export default defineConfig({
@@ -19,16 +20,33 @@ export default defineConfig({
         test: {
           name: 'unit',
           environment: 'node',
-          include: ['test/*.test.ts', 'test/unit/**/*.test.ts'],
+          include: ['test/unit/**/*.test.ts'],
         },
       },
       {
         resolve: { alias },
         test: {
-          name: 'contract',
+          name: 'contract-source',
           environment: 'node',
           include: ['test/contract/**/*.test.ts'],
+          exclude: ['test/contract/artifact/**'],
           testTimeout: 20_000,
+        },
+      },
+      {
+        resolve: { alias },
+        test: {
+          name: 'contract-artifact',
+          environment: 'node',
+          include: ['test/contract/artifact/**/*.test.ts'],
+        },
+      },
+      {
+        resolve: { alias },
+        test: {
+          name: 'integration',
+          environment: 'node',
+          include: ['test/integration/**/*.test.ts'],
         },
       },
     ],

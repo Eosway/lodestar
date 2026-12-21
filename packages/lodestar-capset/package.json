@@ -26,9 +26,9 @@
     "build": "tsdown",
     "release": "commit-and-tag-version --path . -t lodestar-capset@",
     "typecheck": "tsc -b --force",
-    "test": "vitest run",
+    "test": "pnpm run test:unit",
     "sweep": "rimraf dist node_modules/.tmp",
-    "test:unit": "vitest run"
+    "test:unit": "vitest run --project unit"
   },
   "dependencies": {
     "@eosway/lodestar-core": "workspace:*",

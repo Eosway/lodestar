@@ -26,8 +26,12 @@
     "build": "tsdown",
     "release": "commit-and-tag-version --path . -t lodestar-vue@",
     "typecheck": "tsc -b --force",
-    "test": "vitest run",
-    "test:unit": "vitest run",
+    "test": "pnpm run test:unit && pnpm run test:contract:source && pnpm run test:integration && pnpm run test:examples",
+    "test:unit": "vitest run --project unit",
+    "test:contract:source": "vitest run --project contract",
+    "test:contract": "pnpm run test:contract:source",
+    "test:integration": "vitest run --project integration",
+    "test:examples": "vitest run --project examples",
     "sweep": "rimraf dist node_modules/.tmp"
   },
   "dependencies": {

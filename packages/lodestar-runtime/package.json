@@ -30,10 +30,13 @@
     "build": "tsdown",
     "release": "commit-and-tag-version --path . -t lodestar-runtime@",
     "typecheck": "tsc -b --force",
-    "test": "vitest run",
+    "test": "pnpm run test:unit && pnpm run test:contract:source && pnpm run test:integration",
     "sweep": "rimraf dist node_modules/.tmp",
     "test:unit": "vitest run --project unit",
-    "test:contract": "vitest run --project contract"
+    "test:contract": "pnpm run test:contract:source",
+    "test:contract:source": "vitest run --project contract-source",
+    "test:contract:dist": "node ../../scripts/check-dist-fresh.mjs @eosway/lodestar-runtime @eosway/lodestar-spec @eosway/lodestar-client && vitest run --project contract-artifact",
+    "test:integration": "vitest run --project integration"
   },
   "dependencies": {
     "@earendil-works/pi-agent-core": "1.10.0",

@@ -22,16 +22,26 @@ export default defineConfig({
         test: {
           name: 'unit',
           environment: 'node',
-          include: ['test/*.test.ts', 'test/unit/**/*.test.ts'],
+          include: ['test/unit/**/*.test.ts'],
         },
       },
       {
         resolve: { alias },
         test: {
-          name: 'contract',
+          name: 'contract-source',
           environment: 'node',
           include: ['test/contract/**/*.test.ts'],
+          exclude: ['test/contract/dist/**'],
           testTimeout: 20_000,
+        },
+      },
+      {
+        resolve: { alias },
+        test: {
+          name: 'integration',
+          environment: 'node',
+          include: ['test/integration/**/*.test.ts'],
+          exclude: ['test/integration/external/**'],
         },
       },
     ],

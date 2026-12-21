@@ -11,16 +11,48 @@ const src = (path: string): string => fileURLToPath(new URL(path, import.meta.ur
  * `@eosway/lodestar-client`，`@eosway/lodestar-client/contract` 会被替换成
  * `<...>/index.ts/contract` 这种不存在的路径。
  */
+const alias = [
+  { find: '@eosway/lodestar-client/contract', replacement: src('../lodestar-client/src/contract.ts') },
+  { find: '@eosway/lodestar-client', replacement: src('../lodestar-client/src/index.ts') },
+  { find: '@eosway/lodestar-vue', replacement: src('./src/index.ts') },
+  { find: '@eosway/lodestar-spec', replacement: src('../lodestar-spec/src/index.ts') },
+]
+
 export default defineConfig({
-  resolve: {
-    alias: [
-      { find: '@eosway/lodestar-client/contract', replacement: src('../lodestar-client/src/contract.ts') },
-      { find: '@eosway/lodestar-client', replacement: src('../lodestar-client/src/index.ts') },
-      { find: '@eosway/lodestar-vue', replacement: src('./src/index.ts') },
-      { find: '@eosway/lodestar-spec', replacement: src('../lodestar-spec/src/index.ts') },
-    ],
-  },
   test: {
-    environment: 'happy-dom',
+    projects: [
+      {
+        resolve: { alias },
+        test: {
+          name: 'unit',
+          environment: 'happy-dom',
+          include: ['test/unit/**/*.test.ts'],
+        },
+      },
+      {
+        resolve: { alias },
+        test: {
+          name: 'contract',
+          environment: 'happy-dom',
+          include: ['test/contract/**/*.test.ts'],
+        },
+      },
+      {
+        resolve: { alias },
+        test: {
+          name: 'integration',
+          environment: 'happy-dom',
+          include: ['test/integration/**/*.test.ts'],
+        },
+      },
+      {
+        resolve: { alias },
+        test: {
+          name: 'examples',
+          environment: 'happy-dom',
+          include: ['test/examples/**/*.test.ts'],
+        },
+      },
+    ],
   },
 })
