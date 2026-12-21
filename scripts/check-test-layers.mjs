@@ -188,6 +188,7 @@ const SUPPORT_FILES = [
   { path: 'packages/lodestar-client/test/support/unit/client-fixtures.ts', layer: 'unit' },
   { path: 'packages/lodestar-runtime/test/support/unit/schemas.ts', layer: 'unit' },
   { path: 'packages/lodestar-runtime/test/support/contract/schemas.ts', layer: 'contract/integration' },
+  { path: 'packages/lodestar-vue/test/support/unit/stream.ts', layer: 'unit' },
   { path: 'packages/lodestar-vue/test/support/unit/support.ts', layer: 'unit' },
 ]
 
