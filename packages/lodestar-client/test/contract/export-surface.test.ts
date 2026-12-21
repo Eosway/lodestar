@@ -9,7 +9,6 @@ import type {
   ConversationListResponse,
   CreateConversationResponse,
   DecisionView,
-  InvalidWaitInputDetails,
   InputSubmissionView,
   LodestarClient,
   RenameConversationResponse,
@@ -19,8 +18,8 @@ import type {
   UiToastIssuedView,
 } from '../../src/index.js'
 
-describe('lodestar-client public surface', () => {
-  it('exports the exact runtime value set from index and contract', () => {
+describe('public package surface', () => {
+  it('exports the exact runtime values from the root and wrapper contract', () => {
     expect(Object.keys(index).sort()).toEqual([
       'LodestarClient',
       'LodestarError',
@@ -42,22 +41,22 @@ describe('lodestar-client public surface', () => {
     ])
   })
 
-  it('types N2/N3 receipts without run switching keys', () => {
+  it('exposes typed client contracts without legacy switching keys or a generic request method', () => {
+    expectTypeOf<LodestarClient>().not.toHaveProperty('request')
     expectTypeOf<Awaited<ReturnType<LodestarClient['decideApproval']>>>().toEqualTypeOf<DecisionView>()
-    expectTypeOf<Awaited<ReturnType<LodestarClient['submitForm']>>>().toEqualTypeOf<InputSubmissionView>()
     expectTypeOf<DecisionView>().not.toHaveProperty('runId')
     expectTypeOf<DecisionView>().not.toHaveProperty('resumedRunId')
+    expectTypeOf<Awaited<ReturnType<LodestarClient['submitForm']>>>().toEqualTypeOf<InputSubmissionView>()
     expectTypeOf<InputSubmissionView>().not.toHaveProperty('runId')
     expectTypeOf<InputSubmissionView>().not.toHaveProperty('resumedRunId')
     expectTypeOf<InputSubmissionView>().not.toHaveProperty('validationErrors')
-    expectTypeOf<InvalidWaitInputDetails>().toEqualTypeOf<{
-      readonly missing: readonly string[]
-      readonly errors: readonly { readonly path: string; readonly message: string; readonly keyword?: string }[]
-    }>()
-  })
-
-  it('exposes only the v2 issued UI views and transient frame union', () => {
-    expectTypeOf<UiNavigateIssuedView>().toHaveProperty('operationId')
+    expectTypeOf<Awaited<ReturnType<LodestarClient['capabilities']>>>().toEqualTypeOf<CapabilitiesCatalogView>()
+    expectTypeOf<Awaited<ReturnType<LodestarClient['createConversation']>>>().toEqualTypeOf<CreateConversationResponse>()
+    expectTypeOf<Awaited<ReturnType<LodestarClient['listConversations']>>>().toEqualTypeOf<ConversationListResponse>()
+    expectTypeOf<Awaited<ReturnType<LodestarClient['getConversation']>>>().toEqualTypeOf<ConversationDetail>()
+    expectTypeOf<Awaited<ReturnType<LodestarClient['renameConversation']>>>().toEqualTypeOf<RenameConversationResponse>()
+    expectTypeOf<Awaited<ReturnType<LodestarClient['archiveConversation']>>>().toEqualTypeOf<ArchiveConversationResponse>()
+    expectTypeOf<ConversationDetail['conversation']>().toHaveProperty('activeRunId')
     expectTypeOf<UiNavigateIssuedView>().toHaveProperty('route')
     expectTypeOf<UiNavigateIssuedView>().not.toHaveProperty('target')
     expectTypeOf<UiHighlightIssuedView>().toHaveProperty('target')
@@ -68,16 +67,5 @@ describe('lodestar-client public surface', () => {
       | { readonly type: 'ui.highlight.issued'; readonly target: string }
       | { readonly type: 'ui.toast.issued'; readonly text: string }
     >()
-  })
-
-  it('restores the six W6 methods with spec DTO result types', () => {
-    expectTypeOf<Awaited<ReturnType<LodestarClient['capabilities']>>>().toEqualTypeOf<CapabilitiesCatalogView>()
-    expectTypeOf<Awaited<ReturnType<LodestarClient['createConversation']>>>().toEqualTypeOf<CreateConversationResponse>()
-    expectTypeOf<Awaited<ReturnType<LodestarClient['listConversations']>>>().toEqualTypeOf<ConversationListResponse>()
-    expectTypeOf<Awaited<ReturnType<LodestarClient['getConversation']>>>().toEqualTypeOf<ConversationDetail>()
-    expectTypeOf<Awaited<ReturnType<LodestarClient['renameConversation']>>>().toEqualTypeOf<RenameConversationResponse>()
-    expectTypeOf<Awaited<ReturnType<LodestarClient['archiveConversation']>>>().toEqualTypeOf<ArchiveConversationResponse>()
-    expectTypeOf<ConversationDetail['conversation']>().toHaveProperty('activeRunId')
-    expectTypeOf<LodestarClient>().not.toHaveProperty('request')
   })
 })

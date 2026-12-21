@@ -4,11 +4,11 @@ import type { Binding, ToolManifest } from '@eosway/lodestar-capset'
 
 import { MemoryAuditSink, ToolRegistry, runTool, type RuntimeContext } from '../../src/index.js'
 
-const baseManifest = {
+const base = {
   name: 'alarm.query',
   version: '1.0.0',
   title: '查询报警',
-  description: '按条件查询报警。',
+  description: '查询报警。',
   domain: 'alarm',
   kind: 'business.query',
   granularity: 'C1',
@@ -23,29 +23,22 @@ const baseManifest = {
   audit: { logInput: false },
 } as unknown as ToolManifest
 
-const writeManifest = {
-  ...baseManifest,
+const write = {
+  ...base,
   name: 'alarm.close',
-  title: '关闭报警',
   kind: 'business.command',
   granularity: 'C2',
   riskLevel: 'R2',
-  reversibility: 'compensatable',
   permissions: ['alarm:read', 'alarm:close'],
-  audit: { logInput: true, logOutput: true },
 } as unknown as ToolManifest
-
-const c1WriteManifest = { ...writeManifest, name: 'alarm.update', granularity: 'C1' } as unknown as ToolManifest
-
-const queryBinding: Binding = { tool: 'alarm.query', request: { type: 'http', method: 'GET', path: '/alarm' } }
-const closeBinding: Binding = { tool: 'alarm.close', request: { type: 'http', method: 'POST', path: '/close' } }
-const updateBinding: Binding = { tool: 'alarm.update', request: { type: 'http', method: 'POST', path: '/update' } }
+const c1Write = { ...write, name: 'alarm.update', granularity: 'C1', permissions: ['alarm:read', 'alarm:update'] } as unknown as ToolManifest
+const binding = (tool: string, method: 'GET' | 'POST', path: string): Binding => ({ tool, request: { type: 'http', method, path } })
 
 function context(status: RuntimeContext['task']['status'], compensationTools?: readonly string[]): RuntimeContext {
   const registry = new ToolRegistry()
-    .register({ manifest: baseManifest, binding: queryBinding })
-    .register({ manifest: writeManifest, binding: closeBinding })
-    .register({ manifest: c1WriteManifest, binding: updateBinding })
+    .register({ manifest: base, binding: binding('alarm.query', 'GET', '/alarm') })
+    .register({ manifest: write, binding: binding('alarm.close', 'POST', '/close') })
+    .register({ manifest: c1Write, binding: binding('alarm.update', 'POST', '/update') })
   return {
     registry,
     transport: {
@@ -54,38 +47,22 @@ function context(status: RuntimeContext['task']['status'], compensationTools?: r
       },
     },
     audit: new MemoryAuditSink(),
-    actor: { id: 'u1', permissions: ['alarm:read', 'alarm:close'] },
+    actor: { id: 'u1', permissions: ['alarm:read', 'alarm:close', 'alarm:update'] },
     task: { id: 'run-1', status, granularity: 'C3' },
     ...(compensationTools === undefined ? {} : { compensationTools }),
   }
 }
 
-describe('exec internal policy/compose behavior', () => {
-  it('Queued freezes every tool; Running allows read and C2 write', async () => {
-    const frozen = await runTool(context('Queued'), { tool: 'alarm.query', args: {} })
-    expect(frozen).toMatchObject({ ok: false, code: 'PRECONDITION_FAILED', reason: 'STATE_NOT_ALLOWED' })
-    const allowedRead = await runTool(context('Running'), { tool: 'alarm.query', args: {} })
-    expect(allowedRead.ok).toBe(true)
-    const allowedWrite = await runTool(context('Running'), { tool: 'alarm.close', args: {}, idempotencyKey: 'idem-1' })
-    expect(allowedWrite.ok).toBe(true)
-  })
-
-  it('Verifying denies writes but still allows read-only queries', async () => {
-    const denied = await runTool(context('Verifying'), { tool: 'alarm.close', args: {}, idempotencyKey: 'idem-2' })
-    expect(denied).toMatchObject({ ok: false, reason: 'STATE_NOT_ALLOWED' })
-    const read = await runTool(context('Verifying'), { tool: 'alarm.query', args: {} })
-    expect(read.ok).toBe(true)
-  })
-
-  it('C1 write is forbidden even while Running', async () => {
-    const result = await runTool(context('Running'), { tool: 'alarm.update', args: {} })
-    expect(result).toMatchObject({ ok: false, reason: 'C1_WRITE_FORBIDDEN' })
-  })
-
-  it('Compensating requires the write tool to be on the compensation allowlist', async () => {
-    const denied = await runTool(context('Compensating'), { tool: 'alarm.close', args: {}, idempotencyKey: 'idem-3' })
-    expect(denied).toMatchObject({ ok: false, reason: 'COMPENSATION_TOOL_REQUIRED' })
-    const allowed = await runTool(context('Compensating', ['alarm.close']), { tool: 'alarm.close', args: {}, idempotencyKey: 'idem-4' })
-    expect(allowed.ok).toBe(true)
+describe('runTool state composition policy', () => {
+  it('freezes Queued, allows Running read/C2 but forbids C1 writes, and limits Compensating writes', async () => {
+    expect(await runTool(context('Queued'), { tool: 'alarm.query', args: {} })).toMatchObject({ ok: false, reason: 'STATE_NOT_ALLOWED' })
+    expect(await runTool(context('Running'), { tool: 'alarm.query', args: {} })).toMatchObject({ ok: true })
+    expect(await runTool(context('Running'), { tool: 'alarm.close', args: {}, idempotencyKey: 'idem-1' })).toMatchObject({ ok: true })
+    expect(await runTool(context('Running'), { tool: 'alarm.update', args: {} })).toMatchObject({ ok: false, reason: 'C1_WRITE_FORBIDDEN' })
+    expect(await runTool(context('Compensating'), { tool: 'alarm.close', args: {}, idempotencyKey: 'idem-2' })).toMatchObject({
+      ok: false,
+      reason: 'COMPENSATION_TOOL_REQUIRED',
+    })
+    expect(await runTool(context('Compensating', ['alarm.close']), { tool: 'alarm.close', args: {}, idempotencyKey: 'idem-3' })).toMatchObject({ ok: true })
   })
 })

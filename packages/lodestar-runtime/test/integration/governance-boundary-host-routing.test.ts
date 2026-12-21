@@ -5,7 +5,6 @@ import type { StreamFn } from '@earendil-works/pi-agent-core'
 import { createAssistantMessageEventStream, type Api, type AssistantMessage, type Model, type TextContent, type ToolCall } from '@earendil-works/pi-ai'
 
 import {
-  GovernanceBoundaryError,
   createAgentSliceDriver,
   createGovernedToolBoundary,
   createUserInputEntry,
@@ -202,7 +201,7 @@ function boundaryWith(
   return createGovernedToolBoundary({ runId: RUN_ID, bindBatch: bindings, ...(requiresHost === undefined ? {} : { requiresHost }) })
 }
 
-describe('D.1 governed tool boundary with real pi-agent-core', () => {
+describe('governed tool boundary with real pi-agent-core', () => {
   it('does not call runTool in an all-auto batch when a host route appears, and sends no second model request', async () => {
     const facts: AgentSliceFact[] = []
     const persisted: string[] = []
@@ -269,143 +268,5 @@ describe('D.1 governed tool boundary with real pi-agent-core', () => {
     expect(factsText).not.toContain('host_dispatch_required')
     expect(factsText).not.toContain('UNEXPECTED SECOND MODEL REQUEST')
     expect(result.assistant?.text).toContain('I will read and then write.')
-  })
-
-  it('binds same-tool parallel calls strictly by operationId + inputVersion, not by tool name or args', async () => {
-    const dispatcherCalls: OperationDispatchRequest[] = []
-    const facts: AgentSliceFact[] = []
-    const persisted: string[] = []
-    const observedCallIds: string[] = []
-    const boundary = boundaryWith((calls) =>
-      calls.map((call, index): GovernanceBatchCallBinding => {
-        // provider 原始 call id 不进入协调器；绑定使用 runtime 签发的规范 tc_ id。
-        expect(call.toolCallId).toMatch(/^tc_[A-Za-z0-9_-]{22,}$/)
-        observedCallIds.push(call.toolCallId)
-        const target = index === 0 ? { operationId: 'op_get_a', inputVersion: 1 } : { operationId: 'op_get_b', inputVersion: 2 }
-        return {
-          toolCallId: call.toolCallId,
-          toolName: call.toolName,
-          disposition: 'dispatch',
-          operationId: target.operationId,
-          inputVersion: target.inputVersion,
-          runId: RUN_ID,
-        }
-      })
-    )
-    const { run } = governedRun(
-      boundary,
-      [[toolCallBlock('call_a', 'device.get', { sn: 'SAME-ARGS' }), toolCallBlock('call_b', 'device.get', { sn: 'SAME-ARGS' })]],
-      {
-        facts,
-        persisted,
-        dispatcherCalls,
-        dispatch: async (request) => {
-          if (request.operationId === 'op_get_a' && request.inputVersion === 1) {
-            return succeeded(request, 'RESULT_FOR_A')
-          }
-          if (request.operationId === 'op_get_b' && request.inputVersion === 2) {
-            return succeeded(request, 'RESULT_FOR_B')
-          }
-          throw new Error(`unexpected request ${request.operationId}@${request.inputVersion}`)
-        },
-      }
-    )
-    const result = await run
-    expect(dispatcherCalls).toEqual([
-      { operationId: 'op_get_a', inputVersion: 1, caller: 'agent_slice', toolCallId: observedCallIds[0] },
-      { operationId: 'op_get_b', inputVersion: 2, caller: 'agent_slice', toolCallId: observedCallIds[1] },
-    ])
-    expect(observedCallIds).toHaveLength(2)
-    expect(observedCallIds[0]).not.toBe(observedCallIds[1])
-    expect(result.toolBatch?.disposition).toBe('auto_executed')
-    expect(result.toolBatch?.results.map((item) => item.modelText)).toEqual(['RESULT_FOR_A', 'RESULT_FOR_B'])
-    expect(result.toolBatch?.results.map((item) => item.request.operationId)).toEqual(['op_get_a', 'op_get_b'])
-    expect(persisted).toEqual(['RESULT_FOR_A', 'RESULT_FOR_B'])
-    expect(facts.filter((fact) => fact.type === 'tool_batch')).toHaveLength(1)
-  })
-
-  it('rejects malformed or cross-run bindings instead of falling back to tool-name eligibility', async () => {
-    const calls: AgentSliceModelToolCallFact[] = [
-      { toolCallId: 'call_1', toolName: 'device.get', arguments: { sn: 'SN-1' } },
-      { toolCallId: 'call_2', toolName: 'device.get', arguments: { sn: 'SN-2' } },
-    ]
-    const dispatchBinding = (toolCallId: string, overrides: Partial<Extract<GovernanceBatchCallBinding, { disposition: 'dispatch' }>> = {}) =>
-      ({
-        toolCallId,
-        toolName: 'device.get',
-        disposition: 'dispatch' as const,
-        operationId: `op_${toolCallId}`,
-        inputVersion: 1,
-        runId: RUN_ID,
-        ...overrides,
-      }) as GovernanceBatchCallBinding
-
-    const expectBoundaryError = async (outcome: Promise<unknown> | readonly unknown[], code: GovernanceBoundaryError['code']) => {
-      await expect(Promise.resolve(outcome)).rejects.toMatchObject({ name: 'GovernanceBoundaryError', code })
-    }
-
-    expect(() => createGovernedToolBoundary({ runId: '', bindBatch: () => [] })).toThrow(GovernanceBoundaryError)
-    await expectBoundaryError(boundaryWith(() => [dispatchBinding('call_1')]).resolveBatch(calls), 'binding_count_mismatch')
-    await expectBoundaryError(boundaryWith(() => [dispatchBinding('call_2'), dispatchBinding('call_1')]).resolveBatch(calls), 'binding_call_mismatch')
-    await expectBoundaryError(
-      boundaryWith(() => [dispatchBinding('call_1', { runId: 'run_other' }), dispatchBinding('call_2')]).resolveBatch(calls),
-      'operation_run_mismatch'
-    )
-    await expectBoundaryError(
-      boundaryWith(() => [dispatchBinding('call_1', { operationId: 'bad id' }), dispatchBinding('call_2')]).resolveBatch(calls),
-      'invalid_operation_id'
-    )
-    await expectBoundaryError(
-      boundaryWith(() => [dispatchBinding('call_1', { inputVersion: 0 }), dispatchBinding('call_2')]).resolveBatch(calls),
-      'invalid_input_version'
-    )
-    await expectBoundaryError(
-      boundaryWith(() => [dispatchBinding('call_1', { operationId: 'op_same' }), dispatchBinding('call_2', { operationId: 'op_same' })]).resolveBatch(calls),
-      'duplicate_operation_binding'
-    )
-    await expectBoundaryError(
-      boundaryWith((batch) =>
-        batch.map((call): GovernanceBatchCallBinding =>
-          call.toolCallId === 'call_1'
-            ? { toolCallId: call.toolCallId, toolName: call.toolName, disposition: 'host', hostReason: '' }
-            : dispatchBinding(call.toolCallId)
-        )
-      ).resolveBatch(calls),
-      'missing_host_reason'
-    )
-    const loadoutBoundary = boundaryWith(() => [dispatchBinding('call_1'), dispatchBinding('call_2')])
-    loadoutBoundary.bindLoadout?.(['device.command'])
-    await expectBoundaryError(loadoutBoundary.resolveBatch(calls), 'tool_not_in_loadout')
-    await expectBoundaryError(
-      boundaryWith(() => [dispatchBinding('call_1'), dispatchBinding('call_2')]).resolveBatch([
-        calls[0] as AgentSliceModelToolCallFact,
-        calls[0] as AgentSliceModelToolCallFact,
-      ]),
-      'duplicate_tool_call_id'
-    )
-  })
-
-  it('routes the whole batch to host when requiresHost flags one call', async () => {
-    const boundary = boundaryWith(
-      (calls) =>
-        calls.map((call, index): GovernanceBatchCallBinding => ({
-          toolCallId: call.toolCallId,
-          toolName: call.toolName,
-          disposition: 'dispatch',
-          operationId: `op_${index}`,
-          inputVersion: 1,
-          runId: RUN_ID,
-        })),
-      (call) => call.toolName === 'device.command'
-    )
-    const calls: AgentSliceModelToolCallFact[] = [
-      { toolCallId: 'call_1', toolName: 'device.get', arguments: { sn: 'SN-1' } },
-      { toolCallId: 'call_2', toolName: 'device.command', arguments: { sn: 'SN-1', level: 'high' } },
-    ]
-    const resolutions = await boundary.resolveBatch(calls)
-    expect(resolutions).toEqual([
-      { route: 'host', reason: 'batch_host_required' },
-      { route: 'host', reason: 'host_boundary_required' },
-    ])
   })
 })

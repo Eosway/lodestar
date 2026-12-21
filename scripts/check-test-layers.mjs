@@ -143,7 +143,7 @@ const PACKAGES = [
 const EXTERNAL_FILES = [
   {
     path: 'apps/server/test/integration/external/runtime-enum-labels-assets.test.ts',
-    reason: '包含 2 条 realCapsetTest + 3 条静态闭包经 I/O barrel 的纯逻辑测试，非必需 external，后续 Phase 3/src 清理再回迁',
+    reason: '包含 1 条静态核心投影/预算/等待表单契约断言，非必需 external，不属任何 project、不计覆盖',
   },
   {
     path: 'packages/lodestar-spec/test/integration/external/input-schema-assets.test.ts',
@@ -168,17 +168,16 @@ const NON_RUNNING_FIXTURES = []
 /** support 文件（不匹配 *.test.ts；逐条列出，新增必须登记）。 */
 const SUPPORT_FILES = [
   { path: 'apps/server/test/support/integration/legacy-db.ts', layer: 'integration' },
-  { path: 'apps/server/test/support/integration/runtime-v040-db.ts', layer: 'integration' },
-  { path: 'apps/server/test/support/integration/w4-crash-runner.ts', layer: 'integration' },
-  { path: 'apps/server/test/support/integration/w4-crash-child.mjs', layer: 'integration' },
+  { path: 'apps/server/test/support/integration/runtime-legacy-schema.ts', layer: 'integration' },
+  { path: 'apps/server/test/support/integration/crash-runner.ts', layer: 'integration' },
+  { path: 'apps/server/test/support/integration/crash-child.mjs', layer: 'integration' },
   { path: 'apps/server/test/support/integration/safe-loopback.ts', layer: 'integration' },
   { path: 'packages/lodestar-client/test/support/unit/client-fixtures.ts', layer: 'unit' },
   { path: 'packages/lodestar-runtime/test/support/unit/schemas.ts', layer: 'unit' },
   { path: 'packages/lodestar-runtime/test/support/contract/schemas.ts', layer: 'contract/integration' },
   { path: 'packages/lodestar-vue/test/support/unit/stream.ts', layer: 'unit' },
   { path: 'packages/lodestar-vue/test/support/unit/support.ts', layer: 'unit' },
-  { path: 'packages/lodestar-vue/test/support/unit/v41.ts', layer: 'unit' },
-  { path: 'packages/lodestar-vue/test/support/unit/w6.ts', layer: 'unit' },
+  { path: 'packages/lodestar-vue/test/support/unit/task-harness.ts', layer: 'unit' },
 ]
 
 /**

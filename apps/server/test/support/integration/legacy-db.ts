@@ -3,7 +3,7 @@ import type { DatabaseSync } from 'node:sqlite'
 export const LEGACY_TABLE_NAMES = ['runs', 'run_events', 'tool_invocations', 'items', 'conversations'] as const
 
 /**
- * 0.3.x 旧库五表 DDL 夹具（旧 store 模块已随 W5d 退场，仅保留负向测试所需的旧形状）。
+ * Legacy five-table DDL fixture for 0.3.x databases (the old store module is gone; only the legacy shape needed by negative tests remains).
  * 只用于验证「旧库只增不毁 / 旧表零写 / 旧 pending 零认领」，不是生产建表路径。
  */
 export const LEGACY_SCHEMA_SQL = `

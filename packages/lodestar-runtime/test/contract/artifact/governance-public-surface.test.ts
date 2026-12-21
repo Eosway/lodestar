@@ -27,7 +27,7 @@ function readTree(root: string, accept: (path: string) => boolean): Array<{ file
   }))
 }
 
-describe('E12/C7 public surface excludes proof and secrets', () => {
+describe('public surface excludes proof and secrets', () => {
   it('finds no proof or secret symbols in spec/client dts or in spec/client/vue sources', () => {
     const publicDts = [
       ...readTree(resolve(REPO_ROOT, 'packages/lodestar-spec/dist'), (path) => path.endsWith('.d.ts')),

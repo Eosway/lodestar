@@ -38,33 +38,15 @@ const tools: ToolFile[] = existsSync(capsetDir)
   : []
 
 describe.skipIf(tools.length === 0)('projectInputSchema over the real capset', () => {
-  const projected = tools.map((tool) => ({ tool, ...spec.projectInputSchema(tool.inputSchema) }))
-
-  it('projects all 40 tools, and today not one of them needs cutting', () => {
+  it('projects all 40 tools under 24 KiB without truncation, dropping schema metadata or overlong field titles', () => {
+    const projected = tools.map((tool) => ({ tool, ...spec.projectInputSchema(tool.inputSchema) }))
     expect(tools).toHaveLength(40)
     expect(projected.every((entry) => typeof entry.view === 'object')).toBe(true)
     expect(projected.filter((entry) => entry.truncated)).toHaveLength(0)
-  })
-
-  it('keeps the whole capability surface under 24 KiB', () => {
-    const total = projected.reduce((sum, entry) => sum + entry.bytes, 0)
-    expect(total).toBeLessThanOrEqual(24576)
-  })
-
-  it('keeps every field of alarm.search, in the same set as the asset', () => {
-    const entry = projected.find((candidate) => candidate.tool.name === 'alarm.search')
-    expect(entry).toBeDefined()
-    const assetFields = (entry?.tool.inputSchema as { properties?: Record<string, unknown> }).properties ?? {}
-    expect(Object.keys(entry?.view.properties ?? {}).sort()).toStrictEqual(Object.keys(assetFields).sort())
-  })
-
-  it('carries no $schema and no examples into the view', () => {
-    const text = JSON.stringify(projected.map((entry) => entry.view))
-    expect(text.split('"$schema"').length - 1).toBe(0)
-    expect(text.split('"examples"').length - 1).toBe(0)
-  })
-
-  it('never leaves a field title longer than 8 code points', () => {
+    expect(projected.reduce((sum, entry) => sum + entry.bytes, 0)).toBeLessThanOrEqual(24576)
+    const serialized = JSON.stringify(projected.map((entry) => entry.view))
+    expect(serialized.split('"$schema"').length - 1).toBe(0)
+    expect(serialized.split('"examples"').length - 1).toBe(0)
     const titles = projected.flatMap((entry) => Object.values(entry.view.properties ?? {}).map((field) => field.title))
     for (const title of titles) if (title !== undefined) expect(Array.from(title).length).toBeLessThanOrEqual(8)
   })

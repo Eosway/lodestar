@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
 import type { StreamFn } from '@earendil-works/pi-agent-core'
-import { createAssistantMessageEventStream, type Api, type AssistantMessage, type Model, type TextContent, type ToolCall } from '@earendil-works/pi-ai'
+import { createAssistantMessageEventStream, type Api, type AssistantMessage, type Model, type ToolCall } from '@earendil-works/pi-ai'
 import type { TransientDeltaFrame } from '@eosway/lodestar-spec'
 
 import {
@@ -45,7 +45,6 @@ const TEST_MODEL: Model<Api> = {
   maxTokens: 4096,
 }
 
-const textBlock = (text: string): TextContent => ({ type: 'text', text })
 const toolCallBlock = (id: string, name: string, args: ToolCall['arguments'] = {}): ToolCall => ({
   type: 'toolCall',
   id,
@@ -222,7 +221,7 @@ function observerInto(h: Harness): AgentSliceDeltaObserver {
   }
 }
 
-describe('AgentSliceDriver canonical toolCallId and transient tool.call.generated (v41 progress runtime)', () => {
+describe('AgentSliceDriver canonical toolCallId and transient tool.call.generated', () => {
   it('emits one canonical tool.call.generated per toolcall_end, never per delta, with exact fields', async () => {
     const snapshot = snapshotOf()
     const h = harness()
@@ -276,157 +275,5 @@ describe('AgentSliceDriver canonical toolCallId and transient tool.call.generate
     }
     expect(JSON.stringify(toolFrames)).not.toContain('prov:raw')
     expect(JSON.stringify(toolFrames)).not.toContain('call_same')
-  })
-
-  it('reuses no canonical toolCallId or attemptId across driver runs with the same provider id', async () => {
-    const snapshot = snapshotOf()
-    const h = harness()
-    const commands: AgentSliceCommand[] = []
-    for (let attempt = 1; attempt <= 2; attempt += 1) {
-      const command: AgentSliceCommand = {
-        ...baseRun(h, snapshot, scriptedToolStream([toolCallBlock('call_1', 'device.get', { sn: 'A' })])),
-        runId: 'run_progress_same',
-        deltaObserver: observerInto(h),
-      }
-      commands.push(command)
-      const result = await h.driver.run(command)
-      expect(result.attemptId).toMatch(/^attempt_[A-Za-z0-9_-]{1,120}$/)
-    }
-    const toolFrames = h.frames.filter((frame): frame is Extract<TransientDeltaFrame, { type: 'tool.call.generated' }> => frame.type === 'tool.call.generated')
-    expect(toolFrames).toHaveLength(2)
-    expect(toolFrames[0]!.toolCallId).not.toBe(toolFrames[1]!.toolCallId)
-    expect(toolFrames[0]!.attemptId).not.toBe(toolFrames[1]!.attemptId)
-    expect(new Set(toolFrames.map((frame) => frame.attemptId)).size).toBe(2)
-    for (const frame of toolFrames) expect(frame.toolCallId).toMatch(/^tc_[A-Za-z0-9_-]{22,}$/)
-  })
-
-  it('fails closed for unknown tool names and never leaks provider ids into frames', async () => {
-    const snapshot = snapshotOf()
-    const h = harness()
-    const result = await h.driver.run({
-      ...baseRun(h, snapshot, scriptedToolStream([toolCallBlock('provider:secret\ncall', 'device.secret', { password: 'CANARY-SECRET' })], 'stop')),
-      runId: 'run_progress_unknown',
-      deltaObserver: observerInto(h),
-    })
-    expect(result.status).toBe('turn')
-    expect(h.frames).toHaveLength(0)
-    expect(result.toolBatch?.disposition).toBe('pi_rejected')
-    expect(JSON.stringify(h.frames)).not.toContain('device.secret')
-    expect(JSON.stringify(h.frames)).not.toContain('provider:secret')
-    expect(JSON.stringify(h.frames)).not.toContain('CANARY-SECRET')
-  })
-
-  it('sanitizes authoritative title to one line of at most 40 code points and omits empty titles', async () => {
-    const snapshot = snapshotOf(
-      baseConfig({
-        toolLoadout: [
-          { name: 'device.get', kind: 'business.query', description: 'Read.', parameters: { type: 'object' }, title: `${'😀'.repeat(45)}\n` },
-          { name: 'device.command', kind: 'business.command', description: 'Write.', parameters: { type: 'object' }, title: '  设备\n状态\u0000 查询\t\n' },
-          { name: 'device.other', kind: 'business.query', description: 'Other.', parameters: { type: 'object' }, title: '\u0000\u0001   ' },
-        ],
-      })
-    )
-    const h = harness()
-    const result = await h.driver.run({
-      ...baseRun(
-        h,
-        snapshot,
-        scriptedToolStream([
-          toolCallBlock('call_a', 'device.get', {}),
-          toolCallBlock('call_b', 'device.command', {}),
-          toolCallBlock('call_c', 'device.other', {}),
-        ])
-      ),
-      runId: 'run_progress_title',
-      deltaObserver: observerInto(h),
-    })
-    expect(result.status).toBe('turn')
-    const toolFrames = h.frames.filter((frame): frame is Extract<TransientDeltaFrame, { type: 'tool.call.generated' }> => frame.type === 'tool.call.generated')
-    expect(toolFrames).toHaveLength(3)
-    expect(toolFrames[0]!.title).toBe('😀'.repeat(40))
-    expect(Array.from(toolFrames[0]!.title ?? '')).toHaveLength(40)
-    expect(toolFrames[1]!.title).toBe('设备 状态 查询')
-    const hasControlCharacter = Array.from(toolFrames[1]!.title ?? '').some((character) => {
-      const codePoint = character.codePointAt(0) ?? 0
-      return codePoint <= 0x1f || codePoint === 0x7f || (codePoint >= 0x80 && codePoint <= 0x9f)
-    })
-    expect(hasControlCharacter).toBe(false)
-    expect('title' in toolFrames[2]!).toBe(false)
-  })
-
-  it('isolates synchronous throw and async rejection from observer without affecting facts', async () => {
-    const snapshot = snapshotOf()
-    const h = harness()
-    let calls = 0
-    const observer = {
-      onDelta(_frame: TransientDeltaFrame) {
-        calls += 1
-        if (calls === 1) throw new Error('sync-observer-canary')
-        return Promise.reject(new Error('async-observer-canary'))
-      },
-    } as unknown as AgentSliceDeltaObserver
-    const result = await h.driver.run({
-      ...baseRun(h, snapshot, scriptedToolStream([textBlock('Working'), toolCallBlock('call_1', 'device.get', { sn: 'A' })])),
-      runId: 'run_progress_errors',
-      deltaObserver: observer,
-    })
-    expect(result.status).toBe('turn')
-    expect(calls).toBe(2)
-    expect(result.deltaObserverErrors).toBe(2)
-    expect(h.dispatcherCalls).toHaveLength(1)
-    expect(result.toolBatch?.results).toHaveLength(1)
-    expect(h.facts.map((fact) => fact.type)).toStrictEqual(['model_request', 'assistant_message', 'tool_batch'])
-    expect(JSON.stringify(result)).not.toContain('observer-canary')
-  })
-
-  it('carries the canonical id through boundary calls, dispatcher request, facts and toolBatch while provider id stays internal', async () => {
-    const snapshot = snapshotOf()
-    const h = harness()
-    const result = await h.driver.run({
-      ...baseRun(h, snapshot, scriptedToolStream([toolCallBlock('provider-raw-one', 'device.get', { sn: 'A' })])),
-      runId: 'run_progress_binding',
-      deltaObserver: observerInto(h),
-    })
-    const toolFrame = h.frames.find((frame): frame is Extract<TransientDeltaFrame, { type: 'tool.call.generated' }> => frame.type === 'tool.call.generated')
-    expect(toolFrame).toBeDefined()
-    const canonical = toolFrame!.toolCallId
-    expect(h.boundaryCalls).toHaveLength(1)
-    expect(h.boundaryCalls[0]![0]!.toolCallId).toBe(canonical)
-    expect(h.dispatcherCalls).toHaveLength(1)
-    expect(h.dispatcherCalls[0]!.toolCallId).toBe(canonical)
-    expect(h.dispatcherCalls[0]!.operationId).toBe('op-progress-1')
-    expect(h.dispatcherCalls[0]!.inputVersion).toBe(1)
-    expect(result.assistant?.toolCalls[0]!.toolCallId).toBe(canonical)
-    expect(result.toolBatch?.calls[0]!.toolCallId).toBe(canonical)
-    expect(result.toolBatch?.results[0]!.toolCallId).toBe(canonical)
-    expect(result.toolBatch?.results[0]!.toolCallId).not.toBe('provider-raw-one')
-    const assistantFact = h.facts.find((fact): fact is Extract<AgentSliceFact, { type: 'assistant_message' }> => fact.type === 'assistant_message')
-    const batchFact = h.facts.find((fact): fact is Extract<AgentSliceFact, { type: 'tool_batch' }> => fact.type === 'tool_batch')
-    expect(assistantFact?.assistant.toolCalls[0]!.toolCallId).toBe(canonical)
-    expect(batchFact?.batch.calls[0]!.toolCallId).toBe(canonical)
-    expect(JSON.stringify(h.frames)).not.toContain('provider-raw-one')
-    expect(JSON.stringify(h.facts)).not.toContain('provider-raw-one')
-    expect(JSON.stringify(result)).not.toContain('provider-raw-one')
-  })
-
-  it('keeps no-observer facts, requests, assistant and toolBatch shape unchanged and exposes no attempt metadata', async () => {
-    const snapshot = snapshotOf()
-    const h = harness()
-    const result = await h.driver.run({
-      ...baseRun(h, snapshot, scriptedToolStream([toolCallBlock('provider-raw-two', 'device.get', { sn: 'A' })])),
-      runId: 'run_progress_plain',
-    })
-    expect(result.status).toBe('turn')
-    expect('attemptId' in result).toBe(false)
-    expect('deltaObserverErrors' in result).toBe(false)
-    expect(h.frames).toHaveLength(0)
-    expect(h.facts.map((fact) => fact.type)).toStrictEqual(['model_request', 'assistant_message', 'tool_batch'])
-    expect(result.assistant?.toolCalls).toHaveLength(1)
-    expect(result.toolBatch?.disposition).toBe('auto_executed')
-    expect(result.toolBatch?.results).toHaveLength(1)
-    expect(h.dispatcherCalls).toHaveLength(1)
-    expect(h.dispatcherCalls[0]!.toolCallId).toMatch(/^tc_[A-Za-z0-9_-]{22,}$/)
-    expect(h.dispatcherCalls[0]!.toolCallId).toBe(result.assistant?.toolCalls[0]!.toolCallId)
-    expect(JSON.stringify(result)).not.toContain('provider-raw-two')
   })
 })

@@ -12,7 +12,7 @@ import { REQUIRED_ENV_VARS } from '../../src/assembly/settings.js'
 /**
  * 「说明书与代码一致」的扫描。
  *
- * 判据是双向的：代码里读了、表里没写 → 红；表里写了、代码里没人读 → 红。
+ * The check is bidirectional: read in code but missing from the table fails; present in the table but unused in code fails.
  * 只做单向的话，废弃的变量会永远留在表里，而这正是这类清单最常见的腐烂方式。
  *
  * 扫描不追求完整解析 TypeScript，只认仓库里实际出现的五种读取形状（见 `READ_SITE_RULES`）。

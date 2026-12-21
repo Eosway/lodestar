@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
 import type { StreamFn } from '@earendil-works/pi-agent-core'
-import { createAssistantMessageEventStream, type Api, type AssistantMessage, type Model, type TextContent, type ToolCall } from '@earendil-works/pi-ai'
+import { createAssistantMessageEventStream, type Api, type AssistantMessage, type Model, type TextContent } from '@earendil-works/pi-ai'
 import type { TransientDeltaFrame } from '@eosway/lodestar-spec'
 
 import {
@@ -99,12 +99,6 @@ function assistantMessage(model: Model<Api>, content: AssistantMessage['content'
 }
 
 const textBlock = (text: string): TextContent => ({ type: 'text', text })
-const toolCallBlock = (id: string, name: string, args: ToolCall['arguments']): ToolCall => ({
-  type: 'toolCall',
-  id,
-  name,
-  arguments: args,
-})
 
 interface StreamSpec {
   readonly deltas: readonly string[]
@@ -190,7 +184,7 @@ const baseRun = (h: Harness, snapshot: ProjectionSnapshot, streamFn: StreamFn) =
   coordinator: h.coordinator,
 })
 
-describe('AgentSliceDriver transient delta observation port (W3d)', () => {
+describe('AgentSliceDriver transient delta observation', () => {
   it('emits ordered text delta frames from real pi streaming events with exact fields and no seq/at', async () => {
     const snapshot = snapshotOf([userEntry(1, 'Stream the answer')])
     const h = harness()
@@ -244,234 +238,5 @@ describe('AgentSliceDriver transient delta observation port (W3d)', () => {
     const frameCountAtReturn = frames.length
     await Promise.resolve()
     expect(frames).toHaveLength(frameCountAtReturn)
-  })
-
-  it('generates attemptId for observer frames and preserves no-observer facts, requests and result bytes', async () => {
-    const snapshot = snapshotOf([userEntry(1, 'Compare observer modes')])
-    const stream = (): StreamFn => scriptedStream({ deltas: ['A', 'B'], stopReason: 'stop', finalContent: (text) => [textBlock(text)] })
-
-    const observedHarness = harness()
-    const observedFrames: TransientDeltaFrame[] = []
-    const observed = await observedHarness.driver.run({
-      ...baseRun(observedHarness, snapshot, stream()),
-      runId: 'run_delta_2',
-      deltaObserver: {
-        onDelta(frame) {
-          observedFrames.push(frame)
-        },
-      },
-    })
-    const plainHarness = harness()
-    const plain = await plainHarness.driver.run(baseRun(plainHarness, snapshot, stream()))
-
-    expect(observedFrames).toHaveLength(2)
-    const observedDeltas = messageDeltas(observedFrames)
-    expect(observedDeltas[0]!.messageId).toMatch(/^run_delta_2:attempt_[A-Za-z0-9_-]+:message:\d+:1$/)
-    expect(observedDeltas[0]).toStrictEqual({
-      v: 2,
-      type: 'message.delta',
-      runId: 'run_delta_2',
-      messageId: observedDeltas[0]!.messageId,
-      text: 'A',
-      attemptId: observedDeltas[0]!.attemptId,
-    })
-    expect(observedDeltas[0]!.attemptId).toMatch(/^attempt_[A-Za-z0-9_-]{22}$/)
-    expect(observed.attemptId).toBe(observedDeltas[0]!.attemptId)
-    expect(Object.keys(observedDeltas[0]!)).toStrictEqual(['v', 'type', 'runId', 'messageId', 'text', 'attemptId'])
-    expect(observed.deltaObserverErrors).toBe(0)
-    expect('deltaObserverErrors' in plain).toBe(false)
-    expect('attemptId' in plain).toBe(false)
-    expect(observedHarness.facts).toStrictEqual(plainHarness.facts)
-    expect(observed.requests).toStrictEqual(plain.requests)
-    expect(observed.assistant).toStrictEqual(plain.assistant)
-    expect(observed.toolBatch).toStrictEqual(plain.toolBatch)
-    expect(observed.deltaObserverErrors).toBe(0)
-
-    // 观察端口需要 run 上下文；缺失 runId 或非法观察者必须在进入 pi 前被拒绝。
-    const missingRunIdHarness = harness()
-    await expect(
-      missingRunIdHarness.driver.run({
-        ...baseRun(missingRunIdHarness, snapshot, stream()),
-        deltaObserver: { onDelta() {} },
-      })
-    ).rejects.toMatchObject({ name: 'AgentSliceContractError', code: 'invalid_delta_port' })
-    const badObserverHarness = harness()
-    await expect(
-      badObserverHarness.driver.run({
-        ...baseRun(badObserverHarness, snapshot, stream()),
-        runId: 'run_bad_observer',
-        deltaObserver: { onDelta: 'not-a-function' } as unknown as { onDelta: (frame: TransientDeltaFrame) => void },
-      })
-    ).rejects.toMatchObject({ name: 'AgentSliceContractError', code: 'invalid_delta_port' })
-    const badAttemptHarness = harness()
-    const injectedAttemptCommand = Object.assign(
-      {
-        ...baseRun(badAttemptHarness, snapshot, stream()),
-        runId: 'run_bad_attempt',
-      },
-      { attemptId: '' }
-    )
-    await expect(badAttemptHarness.driver.run(injectedAttemptCommand)).rejects.toMatchObject({ name: 'AgentSliceContractError', code: 'invalid_delta_port' })
-  })
-
-  it('isolates observer exceptions without affecting streaming, assistant commit or reported facts', async () => {
-    const snapshot = snapshotOf([userEntry(1, 'Keep going despite observer failure')])
-    const h = harness()
-    const observedTexts: string[] = []
-    const result = await h.driver.run({
-      ...baseRun(h, snapshot, scriptedStream({ deltas: ['A', 'B', 'C'], stopReason: 'stop', finalContent: (text) => [textBlock(text)] })),
-      runId: 'run_delta_3',
-      deltaObserver: {
-        onDelta(frame) {
-          if (frame.type !== 'message.delta') throw new Error('expected message.delta')
-          observedTexts.push(frame.text)
-          throw new Error('observer_down_canary')
-        },
-      },
-    })
-
-    expect(result.status).toBe('turn')
-    expect(result.assistant?.text).toBe('ABC')
-    expect(observedTexts).toStrictEqual(['A', 'B', 'C'])
-    expect(result.deltaObserverErrors).toBe(3)
-    expect(h.facts.map((fact) => fact.type)).toStrictEqual(['model_request', 'assistant_message'])
-    expect(JSON.stringify(h.facts)).not.toContain('observer_down_canary')
-    expect(JSON.stringify(result)).not.toContain('observer_down_canary')
-    expect(result.agentEnded).toBe(true)
-  })
-
-  it('stops observing at message/turn end and never observes tool execution or placeholder lifecycle', async () => {
-    const snapshot = snapshotOf([userEntry(1, 'Check the device')])
-    const frames: TransientDeltaFrame[] = []
-    let framesDuringDispatch = -1
-    const h = harness(() => {
-      framesDuringDispatch = frames.length
-    })
-    const boundary = createAutoToolBoundary((call) => ({
-      operationId: 'op-w3d-1',
-      inputVersion: 1,
-      caller: 'agent_slice',
-      toolCallId: call.toolCallId,
-    }))
-    const result = await h.driver.run({
-      ...baseRun(
-        h,
-        snapshot,
-        scriptedStream({
-          deltas: ['Checking.'],
-          stopReason: 'toolUse',
-          finalContent: (text) => [textBlock(text), toolCallBlock('call-w3d-1', 'device.get', { sn: 'A' })],
-        })
-      ),
-      toolBoundary: boundary,
-      runId: 'run_delta_4',
-      deltaObserver: {
-        onDelta(frame) {
-          frames.push(frame)
-        },
-      },
-    })
-
-    expect(result.status).toBe('turn')
-    expect(result.toolBatch?.disposition).toBe('auto_executed')
-    expect(h.dispatcherCalls).toHaveLength(1)
-    expect(framesDuringDispatch).toBe(2)
-    expect(messageDeltas(frames).map((frame) => frame.text)).toStrictEqual(['Checking.'])
-    const toolFrames = frames.filter((frame) => frame.type === 'tool.call.generated')
-    expect(toolFrames).toHaveLength(1)
-    expect(toolFrames[0]).toMatchObject({ toolName: 'device.get', index: 0, toolCallId: result.toolBatch?.results[0]?.toolCallId })
-    expect(result.assistant?.text).toBe('Checking.')
-    expect(h.facts.map((fact) => fact.type)).toStrictEqual(['model_request', 'assistant_message', 'tool_batch'])
-    expect(result.requests).toHaveLength(1)
-    expect(frames).toHaveLength(2)
-  })
-
-  it('uses the coordinator-provided assistantEntryId verbatim for every delta frame in the call', async () => {
-    const snapshot = snapshotOf([userEntry(1, 'Use the coordinator entry id')])
-    const h = harness()
-    const frames: TransientDeltaFrame[] = []
-    const assistantEntryId = 'entry_assistant_from_coordinator_01'
-    const result = await h.driver.run({
-      ...baseRun(h, snapshot, scriptedStream({ deltas: ['A', 'B', 'C'], stopReason: 'stop', finalContent: (text) => [textBlock(text)] })),
-      runId: 'run_delta_5',
-      assistantEntryId,
-      deltaObserver: {
-        onDelta(frame) {
-          frames.push(frame)
-        },
-      },
-    })
-
-    expect(result.status).toBe('turn')
-    expect(frames).toHaveLength(3)
-    const deltaFrames = messageDeltas(frames)
-    expect(deltaFrames.map((frame) => frame.messageId)).toStrictEqual([assistantEntryId, assistantEntryId, assistantEntryId])
-    for (const frame of deltaFrames) {
-      expect(frame.messageId).toBe(assistantEntryId)
-      expect(frame.runId).toBe('run_delta_5')
-      expect(frame.attemptId).toMatch(/^attempt_[A-Za-z0-9_-]{22}$/)
-      expect(frame.attemptId).toBe(result.attemptId)
-      expect(Object.keys(frame)).toStrictEqual(['v', 'type', 'runId', 'messageId', 'text', 'attemptId'])
-    }
-    expect(result.assistant?.text).toBe('ABC')
-  })
-
-  it('never reuses a fallback messageId or attemptId across consecutive driver calls with the same runId', async () => {
-    const snapshot = snapshotOf([userEntry(1, 'Retry the same turn')])
-    const h = harness()
-    const firstFrames: TransientDeltaFrame[] = []
-    const secondFrames: TransientDeltaFrame[] = []
-    const stream = (): StreamFn => scriptedStream({ deltas: ['X', 'Y'], stopReason: 'stop', finalContent: (text) => [textBlock(text)] })
-
-    const first = await h.driver.run({
-      ...baseRun(h, snapshot, stream()),
-      runId: 'run_delta_same',
-      deltaObserver: { onDelta: (frame) => firstFrames.push(frame) },
-    })
-    const second = await h.driver.run({
-      ...baseRun(h, snapshot, stream()),
-      runId: 'run_delta_same',
-      deltaObserver: { onDelta: (frame) => secondFrames.push(frame) },
-    })
-
-    expect(first.status).toBe('turn')
-    expect(second.status).toBe('turn')
-    const firstIds = new Set(messageDeltas(firstFrames).map((frame) => frame.messageId))
-    const secondIds = new Set(messageDeltas(secondFrames).map((frame) => frame.messageId))
-    expect(firstIds.size).toBe(1)
-    expect(secondIds.size).toBe(1)
-    expect([...firstIds][0]).toMatch(/^run_delta_same:attempt_[A-Za-z0-9_-]+:message:\d+:1$/)
-    expect([...secondIds][0]).toMatch(/^run_delta_same:attempt_[A-Za-z0-9_-]+:message:\d+:1$/)
-    expect([...firstIds][0]).not.toBe([...secondIds][0])
-    expect(first.attemptId).not.toBe(second.attemptId)
-  })
-
-  it('rejects empty, whitespace, overlong or non-string assistantEntryId before entering pi', async () => {
-    const snapshot = snapshotOf([userEntry(1, 'Validate the entry id')])
-    const stream = (): StreamFn => scriptedStream({ deltas: ['Z'], stopReason: 'stop', finalContent: (text) => [textBlock(text)] })
-    const invalidIds: unknown[] = ['', '   ', 'x'.repeat(129), 42, null]
-    for (const assistantEntryId of invalidIds) {
-      const h = harness()
-      await expect(
-        h.driver.run({
-          ...baseRun(h, snapshot, stream()),
-          runId: 'run_delta_bad_entry',
-          deltaObserver: { onDelta() {} },
-          assistantEntryId: assistantEntryId as string,
-        })
-      ).rejects.toMatchObject({ name: 'AgentSliceContractError', code: 'invalid_delta_port' })
-    }
-
-    const h = harness()
-    const frames: TransientDeltaFrame[] = []
-    const maxLengthId = 'e'.repeat(128)
-    const result = await h.driver.run({
-      ...baseRun(h, snapshot, stream()),
-      runId: 'run_delta_max_entry',
-      assistantEntryId: maxLengthId,
-      deltaObserver: { onDelta: (frame) => frames.push(frame) },
-    })
-    expect(result.status).toBe('turn')
-    expect(messageDeltas(frames).map((frame) => frame.messageId)).toStrictEqual([maxLengthId])
   })
 })

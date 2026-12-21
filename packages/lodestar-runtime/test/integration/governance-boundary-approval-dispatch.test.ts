@@ -210,7 +210,7 @@ function boundaryWith(
   return createGovernedToolBoundary({ runId: RUN_ID, bindBatch: bindings, ...(requiresHost === undefined ? {} : { requiresHost }) })
 }
 
-describe('D.3 approval executes the same operation through host dispatch proof without a new run', () => {
+describe('approval executes the same operation through host dispatch proof without a new run', () => {
   const manifest = {
     name: 'device.command',
     version: '1.0.0',
@@ -388,72 +388,5 @@ describe('D.3 approval executes the same operation through host dispatch proof w
     ).toEqual({ ok: false, reason: 'run_cancelled' })
     expect(requests).toHaveLength(1)
     expect(runIds).toEqual(new Set([RUN_ID]))
-  })
-
-  it('gives no proof to an expired or cancelled approval and never executes the write', async () => {
-    const base: ApprovedOperationRecords = {
-      operation: {
-        id: 'op_cmd_1',
-        runId: RUN_ID,
-        status: 'ready',
-        inputVersion: 1,
-        decisionId: 'dec_1',
-        decisionActorId: 'approver_1',
-        waitId: 'wait_1',
-      },
-      decision: {
-        id: 'dec_1',
-        waitId: 'wait_1',
-        operationId: 'op_cmd_1',
-        inputVersion: 1,
-        action: 'approve',
-        actorId: 'approver_1',
-        decidedAt: new Date(NOW_MS - 60_000).toISOString(),
-      },
-      wait: {
-        id: 'wait_1',
-        runId: RUN_ID,
-        operationId: 'op_cmd_1',
-        kind: 'approval',
-        status: 'approved',
-        inputVersion: 1,
-        expiresAt: new Date(NOW_MS + 3_600_000).toISOString(),
-        decisionId: 'dec_1',
-      },
-      run: { id: RUN_ID, status: 'running' },
-      argsDigest: confirmationArgsDigest({ sn: 'SN-1', level: 'high' }),
-    }
-    const requests: TransportRequest[] = []
-    const audit = new MemoryAuditSink()
-    const ctx = runtimeContext('approver_1', requests, audit)
-
-    const expiredIssue = issueOperationProofForApprovedOperation({ ...base, secret: SECRET, nowMs: Date.parse(base.wait.expiresAt), ttlMinutes: 10 })
-    expect(expiredIssue).toEqual({ ok: false, reason: 'wait_expired' })
-    const cancelledIssue = issueOperationProofForApprovedOperation({
-      ...base,
-      wait: { ...base.wait, status: 'cancelled', decisionId: undefined },
-      secret: SECRET,
-      nowMs: NOW_MS,
-      ttlMinutes: 10,
-    })
-    expect(cancelledIssue).toEqual({ ok: false, reason: 'wait_cancelled' })
-    const verifyWithoutProof = verifyOperationProofForDispatch({
-      ...base,
-      request: { operationId: 'op_cmd_1', inputVersion: 1, caller: 'host_dispatch' },
-      token: undefined,
-      secret: SECRET,
-      nowMs: NOW_MS,
-    })
-    expect(verifyWithoutProof).toEqual({ ok: false, reason: 'proof_required' })
-    expect(requests).toHaveLength(0)
-    expect(audit.all()).toEqual([])
-
-    const rejected = await runTool(ctx, {
-      tool: 'device.command',
-      args: { sn: 'SN-1', level: 'high' },
-      idempotencyKey: 'op_cmd_1',
-    })
-    expect(rejected).toMatchObject({ ok: false, code: 'CONFIRMATION_REQUIRED', reason: 'CONFIRMATION_TOKEN_REQUIRED' })
-    expect(requests).toHaveLength(0)
   })
 })

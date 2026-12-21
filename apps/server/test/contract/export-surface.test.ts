@@ -26,7 +26,7 @@ import type {
 
 /**
  * 包根公开面的守卫：断言收窄后的精确值集合与新运行时类型可达。
- * W5c 起旧 RunHub / MemoryRunStore / SqliteRunStore / 旧 createHttpServer 永久退场。
+ * The legacy RunHub / MemoryRunStore / SqliteRunStore / createHttpServer surface stays permanently retired.
  */
 function describeSurface(input: {
   http?: RuntimeHttpOptions

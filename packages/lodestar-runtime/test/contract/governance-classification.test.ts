@@ -4,7 +4,7 @@ import { describe, expect, it } from 'vitest'
 import { businessFailureDeclarationProblem } from '../../src/index.js'
 import { schemas } from '../support/contract/schemas.js'
 
-describe('businessFailure declaration validation (E7/R-c)', () => {
+describe('businessFailure declaration validation', () => {
   const binding = (businessFailure: unknown) => ({
     tool: 'device.command',
     request: {

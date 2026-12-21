@@ -117,15 +117,13 @@
     "note": "pi 只允许出现在 allowedFiles（生产）与 allowedTestFiles（测试替身）；其他包一律不得 import @earendil-works/*。",
     "allowedTestFiles": [
       "test/integration/driver-port-contract.test.ts",
-      "test/integration/driver-pi-slice.test.ts",
+      "test/integration/driver-pi.test.ts",
       "test/integration/driver-model-errors.test.ts",
       "test/integration/driver-delta.test.ts",
       "test/integration/driver-progress.test.ts",
       "test/integration/governance-boundary-host-routing.test.ts",
       "test/integration/governance-boundary-approval-dispatch.test.ts",
-      "test/unit/session/projection-authority.test.ts",
-      "test/unit/session/projection-summary.test.ts",
-      "test/unit/session/projection-window.test.ts"
+      "test/unit/session/projection.test.ts"
     ]
   },
   "symbols": [

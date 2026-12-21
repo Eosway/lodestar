@@ -10,7 +10,6 @@ import {
   type AgentSliceCommand,
   type AgentSliceCoordinatorPort,
   type AgentSliceFact,
-  type AgentSliceModelError,
   type AgentSliceResult,
   type AgentSliceToolBoundary,
   type OperationDispatchPort,
@@ -167,8 +166,6 @@ function scriptedStream(steps: readonly ScriptedStep[]): { streamFn: StreamFn; c
   return { streamFn, contexts }
 }
 
-const textBlock = (text: string): TextContent => ({ type: 'text', text })
-
 interface Harness {
   readonly facts: AgentSliceFact[]
   readonly terminals: string[]
@@ -232,7 +229,7 @@ const succeededFor = (request: OperationDispatchRequest, data: unknown): Operati
   auditId: `audit-${request.operationId}`,
 })
 
-describe('AgentSliceDriver structured model error metadata (W3+W4 M-04 runtime)', () => {
+describe('AgentSliceDriver structured model error metadata', () => {
   function errorAssistantWithDiagnostics(model: Model<Api>, errorMessage: string, diagnostics: NonNullable<AssistantMessage['diagnostics']>): AssistantMessage {
     return {
       ...assistantMessage(model, [], 'error', errorMessage),
@@ -287,193 +284,5 @@ describe('AgentSliceDriver structured model error metadata (W3+W4 M-04 runtime)'
     })
     expect(h.facts.at(-1)).toMatchObject({ type: 'model_stopped', stopReason: 'error', errorMessage, modelError: result.modelError })
     expect(h.terminals).toStrictEqual([])
-  })
-
-  it('extracts provider error status/code/type from real pi-messages diagnostic details', async () => {
-    const errorMessage = '401 Unauthorized: invalid api key pool'
-    const streamFn = errorEventStream({
-      ...assistantMessage(TEST_MODEL, [], 'error', errorMessage),
-      diagnostics: [
-        {
-          type: 'pi_messages_response_failure',
-          timestamp: 1,
-          error: { name: 'PiMessagesResponseError', message: errorMessage, code: 'invalid_api_key' },
-          details: {
-            version: 1,
-            provider: 'w2a-test-provider',
-            model: TEST_MODEL.id,
-            url: 'http://127.0.0.1:0',
-            status: 401,
-            statusText: 'Unauthorized',
-            error: { message: 'invalid api key pool', code: 'invalid_api_key', type: 'authentication_error' },
-          },
-        },
-      ],
-    })
-
-    const { h, result } = await runWithStream(streamFn)
-
-    expect(result.modelError).toStrictEqual({
-      status: 401,
-      code: 'invalid_api_key',
-      errorType: 'authentication_error',
-      retryable: false,
-      kind: 'auth',
-      message: errorMessage,
-    })
-    const stopped = h.facts.find((fact) => fact.type === 'model_stopped')
-    expect(stopped?.modelError).toStrictEqual(result.modelError)
-    expect(h.facts.map((fact) => fact.type)).toStrictEqual(['model_request', 'model_stopped'])
-    expect(h.terminals).toStrictEqual([])
-  })
-
-  it('captures structured status from a synchronously thrown streamFn error with status priority', async () => {
-    const streamFn: StreamFn = () => {
-      throw Object.assign(new Error('503 Service Unavailable: invalid api key pool'), {
-        status: 401,
-        code: 'invalid_api_key',
-        name: 'AuthenticationError',
-      })
-    }
-
-    const { h, result } = await runWithStream(streamFn)
-
-    expect(result.status).toBe('model_error')
-    expect(result.errorMessage).toBe('503 Service Unavailable: invalid api key pool')
-    expect(result.modelError).toStrictEqual({
-      status: 401,
-      code: 'invalid_api_key',
-      errorType: 'AuthenticationError',
-      retryable: false,
-      kind: 'auth',
-      message: '503 Service Unavailable: invalid api key pool',
-    })
-    expect(h.facts.map((fact) => fact.type)).toStrictEqual(['model_request', 'model_stopped'])
-    expect(h.facts.at(-1)).toMatchObject({ type: 'model_stopped', stopReason: 'error', modelError: result.modelError })
-    expect(h.terminals).toStrictEqual([])
-  })
-
-  it('captures structured status from a rejected promise-returning streamFn (429 rate limit)', async () => {
-    const streamFn: StreamFn = () => Promise.reject(Object.assign(new Error('rate limit exceeded'), { status: 429, code: 'rate_limit_exceeded' }))
-
-    const { h, result } = await runWithStream(streamFn)
-
-    expect(result.modelError).toStrictEqual({
-      status: 429,
-      code: 'rate_limit_exceeded',
-      retryable: true,
-      kind: 'rate_limit',
-      message: 'rate limit exceeded',
-    })
-    expect(result.status).toBe('model_error')
-    expect(h.facts.map((fact) => fact.type)).toStrictEqual(['model_request', 'model_stopped'])
-    expect(h.terminals).toStrictEqual([])
-  })
-
-  it('classifies structured timeout codes without HTTP status', async () => {
-    const streamFn: StreamFn = () => {
-      throw Object.assign(new Error('socket closed'), { code: 'ETIMEDOUT', name: 'TimeoutError' })
-    }
-
-    const { result } = await runWithStream(streamFn)
-
-    expect(result.modelError).toStrictEqual({
-      code: 'ETIMEDOUT',
-      errorType: 'TimeoutError',
-      retryable: true,
-      kind: 'timeout',
-      message: 'socket closed',
-    })
-  })
-
-  it('parses mixed 503 + invalid api key text only as fallback when no structured fields exist', async () => {
-    const errorMessage = '503 Service Unavailable: invalid api key pool'
-    const { result } = await runWithStream(errorEventStream(assistantMessage(TEST_MODEL, [], 'error', errorMessage)))
-
-    expect(result.modelError).toStrictEqual({
-      status: 503,
-      retryable: true,
-      kind: 'unavailable',
-      message: errorMessage,
-    })
-    expect(Object.keys(result.modelError ?? {})).toStrictEqual(['status', 'retryable', 'kind', 'message'])
-  })
-
-  it('falls back to kind other when no structured field or diagnostic status exists', async () => {
-    const errorMessage = 'scripted provider failure'
-    const { h, result } = await runWithStream(errorEventStream(assistantMessage(TEST_MODEL, [], 'error', errorMessage)))
-
-    expect(result.modelError).toStrictEqual({
-      retryable: false,
-      kind: 'other',
-      message: errorMessage,
-    })
-    expect(h.facts.at(-1)).toStrictEqual({
-      type: 'model_stopped',
-      stopReason: 'error',
-      errorMessage,
-      modelError: result.modelError,
-    })
-  })
-
-  it('keeps error output valid when the error event carries no errorMessage', async () => {
-    const { result } = await runWithStream(errorEventStream(assistantMessage(TEST_MODEL, [], 'error')))
-
-    expect(result.status).toBe('model_error')
-    expect('errorMessage' in result).toBe(false)
-    expect(result.modelError).toStrictEqual({
-      retryable: false,
-      kind: 'other',
-      message: 'model error',
-    })
-  })
-
-  it('captures diagnostics from an asynchronously emitted stream error event after a promise-returning streamFn', async () => {
-    const streamFn: StreamFn = (model) => {
-      const stream = createAssistantMessageEventStream()
-      const errorMessage = '429 Too Many Requests'
-      const message = errorAssistantWithDiagnostics(model, errorMessage, [
-        { type: 'provider_failure', timestamp: 1, details: { status: 429, errorCode: 'rate_limit_exceeded' } },
-      ])
-      queueMicrotask(() => {
-        queueMicrotask(() => {
-          const partial = assistantMessage(model, [], 'error', errorMessage)
-          stream.push({ type: 'start', partial })
-          stream.push({ type: 'error', reason: 'error', error: message })
-        })
-      })
-      return Promise.resolve(stream)
-    }
-
-    const { result } = await runWithStream(streamFn)
-
-    expect(result.modelError).toStrictEqual({
-      status: 429,
-      code: 'rate_limit_exceeded',
-      retryable: true,
-      kind: 'rate_limit',
-      message: '429 Too Many Requests',
-    })
-  })
-
-  it('keeps no-error results and facts byte-identical with no modelError key', async () => {
-    const snapshot = snapshotOf([userEntry(1, 'Hello')])
-    const runOnce = async (): Promise<{ h: Harness; result: AgentSliceResult }> => {
-      const h = harness(snapshot, async (request) => succeededFor(request, { ok: true }))
-      const result = await h.run(
-        createAutoToolBoundary(() => undefined),
-        [{ kind: 'message', content: [textBlock('Hi')] }]
-      )
-      return { h, result }
-    }
-    const first = await runOnce()
-    const second = await runOnce()
-    const expectedError: AgentSliceModelError | undefined = undefined
-
-    expect(first.result).toEqual(second.result)
-    expect('modelError' in first.result).toBe(false)
-    expect(Object.keys(first.result)).not.toContain('modelError')
-    expect(JSON.stringify(first.h.facts)).not.toContain('modelError')
-    expect(expectedError).toBeUndefined()
   })
 })

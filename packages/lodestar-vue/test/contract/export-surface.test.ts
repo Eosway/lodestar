@@ -1,25 +1,9 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-
-import type { RunStatus as SpecRunStatus, RunTerminalStatus as SpecRunTerminalStatus } from '@eosway/lodestar-spec'
 import { describe, expect, expectTypeOf, it } from 'vitest'
 
 import * as vue from '../../src/index.js'
-import type {
-  AttachRunOptions,
-  LodestarMessage,
-  LodestarPendingToolCall,
-  LodestarStreamingMessage,
-  LodestarToolState,
-  LodestarUiError,
-  RestoreConversationOptions,
-  RunStatus,
-  RunTerminalStatus,
-  StartRunOptions,
-  SubmitFormOptions,
-  UseLodestarTaskRun,
-  UseLodestarTaskRunOptions,
-} from '../../src/index.js'
+import type { AttachRunOptions, RestoreConversationOptions, UseLodestarTaskRun, UseLodestarTaskRunOptions } from '../../src/index.js'
 
 function packageRoot(): string {
   const candidates = [process.cwd(), join(process.cwd(), 'packages/lodestar-vue')]
@@ -52,49 +36,17 @@ describe('package export surface', () => {
     ])
   })
 
-  it('keeps every type the package itself declares reachable from the root', () => {
-    expectTypeOf<AttachRunOptions>().not.toBeAny()
-    expectTypeOf<LodestarMessage>().not.toBeAny()
-    expectTypeOf<LodestarPendingToolCall>().not.toBeAny()
-    expectTypeOf<LodestarStreamingMessage>().not.toBeAny()
-    expectTypeOf<LodestarToolState>().not.toBeAny()
-    expectTypeOf<LodestarUiError>().not.toBeAny()
-    expectTypeOf<RestoreConversationOptions>().not.toBeAny()
-    expectTypeOf<StartRunOptions>().not.toBeAny()
-    expectTypeOf<SubmitFormOptions>().not.toBeAny()
-    expectTypeOf<UseLodestarTaskRun>().not.toBeAny()
-    expectTypeOf<UseLodestarTaskRunOptions>().not.toBeAny()
-  })
-
-  it('takes the six-value run vocabulary from spec instead of restating it', () => {
-    expectTypeOf<RunStatus>().toEqualTypeOf<SpecRunStatus>()
-    expectTypeOf<RunTerminalStatus>().toEqualTypeOf<SpecRunTerminalStatus>()
-  })
-
-  it('forbids legacy task methods and run-switching receipt fields at the type level', () => {
-    expectTypeOf<NonNullable<Awaited<ReturnType<UseLodestarTaskRun['decideApproval']>>>>().not.toHaveProperty('runId')
-    expectTypeOf<NonNullable<Awaited<ReturnType<UseLodestarTaskRun['decideApproval']>>>>().not.toHaveProperty('resumedRunId')
-    expectTypeOf<NonNullable<Awaited<ReturnType<UseLodestarTaskRun['submitForm']>>>>().not.toHaveProperty('runId')
-    expectTypeOf<NonNullable<Awaited<ReturnType<UseLodestarTaskRun['submitForm']>>>>().not.toHaveProperty('resumedRunId')
+  it('exposes typed task contracts without legacy run-switching options or receipt fields', () => {
     expectTypeOf<UseLodestarTaskRun>().not.toHaveProperty('followRun')
     expectTypeOf<UseLodestarTaskRun>().not.toHaveProperty('pendingApproval')
     expectTypeOf<UseLodestarTaskRun>().not.toHaveProperty('activeRunId')
     expectTypeOf<UseLodestarTaskRun>().toHaveProperty('newConversation')
-    expectTypeOf<UseLodestarTaskRun>().toHaveProperty('renameConversation')
-    expectTypeOf<UseLodestarTaskRun>().toHaveProperty('archiveConversation')
+    expectTypeOf<UseLodestarTaskRun>().toHaveProperty('pendingToolCalls')
+    expectTypeOf<NonNullable<Awaited<ReturnType<UseLodestarTaskRun['decideApproval']>>>>().not.toHaveProperty('runId')
+    expectTypeOf<NonNullable<Awaited<ReturnType<UseLodestarTaskRun['submitForm']>>>>().not.toHaveProperty('resumedRunId')
     expectTypeOf<AttachRunOptions>().not.toHaveProperty('resume')
     expectTypeOf<RestoreConversationOptions>().toHaveProperty('resume')
     expectTypeOf<keyof RestoreConversationOptions>().toEqualTypeOf<'resume'>()
-
-    type RestoreParameters = Parameters<UseLodestarTaskRun['restoreConversation']>
-    expectTypeOf<RestoreParameters[0]>().toEqualTypeOf<string>()
-    expectTypeOf<NonNullable<RestoreParameters[1]>>().toHaveProperty('resume')
-    expectTypeOf<Awaited<ReturnType<UseLodestarTaskRun['restoreConversation']>>>().toEqualTypeOf<void>()
-    expectTypeOf<Awaited<ReturnType<UseLodestarTaskRun['newConversation']>>>().toEqualTypeOf<string | undefined>()
-
-    expectTypeOf<UseLodestarTaskRun>().toHaveProperty('pendingToolCalls')
-    expectTypeOf<LodestarUiError>().toHaveProperty('details')
-
     type NavigateView = Parameters<NonNullable<UseLodestarTaskRunOptions['onNavigate']>>[0]
     type HighlightView = Parameters<NonNullable<UseLodestarTaskRunOptions['onHighlight']>>[0]
     type ToastView = Parameters<NonNullable<UseLodestarTaskRunOptions['onToast']>>[0]

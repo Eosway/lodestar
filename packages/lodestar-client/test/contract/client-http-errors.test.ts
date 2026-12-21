@@ -1,0 +1,146 @@
+import { describe, expect, it, vi } from 'vitest'
+
+import { LodestarError, createLodestarClient } from '../../src/index.js'
+
+import { CONVERSATION_ID, RUN_ID, headersOf, json } from '../support/unit/client-fixtures.js'
+
+const pendingFetch = (onSignal: (signal: AbortSignal | null | undefined) => void = () => {}) =>
+  vi.fn<typeof fetch>(
+    (_input, init) =>
+      new Promise<Response>((_resolve, reject) => {
+        const signal = init?.signal
+        onSignal(signal)
+        if (!signal) return reject(new Error('request did not receive an abort signal'))
+        if (signal.aborted) return reject(signal.reason)
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+      })
+  )
+
+describe('HTTP request and error contracts', () => {
+  it.each([
+    [400, 'INVALID_ARGUMENT', false],
+    [404, 'NOT_FOUND', false],
+    [409, 'CONFLICT', true],
+    [418, 'HTTP_ERROR', false],
+    [429, 'RATE_LIMITED', true],
+    [503, 'UPSTREAM_UNAVAILABLE', true],
+  ])('maps HTTP %i without a recognized error code to %s with retryable=%s and preserves plain-text details', async (status, code, retryable) => {
+    const raw = `gateway failure ${status}`
+    const client = createLodestarClient({
+      baseUrl: 'https://example.test',
+      fetch: vi.fn<typeof fetch>(async () => new Response(raw, { status })),
+    })
+    const caught = await client.getRun(RUN_ID).then(
+      () => undefined,
+      (error: unknown) => error
+    )
+
+    expect(caught).toBeInstanceOf(LodestarError)
+    expect(caught).toMatchObject({ code, status, retryable })
+    expect((caught as LodestarError).details).toBe(raw)
+  })
+
+  it('recognizes wire and task error codes and falls back from an unknown code to a known error field', async () => {
+    const busy = { error: 'conversation_busy', message: 'busy' }
+    const timeout = { code: 'TIMEOUT', message: 'upstream timed out' }
+    const fallback = { code: 'gateway_unknown_code', error: 'conversation_not_found', message: 'missing' }
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(json(busy, 409))
+      .mockResolvedValueOnce(json(timeout, 504))
+      .mockResolvedValueOnce(json(fallback, 404))
+    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock })
+    const fail = () =>
+      client.getRun(RUN_ID).then(
+        () => undefined,
+        (error: unknown) => error as LodestarError
+      )
+
+    expect(await fail()).toMatchObject({ code: 'conversation_busy', status: 409, retryable: false, details: busy })
+    expect(await fail()).toMatchObject({ code: 'TIMEOUT', status: 504, retryable: true, details: timeout })
+    expect(await fail()).toMatchObject({ code: 'conversation_not_found', status: 404, retryable: false, details: fallback })
+  })
+
+  it('honors an explicit retryability value from the server error body', async () => {
+    const body = { code: 'UPSTREAM_UNAVAILABLE', message: 'explicitly not retryable', retryable: false }
+    const client = createLodestarClient({
+      baseUrl: 'https://example.test',
+      fetch: vi.fn<typeof fetch>(async () => json(body, 503)),
+    })
+
+    await expect(client.getRun(RUN_ID)).rejects.toMatchObject({
+      code: 'UPSTREAM_UNAVAILABLE',
+      status: 503,
+      retryable: false,
+      details: body,
+    })
+  })
+
+  it('sends run creation with its idempotency key and strips non-public response fields', async () => {
+    const fetchMock = vi.fn<typeof fetch>(async () => json({ runId: RUN_ID, conversationId: CONVERSATION_ID, replayed: true, extra: 'drop' }, 202))
+    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock })
+    const request = { input: '检查设备', conversationId: CONVERSATION_ID }
+
+    const created = await client.createRun(request, { idempotencyKey: 'idem-1' })
+
+    expect(created).toEqual({ runId: RUN_ID, conversationId: CONVERSATION_ID, replayed: true })
+    expect(String(fetchMock.mock.calls[0]?.[0])).toBe('https://example.test/runs')
+    expect(fetchMock.mock.calls[0]?.[1]?.method).toBe('POST')
+    expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))).toEqual(request)
+    expect(headersOf(fetchMock.mock.calls[0]?.[1]).get('idempotency-key')).toBe('idem-1')
+  })
+
+  it('forwards the caller AbortSignal and maps caller cancellation to ABORTED', async () => {
+    const controller = new AbortController()
+    let seenSignal: AbortSignal | null | undefined
+    const fetchMock = pendingFetch((signal) => {
+      seenSignal = signal
+    })
+    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock })
+    const pending = client.getRun(RUN_ID, { signal: controller.signal }).then(
+      () => undefined,
+      (error: unknown) => error
+    )
+
+    await vi.waitFor(() => expect(seenSignal).toBeDefined())
+    expect(seenSignal).toBe(controller.signal)
+    controller.abort()
+    const caught = await pending
+    expect(caught).toBeInstanceOf(LodestarError)
+    expect(caught).toMatchObject({ code: 'ABORTED' })
+    expect(seenSignal?.aborted).toBe(true)
+  })
+
+  it('maps a request timeout to NETWORK_ERROR rather than caller ABORTED', async () => {
+    const fetchMock = pendingFetch()
+    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock })
+    const caught = await client.getRun(RUN_ID, { timeoutMs: 20 }).then(
+      () => undefined,
+      (error: unknown) => error
+    )
+
+    expect(caught).toBeInstanceOf(LodestarError)
+    expect(caught).toMatchObject({ code: 'NETWORK_ERROR' })
+  })
+
+  it('lets caller cancellation win when a timeout budget is also configured', async () => {
+    const controller = new AbortController()
+    let seenSignal: AbortSignal | null | undefined
+    const fetchMock = pendingFetch((signal) => {
+      seenSignal = signal
+    })
+    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock })
+    const pending = client.getRun(RUN_ID, { signal: controller.signal, timeoutMs: 5000 }).then(
+      () => undefined,
+      (error: unknown) => error
+    )
+
+    await vi.waitFor(() => expect(seenSignal).toBeDefined())
+    expect(seenSignal?.aborted).toBe(false)
+    controller.abort()
+    const caught = await pending
+    expect(caught).toBeInstanceOf(LodestarError)
+    expect(caught).toMatchObject({ code: 'ABORTED' })
+    expect(seenSignal?.aborted).toBe(true)
+  })
+})
