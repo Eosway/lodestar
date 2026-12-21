@@ -860,7 +860,28 @@ test('live driver runs four core cases with real loopback server, stub, judge an
     evidenceCwd: root,
     runId: 'test-fast',
   })
-  assert.equal(result.gatePassed, true)
+  const gateDiagnostic = JSON.stringify({
+    overall: result.result.overall,
+    cases: result.result.cases.map(({ id, gatePassed: passed, passedCount, n, reasons, failureCodeCounts, samples }) => ({
+      id,
+      passed,
+      passedCount,
+      n,
+      reasons,
+      failureCodeCounts,
+      failedSamples: samples
+        .filter((sample) => !sample.passed)
+        .map(({ id: sampleId, judgePassed, failureCodes, failures, gatewayExchangeCount, durationMs }) => ({
+          id: sampleId,
+          judgePassed,
+          failureCodes,
+          failures,
+          gatewayExchangeCount,
+          durationMs,
+        })),
+    })),
+  })
+  assert.equal(result.gatePassed, true, `live loopback gate failed: ${gateDiagnostic}`)
   assert.equal(result.mode, 'fast')
   assert.equal(result.result.overall.caseCount, 4)
   assert.equal(result.result.overall.totalSamples, 12)
