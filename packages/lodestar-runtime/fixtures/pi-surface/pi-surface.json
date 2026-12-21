@@ -122,7 +122,9 @@
       "test/integration/driver-delta.test.ts",
       "test/integration/driver-progress.test.ts",
       "test/integration/governance-boundary.test.ts",
-      "test/unit/session-projection.test.ts"
+      "test/unit/session/projection-authority.test.ts",
+      "test/unit/session/projection-summary.test.ts",
+      "test/unit/session/projection-window.test.ts"
     ]
   },
   "symbols": [
