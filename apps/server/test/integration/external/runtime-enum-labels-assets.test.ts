@@ -18,6 +18,7 @@ import { buildInputWaitForm } from '../../../src/run/waits/wait-form.js'
 import { loadSchemas } from '../../../src/schemas.js'
 import { openRuntimeStore } from '../../../src/store/index.js'
 import { projectPublicInputSchema, sanitizeWaitForm } from '../../../src/store/runtime/helpers.js'
+import { findSafeLoopbackPort } from '../../support/integration/safe-loopback.js'
 
 const ACTOR = 'actor_enum_labels'
 
@@ -406,7 +407,8 @@ describe('v41-enum-labels: server schema projection, wait forms and model contex
       response.writeHead(404, { 'content-type': 'application/json' })
       response.end(JSON.stringify({ error: 1, errMsg: 'not found' }))
     })
-    await new Promise<void>((resolveListen) => backendServer.listen(0, '127.0.0.1', resolveListen))
+    const safePort = await findSafeLoopbackPort()
+    await new Promise<void>((resolveListen) => backendServer.listen(safePort, '127.0.0.1', resolveListen))
     const backendAddress = backendServer.address()
     if (backendAddress === null || typeof backendAddress === 'string') {
       backendServer.close()
@@ -427,7 +429,7 @@ describe('v41-enum-labels: server schema projection, wait forms and model contex
       runtime: { streamFn, recoveryIntervalMs: 0 },
       logger: new TestLogger() as unknown as ServerLogger,
     })
-    const base = await composed.app.listen({ port: 0, host: '127.0.0.1' })
+    const base = await composed.app.listen({ port: await findSafeLoopbackPort(), host: '127.0.0.1' })
     const runId = 'run_enum_real'
     try {
       const response = await fetch(`${base}/capabilities`, { headers: { authorization: 'Bearer enum-test-token' } })
@@ -600,7 +602,7 @@ describe('v41-enum-labels: server schema projection, wait forms and model contex
       runtime: { streamFn, recoveryIntervalMs: 0 },
       logger: new TestLogger() as unknown as ServerLogger,
     })
-    const base = await composed.app.listen({ port: 0, host: '127.0.0.1' })
+    const base = await composed.app.listen({ port: await findSafeLoopbackPort(), host: '127.0.0.1' })
     const runId = 'run_enum_wait'
     try {
       const submitted = composed.coordinator.submit({

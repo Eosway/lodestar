@@ -185,6 +185,7 @@ const SUPPORT_FILES = [
   { path: 'apps/server/test/support/integration/runtime-v040-db.ts', layer: 'integration' },
   { path: 'apps/server/test/support/integration/w4-crash-runner.ts', layer: 'integration' },
   { path: 'apps/server/test/support/integration/w4-crash-child.mjs', layer: 'integration' },
+  { path: 'apps/server/test/support/integration/safe-loopback.ts', layer: 'integration' },
   { path: 'packages/lodestar-client/test/support/unit/client-fixtures.ts', layer: 'unit' },
   { path: 'packages/lodestar-runtime/test/support/unit/schemas.ts', layer: 'unit' },
   { path: 'packages/lodestar-runtime/test/support/contract/schemas.ts', layer: 'contract/integration' },

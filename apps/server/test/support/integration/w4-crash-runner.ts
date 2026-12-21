@@ -13,6 +13,7 @@ import { WaitService } from '../../../src/run/waits/index.js'
 import { createRuntimeHttpServer } from '../../../src/http/runtime-routes.js'
 import { openRuntimeStore, type RuntimeStore } from '../../../src/store/index.js'
 import { RuntimeStoreError } from '../../../src/store/runtime/errors.js'
+import { findSafeLoopbackPort } from './safe-loopback.js'
 
 const ACTOR = 'actor_w4'
 const SYSTEM_PROMPT = 'You are the W4 crash-test scripted assistant.'
@@ -209,7 +210,7 @@ export async function runCrashScenario(scenario: CrashScenario): Promise<void> {
       heartbeatMs: 1000,
       faultHooks: hooks,
     })
-    await app.listen({ port: 0, host: '127.0.0.1' })
+    await app.listen({ port: await findSafeLoopbackPort(), host: '127.0.0.1' })
     const port = (app.server.address() as AddressInfo).port
     const outboxConversation = scenario.conversationId ?? 'conv_outbox'
     ensureProductConversation(store, outboxConversation, now())

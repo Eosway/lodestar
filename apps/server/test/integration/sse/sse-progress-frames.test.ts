@@ -11,6 +11,7 @@ import type { RunSnapshot } from '@eosway/lodestar-spec'
 import { compose, readSettings, type LoadedCapset, type ServerLogger } from '../../../src/assembly/index.js'
 import type { EnvSource } from '../../../src/env/index.js'
 import { openRuntimeStore, type RuntimeStore } from '../../../src/store/index.js'
+import { findSafeLoopbackPort } from '../../support/integration/safe-loopback.js'
 
 const ACTOR = 'actor_progress'
 
@@ -313,7 +314,7 @@ describe('v41-progress-server: real progress frames, host dispatch attempts, wak
       ]),
       [TOAST_TOOL]
     )
-    const base = await h.composed.app.listen({ port: 0, host: '127.0.0.1' })
+    const base = await h.composed.app.listen({ port: await findSafeLoopbackPort(), host: '127.0.0.1' })
     const runId = 'run_prog_multi'
     const submitted = h.composed.coordinator.submit({
       idempotencyKey: 'progress-key-multi',
@@ -432,7 +433,7 @@ describe('v41-progress-server: real progress frames, host dispatch attempts, wak
       ]),
       [HIGHLIGHT_TOOL]
     )
-    const base = await h.composed.app.listen({ port: 0, host: '127.0.0.1' })
+    const base = await h.composed.app.listen({ port: await findSafeLoopbackPort(), host: '127.0.0.1' })
     const runId = 'run_prog_host'
     const submitted = h.composed.coordinator.submit({
       idempotencyKey: 'progress-key-host',

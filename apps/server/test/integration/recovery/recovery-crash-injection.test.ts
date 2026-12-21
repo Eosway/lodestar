@@ -15,6 +15,7 @@ import { createRunCoordinator, type RunCoordinator } from '../../../src/run/coor
 import { WaitService } from '../../../src/run/waits/index.js'
 import { createRuntimeHttpServer } from '../../../src/http/runtime-routes.js'
 import { openRuntimeStore, type RuntimeStore } from '../../../src/store/index.js'
+import { findSafeLoopbackPort } from '../../support/integration/safe-loopback.js'
 
 const ACTOR = 'actor_w4'
 
@@ -173,7 +174,8 @@ async function startBackend(responseDelayMs = 0): Promise<Backend> {
       else finish()
     })
   })
-  await new Promise<void>((resolveListen) => server.listen(0, '127.0.0.1', resolveListen))
+  const safePort = await findSafeLoopbackPort()
+  await new Promise<void>((resolveListen) => server.listen(safePort, '127.0.0.1', resolveListen))
   const port = (server.address() as AddressInfo).port
   return {
     baseUrl: `http://127.0.0.1:${port}`,
@@ -533,7 +535,7 @@ describe('W4 recovery: process-level D.4 crash injection', () => {
           pollMs: 10,
           heartbeatMs: 1000,
         })
-        await server.listen({ port: 0, host: '127.0.0.1' })
+        await server.listen({ port: await findSafeLoopbackPort(), host: '127.0.0.1' })
         const restPort = (server.server.address() as AddressInfo).port
         try {
           const resumed = await fetch(`http://127.0.0.1:${restPort}/runs/${runId}/events`, { headers: { 'last-event-id': String(cursor) } })

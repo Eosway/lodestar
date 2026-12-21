@@ -13,6 +13,7 @@ import type { EnvSource } from '../../../src/env/index.js'
 import { openRuntimeStore, type RuntimeStore } from '../../../src/store/index.js'
 import { RuntimeStoreError } from '../../../src/store/runtime/errors.js'
 import { createLegacySchema } from '../../support/integration/legacy-db.js'
+import { findSafeLoopbackPort } from '../../support/integration/safe-loopback.js'
 
 const ACTOR = 'actor_w5'
 
@@ -296,7 +297,7 @@ describe('W5c cutover: single default path, legacy preservation and runtime-only
         logger: new TestLogger() as unknown as ServerLogger,
         loadCapset: async () => fakeCapset(),
         signals: false,
-        listen: async (app) => app.listen({ port: 0, host: '127.0.0.1' }),
+        listen: async (app) => app.listen({ port: await findSafeLoopbackPort(), host: '127.0.0.1' }),
       }
     )
     try {
@@ -373,7 +374,7 @@ describe('W5c cutover: single default path, legacy preservation and runtime-only
       loadCapset: async () => fakeCapset(),
       signals: false,
       listen: async (app) => {
-        const address = await app.listen({ port: 0, host: '127.0.0.1' })
+        const address = await app.listen({ port: await findSafeLoopbackPort(), host: '127.0.0.1' })
         const response = await fetch(`${address}/runs/run_boot`)
         expect(response.status).toBe(200)
         const body = (await response.json()) as { status: string; failure?: { code: string; retryable: boolean } }

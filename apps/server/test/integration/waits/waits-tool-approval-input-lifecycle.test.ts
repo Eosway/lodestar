@@ -12,6 +12,7 @@ import { createRunCoordinator, type RunCoordinator } from '../../../src/run/coor
 import { WaitService } from '../../../src/run/waits/index.js'
 import { createRuntimeHttpServer } from '../../../src/http/runtime-routes.js'
 import { openRuntimeStore, type RuntimeStore, type WaitInputReplayStore } from '../../../src/store/index.js'
+import { findSafeLoopbackPort } from '../../support/integration/safe-loopback.js'
 
 const ACTOR = 'actor_w3b'
 
@@ -724,7 +725,7 @@ describe('W3b waits: approval, input, cancellation and expiry', () => {
       expect(badAfter.statusCode).toBe(400)
       expect(badAfter.json().error).toBe('invalid_after')
 
-      await app.listen({ port: 0, host: '127.0.0.1' })
+      await app.listen({ port: await findSafeLoopbackPort(), host: '127.0.0.1' })
       const address = app.server.address()
       if (address === null || typeof address === 'string') throw new Error('expected tcp address')
       const sse = await fetch(`http://127.0.0.1:${address.port}/runs/${runId}/events?after=999`, {

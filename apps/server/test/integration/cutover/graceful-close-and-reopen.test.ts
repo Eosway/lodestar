@@ -11,6 +11,7 @@ import { compose, readSettings, type LoadedCapset, type ServerLogger } from '../
 import type { EnvSource } from '../../../src/env/index.js'
 import { openRuntimeStore, type RuntimeStore } from '../../../src/store/index.js'
 import { RuntimeStoreError } from '../../../src/store/runtime/errors.js'
+import { findSafeLoopbackPort } from '../../support/integration/safe-loopback.js'
 
 const ACTOR = 'actor_w5'
 
@@ -337,7 +338,7 @@ describe('W5 fix-1: assistant identity, bounded close, run-level redaction and H
     })
     let base: string | undefined
     try {
-      base = await composed.app.listen({ port: 0, host: '127.0.0.1' })
+      base = await composed.app.listen({ port: await findSafeLoopbackPort(), host: '127.0.0.1' })
       const create = await fetch(`${base}/runs`, {
         method: 'POST',
         headers: { 'content-type': 'application/json', 'idempotency-key': 'cutover-close-active' },

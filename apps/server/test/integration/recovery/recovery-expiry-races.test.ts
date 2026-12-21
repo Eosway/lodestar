@@ -15,6 +15,7 @@ import { createRunCoordinator, type RunCoordinator } from '../../../src/run/coor
 import { WaitService } from '../../../src/run/waits/index.js'
 import { openRuntimeStore, type RuntimeStore } from '../../../src/store/index.js'
 import { RuntimeStoreError } from '../../../src/store/runtime/errors.js'
+import { findSafeLoopbackPort } from '../../support/integration/safe-loopback.js'
 
 const ACTOR = 'actor_w4'
 
@@ -186,7 +187,8 @@ async function startBackend(responseDelayMs = 0): Promise<Backend> {
       else finish()
     })
   })
-  await new Promise<void>((resolveListen) => server.listen(0, '127.0.0.1', resolveListen))
+  const safePort = await findSafeLoopbackPort()
+  await new Promise<void>((resolveListen) => server.listen(safePort, '127.0.0.1', resolveListen))
   const port = (server.address() as AddressInfo).port
   return {
     baseUrl: `http://127.0.0.1:${port}`,

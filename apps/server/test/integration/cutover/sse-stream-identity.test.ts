@@ -11,6 +11,7 @@ import { compose, readSettings, type LoadedCapset, type ServerLogger } from '../
 import type { EnvSource } from '../../../src/env/index.js'
 import { openRuntimeStore, type RuntimeStore } from '../../../src/store/index.js'
 import { RuntimeStoreError } from '../../../src/store/runtime/errors.js'
+import { findSafeLoopbackPort } from '../../support/integration/safe-loopback.js'
 
 const ACTOR = 'actor_w5'
 
@@ -283,7 +284,7 @@ describe('W5 fix-3: per-step assistant identity and per-attempt delta identity',
       logger: new TestLogger() as unknown as ServerLogger,
     })
     try {
-      const base = await composed.app.listen({ port: 0, host: '127.0.0.1' })
+      const base = await composed.app.listen({ port: await findSafeLoopbackPort(), host: '127.0.0.1' })
       const create = await fetch(`${base}/runs`, {
         method: 'POST',
         headers: { 'content-type': 'application/json', 'idempotency-key': 'cutover-fix3-retry' },
@@ -391,7 +392,7 @@ describe('W5 fix-3: per-step assistant identity and per-attempt delta identity',
       logger: new TestLogger() as unknown as ServerLogger,
     })
     try {
-      const base = await composed.app.listen({ port: 0, host: '127.0.0.1' })
+      const base = await composed.app.listen({ port: await findSafeLoopbackPort(), host: '127.0.0.1' })
       const create = await fetch(`${base}/runs`, {
         method: 'POST',
         headers: { 'content-type': 'application/json', 'idempotency-key': 'cutover-fix3-fail' },

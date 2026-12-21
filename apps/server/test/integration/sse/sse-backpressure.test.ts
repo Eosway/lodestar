@@ -13,6 +13,7 @@ import { compose, readSettings, type LoadedCapset, type ServerLogger } from '../
 import type { EnvSource } from '../../../src/env/index.js'
 import { measureTransientEventBytes } from '../../../src/run/delta-bus.js'
 import { openRuntimeStore, type RuntimeStore } from '../../../src/store/index.js'
+import { findSafeLoopbackPort } from '../../support/integration/safe-loopback.js'
 
 const ACTOR = 'actor_progress'
 
@@ -374,7 +375,7 @@ async function fillSlowSocketBackpressure(probe: SlowSseWriteProbe, publish: (in
 describe('v41-progress-server: real progress frames, host dispatch attempts, wake and backpressure', () => {
   it('emits stream-ready once after historical catch-up and forwards live transient frames as they are published', async () => {
     const h = await harness(multiToolStream([]), [TOAST_TOOL])
-    const base = await h.composed.app.listen({ port: 0, host: '127.0.0.1' })
+    const base = await h.composed.app.listen({ port: await findSafeLoopbackPort(), host: '127.0.0.1' })
     const runId = 'run_prog_hist'
     try {
       h.store.createConversation(ACTOR, { id: 'conv_hist', title: '历史', createdAt: T0 })
@@ -402,7 +403,7 @@ describe('v41-progress-server: real progress frames, host dispatch attempts, wak
 
   it('closes only a slow SSE subscriber when pending bytes exceed the limit while a healthy subscriber keeps receiving', async () => {
     const h = await harness(multiToolStream([]), [TOAST_TOOL])
-    const base = await h.composed.app.listen({ port: 0, host: '127.0.0.1' })
+    const base = await h.composed.app.listen({ port: await findSafeLoopbackPort(), host: '127.0.0.1' })
     const runId = 'run_prog_bp'
     const slowWrites = createSlowSseWriteProbe()
     try {
@@ -459,7 +460,7 @@ describe('v41-progress-server: real progress frames, host dispatch attempts, wak
 
   it('enforces the 256-frame pending limit for a slow subscriber without closing a healthy subscriber', async () => {
     const h = await harness(multiToolStream([]), [TOAST_TOOL])
-    const base = await h.composed.app.listen({ port: 0, host: '127.0.0.1' })
+    const base = await h.composed.app.listen({ port: await findSafeLoopbackPort(), host: '127.0.0.1' })
     const runId = 'run_prog_frames'
     const slowWrites = createSlowSseWriteProbe()
     try {
@@ -529,7 +530,7 @@ describe('v41-progress-server: real progress frames, host dispatch attempts, wak
 
   it('fails closed an oversized transient frame without delivering it and closes the SSE connection', async () => {
     const h = await harness(multiToolStream([]), [TOAST_TOOL])
-    const base = await h.composed.app.listen({ port: 0, host: '127.0.0.1' })
+    const base = await h.composed.app.listen({ port: await findSafeLoopbackPort(), host: '127.0.0.1' })
     const runId = 'run_prog_oversize'
     try {
       h.store.createConversation(ACTOR, { id: 'conv_oversize', title: '超大帧', createdAt: T0 })

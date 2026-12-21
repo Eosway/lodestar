@@ -13,6 +13,7 @@ import type { EnvSource } from '../../../src/env/index.js'
 import { createRuntimeOperationDispatcher, createStepBudget } from '../../../src/run/coordinator/index.js'
 import { DeltaBus, isValidTransientFrame, serializeTransientEvent } from '../../../src/run/delta-bus.js'
 import { openRuntimeStore, type RuntimeStore } from '../../../src/store/index.js'
+import { findSafeLoopbackPort } from '../../support/integration/safe-loopback.js'
 
 const ACTOR = 'actor_ui'
 
@@ -300,7 +301,7 @@ function parseFrames(text: string): Array<{ event: string; id?: string; data: Re
 }
 
 async function withServer<T>(h: { composed: Awaited<ReturnType<typeof compose>> }, work: (base: string) => Promise<T>): Promise<T> {
-  const base = await h.composed.app.listen({ port: 0, host: '127.0.0.1' })
+  const base = await h.composed.app.listen({ port: await findSafeLoopbackPort(), host: '127.0.0.1' })
   try {
     return await work(base)
   } finally {

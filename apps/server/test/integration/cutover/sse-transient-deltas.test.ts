@@ -11,6 +11,7 @@ import { compose, readSettings, type LoadedCapset, type ServerLogger } from '../
 import type { EnvSource } from '../../../src/env/index.js'
 import { openRuntimeStore, type RuntimeStore } from '../../../src/store/index.js'
 import { RuntimeStoreError } from '../../../src/store/runtime/errors.js'
+import { findSafeLoopbackPort } from '../../support/integration/safe-loopback.js'
 
 const ACTOR = 'actor_w5'
 
@@ -245,7 +246,7 @@ describe('W5c cutover: transient deltas, runtime routes and restart approval', (
     })
     let base: string | undefined
     try {
-      base = await composed.app.listen({ port: 0, host: '127.0.0.1' })
+      base = await composed.app.listen({ port: await findSafeLoopbackPort(), host: '127.0.0.1' })
       const create = await fetch(`${base}/runs`, {
         method: 'POST',
         headers: { 'content-type': 'application/json', 'idempotency-key': 'cutover-delta' },
@@ -392,7 +393,7 @@ describe('W5 fix-1: assistant identity, bounded close, run-level redaction and H
       logger: new TestLogger() as unknown as ServerLogger,
     })
     try {
-      const base = await composed.app.listen({ port: 0, host: '127.0.0.1' })
+      const base = await composed.app.listen({ port: await findSafeLoopbackPort(), host: '127.0.0.1' })
       const create = await fetch(`${base}/runs`, {
         method: 'POST',
         headers: { 'content-type': 'application/json', 'idempotency-key': 'cutover-h02r2-echo' },
@@ -510,7 +511,7 @@ describe('W5 fix-1: assistant identity, bounded close, run-level redaction and H
       logger: new TestLogger() as unknown as ServerLogger,
     })
     try {
-      const base = await composed.app.listen({ port: 0, host: '127.0.0.1' })
+      const base = await composed.app.listen({ port: await findSafeLoopbackPort(), host: '127.0.0.1' })
       const create = await fetch(`${base}/runs`, {
         method: 'POST',
         headers: { 'content-type': 'application/json', 'idempotency-key': 'cutover-b69-large' },
