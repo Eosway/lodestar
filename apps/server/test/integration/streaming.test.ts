@@ -438,6 +438,11 @@ function createSlowSseWriteProbe(): SlowSseWriteProbe {
   }
 }
 
+/**
+ * 保留有间隔的真实背压预热：40KB 预热帧也会广播给健康连接，帧间等待让健康连接持续排空；
+ * 确认慢连接 write 返回 false 且 raw.writableLength > 0 后返回，调用方随即在同一微任务串内同步突发，
+ * 中间不会插入 drain 事件，帧队列（或字节计数）才会按同一 JS turn 的发布次数稳定累积。
+ */
 async function fillSlowSocketBackpressure(probe: SlowSseWriteProbe, publish: (index: number) => void, label: string): Promise<void> {
   probe.state.last = undefined
   for (let index = 0; index < 200; index += 1) {
@@ -561,11 +566,10 @@ describe('streaming backpressure and transient SSE frames', () => {
           },
           'within'
         )
+        // 同步填满 256 帧队列：与后续断言同一 JS turn，期间任何 drain 事件都无法插入并提前 flush deltaQueue。
         for (let i = 0; i < 256; i += 1) {
           h.composed.deltaBus.publish(ACTOR, runId, messageFrame(runId, `bf_in_${i}`, 't', 'attempt_bp_frames'))
-          await delay(1)
         }
-        await delay(50)
         // 恰好 256 帧在待发队列内：不应关闭。
         expect(slow.isClosed()).toBe(false)
         slow.resume()
@@ -582,11 +586,11 @@ describe('streaming backpressure and transient SSE frames', () => {
           },
           'over'
         )
+        // 同步突发 256 帧并立即在同一 turn 断言、发布第 257 帧：期间不 await，drain 无法提前 flush
+        // deltaQueue 使 pendingFrames() 下降；第 257 帧才会稳定命中 pendingFrames() >= 256 的拒绝分支。
         for (let i = 0; i < 256; i += 1) {
           h.composed.deltaBus.publish(ACTOR, runId, messageFrame(runId, `bf_over_${i}`, 't', 'attempt_bp_frames'))
-          await delay(1)
         }
-        await delay(50)
         expect(slow.isClosed()).toBe(false)
         // 第 257 帧在同一订阅者待发队列满时被拒绝：只关闭该慢连接。
         h.composed.deltaBus.publish(ACTOR, runId, messageFrame(runId, 'bf_over_256', 't', 'attempt_bp_frames'))
