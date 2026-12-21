@@ -1,6 +1,6 @@
 # selftest
 
-`node:test` 离线守卫/行为自测（305 项既有行为 + P3 canonical alias/dist-gate/祖先 junction 负例 = 310 tests）。入口：`pnpm eval:selftest` / `pnpm run eval:selftest:tools`（`node --test "tools/eval/selftest/**/*.test.mjs"`，只匹配 `*.test.mjs`，不加载 `runner.live.mjs`）。
+`node:test` 离线守卫/行为自测（305 项既有行为 + P3 canonical alias/dist-gate/祖先 junction 负例 + P4 B-105 未定稿/未知终态网关回归 + S1 live R2 cleanup containment 负例 10 = 321 tests）。入口：`pnpm eval:selftest` / `pnpm run eval:selftest:tools`（`node --test "tools/eval/selftest/**/*.test.mjs"`，只匹配 `*.test.mjs`，不加载 `runner.live.mjs`）。
 
 ## build 前置（无 DIST_SKIP）
 
@@ -28,7 +28,7 @@
 | `eval-stub.test.mjs`        | `stub.test.mjs`                                                 |
 | `eval-runner.live.mjs`      | `runner.live.mjs`（显式 live 独立入口，不匹配 `*.test.mjs`）    |
 
-P2 已存在：`boundaries/boundary-guard`、`d2-adapter`、`legacy-failure-{gate,sanitizer,writer}`、`legacy-runner-failure-dump`。P3 新增 `dist-gate.test.mjs`。
+P2 已存在：`boundaries/boundary-guard`、`d2-adapter`、`legacy-failure-{gate,sanitizer,writer}`、`legacy-runner-failure-dump`。P3 新增 `dist-gate.test.mjs`；P4 在 `l3-live.test.mjs` 新增 B-105 未定稿/超时/未知或非终态 HTTP200 exchange 归类 `model.gateway_error` 回归（覆盖 null/undefined/空串/unknown/partial/function_call/其他非终态 × durationMs 0/17，及已知合法终态 0/17 正例）；新增 `runner-live-cleanup.test.mjs` 10 tests 与 selftest-only `live-failure-cleanup.mjs`（合法 sandbox 删除、failures-evil、错误形状、..、绝对/跨盘、root/sha/leaf junction 内外、注入 realpath 逃逸、spy 零 rm 调用）。
 
 ## fixtures
 
@@ -42,4 +42,4 @@ P2 已存在：`boundaries/boundary-guard`、`d2-adapter`、`legacy-failure-{gat
 
 ## live 独立入口
 
-`pnpm eval:selftest:live` 同时跑新 selftest + `runner.live.mjs`；live runner 只读取显式 `MODEL_BASE_URL/MODEL_API_KEY/MODEL_ID`，不加载隐式环境脚本。无模型变量时只有 live runner 用例显式 skip（离线运行不会触网/模型）；默认 `pnpm eval:selftest` 不包含它。
+`pnpm eval:selftest:live` 同时跑新 selftest + `runner.live.mjs`；live runner 只读取显式 `MODEL_BASE_URL/MODEL_API_KEY/MODEL_ID`，不加载隐式环境脚本。无模型变量时只有 live runner 用例显式 skip（离线运行不会触网/模型）；默认 `pnpm eval:selftest` 不包含它。live R2 仅在显式本地 `LODESTAR_EVAL_LEGACY_FAILURE_DUMP=1` 下写真实 repo `.local/task/evals/failures` 的安全 7 文件，并在 t.after 通过 `live-failure-cleanup.mjs` 安全清理本次目录（仅固定形状 `<sha>/<caseId>-<hex>` 的直接子目录、逐段 lstat + realpath containment，非法目标不调用 rm、不外抛）；其余 live 证据只经 `createLiveEvidenceWriter` 写 `.local/evidence/v41-eval-l3-live` 的 containment/脱敏/限额安全根。

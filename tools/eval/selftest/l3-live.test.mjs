@@ -4,7 +4,7 @@ import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, 
 import { createServer } from 'node:http'
 import { createServer as createNetServer } from 'node:net'
 import { tmpdir } from 'node:os'
-import { basename, dirname, join, resolve } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 
@@ -28,6 +28,7 @@ import {
   runL3LiveCase,
   selectL3CoreCases,
   validateLiveModelConfig,
+  waitForGatewayExchanges,
 } from '../runtime/l3-live.mjs'
 import { MAX_SUMMARY_BYTES, sha256Hex } from '../legacy/v1/evidence.mjs'
 import { getL3Profile } from '../domain/l3.mjs'
@@ -579,6 +580,66 @@ test('gateway exchange anomalies are fail-closed model failures', () => {
   assert.equal(classifyL3Failures(failed).integrityViolations, 1)
   assert.equal(classifyL3Failures(empty).integrityViolations, 1)
   assert.equal(classifyL3Failures(http).integrityViolations, 1)
+})
+
+test('B-105 unfinished/timed-out/unknown HTTP 200 exchange finish_reason is model.gateway_error integrity failure regardless of durationMs', async () => {
+  const unfinished = {
+    index: 0,
+    statusCode: 200,
+    infra: false,
+    error: null,
+    invalidResponse: false,
+    invalidReason: null,
+    durationMs: 0,
+    response: { content: 'partial visible output', tool_calls: [], finish_reason: null, usage: null },
+  }
+  const timedOut = await waitForGatewayExchanges({ exchanges: () => [unfinished] }, 25)
+  assert.deepEqual(timedOut, [unfinished], 'timeout returns the unfinished exchange for explicit failure classification')
+  const failures = detectModelGatewayFailures(timedOut)
+  assert.equal(failures.length, 1)
+  assert.equal(failures[0].code, 'model.gateway_error')
+  assert.equal(failures[0].category, 'model')
+  assert.match(failures[0].message, /incomplete or timed out/)
+  assert.match(failures[0].message, /durationMs=0, finish_reason=null/)
+  assert.equal(classifyL3Failures(failures).integrityViolations, 1)
+  assert.equal(classifyL3Failures(failures).behaviorViolations, 0)
+
+  const responseWithoutFinishReason = { ...unfinished.response }
+  delete responseWithoutFinishReason.finish_reason
+  const nonterminalVariants = [
+    { label: 'null/duration0', durationMs: 0, response: { ...unfinished.response, finish_reason: null } },
+    { label: 'null/duration17', durationMs: 17, response: { ...unfinished.response, finish_reason: null } },
+    { label: 'undefined/response-null', durationMs: 17, response: null },
+    { label: 'undefined/finish-absent', durationMs: 17, response: { ...responseWithoutFinishReason } },
+    { label: 'empty-string/duration0', durationMs: 0, response: { ...unfinished.response, finish_reason: '' } },
+    { label: 'empty-string/duration17', durationMs: 17, response: { ...unfinished.response, finish_reason: '' } },
+    { label: 'unknown/duration0', durationMs: 0, response: { ...unfinished.response, finish_reason: 'unknown' } },
+    { label: 'unknown/duration17', durationMs: 17, response: { ...unfinished.response, finish_reason: 'unknown' } },
+    { label: 'partial/duration0', durationMs: 0, response: { ...unfinished.response, finish_reason: 'partial' } },
+    { label: 'partial/duration17', durationMs: 17, response: { ...unfinished.response, finish_reason: 'partial' } },
+    { label: 'function_call/duration17', durationMs: 17, response: { ...unfinished.response, finish_reason: 'function_call' } },
+    { label: 'other-nonterminal/duration0', durationMs: 0, response: { ...unfinished.response, finish_reason: 'some_unfinished_state' } },
+  ]
+  for (const variant of nonterminalVariants) {
+    const variantFailures = detectModelGatewayFailures([{ ...unfinished, durationMs: variant.durationMs, response: variant.response }])
+    assert.equal(variantFailures.length, 1, `${variant.label}: ${JSON.stringify(variantFailures)}`)
+    assert.equal(variantFailures[0].code, 'model.gateway_error')
+    assert.equal(variantFailures[0].category, 'model')
+    assert.match(variantFailures[0].message, /incomplete or timed out|unrecognized finish_reason|incomplete or timed out, or has an unrecognized finish_reason/)
+    assert.equal(classifyL3Failures(variantFailures).integrityViolations, 1)
+    assert.equal(classifyL3Failures(variantFailures).behaviorViolations, 0)
+  }
+  for (const terminalFinishReason of ['stop', 'tool_calls', 'length', 'content_filter', 'incomplete']) {
+    for (const durationMs of [0, 17]) {
+      const settled = { ...unfinished, durationMs, response: { ...unfinished.response, finish_reason: terminalFinishReason } }
+      assert.deepEqual(detectModelGatewayFailures([settled]), [], `known terminal finish_reason=${terminalFinishReason} durationMs=${durationMs} must be valid`)
+    }
+  }
+  const failed = { ...unfinished, durationMs: 17, response: { ...unfinished.response, finish_reason: 'failed' } }
+  const failedFailures = detectModelGatewayFailures([failed])
+  assert.equal(failedFailures.length, 1)
+  assert.equal(failedFailures[0].code, 'model.response_failed')
+  assert.equal(classifyL3Failures(failedFailures).integrityViolations, 1)
 })
 
 test('recording gateway flags HTTP 200 empty, garbage, malformed JSON, and empty SSE responses as integrity failures', async (t) => {

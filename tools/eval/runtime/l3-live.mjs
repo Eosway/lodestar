@@ -708,6 +708,10 @@ export function detectModelGatewayFailures(exchanges) {
     return [{ code: 'model.no_exchange', category: 'model', message: 'no model gateway exchange was observed for this live sample' }]
   }
   const failures = []
+  // recording-gateway 的合法成功终态（'failed' 在下方单独归 model.response_failed）。
+  // 只有已知终态的成功 exchange 才是完整响应；null/undefined/空串/任意未知或非终态字符串
+  // 无论耗时多少都必须 fail-closed，不能把上游未定稿状态当成成功。
+  const terminalFinishReasons = new Set(['stop', 'tool_calls', 'length', 'content_filter', 'incomplete'])
   for (const exchange of list) {
     if (exchange.infra === true || (exchange.error !== null && exchange.error !== undefined)) {
       failures.push({
@@ -743,12 +747,22 @@ export function detectModelGatewayFailures(exchanges) {
         category: 'model',
         message: `model gateway exchange #${exchange.index} reported a failed model response`,
       })
+      continue
+    }
+    const finishReason = exchange.response?.finish_reason
+    // durationMs 可为 0（本地极快完成的合法响应）：知道终态时即使 0 也合法；未知/非终态无论耗时均拒绝。
+    if (!terminalFinishReasons.has(finishReason)) {
+      failures.push({
+        code: 'model.gateway_error',
+        category: 'model',
+        message: `model gateway exchange #${exchange.index} is incomplete or timed out, or has an unrecognized finish_reason (durationMs=${String(exchange.durationMs)}, finish_reason=${JSON.stringify(finishReason)}); refusing to treat an unfinalized HTTP 200 exchange as success`,
+      })
     }
   }
   return failures
 }
 
-async function waitForGatewayExchanges(gateway, timeoutMs = 5000) {
+export async function waitForGatewayExchanges(gateway, timeoutMs = 5000) {
   const deadline = Date.now() + timeoutMs
   for (;;) {
     let exchanges
