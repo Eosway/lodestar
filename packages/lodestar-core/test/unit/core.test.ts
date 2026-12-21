@@ -19,7 +19,25 @@ describe('authorize', () => {
   it('denies when a required permission is missing', () => {
     const decision = authorize({ actor, tool: { ...closeTool, permissions: ['alarm:admin'] } })
     expect(decision.ok).toBe(false)
-    if (!decision.ok) expect(decision.reason).toBe('MISSING_PERMISSION')
+    if (!decision.ok) {
+      expect(decision.code).toBe('PERMISSION_DENIED')
+      expect(decision.reason).toBe('MISSING_PERMISSION')
+      expect(decision.details).toEqual({ missing: ['alarm:admin'] })
+    }
+  })
+
+  it('lists only missing permissions, in the tool declaration order', () => {
+    const decision = authorize({
+      actor: { id: 'u1', permissions: ['alarm:read', 'alarm:other'] },
+      tool: { ...closeTool, permissions: ['alarm:audit', 'alarm:read', 'alarm:admin'] },
+    })
+    expect(decision.ok).toBe(false)
+    if (!decision.ok) {
+      expect(decision.code).toBe('PERMISSION_DENIED')
+      expect(decision.reason).toBe('MISSING_PERMISSION')
+      expect(decision.details).toEqual({ missing: ['alarm:audit', 'alarm:admin'] })
+      expect(decision.details?.missing).not.toContain('alarm:read')
+    }
   })
 
   it('denies R4 without strong authorization', () => {

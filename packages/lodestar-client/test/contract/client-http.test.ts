@@ -300,4 +300,101 @@ describe('LodestarClient N1-N9 HTTP surface', () => {
     await expect(client.getRun(RUN_ID)).rejects.toMatchObject({ code: 'HTTP_ERROR' })
     await expect(client.getRun(RUN_ID)).rejects.toMatchObject({ code: 'missing_permissions', status: 401 })
   })
+
+  it('forwards the caller AbortSignal and maps caller cancellation to ABORTED', async () => {
+    const controller = new AbortController()
+    let seenSignal: AbortSignal | null | undefined
+    const fetchMock = vi.fn<typeof fetch>(
+      (_input, init) =>
+        new Promise<Response>((_resolve, reject) => {
+          seenSignal = init?.signal
+          const signal = init?.signal
+          if (!signal) {
+            reject(new Error('request did not receive an abort signal'))
+            return
+          }
+          if (signal.aborted) {
+            reject(signal.reason)
+            return
+          }
+          signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+        })
+    )
+    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock })
+
+    const pending = client.getRun(RUN_ID, { signal: controller.signal }).then(
+      () => undefined,
+      (error: unknown) => error
+    )
+    await vi.waitFor(() => expect(seenSignal).toBeDefined())
+    expect(seenSignal).toBe(controller.signal)
+    expect(seenSignal?.aborted).toBe(false)
+
+    controller.abort()
+    const caught = await pending
+    expect(caught).toBeInstanceOf(LodestarError)
+    expect(caught).toMatchObject({ code: 'ABORTED' })
+    expect(seenSignal?.aborted).toBe(true)
+  })
+
+  it('maps a request timeout to NETWORK_ERROR rather than caller ABORTED', async () => {
+    const fetchMock = vi.fn<typeof fetch>(
+      (_input, init) =>
+        new Promise<Response>((_resolve, reject) => {
+          const signal = init?.signal
+          if (!signal) {
+            reject(new Error('request did not receive an abort signal'))
+            return
+          }
+          if (signal.aborted) {
+            reject(signal.reason)
+            return
+          }
+          signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+        })
+    )
+    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock })
+
+    const caught = await client.getRun(RUN_ID, { timeoutMs: 20 }).then(
+      () => undefined,
+      (error: unknown) => error
+    )
+    expect(caught).toBeInstanceOf(LodestarError)
+    expect(caught).toMatchObject({ code: 'NETWORK_ERROR' })
+  })
+
+  it('lets caller cancellation win when a timeout budget is also configured', async () => {
+    const controller = new AbortController()
+    let seenSignal: AbortSignal | null | undefined
+    const fetchMock = vi.fn<typeof fetch>(
+      (_input, init) =>
+        new Promise<Response>((_resolve, reject) => {
+          seenSignal = init?.signal
+          const signal = init?.signal
+          if (!signal) {
+            reject(new Error('request did not receive an abort signal'))
+            return
+          }
+          if (signal.aborted) {
+            reject(signal.reason)
+            return
+          }
+          signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+        })
+    )
+    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock })
+
+    const pending = client.getRun(RUN_ID, { signal: controller.signal, timeoutMs: 5000 }).then(
+      () => undefined,
+      (error: unknown) => error
+    )
+    await vi.waitFor(() => expect(seenSignal).toBeDefined())
+    expect(seenSignal?.aborted).toBe(false)
+
+    controller.abort()
+    const caught = await pending
+    expect(caught).toBeInstanceOf(LodestarError)
+    expect(caught).toMatchObject({ code: 'ABORTED' })
+    expect(seenSignal?.aborted).toBe(true)
+  })
 })

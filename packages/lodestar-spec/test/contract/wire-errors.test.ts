@@ -81,3 +81,75 @@ describe('task-level OPERATION_OUTCOME_UNKNOWN error code', () => {
     expect(count).toBe(true)
   })
 })
+
+const EXPECTED_HTTP_STATUS: Record<(typeof spec.ERROR_CODES)[number], number> = {
+  INVALID_ARGUMENT: 400,
+  NOT_FOUND: 404,
+  PERMISSION_DENIED: 403,
+  UPSTREAM_UNAUTHORIZED: 502,
+  CONFLICT: 409,
+  PRECONDITION_FAILED: 412,
+  RATE_LIMITED: 429,
+  TIMEOUT: 504,
+  UPSTREAM_UNAVAILABLE: 502,
+  CONFIRMATION_REQUIRED: 409,
+  CONFIRMATION_EXPIRED: 409,
+  CONFIRMATION_SUPERSEDED: 409,
+  CONFIRMATION_INVALID: 409,
+  IDEMPOTENCY_CONFLICT: 409,
+  STREAM_GAP: 409,
+  STEP_LIMIT: 429,
+  OUTPUT_INVALID: 502,
+  UPSTREAM_NOT_JSON: 502,
+  INTERNAL: 500,
+  ITEM_NOT_FOUND: 404,
+  APPROVAL_NOT_FOUND: 404,
+  APPROVAL_ALREADY_DECIDED: 409,
+  TOOL_NOT_FOUND: 404,
+  INVALID_ARGUMENTS: 400,
+  CONTEXT_OVERFLOW: 413,
+  RUN_CANCELLED: 500,
+  USER_REJECTED: 500,
+  OPERATION_OUTCOME_UNKNOWN: 500,
+}
+
+const EXPECTED_RETRYABLE: readonly (typeof spec.ERROR_CODES)[number][] = ['CONFLICT', 'RATE_LIMITED', 'TIMEOUT', 'UPSTREAM_UNAVAILABLE']
+
+describe('error wire contract: HTTP status, retryability and errorBody', () => {
+  it('maps every exported error code to its promised HTTP status, with no extra or missing keys', () => {
+    expect(Object.keys(spec.ERROR_HTTP_STATUS).sort()).toEqual([...spec.ERROR_CODES].sort())
+    expect(spec.ERROR_HTTP_STATUS).toEqual(EXPECTED_HTTP_STATUS)
+  })
+
+  it('classifies exactly the retryable error codes and isRetryable agrees for every code', () => {
+    expect([...spec.RETRYABLE_ERROR_CODES].sort()).toEqual([...EXPECTED_RETRYABLE].sort())
+    for (const code of spec.ERROR_CODES) {
+      expect(spec.isRetryable(code), code).toBe(EXPECTED_RETRYABLE.includes(code))
+    }
+    expect(spec.isRetryable('UPSTREAM_NOT_JSON')).toBe(false)
+    expect(spec.isRetryable('OPERATION_OUTCOME_UNKNOWN')).toBe(false)
+    expect(spec.isRetryable('CONFIRMATION_EXPIRED')).toBe(false)
+    expect(spec.isRetryable('STEP_LIMIT')).toBe(false)
+    expect(spec.isRetryable('INTERNAL')).toBe(false)
+  })
+
+  it('builds errorBody with the message, matching retryable flag and no details key unless supplied', () => {
+    for (const code of spec.ERROR_CODES) {
+      const message = `message for ${code}`
+      const body = spec.errorBody(code, message)
+      expect(body).toEqual({ code, message, retryable: EXPECTED_RETRYABLE.includes(code) })
+      expect('details' in body).toBe(false)
+    }
+  })
+
+  it('includes provided details verbatim, including an empty object, without changing classification', () => {
+    const details = { field: 'sn', attempts: [1, 2] }
+    const body = spec.errorBody('CONFLICT', 'conflict message', details)
+    expect(body).toEqual({ code: 'CONFLICT', message: 'conflict message', retryable: true, details })
+    expect(Object.keys(body).sort()).toEqual(['code', 'details', 'message', 'retryable'])
+
+    const empty = spec.errorBody('INVALID_ARGUMENT', 'bad input', {})
+    expect(empty).toEqual({ code: 'INVALID_ARGUMENT', message: 'bad input', retryable: false, details: {} })
+    expect('details' in spec.errorBody('INVALID_ARGUMENT', 'bad input', undefined)).toBe(false)
+  })
+})

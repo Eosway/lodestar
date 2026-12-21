@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 
 import { LodestarError, useLodestarTaskRun } from '../../src/index.js'
 
@@ -158,5 +158,29 @@ describe('starting and restoring', () => {
     await task.restoreConversation('   ')
     expect(task.error.value).toMatchObject({ code: 'INVALID_ARGUMENT' })
     expect(task.runId.value).toBe('run-1')
+  })
+
+  it.each([
+    ['crypto is undefined', undefined],
+    ['crypto.randomUUID is unavailable', {}],
+  ])('%s: uses a non-empty generated idempotency key', async (_condition, cryptoValue) => {
+    const mock = makeClient()
+    controlStream(mock)
+    mock.createRun.mockResolvedValue({ runId: 'run-solo' })
+    mock.getSnapshot.mockResolvedValue(runSnapshot({ run: runView({ id: 'run-solo', conversationId: undefined, status: 'running', waitingCount: 0 }) }))
+    vi.stubGlobal('crypto', cryptoValue)
+    try {
+      const task = useLodestarTaskRun(mock.client)
+      await task.start('离线回退')
+      expect(task.runId.value).toBe('run-solo')
+    } finally {
+      vi.unstubAllGlobals()
+    }
+
+    expect(mock.createRun).toHaveBeenCalledTimes(1)
+    expect(mock.createRun.mock.calls[0]?.[0]).toEqual({ input: '离线回退' })
+    const key = mock.createRun.mock.calls[0]?.[1]?.idempotencyKey
+    expect(typeof key).toBe('string')
+    expect(key?.length ?? 0).toBeGreaterThan(0)
   })
 })

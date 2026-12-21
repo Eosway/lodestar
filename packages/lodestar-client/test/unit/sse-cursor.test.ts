@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from 'vitest'
 import type { RunEventEnvelope } from '../../src/index.js'
 import { createLodestarClient } from '../../src/index.js'
 
-import { RUN_FINISHED, RUN_ID, T0, T1, deltaFrame, deltaText, frame, headersOf, persistent, sseResponse } from '../support/unit/client-fixtures.js'
+import { RUN_FINISHED, RUN_ID, T0, T1, deltaFrame, deltaText, frame, headersOf, json, persistent, sseResponse } from '../support/unit/client-fixtures.js'
 
 describe('LodestarClient N6 framing, cursor, and reconnect', () => {
   it('prefers Last-Event-ID over after and sends snapshot alignment as Last-Event-ID', async () => {
@@ -255,5 +255,120 @@ describe('LodestarClient N6 framing, cursor, and reconnect', () => {
     const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock as unknown as typeof fetch })
 
     await expect(client.subscribeEvents(RUN_ID, { signal: controller.signal, onEvent: () => {} })).rejects.toMatchObject({ code: 'ABORTED' })
+  })
+
+  it('retries a network failure during reconnect while keeping Last-Event-ID and deduplicating replayed events', async () => {
+    const e1 = persistent(1, 'run.status', { status: 'running', waitingCount: 0 })
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(sseResponse([frame('run-event', e1, 1)]))
+      .mockRejectedValueOnce(new TypeError('socket reset during reconnect'))
+      .mockResolvedValueOnce(sseResponse([[frame('run-event', e1, 1), frame('run-event', RUN_FINISHED, 2)].join('')]))
+    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock as unknown as typeof fetch })
+    const events: number[] = []
+    let resets = 0
+    let handle: { readonly cursor: number } | undefined
+
+    await client.subscribeEvents(RUN_ID, {
+      after: 0,
+      reconnect: { maxAttempts: 2, initialDelayMs: 0, maxDelayMs: 0 },
+      onCursorReady: (cursor) => {
+        handle = cursor
+      },
+      onStreamReset: () => {
+        resets += 1
+      },
+      onEvent: (event) => events.push(event.seq),
+    })
+
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+    expect(resets).toBe(3)
+    expect(headersOf(fetchMock.mock.calls[0]?.[1]).has('last-event-id')).toBe(false)
+    expect(headersOf(fetchMock.mock.calls[1]?.[1]).get('last-event-id')).toBe('1')
+    expect(headersOf(fetchMock.mock.calls[2]?.[1]).get('last-event-id')).toBe('1')
+    expect(events).toEqual([1, 2])
+    expect(handle?.cursor).toBe(2)
+  })
+
+  it('throws NETWORK_ERROR after exhausting network reconnect attempts', async () => {
+    const fetchMock = vi.fn<typeof fetch>(async () => {
+      throw new TypeError('network unavailable')
+    })
+    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock as unknown as typeof fetch })
+
+    await expect(
+      client.subscribeEvents(RUN_ID, {
+        reconnect: { maxAttempts: 1, initialDelayMs: 0, maxDelayMs: 0 },
+        onEvent: () => {},
+      })
+    ).rejects.toMatchObject({ code: 'NETWORK_ERROR' })
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+  })
+
+  it('reconnects after a retryable HTTP response and completes on a later stream', async () => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response('upstream unavailable', { status: 503 }))
+      .mockResolvedValueOnce(sseResponse([frame('run-event', RUN_FINISHED, 2)]))
+    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock as unknown as typeof fetch })
+    const events: number[] = []
+    let ends = 0
+
+    await client.subscribeEvents(RUN_ID, {
+      reconnect: { maxAttempts: 1, initialDelayMs: 0, maxDelayMs: 0 },
+      onEvent: (event) => events.push(event.seq),
+      onEnd: () => {
+        ends += 1
+      },
+    })
+
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(events).toEqual([2])
+    expect(ends).toBe(1)
+  })
+
+  it('throws the final retryable HTTP error when reconnects are exhausted', async () => {
+    const fetchMock = vi.fn<typeof fetch>(async () => new Response('upstream unavailable', { status: 503 }))
+    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock as unknown as typeof fetch })
+
+    await expect(
+      client.subscribeEvents(RUN_ID, {
+        reconnect: { maxAttempts: 1, initialDelayMs: 0, maxDelayMs: 0 },
+        onEvent: () => {},
+      })
+    ).rejects.toMatchObject({ code: 'UPSTREAM_UNAVAILABLE', status: 503, retryable: true })
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+  })
+
+  it('does not reconnect a non-retryable HTTP error', async () => {
+    const fetchMock = vi.fn<typeof fetch>(async () => json({ error: 'run_not_found' }, 404))
+    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock as unknown as typeof fetch })
+
+    await expect(
+      client.subscribeEvents(RUN_ID, {
+        reconnect: { maxAttempts: 3, initialDelayMs: 0, maxDelayMs: 0 },
+        onEvent: () => {},
+      })
+    ).rejects.toMatchObject({ code: 'run_not_found', status: 404, retryable: false })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('notifies onUnauthorized once for an SSE 401 and does not reconnect it', async () => {
+    const onUnauthorized = vi.fn()
+    const fetchMock = vi.fn<typeof fetch>(async () => json({ error: 'missing_identity' }, 401))
+    const client = createLodestarClient({
+      baseUrl: 'https://example.test',
+      fetch: fetchMock as unknown as typeof fetch,
+      onUnauthorized,
+    })
+
+    await expect(
+      client.subscribeEvents(RUN_ID, {
+        reconnect: { maxAttempts: 2, initialDelayMs: 0, maxDelayMs: 0 },
+        onEvent: () => {},
+      })
+    ).rejects.toMatchObject({ code: 'missing_identity', status: 401 })
+    expect(onUnauthorized).toHaveBeenCalledTimes(1)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
   })
 })
