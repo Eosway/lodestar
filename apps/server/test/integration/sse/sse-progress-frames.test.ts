@@ -1,24 +1,21 @@
+// 由 runtime-progress-server.test.ts 按 SSE 场景拆分（Phase 2H：仅移动代码块与路径；断言/it 标题/测试逻辑/清理时序/超时未改）。
 import { mkdtempSync, rmSync } from 'node:fs'
-import { get as httpGet, ServerResponse, type IncomingMessage } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it } from 'vitest'
 import type { StreamFn } from '@earendil-works/pi-agent-core'
 import { createAssistantMessageEventStream, type Api, type AssistantMessage, type Model } from '@earendil-works/pi-ai'
 import type { Binding, ToolManifest } from '@eosway/lodestar-capset'
 import { ToolRegistry, UI_COMMAND_ISSUED_TEXT } from '@eosway/lodestar-runtime'
-import type { RunSnapshot, TransientDeltaFrame } from '@eosway/lodestar-spec'
-
-import { compose, readSettings, type LoadedCapset, type ServerLogger } from '../../src/assembly/index.js'
-import type { EnvSource } from '../../src/env/index.js'
-import { DeltaBus, measureTransientEventBytes } from '../../src/run/delta-bus.js'
-import { openRuntimeStore, type RuntimeStore } from '../../src/store/index.js'
+import type { RunSnapshot } from '@eosway/lodestar-spec'
+import { compose, readSettings, type LoadedCapset, type ServerLogger } from '../../../src/assembly/index.js'
+import type { EnvSource } from '../../../src/env/index.js'
+import { openRuntimeStore, type RuntimeStore } from '../../../src/store/index.js'
 
 const ACTOR = 'actor_progress'
-const OTHER = 'actor_progress_other'
+
 const T0 = '2026-12-19T00:00:00.000Z'
-const T1 = '2026-12-19T00:00:01.000Z'
+
 const ZERO_USAGE = {
   input: 0,
   output: 0,
@@ -27,6 +24,7 @@ const ZERO_USAGE = {
   totalTokens: 0,
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 } as const
+
 const TEST_MODEL: Model<Api> = {
   id: 'gpt-progress-scripted',
   name: 'Progress Scripted Model',
@@ -39,6 +37,7 @@ const TEST_MODEL: Model<Api> = {
   contextWindow: 128_000,
   maxTokens: 4096,
 }
+
 const IDENTITY = {
   actor: { id: ACTOR, name: 'Progress Actor', permissions: ['alarm:read'], allowR4: false },
   authorization: 'Bearer progress-test-token',
@@ -78,11 +77,13 @@ const TOAST_TOOL = uiTool('ui.toast', '提示用户', 'ui.notice', {
   properties: { text: { type: 'string', minLength: 1 } },
   required: ['text'],
 })
+
 const HIGHLIGHT_BASE = uiTool('ui.highlight', '高亮设备', 'ui.target', {
   type: 'object',
   properties: { target: { type: 'string', enum: ['device-card'] } },
   required: ['target'],
 })
+
 const HIGHLIGHT_TOOL = {
   ...HIGHLIGHT_BASE,
   validateInput: (args: Record<string, unknown>) => {
@@ -132,11 +133,13 @@ const baseEnv: EnvSource = {
 }
 
 const tempDirs: string[] = []
+
 function tempDbPath(prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), `lodestar-${prefix}-`))
   tempDirs.push(dir)
   return join(dir, 'runtime.db')
 }
+
 afterEach(() => {
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop() as string
@@ -275,72 +278,6 @@ async function openSse(base: string, runId: string): Promise<SseCollector> {
   return { text: () => text, done, close: () => controller.abort() }
 }
 
-interface SlowSse {
-  readonly text: () => string
-  readonly ended: Promise<void>
-  readonly isClosed: () => boolean
-  readonly localPort: () => number | undefined
-  pause: () => void
-  resume: () => void
-  abort: () => void
-}
-
-function openSlowSse(base: string, runId: string): SlowSse {
-  const url = new URL(base)
-  let text = ''
-  let closed = false
-  let pausedAfterReady = false
-  let response: IncomingMessage | undefined
-  let localPort: number | undefined
-  let resolveEnded: () => void = () => undefined
-  const ended = new Promise<void>((resolve) => {
-    resolveEnded = resolve
-  })
-  const finish = (): void => {
-    if (closed) return
-    closed = true
-    resolveEnded()
-  }
-  const request = httpGet(
-    {
-      host: url.hostname,
-      port: Number(url.port),
-      path: `/runs/${encodeURIComponent(runId)}/events`,
-      headers: { accept: 'text/event-stream' },
-    },
-    (incoming) => {
-      response = incoming
-      incoming.setEncoding('utf8')
-      incoming.on('data', (chunk: string) => {
-        text += chunk
-        if (!pausedAfterReady && text.includes('event: stream-ready')) {
-          pausedAfterReady = true
-          incoming.pause()
-        }
-      })
-      incoming.on('end', finish)
-      incoming.on('close', finish)
-      incoming.on('error', finish)
-    }
-  )
-  request.on('socket', (socket) => {
-    localPort = socket.localPort
-  })
-  request.on('error', finish)
-  return {
-    text: () => text,
-    ended,
-    isClosed: () => closed,
-    localPort: () => localPort,
-    pause: () => response?.pause(),
-    resume: () => response?.resume(),
-    abort: () => {
-      request.destroy()
-      response?.destroy()
-    },
-  }
-}
-
 function parseFrames(text: string): Array<{ event: string; id?: string; data: Record<string, unknown>; block: string }> {
   return text
     .split('\n\n')
@@ -352,68 +289,6 @@ function parseFrames(text: string): Array<{ event: string; id?: string; data: Re
       const dataLine = lines.find((line) => line.startsWith('data: '))?.slice('data: '.length) ?? '{}'
       return { event, ...(id === undefined ? {} : { id }), data: JSON.parse(dataLine) as Record<string, unknown>, block }
     })
-}
-
-function messageFrame(runId: string, messageId: string, text: string, attemptId?: string): TransientDeltaFrame {
-  return {
-    v: 2,
-    type: 'message.delta',
-    runId,
-    messageId,
-    text,
-    ...(attemptId === undefined ? {} : { attemptId }),
-  }
-}
-
-function sizedFrame(runId: string, messageId: string, attemptId: string, targetBytes: number): TransientDeltaFrame {
-  const empty = messageFrame(runId, messageId, '', attemptId)
-  const overhead = measureTransientEventBytes(empty)
-  const frame = messageFrame(runId, messageId, 'x'.repeat(Math.max(1, targetBytes - overhead)), attemptId)
-  if (measureTransientEventBytes(frame) > targetBytes) throw new Error('sized frame exceeded its target')
-  return frame
-}
-
-interface SlowSseWriteProbe {
-  readonly state: { last?: { raw: ServerResponse; returned: boolean } }
-  setSlowPort: (port: number | undefined) => void
-  restore: () => void
-}
-
-/** 观测慢连接上的 SSE 写入：只有 write 返回 false 且可写缓冲仍有残留，才视为进入真实背压。 */
-function createSlowSseWriteProbe(): SlowSseWriteProbe {
-  const originalWrite = ServerResponse.prototype.write
-  let slowPort: number | undefined
-  const state: { last?: { raw: ServerResponse; returned: boolean } } = {}
-  const writeSpy = vi.spyOn(ServerResponse.prototype, 'write').mockImplementation(function (this: ServerResponse, chunk: unknown, ...args: unknown[]): boolean {
-    const returned = Reflect.apply(originalWrite, this, [chunk, ...args]) as boolean
-    if (typeof chunk === 'string' && chunk.startsWith('event: message.delta') && slowPort !== undefined && this.socket?.remotePort === slowPort) {
-      state.last = { raw: this, returned }
-    }
-    return returned
-  })
-  return {
-    state,
-    setSlowPort: (port) => {
-      slowPort = port
-    },
-    restore: () => {
-      writeSpy.mockRestore()
-    },
-  }
-}
-
-async function fillSlowSocketBackpressure(probe: SlowSseWriteProbe, publish: (index: number) => void, label: string): Promise<void> {
-  probe.state.last = undefined
-  for (let index = 0; index < 200; index += 1) {
-    publish(index)
-    await delay(15)
-    const last = probe.state.last as { raw: ServerResponse; returned: boolean } | undefined
-    if (last !== undefined && last.returned === false && last.raw.writableLength > 0) {
-      await delay(30)
-      if (last.raw.writableLength > 0) return
-    }
-  }
-  throw new Error(`could not fill the slow socket send buffer (${label})`)
 }
 
 async function httpJson<T>(url: string, init?: RequestInit): Promise<{ status: number; body: T }> {
@@ -668,304 +543,6 @@ describe('v41-progress-server: real progress frames, host dispatch attempts, wak
     } finally {
       firstGate.release()
       sse.close()
-      await h.composed.close()
-    }
-  })
-
-  it('notifies only after outer COMMIT, ignores ROLLBACK, and never loses a pre-wait event notification', async () => {
-    const path = tempDbPath('v41-progress-wake')
-    const committed: Array<{ actorId: string; runId: string; lastSeq: number }> = []
-    const subscribed: Array<{ actorId: string; runId: string; lastSeq: number }> = []
-    const store = openRuntimeStore(path, {
-      onEventsCommitted: (actorId, runId, lastSeq) => committed.push({ actorId, runId, lastSeq }),
-    })
-    try {
-      const unsubscribe = store.subscribeEventsCommitted?.((actorId, runId, lastSeq) => {
-        subscribed.push({ actorId, runId, lastSeq })
-      })
-      store.createConversation(ACTOR, { id: 'conv_wake', title: '唤醒', createdAt: T0 })
-      const created = store.createRun(ACTOR, { id: 'run_wake', conversationId: 'conv_wake', createdAt: T0 })
-      expect(created.run.status).toBe('queued')
-      expect(committed).toEqual([{ actorId: ACTOR, runId: 'run_wake', lastSeq: 1 }])
-      expect(subscribed).toEqual([{ actorId: ACTOR, runId: 'run_wake', lastSeq: 1 }])
-      const before = store.readRunEvents(ACTOR, 'run_wake', { afterSeq: 0, limit: 100 })
-      expect(() =>
-        store.applyToolBatch(ACTOR, 'run_wake', {
-          operations: [
-            {
-              id: 'op_roll',
-              runId: 'run_wake',
-              toolName: 'ui.toast',
-              toolKind: 'ui.notice',
-              riskLevel: 'R0',
-              status: 'ready',
-              argsRaw: { text: '回滚' },
-              createdAt: T0,
-            },
-          ],
-          entries: [
-            {
-              draft: {
-                id: 'entry_bad',
-                conversationId: 'conv_wake',
-                createdAt: T0,
-                runId: 'run_wake',
-                kind: 'tool_result',
-                operationId: 'op_missing',
-                status: 'succeeded',
-                text: 'x',
-                isError: false,
-              },
-            },
-          ],
-        })
-      ).toThrow()
-      expect(committed).toEqual([{ actorId: ACTOR, runId: 'run_wake', lastSeq: 1 }])
-      expect(subscribed).toEqual([{ actorId: ACTOR, runId: 'run_wake', lastSeq: 1 }])
-      const after = store.readRunEvents(ACTOR, 'run_wake', { afterSeq: 0, limit: 100 })
-      expect(after.events).toEqual(before.events)
-      expect(after.lastEventSeq).toBe(before.lastEventSeq)
-      expect(store.listOperations(ACTOR, 'run_wake')).toHaveLength(0)
-      store.updateRunStatus(ACTOR, 'run_wake', { status: 'running', at: T1 })
-      expect(committed).toEqual([
-        { actorId: ACTOR, runId: 'run_wake', lastSeq: 1 },
-        { actorId: ACTOR, runId: 'run_wake', lastSeq: 2 },
-      ])
-      expect(subscribed).toEqual(committed)
-      unsubscribe?.()
-
-      const bus = new DeltaBus()
-      const version = bus.eventVersion(ACTOR, 'run_wake')
-      bus.notifyEventsCommitted(ACTOR, 'run_wake', 1)
-      const start = Date.now()
-      await bus.waitForEvents(ACTOR, 'run_wake', version, 1000)
-      expect(Date.now() - start).toBeLessThan(50)
-      const current = bus.eventVersion(ACTOR, 'run_wake')
-      const waitingStart = Date.now()
-      const waiting = bus.waitForEvents(ACTOR, 'run_wake', current, 1000)
-      setTimeout(() => bus.notifyEventsCommitted(ACTOR, 'run_wake', 2), 25)
-      await waiting
-      expect(Date.now() - waitingStart).toBeGreaterThanOrEqual(10)
-      const otherVersion = bus.eventVersion(ACTOR, 'run_wake')
-      const otherStart = Date.now()
-      const otherWait = bus.waitForEvents(ACTOR, 'run_wake', otherVersion, 45)
-      bus.notifyEventsCommitted(OTHER, 'run_wake', 3)
-      await otherWait
-      expect(Date.now() - otherStart).toBeGreaterThanOrEqual(30)
-
-      const delivered: TransientDeltaFrame[] = []
-      const otherActorFrames: TransientDeltaFrame[] = []
-      const otherRunFrames: TransientDeltaFrame[] = []
-      const unsubscribeActor = bus.subscribe(ACTOR, 'run_attempt', (frame) => delivered.push(frame))
-      bus.subscribe(OTHER, 'run_attempt', (frame) => otherActorFrames.push(frame))
-      bus.subscribe(ACTOR, 'run_other', (frame) => otherRunFrames.push(frame))
-      expect(bus.beginAttempt(ACTOR, 'run_attempt', 'dispatch_t1')).toBe(true)
-      const toastFrame: TransientDeltaFrame = {
-        v: 2,
-        type: 'ui.toast.issued',
-        runId: 'run_attempt',
-        attemptId: 'dispatch_t1',
-        operationId: 'op_attempt',
-        text: '提示',
-      }
-      bus.publish(ACTOR, 'run_attempt', toastFrame)
-      expect(delivered).toHaveLength(1)
-      expect(otherActorFrames).toEqual([])
-      expect(otherRunFrames).toEqual([])
-      expect(
-        bus.reserveTransient(ACTOR, 'run_attempt', {
-          ...toastFrame,
-          attemptId: 'dispatch_unknown',
-          text: '未激活',
-        })
-      ).toBeUndefined()
-      bus.clearAttempt(ACTOR, 'run_attempt', 'dispatch_t1')
-      bus.publish(ACTOR, 'run_attempt', toastFrame)
-      expect(delivered).toHaveLength(1)
-      expect(bus.reserveTransient(ACTOR, 'run_attempt', toastFrame)).toBeUndefined()
-      unsubscribeActor()
-    } finally {
-      store.close()
-    }
-  })
-
-  it('emits stream-ready once after historical catch-up and forwards live transient frames as they are published', async () => {
-    const h = await harness(multiToolStream([]), [TOAST_TOOL])
-    const base = await h.composed.app.listen({ port: 0, host: '127.0.0.1' })
-    const runId = 'run_prog_hist'
-    try {
-      h.store.createConversation(ACTOR, { id: 'conv_hist', title: '历史', createdAt: T0 })
-      h.store.createRun(ACTOR, { id: runId, conversationId: 'conv_hist', createdAt: T0 })
-      h.store.updateRunStatus(ACTOR, runId, { status: 'running', at: T1 })
-      const historical = h.store.readRunEvents(ACTOR, runId, { afterSeq: 0, limit: 100 })
-      expect(historical.events.length).toBe(2)
-      const sse = await openSse(base, runId)
-      try {
-        await waitFor(() => (sse.text().includes('event: stream-ready') ? true : undefined), 3000, 'stream ready')
-        const beforeReady = sse.text().split('event: stream-ready')[0] ?? ''
-        expect((beforeReady.match(/event: run-event/g) ?? []).length).toBe(historical.events.length)
-        expect((sse.text().match(/event: stream-ready/g) ?? []).length).toBe(1)
-        expect(h.composed.deltaBus.beginAttempt(ACTOR, runId, 'attempt_live_1')).toBe(true)
-        h.composed.deltaBus.publish(ACTOR, runId, messageFrame(runId, 'entry_live', '实时帧', 'attempt_live_1'))
-        await waitFor(() => (sse.text().includes('"text":"实时帧"') ? true : undefined), 3000, 'live delta')
-        expect((sse.text().match(/event: stream-ready/g) ?? []).length).toBe(1)
-      } finally {
-        sse.close()
-      }
-    } finally {
-      await h.composed.close()
-    }
-  })
-
-  it('closes only a slow SSE subscriber when pending bytes exceed the limit while a healthy subscriber keeps receiving', async () => {
-    const h = await harness(multiToolStream([]), [TOAST_TOOL])
-    const base = await h.composed.app.listen({ port: 0, host: '127.0.0.1' })
-    const runId = 'run_prog_bp'
-    const slowWrites = createSlowSseWriteProbe()
-    try {
-      h.store.createConversation(ACTOR, { id: 'conv_bp', title: '背压', createdAt: T0 })
-      h.store.createRun(ACTOR, { id: runId, conversationId: 'conv_bp', createdAt: T0 })
-      h.store.updateRunStatus(ACTOR, runId, { status: 'running', at: T1 })
-      const healthy = await openSse(base, runId)
-      const slow = openSlowSse(base, runId)
-      try {
-        slowWrites.setSlowPort(await waitFor(() => slow.localPort() ?? undefined, 2000, 'slow local port'))
-        await waitFor(() => (slow.text().includes('event: stream-ready') ? true : undefined), 3000, 'slow stream ready')
-        await waitFor(() => (healthy.text().includes('event: stream-ready') ? true : undefined), 3000, 'healthy stream ready')
-        expect(h.composed.deltaBus.beginAttempt(ACTOR, runId, 'attempt_bp_1')).toBe(true)
-        for (let i = 0; i < 4; i += 1) {
-          h.composed.deltaBus.publish(ACTOR, runId, sizedFrame(runId, `bp_within_${i}`, 'attempt_bp_1', 58_000))
-        }
-        await delay(100)
-        expect(slow.isClosed()).toBe(false)
-        slow.resume()
-        await waitFor(() => (slow.text().includes('bp_within_3') ? true : undefined), 4000, 'slow within frames')
-        expect((slow.text().match(/event: message\.delta/g) ?? []).length).toBeGreaterThanOrEqual(4)
-        await waitFor(() => (healthy.text().includes('bp_within_3') ? true : undefined), 4000, 'healthy within frames')
-        expect(slow.isClosed()).toBe(false)
-        await delay(100)
-        slow.pause()
-        // 预热到慢连接真实写背压：raw.writableLength 持续大于 0 才继续，避免依赖内核缓冲区大小猜测。
-        await fillSlowSocketBackpressure(
-          slowWrites,
-          (index) => {
-            h.composed.deltaBus.publish(ACTOR, runId, sizedFrame(runId, `bp_prefill_over_${index}`, 'attempt_bp_1', 40_000))
-          },
-          'over'
-        )
-        for (let i = 0; i < 20; i += 1) {
-          h.composed.deltaBus.publish(ACTOR, runId, sizedFrame(runId, `bp_over_${i}`, 'attempt_bp_1', 58_000))
-          await delay(5)
-        }
-        slow.resume()
-        await slow.ended
-        expect(slow.isClosed()).toBe(true)
-        const marker = messageFrame(runId, 'bp_after', '仍在线', 'attempt_bp_1')
-        h.composed.deltaBus.publish(ACTOR, runId, marker)
-        await waitFor(() => (healthy.text().includes('bp_after') ? true : undefined), 3000, 'healthy after overflow')
-        expect(slow.text().includes('bp_after')).toBe(false)
-      } finally {
-        slow.abort()
-        healthy.close()
-      }
-    } finally {
-      slowWrites.restore()
-      await h.composed.close()
-    }
-  }, 30_000)
-
-  it('enforces the 256-frame pending limit for a slow subscriber without closing a healthy subscriber', async () => {
-    const h = await harness(multiToolStream([]), [TOAST_TOOL])
-    const base = await h.composed.app.listen({ port: 0, host: '127.0.0.1' })
-    const runId = 'run_prog_frames'
-    const slowWrites = createSlowSseWriteProbe()
-    try {
-      h.store.createConversation(ACTOR, { id: 'conv_frames', title: '帧上限', createdAt: T0 })
-      h.store.createRun(ACTOR, { id: runId, conversationId: 'conv_frames', createdAt: T0 })
-      h.store.updateRunStatus(ACTOR, runId, { status: 'running', at: T1 })
-      const healthy = await openSse(base, runId)
-      const slow = openSlowSse(base, runId)
-      try {
-        slowWrites.setSlowPort(await waitFor(() => slow.localPort() ?? undefined, 2000, 'slow local port'))
-        await waitFor(() => (slow.text().includes('event: stream-ready') ? true : undefined), 3000, 'slow stream ready')
-        await waitFor(() => (healthy.text().includes('event: stream-ready') ? true : undefined), 3000, 'healthy stream ready')
-        expect(h.composed.deltaBus.beginAttempt(ACTOR, runId, 'attempt_bp_frames')).toBe(true)
-        // 预热到慢连接真实写背压：raw.writableLength 持续大于 0 才继续，避免依赖内核缓冲区大小猜测。
-        await fillSlowSocketBackpressure(
-          slowWrites,
-          (index) => {
-            h.composed.deltaBus.publish(ACTOR, runId, sizedFrame(runId, `bf_prefill_within_${index}`, 'attempt_bp_frames', 40_000))
-          },
-          'within'
-        )
-        for (let i = 0; i < 256; i += 1) {
-          h.composed.deltaBus.publish(ACTOR, runId, messageFrame(runId, `bf_in_${i}`, 't', 'attempt_bp_frames'))
-          await delay(1)
-        }
-        await delay(50)
-        // 恰好 256 帧在待发队列内：不应关闭。
-        expect(slow.isClosed()).toBe(false)
-        slow.resume()
-        await waitFor(() => (slow.text().includes('bf_in_255') ? true : undefined), 5000, 'slow within-frame limit')
-        expect((slow.text().match(/event: message\.delta/g) ?? []).length).toBeGreaterThanOrEqual(256)
-        expect(slow.isClosed()).toBe(false)
-        await waitFor(() => (healthy.text().includes('bf_in_255') ? true : undefined), 5000, 'healthy within-frame limit')
-        await delay(150)
-        slow.pause()
-        await fillSlowSocketBackpressure(
-          slowWrites,
-          (index) => {
-            h.composed.deltaBus.publish(ACTOR, runId, sizedFrame(runId, `bf_prefill_over_${index}`, 'attempt_bp_frames', 40_000))
-          },
-          'over'
-        )
-        for (let i = 0; i < 256; i += 1) {
-          h.composed.deltaBus.publish(ACTOR, runId, messageFrame(runId, `bf_over_${i}`, 't', 'attempt_bp_frames'))
-          await delay(1)
-        }
-        await delay(50)
-        expect(slow.isClosed()).toBe(false)
-        // 第 257 帧在同一订阅者待发队列满时被拒绝：只关闭该慢连接。
-        h.composed.deltaBus.publish(ACTOR, runId, messageFrame(runId, 'bf_over_256', 't', 'attempt_bp_frames'))
-        slow.resume()
-        const closed = await Promise.race([slow.ended.then(() => true), delay(3000).then(() => false)])
-        expect(closed).toBe(true)
-        expect(slow.isClosed()).toBe(true)
-        h.composed.deltaBus.publish(ACTOR, runId, messageFrame(runId, 'bf_after', '仍在线', 'attempt_bp_frames'))
-        await waitFor(() => (healthy.text().includes('bf_after') ? true : undefined), 5000, 'healthy after frame overflow')
-        expect(slow.text().includes('bf_after')).toBe(false)
-      } finally {
-        slow.abort()
-        healthy.close()
-      }
-    } finally {
-      slowWrites.restore()
-      await h.composed.close()
-    }
-  }, 30_000)
-
-  it('fails closed an oversized transient frame without delivering it and closes the SSE connection', async () => {
-    const h = await harness(multiToolStream([]), [TOAST_TOOL])
-    const base = await h.composed.app.listen({ port: 0, host: '127.0.0.1' })
-    const runId = 'run_prog_oversize'
-    try {
-      h.store.createConversation(ACTOR, { id: 'conv_oversize', title: '超大帧', createdAt: T0 })
-      h.store.createRun(ACTOR, { id: runId, conversationId: 'conv_oversize', createdAt: T0 })
-      h.store.updateRunStatus(ACTOR, runId, { status: 'running', at: T1 })
-      const sse = await openSse(base, runId)
-      try {
-        await waitFor(() => (sse.text().includes('event: stream-ready') ? true : undefined), 3000, 'stream ready')
-        expect(h.composed.deltaBus.beginAttempt(ACTOR, runId, 'attempt_oversize')).toBe(true)
-        const oversized = messageFrame(runId, 'oversize_marker', 'z'.repeat(70_000), 'attempt_oversize')
-        expect(measureTransientEventBytes(oversized)).toBeGreaterThan(64 * 1024)
-        h.composed.deltaBus.publish(ACTOR, runId, oversized)
-        const closed = await Promise.race([sse.done.then(() => true), delay(3000).then(() => false)])
-        expect(closed).toBe(true)
-        expect(sse.text().includes('oversize_marker')).toBe(false)
-      } finally {
-        sse.close()
-      }
-    } finally {
       await h.composed.close()
     }
   })
