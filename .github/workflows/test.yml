@@ -48,29 +48,38 @@ jobs:
       - name: Install dependencies
         run: pnpm ci
 
-      - name: Run type check
+      - id: typecheck
+        name: Run type check
         run: pnpm run typecheck
 
-      - name: Run lint
+      - id: lint
+        name: Run lint
         run: pnpm run lint
 
-      - name: Check formatting
+      - id: format-check
+        name: Check formatting
         run: pnpm run format:check
 
-      - name: Run unit tests
+      - id: test-unit
+        name: Run unit tests
         run: pnpm run test:unit
 
-      - name: Build packages
+      - id: build
+        name: Build packages
         run: pnpm run build
 
-      - name: Run contract tests
+      - id: test-contract
+        name: Run contract tests
         run: pnpm run test:contract
 
-      - name: Run integration tests
+      - id: test-integration
+        name: Run integration tests
         run: pnpm run test:integration
 
-      - name: Check wire codes
+      - id: check-wire-codes
+        name: Check wire codes
         run: node scripts/check-wire-codes.mjs
 
-      - name: Run eval harness self-tests
+      - id: eval-selftest
+        name: Run eval harness self-tests
         run: pnpm run eval:selftest

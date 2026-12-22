@@ -27,23 +27,11 @@ Lodestar 定位是治理与翻译层，而非业务底座：业务规则、数�
 - `typescript ^6`
 - `vite ^8` / `vitest ^5`
 
-## Workspace 命令
+## 质量门禁
 
-```bash
-pnpm run typecheck
-pnpm run lint
-pnpm run format:check
-pnpm run test:unit
-pnpm run build
-pnpm run test:contract
-pnpm run test:integration
-pnpm run check:wire-codes
-pnpm run test # 本地显式聚合：test:unit → build → test:contract → test:integration（不含 eval）
-pnpm run eval:selftest # 默认离线自测，需先 build
-pnpm run test:tarball # 仅发版追加的六包打包 smoke
-pnpm run sweep
-pnpm run format
-```
+D3 固定门禁与发布门禁以 [docs/quality-gates.md](./docs/quality-gates.md) 为准（机器事实源：`scripts/d3-gates.manifest.json`，由 `node scripts/check-d3-gates.mjs` / `pnpm typecheck` 自动校验）。其他开发命令见根 `package.json` 的 `scripts`。
+
+本地聚合：`pnpm run test` = `test:unit → build → test:contract → test:integration`（不含 eval；固定门禁与发版清单以 canonical 文档为准）。
 
 ## 文档
 

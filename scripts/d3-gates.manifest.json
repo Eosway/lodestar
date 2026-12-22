@@ -1,0 +1,183 @@
+{
+  "schemaVersion": 1,
+  "layers": [
+    { "key": "unit", "script": "test:unit" },
+    { "key": "contractSource", "script": "test:contract:source" },
+    { "key": "contractArtifact", "script": "test:contract:dist" },
+    { "key": "integration", "script": "test:integration" },
+    { "key": "examples", "script": "test:examples" }
+  ],
+  "packages": [
+    {
+      "dir": "apps/server",
+      "name": "@eosway/lodestar-server",
+      "projects": {
+        "unit": { "name": "unit", "include": ["test/unit/**/*.test.ts"], "exclude": [] },
+        "contractSource": { "name": "contract-source", "include": ["test/contract/**/*.test.ts"], "exclude": ["test/contract/artifact/**"] },
+        "contractArtifact": {
+          "name": "contract-artifact",
+          "include": ["test/contract/artifact/**/*.test.ts"],
+          "exclude": [],
+          "distDeps": ["@eosway/lodestar-server"]
+        },
+        "integration": { "name": "integration", "include": ["test/integration/**/*.test.ts"], "exclude": ["test/integration/external/**"] }
+      },
+      "notApplicable": {
+        "examples": "server 无仓库内复制示例（src/dev 是开发脚本；smoke-cost 纯辅助归 unit）"
+      }
+    },
+    {
+      "dir": "packages/lodestar-spec",
+      "name": "@eosway/lodestar-spec",
+      "projects": {
+        "unit": { "name": "unit", "include": ["test/unit/**/*.test.ts"], "exclude": [] },
+        "contractSource": { "name": "contract", "include": ["test/contract/**/*.test.ts"], "exclude": [] }
+      },
+      "notApplicable": {
+        "contractArtifact": "spec 无消费自身构建产物的契约测试；发布面由使用方/tarball 级覆盖",
+        "integration": "无纯运行时集成测试；原 input-schema 含真实外部资产组，归 external 非必需套件",
+        "examples": "无 examples"
+      }
+    },
+    {
+      "dir": "packages/lodestar-core",
+      "name": "@eosway/lodestar-core",
+      "projects": {
+        "unit": { "name": "unit", "include": ["test/unit/**/*.test.ts"], "exclude": [] }
+      },
+      "notApplicable": {
+        "contractSource": "core 无跨包 wire/schema/pi 契约文件；类型依赖由 spec + tsc 检查",
+        "contractArtifact": "无构建产物契约",
+        "integration": "纯无状态规则，无 I/O/装配边界",
+        "examples": "无 examples"
+      }
+    },
+    {
+      "dir": "packages/lodestar-capset",
+      "name": "@eosway/lodestar-capset",
+      "projects": {
+        "unit": { "name": "unit", "include": ["test/unit/**/*.test.ts"], "exclude": [] }
+      },
+      "notApplicable": {
+        "contractSource": "无独立 contract 测试；SDK 类型正/负例随 capset.test.ts 在 tsc 测试项目生效",
+        "contractArtifact": "无构建产物契约",
+        "integration": "无 I/O/装配",
+        "examples": "无 examples"
+      }
+    },
+    {
+      "dir": "packages/lodestar-runtime",
+      "name": "@eosway/lodestar-runtime",
+      "projects": {
+        "unit": { "name": "unit", "include": ["test/unit/**/*.test.ts"], "exclude": [] },
+        "contractSource": { "name": "contract-source", "include": ["test/contract/**/*.test.ts"], "exclude": ["test/contract/artifact/**"] },
+        "contractArtifact": {
+          "name": "contract-artifact",
+          "include": ["test/contract/artifact/**/*.test.ts"],
+          "exclude": [],
+          "distDeps": ["@eosway/lodestar-runtime", "@eosway/lodestar-spec", "@eosway/lodestar-client"]
+        },
+        "integration": { "name": "integration", "include": ["test/integration/**/*.test.ts"], "exclude": [] }
+      },
+      "notApplicable": {
+        "examples": "无 examples"
+      }
+    },
+    {
+      "dir": "packages/lodestar-client",
+      "name": "@eosway/lodestar-client",
+      "projects": {
+        "unit": { "name": "unit", "include": ["test/unit/**/*.test.ts"], "exclude": [] },
+        "contractSource": { "name": "contract", "include": ["test/contract/**/*.test.ts"], "exclude": [] }
+      },
+      "notApplicable": {
+        "contractArtifact": "binding 两包无消费构建产物的契约测试",
+        "integration": "client 现有测试全部假 fetch/内存流，无真实 server/HTTP/多包组合",
+        "examples": "无 examples"
+      }
+    },
+    {
+      "dir": "packages/lodestar-vue",
+      "name": "@eosway/lodestar-vue",
+      "projects": {
+        "unit": { "name": "unit", "include": ["test/unit/**/*.test.ts"], "exclude": [] },
+        "contractSource": { "name": "contract", "include": ["test/contract/**/*.test.ts"], "exclude": [] },
+        "integration": { "name": "integration", "include": ["test/integration/**/*.test.ts"], "exclude": [] },
+        "examples": { "name": "examples", "include": ["test/examples/**/*.test.ts"], "exclude": [] }
+      },
+      "notApplicable": {
+        "contractArtifact": "binding 两包无消费构建产物的契约测试"
+      }
+    }
+  ],
+  "rootScripts": [
+    {
+      "key": "typecheck",
+      "value": "node scripts/check-test-projects.mjs && node scripts/check-test-layers.mjs && node scripts/check-d3-gates.mjs && node --test scripts/test/d3-gates.test.mjs && tsc -b --force && tsc -b --force packages/lodestar-spec/tsconfig.test.json packages/lodestar-core/tsconfig.test.json packages/lodestar-capset/tsconfig.test.json packages/lodestar-client/tsconfig.test.json packages/lodestar-vue/tsconfig.test.json packages/lodestar-runtime/tsconfig.test.json apps/server/tsconfig.test.json"
+    },
+    { "key": "lint", "value": "eslint . --cache" },
+    { "key": "format:check", "value": "prettier --check ." },
+    { "key": "build", "value": "pnpm -r --if-present build" },
+    {
+      "key": "test",
+      "value": "pnpm run test:unit && pnpm run build && pnpm run test:contract && pnpm run test:integration"
+    },
+    { "key": "test:contract", "value": "pnpm run test:contract:source && pnpm run test:contract:dist" },
+    { "key": "eval:selftest", "value": "node --test \"tools/eval/selftest/**/*.test.mjs\"" },
+    { "key": "check:wire-codes", "value": "node scripts/check-wire-codes.mjs" },
+    { "key": "test:tarball", "value": "node scripts/tarball-smoke.mjs" }
+  ],
+  "rootLayerOrder": {
+    "contractArtifact": ["@eosway/lodestar-runtime", "@eosway/lodestar-server"]
+  },
+  "forbiddenPackageScripts": ["test", "test:contract"],
+  "steps": [
+    { "id": "typecheck", "name": "Run type check", "run": "pnpm run typecheck", "verifier": "pnpm typecheck" },
+    { "id": "lint", "name": "Run lint", "run": "pnpm run lint", "verifier": "pnpm lint" },
+    { "id": "format-check", "name": "Check formatting", "run": "pnpm run format:check", "verifier": "pnpm format:check" },
+    { "id": "test-unit", "name": "Run unit tests", "run": "pnpm run test:unit", "verifier": "pnpm test:unit" },
+    { "id": "build", "name": "Build packages", "run": "pnpm run build", "verifier": "pnpm build" },
+    { "id": "test-contract", "name": "Run contract tests", "run": "pnpm run test:contract", "verifier": "pnpm test:contract" },
+    { "id": "test-integration", "name": "Run integration tests", "run": "pnpm run test:integration", "verifier": "pnpm test:integration" },
+    {
+      "id": "check-wire-codes",
+      "name": "Check wire codes",
+      "run": "node scripts/check-wire-codes.mjs",
+      "verifier": "node scripts/check-wire-codes.mjs"
+    },
+    {
+      "id": "eval-selftest",
+      "name": "Run eval harness self-tests",
+      "run": "pnpm run eval:selftest",
+      "verifier": "pnpm run eval:selftest"
+    },
+    {
+      "id": "test-tarball",
+      "name": "Smoke the packed tarballs",
+      "run": "pnpm run test:tarball",
+      "verifier": "pnpm run test:tarball"
+    }
+  ],
+  "profiles": {
+    "verifier": ["typecheck", "lint", "format-check", "test-unit", "build", "test-contract", "test-integration", "check-wire-codes", "eval-selftest"],
+    "ci": ["typecheck", "lint", "format-check", "test-unit", "build", "test-contract", "test-integration", "check-wire-codes", "eval-selftest"],
+    "release": ["typecheck", "lint", "format-check", "test-unit", "build", "test-contract", "test-integration", "check-wire-codes", "test-tarball"]
+  },
+  "workflows": {
+    "test": {
+      "path": ".github/workflows/test.yml",
+      "profile": "ci",
+      "matrix": [
+        { "os": "ubuntu-latest", "node": 22 },
+        { "os": "ubuntu-latest", "node": 24 },
+        { "os": "windows-latest", "node": 24 },
+        { "os": "macos-latest", "node": 24 }
+      ]
+    },
+    "release": {
+      "path": ".github/workflows/release.yml",
+      "profile": "release"
+    }
+  },
+  "docs": { "checklist": "docs/quality-gates.md" }
+}

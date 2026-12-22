@@ -7,12 +7,13 @@ Lodestar 是套在现有管理系统前的自然语言执行层：用户说一�
 
 ## 从这里开始
 
-| 文档                                                         | 内容                                               |
-| ------------------------------------------------------------ | -------------------------------------------------- |
-| [`product/overview.md`](./product/overview.md)               | 它解决什么问题，适合谁，不适合谁                   |
-| [`product/capabilities.md`](./product/capabilities.md)       | 能做到什么，明确做不到什么                         |
-| [`product/getting-started.md`](./product/getting-started.md) | 接入需要哪些前置条件，一次典型交互是什么样         |
-| [`product/governance.md`](./product/governance.md)           | 使用时的治理体验：先判定后执行、过程可查、随时可停 |
+| 文档                                                         | 内容                                                      |
+| ------------------------------------------------------------ | --------------------------------------------------------- |
+| [`product/overview.md`](./product/overview.md)               | 它解决什么问题，适合谁，不适合谁                          |
+| [`product/capabilities.md`](./product/capabilities.md)       | 能做到什么，明确做不到什么                                |
+| [`product/getting-started.md`](./product/getting-started.md) | 接入需要哪些前置条件，一次典型交互是什么样                |
+| [`product/governance.md`](./product/governance.md)           | 使用时的治理体验：先判定后执行、过程可查、随时可停        |
+| [`quality-gates.md`](./quality-gates.md)                     | 质量门禁：D3 verifier/CI 与发布顺序（canonical 展示清单） |
 
 ## 版本与许可
 
