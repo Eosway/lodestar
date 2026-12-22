@@ -3,9 +3,9 @@ import { describe, expect, it } from 'vitest'
 import type { ToolManifest } from '@eosway/lodestar-capset'
 import { INPUT_SCHEMA_MAX_BYTES } from '@eosway/lodestar-spec'
 
-import { projectCapabilitiesCatalog } from '../../../src/http/conversation-validation.js'
-import { buildInputWaitForm } from '../../../src/run/waits/wait-form.js'
-import { projectPublicInputSchema, sanitizeWaitForm } from '../../../src/store/runtime/helpers.js'
+import { projectCapabilitiesCatalog } from '../../src/http/conversation-validation.js'
+import { buildInputWaitForm } from '../../src/run/waits/wait-form.js'
+import { projectPublicInputSchema, sanitizeWaitForm } from '../../src/store/runtime/helpers.js'
 
 function fieldAtPath(root: Record<string, unknown>, path: string): Record<string, unknown> {
   let current: unknown = root
@@ -16,7 +16,7 @@ function fieldAtPath(root: Record<string, unknown>, path: string): Record<string
   return current as Record<string, unknown>
 }
 
-describe('external asset schema projection, budget and wait-form contract', () => {
+describe('runtime enum-label schema projection, budget and wait-form contract', () => {
   it('projects safe frozen enum-label views, bounds oversized schemas deterministically, and aligns wait-form schemas with the capabilities catalog projection', () => {
     const rawSchema = {
       type: 'object',

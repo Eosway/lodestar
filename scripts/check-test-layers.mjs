@@ -37,15 +37,11 @@ const manifest = loadManifest(root)
 assertValidManifest(manifest)
 const { PACKAGES, LAYER_ORDER } = getMatrix(manifest)
 
-/** 显式 external（非必需，不属任何 project、不计覆盖；允许条件 skip/realCapsetTest 仅在此清单内）。 */
+/** 显式 external（非必需，不属任何 project、不计覆盖；当前仅 spec 真实 capset-water 条件 skip 组；条件 skip/realCapsetTest 仅允许此清单）。 */
 const EXTERNAL_FILES = [
   {
-    path: 'apps/server/test/integration/external/runtime-enum-labels-assets.test.ts',
-    reason: '包含 1 条静态核心投影/预算/等待表单契约断言，非必需 external，不属任何 project、不计覆盖',
-  },
-  {
     path: 'packages/lodestar-spec/test/integration/external/input-schema-assets.test.ts',
-    reason: '真实 capset-water 外部资产条件 skip 组，纯函数 11 tests 已回 unit，资产组留 external/后续 eval',
+    reason: '当前仅存的显式 external：真实 capset-water 外部资产条件 skip 组（缺资产时条件 skip，不计覆盖；真实资产证据另需专门环境/卡）',
   },
 ]
 

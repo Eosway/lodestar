@@ -38,6 +38,14 @@
 
 <!-- d3-gates:release:end -->
 
+## D3 覆盖边界
+
+- D3 的测试相关步骤覆盖七包在 `scripts/d3-gates.manifest.json` 中登记的非空默认层（unit、contract-source、contract-artifact、integration；**并非每包四层均有**）以及 `eval:selftest`；D3 通过只表示这九条命令在候选提交上通过，不等于仓库所有测试层/外部项通过。
+- `pnpm run test:examples`（vue examples）保持显式层，不进 D3 九条；是否未来纳入按独立决策修改 manifest/模板/golden/CI。
+- explicit external 不在 D3：server external 原先的静态安全投影测试已迁入默认 `test:integration`；当前 explicit external 仅剩 spec 的真实 `capset-water` 资产条件 skip 组（依赖真实外部资产，缺资产时条件 skip，不得计作通过；真实资产证据需专门环境/卡；不将静态用例计入门禁）。
+- 显式 live runner（`tools/eval/selftest/runner.live.mjs`）仅由 `eval:selftest:live` 执行，缺 `MODEL_*` 环境时用例条件 skip；不在默认 D3；真实 L3/真实模型/外网不在 D3。
+- 需要默认覆盖的安全/行为不变量应放入上述默认层；外置项须由 owner 明确风险接受或另立卡纳入专门 CI，不得用 D3 绿代替。真实 `capset-water` 资产组残余与 conditions 保留，不宣称全覆盖。
+
 ## 本地聚合与修改
 
 - 本地开发聚合 `pnpm run test` = `test:unit → build → test:contract → test:integration`（不含 eval），不是固定门禁或发版门禁的替代。
