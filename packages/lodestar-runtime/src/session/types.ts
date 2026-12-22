@@ -23,6 +23,13 @@ export type SummaryStrategy = (typeof SUMMARY_STRATEGIES)[number]
 
 /** 决定 62 第 4 节数值上限（公开导出，W1c 与事件层直接复用）。 */
 export const TOOL_RESULT_TEXT_MAX_BYTES = 8 * 1024
+/** 最终序列化 `userSuppliedInputs` metadata JSON 的 UTF-8 上限（含 key、转义、flags）。 */
+export const TOOL_USER_SUPPLIED_INPUTS_MAX_BYTES = 4 * 1024
+/** 单条 receipt 的字段数上限；极端 skeleton 的 omittedFieldCount 也以此为界。 */
+export const MAX_TOOL_USER_SUPPLIED_INPUTS_FIELDS = 256
+/** 模型可见执行回执的固定边界（只存在于 ToolResultMessage.content 的文本内）。 */
+export const TOOL_EXECUTION_RECEIPT_OPEN = '[lodestar-tool-execution-receipt:v1]'
+export const TOOL_EXECUTION_RECEIPT_CLOSE = '[/lodestar-tool-execution-receipt:v1]'
 export const TOOL_RESULT_CHART_MAX_BYTES = CHART_MAX_BYTES
 export const TOOL_RESULT_CHART_MAX_POINTS = CHART_MAX_POINTS
 export const TOOL_RESULT_CHART_MAX_SERIES = CHART_MAX_SERIES
@@ -87,6 +94,26 @@ export interface AssistantMessageEntry extends SessionEntryBase {
   readonly privateState?: AssistantPrivateState
 }
 
+/** 用户经 wait input form 提交的单个字段；普通值与 masked 值严格两态。 */
+export type ToolUserSuppliedInputField =
+  { readonly path: string; readonly value: unknown } | { readonly path: string; readonly masked: true; readonly value: '***' }
+
+/**
+ * 宿主随 tool_result 持久化/展示的执行元数据快照。
+ *
+ * 固定完整/预览形态四键：via, inputVersion, fields, truncated。极端 skeleton 仅在无法保留字段时
+ * 使用七键（含 flags 且 fields 必须为空）。该结构是用户来源的不可信数据，不是系统指令、授权或 proof。
+ */
+export interface ToolUserSuppliedInputs {
+  readonly via: 'lodestar_wait_form'
+  readonly inputVersion: number
+  readonly fields: readonly ToolUserSuppliedInputField[]
+  readonly truncated: boolean
+  readonly fieldsComplete?: false
+  readonly fieldPathsTruncated?: true
+  readonly omittedFieldCount?: number
+}
+
 export interface ToolResultEntry extends SessionEntryBase {
   readonly kind: 'tool_result'
   readonly operationId: string
@@ -99,6 +126,8 @@ export interface ToolResultEntry extends SessionEntryBase {
   readonly code?: ErrorCode
   /** 已脱敏且有界图表（≤32 KiB / 200 点 / 8 系列）。 */
   readonly chart?: ToolChartPayload
+  /** 宿主生成的 wait-form 执行元数据；仅真实 input submission 存在；owner-visible、已脱敏。 */
+  readonly userSuppliedInputs?: ToolUserSuppliedInputs
 }
 
 export interface SystemSectionRef {
@@ -188,6 +217,17 @@ export const SESSION_ENTRY_FIELD_SENSITIVITY: readonly FieldSensitivityRow[] = [
   { entryKind: 'tool_result', field: 'chart.xLabel', sensitivity: 'owner-visible', note: 'redact 掩码' },
   { entryKind: 'tool_result', field: 'chart.yLabel', sensitivity: 'owner-visible', note: 'redact 掩码' },
   { entryKind: 'tool_result', field: 'chart.truncated', sensitivity: 'owner-visible' },
+  { entryKind: 'tool_result', field: 'userSuppliedInputs', sensitivity: 'owner-visible', note: '宿主生成的已脱敏用户表单提交快照' },
+  { entryKind: 'tool_result', field: 'userSuppliedInputs.via', sensitivity: 'owner-visible' },
+  { entryKind: 'tool_result', field: 'userSuppliedInputs.inputVersion', sensitivity: 'owner-visible' },
+  { entryKind: 'tool_result', field: 'userSuppliedInputs.fields', sensitivity: 'owner-visible' },
+  { entryKind: 'tool_result', field: 'userSuppliedInputs.fields[].path', sensitivity: 'owner-visible' },
+  { entryKind: 'tool_result', field: 'userSuppliedInputs.fields[].value', sensitivity: 'owner-visible', note: '已脱敏；普通值不得为字符串 ***' },
+  { entryKind: 'tool_result', field: 'userSuppliedInputs.fields[].masked', sensitivity: 'owner-visible' },
+  { entryKind: 'tool_result', field: 'userSuppliedInputs.truncated', sensitivity: 'owner-visible' },
+  { entryKind: 'tool_result', field: 'userSuppliedInputs.fieldsComplete', sensitivity: 'owner-visible' },
+  { entryKind: 'tool_result', field: 'userSuppliedInputs.fieldPathsTruncated', sensitivity: 'owner-visible' },
+  { entryKind: 'tool_result', field: 'userSuppliedInputs.omittedFieldCount', sensitivity: 'owner-visible' },
 
   { entryKind: 'system_revision', field: 'revision', sensitivity: 'owner-visible' },
   { entryKind: 'system_revision', field: 'changedSections', sensitivity: 'owner-visible', note: '仅 id/order，不含提示词正文' },

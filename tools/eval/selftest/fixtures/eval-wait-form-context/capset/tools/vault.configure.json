@@ -1,0 +1,36 @@
+{
+  "$schema": "https://eosway.dev/lodestar/schemas/tool.schema.json",
+  "name": "vault.configure",
+  "version": "0.1.0",
+  "title": "配置设备访问凭据",
+  "description": "为设备配置显示名称与访问口令。上游只确认成功，不回显记录、id、提交参数或口令。访问口令是 secret 字段。",
+  "kind": "business.command",
+  "granularity": "C2",
+  "domain": "vault",
+  "riskLevel": "R2",
+  "executionPlane": "backend",
+  "reversibility": "compensatable",
+  "permissions": ["device:write"],
+  "inputSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["deviceId", "displayName", "unlockCode"],
+    "properties": {
+      "deviceId": { "type": "string", "description": "设备业务标识。" },
+      "displayName": { "type": "string", "minLength": 1, "maxLength": 120, "description": "设备显示名称，必填。" },
+      "unlockCode": { "type": "string", "secret": true, "minLength": 4, "maxLength": 128, "title": "访问口令", "description": "合成测试敏感字段。" }
+    }
+  },
+  "outputSchema": { "type": "object", "required": ["error"], "properties": { "error": { "type": "integer" }, "msg": { "type": "string" } } },
+  "semantics": {
+    "effect": "保存设备显示名称与访问口令，上游只确认成功",
+    "requires": ["device:write"],
+    "postcondition": "敏感口令绝不进入模型可见上下文；普通显示名称由执行回执提供"
+  },
+  "confirmation": { "required": true, "card": "create", "ttlSeconds": 120, "summaryTemplate": "将配置设备：{{deviceId}}，名称={{displayName}}（口令脱敏）" },
+  "idempotency": { "required": true, "ttlSeconds": 86400 },
+  "timeoutMs": 10000,
+  "retry": { "maxAttempts": 0 },
+  "audit": { "logInput": true, "logOutput": true },
+  "ui": { "card": "kv", "title": "配置访问凭据" }
+}

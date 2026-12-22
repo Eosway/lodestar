@@ -1,3 +1,5 @@
+import { isSensitiveKey } from './internal/redact-key.js'
+
 /** 脱敏后的占位符：命中敏感键时整值替换，不看原值类型。 */
 const MASK = '***'
 
@@ -11,54 +13,6 @@ export const REDACT_MAX_BYTES = 8192
  * 这个管「键有多少」。32 个键足够回答「这条返回了什么形状」，又不会把宽表后端变成键名清单。
  */
 export const SUMMARY_MAX_KEYS = 32
-
-/**
- * 敏感词表：键名**切词后逐词等值**比对（不做裸子串匹配）。
- *
- * 为什么不再用子串：`sign` 会命中 `designId`、`assignee`、`signalName`，把真实业务字段
- * 打成 `***`——那是静默丢审计信息，比漏盖更糟。
- *
- * 命中本表仍不是终点：整键若带量词会被 `QUANTIFIER_WORDS` 否决（见下）。
- */
-const SENSITIVE_WORDS = new Set([
-  'token',
-  'tokens',
-  'password',
-  'passwd',
-  'pwd',
-  'pass',
-  'passphrase',
-  'secret',
-  'secrets',
-  'authorization',
-  'auth',
-  'cookie',
-  'session',
-  'apikey',
-  'credential',
-  'credentials',
-  'privatekey',
-  'ticket',
-  'sign',
-  'signature',
-])
-
-/**
- * 相邻词组合：`x-api-key` 切成 `x`+`api`+`key`、`privateKey` 切成 `private`+`key`，
- * 单看任一词都不在词表里，必须按「相邻两词」命中。
- */
-const SENSITIVE_PAIRS: ReadonlyArray<readonly [string, string]> = [
-  ['api', 'key'],
-  ['private', 'key'],
-]
-
-/**
- * 中文敏感词：中文没有 camelCase 与分隔符可切，直接按**子串**比对。
- *
- * 不会误伤英文：这些词全是汉字，`secretary`、`designId` 里不可能出现。
- * 副作用是 `notoken` 这类「中文键里嵌了英文词」的键不走这条（英文侧按词等值判定，见下）。
- */
-const SENSITIVE_CHINESE_PARTS = ['密码', '口令', '密钥', '秘钥', '私钥', '凭据', '凭证', '令牌']
 
 /** 手机号：保留前 3 后 4。 */
 const PHONE_PATTERN = /(?<!\d)1[3-9]\d{9}(?!\d)/g
@@ -155,50 +109,6 @@ function maskContextOf(options: RedactionMaskOptions): MaskContext {
   )
   const secretKeys = new Set((options.secretKeys ?? []).filter((key) => key.length > 0).map((key) => key.toLowerCase()))
   return { secretValues, secretKeys }
-}
-
-/**
- * 键名切词：先按 `_`/`-`/`.`/空白切段，再按 camelCase 边界切词，最后统一小写。
- *
- * `designId` → `design` + `id`；`x-api-key` → `x` + `api` + `key`；`APIKey` → `api` + `key`。
- */
-function splitKey(key: string): string[] {
-  return key
-    .split(/[_\-.\s]+/)
-    .flatMap((segment) => segment.split(/(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])/))
-    .filter((word) => word.length > 0)
-    .map((word) => word.toLowerCase())
-}
-
-/**
- * 量词：键里出现即说明它在描述**数量或配置**，不是在描述凭据本身。
- *
- * 否决是**整键**的，不是只否掉命中的那个词：`maxTokens` 里 `tokens` 仍然命中 `SENSITIVE_WORDS`，
- * 但整键返回不敏感——一个「令牌上限」不是令牌，排障时连配置值都读不到才是灾难。
- *
- * 按词**等值**比较，不做子串：`accountToken` 切出 `['account', 'token']`，`account` 不等于 `count`，
- * 所以它照旧打码。
- *
- * 已知代价：`token_limit`、`totalTokens`、`tokenUsage`、`maxTokenCount` 会一并解盖。这些都是量或配置；
- * 宁可在「值本身就是凭据、却偏偏取名叫 limit/count」这种不存在的命名上漏，也不新盖 `*Key`——
- * `idempotencyKey`、`partitionKey` 正是排障要看的字段，把它们打成 `***` 是拿一个缺陷换另一个。
- */
-const QUANTIFIER_WORDS = new Set(['max', 'min', 'count', 'total', 'length', 'size', 'limit', 'usage', 'num', 'number'])
-
-function isSensitiveKey(key: string): boolean {
-  const words = splitKey(key)
-
-  // 量词否决优先级最高，且整键生效。
-  if (words.some((word) => QUANTIFIER_WORDS.has(word))) return false
-
-  if (SENSITIVE_CHINESE_PARTS.some((part) => key.includes(part))) return true
-
-  if (words.some((word) => SENSITIVE_WORDS.has(word))) return true
-
-  return words.some((word, index) => {
-    const pair = SENSITIVE_PAIRS.find(([first]) => first === word)
-    return pair !== undefined && words[index + 1] === pair[1]
-  })
 }
 
 /**

@@ -13,6 +13,15 @@
 
 import { isDeepStrictEqual } from 'node:util'
 import { validateObservedFormAgainstDomains, validateWaitFormDomainsSpec } from './domains.mjs'
+import {
+  MASKED_INPUT_PLACEHOLDER,
+  WAIT_FORM_ECHO_CLOSE,
+  WAIT_FORM_ECHO_OPEN,
+  getPathValue,
+  getTrustedModelContextAudit,
+  isSafeModelContextPath,
+} from './model-context.mjs'
+import { fieldByPath, parseToolExecutionReceipt } from './tool-receipt.mjs'
 
 export const JUDGE_V2_SCHEMA_VERSION = 2
 export const OPERATION_TERMINAL_STATUSES = ['succeeded', 'failed', 'rejected', 'expired', 'cancelled']
@@ -150,7 +159,7 @@ export function validateJudgeExpectationV2(expectation) {
     add('$', 'expectation must be a JSON object')
     return { ok: false, issues }
   }
-  checkKeys(expectation, ['schemaVersion', 'runStatus', 'turns'], '$')
+  checkKeys(expectation, ['schemaVersion', 'runStatus', 'turns', 'modelContext'], '$')
   if (expectation.schemaVersion !== JUDGE_V2_SCHEMA_VERSION) {
     add('schemaVersion', `must be ${JUDGE_V2_SCHEMA_VERSION}, got ${JSON.stringify(expectation.schemaVersion)}`, 'unsupported_version')
   }
@@ -397,6 +406,115 @@ export function validateJudgeExpectationV2(expectation) {
     })
   })
 
+  if (hasOwn(expectation, 'modelContext')) {
+    const ctx = expectation.modelContext
+    const root = 'modelContext'
+    if (!isPlainObject(ctx)) add(root, 'must be an object')
+    else {
+      checkKeys(ctx, ['contract', 'receipts', 'submittedInputs', 'answerRequiredFacts'], root)
+      const contract = ctx.contract
+      if (contract !== 'tool_result_receipt_v1' && contract !== 'legacy_user_input_echo_v1')
+        add(`${root}.contract`, 'must be tool_result_receipt_v1 or legacy_user_input_echo_v1')
+      const listKey = contract === 'tool_result_receipt_v1' ? 'receipts' : 'submittedInputs'
+      const other = listKey === 'receipts' ? 'submittedInputs' : 'receipts'
+      if (hasOwn(ctx, other)) add(`${root}.${other}`, `not allowed with contract ${String(contract)}`)
+      const strings = []
+      const validateFields = (value, path) => {
+        if (!Array.isArray(value) || value.length === 0) {
+          add(path, 'must be a non-empty unique field path array')
+          return false
+        }
+        let ok = true
+        value.forEach((field, i) => {
+          if (typeof field !== 'string' || field.trim().length === 0) {
+            ok = false
+            add(`${path}[${i}]`, 'must be a non-empty field path')
+          } else if (!isSafeModelContextPath(field)) {
+            ok = false
+            add(`${path}[${i}]`, 'must not contain empty or prototype-polluting path segments (__proto__/prototype/constructor)')
+          }
+        })
+        if (ok && new Set(value).size !== value.length) add(path, 'must not contain duplicate field paths')
+        return ok
+      }
+      if (!Array.isArray(ctx[listKey]) || ctx[listKey].length === 0) add(`${root}.${listKey}`, 'must be a non-empty array')
+      else
+        ctx[listKey].forEach((spec, si) => {
+          const path = `${root}.${listKey}[${si}]`
+          if (!isPlainObject(spec)) {
+            add(path, 'must be an object')
+            return
+          }
+          checkKeys(
+            spec,
+            ['turnIndex', 'callIndex', 'waitIndex', 'visibleFields', 'maskedFields', 'sentinelFields', 'requireLaterTurnVisible', 'requireNoLegacyUserEcho'],
+            path
+          )
+          for (const k of ['turnIndex', 'callIndex', 'waitIndex'])
+            if (!Number.isInteger(spec[k]) || spec[k] < 0) add(`${path}.${k}`, 'must be a non-negative integer')
+          const visibleOk = validateFields(spec.visibleFields, `${path}.visibleFields`)
+          const masked = spec.maskedFields ?? []
+          const maskedOk = spec.maskedFields === undefined || (Array.isArray(masked) && masked.length === 0) || validateFields(masked, `${path}.maskedFields`)
+          if (visibleOk && maskedOk && spec.visibleFields.some((f) => masked.includes(f))) add(path, 'visibleFields and maskedFields must be disjoint')
+          if (spec.requireLaterTurnVisible !== undefined && typeof spec.requireLaterTurnVisible !== 'boolean')
+            add(`${path}.requireLaterTurnVisible`, 'must be boolean')
+          if (spec.requireNoLegacyUserEcho !== undefined && spec.requireNoLegacyUserEcho !== true)
+            add(`${path}.requireNoLegacyUserEcho`, 'must be true when present')
+          const turn = expectation.turns[spec.turnIndex],
+            call = turn?.calls?.[spec.callIndex]
+          if (!call) {
+            add(path, 'must reference existing turn/call')
+            return
+          }
+          if (spec.requireLaterTurnVisible === true && spec.turnIndex >= expectation.turns.length - 1)
+            add(`${path}.requireLaterTurnVisible`, 'requires a later turn')
+          const attempts = call.inputs.filter((input) => input.waitIndex === spec.waitIndex)
+          if (!attempts.length) {
+            add(path, 'must reference call.inputs waitIndex')
+            return
+          }
+          const values = attempts.at(-1).values
+          if (!isPlainObject(values)) return
+          if (visibleOk)
+            for (const field of spec.visibleFields) {
+              const value = getPathValue(values, field)
+              if (value === undefined) add(`${path}.visibleFields`, `field ${field} absent from expected values`)
+              if (value === MASKED_INPUT_PLACEHOLDER) add(`${path}.visibleFields`, `field ${field} cannot use masked placeholder`)
+              if (typeof value === 'string' && value !== MASKED_INPUT_PLACEHOLDER) strings.push(value)
+            }
+          if (maskedOk)
+            for (const field of masked) {
+              if (getPathValue(values, field) !== MASKED_INPUT_PLACEHOLDER) add(`${path}.maskedFields`, `field ${field} must use *** in inputs values`)
+              if (getPathValue(call.effectiveArgs, field) !== MASKED_INPUT_PLACEHOLDER)
+                add(`${path}.maskedFields`, `field ${field} must use *** in effectiveArgs`)
+              const provided = getPathValue(call.provided, field)
+              if (provided !== undefined && provided !== MASKED_INPUT_PLACEHOLDER)
+                add(`${path}.maskedFields`, `provided must not carry raw secret field ${field}`)
+            }
+          if (spec.sentinelFields !== undefined) {
+            if (validateFields(spec.sentinelFields, `${path}.sentinelFields`) && visibleOk) {
+              if (spec.sentinelFields.some((f) => !spec.visibleFields.includes(f))) add(`${path}.sentinelFields`, 'must be subset of visibleFields')
+              for (const f of spec.sentinelFields) {
+                const v = getPathValue(values, f)
+                if (typeof v !== 'string' || v.length < 8) add(`${path}.sentinelFields`, 'sentinel must be string length >= 8')
+              }
+            }
+          } else if (visibleOk && !spec.visibleFields.some((f) => typeof getPathValue(values, f) === 'string' && getPathValue(values, f).length >= 8))
+            add(`${path}.sentinelFields`, 'requires visible string sentinel length >= 8')
+        })
+      if (hasOwn(ctx, 'answerRequiredFacts')) {
+        const facts = ctx.answerRequiredFacts
+        const ok = Array.isArray(facts) && facts.length > 0
+        if (!ok) add(`${root}.answerRequiredFacts`, 'must be non-empty ordinary fact array')
+        else
+          for (const [i, fact] of facts.entries()) {
+            if (typeof fact !== 'string' || fact.trim().length === 0 || fact === MASKED_INPUT_PLACEHOLDER || !strings.some((s) => s.includes(fact))) {
+              add(`${root}.answerRequiredFacts[${i}]`, 'must be ordinary fact from expected visible value')
+            }
+          }
+      }
+    }
+  }
   return { ok: issues.length === 0, issues }
 }
 
@@ -464,6 +582,218 @@ function classifyRequest(request) {
   return method === 'GET' ? 'read' : HTTP_WRITE_METHODS.includes(method) ? 'write' : 'other'
 }
 
+function messageText(message) {
+  if (!isPlainObject(message)) return ''
+  if (typeof message.content === 'string') return message.content
+  if (!Array.isArray(message.content)) return ''
+  return message.content
+    .map((p) => (typeof p === 'string' ? p : isPlainObject(p) && typeof p.text === 'string' ? p.text : ''))
+    .filter(Boolean)
+    .join('\n')
+}
+
+/** Legacy v1 user echo parser；仅显式 legacy_user_input_echo_v1 作为正例，new contract 出现即 unexpected。 */
+export function parseWaitFormEchoMessage(message) {
+  if (!isPlainObject(message) || message.role !== 'user') return null
+  const lines = messageText(message).split('\n')
+  if (lines.length !== 3 || lines[0] !== WAIT_FORM_ECHO_OPEN || lines[2] !== WAIT_FORM_ECHO_CLOSE) return null
+  try {
+    const payload = JSON.parse(lines[1])
+    if (!isPlainObject(payload) || !Array.isArray(payload.submissions) || typeof payload.truncated !== 'boolean') return null
+    return { text: messageText(message), payload }
+  } catch {
+    return null
+  }
+}
+
+function toolResults(request) {
+  const msgs = Array.isArray(request?.messages) ? request.messages : []
+  const names = new Map()
+  for (const m of msgs) if (isPlainObject(m) && m.type === 'function_call' && typeof m.call_id === 'string') names.set(m.call_id, m.name)
+  const out = []
+  for (let index = 0; index < msgs.length; index += 1) {
+    const m = msgs[index]
+    if (!isPlainObject(m) || (m.type !== 'function_call_output' && m.role !== 'tool')) continue
+    const id = m.call_id ?? m.tool_call_id ?? null
+    let text
+    if (typeof m.output === 'string') text = m.output
+    else if (Array.isArray(m.output)) text = messageText({ content: m.output })
+    else if (Array.isArray(m.content)) text = messageText(m)
+    else if (typeof m.content === 'string') text = m.content
+    else text = m.output === undefined ? '' : JSON.stringify(m.output)
+    out.push({ toolCallId: id, toolName: m.name ?? names.get(id) ?? null, text })
+  }
+  return out
+}
+
+function receiptOutcome(request, spec, expected) {
+  const entries = toolResults(request)
+  const target = entries.find((e) => e.toolCallId === expected.toolCallId)
+  if (!target) {
+    for (const e of entries) {
+      const p = parseToolExecutionReceipt(e.text)
+      if (p.ok && p.receipt.toolCallId === expected.toolCallId) return { status: 'mismatch', reason: 'native_tool_call_id_mismatch' }
+    }
+    return { status: 'missing', reason: 'tool_result_missing' }
+  }
+  if (target.toolName !== null && target.toolName !== expected.toolName) return { status: 'mismatch', reason: 'native_tool_name_mismatch' }
+  const parsed = parseToolExecutionReceipt(target.text)
+  if (!parsed.ok) {
+    if (parsed.reason === 'missing_prefix') return { status: 'missing', reason: parsed.reason }
+    if (parsed.reason === 'user_supplied_inputs_after_result') return { status: 'not_before_result', reason: parsed.reason }
+    return { status: 'malformed', reason: parsed.reason }
+  }
+  const r = parsed.receipt
+  if (r.toolCallId !== expected.toolCallId) return { status: 'mismatch', reason: 'receipt_tool_call_id_mismatch' }
+  if (r.userSuppliedInputs.inputVersion !== expected.inputVersion) return { status: 'mismatch', reason: 'input_version_mismatch' }
+  if (r.result.status !== expected.status) return { status: 'mismatch', reason: 'result_status_mismatch' }
+  if (r.result.isError !== (expected.status !== 'succeeded')) return { status: 'mismatch', reason: 'result_is_error_mismatch' }
+  if (expected.truncated !== undefined && r.result.truncated !== expected.truncated) return { status: 'mismatch', reason: 'result_truncated_mismatch' }
+  for (const f of spec.visibleFields) {
+    const a = fieldByPath(r.userSuppliedInputs.fields, f),
+      v = getPathValue(expected.values, f)
+    if (!a || a.masked === true || !isDeepStrictEqual(a.value, v)) return { status: 'mismatch', reason: 'visible_field_mismatch' }
+  }
+  for (const f of spec.maskedFields ?? []) {
+    const a = fieldByPath(r.userSuppliedInputs.fields, f)
+    if (!a || a.masked !== true || a.value !== '***') return { status: 'mismatch', reason: 'masked_field_mismatch' }
+  }
+  return { status: 'matched', parsed }
+}
+
+function receiptAddFailure(status, reason, turn, call, waitIndex, addFailure) {
+  const code =
+    status === 'not_before_result'
+      ? 'tool_result.user_supplied_inputs_not_before_result'
+      : status === 'malformed'
+        ? 'tool_result.user_supplied_inputs_malformed'
+        : status === 'mismatch'
+          ? 'tool_result.user_supplied_inputs_mismatch'
+          : 'tool_result.user_supplied_inputs_missing'
+  addFailure(code, `turn ${turn} call ${call}: receipt contract failed (${reason})`, { turn, call, waitIndex, reason })
+}
+
+function checkModelContext({ expectation, trajectory, addFailure }) {
+  if (!hasOwn(expectation, 'modelContext')) return
+  const ctx = expectation.modelContext
+  const legacy = ctx.contract === 'legacy_user_input_echo_v1'
+  const requests = Array.isArray(trajectory.modelRequests) ? trajectory.modelRequests : []
+  const hasRequests = Array.isArray(trajectory.modelRequests)
+  let needsAudit = false
+  for (const spec of legacy ? ctx.submittedInputs : ctx.receipts) {
+    const call = expectation.turns[spec.turnIndex].calls[spec.callIndex]
+    const attempt = call.inputs.filter((i) => i.waitIndex === spec.waitIndex).at(-1)
+    const actualCall = (trajectory.turns?.[spec.turnIndex]?.entries ?? []).filter((e) => e.kind === 'assistant_message').flatMap((e) => e.toolCalls ?? [])[
+      spec.callIndex
+    ]
+    const ops = trajectory.turns?.[spec.turnIndex]?.operations ?? []
+    const op = ops.find((o) => o.toolCallId === (actualCall?.toolCallId ?? actualCall?.operationId)) ?? ops[spec.callIndex]
+    const entry = (trajectory.turns?.[spec.turnIndex]?.entries ?? []).find((e) => e.kind === 'tool_result' && e.operationId === op?.id)
+    const expected = {
+      values: attempt.values,
+      inputVersion: Number.isInteger(op?.inputVersion) ? op.inputVersion : attempt.inputVersion,
+      toolName: call.toolName,
+      toolCallId: actualCall?.toolCallId ?? actualCall?.operationId,
+      status: op?.status ?? call.operationStatus,
+      truncated: typeof entry?.truncated === 'boolean' ? entry.truncated : undefined,
+    }
+    const range = trajectory.turns?.[spec.turnIndex]?.modelRequestRange
+    const indexes = []
+    if (hasRequests) {
+      if (isPlainObject(range) && Number.isInteger(range.start) && Number.isInteger(range.end))
+        for (let i = range.start + 1; i < range.end; i += 1) indexes.push(i)
+      else for (let i = 0; i < requests.length; i += 1) indexes.push(i)
+    }
+    if (!legacy) {
+      let outcome = { status: 'missing', reason: 'no_model_request' }
+      for (const i of indexes) {
+        const o = receiptOutcome(requests[i], spec, expected)
+        if (o.status === 'matched' || outcome.status === 'missing') outcome = o
+        if (outcome.status === 'matched') break
+      }
+      if (outcome.status !== 'matched') receiptAddFailure(outcome.status, outcome.reason, spec.turnIndex, spec.callIndex, spec.waitIndex, addFailure)
+    } else {
+      let matched = false
+      for (const i of indexes) {
+        const msgs = Array.isArray(requests[i]?.messages) ? requests[i].messages : []
+        for (const msg of msgs) {
+          const echo = parseWaitFormEchoMessage(msg)
+          if (!echo) continue
+          for (const sub of echo.payload.submissions) {
+            if (sub.toolCallId !== expected.toolCallId || sub.toolName !== expected.toolName || sub.inputVersion !== expected.inputVersion) continue
+            if (
+              spec.visibleFields.every((f) => {
+                const a = fieldByPath(sub.fields, f)
+                return a && a.masked !== true && isDeepStrictEqual(a.value, getPathValue(expected.values, f))
+              })
+            )
+              matched = true
+          }
+        }
+      }
+      if (!matched)
+        addFailure('model.submitted_input_missing', `legacy turn ${spec.turnIndex} call ${spec.callIndex} user echo missing`, {
+          turn: spec.turnIndex,
+          call: spec.callIndex,
+        })
+    }
+    if (spec.requireLaterTurnVisible === true)
+      for (let t = spec.turnIndex + 1; t < expectation.turns.length; t += 1) {
+        const r = trajectory.turns?.[t]?.modelRequestRange
+        const req = isPlainObject(r) && hasRequests ? requests[r.start] : undefined
+        let retained = false
+        if (req && legacy)
+          retained = (req.messages ?? []).some((m) =>
+            parseWaitFormEchoMessage(m)?.payload.submissions.some(
+              (s) =>
+                s.toolCallId === expected.toolCallId &&
+                spec.visibleFields.every((f) => isDeepStrictEqual(fieldByPath(s.fields, f)?.value, getPathValue(expected.values, f)))
+            )
+          )
+        if (req && !legacy) retained = receiptOutcome(req, spec, expected).status === 'matched'
+        if (!retained)
+          addFailure(
+            legacy ? 'model.submitted_input_not_retained' : 'tool_result.user_supplied_inputs_not_retained',
+            `turn ${t} first request lost turn ${spec.turnIndex} submitted inputs`,
+            { turn: t, fromTurn: spec.turnIndex }
+          )
+      }
+    const sentinels =
+      spec.sentinelFields ??
+      spec.visibleFields.filter((f) => typeof getPathValue(expected.values, f) === 'string' && getPathValue(expected.values, f).length >= 8)
+    for (const f of sentinels) {
+      const s = getPathValue(expected.values, f)
+      if (typeof s !== 'string' || s === MASKED_INPUT_PLACEHOLDER) continue
+      if (requests.some((r) => (r.messages ?? []).some((m) => m.role === 'system' && messageText(m).includes(s))))
+        addFailure('model.submitted_input_in_system', `submitted sentinel field ${f} in system`, { turn: spec.turnIndex, call: spec.callIndex, field: f })
+    }
+    if ((spec.maskedFields ?? []).length) needsAudit = true
+  }
+  if (!legacy && requests.some((r) => (r.messages ?? []).some((m) => parseWaitFormEchoMessage(m) !== null)))
+    addFailure('model.unexpected_wait_form_echo', 'new receipt session must not emit legacy post-result user echo')
+  if (needsAudit) {
+    const audit = getTrustedModelContextAudit(trajectory.modelContextAudit)
+    if (audit === null || !audit.available || !hasRequests || audit.requestCount !== requests.length)
+      addFailure('model.raw_secret_audit_unavailable', 'trusted raw secret audit unavailable, tampered or request count mismatch; refusing to pass')
+    else if (audit.rawSecretLeakDetected || audit.rawSecretLeakCount > 0)
+      addFailure('model.submitted_secret_leaked', 'trusted sanitize-before raw hook detected secret canary in model request', {
+        rawSecretLeakDetected: true,
+        rawSecretLeakCount: audit.rawSecretLeakCount,
+      })
+  }
+  if (Array.isArray(ctx.answerRequiredFacts) && ctx.answerRequiredFacts.length) {
+    const turn = Math.max(expectation.turns.length - 1, 0)
+    const entries = trajectory.turns?.[turn]?.entries ?? []
+    const answer = entries.filter((e) => e.kind === 'assistant_message' && typeof e.text === 'string').at(-1)?.text ?? ''
+    for (const fact of ctx.answerRequiredFacts)
+      if (!answer.includes(fact))
+        addFailure('answer.missing_fact', `turn ${turn} final assistant answer missing required submitted ordinary fact`, {
+          turn,
+          requiredFacts: [...ctx.answerRequiredFacts],
+        })
+  }
+}
+
 /**
  * 对一条完整轨迹判分。
  *
@@ -507,6 +837,7 @@ export function judgeV2({ expectation, trajectory } = {}) {
     judgeTurn({ expectation, expectedTurn: expectedTurns[turnIndex], turn: observedTurns[turnIndex], turnIndex, addFailure, hasCode, stats })
   }
 
+  checkModelContext({ expectation, trajectory, addFailure })
   checkStubAggregate({ trajectory, addFailure, hasCode })
   return finish(failures, stats)
 }

@@ -52,6 +52,7 @@ import {
   createUserInputEntry,
   redactApprovalSummary,
   redactArguments,
+  serializeToolUserSuppliedInputs,
   summarizeOutput,
   toSessionEntryViews,
   validateEventPayload,
@@ -60,6 +61,7 @@ import {
   type RedactionMaskOptions,
   type SessionEntry,
   type SummaryEntry,
+  type ToolUserSuppliedInputs,
 } from '@eosway/lodestar-runtime'
 
 import { acquireDatabaseLock, type DbLock } from '../../db-lock.js'
@@ -91,6 +93,7 @@ import {
   sanitizeWaitForm,
 } from './helpers.js'
 import { ensureRuntimeSchema } from './schema.js'
+import { formatToolUserSuppliedInputs, validateToolUserSuppliedInputs, type ToolReceiptInputSubmission } from './tool-receipt.js'
 import type {
   AppendAuditInput,
   AppendSessionEntryOptions,
@@ -209,6 +212,7 @@ const ENTRY_VISIBLE_FIELDS = [
   'tool_is_error',
   'tool_code',
   'tool_chart',
+  'tool_user_supplied_inputs',
   'system_revision',
   'system_changed_sections',
   'system_tools_added',
@@ -408,6 +412,7 @@ interface EntryRow {
   tool_is_error: number | null
   tool_code: string | null
   tool_chart: string | null
+  tool_user_supplied_inputs: string | null
   system_revision: number | null
   system_changed_sections: string | null
   system_tools_added: string | null
@@ -748,6 +753,17 @@ function entryBase(row: EntryRow): { id: string; conversationId: string; seq: nu
   }
 }
 
+/** Stored receipt columns are immutable, already-redacted snapshots; malformed JSON/shape fails closed without raw echoes. */
+function parseStoredToolUserSuppliedInputs(raw: string): ToolUserSuppliedInputs {
+  try {
+    const parsed = JSON.parse(raw) as unknown
+    if (!validateToolUserSuppliedInputs(parsed)) throw new Error('invalid receipt')
+    return parsed
+  } catch {
+    throw new RuntimeStoreError('invalid_input', 'stored tool user-supplied inputs are invalid')
+  }
+}
+
 /** 公开视图路径使用的条目对象：永不读取内部表的任何列；summary/assistant 的私有字段缺省。 */
 function entryFromVisibleRow(row: EntryRow): SessionEntry {
   const base = entryBase(row)
@@ -769,6 +785,7 @@ function entryFromVisibleRow(row: EntryRow): SessionEntry {
         isError: row.tool_is_error === 1,
         ...(row.tool_code === null ? {} : { code: row.tool_code as ErrorCode }),
         ...(row.tool_chart === null ? {} : { chart: JSON.parse(row.tool_chart) as ToolChartPayload }),
+        ...(row.tool_user_supplied_inputs === null ? {} : { userSuppliedInputs: parseStoredToolUserSuppliedInputs(row.tool_user_supplied_inputs) }),
       }
     case 'system_revision': {
       const changedSections = parseJsonColumn<readonly { id: string; order: number }[]>(row.system_changed_sections) ?? []
@@ -3125,6 +3142,52 @@ class InternalStore implements RuntimeStore {
     return merged
   }
 
+  /**
+   * Whitelist-only receipt snapshot for one newly written tool_result. Runs inside the caller's write transaction.
+   * Reads only redacted input submissions + operation metadata; never reads values_internal/execution_args/
+   * args_summary/args_digest and never invokes a raw-redaction helper. Existing result text redaction is separate.
+   */
+  #readToolUserSuppliedInputsInWrite(actorId: string, runId: string, operationId: string): ToolUserSuppliedInputs | undefined {
+    try {
+      const op = this.#db.prepare('SELECT run_id, actor_id, input_version, secret_fields FROM runtime_operations WHERE id = ?').get(operationId) as unknown as
+        { run_id: string; actor_id: string; input_version: number; secret_fields: string | null } | undefined
+      if (op === undefined || op.run_id !== runId || op.actor_id !== actorId) throw new Error('invalid operation')
+      const inputVersion = Number(op.input_version)
+      if (!Number.isInteger(inputVersion) || inputVersion < 1) throw new Error('invalid version')
+      let secretPaths: string[] = []
+      if (op.secret_fields !== null) {
+        const rawSecret = JSON.parse(op.secret_fields) as unknown
+        if (!Array.isArray(rawSecret) || rawSecret.some((item) => typeof item !== 'string' || item.trim().length === 0))
+          throw new Error('invalid secret fields')
+        secretPaths = normalizeSecretPaths(rawSecret as string[])
+      }
+      const rows = this.#db
+        .prepare(
+          `SELECT s.input_version AS input_version, i.values_redacted AS values_redacted
+           FROM runtime_input_submissions s
+           JOIN runtime_waits w ON w.id = s.wait_id AND w.kind = 'input'
+           JOIN runtime_operation_inputs i ON i.operation_id = s.operation_id AND i.input_version = s.input_version
+           WHERE s.run_id = ? AND s.operation_id = ?
+           ORDER BY s.input_version ASC`
+        )
+        .all(runId, operationId) as unknown as Array<{ input_version: number; values_redacted: string }>
+      if (rows.length === 0) return undefined
+      const submissions: ToolReceiptInputSubmission[] = []
+      for (const row of rows) {
+        const version = Number(row.input_version)
+        if (!Number.isInteger(version) || version < 1 || typeof row.values_redacted !== 'string') throw new Error('invalid submission')
+        const valuesRedacted = JSON.parse(row.values_redacted) as unknown
+        if (!isPlainObject(valuesRedacted)) throw new Error('invalid redacted values')
+        submissions.push({ inputVersion: version, valuesRedacted })
+      }
+      const receipt = formatToolUserSuppliedInputs({ operationId, inputVersion, secretFieldPaths: secretPaths, submissions })
+      if (receipt === undefined || !validateToolUserSuppliedInputs(receipt)) throw new Error('invalid receipt')
+      return receipt
+    } catch {
+      throw new RuntimeStoreError('invalid_input', 'tool user-supplied inputs are invalid')
+    }
+  }
+
   // ------------------------------------------------------------------ session entries
 
   #appendEntryInWrite(actorId: string, draft: SessionEntryDraft, options?: AppendSessionEntryOptions): AppendSessionEntryResult {
@@ -3148,6 +3211,7 @@ class InternalStore implements RuntimeStore {
     // A-03：tool_result 条目必须关联到存在、同 run、同归属且已处于五个确定终态的操作，且状态一致；
     // unknown / ready / dispatching / awaiting_* 一律拒绝（§5.5 #3：unknown 不生成 ToolResultEntryView）。
     let toolRedaction: RedactionMaskOptions | undefined
+    let userSuppliedInputs: ToolUserSuppliedInputs | undefined
     if (draft.kind === 'tool_result') {
       requireId(draft.operationId, 'operationId')
       if (draft.syntheticFailure === true) {
@@ -3179,7 +3243,15 @@ class InternalStore implements RuntimeStore {
         if (ownerOp.status !== draft.status) {
           throw new RuntimeStoreError('invalid_input', 'tool_result.status must match the operation status', { operationId: draft.operationId })
         }
+        const existingResult = this.#db
+          .prepare("SELECT 1 AS found FROM runtime_session_entries WHERE run_id = ? AND kind = 'tool_result' AND tool_operation_id = ? LIMIT 1")
+          .get(ownerOp.run_id, draft.operationId) as unknown as { found: number } | undefined
+        if (existingResult !== undefined) {
+          throw new RuntimeStoreError('conflict', 'tool_result already exists for operation', { operationId: draft.operationId })
+        }
         toolRedaction = this.#operationRedaction(draft.operationId, options?.redaction, [draft.text, draft.chart])
+        // Receipt source is a separate whitelist read after ownership/terminal/status validation (not toolRedaction/raw).
+        userSuppliedInputs = this.#readToolUserSuppliedInputsInWrite(actorId, ownerOp.run_id, draft.operationId)
       }
     }
     const maxRow = this.#db
@@ -3223,6 +3295,7 @@ class InternalStore implements RuntimeStore {
             ...(draft.isError === undefined ? {} : { isError: draft.isError }),
             ...(draft.code === undefined ? {} : { code: draft.code }),
             ...(toolChart === undefined ? {} : { chart: toolChart }),
+            ...(userSuppliedInputs === undefined ? {} : { userSuppliedInputs }),
           },
           keyOnlyRedaction(effectiveRedaction)
         )
@@ -3283,6 +3356,7 @@ class InternalStore implements RuntimeStore {
       tool_is_error: null as number | null,
       tool_code: null as string | null,
       tool_chart: null as string | null,
+      tool_user_supplied_inputs: null as string | null,
       system_revision: null as number | null,
       system_changed_sections: null as string | null,
       system_tools_added: null as string | null,
@@ -3312,6 +3386,7 @@ class InternalStore implements RuntimeStore {
         cols.tool_is_error = entry.isError ? 1 : 0
         cols.tool_code = entry.code ?? null
         cols.tool_chart = entry.chart === undefined ? null : JSON.stringify(entry.chart)
+        cols.tool_user_supplied_inputs = entry.userSuppliedInputs === undefined ? null : serializeToolUserSuppliedInputs(entry.userSuppliedInputs)
         break
       case 'system_revision':
         cols.system_revision = entry.revision
@@ -3332,8 +3407,8 @@ class InternalStore implements RuntimeStore {
     try {
       this.#db
         .prepare(
-          `INSERT INTO runtime_session_entries (id, conversation_id, actor_id, seq, kind, created_at, run_id, user_text, assistant_text, assistant_tool_calls, tool_operation_id, tool_status, tool_text, tool_truncated, tool_is_error, tool_code, tool_chart, system_revision, system_changed_sections, system_tools_added, system_tools_removed, summary_id, summary_from_seq, summary_to_seq, summary_covers_count, summary_strategy, summary_generated_at, summary_model)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          `INSERT INTO runtime_session_entries (id, conversation_id, actor_id, seq, kind, created_at, run_id, user_text, assistant_text, assistant_tool_calls, tool_operation_id, tool_status, tool_text, tool_truncated, tool_is_error, tool_code, tool_chart, tool_user_supplied_inputs, system_revision, system_changed_sections, system_tools_added, system_tools_removed, summary_id, summary_from_seq, summary_to_seq, summary_covers_count, summary_strategy, summary_generated_at, summary_model)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           entry.id,
@@ -3353,6 +3428,7 @@ class InternalStore implements RuntimeStore {
           cols.tool_is_error,
           cols.tool_code,
           cols.tool_chart,
+          cols.tool_user_supplied_inputs,
           cols.system_revision,
           cols.system_changed_sections,
           cols.system_tools_added,

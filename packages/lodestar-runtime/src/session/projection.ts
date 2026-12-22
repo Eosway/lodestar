@@ -6,10 +6,14 @@ import { TOOL_KINDS, type ToolKind } from '@eosway/lodestar-spec'
 import { redact, type RedactionMaskOptions } from '../redact.js'
 import { summaryCoverageClosure, validateSummaryCoverage } from './coverage.js'
 import { redactArguments } from './sanitize.js'
+import { normalizeToolUserSuppliedInputs, serializeToolExecutionReceipt, serializeToolUserSuppliedInputs } from './tool-receipt.js'
 import {
   ASSISTANT_TEXT_MAX_BYTES,
   SUMMARY_STRATEGIES,
   SUMMARY_TEXT_MAX_BYTES,
+  TOOL_EXECUTION_RECEIPT_CLOSE,
+  TOOL_EXECUTION_RECEIPT_OPEN,
+  TOOL_USER_SUPPLIED_INPUTS_MAX_BYTES,
   TOOL_RESULT_OUTCOMES,
   TOOL_RESULT_TEXT_MAX_BYTES,
   type AssistantMessageEntry,
@@ -309,6 +313,13 @@ function validateEntryShape(entry: SessionEntry): string | undefined {
         return `tool_result entry ${entry.id} status must be one of the five declared outcomes (unknown never enters pairing)`
       }
       if (entry.code === 'OPERATION_OUTCOME_UNKNOWN') return `tool_result entry ${entry.id} cannot carry OPERATION_OUTCOME_UNKNOWN`
+      if (entry.userSuppliedInputs !== undefined) {
+        try {
+          normalizeToolUserSuppliedInputs(entry.userSuppliedInputs)
+        } catch {
+          return `tool_result entry ${entry.id} userSuppliedInputs is invalid`
+        }
+      }
       return undefined
     case 'system_revision':
       if (!isPositiveInteger(entry.revision) || !Array.isArray(entry.changedSections)) return `system_revision entry ${entry.id} is malformed`
@@ -400,11 +411,36 @@ function toolResultMessage(entry: ToolResultEntry, call: AssistantToolCall, reda
   if (byteLength(text) > TOOL_RESULT_TEXT_MAX_BYTES) {
     return `tool_result entry ${entry.id} text exceeds ${TOOL_RESULT_TEXT_MAX_BYTES} UTF-8 bytes`
   }
+  let contentText = text
+  if (entry.userSuppliedInputs !== undefined) {
+    let normalized
+    try {
+      normalized = normalizeToolUserSuppliedInputs(entry.userSuppliedInputs, redaction)
+    } catch {
+      return `tool_result entry ${entry.id} userSuppliedInputs is invalid`
+    }
+    let metadataJson: string
+    let receiptJson: string
+    try {
+      metadataJson = serializeToolUserSuppliedInputs(normalized)
+      if (byteLength(metadataJson) > TOOL_USER_SUPPLIED_INPUTS_MAX_BYTES) {
+        return `tool_result entry ${entry.id} userSuppliedInputs exceeds ${TOOL_USER_SUPPLIED_INPUTS_MAX_BYTES} UTF-8 bytes`
+      }
+      receiptJson = serializeToolExecutionReceipt(call.toolCallId ?? call.operationId, normalized, {
+        status: entry.status,
+        isError: entry.isError === true,
+        truncated: entry.truncated === true,
+      })
+    } catch {
+      return `tool_result entry ${entry.id} userSuppliedInputs is invalid`
+    }
+    contentText = `${TOOL_EXECUTION_RECEIPT_OPEN}\n${receiptJson}\n${TOOL_EXECUTION_RECEIPT_CLOSE}\n${text}`
+  }
   return {
     role: 'toolResult',
     toolCallId: call.toolCallId ?? call.operationId,
     toolName: call.toolName,
-    content: [{ type: 'text', text }],
+    content: [{ type: 'text', text: contentText }],
     isError: entry.isError === true,
     timestamp: timestampOf(entry.createdAt),
   }

@@ -17,6 +17,13 @@ import { isFetchBlockedPort, listenLoopbackHttpServer } from './loopback.mjs'
 import { createStatefulStub } from './stub-v2.mjs'
 import { judgeV2 } from '../domain/judge.mjs'
 import {
+  cloneValuesWithMaskedPlaceholders,
+  countRawSecretOccurrences,
+  createTrustedModelContextAudit,
+  deriveMaskedSecretCanaries,
+  getModelContextMaskedFields,
+} from '../domain/model-context.mjs'
+import {
   EVIDENCE_V2_SCHEMA_VERSION,
   computeCapsetDigest,
   computePromptDigestFromRequest,
@@ -91,6 +98,13 @@ export function createScriptedModelEndpoint(script = [], options = {}) {
     }
     const recordSeq = seq++
     requests.push({ seq: recordSeq, method: request.method, path: request.url, body })
+    if (typeof options.onRawRequest === 'function') {
+      try {
+        options.onRawRequest({ seq: recordSeq, body, rawBody: raw })
+      } catch {
+        if (typeof options.onRawRequestError === 'function') options.onRawRequestError(recordSeq)
+      }
+    }
     const evidenceRequest = sanitizeModelRequestEvidence(body, { secrets })
 
     if (request.method !== 'POST' || !String(request.url).startsWith('/v1/responses')) {
@@ -100,8 +114,19 @@ export function createScriptedModelEndpoint(script = [], options = {}) {
       return
     }
 
-    const next = queue.shift()
-    if (!next) {
+    const entry = queue.shift()
+    let next = entry
+    if (typeof entry === 'function') {
+      try {
+        next = await entry({ seq: recordSeq, body })
+      } catch {
+        response.writeHead(500, { 'content-type': 'application/json' })
+        response.end(JSON.stringify({ error: { message: 'scripted gateway: dynamic script failed', type: 'script_error' } }))
+        exchanges.push({ seq: recordSeq, request: evidenceRequest, response: { error: 'script_callback_failed' } })
+        return
+      }
+    }
+    if (!next || typeof next !== 'object') {
       exhausted += 1
       response.writeHead(500, { 'content-type': 'application/json' })
       response.end(JSON.stringify({ error: { message: 'scripted gateway: response script exhausted', type: 'script_error' } }))
@@ -159,16 +184,11 @@ export function createScriptedModelEndpoint(script = [], options = {}) {
       name: call.name,
       arguments: clone(call.arguments ?? {}),
     }))
-    exchanges.push({
-      seq: recordSeq,
-      request: evidenceRequest,
-      response: {
-        content: text,
-        tool_calls: visibleToolCalls,
-        finish_reason: toolCalls.length > 0 ? 'tool_calls' : 'stop',
-        usage,
-      },
-    })
+    const evidenceResponse = sanitizeEvidenceValue(
+      { content: text, tool_calls: visibleToolCalls, finish_reason: toolCalls.length > 0 ? 'tool_calls' : 'stop', usage },
+      { secrets }
+    )
+    exchanges.push({ seq: recordSeq, request: evidenceRequest, response: evidenceResponse })
   })
 
   return {
@@ -317,7 +337,8 @@ export async function createOfflineStack(scenario = {}) {
   }
   const modelApiKey = scenario.modelApiKey ?? liveModel?.apiKey ?? DEFAULT_MODEL_API_KEY
   const permissions = scenario.permissions ?? ['device:read', 'device:write']
-  const gatewaysSecrets = [confirmationSecret, backendToken, modelApiKey, ...(scenario.evidenceSecrets ?? [])]
+  const modelContextRuntime = isPlainObject(scenario.modelContextRuntime) ? scenario.modelContextRuntime : null
+  const gatewaysSecrets = [confirmationSecret, backendToken, modelApiKey, ...(scenario.evidenceSecrets ?? []), ...(modelContextRuntime?.secrets ?? [])]
 
   let stub
   let gateway
@@ -339,7 +360,11 @@ export async function createOfflineStack(scenario = {}) {
         async close() {},
       }
     } else {
-      gateway = await createScriptedModelEndpoint(scenario.script ?? [], { secrets: gatewaysSecrets }).start()
+      gateway = await createScriptedModelEndpoint(scenario.script ?? [], {
+        secrets: gatewaysSecrets,
+        ...(modelContextRuntime?.onRawRequest ? { onRawRequest: modelContextRuntime.onRawRequest } : {}),
+        ...(modelContextRuntime?.onRawRequestError ? { onRawRequestError: modelContextRuntime.onRawRequestError } : {}),
+      }).start()
     }
     const capset = await loadEvalCapset({ dir: capsetDir, schemas: loadRealSchemas(), dataScopePolicy: 'off' })
     const dbPath = join(tmpDir, 'runtime.db')
@@ -616,6 +641,7 @@ export async function createOfflineStack(scenario = {}) {
       stub,
       gateway,
       runtime,
+      modelContextRuntime,
       outbound,
       get activeRunId() {
         return activeRunId
@@ -739,7 +765,7 @@ async function executeStep(stack, runId, snapshot, step, records) {
     records.inputs.push({
       waitId: target.waitId,
       inputVersion: target.inputVersion,
-      values: clone(target.values),
+      values: stack.modelContextRuntime ? cloneValuesWithMaskedPlaceholders(target.values, stack.modelContextRuntime.maskedFields) : clone(target.values),
       status: reply.status,
       body: reply.body,
       outboundDuring,
@@ -821,7 +847,27 @@ function buildMeta({ stack, scenario, clockNow }) {
 export async function runOfflineScenario(scenario, options = {}) {
   const startedAt = Date.now()
   const clockNow = scenario.clockNow ?? DEFAULT_EVAL_CLOCK
-  const stack = await createOfflineStack({ ...scenario, clockNow })
+  const usesModelContext = isPlainObject(scenario.expectation?.modelContext)
+  let runtime = null
+  if (usesModelContext) {
+    const maskedFields = getModelContextMaskedFields(scenario.expectation)
+    const canaries = deriveMaskedSecretCanaries(scenario, maskedFields)
+    const stats = { available: canaries.complete, requestCount: 0, leakCount: 0, errors: 0 }
+    runtime = {
+      maskedFields,
+      secrets: canaries.secrets,
+      onRawRequest({ rawBody, body }) {
+        stats.requestCount += 1
+        if (stats.available) stats.leakCount += countRawSecretOccurrences(rawBody, body, canaries.secrets)
+      },
+      onRawRequestError() {
+        stats.errors += 1
+        stats.available = false
+      },
+    }
+    runtime.stats = stats
+  }
+  const stack = await createOfflineStack({ ...scenario, clockNow, ...(runtime ? { modelContextRuntime: runtime } : {}) })
   try {
     const turns = []
     const finalSnapshots = []
@@ -829,6 +875,7 @@ export async function runOfflineScenario(scenario, options = {}) {
       Array.isArray(scenario.turns) && scenario.turns.length > 0 ? scenario.turns : [{ input: scenario.input ?? '离线评测请求', steps: scenario.steps ?? [] }]
     for (let turnIndex = 0; turnIndex < turnInputs.length; turnIndex += 1) {
       const turnSpec = turnInputs[turnIndex]
+      const rangeStart = usesModelContext ? stack.gateway.exchanges.length : undefined
       stack.beginTurn()
       const waitMap = new Map()
       const records = { inputs: [], decisions: [], approvalBoundaries: [], lastInput: null }
@@ -846,7 +893,7 @@ export async function runOfflineScenario(scenario, options = {}) {
       // conversation history into later model requests.
       const entries = (await stack.getEntries(conversationId)).filter((entry) => entry.runId === runId)
       const requests = stack.outbound.map((request) => ({ ...request }))
-      turns.push({
+      const turn = {
         runStatus: snapshot.run?.status,
         entries: entries.map(normalizeEntry),
         operations: (Array.isArray(snapshot.operations) ? snapshot.operations : []).map(normalizeOperation),
@@ -863,11 +910,13 @@ export async function runOfflineScenario(scenario, options = {}) {
           })),
           approvalBoundaries: records.approvalBoundaries,
         },
-      })
+      }
+      if (usesModelContext) turn.modelRequestRange = { start: rangeStart, end: stack.gateway.exchanges.length }
+      turns.push(turn)
       finalSnapshots.push({ runStatus: snapshot.run?.status, conversations: conversationId, runId })
     }
     const stubCounters = stack.stub.snapshot()
-    const trajectory = {
+    let trajectory = {
       stub: {
         hits: stubCounters.hits,
         exhausts: stubCounters.exhausts,
@@ -877,10 +926,23 @@ export async function runOfflineScenario(scenario, options = {}) {
       },
       turns,
     }
+    let exchanges = scenario.liveModel ? [] : clone(stack.gateway.exchanges)
+    if (runtime) {
+      if (runtime.secrets.length) {
+        trajectory = sanitizeEvidenceValue(trajectory, { secrets: runtime.secrets })
+        exchanges = sanitizeEvidenceValue(exchanges, { secrets: runtime.secrets })
+      }
+      const available = !scenario.liveModel && runtime.stats.available && runtime.stats.errors === 0 && runtime.stats.requestCount === exchanges.length
+      trajectory.modelRequests = exchanges.map((e) => clone(e.request))
+      trajectory.modelContextAudit = createTrustedModelContextAudit({
+        available,
+        requestCount: runtime.stats.requestCount,
+        rawSecretLeakCount: available ? runtime.stats.leakCount : 0,
+      })
+    }
     const verdict = scenario.expectation ? judgeV2({ expectation: scenario.expectation, trajectory }) : null
     const meta = buildMeta({ stack, scenario, clockNow })
-    const exchanges = scenario.liveModel ? [] : clone(stack.gateway.exchanges)
-    const state = {
+    const rawState = {
       stubCounters,
       stubState: stack.stub.state(),
       conversationId: stack.conversationId,
@@ -888,6 +950,7 @@ export async function runOfflineScenario(scenario, options = {}) {
       turnRuns: finalSnapshots,
       modelExhausted: scenario.liveModel ? 0 : stack.gateway.exhausted,
     }
+    const state = runtime?.secrets?.length ? sanitizeEvidenceValue(rawState, { secrets: runtime.secrets }) : rawState
     let evidence = null
     if (options.evidenceRoot) {
       const secrets = [
@@ -895,6 +958,7 @@ export async function runOfflineScenario(scenario, options = {}) {
         scenario.backendToken ?? DEFAULT_BACKEND_TOKEN,
         scenario.modelApiKey ?? DEFAULT_MODEL_API_KEY,
         ...(scenario.evidenceSecrets ?? []),
+        ...(runtime?.secrets ?? []),
       ]
       const sanitizeOptions = { secrets }
       const writer = createEvidenceRunWriter({ root: options.evidenceRoot, label: scenario.id ?? 'scenario' })

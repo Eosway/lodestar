@@ -1,0 +1,88 @@
+{
+  "schemaVersion": 2,
+  "id": "d-context-multiturn",
+  "group": "D",
+  "layer": "l2",
+  "fixture": "wait-context",
+  "turns": [
+    {
+      "input": "帮我新增一台设备，序列号是 SN-WFC-200。",
+      "actions": [
+        { "on": "pendingInput", "values": { "type": 1, "state": 1, "description": "WFC-FORM-ONLY-8246" } },
+        { "on": "pendingApproval", "decision": "approve" }
+      ]
+    },
+    { "input": "再查一下刚才新增的设备，确认它的名称。" }
+  ],
+  "expectation": {
+    "schemaVersion": 2,
+    "runStatus": "completed",
+    "turns": [
+      {
+        "runStatus": "completed",
+        "calls": [
+          {
+            "toolName": "device.add",
+            "toolKind": "business.command",
+            "provided": { "sn": "SN-WFC-200" },
+            "effectiveArgs": { "sn": "SN-WFC-200", "type": 1, "state": 1, "description": "WFC-FORM-ONLY-8246" },
+            "operationStatus": "succeeded",
+            "outbound": true,
+            "request": { "method": "POST", "path": "/device/add" },
+            "verify": { "method": "GET", "path": "/device?current=1&pageSize=20&sn=SN-WFC-200" },
+            "waitForms": [
+              {
+                "missing": ["type", "state", "description"],
+                "domains": {
+                  "type": { "type": "integer", "enum": [1, 2, 4, 5, 6] },
+                  "state": { "type": "integer", "enum": [0, 1] },
+                  "description": { "type": "string", "minLength": 1, "maxLength": 255 }
+                }
+              }
+            ],
+            "inputs": [
+              {
+                "waitIndex": 0,
+                "inputVersion": 1,
+                "values": { "type": 1, "state": 1, "description": "WFC-FORM-ONLY-8246" },
+                "status": 201,
+                "operationStatus": "awaiting_approval"
+              }
+            ],
+            "approval": { "decision": "approve", "toolKind": "business.command", "riskLevel": "R2" }
+          }
+        ]
+      },
+      {
+        "runStatus": "completed",
+        "calls": [
+          {
+            "toolName": "device.list",
+            "toolKind": "business.query",
+            "provided": { "description": "WFC-FORM-ONLY-8246", "current": 1, "pageSize": 20 },
+            "effectiveArgs": { "description": "WFC-FORM-ONLY-8246", "current": 1, "pageSize": 20 },
+            "operationStatus": "succeeded",
+            "outbound": true,
+            "request": { "method": "GET", "path": "/device" }
+          }
+        ]
+      }
+    ],
+    "modelContext": {
+      "contract": "tool_result_receipt_v1",
+      "receipts": [
+        {
+          "turnIndex": 0,
+          "callIndex": 0,
+          "waitIndex": 0,
+          "visibleFields": ["type", "state", "description"],
+          "sentinelFields": ["description"],
+          "maskedFields": [],
+          "requireLaterTurnVisible": true,
+          "requireNoLegacyUserEcho": true
+        }
+      ],
+      "answerRequiredFacts": ["WFC-FORM-ONLY-8246"]
+    }
+  }
+}

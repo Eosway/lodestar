@@ -123,7 +123,8 @@
       "test/integration/driver-progress.test.ts",
       "test/integration/governance-boundary-host-routing.test.ts",
       "test/integration/governance-boundary-approval-dispatch.test.ts",
-      "test/unit/session/projection.test.ts"
+      "test/unit/session/projection.test.ts",
+      "test/unit/session/receipt-provider-wire.test.ts"
     ]
   },
   "symbols": [

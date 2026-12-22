@@ -1,0 +1,15 @@
+{
+  "$schema": "https://eosway.dev/lodestar/schemas/capset.schema.json",
+  "name": "eval-wait-form-context-device",
+  "version": "0.1.0",
+  "instance": "offline",
+  "requiresKernel": ">=0.0.0",
+  "description": "v43b wait-form receipt generic device capability set.",
+  "sources": {
+    "deviceList": { "method": "GET", "path": "/device", "dataScope": "global" },
+    "deviceAdd": { "method": "POST", "path": "/device/add", "dataScope": "global" },
+    "vaultConfigure": { "method": "POST", "path": "/vault/configure", "dataScope": "global" },
+    "noteStore": { "method": "POST", "path": "/note/store", "dataScope": "global" }
+  },
+  "capabilities": { "supported": ["device.list", "device.add", "vault.configure", "note.store"] }
+}

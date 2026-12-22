@@ -1,0 +1,12 @@
+{
+  "$schema": "https://eosway.dev/lodestar/schemas/binding.schema.json",
+  "tool": "device.add",
+  "request": {
+    "type": "http",
+    "method": "POST",
+    "path": "/device/add",
+    "body": { "sn": "$.sn", "type": "$.type", "state": "$.state", "description": "$.description" },
+    "successWhen": { "path": "$.error", "equals": 0 }
+  },
+  "verify": { "tool": "device.list", "args": { "sn": "$.sn", "current": 1, "pageSize": 20 }, "expect": { "path": "$.result.list[*].sn", "notEmpty": true } }
+}

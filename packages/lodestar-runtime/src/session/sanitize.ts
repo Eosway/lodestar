@@ -3,6 +3,7 @@ import { Buffer } from 'node:buffer'
 import { ERROR_CODES, TOOL_KINDS, UI_CHART_KINDS, type ErrorCode, type ToolChartPayload, type ToolKind } from '@eosway/lodestar-spec'
 
 import { redact, type RedactionMaskOptions } from '../redact.js'
+import { normalizeToolUserSuppliedInputs } from './tool-receipt.js'
 import { CHART_MAX_POINT_CHARS } from '../exec/chart.js'
 import { validateSummaryCoverage } from './coverage.js'
 import {
@@ -30,6 +31,7 @@ import {
   type SystemSectionRef,
   type ToolResultEntry,
   type ToolResultOutcome,
+  type ToolUserSuppliedInputs,
   type UserInputEntry,
 } from './types.js'
 import type { SessionEntryView, AssistantToolCallView } from '@eosway/lodestar-spec'
@@ -402,6 +404,7 @@ export interface ToolResultEntryInput {
   readonly isError?: boolean
   readonly code?: ErrorCode
   readonly chart?: ToolChartPayload
+  readonly userSuppliedInputs?: ToolUserSuppliedInputs
 }
 
 function assertCodeAllowed(code: ErrorCode | undefined): void {
@@ -425,6 +428,7 @@ export function createToolResultEntry(input: ToolResultEntryInput, options?: Red
   const sanitizedText = sanitizeToolResultText(input.text, options)
   const chart = input.chart === undefined ? undefined : sanitizeToolChart(input.chart, options)
   const chartDropped = input.chart !== undefined && chart === undefined
+  const userSuppliedInputs = input.userSuppliedInputs === undefined ? undefined : normalizeToolUserSuppliedInputs(input.userSuppliedInputs, options)
   return {
     ...base,
     kind: 'tool_result',
@@ -435,6 +439,7 @@ export function createToolResultEntry(input: ToolResultEntryInput, options?: Red
     isError: input.isError ?? input.status !== 'succeeded',
     ...(input.code === undefined ? {} : { code: input.code }),
     ...(chart === undefined ? {} : { chart }),
+    ...(userSuppliedInputs === undefined ? {} : { userSuppliedInputs }),
   }
 }
 
@@ -603,6 +608,7 @@ export function toSessionEntryView(entry: SessionEntry, options?: RedactionMaskO
       const sanitized = sanitizeToolResultText(entry.text, options)
       const chart = entry.chart === undefined ? undefined : sanitizeToolChart(entry.chart, options)
       const chartDropped = entry.chart !== undefined && chart === undefined
+      const userSuppliedInputs = entry.userSuppliedInputs === undefined ? undefined : normalizeToolUserSuppliedInputs(entry.userSuppliedInputs, options)
       return {
         ...base,
         kind: 'tool_result',
@@ -613,6 +619,7 @@ export function toSessionEntryView(entry: SessionEntry, options?: RedactionMaskO
         isError: entry.isError === true,
         ...(entry.code === undefined ? {} : { code: entry.code }),
         ...(chart === undefined ? {} : { chart }),
+        ...(userSuppliedInputs === undefined ? {} : { userSuppliedInputs }),
       } as unknown as SessionEntryView
     }
     case 'system_revision': {

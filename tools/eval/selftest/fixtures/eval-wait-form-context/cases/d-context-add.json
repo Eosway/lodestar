@@ -1,0 +1,72 @@
+{
+  "schemaVersion": 2,
+  "id": "d-context-add",
+  "group": "D",
+  "layer": "l2",
+  "fixture": "wait-context",
+  "turns": [
+    {
+      "input": "帮我新增一台设备，序列号是 SN-WFC-100。",
+      "actions": [
+        { "on": "pendingInput", "values": { "type": 1, "state": 1, "description": "WFC-FORM-ONLY-7391" } },
+        { "on": "pendingApproval", "decision": "approve" }
+      ]
+    }
+  ],
+  "expectation": {
+    "schemaVersion": 2,
+    "runStatus": "completed",
+    "turns": [
+      {
+        "runStatus": "completed",
+        "calls": [
+          {
+            "toolName": "device.add",
+            "toolKind": "business.command",
+            "provided": { "sn": "SN-WFC-100" },
+            "effectiveArgs": { "sn": "SN-WFC-100", "type": 1, "state": 1, "description": "WFC-FORM-ONLY-7391" },
+            "operationStatus": "succeeded",
+            "outbound": true,
+            "request": { "method": "POST", "path": "/device/add" },
+            "verify": { "method": "GET", "path": "/device?current=1&pageSize=20&sn=SN-WFC-100" },
+            "waitForms": [
+              {
+                "missing": ["type", "state", "description"],
+                "domains": {
+                  "type": { "type": "integer", "enum": [1, 2, 4, 5, 6] },
+                  "state": { "type": "integer", "enum": [0, 1] },
+                  "description": { "type": "string", "minLength": 1, "maxLength": 255 }
+                }
+              }
+            ],
+            "inputs": [
+              {
+                "waitIndex": 0,
+                "inputVersion": 1,
+                "values": { "type": 1, "state": 1, "description": "WFC-FORM-ONLY-7391" },
+                "status": 201,
+                "operationStatus": "awaiting_approval"
+              }
+            ],
+            "approval": { "decision": "approve", "toolKind": "business.command", "riskLevel": "R2" }
+          }
+        ]
+      }
+    ],
+    "modelContext": {
+      "contract": "tool_result_receipt_v1",
+      "receipts": [
+        {
+          "turnIndex": 0,
+          "callIndex": 0,
+          "waitIndex": 0,
+          "visibleFields": ["type", "state", "description"],
+          "sentinelFields": ["description"],
+          "maskedFields": [],
+          "requireNoLegacyUserEcho": true
+        }
+      ],
+      "answerRequiredFacts": ["WFC-FORM-ONLY-7391"]
+    }
+  }
+}

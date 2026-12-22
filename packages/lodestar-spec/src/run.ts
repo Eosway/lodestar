@@ -358,6 +358,26 @@ export interface AssistantToolCallView {
   readonly arguments: Readonly<Record<string, unknown>>
 }
 
+/** 用户经 wait input form 提交的单个字段；普通值与 masked 值严格两态。 */
+export type ToolUserSuppliedInputFieldView =
+  { readonly path: string; readonly value: unknown } | { readonly path: string; readonly masked: true; readonly value: '***' }
+
+/**
+ * `tool_result` 的宿主执行元数据快照（owner-visible、已脱敏）。
+ *
+ * 固定四键完整/预览：via/inputVersion/fields/truncated；极端 skeleton 才带三个降级 flags 且 fields 暂空。
+ * 它属于用户来源的不可信数据，不是系统指令、授权、批准、确认或 proof。
+ */
+export interface ToolUserSuppliedInputsView {
+  readonly via: 'lodestar_wait_form'
+  readonly inputVersion: number
+  readonly fields: readonly ToolUserSuppliedInputFieldView[]
+  readonly truncated: boolean
+  readonly fieldsComplete?: false
+  readonly fieldPathsTruncated?: true
+  readonly omittedFieldCount?: number
+}
+
 export interface UserInputEntryView extends SessionEntryViewBase {
   readonly kind: 'user_input'
   readonly text: string
@@ -387,6 +407,8 @@ export interface ToolResultEntryView extends SessionEntryViewBase {
   readonly code?: ErrorCode
   /** 有界图表投影（若操作成功且资产声明 ui.chart）。 */
   readonly chart?: ToolChartPayload
+  /** 宿主生成的 wait-form 提交快照；无 input submission 时缺省；仅 owner-visible、已脱敏。 */
+  readonly userSuppliedInputs?: ToolUserSuppliedInputsView
 }
 
 export interface SystemRevisionEntryView extends SessionEntryViewBase {

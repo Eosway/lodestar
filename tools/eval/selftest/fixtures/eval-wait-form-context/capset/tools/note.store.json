@@ -1,0 +1,36 @@
+{
+  "$schema": "https://eosway.dev/lodestar/schemas/tool.schema.json",
+  "name": "note.store",
+  "version": "0.1.0",
+  "title": "保存说明",
+  "description": "保存一条说明记录，写入 noteId、标题与正文。上游只确认成功，不回显记录或字段。",
+  "kind": "business.command",
+  "granularity": "C2",
+  "domain": "note",
+  "riskLevel": "R2",
+  "executionPlane": "backend",
+  "reversibility": "compensatable",
+  "permissions": ["device:write"],
+  "inputSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["noteId", "title", "body"],
+    "properties": {
+      "noteId": { "type": "string", "description": "说明业务标识。" },
+      "title": { "type": "string", "minLength": 1, "maxLength": 255, "description": "说明标题。" },
+      "body": { "type": "string", "minLength": 1, "maxLength": 100000, "description": "说明正文，可以是较长文本。" }
+    }
+  },
+  "outputSchema": { "type": "object", "required": ["error"], "properties": { "error": { "type": "integer" }, "msg": { "type": "string" } } },
+  "semantics": {
+    "effect": "保存说明记录，上游只确认成功、不回显字段",
+    "requires": ["device:write"],
+    "postcondition": "提交字段经有界脱敏执行回执进入模型上下文"
+  },
+  "confirmation": { "required": true, "card": "create", "ttlSeconds": 120, "summaryTemplate": "保存说明：{{noteId}}，标题={{title}}" },
+  "idempotency": { "required": true, "ttlSeconds": 86400 },
+  "timeoutMs": 10000,
+  "retry": { "maxAttempts": 0 },
+  "audit": { "logInput": true, "logOutput": true },
+  "ui": { "card": "kv", "title": "保存说明" }
+}

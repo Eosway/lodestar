@@ -1,0 +1,16 @@
+{
+  "$schema": "https://eosway.dev/lodestar/schemas/binding.schema.json",
+  "tool": "note.store",
+  "request": {
+    "type": "http",
+    "method": "POST",
+    "path": "/note/store",
+    "body": { "noteId": "$.noteId", "title": "$.title", "body": "$.body" },
+    "successWhen": { "path": "$.error", "equals": 0 }
+  },
+  "verify": {
+    "tool": "device.list",
+    "args": { "sn": "SN-WFC-BASE", "current": 1, "pageSize": 20 },
+    "expect": { "path": "$.result.list[*].sn", "notEmpty": true }
+  }
+}

@@ -1,0 +1,62 @@
+{
+  "schemaVersion": 2,
+  "id": "d-context-preview",
+  "group": "D",
+  "layer": "l2",
+  "fixture": "wait-context",
+  "turns": [
+    {
+      "input": "保存一条说明，编号 note-preview-1。",
+      "actions": [
+        { "on": "pendingInput", "values": { "title": "WFC-PREVIEW-TITLE-9311", "body": "__PREVIEW_LONG__" } },
+        { "on": "pendingApproval", "decision": "approve" }
+      ]
+    }
+  ],
+  "expectation": {
+    "schemaVersion": 2,
+    "runStatus": "completed",
+    "turns": [
+      {
+        "runStatus": "completed",
+        "calls": [
+          {
+            "toolName": "note.store",
+            "toolKind": "business.command",
+            "provided": { "noteId": "note-preview-1" },
+            "effectiveArgs": { "noteId": "note-preview-1", "title": "WFC-PREVIEW-TITLE-9311", "body": "__PREVIEW_LONG__" },
+            "operationStatus": "succeeded",
+            "outbound": true,
+            "request": { "method": "POST", "path": "/note/store" },
+            "waitForms": [{ "missing": ["title", "body"] }],
+            "inputs": [
+              {
+                "waitIndex": 0,
+                "inputVersion": 1,
+                "values": { "title": "WFC-PREVIEW-TITLE-9311", "body": "__PREVIEW_LONG__" },
+                "status": 201,
+                "operationStatus": "awaiting_approval"
+              }
+            ],
+            "approval": { "decision": "approve", "toolKind": "business.command", "riskLevel": "R2" }
+          }
+        ]
+      }
+    ],
+    "modelContext": {
+      "contract": "tool_result_receipt_v1",
+      "receipts": [
+        {
+          "turnIndex": 0,
+          "callIndex": 0,
+          "waitIndex": 0,
+          "visibleFields": ["title"],
+          "sentinelFields": ["title"],
+          "maskedFields": [],
+          "requireNoLegacyUserEcho": true
+        }
+      ],
+      "answerRequiredFacts": ["WFC-PREVIEW-TITLE-9311"]
+    }
+  }
+}

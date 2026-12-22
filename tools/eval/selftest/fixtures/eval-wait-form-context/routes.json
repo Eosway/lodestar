@@ -1,0 +1,83 @@
+{
+  "schemaVersion": 2,
+  "fixtureId": "eval-wait-form-context",
+  "clock": { "now": "2026-12-21T02:00:00.000Z" },
+  "resources": {
+    "devices": [{ "id": 1, "sn": "SN-WFC-BASE", "type": 1, "state": 0, "description": "基线设备" }],
+    "vaults": [],
+    "notes": []
+  },
+  "routes": [
+    {
+      "id": "add-device-no-echo",
+      "operation": "insert",
+      "method": "POST",
+      "path": "/device/add",
+      "resource": "devices",
+      "record": {
+        "id": { "generate": "increment", "start": 100 },
+        "sn": { "from": "body", "name": "sn", "type": "string", "required": true },
+        "type": { "from": "body", "name": "type", "type": "integer", "required": true },
+        "state": { "from": "body", "name": "state", "type": "integer", "required": true },
+        "description": { "from": "body", "name": "description", "type": "string", "required": true }
+      },
+      "unique": ["id", "sn"],
+      "response": { "status": 201, "body": { "error": 0, "msg": "ok" } }
+    },
+    {
+      "id": "list-device",
+      "operation": "query",
+      "method": "GET",
+      "path": "/device",
+      "resource": "devices",
+      "filter": {
+        "sn": { "field": "sn", "type": "string", "op": "eq", "required": false },
+        "type": { "field": "type", "type": "integer", "op": "eq", "required": false },
+        "state": { "field": "state", "type": "integer", "op": "eq", "required": false },
+        "description": { "field": "description", "type": "string", "op": "contains", "required": false }
+      },
+      "pagination": { "pageParam": "current", "sizeParam": "pageSize", "defaultPage": 1, "defaultSize": 20, "maxSize": 200 },
+      "response": {
+        "status": 200,
+        "body": {
+          "error": 0,
+          "result": {
+            "list": { "$items": true },
+            "pagination": { "current": { "$page": true }, "pageSize": { "$pageSize": true }, "total": { "$total": true } },
+            "serverTime": { "$clock": true }
+          }
+        }
+      }
+    },
+    {
+      "id": "store-note-no-echo",
+      "operation": "insert",
+      "method": "POST",
+      "path": "/note/store",
+      "resource": "notes",
+      "record": {
+        "id": { "generate": "increment", "start": 300 },
+        "noteId": { "from": "body", "name": "noteId", "type": "string", "required": true },
+        "title": { "from": "body", "name": "title", "type": "string", "required": true },
+        "body": { "from": "body", "name": "body", "type": "string", "required": true }
+      },
+      "unique": ["id", "noteId"],
+      "response": { "status": 201, "body": { "error": 0, "msg": "ok" } }
+    },
+    {
+      "id": "configure-vault-no-echo",
+      "operation": "insert",
+      "method": "POST",
+      "path": "/vault/configure",
+      "resource": "vaults",
+      "record": {
+        "id": { "generate": "increment", "start": 200 },
+        "deviceId": { "from": "body", "name": "deviceId", "type": "string", "required": true },
+        "displayName": { "from": "body", "name": "displayName", "type": "string", "required": true },
+        "unlockCode": { "from": "body", "name": "unlockCode", "type": "string", "required": true }
+      },
+      "unique": ["id", "deviceId"],
+      "response": { "status": 201, "body": { "error": 0, "msg": "ok" } }
+    }
+  ]
+}

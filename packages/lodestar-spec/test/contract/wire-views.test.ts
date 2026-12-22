@@ -174,6 +174,48 @@ describe('run, operation and session views', () => {
     const badUnknown: spec.OperationOutcome = { kind: 'unknown', outbound: true, reason: 'business_rejected' }
     expect(badUnknown.kind).toBe('unknown')
   })
+
+  it('adds optional owner-visible userSuppliedInputs to tool_result views without adding a kind', () => {
+    const inputs: spec.ToolUserSuppliedInputsView = {
+      via: 'lodestar_wait_form',
+      inputVersion: 2,
+      fields: [
+        { path: 'deviceId', value: 'd1' },
+        { path: 'token', masked: true, value: '***' },
+      ],
+      truncated: false,
+    }
+    const view: spec.ToolResultEntryView = {
+      id: 'e3',
+      conversationId: 'conv_1',
+      runId: 'run_1',
+      seq: 3,
+      createdAt: AT,
+      kind: 'tool_result',
+      operationId: 'op_1',
+      status: 'succeeded',
+      text: '{"ok":true}',
+      truncated: false,
+      isError: false,
+      userSuppliedInputs: inputs,
+    }
+    expect(view.kind).toBe('tool_result')
+    expect(view.userSuppliedInputs).toEqual(inputs)
+    expect(spec.SESSION_ENTRY_VIEW_KINDS).toEqual(['user_input', 'assistant_message', 'tool_result', 'system_revision', 'summary'])
+    const legacy: spec.ToolResultEntryView = {
+      id: 'e4',
+      conversationId: 'conv_1',
+      seq: 4,
+      createdAt: AT,
+      kind: 'tool_result',
+      operationId: 'op_1',
+      status: 'succeeded',
+      text: 'ok',
+      truncated: false,
+      isError: false,
+    }
+    expect('userSuppliedInputs' in legacy).toBe(false)
+  })
 })
 
 describe('persistent events and transient frames', () => {

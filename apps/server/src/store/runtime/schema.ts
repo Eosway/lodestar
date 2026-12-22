@@ -392,6 +392,7 @@ export const RUNTIME_SCHEMA_SQL = `
     tool_is_error INTEGER CHECK (tool_is_error IS NULL OR tool_is_error IN (0, 1)),
     tool_code TEXT,
     tool_chart TEXT,
+    tool_user_supplied_inputs TEXT,
     system_revision INTEGER,
     system_changed_sections TEXT,
     system_tools_added TEXT,
@@ -660,5 +661,8 @@ export function ensureRuntimeSchema(db: DatabaseSync): void {
   if (!conversationColumns.has('origin')) {
     db.exec("ALTER TABLE runtime_conversations ADD COLUMN origin TEXT NOT NULL DEFAULT 'internal' CHECK (origin IN ('product', 'internal'))")
   }
+  // v43b: additive nullable tool_result host metadata; old rows stay NULL (no backfill/recreate/bump).
+  const entryColumns = new Set((db.prepare('PRAGMA table_info(runtime_session_entries)').all() as unknown as { name: string }[]).map((row) => row.name))
+  if (!entryColumns.has('tool_user_supplied_inputs')) db.exec('ALTER TABLE runtime_session_entries ADD COLUMN tool_user_supplied_inputs TEXT')
   if (version < RUNTIME_SCHEMA_VERSION) db.exec(`PRAGMA user_version = ${RUNTIME_SCHEMA_VERSION}`)
 }

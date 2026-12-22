@@ -1,0 +1,47 @@
+{
+  "$schema": "https://eosway.dev/lodestar/schemas/tool.schema.json",
+  "name": "device.add",
+  "version": "0.1.0",
+  "title": "新增设备",
+  "description": "在设备台账新增一条设备记录，写入 sn、类型、状态与名称。上游只确认成功，不回显记录、id 或提交参数；核对时按提交的 sn/名称查询 device.list。",
+  "kind": "business.command",
+  "granularity": "C2",
+  "domain": "device",
+  "riskLevel": "R2",
+  "executionPlane": "backend",
+  "reversibility": "compensatable",
+  "permissions": ["device:write"],
+  "inputSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["sn", "type", "state", "description"],
+    "properties": {
+      "sn": { "type": "string", "description": "设备序列号，全局唯一。" },
+      "type": {
+        "type": "integer",
+        "enum": [1, 2, 4, 5, 6],
+        "enumLabels": { "1": "传感器", "2": "控制器", "4": "执行器", "5": "采集终端", "6": "监测节点" },
+        "description": "设备类型编码。"
+      },
+      "state": { "type": "integer", "enum": [0, 1], "enumLabels": { "0": "关闭", "1": "开启" }, "description": "设备状态。" },
+      "description": { "type": "string", "minLength": 1, "maxLength": 255, "description": "设备名称，必填。" }
+    }
+  },
+  "outputSchema": { "type": "object", "required": ["error"], "properties": { "error": { "type": "integer" }, "msg": { "type": "string" } } },
+  "semantics": {
+    "effect": "新增设备记录，上游只确认成功、不回显字段或 id",
+    "requires": ["device:write"],
+    "postcondition": "按提交的 sn/名称查询到设备；模型从 tool_result 执行回执获知提交值"
+  },
+  "confirmation": {
+    "required": true,
+    "card": "create",
+    "ttlSeconds": 120,
+    "summaryTemplate": "将新增设备：sn={{sn}}，名称={{description}}，type={{type}}，state={{state}}"
+  },
+  "idempotency": { "required": true, "ttlSeconds": 86400 },
+  "timeoutMs": 10000,
+  "retry": { "maxAttempts": 0 },
+  "audit": { "logInput": true, "logOutput": true },
+  "ui": { "card": "kv", "title": "新建设备" }
+}

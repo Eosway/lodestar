@@ -1,0 +1,39 @@
+{
+  "$schema": "https://eosway.dev/lodestar/schemas/tool.schema.json",
+  "name": "device.list",
+  "version": "0.1.0",
+  "title": "查询设备列表",
+  "description": "查询设备台账分页列表，可按 sn、状态、类型与名称筛选，返回设备 id、sn、类型、状态与名称。",
+  "kind": "business.query",
+  "granularity": "C1",
+  "domain": "device",
+  "riskLevel": "R0",
+  "executionPlane": "backend",
+  "reversibility": "reversible",
+  "permissions": ["device:read"],
+  "inputSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "current": { "type": "integer", "minimum": 1, "default": 1 },
+      "pageSize": { "type": "integer", "minimum": 1, "maximum": 200, "default": 10 },
+      "sn": { "type": "string" },
+      "state": { "type": "integer", "enum": [0, 1] },
+      "type": { "type": "integer", "enum": [1, 2, 4, 5, 6] },
+      "description": { "type": "string" }
+    }
+  },
+  "outputSchema": {
+    "type": "object",
+    "required": ["error", "result"],
+    "properties": {
+      "error": { "type": "integer" },
+      "result": { "type": "object", "properties": { "list": { "type": "array" }, "pagination": { "type": "object" } } }
+    }
+  },
+  "semantics": { "effect": "只读查询设备分页列表", "requires": ["device:read"], "postcondition": "不修改设备数据" },
+  "timeoutMs": 10000,
+  "retry": { "maxAttempts": 2 },
+  "audit": { "logInput": true },
+  "ui": { "card": "table", "title": "设备列表" }
+}

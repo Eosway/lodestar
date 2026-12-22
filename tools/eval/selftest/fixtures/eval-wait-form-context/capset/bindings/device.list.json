@@ -1,0 +1,12 @@
+{
+  "$schema": "https://eosway.dev/lodestar/schemas/binding.schema.json",
+  "tool": "device.list",
+  "request": {
+    "type": "http",
+    "method": "GET",
+    "path": "/device",
+    "query": { "current": "$.current", "pageSize": "$.pageSize", "sn": "$.sn", "state": "$.state", "type": "$.type", "description": "$.description" },
+    "successWhen": { "path": "$.error", "equals": 0 },
+    "extract": { "items": "$.result.list", "total": "$.result.pagination.total" }
+  }
+}

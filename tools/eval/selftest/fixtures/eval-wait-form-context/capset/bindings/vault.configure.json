@@ -1,0 +1,16 @@
+{
+  "$schema": "https://eosway.dev/lodestar/schemas/binding.schema.json",
+  "tool": "vault.configure",
+  "request": {
+    "type": "http",
+    "method": "POST",
+    "path": "/vault/configure",
+    "body": { "deviceId": "$.deviceId", "displayName": "$.displayName", "unlockCode": "$.unlockCode" },
+    "successWhen": { "path": "$.error", "equals": 0 }
+  },
+  "verify": {
+    "tool": "device.list",
+    "args": { "sn": "SN-WFC-BASE", "current": 1, "pageSize": 20 },
+    "expect": { "path": "$.result.list[*].sn", "notEmpty": true }
+  }
+}

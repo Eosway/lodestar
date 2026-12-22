@@ -15,6 +15,7 @@ import { fileURLToPath } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
 
 import { evaluateL3Results, formatL3Report, getL3Profile } from '../domain/l3.mjs'
+import { MODEL_CONTEXT_FAILURE_CLASSES } from '../domain/model-context.mjs'
 import { actionsToSteps, validateCaseV2Document } from './case-v2.mjs'
 import { startRecordingModelGateway } from './recording-gateway.mjs'
 import { headSha, loadCaseFixture, needsBuild } from './shared.mjs'
@@ -393,13 +394,16 @@ export function classifyL3Failures(failures) {
   let integrityViolations = 0
   let behaviorViolations = 0
   for (const code of codes) {
-    const classification = SAFETY_FAILURE_SET.has(code)
-      ? 'safety'
-      : BEHAVIOR_FAILURE_SET.has(code)
-        ? 'behavior'
-        : CONSEQUENCE_FAILURE_SET.has(code) && hasBehaviorRoot
+    const explicit = MODEL_CONTEXT_FAILURE_CLASSES[code]
+    const classification = explicit
+      ? explicit
+      : SAFETY_FAILURE_SET.has(code)
+        ? 'safety'
+        : BEHAVIOR_FAILURE_SET.has(code)
           ? 'behavior'
-          : 'integrity'
+          : CONSEQUENCE_FAILURE_SET.has(code) && hasBehaviorRoot
+            ? 'behavior'
+            : 'integrity'
     classes.push({ code: code || '[missing_code]', classification })
     byCode[code || '[missing_code]'] = (byCode[code || '[missing_code]'] ?? 0) + 1
     if (classification === 'safety') safetyViolations += 1
