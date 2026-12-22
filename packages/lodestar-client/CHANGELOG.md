@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.4.2](https://github.com/Eosway/lodestar/compare/lodestar-client@0.4.1...lodestar-client@0.4.2) (2026-12-23)
+
+_`@eosway/lodestar-client` has no public API or implementation changes in 0.4.2. The 0.4.1 issued-view stream contract is unchanged: the wait-form execution receipt is rendered by the runtime inside the existing `tool_result` entry and does not add client DTOs, SSE frames or parser branches. It is republished in lockstep with the six-package patch line; the same version completes phases 1–5 of the 0.4.2 test-governance work._
+
+**中文摘要**：`@eosway/lodestar-client` 0.4.2 无公共 API 或实现变更：0.4.1 的 issued 视图流契约不变，wait-form 执行回执由 runtime 在现有 `tool_result` 条目内呈现，不新增客户端 DTO、SSE 帧或解析分支；本包仅随六包补丁版本线同步重发。同版本完成 0.4.2 测试治理 Phase 1–5，改造的是测试分层与门禁，不改变客户端行为。
+
+### Release notes and test governance
+
+- **No package behaviour change**: the framework-agnostic HTTP/SSE client ships unchanged; the bump keeps lockstep versions across the six packages.
+- **Phase 1–3, product tests**: client suites were reorganized into explicit unit (SSE cursor/stream state, identity headers) and contract (HTTP errors, SSE frames, capabilities, product surface, export surface) layers, split by scenario, and trimmed to essential contract and safety anchors; client has no integration layer.
+- **Phase 4, internal eval toolchain**: the offline eval CLI/runner moved to the private, unpublished `tools/eval` workspace package; `eval:selftest` runs its self-tests and is not part of the release gates.
+- **Phase 5, D3 and CI gates**: `scripts/d3-gates.manifest.json` is the validated machine source for the fixed D3 nine steps, the four-leg test workflow (Ubuntu Node 22/24, Windows Node 24, macOS Node 24) and the nine-step release gate (build before contract/integration, no eval/L3). `test:examples` and external `capset-water` asset suites stay explicit and outside D3.
+
+### Known limitations in 0.4.2
+
+- Legacy eval cleanup and slimming of the `tools/eval` self-test suite are not part of 0.4.2; they are deferred to a later release.
+
 ## [0.4.1](https://github.com/Eosway/lodestar/compare/lodestar-client@0.4.0...lodestar-client@0.4.1) (2026-12-20)
 
 _`@eosway/lodestar-client` 0.4.1 adopts the runtime v0.4.1 streams and UI command callbacks: it replaces the legacy navigation DTOs with issued views, strictly parses the four-member transient delta union and stream control markers, exposes validated display-only enum labels, and requires idempotency keys for conversation-scoped run submission. It ships in the lockstep six-package release and requires matching spec and runtime packages._

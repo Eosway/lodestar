@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.4.2](https://github.com/Eosway/lodestar/compare/lodestar-vue@0.4.1...lodestar-vue@0.4.2) (2026-12-23)
+
+_`@eosway/lodestar-vue` has no composable or type changes in 0.4.2. The 0.4.1 UI callback surface (`onNavigate`, `onHighlight`, `onToast`, `pendingToolCalls`, form idempotency defaults) is unchanged, and the wait-form execution receipt does not add or change any Vue binding. It is republished in lockstep with the six-package patch line; the same version completes phases 1–5 of the 0.4.2 test-governance work._
+
+**中文摘要**：`@eosway/lodestar-vue` 0.4.2 无 composable 或类型变更：0.4.1 的 UI 回调面（`onNavigate`、`onHighlight`、`onToast`、`pendingToolCalls`、表单幂等键默认值）保持不变，wait-form 执行回执不新增或修改任何 Vue 绑定；本包仅随六包补丁版本线同步重发。同版本完成 0.4.2 测试治理 Phase 1–5，改造的是测试分层与门禁，不改变本包运行行为。
+
+### Release notes and test governance
+
+- **No package behaviour change**: the headless Vue 3 bindings ship unchanged; the bump keeps lockstep versions across the six packages.
+- **Phase 1–3, product tests**: vue suites were organized into explicit unit (run lifecycle/projection, task state and waits, streaming placeholders), contract (export surface), integration (streaming UI) and examples layers; bindings suites were split by scenario and trimmed to essential contract and safety anchors. `test:examples` remains an explicit script and is not part of D3 or the release gates.
+- **Phase 4, internal eval toolchain**: the offline eval CLI/runner moved to the private, unpublished `tools/eval` workspace package; `eval:selftest` runs its self-tests and is not part of the release gates.
+- **Phase 5, D3 and CI gates**: `scripts/d3-gates.manifest.json` is the validated machine source for the fixed D3 nine steps, the four-leg test workflow (Ubuntu Node 22/24, Windows Node 24, macOS Node 24) and the nine-step release gate (build before contract/integration, no eval/L3). External `capset-water` asset suites stay explicit and outside D3.
+
+### Known limitations in 0.4.2
+
+- Legacy eval cleanup and slimming of the `tools/eval` self-test suite are not part of 0.4.2; they are deferred to a later release.
+
 ## [0.4.1](https://github.com/Eosway/lodestar/compare/lodestar-vue@0.4.0...lodestar-vue@0.4.1) (2026-12-20)
 
 _`@eosway/lodestar-vue` 0.4.1 adopts the runtime v0.4.1 UI callback surface: `onNavigate` receives `UiNavigateIssuedView` only for live commands after `stream-ready`, `onHighlight` and `onToast` are added, form submission defaults its idempotency key to the wait `operationId`, and read-only pending tool-call placeholders are keyed by the canonical `toolCallId`. It ships in the lockstep six-package release and requires a matching client and runtime._

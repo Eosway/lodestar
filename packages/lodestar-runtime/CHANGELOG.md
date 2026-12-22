@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.4.2](https://github.com/Eosway/lodestar/compare/lodestar-runtime@0.4.1...lodestar-runtime@0.4.2) (2026-12-23)
+
+_`@eosway/lodestar-runtime` 0.4.2 attaches wait-form user inputs to the tool result execution receipt: a `tool_result` may carry optional, bounded, redacted `userSuppliedInputs`, and the model-visible projection renders them as a delimited `[lodestar-tool-execution-receipt:v1]` JSON block inside the same `toolResult` message, before the result text, instead of a separate post-result user-input echo. Execution results, statuses and governance decisions are unchanged. The same version completes phases 1–5 of the 0.4.2 test-governance work._
+
+**中文摘要**：`@eosway/lodestar-runtime` 0.4.2 将 wait-form 用户输入并入工具结果执行回执：`tool_result` 可携带可选、有界且已脱敏的 `userSuppliedInputs`，模型可见投影在同一 `toolResult` 消息内、结果正文之前渲染受定界符包裹的 `[lodestar-tool-execution-receipt:v1]` JSON 块，新提交不再于结果之后另发 user_input 回显；执行结果、状态与治理决策不变。同版本完成 0.4.2 测试治理 Phase 1–5，不改变本包运行行为（除本特性外）。
+
+### Features
+
+- emit wait-form inputs in tool result receipts ([a5380b2](https://github.com/Eosway/lodestar/commit/a5380b2934c226b53543cae8345d8efe0b710106))
+
+### Release notes and test governance
+
+- **Same-message execution receipt**: when a real wait-form input submission exists, the runtime validates and normalizes `userSuppliedInputs` (`via: 'lodestar_wait_form'`, `inputVersion`, `fields`, `truncated`), caps it at 256 fields and 4 KiB serialized, masks sensitive fields as `{ path, masked: true, value: '***' }`, and degrades to a truncated preview or a field-less skeleton with `fieldsComplete`, `fieldPathsTruncated` and `omittedFieldCount` flags. The block is user-originated untrusted data, not a system instruction, authorization, approval, confirmation or proof. Results without a wait-form submission and legacy rows are unchanged; the old post-result echo rows stay readable but are no longer produced for new submissions.
+- **Exports**: the session entry point adds `ToolUserSuppliedInputs`, `ToolUserSuppliedInputField`, `serializeToolUserSuppliedInputs`, `TOOL_USER_SUPPLIED_INPUTS_MAX_BYTES`, `MAX_TOOL_USER_SUPPLIED_INPUTS_FIELDS` and the `TOOL_EXECUTION_RECEIPT_OPEN`/`TOOL_EXECUTION_RECEIPT_CLOSE` delimiters; existing exports are unchanged.
+- **Phase 1–3, product tests**: runtime suites live in explicit unit, contract (source and build-artifact) and integration layers; giant suites were split by scenario, pi-surface fixture paths were synced after the split, leak assertions strengthened, and coverage trimmed to essential contract and safety anchors.
+- **Phase 4, internal eval toolchain**: the offline eval CLI/runner moved to the private, unpublished `tools/eval` workspace package, including the wait-form receipt contract checks; `eval:selftest` is not part of the release gates.
+- **Phase 5, D3 and CI gates**: `scripts/d3-gates.manifest.json` is the validated machine source for the fixed D3 nine steps, the four-leg test workflow (Ubuntu Node 22/24, Windows Node 24, macOS Node 24) and the nine-step release gate (build before contract/integration, no eval/L3). `test:examples` and external `capset-water` asset suites stay explicit and outside D3.
+
+### Known limitations in 0.4.2
+
+- Legacy eval cleanup and slimming of the `tools/eval` self-test suite are not part of 0.4.2; they are deferred to a later release.
+- Real-model L3/live evaluation is not part of the D3 or release gates; the gates cover offline contract, integration and tarball behaviour only.
+
 ## [0.4.1](https://github.com/Eosway/lodestar/compare/lodestar-runtime@0.4.0...lodestar-runtime@0.4.1) (2026-12-20)
 
 _`@eosway/lodestar-runtime` 0.4.1 delivers the server-side execution of the v0.4.1 UI and progress contracts: validated UI command drafts are issued through a fail-closed sink, canonical `tool.call.generated` progress identifies tool calls without exposing inputs or results, and input validation reports structured field errors separately from missing inputs. Display-only enum labels are kept out of model-visible schemas._

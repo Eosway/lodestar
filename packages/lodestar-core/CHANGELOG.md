@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.4.2](https://github.com/Eosway/lodestar/compare/lodestar-core@0.4.1...lodestar-core@0.4.2) (2026-12-23)
+
+_`@eosway/lodestar-core` has no public API or implementation changes in 0.4.2. It is republished in lockstep with the six-package patch line; the wait-form execution-receipt feature ships in spec, runtime and the server, not here. This version also completes phases 1–5 of the 0.4.2 test-governance work: the core rule suite stays in its explicit unit layer and was trimmed to essential contract and safety anchors, the eval toolchain moved to the private `tools/eval` package, and the D3/release gates now come from one validated manifest._
+
+**中文摘要**：`@eosway/lodestar-core` 0.4.2 无公共 API 或实现变更，仅随六包补丁版本线同步重发；wait-form 执行回执特性由 spec、runtime 与服务端交付，不涉及本包。同版本完成 0.4.2 测试治理 Phase 1–5：core 规则测试保留在显式 unit 层并精简到关键契约与安全锚点，评测工具链迁入私有 `tools/eval` 包，D3 与发布门禁改由同一份经校验的 manifest 驱动。
+
+### Release notes and test governance
+
+- **No package behaviour change**: the stateless rule layer (authorization, composition checks, assertion evaluation and audit models) ships unchanged; the bump keeps lockstep versions across the six packages.
+- **Phase 1–3, product tests**: core's rule suite is unit-only and was slimmed to essential contract and safety anchors without changing the rules it guards.
+- **Phase 4, internal eval toolchain**: the offline eval CLI/runner moved to the private, unpublished `tools/eval` workspace package; `eval:selftest` runs its self-tests and is not part of the release gates.
+- **Phase 5, D3 and CI gates**: `scripts/d3-gates.manifest.json` is the validated machine source for the fixed D3 nine steps, the four-leg test workflow (Ubuntu Node 22/24, Windows Node 24, macOS Node 24) and the nine-step release gate (build before contract/integration, no eval/L3). `test:examples` and external `capset-water` asset suites stay explicit and outside D3.
+
+### Known limitations in 0.4.2
+
+- Legacy eval cleanup and slimming of the `tools/eval` self-test suite are not part of 0.4.2; they are deferred to a later release.
+
 ## [0.4.1](https://github.com/Eosway/lodestar/compare/lodestar-core@0.4.0...lodestar-core@0.4.1) (2026-12-20)
 
 _`@eosway/lodestar-core` receives no public API or implementation changes in 0.4.1. It is republished in lockstep with the six-package patch line; the UI/wait contracts, runtime behaviour, client bindings and migration fixes in this line ship in their owning packages._

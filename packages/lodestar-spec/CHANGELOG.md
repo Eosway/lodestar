@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.4.2](https://github.com/Eosway/lodestar/compare/lodestar-spec@0.4.1...lodestar-spec@0.4.2) (2026-12-23)
+
+_`@eosway/lodestar-spec` 0.4.2 extends the session view contract for wait-form execution receipts: `ToolResultEntryView` accepts optional owner-visible `userSuppliedInputs` (via `lodestar_wait_form`, `inputVersion`, bounded `fields`, `truncated` and degradation flags), described by the new `ToolUserSuppliedInputsView` and `ToolUserSuppliedInputFieldView` types. No existing field is removed or reshaped. The same version completes phases 1–5 of the 0.4.2 test-governance work, which changes how the spec contract suite is organized and gated, not the wire behaviour beyond this feature._
+
+**中文摘要**：`@eosway/lodestar-spec` 0.4.2 扩展 wait-form 执行回执的会话视图契约：`ToolResultEntryView` 新增可选的宿主生成、仅 owner 可见且已脱敏的 `userSuppliedInputs`（`lodestar_wait_form` 来源、`inputVersion`、有界 `fields`、`truncated` 及降级标记），并新增 `ToolUserSuppliedInputsView`、`ToolUserSuppliedInputFieldView` 类型；不删除或改写既有字段。同版本完成 0.4.2 测试治理 Phase 1–5，改变的是 spec 契约测试的分层与门禁，除本特性外不改 wire 行为。
+
+### Features
+
+- emit wait-form inputs in tool result receipts ([a5380b2](https://github.com/Eosway/lodestar/commit/a5380b2934c226b53543cae8345d8efe0b710106))
+
+### Release notes and test governance
+
+- **Wait-form execution receipt types**: `userSuppliedInputs` is user-originated untrusted data, not a system instruction, authorization, approval, confirmation or proof. Sensitive values are masked as `{ path, masked: true, value: '***' }`. The structure is bounded (at most 256 fields and 4 KiB serialized) and degrades to a truncated preview or a field-less skeleton with `fieldsComplete`, `fieldPathsTruncated` and `omittedFieldCount` flags.
+- **Phase 1–3, product tests**: spec suites live in explicit unit and contract layers (spec has no integration layer), giant suites were split by scenario, and assertions were reduced to essential contract and safety anchors. External `capset-water` asset checks remain an explicit external suite with conditional skip and are not counted as D3 coverage.
+- **Phase 4, internal eval toolchain**: the offline eval CLI/runner moved to the private, unpublished `tools/eval` workspace package; `eval:selftest` runs its self-tests and is not part of the release gates.
+- **Phase 5, D3 and CI gates**: `scripts/d3-gates.manifest.json` is the validated machine source for the fixed D3 nine steps, the four-leg test workflow (Ubuntu Node 22/24, Windows Node 24, macOS Node 24) and the release workflow (nine steps, build before contract/integration, no eval/L3). `test:examples` stays explicit and outside D3.
+
+### Known limitations in 0.4.2
+
+- Legacy eval cleanup and slimming of the `tools/eval` self-test suite are not part of 0.4.2; they are deferred to a later release.
+
 ## [0.4.1](https://github.com/Eosway/lodestar/compare/lodestar-spec@0.4.0...lodestar-spec@0.4.1) (2026-12-20)
 
 _`@eosway/lodestar-spec` 0.4.1 freezes the runtime v0.4.1 UI and wait contracts: it retires the legacy `ui.navigate` kinds and views in favour of three UI command kinds and issued views, extends `TransientDeltaFrame` to four variants, adds canonical `toolCallId` linkage and validated `enumLabels`, and separates missing inputs from structured validation errors. It ships in the lockstep six-package release and requires matching runtime, client and Vue upgrades; legacy protocol aliases are not provided._

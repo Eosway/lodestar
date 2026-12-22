@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.4.2](https://github.com/Eosway/lodestar/compare/lodestar-capset@0.4.1...lodestar-capset@0.4.2) (2026-12-23)
+
+_`@eosway/lodestar-capset` has no authoring-type or implementation changes in 0.4.2. The 0.4.1 read-only UI kind vocabulary (`ui.location`, `ui.target`, `ui.notice`) is unchanged, and the wait-form execution receipt is a runtime/spec contract that does not alter capset tool, binding or manifest types. It is republished in lockstep with the six-package patch line; the same version completes phases 1–5 of the 0.4.2 test-governance work._
+
+**中文摘要**：`@eosway/lodestar-capset` 0.4.2 无编写类型或实现变更：0.4.1 的只读 UI 种类词表（`ui.location`、`ui.target`、`ui.notice`）保持不变，wait-form 执行回执属于 runtime/spec 契约，不改动 capset 工具、binding 或清单类型；本包仅随六包补丁版本线同步重发。同版本完成 0.4.2 测试治理 Phase 1–5，改造的是 capset 编写套件与门禁的组织方式，不改变其对外行为。
+
+### Release notes and test governance
+
+- **No package behaviour change**: the authoring kit types and `define*` helpers ship unchanged; the bump keeps lockstep versions across the six packages.
+- **Phase 1–3, product tests**: the capset authoring suite is an explicit unit layer and was slimmed to essential contract and safety anchors, keeping the coverage that guards `ReadTool.kind` typing and manifest helpers.
+- **Phase 4, internal eval toolchain**: the offline eval CLI/runner moved to the private, unpublished `tools/eval` workspace package; `eval:selftest` runs its self-tests and is not part of the release gates.
+- **Phase 5, D3 and CI gates**: `scripts/d3-gates.manifest.json` is the validated machine source for the fixed D3 nine steps, the four-leg test workflow (Ubuntu Node 22/24, Windows Node 24, macOS Node 24) and the nine-step release gate (build before contract/integration, no eval/L3). `test:examples` and external `capset-water` asset suites stay explicit and outside D3.
+
+### Known limitations in 0.4.2
+
+- Legacy eval cleanup and slimming of the `tools/eval` self-test suite are not part of 0.4.2; they are deferred to a later release.
+
 ## [0.4.1](https://github.com/Eosway/lodestar/compare/lodestar-capset@0.4.0...lodestar-capset@0.4.1) (2026-12-20)
 
 _`@eosway/lodestar-capset` 0.4.1 migrates the read-only UI tool kind typing to the runtime v0.4.1 vocabulary: `ReadTool.kind` accepts `ui.location`, `ui.target` and `ui.notice`, while the retired `ui.navigate` kind is no longer accepted. The package ships in the lockstep six-package release; tool names such as `ui.navigate` may remain when declared with `ui.location`._
