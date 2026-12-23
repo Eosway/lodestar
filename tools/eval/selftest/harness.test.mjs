@@ -396,18 +396,25 @@ test('eval CLI lint and harness --plan load without dist dependencies in an isol
     recursive: true,
     filter: (source) => basename(source) !== 'node_modules',
   })
-  writeFileSync(join(isolated, 'cases', 'node-dist-free.json'), JSON.stringify({ id: 'node-dist-free', group: 'A', turns: [{ input: 'hello' }], expect: {} }))
-  writeFileSync(
-    join(isolated, 'fixtures', 'routes.json'),
-    JSON.stringify([{ method: 'GET', path: '/node-dist-free', times: 1, wildcard: true, response: { status: 200, body: {} } }])
+  const caseDocument = JSON.parse(readFileSync(join(REPO_ROOT, 'tools', 'eval', 'selftest', 'fixtures', 'eval-case-v2', 'cases', 'b-two-turns.json'), 'utf8'))
+  caseDocument.id = 'node-dist-free'
+  writeFileSync(join(isolated, 'cases', 'node-dist-free.json'), JSON.stringify(caseDocument, null, 2))
+  const fixtureDocument = JSON.parse(
+    readFileSync(join(REPO_ROOT, 'tools', 'eval', 'selftest', 'fixtures', 'eval-case-v2', 'device-natural', 'routes.json'), 'utf8')
   )
+  writeFileSync(join(isolated, 'fixtures', 'routes.json'), JSON.stringify(fixtureDocument, null, 2))
 
   const lint = spawnSync(process.execPath, ['tools/eval/cli/index.mjs', '--lint', '--cases', 'cases', '--fixtures', 'fixtures'], {
     cwd: isolated,
     encoding: 'utf8',
   })
   assert.equal(lint.status, 0, lint.stderr)
-  assert.match(lint.stdout, /eval lint ok: 1 cases, 1 fixtures/)
+  assert.equal(lint.stderr, '')
+  assert.equal(
+    lint.stdout,
+    'eval lint ok: 1 cases, 2 fixtures\n' +
+      'eval lint summary: {"totalCases":1,"versions":{"v2":1},"l2":1,"l3Core":0,"observation":0,"holdout":0,"migrationSet":1,"gateCases":0,"fixtureFiles":1,"routes":2,"v2Routes":2,"resources":1,"resourceRecords":1}\n'
+  )
 
   const plan = spawnSync(process.execPath, ['tools/eval/cli/index.mjs', 'harness', '--plan', 'full'], { cwd: isolated, encoding: 'utf8' })
   assert.equal(plan.status, 0, plan.stderr)

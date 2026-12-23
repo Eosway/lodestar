@@ -5,9 +5,8 @@ import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 
 import { isFetchBlockedPort } from '../runtime/loopback.mjs'
-import { createStub } from '../legacy/v1/stub.mjs'
 import { createStatefulStub } from '../runtime/stub-v2.mjs'
-import { freePort } from '../legacy/v1/runner.mjs'
+import { findSafeLoopbackPort } from '../runtime/loopback.mjs'
 
 const EVAL_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const FIXTURE_V2 = fileURLToPath(new URL('./fixtures/eval-case-v2/device-natural/routes.json', import.meta.url))
@@ -38,18 +37,11 @@ test('eval toolchain sources never bind a fetch-unsafe zero port directly', () =
   assert.deepEqual(offenders, [], `use eval-loopback safe listeners instead of direct zero-port listen: ${offenders.join(', ')}`)
 })
 
-test('freePort and both stub implementations bind only fetch-safe loopback ports', async (t) => {
+test('findSafeLoopbackPort and v2 stateful stub bind only fetch-safe loopback ports', async (t) => {
   for (let index = 0; index < 5; index += 1) {
-    const port = await freePort()
+    const port = await findSafeLoopbackPort()
     assert.equal(isFetchBlockedPort(port), false)
   }
-
-  const v1 = createStub([])
-  t.after(async () => {
-    await v1.close()
-  })
-  await v1.ready
-  assert.equal(isFetchBlockedPort(Number(new URL(v1.url).port)), false)
 
   const document = JSON.parse(readFileSync(FIXTURE_V2, 'utf8'))
   const v2 = createStatefulStub(document)

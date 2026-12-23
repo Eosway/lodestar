@@ -4,8 +4,6 @@ import { readdir, readFile, stat } from 'node:fs/promises'
 import { dirname, join, posix, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { LEGACY_FAILURE_DUMP_ENV, LEGACY_FAILURE_DUMP_FLAG } from '../legacy/v1/failure-dump-gate.mjs'
-
 const HERE = dirname(fileURLToPath(import.meta.url))
 export const EVAL_ROOT = resolve(HERE, '..')
 export const DEFAULT_REPO_ROOT = resolve(EVAL_ROOT, '..', '..')
@@ -37,16 +35,6 @@ const PUBLIC_PRODUCT_ROOTS = [
   '@eosway/lodestar-cli',
 ]
 const SERVER_PUBLIC_TESTING = '@eosway/lodestar-server/testing'
-// O-1：legacy/v1 只可向下依赖已审定的共享纯模块，不能经 runtime/harness 间接触达 adapters/product。
-const LEGACY_SHARED_TARGETS = new Set([
-  'domain/fixture-v2.mjs',
-  'domain/domains.mjs',
-  'runtime/loopback.mjs',
-  'runtime/stub-v2.mjs',
-  'runtime/recording-gateway.mjs',
-  'runtime/shared.mjs',
-  'evidence/shared.mjs',
-])
 const BUILTIN_SET = new Set([...builtinModules, ...builtinModules.map((name) => `node:${name}`), 'node:test'])
 const REGEX_PREFIX_KEYWORDS = new Set(['return', 'throw', 'case', 'delete', 'void', 'typeof', 'instanceof', 'in', 'of', 'new', 'yield', 'await', 'else', 'do'])
 const REGEX_PREFIX_PUNCT = new Set(['(', '[', '{', ',', ';', ':', '=', '!', '?', '&', '|', '+', '-', '*', '%', '^', '~', '<', '>'])
@@ -323,7 +311,6 @@ export function extractModuleReferences(source) {
 }
 
 function layerOf(evalRelative) {
-  if (evalRelative.startsWith('legacy/v1/')) return 'legacy/v1'
   const top = evalRelative.split('/')[0]
   if (['cli', 'domain', 'runtime', 'adapters', 'evidence', 'selftest'].includes(top)) return top
   return 'unknown'
@@ -411,7 +398,6 @@ export function validateModuleReference(fromFile, reference) {
     ]
   }
   const targetLayer = layerOf(resolved.slice('tools/eval/'.length))
-  const fromEvalRelative = fromFile.slice('tools/eval/'.length)
   if (targetLayer === 'unknown') {
     return [violation('unknown_target_layer', fromFile, specifier, `unclassified target layer for ${resolved}`)]
   }
@@ -422,14 +408,12 @@ export function validateModuleReference(fromFile, reference) {
     return [violation('domain_imports_outside_domain', fromFile, specifier, 'domain may only import domain-internal modules')]
   }
   if (fromLayer === 'evidence') {
-    if (targetLayer === 'legacy/v1') return [violation('evidence_imports_legacy', fromFile, specifier, 'evidence must never import legacy')]
     if (targetLayer === 'adapters') return [violation('evidence_imports_adapters', fromFile, specifier, 'evidence must not import adapters')]
     if (!['evidence', 'domain'].includes(targetLayer)) {
       return [violation('evidence_imports_outside_layer', fromFile, specifier, 'evidence may only import evidence/domain')]
     }
   }
   if (fromLayer === 'runtime') {
-    if (targetLayer === 'legacy/v1') return [violation('v2_imports_legacy', fromFile, specifier, 'runtime/v2 must not import legacy/v1')]
     if (!['runtime', 'domain', 'evidence', 'adapters'].includes(targetLayer)) {
       return [violation('runtime_imports_outside_layer', fromFile, specifier, 'runtime may only import runtime/domain/evidence/adapters')]
     }
@@ -437,25 +421,8 @@ export function validateModuleReference(fromFile, reference) {
   if (fromLayer === 'adapters' && targetLayer !== 'adapters') {
     return [violation('adapter_imports_eval_layer', fromFile, specifier, 'adapters may only import adapters-relative modules')]
   }
-  if (fromLayer === 'legacy/v1' && targetLayer !== 'legacy/v1') {
-    const evalTarget = resolved.slice('tools/eval/'.length)
-    if (!LEGACY_SHARED_TARGETS.has(evalTarget)) {
-      return [
-        violation(
-          'legacy_imports_outside_v1',
-          fromFile,
-          specifier,
-          'legacy/v1 may only depend on frozen legacy or the reviewed shared allowlist (no harness/adapters/product reachability)'
-        ),
-      ]
-    }
-  }
   if (fromLayer === 'cli') {
-    if (targetLayer === 'legacy/v1') {
-      if (!fromEvalRelative.startsWith('cli/legacy/')) {
-        return [violation('legacy_only_from_legacy_cli', fromFile, specifier, 'legacy/v1 is only importable from cli/legacy/**')]
-      }
-    } else if (!['cli', 'domain', 'runtime', 'adapters', 'evidence'].includes(targetLayer)) {
+    if (!['cli', 'domain', 'runtime', 'adapters', 'evidence'].includes(targetLayer)) {
       return [violation('cli_imports_forbidden_layer', fromFile, specifier, `cli may not import ${targetLayer}`)]
     }
   }
@@ -703,64 +670,13 @@ export async function auditProductBoundary(repoRoot = DEFAULT_REPO_ROOT) {
   return { filesChecked, importsChecked, violations }
 }
 
-/** R2/R9.8：legacy failure dump env/flag 不得泄漏到 v2 生产层、根脚本/CI；入口仅在 legacy。 */
-export async function auditFailureDumpIsolation(repoRoot = DEFAULT_REPO_ROOT) {
-  const violations = []
-  const evalRoot = join(repoRoot, 'tools', 'eval')
-  let checkedEvalFiles = 0
-  for (const full of await walkFiles(evalRoot, EXECUTABLE_EXTENSIONS)) {
-    const relative = toPosix(resolve(full)).slice(toPosix(resolve(repoRoot)).length + 1)
-    const evalRelative = relative.slice('tools/eval/'.length)
-    if (evalRelative.startsWith('legacy/v1/') || evalRelative.startsWith('cli/legacy/')) continue
-    const source = await readFile(full, 'utf8')
-    checkedEvalFiles += 1
-    if (source.includes(LEGACY_FAILURE_DUMP_ENV)) {
-      violations.push({
-        area: 'isolation',
-        code: 'failure_dump_env_leaked',
-        file: relative,
-        message: 'legacy failure dump env name is only allowed in legacy/v1 and its dedicated selftests',
-      })
-    }
-    if (source.includes(LEGACY_FAILURE_DUMP_FLAG)) {
-      violations.push({
-        area: 'isolation',
-        code: 'failure_dump_flag_leaked',
-        file: relative,
-        message: 'legacy failure dump flag is only allowed in cli/legacy and legacy/v1',
-      })
-    }
-  }
-  const rootFiles = [join(repoRoot, 'package.json')]
-  for (const directory of ['scripts', '.github']) {
-    const full = join(repoRoot, directory)
-    if (await exists(full)) rootFiles.push(...(await walkFiles(full, ['.json', '.yml', '.yaml', ...EXECUTABLE_EXTENSIONS])))
-  }
-  let checkedConfigFiles = 0
-  for (const full of rootFiles) {
-    const relative = toPosix(resolve(full)).slice(toPosix(resolve(repoRoot)).length + 1)
-    const source = await readFile(full, 'utf8')
-    checkedConfigFiles += 1
-    if (source.includes(LEGACY_FAILURE_DUMP_ENV) || source.includes(LEGACY_FAILURE_DUMP_FLAG)) {
-      violations.push({
-        area: 'isolation',
-        code: 'failure_dump_switch_in_root_or_scripts',
-        file: relative,
-        message: 'root scripts/selftest/CI must not set or mention the legacy failure dump switch',
-      })
-    }
-  }
-  return { checkedEvalFiles, checkedConfigFiles, violations }
-}
-
 /** 汇总全部 P1a 边界守卫。 */
 export async function auditRepository(repoRoot = DEFAULT_REPO_ROOT) {
   const source = await scanEvalSources(repoRoot)
   const manifest = await auditEvalManifest(repoRoot)
   const release = await auditReleaseBoundary(repoRoot)
   const product = await auditProductBoundary(repoRoot)
-  const isolation = await auditFailureDumpIsolation(repoRoot)
-  const violations = [...source.violations, ...manifest.violations, ...release.violations, ...product.violations, ...isolation.violations]
+  const violations = [...source.violations, ...manifest.violations, ...release.violations, ...product.violations]
   return {
     ok: violations.length === 0,
     violations,
@@ -768,8 +684,6 @@ export async function auditRepository(repoRoot = DEFAULT_REPO_ROOT) {
     referenceCount: source.referenceCount,
     productFilesChecked: product.filesChecked,
     productImportsChecked: product.importsChecked,
-    isolationCheckedEvalFiles: isolation.checkedEvalFiles,
-    isolationCheckedConfigFiles: isolation.checkedConfigFiles,
     tarballPackages: release.tarballPackages,
   }
 }

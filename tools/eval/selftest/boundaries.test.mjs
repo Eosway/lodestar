@@ -31,14 +31,16 @@ test('repository eval skeleton satisfies all P1a boundary guards', async () => {
   const report = await auditRepository(DEFAULT_REPO_ROOT)
   assert.deepEqual(report.violations, [])
   assert.equal(report.ok, true)
-  assert.ok(report.files.some((item) => item.file === 'tools/eval/legacy/v1/failure-writer.mjs'))
+  assert.ok(report.files.some((item) => item.file === 'tools/eval/cli/index.mjs'))
+  assert.ok(report.files.some((item) => item.file === 'tools/eval/runtime/case-v2.mjs'))
+  assert.ok(report.files.some((item) => item.file === 'tools/eval/runtime/harness.mjs'))
   assert.ok(report.files.some((item) => item.file === 'tools/eval/selftest/boundary-guard.mjs'))
   assert.ok(report.files.some((item) => item.file === 'tools/eval/selftest/boundaries.test.mjs'))
   assert.ok(report.referenceCount > 0)
   assert.ok(report.productFilesChecked > 0)
   assert.ok(report.productImportsChecked > 0)
-  assert.ok(report.isolationCheckedEvalFiles > 0)
-  assert.ok(report.isolationCheckedConfigFiles > 0)
+  assert.equal(existsSync(join(DEFAULT_REPO_ROOT, 'tools', 'eval', 'legacy', 'v1')), false)
+  assert.equal(existsSync(join(DEFAULT_REPO_ROOT, 'tools', 'eval', 'cli', 'legacy')), false)
 })
 
 test('eval package is private ESM with only P1b workspace dependencies and no recursive scripts, tsconfig or test directory', () => {
@@ -122,28 +124,18 @@ test('layer dependency matrix allows only the documented directions', () => {
     ['tools/eval/adapters/a.mjs', "import { loadCapset } from '@eosway/lodestar-runtime/node'\n"],
     ['tools/eval/adapters/a.mjs', "import { schema } from '@eosway/lodestar-spec/schemas/capset.schema.json'\n"],
     ['tools/eval/adapters/a.mjs', "import { run } from './product-runtime.mjs'\n"],
-    ['tools/eval/legacy/v1/a.mjs', "import { writeFile } from 'node:fs/promises'\n"],
-    ['tools/eval/legacy/v1/a.mjs', "import { other } from './other.mjs'\n"],
-    ['tools/eval/legacy/v1/a.mjs', "import { domains } from '../../domain/domains.mjs'\n"],
-    ['tools/eval/legacy/v1/a.mjs', "import { loopback } from '../../runtime/loopback.mjs'\n"],
-    ['tools/eval/legacy/v1/a.mjs', "import { shared } from '../../evidence/shared.mjs'\n"],
     ['tools/eval/cli/a.mjs', "import { parse } from './parser.mjs'\n"],
     ['tools/eval/cli/a.mjs', "import { judge } from '../domain/judge.mjs'\n"],
     ['tools/eval/cli/a.mjs', "import { writer } from '../evidence/writer.mjs'\n"],
-    ['tools/eval/cli/legacy/run.mjs', "import { legacy } from '../../legacy/v1/failure-writer.mjs'\n"],
     ['tools/eval/selftest/a.test.mjs', "import { test } from 'node:test'\n"],
-    ['tools/eval/selftest/a.test.mjs', "import { writer } from '../legacy/v1/failure-writer.mjs'\n"],
   ]
   for (const [file, source] of allowed) assert.deepEqual(violationCodes(file, source), [], `${file}: ${source}`)
 
   const denied = [
     ['tools/eval/domain/a.mjs', "import fs from 'node:fs'\n", 'domain_imports_forbidden_builtin'],
     ['tools/eval/domain/a.mjs', "import { x } from '../runtime/x.mjs'\n", 'domain_imports_outside_domain'],
-    ['tools/eval/domain/a.mjs', "import { x } from '../legacy/v1/failure-writer.mjs'\n", 'domain_imports_outside_domain'],
-    ['tools/eval/evidence/a.mjs', "import { w } from '../legacy/v1/failure-writer.mjs'\n", 'evidence_imports_legacy'],
     ['tools/eval/evidence/a.mjs', "import { p } from '../adapters/product.mjs'\n", 'evidence_imports_adapters'],
     ['tools/eval/evidence/a.mjs', "import { r } from '../runtime/harness.mjs'\n", 'evidence_imports_outside_layer'],
-    ['tools/eval/runtime/a.mjs', "import { w } from '../legacy/v1/failure-writer.mjs'\n", 'v2_imports_legacy'],
     ['tools/eval/runtime/a.mjs', "import { loadCapset } from '@eosway/lodestar-runtime'\n", 'product_import_outside_adapters'],
     ['tools/eval/runtime/a.mjs', "import { cli } from '../cli/index.mjs'\n", 'runtime_imports_outside_layer'],
     ['tools/eval/adapters/a.mjs', "import { compose } from '@eosway/lodestar-server'\n", 'forbidden_product_entry'],
@@ -151,10 +143,6 @@ test('layer dependency matrix allows only the documented directions', () => {
     ['tools/eval/adapters/a.mjs', "import { x } from '@eosway/lodestar-runtime/dist/index.js'\n", 'forbidden_product_entry'],
     ['tools/eval/adapters/a.mjs', "import { x } from '@eosway/lodestar-eval'\n", 'self_package_import'],
     ['tools/eval/adapters/a.mjs', "import { x } from '../domain/x.mjs'\n", 'adapter_imports_eval_layer'],
-    ['tools/eval/legacy/v1/a.mjs', "import { x } from '../../adapters/x.mjs'\n", 'legacy_imports_outside_v1'],
-    ['tools/eval/legacy/v1/a.mjs', "import { harness } from '../../runtime/harness.mjs'\n", 'legacy_imports_outside_v1'],
-    ['tools/eval/legacy/v1/a.mjs', "import { judge } from '../../domain/judge.mjs'\n", 'legacy_imports_outside_v1'],
-    ['tools/eval/cli/ordinary.mjs', "import { w } from '../legacy/v1/failure-writer.mjs'\n", 'legacy_only_from_legacy_cli'],
     ['tools/eval/cli/a.mjs', "import { s } from '../selftest/a.test.mjs'\n", 'production_imports_selftest'],
     ['tools/eval/selftest/a.test.mjs', "import { runtime } from '@eosway/lodestar-runtime'\n", 'product_import_outside_adapters'],
     ['tools/eval/runtime/a.mjs', "import { x } from 'chalk'\n", 'unknown_bare_specifier'],

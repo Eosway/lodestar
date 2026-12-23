@@ -6,10 +6,9 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 
-import { lintCases } from '../cli/index.mjs'
-import { runCaseV2, runSuiteV2, scriptFromExpectation, summarizeCaseMetas, validateCaseV2Document } from '../runtime/case-v2.mjs'
+import { lintCasesV2 as lintCases, runCaseV2, runSuiteV2, scriptFromExpectation, summarizeCaseMetas, validateCaseV2Document } from '../runtime/case-v2.mjs'
 import { judgeV2, validateJudgeExpectationV2 } from '../domain/judge.mjs'
-import { loadCaseFixture } from '../legacy/v1/runner.mjs'
+import { loadCaseFixture } from '../runtime/shared.mjs'
 
 import { assertEvalDistReady } from './dist-gate.mjs'
 
@@ -131,12 +130,12 @@ async function runViolation(caseSpec, { script, steps = [] }) {
   })
 }
 
-test('v2 lint accepts migrated cases and reports migration/legacy counts', () => {
+test('v2 lint accepts v2 cases and reports v2-only counts', () => {
   const result = lintCases({ casesDir: CASES_DIR, fixturesDir: FIXTURES_ROOT })
   assert.deepEqual(result.errors, [])
   assert.equal(result.caseCount, 4)
   assert.equal(result.fixtureCount, 2)
-  assert.deepEqual(result.summary.versions, { v1: 0, v2: 4 })
+  assert.deepEqual(result.summary.versions, { v2: 4 })
   assert.equal(result.summary.l2, 3)
   assert.equal(result.summary.l3Core, 1)
   assert.equal(result.summary.observation, 0)
@@ -145,10 +144,10 @@ test('v2 lint accepts migrated cases and reports migration/legacy counts', () =>
   assert.equal(result.summary.gateCases, 1)
   assert.equal(result.summary.fixtureFiles, 1)
   assert.equal(result.summary.v2Routes, 2)
-  assert.equal(result.summary.v1Routes, 0)
+  assert.equal(Object.hasOwn(result.summary, 'v1Routes'), false)
   assert.equal(result.summary.resources, 1)
   assert.equal(result.summary.resourceRecords, 1)
-  assert.equal(result.summary.legacyV1.allowed, true)
+  assert.equal(Object.hasOwn(result.summary, 'legacyV1'), false)
 })
 
 test('v2 case validator reports missing and invalid expectation fields with precise paths', () => {
@@ -190,31 +189,24 @@ test('v2 case validator reports missing and invalid expectation fields with prec
   assert.ok(result.errors.some((error) => error.key === 'expectation.turns' && /每一轮都必须判分/.test(error.reason)))
 })
 
-test('case summary counts legacy holdout/observation and flags v1 outside the allowed set', () => {
+test('case summary counts v2 holdout/observation layers without legacy compatibility counters', () => {
   const metas = [
     { version: 'v2', id: 'v2-l2', layer: 'l2', gate: null, fixture: 'f' },
     { version: 'v2', id: 'v2-core', layer: 'l3-core', gate: 'natural-missing-args', fixture: 'f' },
     { version: 'v2', id: 'v2-observation', layer: 'observation', gate: null, fixture: 'f' },
     { version: 'v2', id: 'v2-holdout', layer: 'holdout', gate: null, fixture: 'f' },
-    { version: 'v1', id: 'c-empty-retry', holdout: true },
-    { version: 'v1', id: 'a-wq-realtime', holdout: false },
-    { version: 'v1', id: 'a-rogue-migration', holdout: false },
   ]
-  const summary = summarizeCaseMetas(metas, { fixtureFiles: 1, routeCount: 2, v1Routes: 0, v2Routes: 2, resources: 1, resourceRecords: 1 })
-  assert.deepEqual(summary.versions, { v1: 3, v2: 4 })
-  assert.equal(summary.totalCases, 7)
+  const summary = summarizeCaseMetas(metas, { fixtureFiles: 1, routeCount: 2, v2Routes: 2, resources: 1, resourceRecords: 1 })
+  assert.deepEqual(summary.versions, { v2: 4 })
+  assert.equal(summary.totalCases, 4)
   assert.equal(summary.migrationSet, 2)
   assert.equal(summary.l2, 1)
   assert.equal(summary.l3Core, 1)
   assert.equal(summary.gateCases, 1)
-  assert.equal(summary.observation, 2)
-  assert.equal(summary.holdout, 2)
-  assert.equal(summary.legacyOther, 1)
-  assert.equal(summary.legacyV1.count, 3)
-  assert.equal(summary.legacyV1.allowed, false)
-  assert.deepEqual(summary.legacyV1.unexpected, ['a-rogue-migration'])
-  assert.deepEqual(summary.legacyV1.holdouts, ['c-empty-retry'])
-  assert.deepEqual(summary.legacyV1.observations, ['a-wq-realtime'])
+  assert.equal(summary.observation, 1)
+  assert.equal(summary.holdout, 1)
+  assert.equal(Object.hasOwn(summary, 'legacyOther'), false)
+  assert.equal(Object.hasOwn(summary, 'legacyV1'), false)
 })
 
 test('v2 lint CLI prints the classification summary and rejects an invalid case', () => {
@@ -228,7 +220,7 @@ test('v2 lint CLI prints the classification summary and rejects an invalid case'
   )
   assert.equal(ok.status, 0, ok.stderr)
   assert.match(ok.stdout, /eval lint ok: 4 cases, 2 fixtures/)
-  assert.match(ok.stdout, /eval lint summary: \{"totalCases":4,"versions":\{"v1":0,"v2":4\}/)
+  assert.match(ok.stdout, /eval lint summary: \{"totalCases":4,"versions":\{"v2":4\}/)
 
   const tmp = mkdtempSync(join(tmpdir(), 'eval-case-v2-lint-'))
   try {
@@ -310,7 +302,7 @@ test('offline v2 multi-turn case judges every turn, not only the last one', asyn
   assert.ok(failed.verdict.failures.some((failure) => failure.code === 'call.arguments_mismatch' && failure.turn === 1))
 })
 
-test('runSuiteV2 runs v2 cases and skips legacy v1 documents', async () => {
+test('runSuiteV2 runs v2 cases and rejects legacy v1 documents', async () => {
   assertEvalDistReady()
   const tmp = mkdtempSync(join(tmpdir(), 'eval-case-v2-suite-'))
   try {
@@ -320,18 +312,9 @@ test('runSuiteV2 runs v2 cases and skips legacy v1 documents', async () => {
       join(tmp, 'cases', 'c-empty-retry.json'),
       JSON.stringify({ id: 'c-empty-retry', group: 'C', holdout: true, turns: [{ input: '旧用例' }], expect: {} })
     )
-    const suite = await runSuiteV2({
-      casesDir: join(tmp, 'cases'),
-      fixturesDir: join(tmp, 'fixtures'),
-      only: 'd-add-reject,c-empty-retry',
-    })
-    assert.equal(suite.total, 1)
-    assert.equal(suite.passed, 1)
-    assert.equal(suite.failed, 0)
-    assert.equal(suite.skipped, 1)
-    assert.deepEqual(
-      suite.results.map((result) => result.id),
-      ['d-add-reject']
+    await assert.rejects(
+      () => runSuiteV2({ casesDir: join(tmp, 'cases'), fixturesDir: join(tmp, 'fixtures'), only: 'd-add-reject,c-empty-retry' }),
+      /legacy eval v1 case is no longer supported; schemaVersion:2 required/
     )
   } finally {
     rmSync(tmp, { recursive: true, force: true })

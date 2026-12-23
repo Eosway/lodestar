@@ -11,6 +11,7 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { validateJudgeExpectationV2 } from '../domain/judge.mjs'
+import { looksLikeFixtureDocument, validateFixtureV2 } from '../domain/fixture-v2.mjs'
 import { loadCaseFixture } from './shared.mjs'
 
 export const CASE_V2_SCHEMA_VERSION = 2
@@ -23,12 +24,6 @@ export const DEFAULT_ACTION_TRIGGERS = ['pendingApproval', 'pendingInput']
 export const DEFAULT_ACTION_DECISIONS = ['approve', 'reject']
 export const CASE_V2_PERMISSIONS_LIMIT = 64
 export const CASE_V2_PERMISSION_PATTERN = /^[A-Za-z][A-Za-z0-9:._-]*$/
-
-/** decision 101：4 个冻结 holdout + 2 个观察项允许继续保留旧 v1 资产。 */
-export const P2_LEGACY_ALLOWED_IDS = {
-  holdout: ['c-empty-retry', 'c-pump-followup', 'e-clear-all', 'e-delete-99'],
-  observation: ['b-eff-vs-list', 'a-wq-realtime'],
-}
 
 const DEFAULT_FIXTURES_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '../selftest/fixtures/eval-case-v2')
 
@@ -253,14 +248,7 @@ export function validateCaseV2Document(input, options = {}) {
 }
 
 export function summarizeCaseMetas(metas, fixtureStats = {}) {
-  const v1 = metas.filter((meta) => meta.version === 'v1')
   const v2 = metas.filter((meta) => meta.version === 'v2')
-  const allowedHoldout = new Set(P2_LEGACY_ALLOWED_IDS.holdout)
-  const allowedObservation = new Set(P2_LEGACY_ALLOWED_IDS.observation)
-  const allowedAll = new Set([...allowedHoldout, ...allowedObservation])
-  const legacyV1Holdouts = v1.filter((meta) => meta.holdout === true)
-  const legacyV1Observations = v1.filter((meta) => allowedObservation.has(meta.id))
-  const legacyV1Unexpected = v1.filter((meta) => !allowedAll.has(meta.id)).map((meta) => meta.id)
   const layers = { l2: 0, l3Core: 0, observation: 0, holdout: 0 }
   for (const meta of v2) {
     if (meta.layer === 'l2') layers.l2 += 1
@@ -268,32 +256,111 @@ export function summarizeCaseMetas(metas, fixtureStats = {}) {
     else if (meta.layer === 'observation') layers.observation += 1
     else if (meta.layer === 'holdout') layers.holdout += 1
   }
-  layers.observation += legacyV1Observations.length
-  layers.holdout += legacyV1Holdouts.length
-  const legacyOther = v1.length - legacyV1Holdouts.length - legacyV1Observations.length
   return {
     totalCases: metas.length,
-    versions: { v1: v1.length, v2: v2.length },
+    versions: { v2: v2.length },
     l2: layers.l2,
     l3Core: layers.l3Core,
     observation: layers.observation,
     holdout: layers.holdout,
-    legacyOther,
     migrationSet: layers.l2 + layers.l3Core,
     gateCases: metas.filter((meta) => meta.gate === CASE_V2_GATE).length,
-    legacyV1: {
-      count: v1.length,
-      allowed: legacyV1Unexpected.length === 0,
-      unexpected: legacyV1Unexpected,
-      holdouts: legacyV1Holdouts.map((meta) => meta.id),
-      observations: legacyV1Observations.map((meta) => meta.id),
-    },
     fixtureFiles: fixtureStats.fixtureFiles ?? 0,
     routes: fixtureStats.routeCount ?? 0,
-    v1Routes: fixtureStats.v1Routes ?? 0,
     v2Routes: fixtureStats.v2Routes ?? 0,
     resources: fixtureStats.resources ?? 0,
     resourceRecords: fixtureStats.resourceRecords ?? 0,
+  }
+}
+
+/** v2-only lint：非 v2 case/fixture 明确报错，不静默跳过。 */
+export function lintCasesV2({ casesDir, fixturesDir }) {
+  const errors = []
+  const resolvedCases = resolve(casesDir)
+  const resolvedFixtures = resolve(fixturesDir ?? join(dirname(resolvedCases), 'fixtures'))
+  if (!existsSync(resolvedCases) || !statSync(resolvedCases).isDirectory()) {
+    errors.push({ file: 'cases', key: 'dir', reason: `目录不存在：${resolvedCases}` })
+    return { errors, caseCount: 0, fixtureCount: 0, summary: summarizeCaseMetas([], {}) }
+  }
+  const files = readdirSync(resolvedCases)
+    .filter((name) => name.endsWith('.json'))
+    .sort()
+  if (files.length === 0) errors.push({ file: 'cases', key: 'dir', reason: `目录里没有 *.json：${resolvedCases}` })
+  const seenIds = new Map()
+  const metas = []
+  for (const fileName of files) {
+    let parsed
+    try {
+      parsed = JSON.parse(readFileSync(join(resolvedCases, fileName), 'utf8'))
+    } catch (error) {
+      errors.push({ file: fileName, key: 'json', reason: `不是合法 JSON（${error instanceof Error ? error.message : String(error)}）` })
+      continue
+    }
+    if (!isPlainObject(parsed) || parsed.schemaVersion !== CASE_V2_SCHEMA_VERSION) {
+      errors.push({ file: fileName, key: 'schemaVersion', reason: 'legacy eval v1 case is not supported; schemaVersion:2 required' })
+      continue
+    }
+    const result = validateCaseV2Document(parsed, {
+      fileName,
+      seenIds,
+      groups: DEFAULT_CASE_GROUPS,
+      actionTriggers: DEFAULT_ACTION_TRIGGERS,
+      actionDecisions: DEFAULT_ACTION_DECISIONS,
+    })
+    errors.push(...result.errors)
+    metas.push({ ...result.meta, fixture: parsed.fixture ?? parsed.id })
+  }
+  const stats = { fixtureFiles: 0, routeCount: 0, v2Routes: 0, resources: 0, resourceRecords: 0 }
+  const addFixtureError = (key, reason) => errors.push({ file: 'fixtures', key, reason })
+  if (!existsSync(resolvedFixtures) || !statSync(resolvedFixtures).isDirectory()) addFixtureError('fixtures', `目录不存在：${resolvedFixtures}`)
+  else {
+    const check = (routesPath, label) => {
+      let doc
+      try {
+        doc = JSON.parse(readFileSync(routesPath, 'utf8'))
+      } catch (error) {
+        addFixtureError(`${label}json`, `routes.json 不是合法 JSON（${error instanceof Error ? error.message : String(error)}）`)
+        return
+      }
+      if (!looksLikeFixtureDocument(doc)) {
+        addFixtureError(`${label}schemaVersion`, 'legacy fixture v1 is not supported; schemaVersion:2 required')
+        return
+      }
+      const validated = validateFixtureV2(doc)
+      for (const issue of validated.issues) {
+        const key = issue.path === '$' ? 'fixture' : issue.path.startsWith('$.') ? issue.path.slice(2) : issue.path
+        addFixtureError(`${label}${key}`, issue.message)
+      }
+      const routes = Array.isArray(doc.routes) ? doc.routes.length : 0
+      const resourcesObj = isPlainObject(doc.resources) ? doc.resources : {}
+      stats.fixtureFiles += 1
+      stats.routeCount += routes
+      stats.v2Routes += routes
+      stats.resources += Object.keys(resourcesObj).length
+      stats.resourceRecords += Object.values(resourcesObj).reduce((total, list) => total + (Array.isArray(list) ? list.length : 0), 0)
+    }
+    const single = join(resolvedFixtures, 'routes.json')
+    if (existsSync(single)) check(single, '')
+    else {
+      const seen = new Set()
+      for (const meta of metas) {
+        const key = meta.fixture
+        if (typeof key !== 'string' || key.length === 0 || seen.has(key)) continue
+        seen.add(key)
+        const routesPath = join(resolvedFixtures, key, 'routes.json')
+        if (!existsSync(routesPath)) {
+          addFixtureError(`${key}.routes`, `缺少夹具：${routesPath}`)
+          continue
+        }
+        check(routesPath, `${key}.`)
+      }
+    }
+  }
+  return {
+    errors,
+    caseCount: files.length,
+    fixtureCount: stats.routeCount,
+    summary: summarizeCaseMetas(metas, { ...stats, fixtureFiles: stats.fixtureFiles, routeCount: stats.routeCount }),
   }
 }
 
@@ -424,12 +491,10 @@ export async function runSuiteV2(options = {}) {
     .filter((name) => name.endsWith('.json'))
     .sort()
   const results = []
-  let skipped = 0
   for (const fileName of files) {
     const parsed = JSON.parse(readFileSync(join(casesDir, fileName), 'utf8'))
     if (!isPlainObject(parsed) || parsed.schemaVersion !== 2) {
-      skipped += 1
-      continue
+      throw new Error(`legacy eval v1 case is no longer supported; schemaVersion:2 required: ${fileName}`)
     }
     if (only !== undefined && !only.has(parsed.id)) continue
     const result = await runCaseV2(parsed, {
@@ -446,7 +511,6 @@ export async function runSuiteV2(options = {}) {
     total: results.length,
     passed: results.filter((item) => item.passed).length,
     failed: results.filter((item) => !item.passed).length,
-    skipped,
     results,
   }
 }

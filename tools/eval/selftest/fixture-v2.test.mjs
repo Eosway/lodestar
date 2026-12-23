@@ -1,18 +1,19 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs'
 import { request as httpRequest } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { FixtureValidationError, normalizeFixtureV2, validateFixtureV2 } from '../domain/fixture-v2.mjs'
-import { createStub, createStatefulStub } from '../legacy/v1/stub.mjs'
-import { lintCases } from '../cli/index.mjs'
+import { createStatefulStub } from '../runtime/stub-v2.mjs'
+import { lintCasesV2 as lintCases } from '../runtime/case-v2.mjs'
 
 const FIXED_NOW = '2026-12-20T02:00:00.000Z'
 const EVAL_CLI = fileURLToPath(new URL('../cli/index.mjs', import.meta.url))
+const V2_LINT_CASE = JSON.parse(readFileSync(fileURLToPath(new URL('./fixtures/eval-case-v2/cases/b-two-turns.json', import.meta.url)), 'utf8'))
 
 function makeFixture() {
   return {
@@ -87,7 +88,7 @@ function makeFixture() {
 }
 
 async function startV2(t, document = makeFixture()) {
-  const stub = createStub(document)
+  const stub = createStatefulStub(document)
   await stub.ready
   t.after(() => stub.close())
   return stub
@@ -213,19 +214,19 @@ test('V2-fixture: ambiguous paths, duplicate ids, bad placeholders and bad inser
   assert.ok(byPath('routes[3].path'))
 })
 
-test('V2-fixture: createStub rejects malformed v2, unsupported version, and record mode before listening', async (t) => {
+test('V2-fixture: createStatefulStub rejects malformed v2, unsupported version, and record mode before listening', async (t) => {
   const invalid = makeFixture()
   invalid.routes[0].times = 1
   assert.throws(
-    () => createStub(invalid),
+    () => createStatefulStub(invalid),
     (error) => error instanceof FixtureValidationError && error.issues.some((item) => item.path === 'routes[0].times')
   )
   assert.throws(
-    () => createStub({ schemaVersion: 1, routes: [] }),
+    () => createStatefulStub({ schemaVersion: 1, routes: [] }),
     (error) => error instanceof FixtureValidationError && error.issues.some((item) => item.code === 'unsupported_version')
   )
   assert.throws(() => createStatefulStub(makeFixture(), { record: 'http://127.0.0.1:1' }), /does not support record mode/)
-  const stub = createStub(makeFixture())
+  const stub = createStatefulStub(makeFixture())
   await stub.ready
   t.after(() => stub.close())
   assert.throws(() => stub.exportRecording(), /does not support recording/)
@@ -441,7 +442,7 @@ function makeLintTree(t, routes) {
   t.after(() => rmSync(root, { recursive: true, force: true }))
   mkdirSync(join(root, 'cases'))
   mkdirSync(join(root, 'fixtures'))
-  writeFileSync(join(root, 'cases', 'v2-case.json'), JSON.stringify({ id: 'v2-case', group: 'A', turns: [{ input: '查一下设备' }], expect: {} }, null, 2))
+  writeFileSync(join(root, 'cases', 'v2-case.json'), JSON.stringify({ ...V2_LINT_CASE, id: 'v2-case' }, null, 2))
   writeFileSync(join(root, 'fixtures', 'routes.json'), JSON.stringify(routes, null, 2))
   return { casesDir: join(root, 'cases'), fixturesDir: join(root, 'fixtures') }
 }
@@ -456,7 +457,11 @@ test('V2-lint: fixture v2 document is accepted by lintCases and the real CLI', (
 
   const cli = spawnSync(process.execPath, [EVAL_CLI, '--lint', '--cases', casesDir], { encoding: 'utf8' })
   assert.equal(cli.status, 0, cli.stderr)
-  assert.equal(cli.stdout.trim(), `eval lint ok: 1 cases, ${document.routes.length} fixtures`)
+  assert.equal(
+    cli.stdout,
+    `eval lint ok: 1 cases, ${document.routes.length} fixtures\n` +
+      `eval lint summary: {"totalCases":1,"versions":{"v2":1},"l2":1,"l3Core":0,"observation":0,"holdout":0,"migrationSet":1,"gateCases":0,"fixtureFiles":1,"routes":${document.routes.length},"v2Routes":${document.routes.length},"resources":1,"resourceRecords":3}\n`
+  )
 })
 
 test('V2-lint: fixture v1 legacy fields inside a v2 document are hard errors, never silently routed to legacy rules', (t) => {

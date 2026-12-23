@@ -18,7 +18,7 @@ import {
   sanitizeEvidenceValue,
   sanitizeModelRequestEvidence,
 } from '../evidence/evidence-v2.mjs'
-import { computeCapsetDigest, sha256Hex } from '../legacy/v1/evidence.mjs'
+import { computeCapsetDigest, sha256Hex } from '../evidence/shared.mjs'
 import { assertEvalDistReady } from './dist-gate.mjs'
 
 const REPO_ROOT = fileURLToPath(new URL('../../..', import.meta.url))

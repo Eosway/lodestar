@@ -30,10 +30,12 @@ import {
   validateLiveModelConfig,
   waitForGatewayExchanges,
 } from '../runtime/l3-live.mjs'
-import { MAX_SUMMARY_BYTES, sha256Hex } from '../legacy/v1/evidence.mjs'
+import { MAX_SUMMARY_BYTES, sha256Hex } from '../evidence/shared.mjs'
 import { getL3Profile } from '../domain/l3.mjs'
 import { scriptFromExpectation } from '../runtime/case-v2.mjs'
-import { FETCH_BLOCKED_PORTS, findSafeLoopbackPort, isFetchBlockedPort, listenLoopbackHttpServer, startRecordingModelGateway } from '../legacy/v1/gate.mjs'
+import { FETCH_BLOCKED_PORTS, findSafeLoopbackPort, isFetchBlockedPort, listenLoopbackHttpServer } from '../runtime/loopback.mjs'
+import { parseModelResponseText, startRecordingModelGateway } from '../runtime/recording-gateway.mjs'
+import { EvidenceLimitError, assertSafeEvidenceView, redactGatewayUrl } from '../evidence/shared.mjs'
 
 import { assertEvalDistReady } from './dist-gate.mjs'
 
@@ -873,8 +875,20 @@ test('live CLI help and argument errors do not read implicit env scripts or writ
   const root = tempDir(t)
   const help = spawnL3(['l3', '--help'])
   assert.equal(help.status, 0)
-  assert.match(help.stdout, /eval\.mjs l3 --mode fast\|full --cases <dir>/)
-  assert.match(help.stdout, /不读取隐式环境脚本/)
+  assert.equal(help.stderr, '')
+  assert.equal(
+    help.stdout,
+    [
+      '用法（v2-only）：',
+      '  node tools/eval/cli/index.mjs --lint --cases <dir> [--fixtures <dir>] [--summary]',
+      '  node tools/eval/cli/index.mjs cases-v2 --cases <dir> [--fixtures <dir>] [--only a,b] [--capset <dir>] [--evidence-root <dir>]',
+      '  node tools/eval/cli/index.mjs harness [--evidence-root <dir>]',
+      '  node tools/eval/cli/index.mjs harness --plan fast|full',
+      '  node tools/eval/cli/index.mjs l3 --mode fast|full --cases <dir> [--fixtures <dir>] [--capset <dir>] [--run-id <id>]',
+      '  node tools/eval/cli/index.mjs l3-recover --evidence <rawDir>',
+    ].join('\n') + '\n'
+  )
+  assert.equal(/MODEL_|scripts\/eval|eval\.mjs|\.env|dotenv/.test(help.stdout), false)
 
   const missingMode = spawnL3(['l3'])
   assert.equal(missingMode.status, 2)
@@ -1588,4 +1602,75 @@ test('l3-recover records only observed start state and never claims an unverifie
   assert.equal(Object.hasOwn(recovered.summary, 'derivedAt'), false)
   const manifestHash = sha256Hex(readFileSync(join(raw.dir, 'manifest.json')))
   assert.equal(audit.sourceFiles.find((item) => item.path === 'manifest.json').sha256, manifestHash)
+})
+
+test('G4-migrated recording gateway response projection drops hidden reasoning and thinking canaries', () => {
+  const sse = [
+    'data: {"choices":[{"delta":{"reasoning_content":"CANARY-G4-REASONING","thinking":"CANARY-G4-THINKING"}}]}',
+    'data: {"choices":[{"delta":{"content":"你","tool_calls":[{"index":0,"id":"call_g4","function":{"name":"device.","arguments":"{"}}]}}]}',
+    'data: {"choices":[{"delta":{"content":"好","tool_calls":[{"index":0,"function":{"name":"list","arguments":"\\"sn\\":\\"SN-1\\"}"}}]}}]}',
+    'data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}',
+    'data: [DONE]',
+  ].join('\n\n')
+  const parsed = parseModelResponseText(sse, 'text/event-stream')
+  assert.deepEqual(parsed.response, {
+    content: '你好',
+    tool_calls: [{ id: 'call_g4', name: 'device.list', arguments: { sn: 'SN-1' } }],
+    finish_reason: 'tool_calls',
+    usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+  })
+  assert.equal(parsed.hidden.present, true)
+  const serialized = JSON.stringify(parsed)
+  assert.equal(serialized.includes('CANARY-G4-REASONING'), false)
+  assert.equal(serialized.includes('CANARY-G4-THINKING'), false)
+})
+
+test('G9-migrated recording gateway exchanges do not retain authorization, cookie, x-api-key or reasoning canaries', async (t) => {
+  let upstreamRequests = 0
+  const upstream = createServer((request, response) => {
+    upstreamRequests += 1
+    let body = ''
+    request.on('data', (chunk) => (body += chunk))
+    request.on('end', () => {
+      assert.equal(JSON.parse(body).messages[0].content, 'hello')
+      response.writeHead(200, { 'content-type': 'text/event-stream' })
+      response.write('data: {"choices":[{"delta":{"reasoning_content":"CANARY-G9-REASONING"}}]}\n\n')
+      response.write('data: {"choices":[{"delta":{"content":"he"}}]}\n\n')
+      response.write(
+        'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_g9","function":{"name":"device.list","arguments":"{\\"sn\\":\\"SN-1\\"}"}}]}}]}\n\n'
+      )
+      response.write('data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"total_tokens":9}}\n\ndata: [DONE]\n\n')
+      response.end()
+    })
+  })
+  await listenLoopbackHttpServer(upstream)
+  t.after(() => new Promise((resolveClose) => upstream.close(resolveClose)))
+  const gateway = await startRecordingModelGateway({ upstreamBaseUrl: `http://127.0.0.1:${upstream.address().port}/v1`, timeoutMs: 5000 })
+  t.after(() => gateway.close())
+  const response = await fetch(`${gateway.url}/chat/completions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: 'Bearer CANARY-G9-AUTH', cookie: 'CANARY-G9-COOKIE', 'x-api-key': 'CANARY-G9-KEY' },
+    body: JSON.stringify({ model: 'm', messages: [{ role: 'user', content: 'hello' }], tools: [], tool_choice: null, temperature: 0 }),
+  })
+  assert.equal(response.status, 200)
+  assert.match(await response.text(), /\[DONE\]/)
+  assert.equal(upstreamRequests, 1)
+  const exchanges = gateway.exchanges()
+  assert.equal(exchanges.length, 1)
+  assert.equal(exchanges[0].statusCode, 200)
+  assert.deepEqual(exchanges[0].response.tool_calls, [{ id: 'call_g9', name: 'device.list', arguments: { sn: 'SN-1' } }])
+  assert.equal(exchanges[0].response.finish_reason, 'tool_calls')
+  assert.equal(exchanges[0].hiddenReasoning.present, true)
+  const serialized = JSON.stringify(exchanges)
+  for (const canary of ['CANARY-G9-AUTH', 'CANARY-G9-COOKIE', 'CANARY-G9-KEY', 'CANARY-G9-REASONING']) {
+    assert.equal(serialized.includes(canary), false, `exchange captured ${canary}`)
+  }
+})
+
+test('G5-migrated evidence shared guards reject forbidden views and redact gateway credential URLs', () => {
+  assert.throws(() => assertSafeEvidenceView({ headers: { authorization: 'Bearer CANARY-G5-AUTH' } }), EvidenceLimitError)
+  assert.throws(() => assertSafeEvidenceView({ response: { reasoning_content: 'CANARY-G5-REASONING' } }), EvidenceLimitError)
+  assert.throws(() => assertSafeEvidenceView({ response: { thinking: 'CANARY-G5-THINKING' } }), EvidenceLimitError)
+  assert.equal(redactGatewayUrl('https://user:CANARY-G5-PASS@gateway.example/v1/chat?api_key=CANARY-G5-KEY'), 'https://gateway.example/v1/chat')
+  assert.equal(redactGatewayUrl('https://gateway.example/v1/sk-CANARY-G5-TOKEN-1234567890/chat'), 'https://gateway.example/v1/[redacted]/chat')
 })
