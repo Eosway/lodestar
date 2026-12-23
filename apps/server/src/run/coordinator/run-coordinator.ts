@@ -39,6 +39,7 @@ import {
   type CreateOperationInput,
   type OpenWaitInput,
   type AcceptRunSubmissionResult,
+  type CheckpointRunView,
   type RuntimeStore,
   type RuntimeToolEvidenceView,
   type SessionEntryDraft,
@@ -175,6 +176,7 @@ interface WaitingBlock {
   readonly approvers: Map<string, Actor>
   readonly resolve: (run: RunView) => void
   resuming?: Promise<void>
+  wakeRequested?: boolean
 }
 
 interface InternalJob {
@@ -195,6 +197,16 @@ interface InternalJob {
   createdSettled: boolean
   readonly adopted?: boolean
   readonly precreated?: boolean
+  /** A04-2：扫描/唤醒时读到的持久 revision（领取 CAS 的期望值；在线新提交可缺省用最新读取）。 */
+  expectedRevision?: number
+}
+
+interface RunOwner {
+  readonly runId: string
+  readonly key: string
+  readonly job: InternalJob
+  kind: 'job' | 'waiting'
+  revisionSeen: number
 }
 
 interface DriverRunState {
@@ -360,6 +372,8 @@ class RuntimeRunCoordinator implements RunCoordinator {
   readonly #active = new Map<string, InternalJob>()
   readonly #allJobs = new Set<Promise<void>>()
   readonly #waitingBlocks = new Map<string, WaitingBlock>()
+  /** A04-2：进程内执行所有权（唯一 active driver/等待块）；历史 Promise 保留不代表所有权。 */
+  readonly #runOwners = new Map<string, RunOwner>()
   /** M-5：重启后首次 approve 时本次请求的真实审批身份，仅内存、只在该 run 恢复前暂存。 */
   readonly #pendingApprovers = new Map<string, Map<string, Actor>>()
   readonly #retentionOrder: string[] = []
@@ -678,6 +692,7 @@ class RuntimeRunCoordinator implements RunCoordinator {
         // 读失败时不伪造终态；等待者由活动 job 的有界清理兜底。
       }
     }
+    this.#runOwners.clear()
     // 2) 尚未执行的排队输入：只清内存队列并拒绝等待者；已持久化 queued 行保持 queued。
     for (const [key, queue] of [...this.#queues]) {
       this.#queues.delete(key)
@@ -733,60 +748,181 @@ class RuntimeRunCoordinator implements RunCoordinator {
 
   async #recoverInternal(): Promise<void> {
     const { store } = this.#options
-    const activeRuns = store.listActiveRuns()
-    for (const run of activeRuns) {
-      if (this.#terminals.has(run.id)) continue
-      const adopt = this.#reconcileActiveRun(run)
-      if (!adopt) continue
-      const identity = this.#recoveryIdentity(run.actorId)
-      const created = deferred<RunView>()
-      const completed = deferred<RunView>()
-      created.promise.catch(() => undefined)
-      completed.promise.catch(() => undefined)
-      const abort = createJobAbort()
-      const job: InternalJob = {
-        runId: run.id,
-        identity,
-        ...(run.conversationId === undefined ? {} : { conversationId: run.conversationId }),
-        text: '',
-        signal: abort.signal,
-        abort: abort.abort,
-        created: created.promise,
-        completed: completed.promise,
-        resolveCreated: created.resolve,
-        rejectCreated: created.reject,
-        resolveCompleted: completed.resolve,
-        rejectCompleted: completed.reject,
-        createdSettled: false,
-        adopted: true,
+    const rows = store.listCheckpointRuns()
+    // A04-2 旧 NULL-phase 行：仅同步受限本地对账（仅 dispatching 依据持久证据结算），不建 owner/job/slot，
+    // 不 bump 检查点、不调用模型/业务出站、不改 Run 状态/答复/终态；结算与切换交 A04-5。
+    for (const row of rows) {
+      if (row.phase !== null) continue
+      try {
+        this.#reconcileLegacyRun(row.actorId, row.runId)
+      } catch {
+        // 旧行受限对账失败不阻塞其他恢复，保留原事实供 A04-5 处理。
       }
-      created.promise.then(
-        () => {
-          job.createdSettled = true
-        },
-        () => {
-          job.createdSettled = true
+    }
+    // A04-2 新生命周期行：按持久受理顺序（created_at, rowid）重建每会话 FIFO 队列。
+    const byKey = new Map<string, CheckpointRunView[]>()
+    for (const row of rows) {
+      if (row.phase === null) continue
+      const key = row.effectiveConversationId ?? `__single__:${row.runId}`
+      const list = byKey.get(key) ?? []
+      list.push(row)
+      byKey.set(key, list)
+    }
+    for (const [key, list] of byKey) {
+      for (const row of list) {
+        const waitingBlock = this.#waitingBlocks.get(row.runId)
+        if (waitingBlock !== undefined) {
+          this.#maybeWakeWaitingBlock(waitingBlock)
+          continue
         }
-      )
-      this.#traces.set(run.id, {
-        runId: run.id,
-        modelRequests: [],
-        driverRuns: 0,
-        modelStepRetries: 0,
-        compressionAttempts: 0,
-        transportRetries: this.#budgets.transportRetries,
-      })
-      this.#terminals.set(run.id, completed.promise)
-      this.#rememberWhenFinalized(run.id, completed.promise)
-      completed.promise.catch(() => undefined)
-      const key = run.conversationId === undefined ? `__single__:${run.id}` : run.conversationId
-      const queue = this.#queues.get(key) ?? []
-      queue.push(job)
-      this.#queues.set(key, queue)
+        const activeJob = this.#findJob(row.runId)
+        if (activeJob !== undefined) {
+          const owner = this.#runOwners.get(row.runId)
+          if (owner !== undefined) owner.revisionSeen = row.revision
+          continue
+        }
+        if (this.#hasQueuedJob(row.runId)) continue
+        // 历史终态 Promise（或已终态）不代表所有权；非终态行若残留旧 Promise 也允许重新领取。
+        if (this.#terminals.has(row.runId)) {
+          const current = store.getRun(row.actorId, row.runId)
+          if (isRunTerminal(current.status)) continue
+          this.#terminals.delete(row.runId)
+        }
+        const job = this.#createAdoptedJob(row)
+        const queue = this.#queues.get(key) ?? []
+        queue.push(job)
+        this.#queues.set(key, queue)
+      }
       this.#pump(key)
     }
     // 让已调度 adopted job 走完同步恢复前缀（登记等待块或完成收口）后返回；长模型流在后台继续。
     await new Promise<void>((resolve) => setImmediate(resolve))
+  }
+
+  /** A04-2：旧 NULL-phase 行的受限本地对账：仅对 dispatching 操作依据持久证据结算，不做任何 Run 级写入/晋升。 */
+  #reconcileLegacyRun(actorId: string, runId: string): void {
+    const { store } = this.#options
+    for (const operation of store.listOperations(actorId, runId)) {
+      if (operation.status !== 'dispatching') continue
+      try {
+        this.#reconcileDispatchingOperation(actorId, runId, operation)
+      } catch {
+        // 证据不合约/结算被守卫拒绝时保留原 dispatching 事实，交 A04-5 处理。
+      }
+    }
+  }
+
+  #createAdoptedJob(row: CheckpointRunView): InternalJob {
+    const identity = this.#recoveryIdentity(row.actorId)
+    const created = deferred<RunView>()
+    const completed = deferred<RunView>()
+    created.promise.catch(() => undefined)
+    completed.promise.catch(() => undefined)
+    const abort = createJobAbort()
+    const job: InternalJob = {
+      runId: row.runId,
+      identity,
+      ...(row.effectiveConversationId === undefined ? {} : { conversationId: row.effectiveConversationId }),
+      text: '',
+      signal: abort.signal,
+      abort: abort.abort,
+      created: created.promise,
+      completed: completed.promise,
+      resolveCreated: created.resolve,
+      rejectCreated: created.reject,
+      resolveCompleted: completed.resolve,
+      rejectCompleted: completed.reject,
+      createdSettled: false,
+      adopted: true,
+      expectedRevision: row.revision,
+    }
+    created.promise.then(
+      () => {
+        job.createdSettled = true
+      },
+      () => {
+        job.createdSettled = true
+      }
+    )
+    this.#traces.set(row.runId, {
+      runId: row.runId,
+      modelRequests: [],
+      driverRuns: 0,
+      modelStepRetries: 0,
+      compressionAttempts: 0,
+      transportRetries: this.#budgets.transportRetries,
+    })
+    this.#terminals.set(row.runId, completed.promise)
+    this.#rememberWhenFinalized(row.runId, completed.promise)
+    completed.promise.catch(() => undefined)
+    return job
+  }
+
+  #findJob(runId: string): InternalJob | undefined {
+    for (const job of this.#active.values()) {
+      if (job.runId === runId) return job
+    }
+    for (const queue of this.#queues.values()) {
+      for (const job of queue) {
+        if (job.runId === runId) return job
+      }
+    }
+    return undefined
+  }
+
+  #hasQueuedJob(runId: string): boolean {
+    for (const queue of this.#queues.values()) {
+      if (queue.some((job) => job.runId === runId)) return true
+    }
+    return false
+  }
+
+  #markOwner(job: InternalJob, key: string, kind: 'job' | 'waiting', revision: number): void {
+    this.#runOwners.set(job.runId, { runId: job.runId, key, job, kind, revisionSeen: revision })
+  }
+
+  #setOwnerRevision(runId: string, revision: number): void {
+    const owner = this.#runOwners.get(runId)
+    if (owner !== undefined) owner.revisionSeen = revision
+  }
+
+  #releaseOwner(runId: string, job?: InternalJob): void {
+    const owner = this.#runOwners.get(runId)
+    if (owner === undefined) return
+    if (job !== undefined && owner.job !== job) return
+    this.#runOwners.delete(runId)
+  }
+
+  /**
+   * A04-2 领取：先登记唯一内存所有者（在异步执行/对账之前），再以持久 revision 做 CAS 领取。
+   * 旧快照 CAS 失败时释放临时预留、重读现状（无派发权）；若仍可运行则按最新 revision 重新领取一次。
+   */
+  #claimRunOwnership(job: InternalJob, key: string, expectedRevision?: number): boolean {
+    const { store } = this.#options
+    const actorId = job.identity.actor.id
+    const existing = this.#runOwners.get(job.runId)
+    if (existing !== undefined && existing.job !== job) return false
+    const first = store.getCheckpoint(actorId, job.runId)
+    if (first.phase === null || first.phase === 'terminal') return false
+    this.#markOwner(job, key, 'job', first.revision)
+    const attempt = (expected: number): boolean => {
+      const result = store.claimCheckpoint(actorId, job.runId, expected)
+      if (result.claimed) {
+        this.#setOwnerRevision(job.runId, result.checkpoint.revision)
+        return true
+      }
+      return false
+    }
+    if (attempt(expectedRevision ?? first.revision)) return true
+    // stale：释放临时预留、重读现状
+    this.#releaseOwner(job.runId, job)
+    const latest = store.getCheckpoint(actorId, job.runId)
+    const runNow = store.getRun(actorId, job.runId)
+    if (isRunTerminal(runNow.status) || latest.phase === null || latest.phase === 'terminal') return false
+    this.#markOwner(job, key, 'job', latest.revision)
+    if (attempt(latest.revision)) return true
+    this.#releaseOwner(job.runId, job)
+    return false
   }
 
   #recoveryIdentity(actorId: string): RequestIdentity {
@@ -904,22 +1040,57 @@ class RuntimeRunCoordinator implements RunCoordinator {
 
   async resumeRun(runId: string, options: ResumeRunOptions = {}): Promise<void> {
     if (this.#closing) return
-    let block = this.#waitingBlocks.get(runId)
-    if (block === undefined) {
-      if (options.approver === undefined) return
-      // M-5：重启后首次 decide-approve 尚无等待块：先把本次请求的真实审批身份暂存到内存，
-      // 再 recover 该 run；恢复建块时只合并这一份内存身份，不持久化、不从 env 重建。
+    const block = this.#waitingBlocks.get(runId)
+    if (block !== undefined) {
+      await this.#wakeWaitingBlock(block, options)
+      return
+    }
+    const { store } = this.#options
+    let row: CheckpointRunView | undefined
+    try {
+      row = store.listCheckpointRuns().find((item) => item.runId === runId)
+    } catch {
+      return
+    }
+    if (row === undefined) return
+    // D1：旧 NULL-phase 行的在线变更/唤醒不推进旧 Run。
+    if (row.phase === null) return
+    if (options.approver !== undefined) {
+      // M-5：重启后首次 decide-approve 尚无等待块：暂存本次请求的真实审批身份，恢复建块时只合并这一份内存身份。
       let pending = this.#pendingApprovers.get(runId)
       if (pending === undefined) {
         pending = new Map()
         this.#pendingApprovers.set(runId, pending)
       }
       pending.set(options.approver.id, options.approver)
-      await this.recover()
-      block = this.#waitingBlocks.get(runId)
-      if (block === undefined) return
     }
+    if (this.#findJob(runId) !== undefined || this.#hasQueuedJob(runId)) return
+    if (this.#terminals.has(runId)) {
+      const current = store.getRun(row.actorId, runId)
+      if (isRunTerminal(current.status)) return
+      this.#terminals.delete(runId)
+    }
+    const key = row.effectiveConversationId ?? `__single__:${runId}`
+    const job = this.#createAdoptedJob(row)
+    const queue = this.#queues.get(key) ?? []
+    queue.push(job)
+    this.#queues.set(key, queue)
+    this.#pump(key)
+    await new Promise<void>((resolve) => setImmediate(resolve))
+  }
+
+  #takePendingApprovers(runId: string): Map<string, Actor> {
+    const pending = this.#pendingApprovers.get(runId)
+    if (pending === undefined) return new Map()
+    this.#pendingApprovers.delete(runId)
+    return pending
+  }
+
+  async #wakeWaitingBlock(block: WaitingBlock, options: ResumeRunOptions = {}): Promise<void> {
+    if (this.#closing) return
+    if (this.#waitingBlocks.get(block.job.runId) !== block) return
     if (options.approver !== undefined) block.approvers.set(options.approver.id, options.approver)
+    block.wakeRequested = true
     if (block.resuming !== undefined) {
       await block.resuming
       return
@@ -931,36 +1102,87 @@ class RuntimeRunCoordinator implements RunCoordinator {
     await task
   }
 
-  #takePendingApprovers(runId: string): Map<string, Actor> {
-    const pending = this.#pendingApprovers.get(runId)
-    if (pending === undefined) return new Map()
-    this.#pendingApprovers.delete(runId)
-    return pending
+  /** A04-2：遗漏唤醒复查——等待块持有会话槽期间，若持久状态已可推进/取消/终态则合并唤醒原块。 */
+  #maybeWakeWaitingBlock(block: WaitingBlock): void {
+    if (this.#closing) return
+    if (this.#waitingBlocks.get(block.job.runId) !== block) return
+    try {
+      const { store } = this.#options
+      const actorId = block.job.identity.actor.id
+      const run = store.getRun(actorId, block.job.runId)
+      if (isRunTerminal(run.status)) {
+        this.#finishWaiting(block, run)
+        return
+      }
+      const cp = store.getCheckpoint(actorId, block.job.runId)
+      this.#setOwnerRevision(block.job.runId, cp.revision)
+      if (run.cancelRequestedAt !== undefined || cp.phase !== 'wait') void this.#wakeWaitingBlock(block)
+    } catch {
+      // 读取失败保持等待，下次扫描/唤醒重试。
+    }
+  }
+
+  #finishWaiting(block: WaitingBlock, run: RunView): void {
+    if (this.#waitingBlocks.get(block.job.runId) === block) this.#waitingBlocks.delete(block.job.runId)
+    this.#releaseOwner(block.job.runId, block.job)
+    this.#options.deltaBus?.closeRun(block.job.identity.actor.id, block.job.runId)
+    block.resolve(run)
+  }
+
+  #awaitWaitingBlock(waitingBlock: WaitingBlock): Promise<RunView> {
+    return new Promise<RunView>((resolve) => {
+      if (this.#closing) {
+        resolve(this.#closingView(waitingBlock.job.identity.actor.id, waitingBlock.job.runId))
+        return
+      }
+      const block: WaitingBlock = { ...waitingBlock, resolve, wakeRequested: false }
+      this.#waitingBlocks.set(waitingBlock.job.runId, block)
+      try {
+        const { store } = this.#options
+        const actorId = waitingBlock.job.identity.actor.id
+        const cp = store.getCheckpoint(actorId, waitingBlock.job.runId)
+        this.#markOwner(waitingBlock.job, waitingBlock.conversationId, 'waiting', cp.revision)
+      } catch {
+        // 保持 job 所有者登记，等待仍成立
+      }
+      this.#maybeWakeWaitingBlock(block)
+    })
   }
 
   async #resumeWaiting(block: WaitingBlock): Promise<void> {
     const { job } = block
     const actorId = job.identity.actor.id
-    try {
-      const outcome = await this.#resumeBatch(block)
-      if (this.#closing) return
-      if ('kind' in outcome) return
-      this.#waitingBlocks.delete(job.runId)
-      block.resolve(outcome)
-    } catch (error) {
-      if (this.#closing) return
-      let finalRun: RunView | undefined
+    const { store } = this.#options
+    for (let pass = 0; pass < 32; pass += 1) {
+      block.wakeRequested = false
       try {
-        const current = this.#options.store.getRun(actorId, job.runId)
-        finalRun = isRunTerminal(current.status) ? current : this.#failRun(actorId, job.runId, 'INTERNAL', messageOf(error))
-      } catch {
-        finalRun = undefined
-      }
-      if (finalRun !== undefined) {
-        this.#waitingBlocks.delete(job.runId)
-        block.resolve(finalRun)
-      } else if (this.#waitingBlocks.get(job.runId) === block) {
-        // run 无法读取时保持等待，避免静默吞掉错误。
+        const outcome = await this.#resumeBatch(block)
+        if (this.#closing) return
+        if (!('kind' in outcome)) {
+          this.#finishWaiting(block, outcome)
+          return
+        }
+        const cp = store.getCheckpoint(actorId, job.runId)
+        this.#setOwnerRevision(job.runId, cp.revision)
+        if (block.wakeRequested) continue
+        const run = store.getRun(actorId, job.runId)
+        if (isRunTerminal(run.status)) {
+          this.#finishWaiting(block, run)
+          return
+        }
+        if (run.cancelRequestedAt !== undefined || cp.phase !== 'wait') continue
+        return
+      } catch (error) {
+        if (this.#closing) return
+        let finalRun: RunView | undefined
+        try {
+          const current = store.getRun(actorId, job.runId)
+          finalRun = isRunTerminal(current.status) ? current : this.#failRun(actorId, job.runId, 'INTERNAL', messageOf(error))
+        } catch {
+          finalRun = undefined
+        }
+        if (finalRun !== undefined) this.#finishWaiting(block, finalRun)
+        return
       }
     }
   }
@@ -1416,6 +1638,7 @@ class RuntimeRunCoordinator implements RunCoordinator {
     const job = queue.shift()!
     this.#active.set(key, job)
     const task = this.#runJob(job).finally(() => {
+      this.#releaseOwner(job.runId, job)
       this.#active.delete(key)
       this.#allJobs.delete(task)
       if (!this.#closing) this.#pump(key)
@@ -1484,13 +1707,24 @@ class RuntimeRunCoordinator implements RunCoordinator {
           job.resolveCompleted(current)
           return
         }
+        // B-9：排队/恢复 run 的归属来自有效会话单源（RunView 已合并 submission 映射，submission 再兜底）。
+        const submission = store.findRunSubmissionByRunId(job.runId)
+        const effectiveConversationId = job.conversationId ?? current.conversationId ?? submission?.conversationId
+        const claimKey = effectiveConversationId ?? `__single__:${job.runId}`
+        if (!this.#claimRunOwnership(job, claimKey, job.expectedRevision)) {
+          job.resolveCompleted(store.getRun(actorId, job.runId))
+          return
+        }
+        // A04-2：本地对账先于后续驱动（dispatching 证据/unknown、取消、到期等待）。
+        if (!this.#reconcileActiveRun(current)) {
+          job.resolveCompleted(store.getRun(actorId, job.runId))
+          return
+        }
+        current = store.getRun(actorId, job.runId)
         if (current.cancelRequestedAt !== undefined) {
           job.resolveCompleted(this.#cancelRun(actorId, job.runId))
           return
         }
-        // B-9：排队/恢复 run 的归属来自有效会话单源（RunView 已合并 submission 映射，submission 再兜底）。
-        const submission = store.findRunSubmissionByRunId(job.runId)
-        const effectiveConversationId = job.conversationId ?? current.conversationId ?? submission?.conversationId
         if (effectiveConversationId !== undefined) {
           current = store.bindRunConversation(actorId, job.runId, effectiveConversationId, this.#now())
         }
@@ -1516,9 +1750,7 @@ class RuntimeRunCoordinator implements RunCoordinator {
             job.rejectCompleted(new Error('coordinator is closed'))
             return
           }
-          const terminal = await new Promise<RunView>((resolve) => {
-            this.#waitingBlocks.set(job.runId, { ...waitingBlock, resolve })
-          })
+          const terminal = await this.#awaitWaitingBlock(waitingBlock)
           job.resolveCompleted(terminal)
         } else {
           job.resolveCompleted(outcome)
@@ -1541,6 +1773,11 @@ class RuntimeRunCoordinator implements RunCoordinator {
         throw error
       }
       job.resolveCreated(created.run)
+      const claimKey = job.conversationId ?? `__single__:${job.runId}`
+      if (!this.#claimRunOwnership(job, claimKey, undefined)) {
+        job.resolveCompleted(store.getRun(actorId, job.runId))
+        return
+      }
       store.appendSessionEntry(actorId, {
         id: this.#newId('entry'),
         conversationId: projectionConversationId,
@@ -1556,14 +1793,12 @@ class RuntimeRunCoordinator implements RunCoordinator {
           job.rejectCompleted(new Error('coordinator is closed'))
           return
         }
-        const terminal = await new Promise<RunView>((resolve) => {
-          this.#waitingBlocks.set(job.runId, {
-            job,
-            conversationId: projectionConversationId,
-            trace,
-            approvers: this.#takePendingApprovers(job.runId),
-            resolve,
-          })
+        const terminal = await this.#awaitWaitingBlock({
+          job,
+          conversationId: projectionConversationId,
+          trace,
+          approvers: this.#takePendingApprovers(job.runId),
+          resolve: () => undefined,
         })
         job.resolveCompleted(terminal)
       } else {

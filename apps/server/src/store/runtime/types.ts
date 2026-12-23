@@ -457,6 +457,35 @@ export interface ReadRunEventsSnapshotResult extends ReadRunEventsResult {
 }
 
 // ---------------------------------------------------------------------------
+// A04-2 checkpoints (internal; not part of the public wire/snapshot contract)
+// ---------------------------------------------------------------------------
+
+/** 持久检查点阶段：表示「下一步」，不替代 run.status / operations / waits 权威。 */
+export type RunCheckpointPhase = 'reconcile' | 'wait' | 'model' | 'dispatch' | 'finalize' | 'terminal'
+
+export interface RunCheckpointView {
+  /** null = 旧版本遗留行（A04-2 只允许受限本地对账，不晋升）。 */
+  readonly phase: string | null
+  readonly revision: number
+}
+
+export interface CheckpointRunView {
+  readonly runId: string
+  readonly actorId: string
+  readonly status: RunStatus
+  readonly phase: string | null
+  readonly revision: number
+  /** 有效会话归属：已绑定 conversation_id 优先，其次同 actor submission 映射。 */
+  readonly effectiveConversationId?: string
+  readonly createdAt: string
+}
+
+export interface ClaimCheckpointResult {
+  readonly claimed: boolean
+  readonly checkpoint: RunCheckpointView
+}
+
+// ---------------------------------------------------------------------------
 // audit / tool evidence
 // ---------------------------------------------------------------------------
 
@@ -593,6 +622,12 @@ export interface RuntimeStore {
   subscribeEventsCommitted?(listener: RuntimeEventsCommittedListener): () => void
   /** 生命周期模块专用：将多个已校验存储原语组合为一个 SQLite 写事务（仅同步回调；异常整批回滚）。 */
   transaction<T>(fn: () => T): T
+  /** A04-2：读取 Run 检查点（内部；旧 NULL-phase 行 phase=null）。 */
+  getCheckpoint(actorId: string, runId: string): RunCheckpointView
+  /** A04-2：按持久受理顺序（created_at ASC, rowid ASC）列出全部非终态 Run 的检查点与有效会话。 */
+  listCheckpointRuns(): readonly CheckpointRunView[]
+  /** A04-2：以 revision 为条件的持久领取 CAS；成功时 revision+1（不改变 phase，不改旧 NULL-phase 行）。 */
+  claimCheckpoint(actorId: string, runId: string, expectedRevision: number): ClaimCheckpointResult
   // W6b conversations（产品面与内部投影严格分流）
   createConversation(actorId: string, input: CreateConversationInput): ConversationSummary
   listConversations(actorId: string, query?: ListConversationsQuery): ConversationListResponse

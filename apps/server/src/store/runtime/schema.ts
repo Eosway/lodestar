@@ -71,6 +71,7 @@ export const RUNTIME_INDEXES = [
   'idx_runtime_runs_actor_created',
   'idx_runtime_runs_conversation',
   'idx_runtime_runs_conversation_active',
+  'idx_runtime_runs_checkpoint',
   'idx_runtime_operations_run_created',
   'idx_runtime_operations_run_tool_call',
   'idx_runtime_waits_run_created',
@@ -274,6 +275,8 @@ export const RUNTIME_SCHEMA_SQL = `
     answer TEXT,
     started_at TEXT,
     ended_at TEXT,
+    checkpoint_phase TEXT,
+    checkpoint_revision INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     CHECK (
@@ -664,5 +667,73 @@ export function ensureRuntimeSchema(db: DatabaseSync): void {
   // v43b: additive nullable tool_result host metadata; old rows stay NULL (no backfill/recreate/bump).
   const entryColumns = new Set((db.prepare('PRAGMA table_info(runtime_session_entries)').all() as unknown as { name: string }[]).map((row) => row.name))
   if (!entryColumns.has('tool_user_supplied_inputs')) db.exec('ALTER TABLE runtime_session_entries ADD COLUMN tool_user_supplied_inputs TEXT')
+  ensureCheckpointSchema(db)
   if (version < RUNTIME_SCHEMA_VERSION) db.exec(`PRAGMA user_version = ${RUNTIME_SCHEMA_VERSION}`)
+}
+
+const CHECKPOINT_INDEX_NAME = 'idx_runtime_runs_checkpoint'
+const CHECKPOINT_INDEX_SQL = `CREATE INDEX IF NOT EXISTS ${CHECKPOINT_INDEX_NAME} ON runtime_runs(checkpoint_phase, checkpoint_revision)`
+const CHECKPOINT_COLUMN_DEFS = [
+  { name: 'checkpoint_phase', type: 'TEXT', notnull: 0, dflt: null as string | null },
+  { name: 'checkpoint_revision', type: 'INTEGER', notnull: 1, dflt: '0' as string | null },
+] as const
+
+interface TableColumnInfoRow {
+  readonly name: string
+  readonly type: string
+  readonly notnull: number
+  readonly dflt_value: string | null
+}
+
+/**
+ * A04-2 检查点列与依赖索引的后置阶段（锁内单事务）：先补列、核对列形态，再建/核对索引。
+ * 失败整体 ROLLBACK（已补的列一并回滚），由 openRuntimeStore 关闭库并释放锁；不重建 runtime_runs、不回填旧行。
+ */
+function ensureCheckpointSchema(db: DatabaseSync): void {
+  db.exec('BEGIN IMMEDIATE')
+  try {
+    const current = new Map((db.prepare('PRAGMA table_info(runtime_runs)').all() as unknown as TableColumnInfoRow[]).map((row) => [row.name, row] as const))
+    for (const def of CHECKPOINT_COLUMN_DEFS) {
+      const existing = current.get(def.name)
+      if (existing === undefined) {
+        db.exec(
+          def.name === 'checkpoint_phase'
+            ? 'ALTER TABLE runtime_runs ADD COLUMN checkpoint_phase TEXT'
+            : 'ALTER TABLE runtime_runs ADD COLUMN checkpoint_revision INTEGER NOT NULL DEFAULT 0'
+        )
+        continue
+      }
+      const defaultMatches = def.dflt === null ? existing.dflt_value === null : String(existing.dflt_value ?? '').replace(/^'|'$/g, '') === def.dflt
+      if (existing.type.toUpperCase() !== def.type || Number(existing.notnull) !== def.notnull || !defaultMatches) {
+        throw new Error(`runtime checkpoint column shape mismatch: ${def.name}`)
+      }
+    }
+    const indexRow = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?").get(CHECKPOINT_INDEX_NAME) as unknown as
+      { sql: string | null } | undefined
+    if (indexRow === undefined) {
+      db.exec(CHECKPOINT_INDEX_SQL)
+    } else {
+      const listed = db.prepare(`PRAGMA index_list(runtime_runs)`).all() as unknown as { name: string; unique: number; partial: number }[]
+      const entry = listed.find((row) => row.name === CHECKPOINT_INDEX_NAME)
+      const cols = (db.prepare(`PRAGMA index_info(${CHECKPOINT_INDEX_NAME})`).all() as unknown as { name: string }[]).map((row) => row.name)
+      if (
+        entry === undefined ||
+        Number(entry.unique) !== 0 ||
+        Number(entry.partial) !== 0 ||
+        cols.length !== 2 ||
+        cols[0] !== 'checkpoint_phase' ||
+        cols[1] !== 'checkpoint_revision'
+      ) {
+        throw new Error('runtime checkpoint index shape mismatch: idx_runtime_runs_checkpoint')
+      }
+    }
+    db.exec('COMMIT')
+  } catch (error) {
+    try {
+      db.exec('ROLLBACK')
+    } catch {
+      // 保留原始迁移失败
+    }
+    throw error
+  }
 }

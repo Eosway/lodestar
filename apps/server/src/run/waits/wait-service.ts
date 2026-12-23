@@ -419,6 +419,7 @@ export class WaitService {
       this.#translate('submit', error)
     }
     if (preflight.kind === 'replay') {
+      if (this.#isLegacyRun(actorId, runId)) return { status: 200, submission: preflight.submission }
       const replayTool = this.#options.registry.get(preflight.operation.toolName)
       this.#repairReplayedWait(actorId, runId, waitId, preflight.operation, replayTool)
       this.#afterReplay(preflight.operation, runId)
@@ -490,6 +491,7 @@ export class WaitService {
       this.#translate('submit', error)
     }
     if (result.replayed) {
+      if (this.#isLegacyRun(actorId, runId)) return { status: 200, submission: result.submission }
       const currentOperation = result.operation
       const replayTool = this.#options.registry.get(currentOperation.toolName)
       this.#repairReplayedWait(actorId, runId, waitId, currentOperation, replayTool)
@@ -501,6 +503,15 @@ export class WaitService {
   }
 
   /** M-07：重放后按持久状态在 store 单事务内检查/补建 wait；不可补建留给协调器 fail-closed 收口。 */
+  /** A04-2：旧 NULL-phase Run 的同键补参重放直接回读已保存结果：零写入、不调用 resumeRun/recover。 */
+  #isLegacyRun(actorId: string, runId: string): boolean {
+    try {
+      return this.#options.store.getCheckpoint(actorId, runId).phase === null
+    } catch {
+      return false
+    }
+  }
+
   #repairReplayedWait(
     actorId: string,
     runId: string,

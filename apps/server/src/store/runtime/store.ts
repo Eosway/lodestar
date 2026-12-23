@@ -102,6 +102,8 @@ import type {
   ApplyToolBatchResult,
   ApprovedOperationSnapshot,
   CancelRunResult,
+  CheckpointRunView,
+  ClaimCheckpointResult,
   CloseWaitInput,
   CreateConversationInput,
   CreateOperationInput,
@@ -121,6 +123,7 @@ import type {
   RecordRunSubmissionInput,
   RecordToolEvidenceInput,
   ResolveUnknownOperationInput,
+  RunCheckpointView,
   RuntimeAuditView,
   RuntimeEventsCommittedListener,
   RuntimeRunSubmission,
@@ -1422,7 +1425,7 @@ class InternalStore implements RuntimeStore {
       try {
         this.#db
           .prepare(
-            `INSERT INTO runtime_runs (id, conversation_id, actor_id, status, last_event_seq, created_at, updated_at) VALUES (?, ?, ?, 'queued', 0, ?, ?)`
+            `INSERT INTO runtime_runs (id, conversation_id, actor_id, status, last_event_seq, checkpoint_phase, checkpoint_revision, created_at, updated_at) VALUES (?, ?, ?, 'queued', 0, 'reconcile', 1, ?, ?)`
           )
           .run(id, input.conversationId ?? null, actorId, createdAt, createdAt)
       } catch (error) {
@@ -1449,6 +1452,7 @@ class InternalStore implements RuntimeStore {
       const product = this.#assertSubmittable(actorId, conversationId)
       const conversation = product.id
       if (row.conversation_id === conversation) return this.#runViewFromRow(row)
+      this.#rejectLegacyInWrite(id, 'bindRunConversation')
       const effectiveConversationId = row.conversation_id ?? this.#effectiveConversationIdForRun(actorId, id)
       if (effectiveConversationId !== undefined && effectiveConversationId !== conversation) {
         throw new RuntimeStoreError('invalid_input', 'run already belongs to a different conversation', { runId: id })
@@ -1512,7 +1516,7 @@ class InternalStore implements RuntimeStore {
       try {
         this.#db
           .prepare(
-            `INSERT INTO runtime_runs (id, conversation_id, actor_id, status, last_event_seq, created_at, updated_at) VALUES (?, ?, ?, 'queued', 0, ?, ?)`
+            `INSERT INTO runtime_runs (id, conversation_id, actor_id, status, last_event_seq, checkpoint_phase, checkpoint_revision, created_at, updated_at) VALUES (?, ?, ?, 'queued', 0, 'reconcile', 1, ?, ?)`
           )
           .run(runId, storedConversationId, actorId, createdAt, createdAt)
       } catch (error) {
@@ -1553,6 +1557,7 @@ class InternalStore implements RuntimeStore {
       const status: RunStatus = input.status
       if (!RUN_STATUSES.includes(status)) throw new RuntimeStoreError('invalid_input', 'run.status is invalid')
       if (isRunTerminal(current.status as RunStatus)) throw new RuntimeStoreError('run_terminal', 'run is already terminal', { runId })
+      this.#rejectLegacyInWrite(runId, 'updateRunStatus')
       if (input.cancelRequestedAt !== undefined) requireTimestamp(input.cancelRequestedAt, 'cancelRequestedAt')
       const cancelAt = input.cancelRequestedAt ?? current.cancel_requested_at
 
@@ -1643,6 +1648,7 @@ class InternalStore implements RuntimeStore {
         if (failure !== undefined) payload.failure = failure
         if (cancelAt !== null) payload.cancelRequestedAt = cancelAt
         const event = this.#emitEvent(runId, 'run.finished', at, payload)
+        this.#advanceCheckpointInWrite(runId, 'reconcile')
         return { run: this.#runViewById(runId), event }
       }
 
@@ -1660,6 +1666,7 @@ class InternalStore implements RuntimeStore {
       const payload: Record<string, unknown> = { status, waitingCount }
       if (cancelAt !== null) payload.cancelRequestedAt = cancelAt
       const event = this.#emitEvent(runId, 'run.status', at, payload)
+      this.#advanceCheckpointInWrite(runId, status === 'waiting' ? 'wait' : 'reconcile')
       return { run: this.#runViewById(runId), event }
     })
   }
@@ -1678,6 +1685,12 @@ class InternalStore implements RuntimeStore {
       if (isRunTerminal(run.status as RunStatus)) throw new RuntimeStoreError('run_finished', 'run is already finished', { runId })
       const alreadyRequested = run.cancel_requested_at !== null
       const effectiveAt = alreadyRequested ? (run.cancel_requested_at as string) : atText
+      if (this.#checkpointPhaseRaw(runId) === null) {
+        if (alreadyRequested) {
+          return { run: this.#runViewById(runId), accepted: true as const, cancelRequestedAt: effectiveAt, events: [] }
+        }
+        throw new RuntimeStoreError('run_finished', 'legacy run is frozen for local reconciliation only', { runId })
+      }
       const events: RunEvent[] = []
       const openWaits = this.#db
         .prepare(`SELECT ${WAIT_COLS} FROM runtime_waits WHERE run_id = ? AND status = 'open' ORDER BY created_at ASC, id ASC`)
@@ -1858,6 +1871,7 @@ class InternalStore implements RuntimeStore {
       const waitingCount = this.#waitingCount(runId)
       const runAfter = this.#runViewById(runId)
       events.push(this.#emitEvent(runId, 'run.status', effectiveAt, { status: runAfter.status, waitingCount, cancelRequestedAt: effectiveAt }))
+      this.#advanceCheckpointInWrite(runId, 'reconcile')
       return { run: runAfter, accepted: true as const, cancelRequestedAt: effectiveAt, events }
     })
   }
@@ -1871,6 +1885,117 @@ class InternalStore implements RuntimeStore {
         .all() as unknown as RunRow[]
       return rows.map((row) => this.#runViewFromRow(row))
     })
+  }
+
+  /** A04-2：读取 Run 检查点（内部；旧 NULL-phase 行 phase=null）。 */
+  getCheckpoint(actorId: string, runId: string): RunCheckpointView {
+    requireNonEmptyString(actorId, 'actorId')
+    const id = requireId(runId, 'runId')
+    return this.#read(() => {
+      this.#ownedRun(actorId, id)
+      return this.#readCheckpointRow(id)
+    })
+  }
+
+  /** A04-2：按持久受理顺序（created_at ASC, rowid ASC）列出全部非终态 Run 的检查点与有效会话。 */
+  listCheckpointRuns(): readonly CheckpointRunView[] {
+    return this.#read(() => {
+      const rows = this.#db
+        .prepare(
+          `SELECT r.id AS run_id, r.actor_id AS actor_id, r.status AS status, r.checkpoint_phase AS checkpoint_phase,
+                  r.checkpoint_revision AS checkpoint_revision, r.created_at AS created_at,
+                  COALESCE(
+                    r.conversation_id,
+                    (SELECT s.conversation_id FROM runtime_run_submissions s
+                      WHERE s.run_id = r.id AND s.actor_id = r.actor_id AND s.conversation_id IS NOT NULL
+                      ORDER BY s.created_at ASC, s.rowid ASC LIMIT 1)
+                  ) AS effective_conversation_id
+           FROM runtime_runs r
+           WHERE r.status NOT IN (${RUN_TERMINAL_STATUSES.map((value) => `'${value}'`).join(', ')})
+           ORDER BY r.created_at ASC, r.rowid ASC`
+        )
+        .all() as unknown as Array<{
+        run_id: string
+        actor_id: string
+        status: RunStatus
+        checkpoint_phase: string | null
+        checkpoint_revision: number
+        created_at: string
+        effective_conversation_id: string | null
+      }>
+      return rows.map((row) => ({
+        runId: row.run_id,
+        actorId: row.actor_id,
+        status: row.status,
+        phase: row.checkpoint_phase,
+        revision: Number(row.checkpoint_revision),
+        ...(row.effective_conversation_id === null ? {} : { effectiveConversationId: row.effective_conversation_id }),
+        createdAt: row.created_at,
+      }))
+    })
+  }
+
+  /** A04-2：以 revision 为条件的持久领取 CAS；成功时 revision+1（不改变 phase，不改旧 NULL-phase 行）。 */
+  claimCheckpoint(actorId: string, runId: string, expectedRevision: number): ClaimCheckpointResult {
+    requireNonEmptyString(actorId, 'actorId')
+    const id = requireId(runId, 'runId')
+    const expected = requireNonNegativeInteger(expectedRevision, 'expectedRevision')
+    return this.#write('claimCheckpoint', { runId: id }, () => {
+      this.#ownedRun(actorId, id)
+      const terminalList = RUN_TERMINAL_STATUSES.map((value) => `'${value}'`).join(', ')
+      const update = this.#db
+        .prepare(
+          `UPDATE runtime_runs SET checkpoint_revision = checkpoint_revision + 1
+           WHERE id = ? AND actor_id = ? AND checkpoint_revision = ? AND checkpoint_phase IS NOT NULL
+             AND checkpoint_phase <> 'terminal' AND status NOT IN (${terminalList})`
+        )
+        .run(id, actorId, expected)
+      return { claimed: changesOf(update) === 1, checkpoint: this.#readCheckpointRow(id) }
+    })
+  }
+
+  #readCheckpointRow(runId: string): RunCheckpointView {
+    const row = this.#db.prepare('SELECT checkpoint_phase, checkpoint_revision FROM runtime_runs WHERE id = ?').get(runId) as unknown as
+      { checkpoint_phase: string | null; checkpoint_revision: number } | undefined
+    if (row === undefined) throw new RuntimeStoreError('not_found', 'run not found', { runId })
+    return { phase: row.checkpoint_phase, revision: Number(row.checkpoint_revision) }
+  }
+
+  /** 旧 NULL-phase 行（phase===null）在 A04-2 中只允许受限本地对账写入。 */
+  #checkpointPhaseRaw(runId: string): string | null {
+    const row = this.#db.prepare('SELECT checkpoint_phase FROM runtime_runs WHERE id = ?').get(runId) as unknown as
+      { checkpoint_phase: string | null } | undefined
+    if (row === undefined) throw new RuntimeStoreError('not_found', 'run not found', { runId })
+    return row.checkpoint_phase
+  }
+
+  #rejectLegacyInWrite(runId: string, context: string): void {
+    if (this.#checkpointPhaseRaw(runId) === null) {
+      throw new RuntimeStoreError('run_finished', `legacy run is frozen for local reconciliation only (${context})`, { runId })
+    }
+  }
+
+  /**
+   * 与触发事实同事务推进检查点：按事务后事实统一计算（终态→terminal；存在 open wait/awaiting 操作→wait；否则 fallback）。
+   * 仅作用于 checkpoint_phase 非 NULL 的新生命周期行；旧 NULL-phase 行永不晋升。revision 每次实际变化单调 +1。
+   */
+  #advanceCheckpointInWrite(runId: string, fallback: 'reconcile' | 'wait' | 'dispatch'): void {
+    const current = this.#readCheckpointRow(runId)
+    if (current.phase === null) return
+    const run = this.#db.prepare('SELECT status FROM runtime_runs WHERE id = ?').get(runId) as unknown as { status: string }
+    let next: string
+    if (isRunTerminal(run.status as RunStatus)) {
+      next = 'terminal'
+    } else {
+      const openWait = this.#db.prepare("SELECT 1 AS found FROM runtime_waits WHERE run_id = ? AND status = 'open' LIMIT 1").get(runId)
+      const awaitingOp = this.#db
+        .prepare("SELECT 1 AS found FROM runtime_operations WHERE run_id = ? AND status IN ('awaiting_input','awaiting_approval') LIMIT 1")
+        .get(runId)
+      next = openWait !== undefined || awaitingOp !== undefined ? 'wait' : fallback
+    }
+    this.#db
+      .prepare('UPDATE runtime_runs SET checkpoint_phase = ?, checkpoint_revision = checkpoint_revision + 1 WHERE id = ? AND checkpoint_phase IS NOT NULL')
+      .run(next, runId)
   }
 
   getRunSnapshot(actorId: string, runId: string): RunSnapshot {
@@ -1939,6 +2064,7 @@ class InternalStore implements RuntimeStore {
     const argsDigest = input.argsDigest === undefined ? null : requireNonEmptyString(input.argsDigest, 'argsDigest')
     const run = this.#ownedRun(actorId, runId)
     if (isRunTerminal(run.status as RunStatus)) throw new RuntimeStoreError('run_terminal', 'cannot add operation to a terminal run', { runId })
+    this.#rejectLegacyInWrite(runId, 'createOperation')
     try {
       this.#db
         .prepare(
@@ -2009,6 +2135,7 @@ class InternalStore implements RuntimeStore {
     const atText = requireTimestamp(at, 'at')
     return this.#write('claimOperation', { runId, operationId }, () => {
       const run = this.#ownedRun(actorId, runId)
+      this.#rejectLegacyInWrite(runId, 'claimOperation')
       const op = this.#ownedOperation(actorId, runId, operationId)
       if (op.status !== 'ready') {
         throw new RuntimeStoreError('operation_not_dispatchable', 'operation is not ready to claim', { runId, operationId })
@@ -2048,6 +2175,7 @@ class InternalStore implements RuntimeStore {
       const operation = this.#operationViewById(operationId)
       const event = this.#emitEvent(runId, 'operation.updated', atText, { operation })
       void runEvent
+      this.#advanceCheckpointInWrite(runId, 'dispatch')
       return { operation, event }
     })
   }
@@ -2224,10 +2352,41 @@ class InternalStore implements RuntimeStore {
       if (op.status !== 'dispatching') {
         throw new RuntimeStoreError('operation_not_settleable', 'only a dispatching operation can be settled', { runId, operationId })
       }
+      if (this.#checkpointPhaseRaw(runId) === null) {
+        const legacyOutcome = input.outcome as unknown as {
+          readonly kind?: unknown
+          readonly outbound?: unknown
+          readonly reason?: unknown
+          readonly code?: unknown
+        }
+        const allowed =
+          (legacyOutcome.kind === 'succeeded' && legacyOutcome.outbound === true) ||
+          (legacyOutcome.kind === 'failed' && legacyOutcome.outbound === true && legacyOutcome.code !== 'OPERATION_OUTCOME_UNKNOWN') ||
+          (legacyOutcome.kind === 'unknown' && legacyOutcome.outbound === true && legacyOutcome.reason === 'recovery_unconfirmed')
+        if (!allowed || input.followUpEvent !== undefined) {
+          throw new RuntimeStoreError(
+            'invalid_input',
+            'legacy dispatching settlement only accepts evidence-based succeeded/failed or recovery_unconfirmed unknown',
+            {
+              runId,
+              operationId,
+            }
+          )
+        }
+        if (legacyOutcome.kind !== 'unknown') {
+          const evidence = this.#db
+            .prepare(`SELECT 1 AS found FROM runtime_tool_evidence WHERE run_id = ? AND operation_id = ? AND input_version = ? AND kind = 'recovery' LIMIT 1`)
+            .get(runId, operationId, op.input_version)
+          if (evidence === undefined) {
+            throw new RuntimeStoreError('evidence_required', 'legacy dispatching settlement requires persisted recovery evidence', { runId, operationId })
+          }
+        }
+      }
       const redaction = this.#operationRedaction(operationId, input.redaction, [input.outcome, input.result])
       this.#writeOutcome(operationId, runId, actorId, 'dispatching', input.outcome, input.result, at, redaction)
       const operation = this.#operationViewById(operationId)
       const event = this.#emitEvent(runId, 'operation.updated', at, { operation })
+      this.#advanceCheckpointInWrite(runId, 'reconcile')
       let followUpEvent: RunEvent | undefined
       if (input.followUpEvent !== undefined) {
         if (input.followUpEvent.type !== 'ui.navigate.issued' || input.outcome.kind !== 'succeeded' || op.tool_kind !== 'ui.location') {
@@ -2278,6 +2437,7 @@ class InternalStore implements RuntimeStore {
     const evidenceId = requireId(input.evidenceId, 'evidenceId')
     return this.#write('resolveUnknownOperation', { runId, operationId }, () => {
       this.#ownedRun(actorId, runId)
+      this.#rejectLegacyInWrite(runId, 'resolveUnknownOperation')
       const op = this.#ownedOperation(actorId, runId, operationId)
       if (op.status !== 'unknown') {
         throw new RuntimeStoreError('operation_not_settleable', 'only an unknown operation can be resolved from evidence', { runId, operationId })
@@ -2360,6 +2520,7 @@ class InternalStore implements RuntimeStore {
       this.#writeOutcome(operationId, runId, actorId, 'unknown', input.outcome, resolvedResult, at, redaction)
       const operation = this.#operationViewById(operationId)
       const event = this.#emitEvent(runId, 'operation.updated', at, { operation })
+      this.#advanceCheckpointInWrite(runId, 'reconcile')
       return { operation, event }
     })
   }
@@ -2367,7 +2528,11 @@ class InternalStore implements RuntimeStore {
   // ------------------------------------------------------------------ waits
 
   openWait(actorId: string, input: OpenWaitInput): WaitMutationResult {
-    return this.#write('openWait', { runId: input.runId, operationId: input.operationId, waitId: input.id }, () => this.#openWaitInWrite(actorId, input))
+    return this.#write('openWait', { runId: input.runId, operationId: input.operationId, waitId: input.id }, () => {
+      const result = this.#openWaitInWrite(actorId, input)
+      this.#advanceCheckpointInWrite(input.runId, 'reconcile')
+      return result
+    })
   }
 
   /** 等待创建事务内核：openWait / applyToolBatch / submitWaitInput 复用，调用方负责事务边界。 */
@@ -2382,6 +2547,7 @@ class InternalStore implements RuntimeStore {
     if (Date.parse(expiresAt) <= Date.parse(createdAt)) throw new RuntimeStoreError('invalid_input', 'expiresAt must be after createdAt')
     const run = this.#ownedRun(actorId, runId)
     if (isRunTerminal(run.status as RunStatus)) throw new RuntimeStoreError('run_terminal', 'cannot open wait on a terminal run', { runId })
+    this.#rejectLegacyInWrite(runId, 'openWait')
     const op = this.#ownedOperation(actorId, runId, operationId)
     const expectedOpStatus = kind === 'input' ? 'awaiting_input' : 'awaiting_approval'
     if (op.status !== expectedOpStatus) {
@@ -2497,6 +2663,7 @@ class InternalStore implements RuntimeStore {
         throw new RuntimeStoreError('wait_input_version_conflict', 'wait input version no longer matches operation', { runId, waitId })
       }
       const actorName = input.actorName === undefined ? null : redactText(input.actorName, redaction)
+      this.#rejectLegacyInWrite(runId, 'decideWait')
       this.#db
         .prepare(
           'INSERT INTO runtime_decisions (id, wait_id, operation_id, run_id, input_version, action, actor_id, actor_name, decided_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
@@ -2533,6 +2700,7 @@ class InternalStore implements RuntimeStore {
       events.push(this.#emitEvent(runId, 'decision.recorded', decidedAt, { decision }))
       events.push(this.#emitEvent(runId, 'wait.closed', decidedAt, { wait: waitAfter }))
       events.push(this.#emitEvent(runId, 'operation.updated', decidedAt, { operation }))
+      this.#advanceCheckpointInWrite(runId, 'reconcile')
       return { decision, wait: waitAfter, operation, events, replayed: false }
     })
   }
@@ -2547,6 +2715,9 @@ class InternalStore implements RuntimeStore {
       const wait = this.#ownedWait(actorId, runId, waitId)
       if (nextStatus === 'expired' && wait.status === 'open' && Date.parse(at) < Date.parse(wait.expires_at)) {
         throw new RuntimeStoreError('invalid_input', 'wait cannot expire before expiresAt', { runId, waitId })
+      }
+      if (this.#checkpointPhaseRaw(runId) === null && wait.status === 'open') {
+        throw new RuntimeStoreError('wait_not_open', 'legacy wait is frozen for local reconciliation only', { runId, waitId })
       }
       const update = this.#db
         .prepare(`UPDATE runtime_waits SET status = ?, resolved_at = ? WHERE id = ? AND run_id = ? AND actor_id = ? AND status = 'open'`)
@@ -2585,6 +2756,7 @@ class InternalStore implements RuntimeStore {
         operation = this.#operationViewById(wait.operation_id)
         events.push(this.#emitEvent(runId, 'operation.updated', at, { operation }))
       }
+      this.#advanceCheckpointInWrite(runId, 'reconcile')
       return { wait: waitAfter, operation, events }
     })
   }
@@ -2720,6 +2892,7 @@ class InternalStore implements RuntimeStore {
       const wait = this.#ownedWait(actorId, runId, waitId)
       const operation = this.#ownedOperation(actorId, runId, wait.operation_id)
       const current = this.#operationViewById(operation.id)
+      if (this.#checkpointPhaseRaw(runId) === null) return { operation: current }
       if (isRunTerminal(run.status as RunStatus)) return { operation: current }
       if (operation.status !== 'awaiting_input' && operation.status !== 'awaiting_approval') return { operation: current }
       const existingOpen = this.#db.prepare(`SELECT id FROM runtime_waits WHERE operation_id = ? AND status = 'open'`).get(operation.id) as unknown as
@@ -2737,6 +2910,7 @@ class InternalStore implements RuntimeStore {
       const effective: OpenWaitInput =
         candidate.kind === 'approval' && candidate.argsRedacted === undefined ? { ...candidate, argsRedacted: current.argsSummary ?? {} } : candidate
       const opened = this.#openWaitInWrite(actorId, effective)
+      this.#advanceCheckpointInWrite(runId, 'reconcile')
       return { waitOpened: opened.wait, operation: opened.operation }
     })
   }
@@ -2862,6 +3036,7 @@ class InternalStore implements RuntimeStore {
       const argsSummary = redactArgumentsSafe(mergedArgs, redaction)
       const argsDigest = confirmationArgsDigest(mergedArgs)
       const secretFieldsJson = secretPaths.length === 0 ? null : JSON.stringify(secretPaths)
+      this.#rejectLegacyInWrite(runId, 'submitWaitInput')
       this.#db
         .prepare('INSERT INTO runtime_operation_inputs (operation_id, input_version, created_at, values_redacted, values_internal) VALUES (?, ?, ?, ?, ?)')
         .run(op.id, newVersion, submittedAt, JSON.stringify(valuesRedacted), JSON.stringify(input.values))
@@ -2934,6 +3109,7 @@ class InternalStore implements RuntimeStore {
         operation = opened.operation
         events.push(...opened.events)
       }
+      this.#advanceCheckpointInWrite(runId, 'reconcile')
       return { submission, wait: waitAfter, operation, events, replayed: false, ...(waitOpened === undefined ? {} : { waitOpened }) }
     })
   }
@@ -2990,6 +3166,7 @@ class InternalStore implements RuntimeStore {
     }
     return this.#write('applyToolBatch', { runId }, () => {
       this.#ownedRun(actorId, runId)
+      this.#rejectLegacyInWrite(runId, 'applyToolBatch')
       const operations: OperationView[] = []
       const entries: SessionEntry[] = []
       const waits: WaitView[] = []
@@ -3022,6 +3199,7 @@ class InternalStore implements RuntimeStore {
         events.push(...opened.events)
       }
       // 等待绑定后重新读取操作视图，保证返回值反映 current_wait_id，而不是建批时的旧快照。
+      this.#advanceCheckpointInWrite(runId, 'reconcile')
       return { operations: operations.map((operation) => this.#operationViewById(operation.id)), entries, waits, events }
     })
   }
@@ -3221,6 +3399,7 @@ class InternalStore implements RuntimeStore {
       if (run.conversation_id !== null && run.conversation_id !== conversationId) {
         throw new RuntimeStoreError('invalid_input', 'run belongs to a different conversation', { runId: draft.runId })
       }
+      this.#rejectLegacyInWrite(draft.runId, 'appendSessionEntry')
     }
     this.#ensureInternalConversation(actorId, conversationId, createdAt)
     // A-03：tool_result 条目必须关联到存在、同 run、同归属且已处于五个确定终态的操作，且状态一致；
@@ -3777,6 +3956,7 @@ class InternalStore implements RuntimeStore {
     if (input.summary !== undefined && typeof input.summary !== 'string') throw new RuntimeStoreError('invalid_input', 'evidence summary must be a string')
     return this.#write('recordToolEvidence', { runId, operationId }, () => {
       this.#ownedRun(actorId, runId)
+      this.#rejectLegacyInWrite(runId, 'recordToolEvidence')
       const op = this.#ownedOperation(actorId, runId, operationId)
       if (Number(input.inputVersion) !== Number(op.input_version)) {
         throw new RuntimeStoreError('invalid_input', 'evidence inputVersion must match the operation current inputVersion')
