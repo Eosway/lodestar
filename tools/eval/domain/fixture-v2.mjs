@@ -22,7 +22,7 @@ const PARAM_NAME = /^[A-Za-z][A-Za-z0-9_]*$/
 const QUERY_NAME = /^[A-Za-z_][A-Za-z0-9_.-]*$/
 const RESOURCE_FIELD = /^[A-Za-z_][A-Za-z0-9_]*$/
 
-/** 兼容旧调用方：凡带 schemaVersion 的文档都走 v2 校验分支，不再当 v1 routes 数组。 */
+/** 形状判别：凡带 schemaVersion 的文档都视为 v2 文档并进入 v2 校验分支。 */
 export function looksLikeFixtureDocument(value) {
   return isPlainObject(value) && Object.prototype.hasOwnProperty.call(value, 'schemaVersion')
 }
@@ -657,10 +657,10 @@ export function normalizeFixtureV2(document) {
 }
 
 /**
- * 共享的 fixture 文件值加载器：根据文档形状选择 v2 校验或 v1 路由数组。
- * - v2：`looksLikeFixtureDocument(parsed)` 后立即 assertFixtureV2，返回原文档供 createStub 状态引擎消费；
- * - v1：数组或 `{routes: []}`，原样返回路由数组；
- * - invalid：其余形状由调用方按各自的旧错误码/文案拒绝，避免 runner/gate 各自复制 v2 分支。
+ * 共享的 fixture 文件值加载器：v2-only 运行时使用的形状判别与静态校验。
+ * - v2：`looksLikeFixtureDocument(parsed)` 后立即 assertFixtureV2，返回原文档供 v2 stateful stub 状态引擎消费；
+ * - 非 v2 形状（数组或 `{routes: []}`）返回 format:'v1' 缺口 marker，不提供旧路由回放兼容；
+ * - invalid：其余形状返回 format:'invalid'，由当前 v2-only 调用方 fail-closed 拒绝（case-v2/l3-live 对非 v2 marker 显式抛错）。
  */
 export function prepareFixtureDocument(parsed) {
   if (looksLikeFixtureDocument(parsed)) {

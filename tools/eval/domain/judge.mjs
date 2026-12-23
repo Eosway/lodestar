@@ -8,7 +8,7 @@
  *    wait 表单/版本/幂等、tool_result 与 Operation 一一对应、失败后的自纠，以及 transport 不变量。
  * 3. 轨迹违规返回可读的 code/category/message，不抛异常；只有 expectation 自身写错才抛 JudgeExpectationError。
  *
- * 完整输入输出契约见 scripts/lib/eval-judge.md。
+ * 完整输入输出契约以本模块导出的 validateJudgeExpectationV2 / judgeV2 的 JSDoc 与结构化错误码为准。
  */
 
 import { isDeepStrictEqual } from 'node:util'

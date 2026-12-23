@@ -1,4 +1,4 @@
-/** 透明记录型模型网关（v2 runtime 与 legacy gate 共用，无状态/无内部产品依赖）。 */
+/** 透明记录型模型网关（v2 runtime 独立实现，无状态/无内部产品依赖）。 */
 import { createServer as createHttpServer } from 'node:http'
 
 import { listenLoopbackHttpServer } from './loopback.mjs'

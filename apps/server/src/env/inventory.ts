@@ -5,7 +5,7 @@
  * 它存在的理由只有一个：让「有哪些变量、哪个必填、缺省是什么、给谁用」有一处可查，
  * 而不是靠 grep 26 个 `env.X` 自己拼。
  *
- * **这张表与代码的一致性由 `apps/server/test/env-inventory.test.ts` 扫描保证**：
+ * **这张表与代码的一致性由 `apps/server/test/contract/env-inventory.test.ts` 扫描保证**：
  * 少写一个（代码里读了、表里没有）或者多写一个（表里有、代码里没人读）都会红。
  * 它不检查行为——缺省值、必填性仍由各自的解析器决定；表里的 `default` 是**说明**，
  * 与解析器的默认值之间只有少数几处（`SCOPE_POLICY.fallback` 这类单一来源常量）有用例互指。

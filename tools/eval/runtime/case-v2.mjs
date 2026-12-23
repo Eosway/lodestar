@@ -1,9 +1,9 @@
 /**
- * P2 E0：迁移 case（schemaVersion:2）的共享 lint / 离线逐轮适配 runner。
+ * P2 E0：v2 case（schemaVersion:2）的共享 lint / 离线逐轮适配 runner。
  *
  * 本模块顶层只依赖纯函数与 task 内模块，不导入 apps/server 或 runtime 的 dist；
- * 只有真正执行 `runCaseV2` 时才动态加载 eval-harness，确保 clean clone 下 lint 可用。
- * expectation 校验唯一来源是 eval-judge.mjs 的 validateJudgeExpectationV2。
+ * 只有真正执行 `runCaseV2` 时才动态加载 runtime/harness.mjs，确保 clean clone 下 lint 可用。
+ * expectation 校验唯一来源是 domain/judge.mjs 的 validateJudgeExpectationV2。
  */
 
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
@@ -472,7 +472,7 @@ export async function runCaseV2(caseSpec, options = {}) {
 }
 
 /**
- * 运行 casesDir 下的 v2 cases；旧 v1 case（冻结 holdout/观察）跳过不跑。
+ * 运行 casesDir 下的 v2 cases；遇到非 schemaVersion:2 case 显式抛错拒绝（不再跳过）。
  */
 export async function runSuiteV2(options = {}) {
   const casesDir = resolve(options.casesDir)

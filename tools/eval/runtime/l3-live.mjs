@@ -3,7 +3,7 @@
  *
  * 只驱动四个冻结的 l3-core case；每个样本独立临时 SQLite、状态化 v2 stub、真实 dist server
  * 与真实 OpenAI-compatible 模型网关（通过本机透明记录代理）。判定复用同一个 judge v2，
- * 统计复用 eval-l3.mjs。本模块顶层不导入 eval-harness / dist，只有真正执行样本时才动态加载。
+ * 统计复用 domain/l3.mjs。本模块顶层不导入 runtime/harness.mjs / dist，只有真正执行样本时才动态加载。
  *
  * 测试只使用本机回环脚本化 upstream；本卡不执行真实模型，也不读取隐式环境脚本。
  */
@@ -316,7 +316,7 @@ export function preflightLiveDist({ root = DEFAULT_REPO_ROOT } = {}) {
   }
 }
 
-/** 选择恰好 4 个 layer==='l3-core' 的 v2 case；其他 layer/v1 不进入选择。 */
+/** 选择恰好 4 个 layer==='l3-core' 的 v2 case；其他 layer（含非 v2 文档）不进入选择。 */
 export function selectL3CoreCases({ casesDir, fixturesDir } = {}) {
   if (typeof casesDir !== 'string' || casesDir.length === 0) throw new LiveDriverError('cases_required', 'casesDir is required')
   const absCasesDir = resolve(casesDir)

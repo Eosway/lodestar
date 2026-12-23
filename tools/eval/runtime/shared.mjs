@@ -1,4 +1,4 @@
-/** v2 runtime 与冻结 legacy 共用的只读辅助：仓库标识、构建新鲜度与夹具加载。 */
+/** v2 runtime 只读辅助：仓库标识、构建新鲜度与 v2 夹具加载。 */
 import { spawnSync } from 'node:child_process'
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
 import { join, resolve } from 'node:path'
@@ -40,7 +40,8 @@ export function needsBuild({ root, entry = 'apps/server/dist/main.js', srcDir = 
 
 /**
  * 读一条 case 的夹具：先看 `<fixtures>/routes.json`（一 case 一份），再退到 `<fixtures>/<caseId>/routes.json`。
- * v2 文档经共享加载器校验后交给 stub 状态引擎；缺少夹具沿用空 v1 路由的旧行为。
+ * v2 文档经共享加载器校验后交给 v2 stub 状态引擎；缺少夹具返回既有缺口 marker（format:'v1'、空 value、routeCount:0），
+ * 由调用方按“非 v2 夹具”fail-closed，不伪造可用 v2 夹具。
  */
 export function loadCaseFixture(fixturesDir, caseId, fixtureRef) {
   const candidates = [join(fixturesDir, 'routes.json'), join(fixturesDir, String(fixtureRef ?? caseId), 'routes.json')]

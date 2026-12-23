@@ -7,7 +7,7 @@
  * 会得到 `TypeError: fetch failed / bad port`——这是测试端口分配与 fetch 安全端口列表耦合，
  * 不是产品回归，也不应通过调大超时/重试/跳过处理。
  *
- * 本 helper 与 `scripts/lib/eval-loopback.mjs` 的 WHATWG blocked-port 口径一致，但在此独立实现，
+ * 本 helper 与 `tools/eval/runtime/loopback.mjs` 的 WHATWG blocked-port 口径一致，但在此独立实现，
  * 不跨依赖 eval 工具链；只绑定 `127.0.0.1`。`findSafeLoopbackPort()` 先绑 127.0.0.1:0 探测，
  * 拿到端口后立即关闭；若命中 blocked 列表（或与上一次返回端口相同）则重试，最终只返回可安全
  * fetch 的端口；调用方随后用该端口显式 listen（`app.listen({ port: safePort, host: '127.0.0.1' })`
@@ -22,7 +22,7 @@ import { createServer as createNetServer, type Server as NetServer } from 'node:
 /** 只允许回环 IPv4 地址；findSafeLoopbackPort 不接受其他 host。 */
 export const SAFE_LOOPBACK_HOST = '127.0.0.1' as const
 
-/** Node 内置 fetch/undici 在发出请求前就会拒绝的 WHATWG bad-port 列表（与 eval-loopback.mjs 相同的 Node v24.24.0 口径）。 */
+/** Node 内置 fetch/undici 在发出请求前就会拒绝的 WHATWG bad-port 列表（与 `tools/eval/runtime/loopback.mjs` 相同的 Node v24.24.0 口径）。 */
 export const FETCH_BLOCKED_PORTS: readonly number[] = Object.freeze([
   1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69, 77, 79, 87, 95, 101, 102, 103, 104, 109, 110, 111, 113, 115, 117, 119, 123, 135, 137,
   139, 143, 161, 179, 389, 427, 465, 512, 513, 514, 515, 526, 530, 531, 532, 540, 548, 554, 556, 563, 587, 601, 636, 989, 990, 993, 995, 1719, 1720, 1723, 2049,
