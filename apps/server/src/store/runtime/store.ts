@@ -939,6 +939,21 @@ class InternalStore implements RuntimeStore {
     }
   }
 
+  /**
+   * 生命周期模块专用：将多个已校验存储原语组合为一个 SQLite 写事务。
+   * 仅同步回调；任一步抛错整批回滚（含事件与 last_event_seq）；事件只在 COMMIT 成功后通知。
+   */
+  transaction<T>(fn: () => T): T {
+    if (typeof fn !== 'function') throw new RuntimeStoreError('invalid_input', 'transaction callback must be a function')
+    return this.#write('transaction', {}, () => {
+      const result = fn()
+      if (typeof result === 'object' && result !== null && typeof (result as { then?: unknown }).then === 'function') {
+        throw new RuntimeStoreError('invalid_input', 'transaction callback must be synchronous')
+      }
+      return result
+    })
+  }
+
   #notifyEventsCommitted(touched: ReadonlyMap<string, { readonly actorId: string; lastSeq: number }>): void {
     for (const [runId, info] of touched) {
       const listeners: RuntimeEventsCommittedListener[] = []

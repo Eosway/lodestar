@@ -591,6 +591,8 @@ export interface RuntimeStore {
   close(): void
   /** 追加“事件已提交”监听器（COMMIT 成功后回调）；返回取消订阅函数。 */
   subscribeEventsCommitted?(listener: RuntimeEventsCommittedListener): () => void
+  /** 生命周期模块专用：将多个已校验存储原语组合为一个 SQLite 写事务（仅同步回调；异常整批回滚）。 */
+  transaction<T>(fn: () => T): T
   // W6b conversations（产品面与内部投影严格分流）
   createConversation(actorId: string, input: CreateConversationInput): ConversationSummary
   listConversations(actorId: string, query?: ListConversationsQuery): ConversationListResponse

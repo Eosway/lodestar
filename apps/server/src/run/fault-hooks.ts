@@ -7,6 +7,7 @@ export type RuntimeFaultPoint =
   | 'before_outbound'
   | 'after_outbound_before_persist'
   | 'after_result_before_transcript'
+  | 'before_terminal_commit'
   | 'before_decision_persist'
   | 'after_decision_persist'
   | 'outbox_mid_delivery'

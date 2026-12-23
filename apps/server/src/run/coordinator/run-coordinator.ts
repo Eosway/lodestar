@@ -26,6 +26,7 @@ import {
   type AgentSliceModelErrorKind,
   type OperationDispatchResult,
   type RedactionMaskOptions,
+  type AssistantPrivateState,
 } from '@eosway/lodestar-runtime'
 import { isRetryable, isRunTerminal, type ErrorCode, type OperationView, type RouteHint, type RunFailure, type RunView } from '@eosway/lodestar-spec'
 
@@ -43,6 +44,7 @@ import {
   type SessionEntryDraft,
 } from '../../store/runtime/index.js'
 import type { RuntimeFaultHooks } from '../fault-hooks.js'
+import { finalizeRunWithAnswer } from '../lifecycle/index.js'
 import { createStepBudget, RuntimeOperationDispatcher, type RuntimeOperationDispatcherOptions } from './operation-dispatcher.js'
 import { CoordinatorToolBoundary, type CreatedOperationRecord, type PlannedInvalidCall } from './tool-boundary.js'
 import { buildInputWaitForm } from '../waits/wait-form.js'
@@ -208,6 +210,7 @@ interface DriverRunState {
   toolBatchCommitted: boolean
   lastAssistantText?: string
   hostAssistant?: AgentSliceAssistantFact
+  finalAssistant?: AgentSliceAssistantFact
 }
 
 const DEFAULT_BUDGETS = { transportRetries: 1, maxModelStepRetries: 1, maxCompressionAttempts: 1 } as const
@@ -234,6 +237,7 @@ const CLOSING_BLOCKED_STORE_METHODS = new Set<string>([
   'appendSessionEntry',
   'appendAudit',
   'recordToolEvidence',
+  'transaction',
 ])
 
 function messageOf(error: unknown): string {
@@ -1766,8 +1770,16 @@ class RuntimeRunCoordinator implements RunCoordinator {
       }
       const toolCallCount = result.assistant?.toolCalls.length ?? 0
       if (toolCallCount === 0) {
-        const answer = result.assistant?.text ?? state.lastAssistantText ?? ''
-        return this.#completeRun(actorId, job.runId, answer)
+        const finalAssistant = state.finalAssistant
+        const answer = finalAssistant?.text ?? result.assistant?.text ?? state.lastAssistantText ?? ''
+        if (finalAssistant === undefined) return this.#completeRun(actorId, job.runId, answer)
+        return this.#completeRun(actorId, job.runId, answer, {
+          entryId: state.assistantEntryId,
+          conversationId: projectionConversationId,
+          createdAt: this.#now(),
+          text: finalAssistant.text,
+          ...(finalAssistant.privateState === undefined ? {} : { privateState: finalAssistant.privateState }),
+        })
       }
       if (result.toolBatch === undefined || result.toolBatch.results.length === 0) {
         return this.#failRun(actorId, job.runId, 'INTERNAL', 'assistant requested tools but driver reported no executed results')
@@ -1858,22 +1870,8 @@ class RuntimeRunCoordinator implements RunCoordinator {
           state.assistantSeen = true
           state.lastAssistantText = fact.assistant.text
           if (fact.assistant.toolCalls.length === 0) {
-            // 无工具调用：不存在配对问题，直接提交最终答复文本。
-            store.appendSessionEntry(
-              actorId,
-              {
-                id: state.assistantEntryId,
-                conversationId,
-                createdAt: this.#now(),
-                runId: job.runId,
-                kind: 'assistant_message',
-                text: fact.assistant.text,
-                toolCalls: [],
-                ...(fact.assistant.privateState === undefined ? {} : { privateState: fact.assistant.privateState }),
-              },
-              { redaction: this.#readRunRedaction(actorId, job.runId) }
-            )
-            state.assistantEntryCommitted = true
+            // 无工具调用：最终答复缓冲到收口阶段，与会话条目、Run 终态、持久事件同事务提交。
+            state.finalAssistant = fact.assistant
             return
           }
           // 含工具调用的助手消息先缓冲到同批 tool_batch 事实再决定是否提交：
@@ -2020,18 +2018,38 @@ class RuntimeRunCoordinator implements RunCoordinator {
     }
   }
 
-  #completeRun(actorId: string, runId: string, answer: string): RunView {
+  #completeRun(
+    actorId: string,
+    runId: string,
+    answer: string,
+    finalEntry?: {
+      readonly entryId: string
+      readonly conversationId: string
+      readonly createdAt: string
+      readonly text: string
+      readonly privateState?: AssistantPrivateState
+    }
+  ): RunView {
     if (this.#closing) return this.#closingView(actorId, runId)
     const { store } = this.#options
     const unknown = store.listOperations(actorId, runId).filter((operation) => operation.status === 'unknown')
     if (unknown.length > 0) {
       return this.#failRun(actorId, runId, 'OPERATION_OUTCOME_UNKNOWN', 'unresolved unknown operation outcome blocks completion')
     }
-    const finished = store.updateRunStatus(actorId, runId, {
-      status: 'completed',
-      at: this.#now(),
-      ...(answer.length > 0 ? { answer } : {}),
-    }).run
+    const at = this.#now()
+    // 最终答复条目、Run 终态与持久事件一次事务提交（窗口 2 收口）；无最终答复条目时维持原单事务终态。
+    const finished =
+      finalEntry === undefined
+        ? store.updateRunStatus(actorId, runId, { status: 'completed', at, ...(answer.length > 0 ? { answer } : {}) }).run
+        : finalizeRunWithAnswer(store, {
+            actorId,
+            runId,
+            at,
+            answer,
+            entry: finalEntry,
+            redaction: this.#readRunRedaction(actorId, runId),
+            ...(this.#options.faultHooks === undefined ? {} : { faultHooks: this.#options.faultHooks }),
+          }).run
     this.#options.deltaBus?.closeRun(actorId, runId)
     return finished
   }
