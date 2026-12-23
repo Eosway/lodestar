@@ -21,6 +21,7 @@ import {
   extractPathProblem,
   issuesOf,
   pathParamIssues,
+  queryDefaultsIssues,
   uiChartIssues,
   verifyIssues,
 } from './validators.js'
@@ -208,6 +209,7 @@ export function compileCapset(files: CapsetFiles, schemas: SchemaSet, options: C
     issues.push(...verifyCheck.issues)
     if (verifyCheck.pending !== undefined) pendingVerifies.push(verifyCheck.pending)
     issues.push(...pathParamIssues(binding, extractFile))
+    issues.push(...queryDefaultsIssues(tool, binding, extractFile, validators.ajv))
     for (const [key, expression] of Object.entries(binding.request.extract ?? {})) {
       const problem = extractPathProblem(expression)
       if (problem !== undefined) {

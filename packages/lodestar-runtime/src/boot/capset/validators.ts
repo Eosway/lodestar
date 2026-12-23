@@ -504,6 +504,140 @@ export function pathParamIssues(binding: Binding, file: string): CapsetIssue[] {
   return issues
 }
 
+const QUERY_DEFAULT_ROOT_SCHEMA_KEYWORDS = new Set([
+  'type',
+  'properties',
+  'required',
+  'additionalProperties',
+  '$schema',
+  '$id',
+  'title',
+  'description',
+  '$defs',
+  'definitions',
+])
+
+function isPrototypeKey(key: string): boolean {
+  return key === '__proto__' || key === 'prototype' || key in Object.prototype
+}
+
+function validateQueryDefaultValue(
+  ajv: Ajv2020,
+  rootSchema: Record<string, unknown>,
+  propertySchema: Record<string, unknown>,
+  value: unknown
+): { readonly ok: true } | { readonly ok: false; readonly reason: string } {
+  for (const key of Object.keys(rootSchema)) {
+    if (!QUERY_DEFAULT_ROOT_SCHEMA_KEYWORDS.has(key)) {
+      return { ok: false, reason: `根 inputSchema 含无法隔离的关键字 ${key}` }
+    }
+  }
+  const wrapper: Record<string, unknown> = {
+    type: 'object',
+    properties: { value: propertySchema },
+    required: ['value'],
+    additionalProperties: false,
+  }
+  if (Object.hasOwn(rootSchema, '$defs')) wrapper['$defs'] = rootSchema['$defs']
+  if (Object.hasOwn(rootSchema, 'definitions')) wrapper['definitions'] = rootSchema['definitions']
+  try {
+    const validate = ajv.compile(wrapper)
+    if (validate({ value })) return { ok: true }
+    return { ok: false, reason: '不符合入参 schema' }
+  } catch (error) {
+    return { ok: false, reason: describeError(error) }
+  }
+}
+
+/**
+ * 端点级 queryDefaults 的装载期不变量：只允许直接映射可选根入参的标量缺省值。
+ * 路径与消息是 B-125 预审冻结契约（/request/queryDefaults/<key>）。
+ */
+export function queryDefaultsIssues(tool: ToolManifest, binding: Binding, file: string, ajv: Ajv2020): CapsetIssue[] {
+  const request = binding.request as unknown as Record<string, unknown>
+  if (!hasOwn(request, 'queryDefaults')) return []
+
+  const rawDefaults = request['queryDefaults']
+  const issues: CapsetIssue[] = []
+  if (!isRecord(rawDefaults)) return []
+
+  const query = request['query']
+  const queryRecord = isRecord(query) ? query : undefined
+  const schema = tool.inputSchema
+  const properties = isRecord(schema) && isRecord(schema['properties']) ? schema['properties'] : undefined
+  const required = isRecord(schema) && Array.isArray(schema['required']) ? schema['required'].filter((item): item is string => typeof item === 'string') : []
+
+  for (const key of Object.keys(rawDefaults)) {
+    const path = `/request/queryDefaults/${escapePointerSegment(key)}`
+    if (isPrototypeKey(key)) {
+      issues.push({ file, path, message: `queryDefaults 含非法原型键：${key}` })
+      continue
+    }
+    if (queryRecord === undefined || !hasOwn(queryRecord, key)) {
+      issues.push({ file, path, message: `queryDefaults 键不在 request.query 中：${key}` })
+      continue
+    }
+    const expression = queryRecord[key]
+    if (typeof expression !== 'string' || !/^\$\.[^.[\]]+$/.test(expression)) {
+      issues.push({ file, path, message: `queryDefaults 只允许直接映射 $.prop：${key}` })
+      continue
+    }
+    const prop = expression.slice(2)
+    if (isPrototypeKey(prop)) {
+      issues.push({ file, path, message: `queryDefaults 含非法原型键：${key}` })
+      continue
+    }
+    if (properties === undefined || !hasOwn(properties, prop) || !isRecord(properties[prop])) {
+      issues.push({ file, path, message: `queryDefaults 目标入参不存在：${prop}` })
+      continue
+    }
+    if (required.includes(prop)) {
+      issues.push({ file, path, message: `queryDefaults 不能作用于必填入参：${prop}` })
+      continue
+    }
+    const propertySchema = properties[prop] as Record<string, unknown>
+    const value = rawDefaults[key]
+    if (Object.hasOwn(propertySchema, 'default') && propertySchema['default'] !== value) {
+      issues.push({ file, path, message: `queryDefaults 默认值与 inputSchema default 不一致：${prop}` })
+      continue
+    }
+    if (!isRecord(schema)) {
+      issues.push({ file, path, message: `queryDefaults 无法校验默认值：inputSchema 不是对象` })
+      continue
+    }
+    const validation = validateQueryDefaultValue(ajv, schema, propertySchema, value)
+    if (!validation.ok) {
+      const message =
+        validation.reason === '不符合入参 schema' ? `queryDefaults 默认值不符合入参 schema：${prop}` : `queryDefaults 无法校验默认值：${validation.reason}`
+      issues.push({ file, path, message })
+    }
+  }
+
+  if (queryRecord !== undefined) {
+    for (const key of Object.keys(queryRecord)) {
+      if (isPrototypeKey(key)) {
+        issues.push({
+          file,
+          path: `/request/query/${escapePointerSegment(key)}`,
+          message: `queryDefaults 含非法原型键：${key}`,
+        })
+      }
+    }
+  }
+  if (properties !== undefined) {
+    for (const key of Object.keys(properties)) {
+      if (isPrototypeKey(key)) {
+        issues.push({
+          file,
+          path: `/inputSchema/properties/${escapePointerSegment(key)}`,
+          message: `queryDefaults 含非法原型键：${key}`,
+        })
+      }
+    }
+  }
+  return issues
+}
+
 /**
  * 写类工具必须有后置核验：`verify` 回答「写完之后凭什么认为它生效了」，没有它只能靠后端口头保证。
  *

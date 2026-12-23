@@ -29,6 +29,11 @@
         },
         "headers": { "type": "object", "additionalProperties": { "type": "string" } },
         "query": { "type": "object" },
+        "queryDefaults": {
+          "type": "object",
+          "additionalProperties": { "type": ["string", "number", "boolean"] },
+          "minProperties": 1
+        },
         "body": { "type": "object" },
         "successWhen": { "$ref": "#/$defs/assertion" },
         "businessFailure": {

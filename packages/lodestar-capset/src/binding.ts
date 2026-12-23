@@ -20,6 +20,8 @@ export interface HttpRequestSpec {
   readonly pathParams?: Record<string, MappingValue>
   readonly headers?: Record<string, string>
   readonly query?: Record<string, MappingValue>
+  /** 端点级 query 缺省值：仅当映射值严格为 undefined 时填充；值为 JSON 标量。 */
+  readonly queryDefaults?: Record<string, string | number | boolean>
   readonly body?: Record<string, MappingValue>
   readonly successWhen?: Assertion
   /** 缺省 = 没有声明证据：已出站写失败只能 `unknown(outbound:true)`。 */

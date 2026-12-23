@@ -830,6 +830,13 @@ export const schemas: SchemaSet = {
           query: {
             type: 'object',
           },
+          queryDefaults: {
+            type: 'object',
+            additionalProperties: {
+              type: ['string', 'number', 'boolean'],
+            },
+            minProperties: 1,
+          },
           body: {
             type: 'object',
           },
