@@ -123,7 +123,7 @@ export function validateManifest(manifest) {
   if (!Array.isArray(manifest.packages)) {
     fail('[manifest] packages must be an array')
   } else {
-    if (manifest.packages.length !== 7) fail('[manifest] packages must contain exactly 7 entries')
+    if (manifest.packages.length !== 8) fail('[manifest] packages must contain exactly 8 entries')
     manifest.packages.forEach((pkg, index) => {
       if (!isPlainObject(pkg) || !keysEqual(pkg, PACKAGE_KEYS)) {
         fail(`[manifest] packages[${index}] must contain exactly dir,name,projects,notApplicable`)

@@ -1,0 +1,216 @@
+/**
+ * Control-owned external and execution ports.
+ *
+ * These interfaces are neutral: no HTTP, SQLite, Pi, provider SDK, or runtime
+ * implementation types appear here. The server composition root adapts the
+ * host and runtime to these shapes in a later batch.
+ */
+import type {
+  ApprovalBinding,
+  AttemptId,
+  CapabilityRef,
+  CapabilityRevision,
+  CommandReceipt,
+  CommittedAssistantMessage,
+  CommittedToolResult,
+  ContentDigest,
+  ConversationId,
+  DispatchId,
+  EpochMillis,
+  ExecutionOwner,
+  OperationId,
+  PermissionRef,
+  ProofRef,
+  ProgressPosition,
+  RunId,
+  TrustedScope,
+  TurnBatchId,
+  TurnCompletion,
+  WaitId,
+  WriteDispatchFact,
+} from './facts.js'
+
+export interface ClockPort {
+  now(): EpochMillis
+}
+
+export interface ExecutionInstancePort {
+  isActive(instanceId: string): Promise<boolean>
+}
+
+export interface CommittedNotification {
+  readonly scope: TrustedScope
+  readonly conversationId?: ConversationId
+  readonly runId?: RunId
+  readonly eventSequence: number
+  readonly committedAt: EpochMillis
+}
+
+export interface NotificationPort {
+  notifyCommitted(notification: CommittedNotification): Promise<void>
+}
+
+export type AuthorizationPurpose = 'read' | 'subscribe' | 'model' | 'tool' | 'verification' | 'host-write'
+
+export interface AuthorityRequest {
+  readonly scope: TrustedScope
+  readonly purpose: AuthorizationPurpose
+  readonly action: string
+  readonly target: string
+  readonly fieldScope?: readonly string[]
+  readonly authorizationRef?: ProofRef
+  readonly now: EpochMillis
+}
+
+export type AuthorityDecision =
+  | {
+      readonly outcome: 'granted'
+      readonly scope: TrustedScope
+      readonly validUntil: EpochMillis
+      readonly proofRef: ProofRef
+      readonly fieldScope?: readonly string[]
+    }
+  | { readonly outcome: 'denied'; readonly reason: string }
+  | { readonly outcome: 'unverifiable'; readonly reason: string }
+
+export interface AuthorityPort {
+  authorize(request: AuthorityRequest): Promise<AuthorityDecision>
+}
+
+export interface CapabilityResolutionRequest {
+  readonly capsetRef: string
+  readonly capabilityRef: CapabilityRef
+  readonly capabilityRevision: CapabilityRevision
+  readonly mode: 'preparation' | 'dispatch' | 'verification'
+  readonly inputDigest: ContentDigest
+}
+
+export interface CapabilityResolution {
+  readonly capabilityRef: CapabilityRef
+  readonly revision: CapabilityRevision
+  readonly preparableFields: readonly string[]
+  readonly confirmationRequired: boolean
+  readonly requestMapping: {
+    readonly bindingRevision: string
+    readonly normalizedInputDigest: ContentDigest
+  }
+  readonly evidenceRule: { readonly kind: 'operation-result' } | { readonly kind: 'bound-read'; readonly readCapabilityRef: CapabilityRef }
+}
+
+export type CapabilityResolutionResult =
+  | { readonly outcome: 'resolved'; readonly value: CapabilityResolution }
+  | { readonly outcome: 'missing' }
+  | { readonly outcome: 'incompatible'; readonly reason: string }
+
+export interface CapabilityResolver {
+  resolve(request: CapabilityResolutionRequest): Promise<CapabilityResolutionResult>
+}
+
+export interface RuntimeExecutionStart {
+  readonly scope: TrustedScope
+  readonly runId: RunId
+  readonly owner: ExecutionOwner
+  readonly committedProgress: ProgressPosition
+  readonly permissionRef: PermissionRef
+}
+
+export interface RuntimeTurnHandoff {
+  readonly batchId: TurnBatchId
+  readonly assistant: CommittedAssistantMessage
+  readonly results: readonly CommittedToolResult[]
+  readonly completion: TurnCompletion
+  readonly waitingPlan?: {
+    readonly waitId: WaitId
+    readonly operationIds: readonly OperationId[]
+    readonly orderedToolCallIds: readonly string[]
+  }
+  readonly stopReason?: string
+}
+
+export type RuntimeExecutionOutcome =
+  | { readonly kind: 'turn-handoff'; readonly handoff: RuntimeTurnHandoff }
+  | { readonly kind: 'waiting'; readonly waitId: WaitId; readonly operationIds: readonly OperationId[] }
+  | { readonly kind: 'stopped'; readonly reason: string }
+  | { readonly kind: 'terminal'; readonly finalAnswer?: string }
+
+export interface RuntimeContinuationDecision {
+  readonly scope: TrustedScope
+  readonly runId: RunId
+  readonly batchId: TurnBatchId
+  readonly receipt: CommandReceipt
+  readonly continuation: 'continue' | 'stop'
+}
+
+export interface RuntimeExecutionPort {
+  startOrResume(input: RuntimeExecutionStart): Promise<RuntimeExecutionOutcome>
+  deliverContinuation(decision: RuntimeContinuationDecision): Promise<void>
+}
+
+export type OutboundPurpose = 'model' | 'business-read' | 'confirmed-write' | 'bound-read' | 'host-action'
+
+export interface OutboundPermissionBinding {
+  readonly permissionRef: PermissionRef
+  readonly scope: TrustedScope
+  readonly purpose: OutboundPurpose
+  readonly target: string
+  readonly requestDigest: ContentDigest
+  readonly attemptId: AttemptId
+  readonly dispatchId?: DispatchId
+  readonly approval?: ApprovalBinding
+  readonly validUntil: EpochMillis
+}
+
+export interface OutboundRequest {
+  readonly permission: OutboundPermissionBinding
+  readonly payloadDigest: ContentDigest
+  readonly now: EpochMillis
+}
+
+export interface OutboundReceipt {
+  readonly requestDigest: ContentDigest
+  readonly attemptId: AttemptId
+  readonly receivedAt: EpochMillis
+  readonly responseDigest?: ContentDigest
+  readonly evidenceRef?: string
+}
+
+export interface ModelOutboundPort {
+  send(request: OutboundRequest): Promise<OutboundReceipt>
+}
+
+export interface BusinessReadPort {
+  read(request: OutboundRequest): Promise<OutboundReceipt>
+}
+
+export interface ConfirmedWritePort {
+  dispatch(request: OutboundRequest & { readonly dispatchQualification: WriteDispatchFact }): Promise<OutboundReceipt>
+}
+
+export interface BoundReadPort {
+  readBound(
+    request: OutboundRequest & {
+      readonly originalOperationId: OperationId
+      readonly readCapabilityRef: CapabilityRef
+    }
+  ): Promise<OutboundReceipt>
+}
+
+export type HostAction =
+  | { readonly kind: 'navigate'; readonly target: string }
+  | { readonly kind: 'draft'; readonly target: string; readonly draftDigest: ContentDigest }
+  | {
+      readonly kind: 'field-suggestion'
+      readonly target: string
+      readonly field: string
+      readonly valueDigest: ContentDigest
+    }
+  | {
+      readonly kind: 'write'
+      readonly target: string
+      readonly requestDigest: ContentDigest
+      readonly qualification: WriteDispatchFact
+    }
+
+export interface HostActionPort {
+  perform(request: { readonly permission: OutboundPermissionBinding; readonly action: HostAction; readonly now: EpochMillis }): Promise<OutboundReceipt>
+}

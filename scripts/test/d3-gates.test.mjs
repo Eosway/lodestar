@@ -28,7 +28,7 @@ import {
 } from '../lib/d3-gates.mjs'
 
 const GOLDEN_TYPECHECK =
-  'node scripts/check-test-projects.mjs && node scripts/check-test-layers.mjs && node scripts/check-d3-gates.mjs && node --test scripts/test/d3-gates.test.mjs && tsc -b --force && tsc -b --force packages/lodestar-spec/tsconfig.test.json packages/lodestar-core/tsconfig.test.json packages/lodestar-capset/tsconfig.test.json packages/lodestar-client/tsconfig.test.json packages/lodestar-vue/tsconfig.test.json packages/lodestar-runtime/tsconfig.test.json apps/server/tsconfig.test.json'
+  'node scripts/check-test-projects.mjs && node scripts/check-test-layers.mjs && node scripts/check-d3-gates.mjs && node --test scripts/test/d3-gates.test.mjs && node scripts/check-module-boundaries.mjs && node --test scripts/test/module-boundaries.test.mjs && tsc -b --force && tsc -b --force packages/lodestar-spec/tsconfig.test.json packages/lodestar-core/tsconfig.test.json packages/lodestar-capset/tsconfig.test.json packages/lodestar-client/tsconfig.test.json packages/lodestar-vue/tsconfig.test.json packages/lodestar-runtime/tsconfig.test.json apps/server/tsconfig.test.json packages/lodestar-control/tsconfig.test.json'
 
 const GOLDEN_STEPS = [
   { id: 'typecheck', name: 'Run type check', run: 'pnpm run typecheck', verifier: 'pnpm typecheck' },
@@ -64,7 +64,7 @@ const GOLDEN_ROOT_SCRIPTS = {
 }
 const GOLDEN_ROOT_LAYER_SCRIPTS = {
   'test:unit':
-    'pnpm --filter @eosway/lodestar-server run test:unit && pnpm --filter @eosway/lodestar-spec run test:unit && pnpm --filter @eosway/lodestar-core run test:unit && pnpm --filter @eosway/lodestar-capset run test:unit && pnpm --filter @eosway/lodestar-runtime run test:unit && pnpm --filter @eosway/lodestar-client run test:unit && pnpm --filter @eosway/lodestar-vue run test:unit',
+    'pnpm --filter @eosway/lodestar-server run test:unit && pnpm --filter @eosway/lodestar-spec run test:unit && pnpm --filter @eosway/lodestar-core run test:unit && pnpm --filter @eosway/lodestar-capset run test:unit && pnpm --filter @eosway/lodestar-runtime run test:unit && pnpm --filter @eosway/lodestar-client run test:unit && pnpm --filter @eosway/lodestar-vue run test:unit && pnpm --filter @eosway/lodestar-control run test:unit',
   'test:contract:source':
     'pnpm --filter @eosway/lodestar-server run test:contract:source && pnpm --filter @eosway/lodestar-spec run test:contract:source && pnpm --filter @eosway/lodestar-runtime run test:contract:source && pnpm --filter @eosway/lodestar-client run test:contract:source && pnpm --filter @eosway/lodestar-vue run test:contract:source',
   'test:contract:dist': 'pnpm --filter @eosway/lodestar-runtime run test:contract:dist && pnpm --filter @eosway/lodestar-server run test:contract:dist',
@@ -96,6 +96,7 @@ const GOLDEN_PACKAGE_SCRIPTS = {
     'test:integration': 'vitest run --project integration',
     'test:examples': 'vitest run --project examples',
   },
+  'packages/lodestar-control': { 'test:unit': 'vitest run --project unit' },
 }
 const GOLDEN_LAYERS = [
   { key: 'unit', script: 'test:unit' },
@@ -204,6 +205,19 @@ const GOLDEN_PACKAGES = [
     },
     notApplicable: {
       contractArtifact: 'binding 两包无消费构建产物的契约测试',
+    },
+  },
+  {
+    dir: 'packages/lodestar-control',
+    name: '@eosway/lodestar-control',
+    projects: {
+      unit: { name: 'unit', include: ['test/unit/**/*.test.ts'], exclude: [] },
+    },
+    notApplicable: {
+      contractSource: '无独立源码契约项目（10a 仅端口与内存替身）',
+      contractArtifact: '无对外人工产物契约（10a 不产出对外产物契约测试）',
+      integration: '纯端口包无 I/O 集成（10a 不做真实 SQLite/HTTP）',
+      examples: '无示例',
     },
   },
 ]
@@ -373,6 +387,8 @@ test('validateManifest rejects structural invariant violations', () => {
     'release matrix': (m) => (m.workflows.release.matrix = []),
     'duplicate package name': (m) => (m.packages[1].name = m.packages[0].name),
     'duplicate package dir': (m) => (m.packages[1].dir = m.packages[0].dir),
+    'packages dropped to seven': (m) => m.packages.pop(),
+    'packages extended to nine': (m) => m.packages.push({ ...m.packages[0], dir: 'packages/lodestar-extra', name: '@eosway/lodestar-extra' }),
     'parent traversal package dir': (m) => (m.packages[0].dir = '../apps/server'),
     'absolute package dir': (m) => (m.packages[0].dir = '/apps/server'),
     'drive package dir': (m) => (m.packages[0].dir = 'C:/apps/server'),
@@ -419,6 +435,9 @@ test('golden deep-locks the complete package matrix against synchronized weakeni
     'distDeps reordered': (m) => m.packages[4].projects.contractArtifact.distDeps.reverse(),
     'notApplicable reason changed': (m) => (m.packages[0].notApplicable.examples = 'weakened'),
     'rootLayerOrder reversed': (m) => m.rootLayerOrder.contractArtifact.reverse(),
+    'control include weakened': (m) => (m.packages[7].projects.unit.include[0] = 'test/unit/**/*.spec.ts'),
+    'control notApplicable changed': (m) => (m.packages[7].notApplicable.contractSource = 'weakened'),
+    'control package dropped': (m) => m.packages.pop(),
   }
   for (const [name, mutate] of Object.entries(mutations)) {
     const copy = clone(manifest)
@@ -435,6 +454,12 @@ test('script assertions R1-R9 reject mutations and allow unrelated scripts', () 
 
   const rootMutations = {
     'typecheck missing layers': (root) => (root.scripts.typecheck = root.scripts.typecheck.replace('node scripts/check-test-layers.mjs && ', '')),
+    'typecheck missing module-boundary guard': (root) =>
+      (root.scripts.typecheck = root.scripts.typecheck.replace('node scripts/check-module-boundaries.mjs && ', '')),
+    'typecheck missing module-boundary selftest': (root) =>
+      (root.scripts.typecheck = root.scripts.typecheck.replace('node --test scripts/test/module-boundaries.test.mjs && ', '')),
+    'typecheck missing control test project': (root) =>
+      (root.scripts.typecheck = root.scripts.typecheck.replace(' packages/lodestar-control/tsconfig.test.json', '')),
     'typecheck append command': (root) => (root.scripts.typecheck += ' && echo extra'),
     'typecheck includes wire': (root) => (root.scripts.typecheck += ' && node scripts/check-wire-codes.mjs'),
     'typecheck layers before projects': (root) => {
@@ -453,6 +478,8 @@ test('script assertions R1-R9 reject mutations and allow unrelated scripts', () 
         'pnpm --filter @eosway/lodestar-server run test:contract:dist && pnpm --filter @eosway/lodestar-runtime run test:contract:dist'),
     'unit misses package': (root) =>
       (root.scripts['test:unit'] = root.scripts['test:unit'].replace(' && pnpm --filter @eosway/lodestar-vue run test:unit', '')),
+    'unit misses control': (root) =>
+      (root.scripts['test:unit'] = root.scripts['test:unit'].replace(' && pnpm --filter @eosway/lodestar-control run test:unit', '')),
     'unit extra flag': (root) => (root.scripts['test:unit'] += ' --passWithNoTests'),
     'build becomes true': (root) => (root.scripts.build = 'true'),
     'lint value changed': (root) => (root.scripts.lint = 'eslint .'),
@@ -477,6 +504,10 @@ test('script assertions R1-R9 reject mutations and allow unrelated scripts', () 
     'layer script removed': (byDir) => delete byDir['packages/lodestar-vue'].scripts['test:examples'],
     'package layer flag added': (byDir) => (byDir['apps/server'].scripts['test:unit'] += ' --passWithNoTests'),
     'package test if-present': (byDir) => (byDir['packages/lodestar-client'].scripts['test:unit'] += ' --if-present'),
+    'control notApplicable script added': (byDir) => (byDir['packages/lodestar-control'].scripts['test:integration'] = 'vitest run --project integration'),
+    'control unit script changed': (byDir) => (byDir['packages/lodestar-control'].scripts['test:unit'] = 'vitest run --project unit --passWithNoTests'),
+    'control unit if-present': (byDir) => (byDir['packages/lodestar-control'].scripts['test:unit'] += ' --if-present'),
+    'control forbidden test script added': (byDir) => (byDir['packages/lodestar-control'].scripts.test = 'vitest run --project unit'),
   }
   for (const [name, mutate] of Object.entries(packageMutations)) {
     const rootPackage = clone(base.rootPackage)

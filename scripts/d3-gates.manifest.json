@@ -108,12 +108,25 @@
       "notApplicable": {
         "contractArtifact": "binding 两包无消费构建产物的契约测试"
       }
+    },
+    {
+      "dir": "packages/lodestar-control",
+      "name": "@eosway/lodestar-control",
+      "projects": {
+        "unit": { "name": "unit", "include": ["test/unit/**/*.test.ts"], "exclude": [] }
+      },
+      "notApplicable": {
+        "contractSource": "无独立源码契约项目（10a 仅端口与内存替身）",
+        "contractArtifact": "无对外人工产物契约（10a 不产出对外产物契约测试）",
+        "integration": "纯端口包无 I/O 集成（10a 不做真实 SQLite/HTTP）",
+        "examples": "无示例"
+      }
     }
   ],
   "rootScripts": [
     {
       "key": "typecheck",
-      "value": "node scripts/check-test-projects.mjs && node scripts/check-test-layers.mjs && node scripts/check-d3-gates.mjs && node --test scripts/test/d3-gates.test.mjs && tsc -b --force && tsc -b --force packages/lodestar-spec/tsconfig.test.json packages/lodestar-core/tsconfig.test.json packages/lodestar-capset/tsconfig.test.json packages/lodestar-client/tsconfig.test.json packages/lodestar-vue/tsconfig.test.json packages/lodestar-runtime/tsconfig.test.json apps/server/tsconfig.test.json"
+      "value": "node scripts/check-test-projects.mjs && node scripts/check-test-layers.mjs && node scripts/check-d3-gates.mjs && node --test scripts/test/d3-gates.test.mjs && node scripts/check-module-boundaries.mjs && node --test scripts/test/module-boundaries.test.mjs && tsc -b --force && tsc -b --force packages/lodestar-spec/tsconfig.test.json packages/lodestar-core/tsconfig.test.json packages/lodestar-capset/tsconfig.test.json packages/lodestar-client/tsconfig.test.json packages/lodestar-vue/tsconfig.test.json packages/lodestar-runtime/tsconfig.test.json apps/server/tsconfig.test.json packages/lodestar-control/tsconfig.test.json"
     },
     { "key": "lint", "value": "eslint . --cache" },
     { "key": "format:check", "value": "prettier --check ." },
