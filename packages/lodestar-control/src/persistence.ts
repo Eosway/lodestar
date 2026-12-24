@@ -19,12 +19,18 @@ import type {
   CommitTurnInput,
   CommitTurnResult,
   CommittedContextInputs,
+  CommandId,
+  CommandReceipt,
+  ContentDigest,
   ConversationId,
+  ConversationFact,
   ConversationPage,
   CreateConversationInput,
   CreateConversationResult,
   FinalizeRunInput,
   FinalizeRunResult,
+  EpochMillis,
+  OperationId,
   PersistenceResult,
   RecordAuthorizationBlockInput,
   RecordCancellationInput,
@@ -45,10 +51,12 @@ import type {
   ResolveWaitResult,
   ResourceAccessSnapshot,
   ResumeAuthorizationInput,
+  RunFact,
   RunEventWindow,
   RunId,
   RunSnapshot,
   TrustedScope,
+  WaitId,
   ConsumeWriteDispatchInput,
   ConsumeWriteDispatchResult,
 } from './facts.js'
@@ -146,4 +154,133 @@ export interface ControlQueries {
   readConversationPage(input: ConversationPageQueryInput): Promise<PersistenceResult<ConversationPage>>
   readCommittedContextInputs(input: CommittedContextQueryInput): Promise<PersistenceResult<CommittedContextInputs>>
   readRecoveryCandidates(input: RecoveryCandidatesQueryInput): Promise<PersistenceResult<RecoveryCandidates>>
+}
+
+// ---------------------------------------------------------------------------
+// P02-20 governed resource access ports (contract appendix §4.1).
+//
+// These additions are intentionally private to the persistence port type layer.
+// The original 10a interfaces above stay untouched.
+// ---------------------------------------------------------------------------
+
+type Scoped = { readonly scope: TrustedScope }
+export type ConversationKey = Scoped & { readonly conversationId: ConversationId }
+export type RunKey = Scoped & { readonly runId: RunId }
+export type WaitKey = RunKey & { readonly waitId: WaitId }
+export type ConversationListQuery = { readonly includeArchived: boolean; readonly limit: number }
+export type EntriesQuery = { readonly afterSeq: number; readonly limit: number }
+export type EventsQuery = { readonly afterSequence: number; readonly limit: number; readonly throughSequence?: number }
+
+export type GovernedCommandKind = 'conversation.create' | 'run.accept'
+export type ReceiptKey = Scoped & { readonly kind: GovernedCommandKind; readonly commandId: CommandId }
+export type ReceiptTarget =
+  | { readonly kind: 'conversation.create'; readonly conversationId: ConversationId }
+  | { readonly kind: 'run.accept'; readonly conversationId: ConversationId; readonly runId: RunId }
+export type ReceiptRecord =
+  | {
+      readonly target: Extract<ReceiptTarget, { kind: 'conversation.create' }>
+      readonly receipt: CommandReceipt
+      readonly title: string
+      readonly createdAt: EpochMillis
+    }
+  | { readonly target: Extract<ReceiptTarget, { kind: 'run.accept' }>; readonly receipt: CommandReceipt }
+export type GovernedAdmissionTarget =
+  { readonly kind: 'existing-conversation'; readonly conversationId: ConversationId } | { readonly kind: 'new-conversation'; readonly title: string }
+export type GovernedCreateConversationInput = CreateConversationInput & { readonly title: string; readonly requestDigest: ContentDigest }
+export type GovernedAcceptRunInput = Omit<AcceptRunInput, 'target'> & {
+  readonly target: GovernedAdmissionTarget
+  readonly text: string
+}
+export type AdmissionWrite<T> = { readonly kind: 'committed'; readonly value: T } | { readonly kind: 'receipt-exists' }
+export type RunAdmissionWrite = AdmissionWrite<AcceptRunResult> | { readonly kind: 'archived' }
+
+export type GovernedResourceTarget =
+  | { readonly kind: 'conversation'; readonly conversationId: ConversationId }
+  | { readonly kind: 'run'; readonly runId: RunId }
+  | { readonly kind: 'wait'; readonly runId: RunId; readonly waitId: WaitId }
+export type GovernedResourceQuery = Scoped & { readonly target: GovernedResourceTarget }
+export type BoundConversation = ConversationFact & { readonly binding: { readonly state: 'bound'; readonly scope: TrustedScope } }
+export type GovernedResourceFacts = ResourceAccessSnapshot &
+  (
+    | { readonly kind: 'conversation'; readonly conversation: BoundConversation }
+    | {
+        readonly kind: 'run'
+        readonly admitted: true
+        readonly conversation: BoundConversation
+        readonly run: RunFact
+      }
+    | {
+        readonly kind: 'wait'
+        readonly admitted: true
+        readonly conversation: BoundConversation
+        readonly run: RunFact
+        readonly waitId: WaitId
+        readonly operationId: OperationId
+      }
+  )
+
+type ProjectionScalar = string | number | null
+export type RunProjectionRow = Readonly<Record<string, ProjectionScalar>>
+export type WaitProjectionRow = Readonly<Record<string, ProjectionScalar>>
+export type OperationProjectionRow = Readonly<Record<string, ProjectionScalar>>
+export type EntryProjectionRow = Readonly<Record<string, ProjectionScalar>>
+export type EventProjectionRow = { readonly seq: number; readonly type: string; readonly at: string; readonly payload: string }
+
+export type ConversationProjection = {
+  readonly id: ConversationId
+  readonly title: string
+  readonly createdAt: string
+  readonly updatedAt: string
+  readonly archivedAt: string | null
+  readonly pendingApprovalCount: number
+  readonly pendingInputCount: number
+}
+export type ConversationDetailProjection = ConversationProjection & { readonly activeRunId: RunId | null }
+export type RenamedConversation = { readonly conversationId: ConversationId; readonly title: string }
+export type ArchivedConversation = { readonly conversationId: ConversationId; readonly archivedAt: string | null }
+export type EntryWindow = { readonly entries: readonly EntryProjectionRow[]; readonly nextAfterSeq: number | null }
+export type RunDetailProjection = { readonly run: RunProjectionRow; readonly conversationId: ConversationId; readonly waitingCount: number }
+export type ScopedWaitList = { readonly waits: readonly WaitProjectionRow[]; readonly lastEventSeq: number }
+export type ScopedRunSnapshot = RunDetailProjection & ScopedWaitList & { readonly operations: readonly OperationProjectionRow[] }
+export type ScopedEventWindow = {
+  readonly events: readonly EventProjectionRow[]
+  readonly lastEventSeq: number
+  readonly terminal: boolean
+}
+export type RecoveryFact = { readonly runId: RunId; readonly admitted: true }
+
+export interface GovernedAccessPersistence {
+  readResourceAccess(input: GovernedResourceQuery): Promise<PersistenceResult<GovernedResourceFacts>>
+  findReceiptTarget(input: ReceiptKey): Promise<PersistenceResult<ReceiptTarget | null>>
+  readReceipt(input: ReceiptKey & { readonly expectedTarget: ReceiptTarget }): Promise<PersistenceResult<ReceiptRecord>>
+}
+
+export interface GovernedAdmissionPersistence {
+  createConversation(input: GovernedCreateConversationInput): Promise<PersistenceResult<AdmissionWrite<CreateConversationResult>>>
+  acceptRun(input: GovernedAcceptRunInput): Promise<PersistenceResult<RunAdmissionWrite>>
+}
+
+export interface GovernedConversationPersistence {
+  listConversations(input: Scoped & ConversationListQuery): Promise<PersistenceResult<readonly ConversationProjection[]>>
+  readConversationDetail(input: ConversationKey): Promise<PersistenceResult<ConversationDetailProjection>>
+  renameConversation(input: ConversationKey & { readonly title: string }): Promise<PersistenceResult<RenamedConversation>>
+  archiveConversation(
+    input: ConversationKey & { readonly archived: boolean; readonly now: EpochMillis }
+  ): Promise<PersistenceResult<{ readonly kind: 'updated'; readonly value: ArchivedConversation } | { readonly kind: 'busy' }>>
+  readEntries(input: ConversationKey & EntriesQuery & { readonly purpose: 'user-history' }): Promise<PersistenceResult<EntryWindow>>
+}
+
+export interface GovernedRunReadPersistence {
+  readRunDetail(input: RunKey): Promise<PersistenceResult<RunDetailProjection>>
+  listRunWaits(input: RunKey): Promise<PersistenceResult<ScopedWaitList>>
+  readRunSnapshot(input: RunKey): Promise<PersistenceResult<ScopedRunSnapshot>>
+  readRunEvents(input: RunKey & EventsQuery): Promise<PersistenceResult<ScopedEventWindow>>
+  checkTransientOperation(input: RunKey & { readonly operationId: OperationId; readonly toolCallId: string }): Promise<PersistenceResult<true>>
+}
+
+export interface GovernedInternalReadPersistence {
+  readCommittedContextInputs(
+    input: RunKey & { readonly conversationId: ConversationId; readonly purpose: 'model-context' }
+  ): Promise<PersistenceResult<CommittedContextInputs>>
+  inspectRecovery(input: RunKey): Promise<PersistenceResult<RecoveryFact>>
 }

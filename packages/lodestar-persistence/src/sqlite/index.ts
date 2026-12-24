@@ -1,6 +1,7 @@
 /// <reference types="node" />
 
-export { createSqliteStore, ensureRuntimeSchema, openSqliteStore } from './open.js'
+export { createSqliteStore, enableGovernance, ensureRuntimeSchema, isGovernedSqliteStore, openGovernedSqliteStore, openSqliteStore } from './open.js'
+export type { GovernedSqliteStore } from './governance-store.js'
 export { DatabaseLockedError, acquireDatabaseLock, lockPathFor } from './lock.js'
 export type { AcquireDbLockOptions, DbLock, DbLockInfo, DbLockLogger } from './lock.js'
 export { isSqliteBusy, isUniqueViolation, PersistenceError } from './transactions.js'

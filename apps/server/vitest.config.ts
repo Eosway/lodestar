@@ -45,7 +45,12 @@ export default defineConfig({
         },
       },
       {
-        resolve: { alias },
+        resolve: {
+          alias: {
+            ...alias,
+            '@eosway/lodestar-control': src('../../packages/lodestar-control/src/index.ts'),
+          },
+        },
         test: {
           name: 'integration',
           environment: 'node',

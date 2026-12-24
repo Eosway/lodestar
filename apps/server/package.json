@@ -25,6 +25,7 @@
     "@earendil-works/pi-agent-core": "1.10.0",
     "@earendil-works/pi-ai": "1.10.0",
     "@eosway/lodestar-capset": "workspace:*",
+    "@eosway/lodestar-control": "workspace:*",
     "@eosway/lodestar-persistence": "workspace:*",
     "@eosway/lodestar-runtime": "workspace:*",
     "@eosway/lodestar-spec": "workspace:*",

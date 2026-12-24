@@ -2,6 +2,7 @@ import type { IncomingMessage } from 'node:http'
 
 import type { Actor } from '@eosway/lodestar-runtime'
 import { IdentityFormatError, parseIdentityHeader, parsePermissionsHeader } from '@eosway/lodestar-spec'
+import type { AuthorityPort, ClockPort, ProofRef, RunId, TrustedResourceRequest, TrustedScope } from '@eosway/lodestar-control'
 
 /** 协议常量与编解码都在 spec：这里只留 HTTP 适配（读头、错误码、解析顺序）。 */
 export { AUTHORIZATION_HEADER, PERMISSIONS_HEADER, USER_HEADER } from '@eosway/lodestar-spec'
@@ -28,6 +29,22 @@ export interface RequestIdentity {
 
 export interface IdentityResolver {
   resolve(request: IncomingMessage): RequestIdentity
+}
+
+export interface GovernanceHostInvocation {
+  readonly request: IncomingMessage
+  readonly signal: AbortSignal
+}
+
+/** Private host seam for P02-20 governed assemblies. Never exported from the server root. */
+export interface GovernanceHost {
+  resolveTrustedRequest(
+    request: import('fastify').FastifyRequest,
+    signal: AbortSignal
+  ): Promise<{ readonly kind: 'trusted'; readonly context: TrustedResourceRequest } | { readonly kind: 'identity-error'; readonly code: IdentityErrorCode }>
+  readonly authority: AuthorityPort
+  readonly clock: ClockPort
+  observeInvalidation(input: { readonly scope: TrustedScope; readonly proofRef: ProofRef; readonly runId?: RunId }, listener: () => void): () => void
 }
 
 function readHeader(request: IncomingMessage, name: string): string | undefined {

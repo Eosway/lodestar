@@ -1,5 +1,15 @@
-import type { DatabaseSync } from 'node:sqlite'
+import { DatabaseSync } from 'node:sqlite'
 
+import {
+  GOVERNANCE_INDEX_DDL,
+  GOVERNANCE_INDEXES,
+  GOVERNANCE_TABLE_DDL,
+  GOVERNANCE_TABLES,
+  GOVERNANCE_TRIGGER_DDL,
+  GOVERNANCE_TRIGGERS,
+} from './governance-schema.js'
+import { ensureRuntimeSchemaInternal } from './migrate.js'
+import { RUNTIME_INDEXES, RUNTIME_TABLES, RUNTIME_TRIGGERS } from './schema.js'
 import { PersistenceError } from './transactions.js'
 
 /** Internal test comparator identifier only; never persisted as an INTEGER marker and never exported by /sqlite. */
@@ -737,4 +747,425 @@ export function validateManagedSchema(db: DatabaseSync, fixture: ManagedFixtureS
     }
   }
   return { ok: issues.length === 0, issues }
+}
+
+// ---------------------------------------------------------------------------
+// P02-20 production governance-v1 validation (internal, never exported from /sqlite)
+// ---------------------------------------------------------------------------
+
+const GOVERNANCE_UNIQUE_SETS: Readonly<Record<string, readonly string[]>> = {
+  runtime_governance_meta: [],
+  runtime_governance_conversation_scopes: ['conversation_id', 'conversation_id,subject_id,domain_id'],
+  runtime_governance_run_admissions: ['run_id', 'conversation_id,admission_sequence', 'run_id,conversation_id,subject_id,domain_id'],
+  runtime_governance_command_receipts: ['receipt_id', 'subject_id,domain_id,command_kind,command_id', 'command_kind,run_id'],
+  runtime_governance_conversation_events: ['event_id', 'conversation_id,sequence'],
+}
+
+const GOVERNANCE_FOREIGN_KEYS: Readonly<
+  Record<string, ReadonlyArray<{ readonly from: string; readonly to: string; readonly table: string; readonly onDelete: string }>>
+> = {
+  runtime_governance_meta: [],
+  runtime_governance_conversation_scopes: [{ from: 'conversation_id', to: 'id', table: 'runtime_conversations', onDelete: 'RESTRICT' }],
+  runtime_governance_run_admissions: [
+    { from: 'run_id', to: 'id', table: 'runtime_runs', onDelete: 'RESTRICT' },
+    { from: 'conversation_id', to: 'conversation_id', table: 'runtime_governance_conversation_scopes', onDelete: 'RESTRICT' },
+    { from: 'subject_id', to: 'subject_id', table: 'runtime_governance_conversation_scopes', onDelete: 'RESTRICT' },
+    { from: 'domain_id', to: 'domain_id', table: 'runtime_governance_conversation_scopes', onDelete: 'RESTRICT' },
+  ],
+  runtime_governance_command_receipts: [
+    { from: 'conversation_id', to: 'conversation_id', table: 'runtime_governance_conversation_scopes', onDelete: 'RESTRICT' },
+    { from: 'subject_id', to: 'subject_id', table: 'runtime_governance_conversation_scopes', onDelete: 'RESTRICT' },
+    { from: 'domain_id', to: 'domain_id', table: 'runtime_governance_conversation_scopes', onDelete: 'RESTRICT' },
+    { from: 'run_id', to: 'run_id', table: 'runtime_governance_run_admissions', onDelete: 'RESTRICT' },
+    { from: 'conversation_id', to: 'conversation_id', table: 'runtime_governance_run_admissions', onDelete: 'RESTRICT' },
+    { from: 'subject_id', to: 'subject_id', table: 'runtime_governance_run_admissions', onDelete: 'RESTRICT' },
+    { from: 'domain_id', to: 'domain_id', table: 'runtime_governance_run_admissions', onDelete: 'RESTRICT' },
+  ],
+  runtime_governance_conversation_events: [
+    { from: 'conversation_id', to: 'conversation_id', table: 'runtime_governance_conversation_scopes', onDelete: 'RESTRICT' },
+    { from: 'subject_id', to: 'subject_id', table: 'runtime_governance_conversation_scopes', onDelete: 'RESTRICT' },
+    { from: 'domain_id', to: 'domain_id', table: 'runtime_governance_conversation_scopes', onDelete: 'RESTRICT' },
+  ],
+}
+
+function schemaConflict(message: string): never {
+  throw new PersistenceError('schema_conflict', message)
+}
+
+interface BaseTableShape {
+  readonly columns: readonly TableInfo[]
+  readonly sql: string
+  readonly unique: readonly string[]
+  readonly foreignKeys: readonly string[]
+}
+
+interface BaseIndexShape {
+  readonly name: string
+  readonly table: string
+  readonly sql: string
+  readonly unique: boolean
+  readonly partial: boolean
+  readonly keys: readonly IndexKeyInfo[]
+}
+
+interface BaseTriggerShape {
+  readonly name: string
+  readonly table: string
+  readonly sql: string
+}
+
+interface BaseCatalog {
+  readonly runtimeShapes: ReadonlyMap<string, BaseTableShape>
+  readonly runtimeIndexes: ReadonlyMap<string, BaseIndexShape>
+  readonly runtimeTriggers: ReadonlyMap<string, BaseTriggerShape>
+  readonly allowedAutoIndexes: ReadonlySet<string>
+}
+
+function canonicalBaseSql(sql: string): string {
+  return canonicalSql(sql)
+    .replace(/^create table if not exists /, 'create table ')
+    .replace(/^create unique index if not exists /, 'create unique index ')
+    .replace(/^create index if not exists /, 'create index ')
+}
+
+function fullForeignKeySignature(db: DatabaseSync, table: string): string[] {
+  const rows = db.prepare(`PRAGMA foreign_key_list(${quoteIdent(table)})`).all() as unknown as Array<{
+    id: number
+    seq: number
+    table: string
+    from: string
+    to: string
+    on_update: string
+    on_delete: string
+    match: string
+  }>
+  return rows
+    .map((row) =>
+      [
+        lowerName(row.table),
+        lowerName(row.from),
+        lowerName(row.to),
+        String(row.on_update).toUpperCase(),
+        String(row.on_delete).toUpperCase(),
+        String(row.match).toUpperCase(),
+        `seq${Number(row.seq)}`,
+      ].join('\u0000')
+    )
+    .sort()
+}
+
+function shapeOf(db: DatabaseSync, table: string): BaseTableShape {
+  const object = schemaObjects(db).find((entry) => entry.type === 'table' && lowerName(entry.name) === lowerName(table))
+  if (object === undefined || object.sql === null) schemaConflict(`missing canonical base table ${table}`)
+  return {
+    columns: tableInfo(db, table),
+    sql: canonicalBaseSql(object.sql),
+    unique: normalizedUniqueSets(db, table),
+    foreignKeys: fullForeignKeySignature(db, table),
+  }
+}
+
+function indexShapeOf(db: DatabaseSync, index: string): BaseIndexShape | undefined {
+  const object = schemaObjects(db).find((entry) => entry.type === 'index' && lowerName(entry.name) === lowerName(index))
+  if (object === undefined || object.sql === null) return undefined
+  const entry = indexList(db, object.tblName).find((row) => lowerName(row.name) === lowerName(index))
+  if (entry === undefined) return undefined
+  return {
+    name: lowerName(index),
+    table: lowerName(object.tblName),
+    sql: canonicalBaseSql(object.sql),
+    unique: entry.unique,
+    partial: entry.partial,
+    keys: indexKeyInfo(db, index),
+  }
+}
+
+function triggerShapeOf(db: DatabaseSync, trigger: string): BaseTriggerShape | undefined {
+  const object = schemaObjects(db).find((entry) => entry.type === 'trigger' && lowerName(entry.name) === lowerName(trigger))
+  if (object === undefined || object.sql === null) return undefined
+  return { name: lowerName(trigger), table: lowerName(object.tblName), sql: canonicalBaseSql(object.sql) }
+}
+
+function snapshotAutoIndexes(db: DatabaseSync): string[] {
+  return schemaObjects(db)
+    .filter((object) => object.type === 'index' && lowerName(object.name).startsWith('sqlite_'))
+    .map((object) => lowerName(object.name))
+}
+
+function canonicalTableShapesEqual(a: BaseTableShape, b: BaseTableShape): boolean {
+  return (
+    a.sql === b.sql &&
+    JSON.stringify(a.unique) === JSON.stringify(b.unique) &&
+    JSON.stringify(a.foreignKeys) === JSON.stringify(b.foreignKeys) &&
+    a.columns.length === b.columns.length &&
+    a.columns.every((column, index) => {
+      const other = b.columns[index]!
+      return (
+        lowerName(column.name) === lowerName(other.name) &&
+        column.type.toUpperCase() === other.type.toUpperCase() &&
+        column.notnull === other.notnull &&
+        column.pk === other.pk &&
+        (column.dflt ?? null) === (other.dflt ?? null)
+      )
+    })
+  )
+}
+
+let baseCatalogCache: BaseCatalog | undefined
+
+function buildBaseCatalog(): BaseCatalog {
+  if (baseCatalogCache !== undefined) return baseCatalogCache
+  const runtimeShapes = new Map<string, BaseTableShape>()
+  const runtimeIndexes = new Map<string, BaseIndexShape>()
+  const runtimeTriggers = new Map<string, BaseTriggerShape>()
+  const allowedAutoIndexes = new Set<string>()
+  const fresh = new DatabaseSync(':memory:')
+  try {
+    ensureRuntimeSchemaInternal(fresh)
+    for (const table of RUNTIME_TABLES) runtimeShapes.set(table, shapeOf(fresh, table))
+    for (const index of RUNTIME_INDEXES) {
+      const shape = indexShapeOf(fresh, index)
+      if (shape === undefined) schemaConflict(`canonical runtime index missing ${index}`)
+      runtimeIndexes.set(lowerName(index), shape)
+    }
+    for (const trigger of RUNTIME_TRIGGERS) {
+      const shape = triggerShapeOf(fresh, trigger)
+      if (shape === undefined) schemaConflict(`canonical runtime trigger missing ${trigger}`)
+      runtimeTriggers.set(lowerName(trigger), shape)
+    }
+    for (const name of snapshotAutoIndexes(fresh)) allowedAutoIndexes.add(name)
+  } finally {
+    fresh.close()
+  }
+  const governance = new DatabaseSync(':memory:')
+  try {
+    governance.exec('PRAGMA foreign_keys = OFF')
+    for (const statement of GOVERNANCE_TABLE_DDL) governance.exec(statement)
+    governance.exec(GOVERNANCE_INDEX_DDL)
+    for (const statement of GOVERNANCE_TRIGGER_DDL) governance.exec(statement)
+    for (const name of snapshotAutoIndexes(governance)) allowedAutoIndexes.add(name)
+  } finally {
+    governance.close()
+  }
+  baseCatalogCache = { runtimeShapes, runtimeIndexes, runtimeTriggers, allowedAutoIndexes }
+  return baseCatalogCache
+}
+
+function assertBaseSchemaForGovernance(db: DatabaseSync, allowGovernance: boolean): void {
+  const catalog = buildBaseCatalog()
+  const objects = schemaObjects(db)
+  const tableObjects = new Map<string, SchemaObject>()
+  const indexObjects = new Map<string, SchemaObject>()
+  const triggerObjects = new Map<string, SchemaObject>()
+  for (const object of objects) {
+    const name = lowerName(object.name)
+    if (name.startsWith('sqlite_')) {
+      if (object.type === 'index' && object.sql === null && catalog.allowedAutoIndexes.has(name)) continue
+      schemaConflict(`unexpected sqlite object ${object.type}:${object.name}`)
+    }
+    if (allowGovernance && name.startsWith('runtime_governance_')) continue
+    if (object.type === 'table') {
+      tableObjects.set(name, object)
+      const runtimeAllowed = (RUNTIME_TABLES as readonly string[]).includes(name)
+      if (!runtimeAllowed) schemaConflict(`unexpected base table ${object.name}`)
+    } else if (object.type === 'index') {
+      indexObjects.set(name, object)
+      const runtimeAllowed = catalog.runtimeIndexes.has(name)
+      if (!runtimeAllowed) schemaConflict(`unexpected base index ${object.name}`)
+    } else if (object.type === 'trigger') {
+      triggerObjects.set(name, object)
+      if (!catalog.runtimeTriggers.has(name)) schemaConflict(`unexpected base trigger ${object.name}`)
+    } else {
+      schemaConflict(`unexpected base object ${object.type}:${object.name}`)
+    }
+  }
+  for (const table of RUNTIME_TABLES) {
+    const object = tableObjects.get(lowerName(table))
+    if (object === undefined || object.sql === null) schemaConflict(`missing base table ${table}`)
+    const allowedShape = catalog.runtimeShapes.get(table)
+    if (allowedShape === undefined) schemaConflict(`canonical runtime table missing ${table}`)
+    const actualShape = shapeOf(db, table)
+    if (!canonicalTableShapesEqual(actualShape, allowedShape)) schemaConflict(`base table shape mismatch ${table}`)
+    const expectedUnique = new Set(allowedShape.unique)
+    for (const entry of indexList(db, table)) {
+      if (entry.origin === 'c') {
+        if (!catalog.runtimeIndexes.has(lowerName(entry.name))) schemaConflict(`unexpected base index ${entry.name}`)
+        continue
+      }
+      if (entry.origin !== 'pk' && entry.origin !== 'u') schemaConflict(`implicit-index-origin:${entry.name}`)
+      const cols = indexInfo(db, entry.name).map(lowerName).join(',')
+      if (!expectedUnique.has(cols)) schemaConflict(`implicit-index-source:${entry.name}`)
+    }
+  }
+  for (const [name, expected] of catalog.runtimeIndexes) {
+    const object = indexObjects.get(name)
+    if (object === undefined || object.sql === null) schemaConflict(`missing base index ${expected.name}`)
+    if (lowerName(object.tblName) !== expected.table) schemaConflict(`base index table mismatch ${expected.name}`)
+    const entry = indexList(db, object.tblName).find((row) => lowerName(row.name) === name)
+    if (entry === undefined || entry.origin !== 'c' || entry.unique !== expected.unique || entry.partial !== expected.partial) {
+      schemaConflict(`base index flags mismatch ${expected.name}`)
+    }
+    if (canonicalBaseSql(object.sql) !== expected.sql) schemaConflict(`base index shape mismatch ${expected.name}`)
+    const keys = indexKeyInfo(db, expected.name)
+    if (JSON.stringify(keys) !== JSON.stringify(expected.keys)) schemaConflict(`base index keys mismatch ${expected.name}`)
+  }
+  for (const [name, expected] of catalog.runtimeTriggers) {
+    const object = triggerObjects.get(name)
+    if (object === undefined || object.sql === null) schemaConflict(`missing base trigger ${expected.name}`)
+    if (lowerName(object.tblName) !== expected.table) schemaConflict(`base trigger table mismatch ${expected.name}`)
+    if (canonicalBaseSql(object.sql) !== expected.sql) schemaConflict(`base trigger shape mismatch ${expected.name}`)
+  }
+}
+
+function assertGovernanceConsistency(db: DatabaseSync): void {
+  const check = db.prepare('PRAGMA foreign_key_check').all() as unknown as Array<Record<string, unknown>>
+  if (check.length > 0) schemaConflict('governance foreign_key_check is not empty')
+  const meta = db
+    .prepare('SELECT id, schema_version, typeof(id) AS id_type, typeof(schema_version) AS version_type FROM runtime_governance_meta')
+    .all() as unknown as Array<{
+    id: unknown
+    schema_version: unknown
+    id_type: string
+    version_type: string
+  }>
+  if (meta.length !== 1 || meta[0]!.id !== 1 || meta[0]!.schema_version !== 1 || meta[0]!.id_type !== 'integer' || meta[0]!.version_type !== 'integer') {
+    schemaConflict('governance meta marker must be exactly (1,1) integers')
+  }
+  const eventless = db
+    .prepare(
+      `SELECT COUNT(*) AS count FROM runtime_governance_conversation_scopes s
+       LEFT JOIN runtime_governance_conversation_events e
+         ON e.conversation_id = s.conversation_id
+       WHERE e.event_id IS NULL OR (SELECT COUNT(*) FROM runtime_governance_conversation_events x WHERE x.conversation_id = s.conversation_id) != 1`
+    )
+    .get() as unknown as { count: number }
+  if (Number(eventless.count) > 0) schemaConflict('every governance scope must have exactly one conversation.created event')
+  const sourceless = db
+    .prepare(
+      `SELECT COUNT(*) AS count FROM runtime_governance_conversation_scopes s
+       WHERE NOT EXISTS (
+         SELECT 1 FROM runtime_governance_command_receipts r
+         WHERE r.conversation_id = s.conversation_id AND r.subject_id = s.subject_id AND r.domain_id = s.domain_id
+           AND (r.command_kind = 'conversation.create' OR (r.command_kind = 'run.accept' AND r.run_id IS NOT NULL))
+       )`
+    )
+    .get() as unknown as { count: number }
+  if (Number(sourceless.count) > 0) schemaConflict('every governance scope needs a create or first-admission receipt')
+  const admissionReceipt = db
+    .prepare(
+      `SELECT COUNT(*) AS count FROM runtime_governance_run_admissions a
+       WHERE NOT EXISTS (
+         SELECT 1 FROM runtime_governance_command_receipts r
+         WHERE r.command_kind = 'run.accept' AND r.run_id = a.run_id AND r.conversation_id = a.conversation_id
+           AND r.subject_id = a.subject_id AND r.domain_id = a.domain_id
+       )`
+    )
+    .get() as unknown as { count: number }
+  if (Number(admissionReceipt.count) > 0) schemaConflict('every governance admission needs exactly one run.accept receipt')
+  const badRelations = db
+    .prepare(
+      `SELECT COUNT(*) AS count FROM runtime_governance_conversation_scopes s
+       LEFT JOIN runtime_conversations c ON c.id = s.conversation_id
+       WHERE c.id IS NULL OR c.actor_id != s.subject_id OR c.origin != 'product'`
+    )
+    .get() as unknown as { count: number }
+  if (Number(badRelations.count) > 0) schemaConflict('governance conversation actor/origin mismatch')
+  const badAdmissions = db
+    .prepare(
+      `SELECT COUNT(*) AS count FROM runtime_governance_run_admissions a
+       LEFT JOIN runtime_runs r ON r.id = a.run_id
+       WHERE r.id IS NULL OR r.actor_id != a.subject_id
+          OR (r.conversation_id IS NOT NULL AND r.conversation_id != a.conversation_id)`
+    )
+    .get() as unknown as { count: number }
+  if (Number(badAdmissions.count) > 0) schemaConflict('governance run actor/physical conversation mismatch')
+}
+
+/** Production governance-v1 validator. Internal only; never exported by /sqlite. */
+export function assertGovernanceV1Schema(db: DatabaseSync): void {
+  const version = Number((db.prepare('PRAGMA user_version').get() as unknown as { user_version: number }).user_version)
+  if (version !== 2) throw new PersistenceError('governance_required', `governance schema requires user_version 2, got ${version}`)
+  assertBaseSchemaForGovernance(db, true)
+  const objects = schemaObjects(db)
+  const expected = new Map<string, SchemaObject>()
+  for (const object of objects) expected.set(`${object.type}:${lowerName(object.name)}`, object)
+  const allowed = new Set<string>()
+  for (let i = 0; i < GOVERNANCE_TABLES.length; i += 1) {
+    const table = GOVERNANCE_TABLES[i]!
+    const key = `table:${lowerName(table)}`
+    const object = expected.get(key)
+    if (object === undefined) schemaConflict(`missing governance table ${table}`)
+    allowed.add(key)
+    if (!matchesCanonicalTableSql(object, GOVERNANCE_TABLE_DDL[i]!)) schemaConflict(`governance table shape mismatch ${table}`)
+    const expectedUnique = GOVERNANCE_UNIQUE_SETS[table]
+    if (expectedUnique === undefined || !matchesUniqueConstraints(db, table, expectedUnique)) schemaConflict(`governance unique mismatch ${table}`)
+    if (!matchesForeignKeys(db, table, GOVERNANCE_FOREIGN_KEYS[table] ?? [])) schemaConflict(`governance foreign key mismatch ${table}`)
+  }
+  for (let i = 0; i < GOVERNANCE_INDEXES.length; i += 1) {
+    const index = GOVERNANCE_INDEXES[i]!
+    const key = `index:${lowerName(index)}`
+    const object = expected.get(key)
+    if (object === undefined) schemaConflict(`missing governance index ${index}`)
+    allowed.add(key)
+    if (lowerName(object.tblName) !== 'runtime_governance_conversation_scopes') schemaConflict(`governance index table mismatch ${index}`)
+    if (object.sql === null || canonicalSql(object.sql) !== canonicalSql(GOVERNANCE_INDEX_DDL)) schemaConflict(`governance index shape mismatch ${index}`)
+    const entry = indexList(db, object.tblName).find((row) => lowerName(row.name) === lowerName(index))
+    if (entry === undefined || entry.origin !== 'c' || entry.unique || entry.partial) schemaConflict(`governance index flags mismatch ${index}`)
+    const keys = indexKeyInfo(db, index)
+    if (
+      keys.length !== 3 ||
+      keys[0]!.name !== 'subject_id' ||
+      keys[1]!.name !== 'domain_id' ||
+      keys[2]!.name !== 'conversation_id' ||
+      keys.some((key) => key.desc || key.collation !== 'BINARY')
+    ) {
+      schemaConflict(`governance index keys mismatch ${index}`)
+    }
+  }
+  for (let i = 0; i < GOVERNANCE_TRIGGERS.length; i += 1) {
+    const trigger = GOVERNANCE_TRIGGERS[i]!
+    const key = `trigger:${lowerName(trigger)}`
+    const object = expected.get(key)
+    if (object === undefined) schemaConflict(`missing governance trigger ${trigger}`)
+    allowed.add(key)
+    if (object.sql === null || canonicalSql(object.sql) !== canonicalSql(GOVERNANCE_TRIGGER_DDL[i]!)) {
+      schemaConflict(`governance trigger shape mismatch ${trigger}`)
+    }
+  }
+  for (const object of objects) {
+    const name = lowerName(object.name)
+    if (name.startsWith('sqlite_')) continue
+    if (name.startsWith('runtime_governance_')) {
+      const key = `${object.type}:${name}`
+      if (!allowed.has(key)) schemaConflict(`unexpected governance object ${object.type}:${object.name}`)
+      continue
+    }
+    // Other objects must belong to the sealed base manifest.
+    const tableAllowed = object.type === 'table' && (RUNTIME_TABLES as readonly string[]).includes(name)
+    const indexAllowed = object.type === 'index' && (RUNTIME_INDEXES as readonly string[]).includes(name)
+    const triggerAllowed = object.type === 'trigger' && (RUNTIME_TRIGGERS as readonly string[]).includes(name)
+    if (!tableAllowed && !indexAllowed && !triggerAllowed) {
+      schemaConflict(`unexpected governance database object ${object.type}:${object.name}`)
+    }
+  }
+  assertGovernanceConsistency(db)
+}
+
+/** Base validation used by explicit governance enable; internal only. */
+export function assertGovernanceBaseSchema(db: DatabaseSync): void {
+  assertBaseSchemaForGovernance(db, false)
+  const version = Number((db.prepare('PRAGMA user_version').get() as unknown as { user_version: number }).user_version)
+  if (version !== 1) schemaConflict(`governance enable requires base user_version 1, got ${version}`)
+  const check = db.prepare('PRAGMA foreign_key_check').all() as unknown as Array<Record<string, unknown>>
+  if (check.length > 0) schemaConflict('base foreign_key_check is not empty')
+}
+
+/** Return a stable, value-free diagnostic string for tests and error messages. */
+export function inspectGovernanceBase(db: DatabaseSync): string {
+  try {
+    assertGovernanceBaseSchema(db)
+    return 'ok'
+  } catch (error) {
+    return error instanceof Error ? error.message : 'invalid'
+  }
 }

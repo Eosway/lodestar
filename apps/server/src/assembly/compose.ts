@@ -82,6 +82,10 @@ export interface Composed {
  */
 export async function compose(input: ComposeInput): Promise<Composed> {
   const { settings, capset, logger } = input
+  const candidateStore = input.store as unknown as { readonly access?: unknown; readonly admission?: unknown; readonly subscribeRunCommits?: unknown }
+  if (candidateStore.access !== undefined && candidateStore.admission !== undefined && candidateStore.subscribeRunCommits !== undefined) {
+    throw new Error('ordinary compose refuses a governance handle')
+  }
   const runtimeStore = input.store
   const runtime = input.runtime ?? {}
 

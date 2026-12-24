@@ -1,12 +1,15 @@
-import { mkdirSync } from 'node:fs'
-import { dirname } from 'node:path'
+import { lstatSync, mkdirSync, statSync } from 'node:fs'
+import { dirname, isAbsolute, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { pathToFileURL } from 'node:url'
 
-import { assertNormalEntryAllowed } from './inspect.js'
+import { assertGovernanceBaseSchema, assertGovernanceV1Schema, assertNormalEntryAllowed } from './inspect.js'
+import { applyGovernanceSchema } from './governance-schema.js'
+import { GovernanceSqliteStore, type GovernedSqliteStore } from './governance-store.js'
 import { acquireDatabaseLock } from './lock.js'
 import { SqliteBackend } from './queries.js'
 import { ensureRuntimeSchemaInternal } from './migrate.js'
-import type { OpenSqliteOptions, PersistenceOpenOptions } from './transactions.js'
+import { PersistenceError, type OpenSqliteOptions, type PersistenceOpenOptions } from './transactions.js'
 
 const DEFAULT_BUSY_TIMEOUT_MS = 5000
 
@@ -45,7 +48,7 @@ export function openSqliteStore(path: string, options: OpenSqliteOptions = {}): 
   try {
     db = new DatabaseSync(path)
   } catch (error) {
-    lock?.release()
+    if (lock !== undefined) releaseQuietly(lock)
     throw error
   }
   try {
@@ -55,7 +58,7 @@ export function openSqliteStore(path: string, options: OpenSqliteOptions = {}): 
     if (options.ensureSchema !== false) ensureRuntimeSchemaInternal(db)
   } catch (error) {
     closeDbQuietly(db)
-    lock?.release()
+    if (lock !== undefined) releaseQuietly(lock)
     throw error
   }
   return new SqliteBackend(
@@ -72,4 +75,149 @@ export function openSqliteStore(path: string, options: OpenSqliteOptions = {}): 
 export function ensureRuntimeSchema(db: DatabaseSync): void {
   assertNormalEntryAllowed(db)
   ensureRuntimeSchemaInternal(db)
+}
+
+const governedStores = new WeakSet<object>()
+
+interface GovernanceFileIdentity {
+  readonly absolute: string
+  readonly dev: number
+  readonly ino: number
+}
+
+function verifyGovernanceFile(absolute: string, expected?: { readonly dev: number; readonly ino: number }): void {
+  let info
+  try {
+    info = lstatSync(absolute)
+  } catch {
+    throw new PersistenceError('invalid_input', 'governance source file does not exist')
+  }
+  if (info.isSymbolicLink()) throw new PersistenceError('invalid_input', 'governance path must not be a symbolic link')
+  if (!info.isFile()) throw new PersistenceError('invalid_input', 'governance path must be a regular file')
+  let stat
+  try {
+    stat = statSync(absolute)
+  } catch {
+    throw new PersistenceError('invalid_input', 'governance source file does not exist')
+  }
+  if (!stat.isFile()) throw new PersistenceError('invalid_input', 'governance path must be a regular file')
+  if (expected !== undefined && (stat.dev !== expected.dev || stat.ino !== expected.ino)) {
+    throw new PersistenceError('invalid_input', 'governance source file changed while acquiring lock')
+  }
+}
+
+function normalizeGovernancePath(path: string): GovernanceFileIdentity {
+  if (typeof path !== 'string' || path.length === 0 || path === ':memory:' || !isAbsolute(path)) {
+    throw new PersistenceError('invalid_input', 'governance path must be a non-empty absolute file path')
+  }
+  const absolute = resolve(path)
+  verifyGovernanceFile(absolute)
+  const stat = statSync(absolute)
+  return { absolute, dev: stat.dev, ino: stat.ino }
+}
+
+function releaseQuietly(lock: { release(): void }): void {
+  try {
+    lock.release()
+  } catch {
+    // cleanup failure must not mask the original failure
+  }
+}
+
+function openGovernanceDatabase(absolute: string): DatabaseSync {
+  const url = pathToFileURL(absolute)
+  url.searchParams.set('mode', 'rw')
+  const db = new DatabaseSync(url)
+  try {
+    db.exec('PRAGMA busy_timeout = 5000')
+    db.exec('PRAGMA foreign_keys = ON')
+    const readback = db.prepare('PRAGMA foreign_keys').get() as unknown as { foreign_keys?: unknown } | undefined
+    if (typeof readback?.foreign_keys !== 'number' || readback.foreign_keys !== 1) {
+      throw new PersistenceError('schema_conflict', 'unable to enable foreign_keys on governance connection')
+    }
+    return db
+  } catch (error) {
+    closeDbQuietly(db)
+    throw error
+  }
+}
+
+/**
+ * Explicitly enable governance v1 on an existing ordinary v1 database.
+ * The connection and lock created by this call are always released before
+ * returning, on both success and failure.
+ */
+export function enableGovernance(path: string): void {
+  const file = normalizeGovernancePath(path)
+  const absolute = file.absolute
+  const lock = acquireDatabaseLock(absolute)
+  let db: DatabaseSync | undefined
+  try {
+    verifyGovernanceFile(absolute, file)
+    db = openGovernanceDatabase(absolute)
+    verifyGovernanceFile(absolute, file)
+    assertGovernanceBaseSchema(db)
+    const before = db.prepare('PRAGMA user_version').get() as unknown as { user_version?: unknown } | undefined
+    if (typeof before?.user_version !== 'number' || before.user_version !== 1) {
+      throw new PersistenceError('governance_residue', 'governance enable requires ordinary physical version 1')
+    }
+    db.exec('BEGIN IMMEDIATE')
+    try {
+      assertGovernanceBaseSchema(db)
+      applyGovernanceSchema(db)
+      const check = db.prepare('PRAGMA foreign_key_check').all() as unknown as Array<Record<string, unknown>>
+      if (check.length > 0) throw new PersistenceError('schema_conflict', 'governance foreign_key_check is not empty')
+      assertGovernanceV1Schema(db)
+      db.exec('COMMIT')
+    } catch (error) {
+      try {
+        db.exec('ROLLBACK')
+      } catch {
+        // preserve original failure
+      }
+      throw error
+    }
+  } finally {
+    if (db !== undefined) closeDbQuietly(db)
+    releaseQuietly(lock)
+  }
+}
+
+/**
+ * Reopen a complete governance v1 database on the matching private assembly.
+ * Returns the original brand-recognized instance; close responsibility passes
+ * to the caller/assembly after success.
+ */
+export function openGovernedSqliteStore(path: string): GovernedSqliteStore {
+  const file = normalizeGovernancePath(path)
+  const absolute = file.absolute
+  const lock = acquireDatabaseLock(absolute)
+  let db: DatabaseSync | undefined
+  try {
+    verifyGovernanceFile(absolute, file)
+    db = openGovernanceDatabase(absolute)
+    verifyGovernanceFile(absolute, file)
+    const version = db.prepare('PRAGMA user_version').get() as unknown as { user_version?: unknown } | undefined
+    if (typeof version?.user_version !== 'number' || version.user_version !== 2) {
+      throw new PersistenceError('governance_required', 'governance store requires physical version 2')
+    }
+    assertGovernanceV1Schema(db)
+    const handle = db
+    const store = new GovernanceSqliteStore(handle, () => {
+      closeDbQuietly(handle)
+      releaseQuietly(lock)
+    })
+    governedStores.add(store)
+    db = undefined
+    return store
+  } catch (error) {
+    if (db !== undefined) closeDbQuietly(db)
+    releaseQuietly(lock)
+    throw error
+  }
+}
+
+/** Runtime brand check: only the original store instance returned by openGovernedSqliteStore is recognized, including after close. */
+export function isGovernedSqliteStore(value: unknown): value is GovernedSqliteStore {
+  return typeof value === 'object' && value !== null && governedStores.has(value as object)
 }
