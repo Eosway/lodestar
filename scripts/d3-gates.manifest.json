@@ -121,12 +121,25 @@
         "integration": "纯端口包无 I/O 集成（10a 不做真实 SQLite/HTTP）",
         "examples": "无示例"
       }
+    },
+    {
+      "dir": "packages/lodestar-persistence",
+      "name": "@eosway/lodestar-persistence",
+      "projects": {
+        "integration": { "name": "integration", "include": ["test/integration/**/*.test.ts"], "exclude": [] }
+      },
+      "notApplicable": {
+        "unit": "SQLite 实库行为归 integration",
+        "contractSource": "无独立源码协议契约",
+        "contractArtifact": "经 server 产物契约消费并独立校验 dist",
+        "examples": "无示例"
+      }
     }
   ],
   "rootScripts": [
     {
       "key": "typecheck",
-      "value": "node scripts/check-test-projects.mjs && node scripts/check-test-layers.mjs && node scripts/check-d3-gates.mjs && node --test scripts/test/d3-gates.test.mjs && node scripts/check-module-boundaries.mjs && node --test scripts/test/module-boundaries.test.mjs && tsc -b --force && tsc -b --force packages/lodestar-spec/tsconfig.test.json packages/lodestar-core/tsconfig.test.json packages/lodestar-capset/tsconfig.test.json packages/lodestar-client/tsconfig.test.json packages/lodestar-vue/tsconfig.test.json packages/lodestar-runtime/tsconfig.test.json apps/server/tsconfig.test.json packages/lodestar-control/tsconfig.test.json"
+      "value": "node scripts/check-test-projects.mjs && node scripts/check-test-layers.mjs && node scripts/check-d3-gates.mjs && node --test scripts/test/d3-gates.test.mjs && node scripts/check-module-boundaries.mjs && node --test scripts/test/module-boundaries.test.mjs && tsc -b --force && tsc -b --force packages/lodestar-spec/tsconfig.test.json packages/lodestar-core/tsconfig.test.json packages/lodestar-capset/tsconfig.test.json packages/lodestar-client/tsconfig.test.json packages/lodestar-vue/tsconfig.test.json packages/lodestar-runtime/tsconfig.test.json apps/server/tsconfig.test.json packages/lodestar-control/tsconfig.test.json packages/lodestar-persistence/tsconfig.test.json"
     },
     { "key": "lint", "value": "eslint . --cache" },
     { "key": "format:check", "value": "prettier --check ." },

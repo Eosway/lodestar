@@ -38,6 +38,7 @@
     { "path": "./packages/lodestar-vue" },
     { "path": "./packages/lodestar-runtime" },
     { "path": "./apps/server" },
-    { "path": "./packages/lodestar-control" }
+    { "path": "./packages/lodestar-control" },
+    { "path": "./packages/lodestar-persistence" }
   ]
 }

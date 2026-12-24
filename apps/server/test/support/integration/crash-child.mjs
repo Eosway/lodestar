@@ -21,6 +21,7 @@ const alias = {
   '@eosway/lodestar-core': resolve(packages, 'lodestar-core/src/index.ts'),
   '@eosway/lodestar-capset': resolve(packages, 'lodestar-capset/src/index.ts'),
   '@eosway/lodestar-client': resolve(packages, 'lodestar-client/src/index.ts'),
+  '@eosway/lodestar-persistence/sqlite': resolve(packages, 'lodestar-persistence/src/sqlite/index.ts'),
 }
 const vite = await createServer({
   configFile: false,

@@ -1,0 +1,33 @@
+{
+  "name": "@eosway/lodestar-persistence",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Private SQLite persistence adapter for Lodestar.",
+  "type": "module",
+  "license": "Apache-2.0",
+  "exports": {
+    "./sqlite": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "sideEffects": false,
+  "scripts": {
+    "build": "tsdown",
+    "typecheck": "tsc -b --force",
+    "sweep": "rimraf dist node_modules/.tmp",
+    "test:integration": "vitest run --project integration"
+  },
+  "dependencies": {
+    "@eosway/lodestar-control": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "catalog:",
+    "tsdown": "catalog:",
+    "typescript": "catalog:",
+    "vitest": "catalog:"
+  }
+}

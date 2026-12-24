@@ -12,5 +12,5 @@
   },
   "include": ["src/**/*.ts"],
   "exclude": ["dist"],
-  "references": [{ "path": "../../packages/lodestar-spec" }, { "path": "../../packages/lodestar-runtime" }]
+  "references": [{ "path": "../../packages/lodestar-spec" }, { "path": "../../packages/lodestar-runtime" }, { "path": "../../packages/lodestar-persistence" }]
 }

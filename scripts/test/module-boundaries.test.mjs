@@ -65,6 +65,47 @@ function resultProblems(result) {
   return result.problems.join('\n')
 }
 
+function addPersistenceFixture(root, options = {}) {
+  return addPackage(
+    root,
+    'packages/lodestar-persistence',
+    '@eosway/lodestar-persistence',
+    options.files ?? {
+      'src/sqlite/index.ts': "import type { Id } from '@eosway/lodestar-control/persistence'\nexport type PersistedId = Id\n",
+    },
+    {
+      manifest: {
+        exports: options.exports ?? { './sqlite': { types: './dist/index.d.ts', import: './dist/index.js' } },
+        dependencies: options.dependencies ?? { '@eosway/lodestar-control': 'workspace:*' },
+        ...(options.manifest ?? {}),
+      },
+      tsconfig: options.tsconfig ?? { references: [{ path: '../lodestar-control' }] },
+    }
+  )
+}
+
+function addServerWithPersistence(root, options = {}) {
+  return addPackage(
+    root,
+    'apps/server',
+    '@eosway/lodestar-server',
+    options.files ?? {
+      'src/index.ts': "import { openSqliteStore } from '@eosway/lodestar-persistence/sqlite'\nexport const open = openSqliteStore\n",
+    },
+    {
+      manifest: {
+        dependencies: options.dependencies ?? {
+          '@eosway/lodestar-control': 'workspace:*',
+          '@eosway/lodestar-persistence': 'workspace:*',
+        },
+      },
+      tsconfig: options.tsconfig ?? {
+        references: [{ path: '../../packages/lodestar-control' }, { path: '../../packages/lodestar-persistence' }],
+      },
+    }
+  )
+}
+
 test('allows control package-internal relative imports plus server root and persistence subpath edges', (t) => {
   const root = createFixture(t)
   addPackage(
@@ -75,8 +116,13 @@ test('allows control package-internal relative imports plus server root and pers
       'src/index.ts': "import type { Id } from '@eosway/lodestar-control'\nexport type ServerId = Id\n",
     },
     {
-      manifest: { dependencies: { '@eosway/lodestar-control': 'workspace:*' } },
-      tsconfig: { references: [{ path: '../../packages/lodestar-control' }] },
+      manifest: {
+        dependencies: {
+          '@eosway/lodestar-control': 'workspace:*',
+          '@eosway/lodestar-persistence': 'workspace:*',
+        },
+      },
+      tsconfig: { references: [{ path: '../../packages/lodestar-control' }, { path: '../../packages/lodestar-persistence' }] },
     }
   )
   addPackage(
@@ -84,10 +130,13 @@ test('allows control package-internal relative imports plus server root and pers
     'packages/lodestar-persistence',
     '@eosway/lodestar-persistence',
     {
-      'src/sqlite.ts': "import type { Id } from '@eosway/lodestar-control/persistence'\nexport type PersistedId = Id\n",
+      'src/sqlite/index.ts': "import type { Id } from '@eosway/lodestar-control/persistence'\nexport type PersistedId = Id\n",
     },
     {
-      manifest: { dependencies: { '@eosway/lodestar-control': 'workspace:*' } },
+      manifest: {
+        exports: { './sqlite': { types: './dist/index.d.ts', import: './dist/index.js' } },
+        dependencies: { '@eosway/lodestar-control': 'workspace:*' },
+      },
       tsconfig: { references: [{ path: '../lodestar-control' }] },
     }
   )
@@ -313,4 +362,105 @@ test('real repository passes the control boundary guard', () => {
   assert.equal(result.ok, true, resultProblems(result))
   assert.ok(result.packages.includes('packages/lodestar-control'))
   assert.ok(result.files.includes('packages/lodestar-control/src/index.ts'))
+})
+
+test('allows server persistence sqlite edge and persistence control persistence type edge', (t) => {
+  const root = createFixture(t)
+  addPersistenceFixture(root)
+  addServerWithPersistence(root)
+  const result = checkModuleBoundaries(root)
+  assert.equal(result.ok, true, resultProblems(result))
+  assert.ok(result.edges.includes('apps/server->packages/lodestar-persistence'))
+  assert.ok(result.edges.includes('packages/lodestar-persistence->packages/lodestar-control'))
+})
+
+test('rejects persistence exports shape, private, dependency and declaration/reference violations', (t) => {
+  const badExports = createFixture(t)
+  addPersistenceFixture(badExports, {
+    exports: {
+      './sqlite': { types: './dist/index.d.ts', import: './dist/wrong.js' },
+      './extra': { types: './dist/extra.d.ts', import: './dist/extra.js' },
+    },
+    manifest: { private: false, main: './dist/index.js', types: './dist/index.d.ts' },
+  })
+  addServerWithPersistence(badExports)
+  const result = checkModuleBoundaries(badExports)
+  assert.equal(result.ok, false)
+  assert.match(resultProblems(result), /invalid-persistence-exports/)
+  assert.match(resultProblems(result), /invalid-persistence-package/)
+
+  const badDeps = createFixture(t)
+  addPersistenceFixture(badDeps, {
+    dependencies: {
+      '@eosway/lodestar-control': 'workspace:*',
+      '@eosway/lodestar-runtime': 'workspace:*',
+    },
+  })
+  addServerWithPersistence(badDeps, {
+    dependencies: { '@eosway/lodestar-control': 'workspace:*' },
+    tsconfig: { references: [{ path: '../../packages/lodestar-control' }] },
+  })
+  const depsResult = checkModuleBoundaries(badDeps)
+  assert.equal(depsResult.ok, false)
+  const depsText = resultProblems(depsResult)
+  assert.match(depsText, /invalid-persistence-dependency/)
+  assert.match(depsText, /missing-persistence-dependency/)
+  assert.match(depsText, /missing-persistence-reference/)
+})
+
+test('rejects persistence direct or indirect runtime/server/spec aliases and imports', (t) => {
+  const root = createFixture(t)
+  addPersistenceFixture(root, {
+    files: {
+      'src/sqlite/index.ts': [
+        "import type { Id } from '@eosway/lodestar-control/persistence'",
+        "import { runtimeValue } from '@eosway/lodestar-runtime'",
+        "import { serverValue } from '@eosway/lodestar-server'",
+        "import { specValue } from '@eosway/lodestar-spec'",
+        "import external from 'fastify'",
+        'export type PersistedId = Id',
+        'export const values = [runtimeValue, serverValue, specValue, external]',
+        '',
+      ].join('\n'),
+    },
+  })
+  addServerWithPersistence(root)
+  const result = checkModuleBoundaries(root)
+  assert.equal(result.ok, false)
+  const text = resultProblems(result)
+  assert.match(text, /forbidden-persistence-dependency/)
+  assert.match(text, /forbidden-external-import/)
+})
+
+test('rejects server persistence deep or wrong subpath imports and missing references', (t) => {
+  const root = createFixture(t)
+  addPersistenceFixture(root)
+  addServerWithPersistence(root, {
+    files: {
+      'src/index.ts': [
+        "import { openSqliteStore } from '@eosway/lodestar-persistence'",
+        "import { deep } from '@eosway/lodestar-persistence/src/sqlite/index.js'",
+        "import { wrong } from '@eosway/lodestar-persistence/wrong'",
+        'export const values = [openSqliteStore, deep, wrong]',
+        '',
+      ].join('\n'),
+    },
+    tsconfig: { references: [{ path: '../../packages/lodestar-control' }] },
+  })
+  const result = checkModuleBoundaries(root)
+  assert.equal(result.ok, false)
+  const text = resultProblems(result)
+  assert.match(text, /forbidden-deep-import/)
+  assert.match(text, /missing-persistence-reference/)
+
+  const typeValue = createFixture(t)
+  addPersistenceFixture(typeValue, {
+    files: {
+      'src/sqlite/index.ts': "import { Id } from '@eosway/lodestar-control/persistence'\nexport type PersistedId = Id\n",
+    },
+  })
+  addServerWithPersistence(typeValue)
+  const valueResult = checkModuleBoundaries(typeValue)
+  assert.equal(valueResult.ok, false)
+  assert.match(resultProblems(valueResult), /forbidden-value-import/)
 })

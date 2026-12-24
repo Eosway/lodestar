@@ -12,6 +12,7 @@ const alias = {
   '@eosway/lodestar-core': src('../../packages/lodestar-core/src/index.ts'),
   '@eosway/lodestar-capset': src('../../packages/lodestar-capset/src/index.ts'),
   '@eosway/lodestar-client': src('../../packages/lodestar-client/src/index.ts'),
+  '@eosway/lodestar-persistence/sqlite': src('../../packages/lodestar-persistence/src/sqlite/index.ts'),
 }
 
 export default defineConfig({

@@ -18,6 +18,7 @@ const CONTROL_DIR = 'packages/lodestar-control'
 const CONTROL_NAME = '@eosway/lodestar-control'
 const SERVER_NAME = '@eosway/lodestar-server'
 const PERSISTENCE_DIR = 'packages/lodestar-persistence'
+const PERSISTENCE_NAME = '@eosway/lodestar-persistence'
 const SOURCE_EXTENSIONS = new Set(['.ts', '.tsx', '.mts', '.cts', '.js', '.mjs', '.cjs'])
 const SCAN_SKIP_DIRS = new Set(['node_modules', 'dist', 'coverage', '.git', '.cache'])
 const TOOL_SKIP_DIRS = new Set([...SCAN_SKIP_DIRS, 'test', 'tests', 'selftest', 'fixtures'])
@@ -40,6 +41,7 @@ const EXPECTED_CONTROL_EXPORTS = new Map([
   ['.', { types: './dist/index.d.ts', import: './dist/index.js', source: 'src/index.ts' }],
   ['./persistence', { types: './dist/persistence.d.ts', import: './dist/persistence.js', source: 'src/persistence.ts' }],
 ])
+const EXPECTED_PERSISTENCE_EXPORTS = new Map([['./sqlite', { types: './dist/index.d.ts', import: './dist/index.js', source: 'src/sqlite/index.ts' }]])
 
 function toPosix(path) {
   return path.split(sep).join('/')
@@ -227,7 +229,12 @@ function collectModuleReferences(sourceFile) {
   const visit = (node) => {
     if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) {
       if (node.moduleSpecifier && ts.isStringLiteralLike(node.moduleSpecifier)) {
-        references.push({ specifier: node.moduleSpecifier.text, kind: ts.isImportDeclaration(node) ? 'import' : 'export' })
+        const typeOnly = ts.isExportDeclaration(node) ? node.isTypeOnly : node.importClause?.isTypeOnly === true
+        references.push({
+          specifier: node.moduleSpecifier.text,
+          kind: ts.isImportDeclaration(node) ? 'import' : 'export',
+          typeOnly,
+        })
       }
     } else if (
       ts.isImportEqualsDeclaration(node) &&
@@ -235,11 +242,11 @@ function collectModuleReferences(sourceFile) {
       node.moduleReference.expression &&
       ts.isStringLiteralLike(node.moduleReference.expression)
     ) {
-      references.push({ specifier: node.moduleReference.expression.text, kind: 'import-equals' })
+      references.push({ specifier: node.moduleReference.expression.text, kind: 'import-equals', typeOnly: false })
     } else if (ts.isImportTypeNode(node)) {
       const argument = node.argument
       if (ts.isLiteralTypeNode(argument) && ts.isStringLiteral(argument.literal)) {
-        references.push({ specifier: argument.literal.text, kind: 'import-type' })
+        references.push({ specifier: argument.literal.text, kind: 'import-type', typeOnly: true })
       } else {
         dynamicFailures.push('import type with non-literal specifier')
       }
@@ -250,7 +257,7 @@ function collectModuleReferences(sourceFile) {
       if (isDynamicImport || isRequire) {
         const argument = node.arguments[0]
         if (argument && ts.isStringLiteralLike(argument)) {
-          references.push({ specifier: argument.text, kind: isDynamicImport ? 'dynamic-import' : 'require' })
+          references.push({ specifier: argument.text, kind: isDynamicImport ? 'dynamic-import' : 'require', typeOnly: false })
         } else {
           dynamicFailures.push(isDynamicImport ? 'dynamic import with non-literal specifier' : 'require with non-literal specifier')
         }
@@ -324,7 +331,7 @@ function validateControlExports(controlPkg, problems) {
   if (controlPkg.manifest.private !== true) add('invalid-control-package', 'package must be private')
 }
 
-function evaluateControlImport(sourcePkg, sourceRel, specifier, targetPkg, targetRel, via, problems, edges) {
+function evaluateControlImport(sourcePkg, sourceRel, specifier, targetPkg, targetRel, via, problems, edges, typeOnly = true) {
   const sourceName = sourcePkg.name
   const targetDesc = `${CONTROL_NAME}/${targetRel}`
   const add = (rule, detail = via) => {
@@ -348,7 +355,8 @@ function evaluateControlImport(sourcePkg, sourceRel, specifier, targetPkg, targe
     } else if (targetRel === 'src/index.ts' && isServer && specifier === CONTROL_NAME) {
       allowed = true
     } else if (targetRel === 'src/persistence.ts' && isPersistence && specifier === `${CONTROL_NAME}/persistence`) {
-      allowed = true
+      if (typeOnly) allowed = true
+      else add('forbidden-value-import', 'persistence may import control /persistence only as import type')
     } else if (targetRel === 'src/index.ts' || targetRel === 'src/persistence.ts') {
       if (!isServer && !isPersistence) {
         add('forbidden-reverse-import', 'only server (root) and persistence (/persistence) may import control')
@@ -363,6 +371,126 @@ function evaluateControlImport(sourcePkg, sourceRel, specifier, targetPkg, targe
   }
   edges.add(`${sourcePkg.dir}->${targetPkg.dir}`)
   return allowed
+}
+
+function validatePersistencePackage(persistencePkg, problems) {
+  const add = (rule, detail) => {
+    problems.push(`[module-boundaries] ${persistencePkg.dir}/package.json -> ${PERSISTENCE_NAME}: ${rule}${detail ? ` (${detail})` : ''}`)
+  }
+  if (persistencePkg.manifest.private !== true) add('invalid-persistence-package', 'package must be private')
+  if (persistencePkg.manifest.main !== undefined || persistencePkg.manifest.types !== undefined) {
+    add('invalid-persistence-exports', 'main/types root entries are forbidden; only ./sqlite is exported')
+  }
+  const exportsValue = persistencePkg.manifest.exports
+  if (!isPlainObject(exportsValue)) {
+    add('invalid-persistence-exports', 'exports must be an object')
+  } else {
+    const actualKeys = Object.keys(exportsValue)
+    const expectedKeys = [...EXPECTED_PERSISTENCE_EXPORTS.keys()]
+    if (actualKeys.length !== expectedKeys.length || !expectedKeys.every((key) => actualKeys.includes(key))) {
+      add('invalid-persistence-exports', `exports must contain exactly ${expectedKeys.join(', ')}`)
+    }
+    for (const [subpath, expected] of EXPECTED_PERSISTENCE_EXPORTS.entries()) {
+      const actual = exportsValue[subpath]
+      if (!isPlainObject(actual)) {
+        add('invalid-persistence-exports', `${subpath} must be an object with exactly types/import`)
+        continue
+      }
+      const keys = Object.keys(actual).sort()
+      if (keys.length !== 2 || keys[0] !== 'import' || keys[1] !== 'types') {
+        add('invalid-persistence-exports', `${subpath} must contain exactly types and import conditions`)
+        continue
+      }
+      if (actual.types !== expected.types || actual.import !== expected.import) {
+        add('invalid-persistence-exports', `${subpath} must map to types "${expected.types}" and import "${expected.import}"`)
+      }
+      if (!existsSync(join(persistencePkg.absDir, expected.source))) {
+        add('invalid-persistence-exports', `${subpath} source entry ${expected.source} is missing`)
+      }
+    }
+  }
+  const production = persistencePkg.manifest.dependencies
+  if (!isPlainObject(production)) {
+    add('invalid-persistence-dependency', 'dependencies must declare only @eosway/lodestar-control')
+  } else {
+    const keys = Object.keys(production)
+    if (keys.length !== 1 || keys[0] !== CONTROL_NAME || production[CONTROL_NAME] !== 'workspace:*') {
+      add('invalid-persistence-dependency', `dependencies must be exactly { "${CONTROL_NAME}": "workspace:*" }`)
+    }
+  }
+  for (const section of ['peerDependencies', 'optionalDependencies']) {
+    const value = persistencePkg.manifest[section]
+    if (value !== undefined && (!isPlainObject(value) || Object.keys(value).length > 0)) {
+      add('invalid-persistence-dependency', `${section} must be empty or absent`)
+    }
+  }
+  for (const section of ['dependencies', 'peerDependencies', 'optionalDependencies', 'devDependencies']) {
+    const value = persistencePkg.manifest[section]
+    if (!isPlainObject(value)) continue
+    for (const dependency of Object.keys(value)) {
+      if (
+        [
+          CONTROL_NAME,
+          SERVER_NAME,
+          '@eosway/lodestar-runtime',
+          '@eosway/lodestar-spec',
+          '@eosway/lodestar-capset',
+          '@eosway/lodestar-client',
+          '@eosway/lodestar-vue',
+          PERSISTENCE_NAME,
+        ].includes(dependency)
+      ) {
+        if (dependency === CONTROL_NAME && section === 'dependencies') continue
+        add('invalid-persistence-dependency', `${section}.${dependency} is forbidden`)
+      } else if (section !== 'devDependencies') {
+        add('invalid-persistence-dependency', `${section}.${dependency} is forbidden; production dependency must be only control`)
+      }
+    }
+  }
+}
+
+function evaluatePersistenceImport(sourcePkg, sourceRel, specifier, targetPkg, targetRel, via, typeOnly, problems, edges, graph) {
+  const add = (rule, detail = via) => {
+    problems.push(`[module-boundaries] ${sourceRel} -> ${PERSISTENCE_NAME}/${targetRel}: ${rule} (${detail})`)
+  }
+  const isServer = sourcePkg.dir === 'apps/server' || sourcePkg.name === SERVER_NAME
+  if (sourcePkg.dir === PERSISTENCE_DIR) {
+    if (targetPkg?.dir === CONTROL_DIR) {
+      if (targetRel === 'src/persistence.ts' && specifier === `${CONTROL_NAME}/persistence`) {
+        if (!typeOnly) add('forbidden-value-import', 'persistence may import control /persistence only as import type')
+      } else {
+        add('forbidden-deep-import', 'persistence may import only control /persistence')
+      }
+      edges.add(`${sourcePkg.dir}->${targetPkg.dir}`)
+      graph.add(`${sourcePkg.dir}->${targetPkg.dir}`)
+      return
+    }
+    if (targetPkg?.dir === PERSISTENCE_DIR) {
+      if (via !== 'relative') add('forbidden-self-import', 'use package-local relative imports inside persistence')
+      return
+    }
+    if (targetPkg !== undefined) {
+      add('forbidden-persistence-dependency', `persistence must not depend on ${targetPkg.dir}`)
+      edges.add(`${sourcePkg.dir}->${targetPkg.dir}`)
+      graph.add(`${sourcePkg.dir}->${targetPkg.dir}`)
+      return
+    }
+    if (NODE_BUILTINS.has(specifier) || specifier.startsWith('node:')) return
+    add('forbidden-external-import', specifier)
+    return
+  }
+  if (targetPkg?.dir === PERSISTENCE_DIR) {
+    if (isServer && specifier === `${PERSISTENCE_NAME}/sqlite` && targetRel === 'src/sqlite/index.ts') {
+      edges.add(`${sourcePkg.dir}->${targetPkg.dir}`)
+      graph.add(`${sourcePkg.dir}->${targetPkg.dir}`)
+      return
+    }
+    const rule = isServer ? 'forbidden-deep-import' : 'forbidden-reverse-import'
+    add(rule, isServer ? 'server may import only @eosway/lodestar-persistence/sqlite' : 'only server (/sqlite) may import persistence')
+    edges.add(`${sourcePkg.dir}->${targetPkg.dir}`)
+    graph.add(`${sourcePkg.dir}->${targetPkg.dir}`)
+    return
+  }
 }
 
 function inspectControlPackage(packages, root, problems, edges, graph, sourceFiles) {
@@ -471,6 +599,116 @@ function inspectControlPackage(packages, root, problems, edges, graph, sourceFil
   return controlFileEdges
 }
 
+function inspectPersistencePackage(packages, root, problems, edges, graph) {
+  const persistencePkg = packages.find((pkg) => pkg.dir === PERSISTENCE_DIR)
+  if (!persistencePkg) {
+    problems.push(
+      `[module-boundaries] ${PERSISTENCE_DIR}/package.json -> ${PERSISTENCE_NAME}: missing-persistence-package (workspace must include persistence)`
+    )
+    return
+  }
+  validatePersistencePackage(persistencePkg, problems)
+  const serverPkg = packages.find((pkg) => pkg.dir === 'apps/server' || pkg.name === SERVER_NAME)
+  const serverDeps = isPlainObject(serverPkg?.manifest.dependencies) ? serverPkg.manifest.dependencies : {}
+  if (serverDeps[PERSISTENCE_NAME] !== 'workspace:*') {
+    problems.push(`[module-boundaries] apps/server/package.json -> ${PERSISTENCE_NAME}: missing-persistence-dependency (dependencies must declare workspace:*)`)
+  }
+  const persistenceDeps = isPlainObject(persistencePkg.manifest.dependencies) ? persistencePkg.manifest.dependencies : {}
+  if (persistenceDeps[CONTROL_NAME] !== 'workspace:*') {
+    problems.push(`[module-boundaries] ${PERSISTENCE_DIR}/package.json -> ${CONTROL_NAME}: missing-control-dependency (dependencies must declare workspace:*)`)
+  }
+  for (const pkg of packages) {
+    for (const section of ['dependencies', 'peerDependencies', 'optionalDependencies', 'devDependencies']) {
+      const deps = pkg.manifest[section]
+      if (!isPlainObject(deps)) continue
+      for (const [dependency, version] of Object.entries(deps)) {
+        if (dependency !== PERSISTENCE_NAME) continue
+        if (pkg.dir === PERSISTENCE_DIR) {
+          problems.push(`[module-boundaries] ${pkg.dir}/package.json -> ${PERSISTENCE_NAME}: forbidden-self-dependency (${section}: ${String(version)})`)
+          continue
+        }
+        const allowed = pkg.dir === 'apps/server' && section === 'dependencies' && version === 'workspace:*'
+        if (!allowed) {
+          problems.push(
+            `[module-boundaries] ${pkg.dir}/package.json -> ${PERSISTENCE_NAME}: forbidden-declared-dependency (${section} may only be server dependencies workspace:*)`
+          )
+        }
+        graph.add(`${pkg.dir}->${persistencePkg.dir}`)
+        edges.add(`${pkg.dir}->${persistencePkg.dir}`)
+      }
+    }
+    for (const configName of ['tsconfig.json', 'tsconfig.test.json']) {
+      const configPath = join(pkg.absDir, configName)
+      if (!existsSync(configPath)) continue
+      try {
+        const parsed = ts.readConfigFile(configPath, ts.sys.readFile)
+        const references = Array.isArray(parsed.config?.references) ? parsed.config.references : []
+        for (const reference of references) {
+          if (!isPlainObject(reference) || typeof reference.path !== 'string') continue
+          const targetAbs = resolve(dirname(configPath), reference.path)
+          const targetPkg = findPackageForAbs(packages, targetAbs)
+          if (!targetPkg) continue
+          if (targetPkg.dir === PERSISTENCE_DIR) {
+            const allowed = pkg.dir === 'apps/server'
+            graph.add(`${pkg.dir}->${targetPkg.dir}`)
+            edges.add(`${pkg.dir}->${targetPkg.dir}`)
+            if (!allowed) {
+              problems.push(
+                `[module-boundaries] ${pkg.dir}/${configName} -> ${targetPkg.dir}: forbidden-reverse-reference (only server may reference persistence)`
+              )
+            }
+          }
+          if (pkg.dir === PERSISTENCE_DIR && targetPkg.dir !== CONTROL_DIR) {
+            graph.add(`${pkg.dir}->${targetPkg.dir}`)
+            edges.add(`${pkg.dir}->${targetPkg.dir}`)
+            problems.push(
+              `[module-boundaries] ${pkg.dir}/${configName} -> ${targetPkg.dir}: forbidden-persistence-reference (persistence may reference only control)`
+            )
+          }
+        }
+      } catch {
+        continue
+      }
+    }
+  }
+  // Required project references.
+  for (const [pkgDir, targetPkgDir, label] of [
+    ['apps/server', PERSISTENCE_DIR, 'missing-persistence-reference'],
+    [PERSISTENCE_DIR, CONTROL_DIR, 'missing-control-reference'],
+  ]) {
+    const pkg = packages.find((candidate) => candidate.dir === pkgDir)
+    if (!pkg) continue
+    const configPath = join(pkg.absDir, 'tsconfig.json')
+    if (!existsSync(configPath)) continue
+    try {
+      const parsed = ts.readConfigFile(configPath, ts.sys.readFile)
+      const references = Array.isArray(parsed.config?.references) ? parsed.config.references : []
+      const matched = references.some((reference) => {
+        if (!isPlainObject(reference) || typeof reference.path !== 'string') return false
+        return findPackageForAbs(packages, resolve(dirname(configPath), reference.path))?.dir === targetPkgDir
+      })
+      if (!matched) problems.push(`[module-boundaries] ${pkgDir}/tsconfig.json -> ${targetPkgDir}: ${label} (required TS project reference is missing)`)
+    } catch {
+      // ignore malformed tsconfig; other checks report it
+    }
+  }
+  const rootConfigPath = join(root, 'tsconfig.json')
+  if (existsSync(rootConfigPath)) {
+    try {
+      const parsed = ts.readConfigFile(rootConfigPath, ts.sys.readFile)
+      const references = Array.isArray(parsed.config?.references) ? parsed.config.references : []
+      const matched = references.some((reference) => {
+        if (!isPlainObject(reference) || typeof reference.path !== 'string') return false
+        return findPackageForAbs(packages, resolve(root, reference.path))?.dir === PERSISTENCE_DIR
+      })
+      if (!matched)
+        problems.push(`[module-boundaries] tsconfig.json -> ${PERSISTENCE_DIR}: missing-persistence-reference (root TS project reference is missing)`)
+    } catch {
+      // ignore malformed root tsconfig
+    }
+  }
+}
+
 function scriptKindFor(file) {
   if (file.endsWith('.tsx')) return ts.ScriptKind.TSX
   if (file.endsWith('.ts') || file.endsWith('.mts') || file.endsWith('.cts')) return ts.ScriptKind.TS
@@ -572,6 +810,7 @@ function scanRepositorySource(root, packages, problems, edges, graph) {
     }
   }
   const skippedFiles = new Set(sourceFiles.filter((file) => file.pkg.dir === CONTROL_DIR).map((file) => file.rel))
+  const persistencePkg = packages.find((pkg) => pkg.dir === PERSISTENCE_DIR)
   for (const file of sourceFiles) {
     if (file.pkg.dir === CONTROL_DIR) continue
     const sourceFile = ts.createSourceFile(file.abs, file.text, ts.ScriptTarget.Latest, true, scriptKindFor(file.abs))
@@ -583,15 +822,46 @@ function scanRepositorySource(root, packages, problems, edges, graph) {
     }
     for (const reference of references) {
       const specifier = reference.specifier
+      const typeOnly = reference.typeOnly === true
       if (specifier.startsWith('.')) {
         const unprotectedAbs = resolve(dirname(file.abs), specifier)
         const targetAbs = resolveFileWithExtensions(unprotectedAbs) ?? unprotectedAbs
         if (controlPkg && isInside(controlPkg.absDir, targetAbs)) {
           const targetRel = relPosix(controlPkg.absDir, targetAbs)
-          evaluateControlImport(file.pkg, file.rel, specifier, controlPkg, targetRel, 'relative', problems, edges)
+          evaluateControlImport(file.pkg, file.rel, specifier, controlPkg, targetRel, 'relative', problems, edges, typeOnly)
         } else if (controlPkg && isInside(controlPkg.absDir, unprotectedAbs)) {
           const targetRel = relPosix(controlPkg.absDir, unprotectedAbs)
-          evaluateControlImport(file.pkg, file.rel, specifier, controlPkg, targetRel, 'relative', problems, edges)
+          evaluateControlImport(file.pkg, file.rel, specifier, controlPkg, targetRel, 'relative', problems, edges, typeOnly)
+        } else if (persistencePkg && isInside(persistencePkg.absDir, targetAbs)) {
+          evaluatePersistenceImport(
+            file.pkg,
+            file.rel,
+            specifier,
+            persistencePkg,
+            relPosix(persistencePkg.absDir, targetAbs),
+            'relative',
+            typeOnly,
+            problems,
+            edges,
+            graph
+          )
+        } else if (persistencePkg && isInside(persistencePkg.absDir, unprotectedAbs)) {
+          evaluatePersistenceImport(
+            file.pkg,
+            file.rel,
+            specifier,
+            persistencePkg,
+            relPosix(persistencePkg.absDir, unprotectedAbs),
+            'relative',
+            typeOnly,
+            problems,
+            edges,
+            graph
+          )
+        } else if (file.pkg.dir === PERSISTENCE_DIR) {
+          problems.push(
+            `[module-boundaries] ${file.rel} -> ${specifier}: forbidden-cross-package-relative (persistence may use only package-local relative imports)`
+          )
         }
         continue
       }
@@ -601,7 +871,21 @@ function scanRepositorySource(root, packages, problems, edges, graph) {
         if (controlPkg && isInside(controlPkg.absDir, alias.abs)) {
           handledByAlias = true
           const targetRel = relPosix(controlPkg.absDir, alias.abs)
-          evaluateControlImport(file.pkg, file.rel, specifier, controlPkg, targetRel, `tsconfig path ${alias.entry.pattern}`, problems, edges)
+          evaluateControlImport(file.pkg, file.rel, specifier, controlPkg, targetRel, `tsconfig path ${alias.entry.pattern}`, problems, edges, typeOnly)
+        } else if (persistencePkg && isInside(persistencePkg.absDir, alias.abs)) {
+          handledByAlias = true
+          evaluatePersistenceImport(
+            file.pkg,
+            file.rel,
+            specifier,
+            persistencePkg,
+            relPosix(persistencePkg.absDir, alias.abs),
+            `tsconfig path ${alias.entry.pattern}`,
+            typeOnly,
+            problems,
+            edges,
+            graph
+          )
         }
       }
       if (handledByAlias) continue
@@ -617,16 +901,44 @@ function scanRepositorySource(root, packages, problems, edges, graph) {
           continue
         }
         const targetSourceAbs = join(workspaceTarget.absDir, expected.source)
-        evaluateControlImport(file.pkg, file.rel, specifier, workspaceTarget, expected.source, 'package export', problems, edges)
+        evaluateControlImport(file.pkg, file.rel, specifier, workspaceTarget, expected.source, 'package export', problems, edges, typeOnly)
         graph.add(`${file.pkg.dir}->${workspaceTarget.dir}`)
         if (!existsSync(targetSourceAbs)) {
           problems.push(`[module-boundaries] ${file.rel} -> ${specifier}: unresolved-import (control source entry ${expected.source} is missing)`)
         }
         continue
       }
+      if (workspaceTarget && workspaceTarget.dir === PERSISTENCE_DIR) {
+        let expected
+        if (specifier === PERSISTENCE_NAME) {
+          problems.push(`[module-boundaries] ${file.rel} -> ${specifier}: forbidden-deep-import (persistence has no root export; use /sqlite)`)
+          edges.add(`${file.pkg.dir}->${workspaceTarget.dir}`)
+          graph.add(`${file.pkg.dir}->${workspaceTarget.dir}`)
+          continue
+        }
+        const prefix = `${PERSISTENCE_NAME}/`
+        const subpath = specifier.startsWith(prefix) ? `./${specifier.slice(prefix.length)}` : undefined
+        expected = subpath === undefined ? undefined : EXPECTED_PERSISTENCE_EXPORTS.get(subpath)
+        if (!expected) {
+          problems.push(`[module-boundaries] ${file.rel} -> ${specifier}: forbidden-deep-import (subpath does not match a declared persistence export)`)
+          edges.add(`${file.pkg.dir}->${workspaceTarget.dir}`)
+          graph.add(`${file.pkg.dir}->${workspaceTarget.dir}`)
+          continue
+        }
+        evaluatePersistenceImport(file.pkg, file.rel, specifier, workspaceTarget, expected.source, 'package export', typeOnly, problems, edges, graph)
+        if (!existsSync(join(workspaceTarget.absDir, expected.source))) {
+          problems.push(`[module-boundaries] ${file.rel} -> ${specifier}: unresolved-import (persistence source entry ${expected.source} is missing)`)
+        }
+        continue
+      }
       if (workspaceTarget) {
         edges.add(`${file.pkg.dir}->${workspaceTarget.dir}`)
         graph.add(`${file.pkg.dir}->${workspaceTarget.dir}`)
+        if (file.pkg.dir === PERSISTENCE_DIR) {
+          problems.push(
+            `[module-boundaries] ${file.rel} -> ${workspaceTarget.dir}: forbidden-persistence-dependency (persistence may import only control /persistence)`
+          )
+        }
         continue
       }
       // A bare import from a non-control package is unrelated unless a listed
@@ -634,6 +946,11 @@ function scanRepositorySource(root, packages, problems, edges, graph) {
       // above for static analyzability.
       if (NODE_BUILTINS.has(specifier) || specifier.startsWith('node:')) continue
       if (file.pkg.dir === CONTROL_DIR) continue
+      if (file.pkg.dir === PERSISTENCE_DIR) {
+        problems.push(
+          `[module-boundaries] ${file.rel} -> ${specifier}: forbidden-external-import (persistence may use only control /persistence and Node builtins)`
+        )
+      }
     }
   }
   // Official "type-only" checks are covered by the same AST references: an
@@ -656,6 +973,7 @@ export function checkModuleBoundaries(root = SCRIPT_ROOT) {
   const graph = new Set()
   const edges = new Set()
   const controlFileEdges = inspectControlPackage(packages, root, problems, edges, graph, sourceFiles)
+  inspectPersistencePackage(packages, root, problems, edges, graph)
   scanRepositorySource(root, packages, problems, edges, graph)
   if (controlPkg) {
     const packageCycle = findCycleEdges(graph, CONTROL_DIR)
@@ -665,6 +983,13 @@ export function checkModuleBoundaries(root = SCRIPT_ROOT) {
     const fileCycle = findFileCycle(controlFileEdges)
     if (fileCycle) {
       problems.push(`[module-boundaries] ${CONTROL_DIR} -> ${CONTROL_DIR}: internal-cycle (${fileCycle.join(' -> ')})`)
+    }
+  }
+  const persistencePkg = packages.find((pkg) => pkg.dir === PERSISTENCE_DIR)
+  if (persistencePkg) {
+    const persistenceCycle = findCycleEdges(graph, PERSISTENCE_DIR)
+    if (persistenceCycle.length > 0) {
+      problems.push(`[module-boundaries] ${PERSISTENCE_DIR} -> ${PERSISTENCE_DIR}: package-cycle (${persistenceCycle.join(' -> ')})`)
     }
   }
   const uniqueProblems = [...new Set(problems)]
