@@ -112,6 +112,9 @@ export interface RuntimeExecutionStart {
   readonly owner: ExecutionOwner
   readonly committedProgress: ProgressPosition
   readonly permissionRef: PermissionRef
+  /** P02-30 lifecycle attempt binding; absent for P02-10 baseline callers. */
+  readonly capabilityRevision?: string
+  readonly contextDigest?: ContentDigest
 }
 
 export interface RuntimeTurnHandoff {
@@ -125,6 +128,9 @@ export interface RuntimeTurnHandoff {
     readonly orderedToolCallIds: readonly string[]
   }
   readonly stopReason?: string
+  /** P02-30 lifecycle handoff discriminator; baseline handoffs omit it. */
+  readonly lifecycleKind?: 'proposal' | 'stopped'
+  readonly stoppedReason?: 'model-length' | 'model-error' | 'aborted' | 'invalid-proposal'
 }
 
 export type RuntimeExecutionOutcome =
@@ -166,12 +172,22 @@ export interface OutboundRequest {
   readonly now: EpochMillis
 }
 
+export interface BoundReadAttribution {
+  readonly operationId: OperationId
+  readonly dispatchId: DispatchId
+  readonly target: string
+  readonly requestDigest: ContentDigest
+  readonly serialNumber?: string
+  readonly priorSerialNumber?: string
+}
+
 export interface OutboundReceipt {
   readonly requestDigest: ContentDigest
   readonly attemptId: AttemptId
   readonly receivedAt: EpochMillis
   readonly responseDigest?: ContentDigest
   readonly evidenceRef?: string
+  readonly attribution?: BoundReadAttribution
 }
 
 export interface ModelOutboundPort {

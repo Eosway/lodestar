@@ -1,5 +1,14 @@
 import type { StreamFn, ThinkingLevel } from '@earendil-works/pi-agent-core'
-import { createModels, createProvider, envApiKeyAuth, type Api, type Model, type ModelCost } from '@earendil-works/pi-ai'
+import {
+  createModels,
+  createProvider,
+  envApiKeyAuth,
+  getCurrentSystemPrompt,
+  getCurrentTools,
+  type Api,
+  type Model,
+  type ModelCost,
+} from '@earendil-works/pi-ai'
 import { openAICompletionsApi } from '@earendil-works/pi-ai/api/openai-completions.lazy'
 import { openaiProvider } from '@earendil-works/pi-ai/providers/openai'
 
@@ -26,6 +35,13 @@ export interface ModelConfig {
 export interface ModelService {
   readonly model: Model<Api>
   readonly streamFn: StreamFn
+}
+
+export function projectModelSystemAndTools(messages: readonly { role: string }[]): { readonly system: string; readonly tools: readonly unknown[] } {
+  return {
+    system: getCurrentSystemPrompt(messages),
+    tools: getCurrentTools(messages),
+  }
 }
 
 const ZERO_COST: ModelCost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }

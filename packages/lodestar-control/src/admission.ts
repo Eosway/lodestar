@@ -4,7 +4,7 @@
  * Policy decisions remain in control; the injected persistence port owns the
  * synchronous SQLite conditional transaction.
  */
-import type { CommandId, ContentDigest, ConversationId, EpochMillis, RunId, TrustedScope } from './facts.js'
+import type { CommandId, ContentDigest, ConversationId, EpochMillis, NormalizedRouteHint, RunId, TrustedScope } from './facts.js'
 import type { GovernedAccessPersistence, GovernedAdmissionPersistence, GovernedAdmissionTarget, ReceiptRecord, ReceiptTarget } from './persistence.js'
 import type { AuthorityDecision, AuthorityPort, ClockPort } from './ports.js'
 import type { AccessLease, ApplicationFailure, ApplicationResult, TrustedResourceRequest } from './resource-access.js'
@@ -22,6 +22,7 @@ export type RunAdmissionCommand = {
   readonly text: string
   readonly requestDigest: ContentDigest
   readonly now: EpochMillis
+  readonly routes?: readonly NormalizedRouteHint[] | null
 }
 
 export type CreatedConversation = {
@@ -566,6 +567,7 @@ export function createAdmission(deps: AdmissionDependencies): AdmissionApplicati
             text: command.text,
             request: { requestDigest: command.requestDigest },
             now: command.now,
+            ...(command.routes === undefined ? {} : { routes: command.routes }),
           })
         } catch {
           return { kind: 'internal' }

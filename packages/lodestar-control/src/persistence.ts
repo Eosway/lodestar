@@ -9,6 +9,7 @@
 import type {
   AcceptRunInput,
   AcceptRunResult,
+  AttemptId,
   AuthorizationDeadlineResolution,
   AuthorizationRoundFact,
   AuthorizationResumeReceipt,
@@ -39,6 +40,7 @@ import type {
   RecordOrdinaryResultResult,
   RecordVerificationEvidenceInput,
   RecordVerificationEvidenceResult,
+  ReadVerificationReceiptInput,
   RecordWaitInput,
   RecordWaitResult,
   RecordWriteOutcomeInput,
@@ -59,6 +61,16 @@ import type {
   WaitId,
   ConsumeWriteDispatchInput,
   ConsumeWriteDispatchResult,
+  ModelContextBody,
+  ModelContextBodyInput,
+  LifecycleRunState,
+  PendingVerificationFact,
+  PendingVerificationInput,
+  RecordBatchPlanInput,
+  RecordBatchPlanResult,
+  RecoveryPage,
+  RecoveryPageInput,
+  VerificationReceiptLocationFact,
 } from './facts.js'
 
 export type * from './facts.js'
@@ -283,4 +295,64 @@ export interface GovernedInternalReadPersistence {
     input: RunKey & { readonly conversationId: ConversationId; readonly purpose: 'model-context' }
   ): Promise<PersistenceResult<CommittedContextInputs>>
   inspectRecovery(input: RunKey): Promise<PersistenceResult<RecoveryFact>>
+}
+
+// ---------------------------------------------------------------------------
+// P02-30 lifecycle governance persistence ports (v2 adapter only).
+// ---------------------------------------------------------------------------
+
+export interface LifecyclePersistence {
+  beginCallExecution?(input: {
+    readonly scope: import('./facts.js').TrustedScope
+    readonly runId: string
+    readonly operationId: string
+    readonly owner: import('./facts.js').ExecutionOwner
+    readonly expectedCheckpointRevision: number
+    readonly now: number
+  }): Promise<PersistenceResult<{ readonly ok: true }>>
+  listRecoveryScopes?(): Promise<PersistenceResult<readonly import('./facts.js').TrustedScope[]>>
+  readWaitProjection?(input: {
+    readonly scope: import('./facts.js').TrustedScope
+    readonly runId: import('./facts.js').RunId
+    readonly waitId: import('./facts.js').WaitId
+  }): Promise<PersistenceResult<{ readonly id: string; readonly operationId: string }>>
+  readExpiredWaits?(input: {
+    readonly scope: import('./facts.js').TrustedScope
+    readonly now: import('./facts.js').EpochMillis
+    readonly limit?: number
+  }): Promise<
+    PersistenceResult<readonly { readonly runId: import('./facts.js').RunId; readonly waitId: import('./facts.js').WaitId; readonly inputVersion: number }[]>
+  >
+  claimRun(input: ClaimRunInput): Promise<PersistenceResult<ClaimRunResult>>
+  releaseRun(input: ReleaseRunInput): Promise<PersistenceResult<ReleaseRunResult>>
+  recordBatchPlan(input: RecordBatchPlanInput): Promise<PersistenceResult<RecordBatchPlanResult>>
+  recordWait(input: RecordWaitInput): Promise<PersistenceResult<RecordWaitResult>>
+  resolveWait(input: ResolveWaitInput): Promise<PersistenceResult<ResolveWaitResult>>
+  readAuthorizationState(input: { readonly scope: TrustedScope; readonly runId: RunId }): Promise<PersistenceResult<AuthorizationRoundFact | null>>
+  recordAuthorizationBlock(input: RecordAuthorizationBlockInput): Promise<PersistenceResult<AuthorizationRoundFact>>
+  resumeAuthorization(input: ResumeAuthorizationInput): Promise<PersistenceResult<AuthorizationResumeReceipt>>
+  resolveAuthorizationDeadline(input: ResolveAuthorizationDeadlineInput): Promise<PersistenceResult<AuthorizationDeadlineResolution>>
+  recordOrdinaryResult(input: RecordOrdinaryResultInput): Promise<PersistenceResult<RecordOrdinaryResultResult>>
+  consumeWriteDispatch(input: ConsumeWriteDispatchInput): Promise<PersistenceResult<ConsumeWriteDispatchResult>>
+  recordWriteOutcome(input: RecordWriteOutcomeInput): Promise<PersistenceResult<RecordWriteOutcomeResult>>
+  claimVerificationAttempt(input: ClaimVerificationAttemptInput): Promise<PersistenceResult<ClaimVerificationAttemptResult>>
+  recordVerificationEvidence(input: RecordVerificationEvidenceInput): Promise<PersistenceResult<RecordVerificationEvidenceResult>>
+  commitTurn(input: CommitTurnInput): Promise<PersistenceResult<CommitTurnResult>>
+  readTurnCommitReceiptLocation(input: {
+    readonly scope: TrustedScope
+    readonly runId: RunId
+    readonly commandId: CommandId
+  }): Promise<PersistenceResult<{ readonly runId: RunId; readonly batchId: CommitTurnInput['batchId'] }>>
+  readTurnCommitReceipt(input: CommitTurnInput): Promise<PersistenceResult<CommitTurnResult>>
+  readVerificationReceiptLocation(input: {
+    readonly scope: TrustedScope
+    readonly attemptId: AttemptId
+  }): Promise<PersistenceResult<VerificationReceiptLocationFact>>
+  readVerificationReceipt(input: ReadVerificationReceiptInput & { readonly scope: TrustedScope }): Promise<PersistenceResult<RecordVerificationEvidenceResult>>
+  recordCancellation(input: RecordCancellationInput): Promise<PersistenceResult<RecordCancellationResult>>
+  finalizeRun(input: FinalizeRunInput): Promise<PersistenceResult<FinalizeRunResult>>
+  readModelContextBody(input: ModelContextBodyInput): Promise<PersistenceResult<ModelContextBody>>
+  readRecoveryPage(input: RecoveryPageInput): Promise<PersistenceResult<RecoveryPage>>
+  readPendingVerificationPage(input: PendingVerificationInput): Promise<PersistenceResult<readonly PendingVerificationFact[]>>
+  readLifecycleRunState(input: { readonly scope: TrustedScope; readonly runId: RunId }): Promise<PersistenceResult<LifecycleRunState>>
 }

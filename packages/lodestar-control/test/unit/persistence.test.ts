@@ -2165,6 +2165,7 @@ describe('control persistence ports and contract doubles', () => {
         permissionRef: 'permission-read-1',
         boundReadTarget: 'device-1',
         deadline: t0 + 5_000,
+        permissionValidUntil: t0 + 4_000,
         now: t0 + 500,
       })
     )

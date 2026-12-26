@@ -20,6 +20,8 @@ import type {
 import { CONFIRMATION_CARDS, RISK_LEVELS, RUN_STATUSES, SESSION_ENTRY_VIEW_KINDS, TOOL_KINDS, WAIT_STATUSES } from '@eosway/lodestar-spec'
 import type {
   AdmissionApplication,
+  AcceptedRun,
+  AdmissionOutcome,
   ApplicationFailure,
   ApplicationResult,
   ArchivedConversation,
@@ -40,6 +42,7 @@ import type {
   RenamedConversation,
   ResourceAccessApplication,
   RunAdmissionCommand,
+  ReceiptConflict,
   RunDetailProjection,
   RunId,
   RunProjectionRow,
@@ -198,7 +201,51 @@ export type GovernedHttpCapabilities = Readonly<
     | 'authorizeEventDelivery'
   > &
     Pick<AdmissionApplication, 'inspectExistingRunTarget' | 'checkRunAdmission' | 'createConversation'>
->
+> & {
+  readonly lifecycleCommands?: GovernedHttpLifecycleCommands
+}
+
+export type GovernedCommandFailure =
+  | ApplicationFailure
+  | { readonly kind: 'conflict'; readonly code: WaitWireErrorCode }
+  | { readonly kind: 'idempotency-conflict' }
+  | { readonly kind: 'archived' }
+  | { readonly kind: 'internal' }
+
+export type GovernedCommandResult<T> = { readonly kind: 'ok'; readonly value: T; readonly created?: boolean } | GovernedCommandFailure
+
+export interface GovernedHttpLifecycleCommands {
+  submitRun(
+    ctx: TrustedResourceRequest,
+    command: RunAdmissionCommand
+  ): Promise<ApplicationResult<AdmissionOutcome<AcceptedRun>, ReceiptConflict | { readonly kind: 'archived' }>>
+  submitWaitInput(
+    ctx: TrustedResourceRequest,
+    input: {
+      readonly runId: string
+      readonly waitId: string
+      readonly inputVersion: number
+      readonly values: Readonly<Record<string, string>>
+      readonly submittedBy: string
+      readonly commandId: string
+    }
+  ): Promise<GovernedCommandResult<InputSubmissionView>>
+  decideWait(
+    ctx: TrustedResourceRequest,
+    input: {
+      readonly runId: string
+      readonly waitId: string
+      readonly inputVersion: number
+      readonly decision: 'approve' | 'reject'
+      readonly actorId: string
+      readonly commandId: string
+    }
+  ): Promise<GovernedCommandResult<DecisionView>>
+  cancelRun(
+    ctx: TrustedResourceRequest,
+    input: { readonly runId: string; readonly commandId: string }
+  ): Promise<GovernedCommandResult<import('@eosway/lodestar-spec').CancelRunResponse>>
+}
 
 export type ResolveGovernedHttpRequest = (
   request: FastifyRequest,
@@ -1082,6 +1129,43 @@ function internalError(): HttpResult<never, never> {
   return { kind: 'error', status: 500, body: { code: 'INTERNAL', message: 'internal error' } }
 }
 
+function commandFailure(result: GovernedCommandFailure, fallback: MissingResource, resource: MissingResource): HttpResult<never, never> {
+  if (result.kind === 'not-found') return { kind: 'error', ...resourceWireError(result.resource ?? fallback) }
+  if (result.kind === 'conflict') {
+    const code: string = result.code
+    const wire =
+      code === 'wait_deadline_expired'
+        ? 'wait_expired'
+        : code === 'wait_state_conflict'
+          ? 'wait_already_decided'
+          : code === 'run_terminal'
+            ? 'run_finished'
+            : result.code
+    return { kind: 'error', status: 409, body: { error: wire } }
+  }
+  return mapApplicationFailure(result, resource)
+}
+
+function closedWaitWireCode(
+  row: WaitProjectionRow,
+  expectedKind: 'input' | 'approval',
+  inputVersion: number | undefined,
+  now: number
+): WaitWireErrorCode | undefined {
+  if (row.kind !== expectedKind) return 'wait_kind_mismatch'
+  const status = row.status
+  const expiresAt = typeof row.expires_at === 'string' ? Date.parse(row.expires_at) : Number.NaN
+  if (status === 'expired' || (status === 'open' && Number.isFinite(expiresAt) && now >= expiresAt)) return 'wait_expired'
+  if (status === 'cancelled') return 'wait_cancelled'
+  if (expectedKind === 'input') {
+    if (inputVersion !== undefined && row.input_version !== inputVersion) return 'wait_input_version_conflict'
+    if (status !== 'open') return 'wait_already_submitted'
+    return undefined
+  }
+  if (status === 'approved' || status === 'rejected') return 'wait_already_decided'
+  return undefined
+}
+
 function mapApplicationFailure(failure: ApplicationFailure | { readonly kind: string }, fallback: MissingResource): HttpResult<never, never> {
   if ('resource' in failure && (failure as ApplicationFailure).kind === 'not-found') {
     return { kind: 'error', ...resourceWireError((failure as { readonly resource: MissingResource }).resource) }
@@ -1356,6 +1440,7 @@ export function createGovernedResourceEndpoints(deps: GovernedResourceEndpointDe
           text: rawObj.input,
           requestDigest,
           now: nowEpoch,
+          ...(routes === undefined ? {} : { routes }),
         }
         const check = await caps.checkRunAdmission(trusted, command)
         if (check.kind !== 'ok') {
@@ -1365,7 +1450,22 @@ export function createGovernedResourceEndpoints(deps: GovernedResourceEndpointDe
           }
           return governanceFailure(check, 'conversation') as HttpResult<CreateRunResponse, 202>
         }
-        return { kind: 'error', status: 500, body: { code: 'INTERNAL', message: 'internal error' } }
+        const commands = caps.lifecycleCommands
+        if (commands === undefined) return internalError() as HttpResult<CreateRunResponse, 202>
+        const result = await commands.submitRun(trusted, command)
+        if (result.kind !== 'ok') {
+          return commandFailure(
+            result,
+            'conversation',
+            result.kind === 'not-found' && target.kind === 'new-conversation' ? 'collection' : 'conversation'
+          ) as HttpResult<CreateRunResponse, 202>
+        }
+        const responseBody: CreateRunResponse = {
+          runId: result.value.receipt.runId,
+          conversationId: result.value.receipt.conversationId,
+          ...(result.value.kind === 'replayed' ? { replayed: true as const } : {}),
+        }
+        return { kind: 'ok', status: 202, body: responseBody }
       } catch (error) {
         return governanceFailure(error, 'conversation') as HttpResult<CreateRunResponse, 202>
       }
@@ -1421,7 +1521,36 @@ export function createGovernedResourceEndpoints(deps: GovernedResourceEndpointDe
           throw new WaitServiceError('invalid_wait_input', 400)
         if (typeof obj.values !== 'object' || obj.values === null || Array.isArray(obj.values)) throw new WaitServiceError('invalid_wait_input', 400)
         if (key !== undefined && (key.length === 0 || key.length > 128)) throw new WaitServiceError('invalid_idempotency_key', 400)
-        return { kind: 'error', status: 500, body: { code: 'INTERNAL', message: 'internal error' } }
+        const values: Record<string, string> = {}
+        for (const [field, value] of Object.entries(obj.values as Record<string, unknown>)) {
+          if (typeof value !== 'string') throw new WaitServiceError('invalid_wait_input', 400)
+          values[field] = value
+        }
+        const commands = caps.lifecycleCommands
+        if (commands === undefined) return internalError() as HttpResult<InputSubmissionView, 200 | 201>
+        const result = await commands.submitWaitInput(trusted, {
+          runId: id,
+          waitId,
+          inputVersion: obj.inputVersion,
+          values,
+          submittedBy: trusted.scope.subjectId,
+          commandId: key ?? deps.newCommandId(),
+        })
+        if (result.kind !== 'ok') {
+          const failureCode: string = result.kind === 'conflict' ? result.code : ''
+          if (result.kind === 'conflict' && (failureCode === 'run_terminal' || failureCode === 'wait_state_conflict')) {
+            const waitState = await caps.listRunWaits(trusted, id)
+            if (waitState.kind !== 'ok') return governanceFailure(waitState, 'run') as HttpResult<InputSubmissionView, 200 | 201>
+            const row = waitState.value.waits.find((candidate) => candidate.id === waitId)
+            if (row === undefined) return { kind: 'error', status: 404, body: { error: 'wait_not_found' } } as HttpResult<InputSubmissionView, 200 | 201>
+            const closedCode = closedWaitWireCode(row, 'input', obj.inputVersion, deps.now())
+            if (closedCode !== undefined) {
+              return commandFailure({ kind: 'conflict', code: closedCode }, 'wait', 'wait') as HttpResult<InputSubmissionView, 200 | 201>
+            }
+          }
+          return commandFailure(result, 'wait', result.kind === 'not-found' ? result.resource : 'wait') as HttpResult<InputSubmissionView, 200 | 201>
+        }
+        return { kind: 'ok', status: result.created === false ? 200 : 201, body: result.value }
       } catch (error) {
         return governanceFailure(error, 'wait') as HttpResult<InputSubmissionView, 200 | 201>
       }
@@ -1439,7 +1568,58 @@ export function createGovernedResourceEndpoints(deps: GovernedResourceEndpointDe
         if (Object.keys(decisionObj).length !== 1) throw new WaitServiceError('invalid_decision', 400)
         const decision = decisionObj.decision
         if (decision !== 'approve' && decision !== 'reject') throw new WaitServiceError('invalid_decision', 400)
-        return { kind: 'error', status: 500, body: { code: 'INTERNAL', message: 'internal error' } }
+        const commands = caps.lifecycleCommands
+        if (commands === undefined) return internalError() as HttpResult<DecisionView, 200 | 201>
+        const waitState = await caps.listRunWaits(trusted, id)
+        if (waitState.kind !== 'ok')
+          return governanceFailure(waitState, waitState.kind === 'not-found' ? waitState.resource : 'run') as HttpResult<DecisionView, 200 | 201>
+        const waitRow = waitState.value.waits.find((row) => row.id === waitId) as Readonly<Record<string, string | number | null>> | undefined
+        if (waitRow === undefined) return { kind: 'error', status: 404, body: { error: 'wait_not_found' } }
+        const inputVersion = typeof waitRow.input_version === 'number' ? waitRow.input_version : 1
+        const waitStatus = typeof waitRow.status === 'string' ? waitRow.status : ''
+        const waitKind = typeof waitRow.kind === 'string' ? waitRow.kind : ''
+        if (waitKind === 'approval' && (waitStatus === 'approved' || waitStatus === 'rejected')) {
+          const existingAction = waitStatus === 'approved' ? 'approve' : 'reject'
+          if (existingAction !== decision) {
+            return commandFailure({ kind: 'conflict', code: 'wait_already_decided' }, 'wait', 'wait') as HttpResult<DecisionView, 200 | 201>
+          }
+          const decisionId = typeof waitRow.decision_id === 'string' ? waitRow.decision_id : undefined
+          const decidedAt = typeof waitRow.resolved_at === 'string' ? waitRow.resolved_at : undefined
+          const operationId = typeof waitRow.operation_id === 'string' ? waitRow.operation_id : undefined
+          const storedInputVersion = typeof waitRow.input_version === 'number' ? waitRow.input_version : undefined
+          if (decisionId === undefined || decidedAt === undefined || operationId === undefined || storedInputVersion === undefined) {
+            return commandFailure({ kind: 'conflict', code: 'wait_already_decided' }, 'wait', 'wait') as HttpResult<DecisionView, 200 | 201>
+          }
+          const actorId = typeof waitRow.actor_id === 'string' && waitRow.actor_id.length > 0 ? waitRow.actor_id : trusted.scope.subjectId
+          const view: DecisionView = {
+            id: decisionId,
+            waitId,
+            operationId,
+            inputVersion: storedInputVersion,
+            action: existingAction,
+            actorId,
+            decidedAt,
+          }
+          return { kind: 'ok', status: 200, body: view }
+        }
+        if (waitKind !== 'approval' || waitStatus !== 'open') {
+          const closedCode = closedWaitWireCode(waitRow, 'approval', undefined, deps.now())
+          if (closedCode !== undefined) {
+            return commandFailure({ kind: 'conflict', code: closedCode }, 'wait', 'wait') as HttpResult<DecisionView, 200 | 201>
+          }
+        }
+        const result = await commands.decideWait(trusted, {
+          runId: id,
+          waitId,
+          inputVersion,
+          decision,
+          actorId: trusted.scope.subjectId,
+          commandId: deps.newCommandId(),
+        })
+        if (result.kind !== 'ok') {
+          return commandFailure(result, 'wait', result.kind === 'not-found' ? result.resource : 'wait') as HttpResult<DecisionView, 200 | 201>
+        }
+        return { kind: 'ok', status: result.created === false ? 200 : 201, body: result.value }
       } catch (error) {
         return governanceFailure(error, 'wait') as HttpResult<DecisionView, 200 | 201>
       }
@@ -1454,7 +1634,16 @@ export function createGovernedResourceEndpoints(deps: GovernedResourceEndpointDe
         if (body !== undefined && (typeof body !== 'object' || body === null || Array.isArray(body) || Object.keys(body as object).length > 0)) {
           throw new WaitServiceError('invalid_input', 400)
         }
-        return { kind: 'error', status: 500, body: { code: 'INTERNAL', message: 'internal error' } }
+        const commands = caps.lifecycleCommands
+        if (commands === undefined) return internalError() as HttpResult<import('@eosway/lodestar-spec').CancelRunResponse, 202>
+        const result = await commands.cancelRun(trusted, { runId: id, commandId: deps.newCommandId() })
+        if (result.kind !== 'ok') {
+          return commandFailure(result, 'run', result.kind === 'not-found' ? result.resource : 'run') as HttpResult<
+            import('@eosway/lodestar-spec').CancelRunResponse,
+            202
+          >
+        }
+        return { kind: 'ok', status: 202, body: result.value }
       } catch (error) {
         return governanceFailure(error, 'run') as HttpResult<import('@eosway/lodestar-spec').CancelRunResponse, 202>
       }

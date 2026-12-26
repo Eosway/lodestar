@@ -130,6 +130,26 @@
     },
     {
       "package": "@earendil-works/pi-ai",
+      "symbol": "getCurrentSystemPrompt",
+      "kind": "function",
+      "status": "used",
+      "purpose": "按消息顺序生成实际模型系统提示",
+      "usedAt": ["src/model.ts"],
+      "impact": "提示投影变化会影响发送前摘要核对",
+      "replaceable": "低"
+    },
+    {
+      "package": "@earendil-works/pi-ai",
+      "symbol": "getCurrentTools",
+      "kind": "function",
+      "status": "used",
+      "purpose": "按消息顺序解析实际模型工具声明",
+      "usedAt": ["src/model.ts"],
+      "impact": "工具投影变化会影响发送前摘要核对",
+      "replaceable": "低"
+    },
+    {
+      "package": "@earendil-works/pi-ai",
       "symbol": "openaiProvider",
       "kind": "function",
       "status": "used",

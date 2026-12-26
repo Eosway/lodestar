@@ -8,6 +8,8 @@ import {
   GOVERNANCE_TRIGGER_DDL,
   GOVERNANCE_TRIGGERS,
 } from './governance-schema.js'
+import { LIFECYCLE_INDEXES, LIFECYCLE_TABLES, LIFECYCLE_TRIGGERS, lifecycleSchemaStatements } from './lifecycle-schema.js'
+import { parsePlannedAssistantSnapshot, parseVerificationPrivateReceipt, verificationReceiptRequestDigest, isoAt } from './lifecycle-transactions.js'
 import { ensureRuntimeSchemaInternal } from './migrate.js'
 import { RUNTIME_INDEXES, RUNTIME_TABLES, RUNTIME_TRIGGERS } from './schema.js'
 import { PersistenceError } from './transactions.js'
@@ -543,6 +545,7 @@ export function assertNormalEntryAllowed(db: DatabaseSync): void {
   }
   const objects = schemaObjects(db)
   const governanceObjects = objects.filter((object) => lowerName(object.name).startsWith('runtime_governance_'))
+  const lifecycleObjects = objects.filter((object) => lowerName(object.name).startsWith('runtime_lifecycle_'))
   const marker = governanceObjects.find((object) => object.type === 'table' && lowerName(object.name) === 'runtime_governance_meta')
   if (version === 2) {
     if (marker === undefined) {
@@ -550,7 +553,7 @@ export function assertNormalEntryAllowed(db: DatabaseSync): void {
     }
     throw new PersistenceError('governance_required', 'governance format requires explicit governance entry', { version })
   }
-  if (governanceObjects.length > 0) {
+  if (governanceObjects.length > 0 || lifecycleObjects.length > 0) {
     throw new PersistenceError('governance_residue', 'governance objects are not allowed on the ordinary entry', { version })
   }
   if (matchesKnownAuthResidue(db, objects)) {
@@ -951,7 +954,7 @@ function buildBaseCatalog(): BaseCatalog {
   return baseCatalogCache
 }
 
-function assertBaseSchemaForGovernance(db: DatabaseSync, allowGovernance: boolean): void {
+function assertBaseSchemaForGovernance(db: DatabaseSync, allowGovernance: boolean, allowLifecycle = false): void {
   const catalog = buildBaseCatalog()
   const objects = schemaObjects(db)
   const tableObjects = new Map<string, SchemaObject>()
@@ -960,10 +963,17 @@ function assertBaseSchemaForGovernance(db: DatabaseSync, allowGovernance: boolea
   for (const object of objects) {
     const name = lowerName(object.name)
     if (name.startsWith('sqlite_')) {
-      if (object.type === 'index' && object.sql === null && catalog.allowedAutoIndexes.has(name)) continue
+      if (
+        object.type === 'index' &&
+        object.sql === null &&
+        (catalog.allowedAutoIndexes.has(name) || (allowLifecycle && name.startsWith('sqlite_autoindex_runtime_lifecycle_')))
+      ) {
+        continue
+      }
       schemaConflict(`unexpected sqlite object ${object.type}:${object.name}`)
     }
     if (allowGovernance && name.startsWith('runtime_governance_')) continue
+    if (allowLifecycle && name.startsWith('runtime_lifecycle_')) continue
     if (object.type === 'table') {
       tableObjects.set(name, object)
       const runtimeAllowed = (RUNTIME_TABLES as readonly string[]).includes(name)
@@ -1017,7 +1027,7 @@ function assertBaseSchemaForGovernance(db: DatabaseSync, allowGovernance: boolea
   }
 }
 
-function assertGovernanceConsistency(db: DatabaseSync): void {
+function assertGovernanceConsistency(db: DatabaseSync, expectedVersion = 1): void {
   const check = db.prepare('PRAGMA foreign_key_check').all() as unknown as Array<Record<string, unknown>>
   if (check.length > 0) schemaConflict('governance foreign_key_check is not empty')
   const meta = db
@@ -1028,8 +1038,14 @@ function assertGovernanceConsistency(db: DatabaseSync): void {
     id_type: string
     version_type: string
   }>
-  if (meta.length !== 1 || meta[0]!.id !== 1 || meta[0]!.schema_version !== 1 || meta[0]!.id_type !== 'integer' || meta[0]!.version_type !== 'integer') {
-    schemaConflict('governance meta marker must be exactly (1,1) integers')
+  if (
+    meta.length !== 1 ||
+    meta[0]!.id !== 1 ||
+    meta[0]!.schema_version !== expectedVersion ||
+    meta[0]!.id_type !== 'integer' ||
+    meta[0]!.version_type !== 'integer'
+  ) {
+    schemaConflict(`governance meta marker must be exactly (1,${expectedVersion}) integers`)
   }
   const eventless = db
     .prepare(
@@ -1081,11 +1097,7 @@ function assertGovernanceConsistency(db: DatabaseSync): void {
   if (Number(badAdmissions.count) > 0) schemaConflict('governance run actor/physical conversation mismatch')
 }
 
-/** Production governance-v1 validator. Internal only; never exported by /sqlite. */
-export function assertGovernanceV1Schema(db: DatabaseSync): void {
-  const version = Number((db.prepare('PRAGMA user_version').get() as unknown as { user_version: number }).user_version)
-  if (version !== 2) throw new PersistenceError('governance_required', `governance schema requires user_version 2, got ${version}`)
-  assertBaseSchemaForGovernance(db, true)
+function assertGovernanceV1Objects(db: DatabaseSync, allowLifecycle: boolean): void {
   const objects = schemaObjects(db)
   const expected = new Map<string, SchemaObject>()
   for (const object of objects) expected.set(`${object.type}:${lowerName(object.name)}`, object)
@@ -1140,6 +1152,7 @@ export function assertGovernanceV1Schema(db: DatabaseSync): void {
       if (!allowed.has(key)) schemaConflict(`unexpected governance object ${object.type}:${object.name}`)
       continue
     }
+    if (allowLifecycle && name.startsWith('runtime_lifecycle_')) continue
     // Other objects must belong to the sealed base manifest.
     const tableAllowed = object.type === 'table' && (RUNTIME_TABLES as readonly string[]).includes(name)
     const indexAllowed = object.type === 'index' && (RUNTIME_INDEXES as readonly string[]).includes(name)
@@ -1148,7 +1161,861 @@ export function assertGovernanceV1Schema(db: DatabaseSync): void {
       schemaConflict(`unexpected governance database object ${object.type}:${object.name}`)
     }
   }
+}
+
+/** Production governance-v1 validator. Internal only; never exported by /sqlite. */
+export function assertGovernanceV1Schema(db: DatabaseSync): void {
+  const version = Number((db.prepare('PRAGMA user_version').get() as unknown as { user_version: number }).user_version)
+  if (version !== 2) throw new PersistenceError('governance_required', `governance schema requires user_version 2, got ${version}`)
+  assertBaseSchemaForGovernance(db, true, false)
+  assertGovernanceV1Objects(db, false)
   assertGovernanceConsistency(db)
+}
+
+// ---------------------------------------------------------------------------
+// P02-30 lifecycle governance-v2 validation (internal, never exported from /sqlite)
+// ---------------------------------------------------------------------------
+
+interface LifecycleCanonicalCatalog {
+  readonly tables: ReadonlyMap<string, BaseTableShape>
+  readonly indexes: ReadonlyMap<string, BaseIndexShape>
+  readonly triggers: ReadonlyMap<string, BaseTriggerShape>
+  readonly autoIndexes: ReadonlySet<string>
+}
+
+let lifecycleCatalogCache: LifecycleCanonicalCatalog | undefined
+
+function buildLifecycleCatalog(): LifecycleCanonicalCatalog {
+  if (lifecycleCatalogCache !== undefined) return lifecycleCatalogCache
+  const tables = new Map<string, BaseTableShape>()
+  const indexes = new Map<string, BaseIndexShape>()
+  const triggers = new Map<string, BaseTriggerShape>()
+  const autoIndexes = new Set<string>()
+  const fresh = new DatabaseSync(':memory:')
+  try {
+    for (const name of buildBaseCatalog().allowedAutoIndexes) autoIndexes.add(name)
+    fresh.exec('PRAGMA foreign_keys = OFF')
+    for (const statement of GOVERNANCE_TABLE_DDL) fresh.exec(statement)
+    fresh.exec(GOVERNANCE_INDEX_DDL)
+    for (const statement of GOVERNANCE_TRIGGER_DDL) fresh.exec(statement)
+    for (const statement of lifecycleSchemaStatements()) fresh.exec(statement)
+    for (const table of [...GOVERNANCE_TABLES, ...LIFECYCLE_TABLES]) tables.set(lowerName(table), shapeOf(fresh, table))
+    for (const index of [...GOVERNANCE_INDEXES, ...LIFECYCLE_INDEXES]) {
+      const shape = indexShapeOf(fresh, index)
+      if (shape === undefined) schemaConflict(`canonical lifecycle index missing ${index}`)
+      indexes.set(lowerName(index), shape)
+    }
+    for (const trigger of [...GOVERNANCE_TRIGGERS, ...LIFECYCLE_TRIGGERS]) {
+      const shape = triggerShapeOf(fresh, trigger)
+      if (shape === undefined) schemaConflict(`canonical lifecycle trigger missing ${trigger}`)
+      triggers.set(lowerName(trigger), shape)
+    }
+    for (const name of snapshotAutoIndexes(fresh)) autoIndexes.add(name)
+  } finally {
+    fresh.close()
+  }
+  lifecycleCatalogCache = { tables, indexes, triggers, autoIndexes }
+  return lifecycleCatalogCache
+}
+
+function assertLifecycleSchemaObjects(db: DatabaseSync): void {
+  const catalog = buildLifecycleCatalog()
+  const objects = schemaObjects(db)
+  const byKey = new Map(objects.map((object) => [`${object.type}:${lowerName(object.name)}`, object] as const))
+  for (const object of objects) {
+    const name = lowerName(object.name)
+    if (name.startsWith('sqlite_')) {
+      if (object.type === 'index' && object.sql === null && catalog.autoIndexes.has(name)) continue
+      schemaConflict(`unexpected sqlite object ${object.type}:${object.name}`)
+    }
+    const key = `${object.type}:${name}`
+    if (catalog.tables.has(name) && object.type === 'table') continue
+    if (catalog.indexes.has(name) && object.type === 'index') continue
+    if (catalog.triggers.has(name) && object.type === 'trigger') continue
+    if (
+      (object.type === 'table' && (RUNTIME_TABLES as readonly string[]).includes(name)) ||
+      (object.type === 'index' && (RUNTIME_INDEXES as readonly string[]).includes(name)) ||
+      (object.type === 'trigger' && (RUNTIME_TRIGGERS as readonly string[]).includes(name))
+    ) {
+      continue
+    }
+    schemaConflict(`unexpected lifecycle database object ${object.type}:${object.name} (${key})`)
+  }
+  for (const [name, expected] of catalog.tables) {
+    const object = byKey.get(`table:${name}`)
+    if (object === undefined || object.sql === null) schemaConflict(`missing canonical table ${name}`)
+    const actual = shapeOf(db, object.name)
+    if (!canonicalTableShapesEqual(actual, expected)) schemaConflict(`table shape mismatch ${name}`)
+    const expectedUnique = new Set(expected.unique)
+    for (const entry of indexList(db, object.name)) {
+      if (entry.origin === 'c') {
+        if (!catalog.indexes.has(lowerName(entry.name))) schemaConflict(`unexpected index ${entry.name}`)
+        continue
+      }
+      if (entry.origin !== 'pk' && entry.origin !== 'u') schemaConflict(`implicit-index-origin:${entry.name}`)
+      const cols = indexInfo(db, entry.name).map(lowerName).join(',')
+      if (!expectedUnique.has(cols)) schemaConflict(`implicit-index-source:${entry.name}`)
+    }
+  }
+  for (const [name, expected] of catalog.indexes) {
+    const object = byKey.get(`index:${name}`)
+    if (object === undefined || object.sql === null) schemaConflict(`missing canonical index ${name}`)
+    const actual = indexShapeOf(db, name)
+    if (
+      actual === undefined ||
+      actual.table !== expected.table ||
+      actual.sql !== expected.sql ||
+      actual.unique !== expected.unique ||
+      actual.partial !== expected.partial ||
+      JSON.stringify(actual.keys) !== JSON.stringify(expected.keys)
+    ) {
+      schemaConflict(`index shape mismatch ${name}`)
+    }
+  }
+  for (const [name, expected] of catalog.triggers) {
+    const object = byKey.get(`trigger:${name}`)
+    if (object === undefined || object.sql === null) schemaConflict(`missing canonical trigger ${name}`)
+    const actual = triggerShapeOf(db, name)
+    if (actual === undefined || actual.table !== expected.table || actual.sql !== expected.sql) {
+      schemaConflict(`trigger shape mismatch ${name}`)
+    }
+  }
+}
+
+function verificationReceiptConflict(): never {
+  schemaConflict('lifecycle verification receipt mismatch')
+}
+
+function expectedVerificationResultText(conclusion: 'succeeded' | 'failed' | 'unknown'): string {
+  return conclusion === 'unknown' ? '操作结果不明。' : conclusion === 'failed' ? '操作失败。' : '操作完成。'
+}
+
+function assertLifecycleVerificationReceipts(db: DatabaseSync): void {
+  const rows = db
+    .prepare(
+      `SELECT v.attempt_id, v.dispatch_id, v.recorded_at, v.evidence_digest, v.conclusion, v.receipt_json,
+              d.run_id, d.operation_id, d.input_revision, d.verification_revision,
+              a.subject_id, a.domain_id, r.checkpoint_revision AS run_checkpoint_revision,
+              o.outcome_result_summary
+       FROM runtime_lifecycle_verifications v
+       JOIN runtime_lifecycle_dispatches d ON d.dispatch_id = v.dispatch_id
+       JOIN runtime_governance_run_admissions a ON a.run_id = d.run_id
+       JOIN runtime_runs r ON r.id = d.run_id
+       LEFT JOIN runtime_operations o ON o.id = d.operation_id
+       WHERE v.recorded_at IS NOT NULL
+       ORDER BY v.attempt_id ASC`
+    )
+    .all() as unknown as Array<Record<string, unknown>>
+  const auditIds = new Set<string>()
+  const receiptIds = new Set<string>()
+  const eventKeys = new Set<string>()
+  for (const row of rows) {
+    const attemptId = row.attempt_id
+    const dispatchId = row.dispatch_id
+    const runId = row.run_id
+    const operationId = row.operation_id
+    const verificationRevision = row.verification_revision
+    const evidenceDigest = row.evidence_digest
+    const conclusion = row.conclusion
+    const recordedAt = row.recorded_at
+    const subjectId = row.subject_id
+    const domainId = row.domain_id
+    const rawReceipt = row.receipt_json
+    if (
+      typeof attemptId !== 'string' ||
+      typeof dispatchId !== 'string' ||
+      typeof runId !== 'string' ||
+      typeof operationId !== 'string' ||
+      typeof verificationRevision !== 'string' ||
+      typeof evidenceDigest !== 'string' ||
+      typeof recordedAt !== 'number' ||
+      typeof subjectId !== 'string' ||
+      typeof domainId !== 'string' ||
+      (conclusion !== 'succeeded' && conclusion !== 'failed' && conclusion !== 'unknown') ||
+      typeof rawReceipt !== 'string'
+    ) {
+      verificationReceiptConflict()
+    }
+    const parsed = parseVerificationPrivateReceipt(rawReceipt as string)
+    if (!parsed.ok) verificationReceiptConflict()
+    const receipt = parsed.receipt
+    const actual = receipt.matchedOperation ? receipt.inputConclusion : 'unknown'
+    if (actual !== conclusion) verificationReceiptConflict()
+    const digest = verificationReceiptRequestDigest({
+      scope: { subjectId: subjectId as string, domainId: domainId as string },
+      runId: runId as string,
+      operationId: operationId as string,
+      dispatchId: dispatchId as string,
+      attemptId: attemptId as string,
+      verificationRevision: verificationRevision as string,
+      evidenceDigest: evidenceDigest as string,
+      conclusion: receipt.inputConclusion,
+      matchedOperation: receipt.matchedOperation,
+      commandId: receipt.receipt.commandId,
+    })
+    if (digest !== receipt.receipt.requestDigest) verificationReceiptConflict()
+    if (!(typeof row.run_checkpoint_revision === 'number') || receipt.checkpointRevision > row.run_checkpoint_revision) {
+      verificationReceiptConflict()
+    }
+    const eventKey = `${runId as string}:${receipt.eventSequence}`
+    if (auditIds.has(receipt.auditId) || receiptIds.has(receipt.receipt.id) || eventKeys.has(eventKey)) {
+      verificationReceiptConflict()
+    }
+    auditIds.add(receipt.auditId)
+    receiptIds.add(receipt.receipt.id)
+    eventKeys.add(eventKey)
+    const auditRow = db.prepare('SELECT * FROM runtime_audit_log WHERE id = ?').get(receipt.auditId) as Record<string, unknown> | undefined
+    if (auditRow === undefined) verificationReceiptConflict()
+    if (
+      auditRow.run_id !== runId ||
+      auditRow.operation_id !== operationId ||
+      Number(auditRow.input_version) !== Number(row.input_revision) ||
+      auditRow.actor_id !== subjectId ||
+      Date.parse(String(auditRow.at)) !== recordedAt ||
+      auditRow.details_json !== null
+    ) {
+      verificationReceiptConflict()
+    }
+    let output: unknown
+    try {
+      output = typeof auditRow.output_json === 'string' ? (JSON.parse(auditRow.output_json) as unknown) : undefined
+    } catch {
+      output = undefined
+    }
+    if (typeof output !== 'object' || output === null || Array.isArray(output)) verificationReceiptConflict()
+    const outputRecord = output as Record<string, unknown>
+    if (typeof outputRecord.text !== 'string' || typeof outputRecord.isError !== 'boolean' || typeof outputRecord.truncated !== 'boolean') {
+      verificationReceiptConflict()
+    }
+    if (
+      outputRecord.text !== expectedVerificationResultText(conclusion) ||
+      outputRecord.isError !== (conclusion !== 'succeeded') ||
+      outputRecord.truncated !== false
+    ) {
+      verificationReceiptConflict()
+    }
+    const eventRow = db.prepare('SELECT seq, at, type, payload FROM runtime_events WHERE run_id = ? AND seq = ?').get(runId, receipt.eventSequence) as
+      Record<string, unknown> | undefined
+    if (eventRow === undefined) verificationReceiptConflict()
+    if (eventRow.type !== 'operation.updated' || Date.parse(String(eventRow.at)) !== recordedAt) verificationReceiptConflict()
+    let payload: unknown
+    try {
+      payload = typeof eventRow.payload === 'string' ? (JSON.parse(eventRow.payload) as unknown) : undefined
+    } catch {
+      payload = undefined
+    }
+    const payloadRecord = typeof payload === 'object' && payload !== null && !Array.isArray(payload) ? (payload as Record<string, unknown>) : undefined
+    const operationRecord =
+      payloadRecord !== undefined && typeof payloadRecord.operation === 'object' && payloadRecord.operation !== null && !Array.isArray(payloadRecord.operation)
+        ? (payloadRecord.operation as Record<string, unknown>)
+        : undefined
+    const outcomeRecord =
+      operationRecord !== undefined &&
+      typeof operationRecord.outcome === 'object' &&
+      operationRecord.outcome !== null &&
+      !Array.isArray(operationRecord.outcome)
+        ? (operationRecord.outcome as Record<string, unknown>)
+        : undefined
+    if (operationRecord === undefined || operationRecord.id !== operationId) verificationReceiptConflict()
+    if (outcomeRecord === undefined || outcomeRecord.kind !== conclusion) verificationReceiptConflict()
+    if (outcomeRecord.auditId !== undefined && outcomeRecord.auditId !== receipt.auditId) verificationReceiptConflict()
+  }
+}
+
+const LIFECYCLE_EVIDENCE_RULE_CHECKS = `WITH
+  calls AS (
+    SELECT c.run_id, c.operation_id, c.capability_ref, c.capability_revision,
+           c.binding_revision, o.input_version, o.args_digest
+      FROM runtime_lifecycle_calls c
+      JOIN runtime_operations o ON o.id = c.operation_id AND o.run_id = c.run_id
+  ),
+  input_edges AS (
+    SELECT s.run_id, s.operation_id, s.input_version AS previous_revision,
+           s.input_version + 1 AS next_revision
+      FROM runtime_input_submissions s
+      JOIN calls c ON c.run_id = s.run_id AND c.operation_id = s.operation_id
+      JOIN runtime_waits w ON w.id = s.wait_id
+       AND w.run_id = s.run_id AND w.operation_id = s.operation_id
+       AND w.input_version = s.input_version AND w.kind = 'input'
+       AND w.status = 'submitted'
+     WHERE s.input_version < c.input_version
+  )
+SELECT 'lifecycle current evidence rule mismatch' AS issue
+ WHERE EXISTS (
+   SELECT 1 FROM calls c
+   LEFT JOIN runtime_lifecycle_evidence_rules r
+     ON r.run_id = c.run_id AND r.operation_id = c.operation_id
+    AND r.input_revision = c.input_version
+   WHERE r.run_id IS NULL OR r.input_digest IS NOT c.args_digest
+ )
+UNION ALL
+SELECT 'lifecycle historical evidence rule mismatch'
+ WHERE EXISTS (
+   SELECT 1 FROM runtime_lifecycle_evidence_rules r
+   JOIN calls c ON c.run_id = r.run_id AND c.operation_id = r.operation_id
+   WHERE r.capability_ref IS NOT c.capability_ref
+      OR r.capability_revision IS NOT c.capability_revision
+      OR r.binding_revision IS NOT c.binding_revision
+      OR r.input_revision > c.input_version
+      OR (r.input_revision > 1 AND (
+        SELECT COUNT(*) FROM input_edges e
+         WHERE e.run_id = r.run_id AND e.operation_id = r.operation_id
+           AND e.next_revision = r.input_revision
+      ) <> 1)
+ )
+UNION ALL
+SELECT 'lifecycle evidence rule revision chain mismatch'
+ WHERE EXISTS (
+   SELECT 1 FROM calls c
+   WHERE NOT EXISTS (
+     SELECT 1 FROM runtime_lifecycle_evidence_rules first_rule
+      WHERE first_rule.run_id = c.run_id AND first_rule.operation_id = c.operation_id
+        AND first_rule.input_revision = 1
+   ) OR c.input_version <> (
+     SELECT COUNT(*) FROM runtime_lifecycle_evidence_rules r
+      WHERE r.run_id = c.run_id AND r.operation_id = c.operation_id
+   ) OR c.input_version - 1 <> (
+     SELECT COUNT(*) FROM runtime_input_submissions s
+      WHERE s.run_id = c.run_id AND s.operation_id = c.operation_id
+   )
+ )
+ OR EXISTS (
+   SELECT 1 FROM input_edges e
+   LEFT JOIN runtime_lifecycle_evidence_rules before_rule
+     ON before_rule.run_id = e.run_id AND before_rule.operation_id = e.operation_id
+    AND before_rule.input_revision = e.previous_revision
+   LEFT JOIN runtime_lifecycle_evidence_rules after_rule
+     ON after_rule.run_id = e.run_id AND after_rule.operation_id = e.operation_id
+    AND after_rule.input_revision = e.next_revision
+   WHERE before_rule.run_id IS NULL OR after_rule.run_id IS NULL
+      OR before_rule.rule_kind IS NOT after_rule.rule_kind
+      OR before_rule.read_capability_ref IS NOT after_rule.read_capability_ref
+ )
+UNION ALL
+SELECT 'lifecycle approval evidence rule mismatch'
+ WHERE EXISTS (
+   SELECT 1 FROM runtime_lifecycle_approvals ap
+   LEFT JOIN runtime_lifecycle_evidence_rules r
+     ON r.run_id = ap.run_id AND r.operation_id = ap.operation_id
+    AND r.input_revision = ap.input_revision
+   WHERE r.run_id IS NULL OR ap.input_digest IS NOT r.input_digest
+      OR ap.capability_revision IS NOT r.capability_revision
+      OR ap.binding_revision IS NOT r.binding_revision
+ )
+UNION ALL
+SELECT 'lifecycle dispatch evidence rule mismatch'
+ WHERE EXISTS (
+   SELECT 1 FROM runtime_lifecycle_dispatches d
+   JOIN runtime_lifecycle_approvals ap ON ap.wait_id = d.approval_wait_id
+   JOIN runtime_lifecycle_calls c ON c.run_id = d.run_id AND c.operation_id = d.operation_id
+   LEFT JOIN runtime_lifecycle_evidence_rules r
+     ON r.run_id = d.run_id AND r.operation_id = d.operation_id
+    AND r.input_revision = d.input_revision
+   WHERE r.run_id IS NULL OR d.request_digest IS NOT r.input_digest
+      OR d.capability_revision IS NOT r.capability_revision
+      OR d.binding_revision IS NOT r.binding_revision
+      OR c.verification_revision IS NOT d.verification_revision
+      OR (r.rule_kind = 'operation-result' AND (
+            d.max_attempts <> 0 OR d.read_capability_ref IS NOT NULL
+            OR d.verification_revision IS NOT NULL OR d.bound_read_target IS NOT NULL
+            OR d.verification_deadline IS NOT NULL
+      ))
+      OR (r.rule_kind = 'bound-read' AND (
+            d.max_attempts <= 0 OR d.read_capability_ref IS NOT r.read_capability_ref
+            OR d.verification_revision IS NOT r.binding_revision
+            OR d.bound_read_target IS NOT ap.target
+            OR d.verification_deadline IS NULL OR d.verification_deadline < d.consumed_at
+      ))
+ );`
+
+function assertLifecycleEvidenceRules(db: DatabaseSync): void {
+  const rows = db.prepare(LIFECYCLE_EVIDENCE_RULE_CHECKS).all() as unknown as Array<{ issue?: unknown }>
+  if (rows.length > 0) {
+    const first = rows[0]
+    schemaConflict(typeof first?.issue === 'string' ? first.issue : 'lifecycle evidence rule mismatch')
+  }
+}
+
+function parseBatchEventPayload(raw: unknown): Record<string, unknown> {
+  let parsed: unknown
+  try {
+    parsed = typeof raw === 'string' ? (JSON.parse(raw) as unknown) : undefined
+  } catch {
+    parsed = undefined
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    schemaConflict('lifecycle batch event payload mismatch')
+  }
+  return parsed as Record<string, unknown>
+}
+
+function assertLifecycleTurnBatches(db: DatabaseSync): void {
+  const batchRows = db
+    .prepare(
+      `SELECT b.run_id AS run_id, b.batch_id AS batch_id, b.ordinal AS batch_ordinal,
+              b.assistant_entry_id AS assistant_entry_id, b.assistant_text AS assistant_text,
+              b.call_count AS call_count, b.planned_assistant_json AS planned_assistant_json,
+              a.conversation_id AS admission_conversation_id, a.subject_id AS admission_subject_id,
+              a.domain_id AS admission_domain_id,
+              r.actor_id AS run_actor_id, r.conversation_id AS run_conversation_id,
+              r.checkpoint_revision AS run_checkpoint_revision, r.last_event_seq AS run_last_event_seq
+       FROM runtime_lifecycle_batches b
+       LEFT JOIN runtime_governance_run_admissions a ON a.run_id = b.run_id
+       LEFT JOIN runtime_runs r ON r.id = b.run_id
+       ORDER BY b.run_id ASC, b.ordinal ASC, b.batch_id ASC`
+    )
+    .all() as unknown as Array<Record<string, unknown>>
+  for (const batchRow of batchRows) {
+    const runId = batchRow.run_id
+    const batchId = batchRow.batch_id
+    const assistantEntryId = batchRow.assistant_entry_id
+    const assistantText = batchRow.assistant_text
+    const callCount = batchRow.call_count
+    const admissionConversationId = batchRow.admission_conversation_id
+    const runActorId = batchRow.run_actor_id
+    const runCheckpointRevision = batchRow.run_checkpoint_revision
+    const runLastEventSeq = batchRow.run_last_event_seq
+    if (
+      typeof runId !== 'string' ||
+      typeof batchId !== 'string' ||
+      typeof assistantEntryId !== 'string' ||
+      typeof assistantText !== 'string' ||
+      typeof callCount !== 'number' ||
+      typeof admissionConversationId !== 'string' ||
+      typeof runActorId !== 'string' ||
+      typeof runCheckpointRevision !== 'number' ||
+      typeof runLastEventSeq !== 'number' ||
+      batchRow.admission_subject_id !== runActorId ||
+      batchRow.run_conversation_id !== null
+    ) {
+      schemaConflict('lifecycle batch ownership mismatch')
+    }
+    const parsedSnapshot = parsePlannedAssistantSnapshot(batchRow.planned_assistant_json, callCount)
+    if (!parsedSnapshot.ok) schemaConflict('lifecycle batch planned assistant mismatch')
+    const snapshot = parsedSnapshot.snapshot
+    const callRows = db
+      .prepare(
+        `SELECT c.ordinal AS ordinal, c.tool_call_id AS tool_call_id, c.operation_id AS operation_id,
+                o.id AS operation_row_id, o.run_id AS operation_run_id, o.actor_id AS operation_actor_id,
+                o.tool_call_id AS operation_tool_call_id, o.tool_name AS tool_name, o.tool_kind AS tool_kind
+         FROM runtime_lifecycle_calls c
+         LEFT JOIN runtime_operations o ON o.id = c.operation_id
+         WHERE c.run_id = ? AND c.batch_id = ?
+         ORDER BY c.ordinal ASC`
+      )
+      .all(runId, batchId) as unknown as Array<Record<string, unknown>>
+    if (callRows.length !== snapshot.calls.length) schemaConflict('lifecycle batch call identity mismatch')
+    for (let index = 0; index < snapshot.calls.length; index += 1) {
+      const plannedCall = snapshot.calls[index]!
+      const call = callRows[index]!
+      if (
+        call.ordinal !== index + 1 ||
+        call.tool_call_id !== plannedCall.toolCallId ||
+        call.operation_id !== plannedCall.operationId ||
+        call.operation_row_id === null ||
+        call.operation_run_id !== runId ||
+        call.operation_actor_id !== runActorId ||
+        call.operation_tool_call_id !== plannedCall.toolCallId ||
+        call.tool_name !== plannedCall.toolName ||
+        call.tool_kind !== plannedCall.toolKind
+      ) {
+        schemaConflict('lifecycle batch call identity mismatch')
+      }
+    }
+    const receiptRows = db
+      .prepare(
+        `SELECT command_id, receipt_id, target_id, result_json, committed_at
+         FROM runtime_lifecycle_receipts
+         WHERE run_id = ? AND kind = 'turn.commit' AND target_id = ?
+         LIMIT 2`
+      )
+      .all(runId, batchId) as unknown as Array<Record<string, unknown>>
+    if (receiptRows.length > 1) schemaConflict('lifecycle batch receipt mismatch')
+    const operationIds = snapshot.calls.map((call) => call.operationId)
+    const operationPlaceholders = operationIds.map(() => '?').join(', ')
+    if (receiptRows.length === 0) {
+      const assistantExisting = db.prepare('SELECT 1 FROM runtime_session_entries WHERE id = ?').get(assistantEntryId)
+      if (assistantExisting !== undefined) schemaConflict('lifecycle batch uncommitted public reference')
+      const resultEntries = db
+        .prepare(`SELECT id FROM runtime_session_entries WHERE tool_operation_id IN (${operationPlaceholders})`)
+        .all(...operationIds) as unknown as Array<Record<string, unknown>>
+      if (resultEntries.length > 0) schemaConflict('lifecycle batch uncommitted public reference')
+      const events = db.prepare('SELECT seq, type, payload FROM runtime_events WHERE run_id = ? ORDER BY seq ASC').all(runId) as unknown as Array<
+        Record<string, unknown>
+      >
+      for (const event of events) {
+        const payload = parseBatchEventPayload(event.payload)
+        if (payload.entryId === assistantEntryId || payload.messageId === assistantEntryId) {
+          schemaConflict('lifecycle batch uncommitted public reference')
+        }
+        if (event.type === 'entry.appended') {
+          if (typeof payload.entryId !== 'string' || payload.entryId.length === 0) {
+            schemaConflict('lifecycle batch uncommitted public reference')
+          }
+          const referenced = db.prepare('SELECT run_id, kind, seq FROM runtime_session_entries WHERE id = ?').get(payload.entryId) as unknown as
+            Record<string, unknown> | undefined
+          if (referenced === undefined || referenced.run_id !== runId || referenced.kind !== payload.kind || referenced.seq !== payload.seq) {
+            schemaConflict('lifecycle batch uncommitted public reference')
+          }
+        }
+      }
+      continue
+    }
+    const receipt = receiptRows[0]!
+    let receiptResult: unknown
+    try {
+      receiptResult = typeof receipt.result_json === 'string' ? (JSON.parse(receipt.result_json) as unknown) : undefined
+    } catch {
+      receiptResult = undefined
+    }
+    if (typeof receiptResult !== 'object' || receiptResult === null || Array.isArray(receiptResult)) {
+      schemaConflict('lifecycle batch receipt mismatch')
+    }
+    const receiptRecord = receiptResult as Record<string, unknown>
+    if (receiptRecord.batchId !== batchId) schemaConflict('lifecycle batch receipt mismatch')
+    const completion = receiptRecord.completion
+    if (completion !== 'tool-turn' && completion !== 'final' && completion !== 'failed' && completion !== 'waiting') {
+      schemaConflict('lifecycle batch receipt mismatch')
+    }
+    const progress = receiptRecord.progress
+    if (
+      typeof progress !== 'object' ||
+      progress === null ||
+      Array.isArray(progress) ||
+      !Number.isSafeInteger((progress as Record<string, unknown>).checkpointRevision) ||
+      !Number.isSafeInteger((progress as Record<string, unknown>).eventSequence)
+    ) {
+      schemaConflict('lifecycle batch receipt progress mismatch')
+    }
+    const progressRecord = progress as Record<string, unknown>
+    const progressCheckpoint = progressRecord.checkpointRevision as number
+    const progressEventSequence = progressRecord.eventSequence as number
+    if (progressCheckpoint < 1 || progressCheckpoint > runCheckpointRevision || progressEventSequence < 1 || progressEventSequence > runLastEventSeq) {
+      schemaConflict('lifecycle batch receipt progress mismatch')
+    }
+    const assistantEntry = db
+      .prepare(
+        `SELECT id, run_id, conversation_id, actor_id, seq, kind, created_at, assistant_text, assistant_tool_calls
+         FROM runtime_session_entries WHERE id = ?`
+      )
+      .get(assistantEntryId) as unknown as Record<string, unknown> | undefined
+    if (assistantEntry === undefined) schemaConflict('lifecycle batch assistant entry mismatch')
+    const assistantSeq = assistantEntry.seq
+    if (
+      typeof assistantSeq !== 'number' ||
+      !Number.isSafeInteger(assistantSeq) ||
+      assistantSeq < 1 ||
+      assistantEntry.run_id !== runId ||
+      assistantEntry.conversation_id !== admissionConversationId ||
+      assistantEntry.actor_id !== runActorId ||
+      assistantEntry.kind !== 'assistant_message' ||
+      assistantEntry.created_at !== isoAt(snapshot.createdAt) ||
+      assistantEntry.assistant_text !== assistantText ||
+      typeof assistantEntry.assistant_tool_calls !== 'string'
+    ) {
+      schemaConflict('lifecycle batch assistant entry mismatch')
+    }
+    const expectedAssistantCalls = snapshot.calls.map((call) => ({
+      operationId: call.operationId,
+      toolCallId: call.toolCallId,
+      toolName: call.toolName,
+      toolKind: call.toolKind,
+      arguments: call.arguments,
+    }))
+    let parsedAssistantCalls: unknown
+    try {
+      parsedAssistantCalls = JSON.parse(assistantEntry.assistant_tool_calls as string) as unknown
+    } catch {
+      parsedAssistantCalls = undefined
+    }
+    if (!Array.isArray(parsedAssistantCalls) || JSON.stringify(parsedAssistantCalls) !== JSON.stringify(expectedAssistantCalls)) {
+      schemaConflict('lifecycle batch assistant entry mismatch')
+    }
+    const resultRows = db
+      .prepare(
+        `SELECT c.ordinal AS ordinal, e.id AS id, e.run_id AS run_id, e.conversation_id AS conversation_id,
+                e.actor_id AS actor_id, e.seq AS seq, e.kind AS kind, e.created_at AS created_at,
+                e.tool_operation_id AS tool_operation_id, e.tool_status AS tool_status
+         FROM runtime_lifecycle_calls c
+         LEFT JOIN runtime_session_entries e ON e.tool_operation_id = c.operation_id
+         WHERE c.run_id = ? AND c.batch_id = ?
+         ORDER BY c.ordinal ASC, e.seq ASC`
+      )
+      .all(runId, batchId) as unknown as Array<Record<string, unknown>>
+    const resultRowsByOrdinal = new Map<number, Array<Record<string, unknown>>>()
+    for (const resultRow of resultRows) {
+      const ordinal = resultRow.ordinal
+      if (typeof ordinal !== 'number') schemaConflict('lifecycle batch result entry mismatch')
+      const bucket = resultRowsByOrdinal.get(ordinal) ?? []
+      bucket.push(resultRow)
+      resultRowsByOrdinal.set(ordinal, bucket)
+    }
+    const resultEntryIds: string[] = []
+    let previousResultSeq = assistantSeq
+    for (let ordinal = 1; ordinal <= snapshot.calls.length; ordinal += 1) {
+      const rows = resultRowsByOrdinal.get(ordinal) ?? []
+      if (rows.length !== 1) schemaConflict('lifecycle batch result entry mismatch')
+      const resultRow = rows[0]!
+      const resultSeq = resultRow.seq
+      if (
+        typeof resultRow.id !== 'string' ||
+        resultRow.id.length === 0 ||
+        resultRow.run_id !== runId ||
+        resultRow.conversation_id !== admissionConversationId ||
+        resultRow.actor_id !== runActorId ||
+        resultRow.kind !== 'tool_result' ||
+        resultRow.tool_operation_id !== snapshot.calls[ordinal - 1]!.operationId ||
+        typeof resultSeq !== 'number' ||
+        !Number.isSafeInteger(resultSeq) ||
+        resultSeq <= previousResultSeq
+      ) {
+        schemaConflict('lifecycle batch result entry mismatch')
+      }
+      previousResultSeq = resultSeq as number
+      resultEntryIds.push(resultRow.id)
+    }
+    const events = db.prepare('SELECT seq, type, payload FROM runtime_events WHERE run_id = ? ORDER BY seq ASC').all(runId) as unknown as Array<
+      Record<string, unknown>
+    >
+    const publicEntryIds = new Set<string>([assistantEntryId, ...resultEntryIds])
+    const entryAppended = new Map<string, Array<{ readonly seq: number; readonly payload: Record<string, unknown> }>>()
+    const messageCompleted: Array<{ readonly seq: number; readonly payload: Record<string, unknown> }> = []
+    let tailEvent: { readonly seq: number; readonly type: string; readonly payload: Record<string, unknown> } | undefined
+    for (const event of events) {
+      const payload = parseBatchEventPayload(event.payload)
+      const eventSeq = event.seq
+      const eventType = event.type
+      if (typeof eventSeq !== 'number' || typeof eventType !== 'string') schemaConflict('lifecycle batch event pairing mismatch')
+      if (eventSeq === progressEventSequence) tailEvent = { seq: eventSeq, type: eventType, payload }
+      const entryId = typeof payload.entryId === 'string' ? payload.entryId : undefined
+      const messageId = typeof payload.messageId === 'string' ? payload.messageId : undefined
+      if (eventType === 'entry.appended') {
+        if (entryId !== undefined && publicEntryIds.has(entryId)) {
+          const list = entryAppended.get(entryId) ?? []
+          list.push({ seq: eventSeq, payload })
+          entryAppended.set(entryId, list)
+        }
+      } else if (eventType === 'message.completed') {
+        if ((entryId !== undefined && publicEntryIds.has(entryId)) || messageId === assistantEntryId) {
+          messageCompleted.push({ seq: eventSeq, payload })
+        }
+      } else if ((entryId !== undefined && publicEntryIds.has(entryId)) || messageId === assistantEntryId) {
+        schemaConflict('lifecycle batch event pairing mismatch')
+      }
+    }
+    if (tailEvent === undefined || tailEvent.type !== 'run.status') schemaConflict('lifecycle batch tail status mismatch')
+    const expectedStatus = completion === 'waiting' ? 'waiting' : 'running'
+    if (tailEvent.payload.status !== expectedStatus) schemaConflict('lifecycle batch tail status mismatch')
+    const assistantEvents = entryAppended.get(assistantEntryId) ?? []
+    if (assistantEvents.length !== 1) schemaConflict('lifecycle batch event pairing mismatch')
+    const assistantEvent = assistantEvents[0]!
+    if (assistantEvent.payload.kind !== 'assistant_message' || assistantEvent.payload.seq !== assistantSeq || assistantEvent.seq > progressEventSequence) {
+      schemaConflict('lifecycle batch event pairing mismatch')
+    }
+    let previousEventSeq = assistantEvent.seq
+    for (let index = 0; index < resultEntryIds.length; index += 1) {
+      const resultEntryId = resultEntryIds[index]!
+      const resultEvents = entryAppended.get(resultEntryId) ?? []
+      if (resultEvents.length !== 1) schemaConflict('lifecycle batch event pairing mismatch')
+      const resultEvent = resultEvents[0]!
+      const resultSeq = resultRowsByOrdinal.get(index + 1)![0]!.seq as number
+      if (
+        resultEvent.payload.kind !== 'tool_result' ||
+        resultEvent.payload.seq !== resultSeq ||
+        resultEvent.seq <= previousEventSeq ||
+        resultEvent.seq > progressEventSequence
+      ) {
+        schemaConflict('lifecycle batch event pairing mismatch')
+      }
+      previousEventSeq = resultEvent.seq
+    }
+    if (messageCompleted.length !== 1) schemaConflict('lifecycle batch event pairing mismatch')
+    const messageEvent = messageCompleted[0]!
+    const expectedMessageCalls = snapshot.calls.map((call) => ({ operationId: call.operationId, toolCallId: call.toolCallId }))
+    if (
+      messageEvent.payload.entryId !== assistantEntryId ||
+      messageEvent.payload.messageId !== assistantEntryId ||
+      messageEvent.payload.text !== assistantText ||
+      !Array.isArray(messageEvent.payload.toolCalls) ||
+      JSON.stringify(messageEvent.payload.toolCalls) !== JSON.stringify(expectedMessageCalls) ||
+      messageEvent.seq <= previousEventSeq ||
+      messageEvent.seq >= progressEventSequence
+    ) {
+      schemaConflict('lifecycle batch event pairing mismatch')
+    }
+  }
+}
+
+function assertLifecycleConsistency(db: DatabaseSync): void {
+  const check = db.prepare('PRAGMA foreign_key_check').all() as unknown as Array<Record<string, unknown>>
+  if (check.length > 0) schemaConflict('lifecycle foreign_key_check is not empty')
+  const meta = db
+    .prepare('SELECT id, schema_version, typeof(id) AS id_type, typeof(schema_version) AS version_type FROM runtime_governance_meta')
+    .all() as unknown as Array<{ id: unknown; schema_version: unknown; id_type: string; version_type: string }>
+  if (meta.length !== 1 || meta[0]!.id !== 1 || meta[0]!.schema_version !== 2 || meta[0]!.id_type !== 'integer' || meta[0]!.version_type !== 'integer') {
+    schemaConflict('lifecycle meta marker must be exactly (1,2) integers')
+  }
+  const count = (sql: string, message: string): void => {
+    const row = db.prepare(sql).get() as unknown as { count: number } | undefined
+    if (Number(row?.count ?? 0) > 0) schemaConflict(message)
+  }
+  count(
+    `SELECT COUNT(*) AS count FROM runtime_lifecycle_runs l
+     LEFT JOIN runtime_runs r ON r.id = l.run_id
+     LEFT JOIN runtime_governance_run_admissions a ON a.run_id = l.run_id
+     LEFT JOIN runtime_conversations c ON c.id = a.conversation_id
+     WHERE r.id IS NULL OR a.run_id IS NULL OR r.actor_id != a.subject_id
+        OR c.id IS NULL OR c.actor_id != a.subject_id OR c.origin != 'product'
+        OR r.conversation_id IS NOT NULL`,
+    'lifecycle run admission or actor mismatch'
+  )
+  count(
+    `SELECT COUNT(*) AS count FROM runtime_governance_run_admissions a
+     LEFT JOIN runtime_lifecycle_runs l ON l.run_id = a.run_id
+     WHERE l.run_id IS NULL`,
+    'each governance admission needs one lifecycle run'
+  )
+  count(
+    `SELECT COUNT(*) AS count FROM runtime_lifecycle_batches b
+     WHERE (SELECT COUNT(*) FROM runtime_lifecycle_calls c WHERE c.run_id = b.run_id AND c.batch_id = b.batch_id) != b.call_count
+        OR COALESCE((SELECT MIN(c.ordinal) FROM runtime_lifecycle_calls c WHERE c.run_id = b.run_id AND c.batch_id = b.batch_id), 0) != 1
+        OR COALESCE((SELECT MAX(c.ordinal) FROM runtime_lifecycle_calls c WHERE c.run_id = b.run_id AND c.batch_id = b.batch_id), 0) != b.call_count`,
+    'lifecycle batch call ordinal mismatch'
+  )
+  count(
+    `SELECT COUNT(*) AS count FROM runtime_lifecycle_calls c
+     JOIN runtime_lifecycle_runs l ON l.run_id = c.run_id
+     JOIN runtime_governance_run_admissions a ON a.run_id = c.run_id
+     LEFT JOIN runtime_operations o ON o.id = c.operation_id
+     LEFT JOIN runtime_audit_log au ON au.id = c.result_ref AND au.run_id = c.run_id AND au.operation_id = c.operation_id
+     WHERE o.id IS NULL OR o.run_id != c.run_id OR o.actor_id != a.subject_id
+        OR o.tool_call_id IS NULL OR o.tool_call_id != c.tool_call_id
+        OR (c.result_ref IS NOT NULL AND au.id IS NULL)`,
+    'lifecycle call operation/audit mismatch'
+  )
+  count(
+    `SELECT COUNT(*) AS count FROM runtime_lifecycle_approvals ap
+     JOIN runtime_waits w ON w.id = ap.wait_id
+     JOIN runtime_operations o ON o.id = w.operation_id
+     JOIN runtime_lifecycle_calls c ON c.operation_id = ap.operation_id AND c.run_id = ap.run_id
+     JOIN runtime_governance_run_admissions a ON a.run_id = ap.run_id
+     WHERE w.run_id != ap.run_id OR w.kind != 'approval' OR w.operation_id != ap.operation_id
+        OR w.input_version != ap.input_revision OR w.actor_id != a.subject_id
+        OR o.run_id != ap.run_id OR o.actor_id != a.subject_id
+        OR o.input_version < ap.input_revision
+        OR c.capability_revision != ap.capability_revision
+        OR c.binding_revision != ap.binding_revision
+        OR w.status NOT IN ('open','approved','rejected','expired','cancelled')`,
+    'lifecycle approval binding mismatch'
+  )
+  count(
+    `SELECT COUNT(*) AS count FROM runtime_lifecycle_authorization_rounds r
+     LEFT JOIN runtime_lifecycle_receipts rec
+       ON rec.run_id = r.run_id AND rec.kind = 'authorization.resume' AND rec.receipt_id = r.accepted_receipt_id
+     WHERE (r.accepted_revision IS NOT NULL AND rec.receipt_id IS NULL)
+        OR (r.status = 'resumed' AND (r.accepted_revision IS NULL OR r.revision != r.accepted_revision))
+        OR (r.status = 'claimed' AND (r.claimed_epoch IS NULL OR r.accepted_revision IS NULL OR r.revision != r.accepted_revision))
+        OR (r.status = 'open' AND r.accepted_revision IS NOT NULL)
+        OR (r.context_ref IS NOT NULL AND (r.context_valid_until IS NULL OR r.context_valid_until < 1))`,
+    'lifecycle authorization round consistency'
+  )
+  count(
+    `SELECT COUNT(*) AS count FROM runtime_lifecycle_receipts rec
+     LEFT JOIN runtime_lifecycle_runs l ON l.run_id = rec.run_id
+     WHERE l.run_id IS NULL
+        OR (rec.kind IN ('wait.input','wait.decision') AND NOT EXISTS (
+          SELECT 1 FROM runtime_waits w WHERE w.id = rec.target_id AND w.run_id = rec.run_id
+        ))
+        OR (rec.kind IN ('run.cancel','run.finalize') AND rec.target_id != rec.run_id)
+        OR (rec.kind = 'authorization.resume' AND NOT EXISTS (
+          SELECT 1 FROM runtime_lifecycle_authorization_rounds r WHERE r.run_id = rec.run_id AND r.round_id = rec.target_id
+        ))
+        OR (rec.kind = 'turn.commit' AND NOT EXISTS (
+          SELECT 1 FROM runtime_lifecycle_batches b WHERE b.run_id = rec.run_id AND b.batch_id = rec.target_id
+        ))`,
+    'lifecycle receipt target mismatch'
+  )
+  count(
+    `SELECT COUNT(*) AS count FROM runtime_lifecycle_dispatches d
+     JOIN runtime_lifecycle_approvals ap ON ap.wait_id = d.approval_wait_id
+     JOIN runtime_lifecycle_calls c ON c.run_id = d.run_id AND c.operation_id = d.operation_id
+     JOIN runtime_operations o ON o.id = d.operation_id
+     JOIN runtime_governance_run_admissions a ON a.run_id = d.run_id
+     WHERE ap.run_id != d.run_id OR ap.operation_id != d.operation_id
+        OR ap.input_revision != d.input_revision
+        OR ap.capability_revision != d.capability_revision OR ap.binding_revision != d.binding_revision
+        OR c.capability_revision != d.capability_revision OR c.binding_revision != d.binding_revision
+        OR o.input_version != d.input_revision OR o.run_id != d.run_id OR o.actor_id != a.subject_id
+        OR d.consumed_at >= d.permission_valid_until`,
+    'lifecycle dispatch binding mismatch'
+  )
+  count(
+    `SELECT COUNT(*) AS count FROM runtime_lifecycle_verifications v
+     JOIN runtime_lifecycle_dispatches d ON d.dispatch_id = v.dispatch_id
+     WHERE v.attempt_number > d.max_attempts
+        OR v.claimed_at >= d.verification_deadline
+        OR v.claimed_at >= v.permission_valid_until`,
+    'lifecycle verification mismatch'
+  )
+  assertLifecycleVerificationReceipts(db)
+  count(
+    `SELECT COUNT(*) AS count FROM runtime_lifecycle_terminals t
+     JOIN runtime_lifecycle_runs l ON l.run_id = t.run_id
+     JOIN runtime_runs r ON r.id = t.run_id
+     JOIN runtime_governance_run_admissions a ON a.run_id = t.run_id
+     LEFT JOIN runtime_events e ON e.run_id = t.run_id AND e.seq = t.event_seq
+     LEFT JOIN runtime_session_entries ans ON ans.id = t.answer_entry_id AND ans.run_id = t.run_id
+     WHERE e.seq IS NULL OR e.type != 'run.finished'
+        OR (t.outcome = 'completed' AND r.status != 'completed')
+        OR (t.outcome = 'failed' AND r.status != 'failed')
+        OR (t.outcome = 'cancelled' AND r.status != 'cancelled')
+        OR r.checkpoint_revision != t.checkpoint_revision
+        OR (r.answer IS NOT NULL AND (ans.id IS NULL OR ans.kind != 'assistant_message' OR ans.assistant_text != r.answer))
+        OR (t.answer_entry_id IS NOT NULL AND (ans.id IS NULL OR ans.kind != 'assistant_message' OR r.answer != ans.assistant_text))
+        OR l.owner_instance IS NOT NULL`,
+    'lifecycle terminal mismatch'
+  )
+  count(
+    `SELECT COUNT(*) AS count FROM runtime_lifecycle_run_audit au
+     JOIN runtime_governance_run_admissions a ON a.run_id = au.run_id
+     LEFT JOIN runtime_lifecycle_authorization_rounds r ON r.run_id = au.run_id AND r.round_id = au.round_id
+     WHERE au.reason NOT IN ('authority-unavailable','context-lost','expired','revoked','resumed','determinate-result','user-cancelled','completed','failed')
+        OR (au.source = 'system' AND au.actor_ref != 'control')
+        OR (au.source = 'subject' AND au.actor_ref != a.subject_id)
+        OR (au.round_id IS NOT NULL AND r.round_id IS NULL)`,
+    'lifecycle run audit mismatch'
+  )
+  count(
+    `SELECT COUNT(*) AS count FROM runtime_waits w
+     JOIN runtime_operations o ON o.id = w.operation_id
+     JOIN runtime_lifecycle_runs l ON l.run_id = w.run_id
+     JOIN runtime_governance_run_admissions a ON a.run_id = w.run_id
+     WHERE w.status = 'open'
+       AND (w.input_version != o.input_version OR w.actor_id != a.subject_id
+         OR o.run_id != w.run_id OR o.actor_id != w.actor_id)`,
+    'lifecycle open wait revision mismatch'
+  )
+  count(
+    `SELECT COUNT(*) AS count FROM runtime_runs r
+     JOIN runtime_governance_run_admissions a ON a.run_id = r.id
+     JOIN runtime_lifecycle_runs l ON l.run_id = r.id
+     WHERE r.status IN ('completed','failed','cancelled')
+       AND NOT EXISTS (SELECT 1 FROM runtime_lifecycle_terminals t WHERE t.run_id = r.id)`,
+    'terminal run has no lifecycle terminal fact'
+  )
+  assertLifecycleTurnBatches(db)
+}
+
+/** Production governance-v2 validator. Internal only; never exported by /sqlite. */
+export function assertLifecycleGovernanceV2Schema(db: DatabaseSync): void {
+  const version = Number((db.prepare('PRAGMA user_version').get() as unknown as { user_version: number }).user_version)
+  if (version !== 3) throw new PersistenceError('governance_required', `lifecycle governance schema requires user_version 3, got ${version}`)
+  assertBaseSchemaForGovernance(db, true, true)
+  assertGovernanceV1Objects(db, true)
+  assertLifecycleSchemaObjects(db)
+  assertLifecycleConsistency(db)
+  assertLifecycleEvidenceRules(db)
+  assertGovernanceConsistency(db, 2)
 }
 
 /** Base validation used by explicit governance enable; internal only. */

@@ -3,9 +3,10 @@ import { dirname, isAbsolute, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { pathToFileURL } from 'node:url'
 
-import { assertGovernanceBaseSchema, assertGovernanceV1Schema, assertNormalEntryAllowed } from './inspect.js'
-import { applyGovernanceSchema } from './governance-schema.js'
-import { GovernanceSqliteStore, type GovernedSqliteStore } from './governance-store.js'
+import { assertGovernanceBaseSchema, assertGovernanceV1Schema, assertLifecycleGovernanceV2Schema, assertNormalEntryAllowed } from './inspect.js'
+import { applyGovernanceSchema, governanceSchemaStatements } from './governance-schema.js'
+import { GovernanceSqliteStore, type GovernedSqliteStore, type LifecycleGovernedSqliteStore } from './governance-store.js'
+import { applyLifecycleSchemaDdl } from './lifecycle-schema.js'
 import { acquireDatabaseLock } from './lock.js'
 import { SqliteBackend } from './queries.js'
 import { ensureRuntimeSchemaInternal } from './migrate.js'
@@ -220,4 +221,88 @@ export function openGovernedSqliteStore(path: string): GovernedSqliteStore {
 /** Runtime brand check: only the original store instance returned by openGovernedSqliteStore is recognized, including after close. */
 export function isGovernedSqliteStore(value: unknown): value is GovernedSqliteStore {
   return typeof value === 'object' && value !== null && governedStores.has(value as object)
+}
+
+/**
+ * Explicitly enable lifecycle governance v2 on an existing standard ordinary
+ * v1 database. The connection and lock created by this call are always
+ * released before returning, on both success and failure.
+ */
+export function enableLifecycleGovernance(path: string): void {
+  const file = normalizeGovernancePath(path)
+  const absolute = file.absolute
+  const lock = acquireDatabaseLock(absolute)
+  let db: DatabaseSync | undefined
+  try {
+    verifyGovernanceFile(absolute, file)
+    db = openGovernanceDatabase(absolute)
+    verifyGovernanceFile(absolute, file)
+    assertGovernanceBaseSchema(db)
+    const before = db.prepare('PRAGMA user_version').get() as unknown as { user_version?: unknown } | undefined
+    if (typeof before?.user_version !== 'number' || before.user_version !== 1) {
+      throw new PersistenceError('governance_residue', 'lifecycle governance enable requires ordinary physical version 1')
+    }
+    db.exec('BEGIN IMMEDIATE')
+    try {
+      assertGovernanceBaseSchema(db)
+      for (const statement of governanceSchemaStatements()) db.exec(statement)
+      applyLifecycleSchemaDdl(db)
+      // Fault hook 1: all new triggers are complete and no marker exists yet.
+      db.exec('INSERT INTO runtime_governance_meta (id, schema_version) VALUES (1, 2)')
+      db.exec('PRAGMA user_version = 3')
+      const check = db.prepare('PRAGMA foreign_key_check').all() as unknown as Array<Record<string, unknown>>
+      if (check.length > 0) throw new PersistenceError('schema_conflict', 'lifecycle foreign_key_check is not empty')
+      assertLifecycleGovernanceV2Schema(db)
+      // Fault hook 2: marker, physical version and full catalog/data validation are complete, before COMMIT.
+      db.exec('COMMIT')
+    } catch (error) {
+      try {
+        db.exec('ROLLBACK')
+      } catch {
+        // preserve original failure
+      }
+      throw error
+    }
+  } finally {
+    if (db !== undefined) closeDbQuietly(db)
+    releaseQuietly(lock)
+  }
+}
+
+/**
+ * Reopen a complete lifecycle governance v2 database on the matching private
+ * assembly. Returns the original brand-recognized instance; close
+ * responsibility passes to the caller/assembly after success.
+ */
+export function openLifecycleGovernedSqliteStore(path: string): LifecycleGovernedSqliteStore {
+  const file = normalizeGovernancePath(path)
+  const absolute = file.absolute
+  const lock = acquireDatabaseLock(absolute)
+  let db: DatabaseSync | undefined
+  try {
+    verifyGovernanceFile(absolute, file)
+    db = openGovernanceDatabase(absolute)
+    verifyGovernanceFile(absolute, file)
+    const version = db.prepare('PRAGMA user_version').get() as unknown as { user_version?: unknown } | undefined
+    if (typeof version?.user_version !== 'number' || version.user_version !== 3) {
+      throw new PersistenceError('governance_required', 'lifecycle governance store requires physical version 3')
+    }
+    assertLifecycleGovernanceV2Schema(db)
+    const handle = db
+    const store = new GovernanceSqliteStore(
+      handle,
+      () => {
+        closeDbQuietly(handle)
+        releaseQuietly(lock)
+      },
+      { lifecycle: true }
+    )
+    governedStores.add(store)
+    db = undefined
+    return store as LifecycleGovernedSqliteStore
+  } catch (error) {
+    if (db !== undefined) closeDbQuietly(db)
+    releaseQuietly(lock)
+    throw error
+  }
 }

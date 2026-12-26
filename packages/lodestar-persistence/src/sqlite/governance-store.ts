@@ -25,6 +25,7 @@ import type {
   GovernedResourceFacts,
   GovernedResourceQuery,
   GovernedRunReadPersistence,
+  LifecyclePersistence,
   ReceiptKey,
   ReceiptRecord,
   ReceiptTarget,
@@ -43,6 +44,7 @@ import type {
 import { ENTRY_VISIBLE_FIELDS, OP_COLS, RUN_COLS, WAIT_COLS } from './rows.js'
 import { PersistenceError, SqliteSessionBase, type EventsCommittedListener } from './transactions.js'
 import type { PersistenceFailure, PersistenceResult } from '@eosway/lodestar-control/persistence'
+import { createLifecycleTransactions } from './lifecycle-transactions.js'
 
 type Listener = (lastEventSeq: number) => void
 const PERSISTED_EVENT_TYPES = new Set([
@@ -140,6 +142,10 @@ export interface GovernedSqliteStore {
   close(): void
 }
 
+export interface LifecycleGovernedSqliteStore extends GovernedSqliteStore {
+  readonly lifecycle: LifecyclePersistence
+}
+
 /**
  * Installed on the returned instance in open.ts using a private WeakSet. The
  * symbol marker is type-only, matching contract §4.5.
@@ -177,13 +183,16 @@ export class GovernanceSqliteStore implements GovernedSqliteStore {
   readonly conversations: GovernedConversationPersistence
   readonly runs: GovernedRunReadPersistence
   readonly internal: GovernedInternalReadPersistence
+  readonly lifecycle?: LifecyclePersistence
   readonly #db: DatabaseSync
   readonly #session: SqliteSessionBase
+  readonly #lifecycleMode: boolean
   #closed = false
   readonly #listeners = new Map<string, Set<StoredListener>>()
 
-  constructor(db: DatabaseSync, close: () => void, options: { readonly onEventsCommitted?: EventsCommittedListener } = {}) {
+  constructor(db: DatabaseSync, close: () => void, options: { readonly onEventsCommitted?: EventsCommittedListener; readonly lifecycle?: boolean } = {}) {
     this.#db = db
+    this.#lifecycleMode = options.lifecycle === true
     this.#session = new SqliteSessionBase(
       db,
       () => {
@@ -221,6 +230,13 @@ export class GovernanceSqliteStore implements GovernedSqliteStore {
     this.internal = {
       readCommittedContextInputs: (input) => this.readCommittedContextInputs(input),
       inspectRecovery: (input) => this.inspectRecovery(input),
+    }
+    if (options.lifecycle === true) {
+      this.lifecycle = createLifecycleTransactions({
+        db: this.#db,
+        session: this.#session,
+        healthy: () => this.#healthy(),
+      })
     }
   }
 
@@ -666,6 +682,40 @@ export class GovernanceSqliteStore implements GovernedSqliteStore {
            (run_id, conversation_id, subject_id, domain_id, admission_sequence, admitted_at)
          VALUES (?, ?, ?, ?, ?, ?)`
       ).run(runId, conversationId, input.scope.subjectId, input.scope.domainId, admissionSequence, now)
+      if (this.#lifecycleMode) {
+        let routesJson: string | null = null
+        if (input.routes !== undefined && input.routes !== null) {
+          if (!Array.isArray(input.routes) || input.routes.length > 512) {
+            throw new PersistenceError('invalid_input', 'invalid route hints')
+          }
+          const normalized = (input.routes as readonly unknown[]).map((rawRoute) => {
+            if (typeof rawRoute !== 'object' || rawRoute === null) {
+              throw new PersistenceError('invalid_input', 'invalid route hint shape')
+            }
+            const route = rawRoute as { readonly path?: unknown; readonly title?: unknown; readonly query?: unknown }
+            if (
+              typeof route.path !== 'string' ||
+              route.path.length === 0 ||
+              route.path.length > 120 ||
+              (route.title !== undefined && (typeof route.title !== 'string' || route.title.length > 40)) ||
+              (route.query !== undefined &&
+                (!Array.isArray(route.query) || route.query.length > 8 || route.query.some((item) => typeof item !== 'string' || item.length > 40)))
+            ) {
+              throw new PersistenceError('invalid_input', 'invalid route hint shape')
+            }
+            return {
+              path: route.path as string,
+              ...(route.title !== undefined ? { title: route.title as string } : {}),
+              ...(route.query !== undefined ? { query: [...(route.query as readonly string[])] } : {}),
+            }
+          })
+          routesJson = JSON.stringify(normalized)
+          if (Buffer.byteLength(routesJson, 'utf8') > 65536) {
+            throw new PersistenceError('invalid_input', 'route hints too large')
+          }
+        }
+        this.#prepare(`INSERT INTO runtime_lifecycle_runs (run_id, routes_json, owner_instance, owner_epoch) VALUES (?, ?, NULL, 0)`).run(runId, routesJson)
+      }
       try {
         this.#prepare(
           `INSERT INTO runtime_governance_command_receipts
@@ -986,6 +1036,20 @@ export class GovernanceSqliteStore implements GovernedSqliteStore {
     }
     return this.#txRead(() => {
       if (this.#boundConversation(input.conversationId, input.scope) === undefined) throw new PersistenceError('not_found', 'conversation not found')
+      const hasLifecycle =
+        this.#prepare("SELECT 1 AS found FROM sqlite_master WHERE type = 'table' AND name = 'runtime_lifecycle_batches' LIMIT 1").get() !== undefined
+      const lifecycleFilter = hasLifecycle
+        ? `AND NOT (
+             e.kind = 'assistant_message'
+             AND EXISTS (SELECT 1 FROM runtime_lifecycle_batches b WHERE b.assistant_entry_id = e.id)
+             AND NOT EXISTS (
+               SELECT 1 FROM runtime_lifecycle_receipts rc
+               JOIN runtime_lifecycle_batches b2 ON b2.batch_id = rc.target_id AND b2.run_id = rc.run_id
+               WHERE rc.run_id = e.run_id AND rc.kind = 'turn.commit' AND b2.assistant_entry_id = e.id
+             )
+             AND NOT EXISTS (SELECT 1 FROM runtime_lifecycle_terminals t WHERE t.answer_entry_id = e.id)
+           )`
+        : ''
       const rows = this.#prepare(
         `SELECT ${ENTRY_VISIBLE_FIELDS.map((field) => `e.${field}`).join(', ')}
          FROM runtime_session_entries e
@@ -995,6 +1059,7 @@ export class GovernanceSqliteStore implements GovernedSqliteStore {
          JOIN runtime_runs r ON r.id = a.run_id AND r.actor_id = a.subject_id
            AND (r.conversation_id IS NULL OR r.conversation_id = a.conversation_id)
          WHERE e.conversation_id = ? AND e.seq > ? AND e.actor_id = a.subject_id AND r.actor_id = ?
+           ${lifecycleFilter}
          ORDER BY e.seq ASC LIMIT ?`
       ).all(input.scope.subjectId, input.scope.domainId, input.conversationId, input.afterSeq, input.scope.subjectId, input.limit + 1) as unknown as Array<
         Record<string, unknown>

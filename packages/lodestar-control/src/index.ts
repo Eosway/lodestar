@@ -37,6 +37,7 @@ export type {
   ControlQueries,
   ConversationPageQueryInput,
   InteractionPersistence,
+  LifecyclePersistence,
   OperationPersistence,
   ProgressPersistence,
   RecoveryCandidatesQueryInput,
@@ -88,6 +89,24 @@ export type {
 } from './persistence.js'
 export { createResourceAccess } from './resource-access.js'
 export { createAdmission } from './admission.js'
+export { createLifecycleApplication } from './lifecycle-application.js'
+export { createResumeContextLedger, createLifecycleAuthorization } from './authorization.js'
+export { createLifecycleFinalization } from './finalization.js'
+export { createLifecycleRecovery } from './recovery.js'
+export { createLifecycleScheduler } from './scheduler.js'
+export type {
+  LifecycleApplication,
+  LifecycleApplicationDependencies,
+  LifecycleCancelCommandResult,
+  LifecycleModelExecutionPort,
+  LifecycleModelHandoff,
+  LifecycleWaitCommandResult,
+  LifecycleWaitDecisionCommand,
+  LifecycleWaitInputCommand,
+} from './lifecycle-application.js'
+export type { LifecycleToolDefinition, LifecycleProposedCall, PreparedCall } from './capability/preparation.js'
+export type { LifecycleOperationExecutor, LifecycleOperationResult } from './capability/execution.js'
+export type { ResumeAuthorizationCommand, ResumeContextEntry, ResumeContextLedger } from './authorization.js'
 export type {
   AccessLease,
   ApplicationFailure,

@@ -55,6 +55,11 @@ export interface AuditFact {
   readonly actorId: SubjectId
   readonly at: EpochMillis
   readonly detail?: string
+  readonly kind?: string
+  readonly source?: 'subject' | 'system'
+  readonly reason?: string
+  readonly roundId?: AuthorizationRoundId
+  readonly roundRevision?: Revision
 }
 
 export interface CommittedEvent {
@@ -95,6 +100,12 @@ export interface NormalizedRunRequest {
   readonly requestDigest: ContentDigest
 }
 
+export interface NormalizedRouteHint {
+  readonly path: string
+  readonly title?: string
+  readonly query?: readonly string[]
+}
+
 export type AdmissionTarget = { readonly kind: 'new-conversation' } | { readonly kind: 'existing-conversation'; readonly conversationId: ConversationId }
 
 export interface CreateConversationInput {
@@ -121,7 +132,7 @@ export interface RunFact {
   readonly checkpointRevision: Revision
   readonly createdAt: EpochMillis
   readonly owner?: ExecutionOwner
-  readonly terminalOutcome?: 'completed' | 'failed'
+  readonly terminalOutcome?: 'completed' | 'failed' | 'cancelled'
   readonly finalAnswer?: string
 }
 
@@ -131,6 +142,7 @@ export interface AcceptRunInput {
   readonly target: AdmissionTarget
   readonly request: NormalizedRunRequest
   readonly now: EpochMillis
+  readonly routes?: readonly NormalizedRouteHint[] | null
 }
 
 export interface AcceptRunResult {
@@ -258,6 +270,9 @@ export interface ClaimRunInput {
   readonly owner: ExecutionOwner
   readonly now: EpochMillis
   readonly authorizationGate?: AuthorizationGate | null
+  readonly expectedOwner?: ExecutionOwner | null
+  readonly previousOwnerInactive?: boolean
+  readonly expectedHead?: boolean
 }
 
 export interface ClaimRunResult {
@@ -275,6 +290,7 @@ export interface ReleaseRunInput {
   readonly expectedCheckpointRevision: Revision
   readonly owner: ExecutionOwner
   readonly now: EpochMillis
+  readonly expectedOwner?: ExecutionOwner
 }
 
 export interface ReleaseRunResult {
@@ -346,6 +362,9 @@ export interface ResolveWaitInput {
   readonly decision: WaitDecision
   readonly now: EpochMillis
   readonly audit?: AuditFact
+  readonly nextWait?: LifecycleWaitSpec | null
+  readonly approvalBinding?: ApprovalBinding
+  readonly submitPreparation?: LifecycleSubmitPreparation
 }
 
 export interface ResolveWaitResult {
@@ -356,6 +375,10 @@ export interface ResolveWaitResult {
   readonly event: CommittedEvent
   readonly nextWait?: WaitFact
   readonly wakeScheduler: boolean
+  readonly decisionId?: string
+  readonly operationStatus?: string
+  readonly approval?: ApprovalBinding
+  readonly replayed?: boolean
 }
 
 export type OperationConclusion = 'succeeded' | 'failed' | 'unknown' | 'not-executed'
@@ -370,6 +393,8 @@ export interface ApprovalBinding {
   readonly semantics: string
   readonly confirmedAt: EpochMillis
   readonly approvalDeadline: EpochMillis
+  readonly waitId?: WaitId
+  readonly inputRevision?: Revision
 }
 
 export interface OperationResultFact {
@@ -382,12 +407,18 @@ export interface OperationResultFact {
   readonly evidenceRef?: string
   readonly recordedAt: EpochMillis
   readonly dispatchId?: DispatchId
+  readonly resultText?: string
+  readonly isError?: boolean
+  readonly truncated?: boolean
 }
 
 export interface RecordOrdinaryResultInput {
   readonly scope: TrustedScope
   readonly commandId: CommandId
   readonly runId: RunId
+  readonly owner?: ExecutionOwner
+  readonly expectedCheckpointRevision?: Revision
+  readonly authorizationClosure?: AuthorizationClosureCondition
   readonly operationId: OperationId
   readonly attemptId: AttemptId
   readonly batchId: TurnBatchId
@@ -396,6 +427,17 @@ export interface RecordOrdinaryResultInput {
   readonly evidenceRef?: string
   readonly now: EpochMillis
   readonly audit?: AuditFact
+  readonly conclusion?: OperationConclusion
+  readonly resultRef?: string
+  readonly resultText?: string
+  readonly isError?: boolean
+  readonly truncated?: boolean
+  readonly inputRevision?: Revision
+  readonly capabilityRevision?: CapabilityRevision
+  readonly bindingRevision?: string
+  readonly actualAction?: string
+  readonly actualTarget?: string
+  readonly nextProgress?: ProgressPosition
 }
 
 export interface RecordOrdinaryResultResult {
@@ -423,6 +465,15 @@ export interface ConsumeWriteDispatchInput {
   readonly dispatchId: DispatchId
   readonly now: EpochMillis
   readonly audit?: AuditFact
+  readonly batchId?: TurnBatchId
+  readonly waitId?: WaitId
+  readonly verifyPlan?: {
+    readonly readCapabilityRef?: CapabilityRef
+    readonly verificationRevision?: string
+    readonly boundReadTarget?: string
+    readonly maxAttempts: number
+    readonly verificationDeadline?: EpochMillis
+  }
 }
 
 export interface WriteDispatchFact {
@@ -470,6 +521,11 @@ export interface RecordWriteOutcomeInput {
   readonly now: EpochMillis
   readonly authorizationClosure?: AuthorizationClosureCondition
   readonly audit?: AuditFact
+  readonly inputRevision?: Revision
+  readonly capabilityRevision?: CapabilityRevision
+  readonly bindingRevision?: string
+  readonly evidenceDigest?: ContentDigest
+  readonly resultRef?: string
 }
 
 export interface RecordWriteOutcomeResult {
@@ -492,6 +548,7 @@ export interface ClaimVerificationAttemptInput {
   readonly permissionRef: PermissionRef
   readonly boundReadTarget: string
   readonly deadline: EpochMillis
+  readonly permissionValidUntil: EpochMillis
   readonly now: EpochMillis
   readonly audit?: AuditFact
 }
@@ -506,6 +563,7 @@ export interface VerificationAttemptFact {
   readonly boundReadTarget: string
   readonly permissionRef: PermissionRef
   readonly deadline: EpochMillis
+  readonly permissionValidUntil?: EpochMillis
   readonly claimedAt: EpochMillis
 }
 
@@ -533,6 +591,32 @@ export interface RecordVerificationEvidenceResult {
   readonly operation: OperationResultFact
   readonly evidenceRef: string
   readonly progress: ProgressPosition
+  readonly receipt: CommandReceipt
+  readonly event: CommittedEvent
+}
+
+export interface VerificationReceiptLocationFact {
+  readonly runId: RunId
+  readonly operationId: OperationId
+  readonly dispatchId: DispatchId
+  readonly verificationRevision: string
+}
+
+export interface ReadVerificationReceiptInput {
+  readonly commandId: CommandId
+  readonly attemptId: AttemptId
+  readonly operationId: OperationId
+  readonly dispatchId: DispatchId
+  readonly verificationRevision: string
+  readonly evidenceDigest: ContentDigest
+  readonly conclusion: 'succeeded' | 'failed' | 'unknown'
+  readonly matchedOperation: boolean
+}
+
+export interface VerificationReceiptProjection {
+  readonly operation: OperationResultFact
+  readonly evidenceRef: string
+  readonly progress: { readonly checkpointRevision: Revision; readonly eventSequence: number }
   readonly receipt: CommandReceipt
   readonly event: CommittedEvent
 }
@@ -594,6 +678,8 @@ export interface RecordCancellationInput {
   readonly reason: string
   readonly now: EpochMillis
   readonly audit: AuditFact
+  readonly expectedOwner?: ExecutionOwner
+  readonly localOnly?: boolean
 }
 
 export interface RecordCancellationResult {
@@ -608,11 +694,19 @@ export interface FinalizeRunInput {
   readonly commandId: CommandId
   readonly runId: RunId
   readonly expectedCheckpointRevision: Revision
-  readonly outcome: 'completed' | 'failed'
+  readonly outcome: 'completed' | 'failed' | 'cancelled'
   readonly finalAnswer?: string
   readonly expectedOwner?: ExecutionOwner
   readonly now: EpochMillis
   readonly audit?: AuditFact
+  readonly failure?: { readonly code: string; readonly message: string; readonly retryable: boolean }
+  readonly cancelRequested?: boolean
+  readonly localOnly?: boolean
+  readonly localUnknownFinalize?: {
+    readonly batchId: TurnBatchId
+    readonly dispatchId: DispatchId
+    readonly expectedEventSequence: number
+  }
 }
 
 export interface FinalizeRunResult {
@@ -689,3 +783,248 @@ export interface PersistenceFailure {
 }
 
 export type PersistenceResult<T> = { readonly ok: true; readonly value: T } | { readonly ok: false; readonly failure: PersistenceFailure }
+
+// ---------------------------------------------------------------------------
+// P02-30 lifecycle facts (neutral control-owned shapes; no SQL/HTTP/Pi types).
+// ---------------------------------------------------------------------------
+
+export type LifecycleAuditKind =
+  | 'authorization.blocked'
+  | 'authorization.resumed'
+  | 'authorization.deadline-expired'
+  | 'authorization.determinate'
+  | 'authorization.revoked'
+  | 'run.cancelled'
+  | 'run.finalized'
+
+export type LifecycleEvidenceRuleKind = 'operation-result' | 'bound-read'
+
+/** Immutable evidence rule closed set bound to one operation input revision. */
+export type LifecycleEvidenceRule = { readonly kind: 'operation-result' } | { readonly kind: 'bound-read'; readonly readCapabilityRef: CapabilityRef }
+
+/** Pending-call projection of a persisted rule; absence represents a missing rule row. */
+export interface LifecyclePendingEvidenceRule {
+  readonly kind: LifecycleEvidenceRuleKind
+  readonly readCapabilityRef?: CapabilityRef
+}
+
+/** One scoped read proof carried by a first-time wait input submission. */
+export interface LifecycleSubmitProofFact {
+  readonly proofRef: ProofRef
+  readonly validUntil: EpochMillis
+}
+
+/** Private first-submit proof: original input, both proofs, merged bytes and the next rule. */
+export interface LifecycleSubmitPreparation {
+  readonly runProof: LifecycleSubmitProofFact
+  readonly waitProof: LifecycleSubmitProofFact
+  readonly previousInputRevision: Revision
+  readonly previousInputDigest: ContentDigest
+  readonly previousEvidenceRule: LifecycleEvidenceRule
+  readonly nextInputRevision: Revision
+  readonly mergedJson: string
+  readonly nextInputDigest: ContentDigest
+  readonly nextEvidenceRule: LifecycleEvidenceRule
+}
+
+export interface LifecycleWaitSpec {
+  readonly waitId: WaitId
+  readonly operationId: OperationId
+  readonly kind: WaitKind
+  readonly inputRevision: Revision
+  readonly deadline?: EpochMillis
+  readonly form?: {
+    readonly missing: readonly string[]
+    readonly fields: readonly Readonly<Record<string, unknown>>[]
+  }
+  readonly summary?: string
+  readonly argsRedacted?: Readonly<Record<string, unknown>>
+  readonly card?: string
+  readonly decisionRule?: 'single_actor'
+}
+
+export interface LifecyclePlannedCallInput {
+  readonly toolCallId: string
+  readonly operationId: OperationId
+  readonly toolName: string
+  readonly toolKind: string
+  readonly riskLevel: string
+  readonly inputRevision: Revision
+  readonly argsSummary: string
+  readonly argsDigest: ContentDigest
+  readonly executionArgs: string
+  readonly capabilityRef: string
+  readonly capabilityRevision: CapabilityRevision
+  readonly bindingRevision: string
+  readonly evidenceRule: LifecycleEvidenceRule
+  readonly wait?: LifecycleWaitSpec | null
+  readonly actualAction?: string
+  readonly actualTarget?: string
+}
+
+export interface RecordBatchPlanInput {
+  readonly scope: TrustedScope
+  readonly commandId: CommandId
+  readonly runId: RunId
+  readonly owner: ExecutionOwner
+  readonly expectedCheckpointRevision: Revision
+  readonly now: EpochMillis
+  readonly batchId: TurnBatchId
+  readonly assistantEntryId: string
+  readonly assistantText: string
+  readonly capsetRef: string
+  readonly plannedAt: EpochMillis
+  readonly calls: readonly LifecyclePlannedCallInput[]
+  readonly initialWait?: LifecycleWaitSpec | null
+  readonly messageId?: string
+}
+
+export interface RecordBatchPlanResult {
+  readonly committed: true
+  readonly batchId: TurnBatchId
+  readonly assistantEntryId: string
+  readonly progress: ProgressPosition
+  readonly receipt: CommandReceipt
+  readonly wait?: WaitFact
+  readonly events: readonly CommittedEvent[]
+  readonly wakeScheduler: boolean
+}
+
+export interface ModelContextBodyEntry {
+  readonly id: string
+  readonly seq: number
+  readonly kind: string
+  readonly createdAt: string
+  readonly runId?: string
+  readonly userText?: string
+  readonly assistantText?: string
+  readonly assistantToolCalls?: string
+  readonly toolOperationId?: string
+  readonly toolStatus?: string
+  readonly toolText?: string
+  readonly toolTruncated?: number
+  readonly toolIsError?: number
+  readonly toolCode?: string
+  readonly toolChart?: string
+  readonly toolUserSuppliedInputs?: string
+}
+
+export interface ModelContextBodyInput {
+  readonly scope: TrustedScope
+  readonly runId: RunId
+  readonly conversationId: ConversationId
+  readonly purpose: 'model-context'
+  readonly attemptId?: AttemptId
+  readonly owner?: ExecutionOwner
+  readonly checkpointRevision?: Revision
+}
+
+export interface ModelContextBody {
+  readonly runId: RunId
+  readonly conversationId: ConversationId
+  readonly scope: TrustedScope
+  readonly throughSequence: number
+  readonly routes?: readonly unknown[]
+  readonly entries: readonly ModelContextBodyEntry[]
+  readonly lastSequence: number
+}
+
+export interface RecoveryPageInput {
+  readonly scope: TrustedScope
+  readonly afterRunId?: RunId
+  readonly limit?: number
+}
+
+export interface RecoveryPageRun {
+  readonly runId: RunId
+  readonly admissionSequence: number
+  readonly status: string
+  readonly checkpointRevision: Revision
+  readonly owner?: ExecutionOwner
+  readonly openWaitCount: number
+  readonly openRound?: AuthorizationRoundFact
+}
+
+export interface RecoveryPage {
+  readonly runs: readonly RecoveryPageRun[]
+  readonly nextAfterRunId: RunId | null
+}
+
+export interface PendingVerificationInput {
+  readonly scope: TrustedScope
+  readonly afterDispatchId?: DispatchId
+  readonly limit?: number
+}
+
+export interface PendingVerificationFact {
+  readonly dispatchId: DispatchId
+  readonly runId: RunId
+  readonly operationId: OperationId
+  readonly inputRevision: Revision
+  readonly capabilityRevision: CapabilityRevision
+  readonly bindingRevision: string
+  readonly verificationRevision?: string
+  readonly boundReadTarget?: string
+  readonly readCapabilityRef?: CapabilityRef
+  readonly maxAttempts: number
+  readonly attempts: number
+  readonly verificationDeadline?: EpochMillis
+  readonly conclusion?: OperationConclusion
+}
+
+export interface LifecyclePendingCallFact {
+  readonly batchId: TurnBatchId
+  readonly ordinal: number
+  readonly toolCallId: string
+  readonly operationId: OperationId
+  readonly toolName: string
+  readonly toolKind: string
+  readonly riskLevel: string | null
+  readonly inputRevision: Revision
+  readonly argsSummary?: string
+  readonly argsDigest?: string
+  readonly executionArgs?: string
+  readonly capabilityRef: string
+  readonly capabilityRevision: CapabilityRevision
+  readonly bindingRevision: string
+  readonly evidenceRule?: LifecyclePendingEvidenceRule
+  readonly conclusion?: OperationConclusion
+  readonly resultRef?: string
+  readonly operationStatus: string
+  readonly approval?: ApprovalBinding
+  readonly dispatchId?: DispatchId
+  readonly verifiedLate?: boolean
+}
+
+export interface LifecycleOpenWaitFact extends WaitFact {
+  readonly toolName: string
+  readonly toolKind: string
+  readonly riskLevel: string | null
+  readonly formJson?: string
+  readonly summary?: string
+  readonly argsRedacted?: string
+  readonly cardJson?: string
+  readonly deadline: EpochMillis
+  readonly rawStatus: string
+}
+
+export interface LifecycleRunState {
+  readonly scope: TrustedScope
+  readonly runId: RunId
+  readonly conversationId: ConversationId
+  readonly status: string
+  readonly checkpointRevision: Revision
+  readonly eventSequence: number
+  readonly owner?: ExecutionOwner
+  readonly cancelRequestedAt?: string
+  readonly routes?: readonly NormalizedRouteHint[]
+  readonly openWaits: readonly LifecycleOpenWaitFact[]
+  readonly openRound?: AuthorizationRoundFact
+  readonly calls: readonly LifecyclePendingCallFact[]
+  readonly batch?: {
+    readonly batchId: TurnBatchId
+    readonly assistantEntryId: string
+    readonly assistantText: string
+    readonly committed: boolean
+  }
+}

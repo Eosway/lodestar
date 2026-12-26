@@ -40,6 +40,11 @@ export interface AccessLease {
   isCurrent(): boolean
 }
 
+/** P02-30 shared lease check; callers keep their own context/field proof rules. */
+export function leaseStillCurrent(lease: AccessLease, now: EpochMillis): boolean {
+  return lease.isCurrent() && Number.isSafeInteger(lease.validUntil) && now < lease.validUntil
+}
+
 export type MissingResource = 'collection' | 'conversation' | 'run' | 'wait'
 export type ApplicationFailure = { readonly kind: 'not-found'; readonly resource: MissingResource } | { readonly kind: 'internal' }
 export type ApplicationResult<T, Failure = never> = { readonly kind: 'ok'; readonly value: T; readonly lease: AccessLease } | ApplicationFailure | Failure
