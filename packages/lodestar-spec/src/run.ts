@@ -94,6 +94,14 @@ export interface RunFailure {
   readonly retryable: boolean
 }
 
+/** 公开授权投影：只含公开块定位、当前申请修订和原截止，不含内部轮/上下文/凭据。 */
+export interface RunAuthorizationView {
+  readonly state: 'required' | 'accepted'
+  readonly blockId: string
+  readonly requestRevision: number
+  readonly deadline: string
+}
+
 export interface RunView {
   /** runId（run_…）。 */
   readonly id: string
@@ -118,6 +126,8 @@ export interface RunView {
   readonly failure?: RunFailure
   /** 取消请求已被接受时出现；保留到终态（run.status/run.finished/快照同样携带）。 */
   readonly cancelRequestedAt?: string
+  /** 有当前公开阻塞块时出现；终局后省略。 */
+  readonly authorization?: RunAuthorizationView
 }
 
 export interface RunSnapshot {
@@ -148,8 +158,8 @@ export type OperationOutcome =
   | {
       readonly kind: 'failed'
       /**
-       * false = 未出站确定性本地拒绝（只由端口 not_dispatched 的失败结算映射而来）；
-       * true = 已出站且有明确确定性业务失败证据（businessFailure）。
+       * false = 确定未出站（含本地授权拒绝、取消/依赖未知跳过等）；
+       * true = 可能已出站或已出站且有明确确定性业务失败证据。
        */
       readonly outbound: boolean
       readonly code: ErrorCode
@@ -397,13 +407,14 @@ export interface ToolResultEntryView extends SessionEntryViewBase {
   readonly operationId: string
   /**
    * 操作结局；只允许已确定或有明确定义的结局五值。
-   * 不含 'unknown'：未解决 unknown 写操作不生成本条目，不得包装成 failed 工具结果。
+   * 未解决 unknown 写操作若原批正式配对，则以 failed + OPERATION_OUTCOME_UNKNOWN 表示无可用确定结果；
+   * Operation 本身仍保留 unknown，待独立核验收敛。
    */
   readonly status: 'succeeded' | 'failed' | 'rejected' | 'expired' | 'cancelled'
   readonly text: string
   readonly truncated: boolean
   readonly isError: boolean
-  /** 失败/拒绝/到期/取消的任务级结局码（OPERATION_OUTCOME_UNKNOWN 不用于本条目）。 */
+  /** 失败/拒绝/到期/取消的任务级结局码；可能派发且未确证时允许 OPERATION_OUTCOME_UNKNOWN。 */
   readonly code?: ErrorCode
   /** 有界图表投影（若操作成功且资产声明 ui.chart）。 */
   readonly chart?: ToolChartPayload
@@ -485,6 +496,8 @@ export interface RunStatusPayload {
   readonly waitingCount: number
   /** 取消请求被接受时出现；以当前非终态 status 补发一次 run.status。 */
   readonly cancelRequestedAt?: string
+  /** 当前公开授权投影；无当前块时省略（省略即清旧值）。 */
+  readonly authorization?: RunAuthorizationView
 }
 
 export interface RunFinishedPayload {
@@ -492,6 +505,15 @@ export interface RunFinishedPayload {
   readonly answer?: string
   readonly failure?: RunFailure
   readonly cancelRequestedAt?: string
+}
+
+/** v2 stream-ready 控制帧；仅描述本次已授权固定窗口，不合成终局。 */
+export interface StreamReadyControl {
+  readonly v: 2
+  readonly type: 'stream-ready'
+  readonly runId: string
+  readonly throughSeq: number
+  readonly terminal: boolean
 }
 
 export interface MessageCompletedView {
@@ -665,6 +687,21 @@ export interface CancelRunResponse {
   readonly cancelRequestedAt: string
 }
 
+/** 第 15 个共享路由 POST /runs/:runId/reauthorize 的请求体。 */
+export interface ReauthorizeRequest {
+  readonly blockId: string
+  readonly requestRevision: number
+}
+
+/** 续权接纳 202 响应；只返回公开定位与修订，不含内部上下文或凭据。 */
+export interface ReauthorizeResponse {
+  readonly runId: string
+  readonly blockId: string
+  readonly requestRevision: number
+  readonly acceptedRevision: number
+  readonly deadline: string
+}
+
 /**
  * §3.3 的 9 个新 wire 错误码（类型层清单，供 W3b 写入 client 的 WIRE_ERROR_CODES；
  * 运行时码表与 GOLDEN 属 W3b 写域，spec 不持有 wire 码表）。
@@ -679,3 +716,10 @@ export type WaitWireErrorCode =
   | 'wait_input_version_conflict'
   | 'invalid_wait_input'
   | 'idempotency_key_conflict'
+  | 'run_not_resumable'
+  | 'stale_authorization_revision'
+  | 'reauthorization_not_required'
+  | 'authorization_context_lost'
+  | 'authorization_revoked'
+  | 'authorization_unavailable'
+  | 'event_cursor_out_of_range'

@@ -45,6 +45,13 @@ export type WaitWireErrorCode =
   | 'invalid_include_archived'
   | 'conversation_busy'
   | 'conversation_archived'
+  | 'run_not_resumable'
+  | 'stale_authorization_revision'
+  | 'reauthorization_not_required'
+  | 'authorization_context_lost'
+  | 'authorization_revoked'
+  | 'authorization_unavailable'
+  | 'event_cursor_out_of_range'
 
 export class WaitServiceError extends Error {
   readonly code: WaitWireErrorCode
@@ -127,6 +134,20 @@ function wireStatusFor(code: string): { readonly wire: WaitWireErrorCode; readon
     case 'run_finished':
     case 'run_terminal':
       return { wire: 'run_finished', status: 409 }
+    case 'run_not_resumable':
+      return { wire: 'run_not_resumable', status: 409 }
+    case 'stale_authorization_revision':
+      return { wire: 'stale_authorization_revision', status: 409 }
+    case 'reauthorization_not_required':
+      return { wire: 'reauthorization_not_required', status: 409 }
+    case 'authorization_context_lost':
+      return { wire: 'authorization_context_lost', status: 409 }
+    case 'authorization_revoked':
+      return { wire: 'authorization_revoked', status: 403 }
+    case 'authorization_unavailable':
+      return { wire: 'authorization_unavailable', status: 503 }
+    case 'event_cursor_out_of_range':
+      return { wire: 'event_cursor_out_of_range', status: 409 }
     case 'wait_not_open':
       return { wire: 'wait_already_decided', status: 409 }
     case 'not_found':

@@ -301,7 +301,7 @@ describe('P02-20 control resource access', () => {
     expect(stream.kind).toBe('ok')
     if (stream.kind !== 'ok') return
     expect((await f.app.authorizeEventDelivery(f.ctx, stream.value, { kind: 'ready' })).kind).toBe('ok')
-    expect(f.calls.at(-1)?.fieldScope).toEqual(['ready.v', 'ready.type', 'ready.runId'])
+    expect(f.calls.at(-1)?.fieldScope).toEqual(['ready.v', 'ready.type', 'ready.runId', 'ready.throughSeq', 'ready.terminal'])
     expect((await f.app.authorizeEventDelivery(f.ctx, stream.value, { kind: 'heartbeat' })).kind).toBe('ok')
     expect(f.calls.at(-1)?.fieldScope).toEqual(['heartbeat.comment'])
     expect((await f.app.authorizeEventDelivery(f.ctx, stream.value, { kind: 'persisted', type: 'run.status' })).kind).toBe('ok')

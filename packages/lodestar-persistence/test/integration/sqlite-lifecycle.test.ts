@@ -14015,3 +14015,162 @@ describe('P02-30 12c planned assistant isolation and inspector', () => {
     }
   }, 120_000)
 })
+
+describe('A04-4 authorization finalization persistence', () => {
+  it('finalizes a queued no-round revocation with one deterministic receipt and reopens cleanly', async () => {
+    const path = tempDbPath('a044-none')
+    seedLifecycle(path)
+    const store = openLifecycleGovernedSqliteStore(path)
+    const runId = await admit(store, 'cmd_a044_none')
+    const before = await store.lifecycle.readLifecycleRunState({ scope, runId: runId as never })
+    if (!before.ok) throw new Error(before.failure.message)
+    const finalized = await store.lifecycle.finalizeAuthorization!({
+      scope,
+      runId: runId as never,
+      now: 2_000,
+      expectedProgress: { checkpointRevision: before.value.checkpointRevision, eventSequence: before.value.eventSequence },
+      ownerEpoch: before.value.ownerEpoch ?? 0,
+      pendingStep: 'model.request',
+      round: null,
+      trigger: 'revoked',
+    })
+    if (!finalized.ok) throw new Error(finalized.failure.message)
+    expect(finalized.value.kind).toBe('finalized')
+    if (finalized.value.kind !== 'finalized') return
+    expect(finalized.value.failureCode).toBe('AUTHORIZATION_REVOKED')
+    expect(finalized.value.progress).toEqual({ checkpointRevision: before.value.checkpointRevision + 1, eventSequence: before.value.eventSequence + 1 })
+    store.close()
+    const db = new DatabaseSync(path, { readOnly: true })
+    try {
+      expect(db.prepare('SELECT status, failure_code, failure_retryable, answer FROM runtime_runs WHERE id = ?').get(runId)).toEqual({
+        status: 'failed',
+        failure_code: 'AUTHORIZATION_REVOKED',
+        failure_retryable: 0,
+        answer: null,
+      })
+      expect(db.prepare('SELECT COUNT(*) AS n FROM runtime_lifecycle_terminals WHERE run_id = ?').get(runId)).toEqual({ n: 1 })
+      expect(db.prepare("SELECT COUNT(*) AS n FROM runtime_events WHERE run_id = ? AND type = 'run.finished'").get(runId)).toEqual({ n: 1 })
+      const audits = db
+        .prepare('SELECT kind, source, actor_ref, reason, round_id, round_revision FROM runtime_lifecycle_run_audit WHERE run_id = ?')
+        .all(runId) as Array<Record<string, unknown>>
+      expect(audits).toHaveLength(1)
+      expect(audits[0]).toMatchObject({
+        kind: 'run.finalized',
+        source: 'system',
+        actor_ref: 'control',
+        reason: 'revoked',
+        round_id: null,
+        round_revision: null,
+      })
+      const receipt = db.prepare("SELECT command_id, result_json FROM runtime_lifecycle_receipts WHERE run_id = ? AND kind = 'run.finalize'").get(runId) as {
+        command_id: string
+        result_json: string
+      }
+      expect(receipt.command_id.startsWith('a04-4:authorization-finalize:v1:')).toBe(true)
+      const result = JSON.parse(receipt.result_json) as Record<string, unknown>
+      expect(Object.keys(result).sort()).toEqual(['answerEntryId', 'authorization', 'checkpointRevision', 'eventSeq', 'outcome', 'revocationAuditId'])
+      expect(result.outcome).toBe('failed')
+      expect(result.answerEntryId).toBeNull()
+      const auth = result.authorization as Record<string, unknown>
+      expect(auth).toMatchObject({ v: 1, trigger: 'revoked', ownerEpoch: 0, round: null, failure: { code: 'AUTHORIZATION_REVOKED', retryable: false } })
+      expect('causeAuditId' in auth).toBe(false)
+      expect(result.revocationAuditId).toEqual(expect.any(String))
+      const auditId = (db.prepare('SELECT audit_id FROM runtime_lifecycle_run_audit WHERE run_id = ?').get(runId) as { audit_id: string }).audit_id
+      expect(result.revocationAuditId).toBe(auditId)
+    } finally {
+      db.close()
+    }
+    const reopened = openLifecycleGovernedSqliteStore(path)
+    reopened.close()
+  })
+
+  it('revokes a matched open round atomically with run-ended round, cause audit and failed terminal', async () => {
+    const path = tempDbPath('a044-round')
+    seedLifecycle(path)
+    const store = openLifecycleGovernedSqliteStore(path)
+    const runId = await admit(store, 'cmd_a044_round')
+    const initial = await store.lifecycle.readLifecycleRunState({ scope, runId: runId as never })
+    if (!initial.ok) throw new Error(initial.failure.message)
+    const blocked = await store.lifecycle.recordAuthorizationBlock({
+      scope,
+      commandId: 'cmd_a044_round_block' as never,
+      runId: runId as never,
+      expectedRound: null,
+      expectedProgress: { checkpointRevision: initial.value.checkpointRevision, pendingStep: 'model.request' },
+      blockedAt: 1_100,
+      deadline: 90_000,
+      reason: 'authority-unavailable',
+      audit: {
+        action: 'authorization.block',
+        actorId: scope.subjectId,
+        at: 1_100,
+        source: 'system',
+        reason: 'authority-unavailable',
+        kind: 'authorization.blocked',
+      },
+    })
+    if (!blocked.ok) throw new Error(blocked.failure.message)
+    expect(blocked.value.blockId).toMatch(/^blk_[0-9a-f]{32}$/)
+    const state = await store.lifecycle.readLifecycleRunState({ scope, runId: runId as never })
+    if (!state.ok) throw new Error(state.failure.message)
+    expect(state.value.openRound?.blockId).toBe(blocked.value.blockId)
+    const finalized = await store.lifecycle.finalizeAuthorization!({
+      scope,
+      runId: runId as never,
+      now: 2_000,
+      expectedProgress: { checkpointRevision: state.value.checkpointRevision, eventSequence: state.value.eventSequence },
+      ownerEpoch: state.value.ownerEpoch ?? 0,
+      pendingStep: 'model.request',
+      round: { roundId: blocked.value.id, revision: 1, deadline: 90_000 },
+      trigger: 'revoked',
+    })
+    if (!finalized.ok) throw new Error(finalized.failure.message)
+    expect(finalized.value.kind).toBe('finalized')
+    if (finalized.value.kind !== 'finalized') return
+    expect(finalized.value.failureCode).toBe('AUTHORIZATION_REVOKED')
+    store.close()
+    const db = new DatabaseSync(path, { readOnly: true })
+    try {
+      expect(db.prepare('SELECT status, failure_code, failure_message, failure_retryable FROM runtime_runs WHERE id = ?').get(runId)).toEqual({
+        status: 'failed',
+        failure_code: 'AUTHORIZATION_REVOKED',
+        failure_message: '执行授权已撤销。',
+        failure_retryable: 0,
+      })
+      expect(db.prepare('SELECT status, close_reason, context_ref FROM runtime_lifecycle_authorization_rounds WHERE run_id = ?').get(runId)).toEqual({
+        status: 'closed',
+        close_reason: 'run-ended',
+        context_ref: null,
+      })
+      expect(db.prepare('SELECT COUNT(*) AS n FROM runtime_authorization_blocks WHERE run_id = ?').get(runId)).toEqual({ n: 1 })
+      const audits = db
+        .prepare('SELECT audit_id, kind, source, actor_ref, reason, round_id FROM runtime_lifecycle_run_audit WHERE run_id = ? ORDER BY recorded_at, audit_id')
+        .all(runId) as Array<Record<string, unknown>>
+      expect(audits.map((audit) => [audit.kind, audit.source, audit.actor_ref, audit.reason])).toEqual([
+        ['authorization.blocked', 'system', 'control', 'authority-unavailable'],
+        ['authorization.revoked', 'system', 'control', 'revoked'],
+        ['run.finalized', 'system', 'control', 'failed'],
+      ])
+      const revokedAuditId = audits[1]!.audit_id as string
+      const receipt = db.prepare("SELECT result_json FROM runtime_lifecycle_receipts WHERE run_id = ? AND kind = 'run.finalize'").get(runId) as {
+        result_json: string
+      }
+      const result = JSON.parse(receipt.result_json) as { authorization: Record<string, unknown> } & Record<string, unknown>
+      expect('revocationAuditId' in result).toBe(false)
+      expect(result.authorization.causeAuditId).toBe(revokedAuditId)
+      expect(result.authorization.round).toEqual({ roundId: blocked.value.id, roundRevision: 1, deadline: 90_000 })
+      const finished = db.prepare("SELECT payload FROM runtime_events WHERE run_id = ? AND type = 'run.finished'").get(runId) as { payload: string }
+      expect(JSON.parse(finished.payload)).toMatchObject({
+        status: 'failed',
+        failure: { code: 'AUTHORIZATION_REVOKED', message: '执行授权已撤销。', retryable: false },
+      })
+      expect(JSON.parse(finished.payload).status).toBe('failed')
+      const terminal = db.prepare('SELECT outcome FROM runtime_lifecycle_terminals WHERE run_id = ?').get(runId) as { outcome: string }
+      expect(terminal.outcome).toBe('failed')
+    } finally {
+      db.close()
+    }
+    const reopened = openLifecycleGovernedSqliteStore(path)
+    reopened.close()
+  })
+})

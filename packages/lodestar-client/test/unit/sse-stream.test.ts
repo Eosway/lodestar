@@ -8,7 +8,7 @@ const delta = (text: string) => ({ v: 2, type: 'message.delta', runId: RUN_ID, m
 
 describe('SSE stream contracts', () => {
   it('delivers valid transient and persistent frames while dropping malformed frames and unknown events', async () => {
-    const streamReady = { v: 2, type: 'stream-ready', runId: RUN_ID }
+    const streamReady = { v: 2, type: 'stream-ready', runId: RUN_ID, throughSeq: 1, terminal: false }
     const toast = { v: 2, type: 'ui.toast.issued', runId: RUN_ID, attemptId: 'attempt_1', operationId: 'op_toast', toolCallId: 'call_1', text: '完成' }
     const stream = [
       frame('run-event', event(1, 'run.status', { status: 'running', waitingCount: 0 }), 1),
@@ -64,7 +64,8 @@ describe('SSE stream contracts', () => {
     const third = event(3, 'run.status', { status: 'running', waitingCount: 0 })
     const finished = event(4, 'run.finished', { status: 'completed', answer: 'ok', endedAt: T1 })
     const late = event(5, 'run.status', { status: 'running', waitingCount: 0 })
-    const stream = [first, second, third, third, finished, late].map((item) => frame('run-event', item, item.seq)).join('')
+    const ready = frame('stream-ready', { v: 2, type: 'stream-ready', runId: RUN_ID, throughSeq: 5, terminal: true })
+    const stream = [first, second, third, third, finished, late].map((item) => frame('run-event', item, item.seq)).join('') + ready
     const fetchMock = vi.fn<typeof fetch>(async () => sseResponse([stream]))
     const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock })
     const received: number[] = []
@@ -82,8 +83,8 @@ describe('SSE stream contracts', () => {
       },
     })
 
-    expect(received).toEqual([3, 4])
-    expect(handle?.cursor).toBe(4)
+    expect(received).toEqual([3, 4, 5])
+    expect(handle?.cursor).toBe(5)
     expect(ends).toBe(1)
   })
 
@@ -94,7 +95,15 @@ describe('SSE stream contracts', () => {
       .fn<typeof fetch>()
       .mockResolvedValueOnce(sseResponse([frame('run-event', first, 1)]))
       .mockRejectedValueOnce(new TypeError('socket reset during reconnect'))
-      .mockResolvedValueOnce(sseResponse([[frame('run-event', first, 1), frame('run-event', finished, 2)].join('')]))
+      .mockResolvedValueOnce(
+        sseResponse([
+          [
+            frame('run-event', first, 1),
+            frame('run-event', finished, 2),
+            frame('stream-ready', { v: 2, type: 'stream-ready', runId: RUN_ID, throughSeq: 2, terminal: true }),
+          ].join(''),
+        ])
+      )
     const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock })
     const events: number[] = []
     let handle: { readonly cursor: number } | undefined
@@ -122,11 +131,20 @@ describe('SSE stream contracts', () => {
   })
 
   it('reconnects after a retryable HTTP response and completes on a later stream', async () => {
+    const first = event(1, 'run.status', { status: 'running', waitingCount: 0 })
     const finished = event(2, 'run.finished', { status: 'completed', answer: 'ok', endedAt: T1 })
     const fetchMock = vi
       .fn<typeof fetch>()
       .mockResolvedValueOnce(new Response('upstream unavailable', { status: 503 }))
-      .mockResolvedValueOnce(sseResponse([frame('run-event', finished, 2)]))
+      .mockResolvedValueOnce(
+        sseResponse([
+          [
+            frame('run-event', first, 1),
+            frame('run-event', finished, 2),
+            frame('stream-ready', { v: 2, type: 'stream-ready', runId: RUN_ID, throughSeq: 2, terminal: true }),
+          ].join(''),
+        ])
+      )
     const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock })
     const events: number[] = []
     let ends = 0
@@ -140,7 +158,7 @@ describe('SSE stream contracts', () => {
     })
 
     expect(fetchMock).toHaveBeenCalledTimes(2)
-    expect(events).toEqual([2])
+    expect(events).toEqual([1, 2])
     expect(ends).toBe(1)
   })
 
@@ -182,6 +200,54 @@ describe('SSE stream contracts', () => {
       })
     ).rejects.toMatchObject({ code: 'missing_identity', status: 401 })
     expect(onUnauthorized).toHaveBeenCalledTimes(1)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+  it('requires exact five-key stream-ready and normalizes terminal ready without events', async () => {
+    const readyFrame = (value: unknown) => frame('stream-ready', value)
+    const stream = [
+      readyFrame({ v: 2, type: 'stream-ready', runId: RUN_ID }),
+      readyFrame({ v: 2, type: 'stream-ready', runId: RUN_ID, throughSeq: 0, terminal: true }),
+    ].join('')
+    const fetchMock = vi.fn<typeof fetch>(async () => sseResponse([stream]))
+    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock })
+    const diagnostics: string[] = []
+    const ready: Array<{ throughSeq: number; terminal: boolean }> = []
+    const ends: Array<{ lastEventSeq: number; terminal: true }> = []
+    await client.subscribeEvents(RUN_ID, {
+      onDiagnostic: (item) => diagnostics.push(item.code),
+      onStreamReady: (item) => ready.push(item),
+      onEvent: () => {},
+      onEnd: (item) => ends.push(item),
+    })
+    expect(diagnostics).toEqual(['invalid_stream_control'])
+    expect(ready).toEqual([{ throughSeq: 0, terminal: true }])
+    expect(ends).toEqual([{ lastEventSeq: 0, terminal: true }])
+  })
+
+  it('rejects a persistent sequence gap as a non-retryable protocol error', async () => {
+    const first = event(1, 'run.status', { status: 'running', waitingCount: 0 })
+    const third = event(3, 'run.status', { status: 'running', waitingCount: 0 })
+    const stream = [frame('run-event', first, 1), frame('run-event', third, 3)].join('')
+    const fetchMock = vi.fn<typeof fetch>(async () => sseResponse([stream]))
+    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock })
+    await expect(
+      client.subscribeEvents(RUN_ID, {
+        reconnect: { maxAttempts: 2, initialDelayMs: 0, maxDelayMs: 0 },
+        onEvent: () => {},
+      })
+    ).rejects.toMatchObject({ code: 'STREAM_ERROR', retryable: false })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not auto-retry an unaccepted authorization_unavailable 503', async () => {
+    const fetchMock = vi.fn<typeof fetch>(async () => json({ error: 'authorization_unavailable' }, 503))
+    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock })
+    await expect(
+      client.subscribeEvents(RUN_ID, {
+        reconnect: { maxAttempts: 2, initialDelayMs: 0, maxDelayMs: 0 },
+        onEvent: () => {},
+      })
+    ).rejects.toMatchObject({ code: 'authorization_unavailable', status: 503, retryable: false })
     expect(fetchMock).toHaveBeenCalledTimes(1)
   })
 })

@@ -114,4 +114,43 @@ describe('task pagination and cursor reconciliation', () => {
     expect(mock.getRun).toHaveBeenCalledTimes(1)
     expect(task.status.value).toBe('completed')
   })
+  it('projects run.status authorization and clears it on terminal run.finished', async () => {
+    const mock = makeClient()
+    const streams = controlStreams(mock)
+    const blockId = `blk_${'a'.repeat(32)}`
+    mock.getSnapshot.mockResolvedValue(
+      runSnapshot({
+        run: runView({
+          id: 'run-1',
+          conversationId: 'conv-1',
+          status: 'waiting',
+          waitingCount: 0,
+          lastEventSeq: 0,
+          authorization: { state: 'required', blockId, requestRevision: 1, deadline: T1 },
+        }),
+        lastEventSeq: 0,
+      })
+    )
+    const task = useLodestarTaskRun(mock.client)
+    await task.attachRun('run-1')
+    expect(task.run.value?.authorization).toEqual({ state: 'required', blockId, requestRevision: 1, deadline: T1 })
+    streams.emit(
+      'run-1',
+      runEvent(1, 'run.status', {
+        status: 'waiting',
+        waitingCount: 0,
+        authorization: { state: 'accepted', blockId, requestRevision: 2, deadline: T1 },
+      })
+    )
+    expect(task.run.value?.authorization).toEqual({ state: 'accepted', blockId, requestRevision: 2, deadline: T1 })
+    streams.emit(
+      'run-1',
+      runEvent(2, 'run.finished', {
+        status: 'failed',
+        failure: { code: 'AUTHORIZATION_REVOKED', message: '执行授权已撤销。', retryable: false },
+      })
+    )
+    expect(task.run.value?.authorization).toBeUndefined()
+    expect(task.failure.value).toEqual({ code: 'AUTHORIZATION_REVOKED', message: '执行授权已撤销。', retryable: false })
+  })
 })

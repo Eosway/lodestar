@@ -966,14 +966,15 @@ function assertBaseSchemaForGovernance(db: DatabaseSync, allowGovernance: boolea
       if (
         object.type === 'index' &&
         object.sql === null &&
-        (catalog.allowedAutoIndexes.has(name) || (allowLifecycle && name.startsWith('sqlite_autoindex_runtime_lifecycle_')))
+        (catalog.allowedAutoIndexes.has(name) ||
+          (allowLifecycle && (name.startsWith('sqlite_autoindex_runtime_lifecycle_') || name.startsWith('sqlite_autoindex_runtime_authorization_blocks_'))))
       ) {
         continue
       }
       schemaConflict(`unexpected sqlite object ${object.type}:${object.name}`)
     }
     if (allowGovernance && name.startsWith('runtime_governance_')) continue
-    if (allowLifecycle && name.startsWith('runtime_lifecycle_')) continue
+    if (allowLifecycle && (name.startsWith('runtime_lifecycle_') || name.startsWith('runtime_authorization_blocks'))) continue
     if (object.type === 'table') {
       tableObjects.set(name, object)
       const runtimeAllowed = (RUNTIME_TABLES as readonly string[]).includes(name)
@@ -1152,7 +1153,7 @@ function assertGovernanceV1Objects(db: DatabaseSync, allowLifecycle: boolean): v
       if (!allowed.has(key)) schemaConflict(`unexpected governance object ${object.type}:${object.name}`)
       continue
     }
-    if (allowLifecycle && name.startsWith('runtime_lifecycle_')) continue
+    if (allowLifecycle && (name.startsWith('runtime_lifecycle_') || name.startsWith('runtime_authorization_blocks'))) continue
     // Other objects must belong to the sealed base manifest.
     const tableAllowed = object.type === 'table' && (RUNTIME_TABLES as readonly string[]).includes(name)
     const indexAllowed = object.type === 'index' && (RUNTIME_INDEXES as readonly string[]).includes(name)
@@ -2002,6 +2003,79 @@ function assertLifecycleConsistency(db: DatabaseSync): void {
      WHERE r.status IN ('completed','failed','cancelled')
        AND NOT EXISTS (SELECT 1 FROM runtime_lifecycle_terminals t WHERE t.run_id = r.id)`,
     'terminal run has no lifecycle terminal fact'
+  )
+  count(
+    `SELECT COUNT(*) AS count FROM runtime_lifecycle_run_audit au
+     WHERE au.kind = 'run.finalized' AND au.reason = 'revoked'
+       AND (au.round_id IS NOT NULL OR au.round_revision IS NOT NULL OR au.source != 'system' OR au.actor_ref != 'control'
+         OR (SELECT COUNT(*) FROM runtime_lifecycle_run_audit au2 WHERE au2.run_id = au.run_id AND au2.kind = 'run.finalized') != 1
+         OR NOT EXISTS (
+           SELECT 1 FROM runtime_lifecycle_receipts rec
+           WHERE rec.run_id = au.run_id AND rec.kind = 'run.finalize'
+             AND json_type(rec.result_json, '$.revocationAuditId') = 'text'
+             AND json_extract(rec.result_json, '$.revocationAuditId') = au.audit_id
+         )
+         OR NOT EXISTS (
+           SELECT 1 FROM runtime_lifecycle_terminals t WHERE t.run_id = au.run_id AND t.outcome = 'failed'
+         ))`,
+    'lifecycle revoked finalization audit mismatch'
+  )
+  count(
+    `SELECT COUNT(*) AS count FROM runtime_lifecycle_receipts rec
+     WHERE rec.kind = 'run.finalize' AND json_type(rec.result_json, '$.revocationAuditId') IS NOT NULL
+       AND (
+         json_extract(rec.result_json, '$.outcome') != 'failed'
+         OR json_extract(rec.result_json, '$.answerEntryId') IS NOT NULL
+         OR json_type(rec.result_json, '$.authorization') != 'object'
+         OR json_extract(rec.result_json, '$.authorization.round') IS NOT NULL
+         OR json_type(rec.result_json, '$.authorization.causeAuditId') IS NOT NULL
+         OR NOT EXISTS (
+           SELECT 1 FROM runtime_lifecycle_run_audit au
+           WHERE au.audit_id = json_extract(rec.result_json, '$.revocationAuditId')
+             AND au.run_id = rec.run_id AND au.kind = 'run.finalized' AND au.reason = 'revoked'
+         )
+       )`,
+    'lifecycle revoked finalization receipt mismatch'
+  )
+  count(
+    `SELECT COUNT(*) AS count FROM runtime_lifecycle_receipts rec
+     WHERE rec.kind = 'run.finalize' AND json_type(rec.result_json, '$.authorization') = 'object'
+       AND (
+         json_extract(rec.result_json, '$.outcome') != 'failed'
+         OR json_extract(rec.result_json, '$.answerEntryId') IS NOT NULL
+         OR json_extract(rec.result_json, '$.authorization.v') != 1
+         OR json_extract(rec.result_json, '$.authorization.trigger') NOT IN ('revoked', 'deadline')
+         OR json_type(rec.result_json, '$.authorization.failure') != 'object'
+         OR json_extract(rec.result_json, '$.authorization.failure.retryable') != 0
+         OR (
+           json_extract(rec.result_json, '$.authorization.round') IS NULL
+           AND json_type(rec.result_json, '$.revocationAuditId') IS NULL
+         )
+         OR (
+           json_extract(rec.result_json, '$.authorization.round') IS NOT NULL
+           AND (
+             json_type(rec.result_json, '$.authorization.causeAuditId') IS NULL
+             OR json_type(rec.result_json, '$.revocationAuditId') IS NOT NULL
+             OR NOT EXISTS (
+               SELECT 1 FROM runtime_lifecycle_run_audit au
+               WHERE au.audit_id = json_extract(rec.result_json, '$.authorization.causeAuditId')
+                 AND au.run_id = rec.run_id
+                 AND au.kind IN ('authorization.revoked', 'authorization.deadline-expired')
+             )
+           )
+         )
+       )`,
+    'lifecycle authorization finalization receipt mismatch'
+  )
+  count(
+    `SELECT COUNT(*) AS count FROM runtime_authorization_blocks b
+     LEFT JOIN runtime_lifecycle_authorization_rounds r ON r.run_id = b.run_id AND r.round_id = b.round_id
+     LEFT JOIN runtime_events e ON e.run_id = b.run_id AND e.seq = b.opened_event_seq
+     WHERE r.round_id IS NULL OR e.seq IS NULL OR e.type != 'run.status'
+        OR json_extract(e.payload, '$.authorization.blockId') IS NOT b.block_id
+        OR json_extract(e.payload, '$.authorization.requestRevision') IS NOT b.opening_revision
+        OR json_extract(e.payload, '$.authorization.state') IS NOT 'required'`,
+    'lifecycle authorization block mismatch'
   )
   assertLifecycleTurnBatches(db)
 }

@@ -129,6 +129,19 @@ async function probeProcessBounded(pid: number): Promise<OwnerProbe> {
   }
 }
 
+const executionAuthorityFromHost = (host: GovernanceHost): import('@eosway/lodestar-control').RunExecutionAuthorityPort | undefined => {
+  if (typeof host.authorizeRunExecution !== 'function') return undefined
+  return {
+    async authorizeRunExecution(input) {
+      try {
+        return await host.authorizeRunExecution!(input)
+      } catch {
+        return { outcome: 'unavailable', scope: input.scope, runId: input.runId, reason: 'authority-error' }
+      }
+    },
+  }
+}
+
 export interface GovernanceAssemblyOptions {
   readonly dbPath: string
   readonly host: GovernanceHost
@@ -210,6 +223,7 @@ export function createGovernanceAssembly(options: GovernanceAssemblyOptions): Go
       inspectWaitInput: resourceAccess.inspectWaitInput,
       inspectWaitDecision: resourceAccess.inspectWaitDecision,
       inspectRunCancel: resourceAccess.inspectRunCancel,
+      authorizeRunReauthorize: resourceAccess.authorizeRunReauthorize,
       authorizeCapabilities: resourceAccess.authorizeCapabilities,
       checkEventStream: resourceAccess.checkEventStream,
       readRunEvents: resourceAccess.readRunEvents,
@@ -510,6 +524,7 @@ export async function createLifecycleGovernanceAssembly(options: LifecycleGovern
       resolver: options.resolver ?? syntheticCapabilityResolver(definitions, options.capabilityContracts),
       definitions,
       capsetRef: 'lifecycle',
+      ...(executionAuthorityFromHost(options.host) === undefined ? {} : { executionAuthority: executionAuthorityFromHost(options.host) }),
       ...(outbound?.confirmedWrite === undefined ? {} : { confirmedWrite: outbound.confirmedWrite }),
       ...(outbound?.boundRead === undefined ? {} : { boundRead: outbound.boundRead }),
       instanceId,
@@ -593,6 +608,28 @@ export async function createLifecycleGovernanceAssembly(options: LifecycleGovern
         }
         return { kind: 'ok', value: view }
       },
+      reauthorizeRun: async (ctx, input) => {
+        const result = await lifecycleApp.reauthorize(ctx, input)
+        if (result.kind === 'not-found') return { kind: 'not-found', resource: 'run' }
+        if (result.kind === 'conflict') return { kind: 'conflict', code: result.code }
+        if (result.kind === 'authorization_revoked') return { kind: 'authorization-revoked' }
+        if (result.kind === 'authorization_unavailable') return { kind: 'authorization-unavailable' }
+        if (result.kind !== 'accepted') return { kind: 'internal' }
+        if (result.wakeScheduler && ctx.isCurrent()) {
+          void lifecycleApp.drive(ctx.scope, input.runId, ctx).catch(() => {})
+        }
+        return {
+          kind: 'ok',
+          value: {
+            runId: result.value.runId,
+            blockId: result.value.blockId,
+            requestRevision: result.value.requestRevision,
+            acceptedRevision: result.value.acceptedRevision,
+            deadline: result.value.deadline,
+          },
+          wakeScheduler: result.wakeScheduler,
+        }
+      },
     }
     const capabilities: GovernedHttpCapabilities = Object.freeze({
       listConversations: resourceAccess.listConversations,
@@ -608,6 +645,7 @@ export async function createLifecycleGovernanceAssembly(options: LifecycleGovern
       inspectWaitInput: resourceAccess.inspectWaitInput,
       inspectWaitDecision: resourceAccess.inspectWaitDecision,
       inspectRunCancel: resourceAccess.inspectRunCancel,
+      authorizeRunReauthorize: resourceAccess.authorizeRunReauthorize,
       authorizeCapabilities: resourceAccess.authorizeCapabilities,
       checkEventStream: resourceAccess.checkEventStream,
       readRunEvents: resourceAccess.readRunEvents,
@@ -1167,6 +1205,7 @@ export function createGovernedLifecycleRuntime(options: GovernedLifecycleRuntime
     resolver: tooling.resolver,
     definitions,
     capsetRef: 'lifecycle',
+    ...(executionAuthorityFromHost(options.host) === undefined ? {} : { executionAuthority: executionAuthorityFromHost(options.host) }),
     confirmedWrite: business.confirmedWrite,
     boundRead: business.boundRead,
     instanceId,
@@ -1300,6 +1339,28 @@ export function createGovernedLifecycleRuntime(options: GovernedLifecycleRuntime
       }
       return { kind: 'ok', value: view }
     },
+    reauthorizeRun: async (ctx, input) => {
+      const result = await lifecycleApp.reauthorize(ctx, input)
+      if (result.kind === 'not-found') return { kind: 'not-found', resource: 'run' }
+      if (result.kind === 'conflict') return { kind: 'conflict', code: result.code }
+      if (result.kind === 'authorization_revoked') return { kind: 'authorization-revoked' }
+      if (result.kind === 'authorization_unavailable') return { kind: 'authorization-unavailable' }
+      if (result.kind !== 'accepted') return { kind: 'internal' }
+      if (result.wakeScheduler && ctx.isCurrent()) {
+        void lifecycleApp.drive(ctx.scope, input.runId, ctx).catch(() => {})
+      }
+      return {
+        kind: 'ok',
+        value: {
+          runId: result.value.runId,
+          blockId: result.value.blockId,
+          requestRevision: result.value.requestRevision,
+          acceptedRevision: result.value.acceptedRevision,
+          deadline: result.value.deadline,
+        },
+        wakeScheduler: result.wakeScheduler,
+      }
+    },
   }
   const capabilities: GovernedHttpCapabilities = Object.freeze({
     listConversations: resourceAccess.listConversations,
@@ -1315,6 +1376,7 @@ export function createGovernedLifecycleRuntime(options: GovernedLifecycleRuntime
     inspectWaitInput: resourceAccess.inspectWaitInput,
     inspectWaitDecision: resourceAccess.inspectWaitDecision,
     inspectRunCancel: resourceAccess.inspectRunCancel,
+    authorizeRunReauthorize: resourceAccess.authorizeRunReauthorize,
     authorizeCapabilities: resourceAccess.authorizeCapabilities,
     checkEventStream: resourceAccess.checkEventStream,
     readRunEvents: resourceAccess.readRunEvents,

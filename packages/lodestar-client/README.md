@@ -110,3 +110,7 @@ const archived = await client.archiveConversation(conversationId, true)
 - 不解析 JWT；
 - 不解释业务权限；
 - 不负责业务页面。
+
+## A04-4 stream and reauthorize contract (unreleased)
+
+`stream-ready` now carries exactly `{ v: 2, type: 'stream-ready', runId, throughSeq, terminal }`; `onStreamReady` receives `{ throughSeq, terminal }` and `onEnd` receives `{ lastEventSeq, terminal: true }` at most once per subscription. A missing legal ready before EOF is a retryable interruption; persistent sequence gaps, wrong run IDs and malformed frames surface as non-retryable `STREAM_ERROR`. `client.reauthorizeRun(runId, { blockId, requestRevision }, { idempotencyKey })` posts the public reauthorize command and returns the exact 202 `ReauthorizeResponse`; 403/503/409 authorization failures are non-retryable. Consumers should render `RunView.authorization` / `run.status.authorization` only and reconcile terminal state from snapshot, never synthesize terminal state from `ready.terminal`.

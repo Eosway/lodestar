@@ -86,6 +86,15 @@ export const ERROR_CODES = [
    * 永不允许自动重发。run 因未解决 unknown 写操作被阻断时，RunFailure.code 取此值。
    */
   'OPERATION_OUTCOME_UNKNOWN',
+  /**
+   * 执行授权被明确撤销：已经派发且未确证的写优先用 OPERATION_OUTCOME_UNKNOWN，其余使用本码。
+   * 任务级结局码（RunFailure / OperationOutcome / 工具条目），落 500 档、不可自动重试。
+   */
+  'AUTHORIZATION_REVOKED',
+  /**
+   * 执行授权等待在截止前未获得续权：任务级结局码，落 500 档、不可自动重试。
+   */
+  'AUTHORIZATION_TIMEOUT',
 ] as const
 
 export type ErrorCode = (typeof ERROR_CODES)[number]
@@ -134,6 +143,10 @@ export const ERROR_HTTP_STATUS: Record<ErrorCode, number> = {
   USER_REJECTED: 500,
   /** 任务级结局码（见 `ERROR_CODES` 里的同名注释）：无专用 wire 响应，落 500；不可自动重试。 */
   OPERATION_OUTCOME_UNKNOWN: 500,
+  /** 授权被撤销的任务级结局码；无专用 wire 响应，落 500；不可自动重试。 */
+  AUTHORIZATION_REVOKED: 500,
+  /** 授权截止的任务级结局码；无专用 wire 响应，落 500；不可自动重试。 */
+  AUTHORIZATION_TIMEOUT: 500,
 }
 
 /**

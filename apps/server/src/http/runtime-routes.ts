@@ -157,6 +157,20 @@ function wireErrorPayload(code: string): { error: string } {
       return { error: 'conversation_busy' }
     case 'conversation_archived':
       return { error: 'conversation_archived' }
+    case 'run_not_resumable':
+      return { error: 'run_not_resumable' }
+    case 'stale_authorization_revision':
+      return { error: 'stale_authorization_revision' }
+    case 'reauthorization_not_required':
+      return { error: 'reauthorization_not_required' }
+    case 'authorization_context_lost':
+      return { error: 'authorization_context_lost' }
+    case 'authorization_revoked':
+      return { error: 'authorization_revoked' }
+    case 'authorization_unavailable':
+      return { error: 'authorization_unavailable' }
+    case 'event_cursor_out_of_range':
+      return { error: 'event_cursor_out_of_range' }
     default:
       return { error: 'invalid_input' }
   }
@@ -189,6 +203,7 @@ type SharedRouteName =
   | 'wait.input'
   | 'runs.create'
   | 'runs.cancel'
+  | 'runs.reauthorize'
   | 'conversations.create'
   | 'conversations.list'
   | 'conversations.detail'
@@ -205,6 +220,7 @@ const SHARED_ROUTE_TABLE: readonly { readonly name: SharedRouteName; readonly me
   { name: 'wait.input', method: 'POST', path: '/runs/:runId/waits/:waitId/input' },
   { name: 'runs.create', method: 'POST', path: '/runs' },
   { name: 'runs.cancel', method: 'POST', path: '/runs/:runId/cancel' },
+  { name: 'runs.reauthorize', method: 'POST', path: '/runs/:runId/reauthorize' },
   { name: 'conversations.create', method: 'POST', path: '/conversations' },
   { name: 'conversations.list', method: 'GET', path: '/conversations' },
   { name: 'conversations.detail', method: 'GET', path: '/conversations/:conversationId' },
@@ -235,7 +251,7 @@ function sharedRouteInput(name: SharedRouteName, request: FastifyRequest): Share
     params: request.params as Record<string, string | undefined>,
     query: request.query,
     body: request.body,
-    idempotencyHeader: name === 'wait.input' || name === 'runs.create' ? idempotencyHeader : undefined,
+    idempotencyHeader: name === 'wait.input' || name === 'runs.create' || name === 'runs.reauthorize' ? idempotencyHeader : undefined,
   }
 }
 
@@ -314,6 +330,10 @@ export function createRuntimeHttpServer(options: RuntimeHttpOptions): FastifyIns
         })
       if (segments[0] === 'runs' && segments[1] !== undefined) {
         const runId = segments[1]
+        if (segments[2] === 'reauthorize' && segments[3] === undefined) {
+          reply.code(404).send(wireErrorPayload('run_not_found'))
+          return
+        }
         if (segments[2] === 'waits' && segments[3] !== undefined && (segments[4] === 'decision' || segments[4] === 'input')) {
           options.waits.assertWaitOwned(identity, runId, segments[3])
         } else if (segments[2] === 'cancel') {
@@ -422,6 +442,15 @@ export function createRuntimeHttpServer(options: RuntimeHttpOptions): FastifyIns
       }
       const result = await options.waits.cancel(identity, runId)
       return reply.code(result.status).send(result.body)
+    } catch (error) {
+      sendError(reply, error)
+    }
+  }
+
+  const handleRunsReauthorize = async (_input: SharedRouteInput, request: FastifyRequest, reply: FastifyReply): Promise<void> => {
+    try {
+      resolveIdentity(options.identity, request)
+      reply.code(404).send(wireErrorPayload('run_not_found'))
     } catch (error) {
       sendError(reply, error)
     }
@@ -562,6 +591,20 @@ export function createRuntimeHttpServer(options: RuntimeHttpOptions): FastifyIns
       return
     }
     const cursor = headerCursor ?? queryCursor ?? 0
+    try {
+      const probe = options.store.readRunEventsSnapshot(identity.actor.id, runId, { afterSeq: cursor, limit: 1 })
+      if (cursor > probe.lastEventSeq) {
+        reply.code(409).send(wireErrorPayload('event_cursor_out_of_range'))
+        return
+      }
+    } catch (error) {
+      if (error instanceof RuntimeStoreError && (error.code === 'not_found' || error.code === 'not_owned')) {
+        reply.code(404).send({ error: 'run_not_found' })
+      } else {
+        sendError(reply, error)
+      }
+      return
+    }
     reply.hijack()
     const raw = reply.raw
     raw.writeHead(200, {
@@ -718,8 +761,9 @@ export function createRuntimeHttpServer(options: RuntimeHttpOptions): FastifyIns
     let currentCursor = cursor
     let catchUpTarget: number | undefined
     let streamReady = false
+    let readyTerminal = false
     const sendStreamReady = (): void => {
-      const payload = JSON.stringify({ v: 2, type: 'stream-ready', runId })
+      const payload = JSON.stringify({ v: 2, type: 'stream-ready', runId, throughSeq: catchUpTarget ?? 0, terminal: readyTerminal })
       if (!writeChunk(`event: stream-ready\ndata: ${payload}\n\n`)) scheduleOverflowClose()
       streamReady = true
     }
@@ -738,7 +782,10 @@ export function createRuntimeHttpServer(options: RuntimeHttpOptions): FastifyIns
         const version = options.deltaBus?.eventVersion(identity.actor.id, runId)
         const limit = !streamReady && catchUpTarget !== undefined ? Math.min(200, Math.max(1, catchUpTarget - currentCursor)) : 200
         const page = options.store.readRunEventsSnapshot(identity.actor.id, runId, { afterSeq: currentCursor, limit })
-        if (catchUpTarget === undefined) catchUpTarget = page.lastEventSeq
+        if (catchUpTarget === undefined) {
+          catchUpTarget = page.lastEventSeq
+          readyTerminal = page.run.status === 'completed' || page.run.status === 'failed' || page.run.status === 'cancelled'
+        }
         let interrupted = false
         for (const event of page.events) {
           if (closed || raw.writableEnded || raw.destroyed) {
@@ -797,6 +844,7 @@ export function createRuntimeHttpServer(options: RuntimeHttpOptions): FastifyIns
     'wait.input': handleWaitInput,
     'runs.create': handleRunsCreate,
     'runs.cancel': handleRunsCancel,
+    'runs.reauthorize': handleRunsReauthorize,
     'conversations.create': handleConversationsCreate,
     'conversations.list': handleConversationsList,
     'conversations.detail': handleConversationsDetail,
@@ -1002,6 +1050,12 @@ export function createScopedRuntimeHttpServer(
     withContext(request, reply, async (ctx) => {
       const { runId } = input.params as { runId: string }
       sendHttpResult(reply, await endpoints.cancelRun(ctx, runId, input.body))
+    })
+
+  const handleRunsReauthorize = (input: SharedRouteInput, request: FastifyRequest, reply: FastifyReply): Promise<void> =>
+    withContext(request, reply, async (ctx) => {
+      const { runId } = input.params as { runId: string }
+      sendHttpResult(reply, await endpoints.reauthorize(ctx, runId, input.body, input.idempotencyHeader))
     })
 
   const handleConversationsCreate = (input: SharedRouteInput, request: FastifyRequest, reply: FastifyReply): Promise<void> =>
@@ -1358,6 +1412,24 @@ export function createScopedRuntimeHttpServer(
       }
       return
     }
+    const initialCursor = headerCursor ?? queryCursor ?? 0
+    let prefetchedInitialPage: StreamWindow | undefined
+    {
+      const prechecked = await endpoints.readRunEvents(context, streamAccess, { after: String(initialCursor), limit: '200' }, { reuseLease: true })
+      if (cleaned || connectionClosed) return
+      if (prechecked.kind === 'error') {
+        httpErrorToReply(reply, prechecked)
+        cleanup(false)
+        return
+      }
+      if (prechecked.sendCheck !== undefined && !prechecked.sendCheck.isCurrent()) {
+        httpErrorToReply(reply, prechecked.sendCheck.onExpired)
+        cleanup(false)
+        return
+      }
+      prefetchedInitialPage = prechecked.body
+      if (prechecked.sendCheck !== undefined) scheduleExpiry(prechecked.sendCheck)
+    }
     reply.hijack()
     hijacked = true
     raw.writeHead(200, {
@@ -1381,6 +1453,8 @@ export function createScopedRuntimeHttpServer(
     let backpressured = false
     let cursor = headerCursor ?? queryCursor ?? 0
     let catchUpTarget: number | undefined
+    let readyThroughSeq = 0
+    let readyTerminal = false
     let streamReady = false
     let readyEnqueued = false
     let pageEvents: Array<StreamWindow['events'][number]> = []
@@ -1418,6 +1492,24 @@ export function createScopedRuntimeHttpServer(
     }
     const fetchPage = async (): Promise<boolean> => {
       if (cleaned || revoked || connectionClosed) return false
+      if (pagesFetched === 0 && prefetchedInitialPage !== undefined) {
+        const activeGeneration = generation
+        const current = await performCurrentCheck()
+        if (!current || cleaned || revoked || connectionClosed || generation !== activeGeneration) return false
+        const page = prefetchedInitialPage
+        prefetchedInitialPage = undefined
+        pageEvents = [...page.events]
+        pageLastEventSeq = page.lastEventSeq
+        pageTerminal = page.terminal
+        if (!streamReady && catchUpTarget === undefined) {
+          catchUpTarget = Math.max(page.lastEventSeq, cursor)
+          readyThroughSeq = catchUpTarget
+          readyTerminal = page.terminal
+        }
+        shouldFetch = false
+        pagesFetched += 1
+        return true
+      }
       const activeGeneration = generation
       if (pagesFetched > 0) {
         const current = await performCurrentCheck()
@@ -1441,7 +1533,11 @@ export function createScopedRuntimeHttpServer(
       pageEvents = [...page.events]
       pageLastEventSeq = page.lastEventSeq
       pageTerminal = page.terminal
-      if (!streamReady && catchUpTarget === undefined) catchUpTarget = Math.max(page.lastEventSeq, cursor)
+      if (!streamReady && catchUpTarget === undefined) {
+        catchUpTarget = Math.max(page.lastEventSeq, cursor)
+        readyThroughSeq = catchUpTarget
+        readyTerminal = page.terminal
+      }
       shouldFetch = false
       pagesFetched += 1
       return true
@@ -1466,7 +1562,8 @@ export function createScopedRuntimeHttpServer(
       })
       return !cleaned
     }
-    const readyData = `event: stream-ready\ndata: ${JSON.stringify({ v: 2, type: 'stream-ready', runId })}\n\n`
+    const readyData = (): string =>
+      `event: stream-ready\ndata: ${JSON.stringify({ v: 2, type: 'stream-ready', runId, throughSeq: readyThroughSeq, terminal: readyTerminal })}\n\n`
     const heartbeatData = ': ping\n\n'
     const flushDeferredTransient = (): boolean => {
       if (!streamReady || pageEvents.length > 0) return true
@@ -1655,7 +1752,7 @@ export function createScopedRuntimeHttpServer(
           if (catchUpTarget !== undefined && cursor >= catchUpTarget) {
             if (!readyEnqueued) {
               readyEnqueued = true
-              if (!enqueueDelivery(readyData, 'ready', { kind: 'ready' })) break
+              if (!enqueueDelivery(readyData(), 'ready', { kind: 'ready' })) break
               continue
             }
             await waitWake(1000)
@@ -1723,6 +1820,7 @@ export function createScopedRuntimeHttpServer(
     'wait.input': handleWaitInput,
     'runs.create': handleRunsCreate,
     'runs.cancel': handleRunsCancel,
+    'runs.reauthorize': handleRunsReauthorize,
     'conversations.create': handleConversationsCreate,
     'conversations.list': handleConversationsList,
     'conversations.detail': handleConversationsDetail,

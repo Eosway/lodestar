@@ -44,7 +44,7 @@ import type {
 import { ENTRY_VISIBLE_FIELDS, OP_COLS, RUN_COLS, WAIT_COLS } from './rows.js'
 import { PersistenceError, SqliteSessionBase, type EventsCommittedListener } from './transactions.js'
 import type { PersistenceFailure, PersistenceResult } from '@eosway/lodestar-control/persistence'
-import { createLifecycleTransactions } from './lifecycle-transactions.js'
+import { createLifecycleTransactions, publicAuthorizationPayload } from './lifecycle-transactions.js'
 
 type Listener = (lastEventSeq: number) => void
 const PERSISTED_EVENT_TYPES = new Set([
@@ -1098,10 +1098,11 @@ export class GovernanceSqliteStore implements GovernedSqliteStore {
     return this.#txRead(() => {
       const admitted = this.#admittedRun(input.runId, input.scope)
       if (admitted === undefined) throw new PersistenceError('not_found', 'run not found')
+      const authorization = publicAuthorizationPayload(this.#db, input.runId)
       return {
         ok: true as const,
         value: {
-          run: admitted.row,
+          run: { ...admitted.row, ...(authorization === undefined ? {} : { authorization_json: JSON.stringify(authorization) }) },
           conversationId: admitted.conversation.id,
           waitingCount: this.#waitingCount(input.runId, input.scope),
         },
@@ -1149,10 +1150,11 @@ export class GovernanceSqliteStore implements GovernedSqliteStore {
          WHERE o.run_id = ? AND o.actor_id = ?
          ORDER BY o.created_at ASC, o.id ASC`
       ).all(input.runId, input.scope.subjectId) as unknown as Array<Record<string, unknown>>
+      const authorization = publicAuthorizationPayload(this.#db, input.runId)
       return {
         ok: true as const,
         value: {
-          run: admitted.row,
+          run: { ...admitted.row, ...(authorization === undefined ? {} : { authorization_json: JSON.stringify(authorization) }) },
           conversationId: admitted.conversation.id,
           waitingCount: this.#waitingCount(input.runId, input.scope),
           waits: waitsData.waits,
@@ -1247,10 +1249,28 @@ export class GovernanceSqliteStore implements GovernedSqliteStore {
     const SUBMISSION_KEYS = ['id', 'waitId', 'operationId', 'inputVersion', 'operationStatus', 'missing', 'submittedAt', 'submittedBy'] as const
     switch (event.type) {
       case 'run.status': {
-        if (!onlyKeys(payload, ['status', 'waitingCount', 'cancelRequestedAt'])) return false
+        if (!onlyKeys(payload, ['status', 'waitingCount', 'cancelRequestedAt', 'authorization'])) return false
         if (payload.status !== 'queued' && payload.status !== 'running' && payload.status !== 'waiting') return false
         if (typeof payload.waitingCount !== 'number' || !Number.isSafeInteger(payload.waitingCount) || payload.waitingCount < 0) return false
-        return payload.cancelRequestedAt === undefined || nonEmpty(payload.cancelRequestedAt)
+        if (payload.cancelRequestedAt !== undefined && !nonEmpty(payload.cancelRequestedAt)) return false
+        if (payload.authorization !== undefined) {
+          const auth = payload.authorization
+          if (
+            !isObj(auth) ||
+            !onlyKeys(auth, ['state', 'blockId', 'requestRevision', 'deadline']) ||
+            (auth.state !== 'required' && auth.state !== 'accepted') ||
+            typeof auth.blockId !== 'string' ||
+            !/^blk_[0-9a-f]{32}$/.test(auth.blockId) ||
+            typeof auth.requestRevision !== 'number' ||
+            !Number.isSafeInteger(auth.requestRevision) ||
+            auth.requestRevision < 1 ||
+            typeof auth.deadline !== 'string' ||
+            Number.isNaN(Date.parse(auth.deadline))
+          ) {
+            return false
+          }
+        }
+        return true
       }
       case 'run.finished': {
         if (!onlyKeys(payload, ['status', 'answer', 'failure', 'cancelRequestedAt'])) return false

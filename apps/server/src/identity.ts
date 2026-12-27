@@ -2,7 +2,17 @@ import type { IncomingMessage } from 'node:http'
 
 import type { Actor } from '@eosway/lodestar-runtime'
 import { IdentityFormatError, parseIdentityHeader, parsePermissionsHeader } from '@eosway/lodestar-spec'
-import type { AuthorityPort, ClockPort, OutboundPurpose, ProofRef, RunId, TrustedResourceRequest, TrustedScope } from '@eosway/lodestar-control'
+import type {
+  AuthorityPort,
+  ClockPort,
+  OutboundPurpose,
+  ProofRef,
+  RunExecutionAuthorizationBinding,
+  RunExecutionAuthorizationDecision,
+  RunId,
+  TrustedResourceRequest,
+  TrustedScope,
+} from '@eosway/lodestar-control'
 
 /** 协议常量与编解码都在 spec：这里只留 HTTP 适配（读头、错误码、解析顺序）。 */
 export { AUTHORIZATION_HEADER, PERMISSIONS_HEADER, USER_HEADER } from '@eosway/lodestar-spec'
@@ -54,6 +64,8 @@ export interface GovernanceHost {
     request: import('fastify').FastifyRequest,
     signal: AbortSignal
   ): Promise<{ readonly kind: 'trusted'; readonly context: TrustedResourceRequest } | { readonly kind: 'identity-error'; readonly code: IdentityErrorCode }>
+  /** Optional private A04-4 execution authority; never exposed to clients. */
+  readonly authorizeRunExecution?: (input: RunExecutionAuthorizationBinding & { readonly now: number }) => Promise<RunExecutionAuthorizationDecision>
   readonly authority: AuthorityPort
   readonly clock: ClockPort
   observeInvalidation(input: { readonly scope: TrustedScope; readonly proofRef: ProofRef; readonly runId?: RunId }, listener: () => void): () => void

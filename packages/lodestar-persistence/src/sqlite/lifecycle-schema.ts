@@ -8,6 +8,7 @@ export const LIFECYCLE_TABLES = [
   'runtime_lifecycle_evidence_rules',
   'runtime_lifecycle_approvals',
   'runtime_lifecycle_authorization_rounds',
+  'runtime_authorization_blocks',
   'runtime_lifecycle_receipts',
   'runtime_lifecycle_dispatches',
   'runtime_lifecycle_verifications',
@@ -40,6 +41,8 @@ export const LIFECYCLE_TRIGGERS = [
   'runtime_lifecycle_terminals_no_delete',
   'runtime_lifecycle_run_audit_no_update',
   'runtime_lifecycle_run_audit_no_delete',
+  'runtime_authorization_blocks_no_update',
+  'runtime_authorization_blocks_no_delete',
 ] as const
 
 export const LIFECYCLE_TABLE_DDL = [
@@ -153,6 +156,22 @@ export const LIFECYCLE_TABLE_DDL = [
   CHECK ((status = 'closed') = (closed_at IS NOT NULL)),
   CHECK (status NOT IN ('resumed','claimed') OR (accepted_revision IS NOT NULL AND context_ref IS NOT NULL)),
   CHECK (status <> 'claimed' OR claimed_epoch IS NOT NULL)
+) STRICT;`,
+  `CREATE TABLE runtime_authorization_blocks (
+  run_id TEXT NOT NULL,
+  block_id TEXT NOT NULL CHECK (
+    length(block_id) = 36 AND length(CAST(block_id AS BLOB)) = 36
+    AND substr(block_id, 1, 4) = 'blk_'
+    AND substr(block_id, 5) NOT GLOB '*[^0-9a-f]*'
+  ),
+  round_id TEXT NOT NULL CHECK (length(round_id) > 0),
+  opening_revision INTEGER NOT NULL CHECK (opening_revision BETWEEN 1 AND 9007199254740991),
+  opened_event_seq INTEGER NOT NULL CHECK (opened_event_seq BETWEEN 1 AND 9007199254740991),
+  PRIMARY KEY (run_id, block_id),
+  UNIQUE (run_id, round_id, opening_revision),
+  UNIQUE (run_id, opened_event_seq),
+  FOREIGN KEY (run_id, round_id) REFERENCES runtime_lifecycle_authorization_rounds(run_id, round_id) ON DELETE RESTRICT,
+  FOREIGN KEY (run_id, opened_event_seq) REFERENCES runtime_events(run_id, seq) ON DELETE RESTRICT
 ) STRICT;`,
   `CREATE TABLE runtime_lifecycle_receipts (
   run_id TEXT NOT NULL REFERENCES runtime_lifecycle_runs(run_id) ON DELETE RESTRICT,
@@ -291,6 +310,8 @@ BEGIN SELECT RAISE(ABORT, 'lifecycle verification attempt'); END;`,
   `CREATE TRIGGER runtime_lifecycle_terminals_no_delete BEFORE DELETE ON runtime_lifecycle_terminals BEGIN SELECT RAISE(ABORT, 'lifecycle immutable'); END;`,
   `CREATE TRIGGER runtime_lifecycle_run_audit_no_update BEFORE UPDATE ON runtime_lifecycle_run_audit BEGIN SELECT RAISE(ABORT, 'lifecycle immutable'); END;`,
   `CREATE TRIGGER runtime_lifecycle_run_audit_no_delete BEFORE DELETE ON runtime_lifecycle_run_audit BEGIN SELECT RAISE(ABORT, 'lifecycle immutable'); END;`,
+  `CREATE TRIGGER runtime_authorization_blocks_no_update BEFORE UPDATE ON runtime_authorization_blocks BEGIN SELECT RAISE(ABORT, 'authorization block immutable'); END;`,
+  `CREATE TRIGGER runtime_authorization_blocks_no_delete BEFORE DELETE ON runtime_authorization_blocks BEGIN SELECT RAISE(ABORT, 'authorization block immutable'); END;`,
 ] as const
 
 export function lifecycleSchemaStatements(): readonly string[] {

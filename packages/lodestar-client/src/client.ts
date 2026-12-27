@@ -20,6 +20,8 @@ import {
   type InputSchemaView,
   type InputSubmissionView,
   type RenameConversationResponse,
+  type ReauthorizeRequest,
+  type ReauthorizeResponse,
   type RunEvent,
   type RunSnapshot,
   type RunView,
@@ -35,6 +37,7 @@ import type {
   EventStreamCursor,
   LodestarClientOptions,
   ReconnectOptions,
+  ReauthorizeRunOptions,
   RequestOptions,
   RunEventsQuery,
   SubmitFormOptions,
@@ -355,6 +358,20 @@ function requireCreateRunResponse(body: unknown): CreateRunResponse {
   }
 }
 
+function requireReauthorizeResponse(body: unknown): ReauthorizeResponse {
+  const record = requireRecord(body, '续权')
+  const expected = ['runId', 'blockId', 'requestRevision', 'acceptedRevision', 'deadline']
+  if (!hasExactKeys(record, expected)) throw new LodestarError('HTTP_ERROR', '续权响应字段集合不合法', { details: record })
+  const runId = requireString(record, 'runId', '续权')
+  const blockId = requireString(record, 'blockId', '续权')
+  if (!/^blk_[0-9a-f]{32}$/.test(blockId)) throw new LodestarError('HTTP_ERROR', '续权响应的 blockId 不合法', { details: record })
+  const requestRevision = requirePositiveInteger(record.requestRevision, 'requestRevision', '续权')
+  const acceptedRevision = requirePositiveInteger(record.acceptedRevision, 'acceptedRevision', '续权')
+  const deadline = requireString(record, 'deadline', '续权')
+  if (Number.isNaN(Date.parse(deadline))) throw new LodestarError('HTTP_ERROR', '续权响应的 deadline 不合法', { details: record })
+  return { runId, blockId, requestRevision, acceptedRevision, deadline }
+}
+
 function requireCancelRunResponse(body: unknown): CancelRunResponse {
   const record = requireRecord(body, '取消 run')
   const runId = requireString(record, 'runId', '取消 run')
@@ -393,6 +410,22 @@ function requireRunView(body: unknown, what = 'run'): RunView {
   requireString(run, 'status', what)
   requireNonNegativeInteger(run.lastEventSeq, 'lastEventSeq', what)
   requireNonNegativeInteger(run.waitingCount, 'waitingCount', what)
+  if (run.authorization !== undefined) {
+    if (!isRecord(run.authorization) || !hasExactKeys(run.authorization, ['state', 'blockId', 'requestRevision', 'deadline'])) {
+      throw new LodestarError('HTTP_ERROR', `${what}响应的 authorization 形状不合法`, { details: run.authorization })
+    }
+    const auth = run.authorization
+    if (auth.state !== 'required' && auth.state !== 'accepted') {
+      throw new LodestarError('HTTP_ERROR', `${what}响应的 authorization.state 不合法`, { details: auth })
+    }
+    if (typeof auth.blockId !== 'string' || !/^blk_[0-9a-f]{32}$/.test(auth.blockId)) {
+      throw new LodestarError('HTTP_ERROR', `${what}响应的 authorization.blockId 不合法`, { details: auth })
+    }
+    requirePositiveInteger(auth.requestRevision, 'authorization.requestRevision', what)
+    if (typeof auth.deadline !== 'string' || Number.isNaN(Date.parse(auth.deadline))) {
+      throw new LodestarError('HTTP_ERROR', `${what}响应的 authorization.deadline 不合法`, { details: auth })
+    }
+  }
   return run as unknown as RunView
 }
 
@@ -484,6 +517,10 @@ const HIGHLIGHT_TARGET_PATTERN = /^[a-z][a-z0-9_-]{0,63}$/
 
 function hasOnlyKeys(record: Record<string, unknown>, allowed: readonly string[]): boolean {
   return Object.keys(record).every((key) => allowed.includes(key))
+}
+
+function hasExactKeys(record: Record<string, unknown>, expected: readonly string[]): boolean {
+  return Object.keys(record).length === expected.length && expected.every((key) => Object.prototype.hasOwnProperty.call(record, key))
 }
 
 function isBoundedId(value: unknown): value is string {
@@ -582,8 +619,21 @@ function isTransientDeltaFrame(value: unknown, runId: string): value is Transien
   }
 }
 
-function isStreamReadyControl(value: unknown, runId: string): boolean {
-  return isRecord(value) && hasOnlyKeys(value, ['v', 'type', 'runId']) && value.v === 2 && value.type === 'stream-ready' && value.runId === runId
+function parseStreamReadyControl(value: unknown, runId: string): { readonly throughSeq: number; readonly terminal: boolean } | undefined {
+  if (
+    !isRecord(value) ||
+    !hasExactKeys(value, ['v', 'type', 'runId', 'throughSeq', 'terminal']) ||
+    value.v !== 2 ||
+    value.type !== 'stream-ready' ||
+    value.runId !== runId ||
+    typeof value.throughSeq !== 'number' ||
+    !Number.isSafeInteger(value.throughSeq) ||
+    value.throughSeq < 0 ||
+    typeof value.terminal !== 'boolean'
+  ) {
+    return undefined
+  }
+  return { throughSeq: value.throughSeq, terminal: value.terminal }
 }
 
 function isRunEventEnvelope(value: unknown, runId: string): value is RunEvent {
@@ -721,6 +771,42 @@ export class LodestarClient {
     return requireCancelRunResponse(raw)
   }
 
+  /** A04-4 第 15 路由：`POST /runs/:runId/reauthorize`，必须指定 Idempotency-Key。 */
+  async reauthorizeRun(runId: string, request: ReauthorizeRequest, options: ReauthorizeRunOptions): Promise<ReauthorizeResponse> {
+    if (typeof runId !== 'string' || runId.length === 0) throw new LodestarError('INVALID_ARGUMENT', 'runId must be non-empty')
+    if (request === null || typeof request !== 'object' || Array.isArray(request)) {
+      throw new LodestarError('INVALID_ARGUMENT', 'reauthorize request must be an object')
+    }
+    const keys = Object.keys(request)
+    if (keys.length !== 2 || !keys.includes('blockId') || !keys.includes('requestRevision')) {
+      throw new LodestarError('INVALID_ARGUMENT', 'reauthorize request must contain only blockId and requestRevision')
+    }
+    if (typeof request.blockId !== 'string' || !/^blk_[0-9a-f]{32}$/.test(request.blockId)) {
+      throw new LodestarError('INVALID_ARGUMENT', 'blockId must be a valid block id')
+    }
+    if (typeof request.requestRevision !== 'number' || !Number.isSafeInteger(request.requestRevision) || request.requestRevision < 1) {
+      throw new LodestarError('INVALID_ARGUMENT', 'requestRevision must be a positive safe integer')
+    }
+    const key = options.idempotencyKey
+    if (typeof key !== 'string' || key.trim().length === 0 || key.length > 128) {
+      throw new LodestarError('INVALID_ARGUMENT', 'idempotencyKey must be non-empty and at most 128 characters')
+    }
+    const raw = await this.#request<unknown>(
+      `/runs/${encodeURIComponent(runId)}/reauthorize`,
+      {
+        method: 'POST',
+        headers: { 'idempotency-key': key },
+        body: JSON.stringify({ blockId: request.blockId, requestRevision: request.requestRevision }),
+      },
+      options
+    )
+    const result = requireReauthorizeResponse(raw)
+    if (result.runId !== runId || result.blockId !== request.blockId || result.requestRevision !== request.requestRevision) {
+      throw new LodestarError('HTTP_ERROR', '续权响应与原请求定位不一致', { details: raw })
+    }
+    return result
+  }
+
   /** N4：`GET /runs/:runId`，返回权威 `RunView`。 */
   async getRun(runId: string, options: RequestOptions = {}): Promise<RunView> {
     const raw = await this.#request<unknown>(`/runs/${encodeURIComponent(runId)}`, {}, options)
@@ -849,10 +935,12 @@ export class LodestarClient {
       }
       const headers = new Headers(await this.#headers?.())
       headers.set('accept', 'text/event-stream')
-      if ((attempt === 0 && headerForced) || (attempt > 0 && lastSeq > 0)) headers.set('last-event-id', String(lastSeq))
+      const useHeader = (attempt === 0 && headerForced) || (attempt > 0 && lastSeq > 0)
+      if (useHeader) headers.set('last-event-id', String(lastSeq))
       const search = new URLSearchParams()
       if (attempt === 0 && afterCursor !== undefined) search.set('after', String(afterCursor))
       const suffix = search.toString()
+      const streamStartCursor = useHeader ? lastSeq : attempt === 0 ? (afterCursor ?? 0) : lastSeq
 
       let response: Response
       try {
@@ -885,13 +973,16 @@ export class LodestarClient {
       let parseError: LodestarError | undefined
       let terminalSeen = false
       let sawRetry = false
+      let receivedCursor = streamStartCursor
+      let ready = false
+      let readyThroughSeq = 0
+      let readyTerminal = false
       const parser = createParser({
         onEvent(message) {
           const event = message.event ?? ''
           const hadRetry = sawRetry
           sawRetry = false
           if (event === 'ping') return
-          if (terminalSeen) return
 
           if (event === 'message.delta' || event === 'tool.call.generated' || event === 'ui.highlight.issued' || event === 'ui.toast.issued') {
             // 瞬态帧无 id/retry，严格形状与 runId 校验失败只诊断丢弃，不推进游标也不中断持久流。
@@ -910,6 +1001,10 @@ export class LodestarClient {
               reportDiagnostic('invalid_transient_frame', event, '瞬态帧形状、字符集、上限或 runId 不合法')
               return
             }
+            if (!ready) {
+              reportDiagnostic('invalid_transient_frame', event, '流尚未 ready，瞬态帧已丢弃')
+              return
+            }
             options.onDelta?.(parsed)
             return
           }
@@ -926,12 +1021,16 @@ export class LodestarClient {
               reportDiagnostic('invalid_stream_control', event, '控制标记不是合法 JSON')
               return
             }
-            if (!isStreamReadyControl(parsed, runId)) {
-              reportDiagnostic('invalid_stream_control', event, '控制标记形状或 runId 不合法')
+            const control = parseStreamReadyControl(parsed, runId)
+            if (control === undefined || ready || receivedCursor !== control.throughSeq) {
+              reportDiagnostic('invalid_stream_control', event, '控制标记五键、runId、次序或水位不合法')
               return
             }
+            ready = true
+            readyThroughSeq = control.throughSeq
+            readyTerminal = control.terminal
             try {
-              options.onStreamReady?.()
+              options.onStreamReady?.({ throughSeq: control.throughSeq, terminal: control.terminal })
             } catch {
               // 上层实时窗口回调失败不改写流状态。
             }
@@ -950,6 +1049,12 @@ export class LodestarClient {
             parseError = new LodestarError('STREAM_ERROR', 'SSE 持久事件形状或 runId 不合法', { details: parsed })
             return
           }
+          if (parsed.seq <= receivedCursor) return
+          if (parsed.seq !== receivedCursor + 1) {
+            parseError = new LodestarError('STREAM_ERROR', 'SSE 持久事件序号不连续')
+            return
+          }
+          receivedCursor = parsed.seq
           if (parsed.type === 'run.finished') terminalSeen = true
           // 重复事件与 N5 快照已覆盖的更早事件都在这里被丢弃：不重复追加、不二次结算。
           // 被丢弃的 run.finished 仍是流的终态边界，所以 terminalSeen 必须先于去重记录。
@@ -969,7 +1074,7 @@ export class LodestarClient {
       const decoder = new TextDecoder()
       let done = false
       try {
-        while (!done && !terminalSeen) {
+        while (!done) {
           const chunk = await reader.read()
           if (chunk.done) {
             done = true
@@ -989,12 +1094,13 @@ export class LodestarClient {
         reader.releaseLock()
       }
 
-      if (terminalSeen) {
-        options.onEnd?.()
+      const completedByTerminalReady = ready && readyTerminal && receivedCursor >= readyThroughSeq
+      if (ready && (terminalSeen || completedByTerminalReady)) {
+        options.onEnd?.({ lastEventSeq: lastSeq, terminal: true })
         return
       }
 
-      const streamError = new LodestarError('STREAM_ERROR', '事件流在 run.finished 前结束', { retryable: true })
+      const streamError = new LodestarError('STREAM_ERROR', '事件流在合法终局前结束', { retryable: true })
       if (!reconnect || attempt >= reconnect.maxAttempts) throw streamError
       await delay(Math.min(reconnect.initialDelayMs * 2 ** attempt, reconnect.maxDelayMs))
       attempt += 1

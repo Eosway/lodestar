@@ -42,7 +42,7 @@ describe('real SSE UI action delivery', () => {
     const attaching = task.attachRun('run_1')
     await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
     push(nav(1, 'op_nav_live'))
-    push(sseFrame('stream-ready', { v: 2, type: 'stream-ready', runId: 'run_1' }))
+    push(sseFrame('stream-ready', { v: 2, type: 'stream-ready', runId: 'run_1', throughSeq: 1, terminal: false }))
     push(nav(2, 'op_nav_live'))
     await flushPromises()
     expect(navigates).toEqual([])

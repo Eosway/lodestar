@@ -31,6 +31,8 @@ import {
   createLifecycleAuthorization,
   createResumeContextLedger,
   type LifecycleModelAuthorityValues,
+  type ReauthorizeCommand,
+  type ReauthorizeOutcome,
   type ResumeAuthorizationCommand,
 } from './authorization.js'
 import { executeLifecycleCalls, type LifecycleOperationExecutor } from './capability/execution.js'
@@ -174,6 +176,7 @@ export interface LifecycleApplicationDependencies {
   readonly confirmedWrite?: ConfirmedWritePort
   readonly boundRead?: BoundReadPort
   readonly capsetRef?: string
+  readonly executionAuthority?: import('./ports.js').RunExecutionAuthorityPort
 }
 
 export interface LifecycleApplication {
@@ -216,6 +219,8 @@ export interface LifecycleApplication {
     | { readonly kind: 'not-found' }
     | { readonly kind: 'invalid-precondition'; readonly message: string }
   >
+  reauthorize(ctx: TrustedResourceRequest, command: ReauthorizeCommand): Promise<ReauthorizeOutcome>
+  finalizeAuthorization?(input: import('./facts.js').AuthorizationFinalizeInput): Promise<PersistenceResult<import('./facts.js').AuthorizationFinalizeResult>>
   readCommitTurnReceipt(
     ctx: TrustedResourceRequest,
     input: CommitTurnInput
@@ -808,6 +813,7 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
     lifecycle: deps.lifecycle,
     ledger,
     signal: shutdown.signal,
+    ...(deps.executionAuthority === undefined ? {} : { executionAuthority: deps.executionAuthority }),
   })
   const finalization = createLifecycleFinalization({
     clock: deps.clock,
@@ -992,6 +998,104 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
     })
   }
 
+  async function settleExpiredAuthorization(
+    scope: TrustedScope,
+    runId: RunId,
+    round: {
+      readonly id: string
+      readonly revision: number
+      readonly deadline: number
+      readonly nextStep: string
+      readonly progress: { readonly checkpointRevision: number }
+    },
+    commandId: string
+  ): Promise<void> {
+    if (closed || shutdown.signal.aborted) return
+    if (typeof deps.lifecycle.finalizeAuthorization === 'function') {
+      const state = await readState(scope, runId)
+      if (state !== undefined && state.owner === undefined) {
+        const finalized = await deps.lifecycle.finalizeAuthorization({
+          scope,
+          runId,
+          now: deps.clock.now(),
+          expectedProgress: { checkpointRevision: state.checkpointRevision, eventSequence: state.eventSequence },
+          ownerEpoch: state.ownerEpoch ?? 0,
+          pendingStep: round.nextStep,
+          round: { roundId: round.id, revision: round.revision, deadline: round.deadline },
+          trigger: 'deadline',
+        })
+        if (finalized.ok) {
+          if (finalized.value.kind === 'finalized') {
+            activeOwners.delete(runId)
+            activeOwnerScopes.delete(runId)
+            authorization.closeRunContexts(scope, runId)
+            return
+          }
+          if (finalized.value.kind === 'already-terminal' || finalized.value.kind === 'cancelled-pending') return
+        }
+      }
+    }
+    const resolved = await authorization.resolveDeadline({
+      scope,
+      commandId,
+      runId,
+      round: { roundId: round.id, revision: round.revision, deadline: round.deadline },
+      now: deps.clock.now(),
+      audit: {
+        action: 'authorization.deadline',
+        actorId: scope.subjectId,
+        at: deps.clock.now(),
+        source: 'system',
+        reason: 'expired',
+        kind: 'authorization.deadline-expired',
+        roundId: round.id,
+        roundRevision: round.revision,
+      },
+    })
+    if (resolved.ok && resolved.value.closed) {
+      await finalizeExpiredAuthorization(scope, runId, { id: round.id, nextStep: round.nextStep, progress: round.progress })
+    }
+  }
+
+  async function finalizeExpiredAuthorization(
+    scope: TrustedScope,
+    runId: RunId,
+    round: { readonly id: string; readonly nextStep: string; readonly progress: { readonly checkpointRevision: number } }
+  ): Promise<void> {
+    if (closed || shutdown.signal.aborted) return
+    if (typeof deps.lifecycle.finalizeAuthorization !== 'function') return
+    const fresh = await readState(scope, runId)
+    if (fresh === undefined || closed || shutdown.signal.aborted) return
+    if (
+      fresh.status === 'completed' ||
+      fresh.status === 'failed' ||
+      fresh.status === 'cancelled' ||
+      fresh.cancelRequestedAt !== undefined ||
+      fresh.owner !== undefined
+    ) {
+      return
+    }
+    const latest = await deps.lifecycle.readAuthorizationState({ scope, runId })
+    if (!latest.ok || latest.value === null) return
+    const current = latest.value
+    if (current.id !== round.id || current.status !== 'closed' || current.closeReason !== 'deadline-expired') return
+    const finalized = await deps.lifecycle.finalizeAuthorization({
+      scope,
+      runId,
+      now: deps.clock.now(),
+      expectedProgress: { checkpointRevision: fresh.checkpointRevision, eventSequence: fresh.eventSequence },
+      ownerEpoch: fresh.ownerEpoch ?? 0,
+      pendingStep: round.nextStep,
+      round: { roundId: current.id, revision: current.revision, deadline: current.deadline },
+      trigger: 'deadline',
+    })
+    if (finalized.ok && finalized.value.kind === 'finalized') {
+      activeOwners.delete(runId)
+      activeOwnerScopes.delete(runId)
+      authorization.closeRunContexts(scope, runId)
+    }
+  }
+
   async function handoffNextWait(input: {
     readonly scope: TrustedScope
     readonly runId: RunId
@@ -1133,23 +1237,7 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
       if (state.openRound !== undefined) {
         const now = deps.clock.now()
         if (now >= state.openRound.deadline && state.openRound.status !== 'closed') {
-          await authorization.resolveDeadline({
-            scope,
-            commandId: `deadline_${runId}`,
-            runId,
-            round: { roundId: state.openRound.id, revision: state.openRound.revision, deadline: state.openRound.deadline },
-            now,
-            audit: {
-              action: 'authorization.deadline',
-              actorId: scope.subjectId,
-              at: now,
-              source: 'system',
-              reason: 'expired',
-              kind: 'authorization.deadline-expired',
-              roundId: state.openRound.id,
-              roundRevision: state.openRound.revision,
-            },
-          })
+          await settleExpiredAuthorization(scope, runId, state.openRound, `deadline_${runId}`)
           return
         }
       }
@@ -1195,23 +1283,7 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
         })
         if (!claimed.ok) {
           if (claimed.failure.kind === 'deadline-expired' && state.openRound !== undefined) {
-            await authorization.resolveDeadline({
-              scope,
-              commandId: `deadline_${runId}`,
-              runId,
-              round: { roundId: state.openRound.id, revision: state.openRound.revision, deadline: state.openRound.deadline },
-              now: deps.clock.now(),
-              audit: {
-                action: 'authorization.deadline',
-                actorId: scope.subjectId,
-                at: deps.clock.now(),
-                source: 'system',
-                reason: 'expired',
-                kind: 'authorization.deadline-expired',
-                roundId: state.openRound.id,
-                roundRevision: state.openRound.revision,
-              },
-            })
+            await settleExpiredAuthorization(scope, runId, state.openRound, `deadline_${runId}`)
           }
           return
         }
@@ -2277,23 +2349,7 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
         if (run.openRound !== undefined && run.openRound.status !== 'closed') {
           const now = deps.clock.now()
           if (now >= run.openRound.deadline) {
-            await authorization.resolveDeadline({
-              scope,
-              commandId: `recovery-deadline_${run.runId}`,
-              runId: run.runId,
-              round: { roundId: run.openRound.id, revision: run.openRound.revision, deadline: run.openRound.deadline },
-              now,
-              audit: {
-                action: 'authorization.deadline',
-                actorId: scope.subjectId,
-                at: now,
-                source: 'system',
-                reason: 'expired',
-                kind: 'authorization.deadline-expired',
-                roundId: run.openRound.id,
-                roundRevision: run.openRound.revision,
-              },
-            })
+            await settleExpiredAuthorization(scope, run.runId, run.openRound, `recovery-deadline_${run.runId}`)
             if (closed) return
             continue
           }
@@ -2388,6 +2444,17 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
         return { kind: 'invalid-precondition', message: failureMessage(result.failure) }
       }
       return { kind: 'ok', value: result.value }
+    },
+    async reauthorize(ctx, command) {
+      if (closed) return { kind: 'not-found', resource: 'run' }
+      if (!ctx.isCurrent()) return { kind: 'not-found', resource: 'run' }
+      return authorization.reauthorize(ctx, command)
+    },
+    async finalizeAuthorization(input) {
+      if (typeof deps.lifecycle.finalizeAuthorization !== 'function') {
+        return { ok: false, failure: { kind: 'invalid-precondition', message: 'authorization finalization is unavailable' } }
+      }
+      return deps.lifecycle.finalizeAuthorization(input)
     },
     async readCommitTurnReceipt(ctx, input) {
       if (closed || shutdown.signal.aborted || !ctx.isCurrent()) return { kind: 'not-found' }

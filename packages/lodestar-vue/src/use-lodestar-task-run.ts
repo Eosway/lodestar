@@ -78,6 +78,8 @@ interface ActiveSession {
   entries: SessionEntryView[]
   streamError?: LodestarUiError
   live: boolean
+  streamEnded: boolean
+  terminalPending?: boolean
   activeAttemptId?: string
   readonly retiredAttempts: Set<string>
   readonly takenOverToolCalls: Set<string>
@@ -242,6 +244,7 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
       lastAppliedSeq: 0,
       entries: [],
       live: false,
+      streamEnded: false,
       retiredAttempts: new Set<string>(),
       takenOverToolCalls: new Set<string>(),
       seenActions: { navigate: new Set<string>(), highlight: new Set<string>(), toast: new Set<string>() },
@@ -537,6 +540,24 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
     await syncEntries(myGeneration)
   }
 
+  const terminalReconciles = new Map<string, Promise<void>>()
+  const terminalReconciled = new Set<string>()
+  function scheduleTerminalReconcile(myGeneration: number, targetRunId: string): Promise<void> | undefined {
+    const key = `${myGeneration}:${targetRunId}`
+    if (terminalReconciled.has(key)) return undefined
+    const existing = terminalReconciles.get(key)
+    if (existing !== undefined) return existing
+    const promise: Promise<void> = (async () => {
+      if (stale(myGeneration)) return
+      await reconcileAfterFinish(myGeneration, targetRunId)
+      if (!stale(myGeneration)) terminalReconciled.add(key)
+    })().finally(() => {
+      terminalReconciles.delete(key)
+    })
+    terminalReconciles.set(key, promise)
+    return promise
+  }
+
   function applyPersistent(session: ActiveSession, event: RunEvent, live: boolean): void {
     if (session.cancelled || !session.committed || active !== session || session.runId !== runId.value) return
     // 持久事件只按自己的 seq 推进游标；重复事件不重复追加、不二次结算。
@@ -553,12 +574,17 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
           void refreshRunAuthority(session.generation, session.runId, false)
           break
         }
+        const previous = run.value
+        const { authorization: _ignoredAuthorization, cancelRequestedAt: _ignoredCancel, ...baseRun } = previous
+        void _ignoredAuthorization
+        void _ignoredCancel
         run.value = {
-          ...run.value,
+          ...baseRun,
           status: payload.status,
           waitingCount: payload.waitingCount,
           updatedAt: event.at,
           ...(payload.cancelRequestedAt === undefined ? {} : { cancelRequestedAt: payload.cancelRequestedAt }),
+          ...(payload.authorization === undefined ? {} : { authorization: payload.authorization }),
         }
         break
       }
@@ -578,8 +604,20 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
         // run.finished 是终态边界：该 run 未落定的瞬态气泡一律作废，其他 run 的气泡不受影响。
         clearStreamingForRun(session.runId)
         clearPendingToolCalls()
-        // SSE 只作触发信号；终态与跟随由 N4 权威确认。
-        void reconcileAfterFinish(session.generation, session.runId)
+        if (run.value !== undefined) {
+          const { authorization: _ignoredAuthorization, ...baseRun } = run.value
+          void _ignoredAuthorization
+          run.value = baseRun
+        }
+        session.terminalPending = true
+        const reconcileGeneration = session.generation
+        const reconcileRunId = session.runId
+        queueMicrotask(() => {
+          if (stale(reconcileGeneration)) return
+          const current = active
+          if (current === undefined || current.runId !== reconcileRunId) return
+          void scheduleTerminalReconcile(reconcileGeneration, reconcileRunId)
+        })
         break
       }
       case 'message.completed': {
@@ -689,7 +727,15 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
     for (const frame of deltas) applyDelta(session, frame)
     if (session.streamError !== undefined) {
       error.value = session.streamError
-      void reconcileAfterFinish(session.generation, session.runId)
+      session.streamEnded = true
+    }
+    if (
+      (session.terminalPending || run.value?.status === 'completed' || run.value?.status === 'failed' || run.value?.status === 'cancelled') &&
+      session.streamEnded
+    ) {
+      void scheduleTerminalReconcile(session.generation, session.runId)
+    } else if (session.streamError !== undefined) {
+      void scheduleTerminalReconcile(session.generation, session.runId)
     }
   }
 
@@ -705,9 +751,15 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
           session.live = false
           if (session.committed && active === session) clearPendingToolCalls()
         },
-        onStreamReady: () => {
+        onStreamReady: (ready) => {
           if (session.cancelled) return
-          session.live = true
+          session.live = ready.terminal ? false : true
+        },
+        onEnd: () => {
+          if (session.cancelled) return
+          session.live = false
+          session.streamEnded = true
+          if (session.committed) void scheduleTerminalReconcile(session.generation, targetRunId)
         },
         onCursorReady: (cursor) => {
           if (session.cancelled) return
@@ -743,8 +795,9 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
           return
         }
         if (active !== session || isAborted(caught)) return
+        session.streamEnded = true
         error.value = uiError(caught)
-        void reconcileAfterFinish(session.generation, targetRunId)
+        void scheduleTerminalReconcile(session.generation, targetRunId)
       })
   }
 

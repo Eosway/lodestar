@@ -10,3 +10,7 @@
 - 写类：`logInput` 与 `logOutput` 都必须为 `true`。
 
 缺 `logInput`（例如旧的 `"audit": {}`）在装载期即失败，issue 落在 `/audit/logInput`。no migration, direct replacement：把 `{}` 改成 `{ "logInput": true }` 或 `{ "logInput": false }` 即可，没有兼容层。
+
+## A04-4 authorization contract (unreleased)
+
+`RunView` / `RunStatusPayload` accept an optional public `authorization` projection with exactly `{ state, blockId, requestRevision, deadline }`; absent means no current public block or terminal. `ReauthorizeRequest` is exactly `{ blockId, requestRevision }`, `ReauthorizeResponse` exactly `{ runId, blockId, requestRevision, acceptedRevision, deadline }`, and `StreamReadyControl` exactly `{ v: 2, type: 'stream-ready', runId, throughSeq, terminal }`. New wire errors: 403 `authorization_revoked`, 503 `authorization_unavailable`, and 409 `run_not_resumable` / `stale_authorization_revision` / `reauthorization_not_required` / `authorization_context_lost` / `event_cursor_out_of_range`. Internal round, context, proof and grant fields never appear in these public shapes. See `packages/lodestar-vue/README.md` for the panel upgrade checklist.

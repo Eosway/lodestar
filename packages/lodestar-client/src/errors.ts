@@ -38,6 +38,13 @@ export const WIRE_ERROR_CODES = [
   'invalid_include_archived',
   'conversation_busy',
   'conversation_archived',
+  'run_not_resumable',
+  'stale_authorization_revision',
+  'reauthorization_not_required',
+  'authorization_context_lost',
+  'authorization_revoked',
+  'authorization_unavailable',
+  'event_cursor_out_of_range',
 ] as const
 
 export type WireErrorCode = (typeof WIRE_ERROR_CODES)[number]
@@ -114,6 +121,9 @@ export function errorForStatus(status: number, message: string, details?: unknow
                       ? 'INVALID_ARGUMENT'
                       : 'HTTP_ERROR')
   const specCode = (ERROR_CODES as readonly string[]).includes(code) ? (code as ErrorCode) : undefined
-  const retryable = bodyRetryable(details) ?? (specCode ? isRetryable(specCode) : status === 429 || status >= 500)
+  const retryable =
+    code === 'authorization_unavailable' || code === 'authorization_revoked'
+      ? false
+      : (bodyRetryable(details) ?? (specCode ? isRetryable(specCode) : status === 429 || status >= 500))
   return new LodestarError(code, message, { status, retryable, details })
 }

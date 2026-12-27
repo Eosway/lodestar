@@ -127,3 +127,58 @@ Vue 3 headless 绑定：只提供 `useLodestarTaskRun` 组合函数与类型面�
 - 提供：`useLodestarTaskRun`（一次跟踪一个 run、同会话恢复/接入、等待交互、历史与临时气泡投影、会话新建/改名/归档转发）及其类型面；不提供渲染组件、主题、完整聊天面板、会话列表状态管理、审批工作台或业务工具卡。
 - 不依赖也不绑定 Pinia/Router/业务 store；身份来源由应用通过 client 的 headers provider 提供（每次请求重读，空权限不发权限头，不发匿名请求）。
 - 本包不消费 N14 工具目录；不实现 `capabilities` / `toolTitle`，面板工具标题与目录渲染属于后续 `v40-post-panel`。完整接入用法属于 v0.4.1 的后续文档范围。
+
+## A04-4 公开续权、授权投影与五键 `stream-ready`（未发版）
+
+本包已对齐 A04-4 公共契约（`@eosway/lodestar-spec` / `@eosway/lodestar-client` 同批构建产物）。以下是供后续面板升级使用的逐项对照；本包本身仍不增加渲染组件，不新增 composable 方法，面板继续通过 `run`、`client` 和既有回调消费。
+
+### 旧入口/行为 → 新用法
+
+| 位置                                                     | 旧入口或旧行为                                                                 | 新用法                                                                                                                                                                                                                                                                                                                                                                                 | 兼容影响                                                                                                                                           |
+| -------------------------------------------------------- | ------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `RunView`（`task.run` / `getRun` / `getSnapshot().run`） | 没有授权投影；界面无法知道当前公开阻塞块                                       | 非终态且存在公开阻塞时出现 `run.authorization`：`{ state: 'required' \| 'accepted', blockId, requestRevision, deadline }`；无当前块或终态时省略。`required` 用当前 `blockId/requestRevision` 调客户端续权；`accepted` 只读展示已接纳修订，执行前仍由服务端另验当前性                                                                                                                   | 新增可选字段；旧快照/事件没有该字段仍合法，缺少即清旧值；不得从 `blockId` 推导内部 round/context/凭据                                              |
+| `run.status` 持久事件（Vue 内部投影，也供直接消费者）    | `payload` 只有 `status`、`waitingCount`、可选 `cancelRequestedAt`              | 可带同形 `payload.authorization`（精确四字段）；Vue 收到事件后替换当前 `run.authorization`，事件省略该键时移除旧值；`run.finished` 时清空授权投影并保留 `failure`（如 `AUTHORIZATION_REVOKED` / `AUTHORIZATION_TIMEOUT` / `OPERATION_OUTCOME_UNKNOWN`）                                                                                                                                | 旧事件载荷仍可消费；新字段不得混入内部轮 ID、`contextRef`、`proof_*` 或授予字段                                                                    |
+| `stream-ready` 控制帧（`@eosway/lodestar-client`）       | 仅 3 键 `{v:2,type:'stream-ready',runId}`；`onStreamReady()` 无参数            | 严格 5 键：`{v:2,type:'stream-ready',runId,throughSeq,terminal}`；`onStreamReady({throughSeq,terminal})` 透传本次固定窗口元数据；缺/多/错键、顺序或水位不符记 `invalid_stream_control` 且不打开 live                                                                                                                                                                                   | 旧 3 键帧会被判非法，不再触发实时导航/回调；调用方回调可写 `onStreamReady: (ready) => ...`，旧零参函数运行时仍可忽略参数，但 TypeScript 类型已更新 |
+| `onEnd`（`@eosway/lodestar-client`）                     | `onEnd()` 无参数；服务端 EOF 的终局判定较宽松                                  | `onEnd({lastEventSeq, terminal:true})` 每订阅最多一次；只有合法 `ready` 后见 `run.finished`，或 `terminal:true` 的 ready 且游标覆盖 `throughSeq` 才算正常结束；缺合法 ready 的提前 EOF 属可重试中断；跳号/错 Run/非法持久帧抛不可重试 `STREAM_ERROR`                                                                                                                                   | 旧零参回调可忽略新参数；依赖「提前 EOF 当正常结束」的调用方需改为处理重连或 `reconcile()`                                                          |
+| SDK 重连与错误                                           | `503` 所有分支都按可重试 5xx；持久帧跳号可能静默丢弃                           | 503 `authorization_unavailable` 显式 `retryable:false`；`authorization_revoked` 403、`run_not_resumable`/`stale_authorization_revision`/`reauthorization_not_required`/`authorization_context_lost`/`event_cursor_out_of_range` 409 均不自动重试；连接预算内才重试网络错误、提前 EOF 与可重试 429/5xx                                                                                  | 面板应刷新可信快照后显式重连续权或读取已提交终局；Vue 在 SDK 隐式重试期间不再另开定时器                                                            |
+| Vue 终局收尾与去重                                       | `run.finished` 到达即立即跑 N4/N9 核对，可能与 `onEnd`/错误收尾重复触发 follow | 应用 `run.finished` 先清预览并记终局；同一 `(generation, runId)` 的 `run.finished`、终局流尾 `onEnd` 与失败收尾合并为一次持久核对（`getRun` + N9 同步），follow 仍按原键单飞；连接失败只写 `error`/触发核对，不伪造业务终局                                                                                                                                                            | 旧场景下 N4/N9 可能少一次重复调用，终态值不变；不要把 `ready.terminal` 当作终局来合成答复或 `RunView`                                              |
+| 续权请求入口                                             | 旧 Vue 包只再导出 client contract，无公开续权方法                              | 新类型与请求方法经同一构建产物转出：`import { createLodestarClient, useLodestarTaskRun, type RunAuthorizationView, type ReauthorizeRequest, type ReauthorizeResponse, type ReauthorizeRunOptions, type StreamReadyControl } from '@eosway/lodestar-vue'`；面板用 `client.reauthorizeRun(runId, {blockId, requestRevision}, {idempotencyKey})`，或从 `task.client` 调用，必须带新幂等键 | 旧入口保留；`reauthorizeRun` 只在服务端治理装配提供上下文/执行权威时可用，普通适配器认证后返回同形 404 `run_not_found`；不得把 202 当成已执行      |
+
+### 导入与最小用法示例
+
+```ts
+import {
+  createLodestarClient,
+  useLodestarTaskRun,
+  type RunAuthorizationView,
+  type ReauthorizeRequest,
+  type ReauthorizeResponse,
+  type ReauthorizeRunOptions,
+  type StreamReadyControl,
+} from '@eosway/lodestar-vue'
+
+const client = createLodestarClient({ baseUrl: 'https://lodestar.example', headers })
+const task = useLodestarTaskRun(client, {
+  onNavigate: (view) => router.push(view.route),
+})
+
+// 展示公开授权投影（终态或无块时 run.authorization 为 undefined）
+const auth: RunAuthorizationView | undefined = task.run.value?.authorization
+if (auth?.state === 'required') {
+  const request: ReauthorizeRequest = { blockId: auth.blockId, requestRevision: auth.requestRevision }
+  const options: ReauthorizeRunOptions = { idempotencyKey: `reauth-${auth.blockId}-${auth.requestRevision}` }
+  const accepted: ReauthorizeResponse | undefined = await task.client.reauthorizeRun(task.runId.value!, request, options)
+  // 之后以 N4/N5 快照和 run.status 的 authorization 投影为准，不本地重造终局
+  void accepted
+}
+
+// 直接消费 SDK 时，stream-ready 元数据与结束信息形状：
+const readyExample: StreamReadyControl = { v: 2, type: 'stream-ready', runId: 'run_1', throughSeq: 0, terminal: false }
+void readyExample
+```
+
+### 升级验证（按实际 `source` / `dist` 核对）
+
+1. 构建与类型：`pnpm --filter @eosway/lodestar-client run build && pnpm --filter @eosway/lodestar-vue run build`；确认 `packages/lodestar-client/dist/types.d.ts` 导出 `RunAuthorizationView`、`ReauthorizeRequest`、`ReauthorizeResponse`、`ReauthorizeRunOptions`、`StreamReadyControl`，`packages/lodestar-vue/dist/index.d.ts` 继续通过 `export * from '@eosway/lodestar-client/contract'` 转出同一组类型，`useLodestarTaskRun` 返回值与旧字段保持一致。
+2. 测试：`pnpm --filter @eosway/lodestar-client run test:unit`、`pnpm --filter @eosway/lodestar-vue run test:unit`、`pnpm --filter @eosway/lodestar-vue run test:integration`；本仓库已覆盖严格五键 ready、跳号 `STREAM_ERROR`、`authorization_unavailable` 不重试、Vue `run.status` 授权投影与 `run.finished` 清空。
+3. 面板升级核对：确认旧代码不再假设 3 键 ready 或 `onEnd()` 无参；所有终局展示只读 `run.status` / `run.finished` / `RunView`；`run.authorization` 只展示公开四字段，不读取内部 round、`contextRef`、凭据或 proof；`reauthorizeRun` 失败（409/403/503）保留当前等待界面或读取已提交终局，不把失败写成成功。

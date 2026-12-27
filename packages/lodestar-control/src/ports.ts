@@ -38,6 +38,46 @@ export interface ExecutionInstancePort {
   isActive(instanceId: string): Promise<boolean>
 }
 
+/** A04-4 private host execution authority; never exposed to HTTP/SDK clients. */
+export interface RunExecutionAuthorizationBinding {
+  readonly scope: TrustedScope
+  readonly runId: RunId
+  readonly roundId: string
+  readonly requestRevision: number
+  readonly pendingStep: string
+  readonly checkpointRevision: number
+}
+
+export type RunExecutionAuthorizationDecision =
+  | {
+      readonly outcome: 'granted'
+      readonly scope: TrustedScope
+      readonly runId: RunId
+      readonly roundId: string
+      readonly requestRevision: number
+      readonly pendingStep: string
+      readonly checkpointRevision: number
+      readonly proofRef: ProofRef
+      readonly grantValidUntil: EpochMillis
+    }
+  | {
+      readonly outcome: 'revoked'
+      readonly scope: TrustedScope
+      readonly runId: RunId
+      readonly reason?: string
+      readonly roundId?: string
+      readonly requestRevision?: number
+      readonly pendingStep?: string
+      readonly checkpointRevision?: number
+      readonly proofRef?: ProofRef
+      readonly validUntil?: EpochMillis
+    }
+  | { readonly outcome: 'unavailable'; readonly scope: TrustedScope; readonly runId: RunId; readonly reason?: string }
+
+export interface RunExecutionAuthorityPort {
+  authorizeRunExecution(input: RunExecutionAuthorizationBinding & { readonly now: EpochMillis }): Promise<RunExecutionAuthorizationDecision>
+}
+
 export interface CommittedNotification {
   readonly scope: TrustedScope
   readonly conversationId?: ConversationId

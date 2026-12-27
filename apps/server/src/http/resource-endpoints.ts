@@ -11,6 +11,7 @@ import type {
   InputSubmissionView,
   OperationView,
   RenameConversationResponse,
+  ReauthorizeResponse,
   RunSnapshot,
   RunView,
   SessionEntryView,
@@ -74,6 +75,8 @@ export type WireError =
       readonly status: 400 | 409 | 413
       readonly body: { readonly error: WaitWireErrorCode | 'invalid_after'; readonly details?: unknown }
     }
+  | { readonly status: 403; readonly body: { readonly error: 'authorization_revoked' } }
+  | { readonly status: 503; readonly body: { readonly error: 'authorization_unavailable' } }
   | { readonly status: 500; readonly body: { readonly code: 'INTERNAL'; readonly message: 'internal error' } }
 
 export type SendCheck = {
@@ -95,6 +98,7 @@ export type MalformedTarget =
   | { readonly kind: 'conversation-patch'; readonly conversationId: string }
   | { readonly kind: 'wait-input' | 'wait-decision'; readonly runId: string; readonly waitId: string }
   | { readonly kind: 'run-cancel'; readonly runId: string }
+  | { readonly kind: 'run-reauthorize'; readonly runId: string }
 
 export function malformedTargetFromRequest(request: FastifyRequest): MalformedTarget {
   const rawUrl = request.raw.url ?? ''
@@ -114,6 +118,7 @@ export function malformedTargetFromRequest(request: FastifyRequest): MalformedTa
       return { kind: segments[4] === 'input' ? 'wait-input' : 'wait-decision', runId: segments[1], waitId: segments[3] }
     }
     if (segments[2] === 'cancel' && segments[3] === undefined) return { kind: 'run-cancel', runId: segments[1] }
+    if (segments[2] === 'reauthorize' && segments[3] === undefined) return { kind: 'run-reauthorize', runId: segments[1] }
   }
   if (segments[0] === 'conversations' && segments[1] !== undefined && segments[2] === undefined && request.method === 'PATCH') {
     return { kind: 'conversation-patch', conversationId: segments[1] }
@@ -173,9 +178,10 @@ export interface ResourceEndpoints {
   ): Promise<HttpResult<InputSubmissionView, 200 | 201>>
   decideWait(ctx: RequestContext, id: string, waitId: string, body: unknown): Promise<HttpResult<DecisionView, 200 | 201>>
   cancelRun(ctx: RequestContext, id: string, body: unknown): Promise<HttpResult<import('@eosway/lodestar-spec').CancelRunResponse, 202>>
+  reauthorize(ctx: RequestContext, id: string, body: unknown, idempotencyHeader: unknown): Promise<HttpResult<ReauthorizeResponse, 202>>
   listCapabilities(ctx: RequestContext): Promise<HttpResult<CapabilitiesCatalogView, 200>>
   checkEventStream(ctx: RequestContext, id: string): Promise<HttpResult<StreamAccess, 200>>
-  readRunEvents(ctx: RequestContext, access: StreamAccess, query: unknown): Promise<HttpResult<StreamWindow, 200>>
+  readRunEvents(ctx: RequestContext, access: StreamAccess, query: unknown, options?: { readonly reuseLease?: boolean }): Promise<HttpResult<StreamWindow, 200>>
   authorizeEventDelivery(ctx: RequestContext, access: StreamAccess, frame: EventDelivery): Promise<StreamDeliveryResult>
 }
 
@@ -195,6 +201,7 @@ export type GovernedHttpCapabilities = Readonly<
     | 'inspectWaitInput'
     | 'inspectWaitDecision'
     | 'inspectRunCancel'
+    | 'authorizeRunReauthorize'
     | 'authorizeCapabilities'
     | 'checkEventStream'
     | 'readRunEvents'
@@ -245,6 +252,15 @@ export interface GovernedHttpLifecycleCommands {
     ctx: TrustedResourceRequest,
     input: { readonly runId: string; readonly commandId: string }
   ): Promise<GovernedCommandResult<import('@eosway/lodestar-spec').CancelRunResponse>>
+  reauthorizeRun(
+    ctx: TrustedResourceRequest,
+    input: { readonly runId: string; readonly blockId: string; readonly requestRevision: number; readonly commandId: string }
+  ): Promise<
+    | { readonly kind: 'ok'; readonly value: ReauthorizeResponse; readonly wakeScheduler?: boolean }
+    | GovernedCommandFailure
+    | { readonly kind: 'authorization-revoked' }
+    | { readonly kind: 'authorization-unavailable' }
+  >
 }
 
 export type ResolveGovernedHttpRequest = (
@@ -459,6 +475,26 @@ function projectRun(row: RunProjectionRow, conversationId: ConversationId, waiti
   }
   if (status === 'failed' && failure === undefined) failProjection('run.failure')
   if (status !== 'failed' && failure !== undefined) failProjection('run.failure')
+  const rawAuthorization = readField(row, 'authorization_json')
+  let authorization: import('@eosway/lodestar-spec').RunAuthorizationView | undefined
+  if (rawAuthorization !== undefined && rawAuthorization !== null) {
+    if (typeof rawAuthorization !== 'string') failProjection('run.authorization')
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(rawAuthorization) as unknown
+    } catch {
+      failProjection('run.authorization')
+    }
+    if (!isPlainRecord(parsed)) failProjection('run.authorization')
+    checkKeys(parsed, ['state', 'blockId', 'requestRevision', 'deadline'], ['state', 'blockId', 'requestRevision', 'deadline'], 'run.authorization')
+    if (parsed.state !== 'required' && parsed.state !== 'accepted') failProjection('run.authorization.state')
+    if (typeof parsed.blockId !== 'string' || !/^blk_[0-9a-f]{32}$/.test(parsed.blockId)) failProjection('run.authorization.blockId')
+    if (typeof parsed.requestRevision !== 'number' || !Number.isSafeInteger(parsed.requestRevision) || parsed.requestRevision < 1)
+      failProjection('run.authorization.requestRevision')
+    if (typeof parsed.deadline !== 'string' || Number.isNaN(Date.parse(parsed.deadline))) failProjection('run.authorization.deadline')
+    if (status === 'completed' || status === 'failed' || status === 'cancelled') failProjection('run.authorization')
+    authorization = parsed as unknown as import('@eosway/lodestar-spec').RunAuthorizationView
+  }
   return {
     id: requiredString(row, 'id'),
     conversationId,
@@ -473,6 +509,7 @@ function projectRun(row: RunProjectionRow, conversationId: ConversationId, waiti
     ...(status === 'completed' && answer !== undefined ? { answer } : {}),
     ...(failure === undefined ? {} : { failure }),
     ...(cancelRequestedAt === undefined ? {} : { cancelRequestedAt }),
+    ...(authorization === undefined ? {} : { authorization }),
   }
 }
 
@@ -713,14 +750,35 @@ function validateSubmissionShape(value: unknown): void {
 function validateEventPayload(type: string, payload: unknown): void {
   if (!isPlainRecord(payload)) failProjection('event.payload')
   switch (type) {
-    case 'run.status':
-      checkKeys(payload, ['status', 'waitingCount'], ['status', 'waitingCount', 'cancelRequestedAt'], 'payload')
+    case 'run.status': {
+      checkKeys(payload, ['status', 'waitingCount'], ['status', 'waitingCount', 'cancelRequestedAt', 'authorization'], 'payload')
       if (payload.status !== 'queued' && payload.status !== 'running' && payload.status !== 'waiting') failProjection('payload.status')
       if (typeof payload.waitingCount !== 'number' || !Number.isSafeInteger(payload.waitingCount) || payload.waitingCount < 0)
         failProjection('payload.waitingCount')
       if (payload.cancelRequestedAt !== undefined && (typeof payload.cancelRequestedAt !== 'string' || Number.isNaN(Date.parse(payload.cancelRequestedAt))))
         failProjection('payload.cancelRequestedAt')
+      if (payload.authorization !== undefined) {
+        if (!isPlainRecord(payload.authorization)) failProjection('payload.authorization')
+        checkKeys(
+          payload.authorization,
+          ['state', 'blockId', 'requestRevision', 'deadline'],
+          ['state', 'blockId', 'requestRevision', 'deadline'],
+          'payload.authorization'
+        )
+        if (payload.authorization.state !== 'required' && payload.authorization.state !== 'accepted') failProjection('payload.authorization.state')
+        if (typeof payload.authorization.blockId !== 'string' || !/^blk_[0-9a-f]{32}$/.test(payload.authorization.blockId))
+          failProjection('payload.authorization.blockId')
+        if (
+          typeof payload.authorization.requestRevision !== 'number' ||
+          !Number.isSafeInteger(payload.authorization.requestRevision) ||
+          payload.authorization.requestRevision < 1
+        )
+          failProjection('payload.authorization.requestRevision')
+        if (typeof payload.authorization.deadline !== 'string' || Number.isNaN(Date.parse(payload.authorization.deadline)))
+          failProjection('payload.authorization.deadline')
+      }
       return
+    }
     case 'run.finished':
       checkKeys(payload, ['status'], ['status', 'answer', 'failure', 'cancelRequestedAt'], 'payload')
       if (payload.status !== 'completed' && payload.status !== 'failed' && payload.status !== 'cancelled') failProjection('payload.status')
@@ -1210,6 +1268,8 @@ export function createGovernedResourceEndpoints(deps: GovernedResourceEndpointDe
   const governanceFailure = (failure: unknown, fallback: MissingResource): HttpResult<never, never> => {
     if (failure instanceof WaitServiceError) return waitServiceErrorResult(failure)
     if (typeof failure === 'object' && failure !== null && 'kind' in failure) {
+      const kind = (failure as { readonly kind: string }).kind
+      if (kind === 'cursor-out-of-range') return { kind: 'error', status: 409, body: { error: 'event_cursor_out_of_range' } }
       return mapApplicationFailure(failure as { readonly kind: string }, fallback)
     }
     return internalError()
@@ -1269,6 +1329,11 @@ export function createGovernedResourceEndpoints(deps: GovernedResourceEndpointDe
         if (target.kind === 'wait-decision') {
           const result = await caps.inspectWaitDecision(trusted, target.runId, target.waitId)
           if (result.kind !== 'ok') return fail(result, result.kind === 'not-found' ? result.resource : 'run')
+          return { kind: 'ok', status: 200, body: true }
+        }
+        if (target.kind === 'run-reauthorize') {
+          const result = await caps.authorizeRunReauthorize(trusted, target.runId)
+          if (result.kind !== 'ok') return fail(result, 'run')
           return { kind: 'ok', status: 200, body: true }
         }
         const result = await caps.inspectRunCancel(trusted, target.runId)
@@ -1649,6 +1714,51 @@ export function createGovernedResourceEndpoints(deps: GovernedResourceEndpointDe
       }
     },
 
+    async reauthorize(ctx, id, body, idempotencyHeader) {
+      const trusted = resource(ctx)
+      if (trusted === undefined) return { kind: 'error', status: 404, body: { error: 'run_not_found' } }
+      try {
+        const inspect = await caps.authorizeRunReauthorize(trusted, id)
+        if (inspect.kind !== 'ok') return governanceFailure(inspect, 'run') as HttpResult<ReauthorizeResponse, 202>
+        const key = parseSharedIdempotencyHeader(idempotencyHeader)
+        if (key === undefined || !validIdempotencyKey(key)) throw new WaitServiceError('invalid_idempotency_key', 400)
+        if (typeof body !== 'object' || body === null || Array.isArray(body)) throw new WaitServiceError('invalid_input', 400)
+        const obj = body as Record<string, unknown>
+        const keys = Object.keys(obj)
+        if (keys.length !== 2 || !keys.includes('blockId') || !keys.includes('requestRevision')) {
+          throw new WaitServiceError('invalid_input', 400)
+        }
+        if (typeof obj.blockId !== 'string' || !/^blk_[0-9a-f]{32}$/.test(obj.blockId)) throw new WaitServiceError('invalid_input', 400)
+        if (typeof obj.requestRevision !== 'number' || !Number.isSafeInteger(obj.requestRevision) || obj.requestRevision < 1) {
+          throw new WaitServiceError('invalid_input', 400)
+        }
+        const commands = caps.lifecycleCommands
+        if (commands === undefined) return { kind: 'error', status: 404, body: { error: 'run_not_found' } }
+        const result = await commands.reauthorizeRun(trusted, {
+          runId: id,
+          blockId: obj.blockId,
+          requestRevision: obj.requestRevision,
+          commandId: key,
+        })
+        if (result.kind === 'authorization-revoked') return { kind: 'error', status: 403, body: { error: 'authorization_revoked' } }
+        if (result.kind === 'authorization-unavailable') return { kind: 'error', status: 503, body: { error: 'authorization_unavailable' } }
+        if (result.kind !== 'ok') {
+          return commandFailure(result, 'run', result.kind === 'not-found' ? result.resource : 'run') as HttpResult<ReauthorizeResponse, 202>
+        }
+        const response = result.value
+        const check = sendCheck(inspect.lease, 'run')
+        return {
+          kind: 'ok',
+          status: 202,
+          body: response,
+          ...(result.wakeScheduler === true && check.isCurrent() ? {} : {}),
+          sendCheck: check,
+        }
+      } catch (error) {
+        return governanceFailure(error, 'run') as HttpResult<ReauthorizeResponse, 202>
+      }
+    },
+
     async listCapabilities(ctx) {
       const trusted = resource(ctx)
       if (trusted === undefined) return { kind: 'error', status: 401, body: { ['error']: 'missing_identity' } }
@@ -1673,7 +1783,7 @@ export function createGovernedResourceEndpoints(deps: GovernedResourceEndpointDe
       }
     },
 
-    async readRunEvents(ctx, access, query) {
+    async readRunEvents(ctx, access, query, options) {
       const trusted = resource(ctx)
       if (trusted === undefined) return { kind: 'error', status: 401, body: { ['error']: 'missing_identity' } }
       try {
@@ -1687,6 +1797,7 @@ export function createGovernedResourceEndpoints(deps: GovernedResourceEndpointDe
           afterSequence,
           limit,
           ...(throughSequence === undefined ? {} : { throughSequence }),
+          ...(options?.reuseLease === true ? { reuseLease: true } : {}),
         })
         if (result.kind !== 'ok') return governanceFailure(result, 'run') as HttpResult<StreamWindow, 200>
         const projection = mapper.runEvents(access.access.runId, result.value)

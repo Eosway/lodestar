@@ -10,7 +10,7 @@ import type {
   TrustedScope,
 } from './facts.js'
 import type { AuthorizationPersistence } from './persistence.js'
-import type { AuthorityDecision, AuthorityPort, AuthorityRequest, ClockPort } from './ports.js'
+import type { AuthorityDecision, AuthorityPort, AuthorityRequest, ClockPort, RunExecutionAuthorityPort, RunExecutionAuthorizationDecision } from './ports.js'
 import { encodeTargetSegment, type TrustedResourceRequest } from './resource-access.js'
 import { localId } from './lifecycle.js'
 
@@ -88,7 +88,39 @@ export interface ResumeAuthorizationCommand {
   readonly roundId: string
   readonly requestRevision: number
   readonly commandId: CommandId
+  readonly publicResume?: { readonly blockId: string; readonly requestRevision: number }
+  readonly grant?: { readonly proofRef: string; readonly validUntil: number }
 }
+
+export interface ReauthorizeCommand {
+  readonly runId: RunId
+  readonly blockId: string
+  readonly requestRevision: number
+  readonly commandId: CommandId
+}
+
+export type ReauthorizeOutcome =
+  | {
+      readonly kind: 'accepted'
+      readonly value: {
+        readonly runId: RunId
+        readonly blockId: string
+        readonly requestRevision: number
+        readonly acceptedRevision: number
+        readonly deadline: string
+        readonly contextRef: string
+      }
+      readonly wakeScheduler: boolean
+    }
+  | { readonly kind: 'not-found'; readonly resource: 'run' }
+  | {
+      readonly kind: 'conflict'
+      readonly code:
+        'run_not_resumable' | 'idempotency_key_conflict' | 'stale_authorization_revision' | 'reauthorization_not_required' | 'authorization_context_lost'
+    }
+  | { readonly kind: 'authorization_revoked' }
+  | { readonly kind: 'authorization_unavailable' }
+  | { readonly kind: 'internal' }
 
 const RESUME_FIELDS = ['command.roundId', 'command.requestRevision', 'reply.runId', 'reply.roundId', 'reply.acceptedRevision', 'reply.deadline'] as const
 
@@ -304,6 +336,7 @@ export interface LifecycleAuthorization {
     ctx: TrustedResourceRequest,
     command: ResumeAuthorizationCommand
   ): Promise<PersistenceResult<AuthorizationResumeReceipt> | { readonly ok: false; readonly failure: { readonly kind: string; readonly message: string } }>
+  reauthorize(ctx: TrustedResourceRequest, command: ReauthorizeCommand): Promise<ReauthorizeOutcome>
   ledger: ResumeContextLedger
   closeRunContexts(scope: TrustedScope, runId?: RunId): void
 }
@@ -315,8 +348,45 @@ export function createLifecycleAuthorization(deps: {
   readonly authorization: AuthorizationPersistence
   readonly lifecycle: import('./persistence.js').LifecyclePersistence
   readonly ledger?: ResumeContextLedger
+  readonly executionAuthority?: RunExecutionAuthorityPort
 }): LifecycleAuthorization {
   const ledger = deps.ledger ?? createResumeContextLedger()
+  async function maybeFinalizeRevoked(
+    state: import('./facts.js').LifecycleRunState,
+    decision: Extract<RunExecutionAuthorizationDecision, { outcome: 'revoked' }>,
+    round: { readonly id: string; readonly revision: number; readonly deadline: number; readonly nextStep: string }
+  ): Promise<void> {
+    if (typeof deps.lifecycle.finalizeAuthorization !== 'function') return
+    if (
+      decision.proofRef === undefined ||
+      typeof decision.proofRef !== 'string' ||
+      decision.proofRef.length === 0 ||
+      typeof decision.validUntil !== 'number' ||
+      !Number.isSafeInteger(decision.validUntil) ||
+      deps.clock.now() >= decision.validUntil ||
+      decision.scope.subjectId !== state.scope.subjectId ||
+      decision.scope.domainId !== state.scope.domainId ||
+      decision.runId !== state.runId ||
+      decision.roundId !== round.id ||
+      decision.requestRevision !== round.revision ||
+      decision.pendingStep !== round.nextStep ||
+      decision.checkpointRevision !== state.checkpointRevision
+    ) {
+      return
+    }
+    await deps.lifecycle.finalizeAuthorization({
+      scope: state.scope,
+      runId: state.runId,
+      now: deps.clock.now(),
+      expectedProgress: { checkpointRevision: state.checkpointRevision, eventSequence: state.eventSequence },
+      ownerEpoch: state.ownerEpoch ?? 0,
+      pendingStep: round.nextStep,
+      round: { roundId: round.id, revision: round.revision, deadline: round.deadline },
+      trigger: 'revoked',
+      proofRef: decision.proofRef,
+      proofValidUntil: decision.validUntil,
+    })
+  }
   return {
     ledger,
     recordBlock: (input) => deps.authorization.recordAuthorizationBlock(input),
@@ -398,10 +468,11 @@ export function createLifecycleAuthorization(deps: {
         runId: command.runId,
         round: { roundId: command.roundId, revision: command.requestRevision, deadline: round.deadline },
         acceptedRevision: command.requestRevision + 1,
-        grant: { proofRef: proof.proofRef, validUntil: proof.validUntil },
+        grant: command.grant ?? { proofRef: proof.proofRef, validUntil: proof.validUntil },
         contextRef: matchingContext.contextRef,
         contextValidUntil: matchingContext.validUntil,
         now: commitNow,
+        ...(command.publicResume === undefined ? {} : { publicResume: command.publicResume }),
         audit: {
           action: 'authorization.resume',
           actorId: ctx.scope.subjectId,
@@ -415,6 +486,188 @@ export function createLifecycleAuthorization(deps: {
       })
       if (!result.ok) return result
       return result
+    },
+    async reauthorize(ctx, command) {
+      if (!ctx.isCurrent()) return { kind: 'not-found', resource: 'run' }
+      const now = deps.clock.now()
+      const stateResult = await deps.lifecycle.readLifecycleRunState({ scope: ctx.scope, runId: command.runId })
+      if (!stateResult.ok) {
+        return stateResult.failure.kind === 'not-found' ? { kind: 'not-found', resource: 'run' } : { kind: 'internal' }
+      }
+      const state = stateResult.value
+      const latestResult = await deps.lifecycle.readAuthorizationState({ scope: ctx.scope, runId: command.runId })
+      if (!latestResult.ok) return { kind: 'internal' }
+      const latest = latestResult.value
+      if (state.status === 'completed' || state.status === 'failed' || state.status === 'cancelled' || state.cancelRequestedAt !== undefined) {
+        return { kind: 'conflict', code: 'run_not_resumable' }
+      }
+      const openRound = state.openRound
+      if (openRound === undefined) {
+        if (latest !== null && latest.status === 'closed' && latest.progress.checkpointRevision === state.checkpointRevision) {
+          return { kind: 'conflict', code: 'run_not_resumable' }
+        }
+        return { kind: 'conflict', code: 'reauthorization_not_required' }
+      }
+      if (now >= openRound.deadline) return { kind: 'conflict', code: 'run_not_resumable' }
+      const existingResult =
+        typeof deps.lifecycle.readAuthorizationResumeReceipt === 'function'
+          ? await deps.lifecycle.readAuthorizationResumeReceipt({
+              scope: ctx.scope,
+              runId: command.runId,
+              commandId: command.commandId,
+            })
+          : { ok: true as const, value: null }
+      if (!existingResult.ok) return { kind: 'internal' }
+      if (existingResult.value !== null) {
+        const existing = existingResult.value
+        const publicMeta = existing.publicResume
+        if (
+          publicMeta === undefined ||
+          publicMeta.runId !== command.runId ||
+          publicMeta.blockId !== command.blockId ||
+          publicMeta.requestRevision !== command.requestRevision
+        ) {
+          return { kind: 'conflict', code: 'idempotency_key_conflict' }
+        }
+        if (
+          latest === null ||
+          latest.id !== existing.roundId ||
+          latest.status === 'closed' ||
+          latest.blockId !== command.blockId ||
+          latest.revision !== existing.acceptedRevision
+        ) {
+          return { kind: 'conflict', code: 'authorization_context_lost' }
+        }
+        const context = ledger.read(existing.contextRef)
+        if (
+          context === undefined ||
+          context.revoked ||
+          context.scope.subjectId !== ctx.scope.subjectId ||
+          context.scope.domainId !== ctx.scope.domainId ||
+          context.runId !== command.runId ||
+          context.roundId !== existing.roundId ||
+          context.requestRevision !== command.requestRevision ||
+          now >= context.validUntil
+        ) {
+          return { kind: 'conflict', code: 'authorization_context_lost' }
+        }
+        if (deps.executionAuthority === undefined) return { kind: 'authorization_unavailable' }
+        const decision = await deps.executionAuthority.authorizeRunExecution({
+          scope: ctx.scope,
+          runId: command.runId,
+          roundId: openRound.id,
+          requestRevision: command.requestRevision,
+          pendingStep: openRound.nextStep,
+          checkpointRevision: state.checkpointRevision,
+          now,
+        })
+        if (decision.outcome === 'revoked') {
+          await maybeFinalizeRevoked(state, decision, openRound)
+          return { kind: 'conflict', code: 'authorization_context_lost' }
+        }
+        if (decision.outcome !== 'granted') return { kind: 'authorization_unavailable' }
+        if (
+          decision.scope.subjectId !== ctx.scope.subjectId ||
+          decision.scope.domainId !== ctx.scope.domainId ||
+          decision.runId !== command.runId ||
+          decision.roundId !== openRound.id ||
+          decision.requestRevision !== command.requestRevision ||
+          decision.pendingStep !== openRound.nextStep ||
+          decision.checkpointRevision !== state.checkpointRevision ||
+          now >= decision.grantValidUntil
+        ) {
+          return { kind: 'authorization_unavailable' }
+        }
+        const resumed = await this.resume(ctx, {
+          runId: command.runId,
+          roundId: existing.roundId,
+          requestRevision: command.requestRevision,
+          commandId: command.commandId,
+          publicResume: { blockId: command.blockId, requestRevision: command.requestRevision },
+          grant: { proofRef: decision.proofRef, validUntil: decision.grantValidUntil },
+        })
+        if (!resumed.ok) {
+          if (resumed.failure.kind === 'not-found') return { kind: 'not-found', resource: 'run' }
+          return { kind: 'internal' }
+        }
+        return {
+          kind: 'accepted',
+          value: {
+            runId: command.runId,
+            blockId: command.blockId,
+            requestRevision: command.requestRevision,
+            acceptedRevision: resumed.value.acceptedRevision,
+            deadline: new Date(resumed.value.deadline).toISOString(),
+            contextRef: existing.contextRef,
+          },
+          wakeScheduler: false,
+        }
+      }
+      if (openRound.status !== 'open') return { kind: 'conflict', code: 'reauthorization_not_required' }
+      if (openRound.blockId !== command.blockId || openRound.revision !== command.requestRevision) {
+        return { kind: 'conflict', code: 'stale_authorization_revision' }
+      }
+      if (deps.executionAuthority === undefined) return { kind: 'authorization_unavailable' }
+      const decision: RunExecutionAuthorizationDecision = await deps.executionAuthority.authorizeRunExecution({
+        scope: ctx.scope,
+        runId: command.runId,
+        roundId: openRound.id,
+        requestRevision: openRound.revision,
+        pendingStep: openRound.nextStep,
+        checkpointRevision: state.checkpointRevision,
+        now,
+      })
+      if (decision.outcome === 'revoked') {
+        await maybeFinalizeRevoked(state, decision, openRound)
+        return { kind: 'authorization_revoked' }
+      }
+      if (decision.outcome !== 'granted') return { kind: 'authorization_unavailable' }
+      if (
+        decision.scope.subjectId !== ctx.scope.subjectId ||
+        decision.scope.domainId !== ctx.scope.domainId ||
+        decision.runId !== command.runId ||
+        decision.roundId !== openRound.id ||
+        decision.requestRevision !== openRound.revision ||
+        decision.pendingStep !== openRound.nextStep ||
+        decision.checkpointRevision !== state.checkpointRevision
+      ) {
+        return { kind: 'authorization_unavailable' }
+      }
+      const commitNow = deps.clock.now()
+      const contextValidUntil = Math.min(openRound.deadline, decision.grantValidUntil)
+      if (commitNow >= contextValidUntil) return { kind: 'authorization_unavailable' }
+      const minted = ledger.mint({
+        scope: ctx.scope,
+        runId: command.runId,
+        roundId: openRound.id,
+        requestRevision: openRound.revision,
+        validUntil: contextValidUntil,
+      })
+      const resumed = await this.resume(ctx, {
+        runId: command.runId,
+        roundId: openRound.id,
+        requestRevision: openRound.revision,
+        commandId: command.commandId,
+        publicResume: { blockId: command.blockId, requestRevision: command.requestRevision },
+        grant: { proofRef: decision.proofRef, validUntil: decision.grantValidUntil },
+      })
+      if (!resumed.ok) {
+        ledger.revoke(minted.contextRef)
+        if (resumed.failure.kind === 'not-found') return { kind: 'not-found', resource: 'run' }
+        return { kind: 'internal' }
+      }
+      return {
+        kind: 'accepted',
+        value: {
+          runId: command.runId,
+          blockId: command.blockId,
+          requestRevision: command.requestRevision,
+          acceptedRevision: resumed.value.acceptedRevision,
+          deadline: new Date(resumed.value.deadline).toISOString(),
+          contextRef: minted.contextRef,
+        },
+        wakeScheduler: resumed.value.wakeScheduler,
+      }
     },
   }
 }

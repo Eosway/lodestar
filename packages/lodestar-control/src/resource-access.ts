@@ -46,7 +46,8 @@ export function leaseStillCurrent(lease: AccessLease, now: EpochMillis): boolean
 }
 
 export type MissingResource = 'collection' | 'conversation' | 'run' | 'wait'
-export type ApplicationFailure = { readonly kind: 'not-found'; readonly resource: MissingResource } | { readonly kind: 'internal' }
+export type ApplicationFailure =
+  { readonly kind: 'not-found'; readonly resource: MissingResource } | { readonly kind: 'cursor-out-of-range' } | { readonly kind: 'internal' }
 export type ApplicationResult<T, Failure = never> = { readonly kind: 'ok'; readonly value: T; readonly lease: AccessLease } | ApplicationFailure | Failure
 
 export type EntriesAccess = { readonly conversationId: ConversationId; readonly lease: AccessLease }
@@ -104,6 +105,7 @@ export interface ResourceAccessApplication {
   inspectWaitInput(ctx: TrustedResourceRequest, id: RunId, waitId: WaitId): Promise<ApplicationResult<true>>
   inspectWaitDecision(ctx: TrustedResourceRequest, id: RunId, waitId: WaitId): Promise<ApplicationResult<true>>
   inspectRunCancel(ctx: TrustedResourceRequest, id: RunId): Promise<ApplicationResult<true>>
+  authorizeRunReauthorize(ctx: TrustedResourceRequest, id: RunId): Promise<ApplicationResult<true>>
   authorizeCapabilities(ctx: TrustedResourceRequest): Promise<ApplicationResult<true>>
   checkEventStream(ctx: TrustedResourceRequest, id: RunId): Promise<ApplicationResult<EventStreamAccess>>
   readRunEvents(ctx: TrustedResourceRequest, access: EventStreamAccess, query: EventsQuery): Promise<ApplicationResult<ScopedEventWindow>>
@@ -145,6 +147,7 @@ export const R_FIELDS = [
   'run.answer',
   'run.failure',
   'run.cancelRequestedAt',
+  'run.authorization',
 ] as const
 export const W_FIELDS = [
   'wait.id',
@@ -246,11 +249,21 @@ export const G_FIELDS = [
   'ready.v',
   'ready.type',
   'ready.runId',
+  'ready.throughSeq',
+  'ready.terminal',
   'heartbeat.comment',
 ] as const
 
 const P_FIELDS: Readonly<Record<string, readonly string[]>> = {
-  'run.status': ['payload.run.status.status', 'payload.run.status.waitingCount', 'payload.run.status.cancelRequestedAt'],
+  'run.status': [
+    'payload.run.status.status',
+    'payload.run.status.waitingCount',
+    'payload.run.status.cancelRequestedAt',
+    'payload.run.status.authorization.state',
+    'payload.run.status.authorization.blockId',
+    'payload.run.status.authorization.requestRevision',
+    'payload.run.status.authorization.deadline',
+  ],
   'run.finished': ['payload.run.finished.status', 'payload.run.finished.answer', 'payload.run.finished.failure', 'payload.run.finished.cancelRequestedAt'],
   'message.completed': [
     'payload.message.completed.entryId',
@@ -317,6 +330,8 @@ const T = {
   waitInput: (id: RunId, waitId: WaitId): string => `/runs/${encodeTargetSegment(id)}/waits/${encodeTargetSegment(waitId)}/input`,
   waitDecision: (id: RunId, waitId: WaitId): string => `/runs/${encodeTargetSegment(id)}/waits/${encodeTargetSegment(waitId)}/decision`,
   runCancel: (id: RunId): string => `/runs/${encodeTargetSegment(id)}/cancel`,
+  runReauthorize: (id: RunId): string => `/runs/${encodeTargetSegment(id)}/reauthorize`,
+  runAuthorizationExecute: (id: RunId, roundId: string): string => `/runs/${encodeTargetSegment(id)}/authorization/${encodeTargetSegment(roundId)}/execute`,
   runEvents: (id: RunId): string => `/runs/${encodeTargetSegment(id)}/events`,
   runContext: (id: RunId): string => `/runs/${encodeTargetSegment(id)}/context`,
   runRecovery: (id: RunId): string => `/runs/${encodeTargetSegment(id)}/recovery`,
@@ -578,10 +593,11 @@ export function createResourceAccess(deps: ResourceAccessDependencies): Resource
     return { ok: true, lease }
   }
 
-  function mapPersistenceError(failure: { readonly kind: string }, resource: MissingResource): ApplicationFailure {
+  function mapPersistenceError(failure: { readonly kind: string; readonly message?: string }, resource: MissingResource): ApplicationFailure {
     if (failure.kind === 'not-found' || failure.kind === 'scope-mismatch' || failure.kind === 'not-authorized') {
       return failureFor(resource)
     }
+    if (failure.kind === 'conflict' && failure.message === 'event cursor out of range') return { kind: 'cursor-out-of-range' }
     return { kind: 'internal' }
   }
 
@@ -810,6 +826,23 @@ export function createResourceAccess(deps: ResourceAccessDependencies): Resource
       return { kind: 'ok', value: true, lease }
     },
 
+    async authorizeRunReauthorize(ctx, id) {
+      const lease = await authorize(ctx, 'read', 'run.reauthorize', T.runReauthorize(id), [
+        'command.blockId',
+        'command.requestRevision',
+        'reply.runId',
+        'reply.blockId',
+        'reply.requestRevision',
+        'reply.acceptedRevision',
+        'reply.deadline',
+      ])
+      if (lease === null) return failureFor('run')
+      const facts = await readFacts(ctx, { kind: 'run', runId: id }, 'run')
+      if (!facts.ok) return facts.failure
+      if (!usableLease(lease, ctx, 'run.reauthorize', T.runReauthorize(id))) return failureFor('run')
+      return { kind: 'ok', value: true, lease }
+    },
+
     async authorizeCapabilities(ctx) {
       const lease = await authorize(ctx, 'read', 'capability.list', T.capabilities, [
         'catalog.tools',
@@ -852,7 +885,8 @@ export function createResourceAccess(deps: ResourceAccessDependencies): Resource
       ) {
         return { kind: 'internal' }
       }
-      const lease = await authorize(ctx, 'subscribe', 'run.events', T.runEvents(bound.runId), COMPLETE_STREAM_FIELDS)
+      const reuseLease = (query as { readonly reuseLease?: unknown }).reuseLease === true
+      const lease = reuseLease ? bound.lease : await authorize(ctx, 'subscribe', 'run.events', T.runEvents(bound.runId), COMPLETE_STREAM_FIELDS)
       if (lease === null) return failureFor('run')
       if (!usableLease(lease, ctx, 'run.events', T.runEvents(bound.runId))) return failureFor('run')
       let result
@@ -869,6 +903,7 @@ export function createResourceAccess(deps: ResourceAccessDependencies): Resource
       }
       if (!result.ok) return mapPersistenceError(result.failure, 'run')
       if (!usableLease(lease, ctx, 'run.events', T.runEvents(bound.runId))) return failureFor('run')
+      if (query.afterSequence > result.value.lastEventSeq) return { kind: 'cursor-out-of-range' }
       return { kind: 'ok', value: result.value, lease }
     },
 
@@ -882,7 +917,7 @@ export function createResourceAccess(deps: ResourceAccessDependencies): Resource
       let fields: readonly string[]
       if (frame.kind === 'ready') {
         if (Object.keys(frame).some((key) => key !== 'kind')) return { kind: 'internal' }
-        fields = ['ready.v', 'ready.type', 'ready.runId']
+        fields = ['ready.v', 'ready.type', 'ready.runId', 'ready.throughSeq', 'ready.terminal']
       } else if (frame.kind === 'heartbeat') {
         if (Object.keys(frame).some((key) => key !== 'kind')) return { kind: 'internal' }
         fields = ['heartbeat.comment']

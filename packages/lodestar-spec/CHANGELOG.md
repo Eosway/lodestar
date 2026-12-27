@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased (A04-4 authorization contract)
+
+- 新增终局错误码 `AUTHORIZATION_REVOKED`（500，`retryable:false`）与 `AUTHORIZATION_TIMEOUT`（500，`retryable:false`）；补齐公开续权的 403/409/503 wire 错误码。
+- 新增 `RunAuthorizationView`（精确 `state/blockId/requestRevision/deadline`），`RunView.authorization` 与 `RunStatusPayload.authorization` 为可选公开投影；无当前块或终局时省略。
+- 新增 `ReauthorizeRequest` / `ReauthorizeResponse`（202 精确 `runId/blockId/requestRevision/acceptedRevision/deadline`）与 `StreamReadyControl`（`v/type/runId/throughSeq/terminal` 五键）。
+- 旧载荷可继续省略新字段；`stream-ready` 三键旧形状不再合法，`run.status.authorization` 不得携带内部 round、context 或 proof。
+
 ## [0.4.2](https://github.com/Eosway/lodestar/compare/lodestar-spec@0.4.1...lodestar-spec@0.4.2) (2026-12-23)
 
 _`@eosway/lodestar-spec` 0.4.2 extends the session view contract for wait-form execution receipts: `ToolResultEntryView` accepts optional owner-visible `userSuppliedInputs` (via `lodestar_wait_form`, `inputVersion`, bounded `fields`, `truncated` and degradation flags), described by the new `ToolUserSuppliedInputsView` and `ToolUserSuppliedInputFieldView` types. No existing field is removed or reshaped. The same version completes phases 1–5 of the 0.4.2 test-governance work, which changes how the spec contract suite is organized and gated, not the wire behaviour beyond this feature._

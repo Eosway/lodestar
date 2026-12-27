@@ -100,6 +100,11 @@ export interface AuthorizationPersistence {
   readAuthorizationState(input: { readonly scope: TrustedScope; readonly runId: RunId }): Promise<PersistenceResult<AuthorizationRoundFact | null>>
   recordAuthorizationBlock(input: RecordAuthorizationBlockInput): Promise<PersistenceResult<AuthorizationRoundFact>>
   resumeAuthorization(input: ResumeAuthorizationInput): Promise<PersistenceResult<AuthorizationResumeReceipt>>
+  readAuthorizationResumeReceipt?(input: {
+    readonly scope: TrustedScope
+    readonly runId: RunId
+    readonly commandId: CommandId
+  }): Promise<PersistenceResult<import('./facts.js').AuthorizationResumeReceiptRecord | null>>
   resolveAuthorizationDeadline(input: ResolveAuthorizationDeadlineInput): Promise<PersistenceResult<AuthorizationDeadlineResolution>>
 }
 
@@ -115,6 +120,7 @@ export interface ProgressPersistence {
   commitTurn(input: CommitTurnInput): Promise<PersistenceResult<CommitTurnResult>>
   recordCancellation(input: RecordCancellationInput): Promise<PersistenceResult<RecordCancellationResult>>
   finalizeRun(input: FinalizeRunInput): Promise<PersistenceResult<FinalizeRunResult>>
+  finalizeAuthorization?(input: import('./facts.js').AuthorizationFinalizeInput): Promise<PersistenceResult<import('./facts.js').AuthorizationFinalizeResult>>
 }
 
 export interface ResourceAccessQueryInput {
@@ -351,6 +357,12 @@ export interface LifecyclePersistence {
   readVerificationReceipt(input: ReadVerificationReceiptInput & { readonly scope: TrustedScope }): Promise<PersistenceResult<RecordVerificationEvidenceResult>>
   recordCancellation(input: RecordCancellationInput): Promise<PersistenceResult<RecordCancellationResult>>
   finalizeRun(input: FinalizeRunInput): Promise<PersistenceResult<FinalizeRunResult>>
+  finalizeAuthorization?(input: import('./facts.js').AuthorizationFinalizeInput): Promise<PersistenceResult<import('./facts.js').AuthorizationFinalizeResult>>
+  readAuthorizationResumeReceipt?(input: {
+    readonly scope: TrustedScope
+    readonly runId: RunId
+    readonly commandId: CommandId
+  }): Promise<PersistenceResult<import('./facts.js').AuthorizationResumeReceiptRecord | null>>
   readModelContextBody(input: ModelContextBodyInput): Promise<PersistenceResult<ModelContextBody>>
   readRecoveryPage(input: RecoveryPageInput): Promise<PersistenceResult<RecoveryPage>>
   readPendingVerificationPage(input: PendingVerificationInput): Promise<PersistenceResult<readonly PendingVerificationFact[]>>

@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased (A04-4 authorization and stream control)
+
+- **Breaking**: `stream-ready` 必须为精确五键并携带 `throughSeq`/`terminal`；`onStreamReady` 接收该元数据，`onEnd` 接收 `{lastEventSeq,terminal:true}` 且每订阅最多一次。缺合法 ready 的提前 EOF 按可重试中断，持久 seq 跳号/错 Run/非法帧为不可重试 `STREAM_ERROR`。
+- 新增 `reauthorizeRun(runId,{blockId,requestRevision},{idempotencyKey})`，并导出 `RunAuthorizationView`、`ReauthorizeRequest`、`ReauthorizeResponse`、`ReauthorizeRunOptions`、`StreamReadyControl`；`requireRunView` 校验可选 `authorization` 精确四字段。
+- 503 `authorization_unavailable`、403 `authorization_revoked` 与新增授权/游标 409 为 `retryable:false`；旧 `wire` 错误码保持可读但不再接受新增非法形状。
+- 升级核对：运行 client unit/contract 与集成验证，确认 3 键 ready 不再被接受、`onEnd` 只在合法终局后一次触发、续权失败保留原等待态而非本地终局。
+
 ## [0.4.2](https://github.com/Eosway/lodestar/compare/lodestar-client@0.4.1...lodestar-client@0.4.2) (2026-12-23)
 
 _`@eosway/lodestar-client` has no public API or implementation changes in 0.4.2. The 0.4.1 issued-view stream contract is unchanged: the wait-form execution receipt is rendered by the runtime inside the existing `tool_result` entry and does not add client DTOs, SSE frames or parser branches. It is republished in lockstep with the six-package patch line; the same version completes phases 1–5 of the 0.4.2 test-governance work._

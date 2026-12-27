@@ -5,8 +5,12 @@ import type {
   AuditFact,
   AuthorizationClosureCondition,
   AuthorizationDeadlineResolution,
+  AuthorizationFinalizeInput,
+  AuthorizationFinalizeResult,
   AuthorizationResumeReceipt,
+  AuthorizationResumeReceiptRecord,
   AuthorizationRoundFact,
+  PublicAuthorizationProjection,
   ClaimRunInput,
   ClaimRunResult,
   CommandReceipt,
@@ -331,7 +335,8 @@ function appendRunStatus(
   admitted: AdmittedRun,
   status: 'queued' | 'running' | 'waiting',
   atIso: string,
-  includeCancelRequested = false
+  includeCancelRequested = false,
+  authorizationOverride?: PublicAuthorizationProjection | null
 ): CommittedEvent {
   const payload: Record<string, unknown> = {
     status,
@@ -339,6 +344,16 @@ function appendRunStatus(
   }
   const cancelRequestedAt = maybeText(admitted.run, 'cancel_requested_at')
   if (includeCancelRequested && cancelRequestedAt !== undefined) payload.cancelRequestedAt = cancelRequestedAt
+  const authorization =
+    authorizationOverride === undefined ? publicAuthorizationProjection(ctx.db, runId) : authorizationOverride === null ? undefined : authorizationOverride
+  if (authorization !== undefined) {
+    payload.authorization = {
+      state: authorization.state,
+      blockId: authorization.blockId,
+      requestRevision: authorization.requestRevision,
+      deadline: isoAt(authorization.deadline),
+    }
+  }
   return appendEvent(ctx, runId, 'run.status', atIso, payload)
 }
 
@@ -977,6 +992,65 @@ function currentOpenRound(ctx: LifecycleTxContext, runId: string): DbRow | undef
   return row === undefined ? undefined : rowOf(row)
 }
 
+function publicAuthorizationProjection(db: DatabaseSync, runId: string): PublicAuthorizationProjection | undefined {
+  const present = db.prepare("SELECT 1 AS found FROM sqlite_master WHERE type = 'table' AND name = 'runtime_authorization_blocks' LIMIT 1").get()
+  if (present === undefined) return undefined
+  const roundRow = db
+    .prepare(
+      `SELECT round_id, revision, status, accepted_revision, deadline FROM runtime_lifecycle_authorization_rounds
+       WHERE run_id = ? AND status <> 'closed' ORDER BY revision DESC, round_id DESC LIMIT 1`
+    )
+    .get(runId) as DbRow | undefined
+  if (roundRow === undefined) return undefined
+  const status = textOf(roundRow, 'status')
+  const roundId = textOf(roundRow, 'round_id')
+  const revision = numberOf(roundRow, 'revision')
+  const accepted = typeof roundRow.accepted_revision === 'number' ? roundRow.accepted_revision : undefined
+  const state: 'required' | 'accepted' = status === 'open' ? 'required' : 'accepted'
+  const requestRevision = status === 'open' ? revision : (accepted ?? revision)
+  const openingRevision = status === 'open' ? revision : requestRevision - 1
+  const block = db
+    .prepare(
+      `SELECT block_id FROM runtime_authorization_blocks
+       WHERE run_id = ? AND round_id = ? AND opening_revision = ? LIMIT 1`
+    )
+    .get(runId, roundId, openingRevision) as { block_id?: unknown } | undefined
+  if (block === undefined || typeof block.block_id !== 'string') return undefined
+  return {
+    state,
+    blockId: block.block_id,
+    requestRevision,
+    deadline: epochOf(roundRow.deadline),
+  }
+}
+
+function roundFactWithBlock(db: DatabaseSync, row: DbRow, scope: TrustedScope, runId: string): AuthorizationRoundFact {
+  const fact = roundFact(row, scope, runId)
+  const roundId = fact.id
+  const status = fact.status
+  const revision = fact.revision
+  const accepted = fact.acceptedRevision
+  const openingRevision = status === 'open' ? revision : (accepted ?? revision) - 1
+  const block = db
+    .prepare(
+      `SELECT block_id FROM runtime_authorization_blocks
+       WHERE run_id = ? AND round_id = ? AND opening_revision = ? LIMIT 1`
+    )
+    .get(runId, roundId, openingRevision) as { block_id?: unknown } | undefined
+  return block !== undefined && typeof block.block_id === 'string' ? { ...fact, blockId: block.block_id } : fact
+}
+
+export function publicAuthorizationPayload(db: DatabaseSync, runId: string): Record<string, unknown> | undefined {
+  const projection = publicAuthorizationProjection(db, runId)
+  if (projection === undefined) return undefined
+  return {
+    state: projection.state,
+    blockId: projection.blockId,
+    requestRevision: projection.requestRevision,
+    deadline: isoAt(projection.deadline),
+  }
+}
+
 function closedDeadlineRoundAt(ctx: LifecycleTxContext, runId: string, checkpointRevision: number): DbRow | undefined {
   const row = ctx.db
     .prepare(
@@ -1172,7 +1246,7 @@ export function createLifecycleTransactions(ctx: LifecycleTxContext): LifecycleP
              ORDER BY (status <> 'closed') DESC, COALESCE(closed_at, '') DESC, revision DESC, round_id DESC LIMIT 1`
           )
           .get(input.runId)
-        return row === undefined ? null : roundFact(rowOf(row), input.scope, textOf(admitted.run, 'id'))
+        return row === undefined ? null : roundFactWithBlock(ctx.db, rowOf(row), input.scope, textOf(admitted.run, 'id'))
       })
     },
     recordAuthorizationBlock(input: RecordAuthorizationBlockInput) {
@@ -1180,6 +1254,68 @@ export function createLifecycleTransactions(ctx: LifecycleTxContext): LifecycleP
     },
     resumeAuthorization(input: ResumeAuthorizationInput) {
       return writeResult(ctx, () => resumeAuthorization(ctx, input))
+    },
+    readAuthorizationResumeReceipt(input: { readonly scope: TrustedScope; readonly runId: string; readonly commandId: string }) {
+      return readResult(ctx, (): AuthorizationResumeReceiptRecord | null => {
+        loadAdmittedRun(ctx.db, input.scope, input.runId)
+        const row = storedReceipt(ctx, input.runId, 'authorization.resume', input.commandId)
+        if (row === undefined) return null
+        let parsed: unknown
+        try {
+          parsed = JSON.parse(textOf(row, 'result_json'))
+        } catch {
+          lifecycleFail('storage-failure', 'invalid stored authorization resume receipt')
+        }
+        if (!isPlainRecord(parsed)) lifecycleFail('storage-failure', 'invalid stored authorization resume receipt')
+        const contextRef = parsed.contextRef
+        const deadline = parsed.deadline
+        const requestRevision = parsed.requestRevision
+        const acceptedRevision = parsed.acceptedRevision
+        if (
+          typeof contextRef !== 'string' ||
+          contextRef.length === 0 ||
+          typeof deadline !== 'number' ||
+          !Number.isSafeInteger(deadline) ||
+          typeof requestRevision !== 'number' ||
+          !Number.isSafeInteger(requestRevision) ||
+          typeof acceptedRevision !== 'number' ||
+          !Number.isSafeInteger(acceptedRevision)
+        ) {
+          lifecycleFail('storage-failure', 'invalid stored authorization resume receipt')
+        }
+        let publicResume: AuthorizationResumeReceiptRecord['publicResume']
+        if (parsed.publicResume !== undefined) {
+          const p = parsed.publicResume
+          if (
+            !isPlainRecord(p) ||
+            Object.keys(p).length !== 6 ||
+            p.v !== 1 ||
+            p.runId !== input.runId ||
+            typeof p.blockId !== 'string' ||
+            typeof p.requestRevision !== 'number' ||
+            typeof p.acceptedRevision !== 'number' ||
+            typeof p.deadline !== 'string'
+          ) {
+            lifecycleFail('storage-failure', 'invalid stored public resume metadata')
+          }
+          publicResume = {
+            v: 1,
+            runId: input.runId,
+            blockId: p.blockId,
+            requestRevision: p.requestRevision,
+            acceptedRevision: p.acceptedRevision,
+            deadline: p.deadline,
+          }
+        }
+        return {
+          roundId: textOf(row, 'target_id'),
+          requestRevision,
+          acceptedRevision,
+          deadline,
+          contextRef,
+          ...(publicResume === undefined ? {} : { publicResume }),
+        }
+      })
     },
     resolveAuthorizationDeadline(input: ResolveAuthorizationDeadlineInput) {
       return writeResult(ctx, () => resolveAuthorizationDeadline(ctx, input))
@@ -1219,6 +1355,9 @@ export function createLifecycleTransactions(ctx: LifecycleTxContext): LifecycleP
     },
     finalizeRun(input: FinalizeRunInput) {
       return writeResult(ctx, () => finalizeRun(ctx, input))
+    },
+    finalizeAuthorization(input: AuthorizationFinalizeInput) {
+      return writeResult(ctx, () => finalizeAuthorization(ctx, input))
     },
     readModelContextBody(input: ModelContextBodyInput) {
       return readResult(ctx, () => readModelContextBodyImpl(ctx, input))
@@ -2314,6 +2453,7 @@ function recordAuthorizationBlock(ctx: LifecycleTxContext, input: RecordAuthoriz
       lifecycleFail('invalid-precondition', 'authorization deadline expired at current checkpoint')
     }
     const roundId = `round_${randomUUID()}`
+    const blockId = `blk_${randomUUID().replace(/-/g, '')}`
     ctx.db
       .prepare(
         `INSERT INTO runtime_lifecycle_authorization_rounds
@@ -2336,10 +2476,22 @@ function recordAuthorizationBlock(ctx: LifecycleTxContext, input: RecordAuthoriz
       .prepare(`UPDATE runtime_runs SET status = 'waiting', updated_at = ? WHERE id = ? AND status IN ('queued','running','waiting')`)
       .run(atIso, input.runId)
     if (Number(runUpdate.changes) !== 1) lifecycleFail('conflict', 'concurrent authorization block')
-    appendRunStatus(ctx, input.runId, admitted, 'waiting', atIso)
+    const opened = appendRunStatus(ctx, input.runId, admitted, 'waiting', atIso, false, {
+      state: 'required',
+      blockId,
+      requestRevision: 1,
+      deadline: input.deadline,
+    })
+    ctx.db
+      .prepare(
+        `INSERT INTO runtime_authorization_blocks
+          (run_id, block_id, round_id, opening_revision, opened_event_seq)
+         VALUES (?, ?, ?, 1, ?)`
+      )
+      .run(input.runId, blockId, roundId, opened.sequence)
     ;(admitted.run as Record<string, unknown>).status = 'waiting'
     const row = loadRoundRow(ctx, input.runId, roundId)
-    return roundFact(row, input.scope, input.runId)
+    return { ...roundFact(row, input.scope, input.runId), blockId }
   }
   if (input.expectedRound.roundId.trim().length === 0) lifecycleFail('invalid-precondition', 'invalid round id')
   const round = loadRoundRow(ctx, input.runId, input.expectedRound.roundId)
@@ -2349,7 +2501,16 @@ function recordAuthorizationBlock(ctx: LifecycleTxContext, input: RecordAuthoriz
   if (numberOf(round, 'checkpoint_revision') !== input.expectedProgress.checkpointRevision) {
     lifecycleFail('invalid-precondition', 'round progress mismatch')
   }
+  if (
+    textOf(round, 'status') === 'open' &&
+    numberOf(round, 'revision') === input.expectedRound.revision &&
+    numberOf(round, 'deadline') === input.expectedRound.deadline &&
+    textOf(round, 'pending_step') === input.expectedProgress.pendingStep
+  ) {
+    return roundFactWithBlock(ctx.db, round, input.scope, input.runId)
+  }
   const nextRevision = numberOf(round, 'revision') + 1
+  const blockId = `blk_${randomUUID().replace(/-/g, '')}`
   const update = ctx.db
     .prepare(
       `UPDATE runtime_lifecycle_authorization_rounds
@@ -2382,9 +2543,21 @@ function recordAuthorizationBlock(ctx: LifecycleTxContext, input: RecordAuthoriz
     .prepare(`UPDATE runtime_runs SET status = 'waiting', updated_at = ? WHERE id = ? AND status IN ('queued','running','waiting')`)
     .run(atIso, input.runId)
   if (Number(runUpdate.changes) !== 1) lifecycleFail('conflict', 'concurrent authorization re-block run')
-  appendRunStatus(ctx, input.runId, admitted, 'waiting', atIso)
+  const opened = appendRunStatus(ctx, input.runId, admitted, 'waiting', atIso, false, {
+    state: 'required',
+    blockId,
+    requestRevision: nextRevision,
+    deadline: input.deadline,
+  })
+  ctx.db
+    .prepare(
+      `INSERT INTO runtime_authorization_blocks
+        (run_id, block_id, round_id, opening_revision, opened_event_seq)
+       VALUES (?, ?, ?, ?, ?)`
+    )
+    .run(input.runId, blockId, input.expectedRound.roundId, nextRevision, opened.sequence)
   ;(admitted.run as Record<string, unknown>).status = 'waiting'
-  return roundFact(loadRoundRow(ctx, input.runId, input.expectedRound.roundId), input.scope, input.runId)
+  return { ...roundFact(loadRoundRow(ctx, input.runId, input.expectedRound.roundId), input.scope, input.runId), blockId }
 }
 
 function resumeAuthorization(ctx: LifecycleTxContext, input: ResumeAuthorizationInput): AuthorizationResumeReceipt {
@@ -2428,11 +2601,26 @@ function resumeAuthorization(ctx: LifecycleTxContext, input: ResumeAuthorization
       lifecycleFail('invalid-precondition', 'authorization replay is no longer valid')
     }
     let requestRevision = input.round.revision
+    let storedPublic: Record<string, unknown> | undefined
     try {
       const parsed = JSON.parse(textOf(existing, 'result_json')) as Record<string, unknown>
       if (typeof parsed.requestRevision === 'number') requestRevision = parsed.requestRevision
+      if (isPlainRecord(parsed.publicResume)) storedPublic = parsed.publicResume
     } catch {
       lifecycleFail('storage-failure', 'invalid stored receipt result')
+    }
+    if (input.publicResume !== undefined) {
+      if (
+        storedPublic === undefined ||
+        storedPublic.v !== 1 ||
+        storedPublic.runId !== input.runId ||
+        storedPublic.blockId !== input.publicResume.blockId ||
+        storedPublic.requestRevision !== input.publicResume.requestRevision ||
+        storedPublic.acceptedRevision !== input.acceptedRevision ||
+        storedPublic.deadline !== isoAt(input.round.deadline)
+      ) {
+        lifecycleFail('conflict', 'public resume replay metadata mismatch')
+      }
     }
     return {
       id: textOf(existing, 'receipt_id'),
@@ -2445,6 +2633,8 @@ function resumeAuthorization(ctx: LifecycleTxContext, input: ResumeAuthorization
       contextRef: input.contextRef,
       committedAt: epochOf(existing.committed_at),
       wakeScheduler: false,
+      ...(storedPublic !== undefined && typeof storedPublic.blockId === 'string' ? { blockId: storedPublic.blockId } : {}),
+      ...(storedPublic !== undefined && typeof storedPublic.requestRevision === 'number' ? { publicRequestRevision: storedPublic.requestRevision } : {}),
     }
   }
   const round = loadRoundRow(ctx, input.runId, input.round.roundId)
@@ -2461,6 +2651,20 @@ function resumeAuthorization(ctx: LifecycleTxContext, input: ResumeAuthorization
   const atIso = isoAt(input.now)
   const source = auditSource(admitted, input.audit)
   const receiptId = `receipt_${randomUUID()}`
+  let publicBlockId: string | undefined
+  if (input.publicResume !== undefined) {
+    if (input.publicResume.requestRevision !== input.round.revision) lifecycleFail('invalid-precondition', 'public resume revision mismatch')
+    const block = ctx.db
+      .prepare(
+        `SELECT b.block_id FROM runtime_authorization_blocks b
+         JOIN runtime_lifecycle_authorization_rounds r ON r.run_id = b.run_id AND r.round_id = b.round_id
+         WHERE b.run_id = ? AND b.block_id = ? AND b.round_id = ?
+           AND b.opening_revision = ? AND r.status = 'open' AND r.revision = ? AND r.deadline = ?`
+      )
+      .get(input.runId, input.publicResume.blockId, input.round.roundId, input.publicResume.requestRevision, input.round.revision, input.round.deadline)
+    if (block === undefined) lifecycleFail('invalid-precondition', 'public authorization block does not match current round')
+    publicBlockId = input.publicResume.blockId
+  }
   ctx.db
     .prepare(
       `INSERT INTO runtime_lifecycle_receipts
@@ -2480,6 +2684,18 @@ function resumeAuthorization(ctx: LifecycleTxContext, input: ResumeAuthorization
         deadline: input.round.deadline,
         proofRef: input.grant.proofRef,
         grantValidUntil: input.grant.validUntil,
+        ...(input.publicResume === undefined
+          ? {}
+          : {
+              publicResume: {
+                v: 1,
+                runId: input.runId,
+                blockId: input.publicResume.blockId,
+                requestRevision: input.publicResume.requestRevision,
+                acceptedRevision: nextRevision,
+                deadline: isoAt(input.round.deadline),
+              },
+            }),
       }),
       receiptId,
       input.now
@@ -2530,6 +2746,7 @@ function resumeAuthorization(ctx: LifecycleTxContext, input: ResumeAuthorization
     contextRef: input.contextRef,
     committedAt: input.now,
     wakeScheduler: true,
+    ...(publicBlockId === undefined ? {} : { blockId: publicBlockId, publicRequestRevision: input.round.revision }),
   }
 }
 
@@ -4721,6 +4938,354 @@ function assertLocalUnknownFinalize(ctx: LifecycleTxContext, admitted: AdmittedR
   }
 }
 
+function canonicalJson(value: unknown): string {
+  if (value === null) return 'null'
+  if (typeof value === 'boolean') return value ? 'true' : 'false'
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) lifecycleFail('invalid-precondition', 'invalid canonical number')
+    return JSON.stringify(value)
+  }
+  if (typeof value === 'string') return JSON.stringify(value)
+  if (Array.isArray(value)) return `[${value.map((item) => canonicalJson(item)).join(',')}]`
+  if (isPlainRecord(value)) {
+    const keys = Object.keys(value).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+    return `{${keys.map((key) => `${JSON.stringify(key)}:${canonicalJson(value[key])}`).join(',')}}`
+  }
+  lifecycleFail('invalid-precondition', 'invalid canonical value')
+}
+
+const AUTHORIZATION_FINALIZE_PREFIX = 'a04-4:authorization-finalize:v1:'
+
+function authorizationFinalizeFailure(
+  trigger: 'revoked' | 'deadline',
+  possibleUnknown: boolean
+): {
+  readonly code: 'AUTHORIZATION_REVOKED' | 'AUTHORIZATION_TIMEOUT' | 'OPERATION_OUTCOME_UNKNOWN'
+  readonly message: string
+  readonly retryable: false
+} {
+  if (possibleUnknown) return { code: 'OPERATION_OUTCOME_UNKNOWN', message: '操作结果不明。', retryable: false }
+  if (trigger === 'revoked') return { code: 'AUTHORIZATION_REVOKED', message: '执行授权已撤销。', retryable: false }
+  return { code: 'AUTHORIZATION_TIMEOUT', message: '执行授权已超时。', retryable: false }
+}
+
+function hasPossibleUnknownWrite(ctx: LifecycleTxContext, runId: string): boolean {
+  const call = ctx.db
+    .prepare(
+      `SELECT 1 FROM runtime_lifecycle_calls c
+       LEFT JOIN runtime_operations o ON o.id = c.operation_id
+       WHERE c.run_id = ? AND (c.conclusion = 'unknown' OR c.conclusion IS NULL
+         OR o.status IN ('dispatching','unknown') OR o.outcome_kind = 'unknown') LIMIT 1`
+    )
+    .get(runId)
+  return call !== undefined
+}
+
+function finalizeAuthorization(ctx: LifecycleTxContext, input: AuthorizationFinalizeInput): AuthorizationFinalizeResult {
+  assertEpoch(input.now, 'now')
+  assertRevision(input.expectedProgress.checkpointRevision, 'expectedProgress.checkpointRevision')
+  assertRevision(input.expectedProgress.eventSequence, 'expectedProgress.eventSequence')
+  assertRevision(input.ownerEpoch, 'ownerEpoch')
+  assertNonEmpty(input.pendingStep, 'pendingStep')
+  const admitted = loadAdmittedRun(ctx.db, input.scope, input.runId)
+  if (runIsTerminal(admitted)) return { kind: 'already-terminal', run: mapRunFact(admitted, numberOf(admitted.run, 'last_event_seq')) }
+  if (admitted.run.cancel_requested_at !== null && admitted.run.cancel_requested_at !== undefined) return { kind: 'cancelled-pending' }
+  if (admitted.owner !== null) return { kind: 'owner-active' }
+  if (numberOf(admitted.run, 'checkpoint_revision') !== input.expectedProgress.checkpointRevision) return { kind: 'stale', reason: 'checkpoint' }
+  if (numberOf(admitted.run, 'last_event_seq') !== input.expectedProgress.eventSequence) return { kind: 'stale', reason: 'event' }
+  const storedEpoch = typeof admitted.lifecycle.lifecycle_owner_epoch === 'number' ? admitted.lifecycle.lifecycle_owner_epoch : 0
+  if (storedEpoch !== input.ownerEpoch) return { kind: 'stale', reason: 'owner-epoch' }
+  const actualTrigger: 'revoked' | 'deadline' = input.trigger
+  const roundRow = input.round === null ? undefined : loadRoundRow(ctx, input.runId, input.round.roundId)
+  if (input.round !== null) {
+    if (roundRow === undefined) return { kind: 'stale', reason: 'round-missing' }
+    if (numberOf(roundRow, 'deadline') !== input.round.deadline) return { kind: 'stale', reason: 'round-deadline' }
+    if (numberOf(roundRow, 'revision') !== input.round.revision) return { kind: 'stale', reason: 'round-revision' }
+    if (textOf(roundRow, 'pending_step') !== input.pendingStep) return { kind: 'stale', reason: 'round-step' }
+    if (numberOf(roundRow, 'checkpoint_revision') !== input.expectedProgress.checkpointRevision) return { kind: 'stale', reason: 'round-checkpoint' }
+  } else if (currentOpenRound(ctx, input.runId) !== undefined) {
+    return { kind: 'stale', reason: 'open-round' }
+  }
+  if (input.round !== null && roundRow !== undefined) {
+    const status = textOf(roundRow, 'status')
+    if (status === 'closed') {
+      if (roundRow.close_reason !== 'deadline-expired') return { kind: 'stale', reason: 'round-closed' }
+      if (input.now < numberOf(roundRow, 'deadline')) return { kind: 'stale', reason: 'round-closed-early' }
+    } else if (status === 'claimed') {
+      const claimedEpoch = typeof roundRow.claimed_epoch === 'number' ? roundRow.claimed_epoch : -1
+      if (claimedEpoch !== input.ownerEpoch) return { kind: 'stale', reason: 'claimed-epoch' }
+      if (input.now < numberOf(roundRow, 'deadline') && actualTrigger === 'deadline') return { kind: 'stale', reason: 'deadline-not-due' }
+    } else if (status === 'open' || status === 'resumed') {
+      if (actualTrigger === 'deadline' && input.now < numberOf(roundRow, 'deadline')) return { kind: 'stale', reason: 'deadline-not-due' }
+    } else {
+      return { kind: 'stale', reason: 'round-status' }
+    }
+  } else if (actualTrigger === 'deadline') {
+    return { kind: 'stale', reason: 'deadline-round-missing' }
+  }
+  const atIso = isoAt(input.now)
+  const nextCheckpoint = input.expectedProgress.checkpointRevision + 1
+  let effectiveTrigger: 'revoked' | 'deadline' = actualTrigger
+  if (input.round !== null && roundRow !== undefined) {
+    const status = textOf(roundRow, 'status')
+    const deadline = numberOf(roundRow, 'deadline')
+    if (status === 'closed' && roundRow.close_reason === 'deadline-expired') effectiveTrigger = 'deadline'
+    else if (input.now >= deadline) effectiveTrigger = 'deadline'
+  }
+  const roundKey = input.round === null ? null : { roundId: input.round.roundId, roundRevision: input.round.revision, deadline: input.round.deadline }
+  const commandId = `${AUTHORIZATION_FINALIZE_PREFIX}${hashHex(canonicalJson({ subjectId: input.scope.subjectId, domainId: input.scope.domainId, runId: input.runId }))}`
+  const existing = storedReceipt(ctx, input.runId, 'run.finalize', commandId)
+  if (existing !== undefined) {
+    let parsed: Record<string, unknown>
+    try {
+      parsed = JSON.parse(textOf(existing, 'result_json')) as Record<string, unknown>
+      if (!isPlainRecord(parsed)) lifecycleFail('storage-failure', 'invalid authorization finalize receipt')
+    } catch {
+      lifecycleFail('storage-failure', 'invalid authorization finalize receipt')
+    }
+    const auth = isPlainRecord(parsed.authorization) ? parsed.authorization : undefined
+    const failure = auth !== undefined && isPlainRecord(auth.failure) ? auth.failure : undefined
+    if (
+      auth === undefined ||
+      failure === undefined ||
+      auth.v !== 1 ||
+      failure.retryable !== false ||
+      typeof failure.code !== 'string' ||
+      typeof failure.message !== 'string' ||
+      auth.trigger !== effectiveTrigger ||
+      !isPlainRecord(auth.expectedProgress) ||
+      auth.expectedProgress.checkpointRevision !== input.expectedProgress.checkpointRevision ||
+      auth.expectedProgress.eventSequence !== input.expectedProgress.eventSequence ||
+      auth.ownerEpoch !== input.ownerEpoch ||
+      JSON.stringify(auth.round) !== JSON.stringify(roundKey)
+    ) {
+      lifecycleFail('conflict', 'authorization finalize receipt mismatch')
+    }
+    const terminal = ctx.db.prepare('SELECT * FROM runtime_lifecycle_terminals WHERE run_id = ?').get(input.runId)
+    if (
+      terminal === undefined ||
+      terminal.outcome !== 'failed' ||
+      failure.code === undefined ||
+      admitted.run.failure_code !== failure.code ||
+      admitted.run.failure_message !== failure.message ||
+      admitted.run.failure_retryable !== 0
+    ) {
+      lifecycleFail('storage-failure', 'authorization finalize receipt terminal mismatch')
+    }
+    const cp = numberOf(rowOf(terminal), 'checkpoint_revision')
+    const ev = numberOf(rowOf(terminal), 'event_seq')
+    const finalAdmitted: AdmittedRun = { ...admitted, owner: null, run: { ...admitted.run, checkpoint_revision: cp, last_event_seq: ev } }
+    return {
+      kind: 'finalized',
+      run: mapRunFact(finalAdmitted, ev),
+      progress: { checkpointRevision: cp, eventSequence: ev },
+      receipt: makeReceipt(
+        textOf(existing, 'receipt_id'),
+        commandId,
+        { runId: input.runId },
+        textOf(existing, 'digest'),
+        epochOf(existing.committed_at),
+        input.scope
+      ),
+      events: [],
+      wakeScheduler: false,
+      failureCode: failure.code as 'AUTHORIZATION_REVOKED' | 'AUTHORIZATION_TIMEOUT' | 'OPERATION_OUTCOME_UNKNOWN',
+      causeAuditId: typeof auth.causeAuditId === 'string' ? auth.causeAuditId : typeof parsed.revocationAuditId === 'string' ? parsed.revocationAuditId : '',
+    }
+  }
+  const openWaitRows = ctx.db
+    .prepare("SELECT id FROM runtime_waits WHERE run_id = ? AND status = 'open' ORDER BY created_at ASC, id ASC")
+    .all(input.runId)
+    .map((row) => textOf(rowOf(row), 'id'))
+  let causeAuditId: string | undefined
+  let removalAuditId: string | undefined
+  if (input.round !== null && roundRow !== undefined) {
+    const status = textOf(roundRow, 'status')
+    const revision = numberOf(roundRow, 'revision')
+    if (effectiveTrigger === 'deadline') {
+      if (status === 'closed' && roundRow.close_reason === 'deadline-expired') {
+        const existingAudit = ctx.db
+          .prepare(
+            `SELECT audit_id FROM runtime_lifecycle_run_audit
+             WHERE run_id = ? AND round_id = ? AND kind = 'authorization.deadline-expired' AND round_revision = ?
+             ORDER BY recorded_at DESC, audit_id DESC LIMIT 1`
+          )
+          .get(input.runId, input.round.roundId, revision)
+        if (existingAudit === undefined) lifecycleFail('storage-failure', 'authorization deadline audit missing')
+        causeAuditId = textOf(rowOf(existingAudit), 'audit_id')
+      } else {
+        const update = ctx.db
+          .prepare(
+            `UPDATE runtime_lifecycle_authorization_rounds
+             SET status = 'closed', close_reason = 'deadline-expired', closed_at = ?,
+                 accepted_revision = NULL, accepted_receipt_id = NULL, context_ref = NULL, context_valid_until = NULL,
+                 claimed_epoch = NULL
+             WHERE run_id = ? AND round_id = ? AND revision = ? AND status IN ('open','resumed','claimed') AND deadline = ?`
+          )
+          .run(input.now, input.runId, input.round.roundId, revision, input.round.deadline)
+        if (Number(update.changes) !== 1) lifecycleFail('conflict', 'concurrent authorization deadline finalize')
+        causeAuditId = insertRunAudit(ctx, {
+          runId: input.runId,
+          kind: 'authorization.deadline-expired',
+          source: 'system',
+          actorRef: 'control',
+          roundId: input.round.roundId,
+          roundRevision: revision,
+          reason: 'expired',
+          recordedAt: input.now,
+        })
+      }
+    } else {
+      const update = ctx.db
+        .prepare(
+          `UPDATE runtime_lifecycle_authorization_rounds
+           SET status = 'closed', close_reason = 'run-ended', closed_at = ?,
+               accepted_revision = NULL, accepted_receipt_id = NULL, context_ref = NULL, context_valid_until = NULL,
+               claimed_epoch = NULL
+           WHERE run_id = ? AND round_id = ? AND revision = ? AND status IN ('open','resumed','claimed') AND deadline = ?`
+        )
+        .run(input.now, input.runId, input.round.roundId, revision, input.round.deadline)
+      if (Number(update.changes) !== 1) lifecycleFail('conflict', 'concurrent authorization revoke finalize')
+      causeAuditId = insertRunAudit(ctx, {
+        runId: input.runId,
+        kind: 'authorization.revoked',
+        source: 'system',
+        actorRef: 'control',
+        roundId: input.round.roundId,
+        roundRevision: revision,
+        reason: 'revoked',
+        recordedAt: input.now,
+      })
+    }
+  }
+  settleDispatchedUnknown(ctx, input.runId, admitted, atIso, input.now)
+  settleOrdinaryDispatchingUnknown(ctx, input.runId, admitted, atIso, input.now)
+  settleUnexecutedCalls(ctx, input.runId, admitted, atIso, input.now)
+  const possibleUnknown = hasPossibleUnknownWrite(ctx, input.runId)
+  const failure = authorizationFinalizeFailure(effectiveTrigger, possibleUnknown)
+  const digest = hashHex(
+    canonicalJson({
+      v: 1,
+      kind: 'a04-4.authorization-finalize',
+      subjectId: input.scope.subjectId,
+      domainId: input.scope.domainId,
+      runId: input.runId,
+      trigger: effectiveTrigger,
+      expectedProgress: {
+        checkpointRevision: input.expectedProgress.checkpointRevision,
+        eventSequence: input.expectedProgress.eventSequence,
+      },
+      ownerEpoch: input.ownerEpoch,
+      round: roundKey,
+      outcome: 'failed',
+      answerEntryId: null,
+      failure: { code: failure.code, message: failure.message, retryable: false },
+    })
+  )
+  const events: CommittedEvent[] = []
+  for (const waitId of openWaitRows) {
+    const waitRow = ctx.db.prepare('SELECT status FROM runtime_waits WHERE id = ?').get(waitId)
+    if (waitRow !== undefined && textOf(rowOf(waitRow), 'status') !== 'open') {
+      events.push(appendEvent(ctx, input.runId, 'wait.closed', atIso, { wait: waitView(ctx.db, waitId) }))
+    }
+  }
+  const updated = ctx.db
+    .prepare(
+      `UPDATE runtime_runs SET status = 'failed', answer = NULL, failure_code = ?, failure_message = ?, failure_retryable = 0,
+         ended_at = ?, checkpoint_revision = ?, updated_at = ? WHERE id = ? AND checkpoint_revision = ?
+         AND status NOT IN ('completed','failed','cancelled') AND cancel_requested_at IS NULL`
+    )
+    .run(failure.code, failure.message, atIso, nextCheckpoint, atIso, input.runId, input.expectedProgress.checkpointRevision)
+  if (Number(updated.changes) !== 1) lifecycleFail('conflict', 'concurrent authorization finalization')
+  const finishedEvent = appendEvent(ctx, input.runId, 'run.finished', atIso, {
+    status: 'failed',
+    failure: { code: failure.code, message: failure.message, retryable: false },
+  })
+  events.push(finishedEvent)
+  ctx.db
+    .prepare(
+      `INSERT INTO runtime_lifecycle_terminals
+        (run_id, outcome, answer_entry_id, event_seq, checkpoint_revision, committed_at)
+       VALUES (?, 'failed', NULL, ?, ?, ?)`
+    )
+    .run(input.runId, finishedEvent.sequence, nextCheckpoint, input.now)
+  if (input.round === null) {
+    removalAuditId = insertRunAudit(ctx, {
+      runId: input.runId,
+      kind: 'run.finalized',
+      source: 'system',
+      actorRef: 'control',
+      roundId: null,
+      roundRevision: null,
+      reason: 'revoked',
+      recordedAt: input.now,
+    })
+  } else {
+    insertRunAudit(ctx, {
+      runId: input.runId,
+      kind: 'run.finalized',
+      source: 'system',
+      actorRef: 'control',
+      roundId: null,
+      roundRevision: null,
+      reason: 'failed',
+      recordedAt: input.now,
+    })
+  }
+  const receiptResult: Record<string, unknown> = {
+    outcome: 'failed',
+    answerEntryId: null,
+    eventSeq: finishedEvent.sequence,
+    checkpointRevision: nextCheckpoint,
+    authorization: {
+      v: 1,
+      trigger: effectiveTrigger,
+      expectedProgress: {
+        checkpointRevision: input.expectedProgress.checkpointRevision,
+        eventSequence: input.expectedProgress.eventSequence,
+      },
+      ownerEpoch: input.ownerEpoch,
+      round: roundKey,
+      failure,
+      ...(causeAuditId === undefined ? {} : { causeAuditId }),
+    },
+    ...(removalAuditId === undefined ? {} : { revocationAuditId: removalAuditId }),
+  }
+  const receiptId = insertStoredReceipt(ctx, {
+    runId: input.runId,
+    kind: 'run.finalize',
+    commandId,
+    targetId: input.runId,
+    digest,
+    result: receiptResult,
+    committedAt: input.now,
+  })
+  const finalAdmitted: AdmittedRun = {
+    ...admitted,
+    owner: null,
+    run: {
+      ...admitted.run,
+      status: 'failed',
+      answer: null,
+      failure_code: failure.code,
+      failure_message: failure.message,
+      failure_retryable: 0,
+      checkpoint_revision: nextCheckpoint,
+      ended_at: atIso,
+    },
+  }
+  return {
+    kind: 'finalized',
+    run: mapRunFact(finalAdmitted, finishedEvent.sequence),
+    progress: { checkpointRevision: nextCheckpoint, eventSequence: finishedEvent.sequence },
+    receipt: makeReceipt(receiptId, commandId, { runId: input.runId }, digest, input.now, input.scope),
+    events,
+    wakeScheduler: true,
+    failureCode: failure.code,
+    causeAuditId: removalAuditId ?? causeAuditId ?? '',
+  }
+}
+
 function finalizeRun(ctx: LifecycleTxContext, input: FinalizeRunInput): FinalizeRunResult {
   assertRevision(input.expectedCheckpointRevision, 'expectedCheckpointRevision')
   assertEpoch(input.now, 'now')
@@ -6147,7 +6712,7 @@ export function readLifecycleRunStateImpl(ctx: LifecycleTxContext, input: { read
        WHERE run_id = ? AND status <> 'closed' ORDER BY revision DESC, round_id DESC LIMIT 1`
     )
     .get(input.runId)
-  const openRound = roundRow === undefined ? undefined : roundFact(rowOf(roundRow), input.scope, input.runId)
+  const openRound = roundRow === undefined ? undefined : roundFactWithBlock(ctx.db, rowOf(roundRow), input.scope, input.runId)
   const callRows = ctx.db
     .prepare(
       `SELECT c.batch_id, c.ordinal, c.tool_call_id, c.operation_id, c.capability_ref, c.capability_revision,
@@ -6244,6 +6809,7 @@ export function readLifecycleRunStateImpl(ctx: LifecycleTxContext, input: { read
     checkpointRevision: numberOf(admitted.run, 'checkpoint_revision'),
     eventSequence: numberOf(admitted.run, 'last_event_seq'),
     ...(admitted.owner !== null ? { owner: admitted.owner } : {}),
+    ...(typeof admitted.lifecycle.lifecycle_owner_epoch === 'number' ? { ownerEpoch: admitted.lifecycle.lifecycle_owner_epoch } : {}),
     ...(typeof admitted.run.cancel_requested_at === 'string' ? { cancelRequestedAt: admitted.run.cancel_requested_at } : {}),
     ...(routes !== undefined ? { routes } : {}),
     openWaits,

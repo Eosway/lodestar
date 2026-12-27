@@ -5588,7 +5588,12 @@ describe('P02-30 governed lifecycle assembly over real TCP', () => {
     expect(modelCalls).toBe(0)
     const terminal = new DatabaseSync(path, { readOnly: true })
     try {
-      expect(terminal.prepare('SELECT COUNT(*) AS count FROM runtime_lifecycle_terminals WHERE run_id = ?').get(runId)).toEqual({ count: 0 })
+      expect(terminal.prepare('SELECT COUNT(*) AS count FROM runtime_lifecycle_terminals WHERE run_id = ?').get(runId)).toEqual({ count: 1 })
+      expect(terminal.prepare('SELECT status, failure_code, failure_retryable FROM runtime_runs WHERE id = ?').get(runId)).toEqual({
+        status: 'failed',
+        failure_code: 'AUTHORIZATION_TIMEOUT',
+        failure_retryable: 0,
+      })
     } finally {
       terminal.close()
     }
@@ -8560,9 +8565,15 @@ describe('P02-30 governed lifecycle assembly over real TCP', () => {
       expect(snapshot(path, runId)).toBe(beforeLate)
       expect(modelCalls).toBe(0)
       expect(outbound).toBe(0)
-      const snapBody = (await (await fetch(`${base}/runs/${runId}/snapshot`, { headers })).json()) as { run: { status: string } }
-      expect(snapBody.run.status).toBe('waiting')
-      expect(JSON.parse(snapshot(path, runId)).audits.filter((audit: { kind: string }) => audit.kind === 'authorization.determinate')).toEqual([])
+      const snapBody = (await (await fetch(`${base}/runs/${runId}/snapshot`, { headers })).json()) as {
+        run: { status: string; failure?: { code: string; retryable: boolean } }
+      }
+      expect(snapBody.run.status).toBe('failed')
+      expect(snapBody.run.failure).toMatchObject({ code: 'AUTHORIZATION_TIMEOUT', retryable: false })
+      const auditKinds = JSON.parse(snapshot(path, runId)).audits.map((audit: { kind: string }) => audit.kind)
+      expect(auditKinds).toContain('authorization.deadline-expired')
+      expect(auditKinds).toContain('run.finalized')
+      expect(auditKinds.filter((kind: string) => kind === 'authorization.determinate')).toEqual([])
     }
 
     {
@@ -14321,3 +14332,157 @@ it('16b overlaps a real recovery page with Wait and resume winners without wakin
     }
   }
 }, 12_000)
+
+describe('A04-4 public reauthorize contract over real TCP', () => {
+  it('publishes blocks, revises on 202, replays without writes and separates execution authority from read rights', async () => {
+    const path = prepare('a04-4-reauthorize')
+    const fixture = makeHost()
+    fixture.setModelAllowed(false)
+    let executionCalls = 0
+    const host = {
+      ...fixture.host,
+      async authorizeRunExecution(input: {
+        readonly scope: { readonly subjectId: string; readonly domainId: string }
+        readonly runId: string
+        readonly roundId: string
+        readonly requestRevision: number
+        readonly pendingStep: string
+        readonly checkpointRevision: number
+        readonly now: number
+      }) {
+        executionCalls += 1
+        return {
+          outcome: 'granted' as const,
+          scope: input.scope,
+          runId: input.runId,
+          roundId: input.roundId,
+          requestRevision: input.requestRevision,
+          pendingStep: input.pendingStep,
+          checkpointRevision: input.checkpointRevision,
+          proofRef: `exec-proof-${executionCalls}`,
+          grantValidUntil: input.now + 60_000,
+        }
+      },
+    }
+    const assembly = await createLifecycleGovernanceAssembly(options(path, { ...fixture, host } as HostFixture, { recoveryIntervalMs: 5_000 }))
+    assemblies.push(assembly)
+    const base = await listen(assembly)
+    const headers = { 'x-test-subject': 'actor_a', 'x-test-domain': 'domain_a', 'content-type': 'application/json' }
+    const created = await fetch(`${base}/runs`, { method: 'POST', headers, body: JSON.stringify({ input: 'reauthorize me' }) })
+    expect(created.status).toBe(202)
+    const { runId } = (await created.json()) as { runId: string }
+    let snapshot:
+      | {
+          run: {
+            status: string
+            authorization?: { state: string; blockId: string; requestRevision: number; deadline: string }
+          }
+          lastEventSeq: number
+        }
+      | undefined
+    await waitFor(async () => {
+      const response = await fetch(`${base}/runs/${runId}/snapshot`, { headers })
+      if (response.status !== 200) return false
+      snapshot = (await response.json()) as typeof snapshot
+      return snapshot?.run.status === 'waiting' && snapshot.run.authorization !== undefined
+    })
+    const required = snapshot!.run.authorization!
+    expect(required.state).toBe('required')
+    expect(required.blockId).toMatch(/^blk_[0-9a-f]{32}$/)
+    expect(required.requestRevision).toBe(1)
+    const eventsAbort = new AbortController()
+    const events = await fetch(`${base}/runs/${runId}/events`, { headers, signal: eventsAbort.signal })
+    expect(events.status).toBe(200)
+    const eventsReader = events.body!.getReader()
+    const decoder = new TextDecoder()
+    let eventsText = ''
+    for (let index = 0; index < 20 && !eventsText.includes('"stream-ready"'); index += 1) {
+      const chunk = await eventsReader.read()
+      if (chunk.done) break
+      eventsText += decoder.decode(chunk.value, { stream: true })
+    }
+    eventsAbort.abort()
+    await eventsReader.cancel().catch(() => {})
+    expect(eventsText).toContain(`"blockId":"${required.blockId}"`)
+    expect(eventsText).toContain('"authorization":{"state":"required"')
+
+    const missingKey = await fetch(`${base}/runs/${runId}/reauthorize`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ blockId: required.blockId, requestRevision: required.requestRevision }),
+    })
+    expect(missingKey.status).toBe(400)
+    expect(await missingKey.json()).toEqual({ error: 'invalid_idempotency_key' })
+
+    const stale = await fetch(`${base}/runs/${runId}/reauthorize`, {
+      method: 'POST',
+      headers: { ...headers, 'idempotency-key': 'reauth-stale-1' },
+      body: JSON.stringify({ blockId: `blk_${'0'.repeat(32)}`, requestRevision: required.requestRevision }),
+    })
+    expect(stale.status).toBe(409)
+    expect(await stale.json()).toEqual({ error: 'stale_authorization_revision' })
+    expect(executionCalls).toBe(0)
+
+    const gate = { entered: () => {}, release: Promise.resolve() }
+    let releaseGate!: () => void
+    const gateEntered = new Promise<void>((resolve) => {
+      gate.entered = resolve
+    })
+    gate.release = new Promise<void>((resolve) => {
+      releaseGate = resolve
+    })
+    fixture.setAuthorityGate({ action: 'model.request', entered: gate.entered, release: gate.release })
+    const accepted = await fetch(`${base}/runs/${runId}/reauthorize`, {
+      method: 'POST',
+      headers: { ...headers, 'idempotency-key': 'reauth-ok-1' },
+      body: JSON.stringify({ blockId: required.blockId, requestRevision: required.requestRevision }),
+    })
+    expect(accepted.status).toBe(202)
+    const acceptedBody = (await accepted.json()) as {
+      runId: string
+      blockId: string
+      requestRevision: number
+      acceptedRevision: number
+      deadline: string
+    }
+    expect(Object.keys(acceptedBody).sort()).toEqual(['acceptedRevision', 'blockId', 'deadline', 'requestRevision', 'runId'])
+    expect(acceptedBody).toEqual({
+      runId,
+      blockId: required.blockId,
+      requestRevision: 1,
+      acceptedRevision: 2,
+      deadline: required.deadline,
+    })
+    expect(executionCalls).toBe(1)
+    const afterAccept = (await (await fetch(`${base}/runs/${runId}/snapshot`, { headers })).json()) as {
+      run: { authorization?: { state: string; blockId: string; requestRevision: number; deadline: string } }
+    }
+    expect(afterAccept.run.authorization).toEqual({
+      state: 'accepted',
+      blockId: required.blockId,
+      requestRevision: 2,
+      deadline: required.deadline,
+    })
+    const auditCount = (): number => {
+      const db = new DatabaseSync(path, { readOnly: true })
+      try {
+        return (db.prepare('SELECT COUNT(*) AS n FROM runtime_lifecycle_run_audit WHERE run_id = ?').get(runId) as { n: number }).n
+      } finally {
+        db.close()
+      }
+    }
+    const beforeReplay = auditCount()
+    const replay = await fetch(`${base}/runs/${runId}/reauthorize`, {
+      method: 'POST',
+      headers: { ...headers, 'idempotency-key': 'reauth-ok-1' },
+      body: JSON.stringify({ blockId: required.blockId, requestRevision: required.requestRevision }),
+    })
+    expect(replay.status).toBe(202)
+    expect(await replay.json()).toEqual(acceptedBody)
+    expect(auditCount()).toBe(beforeReplay)
+    expect(executionCalls).toBe(2)
+    await gateEntered
+    releaseGate()
+    await assembly.close()
+  }, 12_000)
+})

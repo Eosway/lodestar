@@ -190,6 +190,15 @@ export interface AuthorizationRoundFact {
   readonly claimedBy?: ExecutionOwner
   readonly closedAt?: EpochMillis
   readonly closeReason?: AuthorizationCloseReason
+  /** 当前公开阻塞块标识（非终态轮才有）。 */
+  readonly blockId?: string
+}
+
+export interface PublicAuthorizationProjection {
+  readonly state: 'required' | 'accepted'
+  readonly blockId: string
+  readonly requestRevision: number
+  readonly deadline: EpochMillis
 }
 
 export interface AuthorizationGrantFact {
@@ -220,6 +229,8 @@ export interface AuthorizationResumeReceipt {
   readonly contextRef: ContextRef
   readonly committedAt: EpochMillis
   readonly wakeScheduler: boolean
+  readonly blockId?: string
+  readonly publicRequestRevision?: Revision
 }
 
 export interface ResumeAuthorizationInput {
@@ -233,7 +244,59 @@ export interface ResumeAuthorizationInput {
   readonly contextValidUntil: EpochMillis
   readonly now: EpochMillis
   readonly audit: AuditFact
+  /** 公开续权可选绑定：只用于公开路由；私有 30 测试保持省略。 */
+  readonly publicResume?: { readonly blockId: string; readonly requestRevision: Revision }
+  /** 公开路由的历史重取：原回执已存在时允许不再提供新上下文。 */
+  readonly replayContextValidUntil?: EpochMillis
 }
+
+export interface AuthorizationResumeReceiptRecord {
+  readonly roundId: string
+  readonly requestRevision: Revision
+  readonly acceptedRevision: Revision
+  readonly deadline: EpochMillis
+  readonly contextRef: ContextRef
+  readonly publicResume?: {
+    readonly v: 1
+    readonly runId: RunId
+    readonly blockId: string
+    readonly requestRevision: Revision
+    readonly acceptedRevision: Revision
+    readonly deadline: string
+  }
+}
+
+export type AuthorizationFinalizeTrigger = 'revoked' | 'deadline'
+
+export interface AuthorizationFinalizeInput {
+  readonly scope: TrustedScope
+  readonly runId: RunId
+  readonly now: EpochMillis
+  readonly expectedProgress: ProgressPosition
+  readonly ownerEpoch: number
+  readonly pendingStep: string
+  readonly round: AuthorizationRoundRef | null
+  readonly trigger: AuthorizationFinalizeTrigger
+  /** 撤销证明引用（事务内只核已取得的当前性；不持久化原文）。 */
+  readonly proofRef?: ProofRef
+  readonly proofValidUntil?: EpochMillis
+}
+
+export type AuthorizationFinalizeResult =
+  | {
+      readonly kind: 'finalized'
+      readonly run: RunFact
+      readonly progress: ProgressPosition
+      readonly receipt: CommandReceipt
+      readonly events: readonly CommittedEvent[]
+      readonly wakeScheduler: boolean
+      readonly failureCode: 'AUTHORIZATION_REVOKED' | 'AUTHORIZATION_TIMEOUT' | 'OPERATION_OUTCOME_UNKNOWN'
+      readonly causeAuditId: string
+    }
+  | { readonly kind: 'already-terminal'; readonly run: RunFact }
+  | { readonly kind: 'cancelled-pending' }
+  | { readonly kind: 'stale'; readonly reason: string }
+  | { readonly kind: 'owner-active' }
 
 export interface ResolveAuthorizationDeadlineInput {
   readonly scope: TrustedScope
@@ -1016,6 +1079,7 @@ export interface LifecycleRunState {
   readonly checkpointRevision: Revision
   readonly eventSequence: number
   readonly owner?: ExecutionOwner
+  readonly ownerEpoch?: number
   readonly cancelRequestedAt?: string
   readonly routes?: readonly NormalizedRouteHint[]
   readonly openWaits: readonly LifecycleOpenWaitFact[]
