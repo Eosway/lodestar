@@ -286,6 +286,7 @@ export interface ComposeGovernedInput {
   readonly store: LifecycleGovernedSqliteStore
   readonly host: GovernanceHost
   readonly logger: ServerLogger
+  readonly capset: LoadedCapset
 }
 
 export interface GovernedComposed {
@@ -300,12 +301,27 @@ export interface GovernedComposed {
  * opened lifecycle store and its lock; this function never opens or closes it.
  */
 export async function composeGoverned(input: ComposeGovernedInput): Promise<GovernedComposed> {
+  const candidate = input as unknown as Record<string, unknown>
+  for (const key of ['runtime', 'createTransport', 'streamFn', 'driver'] as const) {
+    if (Object.hasOwn(candidate, key) && candidate[key] !== undefined) {
+      throw new Error(`governed compose refuses override: ${key}`)
+    }
+  }
   const modelService = createModelService(input.settings.model)
   return createGovernedLifecycleRuntime({
     store: input.store,
     host: input.host,
     databasePath: input.settings.databasePath,
     modelService,
+    capset: input.capset,
+    outbound: {
+      backendBaseUrl: input.settings.backendBaseUrl,
+      modelBaseUrl: input.settings.model.baseUrl,
+      ...(input.settings.identityMode === 'dev' && input.settings.devIdentity.authorization !== undefined
+        ? { authorization: input.settings.devIdentity.authorization }
+        : {}),
+      writeToolsMode: input.settings.writeToolsMode,
+    },
     logger: input.logger,
     recoveryIntervalMs: input.settings.approvalSweepMs,
   })

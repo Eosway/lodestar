@@ -15,6 +15,7 @@ import type {
 } from '@eosway/lodestar-control'
 
 import { projectModelSystemAndTools, type ModelService } from '../model.js'
+import { createModelOutbound } from '../outbound/model.js'
 
 export interface LifecycleSyntheticModelInput {
   readonly scope: TrustedScope
@@ -43,6 +44,13 @@ export interface LifecycleModelGrantClaimInput {
 
 export interface LifecycleModelPermit {
   consume(): boolean
+  readonly binding?: {
+    readonly scope: TrustedScope
+    readonly runId: RunId
+    readonly attemptId: string
+    readonly permissionRef: string
+    readonly validUntil: number
+  }
 }
 
 export type ClaimLifecycleModelGrant = (input: LifecycleModelGrantClaimInput) => LifecycleModelPermit | undefined
@@ -69,6 +77,10 @@ export interface LifecycleSyntheticModelExecutionOptions extends LifecycleModelE
 export interface LifecycleRealModelExecutionOptions extends LifecycleModelExecutionCommonOptions {
   readonly modelService: ModelService
   readonly claimModelGrant: ClaimLifecycleModelGrant
+  readonly modelOutbound?: {
+    readonly baseUrl: string
+    readonly clock: { now(): number }
+  }
 }
 
 export type LifecycleModelExecutionOptions = LifecycleSyntheticModelExecutionOptions | LifecycleRealModelExecutionOptions
@@ -1062,7 +1074,15 @@ export function createLifecycleModelExecution(options: LifecycleModelExecutionOp
             state.actualSent = true
             state.responded = true
           },
-          () => failureStream('authority-lost') as never
+          () => failureStream('authority-lost') as never,
+          realOptions.modelOutbound === undefined
+            ? undefined
+            : {
+                target: `/runs/${state.runId}/model/attempts/${state.attemptId}`,
+                requestDigest: initialComputed.digest,
+                baseUrl: realOptions.modelOutbound.baseUrl,
+                clock: realOptions.modelOutbound.clock,
+              }
         )
       }
       const frozenActual = freezeValue({
@@ -1249,11 +1269,24 @@ export function createBoundModelStream(
   modelService: ModelService,
   permit: LifecycleModelPermit,
   onSent: () => void,
-  rejectedModelStream: () => ReturnType<ModelService['streamFn']>
+  rejectedModelStream: () => ReturnType<ModelService['streamFn']>,
+  outbound?: {
+    readonly target: string
+    readonly requestDigest: string
+    readonly baseUrl: string
+    readonly clock: { now(): number }
+  }
 ): ModelService['streamFn'] {
   return (model, context, streamOptions) => {
     if (!permit.consume()) return rejectedModelStream()
     onSent()
+    if (outbound !== undefined && permit.binding !== undefined) {
+      return createModelOutbound({ modelService, baseUrl: outbound.baseUrl, clock: outbound.clock as never }).streamFor({
+        grant: permit.binding,
+        target: outbound.target,
+        requestDigest: outbound.requestDigest,
+      })(model, context, streamOptions)
+    }
     return modelService.streamFn(model, context, streamOptions)
   }
 }

@@ -36,6 +36,7 @@ export interface GovernedBootstrapDeps {
   readonly logger?: ServerLogger
   readonly listen?: ListenFn
   readonly signals?: boolean
+  readonly loadCapset?: (settings: ServerSettings) => Promise<LoadedCapset>
   readonly governed: { readonly governanceHost?: GovernanceHost }
 }
 
@@ -154,7 +155,14 @@ async function startGoverned(settings: RuntimeSettings, host: GovernanceHost, de
   try {
     store = openLifecycleGovernedSqliteStore(settings.databasePath)
     const openedStore = store
-    const composed = await composeGoverned({ settings, store: openedStore, host, logger })
+    const load =
+      deps.loadCapset ??
+      ((loaded: ServerSettings) => loadCapsetFromDisk({ dir: loaded.capsetDir, schemas: loadSchemas(), dataScopePolicy: loaded.scopePolicy }))
+    const capset = await load(settings).catch((error: unknown) => {
+      if (error instanceof CapsetLoadError) logger.error({ err: error, issues: error.issues }, '包加载失败')
+      throw error
+    })
+    const composed = await composeGoverned({ settings, store: openedStore, host, logger, capset })
     governed = composed
     {
       const store = openedStore

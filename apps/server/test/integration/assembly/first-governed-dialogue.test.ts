@@ -9,6 +9,7 @@ import { DatabaseSync } from 'node:sqlite'
 
 import type { FastifyRequest } from 'fastify'
 import { createAssistantMessageEventStream } from '@earendil-works/pi-ai'
+import { loadCapset as loadCapsetFromDisk } from '@eosway/lodestar-runtime/node'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   enableLifecycleGovernance,
@@ -25,6 +26,7 @@ import type { EnvSource } from '../../../src/env/index.js'
 import type { GovernanceHost } from '../../../src/identity.js'
 import type { ServerLogger } from '../../../src/logging.js'
 import { createModelService } from '../../../src/model.js'
+import { loadSchemas } from '../../../src/schemas.js'
 import { findSafeLoopbackPort } from '../../support/integration/safe-loopback.js'
 
 const lifecycleOpenState = vi.hoisted(() => ({
@@ -133,6 +135,26 @@ function prepareLifecycle(prefix: string): string {
   base.close()
   enableLifecycleGovernance(path)
   return path
+}
+
+let minimalCapsetPromise: Promise<Awaited<ReturnType<typeof loadCapsetFromDisk>>> | undefined
+function minimalCapset(): Promise<Awaited<ReturnType<typeof loadCapsetFromDisk>>> {
+  if (minimalCapsetPromise === undefined) {
+    minimalCapsetPromise = (async () => {
+      const dir = mkdtempSync(join(tmpdir(), 'lodestar-p01-capset-'))
+      try {
+        writeFileSync(
+          join(dir, 'capset.json'),
+          JSON.stringify({ name: 'p01-minimal', version: '0.1.0', requiresKernel: '>=0.0.0', capabilities: { supported: [] } }),
+          'utf8'
+        )
+        return await loadCapsetFromDisk({ dir, schemas: loadSchemas(), dataScopePolicy: 'off' })
+      } finally {
+        rmSync(dir, { recursive: true, force: true })
+      }
+    })()
+  }
+  return minimalCapsetPromise
 }
 
 afterEach(() => {
@@ -434,6 +456,7 @@ function governedDeps(host: GovernanceHost, logger: TestLogger, listen?: Governe
     governed: { governanceHost: host },
     logger: logger as unknown as ServerLogger,
     signals: false,
+    loadCapset: () => minimalCapset(),
     ...(listen === undefined ? {} : { listen }),
   }
 }
@@ -713,7 +736,7 @@ async function seedPendingVerificationRuns(path: string, prefix: string, count: 
 function writeGovernedChildScript(path: string): void {
   const lines = [
     "import { createRequire } from 'node:module'",
-    "import { appendFileSync, existsSync, writeFileSync } from 'node:fs'",
+    "import { appendFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs'",
     "import { resolve } from 'node:path'",
     "import { pathToFileURL } from 'node:url'",
     'const serverDir = process.argv[2]',
@@ -758,8 +781,11 @@ function writeGovernedChildScript(path: string): void {
     '    observeInvalidation() { return () => {} },',
     '  }',
     "  const logger = { level: 'silent', trace() {}, debug() {}, info() {}, warn() {}, error() {}, fatal() {}, silent() {}, child() { return this } }",
+    "  const capsetDir = resolve(scenario.dbPath, '..', 'p01-child-capset')",
+    '  mkdirSync(capsetDir, { recursive: true })',
+    "  writeFileSync(resolve(capsetDir, 'capset.json'), JSON.stringify({ name: 'p01-child-min', version: '0.1.0', requiresKernel: '>=0.0.0', capabilities: { supported: [] } }))",
     '  const env = {',
-    "    BACKEND_BASE_URL: 'http://127.0.0.1:1', CAPSET_DIR: '/tmp/capset', MODEL_BASE_URL: scenario.modelBaseUrl,",
+    "    BACKEND_BASE_URL: 'http://127.0.0.1:1', CAPSET_DIR: capsetDir, MODEL_BASE_URL: scenario.modelBaseUrl,",
     "    MODEL_API_KEY: 'p01-model-key', MODEL_ID: 'p01-loopback-model', LODESTAR_MODEL_THINKING_FORMAT: 'qwen-chat-template',",
     "    LODESTAR_SCOPE_POLICY: 'off', IDENTITY_MODE: 'dev', ACTOR_ID: 'actor-test',",
     "    LODESTAR_DB_PATH: scenario.dbPath, LODESTAR_APPROVAL_SWEEP_MS: scenario.approvalSweepMs, LODESTAR_RUNTIME_MODE: 'governed',",
@@ -1896,6 +1922,8 @@ describe('P01 normal startup governed dialogue', () => {
       host: hostFixture.host,
       databasePath: path,
       modelService: modelServiceFor(modelServer),
+      capset: await minimalCapset(),
+      outbound: { backendBaseUrl: 'http://127.0.0.1:1', modelBaseUrl: modelServer.baseUrl, authorization: 'Bearer p01', writeToolsMode: 'off' },
       logger: logger as unknown as ServerLogger,
       recoveryIntervalMs: 20,
     })
@@ -1956,6 +1984,8 @@ describe('P01 normal startup governed dialogue', () => {
       host: hostFixture.host,
       databasePath: path,
       modelService: modelServiceFor(modelServer),
+      capset: await minimalCapset(),
+      outbound: { backendBaseUrl: 'http://127.0.0.1:1', modelBaseUrl: modelServer.baseUrl, authorization: 'Bearer p01', writeToolsMode: 'off' },
       logger: logger as unknown as ServerLogger,
       recoveryIntervalMs: 20,
     })
@@ -2625,6 +2655,8 @@ describe('P01 normal startup governed dialogue', () => {
       host: hostFixture.host,
       databasePath: path,
       modelService: modelServiceFor(modelServer),
+      capset: await minimalCapset(),
+      outbound: { backendBaseUrl: 'http://127.0.0.1:1', modelBaseUrl: modelServer.baseUrl, authorization: 'Bearer p01', writeToolsMode: 'off' },
       logger: logger as unknown as ServerLogger,
       recoveryIntervalMs: 0,
     })

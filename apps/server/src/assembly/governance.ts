@@ -23,6 +23,7 @@ import {
   type ResourceAccessApplication,
 } from '@eosway/lodestar-control'
 import type { CapabilityResolver } from '@eosway/lodestar-control'
+import type { CompiledCapset } from '@eosway/lodestar-runtime'
 import {
   isGovernedSqliteStore,
   lockPathFor,
@@ -41,8 +42,13 @@ import type { GovernanceHost } from '../identity.js'
 import type { ServerLogger } from '../logging.js'
 import type { RuntimeFaultHooks } from '../run/fault-hooks.js'
 import { createLifecycleModelExecution, type ClaimLifecycleModelGrant, type LifecycleSyntheticModel } from './lifecycle-driver.js'
+import { createCapsetTooling } from './capset-resolver.js'
 import { sha256Hex } from '../store/runtime/helpers.js'
 import type { ModelService } from '../model.js'
+import type { WriteToolsMode } from '../env/index.js'
+import { createBusinessOutbound, pendingContextFromFact, type PendingVerificationContext } from '../outbound/business.js'
+import { createControlledHttpEgress } from '../outbound/http.js'
+import { wireWriteTools } from '../write-tools.js'
 
 const OWNER_LIVENESS_TIMEOUT_MS = 100
 const ownerInstanceStates = new Map<string, 'active' | 'drained'>()
@@ -957,6 +963,13 @@ export function createModelGrantController(clock: ClockPort): ModelGrantControll
           consumed = true
           return true
         },
+        binding: {
+          scope: { subjectId: grant.scope.subjectId, domainId: grant.scope.domainId },
+          runId: grant.runId,
+          attemptId: grant.attemptId,
+          permissionRef: grant.permissionRef,
+          validUntil: grant.validUntil,
+        },
       }
     },
     clear() {
@@ -970,6 +983,13 @@ export interface GovernedLifecycleRuntimeOptions {
   readonly host: GovernanceHost
   readonly databasePath: string
   readonly modelService: ModelService
+  readonly capset: CompiledCapset
+  readonly outbound: {
+    readonly backendBaseUrl: string
+    readonly modelBaseUrl: string
+    readonly authorization?: string
+    readonly writeToolsMode: WriteToolsMode
+  }
   readonly logger?: ServerLogger
   readonly capabilities?: CapabilitiesView
   readonly heartbeatMs?: number
@@ -994,6 +1014,12 @@ export interface GovernedLifecycleRuntime {
  * the recovery/HTTP lifecycle. The caller owns the store and lock.
  */
 export function createGovernedLifecycleRuntime(options: GovernedLifecycleRuntimeOptions): GovernedLifecycleRuntime {
+  const candidateOptions = options as unknown as Record<string, unknown>
+  for (const key of ['runtime', 'createTransport', 'streamFn', 'driver'] as const) {
+    if (Object.hasOwn(candidateOptions, key) && candidateOptions[key] !== undefined) {
+      throw new Error(`governed lifecycle refuses override: ${key}`)
+    }
+  }
   const store = options.store
   if (!isGovernedSqliteStore(store)) throw new Error('lifecycle governed SQLite brand check failed')
   const raw = store.lifecycle
@@ -1055,9 +1081,16 @@ export function createGovernedLifecycleRuntime(options: GovernedLifecycleRuntime
     const strict = token?.active === true
     return checkInitialRead('readRecoveryPage', strict, result)
   }
+  const pendingVerificationContexts = new Map<string, PendingVerificationContext>()
   const readPendingVerificationPage: LifecyclePersistence['readPendingVerificationPage'] = async (input) => {
     const token = initialRecoveryContext.getStore()
     const result = await raw.readPendingVerificationPage(input)
+    if (result.ok) {
+      for (const item of result.value) {
+        if (pendingVerificationContexts.size >= 1024) pendingVerificationContexts.clear()
+        pendingVerificationContexts.set(item.dispatchId, pendingContextFromFact(input.scope, item))
+      }
+    }
     const strict = token?.active === true
     return checkInitialRead('readPendingVerificationPage', strict, result)
   }
@@ -1093,17 +1126,28 @@ export function createGovernedLifecycleRuntime(options: GovernedLifecycleRuntime
     access: store.access,
     admission: store.admission,
   })
-  const definitions: readonly LifecycleToolDefinition[] = []
+  const wire = wireWriteTools(options.capset, options.outbound.writeToolsMode, { logger: options.logger })
+  const tooling = createCapsetTooling({ capset: options.capset, registry: wire.registry })
+  const definitions: readonly LifecycleToolDefinition[] = tooling.definitions
+  const egress = createControlledHttpEgress({
+    baseUrl: options.outbound.backendBaseUrl,
+    authorization: () => options.outbound.authorization,
+    clock,
+  })
+  const business = createBusinessOutbound({
+    tooling,
+    lifecycle: strictLifecycle,
+    egress,
+    clock,
+    pendingVerification: (dispatchId) => pendingVerificationContexts.get(dispatchId),
+  })
   const modelExecution: LifecycleModelExecutionPort = createLifecycleModelExecution({
     definitions,
     modelService: options.modelService,
     claimModelGrant,
+    modelOutbound: { baseUrl: options.outbound.modelBaseUrl, clock },
   })
-  const operationExecutor: LifecycleOperationExecutor = {
-    async execute() {
-      return { kind: 'failed', text: 'business tools are unavailable in this governed dialogue slice', isError: true, truncated: false }
-    },
-  }
+  const operationExecutor: LifecycleOperationExecutor = business.operationExecutor
   const resumeLedger = createResumeContextLedger()
   const lifecycleApp = createLifecycleApplication({
     clock,
@@ -1115,9 +1159,11 @@ export function createGovernedLifecycleRuntime(options: GovernedLifecycleRuntime
     authorization: strictLifecycle,
     modelExecution,
     operationExecutor,
-    resolver: syntheticCapabilityResolver(definitions, undefined),
+    resolver: tooling.resolver,
     definitions,
     capsetRef: 'lifecycle',
+    confirmedWrite: business.confirmedWrite,
+    boundRead: business.boundRead,
     instanceId,
     executionInstances: defaultOwnerLiveness,
     notifications: {
@@ -1360,6 +1406,7 @@ export function createGovernedLifecycleRuntime(options: GovernedLifecycleRuntime
       } finally {
         grantController.clear()
         knownScopes.clear()
+        pendingVerificationContexts.clear()
         stopped = true
         ownerInstanceStates.set(instanceId, 'drained')
       }
