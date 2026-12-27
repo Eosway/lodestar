@@ -1,5 +1,6 @@
 // Real HTTP SSE streaming coverage: catch-up, transient frames, backpressure and subscriber limits.
 import { mkdtempSync, rmSync } from 'node:fs'
+import { DatabaseSync } from 'node:sqlite'
 import { get as httpGet, ServerResponse, type IncomingMessage } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -279,7 +280,7 @@ async function waitFor<T>(read: () => Promise<T | undefined> | T | undefined, ti
 async function harness(
   streamFn: StreamFn,
   tools: readonly unknown[] = [TOAST_TOOL]
-): Promise<{ store: RuntimeStore; composed: Awaited<ReturnType<typeof compose>> }> {
+): Promise<{ store: RuntimeStore; composed: Awaited<ReturnType<typeof compose>>; path: string }> {
   const path = tempDbPath('progress-server')
   const store = openRuntimeStore(path)
   store.createConversation(ACTOR, { id: 'conv_progress', title: '进度会话', createdAt: T0 })
@@ -290,7 +291,7 @@ async function harness(
     runtime: { streamFn, recoveryIntervalMs: 0 },
     logger: new TestLogger() as unknown as ServerLogger,
   })
-  return { store, composed }
+  return { store, composed, path }
 }
 
 interface SseCollector {
@@ -485,6 +486,100 @@ describe('streaming backpressure and transient SSE frames', () => {
       await h.composed.close()
     }
   })
+
+  it('holds ordinary-route transient frames until the five-key ready under real TCP backpressure', async () => {
+    const h = await harness(multiToolStream([]), [TOAST_TOOL])
+    const base = await h.composed.app.listen({ port: await findSafeLoopbackPort(), host: '127.0.0.1' })
+    const runId = 'run_prog_pre_ready'
+    try {
+      h.store.createConversation(ACTOR, { id: 'conv_pre_ready', title: '预就绪', createdAt: T0 })
+      h.store.createRun(ACTOR, { id: runId, conversationId: 'conv_pre_ready', createdAt: T0 })
+      h.store.updateRunStatus(ACTOR, runId, { status: 'running', at: T1 })
+      const db = new DatabaseSync(h.path)
+      try {
+        const insert = db.prepare('INSERT INTO runtime_events (run_id, seq, type, at, payload) VALUES (?, ?, ?, ?, ?)')
+        const payload = JSON.stringify({ status: 'running', waitingCount: 0, pad: 'h'.repeat(32_000) })
+        for (let seq = 3; seq <= 32; seq += 1) insert.run(runId, seq, 'run.status', T1, payload)
+        db.prepare('UPDATE runtime_runs SET last_event_seq = 32 WHERE id = ?').run(runId)
+      } finally {
+        db.close()
+      }
+      const url = new URL(base)
+      let response: IncomingMessage | undefined
+      let text = ''
+      let localPort: number | undefined
+      let headersSeen!: () => void
+      const headersPromise = new Promise<void>((resolve) => {
+        headersSeen = resolve
+      })
+      const request = httpGet(
+        {
+          host: url.hostname,
+          port: Number(url.port),
+          path: `/runs/${encodeURIComponent(runId)}/events`,
+          headers: { accept: 'text/event-stream' },
+        },
+        (incoming) => {
+          response = incoming
+          incoming.setEncoding('utf8')
+          incoming.pause()
+          incoming.on('data', (chunk: string) => {
+            text += chunk
+          })
+          headersSeen()
+        }
+      )
+      request.on('socket', (socket) => {
+        localPort = socket.localPort
+      })
+      const originalWrite = ServerResponse.prototype.write
+      let backpressured = false
+      const writeSpy = vi.spyOn(ServerResponse.prototype, 'write').mockImplementation(function (
+        this: ServerResponse,
+        chunk: unknown,
+        ...args: unknown[]
+      ): boolean {
+        const returned = Reflect.apply(originalWrite, this, [chunk, ...args]) as boolean
+        if (
+          typeof chunk === 'string' &&
+          chunk.startsWith('id: ') &&
+          localPort !== undefined &&
+          this.socket?.remotePort === localPort &&
+          returned === false &&
+          this.writableLength > 0
+        ) {
+          backpressured = true
+        }
+        return returned
+      })
+      try {
+        await headersPromise
+        await waitFor(() => (backpressured ? true : undefined), 4000, 'ordinary backpressure before ready')
+        expect(text).toBe('')
+        expect(h.composed.deltaBus.beginAttempt(ACTOR, runId, 'attempt_pre_ready')).toBe(true)
+        h.composed.deltaBus.publish(ACTOR, runId, messageFrame(runId, 'entry_pre_ready', 'pre-ready-transient', 'attempt_pre_ready'))
+        await delay(50)
+        response?.resume()
+        await waitFor(
+          () => (text.includes('event: stream-ready') && text.includes('pre-ready-transient') ? true : undefined),
+          4000,
+          'ordinary ready and queued transient'
+        )
+        const beforeReady = text.split('event: stream-ready')[0] ?? ''
+        expect(text.match(/event: stream-ready/g) ?? []).toHaveLength(1)
+        expect(text.indexOf('event: stream-ready')).toBeLessThan(text.indexOf('pre-ready-transient'))
+        expect(text.match(/pre-ready-transient/g) ?? []).toHaveLength(1)
+        expect(beforeReady).not.toContain('pre-ready-transient')
+        expect(beforeReady).not.toContain('event: message.delta')
+      } finally {
+        writeSpy.mockRestore()
+        request.destroy()
+        response?.destroy()
+      }
+    } finally {
+      await h.composed.close()
+    }
+  }, 15_000)
 
   it('closes only a slow SSE subscriber when pending bytes exceed the limit while a healthy subscriber keeps receiving', async () => {
     const h = await harness(multiToolStream([]), [TOAST_TOOL])

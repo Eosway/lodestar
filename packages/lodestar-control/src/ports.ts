@@ -42,10 +42,20 @@ export interface ExecutionInstancePort {
 export interface RunExecutionAuthorizationBinding {
   readonly scope: TrustedScope
   readonly runId: RunId
-  readonly roundId: string
-  readonly requestRevision: number
-  readonly pendingStep: string
+  /** Round-scoped binding (round revocation / reauthorize). Absent for no-round D4-1 checks. */
+  readonly roundId?: string
+  readonly requestRevision?: number
+  /** Actual pending step for returned runs; omitted for never-claimed queued runs. */
+  readonly pendingStep?: string
   readonly checkpointRevision: number
+  /** D4-1 no-round binding fields. */
+  readonly eventSequence?: number
+  readonly noRound?: 'queued' | 'returned'
+  readonly admissionSequence?: number
+  readonly queueHeadRunId?: RunId | null
+  readonly ownerEpoch?: number
+  readonly startedAt?: string
+  readonly openWaitCount?: number
 }
 
 export type RunExecutionAuthorizationDecision =
@@ -53,9 +63,9 @@ export type RunExecutionAuthorizationDecision =
       readonly outcome: 'granted'
       readonly scope: TrustedScope
       readonly runId: RunId
-      readonly roundId: string
-      readonly requestRevision: number
-      readonly pendingStep: string
+      readonly roundId?: string
+      readonly requestRevision?: number
+      readonly pendingStep?: string
       readonly checkpointRevision: number
       readonly proofRef: ProofRef
       readonly grantValidUntil: EpochMillis
@@ -71,6 +81,13 @@ export type RunExecutionAuthorizationDecision =
       readonly checkpointRevision?: number
       readonly proofRef?: ProofRef
       readonly validUntil?: EpochMillis
+      readonly eventSequence?: number
+      readonly noRound?: 'queued' | 'returned'
+      readonly admissionSequence?: number
+      readonly queueHeadRunId?: RunId | null
+      readonly ownerEpoch?: number
+      readonly startedAt?: string
+      readonly openWaitCount?: number
     }
   | { readonly outcome: 'unavailable'; readonly scope: TrustedScope; readonly runId: RunId; readonly reason?: string }
 

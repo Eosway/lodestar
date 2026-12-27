@@ -14144,7 +14144,7 @@ describe('A04-4 authorization finalization persistence', () => {
       })
       expect(db.prepare('SELECT COUNT(*) AS n FROM runtime_authorization_blocks WHERE run_id = ?').get(runId)).toEqual({ n: 1 })
       const audits = db
-        .prepare('SELECT audit_id, kind, source, actor_ref, reason, round_id FROM runtime_lifecycle_run_audit WHERE run_id = ? ORDER BY recorded_at, audit_id')
+        .prepare('SELECT audit_id, kind, source, actor_ref, reason, round_id FROM runtime_lifecycle_run_audit WHERE run_id = ? ORDER BY recorded_at, rowid')
         .all(runId) as Array<Record<string, unknown>>
       expect(audits.map((audit) => [audit.kind, audit.source, audit.actor_ref, audit.reason])).toEqual([
         ['authorization.blocked', 'system', 'control', 'authority-unavailable'],

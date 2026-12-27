@@ -71,6 +71,7 @@ export type {
   ReauthorizeRunOptions,
   RenameConversationResponse,
   RequestOptions,
+  RunAuthorizationView,
   RunEvent,
   RunEventEnvelope,
   RunEventType,

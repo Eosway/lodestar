@@ -4,6 +4,7 @@ import * as contract from '../../src/contract.js'
 import * as index from '../../src/index.js'
 import type {
   ArchiveConversationResponse,
+  RunAuthorizationView,
   CapabilitiesCatalogView,
   ConversationDetail,
   ConversationListResponse,
@@ -42,6 +43,12 @@ describe('public package surface', () => {
   })
 
   it('exposes typed client contracts without legacy switching keys or a generic request method', () => {
+    expectTypeOf<import('../../src/contract.js').RunAuthorizationView>().toEqualTypeOf<RunAuthorizationView>()
+    expectTypeOf<RunAuthorizationView>().toEqualTypeOf<import('@eosway/lodestar-spec').RunAuthorizationView>()
+    expectTypeOf<RunAuthorizationView>().toHaveProperty('state')
+    expectTypeOf<RunAuthorizationView>().toHaveProperty('blockId')
+    expectTypeOf<RunAuthorizationView>().toHaveProperty('requestRevision')
+    expectTypeOf<RunAuthorizationView>().toHaveProperty('deadline')
     expectTypeOf<LodestarClient>().not.toHaveProperty('request')
     expectTypeOf<Awaited<ReturnType<LodestarClient['decideApproval']>>>().toEqualTypeOf<DecisionView>()
     expectTypeOf<DecisionView>().not.toHaveProperty('runId')

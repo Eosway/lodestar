@@ -12,7 +12,13 @@ import type { AssistantMessage, Model, Api } from '@earendil-works/pi-ai'
 import type { FastifyRequest } from 'fastify'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { enableLifecycleGovernance, openLifecycleGovernedSqliteStore, openSqliteStore } from '@eosway/lodestar-persistence/sqlite'
-import type { CommitTurnInput, LifecycleToolDefinition, TrustedResourceRequest } from '@eosway/lodestar-control'
+import type {
+  CommitTurnInput,
+  LifecycleToolDefinition,
+  RunExecutionAuthorizationBinding,
+  RunExecutionAuthorizationDecision,
+  TrustedResourceRequest,
+} from '@eosway/lodestar-control'
 
 import {
   createLifecycleGovernanceAssembly,
@@ -14344,20 +14350,31 @@ describe('A04-4 public reauthorize contract over real TCP', () => {
       async authorizeRunExecution(input: {
         readonly scope: { readonly subjectId: string; readonly domainId: string }
         readonly runId: string
-        readonly roundId: string
-        readonly requestRevision: number
-        readonly pendingStep: string
+        readonly roundId?: string
+        readonly requestRevision?: number
+        readonly pendingStep?: string
         readonly checkpointRevision: number
+        readonly noRound?: 'queued' | 'returned'
         readonly now: number
       }) {
+        if (input.noRound !== undefined) {
+          return {
+            outcome: 'granted' as const,
+            scope: input.scope,
+            runId: input.runId,
+            checkpointRevision: input.checkpointRevision,
+            proofRef: 'queued-grant',
+            grantValidUntil: input.now + 60_000,
+          }
+        }
         executionCalls += 1
         return {
           outcome: 'granted' as const,
           scope: input.scope,
           runId: input.runId,
-          roundId: input.roundId,
-          requestRevision: input.requestRevision,
-          pendingStep: input.pendingStep,
+          roundId: input.roundId ?? '',
+          requestRevision: input.requestRevision ?? 0,
+          pendingStep: input.pendingStep ?? '',
           checkpointRevision: input.checkpointRevision,
           proofRef: `exec-proof-${executionCalls}`,
           grantValidUntil: input.now + 60_000,
@@ -14485,4 +14502,483 @@ describe('A04-4 public reauthorize contract over real TCP', () => {
     releaseGate()
     await assembly.close()
   }, 12_000)
+})
+
+describe('A04-4 D4-1 no-round revocation over real TCP', () => {
+  const scope = { subjectId: 'actor_a', domainId: 'domain_a' }
+  const headers = { 'x-test-subject': 'actor_a', 'x-test-domain': 'domain_a', 'content-type': 'application/json' }
+
+  const revokedEcho = (input: RunExecutionAuthorizationBinding & { readonly now: number }): RunExecutionAuthorizationDecision => ({
+    outcome: 'revoked',
+    scope: input.scope,
+    runId: input.runId,
+    reason: 'execution-revoked',
+    noRound: input.noRound,
+    checkpointRevision: input.checkpointRevision,
+    eventSequence: input.eventSequence,
+    admissionSequence: input.admissionSequence,
+    queueHeadRunId: input.queueHeadRunId ?? null,
+    ownerEpoch: input.ownerEpoch,
+    ...(input.startedAt === undefined ? {} : { startedAt: input.startedAt }),
+    ...(input.pendingStep === undefined ? {} : { pendingStep: input.pendingStep }),
+    ...(input.openWaitCount === undefined ? {} : { openWaitCount: input.openWaitCount }),
+    proofRef: `proof-${input.runId}-${input.noRound}`,
+    validUntil: input.now + 60_000,
+  })
+
+  it('revokes a queued non-head run without touching an active head and without outbound', async () => {
+    const path = prepare('d4-1-queued-nonhead')
+    const fixture = makeHost()
+    let releaseModel!: () => void
+    const modelGate = new Promise<void>((resolve) => {
+      releaseModel = resolve
+    })
+    let modelEntered = false
+    fixture.setAuthorityGate({
+      action: 'model.request',
+      entered: () => {
+        modelEntered = true
+      },
+      release: modelGate,
+    })
+    const executionInputs: Array<RunExecutionAuthorizationBinding & { readonly now: number }> = []
+    const host = {
+      ...fixture.host,
+      async authorizeRunExecution(input: RunExecutionAuthorizationBinding & { readonly now: number }) {
+        executionInputs.push(input)
+        if (input.noRound === 'queued' && input.queueHeadRunId !== input.runId) return revokedEcho(input)
+        return {
+          outcome: 'granted' as const,
+          scope: input.scope,
+          runId: input.runId,
+          checkpointRevision: input.checkpointRevision,
+          proofRef: 'queued-head-grant',
+          grantValidUntil: input.now + 60_000,
+        }
+      },
+    }
+    let modelCalls = 0
+    const assembly = await createLifecycleGovernanceAssembly(
+      options(path, { ...fixture, host } as HostFixture, {
+        recoveryIntervalMs: 5_000,
+        syntheticModel: {
+          model,
+          respond: () => {
+            modelCalls += 1
+            return scripted({ messages: [] })
+          },
+        },
+      })
+    )
+    assemblies.push(assembly)
+    const base = await listen(assembly)
+    try {
+      const first = await fetch(`${base}/runs`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ input: 'active head', routes: [{ path: '/orders' }] }),
+      })
+      expect(first.status).toBe(202)
+      const head = (await first.json()) as { runId: string; conversationId: string }
+      await waitFor(async () => modelEntered)
+      const second = await fetch(`${base}/runs`, {
+        method: 'POST',
+        headers: { ...headers, 'idempotency-key': 'd4-1-queued-nonhead-second' },
+        body: JSON.stringify({ input: 'queued non-head', conversationId: head.conversationId, routes: [{ path: '/orders' }] }),
+      })
+      expect(second.status).toBe(202)
+      const queued = (await second.json()) as { runId: string }
+      let queuedSnapshot: { run: { status: string; failure?: { code: string; retryable: boolean } } } | undefined
+      await waitFor(async () => {
+        const response = await fetch(`${base}/runs/${queued.runId}/snapshot`, { headers })
+        if (response.status !== 200) return false
+        queuedSnapshot = (await response.json()) as typeof queuedSnapshot
+        return queuedSnapshot?.run.status === 'failed'
+      })
+      expect(queuedSnapshot?.run.failure).toEqual({ code: 'AUTHORIZATION_REVOKED', message: '执行授权已撤销。', retryable: false })
+      const headSnapshot = await fetch(`${base}/runs/${head.runId}/snapshot`, { headers })
+      expect(headSnapshot.status).toBe(200)
+      const headBody = (await headSnapshot.json()) as {
+        run: { status: string; failure?: unknown; authorization?: unknown }
+      }
+      expect(headBody.run.status).toBe('running')
+      expect(headBody.run.failure).toBeUndefined()
+      expect(headBody.run.authorization).toBeUndefined()
+
+      const queueProof = executionInputs.find((input) => input.runId === queued.runId)
+      expect(queueProof).toMatchObject({
+        noRound: 'queued',
+        queueHeadRunId: head.runId,
+        ownerEpoch: 0,
+        openWaitCount: 0,
+      })
+      expect(queueProof?.queueHeadRunId).not.toBe(queued.runId)
+      expect(queueProof?.startedAt).toBeUndefined()
+      expect(queueProof?.pendingStep).toBeUndefined()
+      expect(modelCalls).toBe(0)
+
+      const db = new DatabaseSync(path, { readOnly: true })
+      try {
+        expect(db.prepare('SELECT status, failure_code, failure_retryable, answer, started_at FROM runtime_runs WHERE id = ?').get(queued.runId)).toEqual({
+          status: 'failed',
+          failure_code: 'AUTHORIZATION_REVOKED',
+          failure_retryable: 0,
+          answer: null,
+          started_at: null,
+        })
+        expect(db.prepare('SELECT owner_instance, owner_epoch FROM runtime_lifecycle_runs WHERE run_id = ?').get(queued.runId)).toEqual({
+          owner_instance: null,
+          owner_epoch: 0,
+        })
+        expect(db.prepare('SELECT COUNT(*) AS n FROM runtime_lifecycle_terminals WHERE run_id = ?').get(queued.runId)).toEqual({ n: 1 })
+        expect(db.prepare("SELECT COUNT(*) AS n FROM runtime_events WHERE run_id = ? AND type = 'run.finished'").get(queued.runId)).toEqual({ n: 1 })
+        expect(
+          db
+            .prepare("SELECT COUNT(*) AS n FROM runtime_events WHERE run_id = ? AND type = 'run.status' AND payload LIKE '%\"authorization\"%'")
+            .get(queued.runId)
+        ).toEqual({ n: 0 })
+        expect(db.prepare('SELECT COUNT(*) AS n FROM runtime_lifecycle_authorization_rounds WHERE run_id = ?').get(queued.runId)).toEqual({ n: 0 })
+        expect(db.prepare('SELECT COUNT(*) AS n FROM runtime_authorization_blocks WHERE run_id = ?').get(queued.runId)).toEqual({ n: 0 })
+        expect(db.prepare('SELECT COUNT(*) AS n FROM runtime_lifecycle_batches WHERE run_id = ?').get(queued.runId)).toEqual({ n: 0 })
+        expect(db.prepare('SELECT COUNT(*) AS n FROM runtime_lifecycle_calls WHERE run_id = ?').get(queued.runId)).toEqual({ n: 0 })
+        const audits = db
+          .prepare('SELECT audit_id, kind, source, actor_ref, reason, round_id, round_revision FROM runtime_lifecycle_run_audit WHERE run_id = ?')
+          .all(queued.runId) as Array<Record<string, unknown>>
+        expect(audits).toHaveLength(1)
+        expect(audits[0]).toMatchObject({
+          kind: 'run.finalized',
+          source: 'system',
+          actor_ref: 'control',
+          reason: 'revoked',
+          round_id: null,
+          round_revision: null,
+        })
+        const receipt = db
+          .prepare("SELECT command_id, result_json FROM runtime_lifecycle_receipts WHERE run_id = ? AND kind = 'run.finalize'")
+          .get(queued.runId) as { command_id: string; result_json: string }
+        expect(receipt.command_id.startsWith('a04-4:authorization-finalize:v1:')).toBe(true)
+        const result = JSON.parse(receipt.result_json) as { authorization: Record<string, unknown>; revocationAuditId?: string }
+        expect(result.revocationAuditId).toBe(audits[0]!.audit_id)
+        expect(result.authorization.round).toBeNull()
+        expect('causeAuditId' in result.authorization).toBe(false)
+      } finally {
+        db.close()
+      }
+    } finally {
+      releaseModel()
+    }
+  }, 15_000)
+
+  it('revokes a never-claimed queued head with queueHeadRunId bound to itself and zero outbound', async () => {
+    const path = prepare('d4-1-queued-head')
+    const seed = openLifecycleGovernedSqliteStore(path)
+    let runId = ''
+    try {
+      const admitted = await seed.admission.acceptRun({
+        scope,
+        commandId: 'd4_1_queued_head_admit' as never,
+        target: { kind: 'new-conversation', title: 'Queued head' },
+        text: 'queued head',
+        request: { requestDigest: 'c'.repeat(64) },
+        now: 1_000,
+      })
+      if (!admitted.ok || admitted.value.kind !== 'committed') throw new Error('admission failed')
+      runId = admitted.value.value.run.id
+    } finally {
+      seed.close()
+    }
+    const fixture = makeHost()
+    const inputs: Array<RunExecutionAuthorizationBinding & { readonly now: number }> = []
+    let modelCalls = 0
+    const host = {
+      ...fixture.host,
+      async authorizeRunExecution(input: RunExecutionAuthorizationBinding & { readonly now: number }) {
+        inputs.push(input)
+        return revokedEcho(input)
+      },
+    }
+    const assembly = await createLifecycleGovernanceAssembly(
+      options(path, { ...fixture, host } as HostFixture, {
+        recoveryIntervalMs: 20,
+        syntheticModel: {
+          model,
+          respond: () => {
+            modelCalls += 1
+            return scripted({ messages: [] })
+          },
+        },
+      })
+    )
+    assemblies.push(assembly)
+    const base = await listen(assembly)
+    try {
+      let snapshot: { run: { status: string; failure?: { code: string; message: string; retryable: boolean } } } | undefined
+      await waitFor(async () => {
+        const response = await fetch(`${base}/runs/${runId}/snapshot`, { headers })
+        if (response.status !== 200) return false
+        snapshot = (await response.json()) as typeof snapshot
+        return snapshot?.run.status === 'failed'
+      })
+      expect(snapshot?.run.failure).toEqual({ code: 'AUTHORIZATION_REVOKED', message: '执行授权已撤销。', retryable: false })
+      expect(inputs).toHaveLength(1)
+      expect(inputs[0]).toMatchObject({
+        runId,
+        noRound: 'queued',
+        queueHeadRunId: runId,
+        ownerEpoch: 0,
+        openWaitCount: 0,
+      })
+      expect(inputs[0]?.startedAt).toBeUndefined()
+      expect(inputs[0]?.pendingStep).toBeUndefined()
+      expect(modelCalls).toBe(0)
+      const db = new DatabaseSync(path, { readOnly: true })
+      try {
+        expect(db.prepare('SELECT status, failure_code FROM runtime_runs WHERE id = ?').get(runId)).toEqual({
+          status: 'failed',
+          failure_code: 'AUTHORIZATION_REVOKED',
+        })
+        expect(db.prepare('SELECT COUNT(*) AS n FROM runtime_lifecycle_terminals WHERE run_id = ?').get(runId)).toEqual({ n: 1 })
+        expect(db.prepare("SELECT COUNT(*) AS n FROM runtime_events WHERE run_id = ? AND type = 'run.finished'").get(runId)).toEqual({ n: 1 })
+        expect(db.prepare('SELECT COUNT(*) AS n FROM runtime_lifecycle_authorization_rounds WHERE run_id = ?').get(runId)).toEqual({ n: 0 })
+        expect(db.prepare('SELECT COUNT(*) AS n FROM runtime_authorization_blocks WHERE run_id = ?').get(runId)).toEqual({ n: 0 })
+        const audits = db.prepare('SELECT audit_id, kind, reason, round_id FROM runtime_lifecycle_run_audit WHERE run_id = ?').all(runId) as Array<
+          Record<string, unknown>
+        >
+        expect(audits).toHaveLength(1)
+        expect(audits[0]).toMatchObject({ kind: 'run.finalized', reason: 'revoked', round_id: null })
+        const receipt = db.prepare("SELECT result_json FROM runtime_lifecycle_receipts WHERE run_id = ? AND kind = 'run.finalize'").get(runId) as {
+          result_json: string
+        }
+        expect((JSON.parse(receipt.result_json) as { revocationAuditId?: string }).revocationAuditId).toBe(audits[0]!.audit_id)
+      } finally {
+        db.close()
+      }
+    } finally {
+      await assembly.close()
+    }
+  }, 12_000)
+
+  it('revokes a safely returned no-round run with bound P, epoch and pending step', async () => {
+    const path = prepare('d4-1-returned')
+    const seed = openLifecycleGovernedSqliteStore(path)
+    let runId = ''
+    try {
+      const admitted = await seed.admission.acceptRun({
+        scope,
+        commandId: 'd4_1_returned_admit' as never,
+        target: { kind: 'new-conversation', title: 'Returned' },
+        text: 'returned run',
+        request: { requestDigest: 'a'.repeat(64) },
+        now: 1_000,
+      })
+      if (!admitted.ok || admitted.value.kind !== 'committed') throw new Error('admission failed')
+      runId = admitted.value.value.run.id
+      const claimed = await seed.lifecycle!.claimRun({
+        scope,
+        commandId: 'd4_1_returned_claim' as never,
+        runId: runId as never,
+        expectedCheckpointRevision: 1,
+        owner: { instanceId: 'old-owner', epoch: 1 },
+        now: 2_000,
+      })
+      if (!claimed.ok) throw new Error(claimed.failure.message)
+      const released = await seed.lifecycle!.releaseRun({
+        scope,
+        commandId: 'd4_1_returned_release' as never,
+        runId: runId as never,
+        expectedCheckpointRevision: claimed.value.progress.checkpointRevision,
+        owner: { instanceId: 'old-owner', epoch: 1 },
+        now: 3_000,
+      })
+      if (!released.ok) throw new Error(released.failure.message)
+    } finally {
+      seed.close()
+    }
+    const fixture = makeHost()
+    const inputs: Array<RunExecutionAuthorizationBinding & { readonly now: number }> = []
+    let modelCalls = 0
+    const host = {
+      ...fixture.host,
+      async authorizeRunExecution(input: RunExecutionAuthorizationBinding & { readonly now: number }) {
+        inputs.push(input)
+        return revokedEcho(input)
+      },
+    }
+    const assembly = await createLifecycleGovernanceAssembly(
+      options(path, { ...fixture, host } as HostFixture, {
+        recoveryIntervalMs: 20,
+        syntheticModel: {
+          model,
+          respond: () => {
+            modelCalls += 1
+            return scripted({ messages: [] })
+          },
+        },
+      })
+    )
+    assemblies.push(assembly)
+    const base = await listen(assembly)
+    try {
+      let snapshot: { run: { status: string; failure?: { code: string; retryable: boolean } } } | undefined
+      await waitFor(async () => {
+        const response = await fetch(`${base}/runs/${runId}/snapshot`, { headers })
+        if (response.status !== 200) return false
+        snapshot = (await response.json()) as typeof snapshot
+        return snapshot?.run.status === 'failed'
+      })
+      expect(snapshot?.run.failure).toEqual({ code: 'AUTHORIZATION_REVOKED', message: '执行授权已撤销。', retryable: false })
+      expect(inputs).toHaveLength(1)
+      expect(inputs[0]).toMatchObject({
+        runId,
+        noRound: 'returned',
+        ownerEpoch: 1,
+        queueHeadRunId: runId,
+        openWaitCount: 0,
+      })
+      expect(inputs[0]?.startedAt).toEqual(expect.any(String))
+      expect(inputs[0]?.pendingStep).toBe('model.request')
+      expect(modelCalls).toBe(0)
+      const db = new DatabaseSync(path, { readOnly: true })
+      try {
+        expect(db.prepare('SELECT status, failure_code, failure_retryable FROM runtime_runs WHERE id = ?').get(runId)).toEqual({
+          status: 'failed',
+          failure_code: 'AUTHORIZATION_REVOKED',
+          failure_retryable: 0,
+        })
+        expect(db.prepare('SELECT owner_instance, owner_epoch FROM runtime_lifecycle_runs WHERE run_id = ?').get(runId)).toEqual({
+          owner_instance: null,
+          owner_epoch: 1,
+        })
+        expect(db.prepare('SELECT COUNT(*) AS n FROM runtime_lifecycle_authorization_rounds WHERE run_id = ?').get(runId)).toEqual({ n: 0 })
+        expect(db.prepare('SELECT COUNT(*) AS n FROM runtime_authorization_blocks WHERE run_id = ?').get(runId)).toEqual({ n: 0 })
+        expect(db.prepare('SELECT COUNT(*) AS n FROM runtime_lifecycle_terminals WHERE run_id = ?').get(runId)).toEqual({ n: 1 })
+        expect(db.prepare("SELECT COUNT(*) AS n FROM runtime_events WHERE run_id = ? AND type = 'run.finished'").get(runId)).toEqual({ n: 1 })
+        const audits = db.prepare('SELECT audit_id, kind, source, actor_ref, reason FROM runtime_lifecycle_run_audit WHERE run_id = ?').all(runId) as Array<
+          Record<string, unknown>
+        >
+        expect(audits).toHaveLength(1)
+        expect(audits[0]).toMatchObject({ kind: 'run.finalized', source: 'system', actor_ref: 'control', reason: 'revoked' })
+        const receipt = db.prepare("SELECT result_json FROM runtime_lifecycle_receipts WHERE run_id = ? AND kind = 'run.finalize'").get(runId) as {
+          result_json: string
+        }
+        const result = JSON.parse(receipt.result_json) as { authorization: Record<string, unknown>; revocationAuditId?: string }
+        expect(result.revocationAuditId).toBe(audits[0]!.audit_id)
+        expect(result.authorization.round).toBeNull()
+        expect(result.authorization.ownerEpoch).toBe(1)
+        expect('causeAuditId' in result.authorization).toBe(false)
+      } finally {
+        db.close()
+      }
+    } finally {
+      await assembly.close()
+    }
+  }, 15_000)
+
+  it('keeps active owner, unavailable authority and expired proof fail-closed with zero terminal or outbound', async () => {
+    const cases: Array<{
+      name: string
+      mode: 'active' | 'unavailable' | 'expired-proof'
+      expectRevokedCall: boolean
+    }> = [
+      { name: 'active', mode: 'active', expectRevokedCall: false },
+      { name: 'unavailable', mode: 'unavailable', expectRevokedCall: true },
+      { name: 'expired-proof', mode: 'expired-proof', expectRevokedCall: true },
+    ]
+    for (const item of cases) {
+      const path = prepare(`d4-1-${item.name}`)
+      const seed = openLifecycleGovernedSqliteStore(path)
+      let seededRunId: string | undefined
+      try {
+        const admitted = await seed.admission.acceptRun({
+          scope,
+          commandId: `d4_1_${item.name}_admit` as never,
+          target: { kind: 'new-conversation', title: item.name },
+          text: item.name,
+          request: { requestDigest: 'b'.repeat(64) },
+          now: 1_000,
+        })
+        if (!admitted.ok || admitted.value.kind !== 'committed') throw new Error('admission failed')
+        seededRunId = admitted.value.value.run.id
+        if (item.mode === 'active') {
+          const claimed = await seed.lifecycle!.claimRun({
+            scope,
+            commandId: `d4_1_${item.name}_claim` as never,
+            runId: seededRunId as never,
+            expectedCheckpointRevision: 1,
+            owner: { instanceId: 'live-owner', epoch: 1 },
+            now: 2_000,
+          })
+          if (!claimed.ok) throw new Error(claimed.failure.message)
+        }
+      } finally {
+        seed.close()
+      }
+      if (seededRunId === undefined) throw new Error('missing seeded run id')
+      const runId = seededRunId
+      const fixture = makeHost()
+      let authorityCalls = 0
+      let modelCalls = 0
+      const host = {
+        ...fixture.host,
+        async authorizeRunExecution(input: RunExecutionAuthorizationBinding & { readonly now: number }) {
+          authorityCalls += 1
+          if (item.mode === 'unavailable') {
+            return { outcome: 'unavailable' as const, scope: input.scope, runId: input.runId, reason: 'authority-unavailable' }
+          }
+          const decision = revokedEcho(input)
+          if (item.mode === 'expired-proof' && decision.outcome === 'revoked') {
+            return { ...decision, validUntil: input.now - 1 }
+          }
+          return decision
+        },
+      }
+      const assembly = await createLifecycleGovernanceAssembly(
+        options(path, { ...fixture, host } as HostFixture, {
+          recoveryIntervalMs: 15,
+          executionInstances: { isActive: async (instanceId) => instanceId === 'live-owner' },
+          syntheticModel: {
+            model,
+            respond: () => {
+              modelCalls += 1
+              return scripted({ messages: [] })
+            },
+          },
+        })
+      )
+      assemblies.push(assembly)
+      const base = await listen(assembly)
+      try {
+        await new Promise((resolve) => setTimeout(resolve, 120))
+        const snapshotResponse = await fetch(`${base}/runs/${runId}/snapshot`, { headers })
+        expect(snapshotResponse.status).toBe(200)
+        const snapshot = (await snapshotResponse.json()) as {
+          run: { status: string; failure?: unknown }
+        }
+        expect(snapshot.run.status).toBe(item.mode === 'active' ? 'running' : 'queued')
+        expect(snapshot.run.failure).toBeUndefined()
+        expect(authorityCalls > 0).toBe(item.expectRevokedCall)
+        expect(modelCalls).toBe(0)
+        const db = new DatabaseSync(path, { readOnly: true })
+        try {
+          expect(db.prepare('SELECT status, failure_code FROM runtime_runs WHERE id = ?').get(runId)).toEqual({
+            status: item.mode === 'active' ? 'running' : 'queued',
+            failure_code: null,
+          })
+          expect(db.prepare('SELECT COUNT(*) AS n FROM runtime_lifecycle_terminals WHERE run_id = ?').get(runId)).toEqual({ n: 0 })
+          expect(db.prepare("SELECT COUNT(*) AS n FROM runtime_events WHERE run_id = ? AND type = 'run.finished'").get(runId)).toEqual({ n: 0 })
+          expect(db.prepare('SELECT COUNT(*) AS n FROM runtime_lifecycle_run_audit WHERE run_id = ?').get(runId)).toEqual({ n: 0 })
+          expect(db.prepare('SELECT COUNT(*) AS n FROM runtime_lifecycle_authorization_rounds WHERE run_id = ?').get(runId)).toEqual({ n: 0 })
+          expect(db.prepare('SELECT COUNT(*) AS n FROM runtime_authorization_blocks WHERE run_id = ?').get(runId)).toEqual({ n: 0 })
+          expect(db.prepare('SELECT COUNT(*) AS n FROM runtime_lifecycle_receipts WHERE run_id = ?').get(runId)).toEqual({ n: 0 })
+          expect(db.prepare('SELECT owner_instance, owner_epoch FROM runtime_lifecycle_runs WHERE run_id = ?').get(runId)).toEqual(
+            item.mode === 'active' ? { owner_instance: 'live-owner', owner_epoch: 1 } : { owner_instance: null, owner_epoch: 0 }
+          )
+        } finally {
+          db.close()
+        }
+      } finally {
+        await assembly.close()
+      }
+    }
+  }, 20_000)
 })

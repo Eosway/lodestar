@@ -541,6 +541,9 @@ export async function createLifecycleGovernanceAssembly(options: LifecycleGovern
       observeInvalidation(input, listener) {
         return observeInvalidation(input, () => {
           lifecycleApp.revokeResumeContext(input.scope, input.runId)
+          if (input.runId !== undefined) {
+            void lifecycleApp.drive(input.scope, input.runId).catch(() => {})
+          }
           listener()
         })
       },
@@ -1414,6 +1417,9 @@ export function createGovernedLifecycleRuntime(options: GovernedLifecycleRuntime
     observeInvalidation(input, listener) {
       return observeInvalidation(input, () => {
         lifecycleApp.revokeResumeContext(input.scope, input.runId)
+        if (input.runId !== undefined) {
+          void lifecycleApp.drive(input.scope, input.runId).catch(() => {})
+        }
         listener()
       })
     },

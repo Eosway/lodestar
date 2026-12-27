@@ -214,6 +214,56 @@ describe('SSE stream contracts', () => {
     expect(ends).toBe(0)
   })
 
+  it('does not retry or commit the cursor when onEvent throws', async () => {
+    const first = event(1, 'run.status', { status: 'running', waitingCount: 0 })
+    const fetchMock = vi.fn<typeof fetch>(async () => sseResponse([frame('run-event', first, 1)]))
+    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock })
+    let handle: { readonly cursor: number } | undefined
+    let calls = 0
+    await expect(
+      client.subscribeEvents(RUN_ID, {
+        reconnect: { maxAttempts: 2, initialDelayMs: 0, maxDelayMs: 0 },
+        onCursorReady: (cursor) => {
+          handle = cursor
+        },
+        onEvent: () => {
+          calls += 1
+          throw new Error('onEvent boom')
+        },
+      })
+    ).rejects.toMatchObject({ code: 'STREAM_ERROR', retryable: false })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(calls).toBe(1)
+    expect(handle?.cursor).toBe(0)
+  })
+
+  it('does not retry when onDelta throws after ready', async () => {
+    const stream = [
+      frame('stream-ready', { v: 2, type: 'stream-ready', runId: RUN_ID, throughSeq: 0, terminal: false }),
+      frame('message.delta', delta('boom-delta')),
+    ].join('')
+    const fetchMock = vi.fn<typeof fetch>(async () => sseResponse([stream]))
+    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock })
+    let handle: { readonly cursor: number } | undefined
+    let calls = 0
+    await expect(
+      client.subscribeEvents(RUN_ID, {
+        reconnect: { maxAttempts: 2, initialDelayMs: 0, maxDelayMs: 0 },
+        onCursorReady: (cursor) => {
+          handle = cursor
+        },
+        onDelta: () => {
+          calls += 1
+          throw new Error('onDelta boom')
+        },
+        onEvent: () => {},
+      })
+    ).rejects.toMatchObject({ code: 'STREAM_ERROR', retryable: false })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(calls).toBe(1)
+    expect(handle?.cursor).toBe(0)
+  })
+
   it('reconnects after a retryable HTTP response and completes on a later stream', async () => {
     const first = event(1, 'run.status', { status: 'running', waitingCount: 0 })
     const finished = event(2, 'run.finished', { status: 'completed', answer: 'ok', endedAt: T1 })

@@ -3,7 +3,17 @@ import { join } from 'node:path'
 import { describe, expect, expectTypeOf, it } from 'vitest'
 
 import * as vue from '../../src/index.js'
-import type { AttachRunOptions, RestoreConversationOptions, UseLodestarTaskRun, UseLodestarTaskRunOptions } from '../../src/index.js'
+import type {
+  AttachRunOptions,
+  ReauthorizeRequest,
+  ReauthorizeResponse,
+  ReauthorizeRunOptions,
+  RestoreConversationOptions,
+  RunAuthorizationView,
+  StreamReadyControl,
+  UseLodestarTaskRun,
+  UseLodestarTaskRunOptions,
+} from '../../src/index.js'
 
 function packageRoot(): string {
   const candidates = [process.cwd(), join(process.cwd(), 'packages/lodestar-vue')]
@@ -37,6 +47,17 @@ describe('package export surface', () => {
   })
 
   it('exposes typed task contracts without legacy run-switching options or receipt fields', () => {
+    expectTypeOf<RunAuthorizationView>().toEqualTypeOf<import('@eosway/lodestar-spec').RunAuthorizationView>()
+    expectTypeOf<RunAuthorizationView>().toHaveProperty('state')
+    expectTypeOf<RunAuthorizationView>().toHaveProperty('blockId')
+    expectTypeOf<RunAuthorizationView>().toHaveProperty('requestRevision')
+    expectTypeOf<RunAuthorizationView>().toHaveProperty('deadline')
+    expectTypeOf<ReauthorizeRequest>().toHaveProperty('blockId')
+    expectTypeOf<ReauthorizeRequest>().toHaveProperty('requestRevision')
+    expectTypeOf<ReauthorizeResponse>().toHaveProperty('acceptedRevision')
+    expectTypeOf<ReauthorizeRunOptions>().toHaveProperty('idempotencyKey')
+    expectTypeOf<StreamReadyControl>().toHaveProperty('throughSeq')
+    expectTypeOf<StreamReadyControl>().toHaveProperty('terminal')
     expectTypeOf<UseLodestarTaskRun>().not.toHaveProperty('followRun')
     expectTypeOf<UseLodestarTaskRun>().not.toHaveProperty('pendingApproval')
     expectTypeOf<UseLodestarTaskRun>().not.toHaveProperty('activeRunId')

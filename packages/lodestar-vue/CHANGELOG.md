@@ -8,7 +8,7 @@
 
 - **`stream-ready` 控制帧改为严格五键**：旧 3 键 `{v:2,type:'stream-ready',runId}` 不再被接受；缺/多/错键、水位或顺序不符记 `invalid_stream_control`，不打开实时窗口。`onStreamReady` 现在接收 `{throughSeq,terminal}`，`onEnd` 接收 `{lastEventSeq,terminal:true}` 且每订阅最多一次；缺少合法 ready 的提前 EOF 按可重试中断处理。旧零参数回调在运行时可忽略新参数，但类型与依赖旧宽松行为的面板需升级。
 - **Vue 授权投影与终局收尾**：`run.authorization`（精确四字段 `state/blockId/requestRevision/deadline`）随 N5/N4 与 `run.status` 更新，`run.finished` 清空且不合成答复；`run.finished`、终局流尾 `onEnd` 与失败收尾合并为按 `(generation,runId)` 的一次 N4/N9 核对，follow 同键单飞。连接失败或建流后读取失败在 SDK 重连预算内不写业务终局；预算内从最近获准游标以 `Last-Event-ID` 恢复，持久事件与 `onEnd` 不重复；协议错误与取消立即退出。
-- **SDK 错误与重试口径**：`authorization_unavailable` 503 显式 `retryable:false`；`authorization_revoked` 403 与新增授权/游标 409 不自动重试；持久帧跳号或非法帧直接判不可重试 `STREAM_ERROR`。使用方应读取可信快照/已提交终局并显式续权，不向旧 `wire` 码回落。
+- **SDK 错误与重试口径**：`authorization_unavailable` 503 显式 `retryable:false`；`authorization_revoked` 403 与新增授权/游标 409 不自动重试；持久帧跳号或非法帧直接判不可重试 `STREAM_ERROR`；`onEvent`/`onDelta` 回调抛错同样不重试且不提交未应用事件的游标。使用方应读取可信快照/已提交终局并显式续权，不向旧 `wire` 码回落。
 
 ### Features
 
@@ -18,7 +18,7 @@
 ### 迁移与升级验证
 
 - 逐项旧入口/行为、新用法、导入示例、兼容影响和升级验证见 `packages/lodestar-vue/README.md` 的「A04-4 公开续权、授权投影与五键 `stream-ready`（未发版）」章节。
-- 升级后执行 `pnpm --filter @eosway/lodestar-client run build && pnpm --filter @eosway/lodestar-vue run build`，核对 `packages/lodestar-client/dist/types.d.ts` 与 `packages/lodestar-vue/dist/index.d.ts` 的转出类型，并运行 Vue/client 的 unit 与 integration 测试。
+- 升级后执行 `pnpm --filter @eosway/lodestar-client run build && pnpm --filter @eosway/lodestar-vue run build`，核对 `packages/lodestar-client/dist/contract.d.ts`、`packages/lodestar-client/dist/index.d.ts` 与 `packages/lodestar-vue/dist/index.d.ts` 的转出类型，并运行 Vue/client 的 unit 与 integration 测试。
 
 ## [0.4.2](https://github.com/Eosway/lodestar/compare/lodestar-vue@0.4.1...lodestar-vue@0.4.2) (2026-12-23)
 

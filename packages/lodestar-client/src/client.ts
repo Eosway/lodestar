@@ -971,6 +971,7 @@ export class LodestarClient {
       if (!response.body) throw new LodestarError('STREAM_ERROR', 'SSE 响应没有可读流')
 
       let parseError: LodestarError | undefined
+      let callbackError: LodestarError | undefined
       let terminalSeen = false
       let sawRetry = false
       let receivedCursor = streamStartCursor
@@ -979,6 +980,7 @@ export class LodestarClient {
       let readyTerminal = false
       const parser = createParser({
         onEvent(message) {
+          if (callbackError !== undefined) return
           const event = message.event ?? ''
           const hadRetry = sawRetry
           sawRetry = false
@@ -1005,7 +1007,11 @@ export class LodestarClient {
               reportDiagnostic('invalid_transient_frame', event, '流尚未 ready，瞬态帧已丢弃')
               return
             }
-            options.onDelta?.(parsed)
+            try {
+              options.onDelta?.(parsed)
+            } catch (error) {
+              callbackError = new LodestarError('STREAM_ERROR', `SSE 回调处理失败：${describeError(error)}`, { cause: error, retryable: false })
+            }
             return
           }
 
@@ -1059,8 +1065,13 @@ export class LodestarClient {
           // 重复事件与 N5 快照已覆盖的更早事件都在这里被丢弃：不重复追加、不二次结算。
           // 被丢弃的 run.finished 仍是流的终态边界，所以 terminalSeen 必须先于去重记录。
           if (parsed.seq <= lastSeq) return
+          try {
+            options.onEvent(parsed)
+          } catch (error) {
+            callbackError = new LodestarError('STREAM_ERROR', `SSE 回调处理失败：${describeError(error)}`, { cause: error, retryable: false })
+            return
+          }
           lastSeq = parsed.seq
-          options.onEvent(parsed)
         },
         onRetry() {
           sawRetry = true
@@ -1082,9 +1093,11 @@ export class LodestarClient {
             break
           }
           parser.feed(decoder.decode(chunk.value, { stream: true }))
+          if (callbackError !== undefined) throw callbackError
           if (parseError) throw parseError
         }
         if (done) parser.feed(decoder.decode())
+        if (callbackError !== undefined) throw callbackError
         if (parseError) throw parseError
       } catch (error) {
         if (isAbort(error, options.signal)) throw new LodestarError('ABORTED', 'SSE 订阅已取消', { cause: error })

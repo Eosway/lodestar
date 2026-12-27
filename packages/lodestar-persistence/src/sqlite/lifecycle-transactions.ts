@@ -4986,7 +4986,8 @@ function finalizeAuthorization(ctx: LifecycleTxContext, input: AuthorizationFina
   assertRevision(input.expectedProgress.checkpointRevision, 'expectedProgress.checkpointRevision')
   assertRevision(input.expectedProgress.eventSequence, 'expectedProgress.eventSequence')
   assertRevision(input.ownerEpoch, 'ownerEpoch')
-  assertNonEmpty(input.pendingStep, 'pendingStep')
+  if (input.round !== null) assertNonEmpty(input.pendingStep, 'pendingStep')
+  if (input.round !== null && input.noRound !== undefined) lifecycleFail('invalid-precondition', 'unexpected no-round fact')
   const admitted = loadAdmittedRun(ctx.db, input.scope, input.runId)
   if (runIsTerminal(admitted)) return { kind: 'already-terminal', run: mapRunFact(admitted, numberOf(admitted.run, 'last_event_seq')) }
   if (admitted.run.cancel_requested_at !== null && admitted.run.cancel_requested_at !== undefined) return { kind: 'cancelled-pending' }
@@ -4995,6 +4996,18 @@ function finalizeAuthorization(ctx: LifecycleTxContext, input: AuthorizationFina
   if (numberOf(admitted.run, 'last_event_seq') !== input.expectedProgress.eventSequence) return { kind: 'stale', reason: 'event' }
   const storedEpoch = typeof admitted.lifecycle.lifecycle_owner_epoch === 'number' ? admitted.lifecycle.lifecycle_owner_epoch : 0
   if (storedEpoch !== input.ownerEpoch) return { kind: 'stale', reason: 'owner-epoch' }
+  if (
+    input.trigger === 'revoked' &&
+    (input.proofRef !== undefined || input.proofValidUntil !== undefined) &&
+    (typeof input.proofRef !== 'string' ||
+      input.proofRef.length === 0 ||
+      typeof input.proofValidUntil !== 'number' ||
+      !Number.isSafeInteger(input.proofValidUntil) ||
+      input.proofValidUntil <= 0 ||
+      input.now >= input.proofValidUntil)
+  ) {
+    return { kind: 'stale', reason: 'proof-expired' }
+  }
   const actualTrigger: 'revoked' | 'deadline' = input.trigger
   const roundRow = input.round === null ? undefined : loadRoundRow(ctx, input.runId, input.round.roundId)
   if (input.round !== null) {
@@ -5022,6 +5035,44 @@ function finalizeAuthorization(ctx: LifecycleTxContext, input: AuthorizationFina
     }
   } else if (actualTrigger === 'deadline') {
     return { kind: 'stale', reason: 'deadline-round-missing' }
+  }
+  if (input.round === null && input.noRound !== undefined) {
+    const noRound = input.noRound
+    if (input.trigger !== 'revoked') return { kind: 'stale', reason: 'no-round-trigger' }
+    if (!Number.isSafeInteger(noRound.admissionSequence) || noRound.admissionSequence !== admitted.admissionSequence) {
+      return { kind: 'stale', reason: 'no-round-admission' }
+    }
+    const currentHead = headRunId(ctx, admitted.conversationId) ?? null
+    if ((noRound.queueHeadRunId ?? null) !== currentHead) return { kind: 'stale', reason: 'no-round-queue' }
+    if (noRound.ownerEpoch !== storedEpoch || noRound.ownerEpoch !== input.ownerEpoch) {
+      return { kind: 'stale', reason: 'no-round-owner-epoch' }
+    }
+    const status = textOf(admitted.run, 'status')
+    const startedAt = maybeText(admitted.run, 'started_at')
+    if (noRound.disposition === 'queued') {
+      if (storedEpoch !== 0 || admitted.owner !== null) return { kind: 'stale', reason: 'no-round-queued-owner' }
+      if (status !== 'queued' || startedAt !== undefined) return { kind: 'stale', reason: 'no-round-queued-state' }
+      if (openWaitCount(ctx.db, input.runId) !== 0 || noRound.openWaitCount !== 0) {
+        return { kind: 'stale', reason: 'no-round-queued-wait' }
+      }
+      const batch = ctx.db.prepare('SELECT 1 AS found FROM runtime_lifecycle_batches WHERE run_id = ? LIMIT 1').get(input.runId)
+      if (batch !== undefined) return { kind: 'stale', reason: 'no-round-queued-batch' }
+      if (noRound.pendingStep !== undefined || noRound.startedAt !== undefined) {
+        return { kind: 'stale', reason: 'no-round-queued-facts' }
+      }
+    } else if (noRound.disposition === 'returned') {
+      if (storedEpoch <= 0 || input.ownerEpoch <= 0) return { kind: 'stale', reason: 'no-round-returned-epoch' }
+      if (startedAt === undefined || noRound.startedAt !== startedAt) return { kind: 'stale', reason: 'no-round-returned-start' }
+      if (status !== 'queued' && status !== 'waiting') return { kind: 'stale', reason: 'no-round-returned-state' }
+      if (openWaitCount(ctx.db, input.runId) !== noRound.openWaitCount) {
+        return { kind: 'stale', reason: 'no-round-returned-wait' }
+      }
+      if (typeof noRound.pendingStep !== 'string' || noRound.pendingStep.length === 0) {
+        return { kind: 'stale', reason: 'no-round-returned-step' }
+      }
+    } else {
+      return { kind: 'stale', reason: 'no-round-disposition' }
+    }
   }
   const atIso = isoAt(input.now)
   const nextCheckpoint = input.expectedProgress.checkpointRevision + 1
@@ -6808,6 +6859,9 @@ export function readLifecycleRunStateImpl(ctx: LifecycleTxContext, input: { read
     status: textOf(admitted.run, 'status'),
     checkpointRevision: numberOf(admitted.run, 'checkpoint_revision'),
     eventSequence: numberOf(admitted.run, 'last_event_seq'),
+    admissionSequence: admitted.admissionSequence,
+    queueHeadRunId: headRunId(ctx, admitted.conversationId) ?? null,
+    ...(typeof admitted.run.started_at === 'string' ? { startedAt: admitted.run.started_at } : {}),
     ...(admitted.owner !== null ? { owner: admitted.owner } : {}),
     ...(typeof admitted.lifecycle.lifecycle_owner_epoch === 'number' ? { ownerEpoch: admitted.lifecycle.lifecycle_owner_epoch } : {}),
     ...(typeof admitted.run.cancel_requested_at === 'string' ? { cancelRequestedAt: admitted.run.cancel_requested_at } : {}),

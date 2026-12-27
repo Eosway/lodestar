@@ -268,18 +268,32 @@ export interface AuthorizationResumeReceiptRecord {
 
 export type AuthorizationFinalizeTrigger = 'revoked' | 'deadline'
 
+export type AuthorizationNoRoundDisposition = 'queued' | 'returned'
+
+export interface AuthorizationNoRoundFinalizeFact {
+  readonly disposition: AuthorizationNoRoundDisposition
+  readonly admissionSequence: number
+  readonly queueHeadRunId: RunId | null
+  readonly ownerEpoch: number
+  readonly startedAt?: string
+  readonly openWaitCount: number
+  readonly pendingStep?: string
+}
+
 export interface AuthorizationFinalizeInput {
   readonly scope: TrustedScope
   readonly runId: RunId
   readonly now: EpochMillis
   readonly expectedProgress: ProgressPosition
   readonly ownerEpoch: number
-  readonly pendingStep: string
+  readonly pendingStep?: string
   readonly round: AuthorizationRoundRef | null
   readonly trigger: AuthorizationFinalizeTrigger
   /** 撤销证明引用（事务内只核已取得的当前性；不持久化原文）。 */
   readonly proofRef?: ProofRef
   readonly proofValidUntil?: EpochMillis
+  /** D4-1 无轮撤销的队列/安全交还事实；有轮路径不得携带。 */
+  readonly noRound?: AuthorizationNoRoundFinalizeFact
 }
 
 export type AuthorizationFinalizeResult =
@@ -1078,6 +1092,9 @@ export interface LifecycleRunState {
   readonly status: string
   readonly checkpointRevision: Revision
   readonly eventSequence: number
+  readonly admissionSequence?: number
+  readonly queueHeadRunId?: RunId | null
+  readonly startedAt?: string
   readonly owner?: ExecutionOwner
   readonly ownerEpoch?: number
   readonly cancelRequestedAt?: string

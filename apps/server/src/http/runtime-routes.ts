@@ -622,6 +622,7 @@ export function createRuntimeHttpServer(options: RuntimeHttpOptions): FastifyIns
     const abortController = new AbortController()
     const drainResolvers: Array<() => void> = []
     const deltaQueue: Array<{ readonly frame: TransientDeltaFrame; readonly data: string; readonly bytes: number }> = []
+    let streamReady = false
     let deltaQueuedBytes = 0
     let reservedBytes = 0
     let reservedFrames = 0
@@ -639,6 +640,7 @@ export function createRuntimeHttpServer(options: RuntimeHttpOptions): FastifyIns
     }
 
     const drainDeltas = (): void => {
+      if (!streamReady) return
       while (!closed && !backpressured && !raw.writableEnded && !raw.destroyed && deltaQueue.length > 0) {
         const item = deltaQueue.shift()
         if (item === undefined) break
@@ -750,7 +752,7 @@ export function createRuntimeHttpServer(options: RuntimeHttpOptions): FastifyIns
       unsubscribe = options.deltaBus.subscribeChannel(identity.actor.id, runId, channel)
     }
     heartbeat = setInterval(() => {
-      if (closed || backpressured || raw.writableEnded || raw.destroyed) return
+      if (!streamReady || closed || backpressured || raw.writableEnded || raw.destroyed) return
       try {
         if (!raw.write(': ping\n\n')) backpressured = true
       } catch {
@@ -760,12 +762,20 @@ export function createRuntimeHttpServer(options: RuntimeHttpOptions): FastifyIns
 
     let currentCursor = cursor
     let catchUpTarget: number | undefined
-    let streamReady = false
     let readyTerminal = false
     const sendStreamReady = (): void => {
       const payload = JSON.stringify({ v: 2, type: 'stream-ready', runId, throughSeq: catchUpTarget ?? 0, terminal: readyTerminal })
-      if (!writeChunk(`event: stream-ready\ndata: ${payload}\n\n`)) scheduleOverflowClose()
+      if (!writeChunk(`event: stream-ready\ndata: ${payload}\n\n`)) {
+        scheduleOverflowClose()
+        return
+      }
       streamReady = true
+      if (readyTerminal) {
+        deltaQueue.length = 0
+        deltaQueuedBytes = 0
+      } else {
+        drainDeltas()
+      }
     }
     try {
       for (;;) {

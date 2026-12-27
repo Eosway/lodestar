@@ -47,7 +47,16 @@ import {
 import { createLifecycleFinalization } from './finalization.js'
 import { initialAuthorizationDeadline, localDigest, localId } from './lifecycle.js'
 import type { LifecyclePersistence } from './persistence.js'
-import type { AuthorityPort, BoundReadPort, CapabilityResolver, ClockPort, ConfirmedWritePort, ExecutionInstancePort, NotificationPort } from './ports.js'
+import type {
+  AuthorityPort,
+  BoundReadPort,
+  CapabilityResolver,
+  ClockPort,
+  ConfirmedWritePort,
+  ExecutionInstancePort,
+  NotificationPort,
+  RunExecutionAuthorizationBinding,
+} from './ports.js'
 import { createLifecycleRecovery } from './recovery.js'
 import { createLifecycleScheduler } from './scheduler.js'
 import { encodeTargetSegment, I_FIELDS, type TrustedResourceRequest } from './resource-access.js'
@@ -998,6 +1007,153 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
     })
   }
 
+  type NoRoundCandidate = {
+    readonly disposition: 'queued' | 'returned'
+    readonly admissionSequence: number
+    readonly queueHeadRunId: RunId | null
+    readonly ownerEpoch: number
+    readonly startedAt?: string
+    readonly openWaitCount: number
+    readonly pendingStep?: string
+  }
+
+  function noRoundCandidate(state: LifecycleRunState): NoRoundCandidate | undefined {
+    if (state.status !== 'queued' && state.status !== 'waiting') return undefined
+    if (state.owner !== undefined || state.openRound !== undefined || state.cancelRequestedAt !== undefined) return undefined
+    if (typeof state.admissionSequence !== 'number' || state.queueHeadRunId === undefined) return undefined
+    const ownerEpoch = state.ownerEpoch ?? 0
+    if (ownerEpoch === 0) {
+      if (state.status !== 'queued' || state.startedAt !== undefined || state.openWaits.length > 0 || state.calls.length > 0 || state.batch !== undefined) {
+        return undefined
+      }
+      return {
+        disposition: 'queued',
+        admissionSequence: state.admissionSequence,
+        queueHeadRunId: state.queueHeadRunId,
+        ownerEpoch: 0,
+        openWaitCount: 0,
+      }
+    }
+    if (state.startedAt === undefined) return undefined
+    const pendingCall = state.calls.find((call) => call.conclusion === undefined)
+    const pendingStep =
+      state.batch !== undefined && !state.batch.committed
+        ? pendingCall === undefined
+          ? 'turn.commit'
+          : pendingCall.operationStatus === 'dispatching'
+            ? 'operation.reconcile'
+            : 'operation.execute'
+        : state.openWaits.length > 0
+          ? 'wait.resolve'
+          : 'model.request'
+    return {
+      disposition: 'returned',
+      admissionSequence: state.admissionSequence,
+      queueHeadRunId: state.queueHeadRunId,
+      ownerEpoch,
+      startedAt: state.startedAt,
+      openWaitCount: state.openWaits.length,
+      pendingStep,
+    }
+  }
+
+  function noRoundProofCurrent(
+    state: LifecycleRunState,
+    candidate: NoRoundCandidate,
+    decision: Extract<import('./ports.js').RunExecutionAuthorizationDecision, { outcome: 'revoked' }>,
+    now: number
+  ): boolean {
+    if (typeof decision.proofRef !== 'string' || decision.proofRef.length === 0) return false
+    if (typeof decision.validUntil !== 'number' || !Number.isSafeInteger(decision.validUntil) || decision.validUntil <= 0 || now >= decision.validUntil) {
+      return false
+    }
+    if (
+      decision.scope.subjectId !== state.scope.subjectId ||
+      decision.scope.domainId !== state.scope.domainId ||
+      decision.runId !== state.runId ||
+      decision.noRound !== candidate.disposition ||
+      decision.checkpointRevision !== state.checkpointRevision ||
+      decision.eventSequence !== state.eventSequence ||
+      decision.admissionSequence !== candidate.admissionSequence ||
+      (decision.queueHeadRunId ?? null) !== candidate.queueHeadRunId ||
+      decision.ownerEpoch !== candidate.ownerEpoch
+    ) {
+      return false
+    }
+    if (candidate.disposition === 'queued') {
+      return (
+        decision.startedAt === undefined &&
+        (decision.openWaitCount === undefined || decision.openWaitCount === candidate.openWaitCount) &&
+        decision.pendingStep === undefined
+      )
+    }
+    return decision.startedAt === candidate.startedAt && decision.openWaitCount === candidate.openWaitCount && decision.pendingStep === candidate.pendingStep
+  }
+
+  async function settleNoRoundAuthorization(scope: TrustedScope, runId: RunId): Promise<'continue' | 'stop'> {
+    if (closed || shutdown.signal.aborted) return 'stop'
+    if (deps.executionAuthority === undefined) return 'continue'
+    if (typeof deps.lifecycle.finalizeAuthorization !== 'function') return 'stop'
+    const initial = await readState(scope, runId)
+    if (closed || shutdown.signal.aborted) return 'stop'
+    if (initial === undefined) return 'continue'
+    const candidate = noRoundCandidate(initial)
+    if (candidate === undefined) return 'continue'
+    const binding: RunExecutionAuthorizationBinding = {
+      scope: { subjectId: scope.subjectId, domainId: scope.domainId },
+      runId,
+      checkpointRevision: initial.checkpointRevision,
+      eventSequence: initial.eventSequence,
+      noRound: candidate.disposition,
+      admissionSequence: candidate.admissionSequence,
+      queueHeadRunId: candidate.queueHeadRunId,
+      ownerEpoch: candidate.ownerEpoch,
+      openWaitCount: candidate.openWaitCount,
+      ...(candidate.startedAt === undefined ? {} : { startedAt: candidate.startedAt }),
+      ...(candidate.pendingStep === undefined ? {} : { pendingStep: candidate.pendingStep }),
+    }
+    const requestedAt = deps.clock.now()
+    let decision: import('./ports.js').RunExecutionAuthorizationDecision
+    try {
+      const raced = await raceShutdown(deps.executionAuthority.authorizeRunExecution({ ...binding, now: requestedAt }))
+      if (raced === ABORTED || closed || shutdown.signal.aborted) return 'stop'
+      decision = raced
+    } catch {
+      return 'stop'
+    }
+    if (decision.outcome === 'granted') return 'continue'
+    if (decision.outcome !== 'revoked') return 'stop'
+    const checkedAt = deps.clock.now()
+    if (!noRoundProofCurrent(initial, candidate, decision, checkedAt)) return 'stop'
+    const finalized = await deps.lifecycle.finalizeAuthorization({
+      scope,
+      runId,
+      now: checkedAt,
+      expectedProgress: { checkpointRevision: initial.checkpointRevision, eventSequence: initial.eventSequence },
+      ownerEpoch: candidate.ownerEpoch,
+      ...(candidate.pendingStep === undefined ? {} : { pendingStep: candidate.pendingStep }),
+      round: null,
+      trigger: 'revoked',
+      proofRef: decision.proofRef,
+      proofValidUntil: decision.validUntil,
+      noRound: {
+        disposition: candidate.disposition,
+        admissionSequence: candidate.admissionSequence,
+        queueHeadRunId: candidate.queueHeadRunId,
+        ownerEpoch: candidate.ownerEpoch,
+        openWaitCount: candidate.openWaitCount,
+        ...(candidate.startedAt === undefined ? {} : { startedAt: candidate.startedAt }),
+        ...(candidate.pendingStep === undefined ? {} : { pendingStep: candidate.pendingStep }),
+      },
+    })
+    if (finalized.ok && finalized.value.kind === 'finalized') {
+      activeOwners.delete(runId)
+      activeOwnerScopes.delete(runId)
+      authorization.closeRunContexts(scope, runId)
+    }
+    return 'stop'
+  }
+
   async function settleExpiredAuthorization(
     scope: TrustedScope,
     runId: RunId,
@@ -1199,6 +1355,16 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
           authorization.closeRunContexts(scope, runId)
         }
         return
+      }
+      if (state.owner === undefined && state.openRound === undefined) {
+        const settled = await settleNoRoundAuthorization(scope, runId)
+        if (settled === 'stop') return
+        if (closed || shutdown.signal.aborted) return
+        if (deps.executionAuthority !== undefined) {
+          state = (await readState(scope, runId)) ?? state
+          if (state.status === 'completed' || state.status === 'failed' || state.status === 'cancelled') return
+          if (state.cancelRequestedAt !== undefined) return
+        }
       }
       const unknown = state.calls.find((call) => call.conclusion === 'unknown')
       if (unknown !== undefined) {
