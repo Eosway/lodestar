@@ -16,16 +16,18 @@ import type {
   WriteDispatchFact,
 } from '@eosway/lodestar-control'
 import { isWriteKind } from '@eosway/lodestar-spec'
-import { applyExtract } from '@eosway/lodestar-runtime'
+import { applyExtract, businessFailureDeclarationProblem } from '@eosway/lodestar-runtime'
 
-import type { RealCapsetTooling, ResolvedHttpCall } from '../assembly/capset-resolver.js'
-import { OutboundHttpError, type ControlledHttpEgress, type ControlledHttpExchange, sha256Canonical } from './http.js'
+import { bindingRevisionOf, type RealCapsetTooling, type ResolvedHttpCall } from '../assembly/capset-resolver.js'
+import { localControlDigest, OutboundHttpError, type ControlledHttpEgress, type ControlledHttpExchange } from './http.js'
 
 export interface PendingVerificationContext {
   readonly scope: TrustedScope
   readonly runId: string
   readonly operationId: OperationId
   readonly dispatchId: string
+  readonly capabilityRevision: string
+  readonly bindingRevision: string
   readonly readCapabilityRef: string | undefined
   readonly verificationRevision: string | undefined
 }
@@ -183,23 +185,61 @@ function safeAssertion(data: unknown, raw: unknown): boolean {
   }
 }
 
-function successOf(exchange: ControlledHttpExchange, call: ResolvedHttpCall): boolean {
-  if (exchange.status < 200 || exchange.status >= 300) return false
-  if (call.successWhen !== undefined) return safeAssertion(exchange.data, call.successWhen)
-  return true
+interface ResponseEvaluation {
+  readonly ok: boolean
+  readonly text: string
 }
 
-function textOf(call: ResolvedHttpCall, exchange: ControlledHttpExchange): string {
-  let projected: unknown = exchange.data
-  if (call.extract !== undefined) {
+function isJsonContentType(contentType: string): boolean {
+  return /(^|[/+])json\b/i.test(contentType)
+}
+
+/**
+ * B-3: keep response semantics aligned with runtime `runTool`:
+ * 2xx + successWhen, then declared businessFailure, outputSchema envelope
+ * validation, and strict applyExtract (no fallback). Any failure is never a
+ * successful operation result.
+ */
+function evaluateResponse(call: ResolvedHttpCall, exchange: ControlledHttpExchange): ResponseEvaluation {
+  if (exchange.status < 200 || exchange.status >= 300) {
+    return { ok: false, text: `HTTP ${exchange.status}` }
+  }
+  if (exchange.contentType !== undefined && !isJsonContentType(exchange.contentType)) {
+    return { ok: false, text: 'UPSTREAM_NOT_JSON' }
+  }
+  const binding = call.binding
+  const successWhen = binding.request?.successWhen
+  if (successWhen !== undefined && !safeAssertion(exchange.data, successWhen)) {
+    return { ok: false, text: 'SUCCESS_ASSERTION_FAILED' }
+  }
+  const businessFailure = binding.request?.businessFailure
+  if (businessFailure !== undefined && businessFailureDeclarationProblem(businessFailure) === undefined) {
+    const statusHit = businessFailure.httpStatuses?.includes(exchange.status) === true
+    const whenHit =
+      exchange.status >= 200 &&
+      exchange.status < 300 &&
+      exchange.bodyIsJson &&
+      businessFailure.when !== undefined &&
+      safeAssertion(exchange.data, businessFailure.when)
+    if (statusHit || whenHit) return { ok: false, text: 'BUSINESS_FAILURE' }
+  }
+  if (call.validateOutput !== undefined) {
+    let outputCheck: { readonly ok: true } | { readonly ok: false; readonly error: string }
     try {
-      projected = applyExtract(call.extract, exchange.data)
+      outputCheck = call.validateOutput(exchange.data)
     } catch {
-      projected = exchange.data
+      outputCheck = { ok: false, error: 'validator threw' }
     }
+    if (!outputCheck.ok) return { ok: false, text: `OUTPUT_INVALID:${outputCheck.error}` }
+  }
+  let projected: unknown
+  try {
+    projected = applyExtract(binding.request?.extract, exchange.data)
+  } catch {
+    return { ok: false, text: 'EXTRACT_MISS' }
   }
   const text = typeof projected === 'string' ? projected : JSON.stringify(projected)
-  return text.length > 0 ? text : 'ok'
+  return { ok: true, text: text.length > 0 ? text : 'ok' }
 }
 
 function permissionFor(input: {
@@ -253,6 +293,8 @@ export function createBusinessOutbound(options: BusinessOutboundOptions): Busine
     readonly call: ResolvedHttpCall
     readonly permission: OutboundPermissionBinding
     readonly signal?: AbortSignal
+    readonly authorizationContext?: { readonly operationId?: string; readonly runId?: string }
+    readonly preSendCheck?: () => boolean | Promise<boolean>
   }): Promise<ControlledHttpExchange> => {
     if (input.permission.purpose !== 'bound-read' && input.call.target !== input.permission.target) {
       throw new OutboundHttpError('target-mismatch', '出站目标与许可不一致')
@@ -261,6 +303,8 @@ export function createBusinessOutbound(options: BusinessOutboundOptions): Busine
       permission: input.permission,
       request: requestFor(input.permission, clock.now()),
       expectedTarget: input.call.target,
+      ...(input.authorizationContext === undefined ? {} : { authorizationContext: input.authorizationContext }),
+      ...(input.preSendCheck === undefined ? {} : { preSendCheck: input.preSendCheck }),
       http: {
         method: input.call.method,
         path: input.call.path,
@@ -281,26 +325,59 @@ export function createBusinessOutbound(options: BusinessOutboundOptions): Busine
     }
     const definition = tooling.definitionFor(input.toolName)
     if (definition === undefined) return { kind: 'failed', text: '业务工具定义缺失。', isError: true, truncated: false }
+    if (definition.capabilityRevision !== input.capabilityRevision || definition.bindingRevision !== input.bindingRevision) {
+      return { kind: 'failed', text: '业务工具修订已漂移，未发送。', isError: true, truncated: false }
+    }
+    const controlPermission = input.permission
+    if (
+      controlPermission === undefined ||
+      controlPermission.purpose !== 'business-read' ||
+      controlPermission.scope.subjectId !== input.scope.subjectId ||
+      controlPermission.scope.domainId !== input.scope.domainId ||
+      controlPermission.attemptId !== input.attemptId ||
+      !nonEmpty(controlPermission.permissionRef) ||
+      !Number.isSafeInteger(controlPermission.validUntil) ||
+      controlPermission.target !== `/runs/${input.runId}/operations/${input.operationId}/execute` ||
+      controlPermission.requestDigest !== localControlDigest({ toolName: input.toolName, arguments: input.arguments }) ||
+      clock.now() >= controlPermission.validUntil
+    ) {
+      return { kind: 'failed', text: '业务读缺少有效的 control 许可，未发送。', isError: true, truncated: false }
+    }
     let call: ResolvedHttpCall
     try {
-      call = tooling.buildHttp(input.toolName, input.arguments, input.scope.subjectId)
+      call = tooling.buildHttp(input.toolName, input.arguments, input.scope.subjectId, input.runId)
     } catch {
       return { kind: 'failed', text: '业务工具请求映射失败。', isError: true, truncated: false }
     }
-    const requestDigest = sha256Canonical({ toolName: input.toolName, arguments: input.arguments })
-    const now = clock.now()
-    const permission = permissionFor({
-      permissionRef: `control-operation:${input.attemptId}`,
+    if (call.bindingRevision !== input.bindingRevision || call.target !== definition.target) {
+      return { kind: 'failed', text: '业务工具请求修订漂移，未发送。', isError: true, truncated: false }
+    }
+    const outboundPermission = permissionFor({
+      permissionRef: controlPermission.permissionRef,
       scope: input.scope,
       purpose: 'business-read',
-      target: definition.target ?? call.target,
-      requestDigest,
+      target: call.target,
+      requestDigest: controlPermission.requestDigest,
       attemptId: input.attemptId,
-      validUntil: now + 300_000,
+      validUntil: controlPermission.validUntil,
     })
+    const preSendCheck = async (): Promise<boolean> => {
+      try {
+        if (input.isCurrent === undefined || input.isCurrent() !== true) return false
+        if (input.checkCurrent !== undefined && !(await input.checkCurrent())) return false
+        return clock.now() < controlPermission.validUntil
+      } catch {
+        return false
+      }
+    }
     let exchange: ControlledHttpExchange
     try {
-      exchange = await sendResolved({ call, permission })
+      exchange = await sendResolved({
+        call,
+        permission: outboundPermission,
+        authorizationContext: { operationId: input.operationId, runId: input.runId },
+        preSendCheck,
+      })
     } catch (error) {
       const outbound = error instanceof OutboundHttpError ? error.outbound : false
       return {
@@ -310,10 +387,9 @@ export function createBusinessOutbound(options: BusinessOutboundOptions): Busine
         truncated: false,
       }
     }
-    if (!successOf(exchange, call)) {
-      return { kind: 'failed', text: `业务读失败（HTTP ${exchange.status}）。`, isError: true, truncated: false }
-    }
-    return { kind: 'succeeded', text: textOf(call, exchange), isError: false, truncated: false }
+    const evaluation = evaluateResponse(call, exchange)
+    if (!evaluation.ok) return { kind: 'failed', text: `业务读失败：${evaluation.text}`, isError: true, truncated: false }
+    return { kind: 'succeeded', text: evaluation.text, isError: false, truncated: false }
   }
 
   const confirmedWrite: ConfirmedWritePort = {
@@ -349,12 +425,27 @@ export function createBusinessOutbound(options: BusinessOutboundOptions): Busine
       if (call.argsDigest !== undefined && call.argsDigest !== qualification.requestDigest) throw new Error('write dispatch call args digest mismatch')
       const tool = tooling.toolFor(call.toolName)
       if (tool === undefined || !isWriteKind(tool.manifest.kind)) throw new Error('confirmed write tool is not a registered write capability')
+      const definition = tooling.definitionFor(call.toolName)
+      if (
+        definition === undefined ||
+        definition.capabilityRevision !== call.capabilityRevision ||
+        definition.bindingRevision !== qualification.bindingRevision ||
+        tool.manifest.version !== qualification.capabilityRevision
+      ) {
+        throw new Error('confirmed write definition revision mismatch')
+      }
       const args = parseArgs(call)
-      const resolved = tooling.buildHttp(call.toolName, args, permission.scope.subjectId)
+      const resolved = tooling.buildHttp(call.toolName, args, permission.scope.subjectId, qualification.runId)
       if (resolved.target !== qualification.actualTarget) throw new Error('write dispatch resolved target mismatch')
       if (resolved.bindingRevision !== qualification.bindingRevision) throw new Error('write dispatch resolved binding revision mismatch')
-      const exchange = await sendResolved({ call: resolved, permission })
-      if (!successOf(exchange, resolved)) throw new Error(`confirmed write failed with HTTP ${exchange.status}`)
+      const exchange = await sendResolved({
+        call: resolved,
+        permission,
+        authorizationContext: { operationId: qualification.operationId, runId: qualification.runId },
+        preSendCheck: () => clock.now() < permission.validUntil && clock.now() < qualification.approval.approvalDeadline,
+      })
+      const evaluation = evaluateResponse(resolved, exchange)
+      if (!evaluation.ok) throw new Error(`confirmed write not successful: ${evaluation.text}`)
       return {
         requestDigest: permission.requestDigest,
         attemptId: permission.attemptId,
@@ -383,17 +474,47 @@ export function createBusinessOutbound(options: BusinessOutboundOptions): Busine
       if (pending.readCapabilityRef !== undefined && pending.readCapabilityRef !== request.readCapabilityRef) {
         throw new Error('bound read capability mismatch')
       }
+      if (
+        pending.verificationRevision === undefined ||
+        pending.bindingRevision !== pending.verificationRevision ||
+        pending.capabilityRevision.length === 0 ||
+        pending.bindingRevision.length === 0
+      ) {
+        throw new Error('bound read verification revision missing')
+      }
+      if (
+        permission.requestDigest !==
+        localControlDigest({
+          operationId: request.originalOperationId,
+          dispatchId: permission.dispatchId,
+          verificationRevision: pending.verificationRevision,
+        })
+      ) {
+        throw new Error('bound read control request digest mismatch')
+      }
       const now = clock.now()
       if (!Number.isSafeInteger(permission.validUntil) || now >= permission.validUntil) throw new Error('bound read permission expired')
       const state = await readRunState(pending.scope, pending.runId)
       const call = callOf(state, request.originalOperationId)
+      if (call.capabilityRevision !== pending.capabilityRevision || call.bindingRevision !== pending.bindingRevision) {
+        throw new Error('bound read call revision mismatch')
+      }
+      const definition = tooling.definitionFor(call.toolName)
+      if (
+        definition === undefined ||
+        definition.capabilityRevision !== pending.capabilityRevision ||
+        definition.bindingRevision !== pending.verificationRevision
+      ) {
+        throw new Error('bound read current definition revision mismatch')
+      }
       const tool = tooling.toolFor(call.toolName)
       if (tool === undefined || !isWriteKind(tool.manifest.kind)) throw new Error('bound read original operation is not a registered write capability')
+      if (bindingRevisionOf(tool.binding) !== pending.verificationRevision) throw new Error('bound read write binding revision mismatch')
       if (tool.binding.verify === undefined || tool.binding.verify.tool !== request.readCapabilityRef) {
         throw new Error('bound read is not the declared verify capability')
       }
       const args = parseArgs(call)
-      const verifyCall = tooling.buildVerifyHttp(call.toolName, request.readCapabilityRef, args, permission.scope.subjectId)
+      const verifyCall = tooling.buildVerifyHttp(call.toolName, request.readCapabilityRef, args, permission.scope.subjectId, pending.runId)
       const readPermission = permissionFor({
         permissionRef: permission.permissionRef,
         scope: permission.scope,
@@ -404,7 +525,12 @@ export function createBusinessOutbound(options: BusinessOutboundOptions): Busine
         dispatchId: permission.dispatchId,
         validUntil: permission.validUntil,
       })
-      const exchange = await sendResolved({ call: verifyCall, permission: readPermission })
+      const exchange = await sendResolved({
+        call: verifyCall,
+        permission: readPermission,
+        authorizationContext: { operationId: request.originalOperationId, runId: pending.runId },
+        preSendCheck: () => clock.now() < permission.validUntil,
+      })
       if (exchange.status < 200 || exchange.status >= 300 || !safeAssertion(exchange.data, verifyCall.expect)) {
         throw new Error('bound read verification assertion failed')
       }
@@ -467,6 +593,8 @@ export function pendingContextFromFact(scope: TrustedScope, fact: PendingVerific
     runId: fact.runId,
     operationId: fact.operationId,
     dispatchId: fact.dispatchId,
+    capabilityRevision: fact.capabilityRevision,
+    bindingRevision: fact.bindingRevision,
     readCapabilityRef: fact.readCapabilityRef,
     verificationRevision: fact.verificationRevision,
   }

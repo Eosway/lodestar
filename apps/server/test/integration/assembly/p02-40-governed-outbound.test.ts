@@ -1,18 +1,23 @@
 import { createServer as createHttpServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 
 import type { FastifyRequest } from 'fastify'
 import { afterEach, describe, expect, it } from 'vitest'
 import { enableLifecycleGovernance, openSqliteStore } from '@eosway/lodestar-persistence/sqlite'
 import type { TrustedScope } from '@eosway/lodestar-control'
 
+import { loadCapset as loadCapsetFromDisk } from '@eosway/lodestar-runtime/node'
+
 import { bootstrap, type GovernedBootstrapDeps } from '../../../src/assembly/bootstrap.js'
+import { createCapsetTooling } from '../../../src/assembly/capset-resolver.js'
 import { createGovernedLifecycleRuntime } from '../../../src/assembly/governance.js'
 import type { EnvSource } from '../../../src/env/index.js'
-import type { GovernanceHost } from '../../../src/identity.js'
+import type { GovernanceHost, OutboundAuthorizationInput } from '../../../src/identity.js'
 import type { ServerLogger } from '../../../src/logging.js'
+import { loadSchemas } from '../../../src/schemas.js'
 import { findSafeLoopbackPort } from '../../support/integration/safe-loopback.js'
 
 const MODEL_ID = 'p02-40-loopback-model'
@@ -324,21 +329,40 @@ function defaultBackendHandler(
 interface HostFixture {
   readonly host: GovernanceHost
   readonly calls: Array<{ readonly action: string; readonly purpose: string; readonly target: string }>
+  readonly currentChecksAfterGrant: () => number
 }
 
-function makeHost(): HostFixture {
-  const now = 1_700_000_000_000
+interface HostOptions {
+  /** For operation.execute grants: TTL relative to pre-grant clock, then advance the shared clock before returning. */
+  readonly operationGrant?: { readonly ttl: number; readonly advanceClock: number }
+  /** Number of true isCurrent() results allowed after an operation.execute grant; false afterwards. */
+  readonly revokeAfterOperationGrantChecks?: number
+  readonly outboundAuthorization?: (input: OutboundAuthorizationInput) => string | undefined | Promise<string | undefined>
+}
+
+function makeHost(options: HostOptions = {}): HostFixture {
+  let now = 1_700_000_000_000
   const calls: HostFixture['calls'] = []
+  let remainingChecks: number | undefined
+  let checksAfterGrant = 0
   return {
     calls,
+    currentChecksAfterGrant: () => checksAfterGrant,
     host: {
+      ...(options.outboundAuthorization === undefined ? {} : { outboundAuthorization: options.outboundAuthorization }),
       authority: {
         async authorize(request) {
           calls.push({ action: request.action, purpose: request.purpose, target: request.target })
+          const isOperationGrant = request.action === 'operation.execute'
+          const baseNow = now
+          if (isOperationGrant && options.revokeAfterOperationGrantChecks !== undefined) {
+            remainingChecks = options.revokeAfterOperationGrantChecks
+          }
+          if (isOperationGrant && options.operationGrant !== undefined) now += options.operationGrant.advanceClock
           return {
             outcome: 'granted',
             scope: request.scope,
-            validUntil: now + 60_000,
+            validUntil: baseNow + (isOperationGrant && options.operationGrant !== undefined ? options.operationGrant.ttl : 60_000),
             proofRef: `${PROOF_SENTINEL}_${request.purpose}_${calls.length}`,
             fieldScope: request.fieldScope,
           }
@@ -349,7 +373,22 @@ function makeHost(): HostFixture {
         const subject = request.headers['x-test-subject']
         const domain = request.headers['x-test-domain']
         if (typeof subject !== 'string' || typeof domain !== 'string') return { kind: 'identity-error', code: 'missing_identity' }
-        return { kind: 'trusted', context: { scope: { subjectId: subject, domainId: domain }, authorizationRef: 'p02-40-ref', isCurrent: () => true } }
+        return {
+          kind: 'trusted',
+          context: {
+            scope: { subjectId: subject, domainId: domain },
+            authorizationRef: 'p02-40-ref',
+            isCurrent: () => {
+              if (remainingChecks !== undefined) {
+                checksAfterGrant += 1
+                if (remainingChecks <= 0) return false
+                remainingChecks -= 1
+                return true
+              }
+              return true
+            },
+          },
+        }
       },
       observeInvalidation() {
         return () => {}
@@ -367,7 +406,7 @@ function headers(): Record<string, string> {
   }
 }
 
-function baseEnv(modelUrl: string, backendUrl: string, capsetDir: string, databasePath: string): EnvSource {
+function baseEnv(modelUrl: string, backendUrl: string, capsetDir: string, databasePath: string, overrides: EnvSource = {}): EnvSource {
   return {
     BACKEND_BASE_URL: `${backendUrl}/api`,
     BACKEND_AUTHORIZATION: `Bearer ${BACKEND_SECRET}`,
@@ -383,6 +422,23 @@ function baseEnv(modelUrl: string, backendUrl: string, capsetDir: string, databa
     LODESTAR_DB_PATH: databasePath,
     LODESTAR_APPROVAL_SWEEP_MS: '1000',
     LODESTAR_RUNTIME_MODE: 'governed',
+    ...overrides,
+  }
+}
+
+function mutateJsonFile(path: string, mutate: (value: Record<string, unknown>) => void): void {
+  const value = JSON.parse(readFileSync(path, 'utf8')) as Record<string, unknown>
+  mutate(value)
+  writeFileSync(path, JSON.stringify(value), 'utf8')
+}
+
+function toolResultOf(databasePath: string, runId: string): { readonly tool_text?: string; readonly tool_is_error?: number } | undefined {
+  const db = new DatabaseSync(databasePath, { readOnly: true })
+  try {
+    return db.prepare("SELECT tool_text, tool_is_error FROM runtime_session_entries WHERE run_id = ? AND kind = 'tool_result' LIMIT 1").get(runId) as
+      { readonly tool_text?: string; readonly tool_is_error?: number } | undefined
+  } finally {
+    db.close()
   }
 }
 
@@ -702,7 +758,7 @@ describe('P02-40 normal governed outbound', () => {
     const { createControlledHttpEgress } = await import('../../../src/outbound/http.js')
     const { createHostActionOutbound } = await import('../../../src/outbound/host-actions.js')
     const now = 1_700_000_000_000
-    const egress = createControlledHttpEgress({ baseUrl: backend.baseUrl, clock: { now: () => now } })
+    const egress = createControlledHttpEgress({ baseUrl: backend.baseUrl, clock: { now: () => now }, authorization: () => 'Bearer backend-secret' })
     const port = createHostActionOutbound({ egress, clock: { now: () => now } })
     const scope: TrustedScope = { subjectId: 'actor_p02_40', domainId: 'domain_p02_40' }
     const requestDigest = 'a'.repeat(64)
@@ -757,6 +813,8 @@ describe('P02-40 normal governed outbound', () => {
         target: 'POST /api/device/add',
         requestDigest,
         attemptId: 'attempt_write',
+        dispatchId: 'dispatch_host_1',
+        approval,
         validUntil: now + 60_000,
       }
       const refused = port.perform({
@@ -779,6 +837,418 @@ describe('P02-40 normal governed outbound', () => {
       expect(written.responseDigest).toMatch(/^[0-9a-f]{64}$/)
       expect(backend.requests.filter((request) => request.method === 'POST')).toHaveLength(1)
     } finally {
+      await backend.close()
+    }
+  })
+  it('B-1 rejects an operationExecutor send when the real control proof expires after beginCallExecution', async () => {
+    const path = prepareLifecycle('b1-expired')
+    const capsetDir = writeCapsetDir('p02-40-b1-expired')
+    const backend = await startLoopbackServer(defaultBackendHandler())
+    const model = await startLoopbackServer(
+      defaultModelHandler({ toolName: 'device.list', toolArgs: { current: 1, pageSize: 10, sn: 'SN-1' }, answer: 'B1 expired answer' })
+    )
+    const host = makeHost({ operationGrant: { ttl: 10, advanceClock: 100 } })
+    const booted = await bootstrap(baseEnv(model.baseUrl, backend.baseUrl, capsetDir, path), makeGovernedDeps(host.host))
+    try {
+      const runId = await createRun(booted.address, 'p02-40-b1-expired-key')
+      const snapshot = await waitSnapshot(booted.address, runId, (value) => {
+        const status = (value.run as { readonly status?: string }).status
+        return status === 'completed' || status === 'failed' || status === 'cancelled'
+      })
+      expect((snapshot.run as { readonly status: string }).status).toBe('failed')
+      expect(host.calls.some((call) => call.action === 'operation.execute')).toBe(true)
+      expect(backend.requests).toHaveLength(0)
+      expect(model.requests).toHaveLength(1)
+    } finally {
+      await booted.close()
+      await model.close()
+      await backend.close()
+    }
+  })
+
+  it('B-1 rejects an operationExecutor send when isCurrent becomes false after control checks', async () => {
+    const path = prepareLifecycle('b1-revoked')
+    const capsetDir = writeCapsetDir('p02-40-b1-revoked')
+    const backend = await startLoopbackServer(defaultBackendHandler())
+    const model = await startLoopbackServer(
+      defaultModelHandler({ toolName: 'device.list', toolArgs: { current: 1, pageSize: 10, sn: 'SN-1' }, answer: 'B1 revoked answer' })
+    )
+    const host = makeHost({ revokeAfterOperationGrantChecks: 3 })
+    const booted = await bootstrap(baseEnv(model.baseUrl, backend.baseUrl, capsetDir, path), makeGovernedDeps(host.host))
+    try {
+      await createRun(booted.address, 'p02-40-b1-revoked-key')
+      await waitFor(async () => (host.currentChecksAfterGrant() >= 4 ? true : undefined), 10_000)
+      await new Promise((resolve) => setTimeout(resolve, 100))
+      expect(host.calls.some((call) => call.action === 'operation.execute')).toBe(true)
+      expect(host.currentChecksAfterGrant()).toBeGreaterThanOrEqual(4)
+      expect(backend.requests).toHaveLength(0)
+      expect(model.requests).toHaveLength(1)
+    } finally {
+      await booted.close()
+      await model.close()
+      await backend.close()
+    }
+  })
+
+  it('B-2 rejects ordinary read capabilityRevision/bindingRevision drift with zero HTTP', async () => {
+    const capsetDir = writeCapsetDir('p02-40-b2-read-drift')
+    const backend = await startLoopbackServer(defaultBackendHandler())
+    const capset = await loadCapsetFromDisk({ dir: capsetDir, schemas: loadSchemas(), dataScopePolicy: 'off' })
+    const tooling = createCapsetTooling({ capset })
+    const definition = tooling.definitionFor('device.list')!
+    const { createBusinessOutbound } = await import('../../../src/outbound/business.js')
+    const { createControlledHttpEgress, localControlDigest } = await import('../../../src/outbound/http.js')
+    const now = 1_700_000_000_000
+    const scope: TrustedScope = { subjectId: 'actor_p02_40', domainId: 'domain_p02_40' }
+    const args = { current: 1, pageSize: 10, sn: 'SN-1' }
+    const egress = createControlledHttpEgress({
+      baseUrl: `${backend.baseUrl}/api`,
+      clock: { now: () => now },
+      authorization: () => `Bearer ${BACKEND_SECRET}`,
+    })
+    const business = createBusinessOutbound({
+      tooling,
+      lifecycle: { readLifecycleRunState: async () => ({ ok: false, failure: { kind: 'not-found' } }) } as never,
+      egress,
+      clock: { now: () => now },
+      pendingVerification: () => undefined,
+    })
+    const permission = {
+      permissionRef: 'real-control-proof',
+      scope,
+      purpose: 'business-read' as const,
+      target: '/runs/run_1/operations/op_1/execute',
+      requestDigest: localControlDigest({ toolName: 'device.list', arguments: args }),
+      attemptId: 'attempt_op_1_1',
+      validUntil: now + 60_000,
+    }
+    try {
+      const driftCapability = await business.operationExecutor.execute({
+        scope,
+        runId: 'run_1',
+        operationId: 'op_1',
+        toolName: 'device.list',
+        inputRevision: 1,
+        capabilityRevision: '9.9.9',
+        bindingRevision: definition.bindingRevision,
+        arguments: args,
+        attemptId: 'attempt_op_1_1',
+        permission,
+        isCurrent: () => true,
+      })
+      expect(driftCapability.kind).toBe('failed')
+      const driftBinding = await business.operationExecutor.execute({
+        scope,
+        runId: 'run_1',
+        operationId: 'op_1',
+        toolName: 'device.list',
+        inputRevision: 1,
+        capabilityRevision: definition.capabilityRevision,
+        bindingRevision: 'binding-drift',
+        arguments: args,
+        attemptId: 'attempt_op_1_1',
+        permission,
+        isCurrent: () => true,
+      })
+      expect(driftBinding.kind).toBe('failed')
+      expect(backend.requests).toHaveLength(0)
+    } finally {
+      await backend.close()
+    }
+  })
+
+  it('B-2 rejects bound-read after Capset binding drift on restart with zero GET', async () => {
+    const path = prepareLifecycle('b2-bound-drift')
+    const capsetDir = writeCapsetDir('p02-40-b2-bound-drift')
+    let dropped = false
+    const backend = await startLoopbackServer(
+      defaultBackendHandler({
+        postResponse: (_request, response) => {
+          if (!dropped) {
+            dropped = true
+            response.destroy()
+            return
+          }
+          response.writeHead(200, { 'content-type': 'application/json' })
+          response.end(JSON.stringify({ error: 0 }))
+        },
+      })
+    )
+    const model = await startLoopbackServer(
+      defaultModelHandler({
+        toolName: 'device.add',
+        toolArgs: { sn: 'SN-7', type: 1, state: 1, description: 'drift device' },
+        answer: 'never',
+      })
+    )
+    const host = makeHost()
+    const env = baseEnv(model.baseUrl, backend.baseUrl, capsetDir, path, { LODESTAR_APPROVAL_SWEEP_MS: '3600000' })
+    let booted: Awaited<ReturnType<typeof bootstrap>> | undefined
+    try {
+      booted = await bootstrap(env, makeGovernedDeps(host.host))
+      const runId = await createRun(booted.address, 'p02-40-b2-bound-drift-key')
+      const waits = await waitFor(async () => {
+        const response = await fetch(`${booted!.address}/runs/${runId}/waits`, { headers: headers() })
+        if (response.status !== 200) return undefined
+        const body = (await response.json()) as { readonly waits: Array<{ readonly id: string; readonly kind: string }> }
+        return body.waits.length === 1 ? body.waits[0] : undefined
+      })
+      const decision = await fetch(`${booted.address}/runs/${runId}/waits/${waits.id}/decision`, {
+        method: 'POST',
+        headers: headers(),
+        body: JSON.stringify({ decision: 'approve' }),
+      })
+      expect([200, 201]).toContain(decision.status)
+      await waitFor(async () => (backend.requests.some((request) => request.method === 'POST') ? true : undefined), 10_000)
+      expect(backend.requests.filter((request) => request.method === 'GET')).toHaveLength(0)
+      await booted.close()
+      booted = undefined
+      mutateJsonFile(join(capsetDir, 'bindings', 'device.add.json'), (value) => {
+        const verify = value.verify as { args: Record<string, unknown> }
+        verify.args.pageSize = 10
+      })
+      booted = await bootstrap(env, makeGovernedDeps(host.host))
+      expect(backend.requests.filter((request) => request.method === 'POST')).toHaveLength(1)
+      expect(backend.requests.filter((request) => request.method === 'GET')).toHaveLength(0)
+    } finally {
+      if (booted !== undefined) await booted.close()
+      await model.close()
+      await backend.close()
+    }
+  })
+
+  it('B-3 rejects a 2xx response failing validateOutput instead of recording success', async () => {
+    const path = prepareLifecycle('b3-output')
+    const capsetDir = writeCapsetDir('p02-40-b3-output')
+    mutateJsonFile(join(capsetDir, 'tools', 'device.list.json'), (value) => {
+      value.outputSchema = {
+        type: 'object',
+        required: ['error', 'msg'],
+        properties: { error: { type: 'integer' }, msg: { type: 'string' } },
+      }
+    })
+    const backend = await startLoopbackServer(defaultBackendHandler())
+    const model = await startLoopbackServer(
+      defaultModelHandler({ toolName: 'device.list', toolArgs: { current: 1, pageSize: 10, sn: 'SN-1' }, answer: 'B3 output answer' })
+    )
+    const host = makeHost()
+    const booted = await bootstrap(baseEnv(model.baseUrl, backend.baseUrl, capsetDir, path), makeGovernedDeps(host.host))
+    try {
+      const runId = await createRun(booted.address, 'p02-40-b3-output-key')
+      const snapshot = await waitSnapshot(booted.address, runId, (value) => {
+        const status = (value.run as { readonly status?: string }).status
+        return status === 'completed' || status === 'failed' || status === 'cancelled'
+      })
+      expect((snapshot.run as { readonly status: string }).status).toBe('failed')
+      expect(backend.requests).toHaveLength(1)
+      expect(model.requests).toHaveLength(1)
+      expect(toolResultOf(path, runId)?.tool_is_error).toBe(1)
+      expect(toolResultOf(path, runId)?.tool_text ?? '').toContain('OUTPUT_INVALID')
+    } finally {
+      await booted.close()
+      await model.close()
+      await backend.close()
+    }
+  })
+
+  it('B-3 rejects extract miss instead of falling back to raw data', async () => {
+    const path = prepareLifecycle('b3-extract')
+    const capsetDir = writeCapsetDir('p02-40-b3-extract')
+    mutateJsonFile(join(capsetDir, 'bindings', 'device.list.json'), (value) => {
+      const request = value.request as { extract: Record<string, unknown> }
+      request.extract = { items: '$.result.missing' }
+    })
+    const backend = await startLoopbackServer(defaultBackendHandler())
+    const model = await startLoopbackServer(
+      defaultModelHandler({ toolName: 'device.list', toolArgs: { current: 1, pageSize: 10, sn: 'SN-1' }, answer: 'B3 extract answer' })
+    )
+    const host = makeHost()
+    const booted = await bootstrap(baseEnv(model.baseUrl, backend.baseUrl, capsetDir, path), makeGovernedDeps(host.host))
+    try {
+      const runId = await createRun(booted.address, 'p02-40-b3-extract-key')
+      const snapshot = await waitSnapshot(booted.address, runId, (value) => {
+        const status = (value.run as { readonly status?: string }).status
+        return status === 'completed' || status === 'failed' || status === 'cancelled'
+      })
+      expect((snapshot.run as { readonly status: string }).status).toBe('failed')
+      expect(backend.requests).toHaveLength(1)
+      expect(model.requests).toHaveLength(1)
+      expect(toolResultOf(path, runId)?.tool_is_error).toBe(1)
+      expect(toolResultOf(path, runId)?.tool_text ?? '').toContain('EXTRACT_MISS')
+    } finally {
+      await booted.close()
+      await model.close()
+      await backend.close()
+    }
+  })
+
+  it('B-3 rejects a 2xx businessFailure.when read response as failed', async () => {
+    const path = prepareLifecycle('b3-read-business-failure')
+    const capsetDir = writeCapsetDir('p02-40-b3-read-bf')
+    mutateJsonFile(join(capsetDir, 'bindings', 'device.list.json'), (value) => {
+      const request = value.request as Record<string, unknown>
+      request.businessFailure = { when: { path: '$.flag', equals: 1 } }
+    })
+    const backend = await startLoopbackServer(
+      defaultBackendHandler({
+        getResponse: (_request, response) => {
+          response.writeHead(200, { 'content-type': 'application/json' })
+          response.end(JSON.stringify({ error: 0, flag: 1, result: { list: [{ sn: 'SN-1' }], pagination: { total: 1 } } }))
+        },
+      })
+    )
+    const model = await startLoopbackServer(
+      defaultModelHandler({ toolName: 'device.list', toolArgs: { current: 1, pageSize: 10, sn: 'SN-1' }, answer: 'B3 bf answer' })
+    )
+    const host = makeHost()
+    const booted = await bootstrap(baseEnv(model.baseUrl, backend.baseUrl, capsetDir, path), makeGovernedDeps(host.host))
+    try {
+      const runId = await createRun(booted.address, 'p02-40-b3-read-bf-key')
+      const snapshot = await waitSnapshot(booted.address, runId, (value) => {
+        const status = (value.run as { readonly status?: string }).status
+        return status === 'completed' || status === 'failed' || status === 'cancelled'
+      })
+      expect((snapshot.run as { readonly status: string }).status).toBe('failed')
+      expect(backend.requests).toHaveLength(1)
+      expect(model.requests).toHaveLength(1)
+      expect(toolResultOf(path, runId)?.tool_is_error).toBe(1)
+      expect(toolResultOf(path, runId)?.tool_text ?? '').toContain('BUSINESS_FAILURE')
+    } finally {
+      await booted.close()
+      await model.close()
+      await backend.close()
+    }
+  })
+
+  it('B-3 rejects a 2xx businessFailure writing response as unknown, never a success receipt', async () => {
+    const path = prepareLifecycle('b3-write-business-failure')
+    const capsetDir = writeCapsetDir('p02-40-b3-write-bf')
+    mutateJsonFile(join(capsetDir, 'bindings', 'device.add.json'), (value) => {
+      const request = value.request as Record<string, unknown>
+      request.businessFailure = { when: { path: '$.error', equals: 1 } }
+    })
+    const backend = await startLoopbackServer(
+      defaultBackendHandler({
+        postResponse: (_request, response) => {
+          response.writeHead(200, { 'content-type': 'application/json' })
+          response.end(JSON.stringify({ error: 1 }))
+        },
+      })
+    )
+    const model = await startLoopbackServer(
+      defaultModelHandler({
+        toolName: 'device.add',
+        toolArgs: { sn: 'SN-8', type: 1, state: 1, description: 'business failure device' },
+        answer: 'never',
+      })
+    )
+    const host = makeHost()
+    const booted = await bootstrap(baseEnv(model.baseUrl, backend.baseUrl, capsetDir, path), makeGovernedDeps(host.host))
+    try {
+      const runId = await createRun(booted.address, 'p02-40-b3-write-bf-key')
+      const waits = await waitFor(async () => {
+        const response = await fetch(`${booted.address}/runs/${runId}/waits`, { headers: headers() })
+        if (response.status !== 200) return undefined
+        const body = (await response.json()) as { readonly waits: Array<{ readonly id: string; readonly kind: string }> }
+        return body.waits.length === 1 ? body.waits[0] : undefined
+      })
+      const decision = await fetch(`${booted.address}/runs/${runId}/waits/${waits.id}/decision`, {
+        method: 'POST',
+        headers: headers(),
+        body: JSON.stringify({ decision: 'approve' }),
+      })
+      expect([200, 201]).toContain(decision.status)
+      await waitFor(async () => (backend.requests.some((request) => request.method === 'POST') ? true : undefined), 10_000)
+      await new Promise((resolve) => setTimeout(resolve, 200))
+      const snapshotResponse = await fetch(`${booted.address}/runs/${runId}/snapshot`, { headers: headers() })
+      const snapshot = (await snapshotResponse.json()) as { readonly run?: { readonly status?: string } }
+      expect(snapshot.run?.status).not.toBe('completed')
+      expect(backend.requests.filter((request) => request.method === 'POST')).toHaveLength(1)
+      expect(model.requests).toHaveLength(1)
+    } finally {
+      await booted.close()
+      await model.close()
+      await backend.close()
+    }
+  })
+
+  it('B-4 verify mapping reuses runtime applyMapping for arrays, task context, nested paths and rejects missing path params', async () => {
+    const capsetDir = writeCapsetDir('p02-40-b4-mapping')
+    mutateJsonFile(join(capsetDir, 'bindings', 'device.list.json'), (value) => {
+      const request = value.request as Record<string, unknown>
+      request.path = '/device/{deviceId}'
+      request.pathParams = { deviceId: '$.nested.id' }
+      request.query = { sn: '$.sn', task: '$.id', nested: '$.nested.value' }
+    })
+    mutateJsonFile(join(capsetDir, 'bindings', 'device.add.json'), (value) => {
+      value.verify = {
+        tool: 'device.list',
+        args: { sn: '$.items[*].sn', id: '{{ctx.task.id}}', nested: '$.nested' },
+        expect: { path: '$.result.list[*].sn', notEmpty: true },
+      }
+    })
+    const capset = await loadCapsetFromDisk({ dir: capsetDir, schemas: loadSchemas(), dataScopePolicy: 'off' })
+    const tooling = createCapsetTooling({ capset })
+    const call = tooling.buildVerifyHttp(
+      'device.add',
+      'device.list',
+      { items: [{ sn: 'A' }, { sn: 'B' }], nested: { id: 'N-1', value: 'deep' } },
+      'actor-1',
+      'task-9'
+    )
+    expect(call.method).toBe('GET')
+    expect(call.path).toBe('/device/N-1')
+    expect(call.query).toEqual({ sn: ['A', 'B'], task: 'task-9', nested: 'deep' })
+    expect(() => tooling.buildHttp('device.list', { nested: {} }, 'actor-1', 'task-9')).toThrow()
+  })
+
+  it('C-2 fails closed with zero HTTP when no business outbound credential is available', async () => {
+    const path = prepareLifecycle('c2-no-credential')
+    const capsetDir = writeCapsetDir('p02-40-c2-no-cred')
+    const backend = await startLoopbackServer(defaultBackendHandler())
+    const model = await startLoopbackServer(
+      defaultModelHandler({ toolName: 'device.list', toolArgs: { current: 1, pageSize: 10, sn: 'SN-1' }, answer: 'C2 no credential answer' })
+    )
+    const host = makeHost()
+    const booted = await bootstrap(baseEnv(model.baseUrl, backend.baseUrl, capsetDir, path, { BACKEND_AUTHORIZATION: '' }), makeGovernedDeps(host.host))
+    try {
+      const runId = await createRun(booted.address, 'p02-40-c2-no-cred-key')
+      const snapshot = await waitSnapshot(booted.address, runId, (value) => {
+        const status = (value.run as { readonly status?: string }).status
+        return status === 'completed' || status === 'failed' || status === 'cancelled'
+      })
+      expect((snapshot.run as { readonly status: string }).status).toBe('failed')
+      expect(backend.requests).toHaveLength(0)
+      expect(model.requests).toHaveLength(1)
+      expect(toolResultOf(path, runId)?.tool_is_error).toBe(1)
+      expect(toolResultOf(path, runId)?.tool_text ?? '').toContain('业务读请求未发送')
+    } finally {
+      await booted.close()
+      await model.close()
+      await backend.close()
+    }
+  })
+
+  it('C-2 uses the private GovernanceHost.outboundAuthorization seam when provided', async () => {
+    const path = prepareLifecycle('c2-host-authorization')
+    const capsetDir = writeCapsetDir('p02-40-c2-host-auth')
+    const backend = await startLoopbackServer(defaultBackendHandler())
+    const model = await startLoopbackServer(
+      defaultModelHandler({ toolName: 'device.list', toolArgs: { current: 1, pageSize: 10, sn: 'SN-1' }, answer: 'C2 host auth answer' })
+    )
+    const host = makeHost({ outboundAuthorization: () => 'Bearer host-provided-secret' })
+    const booted = await bootstrap(
+      baseEnv(model.baseUrl, backend.baseUrl, capsetDir, path, { BACKEND_AUTHORIZATION: '', IDENTITY_MODE: 'header' }),
+      makeGovernedDeps(host.host)
+    )
+    try {
+      const runId = await createRun(booted.address, 'p02-40-c2-host-auth-key')
+      await waitSnapshot(booted.address, runId, (value) => (value.run as { readonly status?: string }).status === 'completed')
+      expect(backend.requests).toHaveLength(1)
+      expect(backend.requests[0]!.headers.authorization).toBe('Bearer host-provided-secret')
+    } finally {
+      await booted.close()
+      await model.close()
       await backend.close()
     }
   })

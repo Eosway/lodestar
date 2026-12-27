@@ -12,12 +12,23 @@ export interface OutboundHttpRequest {
   readonly signal?: AbortSignal
 }
 
+export interface OutboundAuthorizationInput {
+  readonly scope: OutboundPermissionBinding['scope']
+  readonly purpose: OutboundPermissionBinding['purpose']
+  readonly operationId?: string
+  readonly runId?: string
+  readonly attemptId: string
+  readonly target: string
+}
+
 export interface ControlledHttpSendInput {
   readonly permission: OutboundPermissionBinding
   readonly request: OutboundRequest
   readonly http: OutboundHttpRequest
   readonly expectedTarget?: string
   readonly signal?: AbortSignal
+  readonly authorizationContext?: { readonly operationId?: string; readonly runId?: string }
+  readonly preSendCheck?: () => boolean | Promise<boolean>
 }
 
 export interface ControlledHttpExchange {
@@ -25,6 +36,7 @@ export interface ControlledHttpExchange {
   readonly headers: Headers
   readonly text: string
   readonly data: unknown
+  readonly bodyIsJson: boolean
   readonly contentType: string | undefined
   readonly responseDigest: string
   readonly evidenceRef: string
@@ -37,6 +49,7 @@ export type OutboundBlockedReason =
   | 'target-mismatch'
   | 'request-digest-mismatch'
   | 'permission-expired'
+  | 'credential-unavailable'
   | 'invalid-permission'
   | 'invalid-request'
   | 'aborted'
@@ -59,7 +72,7 @@ export class OutboundHttpError extends Error {
 
 export interface ControlledHttpEgressOptions {
   readonly baseUrl: string
-  readonly authorization?: () => string | undefined | Promise<string | undefined>
+  readonly authorization?: (input: OutboundAuthorizationInput) => string | undefined | Promise<string | undefined>
   readonly clock: { now(): number }
   readonly fetchImpl?: typeof fetch
   readonly defaultTimeoutMs?: number
@@ -105,6 +118,21 @@ export function sha256Canonical(value: unknown): string {
 
 export function sha256Text(text: string): string {
   return sha256HexText(text)
+}
+
+/** Parity copy of control's localDigest for binding control-issued request digests at the outbound edge. */
+export function localControlDigest(value: unknown): string {
+  const text = typeof value === 'string' ? value : JSON.stringify(value)
+  let out = ''
+  for (let seed = 0; seed < 8; seed += 1) {
+    let hash = 2166136261 ^ Math.imul(seed + 1, 0x9e3779b9)
+    for (let index = 0; index < text.length; index += 1) {
+      hash ^= text.charCodeAt(index)
+      hash = Math.imul(hash, 16777619)
+    }
+    out += (hash >>> 0).toString(16).padStart(8, '0')
+  }
+  return out
 }
 
 function parseBase(baseUrl: string): { readonly origin: string; readonly basePath: string } {
@@ -260,14 +288,30 @@ export function createControlledHttpEgress(options: ControlledHttpEgressOptions)
     }
   }
 
-  const resolveAuthorization = async (): Promise<string | undefined> => {
-    if (options.authorization === undefined) return undefined
-    try {
-      const value = await options.authorization()
-      return typeof value === 'string' && value.length > 0 ? value : undefined
-    } catch {
-      throw new OutboundHttpError('invalid-permission', '受控出站凭据不可用')
+  const resolveAuthorization = async (input: {
+    readonly permission: OutboundPermissionBinding
+    readonly context: { readonly operationId?: string; readonly runId?: string } | undefined
+  }): Promise<string> => {
+    if (options.authorization === undefined) {
+      throw new OutboundHttpError('credential-unavailable', '受控出站缺少业务凭据提供者')
     }
+    let value: unknown
+    try {
+      value = await options.authorization({
+        scope: { subjectId: input.permission.scope.subjectId, domainId: input.permission.scope.domainId },
+        purpose: input.permission.purpose,
+        ...(input.context?.operationId === undefined ? {} : { operationId: input.context.operationId }),
+        ...(input.context?.runId === undefined ? {} : { runId: input.context.runId }),
+        attemptId: input.permission.attemptId,
+        target: input.permission.target,
+      })
+    } catch {
+      throw new OutboundHttpError('credential-unavailable', '受控出站凭据不可用')
+    }
+    if (typeof value !== 'string' || value.trim().length === 0) {
+      throw new OutboundHttpError('credential-unavailable', '受控出站缺少业务凭据')
+    }
+    return value
   }
 
   const send: ControlledHttpEgress['send'] = async (input) => {
@@ -299,8 +343,24 @@ export function createControlledHttpEgress(options: ControlledHttpEgressOptions)
       if (!Object.keys(headers).some((key) => key.toLowerCase() === 'content-type')) headers['content-type'] = 'application/json'
       if (!Object.keys(headers).some((key) => key.toLowerCase() === 'content-length')) headers['content-length'] = String(Buffer.byteLength(body))
     }
-    const authorization = await resolveAuthorization()
+    const authorization = await resolveAuthorization({ permission: input.permission, context: input.authorizationContext })
     if (signalAborted(input.signal)) throw abortError(input.signal as AbortSignal)
+    if (input.preSendCheck !== undefined) {
+      let allowed: boolean
+      try {
+        allowed = (await input.preSendCheck()) === true
+      } catch {
+        allowed = false
+      }
+      if (!allowed) throw new OutboundHttpError('permission-expired', '受控出站发送前许可已失效')
+      validatePermission({
+        permission: input.permission,
+        request: input.request,
+        purpose: input.permission.purpose,
+        expectedTarget: input.expectedTarget,
+        now: options.clock.now(),
+      })
+    }
     const response = await performRawFetch({
       permission: input.permission,
       request: input.request,
@@ -327,9 +387,11 @@ export function createControlledHttpEgress(options: ControlledHttpEgressOptions)
     }
     const contentType = response.headers.get('content-type') ?? undefined
     let data: unknown = text
+    let bodyIsJson = false
     if (text.length > 0) {
       try {
         data = JSON.parse(text) as unknown
+        bodyIsJson = true
       } catch {
         data = text
       }
@@ -340,6 +402,7 @@ export function createControlledHttpEgress(options: ControlledHttpEgressOptions)
       headers: response.headers,
       text,
       data,
+      bodyIsJson,
       contentType,
       responseDigest,
       evidenceRef: `outbound:${response.status}:${responseDigest.slice(0, 24)}`,

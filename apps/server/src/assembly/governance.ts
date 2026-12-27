@@ -38,7 +38,7 @@ import type { CapabilitiesView } from '../capabilities.js'
 import { GovernedEventDelivery } from '../http/event-delivery.js'
 import { createGovernedResourceDtoMapper, createGovernedResourceEndpoints, type GovernedHttpCapabilities } from '../http/resource-endpoints.js'
 import { createScopedRuntimeHttpServer, type ScopedRuntimeHttpOptions } from '../http/runtime-routes.js'
-import type { GovernanceHost } from '../identity.js'
+import type { GovernanceHost, OutboundAuthorizationInput } from '../identity.js'
 import type { ServerLogger } from '../logging.js'
 import type { RuntimeFaultHooks } from '../run/fault-hooks.js'
 import { createLifecycleModelExecution, type ClaimLifecycleModelGrant, type LifecycleSyntheticModel } from './lifecycle-driver.js'
@@ -987,7 +987,7 @@ export interface GovernedLifecycleRuntimeOptions {
   readonly outbound: {
     readonly backendBaseUrl: string
     readonly modelBaseUrl: string
-    readonly authorization?: string
+    readonly authorization?: (input: OutboundAuthorizationInput) => string | undefined | Promise<string | undefined>
     readonly writeToolsMode: WriteToolsMode
   }
   readonly logger?: ServerLogger
@@ -1131,7 +1131,7 @@ export function createGovernedLifecycleRuntime(options: GovernedLifecycleRuntime
   const definitions: readonly LifecycleToolDefinition[] = tooling.definitions
   const egress = createControlledHttpEgress({
     baseUrl: options.outbound.backendBaseUrl,
-    authorization: () => options.outbound.authorization,
+    ...(options.outbound.authorization === undefined ? {} : { authorization: options.outbound.authorization }),
     clock,
   })
   const business = createBusinessOutbound({
@@ -1238,7 +1238,7 @@ export function createGovernedLifecycleRuntime(options: GovernedLifecycleRuntime
       if (result.kind === 'ok') {
         const runId = result.value.receipt.runId
         if (result.value.kind === 'committed' && ctx.isCurrent()) {
-          void lifecycleApp.drive(ctx.scope, runId).catch(() => {})
+          void lifecycleApp.drive(ctx.scope, runId, ctx).catch(() => {})
         }
       }
       return result

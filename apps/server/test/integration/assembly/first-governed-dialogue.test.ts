@@ -1923,7 +1923,7 @@ describe('P01 normal startup governed dialogue', () => {
       databasePath: path,
       modelService: modelServiceFor(modelServer),
       capset: await minimalCapset(),
-      outbound: { backendBaseUrl: 'http://127.0.0.1:1', modelBaseUrl: modelServer.baseUrl, authorization: 'Bearer p01', writeToolsMode: 'off' },
+      outbound: { backendBaseUrl: 'http://127.0.0.1:1', modelBaseUrl: modelServer.baseUrl, authorization: () => 'Bearer p01', writeToolsMode: 'off' },
       logger: logger as unknown as ServerLogger,
       recoveryIntervalMs: 20,
     })
@@ -1985,7 +1985,7 @@ describe('P01 normal startup governed dialogue', () => {
       databasePath: path,
       modelService: modelServiceFor(modelServer),
       capset: await minimalCapset(),
-      outbound: { backendBaseUrl: 'http://127.0.0.1:1', modelBaseUrl: modelServer.baseUrl, authorization: 'Bearer p01', writeToolsMode: 'off' },
+      outbound: { backendBaseUrl: 'http://127.0.0.1:1', modelBaseUrl: modelServer.baseUrl, authorization: () => 'Bearer p01', writeToolsMode: 'off' },
       logger: logger as unknown as ServerLogger,
       recoveryIntervalMs: 20,
     })
@@ -2656,7 +2656,7 @@ describe('P01 normal startup governed dialogue', () => {
       databasePath: path,
       modelService: modelServiceFor(modelServer),
       capset: await minimalCapset(),
-      outbound: { backendBaseUrl: 'http://127.0.0.1:1', modelBaseUrl: modelServer.baseUrl, authorization: 'Bearer p01', writeToolsMode: 'off' },
+      outbound: { backendBaseUrl: 'http://127.0.0.1:1', modelBaseUrl: modelServer.baseUrl, authorization: () => 'Bearer p01', writeToolsMode: 'off' },
       logger: logger as unknown as ServerLogger,
       recoveryIntervalMs: 0,
     })

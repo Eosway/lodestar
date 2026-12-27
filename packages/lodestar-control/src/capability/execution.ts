@@ -8,7 +8,7 @@ import type {
   TrustedScope,
 } from '../facts.js'
 import type { LifecyclePersistence } from '../persistence.js'
-import type { AuthorityPort, BoundReadPort, CapabilityResolver, ClockPort, ConfirmedWritePort } from '../ports.js'
+import type { AuthorityPort, BoundReadPort, CapabilityResolver, ClockPort, ConfirmedWritePort, OutboundPermissionBinding } from '../ports.js'
 import { authorizeFullProof } from '../authorization.js'
 import { localDigest, localId } from '../lifecycle.js'
 import { provableEvidenceRule, sameEvidenceRule } from './preparation.js'
@@ -32,6 +32,15 @@ export interface LifecycleOperationExecutor {
     readonly bindingRevision: string
     readonly arguments: Readonly<Record<string, unknown>>
     readonly attemptId: string
+    /**
+     * Additive private execution permission: the real proofRef/validUntil just
+     * obtained by control for this operation, plus live currency checks. Hosts
+     * performing an actual outbound must require these fields and re-check
+     * them immediately before sending; synthetic/test executors may ignore them.
+     */
+    readonly permission?: OutboundPermissionBinding
+    readonly isCurrent?: () => boolean
+    readonly checkCurrent?: () => Promise<boolean>
   }): Promise<LifecycleOperationResult>
 }
 
@@ -512,6 +521,15 @@ export async function executeLifecycleCalls(input: {
       if (!begun.ok) break
     }
     if (aborted()) return { executed, notExecuted, unknown, executedOperationIds: executedIds }
+    const operationPermission: OutboundPermissionBinding = {
+      permissionRef: proof.proofRef,
+      scope: { subjectId: input.ctx.scope.subjectId, domainId: input.ctx.scope.domainId },
+      purpose: 'business-read',
+      target: `/runs/${input.runId}/operations/${call.operationId}/execute`,
+      requestDigest: localDigest({ toolName: call.toolName, arguments: parsedArguments }) as ContentDigest,
+      attemptId,
+      validUntil: proof.validUntil,
+    }
     const pendingExecute = input.executor.execute({
       scope: input.ctx.scope,
       runId: input.runId,
@@ -522,6 +540,15 @@ export async function executeLifecycleCalls(input: {
       bindingRevision: call.bindingRevision,
       arguments: parsedArguments,
       attemptId,
+      permission: operationPermission,
+      isCurrent: () => {
+        try {
+          return input.ctx.isCurrent() === true
+        } catch {
+          return false
+        }
+      },
+      ...(input.checkCurrent === undefined ? {} : { checkCurrent: input.checkCurrent }),
     })
     input.onPending?.(pendingExecute)
     const outcome = await race(pendingExecute)

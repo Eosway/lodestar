@@ -2,7 +2,7 @@ import type { IncomingMessage } from 'node:http'
 
 import type { Actor } from '@eosway/lodestar-runtime'
 import { IdentityFormatError, parseIdentityHeader, parsePermissionsHeader } from '@eosway/lodestar-spec'
-import type { AuthorityPort, ClockPort, ProofRef, RunId, TrustedResourceRequest, TrustedScope } from '@eosway/lodestar-control'
+import type { AuthorityPort, ClockPort, OutboundPurpose, ProofRef, RunId, TrustedResourceRequest, TrustedScope } from '@eosway/lodestar-control'
 
 /** 协议常量与编解码都在 spec：这里只留 HTTP 适配（读头、错误码、解析顺序）。 */
 export { AUTHORIZATION_HEADER, PERMISSIONS_HEADER, USER_HEADER } from '@eosway/lodestar-spec'
@@ -36,8 +36,20 @@ export interface GovernanceHostInvocation {
   readonly signal: AbortSignal
 }
 
+/** Private optional business-egress credential seam; never persisted, logged, or exported. */
+export interface OutboundAuthorizationInput {
+  readonly scope: TrustedScope
+  readonly purpose: OutboundPurpose
+  readonly operationId?: string
+  readonly runId?: string
+  readonly attemptId: string
+  readonly target: string
+}
+
 /** Private host seam for P02-20 governed assemblies. Never exported from the server root. */
 export interface GovernanceHost {
+  /** Optional private egress credential provider (scope/purpose/operation/target scoped). */
+  readonly outboundAuthorization?: (input: OutboundAuthorizationInput) => string | undefined | Promise<string | undefined>
   resolveTrustedRequest(
     request: import('fastify').FastifyRequest,
     signal: AbortSignal

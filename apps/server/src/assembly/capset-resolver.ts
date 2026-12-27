@@ -4,7 +4,7 @@ import type { CapabilityResolution, CapabilityResolutionRequest, CapabilityResol
 import type { CompiledCapset, RegisteredTool, ToolRegistry } from '@eosway/lodestar-runtime'
 import { applyMapping, fillPath } from '@eosway/lodestar-runtime'
 
-import { canonicalJson, sha256Canonical } from '../outbound/http.js'
+import { sha256Canonical } from '../outbound/http.js'
 
 export interface RealCapsetTooling {
   readonly capsetRef: string
@@ -13,12 +13,13 @@ export interface RealCapsetTooling {
   readonly resolver: CapabilityResolver
   readonly toolFor: (toolName: string) => RegisteredTool | undefined
   readonly definitionFor: (toolName: string) => LifecycleToolDefinition | undefined
-  readonly buildHttp: (toolName: string, args: Readonly<Record<string, unknown>>, actorId: string) => ResolvedHttpCall
+  readonly buildHttp: (toolName: string, args: Readonly<Record<string, unknown>>, actorId: string, taskId: string) => ResolvedHttpCall
   readonly buildVerifyHttp: (
     originalToolName: string,
     readCapabilityRef: string,
     originalArgs: Readonly<Record<string, unknown>>,
-    actorId: string
+    actorId: string,
+    taskId: string
   ) => ResolvedHttpCall & { readonly expect: NonNullable<Binding['verify']>['expect'] }
   readonly evidenceRuleFor: (toolName: string) => LifecycleEvidenceRule
 }
@@ -32,8 +33,8 @@ interface BuiltTransportRequest {
   readonly timeoutMs?: number
 }
 
-function buildTransportRequest(binding: Binding, args: Record<string, unknown>, actorId: string, timeoutMs: number): BuiltTransportRequest {
-  const context = { args, actor: { id: actorId } }
+function buildTransportRequest(binding: Binding, args: Record<string, unknown>, actorId: string, taskId: string, timeoutMs: number): BuiltTransportRequest {
+  const context = { args, actor: { id: actorId }, task: { id: taskId } }
   const headers = applyMapping(binding.request.headers as Record<string, unknown> | undefined, context) as Record<string, string> | undefined
   const pathParams = applyMapping(binding.request.pathParams, context) ?? {}
   const query = applyQueryDefaults(applyMapping(binding.request.query, context), binding.request.queryDefaults)
@@ -80,6 +81,7 @@ export interface ResolvedHttpCall {
   readonly binding: Binding
   readonly manifest: ToolManifest
   readonly bindingRevision: string
+  readonly validateOutput?: (value: unknown) => { readonly ok: true } | { readonly ok: false; readonly error: string }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -193,10 +195,10 @@ export function createCapsetTooling(input: { readonly capset: CompiledCapset; re
 
   const toolFor = (toolName: string): RegisteredTool | undefined => registry.get(toolName)
   const definitionFor = (toolName: string): LifecycleToolDefinition | undefined => definitionsByName.get(toolName)
-  const buildHttp = (toolName: string, args: Readonly<Record<string, unknown>>, actorId: string): ResolvedHttpCall => {
+  const buildHttp = (toolName: string, args: Readonly<Record<string, unknown>>, actorId: string, taskId: string): ResolvedHttpCall => {
     const tool = toolFor(toolName)
     if (tool === undefined) throw new Error(`capset tool not found: ${toolName}`)
-    const built = buildTransportRequest(tool.binding, args as Record<string, unknown>, actorId, tool.manifest.timeoutMs)
+    const built = buildTransportRequest(tool.binding, args as Record<string, unknown>, actorId, taskId, tool.manifest.timeoutMs)
     return {
       toolName,
       method: built.method,
@@ -211,9 +213,10 @@ export function createCapsetTooling(input: { readonly capset: CompiledCapset; re
       binding: tool.binding,
       manifest: tool.manifest,
       bindingRevision: bindingRevisionOf(tool.binding),
+      ...(tool.validateOutput === undefined ? {} : { validateOutput: tool.validateOutput }),
     }
   }
-  const buildVerifyHttp: RealCapsetTooling['buildVerifyHttp'] = (originalToolName, readCapabilityRef, originalArgs, actorId) => {
+  const buildVerifyHttp: RealCapsetTooling['buildVerifyHttp'] = (originalToolName, readCapabilityRef, originalArgs, actorId, taskId) => {
     const readTool = toolFor(readCapabilityRef)
     if (readTool === undefined) throw new Error(`verify read capability not found: ${readCapabilityRef}`)
     if (readTool.binding.verify !== undefined) throw new Error('verify read capability must not declare its own verify')
@@ -221,8 +224,13 @@ export function createCapsetTooling(input: { readonly capset: CompiledCapset; re
     const verify = original?.binding.verify
     if (verify === undefined || verify.tool !== readCapabilityRef)
       throw new Error('verify specification does not bind the original tool to the read capability')
-    const verifyArgs = applyVerifyMapping(verify.args, originalArgs, actorId)
-    const built = buildTransportRequest(readTool.binding, verifyArgs, actorId, readTool.manifest.timeoutMs)
+    const verifyArgs =
+      applyMapping(verify.args, {
+        args: originalArgs as Record<string, unknown>,
+        actor: { id: actorId },
+        task: { id: taskId },
+      }) ?? {}
+    const built = buildTransportRequest(readTool.binding, verifyArgs, actorId, taskId, readTool.manifest.timeoutMs)
     return {
       toolName: readCapabilityRef,
       method: built.method,
@@ -237,6 +245,7 @@ export function createCapsetTooling(input: { readonly capset: CompiledCapset; re
       binding: readTool.binding,
       manifest: readTool.manifest,
       bindingRevision: bindingRevisionOf(readTool.binding),
+      ...(readTool.validateOutput === undefined ? {} : { validateOutput: readTool.validateOutput }),
       expect: verify.expect,
     }
   }
@@ -255,41 +264,4 @@ export function createCapsetTooling(input: { readonly capset: CompiledCapset; re
       return evidenceRuleOf(tool.binding)
     },
   }
-}
-
-function applyVerifyMapping(template: Record<string, unknown>, originalArgs: Readonly<Record<string, unknown>>, actorId: string): Record<string, unknown> {
-  const result: Record<string, unknown> = {}
-  for (const [key, expression] of Object.entries(template)) {
-    if (typeof expression !== 'string') {
-      result[key] = expression
-      continue
-    }
-    if (expression.startsWith('$.')) {
-      const path = expression.slice(2).split('.')
-      let current: unknown = originalArgs
-      for (const segment of path) {
-        if (!isRecord(current)) {
-          current = undefined
-          break
-        }
-        current = current[segment]
-      }
-      result[key] = current
-      continue
-    }
-    const ctx = /^\{\{ctx\.([a-zA-Z0-9_.]+)\}\}$/.exec(expression)
-    if (ctx !== null) {
-      result[key] = ctx[1] === 'actor.id' ? actorId : undefined
-      continue
-    }
-    result[key] = expression
-  }
-  return result
-}
-
-export function capsetToolingSignature(tooling: RealCapsetTooling): string {
-  return sha256Canonical({
-    capsetRef: tooling.capsetRef,
-    definitions: tooling.definitions.map((definition) => ({ ...definition, parameters: canonicalJson(definition.parameters) })),
-  })
 }

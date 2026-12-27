@@ -317,9 +317,17 @@ export async function composeGoverned(input: ComposeGovernedInput): Promise<Gove
     outbound: {
       backendBaseUrl: input.settings.backendBaseUrl,
       modelBaseUrl: input.settings.model.baseUrl,
-      ...(input.settings.identityMode === 'dev' && input.settings.devIdentity.authorization !== undefined
-        ? { authorization: input.settings.devIdentity.authorization }
-        : {}),
+      authorization: async (request) => {
+        if (input.host.outboundAuthorization !== undefined) {
+          const value = await input.host.outboundAuthorization(request)
+          return typeof value === 'string' && value.trim().length > 0 ? value : undefined
+        }
+        if (input.settings.identityMode === 'dev') {
+          const value = input.settings.devIdentity.authorization
+          return typeof value === 'string' && value.trim().length > 0 ? value : undefined
+        }
+        return undefined
+      },
       writeToolsMode: input.settings.writeToolsMode,
     },
     logger: input.logger,

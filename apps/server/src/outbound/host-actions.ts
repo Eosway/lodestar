@@ -42,8 +42,49 @@ function validateWrite(input: {
   }
   if (qualification.actualTarget !== permission.target) throw new OutboundHttpError('target-mismatch', 'host action write target mismatch')
   if (!nonEmpty(qualification.dispatchId)) throw new OutboundHttpError('invalid-permission', 'host action dispatch id missing')
+  if (permission.dispatchId !== qualification.dispatchId) throw new OutboundHttpError('invalid-permission', 'host action dispatch id mismatch')
   if (!nonEmpty(permission.permissionRef) || permission.permissionRef !== qualification.permissionRef) {
     throw new OutboundHttpError('invalid-permission', 'host action write permission mismatch')
+  }
+  if (!nonEmpty(qualification.runId) || !nonEmpty(qualification.operationId)) {
+    throw new OutboundHttpError('invalid-permission', 'host action write operation context missing')
+  }
+  if (
+    !Number.isSafeInteger(qualification.inputRevision) ||
+    qualification.inputRevision < 1 ||
+    !nonEmpty(qualification.capabilityRevision) ||
+    !nonEmpty(qualification.bindingRevision)
+  ) {
+    throw new OutboundHttpError('invalid-permission', 'host action write revision context missing')
+  }
+  if (!nonEmpty(qualification.actualAction) || !nonEmpty(qualification.actualTarget)) {
+    throw new OutboundHttpError('invalid-permission', 'host action write action missing')
+  }
+  const approval = qualification.approval
+  if (
+    permission.approval === undefined ||
+    permission.approval.confirmedBy !== approval.confirmedBy ||
+    permission.approval.action !== approval.action ||
+    permission.approval.target !== approval.target ||
+    permission.approval.normalizedInputDigest !== approval.normalizedInputDigest ||
+    permission.approval.capabilityRevision !== approval.capabilityRevision ||
+    permission.approval.bindingRevision !== approval.bindingRevision ||
+    permission.approval.semantics !== approval.semantics ||
+    permission.approval.confirmedAt !== approval.confirmedAt ||
+    permission.approval.approvalDeadline !== approval.approvalDeadline ||
+    permission.approval.waitId !== approval.waitId ||
+    permission.approval.inputRevision !== approval.inputRevision
+  ) {
+    throw new OutboundHttpError('invalid-permission', 'host action approval mismatch')
+  }
+  if (
+    approval.normalizedInputDigest !== qualification.requestDigest ||
+    approval.target !== qualification.actualTarget ||
+    approval.action !== qualification.actualAction ||
+    approval.capabilityRevision !== qualification.capabilityRevision ||
+    approval.bindingRevision !== qualification.bindingRevision
+  ) {
+    throw new OutboundHttpError('invalid-permission', 'host action approval binding mismatch')
   }
   if (!Number.isSafeInteger(permission.validUntil) || now >= permission.validUntil || now >= qualification.approval.approvalDeadline) {
     throw new OutboundHttpError('permission-expired', 'host action write permission expired')
