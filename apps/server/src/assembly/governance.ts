@@ -41,7 +41,12 @@ import { createScopedRuntimeHttpServer, type ScopedRuntimeHttpOptions } from '..
 import type { GovernanceHost, OutboundAuthorizationInput } from '../identity.js'
 import type { ServerLogger } from '../logging.js'
 import type { RuntimeFaultHooks } from '../run/fault-hooks.js'
-import { createLifecycleModelExecution, type ClaimLifecycleModelGrant, type LifecycleSyntheticModel } from './lifecycle-driver.js'
+import {
+  createLifecycleModelExecution,
+  createPersistentPiModelExecution,
+  type ClaimLifecycleModelGrant,
+  type LifecycleSyntheticModel,
+} from './lifecycle-driver.js'
 import { createCapsetTooling } from './capset-resolver.js'
 import { sha256Hex } from '../store/runtime/helpers.js'
 import type { ModelService } from '../model.js'
@@ -1141,7 +1146,7 @@ export function createGovernedLifecycleRuntime(options: GovernedLifecycleRuntime
     clock,
     pendingVerification: (dispatchId) => pendingVerificationContexts.get(dispatchId),
   })
-  const modelExecution: LifecycleModelExecutionPort = createLifecycleModelExecution({
+  const modelExecution: LifecycleModelExecutionPort = createPersistentPiModelExecution({
     definitions,
     modelService: options.modelService,
     claimModelGrant,

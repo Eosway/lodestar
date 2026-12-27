@@ -111,6 +111,8 @@ export interface LifecycleModelExecutionPort {
     readonly receipt: CommandReceipt
     readonly continuation: 'continue' | 'stop'
   }): Promise<void>
+  /** P02-45: stop and release the persistent Pi session for a run when this drive cycle ends. */
+  stopSession?(input: { readonly scope: TrustedScope; readonly runId: RunId }): Promise<void> | void
 }
 
 export interface LifecycleWaitInputCommand {
@@ -1046,6 +1048,11 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
         await driveInner(scope, runId, providedCtx)
       } finally {
         inFlight.delete(runId)
+        try {
+          await deps.modelExecution.stopSession?.({ scope, runId })
+        } catch {
+          // Session cleanup must not mask the drive result.
+        }
       }
     })()
     activeDrives.add(task)
