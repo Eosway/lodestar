@@ -2,6 +2,7 @@
 
 ## Unreleased (A04-4 authorization and stream control)
 
+- **Breaking**: 移除 `./contract` 子路径与构建入口（不再生成 `dist/contract.js` / `dist/contract.d.ts`）。旧导入去向：`LodestarClient`、`createLodestarClient`、`LodestarError`、`WIRE_ERROR_CODES`、`errorForStatus`、`identityHeaders` 与 client 专属类型（如 `ReauthorizeRunOptions`、`EventStreamCursor`、`SubscribeEventsOptions`）改从 `@eosway/lodestar-client` 根导入；`formatIdentityHeader`、`formatPermissionsHeader`、`IdentityEncodingError` 与 `Identity*` 类型改从 `@eosway/lodestar-spec` 导入；wire DTO（`RunAuthorizationView`、`ReauthorizeRequest`、`ReauthorizeResponse`、`StreamReadyControl` 等）从 client 根或 `@eosway/lodestar-spec` 导入。升级核对：从 client 根导入 SDK、从 spec 导入身份头编解码，并确认旧子路径解析抛 `ERR_PACKAGE_PATH_NOT_EXPORTED`。
 - **Breaking**: `stream-ready` 必须为精确五键并携带 `throughSeq`/`terminal`；`onStreamReady` 接收该元数据，`onEnd` 接收 `{lastEventSeq,terminal:true}` 且每订阅最多一次。缺合法 ready 的提前 EOF 与建流后 `reader.read` 失败在启用重连时按同一预算从最近获准游标以 `Last-Event-ID` 恢复（已提交事件不重复、`onEnd` 至多一次；预算耗尽抛可重试 `STREAM_ERROR`）；持久 seq 跳号/错 Run/非法帧等协议错误及取消立即退出。
 - 新增 `reauthorizeRun(runId,{blockId,requestRevision},{idempotencyKey})`，并导出 `RunAuthorizationView`、`ReauthorizeRequest`、`ReauthorizeResponse`、`ReauthorizeRunOptions`、`StreamReadyControl`；`requireRunView` 校验可选 `authorization` 精确四字段。
 - 503 `authorization_unavailable`、403 `authorization_revoked` 与新增授权/游标 409 为 `retryable:false`；旧 `wire` 错误码保持可读但不再接受新增非法形状。

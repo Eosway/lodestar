@@ -1,3 +1,4 @@
+import type { LodestarClient, ReconnectOptions } from '@eosway/lodestar-client'
 import type {
   ArchiveConversationResponse,
   ApprovalWaitView,
@@ -9,11 +10,9 @@ import type {
   InvalidWaitInputDetails,
   InputSubmissionView,
   InputWaitView,
-  LodestarClient,
   OperationOutcome,
   OperationStatus,
   OperationView,
-  ReconnectOptions,
   RenameConversationResponse,
   RunFailure,
   RunStatus,
@@ -26,7 +25,7 @@ import type {
   WaitFormView,
   WaitStatus,
   WaitView,
-} from '@eosway/lodestar-client/contract'
+} from '@eosway/lodestar-spec'
 import type { ComputedRef, Ref, ShallowRef } from 'vue'
 
 /** 从 N9 历史或 `message.completed` 落定的持久消息；流式临时气泡不在其中。 */
@@ -172,15 +171,4 @@ export interface UseLodestarTaskRun {
   readonly decideApproval: (waitId: string, decision: DecisionAction) => Promise<DecisionView | undefined>
   readonly submitForm: (waitId: string, values: Readonly<Record<string, unknown>>, options?: SubmitFormOptions) => Promise<InputSubmissionView | undefined>
   readonly reconcile: () => Promise<void>
-}
-
-export type {
-  ApprovalWaitView,
-  DecisionView,
-  InputSubmissionView,
-  RunStatus,
-  RunTerminalStatus,
-  UiHighlightIssuedView,
-  UiNavigateIssuedView,
-  UiToastIssuedView,
 }

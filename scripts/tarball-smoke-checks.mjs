@@ -21,7 +21,6 @@ const spec = await import('@eosway/lodestar-spec')
 const core = await import('@eosway/lodestar-core')
 const capset = await import('@eosway/lodestar-capset')
 const client = await import('@eosway/lodestar-client')
-const contract = await import('@eosway/lodestar-client/contract')
 const vue = await import('@eosway/lodestar-vue')
 const runtime = await import('@eosway/lodestar-runtime')
 
@@ -58,6 +57,12 @@ await check('spec: 发布的 tool schema 里审计只剩 logInput/logOutput（au
   assert.equal(audit.required, undefined, '$defs.audit 不应有 required：读类不强制表态')
 })
 
+await check('spec: 根导出身份头编解码与 IdentityEncodingError', () => {
+  assert.equal(typeof spec.formatIdentityHeader, 'function', 'spec 根缺少 formatIdentityHeader')
+  assert.equal(typeof spec.formatPermissionsHeader, 'function', 'spec 根缺少 formatPermissionsHeader')
+  assert.equal(typeof spec.IdentityEncodingError, 'function', 'spec 根缺少 IdentityEncodingError')
+})
+
 await check('core: 授权与断言求值函数可调用，已退役的 compose 不再导出', () => {
   for (const name of ['authorize', 'deny', 'evaluateAssertion', 'safeAssertion', 'resolvePath']) {
     assert.equal(typeof core[name], 'function', `${name} 不是函数`)
@@ -81,21 +86,35 @@ await check('capset: 定义工具的三件套存在', () => {
   }
 })
 
-await check('client: 主入口与 /contract 子路径都解析得开', () => {
+await check('client: 根精确导出六个运行时值，/contract 子路径退役', async () => {
+  assert.deepEqual(Object.keys(client).sort(), [
+    'LodestarClient',
+    'LodestarError',
+    'WIRE_ERROR_CODES',
+    'createLodestarClient',
+    'errorForStatus',
+    'identityHeaders',
+  ])
   assert.equal(typeof client.createLodestarClient, 'function')
-  // `/contract` 是给封装层的第二入口：能解析本身就是 rc.3 那次
-  // `ERR_PACKAGE_PATH_NOT_EXPORTED` 的回归判据，再核一个运行时符号与一个类型转出。
-  assert.equal(typeof contract.createLodestarClient, 'function')
-  assert.ok(Array.isArray(contract.WIRE_ERROR_CODES), '/contract 没带上 WIRE_ERROR_CODES')
-  assert.equal(typeof contract.formatIdentityHeader, 'function', '/contract 没转出 spec 的身份头编解码')
+  await assert.rejects(import('@eosway/lodestar-client/contract'), (error) => error?.code === 'ERR_PACKAGE_PATH_NOT_EXPORTED')
 })
 
-await check('vue: 能在 Node 里加载（vue peer 已解析）', () => {
+await check('vue: 根只导出 useLodestarTaskRun，不代转出 SDK API', () => {
+  assert.deepEqual(Object.keys(vue).sort(), ['useLodestarTaskRun'])
   assert.equal(typeof vue.useLodestarTaskRun, 'function')
-  // 0.2.0 起客户端工厂与身份头编码器都从 client 转出，vue 包不再自造包装层；
-  // 这里顺带核一次转出，避免「装得上但拿不到客户端」。
-  assert.equal(typeof vue.createLodestarClient, 'function')
-  assert.equal(typeof vue.LodestarError, 'function')
+  for (const name of [
+    'createLodestarClient',
+    'LodestarClient',
+    'LodestarError',
+    'WIRE_ERROR_CODES',
+    'errorForStatus',
+    'identityHeaders',
+    'formatIdentityHeader',
+    'formatPermissionsHeader',
+    'IdentityEncodingError',
+  ]) {
+    assert.equal(Object.hasOwn(vue, name), false, `vue 根不应再导出 ${name}`)
+  }
 })
 
 await check('runtime: 一次只读调用走完治理链并落审计', async () => {

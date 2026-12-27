@@ -1,12 +1,5 @@
-import type {
-  AssistantToolCallView,
-  InvalidWaitInputDetails,
-  OperationView,
-  SessionEntryView,
-  ToolResultEntryView,
-  WaitView,
-} from '@eosway/lodestar-client/contract'
-import { LodestarError } from '@eosway/lodestar-client/contract'
+import { LodestarError } from '@eosway/lodestar-client'
+import type { AssistantToolCallView, InvalidWaitInputDetails, OperationView, SessionEntryView, ToolResultEntryView, WaitView } from '@eosway/lodestar-spec'
 
 import type { LodestarMessage, LodestarToolState, LodestarUiError } from '../types.js'
 

@@ -238,6 +238,16 @@ try {
       const file = join(installedRoot, target)
       if (!existsSync(file)) throw new Error(`lodestar-${name} 的 exports 指向不存在的 ${target}`)
     }
+    if (name === 'client') {
+      if (Object.hasOwn(manifest.exports ?? {}, './contract')) {
+        throw new Error('lodestar-client 的 exports 仍含已退役的 ./contract 子路径')
+      }
+      for (const retired of ['dist/contract.js', 'dist/contract.d.ts']) {
+        if (existsSync(join(installedRoot, retired))) {
+          throw new Error(`lodestar-client 安装树仍含已退役入口 ${retired}`)
+        }
+      }
+    }
     step(`  lodestar-${name}@${manifest.version}: 依赖与 exports 落盘正常`)
   }
 
@@ -256,6 +266,14 @@ try {
   step('tarball smoke: 跑断言')
   cpSync(join(root, 'scripts', 'tarball-smoke-checks.mjs'), join(project, 'checks.mjs'))
   process.stdout.write(execSync('node checks.mjs', { cwd: project, encoding: 'utf8', stdio: 'pipe' }))
+
+  step('tarball smoke: 编译实际打包消费正/负例（tsc --noEmit）')
+  cpSync(join(root, 'scripts', 'tarball-consumer.ts'), join(project, 'tarball-consumer.ts'))
+  cpSync(join(root, 'scripts', 'tarball-consumer.tsconfig.json'), join(project, 'tarball-consumer.tsconfig.json'))
+  run(process.execPath, [join(root, 'node_modules', 'typescript', 'bin', 'tsc'), '-p', join(project, 'tarball-consumer.tsconfig.json'), '--noEmit'], {
+    cwd: project,
+  })
+  step('  consumer: client 根/spec/vue 三入口可编译，旧子路径与 Vue SDK 导出按 @ts-expect-error 被拒')
 
   step(`\ntarball smoke: 通过${keep ? `（保留 ${work}）` : ''}`)
   if (!keep) rmSync(work, { recursive: true, force: true })

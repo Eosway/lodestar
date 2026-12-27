@@ -7,12 +7,10 @@ const src = (path: string): string => fileURLToPath(new URL(path, import.meta.ur
 /**
  * 将 workspace 依赖解析到源码，测试不依赖构建产物。
  *
- * 必须用数组形式且**子路径排在裸路径之前**：Vite 的 alias 是前缀替换，若先命中
- * `@eosway/lodestar-client`，`@eosway/lodestar-client/contract` 会被替换成
- * `<...>/index.ts/contract` 这种不存在的路径。
+ * `@eosway/lodestar-client/contract` 已退役，不再提供源码 alias；测试若再导入旧子路径应按
+ * 无法解析失败，而不是被前缀 alias 静默改写。
  */
 const alias = [
-  { find: '@eosway/lodestar-client/contract', replacement: src('../lodestar-client/src/contract.ts') },
   { find: '@eosway/lodestar-client', replacement: src('../lodestar-client/src/index.ts') },
   { find: '@eosway/lodestar-vue', replacement: src('./src/index.ts') },
   { find: '@eosway/lodestar-spec', replacement: src('../lodestar-spec/src/index.ts') },

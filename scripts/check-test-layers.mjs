@@ -78,10 +78,10 @@ const SUPPORT_FILES = [
  * 工作区包名/子路径 → 源码入口（与七包 vitest.config.ts / tsconfig.test.json 的源码 alias 一致；最长前缀优先）。
  * unit 传递闭包遇到这些 bare import 时解析到对应源码入口继续递归；映射不到或源码入口不存在直接失败。
  * 这里没有任何边级例外：公开 barrel 若把真实 I/O 模块带入闭包，必须由测试改为直接导入纯模块来消除。
+ * `@eosway/lodestar-client/contract` 已退役，不得再加入源码别名；旧子路径再次出现应按无别名解析失败。
  */
 const WORKSPACE_SOURCE_ALIASES = [
   ['@eosway/lodestar-runtime/node', 'packages/lodestar-runtime/src/node/index.ts'],
-  ['@eosway/lodestar-client/contract', 'packages/lodestar-client/src/contract.ts'],
   ['@eosway/lodestar-runtime', 'packages/lodestar-runtime/src/index.ts'],
   ['@eosway/lodestar-spec', 'packages/lodestar-spec/src/index.ts'],
   ['@eosway/lodestar-core', 'packages/lodestar-core/src/index.ts'],

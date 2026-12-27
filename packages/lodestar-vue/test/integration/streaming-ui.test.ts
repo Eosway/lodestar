@@ -1,7 +1,10 @@
 import { flushPromises } from '@vue/test-utils'
 import { describe, expect, it, vi } from 'vitest'
 
-import { createLodestarClient, useLodestarTaskRun, type RunSnapshot } from '../../src/index.js'
+import { createLodestarClient } from '@eosway/lodestar-client'
+import type { RunSnapshot } from '@eosway/lodestar-spec'
+
+import { useLodestarTaskRun } from '../../src/index.js'
 
 import { T0, entriesPage, runSnapshot, runView } from '../support/unit/support.js'
 

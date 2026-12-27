@@ -33,7 +33,8 @@ describe('public surface excludes proof and secrets', () => {
       ...readTree(resolve(REPO_ROOT, 'packages/lodestar-spec/dist'), (path) => path.endsWith('.d.ts')),
       ...readTree(resolve(REPO_ROOT, 'packages/lodestar-client/dist'), (path) => path.endsWith('.d.ts')),
     ]
-    expect(publicDts.length).toBeGreaterThanOrEqual(4)
+    // 公开 dts 根入口为 spec 与 client 各一份；旧 client `/contract` 入口已退役。
+    expect(publicDts.length).toBeGreaterThanOrEqual(2)
     expect(publicDts.filter(({ text }) => FORBIDDEN_PROOF_SYMBOLS.test(text)).map(({ file }) => file)).toEqual([])
 
     const publicSources = [

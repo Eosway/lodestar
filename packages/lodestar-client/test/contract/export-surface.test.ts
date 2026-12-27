@@ -1,6 +1,7 @@
+import { existsSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { describe, expect, expectTypeOf, it } from 'vitest'
 
-import * as contract from '../../src/contract.js'
 import * as index from '../../src/index.js'
 import type {
   ArchiveConversationResponse,
@@ -19,8 +20,15 @@ import type {
   UiToastIssuedView,
 } from '../../src/index.js'
 
+function packageRoot(): string {
+  const candidates = [process.cwd(), join(process.cwd(), 'packages/lodestar-client')]
+  const hit = candidates.find((dir) => existsSync(join(dir, 'src/index.ts')) && existsSync(join(dir, 'package.json')))
+  if (hit === undefined) throw new Error(`找不到 lodestar-client 的包根：cwd=${process.cwd()}`)
+  return hit
+}
+
 describe('public package surface', () => {
-  it('exports the exact runtime values from the root and wrapper contract', () => {
+  it('exports the exact runtime values from the root', () => {
     expect(Object.keys(index).sort()).toEqual([
       'LodestarClient',
       'LodestarError',
@@ -29,21 +37,18 @@ describe('public package surface', () => {
       'errorForStatus',
       'identityHeaders',
     ])
-    expect(Object.keys(contract).sort()).toEqual([
-      'IdentityEncodingError',
-      'LodestarClient',
-      'LodestarError',
-      'WIRE_ERROR_CODES',
-      'createLodestarClient',
-      'errorForStatus',
-      'formatIdentityHeader',
-      'formatPermissionsHeader',
-      'identityHeaders',
-    ])
+  })
+
+  it('retires the contract subpath, source file, and build outputs', () => {
+    const root = packageRoot()
+    const manifest = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')) as { exports?: Record<string, unknown> }
+    expect(Object.keys(manifest.exports ?? {})).toEqual(['.'])
+    expect(existsSync(join(root, 'src/contract.ts'))).toBe(false)
+    expect(existsSync(join(root, 'dist/contract.js'))).toBe(false)
+    expect(existsSync(join(root, 'dist/contract.d.ts'))).toBe(false)
   })
 
   it('exposes typed client contracts without legacy switching keys or a generic request method', () => {
-    expectTypeOf<import('../../src/contract.js').RunAuthorizationView>().toEqualTypeOf<RunAuthorizationView>()
     expectTypeOf<RunAuthorizationView>().toEqualTypeOf<import('@eosway/lodestar-spec').RunAuthorizationView>()
     expectTypeOf<RunAuthorizationView>().toHaveProperty('state')
     expectTypeOf<RunAuthorizationView>().toHaveProperty('blockId')

@@ -1,10 +1,7 @@
-import {
-  useLodestarTaskRun,
-  type ConversationDetail,
-  type EventStreamCursor,
-  type SubscribeEventsOptions,
-  type TransientDeltaFrame,
-} from '../../../src/index.js'
+import type { ConversationDetail, TransientDeltaFrame } from '@eosway/lodestar-spec'
+import type { EventStreamCursor, SubscribeEventsOptions } from '@eosway/lodestar-client'
+
+import { useLodestarTaskRun } from '../../../src/index.js'
 import { approvalWait, entriesPage, operationView, runSnapshot, runView, userEntry, type MockClient } from './support.js'
 
 export function deferred<T>() {
