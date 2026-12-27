@@ -902,6 +902,136 @@ describe('P02-45 ordinary Pi continuation in normal governed assembly', () => {
     }
   }, 30_000)
 
+  it('rejects duplicate Pi tool call ids before handoff even when both arguments are valid', async () => {
+    const path = prepareLifecycle('duplicate-valid')
+    const capsetDir = writeCapsetDir('p02-45-duplicate-valid')
+    const backend = await startLoopbackServer(defaultBackendHandler())
+    const model = await startLoopbackServer((request, response) => {
+      if (hasToolResult(request.body)) {
+        respondModelText(response, 'P02-45 should not reach second answer')
+        return
+      }
+      respondModelToolCalls(response, [
+        { id: 'dup_same', toolName: 'device.list', args: { current: 1, pageSize: 10, sn: 'SN-1' } },
+        { id: 'dup_same', toolName: 'device.list', args: { current: 1, pageSize: 10, sn: 'SN-2' } },
+      ])
+    })
+    const host = makeHost()
+    const booted = await bootstrap(baseEnv(model.baseUrl, backend.baseUrl, capsetDir, path), makeGovernedDeps(host.host))
+    try {
+      const runId = await createRun(booted.address, 'p02-45-duplicate-valid-key')
+      const snapshot = await waitSnapshotAsync(booted.address, runId, (value) => (value.run as { readonly status?: string }).status === 'failed')
+      expect((snapshot.run as { readonly status: string }).status).toBe('failed')
+      await new Promise((resolve) => setTimeout(resolve, 150))
+      expect(model.requests).toHaveLength(1)
+      expect(backend.requests).toHaveLength(0)
+      expect(sessionEntries(path, runId).map((entry) => entry.kind)).toEqual(['user_input'])
+      expect(tableCount(path, 'runtime_operations', runId)).toBe(0)
+      expect(tableCount(path, 'runtime_lifecycle_calls', runId)).toBe(0)
+      expect(terminalRows(path, runId)).toHaveLength(1)
+      expect(runRow(path, runId)).toMatchObject({
+        status: 'failed',
+        failure_code: 'INTERNAL',
+        failure_message: 'Invalid model tool proposal.',
+        failure_retryable: 0,
+      })
+    } finally {
+      await booted.close()
+      await model.close()
+      await backend.close()
+    }
+  }, 30_000)
+
+  it('rejects same-id mixed valid/invalid batches in either order as invalid-proposal', async () => {
+    for (const order of ['valid-first', 'invalid-first'] as const) {
+      const path = prepareLifecycle(`duplicate-mixed-${order}`)
+      const capsetDir = writeCapsetDir(`p02-45-duplicate-mixed-${order}`)
+      const backend = await startLoopbackServer(defaultBackendHandler())
+      const valid = { id: 'dup_mixed', toolName: 'device.list', args: { current: 1, pageSize: 10, sn: 'SN-1' } }
+      const invalid = { id: 'dup_mixed', toolName: 'device.list', args: { current: 1, pageSize: -1, sn: 'SN-2' } }
+      const model = await startLoopbackServer((request, response) => {
+        if (hasToolResult(request.body)) {
+          respondModelText(response, 'P02-45 should not reach second answer')
+          return
+        }
+        respondModelToolCalls(response, order === 'valid-first' ? [valid, invalid] : [invalid, valid])
+      })
+      const host = makeHost()
+      const booted = await bootstrap(baseEnv(model.baseUrl, backend.baseUrl, capsetDir, path), makeGovernedDeps(host.host))
+      try {
+        const runId = await createRun(booted.address, `p02-45-duplicate-mixed-${order}-key`)
+        const snapshot = await waitSnapshotAsync(booted.address, runId, (value) => (value.run as { readonly status?: string }).status === 'failed')
+        expect((snapshot.run as { readonly status: string }).status).toBe('failed')
+        await new Promise((resolve) => setTimeout(resolve, 150))
+        expect(model.requests).toHaveLength(1)
+        expect(backend.requests).toHaveLength(0)
+        expect(sessionEntries(path, runId).map((entry) => entry.kind)).toEqual(['user_input'])
+        expect(tableCount(path, 'runtime_operations', runId)).toBe(0)
+        expect(tableCount(path, 'runtime_lifecycle_calls', runId)).toBe(0)
+        expect(terminalRows(path, runId)).toHaveLength(1)
+        expect(runRow(path, runId)).toMatchObject({
+          status: 'failed',
+          failure_code: 'INTERNAL',
+          failure_message: 'Invalid model tool proposal.',
+          failure_retryable: 0,
+        })
+      } finally {
+        await booted.close()
+        await model.close()
+        await backend.close()
+      }
+    }
+  }, 30_000)
+
+  it('hands off and commits two different-id valid calls as a paired batch', async () => {
+    const path = prepareLifecycle('multi-valid')
+    const capsetDir = writeCapsetDir('p02-45-multi-valid')
+    const backend = await startLoopbackServer(defaultBackendHandler())
+    let secondBody: unknown
+    const model = await startLoopbackServer((request, response) => {
+      if (hasToolResult(request.body)) {
+        secondBody = request.body
+        respondModelText(response, 'P02-45 multi-call final answer')
+        return
+      }
+      respondModelToolCalls(response, [
+        { id: 'call_a', toolName: 'device.list', args: { current: 1, pageSize: 10, sn: 'SN-1' } },
+        { id: 'call_b', toolName: 'device.list', args: { current: 1, pageSize: 10, sn: 'SN-2' } },
+      ])
+    })
+    const host = makeHost()
+    const booted = await bootstrap(baseEnv(model.baseUrl, backend.baseUrl, capsetDir, path), makeGovernedDeps(host.host))
+    try {
+      const runId = await createRun(booted.address, 'p02-45-multi-valid-key')
+      const snapshot = await waitSnapshotAsync(booted.address, runId, (value) => (value.run as { readonly status?: string }).status === 'completed')
+      expect((snapshot.run as { readonly status: string }).status).toBe('completed')
+      expect(model.requests).toHaveLength(2)
+      expect(backend.requests.filter((request) => request.method === 'GET' && request.url.startsWith('/api/device'))).toHaveLength(2)
+      expect(sessionEntries(path, runId).map((entry) => entry.kind)).toEqual([
+        'user_input',
+        'assistant_message',
+        'tool_result',
+        'tool_result',
+        'assistant_message',
+      ])
+      expect(tableCount(path, 'runtime_operations', runId)).toBe(2)
+      expect(tableCount(path, 'runtime_lifecycle_calls', runId)).toBe(2)
+      const calls = assistantCalls(path, runId)
+      expect(calls).toHaveLength(2)
+      expect(new Set(calls.map((call) => call.toolCallId)).size).toBe(2)
+      expect(calls[0]?.toolCallId).not.toBe(calls[1]?.toolCallId)
+      const results = toolResults(path, runId)
+      expect(results).toHaveLength(2)
+      expect(results.map((result) => result.operationId).sort()).toEqual(calls.map((call) => call.operationId).sort())
+      expect(JSON.stringify(secondBody)).toContain('SN-1')
+      expect(JSON.stringify(secondBody)).toContain('SN-2')
+    } finally {
+      await booted.close()
+      await model.close()
+      await backend.close()
+    }
+  }, 30_000)
+
   it('rejects a mixed valid/invalid Pi batch as invalid-proposal with zero plan, dispatch or business HTTP', async () => {
     const path = prepareLifecycle('pi-rejected')
     const capsetDir = writeCapsetDir('p02-45-pi-rejected')

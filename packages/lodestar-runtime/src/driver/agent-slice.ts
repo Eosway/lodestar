@@ -1390,7 +1390,7 @@ export class PiAgentSliceDriver implements AgentSliceDriver {
           }),
         }
       })
-    const handedOffCalls = new WeakMap<object, Set<string>>()
+    const handedOffCalls = new WeakSet<object>()
     let requestNumber = 0
     const agent = new Agent({
       initialState: {
@@ -1413,25 +1413,27 @@ export class PiAgentSliceDriver implements AgentSliceDriver {
         }
       },
       beforeToolCall: async (hookContext) => {
-        let calls = handedOffCalls.get(hookContext.assistantMessage)
-        if (calls === undefined) {
-          calls = new Set<string>()
-          handedOffCalls.set(hookContext.assistantMessage, calls)
-        }
-        calls.add(hookContext.toolCall.id)
+        handedOffCalls.add(hookContext.toolCall)
         return { block: true, reason: 'control-batch-handoff', terminate: true }
       },
       finishTurn: async (turn) => {
         const assistant = canonicalAssistantFact(turn.message)
         const rawCalls = turn.message.content.filter((block) => block.type === 'toolCall')
-        const handedOff = handedOffCalls.get(turn.message)
-        const toolCallsHandedOff = rawCalls.every((call) => {
-          if (handedOff?.has(call.id) !== true) return false
-          const result = turn.toolResults.find((candidate) => candidate.toolCallId === call.id)
-          return (
-            result !== undefined && result.isError === true && result.content.some((block) => block.type === 'text' && block.text === 'control-batch-handoff')
-          )
-        })
+        const uniqueCallIds = new Set(rawCalls.map((call) => call.id)).size === rawCalls.length
+        const toolCallsHandedOff =
+          uniqueCallIds &&
+          rawCalls.length === turn.toolResults.length &&
+          rawCalls.every((call, index) => {
+            const result = turn.toolResults[index]
+            return (
+              handedOffCalls.has(call) &&
+              result !== undefined &&
+              result.toolCallId === call.id &&
+              result.toolName === call.name &&
+              result.isError === true &&
+              result.content.some((block) => block.type === 'text' && block.text === 'control-batch-handoff')
+            )
+          })
         const decision = await command.finishTurn({
           assistant,
           stopReason: turn.message.stopReason,
