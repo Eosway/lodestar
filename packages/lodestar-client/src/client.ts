@@ -1073,6 +1073,7 @@ export class LodestarClient {
       const reader = response.body.getReader()
       const decoder = new TextDecoder()
       let done = false
+      let readFailure: LodestarError | undefined
       try {
         while (!done) {
           const chunk = await reader.read()
@@ -1088,10 +1089,18 @@ export class LodestarClient {
       } catch (error) {
         if (isAbort(error, options.signal)) throw new LodestarError('ABORTED', 'SSE 订阅已取消', { cause: error })
         if (error instanceof LodestarError) throw error
-        throw new LodestarError('STREAM_ERROR', `SSE 读取失败：${describeError(error)}`, { cause: error, retryable: true })
+        const failure = new LodestarError('STREAM_ERROR', `SSE 读取失败：${describeError(error)}`, { cause: error, retryable: true })
+        if (!reconnect || attempt >= reconnect.maxAttempts) throw failure
+        readFailure = failure
       } finally {
         if (!done) await reader.cancel().catch(() => {})
         reader.releaseLock()
+      }
+
+      if (readFailure !== undefined) {
+        await delay(Math.min(reconnect!.initialDelayMs * 2 ** attempt, reconnect!.maxDelayMs))
+        attempt += 1
+        continue
       }
 
       const completedByTerminalReady = ready && readyTerminal && receivedCursor >= readyThroughSeq

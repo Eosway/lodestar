@@ -130,6 +130,90 @@ describe('SSE stream contracts', () => {
     expect(handle?.cursor).toBe(2)
   })
 
+  it('reconnects after a post-build reader.read failure from the last committed cursor without duplicate events or end', async () => {
+    const first = event(1, 'run.status', { status: 'running', waitingCount: 0 })
+    const finished = event(2, 'run.finished', { status: 'completed', answer: 'ok', endedAt: T1 })
+    const encoder = new TextEncoder()
+    const faulty = new Response(
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(encoder.encode(frame('run-event', first, 1)))
+        },
+        pull(controller) {
+          controller.error(new TypeError('read failed after stream build'))
+        },
+      }),
+      { status: 200, headers: { 'content-type': 'text/event-stream' } }
+    )
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(faulty)
+      .mockResolvedValueOnce(
+        sseResponse([
+          [
+            frame('run-event', first, 1),
+            frame('run-event', finished, 2),
+            frame('stream-ready', { v: 2, type: 'stream-ready', runId: RUN_ID, throughSeq: 2, terminal: true }),
+          ].join(''),
+        ])
+      )
+    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock })
+    const events: number[] = []
+    const ends: Array<{ lastEventSeq: number; terminal: true }> = []
+    let readys = 0
+
+    await client.subscribeEvents(RUN_ID, {
+      after: 0,
+      reconnect: { maxAttempts: 1, initialDelayMs: 0, maxDelayMs: 0 },
+      onStreamReady: () => {
+        readys += 1
+      },
+      onEvent: (item) => events.push(item.seq),
+      onEnd: (item) => ends.push(item),
+    })
+
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(headersOf(fetchMock.mock.calls[0]?.[1]).has('last-event-id')).toBe(false)
+    expect(headersOf(fetchMock.mock.calls[1]?.[1]).get('last-event-id')).toBe('1')
+    expect(events).toEqual([1, 2])
+    expect(readys).toBe(1)
+    expect(ends).toEqual([{ lastEventSeq: 2, terminal: true }])
+  })
+
+  it('stops post-build reader.read retries at the configured reconnect budget', async () => {
+    const first = event(1, 'run.status', { status: 'running', waitingCount: 0 })
+    const encoder = new TextEncoder()
+    const faulty = (): Response =>
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(encoder.encode(frame('run-event', first, 1)))
+          },
+          pull(controller) {
+            controller.error(new TypeError('read failed after stream build'))
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'text/event-stream' } }
+      )
+    const fetchMock = vi.fn<typeof fetch>(async () => faulty())
+    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock })
+    const events: number[] = []
+    let ends = 0
+
+    await expect(
+      client.subscribeEvents(RUN_ID, {
+        reconnect: { maxAttempts: 1, initialDelayMs: 0, maxDelayMs: 0 },
+        onEvent: (item) => events.push(item.seq),
+        onEnd: () => {
+          ends += 1
+        },
+      })
+    ).rejects.toMatchObject({ code: 'STREAM_ERROR', retryable: true })
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(events).toEqual([1])
+    expect(ends).toBe(0)
+  })
+
   it('reconnects after a retryable HTTP response and completes on a later stream', async () => {
     const first = event(1, 'run.status', { status: 'running', waitingCount: 0 })
     const finished = event(2, 'run.finished', { status: 'completed', answer: 'ok', endedAt: T1 })
