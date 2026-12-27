@@ -285,37 +285,26 @@ export class AgentSliceContractError extends Error {
   }
 }
 
-export interface AgentSliceSessionTurn {
-  readonly assistant: AgentSliceAssistantFact
-  readonly stopReason: string
-  readonly errorMessage?: string
-}
-
-export interface AgentSliceSessionCommand {
-  /** Initial committed projection used for the persistent Pi state and first request. */
-  readonly initialSnapshot: ProjectionSnapshot
-  readonly model: Model<Api>
-  readonly streamFn: StreamFn
-  /** Called immediately before every provider request; returns the authorized committed projection for that request. */
-  readonly prepareRequest: (input: {
-    readonly requestNumber: number
-    readonly context: unknown
-  }) => Promise<ProjectionSnapshot | undefined> | ProjectionSnapshot | undefined
-  /** Called after Pi finishes a turn and waits for the control-owned commit/continuation decision. */
-  readonly finishTurn: (turn: AgentSliceSessionTurn) => Promise<{ readonly action: 'continue' | 'end' } | void> | { readonly action: 'continue' | 'end' } | void
-  readonly sessionId?: string
-  readonly thinkingLevel?: ThinkingLevel
-}
-
-export interface AgentSliceSessionHandle {
-  readonly done: Promise<void>
-  stop(): void
-}
-
 export interface AgentSliceDriver {
   run(command: AgentSliceCommand): Promise<AgentSliceResult>
   /** P02-45 persistent Pi session over multiple ordinary model turns. */
-  startSession?(command: AgentSliceSessionCommand): AgentSliceSessionHandle
+  startSession?(command: {
+    readonly initialSnapshot: ProjectionSnapshot
+    readonly model: Model<Api>
+    readonly streamFn: StreamFn
+    readonly prepareRequest: (input: {
+      readonly requestNumber: number
+      readonly context: unknown
+    }) => Promise<ProjectionSnapshot | undefined> | ProjectionSnapshot | undefined
+    readonly finishTurn: (turn: {
+      readonly assistant: AgentSliceAssistantFact
+      readonly stopReason: string
+      readonly errorMessage?: string
+      readonly toolCallsHandedOff: boolean
+    }) => Promise<{ readonly action: 'continue' | 'end' } | void> | { readonly action: 'continue' | 'end' } | void
+    readonly sessionId?: string
+    readonly thinkingLevel?: ThinkingLevel
+  }): { readonly done: Promise<void>; stop(): void }
 }
 
 const REQUEST_KEYS = new Set(['operationId', 'inputVersion', 'caller', 'toolCallId'])
@@ -1359,7 +1348,23 @@ export class PiAgentSliceDriver implements AgentSliceDriver {
     }
   }
 
-  startSession(command: AgentSliceSessionCommand): AgentSliceSessionHandle {
+  startSession(command: {
+    readonly initialSnapshot: ProjectionSnapshot
+    readonly model: Model<Api>
+    readonly streamFn: StreamFn
+    readonly prepareRequest: (input: {
+      readonly requestNumber: number
+      readonly context: unknown
+    }) => Promise<ProjectionSnapshot | undefined> | ProjectionSnapshot | undefined
+    readonly finishTurn: (turn: {
+      readonly assistant: AgentSliceAssistantFact
+      readonly stopReason: string
+      readonly errorMessage?: string
+      readonly toolCallsHandedOff: boolean
+    }) => Promise<{ readonly action: 'continue' | 'end' } | void> | { readonly action: 'continue' | 'end' } | void
+    readonly sessionId?: string
+    readonly thinkingLevel?: ThinkingLevel
+  }): { readonly done: Promise<void>; stop(): void } {
     if (!isPlainObject(command)) throw new AgentSliceContractError('invalid_projection', 'session command must be an object')
     if (!isPlainObject(command.initialSnapshot)) throw new AgentSliceContractError('invalid_projection', 'session initialSnapshot is required')
     if (!Array.isArray(command.initialSnapshot.messages) || !Array.isArray(command.initialSnapshot.tools)) {
@@ -1385,6 +1390,7 @@ export class PiAgentSliceDriver implements AgentSliceDriver {
           }),
         }
       })
+    const handedOffCalls = new WeakMap<object, Set<string>>()
     let requestNumber = 0
     const agent = new Agent({
       initialState: {
@@ -1406,13 +1412,31 @@ export class PiAgentSliceDriver implements AgentSliceDriver {
           },
         }
       },
-      beforeToolCall: async () => ({ block: true, reason: 'control-batch-handoff', terminate: true }),
+      beforeToolCall: async (hookContext) => {
+        let calls = handedOffCalls.get(hookContext.assistantMessage)
+        if (calls === undefined) {
+          calls = new Set<string>()
+          handedOffCalls.set(hookContext.assistantMessage, calls)
+        }
+        calls.add(hookContext.toolCall.id)
+        return { block: true, reason: 'control-batch-handoff', terminate: true }
+      },
       finishTurn: async (turn) => {
         const assistant = canonicalAssistantFact(turn.message)
+        const rawCalls = turn.message.content.filter((block) => block.type === 'toolCall')
+        const handedOff = handedOffCalls.get(turn.message)
+        const toolCallsHandedOff = rawCalls.every((call) => {
+          if (handedOff?.has(call.id) !== true) return false
+          const result = turn.toolResults.find((candidate) => candidate.toolCallId === call.id)
+          return (
+            result !== undefined && result.isError === true && result.content.some((block) => block.type === 'text' && block.text === 'control-batch-handoff')
+          )
+        })
         const decision = await command.finishTurn({
           assistant,
           stopReason: turn.message.stopReason,
           ...(turn.message.errorMessage === undefined ? {} : { errorMessage: turn.message.errorMessage }),
+          toolCallsHandedOff,
         })
         if (decision?.action === 'continue') return { action: 'continue' as const }
         if (decision?.action === 'end') return { action: 'end' as const }

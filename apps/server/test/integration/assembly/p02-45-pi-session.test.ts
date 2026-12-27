@@ -6,7 +6,7 @@ import { DatabaseSync } from 'node:sqlite'
 
 import type { FastifyRequest } from 'fastify'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { enableLifecycleGovernance, openSqliteStore } from '@eosway/lodestar-persistence/sqlite'
+import { enableLifecycleGovernance, openSqliteStore, type LifecycleGovernedSqliteStore } from '@eosway/lodestar-persistence/sqlite'
 
 import { bootstrap, type GovernedBootstrapDeps } from '../../../src/assembly/bootstrap.js'
 import type { EnvSource } from '../../../src/env/index.js'
@@ -15,6 +15,18 @@ import type { ServerLogger } from '../../../src/logging.js'
 import { findSafeLoopbackPort } from '../../support/integration/safe-loopback.js'
 
 const piAgentCounts = vi.hoisted(() => ({ constructed: 0 }))
+const lifecycleOpenState = vi.hoisted(() => ({ interceptors: [] as Array<(store: LifecycleGovernedSqliteStore) => void> }))
+vi.mock('@eosway/lodestar-persistence/sqlite', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@eosway/lodestar-persistence/sqlite')>()
+  return {
+    ...actual,
+    openLifecycleGovernedSqliteStore(path: string) {
+      const store = actual.openLifecycleGovernedSqliteStore(path)
+      for (const intercept of lifecycleOpenState.interceptors) intercept(store)
+      return store
+    },
+  }
+})
 vi.mock('@earendil-works/pi-agent-core', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@earendil-works/pi-agent-core')>()
   class CountingAgent extends actual.Agent {
@@ -39,6 +51,14 @@ afterEach(() => {
 beforeEach(() => {
   piAgentCounts.constructed = 0
 })
+
+function installOpenInterceptor(intercept: (store: LifecycleGovernedSqliteStore) => void): () => void {
+  lifecycleOpenState.interceptors.push(intercept)
+  return () => {
+    const index = lifecycleOpenState.interceptors.indexOf(intercept)
+    if (index >= 0) lifecycleOpenState.interceptors.splice(index, 1)
+  }
+}
 
 function prepareLifecycle(prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), `lodestar-p02-45-${prefix}-`))
@@ -68,7 +88,7 @@ function readTool(): Record<string, unknown> {
       additionalProperties: false,
       properties: {
         current: { type: 'integer' },
-        pageSize: { type: 'integer' },
+        pageSize: { type: 'integer', minimum: 1 },
         sn: { type: 'string' },
       },
     },
@@ -250,26 +270,32 @@ function respondModelText(response: ServerResponse, text: string): void {
   response.end()
 }
 
-function respondModelToolCall(response: ServerResponse, toolName: string, args: Record<string, unknown>): void {
+function respondModelToolCalls(
+  response: ServerResponse,
+  calls: ReadonlyArray<{ readonly id: string; readonly toolName: string; readonly args: Record<string, unknown> }>,
+  finishReason: 'tool_calls' | 'length' = 'tool_calls'
+): void {
   response.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' })
   writeSseChunk(
     response,
     {
       role: 'assistant',
-      tool_calls: [
-        {
-          index: 0,
-          id: 'call_p02_45_1',
-          type: 'function',
-          function: { name: toolName, arguments: JSON.stringify(args) },
-        },
-      ],
+      tool_calls: calls.map((call, index) => ({
+        index,
+        id: call.id,
+        type: 'function',
+        function: { name: call.toolName, arguments: JSON.stringify(call.args) },
+      })),
     },
     null
   )
-  writeSseChunk(response, {}, 'tool_calls')
+  writeSseChunk(response, {}, finishReason)
   response.write('data: [DONE]\n\n')
   response.end()
+}
+
+function respondModelToolCall(response: ServerResponse, toolName: string, args: Record<string, unknown>): void {
+  respondModelToolCalls(response, [{ id: 'call_p02_45_1', toolName, args }])
 }
 
 function hasToolResult(body: unknown): boolean {
@@ -471,6 +497,40 @@ function eventCount(path: string, runId: string): number {
   const db = new DatabaseSync(path, { readOnly: true })
   try {
     return Number((db.prepare('SELECT COUNT(*) AS count FROM runtime_events WHERE run_id = ?').get(runId) as { readonly count: number }).count)
+  } finally {
+    db.close()
+  }
+}
+
+function tableCount(path: string, table: string, runId: string): number {
+  const db = new DatabaseSync(path, { readOnly: true })
+  try {
+    return Number((db.prepare(`SELECT COUNT(*) AS count FROM ${table} WHERE run_id = ?`).get(runId) as { readonly count: number }).count)
+  } finally {
+    db.close()
+  }
+}
+
+function runRow(
+  path: string,
+  runId: string
+):
+  | { readonly status: string; readonly failure_code: string | null; readonly failure_message: string | null; readonly failure_retryable: number | null }
+  | undefined {
+  const db = new DatabaseSync(path, { readOnly: true })
+  try {
+    return db.prepare('SELECT status, failure_code, failure_message, failure_retryable FROM runtime_runs WHERE id = ?').get(runId) as
+      | { readonly status: string; readonly failure_code: string | null; readonly failure_message: string | null; readonly failure_retryable: number | null }
+      | undefined
+  } finally {
+    db.close()
+  }
+}
+
+function terminalRows(path: string, runId: string): Array<{ readonly outcome: string }> {
+  const db = new DatabaseSync(path, { readOnly: true })
+  try {
+    return db.prepare('SELECT outcome FROM runtime_lifecycle_terminals WHERE run_id = ?').all(runId) as unknown as Array<{ readonly outcome: string }>
   } finally {
     db.close()
   }
@@ -836,6 +896,145 @@ describe('P02-45 ordinary Pi continuation in normal governed assembly', () => {
       expect(countSessionEntries(path, runId, 'tool_result')).toBe(0)
     } finally {
       releaseFirst()
+      await booted.close()
+      await model.close()
+      await backend.close()
+    }
+  }, 30_000)
+
+  it('rejects a mixed valid/invalid Pi batch as invalid-proposal with zero plan, dispatch or business HTTP', async () => {
+    const path = prepareLifecycle('pi-rejected')
+    const capsetDir = writeCapsetDir('p02-45-pi-rejected')
+    const backend = await startLoopbackServer(defaultBackendHandler())
+    const model = await startLoopbackServer((request, response) => {
+      if (hasToolResult(request.body)) {
+        respondModelText(response, 'P02-45 should not reach second answer')
+        return
+      }
+      respondModelToolCalls(response, [
+        { id: 'call_valid', toolName: 'device.list', args: { current: 1, pageSize: 10, sn: 'SN-1' } },
+        { id: 'call_invalid', toolName: 'device.list', args: { current: 1, pageSize: -1, sn: 'SN-1' } },
+      ])
+    })
+    const host = makeHost()
+    const booted = await bootstrap(baseEnv(model.baseUrl, backend.baseUrl, capsetDir, path), makeGovernedDeps(host.host))
+    try {
+      const runId = await createRun(booted.address, 'p02-45-pi-rejected-key')
+      const snapshot = await waitSnapshotAsync(booted.address, runId, (value) => (value.run as { readonly status?: string }).status === 'failed')
+      expect((snapshot.run as { readonly status: string }).status).toBe('failed')
+      await new Promise((resolve) => setTimeout(resolve, 150))
+      expect(model.requests).toHaveLength(1)
+      expect(backend.requests).toHaveLength(0)
+      expect(sessionEntries(path, runId).map((entry) => entry.kind)).toEqual(['user_input'])
+      expect(tableCount(path, 'runtime_operations', runId)).toBe(0)
+      expect(tableCount(path, 'runtime_lifecycle_calls', runId)).toBe(0)
+      expect(terminalRows(path, runId)).toHaveLength(1)
+      expect(runRow(path, runId)).toMatchObject({
+        status: 'failed',
+        failure_code: 'INTERNAL',
+        failure_message: 'Invalid model tool proposal.',
+        failure_retryable: 0,
+      })
+    } finally {
+      await booted.close()
+      await model.close()
+      await backend.close()
+    }
+  }, 30_000)
+
+  it('stops a length-truncated tool response with CONTEXT_OVERFLOW and zero plan, dispatch or second request', async () => {
+    const path = prepareLifecycle('length')
+    const capsetDir = writeCapsetDir('p02-45-length')
+    const backend = await startLoopbackServer(defaultBackendHandler())
+    const model = await startLoopbackServer((request, response) => {
+      if (hasToolResult(request.body)) {
+        respondModelText(response, 'P02-45 should not reach second answer')
+        return
+      }
+      respondModelToolCalls(response, [{ id: 'call_truncated', toolName: 'device.list', args: { current: 1, pageSize: 10, sn: 'SN-1' } }], 'length')
+    })
+    const host = makeHost()
+    const booted = await bootstrap(baseEnv(model.baseUrl, backend.baseUrl, capsetDir, path), makeGovernedDeps(host.host))
+    try {
+      const runId = await createRun(booted.address, 'p02-45-length-key')
+      const snapshot = await waitSnapshotAsync(booted.address, runId, (value) => (value.run as { readonly status?: string }).status === 'failed')
+      expect((snapshot.run as { readonly status: string }).status).toBe('failed')
+      await new Promise((resolve) => setTimeout(resolve, 150))
+      expect(model.requests).toHaveLength(1)
+      expect(backend.requests).toHaveLength(0)
+      expect(sessionEntries(path, runId).map((entry) => entry.kind)).toEqual(['user_input'])
+      expect(tableCount(path, 'runtime_operations', runId)).toBe(0)
+      expect(tableCount(path, 'runtime_lifecycle_calls', runId)).toBe(0)
+      expect(terminalRows(path, runId)).toHaveLength(1)
+      expect(runRow(path, runId)).toMatchObject({
+        status: 'failed',
+        failure_code: 'CONTEXT_OVERFLOW',
+        failure_message: 'Model output exceeded the limit.',
+        failure_retryable: 0,
+      })
+    } finally {
+      await booted.close()
+      await model.close()
+      await backend.close()
+    }
+  }, 30_000)
+
+  it('cancels while control holds the plan/commit gate after a tool proposal with zero continuation and one terminal', async () => {
+    const path = prepareLifecycle('cancel-gate')
+    const capsetDir = writeCapsetDir('p02-45-cancel-gate')
+    const backend = await startLoopbackServer(defaultBackendHandler())
+    const model = await startLoopbackServer((request, response) => {
+      if (hasToolResult(request.body)) {
+        respondModelText(response, 'P02-45 should not reach second answer')
+        return
+      }
+      respondModelToolCall(response, 'device.list', { current: 1, pageSize: 10, sn: 'SN-1' })
+    })
+    let enteredGate!: () => void
+    let releaseGate!: () => void
+    const gateEntered = new Promise<void>((resolve) => {
+      enteredGate = resolve
+    })
+    const gateRelease = new Promise<void>((resolve) => {
+      releaseGate = resolve
+    })
+    const restoreGate = installOpenInterceptor((store) => {
+      const raw = store.lifecycle as unknown as Record<string, unknown>
+      const original = raw.recordBatchPlan as (...args: unknown[]) => Promise<unknown>
+      raw.recordBatchPlan = async (...args: unknown[]) => {
+        enteredGate()
+        await gateRelease
+        return original(...args)
+      }
+    })
+    const host = makeHost()
+    const booted = await bootstrap(baseEnv(model.baseUrl, backend.baseUrl, capsetDir, path), makeGovernedDeps(host.host))
+    try {
+      const runId = await createRun(booted.address, 'p02-45-cancel-gate-key')
+      await gateEntered
+      expect(model.requests).toHaveLength(1)
+      expect(backend.requests).toHaveLength(0)
+      const cancelled = await fetch(`${booted.address}/runs/${runId}/cancel`, {
+        method: 'POST',
+        headers: headers(),
+        body: JSON.stringify({}),
+      })
+      expect([200, 202]).toContain(cancelled.status)
+      expect(runRow(path, runId)?.status).toBe('cancelled')
+      expect(terminalRows(path, runId)).toHaveLength(1)
+      releaseGate()
+      const snapshot = await waitSnapshotAsync(booted.address, runId, (value) => (value.run as { readonly status?: string }).status === 'cancelled')
+      expect((snapshot.run as { readonly status: string }).status).toBe('cancelled')
+      await new Promise((resolve) => setTimeout(resolve, 250))
+      expect(model.requests).toHaveLength(1)
+      expect(backend.requests).toHaveLength(0)
+      expect(sessionEntries(path, runId).map((entry) => entry.kind)).toEqual(['user_input'])
+      expect(tableCount(path, 'runtime_operations', runId)).toBe(0)
+      expect(terminalRows(path, runId)).toHaveLength(1)
+      expect(terminalRows(path, runId)[0]?.outcome).toBe('cancelled')
+    } finally {
+      releaseGate()
+      restoreGate()
       await booted.close()
       await model.close()
       await backend.close()

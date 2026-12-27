@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { createAgentSliceDriver, projectSessionEntries, type AgentSliceSessionTurn, type ProjectionSnapshot, type SessionEntry } from '@eosway/lodestar-runtime'
+import { createAgentSliceDriver, projectSessionEntries, type ProjectionSnapshot, type SessionEntry } from '@eosway/lodestar-runtime'
 import type {
   LifecycleModelExecutionPort,
   LifecycleModelHandoff,
@@ -1421,7 +1421,22 @@ export function createPersistentPiModelExecution(options: LifecycleRealModelExec
     })
   }
 
-  const handleFinishTurn = async (session: PersistentSession, turn: AgentSliceSessionTurn): Promise<{ readonly action: 'continue' | 'end' }> => {
+  const handleFinishTurn = async (
+    session: PersistentSession,
+    turn: {
+      readonly assistant: {
+        readonly text: string
+        readonly toolCalls: readonly {
+          readonly toolCallId: string
+          readonly toolName: string
+          readonly arguments: Readonly<Record<string, unknown>>
+        }[]
+      }
+      readonly stopReason: string
+      readonly errorMessage?: string
+      readonly toolCallsHandedOff: boolean
+    }
+  ): Promise<{ readonly action: 'continue' | 'end' }> => {
     const request = session.currentRequest
     if (session.stopping) {
       const pending = session.handoff
@@ -1448,15 +1463,19 @@ export function createPersistentPiModelExecution(options: LifecycleRealModelExec
     } else if (turn.stopReason === 'length') {
       handoff = { kind: 'stopped', reason: 'model-length' }
     } else if (turn.stopReason === 'stop' || turn.stopReason === 'toolUse') {
-      const calls = turn.assistant.toolCalls.map((call) => ({
-        toolCallId: call.toolCallId,
-        toolName: call.toolName,
-        arguments: call.arguments as Readonly<Record<string, unknown>>,
-      }))
-      handoff = {
-        kind: 'proposal',
-        assistant: { entryId: `entry_${randomUUID()}`, text: turn.assistant.text, calls },
-        attemptId: request.attemptId,
+      if (turn.assistant.toolCalls.length > 0 && !turn.toolCallsHandedOff) {
+        handoff = { kind: 'stopped', reason: 'invalid-proposal' }
+      } else {
+        const calls = turn.assistant.toolCalls.map((call) => ({
+          toolCallId: call.toolCallId,
+          toolName: call.toolName,
+          arguments: call.arguments as Readonly<Record<string, unknown>>,
+        }))
+        handoff = {
+          kind: 'proposal',
+          assistant: { entryId: `entry_${randomUUID()}`, text: turn.assistant.text, calls },
+          attemptId: request.attemptId,
+        }
       }
     } else {
       handoff = { kind: 'stopped', reason: 'invalid-proposal' }
