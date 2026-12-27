@@ -1,7 +1,7 @@
 import type { TransientDeltaFrame } from '@eosway/lodestar-spec'
 import type { ProofRef, RunId, TrustedScope } from '@eosway/lodestar-control'
 
-import { MAX_SSE_DELTA_FRAME_BYTES, MAX_SSE_PENDING_BYTES, MAX_SSE_PENDING_FRAMES, serializeTransientEvent } from '../run/delta-bus.js'
+import { MAX_SSE_DELTA_FRAME_BYTES, MAX_SSE_PENDING_BYTES, MAX_SSE_PENDING_FRAMES, serializeTransientEvent } from './stream-frame.js'
 
 export interface GovernedDeliveryPublisher {
   offer(scope: TrustedScope, runId: RunId, attemptId: string, frame: TransientDeltaFrame): boolean

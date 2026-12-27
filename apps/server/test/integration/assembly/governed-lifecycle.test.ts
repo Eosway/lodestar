@@ -24,8 +24,8 @@ import {
   createLifecycleGovernanceAssembly,
   type LifecycleGovernanceAssembly,
   type LifecycleGovernanceAssemblyOptions,
-} from '../../../src/assembly/governance.js'
-import { createLifecycleModelExecution } from '../../../src/assembly/lifecycle-driver.js'
+} from '../../support/integration/lifecycle-governance-assembly.js'
+import { createLifecycleModelExecution } from '../../support/integration/lifecycle-model-execution.js'
 import type { GovernanceHost } from '../../../src/identity.js'
 import type { GovernedHttpCapabilities, GovernedHttpLifecycleCommands } from '../../../src/http/resource-endpoints.js'
 
@@ -1346,13 +1346,17 @@ describe('P02-30 governed lifecycle assembly over real TCP', () => {
     expect(existsSync(persistenceEntry), `missing built persistence at ${persistenceEntry}`).toBe(true)
     const privateOut = mkdtempSync(join(serverRoot, '.tmp-private-t5-'))
     tempDirs.push(privateOut)
-    const governanceEntry = join(privateOut, 'governance.js')
+    const governanceEntry = join(privateOut, 'lifecycle-governance-assembly.js')
     const tsdownEntry = resolve(serverRoot, 'node_modules/tsdown/dist/run.mjs')
     const buildCode = await new Promise<number>((resolveExit, rejectExit) => {
-      const build = spawn(process.execPath, [tsdownEntry, 'src/assembly/governance.ts', '--out-dir', privateOut, '--format', 'esm', '--no-dts', '--clean'], {
-        cwd: serverRoot,
-        stdio: 'ignore',
-      })
+      const build = spawn(
+        process.execPath,
+        [tsdownEntry, 'test/support/integration/lifecycle-governance-assembly.ts', '--out-dir', privateOut, '--format', 'esm', '--no-dts', '--clean'],
+        {
+          cwd: serverRoot,
+          stdio: 'ignore',
+        }
+      )
       build.on('error', rejectExit)
       build.on('exit', (code) => resolveExit(code ?? 1))
     })
@@ -1953,13 +1957,17 @@ describe('P02-30 governed lifecycle assembly over real TCP', () => {
     expect(existsSync(persistenceEntry), `missing built persistence at ${persistenceEntry}`).toBe(true)
     const privateOut = mkdtempSync(join(serverRoot, '.tmp-private-card6-'))
     tempDirs.push(privateOut)
-    const governanceEntry = join(privateOut, 'governance.js')
+    const governanceEntry = join(privateOut, 'lifecycle-governance-assembly.js')
     const tsdownEntry = resolve(serverRoot, 'node_modules/tsdown/dist/run.mjs')
     const buildCode = await new Promise<number>((resolveExit, rejectExit) => {
-      const build = spawn(process.execPath, [tsdownEntry, 'src/assembly/governance.ts', '--out-dir', privateOut, '--format', 'esm', '--no-dts', '--clean'], {
-        cwd: serverRoot,
-        stdio: 'ignore',
-      })
+      const build = spawn(
+        process.execPath,
+        [tsdownEntry, 'test/support/integration/lifecycle-governance-assembly.ts', '--out-dir', privateOut, '--format', 'esm', '--no-dts', '--clean'],
+        {
+          cwd: serverRoot,
+          stdio: 'ignore',
+        }
+      )
       build.on('error', rejectExit)
       build.on('exit', (code) => resolveExit(code ?? 1))
     })
@@ -5743,13 +5751,17 @@ describe('P02-30 governed lifecycle assembly over real TCP', () => {
     const privateOut = mkdtempSync(join(serverRoot, '.tmp-private-v2-'))
     const tempOutParent = dirname(privateOut)
     tempDirs.push(privateOut)
-    const governanceEntry = join(privateOut, 'governance.js')
+    const governanceEntry = join(privateOut, 'lifecycle-governance-assembly.js')
     const tsdownEntry = resolve(serverRoot, 'node_modules/tsdown/dist/run.mjs')
     const buildCode = await new Promise<number>((resolveExit, rejectExit) => {
-      const build = spawn(process.execPath, [tsdownEntry, 'src/assembly/governance.ts', '--out-dir', privateOut, '--format', 'esm', '--no-dts', '--clean'], {
-        cwd: serverRoot,
-        stdio: 'ignore',
-      })
+      const build = spawn(
+        process.execPath,
+        [tsdownEntry, 'test/support/integration/lifecycle-governance-assembly.ts', '--out-dir', privateOut, '--format', 'esm', '--no-dts', '--clean'],
+        {
+          cwd: serverRoot,
+          stdio: 'ignore',
+        }
+      )
       build.on('error', rejectExit)
       build.on('exit', (code) => resolveExit(code ?? 1))
     })
@@ -6206,13 +6218,17 @@ describe('P02-30 governed lifecycle assembly over real TCP', () => {
       expect(existsSync(persistenceEntry), `missing built persistence at ${persistenceEntry}`).toBe(true)
       const privateOut = mkdtempSync(join(serverRoot, '.tmp-private-9a-'))
       tempDirs.push(privateOut)
-      const governanceEntry = join(privateOut, 'governance.js')
+      const governanceEntry = join(privateOut, 'lifecycle-governance-assembly.js')
       const tsdownEntry = resolve(serverRoot, 'node_modules/tsdown/dist/run.mjs')
       const buildCode = await new Promise<number>((resolveExit, rejectExit) => {
-        const build = spawn(process.execPath, [tsdownEntry, 'src/assembly/governance.ts', '--out-dir', privateOut, '--format', 'esm', '--no-dts', '--clean'], {
-          cwd: serverRoot,
-          stdio: 'ignore',
-        })
+        const build = spawn(
+          process.execPath,
+          [tsdownEntry, 'test/support/integration/lifecycle-governance-assembly.ts', '--out-dir', privateOut, '--format', 'esm', '--no-dts', '--clean'],
+          {
+            cwd: serverRoot,
+            stdio: 'ignore',
+          }
+        )
         build.on('error', rejectExit)
         build.on('exit', (code) => resolveExit(code ?? 1))
       })

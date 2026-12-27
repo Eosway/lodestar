@@ -55,8 +55,8 @@ import type {
 } from '@eosway/lodestar-control'
 import type { CapabilitiesView } from '../capabilities.js'
 import type { IdentityErrorCode } from '../identity.js'
-import { WaitServiceError, type WaitWireErrorCode } from '../run/waits/wait-service.js'
-import { requestBodyDigest } from '../store/runtime/helpers.js'
+import { WaitServiceError, type WaitWireErrorCode } from './wire-errors.js'
+import { requestBodyDigest } from '../protocol/json.js'
 import {
   formatDefaultConversationTitle,
   parseCreateConversationBody,

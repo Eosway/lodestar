@@ -2,39 +2,32 @@ import type { AgentSliceDeltaObserver, RedactionMaskOptions } from '@eosway/lode
 import type { TransientDeltaFrame } from '@eosway/lodestar-spec'
 
 import { composeRedaction, redactText } from '../store/runtime/helpers.js'
+import {
+  MAX_SSE_DELTA_FRAME_BYTES,
+  MAX_SSE_PENDING_BYTES,
+  MAX_SSE_PENDING_FRAMES,
+  measureMessageDeltaEventBytes,
+  measureTransientEventBytes,
+  serializeMessageDeltaEvent,
+  serializeTransientEvent,
+} from '../http/stream-frame.js'
+
+export {
+  MAX_SSE_DELTA_FRAME_BYTES,
+  MAX_SSE_PENDING_BYTES,
+  MAX_SSE_PENDING_FRAMES,
+  measureMessageDeltaEventBytes,
+  measureTransientEventBytes,
+  serializeMessageDeltaEvent,
+  serializeTransientEvent,
+}
 
 /** 瞬态帧订阅者；回调不得阻塞或回写持久通道。 */
 export type DeltaSubscriber = (frame: TransientDeltaFrame) => void
 
-/** N6 SSE 单帧字节上限（含 `event:`/`data:` 外壳与 JSON 转义后的实际 UTF-8 字节）。 */
-export const MAX_SSE_DELTA_FRAME_BYTES = 64 * 1024
-/** 每订阅者待发瞬态队列的字节上限（另加 raw.writableLength 也要计入）。 */
-export const MAX_SSE_PENDING_BYTES = 256 * 1024
-/** 每订阅者待发瞬态队列的帧数上限。 */
-export const MAX_SSE_PENDING_FRAMES = 256
 /** 服务端签发的执行尝试 id（模型 attempt_* / host_dispatch dispatch_*）。 */
 export const EXECUTION_ATTEMPT_ID_PATTERN = /^(?:attempt|dispatch)_[A-Za-z0-9_-]{1,120}$/
 const TOOL_CALL_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/
-
-/** 统一序列化任意瞬态帧：`event:` 名严格等于帧 type，data 为单行 JSON，无 id/retry。 */
-export function serializeTransientEvent(frame: TransientDeltaFrame): string {
-  return `event: ${frame.type}\ndata: ${JSON.stringify(frame)}\n\n`
-}
-
-/** 单帧按实际 SSE 线上字节计量（含事件名、data 前缀、JSON 与空行）。 */
-export function measureTransientEventBytes(frame: TransientDeltaFrame): number {
-  return Buffer.byteLength(serializeTransientEvent(frame), 'utf8')
-}
-
-/** 兼容旧调用名：按帧自身 type 序列化（message.delta 帧行为不变）。 */
-export function serializeMessageDeltaEvent(frame: TransientDeltaFrame): string {
-  return serializeTransientEvent(frame)
-}
-
-/** 兼容旧调用名：按帧自身 type 计量。 */
-export function measureMessageDeltaEventBytes(frame: TransientDeltaFrame): number {
-  return measureTransientEventBytes(frame)
-}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)

@@ -1,5 +1,5 @@
-import { WaitServiceError } from '../run/waits/wait-service.js'
-import { projectPublicInputSchema } from '../store/runtime/helpers.js'
+import { WaitServiceError } from './wire-errors.js'
+import { projectPublicInputSchema } from '../protocol/public-input-schema.js'
 
 const TITLE_MAX_CODE_POINTS = 100
 // B-6 标题禁字符集必须覆盖控制与不可见字符。

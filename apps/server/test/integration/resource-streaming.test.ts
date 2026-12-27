@@ -7,7 +7,7 @@ import type { FastifyRequest } from 'fastify'
 import { afterEach, describe, expect, it } from 'vitest'
 import { enableGovernance, openGovernedSqliteStore, openSqliteStore } from '@eosway/lodestar-persistence/sqlite'
 
-import { createGovernanceAssembly, type GovernanceAssembly } from '../../src/assembly/governance.js'
+import { createGovernanceAssembly, type GovernanceAssembly } from '../support/integration/governance-assembly.js'
 import { serializeTransientEvent } from '../../src/run/delta-bus.js'
 import { GovernedEventDelivery, GovernedStreamQueue } from '../../src/http/event-delivery.js'
 import type { GovernanceHost } from '../../src/identity.js'

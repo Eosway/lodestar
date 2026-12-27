@@ -9,7 +9,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { ToolRegistry } from '@eosway/lodestar-capset'
 import { enableGovernance, openGovernedSqliteStore, openSqliteStore } from '@eosway/lodestar-persistence/sqlite'
 
-import { createGovernanceAssembly, type GovernanceAssembly } from '../../src/assembly/governance.js'
+import { createGovernanceAssembly, type GovernanceAssembly } from '../support/integration/governance-assembly.js'
 import { createRuntimeHttpServer } from '../../src/http/runtime-routes.js'
 import { createDevIdentityResolver, type GovernanceHost } from '../../src/identity.js'
 import { WaitService } from '../../src/run/waits/wait-service.js'

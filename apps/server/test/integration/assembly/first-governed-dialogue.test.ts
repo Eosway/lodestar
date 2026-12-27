@@ -21,7 +21,8 @@ import type { AuthorityPort, LifecyclePersistence, ModelContextBody, TrustedScop
 
 import { bootstrap, type GovernedBootstrapDeps } from '../../../src/assembly/bootstrap.js'
 import { createGovernedLifecycleRuntime, createModelGrantController } from '../../../src/assembly/governance.js'
-import { createBoundModelStream, createLifecycleModelExecution } from '../../../src/assembly/lifecycle-driver.js'
+import { createBoundModelStream } from '../../../src/assembly/lifecycle-driver.js'
+import { createLifecycleModelExecution } from '../../support/integration/lifecycle-model-execution.js'
 import type { EnvSource } from '../../../src/env/index.js'
 import type { GovernanceHost } from '../../../src/identity.js'
 import type { ServerLogger } from '../../../src/logging.js'
