@@ -297,6 +297,9 @@ importers:
       '@eosway/lodestar-spec':
         specifier: workspace:*
         version: link:../lodestar-spec
+      ajv:
+        specifier: ^8.20.0
+        version: 8.20.0
     devDependencies:
       '@types/node':
         specifier: 'catalog:'
@@ -403,13 +406,13 @@ importers:
       '@eosway/lodestar-spec':
         specifier: workspace:*
         version: link:../lodestar-spec
-      ajv:
-        specifier: ^8.20.0
-        version: 8.20.0
     devDependencies:
       '@types/node':
         specifier: 'catalog:'
         version: 24.19.4
+      ajv:
+        specifier: ^8.20.0
+        version: 8.20.0
       tsdown:
         specifier: 'catalog:'
         version: 0.23.7(typescript@6.0.3)
@@ -471,6 +474,9 @@ importers:
 
   tools/eval:
     dependencies:
+      '@eosway/lodestar-capset':
+        specifier: workspace:*
+        version: link:../../packages/lodestar-capset
       '@eosway/lodestar-runtime':
         specifier: workspace:*
         version: link:../../packages/lodestar-runtime

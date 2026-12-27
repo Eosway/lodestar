@@ -29,12 +29,14 @@ test('P3 dist gate hard-fails missing artifacts with explicit build hint instead
   )
 })
 
-test('P3 dist gate hard-fails stale server/runtime/spec artifacts instead of skipping', (t) => {
+test('P3 dist gate hard-fails stale server/runtime/capset/spec artifacts instead of skipping', (t) => {
   const root = createBuiltRoot(t)
   assert.doesNotThrow(() => assertEvalDistReady({ root }))
   for (const [srcDir, relative] of [
     ['apps/server/src', 'apps/server/dist/main.js'],
     ['packages/lodestar-runtime/src', 'packages/lodestar-runtime/dist/index.js'],
+    ['packages/lodestar-capset/src', 'packages/lodestar-capset/dist/index.js'],
+    ['packages/lodestar-capset/src', 'packages/lodestar-capset/dist/node/index.js'],
     ['packages/lodestar-spec/src', 'packages/lodestar-spec/dist/index.js'],
   ]) {
     const fresh = createBuiltRoot(t)

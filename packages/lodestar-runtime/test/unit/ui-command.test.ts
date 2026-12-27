@@ -1,7 +1,7 @@
-import { defineBinding, defineTool, type ToolManifest } from '@eosway/lodestar-capset'
+import { ToolRegistry, defineBinding, defineTool, type ToolManifest } from '@eosway/lodestar-capset'
 import { describe, expect, it } from 'vitest'
 
-import { MemoryAuditSink, ToolRegistry, runTool, type RuntimeContext, type UiCommandDraft, type UiCommandSink } from '../../src/index.js'
+import { MemoryAuditSink, runTool, type RuntimeContext, type UiCommandDraft, type UiCommandSink } from '../../src/index.js'
 
 const pageTool = defineTool({
   name: 'page.open',

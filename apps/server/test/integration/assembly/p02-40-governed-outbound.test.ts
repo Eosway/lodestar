@@ -9,7 +9,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { enableLifecycleGovernance, openSqliteStore } from '@eosway/lodestar-persistence/sqlite'
 import type { TrustedScope } from '@eosway/lodestar-control'
 
-import { loadCapset as loadCapsetFromDisk } from '@eosway/lodestar-runtime/node'
+import { loadCapset as loadCapsetFromDisk } from '@eosway/lodestar-capset/node'
 
 import { bootstrap, type GovernedBootstrapDeps } from '../../../src/assembly/bootstrap.js'
 import { createCapsetTooling } from '../../../src/assembly/capset-resolver.js'

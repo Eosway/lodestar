@@ -7,6 +7,7 @@
     "paths": {
       "@eosway/lodestar-spec": ["../lodestar-spec/src/index.ts"],
       "@eosway/lodestar-core": ["../lodestar-core/src/index.ts"],
+      "@eosway/lodestar-capset/node": ["../lodestar-capset/src/node/index.ts"],
       "@eosway/lodestar-capset": ["../lodestar-capset/src/index.ts"]
     }
   },

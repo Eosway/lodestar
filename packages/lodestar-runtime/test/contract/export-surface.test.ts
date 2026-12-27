@@ -8,6 +8,23 @@ type Reachable = [AgentSliceResult, OperationProofBinding, ProjectionSnapshot, R
 // @ts-expect-error endpointKey stays internal to the runtime package
 export type _NoEndpointKey = typeof import('../../src/index.js').endpointKey
 
+// @ts-expect-error Capset compilation moved to @eosway/lodestar-capset
+export type _NoCapsetLoadError = typeof import('../../src/index.js').CapsetLoadError
+// @ts-expect-error Capset registry moved to @eosway/lodestar-capset
+export type _NoToolRegistry = typeof import('../../src/index.js').ToolRegistry
+// @ts-expect-error Capset compile moved to @eosway/lodestar-capset
+export type _NoCompileCapset = typeof import('../../src/index.js').compileCapset
+// @ts-expect-error Capset index compile moved to @eosway/lodestar-capset
+export type _NoCompileIndex = typeof import('../../src/index.js').compileIndex
+// @ts-expect-error Capset validation moved to @eosway/lodestar-capset
+export type _NoValidateManifest = typeof import('../../src/index.js').validateManifest
+// @ts-expect-error Capset diagnostics moved to @eosway/lodestar-capset
+export type _NoDataScopeReport = typeof import('../../src/index.js').dataScopeReport
+// @ts-expect-error Capset labels moved to @eosway/lodestar-capset
+export type _NoBindingLabel = typeof import('../../src/index.js').bindingLabel
+// @ts-expect-error Capset labels moved to @eosway/lodestar-capset
+export type _NoEndpointLabel = typeof import('../../src/index.js').endpointLabel
+
 describe('package export surface', () => {
   it('keeps exactly the runtime values the package root promises', () => {
     expect(Object.keys(runtime).sort()).toEqual([
@@ -18,7 +35,6 @@ describe('package export surface', () => {
       'CHART_MAX_POINT_CHARS',
       'CHART_MAX_SERIES',
       'CONFIRMATION_SECRET_MAX_BYTES',
-      'CapsetLoadError',
       'EVENT_PAYLOAD_MAX_BYTES',
       'ExtractMissError',
       'FORBIDDEN_SESSION_ENTRY_FIELDS',
@@ -47,7 +63,6 @@ describe('package export surface', () => {
       'TOOL_RESULT_OUTCOMES',
       'TOOL_RESULT_TEXT_MAX_BYTES',
       'TOOL_USER_SUPPLIED_INPUTS_MAX_BYTES',
-      'ToolRegistry',
       'UI_COMMAND_ISSUED_TEXT',
       'UI_TOOL_KINDS',
       'USER_INPUT_MAX_CHARS',
@@ -56,12 +71,9 @@ describe('package export surface', () => {
       'approvedOperationEligibilityProblem',
       'assertOperationDispatchRequest',
       'assertOperationDispatchResult',
-      'bindingLabel',
       'businessFailureDeclarationProblem',
       'chartHintOf',
       'classifyToolDispatchOutcome',
-      'compileCapset',
-      'compileIndex',
       'confirmationArgsDigest',
       'confirmationExpiry',
       'confirmationSecretProblem',
@@ -75,9 +87,7 @@ describe('package export surface', () => {
       'createSystemRevisionEntry',
       'createToolResultEntry',
       'createUserInputEntry',
-      'dataScopeReport',
       'diffSystemRevision',
-      'endpointLabel',
       'fillPath',
       'hashInput',
       'isUiCommand',
@@ -105,7 +115,6 @@ describe('package export surface', () => {
       'toSessionEntryView',
       'toSessionEntryViews',
       'validateEventPayload',
-      'validateManifest',
       'validateSummaryCoverage',
       'verifyOperationProof',
       'verifyOperationProofForDispatch',
@@ -116,5 +125,23 @@ describe('package export surface', () => {
     const reachable: Reachable | undefined = undefined
     expect(reachable).toBeUndefined()
     expect(Object.keys(runtime)).not.toContain('endpointKey')
+  })
+
+  it('retires the moved Capset compilation/validation values and keeps runtime path execution helpers', () => {
+    for (const name of [
+      'CapsetLoadError',
+      'ToolRegistry',
+      'bindingLabel',
+      'compileCapset',
+      'compileIndex',
+      'dataScopeReport',
+      'endpointLabel',
+      'validateManifest',
+    ]) {
+      expect(Object.keys(runtime)).not.toContain(name)
+    }
+    for (const name of ['PLACEHOLDER', 'PathParamMissError', 'fillPath', 'placeholdersOf']) {
+      expect(runtime).toHaveProperty(name)
+    }
   })
 })

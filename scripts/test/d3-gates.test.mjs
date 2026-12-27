@@ -69,7 +69,7 @@ const GOLDEN_ROOT_LAYER_SCRIPTS = {
     'pnpm --filter @eosway/lodestar-server run test:contract:source && pnpm --filter @eosway/lodestar-spec run test:contract:source && pnpm --filter @eosway/lodestar-runtime run test:contract:source && pnpm --filter @eosway/lodestar-client run test:contract:source && pnpm --filter @eosway/lodestar-vue run test:contract:source',
   'test:contract:dist': 'pnpm --filter @eosway/lodestar-runtime run test:contract:dist && pnpm --filter @eosway/lodestar-server run test:contract:dist',
   'test:integration':
-    'pnpm --filter @eosway/lodestar-server run test:integration && pnpm --filter @eosway/lodestar-runtime run test:integration && pnpm --filter @eosway/lodestar-vue run test:integration && pnpm --filter @eosway/lodestar-persistence run test:integration',
+    'pnpm --filter @eosway/lodestar-server run test:integration && pnpm --filter @eosway/lodestar-capset run test:integration && pnpm --filter @eosway/lodestar-runtime run test:integration && pnpm --filter @eosway/lodestar-vue run test:integration && pnpm --filter @eosway/lodestar-persistence run test:integration',
   'test:examples': 'pnpm --filter @eosway/lodestar-vue run test:examples',
 }
 const GOLDEN_PACKAGE_SCRIPTS = {
@@ -81,7 +81,7 @@ const GOLDEN_PACKAGE_SCRIPTS = {
   },
   'packages/lodestar-spec': { 'test:unit': 'vitest run --project unit', 'test:contract:source': 'vitest run --project contract' },
   'packages/lodestar-core': { 'test:unit': 'vitest run --project unit' },
-  'packages/lodestar-capset': { 'test:unit': 'vitest run --project unit' },
+  'packages/lodestar-capset': { 'test:unit': 'vitest run --project unit', 'test:integration': 'vitest run --project integration' },
   'packages/lodestar-runtime': {
     'test:unit': 'vitest run --project unit',
     'test:contract:source': 'vitest run --project contract-source',
@@ -156,11 +156,11 @@ const GOLDEN_PACKAGES = [
     name: '@eosway/lodestar-capset',
     projects: {
       unit: { name: 'unit', include: ['test/unit/**/*.test.ts'], exclude: [] },
+      integration: { name: 'integration', include: ['test/integration/**/*.test.ts'], exclude: [] },
     },
     notApplicable: {
       contractSource: '无独立 contract 测试；SDK 类型正/负例随 capset.test.ts 在 tsc 测试项目生效',
       contractArtifact: '无构建产物契约',
-      integration: '无 I/O/装配',
       examples: '无 examples',
     },
   },

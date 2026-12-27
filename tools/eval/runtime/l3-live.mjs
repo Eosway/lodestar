@@ -57,7 +57,8 @@ const REQUIRED_DIST_FILES = [
   'apps/server/dist/main.js',
   'apps/server/dist/testing.js',
   'packages/lodestar-runtime/dist/index.js',
-  'packages/lodestar-runtime/dist/node/index.js',
+  'packages/lodestar-capset/dist/index.js',
+  'packages/lodestar-capset/dist/node/index.js',
   'packages/lodestar-spec/dist/schemas/capset.schema.json',
   'packages/lodestar-spec/dist/schemas/tool.schema.json',
   'packages/lodestar-spec/dist/schemas/binding.schema.json',
@@ -301,6 +302,9 @@ export function preflightLiveDist({ root = DEFAULT_REPO_ROOT } = {}) {
     if (needsBuild({ root: absRoot })) stale.push('apps/server/dist/main.js')
     if (needsBuild({ root: absRoot, entry: 'packages/lodestar-runtime/dist/index.js', srcDir: 'packages/lodestar-runtime/src' })) {
       stale.push('packages/lodestar-runtime/dist/index.js')
+    }
+    for (const relativePath of ['packages/lodestar-capset/dist/index.js', 'packages/lodestar-capset/dist/node/index.js']) {
+      if (needsBuild({ root: absRoot, entry: relativePath, srcDir: 'packages/lodestar-capset/src' })) stale.push(relativePath)
     }
   }
   if (missing.length > 0 || stale.length > 0) {

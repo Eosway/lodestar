@@ -4,11 +4,10 @@ import type { StreamFn } from '@earendil-works/pi-agent-core'
 
 import { createAssistantMessageEventStream, type Api, type AssistantMessage, type Model, type TextContent, type ToolCall } from '@earendil-works/pi-ai'
 
-import type { Binding, ToolManifest } from '@eosway/lodestar-capset'
+import { ToolRegistry, type Binding, type ToolManifest } from '@eosway/lodestar-capset'
 
 import {
   MemoryAuditSink,
-  ToolRegistry,
   confirmationArgsDigest,
   createAgentSliceDriver,
   createGovernedToolBoundary,

@@ -7,8 +7,8 @@ import { join, resolve } from 'node:path'
 
 import type { StreamFn } from '@earendil-works/pi-agent-core'
 import { createAssistantMessageEventStream, type Api, type AssistantMessage, type Model } from '@earendil-works/pi-ai'
-import type { Binding, ToolManifest } from '@eosway/lodestar-capset'
-import { ToolRegistry, createFetchTransport, type InputValidator, type RegisteredTool } from '@eosway/lodestar-runtime'
+import { ToolRegistry, type Binding, type InputValidator, type RegisteredTool, type ToolManifest } from '@eosway/lodestar-capset'
+import { createFetchTransport } from '@eosway/lodestar-runtime'
 import { afterEach, describe, expect, it } from 'vitest'
 
 import type { RequestIdentity } from '../../src/identity.js'

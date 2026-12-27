@@ -6,10 +6,10 @@ const src = (path: string): string => fileURLToPath(new URL(path, import.meta.ur
 
 /** 将 workspace 依赖解析到源码；子路径别名需排在裸包名之前。 */
 const alias = {
-  '@eosway/lodestar-runtime/node': src('../../packages/lodestar-runtime/src/node/index.ts'),
   '@eosway/lodestar-runtime': src('../../packages/lodestar-runtime/src/index.ts'),
   '@eosway/lodestar-spec': src('../../packages/lodestar-spec/src/index.ts'),
   '@eosway/lodestar-core': src('../../packages/lodestar-core/src/index.ts'),
+  '@eosway/lodestar-capset/node': src('../../packages/lodestar-capset/src/node/index.ts'),
   '@eosway/lodestar-capset': src('../../packages/lodestar-capset/src/index.ts'),
   '@eosway/lodestar-client': src('../../packages/lodestar-client/src/index.ts'),
   '@eosway/lodestar-persistence/sqlite': src('../../packages/lodestar-persistence/src/sqlite/index.ts'),

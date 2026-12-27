@@ -5,8 +5,7 @@ import { DatabaseSync } from 'node:sqlite'
 
 import type { StreamFn } from '@earendil-works/pi-agent-core'
 import { createAssistantMessageEventStream, type Api, type AssistantMessage, type Model } from '@earendil-works/pi-ai'
-import type { Binding, ToolManifest } from '@eosway/lodestar-capset'
-import { ToolRegistry } from '@eosway/lodestar-runtime'
+import { ToolRegistry, type Binding, type ToolManifest } from '@eosway/lodestar-capset'
 import { afterEach, describe, expect, it } from 'vitest'
 
 import { compose, readSettings, type LoadedCapset, type ServerLogger } from '../../src/assembly/index.js'

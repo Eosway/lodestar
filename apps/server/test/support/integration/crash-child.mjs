@@ -15,10 +15,10 @@ const serverDir = resolve(here, '../../..')
 const repoRoot = resolve(serverDir, '../..')
 const packages = resolve(repoRoot, 'packages')
 const alias = {
-  '@eosway/lodestar-runtime/node': resolve(packages, 'lodestar-runtime/src/node/index.ts'),
   '@eosway/lodestar-runtime': resolve(packages, 'lodestar-runtime/src/index.ts'),
   '@eosway/lodestar-spec': resolve(packages, 'lodestar-spec/src/index.ts'),
   '@eosway/lodestar-core': resolve(packages, 'lodestar-core/src/index.ts'),
+  '@eosway/lodestar-capset/node': resolve(packages, 'lodestar-capset/src/node/index.ts'),
   '@eosway/lodestar-capset': resolve(packages, 'lodestar-capset/src/index.ts'),
   '@eosway/lodestar-client': resolve(packages, 'lodestar-client/src/index.ts'),
   '@eosway/lodestar-persistence/sqlite': resolve(packages, 'lodestar-persistence/src/sqlite/index.ts'),

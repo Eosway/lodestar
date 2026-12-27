@@ -26,3 +26,14 @@ runtime **不再等人**。需要确认的工具（`confirmation.required: true`
 这两个函数产出的是**给人看的一致写法**（装载错误与启动日志共用同一份），不是对外契约的一部分：换一种写法（比如把 `→` 改成 `->`）不算破坏性变更。
 
 它们从包根导出，是因为服务端（`apps/server`）是仓内消费者、需要与 runtime 用同一条字面量；不是因为它们值得被外部依赖。外部代码请自己拼文案，不要解析这两个函数的输出。
+
+## Capset ownership migration (P02-50 Capset A1)
+
+Capset authoring definitions, compilation/validation, labels/dataScope, registry and the disk loader no longer belong to this package:
+
+- Use `@eosway/lodestar-capset` for `CapsetLoadError`, `ToolRegistry`, `ToolRegistryView`, `RegisteredTool`, `bindingLabel`, `endpointLabel`, `compileCapset`, `compileIndex`, `dataScopeReport`, `validateManifest` and the compilation/validation types.
+- Use `@eosway/lodestar-capset/node` for `loadCapset` / `LoadCapsetOptions`; `@eosway/lodestar-runtime/node` and its exports are removed without a compatibility alias.
+- `RuntimeContext.registry` is narrowed to `ToolRegistryView` (read-only `get`/`has`/`names`/`values`/`manifests`); registration stays in the Capset compilation/assembly phase.
+- The shared pure path rules (`PLACEHOLDER`, `PathParamMissError`, `placeholdersOf`, `fillPath`) now live in `@eosway/lodestar-core`; this package still re-exports the same four execution APIs from its root, preserving existing runtime callers.
+- `bindingRevision` computation stays in the server assembly with byte-identical output. Existing runtime execution/audit/proof/SSE/HTTP behaviour and the 15 governance routes (N1–N15) are unchanged.
+- See this package's CHANGELOG for the full breaking migration table; old runtime Capset imports are not forwarded.

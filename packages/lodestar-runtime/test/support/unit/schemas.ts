@@ -1,4 +1,4 @@
-import type { SchemaSet } from '../../../src/index.js'
+import type { SchemaSet } from '@eosway/lodestar-capset'
 
 /** 三份 schema 的纯内存快照：unit 装载期校验只读此对象，禁止在此引入 fs/外部读盘；漂移由 contract/schema-snapshot-parity.test.ts 拦截。 */
 export const schemas: SchemaSet = {

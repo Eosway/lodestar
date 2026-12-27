@@ -1,5 +1,23 @@
 # Changelog
 
+## Migration to Capset A1 (breaking, next release; version/release handled separately)
+
+Capset compilation, validation, registry, labels and file loading were fully migrated to `@eosway/lodestar-capset` / `@eosway/lodestar-capset/node`. The old runtime surface is removed with no alias, re-export or compatibility shim.
+
+### ⚠ BREAKING CHANGES
+
+- **runtime root no longer exports Capset values**: `CapsetLoadError`, `ToolRegistry`, `bindingLabel`, `compileCapset`, `compileIndex`, `dataScopeReport`, `endpointLabel`, `validateManifest`. Import them from `@eosway/lodestar-capset`.
+- **runtime root no longer exports Capset compile/validation/registry types**: `CapsetFiles`, `CapsetIssue`, `CapsetLoadErrorOptions`, `CompileCapsetOptions`, `CompiledCapset`, `CompiledLeaf`, `CompiledIndex`, `CompiledMember`, `DataScopeEndpoint`, `DataScopePolicy`, `DataScopeReport`, `MemberCompileInput`, `MissingMember`, `PendingVerify`, `SchemaSet`, `UncoveredBinding`, `CapsetDiagnostic`, `RegisteredTool`, `ToolProvenance`, `InputCheck`, `InputValidator`, `OutputCheck`, `OutputValidator`. Import them from `@eosway/lodestar-capset`; runtime execution boundaries use `ToolRegistryView` (read-only).
+- **`@eosway/lodestar-runtime/node` is removed**: `loadCapset` and `LoadCapsetOptions` move to `@eosway/lodestar-capset/node`. Runtime tarballs no longer include `dist/node` and the subpath import fails with `ERR_PACKAGE_PATH_NOT_EXPORTED`.
+- **`RuntimeContext.registry` is narrowed to `ToolRegistryView`**: `{ get, has, names, values, manifests }`; runtime can no longer call `register`. `ToolRegistry` (mutable compile/assembly registry) lives in `@eosway/lodestar-capset`.
+
+### Unchanged by this migration
+
+- `bindingRevision` and capability revision synthesis remain in the server assembly with byte-identical output; `capabilityRevision = manifest.version`.
+- Input error paths/messages/missing order/truncation, binding/revision/schema/labels/dataScope validation, runtime capability selection and all public API/SSE/HTTP behaviour are preserved; the 15 governance routes (N1–N15) are unchanged.
+- `PLACEHOLDER`, `PathParamMissError`, `placeholdersOf`, `fillPath` moved to `@eosway/lodestar-core` as shared pure rules and remain re-exported from the runtime root for existing runtime execution callers; this is not a Capset compatibility alias.
+- `ajv` is no longer a runtime production dependency; it remains a devDependency for the existing governance-classification contract test. Package versions and release tags are not changed by this migration card.
+
 ## [0.4.2](https://github.com/Eosway/lodestar/compare/lodestar-runtime@0.4.1...lodestar-runtime@0.4.2) (2026-12-23)
 
 _`@eosway/lodestar-runtime` 0.4.2 attaches wait-form user inputs to the tool result execution receipt: a `tool_result` may carry optional, bounded, redacted `userSuppliedInputs`, and the model-visible projection renders them as a delimited `[lodestar-tool-execution-receipt:v1]` JSON block inside the same `toolResult` message, before the result text, instead of a separate post-result user-input echo. Execution results, statuses and governance decisions are unchanged. The same version completes phases 1–5 of the 0.4.2 test-governance work._

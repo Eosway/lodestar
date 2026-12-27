@@ -6,9 +6,9 @@
     "types": ["node"],
     "paths": {
       "@eosway/lodestar-spec": ["../../packages/lodestar-spec/src/index.ts"],
+      "@eosway/lodestar-capset/node": ["../../packages/lodestar-capset/src/node/index.ts"],
       "@eosway/lodestar-capset": ["../../packages/lodestar-capset/src/index.ts"],
       "@eosway/lodestar-runtime": ["../../packages/lodestar-runtime/src/index.ts"],
-      "@eosway/lodestar-runtime/node": ["../../packages/lodestar-runtime/src/node/index.ts"],
       "@eosway/lodestar-persistence/sqlite": ["../../packages/lodestar-persistence/src/sqlite/index.ts"]
     }
   },

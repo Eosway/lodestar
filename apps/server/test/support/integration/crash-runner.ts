@@ -3,8 +3,8 @@ import type { AddressInfo } from 'node:net'
 
 import type { StreamFn } from '@earendil-works/pi-agent-core'
 import { createAssistantMessageEventStream, type Api, type AssistantMessage, type Model } from '@earendil-works/pi-ai'
-import type { Binding, ToolManifest } from '@eosway/lodestar-capset'
-import { ToolRegistry, createFetchTransport, type InputValidator, type RegisteredTool, type Transport } from '@eosway/lodestar-runtime'
+import { ToolRegistry, type Binding, type InputValidator, type RegisteredTool, type ToolManifest } from '@eosway/lodestar-capset'
+import { createFetchTransport, type Transport } from '@eosway/lodestar-runtime'
 
 import { createDevIdentityResolver, type RequestIdentity } from '../../../src/identity.js'
 import { createRunCoordinator, type RunCoordinator } from '../../../src/run/coordinator/index.js'

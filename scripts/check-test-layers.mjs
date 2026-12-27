@@ -69,6 +69,8 @@ const SUPPORT_FILES = [
   { path: 'packages/lodestar-client/test/support/unit/client-fixtures.ts', layer: 'unit' },
   { path: 'packages/lodestar-runtime/test/support/unit/schemas.ts', layer: 'unit' },
   { path: 'packages/lodestar-runtime/test/support/contract/schemas.ts', layer: 'contract/integration' },
+  { path: 'packages/lodestar-capset/test/support/unit/schemas.ts', layer: 'unit' },
+  { path: 'packages/lodestar-capset/test/support/contract/schemas.ts', layer: 'contract/integration' },
   { path: 'packages/lodestar-vue/test/support/unit/stream.ts', layer: 'unit' },
   { path: 'packages/lodestar-vue/test/support/unit/support.ts', layer: 'unit' },
   { path: 'packages/lodestar-vue/test/support/unit/task-harness.ts', layer: 'unit' },
@@ -80,7 +82,7 @@ const SUPPORT_FILES = [
  * 这里没有任何边级例外：公开 barrel 若把真实 I/O 模块带入闭包，必须由测试改为直接导入纯模块来消除。
  */
 const WORKSPACE_SOURCE_ALIASES = [
-  ['@eosway/lodestar-runtime/node', 'packages/lodestar-runtime/src/node/index.ts'],
+  ['@eosway/lodestar-capset/node', 'packages/lodestar-capset/src/node/index.ts'],
   ['@eosway/lodestar-client/contract', 'packages/lodestar-client/src/contract.ts'],
   ['@eosway/lodestar-runtime', 'packages/lodestar-runtime/src/index.ts'],
   ['@eosway/lodestar-spec', 'packages/lodestar-spec/src/index.ts'],
@@ -548,11 +550,11 @@ function main() {
       forbiddenScans.push({ entry: relEntry, files: seen.size })
     }
 
-    // 4.1 runtime unit support 纯内存文件显式文本检查
-    if (pkg.dir === 'packages/lodestar-runtime') {
+    // 4.1 unit support 纯内存文件显式文本检查（runtime 与 capset 的 schema 快照同样守卫）
+    if (pkg.dir === 'packages/lodestar-runtime' || pkg.dir === 'packages/lodestar-capset') {
       const supportPath = join(pkgDir, 'test/support/unit/schemas.ts')
       if (!existsSync(supportPath)) {
-        fail('[packages/lodestar-runtime] 缺少 test/support/unit/schemas.ts（纯内存 schema 快照；compile-capset unit 依赖它切断 fs）')
+        fail(`[${pkg.dir}] 缺少 test/support/unit/schemas.ts（纯内存 schema 快照；unit 测试依赖它切断 fs）`)
       } else {
         const text = readFileSync(supportPath, 'utf8')
         for (const token of [
@@ -573,7 +575,7 @@ function main() {
         ]) {
           if (text.includes(token)) {
             fail(
-              `[packages/lodestar-runtime] test/support/unit/schemas.ts 含禁用的读盘/外部/IO 迹象 "${token}"（→ unit support 必须是纯内存字面量；真实 schema 读取归 support/contract 或 contract 测试）`
+              `[${pkg.dir}] test/support/unit/schemas.ts 含禁用的读盘/外部/IO 迹象 "${token}"（→ unit support 必须是纯内存字面量；真实 schema 读取归 support/contract 或 contract 测试）`
             )
           }
         }
@@ -582,7 +584,7 @@ function main() {
       // 4.2 support/contract/schemas.ts 只允许被 contract / integration 使用
       const contractSupportAbs = join(pkgDir, 'test/support/contract/schemas.ts')
       if (!existsSync(contractSupportAbs)) {
-        fail('[packages/lodestar-runtime] 缺少 test/support/contract/schemas.ts（fs 版 schema helper 应留 contract/integration）')
+        fail(`[${pkg.dir}] 缺少 test/support/contract/schemas.ts（fs 版 schema helper 应留 contract/integration）`)
       } else {
         const users = []
         const testFiles = walkFiles(join(pkgDir, 'test')).filter((file) => file.endsWith('.test.ts'))
@@ -596,12 +598,12 @@ function main() {
         for (const user of users) {
           if (!(user.startsWith('test/contract/') || user.startsWith('test/integration/'))) {
             fail(
-              `[packages/lodestar-runtime] test/support/contract/schemas.ts 被非 contract/integration 文件使用：${user}（→ unit/examples 不得导入 fs 版 support；unit 用 test/support/unit/schemas.ts）`
+              `[${pkg.dir}] test/support/contract/schemas.ts 被非 contract/integration 文件使用：${user}（→ unit/examples 不得导入 fs 版 support；unit 用 test/support/unit/schemas.ts）`
             )
           }
         }
         if (users.length === 0) {
-          fail('[packages/lodestar-runtime] test/support/contract/schemas.ts 无任何 contract/integration 使用（→ 确认是否已漂移并移除/合并）')
+          fail(`[${pkg.dir}] test/support/contract/schemas.ts 无任何 contract/integration 使用（→ 确认是否已漂移并移除/合并）`)
         }
       }
     }

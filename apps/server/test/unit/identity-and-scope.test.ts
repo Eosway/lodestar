@@ -1,6 +1,6 @@
 import type { IncomingMessage } from 'node:http'
 
-import type { DataScopeEndpoint, DataScopeReport, UncoveredBinding } from '@eosway/lodestar-runtime'
+import type { DataScopeEndpoint, DataScopeReport, UncoveredBinding } from '@eosway/lodestar-capset'
 import { describe, expect, it } from 'vitest'
 
 import { IdentityError, createDevIdentityResolver, createHeaderIdentityResolver } from '../../src/identity.js'

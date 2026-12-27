@@ -10,7 +10,7 @@ const internalScope = '@eosway/'
 const semverPattern = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/
 const universalEntries = ['package/package.json', 'package/README.md', 'package/LICENSE', 'package/dist/index.js', 'package/dist/index.d.ts']
 const packageEntries = {
-  '@eosway/lodestar-runtime': ['package/dist/node/index.js', 'package/dist/node/index.d.ts'],
+  '@eosway/lodestar-capset': ['package/dist/node/index.js', 'package/dist/node/index.d.ts'],
 }
 
 function fail(message) {

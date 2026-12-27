@@ -6,7 +6,7 @@ import { DatabaseSync } from 'node:sqlite'
 
 import type { FastifyRequest } from 'fastify'
 import { afterEach, describe, expect, it } from 'vitest'
-import { ToolRegistry } from '@eosway/lodestar-runtime'
+import { ToolRegistry } from '@eosway/lodestar-capset'
 import { enableGovernance, openGovernedSqliteStore, openSqliteStore } from '@eosway/lodestar-persistence/sqlite'
 
 import { createGovernanceAssembly, type GovernanceAssembly } from '../../src/assembly/governance.js'

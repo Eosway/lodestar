@@ -16,6 +16,10 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./node": {
+      "types": "./dist/node/index.d.ts",
+      "import": "./dist/node/index.js"
     }
   },
   "files": [
@@ -27,11 +31,13 @@
     "release": "commit-and-tag-version --path . -t lodestar-capset@",
     "typecheck": "tsc -b --force",
     "sweep": "rimraf dist node_modules/.tmp",
-    "test:unit": "vitest run --project unit"
+    "test:unit": "vitest run --project unit",
+    "test:integration": "vitest run --project integration"
   },
   "dependencies": {
     "@eosway/lodestar-core": "workspace:*",
-    "@eosway/lodestar-spec": "workspace:*"
+    "@eosway/lodestar-spec": "workspace:*",
+    "ajv": "^8.20.0"
   },
   "devDependencies": {
     "@types/node": "catalog:",

@@ -1,8 +1,8 @@
 import Ajv2020 from 'ajv/dist/2020.js'
-import type { ToolManifest } from '@eosway/lodestar-capset'
+import type { ToolManifest } from '../../src/index.js'
 import { describe, expect, it } from 'vitest'
 
-import { compileInput } from '../../src/boot/capset/validators.js'
+import { compileInput } from '../../src/definitions/validators.js'
 
 const ajv = new Ajv2020({ allErrors: true, strict: false })
 const toolWith = (inputSchema: Record<string, unknown>): ToolManifest =>

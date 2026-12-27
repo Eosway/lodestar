@@ -9,7 +9,7 @@ import { DatabaseSync } from 'node:sqlite'
 
 import type { FastifyRequest } from 'fastify'
 import { createAssistantMessageEventStream } from '@earendil-works/pi-ai'
-import { loadCapset as loadCapsetFromDisk } from '@eosway/lodestar-runtime/node'
+import { loadCapset as loadCapsetFromDisk } from '@eosway/lodestar-capset/node'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   enableLifecycleGovernance,
@@ -747,10 +747,10 @@ function writeGovernedChildScript(path: string): void {
     "const repoRoot = resolve(serverDir, '../..')",
     "const packages = resolve(repoRoot, 'packages')",
     'const alias = {',
-    "  '@eosway/lodestar-runtime/node': resolve(packages, 'lodestar-runtime/src/node/index.ts'),",
     "  '@eosway/lodestar-runtime': resolve(packages, 'lodestar-runtime/src/index.ts'),",
     "  '@eosway/lodestar-spec': resolve(packages, 'lodestar-spec/src/index.ts'),",
     "  '@eosway/lodestar-core': resolve(packages, 'lodestar-core/src/index.ts'),",
+    "  '@eosway/lodestar-capset/node': resolve(packages, 'lodestar-capset/src/node/index.ts'),",
     "  '@eosway/lodestar-capset': resolve(packages, 'lodestar-capset/src/index.ts'),",
     "  '@eosway/lodestar-client': resolve(packages, 'lodestar-client/src/index.ts'),",
     '}',
@@ -2066,10 +2066,10 @@ describe('P01 normal startup governed dialogue', () => {
       let listenCalls = 0
       const loaded = await loadBootstrapWithLocalMocks(legacyModuleMocks(counts))
       local = loaded
-      const runtimeModule = await import('@eosway/lodestar-runtime')
+      const capsetModule = await import('@eosway/lodestar-capset')
       const minimalCapset = {
         manifest: { name: 'p01-minimal', version: '0.0.0' },
-        registry: new runtimeModule.ToolRegistry(),
+        registry: new capsetModule.ToolRegistry(),
         diagnostics: [],
       } as never
       const deps = {

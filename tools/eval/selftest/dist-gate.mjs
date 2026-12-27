@@ -11,7 +11,8 @@ export const REQUIRED_EVAL_DIST_FILES = Object.freeze([
   'apps/server/dist/main.js',
   'apps/server/dist/testing.js',
   'packages/lodestar-runtime/dist/index.js',
-  'packages/lodestar-runtime/dist/node/index.js',
+  'packages/lodestar-capset/dist/index.js',
+  'packages/lodestar-capset/dist/node/index.js',
   'packages/lodestar-spec/dist/index.js',
   'packages/lodestar-spec/dist/schemas/capset.schema.json',
   'packages/lodestar-spec/dist/schemas/tool.schema.json',
@@ -31,6 +32,9 @@ export function assertEvalDistReady({ root = REPO_ROOT } = {}) {
   if (needsBuild({ root })) stale.push('apps/server/dist/main.js')
   if (needsBuild({ root, entry: 'packages/lodestar-runtime/dist/index.js', srcDir: 'packages/lodestar-runtime/src' })) {
     stale.push('packages/lodestar-runtime/dist/index.js')
+  }
+  for (const relativePath of ['packages/lodestar-capset/dist/index.js', 'packages/lodestar-capset/dist/node/index.js']) {
+    if (needsBuild({ root, entry: relativePath, srcDir: 'packages/lodestar-capset/src' })) stale.push(relativePath)
   }
   if (needsBuild({ root, entry: 'packages/lodestar-spec/dist/index.js', srcDir: 'packages/lodestar-spec/src' })) {
     stale.push('packages/lodestar-spec/dist/index.js')

@@ -56,12 +56,12 @@
       "dir": "packages/lodestar-capset",
       "name": "@eosway/lodestar-capset",
       "projects": {
-        "unit": { "name": "unit", "include": ["test/unit/**/*.test.ts"], "exclude": [] }
+        "unit": { "name": "unit", "include": ["test/unit/**/*.test.ts"], "exclude": [] },
+        "integration": { "name": "integration", "include": ["test/integration/**/*.test.ts"], "exclude": [] }
       },
       "notApplicable": {
         "contractSource": "无独立 contract 测试；SDK 类型正/负例随 capset.test.ts 在 tsc 测试项目生效",
         "contractArtifact": "无构建产物契约",
-        "integration": "无 I/O/装配",
         "examples": "无 examples"
       }
     },

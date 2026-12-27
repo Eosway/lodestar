@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest'
 
-import type { Binding, ToolManifest } from '@eosway/lodestar-capset'
+import { ToolRegistry, type Binding, type ToolManifest } from '@eosway/lodestar-capset'
 
-import { MemoryAuditSink, ToolRegistry, runTool, type RuntimeContext } from '../../src/index.js'
+import { MemoryAuditSink, runTool, type RuntimeContext } from '../../src/index.js'
 
 const base = {
   name: 'alarm.query',

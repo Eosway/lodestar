@@ -16,10 +16,6 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
-    },
-    "./node": {
-      "types": "./dist/node/index.d.ts",
-      "import": "./dist/node/index.js"
     }
   },
   "files": [
@@ -41,11 +37,11 @@
     "@earendil-works/pi-ai": "1.10.0",
     "@eosway/lodestar-core": "workspace:*",
     "@eosway/lodestar-capset": "workspace:*",
-    "@eosway/lodestar-spec": "workspace:*",
-    "ajv": "^8.20.0"
+    "@eosway/lodestar-spec": "workspace:*"
   },
   "devDependencies": {
     "@types/node": "catalog:",
+    "ajv": "^8.20.0",
     "tsdown": "catalog:",
     "typescript": "catalog:",
     "vitest": "catalog:"

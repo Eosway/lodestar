@@ -1,12 +1,12 @@
 import { defineConfig } from 'tsdown'
 
 export default defineConfig({
-  entry: ['src/index.ts', 'src/node/index.ts'],
+  entry: ['src/index.ts'],
   clean: true,
   dts: true,
   format: 'esm',
   platform: 'neutral',
-  // node 子路径的包加载只在 Node 运行，显式声明避免 neutral 平台把内置模块当成未解析依赖
+  // 运行时仍包含仅 Node 使用的加密/缓冲模块，neutral 平台显式声明内置模块为外部依赖
   deps: { neverBundle: [/^node:/] },
   fixedExtension: false,
 })

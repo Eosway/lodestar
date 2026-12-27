@@ -49,7 +49,12 @@ test('eval package is private ESM with only P1b workspace dependencies and no re
   assert.equal(pkg.private, true)
   assert.equal(pkg.type, 'module')
   assert.equal(pkg.scripts, undefined)
-  assert.deepEqual(Object.keys(pkg.dependencies ?? {}).sort(), ['@eosway/lodestar-runtime', '@eosway/lodestar-server', '@eosway/lodestar-spec'])
+  assert.deepEqual(Object.keys(pkg.dependencies ?? {}).sort(), [
+    '@eosway/lodestar-capset',
+    '@eosway/lodestar-runtime',
+    '@eosway/lodestar-server',
+    '@eosway/lodestar-spec',
+  ])
   for (const specifier of Object.values(pkg.dependencies ?? {})) assert.equal(specifier, 'workspace:*')
   for (const field of ['devDependencies', 'peerDependencies', 'optionalDependencies']) {
     assert.equal(pkg[field], undefined, `${field} must stay empty`)
@@ -121,7 +126,7 @@ test('layer dependency matrix allows only the documented directions', () => {
     ['tools/eval/evidence/a.mjs', "import { helper } from '../domain/helper.mjs'\n"],
     ['tools/eval/evidence/a.mjs', "import { writeFile } from 'node:fs/promises'\n"],
     ['tools/eval/adapters/a.mjs', "export { startInProcessRuntime } from '@eosway/lodestar-server/testing'\n"],
-    ['tools/eval/adapters/a.mjs', "import { loadCapset } from '@eosway/lodestar-runtime/node'\n"],
+    ['tools/eval/adapters/a.mjs', "import { loadCapset } from '@eosway/lodestar-capset/node'\n"],
     ['tools/eval/adapters/a.mjs', "import { schema } from '@eosway/lodestar-spec/schemas/capset.schema.json'\n"],
     ['tools/eval/adapters/a.mjs', "import { run } from './product-runtime.mjs'\n"],
     ['tools/eval/cli/a.mjs', "import { parse } from './parser.mjs'\n"],

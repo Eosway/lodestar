@@ -1,8 +1,7 @@
-import type { Binding, ToolManifest } from '@eosway/lodestar-capset'
+import { CapsetLoadError, ToolRegistry, compileCapset, type Binding, type CapsetFiles, type RegisteredTool, type ToolManifest } from '@eosway/lodestar-capset'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { MemoryAuditSink, ToolRegistry, type RegisteredTool, type RuntimeContext } from '../../src/index.js'
-import { CapsetLoadError, compileCapset, type CapsetFiles } from '../../src/boot/capset/index.js'
+import { MemoryAuditSink, type RuntimeContext } from '../../src/index.js'
 import { buildRequest } from '../../src/exec/request.js'
 import { verify } from '../../src/exec/verify.js'
 import { createFetchTransport } from '../../src/transport-fetch.js'

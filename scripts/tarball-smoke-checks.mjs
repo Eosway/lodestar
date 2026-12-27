@@ -20,6 +20,7 @@ const check = async (name, run) => {
 const spec = await import('@eosway/lodestar-spec')
 const core = await import('@eosway/lodestar-core')
 const capset = await import('@eosway/lodestar-capset')
+const capsetNode = await import('@eosway/lodestar-capset/node')
 const client = await import('@eosway/lodestar-client')
 const contract = await import('@eosway/lodestar-client/contract')
 const vue = await import('@eosway/lodestar-vue')
@@ -81,6 +82,11 @@ await check('capset: 定义工具的三件套存在', () => {
   }
 })
 
+await check('capset: ToolRegistry 与 /node 文件加载入口存在', () => {
+  assert.equal(typeof capset.ToolRegistry, 'function', 'capset 根缺少 ToolRegistry')
+  assert.equal(typeof capsetNode.loadCapset, 'function', 'capset/node 缺少 loadCapset')
+})
+
 await check('client: 主入口与 /contract 子路径都解析得开', () => {
   assert.equal(typeof client.createLodestarClient, 'function')
   // `/contract` 是给封装层的第二入口：能解析本身就是 rc.3 那次
@@ -136,7 +142,7 @@ await check('runtime: 一次只读调用走完治理链并落审计', async () =
     },
   }
 
-  const registry = new runtime.ToolRegistry().register({ manifest, binding })
+  const registry = new capset.ToolRegistry().register({ manifest, binding })
   const audit = new runtime.MemoryAuditSink()
 
   const result = await runtime.runTool(
@@ -160,7 +166,7 @@ await check('runtime: 一次只读调用走完治理链并落审计', async () =
 
 await check('runtime: 未登记的工具被拒且没有出站', async () => {
   const calls = []
-  const registry = new runtime.ToolRegistry()
+  const registry = new capset.ToolRegistry()
   const audit = new runtime.MemoryAuditSink()
   const result = await runtime.runTool(
     {
@@ -182,6 +188,22 @@ await check('runtime: 未登记的工具被拒且没有出站', async () => {
   assert.equal(result.code, 'NOT_FOUND')
   assert.equal(calls.length, 0, '被拒的调用仍然出站了')
   assert.equal(audit.all().length, 1, '被拒的调用也应该留审计')
+})
+
+await check('runtime: 旧 Capset 编译/校验/加载导出与 /node 入口已退场', async () => {
+  for (const name of [
+    'CapsetLoadError',
+    'ToolRegistry',
+    'bindingLabel',
+    'compileCapset',
+    'compileIndex',
+    'dataScopeReport',
+    'endpointLabel',
+    'validateManifest',
+  ]) {
+    assert.equal(name in runtime, false, `runtime 根不应再导出 ${name}`)
+  }
+  await assert.rejects(import('@eosway/lodestar-runtime/node'), (error) => error?.code === 'ERR_PACKAGE_PATH_NOT_EXPORTED')
 })
 
 process.stdout.write(`${results.join('\n')}\n`)

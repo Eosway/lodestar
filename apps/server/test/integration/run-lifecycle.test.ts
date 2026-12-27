@@ -4,8 +4,8 @@ import { join } from 'node:path'
 
 import type { StreamFn } from '@earendil-works/pi-agent-core'
 import { createAssistantMessageEventStream, type Api, type AssistantMessage, type Model } from '@earendil-works/pi-ai'
-import type { Binding, ToolManifest } from '@eosway/lodestar-capset'
-import { ToolRegistry, type RegisteredTool, type SessionEntry, type Transport } from '@eosway/lodestar-runtime'
+import { ToolRegistry, type Binding, type RegisteredTool, type ToolManifest } from '@eosway/lodestar-capset'
+import type { SessionEntry, Transport } from '@eosway/lodestar-runtime'
 import { afterEach, describe, expect, it } from 'vitest'
 
 import type { RequestIdentity } from '../../src/identity.js'

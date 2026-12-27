@@ -1,4 +1,4 @@
-import { defineBinding, defineTool, type ToolManifest } from '@eosway/lodestar-capset'
+import { ToolRegistry, defineBinding, defineTool, type ToolManifest } from '@eosway/lodestar-capset'
 import { describe, expect, it } from 'vitest'
 
 import {
@@ -6,7 +6,6 @@ import {
   PathParamMissError,
   REDACT_MAX_BYTES,
   SUMMARY_MAX_KEYS,
-  ToolRegistry,
   fillPath,
   placeholdersOf,
   redact,

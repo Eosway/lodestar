@@ -1,5 +1,4 @@
-import type { RegisteredTool } from '@eosway/lodestar-runtime'
-import { ToolRegistry } from '@eosway/lodestar-runtime'
+import { ToolRegistry, type RegisteredTool } from '@eosway/lodestar-capset'
 import { describe, expect, it, vi } from 'vitest'
 
 import { applyWriteToolSwitch, wireWriteTools } from '../../../src/write-tools.js'

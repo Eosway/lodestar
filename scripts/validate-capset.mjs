@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { loadCapset } from '../packages/lodestar-runtime/dist/node/index.js'
+import { loadCapset } from '../packages/lodestar-capset/dist/node/index.js'
 
 const repositoryRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const schemasDirectory = path.join(repositoryRoot, 'packages/lodestar-spec/src/schemas')
