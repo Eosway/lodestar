@@ -14024,15 +14024,25 @@ describe('A04-4 authorization finalization persistence', () => {
     const runId = await admit(store, 'cmd_a044_none')
     const before = await store.lifecycle.readLifecycleRunState({ scope, runId: runId as never })
     if (!before.ok) throw new Error(before.failure.message)
+    expect(before.value.admissionSequence).toBeDefined()
+    expect(before.value.queueHeadRunId).toBe(runId)
     const finalized = await store.lifecycle.finalizeAuthorization!({
       scope,
       runId: runId as never,
       now: 2_000,
       expectedProgress: { checkpointRevision: before.value.checkpointRevision, eventSequence: before.value.eventSequence },
       ownerEpoch: before.value.ownerEpoch ?? 0,
-      pendingStep: 'model.request',
       round: null,
       trigger: 'revoked',
+      proofRef: 'proof_a044_none',
+      proofValidUntil: 10_000,
+      noRound: {
+        disposition: 'queued',
+        admissionSequence: before.value.admissionSequence!,
+        queueHeadRunId: before.value.queueHeadRunId ?? null,
+        ownerEpoch: 0,
+        openWaitCount: 0,
+      },
     })
     if (!finalized.ok) throw new Error(finalized.failure.message)
     expect(finalized.value.kind).toBe('finalized')
@@ -14123,6 +14133,8 @@ describe('A04-4 authorization finalization persistence', () => {
       pendingStep: 'model.request',
       round: { roundId: blocked.value.id, revision: 1, deadline: 90_000 },
       trigger: 'revoked',
+      proofRef: 'proof_a044_round',
+      proofValidUntil: 10_000,
     })
     if (!finalized.ok) throw new Error(finalized.failure.message)
     expect(finalized.value.kind).toBe('finalized')
@@ -14170,6 +14182,479 @@ describe('A04-4 authorization finalization persistence', () => {
     } finally {
       db.close()
     }
+    const reopened = openLifecycleGovernedSqliteStore(path)
+    reopened.close()
+  })
+})
+
+describe('A04-4 D4-1 no-round transaction validation', () => {
+  it('requires noRound and a valid revocation proof with zero persistence side effects', async () => {
+    const path = tempDbPath('a044-required')
+    seedLifecycle(path)
+    const store = openLifecycleGovernedSqliteStore(path)
+    const runId = await admit(store, 'cmd_a044_required')
+    const stateResult = await store.lifecycle.readLifecycleRunState({ scope, runId: runId as never })
+    if (!stateResult.ok) throw new Error(stateResult.failure.message)
+    const state = stateResult.value
+    const noRound = {
+      disposition: 'queued' as const,
+      admissionSequence: state.admissionSequence!,
+      queueHeadRunId: state.queueHeadRunId ?? null,
+      ownerEpoch: 0,
+      openWaitCount: 0,
+    }
+    const base = {
+      scope,
+      runId: runId as never,
+      now: 2_000,
+      expectedProgress: { checkpointRevision: state.checkpointRevision, eventSequence: state.eventSequence },
+      ownerEpoch: 0,
+      round: null,
+      trigger: 'revoked' as const,
+    }
+    const before = fullDbDump(path)
+    const missingNoRound = await store.lifecycle.finalizeAuthorization!({
+      ...base,
+      proofRef: 'proof_required',
+      proofValidUntil: 10_000,
+    })
+    expect(missingNoRound.ok).toBe(false)
+    expect(fullDbDump(path)).toBe(before)
+    const missingProof = await store.lifecycle.finalizeAuthorization!({ ...base, noRound })
+    expect(missingProof.ok).toBe(false)
+    expect(fullDbDump(path)).toBe(before)
+    const missingValidUntil = await store.lifecycle.finalizeAuthorization!({ ...base, noRound, proofRef: 'proof_required' })
+    expect(missingValidUntil.ok).toBe(false)
+    expect(fullDbDump(path)).toBe(before)
+    const expiredProof = await store.lifecycle.finalizeAuthorization!({
+      ...base,
+      noRound,
+      proofRef: 'proof_required',
+      proofValidUntil: 2_000,
+    })
+    expect(expiredProof.ok).toBe(true)
+    if (expiredProof.ok) expect(expiredProof.value.kind).toBe('stale')
+    expect(fullDbDump(path)).toBe(before)
+    const wrongQueue = await store.lifecycle.finalizeAuthorization!({
+      ...base,
+      noRound: { ...noRound, queueHeadRunId: 'run_other' },
+      proofRef: 'proof_required',
+      proofValidUntil: 10_000,
+    })
+    expect(wrongQueue.ok).toBe(true)
+    if (wrongQueue.ok) expect(wrongQueue.value.kind).toBe('stale')
+    expect(fullDbDump(path)).toBe(before)
+    const claimed = await store.lifecycle.claimRun({
+      scope,
+      commandId: 'cmd_a044_required_claim' as never,
+      runId: runId as never,
+      expectedCheckpointRevision: state.checkpointRevision,
+      owner: { instanceId: 'active_owner', epoch: 1 },
+      now: 2_500,
+    })
+    if (!claimed.ok) throw new Error(claimed.failure.message)
+    const afterClaim = fullDbDump(path)
+    const activeOwner = await store.lifecycle.finalizeAuthorization!({
+      ...base,
+      noRound,
+      proofRef: 'proof_required',
+      proofValidUntil: 10_000,
+    })
+    expect(activeOwner.ok).toBe(true)
+    if (activeOwner.ok) expect(activeOwner.value.kind).toBe('owner-active')
+    expect(fullDbDump(path)).toBe(afterClaim)
+    store.close()
+    const db = new DatabaseSync(path, { readOnly: true })
+    try {
+      expect(db.prepare('SELECT owner_instance, owner_epoch FROM runtime_lifecycle_runs WHERE run_id = ?').get(runId)).toEqual({
+        owner_instance: 'active_owner',
+        owner_epoch: 1,
+      })
+      expect(db.prepare('SELECT COUNT(*) AS n FROM runtime_lifecycle_terminals WHERE run_id = ?').get(runId)).toEqual({ n: 0 })
+    } finally {
+      db.close()
+    }
+  })
+
+  type ReturnedBranch = 'model.request' | 'wait.resolve' | 'operation.execute' | 'operation.reconcile' | 'turn.commit'
+
+  async function prepareReturnedBranch(prefix: string, branch: ReturnedBranch) {
+    const path = tempDbPath(prefix)
+    seedLifecycle(path)
+    let store = openLifecycleGovernedSqliteStore(path)
+    const runId = await admit(store, `cmd_admit_${prefix}`)
+    const lifecycle = store.lifecycle!
+    const claimed = await lifecycle.claimRun({
+      scope,
+      commandId: `cmd_claim_${prefix}` as never,
+      runId: runId as never,
+      expectedCheckpointRevision: 1,
+      owner,
+      now: 2_000,
+    })
+    if (!claimed.ok) throw new Error(claimed.failure.message)
+    let checkpoint = claimed.value.progress.checkpointRevision
+    if (branch !== 'model.request') {
+      const planned = await lifecycle.recordBatchPlan({
+        scope,
+        commandId: `cmd_plan_${prefix}` as never,
+        runId: runId as never,
+        owner,
+        expectedCheckpointRevision: checkpoint,
+        now: 2_001,
+        batchId: `batch_${prefix}`,
+        assistantEntryId: `entry_${prefix}`,
+        assistantText: 'returned branch',
+        capsetRef: 'lifecycle',
+        plannedAt: 2_001,
+        calls: [
+          {
+            toolCallId: `call_${prefix}`,
+            operationId: `op_${prefix}` as never,
+            toolName: branch === 'wait.resolve' ? 'orders.read' : 'orders.write',
+            toolKind: branch === 'wait.resolve' ? 'business.query' : 'business.command',
+            riskLevel: branch === 'wait.resolve' ? 'R1' : 'R2',
+            inputRevision: 1,
+            evidenceRule: { kind: 'operation-result' },
+            argsSummary: '{}',
+            argsDigest: 'b'.repeat(64),
+            executionArgs: '{"id":"1"}',
+            capabilityRef: 'cap.read',
+            capabilityRevision: '1' as never,
+            bindingRevision: 'binding-1',
+            actualAction: 'read',
+            actualTarget: 'orders/1',
+            wait:
+              branch === 'wait.resolve'
+                ? {
+                    waitId: `wait_${prefix}` as never,
+                    operationId: `op_${prefix}` as never,
+                    kind: 'input' as const,
+                    inputRevision: 1,
+                    deadline: 90_000,
+                    form: { missing: ['name'], fields: [] },
+                  }
+                : null,
+          },
+        ],
+        initialWait: null,
+      })
+      if (!planned.ok) throw new Error(planned.failure.message)
+      checkpoint = planned.value.progress.checkpointRevision
+      if (branch === 'turn.commit') {
+        const recorded = await lifecycle.recordOrdinaryResult({
+          scope,
+          commandId: `cmd_result_${prefix}` as never,
+          runId: runId as never,
+          owner,
+          expectedCheckpointRevision: checkpoint,
+          nextProgress: { checkpointRevision: checkpoint + 1, eventSequence: 0 },
+          operationId: `op_${prefix}` as never,
+          attemptId: `attempt_${prefix}`,
+          batchId: `batch_${prefix}` as never,
+          batchAutoAllowed: true,
+          resultDigest: 'c'.repeat(64),
+          conclusion: 'succeeded',
+          resultText: 'ok',
+          isError: false,
+          truncated: false,
+          inputRevision: 1,
+          capabilityRevision: '1' as never,
+          bindingRevision: 'binding-1',
+          now: 2_500,
+        })
+        if (!recorded.ok) throw new Error(recorded.failure.message)
+        checkpoint += 1
+      }
+    }
+    const released = await lifecycle.releaseRun({
+      scope,
+      commandId: `cmd_release_${prefix}` as never,
+      runId: runId as never,
+      expectedCheckpointRevision: checkpoint,
+      owner,
+      now: 3_000,
+    })
+    if (!released.ok) throw new Error(released.failure.message)
+    store.close()
+    if (branch === 'operation.reconcile') {
+      const db = new DatabaseSync(path)
+      try {
+        db.prepare("UPDATE runtime_operations SET status = 'dispatching' WHERE id = ?").run(`op_${prefix}`)
+      } finally {
+        db.close()
+      }
+    }
+    store = openLifecycleGovernedSqliteStore(path)
+    const stateResult = await store.lifecycle.readLifecycleRunState({ scope, runId: runId as never })
+    if (!stateResult.ok) throw new Error(stateResult.failure.message)
+    const state = stateResult.value
+    expect(state.admissionSequence).toBeDefined()
+    expect(state.queueHeadRunId).toBe(runId)
+    expect(state.ownerEpoch).toBe(1)
+    expect(state.startedAt).toEqual(expect.any(String))
+    const noRound = {
+      disposition: 'returned' as const,
+      admissionSequence: state.admissionSequence!,
+      queueHeadRunId: state.queueHeadRunId ?? null,
+      ownerEpoch: state.ownerEpoch!,
+      startedAt: state.startedAt!,
+      openWaitCount: state.openWaits.length,
+      pendingStep: branch,
+    }
+    return { path, store, runId, state, noRound }
+  }
+
+  it('derives returned pendingStep from batch/call/operation/wait facts for all five branches and rejects tampering', async () => {
+    for (const branch of ['model.request', 'wait.resolve', 'operation.execute', 'operation.reconcile', 'turn.commit'] as const) {
+      const prepared = await prepareReturnedBranch(`d41-${branch.replace('.', '-')}`, branch)
+      const { path, store, runId, state, noRound } = prepared
+      const base = {
+        scope,
+        runId: runId as never,
+        now: 4_000,
+        expectedProgress: { checkpointRevision: state.checkpointRevision, eventSequence: state.eventSequence },
+        ownerEpoch: state.ownerEpoch!,
+        pendingStep: branch,
+        round: null,
+        trigger: 'revoked' as const,
+        proofRef: `proof_${branch}`,
+        proofValidUntil: 10_000,
+      }
+      const before = fullDbDump(path)
+      const tamperedStart = await store.lifecycle.finalizeAuthorization!({
+        ...base,
+        noRound: { ...noRound, startedAt: '1970-01-01T00:00:00.000Z' },
+      })
+      expect(tamperedStart.ok).toBe(true)
+      if (tamperedStart.ok) expect(tamperedStart.value.kind).toBe('stale')
+      expect(fullDbDump(path)).toBe(before)
+      const wrongStep = branch === 'model.request' ? 'turn.commit' : 'model.request'
+      const tampered = await store.lifecycle.finalizeAuthorization!({
+        ...base,
+        pendingStep: wrongStep,
+        noRound: { ...noRound, pendingStep: wrongStep },
+      })
+      expect(tampered.ok).toBe(true)
+      if (tampered.ok) expect(tampered.value.kind).toBe('stale')
+      expect(fullDbDump(path)).toBe(before)
+      if (branch !== 'model.request') {
+        expect(state.startedAt).toBeDefined()
+        expect(noRound.pendingStep).toBe(branch)
+      }
+      const finalized = await store.lifecycle.finalizeAuthorization!({ ...base, noRound })
+      if (!finalized.ok) throw new Error(finalized.failure.message)
+      expect(finalized.value.kind).toBe('finalized')
+      if (finalized.value.kind !== 'finalized') {
+        store.close()
+        continue
+      }
+      expect(finalized.value.failureCode).toBe(branch === 'operation.reconcile' ? 'OPERATION_OUTCOME_UNKNOWN' : 'AUTHORIZATION_REVOKED')
+      expect(finalized.value.failureCode).not.toBe('AUTHORIZATION_TIMEOUT')
+      store.close()
+      const db = new DatabaseSync(path, { readOnly: true })
+      try {
+        expect(db.prepare('SELECT owner_instance, owner_epoch FROM runtime_lifecycle_runs WHERE run_id = ?').get(runId)).toEqual({
+          owner_instance: null,
+          owner_epoch: 1,
+        })
+        expect(db.prepare('SELECT COUNT(*) AS n FROM runtime_lifecycle_terminals WHERE run_id = ?').get(runId)).toEqual({ n: 1 })
+        expect(db.prepare("SELECT COUNT(*) AS n FROM runtime_events WHERE run_id = ? AND type = 'run.finished'").get(runId)).toEqual({ n: 1 })
+        expect(db.prepare('SELECT COUNT(*) AS n FROM runtime_lifecycle_authorization_rounds WHERE run_id = ?').get(runId)).toEqual({ n: 0 })
+        expect(db.prepare('SELECT COUNT(*) AS n FROM runtime_authorization_blocks WHERE run_id = ?').get(runId)).toEqual({ n: 0 })
+        const audits = db.prepare('SELECT audit_id, kind, reason FROM runtime_lifecycle_run_audit WHERE run_id = ?').all(runId) as Array<
+          Record<string, unknown>
+        >
+        const revokedAudit = audits.filter((audit) => audit.kind === 'run.finalized')
+        expect(revokedAudit).toHaveLength(1)
+        expect(revokedAudit[0]).toMatchObject({ kind: 'run.finalized', reason: 'revoked' })
+        const receipt = db.prepare("SELECT result_json FROM runtime_lifecycle_receipts WHERE run_id = ? AND kind = 'run.finalize'").get(runId) as {
+          result_json: string
+        }
+        expect((JSON.parse(receipt.result_json) as { revocationAuditId?: string }).revocationAuditId).toBe(revokedAudit[0]!.audit_id)
+      } finally {
+        db.close()
+      }
+      const reopened = openLifecycleGovernedSqliteStore(path)
+      reopened.close()
+    }
+  })
+
+  it('invalidates an old no-round proof when cancel or a new round wins first with zero old writes', async () => {
+    const cancelPath = tempDbPath('d41-cancel-race')
+    seedLifecycle(cancelPath)
+    const cancelStore = openLifecycleGovernedSqliteStore(cancelPath)
+    const cancelRun = await admit(cancelStore, 'cmd_d41_cancel_race')
+    const queuedResult = await cancelStore.lifecycle.readLifecycleRunState({ scope, runId: cancelRun as never })
+    if (!queuedResult.ok) throw new Error(queuedResult.failure.message)
+    const queued = queuedResult.value
+    const oldNoRound = {
+      disposition: 'queued' as const,
+      admissionSequence: queued.admissionSequence!,
+      queueHeadRunId: queued.queueHeadRunId ?? null,
+      ownerEpoch: 0,
+      openWaitCount: 0,
+    }
+    const cancelled = await cancelStore.lifecycle.recordCancellation({
+      scope,
+      commandId: 'cmd_d41_cancel_race_cancel' as never,
+      runId: cancelRun as never,
+      expectedCheckpointRevision: queued.checkpointRevision,
+      reason: 'cancel-race',
+      now: 2_000,
+      audit: {
+        action: 'run.cancel',
+        actorId: scope.subjectId,
+        at: 2_000,
+        source: 'subject',
+        reason: 'cancel-race',
+        kind: 'run.cancelled',
+      },
+    })
+    expect(cancelled.ok).toBe(true)
+    const afterCancel = fullDbDump(cancelPath)
+    const staleOnCancel = await cancelStore.lifecycle.finalizeAuthorization!({
+      scope,
+      runId: cancelRun as never,
+      now: 2_500,
+      expectedProgress: { checkpointRevision: queued.checkpointRevision, eventSequence: queued.eventSequence },
+      ownerEpoch: 0,
+      round: null,
+      trigger: 'revoked',
+      proofRef: 'proof_old_before_cancel',
+      proofValidUntil: 10_000,
+      noRound: oldNoRound,
+    })
+    expect(staleOnCancel.ok).toBe(true)
+    if (staleOnCancel.ok) expect(staleOnCancel.value.kind).toBe('cancelled-pending')
+    expect(fullDbDump(cancelPath)).toBe(afterCancel)
+    cancelStore.close()
+
+    const roundPath = tempDbPath('d41-round-race')
+    seedLifecycle(roundPath)
+    const roundStore = openLifecycleGovernedSqliteStore(roundPath)
+    const roundRun = await admit(roundStore, 'cmd_d41_round_race')
+    const initialResult = await roundStore.lifecycle.readLifecycleRunState({ scope, runId: roundRun as never })
+    if (!initialResult.ok) throw new Error(initialResult.failure.message)
+    const initial = initialResult.value
+    const blocked = await roundStore.lifecycle.recordAuthorizationBlock({
+      scope,
+      commandId: 'cmd_d41_round_race_block' as never,
+      runId: roundRun as never,
+      expectedRound: null,
+      expectedProgress: { checkpointRevision: initial.checkpointRevision, pendingStep: 'model.request' },
+      blockedAt: 1_100,
+      deadline: 90_000,
+      reason: 'authority-unavailable',
+      audit: {
+        action: 'authorization.block',
+        actorId: scope.subjectId,
+        at: 1_100,
+        source: 'system',
+        reason: 'authority-unavailable',
+        kind: 'authorization.blocked',
+      },
+    })
+    if (!blocked.ok) throw new Error(blocked.failure.message)
+    const blockedStateResult = await roundStore.lifecycle.readLifecycleRunState({ scope, runId: roundRun as never })
+    if (!blockedStateResult.ok) throw new Error(blockedStateResult.failure.message)
+    const blockedState = blockedStateResult.value
+    const beforeOldRoundProof = fullDbDump(roundPath)
+    const staleOnRound = await roundStore.lifecycle.finalizeAuthorization!({
+      scope,
+      runId: roundRun as never,
+      now: 2_000,
+      expectedProgress: { checkpointRevision: blockedState.checkpointRevision, eventSequence: blockedState.eventSequence },
+      ownerEpoch: 0,
+      round: null,
+      trigger: 'revoked',
+      proofRef: 'proof_old_before_round',
+      proofValidUntil: 10_000,
+      noRound: {
+        disposition: 'queued',
+        admissionSequence: blockedState.admissionSequence!,
+        queueHeadRunId: blockedState.queueHeadRunId ?? null,
+        ownerEpoch: 0,
+        openWaitCount: 0,
+      },
+    })
+    expect(staleOnRound.ok).toBe(true)
+    if (staleOnRound.ok) expect(staleOnRound.value).toMatchObject({ kind: 'stale', reason: 'open-round' })
+    expect(fullDbDump(roundPath)).toBe(beforeOldRoundProof)
+    const roundWinner = await roundStore.lifecycle.finalizeAuthorization!({
+      scope,
+      runId: roundRun as never,
+      now: 2_100,
+      expectedProgress: { checkpointRevision: blockedState.checkpointRevision, eventSequence: blockedState.eventSequence },
+      ownerEpoch: 0,
+      pendingStep: 'model.request',
+      round: { roundId: blocked.value.id, revision: 1, deadline: 90_000 },
+      trigger: 'revoked',
+      proofRef: 'proof_new_round',
+      proofValidUntil: 10_000,
+    })
+    expect(roundWinner.ok).toBe(true)
+    if (roundWinner.ok) expect(roundWinner.value.kind).toBe('finalized')
+    const afterWinner = fullDbDump(roundPath)
+    const duplicate = await roundStore.lifecycle.finalizeAuthorization!({
+      scope,
+      runId: roundRun as never,
+      now: 2_200,
+      expectedProgress: { checkpointRevision: blockedState.checkpointRevision, eventSequence: blockedState.eventSequence },
+      ownerEpoch: 0,
+      pendingStep: 'model.request',
+      round: { roundId: blocked.value.id, revision: 1, deadline: 90_000 },
+      trigger: 'revoked',
+      proofRef: 'proof_new_round_again',
+      proofValidUntil: 10_000,
+    })
+    expect(duplicate.ok).toBe(true)
+    if (duplicate.ok) expect(duplicate.value.kind).toBe('already-terminal')
+    expect(fullDbDump(roundPath)).toBe(afterWinner)
+    roundStore.close()
+    const db = new DatabaseSync(roundPath, { readOnly: true })
+    try {
+      expect(db.prepare('SELECT COUNT(*) AS n FROM runtime_lifecycle_terminals WHERE run_id = ?').get(roundRun)).toEqual({ n: 1 })
+      expect(db.prepare("SELECT COUNT(*) AS n FROM runtime_lifecycle_receipts WHERE run_id = ? AND kind = 'run.finalize'").get(roundRun)).toEqual({ n: 1 })
+      const audits = db.prepare('SELECT kind, reason FROM runtime_lifecycle_run_audit WHERE run_id = ?').all(roundRun) as Array<Record<string, unknown>>
+      expect(audits.filter((audit) => audit.kind === 'run.finalized')).toHaveLength(1)
+      expect(audits.filter((audit) => audit.kind === 'authorization.revoked')).toHaveLength(1)
+    } finally {
+      db.close()
+    }
+    const reopened = openLifecycleGovernedSqliteStore(roundPath)
+    reopened.close()
+  })
+
+  it('rejects batch/operation drift against an old returned proof with zero writes', async () => {
+    const prepared = await prepareReturnedBranch('d41-drift', 'operation.execute')
+    const { path, store, runId, state, noRound } = prepared
+    const beforeDrift = fullDbDump(path)
+    const db = new DatabaseSync(path)
+    try {
+      db.prepare("UPDATE runtime_operations SET status = 'dispatching' WHERE id = 'op_d41-drift'").run()
+    } finally {
+      db.close()
+    }
+    const afterDrift = fullDbDump(path)
+    expect(afterDrift).not.toBe(beforeDrift)
+    const stale = await store.lifecycle.finalizeAuthorization!({
+      scope,
+      runId: runId as never,
+      now: 4_000,
+      expectedProgress: { checkpointRevision: state.checkpointRevision, eventSequence: state.eventSequence },
+      ownerEpoch: state.ownerEpoch!,
+      pendingStep: 'operation.execute',
+      round: null,
+      trigger: 'revoked',
+      proofRef: 'proof_old_position',
+      proofValidUntil: 10_000,
+      noRound,
+    })
+    expect(stale.ok).toBe(true)
+    if (stale.ok) expect(stale.value.kind).toBe('stale')
+    expect(fullDbDump(path)).toBe(afterDrift)
+    store.close()
     const reopened = openLifecycleGovernedSqliteStore(path)
     reopened.close()
   })

@@ -1035,17 +1035,18 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
       }
     }
     if (state.startedAt === undefined) return undefined
-    const pendingCall = state.calls.find((call) => call.conclusion === undefined)
-    const pendingStep =
-      state.batch !== undefined && !state.batch.committed
-        ? pendingCall === undefined
-          ? 'turn.commit'
-          : pendingCall.operationStatus === 'dispatching'
-            ? 'operation.reconcile'
-            : 'operation.execute'
-        : state.openWaits.length > 0
-          ? 'wait.resolve'
-          : 'model.request'
+    const pendingStep = ((): string | undefined => {
+      if (state.openWaits.length > 0) return 'wait.resolve'
+      if (state.batch !== undefined && !state.batch.committed) {
+        const pendingCall = state.calls.find((call) => call.conclusion === undefined)
+        if (pendingCall === undefined) return 'turn.commit'
+        if (pendingCall.operationStatus === 'dispatching') return 'operation.reconcile'
+        if (pendingCall.operationStatus === 'ready') return 'operation.execute'
+        return undefined
+      }
+      return 'model.request'
+    })()
+    if (pendingStep === undefined) return undefined
     return {
       disposition: 'returned',
       admissionSequence: state.admissionSequence,
@@ -1090,7 +1091,7 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
     return decision.startedAt === candidate.startedAt && decision.openWaitCount === candidate.openWaitCount && decision.pendingStep === candidate.pendingStep
   }
 
-  async function settleNoRoundAuthorization(scope: TrustedScope, runId: RunId): Promise<'continue' | 'stop'> {
+  async function settleNoRoundAuthorization(scope: TrustedScope, runId: RunId): Promise<'continue' | 'finalized' | 'relocate' | 'stop'> {
     if (closed || shutdown.signal.aborted) return 'stop'
     if (deps.executionAuthority === undefined) return 'continue'
     if (typeof deps.lifecycle.finalizeAuthorization !== 'function') return 'stop'
@@ -1146,10 +1147,17 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
         ...(candidate.pendingStep === undefined ? {} : { pendingStep: candidate.pendingStep }),
       },
     })
-    if (finalized.ok && finalized.value.kind === 'finalized') {
-      activeOwners.delete(runId)
-      activeOwnerScopes.delete(runId)
-      authorization.closeRunContexts(scope, runId)
+    if (finalized.ok) {
+      if (finalized.value.kind === 'finalized') {
+        activeOwners.delete(runId)
+        activeOwnerScopes.delete(runId)
+        authorization.closeRunContexts(scope, runId)
+        return 'finalized'
+      }
+      if (finalized.value.kind === 'already-terminal') return 'stop'
+      if (finalized.value.kind === 'cancelled-pending' || finalized.value.kind === 'owner-active' || finalized.value.kind === 'stale') {
+        return 'relocate'
+      }
     }
     return 'stop'
   }
@@ -1325,6 +1333,7 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
 
   async function driveInner(scope: TrustedScope, runId: RunId, providedCtx?: TrustedResourceRequest): Promise<void> {
     const hostCtx = providedCtx ?? internalHostContext(scope, () => !closed)
+    let noRoundRelocations = 0
     for (let cycle = 0; cycle < 8; cycle += 1) {
       if (closed || !hostCtx.isCurrent()) return
       let state = await readState(scope, runId)
@@ -1358,8 +1367,13 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
       }
       if (state.owner === undefined && state.openRound === undefined) {
         const settled = await settleNoRoundAuthorization(scope, runId)
-        if (settled === 'stop') return
+        if (settled === 'stop' || settled === 'finalized') return
         if (closed || shutdown.signal.aborted) return
+        if (settled === 'relocate') {
+          if (noRoundRelocations >= 2) return
+          noRoundRelocations += 1
+          continue
+        }
         if (deps.executionAuthority !== undefined) {
           state = (await readState(scope, runId)) ?? state
           if (state.status === 'completed' || state.status === 'failed' || state.status === 'cancelled') return

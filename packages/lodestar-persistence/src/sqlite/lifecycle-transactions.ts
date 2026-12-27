@@ -4981,6 +4981,39 @@ function hasPossibleUnknownWrite(ctx: LifecycleTxContext, runId: string): boolea
   return call !== undefined
 }
 
+function deriveReturnedPendingStep(ctx: LifecycleTxContext, runId: string): string | undefined {
+  if (openWaitCount(ctx.db, runId) > 0) return 'wait.resolve'
+  const batchRow = ctx.db
+    .prepare(
+      `SELECT b.batch_id,
+              EXISTS(SELECT 1 FROM runtime_lifecycle_receipts r
+                WHERE r.run_id = b.run_id AND r.kind = 'turn.commit' AND r.target_id = b.batch_id) AS committed
+       FROM runtime_lifecycle_batches b
+       WHERE b.run_id = ? ORDER BY b.ordinal DESC LIMIT 1`
+    )
+    .get(runId)
+  if (batchRow !== undefined) {
+    const row = rowOf(batchRow)
+    if (Number(row.committed ?? 0) === 0) {
+      const callRow = ctx.db
+        .prepare(
+          `SELECT o.status AS operation_status
+           FROM runtime_lifecycle_calls c
+           JOIN runtime_operations o ON o.id = c.operation_id
+           WHERE c.run_id = ? AND c.batch_id = ? AND c.conclusion IS NULL
+           ORDER BY c.ordinal ASC LIMIT 1`
+        )
+        .get(runId, textOf(row, 'batch_id'))
+      if (callRow === undefined) return 'turn.commit'
+      const operationStatus = textOf(rowOf(callRow), 'operation_status')
+      if (operationStatus === 'dispatching') return 'operation.reconcile'
+      if (operationStatus === 'ready') return 'operation.execute'
+      return undefined
+    }
+  }
+  return 'model.request'
+}
+
 function finalizeAuthorization(ctx: LifecycleTxContext, input: AuthorizationFinalizeInput): AuthorizationFinalizeResult {
   assertEpoch(input.now, 'now')
   assertRevision(input.expectedProgress.checkpointRevision, 'expectedProgress.checkpointRevision')
@@ -4988,6 +5021,16 @@ function finalizeAuthorization(ctx: LifecycleTxContext, input: AuthorizationFina
   assertRevision(input.ownerEpoch, 'ownerEpoch')
   if (input.round !== null) assertNonEmpty(input.pendingStep, 'pendingStep')
   if (input.round !== null && input.noRound !== undefined) lifecycleFail('invalid-precondition', 'unexpected no-round fact')
+  if (input.round === null && input.noRound === undefined) lifecycleFail('invalid-precondition', 'no-round fact is required')
+  if (input.round === null && input.pendingStep !== undefined && input.pendingStep !== input.noRound?.pendingStep) {
+    lifecycleFail('invalid-precondition', 'no-round pending step mismatch')
+  }
+  if (input.trigger === 'revoked') {
+    assertNonEmpty(input.proofRef, 'proofRef')
+    if (typeof input.proofValidUntil !== 'number' || !Number.isSafeInteger(input.proofValidUntil) || input.proofValidUntil <= 0) {
+      lifecycleFail('invalid-precondition', 'valid proofValidUntil is required for revoked finalization')
+    }
+  }
   const admitted = loadAdmittedRun(ctx.db, input.scope, input.runId)
   if (runIsTerminal(admitted)) return { kind: 'already-terminal', run: mapRunFact(admitted, numberOf(admitted.run, 'last_event_seq')) }
   if (admitted.run.cancel_requested_at !== null && admitted.run.cancel_requested_at !== undefined) return { kind: 'cancelled-pending' }
@@ -4996,16 +5039,7 @@ function finalizeAuthorization(ctx: LifecycleTxContext, input: AuthorizationFina
   if (numberOf(admitted.run, 'last_event_seq') !== input.expectedProgress.eventSequence) return { kind: 'stale', reason: 'event' }
   const storedEpoch = typeof admitted.lifecycle.lifecycle_owner_epoch === 'number' ? admitted.lifecycle.lifecycle_owner_epoch : 0
   if (storedEpoch !== input.ownerEpoch) return { kind: 'stale', reason: 'owner-epoch' }
-  if (
-    input.trigger === 'revoked' &&
-    (input.proofRef !== undefined || input.proofValidUntil !== undefined) &&
-    (typeof input.proofRef !== 'string' ||
-      input.proofRef.length === 0 ||
-      typeof input.proofValidUntil !== 'number' ||
-      !Number.isSafeInteger(input.proofValidUntil) ||
-      input.proofValidUntil <= 0 ||
-      input.now >= input.proofValidUntil)
-  ) {
+  if (input.trigger === 'revoked' && input.proofValidUntil !== undefined && input.now >= input.proofValidUntil) {
     return { kind: 'stale', reason: 'proof-expired' }
   }
   const actualTrigger: 'revoked' | 'deadline' = input.trigger
@@ -5061,13 +5095,18 @@ function finalizeAuthorization(ctx: LifecycleTxContext, input: AuthorizationFina
         return { kind: 'stale', reason: 'no-round-queued-facts' }
       }
     } else if (noRound.disposition === 'returned') {
+      // The frozen lifecycle schema persists owner_epoch and runtime_runs.started_at but
+      // clears owner_instance on the owner-conditioned release. D4-1 §2.3 therefore rebuilds
+      // the restart binding from that committed release state, epoch, full P and recovery
+      // facts; the original instance string is not a durable post-release column.
       if (storedEpoch <= 0 || input.ownerEpoch <= 0) return { kind: 'stale', reason: 'no-round-returned-epoch' }
       if (startedAt === undefined || noRound.startedAt !== startedAt) return { kind: 'stale', reason: 'no-round-returned-start' }
       if (status !== 'queued' && status !== 'waiting') return { kind: 'stale', reason: 'no-round-returned-state' }
       if (openWaitCount(ctx.db, input.runId) !== noRound.openWaitCount) {
         return { kind: 'stale', reason: 'no-round-returned-wait' }
       }
-      if (typeof noRound.pendingStep !== 'string' || noRound.pendingStep.length === 0) {
+      const derivedStep = deriveReturnedPendingStep(ctx, input.runId)
+      if (derivedStep === undefined || noRound.pendingStep !== derivedStep) {
         return { kind: 'stale', reason: 'no-round-returned-step' }
       }
     } else {

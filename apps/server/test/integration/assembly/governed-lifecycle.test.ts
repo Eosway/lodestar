@@ -14981,4 +14981,315 @@ describe('A04-4 D4-1 no-round revocation over real TCP', () => {
       }
     }
   }, 20_000)
+
+  it('relocates a stale queued proof after a competing claim/release transaction commits and leaves one winner', async () => {
+    const path = prepare('d4-1-relocate')
+    const seed = openLifecycleGovernedSqliteStore(path)
+    let runId = ''
+    try {
+      const admitted = await seed.admission.acceptRun({
+        scope,
+        commandId: 'd4_1_relocate_admit' as never,
+        target: { kind: 'new-conversation', title: 'Relocate' },
+        text: 'relocate me',
+        request: { requestDigest: 'f'.repeat(64) },
+        now: 1_000,
+      })
+      if (!admitted.ok || admitted.value.kind !== 'committed') throw new Error('admission failed')
+      runId = admitted.value.value.run.id
+    } finally {
+      seed.close()
+    }
+    const fixture = makeHost()
+    const baseNow = fixture.now
+    const inputs: Array<RunExecutionAuthorizationBinding & { readonly now: number }> = []
+    let modelCalls = 0
+    let injected = false
+    const host = {
+      ...fixture.host,
+      async authorizeRunExecution(input: RunExecutionAuthorizationBinding & { readonly now: number }) {
+        inputs.push(input)
+        return revokedEcho(input)
+      },
+    }
+    recoveryProbeHooks.store = (store) => {
+      const lifecycle = store.lifecycle!
+      const wrapped = {
+        ...lifecycle,
+        async finalizeAuthorization(input: Parameters<NonNullable<typeof lifecycle.finalizeAuthorization>>[0]) {
+          if (!injected && input.round === null && input.noRound?.disposition === 'queued') {
+            injected = true
+            const competingClaim = await lifecycle.claimRun({
+              scope: input.scope,
+              commandId: 'd4_1_relocate_competing_claim' as never,
+              runId: input.runId,
+              expectedCheckpointRevision: input.expectedProgress.checkpointRevision,
+              owner: { instanceId: 'relay-owner', epoch: 1 },
+              now: baseNow + 10,
+            })
+            if (!competingClaim.ok) throw new Error(competingClaim.failure.message)
+            const competingRelease = await lifecycle.releaseRun({
+              scope: input.scope,
+              commandId: 'd4_1_relocate_competing_release' as never,
+              runId: input.runId,
+              expectedCheckpointRevision: competingClaim.value.progress.checkpointRevision,
+              owner: { instanceId: 'relay-owner', epoch: 1 },
+              now: baseNow + 20,
+            })
+            if (!competingRelease.ok) throw new Error(competingRelease.failure.message)
+            fixture.now = baseNow + 100
+          }
+          return lifecycle.finalizeAuthorization!(input)
+        },
+      }
+      Object.defineProperty(store, 'lifecycle', { value: wrapped })
+      return store
+    }
+    const assembly = await createLifecycleGovernanceAssembly(
+      options(path, { ...fixture, host } as HostFixture, {
+        recoveryIntervalMs: 600_000,
+        syntheticModel: {
+          model,
+          respond: () => {
+            modelCalls += 1
+            return scripted({ messages: [] })
+          },
+        },
+      })
+    )
+    assemblies.push(assembly)
+    const statusOf = (): string | undefined => {
+      const db = new DatabaseSync(path, { readOnly: true })
+      try {
+        return (db.prepare('SELECT status FROM runtime_runs WHERE id = ?').get(runId) as { status?: string } | undefined)?.status
+      } finally {
+        db.close()
+      }
+    }
+    try {
+      await waitFor(async () => statusOf() === 'failed')
+      expect(injected).toBe(true)
+      expect(inputs.length).toBeGreaterThanOrEqual(2)
+      expect(inputs[0]).toMatchObject({ runId, noRound: 'queued', ownerEpoch: 0 })
+      const oldEventSequence = inputs[0]!.eventSequence!
+      expect(inputs[1]).toMatchObject({ runId, noRound: 'returned', ownerEpoch: 1, pendingStep: 'model.request' })
+      expect(inputs[1]!.eventSequence).toBeGreaterThan(oldEventSequence)
+      expect(modelCalls).toBe(0)
+      const db = new DatabaseSync(path, { readOnly: true })
+      try {
+        expect(db.prepare('SELECT status, failure_code FROM runtime_runs WHERE id = ?').get(runId)).toEqual({
+          status: 'failed',
+          failure_code: 'AUTHORIZATION_REVOKED',
+        })
+        expect(db.prepare('SELECT owner_instance, owner_epoch FROM runtime_lifecycle_runs WHERE run_id = ?').get(runId)).toEqual({
+          owner_instance: null,
+          owner_epoch: 1,
+        })
+        expect(db.prepare('SELECT COUNT(*) AS n FROM runtime_lifecycle_terminals WHERE run_id = ?').get(runId)).toEqual({ n: 1 })
+        expect(db.prepare("SELECT COUNT(*) AS n FROM runtime_events WHERE run_id = ? AND type = 'run.finished'").get(runId)).toEqual({ n: 1 })
+        expect(db.prepare('SELECT COUNT(*) AS n FROM runtime_lifecycle_run_audit WHERE run_id = ?').get(runId)).toEqual({ n: 1 })
+        expect(db.prepare("SELECT COUNT(*) AS n FROM runtime_lifecycle_receipts WHERE run_id = ? AND kind = 'run.finalize'").get(runId)).toEqual({ n: 1 })
+        expect(db.prepare('SELECT COUNT(*) AS n FROM runtime_lifecycle_authorization_rounds WHERE run_id = ?').get(runId)).toEqual({ n: 0 })
+        expect(db.prepare('SELECT COUNT(*) AS n FROM runtime_authorization_blocks WHERE run_id = ?').get(runId)).toEqual({ n: 0 })
+        const audits = db.prepare('SELECT kind, reason, round_id FROM runtime_lifecycle_run_audit WHERE run_id = ?').all(runId) as Array<
+          Record<string, unknown>
+        >
+        expect(audits).toHaveLength(1)
+        expect(audits[0]).toMatchObject({ kind: 'run.finalized', reason: 'revoked', round_id: null })
+      } finally {
+        db.close()
+      }
+    } finally {
+      recoveryProbeHooks.store = undefined
+    }
+  }, 20_000)
+
+  it('revokes a returned no-round run from the invalidation entry point with the long timer disabled', async () => {
+    const path = prepare('d4-1-invalidation')
+    const fixture = makeHost()
+    const inputs: Array<RunExecutionAuthorizationBinding & { readonly now: number }> = []
+    let captured: (() => void) | undefined
+    let liveStore: ReturnType<typeof openLifecycleGovernedSqliteStore> | undefined
+    const host = {
+      ...fixture.host,
+      async authorizeRunExecution(input: RunExecutionAuthorizationBinding & { readonly now: number }) {
+        inputs.push(input)
+        return revokedEcho(input)
+      },
+      observeInvalidation(_input: { readonly scope: typeof scope; readonly proofRef: string; readonly runId?: string }, listener: () => void) {
+        captured = listener
+        return () => {
+          if (captured === listener) captured = undefined
+        }
+      },
+    }
+    recoveryProbeHooks.store = (store) => {
+      liveStore = store
+      return store
+    }
+    const assembly = await createLifecycleGovernanceAssembly(
+      options(path, { ...fixture, host } as HostFixture, {
+        recoveryIntervalMs: 600_000,
+        syntheticModel: { model, respond: () => scripted({ messages: [] }) },
+      })
+    )
+    assemblies.push(assembly)
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 50))
+      const seed = liveStore
+      if (seed === undefined) throw new Error('missing live store')
+      const admitted = await seed.admission.acceptRun({
+        scope,
+        commandId: 'd4_1_invalidation_admit' as never,
+        target: { kind: 'new-conversation', title: 'Invalidation' },
+        text: 'invalidation run',
+        request: { requestDigest: 'e'.repeat(64) },
+        now: 1_000,
+      })
+      if (!admitted.ok || admitted.value.kind !== 'committed') throw new Error('admission failed')
+      const runId = admitted.value.value.run.id
+      const claimed = await seed.lifecycle!.claimRun({
+        scope,
+        commandId: 'd4_1_invalidation_claim' as never,
+        runId: runId as never,
+        expectedCheckpointRevision: 1,
+        owner: { instanceId: 'old-owner', epoch: 1 },
+        now: fixture.now + 10,
+      })
+      if (!claimed.ok) throw new Error(claimed.failure.message)
+      const released = await seed.lifecycle!.releaseRun({
+        scope,
+        commandId: 'd4_1_invalidation_release' as never,
+        runId: runId as never,
+        expectedCheckpointRevision: claimed.value.progress.checkpointRevision,
+        owner: { instanceId: 'old-owner', epoch: 1 },
+        now: fixture.now + 20,
+      })
+      if (!released.ok) throw new Error(released.failure.message)
+      const statusOf = (): string | undefined => {
+        const db = new DatabaseSync(path, { readOnly: true })
+        try {
+          return (db.prepare('SELECT status FROM runtime_runs WHERE id = ?').get(runId) as { status?: string } | undefined)?.status
+        } finally {
+          db.close()
+        }
+      }
+      const cleanup = assembly.delivery.observeInvalidation({ scope, proofRef: 'proof-invalidation' as never, runId: runId as never }, () => {})
+      expect(captured).toBeDefined()
+      await new Promise((resolve) => setTimeout(resolve, 60))
+      expect(statusOf()).toBe('queued')
+      expect(inputs).toHaveLength(0)
+      captured!()
+      await waitFor(async () => statusOf() === 'failed')
+      cleanup()
+      expect(inputs).toHaveLength(1)
+      expect(inputs[0]).toMatchObject({ runId, noRound: 'returned', ownerEpoch: 1, pendingStep: 'model.request' })
+      const db = new DatabaseSync(path, { readOnly: true })
+      try {
+        expect(db.prepare('SELECT COUNT(*) AS n FROM runtime_lifecycle_terminals WHERE run_id = ?').get(runId)).toEqual({ n: 1 })
+        expect(db.prepare("SELECT COUNT(*) AS n FROM runtime_events WHERE run_id = ? AND type = 'run.finished'").get(runId)).toEqual({ n: 1 })
+        expect(db.prepare('SELECT COUNT(*) AS n FROM runtime_lifecycle_run_audit WHERE run_id = ?').get(runId)).toEqual({ n: 1 })
+        expect(db.prepare("SELECT COUNT(*) AS n FROM runtime_lifecycle_receipts WHERE run_id = ? AND kind = 'run.finalize'").get(runId)).toEqual({
+          n: 1,
+        })
+        expect(db.prepare('SELECT COUNT(*) AS n FROM runtime_lifecycle_authorization_rounds WHERE run_id = ?').get(runId)).toEqual({ n: 0 })
+        expect(db.prepare('SELECT COUNT(*) AS n FROM runtime_authorization_blocks WHERE run_id = ?').get(runId)).toEqual({ n: 0 })
+        expect(db.prepare('SELECT owner_instance, owner_epoch FROM runtime_lifecycle_runs WHERE run_id = ?').get(runId)).toEqual({
+          owner_instance: null,
+          owner_epoch: 1,
+        })
+      } finally {
+        db.close()
+      }
+    } finally {
+      recoveryProbeHooks.store = undefined
+    }
+  }, 15_000)
+
+  it('revokes a returned no-round run from the periodic recovery entry point', async () => {
+    const path = prepare('d4-1-periodic')
+    const fixture = makeHost()
+    const inputs: Array<RunExecutionAuthorizationBinding & { readonly now: number }> = []
+    let liveStore: ReturnType<typeof openLifecycleGovernedSqliteStore> | undefined
+    const host = {
+      ...fixture.host,
+      async authorizeRunExecution(input: RunExecutionAuthorizationBinding & { readonly now: number }) {
+        inputs.push(input)
+        return revokedEcho(input)
+      },
+    }
+    recoveryProbeHooks.store = (store) => {
+      liveStore = store
+      return store
+    }
+    const assembly = await createLifecycleGovernanceAssembly(
+      options(path, { ...fixture, host } as HostFixture, {
+        recoveryIntervalMs: 15,
+        syntheticModel: { model, respond: () => scripted({ messages: [] }) },
+      })
+    )
+    assemblies.push(assembly)
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 50))
+      const seed = liveStore
+      if (seed === undefined) throw new Error('missing live store')
+      const admitted = await seed.admission.acceptRun({
+        scope,
+        commandId: 'd4_1_periodic_admit' as never,
+        target: { kind: 'new-conversation', title: 'Periodic' },
+        text: 'periodic run',
+        request: { requestDigest: 'd'.repeat(64) },
+        now: 1_000,
+      })
+      if (!admitted.ok || admitted.value.kind !== 'committed') throw new Error('admission failed')
+      const runId = admitted.value.value.run.id
+      const claimed = await seed.lifecycle!.claimRun({
+        scope,
+        commandId: 'd4_1_periodic_claim' as never,
+        runId: runId as never,
+        expectedCheckpointRevision: 1,
+        owner: { instanceId: 'old-owner', epoch: 1 },
+        now: fixture.now + 10,
+      })
+      if (!claimed.ok) throw new Error(claimed.failure.message)
+      const released = await seed.lifecycle!.releaseRun({
+        scope,
+        commandId: 'd4_1_periodic_release' as never,
+        runId: runId as never,
+        expectedCheckpointRevision: claimed.value.progress.checkpointRevision,
+        owner: { instanceId: 'old-owner', epoch: 1 },
+        now: fixture.now + 20,
+      })
+      if (!released.ok) throw new Error(released.failure.message)
+      const statusOf = (): string | undefined => {
+        const db = new DatabaseSync(path, { readOnly: true })
+        try {
+          return (db.prepare('SELECT status FROM runtime_runs WHERE id = ?').get(runId) as { status?: string } | undefined)?.status
+        } finally {
+          db.close()
+        }
+      }
+      await waitFor(async () => statusOf() === 'failed')
+      expect(inputs).toHaveLength(1)
+      expect(inputs[0]).toMatchObject({ runId, noRound: 'returned', ownerEpoch: 1, pendingStep: 'model.request' })
+      const db = new DatabaseSync(path, { readOnly: true })
+      try {
+        expect(db.prepare('SELECT COUNT(*) AS n FROM runtime_lifecycle_terminals WHERE run_id = ?').get(runId)).toEqual({ n: 1 })
+        expect(db.prepare("SELECT COUNT(*) AS n FROM runtime_events WHERE run_id = ? AND type = 'run.finished'").get(runId)).toEqual({ n: 1 })
+        expect(db.prepare('SELECT COUNT(*) AS n FROM runtime_lifecycle_run_audit WHERE run_id = ?').get(runId)).toEqual({ n: 1 })
+        expect(db.prepare("SELECT COUNT(*) AS n FROM runtime_lifecycle_receipts WHERE run_id = ? AND kind = 'run.finalize'").get(runId)).toEqual({
+          n: 1,
+        })
+        expect(db.prepare('SELECT COUNT(*) AS n FROM runtime_lifecycle_authorization_rounds WHERE run_id = ?').get(runId)).toEqual({ n: 0 })
+        expect(db.prepare('SELECT owner_instance, owner_epoch FROM runtime_lifecycle_runs WHERE run_id = ?').get(runId)).toEqual({
+          owner_instance: null,
+          owner_epoch: 1,
+        })
+      } finally {
+        db.close()
+      }
+    } finally {
+      recoveryProbeHooks.store = undefined
+    }
+  }, 15_000)
 })
