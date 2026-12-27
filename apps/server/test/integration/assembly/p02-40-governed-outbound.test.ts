@@ -335,6 +335,8 @@ interface HostFixture {
 interface HostOptions {
   /** For operation.execute grants: TTL relative to pre-grant clock, then advance the shared clock before returning. */
   readonly operationGrant?: { readonly ttl: number; readonly advanceClock: number }
+  /** For capability.invoke (bound-read) grants: TTL relative to pre-grant clock, then advance the shared clock before returning. */
+  readonly capabilityInvokeGrant?: { readonly ttl: number; readonly advanceClock: number }
   /** Number of true isCurrent() results allowed after an operation.execute grant; false afterwards. */
   readonly revokeAfterOperationGrantChecks?: number
   readonly outboundAuthorization?: (input: OutboundAuthorizationInput) => string | undefined | Promise<string | undefined>
@@ -354,15 +356,23 @@ function makeHost(options: HostOptions = {}): HostFixture {
         async authorize(request) {
           calls.push({ action: request.action, purpose: request.purpose, target: request.target })
           const isOperationGrant = request.action === 'operation.execute'
+          const isCapabilityInvoke = request.action === 'capability.invoke'
           const baseNow = now
           if (isOperationGrant && options.revokeAfterOperationGrantChecks !== undefined) {
             remainingChecks = options.revokeAfterOperationGrantChecks
           }
           if (isOperationGrant && options.operationGrant !== undefined) now += options.operationGrant.advanceClock
+          if (isCapabilityInvoke && options.capabilityInvokeGrant !== undefined) now += options.capabilityInvokeGrant.advanceClock
           return {
             outcome: 'granted',
             scope: request.scope,
-            validUntil: baseNow + (isOperationGrant && options.operationGrant !== undefined ? options.operationGrant.ttl : 60_000),
+            validUntil:
+              baseNow +
+              (isOperationGrant && options.operationGrant !== undefined
+                ? options.operationGrant.ttl
+                : isCapabilityInvoke && options.capabilityInvokeGrant !== undefined
+                  ? options.capabilityInvokeGrant.ttl
+                  : 60_000),
             proofRef: `${PROOF_SENTINEL}_${request.purpose}_${calls.length}`,
             fieldScope: request.fieldScope,
           }
@@ -439,6 +449,84 @@ function toolResultOf(databasePath: string, runId: string): { readonly tool_text
       { readonly tool_text?: string; readonly tool_is_error?: number } | undefined
   } finally {
     db.close()
+  }
+}
+
+interface PersistedVerification {
+  readonly conclusion: string | null
+  readonly receipt_json: string | null
+}
+
+interface PersistedWriteState {
+  readonly operation:
+    | {
+        readonly id: string
+        readonly status: string
+        readonly outcome_kind: string | null
+        readonly outcome_code: string | null
+        readonly outcome_reason: string | null
+        readonly outcome_outbound: number | null
+      }
+    | undefined
+  readonly call: { readonly conclusion: string | null; readonly result_ref: string | null } | undefined
+  readonly verifications: readonly PersistedVerification[]
+  readonly terminalCount: number
+  readonly finalizeReceiptCount: number
+}
+
+function persistedWriteStateOf(databasePath: string, runId: string): PersistedWriteState {
+  const db = new DatabaseSync(databasePath, { readOnly: true })
+  try {
+    const operation = db
+      .prepare(
+        'SELECT id, status, outcome_kind, outcome_code, outcome_reason, outcome_outbound FROM runtime_operations WHERE run_id = ? ORDER BY created_at ASC LIMIT 1'
+      )
+      .get(runId) as PersistedWriteState['operation']
+    const call = db
+      .prepare('SELECT conclusion, result_ref FROM runtime_lifecycle_calls WHERE run_id = ? ORDER BY ordinal ASC LIMIT 1')
+      .get(runId) as PersistedWriteState['call']
+    const verifications = db
+      .prepare(
+        `SELECT v.conclusion, v.receipt_json FROM runtime_lifecycle_verifications v
+         JOIN runtime_lifecycle_dispatches d ON d.dispatch_id = v.dispatch_id
+         WHERE d.run_id = ? ORDER BY d.operation_id ASC, v.attempt_number ASC`
+      )
+      .all(runId) as unknown as PersistedVerification[]
+    const terminalCount = Number(
+      (db.prepare('SELECT COUNT(*) AS count FROM runtime_lifecycle_terminals WHERE run_id = ?').get(runId) as { readonly count: number }).count
+    )
+    const finalizeReceiptCount = Number(
+      (
+        db.prepare("SELECT COUNT(*) AS count FROM runtime_lifecycle_receipts WHERE run_id = ? AND kind = 'run.finalize'").get(runId) as {
+          readonly count: number
+        }
+      ).count
+    )
+    return { operation, call, verifications, terminalCount, finalizeReceiptCount }
+  } finally {
+    db.close()
+  }
+}
+
+async function waitWriteState(
+  databasePath: string,
+  runId: string,
+  predicate: (state: PersistedWriteState) => boolean,
+  timeoutMs = 15_000
+): Promise<PersistedWriteState> {
+  return waitFor(async () => {
+    const state = persistedWriteStateOf(databasePath, runId)
+    return predicate(state) ? state : undefined
+  }, timeoutMs)
+}
+
+function verificationMatchedOperation(receiptJson: string | null): boolean | undefined {
+  if (receiptJson === null) return undefined
+  try {
+    const parsed = JSON.parse(receiptJson) as { readonly matchedOperation?: unknown }
+    return parsed.matchedOperation === true
+  } catch {
+    return false
   }
 }
 
@@ -593,6 +681,7 @@ describe('P02-40 normal governed outbound', () => {
       })
       expect(waits.kind).toBe('approval')
       expect(backend.requests.filter((request) => request.method === 'POST')).toHaveLength(0)
+      expect(backend.requests.filter((request) => request.method === 'GET')).toHaveLength(0)
       const decision = await fetch(`${booted.address}/runs/${runId}/waits/${waits.id}/decision`, {
         method: 'POST',
         headers: headers(),
@@ -1133,6 +1222,10 @@ describe('P02-40 normal governed outbound', () => {
           response.writeHead(200, { 'content-type': 'application/json' })
           response.end(JSON.stringify({ error: 1 }))
         },
+        getResponse: (_request, response) => {
+          response.writeHead(200, { 'content-type': 'application/json' })
+          response.end(JSON.stringify({ error: 0, result: { list: [], pagination: { total: 0 } } }))
+        },
       })
     )
     const model = await startLoopbackServer(
@@ -1159,14 +1252,462 @@ describe('P02-40 normal governed outbound', () => {
       })
       expect([200, 201]).toContain(decision.status)
       await waitFor(async () => (backend.requests.some((request) => request.method === 'POST') ? true : undefined), 10_000)
-      await new Promise((resolve) => setTimeout(resolve, 200))
-      const snapshotResponse = await fetch(`${booted.address}/runs/${runId}/snapshot`, { headers: headers() })
-      const snapshot = (await snapshotResponse.json()) as { readonly run?: { readonly status?: string } }
-      expect(snapshot.run?.status).not.toBe('completed')
+      const persisted = await waitWriteState(
+        path,
+        runId,
+        (state) =>
+          state.operation?.outcome_kind === 'unknown' &&
+          state.call?.conclusion === 'unknown' &&
+          state.verifications.some((verification) => verification.conclusion !== null)
+      )
+      expect(persisted.operation?.status).toBe('unknown')
+      expect(persisted.operation?.outcome_kind).toBe('unknown')
+      expect(persisted.operation?.outcome_code).toBe('OPERATION_OUTCOME_UNKNOWN')
+      expect(persisted.operation?.outcome_outbound).toBe(1)
+      expect(persisted.call?.conclusion).toBe('unknown')
+      expect(persisted.verifications.length).toBeGreaterThan(0)
+      for (const verification of persisted.verifications) {
+        if (verification.conclusion === null) continue
+        expect(verification.conclusion).toBe('unknown')
+        expect(verificationMatchedOperation(verification.receipt_json)).toBe(false)
+      }
+      expect(persisted.terminalCount).toBe(0)
+      expect(persisted.finalizeReceiptCount).toBe(0)
       expect(backend.requests.filter((request) => request.method === 'POST')).toHaveLength(1)
       expect(model.requests).toHaveLength(1)
     } finally {
       await booted.close()
+      await model.close()
+      await backend.close()
+    }
+  })
+
+  it('B-3 normal successful write control persists succeeded and proves the unknown assertion is distinguishable', async () => {
+    const path = prepareLifecycle('b3-write-success-control')
+    const capsetDir = writeCapsetDir('p02-40-b3-write-success')
+    const backend = await startLoopbackServer(defaultBackendHandler())
+    const model = await startLoopbackServer(
+      defaultModelHandler({
+        toolName: 'device.add',
+        toolArgs: { sn: 'SN-OK', type: 1, state: 1, description: 'normal success control' },
+        answer: 'normal success control answer',
+      })
+    )
+    const host = makeHost()
+    const booted = await bootstrap(baseEnv(model.baseUrl, backend.baseUrl, capsetDir, path), makeGovernedDeps(host.host))
+    try {
+      const runId = await createRun(booted.address, 'p02-40-b3-write-success-key')
+      const waits = await waitFor(async () => {
+        const response = await fetch(`${booted.address}/runs/${runId}/waits`, { headers: headers() })
+        if (response.status !== 200) return undefined
+        const body = (await response.json()) as { readonly waits: Array<{ readonly id: string; readonly kind: string }> }
+        return body.waits.length === 1 ? body.waits[0] : undefined
+      })
+      const decision = await fetch(`${booted.address}/runs/${runId}/waits/${waits.id}/decision`, {
+        method: 'POST',
+        headers: headers(),
+        body: JSON.stringify({ decision: 'approve' }),
+      })
+      expect([200, 201]).toContain(decision.status)
+      const persisted = await waitWriteState(
+        path,
+        runId,
+        (state) => state.operation?.outcome_kind === 'succeeded' && state.terminalCount === 1 && state.finalizeReceiptCount === 1
+      )
+      expect(persisted.operation?.status).toBe('succeeded')
+      expect(persisted.operation?.outcome_kind).toBe('succeeded')
+      expect(persisted.operation?.outcome_outbound).toBe(1)
+      expect(persisted.call?.conclusion).toBe('succeeded')
+      expect(persisted.terminalCount).toBe(1)
+      expect(persisted.finalizeReceiptCount).toBe(1)
+      expect(backend.requests.filter((request) => request.method === 'POST')).toHaveLength(1)
+    } finally {
+      await booted.close()
+      await model.close()
+      await backend.close()
+    }
+  })
+
+  it('confirmed write rejects missing qualification variants with zero POST', async () => {
+    const capsetDir = writeCapsetDir('p02-40-confirmed-write-gate')
+    const backend = await startLoopbackServer(defaultBackendHandler())
+    const capset = await loadCapsetFromDisk({ dir: capsetDir, schemas: loadSchemas(), dataScopePolicy: 'off' })
+    const tooling = createCapsetTooling({ capset })
+    const definition = tooling.definitionFor('device.add')!
+    const { createBusinessOutbound } = await import('../../../src/outbound/business.js')
+    const { createControlledHttpEgress } = await import('../../../src/outbound/http.js')
+    const now = 1_700_000_000_000
+    const scope: TrustedScope = { subjectId: 'actor_p02_40', domainId: 'domain_p02_40' }
+    const requestDigest = 'b'.repeat(64)
+    const egress = createControlledHttpEgress({
+      baseUrl: `${backend.baseUrl}/api`,
+      clock: { now: () => now },
+      authorization: () => `Bearer ${BACKEND_SECRET}`,
+    })
+    const business = createBusinessOutbound({
+      tooling,
+      lifecycle: { readLifecycleRunState: async () => ({ ok: false, failure: { kind: 'not-found' } }) } as never,
+      egress,
+      clock: { now: () => now },
+      pendingVerification: () => undefined,
+    })
+    const approval = {
+      confirmedBy: 'actor_p02_40',
+      action: 'device.add',
+      target: 'POST /api/device/add',
+      normalizedInputDigest: requestDigest,
+      capabilityRevision: definition.capabilityRevision,
+      bindingRevision: definition.bindingRevision,
+      semantics: 'synthetic qualification gate',
+      confirmedAt: now,
+      approvalDeadline: now + 60_000,
+      waitId: 'wait_confirmed_gate',
+      inputRevision: 1,
+    }
+    const qualification = {
+      dispatchId: 'dispatch_confirmed_gate',
+      operationId: 'op_confirmed_gate',
+      scope,
+      runId: 'run_confirmed_gate',
+      owner: { instanceId: 'instance_confirmed_gate', epoch: 1 },
+      inputRevision: 1,
+      capabilityRevision: definition.capabilityRevision,
+      bindingRevision: definition.bindingRevision,
+      requestDigest,
+      actualAction: 'device.add',
+      actualTarget: 'POST /api/device/add',
+      approval,
+      permissionRef: 'proof_confirmed_gate',
+      consumedAt: now,
+      qualificationConsumed: true as const,
+    }
+    const permission = {
+      permissionRef: 'proof_confirmed_gate',
+      scope,
+      purpose: 'confirmed-write' as const,
+      target: 'POST /api/device/add',
+      requestDigest,
+      attemptId: 'attempt_confirmed_gate',
+      dispatchId: 'dispatch_confirmed_gate',
+      approval,
+      validUntil: now + 60_000,
+    }
+    try {
+      await expect(
+        business.confirmedWrite.dispatch({
+          permission,
+          payloadDigest: requestDigest,
+          now,
+          dispatchQualification: { ...qualification, qualificationConsumed: false as never },
+        })
+      ).rejects.toThrow(/qualification is not consumed/)
+      await expect(
+        business.confirmedWrite.dispatch({
+          permission: { ...permission, dispatchId: 'dispatch_wrong' },
+          payloadDigest: requestDigest,
+          now,
+          dispatchQualification: qualification,
+        })
+      ).rejects.toThrow(/write dispatch id mismatch/)
+      await expect(
+        business.confirmedWrite.dispatch({
+          permission: { ...permission, approval: { ...approval, confirmedBy: 'other_actor' } },
+          payloadDigest: requestDigest,
+          now,
+          dispatchQualification: qualification,
+        })
+      ).rejects.toThrow(/write dispatch approval mismatch/)
+      expect(backend.requests).toHaveLength(0)
+    } finally {
+      await backend.close()
+    }
+  })
+
+  it('bound read requires a dispatched pending context and an unexpired read permission with zero GET', async () => {
+    const capsetDir = writeCapsetDir('p02-40-bound-read-gate')
+    const backend = await startLoopbackServer(defaultBackendHandler())
+    const capset = await loadCapsetFromDisk({ dir: capsetDir, schemas: loadSchemas(), dataScopePolicy: 'off' })
+    const tooling = createCapsetTooling({ capset })
+    const writeDefinition = tooling.definitionFor('device.add')!
+    const { createBusinessOutbound } = await import('../../../src/outbound/business.js')
+    const { createControlledHttpEgress, localControlDigest } = await import('../../../src/outbound/http.js')
+    const now = 1_700_000_000_000
+    const scope: TrustedScope = { subjectId: 'actor_p02_40', domainId: 'domain_p02_40' }
+    const operationId = 'op_bound_gate'
+    const dispatchId = 'dispatch_bound_gate'
+    const runId = 'run_bound_gate'
+    const verificationRevision = writeDefinition.bindingRevision
+    const requestDigest = localControlDigest({ operationId, dispatchId, verificationRevision })
+    const pending = {
+      scope,
+      runId,
+      operationId,
+      dispatchId,
+      capabilityRevision: writeDefinition.capabilityRevision,
+      bindingRevision: writeDefinition.bindingRevision,
+      readCapabilityRef: 'device.list',
+      verificationRevision,
+    }
+    let currentPending: typeof pending | undefined
+    const egress = createControlledHttpEgress({
+      baseUrl: `${backend.baseUrl}/api`,
+      clock: { now: () => now },
+      authorization: () => `Bearer ${BACKEND_SECRET}`,
+    })
+    const business = createBusinessOutbound({
+      tooling,
+      lifecycle: { readLifecycleRunState: async () => ({ ok: false, failure: { kind: 'not-found' } }) } as never,
+      egress,
+      clock: { now: () => now },
+      pendingVerification: () => currentPending,
+    })
+    const permission = (validUntil: number) => ({
+      permissionRef: 'proof_bound_gate',
+      scope,
+      purpose: 'bound-read' as const,
+      target: 'GET /api/device',
+      requestDigest,
+      attemptId: 'attempt_bound_gate',
+      dispatchId,
+      validUntil,
+    })
+    try {
+      await expect(
+        business.boundRead.readBound({
+          permission: permission(now + 60_000),
+          payloadDigest: requestDigest,
+          now,
+          originalOperationId: operationId,
+          readCapabilityRef: 'device.list',
+        })
+      ).rejects.toThrow(/pending verification context missing/)
+      currentPending = pending
+      await expect(
+        business.boundRead.readBound({
+          permission: permission(now - 1),
+          payloadDigest: requestDigest,
+          now,
+          originalOperationId: operationId,
+          readCapabilityRef: 'device.list',
+        })
+      ).rejects.toThrow(/permission expired/)
+      expect(backend.requests).toHaveLength(0)
+    } finally {
+      await backend.close()
+    }
+  })
+
+  it('bound read is not sent after dispatch when the read authority proof is already expired', async () => {
+    const path = prepareLifecycle('b2-read-authority-expired')
+    const capsetDir = writeCapsetDir('p02-40-read-authority-expired')
+    let dropped = false
+    const backend = await startLoopbackServer(
+      defaultBackendHandler({
+        postResponse: (_request, response) => {
+          if (!dropped) {
+            dropped = true
+            response.destroy()
+            return
+          }
+          response.writeHead(200, { 'content-type': 'application/json' })
+          response.end(JSON.stringify({ error: 0 }))
+        },
+      })
+    )
+    const model = await startLoopbackServer(
+      defaultModelHandler({
+        toolName: 'device.add',
+        toolArgs: { sn: 'SN-AUTH', type: 1, state: 1, description: 'expired read authority' },
+        answer: 'never',
+      })
+    )
+    const host = makeHost({ capabilityInvokeGrant: { ttl: 10, advanceClock: 100 } })
+    const booted = await bootstrap(baseEnv(model.baseUrl, backend.baseUrl, capsetDir, path), makeGovernedDeps(host.host))
+    try {
+      const runId = await createRun(booted.address, 'p02-40-read-authority-expired-key')
+      const waits = await waitFor(async () => {
+        const response = await fetch(`${booted.address}/runs/${runId}/waits`, { headers: headers() })
+        if (response.status !== 200) return undefined
+        const body = (await response.json()) as { readonly waits: Array<{ readonly id: string; readonly kind: string }> }
+        return body.waits.length === 1 ? body.waits[0] : undefined
+      })
+      const decision = await fetch(`${booted.address}/runs/${runId}/waits/${waits.id}/decision`, {
+        method: 'POST',
+        headers: headers(),
+        body: JSON.stringify({ decision: 'approve' }),
+      })
+      expect([200, 201]).toContain(decision.status)
+      await waitFor(async () => (backend.requests.some((request) => request.method === 'POST') ? true : undefined), 10_000)
+      const persisted = await waitWriteState(path, runId, (state) => state.operation?.outcome_kind === 'unknown' && state.call?.conclusion === 'unknown')
+      await waitFor(async () => (host.calls.some((call) => call.action === 'capability.invoke') ? true : undefined), 10_000)
+      expect(persisted.operation?.status).toBe('unknown')
+      expect(persisted.verifications).toHaveLength(0)
+      expect(persisted.terminalCount).toBe(0)
+      expect(backend.requests.filter((request) => request.method === 'POST')).toHaveLength(1)
+      expect(backend.requests.filter((request) => request.method === 'GET')).toHaveLength(0)
+      expect(model.requests).toHaveLength(1)
+    } finally {
+      await booted.close()
+      await model.close()
+      await backend.close()
+    }
+  })
+
+  it('bound-read expect mismatch is not attributed and never completes the write', async () => {
+    const path = prepareLifecycle('b2-expect-mismatch')
+    const capsetDir = writeCapsetDir('p02-40-expect-mismatch')
+    mutateJsonFile(join(capsetDir, 'bindings', 'device.add.json'), (value) => {
+      value.verify = {
+        tool: 'device.list',
+        args: { sn: '$.sn', current: 1, pageSize: 20 },
+        expect: { path: '$.result.list[*].sn', allEquals: 'SN-MATCH' },
+      }
+    })
+    let dropped = false
+    const backend = await startLoopbackServer(
+      defaultBackendHandler({
+        postResponse: (_request, response) => {
+          if (!dropped) {
+            dropped = true
+            response.destroy()
+            return
+          }
+          response.writeHead(200, { 'content-type': 'application/json' })
+          response.end(JSON.stringify({ error: 0 }))
+        },
+        getResponse: (_request, response) => {
+          response.writeHead(200, { 'content-type': 'application/json' })
+          response.end(JSON.stringify({ error: 0, result: { list: [{ sn: 'SN-OTHER' }], pagination: { total: 1 } } }))
+        },
+      })
+    )
+    const model = await startLoopbackServer(
+      defaultModelHandler({
+        toolName: 'device.add',
+        toolArgs: { sn: 'SN-EXPECT', type: 1, state: 1, description: 'expect mismatch write' },
+        answer: 'never',
+      })
+    )
+    const host = makeHost()
+    const booted = await bootstrap(baseEnv(model.baseUrl, backend.baseUrl, capsetDir, path), makeGovernedDeps(host.host))
+    try {
+      const runId = await createRun(booted.address, 'p02-40-expect-mismatch-key')
+      const waits = await waitFor(async () => {
+        const response = await fetch(`${booted.address}/runs/${runId}/waits`, { headers: headers() })
+        if (response.status !== 200) return undefined
+        const body = (await response.json()) as { readonly waits: Array<{ readonly id: string; readonly kind: string }> }
+        return body.waits.length === 1 ? body.waits[0] : undefined
+      })
+      const decision = await fetch(`${booted.address}/runs/${runId}/waits/${waits.id}/decision`, {
+        method: 'POST',
+        headers: headers(),
+        body: JSON.stringify({ decision: 'approve' }),
+      })
+      expect([200, 201]).toContain(decision.status)
+      await waitFor(async () => (backend.requests.some((request) => request.method === 'POST') ? true : undefined), 10_000)
+      const persisted = await waitWriteState(
+        path,
+        runId,
+        (state) =>
+          state.operation?.outcome_kind === 'unknown' &&
+          state.call?.conclusion === 'unknown' &&
+          state.verifications.some((verification) => verification.conclusion !== null)
+      )
+      expect(persisted.operation?.status).toBe('unknown')
+      expect(persisted.operation?.outcome_kind).toBe('unknown')
+      expect(persisted.call?.conclusion).toBe('unknown')
+      expect(persisted.verifications.length).toBeGreaterThan(0)
+      for (const verification of persisted.verifications) {
+        if (verification.conclusion === null) continue
+        expect(verification.conclusion).toBe('unknown')
+        expect(verificationMatchedOperation(verification.receipt_json)).toBe(false)
+      }
+      expect(persisted.terminalCount).toBe(0)
+      expect(persisted.finalizeReceiptCount).toBe(0)
+      expect(backend.requests.filter((request) => request.method === 'POST')).toHaveLength(1)
+      expect(backend.requests.filter((request) => request.method === 'GET').length).toBeGreaterThanOrEqual(1)
+      expect(model.requests).toHaveLength(1)
+    } finally {
+      await booted.close()
+      await model.close()
+      await backend.close()
+    }
+  })
+
+  it('bound read resolves a lost-response write after reopen without re-POSTing', async () => {
+    const path = prepareLifecycle('b2-reopen-no-repost')
+    const capsetDir = writeCapsetDir('p02-40-reopen-no-repost')
+    let dropped = false
+    const backend = await startLoopbackServer(
+      defaultBackendHandler({
+        postResponse: (_request, response) => {
+          if (!dropped) {
+            dropped = true
+            response.destroy()
+            return
+          }
+          response.writeHead(200, { 'content-type': 'application/json' })
+          response.end(JSON.stringify({ error: 0 }))
+        },
+      })
+    )
+    const model = await startLoopbackServer(
+      defaultModelHandler({
+        toolName: 'device.add',
+        toolArgs: { sn: 'SN-REOPEN', type: 1, state: 1, description: 'reopen no repost' },
+        answer: 'reopen verification answer',
+      })
+    )
+    const host = makeHost()
+    const env = baseEnv(model.baseUrl, backend.baseUrl, capsetDir, path, { LODESTAR_APPROVAL_SWEEP_MS: '3600000' })
+    let booted: Awaited<ReturnType<typeof bootstrap>> | undefined
+    try {
+      booted = await bootstrap(env, makeGovernedDeps(host.host))
+      const runId = await createRun(booted.address, 'p02-40-reopen-no-repost-key')
+      const waits = await waitFor(async () => {
+        const response = await fetch(`${booted!.address}/runs/${runId}/waits`, { headers: headers() })
+        if (response.status !== 200) return undefined
+        const body = (await response.json()) as { readonly waits: Array<{ readonly id: string; readonly kind: string }> }
+        return body.waits.length === 1 ? body.waits[0] : undefined
+      })
+      const decision = await fetch(`${booted.address}/runs/${runId}/waits/${waits.id}/decision`, {
+        method: 'POST',
+        headers: headers(),
+        body: JSON.stringify({ decision: 'approve' }),
+      })
+      expect([200, 201]).toContain(decision.status)
+      await waitFor(async () => (backend.requests.some((request) => request.method === 'POST') ? true : undefined), 10_000)
+      const before = await waitWriteState(path, runId, (state) => state.operation?.outcome_kind === 'unknown' && state.call?.conclusion === 'unknown')
+      expect(before.operation?.status).toBe('unknown')
+      expect(backend.requests.filter((request) => request.method === 'POST')).toHaveLength(1)
+      expect(backend.requests.filter((request) => request.method === 'GET')).toHaveLength(0)
+      await booted.close()
+      booted = undefined
+      booted = await bootstrap(env, makeGovernedDeps(host.host))
+      const persisted = await waitWriteState(
+        path,
+        runId,
+        (state) =>
+          state.operation?.outcome_kind === 'succeeded' &&
+          state.call?.conclusion === 'succeeded' &&
+          state.terminalCount === 1 &&
+          state.finalizeReceiptCount === 1,
+        20_000
+      )
+      expect(persisted.operation?.status).toBe('succeeded')
+      expect(persisted.operation?.outcome_outbound).toBe(1)
+      expect(persisted.verifications.length).toBeGreaterThan(0)
+      expect(
+        persisted.verifications.some(
+          (verification) => verification.conclusion === 'succeeded' && verificationMatchedOperation(verification.receipt_json) === true
+        )
+      ).toBe(true)
+      expect(persisted.terminalCount).toBe(1)
+      expect(persisted.finalizeReceiptCount).toBe(1)
+      expect(backend.requests.filter((request) => request.method === 'POST')).toHaveLength(1)
+      expect(backend.requests.filter((request) => request.method === 'GET').length).toBeGreaterThanOrEqual(1)
+    } finally {
+      if (booted !== undefined) await booted.close()
       await model.close()
       await backend.close()
     }
