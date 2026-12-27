@@ -14,7 +14,7 @@ import type {
   NormalizedRouteHint,
 } from '@eosway/lodestar-control'
 
-import { projectModelSystemAndTools } from '../model.js'
+import { projectModelSystemAndTools, type ModelService } from '../model.js'
 
 export interface LifecycleSyntheticModelInput {
   readonly scope: TrustedScope
@@ -34,9 +34,21 @@ export interface LifecycleSyntheticModel {
   respond(input: LifecycleSyntheticModelInput): unknown | Promise<unknown>
 }
 
-export interface LifecycleModelExecutionOptions {
+export interface LifecycleModelGrantClaimInput {
+  readonly scope: TrustedScope
+  readonly runId: RunId
+  readonly attemptId: string
+  readonly permissionRef?: string
+}
+
+export interface LifecycleModelPermit {
+  consume(): boolean
+}
+
+export type ClaimLifecycleModelGrant = (input: LifecycleModelGrantClaimInput) => LifecycleModelPermit | undefined
+
+interface LifecycleModelExecutionCommonOptions {
   readonly definitions: readonly LifecycleToolDefinition[]
-  readonly syntheticModel: LifecycleSyntheticModel
   readonly onModelRequest?: (input: {
     readonly runId: string
     readonly attemptId: string
@@ -49,6 +61,17 @@ export interface LifecycleModelExecutionOptions {
   }) => void
   readonly maxContextBytes?: number
 }
+
+export interface LifecycleSyntheticModelExecutionOptions extends LifecycleModelExecutionCommonOptions {
+  readonly syntheticModel: LifecycleSyntheticModel
+}
+
+export interface LifecycleRealModelExecutionOptions extends LifecycleModelExecutionCommonOptions {
+  readonly modelService: ModelService
+  readonly claimModelGrant: ClaimLifecycleModelGrant
+}
+
+export type LifecycleModelExecutionOptions = LifecycleSyntheticModelExecutionOptions | LifecycleRealModelExecutionOptions
 
 function parseJsonObject(value: string | undefined): Record<string, unknown> {
   if (value === undefined) return {}
@@ -746,6 +769,9 @@ interface PreparedState {
  */
 export function createLifecycleModelExecution(options: LifecycleModelExecutionOptions): LifecycleModelExecutionPort {
   const preparedStates = new WeakMap<object, PreparedState>()
+  const realOptions = 'modelService' in options ? options : undefined
+  const syntheticOptions = realOptions === undefined ? (options as LifecycleSyntheticModelExecutionOptions) : undefined
+  const modelSource = realOptions === undefined ? syntheticOptions!.syntheticModel.model : realOptions.modelService.model
 
   const prepare = async (input: {
     readonly scope: TrustedScope
@@ -805,7 +831,7 @@ export function createLifecycleModelExecution(options: LifecycleModelExecutionOp
       if (projected === undefined) return prepareInvalid('watermark')
       sourceEntries = projected
     }
-    const modelInfo = readModelInfo(options.syntheticModel.model)
+    const modelInfo = readModelInfo(modelSource)
     if (modelInfo === undefined) return { kind: 'stopped' as const, reason: 'invalid-model' as const }
     const entries = toRuntimeEntries(context, sourceEntries)
     const toolLoadout = options.definitions.map((definition) => ({
@@ -985,7 +1011,7 @@ export function createLifecycleModelExecution(options: LifecycleModelExecutionOp
       return { modelInfo, modelRef, toolCatalogRevision, digest }
     }
 
-    const streamFn = async (_model: unknown, piContext: unknown) => {
+    const streamFn = async (_model: unknown, piContext: unknown, streamOptions?: unknown) => {
       if (state.streamEntered) {
         const stream = createLocalStream()
         stream.push({ type: 'error', error: new Error('duplicate stream entry') })
@@ -1025,6 +1051,20 @@ export function createLifecycleModelExecution(options: LifecycleModelExecutionOp
       if (gateResult === null || typeof gateResult !== 'object' || gateResult.ok !== true) return failureStream('authority-lost')
       if (typeof gateResult.finalGate !== 'function') return failureStream('authority-lost')
       const finalGate: () => boolean = gateResult.finalGate
+      let realBoundStream: ReturnType<typeof createBoundModelStream> | undefined
+      if (realOptions !== undefined) {
+        const permit = realOptions.claimModelGrant({ scope: state.scope, runId: state.runId, attemptId: state.attemptId })
+        if (permit === undefined) return failureStream('authority-lost')
+        realBoundStream = createBoundModelStream(
+          realOptions.modelService,
+          permit,
+          () => {
+            state.actualSent = true
+            state.responded = true
+          },
+          () => failureStream('authority-lost') as never
+        )
+      }
       const frozenActual = freezeValue({
         runId: state.runId,
         attemptId: state.attemptId,
@@ -1073,11 +1113,14 @@ export function createLifecycleModelExecution(options: LifecycleModelExecutionOp
         gatePassed = false
       }
       if (!gatePassed) return failureStream('authority-lost')
+      if (realOptions !== undefined) {
+        return await realBoundStream!(_model as never, piContext as never, streamOptions as never)
+      }
       state.actualSent = true
       state.responded = true
       const stream = createLocalStream()
       void Promise.resolve(
-        options.syntheticModel.respond({
+        syntheticOptions!.syntheticModel.respond({
           scope: state.scope,
           runId: state.runId,
           attemptId: state.attemptId,
@@ -1140,7 +1183,7 @@ export function createLifecycleModelExecution(options: LifecycleModelExecutionOp
           messages: state.snapshot.messages as never,
           model: { model: state.modelInfo.id, provider: state.modelInfo.provider, api: state.modelInfo.api },
         },
-        model: options.syntheticModel.model as never,
+        model: modelSource as never,
         streamFn: streamFn as never,
         coordinator: { reportFact() {} },
         toolBoundary: {
@@ -1198,5 +1241,19 @@ export function createLifecycleModelExecution(options: LifecycleModelExecutionOp
     async deliverContinuation(input) {
       void input
     },
+  }
+}
+
+/** Internal single-use Pi stream adapter; exported only for direct module-level negative coverage. */
+export function createBoundModelStream(
+  modelService: ModelService,
+  permit: LifecycleModelPermit,
+  onSent: () => void,
+  rejectedModelStream: () => ReturnType<ModelService['streamFn']>
+): ModelService['streamFn'] {
+  return (model, context, streamOptions) => {
+    if (!permit.consume()) return rejectedModelStream()
+    onSent()
+    return modelService.streamFn(model, context, streamOptions)
   }
 }

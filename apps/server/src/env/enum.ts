@@ -39,6 +39,12 @@ export type LogLevel = (typeof LOG_LEVELS)[number]
 /** 未设置 `LOG_LEVEL` 时的取值。改它等于改默认日志量，不要把告警降级成日志。 */
 export const DEFAULT_LOG_LEVEL: LogLevel = 'info'
 
+/** 启动模式：默认普通路径；显式 governed 才进入治理装配。 */
+export type RuntimeMode = 'ordinary' | 'governed'
+
+/** 未设置 `LODESTAR_RUNTIME_MODE` 时的唯一共享缺省值。 */
+export const DEFAULT_RUNTIME_MODE: RuntimeMode = 'ordinary'
+
 /** 数据范围策略：`require` 缺声明即装载失败；`off` 只统计。 */
 export const SCOPE_POLICY: EnumSetting<DataScopePolicy> = {
   variable: 'LODESTAR_SCOPE_POLICY',

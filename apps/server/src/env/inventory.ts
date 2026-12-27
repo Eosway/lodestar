@@ -11,7 +11,7 @@
  * 与解析器的默认值之间只有少数几处（`SCOPE_POLICY.fallback` 这类单一来源常量）有用例互指。
  */
 
-import { APPROVAL_LIMITS, CONTEXT_LIMITS, MODEL_THINKING, MODEL_THINKING_FORMAT } from './enum.js'
+import { APPROVAL_LIMITS, CONTEXT_LIMITS, DEFAULT_RUNTIME_MODE, MODEL_THINKING, MODEL_THINKING_FORMAT } from './enum.js'
 
 /** 变量分组：只看名字不容易判断「这个变量影响什么」，分组让说明书可用。 */
 export type EnvGroup = 'model' | 'access' | 'storage' | 'service' | 'confirmation' | 'dev'
@@ -118,6 +118,13 @@ export const ENV_INVENTORY: readonly EnvVarEntry[] = [
     purpose: '数据范围闸门：`require` 要求每个端点声明 `dataScope`，`off` 只统计不拦。',
   },
   { name: 'LODESTAR_WRITE_TOOLS', group: 'service', required: false, default: 'off', purpose: '写类工具开关：`off` 时写工具不注册给模型，`on` 才放开。' },
+  {
+    name: 'LODESTAR_RUNTIME_MODE',
+    group: 'service',
+    required: false,
+    default: DEFAULT_RUNTIME_MODE,
+    purpose: '启动模式：缺省 ordinary 走普通协调器；显式 governed 进入治理生命周期，需要可信 GovernanceHost，非法值启动即拒绝。',
+  },
   {
     name: 'LODESTAR_RUN_TIMEOUT_MS',
     group: 'service',

@@ -4,6 +4,7 @@ import { join, relative } from 'node:path'
 import { describe, expect, it } from 'vitest'
 
 import { DEFAULT_LOG_LEVEL } from '../../src/env/enum.js'
+import { DEFAULT_RUNTIME_MODE } from '../../src/env/enum.js'
 import { ENV_GROUPS, ENV_INVENTORY } from '../../src/env/inventory.js'
 import { DEFAULT_DATABASE_PATH } from '../../src/env/paths.js'
 import { SCOPE_POLICY, WRITE_TOOLS } from '../../src/env/enum.js'
@@ -143,5 +144,13 @@ describe('env inventory', () => {
   it('keeps the skipped generic reader free of literal variable names', () => {
     const text = readFileSync(join(SRC_ROOT, 'env', 'script-entry.ts'), 'utf8')
     expect([...text.matchAll(/'([A-Z][A-Z0-9_]{3,})'/g)].map((match) => match[1])).toEqual([])
+  })
+})
+
+describe('runtime mode inventory default', () => {
+  it('keeps the documented runtime mode default tied to DEFAULT_RUNTIME_MODE', () => {
+    const runtimeMode = ENV_INVENTORY.find((entry) => entry.name === 'LODESTAR_RUNTIME_MODE')
+    expect(runtimeMode).toMatchObject({ name: 'LODESTAR_RUNTIME_MODE', required: false, default: DEFAULT_RUNTIME_MODE })
+    expect(DEFAULT_RUNTIME_MODE).toBe('ordinary')
   })
 })

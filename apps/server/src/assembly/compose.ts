@@ -1,6 +1,7 @@
 import { createFetchTransport, type RegisteredTool, type ToolRegistry, type Transport } from '@eosway/lodestar-runtime'
 import { loadCapset as loadCapsetFromDisk } from '@eosway/lodestar-runtime/node'
 import type { FastifyInstance } from 'fastify'
+import type { LifecycleGovernedSqliteStore } from '@eosway/lodestar-persistence/sqlite'
 
 /** 装载产物的类型从装载函数本身取：装配与装卸载必须共用同一份定义，不从第二个入口再声明一次。 */
 export type LoadedCapset = Awaited<ReturnType<typeof loadCapsetFromDisk>>
@@ -19,6 +20,8 @@ import { createRunCoordinator, type CoordinatorBudgets, type RunCoordinator, typ
 import { WaitService } from '../run/waits/index.js'
 import type { RuntimeStore, WaitInputReplayStore } from '../store/runtime/index.js'
 import { wireWriteTools, type WithheldTool } from '../write-tools.js'
+import type { GovernanceHost } from '../identity.js'
+import { createGovernedLifecycleRuntime } from './governance.js'
 import type { ServerSettings } from './settings.js'
 
 export type { ServerLogger }
@@ -276,4 +279,34 @@ export async function compose(input: ComposeInput): Promise<Composed> {
     maxToolCalls: settings.maxToolCalls,
     close,
   }
+}
+
+export interface ComposeGovernedInput {
+  readonly settings: ServerSettings
+  readonly store: LifecycleGovernedSqliteStore
+  readonly host: GovernanceHost
+  readonly logger: ServerLogger
+}
+
+export interface GovernedComposed {
+  readonly app: FastifyInstance
+  readonly recoverInitial: () => Promise<void>
+  readonly startRecoveryLoop: () => void
+  readonly close: () => Promise<void>
+}
+
+/**
+ * Private normal-startup governance composition. The caller owns the already
+ * opened lifecycle store and its lock; this function never opens or closes it.
+ */
+export async function composeGoverned(input: ComposeGovernedInput): Promise<GovernedComposed> {
+  const modelService = createModelService(input.settings.model)
+  return createGovernedLifecycleRuntime({
+    store: input.store,
+    host: input.host,
+    databasePath: input.settings.databasePath,
+    modelService,
+    logger: input.logger,
+    recoveryIntervalMs: input.settings.approvalSweepMs,
+  })
 }

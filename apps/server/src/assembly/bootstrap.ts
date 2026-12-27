@@ -2,17 +2,21 @@ import type { Writable } from 'node:stream'
 
 import { CapsetLoadError } from '@eosway/lodestar-runtime'
 import { loadCapset as loadCapsetFromDisk } from '@eosway/lodestar-runtime/node'
+import { openLifecycleGovernedSqliteStore, type LifecycleGovernedSqliteStore } from '@eosway/lodestar-persistence/sqlite'
 import type { FastifyInstance } from 'fastify'
 
 import { DatabaseLockedError } from '../db-lock.js'
-import { databaseLocation, DEFAULT_LOG_LEVEL, EnvError, LOG_LEVEL, readEnum, type EnvSource } from '../env/index.js'
+import { databaseLocation, EnvError, type EnvSource } from '../env/index.js'
 import { exitProcess } from '../exit.js'
+import type { GovernanceHost } from '../identity.js'
 import { createLogger, type ServerLogger } from '../logging.js'
 import { loadSchemas } from '../schemas.js'
 import { scopeLog } from '../scope-policy.js'
 import { openRuntimeStore, type RuntimeStore, type WaitInputReplayStore } from '../store/runtime/index.js'
-import { compose, type Composed, type LoadedCapset } from './compose.js'
-import { readSettings, type ServerSettings } from './settings.js'
+import { composeGoverned, compose, type Composed, type GovernedComposed, type LoadedCapset } from './compose.js'
+import { readSettings, type ParsedSettings, type ServerSettings } from './settings.js'
+
+type RuntimeSettings = ParsedSettings['settings']
 
 /** 监听实现：测试注入假实现，生产用 fastify 自己的。 */
 export type ListenFn = (app: FastifyInstance, options: { readonly port: number; readonly host: string }) => Promise<string>
@@ -28,32 +32,64 @@ export interface BootstrapDeps {
   readonly signals?: boolean
 }
 
+export interface GovernedBootstrapDeps {
+  readonly logger?: ServerLogger
+  readonly listen?: ListenFn
+  readonly signals?: boolean
+  readonly governed: { readonly governanceHost?: GovernanceHost }
+}
+
 export interface Bootstrapped {
   readonly composed: Composed
   readonly address: string
   readonly close: () => Promise<void>
 }
 
+export interface GovernedBootstrapped {
+  readonly mode: 'governed'
+  readonly activePaths: readonly ['lifecycle']
+  readonly address: string
+  readonly close: () => Promise<void>
+}
+
+function missingGovernanceHost(): EnvError {
+  return new EnvError('LODESTAR_RUNTIME_MODE=governed 需要可信 GovernanceHost', { variable: 'LODESTAR_RUNTIME_MODE' })
+}
+
 /**
- * 启动边界：读配置 → 打开 runtime 仓储 → 装载 capset → 唯一 compose → recover → listen → 信号。
+ * 启动边界：解析模式 → ordinary 走原 runtime 仓储/coordinator，governed 走唯一 lifecycle store。
  *
- * 只使用 runtime_* 表；旧库文件保持原样（不重建、不迁移、不认领旧 pending、不写旧表）。
+ * ordinary 只使用 runtime_* 表；治理分支由 bootstrap 独占唯一 store 与锁，恢复成功后才 listen。
  */
-export async function bootstrap(env: EnvSource, deps: BootstrapDeps = {}): Promise<Bootstrapped> {
-  const logger = deps.logger ?? createLogger({ level: readEnum(env, LOG_LEVEL) ?? DEFAULT_LOG_LEVEL })
+export function bootstrap(env: EnvSource, deps?: BootstrapDeps): Promise<Bootstrapped>
+export function bootstrap(env: EnvSource, deps: GovernedBootstrapDeps): Promise<GovernedBootstrapped>
+export async function bootstrap(env: EnvSource, deps: BootstrapDeps | GovernedBootstrapDeps = {}): Promise<Bootstrapped | GovernedBootstrapped> {
   const parsed = readSettings(env)
   const { settings } = parsed
+  if (deps.logger === undefined) {
+    deps = { ...deps, logger: createLogger({ level: settings.logLevel }) }
+  }
+  const logger = deps.logger as ServerLogger
   for (const warning of parsed.warnings) logger.warn({ dimension: 'settings' }, warning)
 
+  if (settings.runtimeMode === 'ordinary') return startOrdinary(settings, deps)
+  const host = 'governed' in deps ? deps.governed.governanceHost : undefined
+  if (host === undefined) throw missingGovernanceHost()
+  return startGoverned(settings, host, deps)
+}
+
+async function startOrdinary(settings: RuntimeSettings, deps: BootstrapDeps | GovernedBootstrapDeps): Promise<Bootstrapped> {
+  const ordinaryDeps = deps as BootstrapDeps
+  const logger = ordinaryDeps.logger ?? createLogger({ level: settings.logLevel })
   let store: (RuntimeStore & WaitInputReplayStore) | undefined
   let started: Composed | undefined
   try {
-    const openStore = deps.openStore ?? ((databasePath: string) => openRuntimeStore(databasePath, { logger }))
+    const openStore = ordinaryDeps.openStore ?? ((databasePath: string) => openRuntimeStore(databasePath, { logger }))
     store = openStore(settings.databasePath)
     const opened = store
 
     const load =
-      deps.loadCapset ??
+      ordinaryDeps.loadCapset ??
       ((loaded: ServerSettings) => loadCapsetFromDisk({ dir: loaded.capsetDir, schemas: loadSchemas(), dataScopePolicy: loaded.scopePolicy }))
 
     const capset = await load(settings).catch((error: unknown) => {
@@ -72,7 +108,7 @@ export async function bootstrap(env: EnvSource, deps: BootstrapDeps = {}): Promi
     // B-7/E2：接管持久状态必须先于对外提供 HTTP；恢复失败则关闭仓储并中止启动。
     await built.coordinator.recover()
 
-    const listen: ListenFn = deps.listen ?? ((server, options) => server.listen(options))
+    const listen: ListenFn = ordinaryDeps.listen ?? ((server, options) => server.listen(options))
     const address = await listen(built.app, { port: settings.port, host: settings.host })
 
     const location = databaseLocation(settings.databasePath)
@@ -94,7 +130,7 @@ export async function bootstrap(env: EnvSource, deps: BootstrapDeps = {}): Promi
       await built.close()
     }
 
-    if (deps.signals !== false) {
+    if (ordinaryDeps.signals !== false) {
       for (const signal of ['SIGINT', 'SIGTERM'] as const) {
         process.once(signal, () => {
           logger.info({ signal }, 'lodestar-server shutting down')
@@ -111,8 +147,75 @@ export async function bootstrap(env: EnvSource, deps: BootstrapDeps = {}): Promi
   }
 }
 
-/** 尽力关掉已开的 runtime 仓储：失败不抛，调用方正在往外抛原始错误。 */
-async function releaseQuietly(store: RuntimeStore | undefined): Promise<void> {
+async function startGoverned(settings: RuntimeSettings, host: GovernanceHost, deps: BootstrapDeps | GovernedBootstrapDeps): Promise<GovernedBootstrapped> {
+  const logger = deps.logger ?? createLogger({ level: settings.logLevel })
+  let store: LifecycleGovernedSqliteStore | undefined
+  let governed: GovernedComposed | undefined
+  try {
+    store = openLifecycleGovernedSqliteStore(settings.databasePath)
+    const openedStore = store
+    const composed = await composeGoverned({ settings, store: openedStore, host, logger })
+    governed = composed
+    {
+      const store = openedStore
+      const governed = composed
+      const listen: ListenFn = deps.listen ?? ((server, options) => server.listen(options))
+      const listenOptions = { port: settings.port, host: settings.host }
+      await governed.recoverInitial()
+      const address = await listen(governed.app, listenOptions)
+      governed.startRecoveryLoop()
+
+      const location = databaseLocation(settings.databasePath)
+      logger.info(
+        {
+          address,
+          runtimeMode: 'governed',
+          databasePath: location.absolute,
+          configuredDatabasePath: location.configured,
+          cwd: location.cwd,
+          host: settings.host,
+        },
+        'lodestar-server listening'
+      )
+
+      const signalHandlers: Array<{ readonly signal: 'SIGINT' | 'SIGTERM'; readonly handler: () => void }> = []
+      let closePromise: Promise<void> | undefined
+      const close = (): Promise<void> => {
+        if (closePromise !== undefined) return closePromise
+        for (const entry of signalHandlers) process.removeListener(entry.signal, entry.handler)
+        signalHandlers.length = 0
+        closePromise = (async () => {
+          try {
+            await governed.close()
+          } finally {
+            store.close()
+          }
+        })()
+        return closePromise
+      }
+
+      if (deps.signals !== false) {
+        for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+          const handler = (): void => {
+            logger.info({ signal }, 'lodestar-server shutting down')
+            void close().catch((error: unknown) => reportStartupFailure(error))
+          }
+          signalHandlers.push({ signal, handler })
+          process.once(signal, handler)
+        }
+      }
+
+      return { mode: 'governed', activePaths: ['lifecycle'], address, close }
+    }
+  } catch (error) {
+    if (governed !== undefined) await governed.close()
+    await releaseQuietly(store)
+    throw error
+  }
+}
+
+/** 尽力关掉已开的仓储：失败不抛，调用方正在往外抛原始错误。 */
+async function releaseQuietly(store: { close(): void } | undefined): Promise<void> {
   if (store === undefined) return
   try {
     store.close()

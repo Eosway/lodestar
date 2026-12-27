@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
 import { isLoopbackHost, readSettings, REQUIRED_ENV_VARS } from '../../../src/assembly/settings.js'
+import { DEFAULT_RUNTIME_MODE } from '../../../src/env/enum.js'
 import { EnvError } from '../../../src/env/errors.js'
 import type { EnvSource } from '../../../src/env/readers.js'
 
@@ -279,5 +280,25 @@ describe('model thinking settings', () => {
     expect(blanks.warnings).toEqual([])
     expect('thinking' in blanks.settings.model).toBe(false)
     expect('thinkingFormat' in blanks.settings.model).toBe(false)
+  })
+})
+
+describe('runtime mode settings', () => {
+  it('defaults runtimeMode to DEFAULT_RUNTIME_MODE only when unset and accepts exact ordinary and governed', () => {
+    const defaulted = readSettings(env())
+    expect(defaulted.settings.runtimeMode).toBe(DEFAULT_RUNTIME_MODE)
+    expect(readSettings(env({ LODESTAR_RUNTIME_MODE: undefined })).settings.runtimeMode).toBe(DEFAULT_RUNTIME_MODE)
+    expect(DEFAULT_RUNTIME_MODE).toBe('ordinary')
+    expect(defaulted.warnings).toEqual([])
+    expect(readSettings(env({ LODESTAR_RUNTIME_MODE: 'ordinary' })).settings.runtimeMode).toBe('ordinary')
+    expect(readSettings(env({ LODESTAR_RUNTIME_MODE: 'governed' })).settings.runtimeMode).toBe('governed')
+  })
+
+  it('rejects empty, whitespace, case-changed and unknown runtime mode values as EnvError without normalization', () => {
+    for (const raw of ['', ' ', '\t', '\n', ' ordinary ', 'ordinary ', ' governed', 'GOVERNED', 'Ordinary', 'legacy', '1', 'off', 'strict']) {
+      const error = envErrorOf(() => readSettings(env({ LODESTAR_RUNTIME_MODE: raw })))
+      expect(error.fields).toMatchObject({ variable: 'LODESTAR_RUNTIME_MODE', value: raw })
+      expect(error.message).toContain('LODESTAR_RUNTIME_MODE')
+    }
   })
 })

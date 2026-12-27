@@ -9,6 +9,7 @@ import {
   CONTEXT_MAX_BYTES_RANGE,
   APPROVAL_TTL_RANGE,
   DEFAULT_DATABASE_PATH,
+  DEFAULT_RUNTIME_MODE,
   EnvError,
   LOG_LEVEL,
   MODEL_THINKING,
@@ -21,6 +22,7 @@ import {
   SCOPE_POLICY,
   WRITE_TOOLS,
   type EnvSource,
+  type RuntimeMode,
   type WriteToolsMode,
 } from '../env/index.js'
 import type { ModelConfig } from '../model.js'
@@ -73,7 +75,7 @@ export interface ServerSettings {
  * 由启动边界决定。两者分开后，`compose` 只需要 `settings`，不会顺手把日志也打了。
  */
 export interface ParsedSettings {
-  readonly settings: ServerSettings
+  readonly settings: ServerSettings & { readonly runtimeMode: RuntimeMode }
   readonly warnings: readonly string[]
 }
 
@@ -145,6 +147,16 @@ function readOptIn(variable: string, raw: string | undefined, offMeaning: string
 
 function readDevAllowPublic(env: EnvSource): boolean {
   return readOptIn(DEV_ALLOW_PUBLIC, env[DEV_ALLOW_PUBLIC], '不开启')
+}
+
+function readRuntimeMode(env: EnvSource): RuntimeMode {
+  const raw = env.LODESTAR_RUNTIME_MODE
+  if (raw === undefined) return DEFAULT_RUNTIME_MODE
+  if (raw === 'ordinary' || raw === 'governed') return raw
+  throw new EnvError('环境变量 LODESTAR_RUNTIME_MODE 只能是 ordinary 或 governed', {
+    variable: 'LODESTAR_RUNTIME_MODE',
+    value: raw,
+  })
 }
 
 /**
@@ -241,6 +253,7 @@ export function readSettings(env: EnvSource): ParsedSettings {
   const contextMaxBytes = readBoundedInteger(env, 'LODESTAR_CONTEXT_MAX_BYTES', CONTEXT_LIMITS.maxBytes, CONTEXT_MAX_BYTES_RANGE, warnings)
 
   const logLevel = requireEnum(env, LOG_LEVEL, env.LOG_LEVEL)
+  const runtimeMode = readRuntimeMode(env)
 
   // 空串（引用未定义变量就是空串）与纯空白等同「未配置」：空密钥等于公开密钥，模型可以自己铸牌。
   const confirmationSecret = normalizeConfirmationSecret(env.LODESTAR_CONFIRMATION_SECRET)
@@ -283,6 +296,7 @@ export function readSettings(env: EnvSource): ParsedSettings {
       approvalSweepMs,
       contextMaxBytes,
       logLevel,
+      runtimeMode,
       devIdentity: {
         // 未设置才用默认；显式写成空白等于「配了一个没有名字的身份」，属于配置错误。
         id: identityMode === 'dev' ? readNonBlank(env, 'ACTOR_ID', 'dev-user') : (env.ACTOR_ID ?? 'dev-user'),
