@@ -520,6 +520,16 @@ async function waitWriteState(
   }, timeoutMs)
 }
 
+function hasPersistedWriteBranch(state: PersistedWriteState): boolean {
+  if (state.terminalCount > 0 || state.finalizeReceiptCount > 0) return true
+  if (state.operation?.outcome_kind === null || state.operation?.outcome_kind === undefined) return false
+  if (state.call?.conclusion === null || state.call?.conclusion === undefined) return false
+  if (state.operation.outcome_kind === 'unknown') {
+    return state.verifications.some((verification) => verification.conclusion !== null)
+  }
+  return true
+}
+
 function verificationMatchedOperation(receiptJson: string | null): boolean | undefined {
   if (receiptJson === null) return undefined
   try {
@@ -1214,13 +1224,14 @@ describe('P02-40 normal governed outbound', () => {
     const capsetDir = writeCapsetDir('p02-40-b3-write-bf')
     mutateJsonFile(join(capsetDir, 'bindings', 'device.add.json'), (value) => {
       const request = value.request as Record<string, unknown>
-      request.businessFailure = { when: { path: '$.error', equals: 1 } }
+      request.businessFailure = { when: { path: '$.flag', equals: 1 } }
+      request.extract = { error: '$.error' }
     })
     const backend = await startLoopbackServer(
       defaultBackendHandler({
         postResponse: (_request, response) => {
           response.writeHead(200, { 'content-type': 'application/json' })
-          response.end(JSON.stringify({ error: 1 }))
+          response.end(JSON.stringify({ error: 0, flag: 1 }))
         },
         getResponse: (_request, response) => {
           response.writeHead(200, { 'content-type': 'application/json' })
@@ -1252,14 +1263,7 @@ describe('P02-40 normal governed outbound', () => {
       })
       expect([200, 201]).toContain(decision.status)
       await waitFor(async () => (backend.requests.some((request) => request.method === 'POST') ? true : undefined), 10_000)
-      const persisted = await waitWriteState(
-        path,
-        runId,
-        (state) =>
-          state.operation?.outcome_kind === 'unknown' &&
-          state.call?.conclusion === 'unknown' &&
-          state.verifications.some((verification) => verification.conclusion !== null)
-      )
+      const persisted = await waitWriteState(path, runId, hasPersistedWriteBranch)
       expect(persisted.operation?.status).toBe('unknown')
       expect(persisted.operation?.outcome_kind).toBe('unknown')
       expect(persisted.operation?.outcome_code).toBe('OPERATION_OUTCOME_UNKNOWN')
@@ -1605,14 +1609,7 @@ describe('P02-40 normal governed outbound', () => {
       })
       expect([200, 201]).toContain(decision.status)
       await waitFor(async () => (backend.requests.some((request) => request.method === 'POST') ? true : undefined), 10_000)
-      const persisted = await waitWriteState(
-        path,
-        runId,
-        (state) =>
-          state.operation?.outcome_kind === 'unknown' &&
-          state.call?.conclusion === 'unknown' &&
-          state.verifications.some((verification) => verification.conclusion !== null)
-      )
+      const persisted = await waitWriteState(path, runId, hasPersistedWriteBranch)
       expect(persisted.operation?.status).toBe('unknown')
       expect(persisted.operation?.outcome_kind).toBe('unknown')
       expect(persisted.call?.conclusion).toBe('unknown')
