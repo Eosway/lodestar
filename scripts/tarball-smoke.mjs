@@ -24,10 +24,10 @@
  * `workspace:*` 也改写成同一个合成版本 → `npm pack`（此时已不含 `workspace:`，不需要任何改写能力）
  * → 消费者项目全用 `file:` + npm `overrides` 装一遍。
  */
-import { execSync } from 'node:child_process'
+import { execFileSync, execSync } from 'node:child_process'
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
@@ -92,7 +92,13 @@ function assertRewritten(name, manifest, label) {
 
 /** 从 tarball 里读 manifest：验的是「真正会被发布出去的那份」，不是暂存目录。 */
 function tarballManifest(tgz) {
-  return JSON.parse(execSync(`tar -xzOf "${tgz}" package/package.json`, { encoding: 'utf8', stdio: 'pipe' }))
+  return JSON.parse(
+    execFileSync('tar', ['-xzOf', basename(tgz), 'package/package.json'], {
+      cwd: dirname(tgz),
+      encoding: 'utf8',
+      stdio: 'pipe',
+    })
+  )
 }
 
 /** 扫安装树里所有 `@eosway/lodestar-*` 的 package.json，用来抓「嵌套依赖被解析到了别处」。 */

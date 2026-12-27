@@ -24,12 +24,15 @@ const client = await import('@eosway/lodestar-client')
 const vue = await import('@eosway/lodestar-vue')
 const runtime = await import('@eosway/lodestar-runtime')
 
-await check('spec: 28 个错误码，含确认令牌、条目/审批/驳回、中止、溢出、表单提交两码、被取代结局码与结果不明写操作码', () => {
+await check('spec: 30 个错误码，含确认令牌、条目/审批/驳回、中止、溢出、表单提交两码、被取代结局码、结果不明写操作码与授权结局码', () => {
   // 数字随词表变：0.3.5 退役了 `CONFIRMATION_REJECTED` / `CONFIRMATION_CANCELLED`
   // （0.3.0 删驳回理由后已无发射点），新增条目层结局码 `USER_REJECTED`；
   // s9a 再加 `CONFIRMATION_SUPERSEDED`（待批调用被新的表单提交取代）。
   // 0.4.0 W1a 再加任务级结局码 `OPERATION_OUTCOME_UNKNOWN`（结果不明写操作，非 wire 码，不可自动重试）。
-  assert.equal(spec.ERROR_CODES.length, 28)
+  // A04-4 再加授权结局码 AUTHORIZATION_REVOKED / AUTHORIZATION_TIMEOUT（不可自动重试）。
+  assert.equal(spec.ERROR_CODES.length, 30)
+  assert.ok(spec.ERROR_CODES.includes('AUTHORIZATION_REVOKED'), '缺少错误码 AUTHORIZATION_REVOKED')
+  assert.ok(spec.ERROR_CODES.includes('AUTHORIZATION_TIMEOUT'), '缺少错误码 AUTHORIZATION_TIMEOUT')
   for (const code of [
     'CONFIRMATION_REQUIRED',
     'CONFIRMATION_SUPERSEDED',
