@@ -2,7 +2,9 @@ import { flushPromises } from '@vue/test-utils'
 import { effectScope } from 'vue'
 import { describe, expect, it } from 'vitest'
 
-import { useLodestarTaskRun, type RunSnapshot } from '../../src/index.js'
+import type { RunSnapshot } from '@eosway/lodestar-spec'
+
+import { useLodestarTaskRun } from '../../src/index.js'
 
 import { makeClient, runEvent, runSnapshot, runView } from '../support/unit/support.js'
 

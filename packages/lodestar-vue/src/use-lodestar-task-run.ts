@@ -1,15 +1,14 @@
+import { LodestarError, type EventStreamCursor, type LodestarClient } from '@eosway/lodestar-client'
 import {
-  LodestarError,
+  isRunTerminal,
   type ApprovalWaitView,
   type ArchiveConversationResponse,
   type CancelRunResponse,
   type CreateRunRequest,
   type DecisionAction,
   type DecisionView,
-  type EventStreamCursor,
   type InputSubmissionView,
   type InputWaitView,
-  type LodestarClient,
   type OperationView,
   type RenameConversationResponse,
   type RunEvent,
@@ -21,8 +20,7 @@ import {
   type SessionEntryView,
   type TransientDeltaFrame,
   type WaitView,
-} from '@eosway/lodestar-client/contract'
-import { isRunTerminal } from '@eosway/lodestar-spec'
+} from '@eosway/lodestar-spec'
 import { computed, getCurrentScope, onScopeDispose, ref, shallowRef } from 'vue'
 
 import type {

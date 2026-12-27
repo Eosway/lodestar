@@ -2,18 +2,11 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, expectTypeOf, it } from 'vitest'
 
+import type { ReauthorizeRunOptions } from '@eosway/lodestar-client'
+import type { ReauthorizeRequest, ReauthorizeResponse, RunAuthorizationView, StreamReadyControl } from '@eosway/lodestar-spec'
+
 import * as vue from '../../src/index.js'
-import type {
-  AttachRunOptions,
-  ReauthorizeRequest,
-  ReauthorizeResponse,
-  ReauthorizeRunOptions,
-  RestoreConversationOptions,
-  RunAuthorizationView,
-  StreamReadyControl,
-  UseLodestarTaskRun,
-  UseLodestarTaskRunOptions,
-} from '../../src/index.js'
+import type { AttachRunOptions, RestoreConversationOptions, UseLodestarTaskRun, UseLodestarTaskRunOptions } from '../../src/index.js'
 
 function packageRoot(): string {
   const candidates = [process.cwd(), join(process.cwd(), 'packages/lodestar-vue')]
@@ -31,19 +24,21 @@ function sourceFiles(dir: string): string[] {
 }
 
 describe('package export surface', () => {
-  it('keeps exactly the runtime values the package root promises', () => {
-    expect(Object.keys(vue).sort()).toEqual([
-      'IdentityEncodingError',
+  it('keeps exactly useLodestarTaskRun as the runtime value and exports no SDK API', () => {
+    expect(Object.keys(vue).sort()).toEqual(['useLodestarTaskRun'])
+    for (const key of [
+      'createLodestarClient',
       'LodestarClient',
       'LodestarError',
       'WIRE_ERROR_CODES',
-      'createLodestarClient',
       'errorForStatus',
+      'identityHeaders',
       'formatIdentityHeader',
       'formatPermissionsHeader',
-      'identityHeaders',
-      'useLodestarTaskRun',
-    ])
+      'IdentityEncodingError',
+    ]) {
+      expect(vue, `Vue 根不得再导出 SDK 运行时 ${key}`).not.toHaveProperty(key)
+    }
   })
 
   it('exposes typed task contracts without legacy run-switching options or receipt fields', () => {
@@ -83,6 +78,7 @@ describe('package export surface', () => {
       const text = readFileSync(file, 'utf8')
       expect(text, `${file.slice(root.length + 1)} 不得消费工具目录或缓存工具标题`).not.toMatch(/\b(capabilities|toolTitle)\b/)
       expect(text, `${file.slice(root.length + 1)} 不得写入原始 HTML`).not.toMatch(/v-html|innerHTML|outerHTML|insertAdjacentHTML/)
+      expect(text, `${file.slice(root.length + 1)} 不得再引用退役的 client contract 子路径`).not.toMatch(/@eosway\/lodestar-client\/contract/)
     }
   })
 })

@@ -1,8 +1,7 @@
 /**
- * 再导出 client 的稳定契约面（`@eosway/lodestar-client/contract`）：装着 Vue 绑定包就同时得到
- * 造 client 所需的构造面与类型面。本包自己的公开面逐名列出，便于精确守卫。
+ * 本包只公开 `useLodestarTaskRun` 与 Vue 专属类型；SDK 值/类型从 `@eosway/lodestar-client` 根导入，
+ * wire DTO 与身份头编解码从 `@eosway/lodestar-spec` 导入。
  */
-export * from '@eosway/lodestar-client/contract'
 export type {
   AttachRunOptions,
   LodestarMessage,

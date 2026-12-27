@@ -1,7 +1,9 @@
 import { flushPromises } from '@vue/test-utils'
 import { describe, expect, it, vi } from 'vitest'
 
-import { useLodestarTaskRun, type TransientDeltaFrame } from '../../src/index.js'
+import type { TransientDeltaFrame } from '@eosway/lodestar-spec'
+
+import { useLodestarTaskRun } from '../../src/index.js'
 
 import { T1, makeClient, operationView, runEvent, runSnapshot, runView } from '../support/unit/support.js'
 

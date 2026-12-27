@@ -22,16 +22,18 @@ const core = await import('@eosway/lodestar-core')
 const capset = await import('@eosway/lodestar-capset')
 const capsetNode = await import('@eosway/lodestar-capset/node')
 const client = await import('@eosway/lodestar-client')
-const contract = await import('@eosway/lodestar-client/contract')
 const vue = await import('@eosway/lodestar-vue')
 const runtime = await import('@eosway/lodestar-runtime')
 
-await check('spec: 28 个错误码，含确认令牌、条目/审批/驳回、中止、溢出、表单提交两码、被取代结局码与结果不明写操作码', () => {
+await check('spec: 30 个错误码，含确认令牌、条目/审批/驳回、中止、溢出、表单提交两码、被取代结局码、结果不明写操作码与授权结局码', () => {
   // 数字随词表变：0.3.5 退役了 `CONFIRMATION_REJECTED` / `CONFIRMATION_CANCELLED`
   // （0.3.0 删驳回理由后已无发射点），新增条目层结局码 `USER_REJECTED`；
   // s9a 再加 `CONFIRMATION_SUPERSEDED`（待批调用被新的表单提交取代）。
   // 0.4.0 W1a 再加任务级结局码 `OPERATION_OUTCOME_UNKNOWN`（结果不明写操作，非 wire 码，不可自动重试）。
-  assert.equal(spec.ERROR_CODES.length, 28)
+  // A04-4 再加授权结局码 AUTHORIZATION_REVOKED / AUTHORIZATION_TIMEOUT（不可自动重试）。
+  assert.equal(spec.ERROR_CODES.length, 30)
+  assert.ok(spec.ERROR_CODES.includes('AUTHORIZATION_REVOKED'), '缺少错误码 AUTHORIZATION_REVOKED')
+  assert.ok(spec.ERROR_CODES.includes('AUTHORIZATION_TIMEOUT'), '缺少错误码 AUTHORIZATION_TIMEOUT')
   for (const code of [
     'CONFIRMATION_REQUIRED',
     'CONFIRMATION_SUPERSEDED',
@@ -57,6 +59,12 @@ await check('spec: 发布的 tool schema 里审计只剩 logInput/logOutput（au
   assert.ok(audit, 'tool.schema.json 里没有 $defs.audit')
   assert.deepEqual(Object.keys(audit.properties).sort(), ['$schema', 'logInput', 'logOutput'])
   assert.equal(audit.required, undefined, '$defs.audit 不应有 required：读类不强制表态')
+})
+
+await check('spec: 根导出身份头编解码与 IdentityEncodingError', () => {
+  assert.equal(typeof spec.formatIdentityHeader, 'function', 'spec 根缺少 formatIdentityHeader')
+  assert.equal(typeof spec.formatPermissionsHeader, 'function', 'spec 根缺少 formatPermissionsHeader')
+  assert.equal(typeof spec.IdentityEncodingError, 'function', 'spec 根缺少 IdentityEncodingError')
 })
 
 await check('core: 授权与断言求值函数可调用，已退役的 compose 不再导出', () => {
@@ -87,21 +95,35 @@ await check('capset: ToolRegistry 与 /node 文件加载入口存在', () => {
   assert.equal(typeof capsetNode.loadCapset, 'function', 'capset/node 缺少 loadCapset')
 })
 
-await check('client: 主入口与 /contract 子路径都解析得开', () => {
+await check('client: 根精确导出六个运行时值，/contract 子路径退役', async () => {
+  assert.deepEqual(Object.keys(client).sort(), [
+    'LodestarClient',
+    'LodestarError',
+    'WIRE_ERROR_CODES',
+    'createLodestarClient',
+    'errorForStatus',
+    'identityHeaders',
+  ])
   assert.equal(typeof client.createLodestarClient, 'function')
-  // `/contract` 是给封装层的第二入口：能解析本身就是 rc.3 那次
-  // `ERR_PACKAGE_PATH_NOT_EXPORTED` 的回归判据，再核一个运行时符号与一个类型转出。
-  assert.equal(typeof contract.createLodestarClient, 'function')
-  assert.ok(Array.isArray(contract.WIRE_ERROR_CODES), '/contract 没带上 WIRE_ERROR_CODES')
-  assert.equal(typeof contract.formatIdentityHeader, 'function', '/contract 没转出 spec 的身份头编解码')
+  await assert.rejects(import('@eosway/lodestar-client/contract'), (error) => error?.code === 'ERR_PACKAGE_PATH_NOT_EXPORTED')
 })
 
-await check('vue: 能在 Node 里加载（vue peer 已解析）', () => {
+await check('vue: 根只导出 useLodestarTaskRun，不代转出 SDK API', () => {
+  assert.deepEqual(Object.keys(vue).sort(), ['useLodestarTaskRun'])
   assert.equal(typeof vue.useLodestarTaskRun, 'function')
-  // 0.2.0 起客户端工厂与身份头编码器都从 client 转出，vue 包不再自造包装层；
-  // 这里顺带核一次转出，避免「装得上但拿不到客户端」。
-  assert.equal(typeof vue.createLodestarClient, 'function')
-  assert.equal(typeof vue.LodestarError, 'function')
+  for (const name of [
+    'createLodestarClient',
+    'LodestarClient',
+    'LodestarError',
+    'WIRE_ERROR_CODES',
+    'errorForStatus',
+    'identityHeaders',
+    'formatIdentityHeader',
+    'formatPermissionsHeader',
+    'IdentityEncodingError',
+  ]) {
+    assert.equal(Object.hasOwn(vue, name), false, `vue 根不应再导出 ${name}`)
+  }
 })
 
 await check('runtime: 一次只读调用走完治理链并落审计', async () => {

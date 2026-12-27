@@ -7,6 +7,46 @@ import { RUN_ID, T1, event, frame, headersOf, json, sseResponse } from '../suppo
 const delta = (text: string) => ({ v: 2, type: 'message.delta', runId: RUN_ID, messageId: 'msg_1', text, attemptId: 'attempt_1' })
 
 describe('SSE stream contracts', () => {
+  it('rejects extra-key and missing-key stream-ready before live and only opens live on the exact five-key ready', async () => {
+    const validReady = { v: 2, type: 'stream-ready', runId: RUN_ID, throughSeq: 0, terminal: false }
+    const stream = [
+      frame('stream-ready', { ...validReady, extra: true }),
+      frame('stream-ready', { v: 2, type: 'stream-ready', runId: RUN_ID, throughSeq: 0 }),
+      frame('message.delta', delta('before-ready')),
+      frame('stream-ready', validReady),
+      frame('message.delta', delta('after-ready')),
+      frame('run-event', event(1, 'run.finished', { status: 'completed', answer: 'ok', endedAt: T1 }), 1),
+    ].join('')
+    const fetchMock = vi.fn<typeof fetch>(async () => sseResponse([stream]))
+    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock })
+    const diagnostics: Array<{ code: string; event: string }> = []
+    const ready: Array<{ throughSeq: number; terminal: boolean }> = []
+    const deltas: string[] = []
+    const events: number[] = []
+    let ends = 0
+
+    await client.subscribeEvents(RUN_ID, {
+      onDiagnostic: ({ code, event: name }) => diagnostics.push({ code, event: name }),
+      onStreamReady: (item) => ready.push(item),
+      onDelta: (item) => deltas.push(item.type === 'message.delta' ? item.text : item.type),
+      onEvent: (item) => events.push(item.seq),
+      onEnd: () => {
+        ends += 1
+      },
+    })
+
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(diagnostics).toEqual([
+      { code: 'invalid_stream_control', event: 'stream-ready' },
+      { code: 'invalid_stream_control', event: 'stream-ready' },
+      { code: 'invalid_transient_frame', event: 'message.delta' },
+    ])
+    expect(ready).toEqual([{ throughSeq: 0, terminal: false }])
+    expect(deltas).toEqual(['after-ready'])
+    expect(events).toEqual([1])
+    expect(ends).toBe(1)
+  })
+
   it('delivers valid transient and persistent frames while dropping malformed frames and unknown events', async () => {
     const streamReady = { v: 2, type: 'stream-ready', runId: RUN_ID, throughSeq: 1, terminal: false }
     const toast = { v: 2, type: 'ui.toast.issued', runId: RUN_ID, attemptId: 'attempt_1', operationId: 'op_toast', toolCallId: 'call_1', text: '完成' }

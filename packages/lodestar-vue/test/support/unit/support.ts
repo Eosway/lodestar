@@ -1,22 +1,22 @@
 import { vi } from 'vitest'
 
-import {
-  createLodestarClient,
-  type ApprovalWaitView,
-  type AssistantMessageEntryView,
-  type CancelRunResponse,
-  type DecisionAction,
-  type DecisionView,
-  type EntriesPageResponse,
-  type InputSubmissionView,
-  type InputWaitView,
-  type OperationView,
-  type RunEvent,
-  type RunSnapshot,
-  type RunView,
-  type SessionEntryView,
-  type UserInputEntryView,
-} from '../../../src/index.js'
+import { createLodestarClient } from '@eosway/lodestar-client'
+import type {
+  ApprovalWaitView,
+  AssistantMessageEntryView,
+  CancelRunResponse,
+  DecisionAction,
+  DecisionView,
+  EntriesPageResponse,
+  InputSubmissionView,
+  InputWaitView,
+  OperationView,
+  RunEvent,
+  RunSnapshot,
+  RunView,
+  SessionEntryView,
+  UserInputEntryView,
+} from '@eosway/lodestar-spec'
 
 export const T0 = '2026-12-18T00:00:00.000Z'
 export const T1 = '2026-12-18T00:00:01.000Z'

@@ -1,7 +1,10 @@
 import { flushPromises } from '@vue/test-utils'
 import { describe, expect, it, vi } from 'vitest'
 
-import { LodestarError, useLodestarTaskRun, type ConversationDetail, type SubscribeEventsOptions } from '../../src/index.js'
+import { LodestarError, type SubscribeEventsOptions } from '@eosway/lodestar-client'
+import type { ConversationDetail } from '@eosway/lodestar-spec'
+
+import { useLodestarTaskRun } from '../../src/index.js'
 
 import { T1, approvalWait, entriesPage, inputWait, makeClient, runEvent, runSnapshot, runView, userEntry } from '../support/unit/support.js'
 
