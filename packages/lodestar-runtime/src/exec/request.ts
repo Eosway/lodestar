@@ -1,7 +1,7 @@
+import { fillPath } from '@eosway/lodestar-core'
 import type { Binding } from '@eosway/lodestar-capset'
 
 import { applyMapping, type MappingContext } from '../mapping.js'
-import { fillPath } from '../path-template.js'
 import type { TransportRequest } from '../transport.js'
 
 export function buildRequest(

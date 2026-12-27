@@ -1,4 +1,5 @@
-import type { Binding, ToolManifest } from '@eosway/lodestar-capset'
+import type { Binding } from './binding.js'
+import type { ToolManifest } from './tool.js'
 
 /** 工具来源：组合加载时记录它来自哪个成员，单包加载时不设置。 */
 export interface ToolProvenance {
@@ -44,8 +45,17 @@ export interface RegisteredTool {
   readonly validateOutput?: OutputValidator
 }
 
-/** 工具注册表：启动期登记，运行期只读。 */
-export class ToolRegistry {
+/** runtime 边界只接收的只读视图；不允许运行期再登记或改定义。 */
+export interface ToolRegistryView {
+  get(name: string): RegisteredTool | undefined
+  has(name: string): boolean
+  names(): string[]
+  values(): RegisteredTool[]
+  manifests(): ToolManifest[]
+}
+
+/** 工具注册表：编译/装配期登记，runtime 只通过 ToolRegistryView 读取。 */
+export class ToolRegistry implements ToolRegistryView {
   readonly #tools = new Map<string, RegisteredTool>()
 
   register(tool: RegisteredTool): this {

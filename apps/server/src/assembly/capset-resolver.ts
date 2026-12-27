@@ -1,7 +1,7 @@
 import type { Binding, ToolManifest } from '@eosway/lodestar-capset'
 import type { LifecycleEvidenceRule, LifecycleToolDefinition } from '@eosway/lodestar-control'
 import type { CapabilityResolution, CapabilityResolutionRequest, CapabilityResolutionResult, CapabilityResolver } from '@eosway/lodestar-control'
-import type { CompiledCapset, RegisteredTool, ToolRegistry } from '@eosway/lodestar-runtime'
+import type { CompiledCapset, RegisteredTool, ToolRegistry } from '@eosway/lodestar-capset'
 import { applyMapping, fillPath } from '@eosway/lodestar-runtime'
 
 import { sha256Canonical } from '../outbound/http.js'

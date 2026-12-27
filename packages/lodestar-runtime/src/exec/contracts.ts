@@ -1,9 +1,9 @@
 import type { Actor } from '@eosway/lodestar-core'
+import type { ToolRegistryView } from '@eosway/lodestar-capset'
 import type { ErrorCode, Granularity, ToolChartPayload } from '@eosway/lodestar-spec'
 
 import type { AuditSink } from '../audit.js'
 import type { OperationProofBinding, OperationProofToken } from '../governance/proof.js'
-import type { ToolRegistry } from '../registry.js'
 import type { Transport } from '../transport.js'
 import type { TaskStatus } from './policy.js'
 import type { UiCommandSink } from './ui.js'
@@ -20,7 +20,7 @@ export interface StepCounter {
  * 不承载公开权限语义，不参与 operationId/inputVersion 绑定或幂等，不得进入 spec/client/vue 公开类型。
  */
 export interface RuntimeContext {
-  readonly registry: ToolRegistry
+  readonly registry: ToolRegistryView
   readonly transport: Transport
   readonly audit: AuditSink
   readonly actor: Actor

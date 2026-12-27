@@ -1,7 +1,7 @@
 import type { Writable } from 'node:stream'
 
-import { CapsetLoadError } from '@eosway/lodestar-runtime'
-import { loadCapset as loadCapsetFromDisk } from '@eosway/lodestar-runtime/node'
+import { CapsetLoadError } from '@eosway/lodestar-capset'
+import { loadCapset as loadCapsetFromDisk } from '@eosway/lodestar-capset/node'
 import { openLifecycleGovernedSqliteStore, type LifecycleGovernedSqliteStore } from '@eosway/lodestar-persistence/sqlite'
 import type { FastifyInstance } from 'fastify'
 

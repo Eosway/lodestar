@@ -7,11 +7,9 @@ import type {
   OperationDispatchPort,
   OperationDispatchRequest,
   OperationDispatchResult,
-  RegisteredTool,
   RuntimeContext,
   StepCounter,
   ToolCall,
-  ToolRegistry,
   ToolRunResult,
   Transport,
   TransportResponse,
@@ -29,7 +27,7 @@ import {
   runTool,
   UI_COMMAND_ISSUED_TEXT,
 } from '@eosway/lodestar-runtime'
-import type { ToolManifest } from '@eosway/lodestar-capset'
+import type { RegisteredTool, ToolManifest, ToolRegistry } from '@eosway/lodestar-capset'
 import {
   isRetryable,
   type ErrorCode,

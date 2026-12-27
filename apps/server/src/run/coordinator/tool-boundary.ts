@@ -1,4 +1,5 @@
-import type { AgentSliceModelToolCallFact, AgentSliceToolBoundary, AgentSliceToolResolution, RegisteredTool, ToolRegistry } from '@eosway/lodestar-runtime'
+import type { AgentSliceModelToolCallFact, AgentSliceToolBoundary, AgentSliceToolResolution } from '@eosway/lodestar-runtime'
+import type { RegisteredTool, ToolRegistry } from '@eosway/lodestar-capset'
 import { confirmationArgsDigest } from '@eosway/lodestar-runtime'
 import type { ToolKind } from '@eosway/lodestar-spec'
 

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 
-import type { Actor, ToolRegistry } from '@eosway/lodestar-runtime'
+import type { Actor } from '@eosway/lodestar-runtime'
+import type { ToolRegistry } from '@eosway/lodestar-capset'
 import type { DecisionView, InvalidWaitInputDetails, InputSubmissionView, RouteHint, RunSnapshot, RunView, WaitListResponse } from '@eosway/lodestar-spec'
 
 import type { RequestIdentity } from '../../identity.js'

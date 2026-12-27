@@ -1,10 +1,10 @@
 import Ajv2020 from 'ajv/dist/2020.js'
-import type { Binding, ToolManifest } from '@eosway/lodestar-capset'
-import { resolvePath } from '@eosway/lodestar-core'
+import type { Binding } from './binding.js'
+import type { ToolManifest } from './tool.js'
+import { placeholdersOf, resolvePath } from '@eosway/lodestar-core'
 import { describeError, isValidEnumLabel, isWriteKind } from '@eosway/lodestar-spec'
 
-import { placeholdersOf } from '../../path-template.js'
-import type { InputValidator, OutputValidator } from '../../registry.js'
+import type { InputValidator, OutputValidator } from './registry.js'
 import type { CapsetIssue, PendingVerify, SchemaSet } from './contracts.js'
 
 interface JsonError {

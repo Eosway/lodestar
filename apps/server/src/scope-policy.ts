@@ -1,11 +1,11 @@
-import { bindingLabel, endpointLabel, type DataScopeReport } from '@eosway/lodestar-runtime'
+import { bindingLabel, endpointLabel, type DataScopeReport } from '@eosway/lodestar-capset'
 
 /**
  * 解析环境变量的那条规则在 `env/enum.ts` 的 `SCOPE_POLICY` 里（与日志级别、写侧开关共用同一个
  * 解析器）：这里只剩「拿到报表之后怎么打日志」。策略集合变化必须一次改到 runtime 的
  * `DataScopePolicy` 与 `SCOPE_POLICY.allowed` 两处。
  */
-export type { DataScopePolicy as ScopePolicy } from '@eosway/lodestar-runtime'
+export type { DataScopePolicy as ScopePolicy } from '@eosway/lodestar-capset'
 
 export interface ScopeLog {
   readonly level: 'warn' | 'info'

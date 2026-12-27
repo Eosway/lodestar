@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
 
-import type { SchemaSet } from '@eosway/lodestar-runtime'
+import type { SchemaSet } from '@eosway/lodestar-capset'
 
 const require = createRequire(import.meta.url)
 

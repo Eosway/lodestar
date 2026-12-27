@@ -1,5 +1,5 @@
 import { redact, summarizeOutput } from '../redact.js'
-import type { RegisteredTool } from '../registry.js'
+import type { RegisteredTool } from '@eosway/lodestar-capset'
 
 export interface InputSample {
   readonly input?: { readonly value: unknown; readonly truncated: boolean }

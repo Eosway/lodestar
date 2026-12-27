@@ -1,4 +1,4 @@
-import type { AssetManifest, CapsetSource } from '@eosway/lodestar-capset'
+import type { AssetManifest, CapsetSource } from './capset.js'
 
 import {
   CapsetLoadError,

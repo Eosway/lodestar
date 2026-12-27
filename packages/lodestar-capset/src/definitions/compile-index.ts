@@ -1,7 +1,7 @@
-import { isIndexManifest } from '@eosway/lodestar-capset'
+import { isIndexManifest } from './capset.js'
 import { isWriteKind } from '@eosway/lodestar-spec'
 
-import { ToolRegistry } from '../../registry.js'
+import { ToolRegistry } from './registry.js'
 import { assertDataScopePolicy, mergeDataScopes } from './datascope.js'
 import {
   CapsetLoadError,

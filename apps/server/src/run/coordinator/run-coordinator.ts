@@ -18,7 +18,6 @@ import {
   type ProjectionFailureSignal,
   type ProjectionSnapshot,
   type SessionEntry,
-  type ToolRegistry,
   type ToolResultOutcome,
   type Transport,
   type AgentSliceFact,
@@ -28,6 +27,7 @@ import {
   type RedactionMaskOptions,
   type AssistantPrivateState,
 } from '@eosway/lodestar-runtime'
+import type { ToolRegistry } from '@eosway/lodestar-capset'
 import { isRetryable, isRunTerminal, type ErrorCode, type OperationView, type RouteHint, type RunFailure, type RunView } from '@eosway/lodestar-spec'
 
 import type { RequestIdentity } from '../../identity.js'

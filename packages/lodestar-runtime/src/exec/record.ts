@@ -1,7 +1,7 @@
 import type { ErrorCode } from '@eosway/lodestar-spec'
 
 import { hashInput } from '../audit.js'
-import type { RegisteredTool } from '../registry.js'
+import type { RegisteredTool } from '@eosway/lodestar-capset'
 import type { AuditEvent } from '../audit.js'
 import type { RuntimeContext, ToolCall, ToolRunResult } from './contracts.js'
 import { nextAuditId } from './audit-id.js'

@@ -1,7 +1,7 @@
-import type { AssetManifest, IndexManifest } from '@eosway/lodestar-capset'
+import type { AssetManifest, IndexManifest } from './capset.js'
 import type { CapsetDiagnosticView } from '@eosway/lodestar-spec'
 
-import type { ToolRegistry } from '../../registry.js'
+import type { ToolRegistry } from './registry.js'
 
 /** 三份契约 Schema，由调用方加载后传入，boot 本身不读文件。 */
 export interface SchemaSet {

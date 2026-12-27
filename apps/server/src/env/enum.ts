@@ -1,4 +1,4 @@
-import type { DataScopePolicy } from '@eosway/lodestar-runtime'
+import type { DataScopePolicy } from '@eosway/lodestar-capset'
 
 import { EnvError } from './errors.js'
 import type { EnvSource } from './readers.js'

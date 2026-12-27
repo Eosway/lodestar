@@ -1,7 +1,5 @@
 export * from './transport.js'
-export * from './registry.js'
 export * from './mapping.js'
-export * from './path-template.js'
 export * from './audit.js'
 export * from './redact.js'
 export * from './confirmation.js'
@@ -15,4 +13,4 @@ export * from './governance/index.js'
 
 // 引擎公开契约里出现的类型，从这里透出，避免调用方再依赖 core
 export type { Actor } from '@eosway/lodestar-core'
-export * from './boot/capset/index.js'
+export { PLACEHOLDER, PathParamMissError, fillPath, placeholdersOf } from '@eosway/lodestar-core'

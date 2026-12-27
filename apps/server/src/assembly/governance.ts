@@ -23,7 +23,7 @@ import {
   type ResourceAccessApplication,
 } from '@eosway/lodestar-control'
 import type { CapabilityResolver } from '@eosway/lodestar-control'
-import type { CompiledCapset } from '@eosway/lodestar-runtime'
+import type { CompiledCapset } from '@eosway/lodestar-capset'
 import {
   isGovernedSqliteStore,
   lockPathFor,

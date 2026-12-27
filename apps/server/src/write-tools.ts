@@ -1,4 +1,4 @@
-import { ToolRegistry, type CompiledCapset, type RegisteredTool } from '@eosway/lodestar-runtime'
+import { ToolRegistry, type CompiledCapset, type RegisteredTool } from '@eosway/lodestar-capset'
 import { isWriteKind, projectInputSchema, type ToolKind, type UiHint } from '@eosway/lodestar-spec'
 
 import type { WriteToolsMode } from './env/index.js'

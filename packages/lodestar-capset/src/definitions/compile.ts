@@ -1,7 +1,9 @@
-import { isIndexManifest, type AssetManifest, type Binding, type CapsetManifest, type ToolManifest } from '@eosway/lodestar-capset'
+import type { Binding } from './binding.js'
+import { isIndexManifest, type AssetManifest, type CapsetManifest } from './capset.js'
+import type { ToolManifest } from './tool.js'
 import { describeError, isWriteKind } from '@eosway/lodestar-spec'
 
-import { ToolRegistry, type InputValidator, type OutputValidator } from '../../registry.js'
+import { ToolRegistry, type InputValidator, type OutputValidator } from './registry.js'
 import { assertDataScopePolicy, dataScopeReport } from './datascope.js'
 import {
   CapsetLoadError,

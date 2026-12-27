@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto'
 import { createServer as createNetServer } from 'node:net'
 
 import type { Actor, Transport } from '@eosway/lodestar-runtime'
-import { loadCapset as loadCapsetFromDisk } from '@eosway/lodestar-runtime/node'
+import { loadCapset as loadCapsetFromDisk } from '@eosway/lodestar-capset/node'
 
 import { compose, type Composed } from './assembly/compose.js'
 import { readSettings, type ServerSettings } from './assembly/settings.js'

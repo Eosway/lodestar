@@ -1,5 +1,6 @@
-import { createFetchTransport, type RegisteredTool, type ToolRegistry, type Transport } from '@eosway/lodestar-runtime'
-import { loadCapset as loadCapsetFromDisk } from '@eosway/lodestar-runtime/node'
+import { createFetchTransport, type Transport } from '@eosway/lodestar-runtime'
+import { type RegisteredTool, type ToolRegistry } from '@eosway/lodestar-capset'
+import { loadCapset as loadCapsetFromDisk } from '@eosway/lodestar-capset/node'
 import type { FastifyInstance } from 'fastify'
 import type { LifecycleGovernedSqliteStore } from '@eosway/lodestar-persistence/sqlite'
 
