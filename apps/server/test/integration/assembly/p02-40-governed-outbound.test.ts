@@ -1819,4 +1819,225 @@ describe('P02-40 normal governed outbound', () => {
       await backend.close()
     }
   })
+
+  it('real backend 401 and 403 on a consumed confirmed write keep unknown and never re-POST', async () => {
+    for (const status of [401, 403] as const) {
+      const path = prepareLifecycle(`real-reject-${status}`)
+      const capsetDir = writeCapsetDir(`p02-40-real-reject-${status}`)
+      const backend = await startLoopbackServer(
+        defaultBackendHandler({
+          postResponse: (_request, response) => {
+            response.writeHead(status, { 'content-type': 'application/json' })
+            response.end(JSON.stringify({ error: status }))
+          },
+          getResponse: (_request, response) => {
+            response.writeHead(status, { 'content-type': 'application/json' })
+            response.end(JSON.stringify({ error: status }))
+          },
+        })
+      )
+      const model = await startLoopbackServer(
+        defaultModelHandler({
+          toolName: 'device.add',
+          toolArgs: { sn: `SN-REJECT-${status}`, type: 1, state: 1, description: 'rejected write' },
+          answer: 'rejected write answer',
+        })
+      )
+      const host = makeHost()
+      const booted = await bootstrap(
+        baseEnv(model.baseUrl, backend.baseUrl, capsetDir, path, { LODESTAR_APPROVAL_SWEEP_MS: '1000' }),
+        makeGovernedDeps(host.host)
+      )
+      try {
+        const runId = await createRun(booted.address, `p02-40-real-reject-${status}-key`)
+        const waits = await waitFor(async () => {
+          const response = await fetch(`${booted.address}/runs/${runId}/waits`, { headers: headers() })
+          if (response.status !== 200) return undefined
+          const body = (await response.json()) as { readonly waits: Array<{ readonly id: string; readonly kind: string }> }
+          return body.waits.length === 1 ? body.waits[0] : undefined
+        })
+        const decision = await fetch(`${booted.address}/runs/${runId}/waits/${waits.id}/decision`, {
+          method: 'POST',
+          headers: headers(),
+          body: JSON.stringify({ decision: 'approve' }),
+        })
+        expect([200, 201]).toContain(decision.status)
+        const persisted = await waitWriteState(
+          path,
+          runId,
+          (state) => state.operation?.outcome_kind === 'unknown' && state.call?.conclusion === 'unknown',
+          20_000
+        )
+        expect(persisted.operation?.status).toBe('unknown')
+        expect(backend.requests.filter((request) => request.method === 'POST')).toHaveLength(1)
+        const postsAfterReject = backend.requests.filter((request) => request.method === 'POST').length
+        const getsAfterReject = backend.requests.filter((request) => request.method === 'GET').length
+        await new Promise((resolve) => setTimeout(resolve, 1200))
+        expect(backend.requests.filter((request) => request.method === 'POST')).toHaveLength(postsAfterReject)
+        expect(backend.requests.filter((request) => request.method === 'GET').length).toBeLessThanOrEqual(getsAfterReject + 1)
+        const resumed = await fetch(`${booted.address}/runs/${runId}/reauthorize`, {
+          method: 'POST',
+          headers: { ...headers(), 'idempotency-key': `p02-40-real-reject-${status}-resume` },
+          body: JSON.stringify({ kind: 'resume-credentials' }),
+        })
+        expect(resumed.status).toBe(202)
+        await new Promise((resolve) => setTimeout(resolve, 150))
+        expect(backend.requests.filter((request) => request.method === 'POST')).toHaveLength(1)
+        const snapshot = await fetch(`${booted.address}/runs/${runId}/snapshot`, { headers: headers() })
+        expect(snapshot.status).toBe(200)
+        const operationStatus = await waitWriteState(path, runId, (state) => state.operation?.outcome_kind === 'unknown', 5_000)
+        expect(operationStatus.operation?.status).toBe('unknown')
+      } finally {
+        await booted.close()
+        await model.close()
+        await backend.close()
+      }
+    }
+  }, 30_000)
+
+  it('restart with empty credentials performs zero verification claim/HTTP and only resumes after explicit token', async () => {
+    const path = prepareLifecycle('restart-empty-creds')
+    const capsetDir = writeCapsetDir('p02-40-restart-empty')
+    let dropped = false
+    const backend = await startLoopbackServer(
+      defaultBackendHandler({
+        postResponse: (_request, response) => {
+          if (!dropped) {
+            dropped = true
+            response.destroy()
+            return
+          }
+          response.writeHead(200, { 'content-type': 'application/json' })
+          response.end(JSON.stringify({ error: 0 }))
+        },
+      })
+    )
+    const model = await startLoopbackServer(
+      defaultModelHandler({
+        toolName: 'device.add',
+        toolArgs: { sn: 'SN-RESTART', type: 1, state: 1, description: 'restart credential' },
+        answer: 'restart empty credential answer',
+      })
+    )
+    const host = makeHost()
+    const env = baseEnv(model.baseUrl, backend.baseUrl, capsetDir, path, { LODESTAR_APPROVAL_SWEEP_MS: '1000' })
+    let booted: Awaited<ReturnType<typeof bootstrap>> | undefined
+    try {
+      booted = await bootstrap(env, makeGovernedDeps(host.host))
+      const runId = await createRun(booted.address, 'p02-40-restart-empty-key')
+      const waits = await waitFor(async () => {
+        const response = await fetch(`${booted!.address}/runs/${runId}/waits`, { headers: headers() })
+        if (response.status !== 200) return undefined
+        const body = (await response.json()) as { readonly waits: Array<{ readonly id: string; readonly kind: string }> }
+        return body.waits.length === 1 ? body.waits[0] : undefined
+      })
+      const decision = await fetch(`${booted.address}/runs/${runId}/waits/${waits.id}/decision`, {
+        method: 'POST',
+        headers: headers(),
+        body: JSON.stringify({ decision: 'approve' }),
+      })
+      expect([200, 201]).toContain(decision.status)
+      await waitWriteState(path, runId, (state) => state.operation?.outcome_kind === 'unknown', 20_000)
+      expect(backend.requests.filter((request) => request.method === 'POST')).toHaveLength(1)
+      expect(backend.requests.filter((request) => request.method === 'GET')).toHaveLength(0)
+      await booted.close()
+      booted = undefined
+      booted = await bootstrap(env, makeGovernedDeps(host.host))
+      await new Promise((resolve) => setTimeout(resolve, 1200))
+      const dormant = persistedWriteStateOf(path, runId)
+      expect(dormant.operation?.outcome_kind).toBe('unknown')
+      expect(dormant.verifications).toHaveLength(0)
+      expect(backend.requests.filter((request) => request.method === 'POST')).toHaveLength(1)
+      expect(backend.requests.filter((request) => request.method === 'GET')).toHaveLength(0)
+      const resumed = await fetch(`${booted.address}/runs/${runId}/reauthorize`, {
+        method: 'POST',
+        headers: { ...headers(), 'idempotency-key': 'p02-40-restart-empty-resume' },
+        body: JSON.stringify({ kind: 'resume-credentials' }),
+      })
+      expect(resumed.status).toBe(202)
+      const persisted = await waitWriteState(
+        path,
+        runId,
+        (state) => state.operation?.outcome_kind === 'succeeded' && state.call?.conclusion === 'succeeded' && state.terminalCount === 1,
+        20_000
+      )
+      expect(persisted.operation?.status).toBe('succeeded')
+      expect(backend.requests.filter((request) => request.method === 'POST')).toHaveLength(1)
+      expect(backend.requests.filter((request) => request.method === 'GET').length).toBeGreaterThanOrEqual(1)
+      expect(persisted.verifications.some((verification) => verification.conclusion === 'succeeded')).toBe(true)
+    } finally {
+      if (booted !== undefined) await booted.close()
+      await model.close()
+      await backend.close()
+    }
+  }, 30_000)
+
+  it('terminal cancellation retains accepted bound-read credential for a new verification attempt without resubmitting', async () => {
+    const path = prepareLifecycle('terminal-retain-verify')
+    const capsetDir = writeCapsetDir('p02-40-terminal-retain')
+    let dropped = false
+    const backend = await startLoopbackServer(
+      defaultBackendHandler({
+        postResponse: (_request, response) => {
+          if (!dropped) {
+            dropped = true
+            response.destroy()
+            return
+          }
+          response.writeHead(200, { 'content-type': 'application/json' })
+          response.end(JSON.stringify({ error: 0 }))
+        },
+      })
+    )
+    const model = await startLoopbackServer(
+      defaultModelHandler({
+        toolName: 'device.add',
+        toolArgs: { sn: 'SN-TERMINAL', type: 1, state: 1, description: 'terminal retention' },
+        answer: 'terminal retention answer',
+      })
+    )
+    const host = makeHost()
+    const booted = await bootstrap(
+      baseEnv(model.baseUrl, backend.baseUrl, capsetDir, path, { LODESTAR_APPROVAL_SWEEP_MS: '1000' }),
+      makeGovernedDeps(host.host)
+    )
+    try {
+      const runId = await createRun(booted.address, 'p02-40-terminal-retain-key')
+      const waits = await waitFor(async () => {
+        const response = await fetch(`${booted.address}/runs/${runId}/waits`, { headers: headers() })
+        if (response.status !== 200) return undefined
+        const body = (await response.json()) as { readonly waits: Array<{ readonly id: string; readonly kind: string }> }
+        return body.waits.length === 1 ? body.waits[0] : undefined
+      })
+      const decision = await fetch(`${booted.address}/runs/${runId}/waits/${waits.id}/decision`, {
+        method: 'POST',
+        headers: headers(),
+        body: JSON.stringify({ decision: 'approve' }),
+      })
+      expect([200, 201]).toContain(decision.status)
+      await waitFor(async () => (backend.requests.some((request) => request.method === 'POST') ? true : undefined), 10_000)
+      const cancelled = await fetch(`${booted.address}/runs/${runId}/cancel`, {
+        method: 'POST',
+        headers: headers(),
+        body: JSON.stringify({}),
+      })
+      expect(cancelled.status).toBe(202)
+      await waitFor(async () => {
+        const state = persistedWriteStateOf(path, runId)
+        return state.terminalCount === 1 ? true : undefined
+      }, 10_000)
+      const verified = await waitFor(async () => {
+        const state = persistedWriteStateOf(path, runId)
+        return state.verifications.some((verification) => verification.conclusion === 'succeeded') ? state : undefined
+      }, 10_000)
+      expect(verified.operation?.status).toBe('succeeded')
+      expect(backend.requests.filter((request) => request.method === 'POST')).toHaveLength(1)
+      expect(backend.requests.filter((request) => request.method === 'GET').length).toBeGreaterThanOrEqual(1)
+      expect(model.requests).toHaveLength(1)
+    } finally {
+      await booted.close()
+      await model.close()
+      await backend.close()
+    }
+  }, 20_000)
 })

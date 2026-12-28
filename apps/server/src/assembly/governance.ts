@@ -52,10 +52,9 @@ import type { ModelService } from '../model.js'
 import type { WriteToolsMode } from '../env/index.js'
 import { createBusinessOutbound, pendingContextFromFact, type PendingVerificationContext } from '../outbound/business.js'
 import { createControlledHttpEgress } from '../outbound/http.js'
-import { createResumeIdempotencyCache, directedPrecheck } from './resume-credentials.js'
+import { createResumeIdempotencyCache, directedPrecheck, pendingVerificationWorkable } from './resume-credentials.js'
 import type { RunCredentialBindings } from './run-credentials.js'
 import { wireWriteTools } from '../write-tools.js'
-
 export interface GovernedLifecycleRuntimeOptions {
   readonly businessAttemptBindings?: BusinessAttemptBindingPort
   readonly identityResolver?: IdentityResolver
@@ -295,37 +294,6 @@ export function createGovernedLifecycleRuntime(options: GovernedLifecycleRuntime
     readLifecycleRunState,
   }
 
-  type BindingHooks = BusinessAttemptBindingPort & {
-    bind?(scope: TrustedScope, runId: RunId, authorization: string): void
-    resolve?(input: {
-      readonly scope: TrustedScope
-      readonly runId: RunId | string
-      readonly purpose?: 'business-read' | 'confirmed-write' | 'bound-read'
-      readonly attemptId: string
-    }): string | undefined
-    onRunTerminal?(scope: TrustedScope, runId: RunId, status?: 'completed' | 'failed' | 'cancelled'): void
-    recordRejection?(input: {
-      readonly scope: TrustedScope
-      readonly runId: RunId
-      readonly purpose?: 'business-read' | 'confirmed-write' | 'bound-read'
-      readonly attemptId?: string
-      readonly dispatchId?: string
-      readonly operationId?: string
-    }): boolean | void
-    invalidate?(scope?: TrustedScope, runId?: RunId): void
-    close?(): void
-  }
-  const extendedOptions = options as unknown as {
-    readonly businessAttemptBindings?: BindingHooks
-    readonly identityResolver?: IdentityResolver
-  }
-  const businessAttemptBindings = extendedOptions.businessAttemptBindings
-  if (businessAttemptBindings === undefined) {
-    throw new Error('business_attempt_bindings_required')
-  }
-  const runCredentials = businessAttemptBindings as BindingHooks & Partial<RunCredentialBindings>
-  const identityResolver = extendedOptions.identityResolver
-  const resumeIdempotency = createResumeIdempotencyCache({ now: () => clock.now() })
   const resourceAccess: ResourceAccessApplication = createResourceAccess({
     authority,
     clock,
@@ -340,6 +308,33 @@ export function createGovernedLifecycleRuntime(options: GovernedLifecycleRuntime
     access: store.access,
     admission: store.admission,
   })
+  type BindingHooks = BusinessAttemptBindingPort & {
+    bind?(scope: TrustedScope, runId: RunId, authorization: string): void
+    resolve?(input: {
+      readonly scope: TrustedScope
+      readonly runId: RunId | string
+      readonly purpose?: 'business-read' | 'confirmed-write' | 'bound-read'
+      readonly attemptId: string
+    }): string | undefined
+    onRunTerminal?(scope: TrustedScope, runId: RunId, status?: 'completed' | 'failed' | 'cancelled', qualifiedDispatchIds?: readonly string[]): void
+    recordRejection?(input: {
+      readonly scope: TrustedScope
+      readonly runId: RunId
+      readonly purpose?: 'business-read' | 'confirmed-write' | 'bound-read'
+      readonly attemptId?: string
+      readonly dispatchId?: string
+      readonly operationId?: string
+    }): boolean | void
+    invalidate?(scope?: TrustedScope, runId?: RunId): void
+    close?(): void
+  }
+  const businessAttemptBindings = options.businessAttemptBindings
+  if (businessAttemptBindings === undefined) {
+    throw new Error('business_attempt_bindings_required')
+  }
+  const runCredentials = businessAttemptBindings as BindingHooks & Partial<RunCredentialBindings>
+  const identityResolver = options.identityResolver
+  const resumeIdempotency = createResumeIdempotencyCache({ now: () => clock.now() })
   const wire = wireWriteTools(options.capset, options.outbound.writeToolsMode, { logger: options.logger })
   const tooling = createCapsetTooling({ capset: options.capset, registry: wire.registry })
   const definitions: readonly LifecycleToolDefinition[] = tooling.definitions
@@ -400,9 +395,28 @@ export function createGovernedLifecycleRuntime(options: GovernedLifecycleRuntime
     notifications: {
       async notifyCommitted() {},
       async notifyTerminal(notification) {
-        if (typeof runCredentials.onRunTerminal === 'function') {
-          runCredentials.onRunTerminal(notification.scope, notification.runId, notification.status)
+        if (typeof runCredentials.onRunTerminal !== 'function') return
+        const dispatchIds: string[] = []
+        const seen = new Set<string>()
+        let afterDispatchId: string | undefined
+        for (let page = 0; page < 2048; page += 1) {
+          const result = await strictLifecycle.readPendingVerificationPage({
+            scope: notification.scope,
+            ...(afterDispatchId === undefined ? {} : { afterDispatchId }),
+            limit: 50,
+          })
+          if (!result.ok) break
+          for (const item of result.value) {
+            if (item.runId !== notification.runId || seen.has(item.dispatchId)) continue
+            seen.add(item.dispatchId)
+            if (pendingVerificationWorkable(item, clock.now())) dispatchIds.push(item.dispatchId)
+          }
+          if (result.value.length < 50) break
+          const last = result.value[result.value.length - 1]
+          if (last === undefined || last.dispatchId === afterDispatchId) break
+          afterDispatchId = last.dispatchId
         }
+        runCredentials.onRunTerminal(notification.scope, notification.runId, notification.status, dispatchIds)
       },
     },
     businessAttemptBindings,
@@ -647,6 +661,7 @@ export function createGovernedLifecycleRuntime(options: GovernedLifecycleRuntime
       }
     },
     resumeCredentials: async (ctx, input) => {
+      if (!ctx.isCurrent()) return { kind: 'not-found', resource: 'run' }
       const runId = input.runId as RunId
       const token = beginAdmissionGate(ctx.scope, runId)
       try {
@@ -658,11 +673,11 @@ export function createGovernedLifecycleRuntime(options: GovernedLifecycleRuntime
           scope: ctx.scope,
           runId,
         })
+        if (!ctx.isCurrent()) return { kind: 'not-found', resource: 'run' }
         if (eligible.kind === 'not-found') return { kind: 'not-found', resource: 'run' }
         if (eligible.kind === 'not-resumable') return { kind: 'conflict', code: 'run_not_resumable' }
-        if (ctx.isCurrent()) publishCredential(ctx.scope, runId, ctx)
-        lifecycleApp.requestWake(ctx.scope, runId, token, ctx)
-        if (eligible.verifyDispatches.length > 0) await lifecycleApp.driveFromRecovery(ctx.scope)
+        publishCredential(ctx.scope, runId, ctx)
+        lifecycleApp.requestWake(ctx.scope, runId, token, ctx, eligible.verifyDispatches)
         resumeIdempotency.set(ctx.scope, runId, 'resume-credentials', input.commandId, { runId, accepted: true })
         return { kind: 'ok', value: { runId, accepted: true as const } }
       } finally {

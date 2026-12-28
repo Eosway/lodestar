@@ -122,7 +122,6 @@ export function createHeaderIdentityResolver(): IdentityResolver {
     },
   }
 }
-
 export interface GovernedHost {
   readonly authority: AuthorityPort
   readonly clock: ClockPort

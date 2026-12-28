@@ -196,7 +196,13 @@ export interface LifecycleApplication {
   driveFromRecovery(scope: TrustedScope): Promise<void>
   registerAdmissionGate(scope: TrustedScope, runId: RunId, token: import('./ports.js').AdmissionGateToken): boolean
   releaseAdmissionGate(scope: TrustedScope, runId: RunId, token: import('./ports.js').AdmissionGateToken): boolean
-  requestWake(scope: TrustedScope, runId: RunId, token: import('./ports.js').AdmissionGateToken, ctx: TrustedResourceRequest): void
+  requestWake(
+    scope: TrustedScope,
+    runId: RunId,
+    token: import('./ports.js').AdmissionGateToken,
+    ctx: TrustedResourceRequest,
+    verifyDispatches?: readonly string[]
+  ): void
   drainPendingWake(scope: TrustedScope, runId: RunId): void
   submitWaitInput(
     ctx: TrustedResourceRequest,
@@ -1347,6 +1353,7 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
     readonly gateToken?: import('./ports.js').AdmissionGateToken
     readonly contexts: readonly PendingContext[]
     readonly independentWithoutCtx: boolean
+    readonly verifyDispatches: readonly string[]
   }
   const safeCurrent = (ctx: TrustedResourceRequest): boolean => {
     try {
@@ -1363,6 +1370,13 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
     const list = [...(old ?? [])]
     if (ctx !== undefined && !list.some((entry) => entry.ctx === ctx)) list.push({ ctx, source })
     return list
+  }
+  const mergeVerifyDispatches = (old: readonly string[] | undefined, incoming: readonly string[] | undefined): readonly string[] => {
+    const merged = [...(old ?? [])]
+    for (const entry of incoming ?? []) {
+      if (typeof entry === 'string' && entry.length > 0 && !merged.includes(entry)) merged.push(entry)
+    }
+    return merged
   }
   const selectPendingContext = (pending: PendingWake): { readonly ok: true; readonly ctx?: TrustedResourceRequest } | { readonly ok: false } => {
     for (let index = pending.contexts.length - 1; index >= 0; index -= 1) {
@@ -1383,6 +1397,7 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
       trusted: true,
       contexts: mergeContext(old?.contexts, ctx, 'trusted'),
       independentWithoutCtx: old?.independentWithoutCtx === true || ctx === undefined,
+      verifyDispatches: old?.verifyDispatches ?? [],
       ...((currentGates.get(key) ?? old?.gateToken) === undefined
         ? {}
         : { gateToken: (currentGates.get(key) ?? old?.gateToken) as import('./ports.js').AdmissionGateToken }),
@@ -1395,11 +1410,28 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
       // Terminal cleanup is best-effort and must not fail the drive result.
     }
   }
-  async function startClaimedDrive(scope: TrustedScope, runId: RunId, providedCtx?: TrustedResourceRequest): Promise<void> {
+  async function startClaimedDrive(
+    scope: TrustedScope,
+    runId: RunId,
+    providedCtx?: TrustedResourceRequest,
+    verifyDispatches?: readonly string[]
+  ): Promise<void> {
     const taskHolder: { current?: Promise<void> } = {}
     const task: Promise<void> = (async () => {
       try {
         await driveInner(scope, runId, providedCtx)
+        if (
+          verifyDispatches !== undefined &&
+          verifyDispatches.length > 0 &&
+          providedCtx !== undefined &&
+          safeCurrent(providedCtx) &&
+          !closed &&
+          !draining &&
+          !shutdown.signal.aborted &&
+          !cleanupFailed.has(runId)
+        ) {
+          await recoverPendingVerification(scope, runId, providedCtx, verifyDispatches)
+        }
       } finally {
         try {
           try {
@@ -1468,7 +1500,13 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
     }
     return true
   }
-  function requestWake(scope: TrustedScope, runId: RunId, token: import('./ports.js').AdmissionGateToken, ctx: TrustedResourceRequest): void {
+  function requestWake(
+    scope: TrustedScope,
+    runId: RunId,
+    token: import('./ports.js').AdmissionGateToken,
+    ctx: TrustedResourceRequest,
+    verifyDispatches?: readonly string[]
+  ): void {
     if (closed || draining || shutdown.signal.aborted || cleanupFailed.has(runId)) return
     const key = gateKey(scope, runId)
     if (currentGates.get(key) !== token) return
@@ -1480,6 +1518,7 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
       trusted: old?.trusted === true,
       contexts: mergeContext(old?.contexts, ctx, 'admission'),
       independentWithoutCtx: old?.independentWithoutCtx === true,
+      verifyDispatches: mergeVerifyDispatches(old?.verifyDispatches, verifyDispatches),
       gateToken: token,
     })
   }
@@ -1491,11 +1530,48 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
     const pending = pendingWakes.get(key)
     if (pending === undefined || pending.qualified !== true) return
     const selected = selectPendingContext(pending)
+    const verifyDispatches = pending.verifyDispatches
     pendingWakes.delete(key)
     if (!selected.ok) return
     inFlight.add(runId)
     cleaning.add(runId)
-    void startClaimedDrive(scope, runId, selected.ctx).catch(() => {})
+    void startClaimedDrive(scope, runId, selected.ctx, verifyDispatches).catch(() => {})
+  }
+
+  async function recoverPendingVerification(scope: TrustedScope, runId: RunId, ctx: TrustedResourceRequest, dispatchIds?: readonly string[]): Promise<void> {
+    if (closed || !safeCurrent(ctx) || deps.lifecycle.readPendingVerificationPage === undefined) return
+    const wanted = dispatchIds === undefined ? undefined : new Set(dispatchIds)
+    const seen = new Set<string>()
+    let afterDispatchId: string | undefined
+    for (let page = 0; page < 2048; page += 1) {
+      if (closed) return
+      let result: Awaited<ReturnType<LifecyclePersistence['readPendingVerificationPage']>>
+      try {
+        result = await deps.lifecycle.readPendingVerificationPage({
+          scope,
+          ...(afterDispatchId === undefined ? {} : { afterDispatchId }),
+          limit: 50,
+        })
+      } catch {
+        return
+      }
+      if (!result.ok) return
+      for (const item of result.value) {
+        if (item.runId !== runId) continue
+        if (seen.has(item.dispatchId)) continue
+        seen.add(item.dispatchId)
+        if (wanted !== undefined && !wanted.has(item.dispatchId)) continue
+        if (item.verificationRevision === undefined || item.readCapabilityRef === undefined || item.boundReadTarget === undefined) continue
+        if (item.verificationDeadline === undefined || deps.clock.now() >= item.verificationDeadline) continue
+        if (item.attempts >= item.maxAttempts) continue
+        if (closed || !safeCurrent(ctx)) return
+        await recoverVerification(scope, item, ctx)
+      }
+      if (result.value.length < 50) break
+      const last = result.value[result.value.length - 1]
+      if (last === undefined || last.dispatchId === afterDispatchId) break
+      afterDispatchId = last.dispatchId
+    }
   }
 
   async function driveInner(scope: TrustedScope, runId: RunId, providedCtx?: TrustedResourceRequest): Promise<void> {
@@ -2502,25 +2578,49 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
 
   const verifyingDispatches = new Set<string>()
 
-  async function recoverVerification(scope: TrustedScope, item: import('./facts.js').PendingVerificationFact): Promise<void> {
+  async function recoverVerification(scope: TrustedScope, item: import('./facts.js').PendingVerificationFact, ctx?: TrustedResourceRequest): Promise<void> {
     if (closed || verifyingDispatches.has(item.dispatchId)) return
+    if (ctx !== undefined && !safeCurrent(ctx)) return
     verifyingDispatches.add(item.dispatchId)
     try {
-      await recoverVerificationInner(scope, item)
+      await recoverVerificationInner(scope, item, ctx)
     } finally {
       verifyingDispatches.delete(item.dispatchId)
     }
   }
 
-  async function recoverVerificationInner(scope: TrustedScope, item: import('./facts.js').PendingVerificationFact): Promise<void> {
+  async function recoverVerificationInner(
+    scope: TrustedScope,
+    item: import('./facts.js').PendingVerificationFact,
+    providedCtx?: TrustedResourceRequest
+  ): Promise<void> {
+    const releaseVerificationBinding = (): void => {
+      const port = deps.businessAttemptBindings
+      if (port === undefined || typeof port.discardVerification !== 'function') return
+      try {
+        port.discardVerification(scope, item.runId, item.dispatchId)
+      } catch {
+        // Verification cleanup must not fail the recovery pass.
+      }
+    }
     if (closed || deps.boundRead === undefined) return
+    if (providedCtx !== undefined && !safeCurrent(providedCtx)) return
     if (item.verificationRevision === undefined || item.readCapabilityRef === undefined || item.boundReadTarget === undefined) return
-    if (item.verificationDeadline === undefined) return
+    if (item.verificationDeadline === undefined) {
+      releaseVerificationBinding()
+      return
+    }
     const deadline = item.verificationDeadline
     const now = deps.clock.now()
-    if (now >= deadline) return
-    if (item.attempts >= item.maxAttempts) return
-    const hostCtx = internalHostContext(scope, () => !closed)
+    if (now >= deadline) {
+      releaseVerificationBinding()
+      return
+    }
+    if (item.attempts >= item.maxAttempts) {
+      releaseVerificationBinding()
+      return
+    }
+    const hostCtx = providedCtx ?? internalHostContext(scope, () => !closed)
     const verifyProof = await authorizeFullProof(deps.authority, {
       ctx: hostCtx,
       purpose: 'verification',
@@ -2532,6 +2632,7 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
       onPending: trackPending,
     })
     if (closed || !verifyProof.ok) return
+    if (providedCtx !== undefined && !safeCurrent(providedCtx)) return
     if (closed || deps.clock.now() >= verifyProof.validUntil) return
     if (deps.clock.now() >= deadline) return
     const readProof = await authorizeFullProof(deps.authority, {
@@ -2545,11 +2646,13 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
       onPending: trackPending,
     })
     if (closed || !readProof.ok) return
+    if (providedCtx !== undefined && !safeCurrent(providedCtx)) return
     const proofCheckedAt = deps.clock.now()
     if (closed || proofCheckedAt >= verifyProof.validUntil || proofCheckedAt >= readProof.validUntil) return
     if (proofCheckedAt >= deadline) return
     const attemptPermissionValidUntil = Math.min(verifyProof.validUntil, readProof.validUntil)
     const attemptId = `verify_${item.dispatchId}_${item.attempts + 1}`
+    if (providedCtx !== undefined && !safeCurrent(providedCtx)) return
     const verificationBinding = await (
       await requireBusinessBindingPort()
     ).acquire({
@@ -2567,6 +2670,7 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
     let matched = false
     let evidenceDigest!: string
     try {
+      if (providedCtx !== undefined && !safeCurrent(providedCtx)) return
       claimed = await deps.lifecycle.claimVerificationAttempt({
         scope,
         commandId: `verify_claim_${attemptId}`,
@@ -2594,6 +2698,7 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
       })
       try {
         if (closed) return
+        if (providedCtx !== undefined && !safeCurrent(providedCtx)) return
         const receipt = await raceShutdown(
           deps.boundRead.readBound({
             permission: {
@@ -2671,6 +2776,7 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
       nextProgress: evidenceNextProgress,
       now: recordAt,
     })
+    if (recorded.ok && ((conclusion === 'succeeded' && matched) || item.attempts + 1 >= item.maxAttempts)) releaseVerificationBinding()
     if (recorded.ok && !closed) await drive(scope, item.runId)
   }
 
@@ -2700,10 +2806,6 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
     instanceId: deps.instanceId,
     definitions: deps.definitions,
     drive,
-    registerAdmissionGate,
-    releaseAdmissionGate,
-    requestWake,
-    drainPendingWake,
     async driveFromRecovery(scope) {
       if (closed) return
       await expireDueWaits(scope)
@@ -2989,6 +3091,10 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
     hasActiveOwners() {
       return activeOwners.size > 0
     },
+    registerAdmissionGate,
+    releaseAdmissionGate,
+    requestWake,
+    drainPendingWake,
   }
   return app
 }

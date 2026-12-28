@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest'
 import type { RunId, TrustedScope } from '@eosway/lodestar-control'
 
 import { RunCredentialBindings, bindRunCredential, createRunCredentialBindings } from '../../src/assembly/run-credentials.js'
+import { ResumeIdempotencyCache, createResumeIdempotencyCache, directedPrecheck, pendingVerificationWorkable } from '../../src/assembly/resume-credentials.js'
 
 const scope: TrustedScope = { subjectId: 'subject-cred' as never, domainId: 'domain-cred' as never }
 const otherScope: TrustedScope = { subjectId: 'subject-other' as never, domainId: 'domain-cred' as never }
@@ -92,9 +93,12 @@ describe('B1 RunCredentialBindings', () => {
     const ready = await bindings.acquire({ scope, runId, purpose: 'bound-read', attemptId: 'verify-1' as never, dispatchId: 'dispatch-1' as never })
     expect(ready.kind).toBe('ready')
     if (ready.kind === 'ready') ready.release()
-    bindings.onRunTerminal(scope, runId, 'completed')
+    bindings.onRunTerminal(scope, runId, 'completed', ['dispatch-1'])
     expect(bindings.currentCount()).toBe(0)
-    expect(await bindings.acquire({ scope, runId, purpose: 'bound-read', attemptId: 'verify-2' as never, dispatchId: 'dispatch-1' as never })).toEqual({
+    const next = await bindings.acquire({ scope, runId, purpose: 'bound-read', attemptId: 'verify-2' as never, dispatchId: 'dispatch-1' as never })
+    expect(next.kind).toBe('ready')
+    if (next.kind === 'ready') next.release()
+    expect(await bindings.acquire({ scope, runId, purpose: 'business-read', attemptId: 'a-after-terminal' as never })).toEqual({
       kind: 'deferred',
       reason: 'credential-unavailable',
     })
@@ -104,5 +108,244 @@ describe('B1 RunCredentialBindings', () => {
       kind: 'deferred',
       reason: 'credential-unavailable',
     })
+  })
+})
+
+describe('B1 RunCredentialBindings terminal retention and evidence gaps', () => {
+  const dispatch = 'dispatch_terminal_1' as never
+  const otherDispatch = 'dispatch_terminal_other' as never
+
+  it('retains accepted read-only verification for a qualified dispatch before its first attempt and across released attempts', async () => {
+    const bindings = createRunCredentialBindings({ clock: { now: () => 100 } })
+    bindings.bind(scope, runId, secret)
+    bindings.bind(scope, otherRun, 'Bearer other-run-secret')
+    bindings.onRunTerminal(scope, runId, 'failed', [dispatch])
+    expect(bindings.generationOf(scope, runId)).toBe(0)
+    expect(bindings.currentCount()).toBe(1)
+    expect(bindings.terminalVerifyCount()).toBe(1)
+
+    const first = await bindings.acquire({ scope, runId, purpose: 'bound-read', attemptId: 'verify-new-1' as never, dispatchId: dispatch })
+    expect(first.kind).toBe('ready')
+    if (first.kind !== 'ready') throw new Error('expected ready')
+    expect(bindings.resolve({ scope, runId, purpose: 'bound-read', attemptId: 'verify-new-1', dispatchId: dispatch })).toBe(secret)
+    first.release()
+    const second = await bindings.acquire({ scope, runId, purpose: 'bound-read', attemptId: 'verify-new-2' as never, dispatchId: dispatch })
+    expect(second.kind).toBe('ready')
+    if (second.kind === 'ready') second.release()
+
+    expect(await bindings.acquire({ scope, runId, purpose: 'confirmed-write', attemptId: 'write-after' as never, dispatchId: dispatch })).toEqual({
+      kind: 'deferred',
+      reason: 'credential-unavailable',
+    })
+    expect(await bindings.acquire({ scope, runId, purpose: 'business-read', attemptId: 'read-after' as never })).toEqual({
+      kind: 'deferred',
+      reason: 'credential-unavailable',
+    })
+    expect(await bindings.acquire({ scope, runId, purpose: 'bound-read', attemptId: 'verify-other' as never, dispatchId: otherDispatch })).toEqual({
+      kind: 'deferred',
+      reason: 'credential-unavailable',
+    })
+    expect(await bindings.acquire({ scope: otherScope, runId, purpose: 'bound-read', attemptId: 'verify-other-scope' as never, dispatchId: dispatch })).toEqual(
+      {
+        kind: 'deferred',
+        reason: 'credential-unavailable',
+      }
+    )
+    expect(bindings.terminalVerifyCount()).toBe(1)
+    bindings.discardVerification(scope, runId, dispatch as never)
+    expect(bindings.terminalVerifyCount()).toBe(0)
+    expect(await bindings.acquire({ scope, runId, purpose: 'bound-read', attemptId: 'verify-after-discard' as never, dispatchId: dispatch })).toEqual({
+      kind: 'deferred',
+      reason: 'credential-unavailable',
+    })
+  })
+
+  it('does not clear terminal verification on ordinary release, incomplete unknown, or other-run activity; clears on invalidation/close', async () => {
+    const bindings = createRunCredentialBindings()
+    bindings.bind(scope, runId, secret)
+    bindings.bind(scope, otherRun, 'Bearer other-terminal')
+    bindings.onRunTerminal(scope, runId, 'completed', [dispatch])
+    bindings.onRunTerminal(scope, otherRun, 'completed', [dispatch])
+    const ready = await bindings.acquire({ scope, runId, purpose: 'bound-read', attemptId: 'verify-release' as never, dispatchId: dispatch })
+    expect(ready.kind).toBe('ready')
+    if (ready.kind === 'ready') ready.release()
+    expect(bindings.terminalVerifyCount()).toBe(2)
+    bindings.invalidate(scope, runId)
+    expect(await bindings.acquire({ scope, runId, purpose: 'bound-read', attemptId: 'verify-invalidated' as never, dispatchId: dispatch })).toEqual({
+      kind: 'deferred',
+      reason: 'credential-unavailable',
+    })
+    const otherStill = await bindings.acquire({ scope, runId: otherRun, purpose: 'bound-read', attemptId: 'verify-other-run' as never, dispatchId: dispatch })
+    expect(otherStill.kind).toBe('ready')
+    if (otherStill.kind === 'ready') otherStill.release()
+    bindings.invalidate(scope)
+    expect(bindings.terminalVerifyCount()).toBe(0)
+    bindings.close()
+    expect(bindings.inspect()).toMatchObject({ closed: true, terminalVerifications: 0 })
+  })
+
+  it('retains suppression for a terminal qualified dispatch but allows a different token generation to verify once', async () => {
+    const bindings = createRunCredentialBindings()
+    bindings.bind(scope, runId, secret)
+    const first = await bindings.acquire({ scope, runId, purpose: 'bound-read', attemptId: 'verify-reject-1' as never, dispatchId: dispatch })
+    expect(first.kind).toBe('ready')
+    if (first.kind === 'ready') first.release()
+    expect(
+      bindings.recordRejection({ scope, runId, purpose: 'bound-read', attemptId: 'verify-reject-1', dispatchId: dispatch as never, authorization: secret })
+    ).toBe(true)
+    bindings.onRunTerminal(scope, runId, 'failed', [dispatch])
+    expect(await bindings.acquire({ scope, runId, purpose: 'bound-read', attemptId: 'verify-same-token' as never, dispatchId: dispatch })).toEqual({
+      kind: 'deferred',
+      reason: 'credential-unavailable',
+    })
+    bindings.bind(scope, runId, 'Bearer different-terminal-token')
+    const fresh = await bindings.acquire({ scope, runId, purpose: 'bound-read', attemptId: 'verify-new-token' as never, dispatchId: dispatch })
+    expect(fresh.kind).toBe('ready')
+    if (fresh.kind === 'ready') fresh.release()
+  })
+
+  it('suppression keys are scoped to fingerprint and attempt release does not affect other attempts', async () => {
+    const bindings = createRunCredentialBindings()
+    bindings.bind(scope, runId, secret)
+    const a = await bindings.acquire({ scope, runId, purpose: 'bound-read', attemptId: 'verify-A' as never, dispatchId: dispatch })
+    expect(a.kind).toBe('ready')
+    if (a.kind === 'ready') {
+      a.release()
+      a.release()
+    }
+    expect(bindings.activeHandleCount()).toBe(0)
+    const b = await bindings.acquire({ scope, runId, purpose: 'bound-read', attemptId: 'verify-B' as never, dispatchId: dispatch })
+    expect(b.kind).toBe('ready')
+    if (b.kind === 'ready') b.release()
+    bindings.recordRejection({ scope, runId, purpose: 'bound-read', attemptId: 'verify-A', dispatchId: dispatch as never, authorization: secret })
+    expect(bindings.isSuppressed({ scope, runId, purpose: 'bound-read', dispatchId: dispatch as never, authorization: secret })).toBe(true)
+    bindings.bind(scope, runId, secret)
+    expect(await bindings.acquire({ scope, runId, purpose: 'bound-read', attemptId: 'verify-same-value-new-gen' as never, dispatchId: dispatch })).toEqual({
+      kind: 'deferred',
+      reason: 'credential-unavailable',
+    })
+    bindings.bind(scope, runId, 'Bearer new-generation-value')
+    const fresh = await bindings.acquire({ scope, runId, purpose: 'bound-read', attemptId: 'verify-different-value' as never, dispatchId: dispatch })
+    expect(fresh.kind).toBe('ready')
+    if (fresh.kind === 'ready') fresh.release()
+  })
+
+  it('late rejection is scoped to the old attempt and logger output never contains token or digest', async () => {
+    const logger = { warn: vi.fn() }
+    const bindings = createRunCredentialBindings({ logger })
+    bindings.bind(scope, runId, secret)
+    const old = await bindings.acquire({ scope, runId, purpose: 'bound-read', attemptId: 'verify-late-old' as never, dispatchId: dispatch })
+    if (old.kind === 'ready') old.release()
+    bindings.recordRejection({ scope, runId, purpose: 'bound-read', attemptId: 'verify-late-old', dispatchId: dispatch as never })
+    expect(logger.warn).toHaveBeenCalledTimes(1)
+    const printed = JSON.stringify(logger.warn.mock.calls)
+    expect(printed).not.toContain(secret)
+    expect(printed).not.toMatch(/[0-9a-f]{64}/)
+    bindings.bind(scope, runId, 'Bearer fresh-late-token')
+    const fresh = await bindings.acquire({ scope, runId, purpose: 'bound-read', attemptId: 'verify-late-new' as never, dispatchId: dispatch })
+    expect(fresh.kind).toBe('ready')
+    if (fresh.kind === 'ready') fresh.release()
+    expect(JSON.stringify(bindings.inspect())).not.toContain(secret)
+  })
+
+  it('close releases active handles and clears suppression/binding state', async () => {
+    const bindings = createRunCredentialBindings()
+    bindings.bind(scope, runId, secret)
+    const ready = await bindings.acquire({ scope, runId, purpose: 'business-read', attemptId: 'handle-close' as never })
+    expect(ready.kind).toBe('ready')
+    bindings.recordRejection({ scope, runId, purpose: 'business-read', attemptId: 'handle-close', authorization: secret })
+    expect(bindings.activeHandleCount()).toBe(1)
+    expect(bindings.suppressionCount()).toBe(1)
+    bindings.close()
+    expect(bindings.inspect()).toMatchObject({ closed: true, currents: 0, snapshots: 0, activeHandles: 0, suppressions: 0, terminalVerifications: 0 })
+  })
+
+  it('resume idempotency cache enforces 10 minute TTL, capacity 1024 eviction, and restart miss', () => {
+    let now = 1_000
+    const cache: ResumeIdempotencyCache = createResumeIdempotencyCache({ now: () => now })
+    cache.set(scope, runId, 'resume-credentials', 'key-a', { runId, accepted: true })
+    now += 599_999
+    expect(cache.get(scope, runId, 'resume-credentials', 'key-a')).toMatchObject({ runId, accepted: true })
+    now += 1
+    expect(cache.get(scope, runId, 'resume-credentials', 'key-a')).toBeUndefined()
+    cache.set(scope, runId, 'resume-credentials', 'key-b', { runId, accepted: true })
+    const restarted = createResumeIdempotencyCache({ now: () => now })
+    expect(restarted.get(scope, runId, 'resume-credentials', 'key-b')).toBeUndefined()
+    for (let index = 0; index < 1024; index += 1) {
+      cache.set(scope, runId, 'resume-credentials', `cap-${index}`, { runId, accepted: true })
+    }
+    expect(cache.size()).toBe(1024)
+    cache.set(scope, runId, 'resume-credentials', 'cap-overflow', { runId, accepted: true })
+    expect(cache.size()).toBe(1024)
+    expect(cache.get(scope, runId, 'resume-credentials', 'key-b')).toBeUndefined()
+    expect(cache.get(scope, runId, 'resume-credentials', 'cap-overflow')).toBeDefined()
+  })
+
+  it('directed precheck distinguishes no-work, verify-only, expired deadline and exhausted attempts', async () => {
+    const now = 10_000
+    const baseState = {
+      runId,
+      conversationId: 'conv_precheck',
+      scope,
+      status: 'completed',
+      checkpointRevision: 2,
+      eventSequence: 1,
+      admissionSequence: 1,
+      owner: undefined,
+      openWaits: [],
+      calls: [],
+    }
+    const page = (items: readonly Record<string, unknown>[]) => ({ ok: true as const, value: items })
+    const lifecycle = (items: readonly Record<string, unknown>[]) =>
+      ({
+        async readLifecycleRunState() {
+          return { ok: true as const, value: baseState }
+        },
+        async readPendingVerificationPage() {
+          return page(items)
+        },
+      }) as never
+    const fact = {
+      dispatchId: dispatch,
+      runId,
+      operationId: 'op-precheck',
+      inputRevision: 1,
+      capabilityRevision: 'cap-rev',
+      bindingRevision: 'binding-rev',
+      verificationRevision: 'verify-rev',
+      boundReadTarget: '/device',
+      readCapabilityRef: 'device.list',
+      maxAttempts: 3,
+      attempts: 0,
+      verificationDeadline: now + 60_000,
+    }
+    expect(await directedPrecheck({ lifecycle: lifecycle([]), clock: { now: () => now }, scope, runId })).toEqual({
+      kind: 'not-resumable',
+      reason: 'terminal-no-verify',
+    })
+    expect(await directedPrecheck({ lifecycle: lifecycle([fact]), clock: { now: () => now }, scope, runId })).toEqual({
+      kind: 'eligible',
+      reason: 'verify',
+      verifyDispatches: [dispatch],
+    })
+    expect(pendingVerificationWorkable(fact as never, now + 60_000)).toBe(false)
+    expect(pendingVerificationWorkable({ ...fact, attempts: 3 } as never, now)).toBe(false)
+    expect(pendingVerificationWorkable(fact as never, now)).toBe(true)
+    expect(
+      await directedPrecheck({
+        lifecycle: lifecycle([{ ...fact, runId: otherRun }]),
+        clock: { now: () => now },
+        scope,
+        runId,
+      })
+    ).toEqual({ kind: 'not-resumable', reason: 'terminal-no-verify' })
+    expect(
+      await directedPrecheck({
+        lifecycle: lifecycle([{ ...fact, attempts: 3 }]),
+        clock: { now: () => now },
+        scope,
+        runId,
+      })
+    ).toEqual({ kind: 'not-resumable', reason: 'terminal-no-verify' })
   })
 })

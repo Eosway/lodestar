@@ -311,6 +311,7 @@ export type BusinessAttemptBindingResult =
 export interface BusinessAttemptBindingPort {
   acquire(request: BusinessAttemptBindingRequest): Promise<BusinessAttemptBindingResult>
   release(handle: BusinessAttemptBindingHandle): void
+  discardVerification?(scope: TrustedScope, runId: RunId, dispatchId: DispatchId): void
 }
 
 export class ControlConfigurationError extends Error {

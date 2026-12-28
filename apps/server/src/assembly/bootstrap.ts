@@ -14,6 +14,7 @@ import { loadSchemas } from '../schemas.js'
 import { scopeLog } from '../scope-policy.js'
 import { openRuntimeStore, type RuntimeStore, type WaitInputReplayStore } from '../store/runtime/index.js'
 import { composeGoverned, compose, type Composed, type GovernedComposed, type LoadedCapset } from './compose.js'
+import { createRunCredentialBindings } from './run-credentials.js'
 import { readSettings, type ParsedSettings, type ServerSettings } from './settings.js'
 
 type RuntimeSettings = ParsedSettings['settings']
@@ -162,7 +163,8 @@ async function startGoverned(settings: RuntimeSettings, host: GovernanceHost, de
       if (error instanceof CapsetLoadError) logger.error({ err: error, issues: error.issues }, '包加载失败')
       throw error
     })
-    const composed = await composeGoverned({ settings, store: openedStore, host, logger, capset })
+    const businessAttemptBindings = createRunCredentialBindings({ clock: host.clock, logger })
+    const composed = await composeGoverned({ settings, store: openedStore, host, logger, capset, businessAttemptBindings })
     governed = composed
     {
       const store = openedStore

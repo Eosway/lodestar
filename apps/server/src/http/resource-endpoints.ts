@@ -133,7 +133,7 @@ export function malformedWireCode(request: FastifyRequest): 'invalid_decision' |
   const rawUrl = request.raw.url ?? ''
   const path = rawUrl.split('?')[0] ?? ''
   if (request.method === 'POST' && (path === '/conversations' || path === '/conversations/')) return 'invalid_body'
-  if (target.kind === 'conversation-patch' || target.kind === 'run-reauthorize') return 'invalid_body'
+  if (target.kind === 'conversation-patch') return 'invalid_body'
   return 'invalid_input'
 }
 

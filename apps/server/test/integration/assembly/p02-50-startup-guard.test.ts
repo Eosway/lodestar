@@ -4,11 +4,14 @@ import { join } from 'node:path'
 
 import { afterEach, describe, expect, it } from 'vitest'
 import { loadCapset as loadCapsetFromDisk } from '@eosway/lodestar-capset/node'
-import { enableLifecycleGovernance, openSqliteStore } from '@eosway/lodestar-persistence/sqlite'
+import { enableLifecycleGovernance, openLifecycleGovernedSqliteStore, openSqliteStore } from '@eosway/lodestar-persistence/sqlite'
 
 import { startGovernedServer } from '../../../src/governed.js'
 import { GovernanceHostError, type GovernedHost } from '../../../src/identity.js'
 import { loadSchemas } from '../../../src/schemas.js'
+import { createLogger } from '../../../src/logging.js'
+import { composeGoverned } from '../../../src/assembly/compose.js'
+import { readSettings } from '../../../src/assembly/settings.js'
 import type { EnvSource } from '../../../src/env/index.js'
 
 const tempDirs: string[] = []
@@ -125,5 +128,25 @@ describe('P02-50 governed startup guard', () => {
     expect(started.app.hasRoute({ method: 'POST', url: '/runs' })).toBe(true)
     await started.close()
     await started.close()
+  })
+
+  it('rejects governed composition before recovery or listen when businessAttemptBindings is missing', async () => {
+    const path = prepareDatabase('missing-port')
+    const store = openLifecycleGovernedSqliteStore(path)
+    try {
+      const capset = await minimalCapset()
+      const settings = readSettings(baseEnv(path, { CAPSET_DIR: '/tmp/p02-50-unused-capset' })).settings
+      await expect(
+        composeGoverned({
+          settings,
+          store,
+          host: host() as never,
+          logger: createLogger({ level: 'silent' }),
+          capset,
+        } as never)
+      ).rejects.toThrow('business_attempt_bindings_required')
+    } finally {
+      store.close()
+    }
   })
 })

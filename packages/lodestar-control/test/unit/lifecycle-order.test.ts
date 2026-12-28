@@ -32,8 +32,8 @@ async function until(check: () => boolean): Promise<void> {
 
 function makeHarness(options: { readonly prepareGate?: Promise<void>; readonly stopSession?: () => Promise<void> } = {}) {
   let prepareCount = 0
-  let state: Record<string, unknown> = {
-    runId,
+  const makeState = (targetRunId: string): Record<string, unknown> => ({
+    runId: targetRunId,
     conversationId: 'conv_order',
     scope,
     status: 'running',
@@ -43,6 +43,16 @@ function makeHarness(options: { readonly prepareGate?: Promise<void>; readonly s
     owner: undefined,
     openWaits: [],
     calls: [],
+  })
+  const states = new Map<string, Record<string, unknown>>([[runId as string, makeState(runId as string)]])
+  const stateOf = (target: unknown): Record<string, unknown> => {
+    const id = typeof target === 'string' && target.length > 0 ? target : (runId as string)
+    let value = states.get(id)
+    if (value === undefined) {
+      value = makeState(id)
+      states.set(id, value)
+    }
+    return value
   }
   const authorityCalls: Array<Parameters<AuthorityPort['authorize']>[0]> = []
   const prepareCalls: Array<Record<string, unknown>> = []
@@ -61,23 +71,27 @@ function makeHarness(options: { readonly prepareGate?: Promise<void>; readonly s
     },
   }
   const lifecycle: Record<string, unknown> = {
-    async readLifecycleRunState() {
-      return { ok: true as const, value: state }
+    async readLifecycleRunState(input?: { readonly runId?: string }) {
+      return { ok: true as const, value: stateOf(input?.runId) }
     },
-    async claimRun(input: { owner: { instanceId: string; epoch: number } }) {
-      state = { ...state, owner: input.owner }
+    async claimRun(input: { readonly runId?: string; owner: { instanceId: string; epoch: number } }) {
+      const target = stateOf(input.runId)
+      const updated: Record<string, unknown> = { ...target, owner: input.owner }
+      states.set(String(updated['runId']), updated)
       return {
         ok: true as const,
-        value: { run: { runId, owner: input.owner, status: 'running', checkpointRevision: 2 } },
+        value: { run: { runId: updated['runId'], owner: input.owner, status: 'running', checkpointRevision: 2 } },
       }
     },
-    async readModelContextBody() {
+    async readModelContextBody(input?: { readonly runId?: string }) {
       return {
         ok: true as const,
-        value: { runId, conversationId: 'conv_order', scope, throughSequence: 0, lastSequence: 0, entries: [] },
+        value: { runId: input?.runId ?? runId, conversationId: 'conv_order', scope, throughSequence: 0, lastSequence: 0, entries: [] },
       }
     },
-    async finalizeRun() {
+    async finalizeRun(input?: { readonly runId?: string }) {
+      const target = stateOf(input?.runId)
+      states.set(String(target.runId), { ...target, status: 'completed', owner: undefined })
       return {
         ok: true as const,
         value: {
@@ -130,8 +144,9 @@ function makeHarness(options: { readonly prepareGate?: Promise<void>; readonly s
     authority,
     lifecycle: lifecycle as never,
     scheduler: {
-      async releaseRun() {
-        state = { ...state, owner: undefined }
+      async releaseRun(input?: { readonly runId?: string }) {
+        const target = stateOf(input?.runId)
+        states.set(String(target.runId), { ...target, owner: undefined })
         return { ok: true as const, value: {} }
       },
     } as never,
@@ -154,6 +169,10 @@ function makeHarness(options: { readonly prepareGate?: Promise<void>; readonly s
     startCalls,
     setNow(value: number) {
       now = value
+    },
+    setStatus(targetRunId: string, status: string) {
+      const target = stateOf(targetRunId)
+      states.set(targetRunId, { ...target, status })
     },
   }
 }
@@ -301,5 +320,155 @@ describe('B1 lifecycle admission gate and pending wake order', () => {
     expect(drained).toBe(true)
     expect(h.app.registerAdmissionGate(scope, runId, gate('after'))).toBe(false)
     expect(h.app.releaseAdmissionGate(scope, runId, gate('after'))).toBe(false)
+  })
+
+  it('ACC-15 stopSession resolve barrier keeps pending successor blocked until the old drive finally completes exactly once', async () => {
+    let releaseStop!: () => void
+    const stopGate = new Promise<void>((resolve) => {
+      releaseStop = resolve
+    })
+    const h = makeHarness({ stopSession: () => stopGate })
+    const firstDrive = h.app.drive(scope, runId, ctx('req-first'))
+    await until(() => h.prepareCalls.length === 1)
+    const g1 = gate('g1')
+    expect(h.app.registerAdmissionGate(scope, runId, g1)).toBe(true)
+    h.app.requestWake(scope, runId, g1, ctx('req-next'))
+    expect(h.app.releaseAdmissionGate(scope, runId, g1)).toBe(true)
+    h.app.drainPendingWake(scope, runId)
+    await Promise.resolve()
+    expect(h.prepareCalls).toHaveLength(1)
+    releaseStop()
+    await firstDrive
+    await until(() => h.prepareCalls.length >= 2)
+    await h.app.drain!()
+    expect(h.prepareCalls).toHaveLength(2)
+    expect(
+      h.authorityCalls
+        .filter((call) => call.action === 'model.request')
+        .map((call) => call.authorizationRef)
+        .slice(-1)[0]
+    ).toBe('req-next')
+    await h.app.close()
+  }, 10_000)
+
+  it('ACC-18 stopSession rejection marks cleanupFailed, rejects public drive for that run, and isolates another run', async () => {
+    const otherRun = 'run_order_other' as never
+    const h = makeHarness({
+      stopSession: async () => {
+        throw new Error('stopSession failed')
+      },
+    })
+    await h.app.drive(scope, runId, ctx('req-failing'))
+    await until(() => h.prepareCalls.length >= 1)
+    const before = h.prepareCalls.length
+    await h.app.drive(scope, runId, ctx('req-after-failure'))
+    await Promise.resolve()
+    expect(h.prepareCalls).toHaveLength(before)
+    expect(h.app.registerAdmissionGate(scope, otherRun, gate('other'))).toBe(true)
+    h.app.requestWake(scope, otherRun, gate('other'), ctx('req-other-run'))
+    expect(h.app.releaseAdmissionGate(scope, otherRun, gate('other'))).toBe(true)
+    h.app.drainPendingWake(scope, otherRun)
+    await until(() => h.prepareCalls.some((call) => call.runId === otherRun))
+    expect(h.prepareCalls.some((call) => call.runId === otherRun)).toBe(true)
+    await h.app.close()
+  }, 10_000)
+
+  it('ACC-19 qualified pending wake is not pre-deleted by finally and starts once after stopSession barrier', async () => {
+    let releaseStop!: () => void
+    const stopGate = new Promise<void>((resolve) => {
+      releaseStop = resolve
+    })
+    let stopCalls = 0
+    const h = makeHarness({
+      stopSession: async () => {
+        stopCalls += 1
+        await stopGate
+      },
+    })
+    const firstDrive = h.app.drive(scope, runId, ctx('req-one'))
+    await until(() => h.prepareCalls.length === 1)
+    const g1 = gate('g1')
+    expect(h.app.registerAdmissionGate(scope, runId, g1)).toBe(true)
+    h.app.requestWake(scope, runId, g1, ctx('req-two'))
+    expect(h.app.releaseAdmissionGate(scope, runId, g1)).toBe(true)
+    h.app.drainPendingWake(scope, runId)
+    releaseStop()
+    await firstDrive
+    await until(() => h.prepareCalls.length >= 2 && stopCalls >= 2)
+    await h.app.drain!()
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    expect(h.prepareCalls).toHaveLength(2)
+    await h.app.close()
+  }, 10_000)
+
+  it('ACC-24 selects the newest valid ctx, keeps trusted stale explicit without host fallback, and allows independent no-ctx fallback once', async () => {
+    const h = makeHarness()
+    const g1 = gate('g1')
+    expect(h.app.registerAdmissionGate(scope, runId, g1)).toBe(true)
+    h.app.requestWake(
+      scope,
+      runId,
+      g1,
+      ctx('req-old', () => false)
+    )
+    h.app.requestWake(
+      scope,
+      runId,
+      g1,
+      ctx('req-new', () => true)
+    )
+    expect(h.app.releaseAdmissionGate(scope, runId, g1)).toBe(true)
+    h.app.drainPendingWake(scope, runId)
+    await until(() => h.prepareCalls.length === 1 && h.authorityCalls.some((call) => call.action === 'model.request'))
+    expect(h.authorityCalls.find((call) => call.action === 'model.request')?.authorizationRef).toBe('req-new')
+    await h.app.drain!()
+
+    const hTrusted = makeHarness()
+    const g2 = gate('g2')
+    expect(hTrusted.app.registerAdmissionGate(scope, runId, g2)).toBe(true)
+    hTrusted.app.requestWake(
+      scope,
+      runId,
+      g2,
+      ctx('req-trusted-stale', () => false)
+    )
+    expect(hTrusted.app.releaseAdmissionGate(scope, runId, g2)).toBe(true)
+    hTrusted.app.drainPendingWake(scope, runId)
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    expect(hTrusted.prepareCalls).toHaveLength(0)
+    await hTrusted.app.close()
+
+    const hFallback = makeHarness()
+    const g3 = gate('g3')
+    expect(hFallback.app.registerAdmissionGate(scope, runId, g3)).toBe(true)
+    await hFallback.app.drive(scope, runId)
+    expect(hFallback.app.releaseAdmissionGate(scope, runId, g3)).toBe(true)
+    hFallback.app.drainPendingWake(scope, runId)
+    await until(() => hFallback.prepareCalls.length === 1 && hFallback.authorityCalls.some((call) => call.action === 'model.request'))
+    expect(hFallback.authorityCalls.find((call) => call.action === 'model.request')?.authorizationRef).toBe('lifecycle-host')
+    await hFallback.app.close()
+
+    const hClosed = makeHarness()
+    hClosed.app.close()
+    expect(hClosed.app.registerAdmissionGate(scope, runId, gate('closed'))).toBe(false)
+    expect(hClosed.app.releaseAdmissionGate(scope, runId, gate('closed'))).toBe(false)
+    hClosed.app.requestWake(scope, runId, gate('closed'), ctx('req-after-close'))
+    hClosed.app.drainPendingWake(scope, runId)
+    await Promise.resolve()
+    expect(hClosed.prepareCalls).toHaveLength(0)
+  }, 10_000)
+
+  it('gate-held trusted pending wake is preserved and drained exactly once with its trusted ctx after release', async () => {
+    const h = makeHarness()
+    const g1 = gate('trusted-pending')
+    expect(h.app.registerAdmissionGate(scope, runId, g1)).toBe(true)
+    await h.app.drive(scope, runId, ctx('req-trusted-gate'))
+    expect(h.prepareCalls).toHaveLength(0)
+    expect(h.app.releaseAdmissionGate(scope, runId, g1)).toBe(true)
+    h.app.drainPendingWake(scope, runId)
+    await until(() => h.prepareCalls.length === 1 && h.authorityCalls.some((call) => call.action === 'model.request'))
+    expect(h.prepareCalls).toHaveLength(1)
+    expect(h.authorityCalls.find((call) => call.action === 'model.request')?.authorizationRef).toBe('req-trusted-gate')
+    await h.app.close()
   })
 })

@@ -22,7 +22,6 @@ import { WaitService } from '../run/waits/index.js'
 import type { RuntimeStore, WaitInputReplayStore } from '../store/runtime/index.js'
 import { wireWriteTools, type WithheldTool } from '../write-tools.js'
 import type { GovernanceHost } from '../identity.js'
-import { createRunCredentialBindings } from './run-credentials.js'
 import { createGovernedLifecycleRuntime } from './governance.js'
 import type { ServerSettings } from './settings.js'
 
@@ -289,6 +288,8 @@ export interface ComposeGovernedInput {
   readonly host: GovernanceHost
   readonly logger: ServerLogger
   readonly capset: LoadedCapset
+  readonly businessAttemptBindings?: import('@eosway/lodestar-control').BusinessAttemptBindingPort
+  readonly identityResolver?: import('../identity.js').IdentityResolver
 }
 
 export interface GovernedComposed {
@@ -309,12 +310,7 @@ export async function composeGoverned(input: ComposeGovernedInput): Promise<Gove
       throw new Error(`governed compose refuses override: ${key}`)
     }
   }
-  const extended = input as ComposeGovernedInput & {
-    readonly businessAttemptBindings?: import('./governance.js').GovernedLifecycleRuntimeOptions['businessAttemptBindings']
-    readonly identityResolver?: import('./governance.js').GovernedLifecycleRuntimeOptions['identityResolver']
-  }
   const modelService = createModelService(input.settings.model)
-  const businessAttemptBindings = extended.businessAttemptBindings ?? createRunCredentialBindings({ clock: input.host.clock, logger: input.logger })
   return createGovernedLifecycleRuntime({
     store: input.store,
     host: input.host,
@@ -328,7 +324,7 @@ export async function composeGoverned(input: ComposeGovernedInput): Promise<Gove
     },
     logger: input.logger,
     recoveryIntervalMs: input.settings.approvalSweepMs,
-    businessAttemptBindings,
-    ...(extended.identityResolver === undefined ? {} : { identityResolver: extended.identityResolver }),
+    ...(input.businessAttemptBindings === undefined ? {} : { businessAttemptBindings: input.businessAttemptBindings }),
+    ...(input.identityResolver === undefined ? {} : { identityResolver: input.identityResolver }),
   })
 }
