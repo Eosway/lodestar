@@ -58,6 +58,7 @@ export interface LifecycleExecutionSummary {
   readonly notExecuted: number
   readonly unknown: number
   readonly executedOperationIds: readonly string[]
+  readonly deferred?: boolean
 }
 
 const ABORTED = Symbol('aborted')
@@ -154,6 +155,7 @@ export async function executeLifecycleCalls(input: {
   readonly signal?: AbortSignalLike
   readonly checkCurrent?: () => Promise<boolean>
   readonly onPending?: (promise: Promise<unknown>) => void
+  readonly businessAttemptBindings?: import('../ports.js').BusinessAttemptBindingPort
 }): Promise<LifecycleExecutionSummary> {
   let executed = 0
   let notExecuted = 0
@@ -169,6 +171,50 @@ export async function executeLifecycleCalls(input: {
   }
   const owner = input.owner
   const aborted = (): boolean => input.signal?.aborted === true
+  const BINDING_PORT_MARKER = Symbol.for('lodestar.control.businessAttemptBindings')
+  const acquireAttempt = async (request: {
+    readonly purpose: 'business-read' | 'confirmed-write' | 'bound-read'
+    readonly attemptId: string
+    readonly operationId: string
+    readonly dispatchId?: string
+  }): Promise<{ readonly release: () => void } | 'deferred' | undefined> => {
+    const markerPresent = Object.prototype.hasOwnProperty.call(input.lifecycle as object, BINDING_PORT_MARKER)
+    const fromLifecycle = markerPresent ? ((input.lifecycle as unknown as Record<symbol, unknown>)[BINDING_PORT_MARKER] ?? undefined) : undefined
+    const port = input.businessAttemptBindings ?? (fromLifecycle as import('../ports.js').BusinessAttemptBindingPort | undefined)
+    if (port === undefined) {
+      if (markerPresent) {
+        const { ControlConfigurationError } = await import('../ports.js')
+        throw new ControlConfigurationError('business_attempt_binding_port_required')
+      }
+      return undefined
+    }
+    const result = await port.acquire({
+      scope: { subjectId: input.ctx.scope.subjectId, domainId: input.ctx.scope.domainId },
+      runId: input.runId as never,
+      purpose: request.purpose,
+      attemptId: request.attemptId as never,
+      operationId: request.operationId as never,
+      ...(request.dispatchId === undefined ? {} : { dispatchId: request.dispatchId as never }),
+    })
+    if (result.kind === 'deferred') return 'deferred'
+    return { release: result.release }
+  }
+  const markDeferred = async (): Promise<void> => {
+    if (input.owner === undefined) return
+    try {
+      await input.lifecycle.releaseRun({
+        scope: input.ctx.scope,
+        commandId: `defer_release_${input.runId}_${input.owner.epoch}`,
+        runId: input.runId as never,
+        expectedCheckpointRevision: checkpoint,
+        owner: input.owner,
+        expectedOwner: input.owner,
+        now: input.clock.now(),
+      })
+    } catch {
+      // Deferring must not turn a missing credential into a persisted failure.
+    }
+  }
   const race = async <T>(promise: Promise<T>): Promise<T | typeof ABORTED> => {
     input.onPending?.(promise)
     const signal = input.signal
@@ -393,193 +439,220 @@ export async function executeLifecycleCalls(input: {
       const dispatchId = `dispatch_${call.operationId}`
       if (input.checkCurrent !== undefined && !(await input.checkCurrent())) break
       if (aborted()) break
-      const dispatchAt = input.clock.now()
-      if (input.deadline !== undefined && dispatchAt >= input.deadline) break
-      if (dispatchAt >= approval.approvalDeadline) break
-      if (dispatchAt >= proof.validUntil) break
-      const verificationDeadline = dispatchAt + VERIFICATION_PLAN_WINDOW_MS
-      if (boundPlan !== undefined && (!Number.isSafeInteger(dispatchAt) || dispatchAt < 0 || !Number.isSafeInteger(verificationDeadline))) break
-      const verifyPlan = boundPlan === undefined ? undefined : { ...boundPlan, maxAttempts: VERIFICATION_PLAN_MAX_ATTEMPTS, verificationDeadline }
-      const consumed = await input.lifecycle.consumeWriteDispatch({
-        scope: input.ctx.scope,
-        commandId: `dispatch_${call.operationId}`,
-        runId: input.runId,
-        owner,
+      const writeBinding = await acquireAttempt({
+        purpose: 'confirmed-write',
+        attemptId,
         operationId: call.operationId,
-        expectedCheckpointRevision: checkpoint,
-        expectedInputRevision: call.inputRevision,
-        capabilityRevision: call.capabilityRevision,
-        bindingRevision: call.bindingRevision,
-        approval,
-        waitId: approval.waitId,
-        permissionRef: proof.proofRef,
-        permissionValidUntil: proof.validUntil,
-        actualAction: approval.action,
-        actualTarget: approval.target,
-        requestDigest: approval.normalizedInputDigest,
         dispatchId,
-        now: dispatchAt,
-        ...(verifyPlan === undefined ? {} : { verifyPlan }),
       })
-      if (!consumed.ok) break
-      checkpoint += 1
-      if (aborted()) return { executed, notExecuted, unknown, executedOperationIds: executedIds }
-      if (!consumed.value.newlyConsumed) {
-        await settleUnknownDispatch(consumed.value.dispatch.dispatchId)
-        continue
+      if (writeBinding === 'deferred') {
+        await markDeferred()
+        return { executed, notExecuted, unknown, executedOperationIds: executedIds, deferred: true }
       }
-      const currentAfterConsume =
-        !input.ctx.isCurrent() ||
-        (input.deadline !== undefined && input.clock.now() >= input.deadline) ||
-        (input.checkCurrent !== undefined && !(await input.checkCurrent()))
-      if (aborted()) return { executed, notExecuted, unknown, executedOperationIds: executedIds }
-      if (currentAfterConsume) {
-        await settleUnknownDispatch(consumed.value.dispatch.dispatchId)
-        continue
-      }
-      if (aborted()) return { executed, notExecuted, unknown, executedOperationIds: executedIds }
-      let outcome: LifecycleOperationResult
       try {
-        {
-          const pendingDispatch = input.confirmedWrite.dispatch({
-            permission: {
-              permissionRef: proof.proofRef,
-              scope: input.ctx.scope,
-              purpose: 'confirmed-write',
-              target: approval.target,
-              requestDigest: approval.normalizedInputDigest,
-              attemptId,
-              dispatchId: consumed.value.dispatch.dispatchId,
-              approval,
-              validUntil: proof.validUntil,
-            },
-            payloadDigest: approval.normalizedInputDigest,
-            now: input.clock.now(),
-            dispatchQualification: consumed.value.dispatch,
-          })
-          input.onPending?.(pendingDispatch)
-          const receipt = await race(pendingDispatch)
-          if (receipt === ABORTED || aborted()) return { executed, notExecuted, unknown, executedOperationIds: executedIds }
-          outcome =
-            receipt.requestDigest === approval.normalizedInputDigest && receipt.attemptId === attemptId
-              ? {
-                  kind: 'succeeded',
-                  text: receipt.evidenceRef ?? 'confirmed-write dispatched',
-                  isError: false,
-                  truncated: false,
-                }
-              : { kind: 'unknown', text: '操作结果不明。', isError: true, truncated: false }
+        const dispatchAt = input.clock.now()
+        if (input.deadline !== undefined && dispatchAt >= input.deadline) break
+        if (dispatchAt >= approval.approvalDeadline) break
+        if (dispatchAt >= proof.validUntil) break
+        const verificationDeadline = dispatchAt + VERIFICATION_PLAN_WINDOW_MS
+        if (boundPlan !== undefined && (!Number.isSafeInteger(dispatchAt) || dispatchAt < 0 || !Number.isSafeInteger(verificationDeadline))) break
+        const verifyPlan = boundPlan === undefined ? undefined : { ...boundPlan, maxAttempts: VERIFICATION_PLAN_MAX_ATTEMPTS, verificationDeadline }
+        const consumed = await input.lifecycle.consumeWriteDispatch({
+          scope: input.ctx.scope,
+          commandId: `dispatch_${call.operationId}`,
+          runId: input.runId,
+          owner,
+          operationId: call.operationId,
+          expectedCheckpointRevision: checkpoint,
+          expectedInputRevision: call.inputRevision,
+          capabilityRevision: call.capabilityRevision,
+          bindingRevision: call.bindingRevision,
+          approval,
+          waitId: approval.waitId,
+          permissionRef: proof.proofRef,
+          permissionValidUntil: proof.validUntil,
+          actualAction: approval.action,
+          actualTarget: approval.target,
+          requestDigest: approval.normalizedInputDigest,
+          dispatchId,
+          now: dispatchAt,
+          ...(verifyPlan === undefined ? {} : { verifyPlan }),
+        })
+        if (!consumed.ok) break
+        checkpoint += 1
+        if (aborted()) return { executed, notExecuted, unknown, executedOperationIds: executedIds }
+        if (!consumed.value.newlyConsumed) {
+          await settleUnknownDispatch(consumed.value.dispatch.dispatchId)
+          continue
         }
-      } catch {
-        outcome = { kind: 'unknown', text: '操作结果不明。', isError: true, truncated: false }
+        const currentAfterConsume =
+          !input.ctx.isCurrent() ||
+          (input.deadline !== undefined && input.clock.now() >= input.deadline) ||
+          (input.checkCurrent !== undefined && !(await input.checkCurrent()))
+        if (aborted()) return { executed, notExecuted, unknown, executedOperationIds: executedIds }
+        if (currentAfterConsume) {
+          await settleUnknownDispatch(consumed.value.dispatch.dispatchId)
+          continue
+        }
+        if (aborted()) return { executed, notExecuted, unknown, executedOperationIds: executedIds }
+        let outcome: LifecycleOperationResult
+        try {
+          {
+            const pendingDispatch = input.confirmedWrite.dispatch({
+              permission: {
+                permissionRef: proof.proofRef,
+                scope: input.ctx.scope,
+                purpose: 'confirmed-write',
+                target: approval.target,
+                requestDigest: approval.normalizedInputDigest,
+                attemptId,
+                dispatchId: consumed.value.dispatch.dispatchId,
+                approval,
+                validUntil: proof.validUntil,
+              },
+              payloadDigest: approval.normalizedInputDigest,
+              now: input.clock.now(),
+              dispatchQualification: consumed.value.dispatch,
+            })
+            input.onPending?.(pendingDispatch)
+            const receipt = await race(pendingDispatch)
+            if (receipt === ABORTED || aborted()) return { executed, notExecuted, unknown, executedOperationIds: executedIds }
+            outcome =
+              receipt.requestDigest === approval.normalizedInputDigest && receipt.attemptId === attemptId
+                ? {
+                    kind: 'succeeded',
+                    text: receipt.evidenceRef ?? 'confirmed-write dispatched',
+                    isError: false,
+                    truncated: false,
+                  }
+                : { kind: 'unknown', text: '操作结果不明。', isError: true, truncated: false }
+          }
+        } catch {
+          outcome = { kind: 'unknown', text: '操作结果不明。', isError: true, truncated: false }
+        }
+        if (aborted()) return { executed, notExecuted, unknown, executedOperationIds: executedIds }
+        let currentAfterDispatch = input.ctx.isCurrent() && (input.deadline === undefined || input.clock.now() < input.deadline)
+        if (currentAfterDispatch && input.checkCurrent !== undefined) {
+          currentAfterDispatch = await input.checkCurrent()
+        }
+        if (aborted()) return { executed, notExecuted, unknown, executedOperationIds: executedIds }
+        executed += 1
+        executedIds.push(call.operationId)
+        if (outcome.kind === 'unknown') {
+          unknown += 1
+          blocked = true
+        }
+        const closure =
+          currentAfterDispatch && (outcome.kind === 'succeeded' || outcome.kind === 'failed')
+            ? closureForResult(call, checkpoint + 1, input.clock.now())
+            : undefined
+        const settled = await input.lifecycle.recordWriteOutcome({
+          scope: input.ctx.scope,
+          commandId: `outcome_${consumed.value.dispatch.dispatchId}`,
+          dispatchId: consumed.value.dispatch.dispatchId,
+          expectedCheckpointRevision: checkpoint,
+          nextProgress: { checkpointRevision: currentAfterDispatch ? checkpoint + 1 : checkpoint, eventSequence: 0 },
+          ...(closure === undefined ? {} : { resultRef: closure.resultRef, authorizationClosure: closure.closure }),
+          outcome: { status: outcome.kind, conclusion: outcome.kind, recordedAt: input.clock.now() },
+          now: input.clock.now(),
+        })
+        if (!settled.ok) break
+        if (outcome.kind === 'succeeded' || outcome.kind === 'failed') concluded.add(call)
+        checkpoint = settled.value.progress.checkpointRevision
+        continue
+      } finally {
+        writeBinding?.release()
       }
-      if (aborted()) return { executed, notExecuted, unknown, executedOperationIds: executedIds }
-      let currentAfterDispatch = input.ctx.isCurrent() && (input.deadline === undefined || input.clock.now() < input.deadline)
-      if (currentAfterDispatch && input.checkCurrent !== undefined) {
-        currentAfterDispatch = await input.checkCurrent()
-      }
-      if (aborted()) return { executed, notExecuted, unknown, executedOperationIds: executedIds }
-      executed += 1
-      executedIds.push(call.operationId)
-      if (outcome.kind === 'unknown') {
-        unknown += 1
-        blocked = true
-      }
-      const closure =
-        currentAfterDispatch && (outcome.kind === 'succeeded' || outcome.kind === 'failed')
-          ? closureForResult(call, checkpoint + 1, input.clock.now())
-          : undefined
-      const settled = await input.lifecycle.recordWriteOutcome({
-        scope: input.ctx.scope,
-        commandId: `outcome_${consumed.value.dispatch.dispatchId}`,
-        dispatchId: consumed.value.dispatch.dispatchId,
-        expectedCheckpointRevision: checkpoint,
-        nextProgress: { checkpointRevision: currentAfterDispatch ? checkpoint + 1 : checkpoint, eventSequence: 0 },
-        ...(closure === undefined ? {} : { resultRef: closure.resultRef, authorizationClosure: closure.closure }),
-        outcome: { status: outcome.kind, conclusion: outcome.kind, recordedAt: input.clock.now() },
-        now: input.clock.now(),
-      })
-      if (!settled.ok) break
-      if (outcome.kind === 'succeeded' || outcome.kind === 'failed') concluded.add(call)
-      checkpoint = settled.value.progress.checkpointRevision
-      continue
     }
 
     if (!input.ctx.isCurrent()) break
     if (input.deadline !== undefined && input.clock.now() >= input.deadline) break
     if (input.checkCurrent !== undefined && !(await input.checkCurrent())) break
     if (aborted()) break
-    if (input.lifecycle.beginCallExecution !== undefined) {
-      const begun = await input.lifecycle.beginCallExecution({
+    const readBinding = await acquireAttempt({
+      purpose: 'business-read',
+      attemptId,
+      operationId: call.operationId,
+    })
+    if (readBinding === 'deferred') {
+      await markDeferred()
+      return { executed, notExecuted, unknown, executedOperationIds: executedIds, deferred: true }
+    }
+    try {
+      if (input.lifecycle.beginCallExecution !== undefined) {
+        const begun = await input.lifecycle.beginCallExecution({
+          scope: input.ctx.scope,
+          runId: input.runId,
+          operationId: call.operationId,
+          owner,
+          expectedCheckpointRevision: checkpoint,
+          now: input.clock.now(),
+        })
+        if (!begun.ok) break
+      }
+      if (aborted()) return { executed, notExecuted, unknown, executedOperationIds: executedIds }
+      const operationPermission: OutboundPermissionBinding = {
+        permissionRef: proof.proofRef,
+        scope: { subjectId: input.ctx.scope.subjectId, domainId: input.ctx.scope.domainId },
+        purpose: 'business-read',
+        target: `/runs/${input.runId}/operations/${call.operationId}/execute`,
+        requestDigest: localDigest({ toolName: call.toolName, arguments: parsedArguments }) as ContentDigest,
+        attemptId,
+        validUntil: proof.validUntil,
+      }
+      const pendingExecute = input.executor.execute({
         scope: input.ctx.scope,
         runId: input.runId,
         operationId: call.operationId,
-        owner,
-        expectedCheckpointRevision: checkpoint,
-        now: input.clock.now(),
+        toolName: call.toolName,
+        inputRevision: call.inputRevision,
+        capabilityRevision: call.capabilityRevision,
+        bindingRevision: call.bindingRevision,
+        arguments: parsedArguments,
+        attemptId,
+        permission: operationPermission,
+        isCurrent: () => {
+          try {
+            return input.ctx.isCurrent() === true
+          } catch {
+            return false
+          }
+        },
+        ...(input.checkCurrent === undefined ? {} : { checkCurrent: input.checkCurrent }),
       })
-      if (!begun.ok) break
-    }
-    if (aborted()) return { executed, notExecuted, unknown, executedOperationIds: executedIds }
-    const operationPermission: OutboundPermissionBinding = {
-      permissionRef: proof.proofRef,
-      scope: { subjectId: input.ctx.scope.subjectId, domainId: input.ctx.scope.domainId },
-      purpose: 'business-read',
-      target: `/runs/${input.runId}/operations/${call.operationId}/execute`,
-      requestDigest: localDigest({ toolName: call.toolName, arguments: parsedArguments }) as ContentDigest,
-      attemptId,
-      validUntil: proof.validUntil,
-    }
-    const pendingExecute = input.executor.execute({
-      scope: input.ctx.scope,
-      runId: input.runId,
-      operationId: call.operationId,
-      toolName: call.toolName,
-      inputRevision: call.inputRevision,
-      capabilityRevision: call.capabilityRevision,
-      bindingRevision: call.bindingRevision,
-      arguments: parsedArguments,
-      attemptId,
-      permission: operationPermission,
-      isCurrent: () => {
-        try {
-          return input.ctx.isCurrent() === true
-        } catch {
-          return false
-        }
-      },
-      ...(input.checkCurrent === undefined ? {} : { checkCurrent: input.checkCurrent }),
-    })
-    input.onPending?.(pendingExecute)
-    const outcome = await race(pendingExecute)
-    if (outcome === ABORTED || aborted()) return { executed, notExecuted, unknown, executedOperationIds: executedIds }
-    executed += 1
-    executedIds.push(call.operationId)
-    if (outcome.kind === 'unknown') {
-      unknown += 1
-      blocked = true
-    }
-    const conclusion: OperationConclusion = outcome.kind
-    const persisted = await recordOrdinary(
-      call,
-      conclusion,
-      outcome.text,
-      localDigest({
-        operationId: call.operationId,
-        attemptId,
-        arguments: call.executionArgs ?? null,
-        conclusion,
-        resultText: outcome.text,
-        isError: outcome.isError ?? conclusion !== 'succeeded',
-        truncated: outcome.truncated ?? false,
-      }),
-      {
-        attemptId,
-        isError: outcome.isError ?? outcome.kind !== 'succeeded',
-        truncated: outcome.truncated ?? false,
+      input.onPending?.(pendingExecute)
+      const outcome = await race(pendingExecute)
+      if (outcome === ABORTED || aborted()) return { executed, notExecuted, unknown, executedOperationIds: executedIds }
+      executed += 1
+      executedIds.push(call.operationId)
+      if (outcome.kind === 'unknown') {
+        unknown += 1
+        blocked = true
       }
-    )
-    if (!persisted) break
+      const conclusion: OperationConclusion = outcome.kind
+      const persisted = await recordOrdinary(
+        call,
+        conclusion,
+        outcome.text,
+        localDigest({
+          operationId: call.operationId,
+          attemptId,
+          arguments: call.executionArgs ?? null,
+          conclusion,
+          resultText: outcome.text,
+          isError: outcome.isError ?? conclusion !== 'succeeded',
+          truncated: outcome.truncated ?? false,
+        }),
+        {
+          attemptId,
+          isError: outcome.isError ?? outcome.kind !== 'succeeded',
+          truncated: outcome.truncated ?? false,
+        }
+      )
+      if (!persisted) break
+    } finally {
+      readBinding?.release()
+    }
   }
   return { executed, notExecuted, unknown, executedOperationIds: executedIds }
 }

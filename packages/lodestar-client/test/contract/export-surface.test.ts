@@ -5,6 +5,7 @@ import { describe, expect, expectTypeOf, it } from 'vitest'
 import * as index from '../../src/index.js'
 import type {
   ArchiveConversationResponse,
+  ResumeCredentialsResponse,
   RunAuthorizationView,
   CapabilitiesCatalogView,
   ConversationDetail,
@@ -13,6 +14,7 @@ import type {
   DecisionView,
   InputSubmissionView,
   LodestarClient,
+  LodestarIdentity,
   RenameConversationResponse,
   TransientDeltaFrame,
   UiHighlightIssuedView,
@@ -64,6 +66,9 @@ describe('public package surface', () => {
     expectTypeOf<InputSubmissionView>().not.toHaveProperty('validationErrors')
     expectTypeOf<Awaited<ReturnType<LodestarClient['capabilities']>>>().toEqualTypeOf<CapabilitiesCatalogView>()
     expectTypeOf<Awaited<ReturnType<LodestarClient['createConversation']>>>().toEqualTypeOf<CreateConversationResponse>()
+    expectTypeOf<Awaited<ReturnType<LodestarClient['resumeRunCredentials']>>>().toEqualTypeOf<ResumeCredentialsResponse>()
+    expectTypeOf<Parameters<LodestarClient['resumeRunCredentials']>[0]>().toEqualTypeOf<string>()
+    expectTypeOf<LodestarIdentity>().toHaveProperty('permissions')
     expectTypeOf<Awaited<ReturnType<LodestarClient['listConversations']>>>().toEqualTypeOf<ConversationListResponse>()
     expectTypeOf<Awaited<ReturnType<LodestarClient['getConversation']>>>().toEqualTypeOf<ConversationDetail>()
     expectTypeOf<Awaited<ReturnType<LodestarClient['renameConversation']>>>().toEqualTypeOf<RenameConversationResponse>()

@@ -266,6 +266,7 @@ function makeTestHarness(
     operationExecutor: {} as never,
     resolver: unexpectedResolver,
     sha256Hex,
+    businessAttemptBindings: legacyReadyPort(),
   }
   const app = createLifecycleApplication(deps)
   return {
@@ -752,6 +753,7 @@ describe('P02-30 lifecycle control helpers', () => {
     }
     const app = createLifecycleApplication({
       sha256Hex,
+      businessAttemptBindings: legacyReadyPort(),
       instanceId: 'inst_live',
       definitions: [],
       clock: { now: () => 5_000 },
@@ -1233,6 +1235,7 @@ describe('P02-30 lifecycle control helpers', () => {
     }
     const app = createLifecycleApplication({
       sha256Hex,
+      businessAttemptBindings: legacyReadyPort(),
       instanceId: 'inst_live',
       definitions: [],
       clock: { now: () => 5_000 },
@@ -1383,6 +1386,7 @@ describe('P02-30 lifecycle control helpers', () => {
       }
       const app = createLifecycleApplication({
         sha256Hex,
+        businessAttemptBindings: legacyReadyPort(),
         instanceId: 'inst_closeout',
         definitions: [],
         clock: { now: () => 5_000 },
@@ -1648,6 +1652,7 @@ describe('P02-30 lifecycle control helpers', () => {
     let continuations = 0
     const app = createLifecycleApplication({
       sha256Hex,
+      businessAttemptBindings: legacyReadyPort(),
       instanceId: 'inst_live',
       definitions: [],
       clock: { now: () => now },
@@ -1844,6 +1849,7 @@ describe('P02-30 lifecycle control helpers', () => {
     const progress = { checkpointRevision: 5, eventSequence: 3 }
     const app = createLifecycleApplication({
       sha256Hex,
+      businessAttemptBindings: legacyReadyPort(),
       instanceId: 'inst_live',
       definitions: [],
       clock: { now: () => 5_000 },
@@ -2005,6 +2011,7 @@ describe('P02-30 lifecycle control helpers', () => {
       const item = options.item ?? baseItem
       const app = createLifecycleApplication({
         sha256Hex,
+        businessAttemptBindings: legacyReadyPort(),
         instanceId: 'inst_4a',
         definitions: [],
         clock: { now: () => now },
@@ -2375,6 +2382,7 @@ describe('P02-30 lifecycle control helpers', () => {
       }
       const app = createLifecycleApplication({
         sha256Hex,
+        businessAttemptBindings: legacyReadyPort(),
         instanceId: 'inst_4a_min',
         definitions: [],
         clock: { now: () => now },
@@ -2607,6 +2615,7 @@ describe('P02-30 lifecycle control helpers', () => {
     }
     const app = createLifecycleApplication({
       sha256Hex,
+      businessAttemptBindings: legacyReadyPort(),
       instanceId: 'inst_s2',
       definitions: [],
       clock: { now: () => now },
@@ -2973,6 +2982,7 @@ describe('P02-30 lifecycle control helpers', () => {
     }
     const app = createLifecycleApplication({
       sha256Hex,
+      businessAttemptBindings: legacyReadyPort(),
       instanceId: 'inst_finalize_close',
       definitions: [],
       clock: { now: () => 5_000 },
@@ -3434,6 +3444,7 @@ describe('P02-30 lifecycle control helpers', () => {
       const state = counters()
       const app = createLifecycleApplication({
         sha256Hex,
+        businessAttemptBindings: legacyReadyPort(),
         instanceId: 'inst_10b',
         definitions: [],
         clock: { now: () => now },
@@ -4257,6 +4268,7 @@ describe('P02-30 lifecycle control helpers', () => {
   it('14b refuses construction with a missing or malformed resolver', () => {
     const makeDeps = (resolver: unknown, touched: { readonly scans: number; readonly clock: number; readonly outbound: number }) => ({
       sha256Hex,
+      businessAttemptBindings: legacyReadyPort(),
       instanceId: 'inst_14b_ctor',
       definitions: [],
       clock: {
@@ -4641,6 +4653,7 @@ describe('P02-30 lifecycle control helpers', () => {
       }
       const app = createLifecycleApplication({
         sha256Hex,
+        businessAttemptBindings: legacyReadyPort(),
         instanceId: 'inst_14b_submit',
         definitions: [definition],
         clock: { now: () => now },
@@ -4860,6 +4873,7 @@ describe('P02-30 lifecycle control helpers', () => {
       }> = []
       const app = createLifecycleApplication({
         sha256Hex,
+        businessAttemptBindings: legacyReadyPort(),
         instanceId: 'inst_15a',
         definitions: [],
         clock: { now: () => now },
@@ -5500,3 +5514,12 @@ describe('P02-30 lifecycle control helpers', () => {
     }
   })
 })
+
+function legacyReadyPort(): import('../../src/index.js').BusinessAttemptBindingPort {
+  return {
+    async acquire() {
+      return { kind: 'ready', handle: 'legacy-ready' as never, release() {} }
+    },
+    release() {},
+  }
+}

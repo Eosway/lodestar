@@ -293,7 +293,10 @@ describe('in-process runtime testing subpath artifact contract', () => {
       exports?: unknown
       scripts?: Record<string, string>
     }
-    expect(manifest.exports).toEqual({ './testing': { import: './dist/testing.js' } })
+    expect(manifest.exports).toEqual({
+      './testing': { import: './dist/testing.js' },
+      './governed': { import: './dist/governed.js' },
+    })
     expect(manifest.scripts?.['test:contract:dist']).toBe(
       'node ../../scripts/check-dist-fresh.mjs @eosway/lodestar-server && vitest run --project contract-artifact'
     )

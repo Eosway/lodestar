@@ -9,16 +9,20 @@ import {
   createResumeContextLedger,
   createResourceAccess,
   type AdmissionApplication,
+  type AdmissionGateToken,
   type AuthorityPort,
+  type BusinessAttemptBindingPort,
   type ClockPort,
   type LifecycleModelExecutionPort,
   type LifecycleOperationExecutor,
   type LifecyclePersistence,
+  type LifecycleWaitCommandResult,
   type PersistenceResult,
   type RunId,
   type TrustedScope,
   type LifecycleToolDefinition,
   type ResourceAccessApplication,
+  type TrustedResourceRequest,
 } from '@eosway/lodestar-control'
 import type { CompiledCapset } from '@eosway/lodestar-capset'
 import { isGovernedSqliteStore, type LifecycleGovernedSqliteStore } from '@eosway/lodestar-persistence/sqlite'
@@ -38,7 +42,7 @@ import {
 import { GovernedEventDelivery } from '../http/event-delivery.js'
 import { createGovernedResourceDtoMapper, createGovernedResourceEndpoints, type GovernedHttpCapabilities } from '../http/resource-endpoints.js'
 import { createScopedRuntimeHttpServer, type ScopedRuntimeHttpOptions } from '../http/scoped-runtime-routes.js'
-import type { GovernanceHost, OutboundAuthorizationInput } from '../identity.js'
+import type { GovernanceHost, IdentityErrorCode, IdentityResolver, OutboundAuthorizationInput } from '../identity.js'
 import type { ServerLogger } from '../logging.js'
 import type { RuntimeFaultHooks } from '../run/fault-hooks.js'
 import { createPersistentPiModelExecution, type ClaimLifecycleModelGrant } from './lifecycle-driver.js'
@@ -48,7 +52,14 @@ import type { ModelService } from '../model.js'
 import type { WriteToolsMode } from '../env/index.js'
 import { createBusinessOutbound, pendingContextFromFact, type PendingVerificationContext } from '../outbound/business.js'
 import { createControlledHttpEgress } from '../outbound/http.js'
+import { createResumeIdempotencyCache, directedPrecheck } from './resume-credentials.js'
+import type { RunCredentialBindings } from './run-credentials.js'
 import { wireWriteTools } from '../write-tools.js'
+
+export interface GovernedLifecycleRuntimeOptions {
+  readonly businessAttemptBindings?: BusinessAttemptBindingPort
+  readonly identityResolver?: IdentityResolver
+}
 
 const MODEL_REQUEST_PROOF_FIELDS = ['request.modelRef', 'request.contextDigest', 'request.toolCatalogRevision'] as const
 
@@ -284,6 +295,37 @@ export function createGovernedLifecycleRuntime(options: GovernedLifecycleRuntime
     readLifecycleRunState,
   }
 
+  type BindingHooks = BusinessAttemptBindingPort & {
+    bind?(scope: TrustedScope, runId: RunId, authorization: string): void
+    resolve?(input: {
+      readonly scope: TrustedScope
+      readonly runId: RunId | string
+      readonly purpose?: 'business-read' | 'confirmed-write' | 'bound-read'
+      readonly attemptId: string
+    }): string | undefined
+    onRunTerminal?(scope: TrustedScope, runId: RunId, status?: 'completed' | 'failed' | 'cancelled'): void
+    recordRejection?(input: {
+      readonly scope: TrustedScope
+      readonly runId: RunId
+      readonly purpose?: 'business-read' | 'confirmed-write' | 'bound-read'
+      readonly attemptId?: string
+      readonly dispatchId?: string
+      readonly operationId?: string
+    }): boolean | void
+    invalidate?(scope?: TrustedScope, runId?: RunId): void
+    close?(): void
+  }
+  const extendedOptions = options as unknown as {
+    readonly businessAttemptBindings?: BindingHooks
+    readonly identityResolver?: IdentityResolver
+  }
+  const businessAttemptBindings = extendedOptions.businessAttemptBindings
+  if (businessAttemptBindings === undefined) {
+    throw new Error('business_attempt_bindings_required')
+  }
+  const runCredentials = businessAttemptBindings as BindingHooks & Partial<RunCredentialBindings>
+  const identityResolver = extendedOptions.identityResolver
+  const resumeIdempotency = createResumeIdempotencyCache({ now: () => clock.now() })
   const resourceAccess: ResourceAccessApplication = createResourceAccess({
     authority,
     clock,
@@ -303,7 +345,17 @@ export function createGovernedLifecycleRuntime(options: GovernedLifecycleRuntime
   const definitions: readonly LifecycleToolDefinition[] = tooling.definitions
   const egress = createControlledHttpEgress({
     baseUrl: options.outbound.backendBaseUrl,
-    ...(options.outbound.authorization === undefined ? {} : { authorization: options.outbound.authorization }),
+    authorization: (input) => {
+      if (input.purpose !== 'business-read' && input.purpose !== 'confirmed-write' && input.purpose !== 'bound-read') return undefined
+      if (input.runId === undefined) return undefined
+      if (typeof runCredentials.resolve !== 'function') return undefined
+      return runCredentials.resolve({
+        scope: input.scope,
+        runId: input.runId,
+        purpose: input.purpose,
+        attemptId: input.attemptId,
+      })
+    },
     clock,
   })
   const business = createBusinessOutbound({
@@ -312,6 +364,12 @@ export function createGovernedLifecycleRuntime(options: GovernedLifecycleRuntime
     egress,
     clock,
     pendingVerification: (dispatchId) => pendingVerificationContexts.get(dispatchId),
+    attemptCredentials: businessAttemptBindings,
+    recordAuthorizationRejected: (input) => {
+      if (typeof runCredentials.recordRejection === 'function') {
+        runCredentials.recordRejection(input)
+      }
+    },
   })
   const modelExecution: LifecycleModelExecutionPort = createPersistentPiModelExecution({
     definitions,
@@ -341,12 +399,50 @@ export function createGovernedLifecycleRuntime(options: GovernedLifecycleRuntime
     executionInstances: defaultOwnerLiveness,
     notifications: {
       async notifyCommitted() {},
+      async notifyTerminal(notification) {
+        if (typeof runCredentials.onRunTerminal === 'function') {
+          runCredentials.onRunTerminal(notification.scope, notification.runId, notification.status)
+        }
+      },
     },
+    businessAttemptBindings,
     ledger: resumeLedger,
   })
 
   let draining = false
   let closed = false
+  const serverGates = new Map<string, AdmissionGateToken>()
+  const requestAuthorizations = new WeakMap<object, string>()
+  let gateSequence = 0
+  class AdmissionGateBusyError extends Error {
+    readonly kind = 'busy'
+    constructor() {
+      super('admission_gate_busy')
+    }
+  }
+  const gateKey = (scope: TrustedScope, runId: string): string => `${scope.subjectId}\u0000${scope.domainId}\u0000${runId}`
+  const beginAdmissionGate = (scope: TrustedScope, runId: RunId): AdmissionGateToken => {
+    if (closed || draining) throw new AdmissionGateBusyError()
+    const key = gateKey(scope, runId)
+    if (serverGates.has(key)) throw new AdmissionGateBusyError()
+    gateSequence += 1
+    const token = `gate_${gateSequence}_${randomUUID()}` as AdmissionGateToken
+    if (!lifecycleApp.registerAdmissionGate(scope, runId, token)) throw new AdmissionGateBusyError()
+    serverGates.set(key, token)
+    return token
+  }
+  const endAdmissionGate = (scope: TrustedScope, runId: RunId, token: AdmissionGateToken): void => {
+    const key = gateKey(scope, runId)
+    if (serverGates.get(key) === token) serverGates.delete(key)
+    lifecycleApp.releaseAdmissionGate(scope, runId, token)
+    lifecycleApp.drainPendingWake(scope, runId)
+  }
+  const authorizationFor = (ctx: TrustedResourceRequest): string | undefined => requestAuthorizations.get(ctx as object)
+  const publishCredential = (scope: TrustedScope, runId: RunId, ctx: TrustedResourceRequest): void => {
+    const authorization = authorizationFor(ctx)
+    if (authorization === undefined) return
+    if (typeof runCredentials.bind === 'function') runCredentials.bind(scope, runId, authorization)
+  }
   let recoveryTimer: ReturnType<typeof setInterval> | undefined
   let recoveryTask: Promise<void> | undefined
   let initialRecovery: Promise<void> | undefined
@@ -405,89 +501,172 @@ export function createGovernedLifecycleRuntime(options: GovernedLifecycleRuntime
     recoveryTimer.unref?.()
   }
 
-  const lifecycleCommands: GovernedHttpLifecycleCommands = {
+  const requestWaitWake = (ctx: TrustedResourceRequest, runId: RunId, token: AdmissionGateToken, value: LifecycleWaitCommandResult): void => {
+    if (value.kind === 'committed' && value.resolve.nextWait === undefined && value.wakeScheduler !== false && ctx.isCurrent()) {
+      lifecycleApp.requestWake(ctx.scope, runId, token, ctx)
+    }
+  }
+  const lifecycleCommands: GovernedHttpLifecycleCommands & {
+    resumeCredentials(
+      ctx: TrustedResourceRequest,
+      input: { readonly runId: RunId; readonly commandId: string }
+    ): Promise<
+      | { readonly kind: 'ok'; readonly value: { readonly runId: string; readonly accepted: true } }
+      | { readonly kind: 'not-found'; readonly resource: 'run' }
+      | { readonly kind: 'conflict'; readonly code: 'run_not_resumable' }
+      | { readonly kind: 'internal' }
+    >
+  } = {
     submitRun: async (ctx, command) => {
+      if (closed || draining) throw new AdmissionGateBusyError()
       const result = await admission.acceptRun(ctx, command)
-      if (result.kind === 'ok') {
-        const runId = result.value.receipt.runId
-        if (result.value.kind === 'committed' && ctx.isCurrent()) {
-          void lifecycleApp.drive(ctx.scope, runId, ctx).catch(() => {})
+      if (result.kind !== 'ok') return result
+      const runId = result.value.receipt.runId
+      if (result.value.kind === 'replayed') {
+        if (closed || draining || !ctx.isCurrent()) return result
+        const token = beginAdmissionGate(ctx.scope, runId)
+        try {
+          // Replayed admission never publishes credentials or requests a wake.
+        } finally {
+          endAdmissionGate(ctx.scope, runId, token)
         }
+        return result
+      }
+      if (closed || draining || !ctx.isCurrent()) return result
+      const token = beginAdmissionGate(ctx.scope, runId)
+      try {
+        publishCredential(ctx.scope, runId, ctx)
+        lifecycleApp.requestWake(ctx.scope, runId, token, ctx)
+        void lifecycleApp.drive(ctx.scope, runId, ctx).catch(() => {})
+      } finally {
+        endAdmissionGate(ctx.scope, runId, token)
       }
       return result
     },
     submitWaitInput: async (ctx, input) => {
-      const result = await lifecycleApp.submitWaitInput(ctx, input)
-      if (result.kind !== 'ok') {
-        if (result.kind === 'not-found') return { kind: 'not-found', resource: result.resource }
-        if (result.kind === 'conflict') return { kind: 'conflict', code: result.code as never }
-        return { kind: 'internal' }
+      const runId = input.runId as RunId
+      const token = beginAdmissionGate(ctx.scope, runId)
+      try {
+        const result = await lifecycleApp.submitWaitInput(ctx, input)
+        if (result.kind !== 'ok') {
+          if (result.kind === 'not-found') return { kind: 'not-found', resource: result.resource }
+          if (result.kind === 'conflict') return { kind: 'conflict', code: result.code as never }
+          return { kind: 'internal' }
+        }
+        const value = result.value
+        if (value.kind === 'committed' && ctx.isCurrent()) publishCredential(ctx.scope, runId, ctx)
+        requestWaitWake(ctx, runId, token, value)
+        const view: InputSubmissionView = {
+          id: `inp_${input.commandId}`,
+          waitId: value.waitId,
+          operationId: value.operationId,
+          inputVersion: value.inputVersion,
+          operationStatus: value.operationStatus as InputSubmissionView['operationStatus'],
+          submittedAt: value.submittedAt,
+          submittedBy: value.submittedBy,
+        }
+        return { kind: 'ok', value: view, created: value.kind === 'committed' }
+      } finally {
+        endAdmissionGate(ctx.scope, runId, token)
       }
-      const value = result.value
-      const view: InputSubmissionView = {
-        id: `inp_${input.commandId}`,
-        waitId: value.waitId,
-        operationId: value.operationId,
-        inputVersion: value.inputVersion,
-        operationStatus: value.operationStatus as InputSubmissionView['operationStatus'],
-        submittedAt: value.submittedAt,
-        submittedBy: value.submittedBy,
-      }
-      return { kind: 'ok', value: view, created: result.value.kind === 'committed' }
     },
     decideWait: async (ctx, input) => {
-      const result = await lifecycleApp.decideWait(ctx, input)
-      if (result.kind !== 'ok') {
-        if (result.kind === 'not-found') return { kind: 'not-found', resource: result.resource }
-        if (result.kind === 'conflict') return { kind: 'conflict', code: result.code as never }
-        return { kind: 'internal' }
+      const runId = input.runId as RunId
+      const token = beginAdmissionGate(ctx.scope, runId)
+      try {
+        const result = await lifecycleApp.decideWait(ctx, input)
+        if (result.kind !== 'ok') {
+          if (result.kind === 'not-found') return { kind: 'not-found', resource: result.resource }
+          if (result.kind === 'conflict') return { kind: 'conflict', code: result.code as never }
+          return { kind: 'internal' }
+        }
+        const value = result.value
+        if (value.kind === 'committed' && ctx.isCurrent()) publishCredential(ctx.scope, runId, ctx)
+        requestWaitWake(ctx, runId, token, value)
+        const view: DecisionView = {
+          id: value.decisionId ?? `dec_${input.commandId}`,
+          waitId: value.waitId,
+          operationId: value.operationId,
+          inputVersion: input.inputVersion,
+          action: value.action ?? input.decision,
+          actorId: value.actorId ?? input.actorId,
+          decidedAt: value.submittedAt,
+        }
+        return { kind: 'ok', value: view, created: value.kind === 'committed' }
+      } finally {
+        endAdmissionGate(ctx.scope, runId, token)
       }
-      const value = result.value
-      const view: DecisionView = {
-        id: value.decisionId ?? `dec_${input.commandId}`,
-        waitId: value.waitId,
-        operationId: value.operationId,
-        inputVersion: input.inputVersion,
-        action: value.action ?? input.decision,
-        actorId: value.actorId ?? input.actorId,
-        decidedAt: value.submittedAt,
-      }
-      return { kind: 'ok', value: view, created: result.value.kind === 'committed' }
     },
     cancelRun: async (ctx, input) => {
-      const result = await lifecycleApp.cancelRun(ctx, input)
-      if (result.kind !== 'ok') {
-        if (result.kind === 'not-found') return { kind: 'not-found', resource: 'run' }
-        if (result.kind === 'conflict') return { kind: 'conflict', code: result.code as never }
-        return { kind: 'internal' }
+      const runId = input.runId as RunId
+      const token = beginAdmissionGate(ctx.scope, runId)
+      try {
+        const result = await lifecycleApp.cancelRun(ctx, input)
+        if (result.kind !== 'ok') {
+          if (result.kind === 'not-found') return { kind: 'not-found', resource: 'run' }
+          if (result.kind === 'conflict') return { kind: 'conflict', code: result.code as never }
+          return { kind: 'internal' }
+        }
+        const view: CancelRunResponse = {
+          runId: result.value.runId,
+          accepted: true,
+          cancelRequestedAt: result.value.cancelRequestedAt,
+        }
+        return { kind: 'ok', value: view }
+      } finally {
+        endAdmissionGate(ctx.scope, runId, token)
       }
-      const view: CancelRunResponse = {
-        runId: result.value.runId,
-        accepted: true,
-        cancelRequestedAt: result.value.cancelRequestedAt,
-      }
-      return { kind: 'ok', value: view }
     },
     reauthorizeRun: async (ctx, input) => {
-      const result = await lifecycleApp.reauthorize(ctx, input)
-      if (result.kind === 'not-found') return { kind: 'not-found', resource: 'run' }
-      if (result.kind === 'conflict') return { kind: 'conflict', code: result.code }
-      if (result.kind === 'authorization_revoked') return { kind: 'authorization-revoked' }
-      if (result.kind === 'authorization_unavailable') return { kind: 'authorization-unavailable' }
-      if (result.kind !== 'accepted') return { kind: 'internal' }
-      if (result.wakeScheduler && ctx.isCurrent()) {
-        void lifecycleApp.drive(ctx.scope, input.runId, ctx).catch(() => {})
+      const runId = input.runId as RunId
+      const token = beginAdmissionGate(ctx.scope, runId)
+      try {
+        const result = await lifecycleApp.reauthorize(ctx, input)
+        if (result.kind === 'not-found') return { kind: 'not-found', resource: 'run' }
+        if (result.kind === 'conflict') return { kind: 'conflict', code: result.code }
+        if (result.kind === 'authorization_revoked') return { kind: 'authorization-revoked' }
+        if (result.kind === 'authorization_unavailable') return { kind: 'authorization-unavailable' }
+        if (result.kind !== 'accepted') return { kind: 'internal' }
+        if (result.replayed !== true && ctx.isCurrent()) publishCredential(ctx.scope, runId, ctx)
+        if (result.replayed !== true && result.wakeScheduler !== false && ctx.isCurrent()) {
+          lifecycleApp.requestWake(ctx.scope, runId, token, ctx)
+        }
+        return {
+          kind: 'ok',
+          value: {
+            runId: result.value.runId,
+            blockId: result.value.blockId,
+            requestRevision: result.value.requestRevision,
+            acceptedRevision: result.value.acceptedRevision,
+            deadline: result.value.deadline,
+          },
+          wakeScheduler: result.wakeScheduler,
+        }
+      } finally {
+        endAdmissionGate(ctx.scope, runId, token)
       }
-      return {
-        kind: 'ok',
-        value: {
-          runId: result.value.runId,
-          blockId: result.value.blockId,
-          requestRevision: result.value.requestRevision,
-          acceptedRevision: result.value.acceptedRevision,
-          deadline: result.value.deadline,
-        },
-        wakeScheduler: result.wakeScheduler,
+    },
+    resumeCredentials: async (ctx, input) => {
+      const runId = input.runId as RunId
+      const token = beginAdmissionGate(ctx.scope, runId)
+      try {
+        const cached = resumeIdempotency.get(ctx.scope, runId, 'resume-credentials', input.commandId)
+        if (cached !== undefined) return { kind: 'ok', value: { runId, accepted: true as const } }
+        const eligible = await directedPrecheck({
+          lifecycle: strictLifecycle,
+          clock,
+          scope: ctx.scope,
+          runId,
+        })
+        if (eligible.kind === 'not-found') return { kind: 'not-found', resource: 'run' }
+        if (eligible.kind === 'not-resumable') return { kind: 'conflict', code: 'run_not_resumable' }
+        if (ctx.isCurrent()) publishCredential(ctx.scope, runId, ctx)
+        lifecycleApp.requestWake(ctx.scope, runId, token, ctx)
+        if (eligible.verifyDispatches.length > 0) await lifecycleApp.driveFromRecovery(ctx.scope)
+        resumeIdempotency.set(ctx.scope, runId, 'resume-credentials', input.commandId, { runId, accepted: true })
+        return { kind: 'ok', value: { runId, accepted: true as const } }
+      } finally {
+        endAdmissionGate(ctx.scope, runId, token)
       }
     },
   }
@@ -518,17 +697,57 @@ export function createGovernedLifecycleRuntime(options: GovernedLifecycleRuntime
   const mapper = createGovernedResourceDtoMapper(options.capabilities)
   const endpoints = createGovernedResourceEndpoints({
     resolveTrustedRequest: async (request, signal) => {
+      const trackLifecycleCurrent = (scope: TrustedScope, context: TrustedResourceRequest, rawAuthorization: string | undefined) => {
+        const wrapped: TrustedResourceRequest = {
+          ...context,
+          isCurrent: () => {
+            let current: boolean
+            try {
+              current = !closed && context.isCurrent()
+            } catch {
+              current = false
+            }
+            if (!current && !closed && typeof runCredentials.invalidate === 'function') {
+              runCredentials.invalidate(scope)
+            }
+            return current
+          },
+        }
+        if (rawAuthorization !== undefined) requestAuthorizations.set(wrapped as object, rawAuthorization)
+        return { kind: 'trusted' as const, context: wrapped }
+      }
+      if (identityResolver !== undefined) {
+        try {
+          const identity = identityResolver.resolve(request.raw)
+          const scope: TrustedScope = {
+            subjectId: identity.actor.id as never,
+            domainId: 'default' as never,
+          }
+          knownScopes.set(scopeKey(scope), scope)
+          return trackLifecycleCurrent(
+            scope,
+            {
+              scope,
+              authorizationRef: `header-user:${encodeURIComponent(identity.actor.id)}` as never,
+              isCurrent: () => !closed,
+            },
+            identity.authorization
+          )
+        } catch (error) {
+          const candidate = typeof error === 'object' && error !== null && 'code' in error ? (error as { readonly code: unknown }).code : undefined
+          const code: IdentityErrorCode =
+            candidate === 'missing_identity' || candidate === 'missing_credential' || candidate === 'missing_permissions' || candidate === 'invalid_identity'
+              ? candidate
+              : 'invalid_identity'
+          return { kind: 'identity-error', code }
+        }
+      }
       const resolved = await options.host.resolveTrustedRequest(request, signal)
       if (resolved.kind === 'trusted') {
         knownScopes.set(scopeKey(resolved.context.scope), resolved.context.scope)
-        const context = resolved.context
-        return {
-          kind: 'trusted' as const,
-          context: {
-            ...context,
-            isCurrent: () => !closed && context.isCurrent(),
-          },
-        }
+        const rawHeader = request.raw.headers.authorization
+        const rawAuthorization = typeof rawHeader === 'string' && rawHeader.trim().length > 0 ? rawHeader : undefined
+        return trackLifecycleCurrent(resolved.context.scope, resolved.context, rawAuthorization)
       }
       return resolved
     },
@@ -541,7 +760,10 @@ export function createGovernedLifecycleRuntime(options: GovernedLifecycleRuntime
   const wrappedHost: GovernanceHost = {
     ...options.host,
     observeInvalidation(input, listener) {
-      return observeInvalidation(input, () => {
+      const subscribe = observeInvalidation
+      if (subscribe === undefined) return () => {}
+      return subscribe(input, () => {
+        if (typeof runCredentials.invalidate === 'function') runCredentials.invalidate(input.scope, input.runId)
         lifecycleApp.revokeResumeContext(input.scope, input.runId)
         if (input.runId !== undefined) {
           void lifecycleApp.drive(input.scope, input.runId).catch(() => {})
@@ -603,6 +825,8 @@ export function createGovernedLifecycleRuntime(options: GovernedLifecycleRuntime
       try {
         await Promise.all([httpClosing, drainingWork])
       } finally {
+        serverGates.clear()
+        if (typeof runCredentials.close === 'function') runCredentials.close()
         grantController.clear()
         knownScopes.clear()
         pendingVerificationContexts.clear()

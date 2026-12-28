@@ -231,3 +231,13 @@ $env:BACKEND_AUTHORIZATION="Bearer dev-backend-token"
 - SSE 仍使用现有帧协议，通过 `reply.raw` 输出；
 - `POST /runs` 与 `GET /runs/:id/events` 的行为保持不变。
 - `POST /runs/:id/cancel` 需要 JSON 请求体（内容为空对象 `{}` 即可）。带 `Content-Type: application/json` 却发送空 body 会被 Fastify 判成非法 JSON 而返回 `400`，与取消本身无关。
+
+## P02-50 B1 governed entry
+
+`@eosway/lodestar-server/governed` 提供唯一的 `startGovernedServer(env, { governanceHost })` 入口：拒绝 legacy runtime/identity/dev/plaintext 环境变量；入站身份解析严格读取 `x-lodestar-user` 与 `Authorization` 双头并忽略权限头；业务凭据由请求绑定到当前 run 的内存 `RunCredentialBindings`，不回落 env/host，不写入日志/模型/持久化。旧普通入口、`./testing` 导出与 `dist/testing.js` 在 B1 保持兼容；B2 才退场旧链。
+
+### governed 启动与旧链兼容
+
+- 新启动：`startGovernedServer(env, { governanceHost })`，失败时零持久副作用、无回落凭据。
+- 请求头：`x-lodestar-user: v1;id=...;u=...` + `Authorization`；权限头被忽略。
+- 旧 `compose` / `bootstrap` / `/testing` 与 `Lodestar` ordinary 文档保持原样，B1 不删除。

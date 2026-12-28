@@ -294,6 +294,7 @@ export async function createLifecycleGovernanceAssembly(options: LifecycleGovern
       notifications: {
         async notifyCommitted() {},
       },
+      businessAttemptBindings: readyBusinessAttemptBindings(),
       ledger: resumeLedger,
     })
     const knownScopes = new Map<string, { readonly subjectId: string; readonly domainId: string }>()
@@ -338,6 +339,9 @@ export async function createLifecycleGovernanceAssembly(options: LifecycleGovern
           submittedAt: value.submittedAt,
           submittedBy: value.submittedBy,
         }
+        if (value.kind === 'committed' && value.resolve.nextWait === undefined && value.wakeScheduler !== false && ctx.isCurrent()) {
+          await lifecycleApp.drive(ctx.scope, input.runId as never, ctx)
+        }
         return { kind: 'ok', value: view, created: result.value.kind === 'committed' }
       },
       decideWait: async (ctx, input) => {
@@ -356,6 +360,9 @@ export async function createLifecycleGovernanceAssembly(options: LifecycleGovern
           action: value.action ?? input.decision,
           actorId: value.actorId ?? input.actorId,
           decidedAt: value.submittedAt,
+        }
+        if (value.kind === 'committed' && value.resolve.nextWait === undefined && value.wakeScheduler !== false && ctx.isCurrent()) {
+          await lifecycleApp.drive(ctx.scope, input.runId as never, ctx)
         }
         return { kind: 'ok', value: view, created: result.value.kind === 'committed' }
       },
@@ -683,5 +690,14 @@ export async function createLifecycleGovernanceAssembly(options: LifecycleGovern
     store.close()
     if (ownerInstanceRegistered) ownerInstanceStates.delete(instanceId)
     throw error
+  }
+}
+
+function readyBusinessAttemptBindings(): import('@eosway/lodestar-control').BusinessAttemptBindingPort {
+  return {
+    async acquire() {
+      return { kind: 'ready', handle: 'support-ready' as never, release() {} }
+    },
+    release() {},
   }
 }

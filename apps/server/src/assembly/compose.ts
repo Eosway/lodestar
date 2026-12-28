@@ -22,6 +22,7 @@ import { WaitService } from '../run/waits/index.js'
 import type { RuntimeStore, WaitInputReplayStore } from '../store/runtime/index.js'
 import { wireWriteTools, type WithheldTool } from '../write-tools.js'
 import type { GovernanceHost } from '../identity.js'
+import { createRunCredentialBindings } from './run-credentials.js'
 import { createGovernedLifecycleRuntime } from './governance.js'
 import type { ServerSettings } from './settings.js'
 
@@ -308,7 +309,12 @@ export async function composeGoverned(input: ComposeGovernedInput): Promise<Gove
       throw new Error(`governed compose refuses override: ${key}`)
     }
   }
+  const extended = input as ComposeGovernedInput & {
+    readonly businessAttemptBindings?: import('./governance.js').GovernedLifecycleRuntimeOptions['businessAttemptBindings']
+    readonly identityResolver?: import('./governance.js').GovernedLifecycleRuntimeOptions['identityResolver']
+  }
   const modelService = createModelService(input.settings.model)
+  const businessAttemptBindings = extended.businessAttemptBindings ?? createRunCredentialBindings({ clock: input.host.clock, logger: input.logger })
   return createGovernedLifecycleRuntime({
     store: input.store,
     host: input.host,
@@ -318,20 +324,11 @@ export async function composeGoverned(input: ComposeGovernedInput): Promise<Gove
     outbound: {
       backendBaseUrl: input.settings.backendBaseUrl,
       modelBaseUrl: input.settings.model.baseUrl,
-      authorization: async (request) => {
-        if (input.host.outboundAuthorization !== undefined) {
-          const value = await input.host.outboundAuthorization(request)
-          return typeof value === 'string' && value.trim().length > 0 ? value : undefined
-        }
-        if (input.settings.identityMode === 'dev') {
-          const value = input.settings.devIdentity.authorization
-          return typeof value === 'string' && value.trim().length > 0 ? value : undefined
-        }
-        return undefined
-      },
       writeToolsMode: input.settings.writeToolsMode,
     },
     logger: input.logger,
     recoveryIntervalMs: input.settings.approvalSweepMs,
+    businessAttemptBindings,
+    ...(extended.identityResolver === undefined ? {} : { identityResolver: extended.identityResolver }),
   })
 }

@@ -103,8 +103,15 @@ export interface CommittedNotification {
   readonly committedAt: EpochMillis
 }
 
+export interface TerminalNotification {
+  readonly scope: TrustedScope
+  readonly runId: RunId
+  readonly status: 'completed' | 'failed' | 'cancelled'
+}
+
 export interface NotificationPort {
   notifyCommitted(notification: CommittedNotification): Promise<void>
+  notifyTerminal?(notification: TerminalNotification): Promise<void>
 }
 
 export type AuthorizationPurpose = 'read' | 'subscribe' | 'model' | 'tool' | 'verification' | 'host-write'
@@ -283,6 +290,38 @@ export type HostAction =
       readonly requestDigest: ContentDigest
       readonly qualification: WriteDispatchFact
     }
+
+export type AdmissionGateToken = string & { readonly __brand: 'AdmissionGateToken' }
+
+export type BusinessAttemptBindingHandle = string & { readonly __brand: 'BusinessAttemptBindingHandle' }
+
+export interface BusinessAttemptBindingRequest {
+  readonly scope: TrustedScope
+  readonly runId: RunId
+  readonly purpose: 'business-read' | 'confirmed-write' | 'bound-read'
+  readonly attemptId: AttemptId
+  readonly dispatchId?: DispatchId
+  readonly operationId?: OperationId
+}
+
+export type BusinessAttemptBindingResult =
+  | { readonly kind: 'deferred'; readonly reason: 'credential-unavailable' }
+  | { readonly kind: 'ready'; readonly handle: BusinessAttemptBindingHandle; readonly release: () => void }
+
+export interface BusinessAttemptBindingPort {
+  acquire(request: BusinessAttemptBindingRequest): Promise<BusinessAttemptBindingResult>
+  release(handle: BusinessAttemptBindingHandle): void
+}
+
+export class ControlConfigurationError extends Error {
+  readonly code: 'business_attempt_binding_port_required'
+
+  constructor(code: 'business_attempt_binding_port_required' = 'business_attempt_binding_port_required') {
+    super(`control configuration error: ${code}`)
+    this.name = 'ControlConfigurationError'
+    this.code = code
+  }
+}
 
 export interface HostActionPort {
   perform(request: { readonly permission: OutboundPermissionBinding; readonly action: HostAction; readonly now: EpochMillis }): Promise<OutboundReceipt>

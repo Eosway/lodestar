@@ -412,7 +412,7 @@ function headers(): Record<string, string> {
     'x-test-subject': 'actor_p02_40',
     'x-test-domain': 'domain_p02_40',
     'content-type': 'application/json',
-    authorization: 'Bearer client-token',
+    authorization: `Bearer ${BACKEND_SECRET}`,
   }
 }
 
@@ -1681,6 +1681,12 @@ describe('P02-40 normal governed outbound', () => {
       await booted.close()
       booted = undefined
       booted = await bootstrap(env, makeGovernedDeps(host.host))
+      const resumed = await fetch(`${booted.address}/runs/${runId}/reauthorize`, {
+        method: 'POST',
+        headers: { ...headers(), 'idempotency-key': 'p02-40-reopen-no-repost-resume' },
+        body: JSON.stringify({ kind: 'resume-credentials' }),
+      })
+      expect(resumed.status).toBe(202)
       const persisted = await waitWriteState(
         path,
         runId,
@@ -1750,16 +1756,39 @@ describe('P02-40 normal governed outbound', () => {
     const host = makeHost()
     const booted = await bootstrap(baseEnv(model.baseUrl, backend.baseUrl, capsetDir, path, { BACKEND_AUTHORIZATION: '' }), makeGovernedDeps(host.host))
     try {
-      const runId = await createRun(booted.address, 'p02-40-c2-no-cred-key')
+      const created = await fetch(`${booted.address}/runs`, {
+        method: 'POST',
+        headers: {
+          'x-test-subject': 'actor_p02_40',
+          'x-test-domain': 'domain_p02_40',
+          'content-type': 'application/json',
+          'idempotency-key': 'p02-40-c2-no-cred-key',
+        },
+        body: JSON.stringify({ input: USER_SENTINEL }),
+      })
+      expect(created.status).toBe(202)
+      const runId = ((await created.json()) as { readonly runId: string }).runId
+      await waitFor(async () => (model.requests.length === 1 ? true : undefined), 5_000)
+      const deferred = await fetch(`${booted.address}/runs/${runId}/snapshot`, { headers: headers() })
+      expect(deferred.status).toBe(200)
+      const deferredBody = (await deferred.json()) as { readonly run: { readonly status: string } }
+      expect(['queued', 'running']).toContain(deferredBody.run.status)
+      expect(backend.requests).toHaveLength(0)
+      expect(model.requests).toHaveLength(1)
+      expect(toolResultOf(path, runId)).toBeUndefined()
+      const resumed = await fetch(`${booted.address}/runs/${runId}/reauthorize`, {
+        method: 'POST',
+        headers: { ...headers(), 'idempotency-key': 'p02-40-c2-no-cred-resume' },
+        body: JSON.stringify({ kind: 'resume-credentials' }),
+      })
+      expect(resumed.status).toBe(202)
       const snapshot = await waitSnapshot(booted.address, runId, (value) => {
         const status = (value.run as { readonly status?: string }).status
         return status === 'completed' || status === 'failed' || status === 'cancelled'
       })
-      expect((snapshot.run as { readonly status: string }).status).toBe('failed')
-      expect(backend.requests).toHaveLength(0)
-      expect(model.requests).toHaveLength(1)
-      expect(toolResultOf(path, runId)?.tool_is_error).toBe(1)
-      expect(toolResultOf(path, runId)?.tool_text ?? '').toContain('业务读请求未发送')
+      expect((snapshot.run as { readonly status: string }).status).toBe('completed')
+      expect(backend.requests).toHaveLength(1)
+      expect(model.requests).toHaveLength(2)
     } finally {
       await booted.close()
       await model.close()
@@ -1767,7 +1796,7 @@ describe('P02-40 normal governed outbound', () => {
     }
   })
 
-  it('C-2 uses the private GovernanceHost.outboundAuthorization seam when provided', async () => {
+  it('C-2 ignores GovernanceHost.outboundAuthorization and uses the accepted request Authorization', async () => {
     const path = prepareLifecycle('c2-host-authorization')
     const capsetDir = writeCapsetDir('p02-40-c2-host-auth')
     const backend = await startLoopbackServer(defaultBackendHandler())
@@ -1783,7 +1812,7 @@ describe('P02-40 normal governed outbound', () => {
       const runId = await createRun(booted.address, 'p02-40-c2-host-auth-key')
       await waitSnapshot(booted.address, runId, (value) => (value.run as { readonly status?: string }).status === 'completed')
       expect(backend.requests).toHaveLength(1)
-      expect(backend.requests[0]!.headers.authorization).toBe('Bearer host-provided-secret')
+      expect(backend.requests[0]!.headers.authorization).toBe(`Bearer ${BACKEND_SECRET}`)
     } finally {
       await booted.close()
       await model.close()

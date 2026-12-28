@@ -143,4 +143,23 @@ describe('HTTP request and error contracts', () => {
     expect(caught).toMatchObject({ code: 'ABORTED' })
     expect(seenSignal?.aborted).toBe(true)
   })
+
+  it('B1 resumeRunCredentials requires an idempotency key and rejects mismatched or extra response fields', async () => {
+    const client = createLodestarClient({
+      baseUrl: 'https://example.test',
+      fetch: vi.fn<typeof fetch>(async () => json({ runId: RUN_ID, accepted: true })),
+    })
+    await expect(client.resumeRunCredentials(RUN_ID, { idempotencyKey: '  ' })).rejects.toMatchObject({ code: 'INVALID_ARGUMENT' })
+    await expect(client.resumeRunCredentials('', { idempotencyKey: 'idem' })).rejects.toMatchObject({ code: 'INVALID_ARGUMENT' })
+    const wrongRun = createLodestarClient({
+      baseUrl: 'https://example.test',
+      fetch: vi.fn<typeof fetch>(async () => json({ runId: 'run_other', accepted: true })),
+    })
+    await expect(wrongRun.resumeRunCredentials(RUN_ID, { idempotencyKey: 'idem' })).rejects.toMatchObject({ code: 'HTTP_ERROR' })
+    const extra = createLodestarClient({
+      baseUrl: 'https://example.test',
+      fetch: vi.fn<typeof fetch>(async () => json({ runId: RUN_ID, accepted: true, token: 'must-not-leak' })),
+    })
+    await expect(extra.resumeRunCredentials(RUN_ID, { idempotencyKey: 'idem' })).rejects.toMatchObject({ code: 'HTTP_ERROR' })
+  })
 })

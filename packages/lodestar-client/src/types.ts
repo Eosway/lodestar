@@ -37,6 +37,8 @@ export type {
   RenameConversationResponse,
   ReauthorizeRequest,
   ReauthorizeResponse,
+  ResumeCredentialsRequest,
+  ResumeCredentialsResponse,
   RunAuthorizationView,
   RunEvent,
   RunEventEnvelope,
@@ -82,7 +84,10 @@ export interface LodestarIdentity {
   readonly token: string
   readonly id: string
   readonly name: string
-  /** 缺省或空数组表示「不声明权限」，此时不发 `X-Lodestar-Permissions`。 */
+  /**
+   * @deprecated B1 兼容字段，已忽略；SDK 仍可能为旧服务端发送权限头，新治理链不读取。
+   * 缺省或空数组表示「不声明权限」，此时不发 `X-Lodestar-Permissions`。
+   */
   readonly permissions?: readonly string[]
 }
 

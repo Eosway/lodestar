@@ -186,6 +186,7 @@ export interface LifecycleApplicationDependencies {
   readonly boundRead?: BoundReadPort
   readonly capsetRef?: string
   readonly executionAuthority?: import('./ports.js').RunExecutionAuthorityPort
+  readonly businessAttemptBindings?: import('./ports.js').BusinessAttemptBindingPort
 }
 
 export interface LifecycleApplication {
@@ -193,6 +194,10 @@ export interface LifecycleApplication {
   readonly definitions: readonly LifecycleToolDefinition[]
   drive(scope: TrustedScope, runId: RunId, ctx?: TrustedResourceRequest): Promise<void>
   driveFromRecovery(scope: TrustedScope): Promise<void>
+  registerAdmissionGate(scope: TrustedScope, runId: RunId, token: import('./ports.js').AdmissionGateToken): boolean
+  releaseAdmissionGate(scope: TrustedScope, runId: RunId, token: import('./ports.js').AdmissionGateToken): boolean
+  requestWake(scope: TrustedScope, runId: RunId, token: import('./ports.js').AdmissionGateToken, ctx: TrustedResourceRequest): void
+  drainPendingWake(scope: TrustedScope, runId: RunId): void
   submitWaitInput(
     ctx: TrustedResourceRequest,
     command: LifecycleWaitInputCommand
@@ -913,6 +918,12 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
   const inFlight = new Set<string>()
   const activeDrives = new Set<Promise<void>>()
   const pendingExternal = new Set<Promise<unknown>>()
+  const pendingWakes = new Map<string, PendingWake>()
+  const currentGates = new Map<string, import('./ports.js').AdmissionGateToken>()
+  const cleaning = new Set<string>()
+  const cleanupFailed = new Set<string>()
+  let draining = false
+  const gateKey = (scope: TrustedScope, runId: string): string => `${scope.subjectId}\u0000${scope.domainId}\u0000${runId}`
   const trackPending = (promise: Promise<unknown>): void => {
     pendingExternal.add(promise)
     void promise.then(
@@ -1308,27 +1319,183 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
     }
   }
 
-  async function drive(scope: TrustedScope, runId: RunId, providedCtx?: TrustedResourceRequest): Promise<void> {
-    if (inFlight.has(runId)) return
-    inFlight.add(runId)
-    const task = (async () => {
+  const BINDING_PORT_MARKER = Symbol.for('lodestar.control.businessAttemptBindings')
+  try {
+    Object.defineProperty(deps.lifecycle, BINDING_PORT_MARKER, {
+      value: deps.businessAttemptBindings ?? null,
+      configurable: true,
+    })
+  } catch {
+    // A frozen persistence adapter cannot carry the marker; direct deps remain the fallback.
+  }
+  const requireBusinessBindingPort = async (): Promise<import('./ports.js').BusinessAttemptBindingPort> => {
+    if (deps.businessAttemptBindings === undefined) {
+      const { ControlConfigurationError } = await import('./ports.js')
+      throw new ControlConfigurationError('business_attempt_binding_port_required')
+    }
+    return deps.businessAttemptBindings
+  }
+  interface PendingContext {
+    readonly ctx: TrustedResourceRequest
+    readonly source: 'admission' | 'trusted'
+  }
+  interface PendingWake {
+    readonly scope: TrustedScope
+    readonly runId: RunId
+    readonly qualified: boolean
+    readonly trusted?: boolean
+    readonly gateToken?: import('./ports.js').AdmissionGateToken
+    readonly contexts: readonly PendingContext[]
+    readonly independentWithoutCtx: boolean
+  }
+  const safeCurrent = (ctx: TrustedResourceRequest): boolean => {
+    try {
+      return ctx.isCurrent() === true
+    } catch {
+      return false
+    }
+  }
+  const mergeContext = (
+    old: readonly PendingContext[] | undefined,
+    ctx: TrustedResourceRequest | undefined,
+    source: 'admission' | 'trusted'
+  ): PendingContext[] => {
+    const list = [...(old ?? [])]
+    if (ctx !== undefined && !list.some((entry) => entry.ctx === ctx)) list.push({ ctx, source })
+    return list
+  }
+  const selectPendingContext = (pending: PendingWake): { readonly ok: true; readonly ctx?: TrustedResourceRequest } | { readonly ok: false } => {
+    for (let index = pending.contexts.length - 1; index >= 0; index -= 1) {
+      const ctx = pending.contexts[index]!.ctx
+      if (safeCurrent(ctx)) return { ok: true, ctx }
+    }
+    if (pending.independentWithoutCtx) return { ok: true }
+    return { ok: false }
+  }
+  const scheduleTrustedWake = (scope: TrustedScope, runId: RunId, ctx?: TrustedResourceRequest): void => {
+    if (closed || draining || shutdown.signal.aborted || cleanupFailed.has(runId)) return
+    const key = gateKey(scope, runId)
+    const old = pendingWakes.get(key)
+    pendingWakes.set(key, {
+      scope,
+      runId,
+      qualified: true,
+      trusted: true,
+      contexts: mergeContext(old?.contexts, ctx, 'trusted'),
+      independentWithoutCtx: old?.independentWithoutCtx === true || ctx === undefined,
+      ...((currentGates.get(key) ?? old?.gateToken) === undefined
+        ? {}
+        : { gateToken: (currentGates.get(key) ?? old?.gateToken) as import('./ports.js').AdmissionGateToken }),
+    })
+  }
+  const notifyTerminalQuietly = async (scope: TrustedScope, runId: RunId, status: 'completed' | 'failed' | 'cancelled'): Promise<void> => {
+    try {
+      await deps.notifications?.notifyTerminal?.({ scope, runId, status })
+    } catch {
+      // Terminal cleanup is best-effort and must not fail the drive result.
+    }
+  }
+  async function startClaimedDrive(scope: TrustedScope, runId: RunId, providedCtx?: TrustedResourceRequest): Promise<void> {
+    const taskHolder: { current?: Promise<void> } = {}
+    const task: Promise<void> = (async () => {
       try {
         await driveInner(scope, runId, providedCtx)
       } finally {
-        inFlight.delete(runId)
         try {
-          await deps.modelExecution.stopSession?.({ scope, runId })
-        } catch {
-          // Session cleanup must not mask the drive result.
+          try {
+            await deps.modelExecution.stopSession?.({ scope, runId })
+          } catch {
+            cleanupFailed.add(runId)
+            pendingWakes.delete(gateKey(scope, runId))
+          }
+        } finally {
+          inFlight.delete(runId)
+          cleaning.delete(runId)
+          if (taskHolder.current !== undefined) activeDrives.delete(taskHolder.current)
+          try {
+            const localOwner = activeOwners.get(runId)
+            if (localOwner !== undefined) {
+              const current = await readState(scope, runId)
+              if (current === undefined || current.owner === undefined) {
+                activeOwners.delete(runId)
+                activeOwnerScopes.delete(runId)
+              }
+              if (current !== undefined && (current.status === 'completed' || current.status === 'failed' || current.status === 'cancelled')) {
+                await notifyTerminalQuietly(scope, runId, current.status)
+              }
+            }
+          } catch {
+            // Reading terminal state for cleanup is best-effort.
+          }
+          if (cleanupFailed.has(runId)) {
+            pendingWakes.delete(gateKey(scope, runId))
+          } else if (!draining && !closed && !shutdown.signal.aborted) {
+            drainPendingWake(scope, runId)
+          }
         }
       }
     })()
+    taskHolder.current = task
     activeDrives.add(task)
-    try {
-      await task
-    } finally {
-      activeDrives.delete(task)
+    await task
+  }
+  async function drive(scope: TrustedScope, runId: RunId, providedCtx?: TrustedResourceRequest): Promise<void> {
+    if (closed || draining || shutdown.signal.aborted || cleanupFailed.has(runId)) return
+    const key = gateKey(scope, runId)
+    if (currentGates.has(key) || inFlight.has(runId) || cleaning.has(runId)) {
+      scheduleTrustedWake(scope, runId, providedCtx)
+      return
     }
+    inFlight.add(runId)
+    cleaning.add(runId)
+    await startClaimedDrive(scope, runId, providedCtx)
+  }
+  function registerAdmissionGate(scope: TrustedScope, runId: RunId, token: import('./ports.js').AdmissionGateToken): boolean {
+    if (closed || draining || shutdown.signal.aborted) return false
+    const key = gateKey(scope, runId)
+    const current = currentGates.get(key)
+    if (current !== undefined) return current === token
+    currentGates.set(key, token)
+    return true
+  }
+  function releaseAdmissionGate(scope: TrustedScope, runId: RunId, token: import('./ports.js').AdmissionGateToken): boolean {
+    const key = gateKey(scope, runId)
+    if (currentGates.get(key) !== token) return false
+    currentGates.delete(key)
+    const pending = pendingWakes.get(key)
+    if (pending !== undefined && pending.gateToken === token) {
+      pendingWakes.set(key, { ...pending, qualified: true })
+    }
+    return true
+  }
+  function requestWake(scope: TrustedScope, runId: RunId, token: import('./ports.js').AdmissionGateToken, ctx: TrustedResourceRequest): void {
+    if (closed || draining || shutdown.signal.aborted || cleanupFailed.has(runId)) return
+    const key = gateKey(scope, runId)
+    if (currentGates.get(key) !== token) return
+    const old = pendingWakes.get(key)
+    pendingWakes.set(key, {
+      scope,
+      runId,
+      qualified: old?.qualified === true,
+      trusted: old?.trusted === true,
+      contexts: mergeContext(old?.contexts, ctx, 'admission'),
+      independentWithoutCtx: old?.independentWithoutCtx === true,
+      gateToken: token,
+    })
+  }
+  function drainPendingWake(scope: TrustedScope, runId: RunId): void {
+    if (closed || draining || shutdown.signal.aborted || cleanupFailed.has(runId)) return
+    const key = gateKey(scope, runId)
+    if (currentGates.has(key)) return
+    if (inFlight.has(runId) || cleaning.has(runId)) return
+    const pending = pendingWakes.get(key)
+    if (pending === undefined || pending.qualified !== true) return
+    const selected = selectPendingContext(pending)
+    pendingWakes.delete(key)
+    if (!selected.ok) return
+    inFlight.add(runId)
+    cleaning.add(runId)
+    void startClaimedDrive(scope, runId, selected.ctx).catch(() => {})
   }
 
   async function driveInner(scope: TrustedScope, runId: RunId, providedCtx?: TrustedResourceRequest): Promise<void> {
@@ -1554,6 +1721,7 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
             signal: shutdown.signal,
             onPending: trackPending,
             checkCurrent,
+            ...(deps.businessAttemptBindings === undefined ? {} : { businessAttemptBindings: deps.businessAttemptBindings }),
           })
           if (closed || shutdown.signal.aborted) return
           if (closed) return
@@ -2329,9 +2497,6 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
       wakeScheduler: persisted.wakeScheduler,
       resolve: persisted,
     }
-    if (persistedNextWait === undefined && persisted.replayed !== true && persisted.wakeScheduler !== false) {
-      await drive(ctx.scope, command.runId)
-    }
     return { kind: 'ok', value: result }
   }
 
@@ -2385,83 +2550,100 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
     if (proofCheckedAt >= deadline) return
     const attemptPermissionValidUntil = Math.min(verifyProof.validUntil, readProof.validUntil)
     const attemptId = `verify_${item.dispatchId}_${item.attempts + 1}`
-    const claimed = await deps.lifecycle.claimVerificationAttempt({
+    const verificationBinding = await (
+      await requireBusinessBindingPort()
+    ).acquire({
       scope,
-      commandId: `verify_claim_${attemptId}`,
-      operationId: item.operationId,
+      runId: item.runId,
+      purpose: 'bound-read',
+      attemptId,
       dispatchId: item.dispatchId,
-      capabilityRevision: item.capabilityRevision,
-      verificationRevision: item.verificationRevision,
-      expectedAttempts: item.attempts,
-      maxAttempts: item.maxAttempts,
-      permissionRef: readProof.proofRef,
-      boundReadTarget: item.boundReadTarget,
-      deadline,
-      permissionValidUntil: attemptPermissionValidUntil,
-      now: proofCheckedAt,
-    })
-    if (!claimed.ok) return
-    const claimedAt = deps.clock.now()
-    const claimedPermissionValidUntil = claimed.value.attempt.permissionValidUntil ?? attemptPermissionValidUntil
-    if (closed || claimedAt >= verifyProof.validUntil || claimedAt >= readProof.validUntil || claimedAt >= deadline) return
-    if (claimedAt >= claimedPermissionValidUntil) return
-    const requestDigest = localDigest({
       operationId: item.operationId,
-      dispatchId: item.dispatchId,
-      verificationRevision: item.verificationRevision,
     })
+    if (verificationBinding.kind === 'deferred') return
+    let claimed!: Awaited<ReturnType<LifecyclePersistence['claimVerificationAttempt']>>
+    let claimedPermissionValidUntil!: number
     let conclusion: 'succeeded' | 'failed' | 'unknown' = 'unknown'
     let matched = false
-    let evidenceDigest: string
+    let evidenceDigest!: string
     try {
-      if (closed) return
-      const receipt = await raceShutdown(
-        deps.boundRead.readBound({
-          permission: {
-            permissionRef: readProof.proofRef,
-            scope,
-            purpose: 'bound-read',
-            target: item.boundReadTarget,
-            requestDigest,
-            attemptId,
-            dispatchId: item.dispatchId,
-            validUntil: readProof.validUntil,
-          },
-          payloadDigest: requestDigest,
-          now: deps.clock.now(),
-          originalOperationId: item.operationId,
-          readCapabilityRef: item.readCapabilityRef,
-        })
-      )
-      if (receipt === ABORTED || closed) return
-      const attribution = receipt.attribution
-      const serialAttributed =
-        attribution === undefined ||
-        attribution.serialNumber === undefined ||
-        attribution.priorSerialNumber === undefined ||
-        attribution.serialNumber !== attribution.priorSerialNumber
-      matched =
-        receipt.requestDigest === requestDigest &&
-        receipt.attemptId === attemptId &&
-        typeof receipt.responseDigest === 'string' &&
-        /^[0-9a-f]{64}$/.test(receipt.responseDigest) &&
-        typeof receipt.evidenceRef === 'string' &&
-        receipt.evidenceRef.length > 0 &&
-        attribution !== undefined &&
-        attribution.operationId === item.operationId &&
-        attribution.dispatchId === item.dispatchId &&
-        attribution.target === item.boundReadTarget &&
-        attribution.requestDigest === requestDigest &&
-        serialAttributed
-      conclusion = matched ? 'succeeded' : 'unknown'
-      evidenceDigest = localDigest({
-        attemptId,
-        responseDigest: receipt.responseDigest ?? null,
-        evidenceRef: receipt.evidenceRef ?? null,
-        matched,
+      claimed = await deps.lifecycle.claimVerificationAttempt({
+        scope,
+        commandId: `verify_claim_${attemptId}`,
+        operationId: item.operationId,
+        dispatchId: item.dispatchId,
+        capabilityRevision: item.capabilityRevision,
+        verificationRevision: item.verificationRevision,
+        expectedAttempts: item.attempts,
+        maxAttempts: item.maxAttempts,
+        permissionRef: readProof.proofRef,
+        boundReadTarget: item.boundReadTarget,
+        deadline,
+        permissionValidUntil: attemptPermissionValidUntil,
+        now: proofCheckedAt,
       })
-    } catch {
-      evidenceDigest = localDigest({ attemptId, failed: true })
+      if (!claimed.ok) return
+      const claimedAt = deps.clock.now()
+      claimedPermissionValidUntil = claimed.value.attempt.permissionValidUntil ?? attemptPermissionValidUntil
+      if (closed || claimedAt >= verifyProof.validUntil || claimedAt >= readProof.validUntil || claimedAt >= deadline) return
+      if (claimedAt >= claimedPermissionValidUntil) return
+      const requestDigest = localDigest({
+        operationId: item.operationId,
+        dispatchId: item.dispatchId,
+        verificationRevision: item.verificationRevision,
+      })
+      try {
+        if (closed) return
+        const receipt = await raceShutdown(
+          deps.boundRead.readBound({
+            permission: {
+              permissionRef: readProof.proofRef,
+              scope,
+              purpose: 'bound-read',
+              target: item.boundReadTarget,
+              requestDigest,
+              attemptId,
+              dispatchId: item.dispatchId,
+              validUntil: readProof.validUntil,
+            },
+            payloadDigest: requestDigest,
+            now: deps.clock.now(),
+            originalOperationId: item.operationId,
+            readCapabilityRef: item.readCapabilityRef,
+          })
+        )
+        if (receipt === ABORTED || closed) return
+        const attribution = receipt.attribution
+        const serialAttributed =
+          attribution === undefined ||
+          attribution.serialNumber === undefined ||
+          attribution.priorSerialNumber === undefined ||
+          attribution.serialNumber !== attribution.priorSerialNumber
+        matched =
+          receipt.requestDigest === requestDigest &&
+          receipt.attemptId === attemptId &&
+          typeof receipt.responseDigest === 'string' &&
+          /^[0-9a-f]{64}$/.test(receipt.responseDigest) &&
+          typeof receipt.evidenceRef === 'string' &&
+          receipt.evidenceRef.length > 0 &&
+          attribution !== undefined &&
+          attribution.operationId === item.operationId &&
+          attribution.dispatchId === item.dispatchId &&
+          attribution.target === item.boundReadTarget &&
+          attribution.requestDigest === requestDigest &&
+          serialAttributed
+        conclusion = matched ? 'succeeded' : 'unknown'
+        evidenceDigest = localDigest({
+          attemptId,
+          responseDigest: receipt.responseDigest ?? null,
+          evidenceRef: receipt.evidenceRef ?? null,
+          matched,
+        })
+      } catch {
+        evidenceDigest = localDigest({ attemptId, failed: true })
+      }
+    } finally {
+      verificationBinding.release()
     }
     if (closed) return
     const evidenceState = await readState(scope, item.runId)
@@ -2518,6 +2700,10 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
     instanceId: deps.instanceId,
     definitions: deps.definitions,
     drive,
+    registerAdmissionGate,
+    releaseAdmissionGate,
+    requestWake,
+    drainPendingWake,
     async driveFromRecovery(scope) {
       if (closed) return
       await expireDueWaits(scope)
@@ -2604,7 +2790,9 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
         return { kind: 'internal' }
       }
       activeOwners.delete(input.runId)
+      activeOwnerScopes.delete(input.runId)
       authorization.closeRunContexts(ctx.scope, input.runId)
+      if (!replayed) await notifyTerminalQuietly(ctx.scope, input.runId, 'cancelled')
       return {
         kind: 'ok',
         value: {
@@ -2760,12 +2948,17 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
       authorization.closeRunContexts(scope, runId)
     },
     close() {
+      draining = true
       closed = true
       shutdown.abort()
       ledger.clear()
+      pendingWakes.clear()
+      currentGates.clear()
     },
     async drain() {
-      await Promise.allSettled([...activeDrives])
+      while (activeDrives.size > 0) {
+        await Promise.allSettled([...activeDrives])
+      }
     },
     hasPending() {
       return pendingExternal.size > 0

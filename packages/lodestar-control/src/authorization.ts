@@ -111,6 +111,7 @@ export type ReauthorizeOutcome =
         readonly contextRef: string
       }
       readonly wakeScheduler: boolean
+      readonly replayed: boolean
     }
   | { readonly kind: 'not-found'; readonly resource: 'run' }
   | {
@@ -601,6 +602,7 @@ export function createLifecycleAuthorization(deps: {
             contextRef: existing.contextRef,
           },
           wakeScheduler: false,
+          replayed: true,
         }
       }
       if (openRound.status !== 'open') return { kind: 'conflict', code: 'reauthorization_not_required' }
@@ -667,6 +669,7 @@ export function createLifecycleAuthorization(deps: {
           contextRef: minted.contextRef,
         },
         wakeScheduler: resumed.value.wakeScheduler,
+        replayed: false,
       }
     },
   }

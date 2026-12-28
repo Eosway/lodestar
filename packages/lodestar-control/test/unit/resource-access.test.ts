@@ -747,4 +747,12 @@ describe('P02-20 control resource access', () => {
       })
     }
   })
+
+  it('B1 authorizeRunReauthorize field proof allows the resume-credentials command and reply fields', async () => {
+    const f = makeFixture()
+    const result = await f.app.authorizeRunReauthorize(f.ctx, 'run-1')
+    expect(result.kind).toBe('ok')
+    expect(f.calls[0]?.fieldScope).toEqual(expect.arrayContaining(['command.kind', 'reply.accepted']))
+    expect(f.calls[0]?.fieldScope).toEqual(expect.arrayContaining(['command.blockId', 'command.requestRevision', 'reply.deadline']))
+  })
 })

@@ -130,6 +130,12 @@ function installedEoswayVersions(project) {
 }
 
 step('tarball smoke: 检查 dist 是否就绪')
+for (const artifact of ['apps/server/dist/governed.js', 'apps/server/dist/testing.js']) {
+  if (!existsSync(join(root, artifact))) {
+    step(`  server: 缺少 ${artifact}——先跑 \`pnpm build\``)
+    process.exit(1)
+  }
+}
 for (const name of PACKAGES) {
   const dist = join(packageDir(name), 'dist', 'index.js')
   if (!existsSync(dist)) {

@@ -169,4 +169,31 @@ describe('client product surface', () => {
     expect(String(fetchMock.mock.calls[0]?.[0])).toBe(`https://example.test/conversations/${CONVERSATION_ID}`)
     expect(String(fetchMock.mock.calls[1]?.[0])).toBe(`https://example.test/conversations/${CONVERSATION_ID}`)
   })
+
+  it('B1 resumeRunCredentials posts the narrow request with idempotency and validates its response', async () => {
+    const fetchMock = vi.fn<typeof fetch>(async () => json({ runId: 'run_cc', accepted: true }))
+    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock })
+    const result = await client.resumeRunCredentials('run_cc', { idempotencyKey: 'idem-resume' })
+    expect(result).toEqual({ runId: 'run_cc', accepted: true })
+    expect(String(fetchMock.mock.calls[0]?.[0])).toBe('https://example.test/runs/run_cc/reauthorize')
+    expect(fetchMock.mock.calls[0]?.[1]?.method).toBe('POST')
+    expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))).toEqual({ kind: 'resume-credentials' })
+    expect(headersOf(fetchMock.mock.calls[0]?.[1]).get('idempotency-key')).toBe('idem-resume')
+  })
+
+  it('B1 keeps the legacy reauthorizeRun request/response contract unchanged', async () => {
+    const fetchMock = vi.fn<typeof fetch>(async () =>
+      json({ runId: 'run_cc', blockId: `blk_${'a'.repeat(32)}`, requestRevision: 1, acceptedRevision: 2, deadline: T0 })
+    )
+    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch: fetchMock })
+    const result = await client.reauthorizeRun('run_cc', { blockId: `blk_${'a'.repeat(32)}`, requestRevision: 1 }, { idempotencyKey: 'idem-old' })
+    expect(result).toEqual({
+      runId: 'run_cc',
+      blockId: `blk_${'a'.repeat(32)}`,
+      requestRevision: 1,
+      acceptedRevision: 2,
+      deadline: T0,
+    })
+    expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))).toEqual({ blockId: `blk_${'a'.repeat(32)}`, requestRevision: 1 })
+  })
 })

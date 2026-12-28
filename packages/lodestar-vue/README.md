@@ -176,3 +176,7 @@ void readyExample
 1. 构建与类型：`pnpm --filter @eosway/lodestar-client run build && pnpm --filter @eosway/lodestar-vue run build`；确认 `packages/lodestar-client/dist/index.d.ts` 保留 SDK 根导出面与 `ReauthorizeRunOptions`，`packages/lodestar-vue/dist/index.d.ts` 只导出 `useLodestarTaskRun` 与 Vue 专属类型、不再代转出 SDK API/类型，且 `packages/lodestar-client/dist/contract.d.ts` 与 `dist/contract.js` 均不存在；实际消费者分别从 `@eosway/lodestar-client` 根、`@eosway/lodestar-spec` 与 `@eosway/lodestar-vue` 导入，编译通过，且旧 `@eosway/lodestar-client/contract` 子路径被 resolver 拒绝。
 2. 测试：`pnpm --filter @eosway/lodestar-client run test:unit`、`pnpm --filter @eosway/lodestar-vue run test:unit`、`pnpm --filter @eosway/lodestar-vue run test:integration`；本仓库已覆盖严格五键 ready、跳号 `STREAM_ERROR`、`authorization_unavailable` 不重试、Vue `run.status` 授权投影与 `run.finished` 清空。
 3. 面板升级核对：确认旧代码不再假设 3 键 ready 或 `onEnd()` 无参；所有终局展示只读 `run.status` / `run.finished` / `RunView`；`run.authorization` 只展示公开四字段，不读取内部 round、`contextRef`、凭据或 proof；`reauthorizeRun` 失败（409/403/503）保留当前等待界面或读取已提交终局，不把失败写成成功。
+
+## P02-50 B1
+
+补交业务凭据使用 `client.resumeRunCredentials(runId, { idempotencyKey })`；既有 `reauthorizeRun` 调用与类型保持不变，Vue 根导出集合不新增成员。

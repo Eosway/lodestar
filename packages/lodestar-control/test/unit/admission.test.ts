@@ -310,4 +310,33 @@ describe('P02-20 control admission', () => {
     })
     expect((await f.app.checkRunAdmission(f.ctx, runCommand({ kind: 'existing-conversation', conversationId: 'conv-1' }))).kind).toBe('ok')
   })
+
+  it('B1 admission facts keep wakeScheduler false for committed and replayed runs', async () => {
+    const committed = fixture()
+    const first = await committed.app.acceptRun(committed.ctx, runCommand({ kind: 'existing-conversation', conversationId: 'conv-1' }))
+    expect(first.kind).toBe('ok')
+    if (first.kind === 'ok') {
+      expect(first.value.kind).toBe('committed')
+      expect(first.value.wakeScheduler).toBe(false)
+    }
+    const replayed = fixture()
+    replayed.setReceiptTarget({ kind: 'run.accept', conversationId: 'conv-orig', runId: 'run-orig' })
+    replayed.receipts.set('run.accept:cmd-r', {
+      target: { kind: 'run.accept', conversationId: 'conv-orig', runId: 'run-orig' },
+      receipt: {
+        id: 'rcpt-r',
+        scope,
+        commandId: 'cmd-r',
+        target: { conversationId: 'conv-orig', runId: 'run-orig' },
+        requestDigest: digest('b'),
+        committedAt: 900,
+      },
+    })
+    const result = await replayed.app.acceptRun(replayed.ctx, runCommand({ kind: 'existing-conversation', conversationId: 'conv-1' }))
+    expect(result.kind).toBe('ok')
+    if (result.kind === 'ok') {
+      expect(result.value.kind).toBe('replayed')
+      expect(result.value.wakeScheduler).toBe(false)
+    }
+  })
 })

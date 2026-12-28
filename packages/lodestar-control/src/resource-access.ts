@@ -830,11 +830,13 @@ export function createResourceAccess(deps: ResourceAccessDependencies): Resource
       const lease = await authorize(ctx, 'read', 'run.reauthorize', T.runReauthorize(id), [
         'command.blockId',
         'command.requestRevision',
+        'command.kind',
         'reply.runId',
         'reply.blockId',
         'reply.requestRevision',
         'reply.acceptedRevision',
         'reply.deadline',
+        'reply.accepted',
       ])
       if (lease === null) return failureFor('run')
       const facts = await readFacts(ctx, { kind: 'run', runId: id }, 'run')

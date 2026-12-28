@@ -274,6 +274,18 @@ function ensureNotSettled(qualification: WriteDispatchFact): void {
   if (qualification.settled !== undefined) throw new Error('write dispatch is already settled')
 }
 
+export interface BusinessOutboundOptions {
+  readonly attemptCredentials?: import('@eosway/lodestar-control').BusinessAttemptBindingPort
+  readonly recordAuthorizationRejected?: (input: {
+    readonly scope: TrustedScope
+    readonly runId: string
+    readonly purpose: 'business-read' | 'confirmed-write' | 'bound-read'
+    readonly attemptId: string
+    readonly dispatchId?: string
+    readonly operationId?: string
+  }) => void
+}
+
 export function createBusinessOutbound(options: BusinessOutboundOptions): BusinessOutbound {
   const { tooling, lifecycle, egress, clock } = options
 
@@ -315,6 +327,21 @@ export function createBusinessOutbound(options: BusinessOutboundOptions): Busine
         ...(input.signal === undefined ? {} : { signal: input.signal }),
       },
     })
+  }
+
+  const recordRejected = (input: {
+    readonly scope: TrustedScope
+    readonly runId: string
+    readonly purpose: 'business-read' | 'confirmed-write' | 'bound-read'
+    readonly attemptId: string
+    readonly dispatchId?: string
+    readonly operationId?: string
+  }): void => {
+    try {
+      options.recordAuthorizationRejected?.(input)
+    } catch {
+      // Rejection accounting must not mask the transport result.
+    }
   }
 
   const executeOperation: LifecycleOperationExecutor['execute'] = async (input) => {
@@ -370,22 +397,45 @@ export function createBusinessOutbound(options: BusinessOutboundOptions): Busine
         return false
       }
     }
+    const readCredential = await options.attemptCredentials?.acquire({
+      scope: { subjectId: input.scope.subjectId, domainId: input.scope.domainId },
+      runId: input.runId as never,
+      purpose: 'business-read',
+      attemptId: input.attemptId as never,
+      operationId: input.operationId as never,
+    })
+    if (readCredential?.kind === 'deferred') {
+      return { kind: 'failed', text: '业务凭据不可用，未发送。', isError: true, truncated: false }
+    }
     let exchange: ControlledHttpExchange
     try {
-      exchange = await sendResolved({
-        call,
-        permission: outboundPermission,
-        authorizationContext: { operationId: input.operationId, runId: input.runId },
-        preSendCheck,
-      })
-    } catch (error) {
-      const outbound = error instanceof OutboundHttpError ? error.outbound : false
-      return {
-        kind: outbound ? 'unknown' : 'failed',
-        text: outbound ? '业务读请求结果不明。' : '业务读请求未发送。',
-        isError: true,
-        truncated: false,
+      try {
+        exchange = await sendResolved({
+          call,
+          permission: outboundPermission,
+          authorizationContext: { operationId: input.operationId, runId: input.runId },
+          preSendCheck,
+        })
+      } catch (error) {
+        const outbound = error instanceof OutboundHttpError ? error.outbound : false
+        return {
+          kind: outbound ? 'unknown' : 'failed',
+          text: outbound ? '业务读请求结果不明。' : '业务读请求未发送。',
+          isError: true,
+          truncated: false,
+        }
       }
+      if (exchange.status === 401 || exchange.status === 403) {
+        recordRejected({
+          scope: input.scope,
+          runId: input.runId,
+          purpose: 'business-read',
+          attemptId: input.attemptId,
+          operationId: input.operationId,
+        })
+      }
+    } finally {
+      if (readCredential?.kind === 'ready') readCredential.release()
     }
     const evaluation = evaluateResponse(call, exchange)
     if (!evaluation.ok) return { kind: 'failed', text: `业务读失败：${evaluation.text}`, isError: true, truncated: false }
@@ -438,12 +488,38 @@ export function createBusinessOutbound(options: BusinessOutboundOptions): Busine
       const resolved = tooling.buildHttp(call.toolName, args, permission.scope.subjectId, qualification.runId)
       if (resolved.target !== qualification.actualTarget) throw new Error('write dispatch resolved target mismatch')
       if (resolved.bindingRevision !== qualification.bindingRevision) throw new Error('write dispatch resolved binding revision mismatch')
-      const exchange = await sendResolved({
-        call: resolved,
-        permission,
-        authorizationContext: { operationId: qualification.operationId, runId: qualification.runId },
-        preSendCheck: () => clock.now() < permission.validUntil && clock.now() < qualification.approval.approvalDeadline,
+      const writeCredential = await options.attemptCredentials?.acquire({
+        scope: permission.scope,
+        runId: qualification.runId,
+        purpose: 'confirmed-write',
+        attemptId: permission.attemptId,
+        ...(permission.dispatchId === undefined ? {} : { dispatchId: permission.dispatchId }),
+        operationId: qualification.operationId,
       })
+      if (writeCredential?.kind === 'deferred') {
+        throw new OutboundHttpError('credential-unavailable', '业务凭据不可用，未发送。', { outbound: false })
+      }
+      let exchange: ControlledHttpExchange
+      try {
+        exchange = await sendResolved({
+          call: resolved,
+          permission,
+          authorizationContext: { operationId: qualification.operationId, runId: qualification.runId },
+          preSendCheck: () => clock.now() < permission.validUntil && clock.now() < qualification.approval.approvalDeadline,
+        })
+        if (exchange.status === 401 || exchange.status === 403) {
+          recordRejected({
+            scope: permission.scope,
+            runId: qualification.runId,
+            purpose: 'confirmed-write',
+            attemptId: permission.attemptId,
+            ...(permission.dispatchId === undefined ? {} : { dispatchId: permission.dispatchId }),
+            operationId: qualification.operationId,
+          })
+        }
+      } finally {
+        if (writeCredential?.kind === 'ready') writeCredential.release()
+      }
       const evaluation = evaluateResponse(resolved, exchange)
       if (!evaluation.ok) throw new Error(`confirmed write not successful: ${evaluation.text}`)
       return {
@@ -525,12 +601,38 @@ export function createBusinessOutbound(options: BusinessOutboundOptions): Busine
         dispatchId: permission.dispatchId,
         validUntil: permission.validUntil,
       })
-      const exchange = await sendResolved({
-        call: verifyCall,
-        permission: readPermission,
-        authorizationContext: { operationId: request.originalOperationId, runId: pending.runId },
-        preSendCheck: () => clock.now() < permission.validUntil,
+      const verifyCredential = await options.attemptCredentials?.acquire({
+        scope: permission.scope,
+        runId: pending.runId,
+        purpose: 'bound-read',
+        attemptId: permission.attemptId,
+        ...(permission.dispatchId === undefined ? {} : { dispatchId: permission.dispatchId }),
+        operationId: request.originalOperationId,
       })
+      if (verifyCredential?.kind === 'deferred') {
+        throw new Error('bound read credential unavailable')
+      }
+      let exchange: ControlledHttpExchange
+      try {
+        exchange = await sendResolved({
+          call: verifyCall,
+          permission: readPermission,
+          authorizationContext: { operationId: request.originalOperationId, runId: pending.runId },
+          preSendCheck: () => clock.now() < permission.validUntil,
+        })
+        if (exchange.status === 401 || exchange.status === 403) {
+          recordRejected({
+            scope: permission.scope,
+            runId: pending.runId,
+            purpose: 'bound-read',
+            attemptId: permission.attemptId,
+            ...(permission.dispatchId === undefined ? {} : { dispatchId: permission.dispatchId }),
+            operationId: request.originalOperationId,
+          })
+        }
+      } finally {
+        if (verifyCredential?.kind === 'ready') verifyCredential.release()
+      }
       if (exchange.status < 200 || exchange.status >= 300 || !safeAssertion(exchange.data, verifyCall.expect)) {
         throw new Error('bound read verification assertion failed')
       }

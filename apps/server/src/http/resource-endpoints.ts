@@ -133,7 +133,7 @@ export function malformedWireCode(request: FastifyRequest): 'invalid_decision' |
   const rawUrl = request.raw.url ?? ''
   const path = rawUrl.split('?')[0] ?? ''
   if (request.method === 'POST' && (path === '/conversations' || path === '/conversations/')) return 'invalid_body'
-  if (target.kind === 'conversation-patch') return 'invalid_body'
+  if (target.kind === 'conversation-patch' || target.kind === 'run-reauthorize') return 'invalid_body'
   return 'invalid_input'
 }
 
@@ -260,6 +260,15 @@ export interface GovernedHttpLifecycleCommands {
     | GovernedCommandFailure
     | { readonly kind: 'authorization-revoked' }
     | { readonly kind: 'authorization-unavailable' }
+  >
+  resumeCredentials?(
+    ctx: TrustedResourceRequest,
+    input: { readonly runId: string; readonly commandId: string }
+  ): Promise<
+    | { readonly kind: 'ok'; readonly value: { readonly runId: string; readonly accepted: true } }
+    | { readonly kind: 'not-found'; readonly resource: 'run' }
+    | { readonly kind: 'conflict'; readonly code: 'run_not_resumable' }
+    | { readonly kind: 'internal' }
   >
 }
 
@@ -1722,18 +1731,32 @@ export function createGovernedResourceEndpoints(deps: GovernedResourceEndpointDe
         if (inspect.kind !== 'ok') return governanceFailure(inspect, 'run') as HttpResult<ReauthorizeResponse, 202>
         const key = parseSharedIdempotencyHeader(idempotencyHeader)
         if (key === undefined || !validIdempotencyKey(key)) throw new WaitServiceError('invalid_idempotency_key', 400)
-        if (typeof body !== 'object' || body === null || Array.isArray(body)) throw new WaitServiceError('invalid_input', 400)
+        if (typeof body !== 'object' || body === null || Array.isArray(body)) throw new WaitServiceError('invalid_body', 400)
         const obj = body as Record<string, unknown>
         const keys = Object.keys(obj)
-        if (keys.length !== 2 || !keys.includes('blockId') || !keys.includes('requestRevision')) {
-          throw new WaitServiceError('invalid_input', 400)
-        }
-        if (typeof obj.blockId !== 'string' || !/^blk_[0-9a-f]{32}$/.test(obj.blockId)) throw new WaitServiceError('invalid_input', 400)
-        if (typeof obj.requestRevision !== 'number' || !Number.isSafeInteger(obj.requestRevision) || obj.requestRevision < 1) {
-          throw new WaitServiceError('invalid_input', 400)
-        }
         const commands = caps.lifecycleCommands
         if (commands === undefined) return { kind: 'error', status: 404, body: { error: 'run_not_found' } }
+        if (keys.length === 1 && keys[0] === 'kind' && obj.kind === 'resume-credentials') {
+          if (typeof commands.resumeCredentials !== 'function') return { kind: 'error', status: 404, body: { error: 'run_not_found' } }
+          const result = await commands.resumeCredentials(trusted, { runId: id, commandId: key })
+          if (result.kind !== 'ok') {
+            return commandFailure(result, 'run', result.kind === 'not-found' ? result.resource : 'run') as HttpResult<ReauthorizeResponse, 202>
+          }
+          const check = sendCheck(inspect.lease, 'run')
+          return {
+            kind: 'ok',
+            status: 202,
+            body: { runId: result.value.runId, accepted: true as const } as unknown as ReauthorizeResponse,
+            sendCheck: check,
+          }
+        }
+        if (keys.length !== 2 || !keys.includes('blockId') || !keys.includes('requestRevision')) {
+          throw new WaitServiceError('invalid_body', 400)
+        }
+        if (typeof obj.blockId !== 'string' || !/^blk_[0-9a-f]{32}$/.test(obj.blockId)) throw new WaitServiceError('invalid_body', 400)
+        if (typeof obj.requestRevision !== 'number' || !Number.isSafeInteger(obj.requestRevision) || obj.requestRevision < 1) {
+          throw new WaitServiceError('invalid_body', 400)
+        }
         const result = await commands.reauthorizeRun(trusted, {
           runId: id,
           blockId: obj.blockId,
@@ -1751,7 +1774,6 @@ export function createGovernedResourceEndpoints(deps: GovernedResourceEndpointDe
           kind: 'ok',
           status: 202,
           body: response,
-          ...(result.wakeScheduler === true && check.isCurrent() ? {} : {}),
           sendCheck: check,
         }
       } catch (error) {

@@ -123,6 +123,73 @@ export function createHeaderIdentityResolver(): IdentityResolver {
   }
 }
 
+export interface GovernedHost {
+  readonly authority: AuthorityPort
+  readonly clock: ClockPort
+  readonly observeInvalidation?: (
+    input: { readonly scope: TrustedScope; readonly proofRef: ProofRef; readonly runId?: RunId },
+    listener: () => void
+  ) => () => void
+  readonly authorizeRunExecution?: (input: RunExecutionAuthorizationBinding & { readonly now: number }) => Promise<RunExecutionAuthorizationDecision>
+}
+
+export type GovernanceHostErrorCode = 'governance_host_required' | 'governance_host_invalid'
+
+export class GovernanceHostError extends Error {
+  readonly code: GovernanceHostErrorCode
+
+  constructor(code: GovernanceHostErrorCode, message: string) {
+    super(message)
+    this.name = 'GovernanceHostError'
+    this.code = code
+  }
+}
+
+export function assertGovernedHost(host: unknown): asserts host is GovernedHost {
+  if (host === undefined || host === null) {
+    throw new GovernanceHostError('governance_host_required', 'governance host is required')
+  }
+  if (typeof host !== 'object') {
+    throw new GovernanceHostError('governance_host_invalid', 'governance host must be an object')
+  }
+  const candidate = host as {
+    readonly authority?: { readonly authorize?: unknown }
+    readonly clock?: { readonly now?: unknown }
+    readonly observeInvalidation?: unknown
+    readonly authorizeRunExecution?: unknown
+  }
+  if (candidate.authority === undefined || candidate.authority === null || typeof candidate.authority.authorize !== 'function') {
+    throw new GovernanceHostError('governance_host_invalid', 'governance host authority.authorize is required')
+  }
+  if (candidate.clock === undefined || candidate.clock === null || typeof candidate.clock.now !== 'function') {
+    throw new GovernanceHostError('governance_host_invalid', 'governance host clock.now is required')
+  }
+  if (candidate.observeInvalidation !== undefined && typeof candidate.observeInvalidation !== 'function') {
+    throw new GovernanceHostError('governance_host_invalid', 'governance host observeInvalidation must be a function')
+  }
+  if (candidate.authorizeRunExecution !== undefined && typeof candidate.authorizeRunExecution !== 'function') {
+    throw new GovernanceHostError('governance_host_invalid', 'governance host authorizeRunExecution must be a function')
+  }
+}
+
+/** Governed inbound identity: x-lodestar-user + Authorization; permissions header is ignored. */
+export function createGovernedIdentityResolver(): IdentityResolver {
+  return {
+    resolve(request) {
+      const rawUser = readHeader(request, 'x-lodestar-user')
+      if (rawUser === undefined || rawUser.trim().length === 0) {
+        throw new IdentityError('missing_identity', '缺少 x-lodestar-user 请求头')
+      }
+      const user = adapt(() => parseIdentityHeader(rawUser))
+      const authorization = parseAuthorization(request)
+      return {
+        actor: { id: user.id, name: user.name, permissions: [] },
+        authorization,
+      }
+    },
+  }
+}
+
 export interface DevIdentityOptions {
   readonly id: string
   readonly name?: string

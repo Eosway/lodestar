@@ -391,3 +391,34 @@ describe('control external port shapes and contract doubles', () => {
     ])
   })
 })
+
+describe('B1 notification and binding port contract', () => {
+  it('keeps notifyTerminal optional while exposing the typed binding port result union', async () => {
+    const module = await import('../../src/index.js')
+    const error = new module.ControlConfigurationError()
+    expect(error.code).toBe('business_attempt_binding_port_required')
+    const notification: import('../../src/ports.js').NotificationPort = { async notifyCommitted() {} }
+    expect(notification.notifyTerminal).toBeUndefined()
+    const release = () => {}
+    const port: import('../../src/index.js').BusinessAttemptBindingPort = {
+      async acquire(request) {
+        return request.purpose === 'business-read'
+          ? { kind: 'ready', handle: 'hnd-test' as never, release }
+          : { kind: 'deferred', reason: 'credential-unavailable' }
+      },
+      release() {},
+    }
+    const ready = await port.acquire({
+      scope,
+      runId: 'run-1' as never,
+      purpose: 'business-read',
+      attemptId: 'attempt-1' as never,
+    })
+    expect(ready.kind).toBe('ready')
+    if (ready.kind === 'ready') ready.release()
+    expect(await port.acquire({ scope, runId: 'run-1' as never, purpose: 'confirmed-write', attemptId: 'attempt-2' as never })).toEqual({
+      kind: 'deferred',
+      reason: 'credential-unavailable',
+    })
+  })
+})

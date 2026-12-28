@@ -87,6 +87,7 @@ export type {
   WaitKey,
   WaitProjectionRow,
 } from './persistence.js'
+export { ControlConfigurationError } from './ports.js'
 export { createResourceAccess } from './resource-access.js'
 export { createAdmission } from './admission.js'
 export { createLifecycleApplication } from './lifecycle-application.js'

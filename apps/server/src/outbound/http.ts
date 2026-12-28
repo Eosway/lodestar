@@ -308,7 +308,7 @@ export function createControlledHttpEgress(options: ControlledHttpEgressOptions)
     } catch {
       throw new OutboundHttpError('credential-unavailable', '受控出站凭据不可用')
     }
-    if (typeof value !== 'string' || value.trim().length === 0) {
+    if (typeof value !== 'string' || value.trim().length === 0 || /[\r\n]/.test(value)) {
       throw new OutboundHttpError('credential-unavailable', '受控出站缺少业务凭据')
     }
     return value

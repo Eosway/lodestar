@@ -8,6 +8,9 @@
   "exports": {
     "./testing": {
       "import": "./dist/testing.js"
+    },
+    "./governed": {
+      "import": "./dist/governed.js"
     }
   },
   "scripts": {

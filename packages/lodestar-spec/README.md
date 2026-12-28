@@ -14,3 +14,7 @@
 ## A04-4 authorization contract (unreleased)
 
 `RunView` / `RunStatusPayload` accept an optional public `authorization` projection with exactly `{ state, blockId, requestRevision, deadline }`; absent means no current public block or terminal. `ReauthorizeRequest` is exactly `{ blockId, requestRevision }`, `ReauthorizeResponse` exactly `{ runId, blockId, requestRevision, acceptedRevision, deadline }`, and `StreamReadyControl` exactly `{ v: 2, type: 'stream-ready', runId, throughSeq, terminal }`. New wire errors: 403 `authorization_revoked`, 503 `authorization_unavailable`, and 409 `run_not_resumable` / `stale_authorization_revision` / `reauthorization_not_required` / `authorization_context_lost` / `event_cursor_out_of_range`. Internal round, context, proof and grant fields never appear in these public shapes. See `packages/lodestar-vue/README.md` for the panel upgrade checklist.
+
+## P02-50 B1 DTO
+
+新增独立窄 DTO `ResumeCredentialsRequest = { kind: 'resume-credentials' }` 与 `ResumeCredentialsResponse = { runId: string; accepted: true }`。旧 `ReauthorizeRequest` / `ReauthorizeResponse` 的字段与精确形状保持不变；两者在服务端按严格 union 解析，不能混合。

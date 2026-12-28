@@ -108,6 +108,11 @@ await check('client: 根精确导出六个运行时值，/contract 子路径退�
   await assert.rejects(import('@eosway/lodestar-client/contract'), (error) => error?.code === 'ERR_PACKAGE_PATH_NOT_EXPORTED')
 })
 
+await check('client: B1 resumeRunCredentials 方法可见且旧根导出集合不变', () => {
+  assert.equal(typeof client.LodestarClient.prototype.resumeRunCredentials, 'function')
+  assert.equal(typeof client.LodestarClient.prototype.reauthorizeRun, 'function')
+})
+
 await check('vue: 根只导出 useLodestarTaskRun，不代转出 SDK API', () => {
   assert.deepEqual(Object.keys(vue).sort(), ['useLodestarTaskRun'])
   assert.equal(typeof vue.useLodestarTaskRun, 'function')

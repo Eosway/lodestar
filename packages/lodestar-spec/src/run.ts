@@ -702,6 +702,17 @@ export interface ReauthorizeResponse {
   readonly deadline: string
 }
 
+/** 显式补交业务凭据的请求体；只用于服务端互斥解析，旧 ReauthorizeRequest 不变。 */
+export interface ResumeCredentialsRequest {
+  readonly kind: 'resume-credentials'
+}
+
+/** 显式补交业务凭据的 202 响应；不含 token 或内部上下文。 */
+export interface ResumeCredentialsResponse {
+  readonly runId: string
+  readonly accepted: true
+}
+
 /**
  * §3.3 的 9 个新 wire 错误码（类型层清单，供 W3b 写入 client 的 WIRE_ERROR_CODES；
  * 运行时码表与 GOLDEN 属 W3b 写域，spec 不持有 wire 码表）。

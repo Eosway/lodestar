@@ -1925,6 +1925,7 @@ describe('P01 normal startup governed dialogue', () => {
       modelService: modelServiceFor(modelServer),
       capset: await minimalCapset(),
       outbound: { backendBaseUrl: 'http://127.0.0.1:1', modelBaseUrl: modelServer.baseUrl, authorization: () => 'Bearer p01', writeToolsMode: 'off' },
+      businessAttemptBindings: b1ReadyBindings(),
       logger: logger as unknown as ServerLogger,
       recoveryIntervalMs: 20,
     })
@@ -1987,6 +1988,7 @@ describe('P01 normal startup governed dialogue', () => {
       modelService: modelServiceFor(modelServer),
       capset: await minimalCapset(),
       outbound: { backendBaseUrl: 'http://127.0.0.1:1', modelBaseUrl: modelServer.baseUrl, authorization: () => 'Bearer p01', writeToolsMode: 'off' },
+      businessAttemptBindings: b1ReadyBindings(),
       logger: logger as unknown as ServerLogger,
       recoveryIntervalMs: 20,
     })
@@ -2658,6 +2660,7 @@ describe('P01 normal startup governed dialogue', () => {
       modelService: modelServiceFor(modelServer),
       capset: await minimalCapset(),
       outbound: { backendBaseUrl: 'http://127.0.0.1:1', modelBaseUrl: modelServer.baseUrl, authorization: () => 'Bearer p01', writeToolsMode: 'off' },
+      businessAttemptBindings: b1ReadyBindings(),
       logger: logger as unknown as ServerLogger,
       recoveryIntervalMs: 0,
     })
@@ -3284,3 +3287,12 @@ describe('P01 normal startup governed dialogue', () => {
     if (combined !== undefined) throw combined.error
   })
 })
+
+function b1ReadyBindings(): import('@eosway/lodestar-control').BusinessAttemptBindingPort {
+  return {
+    async acquire() {
+      return { kind: 'ready', handle: 'p01-ready' as never, release() {} }
+    },
+    release() {},
+  }
+}

@@ -22,6 +22,7 @@ import {
   type RenameConversationResponse,
   type ReauthorizeRequest,
   type ReauthorizeResponse,
+  type ResumeCredentialsResponse,
   type RunEvent,
   type RunSnapshot,
   type RunView,
@@ -370,6 +371,18 @@ function requireReauthorizeResponse(body: unknown): ReauthorizeResponse {
   const deadline = requireString(record, 'deadline', '续权')
   if (Number.isNaN(Date.parse(deadline))) throw new LodestarError('HTTP_ERROR', '续权响应的 deadline 不合法', { details: record })
   return { runId, blockId, requestRevision, acceptedRevision, deadline }
+}
+
+function requireResumeCredentialsResponse(body: unknown): ResumeCredentialsResponse {
+  const record = requireRecord(body, '补交凭据')
+  if (!hasExactKeys(record, ['runId', 'accepted'])) {
+    throw new LodestarError('HTTP_ERROR', '补交凭据响应字段集合不合法', { details: record })
+  }
+  const runId = requireString(record, 'runId', '补交凭据')
+  if (record.accepted !== true) {
+    throw new LodestarError('HTTP_ERROR', '补交凭据响应必须 accepted:true', { details: record })
+  }
+  return { runId, accepted: true }
 }
 
 function requireCancelRunResponse(body: unknown): CancelRunResponse {
@@ -803,6 +816,29 @@ export class LodestarClient {
     const result = requireReauthorizeResponse(raw)
     if (result.runId !== runId || result.blockId !== request.blockId || result.requestRevision !== request.requestRevision) {
       throw new LodestarError('HTTP_ERROR', '续权响应与原请求定位不一致', { details: raw })
+    }
+    return result
+  }
+
+  /** P02-50：显式补交当前 run 的业务凭据；复用 reauthorize 路径与 Idempotency-Key。 */
+  async resumeRunCredentials(runId: string, options: ReauthorizeRunOptions): Promise<ResumeCredentialsResponse> {
+    if (typeof runId !== 'string' || runId.length === 0) throw new LodestarError('INVALID_ARGUMENT', 'runId must be non-empty')
+    const key = options?.idempotencyKey
+    if (typeof key !== 'string' || key.trim().length === 0 || key.length > 128) {
+      throw new LodestarError('INVALID_ARGUMENT', 'idempotencyKey must be non-empty and at most 128 characters')
+    }
+    const raw = await this.#request<unknown>(
+      `/runs/${encodeURIComponent(runId)}/reauthorize`,
+      {
+        method: 'POST',
+        headers: { 'idempotency-key': key },
+        body: JSON.stringify({ kind: 'resume-credentials' }),
+      },
+      options
+    )
+    const result = requireResumeCredentialsResponse(raw)
+    if (result.runId !== runId) {
+      throw new LodestarError('HTTP_ERROR', '补交凭据响应与原 runId 不一致', { details: raw })
     }
     return result
   }

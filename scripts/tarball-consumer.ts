@@ -14,6 +14,8 @@ import {
   formatPermissionsHeader,
   type ReauthorizeRequest,
   type ReauthorizeResponse,
+  type ResumeCredentialsRequest,
+  type ResumeCredentialsResponse,
   type RunAuthorizationView,
   type StreamReadyControl,
 } from '@eosway/lodestar-spec'
@@ -31,6 +33,9 @@ export type VueAuthorizationView = import('@eosway/lodestar-vue').RunAuthorizati
 declare const authorization: RunAuthorizationView
 declare const reauthorizeRequest: ReauthorizeRequest
 declare const reauthorizeResponse: ReauthorizeResponse
+declare const resumeCredentialsRequest: ResumeCredentialsRequest
+declare const resumeCredentialsResponse: ResumeCredentialsResponse
+declare const identityPermissions: import('@eosway/lodestar-client').LodestarIdentity['permissions']
 declare const streamReady: StreamReadyControl
 declare const reauthorizeOptions: ReauthorizeRunOptions
 declare const cursor: EventStreamCursor
@@ -51,6 +56,10 @@ void formatPermissionsHeader
 void authorization
 void reauthorizeRequest
 void reauthorizeResponse
+void resumeCredentialsRequest
+void resumeCredentialsResponse
+void identityPermissions
+void client.resumeRunCredentials
 void streamReady
 void reauthorizeOptions
 void cursor

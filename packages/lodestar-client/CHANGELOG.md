@@ -351,3 +351,8 @@ _First stable release of the 0.2 line: folds in everything from `0.2.0-rc.1` and
 ### Documentation
 
 - remove README artifact ([84f14ed](https://github.com/eosway/lodestar/commit/84f14ed60e073879b0745c9fd8d0611a6f0139e8))
+
+## P02-50 B1
+
+- 新增 `resumeRunCredentials` 与 `ResumeCredentialsRequest` / `ResumeCredentialsResponse` 类型；旧 `reauthorizeRun` 与根导出集合保持不变。
+- `LodestarIdentity.permissions` 标记为 deprecated 兼容字段；governed 解析器忽略权限头。
