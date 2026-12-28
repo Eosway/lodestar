@@ -637,49 +637,7 @@ export function sanitizeWaitForm(form: WaitFormInput, options?: RedactionMaskOpt
 
 export const FORM_LABEL_MAX_CHARS = 120
 
-const SENSITIVE_SCHEMA_KEY_HINTS = [
-  'password',
-  'passwd',
-  'pin',
-  'pinfeld',
-  'otp',
-  'passcode',
-  'secret',
-  'token',
-  'credential',
-  'apikey',
-  'verificationcode',
-  'smscode',
-  'totp',
-  'privatekey',
-  'accesstoken',
-  'refreshtoken',
-] as const
-
-function isSensitiveSchemaName(name: string): boolean {
-  const lower = name.toLowerCase()
-  return SENSITIVE_SCHEMA_KEY_HINTS.some((hint) => lower === hint || lower.includes(hint))
-}
-
-function schemaPropertySecret(name: string, schema: Record<string, unknown>): boolean {
-  return isSensitiveSchemaName(name) || schema.secret === true || schema.writeOnly === true || schema.format === 'password' || schema['x-secret'] === true
-}
-
-/** 从工具 inputSchema 递归推导 secret 字段路径（secret/writeOnly/format=password 或敏感字段名）。 */
-export function deriveSecretFieldPaths(inputSchema: unknown, prefix = ''): string[] {
-  const out: string[] = []
-  if (!isPlainObject(inputSchema)) return out
-  const properties = inputSchema.properties
-  if (!isPlainObject(properties)) return out
-  for (const [name, rawChild] of Object.entries(properties)) {
-    if (!isPlainObject(rawChild)) continue
-    const path = prefix.length === 0 ? name : `${prefix}.${name}`
-    if (schemaPropertySecret(name, rawChild)) out.push(path)
-    if (isPlainObject(rawChild.properties)) out.push(...deriveSecretFieldPaths(rawChild, path))
-    if (isPlainObject(rawChild.items)) out.push(...deriveSecretFieldPaths({ properties: rawChild.items.properties }, path))
-  }
-  return [...new Set(out)]
-}
+export { deriveSecretFieldPaths } from '../../protocol/public-input-schema.js'
 
 function defineOwn(target: Record<string, unknown>, key: string, value: unknown): void {
   Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true })

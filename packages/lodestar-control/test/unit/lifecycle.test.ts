@@ -4961,6 +4961,267 @@ describe('P02-30 lifecycle control helpers', () => {
     replay.app.close()
   })
 
+  const projectedTestDefinition = (options: { readonly confirmation?: boolean; readonly check?: 'ok' | 'reject-submit' | 'none' } = {}) => {
+    const fields = [{ path: 'note', required: true, schema: { type: 'string' } }]
+    return {
+      fields,
+      definition: {
+        toolName: 'orders.form',
+        toolKind: 'business.query',
+        riskLevel: 'R1',
+        capabilityRef: 'cap.form',
+        capabilityRevision: '1' as never,
+        bindingRevision: 'binding-form',
+        parameters: {
+          type: 'object',
+          properties: { id: { type: 'string' }, note: { type: 'string' } },
+          required: ['id', 'note'],
+          additionalProperties: false,
+        },
+        ...(options.confirmation === true ? { confirmation: true } : {}),
+        ...(options.check === 'none'
+          ? {}
+          : {
+              checkInput: (args: Readonly<Record<string, unknown>>, checkOptions?: { readonly mode?: 'proposal' | 'projected-submit' }) => {
+                if (options.check === 'reject-submit' && checkOptions?.mode === 'projected-submit') return { kind: 'invalid' as const }
+                if (typeof args.note === 'string' && args.note.length > 0) return { kind: 'valid' as const }
+                if (checkOptions?.mode === 'projected-submit') return { kind: 'invalid' as const }
+                return { kind: 'missing' as const, form: { missing: ['note'], fields } }
+              },
+            }),
+      },
+    }
+  }
+
+  const runWaitSubmit = async (options: {
+    readonly definition: ReturnType<typeof projectedTestDefinition>['definition']
+    readonly fields: readonly unknown[]
+    readonly values: Readonly<Record<string, string | number | boolean>>
+    readonly confirmationRequired: boolean
+  }) => {
+    const resolveCalls: Array<Record<string, unknown>> = []
+    const state = {
+      scope,
+      runId: 'run_14c',
+      conversationId: 'conv_14c',
+      status: 'waiting',
+      checkpointRevision: 2,
+      eventSequence: 2,
+      openWaits: [
+        {
+          id: 'wait_1',
+          scope,
+          runId: 'run_14c',
+          operationId: 'op_1',
+          kind: 'input',
+          state: 'open',
+          inputRevision: 1,
+          waitSequence: 1,
+          createdAt: 1_000,
+          deadline: 50_000,
+          formJson: JSON.stringify({ missing: ['note'], fields: options.fields }),
+          toolName: 'orders.form',
+          toolKind: 'business.query',
+          riskLevel: 'R1',
+          rawStatus: 'open',
+        },
+      ],
+      calls: [
+        {
+          batchId: 'batch_1',
+          ordinal: 1,
+          toolCallId: 'call_1',
+          operationId: 'op_1',
+          toolName: 'orders.form',
+          toolKind: 'business.query',
+          riskLevel: 'R1',
+          inputRevision: 1,
+          argsSummary: '{}',
+          argsDigest: 'a'.repeat(64),
+          executionArgs: JSON.stringify({ id: '7', _action: 'orders.form', _target: 'cap.form' }),
+          capabilityRef: 'cap.form',
+          capabilityRevision: '1',
+          bindingRevision: 'binding-form',
+          evidenceRule: { kind: 'operation-result' },
+          operationStatus: 'awaiting_input',
+        },
+      ],
+      batch: { batchId: 'batch_1', assistantEntryId: 'entry_1', assistantText: 'proposal', committed: false },
+    }
+    const authorityPort: AuthorityPort = {
+      async authorize(request) {
+        return {
+          outcome: 'granted' as const,
+          scope: request.scope,
+          validUntil: request.now + 60_000,
+          proofRef: 'proof',
+          fieldScope: request.fieldScope,
+        }
+      },
+    }
+    const app = createLifecycleApplication({
+      sha256Hex,
+      businessAttemptBindings: legacyReadyPort(),
+      instanceId: 'inst_14c_submit',
+      definitions: [options.definition] as never,
+      clock: { now: () => 5_000 },
+      authority: authorityPort,
+      lifecycle: {
+        async readLifecycleRunState() {
+          return { ok: true as const, value: state }
+        },
+        async readWaitProjection() {
+          return { ok: true as const, value: { id: 'wait_1', operationId: 'op_1' } }
+        },
+      } as never,
+      interaction: {
+        async resolveWait(input: Record<string, unknown>) {
+          resolveCalls.push(input)
+          const nextWait = input.nextWait as { readonly kind?: string } | undefined
+          return {
+            ok: true as const,
+            value: {
+              wait: state.openWaits[0],
+              run: { id: 'run_14c' },
+              progress: { checkpointRevision: 3, eventSequence: 3 },
+              receipt: {
+                id: 'rcpt_1',
+                scope,
+                commandId: input.commandId,
+                target: { runId: 'run_14c', waitId: 'wait_1' },
+                requestDigest: 'f'.repeat(64),
+                committedAt: 6_000,
+              },
+              event: { id: 'evt_1', scope, runId: 'run_14c', sequence: 3, kind: 'input.submitted', committedAt: 6_000 },
+              ...(nextWait === undefined ? {} : { nextWait }),
+              wakeScheduler: nextWait === undefined,
+              operationStatus: nextWait === undefined ? 'ready' : 'awaiting_approval',
+            },
+          }
+        },
+      } as never,
+      scheduler: {} as never,
+      authorization: {} as never,
+      modelExecution: {} as never,
+      operationExecutor: {} as never,
+      resolver: {
+        async resolve(request: { readonly inputDigest: string }) {
+          return {
+            outcome: 'resolved' as const,
+            value: {
+              capabilityRef: 'cap.form',
+              revision: '1',
+              preparableFields: ['arguments'],
+              confirmationRequired: options.confirmationRequired,
+              requestMapping: { bindingRevision: 'binding-form', normalizedInputDigest: request.inputDigest },
+              evidenceRule: { kind: 'operation-result' as const },
+            },
+          }
+        },
+      } as never,
+    })
+    const result = await app.submitWaitInput(ctx() as never, {
+      runId: 'run_14c' as never,
+      waitId: 'wait_1',
+      inputVersion: 1,
+      values: options.values,
+      submittedBy: 'subject_a',
+      commandId: 'cmd_submit_14c',
+    })
+    app.close()
+    return { result, resolveCalls }
+  }
+
+  it('14c fails closed on resolver-only confirmation and keeps explicit input wait deadline', async () => {
+    const { definition } = projectedTestDefinition()
+    const prepare = async (target: Parameters<typeof prepareProposalCalls>[0]['definitions'][number], confirmationRequired: boolean) => {
+      return prepareProposalCalls({
+        ctx: ctx(),
+        runId: 'run_14c_prepare',
+        inputRevision: 1,
+        proposal: [{ toolCallId: 'call_14c', toolName: 'orders.form', arguments: { id: '7' } }],
+        definitions: [target],
+        resolver: {
+          async resolve(request: { readonly inputDigest: string }) {
+            return {
+              outcome: 'resolved' as const,
+              value: {
+                capabilityRef: 'cap.form',
+                revision: '1',
+                preparableFields: ['arguments'],
+                confirmationRequired,
+                requestMapping: { bindingRevision: 'binding-form', normalizedInputDigest: request.inputDigest },
+                evidenceRule: { kind: 'operation-result' as const },
+              },
+            }
+          },
+        } as never,
+        clock: { now: () => 3_000 },
+        waitDeadline: 50_000,
+      })
+    }
+    expect(await prepare(definition, true)).toEqual({ ok: false, reason: 'invalid-proposal' })
+    const missing = await prepare(definition, false)
+    expect(missing.ok).toBe(true)
+    if (!missing.ok) throw new Error('expected missing input wait')
+    expect(missing.calls[0]!.call.wait?.kind).toBe('input')
+    expect(missing.calls[0]!.call.wait?.deadline).toBe(50_000)
+    expect((await prepare({ ...definition, confirmation: true }, true)).ok).toBe(true)
+  })
+
+  it('14c projected submit honors static or resolver confirmation and rejects missing checker', async () => {
+    const resolverOnly = projectedTestDefinition()
+    const submitted = await runWaitSubmit({
+      definition: resolverOnly.definition,
+      fields: resolverOnly.fields,
+      values: { note: 'x' },
+      confirmationRequired: true,
+    })
+    expect(submitted.result.kind).toBe('ok')
+    if (submitted.result.kind === 'ok') expect(submitted.result.value.operationStatus).toBe('awaiting_approval')
+    expect(submitted.resolveCalls[0]!.nextWait).toMatchObject({
+      kind: 'confirmation',
+      operationId: 'op_1',
+      inputRevision: 1,
+      deadline: 50_000,
+      argsRedacted: { id: '7', note: 'x' },
+    })
+
+    const staticOnly = projectedTestDefinition({ confirmation: true })
+    const keptStatic = await runWaitSubmit({ definition: staticOnly.definition, fields: staticOnly.fields, values: { note: 'x' }, confirmationRequired: false })
+    expect(keptStatic.resolveCalls[0]!.nextWait).toMatchObject({ kind: 'confirmation', operationId: 'op_1', deadline: 50_000 })
+
+    const quietCase = projectedTestDefinition()
+    const quiet = await runWaitSubmit({ definition: quietCase.definition, fields: quietCase.fields, values: { note: 'x' }, confirmationRequired: false })
+    expect(quiet.result.kind).toBe('ok')
+    if (quiet.result.kind === 'ok') expect(quiet.result.value.operationStatus).toBe('ready')
+    expect(quiet.resolveCalls[0]!.nextWait).toBeUndefined()
+
+    const noChecker = projectedTestDefinition({ check: 'none' })
+    const closed = await runWaitSubmit({ definition: noChecker.definition, fields: noChecker.fields, values: { note: 'x' }, confirmationRequired: false })
+    expect(closed.result).toEqual({ kind: 'conflict', code: 'invalid_wait_input' })
+    expect(closed.resolveCalls).toHaveLength(0)
+  })
+
+  it('14c rejects non-string legacy input and projected submit validation errors without persistence', async () => {
+    const legacy = projectedTestDefinition()
+    const legacyNumber = await runWaitSubmit({ definition: legacy.definition, fields: [], values: { note: 123 }, confirmationRequired: false })
+    expect(legacyNumber.result).toEqual({ kind: 'conflict', code: 'invalid_wait_input' })
+    expect(legacyNumber.resolveCalls).toHaveLength(0)
+    const legacyBoolean = await runWaitSubmit({ definition: legacy.definition, fields: [], values: { note: true }, confirmationRequired: false })
+    expect(legacyBoolean.result).toEqual({ kind: 'conflict', code: 'invalid_wait_input' })
+    expect(legacyBoolean.resolveCalls).toHaveLength(0)
+    const rejectCheck = projectedTestDefinition({ check: 'reject-submit' })
+    const projectedReject = await runWaitSubmit({
+      definition: rejectCheck.definition,
+      fields: rejectCheck.fields,
+      values: { note: 'x' },
+      confirmationRequired: false,
+    })
+    expect(projectedReject.result).toEqual({ kind: 'conflict', code: 'invalid_wait_input' })
+    expect(projectedReject.resolveCalls).toHaveLength(0)
+  })
+
   it('15a verification progress keeps checkpoint for unknown and advances determinate results', async () => {
     const now = 1_000
     const baseItem = {

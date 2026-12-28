@@ -1875,7 +1875,9 @@ function recordWait(ctx: LifecycleTxContext, input: RecordWaitInput): RecordWait
     kind: input.kind,
     inputRevision: input.inputRevision,
     deadline: input.approvalDeadline ?? input.now + 30 * 60 * 1000,
-    ...(input.kind === 'input' ? { form: { missing: input.formFields ?? [], fields: [] } } : { summary: String(operation.tool_name), argsRedacted: {} }),
+    ...(input.kind === 'input'
+      ? { form: input.form ?? { missing: input.formFields ?? [], fields: [] } }
+      : { summary: String(operation.tool_name), argsRedacted: {} }),
   }
   insertWaitRow(ctx, {
     runId: input.runId,
@@ -2056,9 +2058,11 @@ function resolveWait(ctx: LifecycleTxContext, input: ResolveWaitInput): ResolveW
     if (waitKind !== 'input') lifecycleFail('invalid-precondition', 'approval wait cannot receive input values')
     const existingArgs = parseExecutionArgs(operation.execution_args)
     const allowedKeys = new Set<string>()
+    let hasProjectedFields = false
     if (typeof wait.form_json === 'string') {
       try {
-        const form = JSON.parse(wait.form_json) as { missing?: unknown }
+        const form = JSON.parse(wait.form_json) as { missing?: unknown; fields?: unknown }
+        hasProjectedFields = Array.isArray(form.fields) && form.fields.length > 0
         if (Array.isArray(form.missing)) {
           for (const field of form.missing) if (typeof field === 'string') allowedKeys.add(field)
         }
@@ -2066,9 +2070,11 @@ function resolveWait(ctx: LifecycleTxContext, input: ResolveWaitInput): ResolveW
         lifecycleFail('storage-failure', 'invalid wait form')
       }
     }
-    const values: Record<string, string> = {}
+    const values: Record<string, string | number | boolean> = Object.create(null) as Record<string, string | number | boolean>
     for (const [key, value] of Object.entries(input.decision.values)) {
-      if (typeof value !== 'string') lifecycleFail('invalid-precondition', 'submitted value must be a string')
+      if (typeof value !== 'string' && !(hasProjectedFields && (typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value))))) {
+        lifecycleFail('invalid-precondition', 'submitted value must be a string')
+      }
       if (key.startsWith('_') || /password|secret|token|authorization|cookie|credential|apikey/i.test(key) || !allowedKeys.has(key)) {
         lifecycleFail('invalid-precondition', 'submitted field is not allowed')
       }

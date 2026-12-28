@@ -19,6 +19,11 @@ interface AbortSignalLike {
   removeEventListener(type: 'abort', listener: () => void): void
 }
 
+export interface LifecycleCheckInputOptions {
+  /** projected-submit: 新投影表单合并提交校验；proposal（缺省）：提案阶段完整参数与缺参判定。 */
+  readonly mode?: 'proposal' | 'projected-submit'
+}
+
 export interface LifecycleToolDefinition {
   readonly toolName: string
   readonly toolKind: string
@@ -30,6 +35,10 @@ export interface LifecycleToolDefinition {
   readonly target?: string
   readonly inputFields?: readonly string[]
   readonly confirmation?: boolean
+  readonly checkInput?: (
+    args: Readonly<Record<string, unknown>>,
+    options?: LifecycleCheckInputOptions
+  ) => { readonly kind: 'valid' | 'invalid' } | { readonly kind: 'missing'; readonly form: NonNullable<LifecycleWaitSpec['form']> }
 }
 
 export interface LifecycleProposedCall {
@@ -152,31 +161,32 @@ export function validateResolution(definition: LifecycleToolDefinition, inputDig
   }
 }
 
-function validateArguments(parameters: Readonly<Record<string, unknown>>, args: Readonly<Record<string, unknown>>): boolean {
+function forbiddenInputKey(key: string): boolean {
+  const normalized = key.replace(/[^a-z0-9]/gi, '').toLowerCase()
+  return (
+    key.startsWith('_') ||
+    normalized.includes('password') ||
+    normalized.includes('secret') ||
+    normalized.includes('token') ||
+    normalized.includes('authorization') ||
+    normalized.includes('cookie') ||
+    normalized.includes('credential') ||
+    normalized.includes('apikey')
+  )
+}
+
+export function validateArguments(parameters: Readonly<Record<string, unknown>>, args: Readonly<Record<string, unknown>>, allowMissing = false): boolean {
   if (typeof args !== 'object' || args === null || Array.isArray(args)) return false
-  const forbiddenKey = (key: string): boolean => {
-    const normalized = key.replace(/[^a-z0-9]/gi, '').toLowerCase()
-    return (
-      key.startsWith('_') ||
-      normalized.includes('password') ||
-      normalized.includes('secret') ||
-      normalized.includes('token') ||
-      normalized.includes('authorization') ||
-      normalized.includes('cookie') ||
-      normalized.includes('credential') ||
-      normalized.includes('apikey')
-    )
-  }
   const containsCredentialValue = (value: unknown): boolean => {
     if (typeof value === 'string') return /^(sk-|Bearer\s)/i.test(value) || /^[A-Za-z0-9+/=]{64,}$/.test(value)
     if (Array.isArray(value)) return value.some(containsCredentialValue)
     if (typeof value === 'object' && value !== null) {
-      return Object.entries(value).some(([key, nested]) => forbiddenKey(key) || containsCredentialValue(nested))
+      return Object.entries(value).some(([key, nested]) => forbiddenInputKey(key) || containsCredentialValue(nested))
     }
     return false
   }
-  if (Object.keys(args).some(forbiddenKey) || containsCredentialValue(args)) return false
-  const required = Array.isArray(parameters.required) ? parameters.required : []
+  if (containsCredentialValue(args)) return false
+  const required = !allowMissing && Array.isArray(parameters.required) ? parameters.required : []
   for (const key of required) {
     if (typeof key === 'string' && !(key in args)) return false
   }
@@ -236,7 +246,14 @@ export async function prepareProposalCalls(input: {
     seen.add(proposed.toolCallId)
     const definition = definitions.get(proposed.toolName)
     if (definition === undefined) return { ok: false, reason: 'invalid-proposal' }
-    if (!validateArguments(definition.parameters, proposed.arguments)) return { ok: false, reason: 'invalid-proposal' }
+    const check = definition.checkInput?.(proposed.arguments)
+    if (
+      check?.kind === 'invalid' ||
+      (check?.kind === 'missing' && check.form.missing.some(forbiddenInputKey)) ||
+      !validateArguments(definition.parameters, proposed.arguments, check?.kind === 'missing')
+    ) {
+      return { ok: false, reason: 'invalid-proposal' }
+    }
     const argsDigest = digestJson({ toolName: definition.toolName, arguments: proposed.arguments })
     type Resolution = Awaited<ReturnType<typeof input.resolver.resolve>>
     let resolution: Resolution
@@ -281,10 +298,24 @@ export async function prepareProposalCalls(input: {
     const validated = validateResolution(definition, argsDigest, resolution.value)
     if (validated === undefined) return { ok: false, reason: 'incompatible' }
     if (!isCurrentSafe(input.ctx)) return { ok: false, reason: 'invalid-proposal' }
+    if (check?.kind === 'missing' && validated.confirmationRequired && definition.confirmation !== true) {
+      // 初次缺参解析已要求确认但静态未承诺：无持久确认下限，创建计划前失败关闭。
+      return { ok: false, reason: 'invalid-proposal' }
+    }
     const operationId = localId('op') as OperationId
     const waitId = localId('wait')
     let wait: LifecycleWaitSpec | null = null
-    if (definition.confirmation === true || validated.confirmationRequired) {
+    if (check?.kind === 'missing') {
+      wait = {
+        waitId,
+        operationId,
+        kind: 'input',
+        inputRevision: input.inputRevision,
+        ...(input.waitDeadline !== undefined ? { deadline: input.waitDeadline } : {}),
+        form: check.form,
+        summary: `${definition.toolName} input`,
+      }
+    } else if (definition.confirmation === true || validated.confirmationRequired) {
       wait = {
         waitId,
         operationId,

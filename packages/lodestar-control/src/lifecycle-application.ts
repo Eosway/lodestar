@@ -13,6 +13,7 @@ import type {
   LifecycleOpenWaitFact,
   LifecyclePendingEvidenceRule,
   LifecycleSubmitPreparation,
+  LifecycleWaitInputValues,
   LifecycleWaitSpec,
   LifecycleRunState,
   ModelContextBody,
@@ -40,6 +41,7 @@ import {
   prepareProposalCalls,
   provableEvidenceRule,
   sameEvidenceRule,
+  validateArguments,
   validateResolution,
   type LifecycleProposedCall,
   type LifecycleToolDefinition,
@@ -130,7 +132,7 @@ export interface LifecycleWaitInputCommand {
   readonly runId: RunId
   readonly waitId: string
   readonly inputVersion: number
-  readonly values: Readonly<Record<string, string>>
+  readonly values: LifecycleWaitInputValues
   readonly submittedBy: string
   readonly commandId: string
 }
@@ -1294,6 +1296,17 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
     if (state.calls.some((call) => call.conclusion === 'unknown')) return
     const definition = deps.definitions.find((entry) => entry.toolName === next.toolName)
     const kind = next.operationStatus === 'awaiting_approval' ? 'confirmation' : 'input'
+    const args = kind === 'input' ? parseWaitArguments(next.executionArgs) : undefined
+    const check = args === undefined ? undefined : definition?.checkInput?.(waitToolArguments(args))
+    const form = check?.kind === 'missing' ? check.form : undefined
+    if (kind === 'input' && definition?.checkInput !== undefined && form === undefined) {
+      const released = await scheduler.release(input.scope, input.runId, state.checkpointRevision, input.owner)
+      if (released.ok) {
+        activeOwners.delete(input.runId)
+        activeOwnerScopes.delete(input.runId)
+      }
+      return
+    }
     const opened = await deps.lifecycle.recordWait({
       scope: input.scope,
       commandId: `handoff_${state.batch.batchId}_${next.ordinal}_${next.operationId}`,
@@ -1303,7 +1316,7 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
       operationId: next.operationId,
       kind,
       inputRevision: next.inputRevision,
-      ...(kind === 'input' ? { formFields: definition?.inputFields ?? [] } : {}),
+      ...(kind === 'input' ? (form === undefined ? { formFields: definition?.inputFields ?? [] } : { form }) : {}),
       now: deps.clock.now(),
     })
     if (closed) return
@@ -2306,10 +2319,34 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
   }
 
   type FirstSubmitEvidence =
-    | { readonly kind: 'ready'; readonly preparation: LifecycleSubmitPreparation }
+    | {
+        readonly kind: 'ready'
+        readonly preparation: LifecycleSubmitPreparation
+        readonly confirmationArgs?: Readonly<Record<string, unknown>>
+        readonly confirmationRequired: boolean
+      }
     | { readonly kind: 'masked'; readonly resource: 'run' | 'wait' }
-    | { readonly kind: 'conflict'; readonly code: 'wait_deadline_expired' | 'wait_state_conflict' }
+    | { readonly kind: 'conflict'; readonly code: 'invalid_wait_input' | 'wait_deadline_expired' | 'wait_state_conflict' }
     | { readonly kind: 'internal' }
+
+  function parseWaitArguments(executionArgs: string | undefined): Record<string, unknown> | undefined {
+    if (executionArgs === undefined) return undefined
+    try {
+      const parsed: unknown = JSON.parse(executionArgs)
+      if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) return parsed as Record<string, unknown>
+    } catch {
+      return undefined
+    }
+    return undefined
+  }
+
+  function waitToolArguments(executionArgs: Record<string, unknown>): Record<string, unknown> {
+    const args = { ...executionArgs }
+    // SQLite keeps the approval target alongside the execution args.
+    delete args._action
+    delete args._target
+    return args
+  }
 
   async function prepareFirstSubmit(
     ctx: TrustedResourceRequest,
@@ -2356,19 +2393,14 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
       return { kind: 'masked', resource: 'run' }
     }
     if (deps.clock.now() >= waitProof.validUntil) return { kind: 'masked', resource: 'wait' }
-    let existingArgs: Record<string, unknown>
-    if (typeof waitingCall.executionArgs !== 'string') return { kind: 'internal' }
-    try {
-      const parsed: unknown = JSON.parse(waitingCall.executionArgs)
-      if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return { kind: 'internal' }
-      existingArgs = parsed as Record<string, unknown>
-    } catch {
-      return { kind: 'internal' }
-    }
+    const existingArgs = parseWaitArguments(waitingCall.executionArgs)
+    if (existingArgs === undefined) return { kind: 'internal' }
     const allowedKeys = new Set<string>()
+    let hasProjectedFields = false
     if (openWait.formJson !== undefined) {
       try {
-        const form = JSON.parse(openWait.formJson) as { missing?: unknown }
+        const form = JSON.parse(openWait.formJson) as { missing?: unknown; fields?: unknown }
+        hasProjectedFields = Array.isArray(form.fields) && form.fields.length > 0
         if (Array.isArray(form.missing)) {
           for (const field of form.missing) if (typeof field === 'string') allowedKeys.add(field)
         }
@@ -2376,15 +2408,30 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
         return { kind: 'internal' }
       }
     }
-    const values: Record<string, string> = {}
+    if (hasProjectedFields && definition.checkInput === undefined) {
+      // 持久事实为非空 fields 却缺 schema checker：新投影分支失败关闭，不退回 fields:[] 旧规则。
+      return { kind: 'conflict', code: 'invalid_wait_input' }
+    }
+    const usesSchema = hasProjectedFields
+    const values: Record<string, string | number | boolean> = Object.create(null) as Record<string, string | number | boolean>
     for (const [key, value] of Object.entries(submit.values)) {
-      if (typeof value !== 'string') return { kind: 'conflict', code: 'wait_state_conflict' }
+      if (typeof value !== 'string' && !(usesSchema && (typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value))))) {
+        return { kind: 'conflict', code: 'invalid_wait_input' }
+      }
       if (key.startsWith('_') || /password|secret|token|authorization|cookie|credential|apikey/i.test(key) || !allowedKeys.has(key)) {
-        return { kind: 'conflict', code: 'wait_state_conflict' }
+        return { kind: 'conflict', code: usesSchema ? 'invalid_wait_input' : 'wait_state_conflict' }
       }
       values[key] = value
     }
-    const mergedJson = JSON.stringify({ ...existingArgs, ...values })
+    const mergedArgs = { ...existingArgs, ...values }
+    const toolArgs = waitToolArguments(mergedArgs)
+    if (
+      usesSchema &&
+      (!validateArguments(definition.parameters, toolArgs) || definition.checkInput?.(toolArgs, { mode: 'projected-submit' }).kind !== 'valid')
+    ) {
+      return { kind: 'conflict', code: 'invalid_wait_input' }
+    }
+    const mergedJson = JSON.stringify(mergedArgs)
     const nextInputDigest = await deps.sha256Hex(mergedJson)
     const nextInputRevision = openWait.inputRevision + 1
     let resolution: Awaited<ReturnType<CapabilityResolver['resolve']>> | typeof ABORTED
@@ -2422,6 +2469,8 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
     if (checkedAt >= openWait.deadline) return { kind: 'conflict', code: 'wait_deadline_expired' }
     return {
       kind: 'ready',
+      confirmationRequired: validated.confirmationRequired,
+      ...(usesSchema ? { confirmationArgs: toolArgs } : {}),
       preparation: {
         runProof: { proofRef: runProof.proofRef as never, validUntil: runProof.validUntil },
         waitProof: { proofRef: waitProof.proofRef as never, validUntil: waitProof.validUntil },
@@ -2484,29 +2533,20 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
         : { kind: 'decision' as const, decision: (command as LifecycleWaitDecisionCommand).decision, inputVersion: command.inputVersion }
     void decisionDigest
     let nextWait: LifecycleWaitSpec | undefined
+    let submitWaitingCall: (typeof state.calls)[number] | undefined
+    let submitDefinition: LifecycleToolDefinition | undefined
+    let submitArgsRedacted: Record<string, unknown> = {}
     if (kind === 'submit' && openWait !== undefined && openWait.kind === 'input') {
-      const waitingCall = state.calls.find((call) => call.operationId === openWait.operationId)
-      const definition = waitingCall === undefined ? undefined : deps.definitions.find((entry) => entry.toolName === waitingCall.toolName)
-      if (waitingCall !== undefined && definition?.confirmation === true) {
-        let argsRedacted: Record<string, unknown> = {}
-        if (typeof waitingCall.executionArgs === 'string') {
-          try {
-            const parsed: unknown = JSON.parse(waitingCall.executionArgs)
-            if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
-              argsRedacted = parsed as Record<string, unknown>
-            }
-          } catch {
-            argsRedacted = {}
+      submitWaitingCall = state.calls.find((call) => call.operationId === openWait.operationId)
+      submitDefinition = submitWaitingCall === undefined ? undefined : deps.definitions.find((entry) => entry.toolName === submitWaitingCall?.toolName)
+      if (submitWaitingCall !== undefined && typeof submitWaitingCall.executionArgs === 'string') {
+        try {
+          const parsed: unknown = JSON.parse(submitWaitingCall.executionArgs)
+          if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+            submitArgsRedacted = parsed as Record<string, unknown>
           }
-        }
-        nextWait = {
-          waitId: localId('wait'),
-          operationId: waitingCall.operationId,
-          kind: 'confirmation',
-          inputRevision: openWait.inputRevision,
-          ...(openWait.deadline === undefined ? {} : { deadline: openWait.deadline }),
-          summary: `${waitingCall.toolName} confirmation`,
-          argsRedacted,
+        } catch {
+          submitArgsRedacted = {}
         }
       }
     }
@@ -2520,6 +2560,20 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
         if (evidence.kind === 'conflict') return { kind: 'conflict', code: evidence.code }
         if (evidence.kind === 'internal') return { kind: 'internal' }
         submitPreparation = evidence.preparation
+        if (submitWaitingCall !== undefined && submitDefinition !== undefined && (submitDefinition.confirmation === true || evidence.confirmationRequired)) {
+          nextWait = {
+            waitId: localId('wait'),
+            operationId: submitWaitingCall.operationId,
+            kind: 'confirmation',
+            inputRevision: openWait.inputRevision,
+            ...(openWait.deadline === undefined ? {} : { deadline: openWait.deadline }),
+            summary: `${submitWaitingCall.toolName} confirmation`,
+            argsRedacted: submitArgsRedacted,
+          }
+          if (evidence.confirmationArgs !== undefined) {
+            nextWait = { ...nextWait, argsRedacted: evidence.confirmationArgs }
+          }
+        }
       }
       resolved = await deps.interaction.resolveWait({
         scope: ctx.scope,

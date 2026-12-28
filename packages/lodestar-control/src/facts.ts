@@ -405,6 +405,7 @@ export interface RecordWaitInput {
   readonly kind: WaitKind
   readonly inputRevision: Revision
   readonly formFields?: readonly string[]
+  readonly form?: LifecycleWaitSpec['form']
   readonly approvalDeadline?: EpochMillis
   readonly now: EpochMillis
   readonly audit?: AuditFact
@@ -419,11 +420,13 @@ export interface RecordWaitResult {
   readonly wakeScheduler: boolean
 }
 
+export type LifecycleWaitInputValues = Readonly<Record<string, string | number | boolean>>
+
 export type WaitDecision =
   | {
       readonly kind: 'submit'
       readonly submissionId: string
-      readonly values: Readonly<Record<string, string>>
+      readonly values: LifecycleWaitInputValues
       readonly submittedBy: SubjectId
     }
   | { readonly kind: 'approve'; readonly submissionId: string; readonly approvedBy: SubjectId }

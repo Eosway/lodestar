@@ -38,6 +38,7 @@ import type {
   EventProjectionRow,
   EventStreamAccess,
   GovernedAdmissionTarget,
+  LifecycleWaitInputValues,
   MissingResource,
   OperationProjectionRow,
   RenamedConversation,
@@ -232,7 +233,7 @@ export interface GovernedHttpLifecycleCommands {
       readonly runId: string
       readonly waitId: string
       readonly inputVersion: number
-      readonly values: Readonly<Record<string, string>>
+      readonly values: LifecycleWaitInputValues
       readonly submittedBy: string
       readonly commandId: string
     }
@@ -1595,9 +1596,11 @@ export function createGovernedResourceEndpoints(deps: GovernedResourceEndpointDe
           throw new WaitServiceError('invalid_wait_input', 400)
         if (typeof obj.values !== 'object' || obj.values === null || Array.isArray(obj.values)) throw new WaitServiceError('invalid_wait_input', 400)
         if (key !== undefined && (key.length === 0 || key.length > 128)) throw new WaitServiceError('invalid_idempotency_key', 400)
-        const values: Record<string, string> = {}
+        const values: Record<string, string | number | boolean> = Object.create(null) as Record<string, string | number | boolean>
         for (const [field, value] of Object.entries(obj.values as Record<string, unknown>)) {
-          if (typeof value !== 'string') throw new WaitServiceError('invalid_wait_input', 400)
+          if (typeof value !== 'string' && typeof value !== 'boolean' && !(typeof value === 'number' && Number.isFinite(value))) {
+            throw new WaitServiceError('invalid_wait_input', 400)
+          }
           values[field] = value
         }
         const commands = caps.lifecycleCommands
@@ -1612,6 +1615,7 @@ export function createGovernedResourceEndpoints(deps: GovernedResourceEndpointDe
         })
         if (result.kind !== 'ok') {
           const failureCode: string = result.kind === 'conflict' ? result.code : ''
+          if (failureCode === 'invalid_wait_input') return waitServiceErrorResult(new WaitServiceError('invalid_wait_input', 400))
           if (result.kind === 'conflict' && (failureCode === 'run_terminal' || failureCode === 'wait_state_conflict')) {
             const waitState = await caps.listRunWaits(trusted, id)
             if (waitState.kind !== 'ok') return governanceFailure(waitState, 'run') as HttpResult<InputSubmissionView, 200 | 201>

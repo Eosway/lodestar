@@ -5,6 +5,7 @@ import type { CompiledCapset, RegisteredTool, ToolRegistry } from '@eosway/lodes
 import { applyMapping, fillPath } from '@eosway/lodestar-runtime'
 
 import { sha256Canonical } from '../outbound/http.js'
+import { projectPublicInputSchema, projectedWaitInputSafe } from '../protocol/public-input-schema.js'
 
 export interface RealCapsetTooling {
   readonly capsetRef: string
@@ -113,7 +114,45 @@ function targetOf(binding: Binding): string {
   return `${binding.request.method} ${binding.request.path}`
 }
 
+function inputChecker(tool: RegisteredTool): LifecycleToolDefinition['checkInput'] {
+  const validate = tool.validateInput
+  if (validate === undefined) return undefined
+  const inputSchema = tool.manifest.inputSchema
+  const properties = tool.manifest.inputSchema.properties
+  return (args, options) => {
+    const result = validate(args)
+    if (result.ok) {
+      if (options?.mode === 'projected-submit' && !projectedWaitInputSafe(inputSchema, args)) return { kind: 'invalid' }
+      return { kind: 'valid' }
+    }
+    if (result.errors.length > 0 || result.missing.length === 0 || !isRecord(properties)) return { kind: 'invalid' }
+    if (!projectedWaitInputSafe(inputSchema, args, result.missing)) return { kind: 'invalid' }
+    const { schema } = projectPublicInputSchema(tool.manifest.inputSchema)
+    const projected = schema.properties
+    if (!isRecord(projected)) return { kind: 'invalid' }
+    const fields: Array<Readonly<Record<string, unknown>>> = []
+    for (const path of result.missing) {
+      const field = Object.hasOwn(projected, path) ? projected[path] : undefined
+      if (
+        path.includes('.') ||
+        !isRecord(field) ||
+        (field.type !== 'string' && field.type !== 'integer' && field.type !== 'number' && field.type !== 'boolean')
+      ) {
+        return { kind: 'invalid' }
+      }
+      fields.push({
+        path,
+        required: true,
+        schema: field,
+        ...(typeof field.title === 'string' ? { label: field.title } : {}),
+      })
+    }
+    return { kind: 'missing', form: { missing: result.missing, fields } }
+  }
+}
+
 function definitionOf(tool: RegisteredTool): LifecycleToolDefinition {
+  const checkInput = inputChecker(tool)
   return {
     toolName: tool.manifest.name,
     toolKind: tool.manifest.kind,
@@ -124,6 +163,7 @@ function definitionOf(tool: RegisteredTool): LifecycleToolDefinition {
     parameters: tool.manifest.inputSchema,
     target: targetOf(tool.binding),
     confirmation: tool.manifest.confirmation?.required === true,
+    ...(checkInput === undefined ? {} : { checkInput }),
   }
 }
 
