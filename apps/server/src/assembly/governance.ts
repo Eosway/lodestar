@@ -463,7 +463,70 @@ export function createGovernedLifecycleRuntime(options: GovernedLifecycleRuntime
   const knownScopes = new Map<string, TrustedScope>()
   const scopeKey = (scope: TrustedScope): string => `${scope.subjectId}\u0000${scope.domainId}`
 
+  const cleanupVerificationBindings = async (): Promise<void> => {
+    if (closed) return
+    const readCleanup = strictLifecycle.readVerificationCleanupFact
+    const collect = runCredentials.verificationCleanupReferences
+    const retire = runCredentials.retireVerificationCleanupReferences
+    if (typeof readCleanup !== 'function' || typeof collect !== 'function' || typeof retire !== 'function') return
+    const references = collect.call(runCredentials)
+    if (references.length === 0) return
+    const groups = new Map<
+      string,
+      {
+        readonly scope: TrustedScope
+        readonly runId: RunId
+        readonly dispatchId: string
+        readonly references: Array<(typeof references)[number]>
+      }
+    >()
+    for (const reference of references) {
+      const key = `${reference.scope.subjectId}\u0000${reference.scope.domainId}\u0000${reference.runId}\u0000${reference.dispatchId}`
+      const existing = groups.get(key)
+      if (existing === undefined) {
+        groups.set(key, {
+          scope: reference.scope,
+          runId: reference.runId,
+          dispatchId: reference.dispatchId,
+          references: [reference],
+        })
+      } else {
+        existing.references.push(reference)
+      }
+    }
+    for (const group of groups.values()) {
+      if (closed) return
+      let result: Awaited<ReturnType<typeof readCleanup>>
+      try {
+        result = await readCleanup.call(strictLifecycle, {
+          scope: group.scope,
+          runId: group.runId,
+          dispatchId: group.dispatchId as never,
+        })
+      } catch {
+        continue
+      }
+      if (closed) return
+      if (!result.ok || result.value === null) continue
+      const fact = result.value
+      const now = clock.now()
+      const terminal =
+        fact.attempts >= fact.maxAttempts ||
+        now >= fact.verificationDeadline ||
+        (fact.callConclusion !== undefined && fact.callConclusion !== 'unknown') ||
+        fact.operationOutcomeKind === 'succeeded' ||
+        fact.operationOutcomeKind === 'failed'
+      if (!terminal) continue
+      try {
+        retire.call(runCredentials, group.scope, group.runId, group.dispatchId as never, group.references)
+      } catch {
+        // Cleanup retirement must not fail the recovery pass.
+      }
+    }
+  }
   const recoverOnce = async (): Promise<void> => {
+    await cleanupVerificationBindings()
+    if (closed) return
     const discovered = await strictLifecycle.listRecoveryScopes()
     if (discovered.ok) {
       for (const scope of discovered.value) {

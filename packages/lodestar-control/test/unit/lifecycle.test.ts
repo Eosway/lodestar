@@ -2042,6 +2042,25 @@ describe('P02-30 lifecycle control helpers', () => {
           async readLifecycleRunState() {
             return { ok: true as const, value: cancelledState }
           },
+          async readVerificationCleanupFact(input: { readonly scope: TrustedScope; readonly runId: string; readonly dispatchId: string }) {
+            if (input.runId !== item.runId || input.dispatchId !== item.dispatchId) return { ok: true as const, value: null }
+            return {
+              ok: true as const,
+              value: {
+                dispatchId: item.dispatchId,
+                runId: item.runId,
+                operationId: item.operationId,
+                verificationRevision: item.verificationRevision,
+                readCapabilityRef: item.readCapabilityRef,
+                boundReadTarget: item.boundReadTarget,
+                maxAttempts: item.maxAttempts,
+                attempts: item.attempts,
+                verificationDeadline: item.verificationDeadline,
+                callConclusion: 'unknown',
+                operationOutcomeKind: 'unknown',
+              },
+            }
+          },
           async claimVerificationAttempt(input: {
             scope: TrustedScope
             operationId: string
@@ -2455,6 +2474,25 @@ describe('P02-30 lifecycle control helpers', () => {
                 admissionSequence: 1,
                 openWaits: [],
                 calls: [{ toolCallId: 'call_1', operationId: 'op_1', conclusion: 'unknown' }],
+              },
+            }
+          },
+          async readVerificationCleanupFact(input: { readonly scope: TrustedScope; readonly runId: string; readonly dispatchId: string }) {
+            if (input.runId !== item.runId || input.dispatchId !== item.dispatchId) return { ok: true as const, value: null }
+            return {
+              ok: true as const,
+              value: {
+                dispatchId: item.dispatchId,
+                runId: item.runId,
+                operationId: item.operationId,
+                verificationRevision: item.verificationRevision,
+                readCapabilityRef: item.readCapabilityRef,
+                boundReadTarget: item.boundReadTarget,
+                maxAttempts: item.maxAttempts,
+                attempts: item.attempts,
+                verificationDeadline: item.verificationDeadline,
+                callConclusion: 'unknown',
+                operationOutcomeKind: 'unknown',
               },
             }
           },
@@ -5599,6 +5637,254 @@ describe('P02-30 lifecycle control helpers', () => {
       expect(harness.state.owner, variant.name).toBeDefined()
       harness.app.close()
     }
+  })
+  it('P02-50 verification cleanup classifies authoritative claim/record facts with attempt and dispatch targets', async () => {
+    const now = 1_000
+    const baseItem = {
+      dispatchId: 'dispatch_cleanup',
+      runId: 'run_1',
+      operationId: 'op_1',
+      inputRevision: 1,
+      capabilityRevision: '1',
+      bindingRevision: 'b',
+      verificationRevision: 'verify-1',
+      boundReadTarget: 'orders/7',
+      readCapabilityRef: 'cap.read',
+      maxAttempts: 3,
+      attempts: 0,
+      verificationDeadline: 10_000,
+      conclusion: 'unknown',
+    }
+    type DiscardCall = {
+      readonly scope: TrustedScope
+      readonly runId: string
+      readonly dispatchId: string
+      readonly target: import('../../src/index.js').BusinessAttemptBindingDiscard | undefined
+    }
+    const runCase = async (options: {
+      readonly item?: Partial<typeof baseItem>
+      readonly claimFailure?: { readonly kind: string; readonly message: string }
+      readonly attemptNumber?: number
+      readonly recordFailure?: { readonly kind: string; readonly message: string }
+      readonly readThrows?: boolean
+      readonly cleanupLookup?: 'failure' | 'nonterminal' | 'terminal'
+    }) => {
+      const discards: DiscardCall[] = []
+      const item = { ...baseItem, ...(options.item ?? {}) }
+      const app = createLifecycleApplication({
+        sha256Hex,
+        businessAttemptBindings: {
+          async acquire() {
+            return { kind: 'ready' as const, handle: 'hnd-cleanup' as never, release() {} }
+          },
+          release() {},
+          discardVerification(
+            scopeArg: TrustedScope,
+            runIdArg: string,
+            dispatchIdArg: string,
+            target?: import('../../src/index.js').BusinessAttemptBindingDiscard
+          ) {
+            discards.push({ scope: scopeArg, runId: runIdArg, dispatchId: dispatchIdArg, target })
+          },
+        },
+        instanceId: 'inst_cleanup',
+        definitions: [],
+        clock: { now: () => now },
+        authority: {
+          async authorize(request) {
+            return granted(request, { validUntil: now + 5_000 })
+          },
+        },
+        lifecycle: {
+          async readRecoveryPage() {
+            return { ok: true as const, value: { runs: [], nextAfterRunId: null } }
+          },
+          async readPendingVerificationPage(input: { afterDispatchId?: string }) {
+            return { ok: true as const, value: input.afterDispatchId === undefined ? [item] : [] }
+          },
+          async readLifecycleRunState() {
+            return {
+              ok: true as const,
+              value: {
+                runId: 'run_1',
+                conversationId: 'conv_1',
+                scope,
+                status: 'cancelled',
+                checkpointRevision: 4,
+                eventSequence: 3,
+                admissionSequence: 1,
+                owner: undefined,
+                openWaits: [],
+                calls: [{ toolCallId: 'call_1', operationId: 'op_1', resultRef: 'audit_1', conclusion: 'unknown', verifiedLate: false }],
+              },
+            }
+          },
+          ...(options.cleanupLookup === undefined
+            ? {}
+            : {
+                async readVerificationCleanupFact() {
+                  if (options.cleanupLookup === 'failure') {
+                    return {
+                      ok: false as const,
+                      failure: { kind: 'storage-failure', message: 'synthetic cleanup lookup failure' },
+                    }
+                  }
+                  return {
+                    ok: true as const,
+                    value: {
+                      dispatchId: item.dispatchId,
+                      runId: item.runId,
+                      operationId: item.operationId,
+                      verificationRevision: item.verificationRevision,
+                      readCapabilityRef: item.readCapabilityRef,
+                      boundReadTarget: item.boundReadTarget,
+                      maxAttempts: item.maxAttempts,
+                      attempts: options.cleanupLookup === 'terminal' ? item.maxAttempts : 0,
+                      verificationDeadline: options.cleanupLookup === 'terminal' ? item.verificationDeadline : 10_000,
+                      callConclusion: 'unknown',
+                      operationOutcomeKind: 'unknown',
+                    },
+                  }
+                },
+              }),
+          async claimVerificationAttempt(input: { permissionValidUntil: number; deadline: number; now: number }) {
+            if (options.claimFailure !== undefined) return { ok: false as const, failure: options.claimFailure }
+            return {
+              ok: true as const,
+              value: {
+                attempt: {
+                  attemptId: 'attempt_cleanup',
+                  scope,
+                  operationId: 'op_1',
+                  dispatchId: 'dispatch_cleanup',
+                  verificationRevision: 'verify-1',
+                  attemptNumber: options.attemptNumber ?? item.attempts + 1,
+                  boundReadTarget: 'orders/7',
+                  permissionRef: 'proof-1',
+                  deadline: input.deadline,
+                  permissionValidUntil: input.permissionValidUntil,
+                  claimedAt: input.now,
+                },
+                receipt: {},
+              },
+            }
+          },
+          async recordVerificationEvidence(input: { conclusion: string; matchedOperation: boolean }) {
+            if (options.recordFailure !== undefined) return { ok: false as const, failure: options.recordFailure }
+            return {
+              ok: true as const,
+              value: { operation: { conclusion: input.matchedOperation ? input.conclusion : 'unknown' } },
+            }
+          },
+        } as never,
+        boundRead: {
+          async readBound(request: {
+            readonly payloadDigest: string
+            readonly originalOperationId: string
+            readonly permission: { readonly attemptId: string; readonly dispatchId?: string; readonly target: string }
+          }) {
+            if (options.readThrows === true) throw new Error('bound read failed')
+            return {
+              requestDigest: request.payloadDigest,
+              attemptId: request.permission.attemptId,
+              receivedAt: now,
+              responseDigest: 'f'.repeat(64),
+              evidenceRef: 'ev-cleanup',
+              attribution: {
+                operationId: request.originalOperationId,
+                dispatchId: request.permission.dispatchId ?? 'dispatch_cleanup',
+                target: request.permission.target,
+                requestDigest: request.payloadDigest,
+                serialNumber: 'sn-2',
+                priorSerialNumber: 'sn-1',
+              },
+            }
+          },
+        },
+        scheduler: {} as never,
+        interaction: {} as never,
+        authorization: { closeRunContexts() {} } as never,
+        modelExecution: {} as never,
+        operationExecutor: {} as never,
+        resolver: unexpectedResolver,
+      })
+      await app.driveFromRecovery(scope)
+      app.close()
+      return discards
+    }
+    expect(await runCase({ claimFailure: { kind: 'invalid-precondition', message: 'verification budget exhausted' } })).toEqual([
+      {
+        scope,
+        runId: 'run_1',
+        dispatchId: 'dispatch_cleanup',
+        target: { attemptId: 'verify_dispatch_cleanup_1', handle: 'hnd-cleanup', terminateDispatch: true },
+      },
+    ])
+    expect(await runCase({ claimFailure: { kind: 'invalid-precondition', message: 'call already has a determinate conclusion' } })).toHaveLength(1)
+    expect(await runCase({ claimFailure: { kind: 'invalid-precondition', message: 'operation result already determined' } })).toHaveLength(1)
+    expect(await runCase({ claimFailure: { kind: 'invalid-precondition', message: 'verification plan mismatch' } })).toEqual([])
+    expect(await runCase({ claimFailure: { kind: 'deadline-expired', message: 'verification permission expired' } })).toEqual([])
+    expect(await runCase({ claimFailure: { kind: 'deadline-expired', message: 'verification plan expired' } })).toEqual([
+      {
+        scope,
+        runId: 'run_1',
+        dispatchId: 'dispatch_cleanup',
+        target: { attemptId: 'verify_dispatch_cleanup_1', handle: 'hnd-cleanup', terminateDispatch: true },
+      },
+    ])
+    expect(await runCase({ claimFailure: { kind: 'not-found', message: 'dispatch not found' } })).toEqual([
+      { scope, runId: 'run_1', dispatchId: 'dispatch_cleanup', target: { attemptId: 'verify_dispatch_cleanup_1', handle: 'hnd-cleanup' } },
+    ])
+    expect(await runCase({ recordFailure: { kind: 'conflict', message: 'concurrent verification record' } })).toEqual([])
+    expect(await runCase({ recordFailure: { kind: 'conflict', message: 'verification evidence conflicts with recorded attempt' } })).toEqual([])
+    expect(await runCase({ readThrows: true })).toEqual([])
+    expect(await runCase({ item: { verificationDeadline: 500 } })).toEqual([])
+    expect(await runCase({ item: { verificationDeadline: 500 }, cleanupLookup: 'failure' })).toEqual([])
+    expect(await runCase({ item: { verificationDeadline: 500 }, cleanupLookup: 'nonterminal' })).toEqual([])
+    expect(
+      await runCase({
+        recordFailure: { kind: 'conflict', message: 'concurrent verification record' },
+        cleanupLookup: 'nonterminal',
+      })
+    ).toEqual([])
+    expect(
+      await runCase({
+        recordFailure: { kind: 'conflict', message: 'concurrent verification record' },
+        cleanupLookup: 'terminal',
+      })
+    ).toEqual([
+      {
+        scope,
+        runId: 'run_1',
+        dispatchId: 'dispatch_cleanup',
+        target: { attemptId: 'verify_dispatch_cleanup_1', handle: 'hnd-cleanup', terminateDispatch: true },
+      },
+    ])
+    expect(await runCase({ recordFailure: { kind: 'conflict', message: 'call already has a determinate result' } })).toEqual([
+      {
+        scope,
+        runId: 'run_1',
+        dispatchId: 'dispatch_cleanup',
+        target: { attemptId: 'verify_dispatch_cleanup_1', handle: 'hnd-cleanup', terminateDispatch: true },
+      },
+    ])
+    expect(await runCase({ recordFailure: { kind: 'conflict', message: 'operation result is already determined' } })).toHaveLength(1)
+    expect(await runCase({ item: { maxAttempts: 1, attempts: 0 }, recordFailure: { kind: 'conflict', message: 'concurrent verification record' } })).toEqual([
+      {
+        scope,
+        runId: 'run_1',
+        dispatchId: 'dispatch_cleanup',
+        target: { attemptId: 'verify_dispatch_cleanup_1', handle: 'hnd-cleanup', terminateDispatch: true },
+      },
+    ])
+    expect(await runCase({ item: { maxAttempts: 1, attempts: 0 } })).toEqual([
+      {
+        scope,
+        runId: 'run_1',
+        dispatchId: 'dispatch_cleanup',
+        target: { attemptId: 'verify_dispatch_cleanup_1', handle: 'hnd-cleanup', terminateDispatch: true },
+      },
+    ])
   })
 })
 

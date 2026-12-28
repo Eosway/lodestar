@@ -308,10 +308,16 @@ export type BusinessAttemptBindingResult =
   | { readonly kind: 'deferred'; readonly reason: 'credential-unavailable' }
   | { readonly kind: 'ready'; readonly handle: BusinessAttemptBindingHandle; readonly release: () => void }
 
+export interface BusinessAttemptBindingDiscard {
+  readonly attemptId?: AttemptId
+  readonly handle?: BusinessAttemptBindingHandle
+  readonly terminateDispatch?: boolean
+}
+
 export interface BusinessAttemptBindingPort {
   acquire(request: BusinessAttemptBindingRequest): Promise<BusinessAttemptBindingResult>
   release(handle: BusinessAttemptBindingHandle): void
-  discardVerification?(scope: TrustedScope, runId: RunId, dispatchId: DispatchId): void
+  discardVerification?(scope: TrustedScope, runId: RunId, dispatchId: DispatchId, discard?: BusinessAttemptBindingDiscard): void
 }
 
 export class ControlConfigurationError extends Error {

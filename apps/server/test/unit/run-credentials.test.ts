@@ -371,4 +371,159 @@ describe('B1 RunCredentialBindings terminal retention and evidence gaps', () => 
     expect(bindings.terminalVerifyCount()).toBe(0)
     expect(bindings.currentCount()).toBe(0)
   })
+  it('late old-attempt cleanup preserves a rotated token in-flight handle, grant, and suppression across a barrier', async () => {
+    const bindings = createRunCredentialBindings()
+    bindings.bind(scope, runId, secret)
+    const old = await bindings.acquire({ scope, runId, purpose: 'bound-read', attemptId: 'verify-old' as never, dispatchId: dispatch })
+    expect(old.kind).toBe('ready')
+    if (old.kind !== 'ready') throw new Error('expected old ready')
+    const oldHandle = old.handle
+    old.release()
+    bindings.recordRejection({ scope, runId, purpose: 'bound-read', attemptId: 'verify-old', dispatchId: dispatch as never, authorization: secret })
+    bindings.onRunTerminal(scope, runId, 'failed', [dispatch])
+    expect(bindings.terminalVerifyCount()).toBe(1)
+    bindings.bind(scope, runId, 'Bearer rotated-late-token')
+    const fresh = await bindings.acquire({ scope, runId, purpose: 'bound-read', attemptId: 'verify-new' as never, dispatchId: dispatch })
+    expect(fresh.kind).toBe('ready')
+    if (fresh.kind !== 'ready') throw new Error('expected fresh ready')
+    bindings.recordRejection({
+      scope,
+      runId,
+      purpose: 'bound-read',
+      attemptId: 'verify-new',
+      dispatchId: dispatch as never,
+      authorization: 'Bearer rotated-late-token',
+    })
+    const suppressionsBefore = bindings.suppressionCount()
+    let releaseBarrier!: () => void
+    const barrier = new Promise<void>((resolve) => {
+      releaseBarrier = resolve
+    })
+    const oldCleanup = barrier.then(() =>
+      bindings.discardVerification(scope, runId, dispatch as never, { attemptId: 'verify-old' as never, handle: oldHandle })
+    )
+    releaseBarrier()
+    await oldCleanup
+    expect(bindings.activeHandleCount()).toBe(1)
+    expect(bindings.terminalVerifyCount()).toBe(1)
+    expect(bindings.suppressionCount()).toBe(suppressionsBefore - 1)
+    expect(
+      bindings.isSuppressed({
+        scope,
+        runId,
+        purpose: 'bound-read',
+        dispatchId: dispatch as never,
+        authorization: 'Bearer rotated-late-token',
+      })
+    ).toBe(true)
+    fresh.release()
+    expect(bindings.activeHandleCount()).toBe(0)
+    expect(
+      await bindings.acquire({
+        scope,
+        runId,
+        purpose: 'bound-read',
+        attemptId: 'verify-new-2' as never,
+        dispatchId: dispatch,
+      })
+    ).toEqual({ kind: 'deferred', reason: 'credential-unavailable' })
+    bindings.bind(scope, runId, 'Bearer third-token')
+    const afterRelease = await bindings.acquire({
+      scope,
+      runId,
+      purpose: 'bound-read',
+      attemptId: 'verify-new-3' as never,
+      dispatchId: dispatch,
+    })
+    expect(afterRelease.kind).toBe('ready')
+    if (afterRelease.kind === 'ready') afterRelease.release()
+  })
+
+  it('dispatch-level retirement clears grant and suppressions but leaves an in-flight handle releasable in order', async () => {
+    const bindings = createRunCredentialBindings()
+    bindings.bind(scope, runId, secret)
+    bindings.onRunTerminal(scope, runId, 'failed', [dispatch])
+    const active = await bindings.acquire({ scope, runId, purpose: 'bound-read', attemptId: 'verify-inflight' as never, dispatchId: dispatch })
+    expect(active.kind).toBe('ready')
+    if (active.kind !== 'ready') throw new Error('expected active ready')
+    bindings.recordRejection({
+      scope,
+      runId,
+      purpose: 'bound-read',
+      attemptId: 'verify-inflight',
+      dispatchId: dispatch as never,
+      authorization: secret,
+    })
+    expect(bindings.terminalVerifyCount()).toBe(1)
+    expect(bindings.suppressionCount()).toBe(1)
+    expect(bindings.activeHandleCount()).toBe(1)
+    bindings.discardVerification(scope, runId, dispatch as never, { terminateDispatch: true })
+    expect(bindings.terminalVerifyCount()).toBe(0)
+    expect(bindings.suppressionCount()).toBe(0)
+    expect(bindings.activeHandleCount()).toBe(1)
+    expect(
+      await bindings.acquire({
+        scope,
+        runId,
+        purpose: 'bound-read',
+        attemptId: 'verify-after-retire' as never,
+        dispatchId: dispatch,
+      })
+    ).toEqual({ kind: 'deferred', reason: 'credential-unavailable' })
+    active.release()
+    expect(bindings.activeHandleCount()).toBe(0)
+    expect(
+      await bindings.acquire({
+        scope,
+        runId,
+        purpose: 'bound-read',
+        attemptId: 'verify-after-release' as never,
+        dispatchId: dispatch,
+      })
+    ).toEqual({ kind: 'deferred', reason: 'credential-unavailable' })
+  })
+
+  it('captured cleanup references do not retire a rotated grant, handle, or suppression created while a lookup was in flight', async () => {
+    const bindings = createRunCredentialBindings()
+    bindings.bind(scope, runId, secret)
+    bindings.onRunTerminal(scope, runId, 'failed', [dispatch])
+    const captured = bindings.verificationCleanupReferences()
+    expect(captured).toHaveLength(1)
+    bindings.bind(scope, runId, 'Bearer rotation-after-capture')
+    bindings.onRunTerminal(scope, runId, 'failed', [dispatch])
+    const fresh = await bindings.acquire({ scope, runId, purpose: 'bound-read', attemptId: 'verify-after-capture' as never, dispatchId: dispatch })
+    expect(fresh.kind).toBe('ready')
+    if (fresh.kind !== 'ready') throw new Error('expected fresh ready')
+    bindings.recordRejection({
+      scope,
+      runId,
+      purpose: 'bound-read',
+      attemptId: 'verify-after-capture',
+      dispatchId: dispatch as never,
+      authorization: 'Bearer rotation-after-capture',
+    })
+    expect(bindings.terminalVerifyCount()).toBe(1)
+    expect(bindings.suppressionCount()).toBe(1)
+    expect(bindings.activeHandleCount()).toBe(1)
+    const retired = bindings.retireVerificationCleanupReferences(scope, runId, dispatch as never, captured)
+    expect(retired).toBe(false)
+    expect(bindings.terminalVerifyCount()).toBe(1)
+    expect(bindings.suppressionCount()).toBe(1)
+    expect(bindings.activeHandleCount()).toBe(1)
+    expect(
+      await bindings.acquire({
+        scope,
+        runId,
+        purpose: 'bound-read',
+        attemptId: 'verify-new-attempt' as never,
+        dispatchId: dispatch,
+      })
+    ).toEqual({ kind: 'deferred', reason: 'credential-unavailable' })
+    fresh.release()
+    expect(bindings.activeHandleCount()).toBe(0)
+    bindings.bind(scope, runId, 'Bearer ordinary-current-after-capture')
+    expect(bindings.currentCount()).toBe(1)
+    bindings.discardVerification(scope, runId, dispatch as never, { terminateDispatch: true })
+    expect(bindings.currentCount()).toBe(1)
+  })
 })

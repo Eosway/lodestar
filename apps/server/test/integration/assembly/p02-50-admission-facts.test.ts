@@ -184,6 +184,13 @@ describe('P02-50 admission facts over the governed entry', () => {
     expect(created.status).toBe(202)
     const first = (await created.json()) as { readonly runId: string; readonly replayed?: boolean }
     expect(first.replayed).not.toBe(true)
+    const replay = await fetch(`${address}/runs`, {
+      method: 'POST',
+      headers: { ...identityHeaders, 'idempotency-key': 'p02-50-adm-committed' },
+      body: JSON.stringify({ input: 'admission input' }),
+    })
+    expect(replay.status).toBe(202)
+    expect(await replay.json()).toMatchObject({ runId: first.runId, replayed: true })
     expect(bindSpy).toHaveBeenCalledTimes(1)
     expect(controlCalls.requestWake).toBe(1)
     expect(controlCalls.releaseAdmissionGate).toBeGreaterThanOrEqual(1)
@@ -197,15 +204,16 @@ describe('P02-50 admission facts over the governed entry', () => {
     })
     expect(started.credentials.currentCount()).toBe(0)
     expect(started.credentials.terminalVerifyCount()).toBe(0)
+    expect(model.requests).toHaveLength(1)
     for (const key of Object.keys(controlCalls) as Array<keyof typeof controlCalls>) controlCalls[key] = 0
     bindSpy.mockClear()
-    const replay = await fetch(`${address}/runs`, {
+    const completedReplay = await fetch(`${address}/runs`, {
       method: 'POST',
       headers: { ...identityHeaders, 'idempotency-key': 'p02-50-adm-committed' },
       body: JSON.stringify({ input: 'admission input' }),
     })
-    expect(replay.status).toBe(202)
-    expect(await replay.json()).toMatchObject({ runId: first.runId, replayed: true })
+    expect(completedReplay.status).toBe(202)
+    expect(await completedReplay.json()).toMatchObject({ runId: first.runId, replayed: true })
     expect(bindSpy).not.toHaveBeenCalled()
     expect(controlCalls.requestWake).toBe(0)
     expect(controlCalls.drive).toBe(0)

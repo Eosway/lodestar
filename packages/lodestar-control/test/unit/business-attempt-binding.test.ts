@@ -130,6 +130,22 @@ describe('B1 business attempt binding port', () => {
     expect(summary).toMatchObject({ executed: 0, deferred: true })
   })
 
+  it('throws an explicit configuration error when the lifecycle marker exists but no port was injected', async () => {
+    const lifecycle: Record<PropertyKey, unknown> = {
+      [Symbol.for('lodestar.control.businessAttemptBindings')]: null,
+      async beginCallExecution() {
+        return { ok: true as const, value: undefined }
+      },
+      async recordOrdinaryResult() {
+        return { ok: true as const, value: undefined }
+      },
+    }
+    await expect(executeLifecycleCalls(input({ lifecycle }) as never)).rejects.toMatchObject({
+      name: 'ControlConfigurationError',
+      code: 'business_attempt_binding_port_required',
+    })
+  })
+
   it('fails closed with the typed configuration error for a frozen adapter without a binding port and does no business work', async () => {
     const executor = { execute: vi.fn() }
     const beginCallExecution = vi.fn(async () => ({ ok: true as const, value: undefined }))

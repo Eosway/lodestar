@@ -17,6 +17,11 @@ import { composeGoverned } from '../../../src/assembly/compose.js'
 import { readSettings } from '../../../src/assembly/settings.js'
 import { createRunCredentialBindings } from '../../../src/assembly/run-credentials.js'
 
+const verificationInjection = vi.hoisted(() => ({
+  recordFailures: [] as Array<{ readonly kind: string; readonly message: string }>,
+  cleanupFactFailures: [] as Array<{ readonly kind: string; readonly message: string }>,
+}))
+
 const controlCalls = vi.hoisted(() => ({
   registerAdmissionGate: 0,
   releaseAdmissionGate: 0,
@@ -35,6 +40,28 @@ vi.mock('@eosway/lodestar-control', async (importOriginal) => {
   return {
     ...actual,
     createLifecycleApplication(deps: Parameters<typeof actual.createLifecycleApplication>[0]) {
+      const lifecycle = deps.lifecycle as unknown as {
+        recordVerificationEvidence?: (...args: unknown[]) => Promise<unknown>
+      }
+      if (typeof lifecycle.recordVerificationEvidence === 'function') {
+        const original = lifecycle.recordVerificationEvidence
+        lifecycle.recordVerificationEvidence = async (...args: unknown[]) => {
+          const failure = verificationInjection.recordFailures.shift()
+          if (failure !== undefined) return { ok: false as const, failure }
+          return original.apply(lifecycle, args)
+        }
+      }
+      const cleanupLifecycle = deps.lifecycle as unknown as {
+        readVerificationCleanupFact?: (...args: unknown[]) => Promise<unknown>
+      }
+      if (typeof cleanupLifecycle.readVerificationCleanupFact === 'function') {
+        const originalCleanup = cleanupLifecycle.readVerificationCleanupFact
+        cleanupLifecycle.readVerificationCleanupFact = async (...args: unknown[]) => {
+          const failure = verificationInjection.cleanupFactFailures.shift()
+          if (failure !== undefined) return { ok: false as const, failure }
+          return originalCleanup.apply(cleanupLifecycle, args)
+        }
+      }
       const app = actual.createLifecycleApplication(deps) as unknown as Record<string, unknown>
       for (const name of [
         'registerAdmissionGate',
@@ -66,6 +93,8 @@ const servers: Server[] = []
 const startedServers: Array<Awaited<ReturnType<typeof startGovernedServer>>> = []
 beforeEach(() => {
   for (const key of Object.keys(controlCalls) as Array<keyof typeof controlCalls>) controlCalls[key] = 0
+  verificationInjection.recordFailures.length = 0
+  verificationInjection.cleanupFactFailures.length = 0
 })
 afterEach(async () => {
   while (startedServers.length > 0) await startedServers.pop()!.close()
@@ -288,10 +317,14 @@ async function startBackendServer(
   options: {
     readonly dropFirstPost?: boolean
     readonly getGate?: { readonly entered: () => void; readonly release: Promise<void> }
+    readonly getResponse?: (
+      index: number
+    ) => { readonly status: number; readonly body?: unknown } | Promise<{ readonly status: number; readonly body?: unknown }>
   } = {}
 ): Promise<{ readonly url: string; readonly requests: Array<{ readonly method: string; readonly url: string }> }> {
   const requests: Array<{ readonly method: string; readonly url: string }> = []
   let postDropped = false
+  let getCount = 0
   const server = createServer(async (request: IncomingMessage, response: ServerResponse) => {
     requests.push({ method: request.method ?? '', url: request.url ?? '' })
     const url = new URL(request.url ?? '/', 'http://127.0.0.1')
@@ -299,6 +332,13 @@ async function startBackendServer(
       if (options.getGate !== undefined) {
         options.getGate.entered()
         await options.getGate.release
+      }
+      if (options.getResponse !== undefined) {
+        const reply = await options.getResponse(getCount)
+        getCount += 1
+        response.writeHead(reply.status, { 'content-type': 'application/json' })
+        response.end(JSON.stringify(reply.body ?? {}))
+        return
       }
       const sn = url.searchParams.get('sn') ?? 'SN-50'
       response.writeHead(200, { 'content-type': 'application/json' })
@@ -505,6 +545,135 @@ function capsetWithReadTimeout(dir: string, timeoutMs: number): void {
   const manifest = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>
   manifest.timeoutMs = timeoutMs
   writeFileSync(file, JSON.stringify(manifest), 'utf8')
+}
+
+function markRunDeterminateForCleanup(databasePath: string, runId: string): void {
+  const db = new DatabaseSync(databasePath)
+  try {
+    const dispatch = db.prepare('SELECT operation_id FROM runtime_lifecycle_dispatches WHERE run_id = ? LIMIT 1').get(runId) as
+      { readonly operation_id?: string } | undefined
+    if (dispatch?.operation_id === undefined) throw new Error('dispatch not found')
+    db.prepare("UPDATE runtime_lifecycle_calls SET conclusion = 'succeeded' WHERE run_id = ? AND operation_id = ?").run(runId, dispatch.operation_id)
+    db.prepare("UPDATE runtime_operations SET status = 'succeeded', outcome_kind = 'succeeded' WHERE id = ? AND run_id = ?").run(dispatch.operation_id, runId)
+  } finally {
+    db.close()
+  }
+}
+
+async function resumeVerification(address: string, runId: string, key: string, token?: string): Promise<void> {
+  const response = await fetch(`${address}/runs/${runId}/reauthorize`, {
+    method: 'POST',
+    headers: {
+      ...headers,
+      ...(token === undefined ? {} : { authorization: token }),
+      'idempotency-key': key,
+    },
+    body: JSON.stringify({ kind: 'resume-credentials' }),
+  })
+  expect(response.status).toBe(202)
+}
+
+async function readCleanupPersistenceProof(
+  databasePath: string,
+  runId: string
+): Promise<{
+  readonly page: readonly unknown[]
+  readonly cleanupFact: { readonly attempts: number; readonly callConclusion?: string; readonly operationOutcomeKind?: string } | null
+}> {
+  const db = new DatabaseSync(databasePath, { readOnly: true })
+  let subjectId: string
+  let domainId: string
+  let dispatchId: string
+  try {
+    const admission = db.prepare('SELECT subject_id AS subjectId, domain_id AS domainId FROM runtime_governance_run_admissions WHERE run_id = ?').get(runId) as
+      { readonly subjectId?: string; readonly domainId?: string } | undefined
+    const dispatch = db.prepare('SELECT dispatch_id FROM runtime_lifecycle_dispatches WHERE run_id = ? LIMIT 1').get(runId) as
+      { readonly dispatch_id?: string } | undefined
+    if (admission?.subjectId === undefined || admission.domainId === undefined || dispatch?.dispatch_id === undefined) {
+      throw new Error('cleanup proof scope missing')
+    }
+    subjectId = admission.subjectId
+    domainId = admission.domainId
+    dispatchId = dispatch.dispatch_id
+  } finally {
+    db.close()
+  }
+  const store = openLifecycleGovernedSqliteStore(databasePath)
+  try {
+    const scope = { subjectId: subjectId as never, domainId: domainId as never }
+    const page = await store.lifecycle.readPendingVerificationPage({ scope })
+    if (!page.ok) throw new Error('normal page read failed')
+    const fact = await store.lifecycle.readVerificationCleanupFact?.({
+      scope,
+      runId: runId as never,
+      dispatchId: dispatchId as never,
+    })
+    const wrongScope = await store.lifecycle.readVerificationCleanupFact?.({
+      scope: { subjectId: 'other-subject' as never, domainId: 'other-domain' as never },
+      runId: runId as never,
+      dispatchId: dispatchId as never,
+    })
+    const wrongRun = await store.lifecycle.readVerificationCleanupFact?.({
+      scope,
+      runId: 'run_other' as never,
+      dispatchId: dispatchId as never,
+    })
+    expect(wrongScope === undefined || (wrongScope.ok && wrongScope.value === null)).toBe(true)
+    expect(wrongRun === undefined || (wrongRun.ok && wrongRun.value === null)).toBe(true)
+    return {
+      page: page.value,
+      cleanupFact: fact !== undefined && fact.ok ? fact.value : null,
+    }
+  } finally {
+    store.close()
+  }
+}
+
+async function startCanceledUnknownRun(address: string, databasePath: string, prefix: string): Promise<string> {
+  const created = await fetch(`${address}/runs`, {
+    method: 'POST',
+    headers: { ...headers, 'idempotency-key': `${prefix}-create` },
+    body: JSON.stringify({ input: 'cleanup verification' }),
+  })
+  expect(created.status).toBe(202)
+  const { runId } = (await created.json()) as { readonly runId: string }
+  let waitId: string | undefined
+  await waitUntil(async () => {
+    const response = await fetch(`${address}/runs/${runId}/waits`, { headers })
+    if (response.status !== 200) return false
+    const body = (await response.json()) as { readonly waits?: readonly { readonly id?: string; readonly kind?: string }[] }
+    waitId = body.waits?.find((candidate) => candidate.kind === 'approval')?.id
+    return waitId !== undefined
+  })
+  const decided = await fetch(`${address}/runs/${runId}/waits/${waitId}/decision`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ decision: 'approve' }),
+  })
+  expect([200, 201]).toContain(decided.status)
+  await waitUntil(async () => {
+    const db = new DatabaseSync(databasePath, { readOnly: true })
+    try {
+      const row = db.prepare("SELECT COUNT(*) AS count FROM runtime_operations WHERE run_id = ? AND outcome_kind = 'unknown'").get(runId) as {
+        readonly count?: number
+      }
+      return Number(row.count ?? 0) >= 1
+    } finally {
+      db.close()
+    }
+  })
+  const cancelled = await fetch(`${address}/runs/${runId}/cancel`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({}),
+  })
+  expect(cancelled.status).toBe(202)
+  await waitUntil(async () => {
+    const response = await fetch(`${address}/runs/${runId}/snapshot`, { headers })
+    if (response.status !== 200) return false
+    return ((await response.json()) as { readonly run: { readonly status?: string } }).run.status === 'cancelled'
+  })
+  return runId
 }
 
 describe('P02-50 lifecycle command gate order over real HTTP', () => {
@@ -1351,5 +1520,220 @@ describe('P02-50 lifecycle command gate order over real HTTP', () => {
     expect(backend.requests.filter((request) => request.method === 'POST')).toHaveLength(1)
     expect(backend.requests.filter((request) => request.method === 'GET').length).toBeGreaterThanOrEqual(1)
     expect(model.requests).toHaveLength(1)
+  }, 30_000)
+  it('real SQLite cleanup retires exhausted filtered dispatch after last claim record rejection and keeps unknown/transient grants', async () => {
+    const dir = await writeCapsetDir()
+    const capset = await loadCapsetFromDisk({ dir, schemas: loadSchemas(), dataScopePolicy: 'off' })
+    const databasePath = prepareDatabase('cleanup-exhausted-real')
+    const fixture = makeHost()
+    fixture.setModelAllowed(true)
+    let releaseThirdGet!: () => void
+    const thirdGetGate = new Promise<void>((resolve) => {
+      releaseThirdGet = resolve
+    })
+    const backend = await startBackendServer({
+      dropFirstPost: true,
+      getResponse: async (index: number) => {
+        if (index === 0) return { status: 401, body: { error: 1 } }
+        if (index === 1) return { status: 500, body: { error: 1 } }
+        await thirdGetGate
+        return { status: 500, body: { error: 1 } }
+      },
+    })
+    const model = await startModelServer({ name: 'device.add', args: { sn: 'SN-CLEAN-EXHAUST', type: 1, state: 1, description: 'cleanup exhausted' } })
+    const started = await startGovernedServer(
+      { ...env(databasePath, model.url), BACKEND_BASE_URL: `${backend.url}/api`, LODESTAR_WRITE_TOOLS: 'on' },
+      {
+        governanceHost: fixture,
+        signals: false,
+        loadCapset: async () => capset,
+        listen: (app) => app.listen({ host: '127.0.0.1', port: 0 }),
+      }
+    )
+    try {
+      const address = started.address.replace(/\/$/, '')
+      const runId = await startCanceledUnknownRun(address, databasePath, 'cleanup-exhausted-real')
+      expect(started.credentials.terminalVerifyCount()).toBe(1)
+      await resumeVerification(address, runId, 'cleanup-exhausted-1')
+      await waitUntil(async () => {
+        const db = new DatabaseSync(databasePath, { readOnly: true })
+        try {
+          const row = db
+            .prepare(
+              'SELECT COUNT(*) AS count FROM runtime_lifecycle_verifications v JOIN runtime_lifecycle_dispatches d ON d.dispatch_id = v.dispatch_id WHERE d.run_id = ? AND v.recorded_at IS NOT NULL'
+            )
+            .get(runId) as { readonly count?: number }
+          return Number(row.count ?? 0) >= 1
+        } finally {
+          db.close()
+        }
+      })
+      expect(started.credentials.terminalVerifyCount()).toBe(1)
+      expect(started.credentials.suppressionCount()).toBeGreaterThanOrEqual(1)
+
+      verificationInjection.recordFailures.push({ kind: 'conflict', message: 'concurrent verification record' })
+      await resumeVerification(address, runId, 'cleanup-exhausted-2', 'Bearer rotated-cleanup-token-2')
+      await waitUntil(async () => {
+        if (verificationInjection.recordFailures.length > 0) return false
+        const db = new DatabaseSync(databasePath, { readOnly: true })
+        try {
+          const row = db
+            .prepare(
+              'SELECT COUNT(*) AS count FROM runtime_lifecycle_verifications v JOIN runtime_lifecycle_dispatches d ON d.dispatch_id = v.dispatch_id WHERE d.run_id = ?'
+            )
+            .get(runId) as { readonly count?: number }
+          return Number(row.count ?? 0) >= 2
+        } finally {
+          db.close()
+        }
+      })
+      expect(started.credentials.terminalVerifyCount()).toBe(1)
+
+      await resumeVerification(address, runId, 'cleanup-exhausted-3', 'Bearer rotated-cleanup-token-3')
+      await waitUntil(async () => {
+        const db = new DatabaseSync(databasePath, { readOnly: true })
+        try {
+          const row = db
+            .prepare(
+              'SELECT COUNT(*) AS count FROM runtime_lifecycle_verifications v JOIN runtime_lifecycle_dispatches d ON d.dispatch_id = v.dispatch_id WHERE d.run_id = ?'
+            )
+            .get(runId) as { readonly count?: number }
+          return Number(row.count ?? 0) >= 3
+        } finally {
+          db.close()
+        }
+      })
+      verificationInjection.recordFailures.push({ kind: 'conflict', message: 'concurrent verification record' })
+      releaseThirdGet()
+      await waitUntil(() => started.credentials.terminalVerifyCount() === 0)
+      expect(started.credentials.suppressionCount()).toBe(0)
+      expect(backend.requests.filter((request) => request.method === 'POST')).toHaveLength(1)
+      await started.close()
+      const proof = await readCleanupPersistenceProof(databasePath, runId)
+      expect(proof.page).toEqual([])
+      expect(proof.cleanupFact?.attempts).toBe(3)
+    } finally {
+      releaseThirdGet()
+      const index = startedServers.indexOf(started)
+      if (index >= 0) startedServers.splice(index, 1)
+      await started.close().catch(() => undefined)
+    }
+  }, 30_000)
+
+  it('real SQLite record conflict on determinate call retires a filtered dispatch and proves the normal page excludes it', async () => {
+    const dir = await writeCapsetDir()
+    const capset = await loadCapsetFromDisk({ dir, schemas: loadSchemas(), dataScopePolicy: 'off' })
+    const databasePath = prepareDatabase('cleanup-conflict-real')
+    const fixture = makeHost()
+    fixture.setModelAllowed(true)
+    let getEntered!: () => void
+    const entered = new Promise<void>((resolve) => {
+      getEntered = resolve
+    })
+    let releaseGet!: () => void
+    const getGate = new Promise<void>((resolve) => {
+      releaseGet = resolve
+    })
+    const backend = await startBackendServer({ dropFirstPost: true, getGate: { entered: getEntered, release: getGate } })
+    const model = await startModelServer({ name: 'device.add', args: { sn: 'SN-CLEAN-CONFLICT', type: 1, state: 1, description: 'cleanup conflict' } })
+    const started = await startGovernedServer(
+      { ...env(databasePath, model.url), BACKEND_BASE_URL: `${backend.url}/api`, LODESTAR_WRITE_TOOLS: 'on' },
+      {
+        governanceHost: fixture,
+        signals: false,
+        loadCapset: async () => capset,
+        listen: (app) => app.listen({ host: '127.0.0.1', port: 0 }),
+      }
+    )
+    try {
+      const address = started.address.replace(/\/$/, '')
+      const runId = await startCanceledUnknownRun(address, databasePath, 'cleanup-conflict-real')
+      expect(started.credentials.terminalVerifyCount()).toBe(1)
+      await resumeVerification(address, runId, 'cleanup-conflict-1')
+      await entered
+      markRunDeterminateForCleanup(databasePath, runId)
+      releaseGet()
+      await waitUntil(() => started.credentials.terminalVerifyCount() === 0)
+      expect(started.credentials.suppressionCount()).toBe(0)
+      expect(backend.requests.filter((request) => request.method === 'POST')).toHaveLength(1)
+      await started.close()
+      const proof = await readCleanupPersistenceProof(databasePath, runId)
+      expect(proof.page).toEqual([])
+      expect(proof.cleanupFact?.callConclusion).toBe('succeeded')
+      expect(proof.cleanupFact?.operationOutcomeKind).toBe('succeeded')
+    } finally {
+      releaseGet()
+      const index = startedServers.indexOf(started)
+      if (index >= 0) startedServers.splice(index, 1)
+      await started.close().catch(() => undefined)
+    }
+  }, 30_000)
+
+  it('real SQLite periodic cleanup sweep ignores lookup read failures and retires a terminal dispatch without the normal page', async () => {
+    const dir = await writeCapsetDir()
+    const capset = await loadCapsetFromDisk({ dir, schemas: loadSchemas(), dataScopePolicy: 'off' })
+    const databasePath = prepareDatabase('cleanup-sweep-failure')
+    const fixture = makeHost()
+    fixture.setModelAllowed(true)
+    let releaseGet!: () => void
+    const getGate = new Promise<void>((resolve) => {
+      releaseGet = resolve
+    })
+    const backend = await startBackendServer({ dropFirstPost: true, getGate: { entered: () => {}, release: getGate } })
+    const model = await startModelServer({ name: 'device.add', args: { sn: 'SN-CLEAN-SWEEP', type: 1, state: 1, description: 'cleanup sweep' } })
+    const started = await startGovernedServer(
+      { ...env(databasePath, model.url), BACKEND_BASE_URL: `${backend.url}/api`, LODESTAR_WRITE_TOOLS: 'on' },
+      {
+        governanceHost: fixture,
+        signals: false,
+        loadCapset: async () => capset,
+        listen: (app) => app.listen({ host: '127.0.0.1', port: 0 }),
+      }
+    )
+    try {
+      const address = started.address.replace(/\/$/, '')
+      const runId = await startCanceledUnknownRun(address, databasePath, 'cleanup-sweep-failure')
+      expect(started.credentials.terminalVerifyCount()).toBe(1)
+      markRunDeterminateForCleanup(databasePath, runId)
+      verificationInjection.cleanupFactFailures.push(
+        { kind: 'storage-failure', message: 'synthetic cleanup lookup failure 1' },
+        { kind: 'storage-failure', message: 'synthetic cleanup lookup failure 2' },
+        { kind: 'storage-failure', message: 'synthetic cleanup lookup failure 3' }
+      )
+      await new Promise((resolve) => setTimeout(resolve, 1_200))
+      expect(started.credentials.terminalVerifyCount()).toBe(1)
+      {
+        const db = new DatabaseSync(databasePath, { readOnly: true })
+        try {
+          const row = db
+            .prepare(
+              `SELECT COUNT(*) AS count
+               FROM runtime_lifecycle_dispatches d
+               JOIN runtime_operations o ON o.id = d.operation_id
+               WHERE d.run_id = ?
+                 AND d.max_attempts > 0
+                 AND (SELECT COUNT(*) FROM runtime_lifecycle_verifications v WHERE v.dispatch_id = d.dispatch_id) < d.max_attempts
+                 AND (o.outcome_kind IS NULL OR o.outcome_kind = 'unknown')`
+            )
+            .get(runId) as { readonly count?: number }
+          expect(Number(row.count ?? 0)).toBe(0)
+        } finally {
+          db.close()
+        }
+      }
+      await waitUntil(() => started.credentials.terminalVerifyCount() === 0, 10_000)
+      releaseGet()
+      expect(started.credentials.suppressionCount()).toBe(0)
+      expect(backend.requests.filter((request) => request.method === 'POST')).toHaveLength(1)
+      await started.close()
+      const proof = await readCleanupPersistenceProof(databasePath, runId)
+      expect(proof.page).toEqual([])
+      expect(proof.cleanupFact?.callConclusion).toBe('succeeded')
+    } finally {
+      releaseGet()
+      const index = startedServers.indexOf(started)
+      if (index >= 0) startedServers.splice(index, 1)
+      await started.close().catch(() => undefined)
+    }
   }, 30_000)
 })

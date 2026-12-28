@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 
 import type {
+  BusinessAttemptBindingDiscard,
   BusinessAttemptBindingHandle,
   BusinessAttemptBindingPort,
   BusinessAttemptBindingRequest,
@@ -59,11 +60,26 @@ interface ActiveHandleRecord {
 interface SuppressionRecord {
   readonly key: string
   readonly scopeKey: string
+  readonly scope: TrustedScope
   readonly runKey: string
+  readonly runId: RunId
   readonly purpose?: BindingPurpose
   readonly dispatchId?: string
+  readonly attemptId?: string
+  readonly generation?: number
   readonly fingerprint: string
   readonly reason?: string
+}
+
+interface HandleIdentity {
+  readonly snapshotKey: string
+  readonly scopeKey: string
+  readonly runKey: string
+  readonly purpose: BindingPurpose
+  readonly attemptId: string
+  readonly dispatchId?: string
+  readonly generation: number
+  readonly fingerprint: string
 }
 
 interface TerminalVerifyGrant {
@@ -78,6 +94,16 @@ interface TerminalVerifyGrant {
   readonly generation: number
   readonly acceptedSeq: number
   readonly requestId: string
+}
+
+export interface HeldVerificationCleanupReference {
+  readonly scope: TrustedScope
+  readonly runId: RunId
+  readonly dispatchId: string
+  readonly kind: 'terminal-grant' | 'snapshot' | 'suppression'
+  readonly attemptId?: string
+  readonly generation: number
+  readonly fingerprint: string
 }
 
 export interface RunCredentialBindingsOptions {
@@ -105,8 +131,10 @@ export class RunCredentialBindings implements BusinessAttemptBindingPort {
   readonly #snapshots = new Map<string, AttemptSnapshot>()
   readonly #snapshotByAttempt = new Map<string, AttemptSnapshot>()
   readonly #handles = new Map<BusinessAttemptBindingHandle, ActiveHandleRecord>()
+  readonly #handleIdentities = new Map<BusinessAttemptBindingHandle, HandleIdentity>()
   readonly #suppressions = new Map<string, SuppressionRecord>()
   readonly #terminalVerifies = new Map<string, TerminalVerifyGrant>()
+  readonly #retiredDispatches = new Set<string>()
   #generation = 0
   #acceptedSeq = 0
   #closed = false
@@ -274,6 +302,9 @@ export class RunCredentialBindings implements BusinessAttemptBindingPort {
     const selectedPurpose: BindingPurpose = input.purpose ?? 'business-read'
     const scopeKey = this.#scopeKey(input.scope)
     const runKey = this.#runKey(input.scope, input.runId)
+    if (selectedPurpose === 'bound-read' && input.dispatchId !== undefined && this.#retiredDispatches.has(this.#terminalKey(runKey, input.dispatchId))) {
+      return undefined
+    }
     const key = this.#snapshotKey(input.scope, input.runId, selectedPurpose, input.attemptId)
     let snapshot = this.#snapshots.get(key)
     if (snapshot !== undefined) {
@@ -351,6 +382,9 @@ export class RunCredentialBindings implements BusinessAttemptBindingPort {
     }
     const scopeKey = this.#scopeKey(request.scope)
     const runKey = this.#runKey(request.scope, request.runId)
+    if (request.purpose === 'bound-read' && request.dispatchId !== undefined && this.#retiredDispatches.has(this.#terminalKey(runKey, request.dispatchId))) {
+      return { kind: 'deferred', reason: 'credential-unavailable' }
+    }
     const key = this.#snapshotKey(request.scope, request.runId, request.purpose, request.attemptId)
     let snapshot = this.#snapshots.get(key)
     if (snapshot !== undefined) {
@@ -421,6 +455,16 @@ export class RunCredentialBindings implements BusinessAttemptBindingPort {
       attemptId: request.attemptId,
       ...(request.dispatchId === undefined ? {} : { dispatchId: request.dispatchId }),
     })
+    this.#handleIdentities.set(handle, {
+      snapshotKey: key,
+      scopeKey,
+      runKey,
+      purpose: request.purpose,
+      attemptId: request.attemptId,
+      ...(request.dispatchId === undefined ? {} : { dispatchId: request.dispatchId }),
+      generation: snapshot.generation,
+      fingerprint: snapshot.fingerprint,
+    })
     snapshot.hadHandle = true
     let released = false
     return {
@@ -444,7 +488,10 @@ export class RunCredentialBindings implements BusinessAttemptBindingPort {
     for (const active of this.#handles.values()) {
       if (active.snapshotKey === record.snapshotKey) remaining += 1
     }
-    if (remaining === 0 && snapshot.hadHandle) snapshot.released = true
+    if (remaining === 0 && snapshot.hadHandle) {
+      if (snapshot.released) this.#removeSnapshot(record.snapshotKey)
+      else snapshot.released = true
+    }
   }
 
   releaseAll(): number {
@@ -457,36 +504,231 @@ export class RunCredentialBindings implements BusinessAttemptBindingPort {
     return count
   }
 
-  releaseVerify(scope: TrustedScope, runId: RunId, dispatchId?: string): void {
+  #removeSnapshot(snapshotKey: string): void {
+    this.#snapshots.delete(snapshotKey)
+    for (const [key, snapshot] of this.#snapshotByAttempt) {
+      if (snapshot.key === snapshotKey) this.#snapshotByAttempt.delete(key)
+    }
+    for (const [handle, identity] of this.#handleIdentities) {
+      if (identity.snapshotKey === snapshotKey && !this.#handles.has(handle)) this.#handleIdentities.delete(handle)
+    }
+  }
+
+  #retireSnapshotIfPresent(snapshotKey: string): void {
+    const snapshot = this.#snapshots.get(snapshotKey)
+    if (snapshot === undefined) return
+    snapshot.released = true
+    const active = [...this.#handles.values()].some((handle) => handle.snapshotKey === snapshotKey)
+    if (!active) this.#removeSnapshot(snapshotKey)
+  }
+
+  #retireDispatch(
+    scope: TrustedScope,
+    runId: RunId,
+    dispatchId?: string,
+    filter?:
+      | {
+          readonly kind: 'reference-set'
+          readonly references: readonly HeldVerificationCleanupReference[]
+        }
+      | {
+          readonly kind: 'identity'
+          readonly attemptId?: string
+          readonly generation?: number
+          readonly fingerprint?: string
+        }
+  ): boolean {
     const runKey = this.#runKey(scope, runId)
-    for (const [key, grant] of this.#terminalVerifies) {
+    const current = this.#currents.get(runKey)
+    const protectGeneration = filter === undefined && current !== undefined ? current.generation : undefined
+    const referenceMatches = (
+      kind: HeldVerificationCleanupReference['kind'],
+      entry: { readonly generation?: number; readonly fingerprint?: string; readonly attemptId?: string; readonly dispatchId?: string }
+    ): boolean => {
+      if (filter === undefined) return true
+      if (filter.kind === 'identity') {
+        if (filter.generation !== undefined) {
+          return entry.generation !== undefined && entry.generation <= filter.generation
+        }
+        if (filter.fingerprint !== undefined && entry.fingerprint !== filter.fingerprint) return false
+        if (filter.attemptId !== undefined && entry.attemptId !== undefined && entry.attemptId !== filter.attemptId) return false
+        return true
+      }
+      return filter.references.some((reference) => {
+        if (reference.kind !== kind) return false
+        if (reference.generation !== entry.generation) return false
+        if (reference.fingerprint !== entry.fingerprint) return false
+        if (reference.attemptId !== undefined && entry.attemptId !== undefined && reference.attemptId !== entry.attemptId) return false
+        return true
+      })
+    }
+    let changed = false
+    for (const [key, grant] of [...this.#terminalVerifies]) {
       if (grant.runKey !== runKey) continue
       if (dispatchId !== undefined && grant.dispatchId !== dispatchId) continue
+      if (!referenceMatches('terminal-grant', { generation: grant.generation, fingerprint: grant.fingerprint })) continue
+      if (protectGeneration !== undefined && grant.generation >= protectGeneration) continue
       this.#terminalVerifies.delete(key)
+      changed = true
     }
-    for (const [key, snapshot] of this.#snapshots) {
+    for (const [key, suppression] of [...this.#suppressions]) {
+      if (suppression.runKey !== runKey) continue
+      if (dispatchId !== undefined) {
+        if (suppression.dispatchId !== dispatchId) continue
+      } else if (suppression.purpose !== 'bound-read') continue
+      if (!referenceMatches('suppression', suppression)) continue
+      if (protectGeneration !== undefined && suppression.generation !== undefined && suppression.generation >= protectGeneration) continue
+      this.#suppressions.delete(key)
+      changed = true
+    }
+    for (const [key, snapshot] of [...this.#snapshots]) {
       if (snapshot.runKey !== runKey || snapshot.purpose !== 'bound-read') continue
       if (dispatchId !== undefined && snapshot.dispatchId !== dispatchId) continue
-      for (const [handle, active] of this.#handles) {
-        if (active.snapshotKey === key) this.#handles.delete(handle)
-      }
-      snapshot.released = true
-      this.#snapshots.delete(key)
+      if (!referenceMatches('snapshot', snapshot)) continue
+      if (protectGeneration !== undefined && snapshot.generation >= protectGeneration) continue
+      this.#retireSnapshotIfPresent(key)
+      changed = true
     }
-    for (const [key, suppression] of this.#suppressions) {
-      if (suppression.runKey !== runKey) continue
-      if (suppression.purpose !== 'bound-read' && suppression.dispatchId !== dispatchId) continue
-      if (dispatchId !== undefined && suppression.dispatchId !== dispatchId) continue
+    if (dispatchId !== undefined) {
+      this.#retiredDispatches.add(this.#terminalKey(runKey, dispatchId))
+    }
+    return changed
+  }
+
+  #discardAttempt(scope: TrustedScope, runId: RunId, dispatchId: string, target: BusinessAttemptBindingDiscard): void {
+    const runKey = this.#runKey(scope, runId)
+    let identity: HandleIdentity | undefined
+    if (target.handle !== undefined) {
+      const candidate = this.#handleIdentities.get(target.handle)
+      if (
+        candidate !== undefined &&
+        candidate.runKey === runKey &&
+        candidate.purpose === 'bound-read' &&
+        candidate.dispatchId === dispatchId &&
+        (target.attemptId === undefined || candidate.attemptId === target.attemptId)
+      ) {
+        identity = candidate
+      }
+    }
+    const snapshotKeys = new Set<string>()
+    if (identity !== undefined) {
+      const snapshot = this.#snapshots.get(identity.snapshotKey)
+      if (
+        snapshot !== undefined &&
+        snapshot.runKey === runKey &&
+        snapshot.purpose === 'bound-read' &&
+        snapshot.dispatchId === dispatchId &&
+        snapshot.attemptId === identity.attemptId &&
+        snapshot.generation === identity.generation &&
+        snapshot.fingerprint === identity.fingerprint
+      ) {
+        snapshotKeys.add(identity.snapshotKey)
+      }
+    } else if (target.handle === undefined && target.attemptId !== undefined) {
+      for (const [key, snapshot] of this.#snapshots) {
+        if (snapshot.runKey === runKey && snapshot.purpose === 'bound-read' && snapshot.dispatchId === dispatchId && snapshot.attemptId === target.attemptId) {
+          snapshotKeys.add(key)
+        }
+      }
+    }
+    for (const snapshotKey of snapshotKeys) {
+      this.#retireSnapshotIfPresent(snapshotKey)
+    }
+    const attemptId = identity?.attemptId ?? target.attemptId
+    if (attemptId === undefined) return
+    for (const [key, suppression] of [...this.#suppressions]) {
+      if (suppression.runKey !== runKey || suppression.dispatchId !== dispatchId) continue
+      if (suppression.attemptId !== attemptId) continue
+      if (identity !== undefined && suppression.fingerprint !== identity.fingerprint) continue
+      if (identity !== undefined && suppression.generation !== undefined && suppression.generation !== identity.generation) continue
       this.#suppressions.delete(key)
     }
+  }
+
+  verificationCleanupReferences(): readonly HeldVerificationCleanupReference[] {
+    const references: HeldVerificationCleanupReference[] = []
+    for (const grant of this.#terminalVerifies.values()) {
+      references.push({
+        scope: { subjectId: grant.scope.subjectId, domainId: grant.scope.domainId },
+        runId: grant.runId,
+        dispatchId: grant.dispatchId,
+        kind: 'terminal-grant',
+        generation: grant.generation,
+        fingerprint: grant.fingerprint,
+      })
+    }
+    for (const snapshot of this.#snapshots.values()) {
+      if (snapshot.purpose !== 'bound-read' || snapshot.dispatchId === undefined) continue
+      references.push({
+        scope: { subjectId: snapshot.scope.subjectId, domainId: snapshot.scope.domainId },
+        runId: snapshot.runId,
+        dispatchId: snapshot.dispatchId,
+        kind: 'snapshot',
+        attemptId: snapshot.attemptId,
+        generation: snapshot.generation,
+        fingerprint: snapshot.fingerprint,
+      })
+    }
+    for (const suppression of this.#suppressions.values()) {
+      if (suppression.purpose !== 'bound-read' || suppression.dispatchId === undefined) continue
+      if (suppression.generation === undefined) continue
+      references.push({
+        scope: { subjectId: suppression.scope.subjectId, domainId: suppression.scope.domainId },
+        runId: suppression.runId,
+        dispatchId: suppression.dispatchId,
+        kind: 'suppression',
+        ...(suppression.attemptId === undefined ? {} : { attemptId: suppression.attemptId }),
+        generation: suppression.generation,
+        fingerprint: suppression.fingerprint,
+      })
+    }
+    return references
+  }
+
+  retireVerificationCleanupReferences(scope: TrustedScope, runId: RunId, dispatchId: string, references: readonly HeldVerificationCleanupReference[]): boolean {
+    return this.#retireDispatch(scope, runId, dispatchId, { kind: 'reference-set', references })
+  }
+
+  releaseVerify(scope: TrustedScope, runId: RunId, dispatchId?: string): void {
+    this.#retireDispatch(scope, runId, dispatchId)
   }
 
   completeVerification(scope: TrustedScope, runId: RunId, dispatchId: string): void {
     this.releaseVerify(scope, runId, dispatchId)
   }
 
-  discardVerification(scope: TrustedScope, runId: RunId, dispatchId: string): void {
-    this.releaseVerify(scope, runId, dispatchId)
+  discardVerification(scope: TrustedScope, runId: RunId, dispatchId: string, target?: BusinessAttemptBindingDiscard): void {
+    if (target === undefined) {
+      this.#retireDispatch(scope, runId, dispatchId)
+      return
+    }
+    if (target.terminateDispatch === true) {
+      if (target.handle !== undefined) {
+        const identity = this.#handleIdentities.get(target.handle)
+        if (
+          identity !== undefined &&
+          identity.runKey === this.#runKey(scope, runId) &&
+          identity.purpose === 'bound-read' &&
+          identity.dispatchId === dispatchId &&
+          (target.attemptId === undefined || identity.attemptId === target.attemptId)
+        ) {
+          this.#retireDispatch(scope, runId, dispatchId, {
+            kind: 'identity',
+            attemptId: identity.attemptId,
+            generation: identity.generation,
+            fingerprint: identity.fingerprint,
+          })
+          return
+        }
+      }
+      if (target.attemptId !== undefined) {
+        this.#retireDispatch(scope, runId, dispatchId, { kind: 'identity', attemptId: target.attemptId })
+        return
+      }
+      this.#retireDispatch(scope, runId, dispatchId)
+      return
+    }
+    this.#discardAttempt(scope, runId, dispatchId, target)
   }
 
   recordRejection(input: RunCredentialRejectionInput): boolean {
@@ -512,13 +754,19 @@ export class RunCredentialBindings implements BusinessAttemptBindingPort {
     if (fingerprint === undefined) return false
     const purpose = input.purpose ?? snapshot?.purpose
     const dispatchId = input.dispatchId ?? snapshot?.dispatchId
+    const attemptId = input.attemptId ?? snapshot?.attemptId
+    const generation = snapshot?.generation ?? this.#currents.get(runKey)?.generation
     const key = this.#suppressionKey(scopeKey, runKey, purpose, dispatchId, fingerprint)
     this.#suppressions.set(key, {
       key,
       scopeKey,
+      scope: { subjectId: input.scope.subjectId, domainId: input.scope.domainId },
       runKey,
+      runId: input.runId,
       ...(purpose === undefined ? {} : { purpose }),
       ...(dispatchId === undefined ? {} : { dispatchId }),
+      ...(attemptId === undefined ? {} : { attemptId }),
+      ...(generation === undefined ? {} : { generation }),
       fingerprint,
       ...(input.reason === undefined ? {} : { reason: input.reason }),
     })
@@ -585,6 +833,9 @@ export class RunCredentialBindings implements BusinessAttemptBindingPort {
   clearRun(scope: TrustedScope, runId: RunId): void {
     const runKey = this.#runKey(scope, runId)
     this.#currents.delete(runKey)
+    for (const key of [...this.#retiredDispatches]) {
+      if (key.startsWith(`${runKey}\u0000`)) this.#retiredDispatches.delete(key)
+    }
     for (const [key, grant] of this.#terminalVerifies) {
       if (grant.runKey === runKey) this.#terminalVerifies.delete(key)
     }
@@ -593,7 +844,10 @@ export class RunCredentialBindings implements BusinessAttemptBindingPort {
       this.#snapshots.delete(key)
     }
     for (const [handle, active] of this.#handles) {
-      if (active.runKey === runKey) this.#handles.delete(handle)
+      if (active.runKey === runKey) {
+        this.#handles.delete(handle)
+        this.#handleIdentities.delete(handle)
+      }
     }
     for (const [key, suppression] of this.#suppressions) {
       if (suppression.runKey === runKey) this.#suppressions.delete(key)
@@ -687,9 +941,11 @@ export class RunCredentialBindings implements BusinessAttemptBindingPort {
       this.#snapshots.clear()
       this.#snapshotByAttempt.clear()
       this.#terminalVerifies.clear()
+      this.#retiredDispatches.clear()
       for (const stage of this.#stages.values()) stage.discarded = true
       this.#stages.clear()
       for (const handle of [...this.#handles.keys()]) this.#handles.delete(handle)
+      this.#handleIdentities.clear()
       this.#suppressions.clear()
       return
     }
@@ -708,8 +964,17 @@ export class RunCredentialBindings implements BusinessAttemptBindingPort {
       for (const [key, suppression] of this.#suppressions) {
         if (suppression.scopeKey === scopeKey) this.#suppressions.delete(key)
       }
+      for (const key of [...this.#retiredDispatches]) {
+        if (key.startsWith(`${scopeKey}\u0000`)) this.#retiredDispatches.delete(key)
+      }
       for (const [handle, active] of this.#handles) {
-        if (active.runKey.startsWith(`${scopeKey}\u0000`)) this.#handles.delete(handle)
+        if (active.runKey.startsWith(`${scopeKey}\u0000`)) {
+          this.#handles.delete(handle)
+          this.#handleIdentities.delete(handle)
+        }
+      }
+      for (const [handle, identity] of this.#handleIdentities) {
+        if (identity.scopeKey === scopeKey) this.#handleIdentities.delete(handle)
       }
       for (const [id, stage] of this.#stages) {
         if (this.#scopeKey(stage.scope) === scopeKey) {
@@ -733,7 +998,9 @@ export class RunCredentialBindings implements BusinessAttemptBindingPort {
     this.#snapshots.clear()
     this.#snapshotByAttempt.clear()
     this.#terminalVerifies.clear()
+    this.#retiredDispatches.clear()
     this.#handles.clear()
+    this.#handleIdentities.clear()
     this.#suppressions.clear()
     for (const stage of this.#stages.values()) stage.discarded = true
     this.#stages.clear()

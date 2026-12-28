@@ -56,6 +56,7 @@ import type {
   ResumeAuthorizationInput,
   RunFact,
   TrustedScope,
+  VerificationCleanupFact,
   WaitFact,
   WriteDispatchFact,
   WriteOutcomeFact,
@@ -1367,6 +1368,9 @@ export function createLifecycleTransactions(ctx: LifecycleTxContext): LifecycleP
     },
     readPendingVerificationPage(input: PendingVerificationInput) {
       return readResult(ctx, () => readPendingVerificationPageImpl(ctx, input))
+    },
+    readVerificationCleanupFact(input) {
+      return readResult(ctx, () => readVerificationCleanupFactImpl(ctx, input))
     },
     readLifecycleRunState(input) {
       return readResult(ctx, () => readLifecycleRunStateImpl(ctx, input))
@@ -6771,6 +6775,59 @@ export function readPendingVerificationPageImpl(ctx: LifecycleTxContext, input: 
     ...(typeof row.verification_deadline === 'number' ? { verificationDeadline: row.verification_deadline } : {}),
     ...(typeof row.outcome_kind === 'string' ? { conclusion: row.outcome_kind as PendingVerificationFact['conclusion'] } : {}),
   }))
+}
+
+export function readVerificationCleanupFactImpl(
+  ctx: LifecycleTxContext,
+  input: { readonly scope: TrustedScope; readonly runId: string; readonly dispatchId: string }
+): VerificationCleanupFact | null {
+  const row = ctx.db
+    .prepare(
+      `SELECT d.dispatch_id,
+              d.run_id,
+              d.operation_id,
+              d.verification_revision,
+              d.read_capability_ref,
+              d.bound_read_target,
+              d.max_attempts,
+              d.verification_deadline,
+              (SELECT COUNT(*) FROM runtime_lifecycle_verifications v
+                WHERE v.dispatch_id = d.dispatch_id) AS attempts,
+              c.conclusion AS call_conclusion,
+              o.outcome_kind AS operation_outcome_kind
+       FROM runtime_lifecycle_dispatches d
+       JOIN runtime_governance_run_admissions a ON a.run_id = d.run_id
+       JOIN runtime_lifecycle_calls c
+         ON c.run_id = d.run_id AND c.operation_id = d.operation_id
+       JOIN runtime_operations o ON o.id = d.operation_id
+       WHERE d.dispatch_id = ?
+         AND d.run_id = ?
+         AND a.subject_id = ?
+         AND a.domain_id = ?
+         AND d.max_attempts > 0
+         AND d.verification_revision IS NOT NULL
+         AND d.read_capability_ref IS NOT NULL
+         AND d.bound_read_target IS NOT NULL
+       LIMIT 1`
+    )
+    .get(input.dispatchId, input.runId, input.scope.subjectId, input.scope.domainId)
+  if (row === undefined) return null
+  const fact = rowOf(row)
+  return {
+    dispatchId: textOf(fact, 'dispatch_id') as VerificationCleanupFact['dispatchId'],
+    runId: textOf(fact, 'run_id') as VerificationCleanupFact['runId'],
+    operationId: textOf(fact, 'operation_id') as VerificationCleanupFact['operationId'],
+    verificationRevision: textOf(fact, 'verification_revision'),
+    readCapabilityRef: textOf(fact, 'read_capability_ref') as VerificationCleanupFact['readCapabilityRef'],
+    boundReadTarget: textOf(fact, 'bound_read_target'),
+    maxAttempts: numberOf(fact, 'max_attempts'),
+    attempts: Number(fact.attempts ?? 0),
+    verificationDeadline: numberOf(fact, 'verification_deadline'),
+    ...(typeof fact.call_conclusion === 'string' ? { callConclusion: fact.call_conclusion as VerificationCleanupFact['callConclusion'] & string } : {}),
+    ...(typeof fact.operation_outcome_kind === 'string'
+      ? { operationOutcomeKind: fact.operation_outcome_kind as VerificationCleanupFact['operationOutcomeKind'] & string }
+      : {}),
+  }
 }
 
 export function readLifecycleRunStateImpl(ctx: LifecycleTxContext, input: { readonly scope: TrustedScope; readonly runId: string }): LifecycleRunState {

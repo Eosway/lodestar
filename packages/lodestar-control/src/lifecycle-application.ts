@@ -1526,13 +1526,36 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
     void startClaimedDrive(scope, runId, selected.ctx, verifyDispatches).catch(() => {})
   }
 
+  const verificationCleanupFactTerminal = async (scopeArg: TrustedScope, runId: string, dispatchId: string): Promise<boolean> => {
+    const read = deps.lifecycle.readVerificationCleanupFact
+    if (typeof read !== 'function') return false
+    let result: Awaited<ReturnType<typeof read>>
+    try {
+      result = await read({ scope: scopeArg, runId: runId as never, dispatchId: dispatchId as never })
+    } catch {
+      return false
+    }
+    if (!result.ok || result.value === null) return false
+    const fact = result.value
+    const now = deps.clock.now()
+    return (
+      fact.attempts >= fact.maxAttempts ||
+      now >= fact.verificationDeadline ||
+      (fact.callConclusion !== undefined && fact.callConclusion !== 'unknown') ||
+      fact.operationOutcomeKind === 'succeeded' ||
+      fact.operationOutcomeKind === 'failed'
+    )
+  }
+
   async function recoverPendingVerification(scope: TrustedScope, runId: RunId, ctx: TrustedResourceRequest, dispatchIds?: readonly string[]): Promise<void> {
     if (closed || !safeCurrent(ctx) || deps.lifecycle.readPendingVerificationPage === undefined) return
     const wanted = dispatchIds === undefined ? undefined : new Set(dispatchIds)
     const seen = new Set<string>()
-    const discard = (item: import('./facts.js').PendingVerificationFact): void => {
+    const discard = async (item: import('./facts.js').PendingVerificationFact): Promise<void> => {
+      if (!(await verificationCleanupFactTerminal(scope, item.runId, item.dispatchId))) return
+      if (closed || !safeCurrent(ctx)) return
       try {
-        deps.businessAttemptBindings?.discardVerification?.(scope, item.runId, item.dispatchId)
+        deps.businessAttemptBindings?.discardVerification?.(scope, item.runId, item.dispatchId, { terminateDispatch: true })
       } catch {
         // Targeted verification cleanup must not fail the scan.
       }
@@ -1558,11 +1581,13 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
         if (wanted !== undefined && !wanted.has(item.dispatchId)) continue
         if (item.verificationRevision === undefined || item.readCapabilityRef === undefined || item.boundReadTarget === undefined) continue
         if (item.verificationDeadline === undefined || deps.clock.now() >= item.verificationDeadline) {
-          discard(item)
+          await discard(item)
+          if (closed) return
           continue
         }
         if (item.attempts >= item.maxAttempts) {
-          discard(item)
+          await discard(item)
+          if (closed) return
           continue
         }
         if (closed || !safeCurrent(ctx)) return
@@ -2595,48 +2620,81 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
     item: import('./facts.js').PendingVerificationFact,
     providedCtx?: TrustedResourceRequest
   ): Promise<void> {
-    const releaseVerificationBinding = (): void => {
+    const attemptId = `verify_${item.dispatchId}_${item.attempts + 1}`
+    const bindingHandle: { current?: import('./ports.js').BusinessAttemptBindingHandle } = {}
+    let verificationCleanupDone = false
+    const cleanupVerification = (terminateDispatch: boolean): void => {
+      if (verificationCleanupDone) return
+      verificationCleanupDone = true
       const port = deps.businessAttemptBindings
       if (port === undefined || typeof port.discardVerification !== 'function') return
       try {
-        port.discardVerification(scope, item.runId, item.dispatchId)
+        port.discardVerification(scope, item.runId, item.dispatchId, {
+          attemptId: attemptId as never,
+          ...(bindingHandle.current === undefined ? {} : { handle: bindingHandle.current }),
+          ...(terminateDispatch ? { terminateDispatch: true } : {}),
+        })
       } catch {
         // Verification cleanup must not fail the recovery pass.
       }
     }
-    const discardIfTerminallyDisqualified = (): void => {
-      const now = deps.clock.now()
-      if (now >= (item.verificationDeadline ?? Number.POSITIVE_INFINITY) || item.attempts >= item.maxAttempts) {
-        releaseVerificationBinding()
-      }
+    const discardVerificationAttempt = (): void => cleanupVerification(false)
+    const discardVerificationDispatch = (): void => cleanupVerification(true)
+    const cleanupIfLookupTerminal = async (): Promise<boolean> => {
+      if (!(await verificationCleanupFactTerminal(scope, item.runId, item.dispatchId))) return false
+      if (closed) return true
+      discardVerificationDispatch()
+      return true
     }
-    const discardIfClaimDisqualified = (failure: { readonly kind: string; readonly message: string }): void => {
-      if (
-        failure.kind === 'not-found' ||
-        (failure.kind === 'invalid-precondition' &&
-          (failure.message.includes('budget exhausted') ||
-            failure.message.includes('determinate conclusion') ||
-            failure.message.includes('operation result already determined') ||
-            failure.message.includes('call already has a determinate')))
-      ) {
-        releaseVerificationBinding()
+    const failureCleanup = (failure: { readonly kind: string; readonly message: string }): 'dispatch' | 'attempt' | undefined => {
+      if (failure.kind === 'not-found') return 'attempt'
+      if (failure.kind === 'invalid-precondition') {
+        if (
+          failure.message === 'verification budget exhausted' ||
+          failure.message === 'call already has a determinate conclusion' ||
+          failure.message === 'operation result already determined'
+        ) {
+          return 'dispatch'
+        }
+        return undefined
       }
+      if (failure.kind === 'conflict') {
+        if (failure.message === 'call already has a determinate result' || failure.message === 'operation result is already determined') {
+          return 'dispatch'
+        }
+        return undefined
+      }
+      if (failure.kind === 'deadline-expired' && failure.message === 'verification plan expired') return 'dispatch'
+      return undefined
+    }
+    const hasCleanupLookup = typeof deps.lifecycle.readVerificationCleanupFact === 'function'
+    const cleanupFailure = async (failure: { readonly kind: string; readonly message: string }): Promise<void> => {
+      const mode = failureCleanup(failure)
+      if (mode === 'attempt') {
+        discardVerificationAttempt()
+        return
+      }
+      if (hasCleanupLookup) {
+        await cleanupIfLookupTerminal()
+        return
+      }
+      if (mode === 'dispatch') discardVerificationDispatch()
     }
     if (closed || deps.boundRead === undefined) return
     if (providedCtx !== undefined && !safeCurrent(providedCtx)) return
     if (item.verificationRevision === undefined || item.readCapabilityRef === undefined || item.boundReadTarget === undefined) return
     if (item.verificationDeadline === undefined) {
-      releaseVerificationBinding()
+      await cleanupIfLookupTerminal()
       return
     }
     const deadline = item.verificationDeadline
     const now = deps.clock.now()
     if (now >= deadline) {
-      releaseVerificationBinding()
+      await cleanupIfLookupTerminal()
       return
     }
     if (item.attempts >= item.maxAttempts) {
-      releaseVerificationBinding()
+      await cleanupIfLookupTerminal()
       return
     }
     const hostCtx = providedCtx ?? internalHostContext(scope, () => !closed)
@@ -2654,7 +2712,7 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
     if (providedCtx !== undefined && !safeCurrent(providedCtx)) return
     if (closed) return
     if (deps.clock.now() >= deadline) {
-      releaseVerificationBinding()
+      await cleanupIfLookupTerminal()
       return
     }
     if (deps.clock.now() >= verifyProof.validUntil) return
@@ -2673,12 +2731,11 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
     if (closed) return
     const proofCheckedAt = deps.clock.now()
     if (proofCheckedAt >= deadline) {
-      releaseVerificationBinding()
+      await cleanupIfLookupTerminal()
       return
     }
     if (proofCheckedAt >= verifyProof.validUntil || proofCheckedAt >= readProof.validUntil) return
     const attemptPermissionValidUntil = Math.min(verifyProof.validUntil, readProof.validUntil)
-    const attemptId = `verify_${item.dispatchId}_${item.attempts + 1}`
     if (providedCtx !== undefined && !safeCurrent(providedCtx)) return
     const verificationBinding = await (
       await requireBusinessBindingPort()
@@ -2691,8 +2748,11 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
       operationId: item.operationId,
     })
     if (verificationBinding.kind === 'deferred') return
+    bindingHandle.current = verificationBinding.handle
     let claimed!: Awaited<ReturnType<LifecyclePersistence['claimVerificationAttempt']>>
+    let claimedAttemptNumber: number | undefined
     let claimedPermissionValidUntil!: number
+    const claimedLastAttempt = (): boolean => (claimedAttemptNumber ?? item.attempts + 1) >= item.maxAttempts
     let conclusion: 'succeeded' | 'failed' | 'unknown' = 'unknown'
     let matched = false
     let evidenceDigest!: string
@@ -2714,18 +2774,26 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
         now: proofCheckedAt,
       })
       if (!claimed.ok) {
-        discardIfClaimDisqualified(claimed.failure)
-        discardIfTerminallyDisqualified()
+        await cleanupFailure(claimed.failure)
+        if (!hasCleanupLookup) {
+          const nowAfterClaim = deps.clock.now()
+          if (nowAfterClaim >= deadline || item.attempts >= item.maxAttempts) discardVerificationDispatch()
+        }
         return
       }
       const claimedAt = deps.clock.now()
+      claimedAttemptNumber = claimed.value.attempt.attemptNumber
       claimedPermissionValidUntil = claimed.value.attempt.permissionValidUntil ?? attemptPermissionValidUntil
       if (closed) return
       if (claimedAt >= deadline) {
-        releaseVerificationBinding()
+        if (claimedLastAttempt()) discardVerificationDispatch()
+        else await cleanupIfLookupTerminal()
         return
       }
-      if (claimedAt >= verifyProof.validUntil || claimedAt >= readProof.validUntil || claimedAt >= claimedPermissionValidUntil) return
+      if (claimedAt >= verifyProof.validUntil || claimedAt >= readProof.validUntil || claimedAt >= claimedPermissionValidUntil) {
+        if (claimedLastAttempt()) discardVerificationDispatch()
+        return
+      }
       const requestDigest = localDigest({
         operationId: item.operationId,
         dispatchId: item.dispatchId,
@@ -2733,7 +2801,10 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
       })
       try {
         if (closed) return
-        if (providedCtx !== undefined && !safeCurrent(providedCtx)) return
+        if (providedCtx !== undefined && !safeCurrent(providedCtx)) {
+          if (claimedLastAttempt()) discardVerificationDispatch()
+          return
+        }
         const receipt = await raceShutdown(
           deps.boundRead.readBound({
             permission: {
@@ -2752,7 +2823,10 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
             readCapabilityRef: item.readCapabilityRef,
           })
         )
-        if (receipt === ABORTED || closed) return
+        if (receipt === ABORTED || closed) {
+          if (receipt === ABORTED && claimedLastAttempt()) discardVerificationDispatch()
+          return
+        }
         const attribution = receipt.attribution
         const serialAttributed =
           attribution === undefined ||
@@ -2790,10 +2864,12 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
     if (closed) return
     const recordAt = deps.clock.now()
     if (recordAt >= deadline) {
-      releaseVerificationBinding()
+      if (claimedLastAttempt()) discardVerificationDispatch()
+      else await cleanupIfLookupTerminal()
       return
     }
     if (recordAt >= verifyProof.validUntil || recordAt >= readProof.validUntil || recordAt >= claimedPermissionValidUntil) {
+      if (claimedLastAttempt()) discardVerificationDispatch()
       return
     }
     const evidenceNextProgress =
@@ -2816,12 +2892,16 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
       now: recordAt,
     })
     if (recorded.ok) {
-      if ((conclusion === 'succeeded' && matched) || item.attempts + 1 >= item.maxAttempts) releaseVerificationBinding()
-      if (!closed) await drive(scope, item.runId)
+      const recordedConclusion = recorded.value?.operation?.conclusion ?? conclusion
+      if (recordedConclusion === 'succeeded' || recordedConclusion === 'failed' || claimedLastAttempt()) {
+        discardVerificationDispatch()
+      }
+    } else if (claimedLastAttempt()) {
+      discardVerificationDispatch()
     } else {
-      discardIfClaimDisqualified(recorded.failure)
-      discardIfTerminallyDisqualified()
+      await cleanupFailure(recorded.failure)
     }
+    if (recorded.ok && !closed) await drive(scope, item.runId)
   }
 
   async function expireDueWaits(scope: TrustedScope): Promise<void> {

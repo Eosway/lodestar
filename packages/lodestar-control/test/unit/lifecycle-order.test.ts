@@ -107,6 +107,26 @@ function makeHarness(
         value: input?.afterDispatchId === undefined ? [...(options.pendingVerificationItems ?? [])] : [],
       }
     },
+    async readVerificationCleanupFact(input: { readonly scope: TrustedScope; readonly runId: string; readonly dispatchId: string }) {
+      const item = (options.pendingVerificationItems ?? []).find((candidate) => candidate.dispatchId === input.dispatchId && candidate.runId === input.runId)
+      if (item === undefined) return { ok: true as const, value: null }
+      return {
+        ok: true as const,
+        value: {
+          dispatchId: item.dispatchId,
+          runId: item.runId,
+          operationId: item.operationId,
+          verificationRevision: item.verificationRevision,
+          readCapabilityRef: item.readCapabilityRef,
+          boundReadTarget: item.boundReadTarget,
+          maxAttempts: item.maxAttempts,
+          attempts: item.attempts,
+          verificationDeadline: item.verificationDeadline,
+          callConclusion: 'unknown',
+          operationOutcomeKind: 'unknown',
+        },
+      }
+    },
     async finalizeRun(input?: { readonly runId?: string }) {
       const target = stateOf(input?.runId)
       states.set(String(target.runId), { ...target, status: 'completed', owner: undefined })

@@ -307,6 +307,20 @@ export interface GovernedInternalReadPersistence {
 // P02-30 lifecycle governance persistence ports (v2 adapter only).
 // ---------------------------------------------------------------------------
 
+export interface VerificationCleanupFact {
+  readonly dispatchId: import('./facts.js').DispatchId
+  readonly runId: RunId
+  readonly operationId: OperationId
+  readonly verificationRevision: string
+  readonly readCapabilityRef: import('./facts.js').CapabilityRef
+  readonly boundReadTarget: string
+  readonly maxAttempts: number
+  readonly attempts: number
+  readonly verificationDeadline: EpochMillis
+  readonly callConclusion?: import('./facts.js').OperationConclusion
+  readonly operationOutcomeKind?: 'succeeded' | 'failed' | 'unknown' | 'rejected' | 'expired' | 'cancelled'
+}
+
 export interface LifecyclePersistence {
   beginCallExecution?(input: {
     readonly scope: import('./facts.js').TrustedScope
@@ -367,4 +381,9 @@ export interface LifecyclePersistence {
   readRecoveryPage(input: RecoveryPageInput): Promise<PersistenceResult<RecoveryPage>>
   readPendingVerificationPage(input: PendingVerificationInput): Promise<PersistenceResult<readonly PendingVerificationFact[]>>
   readLifecycleRunState(input: { readonly scope: TrustedScope; readonly runId: RunId }): Promise<PersistenceResult<LifecycleRunState>>
+  readVerificationCleanupFact?(input: {
+    readonly scope: TrustedScope
+    readonly runId: RunId
+    readonly dispatchId: import('./facts.js').DispatchId
+  }): Promise<PersistenceResult<VerificationCleanupFact | null>>
 }
