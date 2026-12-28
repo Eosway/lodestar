@@ -348,4 +348,27 @@ describe('B1 RunCredentialBindings terminal retention and evidence gaps', () => 
       })
     ).toEqual({ kind: 'not-resumable', reason: 'terminal-no-verify' })
   })
+
+  it('repeated terminal notifications preserve an existing qualified terminal grant and discard only the named dispatch', async () => {
+    const bindings = createRunCredentialBindings()
+    bindings.bind(scope, runId, secret)
+    bindings.onRunTerminal(scope, runId, 'cancelled', [dispatch, otherDispatch])
+    expect(bindings.terminalVerifyCount()).toBe(2)
+    bindings.onRunTerminal(scope, runId, 'cancelled', [dispatch, otherDispatch])
+    expect(bindings.terminalVerifyCount()).toBe(2)
+    bindings.discardVerification(scope, runId, dispatch as never)
+    expect(bindings.terminalVerifyCount()).toBe(1)
+    expect(await bindings.acquire({ scope, runId, purpose: 'bound-read', attemptId: 'verify-discarded' as never, dispatchId: dispatch })).toEqual({
+      kind: 'deferred',
+      reason: 'credential-unavailable',
+    })
+    const other = await bindings.acquire({ scope, runId, purpose: 'bound-read', attemptId: 'verify-other' as never, dispatchId: otherDispatch })
+    expect(other.kind).toBe('ready')
+    if (other.kind === 'ready') other.release()
+    bindings.onRunTerminal(scope, runId, 'cancelled', [otherDispatch])
+    expect(bindings.terminalVerifyCount()).toBe(1)
+    bindings.onRunTerminal(scope, runId, 'cancelled', [])
+    expect(bindings.terminalVerifyCount()).toBe(0)
+    expect(bindings.currentCount()).toBe(0)
+  })
 })

@@ -3,7 +3,7 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { loadCapset as loadCapsetFromDisk } from '@eosway/lodestar-capset/node'
 import { enableLifecycleGovernance, openSqliteStore } from '@eosway/lodestar-persistence/sqlite'
 
@@ -11,9 +11,40 @@ import { startGovernedServer } from '../../../src/governed.js'
 import type { GovernedHost } from '../../../src/identity.js'
 import { loadSchemas } from '../../../src/schemas.js'
 
+const controlCalls = vi.hoisted(() => ({
+  requestWake: 0,
+  releaseAdmissionGate: 0,
+  drainPendingWake: 0,
+  drive: 0,
+  registerAdmissionGate: 0,
+}))
+
+vi.mock('@eosway/lodestar-control', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@eosway/lodestar-control')>()
+  return {
+    ...actual,
+    createLifecycleApplication(deps: Parameters<typeof actual.createLifecycleApplication>[0]) {
+      const app = actual.createLifecycleApplication(deps) as unknown as Record<string, unknown>
+      for (const name of ['requestWake', 'releaseAdmissionGate', 'drainPendingWake', 'drive', 'registerAdmissionGate'] as const) {
+        const original = app[name]
+        if (typeof original === 'function') {
+          app[name] = (...args: unknown[]) => {
+            controlCalls[name] += 1
+            return (original as (...values: unknown[]) => unknown).apply(app, args)
+          }
+        }
+      }
+      return app as unknown as ReturnType<typeof actual.createLifecycleApplication>
+    },
+  }
+})
+
 const tempDirs: string[] = []
 const servers: Server[] = []
 const startedServers: Array<Awaited<ReturnType<typeof startGovernedServer>>> = []
+beforeEach(() => {
+  for (const key of Object.keys(controlCalls) as Array<keyof typeof controlCalls>) controlCalls[key] = 0
+})
 afterEach(async () => {
   while (startedServers.length > 0) await startedServers.pop()!.close()
   while (servers.length > 0) {
@@ -47,10 +78,15 @@ async function minimalCapset() {
   return loadCapsetFromDisk({ dir, schemas: loadSchemas(), dataScopePolicy: 'off' })
 }
 
-async function startModelServer(): Promise<{ readonly url: string; readonly requests: number[] }> {
+async function startModelServer(fail = false): Promise<{ readonly url: string; readonly requests: number[] }> {
   const requests: number[] = []
   const server = createServer((_request: IncomingMessage, response: ServerResponse) => {
     requests.push(Date.now())
+    if (fail) {
+      response.writeHead(500, { 'content-type': 'application/json' })
+      response.end(JSON.stringify({ error: { message: 'synthetic model failure' } }))
+      return
+    }
     response.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' })
     const chunk = (delta: Record<string, unknown>, finishReason: string | null) =>
       response.write(
@@ -139,6 +175,7 @@ describe('P02-50 admission facts over the governed entry', () => {
     })
     startedServers.push(started)
     const address = started.address.replace(/\/$/, '')
+    const bindSpy = vi.spyOn(started.credentials, 'bind')
     const created = await fetch(`${address}/runs`, {
       method: 'POST',
       headers: { ...identityHeaders, 'idempotency-key': 'p02-50-adm-committed' },
@@ -147,6 +184,21 @@ describe('P02-50 admission facts over the governed entry', () => {
     expect(created.status).toBe(202)
     const first = (await created.json()) as { readonly runId: string; readonly replayed?: boolean }
     expect(first.replayed).not.toBe(true)
+    expect(bindSpy).toHaveBeenCalledTimes(1)
+    expect(controlCalls.requestWake).toBe(1)
+    expect(controlCalls.releaseAdmissionGate).toBeGreaterThanOrEqual(1)
+    expect(controlCalls.drainPendingWake).toBeGreaterThanOrEqual(1)
+    expect(controlCalls.drive).toBeGreaterThanOrEqual(1)
+    await waitUntil(async () => {
+      const response = await fetch(`${address}/runs/${first.runId}/snapshot`, { headers: identityHeaders })
+      if (response.status !== 200) return false
+      const snapshot = (await response.json()) as { readonly run: { readonly status?: string } }
+      return snapshot.run.status === 'completed'
+    })
+    expect(started.credentials.currentCount()).toBe(0)
+    expect(started.credentials.terminalVerifyCount()).toBe(0)
+    for (const key of Object.keys(controlCalls) as Array<keyof typeof controlCalls>) controlCalls[key] = 0
+    bindSpy.mockClear()
     const replay = await fetch(`${address}/runs`, {
       method: 'POST',
       headers: { ...identityHeaders, 'idempotency-key': 'p02-50-adm-committed' },
@@ -154,13 +206,38 @@ describe('P02-50 admission facts over the governed entry', () => {
     })
     expect(replay.status).toBe(202)
     expect(await replay.json()).toMatchObject({ runId: first.runId, replayed: true })
+    expect(bindSpy).not.toHaveBeenCalled()
+    expect(controlCalls.requestWake).toBe(0)
+    expect(controlCalls.drive).toBe(0)
+    expect(model.requests).toHaveLength(1)
+  })
+
+  it('clears normal run credentials after a persistent model-failure terminal state', async () => {
+    const capset = await minimalCapset()
+    const model = await startModelServer(true)
+    const started = await startGovernedServer(env(prepareDatabase('failed'), model.url), {
+      governanceHost: host(),
+      signals: false,
+      loadCapset: async () => capset,
+      listen: (app) => app.listen({ host: '127.0.0.1', port: 0 }),
+    })
+    startedServers.push(started)
+    const address = started.address.replace(/\/$/, '')
+    const created = await fetch(`${address}/runs`, {
+      method: 'POST',
+      headers: { ...identityHeaders, 'idempotency-key': 'p02-50-adm-failed' },
+      body: JSON.stringify({ input: 'persistent failure' }),
+    })
+    expect(created.status).toBe(202)
+    const { runId } = (await created.json()) as { readonly runId: string }
     await waitUntil(async () => {
-      const response = await fetch(`${address}/runs/${first.runId}/snapshot`, { headers: identityHeaders })
+      const response = await fetch(`${address}/runs/${runId}/snapshot`, { headers: identityHeaders })
       if (response.status !== 200) return false
       const snapshot = (await response.json()) as { readonly run: { readonly status?: string } }
-      return snapshot.run.status === 'completed'
+      return snapshot.run.status === 'failed'
     })
-    expect(model.requests).toHaveLength(1)
+    expect(started.credentials.currentCount()).toBe(0)
+    expect(started.credentials.terminalVerifyCount()).toBe(0)
   })
 
   it('fails closed before admission when the governed double header is incomplete', async () => {

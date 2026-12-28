@@ -1325,15 +1325,6 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
     }
   }
 
-  const BINDING_PORT_MARKER = Symbol.for('lodestar.control.businessAttemptBindings')
-  try {
-    Object.defineProperty(deps.lifecycle, BINDING_PORT_MARKER, {
-      value: deps.businessAttemptBindings ?? null,
-      configurable: true,
-    })
-  } catch {
-    // A frozen persistence adapter cannot carry the marker; direct deps remain the fallback.
-  }
   const requireBusinessBindingPort = async (): Promise<import('./ports.js').BusinessAttemptBindingPort> => {
     if (deps.businessAttemptBindings === undefined) {
       const { ControlConfigurationError } = await import('./ports.js')
@@ -1440,25 +1431,22 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
             cleanupFailed.add(runId)
             pendingWakes.delete(gateKey(scope, runId))
           }
-        } finally {
-          inFlight.delete(runId)
-          cleaning.delete(runId)
-          if (taskHolder.current !== undefined) activeDrives.delete(taskHolder.current)
           try {
-            const localOwner = activeOwners.get(runId)
-            if (localOwner !== undefined) {
-              const current = await readState(scope, runId)
-              if (current === undefined || current.owner === undefined) {
-                activeOwners.delete(runId)
-                activeOwnerScopes.delete(runId)
-              }
-              if (current !== undefined && (current.status === 'completed' || current.status === 'failed' || current.status === 'cancelled')) {
-                await notifyTerminalQuietly(scope, runId, current.status)
-              }
+            const current = await readState(scope, runId)
+            if (current === undefined || current.owner === undefined) {
+              activeOwners.delete(runId)
+              activeOwnerScopes.delete(runId)
+            }
+            if (current !== undefined && (current.status === 'completed' || current.status === 'failed' || current.status === 'cancelled')) {
+              await notifyTerminalQuietly(scope, runId, current.status)
             }
           } catch {
             // Reading terminal state for cleanup is best-effort.
           }
+        } finally {
+          inFlight.delete(runId)
+          cleaning.delete(runId)
+          if (taskHolder.current !== undefined) activeDrives.delete(taskHolder.current)
           if (cleanupFailed.has(runId)) {
             pendingWakes.delete(gateKey(scope, runId))
           } else if (!draining && !closed && !shutdown.signal.aborted) {
@@ -1542,6 +1530,13 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
     if (closed || !safeCurrent(ctx) || deps.lifecycle.readPendingVerificationPage === undefined) return
     const wanted = dispatchIds === undefined ? undefined : new Set(dispatchIds)
     const seen = new Set<string>()
+    const discard = (item: import('./facts.js').PendingVerificationFact): void => {
+      try {
+        deps.businessAttemptBindings?.discardVerification?.(scope, item.runId, item.dispatchId)
+      } catch {
+        // Targeted verification cleanup must not fail the scan.
+      }
+    }
     let afterDispatchId: string | undefined
     for (let page = 0; page < 2048; page += 1) {
       if (closed) return
@@ -1562,8 +1557,14 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
         seen.add(item.dispatchId)
         if (wanted !== undefined && !wanted.has(item.dispatchId)) continue
         if (item.verificationRevision === undefined || item.readCapabilityRef === undefined || item.boundReadTarget === undefined) continue
-        if (item.verificationDeadline === undefined || deps.clock.now() >= item.verificationDeadline) continue
-        if (item.attempts >= item.maxAttempts) continue
+        if (item.verificationDeadline === undefined || deps.clock.now() >= item.verificationDeadline) {
+          discard(item)
+          continue
+        }
+        if (item.attempts >= item.maxAttempts) {
+          discard(item)
+          continue
+        }
         if (closed || !safeCurrent(ctx)) return
         await recoverVerification(scope, item, ctx)
       }
@@ -2603,6 +2604,24 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
         // Verification cleanup must not fail the recovery pass.
       }
     }
+    const discardIfTerminallyDisqualified = (): void => {
+      const now = deps.clock.now()
+      if (now >= (item.verificationDeadline ?? Number.POSITIVE_INFINITY) || item.attempts >= item.maxAttempts) {
+        releaseVerificationBinding()
+      }
+    }
+    const discardIfClaimDisqualified = (failure: { readonly kind: string; readonly message: string }): void => {
+      if (
+        failure.kind === 'not-found' ||
+        (failure.kind === 'invalid-precondition' &&
+          (failure.message.includes('budget exhausted') ||
+            failure.message.includes('determinate conclusion') ||
+            failure.message.includes('operation result already determined') ||
+            failure.message.includes('call already has a determinate')))
+      ) {
+        releaseVerificationBinding()
+      }
+    }
     if (closed || deps.boundRead === undefined) return
     if (providedCtx !== undefined && !safeCurrent(providedCtx)) return
     if (item.verificationRevision === undefined || item.readCapabilityRef === undefined || item.boundReadTarget === undefined) return
@@ -2633,8 +2652,12 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
     })
     if (closed || !verifyProof.ok) return
     if (providedCtx !== undefined && !safeCurrent(providedCtx)) return
-    if (closed || deps.clock.now() >= verifyProof.validUntil) return
-    if (deps.clock.now() >= deadline) return
+    if (closed) return
+    if (deps.clock.now() >= deadline) {
+      releaseVerificationBinding()
+      return
+    }
+    if (deps.clock.now() >= verifyProof.validUntil) return
     const readProof = await authorizeFullProof(deps.authority, {
       ctx: hostCtx,
       purpose: 'read',
@@ -2647,9 +2670,13 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
     })
     if (closed || !readProof.ok) return
     if (providedCtx !== undefined && !safeCurrent(providedCtx)) return
+    if (closed) return
     const proofCheckedAt = deps.clock.now()
-    if (closed || proofCheckedAt >= verifyProof.validUntil || proofCheckedAt >= readProof.validUntil) return
-    if (proofCheckedAt >= deadline) return
+    if (proofCheckedAt >= deadline) {
+      releaseVerificationBinding()
+      return
+    }
+    if (proofCheckedAt >= verifyProof.validUntil || proofCheckedAt >= readProof.validUntil) return
     const attemptPermissionValidUntil = Math.min(verifyProof.validUntil, readProof.validUntil)
     const attemptId = `verify_${item.dispatchId}_${item.attempts + 1}`
     if (providedCtx !== undefined && !safeCurrent(providedCtx)) return
@@ -2686,11 +2713,19 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
         permissionValidUntil: attemptPermissionValidUntil,
         now: proofCheckedAt,
       })
-      if (!claimed.ok) return
+      if (!claimed.ok) {
+        discardIfClaimDisqualified(claimed.failure)
+        discardIfTerminallyDisqualified()
+        return
+      }
       const claimedAt = deps.clock.now()
       claimedPermissionValidUntil = claimed.value.attempt.permissionValidUntil ?? attemptPermissionValidUntil
-      if (closed || claimedAt >= verifyProof.validUntil || claimedAt >= readProof.validUntil || claimedAt >= deadline) return
-      if (claimedAt >= claimedPermissionValidUntil) return
+      if (closed) return
+      if (claimedAt >= deadline) {
+        releaseVerificationBinding()
+        return
+      }
+      if (claimedAt >= verifyProof.validUntil || claimedAt >= readProof.validUntil || claimedAt >= claimedPermissionValidUntil) return
       const requestDigest = localDigest({
         operationId: item.operationId,
         dispatchId: item.dispatchId,
@@ -2754,7 +2789,11 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
     const evidenceState = await readState(scope, item.runId)
     if (closed) return
     const recordAt = deps.clock.now()
-    if (recordAt >= deadline || recordAt >= verifyProof.validUntil || recordAt >= readProof.validUntil || recordAt >= claimedPermissionValidUntil) {
+    if (recordAt >= deadline) {
+      releaseVerificationBinding()
+      return
+    }
+    if (recordAt >= verifyProof.validUntil || recordAt >= readProof.validUntil || recordAt >= claimedPermissionValidUntil) {
       return
     }
     const evidenceNextProgress =
@@ -2776,8 +2815,13 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
       nextProgress: evidenceNextProgress,
       now: recordAt,
     })
-    if (recorded.ok && ((conclusion === 'succeeded' && matched) || item.attempts + 1 >= item.maxAttempts)) releaseVerificationBinding()
-    if (recorded.ok && !closed) await drive(scope, item.runId)
+    if (recorded.ok) {
+      if ((conclusion === 'succeeded' && matched) || item.attempts + 1 >= item.maxAttempts) releaseVerificationBinding()
+      if (!closed) await drive(scope, item.runId)
+    } else {
+      discardIfClaimDisqualified(recorded.failure)
+      discardIfTerminallyDisqualified()
+    }
   }
 
   async function expireDueWaits(scope: TrustedScope): Promise<void> {

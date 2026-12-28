@@ -623,18 +623,20 @@ export class RunCredentialBindings implements BusinessAttemptBindingPort {
     }
     if (qualifiedDispatchIds !== undefined) {
       for (const [key, grant] of this.#terminalVerifies) {
-        if (grant.runKey === runKey) this.#terminalVerifies.delete(key)
+        if (grant.runKey === runKey && !keepDispatches.has(grant.dispatchId)) this.#terminalVerifies.delete(key)
       }
     }
     for (const dispatchId of keepDispatches) {
+      const key = this.#terminalKey(runKey, dispatchId)
+      const existing = this.#terminalVerifies.get(key)
       const snapshot = [...this.#snapshots.values()].find(
         (candidate) =>
           candidate.runKey === runKey && candidate.dispatchId === dispatchId && (candidate.purpose === 'bound-read' || candidate.purpose === 'confirmed-write')
       )
-      const source = snapshot ?? current
+      const source = snapshot ?? current ?? existing
       if (source === undefined) continue
-      this.#terminalVerifies.set(this.#terminalKey(runKey, dispatchId), {
-        key: this.#terminalKey(runKey, dispatchId),
+      this.#terminalVerifies.set(key, {
+        key,
         scopeKey,
         runKey,
         scope: { subjectId: scope.subjectId, domainId: scope.domainId },

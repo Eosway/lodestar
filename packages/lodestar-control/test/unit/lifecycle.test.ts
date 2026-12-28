@@ -1992,6 +1992,7 @@ describe('P02-30 lifecycle control helpers', () => {
     const counters = () => ({
       authCalls: [] as Array<Parameters<AuthorityPort['authorize']>[0]>,
       claimInputs: [] as Array<{ readonly deadline: number; readonly permissionValidUntil: number; readonly now: number }>,
+      discards: [] as Array<{ readonly scope: TrustedScope; readonly runId: string; readonly dispatchId: string }>,
       claimCalls: 0,
       attempts: 0,
       reads: 0,
@@ -2005,13 +2006,22 @@ describe('P02-30 lifecycle control helpers', () => {
         shared?: ReturnType<typeof counters>
         authorize?: (request: Parameters<AuthorityPort['authorize']>[0]) => Promise<AuthorityDecision> | AuthorityDecision
         delayClaim?: { readonly started: () => void; readonly wait: Promise<void> }
+        bindingPort?: import('../../src/index.js').BusinessAttemptBindingPort
       } = {}
     ) => {
       const state = options.shared ?? counters()
       const item = options.item ?? baseItem
       const app = createLifecycleApplication({
         sha256Hex,
-        businessAttemptBindings: legacyReadyPort(),
+        businessAttemptBindings: options.bindingPort ?? {
+          async acquire() {
+            return { kind: 'ready' as const, handle: 'legacy-ready' as never, release() {} }
+          },
+          release() {},
+          discardVerification(scopeArg: TrustedScope, runIdArg: string, dispatchIdArg: string) {
+            state.discards.push({ scope: scopeArg, runId: runIdArg, dispatchId: dispatchIdArg })
+          },
+        },
         instanceId: 'inst_4a',
         definitions: [],
         clock: { now: () => now },
@@ -2147,6 +2157,7 @@ describe('P02-30 lifecycle control helpers', () => {
     expect(positive.state.attempts).toBe(1)
     expect(positive.state.claimInputs).toEqual([{ deadline: 10_000, permissionValidUntil: 11_000, now: 1_000 }])
     expect(positive.state.recordCalls).toBe(1)
+    expect(positive.state.discards).toEqual([{ scope, runId: 'run_1', dispatchId: 'dispatch_1' }])
     expect(positive.state.modelCalls).toBe(0)
     expect(positive.state.toolCalls).toBe(0)
     expect(positive.state.authCalls.map((call) => [call.action, call.target])).toEqual([
@@ -2163,6 +2174,7 @@ describe('P02-30 lifecycle control helpers', () => {
     expect(denied.state.attempts).toBe(0)
     expect(denied.state.modelCalls).toBe(0)
     expect(denied.state.toolCalls).toBe(0)
+    expect(denied.state.discards).toHaveLength(0)
     denied.app.close()
     for (const mutation of [{ boundReadTarget: 'orders/other' }, { verificationRevision: 'verify-other' }]) {
       const changed = makeHarness({ item: { ...baseItem, ...mutation } })
@@ -2172,6 +2184,7 @@ describe('P02-30 lifecycle control helpers', () => {
       expect(changed.state.attempts).toBe(0)
       expect(changed.state.modelCalls).toBe(0)
       expect(changed.state.toolCalls).toBe(0)
+      expect(changed.state.discards).toHaveLength(0)
       changed.app.close()
     }
     const noPlan = makeHarness({
@@ -2191,6 +2204,7 @@ describe('P02-30 lifecycle control helpers', () => {
     expect(noPlan.state.claimCalls).toBe(0)
     expect(noPlan.state.reads).toBe(0)
     expect(noPlan.state.attempts).toBe(0)
+    expect(noPlan.state.discards).toHaveLength(0)
     noPlan.app.close()
     now = 1_000
     const expired = makeHarness({ item: { ...baseItem, verificationDeadline: 1_000 } })
@@ -2199,6 +2213,7 @@ describe('P02-30 lifecycle control helpers', () => {
     expect(expired.state.claimCalls).toBe(0)
     expect(expired.state.reads).toBe(0)
     expect(expired.state.attempts).toBe(0)
+    expect(expired.state.discards).toEqual([{ scope, runId: 'run_1', dispatchId: 'dispatch_1' }])
     expired.app.close()
     const exhausted = makeHarness({ item: { ...baseItem, attempts: 2 } })
     await exhausted.app.driveFromRecovery(scope)
@@ -2206,6 +2221,7 @@ describe('P02-30 lifecycle control helpers', () => {
     expect(exhausted.state.claimCalls).toBe(0)
     expect(exhausted.state.reads).toBe(0)
     expect(exhausted.state.attempts).toBe(0)
+    expect(exhausted.state.discards).toEqual([{ scope, runId: 'run_1', dispatchId: 'dispatch_1' }])
     exhausted.app.close()
     for (const expiringAction of ['operation.verify', 'capability.invoke'] as const) {
       now = 1_000
@@ -2231,6 +2247,7 @@ describe('P02-30 lifecycle control helpers', () => {
       expect(expiring.state.claimCalls, expiringAction).toBe(0)
       expect(expiring.state.reads, expiringAction).toBe(0)
       expect(expiring.state.attempts, expiringAction).toBe(0)
+      expect(expiring.state.discards, expiringAction).toHaveLength(0)
       expiring.app.close()
     }
     {
@@ -2255,6 +2272,7 @@ describe('P02-30 lifecycle control helpers', () => {
       expect(verifyExpiredBeforeClaim.state.claimCalls).toBe(0)
       expect(verifyExpiredBeforeClaim.state.reads).toBe(0)
       expect(verifyExpiredBeforeClaim.state.attempts).toBe(0)
+      expect(verifyExpiredBeforeClaim.state.discards).toHaveLength(0)
       verifyExpiredBeforeClaim.app.close()
     }
     {
@@ -2282,6 +2300,7 @@ describe('P02-30 lifecycle control helpers', () => {
       expect(verifyExpiredDuringClaim.state.recordCalls).toBe(0)
       expect(verifyExpiredDuringClaim.state.modelCalls).toBe(0)
       expect(verifyExpiredDuringClaim.state.toolCalls).toBe(0)
+      expect(verifyExpiredDuringClaim.state.discards).toHaveLength(0)
       verifyExpiredDuringClaim.app.close()
     }
     {
@@ -2310,6 +2329,7 @@ describe('P02-30 lifecycle control helpers', () => {
       expect(readExpiredDuringClaim.state.recordCalls).toBe(0)
       expect(readExpiredDuringClaim.state.modelCalls).toBe(0)
       expect(readExpiredDuringClaim.state.toolCalls).toBe(0)
+      expect(readExpiredDuringClaim.state.discards).toHaveLength(0)
       readExpiredDuringClaim.app.close()
     }
     {
@@ -2338,8 +2358,21 @@ describe('P02-30 lifecycle control helpers', () => {
       expect(deadlineExpiredDuringClaim.state.recordCalls).toBe(0)
       expect(deadlineExpiredDuringClaim.state.modelCalls).toBe(0)
       expect(deadlineExpiredDuringClaim.state.toolCalls).toBe(0)
+      expect(deadlineExpiredDuringClaim.state.discards).toEqual([{ scope, runId: 'run_1', dispatchId: 'dispatch_1' }])
       deadlineExpiredDuringClaim.app.close()
     }
+    now = 1_000
+    const deferredAcquire = vi.fn(async () => ({ kind: 'deferred' as const, reason: 'credential-unavailable' as const }))
+    const deferred = makeHarness({
+      bindingPort: { acquire: deferredAcquire, release: vi.fn(), discardVerification: vi.fn() },
+    })
+    await deferred.app.driveFromRecovery(scope)
+    expect(deferredAcquire).toHaveBeenCalledTimes(1)
+    expect(deferred.state.claimCalls).toBe(0)
+    expect(deferred.state.reads).toBe(0)
+    expect(deferred.state.recordCalls).toBe(0)
+    expect(deferred.state.discards).toHaveLength(0)
+    deferred.app.close()
     now = 1_000
     const shared = counters()
     const first = makeHarness({ shared })
@@ -2350,6 +2383,7 @@ describe('P02-30 lifecycle control helpers', () => {
     expect(shared.reads).toBe(1)
     expect(shared.modelCalls).toBe(0)
     expect(shared.toolCalls).toBe(0)
+    expect(shared.discards).toHaveLength(1)
     first.app.close()
     second.app.close()
   })
@@ -2359,11 +2393,12 @@ describe('P02-30 lifecycle control helpers', () => {
     const interval = { value: 3_000 }
     const counters = () => ({
       claims: [] as number[],
+      discards: [] as Array<{ readonly scope: TrustedScope; readonly runId: string; readonly dispatchId: string }>,
       attempts: 0,
       reads: 0,
       records: [] as Array<{ conclusion: string; matchedOperation: boolean; now: number }>,
     })
-    const makeHarness = (options: { delayRead?: boolean } = {}) => {
+    const makeHarness = (options: { delayRead?: boolean; advanceAfterReadTo?: number; mismatchRead?: boolean } = {}) => {
       const state = counters()
       const item = {
         dispatchId: 'dispatch_1',
@@ -2382,7 +2417,15 @@ describe('P02-30 lifecycle control helpers', () => {
       }
       const app = createLifecycleApplication({
         sha256Hex,
-        businessAttemptBindings: legacyReadyPort(),
+        businessAttemptBindings: {
+          async acquire() {
+            return { kind: 'ready' as const, handle: 'legacy-ready' as never, release() {} }
+          },
+          release() {},
+          discardVerification(scopeArg: TrustedScope, runIdArg: string, dispatchIdArg: string) {
+            state.discards.push({ scope: scopeArg, runId: runIdArg, dispatchId: dispatchIdArg })
+          },
+        },
         instanceId: 'inst_4a_min',
         definitions: [],
         clock: { now: () => now },
@@ -2451,6 +2494,7 @@ describe('P02-30 lifecycle control helpers', () => {
           }) {
             state.reads += 1
             if (options.delayRead === true) now = 2_000
+            if (options.advanceAfterReadTo !== undefined) now = options.advanceAfterReadTo
             return {
               requestDigest: request.payloadDigest,
               attemptId: request.permission.attemptId,
@@ -2462,7 +2506,7 @@ describe('P02-30 lifecycle control helpers', () => {
                 dispatchId: request.permission.dispatchId ?? 'dispatch_1',
                 target: request.permission.target,
                 requestDigest: request.payloadDigest,
-                serialNumber: 'sn-2',
+                serialNumber: options.mismatchRead === true ? 'sn-1' : 'sn-2',
                 priorSerialNumber: 'sn-1',
               },
             }
@@ -2484,6 +2528,7 @@ describe('P02-30 lifecycle control helpers', () => {
     expect(earlierRead.state.claims).toEqual([4_000])
     expect(earlierRead.state.reads).toBe(1)
     expect(earlierRead.state.records).toEqual([{ conclusion: 'succeeded', matchedOperation: true, now: 1_000 }])
+    expect(earlierRead.state.discards).toEqual([{ scope, runId: 'run_1', dispatchId: 'dispatch_1' }])
     earlierRead.app.close()
 
     interval.value = 9_000
@@ -2492,6 +2537,7 @@ describe('P02-30 lifecycle control helpers', () => {
     expect(earlierVerify.state.claims).toEqual([7_000])
     expect(earlierVerify.state.reads).toBe(1)
     expect(earlierVerify.state.records).toHaveLength(1)
+    expect(earlierVerify.state.discards).toEqual([{ scope, runId: 'run_1', dispatchId: 'dispatch_1' }])
     earlierVerify.app.close()
 
     now = 1_000
@@ -2502,7 +2548,26 @@ describe('P02-30 lifecycle control helpers', () => {
     expect(expiredAfterRead.state.attempts).toBe(1)
     expect(expiredAfterRead.state.reads).toBe(1)
     expect(expiredAfterRead.state.records).toHaveLength(0)
+    expect(expiredAfterRead.state.discards).toHaveLength(0)
     expiredAfterRead.app.close()
+
+    now = 1_000
+    interval.value = 3_000
+    const deadlineAfterRead = makeHarness({ advanceAfterReadTo: 10_000 })
+    await deadlineAfterRead.app.driveFromRecovery(scope)
+    expect(deadlineAfterRead.state.reads).toBe(1)
+    expect(deadlineAfterRead.state.records).toHaveLength(0)
+    expect(deadlineAfterRead.state.discards).toEqual([{ scope, runId: 'run_1', dispatchId: 'dispatch_1' }])
+    deadlineAfterRead.app.close()
+
+    now = 1_000
+    interval.value = 3_000
+    const unknownRemaining = makeHarness({ mismatchRead: true })
+    await unknownRemaining.app.driveFromRecovery(scope)
+    expect(unknownRemaining.state.reads).toBe(1)
+    expect(unknownRemaining.state.records).toEqual([{ conclusion: 'unknown', matchedOperation: false, now: 1_000 }])
+    expect(unknownRemaining.state.discards).toHaveLength(0)
+    unknownRemaining.app.close()
   })
 
   it('S2 readVerificationReceipt authorizes the full 40-field target, projects only the whitelist and masks before authority', async () => {
@@ -2827,6 +2892,7 @@ describe('P02-30 lifecycle control helpers', () => {
     let ordinaryResults = 0
     const ordinaryAbort = new AbortController()
     const ordinaryRun = executeLifecycleCalls({
+      businessAttemptBindings: legacyReadyPort(),
       ctx: ctx() as never,
       runId: 'run_1',
       clock: { now: () => 5_000 },
@@ -2901,6 +2967,7 @@ describe('P02-30 lifecycle control helpers', () => {
       },
     }
     const confirmedRun = executeLifecycleCalls({
+      businessAttemptBindings: legacyReadyPort(),
       ctx: ctx() as never,
       runId: 'run_1',
       clock: { now: () => 5_000 },
@@ -3095,6 +3162,7 @@ describe('P02-30 lifecycle control helpers', () => {
       let release: (() => void) | undefined
       let captured: { authorizationClosure?: unknown; nextProgress?: unknown; conclusion?: string } = {}
       const running = executeLifecycleCalls({
+        businessAttemptBindings: legacyReadyPort(),
         ctx: ctx() as never,
         runId: 'run_1',
         clock: { now: () => now },
@@ -3178,6 +3246,7 @@ describe('P02-30 lifecycle control helpers', () => {
     let dispatchCalls = 0
     let outcomeInput: { authorizationClosure?: unknown; nextProgress?: { checkpointRevision: number }; outcome?: { conclusion: string } } = {}
     const lateConfirmed = executeLifecycleCalls({
+      businessAttemptBindings: legacyReadyPort(),
       ctx: ctx() as never,
       runId: 'run_1',
       clock: { now: () => now },
@@ -3236,6 +3305,7 @@ describe('P02-30 lifecycle control helpers', () => {
     let consumeEntered = 0
     let releaseConsume: (() => void) | undefined
     const consumedNotSent = executeLifecycleCalls({
+      businessAttemptBindings: legacyReadyPort(),
       ctx: ctx() as never,
       runId: 'run_1',
       clock: { now: () => now },
@@ -3346,6 +3416,7 @@ describe('P02-30 lifecycle control helpers', () => {
       let rejectedByClosureGuard = 0
       const captured: CapturedOrdinary[] = []
       const running = executeLifecycleCalls({
+        businessAttemptBindings: legacyReadyPort(),
         ctx: ctx() as never,
         runId: 'run_1',
         clock: {
@@ -3559,7 +3630,7 @@ describe('P02-30 lifecycle control helpers', () => {
     const fresh = makeHarness()
     await fresh.app.driveFromRecovery(scope)
     expect(fresh.state.resolves).toHaveLength(1)
-    expect(fresh.state.stateReads).toEqual(['run_exp'])
+    expect(fresh.state.stateReads).toEqual(['run_exp', 'run_exp'])
     expect(fresh.state.recoveryScans).toBe(1)
     expect(fresh.state.pendingScans).toBe(1)
     expect(fresh.state.modelCalls).toBe(0)
@@ -3571,7 +3642,7 @@ describe('P02-30 lifecycle control helpers', () => {
     })
     await expect(faulted.app.driveFromRecovery(scope)).rejects.toThrow('host unavailable')
     expect(faulted.state.resolves).toHaveLength(1)
-    expect(faulted.state.stateReads).toEqual(['run_exp', 'run_fail'])
+    expect(faulted.state.stateReads).toEqual(['run_exp', 'run_exp', 'run_fail', 'run_fail'])
     expect(faulted.state.modelCalls).toBe(0)
     faulted.app.close()
 
@@ -3600,7 +3671,7 @@ describe('P02-30 lifecycle control helpers', () => {
     })
     await allExpired.app.driveFromRecovery(scope)
     expect(allExpired.state.resolves).toHaveLength(1)
-    expect(allExpired.state.stateReads).toEqual(['run_exp'])
+    expect(allExpired.state.stateReads).toEqual(['run_exp', 'run_exp'])
     expect(allExpired.state.claimCalls).toBe(0)
     expect(allExpired.state.modelCalls).toBe(0)
     allExpired.app.close()
@@ -3890,6 +3961,7 @@ describe('P02-30 lifecycle control helpers', () => {
         boundRead: 0,
       }
       const summary = await executeLifecycleCalls({
+        businessAttemptBindings: legacyReadyPort(),
         ctx: options.ctx ?? (ctx() as never),
         runId: 'run_1',
         clock: { now: options.clock ?? (() => 5_000) },
@@ -4172,6 +4244,7 @@ describe('P02-30 lifecycle control helpers', () => {
       const counters = { consume: 0, dispatch: 0, outcomes: 0, resolverCalls: 0 }
       let capturedNow: number | undefined
       const summary = await executeLifecycleCalls({
+        businessAttemptBindings: legacyReadyPort(),
         ctx: ctx() as never,
         runId: 'run_1',
         clock: { now: () => 5_000 },
@@ -4364,6 +4437,7 @@ describe('P02-30 lifecycle control helpers', () => {
     const run = async (resolver: unknown) => {
       const counters = { consume: 0, dispatch: 0, outcomes: 0 }
       const summary = await executeLifecycleCalls({
+        businessAttemptBindings: legacyReadyPort(),
         ctx: ctx() as never,
         runId: 'run_1',
         clock: { now: () => 5_000 },
@@ -4466,6 +4540,7 @@ describe('P02-30 lifecycle control helpers', () => {
       let index = 0
       const consumeNows: number[] = []
       const summary = await executeLifecycleCalls({
+        businessAttemptBindings: legacyReadyPort(),
         ctx: ctx() as never,
         runId: 'run_1',
         clock: { now: () => script[Math.min(index++, script.length - 1)]! },
@@ -4575,6 +4650,7 @@ describe('P02-30 lifecycle control helpers', () => {
         readonly call?: Record<string, unknown>
         readonly resolution?: (request: ResolverRequest) => unknown
         readonly advanceAfterResolve?: (advance: (to: number) => void) => void
+        readonly noNextWait?: boolean
       } = {}
     ) => {
       let now = 5_000
@@ -4684,9 +4760,9 @@ describe('P02-30 lifecycle control helpers', () => {
                   committedAt: 6_000,
                 },
                 event: { id: 'evt_1', scope, runId: 'run_1', sequence: 3, kind: 'input.submitted', committedAt: 6_000 },
-                nextWait: { id: 'wait_2', inputRevision: 2 },
-                wakeScheduler: false,
-                operationStatus: 'awaiting_approval',
+                ...(options.noNextWait === true ? {} : { nextWait: { id: 'wait_2', inputRevision: 2 } }),
+                wakeScheduler: options.noNextWait === true,
+                operationStatus: options.noNextWait === true ? 'ready' : 'awaiting_approval',
               },
             }
           },
@@ -4825,6 +4901,17 @@ describe('P02-30 lifecycle control helpers', () => {
     expect(unknownField.resolverCalls).toHaveLength(0)
     expect(unknownField.resolveCalls).toHaveLength(0)
     unknownField.app.close()
+
+    const qualifiedSubmit = makeHarness({ noNextWait: true })
+    const qualifiedResult = await qualifiedSubmit.submit()
+    expect(qualifiedResult.kind).toBe('ok')
+    if (qualifiedResult.kind === 'ok') {
+      expect(qualifiedResult.value.kind).toBe('committed')
+      expect(qualifiedResult.value.resolve.nextWait).toBeUndefined()
+      expect(qualifiedResult.value.wakeScheduler).toBe(true)
+    }
+    expect(qualifiedSubmit.resolveCalls).toHaveLength(1)
+    qualifiedSubmit.app.close()
 
     const replay = makeHarness({ openWait: false })
     const replayResult = await replay.submit()

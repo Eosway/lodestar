@@ -171,22 +171,16 @@ export async function executeLifecycleCalls(input: {
   }
   const owner = input.owner
   const aborted = (): boolean => input.signal?.aborted === true
-  const BINDING_PORT_MARKER = Symbol.for('lodestar.control.businessAttemptBindings')
   const acquireAttempt = async (request: {
     readonly purpose: 'business-read' | 'confirmed-write' | 'bound-read'
     readonly attemptId: string
     readonly operationId: string
     readonly dispatchId?: string
-  }): Promise<{ readonly release: () => void } | 'deferred' | undefined> => {
-    const markerPresent = Object.prototype.hasOwnProperty.call(input.lifecycle as object, BINDING_PORT_MARKER)
-    const fromLifecycle = markerPresent ? ((input.lifecycle as unknown as Record<symbol, unknown>)[BINDING_PORT_MARKER] ?? undefined) : undefined
-    const port = input.businessAttemptBindings ?? (fromLifecycle as import('../ports.js').BusinessAttemptBindingPort | undefined)
+  }): Promise<{ readonly release: () => void } | 'deferred'> => {
+    const port = input.businessAttemptBindings
     if (port === undefined) {
-      if (markerPresent) {
-        const { ControlConfigurationError } = await import('../ports.js')
-        throw new ControlConfigurationError('business_attempt_binding_port_required')
-      }
-      return undefined
+      const { ControlConfigurationError } = await import('../ports.js')
+      throw new ControlConfigurationError('business_attempt_binding_port_required')
     }
     const result = await port.acquire({
       scope: { subjectId: input.ctx.scope.subjectId, domainId: input.ctx.scope.domainId },

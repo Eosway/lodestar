@@ -30,7 +30,19 @@ async function until(check: () => boolean): Promise<void> {
   throw new Error('condition was not reached')
 }
 
-function makeHarness(options: { readonly prepareGate?: Promise<void>; readonly stopSession?: () => Promise<void> } = {}) {
+function makeHarness(
+  options: {
+    readonly prepareGate?: Promise<void>
+    readonly stopSession?: () => Promise<void>
+    readonly notifyTerminal?: (notification: {
+      readonly scope: TrustedScope
+      readonly runId: string
+      readonly status: 'completed' | 'failed' | 'cancelled'
+    }) => Promise<void>
+    readonly bindingPort?: Parameters<typeof createLifecycleApplication>[0]['businessAttemptBindings']
+    readonly pendingVerificationItems?: readonly Record<string, unknown>[]
+  } = {}
+) {
   let prepareCount = 0
   const makeState = (targetRunId: string): Record<string, unknown> => ({
     runId: targetRunId,
@@ -89,6 +101,12 @@ function makeHarness(options: { readonly prepareGate?: Promise<void>; readonly s
         value: { runId: input?.runId ?? runId, conversationId: 'conv_order', scope, throughSequence: 0, lastSequence: 0, entries: [] },
       }
     },
+    async readPendingVerificationPage(input?: { readonly afterDispatchId?: string }) {
+      return {
+        ok: true as const,
+        value: input?.afterDispatchId === undefined ? [...(options.pendingVerificationItems ?? [])] : [],
+      }
+    },
     async finalizeRun(input?: { readonly runId?: string }) {
       const target = stateOf(input?.runId)
       states.set(String(target.runId), { ...target, status: 'completed', owner: undefined })
@@ -139,6 +157,7 @@ function makeHarness(options: { readonly prepareGate?: Promise<void>; readonly s
   }
   const app = createLifecycleApplication({
     instanceId: 'inst_order',
+    ...(options.bindingPort === undefined ? {} : { businessAttemptBindings: options.bindingPort }),
     definitions: [],
     clock: { now: () => now },
     authority,
@@ -152,7 +171,10 @@ function makeHarness(options: { readonly prepareGate?: Promise<void>; readonly s
     } as never,
     interaction: {} as never,
     authorization: { closeRunContexts() {} } as never,
-    notifications: { async notifyCommitted() {} },
+    notifications: {
+      async notifyCommitted() {},
+      ...(options.notifyTerminal === undefined ? {} : { notifyTerminal: options.notifyTerminal }),
+    },
     modelExecution: modelExecution as never,
     operationExecutor: {} as never,
     resolver: {
@@ -469,6 +491,139 @@ describe('B1 lifecycle admission gate and pending wake order', () => {
     await until(() => h.prepareCalls.length === 1 && h.authorityCalls.some((call) => call.action === 'model.request'))
     expect(h.prepareCalls).toHaveLength(1)
     expect(h.authorityCalls.find((call) => call.action === 'model.request')?.authorizationRef).toBe('req-trusted-gate')
+    await h.app.close()
+  })
+
+  it('normal completion notifies terminal after stopSession and keeps activeDrives tracked until cleanup finishes', async () => {
+    const events: string[] = []
+    let releaseNotify!: () => void
+    const notifyGate = new Promise<void>((resolve) => {
+      releaseNotify = resolve
+    })
+    const h = makeHarness({
+      stopSession: async () => {
+        events.push('stopSession')
+      },
+      notifyTerminal: async (notification) => {
+        events.push(`notifyTerminal:${notification.status}`)
+        await notifyGate
+      },
+    })
+    h.setStatus(runId, 'completed')
+    const firstDrive = h.app.drive(scope, runId, ctx('req-normal-terminal'))
+    for (let index = 0; index < 200 && !events.includes('notifyTerminal:completed'); index += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 5))
+    }
+    expect(events).toContain('notifyTerminal:completed')
+    expect(events).toEqual(['stopSession', 'notifyTerminal:completed'])
+    h.app.close()
+    let drained = false
+    const draining = h.app.drain!().then(() => {
+      drained = true
+    })
+    await Promise.resolve()
+    expect(drained).toBe(false)
+    expect(h.app.registerAdmissionGate(scope, runId, gate('closed'))).toBe(false)
+    releaseNotify()
+    await draining
+    await firstDrive
+    expect(drained).toBe(true)
+    expect(events.filter((entry) => entry.startsWith('notifyTerminal:'))).toHaveLength(1)
+  })
+
+  it('does not notify terminal while a run remains non-terminal and keeps the run exclusive through cleanup', async () => {
+    const notifications: string[] = []
+    const h = makeHarness({
+      notifyTerminal: async (notification) => {
+        notifications.push(notification.status)
+      },
+    })
+    h.setStatus(runId, 'running')
+    await h.app.drive(scope, runId, ctx('req-not-terminal'))
+    expect(notifications).toHaveLength(0)
+    await h.app.close()
+  })
+
+  it('close clears pending wakes and current gates and leaves no side effects when called again', async () => {
+    const h = makeHarness()
+    const g1 = gate('close-state')
+    expect(h.app.registerAdmissionGate(scope, runId, g1)).toBe(true)
+    h.app.requestWake(scope, runId, g1, ctx('req-close-state'))
+    h.app.close()
+    expect(h.app.registerAdmissionGate(scope, runId, g1)).toBe(false)
+    expect(h.app.registerAdmissionGate(scope, runId, gate('close-other'))).toBe(false)
+    expect(h.app.releaseAdmissionGate(scope, runId, g1)).toBe(false)
+    h.app.drainPendingWake(scope, runId)
+    await h.app.drain!()
+    expect(h.prepareCalls).toHaveLength(0)
+    expect(h.authorityCalls).toHaveLength(0)
+  })
+
+  it('model-only drive with no business binding port keeps the non-business path working', async () => {
+    const h = makeHarness()
+    await h.app.drive(scope, runId, ctx('req-model-only'))
+    expect(h.prepareCalls).toHaveLength(1)
+    expect(h.authorityCalls.some((call) => call.action === 'model.request')).toBe(true)
+    await h.app.close()
+  })
+
+  it('targeted pending verification scan discards expired or exhausted retained dispatch grants without crossing into other work', async () => {
+    const discards: Array<{ readonly scope: TrustedScope; readonly runId: string; readonly dispatchId: string }> = []
+    const boundReadCalls: string[] = []
+    const h = makeHarness({
+      bindingPort: {
+        async acquire() {
+          return { kind: 'ready' as const, handle: 'ready-targeted' as never, release() {} }
+        },
+        release() {},
+        discardVerification(discardScope: TrustedScope, discardRunId: string, dispatchId: string) {
+          discards.push({ scope: discardScope, runId: discardRunId, dispatchId })
+        },
+      },
+      pendingVerificationItems: [
+        {
+          dispatchId: 'dispatch_expired',
+          runId: runId as string,
+          operationId: 'op_expired',
+          inputRevision: 1,
+          capabilityRevision: '1',
+          bindingRevision: 'b',
+          verificationRevision: 'v',
+          readCapabilityRef: 'read',
+          boundReadTarget: 'target',
+          maxAttempts: 2,
+          attempts: 0,
+          verificationDeadline: 1,
+        },
+        {
+          dispatchId: 'dispatch_exhausted',
+          runId: runId as string,
+          operationId: 'op_exhausted',
+          inputRevision: 1,
+          capabilityRevision: '1',
+          bindingRevision: 'b',
+          verificationRevision: 'v',
+          readCapabilityRef: 'read',
+          boundReadTarget: 'target',
+          maxAttempts: 2,
+          attempts: 2,
+          verificationDeadline: 10_000,
+        },
+      ],
+    })
+    h.setStatus(runId, 'completed')
+    const g1 = gate('targeted-verify')
+    expect(h.app.registerAdmissionGate(scope, runId, g1)).toBe(true)
+    h.app.requestWake(scope, runId, g1, ctx('req-targeted-verify'), ['dispatch_expired', 'dispatch_exhausted'])
+    expect(h.app.releaseAdmissionGate(scope, runId, g1)).toBe(true)
+    h.app.drainPendingWake(scope, runId)
+    for (let index = 0; index < 2_000 && discards.length < 2; index += 1) await Promise.resolve()
+    await h.app.drain!()
+    expect(discards).toEqual([
+      { scope, runId: runId as string, dispatchId: 'dispatch_expired' },
+      { scope, runId: runId as string, dispatchId: 'dispatch_exhausted' },
+    ])
+    expect(boundReadCalls).toHaveLength(0)
     await h.app.close()
   })
 })

@@ -284,18 +284,33 @@ function openRound(databasePath: string, runId: string): { blockId: string; revi
   }
 }
 
-async function startBackendServer(): Promise<{ readonly url: string; readonly requests: Array<{ readonly method: string; readonly url: string }> }> {
+async function startBackendServer(
+  options: {
+    readonly dropFirstPost?: boolean
+    readonly getGate?: { readonly entered: () => void; readonly release: Promise<void> }
+  } = {}
+): Promise<{ readonly url: string; readonly requests: Array<{ readonly method: string; readonly url: string }> }> {
   const requests: Array<{ readonly method: string; readonly url: string }> = []
-  const server = createServer((request: IncomingMessage, response: ServerResponse) => {
+  let postDropped = false
+  const server = createServer(async (request: IncomingMessage, response: ServerResponse) => {
     requests.push({ method: request.method ?? '', url: request.url ?? '' })
     const url = new URL(request.url ?? '/', 'http://127.0.0.1')
     if (request.method === 'GET' && url.pathname === '/api/device') {
+      if (options.getGate !== undefined) {
+        options.getGate.entered()
+        await options.getGate.release
+      }
       const sn = url.searchParams.get('sn') ?? 'SN-50'
       response.writeHead(200, { 'content-type': 'application/json' })
       response.end(JSON.stringify({ error: 0, result: { list: [{ sn }], pagination: { total: 1 } } }))
       return
     }
     if (request.method === 'POST' && url.pathname === '/api/device/add') {
+      if (options.dropFirstPost === true && !postDropped) {
+        postDropped = true
+        response.destroy()
+        return
+      }
       response.writeHead(200, { 'content-type': 'application/json' })
       response.end(JSON.stringify({ error: 0 }))
       return
@@ -874,10 +889,13 @@ describe('P02-50 lifecycle command gate order over real HTTP', () => {
     expect(bindSpy).not.toHaveBeenCalled()
     expect(controlCalls.requestWake).toBe(0)
     expect(controlCalls.registerAdmissionGate).toBe(0)
+    expect(controlCalls.releaseAdmissionGate).toBe(0)
+    expect(controlCalls.drainPendingWake).toBe(0)
+    expect(controlCalls.drive).toBe(0)
     const db = new DatabaseSync(databasePath, { readOnly: true })
     try {
       const count = Number((db.prepare('SELECT COUNT(*) AS count FROM runtime_runs').get() as { readonly count: number }).count)
-      expect(count).toBeLessThanOrEqual(1)
+      expect(count).toBe(0)
     } finally {
       db.close()
     }
@@ -1217,4 +1235,121 @@ describe('P02-50 lifecycle command gate order over real HTTP', () => {
       store.close()
     }
   }, 20_000)
+
+  it('keeps pending unknown non-terminal, preserves terminal verify across cancel replay, and cleans after verification', async () => {
+    const dir = await writeCapsetDir()
+    const capset = await loadCapsetFromDisk({ dir, schemas: loadSchemas(), dataScopePolicy: 'off' })
+    const databasePath = prepareDatabase('unknown-terminal')
+    const fixture = makeHost()
+    fixture.setModelAllowed(true)
+    let getEntered!: () => void
+    const enteredPromise = new Promise<void>((resolve) => {
+      getEntered = resolve
+    })
+    let releaseGet!: () => void
+    const getRelease = new Promise<void>((resolve) => {
+      releaseGet = resolve
+    })
+    const backend = await startBackendServer({
+      dropFirstPost: true,
+      getGate: { entered: getEntered, release: getRelease },
+    })
+    const model = await startModelServer({ name: 'device.add', args: { sn: 'SN-UNKNOWN', type: 1, state: 1, description: 'unknown terminal' } })
+    const started = await startGovernedServer(
+      { ...env(databasePath, model.url), BACKEND_BASE_URL: `${backend.url}/api`, LODESTAR_WRITE_TOOLS: 'on' },
+      {
+        governanceHost: fixture,
+        signals: false,
+        loadCapset: async () => capset,
+        listen: (app) => app.listen({ host: '127.0.0.1', port: 0 }),
+      }
+    )
+    startedServers.push(started)
+    const address = started.address.replace(/\/$/, '')
+    const created = await fetch(`${address}/runs`, {
+      method: 'POST',
+      headers: { ...headers, 'idempotency-key': 'p02-50-unknown-terminal-create' },
+      body: JSON.stringify({ input: 'unknown terminal' }),
+    })
+    expect(created.status).toBe(202)
+    const { runId } = (await created.json()) as { readonly runId: string }
+    let waitId: string | undefined
+    await waitUntil(async () => {
+      const response = await fetch(`${address}/runs/${runId}/waits`, { headers })
+      if (response.status !== 200) return false
+      const body = (await response.json()) as { readonly waits?: readonly { readonly id?: string; readonly kind?: string }[] }
+      waitId = body.waits?.find((candidate) => candidate.kind === 'approval')?.id
+      return waitId !== undefined
+    })
+    const decided = await fetch(`${address}/runs/${runId}/waits/${waitId}/decision`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ decision: 'approve' }),
+    })
+    expect([200, 201]).toContain(decided.status)
+    await waitUntil(() => backend.requests.some((request) => request.method === 'POST'))
+    await waitUntil(async () => {
+      const response = await fetch(`${address}/runs/${runId}/snapshot`, { headers })
+      const body = (await response.json()) as { readonly run: { readonly status?: string } }
+      if (body.run.status === 'completed' || body.run.status === 'failed' || body.run.status === 'cancelled') return false
+      const countDb = new DatabaseSync(databasePath, { readOnly: true })
+      try {
+        const unknownCount = Number(
+          (
+            countDb.prepare("SELECT COUNT(*) AS count FROM runtime_operations WHERE run_id = ? AND outcome_kind = 'unknown'").get(runId) as {
+              readonly count: number
+            }
+          ).count
+        )
+        return unknownCount >= 1
+      } finally {
+        countDb.close()
+      }
+    })
+    const pendingDb = new DatabaseSync(databasePath, { readOnly: true })
+    try {
+      const unknownCount = Number(
+        (
+          pendingDb.prepare("SELECT COUNT(*) AS count FROM runtime_operations WHERE run_id = ? AND outcome_kind = 'unknown'").get(runId) as {
+            readonly count: number
+          }
+        ).count
+      )
+      expect(unknownCount).toBeGreaterThanOrEqual(1)
+    } finally {
+      pendingDb.close()
+    }
+    expect(started.credentials.currentCount()).toBeGreaterThan(0)
+    expect(started.credentials.terminalVerifyCount()).toBe(0)
+
+    const cancelled = await fetch(`${address}/runs/${runId}/cancel`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({}),
+    })
+    expect(cancelled.status).toBe(202)
+    await waitUntil(async () => {
+      const response = await fetch(`${address}/runs/${runId}/snapshot`, { headers })
+      return ((await response.json()) as { readonly run: { readonly status?: string } }).run.status === 'cancelled'
+    })
+    expect(started.credentials.currentCount()).toBe(0)
+    expect(started.credentials.terminalVerifyCount()).toBe(1)
+
+    const cancelReplay = await fetch(`${address}/runs/${runId}/cancel`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({}),
+    })
+    expect(cancelReplay.status).toBe(202)
+    expect(await cancelReplay.json()).toMatchObject({ runId, accepted: true })
+    expect(started.credentials.terminalVerifyCount()).toBe(1)
+
+    await enteredPromise
+    releaseGet()
+    await waitUntil(() => started.credentials.terminalVerifyCount() === 0)
+    expect(started.credentials.currentCount()).toBe(0)
+    expect(backend.requests.filter((request) => request.method === 'POST')).toHaveLength(1)
+    expect(backend.requests.filter((request) => request.method === 'GET').length).toBeGreaterThanOrEqual(1)
+    expect(model.requests).toHaveLength(1)
+  }, 30_000)
 })
