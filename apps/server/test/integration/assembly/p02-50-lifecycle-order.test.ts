@@ -1736,4 +1736,893 @@ describe('P02-50 lifecycle command gate order over real HTTP', () => {
       await started.close().catch(() => undefined)
     }
   }, 30_000)
+
+  type B2WaitingRun = {
+    readonly address: string
+    readonly databasePath: string
+    readonly fixture: ReturnType<typeof makeHost>
+    readonly backend: Awaited<ReturnType<typeof startBackendServer>>
+    readonly model: Awaited<ReturnType<typeof startModelServer>>
+    readonly started: Awaited<ReturnType<typeof startGovernedServer>>
+    readonly runId: string
+    readonly waitId: string
+  }
+
+  type B2WaitIdentity = {
+    readonly waitId: string
+    readonly operationId: string
+    readonly inputVersion: number
+    readonly expiresAt: string
+  }
+
+  type B2DecisionView = {
+    readonly id: string
+    readonly waitId: string
+    readonly operationId: string
+    readonly inputVersion: number
+    readonly action: 'approve' | 'reject'
+    readonly actorId: string
+    readonly decidedAt: string
+  }
+
+  type B2State = {
+    readonly run: Record<string, unknown> | undefined
+    readonly waits: readonly Record<string, unknown>[]
+    readonly operations: readonly Record<string, unknown>[]
+    readonly calls: readonly Record<string, unknown>[]
+    readonly decisions: readonly Record<string, unknown>[]
+    readonly rejectedAudits: readonly Record<string, unknown>[]
+    readonly events: readonly { readonly seq: number; readonly type: string; readonly payload: string }[]
+    readonly toolResults: readonly Record<string, unknown>[]
+    readonly receipts: readonly { readonly kind: string; readonly count: number }[]
+    readonly terminals: number
+    readonly approvals: number
+  }
+
+  function b2ResetControl(): void {
+    for (const key of Object.keys(controlCalls) as Array<keyof typeof controlCalls>) controlCalls[key] = 0
+  }
+
+  function b2WaitIdentity(databasePath: string, waitId: string): B2WaitIdentity {
+    const db = new DatabaseSync(databasePath, { readOnly: true })
+    try {
+      const row = db.prepare('SELECT operation_id, input_version, expires_at FROM runtime_waits WHERE id = ?').get(waitId) as
+        { readonly operation_id?: string; readonly input_version?: number; readonly expires_at?: string } | undefined
+      if (row?.operation_id === undefined || row.input_version === undefined || row.expires_at === undefined) {
+        throw new Error('wait identity missing')
+      }
+      return { waitId, operationId: row.operation_id, inputVersion: row.input_version, expiresAt: row.expires_at }
+    } finally {
+      db.close()
+    }
+  }
+
+  function b2Snapshot(databasePath: string, runId: string): string {
+    const db = new DatabaseSync(databasePath, { readOnly: true })
+    try {
+      const tables = (
+        db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all() as Array<{
+          readonly name: string
+        }>
+      ).map((row) => row.name)
+      const runRow = db.prepare('SELECT conversation_id FROM runtime_runs WHERE id = ?').get(runId) as { readonly conversation_id?: string } | undefined
+      const snapshot: Record<string, readonly string[]> = {}
+      for (const table of tables) {
+        const columns = (db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ readonly name: string }>).map((column) => column.name)
+        let rows: unknown[] = []
+        if (table === 'runtime_runs') rows = db.prepare('SELECT * FROM runtime_runs WHERE id = ?').all(runId)
+        else if (table === 'runtime_conversations') {
+          rows = runRow?.conversation_id === undefined ? [] : db.prepare('SELECT * FROM runtime_conversations WHERE id = ?').all(runRow.conversation_id)
+        } else if (columns.includes('run_id')) rows = db.prepare(`SELECT * FROM ${table} WHERE run_id = ?`).all(runId)
+        else if (table === 'runtime_session_entry_internal') {
+          rows = db
+            .prepare('SELECT * FROM runtime_session_entry_internal WHERE entry_id IN (SELECT id FROM runtime_session_entries WHERE run_id = ?)')
+            .all(runId)
+        } else if (table === 'runtime_operation_inputs') {
+          rows = db.prepare('SELECT * FROM runtime_operation_inputs WHERE operation_id IN (SELECT id FROM runtime_operations WHERE run_id = ?)').all(runId)
+        } else if (table === 'runtime_lifecycle_verifications') {
+          rows = db
+            .prepare(
+              'SELECT * FROM runtime_lifecycle_verifications WHERE dispatch_id IN (SELECT dispatch_id FROM runtime_lifecycle_dispatches WHERE run_id = ?)'
+            )
+            .all(runId)
+        }
+        snapshot[table] = rows.map((row) => JSON.stringify(row)).sort()
+      }
+      return JSON.stringify(snapshot)
+    } finally {
+      db.close()
+    }
+  }
+
+  function b2State(databasePath: string, runId: string): B2State {
+    const db = new DatabaseSync(databasePath, { readOnly: true })
+    try {
+      const count = (sql: string, ...args: string[]): number => Number((db.prepare(sql).get(...args) as { readonly count?: number } | undefined)?.count ?? 0)
+      return {
+        run: db.prepare('SELECT * FROM runtime_runs WHERE id = ?').get(runId) as Record<string, unknown> | undefined,
+        waits: db.prepare('SELECT * FROM runtime_waits WHERE run_id = ?').all(runId) as Array<Record<string, unknown>>,
+        operations: db.prepare('SELECT * FROM runtime_operations WHERE run_id = ?').all(runId) as Array<Record<string, unknown>>,
+        calls: db.prepare('SELECT * FROM runtime_lifecycle_calls WHERE run_id = ? ORDER BY ordinal').all(runId) as Array<Record<string, unknown>>,
+        decisions: db.prepare('SELECT * FROM runtime_decisions WHERE run_id = ?').all(runId) as Array<Record<string, unknown>>,
+        rejectedAudits: db.prepare("SELECT * FROM runtime_audit_log WHERE run_id = ? AND code = 'WAIT_REJECTED'").all(runId) as Array<Record<string, unknown>>,
+        events: db.prepare('SELECT seq, type, payload FROM runtime_events WHERE run_id = ? ORDER BY seq').all(runId) as Array<{
+          readonly seq: number
+          readonly type: string
+          readonly payload: string
+        }>,
+        toolResults: db.prepare("SELECT * FROM runtime_session_entries WHERE run_id = ? AND kind = 'tool_result' ORDER BY seq").all(runId) as Array<
+          Record<string, unknown>
+        >,
+        receipts: db
+          .prepare('SELECT kind, COUNT(*) AS count FROM runtime_lifecycle_receipts WHERE run_id = ? GROUP BY kind ORDER BY kind')
+          .all(runId) as Array<{ readonly kind: string; readonly count: number }>,
+        terminals: count('SELECT COUNT(*) AS count FROM runtime_lifecycle_terminals WHERE run_id = ?', runId),
+        approvals: count('SELECT COUNT(*) AS count FROM runtime_lifecycle_approvals WHERE run_id = ?', runId),
+      }
+    } finally {
+      db.close()
+    }
+  }
+
+  function b2ReceiptCount(state: B2State, kind: string): number {
+    return Number(state.receipts.find((receipt) => receipt.kind === kind)?.count ?? 0)
+  }
+
+  function b2ExpectCommittedReject(state: B2State, runId: string, identity: B2WaitIdentity, decisionId: string): string {
+    expect(state.decisions).toHaveLength(1)
+    expect(state.decisions[0]).toMatchObject({
+      id: decisionId,
+      wait_id: identity.waitId,
+      operation_id: identity.operationId,
+      run_id: runId,
+      input_version: identity.inputVersion,
+      action: 'reject',
+      actor_id: 'actor_a',
+      actor_name: null,
+    })
+    expect(state.rejectedAudits).toHaveLength(1)
+    const audit = state.rejectedAudits[0]!
+    expect(audit).toMatchObject({
+      run_id: runId,
+      operation_id: identity.operationId,
+      input_version: identity.inputVersion,
+      decision_id: null,
+      actor_id: 'actor_a',
+      outbound: 0,
+      ok: 0,
+      code: 'WAIT_REJECTED',
+      reason: 'rejected',
+    })
+    const auditId = String(audit.id)
+    expect(state.waits).toHaveLength(1)
+    expect(state.waits[0]).toMatchObject({
+      id: identity.waitId,
+      status: 'rejected',
+      decision_id: decisionId,
+      input_version: identity.inputVersion,
+      expires_at: identity.expiresAt,
+    })
+    expect(state.operations).toHaveLength(1)
+    expect(state.operations[0]).toMatchObject({
+      status: 'rejected',
+      outcome_kind: 'rejected',
+      outcome_outbound: 0,
+      outcome_audit_id: auditId,
+      outcome_decision_id: decisionId,
+      outcome_wait_id: identity.waitId,
+      decision_id: decisionId,
+      decision_actor_id: 'actor_a',
+      current_wait_id: null,
+      input_version: identity.inputVersion,
+    })
+    expect(state.calls).toHaveLength(1)
+    expect(state.calls[0]).toMatchObject({ conclusion: 'not-executed', result_ref: auditId })
+    const decisionEvents = state.events.filter(
+      (event) => event.type === 'decision.recorded' || event.type === 'wait.closed' || event.type === 'operation.updated'
+    )
+    expect(decisionEvents.map((event) => event.type)).toEqual(['decision.recorded', 'wait.closed', 'operation.updated'])
+    for (let index = 1; index < decisionEvents.length; index += 1) {
+      expect(decisionEvents[index]!.seq).toBe(decisionEvents[index - 1]!.seq + 1)
+    }
+    const decisionPayload = JSON.parse(decisionEvents[0]!.payload) as { readonly decision?: Record<string, unknown> }
+    expect(decisionPayload.decision).toMatchObject({
+      id: decisionId,
+      action: 'reject',
+      actorId: 'actor_a',
+      waitId: identity.waitId,
+      operationId: identity.operationId,
+    })
+    const waitPayload = JSON.parse(decisionEvents[1]!.payload) as { readonly wait?: Record<string, unknown> }
+    expect(waitPayload.wait).toMatchObject({ id: identity.waitId, status: 'rejected', decisionId })
+    const operationPayload = JSON.parse(decisionEvents[2]!.payload) as { readonly operation?: Record<string, unknown> }
+    expect(operationPayload.operation).toMatchObject({
+      id: identity.operationId,
+      status: 'rejected',
+      decisionId,
+      decisionActorId: 'actor_a',
+      outcome: { kind: 'rejected', outbound: false, decisionId },
+    })
+    return auditId
+  }
+
+  function b2ParseSse(text: string): Array<Record<string, unknown>> {
+    const parsed: Array<Record<string, unknown>> = []
+    for (const frame of text.split('\n\n')) {
+      if (!frame.includes('event: run-event')) continue
+      const line = frame.split('\n').find((candidate) => candidate.startsWith('data: '))
+      if (line === undefined) continue
+      parsed.push(JSON.parse(line.slice('data: '.length)) as Record<string, unknown>)
+    }
+    return parsed
+  }
+
+  async function b2StartWaitingRun(prefix: string, sweepMs = '600000'): Promise<B2WaitingRun> {
+    const dir = await writeCapsetDir()
+    const capset = await loadCapsetFromDisk({ dir, schemas: loadSchemas(), dataScopePolicy: 'off' })
+    const databasePath = prepareDatabase(prefix)
+    const fixture = makeHost()
+    fixture.setModelAllowed(false)
+    const backend = await startBackendServer()
+    const model = await startModelServer({
+      name: 'device.add',
+      args: { sn: 'SN-B2', type: 1, state: 1, description: `b2 reject ${prefix}` },
+    })
+    const started = await startGovernedServer(
+      { ...env(databasePath, model.url), BACKEND_BASE_URL: `${backend.url}/api`, LODESTAR_WRITE_TOOLS: 'on', LODESTAR_APPROVAL_SWEEP_MS: sweepMs },
+      {
+        governanceHost: fixture,
+        signals: false,
+        loadCapset: async () => capset,
+        listen: (app) => app.listen({ host: '127.0.0.1', port: 0 }),
+      }
+    )
+    startedServers.push(started)
+    const address = started.address.replace(/\/$/, '')
+    fixture.setModelAllowed(true)
+    const created = await fetch(`${address}/runs`, {
+      method: 'POST',
+      headers: { ...headers, 'idempotency-key': `b2-reject-create-${prefix}` },
+      body: JSON.stringify({ input: `b2 reject ${prefix}` }),
+    })
+    expect(created.status).toBe(202)
+    const { runId } = (await created.json()) as { readonly runId: string }
+    let waitId: string | undefined
+    await waitUntil(async () => {
+      const response = await fetch(`${address}/runs/${runId}/waits`, { headers })
+      if (response.status !== 200) return false
+      const body = (await response.json()) as { readonly waits?: readonly { readonly id?: string; readonly kind?: string }[] }
+      waitId = body.waits?.find((candidate) => candidate.kind === 'approval')?.id
+      return waitId !== undefined
+    }, 10_000)
+    return { address, databasePath, fixture, backend, model, started, runId, waitId: waitId! }
+  }
+
+  async function b2PostDecision(address: string, runId: string, waitId: string, decision: 'approve' | 'reject'): Promise<Awaited<ReturnType<typeof fetch>>> {
+    return fetch(`${address}/runs/${runId}/waits/${waitId}/decision`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ decision }),
+    })
+  }
+
+  async function b2WaitCompleted(address: string, runId: string, timeoutMs = 15_000): Promise<void> {
+    await waitUntil(async () => {
+      const response = await fetch(`${address}/runs/${runId}/snapshot`, { headers })
+      if (response.status !== 200) return false
+      return ((await response.json()) as { readonly run?: { readonly status?: string } }).run?.status === 'completed'
+    }, timeoutMs)
+  }
+
+  async function b2ConcurrentDecisions(
+    scenario: B2WaitingRun,
+    actions: readonly ['reject' | 'approve', 'reject' | 'approve']
+  ): Promise<{
+    readonly first: { readonly status: number; readonly body: Record<string, unknown> }
+    readonly second: { readonly status: number; readonly body: Record<string, unknown> }
+  }> {
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const send = async (decision: 'reject' | 'approve'): Promise<{ readonly status: number; readonly body: Record<string, unknown> }> => {
+      await gate
+      const response = await b2PostDecision(scenario.address, scenario.runId, scenario.waitId, decision)
+      return { status: response.status, body: (await response.json()) as Record<string, unknown> }
+    }
+    const first = send(actions[0])
+    const second = send(actions[1])
+    release()
+    const [firstResult, secondResult] = await Promise.all([first, second])
+    return { first: firstResult, second: secondResult }
+  }
+
+  async function b2ZeroRowRejectCase(prefix: string, table: 'runtime_waits' | 'runtime_operations' | 'runtime_lifecycle_calls'): Promise<void> {
+    const scenario = await b2StartWaitingRun(prefix)
+    const { address, databasePath, started, model, backend, runId, waitId } = scenario
+    const identity = b2WaitIdentity(databasePath, waitId)
+    const bindSpy = vi.spyOn(started.credentials, 'bind')
+    b2ResetControl()
+    bindSpy.mockClear()
+    const triggerName = `b2_zero_row_${table}`
+    const triggerDb = new DatabaseSync(databasePath)
+    try {
+      triggerDb.exec(`CREATE TRIGGER ${triggerName} BEFORE UPDATE ON ${table} WHEN OLD.run_id = '${runId}' BEGIN SELECT RAISE(IGNORE); END`)
+    } finally {
+      triggerDb.close()
+    }
+    const before = b2Snapshot(databasePath, runId)
+    const rejected = await b2PostDecision(address, runId, waitId, 'reject')
+    const rejectedBody = (await rejected.json()) as Record<string, unknown>
+    expect(b2Snapshot(databasePath, runId)).toBe(before)
+    expect(rejected.status).toBe(409)
+    expect(rejectedBody).toMatchObject({ error: 'wait_already_decided' })
+    expect(bindSpy).not.toHaveBeenCalled()
+    expect(controlCalls).toMatchObject({ decideWait: 1, requestWake: 0, releaseAdmissionGate: 1, drainPendingWake: 1, drive: 0 })
+    expect(model.requests).toHaveLength(1)
+    expect(backend.requests).toEqual([])
+    const failed = b2State(databasePath, runId)
+    expect(failed.decisions).toHaveLength(0)
+    expect(failed.rejectedAudits).toHaveLength(0)
+    expect(failed.waits[0]).toMatchObject({ status: 'open', decision_id: null })
+    expect(failed.operations[0]).toMatchObject({ status: 'awaiting_approval', current_wait_id: waitId, decision_id: null })
+    expect(failed.calls[0]).toMatchObject({ conclusion: null, result_ref: null })
+    const dropDb = new DatabaseSync(databasePath)
+    try {
+      dropDb.exec(`DROP TRIGGER ${triggerName}`)
+    } finally {
+      dropDb.close()
+    }
+    b2ResetControl()
+    bindSpy.mockClear()
+    const recovered = await b2PostDecision(address, runId, waitId, 'reject')
+    expect(recovered.status).toBe(201)
+    const decision = (await recovered.json()) as { readonly id: string }
+    await b2WaitCompleted(address, runId)
+    const settled = b2State(databasePath, runId)
+    b2ExpectCommittedReject(settled, runId, identity, decision.id)
+    expect(settled.decisions).toHaveLength(1)
+    expect(settled.toolResults).toHaveLength(1)
+    expect(settled.toolResults[0]).toMatchObject({
+      tool_operation_id: identity.operationId,
+      tool_status: 'rejected',
+      tool_is_error: 1,
+    })
+    expect(settled.terminals).toBe(1)
+    expect(b2ReceiptCount(settled, 'turn.commit')).toBe(1)
+    expect(model.requests).toHaveLength(2)
+    expect(backend.requests).toEqual([])
+  }
+
+  it('B2 reject commits and settles once with a single shared audit and natural wake recovery', async () => {
+    const scenario = await b2StartWaitingRun('b2-reject-normal')
+    const { address, databasePath, backend, model, started, runId, waitId } = scenario
+    const identity = b2WaitIdentity(databasePath, waitId)
+    const bindSpy = vi.spyOn(started.credentials, 'bind')
+    b2ResetControl()
+    bindSpy.mockClear()
+    const rejected = await b2PostDecision(address, runId, waitId, 'reject')
+    expect(rejected.status).toBe(201)
+    const decision = (await rejected.json()) as {
+      readonly id: string
+      readonly waitId: string
+      readonly operationId: string
+      readonly inputVersion: number
+      readonly action: string
+      readonly actorId: string
+      readonly decidedAt: string
+    }
+    expect(decision).toMatchObject({
+      waitId,
+      operationId: identity.operationId,
+      inputVersion: identity.inputVersion,
+      action: 'reject',
+      actorId: 'actor_a',
+    })
+    expect(bindSpy).toHaveBeenCalledTimes(1)
+    expect(controlCalls.requestWake).toBe(1)
+    expect(controlCalls).toMatchObject({ decideWait: 1, requestWake: 1, releaseAdmissionGate: 1, drainPendingWake: 1, drive: 0 })
+    const committed = b2State(databasePath, runId)
+    const auditId = b2ExpectCommittedReject(committed, runId, identity, decision.id)
+    expect(auditId).toBe(String(committed.rejectedAudits[0]!.id))
+    await b2WaitCompleted(address, runId)
+    await waitUntil(() => started.credentials.currentCount() === 0, 5_000)
+    const settled = b2State(databasePath, runId)
+    expect(settled.run).toMatchObject({ status: 'completed' })
+    expect(settled.decisions).toHaveLength(1)
+    expect(settled.rejectedAudits).toHaveLength(1)
+    expect(settled.toolResults).toHaveLength(1)
+    expect(settled.toolResults[0]).toMatchObject({
+      kind: 'tool_result',
+      run_id: runId,
+      tool_operation_id: identity.operationId,
+      tool_status: 'rejected',
+      tool_text: '该调用未执行。',
+      tool_is_error: 1,
+    })
+    expect(settled.terminals).toBe(1)
+    expect(b2ReceiptCount(settled, 'wait.decision')).toBe(1)
+    expect(b2ReceiptCount(settled, 'turn.commit')).toBe(1)
+    expect(settled.approvals).toBe(0)
+    expect(model.requests).toHaveLength(2)
+    expect(backend.requests).toEqual([])
+
+    const snapshotResponse = await fetch(`${address}/runs/${runId}/snapshot`, { headers })
+    expect(snapshotResponse.status).toBe(200)
+    const snapshot = (await snapshotResponse.json()) as {
+      readonly run: Record<string, unknown>
+      readonly waits: ReadonlyArray<Record<string, unknown>>
+      readonly operations: ReadonlyArray<Record<string, unknown>>
+      readonly lastEventSeq: number
+    }
+    expect(snapshot.run).toMatchObject({ id: runId, status: 'completed' })
+    const operationView = snapshot.operations.find((candidate) => candidate.id === identity.operationId)
+    expect(operationView).toMatchObject({
+      id: identity.operationId,
+      status: 'rejected',
+      decisionId: decision.id,
+      decisionActorId: 'actor_a',
+      outcome: { kind: 'rejected', outbound: false, decisionId: decision.id },
+    })
+    expect(operationView).not.toHaveProperty('waitId')
+    const waitView = snapshot.waits.find((candidate) => candidate.id === waitId)
+    expect(waitView).toMatchObject({ id: waitId, kind: 'approval', status: 'rejected', decisionId: decision.id })
+
+    const eventsResponse = await fetch(`${address}/runs/${runId}/events`, { headers })
+    expect(eventsResponse.status).toBe(200)
+    const eventsText = await eventsResponse.text()
+    expect(eventsText).toContain('event: run-event')
+    const sseEvents = b2ParseSse(eventsText)
+    expect(sseEvents.length).toBeGreaterThan(0)
+    for (const event of sseEvents) expect(typeof event.type).toBe('string')
+    const sseDecisionTypes = sseEvents
+      .filter((event) => event.type === 'decision.recorded' || event.type === 'wait.closed' || event.type === 'operation.updated')
+      .map((event) => event.type)
+    expect(sseDecisionTypes).toEqual(['decision.recorded', 'wait.closed', 'operation.updated'])
+    expect(sseEvents.find((event) => event.type === 'decision.recorded')).toMatchObject({
+      type: 'decision.recorded',
+      payload: { decision: { id: decision.id, action: 'reject', actorId: 'actor_a' } },
+    })
+    expect(sseEvents.find((event) => event.type === 'operation.updated')).toMatchObject({
+      type: 'operation.updated',
+      payload: { operation: { id: identity.operationId, status: 'rejected', decisionId: decision.id, decisionActorId: 'actor_a' } },
+    })
+
+    const stableSnapshot = b2Snapshot(databasePath, runId)
+    b2ResetControl()
+    bindSpy.mockClear()
+    const modelCount = model.requests.length
+    const replay = await b2PostDecision(address, runId, waitId, 'reject')
+    expect(replay.status).toBe(200)
+    expect(await replay.json()).toEqual(decision)
+    const reverse = await b2PostDecision(address, runId, waitId, 'approve')
+    expect(reverse.status).toBe(409)
+    expect(await reverse.json()).toMatchObject({ error: 'wait_already_decided' })
+    expect(b2Snapshot(databasePath, runId)).toBe(stableSnapshot)
+    expect(bindSpy).not.toHaveBeenCalled()
+    expect(controlCalls).toMatchObject({ decideWait: 0, requestWake: 0, releaseAdmissionGate: 0, drainPendingWake: 0, drive: 0 })
+    expect(model.requests).toHaveLength(modelCount)
+    expect(backend.requests).toEqual([])
+  }, 30_000)
+
+  function b2ExpectRaceLoser(
+    loser: { readonly status: number; readonly body: Record<string, unknown> },
+    winnerBody: Record<string, unknown>,
+    sameAction: boolean
+  ): 'closed-same' | 'conversation_busy' | 'wait_already_decided' {
+    if (sameAction && loser.status === 200) {
+      expect(loser.body).toEqual(winnerBody)
+      return 'closed-same'
+    }
+    expect(loser.status).toBe(409)
+    expect(loser.body.error === 'conversation_busy' || loser.body.error === 'wait_already_decided').toBe(true)
+    return loser.body.error === 'conversation_busy' ? 'conversation_busy' : 'wait_already_decided'
+  }
+
+  function b2ExpectRaceControlCounts(phase: 'closed-same' | 'conversation_busy' | 'wait_already_decided'): void {
+    expect(controlCalls.requestWake).toBe(1)
+    expect(controlCalls.drive).toBe(0)
+    if (phase === 'wait_already_decided') {
+      expect([1, 2]).toContain(controlCalls.decideWait)
+      expect(controlCalls.registerAdmissionGate).toBe(controlCalls.decideWait)
+      expect(controlCalls.releaseAdmissionGate).toBe(controlCalls.decideWait)
+      expect(controlCalls.drainPendingWake).toBe(controlCalls.decideWait)
+      return
+    }
+    expect(controlCalls.decideWait).toBe(1)
+    expect(controlCalls.registerAdmissionGate).toBe(1)
+    expect(controlCalls.releaseAdmissionGate).toBe(1)
+    expect(controlCalls.drainPendingWake).toBe(1)
+  }
+
+  it('B2 reject has one HTTP decision winner for concurrent decisions plus an ordered approve control', async () => {
+    {
+      const scenario = await b2StartWaitingRun('b2-race-reject-reject')
+      const { address, databasePath, backend, model, started, runId, waitId } = scenario
+      const identity = b2WaitIdentity(databasePath, waitId)
+      const bindSpy = vi.spyOn(started.credentials, 'bind')
+      b2ResetControl()
+      bindSpy.mockClear()
+      const { first, second } = await b2ConcurrentDecisions(scenario, ['reject', 'reject'])
+      const created = [first, second].filter((result) => result.status === 201)
+      expect(created).toHaveLength(1)
+      const winner = created[0]!
+      const loser = first === winner ? second : first
+      expect(winner.body).toMatchObject({
+        waitId,
+        operationId: identity.operationId,
+        inputVersion: identity.inputVersion,
+        action: 'reject',
+        actorId: 'actor_a',
+      })
+      const phase = b2ExpectRaceLoser(loser, winner.body, true)
+      expect(bindSpy).toHaveBeenCalledTimes(1)
+      b2ExpectRaceControlCounts(phase)
+      await b2WaitCompleted(address, runId)
+      const state = b2State(databasePath, runId)
+      b2ExpectCommittedReject(state, runId, identity, String(winner.body.id))
+      expect(state.decisions).toHaveLength(1)
+      expect(state.approvals).toBe(0)
+      expect(state.toolResults).toHaveLength(1)
+      expect(state.toolResults[0]).toMatchObject({ tool_status: 'rejected', tool_is_error: 1 })
+      expect(state.terminals).toBe(1)
+      expect(model.requests).toHaveLength(2)
+      expect(backend.requests).toEqual([])
+      const stableSnapshot = b2Snapshot(databasePath, runId)
+      b2ResetControl()
+      bindSpy.mockClear()
+      const modelCount = model.requests.length
+      const backendCount = backend.requests.length
+      const replay = await b2PostDecision(address, runId, waitId, 'reject')
+      expect(replay.status).toBe(200)
+      expect(await replay.json()).toEqual(winner.body)
+      const reverse = await b2PostDecision(address, runId, waitId, 'approve')
+      expect(reverse.status).toBe(409)
+      expect(await reverse.json()).toMatchObject({ error: 'wait_already_decided' })
+      expect(b2Snapshot(databasePath, runId)).toBe(stableSnapshot)
+      expect(bindSpy).not.toHaveBeenCalled()
+      expect(controlCalls).toMatchObject({
+        decideWait: 0,
+        requestWake: 0,
+        registerAdmissionGate: 0,
+        releaseAdmissionGate: 0,
+        drainPendingWake: 0,
+        drive: 0,
+      })
+      expect(model.requests).toHaveLength(modelCount)
+      expect(backend.requests).toHaveLength(backendCount)
+    }
+    {
+      const scenario = await b2StartWaitingRun('b2-race-reject-approve')
+      const { address, databasePath, backend, model, started, runId, waitId } = scenario
+      const identity = b2WaitIdentity(databasePath, waitId)
+      const bindSpy = vi.spyOn(started.credentials, 'bind')
+      b2ResetControl()
+      bindSpy.mockClear()
+      const { first, second } = await b2ConcurrentDecisions(scenario, ['reject', 'approve'])
+      const created = [first, second].filter((result) => result.status === 201)
+      expect(created).toHaveLength(1)
+      const winner = created[0]!
+      const loser = first === winner ? second : first
+      const winnerAction = winner.body.action
+      expect(winnerAction === 'reject' || winnerAction === 'approve').toBe(true)
+      expect(winner.body).toMatchObject({
+        waitId,
+        operationId: identity.operationId,
+        inputVersion: identity.inputVersion,
+        actorId: 'actor_a',
+      })
+      const phase = b2ExpectRaceLoser(loser, winner.body, false)
+      expect(phase === 'conversation_busy' || phase === 'wait_already_decided').toBe(true)
+      expect(bindSpy).toHaveBeenCalledTimes(1)
+      b2ExpectRaceControlCounts(phase)
+      await b2WaitCompleted(address, runId)
+      const state = b2State(databasePath, runId)
+      expect(state.decisions).toHaveLength(1)
+      expect(state.decisions[0]).toMatchObject({ id: winner.body.id, wait_id: waitId, action: winnerAction, actor_id: 'actor_a' })
+      if (winnerAction === 'reject') {
+        b2ExpectCommittedReject(state, runId, identity, String(winner.body.id))
+        expect(state.approvals).toBe(0)
+        expect(state.toolResults).toHaveLength(1)
+        expect(state.toolResults[0]).toMatchObject({ tool_status: 'rejected', tool_is_error: 1 })
+        expect(state.terminals).toBe(1)
+        expect(model.requests).toHaveLength(2)
+        expect(backend.requests).toEqual([])
+      } else {
+        expect(state.approvals).toBe(1)
+        expect(state.rejectedAudits).toHaveLength(0)
+        expect(state.toolResults).toHaveLength(1)
+        expect(state.toolResults[0]).toMatchObject({ tool_status: 'succeeded', tool_is_error: 0 })
+        expect(state.terminals).toBe(1)
+        expect(model.requests).toHaveLength(2)
+        expect(backend.requests.filter((request) => request.method === 'POST')).toHaveLength(1)
+      }
+      const stableSnapshot = b2Snapshot(databasePath, runId)
+      b2ResetControl()
+      bindSpy.mockClear()
+      const modelCount = model.requests.length
+      const backendCount = backend.requests.length
+      const action = winnerAction as 'approve' | 'reject'
+      const replay = await b2PostDecision(address, runId, waitId, action)
+      expect(replay.status).toBe(200)
+      expect(await replay.json()).toEqual(winner.body)
+      const reverse = await b2PostDecision(address, runId, waitId, action === 'reject' ? 'approve' : 'reject')
+      expect(reverse.status).toBe(409)
+      expect(await reverse.json()).toMatchObject({ error: 'wait_already_decided' })
+      expect(b2Snapshot(databasePath, runId)).toBe(stableSnapshot)
+      expect(bindSpy).not.toHaveBeenCalled()
+      expect(controlCalls).toMatchObject({
+        decideWait: 0,
+        requestWake: 0,
+        registerAdmissionGate: 0,
+        releaseAdmissionGate: 0,
+        drainPendingWake: 0,
+        drive: 0,
+      })
+      expect(model.requests).toHaveLength(modelCount)
+      expect(backend.requests).toHaveLength(backendCount)
+    }
+    {
+      const scenario = await b2StartWaitingRun('b2-ordered-approve-reject')
+      const { address, databasePath, backend, model, started, runId, waitId } = scenario
+      const identity = b2WaitIdentity(databasePath, waitId)
+      const bindSpy = vi.spyOn(started.credentials, 'bind')
+      b2ResetControl()
+      bindSpy.mockClear()
+      const approvedResponse = await b2PostDecision(address, runId, waitId, 'approve')
+      expect(approvedResponse.status).toBe(201)
+      const approved = (await approvedResponse.json()) as B2DecisionView
+      expect(approved).toMatchObject({
+        waitId,
+        operationId: identity.operationId,
+        inputVersion: identity.inputVersion,
+        action: 'approve',
+        actorId: 'actor_a',
+      })
+      expect(bindSpy).toHaveBeenCalledTimes(1)
+      expect(controlCalls).toMatchObject({
+        decideWait: 1,
+        requestWake: 1,
+        registerAdmissionGate: 1,
+        releaseAdmissionGate: 1,
+        drainPendingWake: 1,
+        drive: 0,
+      })
+      const rejectedAfterApprove = await b2PostDecision(address, runId, waitId, 'reject')
+      expect(rejectedAfterApprove.status).toBe(409)
+      expect(await rejectedAfterApprove.json()).toMatchObject({ error: 'wait_already_decided' })
+      expect(bindSpy).toHaveBeenCalledTimes(1)
+      expect(controlCalls).toMatchObject({
+        decideWait: 1,
+        requestWake: 1,
+        registerAdmissionGate: 1,
+        releaseAdmissionGate: 1,
+        drainPendingWake: 1,
+        drive: 0,
+      })
+      await b2WaitCompleted(address, runId)
+      const state = b2State(databasePath, runId)
+      expect(state.decisions).toHaveLength(1)
+      expect(state.decisions[0]).toMatchObject({ id: approved.id, wait_id: waitId, action: 'approve', actor_id: 'actor_a' })
+      expect(state.approvals).toBe(1)
+      expect(state.rejectedAudits).toHaveLength(0)
+      expect(state.toolResults).toHaveLength(1)
+      expect(state.toolResults[0]).toMatchObject({ tool_status: 'succeeded', tool_is_error: 0 })
+      expect(state.terminals).toBe(1)
+      expect(b2ReceiptCount(state, 'wait.decision')).toBe(1)
+      expect(b2ReceiptCount(state, 'turn.commit')).toBe(1)
+      expect(model.requests).toHaveLength(2)
+      expect(backend.requests.filter((request) => request.method === 'POST')).toHaveLength(1)
+      const stableSnapshot = b2Snapshot(databasePath, runId)
+      b2ResetControl()
+      bindSpy.mockClear()
+      const modelCount = model.requests.length
+      const backendCount = backend.requests.length
+      const replay = await b2PostDecision(address, runId, waitId, 'approve')
+      expect(replay.status).toBe(200)
+      expect(await replay.json()).toEqual(approved)
+      const reverse = await b2PostDecision(address, runId, waitId, 'reject')
+      expect(reverse.status).toBe(409)
+      expect(await reverse.json()).toMatchObject({ error: 'wait_already_decided' })
+      expect(b2Snapshot(databasePath, runId)).toBe(stableSnapshot)
+      expect(bindSpy).not.toHaveBeenCalled()
+      expect(controlCalls).toMatchObject({
+        decideWait: 0,
+        requestWake: 0,
+        registerAdmissionGate: 0,
+        releaseAdmissionGate: 0,
+        drainPendingWake: 0,
+        drive: 0,
+      })
+      expect(model.requests).toHaveLength(modelCount)
+      expect(backend.requests).toHaveLength(backendCount)
+    }
+  }, 60_000)
+
+  it('B2 reject rolls back a zero-row wait update', async () => {
+    await b2ZeroRowRejectCase('b2-zero-wait', 'runtime_waits')
+  }, 30_000)
+
+  it('B2 reject rolls back a zero-row operation update', async () => {
+    await b2ZeroRowRejectCase('b2-zero-operation', 'runtime_operations')
+  }, 30_000)
+
+  it('B2 reject rolls back a zero-row call update', async () => {
+    await b2ZeroRowRejectCase('b2-zero-call', 'runtime_lifecycle_calls')
+  }, 30_000)
+
+  it('B2 reject rolls back mismatched current_wait_id operation predicate', async () => {
+    const scenario = await b2StartWaitingRun('b2-current-wait-mismatch')
+    const { address, databasePath, backend, model, started, runId, waitId } = scenario
+    const identity = b2WaitIdentity(databasePath, waitId)
+    const bindSpy = vi.spyOn(started.credentials, 'bind')
+    const mismatchDb = new DatabaseSync(databasePath)
+    try {
+      const changed = mismatchDb
+        .prepare("UPDATE runtime_operations SET current_wait_id = 'wait_b2_mismatch' WHERE id = ? AND run_id = ?")
+        .run(identity.operationId, runId)
+      expect(Number(changed.changes)).toBe(1)
+    } finally {
+      mismatchDb.close()
+    }
+    b2ResetControl()
+    bindSpy.mockClear()
+    const before = b2Snapshot(databasePath, runId)
+    const rejected = await b2PostDecision(address, runId, waitId, 'reject')
+    const rejectedBody = (await rejected.json()) as Record<string, unknown>
+    expect(b2Snapshot(databasePath, runId)).toBe(before)
+    expect(rejected.status).toBe(409)
+    expect(rejectedBody).toMatchObject({ error: 'wait_already_decided' })
+    expect(bindSpy).not.toHaveBeenCalled()
+    expect(controlCalls).toMatchObject({ decideWait: 1, requestWake: 0, releaseAdmissionGate: 1, drainPendingWake: 1, drive: 0 })
+    expect(model.requests).toHaveLength(1)
+    expect(backend.requests).toEqual([])
+    const failed = b2State(databasePath, runId)
+    expect(failed.decisions).toHaveLength(0)
+    expect(failed.rejectedAudits).toHaveLength(0)
+    expect(failed.waits[0]).toMatchObject({ status: 'open', decision_id: null })
+    expect(failed.operations[0]).toMatchObject({ status: 'awaiting_approval', current_wait_id: 'wait_b2_mismatch' })
+    expect(failed.calls[0]).toMatchObject({ conclusion: null, result_ref: null })
+    const restoreDb = new DatabaseSync(databasePath)
+    try {
+      const restored = restoreDb
+        .prepare('UPDATE runtime_operations SET current_wait_id = ? WHERE id = ? AND run_id = ?')
+        .run(waitId, identity.operationId, runId)
+      expect(Number(restored.changes)).toBe(1)
+    } finally {
+      restoreDb.close()
+    }
+    b2ResetControl()
+    bindSpy.mockClear()
+    const recovered = await b2PostDecision(address, runId, waitId, 'reject')
+    expect(recovered.status).toBe(201)
+    const decision = (await recovered.json()) as { readonly id: string }
+    await b2WaitCompleted(address, runId)
+    const settled = b2State(databasePath, runId)
+    b2ExpectCommittedReject(settled, runId, identity, decision.id)
+    expect(settled.decisions).toHaveLength(1)
+    expect(settled.toolResults).toHaveLength(1)
+    expect(settled.terminals).toBe(1)
+    expect(model.requests).toHaveLength(2)
+    expect(backend.requests).toEqual([])
+  }, 30_000)
+
+  it('B2 reject recovers after a real turn.commit failure with the same result and terminal', async () => {
+    const scenario = await b2StartWaitingRun('b2-commit-failure', '1000')
+    const { address, databasePath, backend, model, started, runId, waitId } = scenario
+    const identity = b2WaitIdentity(databasePath, waitId)
+    const bindSpy = vi.spyOn(started.credentials, 'bind')
+    const triggerDb = new DatabaseSync(databasePath)
+    try {
+      triggerDb.exec(
+        `CREATE TRIGGER b2_turn_commit_fault BEFORE INSERT ON runtime_lifecycle_receipts
+         WHEN NEW.run_id = '${runId}' AND NEW.kind = 'turn.commit'
+         BEGIN SELECT RAISE(ABORT, 'injected b2 reject turn.commit failure'); END`
+      )
+    } finally {
+      triggerDb.close()
+    }
+    const { StatementSync } = await import('node:sqlite')
+    const proto = StatementSync.prototype as unknown as {
+      run: (this: { readonly sourceSQL?: string }, ...args: unknown[]) => unknown
+    }
+    const originalRun = proto.run
+    const observedFailures: Array<{ readonly sql: string; readonly message: string }> = []
+    proto.run = function (this: { readonly sourceSQL?: string }, ...args: unknown[]) {
+      try {
+        return originalRun.apply(this, args)
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        if (
+          typeof this.sourceSQL === 'string' &&
+          this.sourceSQL.includes('INSERT INTO runtime_lifecycle_receipts') &&
+          args[0] === runId &&
+          args[1] === 'turn.commit'
+        ) {
+          observedFailures.push({ sql: this.sourceSQL, message })
+        }
+        throw error
+      }
+    }
+    try {
+      b2ResetControl()
+      bindSpy.mockClear()
+      const rejected = await b2PostDecision(address, runId, waitId, 'reject')
+      expect(rejected.status).toBe(201)
+      const decision = (await rejected.json()) as B2DecisionView
+      expect(bindSpy).toHaveBeenCalledTimes(1)
+      expect(controlCalls).toMatchObject({ decideWait: 1, requestWake: 1, releaseAdmissionGate: 1, drainPendingWake: 1, drive: 0 })
+      await waitUntil(() => observedFailures.length >= 1, 10_000)
+      expect(observedFailures[0]!.sql).toContain('INSERT INTO runtime_lifecycle_receipts')
+      expect(observedFailures[0]!.message).toContain('injected b2 reject turn.commit failure')
+      const committed = b2State(databasePath, runId)
+      b2ExpectCommittedReject(committed, runId, identity, decision.id)
+      expect(committed.toolResults).toHaveLength(0)
+      expect(b2ReceiptCount(committed, 'turn.commit')).toBe(0)
+      expect(b2ReceiptCount(committed, 'wait.decision')).toBe(1)
+      expect(committed.terminals).toBe(0)
+      expect(committed.run).not.toMatchObject({ status: 'completed' })
+      expect(model.requests).toHaveLength(1)
+      expect(backend.requests).toEqual([])
+
+      b2ResetControl()
+      bindSpy.mockClear()
+      const replay = await b2PostDecision(address, runId, waitId, 'reject')
+      expect(replay.status).toBe(200)
+      expect(await replay.json()).toEqual(decision)
+      const reverse = await b2PostDecision(address, runId, waitId, 'approve')
+      expect(reverse.status).toBe(409)
+      expect(await reverse.json()).toMatchObject({ error: 'wait_already_decided' })
+      expect(bindSpy).not.toHaveBeenCalled()
+      expect(controlCalls.requestWake).toBe(0)
+      expect(model.requests).toHaveLength(1)
+      expect(backend.requests).toEqual([])
+      const stillFailed = b2State(databasePath, runId)
+      expect(stillFailed.decisions).toHaveLength(1)
+      expect(stillFailed.rejectedAudits).toHaveLength(1)
+      expect(stillFailed.toolResults).toHaveLength(0)
+      expect(b2ReceiptCount(stillFailed, 'turn.commit')).toBe(0)
+      expect(stillFailed.terminals).toBe(0)
+
+      const dropDb = new DatabaseSync(databasePath)
+      try {
+        dropDb.exec('DROP TRIGGER b2_turn_commit_fault')
+      } finally {
+        dropDb.close()
+      }
+      const wakeBeforeRecovery = controlCalls.requestWake
+      await b2WaitCompleted(address, runId)
+      expect(controlCalls.requestWake).toBe(wakeBeforeRecovery)
+      await waitUntil(() => started.credentials.currentCount() === 0, 5_000)
+      const settled = b2State(databasePath, runId)
+      expect(settled.run).toMatchObject({ status: 'completed' })
+      b2ExpectCommittedReject(settled, runId, identity, decision.id)
+      expect(settled.decisions).toHaveLength(1)
+      expect(settled.rejectedAudits).toHaveLength(1)
+      expect(settled.toolResults).toHaveLength(1)
+      expect(settled.toolResults[0]).toMatchObject({
+        kind: 'tool_result',
+        run_id: runId,
+        tool_operation_id: identity.operationId,
+        tool_status: 'rejected',
+        tool_text: '该调用未执行。',
+        tool_is_error: 1,
+      })
+      expect(b2ReceiptCount(settled, 'wait.decision')).toBe(1)
+      expect(b2ReceiptCount(settled, 'turn.commit')).toBe(1)
+      expect(settled.terminals).toBe(1)
+      expect(model.requests).toHaveLength(2)
+      expect(backend.requests).toEqual([])
+    } finally {
+      proto.run = originalRun
+      const dropDb = new DatabaseSync(databasePath)
+      try {
+        dropDb.exec('DROP TRIGGER IF EXISTS b2_turn_commit_fault')
+      } catch {
+        // Cleanup must not mask the test failure.
+      } finally {
+        dropDb.close()
+      }
+    }
+  }, 40_000)
 })

@@ -2370,16 +2370,13 @@ function resolveWait(ctx: LifecycleTxContext, input: ResolveWaitInput): ResolveW
     approvalBinding = binding
     operationStatus = 'ready'
   } else {
-    ctx.db
-      .prepare(`UPDATE runtime_waits SET status = 'rejected', resolved_at = ?, decision_id = ? WHERE id = ? AND status = 'open'`)
-      .run(atIso, decisionId, input.waitId)
-    ctx.db
+    const waitUpdate = ctx.db
       .prepare(
-        `UPDATE runtime_operations SET status = 'rejected', outcome_kind = 'rejected', outcome_outbound = 0,
-           outcome_decision_id = ?, outcome_wait_id = ?, decision_id = ?, current_wait_id = NULL, updated_at = ?
-         WHERE id = ? AND status = 'awaiting_approval'`
+        `UPDATE runtime_waits SET status = 'rejected', resolved_at = ?, decision_id = ?
+         WHERE id = ? AND run_id = ? AND operation_id = ? AND input_version = ? AND status = 'open'`
       )
-      .run(decisionId, input.waitId, decisionId, atIso, waitOperationId)
+      .run(atIso, decisionId, input.waitId, input.runId, waitOperationId, input.expectedInputRevision)
+    if (Number(waitUpdate.changes) !== 1) lifecycleFail('conflict', 'concurrent rejection wait update')
     const resultAudit = insertResultAudit(ctx, {
       runId: input.runId,
       operationId: waitOperationId,
@@ -2397,12 +2394,21 @@ function resolveWait(ctx: LifecycleTxContext, input: ResolveWaitInput): ResolveW
       output: { text: '该调用未执行。', isError: true, truncated: false },
       at: input.now,
     })
-    ctx.db
+    const operationUpdate = ctx.db
+      .prepare(
+        `UPDATE runtime_operations SET status = 'rejected', outcome_kind = 'rejected', outcome_outbound = 0,
+           outcome_audit_id = ?, outcome_decision_id = ?, outcome_wait_id = ?, decision_id = ?, decision_actor_id = ?, current_wait_id = NULL, updated_at = ?
+         WHERE id = ? AND run_id = ? AND input_version = ? AND current_wait_id = ? AND status = 'awaiting_approval'`
+      )
+      .run(resultAudit, decisionId, input.waitId, decisionId, actorId, atIso, waitOperationId, input.runId, input.expectedInputRevision, input.waitId)
+    if (Number(operationUpdate.changes) !== 1) lifecycleFail('conflict', 'concurrent rejection operation update')
+    const callUpdate = ctx.db
       .prepare(
         `UPDATE runtime_lifecycle_calls SET conclusion = 'not-executed', result_ref = ?
          WHERE run_id = ? AND operation_id = ? AND conclusion IS NULL`
       )
       .run(resultAudit, input.runId, waitOperationId)
+    if (Number(callUpdate.changes) !== 1) lifecycleFail('conflict', 'concurrent rejection call update')
     operationStatus = 'rejected'
   }
   const created = insertReceiptIfAbsent(ctx, {
@@ -2433,7 +2439,7 @@ function resolveWait(ctx: LifecycleTxContext, input: ResolveWaitInput): ResolveW
     progress: { checkpointRevision: nextCheckpoint, eventSequence: event.sequence },
     receipt: makeReceipt(receiptId, input.commandId, { runId: input.runId, waitId: input.waitId }, decisionDigest, receiptCommittedAt),
     event,
-    wakeScheduler: approve,
+    wakeScheduler: true,
     decisionId,
     ...(operationStatus !== undefined ? { operationStatus } : {}),
     ...(approvalBinding !== undefined ? { approval: approvalBinding } : {}),
