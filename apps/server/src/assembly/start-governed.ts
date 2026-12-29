@@ -73,7 +73,7 @@ export async function startGovernedServer(env: EnvSource, options: StartGoverned
   }
   assertGovernedHost(options.governanceHost)
   rejectLegacyEnv(env)
-  const parsed = readSettings(env)
+  const parsed = readSettings(env, 'governed')
   const settings = parsed.settings
   const logger = options.logger ?? createLogger({ level: settings.logLevel })
   for (const warning of parsed.warnings) logger.warn({ dimension: 'settings' }, warning)

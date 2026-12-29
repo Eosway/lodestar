@@ -34,9 +34,13 @@ pnpm --filter @eosway/lodestar-server run smoke
 
 ## 启动服务
 
-部署包装从唯一 Server 子路径 `@eosway/lodestar-server/governed` 导入 `startGovernedServer`，调用时传入 `env` 与 `{ governanceHost }`。宿主提供治理授权与时钟。包装须在启动前显式准备 SQLite v3，并配置 `LODESTAR_DB_PATH`、能力集、业务后端和模型。工厂会在监听前打开并校验现有库、完成初扫。停止时调用返回句柄的 `close()`。
+构建后运行 `node apps/server/scripts/start-governed.mjs`，或运行 `pnpm --filter @eosway/lodestar-server start`。将 `LODESTAR_GOVERNANCE_HOST_MODULE` 设为部署方宿主模块的绝对文件路径。模块通过具名导出 `governanceHost` 提供 `authority.authorize` 与 `clock.now`，可按需提供续权和失效通知。包装通过唯一公开工厂 `@eosway/lodestar-server/governed` 启动服务。
 
-`node apps/server/dist/main.js` 直接运行时会以 `governance_host_required` 退出，退出码为 1。容器部署需要用应用自己的宿主包装覆盖默认命令。包根和 `@eosway/lodestar-server/testing` 已退场。
+部署前显式准备 SQLite v3，并配置 `LODESTAR_DB_PATH`、能力集、业务后端和模型。工厂在监听前校验现有库并完成初扫，收到 SIGINT 或 SIGTERM 时关停服务并释放锁。
+
+Docker 默认运行同一包装。使用 Compose 时，将含 `host.mjs` 和模块依赖的目录设为 `LODESTAR_GOVERNANCE_HOST_DIR`，Compose 会将其只读挂载。非回环监听必须显式设置 `LODESTAR_GOVERNED_TRUSTED_GATEWAY=true`，并由部署方确保可信网关重写身份头且客户端无法绕过网关直连服务。
+
+`node apps/server/dist/main.js` 直接运行时会以 `governance_host_required` 退出，退出码为 1。
 
 `BACKEND_BASE_URL` 是「前缀」，资产里的 `path` 是「应用内路径」，两者直接拼接。网关前缀（如 `/api`）写在这里，**不要写进资产**——资产要能换一个部署继续用。
 

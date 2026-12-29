@@ -1,7 +1,6 @@
 # Lodestar 服务端编排。
 #
-# 部署须通过 Compose override 配置治理宿主包装的挂载与 command。
-# 包装调用 @eosway/lodestar-server/governed，并使用已经准备的 SQLite v3 库。
+# 部署须提供治理宿主模块和已经准备的 SQLite v3 库。
 
 # 只起一个实例：同一个库由 <db>.lock 独占，第二个容器会被拒绝并点名持锁 pid。
 
@@ -23,6 +22,8 @@ services:
       PORT: '8080'
       CAPSET_DIR: '/capsets'
       LODESTAR_DB_PATH: '/data/lodestar.db'
+      LODESTAR_GOVERNANCE_HOST_MODULE: '/app/governance-host/host.mjs'
+      LODESTAR_GOVERNED_TRUSTED_GATEWAY: '${LODESTAR_GOVERNED_TRUSTED_GATEWAY:?set true only behind a trusted identity gateway}'
       NODE_ENV: 'production'
 
       # 必填项缺一个就让 compose 报错，而不是起一个坏容器
@@ -55,6 +56,7 @@ services:
       - '${LODESTAR_BIND:-127.0.0.1}:${LODESTAR_PORT:-8080}:8080'
 
     volumes:
+      - '${LODESTAR_GOVERNANCE_HOST_DIR:?set the directory containing host.mjs}:/app/governance-host:ro'
       # 库要可写，且单实例独占：滚动发布要么等旧进程退出，要么换一个目录。
       # 用 bind mount 而不是命名卷，是为了在宿主机上一眼看得见「库在哪」。
       # 部署前显式准备当前 v3 数据库。

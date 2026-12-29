@@ -171,7 +171,7 @@ function readRuntimeMode(env: EnvSource): RuntimeMode {
  *   因为「运维以为配了值、实际没配」正是这类变量最危险的地方；
  * - 非空且非法 → `EnvError`，一行文案点名变量与允许范围。
  */
-export function readSettings(env: EnvSource): ParsedSettings {
+export function readSettings(env: EnvSource, entry: 'legacy' | 'governed' = 'legacy'): ParsedSettings {
   const warnings: string[] = []
 
   const required = readRequiredAll(env)
@@ -213,8 +213,13 @@ export function readSettings(env: EnvSource): ParsedSettings {
   // 监听地址：空白没有合理含义——`HOST=' '` 会一路过校验、建库、装 capset，最后在 listen 才炸，
   // 而那正是本文件要消灭的「非法配置晚于副作用」形态。dev 与 header 两种模式都按硬失败处理。
   const host = readNonBlank(env, 'HOST', '127.0.0.1')
-  if (identityMode === 'header' && !isLoopbackHost(host) && env.TRUSTED_GATEWAY !== 'true') {
-    throw new EnvError('header 身份模式绑定非回环地址必须显式设置 TRUSTED_GATEWAY=true', { host, variable: 'HOST' })
+  const trustedGateway = entry === 'governed' ? env.LODESTAR_GOVERNED_TRUSTED_GATEWAY : env.TRUSTED_GATEWAY
+  if (identityMode === 'header' && !isLoopbackHost(host) && trustedGateway !== 'true') {
+    const gatewayVariable = entry === 'governed' ? 'LODESTAR_GOVERNED_TRUSTED_GATEWAY' : 'TRUSTED_GATEWAY'
+    throw new EnvError(`header 身份模式绑定非回环地址必须显式设置 ${gatewayVariable}=true`, {
+      host,
+      variable: entry === 'governed' ? gatewayVariable : 'HOST',
+    })
   }
 
   // dev 身份**不看请求头**：谁能连上来，谁就是配置里的那个 actor（连同它的权限）。

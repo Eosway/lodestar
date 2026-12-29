@@ -5,8 +5,7 @@
 #
 # 启动前必须给的环境变量（缺一项就拒绝启动）：
 #   BACKEND_BASE_URL  CAPSET_DIR  MODEL_BASE_URL  MODEL_API_KEY  MODEL_ID
-# 部署须通过自有宿主包装调用 @eosway/lodestar-server/governed，并显式准备 v3 数据库。
-# 默认 CMD 在缺少宿主时退出，部署时通过 command 或入口脚本覆盖。
+# 默认命令加载 LODESTAR_GOVERNANCE_HOST_MODULE 指定的模块。部署前显式准备 v3 数据库。
 # 同一个库只允许一个实例持锁；滚动发布不得同时使用同一个 /data。
 
 # syntax=docker/dockerfile:1
@@ -31,6 +30,7 @@ RUN corepack enable \
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY packages ./packages
 COPY apps/server/package.json ./apps/server/package.json
+COPY tools/eval/package.json ./tools/eval/package.json
 
 RUN pnpm install --frozen-lockfile
 
@@ -61,6 +61,7 @@ RUN corepack enable \
 COPY --from=builder /app/package.json /app/pnpm-lock.yaml /app/pnpm-workspace.yaml ./
 COPY --from=builder /app/packages ./packages
 COPY --from=builder /app/apps/server/package.json ./apps/server/package.json
+COPY --from=builder /app/tools/eval/package.json ./tools/eval/package.json
 COPY --from=builder /app/apps/server/dist ./apps/server/dist
 COPY --from=builder /app/apps/server/scripts ./apps/server/scripts
 
@@ -73,8 +74,8 @@ USER node
 EXPOSE 8080
 VOLUME ["/data", "/capsets"]
 
-# 服务活着就返回 4xx（身份头缺失时 /runs 是 401），只有 5xx 与连不上才算不健康
+# 匿名访问治理会话列表应返回 401。
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-  CMD node -e "fetch('http://127.0.0.1:'+(process.env.PORT||8080)+'/runs').then(r=>process.exit(r.status<500?0:1)).catch(()=>process.exit(1))"
+  CMD node -e "fetch('http://127.0.0.1:'+(process.env.PORT||8080)+'/conversations').then(r=>process.exit(r.status===401?0:1)).catch(()=>process.exit(1))"
 
-CMD ["node", "apps/server/dist/main.js"]
+CMD ["node", "apps/server/scripts/start-governed.mjs"]

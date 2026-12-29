@@ -80,6 +80,13 @@ export const ENV_INVENTORY: readonly EnvVarEntry[] = [
     purpose: 'header 模式绑定非回环地址时必须为 `true`：声明前面有可信网关在补身份头。',
   },
   {
+    name: 'LODESTAR_GOVERNED_TRUSTED_GATEWAY',
+    group: 'access',
+    required: false,
+    default: 'false',
+    purpose: '治理入口绑定非回环地址时必须为 `true`。仅在可信网关重写身份头且客户端不能直连服务时设置。',
+  },
+  {
     name: 'LODESTAR_DEV_ALLOW_PUBLIC',
     group: 'access',
     required: false,
