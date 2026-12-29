@@ -12,6 +12,9 @@ export function headSha(root) {
   return sha.length > 0 ? sha : 'unknown'
 }
 
+/** Server 的两个公开入口产物；testing 与 governed 各自需要独立检查存在与新鲜度。 */
+export const SERVER_DUAL_ENTRY_DIST_FILES = Object.freeze(['apps/server/dist/testing.js', 'apps/server/dist/governed.js'])
+
 /**
  * dist 是否比 src 旧。判据是「有 src 文件的 mtime 严格晚于入口文件」——
  * 只比目录 mtime 会漏掉「改了文件但目录没动」的情况。

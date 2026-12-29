@@ -56,3 +56,53 @@ test('P3 dist gate hard-fails stale server/runtime/capset/spec artifacts instead
 test('P3 repository dist after pnpm build satisfies the hard gate with zero skip', () => {
   assert.doesNotThrow(() => assertEvalDistReady({ root: REPO_ROOT }))
 })
+
+const SERVER_DUAL_ENTRY_FILES = ['apps/server/dist/testing.js', 'apps/server/dist/governed.js']
+const ALL_SERVER_ENTRY_FILES = ['apps/server/dist/index.js', 'apps/server/dist/main.js', ...SERVER_DUAL_ENTRY_FILES]
+
+function setBuiltFileMtime(root, relativePath, mtime) {
+  utimesSync(join(root, ...relativePath.split('/')), mtime, mtime)
+}
+
+test('eval dist gate reports a missing testing or governed server artifact from its own build root', (t) => {
+  for (const relativePath of SERVER_DUAL_ENTRY_FILES) {
+    const root = createBuiltRoot(t)
+    rmSync(join(root, ...relativePath.split('/')), { force: true })
+    assert.throws(
+      () => assertEvalDistReady({ root }),
+      (error) =>
+        /requires built dist files: missing/.test(error.message) &&
+        error.message.includes(`missing ${relativePath}；`) &&
+        /请先运行 pnpm build/.test(error.message),
+      relativePath
+    )
+  }
+})
+
+test('eval dist gate reports only the stale testing or governed server artifact when other server entries are newer than source', (t) => {
+  const sourceMtime = new Date('2026-01-01T12:00:00.000Z')
+  const newerMtime = new Date(sourceMtime.getTime() + 60_000)
+  const olderMtime = new Date(sourceMtime.getTime() - 60_000)
+  for (const relativePath of SERVER_DUAL_ENTRY_FILES) {
+    const root = createBuiltRoot(t)
+    for (const serverPath of ALL_SERVER_ENTRY_FILES) {
+      const full = join(root, ...serverPath.split('/'))
+      mkdirSync(dirname(full), { recursive: true })
+      writeFileSync(full, '// built fixture\n', 'utf8')
+      setBuiltFileMtime(root, serverPath, newerMtime)
+    }
+    const srcFile = join(root, 'apps', 'server', 'src', 'newer-than-target.ts')
+    mkdirSync(dirname(srcFile), { recursive: true })
+    writeFileSync(srcFile, 'export {}\n', 'utf8')
+    utimesSync(srcFile, sourceMtime, sourceMtime)
+    setBuiltFileMtime(root, relativePath, olderMtime)
+    assert.throws(
+      () => assertEvalDistReady({ root }),
+      (error) =>
+        /requires fresh dist artifacts; stale/.test(error.message) &&
+        error.message.includes(`stale ${relativePath}；`) &&
+        /请先运行 pnpm build/.test(error.message),
+      relativePath
+    )
+  }
+})

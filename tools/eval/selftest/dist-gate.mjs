@@ -2,14 +2,14 @@ import { existsSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { needsBuild } from '../runtime/shared.mjs'
+import { needsBuild, SERVER_DUAL_ENTRY_DIST_FILES } from '../runtime/shared.mjs'
 
 export const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..')
 
 export const REQUIRED_EVAL_DIST_FILES = Object.freeze([
   'apps/server/dist/index.js',
   'apps/server/dist/main.js',
-  'apps/server/dist/testing.js',
+  ...SERVER_DUAL_ENTRY_DIST_FILES,
   'packages/lodestar-runtime/dist/index.js',
   'packages/lodestar-capset/dist/index.js',
   'packages/lodestar-capset/dist/node/index.js',
@@ -30,6 +30,9 @@ export function assertEvalDistReady({ root = REPO_ROOT } = {}) {
   }
   const stale = []
   if (needsBuild({ root })) stale.push('apps/server/dist/main.js')
+  for (const relativePath of SERVER_DUAL_ENTRY_DIST_FILES) {
+    if (needsBuild({ root, entry: relativePath })) stale.push(relativePath)
+  }
   if (needsBuild({ root, entry: 'packages/lodestar-runtime/dist/index.js', srcDir: 'packages/lodestar-runtime/src' })) {
     stale.push('packages/lodestar-runtime/dist/index.js')
   }

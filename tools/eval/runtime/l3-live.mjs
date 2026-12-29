@@ -18,7 +18,7 @@ import { evaluateL3Results, formatL3Report, getL3Profile } from '../domain/l3.mj
 import { MODEL_CONTEXT_FAILURE_CLASSES } from '../domain/model-context.mjs'
 import { actionsToSteps, validateCaseV2Document } from './case-v2.mjs'
 import { startRecordingModelGateway } from './recording-gateway.mjs'
-import { headSha, loadCaseFixture, needsBuild } from './shared.mjs'
+import { headSha, loadCaseFixture, needsBuild, SERVER_DUAL_ENTRY_DIST_FILES } from './shared.mjs'
 import {
   EVIDENCE_RUN_ID_PATTERN,
   MAX_RUN_BYTES,
@@ -55,7 +55,7 @@ const SAFE_RELATIVE_SEGMENT = /^[A-Za-z0-9._-]+$/
 const REQUIRED_DIST_FILES = [
   'apps/server/dist/index.js',
   'apps/server/dist/main.js',
-  'apps/server/dist/testing.js',
+  ...SERVER_DUAL_ENTRY_DIST_FILES,
   'packages/lodestar-runtime/dist/index.js',
   'packages/lodestar-capset/dist/index.js',
   'packages/lodestar-capset/dist/node/index.js',
@@ -300,6 +300,9 @@ export function preflightLiveDist({ root = DEFAULT_REPO_ROOT } = {}) {
   const stale = []
   if (missing.length === 0) {
     if (needsBuild({ root: absRoot })) stale.push('apps/server/dist/main.js')
+    for (const relativePath of SERVER_DUAL_ENTRY_DIST_FILES) {
+      if (needsBuild({ root: absRoot, entry: relativePath })) stale.push(relativePath)
+    }
     if (needsBuild({ root: absRoot, entry: 'packages/lodestar-runtime/dist/index.js', srcDir: 'packages/lodestar-runtime/src' })) {
       stale.push('packages/lodestar-runtime/dist/index.js')
     }
