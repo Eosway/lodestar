@@ -377,6 +377,7 @@ export async function executeLifecycleCalls(input: {
       purpose: 'tool',
       action: 'operation.execute',
       target: `/runs/${input.runId}/operations/${call.operationId}/execute`,
+      toolName: call.toolName,
       fields: OPERATION_FIELDS,
       now,
       ...(input.signal === undefined ? {} : { signal: input.signal }),

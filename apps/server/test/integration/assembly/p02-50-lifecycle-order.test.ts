@@ -2626,3 +2626,1005 @@ describe('P02-50 lifecycle command gate order over real HTTP', () => {
     }
   }, 40_000)
 })
+
+describe('Real HTTP first tool execution authorization', () => {
+  type ToolAuthorityDecision = Awaited<ReturnType<GovernedHost['authority']['authorize']>>
+
+  type AuthorityCallRecord = {
+    readonly action: string
+    readonly purpose: string
+    readonly target: string
+    readonly subjectId: string
+    readonly authorizationRef: string | undefined
+    readonly keys: readonly string[]
+    readonly hasToolName: boolean
+    readonly toolName: unknown
+    decision?: ToolAuthorityDecision['outcome']
+    reason?: string
+  }
+
+  type ExecutionAuthorityCallRecord = {
+    readonly hasToolName: boolean
+    readonly subjectId: string
+    readonly runId: string
+    readonly pendingStep: string | undefined
+  }
+
+  type AuthorityGate = {
+    readonly action?: string
+    readonly entered: () => void
+    readonly release: Promise<void>
+  }
+
+  type ToolRegistrationLookup = {
+    get(name: string): { readonly manifest: { readonly permissions: readonly string[] } } | undefined
+  }
+
+  type ToolAuthorizationHostOptions = {
+    readonly registry: ToolRegistrationLookup
+    readonly permissionsBySubject: Map<string, readonly string[]>
+    readonly expectedToolBySubject?: Map<string, string>
+    readonly wrongScopeBySubject?: Map<string, { readonly subjectId?: string; readonly domainId?: string }>
+    readonly targetAllowlistBySubject?: Map<string, readonly string[]>
+  }
+
+  type ToolAuthorizationHostFixture = {
+    readonly host: GovernedHost
+    readonly calls: AuthorityCallRecord[]
+    readonly executionCalls: ExecutionAuthorityCallRecord[]
+    setGate(gate: AuthorityGate | undefined): void
+    waitForCall(predicate: (call: AuthorityCallRecord) => boolean, fromIndex?: number, timeoutMs?: number): Promise<AuthorityCallRecord>
+  }
+
+  type PublicRunSnapshot = {
+    readonly run: {
+      readonly id: string
+      readonly status: string
+      readonly answer?: string
+      readonly authorization?: {
+        readonly state: 'required' | 'accepted'
+        readonly blockId: string
+        readonly requestRevision: number
+        readonly deadline: string
+      }
+    }
+    readonly waits: readonly {
+      readonly id: string
+      readonly kind: string
+      readonly status: string
+      readonly operationId: string
+      readonly toolName: string
+    }[]
+    readonly operations: readonly {
+      readonly id: string
+      readonly toolName: string
+      readonly status: string
+      readonly outcome?: { readonly kind: string }
+    }[]
+    readonly lastEventSeq: number
+  }
+
+  function decideToolAuthority(request: AuthorityRequest, options: ToolAuthorizationHostOptions, now: number): ToolAuthorityDecision {
+    const subjectId = String(request.scope.subjectId)
+    const grant = (scope: AuthorityRequest['scope'] = request.scope): ToolAuthorityDecision => ({
+      outcome: 'granted',
+      scope,
+      validUntil: now + 60_000,
+      proofRef: `authority-proof-${request.action}`,
+      fieldScope: request.fieldScope,
+    })
+    const deny = (reason: string): ToolAuthorityDecision => ({ outcome: 'denied', reason })
+    if (request.action === 'operation.execute') {
+      if (request.purpose !== 'tool') return deny('unexpected-tool-purpose')
+      if (!Object.hasOwn(request, 'toolName')) return deny('tool-name-missing')
+      const toolName = (request as { readonly toolName?: unknown }).toolName
+      if (typeof toolName !== 'string' || toolName.trim().length === 0) return deny('tool-name-invalid')
+      const tool = options.registry.get(toolName)
+      if (tool === undefined) return deny('tool-name-unknown')
+      const expected = options.expectedToolBySubject?.get(subjectId)
+      if (expected !== undefined && expected !== toolName) return deny('unexpected-tool')
+      const allowTargets = options.targetAllowlistBySubject?.get(subjectId)
+      if (allowTargets !== undefined && !allowTargets.includes(request.target)) return deny('target-not-applicable')
+      const permissions = options.permissionsBySubject.get(subjectId) ?? []
+      if (!tool.manifest.permissions.every((permission) => permissions.includes(permission))) return deny('permission-denied')
+      const wrongScope = options.wrongScopeBySubject?.get(subjectId)
+      if (wrongScope !== undefined) {
+        return grant({
+          subjectId: (wrongScope.subjectId ?? subjectId) as never,
+          domainId: (wrongScope.domainId ?? String(request.scope.domainId)) as never,
+        })
+      }
+      return grant()
+    }
+    if (Object.hasOwn(request, 'toolName')) return deny('unexpected-tool-name-key')
+    if (request.purpose === 'tool') return deny('unexpected-tool-action')
+    return grant()
+  }
+
+  function createToolAuthorizationHost(options: ToolAuthorizationHostOptions): ToolAuthorizationHostFixture {
+    const now = 1_700_000_000_000
+    const calls: AuthorityCallRecord[] = []
+    const executionCalls: ExecutionAuthorityCallRecord[] = []
+    let gate: AuthorityGate | undefined
+    const host: GovernedHost = {
+      authority: {
+        async authorize(request: AuthorityRequest) {
+          const call: AuthorityCallRecord = {
+            action: request.action,
+            purpose: request.purpose,
+            target: request.target,
+            subjectId: String(request.scope.subjectId),
+            authorizationRef: request.authorizationRef as string | undefined,
+            keys: Object.keys(request).sort(),
+            hasToolName: Object.hasOwn(request, 'toolName'),
+            toolName: Object.hasOwn(request, 'toolName') ? (request as { readonly toolName?: unknown }).toolName : undefined,
+          }
+          calls.push(call)
+          if (gate !== undefined && (gate.action === undefined || gate.action === request.action)) {
+            gate.entered()
+            await gate.release
+          }
+          const decision = decideToolAuthority(request, options, now)
+          call.decision = decision.outcome
+          if (decision.outcome !== 'granted') call.reason = decision.reason
+          return decision
+        },
+      },
+      clock: { now: () => now },
+      observeInvalidation() {
+        return () => {}
+      },
+      async authorizeRunExecution(input) {
+        executionCalls.push({
+          hasToolName: Object.hasOwn(input, 'toolName'),
+          subjectId: String(input.scope.subjectId),
+          runId: String(input.runId),
+          pendingStep: input.pendingStep,
+        })
+        return {
+          outcome: 'granted' as const,
+          scope: input.scope,
+          runId: input.runId,
+          roundId: input.roundId ?? '',
+          requestRevision: input.requestRevision ?? 0,
+          pendingStep: input.pendingStep ?? '',
+          checkpointRevision: input.checkpointRevision,
+          proofRef: `execution-authority-proof-${executionCalls.length}`,
+          grantValidUntil: now + 60_000,
+        }
+      },
+    }
+    return {
+      host,
+      calls,
+      executionCalls,
+      setGate(next) {
+        gate = next
+      },
+      async waitForCall(predicate, fromIndex = 0, timeoutMs = 15_000) {
+        let found: AuthorityCallRecord | undefined
+        await waitUntil(() => {
+          const candidate = calls.slice(fromIndex).find(predicate)
+          if (candidate === undefined) return false
+          found = candidate
+          return true
+        }, timeoutMs)
+        if (found === undefined) throw new Error('authority call not observed')
+        return found
+      },
+    }
+  }
+
+  function actorRequestHeaders(
+    actorId: string,
+    overrides: { readonly authorization?: string | null; readonly permissions?: string } = {}
+  ): Record<string, string> {
+    const result: Record<string, string> = {
+      'x-lodestar-user': `v1;id=${actorId};u=${encodeURIComponent(actorId)}`,
+      'content-type': 'application/json',
+    }
+    if (overrides.authorization !== null) result.authorization = overrides.authorization ?? `Bearer ${actorId}-token`
+    if (overrides.permissions !== undefined) result['x-lodestar-permissions'] = overrides.permissions
+    return result
+  }
+
+  async function createRunForActor(address: string, requestHeaders: Record<string, string>, key: string, input: string): Promise<string> {
+    const response = await fetch(`${address}/runs`, {
+      method: 'POST',
+      headers: { ...requestHeaders, 'idempotency-key': key },
+      body: JSON.stringify({ input }),
+    })
+    expect(response.status).toBe(202)
+    return ((await response.json()) as { readonly runId: string }).runId
+  }
+
+  async function readRunSnapshot(address: string, requestHeaders: Record<string, string>, runId: string): Promise<PublicRunSnapshot> {
+    const response = await fetch(`${address}/runs/${runId}/snapshot`, { headers: requestHeaders })
+    expect(response.status).toBe(200)
+    return (await response.json()) as PublicRunSnapshot
+  }
+
+  async function waitForRunSnapshot(
+    address: string,
+    requestHeaders: Record<string, string>,
+    runId: string,
+    predicate: (snapshot: PublicRunSnapshot) => boolean,
+    timeoutMs = 15_000
+  ): Promise<PublicRunSnapshot> {
+    let snapshot: PublicRunSnapshot | undefined
+    await waitUntil(async () => {
+      const response = await fetch(`${address}/runs/${runId}/snapshot`, { headers: requestHeaders })
+      if (response.status !== 200) return false
+      const candidate = (await response.json()) as PublicRunSnapshot
+      if (!predicate(candidate)) return false
+      snapshot = candidate
+      return true
+    }, timeoutMs)
+    if (snapshot === undefined) throw new Error('snapshot unavailable')
+    return snapshot
+  }
+
+  async function waitForApprovalWait(address: string, requestHeaders: Record<string, string>, runId: string): Promise<string> {
+    let waitId: string | undefined
+    await waitUntil(async () => {
+      const response = await fetch(`${address}/runs/${runId}/waits`, { headers: requestHeaders })
+      if (response.status !== 200) return false
+      const body = (await response.json()) as { readonly waits?: readonly { readonly id?: string; readonly kind?: string }[] }
+      waitId = body.waits?.find((wait) => wait.kind === 'approval')?.id
+      return waitId !== undefined
+    }, 15_000)
+    if (waitId === undefined) throw new Error('approval wait unavailable')
+    return waitId
+  }
+
+  async function approveWaitOverHttp(address: string, requestHeaders: Record<string, string>, runId: string, waitId: string): Promise<void> {
+    const response = await fetch(`${address}/runs/${runId}/waits/${waitId}/decision`, {
+      method: 'POST',
+      headers: requestHeaders,
+      body: JSON.stringify({ decision: 'approve' }),
+    })
+    expect([200, 201]).toContain(response.status)
+  }
+
+  function readDispatchCount(databasePath: string, runId: string): number {
+    const db = new DatabaseSync(databasePath, { readOnly: true })
+    try {
+      const row = db.prepare('SELECT COUNT(*) AS count FROM runtime_lifecycle_dispatches WHERE run_id = ?').get(runId) as
+        { readonly count?: number } | undefined
+      return Number(row?.count ?? 0)
+    } finally {
+      db.close()
+    }
+  }
+
+  function isRunOperationExecutionCall(call: AuthorityCallRecord, actorId: string, runId: string): boolean {
+    return (
+      call.action === 'operation.execute' &&
+      call.purpose === 'tool' &&
+      call.subjectId === actorId &&
+      call.target.startsWith(`/runs/${runId}/operations/`) &&
+      call.target.endsWith('/execute')
+    )
+  }
+
+  function expectToolExecutionCall(call: AuthorityCallRecord, toolName: string): void {
+    expect(call.action).toBe('operation.execute')
+    expect(call.purpose).toBe('tool')
+    expect(call.hasToolName).toBe(true)
+    expect(call.keys).toContain('toolName')
+    expect(call.toolName).toBe(toolName)
+  }
+
+  function assertStrictAuthorityKeys(fixture: ToolAuthorizationHostFixture): void {
+    for (const call of fixture.calls) {
+      if (call.action === 'operation.execute') {
+        expect(call.purpose).toBe('tool')
+        expect(call.hasToolName).toBe(true)
+        expect(call.keys).toEqual(['action', 'authorizationRef', 'fieldScope', 'now', 'purpose', 'scope', 'target', 'toolName'])
+        expect(typeof call.toolName).toBe('string')
+        expect((call.toolName as string).trim().length).toBeGreaterThan(0)
+      } else {
+        expect(call.hasToolName).toBe(false)
+        expect(call.keys).not.toContain('toolName')
+      }
+    }
+    for (const call of fixture.executionCalls) expect(call.hasToolName).toBe(false)
+  }
+
+  async function waitForStableAuthorityBlock(address: string, requestHeaders: Record<string, string>, runId: string): Promise<PublicRunSnapshot> {
+    return waitForRunSnapshot(
+      address,
+      requestHeaders,
+      runId,
+      (snapshot) =>
+        snapshot.run.status === 'waiting' &&
+        snapshot.run.authorization?.state === 'required' &&
+        snapshot.operations.some((operation) => operation.status === 'ready')
+    )
+  }
+
+  async function startSequenceModelServer(
+    tools: readonly { readonly name: string; readonly args: Record<string, unknown> }[]
+  ): Promise<{ readonly url: string; readonly requests: number[] }> {
+    const requests: number[] = []
+    let nextTool = 0
+    const server = createServer(async (request: IncomingMessage, response: ServerResponse) => {
+      requests.push(Date.now())
+      const chunks: Buffer[] = []
+      for await (const chunk of request) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
+      const raw = Buffer.concat(chunks).toString('utf8')
+      let hasToolResult: boolean
+      try {
+        const parsed = raw.length > 0 ? (JSON.parse(raw) as { readonly messages?: readonly { readonly role?: string }[] }) : {}
+        hasToolResult = parsed.messages?.some((message) => message.role === 'tool' || message.role === 'toolResult') === true
+      } catch {
+        hasToolResult = false
+      }
+      response.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' })
+      const chunk = (delta: Record<string, unknown>, finishReason: string | null) =>
+        response.write(
+          `data: ${JSON.stringify({
+            id: 'chatcmpl-tool-authorization',
+            object: 'chat.completion.chunk',
+            created: 1_700_000_000,
+            model: 'tool-authorization-model',
+            choices: [{ index: 0, delta, finish_reason: finishReason }],
+          })}\n\n`
+        )
+      const selected = !hasToolResult ? tools[nextTool++] : undefined
+      if (selected !== undefined) {
+        chunk(
+          {
+            role: 'assistant',
+            tool_calls: [
+              {
+                index: 0,
+                id: `call_tool_authorization_${nextTool}`,
+                type: 'function',
+                function: { name: selected.name, arguments: JSON.stringify(selected.args) },
+              },
+            ],
+          },
+          null
+        )
+        chunk({}, 'tool_calls')
+      } else {
+        chunk({ role: 'assistant', content: 'tool authorization answer' }, null)
+        chunk({}, 'stop')
+      }
+      response.write('data: [DONE]\n\n')
+      response.end()
+    })
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject)
+      server.listen(0, '127.0.0.1', () => resolve())
+    })
+    servers.push(server)
+    const address = server.address()
+    if (address === null || typeof address === 'string') throw new Error('model server address unavailable')
+    return { url: `http://127.0.0.1:${address.port}/v1`, requests }
+  }
+
+  it('first tool authorization read is scoped by tool permission and order-independent', async () => {
+    const dir = await writeCapsetDir()
+    const capset = await loadCapsetFromDisk({ dir, schemas: loadSchemas(), dataScopePolicy: 'off' })
+    const databasePath = prepareDatabase('tool-auth-read')
+    const backend = await startBackendServer()
+    const model = await startModelServer({ name: 'device.list', args: { current: 1, pageSize: 10, sn: 'SN-TOOL-READ' } })
+    const hostFixture = createToolAuthorizationHost({
+      registry: capset.registry,
+      permissionsBySubject: new Map([
+        ['alarm_reader', ['alarm:read']],
+        ['device_reader', ['device:read']],
+      ]),
+    })
+    const started = await startGovernedServer(
+      { ...env(databasePath, model.url), BACKEND_BASE_URL: `${backend.url}/api` },
+      {
+        governanceHost: hostFixture.host,
+        signals: false,
+        loadCapset: async () => capset,
+        listen: (app) => app.listen({ host: '127.0.0.1', port: 0 }),
+      }
+    )
+    startedServers.push(started)
+    const address = started.address.replace(/\/$/, '')
+    const rounds: ReadonlyArray<ReadonlyArray<{ readonly actor: 'alarm_reader' | 'device_reader'; readonly allowed: boolean }>> = [
+      [
+        { actor: 'alarm_reader', allowed: false },
+        { actor: 'device_reader', allowed: true },
+      ],
+      [
+        { actor: 'device_reader', allowed: true },
+        { actor: 'alarm_reader', allowed: false },
+      ],
+    ]
+    let modelTotal = 0
+    let backendGetTotal = 0
+    for (const [roundIndex, order] of rounds.entries()) {
+      for (const spec of order) {
+        const requestHeaders = actorRequestHeaders(spec.actor)
+        const modelBefore = model.requests.length
+        const backendBefore = backend.requests.length
+        const callBefore = hostFixture.calls.length
+        const runId = await createRunForActor(address, requestHeaders, `tool-read-${roundIndex}-${spec.actor}`, `tool read ${roundIndex} ${spec.actor}`)
+        const executeCall = await hostFixture.waitForCall(
+          (call) => isRunOperationExecutionCall(call, spec.actor, runId) && call.target.startsWith(`/runs/${runId}/operations/`),
+          callBefore
+        )
+        expectToolExecutionCall(executeCall, 'device.list')
+        if (spec.allowed) {
+          const snapshot = await waitForRunSnapshot(address, requestHeaders, runId, (value) => value.run.status === 'completed')
+          const operation = snapshot.operations[0]!
+          expect(executeCall.target).toBe(`/runs/${runId}/operations/${operation.id}/execute`)
+          expect(operation).toMatchObject({ toolName: 'device.list', status: 'succeeded' })
+          expect(snapshot.run.answer).toBeTruthy()
+          expect(model.requests.length).toBe(modelBefore + 2)
+          expect(backend.requests.length).toBe(backendBefore + 1)
+          const get = backend.requests[backend.requests.length - 1]!
+          expect(get.method).toBe('GET')
+          expect(get.url).toContain('/api/device?')
+          expect(get.url).toContain('sn=SN-TOOL-READ')
+          backendGetTotal += 1
+          modelTotal += 2
+        } else {
+          const snapshot = await waitForStableAuthorityBlock(address, requestHeaders, runId)
+          const operation = snapshot.operations[0]!
+          expect(executeCall.target).toBe(`/runs/${runId}/operations/${operation.id}/execute`)
+          expect(operation).toMatchObject({ toolName: 'device.list', status: 'ready' })
+          expect(snapshot.run.answer).toBeUndefined()
+          expect(snapshot.run.authorization).toMatchObject({ state: 'required', requestRevision: 1 })
+          expect(model.requests.length).toBe(modelBefore + 1)
+          expect(backend.requests.length).toBe(backendBefore)
+          expect(readDispatchCount(databasePath, runId)).toBe(0)
+          expect(executeCall.decision).toBe('denied')
+          modelTotal += 1
+        }
+        assertStrictAuthorityKeys(hostFixture)
+      }
+    }
+    expect(model.requests.length).toBe(modelTotal)
+    expect(backend.requests.filter((request) => request.method === 'GET')).toHaveLength(backendGetTotal)
+    expect(backendGetTotal).toBe(2)
+  }, 40_000)
+
+  it('approved write authorization rejects unauthorized tool after approval and keeps one POST for allowed write', async () => {
+    const dir = await writeCapsetDir()
+    const capset = await loadCapsetFromDisk({ dir, schemas: loadSchemas(), dataScopePolicy: 'off' })
+    const databasePath = prepareDatabase('tool-auth-write')
+    const backend = await startBackendServer()
+    const model = await startSequenceModelServer([
+      { name: 'device.list', args: { current: 1, pageSize: 10, sn: 'SN-TOOL-READ-SAME' } },
+      { name: 'device.add', args: { sn: 'SN-TOOL-WRITE-DENIED', type: 1, state: 1, description: 'tool auth denied write' } },
+      { name: 'device.add', args: { sn: 'SN-TOOL-WRITE-ALLOWED', type: 1, state: 1, description: 'tool auth allowed write' } },
+    ])
+    const expectedTools = new Map<string, string>([
+      ['device_reader', 'device.list'],
+      ['device_writer', 'device.add'],
+    ])
+    const hostFixture = createToolAuthorizationHost({
+      registry: capset.registry,
+      permissionsBySubject: new Map([
+        ['device_reader', ['device:read']],
+        ['device_writer', ['device:write']],
+      ]),
+      expectedToolBySubject: expectedTools,
+    })
+    const started = await startGovernedServer(
+      { ...env(databasePath, model.url), BACKEND_BASE_URL: `${backend.url}/api`, LODESTAR_WRITE_TOOLS: 'on' },
+      {
+        governanceHost: hostFixture.host,
+        signals: false,
+        loadCapset: async () => capset,
+        listen: (app) => app.listen({ host: '127.0.0.1', port: 0 }),
+      }
+    )
+    startedServers.push(started)
+    const address = started.address.replace(/\/$/, '')
+    const readerHeaders = actorRequestHeaders('device_reader')
+    const modelBeforeRead = model.requests.length
+    const readCallBefore = hostFixture.calls.length
+    const readRunId = await createRunForActor(address, readerHeaders, 'same-permission-read', 'same permission read')
+    const readCall = await hostFixture.waitForCall((call) => isRunOperationExecutionCall(call, 'device_reader', readRunId), readCallBefore)
+    expectToolExecutionCall(readCall, 'device.list')
+    const readSnapshot = await waitForRunSnapshot(address, readerHeaders, readRunId, (value) => value.run.status === 'completed')
+    const readOperation = readSnapshot.operations[0]!
+    expect(readCall.target).toBe(`/runs/${readRunId}/operations/${readOperation.id}/execute`)
+    expect(readOperation).toMatchObject({ toolName: 'device.list', status: 'succeeded' })
+    expect(model.requests.length).toBe(modelBeforeRead + 2)
+    expect(backend.requests.filter((request) => request.method === 'GET')).toHaveLength(1)
+    expect(backend.requests.filter((request) => request.method === 'POST')).toHaveLength(0)
+
+    expectedTools.set('device_reader', 'device.add')
+    const deniedModelBefore = model.requests.length
+    const deniedRunId = await createRunForActor(address, readerHeaders, 'approved-write-denied', 'same permission write denied')
+    const deniedWaitId = await waitForApprovalWait(address, readerHeaders, deniedRunId)
+    const beforeApproval = await readRunSnapshot(address, readerHeaders, deniedRunId)
+    expect(beforeApproval.run.status).toBe('waiting')
+    expect(beforeApproval.operations[0]).toMatchObject({ toolName: 'device.add', status: 'awaiting_approval' })
+    expect(
+      hostFixture.calls.filter(
+        (call) => call.action === 'operation.execute' && call.subjectId === 'device_reader' && isRunOperationExecutionCall(call, 'device_reader', deniedRunId)
+      )
+    ).toHaveLength(0)
+    expect(backend.requests.filter((request) => request.method === 'POST')).toHaveLength(0)
+    expect(model.requests.length).toBe(deniedModelBefore + 1)
+    const deniedCallBefore = hostFixture.calls.length
+    await approveWaitOverHttp(address, readerHeaders, deniedRunId, deniedWaitId)
+    const deniedCall = await hostFixture.waitForCall((call) => isRunOperationExecutionCall(call, 'device_reader', deniedRunId), deniedCallBefore)
+    expectToolExecutionCall(deniedCall, 'device.add')
+    const deniedStable = await waitForStableAuthorityBlock(address, readerHeaders, deniedRunId)
+    const deniedOperation = deniedStable.operations[0]!
+    expect(deniedCall.target).toBe(`/runs/${deniedRunId}/operations/${deniedOperation.id}/execute`)
+    expect(deniedOperation).toMatchObject({ toolName: 'device.add', status: 'ready' })
+    expect(deniedStable.run.authorization).toMatchObject({ state: 'required', requestRevision: 1 })
+    expect(deniedCall.decision).toBe('denied')
+    expect(backend.requests.filter((request) => request.method === 'POST')).toHaveLength(0)
+    expect(readDispatchCount(databasePath, deniedRunId)).toBe(0)
+    expect(model.requests.length).toBe(deniedModelBefore + 1)
+    assertStrictAuthorityKeys(hostFixture)
+
+    const writerHeaders = actorRequestHeaders('device_writer')
+    const allowedModelBefore = model.requests.length
+    const allowedRunId = await createRunForActor(address, writerHeaders, 'approved-write-allowed', 'allowed write')
+    const allowedWaitId = await waitForApprovalWait(address, writerHeaders, allowedRunId)
+    expect(hostFixture.calls.filter((call) => isRunOperationExecutionCall(call, 'device_writer', allowedRunId))).toHaveLength(0)
+    expect(backend.requests.filter((request) => request.method === 'POST')).toHaveLength(0)
+    const allowedCallBefore = hostFixture.calls.length
+    await approveWaitOverHttp(address, writerHeaders, allowedRunId, allowedWaitId)
+    const allowedCall = await hostFixture.waitForCall((call) => isRunOperationExecutionCall(call, 'device_writer', allowedRunId), allowedCallBefore)
+    expectToolExecutionCall(allowedCall, 'device.add')
+    const allowedSnapshot = await waitForRunSnapshot(address, writerHeaders, allowedRunId, (value) => value.run.status === 'completed')
+    const allowedOperation = allowedSnapshot.operations[0]!
+    expect(allowedCall.target).toBe(`/runs/${allowedRunId}/operations/${allowedOperation.id}/execute`)
+    expect(allowedOperation).toMatchObject({ toolName: 'device.add', status: 'succeeded' })
+    expect(backend.requests.filter((request) => request.method === 'POST')).toHaveLength(1)
+    expect(backend.requests.find((request) => request.method === 'POST')?.url).toBe('/api/device/add')
+    expect(readDispatchCount(databasePath, allowedRunId)).toBe(1)
+    expect(model.requests.length).toBe(allowedModelBefore + 2)
+    assertStrictAuthorityKeys(hostFixture)
+  }, 40_000)
+
+  it('same approved Operation reauthorizes with the persisted tool and replays without a second consume', async () => {
+    const dir = await writeCapsetDir()
+    const capset = await loadCapsetFromDisk({ dir, schemas: loadSchemas(), dataScopePolicy: 'off' })
+    const databasePath = prepareDatabase('tool-auth-reauthorize')
+    const backend = await startBackendServer()
+    const model = await startModelServer({
+      name: 'device.add',
+      args: { sn: 'SN-TOOL-REAUTH', type: 1, state: 1, description: 'tool auth reauthorize' },
+    })
+    const permissions = new Map<string, readonly string[]>([['reauth_actor', ['device:read']]])
+    const hostFixture = createToolAuthorizationHost({
+      registry: capset.registry,
+      permissionsBySubject: permissions,
+      expectedToolBySubject: new Map([['reauth_actor', 'device.add']]),
+    })
+    const started = await startGovernedServer(
+      { ...env(databasePath, model.url), BACKEND_BASE_URL: `${backend.url}/api`, LODESTAR_WRITE_TOOLS: 'on' },
+      {
+        governanceHost: hostFixture.host,
+        signals: false,
+        loadCapset: async () => capset,
+        listen: (app) => app.listen({ host: '127.0.0.1', port: 0 }),
+      }
+    )
+    startedServers.push(started)
+    const address = started.address.replace(/\/$/, '')
+    const requestHeaders = actorRequestHeaders('reauth_actor')
+    const modelBefore = model.requests.length
+    const runId = await createRunForActor(address, requestHeaders, 'operation-reauthorize-create', 'tool reauthorize')
+    const waitId = await waitForApprovalWait(address, requestHeaders, runId)
+    const deniedBefore = hostFixture.calls.length
+    await approveWaitOverHttp(address, requestHeaders, runId, waitId)
+    const deniedCall = await hostFixture.waitForCall((call) => isRunOperationExecutionCall(call, 'reauth_actor', runId), deniedBefore)
+    expectToolExecutionCall(deniedCall, 'device.add')
+    const blocked = await waitForStableAuthorityBlock(address, requestHeaders, runId)
+    const required = blocked.run.authorization!
+    const operationId = blocked.operations[0]!.id
+    expect(deniedCall.target).toBe(`/runs/${runId}/operations/${operationId}/execute`)
+    expect(blocked.operations[0]).toMatchObject({ toolName: 'device.add', status: 'ready' })
+    expect(readDispatchCount(databasePath, runId)).toBe(0)
+    expect(backend.requests.filter((request) => request.method === 'POST')).toHaveLength(0)
+    expect(model.requests.length).toBe(modelBefore + 1)
+
+    permissions.set('reauth_actor', ['device:write'])
+    let releaseGate!: () => void
+    let gateEntered!: () => void
+    const enteredPromise = new Promise<void>((resolve) => {
+      gateEntered = resolve
+    })
+    const releasePromise = new Promise<void>((resolve) => {
+      releaseGate = resolve
+    })
+    hostFixture.setGate({ action: 'operation.execute', entered: gateEntered, release: releasePromise })
+    const reauthCallBefore = hostFixture.calls.length
+    const reauthResponsePromise = fetch(`${address}/runs/${runId}/reauthorize`, {
+      method: 'POST',
+      headers: { ...requestHeaders, 'idempotency-key': 'operation-reauthorize-1' },
+      body: JSON.stringify({ blockId: required.blockId, requestRevision: required.requestRevision }),
+    })
+    await enteredPromise
+    const reauthResponse = await reauthResponsePromise
+    expect(reauthResponse.status).toBe(202)
+    const acceptedBody = (await reauthResponse.json()) as {
+      readonly runId: string
+      readonly blockId: string
+      readonly requestRevision: number
+      readonly acceptedRevision: number
+      readonly deadline: string
+    }
+    expect(acceptedBody).toEqual({
+      runId,
+      blockId: required.blockId,
+      requestRevision: required.requestRevision,
+      acceptedRevision: required.requestRevision + 1,
+      deadline: required.deadline,
+    })
+    const allowedCall = await hostFixture.waitForCall((call) => isRunOperationExecutionCall(call, 'reauth_actor', runId), reauthCallBefore)
+    expectToolExecutionCall(allowedCall, 'device.add')
+    expect(allowedCall.target).toBe(`/runs/${runId}/operations/${operationId}/execute`)
+    const resumeCallsBeforeReplay = hostFixture.calls.filter((call) => call.action === 'authorization.resume')
+    expect(resumeCallsBeforeReplay.length).toBeGreaterThanOrEqual(1)
+    for (const call of resumeCallsBeforeReplay) {
+      expect(call.hasToolName).toBe(false)
+      expect(call.keys).toEqual(['action', 'authorizationRef', 'fieldScope', 'now', 'purpose', 'scope', 'target'])
+    }
+    const operationExecuteBeforeReplay = hostFixture.calls.filter((call) => call.action === 'operation.execute').length
+    const modelBeforeReplay = model.requests.length
+    const replayResponse = await fetch(`${address}/runs/${runId}/reauthorize`, {
+      method: 'POST',
+      headers: { ...requestHeaders, 'idempotency-key': 'operation-reauthorize-1' },
+      body: JSON.stringify({ blockId: required.blockId, requestRevision: required.requestRevision }),
+    })
+    expect(replayResponse.status).toBe(202)
+    expect(await replayResponse.json()).toEqual(acceptedBody)
+    expect(hostFixture.calls.filter((call) => call.action === 'operation.execute')).toHaveLength(operationExecuteBeforeReplay)
+    expect(model.requests.length).toBe(modelBeforeReplay)
+    expect(backend.requests.filter((request) => request.method === 'POST')).toHaveLength(0)
+    expect(readDispatchCount(databasePath, runId)).toBe(0)
+    expect(hostFixture.executionCalls.length).toBeGreaterThanOrEqual(2)
+    releaseGate()
+    hostFixture.setGate(undefined)
+    const completed = await waitForRunSnapshot(address, requestHeaders, runId, (value) => value.run.status === 'completed')
+    expect(completed.run.answer).toBeTruthy()
+    expect(completed.operations[0]).toMatchObject({ id: operationId, toolName: 'device.add', status: 'succeeded' })
+    expect(backend.requests.filter((request) => request.method === 'POST')).toHaveLength(1)
+    expect(backend.requests.find((request) => request.method === 'POST')?.url).toBe('/api/device/add')
+    expect(readDispatchCount(databasePath, runId)).toBe(1)
+    expect(model.requests.length).toBe(modelBefore + 2)
+    expect(hostFixture.calls.filter((call) => isRunOperationExecutionCall(call, 'reauth_actor', runId))).toHaveLength(2)
+    const finalReplay = await fetch(`${address}/runs/${runId}/reauthorize`, {
+      method: 'POST',
+      headers: { ...requestHeaders, 'idempotency-key': 'operation-reauthorize-1' },
+      body: JSON.stringify({ blockId: required.blockId, requestRevision: required.requestRevision }),
+    })
+    expect(finalReplay.status).toBe(409)
+    expect(await finalReplay.json()).toEqual({ error: 'run_not_resumable' })
+    expect(backend.requests.filter((request) => request.method === 'POST')).toHaveLength(1)
+    expect(readDispatchCount(databasePath, runId)).toBe(1)
+    assertStrictAuthorityKeys(hostFixture)
+  }, 40_000)
+
+  it('recovery scan reads the persisted tool name without business credential and resumes via public credential entry', async () => {
+    const dir = await writeCapsetDir()
+    const capset = await loadCapsetFromDisk({ dir, schemas: loadSchemas(), dataScopePolicy: 'off' })
+    const databasePath = prepareDatabase('tool-auth-recovery')
+    const backend = await startBackendServer()
+    const model = await startModelServer({
+      name: 'device.add',
+      args: { sn: 'SN-TOOL-RECOVERY', type: 1, state: 1, description: 'tool auth recovery' },
+    })
+    const permissions = new Map<string, readonly string[]>([['recovery_actor', ['device:write']]])
+    const expectedTools = new Map<string, string>([['recovery_actor', 'device.add']])
+    const hostOne = createToolAuthorizationHost({ registry: capset.registry, permissionsBySubject: permissions, expectedToolBySubject: expectedTools })
+    const first = await startGovernedServer(
+      {
+        ...env(databasePath, model.url),
+        BACKEND_BASE_URL: `${backend.url}/api`,
+        LODESTAR_WRITE_TOOLS: 'on',
+        LODESTAR_APPROVAL_SWEEP_MS: '600000',
+      },
+      {
+        governanceHost: hostOne.host,
+        signals: false,
+        loadCapset: async () => capset,
+        listen: (app) => app.listen({ host: '127.0.0.1', port: 0 }),
+      }
+    )
+    startedServers.push(first)
+    const firstAddress = first.address.replace(/\/$/, '')
+    const requestHeaders = actorRequestHeaders('recovery_actor')
+    const runId = await createRunForActor(firstAddress, requestHeaders, 'recovery-create', 'tool recovery')
+    const waitId = await waitForApprovalWait(firstAddress, requestHeaders, runId)
+    expect(hostOne.calls.filter((call) => isRunOperationExecutionCall(call, 'recovery_actor', runId))).toHaveLength(0)
+    expect(backend.requests).toHaveLength(0)
+    expect(model.requests).toHaveLength(1)
+
+    let releaseGate!: () => void
+    let gateEntered!: () => void
+    const enteredPromise = new Promise<void>((resolve) => {
+      gateEntered = resolve
+    })
+    const gatePromise = new Promise<void>((resolve) => {
+      releaseGate = resolve
+    })
+    hostOne.setGate({ action: 'operation.execute', entered: gateEntered, release: gatePromise })
+    const decisionBefore = hostOne.calls.length
+    await approveWaitOverHttp(firstAddress, requestHeaders, runId, waitId)
+    await enteredPromise
+    const preparedCall = await hostOne.waitForCall((call) => isRunOperationExecutionCall(call, 'recovery_actor', runId), decisionBefore)
+    expectToolExecutionCall(preparedCall, 'device.add')
+    expect(backend.requests).toHaveLength(0)
+    expect(readDispatchCount(databasePath, runId)).toBe(0)
+    expect(model.requests).toHaveLength(1)
+    const closing = first.close()
+    releaseGate()
+    await closing
+    hostOne.setGate(undefined)
+    expect(backend.requests).toHaveLength(0)
+    expect(readDispatchCount(databasePath, runId)).toBe(0)
+
+    const hostTwo = createToolAuthorizationHost({ registry: capset.registry, permissionsBySubject: permissions, expectedToolBySubject: expectedTools })
+    let prelistenExecute: AuthorityCallRecord | undefined
+    let prelistenModelCount = -1
+    let prelistenBackendCount = -1
+    const second = await startGovernedServer(
+      {
+        ...env(databasePath, model.url),
+        BACKEND_BASE_URL: `${backend.url}/api`,
+        LODESTAR_WRITE_TOOLS: 'on',
+        LODESTAR_APPROVAL_SWEEP_MS: '600000',
+      },
+      {
+        governanceHost: hostTwo.host,
+        signals: false,
+        loadCapset: async () => capset,
+        listen: async (app) => {
+          prelistenExecute = hostTwo.calls.find((call) => isRunOperationExecutionCall(call, 'recovery_actor', runId))
+          prelistenModelCount = model.requests.length
+          prelistenBackendCount = backend.requests.length
+          return app.listen({ host: '127.0.0.1', port: 0 })
+        },
+      }
+    )
+    startedServers.push(second)
+    const secondAddress = second.address.replace(/\/$/, '')
+    expect(prelistenExecute).toBeDefined()
+    expectToolExecutionCall(prelistenExecute!, 'device.add')
+    expect(prelistenModelCount).toBe(1)
+    expect(prelistenBackendCount).toBe(0)
+    const afterStartup = await readRunSnapshot(secondAddress, requestHeaders, runId)
+    const operationId = afterStartup.operations[0]!.id
+    expect(prelistenExecute!.target).toBe(`/runs/${runId}/operations/${operationId}/execute`)
+    expect(afterStartup.operations[0]).toMatchObject({ toolName: 'device.add', status: 'ready' })
+    expect(afterStartup.run.authorization).toBeUndefined()
+    expect(second.credentials.currentCount()).toBe(0)
+    expect(backend.requests).toHaveLength(0)
+    expect(readDispatchCount(databasePath, runId)).toBe(0)
+    expect(model.requests).toHaveLength(1)
+    expect(prelistenExecute!.decision).toBe('granted')
+
+    const resumeResponse = await fetch(`${secondAddress}/runs/${runId}/reauthorize`, {
+      method: 'POST',
+      headers: { ...requestHeaders, 'idempotency-key': 'recovery-resume-credentials' },
+      body: JSON.stringify({ kind: 'resume-credentials' }),
+    })
+    expect(resumeResponse.status).toBe(202)
+    expect(await resumeResponse.json()).toEqual({ runId, accepted: true })
+    const completed = await waitForRunSnapshot(secondAddress, requestHeaders, runId, (value) => value.run.status === 'completed')
+    expect(completed.operations[0]).toMatchObject({ id: operationId, toolName: 'device.add', status: 'succeeded' })
+    const runtimeCalls = hostTwo.calls.filter((call) => isRunOperationExecutionCall(call, 'recovery_actor', runId))
+    expect(runtimeCalls.length).toBeGreaterThanOrEqual(2)
+    for (const call of runtimeCalls) {
+      expectToolExecutionCall(call, 'device.add')
+      expect(call.target).toBe(`/runs/${runId}/operations/${operationId}/execute`)
+    }
+    expect(backend.requests.filter((request) => request.method === 'POST')).toHaveLength(1)
+    expect(backend.requests.find((request) => request.method === 'POST')?.url).toBe('/api/device/add')
+    expect(readDispatchCount(databasePath, runId)).toBe(1)
+    expect(model.requests).toHaveLength(2)
+    assertStrictAuthorityKeys(hostTwo)
+  }, 40_000)
+
+  it('rejects missing identity and credential, ignores legacy permission headers, and masks foreign runs', async () => {
+    const dir = await writeCapsetDir()
+    const capset = await loadCapsetFromDisk({ dir, schemas: loadSchemas(), dataScopePolicy: 'off' })
+    const databasePath = prepareDatabase('tool-auth-identity')
+    const backend = await startBackendServer()
+    const model = await startModelServer({ name: 'device.list', args: { current: 1, pageSize: 10, sn: 'SN-TOOL-IDENTITY' } })
+    const hostFixture = createToolAuthorizationHost({
+      registry: capset.registry,
+      permissionsBySubject: new Map([
+        ['alarm_old_header', ['alarm:read']],
+        ['malformed_old_header', ['alarm:read']],
+        ['device_scope_owner', ['device:read']],
+      ]),
+    })
+    const started = await startGovernedServer(
+      { ...env(databasePath, model.url), BACKEND_BASE_URL: `${backend.url}/api` },
+      {
+        governanceHost: hostFixture.host,
+        signals: false,
+        loadCapset: async () => capset,
+        listen: (app) => app.listen({ host: '127.0.0.1', port: 0 }),
+      }
+    )
+    startedServers.push(started)
+    const address = started.address.replace(/\/$/, '')
+
+    const missingIdentity = await fetch(`${address}/runs`, {
+      method: 'POST',
+      headers: {
+        authorization: 'Bearer identity-token',
+        'content-type': 'application/json',
+        'idempotency-key': 'missing-identity-request',
+      },
+      body: JSON.stringify({ input: 'missing identity' }),
+    })
+    expect(missingIdentity.status).toBe(401)
+    expect(await missingIdentity.json()).toEqual({ error: 'missing_identity' })
+    const missingCredential = await fetch(`${address}/runs`, {
+      method: 'POST',
+      headers: {
+        'x-lodestar-user': 'v1;id=no_credential;u=No%20Credential',
+        'content-type': 'application/json',
+        'idempotency-key': 'missing-credential-request',
+      },
+      body: JSON.stringify({ input: 'missing credential' }),
+    })
+    expect(missingCredential.status).toBe(401)
+    expect(await missingCredential.json()).toEqual({ error: 'missing_credential' })
+    expect(hostFixture.calls).toHaveLength(0)
+    expect(model.requests).toHaveLength(0)
+    expect(backend.requests).toHaveLength(0)
+
+    const forgedHeaders = actorRequestHeaders('alarm_old_header', { permissions: 'v1;device:read' })
+    const forgedRunId = await createRunForActor(address, forgedHeaders, 'legacy-permission-header-forged', 'old header forged')
+    const forgedCall = await hostFixture.waitForCall((call) => isRunOperationExecutionCall(call, 'alarm_old_header', forgedRunId))
+    expectToolExecutionCall(forgedCall, 'device.list')
+    const forgedStable = await waitForStableAuthorityBlock(address, forgedHeaders, forgedRunId)
+    expect(forgedStable.operations[0]).toMatchObject({ toolName: 'device.list', status: 'ready' })
+    expect(forgedCall.target).toBe(`/runs/${forgedRunId}/operations/${forgedStable.operations[0]!.id}/execute`)
+    expect(forgedCall.decision).toBe('denied')
+    expect(backend.requests).toHaveLength(0)
+
+    const malformedHeaders = actorRequestHeaders('malformed_old_header', { permissions: 'not a permissions header' })
+    const malformedRunId = await createRunForActor(address, malformedHeaders, 'legacy-permission-header-malformed', 'old header malformed')
+    const malformedCall = await hostFixture.waitForCall((call) => isRunOperationExecutionCall(call, 'malformed_old_header', malformedRunId))
+    expectToolExecutionCall(malformedCall, 'device.list')
+    const malformedStable = await waitForStableAuthorityBlock(address, malformedHeaders, malformedRunId)
+    expect(malformedStable.operations[0]).toMatchObject({ toolName: 'device.list', status: 'ready' })
+    expect(malformedCall.target).toBe(`/runs/${malformedRunId}/operations/${malformedStable.operations[0]!.id}/execute`)
+    expect(malformedCall.decision).toBe('denied')
+    expect(backend.requests).toHaveLength(0)
+    expect(model.requests).toHaveLength(2)
+    expect(readDispatchCount(databasePath, forgedRunId)).toBe(0)
+    expect(readDispatchCount(databasePath, malformedRunId)).toBe(0)
+
+    const ownerHeaders = actorRequestHeaders('device_scope_owner')
+    const ownerRunId = await createRunForActor(address, ownerHeaders, 'scope-owner-read', 'scope owner read')
+    const ownerCall = await hostFixture.waitForCall((call) => isRunOperationExecutionCall(call, 'device_scope_owner', ownerRunId))
+    expectToolExecutionCall(ownerCall, 'device.list')
+    const ownerCompleted = await waitForRunSnapshot(address, ownerHeaders, ownerRunId, (value) => value.run.status === 'completed')
+    expect(ownerCall.target).toBe(`/runs/${ownerRunId}/operations/${ownerCompleted.operations[0]!.id}/execute`)
+    expect(ownerCompleted.operations[0]).toMatchObject({ toolName: 'device.list', status: 'succeeded' })
+    expect(backend.requests.filter((request) => request.method === 'GET')).toHaveLength(1)
+
+    const foreignSnapshot = await fetch(`${address}/runs/${ownerRunId}/snapshot`, { headers: forgedHeaders })
+    expect(foreignSnapshot.status).toBe(404)
+    expect(await foreignSnapshot.json()).toEqual({ error: 'run_not_found' })
+    const foreignReauth = await fetch(`${address}/runs/${ownerRunId}/reauthorize`, {
+      method: 'POST',
+      headers: { ...forgedHeaders, 'idempotency-key': 'foreign-run-reauthorize' },
+      body: JSON.stringify({ kind: 'resume-credentials' }),
+    })
+    expect(foreignReauth.status).toBe(404)
+    expect(await foreignReauth.json()).toEqual({ error: 'run_not_found' })
+    expect(model.requests).toHaveLength(4)
+    expect(backend.requests.filter((request) => request.method === 'GET')).toHaveLength(1)
+    assertStrictAuthorityKeys(hostFixture)
+  }, 40_000)
+
+  it('rejects wrong-scope grants and target-mismatched host policy with zero consume and outbound', async () => {
+    const dir = await writeCapsetDir()
+    const capset = await loadCapsetFromDisk({ dir, schemas: loadSchemas(), dataScopePolicy: 'off' })
+    const databasePath = prepareDatabase('tool-auth-scope-target')
+    const backend = await startBackendServer()
+    const model = await startModelServer({ name: 'device.list', args: { current: 1, pageSize: 10, sn: 'SN-TOOL-SCOPE' } })
+    const hostFixture = createToolAuthorizationHost({
+      registry: capset.registry,
+      permissionsBySubject: new Map([
+        ['wrong_subject_actor', ['device:read']],
+        ['wrong_domain_actor', ['device:read']],
+        ['target_mismatch_actor', ['device:read']],
+      ]),
+      wrongScopeBySubject: new Map([
+        ['wrong_subject_actor', { subjectId: 'other_subject' }],
+        ['wrong_domain_actor', { domainId: 'other_domain' }],
+      ]),
+      targetAllowlistBySubject: new Map([['target_mismatch_actor', ['/runs/unrelated_run/operations/op_unrelated/execute']]]),
+    })
+    const started = await startGovernedServer(
+      { ...env(databasePath, model.url), BACKEND_BASE_URL: `${backend.url}/api` },
+      {
+        governanceHost: hostFixture.host,
+        signals: false,
+        loadCapset: async () => capset,
+        listen: (app) => app.listen({ host: '127.0.0.1', port: 0 }),
+      }
+    )
+    startedServers.push(started)
+    const address = started.address.replace(/\/$/, '')
+    const cases = [
+      { actor: 'wrong_subject_actor', hostDecision: 'granted' as const, reason: undefined },
+      { actor: 'wrong_domain_actor', hostDecision: 'granted' as const, reason: undefined },
+      { actor: 'target_mismatch_actor', hostDecision: 'denied' as const, reason: 'target-not-applicable' },
+    ]
+    let modelTotal = 0
+    for (const [index, spec] of cases.entries()) {
+      const requestHeaders = actorRequestHeaders(spec.actor)
+      const modelBefore = model.requests.length
+      const callBefore = hostFixture.calls.length
+      const runId = await createRunForActor(address, requestHeaders, `scope-target-${index}`, `scope target ${spec.actor}`)
+      const executeCall = await hostFixture.waitForCall((call) => isRunOperationExecutionCall(call, spec.actor, runId), callBefore)
+      expectToolExecutionCall(executeCall, 'device.list')
+      const stable = await waitForStableAuthorityBlock(address, requestHeaders, runId)
+      const operation = stable.operations[0]!
+      expect(executeCall.target).toBe(`/runs/${runId}/operations/${operation.id}/execute`)
+      expect(operation).toMatchObject({ toolName: 'device.list', status: 'ready' })
+      expect(executeCall.decision).toBe(spec.hostDecision)
+      if (spec.reason !== undefined) expect(executeCall.reason).toBe(spec.reason)
+      expect(model.requests.length).toBe(modelBefore + 1)
+      expect(backend.requests).toHaveLength(0)
+      expect(readDispatchCount(databasePath, runId)).toBe(0)
+      modelTotal += 1
+      assertStrictAuthorityKeys(hostFixture)
+    }
+    expect(model.requests.length).toBe(modelTotal)
+    expect(backend.requests).toHaveLength(0)
+  }, 40_000)
+
+  it('strict tool host fails closed for missing, empty, non-string and unknown toolName and non-tool key leakage', async () => {
+    const dir = await writeCapsetDir()
+    const capset = await loadCapsetFromDisk({ dir, schemas: loadSchemas(), dataScopePolicy: 'off' })
+    const hostFixture = createToolAuthorizationHost({
+      registry: capset.registry,
+      permissionsBySubject: new Map([['check_actor', ['device:read']]]),
+    })
+    const base: AuthorityRequest = {
+      scope: { subjectId: 'check_actor' as never, domainId: 'default' as never },
+      purpose: 'tool',
+      action: 'operation.execute',
+      target: '/runs/run_check/operations/op_check/execute',
+      fieldScope: ['request.action', 'request.target', 'request.arguments'],
+      authorizationRef: 'header-user:check_actor' as never,
+      now: 1_700_000_000_000,
+    }
+    const valid = await hostFixture.host.authority.authorize({ ...base, toolName: 'device.list' })
+    expect(valid.outcome).toBe('granted')
+    const missing = await hostFixture.host.authority.authorize({ ...base })
+    expect(missing).toEqual({ outcome: 'denied', reason: 'tool-name-missing' })
+    const empty = await hostFixture.host.authority.authorize({ ...base, toolName: '' })
+    expect(empty).toEqual({ outcome: 'denied', reason: 'tool-name-invalid' })
+    const blank = await hostFixture.host.authority.authorize({ ...base, toolName: '   ' })
+    expect(blank).toEqual({ outcome: 'denied', reason: 'tool-name-invalid' })
+    const nonString = await hostFixture.host.authority.authorize({ ...base, toolName: 17 } as unknown as AuthorityRequest)
+    expect(nonString).toEqual({ outcome: 'denied', reason: 'tool-name-invalid' })
+    const unknown = await hostFixture.host.authority.authorize({ ...base, toolName: 'device.unknown' })
+    expect(unknown).toEqual({ outcome: 'denied', reason: 'tool-name-unknown' })
+    const leakedKey = await hostFixture.host.authority.authorize({
+      ...base,
+      purpose: 'read',
+      action: 'run.snapshot',
+      toolName: 'device.list',
+    } as AuthorityRequest)
+    expect(leakedKey).toEqual({ outcome: 'denied', reason: 'unexpected-tool-name-key' })
+    const nonTool = await hostFixture.host.authority.authorize({
+      ...base,
+      purpose: 'read',
+      action: 'run.snapshot',
+    })
+    expect(nonTool.outcome).toBe('granted')
+  })
+})

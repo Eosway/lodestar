@@ -10,7 +10,15 @@ import type {
   TrustedScope,
 } from './facts.js'
 import type { AuthorizationPersistence } from './persistence.js'
-import type { AuthorityDecision, AuthorityPort, AuthorityRequest, ClockPort, RunExecutionAuthorityPort, RunExecutionAuthorizationDecision } from './ports.js'
+import type {
+  AuthorityDecision,
+  AuthorityPort,
+  AuthorityRequest,
+  AuthorizationPurpose,
+  ClockPort,
+  RunExecutionAuthorityPort,
+  RunExecutionAuthorizationDecision,
+} from './ports.js'
 import { encodeTargetSegment, type TrustedResourceRequest } from './resource-access.js'
 import { localId } from './lifecycle.js'
 
@@ -238,20 +246,24 @@ async function authorizeRequest(
   return { ok: true, proofRef: decision.proofRef, validUntil: decision.validUntil }
 }
 
+type AuthorizeFullProofBase = {
+  readonly ctx: TrustedResourceRequest
+  readonly target: string
+  readonly fields: readonly string[]
+  readonly now: EpochMillis
+  readonly signal?: AbortSignalLike
+  readonly onPending?: (promise: Promise<unknown>) => void
+}
+
+type AuthorizeFullProofInput =
+  | (AuthorizeFullProofBase & { readonly purpose: 'tool'; readonly action: 'operation.execute'; readonly toolName: string })
+  | (AuthorizeFullProofBase & { readonly purpose: Exclude<AuthorizationPurpose, 'tool'>; readonly action: string; readonly toolName?: never })
+
 export async function authorizeFullProof(
   authority: AuthorityPort,
-  input: {
-    readonly ctx: TrustedResourceRequest
-    readonly purpose: 'read' | 'subscribe' | 'model' | 'tool' | 'verification' | 'host-write'
-    readonly action: string
-    readonly target: string
-    readonly fields: readonly string[]
-    readonly now: EpochMillis
-    readonly signal?: AbortSignalLike
-    readonly onPending?: (promise: Promise<unknown>) => void
-  }
+  input: AuthorizeFullProofInput
 ): Promise<{ readonly ok: true; readonly proofRef: string; readonly validUntil: EpochMillis } | { readonly ok: false; readonly reason: string }> {
-  return authorizeRequest(authority, input, {
+  const base: AuthorityRequest = {
     scope: input.ctx.scope,
     purpose: input.purpose,
     action: input.action,
@@ -259,7 +271,15 @@ export async function authorizeFullProof(
     fieldScope: input.fields,
     authorizationRef: input.ctx.authorizationRef,
     now: input.now,
-  })
+  }
+  const request: AuthorityRequest =
+    input.purpose === 'tool'
+      ? {
+          ...base,
+          toolName: input.toolName,
+        }
+      : base
+  return authorizeRequest(authority, input, request)
 }
 
 export async function authorizeContextReadProof(

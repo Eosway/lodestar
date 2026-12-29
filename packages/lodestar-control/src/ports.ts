@@ -124,6 +124,12 @@ export interface AuthorityRequest {
   readonly fieldScope?: readonly string[]
   readonly authorizationRef?: ProofRef
   readonly now: EpochMillis
+  /**
+   * Actual persisted tool name for Control's `operation.execute` request.
+   * Present only for that tool execution request; per-tool hosts must fail
+   * closed when this field is missing, non-string, empty or unknown.
+   */
+  readonly toolName?: string
 }
 
 export type AuthorityDecision =

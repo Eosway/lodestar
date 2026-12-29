@@ -464,6 +464,7 @@ describe('P02-30 lifecycle control helpers', () => {
     }
     expect(authCalls[0]?.action).toBe('authorization.resume')
     expect(authCalls[0]?.target).toBe('/runs/run_1/authorization/round_1')
+    expect(Object.hasOwn(authCalls[0]!, 'toolName')).toBe(false)
     expect(new Set(authCalls[0]?.fieldScope)).toEqual(
       new Set(['command.roundId', 'command.requestRevision', 'reply.runId', 'reply.roundId', 'reply.acceptedRevision', 'reply.deadline'])
     )
@@ -486,25 +487,60 @@ describe('P02-30 lifecycle control helpers', () => {
     expect(
       await (
         await import('../../src/authorization.js')
-      ).authorizeFullProof(partial.port, { ctx: ctx(), purpose: 'tool', action: 'operation.execute', target: '/t', fields: required, now })
+      ).authorizeFullProof(partial.port, {
+        ctx: ctx(),
+        purpose: 'tool',
+        action: 'operation.execute',
+        target: '/t',
+        toolName: 'device.list',
+        fields: required,
+        now,
+      })
     ).toEqual({ ok: false, reason: 'insufficient-proof' })
+    expect(partial.calls).toHaveLength(1)
+    expect(Object.hasOwn(partial.calls[0]!, 'toolName')).toBe(true)
+    expect(partial.calls[0]?.toolName).toBe('device.list')
     const wrongScope = authority((request) => granted(request, { scope: { subjectId: 'other' as never, domainId: 'domain_a' as never } }))
     expect(
       await (
         await import('../../src/authorization.js')
-      ).authorizeFullProof(wrongScope.port, { ctx: ctx(), purpose: 'tool', action: 'operation.execute', target: '/t', fields: required, now })
+      ).authorizeFullProof(wrongScope.port, {
+        ctx: ctx(),
+        purpose: 'tool',
+        action: 'operation.execute',
+        target: '/t',
+        toolName: 'device.list',
+        fields: required,
+        now,
+      })
     ).toEqual({ ok: false, reason: 'insufficient-proof' })
     const expired = authority((request) => granted(request, { validUntil: request.now }))
     expect(
       await (
         await import('../../src/authorization.js')
-      ).authorizeFullProof(expired.port, { ctx: ctx(), purpose: 'tool', action: 'operation.execute', target: '/t', fields: required, now })
+      ).authorizeFullProof(expired.port, {
+        ctx: ctx(),
+        purpose: 'tool',
+        action: 'operation.execute',
+        target: '/t',
+        toolName: 'device.list',
+        fields: required,
+        now,
+      })
     ).toEqual({ ok: false, reason: 'insufficient-proof' })
     const denied = authority(() => ({ outcome: 'denied', reason: 'no' }))
     expect(
       await (
         await import('../../src/authorization.js')
-      ).authorizeFullProof(denied.port, { ctx: ctx(), purpose: 'tool', action: 'operation.execute', target: '/t', fields: required, now })
+      ).authorizeFullProof(denied.port, {
+        ctx: ctx(),
+        purpose: 'tool',
+        action: 'operation.execute',
+        target: '/t',
+        toolName: 'device.list',
+        fields: required,
+        now,
+      })
     ).toEqual({ ok: false, reason: 'denied' })
     expect(
       await (
@@ -514,6 +550,7 @@ describe('P02-30 lifecycle control helpers', () => {
         purpose: 'tool',
         action: 'operation.execute',
         target: '/t',
+        toolName: 'device.list',
         fields: required,
         now,
       })
@@ -586,6 +623,8 @@ describe('P02-30 lifecycle control helpers', () => {
     }
     const full = authority((request) => granted(request))
     expect(await authorizeFullProof(full.port, base)).toEqual({ ok: true, proofRef: 'proof-1', validUntil: now + 10_000 })
+    expect(full.calls).toHaveLength(1)
+    expect(Object.hasOwn(full.calls[0]!, 'toolName')).toBe(false)
     const extra = authority((request) => granted(request, { fieldScope: [...(request.fieldScope ?? []), 'extra.field'] }))
     expect(await authorizeFullProof(extra.port, base)).toEqual({ ok: true, proofRef: 'proof-1', validUntil: now + 10_000 })
     const oneMsBefore = authority((request) => granted(request, { validUntil: request.now + 1 }))
