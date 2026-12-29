@@ -19,7 +19,7 @@ import {
 } from '@eosway/lodestar-persistence/sqlite'
 import type { AuthorityPort, LifecyclePersistence, ModelContextBody, TrustedScope } from '@eosway/lodestar-control'
 
-import { bootstrap, type GovernedBootstrapDeps } from '../../../src/assembly/bootstrap.js'
+import { bootstrap, type GovernedBootstrapDeps } from '../../support/integration/legacy-assembly/bootstrap.js'
 import { createGovernedLifecycleRuntime, createModelGrantController } from '../../../src/assembly/governance.js'
 import { createBoundModelStream } from '../../../src/assembly/lifecycle-driver.js'
 import { createLifecycleModelExecution } from '../../support/integration/lifecycle-model-execution.js'
@@ -39,7 +39,7 @@ interface LocalModuleMock {
   readonly factory: () => Promise<Partial<unknown>> | Partial<unknown>
 }
 type LocalBootstrap = {
-  readonly bootstrap: typeof import('../../../src/assembly/bootstrap.js').bootstrap
+  readonly bootstrap: typeof import('../../support/integration/legacy-assembly/bootstrap.js').bootstrap
   readonly restore: () => Promise<void>
 }
 async function loadBootstrapWithLocalMocks(mocks: readonly LocalModuleMock[]): Promise<LocalBootstrap> {
@@ -50,7 +50,7 @@ async function loadBootstrapWithLocalMocks(mocks: readonly LocalModuleMock[]): P
   }
   try {
     for (const mock of mocks) vi.doMock(mock.path, mock.factory)
-    const loaded = await import('../../../src/assembly/bootstrap.js')
+    const loaded = await import('../../support/integration/legacy-assembly/bootstrap.js')
     return { bootstrap: loaded.bootstrap, restore }
   } catch (error) {
     await restore()
@@ -760,7 +760,7 @@ function writeGovernedChildScript(path: string): void {
     '  const markerLiteral = JSON.stringify(scenario.finalizeFailureFile ?? null)',
     "  const vite = await createServer({ configFile: false, root: repoRoot, logLevel: 'silent', appType: 'custom', server: { middlewareMode: true, hmr: false }, resolve: { alias }, optimizeDeps: { noDiscovery: true }, plugins: [{ name: 'p01-sqlite-finalize-observer', enforce: 'pre', resolveId(id) { if (id === '@eosway/lodestar-persistence/sqlite') return wrapperId }, load(id) { if (id !== wrapperId) return null; const actualLiteral = JSON.stringify(sqliteActual); const marker = markerLiteral; return `import * as actual from ${actualLiteral}; import { writeFileSync as writeMarker } from 'node:fs'; export * from ${actualLiteral}; export function openLifecycleGovernedSqliteStore(path) { const store = actual.openLifecycleGovernedSqliteStore(path); const raw = store.lifecycle; const original = raw.finalizeRun; raw.finalizeRun = async (...args) => { const result = await original(...args); if (result && result.ok === false && ${marker}) writeMarker(${marker}, JSON.stringify({ pid: process.pid })); return result }; return store }` } }] })",
     'try {',
-    "  const { bootstrap } = await vite.ssrLoadModule(resolve(serverDir, 'src/assembly/bootstrap.ts').replace(/\\\\/g, '/'))",
+    "  const { bootstrap } = await vite.ssrLoadModule(resolve(serverDir, 'test/support/integration/legacy-assembly/bootstrap.ts').replace(/\\\\/g, '/'))",
     '  let now = 1700000000000',
     '  let seq = 0',
     '  const host = {',
@@ -1107,7 +1107,7 @@ describe('P01 normal startup governed dialogue', () => {
     expect(existsSync(`${path}.lock`)).toBe(false)
   })
 
-  it('built dist main fails closed in governed mode when no trusted GovernanceHost is present', async () => {
+  it.each([undefined, 'ordinary', 'governed'])('built dist main requires a GovernanceHost with runtime mode %s', async (runtimeMode) => {
     const path = tempDbPath('dist-main-no-host')
     const dir = dirname(path)
     const markerPath = join(dir, 'b1-preload-installed.json')
@@ -1142,6 +1142,7 @@ describe('P01 normal startup governed dialogue', () => {
         ...process.env,
         ...baseEnv('http://127.0.0.1:1', path),
         PORT: String(port),
+        LODESTAR_RUNTIME_MODE: runtimeMode,
         P01_B1_PRELOAD_MARKER: markerPath,
         P01_B1_LISTEN_ATTEMPTS: attemptsPath,
       },
@@ -1168,8 +1169,7 @@ describe('P01 normal startup governed dialogue', () => {
     expect(exitCode).toBe(1)
     expect(existsSync(mainPath)).toBe(true)
     expect(stdout).toBe('')
-    expect(stderr).toContain('LODESTAR_RUNTIME_MODE=governed 需要可信 GovernanceHost')
-    expect(stderr).toContain('"variable":"LODESTAR_RUNTIME_MODE"')
+    expect(stderr.trim()).toBe('governance_host_required: Start with @eosway/lodestar-server/governed and supply a GovernanceHost.')
     expect(stderr).not.toContain('    at ')
     expect(stderr).not.toContain('lodestar-server listening')
     const preloadMarker = readJsonFile<{ readonly pid?: number; readonly installed?: boolean; readonly wrapped?: boolean }>(markerPath)

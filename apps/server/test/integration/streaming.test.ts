@@ -10,7 +10,7 @@ import { createAssistantMessageEventStream, type Api, type AssistantMessage, typ
 import { ToolRegistry, type Binding, type ToolManifest } from '@eosway/lodestar-capset'
 import type { Transport } from '@eosway/lodestar-runtime'
 import type { TransientDeltaFrame } from '@eosway/lodestar-spec'
-import { compose, readSettings, type LoadedCapset, type ServerLogger } from '../../src/assembly/index.js'
+import { compose, readSettings, type LoadedCapset, type ServerLogger } from '../support/integration/legacy-assembly/index.js'
 import type { EnvSource } from '../../src/env/index.js'
 import { measureTransientEventBytes } from '../../src/run/delta-bus.js'
 import { openRuntimeStore, type RuntimeStore } from '../../src/store/index.js'

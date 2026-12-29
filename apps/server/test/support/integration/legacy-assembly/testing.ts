@@ -4,12 +4,12 @@ import { createServer as createNetServer } from 'node:net'
 import type { Actor, Transport } from '@eosway/lodestar-runtime'
 import { loadCapset as loadCapsetFromDisk } from '@eosway/lodestar-capset/node'
 
-import { compose, type Composed } from './assembly/compose.js'
-import { readSettings, type ServerSettings } from './assembly/settings.js'
-import type { ServerLogger } from './logging.js'
-import { createLogger } from './logging.js'
-import { loadSchemas } from './schemas.js'
-import { openRuntimeStore, type RuntimeStore, type WaitInputReplayStore } from './store/runtime/index.js'
+import { compose, type Composed } from './compose.js'
+import { readSettings, type ServerSettings } from '../../../../src/assembly/settings.js'
+import type { ServerLogger } from '../../../../src/logging.js'
+import { createLogger } from '../../../../src/logging.js'
+import { loadSchemas } from '../../../../src/schemas.js'
+import { openRuntimeStore, type RuntimeStore, type WaitInputReplayStore } from '../../../../src/store/runtime/index.js'
 
 export interface InProcessModelConfig {
   readonly baseUrl: string

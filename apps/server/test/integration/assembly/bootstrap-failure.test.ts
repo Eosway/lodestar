@@ -2,7 +2,7 @@ import { Writable } from 'node:stream'
 
 import { describe, expect, it, vi } from 'vitest'
 
-import { reportStartupFailure } from '../../../src/assembly/bootstrap.js'
+import { reportStartupFailure } from '../../support/integration/legacy-assembly/bootstrap.js'
 import { DatabaseLockedError } from '../../../src/db-lock.js'
 import { EnvError } from '../../../src/env/errors.js'
 

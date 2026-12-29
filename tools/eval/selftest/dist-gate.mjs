@@ -2,14 +2,12 @@ import { existsSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { needsBuild, PERSISTENCE_DIST_ENTRY, PERSISTENCE_SOURCE_DIR, SERVER_DUAL_ENTRY_DIST_FILES } from '../runtime/shared.mjs'
+import { needsBuild, PERSISTENCE_DIST_ENTRY, PERSISTENCE_SOURCE_DIR, SERVER_DIST_FILES } from '../runtime/shared.mjs'
 
 export const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..')
 
 export const REQUIRED_EVAL_DIST_FILES = Object.freeze([
-  'apps/server/dist/index.js',
-  'apps/server/dist/main.js',
-  ...SERVER_DUAL_ENTRY_DIST_FILES,
+  ...SERVER_DIST_FILES,
   'packages/lodestar-runtime/dist/index.js',
   'packages/lodestar-capset/dist/index.js',
   'packages/lodestar-capset/dist/node/index.js',
@@ -30,8 +28,7 @@ export function assertEvalDistReady({ root = REPO_ROOT } = {}) {
     throw new Error(`eval selftest requires built dist files: missing ${missing.join(', ')}；请先运行 pnpm build（不会自动构建或静默跳过）`)
   }
   const stale = []
-  if (needsBuild({ root })) stale.push('apps/server/dist/main.js')
-  for (const relativePath of SERVER_DUAL_ENTRY_DIST_FILES) {
+  for (const relativePath of SERVER_DIST_FILES) {
     if (needsBuild({ root, entry: relativePath })) stale.push(relativePath)
   }
   if (needsBuild({ root, entry: 'packages/lodestar-runtime/dist/index.js', srcDir: 'packages/lodestar-runtime/src' })) {

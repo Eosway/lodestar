@@ -130,9 +130,22 @@ function installedEoswayVersions(project) {
 }
 
 step('tarball smoke: 检查 dist 是否就绪')
-for (const artifact of ['apps/server/dist/governed.js', 'apps/server/dist/testing.js']) {
-  if (!existsSync(join(root, artifact))) {
-    step(`  server: 缺少 ${artifact}——先跑 \`pnpm build\``)
+const serverDir = join(root, 'apps/server')
+const serverManifest = JSON.parse(readFileSync(join(serverDir, 'package.json'), 'utf8'))
+const serverExports = serverManifest.exports ?? {}
+if (Object.keys(serverExports).length !== 1 || serverExports['./governed']?.import !== './dist/governed.js') {
+  step('  server: 唯一导出必须为 ./governed')
+  process.exit(1)
+}
+for (const artifact of ['dist/main.js', 'dist/governed.js']) {
+  if (!existsSync(join(serverDir, artifact))) {
+    step(`  server: 缺少 ${artifact}，先跑 pnpm build`)
+    process.exit(1)
+  }
+}
+for (const artifact of ['dist/index.js', 'dist/testing.js']) {
+  if (existsSync(join(serverDir, artifact))) {
+    step(`  server: 发现已退场的产物 ${artifact}`)
     process.exit(1)
   }
 }

@@ -6,7 +6,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, it } from 'vitest'
 
 import { ToolRegistry, type Binding, type ToolManifest } from '@eosway/lodestar-capset'
-import { bootstrap, type LoadedCapset, type ServerLogger } from '../../src/assembly/index.js'
+import { bootstrap, type LoadedCapset, type ServerLogger } from '../support/integration/legacy-assembly/index.js'
 import type { EnvSource } from '../../src/env/index.js'
 import { openRuntimeStore } from '../../src/store/index.js'
 import { createLegacySchema } from '../support/integration/legacy-db.js'

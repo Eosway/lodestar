@@ -24,7 +24,7 @@ test('P3 dist gate hard-fails missing artifacts with explicit build hint instead
     () => assertEvalDistReady({ root }),
     (error) =>
       /requires built dist files: missing/.test(error.message) &&
-      error.message.includes('apps/server/dist/testing.js') &&
+      error.message.includes('apps/server/dist/governed.js') &&
       /请先运行 pnpm build/.test(error.message)
   )
 })
@@ -57,16 +57,15 @@ test('P3 repository dist after pnpm build satisfies the hard gate with zero skip
   assert.doesNotThrow(() => assertEvalDistReady({ root: REPO_ROOT }))
 })
 
-const SERVER_DUAL_ENTRY_FILES = ['apps/server/dist/testing.js', 'apps/server/dist/governed.js']
+const SERVER_ENTRY_FILES = ['apps/server/dist/main.js', 'apps/server/dist/governed.js']
 const PERSISTENCE_DIST_FILE = 'packages/lodestar-persistence/dist/index.js'
-const ALL_SERVER_ENTRY_FILES = ['apps/server/dist/index.js', 'apps/server/dist/main.js', ...SERVER_DUAL_ENTRY_FILES]
 
 function setBuiltFileMtime(root, relativePath, mtime) {
   utimesSync(join(root, ...relativePath.split('/')), mtime, mtime)
 }
 
-test('eval dist gate reports a missing testing or governed server artifact from its own build root', (t) => {
-  for (const relativePath of SERVER_DUAL_ENTRY_FILES) {
+test('eval dist gate reports a missing main or governed server artifact from its own build root', (t) => {
+  for (const relativePath of SERVER_ENTRY_FILES) {
     const root = createBuiltRoot(t)
     rmSync(join(root, ...relativePath.split('/')), { force: true })
     assert.throws(
@@ -95,7 +94,7 @@ test('eval dist gate reports the persistence sqlite artifact missing or stale in
   const sourceMtime = new Date('2026-01-01T12:00:00.000Z')
   const newerMtime = new Date(sourceMtime.getTime() + 60_000)
   const olderMtime = new Date(sourceMtime.getTime() - 60_000)
-  for (const relativePath of [...ALL_SERVER_ENTRY_FILES, PERSISTENCE_DIST_FILE]) {
+  for (const relativePath of [...SERVER_ENTRY_FILES, PERSISTENCE_DIST_FILE]) {
     setBuiltFileMtime(staleRoot, relativePath, newerMtime)
   }
   const srcFile = join(staleRoot, 'packages', 'lodestar-persistence', 'src', 'newer-than-target.ts')
@@ -112,13 +111,13 @@ test('eval dist gate reports the persistence sqlite artifact missing or stale in
   )
 })
 
-test('eval dist gate reports only the stale testing or governed server artifact when other server entries are newer than source', (t) => {
+test('eval dist gate reports only the stale main or governed server artifact when other server entries are newer than source', (t) => {
   const sourceMtime = new Date('2026-01-01T12:00:00.000Z')
   const newerMtime = new Date(sourceMtime.getTime() + 60_000)
   const olderMtime = new Date(sourceMtime.getTime() - 60_000)
-  for (const relativePath of SERVER_DUAL_ENTRY_FILES) {
+  for (const relativePath of SERVER_ENTRY_FILES) {
     const root = createBuiltRoot(t)
-    for (const serverPath of ALL_SERVER_ENTRY_FILES) {
+    for (const serverPath of SERVER_ENTRY_FILES) {
       const full = join(root, ...serverPath.split('/'))
       mkdirSync(dirname(full), { recursive: true })
       writeFileSync(full, '// built fixture\n', 'utf8')

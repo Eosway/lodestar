@@ -11,7 +11,7 @@ import type { TrustedScope } from '@eosway/lodestar-control'
 
 import { loadCapset as loadCapsetFromDisk } from '@eosway/lodestar-capset/node'
 
-import { bootstrap, type GovernedBootstrapDeps } from '../../../src/assembly/bootstrap.js'
+import { bootstrap, type GovernedBootstrapDeps } from '../../support/integration/legacy-assembly/bootstrap.js'
 import { createCapsetTooling } from '../../../src/assembly/capset-resolver.js'
 import { createGovernedLifecycleRuntime } from '../../../src/assembly/governance.js'
 import type { EnvSource } from '../../../src/env/index.js'

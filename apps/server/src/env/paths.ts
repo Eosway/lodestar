@@ -6,9 +6,7 @@ export const DEFAULT_DATABASE_PATH = '.data/lodestar.db'
 /**
  * 一个数据库路径的三种读法：配置值、绝对路径、解析它时的 cwd。
  *
- * 为什么三样都要：相对路径在不同 cwd 下指向不同的库，而「库在哪」只有启动日志这一条线索。
- * `pnpm --filter … start` 的 cwd 是 `apps/server/`，而在仓库根跑 `node apps/server/dist/main.js`
- * 的 cwd 是仓库根——同一台机器上就是这样并存两个库的，只打相对路径等于没说。
+ * 部署包装可从不同的 cwd 启动。记录相对路径、解析结果和 cwd 才能定位打开的库。
  */
 export interface DatabaseLocation {
   /** 原样保留的配置值（默认值也算）。 */

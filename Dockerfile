@@ -5,10 +5,9 @@
 #
 # 启动前必须给的环境变量（缺一项就拒绝启动）：
 #   BACKEND_BASE_URL  CAPSET_DIR  MODEL_BASE_URL  MODEL_API_KEY  MODEL_ID
-# 生产还需注意：
-#   - 身份头模式绑非回环地址必须 TRUSTED_GATEWAY=true，否则拒绝启动；
-#   - 写工具默认不可见，要开需 LODESTAR_WRITE_TOOLS=on，并给 LODESTAR_CONFIRMATION_SECRET；
-#   - 同一个库只允许一个实例（启动抢 <db>.lock），滚动发布时不要复用同一个 /data。
+# 部署须通过自有宿主包装调用 @eosway/lodestar-server/governed，并显式准备 v3 数据库。
+# 默认 CMD 在缺少宿主时退出，部署时通过 command 或入口脚本覆盖。
+# 同一个库只允许一个实例持锁；滚动发布不得同时使用同一个 /data。
 
 # syntax=docker/dockerfile:1
 

@@ -5,7 +5,7 @@ import { DatabaseSync } from 'node:sqlite'
 
 import { afterEach, describe, expect, it } from 'vitest'
 
-import { bootstrap } from '../../../src/assembly/bootstrap.js'
+import { bootstrap } from '../../support/integration/legacy-assembly/bootstrap.js'
 import type { EnvSource } from '../../../src/env/index.js'
 import { openRuntimeStore, RUNTIME_SCHEMA_VERSION } from '../../../src/store/index.js'
 import { RUNTIME_INDEXES, RUNTIME_TABLES, RUNTIME_TRIGGERS } from '../../../src/store/runtime/schema.js'

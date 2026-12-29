@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import type { Binding, ToolManifest } from '@eosway/lodestar-capset'
 import { PersistenceError } from '@eosway/lodestar-persistence/sqlite'
 import { ToolRegistry } from '@eosway/lodestar-capset'
-import { bootstrap, type LoadedCapset, type ServerLogger } from '../../../src/assembly/index.js'
+import { bootstrap, type LoadedCapset, type ServerLogger } from '../../support/integration/legacy-assembly/index.js'
 import type { EnvSource } from '../../../src/env/index.js'
 import { findSafeLoopbackPort } from '../../support/integration/safe-loopback.js'
 

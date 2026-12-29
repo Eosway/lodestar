@@ -8,7 +8,7 @@ import type { FastifyRequest } from 'fastify'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { enableLifecycleGovernance, openSqliteStore, type LifecycleGovernedSqliteStore } from '@eosway/lodestar-persistence/sqlite'
 
-import { bootstrap, type GovernedBootstrapDeps } from '../../../src/assembly/bootstrap.js'
+import { bootstrap, type GovernedBootstrapDeps } from '../../support/integration/legacy-assembly/bootstrap.js'
 import type { EnvSource } from '../../../src/env/index.js'
 import type { GovernanceHost, OutboundAuthorizationInput } from '../../../src/identity.js'
 import type { ServerLogger } from '../../../src/logging.js'

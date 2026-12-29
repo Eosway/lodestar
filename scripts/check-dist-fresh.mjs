@@ -5,7 +5,7 @@
  * 用法：`node scripts/check-dist-fresh.mjs <package-name-or-dir> [...]`
  *   - `<package-name>` 可为 workspace 包名（如 @eosway/lodestar-runtime）或包目录（如 packages/lodestar-runtime）。
  *   - 收集 `package.json` 的 `main`、`types` 与 `exports` 的**全部字符串目标**（含 import/default/require/types 等条件、
- *     子路径与通配目标，递归遍历嵌套条件对象）。另始终要求根条目 `dist/index.js` 存在。
+ *     子路径与通配目标，递归遍历嵌套条件对象）。另要求根条目 `dist/index.js` 存在。Server 仅导出 governed 子路径，并检查无宿主的 `dist/main.js`。
  *   - dist 下的具体目标逐个验证：存在，且 mtime ≥ 该包 `src/**`、`package.json`、`tsdown.config.ts` 的最新 mtime。
  *     非 dist 目标（如 `./package.json`）只验证存在。
  *   - 通配目标（如 spec `./schemas/*` → `./dist/schemas/*`）按对应 `src/schemas/**` 的每个文件验证镜像产物存在且新鲜；
@@ -88,8 +88,11 @@ function collectPackageTargets(pkgDir, manifest) {
     const rel = toPosix(relative(pkgDir, abs))
     if (!collected.has(rel)) collected.set(rel, { rel, source })
   }
-  // 根入口始终必需，即便 package.json 没有 exports/main。
-  add('dist/index.js', 'required root export')
+  if (manifest.name === '@eosway/lodestar-server') {
+    add('dist/main.js', 'required no-host process entry')
+  } else {
+    add('dist/index.js', 'required root export')
+  }
   if (typeof manifest.main === 'string') add(manifest.main, 'main')
   if (typeof manifest.types === 'string') add(manifest.types, 'types')
   if (manifest.exports !== undefined) {

@@ -6,9 +6,6 @@
   "type": "module",
   "license": "Apache-2.0",
   "exports": {
-    "./testing": {
-      "import": "./dist/testing.js"
-    },
     "./governed": {
       "import": "./dist/governed.js"
     }
@@ -17,7 +14,7 @@
     "build": "tsdown",
     "typecheck": "tsc -b --force",
     "smoke": "tsdown && node dist/dev/smoke.js",
-    "start": "node dist/main.js",
+    "start:no-host": "node dist/main.js",
     "sweep": "rimraf dist node_modules/.tmp",
     "test:unit": "vitest run --project unit",
     "test:contract:source": "vitest run --project contract-source",

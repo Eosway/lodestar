@@ -6,7 +6,7 @@ import type { FastifyRequest } from 'fastify'
 import { afterEach, describe, expect, it } from 'vitest'
 
 import { createGovernanceAssembly, type GovernanceAssembly } from '../../support/integration/governance-assembly.js'
-import { compose } from '../../../src/assembly/compose.js'
+import { compose } from '../../support/integration/legacy-assembly/compose.js'
 import type { GovernanceHost } from '../../../src/identity.js'
 import { enableGovernance, openGovernedSqliteStore, openSqliteStore } from '@eosway/lodestar-persistence/sqlite'
 

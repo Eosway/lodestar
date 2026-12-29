@@ -62,6 +62,10 @@ const NON_RUNNING_FIXTURES = []
 /** support 文件（不匹配 *.test.ts；逐条列出，新增必须登记）。 */
 const SUPPORT_FILES = [
   { path: 'apps/server/test/support/integration/legacy-db.ts', layer: 'integration' },
+  { path: 'apps/server/test/support/integration/legacy-assembly/bootstrap.ts', layer: 'integration' },
+  { path: 'apps/server/test/support/integration/legacy-assembly/compose.ts', layer: 'integration' },
+  { path: 'apps/server/test/support/integration/legacy-assembly/index.ts', layer: 'integration' },
+  { path: 'apps/server/test/support/integration/legacy-assembly/testing.ts', layer: 'integration' },
   { path: 'apps/server/test/support/integration/runtime-legacy-schema.ts', layer: 'integration' },
   { path: 'apps/server/test/support/integration/crash-runner.ts', layer: 'integration' },
   { path: 'apps/server/test/support/integration/crash-child.mjs', layer: 'integration' },

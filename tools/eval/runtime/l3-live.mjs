@@ -18,7 +18,7 @@ import { evaluateL3Results, formatL3Report, getL3Profile } from '../domain/l3.mj
 import { MODEL_CONTEXT_FAILURE_CLASSES } from '../domain/model-context.mjs'
 import { actionsToSteps, validateCaseV2Document } from './case-v2.mjs'
 import { startRecordingModelGateway } from './recording-gateway.mjs'
-import { headSha, loadCaseFixture, needsBuild, PERSISTENCE_DIST_ENTRY, PERSISTENCE_SOURCE_DIR, SERVER_DUAL_ENTRY_DIST_FILES } from './shared.mjs'
+import { headSha, loadCaseFixture, needsBuild, PERSISTENCE_DIST_ENTRY, PERSISTENCE_SOURCE_DIR, SERVER_DIST_FILES } from './shared.mjs'
 import {
   EVIDENCE_RUN_ID_PATTERN,
   MAX_RUN_BYTES,
@@ -53,9 +53,7 @@ const DEFAULT_REPO_ROOT = resolve(MODULE_DIR, '../../..')
 const DEFAULT_MODEL_BASE_URL_TIMEOUT_MS = 120000
 const SAFE_RELATIVE_SEGMENT = /^[A-Za-z0-9._-]+$/
 const REQUIRED_DIST_FILES = [
-  'apps/server/dist/index.js',
-  'apps/server/dist/main.js',
-  ...SERVER_DUAL_ENTRY_DIST_FILES,
+  ...SERVER_DIST_FILES,
   'packages/lodestar-runtime/dist/index.js',
   'packages/lodestar-capset/dist/index.js',
   'packages/lodestar-capset/dist/node/index.js',
@@ -300,8 +298,7 @@ export function preflightLiveDist({ root = DEFAULT_REPO_ROOT } = {}) {
     .map((item) => item.relativePath)
   const stale = []
   if (missing.length === 0) {
-    if (needsBuild({ root: absRoot })) stale.push('apps/server/dist/main.js')
-    for (const relativePath of SERVER_DUAL_ENTRY_DIST_FILES) {
+    for (const relativePath of SERVER_DIST_FILES) {
       if (needsBuild({ root: absRoot, entry: relativePath })) stale.push(relativePath)
     }
     if (needsBuild({ root: absRoot, entry: 'packages/lodestar-runtime/dist/index.js', srcDir: 'packages/lodestar-runtime/src' })) {
@@ -318,9 +315,9 @@ export function preflightLiveDist({ root = DEFAULT_REPO_ROOT } = {}) {
     if (stale.length > 0) parts.push(`stale relative to src (build required): ${stale.join(', ')}`)
     throw new LiveDriverError('dist_not_ready', `dist preflight failed before any model call; refusing to build or run live L3 (${parts.join('; ')})`)
   }
-  const serverMain = statSync(resolve(absRoot, 'apps/server/dist/main.js'))
+  const governedEntry = statSync(resolve(absRoot, 'apps/server/dist/governed.js'))
   return {
-    buildAt: new Date(serverMain.mtimeMs).toISOString(),
+    buildAt: new Date(governedEntry.mtimeMs).toISOString(),
     runtimeSha: computeRuntimeDigest({ cwd: absRoot }),
   }
 }

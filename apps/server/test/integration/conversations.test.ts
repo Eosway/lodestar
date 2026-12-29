@@ -8,7 +8,7 @@ import { createAssistantMessageEventStream, type Api, type AssistantMessage, typ
 import { ToolRegistry, type Binding, type ToolManifest } from '@eosway/lodestar-capset'
 import { afterEach, describe, expect, it } from 'vitest'
 
-import { compose, readSettings, type LoadedCapset, type ServerLogger } from '../../src/assembly/index.js'
+import { compose, readSettings, type LoadedCapset, type ServerLogger } from '../support/integration/legacy-assembly/index.js'
 import type { EnvSource } from '../../src/env/index.js'
 import type { RequestIdentity } from '../../src/identity.js'
 import { openRuntimeStore, type RuntimeStore } from '../../src/store/index.js'

@@ -1,14 +1,12 @@
-import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { createServer as createNetServer, type AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { fileURLToPath, pathToFileURL } from 'node:url'
 
-import { afterEach, beforeAll, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it } from 'vitest'
 
-const PACKAGE_ROOT = fileURLToPath(new URL('../../../', import.meta.url))
+import { startInProcessRuntime as startLegacyRuntime } from '../../support/integration/legacy-assembly/testing.js'
 const ACTOR_ID = 'actor_d2'
 const MODEL_API_KEY_CANARY = 'model-api-key-canary-42'
 const SECRET_CANARY = 'token-canary-9472'
@@ -63,13 +61,8 @@ interface RuntimeOptions {
 
 type StartRuntime = (options: RuntimeOptions) => Promise<RuntimeHandle>
 
-let startInProcessRuntime: StartRuntime
+const startInProcessRuntime: StartRuntime = startLegacyRuntime
 const tempDirs: string[] = []
-
-beforeAll(async () => {
-  const module = (await import(pathToFileURL(join(PACKAGE_ROOT, 'dist/testing.js')).href)) as { startInProcessRuntime: StartRuntime }
-  startInProcessRuntime = module.startInProcessRuntime
-})
 
 afterEach(() => {
   while (tempDirs.length > 0) {
@@ -287,62 +280,8 @@ async function startScriptedModel(steps: readonly ModelStep[]): Promise<{
   return { origin: server.origin, close: server.close }
 }
 
-describe('in-process runtime testing subpath artifact contract', () => {
-  it('resolves only the testing subpath to dist, exports one value and keeps production entries separate', async () => {
-    const manifest = JSON.parse(readFileSync(join(PACKAGE_ROOT, 'package.json'), 'utf8')) as {
-      exports?: unknown
-      scripts?: Record<string, string>
-    }
-    expect(manifest.exports).toEqual({
-      './testing': { import: './dist/testing.js' },
-      './governed': { import: './dist/governed.js' },
-    })
-    expect(manifest.scripts?.['test:contract:dist']).toBe(
-      'node ../../scripts/check-dist-fresh.mjs @eosway/lodestar-server && vitest run --project contract-artifact'
-    )
-    expect(existsSync(join(PACKAGE_ROOT, '../../scripts/check-dist-fresh.mjs'))).toBe(true)
-
-    const probe = JSON.parse(
-      execFileSync(
-        process.execPath,
-        [
-          '--input-type=module',
-          '-e',
-          "const m = await import('@eosway/lodestar-server/testing'); console.log(JSON.stringify({ keys: Object.keys(m).sort(), resolved: import.meta.resolve('@eosway/lodestar-server/testing') }))",
-        ],
-        { cwd: PACKAGE_ROOT, encoding: 'utf8' }
-      ).trim()
-    ) as { keys: string[]; resolved: string }
-    expect(probe.keys).toEqual(['startInProcessRuntime'])
-    expect(probe.resolved).toMatch(/\/apps\/server\/dist\/testing\.js$/)
-
-    const testingModule = (await import(pathToFileURL(join(PACKAGE_ROOT, 'dist/testing.js')).href)) as Record<string, unknown>
-    expect(Object.keys(testingModule)).toEqual(['startInProcessRuntime'])
-    expect(typeof testingModule.startInProcessRuntime).toBe('function')
-    const builtRoot = (await import(pathToFileURL(join(PACKAGE_ROOT, 'dist/index.js')).href)) as Record<string, unknown>
-    expect(Object.keys(builtRoot).sort()).toEqual([
-      'DeltaBus',
-      'IdentityError',
-      'WaitService',
-      'WaitServiceError',
-      'compose',
-      'createDevIdentityResolver',
-      'createHeaderIdentityResolver',
-      'createRuntimeHttpServer',
-      'openRuntimeStore',
-    ])
-
-    for (const rel of ['dist/main.js', 'dist/index.js']) {
-      const text = readFileSync(join(PACKAGE_ROOT, rel), 'utf8')
-      expect(text).not.toContain('startInProcessRuntime')
-      expect(text).not.toMatch(/testing(?:\.js)?['"]/)
-    }
-    for (const rel of ['src/main.ts', 'src/assembly/bootstrap.ts', 'src/assembly/compose.ts', 'src/index.ts']) {
-      const text = readFileSync(join(PACKAGE_ROOT, rel), 'utf8')
-      expect(text).not.toMatch(/(?:from|import\()\s*['"][^'"]*testing(?:\.js)?['"]/)
-      expect(text).not.toContain('startInProcessRuntime')
-    }
-
+describe('private ordinary runtime fixture', () => {
+  it('exposes only the narrow runtime handle and keeps secrets out of its shape', async () => {
     const prepared = prepareRoot('shape')
     const runtime = await startInProcessRuntime(baseOptions(prepared))
     try {

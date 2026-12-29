@@ -12,8 +12,8 @@ export function headSha(root) {
   return sha.length > 0 ? sha : 'unknown'
 }
 
-/** Server 的两个公开入口产物；testing 与 governed 各自需要独立检查存在与新鲜度。 */
-export const SERVER_DUAL_ENTRY_DIST_FILES = Object.freeze(['apps/server/dist/testing.js', 'apps/server/dist/governed.js'])
+/** Server 工厂与无宿主进程产物各自检查存在与新鲜度。 */
+export const SERVER_DIST_FILES = Object.freeze(['apps/server/dist/main.js', 'apps/server/dist/governed.js'])
 
 /** persistence 公开 sqlite 入口的产物；D2 活跃迁移必须独立检查存在与新鲜度。 */
 export const PERSISTENCE_DIST_ENTRY = 'packages/lodestar-persistence/dist/index.js'
