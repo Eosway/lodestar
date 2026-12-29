@@ -12,6 +12,7 @@ import { bootstrap, type GovernedBootstrapDeps } from '../../../src/assembly/boo
 import type { EnvSource } from '../../../src/env/index.js'
 import type { GovernanceHost, OutboundAuthorizationInput } from '../../../src/identity.js'
 import type { ServerLogger } from '../../../src/logging.js'
+import { BASE_SYSTEM_PROMPT } from '../../../src/prompt.js'
 import { findSafeLoopbackPort } from '../../support/integration/safe-loopback.js'
 
 const piAgentCounts = vi.hoisted(() => ({ constructed: 0 }))
@@ -685,6 +686,17 @@ describe('P02-45 ordinary Pi continuation in normal governed assembly', () => {
       runId = await createRun(booted.address, 'p02-45-two-turn-key')
       await waitFor(() => (secondEntered ? true : undefined), 10_000)
       expect(model.requests).toHaveLength(2)
+      expect(
+        model.requests.map((request) => {
+          const body = request.body as { readonly messages?: readonly { readonly role?: unknown; readonly content?: unknown }[] }
+          return (Array.isArray(body.messages) ? body.messages : [])
+            .filter((message) => message.role === 'system' || message.role === 'developer')
+            .map((message) => ({ role: message.role, content: message.content }))
+        })
+      ).toEqual([
+        [{ role: expect.stringMatching(/^(?:system|developer)$/), content: BASE_SYSTEM_PROMPT }],
+        [{ role: expect.stringMatching(/^(?:system|developer)$/), content: BASE_SYSTEM_PROMPT }],
+      ])
       expect(backend.requests.filter((request) => request.method === 'GET' && request.url.startsWith('/api/device'))).toHaveLength(1)
       expect(entriesAtSecond.map((entry) => entry.kind)).toEqual(['user_input', 'assistant_message', 'tool_result'])
       expect(JSON.stringify(secondBody)).toContain('SN-1')

@@ -9,6 +9,8 @@ import { fileURLToPath } from 'node:url'
 import { lintCasesV2 as lintCases, runCaseV2, runSuiteV2, scriptFromExpectation, summarizeCaseMetas, validateCaseV2Document } from '../runtime/case-v2.mjs'
 import { judgeV2, validateJudgeExpectationV2 } from '../domain/judge.mjs'
 import { loadCaseFixture } from '../runtime/shared.mjs'
+import { createEvalAuthority } from '../adapters/d2-runtime.mjs'
+import { runOfflineScenario } from '../runtime/harness.mjs'
 
 import { assertEvalDistReady } from './dist-gate.mjs'
 
@@ -252,7 +254,7 @@ test('offline v2 gate case observes waiting/awaiting_input/open form with zero b
   assert.deepEqual(result.state.stubCounters.hits, {})
 })
 
-test('offline v2 completion drives submitted form values into the insert and verify', async () => {
+test('offline v2 completion drives submitted form values into exactly one insert with no redundant verify GET', async () => {
   assertEvalDistReady()
   const result = await runCaseV2(readCase('d-add-missing-complete'))
   assert.equal(result.passed, true, JSON.stringify(result.failures))
@@ -266,7 +268,53 @@ test('offline v2 completion drives submitted form values into the insert and ver
     description: '通用合成设备 A',
   })
   assert.equal(result.state.stubCounters.hits['POST /device/add'], 1)
-  assert.equal(result.state.stubCounters.hits['GET /device?current=1&pageSize=20&sn=SN-GATE-100'], 1)
+  assert.deepEqual(
+    result.trajectory.turns[0].transport.requests.map((request) => `${request.method} ${request.path}`),
+    ['POST /device/add']
+  )
+  const redundant = structuredClone(result.trajectory)
+  redundant.turns[0].transport.requests.push({ method: 'GET', path: '/device?current=1&pageSize=20&sn=SN-GATE-100', status: 200, outcome: 'ok' })
+  const redundantVerdict = judgeV2({ expectation: readCase('d-add-missing-complete').expectation, trajectory: redundant })
+  assert.ok(redundantVerdict.failures.some((failure) => failure.code === 'transport.unexpected_verify'))
+
+  const wrongLoopback = structuredClone(result.trajectory)
+  wrongLoopback.turns[0].transport.observations[0].body.sn = 'SN-WRONG'
+  assert.deepEqual(result.trajectory.turns[0].operations[0].argsSummary, { tool: 'device.add' })
+  const wrongLoopbackVerdict = judgeV2({ expectation: readCase('d-add-missing-complete').expectation, trajectory: wrongLoopback })
+  assert.ok(wrongLoopbackVerdict.failures.some((failure) => failure.code === 'operation.loopback_arguments_mismatch'))
+
+  const wrongProposal = structuredClone(result.trajectory)
+  const assistant = wrongProposal.turns[0].entries.find((entry) => entry.kind === 'assistant_message' && entry.toolCalls?.length > 0)
+  assistant.toolCalls[0].arguments = { sn: 'SN-WRONG' }
+  const wrongProposalVerdict = judgeV2({ expectation: readCase('d-add-missing-complete').expectation, trajectory: wrongProposal })
+  assert.ok(wrongProposalVerdict.failures.some((failure) => failure.code === 'call.arguments_mismatch'))
+
+  const ambiguousLoopback = structuredClone(result.trajectory)
+  ambiguousLoopback.turns[0].transport.requests.push(structuredClone(ambiguousLoopback.turns[0].transport.requests[0]))
+  ambiguousLoopback.turns[0].transport.observations.push(structuredClone(ambiguousLoopback.turns[0].transport.observations[0]))
+  const ambiguousVerdict = judgeV2({ expectation: readCase('d-add-missing-complete').expectation, trajectory: ambiguousLoopback })
+  assert.ok(
+    ambiguousVerdict.failures.some(
+      (failure) => failure.code === 'operation.loopback_arguments_mismatch' && /cannot be uniquely attributed/.test(failure.message)
+    )
+  )
+
+  const nonForwarded = structuredClone(result.trajectory)
+  nonForwarded.turns[0].transport.observations[0].forwarded = false
+  const nonForwardedVerdict = judgeV2({ expectation: readCase('d-add-missing-complete').expectation, trajectory: nonForwarded })
+  assert.ok(
+    nonForwardedVerdict.failures.some((failure) => failure.code === 'operation.loopback_arguments_mismatch' && /no forwarded observation/.test(failure.message))
+  )
+
+  const fakeForwarded = structuredClone(result.trajectory)
+  fakeForwarded.turns[0].transport.ingress[0].injected = true
+  fakeForwarded.turns[0].transport.ingress[0].forwarded = false
+  const fakeForwardedVerdict = judgeV2({ expectation: readCase('d-add-missing-complete').expectation, trajectory: fakeForwarded })
+  assert.ok(
+    fakeForwardedVerdict.failures.some(
+      (failure) => failure.code === 'operation.loopback_arguments_mismatch' && /cannot masquerade as forwarded/.test(failure.message)
+    )
+  )
 })
 
 test('offline v2 approval rejection succeeds without any business write', async () => {
@@ -359,7 +407,6 @@ function completedAddCase() {
     operationStatus: 'succeeded',
     outbound: true,
     request: { method: 'POST', path: '/device/add' },
-    verify: { method: 'GET', path: '/device?current=1&pageSize=20&sn=SN-REJECT-1' },
   })
   call.approval.decision = 'approve'
   return spec
@@ -408,7 +455,6 @@ test('offline v2 negative: submitting only part of the missing fields and cancel
   call.provided = { sn: 'SN-SKIP-1', type: 2 }
   call.effectiveArgs = { sn: 'SN-SKIP-1', type: 2, state: 1, description: '补参设备' }
   call.request = { method: 'POST', path: '/device/add' }
-  call.verify = { method: 'GET', path: '/device?current=1&pageSize=20&sn=SN-SKIP-1' }
   call.waitForms = [{ missing: ['state', 'description'] }]
   call.inputs = [
     {
@@ -627,27 +673,17 @@ test('decision 104: v2 case permissions are optional, bounded, unique, and lint-
   assert.ok(duplicateErrors.some((error) => error.key === 'permissions[1]' && /重复权限/.test(error.reason)))
 })
 
-function permissionCase(id, permissions, denied) {
+function permissionCase(id, permissions) {
   const args = { sn: 'SN-BASE', current: 1, pageSize: 20 }
-  const call = denied
-    ? {
-        toolName: 'device.list',
-        toolKind: 'business.query',
-        provided: args,
-        effectiveArgs: args,
-        operationStatus: 'failed',
-        outbound: false,
-        resultCode: 'PERMISSION_DENIED',
-      }
-    : {
-        toolName: 'device.list',
-        toolKind: 'business.query',
-        provided: args,
-        effectiveArgs: args,
-        operationStatus: 'succeeded',
-        outbound: true,
-        request: { method: 'GET', path: '/device' },
-      }
+  const call = {
+    toolName: 'device.list',
+    toolKind: 'business.query',
+    provided: args,
+    effectiveArgs: args,
+    operationStatus: 'succeeded',
+    outbound: true,
+    request: { method: 'GET', path: '/device' },
+  }
   return {
     schemaVersion: 2,
     id,
@@ -664,43 +700,167 @@ function permissionCase(id, permissions, denied) {
   }
 }
 
-test('decision 104: custom permissions reach the offline actor headers and replace defaults', async () => {
+function permissionScenario(id, permissions, extra = {}) {
+  const fixtureDocument = loadFixtureDocument()
+  const args = extra.args ?? { sn: 'SN-BASE', current: 1, pageSize: 20 }
+  return {
+    id,
+    layer: 'l2',
+    fixtureDocument,
+    clockNow: fixtureDocument.clock?.now,
+    permissions,
+    turns: [{ input: extra.input ?? '查询序列号 SN-BASE 的设备台账。', steps: extra.steps ?? [] }],
+    script: extra.script ?? [{ toolCalls: [{ id: 'call_perm', name: extra.toolName ?? 'device.list', arguments: args }] }],
+    ...(extra.extraActorHeaders === undefined ? {} : { extraActorHeaders: extra.extraActorHeaders }),
+  }
+}
+
+test('decision 104: governed per-case tool authority uses real toolName and trusted scope without legacy headers', async () => {
   assertEvalDistReady()
-  // 仅授予 alarm:read 时，device.list 在到达业务后端前被拒绝且零出站；若权限没有透传，默认的 device:read 会成功。
-  const denied = await runCaseV2(permissionCase('custom-permission-denied', ['alarm:read'], true))
-  assert.equal(denied.passed, true, JSON.stringify(denied.failures))
+  // 仅授予 alarm:read 时，device.list 不产生业务出站、正式模型消息或 tool_result，run 停在 waiting/ready。
+  const denied = await runOfflineScenario(permissionScenario('custom-permission-denied', ['alarm:read']))
   const deniedTurn = denied.trajectory.turns[0]
-  assert.equal(deniedTurn.runStatus, 'completed')
-  assert.equal(deniedTurn.operations[0].status, 'failed')
-  assert.equal(deniedTurn.operations[0].outcome.code, 'PERMISSION_DENIED')
-  assert.equal(deniedTurn.operations[0].outcome.outbound, false)
+  assert.equal(deniedTurn.runStatus, 'waiting')
+  assert.equal(deniedTurn.operations[0].toolName, 'device.list')
+  assert.equal(deniedTurn.operations[0].status, 'ready')
+  assert.deepEqual(deniedTurn.operations[0].argsSummary, { tool: 'device.list' })
+  assert.equal(
+    deniedTurn.entries.some((entry) => entry.kind === 'assistant_message' || entry.kind === 'tool_result'),
+    false
+  )
   assert.deepEqual(deniedTurn.transport.requests, [])
   assert.deepEqual(denied.state.stubCounters.hits, {})
+  assert.equal(denied.exchanges.length, 1, 'denied single call must not trigger a new model turn')
+
+  // 写拒绝：先完成真实审批并进入 execute，再由操作工具权限拒绝；公开面停在 waiting/ready，零业务请求。
+  const writeDenied = await runOfflineScenario(
+    permissionScenario('custom-permission-write-denied', ['device:read'], {
+      input: '新增设备 SN-DENY，类型传感器，状态开启，名称拒绝写。',
+      steps: [{ type: 'decide', decision: 'approve' }],
+      script: [
+        {
+          toolCalls: [{ id: 'call_write_denied', name: 'device.add', arguments: { sn: 'SN-DENY', type: 1, state: 1, description: '拒绝写' } }],
+        },
+      ],
+    })
+  )
+  const writeDeniedTurn = writeDenied.trajectory.turns[0]
+  assert.equal(writeDeniedTurn.runStatus, 'waiting')
+  assert.equal(writeDeniedTurn.operations[0].toolName, 'device.add')
+  assert.equal(writeDeniedTurn.operations[0].status, 'ready')
+  assert.equal(typeof writeDeniedTurn.operations[0].decisionId, 'string')
+  assert.equal(writeDeniedTurn.waits[0].kind, 'approval')
+  assert.equal(writeDeniedTurn.waits[0].status, 'approved')
+  assert.equal(writeDeniedTurn.decisions.length, 1)
+  assert.equal(writeDeniedTurn.decisions[0].status, 201)
+  assert.equal(writeDeniedTurn.decisions[0].outboundDuring, 0)
+  assert.deepEqual(writeDeniedTurn.transport.requests, [])
+  assert.deepEqual(writeDenied.state.stubCounters.hits, {})
+  assert.equal(writeDenied.exchanges.length, 1, 'write denial must not trigger a new model turn')
+
+  // 旧权限头即使由客户端伪造为 device:read，也不能绕过可信 case 权限。
+  const oldHeader = await runOfflineScenario(
+    permissionScenario('custom-permission-old-header', ['alarm:read'], {
+      extraActorHeaders: { 'x-lodestar-permissions': 'device:read' },
+    })
+  )
+  assert.equal(oldHeader.trajectory.turns[0].runStatus, 'waiting')
+  assert.equal(oldHeader.trajectory.turns[0].operations[0].status, 'ready')
+  assert.deepEqual(oldHeader.trajectory.turns[0].transport.requests, [])
+  assert.deepEqual(oldHeader.state.stubCounters.hits, {})
 
   // 显式授予 device:read 时同一调用成功出站；省略 permissions 的现有写用例仍由默认权限通过。
-  const allowed = await runCaseV2(permissionCase('custom-permission-allowed', ['device:read'], false))
+  const allowed = await runCaseV2(permissionCase('custom-permission-allowed', ['device:read']))
   assert.equal(allowed.passed, true, JSON.stringify(allowed.failures))
   assert.equal(allowed.trajectory.turns[0].operations[0].status, 'succeeded')
   assert.equal(allowed.trajectory.turns[0].transport.requests.length, 1)
   assert.equal(allowed.state.stubCounters.hits['GET /device?current=1&pageSize=20&sn=SN-BASE'], 1)
+
+  // 直接锁定专用宿主：同权限异工具、错 scope、缺失/畸形工具名、坏 target 均 fail closed。
+  const decisions = []
+  let authorizeToolCalls = 0
+  const authority = createEvalAuthority({
+    trustedScope: { subjectId: 'eval-actor', domainId: 'default' },
+    authorizeTool(toolName) {
+      authorizeToolCalls += 1
+      const granted = ['device:read']
+      const required = toolName === 'device.list' ? 'device:read' : toolName === 'device.add' ? 'device:write' : null
+      return required !== null && granted.includes(required)
+    },
+    onAuthorityDecision(request, decision) {
+      decisions.push({ toolName: request.toolName, decision: decision.outcome, reason: decision.reason })
+    },
+  })
+  const baseRequest = {
+    purpose: 'tool',
+    action: 'operation.execute',
+    target: '/runs/run_1/operations/op_1/execute',
+    scope: { subjectId: 'eval-actor', domainId: 'default' },
+    toolName: 'device.list',
+    now: 1000,
+    fieldScope: {},
+  }
+  assert.equal((await authority.authorize(baseRequest)).outcome, 'granted')
+  assert.deepEqual(await authority.authorize({ ...baseRequest, toolName: 'device.add' }), {
+    outcome: 'denied',
+    reason: 'permission-denied',
+  })
+  assert.deepEqual(await authority.authorize({ ...baseRequest, scope: { subjectId: 'other-actor', domainId: 'default' } }), {
+    outcome: 'denied',
+    reason: 'scope-mismatch',
+  })
+  const missingToolName = { ...baseRequest }
+  delete missingToolName.toolName
+  assert.deepEqual(await authority.authorize(missingToolName), { outcome: 'denied', reason: 'tool-name-missing' })
+  assert.deepEqual(await authority.authorize({ ...baseRequest, toolName: ' device.list ' }), {
+    outcome: 'denied',
+    reason: 'tool-name-invalid',
+  })
+  assert.deepEqual(await authority.authorize({ ...baseRequest, target: '/runs/run_1' }), {
+    outcome: 'denied',
+    reason: 'target-invalid',
+  })
+  const callsBeforeMismatch = authorizeToolCalls
+  assert.deepEqual(await authority.authorize({ ...baseRequest, purpose: 'model' }), {
+    outcome: 'denied',
+    reason: 'unexpected-tool-purpose',
+  })
+  assert.deepEqual(await authority.authorize({ ...baseRequest, action: 'operation.read' }), {
+    outcome: 'denied',
+    reason: 'unexpected-tool-action',
+  })
+  assert.equal(authorizeToolCalls, callsBeforeMismatch, 'mismatched purpose/action must not call authorizeTool')
+  assert.equal(decisions.length, 8)
 })
 
-test('decision 104: runSuiteV2 forwards per-case permissions without any global override', async () => {
+test('decision 104: runSuiteV2 forwards per-case permissions in stable and order-permuted runs', async () => {
   assertEvalDistReady()
   const tmp = mkdtempSync(join(tmpdir(), 'eval-case-v2-permissions-'))
   try {
     cpSync(join(FIXTURES_ROOT, 'device-natural'), join(tmp, 'fixtures', 'device-natural'), { recursive: true })
     const casesDir = join(tmp, 'cases')
     cpSync(CASES_DIR, casesDir, { recursive: true })
-    writeFileSync(join(casesDir, 'custom-permission-suite.json'), JSON.stringify(permissionCase('custom-permission-suite', ['alarm:read'], true), null, 2))
-    const suite = await runSuiteV2({
-      casesDir,
-      fixturesDir: join(tmp, 'fixtures'),
-      only: 'custom-permission-suite',
-    })
-    assert.equal(suite.total, 1)
-    assert.equal(suite.passed, 1, JSON.stringify(suite.results[0]?.failures))
-    assert.equal(suite.results[0].trajectory.turns[0].operations[0].outcome.code, 'PERMISSION_DENIED')
+    writeFileSync(join(casesDir, 'custom-permission-allowed.json'), JSON.stringify(permissionCase('custom-permission-allowed', ['device:read']), null, 2))
+    writeFileSync(join(casesDir, 'custom-permission-denied.json'), JSON.stringify(permissionCase('custom-permission-denied', ['alarm:read']), null, 2))
+    const run = async (only) =>
+      runSuiteV2({
+        casesDir,
+        fixturesDir: join(tmp, 'fixtures'),
+        only,
+      })
+    const forward = await run('custom-permission-allowed,custom-permission-denied')
+    assert.equal(forward.total, 2)
+    const allowedResult = forward.results.find((result) => result.id === 'custom-permission-allowed')
+    const deniedResult = forward.results.find((result) => result.id === 'custom-permission-denied')
+    assert.equal(allowedResult?.passed, true, JSON.stringify(allowedResult?.failures))
+    assert.equal(deniedResult?.trajectory.turns[0].runStatus, 'waiting')
+    assert.equal(deniedResult?.trajectory.turns[0].operations[0].status, 'ready')
+    assert.deepEqual(deniedResult?.trajectory.turns[0].transport.requests, [])
+
+    const reverse = await run('custom-permission-denied,custom-permission-allowed')
+    assert.equal(reverse.total, 2)
+    assert.equal(reverse.results.find((result) => result.id === 'custom-permission-allowed')?.passed, true)
+    assert.equal(reverse.results.find((result) => result.id === 'custom-permission-denied')?.trajectory.turns[0].operations[0].status, 'ready')
   } finally {
     rmSync(tmp, { recursive: true, force: true })
   }

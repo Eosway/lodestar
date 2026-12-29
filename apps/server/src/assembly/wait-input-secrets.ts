@@ -1,0 +1,127 @@
+import { randomBytes } from 'node:crypto'
+
+import type { SecretInputIdentity } from '@eosway/lodestar-control'
+
+type SecretValues = Readonly<Record<string, string>>
+type RunKey = Pick<SecretInputIdentity, 'scope' | 'runId'>
+type StagedInput = SecretInputIdentity & {
+  readonly waitId: string
+  readonly commandId: string
+  readonly actorId: string
+  readonly deadline: number
+  readonly values: SecretValues
+  readonly ordinary: string
+}
+
+function runKey(input: RunKey): string {
+  return JSON.stringify([input.scope.subjectId, input.scope.domainId, input.runId])
+}
+
+function operationKey(input: RunKey & { readonly operationId: string }): string {
+  return JSON.stringify([runKey(input), input.operationId])
+}
+
+export function createWaitInputSecrets(now: () => number) {
+  const committed = new Map<string, StagedInput>()
+  const pinned = new Map<string, StagedInput>()
+  let closed = false
+
+  function current(input: SecretInputIdentity): StagedInput | undefined {
+    const value = committed.get(operationKey(input))
+    if (
+      closed ||
+      value === undefined ||
+      value.generation !== input.generation ||
+      value.inputRevision !== input.inputRevision ||
+      value.paths.join('\0') !== input.paths.join('\0') ||
+      now() >= value.deadline
+    )
+      return undefined
+    return value
+  }
+
+  return {
+    stage(input: Omit<StagedInput, 'generation'>) {
+      if (closed || now() >= input.deadline || (!committed.has(operationKey(input)) && committed.size >= 1024)) return undefined
+      const staged: StagedInput = { ...input, generation: randomBytes(16).toString('hex') }
+      return {
+        generation: staged.generation,
+        publish(): boolean {
+          if (closed || now() >= staged.deadline) return false
+          const key = operationKey(staged)
+          const previous = committed.get(key)
+          if (previous !== undefined && previous.inputRevision >= staged.inputRevision) return false
+          if (previous === undefined && committed.size >= 1024) return false
+          committed.set(key, staged)
+          return true
+        },
+      }
+    },
+    has: (input: SecretInputIdentity): boolean => current(input) !== undefined,
+    replay(
+      input: SecretInputIdentity & {
+        readonly waitId: string
+        readonly commandId: string
+        readonly actorId: string
+        readonly ordinary: string
+        readonly values: SecretValues
+      }
+    ): 'same' | 'different' | 'missing' {
+      const value = current(input)
+      if (value === undefined || value.waitId !== input.waitId || value.commandId !== input.commandId || value.actorId !== input.actorId) return 'missing'
+      return value.ordinary === input.ordinary &&
+        value.paths.every((path) => value.values[path] === input.values[path]) &&
+        Object.keys(value.values).length === Object.keys(input.values).length
+        ? 'same'
+        : 'different'
+    },
+    pin(input: SecretInputIdentity, attemptId: string) {
+      const value = current(input)
+      if (value === undefined) return undefined
+      const key = JSON.stringify([operationKey(input), attemptId])
+      if (pinned.has(key)) return undefined
+      pinned.set(key, value)
+      return {
+        current: () => pinned.get(key) === value && current(input) === value,
+        release: () => {
+          if (pinned.get(key) === value) pinned.delete(key)
+        },
+      }
+    },
+    pinnedValues(input: SecretInputIdentity, attemptId: string): SecretValues | undefined {
+      const value = current(input)
+      if (value !== undefined && pinned.get(JSON.stringify([operationKey(input), attemptId])) === value) return value.values
+      return undefined
+    },
+    redact(input: RunKey, text: string): string {
+      const key = runKey(input)
+      const needles = [...new Set([...committed.values()].filter((entry) => runKey(entry) === key).flatMap((entry) => Object.values(entry.values)))].sort(
+        (left, right) => right.length - left.length
+      )
+      if (needles.length === 0) return text
+      const literal = needles.map((value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')
+      return text.replace(new RegExp(literal, 'g'), '[REDACTED]')
+    },
+    discard(input: RunKey & { readonly operationId: string }): void {
+      const key = operationKey(input)
+      committed.delete(key)
+      for (const [id, entry] of pinned) if (operationKey(entry) === key) pinned.delete(id)
+    },
+    clear(input: RunKey): void {
+      const key = runKey(input)
+      for (const [id, entry] of committed) if (runKey(entry) === key) committed.delete(id)
+      for (const [id, entry] of pinned) if (runKey(entry) === key) pinned.delete(id)
+    },
+    invalidate(scope: RunKey['scope'], runId?: string): void {
+      const matches = (entry: StagedInput) =>
+        entry.scope.subjectId === scope.subjectId && entry.scope.domainId === scope.domainId && (runId === undefined || entry.runId === runId)
+      for (const [id, entry] of committed) if (matches(entry)) committed.delete(id)
+      for (const [id, entry] of pinned) if (matches(entry)) pinned.delete(id)
+    },
+    close(): void {
+      closed = true
+      committed.clear()
+      pinned.clear()
+    },
+  }
+}

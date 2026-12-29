@@ -4,6 +4,7 @@ import type { CapabilityResolution, CapabilityResolutionRequest, CapabilityResol
 import type { CompiledCapset, RegisteredTool, ToolRegistry } from '@eosway/lodestar-capset'
 import { applyMapping, fillPath } from '@eosway/lodestar-runtime'
 
+import { secretInputPolicy } from './secret-input-policy.js'
 import { sha256Canonical } from '../outbound/http.js'
 import { projectPublicInputSchema, projectedWaitInputSafe } from '../protocol/public-input-schema.js'
 
@@ -114,7 +115,7 @@ function targetOf(binding: Binding): string {
   return `${binding.request.method} ${binding.request.path}`
 }
 
-function inputChecker(tool: RegisteredTool): LifecycleToolDefinition['checkInput'] {
+function inputChecker(tool: RegisteredTool, secrets: ReturnType<typeof secretInputPolicy>): LifecycleToolDefinition['checkInput'] {
   const validate = tool.validateInput
   if (validate === undefined) return undefined
   const inputSchema = tool.manifest.inputSchema
@@ -126,12 +127,19 @@ function inputChecker(tool: RegisteredTool): LifecycleToolDefinition['checkInput
       return { kind: 'valid' }
     }
     if (result.errors.length > 0 || result.missing.length === 0 || !isRecord(properties)) return { kind: 'invalid' }
-    if (!projectedWaitInputSafe(inputSchema, args, result.missing)) return { kind: 'invalid' }
+    const pendingOrdinary = result.missing.filter((path) => secrets?.paths.includes(path) !== true)
+    if (!projectedWaitInputSafe(secrets?.ordinarySchema ?? inputSchema, args, pendingOrdinary)) return { kind: 'invalid' }
+    if (secrets !== undefined && !secrets.paths.every((path) => result.missing.includes(path))) return { kind: 'invalid' }
     const { schema } = projectPublicInputSchema(tool.manifest.inputSchema)
     const projected = schema.properties
     if (!isRecord(projected)) return { kind: 'invalid' }
     const fields: Array<Readonly<Record<string, unknown>>> = []
     for (const path of result.missing) {
+      const secretField = secrets?.fields.find((field) => field.path === path)
+      if (secretField !== undefined) {
+        fields.push(secretField)
+        continue
+      }
       const field = Object.hasOwn(projected, path) ? projected[path] : undefined
       if (
         path.includes('.') ||
@@ -152,7 +160,8 @@ function inputChecker(tool: RegisteredTool): LifecycleToolDefinition['checkInput
 }
 
 function definitionOf(tool: RegisteredTool): LifecycleToolDefinition {
-  const checkInput = inputChecker(tool)
+  const secrets = secretInputPolicy(tool)
+  const checkInput = inputChecker(tool, secrets)
   return {
     toolName: tool.manifest.name,
     toolKind: tool.manifest.kind,
@@ -161,6 +170,9 @@ function definitionOf(tool: RegisteredTool): LifecycleToolDefinition {
     capabilityRevision: tool.manifest.version,
     bindingRevision: bindingRevisionOf(tool.binding),
     parameters: tool.manifest.inputSchema,
+    ...(secrets === undefined
+      ? {}
+      : { modelParameters: secrets.ordinarySchema, secretInput: { paths: secrets.paths, fields: secrets.fields, validate: secrets.validate } }),
     target: targetOf(tool.binding),
     confirmation: tool.manifest.confirmation?.required === true,
     ...(checkInput === undefined ? {} : { checkInput }),

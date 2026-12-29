@@ -11,6 +11,7 @@ import { composeGoverned, type LoadedCapset } from './compose.js'
 import type { ServerSettings } from './settings.js'
 import { readSettings } from './settings.js'
 import { createRunCredentialBindings, type RunCredentialBindings } from './run-credentials.js'
+import { createGovernedOrdinaryReceiptCodec } from '../store/runtime/tool-receipt.js'
 
 export type GovernedListenFn = (app: FastifyInstance, options: { readonly port: number; readonly host: string }) => Promise<string>
 
@@ -107,7 +108,7 @@ export async function startGovernedServer(env: EnvSource, options: StartGoverned
 
   try {
     const capset = await load(settings)
-    store = openLifecycleGovernedSqliteStore(settings.databasePath)
+    store = openLifecycleGovernedSqliteStore(settings.databasePath, { ordinaryReceiptCodec: createGovernedOrdinaryReceiptCodec() })
     credentials = createRunCredentialBindings({ clock: options.governanceHost.clock, logger })
     const composedInput = {
       settings,

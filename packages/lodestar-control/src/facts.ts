@@ -445,6 +445,29 @@ export interface ResolveWaitInput {
   readonly nextWait?: LifecycleWaitSpec | null
   readonly approvalBinding?: ApprovalBinding
   readonly submitPreparation?: LifecycleSubmitPreparation
+  readonly secretReplayReceiptId?: string
+}
+
+export interface SecretInputReplayFact {
+  readonly operationId: string
+  readonly waitId: string
+  readonly receiptId: string
+  readonly inputRevision: number
+  readonly deadline: number
+  readonly generation: string
+  readonly paths: readonly string[]
+}
+
+export interface RecoverSecretInput {
+  readonly scope: TrustedScope
+  readonly runId: string
+  readonly operationId: string
+  readonly checkpoint: number
+  readonly inputRevision: number
+  readonly expectedOwner?: ExecutionOwner
+  readonly previousOwnerInactive: boolean
+  readonly now: number
+  readonly wait: LifecycleWaitSpec
 }
 
 export interface ResolveWaitResult {
@@ -905,6 +928,7 @@ export interface LifecycleSubmitPreparation {
   readonly mergedJson: string
   readonly nextInputDigest: ContentDigest
   readonly nextEvidenceRule: LifecycleEvidenceRule
+  readonly secretGeneration?: string
 }
 
 export interface LifecycleWaitSpec {
@@ -940,6 +964,7 @@ export interface LifecyclePlannedCallInput {
   readonly wait?: LifecycleWaitSpec | null
   readonly actualAction?: string
   readonly actualTarget?: string
+  readonly secretInputPaths?: readonly string[]
 }
 
 export interface RecordBatchPlanInput {
@@ -1053,6 +1078,11 @@ export interface PendingVerificationFact {
 }
 
 export interface LifecyclePendingCallFact {
+  readonly secretInput?: {
+    readonly paths: readonly string[]
+    readonly generation?: string
+    readonly deadline?: number
+  }
   readonly batchId: TurnBatchId
   readonly ordinal: number
   readonly toolCallId: string

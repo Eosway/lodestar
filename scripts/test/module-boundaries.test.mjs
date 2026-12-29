@@ -432,6 +432,30 @@ test('rejects persistence direct or indirect runtime/server/spec aliases and imp
   assert.match(text, /forbidden-external-import/)
 })
 
+test('permits the eval workspace dependency and only the D2 adapter public SQLite import', (t) => {
+  const root = createFixture(t)
+  addPersistenceFixture(root)
+  addServerWithPersistence(root)
+  const sqliteImport = "import { openSqliteStore } from '@eosway/lodestar-persistence/sqlite'\n"
+  addPackage(
+    root,
+    'tools/eval',
+    '@eosway/lodestar-eval',
+    { 'adapters/d2-runtime.mjs': sqliteImport },
+    { manifest: { dependencies: { '@eosway/lodestar-persistence': 'workspace:*' } } }
+  )
+  const valid = checkModuleBoundaries(root)
+  assert.equal(valid.ok, true, resultProblems(valid))
+
+  writeFile(join(root, 'tools/eval/adapters/other.mjs'), sqliteImport)
+  writeFile(join(root, 'tools/eval/adapters/d2-runtime.mjs'), "import { openSqliteStore } from '../../../packages/lodestar-persistence/src/sqlite/index.js'\n")
+  const invalid = checkModuleBoundaries(root)
+  assert.equal(invalid.ok, false)
+  const problems = resultProblems(invalid)
+  assert.match(problems, /adapters\/other\.mjs.*forbidden-reverse-import/)
+  assert.match(problems, /adapters\/d2-runtime\.mjs.*forbidden-reverse-import/)
+})
+
 test('rejects server persistence deep or wrong subpath imports and missing references', (t) => {
   const root = createFixture(t)
   addPersistenceFixture(root)

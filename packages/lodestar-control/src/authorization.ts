@@ -155,6 +155,7 @@ export const CONTEXT_READ_FIELDS = [
   'entry.operationId',
   'entry.isError',
   'entry.truncated',
+  'entry.userSuppliedInputs',
 ] as const
 
 export const MODEL_REQUEST_FIELDS = ['request.modelRef', 'request.contextDigest', 'request.toolCatalogRevision'] as const

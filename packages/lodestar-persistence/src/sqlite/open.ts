@@ -9,6 +9,7 @@ import { GovernanceSqliteStore, type GovernedSqliteStore, type LifecycleGoverned
 import { applyLifecycleSchemaDdl } from './lifecycle-schema.js'
 import { acquireDatabaseLock } from './lock.js'
 import { SqliteBackend } from './queries.js'
+import type { LifecycleOrdinaryReceiptCodec } from './lifecycle-transactions.js'
 import { ensureRuntimeSchemaInternal } from './migrate.js'
 import { PersistenceError, type OpenSqliteOptions, type PersistenceOpenOptions } from './transactions.js'
 
@@ -274,7 +275,11 @@ export function enableLifecycleGovernance(path: string): void {
  * assembly. Returns the original brand-recognized instance; close
  * responsibility passes to the caller/assembly after success.
  */
-export function openLifecycleGovernedSqliteStore(path: string): LifecycleGovernedSqliteStore {
+export interface OpenLifecycleGovernedSqliteStoreOptions {
+  readonly ordinaryReceiptCodec?: LifecycleOrdinaryReceiptCodec
+}
+
+export function openLifecycleGovernedSqliteStore(path: string, options: OpenLifecycleGovernedSqliteStoreOptions = {}): LifecycleGovernedSqliteStore {
   const file = normalizeGovernancePath(path)
   const absolute = file.absolute
   const lock = acquireDatabaseLock(absolute)
@@ -295,7 +300,10 @@ export function openLifecycleGovernedSqliteStore(path: string): LifecycleGoverne
         closeDbQuietly(handle)
         releaseQuietly(lock)
       },
-      { lifecycle: true }
+      {
+        lifecycle: true,
+        ...(options.ordinaryReceiptCodec === undefined ? {} : { ordinaryReceiptCodec: options.ordinaryReceiptCodec }),
+      }
     )
     governedStores.add(store)
     db = undefined

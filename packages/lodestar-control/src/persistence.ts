@@ -321,7 +321,18 @@ export interface VerificationCleanupFact {
   readonly operationOutcomeKind?: 'succeeded' | 'failed' | 'unknown' | 'rejected' | 'expired' | 'cancelled'
 }
 
+export type { SecretInputDigestBinding } from './capability/secret-input.js'
+
 export interface LifecyclePersistence {
+  digestSecretInput?(binding: import('./capability/secret-input.js').SecretInputDigestBinding, args: Readonly<Record<string, unknown>>): string
+  readSecretInputReplay?(input: {
+    readonly scope: import('./facts.js').TrustedScope
+    readonly runId: string
+    readonly commandId: string
+    readonly waitId: string
+  }): Promise<PersistenceResult<import('./facts.js').SecretInputReplayFact | { readonly deadline: number } | null>>
+  recoverSecretInput?(input: import('./facts.js').RecoverSecretInput): Promise<PersistenceResult<{ readonly expired: boolean }>>
+
   beginCallExecution?(input: {
     readonly scope: import('./facts.js').TrustedScope
     readonly runId: string

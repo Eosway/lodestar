@@ -51,6 +51,7 @@ test('eval package is private ESM with only P1b workspace dependencies and no re
   assert.equal(pkg.scripts, undefined)
   assert.deepEqual(Object.keys(pkg.dependencies ?? {}).sort(), [
     '@eosway/lodestar-capset',
+    '@eosway/lodestar-persistence',
     '@eosway/lodestar-runtime',
     '@eosway/lodestar-server',
     '@eosway/lodestar-spec',
@@ -125,7 +126,8 @@ test('layer dependency matrix allows only the documented directions', () => {
     ['tools/eval/runtime/a.mjs', "import { runtime } from '../adapters/product-runtime.mjs'\n"],
     ['tools/eval/evidence/a.mjs', "import { helper } from '../domain/helper.mjs'\n"],
     ['tools/eval/evidence/a.mjs', "import { writeFile } from 'node:fs/promises'\n"],
-    ['tools/eval/adapters/a.mjs', "export { startInProcessRuntime } from '@eosway/lodestar-server/testing'\n"],
+    ['tools/eval/adapters/a.mjs', "export { startGovernedServer } from '@eosway/lodestar-server/governed'\n"],
+    ['tools/eval/adapters/a.mjs', "import { openSqliteStore } from '@eosway/lodestar-persistence/sqlite'\n"],
     ['tools/eval/adapters/a.mjs', "import { loadCapset } from '@eosway/lodestar-capset/node'\n"],
     ['tools/eval/adapters/a.mjs', "import { schema } from '@eosway/lodestar-spec/schemas/capset.schema.json'\n"],
     ['tools/eval/adapters/a.mjs', "import { run } from './product-runtime.mjs'\n"],
@@ -144,7 +146,10 @@ test('layer dependency matrix allows only the documented directions', () => {
     ['tools/eval/runtime/a.mjs', "import { loadCapset } from '@eosway/lodestar-runtime'\n", 'product_import_outside_adapters'],
     ['tools/eval/runtime/a.mjs', "import { cli } from '../cli/index.mjs'\n", 'runtime_imports_outside_layer'],
     ['tools/eval/adapters/a.mjs', "import { compose } from '@eosway/lodestar-server'\n", 'forbidden_product_entry'],
+    ['tools/eval/adapters/a.mjs', "import { startInProcessRuntime } from '@eosway/lodestar-server/testing'\n", 'forbidden_product_entry'],
     ['tools/eval/adapters/a.mjs', "import { x } from '@eosway/lodestar-server/src/testing.ts'\n", 'forbidden_product_entry'],
+    ['tools/eval/adapters/a.mjs', "import { x } from '@eosway/lodestar-persistence'\n", 'forbidden_product_entry'],
+    ['tools/eval/adapters/a.mjs', "import { x } from '@eosway/lodestar-persistence/dist/index.js'\n", 'forbidden_product_entry'],
     ['tools/eval/adapters/a.mjs', "import { x } from '@eosway/lodestar-runtime/dist/index.js'\n", 'forbidden_product_entry'],
     ['tools/eval/adapters/a.mjs', "import { x } from '@eosway/lodestar-eval'\n", 'self_package_import'],
     ['tools/eval/adapters/a.mjs', "import { x } from '../domain/x.mjs'\n", 'adapter_imports_eval_layer'],

@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import type { SessionEntry } from '@eosway/lodestar-runtime'
+import { toSessionEntryView, type SessionEntry, type ToolUserSuppliedInputs } from '@eosway/lodestar-runtime'
 import type {
   ConversationId,
   ExecutionOwner,
@@ -146,6 +146,18 @@ export function toRuntimeEntries(context: ModelContextBody, sourceEntries: reado
         isError: entry.toolIsError === 1,
         ...(entry.toolCode === undefined ? {} : { code: entry.toolCode }),
       } as unknown as SessionEntry
+      if (entry.toolUserSuppliedInputs !== undefined) {
+        let normalized: ToolUserSuppliedInputs
+        try {
+          const parsed: unknown = JSON.parse(entry.toolUserSuppliedInputs)
+          const view = toSessionEntryView({ ...tool, userSuppliedInputs: parsed } as SessionEntry)
+          if (view.kind !== 'tool_result' || view.userSuppliedInputs === undefined) throw new Error('missing normalized receipt')
+          normalized = view.userSuppliedInputs as unknown as ToolUserSuppliedInputs
+        } catch {
+          throw new Error('invalid tool_result userSuppliedInputs')
+        }
+        ;(tool as { userSuppliedInputs?: ToolUserSuppliedInputs }).userSuppliedInputs = normalized
+      }
       entries.push(tool)
     }
   }

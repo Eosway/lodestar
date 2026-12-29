@@ -2,7 +2,7 @@ import { existsSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { needsBuild, SERVER_DUAL_ENTRY_DIST_FILES } from '../runtime/shared.mjs'
+import { needsBuild, PERSISTENCE_DIST_ENTRY, PERSISTENCE_SOURCE_DIR, SERVER_DUAL_ENTRY_DIST_FILES } from '../runtime/shared.mjs'
 
 export const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..')
 
@@ -13,6 +13,7 @@ export const REQUIRED_EVAL_DIST_FILES = Object.freeze([
   'packages/lodestar-runtime/dist/index.js',
   'packages/lodestar-capset/dist/index.js',
   'packages/lodestar-capset/dist/node/index.js',
+  PERSISTENCE_DIST_ENTRY,
   'packages/lodestar-spec/dist/index.js',
   'packages/lodestar-spec/dist/schemas/capset.schema.json',
   'packages/lodestar-spec/dist/schemas/tool.schema.json',
@@ -38,6 +39,9 @@ export function assertEvalDistReady({ root = REPO_ROOT } = {}) {
   }
   for (const relativePath of ['packages/lodestar-capset/dist/index.js', 'packages/lodestar-capset/dist/node/index.js']) {
     if (needsBuild({ root, entry: relativePath, srcDir: 'packages/lodestar-capset/src' })) stale.push(relativePath)
+  }
+  if (needsBuild({ root, entry: PERSISTENCE_DIST_ENTRY, srcDir: PERSISTENCE_SOURCE_DIR })) {
+    stale.push(PERSISTENCE_DIST_ENTRY)
   }
   if (needsBuild({ root, entry: 'packages/lodestar-spec/dist/index.js', srcDir: 'packages/lodestar-spec/src' })) {
     stale.push('packages/lodestar-spec/dist/index.js')

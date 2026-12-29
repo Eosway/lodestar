@@ -19,6 +19,8 @@ const CONTROL_NAME = '@eosway/lodestar-control'
 const SERVER_NAME = '@eosway/lodestar-server'
 const PERSISTENCE_DIR = 'packages/lodestar-persistence'
 const PERSISTENCE_NAME = '@eosway/lodestar-persistence'
+const EVAL_DIR = 'tools/eval'
+const EVAL_D2_ADAPTER = `${EVAL_DIR}/adapters/d2-runtime.mjs`
 const SOURCE_EXTENSIONS = new Set(['.ts', '.tsx', '.mts', '.cts', '.js', '.mjs', '.cjs'])
 const SCAN_SKIP_DIRS = new Set(['node_modules', 'dist', 'coverage', '.git', '.cache'])
 const TOOL_SKIP_DIRS = new Set([...SCAN_SKIP_DIRS, 'test', 'tests', 'selftest', 'fixtures'])
@@ -480,13 +482,14 @@ function evaluatePersistenceImport(sourcePkg, sourceRel, specifier, targetPkg, t
     return
   }
   if (targetPkg?.dir === PERSISTENCE_DIR) {
-    if (isServer && specifier === `${PERSISTENCE_NAME}/sqlite` && targetRel === 'src/sqlite/index.ts') {
+    const isEvalAdapter = sourcePkg.dir === EVAL_DIR && sourceRel === EVAL_D2_ADAPTER
+    if ((isServer || isEvalAdapter) && specifier === `${PERSISTENCE_NAME}/sqlite` && targetRel === 'src/sqlite/index.ts') {
       edges.add(`${sourcePkg.dir}->${targetPkg.dir}`)
       graph.add(`${sourcePkg.dir}->${targetPkg.dir}`)
       return
     }
     const rule = isServer ? 'forbidden-deep-import' : 'forbidden-reverse-import'
-    add(rule, isServer ? 'server may import only @eosway/lodestar-persistence/sqlite' : 'only server (/sqlite) may import persistence')
+    add(rule, isServer ? 'server may import only @eosway/lodestar-persistence/sqlite' : 'only server and the D2 adapter may import persistence (/sqlite)')
     edges.add(`${sourcePkg.dir}->${targetPkg.dir}`)
     graph.add(`${sourcePkg.dir}->${targetPkg.dir}`)
     return
@@ -627,10 +630,10 @@ function inspectPersistencePackage(packages, root, problems, edges, graph) {
           problems.push(`[module-boundaries] ${pkg.dir}/package.json -> ${PERSISTENCE_NAME}: forbidden-self-dependency (${section}: ${String(version)})`)
           continue
         }
-        const allowed = pkg.dir === 'apps/server' && section === 'dependencies' && version === 'workspace:*'
+        const allowed = (pkg.dir === 'apps/server' || pkg.dir === EVAL_DIR) && section === 'dependencies' && version === 'workspace:*'
         if (!allowed) {
           problems.push(
-            `[module-boundaries] ${pkg.dir}/package.json -> ${PERSISTENCE_NAME}: forbidden-declared-dependency (${section} may only be server dependencies workspace:*)`
+            `[module-boundaries] ${pkg.dir}/package.json -> ${PERSISTENCE_NAME}: forbidden-declared-dependency (${section} requires workspace:* in server or eval dependencies)`
           )
         }
         graph.add(`${pkg.dir}->${persistencePkg.dir}`)

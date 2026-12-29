@@ -18,7 +18,7 @@ import { evaluateL3Results, formatL3Report, getL3Profile } from '../domain/l3.mj
 import { MODEL_CONTEXT_FAILURE_CLASSES } from '../domain/model-context.mjs'
 import { actionsToSteps, validateCaseV2Document } from './case-v2.mjs'
 import { startRecordingModelGateway } from './recording-gateway.mjs'
-import { headSha, loadCaseFixture, needsBuild, SERVER_DUAL_ENTRY_DIST_FILES } from './shared.mjs'
+import { headSha, loadCaseFixture, needsBuild, PERSISTENCE_DIST_ENTRY, PERSISTENCE_SOURCE_DIR, SERVER_DUAL_ENTRY_DIST_FILES } from './shared.mjs'
 import {
   EVIDENCE_RUN_ID_PATTERN,
   MAX_RUN_BYTES,
@@ -59,6 +59,7 @@ const REQUIRED_DIST_FILES = [
   'packages/lodestar-runtime/dist/index.js',
   'packages/lodestar-capset/dist/index.js',
   'packages/lodestar-capset/dist/node/index.js',
+  PERSISTENCE_DIST_ENTRY,
   'packages/lodestar-spec/dist/schemas/capset.schema.json',
   'packages/lodestar-spec/dist/schemas/tool.schema.json',
   'packages/lodestar-spec/dist/schemas/binding.schema.json',
@@ -309,6 +310,7 @@ export function preflightLiveDist({ root = DEFAULT_REPO_ROOT } = {}) {
     for (const relativePath of ['packages/lodestar-capset/dist/index.js', 'packages/lodestar-capset/dist/node/index.js']) {
       if (needsBuild({ root: absRoot, entry: relativePath, srcDir: 'packages/lodestar-capset/src' })) stale.push(relativePath)
     }
+    if (needsBuild({ root: absRoot, entry: PERSISTENCE_DIST_ENTRY, srcDir: PERSISTENCE_SOURCE_DIR })) stale.push(PERSISTENCE_DIST_ENTRY)
   }
   if (missing.length > 0 || stale.length > 0) {
     const parts = []

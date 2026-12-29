@@ -61,6 +61,9 @@ import type {
   WriteDispatchFact,
   WriteOutcomeFact,
 } from '@eosway/lodestar-control/persistence'
+import type { RecoverSecretInput } from '@eosway/lodestar-control/persistence'
+import { secretInputDigest, validSecretInputGeneration, validSecretInputPaths } from './secret-input-binding.js'
+import { readSecretInputReceipt } from './wait-input-secret-receipt.js'
 import { PersistenceError } from './transactions.js'
 import type { SqliteSessionBase } from './transactions.js'
 function hashHex(value: string): string {
@@ -80,9 +83,39 @@ function controlLocalDigest(value: string): string {
   return out
 }
 
+export const ORDINARY_RECEIPT_INPUT_VERSION = 1
+export const ORDINARY_RECEIPT_INPUT_MAX_BYTES = 16 * 1024
+
+export interface LifecycleOrdinaryReceiptInput {
+  readonly v: 1
+  readonly valuesRedacted: Readonly<Record<string, unknown>>
+}
+
+export interface LifecycleOrdinaryReceiptCaptureInput {
+  readonly operationId: string
+  readonly waitId: string
+  readonly inputRevision: number
+  readonly fields: readonly unknown[]
+  readonly secretFieldPaths: readonly string[]
+  readonly values: Readonly<Record<string, unknown>>
+}
+
+export interface LifecycleOrdinaryReceiptFormatInput {
+  readonly operationId: string
+  readonly inputVersion: number
+  readonly secretFieldPaths: readonly string[]
+  readonly submissions: readonly { readonly inputVersion: number; readonly valuesRedacted: unknown }[]
+}
+
+export interface LifecycleOrdinaryReceiptCodec {
+  captureSubmission(input: LifecycleOrdinaryReceiptCaptureInput): LifecycleOrdinaryReceiptInput | undefined
+  formatMetadata(input: LifecycleOrdinaryReceiptFormatInput): string | undefined
+}
+
 export interface LifecycleTxContext {
   readonly db: DatabaseSync
   readonly session: SqliteSessionBase
+  readonly ordinaryReceiptCodec?: LifecycleOrdinaryReceiptCodec
   healthy(): void
 }
 
@@ -950,6 +983,47 @@ function storedReceipt(ctx: LifecycleTxContext, runId: string, kind: string, com
   return row === undefined ? undefined : rowOf(row)
 }
 
+function secretPathsOf(operation: DbRow): readonly string[] | undefined {
+  if (operation.secret_fields === undefined || operation.secret_fields === null) return undefined
+  const paths: unknown = JSON.parse(textOf(operation, 'secret_fields'))
+  if (!validSecretInputPaths(paths)) lifecycleFail('storage-failure', 'invalid secret input paths')
+  return paths
+}
+
+function secretBindingOf(
+  ctx: LifecycleTxContext,
+  admitted: AdmittedRun,
+  runId: string,
+  operation: DbRow,
+  call: DbRow
+): { readonly paths: readonly string[]; readonly generation?: string; readonly deadline?: number } | undefined {
+  const paths = secretPathsOf(operation)
+  if (paths === undefined) return undefined
+  const inputRevision = numberOf(operation, 'input_version')
+  if (inputRevision === 1) return { paths }
+  const operationId = textOf(operation, 'id')
+  const receipt = readSecretInputReceipt(ctx.db, { runId, operationId, actorId: admitted.actorId, inputRevision })
+  if (receipt === undefined) lifecycleFail('storage-failure', 'secret input receipt is missing')
+  const args = parseExecutionArgs(operation.execution_args)
+  const digest = secretInputDigest(
+    {
+      scope: { subjectId: admitted.actorId, domainId: admitted.domainId },
+      runId,
+      operationId,
+      inputRevision,
+      paths,
+      generation: receipt.generation,
+      capabilityRevision: textOf(call, 'capability_revision'),
+      bindingRevision: textOf(call, 'binding_revision'),
+      action: textOf(operation, 'tool_name'),
+      target: typeof args._target === 'string' ? args._target : '',
+    },
+    args
+  )
+  if (digest !== operation.args_digest) lifecycleFail('storage-failure', 'secret input binding mismatch')
+  return { paths, generation: receipt.generation, deadline: receipt.deadline }
+}
+
 function roundFact(row: DbRow, scope: TrustedScope, runId: string): AuthorizationRoundFact {
   const checkpointRevision = numberOf(row, 'checkpoint_revision')
   const pendingStep = textOf(row, 'pending_step')
@@ -1372,6 +1446,42 @@ export function createLifecycleTransactions(ctx: LifecycleTxContext): LifecycleP
     readVerificationCleanupFact(input) {
       return readResult(ctx, () => readVerificationCleanupFactImpl(ctx, input))
     },
+    digestSecretInput: secretInputDigest,
+    readSecretInputReplay(input) {
+      return readResult(ctx, () => {
+        const admitted = loadAdmittedRun(ctx.db, input.scope, input.runId)
+        const stored = storedReceipt(ctx, input.runId, 'wait.input', input.commandId)
+        if (stored === undefined) {
+          const target = ctx.db
+            .prepare(
+              `SELECT w.expires_at FROM runtime_waits w JOIN runtime_operations o ON o.id = w.operation_id AND o.run_id = w.run_id
+             WHERE w.run_id = ? AND w.id = ? AND w.actor_id = ? AND w.kind = 'input' AND o.secret_fields IS NOT NULL`
+            )
+            .get(input.runId, input.waitId, admitted.actorId)
+          return target === undefined ? null : { deadline: epochOf(rowOf(target).expires_at) }
+        }
+        const wait = waitRowById(ctx, textOf(stored, 'target_id'))
+        const operationId = textOf(wait, 'operation_id')
+        const raw = ctx.db
+          .prepare('SELECT * FROM runtime_operations WHERE run_id = ? AND id = ? AND actor_id = ?')
+          .get(input.runId, operationId, admitted.actorId)
+        if (raw === undefined) lifecycleFail('not-found', 'operation not found')
+        const paths = secretPathsOf(rowOf(raw))
+        const marked =
+          ctx.db
+            .prepare("SELECT 1 FROM runtime_lifecycle_receipts WHERE receipt_id = ? AND json_type(result_json, '$.secretInput') IS NOT NULL")
+            .get(textOf(stored, 'receipt_id')) !== undefined
+        if (paths === undefined && !marked) return null
+        if (paths === undefined || !marked) lifecycleFail('storage-failure', 'invalid secret input replay')
+        const inputRevision = numberOf(wait, 'input_version') + 1
+        const receipt = readSecretInputReceipt(ctx.db, { runId: input.runId, operationId, inputRevision, actorId: admitted.actorId })
+        if (receipt === undefined || receipt.receiptId !== stored.receipt_id) lifecycleFail('storage-failure', 'invalid secret input replay')
+        return { ...receipt, operationId, inputRevision, paths }
+      })
+    },
+    recoverSecretInput(input) {
+      return writeResult(ctx, () => recoverSecretInput(ctx, input))
+    },
     readLifecycleRunState(input) {
       return readResult(ctx, () => readLifecycleRunStateImpl(ctx, input))
     },
@@ -1736,6 +1846,14 @@ function recordBatchPlan(ctx: LifecycleTxContext, input: RecordBatchPlanInput): 
     const call = input.calls[index]!
     const callWait = callWaitSpecs[index]
     const waitStatus = callWait === undefined ? 'ready' : callWait.kind === 'confirmation' ? 'awaiting_approval' : 'awaiting_input'
+    if (
+      call.secretInputPaths !== undefined &&
+      (!validSecretInputPaths(call.secretInputPaths) ||
+        callWait?.kind !== 'input' ||
+        !call.secretInputPaths.every((path) => callWait.form?.missing.includes(path) === true) ||
+        call.secretInputPaths.some((path) => Object.hasOwn(parseExecutionArgs(call.executionArgs), path)))
+    )
+      lifecycleFail('invalid-precondition', 'invalid secret input plan')
     const executionArgs = {
       ...parseExecutionArgs(call.executionArgs),
       _action: call.actualAction ?? call.toolName,
@@ -1749,7 +1867,7 @@ function recordBatchPlan(ctx: LifecycleTxContext, input: RecordBatchPlanInput): 
            outcome_reason, outcome_retryable, outcome_audit_id, outcome_decision_id, outcome_wait_id,
            outcome_result_summary, outcome_result_chart, outcome_elapsed_ms, outcome_wait_ms,
            current_wait_id, decision_id, decision_actor_id, tool_call_id, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
                  NULL, NULL, NULL, NULL, ?, NULL, NULL, ?, ?, ?)`
       )
       .run(
@@ -1764,6 +1882,7 @@ function recordBatchPlan(ctx: LifecycleTxContext, input: RecordBatchPlanInput): 
         JSON.stringify({ tool: call.toolName }),
         call.argsDigest,
         JSON.stringify(executionArgs),
+        call.secretInputPaths === undefined ? null : JSON.stringify(call.secretInputPaths),
         index === firstWaitIndex && callWait !== undefined ? callWait.waitId : null,
         call.toolCallId,
         atIso,
@@ -1955,6 +2074,167 @@ function submissionView(db: DatabaseSync, submissionId: string): Record<string, 
   }
 }
 
+function currentSecretApproval(ctx: LifecycleTxContext, operation: DbRow, runId: string, waitId: string): boolean {
+  if (operation.status !== 'ready' || operation.current_wait_id !== null || typeof operation.decision_id !== 'string') return false
+  return (
+    ctx.db
+      .prepare(
+        `SELECT 1 FROM runtime_decisions d
+     JOIN runtime_waits w ON w.id = d.wait_id AND w.decision_id = d.id
+       AND w.run_id = d.run_id AND w.operation_id = d.operation_id AND w.input_version = d.input_version
+       AND w.kind = 'approval' AND w.status = 'approved'
+     JOIN runtime_lifecycle_approvals a ON a.wait_id = w.id AND a.run_id = d.run_id
+       AND a.operation_id = d.operation_id AND a.input_revision = d.input_version AND a.confirmed_by = d.actor_id
+     WHERE d.id = ? AND d.wait_id = ? AND d.run_id = ? AND d.operation_id = ? AND d.input_version = ?
+       AND d.action = 'approve' AND d.actor_id = ? AND w.actor_id = ? AND a.input_digest = ?`
+      )
+      .get(
+        operation.decision_id,
+        waitId,
+        runId,
+        operation.id as string,
+        operation.input_version as number,
+        operation.decision_actor_id as string,
+        operation.actor_id as string,
+        operation.args_digest as string
+      ) !== undefined
+  )
+}
+
+function recoverSecretInput(ctx: LifecycleTxContext, input: RecoverSecretInput): { readonly expired: boolean } {
+  const admitted = loadAdmittedRun(ctx.db, input.scope, input.runId)
+  assertRunOpen(admitted)
+  assertCheckpoint(admitted, input.checkpoint)
+  assertEpoch(input.now, 'now')
+  if (
+    currentOpenRound(ctx, input.runId) !== undefined ||
+    closedDeadlineRoundAt(ctx, input.runId, input.checkpoint) !== undefined ||
+    headRunId(ctx, admitted.conversationId) !== input.runId
+  )
+    lifecycleFail('invalid-precondition', 'secret input recovery is not eligible')
+  if (input.expectedOwner === undefined) {
+    if (admitted.owner !== null) lifecycleFail('conflict', 'concurrent secret input owner')
+  } else {
+    assertOwnerMatches(admitted, input.expectedOwner)
+  }
+
+  const call = findCall(ctx, input.runId, input.operationId)
+  const batch = ctx.db.prepare('SELECT batch_id FROM runtime_lifecycle_batches WHERE run_id = ? ORDER BY ordinal DESC LIMIT 1').get(input.runId)
+  if (batch?.batch_id !== call.batch_id) lifecycleFail('conflict', 'secret input batch is no longer active')
+  if (call.conclusion !== null || ctx.db.prepare('SELECT 1 FROM runtime_lifecycle_dispatches WHERE operation_id = ?').get(input.operationId) !== undefined) {
+    lifecycleFail('invalid-precondition', 'secret input write already settled or consumed')
+  }
+  const operation = rowOf(
+    ctx.db.prepare('SELECT * FROM runtime_operations WHERE id = ? AND run_id = ? AND actor_id = ?').get(input.operationId, input.runId, admitted.actorId)
+  )
+  if (numberOf(operation, 'input_version') !== input.inputRevision) lifecycleFail('conflict', 'concurrent secret input revision')
+  const secret = secretBindingOf(ctx, admitted, input.runId, operation, call)
+  if (secret?.generation === undefined || secret.deadline === undefined) lifecycleFail('invalid-precondition', 'secret input generation is missing')
+  const expired = input.now >= secret.deadline
+  const wasWaiting = operation.status === 'awaiting_approval'
+  const approvalWaitId = wasWaiting
+    ? maybeText(operation, 'current_wait_id')
+    : maybeText(rowOf(ctx.db.prepare('SELECT wait_id FROM runtime_decisions WHERE id = ?').get(maybeText(operation, 'decision_id') ?? '')), 'wait_id')
+  if (
+    approvalWaitId === undefined ||
+    (wasWaiting
+      ? openWaitCount(ctx.db, input.runId) !== 1
+      : openWaitCount(ctx.db, input.runId) !== 0 || !currentSecretApproval(ctx, operation, input.runId, approvalWaitId))
+  )
+    lifecycleFail('conflict', 'concurrent secret input approval')
+  const previous = waitRowById(ctx, approvalWaitId)
+  if (
+    previous.operation_id !== input.operationId ||
+    previous.run_id !== input.runId ||
+    previous.actor_id !== admitted.actorId ||
+    previous.kind !== 'approval' ||
+    previous.input_version !== input.inputRevision ||
+    epochOf(previous.expires_at) !== secret.deadline ||
+    (wasWaiting && previous.status !== 'open')
+  )
+    lifecycleFail('conflict', 'concurrent secret input wait')
+  const atIso = isoAt(input.now)
+  if (input.previousOwnerInactive && input.expectedOwner !== undefined) {
+    const ownerUpdate = ctx.db
+      .prepare('UPDATE runtime_lifecycle_runs SET owner_instance = NULL WHERE run_id = ? AND owner_instance = ? AND owner_epoch = ?')
+      .run(input.runId, input.expectedOwner.instanceId, input.expectedOwner.epoch)
+    if (Number(ownerUpdate.changes) !== 1) lifecycleFail('conflict', 'concurrent secret input owner')
+  }
+  if (wasWaiting) {
+    const closed = ctx.db
+      .prepare("UPDATE runtime_waits SET status = ?, resolved_at = ? WHERE id = ? AND status = 'open'")
+      .run(expired ? 'expired' : 'cancelled', atIso, approvalWaitId)
+    if (Number(closed.changes) !== 1) lifecycleFail('conflict', 'concurrent secret input wait')
+    appendEvent(ctx, input.runId, 'wait.closed', atIso, { wait: waitView(ctx.db, approvalWaitId) })
+  }
+  if (expired) {
+    const resultAudit = insertResultAudit(ctx, {
+      runId: input.runId,
+      operationId: input.operationId,
+      inputVersion: input.inputRevision,
+      actorId: admitted.actorId,
+      toolName: textOf(operation, 'tool_name'),
+      toolKind: textOf(operation, 'tool_kind'),
+      riskLevel: maybeText(operation, 'risk_level') ?? null,
+      outbound: false,
+      ok: false,
+      code: 'WAIT_EXPIRED',
+      reason: 'expired',
+      inputHash: textOf(operation, 'args_digest'),
+      argsDigest: textOf(operation, 'args_digest'),
+      output: { text: '该调用未执行。', isError: true, truncated: false },
+      at: input.now,
+    })
+    const operationUpdate = ctx.db
+      .prepare(
+        `UPDATE runtime_operations SET status = 'expired', outcome_kind = 'expired', outcome_outbound = 0,
+       outcome_audit_id = ?, outcome_wait_id = ?, decision_id = NULL, decision_actor_id = NULL, current_wait_id = NULL, updated_at = ?
+       WHERE id = ? AND run_id = ? AND input_version = ? AND status = ?`
+      )
+      .run(resultAudit, approvalWaitId, atIso, input.operationId, input.runId, input.inputRevision, textOf(operation, 'status'))
+    const callUpdate = ctx.db
+      .prepare("UPDATE runtime_lifecycle_calls SET conclusion = 'not-executed', result_ref = ? WHERE run_id = ? AND operation_id = ? AND conclusion IS NULL")
+      .run(resultAudit, input.runId, input.operationId)
+    if (Number(operationUpdate.changes) !== 1 || Number(callUpdate.changes) !== 1) lifecycleFail('conflict', 'concurrent secret input expiration')
+  } else {
+    if (
+      input.wait.operationId !== input.operationId ||
+      input.wait.kind !== 'input' ||
+      input.wait.inputRevision !== input.inputRevision ||
+      input.wait.deadline !== secret.deadline ||
+      JSON.stringify(input.wait.form?.missing) !== JSON.stringify(secret.paths)
+    ) {
+      lifecycleFail('invalid-precondition', 'invalid secret input recovery form')
+    }
+    insertWaitRow(ctx, {
+      runId: input.runId,
+      actorId: admitted.actorId,
+      operationId: input.operationId,
+      toolName: textOf(operation, 'tool_name'),
+      toolKind: textOf(operation, 'tool_kind'),
+      riskLevel: maybeText(operation, 'risk_level') ?? 'read',
+      spec: input.wait,
+      now: input.now,
+    })
+    const operationUpdate = ctx.db
+      .prepare(
+        `UPDATE runtime_operations SET status = 'awaiting_input', decision_id = NULL, decision_actor_id = NULL, current_wait_id = ?, updated_at = ?
+       WHERE id = ? AND run_id = ? AND input_version = ? AND status = ?`
+      )
+      .run(input.wait.waitId, atIso, input.operationId, input.runId, input.inputRevision, textOf(operation, 'status'))
+    if (Number(operationUpdate.changes) !== 1) lifecycleFail('conflict', 'concurrent secret input recovery')
+    appendEvent(ctx, input.runId, 'wait.opened', atIso, { wait: waitView(ctx.db, input.wait.waitId) })
+  }
+  appendEvent(ctx, input.runId, 'operation.updated', atIso, { operation: operationView(ctx.db, input.operationId) })
+  const status = expired ? 'running' : 'waiting'
+  const runUpdate = ctx.db
+    .prepare('UPDATE runtime_runs SET status = ?, checkpoint_revision = checkpoint_revision + 1, updated_at = ? WHERE id = ? AND checkpoint_revision = ?')
+    .run(status, atIso, input.runId, input.checkpoint)
+  if (Number(runUpdate.changes) !== 1) lifecycleFail('conflict', 'concurrent secret input checkpoint')
+  appendRunStatus(ctx, input.runId, admitted, status, atIso)
+  return { expired }
+}
+
 function resolveWait(ctx: LifecycleTxContext, input: ResolveWaitInput): ResolveWaitResult {
   assertRevision(input.expectedInputRevision, 'expectedInputRevision')
   assertEpoch(input.now, 'now')
@@ -1967,6 +2247,15 @@ function resolveWait(ctx: LifecycleTxContext, input: ResolveWaitInput): ResolveW
   const storedKind = input.decision.kind === 'submit' ? 'wait.input' : 'wait.decision'
   const existing = storedReceipt(ctx, input.runId, storedKind, input.commandId)
   if (existing !== undefined) {
+    if (
+      storedKind === 'wait.input' &&
+      ctx.db
+        .prepare("SELECT 1 FROM runtime_lifecycle_receipts WHERE receipt_id = ? AND json_type(result_json, '$.secretInput') IS NOT NULL")
+        .get(textOf(existing, 'receipt_id')) !== undefined &&
+      input.secretReplayReceiptId !== existing.receipt_id
+    ) {
+      lifecycleFail('conflict', 'secret input replay has no current proof')
+    }
     if (textOf(existing, 'digest') !== decisionDigest || textOf(existing, 'target_id') !== input.waitId) {
       lifecycleFail('conflict', 'command id reused with different request')
     }
@@ -2029,6 +2318,7 @@ function resolveWait(ctx: LifecycleTxContext, input: ResolveWaitInput): ResolveW
     lifecycleFail('invalid-precondition', 'operation input revision mismatch')
   }
   const call = findCall(ctx, input.runId, waitOperationId)
+  const secretPaths = secretPathsOf(operation)
   const deadline = epochOf(wait.expires_at)
   const atIso = isoAt(input.now)
   if (input.decision.kind === 'submit' && input.nextWait !== undefined && input.nextWait !== null) {
@@ -2059,10 +2349,12 @@ function resolveWait(ctx: LifecycleTxContext, input: ResolveWaitInput): ResolveW
     const existingArgs = parseExecutionArgs(operation.execution_args)
     const allowedKeys = new Set<string>()
     let hasProjectedFields = false
+    let projectedFields: readonly unknown[] = []
     if (typeof wait.form_json === 'string') {
       try {
         const form = JSON.parse(wait.form_json) as { missing?: unknown; fields?: unknown }
         hasProjectedFields = Array.isArray(form.fields) && form.fields.length > 0
+        if (Array.isArray(form.fields)) projectedFields = form.fields
         if (Array.isArray(form.missing)) {
           for (const field of form.missing) if (typeof field === 'string') allowedKeys.add(field)
         }
@@ -2118,9 +2410,51 @@ function resolveWait(ctx: LifecycleTxContext, input: ResolveWaitInput): ResolveW
     }
     if (preparation.nextInputRevision !== nextRevision) lifecycleFail('invalid-precondition', 'submit preparation next revision mismatch')
     if (preparation.mergedJson !== mergedJson) lifecycleFail('invalid-precondition', 'submit preparation bytes mismatch')
-    if (preparation.nextInputDigest !== hashHex(mergedJson)) lifecycleFail('invalid-precondition', 'submit preparation digest mismatch')
+    let inputDigest = hashHex(mergedJson)
+    if (secretPaths !== undefined) {
+      if (
+        !validSecretInputGeneration(preparation.secretGeneration) ||
+        input.decision.submittedBy !== admitted.actorId ||
+        input.nextWait?.kind !== 'confirmation' ||
+        input.nextWait.deadline !== deadline ||
+        operation.current_wait_id !== input.waitId ||
+        operation.status !== 'awaiting_input'
+      ) {
+        lifecycleFail('invalid-precondition', 'invalid secret input submission')
+      }
+      if (nextRevision > 2) secretBindingOf(ctx, admitted, input.runId, operation, call)
+      inputDigest = secretInputDigest(
+        {
+          scope: input.scope,
+          runId: input.runId,
+          operationId: waitOperationId,
+          inputRevision: nextRevision,
+          paths: secretPaths,
+          generation: preparation.secretGeneration,
+          capabilityRevision: textOf(call, 'capability_revision'),
+          bindingRevision: textOf(call, 'binding_revision'),
+          action: textOf(operation, 'tool_name'),
+          target: typeof mergedArgs._target === 'string' ? mergedArgs._target : '',
+        },
+        mergedArgs
+      )
+    } else if (preparation.secretGeneration !== undefined) {
+      lifecycleFail('invalid-precondition', 'unexpected secret input preparation')
+    }
+    if (preparation.nextInputDigest !== inputDigest) lifecycleFail('invalid-precondition', 'submit preparation digest mismatch')
     const nextRule = planEvidenceRule(preparation.nextEvidenceRule)
     if (nextRule === undefined || !evidenceRuleEquals(nextRule, currentRule)) lifecycleFail('invalid-precondition', 'submit preparation rule change')
+    const receiptInput =
+      ctx.ordinaryReceiptCodec === undefined || !hasProjectedFields
+        ? undefined
+        : captureOrdinaryReceiptInput(ctx.ordinaryReceiptCodec, {
+            operationId: waitOperationId,
+            waitId: input.waitId,
+            inputRevision: nextRevision,
+            fields: projectedFields,
+            secretFieldPaths: parseOrdinaryReceiptSecretPaths(operation.secret_fields),
+            values: secretPaths === undefined ? values : { ...values, ...Object.fromEntries(secretPaths.map((path) => [path, '***'])) },
+          })
     const operationStatusNext =
       input.nextWait === undefined || input.nextWait === null ? 'ready' : input.nextWait.kind === 'confirmation' ? 'awaiting_approval' : 'awaiting_input'
     const nextWaitId = input.nextWait?.waitId ?? null
@@ -2128,21 +2462,13 @@ function resolveWait(ctx: LifecycleTxContext, input: ResolveWaitInput): ResolveW
     if (ctx.db.prepare('SELECT 1 FROM runtime_input_submissions WHERE id = ?').get(submissionId) !== undefined) {
       lifecycleFail('conflict', 'submission already exists')
     }
-    ctx.db
+    const operationUpdate = ctx.db
       .prepare(
         `UPDATE runtime_operations SET status = ?, input_version = ?, execution_args = ?, args_digest = ?, updated_at = ?,
            current_wait_id = ? WHERE id = ? AND input_version = ?`
       )
-      .run(
-        operationStatusNext,
-        nextRevision,
-        JSON.stringify(mergedArgs),
-        hashHex(JSON.stringify(mergedArgs)),
-        atIso,
-        nextWaitId,
-        waitOperationId,
-        input.expectedInputRevision
-      )
+      .run(operationStatusNext, nextRevision, JSON.stringify(mergedArgs), inputDigest, atIso, nextWaitId, waitOperationId, input.expectedInputRevision)
+    if (secretPaths !== undefined && Number(operationUpdate.changes) !== 1) lifecycleFail('conflict', 'concurrent secret input submission')
     insertEvidenceRule(ctx, {
       runId: input.runId,
       operationId: waitOperationId,
@@ -2160,7 +2486,10 @@ function resolveWait(ctx: LifecycleTxContext, input: ResolveWaitInput): ResolveW
          VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)`
       )
       .run(submissionId, input.waitId, waitOperationId, input.runId, input.expectedInputRevision, operationStatusNext, atIso, input.decision.submittedBy)
-    ctx.db.prepare(`UPDATE runtime_waits SET status = 'submitted', resolved_at = ? WHERE id = ? AND status = 'open'`).run(atIso, input.waitId)
+    const waitUpdate = ctx.db
+      .prepare(`UPDATE runtime_waits SET status = 'submitted', resolved_at = ? WHERE id = ? AND status = 'open'`)
+      .run(atIso, input.waitId)
+    if (secretPaths !== undefined && Number(waitUpdate.changes) !== 1) lifecycleFail('conflict', 'concurrent secret input wait submission')
     if (input.nextWait !== undefined && input.nextWait !== null) {
       if (input.nextWait.operationId !== waitOperationId) lifecycleFail('invalid-precondition', 'next wait must target same operation')
       const spec: LifecycleWaitSpec = { ...input.nextWait, inputRevision: nextRevision }
@@ -2190,6 +2519,8 @@ function resolveWait(ctx: LifecycleTxContext, input: ResolveWaitInput): ResolveW
         operationId: waitOperationId,
         inputRevision: nextRevision,
         operationStatus: operationStatusNext,
+        ...(secretPaths === undefined ? {} : { secretInput: { v: 1, generation: preparation.secretGeneration } }),
+        ...(receiptInput === undefined ? {} : { receiptInput }),
       },
       committedAt: input.now,
     })
@@ -2302,6 +2633,18 @@ function resolveWait(ctx: LifecycleTxContext, input: ResolveWaitInput): ResolveW
     )
     .run(decisionId, input.waitId, waitOperationId, input.runId, input.expectedInputRevision, action, actorId, atIso)
   if (approve) {
+    if (secretPaths !== undefined) {
+      const secret = secretBindingOf(ctx, admitted, input.runId, operation, call)
+      if (
+        secret?.generation === undefined ||
+        secret.deadline !== deadline ||
+        input.approvalBinding !== undefined ||
+        operation.current_wait_id !== input.waitId ||
+        operation.status !== 'awaiting_approval'
+      ) {
+        lifecycleFail('invalid-precondition', 'secret input approval binding mismatch')
+      }
+    }
     const approveRuleRow = evidenceRuleRow(ctx, input.runId, waitOperationId, input.expectedInputRevision)
     if (storedEvidenceRule(approveRuleRow) === undefined) lifecycleFail('invalid-precondition', 'evidence rule is invalid')
     const persistedDigest = typeof operation.args_digest === 'string' ? operation.args_digest : undefined
@@ -2444,6 +2787,237 @@ function resolveWait(ctx: LifecycleTxContext, input: ResolveWaitInput): ResolveW
     ...(operationStatus !== undefined ? { operationStatus } : {}),
     ...(approvalBinding !== undefined ? { approval: approvalBinding } : {}),
   }
+}
+
+function parseOrdinaryReceiptSecretPaths(raw: unknown): string[] {
+  if (raw === null || raw === undefined) return []
+  if (typeof raw !== 'string') lifecycleFail('storage-failure', 'secret field metadata is invalid')
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch {
+    lifecycleFail('storage-failure', 'secret field metadata is invalid')
+  }
+  if (!Array.isArray(parsed) || parsed.some((item) => typeof item !== 'string' || item.length === 0)) {
+    lifecycleFail('storage-failure', 'secret field metadata is invalid')
+  }
+  return [...new Set(parsed as string[])]
+}
+
+function validateOrdinaryReceiptInputShape(value: unknown): LifecycleOrdinaryReceiptInput {
+  if (!isPlainRecord(value)) lifecycleFail('storage-failure', 'ordinary receipt input is invalid')
+  const keys = Object.keys(value)
+  if (keys.length !== 2 || keys[0] !== 'v' || keys[1] !== 'valuesRedacted') {
+    lifecycleFail('storage-failure', 'ordinary receipt input is invalid')
+  }
+  if (value.v !== ORDINARY_RECEIPT_INPUT_VERSION) lifecycleFail('storage-failure', 'ordinary receipt input is invalid')
+  if (!isPlainRecord(value.valuesRedacted)) lifecycleFail('storage-failure', 'ordinary receipt input is invalid')
+  if (Buffer.byteLength(JSON.stringify(value), 'utf8') > ORDINARY_RECEIPT_INPUT_MAX_BYTES) {
+    lifecycleFail('storage-failure', 'ordinary receipt input is invalid')
+  }
+  return { v: ORDINARY_RECEIPT_INPUT_VERSION, valuesRedacted: value.valuesRedacted }
+}
+
+function captureOrdinaryReceiptInput(
+  codec: LifecycleOrdinaryReceiptCodec,
+  input: LifecycleOrdinaryReceiptCaptureInput
+): LifecycleOrdinaryReceiptInput | undefined {
+  let captured: unknown
+  try {
+    captured = codec.captureSubmission(input)
+  } catch {
+    lifecycleFail('storage-failure', 'ordinary receipt input is invalid')
+  }
+  if (captured === undefined) return undefined
+  return validateOrdinaryReceiptInputShape(captured)
+}
+
+function ordinaryReceiptMetadataForCall(ctx: LifecycleTxContext, runId: string, actorId: string, operation: DbRow): string | null {
+  const codec = ctx.ordinaryReceiptCodec
+  if (codec === undefined) return null
+  if (textOf(operation, 'run_id') !== runId || textOf(operation, 'actor_id') !== actorId) {
+    lifecycleFail('storage-failure', 'ordinary receipt operation binding is invalid')
+  }
+  const operationId = textOf(operation, 'id')
+  const finalInputVersion = numberOf(operation, 'input_version')
+  if (!Number.isSafeInteger(finalInputVersion) || finalInputVersion < 1) {
+    lifecycleFail('storage-failure', 'ordinary receipt metadata is invalid')
+  }
+  const receiptRows = ctx.db
+    .prepare(
+      `SELECT r.command_id, r.target_id, r.result_json,
+              w.id AS wait_row_id, w.run_id AS wait_run_id, w.actor_id AS wait_actor_id,
+              w.operation_id AS wait_operation_id, w.kind AS wait_kind, w.status AS wait_status,
+              w.input_version AS wait_input_version
+       FROM runtime_lifecycle_receipts r
+       LEFT JOIN runtime_waits w ON w.id = r.target_id AND w.run_id = r.run_id
+       WHERE r.run_id = ? AND r.kind = 'wait.input'
+       ORDER BY r.committed_at ASC, r.command_id ASC`
+    )
+    .all(runId)
+    .map(rowOf)
+  const entries: Array<{ readonly inputRevision: number; readonly receiptInput?: LifecycleOrdinaryReceiptInput }> = []
+  const seenRevisions = new Set<number>()
+  const seenWaits = new Set<string>()
+  const seenSubmissions = new Set<string>()
+  for (const row of receiptRows) {
+    const rawResult = textOf(row, 'result_json')
+    const relatedWaitOperation = maybeText(row, 'wait_operation_id') === operationId
+    if (hasDuplicateJsonKeys(rawResult)) {
+      if (relatedWaitOperation) lifecycleFail('storage-failure', 'ordinary receipt binding is invalid')
+      continue
+    }
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(rawResult)
+    } catch {
+      if (relatedWaitOperation) lifecycleFail('storage-failure', 'ordinary receipt binding is invalid')
+      continue
+    }
+    const related = maybeText(row, 'wait_operation_id') === operationId
+    if (!isPlainRecord(parsed)) {
+      if (related) lifecycleFail('storage-failure', 'ordinary receipt binding is invalid')
+      continue
+    }
+    if (!related && parsed.operationId !== operationId) continue
+    const waitId = parsed.waitId
+    const submissionId = parsed.submissionId
+    const inputRevision = parsed.inputRevision
+    const operationStatus = parsed.operationStatus
+    if (
+      typeof waitId !== 'string' ||
+      waitId.length === 0 ||
+      typeof submissionId !== 'string' ||
+      submissionId.length === 0 ||
+      typeof inputRevision !== 'number' ||
+      !Number.isSafeInteger(inputRevision) ||
+      inputRevision < 1 ||
+      typeof operationStatus !== 'string' ||
+      operationStatus.length === 0 ||
+      parsed.operationId !== operationId
+    ) {
+      lifecycleFail('storage-failure', 'ordinary receipt binding is invalid')
+    }
+    if (textOf(row, 'target_id') !== waitId) lifecycleFail('storage-failure', 'ordinary receipt binding is invalid')
+    if (
+      maybeText(row, 'wait_row_id') !== waitId ||
+      maybeText(row, 'wait_run_id') !== runId ||
+      maybeText(row, 'wait_actor_id') !== actorId ||
+      maybeText(row, 'wait_operation_id') !== operationId ||
+      maybeText(row, 'wait_kind') !== 'input' ||
+      maybeText(row, 'wait_status') !== 'submitted'
+    ) {
+      lifecycleFail('storage-failure', 'ordinary receipt binding is invalid')
+    }
+    const waitInputVersion = numberOf(row, 'wait_input_version')
+    if (!Number.isSafeInteger(waitInputVersion) || waitInputVersion < 1 || waitInputVersion + 1 !== inputRevision) {
+      lifecycleFail('storage-failure', 'ordinary receipt binding is invalid')
+    }
+    const submissionRaw = ctx.db
+      .prepare(
+        `SELECT id, wait_id, operation_id, run_id, input_version, operation_status, submitted_by
+         FROM runtime_input_submissions WHERE id = ?`
+      )
+      .get(submissionId)
+    if (submissionRaw === undefined) lifecycleFail('storage-failure', 'ordinary receipt binding is invalid')
+    const submission = rowOf(submissionRaw)
+    if (
+      textOf(submission, 'id') !== submissionId ||
+      textOf(submission, 'wait_id') !== waitId ||
+      textOf(submission, 'operation_id') !== operationId ||
+      textOf(submission, 'run_id') !== runId ||
+      numberOf(submission, 'input_version') !== waitInputVersion ||
+      textOf(submission, 'operation_status') !== operationStatus ||
+      textOf(submission, 'submitted_by') !== actorId
+    ) {
+      lifecycleFail('storage-failure', 'ordinary receipt binding is invalid')
+    }
+    if (seenRevisions.has(inputRevision) || seenWaits.has(waitId) || seenSubmissions.has(submissionId)) {
+      lifecycleFail('storage-failure', 'ordinary receipt chain conflict')
+    }
+    if (inputRevision < 2 || inputRevision > finalInputVersion) {
+      lifecycleFail('storage-failure', 'ordinary receipt chain conflict')
+    }
+    seenRevisions.add(inputRevision)
+    seenWaits.add(waitId)
+    seenSubmissions.add(submissionId)
+    if (Object.prototype.hasOwnProperty.call(parsed, 'receiptInput')) {
+      entries.push({ inputRevision, receiptInput: validateOrdinaryReceiptInputShape(parsed.receiptInput) })
+    } else {
+      entries.push({ inputRevision })
+    }
+  }
+  if (entries.length === 0) return null
+  entries.sort((left, right) => left.inputRevision - right.inputRevision)
+  if (entries[entries.length - 1]!.inputRevision !== finalInputVersion) return null
+  if (entries.length !== finalInputVersion - 1) return null
+  for (let index = 0; index < entries.length; index += 1) {
+    if (entries[index]!.inputRevision !== index + 2) return null
+  }
+  if (entries.some((entry) => entry.receiptInput === undefined)) return null
+  const approvals = ctx.db
+    .prepare('SELECT wait_id, input_revision, run_id, operation_id FROM runtime_lifecycle_approvals WHERE run_id = ? AND operation_id = ?')
+    .all(runId, operationId)
+    .map(rowOf)
+  for (const approval of approvals) {
+    const approvalRevision = numberOf(approval, 'input_revision')
+    if (
+      textOf(approval, 'run_id') !== runId ||
+      textOf(approval, 'operation_id') !== operationId ||
+      !Number.isSafeInteger(approvalRevision) ||
+      approvalRevision < 1 ||
+      approvalRevision > finalInputVersion
+    ) {
+      lifecycleFail('storage-failure', 'ordinary receipt approval binding is invalid')
+    }
+  }
+  const dispatches = ctx.db
+    .prepare(
+      'SELECT dispatch_id, approval_wait_id, input_revision, run_id, operation_id FROM runtime_lifecycle_dispatches WHERE run_id = ? AND operation_id = ?'
+    )
+    .all(runId, operationId)
+    .map(rowOf)
+  if (dispatches.length > 1) lifecycleFail('storage-failure', 'ordinary receipt dispatch binding is invalid')
+  if (dispatches.length === 0) {
+    if (approvals.length > 0) lifecycleFail('storage-failure', 'ordinary receipt approval binding is invalid')
+  } else {
+    const dispatch = dispatches[0]!
+    if (
+      textOf(dispatch, 'run_id') !== runId ||
+      textOf(dispatch, 'operation_id') !== operationId ||
+      numberOf(dispatch, 'input_revision') !== finalInputVersion
+    ) {
+      lifecycleFail('storage-failure', 'ordinary receipt dispatch binding is invalid')
+    }
+    const approvalWaitId = textOf(dispatch, 'approval_wait_id')
+    const matchedApproval = approvals.find((approval) => textOf(approval, 'wait_id') === approvalWaitId)
+    if (matchedApproval === undefined || numberOf(matchedApproval, 'input_revision') !== finalInputVersion) {
+      lifecycleFail('storage-failure', 'ordinary receipt dispatch binding is invalid')
+    }
+    const currentApprovals = approvals.filter((approval) => numberOf(approval, 'input_revision') === finalInputVersion)
+    if (currentApprovals.length !== 1 || textOf(currentApprovals[0]!, 'wait_id') !== approvalWaitId) {
+      lifecycleFail('storage-failure', 'ordinary receipt approval binding is invalid')
+    }
+  }
+  let metadata: unknown
+  try {
+    metadata = codec.formatMetadata({
+      operationId,
+      inputVersion: finalInputVersion,
+      secretFieldPaths: parseOrdinaryReceiptSecretPaths(operation.secret_fields),
+      submissions: entries.map((entry) => ({
+        inputVersion: entry.inputRevision,
+        valuesRedacted: entry.receiptInput!.valuesRedacted,
+      })),
+    })
+  } catch {
+    lifecycleFail('storage-failure', 'ordinary receipt metadata is invalid')
+  }
+  if (metadata === undefined) return null
+  if (typeof metadata !== 'string' || Buffer.byteLength(metadata, 'utf8') > 4096) {
+    lifecycleFail('storage-failure', 'ordinary receipt metadata is invalid')
+  }
+  return metadata
 }
 
 function auditSource(admitted: AdmittedRun, audit: AuditFact | undefined): { source: 'subject' | 'system'; actorRef: string } {
@@ -3140,6 +3714,14 @@ function consumeWriteDispatch(ctx: LifecycleTxContext, input: ConsumeWriteDispat
   const approval = ctx.db.prepare('SELECT * FROM runtime_lifecycle_approvals WHERE wait_id = ?').get(approvalWaitId)
   if (approval === undefined) lifecycleFail('invalid-precondition', 'approval is missing')
   const approvalRow = rowOf(approval)
+  const secret = secretBindingOf(ctx, admitted, input.runId, operation, call)
+  if (
+    secret !== undefined &&
+    (secret.generation === undefined ||
+      secret.deadline !== input.approval.approvalDeadline ||
+      !currentSecretApproval(ctx, operation, input.runId, approvalWaitId))
+  )
+    lifecycleFail('invalid-precondition', 'secret input dispatch binding mismatch')
   if (
     textOf(approvalRow, 'run_id') !== input.runId ||
     textOf(approvalRow, 'operation_id') !== input.operationId ||
@@ -3378,6 +3960,20 @@ function applyAuthorizationClosure(
   return roundFact(loadRoundRow(ctx, input.runId, closure.round.roundId), input.scope, input.runId)
 }
 
+function assertSecretDispatchBinding(ctx: LifecycleTxContext, admitted: AdmittedRun, dispatch: DbRow, operation: DbRow, call: DbRow): void {
+  if (secretPathsOf(operation) === undefined) return
+  const secret = secretBindingOf(ctx, admitted, textOf(dispatch, 'run_id'), operation, call)
+  if (
+    secret?.generation === undefined ||
+    operation.run_id !== dispatch.run_id ||
+    operation.id !== dispatch.operation_id ||
+    operation.input_version !== dispatch.input_revision ||
+    operation.args_digest !== dispatch.request_digest
+  ) {
+    lifecycleFail('storage-failure', 'secret input dispatch binding mismatch')
+  }
+}
+
 function recordWriteOutcome(ctx: LifecycleTxContext, input: RecordWriteOutcomeInput): RecordWriteOutcomeResult {
   assertEpoch(input.now, 'now')
   assertRevision(input.expectedCheckpointRevision, 'expectedCheckpointRevision')
@@ -3396,6 +3992,8 @@ function recordWriteOutcome(ctx: LifecycleTxContext, input: RecordWriteOutcomeIn
   const operationId = textOf(dispatch, 'operation_id')
   const operation = rowOf(ctx.db.prepare('SELECT * FROM runtime_operations WHERE id = ?').get(operationId))
   if (operation.run_id !== runId) lifecycleFail('not-found', 'operation not found')
+  const call = findCall(ctx, runId, operationId)
+  assertSecretDispatchBinding(ctx, admitted, dispatch, operation, call)
   if (operation.outcome_kind !== null && operation.outcome_kind !== undefined) {
     if (operation.outcome_kind === 'unknown' && input.outcome.conclusion !== 'unknown') {
       // late determination is allowed below
@@ -3436,7 +4034,6 @@ function recordWriteOutcome(ctx: LifecycleTxContext, input: RecordWriteOutcomeIn
     output: { text: resultText, isError: conclusion !== 'succeeded', truncated: false },
     at: input.now,
   })
-  const call = findCall(ctx, runId, operationId)
   if (call.conclusion !== null && call.conclusion !== undefined && call.conclusion !== 'unknown') {
     lifecycleFail('conflict', 'call already has a determinate result')
   }
@@ -3525,7 +4122,7 @@ function claimVerificationAttempt(
   if (dispatchRow === undefined) lifecycleFail('not-found', 'dispatch not found')
   const dispatch = rowOf(dispatchRow)
   const runId = textOf(dispatch, 'run_id')
-  loadAdmittedRun(ctx.db, input.scope, runId)
+  const admitted = loadAdmittedRun(ctx.db, input.scope, runId)
   if (textOf(dispatch, 'operation_id') !== input.operationId) lifecycleFail('invalid-precondition', 'dispatch operation mismatch')
   if (textOf(dispatch, 'capability_revision') !== input.capabilityRevision) lifecycleFail('invalid-precondition', 'capability revision mismatch')
   if (numberOf(dispatch, 'max_attempts') !== input.maxAttempts) lifecycleFail('invalid-precondition', 'attempt budget mismatch')
@@ -3554,6 +4151,7 @@ function claimVerificationAttempt(
     lifecycleFail('invalid-precondition', 'call already has a determinate conclusion')
   }
   const operation = rowOf(ctx.db.prepare('SELECT * FROM runtime_operations WHERE id = ?').get(input.operationId))
+  assertSecretDispatchBinding(ctx, admitted, dispatch, operation, call)
   if (operation.outcome_kind === 'succeeded' || operation.outcome_kind === 'failed') {
     lifecycleFail('invalid-precondition', 'operation result already determined')
   }
@@ -3813,6 +4411,7 @@ function recordVerificationEvidence(ctx: LifecycleTxContext, input: RecordVerifi
   }
   const call = findCall(ctx, runId, input.operationId)
   const operation = rowOf(ctx.db.prepare('SELECT * FROM runtime_operations WHERE id = ?').get(input.operationId))
+  assertSecretDispatchBinding(ctx, admitted, dispatch, operation, call)
   if (input.now >= epochOf(attempt.permission_valid_until)) lifecycleFail('deadline-expired', 'verification attempt expired')
   if (input.now >= numberOf(dispatch, 'verification_deadline')) lifecycleFail('deadline-expired', 'verification plan expired')
   if (call.conclusion !== null && call.conclusion !== undefined && call.conclusion !== 'unknown') {
@@ -4305,12 +4904,14 @@ function commitTurn(ctx: LifecycleTxContext, input: CommitTurnInput): CommitTurn
       toolText = '该调用未执行。'
       toolIsError = 1
     }
+    const userSuppliedInputs =
+      conclusion === 'succeeded' || conclusion === 'failed' ? ordinaryReceiptMetadataForCall(ctx, input.runId, admitted.actorId, operation) : null
     ctx.db
       .prepare(
         `INSERT INTO runtime_session_entries
           (id, conversation_id, actor_id, seq, kind, created_at, run_id, tool_operation_id, tool_status,
-           tool_text, tool_truncated, tool_is_error, tool_code)
-         VALUES (?, ?, ?, ?, 'tool_result', ?, ?, ?, ?, ?, ?, ?, ?)`
+           tool_text, tool_truncated, tool_is_error, tool_code, tool_user_supplied_inputs)
+         VALUES (?, ?, ?, ?, 'tool_result', ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         `entry_${randomUUID()}`,
@@ -4324,7 +4925,8 @@ function commitTurn(ctx: LifecycleTxContext, input: CommitTurnInput): CommitTurn
         toolText,
         toolTruncated,
         toolIsError,
-        toolCode
+        toolCode,
+        userSuppliedInputs
       )
     const entryIdRow = ctx.db
       .prepare('SELECT id FROM runtime_session_entries WHERE run_id = ? AND tool_operation_id = ? AND kind = ?')
@@ -5652,6 +6254,109 @@ function contextNonEmptyText(value: unknown, message: string): string {
   return value
 }
 
+function validateContextBoundedJson(value: unknown, state: { nodes: number }, depth: number): void {
+  state.nodes += 1
+  if (state.nodes > 4096 || depth > 32) contextStorageFail('invalid tool user-supplied inputs metadata')
+  if (value === null || typeof value === 'string' || typeof value === 'boolean') return
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) contextStorageFail('invalid tool user-supplied inputs metadata')
+    return
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      state.nodes += 1
+      validateContextBoundedJson(item, state, depth + 1)
+    }
+    return
+  }
+  if (isPlainRecord(value)) {
+    for (const key of Object.keys(value)) {
+      state.nodes += 1
+      validateContextBoundedJson(value[key], state, depth + 1)
+    }
+    return
+  }
+  contextStorageFail('invalid tool user-supplied inputs metadata')
+}
+
+function validateContextToolUserSuppliedInputs(raw: string): string {
+  const message = 'invalid tool user-supplied inputs metadata'
+  if (Buffer.byteLength(raw, 'utf8') > 4096) contextStorageFail(message)
+  if (hasDuplicateJsonKeys(raw)) contextStorageFail(message)
+  const parsed = parseContextJson(raw, message)
+  if (!isPlainRecord(parsed)) contextStorageFail(message)
+  const keys = Object.keys(parsed)
+  const normal = keys.length === 4 && keys[0] === 'via' && keys[1] === 'inputVersion' && keys[2] === 'fields' && keys[3] === 'truncated'
+  const skeleton =
+    keys.length === 7 &&
+    keys[0] === 'via' &&
+    keys[1] === 'inputVersion' &&
+    keys[2] === 'fields' &&
+    keys[3] === 'truncated' &&
+    keys[4] === 'fieldsComplete' &&
+    keys[5] === 'fieldPathsTruncated' &&
+    keys[6] === 'omittedFieldCount'
+  if (!normal && !skeleton) contextStorageFail(message)
+  if (parsed.via !== 'lodestar_wait_form') contextStorageFail(message)
+  if (typeof parsed.inputVersion !== 'number' || !Number.isSafeInteger(parsed.inputVersion) || parsed.inputVersion < 1) {
+    contextStorageFail(message)
+  }
+  if (typeof parsed.truncated !== 'boolean') contextStorageFail(message)
+  if (!Array.isArray(parsed.fields)) contextStorageFail(message)
+  if (skeleton) {
+    if (
+      parsed.fields.length !== 0 ||
+      parsed.truncated !== true ||
+      parsed.fieldsComplete !== false ||
+      parsed.fieldPathsTruncated !== true ||
+      typeof parsed.omittedFieldCount !== 'number' ||
+      !Number.isSafeInteger(parsed.omittedFieldCount) ||
+      parsed.omittedFieldCount < 1 ||
+      parsed.omittedFieldCount > 256
+    ) {
+      contextStorageFail(message)
+    }
+    return raw
+  }
+  if (parsed.fields.length < 1 || parsed.fields.length > 256) contextStorageFail(message)
+  const seenPaths = new Set<string>()
+  for (const field of parsed.fields) {
+    if (!isPlainRecord(field)) contextStorageFail(message)
+    const fieldKeys = Object.keys(field)
+    const masked = fieldKeys.length === 3 && fieldKeys[0] === 'path' && fieldKeys[1] === 'masked' && fieldKeys[2] === 'value'
+    const plain = fieldKeys.length === 2 && fieldKeys[0] === 'path' && fieldKeys[1] === 'value'
+    if (!masked && !plain) contextStorageFail(message)
+    if (typeof field.path !== 'string' || field.path.length === 0 || seenPaths.has(field.path)) contextStorageFail(message)
+    seenPaths.add(field.path)
+    if (masked) {
+      if (field.masked !== true || field.value !== '***') contextStorageFail(message)
+    } else {
+      if (field.value === '***') contextStorageFail(message)
+      validateContextBoundedJson(field.value, { nodes: 0 }, 0)
+    }
+  }
+  return raw
+}
+
+function contextToolUserSuppliedInputs(row: DbRow): string | undefined {
+  const raw = row.tool_user_supplied_inputs
+  if (raw === null || raw === undefined) return undefined
+  if (
+    typeof raw !== 'string' ||
+    textOf(row, 'kind') !== 'tool_result' ||
+    maybeText(row, 'tool_code') === 'OPERATION_OUTCOME_UNKNOWN' ||
+    !['succeeded', 'failed', 'rejected', 'expired', 'cancelled'].includes(textOf(row, 'tool_status'))
+  ) {
+    return undefined
+  }
+  try {
+    return validateContextToolUserSuppliedInputs(raw)
+  } catch {
+    // Historical or malformed metadata is conservatively omitted; the formal business result stays intact.
+    return undefined
+  }
+}
+
 function loadContextConversationRuns(db: DatabaseSync, input: ModelContextBodyInput): ContextRunInfo[] {
   return db
     .prepare(
@@ -6642,22 +7347,26 @@ export function readModelContextBodyImpl(ctx: LifecycleTxContext, input: ModelCo
       }
       return false
     })
-  const entries = rows.map((row) => ({
-    id: textOf(row, 'id'),
-    seq: numberOf(row, 'seq'),
-    kind: textOf(row, 'kind'),
-    createdAt: textOf(row, 'created_at'),
-    ...(typeof row.run_id === 'string' ? { runId: row.run_id } : {}),
-    ...(typeof row.user_text === 'string' ? { userText: redactContextText(row.user_text) } : {}),
-    ...(typeof row.assistant_text === 'string' ? { assistantText: redactContextText(row.assistant_text) } : {}),
-    ...(typeof row.assistant_tool_calls === 'string' ? { assistantToolCalls: redactContextJson(row.assistant_tool_calls) } : {}),
-    ...(typeof row.tool_operation_id === 'string' ? { toolOperationId: row.tool_operation_id } : {}),
-    ...(typeof row.tool_status === 'string' ? { toolStatus: row.tool_status } : {}),
-    ...(typeof row.tool_text === 'string' ? { toolText: redactContextText(row.tool_text) } : {}),
-    ...(typeof row.tool_truncated === 'number' ? { toolTruncated: row.tool_truncated } : {}),
-    ...(typeof row.tool_is_error === 'number' ? { toolIsError: row.tool_is_error } : {}),
-    ...(typeof row.tool_code === 'string' ? { toolCode: row.tool_code } : {}),
-  }))
+  const entries = rows.map((row) => {
+    const toolUserSuppliedInputs = contextToolUserSuppliedInputs(row)
+    return {
+      id: textOf(row, 'id'),
+      seq: numberOf(row, 'seq'),
+      kind: textOf(row, 'kind'),
+      createdAt: textOf(row, 'created_at'),
+      ...(typeof row.run_id === 'string' ? { runId: row.run_id } : {}),
+      ...(typeof row.user_text === 'string' ? { userText: redactContextText(row.user_text) } : {}),
+      ...(typeof row.assistant_text === 'string' ? { assistantText: redactContextText(row.assistant_text) } : {}),
+      ...(typeof row.assistant_tool_calls === 'string' ? { assistantToolCalls: redactContextJson(row.assistant_tool_calls) } : {}),
+      ...(typeof row.tool_operation_id === 'string' ? { toolOperationId: row.tool_operation_id } : {}),
+      ...(typeof row.tool_status === 'string' ? { toolStatus: row.tool_status } : {}),
+      ...(typeof row.tool_text === 'string' ? { toolText: redactContextText(row.tool_text) } : {}),
+      ...(typeof row.tool_truncated === 'number' ? { toolTruncated: row.tool_truncated } : {}),
+      ...(typeof row.tool_is_error === 'number' ? { toolIsError: row.tool_is_error } : {}),
+      ...(typeof row.tool_code === 'string' ? { toolCode: row.tool_code } : {}),
+      ...(toolUserSuppliedInputs === undefined ? {} : { toolUserSuppliedInputs }),
+    }
+  })
   const throughSequence = entries.length === 0 ? 0 : entries[entries.length - 1]!.seq
   const body: ModelContextBody = {
     runId: input.runId,
@@ -6877,7 +7586,7 @@ export function readLifecycleRunStateImpl(ctx: LifecycleTxContext, input: { read
       `SELECT c.batch_id, c.ordinal, c.tool_call_id, c.operation_id, c.capability_ref, c.capability_revision,
               c.binding_revision, c.conclusion, c.result_ref,
               o.tool_name, o.tool_kind, o.risk_level, o.input_version, o.args_summary, o.args_digest,
-              o.execution_args, o.status AS operation_status,
+              o.execution_args, o.secret_fields, o.id, o.current_wait_id, o.decision_id, o.decision_actor_id, o.status AS operation_status,
               a.wait_id AS approval_wait_id, a.confirmed_by AS approval_confirmed_by, a.action AS approval_action,
               a.target AS approval_target, a.input_digest AS approval_input_digest,
               a.capability_revision AS approval_capability_revision, a.binding_revision AS approval_binding_revision,
@@ -6895,8 +7604,18 @@ export function readLifecycleRunStateImpl(ctx: LifecycleTxContext, input: { read
        FROM runtime_lifecycle_calls c
        JOIN runtime_operations o ON o.id = c.operation_id
        JOIN runtime_lifecycle_batches b ON b.run_id = c.run_id AND b.batch_id = c.batch_id
-       LEFT JOIN runtime_lifecycle_approvals a ON a.run_id = c.run_id AND a.operation_id = c.operation_id
-       LEFT JOIN runtime_lifecycle_dispatches d ON d.run_id = c.run_id AND d.operation_id = c.operation_id
+        LEFT JOIN runtime_lifecycle_dispatches d ON d.run_id = c.run_id AND d.operation_id = c.operation_id
+        LEFT JOIN runtime_decisions dec ON o.secret_fields IS NOT NULL AND dec.id = o.decision_id AND dec.action = 'approve'
+          AND dec.run_id = c.run_id AND dec.operation_id = c.operation_id AND dec.input_version = o.input_version
+          AND dec.actor_id = o.decision_actor_id
+        LEFT JOIN runtime_waits aw ON aw.id = dec.wait_id AND aw.decision_id = dec.id AND aw.kind = 'approval'
+          AND aw.status = 'approved' AND aw.run_id = c.run_id AND aw.operation_id = c.operation_id
+          AND aw.input_version = o.input_version AND aw.actor_id = o.actor_id
+        LEFT JOIN runtime_lifecycle_approvals a ON a.run_id = c.run_id AND a.operation_id = c.operation_id AND (
+          (d.dispatch_id IS NOT NULL AND a.wait_id = d.approval_wait_id AND a.input_revision = d.input_revision)
+          OR (d.dispatch_id IS NULL AND (o.secret_fields IS NULL OR (o.status = 'ready' AND o.current_wait_id IS NULL
+            AND a.wait_id = aw.id AND a.confirmed_by = dec.actor_id AND a.input_revision = o.input_version)))
+        )
        LEFT JOIN runtime_lifecycle_evidence_rules er
          ON er.run_id = c.run_id AND er.operation_id = c.operation_id AND er.input_revision = o.input_version
        WHERE c.run_id = ? AND b.ordinal = (SELECT MAX(ordinal) FROM runtime_lifecycle_batches WHERE run_id = ?)
@@ -6914,52 +7633,60 @@ export function readLifecycleRunStateImpl(ctx: LifecycleTxContext, input: { read
        WHERE run_id = ? ORDER BY ordinal DESC LIMIT 1`
     )
     .get(input.runId)
-  const calls = callRows.map((row) => ({
-    batchId: textOf(row, 'batch_id'),
-    ordinal: numberOf(row, 'ordinal'),
-    toolCallId: textOf(row, 'tool_call_id'),
-    operationId: textOf(row, 'operation_id'),
-    toolName: textOf(row, 'tool_name'),
-    toolKind: textOf(row, 'tool_kind'),
-    riskLevel: typeof row.risk_level === 'string' ? row.risk_level : null,
-    inputRevision: numberOf(row, 'input_version'),
-    ...(typeof row.args_summary === 'string' ? { argsSummary: row.args_summary } : {}),
-    ...(typeof row.args_digest === 'string' ? { argsDigest: row.args_digest } : {}),
-    ...(typeof row.execution_args === 'string' ? { executionArgs: row.execution_args } : {}),
-    capabilityRef: textOf(row, 'capability_ref'),
-    capabilityRevision: textOf(row, 'capability_revision'),
-    bindingRevision: textOf(row, 'binding_revision'),
-    ...(row.evidence_rule_kind === 'operation-result' || row.evidence_rule_kind === 'bound-read'
-      ? {
-          evidenceRule: {
-            kind: row.evidence_rule_kind as 'operation-result' | 'bound-read',
-            ...(typeof row.evidence_read_capability_ref === 'string' ? { readCapabilityRef: row.evidence_read_capability_ref as never } : {}),
-          },
-        }
-      : {}),
-    ...(typeof row.conclusion === 'string' ? { conclusion: row.conclusion as LifecycleRunState['calls'][number]['conclusion'] & string } : {}),
-    ...(typeof row.result_ref === 'string' ? { resultRef: row.result_ref } : {}),
-    operationStatus: textOf(row, 'operation_status'),
-    ...(typeof row.approval_wait_id === 'string'
-      ? {
-          approval: {
-            confirmedBy: textOf(row, 'approval_confirmed_by'),
-            action: textOf(row, 'approval_action'),
-            target: textOf(row, 'approval_target'),
-            normalizedInputDigest: textOf(row, 'approval_input_digest') as ApprovalBinding['normalizedInputDigest'],
-            capabilityRevision: textOf(row, 'approval_capability_revision') as ApprovalBinding['capabilityRevision'],
-            bindingRevision: textOf(row, 'approval_binding_revision'),
-            semantics: textOf(row, 'approval_semantics') as ApprovalBinding['semantics'],
-            confirmedAt: epochOf(row.approval_confirmed_at),
-            approvalDeadline: numberOf(row, 'approval_deadline'),
-            waitId: textOf(row, 'approval_wait_id'),
-            inputRevision: numberOf(row, 'approval_input_revision'),
-          } as ApprovalBinding,
-        }
-      : {}),
-    ...(typeof row.dispatch_id === 'string' ? { dispatchId: row.dispatch_id as LifecycleRunState['calls'][number]['dispatchId'] & string } : {}),
-    ...(Number(row.verified_late ?? 0) === 1 ? { verifiedLate: true } : {}),
-  }))
+  const calls = callRows.map((row) => {
+    const secret = secretBindingOf(ctx, admitted, input.runId, row, row)
+    return {
+      ...(secret === undefined
+        ? {}
+        : {
+            secretInput: { paths: secret.paths, generation: secret.generation, deadline: secret.deadline },
+          }),
+      batchId: textOf(row, 'batch_id'),
+      ordinal: numberOf(row, 'ordinal'),
+      toolCallId: textOf(row, 'tool_call_id'),
+      operationId: textOf(row, 'operation_id'),
+      toolName: textOf(row, 'tool_name'),
+      toolKind: textOf(row, 'tool_kind'),
+      riskLevel: typeof row.risk_level === 'string' ? row.risk_level : null,
+      inputRevision: numberOf(row, 'input_version'),
+      ...(typeof row.args_summary === 'string' ? { argsSummary: row.args_summary } : {}),
+      ...(typeof row.args_digest === 'string' ? { argsDigest: row.args_digest } : {}),
+      ...(typeof row.execution_args === 'string' ? { executionArgs: row.execution_args } : {}),
+      capabilityRef: textOf(row, 'capability_ref'),
+      capabilityRevision: textOf(row, 'capability_revision'),
+      bindingRevision: textOf(row, 'binding_revision'),
+      ...(row.evidence_rule_kind === 'operation-result' || row.evidence_rule_kind === 'bound-read'
+        ? {
+            evidenceRule: {
+              kind: row.evidence_rule_kind as 'operation-result' | 'bound-read',
+              ...(typeof row.evidence_read_capability_ref === 'string' ? { readCapabilityRef: row.evidence_read_capability_ref as never } : {}),
+            },
+          }
+        : {}),
+      ...(typeof row.conclusion === 'string' ? { conclusion: row.conclusion as LifecycleRunState['calls'][number]['conclusion'] & string } : {}),
+      ...(typeof row.result_ref === 'string' ? { resultRef: row.result_ref } : {}),
+      operationStatus: textOf(row, 'operation_status'),
+      ...(typeof row.approval_wait_id === 'string'
+        ? {
+            approval: {
+              confirmedBy: textOf(row, 'approval_confirmed_by'),
+              action: textOf(row, 'approval_action'),
+              target: textOf(row, 'approval_target'),
+              normalizedInputDigest: textOf(row, 'approval_input_digest') as ApprovalBinding['normalizedInputDigest'],
+              capabilityRevision: textOf(row, 'approval_capability_revision') as ApprovalBinding['capabilityRevision'],
+              bindingRevision: textOf(row, 'approval_binding_revision'),
+              semantics: textOf(row, 'approval_semantics') as ApprovalBinding['semantics'],
+              confirmedAt: epochOf(row.approval_confirmed_at),
+              approvalDeadline: numberOf(row, 'approval_deadline'),
+              waitId: textOf(row, 'approval_wait_id'),
+              inputRevision: numberOf(row, 'approval_input_revision'),
+            } as ApprovalBinding,
+          }
+        : {}),
+      ...(typeof row.dispatch_id === 'string' ? { dispatchId: row.dispatch_id as LifecycleRunState['calls'][number]['dispatchId'] & string } : {}),
+      ...(Number(row.verified_late ?? 0) === 1 ? { verifiedLate: true } : {}),
+    }
+  })
   return {
     scope: input.scope,
     runId: input.runId,

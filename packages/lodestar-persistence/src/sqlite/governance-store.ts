@@ -44,7 +44,7 @@ import type {
 import { ENTRY_VISIBLE_FIELDS, OP_COLS, RUN_COLS, WAIT_COLS } from './rows.js'
 import { PersistenceError, SqliteSessionBase, type EventsCommittedListener } from './transactions.js'
 import type { PersistenceFailure, PersistenceResult } from '@eosway/lodestar-control/persistence'
-import { createLifecycleTransactions, publicAuthorizationPayload } from './lifecycle-transactions.js'
+import { createLifecycleTransactions, publicAuthorizationPayload, type LifecycleOrdinaryReceiptCodec } from './lifecycle-transactions.js'
 
 type Listener = (lastEventSeq: number) => void
 const PERSISTED_EVENT_TYPES = new Set([
@@ -190,7 +190,15 @@ export class GovernanceSqliteStore implements GovernedSqliteStore {
   #closed = false
   readonly #listeners = new Map<string, Set<StoredListener>>()
 
-  constructor(db: DatabaseSync, close: () => void, options: { readonly onEventsCommitted?: EventsCommittedListener; readonly lifecycle?: boolean } = {}) {
+  constructor(
+    db: DatabaseSync,
+    close: () => void,
+    options: {
+      readonly onEventsCommitted?: EventsCommittedListener
+      readonly lifecycle?: boolean
+      readonly ordinaryReceiptCodec?: LifecycleOrdinaryReceiptCodec
+    } = {}
+  ) {
     this.#db = db
     this.#lifecycleMode = options.lifecycle === true
     this.#session = new SqliteSessionBase(
@@ -236,6 +244,7 @@ export class GovernanceSqliteStore implements GovernedSqliteStore {
         db: this.#db,
         session: this.#session,
         healthy: () => this.#healthy(),
+        ...(options.ordinaryReceiptCodec === undefined ? {} : { ordinaryReceiptCodec: options.ordinaryReceiptCodec }),
       })
     }
   }

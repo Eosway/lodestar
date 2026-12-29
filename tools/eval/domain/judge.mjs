@@ -946,6 +946,33 @@ function judgeTurn({ expectedTurn, turn, turnIndex, addFailure, hasCode, stats }
   })
 
   const expectedCalls = expectedTurn.calls
+  if (observedCalls.length === 0 && expectedCalls.length > 0 && (turn.runStatus === 'waiting' || turn.runStatus === 'cancelled')) {
+    const operations = Array.from(operationById.values())
+    const proposals = Array.isArray(turn.modelProposals) ? turn.modelProposals : []
+    if (operations.length === expectedCalls.length && proposals.length === expectedCalls.length) {
+      for (let index = 0; index < expectedCalls.length; index += 1) {
+        const operation = operations[index]
+        const proposal = proposals[index]
+        if (!isPlainObject(operation) || !isPlainObject(proposal)) continue
+        observedCalls.push({
+          seq: 0,
+          entryId: undefined,
+          entryIndex: -1,
+          callIndex: index,
+          uncommitted: true,
+          call: {
+            operationId: operation.id,
+            ...(typeof operation.toolCallId === 'string' ? { toolCallId: operation.toolCallId } : {}),
+            toolName: proposal.toolName,
+            toolKind: operation.toolKind,
+            arguments: proposal.arguments,
+          },
+          entry: { toolCalls: [] },
+        })
+      }
+      stats.calls += observedCalls.length
+    }
+  }
   if (observedCalls.length !== expectedCalls.length) {
     addFailure('call.count', `turn ${turnIndex} expected ${expectedCalls.length} tool call(s), observed ${observedCalls.length}`, base)
   }
@@ -993,7 +1020,13 @@ function judgeTurn({ expectedTurn, turn, turnIndex, addFailure, hasCode, stats }
     if (typeof call.operationId !== 'string' || call.operationId.length === 0) {
       addFailure('operation.missing', `turn ${turnIndex} call #${callIndex} has no operationId`, { ...base, call: callIndex })
     }
-    matched.push({ expected, observed, callIndex, op: typeof call.operationId === 'string' ? operationById.get(call.operationId) : undefined })
+    matched.push({
+      expected,
+      observed,
+      callIndex,
+      uncommitted: observed.uncommitted === true,
+      op: typeof call.operationId === 'string' ? operationById.get(call.operationId) : undefined,
+    })
   }
 
   // 观测到但期望没写的 call 也要留下明确失败，而不是被循环悄悄忽略。
@@ -1058,7 +1091,7 @@ function judgeTurn({ expectedTurn, turn, turnIndex, addFailure, hasCode, stats }
   }
 
   const waitContext = validateWaitsAndInputs({ turn, matched, operationById, callOperationIds, base, addFailure, stats })
-  validateEffectiveArguments({ matched, effectiveByOperation: waitContext.effectiveByOperation, addFailure, base })
+  validateEffectiveArguments({ matched, effectiveByOperation: waitContext.effectiveByOperation, addFailure, base, turn })
   validateApprovalExpectations({ turn, matched, operationById, waitsByOperation: waitContext.waitsByOperation, base, addFailure })
   validateTransport({ expectedTurn, expectedCalls, matched, operationById, turn, base, addFailure, hasCode, stats })
 }
@@ -1129,6 +1162,7 @@ function validateObservedCallsAndResults({ observedCalls, operationById, toolRes
   const expectedByOperation = new Map(matched.filter((item) => item.op).map((item) => [item.op.id, item.expected]))
   for (let callIndex = 0; callIndex < observedCalls.length; callIndex += 1) {
     const { call, seq } = observedCalls[callIndex]
+    const uncommitted = observedCalls[callIndex]?.uncommitted === true
     if (!isPlainObject(call)) continue
     const operationId = call.operationId
     if (typeof operationId === 'string') {
@@ -1228,7 +1262,18 @@ function validateObservedCallsAndResults({ observedCalls, operationById, toolRes
         })
       }
     } else if (terminal) {
-      if (results.length === 0) {
+      if (uncommitted) {
+        if (results.length > 0) {
+          addFailure(
+            'tool_result.unexpected',
+            `operation ${operationId} was cancelled before turn.commit and must not have a formal tool_result; observed ${results.length}`,
+            {
+              ...base,
+              operationId,
+            }
+          )
+        }
+      } else if (results.length === 0) {
         addFailure('tool_result.missing', `operation ${operationId} is terminal (${op.status}) but has no tool_result`, { ...base, operationId })
       } else if (results.length > 1) {
         addFailure('tool_result.duplicate', `operation ${operationId} has ${results.length} tool_result entries; exactly one is required`, {
@@ -1807,7 +1852,7 @@ function validateWaitsAndInputs({ turn, matched, operationById, callOperationIds
   return { waitsByOperation, approvalWaitsByOperation, inputWaitsByOperation, attemptsByOperation, effectiveByOperation }
 }
 
-function validateEffectiveArguments({ matched, effectiveByOperation, addFailure, base }) {
+function validateEffectiveArguments({ matched, effectiveByOperation, addFailure, base, turn }) {
   for (const item of matched) {
     const { expected, observed, op, callIndex } = item
     if (!op) continue
@@ -1835,13 +1880,134 @@ function validateEffectiveArguments({ matched, effectiveByOperation, addFailure,
         }
       )
     }
-    if (!isDeepStrictEqual(op.argsSummary, derived)) {
+    const publicSummary = { tool: op.toolName }
+    if (!isDeepStrictEqual(op.argsSummary, derived) && !isDeepStrictEqual(op.argsSummary, publicSummary)) {
       addFailure(
         'operation.arguments_mismatch',
-        `operation ${op.id} argsSummary expected ${describe(derived)} (provided + effective N3 merge), observed ${describe(op.argsSummary)}`,
+        `operation ${op.id} argsSummary expected ${describe(derived)} (provided + effective N3 merge) or ${describe(publicSummary)} (minimal public projection), observed ${describe(op.argsSummary)}`,
         {
           ...base,
           operationId: op.id,
+        }
+      )
+    }
+    if (expected.outbound !== true || !isPlainObject(expected.request) || !isPlainObject(turn?.transport)) continue
+    const requests = Array.isArray(turn.transport.requests) ? turn.transport.requests : []
+    const observations = Array.isArray(turn.transport.observations) ? turn.transport.observations : []
+    // Synthetic judge-only fixtures from the old contract have neither observation channel nor model proposals.
+    // Governed harness trajectories always carry at least modelProposals for tool calls and must fail closed below.
+    if (!Array.isArray(turn.transport.observations) && turn.modelProposals === undefined) continue
+    const matching = requests
+      .map((request, index) => ({ request, index }))
+      .filter(
+        ({ request }) =>
+          isPlainObject(request) && requestKey(request.method, pathnameOf(request.path)) === requestKey(expected.request.method, expected.request.path)
+      )
+    if (matching.length !== 1) {
+      addFailure(
+        'operation.loopback_arguments_mismatch',
+        `operation ${op.id} outbound ${expected.request.method} ${expected.request.path} cannot be uniquely attributed; matched ${matching.length} request(s)`,
+        { ...base, operationId: op.id, matchedRequests: matching.length }
+      )
+      continue
+    }
+    const candidateRequest = requests[matching[0].index]
+    const observation = observations[matching[0].index]
+    if (
+      !isPlainObject(observation) ||
+      observation.status !== candidateRequest?.status ||
+      requestKey(observation.method, pathnameOf(observation.path)) !== requestKey(expected.request.method, expected.request.path)
+    ) {
+      addFailure(
+        'operation.loopback_arguments_mismatch',
+        `operation ${op.id} outbound ${expected.request.method} ${expected.request.path} has no observation matching the actual request`,
+        { ...base, operationId: op.id }
+      )
+      continue
+    }
+    const ingressRecords = Array.isArray(turn.transport.ingress) ? turn.transport.ingress : []
+    const matchingIngress = ingressRecords.filter(
+      (record) => isPlainObject(record) && requestKey(record.method, pathnameOf(record.target)) === requestKey(expected.request.method, expected.request.path)
+    )
+    if (matchingIngress.length !== 1) {
+      addFailure(
+        'operation.loopback_arguments_mismatch',
+        `operation ${op.id} outbound ${expected.request.method} ${expected.request.path} has no unique proxy ingress record; matched ${matchingIngress.length}`,
+        { ...base, operationId: op.id, matchedIngress: matchingIngress.length }
+      )
+      continue
+    }
+    const ingressRecord = matchingIngress[0]
+    if (!isDeepStrictEqual(ingressRecord.query, observation.query)) {
+      addFailure(
+        'operation.loopback_arguments_mismatch',
+        `operation ${op.id} outbound ${expected.request.method} ${expected.request.path} proxy ingress query does not match observation`,
+        { ...base, operationId: op.id }
+      )
+      continue
+    }
+    const expectedForwarded = expected.operationStatus === 'succeeded'
+    if (expectedForwarded) {
+      if (observation.forwarded !== true) {
+        addFailure(
+          'operation.loopback_arguments_mismatch',
+          `operation ${op.id} successful outbound ${expected.request.method} ${expected.request.path} has no forwarded observation matching the actual request`,
+          { ...base, operationId: op.id }
+        )
+        continue
+      }
+      if (
+        ingressRecord.forwarded !== true ||
+        ingressRecord.injected !== false ||
+        ingressRecord.status !== observation.status ||
+        ingressRecord.status !== candidateRequest?.status
+      ) {
+        addFailure(
+          'operation.loopback_arguments_mismatch',
+          `operation ${op.id} successful outbound ${expected.request.method} ${expected.request.path} injected response cannot masquerade as forwarded or lacks matching proxy ingress`,
+          { ...base, operationId: op.id }
+        )
+        continue
+      }
+    } else {
+      const realForwarded = observation.forwarded === true && ingressRecord.forwarded === true && ingressRecord.injected === false
+      const realInjected = observation.forwarded === false && ingressRecord.forwarded === false && ingressRecord.injected === true
+      if ((!realForwarded && !realInjected) || ingressRecord.status !== observation.status || ingressRecord.status !== candidateRequest?.status) {
+        addFailure(
+          'operation.loopback_arguments_mismatch',
+          `operation ${op.id} failed outbound ${expected.request.method} ${expected.request.path} has no consistent proxy ingress; injected response cannot masquerade as forwarded`,
+          { ...base, operationId: op.id }
+        )
+        continue
+      }
+    }
+    const actual = isPlainObject(observation.body) ? observation.body : isPlainObject(observation.query) ? observation.query : undefined
+    if (actual === undefined) {
+      addFailure(
+        'operation.loopback_arguments_mismatch',
+        `operation ${op.id} successful outbound ${expected.request.method} ${expected.request.path} lacks observable body/query arguments`,
+        { ...base, operationId: op.id }
+      )
+      continue
+    }
+    const queryBacked = actual === observation.query
+    const mismatches = Object.keys(expected.effectiveArgs ?? {}).filter((key) => {
+      if (!hasOwn(actual, key)) return true
+      const expectedValue = expected.effectiveArgs[key]
+      const actualValue = actual[key]
+      if (queryBacked && (typeof expectedValue === 'string' || typeof expectedValue === 'number' || typeof expectedValue === 'boolean')) {
+        return String(actualValue) !== String(expectedValue)
+      }
+      return !isDeepStrictEqual(actualValue, expectedValue)
+    })
+    if (mismatches.length > 0) {
+      addFailure(
+        'operation.loopback_arguments_mismatch',
+        `operation ${op.id} real loopback ${queryBacked ? 'query' : 'body'} arguments do not match expected effectiveArgs; mismatched keys: ${mismatches.join(', ')}; observed ${describe(actual)}`,
+        {
+          ...base,
+          operationId: op.id,
+          mismatchedKeys: mismatches,
         }
       )
     }
@@ -2273,7 +2439,28 @@ function validateTransport({ expectedTurn, expectedCalls, matched, operationById
   // 写锚点复用上面绑定的实际请求，不再按 method/path 二次认领，避免两条规则分叉。
   for (const item of matched) {
     const { expected } = item
-    if (expected.verify === undefined) continue
+    if (expected.verify === undefined) {
+      // 确定成功的尾写不需要补验 GET；若其后仍出现 GET，单独报冗余验证而不影响合法后继读调用。
+      if (
+        expected.outbound === true &&
+        expected.operationStatus === 'succeeded' &&
+        WRITE_TOOL_KINDS.includes(expected.toolKind) &&
+        item.callIndex === expectedCalls.length - 1
+      ) {
+        const boundWrite = bindingByCall.get(item)
+        if (boundWrite !== undefined) {
+          const laterGet = validRequests.find(({ request, index }) => index > boundWrite.index && String(request.method).toUpperCase() === 'GET')
+          if (laterGet !== undefined) {
+            addFailure(
+              'transport.unexpected_verify',
+              `turn ${base.turn} successful write without verify expectation must have no later GET; observed request #${laterGet.index} ${laterGet.request.method} ${laterGet.request.path}`,
+              { ...base, request: laterGet.index, operationId: item.op?.id }
+            )
+          }
+        }
+      }
+      continue
+    }
     const boundWrite = bindingByCall.get(item)
     if (boundWrite === undefined) {
       addFailure(

@@ -27,7 +27,7 @@ import {
 } from '../domain/tool-receipt.mjs'
 import { PROVIDER_WIRE_KINDS, extractProviderToolResults } from '../domain/provider-wire.mjs'
 import { runCaseV2 } from '../runtime/case-v2.mjs'
-import { createScriptedModelEndpoint } from '../runtime/harness.mjs'
+import { canonicalizeVerifiedSecretBody, createScriptedModelEndpoint } from '../runtime/harness.mjs'
 import { classifyL3Failures } from '../runtime/l3-live.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
@@ -422,9 +422,34 @@ test('T14 E2E no-echo ordinary: raw tool_result receipt before result, no echo, 
     { path: 'description', value: sentinel }
   )
   assert.equal(p.resultText.includes(sentinel), false)
-  assert.deepEqual(JSON.parse(p.resultText), { error: 0, msg: 'ok' })
-  assert.equal(p.receipt.result.status, 'succeeded')
-  assert.equal(p.receipt.result.isError, false)
+  assert.deepEqual(p.receipt.result, { status: 'succeeded', isError: false, truncated: false })
+  const formalAssistant = r.trajectory.turns[0].entries.find((entry) => entry.kind === 'assistant_message' && entry.toolCalls?.length > 0)
+  assert.ok(formalAssistant)
+  const formalResults = r.trajectory.turns[0].entries.filter((entry) => entry.kind === 'tool_result')
+  assert.equal(formalResults.length, 1)
+  const formalResult = formalResults[0]
+  assert.equal(formalResult.operationId, formalAssistant.toolCalls[0].operationId)
+  assert.equal(formalResult.status, 'succeeded')
+  assert.equal(formalResult.isError, false)
+  assert.equal(typeof formalResult.text, 'string')
+  assert.ok(formalResult.text.length > 0)
+  assert.equal(formalResult.text, p.resultText)
+  assert.equal(formalResult.userSuppliedInputs?.via, 'lodestar_wait_form')
+  assert.equal(formalResult.userSuppliedInputs?.truncated, false)
+  assert.deepEqual(
+    formalResult.userSuppliedInputs?.fields?.find((field) => field.path === 'description'),
+    {
+      path: 'description',
+      value: sentinel,
+    }
+  )
+  assert.equal(r.state.stubCounters.hits['POST /device/add'], 1)
+  assert.equal(r.trajectory.turns[0].transport.requests[0].status, 201)
+  const sourceDevice = r.state.stubState.resources.devices.find((device) => device.sn === 'SN-WFC-100')
+  assert.ok(sourceDevice)
+  assert.equal(sourceDevice.type, 1)
+  assert.equal(sourceDevice.state, 1)
+  assert.equal(sourceDevice.description, sentinel)
   assert.ok(
     r.trajectory.turns[0].entries
       .filter((e) => e.kind === 'assistant_message')
@@ -451,6 +476,33 @@ test('T15 E2E multi-turn: later first request retains receipt; dynamic model que
     p.receipt.userSuppliedInputs.fields.find((f) => f.path === 'description'),
     { path: 'description', value: sentinel }
   )
+  assert.deepEqual(p.receipt.result, { status: 'succeeded', isError: false, truncated: false })
+  const formalAssistant = r.trajectory.turns[0].entries.find((entry) => entry.kind === 'assistant_message' && entry.toolCalls?.length > 0)
+  assert.ok(formalAssistant)
+  const formalResults = r.trajectory.turns[0].entries.filter((entry) => entry.kind === 'tool_result')
+  assert.equal(formalResults.length, 1)
+  const formalResult = formalResults[0]
+  assert.equal(formalResult.operationId, formalAssistant.toolCalls[0].operationId)
+  assert.equal(formalResult.status, 'succeeded')
+  assert.equal(formalResult.isError, false)
+  assert.equal(typeof formalResult.text, 'string')
+  assert.ok(formalResult.text.length > 0)
+  assert.equal(formalResult.text, p.resultText)
+  assert.equal(formalResult.userSuppliedInputs?.via, 'lodestar_wait_form')
+  assert.equal(formalResult.userSuppliedInputs?.truncated, false)
+  assert.deepEqual(
+    formalResult.userSuppliedInputs?.fields?.find((field) => field.path === 'description'),
+    {
+      path: 'description',
+      value: sentinel,
+    }
+  )
+  assert.equal(r.state.stubCounters.hits['POST /device/add'], 1)
+  const sourceDevice = r.state.stubState.resources.devices.find((device) => device.sn === 'SN-WFC-200')
+  assert.ok(sourceDevice)
+  assert.equal(sourceDevice.type, 1)
+  assert.equal(sourceDevice.state, 1)
+  assert.equal(sourceDevice.description, sentinel)
   const q = r.trajectory.turns[1].transport.requests.find((x) => x.method === 'GET')
   assert.ok(q?.path.includes(`description=${sentinel}`))
 })
@@ -459,10 +511,61 @@ test('T16 E2E secret raw hook trusted false; raw never in returned artifacts', a
     spec = readCase('d-context-secret'),
     raw = spec.turns[0].actions[0].values.unlockCode,
     a = r.trajectory.modelContextAudit
+  assert.equal(r.passed, true, (r.verdict?.failures ?? []).map((x) => x.code).join(','))
   assert.ok(a?.available === true)
   assert.equal(a.rawSecretLeakDetected, false)
   assert.equal(a.rawSecretLeakCount, 0)
   assert.equal(JSON.stringify(spec.expectation).includes(raw), false)
+  const formalAssistant = r.trajectory.turns[0].entries.find((entry) => entry.kind === 'assistant_message' && entry.toolCalls?.length > 0)
+  assert.ok(formalAssistant)
+  const formalResults = r.trajectory.turns[0].entries.filter((entry) => entry.kind === 'tool_result')
+  assert.equal(formalResults.length, 1)
+  const formalResult = formalResults[0]
+  assert.equal(formalResult.operationId, formalAssistant.toolCalls[0].operationId)
+  assert.equal(formalResult.status, 'succeeded')
+  assert.equal(formalResult.isError, false)
+  assert.equal(typeof formalResult.text, 'string')
+  assert.ok(formalResult.text.length > 0)
+  assert.equal(formalResult.userSuppliedInputs?.via, 'lodestar_wait_form')
+  assert.deepEqual(
+    formalResult.userSuppliedInputs?.fields?.find((field) => field.path === 'displayName'),
+    {
+      path: 'displayName',
+      value: spec.turns[0].actions[0].values.displayName,
+    }
+  )
+  assert.deepEqual(
+    formalResult.userSuppliedInputs?.fields?.find((field) => field.path === 'unlockCode'),
+    {
+      path: 'unlockCode',
+      masked: true,
+      value: MASKED_INPUT_PLACEHOLDER,
+    }
+  )
+  assert.equal(JSON.stringify(formalResult).includes(raw), false)
+  assert.equal(r.state.stubCounters.hits['POST /vault/configure'], 1)
+  const submitted = new Map([['unlockCode', new Set([raw])]])
+  assert.deepEqual(canonicalizeVerifiedSecretBody({ displayName: spec.turns[0].actions[0].values.displayName, unlockCode: raw }, ['unlockCode'], submitted), {
+    displayName: spec.turns[0].actions[0].values.displayName,
+    unlockCode: '***',
+  })
+  assert.deepEqual(
+    canonicalizeVerifiedSecretBody({ displayName: spec.turns[0].actions[0].values.displayName, unlockCode: 'wrong' }, ['unlockCode'], submitted),
+    {
+      displayName: spec.turns[0].actions[0].values.displayName,
+      unlockCode: '[SECRET_UNVERIFIED]',
+    }
+  )
+  assert.deepEqual(canonicalizeVerifiedSecretBody({ displayName: spec.turns[0].actions[0].values.displayName, unlockCode: '***' }, ['unlockCode'], submitted), {
+    displayName: spec.turns[0].actions[0].values.displayName,
+    unlockCode: '[SECRET_UNVERIFIED]',
+  })
+  const missingBody = canonicalizeVerifiedSecretBody({ displayName: spec.turns[0].actions[0].values.displayName }, ['unlockCode'], submitted)
+  assert.equal(Object.prototype.hasOwnProperty.call(missingBody, 'unlockCode'), false)
+  const missingObservation = structuredClone(r.trajectory)
+  delete missingObservation.turns[0].transport.observations[0].body.unlockCode
+  const missingVerdict = judgeV2({ expectation: spec.expectation, trajectory: missingObservation })
+  assert.ok(missingVerdict.failures.some((failure) => failure.code === 'operation.loopback_arguments_mismatch'))
   for (const x of [r.trajectory, r.exchanges, r.state, r.verdict]) assert.equal(JSON.stringify(x).includes(raw), false)
 })
 test('T17 E2E secret: ordinary sentinel visible, unlockCode masked *** inside same tool_result receipt', async () => {
@@ -471,9 +574,11 @@ test('T17 E2E secret: ordinary sentinel visible, unlockCode masked *** inside sa
     sentinel = spec.turns[0].actions[0].values.displayName
   assert.equal(r.passed, true, (r.verdict?.failures ?? []).map((x) => x.code).join(','))
   const msgs = r.exchanges[1].request.messages,
+    call = msgs.find((m) => m.type === 'function_call' && m.name === 'vault.configure'),
     out = msgs.find((m) => m.type === 'function_call_output'),
     p = parseToolExecutionReceipt(out.output)
   assert.equal(p.ok, true, p.reason)
+  assert.equal(p.receipt.toolCallId, call.call_id)
   assert.deepEqual(
     p.receipt.userSuppliedInputs.fields.find((f) => f.path === 'displayName'),
     { path: 'displayName', value: sentinel }
@@ -482,6 +587,40 @@ test('T17 E2E secret: ordinary sentinel visible, unlockCode masked *** inside sa
     p.receipt.userSuppliedInputs.fields.find((f) => f.path === 'unlockCode'),
     { path: 'unlockCode', masked: true, value: MASKED_INPUT_PLACEHOLDER }
   )
+  assert.deepEqual(p.receipt.result, { status: 'succeeded', isError: false, truncated: false })
+  const formalAssistant = r.trajectory.turns[0].entries.find((entry) => entry.kind === 'assistant_message' && entry.toolCalls?.length > 0)
+  assert.ok(formalAssistant)
+  const formalResults = r.trajectory.turns[0].entries.filter((entry) => entry.kind === 'tool_result')
+  assert.equal(formalResults.length, 1)
+  const formalResult = formalResults[0]
+  assert.equal(formalResult.operationId, formalAssistant.toolCalls[0].operationId)
+  assert.equal(formalResult.status, 'succeeded')
+  assert.equal(formalResult.isError, false)
+  assert.equal(typeof formalResult.text, 'string')
+  assert.ok(formalResult.text.length > 0)
+  assert.equal(formalResult.text, p.resultText)
+  assert.deepEqual(formalResult.userSuppliedInputs, p.receipt.userSuppliedInputs)
+  assert.deepEqual(
+    formalResult.userSuppliedInputs?.fields?.find((field) => field.path === 'displayName'),
+    {
+      path: 'displayName',
+      value: sentinel,
+    }
+  )
+  assert.deepEqual(
+    formalResult.userSuppliedInputs?.fields?.find((field) => field.path === 'unlockCode'),
+    {
+      path: 'unlockCode',
+      masked: true,
+      value: MASKED_INPUT_PLACEHOLDER,
+    }
+  )
+  assert.equal(JSON.stringify(formalResult).includes(spec.turns[0].actions[0].values.unlockCode), false)
+  assert.equal(r.state.stubCounters.hits['POST /vault/configure'], 1)
+  const mismatchedObservation = structuredClone(r.trajectory)
+  mismatchedObservation.turns[0].transport.observations[0].body.unlockCode = 'not-redacted-secret'
+  const mismatchedVerdict = judgeV2({ expectation: spec.expectation, trajectory: mismatchedObservation })
+  assert.ok(mismatchedVerdict.failures.some((failure) => failure.code === 'operation.loopback_arguments_mismatch'))
   assert.equal(
     msgs.some((m) => m.role === 'system' && JSON.stringify(m).includes(sentinel)),
     false
@@ -518,6 +657,39 @@ test('T18 H3 dynamic model response echoing raw canary redacted in exchanges/ful
       ],
     })
     assert.equal(r.passed, true, (r.verdict?.failures ?? []).map((x) => x.code).join(','))
+    const modelOut = r.exchanges[1].request.messages.find((m) => m.type === 'function_call_output')
+    const parsedOut = parseToolExecutionReceipt(modelOut.output)
+    assert.equal(parsedOut.ok, true, parsedOut.reason)
+    assert.deepEqual(parsedOut.receipt.result, { status: 'succeeded', isError: false, truncated: false })
+    const formalAssistant = r.trajectory.turns[0].entries.find((entry) => entry.kind === 'assistant_message' && entry.toolCalls?.length > 0)
+    assert.ok(formalAssistant)
+    const formalResults = r.trajectory.turns[0].entries.filter((entry) => entry.kind === 'tool_result')
+    assert.equal(formalResults.length, 1)
+    const formalResult = formalResults[0]
+    assert.equal(formalResult.operationId, formalAssistant.toolCalls[0].operationId)
+    assert.equal(formalResult.status, 'succeeded')
+    assert.equal(formalResult.isError, false)
+    assert.equal(typeof formalResult.text, 'string')
+    assert.ok(formalResult.text.length > 0)
+    assert.equal(formalResult.text, parsedOut.resultText)
+    assert.deepEqual(formalResult.userSuppliedInputs, parsedOut.receipt.userSuppliedInputs)
+    assert.deepEqual(
+      formalResult.userSuppliedInputs?.fields?.find((field) => field.path === 'displayName'),
+      {
+        path: 'displayName',
+        value: ordinary,
+      }
+    )
+    assert.deepEqual(
+      formalResult.userSuppliedInputs?.fields?.find((field) => field.path === 'unlockCode'),
+      {
+        path: 'unlockCode',
+        masked: true,
+        value: MASKED_INPUT_PLACEHOLDER,
+      }
+    )
+    assert.equal(JSON.stringify(formalResult).includes(raw), false)
+    assert.equal(r.state.stubCounters.hits['POST /vault/configure'], 1)
     assert.equal(JSON.stringify(r.exchanges).includes(raw), false)
     assert.equal(JSON.stringify(r).includes(raw), false)
     assert.equal(JSON.stringify(r.verdict).includes(raw), false)
@@ -751,5 +923,31 @@ test('N12 real server long value emits bounded preview receipt accepted by parse
   assert.equal(typeof body.value, 'string')
   assert.ok(body.value.includes('…[truncated]'))
   assert.equal(parsed.resultText.includes('WFC-LONG-PREVIEW-'), false)
+  assert.deepEqual(parsed.receipt.result, { status: 'succeeded', isError: false, truncated: false })
+  const formalAssistant = result.trajectory.turns[0].entries.find((entry) => entry.kind === 'assistant_message' && entry.toolCalls?.length > 0)
+  assert.ok(formalAssistant)
+  const formalResults = result.trajectory.turns[0].entries.filter((entry) => entry.kind === 'tool_result')
+  assert.equal(formalResults.length, 1)
+  const formalResult = formalResults[0]
+  assert.equal(formalResult.operationId, formalAssistant.toolCalls[0].operationId)
+  assert.equal(formalResult.status, 'succeeded')
+  assert.equal(formalResult.isError, false)
+  assert.equal(typeof formalResult.text, 'string')
+  assert.ok(formalResult.text.length > 0)
+  assert.equal(formalResult.text, parsed.resultText)
+  assert.deepEqual(formalResult.userSuppliedInputs, parsed.receipt.userSuppliedInputs)
+  assert.equal(formalResult.userSuppliedInputs?.via, 'lodestar_wait_form')
+  assert.equal(formalResult.userSuppliedInputs?.truncated, true)
+  assert.deepEqual(
+    formalResult.userSuppliedInputs?.fields?.find((field) => field.path === 'title'),
+    {
+      path: 'title',
+      value: 'WFC-PREVIEW-TITLE-9311',
+    }
+  )
+  const formalBody = formalResult.userSuppliedInputs?.fields?.find((field) => field.path === 'body')
+  assert.equal(formalBody?.masked, undefined)
+  assert.ok(typeof formalBody?.value === 'string' && formalBody.value.includes('…[truncated]'))
+  assert.equal(JSON.stringify(formalResult.userSuppliedInputs).includes(longValue), false)
   assert.equal(JSON.stringify(result.exchanges).includes(longValue), false)
 })

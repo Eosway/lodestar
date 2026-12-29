@@ -11,6 +11,7 @@ import type { LifecyclePersistence } from '../persistence.js'
 import type { AuthorityPort, BoundReadPort, CapabilityResolver, ClockPort, ConfirmedWritePort, OutboundPermissionBinding } from '../ports.js'
 import { authorizeFullProof } from '../authorization.js'
 import { localDigest, localId } from '../lifecycle.js'
+import type { SecretInputPort } from './secret-input.js'
 import { provableEvidenceRule, sameEvidenceRule } from './preparation.js'
 import type { TrustedResourceRequest } from '../resource-access.js'
 
@@ -147,6 +148,7 @@ export async function executeLifecycleCalls(input: {
   readonly owner?: import('../facts.js').ExecutionOwner
   readonly expectedCheckpointRevision?: number
   readonly confirmedWrite?: ConfirmedWritePort
+  readonly secretInputs?: SecretInputPort
   readonly boundRead?: BoundReadPort
   readonly resolver?: CapabilityResolver
   readonly capsetRef?: string
@@ -389,7 +391,39 @@ export async function executeLifecycleCalls(input: {
     const attemptId = `attempt_${call.operationId}_1`
     const parsedArguments = call.executionArgs !== undefined ? (JSON.parse(call.executionArgs) as Record<string, unknown>) : {}
 
+    const secret = call.secretInput
+    const secretIdentity =
+      secret?.generation === undefined
+        ? undefined
+        : {
+            scope: input.ctx.scope,
+            runId: input.runId,
+            operationId: call.operationId,
+            inputRevision: call.inputRevision,
+            generation: secret.generation,
+            paths: secret.paths,
+          }
+    if (secret !== undefined && (approval === undefined || secretIdentity === undefined || !input.secretInputs?.has(secretIdentity))) break
     if (approval !== undefined) {
+      if (secretIdentity !== undefined && input.secretInputs !== undefined) {
+        try {
+          if (
+            input.lifecycle.digestSecretInput?.(
+              {
+                ...secretIdentity,
+                action: approval.action,
+                target: approval.target,
+                capabilityRevision: call.capabilityRevision,
+                bindingRevision: call.bindingRevision,
+              },
+              parsedArguments
+            ) !== call.argsDigest
+          )
+            break
+        } catch {
+          break
+        }
+      }
       if (input.confirmedWrite === undefined) break
       if (aborted()) break
       const originalRule = pendingEvidenceRule(call)
@@ -444,7 +478,12 @@ export async function executeLifecycleCalls(input: {
         await markDeferred()
         return { executed, notExecuted, unknown, executedOperationIds: executedIds, deferred: true }
       }
+      let secretPin: ReturnType<SecretInputPort['pin']>
       try {
+        if (secretIdentity !== undefined) {
+          secretPin = input.secretInputs?.pin(secretIdentity, attemptId)
+          if (secretPin?.current() !== true) break
+        }
         const dispatchAt = input.clock.now()
         if (input.deadline !== undefined && dispatchAt >= input.deadline) break
         if (dispatchAt >= approval.approvalDeadline) break
@@ -485,7 +524,7 @@ export async function executeLifecycleCalls(input: {
           (input.deadline !== undefined && input.clock.now() >= input.deadline) ||
           (input.checkCurrent !== undefined && !(await input.checkCurrent()))
         if (aborted()) return { executed, notExecuted, unknown, executedOperationIds: executedIds }
-        if (currentAfterConsume) {
+        if (currentAfterConsume || (secretIdentity !== undefined && secretPin?.current() !== true)) {
           await settleUnknownDispatch(consumed.value.dispatch.dispatchId)
           continue
         }
@@ -556,6 +595,7 @@ export async function executeLifecycleCalls(input: {
         checkpoint = settled.value.progress.checkpointRevision
         continue
       } finally {
+        secretPin?.release()
         writeBinding?.release()
       }
     }

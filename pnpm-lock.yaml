@@ -477,6 +477,9 @@ importers:
       '@eosway/lodestar-capset':
         specifier: workspace:*
         version: link:../../packages/lodestar-capset
+      '@eosway/lodestar-persistence':
+        specifier: workspace:*
+        version: link:../../packages/lodestar-persistence
       '@eosway/lodestar-runtime':
         specifier: workspace:*
         version: link:../../packages/lodestar-runtime

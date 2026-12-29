@@ -764,3 +764,127 @@ export function validateToolUserSuppliedInputs(value: unknown): value is ToolUse
     return false
   }
 }
+
+const ORDINARY_RECEIPT_INPUT_VERSION = 1 as const
+const ORDINARY_RECEIPT_INPUT_MAX_BYTES = 16 * 1024
+
+export interface GovernedOrdinaryReceiptCaptureInput {
+  readonly operationId: string
+  readonly waitId: string
+  readonly inputRevision: number
+  readonly fields: readonly unknown[]
+  readonly secretFieldPaths: readonly string[]
+  readonly values: Readonly<Record<string, unknown>>
+}
+
+export interface GovernedOrdinaryReceiptFormatInput {
+  readonly operationId: string
+  readonly inputVersion: number
+  readonly secretFieldPaths: readonly string[]
+  readonly submissions: readonly { readonly inputVersion: number; readonly valuesRedacted: unknown }[]
+}
+
+export interface GovernedOrdinaryReceiptCodec {
+  captureSubmission(input: GovernedOrdinaryReceiptCaptureInput): { readonly v: 1; readonly valuesRedacted: Readonly<Record<string, unknown>> } | undefined
+  formatMetadata(input: GovernedOrdinaryReceiptFormatInput): string | undefined
+}
+
+function boundedOrdinaryWrapper(): { readonly v: 1; readonly valuesRedacted: Readonly<Record<string, unknown>> } {
+  return { v: ORDINARY_RECEIPT_INPUT_VERSION, valuesRedacted: { truncated: true, preview: '' } }
+}
+
+function normalizeOrdinarySecretPaths(secretFieldPaths: readonly string[]): string[] {
+  if (!Array.isArray(secretFieldPaths)) throw invalidInput()
+  const normalized: string[] = []
+  for (const rawPath of secretFieldPaths) {
+    if (typeof rawPath !== 'string' || rawPath.length === 0) throw invalidInput()
+    const path = normalizePath(rawPath)
+    if (!normalized.includes(path)) normalized.push(path)
+  }
+  return normalized
+}
+
+/**
+ * Server-internal ordinary receipt codec. It only accepts already-validated top-level projected
+ * ordinary values, masks trusted sensitive paths without reading/copying their original values,
+ * and delegates final canonical formatting to the unchanged formatter above.
+ */
+export function createGovernedOrdinaryReceiptCodec(): GovernedOrdinaryReceiptCodec {
+  return {
+    captureSubmission(input) {
+      if (!isRecord(input)) throw invalidInput()
+      if (typeof input.operationId !== 'string' || input.operationId.length === 0) throw invalidInput()
+      if (typeof input.waitId !== 'string' || input.waitId.length === 0) throw invalidInput()
+      if (typeof input.inputRevision !== 'number' || !Number.isInteger(input.inputRevision) || input.inputRevision < 2) throw invalidInput()
+      if (!Array.isArray(input.fields)) throw invalidInput()
+      if (input.fields.length === 0) return undefined
+      if (input.fields.length > MAX_TOOL_USER_SUPPLIED_INPUTS_FIELDS) throw invalidInput()
+      const projected = new Map<string, { readonly secret: boolean }>()
+      for (const rawField of input.fields) {
+        if (!isRecord(rawField)) throw invalidInput()
+        const path = rawField.path
+        if (typeof path !== 'string' || path.length === 0 || path.includes('.') || path.startsWith('_')) throw invalidInput()
+        if (projected.has(path)) throw invalidInput()
+        if (rawField.secret !== undefined && typeof rawField.secret !== 'boolean') throw invalidInput()
+        const schema = rawField.schema
+        const schemaSecret =
+          isRecord(schema) && (schema.secret === true || schema.writeOnly === true || schema.format === 'password' || schema['x-secret'] === true)
+        projected.set(path, { secret: rawField.secret === true || schemaSecret })
+      }
+      if (!isRecord(input.values)) throw invalidInput()
+      const normalizedSecretPaths = normalizeOrdinarySecretPaths(input.secretFieldPaths)
+      const valuesRedacted: Record<string, unknown> = {}
+      const cloneState = { nodes: 0 }
+      for (const key in input.values) {
+        if (!isOwnEnumerable(input.values as Record<string, unknown>, key)) continue
+        if (typeof key !== 'string' || key.length === 0) throw invalidInput()
+        const projectedField = projected.get(key)
+        const trustedSecretPath = projectedField?.secret === true || isSensitivePath(key, normalizedSecretPaths)
+        if (projectedField === undefined) {
+          if (!trustedSecretPath || input.values[key] !== '***') throw invalidInput()
+          defineOwn(valuesRedacted, key, '***')
+          continue
+        }
+        if (trustedSecretPath) {
+          defineOwn(valuesRedacted, key, '***')
+          continue
+        }
+        const value = input.values[key]
+        if (value === '***') {
+          defineOwn(valuesRedacted, key, '***')
+          continue
+        }
+        let cloned: unknown
+        try {
+          cloned = cloneBoundedJson(value, cloneState, 0)
+        } catch (error) {
+          if (error instanceof BoundExceeded) return boundedOrdinaryWrapper()
+          throw invalidInput()
+        }
+        const staticScan = staticRedactionScan(cloned, { nodes: 0, depth: 0 })
+        if (staticScan.changed) {
+          defineOwn(valuesRedacted, key, '***')
+          continue
+        }
+        defineOwn(valuesRedacted, key, cloned)
+      }
+      const fragment = { v: ORDINARY_RECEIPT_INPUT_VERSION, valuesRedacted }
+      if (Buffer.byteLength(JSON.stringify(fragment), 'utf8') > ORDINARY_RECEIPT_INPUT_MAX_BYTES) {
+        return boundedOrdinaryWrapper()
+      }
+      return fragment
+    },
+    formatMetadata(input) {
+      if (!isRecord(input) || !Array.isArray(input.submissions)) throw invalidInput()
+      const receipt = formatToolUserSuppliedInputs({
+        operationId: input.operationId as string,
+        inputVersion: input.inputVersion as number,
+        secretFieldPaths: normalizeOrdinarySecretPaths(input.secretFieldPaths as readonly string[]),
+        submissions: input.submissions as readonly ToolReceiptInputSubmission[],
+      })
+      if (receipt === undefined) return undefined
+      if (!validateToolUserSuppliedInputs(receipt)) throw invalidInput()
+      return serializeToolUserSuppliedInputs(receipt)
+    },
+  }
+}

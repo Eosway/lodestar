@@ -32,6 +32,12 @@ export interface LifecycleToolDefinition {
   readonly capabilityRevision: CapabilityRevision
   readonly bindingRevision: string
   readonly parameters: Readonly<Record<string, unknown>>
+  readonly secretInput?: {
+    readonly paths: readonly string[]
+    readonly fields: readonly Readonly<Record<string, unknown>>[]
+    readonly validate: (ordinary: Readonly<Record<string, unknown>>, values: Readonly<Record<string, string>>) => boolean
+  }
+  readonly modelParameters?: Readonly<Record<string, unknown>>
   readonly target?: string
   readonly inputFields?: readonly string[]
   readonly confirmation?: boolean
@@ -232,6 +238,7 @@ export async function prepareProposalCalls(input: {
   const seen = new Set<string>()
   const calls: PreparedCall[] = []
   let initialWait: LifecycleWaitSpec | undefined
+  let preparedSecretInput = false
   for (let index = 0; index < input.proposal.length; index += 1) {
     const proposed = input.proposal[index]!
     if (
@@ -246,10 +253,16 @@ export async function prepareProposalCalls(input: {
     seen.add(proposed.toolCallId)
     const definition = definitions.get(proposed.toolName)
     if (definition === undefined) return { ok: false, reason: 'invalid-proposal' }
+    if (definition.secretInput !== undefined) {
+      if (preparedSecretInput || definition.secretInput.paths.some((key) => Object.hasOwn(proposed.arguments, key))) {
+        return { ok: false, reason: 'invalid-proposal' }
+      }
+      preparedSecretInput = true
+    }
     const check = definition.checkInput?.(proposed.arguments)
     if (
       check?.kind === 'invalid' ||
-      (check?.kind === 'missing' && check.form.missing.some(forbiddenInputKey)) ||
+      (check?.kind === 'missing' && check.form.missing.some((key) => forbiddenInputKey(key) && definition.secretInput?.paths.includes(key) !== true)) ||
       !validateArguments(definition.parameters, proposed.arguments, check?.kind === 'missing')
     ) {
       return { ok: false, reason: 'invalid-proposal' }
@@ -347,6 +360,7 @@ export async function prepareProposalCalls(input: {
       argsSummary: JSON.stringify({ tool: definition.toolName }),
       argsDigest,
       executionArgs: JSON.stringify(proposed.arguments),
+      ...(definition.secretInput === undefined ? {} : { secretInputPaths: definition.secretInput.paths }),
       capabilityRef: validated.capabilityRef,
       capabilityRevision: validated.revision as CapabilityRevision,
       bindingRevision: validated.bindingRevision,

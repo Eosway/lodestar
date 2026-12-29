@@ -14,6 +14,7 @@ import type {
 
 import type { ModelService } from '../model.js'
 import { createModelOutbound } from '../outbound/model.js'
+import { BASE_SYSTEM_PROMPT } from '../prompt.js'
 import {
   buildModelRequestPayload,
   canonicalJsonV1,
@@ -47,7 +48,11 @@ export type {
 } from './lifecycle-model-common.js'
 
 /** P02-45 normal governed path: one persistent Pi instance with control-owned turn commits. */
-export function createPersistentPiModelExecution(options: LifecycleRealModelExecutionOptions): LifecycleModelExecutionPort & {
+export function createPersistentPiModelExecution(
+  options: LifecycleRealModelExecutionOptions & {
+    readonly redactFormSecret?: (input: { readonly scope: TrustedScope; readonly runId: string }, text: string) => string
+  }
+): LifecycleModelExecutionPort & {
   stopSession(input: { readonly scope: TrustedScope; readonly runId: RunId }): Promise<void>
 } {
   const preparedStates = new WeakMap<object, PersistentPreparedState>()
@@ -245,7 +250,13 @@ export function createPersistentPiModelExecution(options: LifecycleRealModelExec
     } else if (turn.stopReason === 'length') {
       handoff = { kind: 'stopped', reason: 'model-length' }
     } else if (turn.stopReason === 'stop' || turn.stopReason === 'toolUse') {
-      if (turn.assistant.toolCalls.length > 0 && !turn.toolCallsHandedOff) {
+      const redact = (text: string) => options.redactFormSecret?.({ scope: request.scope, runId: request.runId }, text) ?? text
+      const containsSecret = (value: unknown): boolean => {
+        if (typeof value === 'string') return redact(value) !== value
+        if (value === null || typeof value !== 'object') return false
+        return Object.entries(value).some(([key, item]) => redact(key) !== key || containsSecret(item))
+      }
+      if ((turn.assistant.toolCalls.length > 0 && !turn.toolCallsHandedOff) || containsSecret(turn.assistant.toolCalls)) {
         handoff = { kind: 'stopped', reason: 'invalid-proposal' }
       } else {
         const calls = turn.assistant.toolCalls.map((call) => ({
@@ -255,7 +266,7 @@ export function createPersistentPiModelExecution(options: LifecycleRealModelExec
         }))
         handoff = {
           kind: 'proposal',
-          assistant: { entryId: `entry_${randomUUID()}`, text: turn.assistant.text, calls },
+          assistant: { entryId: `entry_${randomUUID()}`, text: redact(turn.assistant.text), calls },
           attemptId: request.attemptId,
         }
       }
@@ -462,10 +473,10 @@ export function createPersistentPiModelExecution(options: LifecycleRealModelExec
       name: definition.toolName,
       kind: definition.toolKind as never,
       description: definition.toolName,
-      parameters: definition.parameters,
+      parameters: definition.modelParameters ?? definition.parameters,
     }))
     const projection = projectSessionEntries(entries, {
-      systemSections: [],
+      systemSections: [{ id: 'base', order: 0, content: BASE_SYSTEM_PROMPT }],
       toolLoadout,
       budget: { maxContextBytes: options.maxContextBytes ?? 256 * 1024 },
       model: { model: modelInfo.id, provider: modelInfo.provider, api: modelInfo.api },

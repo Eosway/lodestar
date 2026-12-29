@@ -14659,3 +14659,669 @@ describe('A04-4 D4-1 no-round transaction validation', () => {
     reopened.close()
   })
 })
+
+describe('governed ordinary receipt persistence', () => {
+  type OrdinaryReceiptCodec = NonNullable<NonNullable<Parameters<typeof openLifecycleGovernedSqliteStore>[1]>['ordinaryReceiptCodec']>
+  type CaptureInput = Parameters<OrdinaryReceiptCodec['captureSubmission']>[0]
+  type FormatInput = Parameters<OrdinaryReceiptCodec['formatMetadata']>[0]
+  type OrdinaryConclusion = 'succeeded' | 'failed' | 'unknown' | 'not-executed'
+
+  interface ProjectedOrdinarySetup {
+    readonly prefix: string
+    readonly runId: string
+    readonly conversationId: string
+    readonly operationId: string
+    readonly waitId: string
+    readonly batchId: string
+    readonly assistantEntryId: string
+    readonly toolCallId: string
+  }
+
+  function makeReceiptCodec() {
+    const captureInputs: CaptureInput[] = []
+    const formatInputs: FormatInput[] = []
+    const codec: OrdinaryReceiptCodec = {
+      captureSubmission(input) {
+        captureInputs.push(input)
+        return { v: 1, valuesRedacted: { ...input.values } }
+      },
+      formatMetadata(input) {
+        formatInputs.push(input)
+        const merged: Record<string, unknown> = {}
+        for (const submission of input.submissions) {
+          for (const [path, value] of Object.entries(submission.valuesRedacted as Record<string, unknown>)) merged[path] = value
+        }
+        const fields = Object.keys(merged)
+          .sort()
+          .map((path) => (merged[path] === '***' ? { path, masked: true as const, value: '***' as const } : { path, value: merged[path] }))
+        return JSON.stringify({ via: 'lodestar_wait_form', inputVersion: input.inputVersion, fields, truncated: false })
+      },
+    }
+    return { codec, captureInputs, formatInputs }
+  }
+
+  function readConversationId(path: string, runId: string): string {
+    const db = new DatabaseSync(path, { readOnly: true })
+    try {
+      const row = db.prepare('SELECT conversation_id FROM runtime_governance_run_admissions WHERE run_id = ?').get(runId) as
+        { conversation_id?: unknown } | undefined
+      if (typeof row?.conversation_id !== 'string') throw new Error('missing conversation id')
+      return row.conversation_id
+    } finally {
+      db.close()
+    }
+  }
+
+  async function createProjectedOrdinarySetup(
+    store: ReturnType<typeof openLifecycleGovernedSqliteStore>,
+    path: string,
+    prefix: string
+  ): Promise<ProjectedOrdinarySetup> {
+    const lifecycle = store.lifecycle!
+    const runId = await admit(store, `cmd_admit_${prefix}`)
+    const claimed = await lifecycle.claimRun({
+      scope,
+      commandId: `cmd_claim_${prefix}` as never,
+      runId: runId as never,
+      expectedCheckpointRevision: 1,
+      owner,
+      now: 2_000,
+    })
+    if (!claimed.ok) throw new Error(claimed.failure.message)
+    const operationId = `op_${prefix}`
+    const waitId = `wait_${prefix}`
+    const batchId = `batch_${prefix}`
+    const assistantEntryId = `entry_${prefix}`
+    const toolCallId = `call_${prefix}`
+    const planned = await lifecycle.recordBatchPlan({
+      scope,
+      commandId: `cmd_plan_${prefix}` as never,
+      runId: runId as never,
+      owner,
+      expectedCheckpointRevision: 1,
+      now: 2_001,
+      batchId,
+      assistantEntryId,
+      assistantText: `assistant ${prefix}`,
+      capsetRef: 'lifecycle',
+      plannedAt: 2_001,
+      calls: [
+        {
+          toolCallId,
+          operationId: operationId as never,
+          toolName: 'orders.read',
+          toolKind: 'business.query',
+          riskLevel: 'R1',
+          inputRevision: 1,
+          evidenceRule: { kind: 'operation-result' },
+          argsSummary: '{"tool":"orders.read"}',
+          argsDigest: 'b'.repeat(64),
+          executionArgs: JSON.stringify({ id: `order-${prefix}` }),
+          capabilityRef: 'cap.read',
+          capabilityRevision: '1' as never,
+          bindingRevision: 'binding-read',
+          actualAction: 'read',
+          actualTarget: `orders/${prefix}`,
+          wait: {
+            waitId: waitId as never,
+            operationId: operationId as never,
+            kind: 'input',
+            inputRevision: 1,
+            deadline: 30_000,
+            form: {
+              missing: ['name', 'note'],
+              fields: [
+                { path: 'name', required: true, schema: { type: 'string' } },
+                { path: 'note', required: true, schema: { type: 'string' } },
+              ],
+            },
+          },
+        },
+      ],
+      initialWait: null,
+    })
+    if (!planned.ok) throw new Error(planned.failure.message)
+    return {
+      prefix,
+      runId,
+      conversationId: readConversationId(path, runId),
+      operationId,
+      waitId,
+      batchId,
+      assistantEntryId,
+      toolCallId,
+    }
+  }
+
+  function projectedSubmitPreparation(prefix: string, values: Readonly<Record<string, string>>) {
+    const mergedJson = JSON.stringify({ id: `order-${prefix}`, _action: 'read', _target: `orders/${prefix}`, ...values })
+    return { mergedJson, preparation: submitPreparation('b'.repeat(64), mergedJson, 2_010) }
+  }
+
+  async function submitProjectedOrdinary(
+    store: ReturnType<typeof openLifecycleGovernedSqliteStore>,
+    setup: ProjectedOrdinarySetup,
+    values: Readonly<Record<string, string>>
+  ): Promise<string> {
+    const submitCommandId = `cmd_submit_${setup.prefix}`
+    const { preparation } = projectedSubmitPreparation(setup.prefix, values)
+    const submitted = await store.lifecycle!.resolveWait({
+      scope,
+      commandId: submitCommandId as never,
+      runId: setup.runId as never,
+      waitId: setup.waitId as never,
+      expectedInputRevision: 1,
+      decision: { kind: 'submit', submissionId: `sub_${setup.prefix}`, values, submittedBy: scope.subjectId },
+      submitPreparation: preparation,
+      now: 2_010,
+    })
+    if (!submitted.ok) throw new Error(submitted.failure.message)
+    expect(submitted.value.operationStatus).toBe('ready')
+    return submitCommandId
+  }
+
+  async function recordProjectedResult(
+    store: ReturnType<typeof openLifecycleGovernedSqliteStore>,
+    setup: ProjectedOrdinarySetup,
+    conclusion: OrdinaryConclusion = 'succeeded'
+  ): Promise<void> {
+    const recorded = await store.lifecycle!.recordOrdinaryResult({
+      scope,
+      commandId: `cmd_result_${setup.prefix}` as never,
+      runId: setup.runId as never,
+      owner,
+      expectedCheckpointRevision: 3,
+      nextProgress: { checkpointRevision: 4, eventSequence: 0 },
+      operationId: setup.operationId as never,
+      attemptId: `attempt_${setup.prefix}`,
+      batchId: setup.batchId as never,
+      batchAutoAllowed: true,
+      resultDigest: 'd'.repeat(64) as never,
+      conclusion,
+      resultText: `${setup.prefix} ${conclusion}`,
+      isError: conclusion !== 'succeeded',
+      truncated: false,
+      inputRevision: 2,
+      capabilityRevision: '1' as never,
+      bindingRevision: 'binding-read',
+      now: 2_020,
+    })
+    if (!recorded.ok) throw new Error(recorded.failure.message)
+  }
+
+  async function commitProjectedTurn(
+    store: ReturnType<typeof openLifecycleGovernedSqliteStore>,
+    setup: ProjectedOrdinarySetup,
+    conclusion: OrdinaryConclusion = 'succeeded'
+  ) {
+    const stateResult = await store.lifecycle!.readLifecycleRunState({ scope, runId: setup.runId as never })
+    if (!stateResult.ok) throw new Error(stateResult.failure.message)
+    const state = stateResult.value
+    const call = state.calls.find((candidate) => candidate.operationId === setup.operationId)
+    if (call === undefined) throw new Error('missing call for receipt commit')
+    const nextProgress = { checkpointRevision: state.checkpointRevision + 1, eventSequence: state.eventSequence }
+    return store.lifecycle!.commitTurn({
+      scope,
+      commandId: `cmd_commit_${setup.prefix}` as never,
+      runId: setup.runId as never,
+      owner,
+      expectedProgress: { checkpointRevision: state.checkpointRevision, eventSequence: state.eventSequence },
+      expectedCheckpointRevision: state.checkpointRevision,
+      batchId: setup.batchId as never,
+      assistant: {
+        messageId: setup.assistantEntryId,
+        toolCallIds: [setup.toolCallId],
+        contentDigest: createHash('sha256').update(`assistant ${setup.prefix}`).digest('hex') as never,
+        createdAt: 2_020,
+      },
+      results: [
+        {
+          toolCallId: setup.toolCallId,
+          operationId: setup.operationId as never,
+          resultRef: call.resultRef as never,
+          conclusion,
+          committedAt: 2_020,
+        },
+      ],
+      completion: 'tool-turn' as const,
+      nextProgress,
+      now: 2_020,
+    })
+  }
+
+  function toolResultRows(path: string, runId: string): Array<Record<string, unknown>> {
+    const db = new DatabaseSync(path, { readOnly: true })
+    try {
+      return db
+        .prepare("SELECT tool_status, tool_text, tool_code, tool_user_supplied_inputs FROM runtime_session_entries WHERE run_id = ? AND kind = 'tool_result'")
+        .all(runId) as Array<Record<string, unknown>>
+    } finally {
+      db.close()
+    }
+  }
+
+  it('commits ordinary receipt metadata and preserves historical reopen, context projection and replay', async () => {
+    const path = tempDbPath('ordinary-receipt')
+    seedLifecycle(path)
+    const fake = makeReceiptCodec()
+    let store: ReturnType<typeof openLifecycleGovernedSqliteStore> | undefined = openLifecycleGovernedSqliteStore(path, {
+      ordinaryReceiptCodec: fake.codec,
+    })
+    try {
+      const setup = await createProjectedOrdinarySetup(store, path, 'one')
+      const values = { name: 'Alpha', note: 'first' }
+      const submitCommandId = await submitProjectedOrdinary(store, setup, values)
+      const db = new DatabaseSync(path, { readOnly: true })
+      let rawReceipt: Record<string, unknown>
+      try {
+        const row = db.prepare("SELECT result_json FROM runtime_lifecycle_receipts WHERE run_id = ? AND kind = 'wait.input'").get(setup.runId) as {
+          result_json: string
+        }
+        rawReceipt = JSON.parse(row.result_json) as Record<string, unknown>
+      } finally {
+        db.close()
+      }
+      expect(rawReceipt.receiptInput).toEqual({ v: 1, valuesRedacted: values })
+      expect(fake.captureInputs).toHaveLength(1)
+      expect(fake.captureInputs[0]).toMatchObject({
+        operationId: setup.operationId,
+        waitId: setup.waitId,
+        inputRevision: 2,
+        values,
+      })
+
+      await recordProjectedResult(store, setup, 'succeeded')
+      const committed = await commitProjectedTurn(store, setup, 'succeeded')
+      if (!committed.ok) throw new Error(committed.failure.message)
+      expect(fake.formatInputs).toHaveLength(1)
+      expect(fake.formatInputs[0]).toMatchObject({
+        operationId: setup.operationId,
+        inputVersion: 2,
+        secretFieldPaths: [],
+        submissions: [{ inputVersion: 2, valuesRedacted: values }],
+      })
+      const rows = toolResultRows(path, setup.runId)
+      expect(rows).toHaveLength(1)
+      expect(rows[0]?.tool_status).toBe('succeeded')
+      expect(rows[0]?.tool_text).toBe('one succeeded')
+      expect(rows[0]?.tool_text).not.toContain('Alpha')
+      const metadata = rows[0]?.tool_user_supplied_inputs
+      expect(typeof metadata).toBe('string')
+      expect(JSON.parse(String(metadata))).toMatchObject({
+        via: 'lodestar_wait_form',
+        inputVersion: 2,
+        fields: [
+          { path: 'name', value: 'Alpha' },
+          { path: 'note', value: 'first' },
+        ],
+        truncated: false,
+      })
+      const context = await store.lifecycle!.readModelContextBody({
+        scope,
+        runId: setup.runId as never,
+        conversationId: setup.conversationId as never,
+        purpose: 'model-context',
+        owner,
+        checkpointRevision: committed.value.progress.checkpointRevision,
+        attemptId: `attempt_context_${setup.prefix}`,
+      })
+      if (!context.ok) throw new Error(context.failure.message)
+      const toolEntry = context.value.entries.find((entry) => entry.kind === 'tool_result')
+      expect(toolEntry?.toolUserSuppliedInputs).toBe(metadata)
+      const afterCommitDump = fullDbDump(path)
+
+      store.close()
+      store = undefined
+      const reopened = openLifecycleGovernedSqliteStore(path)
+      try {
+        const reopenedContext = await reopened.lifecycle!.readModelContextBody({
+          scope,
+          runId: setup.runId as never,
+          conversationId: setup.conversationId as never,
+          purpose: 'model-context',
+          owner,
+          checkpointRevision: committed.value.progress.checkpointRevision,
+          attemptId: `attempt_reopen_${setup.prefix}`,
+        })
+        if (!reopenedContext.ok) throw new Error(reopenedContext.failure.message)
+        expect(reopenedContext.value.entries.find((entry) => entry.kind === 'tool_result')?.toolUserSuppliedInputs).toBe(metadata)
+        const { preparation } = projectedSubmitPreparation(setup.prefix, values)
+        const replay = await reopened.lifecycle!.resolveWait({
+          scope,
+          commandId: submitCommandId as never,
+          runId: setup.runId as never,
+          waitId: setup.waitId as never,
+          expectedInputRevision: 1,
+          decision: { kind: 'submit', submissionId: `sub_${setup.prefix}`, values, submittedBy: scope.subjectId },
+          submitPreparation: preparation,
+          now: 2_030,
+        })
+        if (!replay.ok) throw new Error(replay.failure.message)
+        expect(replay.value.replayed).toBe(true)
+        expect(replay.value.operationStatus).toBe('ready')
+        expect(JSON.stringify(replay.value)).not.toContain('Alpha')
+        expect(fullDbDump(path)).toBe(afterCommitDump)
+      } finally {
+        reopened.close()
+      }
+    } finally {
+      store?.close()
+    }
+  })
+
+  it('keeps ordinary receipt metadata isolated per operation chain', async () => {
+    const path = tempDbPath('ordinary-receipt-isolation')
+    seedLifecycle(path)
+    const fake = makeReceiptCodec()
+    const store = openLifecycleGovernedSqliteStore(path, { ordinaryReceiptCodec: fake.codec })
+    try {
+      const first = await createProjectedOrdinarySetup(store, path, 'one')
+      await submitProjectedOrdinary(store, first, { name: 'Alpha', note: 'first' })
+      await recordProjectedResult(store, first, 'succeeded')
+      const firstCommit = await commitProjectedTurn(store, first, 'succeeded')
+      if (!firstCommit.ok) throw new Error(firstCommit.failure.message)
+
+      const second = await createProjectedOrdinarySetup(store, path, 'two')
+      await submitProjectedOrdinary(store, second, { name: 'Beta', note: 'second' })
+      await recordProjectedResult(store, second, 'failed')
+      const secondCommit = await commitProjectedTurn(store, second, 'failed')
+      if (!secondCommit.ok) throw new Error(secondCommit.failure.message)
+
+      const firstRows = toolResultRows(path, first.runId)
+      const secondRows = toolResultRows(path, second.runId)
+      expect(firstRows[0]?.tool_status).toBe('succeeded')
+      expect(secondRows[0]?.tool_status).toBe('failed')
+      expect(secondRows[0]?.tool_code).toBe('OPERATION_FAILED')
+      const firstMetadata = String(firstRows[0]?.tool_user_supplied_inputs)
+      const secondMetadata = String(secondRows[0]?.tool_user_supplied_inputs)
+      expect(firstMetadata).toContain('Alpha')
+      expect(firstMetadata).not.toContain('Beta')
+      expect(secondMetadata).toContain('Beta')
+      expect(secondMetadata).not.toContain('Alpha')
+      expect(fake.formatInputs).toHaveLength(2)
+    } finally {
+      store.close()
+    }
+  })
+
+  it('omits the ordinary receipt when an older chain is missing its receiptInput fragment', async () => {
+    const path = tempDbPath('ordinary-receipt-legacy')
+    seedLifecycle(path)
+    const oldStore = openLifecycleGovernedSqliteStore(path)
+    let setup: ProjectedOrdinarySetup
+    try {
+      setup = await createProjectedOrdinarySetup(oldStore, path, 'legacy')
+      await submitProjectedOrdinary(oldStore, setup, { name: 'Legacy', note: 'old' })
+      const db = new DatabaseSync(path, { readOnly: true })
+      try {
+        const row = db.prepare("SELECT result_json FROM runtime_lifecycle_receipts WHERE run_id = ? AND kind = 'wait.input'").get(setup.runId) as {
+          result_json: string
+        }
+        expect(JSON.parse(row.result_json)).not.toHaveProperty('receiptInput')
+      } finally {
+        db.close()
+      }
+      await recordProjectedResult(oldStore, setup, 'succeeded')
+    } finally {
+      oldStore.close()
+    }
+    const fake = makeReceiptCodec()
+    const store = openLifecycleGovernedSqliteStore(path, { ordinaryReceiptCodec: fake.codec })
+    try {
+      const committed = await commitProjectedTurn(store, setup, 'succeeded')
+      if (!committed.ok) throw new Error(committed.failure.message)
+      expect(fake.formatInputs).toHaveLength(0)
+      const rows = toolResultRows(path, setup.runId)
+      expect(rows).toHaveLength(1)
+      expect(rows[0]?.tool_status).toBe('succeeded')
+      expect(rows[0]?.tool_user_supplied_inputs).toBeNull()
+      const context = await store.lifecycle!.readModelContextBody({
+        scope,
+        runId: setup.runId as never,
+        conversationId: setup.conversationId as never,
+        purpose: 'model-context',
+        owner,
+        checkpointRevision: committed.value.progress.checkpointRevision,
+        attemptId: 'attempt_context_legacy',
+      })
+      if (!context.ok) throw new Error(context.failure.message)
+      const toolEntry = context.value.entries.find((entry) => entry.kind === 'tool_result')
+      expect(toolEntry).toBeDefined()
+      expect(Object.hasOwn(toolEntry as object, 'toolUserSuppliedInputs')).toBe(false)
+    } finally {
+      store.close()
+    }
+  })
+
+  it('rolls back projected submission atomically when receipt capture fails without leaking values', async () => {
+    const path = tempDbPath('ordinary-receipt-capture-rollback')
+    seedLifecycle(path)
+    const canary = 'RAW-CAPTURE-CANARY'
+    const canaryCodec: OrdinaryReceiptCodec = {
+      captureSubmission() {
+        throw new Error(canary)
+      },
+      formatMetadata() {
+        return undefined
+      },
+    }
+    const store = openLifecycleGovernedSqliteStore(path, { ordinaryReceiptCodec: canaryCodec })
+    try {
+      const setup = await createProjectedOrdinarySetup(store, path, 'capture')
+      const before = fullDbDump(path)
+      const { preparation } = projectedSubmitPreparation(setup.prefix, { name: 'Safe', note: canary })
+      const failed = await store.lifecycle!.resolveWait({
+        scope,
+        commandId: `cmd_submit_${setup.prefix}` as never,
+        runId: setup.runId as never,
+        waitId: setup.waitId as never,
+        expectedInputRevision: 1,
+        decision: { kind: 'submit', submissionId: `sub_${setup.prefix}`, values: { name: 'Safe', note: canary }, submittedBy: scope.subjectId },
+        submitPreparation: preparation,
+        now: 2_010,
+      })
+      expect(failed.ok).toBe(false)
+      if (!failed.ok) {
+        expect(failed.failure.kind).toBe('storage-failure')
+        expect(failed.failure.message).toBe('ordinary receipt input is invalid')
+        expect(failed.failure.message).not.toContain(canary)
+      }
+      expect(fullDbDump(path)).toBe(before)
+    } finally {
+      store.close()
+    }
+  })
+
+  it('fails closed on contradictory stored ordinary receipt metadata and rolls back turn commit', async () => {
+    const path = tempDbPath('ordinary-receipt-tamper')
+    seedLifecycle(path)
+    const fake = makeReceiptCodec()
+    const store = openLifecycleGovernedSqliteStore(path, { ordinaryReceiptCodec: fake.codec })
+    try {
+      const setup = await createProjectedOrdinarySetup(store, path, 'tamper')
+      await submitProjectedOrdinary(store, setup, { name: 'Safe', note: 'note' })
+      await recordProjectedResult(store, setup, 'succeeded')
+      const tamper = new DatabaseSync(path)
+      try {
+        tamper.exec('DROP TRIGGER runtime_lifecycle_receipts_no_update')
+        const row = tamper.prepare("SELECT result_json FROM runtime_lifecycle_receipts WHERE run_id = ? AND kind = 'wait.input'").get(setup.runId) as {
+          result_json: string
+        }
+        const parsed = JSON.parse(row.result_json) as { receiptInput?: { v?: number; valuesRedacted?: unknown } }
+        if (parsed.receiptInput === undefined) throw new Error('missing receiptInput')
+        parsed.receiptInput.v = 2
+        tamper
+          .prepare("UPDATE runtime_lifecycle_receipts SET result_json = ? WHERE run_id = ? AND kind = 'wait.input'")
+          .run(JSON.stringify(parsed), setup.runId)
+      } finally {
+        tamper.close()
+      }
+      const afterTamper = fullDbDump(path)
+      const committed = await commitProjectedTurn(store, setup, 'succeeded')
+      expect(committed.ok).toBe(false)
+      if (!committed.ok) {
+        expect(committed.failure.kind).toBe('storage-failure')
+        expect(committed.failure.message).toBe('ordinary receipt input is invalid')
+        expect(committed.failure.message).not.toContain('Safe')
+      }
+      expect(fullDbDump(path)).toBe(afterTamper)
+      expect(toolResultRows(path, setup.runId)).toEqual([])
+    } finally {
+      store.close()
+    }
+  })
+
+  it('rejects duplicate JSON members in stored ordinary receipt metadata', async () => {
+    const path = tempDbPath('ordinary-receipt-duplicate-json')
+    seedLifecycle(path)
+    const fake = makeReceiptCodec()
+    const store = openLifecycleGovernedSqliteStore(path, { ordinaryReceiptCodec: fake.codec })
+    try {
+      const setup = await createProjectedOrdinarySetup(store, path, 'duplicatejson')
+      await submitProjectedOrdinary(store, setup, { name: 'Safe', note: 'note' })
+      await recordProjectedResult(store, setup, 'succeeded')
+      const tamper = new DatabaseSync(path)
+      try {
+        tamper.exec('DROP TRIGGER runtime_lifecycle_receipts_no_update')
+        const row = tamper.prepare("SELECT result_json FROM runtime_lifecycle_receipts WHERE run_id = ? AND kind = 'wait.input'").get(setup.runId) as {
+          result_json: string
+        }
+        const tampered = row.result_json.replace('"receiptInput":{"v":1', '"receiptInput":{"v":1,"v":1')
+        expect(tampered).not.toBe(row.result_json)
+        tamper.prepare("UPDATE runtime_lifecycle_receipts SET result_json = ? WHERE run_id = ? AND kind = 'wait.input'").run(tampered, setup.runId)
+      } finally {
+        tamper.close()
+      }
+      const afterTamper = fullDbDump(path)
+      const committed = await commitProjectedTurn(store, setup, 'succeeded')
+      expect(committed.ok).toBe(false)
+      if (!committed.ok) {
+        expect(committed.failure.kind).toBe('storage-failure')
+        expect(committed.failure.message).toBe('ordinary receipt binding is invalid')
+        expect(committed.failure.message).not.toContain('Safe')
+      }
+      expect(fullDbDump(path)).toBe(afterTamper)
+      expect(toolResultRows(path, setup.runId)).toEqual([])
+    } finally {
+      store.close()
+    }
+  })
+
+  it('does not attach ordinary receipt metadata to unknown or not-executed results', async () => {
+    const path = tempDbPath('ordinary-receipt-boundaries')
+    seedLifecycle(path)
+    const fake = makeReceiptCodec()
+    const store = openLifecycleGovernedSqliteStore(path, { ordinaryReceiptCodec: fake.codec })
+    try {
+      for (const conclusion of ['unknown', 'not-executed'] as const) {
+        const setup = await createProjectedOrdinarySetup(store, path, conclusion === 'unknown' ? 'unknown' : 'notexecuted')
+        await submitProjectedOrdinary(store, setup, { name: 'Safe', note: 'note' })
+        await recordProjectedResult(store, setup, conclusion)
+        const committed = await commitProjectedTurn(store, setup, conclusion)
+        if (!committed.ok) throw new Error(committed.failure.message)
+        const rows = toolResultRows(path, setup.runId)
+        expect(rows).toHaveLength(1)
+        expect(rows[0]?.tool_user_supplied_inputs).toBeNull()
+        if (conclusion === 'unknown') {
+          expect(rows[0]?.tool_status).toBe('failed')
+          expect(rows[0]?.tool_code).toBe('OPERATION_OUTCOME_UNKNOWN')
+        } else {
+          expect(rows[0]?.tool_status).toBe('cancelled')
+        }
+      }
+      expect(fake.formatInputs).toHaveLength(0)
+    } finally {
+      store.close()
+    }
+  })
+  function insertReceiptApprovalRows(path: string, setup: ProjectedOrdinarySetup, mode: 'historical-current' | 'wrong-historical-dispatch'): void {
+    const db = new DatabaseSync(path)
+    try {
+      const atIso = new Date(2_010).toISOString()
+      const oldWaitId = `wait_old_${setup.prefix}`
+      const currentWaitId = `wait_current_${setup.prefix}`
+      for (const [waitId, revision] of [
+        [oldWaitId, 1],
+        [currentWaitId, 2],
+      ] as const) {
+        db.prepare(
+          `INSERT INTO runtime_waits
+            (id, run_id, operation_id, actor_id, kind, status, input_version, tool_name, tool_kind, risk_level,
+             created_at, expires_at, resolved_at, form_json, summary, args_redacted, card_json, decision_id)
+           VALUES (?, ?, ?, ?, 'approval', 'approved', ?, 'orders.read', 'business.query', 'R1', ?, ?, ?, NULL, 'approval', '{}', NULL, NULL)`
+        ).run(waitId, setup.runId, setup.operationId, scope.subjectId, revision, atIso, atIso, atIso)
+        db.prepare(
+          `INSERT INTO runtime_lifecycle_approvals
+            (wait_id, run_id, operation_id, input_revision, confirmed_by, action, target, input_digest,
+             capability_revision, binding_revision, semantics, confirmed_at, deadline)
+           VALUES (?, ?, ?, ?, ?, 'read', ?, ?, '1', 'binding-read', 'confirmed-write', 2_010, 30_000)`
+        ).run(waitId, setup.runId, setup.operationId, revision, scope.subjectId, `orders/${setup.prefix}`, 'b'.repeat(64))
+      }
+      const approvalWaitId = mode === 'historical-current' ? currentWaitId : oldWaitId
+      db.prepare(
+        `INSERT INTO runtime_lifecycle_dispatches
+          (dispatch_id, run_id, operation_id, approval_wait_id, owner_instance, owner_epoch, input_revision,
+           capability_revision, binding_revision, request_digest, permission_ref, permission_valid_until,
+           consumed_at, read_capability_ref, verification_revision, bound_read_target, max_attempts, verification_deadline)
+         VALUES (?, ?, ?, ?, 'inst_1', 1, 2, '1', 'binding-read', ?, 'perm_receipt', 99_000, 2_021, NULL, NULL, NULL, 0, NULL)`
+      ).run(`dispatch_${setup.prefix}`, setup.runId, setup.operationId, approvalWaitId, 'c'.repeat(64))
+    } finally {
+      db.close()
+    }
+  }
+
+  it('binds ordinary receipt metadata to the current final approval and dispatch, ignoring historical approvals', async () => {
+    const path = tempDbPath('ordinary-receipt-approval-history')
+    seedLifecycle(path)
+    const fake = makeReceiptCodec()
+    const store = openLifecycleGovernedSqliteStore(path, { ordinaryReceiptCodec: fake.codec })
+    try {
+      const setup = await createProjectedOrdinarySetup(store, path, 'history')
+      await submitProjectedOrdinary(store, setup, { name: 'Current', note: 'final' })
+      await recordProjectedResult(store, setup, 'succeeded')
+      insertReceiptApprovalRows(path, setup, 'historical-current')
+      const committed = await commitProjectedTurn(store, setup, 'succeeded')
+      if (!committed.ok) throw new Error(committed.failure.message)
+      expect(fake.formatInputs).toHaveLength(1)
+      expect(fake.formatInputs[0]).toMatchObject({
+        operationId: setup.operationId,
+        inputVersion: 2,
+        submissions: [{ inputVersion: 2, valuesRedacted: { name: 'Current', note: 'final' } }],
+      })
+      const rows = toolResultRows(path, setup.runId)
+      expect(rows[0]?.tool_user_supplied_inputs).not.toBeNull()
+      expect(JSON.parse(String(rows[0]?.tool_user_supplied_inputs))).toMatchObject({
+        via: 'lodestar_wait_form',
+        inputVersion: 2,
+        fields: [
+          { path: 'name', value: 'Current' },
+          { path: 'note', value: 'final' },
+        ],
+      })
+    } finally {
+      store.close()
+    }
+
+    const negativePath = tempDbPath('ordinary-receipt-approval-wrong-dispatch')
+    seedLifecycle(negativePath)
+    const negativeFake = makeReceiptCodec()
+    const negativeStore = openLifecycleGovernedSqliteStore(negativePath, { ordinaryReceiptCodec: negativeFake.codec })
+    try {
+      const setup = await createProjectedOrdinarySetup(negativeStore, negativePath, 'wrongdispatch')
+      await submitProjectedOrdinary(negativeStore, setup, { name: 'Current', note: 'final' })
+      await recordProjectedResult(negativeStore, setup, 'succeeded')
+      insertReceiptApprovalRows(negativePath, setup, 'wrong-historical-dispatch')
+      const before = fullDbDump(negativePath)
+      const committed = await commitProjectedTurn(negativeStore, setup, 'succeeded')
+      expect(committed.ok).toBe(false)
+      if (!committed.ok) {
+        expect(committed.failure.kind).toBe('storage-failure')
+        expect(committed.failure.message).toBe('ordinary receipt dispatch binding is invalid')
+      }
+      expect(negativeFake.formatInputs).toHaveLength(0)
+      expect(fullDbDump(negativePath)).toBe(before)
+    } finally {
+      negativeStore.close()
+    }
+  })
+})

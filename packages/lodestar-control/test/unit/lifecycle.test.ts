@@ -5437,8 +5437,9 @@ describe('P02-30 lifecycle control helpers', () => {
       action: 'context.read-content',
       target: '/runs/run%2Fvec%3F%21%28%29%2A%231/context/content',
     })
-    expect(captured.calls[0]!.fieldScope).toHaveLength(15)
+    expect(captured.calls[0]!.fieldScope).toHaveLength(16)
     expect(captured.calls[0]!.fieldScope).toContain('context.entries')
+    expect(captured.calls[0]!.fieldScope).toContain('entry.userSuppliedInputs')
     const values = {
       modelRef: '{"api":"openai-completions","model":"synthetic-model","provider":"synthetic"}',
       contextDigest: 'a'.repeat(64),

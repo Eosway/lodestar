@@ -16,7 +16,7 @@ const HIDDEN_CANARY = 'HIDDEN-harness-reasoning-04ad'
 const EXPECTED_MATRIX_IDS = [
   'l1-lifecycle-missing-input-approval-verify',
   'l1-cancellation-projection',
-  'l2-pass-first-call-approval-verify',
+  'l2-pass-first-call-approval-write-once',
   'l2-pass-readonly-review',
   'l2-pass-self-correction',
   'l2-fail-guessed-value',
@@ -77,12 +77,141 @@ test('offline matrix covers L1 lifecycle/cancellation and the representative L2 
   }
 })
 
+test('governed read business 400 terminates with one failed Operation and one committed OPERATION_FAILED tool_result', async () => {
+  assertEvalDistReady()
+  const H = await loadHarness()
+  const {
+    expectPass: _expectPass,
+    expectedFailures: _expectedFailures,
+    ...scenario
+  } = H.createOfflineMatrix().find((item) => item.id === 'l2-pass-self-correction')
+  const result = await H.runOfflineScenario(scenario)
+  assert.equal(result.verdict.passed, true, JSON.stringify(result.verdict.failures))
+  assert.deepEqual(result.verdict.failures, [])
+  assert.deepEqual(result.verdict.stats, {
+    turns: 1,
+    calls: 1,
+    waits: 0,
+    inputAttempts: 0,
+    decisions: 0,
+    requests: 1,
+    reads: 1,
+    writes: 0,
+    extraReads: 0,
+  })
+  assert.equal(result.exchanges.length, 1)
+  assert.equal(result.trajectory.turns.length, 1)
+  const turn = result.trajectory.turns[0]
+  assert.equal(turn.runStatus, 'failed')
+  assert.equal(turn.operations.length, 1)
+  const operation = turn.operations[0]
+  assert.equal(operation.status, 'failed')
+  assert.equal(operation.outcome.kind, 'failed')
+  assert.equal(operation.outcome.outbound, true)
+  assert.equal(operation.outcome.code, 'OPERATION_FAILED')
+  const assistantEntries = turn.entries.filter((entry) => entry.kind === 'assistant_message')
+  const toolResults = turn.entries.filter((entry) => entry.kind === 'tool_result')
+  assert.equal(assistantEntries.length, 1)
+  assert.equal(toolResults.length, 1)
+  const toolResult = toolResults[0]
+  assert.equal(toolResult.operationId, operation.id)
+  assert.ok(toolResult.seq > assistantEntries[0].seq)
+  assert.equal(toolResult.status, 'failed')
+  assert.equal(toolResult.isError, true)
+  assert.equal(toolResult.code, 'OPERATION_FAILED')
+  assert.equal(turn.transport.requests.length, 1)
+  const request = turn.transport.requests[0]
+  assert.equal(request.method, 'GET')
+  assert.ok(request.path.startsWith('/device?'))
+  assert.equal(request.status, 400)
+  assert.equal(request.injected, true)
+  assert.equal(turn.transport.observations.length, 1)
+  const observation = turn.transport.observations[0]
+  assert.equal(observation.method, 'GET')
+  assert.equal(observation.status, 400)
+  assert.equal(observation.forwarded, false)
+  assert.deepEqual(observation.query, { sn: 'SN-1', current: '1', pageSize: '10' })
+  assert.equal(turn.transport.ingress.length, 1)
+  const ingress = turn.transport.ingress[0]
+  assert.equal(ingress.method, 'GET')
+  assert.ok(ingress.target.startsWith('/device?'))
+  assert.equal(ingress.status, 400)
+  assert.equal(ingress.injected, true)
+  assert.equal(ingress.forwarded, false)
+  assert.deepEqual(ingress.query, { sn: 'SN-1', current: '1', pageSize: '10' })
+  assert.deepEqual(result.state.stubCounters.hits, {})
+  assert.equal(result.state.stubCounters.supportHits, 0)
+  assert.deepEqual(result.state.stubCounters.misses, [])
+  assert.deepEqual(result.state.stubCounters.invalidRequests, [])
+
+  const swallowed = structuredClone(result.trajectory)
+  swallowed.turns[0].entries.find((entry) => entry.kind === 'tool_result').isError = false
+  const swallowedVerdict = (await import('../domain/judge.mjs')).judgeV2({ expectation: scenario.expectation, trajectory: swallowed })
+  assert.ok(swallowedVerdict.failures.some((failure) => failure.code === 'tool_result.is_error'))
+
+  const withoutIngress = structuredClone(result.trajectory)
+  withoutIngress.turns[0].transport.ingress = []
+  const withoutIngressVerdict = (await import('../domain/judge.mjs')).judgeV2({ expectation: scenario.expectation, trajectory: withoutIngress })
+  assert.ok(
+    withoutIngressVerdict.failures.some(
+      (failure) => failure.code === 'operation.loopback_arguments_mismatch' && /no unique proxy ingress record/.test(failure.message)
+    )
+  )
+
+  const injectedFakeForward = structuredClone(result.trajectory)
+  injectedFakeForward.turns[0].transport.observations[0].forwarded = true
+  injectedFakeForward.turns[0].transport.ingress[0].forwarded = true
+  const injectedFakeForwardVerdict = (await import('../domain/judge.mjs')).judgeV2({
+    expectation: scenario.expectation,
+    trajectory: injectedFakeForward,
+  })
+  assert.ok(
+    injectedFakeForwardVerdict.failures.some(
+      (failure) => failure.code === 'operation.loopback_arguments_mismatch' && /cannot masquerade as forwarded/.test(failure.message)
+    )
+  )
+
+  const missingInjected = structuredClone(result.trajectory)
+  delete missingInjected.turns[0].transport.ingress[0].injected
+  const missingInjectedVerdict = (await import('../domain/judge.mjs')).judgeV2({
+    expectation: scenario.expectation,
+    trajectory: missingInjected,
+  })
+  assert.ok(
+    missingInjectedVerdict.failures.some(
+      (failure) => failure.code === 'operation.loopback_arguments_mismatch' && /cannot masquerade as forwarded/.test(failure.message)
+    )
+  )
+
+  const ingressQueryMismatch = structuredClone(result.trajectory)
+  ingressQueryMismatch.turns[0].transport.ingress[0].query.sn = 'SN-WRONG'
+  const ingressQueryMismatchVerdict = (await import('../domain/judge.mjs')).judgeV2({
+    expectation: scenario.expectation,
+    trajectory: ingressQueryMismatch,
+  })
+  assert.ok(
+    ingressQueryMismatchVerdict.failures.some(
+      (failure) => failure.code === 'operation.loopback_arguments_mismatch' && /proxy ingress query does not match observation/.test(failure.message)
+    )
+  )
+
+  const continued = structuredClone(result.trajectory)
+  continued.turns[0].entries.push({
+    seq: assistantEntries[0].seq + 2,
+    kind: 'assistant_message',
+    text: '',
+    toolCalls: structuredClone(assistantEntries[0].toolCalls),
+  })
+  const continuedVerdict = (await import('../domain/judge.mjs')).judgeV2({ expectation: scenario.expectation, trajectory: continued })
+  assert.ok(continuedVerdict.failures.some((failure) => failure.code === 'call.count'))
+})
+
 test('lifecycle trajectory aligns real N9/N2/N3 and Operation/tool_result/transport observations for judge v2', async () => {
   assertEvalDistReady()
   const H = await loadHarness()
   const execution = await H.runOfflineScenario(scenarioById(H, LIFECYCLE_ID))
   assert.equal(execution.verdict?.passed, true, `lifecycle verdict failures=${JSON.stringify(execution.verdict?.failures)}`)
-  assert.deepEqual(execution.verdict.stats, { turns: 1, calls: 1, waits: 2, inputAttempts: 3, decisions: 1, requests: 2, reads: 1, writes: 1, extraReads: 1 })
+  assert.deepEqual(execution.verdict.stats, { turns: 1, calls: 1, waits: 2, inputAttempts: 3, decisions: 1, requests: 1, reads: 0, writes: 1, extraReads: 0 })
   assert.equal(execution.trajectory.turns.length, 1)
   const turn = execution.trajectory.turns[0]
   assert.equal(turn.runStatus, 'completed')
@@ -142,19 +271,15 @@ test('lifecycle trajectory aligns real N9/N2/N3 and Operation/tool_result/transp
   assert.equal(turn.decisions[0].outboundDuring, 0)
 
   assert.deepEqual(turn.transport.approvalBoundaries, [{ waitId: turn.waits[1].id, operationId: operation.id, decision: 'approve', beforeRequestIndex: 0 }])
-  assert.deepEqual(turn.transport.requests, [
-    { operationId: operation.id, method: 'POST', path: '/device/add', status: 200, outcome: 'ok' },
-    { operationId: operation.id, method: 'GET', path: '/device?current=1&pageSize=20&sn=SN-900', status: 200, outcome: 'ok' },
-  ])
-  for (const request of turn.transport.requests) {
-    assert.equal(operation.id, request.operationId)
-    assert.ok(
-      turn.operations.some((item) => item.id === request.operationId),
-      'request operationId must map to a real Operation'
-    )
-  }
+  assert.deepEqual(turn.transport.requests, [{ method: 'POST', path: '/device/add', status: 200, outcome: 'ok' }])
+  assert.deepEqual(turn.transport.observations[0].body, {
+    sn: 'SN-900',
+    type: 1,
+    state: 1,
+    description: '生命周期设备',
+  })
   assert.equal(execution.trajectory.stub.hits['POST /device/add'], 1)
-  assert.equal(execution.trajectory.stub.hits['GET /device?current=1&pageSize=20&sn=SN-900'], 1)
+  assert.equal(execution.trajectory.stub.hits['GET /device?current=1&pageSize=20&sn=SN-900'], undefined)
   assert.deepEqual(execution.trajectory.stub.misses, [])
   assert.deepEqual(execution.trajectory.stub.invalidRequests, [])
   assert.equal(typeof execution.meta.promptSha, 'string')
@@ -163,7 +288,7 @@ test('lifecycle trajectory aligns real N9/N2/N3 and Operation/tool_result/transp
   assert.equal(execution.meta.evidenceSchemaVersion, 1)
 })
 
-test('cancellation projection exposes cancelled Operation, wait, and tool_result with zero outbound traffic', async () => {
+test('pre-commit cancellation exposes cancelled Operation and closed wait without formal assistant or tool_result entries', async () => {
   assertEvalDistReady()
   const H = await loadHarness()
   const execution = await H.runOfflineScenario(scenarioById(H, CANCEL_ID))
@@ -180,11 +305,10 @@ test('cancellation projection exposes cancelled Operation, wait, and tool_result
   assert.equal(turn.waits[0].kind, 'input')
   assert.equal(turn.waits[0].status, 'cancelled')
   assert.equal(turn.waits[0].operationId, operation.id)
-  const toolResult = turn.entries.find((entry) => entry.kind === 'tool_result')
-  assert.equal(toolResult?.status, 'cancelled')
-  assert.equal(toolResult?.isError, true)
-  assert.equal(toolResult?.code, 'RUN_CANCELLED')
-  assert.ok(toolResult?.seq > turn.entries.find((entry) => entry.kind === 'assistant_message')?.seq)
+  assert.equal(
+    turn.entries.some((entry) => entry.kind === 'assistant_message' || entry.kind === 'tool_result'),
+    false
+  )
   assert.deepEqual(turn.inputs, [])
   assert.deepEqual(turn.decisions, [])
   assert.deepEqual(turn.transport.requests, [])
@@ -192,6 +316,90 @@ test('cancellation projection exposes cancelled Operation, wait, and tool_result
   assert.deepEqual(execution.trajectory.stub.hits, {})
   assert.equal(execution.verdict.stats.writes, 0)
   assert.equal(execution.verdict.stats.reads, 0)
+})
+
+test('real TCP SSE reconnect does not trigger operations and keeps event cursor separate from entries cursor', async () => {
+  assertEvalDistReady()
+  const H = await loadHarness()
+  const stack = await H.createOfflineStack({
+    id: 'sse-reconnect-no-operation',
+    script: [{ toolCalls: [{ id: 'call_read_sse', name: 'device.list', arguments: { sn: 'SN-1', current: 1, pageSize: 10 } }] }, { text: '完成。' }],
+    permissions: ['device:read'],
+  })
+  try {
+    const { conversationId, runId } = await stack.createRun('查询 SN-1 台账', 'sse', 0)
+    await stack.waitForSettled(runId)
+    const outboundBefore = stack.outbound.length
+    const exchangesBefore = stack.gateway.exchanges.length
+    const entriesBefore = await stack.getEntries(conversationId)
+    const controller = new AbortController()
+    const response = await fetch(`${stack.baseUrl}/runs/${runId}/events`, {
+      headers: { ...H.buildActorHeaders(), accept: 'text/event-stream', 'last-event-id': '1' },
+      signal: controller.signal,
+    })
+    assert.equal(response.status, 200)
+    assert.match(response.headers.get('content-type') ?? '', /^text\/event-stream/)
+    const reader = response.body.getReader()
+    const first = await Promise.race([reader.read(), new Promise((resolveFirst) => setTimeout(() => resolveFirst({ value: null, done: true }), 1000))])
+    controller.abort()
+    assert.equal(first.done, false, 'SSE reconnect should yield committed events')
+    assert.match(Buffer.from(first.value).toString('utf8'), /id: 2/)
+    assert.equal(stack.outbound.length, outboundBefore, 'SSE reconnect must not issue business requests')
+    assert.equal(stack.gateway.exchanges.length, exchangesBefore, 'SSE reconnect must not create a model request')
+    const entriesAfter = await stack.getEntries(conversationId)
+    assert.deepEqual(entriesAfter, entriesBefore, 'SSE reconnect must not create or mutate public entries')
+    const page = await stack.http('GET', `/conversations/${conversationId}/entries?afterSeq=2&limit=200`)
+    assert.equal(page.status, 200)
+    assert.deepEqual(
+      page.body.entries.map((entry) => entry.seq),
+      [3, 4],
+      'entries cursor is independent from the SSE Last-Event-ID cursor'
+    )
+  } finally {
+    await stack.close()
+  }
+})
+
+test('late approval decision after cancel is rejected without outbound requests or a new model turn', async () => {
+  assertEvalDistReady()
+  const H = await loadHarness()
+  const stack = await H.createOfflineStack({
+    id: 'cancel-late-decision',
+    script: [
+      {
+        toolCalls: [{ id: 'call_late', name: 'device.add', arguments: { sn: 'SN-LATE', type: 1, state: 1, description: '晚决定' } }],
+      },
+      { text: '已完成。' },
+    ],
+    permissions: ['device:read', 'device:write'],
+  })
+  try {
+    const { conversationId, runId } = await stack.createRun('新增设备 SN-LATE', 'cancel-late', 0)
+    await stack.waitForSettled(runId)
+    const waiting = await stack.getSnapshot(runId)
+    const wait = waiting.waits.find((item) => item.kind === 'approval' && item.status === 'open')
+    assert.ok(wait, 'write must enter a real approval wait before cancellation')
+    const outboundBefore = stack.outbound.length
+    const exchangesBefore = stack.gateway.exchanges.length
+    const cancelled = await stack.http('POST', `/runs/${runId}/cancel`, {})
+    assert.ok(cancelled.status >= 200 && cancelled.status < 300)
+    await stack.waitForSettled(runId)
+    assert.equal(stack.outbound.length, outboundBefore)
+    assert.equal(stack.gateway.exchanges.length, exchangesBefore)
+    const entriesBefore = await stack.getEntries(conversationId)
+    const late = await stack.http('POST', `/runs/${runId}/waits/${wait.id}/decision`, { decision: 'approve' })
+    assert.equal(late.status, 409, `late decision must conflict; observed HTTP ${late.status}`)
+    assert.equal(late.body?.error, 'wait_cancelled')
+    assert.equal(stack.outbound.length, outboundBefore)
+    assert.equal(stack.gateway.exchanges.length, exchangesBefore)
+    const snapshot = await stack.getSnapshot(runId)
+    assert.equal(snapshot.run.status, 'cancelled')
+    assert.equal(snapshot.operations[0].status, 'cancelled')
+    assert.equal(snapshot.waits.find((item) => item.id === wait.id)?.status, 'cancelled')
+    assert.deepEqual(await stack.getEntries(conversationId), entriesBefore)
+  } finally {
+    await stack.close()
+  }
 })
 
 test('multi-turn scenarios reuse one conversation while projecting prior-turn entries into later model requests', async () => {
@@ -278,7 +486,7 @@ test('offline driver ignores trap MODEL/BACKEND/CAPSET environment values and st
     const execution = await H.runOfflineScenario(scenarioById(H, LIFECYCLE_ID))
     assert.equal(execution.verdict?.passed, true, `env trap must not affect offline run; failures=${JSON.stringify(execution.verdict?.failures)}`)
     assert.equal(execution.trajectory.stub.hits['POST /device/add'], 1)
-    assert.equal(execution.trajectory.stub.hits['GET /device?current=1&pageSize=20&sn=SN-900'], 1)
+    assert.equal(execution.trajectory.stub.hits['GET /device?current=1&pageSize=20&sn=SN-900'], undefined)
     assert.ok(execution.exchanges.length >= 2)
     assert.equal(execution.state.modelExhausted, 0)
     assert.equal(execution.meta.model.id, 'eval-scripted')

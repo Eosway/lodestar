@@ -13,6 +13,7 @@ import { parsePlannedAssistantSnapshot, parseVerificationPrivateReceipt, verific
 import { ensureRuntimeSchemaInternal } from './migrate.js'
 import { RUNTIME_INDEXES, RUNTIME_TABLES, RUNTIME_TRIGGERS } from './schema.js'
 import { PersistenceError } from './transactions.js'
+import { assertSecretInputReceipts } from './wait-input-secret-receipt.js'
 
 /** Internal test comparator identifier only; never persisted as an INTEGER marker and never exported by /sqlite. */
 export const INTERNAL_FIXTURE_GOVERNANCE_ID = 'fixture-governance'
@@ -2089,6 +2090,11 @@ export function assertLifecycleGovernanceV2Schema(db: DatabaseSync): void {
   assertLifecycleSchemaObjects(db)
   assertLifecycleConsistency(db)
   assertLifecycleEvidenceRules(db)
+  try {
+    assertSecretInputReceipts(db)
+  } catch {
+    schemaConflict('lifecycle secret input receipt mismatch')
+  }
   assertGovernanceConsistency(db, 2)
 }
 

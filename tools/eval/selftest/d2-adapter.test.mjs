@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import test from 'node:test'
+import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath } from 'node:url'
 
 import { startEvalRuntime } from '../adapters/d2-runtime.mjs'
@@ -42,6 +43,36 @@ test('D2 adapter starts real in-process runtime, exposes only narrow frozen read
     assert.equal(firstClose, secondClose, 'close must be idempotent')
     await firstClose
     assert.throws(() => runtime.dispatchingOperations('eval-actor', 'run_not_found'), /in-process runtime is closed/)
+  } finally {
+    await runtime.close().catch(() => undefined)
+  }
+})
+
+test('D2 adapter prepares a real v3 lifecycle database and serves governed HTTP with identity headers only', async (t) => {
+  const sandbox = mkdtempSync(join(tmpdir(), 'lodestar-eval-d2-governed-'))
+  t.after(() => rmSync(sandbox, { recursive: true, force: true }))
+  const dbPath = join(sandbox, 'runtime.db')
+  const runtime = await startEvalRuntime(runtimeOptions(dbPath))
+  try {
+    const db = new DatabaseSync(dbPath, { readOnly: true })
+    try {
+      const row = db.prepare('PRAGMA user_version').get()
+      assert.equal(row.user_version, 3)
+    } finally {
+      db.close()
+    }
+    const response = await fetch(`${runtime.baseUrl}/conversations`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-lodestar-user': 'v1;id=eval-actor;u=Eval%20Actor',
+        authorization: 'Bearer eval-backend-token',
+      },
+      body: JSON.stringify({ title: 'd2 adapter governed smoke' }),
+    })
+    const body = await response.json()
+    assert.ok(response.status >= 200 && response.status < 300, `HTTP ${response.status} ${JSON.stringify(body)}`)
+    assert.equal(typeof body.conversationId, 'string')
   } finally {
     await runtime.close().catch(() => undefined)
   }

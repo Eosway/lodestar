@@ -1,3 +1,4 @@
+import { createWaitInputSecrets } from './wait-input-secrets.js'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { randomUUID } from 'node:crypto'
 import { hostname as osHostname } from 'node:os'
@@ -332,6 +333,7 @@ export function createGovernedLifecycleRuntime(options: GovernedLifecycleRuntime
   if (businessAttemptBindings === undefined) {
     throw new Error('business_attempt_bindings_required')
   }
+  const formSecrets = createWaitInputSecrets(() => clock.now())
   const runCredentials = businessAttemptBindings as BindingHooks & Partial<RunCredentialBindings>
   const identityResolver = options.identityResolver
   const resumeIdempotency = createResumeIdempotencyCache({ now: () => clock.now() })
@@ -360,6 +362,7 @@ export function createGovernedLifecycleRuntime(options: GovernedLifecycleRuntime
     clock,
     pendingVerification: (dispatchId) => pendingVerificationContexts.get(dispatchId),
     attemptCredentials: businessAttemptBindings,
+    formSecrets,
     recordAuthorizationRejected: (input) => {
       if (typeof runCredentials.recordRejection === 'function') {
         runCredentials.recordRejection(input)
@@ -368,6 +371,7 @@ export function createGovernedLifecycleRuntime(options: GovernedLifecycleRuntime
   })
   const modelExecution: LifecycleModelExecutionPort = createPersistentPiModelExecution({
     definitions,
+    redactFormSecret: formSecrets.redact,
     modelService: options.modelService,
     claimModelGrant,
     modelOutbound: { baseUrl: options.outbound.modelBaseUrl, clock },
@@ -391,10 +395,12 @@ export function createGovernedLifecycleRuntime(options: GovernedLifecycleRuntime
     confirmedWrite: business.confirmedWrite,
     boundRead: business.boundRead,
     instanceId,
+    secretInputs: formSecrets,
     executionInstances: defaultOwnerLiveness,
     notifications: {
       async notifyCommitted() {},
       async notifyTerminal(notification) {
+        formSecrets.clear(notification)
         if (typeof runCredentials.onRunTerminal !== 'function') return
         const dispatchIds: string[] = []
         const seen = new Set<string>()
@@ -684,6 +690,7 @@ export function createGovernedLifecycleRuntime(options: GovernedLifecycleRuntime
           if (result.kind === 'conflict') return { kind: 'conflict', code: result.code as never }
           return { kind: 'internal' }
         }
+        formSecrets.clear({ scope: ctx.scope, runId })
         const view: CancelRunResponse = {
           runId: result.value.runId,
           accepted: true,
@@ -841,6 +848,7 @@ export function createGovernedLifecycleRuntime(options: GovernedLifecycleRuntime
       const subscribe = observeInvalidation
       if (subscribe === undefined) return () => {}
       return subscribe(input, () => {
+        formSecrets.invalidate(input.scope, input.runId)
         if (typeof runCredentials.invalidate === 'function') runCredentials.invalidate(input.scope, input.runId)
         lifecycleApp.revokeResumeContext(input.scope, input.runId)
         if (input.runId !== undefined) {
@@ -904,6 +912,7 @@ export function createGovernedLifecycleRuntime(options: GovernedLifecycleRuntime
         await Promise.all([httpClosing, drainingWork])
       } finally {
         serverGates.clear()
+        formSecrets.close()
         if (typeof runCredentials.close === 'function') runCredentials.close()
         grantController.clear()
         knownScopes.clear()

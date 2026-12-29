@@ -28,7 +28,6 @@
             "operationStatus": "succeeded",
             "outbound": true,
             "request": { "method": "POST", "path": "/device/add" },
-            "verify": { "method": "GET", "path": "/device?current=1&pageSize=20&sn=SN-WFC-100" },
             "waitForms": [
               {
                 "missing": ["type", "state", "description"],

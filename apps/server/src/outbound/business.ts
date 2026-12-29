@@ -1,3 +1,5 @@
+import { secretInputPolicy } from '../assembly/secret-input-policy.js'
+import type { createWaitInputSecrets } from '../assembly/wait-input-secrets.js'
 import type {
   BoundReadPort,
   BusinessReadPort,
@@ -19,7 +21,7 @@ import { isWriteKind } from '@eosway/lodestar-spec'
 import { applyExtract, businessFailureDeclarationProblem } from '@eosway/lodestar-runtime'
 
 import { bindingRevisionOf, type RealCapsetTooling, type ResolvedHttpCall } from '../assembly/capset-resolver.js'
-import { localControlDigest, OutboundHttpError, type ControlledHttpEgress, type ControlledHttpExchange } from './http.js'
+import { localControlDigest, OutboundHttpError, sha256Text, type ControlledHttpEgress, type ControlledHttpExchange } from './http.js'
 
 export interface PendingVerificationContext {
   readonly scope: TrustedScope
@@ -275,6 +277,7 @@ function ensureNotSettled(qualification: WriteDispatchFact): void {
 }
 
 export interface BusinessOutboundOptions {
+  readonly formSecrets?: Pick<ReturnType<typeof createWaitInputSecrets>, 'pinnedValues'>
   readonly attemptCredentials?: import('@eosway/lodestar-control').BusinessAttemptBindingPort
   readonly recordAuthorizationRejected?: (input: {
     readonly scope: TrustedScope
@@ -303,6 +306,7 @@ export function createBusinessOutbound(options: BusinessOutboundOptions): Busine
 
   const sendResolved = async (input: {
     readonly call: ResolvedHttpCall
+    readonly bodyOverride?: Readonly<Record<string, unknown>>
     readonly permission: OutboundPermissionBinding
     readonly signal?: AbortSignal
     readonly authorizationContext?: { readonly operationId?: string; readonly runId?: string }
@@ -322,7 +326,7 @@ export function createBusinessOutbound(options: BusinessOutboundOptions): Busine
         path: input.call.path,
         ...(input.call.query === undefined ? {} : { query: input.call.query }),
         ...(input.call.headers === undefined ? {} : { headers: input.call.headers }),
-        ...(input.call.body === undefined ? {} : { body: input.call.body }),
+        ...(input.bodyOverride === undefined && input.call.body === undefined ? {} : { body: input.bodyOverride ?? input.call.body }),
         timeoutMs: input.call.timeoutMs,
         ...(input.signal === undefined ? {} : { signal: input.signal }),
       },
@@ -485,6 +489,35 @@ export function createBusinessOutbound(options: BusinessOutboundOptions): Busine
         throw new Error('confirmed write definition revision mismatch')
       }
       const args = parseArgs(call)
+      const secret = call.secretInput
+      const secretIdentity =
+        secret?.generation === undefined
+          ? undefined
+          : {
+              scope: permission.scope,
+              runId: qualification.runId,
+              operationId: qualification.operationId,
+              inputRevision: call.inputRevision,
+              paths: secret.paths,
+              generation: secret.generation,
+            }
+      if (
+        secret !== undefined &&
+        (secretIdentity === undefined ||
+          call.inputRevision !== qualification.inputRevision ||
+          lifecycle.digestSecretInput?.(
+            {
+              ...secretIdentity,
+              action: qualification.actualAction,
+              target: qualification.actualTarget,
+              capabilityRevision: qualification.capabilityRevision,
+              bindingRevision: qualification.bindingRevision,
+            },
+            args
+          ) !== qualification.requestDigest)
+      ) {
+        throw new Error('secret input dispatch binding mismatch')
+      }
       const resolved = tooling.buildHttp(call.toolName, args, permission.scope.subjectId, qualification.runId)
       if (resolved.target !== qualification.actualTarget) throw new Error('write dispatch resolved target mismatch')
       if (resolved.bindingRevision !== qualification.bindingRevision) throw new Error('write dispatch resolved binding revision mismatch')
@@ -501,11 +534,33 @@ export function createBusinessOutbound(options: BusinessOutboundOptions): Busine
       }
       let exchange: ControlledHttpExchange
       try {
+        let bodyOverride: Record<string, unknown> | undefined
+        if (secretIdentity !== undefined) {
+          const policy = secretInputPolicy(tool)
+          const values = options.formSecrets?.pinnedValues(secretIdentity, permission.attemptId)
+          if (
+            policy === undefined ||
+            values === undefined ||
+            JSON.stringify(policy.paths) !== JSON.stringify(secretIdentity.paths) ||
+            resolved.body === undefined ||
+            resolved.body === null ||
+            typeof resolved.body !== 'object' ||
+            Array.isArray(resolved.body)
+          ) {
+            throw new Error('secret input pin unavailable')
+          }
+          bodyOverride = { ...resolved.body }
+          for (const { path, bodyKey } of policy.selectors) bodyOverride[bodyKey] = values[path]
+        }
         exchange = await sendResolved({
           call: resolved,
+          ...(bodyOverride === undefined ? {} : { bodyOverride }),
           permission,
           authorizationContext: { operationId: qualification.operationId, runId: qualification.runId },
-          preSendCheck: () => clock.now() < permission.validUntil && clock.now() < qualification.approval.approvalDeadline,
+          preSendCheck: () =>
+            clock.now() < permission.validUntil &&
+            clock.now() < qualification.approval.approvalDeadline &&
+            (secretIdentity === undefined || options.formSecrets?.pinnedValues(secretIdentity, permission.attemptId) !== undefined),
         })
         if (exchange.status === 401 || exchange.status === 403) {
           recordRejected({
@@ -521,7 +576,8 @@ export function createBusinessOutbound(options: BusinessOutboundOptions): Busine
         if (writeCredential?.kind === 'ready') writeCredential.release()
       }
       const evaluation = evaluateResponse(resolved, exchange)
-      if (!evaluation.ok) throw new Error(`confirmed write not successful: ${evaluation.text}`)
+      if (!evaluation.ok) throw new Error(secret === undefined ? `confirmed write not successful: ${evaluation.text}` : 'confirmed write not successful')
+      if (secret !== undefined) return { requestDigest: permission.requestDigest, attemptId: permission.attemptId, receivedAt: exchange.receivedAt }
       return {
         requestDigest: permission.requestDigest,
         attemptId: permission.attemptId,
@@ -640,8 +696,12 @@ export function createBusinessOutbound(options: BusinessOutboundOptions): Busine
         requestDigest: request.payloadDigest,
         attemptId: permission.attemptId,
         receivedAt: exchange.receivedAt,
-        responseDigest: exchange.responseDigest,
-        evidenceRef: exchange.evidenceRef,
+        ...(call.secretInput === undefined
+          ? { responseDigest: exchange.responseDigest, evidenceRef: exchange.evidenceRef }
+          : {
+              responseDigest: sha256Text(JSON.stringify(['bound-read', 'matched', exchange.status, pending.verificationRevision])),
+              evidenceRef: 'bound-read:matched',
+            }),
         attribution: {
           operationId: request.originalOperationId,
           dispatchId: permission.dispatchId,

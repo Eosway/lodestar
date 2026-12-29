@@ -1,3 +1,4 @@
+import type { SecretInputPort } from './capability/secret-input.js'
 import type {
   AuthorizationClosureCondition,
   AuthorizationResumeReceipt,
@@ -169,6 +170,7 @@ export interface LifecycleCancelCommandResult {
 }
 
 export interface LifecycleApplicationDependencies {
+  readonly secretInputs?: SecretInputPort
   readonly clock: ClockPort
   readonly sha256Hex: (text: string) => string
   readonly authority: AuthorityPort
@@ -1613,6 +1615,104 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
     }
   }
 
+  async function recoverMissingSecret(state: LifecycleRunState, ctx: TrustedResourceRequest): Promise<'none' | 'wait' | 'expired'> {
+    const recover = deps.lifecycle.recoverSecretInput
+    const vault = deps.secretInputs
+    if (recover === undefined || vault === undefined || state.openRound !== undefined || !state.batch || state.batch.committed) return 'none'
+    const call = state.calls.find(
+      (entry) =>
+        entry.conclusion === undefined &&
+        entry.secretInput?.generation !== undefined &&
+        (entry.operationStatus === 'awaiting_approval' || entry.operationStatus === 'ready') &&
+        (state.openWaits.length === 0 || state.openWaits.some((wait) => wait.operationId === entry.operationId && wait.kind === 'confirmation'))
+    )
+    const secret = call?.secretInput
+    if (
+      call === undefined ||
+      secret?.generation === undefined ||
+      secret.deadline === undefined ||
+      call.dispatchId !== undefined ||
+      (call.operationStatus !== 'awaiting_approval' && call.operationStatus !== 'ready')
+    )
+      return 'none'
+    const { scope, runId } = state
+    const identity = { scope, runId, operationId: call.operationId, inputRevision: call.inputRevision, generation: secret.generation, paths: secret.paths }
+    if (vault.has(identity)) return 'none'
+    const definition = deps.definitions.find((entry) => entry.toolName === call.toolName)
+    const expired = deps.clock.now() >= secret.deadline
+    if (
+      !expired &&
+      (definition?.secretInput === undefined ||
+        definition.confirmation !== true ||
+        JSON.stringify(definition.secretInput.paths) !== JSON.stringify(secret.paths) ||
+        definition.capabilityRevision !== call.capabilityRevision ||
+        definition.bindingRevision !== call.bindingRevision)
+    )
+      return 'wait'
+    let previousOwnerInactive = false
+    if (state.owner !== undefined) {
+      const local = activeOwners.get(runId)
+      if (local?.instanceId !== state.owner.instanceId || local.epoch !== state.owner.epoch) {
+        try {
+          if (deps.executionInstances === undefined || (await raceShutdown(deps.executionInstances.isActive(state.owner.instanceId))) !== false) return 'wait'
+          previousOwnerInactive = true
+        } catch {
+          return 'wait'
+        }
+      }
+    }
+    if (!safeCurrent(ctx) || closed || shutdown.signal.aborted) return 'wait'
+    if (deps.clock.now() < secret.deadline) {
+      const access = await authorizeFullProof(deps.authority, {
+        ctx,
+        purpose: 'read',
+        action: 'run.wait-target.inspect',
+        target: `/runs/${encodeTargetSegment(runId)}`,
+        fields: ['run.id'],
+        now: deps.clock.now(),
+        signal: shutdown.signal,
+        onPending: trackPending,
+      })
+      if (!access.ok || !safeCurrent(ctx) || deps.clock.now() >= access.validUntil) return 'wait'
+      const execution = await authorizeFullProof(deps.authority, {
+        ctx,
+        purpose: 'tool',
+        action: 'operation.execute',
+        target: `/runs/${runId}/operations/${call.operationId}/execute`,
+        toolName: call.toolName,
+        fields: ['request.action', 'request.target', 'request.arguments', 'request.capabilityRevision', 'request.bindingRevision', 'result.content'],
+        now: deps.clock.now(),
+        signal: shutdown.signal,
+        onPending: trackPending,
+      })
+      if (!execution.ok || !safeCurrent(ctx) || deps.clock.now() >= Math.min(access.validUntil, execution.validUntil)) return 'wait'
+    }
+    const result = await recover({
+      scope,
+      runId,
+      operationId: call.operationId,
+      checkpoint: state.checkpointRevision,
+      inputRevision: call.inputRevision,
+      ...(state.owner === undefined ? {} : { expectedOwner: state.owner }),
+      previousOwnerInactive,
+      now: deps.clock.now(),
+      wait: {
+        waitId: localId('wait'),
+        operationId: call.operationId,
+        kind: 'input',
+        inputRevision: call.inputRevision,
+        deadline: secret.deadline,
+        form: { missing: secret.paths, fields: definition?.secretInput?.fields ?? [] },
+        summary: call.toolName + ' input',
+      },
+    })
+    if (result.ok) {
+      vault.discard(identity)
+      return result.value.expired ? 'expired' : 'wait'
+    }
+    return 'wait'
+  }
+
   async function driveInner(scope: TrustedScope, runId: RunId, providedCtx?: TrustedResourceRequest): Promise<void> {
     const hostCtx = providedCtx ?? internalHostContext(scope, () => !closed)
     let noRoundRelocations = 0
@@ -1695,6 +1795,9 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
         }
         return
       }
+      const missingSecret = await recoverMissingSecret(state, hostCtx)
+      if (missingSecret === 'wait') return
+      if (missingSecret === 'expired') continue
       if (state.openWaits.length > 0) return
       if (state.openRound !== undefined) {
         const now = deps.clock.now()
@@ -1837,6 +1940,7 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
             onPending: trackPending,
             checkCurrent,
             ...(deps.businessAttemptBindings === undefined ? {} : { businessAttemptBindings: deps.businessAttemptBindings }),
+            ...(deps.secretInputs === undefined ? {} : { secretInputs: deps.secretInputs }),
           })
           if (closed || shutdown.signal.aborted) return
           if (closed) return
@@ -2324,6 +2428,8 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
         readonly preparation: LifecycleSubmitPreparation
         readonly confirmationArgs?: Readonly<Record<string, unknown>>
         readonly confirmationRequired: boolean
+        readonly secretValues?: LifecycleWaitInputValues
+        readonly publishSecret?: () => boolean
       }
     | { readonly kind: 'masked'; readonly resource: 'run' | 'wait' }
     | { readonly kind: 'conflict'; readonly code: 'invalid_wait_input' | 'wait_deadline_expired' | 'wait_state_conflict' }
@@ -2346,6 +2452,21 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
     delete args._action
     delete args._target
     return args
+  }
+
+  function partitionWaitValues(values: LifecycleWaitInputValues, paths: readonly string[]) {
+    const ordinary: Record<string, string | number | boolean> = Object.create(null)
+    const secrets: Record<string, string> = Object.create(null)
+    for (const [key, value] of Object.entries(values)) {
+      if (paths.includes(key)) {
+        if (typeof value !== 'string') return undefined
+        secrets[key] = value
+      } else {
+        ordinary[key] = value
+      }
+    }
+    const stable = JSON.stringify(Object.fromEntries(Object.entries(ordinary).sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))))
+    return { ordinary, secrets, stable }
   }
 
   async function prepareFirstSubmit(
@@ -2413,8 +2534,19 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
       return { kind: 'conflict', code: 'invalid_wait_input' }
     }
     const usesSchema = hasProjectedFields
+    const secretPolicy = waitingCall.secretInput === undefined ? undefined : definition.secretInput
+    const split = secretPolicy === undefined ? undefined : partitionWaitValues(submit.values, secretPolicy.paths)
+    if (
+      waitingCall.secretInput !== undefined &&
+      (!usesSchema ||
+        split === undefined ||
+        secretPolicy === undefined ||
+        JSON.stringify(waitingCall.secretInput.paths) !== JSON.stringify(secretPolicy.paths) ||
+        !secretPolicy.paths.every((path) => allowedKeys.has(path)))
+    )
+      return { kind: 'conflict', code: 'invalid_wait_input' }
     const values: Record<string, string | number | boolean> = Object.create(null) as Record<string, string | number | boolean>
-    for (const [key, value] of Object.entries(submit.values)) {
+    for (const [key, value] of Object.entries(split?.ordinary ?? submit.values)) {
       if (typeof value !== 'string' && !(usesSchema && (typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value))))) {
         return { kind: 'conflict', code: 'invalid_wait_input' }
       }
@@ -2427,13 +2559,70 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
     const toolArgs = waitToolArguments(mergedArgs)
     if (
       usesSchema &&
+      secretPolicy === undefined &&
       (!validateArguments(definition.parameters, toolArgs) || definition.checkInput?.(toolArgs, { mode: 'projected-submit' }).kind !== 'valid')
     ) {
       return { kind: 'conflict', code: 'invalid_wait_input' }
     }
     const mergedJson = JSON.stringify(mergedArgs)
-    const nextInputDigest = await deps.sha256Hex(mergedJson)
     const nextInputRevision = openWait.inputRevision + 1
+    let stage: ReturnType<SecretInputPort['stage']>
+    let nextInputDigest: string
+    if (secretPolicy !== undefined && split !== undefined) {
+      const needles = Object.values(split.secrets).filter((value) => value.length > 0)
+      const containsSecret = (value: unknown): boolean => {
+        if (typeof value === 'string') return needles.some((secret) => value.includes(secret))
+        if (value === null || typeof value !== 'object') return false
+        return Object.entries(value).some(([key, item]) => containsSecret(key) || containsSecret(item))
+      }
+      if (
+        !secretPolicy.validate(toolArgs, split.secrets) ||
+        containsSecret(mergedArgs) ||
+        containsSecret(submit.commandId) ||
+        definition.confirmation !== true ||
+        definition.target === undefined ||
+        definition.bindingRevision !== waitingCall.bindingRevision ||
+        definition.capabilityRevision !== waitingCall.capabilityRevision ||
+        submit.submittedBy !== ctx.scope.subjectId
+      ) {
+        return { kind: 'conflict', code: 'invalid_wait_input' }
+      }
+      const identity = {
+        scope: ctx.scope,
+        runId: submit.runId,
+        operationId: waitingCall.operationId,
+        inputRevision: nextInputRevision,
+        paths: secretPolicy.paths,
+      }
+      stage = deps.secretInputs?.stage({
+        ...identity,
+        waitId: submit.waitId,
+        commandId: submit.commandId,
+        actorId: submit.submittedBy,
+        deadline: openWait.deadline,
+        values: split.secrets,
+        ordinary: split.stable,
+      })
+      if (stage === undefined) return { kind: 'conflict', code: 'wait_state_conflict' }
+      try {
+        if (deps.lifecycle.digestSecretInput === undefined) return { kind: 'internal' }
+        nextInputDigest = deps.lifecycle.digestSecretInput(
+          {
+            ...identity,
+            generation: stage.generation,
+            action: definition.toolName,
+            target: definition.target,
+            capabilityRevision: definition.capabilityRevision,
+            bindingRevision: definition.bindingRevision,
+          },
+          mergedArgs
+        )
+      } catch {
+        return { kind: 'conflict', code: 'invalid_wait_input' }
+      }
+    } else {
+      nextInputDigest = await deps.sha256Hex(mergedJson)
+    }
     let resolution: Awaited<ReturnType<CapabilityResolver['resolve']>> | typeof ABORTED
     try {
       resolution = await raceShutdown(
@@ -2470,7 +2659,10 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
     return {
       kind: 'ready',
       confirmationRequired: validated.confirmationRequired,
-      ...(usesSchema ? { confirmationArgs: toolArgs } : {}),
+      ...(usesSchema
+        ? { confirmationArgs: secretPolicy === undefined ? toolArgs : { ...toolArgs, ...Object.fromEntries(secretPolicy.paths.map((path) => [path, '***'])) } }
+        : {}),
+      ...(stage === undefined || split === undefined ? {} : { secretValues: split.ordinary, publishSecret: stage.publish }),
       preparation: {
         runProof: { proofRef: runProof.proofRef as never, validUntil: runProof.validUntil },
         waitProof: { proofRef: waitProof.proofRef as never, validUntil: waitProof.validUntil },
@@ -2481,6 +2673,7 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
         mergedJson,
         nextInputDigest: nextInputDigest as ContentDigest,
         nextEvidenceRule: validated.evidenceRule,
+        ...(stage === undefined ? {} : { secretGeneration: stage.generation }),
       },
     }
   }
@@ -2551,15 +2744,55 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
       }
     }
     let resolved: PersistenceResult<ResolveWaitResult>
+    let publishSecret: (() => boolean) | undefined
+    let replayInputVersion: number | undefined
     if (kind === 'submit') {
       const submit = command as LifecycleWaitInputCommand
       let submitPreparation: LifecycleSubmitPreparation | undefined
+      let storedValues = submit.values
+      let replayReceiptId: string | undefined
+      const recoverReplay = deps.lifecycle.readSecretInputReplay
+      if (recoverReplay !== undefined) {
+        const old = await recoverReplay({ scope: ctx.scope, runId: command.runId, commandId: command.commandId, waitId: command.waitId })
+        if (!old.ok) return { kind: 'internal' }
+        if (old.value !== null) {
+          const receipt = old.value
+          if (!ctx.isCurrent()) return { kind: 'not-found', resource: 'run' }
+          if (state.status === 'completed' || state.status === 'failed' || state.status === 'cancelled') return { kind: 'conflict', code: 'run_terminal' }
+          if (state.cancelRequestedAt !== undefined) return { kind: 'conflict', code: 'wait_cancelled' }
+          if (now >= receipt.deadline) return { kind: 'conflict', code: 'wait_deadline_expired' }
+          if (!('generation' in receipt)) {
+            if (openWait === undefined) return { kind: 'conflict', code: 'wait_state_conflict' }
+          } else {
+            if (receipt.waitId !== command.waitId || receipt.inputRevision !== command.inputVersion + 1) {
+              return { kind: 'conflict', code: 'idempotency_key_conflict' }
+            }
+            const partition = partitionWaitValues(submit.values, receipt.paths)
+            if (partition === undefined) return { kind: 'conflict', code: 'idempotency_key_conflict' }
+            const replay = deps.secretInputs?.replay({
+              ...receipt,
+              scope: ctx.scope,
+              runId: command.runId,
+              commandId: command.commandId,
+              actorId: submit.submittedBy,
+              values: partition.secrets,
+              ordinary: partition.stable,
+            })
+            if (replay !== 'same') return { kind: 'conflict', code: replay === 'different' ? 'idempotency_key_conflict' : 'wait_state_conflict' }
+            replayReceiptId = receipt.receiptId
+            replayInputVersion = receipt.inputRevision
+            storedValues = partition.ordinary
+          }
+        }
+      }
       if (openWait !== undefined) {
         const evidence = await prepareFirstSubmit(ctx, state, openWait, submit)
         if (evidence.kind === 'masked') return { kind: 'not-found', resource: evidence.resource }
         if (evidence.kind === 'conflict') return { kind: 'conflict', code: evidence.code }
         if (evidence.kind === 'internal') return { kind: 'internal' }
         submitPreparation = evidence.preparation
+        storedValues = evidence.secretValues ?? storedValues
+        publishSecret = evidence.publishSecret
         if (submitWaitingCall !== undefined && submitDefinition !== undefined && (submitDefinition.confirmation === true || evidence.confirmationRequired)) {
           nextWait = {
             waitId: localId('wait'),
@@ -2584,15 +2817,32 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
         decision: {
           kind: 'submit',
           submissionId: `inp_${command.commandId}`,
-          values: submit.values,
+          values: storedValues,
           submittedBy: submit.submittedBy,
         },
         now,
         ...(nextWait === undefined ? {} : { nextWait }),
         ...(submitPreparation === undefined ? {} : { submitPreparation }),
+        ...(replayReceiptId === undefined ? {} : { secretReplayReceiptId: replayReceiptId }),
       })
     } else {
       const decision = command as LifecycleWaitDecisionCommand
+      const call = state.calls.find((entry) => entry.operationId === wait.operationId)
+      if (openWait !== undefined && decision.decision === 'approve' && call?.secretInput !== undefined) {
+        const secret = call.secretInput
+        if (
+          secret.generation === undefined ||
+          !deps.secretInputs?.has({
+            scope: ctx.scope,
+            runId: command.runId,
+            operationId: wait.operationId,
+            inputRevision: call.inputRevision,
+            generation: secret.generation,
+            paths: secret.paths,
+          })
+        )
+          return { kind: 'conflict', code: 'wait_state_conflict' }
+      }
       resolved = await deps.interaction.resolveWait({
         scope: ctx.scope,
         commandId: command.commandId,
@@ -2630,6 +2880,13 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
       return { kind: 'internal' }
     }
     const persisted = resolved.value
+    if (persisted.replayed !== true && publishSecret !== undefined) {
+      if (!ctx.isCurrent()) return { kind: 'not-found', resource: 'run' }
+      if (!publishSecret()) return { kind: 'conflict', code: 'wait_state_conflict' }
+    }
+    if (kind === 'decision' && persisted.replayed !== true && (command as LifecycleWaitDecisionCommand).decision === 'reject') {
+      deps.secretInputs?.discard({ scope: ctx.scope, runId: command.runId, operationId: wait.operationId })
+    }
     const after = await readState(ctx.scope, command.runId)
     const operationCall = after?.calls.find((call) => call.operationId === wait.operationId)
     const persistedNextWait = persisted.nextWait
@@ -2637,7 +2894,7 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
       kind: persisted.replayed === true ? 'replayed' : 'committed',
       waitId: command.waitId,
       operationId: wait.operationId,
-      inputVersion: persistedNextWait?.inputRevision ?? operationCall?.inputRevision ?? command.inputVersion + 1,
+      inputVersion: replayInputVersion ?? persistedNextWait?.inputRevision ?? operationCall?.inputRevision ?? command.inputVersion + 1,
       operationStatus:
         persisted.operationStatus ??
         (persistedNextWait === undefined ? 'ready' : persistedNextWait.kind === 'confirmation' ? 'awaiting_approval' : 'awaiting_input'),
@@ -2976,7 +3233,10 @@ export function createLifecycleApplication(deps: LifecycleApplicationDependencie
         now,
       })
       if (closed) return
-      if (resolved.ok && resolved.value.replayed !== true) await drive(scope, item.runId)
+      if (resolved.ok && resolved.value.replayed !== true) {
+        deps.secretInputs?.discard({ scope, runId: item.runId, operationId: resolved.value.wait.operationId })
+        await drive(scope, item.runId)
+      }
     }
   }
 

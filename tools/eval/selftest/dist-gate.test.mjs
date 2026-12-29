@@ -58,6 +58,7 @@ test('P3 repository dist after pnpm build satisfies the hard gate with zero skip
 })
 
 const SERVER_DUAL_ENTRY_FILES = ['apps/server/dist/testing.js', 'apps/server/dist/governed.js']
+const PERSISTENCE_DIST_FILE = 'packages/lodestar-persistence/dist/index.js'
 const ALL_SERVER_ENTRY_FILES = ['apps/server/dist/index.js', 'apps/server/dist/main.js', ...SERVER_DUAL_ENTRY_FILES]
 
 function setBuiltFileMtime(root, relativePath, mtime) {
@@ -77,6 +78,38 @@ test('eval dist gate reports a missing testing or governed server artifact from 
       relativePath
     )
   }
+})
+
+test('eval dist gate reports the persistence sqlite artifact missing or stale independently', (t) => {
+  const missingRoot = createBuiltRoot(t)
+  rmSync(join(missingRoot, ...PERSISTENCE_DIST_FILE.split('/')), { force: true })
+  assert.throws(
+    () => assertEvalDistReady({ root: missingRoot }),
+    (error) =>
+      /requires built dist files: missing/.test(error.message) &&
+      error.message.includes(`missing ${PERSISTENCE_DIST_FILE}；`) &&
+      /请先运行 pnpm build/.test(error.message)
+  )
+
+  const staleRoot = createBuiltRoot(t)
+  const sourceMtime = new Date('2026-01-01T12:00:00.000Z')
+  const newerMtime = new Date(sourceMtime.getTime() + 60_000)
+  const olderMtime = new Date(sourceMtime.getTime() - 60_000)
+  for (const relativePath of [...ALL_SERVER_ENTRY_FILES, PERSISTENCE_DIST_FILE]) {
+    setBuiltFileMtime(staleRoot, relativePath, newerMtime)
+  }
+  const srcFile = join(staleRoot, 'packages', 'lodestar-persistence', 'src', 'newer-than-target.ts')
+  mkdirSync(dirname(srcFile), { recursive: true })
+  writeFileSync(srcFile, 'export {}\n', 'utf8')
+  utimesSync(srcFile, sourceMtime, sourceMtime)
+  setBuiltFileMtime(staleRoot, PERSISTENCE_DIST_FILE, olderMtime)
+  assert.throws(
+    () => assertEvalDistReady({ root: staleRoot }),
+    (error) =>
+      /requires fresh dist artifacts; stale/.test(error.message) &&
+      error.message.includes(`stale ${PERSISTENCE_DIST_FILE}；`) &&
+      /请先运行 pnpm build/.test(error.message)
+  )
 })
 
 test('eval dist gate reports only the stale testing or governed server artifact when other server entries are newer than source', (t) => {

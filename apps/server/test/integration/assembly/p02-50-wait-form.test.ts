@@ -733,3 +733,500 @@ it('rejects non-string legacy fields:[] input over real HTTP with 400 invalid_wa
     await rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })
+
+interface ReceiptModelCall {
+  readonly name: string
+  readonly args: Readonly<Record<string, unknown>>
+}
+
+interface ReceiptBackend {
+  readonly url: string
+  readonly requests: ReadonlyArray<Record<string, unknown>>
+  readonly writes: ReadonlyArray<unknown>
+  readonly close: () => Promise<void>
+  pushCall: (call: ReceiptModelCall | null) => void
+}
+
+async function startReceiptBackend(): Promise<ReceiptBackend> {
+  const requests: Record<string, unknown>[] = []
+  const writes: unknown[] = []
+  const calls: Array<ReceiptModelCall | null> = []
+  let callIndex = 0
+  const server: Server = createServer(async (request, response) => {
+    const url = new URL(request.url ?? '/', 'http://127.0.0.1')
+    request.setEncoding('utf8')
+    let body = ''
+    for await (const chunk of request) body += chunk
+    if (url.pathname === '/v1/chat/completions') {
+      const parsed = JSON.parse(body) as Record<string, unknown>
+      requests.push(parsed)
+      const messages = Array.isArray(parsed.messages) ? (parsed.messages as Array<Record<string, unknown>>) : []
+      const hasResult = messages.some((message) => message.role === 'tool' || message.role === 'toolResult')
+      const next = hasResult ? null : calls.shift()
+      response.writeHead(200, { 'content-type': 'text/event-stream' })
+      const send = (delta: object, finishReason: string | null) => {
+        response.write(
+          `data: ${JSON.stringify({
+            id: 'chatcmpl-ordinary-receipt',
+            object: 'chat.completion.chunk',
+            created: 1_700_000_000,
+            model: 'wait-model',
+            choices: [{ index: 0, delta, finish_reason: finishReason }],
+          })}\n\n`
+        )
+      }
+      if (next === undefined || next === null) {
+        send({ role: 'assistant', content: 'Receipt acknowledged.' }, null)
+        send({}, 'stop')
+      } else {
+        callIndex += 1
+        send(
+          {
+            role: 'assistant',
+            tool_calls: [
+              {
+                index: 0,
+                id: `call_${callIndex}`,
+                type: 'function',
+                function: { name: next.name, arguments: JSON.stringify(next.args) },
+              },
+            ],
+          },
+          null
+        )
+        send({}, 'tool_calls')
+      }
+      response.end('data: [DONE]\n\n')
+      return
+    }
+    response.setHeader('content-type', 'application/json')
+    if (url.pathname === '/api/device/add' && request.method === 'POST') {
+      writes.push(JSON.parse(body))
+      response.end(JSON.stringify({ error: 0 }))
+    } else if (url.pathname === '/api/device' && request.method === 'GET') {
+      response.end(JSON.stringify({ error: 0, result: { list: [], pagination: { total: 0 } } }))
+    } else {
+      response.writeHead(404).end(JSON.stringify({ error: 1 }))
+    }
+  })
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', resolve)
+  })
+  const address = server.address()
+  if (address === null || typeof address === 'string') throw new Error('Missing loopback server address')
+  return {
+    url: `http://127.0.0.1:${address.port}`,
+    requests,
+    writes,
+    pushCall: (call) => {
+      calls.push(call)
+    },
+    close: async () => {
+      server.closeAllConnections()
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+    },
+  }
+}
+
+function parseModelReceipts(request: Record<string, unknown>): Array<{
+  readonly toolCallId: string
+  readonly userSuppliedInputs: Record<string, unknown>
+  readonly result: Record<string, unknown>
+}> {
+  const messages = Array.isArray(request.messages) ? (request.messages as Array<Record<string, unknown>>) : []
+  const open = '[lodestar-tool-execution-receipt:v1]'
+  const close = '[/lodestar-tool-execution-receipt:v1]'
+  const receipts: Array<{ readonly toolCallId: string; readonly userSuppliedInputs: Record<string, unknown>; readonly result: Record<string, unknown> }> = []
+  for (const message of messages) {
+    if (message.role !== 'tool' && message.role !== 'toolResult') continue
+    const content = message.content
+    const text =
+      typeof content === 'string'
+        ? content
+        : Array.isArray(content)
+          ? content
+              .map((part) =>
+                typeof part === 'object' && part !== null && typeof (part as { text?: unknown }).text === 'string' ? (part as { text: string }).text : ''
+              )
+              .join('')
+          : ''
+    let cursor = 0
+    while (true) {
+      const start = text.indexOf(open, cursor)
+      if (start < 0) break
+      const end = text.indexOf(close, start + open.length)
+      if (end < 0) break
+      const parsed = JSON.parse(text.slice(start + open.length, end).trim()) as unknown
+      if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) throw new Error('receipt envelope must be an object')
+      const envelope = parsed as Record<string, unknown>
+      if (
+        typeof envelope.toolCallId !== 'string' ||
+        typeof envelope.userSuppliedInputs !== 'object' ||
+        envelope.userSuppliedInputs === null ||
+        Array.isArray(envelope.userSuppliedInputs) ||
+        typeof envelope.result !== 'object' ||
+        envelope.result === null ||
+        Array.isArray(envelope.result)
+      ) {
+        throw new Error('receipt envelope shape is invalid')
+      }
+      receipts.push({
+        toolCallId: envelope.toolCallId,
+        userSuppliedInputs: envelope.userSuppliedInputs as Record<string, unknown>,
+        result: envelope.result as Record<string, unknown>,
+      })
+      cursor = end + close.length
+    }
+  }
+  return receipts
+}
+
+it('governed commits ordinary form receipt before the next model request', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'lodestar-ordinary-receipt-'))
+  const databasePath = join(directory, 'runtime.db')
+  const capsetPath = fileURLToPath(new URL('../../../../../tools/eval/selftest/fixtures/eval-harness-capset/', import.meta.url))
+  const serial = 'SN-ORDINARY-RECEIPT'
+  const values = { type: 1, state: 1, description: 'Receipt device' }
+  const backend = await startReceiptBackend()
+  backend.pushCall({ name: 'device.add', args: { sn: serial } })
+  let started: Awaited<ReturnType<typeof startGovernedServer>> | undefined
+  try {
+    const store = openSqliteStore(databasePath)
+    store.close()
+    enableLifecycleGovernance(databasePath)
+    started = await startGovernedServer(
+      {
+        BACKEND_BASE_URL: `${backend.url}/api`,
+        CAPSET_DIR: capsetPath,
+        MODEL_BASE_URL: `${backend.url}/v1`,
+        MODEL_API_KEY: 'test-model-key',
+        MODEL_ID: 'wait-model',
+        LODESTAR_MODEL_THINKING_FORMAT: 'qwen-chat-template',
+        LODESTAR_SCOPE_POLICY: 'off',
+        LODESTAR_WRITE_TOOLS: 'on',
+        LODESTAR_APPROVAL_SWEEP_MS: '3600000',
+        LODESTAR_DB_PATH: databasePath,
+      },
+      {
+        governanceHost: { clock: { now: Date.now }, authority: AUTHORITY },
+        signals: false,
+        listen: (app) => app.listen({ host: '127.0.0.1', port: 0 }),
+      }
+    )
+    const headers = { 'x-lodestar-user': 'v1;id=actor_wait;u=Wait%20Actor', authorization: 'Bearer test-token', 'content-type': 'application/json' }
+    const baseUrl = started.address.replace(/\/$/, '')
+    const post = (path: string, value: object, extraHeaders: Record<string, string> = {}) =>
+      fetch(`${baseUrl}${path}`, { headers: { ...headers, ...extraHeaders }, method: 'POST', body: JSON.stringify(value) })
+    const readWaitsFor = async (id: string): Promise<readonly WaitView[]> => {
+      const response = await fetch(`${baseUrl}/runs/${id}/waits`, { headers })
+      expect(response.status).toBe(200)
+      return ((await response.json()) as WaitListResponse).waits
+    }
+    const readSnapshot = async (id: string) => {
+      const response = await fetch(`${baseUrl}/runs/${id}/snapshot`, { headers })
+      expect(response.status).toBe(200)
+      return (await response.json()) as { readonly run?: { readonly status?: string } }
+    }
+    const created = await post('/runs', { input: 'Add a device.' })
+    expect(created.status).toBe(202)
+    const createdBody = (await created.json()) as { readonly runId: string; readonly conversationId?: string }
+    const runId = createdBody.runId
+    expect(typeof createdBody.conversationId).toBe('string')
+    const wait = await waitUntil(async () => (await readWaitsFor(runId)).find((candidate) => candidate.kind === 'input'))
+    const inputPath = `/runs/${runId}/waits/${wait.id}/input`
+    const rejected = await post(inputPath, { inputVersion: 1, values: { type: 1 } })
+    expect(rejected.status).toBe(400)
+    expect(await rejected.json()).toMatchObject({ error: 'invalid_wait_input' })
+    expect(backend.requests).toHaveLength(1)
+    expect(backend.writes).toEqual([])
+
+    const submitHeaders = { 'idempotency-key': 'ordinary-receipt-submit' }
+    const submitted = await post(inputPath, { inputVersion: 1, values }, submitHeaders)
+    expect(submitted.status).toBe(201)
+    const submittedBody = await submitted.text()
+    expect(JSON.parse(submittedBody)).toMatchObject({ operationStatus: 'awaiting_approval' })
+    expect(submittedBody).not.toContain(values.description)
+    const replayed = await post(inputPath, { inputVersion: 1, values }, submitHeaders)
+    expect(replayed.status).toBe(200)
+    const replayedBody = await replayed.text()
+    expect(JSON.parse(replayedBody)).toMatchObject({ operationStatus: 'awaiting_approval' })
+    expect(replayedBody).not.toContain(values.description)
+    expect(backend.requests).toHaveLength(1)
+    expect(backend.writes).toEqual([])
+    const approval = await waitUntil(async () => (await readWaitsFor(runId)).find((candidate) => candidate.kind === 'approval'))
+    const approved = await post(`/runs/${runId}/waits/${approval.id}/decision`, { decision: 'approve' })
+    expect(approved.status).toBe(201)
+    await waitUntil(async () => ((await readSnapshot(runId)).run?.status === 'completed' ? true : undefined))
+    expect(backend.writes).toEqual([{ sn: serial, ...values }])
+    expect(backend.requests).toHaveLength(2)
+
+    const firstRequest = backend.requests[0]!
+    expect(parseModelReceipts(firstRequest)).toEqual([])
+    expect(JSON.stringify(firstRequest)).not.toContain(values.description)
+    const secondRequest = backend.requests[1]!
+    expect(JSON.stringify(secondRequest)).not.toContain('"role":"system","content":"Receipt device"')
+    const secondReceipts = parseModelReceipts(secondRequest)
+    expect(secondReceipts).toHaveLength(1)
+    const secondMessages = Array.isArray(secondRequest.messages) ? (secondRequest.messages as Array<Record<string, unknown>>) : []
+    const originalCallIds = [
+      ...secondMessages
+        .filter((message) => message.role === 'tool' && typeof message.tool_call_id === 'string')
+        .map((message) => message.tool_call_id as string),
+      ...secondMessages
+        .filter((message) => message.role === 'assistant' && Array.isArray(message.tool_calls))
+        .flatMap((message) => (message.tool_calls as Array<Record<string, unknown>>).map((call) => call.id))
+        .filter((id): id is string => typeof id === 'string'),
+    ]
+    expect(originalCallIds).toContain(secondReceipts[0]?.toolCallId)
+    expect(secondReceipts[0]?.result).toEqual({ status: 'succeeded', isError: false, truncated: false })
+    expect(secondReceipts[0]?.userSuppliedInputs).toEqual({
+      via: 'lodestar_wait_form',
+      inputVersion: 2,
+      fields: [
+        { path: 'description', value: values.description },
+        { path: 'state', value: values.state },
+        { path: 'type', value: values.type },
+      ],
+      truncated: false,
+    })
+
+    const db = new DatabaseSync(databasePath, { readOnly: true })
+    try {
+      const toolRows = db
+        .prepare(
+          "SELECT tool_text, tool_status, tool_is_error, tool_code, tool_user_supplied_inputs FROM runtime_session_entries WHERE run_id = ? AND kind = 'tool_result'"
+        )
+        .all(runId) as Array<Record<string, unknown>>
+      expect(toolRows).toHaveLength(1)
+      expect(toolRows[0]?.tool_status).toBe('succeeded')
+      expect(toolRows[0]?.tool_is_error).toBe(0)
+      expect(String(toolRows[0]?.tool_text)).not.toContain(values.description)
+      expect(JSON.parse(String(toolRows[0]?.tool_user_supplied_inputs))).toEqual(secondReceipts[0]?.userSuppliedInputs)
+      const receipts = db
+        .prepare("SELECT command_id, target_id, result_json FROM runtime_lifecycle_receipts WHERE run_id = ? AND kind = 'wait.input'")
+        .all(runId) as Array<Record<string, unknown>>
+      expect(receipts).toHaveLength(1)
+      const resultJson = JSON.parse(String(receipts[0]?.result_json)) as Record<string, unknown>
+      expect(resultJson.receiptInput).toMatchObject({ v: 1, valuesRedacted: values })
+      expect(String(receipts[0]?.result_json)).not.toContain('SN-ORDINARY-RECEIPT')
+    } finally {
+      db.close()
+    }
+
+    backend.pushCall(null)
+    const secondRun = await fetch(`${baseUrl}/runs`, {
+      method: 'POST',
+      headers: { ...headers, 'idempotency-key': 'ordinary-receipt-next-run' },
+      body: JSON.stringify({ input: 'Summarize the previous result.', conversationId: createdBody.conversationId }),
+    })
+    expect(secondRun.status).toBe(202)
+    const secondRunId = ((await secondRun.json()) as { readonly runId: string }).runId
+    await waitUntil(async () => ((await readSnapshot(secondRunId)).run?.status === 'completed' ? true : undefined))
+    expect(backend.requests).toHaveLength(3)
+    const nextFirstRequest = backend.requests[2]!
+    const nextReceipts = parseModelReceipts(nextFirstRequest)
+    expect(nextReceipts).toEqual(secondReceipts)
+    expect(JSON.stringify(nextFirstRequest).match(/\[lodestar-tool-execution-receipt:v1\]/g) ?? []).toHaveLength(1)
+  } finally {
+    await started?.close().catch(() => undefined)
+    await backend.close().catch(() => undefined)
+    await rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+  }
+})
+
+it('ordinary receipt codec masks trusted sensitive paths and bounds long or hostile values', async () => {
+  const { createGovernedOrdinaryReceiptCodec } = await import('../../../src/store/runtime/tool-receipt.js')
+  const codec = createGovernedOrdinaryReceiptCodec()
+  let projectedSecretReads = 0
+  const codecValues = { description: 'safe', apiKey: '***' }
+  Object.defineProperty(codecValues, 'secretCode', {
+    enumerable: true,
+    get() {
+      projectedSecretReads += 1
+      return 'RAW-SECRET-CANARY'
+    },
+  })
+  const captured = codec.captureSubmission({
+    operationId: 'op_codec',
+    waitId: 'wait_codec',
+    inputRevision: 2,
+    fields: [
+      { path: 'description', required: true, schema: { type: 'string' } },
+      { path: 'secretCode', secret: true, required: true, schema: { type: 'string' } },
+    ],
+    secretFieldPaths: ['apiKey'],
+    values: codecValues,
+  })
+  expect(projectedSecretReads).toBe(0)
+  expect(captured).toEqual({ v: 1, valuesRedacted: { description: 'safe', secretCode: '***', apiKey: '***' } })
+  expect(JSON.stringify(captured)).not.toContain('RAW-SECRET-CANARY')
+  const metadata = codec.formatMetadata({
+    operationId: 'op_codec',
+    inputVersion: 2,
+    secretFieldPaths: ['apiKey'],
+    submissions: [{ inputVersion: 2, valuesRedacted: captured!.valuesRedacted }],
+  })
+  expect(metadata).toBeDefined()
+  const parsedMetadata = JSON.parse(metadata!) as {
+    readonly via: string
+    readonly inputVersion: number
+    readonly truncated: boolean
+    readonly fields: readonly Record<string, unknown>[]
+  }
+  expect(parsedMetadata).toMatchObject({ via: 'lodestar_wait_form', inputVersion: 2, truncated: false })
+  expect(parsedMetadata.fields).toEqual([
+    { path: 'apiKey', masked: true, value: '***' },
+    { path: 'description', value: 'safe' },
+    { path: 'secretCode', masked: true, value: '***' },
+  ])
+  expect(Buffer.byteLength(metadata!, 'utf8')).toBeLessThanOrEqual(4096)
+  expect(metadata).not.toContain('RAW-SECRET-CANARY')
+
+  const longValue = 'x'.repeat(5000)
+  const longCaptured = codec.captureSubmission({
+    operationId: 'op_codec_long',
+    waitId: 'wait_codec_long',
+    inputRevision: 2,
+    fields: [{ path: 'description', required: true, schema: { type: 'string' } }],
+    secretFieldPaths: [],
+    values: { description: longValue },
+  })
+  expect(longCaptured).toBeDefined()
+  expect(Buffer.byteLength(JSON.stringify(longCaptured), 'utf8')).toBeLessThanOrEqual(16 * 1024)
+  const longMetadata = codec.formatMetadata({
+    operationId: 'op_codec_long',
+    inputVersion: 2,
+    secretFieldPaths: [],
+    submissions: [{ inputVersion: 2, valuesRedacted: longCaptured!.valuesRedacted }],
+  })
+  expect(longMetadata).toBeDefined()
+  expect(Buffer.byteLength(longMetadata!, 'utf8')).toBeLessThanOrEqual(4096)
+  const longParsed = JSON.parse(longMetadata!) as { readonly truncated: boolean; readonly fields: Array<{ readonly path: string; readonly value: string }> }
+  expect(longParsed.truncated).toBe(true)
+  expect(longParsed.fields[0]?.path).toBe('description')
+  expect(longParsed.fields[0]?.value.length).toBeLessThan(longValue.length)
+  expect(longParsed.fields[0]?.value).toContain('…[truncated]')
+
+  const hostile = 'line\n\u2028\u2029\u202e\u200b\u0000\\"end'
+  const hostileCaptured = codec.captureSubmission({
+    operationId: 'op_codec_hostile',
+    waitId: 'wait_codec_hostile',
+    inputRevision: 2,
+    fields: [{ path: 'description', required: true, schema: { type: 'string' } }],
+    secretFieldPaths: [],
+    values: { description: hostile },
+  })
+  expect(hostileCaptured).toBeDefined()
+  const hostileMetadata = codec.formatMetadata({
+    operationId: 'op_codec_hostile',
+    inputVersion: 2,
+    secretFieldPaths: [],
+    submissions: [{ inputVersion: 2, valuesRedacted: hostileCaptured!.valuesRedacted }],
+  })
+  expect(hostileMetadata).toBeDefined()
+  expect(hostileMetadata).not.toContain('\u2028')
+  expect(hostileMetadata).not.toContain('\u2029')
+  expect(hostileMetadata).not.toContain('\u202e')
+  expect(hostileMetadata).not.toContain('\u200b')
+  const hostileParsed = JSON.parse(hostileMetadata!) as { readonly fields: Array<{ readonly value: string }> }
+  expect(hostileParsed.fields[0]?.value).toBe(hostile)
+
+  const oversized = 'y'.repeat(20_000)
+  const oversizedCaptured = codec.captureSubmission({
+    operationId: 'op_codec_oversized',
+    waitId: 'wait_codec_oversized',
+    inputRevision: 2,
+    fields: [{ path: 'description', required: true, schema: { type: 'string' } }],
+    secretFieldPaths: [],
+    values: { description: oversized },
+  })
+  expect(oversizedCaptured).toEqual({ v: 1, valuesRedacted: { truncated: true, preview: '' } })
+  const oversizedMetadata = codec.formatMetadata({
+    operationId: 'op_codec_oversized',
+    inputVersion: 2,
+    secretFieldPaths: [],
+    submissions: [{ inputVersion: 2, valuesRedacted: oversizedCaptured!.valuesRedacted }],
+  })
+  expect(oversizedMetadata).toBeDefined()
+  expect(Buffer.byteLength(oversizedMetadata!, 'utf8')).toBeLessThanOrEqual(4096)
+  const oversizedParsed = JSON.parse(oversizedMetadata!) as { readonly fields: unknown[]; readonly truncated: boolean }
+  expect(oversizedParsed.fields).toEqual([])
+  expect(oversizedParsed.truncated).toBe(true)
+})
+
+it('stops before the model when context field proof omits entry.userSuppliedInputs', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'lodestar-ordinary-receipt-field-scope-'))
+  const databasePath = join(directory, 'runtime.db')
+  const capsetPath = fileURLToPath(new URL('../../../../../tools/eval/selftest/fixtures/eval-harness-capset/', import.meta.url))
+  const backend = await startReceiptBackend()
+  backend.pushCall(null)
+  const trimmedAuthority: AuthorityPort = {
+    async authorize(request) {
+      return {
+        outcome: 'granted',
+        scope: request.scope,
+        validUntil: request.now + 60_000,
+        proofRef: `proof-${request.action}`,
+        fieldScope: (request.fieldScope ?? []).filter((field) => field !== 'entry.userSuppliedInputs'),
+      }
+    },
+  }
+  let started: Awaited<ReturnType<typeof startGovernedServer>> | undefined
+  try {
+    const store = openSqliteStore(databasePath)
+    store.close()
+    enableLifecycleGovernance(databasePath)
+    started = await startGovernedServer(
+      {
+        BACKEND_BASE_URL: `${backend.url}/api`,
+        CAPSET_DIR: capsetPath,
+        MODEL_BASE_URL: `${backend.url}/v1`,
+        MODEL_API_KEY: 'test-model-key',
+        MODEL_ID: 'wait-model',
+        LODESTAR_MODEL_THINKING_FORMAT: 'qwen-chat-template',
+        LODESTAR_SCOPE_POLICY: 'off',
+        LODESTAR_WRITE_TOOLS: 'on',
+        LODESTAR_APPROVAL_SWEEP_MS: '3600000',
+        LODESTAR_DB_PATH: databasePath,
+      },
+      {
+        governanceHost: { clock: { now: Date.now }, authority: trimmedAuthority },
+        signals: false,
+        listen: (app) => app.listen({ host: '127.0.0.1', port: 0 }),
+      }
+    )
+    const headers = { 'x-lodestar-user': 'v1;id=actor_wait;u=Wait%20Actor', authorization: 'Bearer test-token', 'content-type': 'application/json' }
+    const created = await fetch(`${started.address.replace(/\/$/, '')}/runs`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ input: 'Need context proof.' }),
+    })
+    expect(created.status).toBe(202)
+    const { runId } = (await created.json()) as { readonly runId: string }
+    await waitUntil(async () => {
+      const db = new DatabaseSync(databasePath, { readOnly: true })
+      try {
+        const row = db.prepare('SELECT COUNT(*) AS count FROM runtime_authorization_blocks WHERE run_id = ?').get(runId) as { readonly count: number }
+        return row.count > 0 ? true : undefined
+      } finally {
+        db.close()
+      }
+    })
+    expect(backend.requests).toHaveLength(0)
+    expect(backend.writes).toEqual([])
+    const db = new DatabaseSync(databasePath, { readOnly: true })
+    try {
+      expect(
+        db.prepare("SELECT COUNT(*) AS count FROM runtime_session_entries WHERE run_id = ? AND kind IN ('assistant_message','tool_result')").get(runId)
+      ).toEqual({ count: 0 })
+      expect(db.prepare("SELECT COUNT(*) AS count FROM runtime_lifecycle_receipts WHERE run_id = ? AND kind = 'turn.commit'").get(runId)).toEqual({ count: 0 })
+    } finally {
+      db.close()
+    }
+  } finally {
+    await started?.close().catch(() => undefined)
+    await backend.close().catch(() => undefined)
+    await rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+  }
+})

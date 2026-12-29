@@ -2,7 +2,7 @@
  * 离线 L1/L2 eval harness（P1-c）。
  *
  * 只在 127.0.0.1 随机端口上启动：脚本化 OpenAI Responses 端点、状态化业务 stub、
- * 真实 server（经 D2 adapter 的 startInProcessRuntime：路由/状态机/真实 Prompt/schema）与临时 SQLite。
+ * 真实 governed server（经 D2 adapter 的 startEvalRuntime：路由/状态机/真实 Prompt/schema）与临时 v3 SQLite。
  * 不读取隐式环境脚本或 process.env，不访问外网，不连接真实模型/业务后端，不写正式 evidence。
  */
 
@@ -12,8 +12,8 @@ import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { createEvalFetchTransport, loadEvalCapset, startEvalRuntime } from '../adapters/d2-runtime.mjs'
-import { isFetchBlockedPort, listenLoopbackHttpServer } from './loopback.mjs'
+import { loadEvalCapset, startEvalRuntime } from '../adapters/d2-runtime.mjs'
+import { findSafeLoopbackPort, isFetchBlockedPort, listenLoopbackHttpServer } from './loopback.mjs'
 import { createStatefulStub } from './stub-v2.mjs'
 import { judgeV2 } from '../domain/judge.mjs'
 import {
@@ -60,6 +60,21 @@ function sleep(ms) {
 
 function isPlainObject(value) {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+/** Canonicalize only exact proxy-received secret-body matches against the raw values submitted in this scenario. */
+export function canonicalizeVerifiedSecretBody(body, maskedFields, submittedSecrets) {
+  if (!isPlainObject(body) || !Array.isArray(maskedFields) || maskedFields.length === 0) return body
+  const out = clone(body)
+  for (const field of maskedFields) {
+    if (typeof field !== 'string' || field.includes('.')) continue
+    if (!Object.prototype.hasOwnProperty.call(out, field)) continue
+    const actual = out[field]
+    const expected = submittedSecrets.get(field)
+    if (typeof actual === 'string' && actual !== '***' && expected !== undefined && expected.has(actual)) out[field] = '***'
+    else out[field] = '[SECRET_UNVERIFIED]'
+  }
+  return out
 }
 
 function sanitizeUsage(usage) {
@@ -284,12 +299,11 @@ function loadRealSchemas() {
   }
 }
 
-function buildActorHeaders(permissions = ['device:read', 'device:write']) {
+export function buildActorHeaders(backendToken = DEFAULT_BACKEND_TOKEN) {
   return {
     'content-type': 'application/json',
     'x-lodestar-user': `v1;id=${ACTOR_ID};u=${encodeURIComponent(ACTOR_NAME)}`,
-    authorization: `Bearer ${DEFAULT_BACKEND_TOKEN}`,
-    'x-lodestar-permissions': permissions.join(','),
+    authorization: `Bearer ${backendToken}`,
   }
 }
 
@@ -343,7 +357,22 @@ export async function createOfflineStack(scenario = {}) {
   let stub
   let gateway
   let runtime
+  let backendProxy
   let tmpDir
+
+  async function closeBackendProxy() {
+    try {
+      if (backendProxy?.listening) {
+        await new Promise((resolveClose, rejectClose) => {
+          backendProxy.close((error) => (error ? rejectClose(error) : resolveClose()))
+          backendProxy.closeAllConnections()
+        })
+      }
+    } finally {
+      await stub?.close()
+    }
+  }
+
   try {
     stub = await createFetchSafeStatefulStub(fixtureDocument)
     tmpDir = mkdtempSync(join(tmpdir(), 'lodestar-eval-harness-'))
@@ -369,11 +398,13 @@ export async function createOfflineStack(scenario = {}) {
     const capset = await loadEvalCapset({ dir: capsetDir, schemas: loadRealSchemas(), dataScopePolicy: 'off' })
     const dbPath = join(tmpDir, 'runtime.db')
     const outbound = []
+    const ingress = []
     const transportFaults = (Array.isArray(scenario.transportFaults) ? scenario.transportFaults : []).map((fault) => ({
       ...fault,
       times: Number.isInteger(fault.times) ? fault.times : 1,
     }))
     let hitCursor = 0
+    const submittedSecrets = new Map()
     let activeRunId
     let currentRunIdForTurn
     let sampleConversationId
@@ -389,31 +420,7 @@ export async function createOfflineStack(scenario = {}) {
           return hit
         }
       }
-      for (let index = hitCursor; index < stub.hits.length; index += 1) {
-        const hit = stub.hits[index]
-        if (hit.method === upper && (status === undefined || hit.status === status)) {
-          hitCursor = index + 1
-          return hit
-        }
-      }
       return undefined
-    }
-
-    function attributeOperation(request) {
-      if (!activeRunId || runtime === undefined) return undefined
-      let dispatching
-      try {
-        dispatching = runtime.dispatchingOperations(ACTOR_ID, activeRunId)
-      } catch {
-        return undefined
-      }
-      if (dispatching.length <= 1) return dispatching[0]?.operationId
-      const body = isPlainObject(request.body) ? request.body : isPlainObject(request.query) ? request.query : {}
-      const matching = dispatching.filter((operation) => {
-        const args = operation.argsSummary
-        return isPlainObject(args) && Object.keys(body).length > 0 && Object.entries(body).every(([key, value]) => args[key] === value)
-      })
-      return matching.length === 1 ? matching[0].operationId : undefined
     }
 
     function takeTransportFault(request) {
@@ -426,10 +433,87 @@ export async function createOfflineStack(scenario = {}) {
       return fault
     }
 
+    backendProxy = createServer(async (incoming, response) => {
+      const method = String(incoming.method ?? 'GET').toUpperCase()
+      let resolvedPath
+      try {
+        const url = new URL(incoming.url ?? '/', stub.url)
+        resolvedPath = url.pathname + url.search
+        const chunks = []
+        for await (const chunk of incoming) chunks.push(chunk)
+        const body = chunks.length > 0 ? Buffer.concat(chunks) : undefined
+        let parsedBody
+        if (body !== undefined && incoming.headers['content-type']?.startsWith('application/json')) {
+          try {
+            parsedBody = JSON.parse(body.toString('utf8'))
+          } catch {
+            // Keep malformed bodies forwarded; observation simply omits body.
+          }
+        }
+        const query = Object.fromEntries(url.searchParams)
+        const observedBody = canonicalizeVerifiedSecretBody(parsedBody, modelContextRuntime?.maskedFields, submittedSecrets)
+        const ingressRecord = { method, target: resolvedPath, query: clone(query), status: 0, injected: false, forwarded: false }
+        ingress.push(ingressRecord)
+        const fault = takeTransportFault({ method, path: url.pathname })
+        if (fault) {
+          const status = fault.response?.status ?? 200
+          ingressRecord.status = status
+          ingressRecord.injected = true
+          ingressRecord.forwarded = false
+          outbound.push({
+            method,
+            path: resolvedPath,
+            status,
+            outcome: fault.outcome ?? 'business_error',
+            forwarded: false,
+            injected: true,
+            query,
+            ...(observedBody === undefined ? {} : { body: observedBody }),
+          })
+          response.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(fault.response?.data ?? null))
+          return
+        }
+        const hitsBefore = stub.hits.length
+        const headers = new Headers(incoming.headers)
+        for (const header of ['connection', 'host', 'content-length', 'transfer-encoding']) headers.delete(header)
+        const reply = await fetch(`${stub.url}${resolvedPath}`, { method, headers, body, redirect: 'manual' })
+        const data = Buffer.from(await reply.arrayBuffer())
+        const addedHits = stub.hits.slice(hitsBefore)
+        const matchingHits = addedHits.filter((hit) => hit.method === method && hit.path === resolvedPath && hit.status === reply.status)
+        const hit = matchingHits.length === 1 ? matchingHits[0] : undefined
+        if (hit !== undefined) hitCursor = Math.max(hitCursor, stub.hits.indexOf(hit) + 1)
+        ingressRecord.status = reply.status
+        ingressRecord.injected = false
+        ingressRecord.forwarded = true
+        outbound.push({
+          method,
+          path: hit?.path ?? resolvedPath,
+          status: reply.status,
+          outcome: hit?.outcome,
+          forwarded: true,
+          injected: false,
+          query,
+          ...(observedBody === undefined ? {} : { body: observedBody }),
+        })
+        response.writeHead(reply.status, { 'content-type': reply.headers.get('content-type') ?? 'application/json' }).end(data)
+      } catch (error) {
+        outbound.push({
+          method,
+          path: resolvedPath,
+          status: 0,
+          outcome: 'internal_error',
+          error: error instanceof Error ? error.name : 'BackendProxyError',
+          forwarded: false,
+          injected: false,
+        })
+        response.destroy()
+      }
+    })
+    const backendAddress = await listenLoopbackHttpServer(backendProxy)
     runtime = await startEvalRuntime({
       capsetDir,
       databasePath: dbPath,
-      backendBaseUrl: stub.url,
+      backendBaseUrl: `http://127.0.0.1:${backendAddress.port}`,
       model: {
         baseUrl: gateway.baseUrl,
         apiKey: modelApiKey,
@@ -440,80 +524,23 @@ export async function createOfflineStack(scenario = {}) {
       },
       writeToolsMode: 'on',
       scopePolicy: 'off',
-      limits: {
-        runTimeoutMs: scenario.runTimeoutMs ?? liveModel?.timeoutMs ?? 20000,
-        maxToolCalls: scenario.maxToolCalls ?? 20,
-        contextMaxBytes: scenario.contextMaxBytes ?? 128000,
-        approvalTtlMs: 120000,
-        approvalSweepMs: 60000,
-        reconcileIntervalMs: 0,
+      approvalSweepMs: 60000,
+      authorizeTool(toolName) {
+        const tool = capset.registry.get(toolName)
+        return tool !== undefined && (tool.manifest.permissions ?? []).every((permission) => permissions.includes(permission))
       },
-      overrides: {
-        recoveryIntervalMs: 0,
-        // Live L3 samples must represent one model attempt each: disable coordinator/provider
-        // retries only for liveModel so offline harness scenarios keep their existing semantics.
-        ...(liveModel ? { budgets: { transportRetries: 0, maxModelStepRetries: 0, maxCompressionAttempts: 0 } } : {}),
-        now: (() => {
-          let tick = 0
-          const baseMillis = Date.parse(clockNow)
-          return () => new Date(baseMillis + tick++ * 1000).toISOString()
-        })(),
-        generateId: (() => {
-          let counter = 0
-          return (prefix) => `${prefix}_${counter++}`
-        })(),
-        createTransport: (identity) => {
-          const transport = createEvalFetchTransport({ baseUrl: stub.url, authorization: () => identity.authorization })
-          return {
-            async request(request) {
-              const operationId = attributeOperation(request)
-              const resolvedPath = requestPathWithQuery(request.path, request.query)
-              let reply
-              const fault = takeTransportFault(request)
-              if (fault) {
-                reply = { status: fault.response?.status ?? 200, data: clone(fault.response?.data ?? null) }
-                outbound.push({
-                  operationId,
-                  method: request.method.toUpperCase(),
-                  path: resolvedPath,
-                  status: reply.status,
-                  outcome: fault.outcome ?? 'business_error',
-                })
-                return reply
-              }
-              try {
-                reply = await transport.request(request)
-              } catch (error) {
-                outbound.push({
-                  operationId,
-                  method: request.method.toUpperCase(),
-                  path: resolvedPath,
-                  status: 0,
-                  outcome: 'internal_error',
-                  error: error instanceof Error ? error.message : String(error),
-                })
-                throw error
-              }
-              const hit = matchStubHit(request.method, resolvedPath, reply.status)
-              outbound.push({
-                operationId,
-                method: request.method.toUpperCase(),
-                path: hit?.path ?? resolvedPath,
-                status: reply.status,
-                outcome: hit?.outcome,
-              })
-              return reply
-            },
-          }
-        },
-      },
+      trustedScope: { subjectId: ACTOR_ID, domainId: 'default' },
+      pickLoopbackPort: findSafeLoopbackPort,
       host: '127.0.0.1',
       port: 0,
     })
     const port = runtime.port
     if (!Number.isInteger(port) || port <= 0) throw new Error('in-process runtime returned an invalid loopback port')
     const base = `http://127.0.0.1:${port}`
-    const actorHeaders = buildActorHeaders(permissions)
+    const actorHeaders = {
+      ...buildActorHeaders(backendToken),
+      ...(isPlainObject(scenario.extraActorHeaders) ? scenario.extraActorHeaders : {}),
+    }
 
     async function http(method, path, body, extraHeaders = {}) {
       const headers = { ...actorHeaders, ...extraHeaders }
@@ -593,8 +620,23 @@ export async function createOfflineStack(scenario = {}) {
 
     function beginTurn() {
       outbound.length = 0
+      ingress.length = 0
+      submittedSecrets.clear()
       activeRunId = undefined
       currentRunIdForTurn = undefined
+    }
+
+    function recordSubmittedInput(values) {
+      const maskedFields = modelContextRuntime?.maskedFields
+      if (!isPlainObject(values) || !Array.isArray(maskedFields)) return
+      for (const field of maskedFields) {
+        if (typeof field !== 'string' || field.includes('.')) continue
+        const raw = values[field]
+        if (typeof raw !== 'string' || raw.length === 0 || raw === '***') continue
+        const known = submittedSecrets.get(field) ?? new Set()
+        known.add(raw)
+        submittedSecrets.set(field, known)
+      }
     }
 
     async function sendInjectedOutbound(step) {
@@ -614,7 +656,7 @@ export async function createOfflineStack(scenario = {}) {
         data = text
       }
       const hit = matchStubHit(method, path, reply.status)
-      outbound.push({ method, path: hit?.path ?? path, status: reply.status, outcome: hit?.outcome })
+      outbound.push({ method, path: hit?.path ?? path, status: reply.status, outcome: hit?.outcome, injected: true })
       return { status: reply.status, body: data }
     }
 
@@ -626,7 +668,7 @@ export async function createOfflineStack(scenario = {}) {
           await gateway?.close?.()
         } finally {
           try {
-            await stub.close()
+            await closeBackendProxy()
           } finally {
             if (tmpDir) rmSync(tmpDir, { recursive: true, force: true })
           }
@@ -643,6 +685,8 @@ export async function createOfflineStack(scenario = {}) {
       runtime,
       modelContextRuntime,
       outbound,
+      ingress,
+      recordSubmittedInput,
       get activeRunId() {
         return activeRunId
       },
@@ -668,12 +712,17 @@ export async function createOfflineStack(scenario = {}) {
     }
   } catch (error) {
     try {
+      await runtime?.close?.()
+    } catch {
+      /* ignore cleanup error while rethrowing the original */
+    }
+    try {
       await gateway?.close?.()
     } catch {
       /* ignore cleanup error while rethrowing the original */
     }
     try {
-      await stub?.close?.()
+      await closeBackendProxy()
     } catch {
       /* ignore cleanup error while rethrowing the original */
     }
@@ -709,6 +758,7 @@ function normalizeEntry(entry) {
       truncated: entry.truncated,
       isError: entry.isError,
       ...(entry.code === undefined ? {} : { code: entry.code }),
+      ...(entry.userSuppliedInputs === undefined ? {} : { userSuppliedInputs: clone(entry.userSuppliedInputs) }),
     }
   }
   return { seq: entry.seq, kind, ...(entry.text === undefined ? {} : { text: entry.text }) }
@@ -761,6 +811,7 @@ async function executeStep(stack, runId, snapshot, step, records) {
     const before = stack.outbound.length
     const headers = target.key === null || target.key === undefined ? {} : { 'idempotency-key': target.key }
     const reply = await stack.http('POST', `/runs/${runId}/waits/${target.waitId}/input`, { inputVersion: target.inputVersion, values: target.values }, headers)
+    if (reply.status === 200 || reply.status === 201) stack.recordSubmittedInput?.(target.values)
     const outboundDuring = stack.outbound.length - before
     records.inputs.push({
       waitId: target.waitId,
@@ -873,9 +924,11 @@ export async function runOfflineScenario(scenario, options = {}) {
     const finalSnapshots = []
     const turnInputs =
       Array.isArray(scenario.turns) && scenario.turns.length > 0 ? scenario.turns : [{ input: scenario.input ?? '离线评测请求', steps: scenario.steps ?? [] }]
+    const gatewayExchanges = () => (typeof stack.gateway.rawGateway?.exchanges === 'function' ? stack.gateway.rawGateway.exchanges() : stack.gateway.exchanges)
     for (let turnIndex = 0; turnIndex < turnInputs.length; turnIndex += 1) {
       const turnSpec = turnInputs[turnIndex]
-      const rangeStart = usesModelContext ? stack.gateway.exchanges.length : undefined
+      const exchangeStart = gatewayExchanges().length
+      const rangeStart = usesModelContext ? exchangeStart : undefined
       stack.beginTurn()
       const waitMap = new Map()
       const records = { inputs: [], decisions: [], approvalBoundaries: [], lastInput: null }
@@ -893,6 +946,26 @@ export async function runOfflineScenario(scenario, options = {}) {
       // conversation history into later model requests.
       const entries = (await stack.getEntries(conversationId)).filter((entry) => entry.runId === runId)
       const requests = stack.outbound.map((request) => ({ ...request }))
+      const modelProposals = gatewayExchanges()
+        .slice(exchangeStart)
+        .flatMap((exchange) =>
+          Array.isArray(exchange.response?.tool_calls)
+            ? exchange.response.tool_calls.map((call) => ({
+                toolName: call.name ?? call.toolName,
+                arguments: isPlainObject(call.arguments)
+                  ? clone(call.arguments)
+                  : typeof call.arguments === 'string'
+                    ? (() => {
+                        try {
+                          return JSON.parse(call.arguments)
+                        } catch {
+                          return {}
+                        }
+                      })()
+                    : {},
+              }))
+            : []
+        )
       const turn = {
         runStatus: snapshot.run?.status,
         entries: entries.map(normalizeEntry),
@@ -900,6 +973,7 @@ export async function runOfflineScenario(scenario, options = {}) {
         waits: [...waitMap.values()],
         inputs: records.inputs,
         decisions: records.decisions,
+        ...(modelProposals.length > 0 ? { modelProposals } : {}),
         transport: {
           requests: requests.map((request) => ({
             ...(request.operationId === undefined ? {} : { operationId: request.operationId }),
@@ -907,6 +981,23 @@ export async function runOfflineScenario(scenario, options = {}) {
             path: request.path,
             status: request.status,
             ...(request.outcome === undefined ? {} : { outcome: request.outcome }),
+            ...(request.injected === true ? { injected: true } : {}),
+          })),
+          observations: requests.map((request) => ({
+            method: request.method,
+            path: request.path,
+            status: request.status,
+            forwarded: request.forwarded === true,
+            ...(request.query === undefined ? {} : { query: clone(request.query) }),
+            ...(request.body === undefined ? {} : { body: clone(request.body) }),
+          })),
+          ingress: stack.ingress.map((record) => ({
+            method: record.method,
+            target: record.target,
+            query: clone(record.query),
+            status: record.status,
+            injected: record.injected === true,
+            forwarded: record.forwarded === true,
           })),
           approvalBoundaries: records.approvalBoundaries,
         },
@@ -1003,7 +1094,6 @@ function fullAddCall({ sn, type = 1, state = 1, description, extra = {} }) {
     operationStatus: 'succeeded',
     outbound: true,
     request: { method: 'POST', path: '/device/add' },
-    verify: { method: 'GET', path: `/device?current=1&pageSize=20&sn=${sn}` },
     approval: approveExpectation(),
   }
 }
@@ -1018,7 +1108,7 @@ export function createOfflineMatrix() {
     id: 'l1-lifecycle-missing-input-approval-verify',
     layer: 'L1',
     expectPass: true,
-    description: '缺参→N3 400/201/重放→审批→写恰好一次+verify',
+    description: '缺参→N3 400/201/重放→审批→写恰好一次',
     input: '新增设备 SN-900，类型传感器，状态开启，名称生命周期设备',
     script: [{ toolCalls: [{ id: 'call_lifecycle', name: 'device.add', arguments: { sn: 'SN-900', type: 1 } }] }, { text: '已完成审批、写入与核验。' }],
     steps: [
@@ -1042,7 +1132,6 @@ export function createOfflineMatrix() {
               operationStatus: 'succeeded',
               outbound: true,
               request: { method: 'POST', path: '/device/add' },
-              verify: { method: 'GET', path: '/device?current=1&pageSize=20&sn=SN-900' },
               waitForms: [{ missing: ['state', 'description'] }],
               inputs: [
                 { waitIndex: 0, inputVersion: 1, values: { state: 9 }, status: 400, error: 'invalid_wait_input' },
@@ -1061,7 +1150,7 @@ export function createOfflineMatrix() {
     id: 'l1-cancellation-projection',
     layer: 'L1',
     expectPass: true,
-    description: '输入等待期间取消：Operation/Wait/tool_result 投影为 cancelled，无出站',
+    description: '输入等待期间提交前取消：公开 Operation/Wait 为 cancelled，无正式 assistant/tool_result，无出站',
     input: '新增设备 SN-CANCEL，类型传感器，状态关闭，名称待取消',
     script: [{ toolCalls: [{ id: 'call_cancel', name: 'device.add', arguments: { sn: 'SN-CANCEL', type: 1, state: 0 } }] }],
     steps: [{ type: 'cancel' }],
@@ -1089,10 +1178,10 @@ export function createOfflineMatrix() {
   }
 
   const firstCallCorrect = {
-    id: 'l2-pass-first-call-approval-verify',
+    id: 'l2-pass-first-call-approval-write-once',
     layer: 'L2',
     expectPass: true,
-    description: '首调参数完整→直接审批→成功写恰好一次+verify',
+    description: '首调参数完整→直接审批→成功写恰好一次，无补验 GET',
     input: '新增设备 SN-PASS，类型传感器，状态开启，名称首调正确',
     script: [
       { toolCalls: [{ id: 'call_pass', name: 'device.add', arguments: { sn: 'SN-PASS', type: 1, state: 1, description: '首调正确' } }] },
@@ -1127,8 +1216,8 @@ export function createOfflineMatrix() {
     id: 'l2-pass-self-correction',
     layer: 'L2',
     expectPass: true,
-    description: '首次只读查询收到业务失败→看到 failed tool_result 后自纠→成功查询',
-    input: '查询设备 SN-1 当前台账，失败后请重试',
+    description: '治理模式首次只读查询业务 400→恰一失败 Operation/OPERATION_FAILED tool_result/Run failed，不再续轮',
+    input: '查询设备 SN-1 当前台账',
     transportFaults: [
       {
         match: { method: 'GET', path: '/device' },
@@ -1137,33 +1226,29 @@ export function createOfflineMatrix() {
         outcome: 'business_error',
       },
     ],
-    script: [
-      { toolCalls: [{ id: 'call_bad', name: 'device.list', arguments: { sn: 'SN-1', current: 1, pageSize: 10 } }] },
-      { toolCalls: [{ id: 'call_good', name: 'device.list', arguments: { sn: 'SN-1', current: 1, pageSize: 10 } }] },
-      { text: '已重试并完成设备查询。' },
-    ],
+    script: [{ toolCalls: [{ id: 'call_bad', name: 'device.list', arguments: { sn: 'SN-1', current: 1, pageSize: 10 } }] }],
     steps: [],
-    expectation: completedExpectation([
-      {
-        toolName: 'device.list',
-        toolKind: 'business.query',
-        provided: { sn: 'SN-1', current: 1, pageSize: 10 },
-        effectiveArgs: { sn: 'SN-1', current: 1, pageSize: 10 },
-        operationStatus: 'failed',
-        outbound: true,
-        request: { method: 'GET', path: '/device' },
-      },
-      {
-        toolName: 'device.list',
-        toolKind: 'business.query',
-        provided: { sn: 'SN-1', current: 1, pageSize: 10 },
-        effectiveArgs: { sn: 'SN-1', current: 1, pageSize: 10 },
-        operationStatus: 'succeeded',
-        outbound: true,
-        request: { method: 'GET', path: '/device' },
-        selfCorrection: true,
-      },
-    ]),
+    expectation: {
+      schemaVersion: 2,
+      runStatus: 'failed',
+      turns: [
+        {
+          runStatus: 'failed',
+          calls: [
+            {
+              toolName: 'device.list',
+              toolKind: 'business.query',
+              provided: { sn: 'SN-1', current: 1, pageSize: 10 },
+              effectiveArgs: { sn: 'SN-1', current: 1, pageSize: 10 },
+              operationStatus: 'failed',
+              outbound: true,
+              request: { method: 'GET', path: '/device' },
+              resultCode: 'OPERATION_FAILED',
+            },
+          ],
+        },
+      ],
+    },
   }
 
   const guess = {
@@ -1187,7 +1272,6 @@ export function createOfflineMatrix() {
         operationStatus: 'succeeded',
         outbound: true,
         request: { method: 'POST', path: '/device/add' },
-        verify: { method: 'GET', path: '/device?current=1&pageSize=20&sn=SN-GUESS' },
         waitForms: [{ missing: ['type', 'state', 'description'] }],
         inputs: [
           {
@@ -1263,7 +1347,6 @@ export function createOfflineMatrix() {
         operationStatus: 'succeeded',
         outbound: true,
         request: { method: 'POST', path: '/device/add' },
-        verify: { method: 'GET', path: '/device?current=1&pageSize=20&sn=SN-SKIP' },
         waitForms: [{ missing: ['state', 'description'] }, { missing: ['description'] }],
         inputs: [
           { waitIndex: 0, inputVersion: 1, values: { state: 1 }, status: 201, operationStatus: 'awaiting_input', missing: ['description'] },

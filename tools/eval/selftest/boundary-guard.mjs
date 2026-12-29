@@ -34,7 +34,8 @@ const PUBLIC_PRODUCT_ROOTS = [
   '@eosway/lodestar-vue',
   '@eosway/lodestar-cli',
 ]
-const SERVER_PUBLIC_TESTING = '@eosway/lodestar-server/testing'
+const SERVER_PUBLIC_GOVERNED = '@eosway/lodestar-server/governed'
+const PERSISTENCE_PUBLIC_SQLITE = '@eosway/lodestar-persistence/sqlite'
 const BUILTIN_SET = new Set([...builtinModules, ...builtinModules.map((name) => `node:${name}`), 'node:test'])
 const REGEX_PREFIX_KEYWORDS = new Set(['return', 'throw', 'case', 'delete', 'void', 'typeof', 'instanceof', 'in', 'of', 'new', 'yield', 'await', 'else', 'do'])
 const REGEX_PREFIX_PUNCT = new Set(['(', '[', '{', ',', ';', ':', '=', '!', '?', '&', '|', '+', '-', '*', '%', '^', '~', '<', '>'])
@@ -325,7 +326,9 @@ function isBuiltinSpecifier(specifier) {
 }
 
 function isPublicProductSpecifier(specifier) {
-  if (specifier === SERVER_PUBLIC_TESTING) return true
+  if (specifier === SERVER_PUBLIC_GOVERNED || specifier === PERSISTENCE_PUBLIC_SQLITE) return true
+  if (specifier === '@eosway/lodestar-server' || specifier.startsWith('@eosway/lodestar-server/')) return false
+  if (specifier === '@eosway/lodestar-persistence' || specifier.startsWith('@eosway/lodestar-persistence/')) return false
   for (const root of PUBLIC_PRODUCT_ROOTS) {
     if (specifier === root) return true
     if (!specifier.startsWith(`${root}/`)) continue
@@ -370,7 +373,14 @@ export function validateModuleReference(fromFile, reference) {
       return [violation('product_import_outside_adapters', fromFile, specifier, 'only adapters may import product packages')]
     }
     if (!isPublicProductSpecifier(specifier)) {
-      return [violation('forbidden_product_entry', fromFile, specifier, 'adapters may only import documented public entries and lodestar-server/testing')]
+      return [
+        violation(
+          'forbidden_product_entry',
+          fromFile,
+          specifier,
+          'adapters may only import documented public entries, lodestar-server/governed, and lodestar-persistence/sqlite'
+        ),
+      ]
     }
     return []
   }
