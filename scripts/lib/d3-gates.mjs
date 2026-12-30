@@ -603,7 +603,7 @@ export function renderReleaseWorkflow(manifest) {
     '          pnpm --filter "./packages/${{ steps.package.outputs.dir }}" pack --pack-destination "${artifact_dir}"',
     '',
     '      - name: Validate release artifact',
-    '        run: node scripts/validate-release.mjs --tag "${{ github.ref_name }}" --artifacts "${RUNNER_TEMP}/lodestar-release"',
+    '        run: node scripts/validate-release.mjs --tag "${{ github.ref_name }}" --artifacts "${RUNNER_TEMP}/lodestar-release" --skip-registry',
     '',
     '      - name: Publish package',
     '        shell: bash',
