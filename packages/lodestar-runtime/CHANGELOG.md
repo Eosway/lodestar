@@ -1,22 +1,25 @@
 # Changelog
 
-## Migration to Capset A1 (breaking, next release; version/release handled separately)
+## [0.4.3](https://github.com/Eosway/lodestar/compare/lodestar-runtime@0.4.2...lodestar-runtime@0.4.3) (2026-12-30)
 
-Capset compilation, validation, registry, labels and file loading were fully migrated to `@eosway/lodestar-capset` / `@eosway/lodestar-capset/node`. The old runtime surface is removed with no alias, re-export or compatibility shim.
+**中文摘要**：收口受治理的部署入口，更新工具执行、模型预览和敏感输入边界，并将能力集编写和装载迁出 runtime。
+
+**English summary.** Updates governed deployment, tool execution, model previews, and sensitive inputs. Capset authoring and loading move out of runtime.
 
 ### ⚠ BREAKING CHANGES
 
-- **runtime root no longer exports Capset values**: `CapsetLoadError`, `ToolRegistry`, `bindingLabel`, `compileCapset`, `compileIndex`, `dataScopeReport`, `endpointLabel`, `validateManifest`. Import them from `@eosway/lodestar-capset`.
-- **runtime root no longer exports Capset compile/validation/registry types**: `CapsetFiles`, `CapsetIssue`, `CapsetLoadErrorOptions`, `CompileCapsetOptions`, `CompiledCapset`, `CompiledLeaf`, `CompiledIndex`, `CompiledMember`, `DataScopeEndpoint`, `DataScopePolicy`, `DataScopeReport`, `MemberCompileInput`, `MissingMember`, `PendingVerify`, `SchemaSet`, `UncoveredBinding`, `CapsetDiagnostic`, `RegisteredTool`, `ToolProvenance`, `InputCheck`, `InputValidator`, `OutputCheck`, `OutputValidator`. Import them from `@eosway/lodestar-capset`; runtime execution boundaries use `ToolRegistryView` (read-only).
-- **`@eosway/lodestar-runtime/node` is removed**: `loadCapset` and `LoadCapsetOptions` move to `@eosway/lodestar-capset/node`. Runtime tarballs no longer include `dist/node` and the subpath import fails with `ERR_PACKAGE_PATH_NOT_EXPORTED`.
-- **`RuntimeContext.registry` is narrowed to `ToolRegistryView`**: `{ get, has, names, values, manifests }`; runtime can no longer call `register`. `ToolRegistry` (mutable compile/assembly registry) lives in `@eosway/lodestar-capset`.
+- 从 `@eosway/lodestar-capset` 导入编译、校验、标签、可变 `ToolRegistry` 及相关类型，从 `@eosway/lodestar-capset/node` 导入 `loadCapset` 和 `LoadCapsetOptions`。旧 runtime Capset 导出和 `@eosway/lodestar-runtime/node` 已移除。执行侧 `RuntimeContext.registry` 使用只读 `ToolRegistryView`。
+- Server 部署改用 governed launcher 或 `@eosway/lodestar-server/governed`，提供可信治理宿主的授权与时钟。每轮模型投影读取宿主 `clock.now()` 并使用 Asia/Shanghai 时间，含跨午夜续轮。升级前备份 SQLite 数据库及其 WAL/SHM，或使用一致性快照。
 
-### Unchanged by this migration
+### 执行与数据边界
 
-- `bindingRevision` and capability revision synthesis remain in the server assembly with byte-identical output; `capabilityRevision = manifest.version`.
-- Input error paths/messages/missing order/truncation, binding/revision/schema/labels/dataScope validation, runtime capability selection and all public API/SSE/HTTP behaviour are preserved; the 15 governance routes (N1–N15) are unchanged.
-- `PLACEHOLDER`, `PathParamMissError`, `placeholdersOf`, `fillPath` moved to `@eosway/lodestar-core` as shared pure rules and remain re-exported from the runtime root for existing runtime execution callers; this is not a Capset compatibility alias.
-- `ajv` is no longer a runtime production dependency; it remains a devDependency for the existing governance-classification contract test. Package versions and release tags are not changed by this migration card.
+- 单条工具结果正文上限为 64 KiB（65,536 UTF-8 字节，含多字节文本）。超限正文按写入入口裁剪并标记，模型投影拒绝越界正文。
+- 在途模型预览仅发布已闭合、脱敏的前缀。预览没有逐 token 时效承诺，长段落或缺少句界的文本可能延迟。敏感表单值仅保存在当前进程内存，重启后须重新输入。
+
+### 首发部署范围 / Initial rollout
+
+- 使用 `LODESTAR_WRITE_TOOLS=off`，只开放查询类工具。远端业务写、写入审批及写后回查关闭，本地治理库仍记录任务状态、审计和回执。支持新建的当前 SQLite v3 库，或无未决写的当前 v3 库。旧库迁移、旧二进制读写新版库及跨版本回切未纳入本版支持范围。
+- Deploy with `LODESTAR_WRITE_TOOLS=off` and a fresh current SQLite v3 database, or an existing current v3 database with no unresolved writes. Remote business writes, write approvals, and post-write verification are disabled. Legacy database migration and cross-version rollback are outside the supported rollout.
 
 ## [0.4.2](https://github.com/Eosway/lodestar/compare/lodestar-runtime@0.4.1...lodestar-runtime@0.4.2) (2026-12-23)
 

@@ -1,19 +1,19 @@
 # Changelog
 
-## Migration to Capset A1 (breaking, next release; version/release handled separately)
+## [0.4.3](https://github.com/Eosway/lodestar/compare/lodestar-capset@0.4.2...lodestar-capset@0.4.3) (2026-12-30)
 
-The authoring, compilation, validation, registry, labels and file-loading ownership moved from `@eosway/lodestar-runtime` to this package. No production compatibility alias, re-export or forwarding entry is kept for the retired runtime Capset surface.
+**中文摘要**：能力集包接管编写、编译、校验、注册表、标签和文件装载，支持绑定查询参数的默认值。
 
-| Old import (removed)                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | New import                                                                                           |
-| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
-| `import { CapsetLoadError, ToolRegistry, bindingLabel, compileCapset, compileIndex, dataScopeReport, endpointLabel, validateManifest } from '@eosway/lodestar-runtime'`                                                                                                                                                                                                                                                                                                                           | from `@eosway/lodestar-capset`                                                                       |
-| runtime-root Capset compilation/validation/registry/DTO types (`CapsetFiles`, `CapsetIssue`, `CapsetLoadErrorOptions`, `CompileCapsetOptions`, `CompiledCapset`, `CompiledLeaf`, `CompiledIndex`, `CompiledMember`, `DataScopeEndpoint`, `DataScopePolicy`, `DataScopeReport`, `MemberCompileInput`, `MissingMember`, `PendingVerify`, `SchemaSet`, `UncoveredBinding`, `CapsetDiagnostic`, `RegisteredTool`, `ToolProvenance`, `InputCheck`, `InputValidator`, `OutputCheck`, `OutputValidator`) | from `@eosway/lodestar-capset` (runtime exposes `ToolRegistryView` for runtime execution boundaries) |
-| `import { loadCapset, type LoadCapsetOptions } from '@eosway/lodestar-runtime/node'`                                                                                                                                                                                                                                                                                                                                                                                                              | from `@eosway/lodestar-capset/node`                                                                  |
+**English summary.** Capset now owns authoring, compilation, validation, registry, labels, and file loading. Bindings can define query defaults.
 
-- **Root is pure**: `@eosway/lodestar-capset` has no Node built-in I/O; `@eosway/lodestar-capset/node` is the sole loader and built to `dist/node/index.js` / `dist/node/index.d.ts`.
-- **Dependency ownership**: `ajv` is a production dependency of this package; runtime keeps `ajv` only as a devDependency for its existing governance-classification contract test.
-- **Unchanged behaviour**: `bindingRevision` / capability revisions remain computed in the server assembly with byte-identical values; input error paths/messages, binding/revision/schema/labels/dataScope, runtime capability selection and API behaviour are unchanged. The 15 governance routes (N1–N15) are unchanged.
-- **External consumers**: migrate imports at the next breaking release; old runtime Capset imports and `@eosway/lodestar-runtime/node` are intentionally absent (no compatibility shim). Package versions and release tags are not changed by this migration card.
+### ⚠ BREAKING CHANGES
+
+- 将 `compileCapset`、`compileIndex`、`validateManifest`、`ToolRegistry`、`CapsetLoadError`、`bindingLabel`、`endpointLabel`、`dataScopeReport` 和相关编写、编译、注册表及校验类型的导入迁到 `@eosway/lodestar-capset`。
+- 将 `loadCapset` 和 `LoadCapsetOptions` 迁到 `@eosway/lodestar-capset/node`。该入口负责 Node 文件装载，包根可用于纯编译与校验。
+
+### 绑定
+
+- 绑定可为省略的出站查询参数提供默认值，显式查询参数保持调用者指定值。
 
 ## [0.4.2](https://github.com/Eosway/lodestar/compare/lodestar-capset@0.4.1...lodestar-capset@0.4.2) (2026-12-23)
 

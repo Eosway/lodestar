@@ -1,11 +1,20 @@
 # Changelog
 
-## Unreleased (A04-4 authorization contract)
+## [0.4.3](https://github.com/Eosway/lodestar/compare/lodestar-spec@0.4.2...lodestar-spec@0.4.3) (2026-12-30)
 
-- 新增终局错误码 `AUTHORIZATION_REVOKED`（500，`retryable:false`）与 `AUTHORIZATION_TIMEOUT`（500，`retryable:false`）；补齐公开续权的 403/409/503 wire 错误码。
-- 新增 `RunAuthorizationView`（精确 `state/blockId/requestRevision/deadline`），`RunView.authorization` 与 `RunStatusPayload.authorization` 为可选公开投影；无当前块或终局时省略。
-- 新增 `ReauthorizeRequest` / `ReauthorizeResponse`（202 精确 `runId/blockId/requestRevision/acceptedRevision/deadline`）与 `StreamReadyControl`（`v/type/runId/throughSeq/terminal` 五键）。
-- 旧载荷可继续省略新字段；`stream-ready` 三键旧形状不再合法，`run.status.authorization` 不得携带内部 round、context 或 proof。
+**中文摘要**：公开治理 HTTP 双码错误表、Run 授权状态和续权契约，并扩展绑定默认值和显式补交业务凭据的类型。
+
+**English summary.** Adds the governed HTTP error table, run authorization and reauthorization contracts, plus types for binding defaults and explicit credential resubmission.
+
+### ⚠ BREAKING CHANGES
+
+- 治理协议错误统一返回 HTTP 200 JSON，使用数字 `error` 与字符串 `code` 的固定配对，并携带 `Cache-Control: no-store`。直接调用方应在 HTTP 200 中识别并严格校验双码，可使用 `HTTP_ERROR_NUMBERS` 和 `ProtocolErrorResponse`。网关应保留状态、错误体和缓存头。已打开的 SSE 流继续遵循流协议。
+- `stream-ready` 现在要求 `v`、`type`、`runId`、`throughSeq` 和 `terminal` 五个字段。
+
+### 公开契约
+
+- `RunView` 与 `run.status` 可投影当前授权块四字段 `state`、`blockId`、`requestRevision`、`deadline`。新增 `ReauthorizeRequest`、`ReauthorizeResponse` 及授权撤销、超时错误码。
+- 绑定 schema 增加 `queryDefaults`。新增 `ResumeCredentialsRequest` 与 `ResumeCredentialsResponse`，用于显式补交业务凭据。
 
 ## [0.4.2](https://github.com/Eosway/lodestar/compare/lodestar-spec@0.4.1...lodestar-spec@0.4.2) (2026-12-23)
 

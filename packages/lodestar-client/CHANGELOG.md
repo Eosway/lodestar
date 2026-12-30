@@ -1,13 +1,29 @@
 # Changelog
 
-## Unreleased (A04-4 authorization and stream control)
+## [0.4.3](https://github.com/Eosway/lodestar/compare/lodestar-client@0.4.2...lodestar-client@0.4.3) (2026-12-30)
 
-- **Breaking**: 移除 `./contract` 子路径与构建入口（不再生成 `dist/contract.js` / `dist/contract.d.ts`）。旧导入去向：`LodestarClient`、`createLodestarClient`、`LodestarError`、`WIRE_ERROR_CODES`、`errorForStatus`、`identityHeaders` 与 client 专属类型（如 `ReauthorizeRunOptions`、`EventStreamCursor`、`SubscribeEventsOptions`）改从 `@eosway/lodestar-client` 根导入；`formatIdentityHeader`、`formatPermissionsHeader`、`IdentityEncodingError` 与 `Identity*` 类型改从 `@eosway/lodestar-spec` 导入；wire DTO（`RunAuthorizationView`、`ReauthorizeRequest`、`ReauthorizeResponse`、`StreamReadyControl` 等）从 client 根或 `@eosway/lodestar-spec` 导入。升级核对：从 client 根导入 SDK、从 spec 导入身份头编解码，并确认旧子路径解析抛 `ERR_PACKAGE_PATH_NOT_EXPORTED`。
-- **Breaking**: `stream-ready` 必须为精确五键并携带 `throughSeq`/`terminal`；`onStreamReady` 接收该元数据，`onEnd` 接收 `{lastEventSeq,terminal:true}` 且每订阅最多一次。缺合法 ready 的提前 EOF 与建流后 `reader.read` 失败在启用重连时按同一预算从最近获准游标以 `Last-Event-ID` 恢复（已提交事件不重复、`onEnd` 至多一次；预算耗尽抛可重试 `STREAM_ERROR`）；持久 seq 跳号/错 Run/非法帧等协议错误及取消立即退出。
-- 新增 `reauthorizeRun(runId,{blockId,requestRevision},{idempotencyKey})`，并导出 `RunAuthorizationView`、`ReauthorizeRequest`、`ReauthorizeResponse`、`ReauthorizeRunOptions`、`StreamReadyControl`；`requireRunView` 校验可选 `authorization` 精确四字段。
-- 503 `authorization_unavailable`、403 `authorization_revoked` 与新增授权/游标 409 为 `retryable:false`；旧 `wire` 错误码保持可读但不再接受新增非法形状。
-- 用户回调 `onEvent`/`onDelta` 抛错与传输失败分离：连接尝试仍为 1，不重试，拒绝为 `retryable:false` 的 `STREAM_ERROR`；`onEvent` 未成功应用的事件不推进已提交游标。真实 `reader.read` 失败仍按上述重连预算恢复。
-- 升级核对：运行 client unit/contract 与集成验证，确认 3 键 ready 不再被接受、`onEnd` 只在合法终局后一次触发、续权失败保留原等待态而非本地终局。
+**中文摘要**：SDK 解析治理 HTTP 双码，提供公开续权及更严格的 SSE 建流、断线恢复和终局回调。
+
+**English summary.** The SDK decodes governed HTTP errors, exposes reauthorization, and tightens SSE readiness, recovery, and terminal callbacks.
+
+### ⚠ BREAKING CHANGES
+
+- 将 `@eosway/lodestar-client/contract` 消费方迁到 client 根入口；身份头编解码与 wire DTO 建议从 `@eosway/lodestar-spec` 导入。
+- 新 Server 以 HTTP 200 返回治理协议错误。客户端通过 `LodestarError.code` 和 `details.error` 读取字符串和数字错误码，`status` 保留真实 HTTP 状态。应将 0.4.3 SDK 与新 Server 配套切换，禁止旧 0.4.2 SDK 接入新 Server。直接 HTTP 调用方也须适配双码。
+- SSE 要求严格五键 `stream-ready`；`onStreamReady` 收到 `{ throughSeq, terminal }`，`onEnd` 收到 `{ lastEventSeq, terminal: true }`，每次订阅最多一次。启用重连时，提前 EOF 或读流失败在预算内以最近已提交游标恢复。协议错误、取消和用户回调异常会退出。
+
+### 续权和身份回调
+
+- 使用 `reauthorizeRun(runId, { blockId, requestRevision }, { idempotencyKey })` 续权，读取 Run 的授权投影确认状态。
+- HTTP 200 的有效身份错误 11432、11401、11433、11434 各触发一次 `onUnauthorized`。授权撤销、其他治理错误及畸形双码不会触发。来自旧 Server 或网关的 HTTP 401 在合法字符串错误体或非 JSON 回退时保留既有回调。
+
+### 面板迁移
+
+- e03 的导入迁移已在隔离副本验证。发布后升级 client、Vue 及锁定依赖至 0.4.3，应用已验导入差分，再让 SDK 先行或与新 Server 同步切换。真实网关须保留 HTTP 200 JSON 错误体和 `no-store`，正式切换单独验收。
+
+### 工具目录
+
+- `capabilities()` 读取公开 `{ tools }` 目录，各工具只暴露公开字段。
 
 ## [0.4.2](https://github.com/Eosway/lodestar/compare/lodestar-client@0.4.1...lodestar-client@0.4.2) (2026-12-23)
 

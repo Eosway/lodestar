@@ -1,25 +1,20 @@
 # Changelog
 
-## Unreleased (A04-4 contract alignment)
+## [0.4.3](https://github.com/Eosway/lodestar/compare/lodestar-vue@0.4.2...lodestar-vue@0.4.3) (2026-12-30)
 
-**中文摘要**：`@eosway/lodestar-vue` 对齐 A04-4 公共契约：`RunView.authorization` / `run.status.authorization` 投影、严格五键 `stream-ready` 与 `onStreamReady/onEnd` 元数据、终局核对按 `(generation, runId)` 单飞去重；SDK 续权与授权类型由消费者直接从 client 根/spec 导入，本包不再代转出。无新增渲染组件或 composable 方法。
+**中文摘要**：面板通过 composable 投影授权状态和脱敏后的在途预览，合并流结束时的终局核对。SDK 导入改由 client/spec 提供。
 
-### BREAKING CHANGES
+**English summary.** The Vue composable projects authorization and redacted in-flight previews and coalesces terminal reconciliation. Import SDK values and wire types from client and spec.
 
-- **根入口不再代转出 SDK API，`@eosway/lodestar-client/contract` 子路径移除**：`@eosway/lodestar-vue` 只导出 `useLodestarTaskRun` 与 Vue 专属类型；`createLodestarClient`、`LodestarClient`、`LodestarError`、`WIRE_ERROR_CODES`、`errorForStatus`、`identityHeaders`、`formatIdentityHeader`、`formatPermissionsHeader`、`IdentityEncodingError` 及 SDK/wire 类型不再从 Vue 根导出。SDK 值/客户端专属类型改从 `@eosway/lodestar-client` 根导入，wire DTO 与 identity 编解码改从 `@eosway/lodestar-spec` 导入。
-- **`stream-ready` 控制帧改为严格五键**：旧 3 键 `{v:2,type:'stream-ready',runId}` 不再被接受；缺/多/错键、水位或顺序不符记 `invalid_stream_control`，不打开实时窗口。`onStreamReady` 现在接收 `{throughSeq,terminal}`，`onEnd` 接收 `{lastEventSeq,terminal:true}` 且每订阅最多一次；缺少合法 ready 的提前 EOF 按可重试中断处理。旧零参数回调在运行时可忽略新参数，但类型与依赖旧宽松行为的面板需升级。
-- **Vue 授权投影与终局收尾**：`run.authorization`（精确四字段 `state/blockId/requestRevision/deadline`）随 N5/N4 与 `run.status` 更新，`run.finished` 清空且不合成答复；`run.finished`、终局流尾 `onEnd` 与失败收尾合并为按 `(generation,runId)` 的一次 N4/N9 核对，follow 同键单飞。连接失败或建流后读取失败在 SDK 重连预算内不写业务终局；预算内从最近获准游标以 `Last-Event-ID` 恢复，持久事件与 `onEnd` 不重复；协议错误与取消立即退出。
-- **SDK 错误与重试口径**：`authorization_unavailable` 503 显式 `retryable:false`；`authorization_revoked` 403 与新增授权/游标 409 不自动重试；持久帧跳号或非法帧直接判不可重试 `STREAM_ERROR`；`onEvent`/`onDelta` 回调抛错同样不重试且不提交未应用事件的游标。使用方应读取可信快照/已提交终局并显式续权，不向旧 `wire` 码回落。
+### ⚠ BREAKING CHANGES
 
-### Features
+- Vue 根入口导出 `useLodestarTaskRun` 与 Vue 专属类型。将 `createLodestarClient`、`LodestarError` 等 SDK 值和客户端类型迁到 `@eosway/lodestar-client`，wire DTO 与身份编解码迁到 `@eosway/lodestar-spec`。同步采用新版 client 的五键 `stream-ready` 及回调契约。
+- 0.4.2 面板须升级 client/Vue 再接新版 Server。e03 导入差分在隔离副本通过测试与构建，正式依赖与锁升级及真实网关切换单独交付。
 
-- 续权相关类型不再由 Vue 根代转出：`RunAuthorizationView`、`ReauthorizeRequest`、`ReauthorizeResponse`、`StreamReadyControl` 从 `@eosway/lodestar-spec` 导入，`ReauthorizeRunOptions` 从 `@eosway/lodestar-client` 根导入；Vue 根仍提供 `useLodestarTaskRun` 与自身类型。
-- 面板可通过 `client.reauthorizeRun(runId,{blockId,requestRevision},{idempotencyKey})` 触发公开续权；`task.run` 展示 `authorization.state`，终态后自动清空。
+### 面板行为
 
-### 迁移与升级验证
-
-- 逐项旧入口/行为、新用法、导入示例、兼容影响和升级验证见 `packages/lodestar-vue/README.md` 的「A04-4 公开续权、授权投影与五键 `stream-ready`（未发版）」章节。
-- 升级后执行 `pnpm --filter @eosway/lodestar-client run build && pnpm --filter @eosway/lodestar-vue run build`，核对 `packages/lodestar-client/dist/index.d.ts` 的根导出面、`packages/lodestar-vue/dist/index.d.ts` 仅导出 `useLodestarTaskRun` 与 Vue 专属类型且无 SDK 代转出、`packages/lodestar-client/dist/contract.*` 不存在；确认旧子路径解析被拒绝，并从 client 根/spec/vue 三入口完成消费者编译与 Vue/client 的 unit/integration 测试。
+- `task.run.authorization` 随 Run 状态更新并在终局清空；流结束或跟随失败后的核对按当前跟随的 Run 合并。面板可用 client 的 `reauthorizeRun` 发起续权。
+- 在途预览来自服务端已脱敏的流投影，随后以持久事件和终局快照为准。
 
 ## [0.4.2](https://github.com/Eosway/lodestar/compare/lodestar-vue@0.4.1...lodestar-vue@0.4.2) (2026-12-23)
 

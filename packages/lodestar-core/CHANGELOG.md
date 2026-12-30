@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.4.3](https://github.com/Eosway/lodestar/compare/lodestar-core@0.4.2...lodestar-core@0.4.3) (2026-12-30)
+
+**中文摘要**：导出纯路径模板工具，供能力集校验与运行时共享。
+
+**English summary.** Exports pure path-template helpers for capability validation and runtime execution.
+
+- 可从 `@eosway/lodestar-core` 导入 `PLACEHOLDER`、`PathParamMissError`、`placeholdersOf` 和 `fillPath`。原 runtime 根路径导入继续可用。
+
 ## [0.4.2](https://github.com/Eosway/lodestar/compare/lodestar-core@0.4.1...lodestar-core@0.4.2) (2026-12-23)
 
 _`@eosway/lodestar-core` has no public API or implementation changes in 0.4.2. It is republished in lockstep with the six-package patch line; the wait-form execution-receipt feature ships in spec, runtime and the server, not here. This version also completes phases 1–5 of the 0.4.2 test-governance work: the core rule suite stays in its explicit unit layer and was trimmed to essential contract and safety anchors, the eval toolchain moved to the private `tools/eval` package, and the D3/release gates now come from one validated manifest._
