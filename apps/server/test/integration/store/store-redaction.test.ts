@@ -688,23 +688,23 @@ describe('runtime store redaction', () => {
       expect(String(argsSummary.preview)).not.toContain('"pin":"1"')
       store.updateRunStatus(ACTOR, 'run_1', { status: 'running', at: T1 })
       store.claimOperation(ACTOR, 'run_1', 'op_1', T1)
-      const bigX = Array.from({ length: 200 }, () => `1 ${'x'.repeat(70)}`)
+      const bigX = Array.from({ length: 201 }, () => `1 ${'x'.repeat(70)}`)
       const bigChart = {
         kind: 'bar' as const,
-        title: '1 '.repeat(7000),
+        title: '1 '.repeat(150),
         x: bigX,
         series: [{ name: '1 series', y: bigX.map(() => 1) }],
       }
       const settled = store.settleOperation(ACTOR, 'run_1', 'op_1', {
         at: T2,
         outcome: { kind: 'succeeded', outbound: true },
-        result: { summary: '1 '.repeat(5000), chart: bigChart },
+        result: { summary: '1 '.repeat(40_000), chart: bigChart },
       })
       const outcome = settled.operation.outcome
       expect(outcome?.kind).toBe('succeeded')
       if (outcome?.kind === 'succeeded') {
         expect(outcome.result?.summary?.endsWith('…（截断）')).toBe(true)
-        expect(Buffer.byteLength(outcome.result?.summary ?? '', 'utf8')).toBeLessThanOrEqual(8 * 1024)
+        expect(Buffer.byteLength(outcome.result?.summary ?? '', 'utf8')).toBeLessThanOrEqual(64 * 1024)
         expect(outcome.result?.chart).toMatchObject({ kind: 'bar', truncated: true })
         expect(outcome.result?.chart?.title).toMatch(/^\*\*\* /)
         expect(outcome.result?.chart?.series[0]?.name).toBe('*** series')
@@ -743,13 +743,13 @@ describe('runtime store redaction', () => {
         ok: true,
         outbound: true,
         reason: '1 '.repeat(200),
-        summary: '1 '.repeat(5000),
+        summary: '1 '.repeat(40_000),
         chart: bigChart,
         createdAt: T2,
       })
       expect(evidence.truncated).toBe(true)
       expect(evidence.summary?.endsWith('…（截断）')).toBe(true)
-      expect(Buffer.byteLength(evidence.summary ?? '', 'utf8')).toBeLessThanOrEqual(8 * 1024)
+      expect(Buffer.byteLength(evidence.summary ?? '', 'utf8')).toBeLessThanOrEqual(64 * 1024)
       expect(evidence.chart).toMatchObject({ kind: 'bar', truncated: true })
       expect(Buffer.byteLength(JSON.stringify(evidence.chart ?? {}), 'utf8')).toBeLessThanOrEqual(32 * 1024)
     } finally {

@@ -19,7 +19,6 @@
 | --------------------- | ------------------------------------------------------------ |
 | `src/model.ts`        | `createModels`、`openaiProvider`、`Model`、`Api`、`StreamFn` |
 | `src/agent-runner.ts` | `StreamFn`、`Api`、`Model`（均只作类型，用于 runner 选项）   |
-| `src/dev/smoke.ts`    | `Context`（仅用于连通性测试）                                |
 
 ## 模型装配的边界
 

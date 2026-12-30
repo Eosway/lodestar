@@ -1,7 +1,7 @@
 /**
  * 环境变量说明书。
  *
- * 这张表不参与读取——读取仍然在 `assembly/settings.ts`、`env/enum.ts`、`dev/*` 里。
+ * 这张表不参与读取——读取仍然在 `assembly/settings.ts`、`env/enum.ts` 里。
  * 它存在的理由只有一个：让「有哪些变量、哪个必填、缺省是什么、给谁用」有一处可查，
  * 而不是靠 grep 26 个 `env.X` 自己拼。
  *
@@ -14,21 +14,21 @@
 import { APPROVAL_LIMITS, CONTEXT_LIMITS, DEFAULT_RUNTIME_MODE, MODEL_THINKING, MODEL_THINKING_FORMAT } from './enum.js'
 
 /** 变量分组：只看名字不容易判断「这个变量影响什么」，分组让说明书可用。 */
-export type EnvGroup = 'model' | 'access' | 'storage' | 'service' | 'confirmation' | 'dev'
+export type EnvGroup = 'model' | 'access' | 'storage' | 'service' | 'confirmation'
 
 export interface EnvVarEntry {
   readonly name: string
   readonly group: EnvGroup
   /** 缺失即启动失败（`REQUIRED_ENV_VARS`）。 */
   readonly required: boolean
-  /** 未设置时的取值；没有缺省值（可选）或缺省值由脚本各自决定（`dev`）时不写。 */
+  /** 未设置时的取值；没有缺省值（可选）时不写。 */
   readonly default?: string | number
   /** 一句话说明：它改变什么、配错会怎样。 */
   readonly purpose: string
 }
 
 export const ENV_INVENTORY: readonly EnvVarEntry[] = [
-  // ── 模型：pi 的调用参数。除 `MODEL_PROMPT`/`MODEL_COST_*` 外都由 `readSettings` 读取。
+  // ── 模型：pi 的调用参数，均由 `readSettings` 读取。
   { name: 'MODEL_BASE_URL', group: 'model', required: true, purpose: '模型网关基地址；写错会在第一次调用时才暴露，故放在必填清单里。' },
   { name: 'MODEL_API_KEY', group: 'model', required: true, purpose: '模型网关的密钥；缺失时启动失败，避免服务起来但一次也问不动模型。' },
   { name: 'MODEL_ID', group: 'model', required: true, purpose: '模型标识（如 deepseek-chat）；与 baseUrl 一起决定请求打到哪。' },
@@ -50,12 +50,6 @@ export const ENV_INVENTORY: readonly EnvVarEntry[] = [
   },
   { name: 'MODEL_CONTEXT_WINDOW', group: 'model', required: false, purpose: '上下文窗口（正整数）；不设则用 pi 的缺省，设错会被解析期拒绝。' },
   { name: 'MODEL_MAX_TOKENS', group: 'model', required: false, purpose: '单次生成的最大 token 数（正整数）；不设则用 pi 的缺省。' },
-  { name: 'MODEL_PROMPT', group: 'dev', required: false, purpose: '仅 `dev/smoke*` 脚本使用的一次性提示词；两个脚本各有自己的缺省句。' },
-  { name: 'MODEL_COST_INPUT', group: 'dev', required: false, purpose: '仅 smoke 脚本：输入侧每百万 token 单价（允许小数）；只影响脚本里的成本估算。' },
-  { name: 'MODEL_COST_OUTPUT', group: 'dev', required: false, purpose: '仅 smoke 脚本：输出侧每百万 token 单价；只影响脚本里的成本估算。' },
-  { name: 'MODEL_COST_CACHE_READ', group: 'dev', required: false, purpose: '仅 smoke 脚本：缓存读取单价；缺省 0。' },
-  { name: 'MODEL_COST_CACHE_WRITE', group: 'dev', required: false, purpose: '仅 smoke 脚本：缓存写入单价；缺省 0。' },
-
   // ── 接入：后端地址、身份与监听边界。
   { name: 'BACKEND_BASE_URL', group: 'access', required: true, purpose: 'capset 里工具指向的后端基地址；缺失时启动失败（否则每次调用都在拼一个空地址）。' },
   {
@@ -187,4 +181,4 @@ export const ENV_INVENTORY: readonly EnvVarEntry[] = [
 ]
 
 /** 分组，按「读说明书的人会先找哪一类」排序。 */
-export const ENV_GROUPS: readonly EnvGroup[] = ['model', 'access', 'storage', 'service', 'confirmation', 'dev']
+export const ENV_GROUPS: readonly EnvGroup[] = ['model', 'access', 'storage', 'service', 'confirmation']

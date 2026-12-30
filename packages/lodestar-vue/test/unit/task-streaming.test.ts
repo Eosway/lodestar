@@ -55,14 +55,14 @@ describe('task streaming and pending tools', () => {
     streams.delta('run-1', delta('run-1', 'msg-retry', '旧尝试', 'attempt-A'))
     streams.delta('run-1', delta('run-1', 'msg-retry', '新-', 'attempt-B'))
     streams.delta('run-1', delta('run-1', 'msg-retry', '答复', 'attempt-B'))
+    expect(task.streamingMessages.value).toEqual([{ messageId: 'msg-retry', runId: 'run-1', text: '新-答复', attemptId: 'attempt-B' }])
     streams.delta('run-1', delta('run-1', 'msg-legacy', '片段一'))
     streams.delta('run-1', delta('run-1', 'msg-legacy', '片段二'))
     streams.delta('run-1', delta('run-1', 'msg-other', '独立', 'attempt-X'))
 
     const streaming = task.streamingMessages.value
-    expect(streaming).toHaveLength(3)
+    expect(streaming).toHaveLength(2)
     expect(Object.fromEntries(streaming.map((message) => [message.messageId, message]))).toEqual({
-      'msg-retry': { messageId: 'msg-retry', runId: 'run-1', text: '新-答复', attemptId: 'attempt-B' },
       'msg-legacy': { messageId: 'msg-legacy', runId: 'run-1', text: '片段一片段二' },
       'msg-other': { messageId: 'msg-other', runId: 'run-1', text: '独立', attemptId: 'attempt-X' },
     })

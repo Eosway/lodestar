@@ -677,7 +677,7 @@ async function startCanceledUnknownRun(address: string, databasePath: string, pr
 }
 
 describe('P02-50 lifecycle command gate order over real HTTP', () => {
-  it('returns 409 conversation_busy for concurrent reauthorize/cancel/resume while the first request holds the gate', async () => {
+  it('returns conversation_busy for concurrent reauthorize/cancel/resume while the first request holds the gate', async () => {
     const databasePath = prepareDatabase('gate')
     const capset = await minimalCapset()
     const fixture = makeHost()
@@ -743,12 +743,12 @@ describe('P02-50 lifecycle command gate order over real HTTP', () => {
     expect(fixture.executionCalls).toHaveLength(executionBefore + 1)
     release()
     fixture.setExecutionGate(undefined)
-    expect(busyReauthorize.status).toBe(409)
-    expect(busyReauthorizeBody).toMatchObject({ error: 'conversation_busy' })
-    expect(busyCancel.status).toBe(409)
-    expect(busyCancelBody).toMatchObject({ error: 'conversation_busy' })
-    expect(busyResume.status).toBe(409)
-    expect(busyResumeBody).toMatchObject({ error: 'conversation_busy' })
+    expect(busyReauthorize.status).toBe(200)
+    expect(busyReauthorizeBody).toMatchObject({ error: 11478, code: 'conversation_busy' })
+    expect(busyCancel.status).toBe(200)
+    expect(busyCancelBody).toMatchObject({ error: 11478, code: 'conversation_busy' })
+    expect(busyResume.status).toBe(200)
+    expect(busyResumeBody).toMatchObject({ error: 11478, code: 'conversation_busy' })
     const firstResponse = await first
     expect(firstResponse.status).toBe(202)
     await waitUntil(async () => {
@@ -887,7 +887,8 @@ describe('P02-50 lifecycle command gate order over real HTTP', () => {
       headers,
       body: JSON.stringify({ decision: 'reject' }),
     })
-    expect(conflictScenario.status).toBe(409)
+    expect(conflictScenario.status).toBe(200)
+    expect(await conflictScenario.json()).toEqual({ error: 11472, code: 'wait_already_decided' })
     expect(controlCalls.drive).toBe(0)
   })
 
@@ -934,13 +935,15 @@ describe('P02-50 lifecycle command gate order over real HTTP', () => {
       headers: { ...headers, 'idempotency-key': 'p02-50-wait-conflict-wrong-method' },
       body: JSON.stringify({ inputVersion: 1, values: {} }),
     })
-    expect(wrongMethod.status).toBe(409)
+    expect(wrongMethod.status).toBe(200)
+    expect(await wrongMethod.json()).toEqual({ error: 11476, code: 'wait_kind_mismatch' })
     const missing = await fetch(`${address}/runs/${runId}/waits/wait_missing/decision`, {
       method: 'POST',
       headers,
       body: JSON.stringify({ decision: 'approve' }),
     })
-    expect(missing.status).toBe(404)
+    expect(missing.status).toBe(200)
+    expect(await missing.json()).toEqual({ error: 11437, code: 'wait_not_found' })
     expect(bindSpy).not.toHaveBeenCalled()
     expect(controlCalls.requestWake).toBe(0)
     expect(controlCalls.drive).toBe(0)
@@ -1005,9 +1008,10 @@ describe('P02-50 lifecycle command gate order over real HTTP', () => {
       headers: { ...headers, 'idempotency-key': 'p02-50-gate-side-resume' },
       body: JSON.stringify({ kind: 'resume-credentials' }),
     })
-    expect(busyReauthorize.status).toBe(409)
-    expect(busyCancel.status).toBe(409)
-    expect(busyResume.status).toBe(409)
+    for (const response of [busyReauthorize, busyCancel, busyResume]) {
+      expect(response.status).toBe(200)
+      expect(await response.json()).toEqual({ error: 11478, code: 'conversation_busy' })
+    }
     expect(controlCalls).toEqual(callsBefore)
     expect(bindSpy.mock.calls.length).toBe(bindBefore)
     release()
@@ -1203,8 +1207,8 @@ describe('P02-50 lifecycle command gate order over real HTTP', () => {
       headers: { ...headers, 'idempotency-key': 'p02-50-wait-submit-expired' },
       body: JSON.stringify({ inputVersion: 1, values: { description: 'too late' } }),
     })
-    expect(expired.status).toBe(409)
-    expect(await expired.json()).toMatchObject({ error: 'wait_expired' })
+    expect(expired.status).toBe(200)
+    expect(await expired.json()).toMatchObject({ error: 11474, code: 'wait_expired' })
     expect(bindSpy).not.toHaveBeenCalled()
     expect(controlCalls.requestWake).toBe(0)
     expect(controlCalls.drive).toBe(0)
@@ -1377,7 +1381,8 @@ describe('P02-50 lifecycle command gate order over real HTTP', () => {
         headers,
         body: JSON.stringify({ decision: 'approve' }),
       })
-      expect(staleDecision.status).toBe(404)
+      expect(staleDecision.status).toBe(200)
+      expect(await staleDecision.json()).toEqual({ error: 11435, code: 'run_not_found' })
       expect(bindSpy).not.toHaveBeenCalled()
       current = true
       const stillOpen = await fetch(`${address}/runs/${runId}/waits`, { headers })
@@ -1390,7 +1395,8 @@ describe('P02-50 lifecycle command gate order over real HTTP', () => {
         headers: { ...headers, 'idempotency-key': 'p02-50-wait-stale-input' },
         body: JSON.stringify({ inputVersion: 1, values: { description: 'stale' } }),
       })
-      expect(staleInput.status).toBe(404)
+      expect(staleInput.status).toBe(200)
+      expect(await staleInput.json()).toEqual({ error: 11435, code: 'run_not_found' })
       expect(bindSpy).not.toHaveBeenCalled()
       current = true
       const stillWaiting = await fetch(`${address}/runs/${runId}/snapshot`, { headers })
@@ -2055,8 +2061,8 @@ describe('P02-50 lifecycle command gate order over real HTTP', () => {
     const rejected = await b2PostDecision(address, runId, waitId, 'reject')
     const rejectedBody = (await rejected.json()) as Record<string, unknown>
     expect(b2Snapshot(databasePath, runId)).toBe(before)
-    expect(rejected.status).toBe(409)
-    expect(rejectedBody).toMatchObject({ error: 'wait_already_decided' })
+    expect(rejected.status).toBe(200)
+    expect(rejectedBody).toMatchObject({ error: 11472, code: 'wait_already_decided' })
     expect(bindSpy).not.toHaveBeenCalled()
     expect(controlCalls).toMatchObject({ decideWait: 1, requestWake: 0, releaseAdmissionGate: 1, drainPendingWake: 1, drive: 0 })
     expect(model.requests).toHaveLength(1)
@@ -2196,8 +2202,8 @@ describe('P02-50 lifecycle command gate order over real HTTP', () => {
     expect(replay.status).toBe(200)
     expect(await replay.json()).toEqual(decision)
     const reverse = await b2PostDecision(address, runId, waitId, 'approve')
-    expect(reverse.status).toBe(409)
-    expect(await reverse.json()).toMatchObject({ error: 'wait_already_decided' })
+    expect(reverse.status).toBe(200)
+    expect(await reverse.json()).toMatchObject({ error: 11472, code: 'wait_already_decided' })
     expect(b2Snapshot(databasePath, runId)).toBe(stableSnapshot)
     expect(bindSpy).not.toHaveBeenCalled()
     expect(controlCalls).toMatchObject({ decideWait: 0, requestWake: 0, releaseAdmissionGate: 0, drainPendingWake: 0, drive: 0 })
@@ -2210,13 +2216,16 @@ describe('P02-50 lifecycle command gate order over real HTTP', () => {
     winnerBody: Record<string, unknown>,
     sameAction: boolean
   ): 'closed-same' | 'conversation_busy' | 'wait_already_decided' {
-    if (sameAction && loser.status === 200) {
+    if (sameAction && !('code' in loser.body)) {
       expect(loser.body).toEqual(winnerBody)
       return 'closed-same'
     }
-    expect(loser.status).toBe(409)
-    expect(loser.body.error === 'conversation_busy' || loser.body.error === 'wait_already_decided').toBe(true)
-    return loser.body.error === 'conversation_busy' ? 'conversation_busy' : 'wait_already_decided'
+    expect(loser.status).toBe(200)
+    expect([
+      { error: 11478, code: 'conversation_busy' },
+      { error: 11472, code: 'wait_already_decided' },
+    ]).toContainEqual(loser.body)
+    return loser.body.code === 'conversation_busy' ? 'conversation_busy' : 'wait_already_decided'
   }
 
   function b2ExpectRaceControlCounts(phase: 'closed-same' | 'conversation_busy' | 'wait_already_decided'): void {
@@ -2277,8 +2286,8 @@ describe('P02-50 lifecycle command gate order over real HTTP', () => {
       expect(replay.status).toBe(200)
       expect(await replay.json()).toEqual(winner.body)
       const reverse = await b2PostDecision(address, runId, waitId, 'approve')
-      expect(reverse.status).toBe(409)
-      expect(await reverse.json()).toMatchObject({ error: 'wait_already_decided' })
+      expect(reverse.status).toBe(200)
+      expect(await reverse.json()).toMatchObject({ error: 11472, code: 'wait_already_decided' })
       expect(b2Snapshot(databasePath, runId)).toBe(stableSnapshot)
       expect(bindSpy).not.toHaveBeenCalled()
       expect(controlCalls).toMatchObject({
@@ -2347,8 +2356,8 @@ describe('P02-50 lifecycle command gate order over real HTTP', () => {
       expect(replay.status).toBe(200)
       expect(await replay.json()).toEqual(winner.body)
       const reverse = await b2PostDecision(address, runId, waitId, action === 'reject' ? 'approve' : 'reject')
-      expect(reverse.status).toBe(409)
-      expect(await reverse.json()).toMatchObject({ error: 'wait_already_decided' })
+      expect(reverse.status).toBe(200)
+      expect(await reverse.json()).toMatchObject({ error: 11472, code: 'wait_already_decided' })
       expect(b2Snapshot(databasePath, runId)).toBe(stableSnapshot)
       expect(bindSpy).not.toHaveBeenCalled()
       expect(controlCalls).toMatchObject({
@@ -2389,8 +2398,8 @@ describe('P02-50 lifecycle command gate order over real HTTP', () => {
         drive: 0,
       })
       const rejectedAfterApprove = await b2PostDecision(address, runId, waitId, 'reject')
-      expect(rejectedAfterApprove.status).toBe(409)
-      expect(await rejectedAfterApprove.json()).toMatchObject({ error: 'wait_already_decided' })
+      expect(rejectedAfterApprove.status).toBe(200)
+      expect(await rejectedAfterApprove.json()).toMatchObject({ error: 11472, code: 'wait_already_decided' })
       expect(bindSpy).toHaveBeenCalledTimes(1)
       expect(controlCalls).toMatchObject({
         decideWait: 1,
@@ -2422,8 +2431,8 @@ describe('P02-50 lifecycle command gate order over real HTTP', () => {
       expect(replay.status).toBe(200)
       expect(await replay.json()).toEqual(approved)
       const reverse = await b2PostDecision(address, runId, waitId, 'reject')
-      expect(reverse.status).toBe(409)
-      expect(await reverse.json()).toMatchObject({ error: 'wait_already_decided' })
+      expect(reverse.status).toBe(200)
+      expect(await reverse.json()).toMatchObject({ error: 11472, code: 'wait_already_decided' })
       expect(b2Snapshot(databasePath, runId)).toBe(stableSnapshot)
       expect(bindSpy).not.toHaveBeenCalled()
       expect(controlCalls).toMatchObject({
@@ -2471,8 +2480,8 @@ describe('P02-50 lifecycle command gate order over real HTTP', () => {
     const rejected = await b2PostDecision(address, runId, waitId, 'reject')
     const rejectedBody = (await rejected.json()) as Record<string, unknown>
     expect(b2Snapshot(databasePath, runId)).toBe(before)
-    expect(rejected.status).toBe(409)
-    expect(rejectedBody).toMatchObject({ error: 'wait_already_decided' })
+    expect(rejected.status).toBe(200)
+    expect(rejectedBody).toMatchObject({ error: 11472, code: 'wait_already_decided' })
     expect(bindSpy).not.toHaveBeenCalled()
     expect(controlCalls).toMatchObject({ decideWait: 1, requestWake: 0, releaseAdmissionGate: 1, drainPendingWake: 1, drive: 0 })
     expect(model.requests).toHaveLength(1)
@@ -2571,8 +2580,8 @@ describe('P02-50 lifecycle command gate order over real HTTP', () => {
       expect(replay.status).toBe(200)
       expect(await replay.json()).toEqual(decision)
       const reverse = await b2PostDecision(address, runId, waitId, 'approve')
-      expect(reverse.status).toBe(409)
-      expect(await reverse.json()).toMatchObject({ error: 'wait_already_decided' })
+      expect(reverse.status).toBe(200)
+      expect(await reverse.json()).toMatchObject({ error: 11472, code: 'wait_already_decided' })
       expect(bindSpy).not.toHaveBeenCalled()
       expect(controlCalls.requestWake).toBe(0)
       expect(model.requests).toHaveLength(1)
@@ -3299,8 +3308,8 @@ describe('Real HTTP first tool execution authorization', () => {
       headers: { ...requestHeaders, 'idempotency-key': 'operation-reauthorize-1' },
       body: JSON.stringify({ blockId: required.blockId, requestRevision: required.requestRevision }),
     })
-    expect(finalReplay.status).toBe(409)
-    expect(await finalReplay.json()).toEqual({ error: 'run_not_resumable' })
+    expect(finalReplay.status).toBe(200)
+    expect(await finalReplay.json()).toEqual({ error: 11471, code: 'run_not_resumable' })
     expect(backend.requests.filter((request) => request.method === 'POST')).toHaveLength(1)
     expect(readDispatchCount(databasePath, runId)).toBe(1)
     assertStrictAuthorityKeys(hostFixture)
@@ -3462,8 +3471,8 @@ describe('Real HTTP first tool execution authorization', () => {
       },
       body: JSON.stringify({ input: 'missing identity' }),
     })
-    expect(missingIdentity.status).toBe(401)
-    expect(await missingIdentity.json()).toEqual({ error: 'missing_identity' })
+    expect(missingIdentity.status).toBe(200)
+    expect(await missingIdentity.json()).toEqual({ error: 11432, code: 'missing_identity' })
     const missingCredential = await fetch(`${address}/runs`, {
       method: 'POST',
       headers: {
@@ -3473,8 +3482,8 @@ describe('Real HTTP first tool execution authorization', () => {
       },
       body: JSON.stringify({ input: 'missing credential' }),
     })
-    expect(missingCredential.status).toBe(401)
-    expect(await missingCredential.json()).toEqual({ error: 'missing_credential' })
+    expect(missingCredential.status).toBe(200)
+    expect(await missingCredential.json()).toEqual({ error: 11401, code: 'missing_credential' })
     expect(hostFixture.calls).toHaveLength(0)
     expect(model.requests).toHaveLength(0)
     expect(backend.requests).toHaveLength(0)
@@ -3512,15 +3521,15 @@ describe('Real HTTP first tool execution authorization', () => {
     expect(backend.requests.filter((request) => request.method === 'GET')).toHaveLength(1)
 
     const foreignSnapshot = await fetch(`${address}/runs/${ownerRunId}/snapshot`, { headers: forgedHeaders })
-    expect(foreignSnapshot.status).toBe(404)
-    expect(await foreignSnapshot.json()).toEqual({ error: 'run_not_found' })
+    expect(foreignSnapshot.status).toBe(200)
+    expect(await foreignSnapshot.json()).toEqual({ error: 11435, code: 'run_not_found' })
     const foreignReauth = await fetch(`${address}/runs/${ownerRunId}/reauthorize`, {
       method: 'POST',
       headers: { ...forgedHeaders, 'idempotency-key': 'foreign-run-reauthorize' },
       body: JSON.stringify({ kind: 'resume-credentials' }),
     })
-    expect(foreignReauth.status).toBe(404)
-    expect(await foreignReauth.json()).toEqual({ error: 'run_not_found' })
+    expect(foreignReauth.status).toBe(200)
+    expect(await foreignReauth.json()).toEqual({ error: 11435, code: 'run_not_found' })
     expect(model.requests).toHaveLength(4)
     expect(backend.requests.filter((request) => request.method === 'GET')).toHaveLength(1)
     assertStrictAuthorityKeys(hostFixture)

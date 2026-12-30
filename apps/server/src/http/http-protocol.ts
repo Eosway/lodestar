@@ -1,3 +1,4 @@
+import { HTTP_ERROR_NUMBERS, isHttpErrorCode } from '@eosway/lodestar-spec'
 import type { FastifyReply, FastifyRequest } from 'fastify'
 
 import { IdentityError } from '../identity.js'
@@ -102,37 +103,34 @@ export function wireErrorPayload(code: string): { error: string } {
   }
 }
 
-export function httpErrorToReply(reply: FastifyReply, error: WireError & { readonly kind?: 'error' }): void {
-  if (error.status === 401) {
-    reply.code(401).send({ ['error']: error.body.error })
+export function sendProtocolError(reply: FastifyReply, rawCode: string, details?: unknown): void {
+  const code = rawCode === 'run_terminal' ? 'run_finished' : isHttpErrorCode(rawCode) ? rawCode : 'INTERNAL'
+  const error = HTTP_ERROR_NUMBERS[code]
+  if (code === 'invalid_wait_input' && isStructuredWaitInputDetails(details)) {
+    const { missing, errors } = details
+    const publicDetails = {
+      missing,
+      errors: errors.map(({ path, message, keyword }) => ({ path, message, ...(keyword === undefined ? {} : { keyword }) })),
+    }
+    reply.code(200).send({ error, code, details: publicDetails })
     return
   }
-  if (error.status === 500) {
-    reply.code(500).send({ code: 'INTERNAL', message: 'internal error' })
-    return
-  }
-  const body = error.body as { readonly error: string; readonly details?: unknown }
-  if (body.error === 'invalid_wait_input' && body.details !== undefined) {
-    reply.code(error.status).send({ error: 'invalid_wait_input', details: body.details })
-    return
-  }
-  reply.code(error.status).send(wireErrorPayload(body.error))
+  reply.code(200).send({ error, code, ...(code === 'INTERNAL' ? { message: 'internal error' } : {}) })
+}
+
+export function httpErrorToReply(reply: FastifyReply, { body }: WireError): void {
+  if ('code' in body) sendProtocolError(reply, body.code)
+  else sendProtocolError(reply, body.error, 'details' in body ? body.details : undefined)
 }
 
 export function sendEndpointError(reply: FastifyReply, error: unknown): void {
   if (error instanceof IdentityError) {
-    reply.code(401).send({ ['error']: error.code })
-    return
+    sendProtocolError(reply, error.code)
+  } else if (error instanceof WaitServiceError) {
+    sendProtocolError(reply, error.code, error.details)
+  } else {
+    sendProtocolError(reply, 'INTERNAL')
   }
-  if (error instanceof WaitServiceError) {
-    if (error.code === 'invalid_wait_input' && isStructuredWaitInputDetails(error.details)) {
-      reply.code(error.status).send({ error: 'invalid_wait_input', details: error.details })
-      return
-    }
-    reply.code(error.status).send(wireErrorPayload(error.code))
-    return
-  }
-  reply.code(500).send({ code: 'INTERNAL', message: 'internal error' })
 }
 
 export function sendHttpResult<T, S extends number>(reply: FastifyReply, result: HttpResult<T, S>, check?: SendCheck | undefined): void {

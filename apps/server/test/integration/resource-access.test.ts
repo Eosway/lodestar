@@ -210,11 +210,11 @@ describe('P02-20 governed TCP routes, scope, projection and precheck gates', () 
     const detailBody = (await detail.json()) as { conversation: Record<string, unknown> }
     expect(detailBody.conversation).toMatchObject({ id: world.conversationId, pendingWaitCount: 2, activeRunId: world.runId })
     const hidden = await fetch(`${base}/conversations/old_conv`, { headers: authHeaders })
-    expect(hidden.status).toBe(404)
-    await expect(hidden.json()).resolves.toEqual({ error: 'conversation_not_found' })
+    expect(hidden.status).toBe(200)
+    await expect(hidden.json()).resolves.toEqual({ error: 11436, code: 'conversation_not_found' })
     const cross = await fetch(`${base}/conversations/${world.conversationId}`, { headers: { 'x-test-subject': 'actor_a', 'x-test-domain': 'other' } })
-    expect(cross.status).toBe(404)
-    await expect(cross.json()).resolves.toEqual({ error: 'conversation_not_found' })
+    expect(cross.status).toBe(200)
+    await expect(cross.json()).resolves.toEqual({ error: 11436, code: 'conversation_not_found' })
     const page1 = await fetch(`${base}/conversations/${world.conversationId}/entries?limit=1`, { headers: authHeaders })
     expect(page1.status).toBe(200)
     const p1 = (await page1.json()) as { entries: Array<Record<string, unknown>>; nextAfterSeq: number | null }
@@ -232,8 +232,8 @@ describe('P02-20 governed TCP routes, scope, projection and precheck gates', () 
       headers: { ...authHeaders, 'content-type': 'application/json' },
       body: JSON.stringify({ archived: true }),
     })
-    expect(busy.status).toBe(409)
-    await expect(busy.json()).resolves.toEqual({ error: 'conversation_busy' })
+    expect(busy.status).toBe(200)
+    await expect(busy.json()).resolves.toEqual({ error: 11478, code: 'conversation_busy' })
     const renamed = await fetch(`${base}/conversations/${world.conversationId}`, {
       method: 'PATCH',
       headers: { ...authHeaders, 'content-type': 'application/json' },
@@ -285,10 +285,10 @@ describe('P02-20 governed TCP routes, scope, projection and precheck gates', () 
     await expect(waits.json()).resolves.toMatchObject({ lastEventSeq: 2, waits: expect.any(Array) })
     const missing = await fetch(`${base}/runs/run_missing`, { headers: authHeaders })
     const foreign = await fetch(`${base}/runs/${world.runId}`, { headers: { 'x-test-subject': 'actor_a', 'x-test-domain': 'other' } })
-    expect(missing.status).toBe(404)
-    expect(foreign.status).toBe(404)
-    await expect(missing.json()).resolves.toEqual({ error: 'run_not_found' })
-    await expect(foreign.json()).resolves.toEqual({ error: 'run_not_found' })
+    expect(missing.status).toBe(200)
+    expect(foreign.status).toBe(200)
+    await expect(missing.json()).resolves.toEqual({ error: 11435, code: 'run_not_found' })
+    await expect(foreign.json()).resolves.toEqual({ error: 11435, code: 'run_not_found' })
   })
 
   it('closes Run/Wait/cancel advancement at the 20 gate after complete precheck, with no writes', async () => {
@@ -301,14 +301,14 @@ describe('P02-20 governed TCP routes, scope, projection and precheck gates', () 
       headers: { ...authHeaders, 'content-type': 'application/json', 'idempotency-key': 'key-1' },
       body: JSON.stringify({ input: 'hello', conversationId: world.conversationId }),
     })
-    expect(submitExisting.status).toBe(500)
-    await expect(submitExisting.json()).resolves.toEqual({ code: 'INTERNAL', message: 'internal error' })
+    expect(submitExisting.status).toBe(200)
+    await expect(submitExisting.json()).resolves.toEqual({ error: 11500, code: 'INTERNAL', message: 'internal error' })
     const submitNew = await fetch(`${base}/runs`, {
       method: 'POST',
       headers: { ...authHeaders, 'content-type': 'application/json' },
       body: JSON.stringify({ input: 'new' }),
     })
-    expect(submitNew.status).toBe(500)
+    expect(submitNew.status).toBe(200)
     const after = await (await fetch(`${base}/conversations`, { headers: authHeaders })).json()
     expect(after).toEqual(before)
     const missingKey = await fetch(`${base}/runs`, {
@@ -316,36 +316,36 @@ describe('P02-20 governed TCP routes, scope, projection and precheck gates', () 
       headers: { ...authHeaders, 'content-type': 'application/json' },
       body: JSON.stringify({ input: 'hello', conversationId: world.conversationId }),
     })
-    expect(missingKey.status).toBe(400)
-    await expect(missingKey.json()).resolves.toEqual({ error: 'invalid_idempotency_key' })
+    expect(missingKey.status).toBe(200)
+    await expect(missingKey.json()).resolves.toEqual({ error: 11455, code: 'invalid_idempotency_key' })
     const waitInput = await fetch(`${base}/runs/${world.runId}/waits/wait_input/input`, {
       method: 'POST',
       headers: { ...authHeaders, 'content-type': 'application/json' },
       body: JSON.stringify({ inputVersion: 1, values: { x: 'y' } }),
     })
-    expect(waitInput.status).toBe(500)
+    expect(waitInput.status).toBe(200)
     const waitDecision = await fetch(`${base}/runs/${world.runId}/waits/wait_approval/decision`, {
       method: 'POST',
       headers: { ...authHeaders, 'content-type': 'application/json' },
       body: JSON.stringify({ decision: 'approve' }),
     })
-    expect(waitDecision.status).toBe(500)
+    expect(waitDecision.status).toBe(200)
     const cancel = await fetch(`${base}/runs/${world.runId}/cancel`, {
       method: 'POST',
       headers: { ...authHeaders, 'content-type': 'application/json' },
       body: JSON.stringify({}),
     })
-    expect(cancel.status).toBe(500)
+    expect(cancel.status).toBe(200)
     const missingRunCancel = await fetch(`${base}/runs/run_missing/cancel`, { method: 'POST', headers: authHeaders })
-    expect(missingRunCancel.status).toBe(404)
-    await expect(missingRunCancel.json()).resolves.toEqual({ error: 'run_not_found' })
+    expect(missingRunCancel.status).toBe(200)
+    await expect(missingRunCancel.json()).resolves.toEqual({ error: 11435, code: 'run_not_found' })
     const invalidDecision = await fetch(`${base}/runs/${world.runId}/waits/wait_approval/decision`, {
       method: 'POST',
       headers: { ...authHeaders, 'content-type': 'application/json' },
       body: JSON.stringify({ decision: 'maybe' }),
     })
-    expect(invalidDecision.status).toBe(400)
-    await expect(invalidDecision.json()).resolves.toEqual({ error: 'invalid_decision' })
+    expect(invalidDecision.status).toBe(200)
+    await expect(invalidDecision.json()).resolves.toEqual({ error: 11454, code: 'invalid_decision' })
   })
 
   it('authorizes capabilities, reports malformed JSON credential/ownership order, and maps missing field proofs to 404', async () => {
@@ -360,33 +360,41 @@ describe('P02-20 governed TCP routes, scope, projection and precheck gates', () 
       headers: { 'content-type': 'application/json' },
       body: '{',
     })
-    expect(badJsonNoIdentity.status).toBe(401)
-    await expect(badJsonNoIdentity.json()).resolves.toEqual({ error: 'missing_identity' })
+    expect(badJsonNoIdentity.status).toBe(200)
+    await expect(badJsonNoIdentity.json()).resolves.toEqual({ error: 11432, code: 'missing_identity' })
     const badJson = await fetch(`${base}/conversations`, {
       method: 'POST',
       headers: { ...authHeaders, 'content-type': 'application/json' },
       body: '{',
     })
-    expect(badJson.status).toBe(400)
-    await expect(badJson.json()).resolves.toEqual({ error: 'invalid_body' })
+    expect(badJson.status).toBe(200)
+    await expect(badJson.json()).resolves.toEqual({ error: 11452, code: 'invalid_body' })
+    const tooLarge = await fetch(`${base}/conversations`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'content-type': 'application/json' },
+      body: JSON.stringify({ title: 'x'.repeat(1024 * 1024) }),
+    })
+    expect(tooLarge.status).toBe(200)
+    expect(tooLarge.headers.get('cache-control')).toBe('no-store')
+    await expect(tooLarge.json()).resolves.toEqual({ error: 11413, code: 'routes_too_large' })
     const patchHiddenBadJson = await fetch(`${base}/conversations/old_conv`, {
       method: 'PATCH',
       headers: { ...authHeaders, 'content-type': 'application/json' },
       body: '{',
     })
-    expect(patchHiddenBadJson.status).toBe(404)
-    await expect(patchHiddenBadJson.json()).resolves.toEqual({ error: 'conversation_not_found' })
+    expect(patchHiddenBadJson.status).toBe(200)
+    await expect(patchHiddenBadJson.json()).resolves.toEqual({ error: 11436, code: 'conversation_not_found' })
     hs.setPolicy((request) => {
       if (request.action === 'conversation.detail') return { outcome: 'granted', fieldScope: (request.fieldScope ?? []).slice(1) }
       if (request.action === 'capability.list') return { outcome: 'denied' }
       return undefined
     })
     const missingField = await fetch(`${base}/conversations/${world.conversationId}`, { headers: authHeaders })
-    expect(missingField.status).toBe(404)
-    await expect(missingField.json()).resolves.toEqual({ error: 'conversation_not_found' })
+    expect(missingField.status).toBe(200)
+    await expect(missingField.json()).resolves.toEqual({ error: 11436, code: 'conversation_not_found' })
     const deniedCaps = await fetch(`${base}/capabilities`, { headers: authHeaders })
-    expect(deniedCaps.status).toBe(404)
-    await expect(deniedCaps.json()).resolves.toEqual({ error: 'not_found' })
+    expect(deniedCaps.status).toBe(200)
+    await expect(deniedCaps.json()).resolves.toEqual({ error: 11404, code: 'not_found' })
     const audit = hs.calls.find((call) => call.action === 'conversation.detail')
     expect(audit?.fieldScope).toEqual(expect.arrayContaining(['detail.conversation', 'conversation.activeRunId', 'conversation.pendingWaitCount']))
   })
@@ -468,19 +476,19 @@ describe('P02-20 governed TCP routes, scope, projection and precheck gates', () 
     try {
       const missingRoute = await pair('/missing', { headers: json })
       expect(missingRoute.ordinary).toEqual({ status: 404, body: { error: 'not_found' } })
-      expect(missingRoute.governed).toEqual({ status: 404, body: { error: 'not_found' } })
+      expect(missingRoute.governed).toEqual({ status: 200, body: { error: 11404, code: 'not_found' } })
 
       const malformed = await pair('/conversations', { method: 'POST', headers: json, body: '{' })
       expect(malformed.ordinary).toEqual({ status: 400, body: { error: 'invalid_body' } })
-      expect(malformed.governed).toEqual({ status: 400, body: { error: 'invalid_body' } })
+      expect(malformed.governed).toEqual({ status: 200, body: { error: 11452, code: 'invalid_body' } })
 
       const governedNoIdentity = await fetch(`${governedBase}/conversations`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: '{',
       })
-      expect(governedNoIdentity.status).toBe(401)
-      await expect(governedNoIdentity.json()).resolves.toEqual({ error: 'missing_identity' })
+      expect(governedNoIdentity.status).toBe(200)
+      await expect(governedNoIdentity.json()).resolves.toEqual({ error: 11432, code: 'missing_identity' })
       const ordinaryNoIdentity = await fetch(`${ordinaryBase}/conversations`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -494,8 +502,10 @@ describe('P02-20 governed TCP routes, scope, projection and precheck gates', () 
         ['/runs/missing/cancel', 'POST'],
       ] as const) {
         const result = await pair(path, { method, headers: json, body: '{' })
-        expect(result.governed).toEqual(result.ordinary)
-        expect(result.governed.status).toBe(404)
+        const expected = path.startsWith('/runs/') ? { error: 11435, code: 'run_not_found' } : { error: 11436, code: 'conversation_not_found' }
+        expect(result.ordinary).toEqual({ status: 404, body: { error: expected.code } })
+        expect(result.governed.body).toEqual(expected)
+        expect(result.governed.status).toBe(200)
       }
       const ordinaryWaitMissing = await fetch(`${ordinaryBase}/runs/run_ord/waits/w_missing/input`, {
         method: 'POST',
@@ -509,40 +519,41 @@ describe('P02-20 governed TCP routes, scope, projection and precheck gates', () 
       })
       expect(ordinaryWaitMissing.status).toBe(404)
       await expect(ordinaryWaitMissing.json()).resolves.toEqual({ error: 'wait_not_found' })
-      expect(governedWaitMissing.status).toBe(404)
-      await expect(governedWaitMissing.json()).resolves.toEqual({ error: 'wait_not_found' })
+      expect(governedWaitMissing.status).toBe(200)
+      await expect(governedWaitMissing.json()).resolves.toEqual({ error: 11437, code: 'wait_not_found' })
 
       expect(await rawDuplicate(ordinaryBase)).toEqual({ status: 400, body: { error: 'invalid_idempotency_key' } })
-      expect(await rawDuplicate(governedBase)).toEqual({ status: 400, body: { error: 'invalid_idempotency_key' } })
+      expect(await rawDuplicate(governedBase)).toEqual({ status: 200, body: { error: 11455, code: 'invalid_idempotency_key' } })
 
       const entriesBadAfter = await pair('/conversations/missing/entries?afterSeq=bad', { headers: json })
-      expect(entriesBadAfter.ordinary).toEqual(entriesBadAfter.governed)
+      expect(entriesBadAfter.ordinary).toEqual({ status: 404, body: { error: 'conversation_not_found' } })
+      expect(entriesBadAfter.governed).toEqual({ status: 200, body: { error: 11436, code: 'conversation_not_found' } })
       const ordinaryEntries = await fetch(`${ordinaryBase}/conversations/conv_ord/entries?afterSeq=bad`, { headers: json })
       const governedEntries = await fetch(`${governedBase}/conversations/${world.conversationId}/entries?afterSeq=bad`, {
         headers: json,
       })
       expect(ordinaryEntries.status).toBe(400)
       await expect(ordinaryEntries.json()).resolves.toEqual({ error: 'invalid_after_seq' })
-      expect(governedEntries.status).toBe(400)
-      await expect(governedEntries.json()).resolves.toEqual({ error: 'invalid_after_seq' })
+      expect(governedEntries.status).toBe(200)
+      await expect(governedEntries.json()).resolves.toEqual({ error: 11458, code: 'invalid_after_seq' })
       const ordinaryLimit = await fetch(`${ordinaryBase}/conversations/conv_ord/entries?limit=0`, { headers: json })
       const governedLimit = await fetch(`${governedBase}/conversations/${world.conversationId}/entries?limit=0`, {
         headers: json,
       })
       expect(ordinaryLimit.status).toBe(400)
       await expect(ordinaryLimit.json()).resolves.toEqual({ error: 'invalid_limit' })
-      expect(governedLimit.status).toBe(400)
-      await expect(governedLimit.json()).resolves.toEqual({ error: 'invalid_limit' })
+      expect(governedLimit.status).toBe(200)
+      await expect(governedLimit.json()).resolves.toEqual({ error: 11456, code: 'invalid_limit' })
 
       const sseMissing = await pair('/runs/run_missing/events?after=bad', { headers: json })
       expect(sseMissing.ordinary).toEqual({ status: 404, body: { error: 'run_not_found' } })
-      expect(sseMissing.governed).toEqual({ status: 404, body: { error: 'run_not_found' } })
+      expect(sseMissing.governed).toEqual({ status: 200, body: { error: 11435, code: 'run_not_found' } })
       const ordinarySseBadAfter = await fetch(`${ordinaryBase}/runs/run_ord/events?after=bad`, { headers: json })
       const governedSseBadAfter = await fetch(`${governedBase}/runs/${world.runId}/events?after=bad`, { headers: json })
       expect(ordinarySseBadAfter.status).toBe(400)
       await expect(ordinarySseBadAfter.json()).resolves.toEqual({ error: 'invalid_after' })
-      expect(governedSseBadAfter.status).toBe(400)
-      await expect(governedSseBadAfter.json()).resolves.toEqual({ error: 'invalid_after' })
+      expect(governedSseBadAfter.status).toBe(200)
+      await expect(governedSseBadAfter.json()).resolves.toEqual({ error: 11457, code: 'invalid_after' })
 
       const ordinaryWaitDecision = await fetch(`${ordinaryBase}/runs/run_ord/waits/w_missing/decision`, {
         method: 'POST',
@@ -556,8 +567,8 @@ describe('P02-20 governed TCP routes, scope, projection and precheck gates', () 
       })
       expect(ordinaryWaitDecision.status).toBe(404)
       await expect(ordinaryWaitDecision.json()).resolves.toEqual({ error: 'wait_not_found' })
-      expect(governedWaitDecision.status).toBe(404)
-      await expect(governedWaitDecision.json()).resolves.toEqual({ error: 'wait_not_found' })
+      expect(governedWaitDecision.status).toBe(200)
+      await expect(governedWaitDecision.json()).resolves.toEqual({ error: 11437, code: 'wait_not_found' })
     } finally {
       await ordinary.close()
       ;(ordStore as unknown as { close?: () => void }).close?.()
@@ -576,12 +587,12 @@ describe('P02-20 governed TCP routes, scope, projection and precheck gates', () 
     const { base } = await start(world.path, hs)
     const response = await fetch(`${base}/capabilities`, { headers: authHeaders })
     expect(calls).toBe(4)
-    expect(response.status).toBe(404)
-    await expect(response.json()).resolves.toEqual({ error: 'not_found' })
+    expect(response.status).toBe(200)
+    await expect(response.json()).resolves.toEqual({ error: 11404, code: 'not_found' })
     const after = await fetch(`${base}/capabilities`, { headers: authHeaders })
     expect(calls).toBeGreaterThan(4)
-    expect(after.status).toBe(404)
-    await expect(after.json()).resolves.toEqual({ error: 'not_found' })
+    expect(after.status).toBe(200)
+    await expect(after.json()).resolves.toEqual({ error: 11404, code: 'not_found' })
   })
 
   it('maps Invisible Run Wait input/decision to run_not_found and invisible Wait under a visible Run to wait_not_found', async () => {
@@ -631,33 +642,33 @@ describe('P02-20 governed TCP routes, scope, projection and precheck gates', () 
     for (const runId of ['run_missing', foreignRunId]) {
       for (const kind of ['input', 'decision'] as const) {
         for (const mode of ['normal', 'malformed'] as const) {
-          await expect(post(runId, 'w_missing', kind, mode)).resolves.toEqual({ status: 404, body: { error: 'run_not_found' } })
+          await expect(post(runId, 'w_missing', kind, mode)).resolves.toEqual({ status: 200, body: { error: 11435, code: 'run_not_found' } })
         }
       }
     }
     for (const waitId of ['w_missing', 'wait_hidden']) {
       for (const kind of ['input', 'decision'] as const) {
         for (const mode of ['normal', 'malformed'] as const) {
-          await expect(post(world.runId, waitId, kind, mode)).resolves.toEqual({ status: 404, body: { error: 'wait_not_found' } })
+          await expect(post(world.runId, waitId, kind, mode)).resolves.toEqual({ status: 200, body: { error: 11437, code: 'wait_not_found' } })
         }
       }
     }
 
     await expect(post(world.runId, 'wait_input', 'input', 'normal')).resolves.toEqual({
-      status: 500,
-      body: { code: 'INTERNAL', message: 'internal error' },
+      status: 200,
+      body: { error: 11500, code: 'INTERNAL', message: 'internal error' },
     })
     await expect(post(world.runId, 'wait_input', 'input', 'malformed')).resolves.toEqual({
-      status: 400,
-      body: { error: 'invalid_wait_input' },
+      status: 200,
+      body: { error: 11453, code: 'invalid_wait_input' },
     })
     await expect(post(world.runId, 'wait_approval', 'decision', 'normal')).resolves.toEqual({
-      status: 500,
-      body: { code: 'INTERNAL', message: 'internal error' },
+      status: 200,
+      body: { error: 11500, code: 'INTERNAL', message: 'internal error' },
     })
     await expect(post(world.runId, 'wait_approval', 'decision', 'malformed')).resolves.toEqual({
-      status: 400,
-      body: { error: 'invalid_decision' },
+      status: 200,
+      body: { error: 11454, code: 'invalid_decision' },
     })
   })
 
@@ -693,12 +704,12 @@ describe('P02-20 governed TCP routes, scope, projection and precheck gates', () 
         for (const throws of [false, true]) {
           for (const failAt of [4, 5]) {
             failCurrent((call) => call === failAt, throws)
-            await expect(post(waitId, kind, mode)).resolves.toEqual({ status: 404, body: { error: 'run_not_found' } })
+            await expect(post(waitId, kind, mode)).resolves.toEqual({ status: 200, body: { error: 11435, code: 'run_not_found' } })
           }
           failCurrent((call) => call >= 7, throws)
-          await expect(post(waitId, kind, mode)).resolves.toEqual({ status: 404, body: { error: 'run_not_found' } })
+          await expect(post(waitId, kind, mode)).resolves.toEqual({ status: 200, body: { error: 11435, code: 'run_not_found' } })
           failCurrent((call) => call === 5, throws)
-          await expect(post('w_missing', kind, mode)).resolves.toEqual({ status: 404, body: { error: 'run_not_found' } })
+          await expect(post('w_missing', kind, mode)).resolves.toEqual({ status: 200, body: { error: 11435, code: 'run_not_found' } })
         }
       }
     }
@@ -711,7 +722,7 @@ describe('P02-20 governed TCP routes, scope, projection and precheck gates', () 
     for (const kind of ['input', 'decision'] as const) {
       const waitId = kind === 'input' ? 'wait_input' : 'wait_approval'
       for (const mode of ['normal', 'malformed'] as const) {
-        await expect(post(waitId, kind, mode)).resolves.toEqual({ status: 404, body: { error: 'run_not_found' } })
+        await expect(post(waitId, kind, mode)).resolves.toEqual({ status: 200, body: { error: 11435, code: 'run_not_found' } })
       }
     }
 
@@ -730,7 +741,7 @@ describe('P02-20 governed TCP routes, scope, projection and precheck gates', () 
           if (call === 5) hs.advance(10)
           return true
         })
-        await expect(post(waitId, kind, mode)).resolves.toEqual({ status: 404, body: { error: 'wait_not_found' } })
+        await expect(post(waitId, kind, mode)).resolves.toEqual({ status: 200, body: { error: 11437, code: 'wait_not_found' } })
       }
     }
   })

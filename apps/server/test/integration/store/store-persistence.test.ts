@@ -408,14 +408,14 @@ describe('runtime store operations CAS and unknown outcomes', () => {
       const settled = store.settleOperation(ACTOR, 'run_1', 'op_1', {
         at: T2,
         outcome: { kind: 'succeeded', outbound: true, auditId: 'aud_1' },
-        result: { summary: `13800138000 ${'A'.repeat(9000)}`, elapsedMs: 15, waitMs: 3 },
+        result: { summary: `13800138000 ${'A'.repeat(70_000)}`, elapsedMs: 15, waitMs: 3 },
       })
       expect(settled.operation.status).toBe('succeeded')
       const outcome = settled.operation.outcome
       expect(outcome?.kind).toBe('succeeded')
       if (outcome?.kind === 'succeeded') {
         expect(outcome.auditId).toBe('aud_1')
-        expect(Buffer.byteLength(outcome.result?.summary ?? '', 'utf8')).toBeLessThanOrEqual(8 * 1024)
+        expect(Buffer.byteLength(outcome.result?.summary ?? '', 'utf8')).toBeLessThanOrEqual(64 * 1024)
         expect(outcome.result?.summary?.endsWith('…（截断）')).toBe(true)
         expect(outcome.result?.summary).toContain('138****8000')
         expect(outcome.result?.summary).not.toContain('13800138000')

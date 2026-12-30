@@ -582,7 +582,7 @@ export interface RecordToolEvidenceInput {
   readonly outbound: boolean
   readonly code?: ErrorCode
   readonly reason?: string
-  /** 已脱敏、有界（≤8KiB，超限显式截断并置 truncated）；此处只存摘要，不存上游原始响应体。 */
+  /** 已脱敏、有界（≤64 KiB，超限显式截断并置 truncated）；此处保存工具结果摘要。 */
   readonly summary?: string
   readonly chart?: ToolChartPayload
   readonly elapsedMs?: number

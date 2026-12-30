@@ -342,13 +342,15 @@ describe('P02-50 admission facts over the governed entry', () => {
       headers: { 'x-lodestar-user': 'v1;id=actor_a;u=A', 'content-type': 'application/json' },
       body: JSON.stringify({ input: 'x' }),
     })
-    expect(missingCredential.status).toBe(401)
+    expect(missingCredential.status).toBe(200)
+    expect(await missingCredential.json()).toEqual({ error: 11401, code: 'missing_credential' })
     const missingIdentity = await fetch(`${address}/runs`, {
       method: 'POST',
       headers: { authorization: 'Bearer x', 'content-type': 'application/json' },
       body: JSON.stringify({ input: 'x' }),
     })
-    expect(missingIdentity.status).toBe(401)
+    expect(missingIdentity.status).toBe(200)
+    expect(await missingIdentity.json()).toEqual({ error: 11432, code: 'missing_identity' })
     expect(model.requests).toHaveLength(0)
   })
 })

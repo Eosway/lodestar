@@ -10,10 +10,13 @@
       "import": "./dist/governed.js"
     }
   },
+  "files": [
+    "dist",
+    "scripts/start-governed.mjs"
+  ],
   "scripts": {
     "build": "tsdown",
     "typecheck": "tsc -b --force",
-    "smoke": "tsdown && node dist/dev/smoke.js",
     "start": "node scripts/start-governed.mjs",
     "start:no-host": "node dist/main.js",
     "sweep": "rimraf dist node_modules/.tmp",

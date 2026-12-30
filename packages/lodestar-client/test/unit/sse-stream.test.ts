@@ -424,4 +424,27 @@ describe('SSE stream contracts', () => {
     ).rejects.toMatchObject({ code: 'authorization_unavailable', status: 503, retryable: false })
     expect(fetchMock).toHaveBeenCalledTimes(1)
   })
+  it.each([
+    [11401, 'missing_credential', 'missing_credential', 1],
+    [11483, 'event_cursor_out_of_range', 'event_cursor_out_of_range', 0],
+    [11401, 'event_cursor_out_of_range', 'HTTP_ERROR', 0],
+  ])('decodes a rejected SSE handshake before reading frames or retrying (%s/%s)', async (error, code, expectedCode, notices) => {
+    const fetch = vi.fn<typeof globalThis.fetch>(
+      async () =>
+        new Response(JSON.stringify({ error, code }), {
+          headers: { 'content-type': 'application/json; charset=utf-8' },
+        })
+    )
+    const onUnauthorized = vi.fn()
+    const onEvent = vi.fn()
+    const client = createLodestarClient({ baseUrl: 'https://example.test', fetch, onUnauthorized })
+    await expect(client.subscribeEvents(RUN_ID, { onEvent, reconnect: { maxAttempts: 3 } })).rejects.toMatchObject({
+      status: 200,
+      code: expectedCode,
+      retryable: false,
+    })
+    expect(fetch).toHaveBeenCalledOnce()
+    expect(onEvent).not.toHaveBeenCalled()
+    expect(onUnauthorized).toHaveBeenCalledTimes(notices)
+  })
 })

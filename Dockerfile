@@ -74,8 +74,8 @@ USER node
 EXPOSE 8080
 VOLUME ["/data", "/capsets"]
 
-# 匿名访问治理会话列表应返回 401。
+# 匿名访问治理会话列表应返回缺少身份的协议错误。
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-  CMD node -e "fetch('http://127.0.0.1:'+(process.env.PORT||8080)+'/conversations').then(r=>process.exit(r.status===401?0:1)).catch(()=>process.exit(1))"
+  CMD node -e "fetch('http://127.0.0.1:'+(process.env.PORT||8080)+'/conversations').then(async r=>{const body=await r.json();process.exit(r.status===200&&r.headers.get('content-type')?.startsWith('application/json')&&body.error===11432&&body.code==='missing_identity'?0:1)}).catch(()=>process.exit(1))"
 
 CMD ["node", "apps/server/scripts/start-governed.mjs"]

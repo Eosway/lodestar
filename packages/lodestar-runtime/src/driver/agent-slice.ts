@@ -285,6 +285,11 @@ export class AgentSliceContractError extends Error {
   }
 }
 
+interface AssistantTextObserver {
+  push(delta: string): void
+  close(): void
+}
+
 export interface AgentSliceDriver {
   run(command: AgentSliceCommand): Promise<AgentSliceResult>
   /** P02-45 persistent Pi session over multiple ordinary model turns. */
@@ -292,6 +297,7 @@ export interface AgentSliceDriver {
     readonly initialSnapshot: ProjectionSnapshot
     readonly model: Model<Api>
     readonly streamFn: StreamFn
+    readonly observeAssistantText?: () => AssistantTextObserver | undefined
     readonly prepareRequest: (input: {
       readonly requestNumber: number
       readonly context: unknown
@@ -1352,6 +1358,7 @@ export class PiAgentSliceDriver implements AgentSliceDriver {
     readonly initialSnapshot: ProjectionSnapshot
     readonly model: Model<Api>
     readonly streamFn: StreamFn
+    readonly observeAssistantText?: () => AssistantTextObserver | undefined
     readonly prepareRequest: (input: {
       readonly requestNumber: number
       readonly context: unknown
@@ -1446,17 +1453,46 @@ export class PiAgentSliceDriver implements AgentSliceDriver {
       },
       ...(command.sessionId === undefined ? {} : { sessionId: command.sessionId }),
     })
+    let observer: AssistantTextObserver | undefined
+    const closeObserver = (): void => {
+      const current = observer
+      observer = undefined
+      try {
+        current?.close()
+      } catch {
+        // Preview cleanup must not interrupt the agent.
+      }
+    }
+    let unsubscribe =
+      command.observeAssistantText === undefined
+        ? undefined
+        : agent.subscribe((event: AgentEvent) => {
+            try {
+              if (event.type === 'message_start' && event.message.role === 'assistant') {
+                closeObserver()
+                observer = command.observeAssistantText?.()
+              } else if (event.type === 'message_update' && event.assistantMessageEvent.type === 'text_delta') {
+                if (event.assistantMessageEvent.delta.length > 0) observer?.push(event.assistantMessageEvent.delta)
+              } else if ((event.type === 'message_end' && event.message.role === 'assistant') || event.type === 'turn_end' || event.type === 'agent_end') {
+                closeObserver()
+              }
+            } catch {
+              closeObserver()
+            }
+          })
+    const stopObserving = (): void => {
+      closeObserver()
+      unsubscribe?.()
+      unsubscribe = undefined
+    }
     const done = Promise.resolve()
       .then(() => agent.continue())
-      .then(
-        () => undefined,
-        (error: unknown) => {
-          throw error
-        }
-      )
+      .then(() => undefined)
+      .finally(stopObserving)
     return {
       done,
       stop() {
+        stopObserving()
         agent.abort()
       },
     }

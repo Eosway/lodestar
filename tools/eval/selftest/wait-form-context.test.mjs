@@ -790,7 +790,7 @@ test('N06 preview/degraded/masked schema exclusive; ordinary *** must be masked'
   // server previewValue 可能因二次静态脱敏输出 masked*** + truncated:true（无 marker），仍是合法安全预览。
   assert.equal(validateToolUserSuppliedInputs(make([{ path: 'body', masked: true, value: '***' }], true)).shape, 'preview')
 })
-test('N07 metadata/result strict bounds: >4096 metadata or >8192 result rejected, no silent truncation', () => {
+test('N07 metadata/result strict bounds: >4096 metadata or >65536 result rejected, no silent truncation', () => {
   const meta = {
     toolCallId: 'call-unit-0',
     userSuppliedInputs: {
@@ -803,8 +803,10 @@ test('N07 metadata/result strict bounds: >4096 metadata or >8192 result rejected
   }
   const line = JSON.stringify(meta).replace('x…[truncated]', 'x'.repeat(TOOL_RECEIPT_METADATA_MAX_BYTES + 10))
   assert.equal(parseToolExecutionReceipt(`${TOOL_EXECUTION_RECEIPT_OPEN}\n${line}\n${TOOL_EXECUTION_RECEIPT_CLOSE}\n{}`).ok, false)
-  const big = receiptText({ fields: [{ path: 'description', value: 'ordinary' }] }).replace('{"error":0,"msg":"ok"}', 'r'.repeat(8193))
-  assert.equal(parseToolExecutionReceipt(big).reason, 'result_text_too_large')
+  const receipt = receiptText({ fields: [{ path: 'description', value: 'ordinary' }] })
+  const atLimit = 'r'.repeat(65_536)
+  assert.equal(parseToolExecutionReceipt(receipt.replace('{"error":0,"msg":"ok"}', atLimit)).ok, true)
+  assert.equal(parseToolExecutionReceipt(receipt.replace('{"error":0,"msg":"ok"}', `${atLimit}r`)).reason, 'result_text_too_large')
 })
 test('N08 provider wire adapters actual tool_result content: Responses/Chat/Anthropic/Google shared/interactions', () => {
   const text = receiptText({ toolCallId: 'call-provider', fields: [{ path: 'description', value: 'ordinary-provider' }], status: 'failed' })

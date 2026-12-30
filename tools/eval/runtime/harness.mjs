@@ -12,9 +12,10 @@ import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { loadEvalCapset, startEvalRuntime } from '../adapters/d2-runtime.mjs'
+import { isRegisteredProtocolError, loadEvalCapset, startEvalRuntime } from '../adapters/d2-runtime.mjs'
 import { findSafeLoopbackPort, isFetchBlockedPort, listenLoopbackHttpServer } from './loopback.mjs'
 import { createStatefulStub } from './stub-v2.mjs'
+import { isAcceptedHttpReply } from '../domain/http-reply.mjs'
 import { judgeV2 } from '../domain/judge.mjs'
 import {
   cloneValuesWithMaskedPlaceholders,
@@ -510,10 +511,13 @@ export async function createOfflineStack(scenario = {}) {
       }
     })
     const backendAddress = await listenLoopbackHttpServer(backendProxy)
+    const fixtureEpoch = Date.parse(clockNow)
+    const startedAt = performance.now()
     runtime = await startEvalRuntime({
       capsetDir,
       databasePath: dbPath,
       backendBaseUrl: `http://127.0.0.1:${backendAddress.port}`,
+      clock: { now: () => fixtureEpoch + Math.floor(performance.now() - startedAt) },
       model: {
         baseUrl: gateway.baseUrl,
         apiKey: modelApiKey,
@@ -556,6 +560,9 @@ export async function createOfflineStack(scenario = {}) {
       } catch {
         data = text
       }
+      if (response.ok && !isAcceptedHttpReply(response.status, data) && (response.status !== 200 || !isRegisteredProtocolError(data))) {
+        throw new Error('Invalid Lodestar protocol error response')
+      }
       return { status: response.status, body: data }
     }
 
@@ -567,7 +574,7 @@ export async function createOfflineStack(scenario = {}) {
 
     async function getSnapshot(runId) {
       const reply = await http('GET', `/runs/${runId}/snapshot`)
-      if (reply.status < 200 || reply.status >= 300 || !isPlainObject(reply.body)) {
+      if (!isAcceptedHttpReply(reply.status, reply.body) || !isPlainObject(reply.body)) {
         throw new Error(`snapshot failed: HTTP ${reply.status}`)
       }
       return reply.body
@@ -592,14 +599,14 @@ export async function createOfflineStack(scenario = {}) {
 
     async function getEntries(conversationId) {
       const reply = await http('GET', `/conversations/${conversationId}/entries?afterSeq=0&limit=200`)
-      if (reply.status < 200 || reply.status >= 300) throw new Error(`entries failed: HTTP ${reply.status}`)
+      if (!isAcceptedHttpReply(reply.status, reply.body)) throw new Error(`entries failed: HTTP ${reply.status}`)
       return Array.isArray(reply.body?.entries) ? reply.body.entries : []
     }
 
     async function createRun(input, title, turnIndex) {
       if (sampleConversationId === undefined) {
         const conversation = await http('POST', '/conversations', { title })
-        if (conversation.status < 200 || conversation.status >= 300) throw new Error(`create conversation failed: HTTP ${conversation.status}`)
+        if (!isAcceptedHttpReply(conversation.status, conversation.body)) throw new Error(`create conversation failed: HTTP ${conversation.status}`)
         const createdConversationId = conversation.body?.conversationId
         if (typeof createdConversationId !== 'string' || createdConversationId.length === 0) {
           throw new Error('create conversation returned an invalid conversationId')
@@ -611,7 +618,7 @@ export async function createOfflineStack(scenario = {}) {
       const ordinal = Number.isInteger(turnIndex) && turnIndex >= 0 ? turnIndex : runCreates
       runCreates += 1
       const run = await http('POST', '/runs', { conversationId, input }, { 'idempotency-key': `eval-run-${conversationId}-turn-${ordinal}` })
-      if (run.status < 200 || run.status >= 300) throw new Error(`create run failed: HTTP ${run.status} ${JSON.stringify(run.body)}`)
+      if (!isAcceptedHttpReply(run.status, run.body)) throw new Error(`create run failed: HTTP ${run.status} ${JSON.stringify(run.body)}`)
       const runId = run.body?.runId
       activeRunId = runId
       currentRunIdForTurn = runId
@@ -811,7 +818,7 @@ async function executeStep(stack, runId, snapshot, step, records) {
     const before = stack.outbound.length
     const headers = target.key === null || target.key === undefined ? {} : { 'idempotency-key': target.key }
     const reply = await stack.http('POST', `/runs/${runId}/waits/${target.waitId}/input`, { inputVersion: target.inputVersion, values: target.values }, headers)
-    if (reply.status === 200 || reply.status === 201) stack.recordSubmittedInput?.(target.values)
+    if ((reply.status === 200 || reply.status === 201) && isAcceptedHttpReply(reply.status, reply.body)) stack.recordSubmittedInput?.(target.values)
     const outboundDuring = stack.outbound.length - before
     records.inputs.push({
       waitId: target.waitId,
@@ -843,7 +850,7 @@ async function executeStep(stack, runId, snapshot, step, records) {
       body: reply.body,
       outboundDuring,
     })
-    if (reply.status === 201) {
+    if (reply.status === 201 && isAcceptedHttpReply(reply.status, reply.body)) {
       records.approvalBoundaries.push({
         waitId: wait.id,
         operationId: wait.operationId,
@@ -856,7 +863,7 @@ async function executeStep(stack, runId, snapshot, step, records) {
 
   if (step.type === 'cancel') {
     const reply = await stack.http('POST', `/runs/${runId}/cancel`, {})
-    if (reply.status < 200 || reply.status >= 300) throw new Error(`cancel failed: HTTP ${reply.status} ${JSON.stringify(reply.body)}`)
+    if (!isAcceptedHttpReply(reply.status, reply.body)) throw new Error(`cancel failed: HTTP ${reply.status} ${JSON.stringify(reply.body)}`)
     return stack.settleSnapshot(runId)
   }
 

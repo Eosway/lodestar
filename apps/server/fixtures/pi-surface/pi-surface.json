@@ -114,8 +114,8 @@
     }
   },
   "boundary": {
-    "allowedFiles": ["src/model.ts", "src/dev/smoke.ts", "src/run/coordinator/run-coordinator.ts"],
-    "note": "pi 实现只允许出现在 src/model.ts；src/dev/smoke.ts 仅用于本地连通性测试。src/run/coordinator/run-coordinator.ts 仅类型引用 StreamFn、ThinkingLevel、Api、Model（模型流函数与思考等级选项、模型类型），不调用 pi 运行时导出；装配层通过 RunCoordinatorOptions 派生类型，W5c 已删除旧 agent-runner 与 coordinator-compose 落点。"
+    "allowedFiles": ["src/model.ts", "src/run/coordinator/run-coordinator.ts"],
+    "note": "pi 实现只允许出现在 src/model.ts。src/run/coordinator/run-coordinator.ts 仅类型引用 StreamFn、ThinkingLevel、Api、Model（模型流函数与思考等级选项、模型类型），不调用 pi 运行时导出；装配层通过 RunCoordinatorOptions 派生类型，W5c 已删除旧 agent-runner 与 coordinator-compose 落点。"
   },
   "symbols": [
     {
@@ -179,16 +179,6 @@
       "replaceable": "中"
     },
     {
-      "package": "@earendil-works/pi-ai",
-      "symbol": "Context",
-      "kind": "type",
-      "status": "used",
-      "purpose": "对话上下文",
-      "usedAt": ["src/dev/smoke.ts"],
-      "impact": "结构变更会影响冒烟脚本",
-      "replaceable": "低"
-    },
-    {
       "package": "@earendil-works/pi-agent-core",
       "symbol": "StreamFn",
       "kind": "type",
@@ -207,16 +197,6 @@
       "usedAt": ["src/run/coordinator/run-coordinator.ts"],
       "impact": "枚举变更会影响思考等级透传与类型推导",
       "replaceable": "中"
-    },
-    {
-      "package": "@earendil-works/pi-ai",
-      "symbol": "normalizeContext",
-      "kind": "function",
-      "status": "used",
-      "purpose": "把 Context 规范化为 TranscriptContext",
-      "usedAt": ["src/dev/smoke.ts"],
-      "impact": "签名变更会影响冒烟脚本",
-      "replaceable": "低"
     },
     {
       "package": "@earendil-works/pi-ai",

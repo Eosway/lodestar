@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { createAgentSliceDriver, projectSessionEntries, type ProjectionSnapshot } from '@eosway/lodestar-runtime'
 import type {
+  ClockPort,
   ConversationId,
   ExecutionOwner,
   LifecycleModelExecutionPort,
@@ -12,9 +13,12 @@ import type {
   TrustedScope,
 } from '@eosway/lodestar-control'
 
+import type { TransientDeltaFrame } from '@eosway/lodestar-spec'
+
+import { createModelPreview, type PreviewLiterals } from '../http/model-preview.js'
 import type { ModelService } from '../model.js'
 import { createModelOutbound } from '../outbound/model.js'
-import { BASE_SYSTEM_PROMPT } from '../prompt.js'
+import { BASE_SYSTEM_PROMPT, withCurrentTimeSection } from '../prompt.js'
 import {
   buildModelRequestPayload,
   canonicalJsonV1,
@@ -47,12 +51,24 @@ export type {
   LifecycleSyntheticModelInput,
 } from './lifecycle-model-common.js'
 
+type PreviewScope = { readonly scope: TrustedScope; readonly runId: RunId }
+type PreviewBinding = NonNullable<LifecycleModelPermit['binding']>
+
 /** P02-45 normal governed path: one persistent Pi instance with control-owned turn commits. */
 export function createPersistentPiModelExecution(
   options: LifecycleRealModelExecutionOptions & {
+    readonly clock: ClockPort
     readonly redactFormSecret?: (input: { readonly scope: TrustedScope; readonly runId: string }, text: string) => string
+    readonly preview?: {
+      readonly literals: (input: PreviewScope) => PreviewLiterals
+      readonly offer: (input: PreviewScope, attemptId: string, frame: TransientDeltaFrame) => void
+      readonly observe: (binding: PreviewBinding, eventSequence: number, invalidate: () => void) => () => void
+    }
   }
 ): LifecycleModelExecutionPort & {
+  isAttemptCurrent(scope: TrustedScope, runId: RunId, attemptId: string): boolean
+  closePreview(input: PreviewScope): void
+  closePreviews(): void
   stopSession(input: { readonly scope: TrustedScope; readonly runId: RunId }): Promise<void>
 } {
   const preparedStates = new WeakMap<object, PersistentPreparedState>()
@@ -110,6 +126,12 @@ export function createPersistentPiModelExecution(
       | Promise<{ readonly ok: false; readonly reason: 'authority-lost' } | { readonly ok: true; readonly finalGate: () => boolean }>
       | { readonly ok: false; readonly reason: 'authority-lost' }
       | { readonly ok: true; readonly finalGate: () => boolean }
+    readonly previewMessageId: string
+    preview?: {
+      readonly output: ReturnType<typeof createModelPreview>
+      readonly current: () => boolean
+      unsubscribe?: () => void
+    }
     streamEntered: boolean
     responded: boolean
     actualSent: boolean
@@ -130,6 +152,86 @@ export function createPersistentPiModelExecution(
     stopping: boolean
     ended: boolean
     done: Promise<void>
+  }
+
+  function closePreview(request: PersistentRequestState | undefined): void {
+    const preview = request?.preview
+    if (request === undefined || preview === undefined) return
+    delete request.preview
+    preview.output.close()
+    try {
+      preview.unsubscribe?.()
+    } catch {
+      // Preview teardown cannot affect a model attempt.
+    }
+  }
+
+  function previewCurrent(session: PersistentSession, request: PersistentRequestState): boolean {
+    const preview = request.preview
+    if (preview === undefined) return false
+    try {
+      if (
+        sessions.get(session.key) === session &&
+        session.currentRequest === request &&
+        request.actualSent &&
+        !session.stopping &&
+        !session.ended &&
+        preview.current()
+      )
+        return true
+    } catch {
+      // Failed observation closes the preview only.
+    }
+    closePreview(request)
+    return false
+  }
+
+  function armPreview(session: PersistentSession, request: PersistentRequestState, binding: PreviewBinding | undefined, finalGate: () => boolean): void {
+    const previewOptions = options.preview
+    const previewClock = options.modelOutbound?.clock
+    if (
+      previewOptions === undefined ||
+      previewClock === undefined ||
+      binding === undefined ||
+      sessionKey(binding.scope, binding.runId) !== session.key ||
+      binding.attemptId !== request.attemptId ||
+      !binding.permissionRef
+    )
+      return
+    try {
+      const { scope, runId, attemptId, previewMessageId } = request
+      const input = { scope, runId }
+      const literals = previewOptions.literals(input)
+      const output = createModelPreview({ runId, attemptId, messageId: previewMessageId }, literals, (frame) => previewOptions.offer(input, attemptId, frame))
+      const current = () => previewClock.now() < binding.validUntil && finalGate() && literals.current()
+      const preview: NonNullable<PersistentRequestState['preview']> = { output, current }
+      request.preview = preview
+      if (!previewCurrent(session, request)) return
+      const unsubscribe = previewOptions.observe(binding, request.committedProgress.eventSequence, () => closePreview(request))
+      if (request.preview === preview) preview.unsubscribe = unsubscribe
+      else unsubscribe()
+    } catch {
+      closePreview(request)
+    }
+  }
+
+  function observeAssistantText(session: PersistentSession): { push(delta: string): void; close(): void } | undefined {
+    const request = session.currentRequest
+    if (request === undefined || !previewCurrent(session, request)) return undefined
+    return {
+      push(delta) {
+        if (!previewCurrent(session, request)) return
+        const preview = request.preview
+        if (preview === undefined) return
+        try {
+          preview.output.push(delta)
+          if (!preview.output.isOpen()) closePreview(request)
+        } catch {
+          closePreview(request)
+        }
+      },
+      close: () => closePreview(request),
+    }
   }
 
   const failureMessage = (modelInfo: { readonly id: string; readonly provider: string; readonly api: string }, reason: string): Record<string, unknown> => ({
@@ -225,6 +327,7 @@ export function createPersistentPiModelExecution(
     }
   ): Promise<{ readonly action: 'continue' | 'end' }> => {
     const request = session.currentRequest
+    closePreview(request)
     if (session.stopping) {
       const pending = session.handoff
       session.handoff = undefined
@@ -266,7 +369,7 @@ export function createPersistentPiModelExecution(
         }))
         handoff = {
           kind: 'proposal',
-          assistant: { entryId: `entry_${randomUUID()}`, text: redact(turn.assistant.text), calls },
+          assistant: { entryId: calls.length > 0 ? request.previewMessageId : `entry_${randomUUID()}`, text: redact(turn.assistant.text), calls },
           attemptId: request.attemptId,
         }
       }
@@ -339,6 +442,7 @@ export function createPersistentPiModelExecution(
         () => {
           request.actualSent = true
           request.responded = true
+          armPreview(session, request, permit.binding, finalGate)
         },
         () => failureStream(request, request.modelInfo, 'authority-lost') as never,
         options.modelOutbound === undefined
@@ -475,8 +579,9 @@ export function createPersistentPiModelExecution(
       description: definition.toolName,
       parameters: definition.modelParameters ?? definition.parameters,
     }))
+    const systemPrompt = withCurrentTimeSection(BASE_SYSTEM_PROMPT, new Date(options.clock.now()).toISOString())
     const projection = projectSessionEntries(entries, {
-      systemSections: [{ id: 'base', order: 0, content: BASE_SYSTEM_PROMPT }],
+      systemSections: [{ id: 'base', order: 0, content: systemPrompt }],
       toolLoadout,
       budget: { maxContextBytes: options.maxContextBytes ?? 256 * 1024 },
       model: { model: modelInfo.id, provider: modelInfo.provider, api: modelInfo.api },
@@ -590,6 +695,7 @@ export function createPersistentPiModelExecution(
     const request: PersistentRequestState = {
       ...state,
       beforeSend: input.beforeSend,
+      previewMessageId: `entry_${randomUUID()}`,
       streamEntered: false,
       responded: false,
       actualSent: false,
@@ -622,12 +728,14 @@ export function createPersistentPiModelExecution(
           model: modelSource as never,
           streamFn: makeStreamFn(newSession) as never,
           prepareRequest: () => takeSnapshot(newSession),
+          observeAssistantText: () => observeAssistantText(newSession),
           finishTurn: (turn) => handleFinishTurn(newSession, turn),
           sessionId: `pi_${state.runId}`,
         })
         newSession.agent = handle
         newSession.done = handle.done.then(
           () => {
+            closePreview(newSession.currentRequest)
             newSession.ended = true
             if (!newSession.stopping) {
               const pendingHandoff = newSession.handoff
@@ -639,6 +747,7 @@ export function createPersistentPiModelExecution(
             }
           },
           () => {
+            closePreview(newSession.currentRequest)
             newSession.ended = true
             if (!newSession.stopping) {
               const pendingHandoff = newSession.handoff
@@ -655,6 +764,7 @@ export function createPersistentPiModelExecution(
       }
       sessions.set(key, newSession)
     } else {
+      closePreview(session.currentRequest)
       session.currentRequest = request
       session.handoff = handoff
       if (session.snapshotWaiter !== undefined) {
@@ -671,6 +781,17 @@ export function createPersistentPiModelExecution(
   return {
     prepare,
     startOrResume,
+    isAttemptCurrent(scope, runId, attemptId) {
+      const session = sessions.get(sessionKey(scope, runId))
+      const request = session?.currentRequest
+      return session !== undefined && request !== undefined && request.attemptId === attemptId && previewCurrent(session, request)
+    },
+    closePreview(input) {
+      closePreview(sessions.get(sessionKey(input.scope, input.runId))?.currentRequest)
+    },
+    closePreviews() {
+      for (const session of sessions.values()) closePreview(session.currentRequest)
+    },
     async deliverContinuation(input) {
       const session = sessions.get(sessionKey(input.scope, input.runId))
       if (session === undefined) return
@@ -683,6 +804,7 @@ export function createPersistentPiModelExecution(
       const key = sessionKey(input.scope, input.runId)
       const session = sessions.get(key)
       if (session === undefined) return
+      closePreview(session.currentRequest)
       const inFlight = session.currentRequest?.actualSent === true
       session.stopping = true
       const waiter = session.snapshotWaiter

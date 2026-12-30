@@ -1,55 +1,12 @@
-import { ERROR_CODES, isRetryable, type ErrorCode } from '@eosway/lodestar-spec'
+import { ERROR_CODES, HTTP_ERROR_NUMBERS, isRetryable, type ErrorCode, type HttpErrorCode } from '@eosway/lodestar-spec'
 
-/**
- * 服务端 v0.4 运行时路由级错误码（N1–N14 + 身份头校验）。
- *
- * W5c 切到唯一协调器路径后按最终树一次性重算：旧会话/表单/旧审批/归档/能力路由已退场，
- * 对应码不再发射，也不再列在这里。码表由 `scripts/check-wire-codes.mjs` 守卫：
- * 服务端 N1–N14 能发出的码必须 ⊆ 本表（框架 404 `not_found` 走 ALLOWLIST）。
- */
-export const WIRE_ERROR_CODES = [
-  'run_finished',
-  'run_not_found',
-  'missing_identity',
-  'missing_credential',
-  'missing_permissions',
-  'invalid_identity',
-  'invalid_decision',
-  'conversation_not_found',
-  'invalid_limit',
-  'invalid_after_seq',
-  'invalid_after',
-  'invalid_routes',
-  'routes_too_large',
-  'invalid_idempotency_key',
-  'invalid_input',
-  'wait_not_found',
-  'wait_already_decided',
-  'wait_already_submitted',
-  'wait_expired',
-  'wait_cancelled',
-  'wait_kind_mismatch',
-  'wait_input_version_conflict',
-  'invalid_wait_input',
-  'idempotency_key_conflict',
-  'invalid_title',
-  'invalid_body',
-  'invalid_archived',
-  'invalid_include_archived',
-  'conversation_busy',
-  'conversation_archived',
-  'run_not_resumable',
-  'stale_authorization_revision',
-  'reauthorization_not_required',
-  'authorization_context_lost',
-  'authorization_revoked',
-  'authorization_unavailable',
-  'event_cursor_out_of_range',
-] as const
+export type WireErrorCode = Exclude<HttpErrorCode, 'not_found' | 'INTERNAL'>
 
-export type WireErrorCode = (typeof WIRE_ERROR_CODES)[number]
+export const WIRE_ERROR_CODES: readonly WireErrorCode[] = (Object.keys(HTTP_ERROR_NUMBERS) as HttpErrorCode[]).filter(
+  (code): code is WireErrorCode => code !== 'not_found' && code !== 'INTERNAL'
+)
 
-export type LodestarErrorCode = ErrorCode | WireErrorCode | 'UNAUTHENTICATED' | 'NETWORK_ERROR' | 'STREAM_ERROR' | 'ABORTED' | 'HTTP_ERROR'
+export type LodestarErrorCode = ErrorCode | HttpErrorCode | 'UNAUTHENTICATED' | 'NETWORK_ERROR' | 'STREAM_ERROR' | 'ABORTED' | 'HTTP_ERROR'
 
 export interface LodestarErrorOptions {
   readonly status?: number

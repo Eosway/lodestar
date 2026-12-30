@@ -187,7 +187,12 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
   function activateToolAttempt(session: ActiveSession, attemptId: string): boolean {
     if (session.activeAttemptId === attemptId) return true
     if (session.retiredAttempts.has(attemptId)) return false
-    if (session.activeAttemptId !== undefined) session.retiredAttempts.add(session.activeAttemptId)
+    if (session.activeAttemptId !== undefined) {
+      const retired = session.activeAttemptId
+      session.retiredAttempts.add(retired)
+      const remaining = Object.entries(streaming.value).filter(([, message]) => message.runId !== session.runId || message.attemptId !== retired)
+      if (remaining.length !== Object.keys(streaming.value).length) streaming.value = Object.fromEntries(remaining)
+    }
     session.activeAttemptId = attemptId
     clearPendingToolCalls()
     resetSeenActions(session)
@@ -747,7 +752,11 @@ export function useLodestarTaskRun(client: LodestarClient, options: UseLodestarT
         onStreamReset: () => {
           if (session.cancelled) return
           session.live = false
-          if (session.committed && active === session) clearPendingToolCalls()
+          session.deltas.length = 0
+          if (session.committed && active === session) {
+            clearStreamingForRun(targetRunId)
+            clearPendingToolCalls()
+          }
         },
         onStreamReady: (ready) => {
           if (session.cancelled) return

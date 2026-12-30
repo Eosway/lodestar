@@ -20,6 +20,7 @@ import type {
   TrustedResourceRequest,
 } from '@eosway/lodestar-control'
 
+import { findSafeLoopbackPort } from '../../support/integration/safe-loopback.js'
 import {
   createLifecycleGovernanceAssembly,
   type LifecycleGovernanceAssembly,
@@ -363,7 +364,8 @@ async function seedCancelledUnknown(path: string, prefix: string): Promise<{ run
 }
 
 async function listen(assembly: LifecycleGovernanceAssembly): Promise<string> {
-  const address = await assembly.app.listen({ host: '127.0.0.1', port: 0 })
+  const port = await findSafeLoopbackPort()
+  const address = await assembly.app.listen({ host: '127.0.0.1', port })
   return address.replace(/\/$/, '')
 }
 
@@ -3523,7 +3525,7 @@ describe('P02-30 governed lifecycle assembly over real TCP', () => {
     const started = Date.now()
     const closing = assembly.close()
     await new Promise((resolve) => setTimeout(resolve, 40))
-    let lateStatus: number | undefined
+    let lateStatus: number | string | undefined
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), 500)
     try {
@@ -3533,7 +3535,7 @@ describe('P02-30 governed lifecycle assembly over real TCP', () => {
         body: JSON.stringify({ input: 'after close' }),
         signal: controller.signal,
       })
-      lateStatus = late.status
+      lateStatus = late.status === 200 ? ((await late.json()) as { code?: string }).code : late.status
     } catch {
       lateStatus = undefined
     } finally {
@@ -3541,7 +3543,7 @@ describe('P02-30 governed lifecycle assembly over real TCP', () => {
     }
     await new Promise((resolve) => setTimeout(resolve, 20))
     releaseAdmit?.()
-    expect(lateStatus === undefined || lateStatus >= 400).toBe(true)
+    expect(lateStatus === undefined || lateStatus === 'not_found' || (typeof lateStatus === 'number' && lateStatus >= 400)).toBe(true)
     const firstResult = await Promise.race([
       gatedRequest,
       new Promise<never>((_, reject) => setTimeout(() => reject(new Error('gated request did not finish')), 1_000)),
@@ -3551,7 +3553,7 @@ describe('P02-30 governed lifecycle assembly over real TCP', () => {
     expect(Date.now() - started).toBeLessThan(2_500)
     const afterController = new AbortController()
     const afterTimer = setTimeout(() => afterController.abort(), 500)
-    let afterStatus: number | undefined
+    let afterStatus: number | string | undefined
     try {
       const after = await fetch(`${base}/runs`, {
         method: 'POST',
@@ -3559,13 +3561,13 @@ describe('P02-30 governed lifecycle assembly over real TCP', () => {
         body: JSON.stringify({ input: 'after close returned' }),
         signal: afterController.signal,
       })
-      afterStatus = after.status
+      afterStatus = after.status === 200 ? ((await after.json()) as { code?: string }).code : after.status
     } catch {
       afterStatus = undefined
     } finally {
       clearTimeout(afterTimer)
     }
-    expect(afterStatus === undefined || afterStatus >= 400).toBe(true)
+    expect(afterStatus === undefined || afterStatus === 'not_found' || (typeof afterStatus === 'number' && afterStatus >= 400)).toBe(true)
     await new Promise((resolve) => setTimeout(resolve, 100))
     const probe = openLifecycleGovernedSqliteStore(path)
     probe.close()
@@ -4388,7 +4390,8 @@ describe('P02-30 governed lifecycle assembly over real TCP', () => {
     expect(rawEnded).toBe(false)
     socket.write(body.slice(10))
     await waitFor(async () => rawEnded, 4_000)
-    expect(rawResponse).toMatch(/^HTTP\/1\.1 404/)
+    expect(rawResponse).toMatch(/^HTTP\/1\.1 200/)
+    expect(rawResponse).toContain('{"error":11404,"code":"not_found"}')
     await waitFor(async () => nativeResolved, 4_000)
     await new Promise((resolve) => setTimeout(resolve, 80))
     expect(readState()).toEqual(before)
@@ -4433,15 +4436,19 @@ describe('P02-30 governed lifecycle assembly over real TCP', () => {
     const headers = { 'x-test-subject': 'actor_a', 'x-test-domain': 'domain_a', 'content-type': 'application/json' }
     const agent = new Agent({ keepAlive: true, maxSockets: 1 })
     try {
-      const status = await new Promise<number | undefined>((resolve) => {
+      const result = await new Promise<{ status: number | undefined; body: string } | undefined>((resolve) => {
         const request = httpRequest(`${base}/runs/missing-run/snapshot`, { method: 'GET', headers, agent }, (response) => {
-          response.resume()
-          response.on('end', () => resolve(response.statusCode))
+          response.setEncoding('utf8')
+          let body = ''
+          response.on('data', (chunk: string) => {
+            body += chunk
+          })
+          response.on('end', () => resolve({ status: response.statusCode, body }))
         })
         request.on('error', () => resolve(undefined))
         request.end()
       })
-      expect(status).toBe(404)
+      expect(result).toEqual({ status: 200, body: JSON.stringify({ error: 11435, code: 'run_not_found' }) })
       await waitFor(async () => Object.keys(agent.freeSockets).length > 0, 2_000)
       expect(Object.keys(agent.freeSockets).length).toBe(1)
       const started = Date.now()
@@ -5117,7 +5124,9 @@ describe('P02-30 governed lifecycle assembly over real TCP', () => {
         headers: { 'content-type': 'application/json' },
         ...(route.body === undefined ? {} : { body: route.body }),
       })
-      expect(response.status, `${route.method} ${route.path}`).toBe(401)
+      expect(response.status, `${route.method} ${route.path}`).toBe(200)
+      expect(response.headers.get('cache-control')).toBe('no-store')
+      expect(await response.json()).toEqual({ error: 11432, code: 'missing_identity' })
     }
     const keyHeader = { ...headers, 'idempotency-key': 'idem-s1-000001' }
     const requestBody = { input: 'hello s1', routes: [{ path: '/orders' }] }
@@ -5145,8 +5154,8 @@ describe('P02-30 governed lifecycle assembly over real TCP', () => {
       headers: keyHeader,
       body: JSON.stringify({ input: 'different body', routes: [{ path: '/orders' }] }),
     })
-    expect(conflict.status).toBe(409)
-    expect(await conflict.json()).toEqual({ error: 'idempotency_key_conflict' })
+    expect(conflict.status).toBe(200)
+    expect(await conflict.json()).toEqual({ error: 11409, code: 'idempotency_key_conflict' })
     let snapshot: Record<string, unknown> = {}
     await waitFor(async () => {
       const response = await fetch(`${base}/runs/${firstBody.runId}/snapshot`, { headers })
@@ -5187,12 +5196,15 @@ describe('P02-30 governed lifecycle assembly over real TCP', () => {
       `/conversations/${firstBody.conversationId}/entries`,
     ]) {
       const hidden = await fetch(`${base}${pathSuffix}`, { headers: otherDomain })
-      expect(hidden.status, pathSuffix).toBe(404)
+      expect(hidden.status, pathSuffix).toBe(200)
+      expect(await hidden.json()).toEqual(
+        pathSuffix.startsWith('/runs/') ? { error: 11435, code: 'run_not_found' } : { error: 11436, code: 'conversation_not_found' }
+      )
     }
     const hiddenCancel = await fetch(`${base}/runs/${firstBody.runId}/cancel`, { method: 'POST', headers: otherDomain, body: '{}' })
-    expect(hiddenCancel.status).toBe(404)
+    expect(hiddenCancel.status).toBe(200)
     const unknown = await fetch(`${base}/runs/missing-run/snapshot`, { headers })
-    expect(unknown.status).toBe(404)
+    expect(unknown.status).toBe(200)
   })
 
   it('S1 replays identical route hints, rejects different hints, and maps 20-style rejections without writes', async () => {
@@ -5228,8 +5240,8 @@ describe('P02-30 governed lifecycle assembly over real TCP', () => {
       headers: routeHeader,
       body: JSON.stringify({ input: 'route hints', routes: [{ path: '/other', title: 'Other', query: [] }] }),
     })
-    expect(conflict.status).toBe(409)
-    expect(await conflict.json()).toEqual({ error: 'idempotency_key_conflict' })
+    expect(conflict.status).toBe(200)
+    expect(await conflict.json()).toEqual({ error: 11409, code: 'idempotency_key_conflict' })
     const newKey = await fetch(`${base}/runs`, {
       method: 'POST',
       headers: { ...headers, 'idempotency-key': 'idem-routes-000002' },
@@ -5267,32 +5279,32 @@ describe('P02-30 governed lifecycle assembly over real TCP', () => {
       {
         name: 'unknown conversation',
         request: () => fetch(`${base}/conversations/conv_missing`, { headers }),
-        status: 404,
-        body: { error: 'conversation_not_found' },
+        status: 200,
+        body: { error: 11436, code: 'conversation_not_found' },
       },
       {
         name: 'cross-domain conversation',
         request: () => fetch(`${base}/conversations/${firstBody.conversationId}`, { headers: otherDomain }),
-        status: 404,
-        body: { error: 'conversation_not_found' },
+        status: 200,
+        body: { error: 11436, code: 'conversation_not_found' },
       },
       {
         name: 'unknown run',
         request: () => fetch(`${base}/runs/run_missing`, { headers }),
-        status: 404,
-        body: { error: 'run_not_found' },
+        status: 200,
+        body: { error: 11435, code: 'run_not_found' },
       },
       {
         name: 'cross-domain run',
         request: () => fetch(`${base}/runs/${firstBody.runId}`, { headers: otherDomain }),
-        status: 404,
-        body: { error: 'run_not_found' },
+        status: 200,
+        body: { error: 11435, code: 'run_not_found' },
       },
       {
         name: 'cross-domain cancel',
         request: () => fetch(`${base}/runs/${firstBody.runId}/cancel`, { method: 'POST', headers: otherDomain, body: '{}' }),
-        status: 404,
-        body: { error: 'run_not_found' },
+        status: 200,
+        body: { error: 11435, code: 'run_not_found' },
       },
       {
         name: 'malformed json with identity',
@@ -5302,8 +5314,8 @@ describe('P02-30 governed lifecycle assembly over real TCP', () => {
             headers: { ...headers, 'idempotency-key': 'idem-malformed-000001' },
             body: '{',
           }),
-        status: 400,
-        body: { error: 'invalid_input' },
+        status: 200,
+        body: { error: 11400, code: 'invalid_input' },
       },
       {
         name: 'invalid wait decision is visibility-first on hidden wait',
@@ -5313,8 +5325,8 @@ describe('P02-30 governed lifecycle assembly over real TCP', () => {
             headers,
             body: JSON.stringify({ decision: 'maybe' }),
           }),
-        status: 404,
-        body: { error: 'wait_not_found' },
+        status: 200,
+        body: { error: 11437, code: 'wait_not_found' },
       },
     ]
     for (const entry of cases) {
@@ -9958,8 +9970,8 @@ describe('P02-30 governed lifecycle assembly over real TCP', () => {
         headers: { ...headers, 'idempotency-key': key },
         body: JSON.stringify({ inputVersion: 1, values: { name: 'Ada' } }),
       })
-      expect(denied.status).toBe(404)
-      expect(await denied.json()).toEqual({ error: 'wait_not_found' })
+      expect(denied.status).toBe(200)
+      expect(await denied.json()).toEqual({ error: 11437, code: 'wait_not_found' })
       expect(waitFactSnapshot(path, runId)).toBe(before)
       fixture.setAuthorityPolicy(undefined)
 
@@ -9979,8 +9991,8 @@ describe('P02-30 governed lifecycle assembly over real TCP', () => {
         headers: { ...headers, 'idempotency-key': key },
         body: JSON.stringify({ inputVersion: 1, values: { name: 'Eve' } }),
       })
-      expect(differentBody.status).toBe(409)
-      expect(await differentBody.json()).toEqual({ error: 'idempotency_key_conflict' })
+      expect(differentBody.status).toBe(200)
+      expect(await differentBody.json()).toEqual({ error: 11409, code: 'idempotency_key_conflict' })
       expect(waitFactSnapshot(path, runId)).toBe(before)
 
       const otherKey = await fetch(`${base}/runs/${runId}/waits/${waitId}/input`, {
@@ -9988,8 +10000,8 @@ describe('P02-30 governed lifecycle assembly over real TCP', () => {
         headers: { ...headers, 'idempotency-key': 'idem-10c-input-2' },
         body: JSON.stringify({ inputVersion: 1, values: { name: 'Ada' } }),
       })
-      expect(otherKey.status).toBe(409)
-      expect(await otherKey.json()).toEqual({ error: 'wait_already_submitted' })
+      expect(otherKey.status).toBe(200)
+      expect(await otherKey.json()).toEqual({ error: 11473, code: 'wait_already_submitted' })
       expect(waitFactSnapshot(path, runId)).toBe(before)
 
       const wrongVersion = await fetch(`${base}/runs/${runId}/waits/${waitId}/input`, {
@@ -9997,8 +10009,8 @@ describe('P02-30 governed lifecycle assembly over real TCP', () => {
         headers: { ...headers, 'idempotency-key': 'idem-10c-input-3' },
         body: JSON.stringify({ inputVersion: 2, values: { name: 'Ada' } }),
       })
-      expect(wrongVersion.status).toBe(409)
-      expect(await wrongVersion.json()).toEqual({ error: 'wait_input_version_conflict' })
+      expect(wrongVersion.status).toBe(200)
+      expect(await wrongVersion.json()).toEqual({ error: 11477, code: 'wait_input_version_conflict' })
       expect(waitFactSnapshot(path, runId)).toBe(before)
 
       const otherSubject = await fetch(`${base}/runs/${runId}/waits/${waitId}/input`, {
@@ -10006,22 +10018,22 @@ describe('P02-30 governed lifecycle assembly over real TCP', () => {
         headers: { ...headers, 'x-test-subject': 'actor_b', 'idempotency-key': 'idem-10c-input-4' },
         body: JSON.stringify({ inputVersion: 1, values: { name: 'Ada' } }),
       })
-      expect(otherSubject.status).toBe(404)
-      expect(await otherSubject.json()).toEqual({ error: 'run_not_found' })
+      expect(otherSubject.status).toBe(200)
+      expect(await otherSubject.json()).toEqual({ error: 11435, code: 'run_not_found' })
       const missingWait = await fetch(`${base}/runs/${runId}/waits/wait_10c_missing/input`, {
         method: 'POST',
         headers: { ...headers, 'idempotency-key': 'idem-10c-input-5' },
         body: JSON.stringify({ inputVersion: 1, values: { name: 'Ada' } }),
       })
-      expect(missingWait.status).toBe(404)
-      expect(await missingWait.json()).toEqual({ error: 'wait_not_found' })
+      expect(missingWait.status).toBe(200)
+      expect(await missingWait.json()).toEqual({ error: 11437, code: 'wait_not_found' })
       const missingRun = await fetch(`${base}/runs/run_10c_missing/waits/wait_10c_missing/input`, {
         method: 'POST',
         headers: { ...headers, 'idempotency-key': 'idem-10c-input-6' },
         body: JSON.stringify({ inputVersion: 1, values: { name: 'Ada' } }),
       })
-      expect(missingRun.status).toBe(404)
-      expect(await missingRun.json()).toEqual({ error: 'run_not_found' })
+      expect(missingRun.status).toBe(200)
+      expect(await missingRun.json()).toEqual({ error: 11435, code: 'run_not_found' })
       expect(ports).toEqual(portsBefore)
     }
 
@@ -10034,8 +10046,8 @@ describe('P02-30 governed lifecycle assembly over real TCP', () => {
         headers: { ...headers, 'idempotency-key': 'idem-10c-open-version-1' },
         body: JSON.stringify({ inputVersion: 2, values: { name: 'Ada' } }),
       })
-      expect(wrongVersion.status).toBe(409)
-      expect(await wrongVersion.json()).toEqual({ error: 'wait_input_version_conflict' })
+      expect(wrongVersion.status).toBe(200)
+      expect(await wrongVersion.json()).toEqual({ error: 11477, code: 'wait_input_version_conflict' })
       expect(waitFactSnapshot(path, runId)).toBe(before)
     }
 
@@ -10051,8 +10063,8 @@ describe('P02-30 governed lifecycle assembly over real TCP', () => {
         headers: { ...headers, 'idempotency-key': 'idem-10c-expired-1' },
         body: JSON.stringify({ inputVersion: 1, values: { name: 'Ada' } }),
       })
-      expect(expired.status).toBe(409)
-      expect(await expired.json()).toEqual({ error: 'wait_expired' })
+      expect(expired.status).toBe(200)
+      expect(await expired.json()).toEqual({ error: 11474, code: 'wait_expired' })
       expect(waitFactSnapshot(path, runId)).toBe(before)
     }
 
@@ -10069,8 +10081,8 @@ describe('P02-30 governed lifecycle assembly over real TCP', () => {
         headers: { ...headers, 'idempotency-key': 'idem-10c-cancel-1' },
         body: JSON.stringify({ inputVersion: 1, values: { name: 'Ada' } }),
       })
-      expect(closed.status).toBe(409)
-      expect(await closed.json()).toEqual({ error: 'wait_cancelled' })
+      expect(closed.status).toBe(200)
+      expect(await closed.json()).toEqual({ error: 11475, code: 'wait_cancelled' })
       expect(waitFactSnapshot(path, runId)).toBe(before)
     }
 
@@ -10083,8 +10095,8 @@ describe('P02-30 governed lifecycle assembly over real TCP', () => {
         headers: { ...headers, 'idempotency-key': 'idem-10c-kind-1' },
         body: JSON.stringify({ inputVersion: 1, values: { name: 'Ada' } }),
       })
-      expect(wrongKind.status).toBe(409)
-      expect(await wrongKind.json()).toEqual({ error: 'wait_kind_mismatch' })
+      expect(wrongKind.status).toBe(200)
+      expect(await wrongKind.json()).toEqual({ error: 11476, code: 'wait_kind_mismatch' })
       expect(waitFactSnapshot(path, runId)).toBe(before)
     }
   }, 120_000)
@@ -10239,8 +10251,8 @@ describe('P02-30 governed lifecycle assembly over real TCP', () => {
         headers,
         body: JSON.stringify({ decision: action }),
       })
-      expect(denied.status).toBe(404)
-      expect(await denied.json()).toEqual({ error: 'wait_not_found' })
+      expect(denied.status).toBe(200)
+      expect(await denied.json()).toEqual({ error: 11437, code: 'wait_not_found' })
       expect(waitFactSnapshot(path, runId)).toBe(before)
       fixture.setAuthorityPolicy(undefined)
 
@@ -10261,8 +10273,8 @@ describe('P02-30 governed lifecycle assembly over real TCP', () => {
         headers,
         body: JSON.stringify({ decision: otherAction }),
       })
-      expect(conflict.status).toBe(409)
-      expect(await conflict.json()).toEqual({ error: 'wait_already_decided' })
+      expect(conflict.status).toBe(200)
+      expect(await conflict.json()).toEqual({ error: 11472, code: 'wait_already_decided' })
       expect(waitFactSnapshot(path, runId)).toBe(before)
 
       const otherSubject = await fetch(`${base}/runs/${runId}/waits/${waitId}/decision`, {
@@ -10270,22 +10282,22 @@ describe('P02-30 governed lifecycle assembly over real TCP', () => {
         headers: { ...headers, 'x-test-subject': 'actor_b' },
         body: JSON.stringify({ decision: action }),
       })
-      expect(otherSubject.status).toBe(404)
-      expect(await otherSubject.json()).toEqual({ error: 'run_not_found' })
+      expect(otherSubject.status).toBe(200)
+      expect(await otherSubject.json()).toEqual({ error: 11435, code: 'run_not_found' })
       const missingWait = await fetch(`${base}/runs/${runId}/waits/wait_10c_missing/decision`, {
         method: 'POST',
         headers,
         body: JSON.stringify({ decision: action }),
       })
-      expect(missingWait.status).toBe(404)
-      expect(await missingWait.json()).toEqual({ error: 'wait_not_found' })
+      expect(missingWait.status).toBe(200)
+      expect(await missingWait.json()).toEqual({ error: 11437, code: 'wait_not_found' })
       const missingRun = await fetch(`${base}/runs/run_10c_missing/waits/wait_10c_missing/decision`, {
         method: 'POST',
         headers,
         body: JSON.stringify({ decision: action }),
       })
-      expect(missingRun.status).toBe(404)
-      expect(await missingRun.json()).toEqual({ error: 'run_not_found' })
+      expect(missingRun.status).toBe(200)
+      expect(await missingRun.json()).toEqual({ error: 11435, code: 'run_not_found' })
       expect(ports).toEqual(portsBefore)
     }
 
@@ -10301,8 +10313,8 @@ describe('P02-30 governed lifecycle assembly over real TCP', () => {
         headers,
         body: JSON.stringify({ decision: 'approve' }),
       })
-      expect(expired.status).toBe(409)
-      expect(await expired.json()).toEqual({ error: 'wait_expired' })
+      expect(expired.status).toBe(200)
+      expect(await expired.json()).toEqual({ error: 11474, code: 'wait_expired' })
       expect(waitFactSnapshot(path, runId)).toBe(before)
     }
 
@@ -10319,8 +10331,8 @@ describe('P02-30 governed lifecycle assembly over real TCP', () => {
         headers,
         body: JSON.stringify({ decision: 'approve' }),
       })
-      expect(closed.status).toBe(409)
-      expect(await closed.json()).toEqual({ error: 'wait_cancelled' })
+      expect(closed.status).toBe(200)
+      expect(await closed.json()).toEqual({ error: 11475, code: 'wait_cancelled' })
       expect(waitFactSnapshot(path, runId)).toBe(before)
     }
 
@@ -10333,8 +10345,8 @@ describe('P02-30 governed lifecycle assembly over real TCP', () => {
         headers,
         body: JSON.stringify({ decision: 'approve' }),
       })
-      expect(wrongKind.status).toBe(409)
-      expect(await wrongKind.json()).toEqual({ error: 'wait_kind_mismatch' })
+      expect(wrongKind.status).toBe(200)
+      expect(await wrongKind.json()).toEqual({ error: 11476, code: 'wait_kind_mismatch' })
       expect(waitFactSnapshot(path, runId)).toBe(before)
     }
   }, 120_000)
@@ -12665,14 +12677,14 @@ describe('P02-30 governed lifecycle assembly over real TCP', () => {
         expect(reads().rules).toEqual(after.rules)
         expect(reads().submissions).toBe(1)
       } else if (mode === 'denied-wait') {
-        expect(submitted.status).toBe(404)
+        expect(submitted.status).toBe(200)
         const after = reads()
         expect(after.rules).toEqual(before.rules)
         expect(after.submissions).toBe(0)
         expect(after.operation).toEqual(before.operation)
         expect(after.waitStatus).toBe('open')
       } else {
-        expect(submitted.status).toBe(404)
+        expect(submitted.status).toBe(200)
         const after = reads()
         expect(after.rules).toEqual(before.rules)
         expect(after.submissions).toBe(0)
@@ -14023,7 +14035,7 @@ it.each(['explicit', 'onClose'] as const)(
         body: JSON.stringify({ input: 'late command during a live scan close' }),
         signal: AbortSignal.timeout(500),
       }).then(
-        (response) => response.status,
+        async (response) => (response.status === 200 ? ((await response.json()) as { code?: string }).code : response.status),
         (error: { cause?: { code?: string }; name?: string }) => error.cause?.code ?? error.name
       )
       await new Promise((resolve) => setTimeout(resolve, interval * 3))
@@ -14054,7 +14066,7 @@ it.each(['explicit', 'onClose'] as const)(
       expect(order.filter((step) => step === 'owner-cleanup')).toHaveLength(1)
       expect(endsWhileHeld).toBe(0)
       expect(pageWasDrained).toBe(false)
-      expect(typeof late === 'number' ? late >= 400 : late === 'ECONNREFUSED' || late === 'ECONNRESET').toBe(true)
+      expect(typeof late === 'number' ? late >= 400 : late === 'not_found' || late === 'ECONNREFUSED' || late === 'ECONNRESET').toBe(true)
       expect(postClose).toEqual({ ...preClose, ends: 1, closes: 1 })
       expect(finished).toEqual(baseline)
       expect(reopened).toBe('reopened')
@@ -14444,16 +14456,16 @@ describe('A04-4 public reauthorize contract over real TCP', () => {
       headers,
       body: JSON.stringify({ blockId: required.blockId, requestRevision: required.requestRevision }),
     })
-    expect(missingKey.status).toBe(400)
-    expect(await missingKey.json()).toEqual({ error: 'invalid_idempotency_key' })
+    expect(missingKey.status).toBe(200)
+    expect(await missingKey.json()).toEqual({ error: 11455, code: 'invalid_idempotency_key' })
 
     const stale = await fetch(`${base}/runs/${runId}/reauthorize`, {
       method: 'POST',
       headers: { ...headers, 'idempotency-key': 'reauth-stale-1' },
       body: JSON.stringify({ blockId: `blk_${'0'.repeat(32)}`, requestRevision: required.requestRevision }),
     })
-    expect(stale.status).toBe(409)
-    expect(await stale.json()).toEqual({ error: 'stale_authorization_revision' })
+    expect(stale.status).toBe(200)
+    expect(await stale.json()).toEqual({ error: 11481, code: 'stale_authorization_revision' })
     expect(executionCalls).toBe(0)
 
     const gate = { entered: () => {}, release: Promise.resolve() }

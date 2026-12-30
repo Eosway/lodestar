@@ -184,9 +184,9 @@ export interface LodestarClientOptions {
   readonly baseUrl: string
   readonly headers?: HeaderProvider
   /**
-   * 收到 401 时的通知（仅回调：不跳页、不抛、不改写响应）。
+   * 收到协议身份错误或旧 HTTP 401 时的通知。
    *
-   * HTTP 与 SSE 的 401 都会走到这里。回调抛错不影响这次请求——401 仍然按原样抛给调用方。
+   * HTTP JSON 和 SSE 握手共用此回调。回调失败不影响请求抛出的 LodestarError。
    */
   readonly onUnauthorized?: () => void
   readonly fetch?: typeof fetch

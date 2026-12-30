@@ -80,7 +80,7 @@ export const APPROVAL_SWEEP_RANGE = { min: 1_000, max: 3_600_000 } as const
  *
  * 缺省 262144（256 KiB）与 runtime 的 `DEFAULT_ASSEMBLE_BUDGET` 同值——两边不等的那天，
  * 「HTTP 预检说装得下、真组装说装不下」就会出现，同一批条目给出两个答案。
- * 下界 8192 是老缺省值：再小连一条工具结果都放不下，只会把每一轮都判成溢出。
+ * 下界 8192 沿用旧配置；单条工具结果仍需和其余消息一起满足整轮预算。
  * 上界 4194304（4 MiB）是「再大就该换模型/换分片，而不是继续往一轮里塞」。
  */
 export const CONTEXT_LIMITS = { maxBytes: 262_144 } as const

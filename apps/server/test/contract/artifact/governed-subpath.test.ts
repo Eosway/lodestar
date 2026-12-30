@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -47,8 +47,35 @@ it('resolves governed to the built factory and rejects the retired package entry
   })
 })
 
-it('does not emit the retired ordinary or testing artifacts', () => {
-  for (const path of ['dist/index.js', 'dist/testing.js', 'src/index.ts', 'src/testing.ts']) {
+it('does not emit the retired ordinary, testing, or direct-model smoke artifacts', () => {
+  for (const path of [
+    'dist/index.js',
+    'dist/testing.js',
+    'dist/dev/smoke.js',
+    'dist/dev/smoke-cost.js',
+    'src/index.ts',
+    'src/testing.ts',
+    'src/dev/smoke.ts',
+    'src/dev/smoke-cost.ts',
+  ]) {
     expect(existsSync(join(packageRoot, path)), path).toBe(false)
   }
+
+  expect(existsSync(join(packageRoot, 'dist', 'dev', 'smoke.js'))).toBe(false)
+  expect(existsSync(join(packageRoot, 'src', 'dev', 'smoke.ts'))).toBe(false)
+  const direct = spawnSync(process.execPath, ['dist/dev/smoke.js'], {
+    cwd: packageRoot,
+    encoding: 'utf8',
+    timeout: 5000,
+    env: {
+      ...process.env,
+      MODEL_BASE_URL: 'http://127.0.0.1:1/v1',
+      MODEL_API_KEY: 'negative-probe',
+      MODEL_ID: 'negative-probe',
+    },
+  })
+  expect(direct.status).not.toBe(0)
+  expect(direct.stdout).toBe('')
+  expect(direct.stderr).toMatch(/Cannot find module|ERR_MODULE_NOT_FOUND|MODULE_NOT_FOUND/)
+  expect(direct.stderr).toContain('smoke.js')
 })

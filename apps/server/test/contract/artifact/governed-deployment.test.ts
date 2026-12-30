@@ -119,8 +119,8 @@ it('starts the deployment wrapper over TCP with an explicit host and releases th
       expect(startupOutput).toContain('lodestar-server listening')
       expect(existsSync(`${database}.lock`)).toBe(true)
       const unauthenticated = await fetch(url, { signal: AbortSignal.timeout(3000) })
-      expect(unauthenticated.status).toBe(401)
-      expect(await unauthenticated.json()).toMatchObject({ error: 'missing_identity' })
+      expect(unauthenticated.status).toBe(200)
+      expect(await unauthenticated.json()).toMatchObject({ error: 11432, code: 'missing_identity' })
       const readable = await fetch(url, {
         headers: { 'x-lodestar-user': 'v1;id=deployment-test;u=Deployment', authorization: 'Bearer startup-test' },
         signal: AbortSignal.timeout(3000),
@@ -143,3 +143,21 @@ it('starts the deployment wrapper over TCP with an explicit host and releases th
     rmSync(directory, { recursive: true, force: true })
   }
 }, 20_000)
+
+it.each([
+  [200, 'application/json', { error: 11432, code: 'missing_identity' }, 0],
+  [200, 'application/json', { items: [] }, 1],
+  [200, 'application/json', { code: 'missing_identity' }, 1],
+  [200, 'application/json', { error: 11401, code: 'missing_identity' }, 1],
+  [401, 'application/json', { error: 11432, code: 'missing_identity' }, 1],
+  [200, 'text/html', { error: 11432, code: 'missing_identity' }, 1],
+] as const)('Docker health check requires the paired anonymous error (HTTP %i, %s, %j)', (status, contentType, body, expected) => {
+  const dockerfile = readFileSync('../../Dockerfile', 'utf8').replaceAll('\r\n', '\n')
+  const probe = dockerfile.match(/^ {2}CMD node -e "([^"]+)"$/m)?.[1]
+  expect(probe).toBeDefined()
+  const fetchStub = `globalThis.fetch = async () => new Response(${JSON.stringify(JSON.stringify(body))}, ${JSON.stringify({
+    status,
+    headers: { 'content-type': contentType },
+  })});`
+  expect(spawnSync(process.execPath, ['-e', fetchStub + probe], { encoding: 'utf8' }).status).toBe(expected)
+})

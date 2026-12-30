@@ -23,7 +23,7 @@
         "integration": { "name": "integration", "include": ["test/integration/**/*.test.ts"], "exclude": ["test/integration/external/**"] }
       },
       "notApplicable": {
-        "examples": "server 无仓库内复制示例（src/dev 是开发脚本；smoke-cost 纯辅助归 unit）"
+        "examples": "server 无仓库内复制示例（无 examples 测试）"
       }
     },
     {

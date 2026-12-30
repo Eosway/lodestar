@@ -6,7 +6,7 @@ import type { ServerLogger } from '../logging.js'
 import { triggerFault, type RuntimeFaultHooks } from '../run/fault-hooks.js'
 import { parsePatchConversationBody } from './conversation-validation.js'
 import { GovernedStreamQueue, isGovernedTransientFrame, type GovernedEventDelivery, type GovernedStreamReservation } from './event-delivery.js'
-import { httpErrorToReply, sendEndpointError, sendHttpResult, resolveContext } from './http-protocol.js'
+import { httpErrorToReply, sendEndpointError, sendHttpResult, resolveContext, sendProtocolError } from './http-protocol.js'
 import { malformedTargetFromRequest, malformedWireCode } from './resource-endpoints.js'
 import type { RequestContext, ResourceEndpoints, StreamWindow } from './resource-endpoints.js'
 import { registerSharedRoutes, type SharedRouteInput, type SharedRouteName } from './shared-routes.js'
@@ -70,8 +70,8 @@ export function createScopedRuntimeHttpServer(
         httpErrorToReply(reply, checked)
         return
       }
-      if (bodyTooLarge) reply.code(413).send({ error: 'routes_too_large' })
-      else reply.code(400).send({ error: malformedWireCode(request) })
+      if (bodyTooLarge) sendProtocolError(reply, 'routes_too_large')
+      else sendProtocolError(reply, malformedWireCode(request))
     } catch (inner) {
       sendEndpointError(reply, inner)
     }
@@ -398,7 +398,7 @@ export function createScopedRuntimeHttpServer(
     }
     if (cleaned || connectionClosed) return
     if (resolved === undefined) {
-      reply.code(401).send({ ['error']: 'invalid_identity' })
+      sendProtocolError(reply, 'invalid_identity')
       cleanup(false)
       return
     }
@@ -409,7 +409,7 @@ export function createScopedRuntimeHttpServer(
     }
     const context = resolved.body
     if (context.mode !== 'governed') {
-      reply.code(500).send({ code: 'INTERNAL', message: 'internal error' })
+      sendProtocolError(reply, 'INTERNAL')
       cleanup(false)
       return
     }
@@ -423,13 +423,13 @@ export function createScopedRuntimeHttpServer(
         if (hijacked) cleanup(true)
       })
     } catch {
-      reply.code(404).send({ error: 'run_not_found' })
+      sendProtocolError(reply, 'run_not_found')
       cleanup(false)
       return
     }
     if (revoked || cleaned) {
       if (!connectionClosed && !cleaned) {
-        reply.code(404).send({ error: 'run_not_found' })
+        sendProtocolError(reply, 'run_not_found')
         cleanup(false)
       }
       return
@@ -438,7 +438,7 @@ export function createScopedRuntimeHttpServer(
     if (cleaned || connectionClosed) return
     if (checked.kind !== 'value' || revoked) {
       if (!connectionClosed && !cleaned) {
-        reply.code(404).send({ error: 'run_not_found' })
+        sendProtocolError(reply, 'run_not_found')
         cleanup(false)
       }
       return
@@ -456,7 +456,7 @@ export function createScopedRuntimeHttpServer(
     }
     if (accessResult.body.mode !== 'governed' || revoked) {
       if (!connectionClosed && !cleaned) {
-        reply.code(404).send({ error: 'run_not_found' })
+        sendProtocolError(reply, 'run_not_found')
         cleanup(false)
       }
       return
@@ -479,14 +479,14 @@ export function createScopedRuntimeHttpServer(
       }
     } catch {
       if (!connectionClosed && !cleaned) {
-        reply.code(400).send({ error: 'invalid_after' })
+        sendProtocolError(reply, 'invalid_after')
         cleanup(false)
       }
       return
     }
     if (revoked || cleaned || connectionClosed) {
       if (!connectionClosed && !cleaned) {
-        reply.code(404).send({ error: 'run_not_found' })
+        sendProtocolError(reply, 'run_not_found')
         cleanup(false)
       }
       return
@@ -910,6 +910,7 @@ export function createScopedRuntimeHttpServer(
   }
   registerSharedRoutes(app, {
     handleRoute: (name, input, request, reply) => governedRoutes[name](input, request, reply),
+    handleNotFound: (reply) => sendProtocolError(reply, 'not_found'),
     handleMalformed: (malformed) => handleGovernedMalformed(malformed),
     handleInternalError: (error, _request, reply) => sendEndpointError(reply, error),
   })

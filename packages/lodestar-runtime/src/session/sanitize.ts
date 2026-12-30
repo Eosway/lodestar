@@ -99,7 +99,7 @@ function clampTextUtf8(text: string, maxBytes: number): { text: string; truncate
 }
 
 /**
- * 工具结果正文脱敏 + 有界化：先掩码、后按 UTF-8 8 KiB 截断；截断返回 `truncated: true`。
+ * 工具结果正文先掩码，再按 `TOOL_RESULT_TEXT_MAX_BYTES` 截断；截断返回 `truncated: true`。
  * 不追加旧 clamp 的包装对象，不静默截断（调用方必须把 `truncated` 持久/展示出来）。
  */
 export function sanitizeToolResultText(text: string, options?: RedactionMaskOptions): { readonly text: string; readonly truncated: boolean } {

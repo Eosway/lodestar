@@ -1,3 +1,4 @@
+import { HTTP_ERROR_NUMBERS } from '@eosway/lodestar-spec'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { createServer, type Server } from 'node:http'
 import { tmpdir } from 'node:os'
@@ -283,27 +284,27 @@ it('opens a real non-secret input Wait before approval and uses the validated va
       expect(verificationQueries).toEqual([])
     }
     const inputPath = `${waitPath}/${wait.id}/input`
-    const expectRejection = async (body: object, status: number, error: string) => {
+    const expectRejection = async (body: object, code: keyof typeof HTTP_ERROR_NUMBERS) => {
       const response = await post(inputPath, body)
-      expect(response.status).toBe(status)
-      expect(await response.json()).toMatchObject({ error })
+      expect(response.status).toBe(200)
+      expect(await response.json()).toMatchObject({ error: HTTP_ERROR_NUMBERS[code], code })
       await expectWaitUnchangedWithZeroOutbound()
     }
 
-    await expectRejection({ inputVersion: 1, values: { type: 1 } }, 400, 'invalid_wait_input')
-    await expectRejection({ inputVersion: 1, values: { type: 3, state: 1, description: 'Device' } }, 400, 'invalid_wait_input')
-    await expectRejection({ inputVersion: 1, values: { type: 1, state: 1, description: '' } }, 400, 'invalid_wait_input')
-    await expectRejection({ inputVersion: 1, values: { type: 1, state: 1, description: 'Device', extra: 'x' } }, 400, 'invalid_wait_input')
-    await expectRejection({ inputVersion: 1, values: { type: 1, state: 1, description: 'Device', apiKey: modelCanary } }, 400, 'invalid_wait_input')
+    await expectRejection({ inputVersion: 1, values: { type: 1 } }, 'invalid_wait_input')
+    await expectRejection({ inputVersion: 1, values: { type: 3, state: 1, description: 'Device' } }, 'invalid_wait_input')
+    await expectRejection({ inputVersion: 1, values: { type: 1, state: 1, description: '' } }, 'invalid_wait_input')
+    await expectRejection({ inputVersion: 1, values: { type: 1, state: 1, description: 'Device', extra: 'x' } }, 'invalid_wait_input')
+    await expectRejection({ inputVersion: 1, values: { type: 1, state: 1, description: 'Device', apiKey: modelCanary } }, 'invalid_wait_input')
     expect(JSON.stringify(await readWaits())).not.toContain(modelCanary)
     expect(JSON.stringify(await readSnapshot(runId))).not.toContain(modelCanary)
     const credentialCanary = 'sk-CANARY-CREDENTIAL-DO-NOT-STORE'
-    await expectRejection({ inputVersion: 1, values: { type: 1, state: 1, description: credentialCanary } }, 400, 'invalid_wait_input')
+    await expectRejection({ inputVersion: 1, values: { type: 1, state: 1, description: credentialCanary } }, 'invalid_wait_input')
     expect(JSON.stringify(await readWaits())).not.toContain(credentialCanary)
     expect(JSON.stringify(await readSnapshot(runId))).not.toContain(credentialCanary)
 
     const values = { type: 1, state: 1, description: 'Device' }
-    await expectRejection({ inputVersion: 2, values }, 409, 'wait_input_version_conflict')
+    await expectRejection({ inputVersion: 2, values }, 'wait_input_version_conflict')
 
     const submitted = await post(inputPath, { inputVersion: 1, values })
     expect(submitted.status).toBe(201)
@@ -352,13 +353,13 @@ it('opens a real non-secret input Wait before approval and uses the validated va
     const secondInputPath = `/runs/${secondRunId}/waits/${secondWait.id}/input`
     clockOffset = secondDeadline - 5_000 - Date.now()
     const beforeDeadline = await post(secondInputPath, { inputVersion: 1, values: { type: 1 } })
-    expect(beforeDeadline.status).toBe(400)
-    expect(await beforeDeadline.json()).toMatchObject({ error: 'invalid_wait_input' })
+    expect(beforeDeadline.status).toBe(200)
+    expect(await beforeDeadline.json()).toMatchObject({ error: 11453, code: 'invalid_wait_input' })
     await expectSecondWaitUnchanged()
     clockOffset = secondDeadline + 1_000 - Date.now()
     const atDeadline = await post(secondInputPath, { inputVersion: 1, values })
-    expect(atDeadline.status).toBe(409)
-    expect(await atDeadline.json()).toMatchObject({ error: 'wait_expired' })
+    expect(atDeadline.status).toBe(200)
+    expect(await atDeadline.json()).toMatchObject({ error: 11474, code: 'wait_expired' })
     await expectSecondWaitUnchanged()
     clockOffset = 0
   } finally {
@@ -714,8 +715,8 @@ it('rejects non-string legacy fields:[] input over real HTTP with 400 invalid_wa
       ['legacy boolean', true],
     ] as const) {
       const response = await post(inputPath, { inputVersion: 1, values: { description } })
-      expect(response.status, label).toBe(400)
-      expect(await response.json()).toEqual({ error: 'invalid_wait_input' })
+      expect(response.status, label).toBe(200)
+      expect(await response.json()).toEqual({ error: 11453, code: 'invalid_wait_input' })
       const current = await readWaitsFor(runId)
       expect(current, label).toHaveLength(1)
       expect(current[0], label).toMatchObject({ id: wait.id, kind: 'input', status: 'open', inputVersion: 1, expiresAt: wait.expiresAt })
@@ -936,8 +937,8 @@ it('governed commits ordinary form receipt before the next model request', async
     const wait = await waitUntil(async () => (await readWaitsFor(runId)).find((candidate) => candidate.kind === 'input'))
     const inputPath = `/runs/${runId}/waits/${wait.id}/input`
     const rejected = await post(inputPath, { inputVersion: 1, values: { type: 1 } })
-    expect(rejected.status).toBe(400)
-    expect(await rejected.json()).toMatchObject({ error: 'invalid_wait_input' })
+    expect(rejected.status).toBe(200)
+    expect(await rejected.json()).toMatchObject({ error: 11453, code: 'invalid_wait_input' })
     expect(backend.requests).toHaveLength(1)
     expect(backend.writes).toEqual([])
 

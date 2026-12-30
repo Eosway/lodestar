@@ -40,6 +40,21 @@ export function createWaitInputSecrets(now: () => number) {
     return value
   }
 
+  function entriesFor(input: RunKey): StagedInput[] {
+    const key = runKey(input)
+    return [...committed.values()].filter((entry) => runKey(entry) === key)
+  }
+
+  function literalsOf(entries: readonly StagedInput[]): string[] {
+    return [...new Set(entries.flatMap((entry) => Object.values(entry.values)))].sort((left, right) => right.length - left.length)
+  }
+
+  function maskLiterals(needles: readonly string[], text: string): string {
+    if (needles.length === 0) return text
+    const literal = needles.map((value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')
+    return text.replace(new RegExp(literal, 'g'), '[REDACTED]')
+  }
+
   return {
     stage(input: Omit<StagedInput, 'generation'>) {
       if (closed || now() >= input.deadline || (!committed.has(operationKey(input)) && committed.size >= 1024)) return undefined
@@ -94,13 +109,32 @@ export function createWaitInputSecrets(now: () => number) {
       return undefined
     },
     redact(input: RunKey, text: string): string {
-      const key = runKey(input)
-      const needles = [...new Set([...committed.values()].filter((entry) => runKey(entry) === key).flatMap((entry) => Object.values(entry.values)))].sort(
-        (left, right) => right.length - left.length
-      )
-      if (needles.length === 0) return text
-      const literal = needles.map((value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')
-      return text.replace(new RegExp(literal, 'g'), '[REDACTED]')
+      return maskLiterals(literalsOf(entriesFor(input)), text)
+    },
+    preview(input: RunKey) {
+      const entries = entriesFor(input)
+      const needles = literalsOf(entries).filter((value) => value.length > 0)
+      const current = (): boolean => {
+        if (closed) return false
+        const present = entriesFor(input)
+        return present.length === entries.length && present.every((entry, index) => entry === entries[index])
+      }
+      return {
+        current,
+        isSafe: (text: string): boolean => current() && needles.every((needle) => !text.includes(needle)),
+        redactPrefix(raw: string, cut: number): string | undefined {
+          if (!current()) return undefined
+          for (const needle of needles) {
+            if (needle.length < 2) continue
+            // A match starting before the cut can finish in the withheld or still unreceived text.
+            const first = Math.max(0, cut - needle.length + 1)
+            for (let start = first; start < cut; start += 1) {
+              if (raw.startsWith(needle, start) || needle.startsWith(raw.slice(start))) return undefined
+            }
+          }
+          return maskLiterals(needles, raw.slice(0, cut))
+        },
+      }
     },
     discard(input: RunKey & { readonly operationId: string }): void {
       const key = operationKey(input)
@@ -112,10 +146,14 @@ export function createWaitInputSecrets(now: () => number) {
       for (const [id, entry] of committed) if (runKey(entry) === key) committed.delete(id)
       for (const [id, entry] of pinned) if (runKey(entry) === key) pinned.delete(id)
     },
-    invalidate(scope: RunKey['scope'], runId?: string): void {
+    invalidate(scope: RunKey['scope'], runId?: string, beforeClear?: (input: RunKey) => void): void {
       const matches = (entry: StagedInput) =>
         entry.scope.subjectId === scope.subjectId && entry.scope.domainId === scope.domainId && (runId === undefined || entry.runId === runId)
-      for (const [id, entry] of committed) if (matches(entry)) committed.delete(id)
+      for (const [id, entry] of committed) {
+        if (!matches(entry)) continue
+        beforeClear?.({ scope: entry.scope, runId: entry.runId })
+        committed.delete(id)
+      }
       for (const [id, entry] of pinned) if (matches(entry)) pinned.delete(id)
     },
     close(): void {

@@ -44,6 +44,7 @@ export interface SharedRouteInput {
 
 export interface SharedRouteAdapter {
   handleRoute(name: SharedRouteName, input: SharedRouteInput, request: FastifyRequest, reply: FastifyReply): Promise<void> | void
+  handleNotFound?(reply: FastifyReply): void
   handleMalformed(input: { request: FastifyRequest; reply: FastifyReply; bodyTooLarge: boolean }): Promise<void> | void
   handleInternalError(error: unknown, request: FastifyRequest, reply: FastifyReply): Promise<void> | void
 }
@@ -61,7 +62,10 @@ export function sharedRouteInput(name: SharedRouteName, request: FastifyRequest)
 }
 
 export function registerSharedRoutes(app: FastifyInstance, adapter: SharedRouteAdapter): void {
-  app.setNotFoundHandler((_request, reply) => reply.code(404).send({ error: 'not_found' }))
+  app.setNotFoundHandler((_request, reply) => {
+    if (adapter.handleNotFound !== undefined) adapter.handleNotFound(reply)
+    else reply.code(404).send({ error: 'not_found' })
+  })
   // M-03：Fastify 在进入 handler 前就会对畸形 JSON 抛 400；共享入口统一分类，再按适配器补回 identity → 归属 404 → 400。
   app.setErrorHandler(async (error, request, reply) => {
     const statusCode = (error as { statusCode?: unknown }).statusCode

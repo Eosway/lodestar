@@ -273,16 +273,19 @@ it.each([
       const oldPath = `${waitsPath}/${initial.id}/input`
       const original = { inputVersion: initial.inputVersion, values: { displayName: ordinary, unlockCode: discarded } }
       const bad = await post(oldPath, { ...original, values: { ...original.values, unlockCode: 'x' } }, 'vault-invalid-input')
-      expect(bad.status).toBe(400)
+      expect(bad.status).toBe(200)
+      expect(safe(await bad.text())).toMatchObject({ error: 11453, code: 'invalid_wait_input' })
       const duplicateValue = await post(oldPath, { ...original, values: { displayName: discarded, unlockCode: discarded } }, 'vault-duplicate-secret')
-      expect(duplicateValue.status).toBe(400)
+      expect(duplicateValue.status).toBe(200)
+      expect(safe(await duplicateValue.text())).toMatchObject({ error: 11453, code: 'invalid_wait_input' })
       const faultDb = new DatabaseSync(databasePath)
       try {
         // A persistent SQLite trigger affects the server connection and is removed before reopening.
         faultDb.exec(`CREATE TRIGGER governed_secret_submission_rollback BEFORE INSERT ON runtime_lifecycle_receipts
         WHEN NEW.kind = 'wait.input' BEGIN SELECT RAISE(ABORT, 'forced submission rollback'); END`)
         const failed = await post(oldPath, original, 'vault-original-input')
-        expect(failed.status).toBe(500)
+        expect(failed.status).toBe(200)
+        expect(safe(await failed.text())).toEqual({ error: 11500, code: 'INTERNAL', message: 'internal error' })
         expect((await wait('input')).id).toBe(initial.id)
         const count = faultDb.prepare("SELECT COUNT(*) AS count FROM runtime_lifecycle_receipts WHERE run_id = ? AND kind = 'wait.input'").get(runId)
         expect(count?.count).toBe(0)
@@ -298,8 +301,8 @@ it.each([
       expect(replay.status).toBe(200)
       expect(safe(await replay.text())).toEqual(firstReceipt)
       const changed = await post(oldPath, { ...original, values: { ...original.values, unlockCode: accepted } }, 'vault-original-input')
-      expect(changed.status).toBe(409)
-      expect(safe(await changed.text())).toEqual({ error: 'idempotency_key_conflict' })
+      expect(changed.status).toBe(200)
+      expect(safe(await changed.text())).toEqual({ error: 11409, code: 'idempotency_key_conflict' })
       const oldApproval = await wait('approval')
       let historicalDecision: Record<string, unknown> | undefined
       if (approved) {
@@ -368,7 +371,8 @@ it.each([
         expect(firstWaits.map((item) => item.id)).toEqual(restart === 'denied' ? [oldApproval.id] : [])
         expect((snapshot.waits as WaitView[]).filter((item) => item.kind === 'input').map((item) => item.id)).toEqual([initial.id])
         const stale = await post(oldPath, original, 'vault-original-input')
-        expect(stale.status).toBe(409)
+        expect(stale.status).toBe(200)
+        expect(safe(await stale.text())).toMatchObject({ error: 11473, code: 'wait_already_submitted' })
         const afterReplay = await get(`${runPath}/snapshot`)
         expect(afterReplay.lastEventSeq).toBe(snapshot.lastEventSeq)
         expect(modelRequests).toBe(1)
@@ -389,10 +393,11 @@ it.each([
       const reentry = firstWaits[0]!
       expect(reentry.id).not.toBe(initial.id)
       const stale = await post(oldPath, original, 'vault-original-input')
-      expect(stale.status).toBe(409)
-      expect(safe(await stale.text())).toMatchObject({ error: 'wait_already_submitted' })
+      expect(stale.status).toBe(200)
+      expect(safe(await stale.text())).toMatchObject({ error: 11473, code: 'wait_already_submitted' })
       const oldDecision = await post(`${waitsPath}/${oldApproval.id}/decision`, { decision: 'approve' }, 'try-old-approval')
-      expect(oldDecision.status).toBe(approved ? 200 : 409)
+      expect(oldDecision.status).toBe(200)
+      if (!approved) expect(safe(await oldDecision.text())).toMatchObject({ error: 11475, code: 'wait_cancelled' })
       if (approved) expect(safe(await oldDecision.text())).toEqual(historicalDecision)
       const afterReplay = await get(`${runPath}/snapshot`)
       expect(afterReplay.lastEventSeq).toBe(snapshot.lastEventSeq)
@@ -415,7 +420,8 @@ it.each([
         headers: { ...headers, 'x-lodestar-user': 'v1;id=other_actor;u=Other' },
         body: JSON.stringify({ inputVersion: reentry.inputVersion, values: { unlockCode: accepted } }),
       })
-      expect(other.status).toBe(404)
+      expect(other.status).toBe(200)
+      expect(safe(await other.text())).toMatchObject({ error: 11435, code: 'run_not_found' })
       const replacement = await post(
         `${waitsPath}/${reentry.id}/input`,
         {

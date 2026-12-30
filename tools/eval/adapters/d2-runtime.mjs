@@ -10,6 +10,11 @@ import { createFetchTransport } from '@eosway/lodestar-runtime'
 import { loadCapset } from '@eosway/lodestar-capset/node'
 import { enableLifecycleGovernance, openSqliteStore } from '@eosway/lodestar-persistence/sqlite'
 import { startGovernedServer } from '@eosway/lodestar-server/governed'
+import { HTTP_ERROR_NUMBERS, isHttpErrorCode } from '@eosway/lodestar-spec'
+
+export function isRegisteredProtocolError(body) {
+  return isHttpErrorCode(body?.code) && HTTP_ERROR_NUMBERS[body.code] === body.error
+}
 
 const TOOL_EXECUTE_ACTION = 'operation.execute'
 const TOOL_EXECUTE_TARGET = /^\/runs\/[^/]+\/operations\/[^/]+\/execute$/

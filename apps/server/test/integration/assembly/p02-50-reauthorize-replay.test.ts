@@ -92,8 +92,13 @@ async function startModelServer(): Promise<{
 
 function host() {
   let modelAllowed = false
+  let executionAllowed = true
   const calls: Array<{ readonly action: string; readonly purpose: string }> = []
-  const fixture: GovernedHost & { readonly setModelAllowed: (value: boolean) => void; readonly calls: typeof calls } = {
+  const fixture: GovernedHost & {
+    readonly setModelAllowed: (value: boolean) => void
+    readonly calls: typeof calls
+    readonly setExecutionAllowed: (value: boolean) => void
+  } = {
     calls,
     authority: {
       async authorize(request) {
@@ -115,6 +120,7 @@ function host() {
       return () => {}
     },
     async authorizeRunExecution(input) {
+      if (!executionAllowed) return { outcome: 'revoked' as const, scope: input.scope, runId: input.runId }
       return {
         outcome: 'granted' as const,
         scope: input.scope,
@@ -126,6 +132,9 @@ function host() {
         proofRef: `exec-proof-${input.roundId}-${input.requestRevision}`,
         grantValidUntil: input.now + 30_000,
       }
+    },
+    setExecutionAllowed(value: boolean) {
+      executionAllowed = value
     },
     setModelAllowed(value: boolean) {
       modelAllowed = value
@@ -218,7 +227,19 @@ describe('P02-50 reauthorize replay over real HTTP', () => {
       headers: { ...headers, 'idempotency-key': 'p02-50-reauth-mixed' },
       body: JSON.stringify({ kind: 'resume-credentials', blockId: round.blockId }),
     })
-    expect(malformed.status).toBe(400)
+    expect(malformed.status).toBe(200)
+    expect(await malformed.json()).toEqual({ error: 11452, code: 'invalid_body' })
+
+    fixture.setExecutionAllowed(false)
+    const revoked = await fetch(`${address}/runs/${runId}/reauthorize`, {
+      method: 'POST',
+      headers: { ...headers, 'idempotency-key': 'p02-50-reauth-revoked' },
+      body: JSON.stringify(body),
+    })
+    expect(revoked.status).toBe(200)
+    expect(await revoked.json()).toEqual({ error: 11403, code: 'authorization_revoked' })
+    expect(model.requests).toEqual([])
+    fixture.setExecutionAllowed(true)
 
     let releaseModel!: () => void
     model.setHold(
@@ -275,6 +296,7 @@ describe('P02-50 reauthorize replay over real HTTP', () => {
       headers,
       body: JSON.stringify({ blockId: `blk_${'a'.repeat(32)}`, requestRevision: 1 }),
     })
-    expect(missingKey.status).toBe(400)
+    expect(missingKey.status).toBe(200)
+    expect(await missingKey.json()).toEqual({ error: 11455, code: 'invalid_idempotency_key' })
   })
 })

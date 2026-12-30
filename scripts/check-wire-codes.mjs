@@ -1,34 +1,10 @@
 #!/usr/bin/env node
 /* eslint-disable no-console -- 命令行守卫：stdout/stderr 就是它的产物，没有别的观测通道 */
-/**
- * 守卫：**服务端能发出的 wire 错误码 ⊆ 客户端认识的码 ∪ ALLOWLIST**。
- *
- * 为什么需要它：`packages/lodestar-client/src/errors.ts` 的 `WIRE_ERROR_CODES` 是一张手写表，
- * 服务端加一个 `send({ error: '…' })`，客户端就把它退化成按状态码猜的 `HTTP_ERROR`——
- * 没有测试会红，要等到消费方抱怨「分不清 run 不存在与任务已完成」才发现。
- *
- * 三个采集源，缺一不可（只扫字面量会漏掉身份码，见下）：
- *
- * 1. **字面量**：`apps/server/src/**\/*.ts` 里 `error: '<snake_case>'`。
- * 2. **联合类型**：`apps/server/src/identity.ts` 的 `IdentityErrorCode` 成员。这些码不走字面量，
- *    而是 `throw new IdentityError(...)` 再由 `http/runtime-routes.ts` 的 401 出口发出——
- *    只扫字面量会漏掉它们，反向还会把客户端表里那四条误报成 STALE。
- * 3. **裸标识符值**：`send({ … error: <标识符> … })` 的调用点。这些点在静态上求不出具体码，
- *    必须逐条列进 `UNSCANNED` 并写清理由；**出现新的、没登记的调用点就 exit 1**（fail closed，
- *    宁可怕吵——漏一个码的代价是消费方在运行时才发现）。
- *
- * 负例（别改这个判据）：**不能**拿「裸 `error:` 键」当「无法求值的调用点」的判据；
- * 判定顺序仍是先定位 `send(` 的实参范围，再在实参里找 `error:` 的**标识符**值。
- * W6c 起 N1–N14 全部使用显式字面量出口，UNSCANNED 为空表。
- *
- * 出口是结构化的：`collectFromSources(sources)` 与 `evaluate(…)` 是纯函数，主流程只负责读盘与打印。
- * `--self-test` 用四组内存夹具跑它们，不依赖真实树。
- *
- * 用法：`node scripts/check-wire-codes.mjs`（由 D3 新门禁第 8 条/根 `pnpm run check:wire-codes` 单独调用）、`--self-test`。
- */
+/** Checks legacy emissions, governed emitters and the shared HTTP error registry. */
 import { readdir, readFile } from 'node:fs/promises'
 import { join, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { HTTP_ERROR_NUMBERS } from '../packages/lodestar-spec/src/http-errors.ts'
 
 const root = fileURLToPath(new URL('..', import.meta.url))
 /** 仓库根的 posix 形式（去掉末尾分隔符）：`readdir` 给的 `parentPath` 是绝对路径，要按它剥前缀。 */
@@ -37,34 +13,7 @@ const rootPosix = root.split(sep).join('/').replace(/\/+$/, '')
 const SERVER_SRC = 'apps/server/src'
 const IDENTITY_FILE = 'apps/server/src/identity.ts'
 const IDENTITY_TYPE = 'IdentityErrorCode'
-const CLIENT_ERRORS_FILE = 'packages/lodestar-client/src/errors.ts'
-const CLIENT_CODES_CONST = 'WIRE_ERROR_CODES'
-
-/**
- * 今天真实树的采集结果。
- *
- * 这是**防退化**的锚：正则写错、`identity.ts` 被改名、`apps/server/src` 换目录，采集都会静默返回更少的码，
- * 而「服务端少了码」在比对里是**通过**的（服务端码集变小，自然全被客户端覆盖）。所以五个数一起钉住，
- * 任一对不上就 exit 1 并打出实际值。
- *
- * `client` 只在**删码**时同步下调（删掉几个码就减几个，否则「变少」会红）；加码不吃它：
- * 新的业务码一律先由服务端发出来、`client` 表跟着补齐，这里不用动——那正是这道守卫要抓的漂移。
- */
-const GOLDEN = { server: 38, literal: 34, identity: 4, unscanned: 0, client: 37 }
-
-/**
- * 服务端能发、客户端**故意**不认识的码。
- *
- * 只收「不是业务码」的框架级产物；**不许为了变绿往里加码**——那等于把守卫改成静默。
- */
-const ALLOWLIST = [
-  {
-    code: 'not_found',
-    // fastify 的 404 兜底（`apps/server/src/http/runtime-routes.ts` 的 `setNotFoundHandler`）：
-    // 请求打到不存在的路由时发出，不对应任何业务语义，消费方本来就只能按状态码处理。
-    reason: 'setNotFoundHandler 的框架级 404，不是业务码（apps/server/src/http/runtime-routes.ts）',
-  },
-]
+const GOLDEN = { server: 39, literal: 36, identity: 4, unscanned: 0, client: 39 }
 
 /**
  * 静态求不出具体码的 `send({ error: <标识符> })` 调用点。
@@ -75,7 +24,7 @@ const ALLOWLIST = [
 // W6c：旧 http/guard.ts 与旧 routes-runs.ts 已随旧路由退场删除；N1–N14 全部走显式字面量。
 const UNSCANNED = []
 
-const LITERAL_PATTERN = /error:\s*'([a-z][a-z0-9_]*)'/g
+const LITERAL_PATTERNS = [/error:\s*'([a-z][a-z0-9_]*)'/g, /\bsendProtocolError\(\s*reply,\s*'([a-zA-Z][a-zA-Z0-9_]*)'/g]
 const IDENTIFIER_VALUE_PATTERN = /error:\s*([A-Za-z_$][\w$]*(?:\s*\.\s*[A-Za-z_$][\w$]*)*)\s*(?=[,}\n])/g
 
 const toPosix = (path) => path.split(sep).join('/')
@@ -153,16 +102,6 @@ export function parseUnionMembers(source, typeName) {
   return [...new Set(members)]
 }
 
-/** 从 `const <name> = [ '…' ]` 的字符串数组里取元素（客户端那张表的唯一真源）。 */
-export function parseStringArray(source, constName) {
-  const declaration = source.indexOf(`const ${constName} = [`)
-  if (declaration === -1) throw new Error(`找不到 \`const ${constName} = [\`：客户端码表改名或挪走了？`)
-  const open = source.indexOf('[', declaration)
-  const close = source.indexOf(']', open)
-  if (close === -1) throw new Error(`\`${constName}\` 的数组没有闭合`)
-  return [...source.slice(open + 1, close).matchAll(/'([a-z][a-z0-9_]*)'/g)].map((member) => member[1])
-}
-
 /**
  * 采集（纯函数，不碰磁盘）。
  *
@@ -175,7 +114,7 @@ export function collectFromSources(sources) {
   const unscanned = []
 
   for (const file of sources.files) {
-    for (const match of file.text.matchAll(LITERAL_PATTERN)) {
+    for (const match of LITERAL_PATTERNS.flatMap((pattern) => [...file.text.matchAll(pattern)])) {
       const code = match[1]
       const origins = literal.get(code) ?? []
       origins.push(`${file.path}:${lineOf(file.text, match.index)}`)
@@ -206,7 +145,7 @@ export function collectFromSources(sources) {
  * `stale` 只提醒不阻断：表驱动重构（task-149）与「spec 先合、server 后合」都会让活码暂时看起来是死码，
  * 死码留着无害，删掉活码要发版。`unknownUnscanned` 则是 fail closed 的那一侧。
  */
-export function evaluate({ collected, clientCodes, allowlist = ALLOWLIST, unscanned = UNSCANNED }) {
+export function evaluate({ collected, clientCodes, allowlist = [], unscanned = UNSCANNED }) {
   const serverCodes = new Set([...collected.literal.keys(), ...collected.identity])
   const allowed = new Set(allowlist.map((entry) => entry.code))
   const known = new Set(clientCodes)
@@ -288,7 +227,14 @@ function selfTest() {
     [['fixture.ts', 1, 'routes.error']]
   )
 
-  console.log('self-test ok: 4')
+  const newEmitter = collectFromSources(emptySources([{ path: 'fixture.ts', text: "sendProtocolError(reply, 'new_governed_error')" }], { text: '' }))
+  assertEqual(
+    'governed emitter cannot be omitted',
+    evaluate({ collected: newEmitter, clientCodes: [] }).missing.map(({ code }) => code),
+    ['new_governed_error']
+  )
+
+  console.log('self-test ok: 5')
 }
 
 async function readServerSources() {
@@ -308,7 +254,11 @@ async function main() {
   const files = await readServerSources()
   const identity = files.find((file) => file.path === IDENTITY_FILE) ?? { path: IDENTITY_FILE, text: '' }
   const collected = collectFromSources({ files, identity })
-  const clientCodes = parseStringArray(await readFile(join(root, CLIENT_ERRORS_FILE), 'utf8'), CLIENT_CODES_CONST)
+  const clientCodes = Object.keys(HTTP_ERROR_NUMBERS)
+  const numbers = Object.values(HTTP_ERROR_NUMBERS)
+  if (new Set(numbers).size !== numbers.length || numbers.some((number) => !Number.isInteger(number) || number < 11000 || number > 11999)) {
+    throw new Error('HTTP protocol error numbers must be unique integers in the reserved range')
+  }
   const result = evaluate({ collected, clientCodes })
   const { counts } = result
 
@@ -346,7 +296,7 @@ async function main() {
     console.error(`MISSING  ${item.code}（${origin}）`)
   }
   if (result.missing.length > 0) {
-    console.error('修法：把上列码补进 packages/lodestar-client/src/errors.ts 的 WIRE_ERROR_CODES（并加一句「谁返回、调用方该做什么」）。')
+    console.error('修法：检查 Spec HTTP_ERROR_NUMBERS 是否覆盖上列发射码。')
     failed = true
   }
 

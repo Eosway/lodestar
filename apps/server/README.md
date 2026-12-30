@@ -2,31 +2,15 @@
 
 可部署的服务外壳：模型装配、HTTP 路由与 SSE 推送。
 
-## 模型连通性测试
+## 模型配置
 
-必需三个参数：接口地址、密钥、模型名称。
+必需三个参数：接口地址、密钥、模型名称（`MODEL_BASE_URL`、`MODEL_API_KEY`、`MODEL_ID`）。可选参数：
 
-```powershell
-$env:MODEL_BASE_URL="https://your-gateway/v1"
-$env:MODEL_API_KEY="sk-..."
-$env:MODEL_ID="your-model"
-pnpm --filter @eosway/lodestar-server run smoke
-```
-
-可选参数：
-
-| 变量                                               | 用途                                                 | 默认                |
-| -------------------------------------------------- | ---------------------------------------------------- | ------------------- |
-| `MODEL_PROMPT`                                     | 提问内容                                             | 用一句话介绍你自己  |
-| `MODEL_REASONING`                                  | 模型是否支持推理，`true` 时 pi 的 thinkingLevel 生效 | 关                  |
-| `MODEL_CONTEXT_WINDOW`                             | 上下文窗口                                           | 128000              |
-| `MODEL_MAX_TOKENS`                                 | 最大输出 token                                       | 8192                |
-| `MODEL_COST_INPUT` / `MODEL_COST_OUTPUT`           | 每百万 token 单价                                    | 0（成本统计不可用） |
-| `MODEL_COST_CACHE_READ` / `MODEL_COST_CACHE_WRITE` | 缓存读写单价                                         | 0                   |
-
-> 成本四项目前**只有 `src/dev/smoke.ts`（经 `src/dev/smoke-cost.ts`）读**：服务端装配不带 `cost`，运行期恒按 0 计，runs 与事件里也不落成本。空白视为「未配置」（`undefined`），不视为 0。该 `smoke` 仅做模型连通性测试；旧 agent 冒烟脚本已退场。
-
-单价不给时 `usage.cost.total` 恒为 0，成本治理无法生效。
+| 变量                   | 用途                                                 | 默认   |
+| ---------------------- | ---------------------------------------------------- | ------ |
+| `MODEL_REASONING`      | 模型是否支持推理，`true` 时 pi 的 thinkingLevel 生效 | 关     |
+| `MODEL_CONTEXT_WINDOW` | 上下文窗口                                           | 128000 |
+| `MODEL_MAX_TOKENS`     | 最大输出 token                                       | 8192   |
 
 ## 契约
 
@@ -121,7 +105,7 @@ SQLite 只有一个写者，而本服务的周期对账、幂等键重放、run 
 
 默认 `off` 是基线的一部分：写类工具背后往往是「后端没有端点级授权」这种事实，开关的默认值决定了默认暴露面。非法取值启动即失败并在报错里列出允许值（把非法值当 `on` 是最坏的一种宽容）。
 
-被扣下的工具进入装配结果的 `withheld`（`reason: WRITE_TOOLS_DISABLED`），与资产层面的 `diagnostics` 分列——「工具少了」有两种原因，运维要能分辨是哪一种（旧 `GET /capabilities` 路由已退场，统一 404）。
+被扣下的工具进入装配结果的 `withheld`（`reason: WRITE_TOOLS_DISABLED`），与资产层面的 `diagnostics` 分列——「工具少了」有两种原因，运维要能分辨是哪一种（旧 `GET /capabilities` 路由已退场，统一返回 HTTP 200 双码 `11404/not_found`）。
 
 `diagnostics` 同时包含两类资产诊断，都原样回出：
 
@@ -133,6 +117,8 @@ SQLite 只有一个写者，而本服务的周期对账、幂等键重放、run 
 写工具进入执行前必须通过治理授权和审批。旧模式、开发身份、固定业务凭据与旧确认令牌环境变量会在启动前被拒绝。
 
 ## HTTP 与日志
+
+治理接口的协议错误使用 HTTP `200`、`application/json` 和 `Cache-Control: no-store`。响应体同时包含数字 `error` 和字符串 `code`，例如续权被撤销时返回 `{"error":11403,"code":"authorization_revoked"}`。码值配对由 `@eosway/lodestar-spec` 的 `HTTP_ERROR_NUMBERS` 定义。直接调用者需要在读取成功响应前识别该错误体。SSE 握手前的拒绝使用相同的 JSON，建立连接后继续按事件流协议处理。
 
 服务使用 Fastify，日志使用 Fastify 内置的 pino。
 
@@ -146,4 +132,4 @@ SQLite 只有一个写者，而本服务的周期对账、幂等键重放、run 
 - 工厂启动失败向部署包装抛出错误，包装负责记录并结束进程；
 - SSE 仍使用现有帧协议，通过 `reply.raw` 输出；
 - `POST /runs` 与 `GET /runs/:id/events` 的行为保持不变。
-- `POST /runs/:id/cancel` 需要 JSON 请求体（内容为空对象 `{}` 即可）。带 `Content-Type: application/json` 却发送空 body 会被 Fastify 判成非法 JSON 而返回 `400`，与取消本身无关。
+- `POST /runs/:id/cancel` 需要 JSON 请求体（内容为空对象 `{}` 即可）。带 `Content-Type: application/json` 却发送空 body 会被 Fastify 判成非法 JSON；治理入口统一映射为 HTTP 200 双码 `11452/invalid_body`，与取消本身无关。

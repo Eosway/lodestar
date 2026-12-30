@@ -334,8 +334,10 @@ interface HostFixture {
   setModelAllowed(allowed: boolean): void
 }
 
-function makeHost(options: { readonly outboundAuthorization?: (input: OutboundAuthorizationInput) => string | undefined } = {}): HostFixture {
-  const now = 1_700_000_000_000
+function makeHost(
+  options: { readonly outboundAuthorization?: (input: OutboundAuthorizationInput) => string | undefined; readonly now?: () => number } = {}
+): HostFixture {
+  const now = options.now ?? (() => 1_700_000_000_000)
   let modelAllowed = true
   const calls: Array<{ readonly action: string; readonly purpose: string; readonly target: string }> = []
   return {
@@ -351,13 +353,13 @@ function makeHost(options: { readonly outboundAuthorization?: (input: OutboundAu
           return {
             outcome: 'granted',
             scope: request.scope,
-            validUntil: now + 60_000,
+            validUntil: now() + 60_000,
             proofRef: `${PROOF_SENTINEL}_${request.purpose}_${calls.length}`,
             fieldScope: request.fieldScope,
           }
         },
       },
-      clock: { now: () => now },
+      clock: { now },
       async resolveTrustedRequest(request: FastifyRequest) {
         const subject = request.headers['x-test-subject']
         const domain = request.headers['x-test-domain']
@@ -660,7 +662,12 @@ describe('P02-45 ordinary Pi continuation in normal governed assembly', () => {
   it('runs two turns in one real Pi session, commits before the second request, and replays SSE by cursor', async () => {
     const path = prepareLifecycle('two-turn')
     const capsetDir = writeCapsetDir('p02-45-two-turn')
-    const backend = await startLoopbackServer(defaultBackendHandler())
+    let now = Date.parse('2026-12-15T15:59:59.000Z')
+    const handleBackend = defaultBackendHandler()
+    const backend = await startLoopbackServer((request, response) => {
+      now += 1_000
+      handleBackend(request, response)
+    })
     let runId = ''
     let secondBody: unknown
     let entriesAtSecond: ReturnType<typeof sessionEntries> = []
@@ -680,7 +687,7 @@ describe('P02-45 ordinary Pi continuation in normal governed assembly', () => {
       }
       respondModelToolCall(response, 'device.list', { current: 1, pageSize: 10, sn: 'SN-1' })
     })
-    const host = makeHost()
+    const host = makeHost({ now: () => now })
     const booted = await bootstrap(baseEnv(model.baseUrl, backend.baseUrl, capsetDir, path), makeGovernedDeps(host.host))
     try {
       runId = await createRun(booted.address, 'p02-45-two-turn-key')
@@ -694,8 +701,18 @@ describe('P02-45 ordinary Pi continuation in normal governed assembly', () => {
             .map((message) => ({ role: message.role, content: message.content }))
         })
       ).toEqual([
-        [{ role: expect.stringMatching(/^(?:system|developer)$/), content: BASE_SYSTEM_PROMPT }],
-        [{ role: expect.stringMatching(/^(?:system|developer)$/), content: BASE_SYSTEM_PROMPT }],
+        [
+          {
+            role: expect.stringMatching(/^(?:system|developer)$/),
+            content: `当前时间：2026-12-15 23:59:59（Asia/Shanghai, UTC+08:00）\n${BASE_SYSTEM_PROMPT}`,
+          },
+        ],
+        [
+          {
+            role: expect.stringMatching(/^(?:system|developer)$/),
+            content: `当前时间：2026-12-16 00:00:00（Asia/Shanghai, UTC+08:00）\n${BASE_SYSTEM_PROMPT}`,
+          },
+        ],
       ])
       expect(backend.requests.filter((request) => request.method === 'GET' && request.url.startsWith('/api/device'))).toHaveLength(1)
       expect(entriesAtSecond.map((entry) => entry.kind)).toEqual(['user_input', 'assistant_message', 'tool_result'])

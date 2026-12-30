@@ -22,7 +22,7 @@ export const SUMMARY_STRATEGIES = ['rolling-model-v1', 'hierarchical-model-v1'] 
 export type SummaryStrategy = (typeof SUMMARY_STRATEGIES)[number]
 
 /** 决定 62 第 4 节数值上限（公开导出，W1c 与事件层直接复用）。 */
-export const TOOL_RESULT_TEXT_MAX_BYTES = 8 * 1024
+export const TOOL_RESULT_TEXT_MAX_BYTES = 64 * 1024
 /** 最终序列化 `userSuppliedInputs` metadata JSON 的 UTF-8 上限（含 key、转义、flags）。 */
 export const TOOL_USER_SUPPLIED_INPUTS_MAX_BYTES = 4 * 1024
 /** 单条 receipt 的字段数上限；极端 skeleton 的 omittedFieldCount 也以此为界。 */
@@ -204,7 +204,7 @@ export const SESSION_ENTRY_FIELD_SENSITIVITY: readonly FieldSensitivityRow[] = [
 
   { entryKind: 'tool_result', field: 'operationId', sensitivity: 'owner-visible' },
   { entryKind: 'tool_result', field: 'status', sensitivity: 'owner-visible', note: '结局五值，不含 unknown' },
-  { entryKind: 'tool_result', field: 'text', sensitivity: 'owner-visible', note: 'redact 掩码，≤8 KiB，truncated 显式' },
+  { entryKind: 'tool_result', field: 'text', sensitivity: 'owner-visible', note: 'redact 掩码，≤64 KiB，truncated 显式' },
   { entryKind: 'tool_result', field: 'truncated', sensitivity: 'owner-visible' },
   { entryKind: 'tool_result', field: 'isError', sensitivity: 'owner-visible' },
   { entryKind: 'tool_result', field: 'code', sensitivity: 'owner-visible' },

@@ -168,13 +168,15 @@ describe('P02-50 resume-credentials over real HTTP', () => {
       headers: { ...headers, 'idempotency-key': 'p02-50-resume-bad' },
       body: JSON.stringify({ kind: 'resume-credentials', extra: true }),
     })
-    expect(malformed.status).toBe(400)
+    expect(malformed.status).toBe(200)
+    expect(await malformed.json()).toEqual({ error: 11452, code: 'invalid_body' })
     const noKey = await fetch(`${address}/runs/${runId}/reauthorize`, {
       method: 'POST',
       headers,
       body: JSON.stringify({ kind: 'resume-credentials' }),
     })
-    expect(noKey.status).toBe(400)
+    expect(noKey.status).toBe(200)
+    expect(await noKey.json()).toEqual({ error: 11455, code: 'invalid_idempotency_key' })
 
     const resumed = await fetch(`${address}/runs/${runId}/reauthorize`, {
       method: 'POST',
@@ -209,8 +211,8 @@ describe('P02-50 resume-credentials over real HTTP', () => {
       headers: { ...headers, 'idempotency-key': 'p02-50-resume-terminal' },
       body: JSON.stringify({ kind: 'resume-credentials' }),
     })
-    expect(terminal.status).toBe(409)
-    expect(await terminal.json()).toMatchObject({ error: 'run_not_resumable' })
+    expect(terminal.status).toBe(200)
+    expect(await terminal.json()).toMatchObject({ error: 11471, code: 'run_not_resumable' })
   })
 
   it('requires the governed credential header for resume', async () => {
@@ -233,7 +235,8 @@ describe('P02-50 resume-credentials over real HTTP', () => {
       },
       body: JSON.stringify({ kind: 'resume-credentials' }),
     })
-    expect(response.status).toBe(401)
+    expect(response.status).toBe(200)
+    expect(await response.json()).toEqual({ error: 11401, code: 'missing_credential' })
     expect(model.requests).toHaveLength(0)
   })
 
@@ -322,8 +325,8 @@ describe('P02-50 resume-credentials over real HTTP', () => {
         headers: { ...headers, 'idempotency-key': 'p02-50-stale-key' },
         body: JSON.stringify({ kind: 'resume-credentials' }),
       })
-      expect(stale.status).toBe(404)
-      expect(await stale.json()).toMatchObject({ error: 'run_not_found' })
+      expect(stale.status).toBe(200)
+      expect(await stale.json()).toMatchObject({ error: 11435, code: 'run_not_found' })
       expect(bindSpy).not.toHaveBeenCalled()
       current = true
       const freshSameKey = await fetch(`${address}/runs/${runId}/reauthorize`, {
@@ -393,7 +396,8 @@ describe('P02-50 resume-credentials over real HTTP', () => {
       headers: { ...headers, 'idempotency-key': 'p02-50-restart-key' },
       body: JSON.stringify({ kind: 'resume-credentials' }),
     })
-    expect([202, 409]).toContain(afterRestart.status)
+    expect([202, 200]).toContain(afterRestart.status)
+    if (afterRestart.status === 200) expect(await afterRestart.json()).toMatchObject({ error: 11471, code: 'run_not_resumable' })
     if (afterRestart.status === 202) expect(bindSpy).toHaveBeenCalledTimes(1)
     else expect(bindSpy).not.toHaveBeenCalled()
   }, 20_000)
@@ -430,8 +434,8 @@ describe('P02-50 resume-credentials over real HTTP', () => {
       headers: { ...headers, 'idempotency-key': 'p02-50-no-work-resume' },
       body: JSON.stringify({ kind: 'resume-credentials' }),
     })
-    expect(noWork.status).toBe(409)
-    expect(await noWork.json()).toMatchObject({ error: 'run_not_resumable' })
+    expect(noWork.status).toBe(200)
+    expect(await noWork.json()).toMatchObject({ error: 11471, code: 'run_not_resumable' })
     expect(bindSpy).not.toHaveBeenCalled()
   }, 20_000)
 

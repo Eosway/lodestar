@@ -128,8 +128,8 @@ describe('P02-20 governance assembly and open boundaries', () => {
     expect(caps.status).toBe(200)
     await expect(caps.json()).resolves.toEqual({ tools: [] })
     const unauth = await fetch(`${base}/conversations`)
-    expect(unauth.status).toBe(401)
-    await expect(unauth.json()).resolves.toEqual({ error: 'missing_identity' })
+    expect(unauth.status).toBe(200)
+    await expect(unauth.json()).resolves.toEqual({ error: 11432, code: 'missing_identity' })
     // Fake ordinary identity headers must not change trusted subject/domain or create persisted actors.
     const spoofHeaders = { ...headers, 'x-lodestar-user': '{"id":"mallory","name":"Mallory"}' }
     const spoof = await fetch(`${base}/conversations`, { method: 'POST', headers: spoofHeaders, body: JSON.stringify({ title: 'Spoof' }) })
@@ -140,8 +140,8 @@ describe('P02-20 governance assembly and open boundaries', () => {
     const otherDomain = await fetch(`${base}/conversations/${spoofBody.conversationId}`, {
       headers: { 'x-test-subject': 'actor_a', 'x-test-domain': 'domain_b' },
     })
-    expect(otherDomain.status).toBe(404)
-    await expect(otherDomain.json()).resolves.toEqual({ error: 'conversation_not_found' })
+    expect(otherDomain.status).toBe(200)
+    await expect(otherDomain.json()).resolves.toEqual({ error: 11436, code: 'conversation_not_found' })
     await assembly.close()
     assemblies.pop()
     const raw = new (await import('node:sqlite')).DatabaseSync(path)

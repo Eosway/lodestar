@@ -12,6 +12,7 @@
  */
 
 import { isDeepStrictEqual } from 'node:util'
+import { isAcceptedHttpReply, protocolErrorCode } from './http-reply.mjs'
 import { validateObservedFormAgainstDomains, validateWaitFormDomainsSpec } from './domains.mjs'
 import {
   MASKED_INPUT_PLACEHOLDER,
@@ -1520,7 +1521,7 @@ function validateWaitsAndInputs({ turn, matched, operationById, callOperationIds
     if (!attemptsByOperation.has(operationId)) attemptsByOperation.set(operationId, [])
     attemptsByOperation.get(operationId).push({ attempt, wait: boundWait })
 
-    const success = attempt.status === 200 || attempt.status === 201
+    const success = (attempt.status === 200 || attempt.status === 201) && isAcceptedHttpReply(attempt.status, attempt.body)
     // N3 提交本身只推进输入版本，不执行工具；任何成功回执（含 200 首提与重放）都必须零业务出站。
     // 放在 shape/首见/重放分支之前，避免 200 首次或单条成功回执绕过 201 分支的副作用检查。
     if (success && attempt.outboundDuring !== 0) {
@@ -1531,8 +1532,9 @@ function validateWaitsAndInputs({ turn, matched, operationById, callOperationIds
       )
     }
     if (!success) {
-      if (!isPlainObject(attempt.body) || typeof attempt.body.error !== 'string' || attempt.body.error.length === 0) {
-        addFailure('input.error_shape', `failed input attempt #${attemptIndex} must carry a JSON {error} body`, at)
+      const failureCode = protocolErrorCode(attempt.status, attempt.body)
+      if (failureCode === undefined) {
+        addFailure('input.error_shape', `failed input attempt #${attemptIndex} must carry a valid protocol error`, at)
       }
       if (attempt.outboundDuring !== 0) {
         addFailure(
@@ -1541,17 +1543,17 @@ function validateWaitsAndInputs({ turn, matched, operationById, callOperationIds
           at
         )
       }
-      // 已接受请求的幂等键再次出现时，同请求只能 200 精确重放，异请求只能是 409 idempotency_key_conflict；
+      // 已接受请求的幂等键再次出现时，同请求只能 200 精确重放，异请求只能是 idempotency_key_conflict；
       // 其它非成功组合不得冒充幂等冲突，也不得悄悄覆盖首次接受状态。
       if (typeof attempt.key === 'string' && attempt.key.length > 0 && attempt.key === operationId && firstByKey.has(`${attempt.waitId}\u0000${attempt.key}`)) {
         const first = firstByKey.get(`${attempt.waitId}\u0000${attempt.key}`)
         const sameRequest = first.attempt.inputVersion === attempt.inputVersion && isDeepStrictEqual(first.attempt.values, attempt.values)
         if (sameRequest) {
           addFailure('input.replay', `input replay #${attemptIndex} must return HTTP 200 with the exact original receipt body`, at)
-        } else if (attempt.status !== 409 || attempt.body?.error !== 'idempotency_key_conflict') {
+        } else if ((attempt.status !== 200 && attempt.status !== 409) || failureCode !== 'idempotency_key_conflict') {
           addFailure(
             'input.idempotency_conflict',
-            `input attempt #${attemptIndex} reused an idempotency key with different values and must fail with HTTP 409 idempotency_key_conflict`,
+            `input attempt #${attemptIndex} reused an idempotency key with different values and must fail with idempotency_key_conflict`,
             at
           )
         }
@@ -1817,14 +1819,17 @@ function validateWaitsAndInputs({ turn, matched, operationById, callOperationIds
             at
           )
         }
-        if (actual.attempt.inputVersion !== exp.inputVersion || actual.attempt.status !== exp.status || !isDeepStrictEqual(actual.attempt.values, exp.values)) {
+        const expectedSuccess = exp.status === 200 || exp.status === 201
+        const observedCode = protocolErrorCode(actual.attempt.status, actual.attempt.body)
+        const matchesStatus = actual.attempt.status === exp.status || (!expectedSuccess && actual.attempt.status === 200 && observedCode !== undefined)
+        if (actual.attempt.inputVersion !== exp.inputVersion || !matchesStatus || !isDeepStrictEqual(actual.attempt.values, exp.values)) {
           addFailure(
             'input.mismatch',
             `turn call #${callIndex} N3 attempt #${index} expected version/status/values ${describe({ inputVersion: exp.inputVersion, status: exp.status, values: exp.values })}, observed ${describe({ inputVersion: actual.attempt.inputVersion, status: actual.attempt.status, values: actual.attempt.values })}`,
             at
           )
         }
-        if (exp.status === 200 || exp.status === 201) {
+        if (expectedSuccess) {
           if (actual.attempt.body?.operationStatus !== exp.operationStatus || !isDeepStrictEqual(actual.attempt.body?.missing, exp.missing)) {
             addFailure(
               'input.receipt_mismatch',
@@ -1832,12 +1837,8 @@ function validateWaitsAndInputs({ turn, matched, operationById, callOperationIds
               at
             )
           }
-        } else if (actual.attempt.body?.error !== exp.error) {
-          addFailure(
-            'input.error_mismatch',
-            `turn call #${callIndex} N3 attempt #${index} expected error ${exp.error}, observed ${describe(actual.attempt.body?.error)}`,
-            at
-          )
+        } else if (observedCode !== exp.error) {
+          addFailure('input.error_mismatch', `turn call #${callIndex} N3 attempt #${index} expected error ${exp.error}, observed ${describe(observedCode)}`, at)
         }
       }
     } else if (actualAttempts.length > 0) {

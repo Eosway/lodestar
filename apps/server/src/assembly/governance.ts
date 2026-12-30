@@ -14,7 +14,6 @@ import {
   type AuthorityPort,
   type BusinessAttemptBindingPort,
   type ClockPort,
-  type LifecycleModelExecutionPort,
   type LifecycleOperationExecutor,
   type LifecyclePersistence,
   type LifecycleWaitCommandResult,
@@ -369,12 +368,41 @@ export function createGovernedLifecycleRuntime(options: GovernedLifecycleRuntime
       }
     },
   })
-  const modelExecution: LifecycleModelExecutionPort = createPersistentPiModelExecution({
+  const modelExecution = createPersistentPiModelExecution({
     definitions,
+    clock,
     redactFormSecret: formSecrets.redact,
     modelService: options.modelService,
     claimModelGrant,
     modelOutbound: { baseUrl: options.outbound.modelBaseUrl, clock },
+    preview: {
+      literals: formSecrets.preview,
+      offer: ({ scope, runId }, attemptId, frame) => {
+        delivery.offer(scope, runId, attemptId, frame)
+      },
+      observe(binding, eventSequence, invalidate) {
+        const { scope, runId, permissionRef, validUntil } = binding
+        const stopCommits = store.subscribeRunCommits({ scope, runId }, (lastSeq) => {
+          if (lastSeq > eventSequence) invalidate()
+        })
+        try {
+          const stopModelProof = options.host.observeInvalidation?.({ scope, runId, proofRef: permissionRef }, invalidate)
+          const timer = setTimeout(invalidate, Math.min(2_147_483_647, validUntil - clock.now()))
+          timer.unref()
+          return () => {
+            clearTimeout(timer)
+            try {
+              stopModelProof?.()
+            } finally {
+              stopCommits()
+            }
+          }
+        } catch (error) {
+          stopCommits()
+          throw error
+        }
+      },
+    },
   })
   const operationExecutor: LifecycleOperationExecutor = business.operationExecutor
   const resumeLedger = createResumeContextLedger()
@@ -400,6 +428,7 @@ export function createGovernedLifecycleRuntime(options: GovernedLifecycleRuntime
     notifications: {
       async notifyCommitted() {},
       async notifyTerminal(notification) {
+        modelExecution.closePreview(notification)
         formSecrets.clear(notification)
         if (typeof runCredentials.onRunTerminal !== 'function') return
         const dispatchIds: string[] = []
@@ -690,6 +719,7 @@ export function createGovernedLifecycleRuntime(options: GovernedLifecycleRuntime
           if (result.kind === 'conflict') return { kind: 'conflict', code: result.code as never }
           return { kind: 'internal' }
         }
+        modelExecution.closePreview({ scope: ctx.scope, runId })
         formSecrets.clear({ scope: ctx.scope, runId })
         const view: CancelRunResponse = {
           runId: result.value.runId,
@@ -779,7 +809,7 @@ export function createGovernedLifecycleRuntime(options: GovernedLifecycleRuntime
     createConversation: admission.createConversation,
     lifecycleCommands,
   })
-  const mapper = createGovernedResourceDtoMapper(options.capabilities)
+  const mapper = createGovernedResourceDtoMapper(options.capabilities ?? wire.capabilities)
   const endpoints = createGovernedResourceEndpoints({
     resolveTrustedRequest: async (request, signal) => {
       const trackLifecycleCurrent = (scope: TrustedScope, context: TrustedResourceRequest, rawAuthorization: string | undefined) => {
@@ -848,7 +878,9 @@ export function createGovernedLifecycleRuntime(options: GovernedLifecycleRuntime
       const subscribe = observeInvalidation
       if (subscribe === undefined) return () => {}
       return subscribe(input, () => {
-        formSecrets.invalidate(input.scope, input.runId)
+        // This observer closes a subscription proof. If it also clears existing
+        // run literals, stop their previews before changing the redaction inputs.
+        formSecrets.invalidate(input.scope, input.runId, modelExecution.closePreview)
         if (typeof runCredentials.invalidate === 'function') runCredentials.invalidate(input.scope, input.runId)
         lifecycleApp.revokeResumeContext(input.scope, input.runId)
         if (input.runId !== undefined) {
@@ -862,7 +894,7 @@ export function createGovernedLifecycleRuntime(options: GovernedLifecycleRuntime
     authorityTimeoutMs: timeoutMs,
     ...(options.heartbeatMs === undefined ? {} : { heartbeatMs: options.heartbeatMs }),
     ...(options.pollMs === undefined ? {} : { pollMs: options.pollMs }),
-    ...(options.isAttemptCurrent === undefined ? {} : { isAttemptCurrent: options.isAttemptCurrent }),
+    isAttemptCurrent: options.isAttemptCurrent ?? modelExecution.isAttemptCurrent,
     observeInvalidation: (input, listener) => wrappedHost.observeInvalidation(input, listener),
     observeRunCommits: (input, listener) =>
       store.subscribeRunCommits(input, (lastSeq) => {
@@ -894,6 +926,7 @@ export function createGovernedLifecycleRuntime(options: GovernedLifecycleRuntime
         clearInterval(recoveryTimer)
         recoveryTimer = undefined
       }
+      modelExecution.closePreviews()
       delivery.clear()
       lifecycleApp.close()
       const httpClosing = app.close()

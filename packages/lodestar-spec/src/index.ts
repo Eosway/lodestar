@@ -1,5 +1,6 @@
 export * from './kind.js'
 export * from './errors.js'
+export * from './http-errors.js'
 export * from './confirmation.js'
 export * from './events.js'
 export * from './identity.js'

@@ -18,8 +18,8 @@ const client = createLodestarClient({
     name: userName,
     permissions,
   })),
-  // 401 只通知：跳页、清登录态由调用方决定。
-  // 回调抛错（同步或 async）都不会影响这次请求的结果——401 仍按原样抛出。
+  // 协议身份错误只通知：跳页、清登录态由调用方决定。
+  // 回调抛错（同步或 async）都不会影响这次请求的结果——协议错误仍按原样抛出。
   onUnauthorized: () => notifyUnauthorized(),
   // 不传 fetch 时用全局 fetch。库内部以 `globalThis.fetch(...)` 的形态调用它，
   // 浏览器里不会因为 `this` 丢失而抛 `Illegal invocation`。
@@ -27,6 +27,8 @@ const client = createLodestarClient({
 ```
 
 不想用 `identityHeaders` 也可以自己给 `headers`（`() => HeadersInit | Promise<HeadersInit>`）。两条身份头的编码一律用 spec 的 formatter，不要手拼模板串：`identityHeaders` 内部就是 `formatIdentityHeader` / `formatPermissionsHeader`，编码、长度上限、去重归一都在里面，手拼迟早和服务端解析漂移。
+
+治理服务以 HTTP `200` 返回协议错误，响应同时携带数字码 `error` 与字符串码 `code`。SDK 校验配对后抛出 `LodestarError`，调用方可按 `error.code` 分支，通过 `error.details` 读取原协议错误体。应配套升级旧 SDK，再切换到返回双码的 Server。
 
 上层封装包（如 `@eosway/lodestar-vue`）与最终消费者一律从 `@eosway/lodestar-client` 根入口取 SDK 构造面、运行时错误与 client 专属类型；身份头编解码（`formatIdentityHeader`、`formatPermissionsHeader`、`IdentityEncodingError` 及 `Identity*` 类型）从 `@eosway/lodestar-spec` 直接导入。`@eosway/lodestar-client/contract` 子路径已移除，不再导出，也不再保留并列入口。
 
@@ -75,7 +77,7 @@ SSE 使用 `fetch` + `ReadableStream`，不使用原生 `EventSource`，因此�
 
 - `capabilities()` 每次调用实时读取并动态带上身份 Header；`inputSchema.enumLabels` 只保留 `enum` 内规范字符串标量的自有标签，剔除原型键（`__proto__` / `constructor` / `prototype`）、非法文本与超长标签，结果对象无原型且冻结。
 - N3 `submitForm` 的 `idempotencyKey` 原样作为 `Idempotency-Key` 发送；带 `conversationId` 的 N7 `createRun` 缺键时由服务端返回纯 `invalid_idempotency_key`，client 不自动补键。
-- N3 的 201 `InputSubmissionView` 不再含 `validationErrors`，缺项看 `missing`；字段非法由服务端返回 400 `invalid_wait_input`，结构化 `details` 位于 `LodestarError.details` 的响应包内（Vue 绑定提取到 `LodestarUiError.details`）。
+- N3 的 201 `InputSubmissionView` 不再含 `validationErrors`，缺项看 `missing`；字段非法由治理服务返回 HTTP 200 和 `11453/invalid_wait_input`，结构化 `details` 位于 `LodestarError.details` 的响应包内（Vue 绑定提取到 `LodestarUiError.details`）。
 
 ## 会话（多轮）
 
@@ -96,10 +98,10 @@ const renamed = await client.renameConversation(conversationId, '一号泵站排
 const archived = await client.archiveConversation(conversationId, true)
 ```
 
-- **会话是私有的**：四个读端点都按身份头归属过滤，别人的会话一律 404 `conversation_not_found`——服务端刻意不区分「不存在」与「不是你的」，这是防探测。
-- **同一会话同一时刻只允许一轮**：再提交拿 409 `conversation_busy`，body 带 `activeRunId`（那一轮还有调用在等审批时带 `pendingApprovalCount`，没有 `activeRunId`），`LodestarError.retryable` 为 `false`——它不是「稍后重试就好」。
-- **改标题只有这一条路**：`renameConversation(id, title)`，`title` 1–100 字符；空串或超长是 400 `invalid_title`，别人的会话是 404 `conversation_not_found`（与「不存在」同码）。
-- **归档是软删**：`archiveConversation(id, archived)` 走同一条 `PATCH /conversations/:id`，body 逐字节 `{"archived":true}` / `{"archived":false}`。归档后列表默认不出现（`listConversations({ includeArchived: true })` 仍在）；同一条 `PATCH` 上 `title` 与 `archived` 必须且只能给一个（都不给或都给都是 400 `invalid_body`），`archived` 不是布尔是 400 `invalid_archived`。
+- **会话是私有的**：四个读端点都按身份头归属过滤，别人的会话一律 HTTP 200 双码 `11436/conversation_not_found`——服务端刻意不区分「不存在」与「不是你的」，这是防探测。
+- **同一会话同一时刻只允许一轮**：再提交会抛出 `conversation_busy`（数字码 11478），`LodestarError.retryable` 为 `false`——它不是「稍后重试就好」。
+- **改标题只有这一条路**：`renameConversation(id, title)`，`title` 1–100 字符；空串或超长是 HTTP 200 双码 `11464/invalid_title`，别人的会话是 `11436/conversation_not_found`（与「不存在」同码）。
+- **归档是软删**：`archiveConversation(id, archived)` 走同一条 `PATCH /conversations/:id`，body 逐字节 `{"archived":true}` / `{"archived":false}`。归档后列表默认不出现（`listConversations({ includeArchived: true })` 仍在）；同一条 `PATCH` 上 `title` 与 `archived` 必须且只能给一个（都不给或都给都是 HTTP 200 双码 `11452/invalid_body`），`archived` 不是布尔是 `11465/invalid_archived`。
 - `ConversationSummary` **不含 `actorId`**：归属由身份头决定，公开面上不提供可伪造、可探测的归属字段。
 - `ConversationSummary` 带 `pendingApprovalCount: number` 与 `updatedAt: string`（列表项与详情里的 `conversation` 同形）：前者是该会话里还在等人的审批数（0 也会出现这个键），后者是最近一次活动时间（该会话最后一条条目的 `created_at` 转 ISO，没有条目时回落 `createdAt`）。只用来点亮角标与「最近活动」，不是读条目的前提。
 
@@ -113,7 +115,7 @@ const archived = await client.archiveConversation(conversationId, true)
 
 ## A04-4 stream and reauthorize contract (unreleased)
 
-`stream-ready` now carries exactly `{ v: 2, type: 'stream-ready', runId, throughSeq, terminal }`; both ordinary and governed SSE send no realtime persistent or transient frames before the five-key ready (ordinary route queues transients under the same frame/byte budget and flushes them only after ready). `onStreamReady` receives `{ throughSeq, terminal }` and `onEnd` receives `{ lastEventSeq, terminal: true }` at most once per subscription. A missing legal ready before EOF, or a `reader.read` failure after the stream was built, is a retryable interruption when reconnect is enabled: the same reconnect budget resumes from the last committed cursor with `Last-Event-ID`, replays already-committed events without duplicate `onEvent`/`onEnd` callbacks, and surfaces the final retryable `STREAM_ERROR` when the budget is exhausted. Protocol errors (persistent sequence gaps, wrong run IDs, malformed frames) surface as non-retryable `STREAM_ERROR` and exit immediately, as does cancellation. User callback failures from `onEvent` or `onDelta` are isolated from transport failures: they reject as non-retryable `STREAM_ERROR` after one connection attempt, do not retry, and an `onEvent` failure does not advance the committed cursor for the unapplied event; real `reader.read` failures still use the reconnect budget. The exported contract surface includes `RunAuthorizationView` (from the `@eosway/lodestar-client` root or directly from `@eosway/lodestar-spec`), `ReauthorizeRequest`, `ReauthorizeResponse`, `ReauthorizeRunOptions` and `StreamReadyControl`; the former `@eosway/lodestar-client/contract` subpath and Vue SDK re-exports are removed, so consumers import SDK values and client-specific types from the client root and wire DTO/identity codecs from `@eosway/lodestar-spec`. `client.reauthorizeRun(runId, { blockId, requestRevision }, { idempotencyKey })` posts the public reauthorize command and returns the exact 202 `ReauthorizeResponse`; 403/503/409 authorization failures are non-retryable. Consumers should render `RunView.authorization` / `run.status.authorization` only and reconcile terminal state from snapshot, never synthesize terminal state from `ready.terminal`.
+`stream-ready` now carries exactly `{ v: 2, type: 'stream-ready', runId, throughSeq, terminal }`; both ordinary and governed SSE send no realtime persistent or transient frames before the five-key ready (ordinary route queues transients under the same frame/byte budget and flushes them only after ready). `onStreamReady` receives `{ throughSeq, terminal }` and `onEnd` receives `{ lastEventSeq, terminal: true }` at most once per subscription. A missing legal ready before EOF, or a `reader.read` failure after the stream was built, is a retryable interruption when reconnect is enabled: the same reconnect budget resumes from the last committed cursor with `Last-Event-ID`, replays already-committed events without duplicate `onEvent`/`onEnd` callbacks, and surfaces the final retryable `STREAM_ERROR` when the budget is exhausted. Protocol errors (persistent sequence gaps, wrong run IDs, malformed frames) surface as non-retryable `STREAM_ERROR` and exit immediately, as does cancellation. User callback failures from `onEvent` or `onDelta` are isolated from transport failures: they reject as non-retryable `STREAM_ERROR` after one connection attempt, do not retry, and an `onEvent` failure does not advance the committed cursor for the unapplied event; real `reader.read` failures still use the reconnect budget. The exported contract surface includes `RunAuthorizationView` (from the `@eosway/lodestar-client` root or directly from `@eosway/lodestar-spec`), `ReauthorizeRequest`, `ReauthorizeResponse`, `ReauthorizeRunOptions` and `StreamReadyControl`; the former `@eosway/lodestar-client/contract` subpath and Vue SDK re-exports are removed, so consumers import SDK values and client-specific types from the client root and wire DTO/identity codecs from `@eosway/lodestar-spec`. `client.reauthorizeRun(runId, { blockId, requestRevision }, { idempotencyKey })` posts the public reauthorize command and returns the exact 202 `ReauthorizeResponse`; protocol failures (HTTP 200 dual-code `11403/authorization_revoked`, `11503/authorization_unavailable`, `11470/run_finished` and the other registered codes) are non-retryable. Consumers should render `RunView.authorization` / `run.status.authorization` only and reconcile terminal state from snapshot, never synthesize terminal state from `ready.terminal`.
 
 ## P02-50 B1 凭据补交
 

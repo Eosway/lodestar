@@ -23,8 +23,7 @@ export const CHART_MAX_POINT_CHARS = 64
 /**
  * 整张图序列化后的 UTF-8 字节上限：32 KiB。
  *
- * 这些数是为了让图与模型可见正文**同量级**（正文被 clamp 到 8 KiB）：图是界面元数据，
- * 不是数据通道；没有这条预算时 200 点 × 10 万字符标签实测约 20 MB，且会永久写进
+ * 这条预算限制持久化和传输的界面元数据体积。没有这条预算时 200 点 × 10 万字符标签实测约 20 MB，且会永久写进
  * `items.payload`、每次 `/items` 与 `tool.end` 都带一遍。
  */
 export const CHART_MAX_BYTES = 32 * 1024

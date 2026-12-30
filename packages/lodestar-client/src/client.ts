@@ -1,6 +1,8 @@
 import { createParser } from 'eventsource-parser'
 import {
+  HTTP_ERROR_NUMBERS,
   RUN_EVENT_TYPES,
+  isHttpErrorCode,
   describeError,
   isToolKind,
   type ArchiveConversationResponse,
@@ -58,15 +60,37 @@ function responseMessage(status: number, details: unknown): string {
   return `Lodestar 请求失败：HTTP ${status}`
 }
 
-async function readError(response: Response): Promise<LodestarError> {
-  const text = await response.text()
+function hasMalformedLegacyField(body: Record<string, unknown>): boolean {
+  return ['error', 'code'].some((key) => {
+    if (!Object.hasOwn(body, key)) return false
+    const field = body[key]
+    return typeof field !== 'string' || field.length === 0 || /^\d+$/.test(field)
+  })
+}
+
+function readLegacyError(status: number, text: string): LodestarError {
   let details: unknown = text
   try {
     details = JSON.parse(text) as unknown
   } catch {
     // 非 JSON 错误体保留原文
   }
-  return errorForStatus(response.status, responseMessage(response.status, details), details)
+  if (isRecord(details) && hasMalformedLegacyField(details)) {
+    return invalidProtocolError(status)
+  }
+  return errorForStatus(status, responseMessage(status, details), details)
+}
+
+function invalidProtocolError(status: number): LodestarError {
+  return new LodestarError('HTTP_ERROR', 'Invalid Lodestar protocol error response', { status })
+}
+
+function hasProtocolErrorFields(value: unknown): value is Record<string, unknown> {
+  return isRecord(value) && (Object.hasOwn(value, 'error') || Object.hasOwn(value, 'code'))
+}
+
+function isIdentityErrorCode(code: string): boolean {
+  return code === 'missing_identity' || code === 'missing_credential' || code === 'missing_permissions' || code === 'invalid_identity'
 }
 
 function requestSignal(options: RequestOptions): AbortSignal | undefined {
@@ -668,6 +692,7 @@ export class LodestarClient {
   readonly #baseUrl: string
   readonly #headers: LodestarClientOptions['headers']
   readonly #fetch: typeof fetch
+  readonly #onUnauthorized: LodestarClientOptions['onUnauthorized']
 
   constructor(options: LodestarClientOptions) {
     // 空白 baseUrl 是配置错误，不是「用相对路径」：`''` 拼出来的是 `/runs`，会静默打到当前页面的源上。
@@ -677,24 +702,34 @@ export class LodestarClient {
     this.#headers = options.headers
     // 默认 fetch 必须**间接**调用：`globalThis.fetch` 是带 brand check 的内建方法，
     // 裸引用之后若以别的 `this` 调用会报 `Illegal invocation`。
-    const fetchImpl = options.fetch ?? ((...args: Parameters<typeof fetch>) => globalThis.fetch(...args))
-    const onUnauthorized = options.onUnauthorized
-    this.#fetch =
-      onUnauthorized === undefined
-        ? fetchImpl
-        : async (input, init) => {
-            const response = await fetchImpl(input, init)
-            if (response.status === 401) {
-              try {
-                void Promise.resolve(onUnauthorized()).catch(() => {
-                  // 通知失败不影响这次响应。
-                })
-              } catch {
-                // 同步抛错与异步拒绝同一口径。
-              }
-            }
-            return response
-          }
+    this.#fetch = options.fetch ?? ((...args: Parameters<typeof fetch>) => globalThis.fetch(...args))
+    this.#onUnauthorized = options.onUnauthorized
+  }
+
+  #notifyUnauthorized(): void {
+    try {
+      void Promise.resolve(this.#onUnauthorized?.()).catch(() => {
+        // Callback failures do not change the protocol error.
+      })
+    } catch {
+      // A synchronous callback failure has the same behavior.
+    }
+  }
+
+  #protocolError(body: Record<string, unknown>, status: number): LodestarError {
+    const { code, error, message, details } = body
+    if (status !== 200 || !isHttpErrorCode(code) || error !== HTTP_ERROR_NUMBERS[code]) return invalidProtocolError(status)
+    if (isIdentityErrorCode(code)) this.#notifyUnauthorized()
+    return new LodestarError(code, typeof message === 'string' ? message : code, {
+      status,
+      details: { error, code, ...(typeof message === 'string' ? { message } : {}), ...(details === undefined ? {} : { details }) },
+    })
+  }
+
+  async #readLegacyError(response: Response): Promise<LodestarError> {
+    const failure = readLegacyError(response.status, await response.text())
+    if (response.status === 401 && failure.code !== 'HTTP_ERROR') this.#notifyUnauthorized()
+    return failure
   }
 
   /** N14：每次实时读取最小工具目录，不缓存响应。 */
@@ -996,13 +1031,22 @@ export class LodestarClient {
       }
 
       if (!response.ok) {
-        const error = await readError(response)
+        const error = await this.#readLegacyError(response)
         if (reconnect && error.retryable && attempt < reconnect.maxAttempts) {
           await delay(Math.min(reconnect.initialDelayMs * 2 ** attempt, reconnect.maxDelayMs))
           attempt += 1
           continue
         }
         throw error
+      }
+      const contentType = response.headers.get('content-type')?.split(';', 1)[0]?.trim().toLowerCase()
+      if (contentType === 'application/json') {
+        const body: unknown = await response.json().catch(() => undefined)
+        throw hasProtocolErrorFields(body) ? this.#protocolError(body, response.status) : invalidProtocolError(response.status)
+      }
+      if (contentType !== 'text/event-stream') {
+        void response.body?.cancel().catch(() => {})
+        throw new LodestarError('STREAM_ERROR', 'Invalid Lodestar event stream media type', { status: response.status })
       }
       if (!response.body) throw new LodestarError('STREAM_ERROR', 'SSE 响应没有可读流')
 
@@ -1179,15 +1223,18 @@ export class LodestarClient {
       throw new LodestarError('NETWORK_ERROR', `请求失败：${describeError(error)}`, { cause: error })
     }
 
-    if (!response.ok) throw await readError(response)
+    if (!response.ok) throw await this.#readLegacyError(response)
 
     const text = await response.text()
     if (text.length === 0) return undefined as T
+    let body: unknown
     try {
-      return JSON.parse(text) as T
+      body = JSON.parse(text) as unknown
     } catch (error) {
       throw new LodestarError('HTTP_ERROR', 'Lodestar 响应不是合法 JSON', { status: response.status, details: text, cause: error })
     }
+    if (hasProtocolErrorFields(body)) throw this.#protocolError(body, response.status)
+    return body as T
   }
 }
 

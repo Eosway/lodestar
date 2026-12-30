@@ -2,7 +2,7 @@
 export const TOOL_EXECUTION_RECEIPT_OPEN = '[lodestar-tool-execution-receipt:v1]'
 export const TOOL_EXECUTION_RECEIPT_CLOSE = '[/lodestar-tool-execution-receipt:v1]'
 export const TOOL_RECEIPT_METADATA_MAX_BYTES = 4096
-export const TOOL_RESULT_TEXT_MAX_BYTES = 8192
+export const TOOL_RESULT_TEXT_MAX_BYTES = 64 * 1024
 export const TOOL_RECEIPT_PREVIEW_MARKER = '…[truncated]'
 export const TOOL_RECEIPT_MAX_FIELDS = 256
 export const TERMINAL_TOOL_STATUSES = ['succeeded', 'failed', 'rejected', 'expired', 'cancelled']

@@ -99,7 +99,7 @@ function toolResultMessages(entries: readonly ToolResultEntry[], maxContextBytes
 
 describe('ToolUserSuppliedInputs schema, redaction and views', () => {
   it('keeps the frozen four-key shape and canonical serializer byte order', () => {
-    expect(TOOL_RESULT_TEXT_MAX_BYTES).toBe(8192)
+    expect(TOOL_RESULT_TEXT_MAX_BYTES).toBe(65_536)
     expect(TOOL_USER_SUPPLIED_INPUTS_MAX_BYTES).toBe(4096)
     expect(MAX_TOOL_USER_SUPPLIED_INPUTS_FIELDS).toBe(256)
     expect(TOOL_EXECUTION_RECEIPT_OPEN).toBe('[lodestar-tool-execution-receipt:v1]')
@@ -816,12 +816,17 @@ describe('toolResultMessage execution receipt projection', () => {
       expect(user).toBeDefined()
     }
 
-    const exact = resultEntry(3, canonical(), { text: 'x'.repeat(8192) })
-    expect(Buffer.byteLength(exact.text, 'utf8')).toBe(8192)
+    const atLimit = `${'水'.repeat(21_845)}x`
+    const exact = resultEntry(3, canonical(), { text: atLimit })
+    expect(Buffer.byteLength(exact.text, 'utf8')).toBe(65_536)
+    expect(exact.truncated).toBe(false)
     expect(toolResultMessages([exact]).snapshot.messages[2]?.role).toBe('toolResult')
-    const tooLarge = resultEntry(3, canonical(), { text: 'x'.repeat(8193) })
+    const overLimit = `${atLimit}x`
+    const rejected = projectSessionEntries([userEntry(1), assistantEntry(2), { ...exact, text: overLimit }], config())
+    expect(rejected).toMatchObject({ kind: 'failed', signal: 'tool_result_text_too_large' })
+    const tooLarge = resultEntry(3, canonical(), { text: overLimit })
     expect(tooLarge.text).toMatch(/…（截断）$/)
-    expect(Buffer.byteLength(tooLarge.text, 'utf8')).toBeLessThanOrEqual(8192)
+    expect(Buffer.byteLength(tooLarge.text, 'utf8')).toBeLessThanOrEqual(65_536)
     expect(tooLarge.truncated).toBe(true)
   })
 })

@@ -100,6 +100,8 @@ test('governed read business 400 terminates with one failed Operation and one co
     extraReads: 0,
   })
   assert.equal(result.exchanges.length, 1)
+  const system = result.exchanges[0].request.messages.find((message) => message.role === 'system')
+  assert.match(system?.content ?? '', /^当前时间：2026-12-20 10:00:\d{2}（Asia\/Shanghai, UTC\+08:00）\n/)
   assert.equal(result.trajectory.turns.length, 1)
   const turn = result.trajectory.turns[0]
   assert.equal(turn.runStatus, 'failed')
@@ -252,13 +254,13 @@ test('lifecycle trajectory aligns real N9/N2/N3 and Operation/tool_result/transp
 
   assert.deepEqual(
     turn.inputs.map((item) => item.status),
-    [400, 201, 200]
+    [200, 201, 200]
   )
   assert.deepEqual(
     turn.inputs.map((item) => item.inputVersion),
     [1, 1, 1]
   )
-  assert.equal(turn.inputs[0].body.error, 'invalid_wait_input')
+  assert.deepEqual(turn.inputs[0].body, { error: 11453, code: 'invalid_wait_input' })
   assert.equal(turn.inputs[1].body.operationStatus, 'awaiting_approval')
   assert.equal(turn.inputs[2].body.id, turn.inputs[1].body.id)
   assert.ok(turn.inputs.every((item) => item.key === operation.id))
@@ -388,8 +390,8 @@ test('late approval decision after cancel is rejected without outbound requests 
     assert.equal(stack.gateway.exchanges.length, exchangesBefore)
     const entriesBefore = await stack.getEntries(conversationId)
     const late = await stack.http('POST', `/runs/${runId}/waits/${wait.id}/decision`, { decision: 'approve' })
-    assert.equal(late.status, 409, `late decision must conflict; observed HTTP ${late.status}`)
-    assert.equal(late.body?.error, 'wait_cancelled')
+    assert.equal(late.status, 200)
+    assert.deepEqual(late.body, { error: 11475, code: 'wait_cancelled' })
     assert.equal(stack.outbound.length, outboundBefore)
     assert.equal(stack.gateway.exchanges.length, exchangesBefore)
     const snapshot = await stack.getSnapshot(runId)
