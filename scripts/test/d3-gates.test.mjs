@@ -239,7 +239,7 @@ const GOLDEN_ROOT_LAYER_ORDER = {
   contractArtifact: ['@eosway/lodestar-runtime', '@eosway/lodestar-server'],
 }
 const GOLDEN_TEST_WORKFLOW_SHA256 = '52bbd8046e795c0e5edeba12eb2d6206d1373555de72b818d7241bc71b587986'
-const GOLDEN_RELEASE_WORKFLOW_SHA256 = 'f023dabcb3b490f93ced112fa69edaad6df76455f64c5d887d74f7a4aa1dd1f0'
+const GOLDEN_RELEASE_WORKFLOW_SHA256 = '1fb609bdefc5951e37113531f65e9bbffb435efc3f5b9921eea700d4d5d26ed2'
 
 const sha256 = (value) => createHash('sha256').update(value).digest('hex')
 const clone = (value) => structuredClone(value)
